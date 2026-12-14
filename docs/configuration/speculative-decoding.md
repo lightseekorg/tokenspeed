@@ -252,7 +252,9 @@ run directory that serving reads (`--speculative-data-path RUN`):
    round times, with measure_run's costs for widths and contexts the logs
    miss; W=0 accepts the root alone in its logged round time), and each
    context bucket is W=0 from the smallest batch size from which W=0 wins
-   it in every row. It prints the table:
+   it in every row up to `--max-cudagraph-capture-size` (pass the server's:
+   eager batches past it verify the full window, run no W=0 round and keep
+   their widths). It prints the table:
 
    ```bash
    python -m tokenspeed.runtime.execution.drafter.eagle_harness.offline_w \
@@ -313,8 +315,8 @@ decode graphs (`--enforce-eager`) and batch sizes no decode graph serves
 `--disable-cuda-graph-padding`) always verify the full window, and no table
 caps their trees. Attention DP and vocabulary-sharded or DP-sampled logits
 verify the full window too, but an explicit
-`TOKENSPEED_EAGLE_HARNESS_W_TABLE` still caps their trees.
-Where rounds draft at a W=0 entry (all of those, and sampled trees) it reads as the
+`TOKENSPEED_EAGLE_HARNESS_W_TABLE` still caps their trees. Where rounds
+draft at a W=0 entry (all of those, and sampled trees) it reads as the
 nearest lower row's entry there.
 
 ## Draft-prob rejection sampling

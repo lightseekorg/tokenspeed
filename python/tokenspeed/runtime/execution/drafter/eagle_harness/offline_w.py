@@ -42,8 +42,10 @@ request's root alone, so ``AL(0) = 1``, and ``t(0, L)`` is a W=0 round's
 host time (logged at width 1 by a calibration with every round W=0) plus the
 root verify's cost difference to ``L``. A context bucket is W=0 (entry 0)
 from the smallest batch size from which W=0 wins that bucket at every
-logged batch size (at large batches W=0 wins short contexts only: the root
-verify's attention grows with the context, while acceptance does not).
+logged batch size up to ``--max-cudagraph-capture-size`` (an eager batch
+past it keeps its widths: serving's W=0 rounds replay graphs). At large
+batches W=0 wins short contexts only: the root verify's attention grows
+with the context, while acceptance does not.
 
 Calibrate, then build::
 
@@ -205,10 +207,11 @@ def build_w_table(
     ``verify_num``), and its row caps nothing. (Under
     ``--disable-cuda-graph-padding`` the batch sizes between capture sizes run
     eagerly too; their rows score as graphed, but serving caps none of them.)
-    A W=0 round (logged at width 1, well
-    measured) accepts the root alone in its logged time plus
-    ``cost(1, L) - cost(1, 0)``; each bucket is W=0 (0) from the smallest
-    batch size from which W=0 wins it in every row.
+    A W=0 round (logged at width 1, well measured) accepts the root alone in
+    its logged time plus ``cost(1, L) - cost(1, 0)``; each bucket is W=0 (0)
+    from the smallest batch size from which W=0 wins it in every row up to
+    ``max_graph_bs`` (eager rows past it keep their widths: serving's W=0
+    rounds replay graphs).
 
     Returns:
         The table (uncompacted), and per batch size and bucket each width's
