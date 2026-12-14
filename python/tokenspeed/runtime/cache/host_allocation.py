@@ -104,6 +104,10 @@ def pages_on_node(numa_node: int | None) -> Iterator[None]:
     if numa_node is None:
         yield
         return
+    if numa_node < 0 or numa_node >= _NODE_MASK_BITS:
+        raise ValueError(
+            f"NUMA node {numa_node} out of range (supported 0..{_NODE_MASK_BITS - 1})"
+        )
     library = ctypes.util.find_library("numa")
     if library is None:
         raise OSError(f"binding Host memory to NUMA node {numa_node} needs libnuma")
