@@ -40,16 +40,14 @@ use parking_lot::Mutex;
 use pyo3::{exceptions::PyValueError, prelude::*};
 use ts_scheduler::{CacheEvent, CacheEventKind};
 
-/// Lane indices into the pinned host `u32` signal word array.
-pub(crate) const LANE_L2_WRITE: usize = 0;
-pub(crate) const LANE_L2_LOAD: usize = 1;
-pub(crate) const LANE_STATE_COMMIT: usize = 2;
-pub(crate) const LANE_REPLAY_RETIRE: usize = 3;
-pub(crate) const LANE_EPD_RELEASE: usize = 4;
-pub(crate) const LANE_FORWARD_DONE: usize = 5;
-pub(crate) const NUM_LANES: usize = 6;
-
+/// Lane indices into the pinned host `u32` signal word array:
+/// `0` = L2 write, `1` = L2 load, `2` = state commit,
+/// `3` = replay retire, `4` = EPD release, `5` = forward done.
 const NUM_CACHE_LANES: usize = 3;
+const LANE_REPLAY_RETIRE: usize = 3;
+const LANE_EPD_RELEASE: usize = 4;
+const LANE_FORWARD_DONE: usize = 5;
+const NUM_LANES: usize = 6;
 
 /// Whether a 16-bit wrapping sequence value `current` has reached `target`.
 #[inline]
@@ -144,8 +142,8 @@ impl SignalPoller {
     /// Control thread (0 GIL): drain all completed L2/StateCommit cache ops.
     pub(crate) fn poll_cache_events(&self) -> Vec<CacheEvent> {
         let mut out = Vec::new();
-        for lane in 0..NUM_CACHE_LANES {
-            let mut q = self.cache_lanes[lane].lock();
+        for (lane, lane_queue) in self.cache_lanes.iter().enumerate() {
+            let mut q = lane_queue.lock();
             if q.is_empty() {
                 continue;
             }
@@ -225,8 +223,8 @@ impl SignalPoller {
     }
 
     pub(crate) fn clear_cache_ops(&self) {
-        for lane in 0..NUM_CACHE_LANES {
-            self.cache_lanes[lane].lock().clear();
+        for lane_queue in &self.cache_lanes {
+            lane_queue.lock().clear();
         }
     }
 }
