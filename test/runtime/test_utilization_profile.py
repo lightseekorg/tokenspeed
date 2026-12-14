@@ -356,7 +356,16 @@ def _workload(root: Path, mode: str) -> None:
     ops = [op for report in reports for op in report["ops"]]
     assert {op["iter_id"] for op in ops} == set(expected_steps)
     for step in expected_steps:
-        assert Counter(op["implementation"] for op in ops if op["iter_id"] == step) == {
+        step_ops = [op for op in ops if op["iter_id"] == step]
+        for op in step_ops:
+            args = op["scalar_args"]
+            assert args["logical_batch"] == 1
+            assert (
+                args["query_width"]
+                == args["logical_tokens"]
+                == (32 if step == 2 else 1)
+            )
+        assert Counter(op["implementation"] for op in step_ops) == {
             "torch_mm": 4,
             "silu_and_mul": 2,
         }

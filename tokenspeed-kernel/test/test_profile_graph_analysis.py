@@ -31,12 +31,28 @@ from pathlib import Path
 import pytest
 from tokenspeed_kernel.op_profile import CostRegistry
 from tokenspeed_kernel.profile_graph_analysis import (
+    _read_native_index,
     analyze_graph_replays,
     decode_replay,
     default_cost_registry,
     file_source,
 )
 from tokenspeed_kernel.profile_native_report import audit_nvtx_locators
+
+
+def test_nsight_masked_device_identity():
+    with sqlite3.connect(":memory:") as db:
+        db.executescript("""
+        CREATE TABLE TARGET_INFO_GPU(id INTEGER,cuDevice INTEGER,uuid TEXT);
+        INSERT INTO TARGET_INFO_GPU VALUES (0,0,hex(zeroblob(16))), (1,1,'11111111111111111111111111111111');
+        CREATE TABLE META_DATA_CAPTURE(name TEXT,value TEXT);
+        INSERT INTO META_DATA_CAPTURE VALUES ('PROCESS_0:ENVIRONMENT_VARIABLE','CUDA_VISIBLE_DEVICES="1"');
+        CREATE TABLE TARGET_INFO_CUDA_CONTEXT_INFO(processId INTEGER,deviceId INTEGER);
+        INSERT INTO TARGET_INFO_CUDA_CONTEXT_INFO VALUES (42,0);
+        """)
+        assert _read_native_index(db, []).device_uuids[0]["uuid"] == "1" * 32
+        db.execute("INSERT INTO TARGET_INFO_CUDA_CONTEXT_INFO VALUES (43,0)")
+        assert _read_native_index(db, []).device_uuids[0]["uuid"] == "0" * 32
 
 
 @pytest.fixture

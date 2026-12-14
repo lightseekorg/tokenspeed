@@ -334,6 +334,27 @@ class _NativeIndex:
         ]
 
 
+def _single_visible_gpu(db, tables):
+    # Nsight 2024.6 can emit logical device 0 for a single masked GPU while
+    # TARGET_INFO_GPU lists all physical devices. Never infer a mask from the
+    # analyzer's environment or from the UUID we are about to validate.
+    if not {"META_DATA_CAPTURE", "TARGET_INFO_CUDA_CONTEXT_INFO"} <= tables:
+        return None
+    masks = [
+        value.split("=", 1)[1].strip('"')
+        for (value,) in db.execute(
+            "SELECT value FROM META_DATA_CAPTURE WHERE name LIKE '%:ENVIRONMENT_VARIABLE' "
+            "AND value GLOB 'CUDA_VISIBLE_DEVICES=*'"
+        )
+    ]
+    if len(masks) != 1 or not masks[0].isdecimal():
+        return None
+    contexts = db.execute(
+        "SELECT DISTINCT processId,deviceId FROM TARGET_INFO_CUDA_CONTEXT_INFO"
+    ).fetchall()
+    return masks[0] if len(contexts) == 1 and contexts[0][1] == 0 else None
+
+
 def _read_native_index(db: sqlite3.Connection, replays: list[dict]) -> _NativeIndex:
     """Read each native table once; retain only recorded replay identities."""
     tables = trace_tables(db)
@@ -354,8 +375,15 @@ def _read_native_index(db: sqlite3.Connection, replays: list[dict]) -> _NativeIn
             if major in columns and minor in columns
             else ",NULL,NULL"
         )
+        query = f"SELECT {identity},uuid{capability} FROM {table}"
+        params = ()
+        if "cuDevice" in columns and "CUPTI_ACTIVITY_KIND_DEVICE" not in tables:
+            mask = _single_visible_gpu(db, tables)
+            if mask is not None:
+                query = f"SELECT 0,uuid{capability} FROM {table} WHERE cuDevice=?"
+                params = (mask,)
         for device_id, raw_uuid, compute_major, compute_minor in db.execute(
-            f"SELECT {identity},uuid{capability} FROM {table}"
+            query, params
         ):
             if isinstance(raw_uuid, bytes):
                 value = raw_uuid.hex()

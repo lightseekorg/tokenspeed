@@ -164,6 +164,60 @@ def test_allreduce_rmsnorm_interception_without_gpu(monkeypatch, route, partial)
         assert session.report(costs=costs)["analysis"]["ops"][-1]["cost"] is None
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
+def test_torch_mla_live_lengths(tmp_path):
+    # Kineto activity selection can persist after earlier CPU-only profiles.
+    torch.multiprocessing.spawn(_trace_mla_lengths, args=(tmp_path,), nprocs=1)
+
+
+def _trace_mla_lengths(_rank, tmp_path):
+    from tokenspeed_kernel.ops.attention.mla import mla_decode_with_kvcache
+    from tokenspeed_kernel.profile_costs import default_cost_registry
+    from tokenspeed_kernel.profile_torch import annotate_torch_trace
+    from tokenspeed_kernel.profile_utilization import HardwareProfile
+
+    q = torch.zeros((1, 1, 8, 576), device="cuda", dtype=torch.bfloat16)
+    cache = q.new_ones((3, 64, 1, 576))
+    pages = torch.arange(3, device="cuda", dtype=torch.int32).view(1, 3)
+    lengths = pages.new_tensor([136])
+
+    def decode():
+        return mla_decode_with_kvcache(
+            q,
+            cache,
+            pages,
+            lengths,
+            max_seqlen_k=192,
+            qk_nope_head_dim=128,
+            kv_lora_rank=512,
+            qk_rope_head_dim=64,
+            softmax_scale=1.0,
+            solution="triton",
+        )
+
+    decode()
+    session = ProfileSession(run_id="mla", model_id="test", rank=0, backend="torch")
+    geometry = dict(logical_batch=1, query_width=1, attention_tp_size=1, dcp_size=1)
+    with torch.profiler.profile() as prof:
+        for i, length in enumerate((136, 65)):
+            lengths.fill_(length)
+            with session.iteration(iter_id=i, metadata=geometry):
+                decode()
+        lengths.zero_()
+    path = tmp_path / "mla.json"
+    prof.export_chrome_trace(str(path))
+    report = session.report(costs=default_cost_registry(hbm_policy="logical_io_once"))
+    hardware = HardwareProfile("test", {"fp32_simt": 1e12}, 1e12, "synthetic peaks")
+    trace = annotate_torch_trace(report, json.loads(path.read_text()), hardware)
+    for length, row in zip((136, 65), trace["tokenspeed"]["scopes"], strict=True):
+        assert row["useful_flops"] == 2 * length * 8 * (576 + 512)
+        assert row["mfu"] > 0 and row["estimated_mbu"] > 0
+        assert (
+            "AI=N/A" not in row["nvtx_label"]
+            and "roofline=N/A" not in row["nvtx_label"]
+        )
+
+
 def test_compute_type_requires_gpu_engine_contract():
     if not torch.cuda.is_available():
         pytest.skip("Requires CUDA")

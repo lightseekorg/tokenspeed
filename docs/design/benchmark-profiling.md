@@ -28,6 +28,7 @@ profile for the recording device. Choose the actual H20 memory capacity (96 or
 
 ```python
 import json
+from contextlib import ExitStack
 from pathlib import Path
 
 import torch
@@ -39,12 +40,13 @@ hardware = HardwareProfile.from_file(
     "docs/hardware-profiles/nvidia-h20-141gb.yaml"
 ).validate_cuda_device(torch.device("cuda:0"))
 session = ProfileSession(run_id="demo", model_id="model", rank=0, backend="torch")
-with (
-    session.watch_module(model, layer_id=None, name="Model"),
-    session.watch_module(model.layers[0], layer_id=0, name="Layer0"),
-    torch.profiler.profile() as prof,
-):
-    with session.iteration(iter_id=0):
+# Single-rank decode with one query per request.
+geometry = dict(logical_batch=batch_size, query_width=1, attention_tp_size=1, dcp_size=1)
+with ExitStack() as stack, torch.profiler.profile() as prof:
+    stack.enter_context(session.watch_module(model, layer_id=None, name="Model"))
+    for i, layer in enumerate(model.layers):
+        stack.enter_context(session.watch_module(layer, layer_id=i, name=f"Layer{i}"))
+    with session.iteration(iter_id=0, metadata=geometry):
         model(*inputs)
 
 prof.export_chrome_trace("raw.json")
@@ -54,6 +56,8 @@ trace = annotate_torch_trace(
 Path("annotated.json").write_text(json.dumps(trace, allow_nan=False))
 ```
 
+Use the actual batch and parallel dimensions for each iteration. CUDA lengths
+and routing IDs are copied asynchronously and resolved when building the report.
 Open `annotated.json` in Perfetto. Op, Layer and Model tracks span the first
 through last GPU activities correlated to launches in each CPU scope. Unmatched
 scopes retain diagnostics in `tokenspeed.scopes` and get no synthetic GPU event.

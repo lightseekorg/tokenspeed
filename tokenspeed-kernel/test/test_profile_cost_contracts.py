@@ -130,23 +130,14 @@ def _check_cost(cost, flops, reads, writes):
     assert cost.compute_type is None
 
 
-@pytest.mark.parametrize("layout", ["query_axis", "flattened"])
-def test_mla_cost_matches_known_causal_and_request_union_cost(layout):
-    op = mla_record(layout)
-    cost = mla_decode_cost_v2(op)
-    # Both layouts attend 1060 causal pairs and read the same 136-row KV
-    # union; their actual metadata interfaces contain one vs eight rows.
-    expected_reads = {"query_axis": 230416, "flattened": 230528}[layout]
-    _check_cost(cost, 18452480, expected_reads, 65536)
-    assert cost.rule == "diagnostic_mla_decode.v2"
-
-
 def test_mla_layouts_share_useful_flops_and_request_union_not_metadata_rows():
+    # Same 1060 causal pairs and 136 KV rows, but one vs eight metadata rows.
     axis, flat = (
         mla_decode_cost_v2(mla_record(layout)) for layout in ("query_axis", "flattened")
     )
-    assert axis.useful_flops == flat.useful_flops
-    # Eight actual metadata rows vs one, all with 3 touched page-table entries.
+    for cost, reads in ((axis, 230416), (flat, 230528)):
+        _check_cost(cost, 18452480, reads, 65536)
+        assert cost.rule == "diagnostic_mla_decode.v2"
     assert flat.logical_read_bytes - axis.logical_read_bytes == (8 - 1) * (4 + 3 * 4)
     advanced = mla_decode_cost_v2(mla_record("flattened", final=137))
     assert advanced.useful_flops - flat.useful_flops == 2 * 8 * (576 + 512) * 8
@@ -339,21 +330,9 @@ def test_unknown_expert_engine_keeps_flops_and_io_but_not_mfu():
 @pytest.mark.parametrize("layout,width", [("query_axis", 1), ("flattened", 8)])
 def test_native_mla_adapter_uses_actual_lengths_and_matches_known_cost(layout, width):
     fixture = mla_record(layout, width=width)
-    op = replace(
-        fixture,
-        cost_rule=None,
-        scalar_args=dict(
-            logical_batch=1,
-            query_width=width,
-            attention_tp_size=8,
-            dcp_size=1,
-            kv_lora_rank=512,
-            qk_rope_head_dim=64,
-            window_left=-1,
-            noncausal_block_size=1,
-            return_lse=False,
-        ),
-    )
+    geometry = dict(logical_batch=1, query_width=width, attention_tp_size=8, dcp_size=1)
+    common = {k: v for k, v in fixture.scalar_args.items() if not k.startswith("mla_")}
+    op = replace(fixture, cost_rule=None, scalar_args={**common, **geometry})
     evaluate = partial(mla_decode_cost, hbm_policy="logical_io_once")
     cost = evaluate(op)
     # Width 1 attends 136 KV rows; width 8 attends 129+...+136.
@@ -370,17 +349,19 @@ def test_native_mla_adapter_uses_actual_lengths_and_matches_known_cost(layout, w
 
 
 def test_native_expert_adapter_keeps_route_instances_unique_weights_and_prepadding_size():
+    fixture = expert_record()
+    inputs = fixture.inputs
     op = record(
         {
-            "hidden_states": description((2, 4)),
+            "hidden_states": inputs["hidden_states"],
             "topk_output.topk_ids": description((2, 2), 4, "torch.int32"),
-            "topk_output.topk_weights": description((2, 2), 4, "torch.float32"),
-            "self.w13_weight": description((2, 16, 4), 1, "torch.float8_e4m3fn"),
-            "self.w2_weight": description((2, 4, 8), 1, "torch.float8_e4m3fn"),
-            "self.w13_weight_scale_inv": description((2, 4, 1), 4, "torch.float32"),
-            "self.w2_weight_scale_inv": description((2, 1, 2), 4, "torch.float32"),
+            "topk_output.topk_weights": inputs["weights"],
+            "self.w13_weight": inputs["w13"],
+            "self.w2_weight": inputs["w2"],
+            "self.w13_weight_scale_inv": inputs["scale13"],
+            "self.w2_weight_scale_inv": inputs["scale2"],
         },
-        description((2, 4)),
+        fixture.outputs["return"],
         {
             "self.hidden_size": 4,
             "self.profile_useful_intermediate_size": 6,
@@ -403,7 +384,7 @@ def test_native_expert_adapter_keeps_route_instances_unique_weights_and_prepaddi
             "dcp_size": 1,
             "do_finalize": True,
         },
-        {"topk_output.topk_ids": (2, 7, 2, 3)},
+        {"topk_output.topk_ids": fixture.tensor_values["routes"]},
         None,
     )
     evaluate = partial(grouped_expert_cost, hbm_policy="logical_io_once")

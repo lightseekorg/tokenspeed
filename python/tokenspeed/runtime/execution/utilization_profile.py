@@ -393,12 +393,10 @@ class RuntimeUtilizationProfile:
 
     @contextmanager
     def eager(self, *, batch_size, input_tokens, decode_query_width, query_sharded):
-        if not self.graph_enabled or self.current_step is None:
+        step = self.current_step
+        if step is None or self._finished:
             yield
             return
-        step = self.current_step
-        session = self._session(f"eager:{step.serving_step}")
-        session.backend = "nvtx"
         # Packed prefill rows can have unequal per-request widths. Preserve the
         # actual live token count without inventing a rectangular batch.
         metadata = {**self.static_metadata, "logical_batch": batch_size}
@@ -411,6 +409,13 @@ class RuntimeUtilizationProfile:
                 and input_tokens == batch_size * decode_query_width
             ):
                 metadata["query_width"] = decode_query_width
+        if not self.graph_enabled:
+            with self.session.batch_metadata(metadata):
+                yield
+            return
+
+        session = self._session(f"eager:{step.serving_step}")
+        session.backend = "nvtx"
         with step.owner.reserve_eager_metadata(step) as reserved:
             if not reserved:
                 yield

@@ -37,14 +37,18 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterator
 
 import torch
-from tokenspeed_kernel.op_profile import CostRegistry, ProfileSession
+from tokenspeed_kernel.op_profile import (
+    PROFILE_METADATA_COPY_LABEL,
+    CostRegistry,
+    ProfileSession,
+    _IntegerSnapshot,
+)
 from tokenspeed_kernel.profile_utilization import HardwareProfile
 
 if TYPE_CHECKING:
     from nvtx import Domain
 
 _scope_ids = count(1)
-PROFILE_METADATA_COPY_LABEL = "Profiler integer metadata D2H"
 
 
 def _next_scope_id() -> int:
@@ -95,13 +99,6 @@ class _RecordedScope:
 @dataclass(frozen=True)
 class _MetadataCopyScope(_RecordedScope):
     bytes: int
-
-
-@dataclass
-class _IntegerSnapshot:
-    target: dict[str, tuple[int, ...] | None]
-    name: str
-    host: torch.Tensor
 
 
 class NvtxTimeline:
@@ -338,7 +335,7 @@ class NvtxTimeline:
                 "No op/layer scopes were recorded; native timeline is empty"
             )
         for snapshot in self._snapshots:
-            snapshot.target[snapshot.name] = tuple(snapshot.host.tolist())
+            snapshot.resolve()
         self._snapshots.clear()
         report = self.session.report(costs=self.costs)
         hardware = self.hardware

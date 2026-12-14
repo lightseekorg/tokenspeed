@@ -43,6 +43,19 @@ if TYPE_CHECKING:
     from tokenspeed_kernel.registry import KernelSpec
 
 
+PROFILE_METADATA_COPY_LABEL = "Profiler integer metadata D2H"
+
+
+@dataclass
+class _IntegerSnapshot:
+    target: dict[str, tuple[int, ...] | None]
+    name: str
+    host: torch.Tensor
+
+    def resolve(self) -> None:
+        self.target[self.name] = tuple(self.host.tolist())
+
+
 class ProfileObserver(Protocol):
     """Capture scopes and bounded integer metadata without choosing execution."""
 
@@ -96,7 +109,9 @@ def _describe(
             _describe(getattr(value, item.name), f"{path}.{item.name}", result)
 
 
-def _snapshot_selection(observer: ProfileObserver, producer, target, inputs, name):
+def _snapshot_selection(
+    observer: ProfileObserver | ProfileSession, producer, target, inputs, name
+):
     source = producer()
     if (
         source.dtype not in (torch.int32, torch.int64)
@@ -151,8 +166,8 @@ class OpProfile:
     integer_tensor_max_elements per argument. Matrices use a flat alias view
     without copying. The active observer also enforces its total byte budget.
     The active observer owns snapshot ordering: CUDA graphs retain D2D copies
-    per replay, never capture-time CPU values. Without an observer only CPU
-    integers are read. tensor_args records descriptions of explicit paths.
+    per replay, never capture-time CPU values. Torch eager snapshots CUDA
+    integers asynchronously. tensor_args records descriptions of explicit paths.
     metadata_preparer is an implementation-owned callback receiving bound
     arguments. It runs with metadata recording active, before the Op timing
     range and before numerical execution, so selection/copy overhead is excluded
@@ -370,6 +385,8 @@ class ProfileSession:
         self._counts: dict[tuple[int, int | None], int] = {}
         self._occurrences: dict[tuple[int, int], int] = {}
         self._timeline: ProfileObserver | None = None
+        self._pending: list[_IntegerSnapshot] = []
+        self._copy_streams: set[torch.cuda.Stream] = set()
 
     @staticmethod
     def current() -> ProfileSession | None:
@@ -463,6 +480,27 @@ class ProfileSession:
             self._timeline.snapshot_integer_values(source, target, name)
         elif source.device.type == "cpu":
             target[name] = tuple(source.tolist())
+        elif self.backend == "torch" and source.is_cuda:
+            # Snapshot before the op can reuse its input. Wait only at report time.
+            stream = torch.cuda.current_stream(source.device)
+            with torch.profiler.record_function(PROFILE_METADATA_COPY_LABEL):
+                host = torch.empty_like(source, device="cpu", pin_memory=True)
+                host.copy_(source, non_blocking=True)
+                source.record_stream(stream)
+            self._pending.append(_IntegerSnapshot(target, name, host))
+            self._copy_streams.add(stream)
+
+    @contextmanager
+    def batch_metadata(self, metadata: dict[str, Any]) -> Iterator[None]:
+        """Scope live batch geometry to one forward within an eager step."""
+        context = _current.get()
+        if context is None or context.session is not self:
+            raise RuntimeError("Batch metadata requires an active iteration")
+        token = _current.set(replace(context, metadata=metadata))
+        try:
+            yield
+        finally:
+            _current.reset(token)
 
     @contextmanager
     def layer(
@@ -575,6 +613,12 @@ class ProfileSession:
 
     def report(self, *, costs: CostRegistry) -> dict[str, Any]:
         """Return collected metadata and costs without retaining tensor storage."""
+        for stream in self._copy_streams:
+            stream.synchronize()
+        for snapshot in self._pending:
+            snapshot.resolve()
+        self._pending.clear()
+        self._copy_streams.clear()
         return {
             "schema_version": 1,
             "run_id": self.run_id,
@@ -846,7 +890,7 @@ def record_integer_selection(name: str, producer: Callable[[], torch.Tensor]) ->
     """Capture a bounded device selection through the existing observer slab.
 
     The observer owns the producer's CUDA-node difference and snapshot lifetime.
-    No observer means unavailable; there is no synchronous device read fallback.
+    Torch eager uses the same deferred snapshot path as integer arguments.
     """
     context = _current.get()
     values, inputs = _recording_values.get(), _recording_inputs.get()
@@ -856,6 +900,8 @@ def record_integer_selection(name: str, producer: Callable[[], torch.Tensor]) ->
     observer = context.session._timeline
     if observer is not None:
         observer.snapshot_integer_selection(producer, values, inputs, name)
+    elif context.session.backend == "torch":
+        _snapshot_selection(context.session, producer, values, inputs, name)
 
 
 def profile_function(

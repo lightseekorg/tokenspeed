@@ -474,40 +474,51 @@ def test_module_exception_is_not_swallowed_and_context_recovers():
 
 def test_explicit_dotted_paths_and_integer_matrix_preserve_arguments():
     from dataclasses import dataclass
+    from typing import NamedTuple
+
+    class Routes(NamedTuple):
+        topk_ids: torch.Tensor
 
     @dataclass
     class Metadata:
         indices: torch.Tensor
         scale: int
 
-    calls = []
+        @property
+        def forbidden(self):
+            raise AssertionError("metadata must not execute properties")
 
-    def fn(x, meta):
-        calls.append((x, meta))
-        return x * meta.scale
+    x = torch.tensor([2])
+    matrix = torch.tensor([[1, 2], [3, 4]], dtype=torch.int32)
+    routes = Routes(matrix[:1])
+    session = _graph_session("paths")
+
+    def fn(value, metadata, route):
+        assert value is x and metadata is meta and route is routes
+        return value * metadata.scale, route.topk_ids
 
     wrapped = _observe(
         fn,
         "paths",
         "paths",
-        scalar_args=("meta.scale",),
-        integer_tensor_args=("meta.indices",),
-        tensor_args=("meta.absent",),
+        scalar_args=("metadata.scale", "metadata.forbidden"),
+        integer_tensor_args=("metadata.indices", "route.topk_ids"),
+        tensor_args=("metadata.absent",),
     )
-    matrix = torch.tensor([[1, 2], [3, 4]], dtype=torch.int32)
-    metadata = Metadata(matrix, 3)
-    session = _graph_session("paths")
-    x = torch.tensor([2])
-    with session.iteration(iter_id=1):
-        result = wrapped(x, metadata)
-    assert calls[0][0] is x and calls[0][1] is metadata and result.item() == 6
-    assert session.ops[0].tensor_values["meta.indices"] == (1, 2, 3, 4)
-    assert session.ops[0].scalar_args["meta.scale"] == 3
-    assert "meta.absent" not in session.ops[0].inputs
-    assert metadata.indices.data_ptr() == matrix.data_ptr()
-    with session.iteration(iter_id=2):
-        wrapped(x, Metadata(matrix.T, 3))
-    assert session.ops[1].tensor_values["meta.indices"] is None
+    for i, indices in enumerate((matrix, matrix.T)):
+        meta = Metadata(indices, 3)
+
+        with session.iteration(iter_id=i):
+            result, ids = wrapped(x, meta, routes)
+        assert result.item() == 6 and ids is routes.topk_ids
+        op = session.ops[i]
+        expected = (1, 2, 3, 4) if indices.is_contiguous() else None
+        assert op.tensor_values["metadata.indices"] == expected
+        assert op.tensor_values["route.topk_ids"] == (1, 2)
+        assert op.scalar_args["metadata.scale"] == 3
+        assert op.scalar_args["metadata.forbidden"] is None
+        assert "metadata.absent" not in op.inputs
+        assert meta.indices.data_ptr() == matrix.data_ptr()
 
 
 @pytest.fixture
@@ -723,35 +734,6 @@ def test_window_is_relative_to_profile_start_not_warmup():
     assert not window.select() and window.observed == 5
     with pytest.raises(ValueError, match="one window"):
         window.start()
-
-
-def test_declared_paths_skip_properties_and_snapshot_namedtuple_matrix():
-    from typing import NamedTuple
-
-    class Routes(NamedTuple):
-        topk_ids: torch.Tensor
-
-    class Metadata:
-        @property
-        def forbidden(self):
-            raise AssertionError("metadata must not execute properties")
-
-    def fn(meta, routes):
-        return routes.topk_ids
-
-    wrapped = _observe(
-        fn,
-        "paths",
-        "paths",
-        scalar_args=("meta.forbidden",),
-        integer_tensor_args=("routes.topk_ids",),
-    )
-    matrix = torch.tensor([[1, 2]], dtype=torch.int32)
-    session = _graph_session("declared")
-    with session.iteration(iter_id=1):
-        assert wrapped(Metadata(), Routes(matrix)) is matrix
-    assert session.ops[0].scalar_args["meta.forbidden"] is None
-    assert session.ops[0].tensor_values["routes.topk_ids"] == (1, 2)
 
 
 def test_graph_observer_never_reuses_capture_time_cpu_lengths(

@@ -21,7 +21,6 @@
 """Logical costs for MLA and grouped experts, using live lengths and routes."""
 
 from dataclasses import replace
-from functools import partial
 from math import prod
 
 from tokenspeed_kernel.op_profile import OpCost
@@ -400,12 +399,3 @@ def grouped_expert_cost(op, *, hbm_policy):
     record = replace(op, inputs=inputs, scalar_args=a, tensor_values=values)
     cost = grouped_experts_cost_v2(record)
     return _with_hbm_policy(cost, "grouped_experts.v2", hbm_policy)
-
-
-def register_graph_costs(registry, *, hbm_policy):
-    for name, rule in (
-        ("mla_decode.v2", mla_decode_cost),
-        ("mla_project_value.v2", mla_projection_cost),
-        ("grouped_experts.v2", grouped_expert_cost),
-    ):
-        registry.register(name, partial(rule, hbm_policy=hbm_policy))

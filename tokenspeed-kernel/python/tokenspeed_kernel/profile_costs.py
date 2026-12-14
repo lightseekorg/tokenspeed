@@ -240,241 +240,218 @@ def _dense_projection(op: OpRecord, *, ndim: int, hbm_policy: str) -> OpCost:
     )
 
 
-@dataclass(frozen=True)
-class BlockScaledMatmulCost:
+def _block_scaled_matmul(op: OpRecord, *, hbm_policy: str) -> OpCost:
     """E4M3 A @ B.T, including 128-wide FP32 scales and BF16 output."""
-
-    hbm_policy: str
-
-    def __call__(self, op: OpRecord) -> OpCost:
-        lhs, rhs, lhs_scale, rhs_scale, output = _tensors(
-            op, "block-scaled GEMM tensor", "A", "B", "A_scales", "B_scales"
+    lhs, rhs, lhs_scale, rhs_scale, output = _tensors(
+        op, "block-scaled GEMM tensor", "A", "B", "A_scales", "B_scales"
+    )
+    if len(lhs.shape) != 2 or len(rhs.shape) != 2:
+        raise ValueError("Block-scaled GEMM requires 2D operands")
+    m, k = lhs.shape
+    n, rhs_k = rhs.shape
+    if (
+        min(m, n, k) < 1
+        or k != rhs_k
+        or k % 128
+        or n % 64
+        or output.shape != (m, n)
+        or lhs_scale.shape != (m, k // 128)
+        or rhs_scale.shape != ((n + 127) // 128, k // 128)
+    ):
+        raise ValueError("Block-scaled GEMM shapes or 128-wide scales disagree")
+    if (
+        not (lhs.dtype == rhs.dtype == "torch.float8_e4m3fn")
+        or output.dtype != "torch.bfloat16"
+        or not (lhs_scale.dtype == rhs_scale.dtype == "torch.float32")
+        or not _same_device(lhs, rhs, lhs_scale, rhs_scale, output)
+    ):
+        raise ValueError(
+            "Expected colocated E4M3 operands, FP32 scales and BF16 output"
         )
-        if len(lhs.shape) != 2 or len(rhs.shape) != 2:
-            raise ValueError("Block-scaled GEMM requires 2D operands")
-        m, k = lhs.shape
-        n, rhs_k = rhs.shape
-        if (
-            min(m, n, k) < 1
-            or k != rhs_k
-            or k % 128
-            or n % 64
-            or output.shape != (m, n)
-            or lhs_scale.shape != (m, k // 128)
-            or rhs_scale.shape != ((n + 127) // 128, k // 128)
-        ):
-            raise ValueError("Block-scaled GEMM shapes or 128-wide scales disagree")
-        if (
-            not (lhs.dtype == rhs.dtype == "torch.float8_e4m3fn")
-            or output.dtype != "torch.bfloat16"
-            or not (lhs_scale.dtype == rhs_scale.dtype == "torch.float32")
-            or not _same_device(lhs, rhs, lhs_scale, rhs_scale, output)
-        ):
-            raise ValueError(
-                "Expected colocated E4M3 operands, FP32 scales and BF16 output"
-            )
-        reads = sum(t.logical_bytes for t in (lhs, rhs, lhs_scale, rhs_scale))
-        return _logical_cost(
-            self.hbm_policy,
-            2 * m * n * k,
-            reads,
-            output.logical_bytes,
-            rule="fp8_block_mm.v1",
-            assumptions=(
-                "useful matmul FLOPs; quantization, scale arithmetic and padding excluded",
-                "activation quantization occurs before this GEMM scope",
-                "FP8 storage does not establish the selected matrix engine; a reviewed mainloop/source-universe contract is required",
-                "boundary IO read/write once; temporary scale layouts and reloads excluded",
-                "logical IO does not establish physical HBM traffic",
+    reads = sum(t.logical_bytes for t in (lhs, rhs, lhs_scale, rhs_scale))
+    return _logical_cost(
+        hbm_policy,
+        2 * m * n * k,
+        reads,
+        output.logical_bytes,
+        rule="fp8_block_mm.v1",
+        assumptions=(
+            "useful matmul FLOPs; quantization, scale arithmetic and padding excluded",
+            "activation quantization occurs before this GEMM scope",
+            "FP8 storage does not establish the selected matrix engine; a reviewed mainloop/source-universe contract is required",
+            "boundary IO read/write once; temporary scale layouts and reloads excluded",
+            "logical IO does not establish physical HBM traffic",
+        ),
+        compute_components=(
+            ComputeComponent(
+                2 * m * n * k,
+                None,
+                missing_reason="FP8 matrix mainloop engine unavailable: reviewed source/fallback universe or matching selected-engine proof required",
             ),
-            compute_components=(
-                ComputeComponent(
-                    2 * m * n * k,
-                    None,
-                    missing_reason="FP8 matrix mainloop engine unavailable: reviewed source/fallback universe or matching selected-engine proof required",
-                ),
-            ),
-        )
+        ),
+    )
 
 
-@dataclass(frozen=True)
-class FP8TokenGroupQuantCost:
+def _fp8_token_group_quant(op: OpRecord, *, hbm_policy: str) -> OpCost:
     """Count one rescale per input and one FP32 scale per group of 128."""
-
-    hbm_policy: str
-
-    def __call__(self, op: OpRecord) -> OpCost:
-        granularity = _trait(op, "granularity")
-        scale_encoding = _trait(op, "scale_encoding")
-        if (
-            granularity not in {"token_group", "token_group_128"}
-            or scale_encoding != "float32"
-        ):
-            raise ValueError(
-                "FP8 quantization cost requires 128-wide groups and FP32 scales"
-            )
-        x, values, scales = _tensors(op, "FP8 quantization tensor", "x", outputs=_PAIR)
-        if (
-            len(x.shape) != 2
-            or min(x.shape) < 1
-            or x.shape[-1] % 128
-            or values.shape != x.shape
-            or scales.shape != (x.shape[0], x.shape[1] // 128)
-            or x.dtype not in _HALF_DTYPES
-            or values.dtype != "torch.float8_e4m3fn"
-            or scales.dtype != "torch.float32"
-            or not _same_device(x, values, scales)
-        ):
-            raise ValueError(
-                "FP8 quantization requires matching values and [M,K/128] FP32 scales"
-            )
-        writes = values.logical_bytes + scales.logical_bytes
-        return _logical_cost(
-            self.hbm_policy,
-            prod(x.shape),
-            x.logical_bytes,
-            writes,
-            rule="fp8_token_group_128.v1",
-            assumptions=(
-                "one FP32 rescale per input element; amax, scale formation and FP8 conversion excluded",
-                "boundary input read and FP8 values/FP32 scales write once",
-                "temporary scale layout copies, padded scale storage and physical reloads excluded",
-                "FP8 output does not select a Tensor Core compute peak",
-            ),
-            compute_type=_fp32_simt(op, x),
+    granularity = _trait(op, "granularity")
+    scale_encoding = _trait(op, "scale_encoding")
+    if (
+        granularity not in {"token_group", "token_group_128"}
+        or scale_encoding != "float32"
+    ):
+        raise ValueError(
+            "FP8 quantization cost requires 128-wide groups and FP32 scales"
         )
+    x, values, scales = _tensors(op, "FP8 quantization tensor", "x", outputs=_PAIR)
+    if (
+        len(x.shape) != 2
+        or min(x.shape) < 1
+        or x.shape[-1] % 128
+        or values.shape != x.shape
+        or scales.shape != (x.shape[0], x.shape[1] // 128)
+        or x.dtype not in _HALF_DTYPES
+        or values.dtype != "torch.float8_e4m3fn"
+        or scales.dtype != "torch.float32"
+        or not _same_device(x, values, scales)
+    ):
+        raise ValueError(
+            "FP8 quantization requires matching values and [M,K/128] FP32 scales"
+        )
+    writes = values.logical_bytes + scales.logical_bytes
+    return _logical_cost(
+        hbm_policy,
+        prod(x.shape),
+        x.logical_bytes,
+        writes,
+        rule="fp8_token_group_128.v1",
+        assumptions=(
+            "one FP32 rescale per input element; amax, scale formation and FP8 conversion excluded",
+            "boundary input read and FP8 values/FP32 scales write once",
+            "temporary scale layout copies, padded scale storage and physical reloads excluded",
+            "FP8 output does not select a Tensor Core compute peak",
+        ),
+        compute_type=_fp32_simt(op, x),
+    )
 
 
-@dataclass(frozen=True)
-class MLANoPEPrologueCost:
+def _mla_nope_prologue(op: OpRecord, *, hbm_policy: str) -> OpCost:
     """Count touched query tails and latent rows without reading device masks."""
-
-    hbm_policy: str
-
-    def __call__(self, op: OpRecord) -> OpCost:
-        if any(name.startswith(("rotary.", "expanded.")) for name in op.inputs):
-            raise ValueError(
-                "MLA NoPE prologue cost excludes RoPE and expanded attention"
-            )
-        if "cache.write_mask" in op.inputs:
-            raise ValueError("MLA prologue masked write count is unavailable")
-        query, q_pe, latent, cache, slots, output = _tensors(
-            op,
-            "MLA NoPE prologue tensor",
-            "query",
-            "q_pe",
-            "latent_cache",
-            "cache.kv_cache",
-            "cache.slots",
-            outputs=("return.query",),
+    if any(name.startswith(("rotary.", "expanded.")) for name in op.inputs):
+        raise ValueError("MLA NoPE prologue cost excludes RoPE and expanded attention")
+    if "cache.write_mask" in op.inputs:
+        raise ValueError("MLA prologue masked write count is unavailable")
+    query, q_pe, latent, cache, slots, output = _tensors(
+        op,
+        "MLA NoPE prologue tensor",
+        "query",
+        "q_pe",
+        "latent_cache",
+        "cache.kv_cache",
+        "cache.slots",
+        outputs=("return.query",),
+    )
+    if len(query.shape) != 3 or len(q_pe.shape) != 3 or len(latent.shape) != 2:
+        raise ValueError("MLA prologue requires query/q_pe[T,H,D] and latent[T,D]")
+    tokens, heads, width = query.shape
+    if (
+        min(tokens, heads, width) < 1
+        or q_pe.shape[:2] != (tokens, heads)
+        or not 0 <= q_pe.shape[-1] < width
+        or latent.shape != (tokens, width)
+        or output.shape != query.shape
+        or slots.shape != (tokens,)
+        or slots.dtype not in _INDEX_DTYPES
+        or len(cache.shape) not in (3, 4)
+        or cache.shape[-2:] != (1, width)
+        or prod(cache.shape[:-2]) < tokens
+    ):
+        raise ValueError("MLA prologue input, cache and output geometry disagree")
+    if (
+        query.dtype not in _HALF_DTYPES
+        or any(t.dtype != query.dtype for t in (q_pe, latent, output))
+        or cache.dtype not in {query.dtype, "torch.bfloat16"}
+        or not _same_device(query, q_pe, latent, output, cache, slots)
+    ):
+        raise ValueError(
+            "MLA NoPE prologue requires colocated native FP16/BF16 tensors"
         )
-        if len(query.shape) != 3 or len(q_pe.shape) != 3 or len(latent.shape) != 2:
-            raise ValueError("MLA prologue requires query/q_pe[T,H,D] and latent[T,D]")
-        tokens, heads, width = query.shape
-        if (
-            min(tokens, heads, width) < 1
-            or q_pe.shape[:2] != (tokens, heads)
-            or not 0 <= q_pe.shape[-1] < width
-            or latent.shape != (tokens, width)
-            or output.shape != query.shape
-            or slots.shape != (tokens,)
-            or slots.dtype not in _INDEX_DTYPES
-            or len(cache.shape) not in (3, 4)
-            or cache.shape[-2:] != (1, width)
-            or prod(cache.shape[:-2]) < tokens
-        ):
-            raise ValueError("MLA prologue input, cache and output geometry disagree")
-        if (
-            query.dtype not in _HALF_DTYPES
-            or any(t.dtype != query.dtype for t in (q_pe, latent, output))
-            or cache.dtype not in {query.dtype, "torch.bfloat16"}
-            or not _same_device(query, q_pe, latent, output, cache, slots)
-        ):
-            raise ValueError(
-                "MLA NoPE prologue requires colocated native FP16/BF16 tensors"
-            )
-        cache_row_bytes = cache.logical_bytes // prod(cache.shape[:-2])
-        reads = q_pe.logical_bytes + latent.logical_bytes + slots.logical_bytes
-        writes = q_pe.logical_bytes + tokens * cache_row_bytes
-        return _logical_cost(
-            self.hbm_policy,
-            0,
-            reads,
-            writes,
-            rule="mla_nope_prologue.v1",
-            assumptions=(
-                "NoPE copies query tail channels and stores one latent row per token",
-                "absorbed query prefix and previously cached tokens are not accessed",
-                "slot indices included; cache capacity and index arithmetic excluded",
-                "casts, sanitization comparisons and data movement have no model FLOPs",
-                "logical IO estimate assumes one read/write of touched slices, excluding cache effects",
-            ),
-        )
+    cache_row_bytes = cache.logical_bytes // prod(cache.shape[:-2])
+    reads = q_pe.logical_bytes + latent.logical_bytes + slots.logical_bytes
+    writes = q_pe.logical_bytes + tokens * cache_row_bytes
+    return _logical_cost(
+        hbm_policy,
+        0,
+        reads,
+        writes,
+        rule="mla_nope_prologue.v1",
+        assumptions=(
+            "NoPE copies query tail channels and stores one latent row per token",
+            "absorbed query prefix and previously cached tokens are not accessed",
+            "slot indices included; cache capacity and index arithmetic excluded",
+            "casts, sanitization comparisons and data movement have no model FLOPs",
+            "logical IO estimate assumes one read/write of touched slices, excluding cache effects",
+        ),
+    )
 
 
-@dataclass(frozen=True)
-class MLACacheCopyCost:
+def _mla_cache_copy(op: OpRecord, *, hbm_policy: str, scatter: bool) -> OpCost:
     """Count accessed rows of the split NoPE/RoPE cache, including repeated indices."""
-
-    hbm_policy: str
-    scatter: bool
-
-    def __call__(self, op: OpRecord) -> OpCost:
-        if self.scatter and "write_mask" in op.inputs:
-            raise ValueError("MLA cache masked write count is unavailable")
-        cache, slots, nope, rope = _tensors(
-            op,
-            "MLA cache copy tensor",
-            "kv_buffer",
-            "loc",
-            "cache_k_nope",
-            "cache_k_rope",
-            outputs=(),
+    if scatter and "write_mask" in op.inputs:
+        raise ValueError("MLA cache masked write count is unavailable")
+    cache, slots, nope, rope = _tensors(
+        op,
+        "MLA cache copy tensor",
+        "kv_buffer",
+        "loc",
+        "cache_k_nope",
+        "cache_k_rope",
+        outputs=(),
+    )
+    if (
+        len(slots.shape) != 1
+        or slots.dtype not in _INDEX_DTYPES
+        or slots.stride != (1,)
+        or len(cache.shape) not in (3, 4)
+        or min(cache.shape) < 1
+        or cache.shape[-2] != 1
+        or cache.stride[-1] != 1
+    ):
+        raise ValueError("MLA copy requires slot indices and native cache rows")
+    rows = slots.shape[0]
+    if (
+        any(
+            len(t.shape) not in (2, 3)
+            or t.shape[0] != rows
+            or prod(t.shape[1:-1]) != 1
+            or t.stride[-1] != 1
+            for t in (nope, rope)
         )
-        if (
-            len(slots.shape) != 1
-            or slots.dtype not in _INDEX_DTYPES
-            or slots.stride != (1,)
-            or len(cache.shape) not in (3, 4)
-            or min(cache.shape) < 1
-            or cache.shape[-2] != 1
-            or cache.stride[-1] != 1
-        ):
-            raise ValueError("MLA copy requires slot indices and native cache rows")
-        rows = slots.shape[0]
-        if (
-            any(
-                len(t.shape) not in (2, 3)
-                or t.shape[0] != rows
-                or prod(t.shape[1:-1]) != 1
-                or t.stride[-1] != 1
-                for t in (nope, rope)
-            )
-            or cache.shape[-1] != nope.shape[-1] + rope.shape[-1]
-        ):
-            raise ValueError("MLA cache copy input/output row geometry disagrees")
-        if not _same_device(cache, slots, nope, rope):
-            raise ValueError("MLA cache copy requires colocated tensors")
-        cache_bytes = rows * (cache.logical_bytes // prod(cache.shape[:-2]))
-        split_bytes = nope.logical_bytes + rope.logical_bytes
-        reads, writes = (
-            (split_bytes, cache_bytes) if self.scatter else (cache_bytes, split_bytes)
-        )
-        reads += slots.logical_bytes
-        return _logical_cost(
-            self.hbm_policy,
-            0,
-            reads,
-            writes,
-            rule=f"mla_cache_{'scatter' if self.scatter else 'gather'}.v1",
-            assumptions=(
-                "one combined cache row per slot lookup, counting each tensor's storage dtype",
-                "destination arguments are writes only; untouched rows and page gaps excluded",
-                "slot indices included; repeated slots counted per access without reading their values",
-                "casts, sanitization comparisons and index arithmetic have no model FLOPs",
-                "logical IO estimate excludes physical reloads and cache effects",
-            ),
-        )
+        or cache.shape[-1] != nope.shape[-1] + rope.shape[-1]
+    ):
+        raise ValueError("MLA cache copy input/output row geometry disagrees")
+    if not _same_device(cache, slots, nope, rope):
+        raise ValueError("MLA cache copy requires colocated tensors")
+    cache_bytes = rows * (cache.logical_bytes // prod(cache.shape[:-2]))
+    split_bytes = nope.logical_bytes + rope.logical_bytes
+    reads, writes = (
+        (split_bytes, cache_bytes) if scatter else (cache_bytes, split_bytes)
+    )
+    reads += slots.logical_bytes
+    return _logical_cost(
+        hbm_policy,
+        0,
+        reads,
+        writes,
+        rule=f"mla_cache_{'scatter' if scatter else 'gather'}.v1",
+        assumptions=(
+            "one combined cache row per slot lookup, counting each tensor's storage dtype",
+            "destination arguments are writes only; untouched rows and page gaps excluded",
+            "slot indices included; repeated slots counted per access without reading their values",
+            "casts, sanitization comparisons and index arithmetic have no model FLOPs",
+            "logical IO estimate excludes physical reloads and cache effects",
+        ),
+    )
 
 
 def _flash_mla(op: OpRecord, *, hbm_policy: str) -> OpCost:
@@ -678,115 +655,102 @@ def _varlen_attention(op: OpRecord, *, hbm_policy: str) -> OpCost:
     )
 
 
-@dataclass(frozen=True)
-class AttentionStateMergeCost:
+def _attention_state_merge(op: OpRecord, *, hbm_policy: str) -> OpCost:
     """Merge two attention outputs and their FP32 log normalizers."""
-
-    hbm_policy: str
-
-    def __call__(self, op: OpRecord) -> OpCost:
-        out_a, lse_a, out_b, lse_b, output, lse = _tensors(
-            op,
-            "attention merge tensor",
-            "out_a",
-            "lse_a",
-            "out_b",
-            "lse_b",
-            outputs=_PAIR,
+    out_a, lse_a, out_b, lse_b, output, lse = _tensors(
+        op,
+        "attention merge tensor",
+        "out_a",
+        "lse_a",
+        "out_b",
+        "lse_b",
+        outputs=_PAIR,
+    )
+    if (
+        len(out_a.shape) != 3
+        or min(out_a.shape) < 1
+        or any(t.shape != out_a.shape for t in (out_b, output))
+        or any(t.shape != out_a.shape[:2] for t in (lse_a, lse_b, lse))
+    ):
+        raise ValueError("Attention merge requires values[T,H,D] and LSE[T,H]")
+    if (
+        out_a.dtype not in _HALF_DTYPES
+        or any(t.dtype != out_a.dtype for t in (out_b, output))
+        or any(t.dtype != "torch.float32" for t in (lse_a, lse_b, lse))
+        or not _same_device(out_a, out_b, output, lse_a, lse_b, lse)
+    ):
+        raise ValueError(
+            "Attention merge requires colocated FP16/BF16 values and FP32 LSE"
         )
+    reads = sum(t.logical_bytes for t in (out_a, lse_a, out_b, lse_b))
+    writes = output.logical_bytes + lse.logical_bytes
+    return _logical_cost(
+        hbm_policy,
+        3 * prod(output.shape),
+        reads,
+        writes,
+        rule="attention_merge_state.v1",
+        assumptions=(
+            "two multiplies and one add per output value with normalized row weights",
+            "weight formation, normalization division, exp/log and LSE arithmetic excluded",
+            "both partial values and LSEs read once; merged values and LSE written once",
+            "in-place output is a write to existing inputs, not an additional read",
+            "FP32 weighted value arithmetic selects the FP32 SIMT reference peak",
+            "logical IO estimate excludes physical reloads and cache effects",
+        ),
+        compute_type=_fp32_simt(op, out_a),
+    )
+
+
+def _rmsnorm(op: OpRecord, *, hbm_policy: str, parallel: bool) -> OpCost:
+    """Count logical reads and writes, including aliased outputs."""
+    if parallel:
+        tensors = [
+            _tensors(
+                op,
+                "RMSNorm tensor",
+                f"input{i}",
+                f"weight{i}",
+                f"output{i}",
+                outputs=(),
+            )
+            for i in (1, 2)
+        ]
+    else:
+        tensors = [_tensors(op, "RMSNorm tensor", "input", "weight")]
+    first = tensors[0][0]
+    elements = reads = writes = 0
+    for x, weight, output in tensors:
         if (
-            len(out_a.shape) != 3
-            or min(out_a.shape) < 1
-            or any(t.shape != out_a.shape for t in (out_b, output))
-            or any(t.shape != out_a.shape[:2] for t in (lse_a, lse_b, lse))
-        ):
-            raise ValueError("Attention merge requires values[T,H,D] and LSE[T,H]")
-        if (
-            out_a.dtype not in _HALF_DTYPES
-            or any(t.dtype != out_a.dtype for t in (out_b, output))
-            or any(t.dtype != "torch.float32" for t in (lse_a, lse_b, lse))
-            or not _same_device(out_a, out_b, output, lse_a, lse_b, lse)
+            len(x.shape) not in ((2,) if parallel else (2, 3))
+            or not all(dim > 0 for dim in x.shape)
+            or weight.shape != (x.shape[-1],)
+            or output.shape != x.shape
+            or x.shape[:-1] != first.shape[:-1]
         ):
             raise ValueError(
-                "Attention merge requires colocated FP16/BF16 values and FP32 LSE"
+                "RMSNorm requires matching rows, output and last-dimension weight"
             )
-        reads = sum(t.logical_bytes for t in (out_a, lse_a, out_b, lse_b))
-        writes = output.logical_bytes + lse.logical_bytes
-        return _logical_cost(
-            self.hbm_policy,
-            3 * prod(output.shape),
-            reads,
-            writes,
-            rule="attention_merge_state.v1",
-            assumptions=(
-                "two multiplies and one add per output value with normalized row weights",
-                "weight formation, normalization division, exp/log and LSE arithmetic excluded",
-                "both partial values and LSEs read once; merged values and LSE written once",
-                "in-place output is a write to existing inputs, not an additional read",
-                "FP32 weighted value arithmetic selects the FP32 SIMT reference peak",
-                "logical IO estimate excludes physical reloads and cache effects",
-            ),
-            compute_type=_fp32_simt(op, out_a),
-        )
-
-
-@dataclass(frozen=True)
-class RMSNormCost:
-    """Count logical reads and writes, including aliased outputs."""
-
-    hbm_policy: str
-    parallel: bool
-
-    def __call__(self, op: OpRecord) -> OpCost:
-        if self.parallel:
-            tensors = [
-                _tensors(
-                    op,
-                    "RMSNorm tensor",
-                    f"input{i}",
-                    f"weight{i}",
-                    f"output{i}",
-                    outputs=(),
-                )
-                for i in (1, 2)
-            ]
-        else:
-            tensors = [_tensors(op, "RMSNorm tensor", "input", "weight")]
-        first = tensors[0][0]
-        elements = reads = writes = 0
-        for x, weight, output in tensors:
-            if (
-                len(x.shape) not in ((2,) if self.parallel else (2, 3))
-                or not all(dim > 0 for dim in x.shape)
-                or weight.shape != (x.shape[-1],)
-                or output.shape != x.shape
-                or x.shape[:-1] != first.shape[:-1]
-            ):
-                raise ValueError(
-                    "RMSNorm requires matching rows, output and last-dimension weight"
-                )
-            if not _native_group(first, x, weight, output):
-                raise ValueError(
-                    "RMSNorm requires colocated matching FP16/BF16 tensors"
-                )
-            elements += prod(x.shape)
-            reads += x.logical_bytes + weight.logical_bytes
-            writes += output.logical_bytes
-        return _logical_cost(
-            self.hbm_policy,
-            4 * elements,
-            reads,
-            writes,
-            rule="rmsnorm_fused_parallel.v1" if self.parallel else "rmsnorm.v1",
-            assumptions=(
-                "4*N nominal RMSNorm FLOPs: square, sum, normalize and weight multiply",
-                "per-row scalars, rsqrt, dtype conversions and reduction padding excluded",
-                "FP32 arithmetic selects the FP32 SIMT reference peak, not the storage dtype peak",
-                "one input/weight read and output write; in-place output is not an extra input",
-                "logical IO estimate excludes physical reloads and cache effects",
-            ),
-            compute_type=_fp32_simt(op, first),
-        )
+        if not _native_group(first, x, weight, output):
+            raise ValueError("RMSNorm requires colocated matching FP16/BF16 tensors")
+        elements += prod(x.shape)
+        reads += x.logical_bytes + weight.logical_bytes
+        writes += output.logical_bytes
+    return _logical_cost(
+        hbm_policy,
+        4 * elements,
+        reads,
+        writes,
+        rule="rmsnorm_fused_parallel.v1" if parallel else "rmsnorm.v1",
+        assumptions=(
+            "4*N nominal RMSNorm FLOPs: square, sum, normalize and weight multiply",
+            "per-row scalars, rsqrt, dtype conversions and reduction padding excluded",
+            "FP32 arithmetic selects the FP32 SIMT reference peak, not the storage dtype peak",
+            "one input/weight read and output write; in-place output is not an extra input",
+            "logical IO estimate excludes physical reloads and cache effects",
+        ),
+        compute_type=_fp32_simt(op, first),
+    )
 
 
 def _history_bytes(state: TensorDescription, channels: int, width: int) -> int:
@@ -794,108 +758,94 @@ def _history_bytes(state: TensorDescription, channels: int, width: int) -> int:
     return channels * (width - 1) * (state.logical_bytes // prod(state.shape))
 
 
-@dataclass(frozen=True)
-class CausalConv1dPrefillCost:
+def _causal_conv1d_prefill(op: OpRecord, *, hbm_policy: str) -> OpCost:
     """Count packed rows assuming initialized, nonempty histories. First chunks may cost less."""
+    x, weight, boundaries, output = _tensors(
+        op, "causal convolution tensor", "x", "weight", "query_start_loc"
+    )
+    if len(x.shape) != 2 or len(weight.shape) != 2:
+        raise ValueError("Causal convolution requires x[C,T] and weight[C,W]")
+    channels, tokens = x.shape
+    weight_channels, width = weight.shape
+    if channels != weight_channels or width < 1 or output.shape != x.shape:
+        raise ValueError("Causal convolution input, weight and output shapes differ")
+    if len(boundaries.shape) != 1 or boundaries.shape[0] < 1:
+        raise ValueError("Causal convolution requires sequence boundaries")
 
-    hbm_policy: str
-
-    def __call__(self, op: OpRecord) -> OpCost:
-        x, weight, boundaries, output = _tensors(
-            op, "causal convolution tensor", "x", "weight", "query_start_loc"
-        )
-        if len(x.shape) != 2 or len(weight.shape) != 2:
-            raise ValueError("Causal convolution requires x[C,T] and weight[C,W]")
-        channels, tokens = x.shape
-        weight_channels, width = weight.shape
-        if channels != weight_channels or width < 1 or output.shape != x.shape:
-            raise ValueError(
-                "Causal convolution input, weight and output shapes differ"
-            )
-        if len(boundaries.shape) != 1 or boundaries.shape[0] < 1:
-            raise ValueError("Causal convolution requires sequence boundaries")
-
-        state_bytes = 0
-        state = op.inputs.get("conv_states")
-        if state is not None:
-            if (
-                len(state.shape) != 3
-                or state.shape[1] != channels
-                or state.shape[2] < width - 1
-                or not prod(state.shape)
-            ):
-                raise ValueError("Causal convolution state shape does not match")
-            state_bytes = (boundaries.shape[0] - 1) * _history_bytes(
-                state, channels, width
-            )
-        read_bytes = _read_bytes(op, "x", "weight", "bias") + state_bytes
-        write_bytes = output.logical_bytes + state_bytes
-        compute_type = (
-            _fp32_simt(op, x)
-            if weight.device == x.device
-            and x.dtype in _FLOAT_DTYPES
-            and weight.dtype in _FLOAT_DTYPES
-            else None
-        )
-        return _logical_cost(
-            self.hbm_policy,
-            2 * tokens * channels * width,
-            read_bytes,
-            write_bytes,
-            rule="causal_conv1d_prefill.v1",
-            assumptions=(
-                "nominal depthwise convolution FLOPs; bias and SiLU excluded",
-                "packed channels include all Q/K/V projections",
-                "one input/weight read, output write and history read/write per sequence",
-                "history estimate assumes initialized nonempty sequences; device masks unknown",
-                "cache reuse, tile reloads and indexing metadata excluded from HBM estimate",
-                "FP32 accumulation normalized to the FP32 SIMT FMA reference peak",
-                "FP16/BF16 products may round before accumulation; MFU is not instruction-pipeline utilization",
-            ),
-            compute_type=compute_type,
-        )
-
-
-@dataclass(frozen=True)
-class GatedDeltaPrefillCost:
-    """Equivalent gated-delta recurrence over value-major [N,H,V,K] state."""
-
-    hbm_policy: str
-
-    def __call__(self, op: OpRecord) -> OpCost:
-        q, k, v, state, output, final_state = _tensors(
-            op, "gated-delta tensor", "q", "k", "v", "initial_state", outputs=_PAIR
-        )
-        if len(q.shape) != 3 or k.shape != q.shape or len(v.shape) != 3:
-            raise ValueError("Gated-delta scan requires packed q/k/v[T,H,D]")
-        tokens, heads, key_dim = q.shape
-        if v.shape[:2] != (tokens, heads) or output.shape != v.shape:
-            raise ValueError("Gated-delta value/output shapes do not match")
-        value_dim = v.shape[2]
+    state_bytes = 0
+    state = op.inputs.get("conv_states")
+    if state is not None:
         if (
-            len(state.shape) != 4
-            or state.shape[1:] != (heads, value_dim, key_dim)
-            or final_state.shape != state.shape
+            len(state.shape) != 3
+            or state.shape[1] != channels
+            or state.shape[2] < width - 1
+            or not prod(state.shape)
         ):
-            raise ValueError("Gated-delta scan requires value-major state[N,H,V,K]")
-        reads = _read_bytes(
-            op, "q", "k", "v", "g", "beta_logits", "A_log", "dt_bias", "initial_state"
-        )
-        writes = output.logical_bytes + final_state.logical_bytes
-        return _logical_cost(
-            self.hbm_policy,
-            tokens * heads * (7 * key_dim * value_dim + value_dim),
-            reads,
-            writes,
-            rule="gated_delta_prefill.v1",
-            assumptions=(
-                "equivalent recurrence FLOPs; chunk factorization and recomputation excluded",
-                "per token/head: K*V decay, 2*K*V prediction, V subtraction, 2*K*V update, 2*K*V readout",
-                "normalization, nonlinear gates and featurewise beta scaling excluded",
-                "one boundary input read and output write; intermediate chunk buffers excluded",
-                "mixed-precision implementation; storage dtype does not select one compute peak",
-            ),
-        )
+            raise ValueError("Causal convolution state shape does not match")
+        state_bytes = (boundaries.shape[0] - 1) * _history_bytes(state, channels, width)
+    read_bytes = _read_bytes(op, "x", "weight", "bias") + state_bytes
+    write_bytes = output.logical_bytes + state_bytes
+    compute_type = (
+        _fp32_simt(op, x)
+        if weight.device == x.device
+        and x.dtype in _FLOAT_DTYPES
+        and weight.dtype in _FLOAT_DTYPES
+        else None
+    )
+    return _logical_cost(
+        hbm_policy,
+        2 * tokens * channels * width,
+        read_bytes,
+        write_bytes,
+        rule="causal_conv1d_prefill.v1",
+        assumptions=(
+            "nominal depthwise convolution FLOPs; bias and SiLU excluded",
+            "packed channels include all Q/K/V projections",
+            "one input/weight read, output write and history read/write per sequence",
+            "history estimate assumes initialized nonempty sequences; device masks unknown",
+            "cache reuse, tile reloads and indexing metadata excluded from HBM estimate",
+            "FP32 accumulation normalized to the FP32 SIMT FMA reference peak",
+            "FP16/BF16 products may round before accumulation; MFU is not instruction-pipeline utilization",
+        ),
+        compute_type=compute_type,
+    )
+
+
+def _gated_delta_prefill(op: OpRecord, *, hbm_policy: str) -> OpCost:
+    """Equivalent gated-delta recurrence over value-major [N,H,V,K] state."""
+    q, k, v, state, output, final_state = _tensors(
+        op, "gated-delta tensor", "q", "k", "v", "initial_state", outputs=_PAIR
+    )
+    if len(q.shape) != 3 or k.shape != q.shape or len(v.shape) != 3:
+        raise ValueError("Gated-delta scan requires packed q/k/v[T,H,D]")
+    tokens, heads, key_dim = q.shape
+    if v.shape[:2] != (tokens, heads) or output.shape != v.shape:
+        raise ValueError("Gated-delta value/output shapes do not match")
+    value_dim = v.shape[2]
+    if (
+        len(state.shape) != 4
+        or state.shape[1:] != (heads, value_dim, key_dim)
+        or final_state.shape != state.shape
+    ):
+        raise ValueError("Gated-delta scan requires value-major state[N,H,V,K]")
+    reads = _read_bytes(
+        op, "q", "k", "v", "g", "beta_logits", "A_log", "dt_bias", "initial_state"
+    )
+    writes = output.logical_bytes + final_state.logical_bytes
+    return _logical_cost(
+        hbm_policy,
+        tokens * heads * (7 * key_dim * value_dim + value_dim),
+        reads,
+        writes,
+        rule="gated_delta_prefill.v1",
+        assumptions=(
+            "equivalent recurrence FLOPs; chunk factorization and recomputation excluded",
+            "per token/head: K*V decay, 2*K*V prediction, V subtraction, 2*K*V update, 2*K*V readout",
+            "normalization, nonlinear gates and featurewise beta scaling excluded",
+            "one boundary input read and output write; intermediate chunk buffers excluded",
+            "mixed-precision implementation; storage dtype does not select one compute peak",
+        ),
+    )
 
 
 @dataclass(frozen=True)
@@ -1150,239 +1100,229 @@ def _simt_component(flops, contract, proven, missing_reason):
     )
 
 
-@dataclass(frozen=True)
-class SmallOpCost:
+def _small_op(op: OpRecord, *, hbm_policy: str) -> OpCost:
     """Exact small source boundaries; comparisons/indices have zero model FLOPs."""
-
-    hbm_policy: str
-
-    def __call__(self, op: OpRecord) -> OpCost:
-        try:
-            rule, a = op.cost_rule, op.scalar_args
-            f = 0
-            components = None
-            assumptions = (
-                "logical boundary tensor regions once; not measured HBM traffic",
+    try:
+        rule, a = op.cost_rule, op.scalar_args
+        f = 0
+        components = None
+        assumptions = (
+            "logical boundary tensor regions once; not measured HBM traffic",
+        )
+        if rule == "silu_mul.v1":
+            x, y = op.inputs["x"], op.outputs["return"]
+            if (
+                len(x.shape) != 2
+                or x.shape[-1] % 2
+                or x.dtype != "torch.bfloat16"
+                or y.shape != (x.shape[0], x.shape[1] // 2)
+                or y.dtype != x.dtype
+                or a.get("limit") is not None
+                or op.autocast_enabled
+                or not x.device.startswith("cuda:")
+                or y.device != x.device
+                or any(alias != "return=out" for alias in a.get("output_aliases", ()))
+            ):
+                raise ValueError(
+                    "Only unclamped CUDA BF16 SwiGLU with a separate output is modeled"
+                )
+            f = 2 * prod(y.shape)
+            reads, writes = x.logical_bytes, y.logical_bytes
+            contract = a.get("activation_engine_contract")
+            components = _simt_component(
+                f,
+                contract,
+                contract == "flashinfer.silu.float.b2.v1",
+                "SwiGLU exact installed source and loaded activation artifact proof unavailable",
             )
-            if rule == "silu_mul.v1":
-                x, y = op.inputs["x"], op.outputs["return"]
-                if (
-                    len(x.shape) != 2
-                    or x.shape[-1] % 2
-                    or x.dtype != "torch.bfloat16"
-                    or y.shape != (x.shape[0], x.shape[1] // 2)
-                    or y.dtype != x.dtype
-                    or a.get("limit") is not None
-                    or op.autocast_enabled
-                    or not x.device.startswith("cuda:")
-                    or y.device != x.device
-                    or any(
-                        alias != "return=out" for alias in a.get("output_aliases", ())
-                    )
-                ):
-                    raise ValueError(
-                        "Only unclamped CUDA BF16 SwiGLU with a separate output is modeled"
-                    )
-                f = 2 * prod(y.shape)
-                reads, writes = x.logical_bytes, y.logical_bytes
-                contract = a.get("activation_engine_contract")
-                components = _simt_component(
-                    f,
-                    contract,
-                    contract == "flashinfer.silu.float.b2.v1",
-                    "SwiGLU exact installed source and loaded activation artifact proof unavailable",
-                )
+            assumptions += (
+                "two useful gate/up products; sigmoid SFU/division implementation excluded; local J from actual x",
+            )
+        elif rule == "vocab_shard_embedding.v1":
+            weight, ids, y = _tensors(op, "embedding tensor", "weight", "indices")
+            values = op.tensor_values.get("indices")
+            begin, end = a["org_range"]
+            added_begin, added_end = a["added_range"]
+            padding = a["num_org_padding"]
+            if (
+                len(weight.shape) != 2
+                or len(ids.shape) != 1
+                or values is None
+                or len(values) != prod(ids.shape)
+                or y.shape != (*ids.shape, weight.shape[1])
+                or weight.dtype != y.dtype
+                or not weight.device.startswith("cuda:")
+                or not _same_device(weight, ids, y)
+                or weight.stride[-1] != 1
+                or min(begin, added_begin, padding) < 0
+                or end < begin
+                or added_end < added_begin
+            ):
+                raise ValueError("Actual vocabulary shard indices/layout unavailable")
+            offset = added_begin - (end - begin) - padding
+            rows = {
+                v - begin if begin <= v < end else v - offset
+                for v in values
+                if begin <= v < end or added_begin <= v < added_end
+            }
+            if any(not 0 <= r < weight.shape[0] for r in rows):
+                raise ValueError("Vocabulary row outside recorded table")
+            reads = ids.logical_bytes + len(rows) * weight.shape[1] * (
+                weight.logical_bytes // prod(weight.shape)
+            )
+            writes = y.logical_bytes
+            assumptions += (
+                "actual unique local table-row working set; invalid/nonlocal rows write zero; allocated table capacity excluded",
+            )
+        elif rule == "distributed_argmax.v1":
+            logits, y, ids = _tensors(op, "argmax tensor", "logits", outputs=_PAIR)
+            m, _ = logits.shape
+            if (
+                not (y.shape == ids.shape == (m,))
+                or ids.dtype != "torch.int64"
+                or a["state.world_size"] < 1
+            ):
+                raise ValueError("Distributed argmax output/rank metadata mismatch")
+            reads = logits.logical_bytes
+            writes = y.logical_bytes + ids.logical_bytes
+            assumptions += (
+                "comparisons/integer IDs are zero model floating arithmetic; NVLS peer/synchronization IO not inferred from buffer capacity",
+            )
+            if a["state.world_size"] > 1:
                 assumptions += (
-                    "two useful gate/up products; sigmoid SFU/division implementation excluded; local J from actual x",
+                    "logical_io_once counts only boundary logits and returned values/IDs; NVLS protocol, synchronization workspace and reload physical traffic excluded",
+                    "comm_unavailable_reason: distributed argmax NVLS traffic unmodeled; no AllReduce payload inferred",
                 )
-            elif rule == "vocab_shard_embedding.v1":
-                weight, ids, y = _tensors(op, "embedding tensor", "weight", "indices")
-                values = op.tensor_values.get("indices")
-                begin, end = a["org_range"]
-                added_begin, added_end = a["added_range"]
-                padding = a["num_org_padding"]
-                if (
-                    len(weight.shape) != 2
-                    or len(ids.shape) != 1
-                    or values is None
-                    or len(values) != prod(ids.shape)
-                    or y.shape != (*ids.shape, weight.shape[1])
-                    or weight.dtype != y.dtype
-                    or not weight.device.startswith("cuda:")
-                    or not _same_device(weight, ids, y)
-                    or weight.stride[-1] != 1
-                    or min(begin, added_begin, padding) < 0
-                    or end < begin
-                    or added_end < added_begin
-                ):
-                    raise ValueError(
-                        "Actual vocabulary shard indices/layout unavailable"
-                    )
-                offset = added_begin - (end - begin) - padding
-                rows = {
-                    v - begin if begin <= v < end else v - offset
-                    for v in values
-                    if begin <= v < end or added_begin <= v < added_end
-                }
-                if any(not 0 <= r < weight.shape[0] for r in rows):
-                    raise ValueError("Vocabulary row outside recorded table")
-                reads = ids.logical_bytes + len(rows) * weight.shape[1] * (
-                    weight.logical_bytes // prod(weight.shape)
+        elif rule in {"integer_mask_ids.v1", "integer_special_mask.v1"}:
+            ids = op.inputs["input_ids"]
+            safe_ids = rule == "integer_mask_ids.v1"
+            if safe_ids:
+                mask, safe = op.outputs["return[0]"], op.outputs["return[1]"]
+                valid = safe.shape == ids.shape and safe.dtype == ids.dtype
+                reads = ids.logical_bytes
+                writes = sum(t.logical_bytes for t in op.outputs.values())
+            else:
+                special, mask = op.inputs["special_token_ids"], op.outputs["return"]
+                valid = len(special.shape) == 1 and special.dtype == "torch.int32"
+                reads = ids.logical_bytes + special.logical_bytes
+                writes = mask.logical_bytes
+            if (
+                len(ids.shape) != 1
+                or ids.dtype not in _INDEX_DTYPES
+                or mask.shape != ids.shape
+                or mask.dtype != "torch.bool"
+                or not valid
+                or a["vocab_size"] < 1
+            ):
+                role = "Safe-ID" if safe_ids else "Special-ID mask"
+                raise ValueError(f"{role} source tensor geometry/dtype mismatch")
+        elif rule == "mask_word.v1":
+            word, invalid = op.inputs["word"], op.inputs["invalid"]
+            if (
+                len(word.shape) != 2
+                or invalid.shape != (word.shape[0],)
+                or invalid.dtype != "torch.bool"
+                or word.device != invalid.device
+            ):
+                raise ValueError("Word-mask source tensor geometry/dtype mismatch")
+            if "return=word" not in a.get("output_aliases", ()):
+                raise ValueError("Mask-word source must return its in-place input")
+            reads = word.logical_bytes + invalid.logical_bytes
+            writes = word.logical_bytes
+        elif rule == "longcat_residual_add.v1":
+            x, shared, y = _tensors(op, "residual tensor", "output", "shared")
+            if (
+                len(x.shape) != 2
+                or not (x.shape == shared.shape == y.shape)
+                or not (x.dtype == shared.dtype == y.dtype == "torch.bfloat16")
+                or not (x.device == shared.device == y.device)
+                or a.get("output_aliases")
+                or a.get("combine_order") not in {"rank", "slot"}
+                or op.autocast_enabled
+            ):
+                raise ValueError(
+                    "Routed/shared add requires matching BF16 partial tensors and no alias"
                 )
-                writes = y.logical_bytes
-                assumptions += (
-                    "actual unique local table-row working set; invalid/nonlocal rows write zero; allocated table capacity excluded",
+            f = prod(x.shape)
+            reads, writes = x.logical_bytes + shared.logical_bytes, y.logical_bytes
+            contract = a.get("pytorch_add_engine_contract")
+            components = _simt_component(
+                f,
+                contract,
+                contract == "torch.bf16_add.sm90.vector8.b2.v1"
+                and x.shape == (1, 4096),
+                "BF16 add exact loaded SM90 vector8 source/artifact proof unavailable",
+            )
+            assumptions += (
+                "one add per actual local element; PyTorch BF16 storage does not establish arithmetic engine",
+            )
+        elif rule == "sampling_broadcast.v1":
+            tensor = op.inputs["tensor"]
+            ranks = a["ranks"]
+            if len(set(ranks)) != len(ranks) or a["src"] not in ranks:
+                raise ValueError("Sampling broadcast source/group mismatch")
+            traffic = CollectiveTraffic(
+                "broadcast",
+                tensor.logical_bytes,
+                len(ranks),
+                "ranks=" + ",".join(str(rank) for rank in ranks),
+            )
+            return OpCost(
+                0,
+                None,
+                tensor.logical_bytes,
+                tensor.logical_bytes,
+                None,
+                rule,
+                (
+                    "sampling support outside Model; Broadcast normalized payload uses its own NCCL-tests factor1, never AllReduce factor",
+                    "backend transport/placement unproven; no communication capacity normalization",
+                ),
+                communication=traffic,
+            )
+        elif rule == "sampling_support.v1":
+            if op.op_name == "sampling.verify_chain_greedy":
+                reads = sum(
+                    op.inputs[n].logical_bytes for n in ("candidates", "target_predict")
                 )
-            elif rule == "distributed_argmax.v1":
-                logits, y, ids = _tensors(op, "argmax tensor", "logits", outputs=_PAIR)
-                m, _ = logits.shape
-                if (
-                    not (y.shape == ids.shape == (m,))
-                    or ids.dtype != "torch.int64"
-                    or a["state.world_size"] < 1
-                ):
-                    raise ValueError("Distributed argmax output/rank metadata mismatch")
-                reads = logits.logical_bytes
-                writes = y.logical_bytes + ids.logical_bytes
-                assumptions += (
-                    "comparisons/integer IDs are zero model floating arithmetic; NVLS peer/synchronization IO not inferred from buffer capacity",
+                writes = sum(
+                    op.inputs[n].logical_bytes
+                    for n in ("predicts", "accept_index", "accept_token_num")
                 )
-                if a["state.world_size"] > 1:
-                    assumptions += (
-                        "logical_io_once counts only boundary logits and returned values/IDs; NVLS protocol, synchronization workspace and reload physical traffic excluded",
-                        "comm_unavailable_reason: distributed argmax NVLS traffic unmodeled; no AllReduce payload inferred",
-                    )
-            elif rule in {"integer_mask_ids.v1", "integer_special_mask.v1"}:
-                ids = op.inputs["input_ids"]
-                safe_ids = rule == "integer_mask_ids.v1"
-                if safe_ids:
-                    mask, safe = op.outputs["return[0]"], op.outputs["return[1]"]
-                    valid = safe.shape == ids.shape and safe.dtype == ids.dtype
-                    reads = ids.logical_bytes
-                    writes = sum(t.logical_bytes for t in op.outputs.values())
-                else:
-                    special, mask = op.inputs["special_token_ids"], op.outputs["return"]
-                    valid = len(special.shape) == 1 and special.dtype == "torch.int32"
-                    reads = ids.logical_bytes + special.logical_bytes
-                    writes = mask.logical_bytes
-                if (
-                    len(ids.shape) != 1
-                    or ids.dtype not in _INDEX_DTYPES
-                    or mask.shape != ids.shape
-                    or mask.dtype != "torch.bool"
-                    or not valid
-                    or a["vocab_size"] < 1
-                ):
-                    role = "Safe-ID" if safe_ids else "Special-ID mask"
-                    raise ValueError(f"{role} source tensor geometry/dtype mismatch")
-            elif rule == "mask_word.v1":
-                word, invalid = op.inputs["word"], op.inputs["invalid"]
-                if (
-                    len(word.shape) != 2
-                    or invalid.shape != (word.shape[0],)
-                    or invalid.dtype != "torch.bool"
-                    or word.device != invalid.device
-                ):
-                    raise ValueError("Word-mask source tensor geometry/dtype mismatch")
-                if "return=word" not in a.get("output_aliases", ()):
-                    raise ValueError("Mask-word source must return its in-place input")
-                reads = word.logical_bytes + invalid.logical_bytes
-                writes = word.logical_bytes
-            elif rule == "longcat_residual_add.v1":
-                x, shared, y = _tensors(op, "residual tensor", "output", "shared")
-                if (
-                    len(x.shape) != 2
-                    or not (x.shape == shared.shape == y.shape)
-                    or not (x.dtype == shared.dtype == y.dtype == "torch.bfloat16")
-                    or not (x.device == shared.device == y.device)
-                    or a.get("output_aliases")
-                    or a.get("combine_order") not in {"rank", "slot"}
-                    or op.autocast_enabled
-                ):
-                    raise ValueError(
-                        "Routed/shared add requires matching BF16 partial tensors and no alias"
-                    )
-                f = prod(x.shape)
-                reads, writes = x.logical_bytes + shared.logical_bytes, y.logical_bytes
-                contract = a.get("pytorch_add_engine_contract")
-                components = _simt_component(
-                    f,
-                    contract,
-                    contract == "torch.bf16_add.sm90.vector8.b2.v1"
-                    and x.shape == (1, 4096),
-                    "BF16 add exact loaded SM90 vector8 source/artifact proof unavailable",
-                )
-                assumptions += (
-                    "one add per actual local element; PyTorch BF16 storage does not establish arithmetic engine",
-                )
-            elif rule == "sampling_broadcast.v1":
-                tensor = op.inputs["tensor"]
-                ranks = a["ranks"]
-                if len(set(ranks)) != len(ranks) or a["src"] not in ranks:
-                    raise ValueError("Sampling broadcast source/group mismatch")
-                traffic = CollectiveTraffic(
-                    "broadcast",
-                    tensor.logical_bytes,
-                    len(ranks),
-                    "ranks=" + ",".join(str(rank) for rank in ranks),
-                )
+            elif op.op_name == "sampling.increment_accept_lengths":
+                reads = writes = op.inputs["accept_length"].logical_bytes
+            elif op.op_name == "sampling.apply_stop_conditions":
+                # The slot-indexed source pool is not the working set.
                 return OpCost(
                     0,
                     None,
-                    tensor.logical_bytes,
-                    tensor.logical_bytes,
+                    op.inputs["req_pool_indices"].logical_bytes,
+                    0,
                     None,
                     rule,
                     (
-                        "sampling support outside Model; Broadcast normalized payload uses its own NCCL-tests factor1, never AllReduce factor",
-                        "backend transport/placement unproven; no communication capacity normalization",
+                        "named active sampling support outside Model; no model floating arithmetic",
+                        "slot-indexed stop-state IO unavailable; recorded bytes only a known index subtotal, never pool capacity",
                     ),
-                    communication=traffic,
-                )
-            elif rule == "sampling_support.v1":
-                if op.op_name == "sampling.verify_chain_greedy":
-                    reads = sum(
-                        op.inputs[n].logical_bytes
-                        for n in ("candidates", "target_predict")
-                    )
-                    writes = sum(
-                        op.inputs[n].logical_bytes
-                        for n in ("predicts", "accept_index", "accept_token_num")
-                    )
-                elif op.op_name == "sampling.increment_accept_lengths":
-                    reads = writes = op.inputs["accept_length"].logical_bytes
-                elif op.op_name == "sampling.apply_stop_conditions":
-                    # The slot-indexed source pool is not the working set.
-                    return OpCost(
-                        0,
-                        None,
-                        op.inputs["req_pool_indices"].logical_bytes,
-                        0,
-                        None,
-                        rule,
-                        (
-                            "named active sampling support outside Model; no model floating arithmetic",
-                            "slot-indexed stop-state IO unavailable; recorded bytes only a known index subtotal, never pool capacity",
-                        ),
-                    )
-                else:
-                    raise ValueError("Unsupported named sampling support source")
-                assumptions += (
-                    "named active sampling support outside Model; integer verification/update contributes zero model FLOPs",
                 )
             else:
-                raise ValueError("Unknown small-op contract")
-            return _logical_cost(
-                self.hbm_policy,
-                f,
-                reads,
-                writes,
-                rule=rule,
-                assumptions=assumptions,
-                compute_components=components,
+                raise ValueError("Unsupported named sampling support source")
+            assumptions += (
+                "named active sampling support outside Model; integer verification/update contributes zero model FLOPs",
             )
-        except (KeyError, TypeError, IndexError, ZeroDivisionError) as error:
-            raise ValueError(f"Small-op metadata unavailable: {error}") from error
+        else:
+            raise ValueError("Unknown small-op contract")
+        return _logical_cost(
+            hbm_policy,
+            f,
+            reads,
+            writes,
+            rule=rule,
+            assumptions=assumptions,
+            compute_components=components,
+        )
+    except (KeyError, TypeError, IndexError, ZeroDivisionError) as error:
+        raise ValueError(f"Small-op metadata unavailable: {error}") from error
 
 
 def default_cost_registry(*, hbm_policy: str) -> CostRegistry:
@@ -1400,11 +1340,14 @@ def _check_hbm_policy(hbm_policy):
 
 def register_compute_costs(registry: CostRegistry, *, hbm_policy: str) -> None:
     """Register CPU cost rules. Only explicit engine evidence selects a compute peak."""
-    from tokenspeed_kernel.profile_costs_core_fusion_op import register_graph_costs
+    from tokenspeed_kernel.profile_costs_core_fusion_op import (
+        grouped_expert_cost,
+        mla_decode_cost,
+        mla_projection_cost,
+    )
 
     _check_hbm_policy(hbm_policy)
-    register_graph_costs(registry, hbm_policy=hbm_policy)
-    small = SmallOpCost(hbm_policy)
+    small = partial(_small_op, hbm_policy=hbm_policy)
     for name in (
         "silu_mul",
         "vocab_shard_embedding",
@@ -1418,26 +1361,30 @@ def register_compute_costs(registry: CostRegistry, *, hbm_policy: str) -> None:
     ):
         registry.register(f"{name}.v1", small)
 
-    conv = CausalConv1dUpdateCost(hbm_policy)
     for name, rule in (
-        ("torch_mm.v1", partial(_dense_projection, ndim=2, hbm_policy=hbm_policy)),
-        ("torch_bmm.v1", partial(_dense_projection, ndim=3, hbm_policy=hbm_policy)),
-        ("fp8_block_mm.v1", BlockScaledMatmulCost(hbm_policy)),
-        ("fp8_token_group_128.v1", FP8TokenGroupQuantCost(hbm_policy)),
-        ("mla_nope_prologue.v1", MLANoPEPrologueCost(hbm_policy)),
-        ("mla_cache_scatter.v1", MLACacheCopyCost(hbm_policy, scatter=True)),
-        ("mla_cache_gather.v1", MLACacheCopyCost(hbm_policy, scatter=False)),
-        ("flashmla_decode.v1", partial(_flash_mla, hbm_policy=hbm_policy)),
-        ("attention_varlen.v1", partial(_varlen_attention, hbm_policy=hbm_policy)),
-        ("attention_merge_state.v1", AttentionStateMergeCost(hbm_policy)),
-        ("rmsnorm.v1", RMSNormCost(hbm_policy, parallel=False)),
-        ("rmsnorm_fused_parallel.v1", RMSNormCost(hbm_policy, parallel=True)),
-        ("causal_conv1d_update.v2", conv),
-        ("causal_conv1d_update.v3", conv),
-        ("causal_conv1d_prefill.v1", CausalConv1dPrefillCost(hbm_policy)),
-        ("gated_delta_prefill.v1", GatedDeltaPrefillCost(hbm_policy)),
+        ("mla_decode.v2", mla_decode_cost),
+        ("mla_project_value.v2", mla_projection_cost),
+        ("grouped_experts.v2", grouped_expert_cost),
+        ("torch_mm.v1", partial(_dense_projection, ndim=2)),
+        ("torch_bmm.v1", partial(_dense_projection, ndim=3)),
+        ("fp8_block_mm.v1", _block_scaled_matmul),
+        ("fp8_token_group_128.v1", _fp8_token_group_quant),
+        ("mla_nope_prologue.v1", _mla_nope_prologue),
+        ("mla_cache_scatter.v1", partial(_mla_cache_copy, scatter=True)),
+        ("mla_cache_gather.v1", partial(_mla_cache_copy, scatter=False)),
+        ("flashmla_decode.v1", _flash_mla),
+        ("attention_varlen.v1", _varlen_attention),
+        ("attention_merge_state.v1", _attention_state_merge),
+        ("rmsnorm.v1", partial(_rmsnorm, parallel=False)),
+        ("rmsnorm_fused_parallel.v1", partial(_rmsnorm, parallel=True)),
+        ("causal_conv1d_prefill.v1", _causal_conv1d_prefill),
+        ("gated_delta_prefill.v1", _gated_delta_prefill),
     ):
-        registry.register(name, rule)
+        registry.register(name, partial(rule, hbm_policy=hbm_policy))
+
+    conv = CausalConv1dUpdateCost(hbm_policy)
+    registry.register("causal_conv1d_update.v2", conv)
+    registry.register("causal_conv1d_update.v3", conv)
 
 
 @dataclass(frozen=True)

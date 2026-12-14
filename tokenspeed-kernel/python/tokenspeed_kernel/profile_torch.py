@@ -25,6 +25,7 @@ from __future__ import annotations
 from bisect import bisect_left
 from collections import defaultdict
 
+from tokenspeed_kernel.op_profile import PROFILE_METADATA_COPY_LABEL
 from tokenspeed_kernel.profile_utilization import (
     HardwareProfile,
     ScopeTiming,
@@ -43,6 +44,7 @@ def annotate_torch_trace(report: dict, trace: dict, hardware: HardwareProfile) -
     labels = {r["trace_label"] for r in report["ops"] + report["layers"]}
     scopes = {}
     launches = []
+    copies = []
     activity = defaultdict(list)
     for event in trace["traceEvents"]:
         if event["ph"] != "X":
@@ -53,6 +55,11 @@ def annotate_torch_trace(report: dict, trace: dict, hardware: HardwareProfile) -
             if event["name"] in scopes:
                 raise ValueError("Duplicate TokenSpeed scope in Torch trace")
             scopes[event["name"]] = event
+        elif (
+            category == "user_annotation"
+            and event["name"] == PROFILE_METADATA_COPY_LABEL
+        ):
+            copies.append(event)
         elif identity is not None:
             if category in ("cuda_runtime", "cuda_driver"):
                 launches.append(event)
@@ -69,12 +76,30 @@ def annotate_torch_trace(report: dict, trace: dict, hardware: HardwareProfile) -
         if (e["pid"], e["tid"]) in threads
     )
     times = [ts for ts, _ in launches]
+    # Metadata copies precede Op ranges but can fall inside Model/Layer ranges.
+    excluded = set()
+    for copy in copies:
+        if (copy["pid"], copy["tid"]) in threads:
+            start = copy["ts"]
+            end = start + copy["dur"]
+            excluded.update(
+                key
+                for _, key in launches[
+                    bisect_left(times, start) : bisect_left(times, end)
+                ]
+            )
     timings, spans = [], {}
     devices = set()
     for label, event in scopes.items():
         start, end = event["ts"], event["ts"] + event["dur"]
         window = launches[bisect_left(times, start) : bisect_left(times, end)]
-        gpu = [e for _, key in window for e in activity[key] if e["dur"] > 0]
+        gpu = [
+            e
+            for _, key in window
+            if key not in excluded
+            for e in activity[key]
+            if e["dur"] > 0
+        ]
         duration = 0
         if gpu:
             devices.update(e["pid"] for e in gpu)

@@ -35,7 +35,7 @@ from tokenspeed_kernel.profile_costs import (
     CollectiveCost,
     CollectiveTraffic,
     DenseMatmulCost,
-    register_compute_costs,
+    default_cost_registry,
 )
 from tokenspeed_kernel.profile_utilization import (
     HardwareProfile,
@@ -59,9 +59,7 @@ def _with_input(record, name, **changes):
 
 
 def _report(session, policy):
-    costs = CostRegistry()
-    register_compute_costs(costs, hbm_policy=policy)
-    return session.report(costs=costs)
+    return session.report(costs=default_cost_registry(hbm_policy=policy))
 
 
 def _analysis(session, index=0):
@@ -804,6 +802,9 @@ def test_torch_trace_projects_only_correlated_device_work(analysis_inputs):
         event("user_annotation", layer["trace_label"], 1, 20),
         event("user_annotation", op["trace_label"], 2, 17),
         event("user_annotation", other["trace_label"], 23, 22),
+        event("user_annotation", "Profiler integer metadata D2H", 1.1, 0.8),
+        event("cuda_runtime", "cudaMemcpyAsync", 1.2, 0.1, 10),
+        event("gpu_memcpy", "DtoH", 50, 30, 10),
         event("cuda_driver", "cuLaunchKernel", 3, 1, 11),
         event("cuda_runtime", "cudaMemsetAsync", 7, 1, 12),
         event("cuda_driver", "cuLaunchKernel", 26, 1, 13),
