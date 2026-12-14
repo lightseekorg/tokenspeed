@@ -1078,6 +1078,37 @@ A load-back's source is a published Host entry. L3 may return partial or
 missing objects before admission; publication requires complete rows and proven
 native retirement. The existing group matcher chooses the reusable boundary.
 
+### Calibrating byte codes for Host KV
+
+The calibration API in `runtime/cache/l2/huffman.py` models **byte values**,
+independently for keys and values. Each pool collects histograms indexed by
+kind, layer, byte channel and symbol. Submit completed write-back batches once,
+in order, with the number of valid pages and tokens per page. Padding and
+unused rows must be excluded. Calibration consumes counts on the CPU and does
+not retain request data or allocate device storage.
+
+`KVCalibrator.observe` returns `None` until the target page count is met. It
+includes the whole batch that crosses the threshold, then returns the same
+tables for the rest of the pool lifetime. Keep earlier writes readable as raw
+bytes. Never reinterpret an existing page with a newly built table. The pool
+geometry is fixed before calibration. Code lengths alone do not determine the
+space needed for aligned blocks, headers or overflow storage.
+
+For offline calibration, supply a uint8 NumPy array with axes
+`[page, K/V, layer, token, byte channel]`, keys first. For example, run
+
+```sh
+python -m tokenspeed.runtime.cache.l2.calibrate_kv pages.npy tables.npz --groups-per-kind 16
+```
+
+Choose at most one group per layer-channel pair and at most 128 per kind.
+The output contains a format version, the channel assignments and canonical
+code lengths. Load it with `HuffmanTables.load` using the expected layer and
+channel counts. Each group covers all 256 symbols, including unseen bytes.
+Sort by length and then byte value to reconstruct the canonical codes.
+The offline tool and the incremental API use the same builder. These APIs do
+not change the serving path or enable compressed transfers.
+
 ### Retraction image: two Host tiers, one executor, one ownership translation
 
 Retraction suspends a resident request instead of recomputing it: the
