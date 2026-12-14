@@ -145,7 +145,11 @@ run on the draft-tree path and share its requirements, with these limits:
   (`measure_run --max-bs`): a larger batch uses the largest measured one's
   costs. Speculative serving runs batches above 80 eagerly unless
   `--max-cudagraph-capture-size` is raised; `measure_run` keeps the default,
-  so its costs above 80 are eager ones.
+  so its costs above 80 are eager ones. On ROCm,
+  `TOKENSPEED_EAGLE_HARNESS_VERIFY_CAP=BS:WIDTH,...` (e.g. `16:4`) caps a
+  tree round's verify width by live batch size: the entry with the largest
+  `BS` not above the batch applies. Chains and device-chained (CUDA) tree
+  rounds verify the full window and ignore it with a warning.
 - Chains: `--speculative-eagle-topk 1` with `chain_intensity`, at most 15
   steps and 16 draft tokens, and at most 512 requests per rank (256 when
   measuring). The
