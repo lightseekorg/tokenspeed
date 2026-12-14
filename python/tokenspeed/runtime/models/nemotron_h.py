@@ -826,7 +826,7 @@ class NemotronHModel(nn.Module):
             mapping,
             config.num_hidden_layers,
         )
-        # Ascending blocks whose input a draft reads; num_hidden_layers means the final norm's.
+        # Ascending blocks whose input a draft reads; num_hidden_layers + 1 means the final norm's.
         self.layers_to_capture: list[int] = []
 
     def forward(
@@ -857,7 +857,11 @@ class NemotronHModel(nn.Module):
             self.norm.comm_manager,
             residual,
             ctx,
-            aux_hidden_states if len(self.layers) in self.layers_to_capture else None,
+            (
+                aux_hidden_states
+                if len(self.layers) + 1 in self.layers_to_capture
+                else None
+            ),
         )
         return hidden_states, aux_hidden_states
 
