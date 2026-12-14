@@ -564,12 +564,14 @@ def test_a_query_without_rows_returns_the_value_projections_output(
     """A rank without local rows under a query shard (it still joins every
     group's gather) and an empty query otherwise return
     ``value_projection.out``: the projection kernels take at least one row."""
-    backend = _backend(1, workspace_rows=11, index_k_format="fp8_scaled", qcp=sharded)
+    extend = (1, 1, 1)
+    # Three one-row requests leave a rank of the shard group without rows.
+    rank = _plan(0, extend=extend).row_counts.index(0)
+    backend = _backend(rank, workspace_rows=11, index_k_format="fp8_scaled", qcp=sharded)
     if sharded:
-        # One row per request: every row lands on rank 0.
-        plan = _plan(1, extend=(1, 1, 1))
+        plan = _plan(rank, extend=extend)
         assert plan.local_rows == 0
-        _init(backend, plan, extend=(1, 1, 1))
+        _init(backend, plan, extend=extend)
     layer = SimpleNamespace(
         layer_id=0,
         tp_q_head_num=2,
