@@ -1079,6 +1079,13 @@ router and do not depend on the FlashInfer package shipping its experimental
 kernel sources (release wheels omit them). Prepare/warm up before graph capture;
 no persistent activation tensors are cached per layer by this adapter.
 
+## Kimi-K3 shared-expert reduction
+
+With attention DP and TP, decode graphs start the shared-expert reduce-scatter
+after EP combine and overlap it with routed normalization and up projection.
+Decode warmup prepares both the standalone projection and the fused projection
+with residual addition used by eager forwards.
+
 ## Kimi-K3 MXFP4 MegaMoE (`flashinfer_cutedsl.py`)
 
 `flashinfer_mxfp4_situ_mega_moe_apply` (`solution="mega_moe"`) runs FlashInfer's
@@ -1095,8 +1102,12 @@ share one set of workspaces (`thirdparty/flashinfer/kimi_mega_moe.py`).
 A workspace's token capacity is a compile-time parameter; the live row count
 is not. Both MegaMoE runners use the runtime's startup tuning capacity.
 `MoELayer.input_buffers` prepares shared storage in the CPU-backed workspace
-region during warmup. MXFP4 compiles power-of-two capacities from 128 to that
+region during warmup. MXFP4 compiles power-of-two capacities from 64 to that
 bound over shared storage, with fixed region and counter offsets across variants.
+The 64- and 128-token buckets signal each input as soon as it is ready.
+They use 64-row expert tiles when the average number of routes per expert
+at capacity (`capacity * top_k * ep_size / num_experts`) is at most 32.
+Larger buckets keep FlashInfer's default tactics.
 Each variant is warmed before capture. The router writes IDs and scores directly
 into the selected capacity's buffers, and the quantizer writes MXFP8 values
 and scales there. Only unused route rows need masking; there is no routing-copy

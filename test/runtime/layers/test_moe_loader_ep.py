@@ -54,6 +54,25 @@ def test_kimi_k3_ep8_checkpoint_plan_owns_contiguous_112_experts(
     assert plan[-1].checkpoint_weight_name == f"experts.{last_global}.w2."
 
 
+def test_padded_weight_shards_cover_only_checkpoint_experts() -> None:
+    owned = []
+    for rank in range(24):
+        plan = _build_default_expert_plan(
+            _KIMI3_SCHEMA,
+            num_experts=896,
+            num_storage_slots=912,
+            ep_rank=rank,
+            ep_size=24,
+        )
+        for entry in plan:
+            assert entry.local_expert_id < 38
+            if entry.shard_id == "w1":
+                expert = 38 * rank + entry.local_expert_id
+                assert entry.checkpoint_weight_name == f"experts.{expert}.w1."
+                owned.append(expert)
+    assert owned == list(range(896))
+
+
 def test_checkpoint_plan_rejects_uneven_or_out_of_range_ep() -> None:
     with pytest.raises(ValueError, match="divide evenly"):
         _build_default_expert_plan(
