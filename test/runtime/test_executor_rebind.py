@@ -360,7 +360,16 @@ def test_every_drafter_declares_whether_it_refreshes_its_own_decode_metadata():
     fails at the prep instead of picking a path."""
     from tokenspeed.runtime.execution.drafter.dflash import DFlash
 
-    for name in ("deepseek_v41_dspark", "dflash", "dflash2", "dspark", "eagle", "mtp"):
+    for name in (
+        "deepseek_v41_dspark",
+        "dflash",
+        "dflash2",
+        "dflash2_domino",
+        "dspark",
+        "eagle",
+        "inkling2",
+        "mtp",
+    ):
         importlib.import_module(f"tokenspeed.runtime.execution.drafter.{name}")
 
     def _descendants(cls):
