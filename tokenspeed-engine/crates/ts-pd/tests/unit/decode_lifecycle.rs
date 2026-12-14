@@ -727,6 +727,32 @@ fn one_ranks_cancel_deadline_leaves_healthy_receives_running() {
                     [PdEvent::Stopped("retiring".into())]
                 );
                 assert!(!peer.has_in_flight());
+
+                // Only one rank has received the late ACK. Both must reject reuse.
+                if rank == 0 {
+                    peer.shared
+                        .state()
+                        .acknowledge_cancellation(42, &cache_id, 0);
+                }
+                assert_eq!(peer.shared.state().retiring.contains_key(&42), rank == 1);
+                peer.register("reuse", &bootstrap(stalled.port(), 42))
+                    .unwrap();
+                assert_eq!(
+                    peer.poll(&mut mesh, &group).unwrap(),
+                    [
+                        PdEvent::BootstrapFailed {
+                            rid: "reuse".into(),
+                            room: 42
+                        },
+                        PdEvent::Stopped("reuse".into()),
+                    ]
+                );
+                assert!(!peer.has_in_flight());
+                assert!(!peer.has_room(42));
+                let state = peer.shared.state();
+                assert_eq!(state.retiring.contains_key(&42), rank == 1);
+                assert!(!state.cancellations.contains_key(&42));
+                assert!(!state.admissions.contains_key(&42));
             });
         }
     });
@@ -923,9 +949,22 @@ fn timed_out_receive_retries_only_missing_targets_until_their_ack() {
     assert!(!peer.has_in_flight());
     assert!(peer.shared.state().admissions.is_empty());
     assert!(peer.shared.state().retiring.contains_key(&42));
-    assert!(peer
-        .register("reuse", &bootstrap(server.port(), 42))
-        .is_err());
+    peer.register("reuse", &bootstrap(server.port(), 42))
+        .unwrap();
+    assert!(peer.has_room(42));
+    assert_eq!(
+        peer.poll(&mut mesh, &group).unwrap(),
+        [
+            PdEvent::BootstrapFailed {
+                rid: "reuse".into(),
+                room: 42
+            },
+            PdEvent::Stopped("reuse".into()),
+        ]
+    );
+    assert!(!peer.has_room(42));
+    assert!(!peer.has_in_flight());
+    assert!(peer.shared.state().cancellations.is_empty());
     outbox.release_registration().unwrap();
     // No scheduler poll: the background control receiver owns further delivery.
     peer.shared
@@ -957,6 +996,65 @@ fn timed_out_receive_retries_only_missing_targets_until_their_ack() {
         )
         .unwrap();
     assert!(peer.poll(&mut mesh, &group).unwrap().is_empty());
+}
+
+#[test]
+fn retired_cancellation_counts_only_due_rounds_and_stops_at_the_limit() {
+    let native = NativeLibrary::new();
+    let (mut peer, outbox, mut mesh, group) = setup_with_retirement_timeout(
+        &native,
+        Duration::from_secs(60),
+        Duration::from_secs(60),
+        Some(Duration::from_millis(1)),
+        "tcp",
+    );
+    let (_writer, received, server) = prefill_node(None);
+    admit_for_retirement(&mut peer, &outbox, &mut mesh, &group, &server);
+    peer.cancel("retiring");
+    until_stopped(
+        &mut peer,
+        &mut mesh,
+        &group,
+        "retiring",
+        Duration::from_secs(3),
+    );
+    until(|| {
+        received
+            .try_iter()
+            .any(|frame| wire::is_cancellation(&frame))
+    });
+    {
+        let mut state = peer.shared.state();
+        let record = state.retiring.get_mut(&42).unwrap();
+        assert_eq!(record.retries_left, MAX_RETIREMENT_RETRIES);
+        record.retries_left = 2;
+        record.cancellation.last_send_at = Some(Instant::now());
+    }
+    peer.shared.retry_cancellations();
+    assert_eq!(peer.shared.state().retiring[&42].retries_left, 2);
+
+    for remaining in [1, 0] {
+        peer.shared
+            .state()
+            .retiring
+            .get_mut(&42)
+            .unwrap()
+            .cancellation
+            .last_send_at = None;
+        peer.shared.retry_cancellations();
+        until(|| {
+            received
+                .try_iter()
+                .any(|frame| wire::is_cancellation(&frame))
+        });
+        let state = peer.shared.state();
+        assert_eq!(
+            state.retiring.get(&42).map(|r| r.retries_left),
+            (remaining > 0).then_some(remaining)
+        );
+    }
+    peer.shared.retry_cancellations();
+    assert!(received.recv_timeout(Duration::from_millis(100)).is_err());
 }
 
 #[test]

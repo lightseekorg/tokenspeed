@@ -213,11 +213,11 @@ This wait is independent of the earlier receive timeout.
 acknowledges, or when this deadline expires. Decode ranks agree before reporting
 `Stopped`; the scheduler releases the request's KV after its remaining local
 forwards finish. A room that never advertised landing pages can retire locally.
-After retirement, Decode continues retrying cancellation to missing targets
-without retaining KV pages. It stops these retries after all acknowledgments,
-a cache identity change, or loss of the Prefill node. Acknowledged ranks are
-not retried. These notifications reduce missed cancellations; they do not make
-an expired deadline proof that remote writes stopped.
+After retirement, each Decode rank retries cancellation for up to 60 more
+rounds per room, at most once per second, without retaining KV pages. It
+contacts only unacknowledged targets and stops early on full acknowledgment,
+a cache identity change, or loss of the Prefill node. Exhausting the retries
+does not prove remote writes have stopped. Use a fresh room for every request.
 
 The timeout affects only that receive. It does not stop the Decode engine or
 replace the shared registration. The old

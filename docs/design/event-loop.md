@@ -233,7 +233,11 @@ round, grammar queue, EPD staging, or pause withholding) or tracked by
 only replica-identical loop state, never worker-thread state such as a prefill
 peer's cancellation tombstones, so every replica member makes the same decision;
 reusing a previously failed or cancelled room after retirement still fails in
-the prefill peer under its tombstone contract. `TransferPeer::register` enforces
+the prefill peer under its tombstone contract. If any Decode rank still has a
+cancellation retry record when a new request registers, the first replica poll
+rejects the new request with a bootstrap failure (409) and reports it stopped.
+No landing pages were admitted and the old cancellation continues independently.
+`TransferPeer::register` enforces
 the same uniqueness invariant at the peer boundary, and `abort_room` ignores
 rooms owned by another active request.
 
@@ -1651,10 +1655,12 @@ A timeout permits reuse without claiming that a missing remote writer stopped.
 After local retirement, a lightweight record continues cancellation delivery
 without holding the request or its pages. The control receiver retries only
 unacknowledged targets, even when the scheduler has no active requests. The
-record ends when every target acknowledges, the destination cache identity
-changes, or the bootstrap heartbeat declares that Prefill node lost. Until
-then, the same room cannot be registered as a new request. None of these
-best-effort retries makes timeout-based reuse a remote write fence.
+record ends after 60 additional attempts per room on each Decode rank, or
+earlier if every target acknowledges, the destination cache identity changes,
+or the bootstrap heartbeat declares that Prefill node lost. A round counts
+at most once per second, even when the queue is full. The retry limit does
+not affect the wait before retirement. Dropping the record provides no
+remote write fence. Every new request still needs a fresh room.
 
 Cancellation tombstones are retired with their destination cache identities. A
 prefill cancellation that never learns a destination identity must retain its

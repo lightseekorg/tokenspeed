@@ -79,6 +79,9 @@ const REGISTRATION_TIMEOUT: Duration = Duration::from_secs(10);
 /// How often a registration not yet acknowledged by every target is resent.
 const REGISTRATION_RESEND: Duration = Duration::from_secs(1);
 
+/// A restarted Prefill can pass health checks but never acknowledge old rooms.
+const MAX_RETIREMENT_RETRIES: u32 = 60;
+
 /// A Decode rank's settings.
 #[derive(Debug, Clone)]
 pub struct DecodeConfig {
@@ -152,6 +155,7 @@ struct Retiring {
     cancellation: Cancellation,
     targets: Arc<Vec<Target>>,
     addr: String,
+    retries_left: u32,
 }
 
 #[derive(Default)]
@@ -443,6 +447,7 @@ impl State {
                         cancellation,
                         targets,
                         addr: addr.to_owned(),
+                        retries_left: MAX_RETIREMENT_RETRIES,
                     },
                 );
             }
@@ -685,18 +690,26 @@ impl Shared {
     }
 
     fn retry_cancellations(&self) {
-        let mut state = self.state();
-        for (&room, retiring) in &mut state.retiring {
-            self.send_cancellation(room, &mut retiring.cancellation, &retiring.targets);
-        }
+        self.state().retiring.retain(|&room, retiring| {
+            if self.send_cancellation(room, &mut retiring.cancellation, &retiring.targets) {
+                retiring.retries_left -= 1;
+            }
+            retiring.retries_left > 0
+        });
     }
 
-    fn send_cancellation(&self, room: u64, cancellation: &mut Cancellation, targets: &[Target]) {
+    /// Count one attempt per due round, even if the send queue is full.
+    fn send_cancellation(
+        &self,
+        room: u64,
+        cancellation: &mut Cancellation,
+        targets: &[Target],
+    ) -> bool {
         if cancellation
             .last_send_at
             .is_some_and(|at| at.elapsed() < Duration::from_secs(1))
         {
-            return;
+            return false;
         }
         let now = Instant::now();
         cancellation.first_send_at.get_or_insert(now);
@@ -720,6 +733,7 @@ impl Shared {
             targets = target_count,
             "attempted KV cancellation"
         );
+        true
     }
 
     /// Revalidate before attaching a new room: a healthy address may be a new P.
@@ -1278,6 +1292,8 @@ fn receive_manifest(
 /// One request's transfer as the scheduling loop tracks it.
 struct Receiver {
     room: u64,
+    /// Latched at registration even if the old cancellation is acknowledged before poll.
+    room_conflict: bool,
     addr: String,
     started: Instant,
     /// When every Prefill rank's notice had arrived for an announced room:
@@ -1287,6 +1303,9 @@ struct Receiver {
     concluded: Option<TransferPoll>,
     draining: Option<Draining>,
 }
+
+// Replica-only vote below Failed so a conflict on any rank wins the first poll.
+const ROOM_CONFLICT: i64 = -1;
 
 // Replica MIN delays retirement while any rank is waiting. Once all are
 // ready, a timeout on any rank is counted once by the replica leader.
@@ -1465,6 +1484,9 @@ impl DecodePeer {
         };
         self.active_rooms.remove(&receiver.room);
         self.order.retain(|tracked| tracked != rid);
+        if receiver.room_conflict {
+            return;
+        }
         let mut state = self.shared.state();
         state.clear(receiver.room, &receiver.addr);
         state.rooms_by_rid.remove(rid);
@@ -1517,21 +1539,21 @@ impl TransferPeer for DecodePeer {
         }
         self.reap_connect_workers();
         let addr = join_host_port(&bootstrap.host, bootstrap.port);
-        {
+        let room_conflict = {
             let mut state = self.shared.state();
-            if state.retiring.contains_key(&room) {
-                return Err(PdError::Peer(format!(
-                    "bootstrap room {room} still awaits cancellation acknowledgments"
-                )));
+            let conflict = state.retiring.contains_key(&room);
+            if !conflict {
+                state.tracked.insert(room);
+                state.rooms_by_rid.insert(rid.to_owned(), room);
+                state.rooms.update(room, TransferPoll::Bootstrapping);
             }
-            state.tracked.insert(room);
-            state.rooms_by_rid.insert(rid.to_owned(), room);
-            state.rooms.update(room, TransferPoll::Bootstrapping);
-        }
+            conflict
+        };
         self.receivers.insert(
             rid.to_owned(),
             Receiver {
                 room,
+                room_conflict,
                 addr: addr.clone(),
                 started: Instant::now(),
                 noticed: None,
@@ -1542,6 +1564,10 @@ impl TransferPeer for DecodePeer {
         );
         self.order.push(rid.to_owned());
         self.active_rooms.insert(room, rid.to_owned());
+        if room_conflict {
+            // Keep the same poll order on every rank without touching the old room.
+            return Ok(());
+        }
         if !self.connect.contains_key(&addr) {
             let (sender, rooms) = mpsc::channel::<(u64, Option<String>)>();
             let shared = self.shared.clone();
@@ -1574,6 +1600,10 @@ impl TransferPeer for DecodePeer {
             let mut state = self.shared.state();
             for rid in &self.order {
                 let receiver = self.receivers.get_mut(rid).expect("tracked");
+                if receiver.room_conflict {
+                    polls.push(ROOM_CONFLICT);
+                    continue;
+                }
                 // An announced room is reported connecting until its
                 // Prefill ranks' notices arrived; they restart its wait.
                 let awaiting_notice = state.awaiting_notice(receiver.room);
@@ -1692,6 +1722,18 @@ impl TransferPeer for DecodePeer {
         let mut ended = Vec::new();
         for ((rid, &poll), &retired) in self.order.iter().zip(&agreed).zip(&retired) {
             let receiver = self.receivers.get_mut(rid).expect("tracked");
+            if poll == ROOM_CONFLICT {
+                // No rank could have admitted pages before replica bootstrap.
+                let room = receiver.room;
+                tracing::warn!(rid, room, "PD bootstrap failed on a retiring room");
+                events.push(PdEvent::BootstrapFailed {
+                    rid: rid.clone(),
+                    room,
+                });
+                events.push(PdEvent::Stopped(rid.clone()));
+                ended.push(rid.clone());
+                continue;
+            }
             let poll = TransferPoll::from_wire(poll).unwrap_or(TransferPoll::Failed);
             if receiver.local == TransferPoll::Bootstrapping && poll == TransferPoll::Bootstrapped {
                 receiver.local = TransferPoll::Bootstrapped;
