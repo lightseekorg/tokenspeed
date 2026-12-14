@@ -4473,12 +4473,17 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
     /// head of the next round via host signal words rather than stalling
     /// inside `plan_and_dispatch`.
     ///
-    /// Scoped to peer-enabled non-DP prefill overlap engines, where blocking
-    /// inside `complete()` stalls peer lookup/landing admission behind a long
-    /// prefill forward. Fused, decode, and non-peer engines keep the blocking
-    /// `commit_down_to` path with no polling sleep.
+    /// Deliberately restricted to `Role::Prefill` (peer-enabled, non-DP
+    /// overlap engines), where blocking inside `complete()` stalls peer
+    /// lookup/landing admission behind a long prefill forward (tens to
+    /// hundreds of milliseconds). Decode and fused engines are intentionally
+    /// excluded so short decode steps do not incur up to 500 us of extra
+    /// per-step polling latency in `wait_for_head_forward()` and instead wake
+    /// immediately on the blocking `commit_down_to` event wait.
     fn async_complete(&self) -> bool {
         self.peer.is_some()
+            // Only P-role prefill enables async_complete; exclude Decode/Fused
+            // to avoid adding up to 500 us per-step polling overhead to decode.
             && self.outputs.role() == crate::output::Role::Prefill
             && self.ranks.dp.is_none()
             && self.config.in_flight_depth > 0
@@ -4533,9 +4538,14 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         Ok(committed)
     }
 
-    /// Yield briefly while waiting for the head in-flight forward to finish,
-    /// releasing `self.scheduler` and opening a peer progress window when no
-    /// unconfirmed device copies are pending.
+    /// Yield briefly while waiting for the head in-flight prefill forward to
+    /// finish, releasing `self.scheduler` and opening a peer progress window
+    /// when no unconfirmed device copies are pending.
+    ///
+    /// Only reached on `Role::Prefill` under `async_complete()` (where a 500 us
+    /// backoff avoids spinning the control loop and replica mesh while keeping
+    /// overhead negligible relative to prefill step times, without imposing
+    /// 500 us scheduling latency on decode steps).
     fn wait_for_head_forward(&mut self) {
         let _window = self
             .peer
