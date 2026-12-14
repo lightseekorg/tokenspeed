@@ -5454,7 +5454,9 @@ class KimiLinearModel(nn.Module):
             group = process_group_manager.get_process_group(
                 "gloo", group_ranks, name="moe_weights"
             )
-            partition = ExpertPartition(config.num_experts, group.rank(), group.size())
+            # Equal physical shards keep peer descriptors identical on all ranks.
+            slots = ceil_div(config.num_experts, group.size()) * group.size()
+            partition = ExpertPartition(slots, group.rank(), group.size())
             store = create_peer_weight_store(
                 partition=partition,
                 group=group,
@@ -5466,7 +5468,9 @@ class KimiLinearModel(nn.Module):
                 handle_type="fabric",
                 solution="cuda",
             )
-            self.peer_weights = MoEPeerWeights(partition=partition, store=store)
+            self.peer_weights = MoEPeerWeights(
+                partition=partition, store=store, num_logical_experts=config.num_experts
+            )
 
         # Agree on parsed sizes before any shared-expert subgroup is created.
         shared_size = envs.TOKENSPEED_KIMI_K3_SHARED_EXPERT_TP_SIZE.get()
@@ -6744,6 +6748,7 @@ class KimiLinearForCausalLM(BaseCausalLM):
         # Every placed slot is filled from the logical expert it holds,
         # replicas included.
         expert_placement = self.expert_placement
+        peers = self.model.peer_weights
         moe_loader = build_moe_checkpoint_loader(
             params_dict=params_dict,
             expert_schema=ExpertCheckpointSchema(
@@ -6754,16 +6759,9 @@ class KimiLinearForCausalLM(BaseCausalLM):
                 if expert_placement is None
                 else expert_placement.num_physical_experts
             ),
-            ep_rank=(
-                self.mapping.moe_weight_group.index(self.mapping.rank)
-                if self.model.peer_weights is not None
-                else self.mapping.moe.ep_rank
-            ),
-            ep_size=(
-                len(self.mapping.moe_weight_group)
-                if self.model.peer_weights is not None
-                else self.mapping.moe.ep_size
-            ),
+            ep_rank=peers.partition.rank if peers else self.mapping.moe.ep_rank,
+            ep_size=peers.partition.size if peers else self.mapping.moe.ep_size,
+            num_storage_slots=peers.partition.num_experts if peers else None,
             expert_placement=expert_placement,
         )
 
