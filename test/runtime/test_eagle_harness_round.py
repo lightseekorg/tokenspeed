@@ -945,6 +945,31 @@ def test_a_w0_prefill_round_keeps_the_decode_batchs_drafted_trees(
         )
     assert unsupported.drafter._w0_from == 0
     assert 1 not in unsupported.drafter.decode_graph_query_capacities(1)
+    # Nor where no decode graph serves a batch at a W=0 row: those batches
+    # run eagerly.
+    with envs.TOKENSPEED_EAGLE_HARNESS_W_TABLE.override(
+        '{"step": 1024, "caps": {"4": [0]}}'
+    ):
+        ungraphed = _rounds(
+            str(tmp_path),
+            late=True,
+            forward_cycles=0,
+            shape=replace(_TREE, graph_floors=((2, 0),)),
+        )
+    assert ungraphed.drafter._w0_from == 0
+    assert not ungraphed.drafter.root_verify_decodes
+    assert 1 not in ungraphed.drafter.decode_graph_query_capacities(1)
+    # One graph serving a batch at the W=0 row is enough.
+    with envs.TOKENSPEED_EAGLE_HARNESS_W_TABLE.override(
+        '{"step": 1024, "caps": {"4": [0]}}'
+    ):
+        one = _rounds(
+            str(tmp_path),
+            late=True,
+            forward_cycles=0,
+            shape=replace(_TREE, graph_floors=((4, 3),)),
+        )
+    assert one.drafter._w0_from == 4 and one.drafter.root_verify_decodes
     # W=0 rounds run on graph replays alone.
     rounds.capture((MAX_BS,))
     rng = random.Random(11)

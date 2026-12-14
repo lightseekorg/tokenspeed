@@ -610,7 +610,8 @@ class EagleHarness(Eagle4):
         length is (``_skip_round``). Its one-row verify graphs from that padded
         batch draft K/V only, so a round from it reads no draft output and the
         next round is W=0 too; a round that drafts verifies on a wider graph
-        (``prepare_decode_graph_token_layout``)."""
+        (``prepare_decode_graph_token_layout``). None where no batch a
+        decode graph serves reads a W=0 row: those batches run eagerly."""
         caps = self._verify_caps
         table = caps.w_table if caps is not None else None
         self._w0_table = None
@@ -641,6 +642,19 @@ class EagleHarness(Eagle4):
                 "this target's attention backend does not decode over the "
                 "committed prefix alone (--attention-backend mha does); running "
                 "without them"
+            )
+            return 0
+        graphed = self._graph_batch_sizes()
+        if graphed is not None and not any(
+            (widths := table.widths(bs)) is not None and min(widths) == 0
+            for bs in graphed
+            if bs <= self.input_buffers.max_bs
+        ):
+            # The batches at W=0 rows run eagerly, so they draft: capture no
+            # one-row graphs.
+            logger.info(
+                f"EAGLE-Harness W=0 rounds from {w0_from} requests, which no "
+                "decode graph serves: none"
             )
             return 0
         logger.info(f"EAGLE-Harness W=0 rounds from {w0_from} requests")
