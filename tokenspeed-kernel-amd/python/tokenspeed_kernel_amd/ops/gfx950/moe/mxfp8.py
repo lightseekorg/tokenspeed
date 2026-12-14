@@ -206,12 +206,14 @@ def launch_gluon_mxfp8_precomputed_moe_apply_gfx950(
         device=codes.device,
         dtype=torch.bfloat16 if gate_up else torch.float32,
     )
+    # Scaled MFMA interprets E4M3 bytes directly. Byte loads also give masked
+    # tails an exact zero without an unsupported integer-to-FP8 cast.
     gluon_mxfp8_precomputed_moe_apply_gfx950[
         (triton.cdiv(sorted_ids.numel(), block_m), triton.cdiv(n, 128))
     ](
-        codes,
+        codes.view(torch.uint8),
         scales.view(torch.uint8),
-        weights,
+        weights.view(torch.uint8),
         weight_scales.view(torch.uint8),
         sorted_ids,
         sorted_experts,
