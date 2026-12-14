@@ -24,6 +24,10 @@ import math
 from collections.abc import Callable
 
 import torch
+from tokenspeed_kernel.ops.attention._signature import (
+    attention_format_signature,
+    mxfp8_attention_format_signature,
+)
 from tokenspeed_kernel.ops.layernorm import weightless_rmsnorm_gated_sigmoid
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
 from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
@@ -35,7 +39,6 @@ from tokenspeed_kernel.selection import (
     spec_matches_traits,
 )
 from tokenspeed_kernel.signature import (
-    MXFP8_BLOCK_SCALE,
     ScaleFormat,
     dense_tensor_format,
     format_signature,
@@ -45,29 +48,10 @@ from tokenspeed_kernel.signature import (
 AttentionResult = torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]
 
 
-# One UE8M0 scale per 32 consecutive head_dim elements (MXFP8).
-MXFP8_ATTENTION_BLOCK_SCALE = MXFP8_BLOCK_SCALE
 # One fp32 scale per K or V cache tensor (a layer's per-tensor scaled FP8 cache).
 FP8_ATTENTION_TENSOR_SCALE = ScaleFormat(
     storage_dtype=torch.float32, granularity="tensor"
 )
-
-
-def _attention_format_signature(**roles: torch.Tensor):
-    return format_signature(
-        **{role: dense_tensor_format(tensor.dtype) for role, tensor in roles.items()}
-    )
-
-
-def _mxfp8_attention_format_signature(**roles: torch.Tensor):
-    return format_signature(
-        **{
-            role: tensor_format(
-                "mxfp8", tensor.dtype, scale=MXFP8_ATTENTION_BLOCK_SCALE
-            )
-            for role, tensor in roles.items()
-        }
-    )
 
 
 def _blockscaled_signature_and_scales(
@@ -104,11 +88,11 @@ def _blockscaled_signature_and_scales(
         assert (
             k_scale is not None and v_scale is not None
         ), "MXFP8 attention requires q_scale, k_scale, and v_scale together"
-        signature = _mxfp8_attention_format_signature(
+        signature = mxfp8_attention_format_signature(
             q=q, k_cache=k_cache, v_cache=v_cache
         )
     else:
-        signature = _attention_format_signature(q=q, k_cache=k_cache, v_cache=v_cache)
+        signature = attention_format_signature(q=q, k_cache=k_cache, v_cache=v_cache)
     return signature, dict(q_scale=q_scale, k_scale=k_scale, v_scale=v_scale)
 
 
@@ -273,7 +257,7 @@ def mha_prefill(
         "skip_softmax": skip_softmax_threshold > 0.0,
         "sliding_window": window_left >= 0,
     }
-    signature = _attention_format_signature(q=q, k=k, v=v)
+    signature = attention_format_signature(q=q, k=k, v=v)
     kernel = select_kernel(
         "attention",
         "mha_prefill",
