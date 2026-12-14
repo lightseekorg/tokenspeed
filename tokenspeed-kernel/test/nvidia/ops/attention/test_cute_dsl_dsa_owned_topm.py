@@ -78,7 +78,8 @@ def _scores(case: str, degree: int, rows: int, seed: int) -> torch.Tensor:
         base[0] += 100.0
         return base
     if case == "half the ranks hold all":
-        base[1::2] += 100.0
+        odd_ranks = base[1:]
+        odd_ranks[::2] += 100.0
         return base
     if case == "ties":
         return torch.randint(0, 6, base.shape, device="cuda", generator=g).float()
@@ -128,8 +129,8 @@ def _gather_best(scores: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Every rank's best scores, rank-major, and every rank's score address."""
     degree, rows, _ = scores.shape
     best = torch.empty((degree, rows, _SENT), device="cuda", dtype=torch.float32)
-    for rank in range(degree):
-        dsa_send_owned_topm(scores[rank], ranks=degree, out=best[rank], solution=None)
+    for rank_scores, rank_best in zip(scores, best, strict=True):
+        dsa_send_owned_topm(rank_scores, ranks=degree, out=rank_best, solution=None)
     peers = torch.tensor(
         [scores[rank].data_ptr() for rank in range(degree)],
         device="cuda",
@@ -290,8 +291,8 @@ def test_captured_best_scores_selection_replays_over_new_scores():
     lens_out = torch.empty((rows,), device="cuda", dtype=torch.int32)
 
     def step():
-        for q in range(degree):
-            dsa_send_owned_topm(scores[q], ranks=degree, out=best[q], solution=None)
+        for rank_scores, rank_best in zip(scores, best, strict=True):
+            dsa_send_owned_topm(rank_scores, ranks=degree, out=rank_best, solution=None)
         dsa_select_owned_topm(
             best,
             peers,

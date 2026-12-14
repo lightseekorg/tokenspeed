@@ -414,8 +414,10 @@ def _owned_score_region(rank, size, rendezvous):
     # mapping at the same place, they hold the peer's bytes.
     assert peers.shape == (size,) and peers.dtype == torch.int64
     offset = local.data_ptr() - state.float_workspace.data_ptr()
-    for peer in range(size):
-        assert int(peers[peer]) == state.float_handle.buffer_ptrs[peer] + offset
+    for peer, (address, base) in enumerate(
+        zip(peers, state.float_handle.buffer_ptrs, strict=True)
+    ):
+        assert int(address) == base + offset
         mapped = state.float_handle.get_buffer(peer, (4096,), torch.uint8, offset)
         assert bool((mapped == peer + 1).all()), peer
     dist.barrier(group=group)

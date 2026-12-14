@@ -411,9 +411,9 @@ class OwnedSelectTopM(_RadixRow):
         got = []
         for i in cutlass.range_constexpr(self.got):
             column = (THREADS * i) % self.sent + tid
-            got.append(
-                _live_key(Uint32(float_bits(gathered[self.got_rank(i), row, column])))
-            )
+            source_rank = self.got_rank(i)
+            score = gathered[source_rank, row, column]
+            got.append(_live_key(Uint32(float_bits(score))))
         threshold, take, lower = self.cut(
             hist, info, scan, (got, pulled, Uint32(0)), rank, tid, warp, lane
         )
