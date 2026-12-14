@@ -164,8 +164,9 @@ run on the draft-tree path and share its requirements, with these limits:
   `(steps - 1) * topk` at most 128 and `1 + topk + (steps - 1) * topk^2` at
   most 1024.
 - `--enable-speculative-sampling` samples harness trees and chains (not
-  when measuring) and needs `--sampling-backend flashinfer` or `triton`,
-  which accept them by tree rejection sampling (`triton` on its no-filter
+  when measuring), at most 1024 `--max-num-seqs * --speculative-eagle-topk`
+  rows (128 requests at top-k 8), and needs `--sampling-backend flashinfer`
+  or `triton`, which accept them by tree rejection sampling (`triton` on its no-filter
   and top-k routes; its top-p-only and mixed routes keep the target-sampled
   walk). A node's children are drawn without replacement from the draft's
   `softmax(logits / T)` over its candidates; like the chains' `q`, it is not

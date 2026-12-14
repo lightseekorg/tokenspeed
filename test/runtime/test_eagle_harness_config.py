@@ -142,6 +142,36 @@ class TestEagleHarnessConfig:
             ):
                 self._resolve_tree(algorithm, topk, steps, nodes, **overrides)
 
+    def test_sampled_tree_rows_bound(self, monkeypatch):
+        """A sampled round draws children for at most 1024 rows per depth
+        (requests * topk, the draft noise key's row bits): refused above
+        it, whatever the platform's tree cap."""
+        import tokenspeed.runtime.execution.drafter.eagle_harness.config as config
+
+        # AMD CDNA's tree cap, so the bound binds on every platform.
+        monkeypatch.setattr(config, "max_batch_size", lambda intensity: 256)
+        harness = {"speculative_exec_mode": 0, "speculative_data_path": "/cost/data"}
+        sampled = {
+            **harness,
+            "enable_speculative_sampling": True,
+            "sampling_backend": "flashinfer",
+        }
+        assert config.SAMPLED_MAX_ROWS == 1024
+        for topk, steps, nodes in ((8, 13, 64), (4, 12, 16)):
+            seqs = config.SAMPLED_MAX_ROWS // topk  # 128 at top-k 8, 256 at 4
+            sa = self._resolve_tree(
+                "EAGLE4", topk, steps, nodes, **sampled, max_num_seqs=seqs
+            )
+            assert sa.enable_speculative_sampling and sa.max_num_seqs == seqs
+            if seqs < 256:
+                with pytest.raises(ValueError, match=r"must be <= 1024, got 129 \* 8"):
+                    self._resolve_tree(
+                        "EAGLE4", topk, steps, nodes, **sampled, max_num_seqs=seqs + 1
+                    )
+        # Greedy trees draw no noise.
+        sa = self._resolve_tree("EAGLE4", 8, 13, 64, **harness, max_num_seqs=256)
+        assert sa.max_num_seqs == 256
+
     def test_eagle_harness_chain_width_table(self, subtests):
         chain = {
             "speculative_exec_mode": 0,

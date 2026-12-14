@@ -40,6 +40,10 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.configs.model_config import ModelConfig
     from tokenspeed.runtime.utils.server_args import ServerArgs
 
+# Most rows a sampled round draws children for at one depth (requests * topk):
+# eagle_harness_sample_children keys its noise by the row in 10 bits.
+SAMPLED_MAX_ROWS = 1024
+
 __all__ = [
     "ChainWidthEntry",
     "ChainWidthTable",
@@ -407,6 +411,16 @@ def validate_server_args(server_args: ServerArgs) -> None:
             f"EAGLE-Harness {'chains' if chain else 'trees'} serve at most {cap} "
             f"requests per rank{' in exec mode 2' if mode == 2 else ''}; got "
             f"--max-num-seqs {server_args.max_num_seqs}"
+        )
+    if (
+        server_args.enable_speculative_sampling
+        and server_args.max_num_seqs * topk > SAMPLED_MAX_ROWS
+    ):
+        raise ValueError(
+            f"EAGLE-Harness samples at most {SAMPLED_MAX_ROWS} drafted rows per "
+            "depth (the draft noise key's row bits): --max-num-seqs * "
+            f"--speculative-eagle-topk must be <= {SAMPLED_MAX_ROWS}, got "
+            f"{server_args.max_num_seqs} * {topk}"
         )
     if chain and mode != 2:
         _validate_chain_rule_domain(server_args)
