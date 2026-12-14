@@ -89,11 +89,12 @@ _STAGE_SIGNATURE = format_signature(positions=dense_tensor_format(torch.int64))
 @functools.cache
 def _offers(device_type: str, mode: str, signature: FormatSignature) -> bool:
     """Whether the registry offers ``metadata / mode`` for ``device_type`` tensors."""
-    return device_type != "cpu" and bool(
+    platform = current_platform()
+    return device_type == ("npu" if platform.is_npu else "cuda") and bool(
         KernelRegistry.get().get_for_operator(
             "metadata",
             mode,
-            platform=current_platform(),
+            platform=platform,
             format_signature=signature,
         )
     )

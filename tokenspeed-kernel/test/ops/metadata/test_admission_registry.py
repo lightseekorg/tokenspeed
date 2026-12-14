@@ -24,6 +24,7 @@ from dataclasses import replace
 
 import pytest
 import torch
+from tokenspeed_kernel.ops import metadata
 from tokenspeed_kernel.ops.metadata import admission
 from tokenspeed_kernel.registry import KernelRegistry
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
@@ -67,3 +68,29 @@ def test_nvidia_registers_the_same_leaf(mode):
     assert registry.get_impl(f"triton_{mode}") is getattr(
         admission, f"ascend_triton_{mode}"
     )
+
+
+@pytest.fixture
+def uncached_offers():
+    metadata._offers.cache_clear()
+    yield
+    metadata._offers.cache_clear()
+
+
+@pytest.mark.parametrize(
+    ("vendor", "device_name", "device", "offered"),
+    [
+        ("nvidia", "NVIDIA H100", "cuda:0", True),
+        ("nvidia", "NVIDIA H100", "xpu:0", False),
+        ("nvidia", "NVIDIA H100", "cpu", False),
+        ("ascend", "Ascend950PR", "cuda:0", False),
+    ],
+)
+def test_only_the_platforms_own_device_stages_admission_in_one_launch(
+    monkeypatch, uncached_offers, h100_platform, vendor, device_name, device, offered
+):
+    platform = replace(h100_platform, vendor=vendor, device_name=device_name)
+    monkeypatch.setattr(admission, "current_platform", lambda: platform)
+    monkeypatch.setattr(metadata, "current_platform", lambda: platform)
+    assert metadata.fuses_admission_rows(device) is offered
+    assert metadata.stages_packed_prefill_inputs(device) is offered

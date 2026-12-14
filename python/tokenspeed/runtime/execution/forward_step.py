@@ -279,8 +279,8 @@ def prepare_draft_extend_metadata(
     # deliberately NOT the packed verify width: V4's packed-decode arm would
     # clobber forward_prefill_metadata with a DECODE-mode object and break the
     # draft's first-step prefill. Refresh writes decode-slot metadata only, so
-    # rounds that run no decode steps (vanilla MTP extend depths, DFLASH block
-    # decode) simply leave it unread or overwrite it per step.
+    # rounds that run no decode steps (vanilla MTP extend depths) simply leave
+    # it unread.
     draft_attn_backend.refresh_decode_metadata(
         padded_bs,
         padded_bs,

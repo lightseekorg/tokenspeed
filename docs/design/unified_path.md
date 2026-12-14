@@ -1326,15 +1326,17 @@ carries no drafter tensors: `accept_lengths` and `draft_seq_lens_buf` are
 gone, the handle's presence is the step-0 discriminator, and no model
 computes or edits seq_lens.
 
-Both steps run unconditionally — there is no per-drafter opt-out. What makes
-that safe is the slot discipline: init writes prefill-slot metadata, refresh
-writes decode-slot metadata, and forwards read the slot matching their mode
+Both steps run for every drafter except one that declares
+`refreshes_own_decode_metadata`: a block drafter (DFLASH) runs the same
+refresh inside each block-decode step before its forward reads it, so the
+extend round skips step two, which nothing would read. Every drafter declares
+the flag; the base class has no default. What makes running both steps safe
+is the slot discipline: init writes prefill-slot metadata, refresh writes
+decode-slot metadata, and forwards read the slot matching their mode
 (`forward_prefill_metadata` / `forward_decode_metadata`; Inkling's conv
 wrapper mirrors this with `conv_prefill_metadata` / `conv_decode_metadata`).
 A round that runs no decode steps (vanilla MTP re-runs prompt requests as
-EXTEND depths) leaves the refreshed decode slot unread; a block drafter
-(DFLASH) re-runs the same refresh inside each block-decode step, overwriting
-it. A
+EXTEND depths) leaves the refreshed decode slot unread. A
 backend that lets one call clobber the other slot's metadata is in breach —
 that, not drafter special-casing, is the invariant to fix.
 
