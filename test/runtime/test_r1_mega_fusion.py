@@ -812,6 +812,11 @@ def test_ascend_full_prepare_step_skips_greedy_coins_h2d():
     from tokenspeed.runtime.sampling.sampling_params import SamplingParams
 
     cfg = SamplingBackendConfig(
+        synthetic_acceptance_length=None,
+        enable_speculative_sampling=False,
+        sampling_stream="batch",
+        logprob_order="torch",
+        enable_packed_verify=False,
         vocab_size=16,
         max_bs=4,
         max_req_pool_size=8,
@@ -851,6 +856,11 @@ def test_ascend_full_get_packed_mega_output_d2h_and_post_flags(monkeypatch):
     from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
 
     cfg = SamplingBackendConfig(
+        synthetic_acceptance_length=None,
+        enable_speculative_sampling=False,
+        sampling_stream="batch",
+        logprob_order="torch",
+        enable_packed_verify=False,
         vocab_size=16,
         max_bs=4,
         max_req_pool_size=8,
@@ -1015,6 +1025,11 @@ def test_model_executor_skips_clamp_frontier_and_fences_prev_d2h_event(monkeypat
 
     # Verify execute_forward_op skips clamp_, uses _d2h_stream, and fences _prev_d2h_event before forward_step.
     cfg = SamplingBackendConfig(
+        synthetic_acceptance_length=None,
+        enable_speculative_sampling=False,
+        sampling_stream="batch",
+        logprob_order="torch",
+        enable_packed_verify=False,
         vocab_size=16,
         max_bs=4,
         max_req_pool_size=8,

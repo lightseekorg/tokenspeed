@@ -2121,15 +2121,16 @@ class ForwardStepRunner:
             result = live_graph_outputs(
                 self.output_buffers[graph_key], bs, self.max_tokens_per_req
             )
-            self._last_mega_verify_flags = self._graph_mega_verify_flags.get(
-                graph_key, (False, False, False, False)
-            )
+            self._last_mega_verify_flags = getattr(
+                self, "_graph_mega_verify_flags", {}
+            ).get(graph_key, (False, False, False, False))
         else:
             self._last_mega_verify_flags = (False, False, False, False)
             result = self._forward_func(bs=bs, ctx=ctx, sampling_info=sampling_info)
-            if self.sampling_backend is not None:
+            sampling_backend = getattr(self, "sampling_backend", None)
+            if sampling_backend is not None:
                 self._last_mega_verify_flags = getattr(
-                    self.sampling_backend,
+                    sampling_backend,
                     "last_verify_flags",
                     (False, False, False, False),
                 )
