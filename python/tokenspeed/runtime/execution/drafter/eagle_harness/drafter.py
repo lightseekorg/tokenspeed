@@ -928,9 +928,14 @@ class EagleHarness(Eagle4):
             # An eager forward (no graph) verifies the full window whatever
             # its tree: a W=0 round there would only drop its drafts. A
             # prefill-only forward always runs eagerly; the joined batch's
-            # next verify replays a graph when one holds the joined batch.
+            # next verify replays a graph when one serves the joined batch.
             if num_extends == bs:
-                graphed = any(b >= joined for b, _ in self._depth_graphs)
+                floors = dict(self.harness.decode_graph_floors)
+                graphed = any(
+                    floors.get(b, 0) < joined <= b
+                    for b, depth in self._depth_graphs
+                    if depth == 1
+                )
             else:
                 graphed = graph_bs is not None
             skip = kv_only or (graphed and self._skip_round(joined, ctx_len))

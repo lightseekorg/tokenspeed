@@ -982,21 +982,27 @@ def test_a_w0_prefill_round_keeps_the_decode_batchs_drafted_trees(
             # The decode batch's trees are wider than the W=0 roots.
             assert decode_num > 1 and width > 1
             assert (parents[2:] == -1).all()
-    # Without graphs the joined batch verifies eagerly, the full window: its
-    # prefill rounds draft.
-    with envs.TOKENSPEED_EAGLE_HARNESS_W_TABLE.override(
-        '{"step": 1024, "caps": {"4": [0]}}'
-    ):
-        eager = _rounds(str(tmp_path), late=True, forward_cycles=0, shape=_TREE)
-    slots = rng.sample(range(POOL), 4)
-    eager.draft(2, rng, slots[:2])
-    eager.finish_round(2)
-    eager.drafter.complete_round()
-    eager.draft(2, rng, slots[2:])
-    eager.drafter.prepare_round_sampling([SamplingParams(temperature=0.0)] * 2)
-    eager.drafter.finish_round(replace(eager.decode_ctx(2), num_extends=2), None)
-    eager.drafter.complete_round()
-    assert not eager.drafter._skip_inputs
+    # Without a graph serving the joined batch it verifies eagerly, the full
+    # window: its prefill rounds draft. So without graphs, or with an
+    # unpadded graph of another batch size alone.
+    unpadded = replace(_TREE, graph_floors=((MAX_BS, MAX_BS - 1),))
+    for shape, captured in ((_TREE, ()), (unpadded, (MAX_BS,))):
+        with envs.TOKENSPEED_EAGLE_HARNESS_W_TABLE.override(
+            '{"step": 1024, "caps": {"4": [0]}}'
+        ):
+            eager = _rounds(str(tmp_path), late=True, forward_cycles=0, shape=shape)
+        assert eager.drafter._w0_from == 4
+        if captured:
+            eager.capture(captured)
+        slots = rng.sample(range(POOL), 4)
+        eager.draft(2, rng, slots[:2])
+        eager.finish_round(2)
+        eager.drafter.complete_round()
+        eager.draft(2, rng, slots[2:])
+        eager.drafter.prepare_round_sampling([SamplingParams(temperature=0.0)] * 2)
+        eager.drafter.finish_round(replace(eager.decode_ctx(2), num_extends=2), None)
+        eager.drafter.complete_round()
+        assert not eager.drafter._skip_inputs
 
 
 @needs_host_chain
