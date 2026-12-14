@@ -2162,4 +2162,50 @@ TEST_F(AsyncStorageTailTest, RetainingClearDropsTailAndBoundaryMetadataWithoutDr
     EXPECT_EQ(storage.NumPublishedKeys(), 0u);
 }
 
+TEST(CacheOperationTest, RvalueBatchConstructorsMatchLvalueAndValidateDuplicates) {
+    const std::vector<WriteBackOperation> wb_ops{
+        WriteBackOperation{.op_id = 1,
+                           .transfers = {CacheTransfer{0, 1, 11, "hash-a", 0}, CacheTransfer{0, 2, 12, "hash-b", 1}},
+                           .source_pinned = true},
+    };
+    auto wb_copy = wb_ops;
+    EXPECT_EQ(WriteBackBatch(wb_ops), WriteBackBatch(std::move(wb_copy)));
+
+    const std::vector<LoadBackOperation> lb_ops{
+        LoadBackOperation{.op_id = 2,
+                          .transfers = {CacheTransfer{0, 11, 1, "hash-a", 0}},
+                          .request_id = "req-load",
+                          .telemetry = PrefixLoadTelemetry{.admission_id = 5}},
+    };
+    auto lb_copy = lb_ops;
+    EXPECT_EQ(LoadBackBatch(lb_ops), LoadBackBatch(std::move(lb_copy)));
+
+    const std::vector<SnapshotStoreOperation> ss_ops{
+        SnapshotStoreOperation{.op_id = 3,
+                               .request_id = "req-store",
+                               .request_pool_index = 2,
+                               .snapshot_slot = 4,
+                               .transfers = {CacheTransfer{0, 5, 7, "hash-c", 0}}},
+    };
+    auto ss_copy = ss_ops;
+    EXPECT_EQ(SnapshotStoreBatch(ss_ops), SnapshotStoreBatch(std::move(ss_copy)));
+
+    const std::vector<SnapshotRestoreOperation> sr_ops{
+        SnapshotRestoreOperation{.op_id = 4,
+                                 .request_id = "req-restore",
+                                 .request_pool_index = 3,
+                                 .snapshot_slot = 4,
+                                 .transfers = {CacheTransfer{0, 7, 5, "hash-c", 0}},
+                                 .source_tier = {HostTier::kL2}},
+    };
+    auto sr_copy = sr_ops;
+    EXPECT_EQ(SnapshotRestoreBatch(sr_ops), SnapshotRestoreBatch(std::move(sr_copy)));
+
+    std::vector<WriteBackOperation> dup_wb{
+        WriteBackOperation{.op_id = 1, .transfers = {CacheTransfer{0, 1, 11, "hash-dup", 0}}},
+        WriteBackOperation{.op_id = 2, .transfers = {CacheTransfer{0, 1, 11, "hash-dup", 0}}},
+    };
+    EXPECT_THROW(WriteBackBatch(std::move(dup_wb)), std::runtime_error);
+}
+
 }  // namespace tokenspeed::test

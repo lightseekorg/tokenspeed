@@ -918,5 +918,36 @@ TEST(BlockPoolBucketAcquireTest, OneBucketIsOrdinaryPlacement) {
         << "the hole in the bound parent first, then the next FIFO parent";
 }
 
+TEST(BlockPoolBucketAcquireTest, SingleBlockAndWideShardPathsMatchBucketInvariants) {
+    // Exercise both wide_first_free_slots (> 4 shards) and heap fallback (> 16 shards).
+    constexpr std::int32_t kShards = 20;
+    constexpr std::int32_t kPacking = 40;
+    BlockPool pool(2, {kPacking});
+    pool.RegisterGroup(/*group_id=*/0, kPacking, kShards);
+
+    std::vector<std::int32_t> loads(kShards, 1);
+    loads[17] = 0;
+    CacheBlockRef first = pool.AcquireBlock(/*group_id=*/0, loads);
+    ASSERT_TRUE(first);
+    EXPECT_EQ(first->Location(), (CacheBlockLocation{1, 17}));
+
+    CacheBlockRef in_bucket = pool.AcquireBlockInBucket(/*group_id=*/0, /*bucket=*/17);
+    ASSERT_TRUE(in_bucket);
+    EXPECT_EQ(in_bucket->Location(), (CacheBlockLocation{1, 37}));
+
+    // Bucket 17 has no holes left in parent 1, so the next block opens parent 2 at slot 17.
+    CacheBlockRef next_parent = pool.AcquireBlockInBucket(/*group_id=*/0, /*bucket=*/17);
+    ASSERT_TRUE(next_parent);
+    EXPECT_EQ(next_parent->Location(), (CacheBlockLocation{2, 17}));
+    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 0);
+
+    // Releasing slot 17 in parent 1 restores that bucket's first-free slot and hole count.
+    first.reset();
+    EXPECT_EQ(pool.FreeSlotsByBucket(0)[17], 2);
+    CacheBlockRef reused = pool.AcquireBlockInBucket(/*group_id=*/0, /*bucket=*/17);
+    ASSERT_TRUE(reused);
+    EXPECT_EQ(reused->Location(), (CacheBlockLocation{1, 17}));
+}
+
 }  // namespace
 }  // namespace tokenspeed::test
