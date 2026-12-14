@@ -50,8 +50,8 @@ permissions:
   pull-requests: read
 
 concurrency:
-  group: pr-test-nvidia-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: pr-test-nvidia-${{ github.event_name == 'workflow_dispatch' && 'manual-' || '' }}${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 
 jobs:
   plan:
@@ -221,6 +221,7 @@ jobs:
   finish:
     if: |
       always() &&
+      (github.event_name != 'push' || !cancelled()) &&
       (github.event_name == 'pull_request' ||
         github.repository == 'lightseekorg/tokenspeed' ||
         github.repository == vars.TOKENSPEED_CI_REPOSITORY)

@@ -12,6 +12,11 @@ Current trigger values:
 - `debug`
 - `slurm`
 
+Each NVIDIA and AMD GPU test or benchmark workflow cancels its previous
+run for the same pull request or for pushes to `main`. Only pushes that
+trigger the workflow replace a run. Manual dispatches use a separate group
+per ref so a merge cannot interrupt a manual test.
+
 Supported task types:
 
 - `ut`
@@ -898,8 +903,6 @@ Pull-request runs execute the merge commit's dispatcher, so
 the run covers dispatcher changes before merge. The workflow skips fork pull
 requests until the coordinator pool uses ephemeral runners with a protected
 approval environment. Use the manual `Slurm Dispatch` workflow after review.
-New commits cancel the older run for the same pull request. A push to `main`
-does not cancel a running run; only the newest waiting run is kept.
 
 Submission is fail-closed and requires the repository variable
 `TOKENSPEED_CI_GB300_SLURM_PER_COMMIT_ENABLED` to equal `true`. The dedicated

@@ -112,12 +112,25 @@ def plan_arguments(name: str) -> dict:
         "nvidia-b200-tests.yml",
         "nvidia-gb200-tests.yml",
         "nvidia-gb300-tests.yml",
-        "ascend-npu-tests.yml",
         "nvidia-arm-tests.yml",
     ),
 )
-def test_test_workflows_cancel_only_pull_request_runs(name: str):
+def test_gpu_workflows_cancel_superseded_pushes_and_pull_requests(name: str):
     workflow = load_yaml(REPO_ROOT / ".github" / "workflows" / name)
+    concurrency = workflow["concurrency"]
+    assert (
+        concurrency["cancel-in-progress"]
+        == "${{ github.event_name != 'workflow_dispatch' }}"
+    )
+    assert (
+        "${{ github.event.pull_request.number || github.ref }}" in concurrency["group"]
+    )
+    if "workflow_dispatch" in (workflow.get("on") or workflow[True]):
+        assert "github.event_name == 'workflow_dispatch'" in concurrency["group"]
+
+
+def test_npu_workflow_cancels_only_pull_request_runs():
+    workflow = load_yaml(REPO_ROOT / ".github/workflows/ascend-npu-tests.yml")
 
     assert (
         workflow["concurrency"]["cancel-in-progress"]
