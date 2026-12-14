@@ -75,6 +75,10 @@ __all__ = [
 FORCED_TOKEN = 888
 # Verify (and draft) samples a batch records before it ends.
 MEASURED_ROUNDS = 512
+# The largest batch speculative serving runs in a CUDA graph unless
+# --max-cudagraph-capture-size is given (ServerArgs' default on GPUs of 25 GB
+# or more); measure_run and offline_w assume it the same way.
+DEFAULT_SPECULATIVE_CAPTURE_SIZE = 80
 
 # The narrowest verify width a one-request decode graph captures below the
 # full window (num_draft_tokens, always captured too); the next ones double

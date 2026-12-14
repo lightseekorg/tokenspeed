@@ -201,13 +201,16 @@ run directory that serving reads (`--speculative-data-path RUN`):
        --attention-backend mha --kv-cache-dtype auto \
        --compute-intensity high_intensity --topk 4 --num-steps 12 \
        --num-draft-tokens 32 --max-bs 256 --context-stop 16384 \
-       --mamba-ssm-dtype float32
+       --max-cudagraph-capture-size 256 --mamba-ssm-dtype float32
    ```
 
    `--num-draft-tokens` is the widest verify the cost data serves: 32, the
    trees' default window. (On MI355X at window 32, 192 and 256 requests run
    out of memory past 8k context: measure them in a second run with
-   `--start-bs 192 --context-stop 8192`.)
+   `--start-bs 192 --context-stop 8192`.) Pass the server's
+   `--max-cudagraph-capture-size` (default 80) at every step: batches above
+   it run eagerly, verify the full window and take no cap. These examples,
+   and the shipped tables below, capture batches up to 256.
 
 2. Calibrate the acceptance: serve on `RUN` with the acceptance curves
    logged (`TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS=1`, which needs the round
@@ -221,6 +224,7 @@ run directory that serving reads (`--speculative-data-path RUN`):
        --speculative-draft-model-path DRAFT --speculative-exec-mode 0 \
        --speculative-compute-intensity high_intensity \
        --speculative-eagle-topk 4 --speculative-num-steps 12 \
+       --max-num-seqs 256 --max-cudagraph-capture-size 256 \
        --speculative-data-path RUN ... > acc_c64.log 2>&1
    ```
 
@@ -232,7 +236,7 @@ run directory that serving reads (`--speculative-data-path RUN`):
 
    ```bash
    python -m tokenspeed.runtime.execution.drafter.eagle_harness.offline_w \
-       build --run-dir RUN --accept-log acc_*.log
+       build --run-dir RUN --accept-log acc_*.log --max-cudagraph-capture-size 256
    ```
 
 Serving then reads, the first that applies:

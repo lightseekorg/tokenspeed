@@ -50,6 +50,9 @@ Calibrate, then build::
     python -m tokenspeed.runtime.execution.drafter.eagle_harness.offline_w \\
         build --run-dir RUN --accept-log acc_*.log
 
+Every step takes the server's ``--max-cudagraph-capture-size`` (default 80):
+the batches above it run eagerly at the full window.
+
 Batch sizes the logs or the cost data miss get no row (a batch reads its
 nearest lower row); rows equal to the one below them, leading uncapped rows
 and trailing equal buckets are dropped (the table reads the same).
@@ -68,6 +71,7 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.cost import (
     load_cost_data,
 )
 from tokenspeed.runtime.execution.drafter.eagle_harness.measurement import (
+    DEFAULT_SPECULATIVE_CAPTURE_SIZE,
     verify_graph_width,
 )
 from tokenspeed.runtime.execution.drafter.eagle_harness.verify_caps import (
@@ -345,9 +349,10 @@ def main(argv: list[str] | None = None) -> None:
     b.add_argument(
         "--max-cudagraph-capture-size",
         type=int,
-        default=None,
+        default=DEFAULT_SPECULATIVE_CAPTURE_SIZE,
         help="the measurement's and serving's: larger batches run eagerly, "
-        "verifying the full window (default: every batch replays graphs)",
+        f"verifying the full window (default {DEFAULT_SPECULATIVE_CAPTURE_SIZE}, "
+        "speculative serving's)",
     )
     a = ap.parse_args(argv)
     cost_data = load_cost_data(os.path.join(a.run_dir, "cost"))

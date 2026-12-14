@@ -264,7 +264,7 @@ def test_build_cli_writes_the_run_dirs_table(tmp_path, monkeypatch, capsys) -> N
     assert written["window"] == 16
     assert written["meta"]["accept_logs"] == ["acc_c16.log"]
     assert written["meta"]["verify_num"] == 16
-    assert written["meta"]["max_cudagraph_capture_size"] is None
+    assert written["meta"]["max_cudagraph_capture_size"] == 80
     # The served table reads the same file.
     table = parse_w_table(str(run / run_dir_w_table(16)))
     assert table == WTable(step=1024, rows=((16, (8,)),), window=16)

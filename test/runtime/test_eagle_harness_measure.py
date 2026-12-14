@@ -289,8 +289,11 @@ def test_an_eager_batch_measures_full_window_verifies(monkeypatch) -> None:
     assert graphed == {4: [1, 4], 8: [8], 16: [16], 32: [32]}
     # Past the CUDA graph sizes every width verifies the full window.
     assert measure_run.measured_verify_rows(args, 17, widths) == {32: widths}
+    # Unset, it is speculative serving's default of 80.
     args.max_cudagraph_capture_size = None
     assert measure_run.measured_verify_rows(args, 17, widths) == graphed
+    assert measure_run.measured_verify_rows(args, 80, widths) == graphed
+    assert measure_run.measured_verify_rows(args, 96, widths) == {32: widths}
 
 
 if __name__ == "__main__":

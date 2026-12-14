@@ -75,6 +75,7 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.cost import (
     save_records,
 )
 from tokenspeed.runtime.execution.drafter.eagle_harness.measurement import (
+    DEFAULT_SPECULATIVE_CAPTURE_SIZE,
     draft_widths,
     verify_graph_width,
     verify_widths,
@@ -339,12 +340,13 @@ def _full_attention_layers(config) -> int:
 def measured_verify_rows(args, batch_size: int, verifies) -> dict[int, list[int]]:
     """The rows per request each verify width forwards (the narrowest verify
     graph holding it) -> those widths. A batch past the CUDA graph sizes
-    runs eagerly, at the full window, as chains and device-chained rounds
-    do."""
-    eager = (
-        args.max_cudagraph_capture_size is not None
-        and batch_size > args.max_cudagraph_capture_size
-    )
+    (``--max-cudagraph-capture-size``, default
+    :data:`DEFAULT_SPECULATIVE_CAPTURE_SIZE`) runs eagerly, at the full
+    window, as chains and device-chained rounds do."""
+    capture_size = args.max_cudagraph_capture_size
+    if capture_size is None:
+        capture_size = DEFAULT_SPECULATIVE_CAPTURE_SIZE
+    eager = batch_size > capture_size
     full_only = (
         args.compute_intensity == "chain_intensity"
         or eagle_harness_device_chain_available()
@@ -490,9 +492,11 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--max-cudagraph-capture-size",
         type=int,
-        default=None,
-        help="largest batch run in a CUDA graph, as serving runs it (the "
-        "server default otherwise; larger batches measure eager rounds)",
+        default=DEFAULT_SPECULATIVE_CAPTURE_SIZE,
+        help="largest batch run in a CUDA graph, as serving runs it (default "
+        f"{DEFAULT_SPECULATIVE_CAPTURE_SIZE}, speculative serving's on GPUs of "
+        "25 GB or more; pass 8 for TP1/TP2 on smaller ones); larger batches "
+        "measure eager rounds",
     )
     parser.add_argument("--context-step", type=int, default=64)
     parser.add_argument("--context-stop", type=int, default=8192)
@@ -543,11 +547,8 @@ def main(argv: list[str] | None = None) -> None:
             "--speculative-compute-intensity", args.compute_intensity,
             "--log-level", "warning", "--mamba-ssm-dtype", args.mamba_ssm_dtype,
             "--gpu-memory-utilization", str(args.gpu_memory_utilization),
-        ] + (
-            []
-            if args.max_cudagraph_capture_size is None
-            else ["--max-cudagraph-capture-size", str(args.max_cudagraph_capture_size)]
-        ),
+            "--max-cudagraph-capture-size", str(args.max_cudagraph_capture_size),
+        ],
         num_engines=1,
         routing="round_robin",
         startup_timeout_s=3600,
