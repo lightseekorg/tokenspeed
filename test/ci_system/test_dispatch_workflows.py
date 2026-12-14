@@ -534,7 +534,7 @@ def test_runtime_1gpu_tasks_run_every_partition_once_per_runner():
         "h100-1gpu",
         "b200-1gpu",
         "gb200-1gpu",
-        "amd-mi355-1gpu",
+        "amd-mi35x-1gpu-test",
     }
     for label, parts in partitions.items():
         size = parts[0][1]
@@ -612,8 +612,9 @@ def test_amd_kernel_benchmarks_run_in_their_own_workflow():
     assert workflow["name"] == "AMD Kernel Benchmark"
     triggers = workflow.get("on") or workflow.get(True)
     assert "labeled" not in triggers["pull_request"]["types"]
-    # tokenspeed-mla is NVIDIA-only, so its changes must not start a main run.
-    assert "tokenspeed-mla/**" not in triggers["push"]["paths"]
+    # Main Tests calls it for pushes to main.
+    assert "push" not in triggers
+    assert "workflow_call" in triggers
     jobs = workflow["jobs"]
     assert plan_arguments("amd-kernel-benchmark.yml") == {
         "runner_group": "amd-mi350",
@@ -1278,7 +1279,7 @@ def test_gb300_slurm_per_commit_workflow_is_isolated_and_automatic():
         if step.get("name") == "Checkout dispatcher"
     )
 
-    assert set(triggers) == {"push", "pull_request"}
+    assert set(triggers) == {"workflow_call", "pull_request"}
     assert plan_arguments("nvidia-gb300-tests.yml") == {
         "runner_group": "nvidia-gb300-slurm",
         "stages": ["unit-test", "model-test"],

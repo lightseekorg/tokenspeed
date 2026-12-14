@@ -1476,7 +1476,7 @@ TEST_F(LoneRequestCompactionSuite, FirstAdmissionCompactionNeverClearsTheProbesT
 // plan and copies the tail into its own block from page 24, not from the
 // moved block, whose copy lands with it.
 TEST_F(LoneRequestCompactionSuite, FirstAdmissionCompactionMovesTheProbesTailBlock) {
-    for (const auto [write_back, grouped] :
+    for (const auto& [write_back, grouped] :
          {std::pair{false, false}, std::pair{false, true}, std::pair{true, false}, std::pair{true, true}}) {
         SCOPED_TRACE(grouped ? "group owner" : "ungrouped");
         SCOPED_TRACE(write_back ? "write-back" : "no Host tier");

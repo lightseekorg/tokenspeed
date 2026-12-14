@@ -322,7 +322,9 @@ void attn_res_rows_junction(TensorView partial, int64_t partial_multicast, Tenso
                             Optional<TensorView> column_peers, int64_t rank,
                             TensorView layer_residual, bool has_delta, TensorView block_residual,
                             TensorView res_weight, TensorView rms_weight,
-                            TensorView out_norm_weight, int64_t num_blocks, double rms_eps) {
+                            TensorView out_norm_weight, int64_t num_blocks, double rms_eps,
+                            Optional<TensorView> ready, int64_t window_rows, int64_t window_ctas,
+                            int64_t timeout_ns) {
   cudaSetDevice(partial.device().device_id);
   const int64_t T = partial.size(0);
   const int N = static_cast<int>(num_blocks) + 1;
@@ -349,7 +351,28 @@ void attn_res_rows_junction(TensorView partial, int64_t partial_multicast, Tenso
   const int64_t rows = std::min(share, T - first_row);
   // CTAs on half the SMs (measured): more stall the multicast fabric, fewer leave many-source rows latency-bound.
   const int dev = partial.device().device_id;
-  const int64_t ctas = std::min<int64_t>({std::max(attn_res_fwd_grid_size(dev) / 2, 1), share, flag_ctas});
+  int64_t ctas = std::min<int64_t>({std::max(attn_res_fwd_grid_size(dev) / 2, 1), share, flag_ctas});
+  const unsigned long long* ready_ptr = nullptr;
+  const unsigned long long* round = nullptr;
+  int64_t windows = 0;
+  if (ready.has_value()) {
+    // Deadlock freedom: a launch that waits for windows leaves their producers half the SMs, as whole TPCs.
+    TVM_FFI_ICHECK(window_ctas >= 2 && window_ctas % 2 == 0 &&
+                   2 * window_ctas <= attn_res_fwd_grid_size(dev))
+        << "attn_res_rows_junction: window_ctas=" << window_ctas
+        << " must be CTA pairs on at most half the SMs";
+    ctas = std::min<int64_t>({window_ctas, share, flag_ctas}) / 2 * 2;
+    TVM_FFI_ICHECK(window_rows >= 1 && ctas >= 2 && timeout_ns > 0)
+        << "attn_res_rows_junction: windows need positive window_rows and timeout_ns, and a CTA pair";
+    windows = (share + window_rows - 1) / window_rows;
+    TensorView slots = ready.value();
+    // Signals by window and rank, then this rank's round.
+    TVM_FFI_ICHECK(encode_dlpack_dtype(slots.dtype()) == int64_code &&
+                   slots.numel() >= windows * 8 + 1)
+        << "attn_res_rows_junction: ready must hold int64 signals of " << windows << " windows";
+    ready_ptr = reinterpret_cast<const unsigned long long*>(slots.data_ptr());
+    round = ready_ptr + slots.numel() - 1;
+  }
   TVM_FFI_ICHECK(layer_residual.ndim() == 2 && layer_residual.size(0) == rows &&
                  layer_residual.size(1) == 7168)
       << "attn_res_rows_junction: layer_residual must be this rank's " << rows << " rows";
@@ -384,11 +407,56 @@ void attn_res_rows_junction(TensorView partial, int64_t partial_multicast, Tenso
       reinterpret_cast<const bf16_t*>(out_norm_weight.data_ptr()),
       7168,
       static_cast<int>(T * 7168),
-      static_cast<float>(rms_eps)};
+      static_cast<float>(rms_eps),
+      ready_ptr,
+      round,
+      static_cast<int>(window_rows),
+      static_cast<int>(windows),
+      static_cast<unsigned long long>(timeout_ns)};
   const cudaError_t status =
       run_attn_res_rows_junction(args, N, has_delta, dev, get_stream(partial.device()));
   TVM_FFI_ICHECK(status == cudaSuccess)
       << "attn_res_rows_junction: launch failed: " << cudaGetErrorString(status);
+}
+
+// Checks ``ready`` holds the signal slots of ``windows`` windows and the round.
+static void check_ready(TensorView ready, int64_t windows, const char* op) {
+  TVM_FFI_ICHECK(encode_dlpack_dtype(ready.dtype()) == int64_code && windows * 8 + 1 <= ready.numel())
+      << op << ": ready has no signals of window " << windows - 1;
+}
+
+// Opens a round of windows on this rank: the signals after it and the junction launched after it use the new round.
+void attn_res_rows_windows_open(TensorView ready) {
+  cudaSetDevice(ready.device().device_id);
+  check_ready(ready, 1, "attn_res_rows_windows_open");
+  const cudaError_t status = run_rows_windows_open(
+      reinterpret_cast<unsigned long long*>(ready.data_ptr()) + ready.numel() - 1,
+      get_stream(ready.device()));
+  TVM_FFI_ICHECK(status == cudaSuccess)
+      << "attn_res_rows_windows_open: launch failed: " << cudaGetErrorString(status);
+}
+
+// Signals ``window`` of this rank's staged partial ready to every rank's row junction.
+void attn_res_rows_window_ready(TensorView ready_peers, TensorView ready, int64_t rank, int64_t window) {
+  cudaSetDevice(ready.device().device_id);
+  TVM_FFI_ICHECK_EQ(ready_peers.numel(), 8) << "attn_res_rows_window_ready: ready_peers must hold 8 ranks";
+  TVM_FFI_ICHECK(rank >= 0 && rank < 8) << "attn_res_rows_window_ready: rank must be in [0, 8)";
+  TVM_FFI_ICHECK(window >= 0) << "attn_res_rows_window_ready: window must not be negative";
+  check_ready(ready, window + 1, "attn_res_rows_window_ready");
+  const cudaError_t status = run_rows_window_ready(
+      reinterpret_cast<const long long*>(ready_peers.data_ptr()),
+      reinterpret_cast<const unsigned long long*>(ready.data_ptr()) + ready.numel() - 1,
+      static_cast<int>(rank), static_cast<int>(window), get_stream(ready.device()));
+  TVM_FFI_ICHECK(status == cudaSuccess)
+      << "attn_res_rows_window_ready: launch failed: " << cudaGetErrorString(status);
+}
+
+// Loads every row-junction kernel on the current device now, not lazily at a first launch.
+void attn_res_rows_load(int64_t device) {
+  cudaSetDevice(static_cast<int>(device));
+  const cudaError_t status = load_rows_junction_kernels();
+  TVM_FFI_ICHECK(status == cudaSuccess)
+      << "attn_res_rows_load: loading failed: " << cudaGetErrorString(status);
 }
 
 // Every rank's owned rows of a T-row tensor, multicast into ``gathered`` with the row junction's flags.
@@ -431,4 +499,7 @@ TVM_FFI_DLL_EXPORT_TYPED_FUNC(attn_res_fwd_on, attn_res_fwd_on);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(attn_res_fwd_plan, attn_res_fwd_plan);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(attn_res_junction, attn_res_junction);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(attn_res_rows_junction, attn_res_rows_junction);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(attn_res_rows_windows_open, attn_res_rows_windows_open);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(attn_res_rows_window_ready, attn_res_rows_window_ready);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(attn_res_rows_load, attn_res_rows_load);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(attn_res_rows_gather, attn_res_rows_gather);

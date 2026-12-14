@@ -267,10 +267,10 @@ def triton_canonical_draft_sample_and_record(
         128,
     )
     if current_platform().is_nvidia:
-        from tokenspeed_kernel.ops.sampling.flashinfer import softmax_independent_steps
+        from tokenspeed_kernel.ops.sampling.flashinfer import softmax_batch_invariant
 
-        probabilities = softmax_independent_steps(
-            logits, scratch.temperatures[:rows, None], rows_per_step=bs
+        probabilities = softmax_batch_invariant(
+            logits, temperature=scratch.temperatures[:rows, None]
         )
     else:
         probabilities = torch.softmax(

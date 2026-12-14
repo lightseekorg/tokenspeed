@@ -28,6 +28,13 @@ a sequence-parallel layer: reduce a rank's share of the rows (plus the few
 rows every rank needs), work on that share, and store the result to every
 rank. Each uses channel 0 of its own buffer's signal pad for its barrier.
 
+## Token all-gather and reduce-scatter
+
+The NVIDIA Triton token all-gather launches eight CTAs per rank, including
+ranks with zero rows. Reduce-scatter scales from four to 32 CTAs using the
+largest rank's row count. Both collectives need matching grids across ranks
+because each CTA synchronizes with its peers by block index.
+
 ## Plain all-reduce through FlashInfer BT
 
 `flashinfer_all_reduce` (`allreduce_fusion.py`, SM100 and newer) runs

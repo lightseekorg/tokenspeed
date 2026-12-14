@@ -38,9 +38,13 @@ from tokenspeed_kernel.selection import select_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
 __all__ = [
+    "CompressorWrite",
     "FusedFfnLayer",
+    "IndexSelection",
     "deepseek_v41_ffn_compile",
     "deepseek_v41_ffn_decode",
+    "deepseek_v41_front_compile",
+    "deepseek_v41_front_decode",
     "prepare_deepseek_v41_ffn",
 ]
 
@@ -58,6 +62,13 @@ class FusedFfnLayer:
         scratch_pairs: int64 mailbox pairs the widest launch needs, on the
             TP group's symmetric heap. One buffer serves every layer.
         max_rows: The most token rows a launch serves.
+        front: The selected attention front kernel (a layer packed with
+            ``front``), else None.
+        front_compile: Its compile-only kernel.
+        front_pairs: int64 mailbox pairs the widest front needs (ordinary
+            device memory; one buffer serves every layer), else 0.
+        engram_max_rows: The most token rows of a launch that writes the next
+            layer's Engram (``engram_tail``).
     """
 
     decode: Any
@@ -65,6 +76,97 @@ class FusedFfnLayer:
     weights: Any
     scratch_pairs: int
     max_rows: int
+    front: Any
+    front_compile: Any
+    front_pairs: int
+    engram_max_rows: int
+
+
+@dataclass(frozen=True)
+class IndexSelection:
+    """An index source's top-k selection for its attention front.
+
+    An index source's top-k selection for its attention front: the
+    geometry the regular ``index_topk`` scores with and the outputs it fills.
+
+    Attributes:
+        kind: ``"full"`` (score the visible rows), ``"produce"`` (also select
+            the candidate blocks) or ``"reindex"`` (score the candidates).
+        cache: The owner's MXFP4 index cache, uint8 ``[pages, 64, 68]``.
+        table: int32 ``[rows, pages]`` a row's index cache pages (-1 none).
+        visible: int32 ``[rows]`` a row's visible index rows.
+        candidates: int32 ``[rows, blocks]`` a Reindex row's candidate
+            blocks, else None.
+        slot_table: The owner's int32 block table ``[requests, pages]``.
+        ratio: Raw tokens a global cache row.
+        slot_pages: The owner's global cache pages.
+        positions: int64 ``[rows]`` and ``requests`` int ``[rows]``.
+        rows_out: int32 ``[rows, 512]`` the selected logical rows,
+            position-sorted, then -1; ``lens_out`` int32 ``[rows]``.
+        slots_out: int32 ``[rows, 512]`` their global cache slots (-1 none).
+        blocks_out: int32 ``[rows, capacity]`` the candidate source's
+            selected blocks, position-sorted, then -1; ``block_lens`` int32
+            ``[rows]`` (unused but for ``"produce"``).
+        group: Consecutive rows of one request (a decode step's tokens a
+            request), whose Full scores read the same keys.
+    """
+
+    kind: str
+    cache: torch.Tensor
+    table: torch.Tensor
+    visible: torch.Tensor
+    candidates: torch.Tensor | None
+    slot_table: torch.Tensor
+    ratio: int
+    slot_pages: int
+    positions: torch.Tensor
+    requests: torch.Tensor
+    rows_out: torch.Tensor
+    lens_out: torch.Tensor
+    slots_out: torch.Tensor
+    blocks_out: torch.Tensor
+    block_lens: torch.Tensor
+    group: int
+
+
+@dataclass(frozen=True)
+class CompressorWrite:
+    """A KV source's compressor write for its attention front.
+
+    A KV source's compressor write for its attention front: the step's
+    pair plan and the caches the regular ``compress`` and ``write_global``
+    fill.
+
+    Attributes:
+        active: bool ``[rows]`` a pair ends at the row (ratio 2).
+        pair_positions, pair_requests: int64 ``[rows]`` the pair's start
+            position (-1 none) and request (ratio 2).
+        previous: int64 ``[rows]`` the pair's first row in the step, else -1.
+        read_slots, write_slots: int64 ``[rows]`` the tail slots the pair
+            reads and the row writes (-1 none).
+        tail: The FP32 compressor tail ``[pages, 2, 2, 512]`` (ratio 2), else
+            None.
+        positions, requests: int64 ``[rows]`` the rows' positions and
+            requests (ratio 1).
+        table: The owner's int32 block table ``[requests, pages]``;
+            ``pages`` its cache pages.
+        glb: The owner's global cache, uint8 ``[pages, 64, 288]``.
+        idx: Its index cache, uint8 ``[pages, 64, 68]``.
+    """
+
+    active: torch.Tensor
+    pair_positions: torch.Tensor
+    pair_requests: torch.Tensor
+    previous: torch.Tensor
+    read_slots: torch.Tensor
+    write_slots: torch.Tensor
+    tail: torch.Tensor | None
+    positions: torch.Tensor
+    requests: torch.Tensor
+    table: torch.Tensor
+    pages: int
+    glb: torch.Tensor
+    idx: torch.Tensor
 
 
 def _select(mode: str, max_rows: int):
@@ -98,13 +200,48 @@ def prepare_deepseek_v41_ffn(
               launches that end with it (:func:`deepseek_v41_ffn_decode`'s
               ``tail_outputs``): its mHC ``hc_fn``, ``hc_scale``, ``hc_base``
               (as above), its attention norm's BF16 weight ``norm`` and
-              ``rms_eps``.
+              ``rms_eps``;
+            * ``front`` (optional): the layer's attention front for
+              :func:`deepseek_v41_front_decode`: ``wqkv`` E4M3 ``[1792, H]``
+              (wq_a's rows, then wkv's) and ``wqkv_s`` UE8M0 ``[1792, H /
+              32]``, ``q_norm`` BF16 ``[1280]`` and ``kv_norm`` BF16
+              ``[512]`` with their epsilons ``q_eps`` and ``kv_eps``, ``wqb``
+              E4M3 ``[heads 512, 1280]`` and ``wqb_s`` ``[heads 512, 40]``,
+              and ``cos_sin``, the FP32 RoPE table ``[positions, 64]``
+              (cosines, then sines); for an index source, ``index``: the
+              indexer's ``wqb`` E4M3 ``[32 x 128, 1280]`` and ``wqb_s``
+              ``[32 x 128, 40]``, ``wp`` (``weights_proj``) BF16 ``[32, H]``
+              and the head weight ``scale``; ``entry``: the layer's
+              attention mixes (``hc_fn``, ``hc_scale``, ``hc_base``) and
+              norm ``norm``, for a front from the residual streams; for a KV
+              source,
+              ``compress``: the compressor's BF16 projection ``w``
+              (``wkv_wgate`` ``[1024, H]`` at ``ratio`` 2, ``wkv``
+              ``[512, H]`` at 1), its norm ``norm`` ``[512]`` and ``eps``,
+              the indexer's key projection ``wk`` ``[128, 512]`` and key
+              norm ``k_norm`` ``[128]`` and ``k_eps``;
+            * ``engram`` (optional): the next layer's Engram, for launches
+              that write it before the next boundary: this rank's rows
+              ``start`` .. ``end`` of the E4M3 ``table`` ``[part, 256]``
+              and UE8M0 ``table_s`` ``[part, 8]`` of ``total`` rows, ``wkv``
+              E4M3 ``[5 H, 6144]`` and ``wkv_s`` ``[5 H, 192]``, ``qw`` and
+              ``kw`` BF16 ``[4, H]`` and ``eps``;
+            * ``head`` (optional): the output projections that a launch from
+              the attention output runs first (``proj``): ``woa`` BF16
+              ``[groups, 1024, 4096]``, ``wob`` E4M3 ``[H, groups 1024]`` and
+              ``wob_s`` UE8M0 ``[H, groups 32]``.
         world: Ranks of the tensor-parallel group.
 
     Returns:
         The packed layer: the selected decode and compile-only kernels, the
         packed weights, the int64 mailbox pairs (``scratch_pairs``) its
-        widest launch needs and ``max_rows``, the most rows a launch serves.
+        widest launch needs and ``max_rows``, the most rows a launch serves;
+        for a layer packed with ``front``, ``front`` and ``front_compile``,
+        the selected attention front launch and its compile-only kernel
+        (:func:`deepseek_v41_front_decode`, :func:`deepseek_v41_front_compile`),
+        else None, ``front_pairs``, the int64 mailbox pairs the widest
+        front launch needs (0 without ``front``), and ``engram_max_rows``, the
+        most rows of a launch that writes the next layer's Engram.
 
     Raises:
         NoKernelFoundError: No registered kernel serves this platform or
@@ -113,13 +250,22 @@ def prepare_deepseek_v41_ffn(
             is not the one the kernel supports.
     """
     prepare = _select("deepseek_v41_ffn_prepare", max_rows)
-    weights, scratch_pairs = prepare(tensors=tensors, max_rows=max_rows, world=world)
+    weights, scratch_pairs, front_pairs, engram_max_rows = prepare(
+        tensors=tensors, max_rows=max_rows, world=world
+    )
+    front = "front" in tensors
     return FusedFfnLayer(
         decode=_select("deepseek_v41_ffn_decode", max_rows),
         compile=_select("deepseek_v41_ffn_compile", max_rows),
         weights=weights,
         scratch_pairs=scratch_pairs,
         max_rows=max_rows,
+        front=_select("deepseek_v41_front_decode", max_rows) if front else None,
+        front_compile=(
+            _select("deepseek_v41_front_compile", max_rows) if front else None
+        ),
+        front_pairs=front_pairs,
+        engram_max_rows=engram_max_rows,
     )
 
 
@@ -141,7 +287,10 @@ def deepseek_v41_ffn_decode(
     parity: int,
     bases: torch.Tensor,
     rank: int,
+    proj: bool,
+    core: tuple | None,
     tail_outputs: tuple[torch.Tensor, ...] | None = None,
+    engram: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> None:
     """One decode step of a packed layer's FFN half (every rank of the TP
     group runs it at once).
@@ -167,14 +316,33 @@ def deepseek_v41_ffn_decode(
             next on every rank.
         bases: int64 ``[world]`` symmetric heap bases of the group.
         rank: This rank in the group.
+        proj: With a layer packed with ``head``: attn_part is instead the
+            attention output, BF16 ``[rows, heads, 512]`` (rows may be
+            strided), and the launch runs wo_a and wo_b first.
+        core: With ``proj``: None, or the attention core's operands, and
+            the launch starts from the rotated query (attn_part): the query
+            BF16 ``[rows, heads, 512]``, the layer's SWA cache, the window's
+            int32 slots ``[rows, 128]`` and lengths, the global cache, the
+            int32 top-k slots ``[rows, 512]`` (``[rows, 0]`` for a layer
+            that attends only its window) and lengths, the FP32 sink,
+            the positions, the FP32 inverse RoPE table ``[positions, 64]``
+            and the softmax scale.
         tail_outputs: None, or (for a layer packed with ``tail``) the next
             layer's attention boundary, which the launch then ends with
             instead of ``out`` (left unwritten): BF16 ``[rows, 4, H]`` the
             streams after the FFN sublayer's post, FP32 ``[rows, 4]``,
             ``[rows, 4]``, ``[rows, 4, 4]`` the next layer's attention pre,
             post and comb mixes, BF16 ``[rows, H]`` its attention input
-            (normed), and that input's group-32 E4M3 codes ``[rows, H]``
-            and uint8 UE8M0 scales ``[rows, H / 32]``.
+            (normed), that input's group-32 E4M3 codes ``[rows, H]``
+            and uint8 UE8M0 scales ``[rows, H / 32]``, BF16 ``[rows, H]``
+            the streams' mean (the next layer's DSpark input tap), and last
+            FP32 ``[rows, H / 32, 26]`` (contiguous, may be flat) the join's
+            partial sums of the next layer's attention mixes, which the
+            launch stores for that layer's front (its ``mixes``).
+        engram: With ``tail_outputs``, for a layer packed with ``engram``
+            (the next layer's Engram): its int64 hash ids ``[rows, 24]``
+            and bool row mask ``[rows]``; the launch writes the Engram into
+            the streams before the next boundary. Else None.
     """
     layer.decode(
         weights=layer.weights,
@@ -195,11 +363,21 @@ def deepseek_v41_ffn_decode(
         bases=bases,
         rank=rank,
         tail_outputs=tail_outputs,
+        proj=proj,
+        core=core,
+        engram=engram,
     )
 
 
 def deepseek_v41_ffn_compile(
-    layer: FusedFfnLayer, rows: int, device: torch.device, rank: int, tail: bool
+    layer: FusedFfnLayer,
+    rows: int,
+    device: torch.device,
+    rank: int,
+    tail: bool,
+    proj: bool,
+    core_widths: tuple[int, int] | None,
+    engram_tail: bool,
 ) -> None:
     """Compile a launch without running it, so every rank holds its binary
     before the first launch that waits on the others.
@@ -213,8 +391,148 @@ def deepseek_v41_ffn_compile(
             binary).
         tail: Whether the launch ends with the next layer's attention
             boundary.
+        proj: Whether the launch starts from the attention output.
+        core_widths: The attention core's (window, top-k) widths for a launch
+            that starts from the rotated query, else None.
+        engram_tail: Whether the launch writes the next layer's Engram
+            before its boundary (needs ``tail``, a layer packed with
+            ``engram`` and at most ``layer.engram_max_rows`` rows).
     """
-    layer.compile(weights=layer.weights, rows=rows, device=device, rank=rank, tail=tail)
+    layer.compile(
+        weights=layer.weights,
+        rows=rows,
+        device=device,
+        rank=rank,
+        tail=tail,
+        proj=proj,
+        core_widths=core_widths,
+        engram_tail=engram_tail,
+    )
+
+
+def deepseek_v41_front_decode(
+    layer: FusedFfnLayer,
+    x8: torch.Tensor,
+    x8s: torch.Tensor,
+    positions: torch.Tensor,
+    slots: torch.Tensor,
+    swa: torch.Tensor,
+    q_out: torch.Tensor,
+    qc_out: torch.Tensor,
+    qs_out: torch.Tensor,
+    scratch: torch.Tensor,
+    step: torch.Tensor,
+    layer_index: int,
+    x: torch.Tensor | None,
+    index_out: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None,
+    select: IndexSelection | None,
+    compress: CompressorWrite | None,
+    entry: tuple | None,
+    mixes: tuple[torch.Tensor, ...] | None,
+) -> None:
+    """Run one decode step of a packed layer's attention front.
+
+    One decode step of a packed layer's attention front: wq_a_wkv, the q
+    and kv norms, wq_b and the RoPE of the query and of the SWA rows, as one
+    launch; for an index source also the indexer's query and its top-k
+    selection. It exchanges nothing with other ranks.
+
+    Args:
+        layer: From :func:`prepare_deepseek_v41_ffn`, packed with ``front``.
+        x8, x8s: The attention input's group-32 E4M3 codes ``[rows, H]`` and
+            uint8 UE8M0 exponents ``[rows, H / 32]``.
+        positions: int64 ``[rows]`` token positions.
+        slots: int64 ``[rows]`` the rows' SWA slots (a slot of page 0, or
+            past the cache, writes nothing).
+        swa: The layer's page-planar SWA cache, uint8 ``[pages, 64, 528]``.
+        q_out: BF16 ``[rows, heads, 512]``: the rotated query.
+        qc_out, qs_out: The normed q latent's E4M3 codes ``[rows, 1280]``
+            and uint8 exponents ``[rows, 40]`` (no later stage reads them:
+            the q norm's observable output).
+        scratch: int64 mailbox pairs, at least ``layer.front_pairs``.
+        step: int32 ``[1]`` device step counter.
+        layer_index: The layer's launch slot, below 64.
+        x: The attention input, BF16 ``[rows, H]``, with ``index_out``.
+        index_out: For a layer packed with ``front``'s ``index``, the
+            indexer's query as the gfx950 scorer reads it: E2M1 codes uint8
+            ``[rows, 32, 64]``, UE8M0 exponents int32 ``[rows, 32]`` (four
+            bytes a head, little-endian) and the scaled FP32 head weights
+            ``[rows, 32]``; else None.
+        select: With ``index_out``, the top-k selection the front runs
+            from the indexer's query.
+        compress: For a layer packed with ``front``'s ``compress``, the
+            compressor write the front runs (before the selection), else
+            None.
+        entry: For a layer packed with ``front``'s ``entry`` whose input no
+            launch computed: the complete BF16 residual streams ``[rows, 4,
+            H]``, the FP32 incoming pre mix ``[rows, 4]``, and the outputs:
+            the attention sublayer's FP32 pre, post and comb mixes and the
+            BF16 attention input ``[rows, H]``; the front then writes
+            ``x8``, ``x8s`` (and reads ``x`` as) that input. Else None.
+        mixes: For a front whose previous launch ended with this layer's
+            boundary but not its mixes: the layer's FP32 ``hc_attn_scale``
+            ``[3]`` and ``hc_attn_base`` ``[24]``, the FP32 pre, post and comb
+            outputs ``[rows, 4]``, ``[rows, 4]``, ``[rows, 4, 4]`` and that
+            launch's join partials (its ``tail_outputs``' last). Else None.
+    """
+    layer.front(
+        weights=layer.weights,
+        x8=x8,
+        x8s=x8s,
+        positions=positions,
+        slots=slots,
+        swa=swa,
+        q_out=q_out,
+        qc_out=qc_out,
+        qs_out=qs_out,
+        scratch=scratch,
+        step=step,
+        layer_index=layer_index,
+        x=x,
+        index_out=index_out,
+        select=select,
+        compress=compress,
+        entry=entry,
+        mixes=mixes,
+    )
+
+
+def deepseek_v41_front_compile(
+    layer: FusedFfnLayer,
+    rows: int,
+    device: torch.device,
+    select: str | None,
+    select_shapes: tuple[int, ...],
+    entered: bool,
+    mixes: bool,
+) -> None:
+    """Compile the attention front for ``rows`` rows without running it.
+
+    Args:
+        layer: A layer packed with ``front`` (with its ``index`` for a
+            ``select``); every layer shares its binaries.
+        rows: The launch's token rows (at most ``layer.max_rows``).
+        device: The device to compile for.
+        select: None, or the :class:`IndexSelection` ``kind`` the front runs.
+        select_shapes: With ``select``, the index table's pages, the
+            candidate blocks a Reindex row, the candidate capacity, the
+            global cache's ratio and the rows of a request; else (). A
+            ``select`` of a layer packed with ``compress`` compiles its front
+            with the compressor.
+        entered: Whether the front starts from the residual streams (its
+            ``entry``).
+        mixes: Whether the front first computes the layer's attention mixes
+            from the previous launch's join partials (its ``mixes``).
+    """
+    layer.front_compile(
+        weights=layer.weights,
+        rows=rows,
+        device=device,
+        select=select,
+        select_shapes=select_shapes,
+        entered=entered,
+        mixes=mixes,
+    )
 
 
 # Register the backends (side-effect imports).

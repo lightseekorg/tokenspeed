@@ -29,6 +29,8 @@ import pytest
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from test.runtime.cache_pool_test_utils import make_qwen4_exp_recipe
+
 from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=10, suite="runtime-1gpu")
@@ -134,7 +136,8 @@ def _fp4_recipe(
         if speculative
         else None
     )
-    return Qwen4ExpRecipe(
+    return make_qwen4_exp_recipe(
+        flat_kv=flat_kv,
         server_args=SimpleNamespace(
             kv_offload_config=None,
             block_size=64,
@@ -145,7 +148,6 @@ def _fp4_recipe(
             enable_replay_ssm=True,
             mamba_ssm_dtype="float32",
             enable_qsa_prefill_bf16_scratch=False,
-            qwen4_exp_flat_kv=flat_kv,
             decode_monokernel=False,
             mapping=Mapping(rank=0, world_size=1),
         ),

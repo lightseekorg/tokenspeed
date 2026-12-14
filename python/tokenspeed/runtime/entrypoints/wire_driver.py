@@ -284,12 +284,19 @@ class WireDriver:
                     )
         return [completions[request.rid] for request in requests]
 
-    def control(self, operation) -> list:
+    def control(self, operation, *, timeout_s: float | None = None) -> list:
         """Run a control operation (``zmq_wire.CONTROL_REQUESTS``) on every
-        engine; each engine's reply."""
+        engine; each engine's reply.
+
+        ``timeout_s`` optionally bounds the owned operation, including queued
+        time. Expiry after dispatch closes the frontend; rebuild the engine
+        group before attaching a new one. None preserves unbounded operations.
+        """
 
         async def run():
-            replies = await self.frontend.control([zmq_wire.encode_control(operation)])
+            replies = await self.frontend.control(
+                [zmq_wire.encode_control(operation)], timeout_s=timeout_s
+            )
             return [zmq_wire.decode_control_output(frames[0]) for frames in replies]
 
         return asyncio.run(run())

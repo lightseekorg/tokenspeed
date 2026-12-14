@@ -342,7 +342,7 @@ def test_owned_selection_launches_one_specialization_across_batch_rows():
 
 def test_owned_selection_refuses_gathered_scores_it_cannot_take():
     assert dsa_select_owned_candidates_supported(
-        ranks=2, rows=1, topk=2048, rank_stride=2048
+        ranks=2, rows=1, topk=2048, rank_stride=2048, score_dtype=torch.float32
     )
     # Such KVP decodes keep the merge.
     for ranks, rank_stride in (
@@ -354,7 +354,11 @@ def test_owned_selection_refuses_gathered_scores_it_cannot_take():
         (8, 2**31 // 7),
     ):
         assert not dsa_select_owned_candidates_supported(
-            ranks=ranks, rows=1, topk=2048, rank_stride=rank_stride
+            ranks=ranks,
+            rows=1,
+            topk=2048,
+            rank_stride=rank_stride,
+            score_dtype=torch.float32,
         )
 
 

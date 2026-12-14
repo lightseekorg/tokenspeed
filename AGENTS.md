@@ -159,6 +159,9 @@ change.
   per decoder layer, stages handing off through tagged mailboxes, every
   layer of a forward launching or none, the per-step state, shared cache
   layouts, and the deadlock rule.
+* `docs/design/row-junction.md` — prefill row junctions: the row-owned
+  all-reduce and AttnRes mix, windows taken as their GEMM lands, the rounds
+  that make stale signals harmless, and why a waiting launch cannot deadlock.
 
 ## Public pull requests
 

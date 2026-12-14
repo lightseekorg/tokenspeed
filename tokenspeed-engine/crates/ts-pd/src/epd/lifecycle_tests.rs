@@ -119,6 +119,7 @@ fn chunk(source: &[u8], room: u64) -> EmbeddingChunk {
         deepstack_source: 0,
         deepstack_width: 0,
         deepstack_nbytes: 0,
+        rvq_bytes: None,
     }
 }
 
@@ -593,7 +594,7 @@ fn delayed_destinations_and_cancellations_cannot_revive_a_retired_lease() {
     sender
         .shared
         .reply(&wrong_receiver, Some(TransferPoll::Success));
-    let _ = sender.shared.transport.sockets.send(
+    let _ = sender.shared.transport.sockets().send(
         &new.endpoint,
         new.port,
         Reply::new(&new, 99, Some(TransferPoll::Success)).to_frames(),
@@ -668,6 +669,7 @@ fn cancel_before_destination_and_duplicate_cancel_are_idempotent() {
         room: 15,
         receiver_id: "receiver".to_owned(),
         generation: 1,
+        http_port: None,
         endpoint: "127.0.0.1".to_owned(),
         port: sender.port(),
         session_id: "unused".to_owned(),
@@ -796,7 +798,7 @@ fn parallel_cancellation(encode_tp: usize, prefill_tp: usize, shard: bool, rows:
         senders[0]
             .shared
             .transport
-            .sockets
+            .sockets()
             .send(
                 &info.endpoint,
                 info.port,

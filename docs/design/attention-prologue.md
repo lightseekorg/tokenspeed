@@ -23,6 +23,11 @@ When the decode top-k `StreamFork` has an auxiliary stream, DSA decode instead
 keeps the MLA prologue on the main stream to overlap with the forked top-k
 rather than folding it into the index-K write.
 
+Kimi-K3.1 DSA projects the index key and head weights together with BF16
+QKV-a and the gate in prefill and decode. With projection TP, each shard
+computes its share of the combined projection and the existing all-to-all
+restores local token rows. The cache writes read views of that result.
+
 ## One entry per attention shape
 
 `tokenspeed_kernel.ops.attention.prologue` exposes two operations, dispatched
@@ -215,6 +220,10 @@ head's statistic in the per-head norm kernel's order and rounds the normalized
 heads before rotating, so the two produce the same bytes. An override naming
 another fails rather than drop that rounding point. Norm-module pairs keep their current
 selection, and models still never normalize heads themselves.
+
+With bitwise numerics, the regular Triton kernel keeps its decode tile for
+fused QK norm that rounds after rotation. Materialized and FP4 norms already
+use a fixed reduction order.
 
 Solutions that round once produce the same bytes wherever two serve a request.
 Tests compare them byte for byte. The CUDA and Triton `embedding.rope`

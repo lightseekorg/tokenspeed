@@ -747,7 +747,9 @@ def test_planned_index_candidate_pages_reach_only_declaring_leaves(
     _ = fresh_registry
     compactions = []
 
-    def compact(table, requests, causal, page_size):
+    def compact(
+        table, requests, causal, page_size, *, query_group_size, columns, overflow
+    ):
         compactions.append(table)
         shape = (requests.numel(), table.shape[1])
         return (
@@ -802,12 +804,22 @@ def test_planned_index_candidate_pages_reach_only_declaring_leaves(
         )
         plan = dsa_pkg.plan_dsa_index_candidates
         assert (
-            plan(*inputs, page_size=64, solution="silent", logits_dtype=torch.float32)
+            plan(
+                *inputs,
+                page_size=64,
+                solution="silent",
+                logits_dtype=torch.float32,
+                query_group_size=None,
+            )
             is None
         )
         assert not compactions
         pages = plan(
-            *inputs, page_size=64, solution="declaring", logits_dtype=torch.float32
+            *inputs,
+            page_size=64,
+            solution="declaring",
+            logits_dtype=torch.float32,
+            query_group_size=None,
         )
         assert pages.kernel == "declaring" and compactions == [inputs[3]]
 

@@ -20,7 +20,23 @@ PID labels. Lazy files appear on subsequent scrapes. Temporary unpublished files
 and directories outside this layout are not metric sources. Malformed published
 files remain errors rather than being skipped or treated as zero.
 
+## Serving snapshots
+
+Each serving exporter with a Prometheus root owns one writer thread. Updates
+replace the pending absolute value of each sample. A histogram observation
+updates its sum and bucket in the same batch. Every 100 ms the writer swaps
+out the pending batch, releases the producer lock and writes the files. A
+failed sample is retried unless a newer value has superseded it. Pending
+memory scales with distinct samples, independent of the update rate.
+
+Scrapes see the most recently published values. A slow filesystem can extend
+the delay beyond one interval. Plugin events retain their own delivery
+semantics. Direct users of `Exporter::new` get immediate writes.
+
 ## Retirement
+
+The final owner wakes and joins the serving writer for a last flush before
+file retirement. A hard kill can lose updates pending since the last flush.
 
 A Rust exporter dropping its final owner removes only its own live-gauge files.
 Its counter and histogram files remain: deleting those would lose cumulative

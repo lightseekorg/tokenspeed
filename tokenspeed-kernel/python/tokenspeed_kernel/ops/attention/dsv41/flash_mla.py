@@ -145,7 +145,7 @@ def _native_query(q, sink, *, strided_tokens):
             "attention sink must be FP32 [query heads] on the query device"
         )
     if padded == heads:
-        # Fused prefill reads q.stride(0). Joint main/index projections
+        # Ascend fused attention reads q.stride(0). Joint main/index projections
         # share each token's row while the main heads themselves are dense.
         if not strided_tokens or q.stride()[1:] != (512, 1) or q.stride(0) >= 2**31:
             q = q.contiguous()
@@ -166,9 +166,8 @@ def _native_query(q, sink, *, strided_tokens):
 
 
 def _paged(cache, role, stride_alignment):
-    # FlashMLA detects the layout from the row width; the widths a role may
-    # carry are the codec's. Which of them a build reads is an arch property:
-    # every target reads V4 (584), sm100 and above add V4.1 (528 and 288).
+    # Row width identifies the codec. The decode entry point selects the
+    # placement of scale bytes within a page.
     widths = _PAGED_FORMATS[role]
     if cache.ndim != 3 or cache.shape[2] not in widths:
         raise ValueError(
@@ -209,6 +208,18 @@ def _slots(slots, lengths, tokens):
     if width != slots.shape[1]:
         slots = F.pad(slots, (0, width - slots.shape[1]), value=-1)
     return slots.contiguous().unsqueeze(1), lengths.to(torch.int32).contiguous()
+
+
+def _fused_paged_selection(cache, slots, lens, tokens, role, alignment):
+    indices, lengths = _slots(slots, lens, tokens)
+    pages = _paged(cache, role, 1 if cache.device.type == "npu" else alignment)
+    if cache.device.type == "npu":
+        data, scales = (512, 16) if role == "swa" else (256, 32)
+        if cache.shape[-1] != data + scales:
+            raise ValueError(
+                f"Ascend fused decode requires {data + scales}-byte {role} rows"
+            )
+    return pages, indices, lengths
 
 
 @register_kernel(
@@ -411,9 +422,7 @@ def flashmla_selected_attention_fp8(
     ):
         raise ValueError("Fused decode RoPE table must be FP32 [max_positions,64]")
 
-    q, attn_sink = _native_query(
-        q, attn_sink, strided_tokens=prefill_kv is not None and q.device.type == "npu"
-    )
+    q, attn_sink = _native_query(q, attn_sink, strided_tokens=q.device.type == "npu")
     if prefill_kv is not None:
         if any(tensor is not None for tensor in paged_inputs):
             raise ValueError("workspace attention does not take paged inputs")
@@ -430,10 +439,6 @@ def flashmla_selected_attention_fp8(
         ):
             raise ValueError("workspace indices must be integer [tokens, capacity]")
     else:
-        if q.device.type == "npu":
-            raise ValueError(
-                "Ascend fused attention requires the BF16 prefill workspace"
-            )
         if swa_cache is None:
             raise ValueError("paged attention requires a SWA cache")
         if (global_cache is None) != (global_slots is None) or (
@@ -442,12 +447,35 @@ def flashmla_selected_attention_fp8(
             raise ValueError(
                 "global cache, slots and lengths must be supplied together"
             )
-        indices, lengths = _slots(swa_slots, swa_lens, tokens)
-        k_cache = _paged(swa_cache, "swa", 512)
+
+        if q.device.type == "npu":
+            decode = getattr(_FUSED_FLASH_MLA_API, "decode_page_planar", None)
+            if not callable(decode):
+                raise RuntimeError(
+                    "Ascend V4.1 fused paged decode requires FlashMLA "
+                    "fused_norm_rope_attn_rope_cast.decode_page_planar; rebuild "
+                    "the Ascend extension and Python package together."
+                )
+        else:
+            decode = _FUSED_FLASH_MLA_API.decode
+        k_cache, indices, lengths = _fused_paged_selection(
+            swa_cache,
+            swa_slots,
+            swa_lens,
+            tokens,
+            "swa",
+            512,
+        )
         extra_cache, extra_indices, extra_lengths = None, None, None
         if global_cache is not None:
-            extra_cache = _paged(global_cache, "global", 256)
-            extra_indices, extra_lengths = _slots(global_slots, global_lens, tokens)
+            extra_cache, extra_indices, extra_lengths = _fused_paged_selection(
+                global_cache,
+                global_slots,
+                global_lens,
+                tokens,
+                "global",
+                256,
+            )
     if tokens == 0:
         from tokenspeed_kernel.ops.attention.dsv41 import allocate_fp8_output
 
@@ -487,7 +515,7 @@ def flashmla_selected_attention_fp8(
         )
         return codes, scales
 
-    codes, scales, _ = _FUSED_FLASH_MLA_API.decode(
+    codes, scales, _ = decode(
         k_cache=k_cache,
         indices_in_kvcache=indices.squeeze(1),
         topk_length=lengths,
