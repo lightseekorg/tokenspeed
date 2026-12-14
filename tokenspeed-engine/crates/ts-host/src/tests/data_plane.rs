@@ -573,6 +573,9 @@ class Plane:
     def control_thread_guard(self):
         return Guard(self)
 
+    def set_signal_poller(self, handle):
+        pass
+
     def enter_forward_thread(self):
         self.note("enter_forward_thread")
 

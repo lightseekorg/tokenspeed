@@ -65,6 +65,7 @@ from multiprocessing import Pipe
 from multiprocessing.connection import Connection
 from multiprocessing.reduction import ForkingPickler
 from pathlib import Path
+from typing import Any
 
 import msgspec
 import torch
@@ -959,22 +960,10 @@ class HostDataPlane:
         self._signal_emitter = None
 
     def set_signal_poller(self, handle: Any) -> None:
-        """Bind Rust's zero-GIL mapped/pinned host signal poller."""
-        from tokenspeed.runtime.engine.host_signal_emitter import (
-            HostSignalEmitter,
-            host_signal_poller_disabled,
-        )
-
-        if host_signal_poller_disabled():
-            return
-        device = getattr(getattr(self._device, "_executor", None), "device", None)
-        if device is None or torch.device(device).type not in ("cuda", "npu"):
-            return
-        emitter = HostSignalEmitter(handle, torch.device(device))
+        """Bind Rust's zero-GIL pinned host signal poller."""
+        emitter = self._device.attach_signal_poller(handle)
         self._signal_emitter = emitter
-        if hasattr(self._device, "set_signal_emitter"):
-            self._device.set_signal_emitter(emitter)
-        if self._epd is not None and hasattr(self._epd, "set_signal_emitter"):
+        if emitter is not None and self._epd is not None:
             self._epd.set_signal_emitter(emitter)
 
     @staticmethod

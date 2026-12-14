@@ -749,7 +749,7 @@ private:
     // A waiting prompt with a peer hint asks its holder, once; one past its
     // wait gives the holder up. With Host landings, a prompt the holder
     // answered starts its landing into Host here (startPeerHostLanding).
-    void preparePeer(Request& request);
+    void preparePeer(Request& request, bool count_disk_wait);
     // The answered prompt's landing into Host blocks before its admission:
     // it waits in Prefetching, or is admitted from its local hit when the
     // Host cannot take the whole answered prefix.

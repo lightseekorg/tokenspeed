@@ -29,11 +29,17 @@ with zero Python GIL acquisition and zero ``cudaEventQuery`` / ``aclrtQueryEvent
 
 from __future__ import annotations
 
-import os
 from collections.abc import Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
+
+from tokenspeed.runtime.execution._draft_overlap import RoundFence
+
+if TYPE_CHECKING:
+    from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+        TorchMemorySaverAdapter,
+    )
 
 LANE_L2_WRITE = 0
 LANE_L2_LOAD = 1
@@ -47,14 +53,16 @@ _SEQ_RING_SIZE = 65536
 _SEQ_MASK = _SEQ_RING_SIZE - 1
 
 
-def host_signal_poller_disabled() -> bool:
-    return os.environ.get("TS_DISABLE_HOST_SIGNAL_POLLER", "0") == "1"
-
-
 class HostSignalEmitter:
     """Forward-thread writer for pinned host completion signal words."""
 
-    def __init__(self, handle: Any, device: torch.device) -> None:
+    def __init__(
+        self,
+        handle: Any,
+        device: torch.device,
+        *,
+        memory_saver_adapter: TorchMemorySaverAdapter,
+    ) -> None:
         self._handle = handle
         self._device = torch.device(device)
         if self._device.type not in ("cuda", "npu"):
@@ -63,13 +71,22 @@ class HostSignalEmitter:
             )
         self._dev_mod = torch.get_device_module(self._device.type)
         # Keep both tensors alive for the entire lifetime of HostDataPlane.
+        # Allocate the device sequence table inside ``runtime_states`` so
+        # memory-saver pause/resume backs up and unmaps it without pinning an
+        # ordinary caching-allocator segment.
         self._host_words = torch.zeros(NUM_LANES, dtype=torch.int32, pin_memory=True)
-        self._dev_seq_table = torch.arange(
-            0, _SEQ_RING_SIZE, dtype=torch.int32, device=self._device
-        )
+        with memory_saver_adapter.named_region("runtime_states"):
+            self._dev_seq_table = torch.arange(
+                0, _SEQ_RING_SIZE, dtype=torch.int32, device=self._device
+            )
         self._signal_stream = self._dev_mod.Stream(device=self._device)
         self._seqs = [0] * NUM_LANES
         self._handle.register_host_buffer(int(self._host_words.data_ptr()), NUM_LANES)
+
+    @property
+    def cache_lanes(self) -> bool:
+        """Whether Rust owns the L2 and state-commit cache-ACK lanes."""
+        return bool(self._handle.cache_lanes)
 
     def _emit_on_stream(self, lane: int, stream: Any) -> int:
         seq = (self._seqs[lane] + 1) & _SEQ_MASK
@@ -133,7 +150,7 @@ class HostSignalEmitter:
     def emit_forward_done(self, copy_event: Any) -> None:
         if copy_event is None:
             return
-        ev = getattr(copy_event, "done", copy_event)
+        ev = copy_event.done if isinstance(copy_event, RoundFence) else copy_event
         self._signal_stream.wait_event(ev)
         seq = self._emit_on_stream(LANE_FORWARD_DONE, self._signal_stream)
         self._handle.record_forward_signal(seq)

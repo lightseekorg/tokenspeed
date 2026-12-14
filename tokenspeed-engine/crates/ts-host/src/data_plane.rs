@@ -349,16 +349,15 @@ impl PythonDataPlane {
         replay_retirement: bool,
         shared_l2_handle: Py<shared_l2::Handle>,
     ) -> Result<Self, String> {
-        let signal_poller = Arc::new(SignalPoller::default());
+        // With cache event logging the cache ACKs keep the Python completion
+        // queues, whose polls also collect the copies' observations.
+        let signal_poller = Arc::new(SignalPoller::new(cache_events.is_none()));
         let guard = Python::attach(|py| {
-            let bound = plane.bind(py);
-            if bound.hasattr("set_signal_poller").unwrap_or(false) {
-                let handle = Py::new(py, signal_poller::Handle::new(signal_poller.clone()))
-                    .map_err(|error| describe(py, &error))?;
-                bound
-                    .call_method1("set_signal_poller", (handle,))
-                    .map_err(|error| describe(py, &error))?;
-            }
+            let handle = Py::new(py, signal_poller::Handle::new(signal_poller.clone()))
+                .map_err(|error| describe(py, &error))?;
+            plane
+                .call_method1(py, "set_signal_poller", (handle,))
+                .map_err(|error| describe(py, &error))?;
             plane
                 .call_method0(py, "control_thread_guard")
                 .and_then(|guard| guard.call_method0(py, "__enter__").map(|_| guard))
@@ -536,17 +535,18 @@ impl DataPlane for PythonDataPlane {
         self.signal_poller.is_active()
     }
 
-    fn is_complete_ready(&self, pending: &ForwardId) -> Option<bool> {
-        if !self.signal_poller.is_active() {
-            return None;
-        }
-        if self.shared.failure().is_some() {
-            return Some(true);
-        }
+    fn is_complete_ready(&self, pending: &ForwardId) -> Result<bool, DataPlaneError> {
+        self.failed()?;
         if !self.shared.has_launched(*pending) {
-            return Some(false);
+            return Ok(false);
         }
-        self.signal_poller.is_forward_ready(*pending)
+        // A forward launched without a recorded sequence commits through the
+        // blocking `complete`, on every replica member alike (the loop agrees
+        // on readiness before committing).
+        Ok(self
+            .signal_poller
+            .is_forward_ready(*pending)
+            .unwrap_or(true))
     }
 
     fn complete(&mut self, forward: ForwardId) -> Result<ForwardResult, DataPlaneError> {
@@ -575,8 +575,8 @@ impl DataPlane for PythonDataPlane {
                 })
                 .collect());
         }
-        // P0 zero-GIL path: poll mapped/pinned host signal words directly in Rust.
-        if self.signal_poller.is_active() && self.cache_events.is_none() {
+        // The cache lanes: the ACKs' host signal words, read without the GIL.
+        if self.signal_poller.cache_lanes_active() {
             self.failed()?;
             return Ok(self.signal_poller.poll_cache_events());
         }

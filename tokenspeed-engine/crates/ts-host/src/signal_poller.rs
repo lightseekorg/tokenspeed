@@ -18,15 +18,27 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-//! Zero-GIL, zero-driver-lock completion poller backed by pinned/mapped host
-//! memory signal words.
+//! Completion queries that read pinned host signal words instead of taking
+//! the GIL.
 //!
-//! The forward thread emits a 4-byte stream-ordered write (CUDA
-//! `cuStreamWriteValue32` or universal 4-byte async D2H copy on CUDA/Ascend
-//! NPU) to a dedicated lane in pinned host memory and pushes the lightweight
-//! metadata (`op_ids`, `retirement_id`, EPD `slots`, or `forward_id`) here.
-//! The control thread polls `AtomicU32` loads directly in Rust without
-//! acquiring the Python GIL or invoking `cudaEventQuery` / `aclrtQueryEvent`.
+//! Each asynchronous device stream the data plane completes (L2 write, L2
+//! load, state commit, replay retirement, EPD release, forward results) owns
+//! one `int32` word ("lane") in a pinned host array. The forward thread
+//! (`HostSignalEmitter` in Python) enqueues a stream-ordered 4-byte
+//! device-to-host copy of the lane's next 16-bit sequence number behind the
+//! work it submits, and pushes that work's metadata (`op_ids`,
+//! `retirement_id`, EPD `slots`, or the forward's sequence) here. The control
+//! thread compares the lane word with each queued sequence through an
+//! `AtomicU32` acquire load: no GIL and no device event query.
+//!
+//! One stream writes each lane, so its word only moves forward (modulo 2^16)
+//! and the queued entries complete in FIFO order.
+//!
+//! Whether the three cache lanes (L2 write, L2 load, state commit) are used is
+//! decided here, once, when the poller is created (`cache_lanes`): with cache
+//! event logging the cache ACKs keep the Python completion queues, whose
+//! polls also collect the copies' observations. Python reads the decision
+//! from the handle, and a cache op pushed while the lanes are off is refused.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -40,9 +52,9 @@ use parking_lot::Mutex;
 use pyo3::{exceptions::PyValueError, prelude::*};
 use ts_scheduler::{CacheEvent, CacheEventKind};
 
-/// Lane indices into the pinned host `u32` signal word array:
-/// `0` = L2 write, `1` = L2 load, `2` = state commit,
-/// `3` = replay retire, `4` = EPD release, `5` = forward done.
+// Lane indices into the pinned host `int32` array, matching
+// `host_signal_emitter.py`: 0 = L2 write, 1 = L2 load, 2 = state commit (the
+// cache lanes), 3 = replay retirement, 4 = EPD release, 5 = forward results.
 const NUM_CACHE_LANES: usize = 3;
 const LANE_REPLAY_RETIRE: usize = 3;
 const LANE_EPD_RELEASE: usize = 4;
@@ -80,7 +92,8 @@ pub(crate) struct SignalPoller {
     host_addr: AtomicUsize,
     num_lanes: AtomicUsize,
     active: AtomicBool,
-    cache_lanes: [Mutex<VecDeque<PendingCacheOp>>; NUM_CACHE_LANES],
+    cache_lanes: bool,
+    cache_queues: [Mutex<VecDeque<PendingCacheOp>>; NUM_CACHE_LANES],
     replay_queue: Mutex<VecDeque<PendingReplay>>,
     completed_replay: AtomicU64,
     epd_queue: Mutex<VecDeque<PendingEpd>>,
@@ -88,13 +101,16 @@ pub(crate) struct SignalPoller {
     forward_seqs: Mutex<HashMap<u64, u32>>,
 }
 
-impl Default for SignalPoller {
-    fn default() -> Self {
+impl SignalPoller {
+    /// A poller with no host buffer yet; `cache_lanes` decides whether the
+    /// cache ACKs use their lanes or the Python completion queues.
+    pub(crate) fn new(cache_lanes: bool) -> Self {
         Self {
             host_addr: AtomicUsize::new(0),
             num_lanes: AtomicUsize::new(0),
             active: AtomicBool::new(false),
-            cache_lanes: [
+            cache_lanes,
+            cache_queues: [
                 Mutex::new(VecDeque::new()),
                 Mutex::new(VecDeque::new()),
                 Mutex::new(VecDeque::new()),
@@ -106,11 +122,15 @@ impl Default for SignalPoller {
             forward_seqs: Mutex::new(HashMap::new()),
         }
     }
-}
 
-impl SignalPoller {
+    /// Whether the data plane registered its host signal buffer.
     pub(crate) fn is_active(&self) -> bool {
         self.active.load(Ordering::Acquire)
+    }
+
+    /// Whether the cache ACKs are read from their lanes.
+    pub(crate) fn cache_lanes_active(&self) -> bool {
+        self.cache_lanes && self.is_active()
     }
 
     #[allow(unsafe_code)]
@@ -121,16 +141,17 @@ impl SignalPoller {
             addr != 0 && lane < len,
             "signal lane {lane} out of bounds (addr={addr:#x}, len={len})"
         );
-        // SAFETY: `addr` points to `len` pinned host `u32` words kept alive by
-        // `HostDataPlane` for the entire lifetime of `PythonDataPlane`.
+        // SAFETY: `addr` points to `len` aligned host `u32` words that the
+        // Python data plane keeps alive for as long as it holds this poller.
         let word = unsafe { AtomicU32::from_ptr((addr as *mut u32).add(lane)) };
         word.load(Ordering::Acquire)
     }
 
     pub(crate) fn register_host_buffer(&self, addr: usize, num_lanes: usize) -> Result<(), String> {
-        if addr == 0 || num_lanes < NUM_LANES {
+        let misaligned = addr & (std::mem::align_of::<AtomicU32>() - 1) != 0;
+        if addr == 0 || num_lanes < NUM_LANES || misaligned {
             return Err(format!(
-                "invalid host signal buffer: addr={addr:#x}, num_lanes={num_lanes} (need >= {NUM_LANES})"
+                "invalid host signal buffer: addr={addr:#x}, num_lanes={num_lanes} (need an aligned buffer of >= {NUM_LANES})"
             ));
         }
         self.host_addr.store(addr, Ordering::Release);
@@ -139,11 +160,39 @@ impl SignalPoller {
         Ok(())
     }
 
-    /// Control thread (0 GIL): drain all completed L2/StateCommit cache ops.
+    /// Forward thread: queue a cache op whose ACK waits for `target_seq` on
+    /// its lane (or for nothing, `immediate`).
+    fn push_cache_op(
+        &self,
+        lane: usize,
+        target_seq: u32,
+        kind: CacheEventKind,
+        op_ids: Vec<u32>,
+        immediate: bool,
+    ) -> Result<(), String> {
+        if !self.cache_lanes {
+            return Err(
+                "cache ACKs use the Python completion queues: the cache lanes are off".into(),
+            );
+        }
+        let queue = self
+            .cache_queues
+            .get(lane)
+            .ok_or_else(|| format!("invalid cache lane {lane}"))?;
+        queue.lock().push_back(PendingCacheOp {
+            target_seq,
+            immediate,
+            kind,
+            op_ids,
+        });
+        Ok(())
+    }
+
+    /// Control thread (no GIL): drain the completed L2 and state commit ops.
     pub(crate) fn poll_cache_events(&self) -> Vec<CacheEvent> {
         let mut out = Vec::new();
-        for (lane, lane_queue) in self.cache_lanes.iter().enumerate() {
-            let mut q = lane_queue.lock();
+        for (lane, queue) in self.cache_queues.iter().enumerate() {
+            let mut q = queue.lock();
             if q.is_empty() {
                 continue;
             }
@@ -164,7 +213,8 @@ impl SignalPoller {
         out
     }
 
-    /// Control thread (0 GIL): advance and return the latest completed replay retirement ID.
+    /// Control thread (no GIL): advance and return the latest completed
+    /// replay retirement ID.
     pub(crate) fn poll_replay_retirement(&self) -> u64 {
         let mut q = self.replay_queue.lock();
         if !q.is_empty() {
@@ -181,7 +231,7 @@ impl SignalPoller {
         self.completed_replay.load(Ordering::Acquire)
     }
 
-    /// Control thread (0 GIL): drain all completed EPD receive slots.
+    /// Control thread (no GIL): drain the completed EPD receive slots.
     pub(crate) fn poll_epd_released(&self) -> Vec<usize> {
         let mut q = self.epd_queue.lock();
         if q.is_empty() {
@@ -199,15 +249,16 @@ impl SignalPoller {
         out
     }
 
-    /// Forward thread: bind the `FORWARD_DONE` sequence recorded during `execute()`
-    /// to Rust's `ForwardId`.
+    /// Forward thread: bind the forward-results sequence recorded while
+    /// `execute` ran to the host's `ForwardId`.
     pub(crate) fn bind_forward(&self, forward_id: u64) {
         if let Some(seq) = self.pending_forward_seq.lock().take() {
             self.forward_seqs.lock().insert(forward_id, seq);
         }
     }
 
-    /// Control thread (0 GIL): non-blocking check whether `forward_id`'s D2H copy landed.
+    /// Control thread (no GIL): whether `forward_id`'s results landed on the
+    /// host; `None` when no sequence was recorded for it.
     pub(crate) fn is_forward_ready(&self, forward_id: u64) -> Option<bool> {
         if !self.is_active() {
             return None;
@@ -217,14 +268,14 @@ impl SignalPoller {
         Some(reached_u16(cur, seq))
     }
 
-    /// Control thread: remove a forward's sequence entry once committed.
+    /// Control thread: forget a committed forward's sequence.
     pub(crate) fn remove_forward(&self, forward_id: u64) {
         self.forward_seqs.lock().remove(&forward_id);
     }
 
     pub(crate) fn clear_cache_ops(&self) {
-        for lane_queue in &self.cache_lanes {
-            lane_queue.lock().clear();
+        for queue in &self.cache_queues {
+            queue.lock().clear();
         }
     }
 }
@@ -243,6 +294,12 @@ impl Handle {
 
 #[pymethods]
 impl Handle {
+    /// Whether the cache ACKs (L2 write/load, state commit) use their lanes.
+    #[getter]
+    fn cache_lanes(&self) -> bool {
+        self.poller.cache_lanes
+    }
+
     fn register_host_buffer(&self, addr: usize, num_lanes: usize) -> PyResult<()> {
         self.poller
             .register_host_buffer(addr, num_lanes)
@@ -257,9 +314,6 @@ impl Handle {
         op_ids: Vec<u32>,
         immediate: bool,
     ) -> PyResult<()> {
-        if lane >= NUM_CACHE_LANES {
-            return Err(PyValueError::new_err(format!("invalid cache lane {lane}")));
-        }
         let kind = match kind {
             "WriteBackDoneEvent" => CacheEventKind::WriteBackDone,
             "LoadBackDoneEvent" => CacheEventKind::LoadBackDone,
@@ -272,47 +326,29 @@ impl Handle {
                 )))
             }
         };
-        self.poller.cache_lanes[lane]
-            .lock()
-            .push_back(PendingCacheOp {
-                target_seq,
-                immediate,
-                kind,
-                op_ids,
-            });
-        Ok(())
+        self.poller
+            .push_cache_op(lane, target_seq, kind, op_ids, immediate)
+            .map_err(PyValueError::new_err)
     }
 
-    fn push_replay_retirement(
-        &self,
-        target_seq: u32,
-        retirement_id: u64,
-        immediate: bool,
-    ) -> PyResult<()> {
+    fn push_replay_retirement(&self, target_seq: u32, retirement_id: u64, immediate: bool) {
         self.poller.replay_queue.lock().push_back(PendingReplay {
             target_seq,
             immediate,
             retirement_id,
         });
-        Ok(())
     }
 
     fn completed_replay_retirement(&self) -> u64 {
         self.poller.completed_replay.load(Ordering::Acquire)
     }
 
-    fn push_epd_release(
-        &self,
-        target_seq: u32,
-        slots: Vec<usize>,
-        immediate: bool,
-    ) -> PyResult<()> {
+    fn push_epd_release(&self, target_seq: u32, slots: Vec<usize>, immediate: bool) {
         self.poller.epd_queue.lock().push_back(PendingEpd {
             target_seq,
             immediate,
             slots,
         });
-        Ok(())
     }
 
     fn record_forward_signal(&self, target_seq: u32) {
@@ -321,5 +357,153 @@ impl Handle {
 
     fn clear_cache_ops(&self) {
         self.poller.clear_cache_ops();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A host signal buffer the test writes as the device copies would.
+    struct Words([AtomicU32; NUM_LANES]);
+
+    impl Words {
+        fn new() -> Self {
+            Self(std::array::from_fn(|_| AtomicU32::new(0)))
+        }
+
+        fn signal(&self, lane: usize, seq: u32) {
+            self.0[lane].store(seq, Ordering::Release);
+        }
+
+        fn poller(&self, cache_lanes: bool) -> SignalPoller {
+            let poller = SignalPoller::new(cache_lanes);
+            poller
+                .register_host_buffer(self.0.as_ptr() as usize, NUM_LANES)
+                .unwrap();
+            poller
+        }
+    }
+
+    fn op_ids(events: &[CacheEvent]) -> Vec<u32> {
+        events.iter().map(|event| event.op_id).collect()
+    }
+
+    fn push_write(poller: &SignalPoller, seq: u32, op_ids: Vec<u32>) {
+        poller
+            .push_cache_op(0, seq, CacheEventKind::WriteBackDone, op_ids, false)
+            .unwrap();
+    }
+
+    #[test]
+    fn cache_ops_complete_in_order_up_to_the_signalled_sequence() {
+        let words = Words::new();
+        let poller = words.poller(true);
+        push_write(&poller, 1, vec![10, 11]);
+        push_write(&poller, 2, vec![12]);
+        push_write(&poller, 3, vec![13]);
+        assert!(poller.poll_cache_events().is_empty());
+        words.signal(0, 2);
+        assert_eq!(op_ids(&poller.poll_cache_events()), [10, 11, 12]);
+        // Each op is acknowledged once.
+        assert!(poller.poll_cache_events().is_empty());
+        words.signal(0, 3);
+        assert_eq!(op_ids(&poller.poll_cache_events()), [13]);
+    }
+
+    #[test]
+    fn an_immediate_op_waits_for_the_ops_queued_before_it() {
+        let words = Words::new();
+        let poller = words.poller(true);
+        push_write(&poller, 1, vec![1]);
+        poller
+            .push_cache_op(0, 0, CacheEventKind::WriteBackDone, vec![2], true)
+            .unwrap();
+        assert!(poller.poll_cache_events().is_empty());
+        words.signal(0, 1);
+        assert_eq!(op_ids(&poller.poll_cache_events()), [1, 2]);
+    }
+
+    #[test]
+    fn lanes_complete_independently() {
+        let words = Words::new();
+        let poller = words.poller(true);
+        push_write(&poller, 1, vec![1]);
+        poller
+            .push_cache_op(2, 1, CacheEventKind::StateCommitDone, vec![2], false)
+            .unwrap();
+        words.signal(2, 1);
+        let events = poller.poll_cache_events();
+        assert_eq!(op_ids(&events), [2]);
+        assert_eq!(events[0].kind, CacheEventKind::StateCommitDone);
+    }
+
+    #[test]
+    fn sequences_wrap_at_sixteen_bits() {
+        assert!(reached_u16(0xFFFF, 0xFFFF));
+        assert!(reached_u16(0x0000, 0xFFFF));
+        assert!(reached_u16(0x0001, 0xFFFF));
+        assert!(!reached_u16(0xFFFE, 0xFFFF));
+        assert!(!reached_u16(0xFFFF, 0x0000));
+        let words = Words::new();
+        let poller = words.poller(true);
+        words.signal(0, 0xFFFE);
+        push_write(&poller, 0xFFFF, vec![1]);
+        push_write(&poller, 0x0000, vec![2]);
+        push_write(&poller, 0x0001, vec![3]);
+        assert!(poller.poll_cache_events().is_empty());
+        words.signal(0, 0x0000);
+        assert_eq!(op_ids(&poller.poll_cache_events()), [1, 2]);
+        words.signal(0, 0x0001);
+        assert_eq!(op_ids(&poller.poll_cache_events()), [3]);
+    }
+
+    #[test]
+    fn cache_ops_are_refused_while_the_cache_lanes_are_off() {
+        let words = Words::new();
+        let poller = words.poller(false);
+        assert!(!poller.cache_lanes_active());
+        assert!(poller
+            .push_cache_op(0, 1, CacheEventKind::WriteBackDone, vec![1], false)
+            .is_err());
+        assert!(words.poller(true).cache_lanes_active());
+        assert!(!SignalPoller::new(true).cache_lanes_active());
+    }
+
+    #[test]
+    fn replay_retirements_and_epd_slots_follow_their_lanes() {
+        let words = Words::new();
+        let poller = words.poller(true);
+        poller.replay_queue.lock().push_back(PendingReplay {
+            target_seq: 1,
+            immediate: false,
+            retirement_id: 7,
+        });
+        poller.epd_queue.lock().push_back(PendingEpd {
+            target_seq: 1,
+            immediate: false,
+            slots: vec![4, 5],
+        });
+        assert_eq!(poller.poll_replay_retirement(), 0);
+        assert!(poller.poll_epd_released().is_empty());
+        words.signal(LANE_REPLAY_RETIRE, 1);
+        words.signal(LANE_EPD_RELEASE, 1);
+        assert_eq!(poller.poll_replay_retirement(), 7);
+        assert_eq!(poller.poll_epd_released(), [4, 5]);
+    }
+
+    #[test]
+    fn a_forward_is_ready_once_its_recorded_sequence_lands() {
+        let words = Words::new();
+        let poller = words.poller(true);
+        // No sequence recorded for the forward: readiness is unknown.
+        assert_eq!(poller.is_forward_ready(0), None);
+        *poller.pending_forward_seq.lock() = Some(1);
+        poller.bind_forward(0);
+        assert_eq!(poller.is_forward_ready(0), Some(false));
+        words.signal(LANE_FORWARD_DONE, 1);
+        assert_eq!(poller.is_forward_ready(0), Some(true));
+        poller.remove_forward(0);
+        assert_eq!(poller.is_forward_ready(0), None);
     }
 }

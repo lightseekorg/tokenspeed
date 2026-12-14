@@ -215,6 +215,7 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.cache.peer import PeerGeometry
     from tokenspeed.runtime.cache.shared_l2.client import SharedL2ClientConfig
     from tokenspeed.runtime.configs.model_config import ModelConfig
+    from tokenspeed.runtime.engine.host_signal_emitter import HostSignalEmitter
     from tokenspeed.runtime.engine.scheduler_utils import SchedulerCacheGeometry
     from tokenspeed.runtime.execution.forward_reload import ForwardReloader
     from tokenspeed.runtime.execution.model_executor import ModelExecutor
@@ -513,7 +514,7 @@ class DeviceHandle:
         self._rebuild_peer_geometry = rebuild_peer_geometry
         # Private by convention AND by absence: nothing below returns it.
         self._executor = executor
-        self._signal_emitter = None
+        self._signal_emitter: HostSignalEmitter | None = None
         # State commit fences (``ExecutionPlan.state_commit_fence``): each
         # one's ACK waits on an event behind its plan's retraction commits.
         # Its own queue, as the fence needs no Host cache.
@@ -575,10 +576,27 @@ class DeviceHandle:
         event.record(self._executor.execution_stream)
         return event
 
-    def set_signal_emitter(self, emitter) -> None:
+    def attach_signal_poller(self, handle: Any) -> HostSignalEmitter | None:
+        """Create and bind a ``HostSignalEmitter`` on CUDA/NPU devices.
+
+        Allocates the device sequence table inside ``runtime_states`` so
+        memory-saver pause/resume backs up and unmaps it without pinning an
+        ordinary caching-allocator segment.
+        """
+        if self._forward_device.type not in ("cuda", "npu"):
+            return None
+        from tokenspeed.runtime.cache.l2.executor import HostCacheExecutor
+        from tokenspeed.runtime.engine.host_signal_emitter import HostSignalEmitter
+
+        emitter = HostSignalEmitter(
+            handle,
+            self._forward_device,
+            memory_saver_adapter=self._executor.memory_saver_adapter,
+        )
         self._signal_emitter = emitter
-        if self._l2 is not None and hasattr(self._l2, "set_signal_emitter"):
+        if isinstance(self._l2, HostCacheExecutor):
             self._l2.set_signal_emitter(emitter)
+        return emitter
 
     def retire_replay(self, retirement_id: int, slots: Sequence[int]) -> None:
         """Materialize old slots after settling drafting, ahead of their reuse."""
@@ -749,7 +767,7 @@ class DeviceHandle:
             # A peer reads from outside the streams: the scheduler lets it pin
             # the endpoints these retractions published once every replica
             # member acknowledges the commit enqueued above.
-            if self._signal_emitter is not None:
+            if self._signal_emitter is not None and self._signal_emitter.cache_lanes:
                 from tokenspeed.runtime.engine.host_signal_emitter import (
                     LANE_STATE_COMMIT,
                 )

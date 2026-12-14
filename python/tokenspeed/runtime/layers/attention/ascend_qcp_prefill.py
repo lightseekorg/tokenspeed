@@ -28,6 +28,7 @@ from tokenspeed_kernel.ops.attention.ascend_qcp_prefill_workspace import (
 )
 
 from tokenspeed.runtime.execution.query_shard import scatter_count
+from tokenspeed.runtime.utils.host_sync import host_to_device
 
 
 def _is_direct_current_page(
@@ -137,17 +138,9 @@ def prepare_qcp_prefill_gather_metadata(
     source_pages = torch.tensor(tuple(owners[rank].values()), dtype=torch.int64)
     slots = (source_pages[:, None] * page_size + torch.arange(page_size)).reshape(-1)
     target_device = torch.device(device)
-    if target_device.type != "cpu":
-        return (
-            packed.contiguous()
-            .pin_memory()
-            .to(device=target_device, non_blocking=True),
-            slots.contiguous().pin_memory().to(device=target_device, non_blocking=True),
-            tuple(len(owner) * page_size for owner in owners),
-        )
     return (
-        packed.to(device=target_device),
-        slots.to(device=target_device),
+        host_to_device(packed, dtype=packed.dtype, device=target_device),
+        host_to_device(slots, dtype=slots.dtype, device=target_device),
         tuple(len(owner) * page_size for owner in owners),
     )
 

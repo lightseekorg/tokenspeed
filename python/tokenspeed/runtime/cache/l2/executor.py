@@ -2034,7 +2034,7 @@ class HostCacheExecutor:
         self._signal_emitter = emitter
 
     def _use_host_signal_poller(self) -> bool:
-        return self._signal_emitter is not None and not self._cache_observations.enabled
+        return self._signal_emitter is not None and self._signal_emitter.cache_lanes
 
     def poll_results(self) -> list:
         """The completed ops' ACKs, both tiers; event queries only, never blocks."""
@@ -2097,7 +2097,8 @@ class HostCacheExecutor:
         self._unretired_write_event = None
         self._unretired_load_event = None
         self._completions.drop_all()
-        if self._signal_emitter is not None:
+        if self._use_host_signal_poller():
+            assert self._signal_emitter is not None
             self._signal_emitter.clear_cache_ops()
         with self._ack_lock:
             self._ready_load_acks.clear()

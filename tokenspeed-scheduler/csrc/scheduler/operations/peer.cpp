@@ -418,7 +418,7 @@ void Scheduler::startPeerHostLanding(Request& request) {
                                           std::move(tail)});
 }
 
-void Scheduler::preparePeer(Request& request) {
+void Scheduler::preparePeer(Request& request, bool count_disk_wait) {
     auto* submitted = request.GetIf<fsm::Submitted>();
     if (submitted == nullptr) {
         return;
@@ -461,7 +461,9 @@ void Scheduler::preparePeer(Request& request) {
         !submitted->admission.storage_prepared && disk_transfers_->HasProgressPending() &&
         (!forward_allowed_ || req_pool_allocator_.AvailableSlots() == 0) &&
         submitted->admission.disk_wait_plans < kMaxPeerDiskWaitPlans) {
-        ++submitted->admission.disk_wait_plans;
+        if (count_disk_wait) {
+            ++submitted->admission.disk_wait_plans;
+        }
         return;
     }
     submitted->admission.peer_prepared = true;

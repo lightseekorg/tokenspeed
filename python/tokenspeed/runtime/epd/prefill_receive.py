@@ -259,6 +259,7 @@ class EmbeddingPublisher:
         # the item died does not inherit the marker. The forward's invariant
         # checks that the admission-time rebuild ran.
         self._rebuilt: dict[int, Any] = {}
+        self._signal_emitter: Any = None
         self._lock = threading.Lock()
 
     def reserve(self, admission: int, rows: Sequence[int]) -> bool:
@@ -376,7 +377,7 @@ class EmbeddingPublisher:
                 if slot is not None:
                     slots.append(slot)
         if slots:
-            if getattr(self, "_signal_emitter", None) is not None:
+            if self._signal_emitter is not None:
                 if self._device.type in ("cuda", "npu"):
                     cur = torch.get_device_module(self._device.type).current_stream()
                     self._signal_emitter.emit_epd_release(slots, stream=cur)
