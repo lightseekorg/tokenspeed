@@ -912,7 +912,7 @@ def _dsa_attention(layer):
     )
     attn.q_b_wq_b_weight = f"{tag}.q_b_wq_b"
     attn.w_kc, attn.w_vc = f"{tag}.w_kc", f"{tag}.w_vc"
-    attn.decode_projection = None
+    attn.qkv_gate_indexer_weight = None
     layer.self_attn = attn
     return layer
 
@@ -929,12 +929,12 @@ def test_a_dsa_layer_binds_its_projection_packed_with_the_index_keys(monkeypatch
     """
     layers = _attention_layers()
     attn = _dsa_attention(layers[2]).self_attn
-    parts = [part.clone() for part in attn.decode_projection_parts()]
+    parts = [part.clone() for part in attn.input_projection_parts()]
     model = _bindable(monkeypatch, layers, attention=True)
 
     assert KimiLinearForCausalLM._prepare_decode_chain(model) is True
 
-    packed = attn.decode_projection
+    packed = attn.qkv_gate_indexer_weight
     assert packed.shape == (3808, HIDDEN) and torch.equal(packed, torch.cat(parts))
     indexer = attn.indexer
     views = (

@@ -866,6 +866,7 @@ def _case_dsa_compact_index_pages_bounded():
             positions,
             lengths,
             overflow,
+            query_group_size=1,
         )
         return (pages, positions, lengths, overflow)
 
