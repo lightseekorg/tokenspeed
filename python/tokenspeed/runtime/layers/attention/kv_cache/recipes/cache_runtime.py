@@ -76,6 +76,7 @@ class CacheRuntimeContract:
     # many CacheBlocks each group has, and how many share one LCM parent.
     group_page_counts: Mapping[str, int]
     group_packing: Mapping[str, int]
+    independent_group_ids: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
         prefix_granularity = require_positive_int(
@@ -123,8 +124,25 @@ class CacheRuntimeContract:
         # Both sides come from the plan, so this checks the plan's own
         # arithmetic: every group's blocks are its packing per parent times
         # the parent count, plus the reserved null block.
+        independent = frozenset(self.independent_group_ids)
+        if not independent <= expected_group_ids:
+            raise ValueError("independent cache groups must appear in group_specs")
+        for spec in self.group_specs:
+            if spec.group_id in independent and (
+                spec.attn_kind != "full_history"
+                or spec.shard_count != 1
+                or not 2 <= counts[spec.group_id] < (1 << 31)
+            ):
+                raise ValueError(
+                    "independent cache groups require unsharded full history and an int32 page count with a live page"
+                )
         expected_counts = {
-            group_id: num_lcm_blocks * packing[group_id] + 1 for group_id in group_ids
+            group_id: (
+                counts[group_id]
+                if group_id in independent
+                else num_lcm_blocks * packing[group_id] + 1
+            )
+            for group_id in group_ids
         }
         if counts != expected_counts:
             raise ValueError(
@@ -156,6 +174,7 @@ class CacheRuntimeContract:
             )
         object.__setattr__(self, "group_page_counts", MappingProxyType(counts))
         object.__setattr__(self, "group_packing", MappingProxyType(packing))
+        object.__setattr__(self, "independent_group_ids", independent)
 
     @property
     def virtual_block_counts(self) -> Mapping[str, int]:

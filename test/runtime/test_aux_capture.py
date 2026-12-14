@@ -57,6 +57,7 @@ from tokenspeed.runtime.models.glm5 import (  # noqa: E402
 from tokenspeed.runtime.models.gpt_oss import GptOssForCausalLM  # noqa: E402
 from tokenspeed.runtime.models.llama import LlamaForCausalLM  # noqa: E402
 from tokenspeed.runtime.models.longcat_flash import (  # noqa: E402
+    LongcatFlashForCausalLM,
     _RuntimeLongcatDecoderLayer,
     _RuntimeLongcatModel,
 )
@@ -133,6 +134,46 @@ def test_aux_capture_is_the_reduced_layer_input(model_cls):
     assert len(aux) == 2
     for got, layer in zip(aux, (layers[1], layers[3])):
         torch.testing.assert_close(got, layer.input_stream, rtol=0, atol=0)
+
+
+class _RecordingSink:
+    """A DFLASH capture sink that keeps what the target hands it."""
+
+    def __init__(self) -> None:
+        self.seen: list[tuple[int, torch.Tensor]] = []
+
+    def on_target_capture(self, capture_idx: int, hidden: torch.Tensor) -> None:
+        self.seen.append((capture_idx, hidden.clone()))
+
+
+@pytest.mark.parametrize(
+    "model_cls", [Qwen3_5ForCausalLM, DeepseekV3Model, _RuntimeLongcatModel]
+)
+def test_an_armed_sink_receives_each_tap_in_concat_order(model_cls):
+    layers = [_DeferredReduceLayer() for _ in range(4)]
+    model = SimpleNamespace(
+        layers=layers,
+        layers_to_capture=[1, 3],
+        _dflash_capture_idx_map={1: 0, 3: 1},
+        norm=None,
+    )
+    sink = _RecordingSink()
+    ctx = SimpleNamespace(
+        target_capture_sink=sink,
+        forward_mode=SimpleNamespace(is_idle=lambda: False),
+    )
+
+    _, aux = model_cls.forward(
+        model,
+        torch.zeros(3, dtype=torch.long),
+        None,
+        ctx,
+        input_embeds=torch.randn(3, 8),
+    )
+
+    assert [capture_idx for capture_idx, _ in sink.seen] == [0, 1]
+    for (_, seen), tap in zip(sink.seen, aux):
+        torch.testing.assert_close(seen, tap, rtol=0, atol=0)
 
 
 class _PassThroughLastLayer:
@@ -514,6 +555,7 @@ def test_capture_is_refused_where_forward_returns_no_taps(model_cls):
 )
 def test_capture_is_accepted_where_forward_returns_taps(model_cls):
     lm = _bare(model_cls)
+    lm.model.layers = nn.ModuleList(nn.Identity() for _ in range(8))
 
     lm.set_eagle3_layers_to_capture([1, 5])
 
@@ -539,20 +581,46 @@ def test_last_layer_is_tapped_at_the_final_norm(model_cls):
     assert lm.model.layers_to_capture == [2, 5]
     assert lm.model._dflash_capture_idx_map == {2: 0, 5: 1}
 
-    lm.set_eagle3_layers_to_capture([0, 4])
+    lm.set_eagle3_layers_to_capture([3, 0])
 
     assert lm.model.layers_to_capture == [1, 5]
 
 
 @pytest.mark.parametrize(
-    "model_cls", [Qwen3_5ForConditionalGeneration, Qwen3_5MoeForCausalLM]
+    "model_cls",
+    [LlamaForCausalLM, NemotronHForCausalLM, Qwen3_5ForConditionalGeneration],
 )
-def test_qwen35_refuses_eagle3_ids_the_loop_never_taps(model_cls):
+@pytest.mark.parametrize("draft", ["EAGLE3", "DFLASH"])
+def test_capture_refuses_ids_no_layer_outputs(model_cls, draft):
     lm = _bare(model_cls)
     lm.model.layers = nn.ModuleList(nn.Identity() for _ in range(4))
+    set_layers = {
+        "EAGLE3": lm.set_eagle3_layers_to_capture,
+        "DFLASH": lm.set_dflash_layers_to_capture,
+    }[draft]
 
-    with pytest.raises(ValueError, match=r"got \[-1, 3, 5\]"):
-        lm.set_eagle3_layers_to_capture([-1, 0, 3, 4, 5])
+    with pytest.raises(ValueError, match=rf"{draft} .*invalid ids \[-1, 4\]"):
+        set_layers([-1, 0, 3, 4])
+    with pytest.raises(ValueError, match=f"{draft} target layer ids must be unique"):
+        set_layers([1, 1])
+    assert "layers_to_capture" not in vars(lm.model)
+
+
+@pytest.mark.parametrize("draft", ["EAGLE3", "DFLASH"])
+def test_longcat_refuses_the_last_layer_its_loop_never_taps(draft):
+    lm = _bare(LongcatFlashForCausalLM)
+    lm.model.layers = nn.ModuleList(nn.Identity() for _ in range(4))
+    set_layers = {
+        "EAGLE3": lm.set_eagle3_layers_to_capture,
+        "DFLASH": lm.set_dflash_layers_to_capture,
+    }[draft]
+
+    with pytest.raises(ValueError, match=r"not the final norm; got ids \[3\]"):
+        set_layers([0, 3])
+
+    set_layers([2, 0])
+
+    assert lm.model.layers_to_capture == [1, 3]
 
 
 if __name__ == "__main__":
