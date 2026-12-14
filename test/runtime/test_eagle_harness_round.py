@@ -69,6 +69,9 @@ from tokenspeed.runtime.distributed.mapping import Mapping  # noqa: E402
 from tokenspeed.runtime.engine.scheduler_utils import make_config  # noqa: E402
 from tokenspeed.runtime.execution.context import ForwardContext  # noqa: E402
 from tokenspeed.runtime.execution.drafter.eagle import EagleDraftInput  # noqa: E402
+from tokenspeed.runtime.execution.drafter.eagle_harness.accept_stats import (  # noqa: E402
+    AcceptStats,
+)
 from tokenspeed.runtime.execution.drafter.eagle_harness.config import (  # noqa: E402
     ChainWidthEntry,
     ChainWidthTable,
@@ -1893,6 +1896,52 @@ def test_rank_0_logs_its_round_counts(tmp_path, caplog) -> None:
     assert stats.record(5, None, False) == (
         "EAGLE-Harness rounds 2: bs<=8 rule 1r/5q; bs<=512 prefill 1r/300q w3 1r/300q"
     )
+
+
+
+@needs_host_chain
+@torch.inference_mode()
+def test_acceptance_curves_book_an_eager_verify_at_the_full_window(tmp_path) -> None:
+    """``ACCEPT_STATS`` books a verify at the width it forwarded: a decode
+    graph's (``prepare_decode_graph_token_layout``), and the full window for
+    an eager forward after it, not the graph's stale narrower width."""
+    _write_cost_data(
+        str(tmp_path), verify_slope=0.06, tree_verify_widths=(0, 5, 11, 31)
+    )
+    rounds = _rounds(str(tmp_path), late=None, forward_cycles=0, shape=_TREE)
+    rounds.capture((1,))
+    drafter = rounds.drafter
+    drafter._accept_stats = stats = AcceptStats(
+        NODES, drafter.policy.cost_batch_size, MAX_BS, drafter.device
+    )
+    path = torch.full((MAX_BS * NODES,), -1, dtype=torch.int32, device="cuda")
+    path.view(MAX_BS, NODES)[:, :2] = torch.tensor([0, 1], dtype=torch.int32)
+    drafter._sampling_backend = SimpleNamespace(
+        accepted_path=lambda bs, n: path[: bs * n].view(bs, n)
+    )
+    rng = random.Random(3)
+
+    def round_(graph: bool) -> None:
+        rounds.draft(1, rng, slots=[0])
+        drafter.prepare_round_sampling([SamplingParams(temperature=0.0)])
+        drafter.finish_round(rounds.decode_ctx(1), 1 if graph else None)
+        drafter.complete_round()
+
+    # A round's open books the verify of the forward before it.
+    round_(graph=True)
+    booked = []
+    for graph in (True, True, False):
+        booked.append(_verify_width(rounds, 0) if graph else NODES)
+        round_(graph)
+    assert booked[1] < NODES
+    bucket = drafter.policy.cost_batch_size[1]
+    rounds_at = {}
+    for width in booked:
+        rounds_at[width] = rounds_at.get(width, 0) + 1
+    assert {(bucket, w) for w in booked} == set(stats._sums)
+    assert {key: t[0] for key, t in stats._times.items()} == {
+        (bucket, w): n for w, n in rounds_at.items()
+    }
 
 
 if __name__ == "__main__":

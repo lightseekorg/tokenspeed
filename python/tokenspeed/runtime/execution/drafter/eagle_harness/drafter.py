@@ -794,6 +794,10 @@ class EagleHarness(Eagle4):
                 measurement.record_verify(bs)
         else:
             if self._accept_stats is not None:
+                if graph_bs is None:
+                    # The forward ran eagerly: it verified the full window
+                    # (prepare_decode_graph_token_layout sets a replay's).
+                    self._accept_stats.verify_width(self.spec_num_tokens)
                 self._accept_stats.accepted(
                     bs, num_extends, self.policy.ranked, self.policy.flat
                 )
