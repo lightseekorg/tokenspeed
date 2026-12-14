@@ -463,11 +463,8 @@ def _residual_sample_kernel(
         tl.store(out, token)
 
 
-# verify_num_ptr: the policy's verify_num sits inside its state buffer (any
-# 4-byte alignment), a W=0 round's is a tensor of its own.
 @triton.jit(
-    do_not_specialize=["ranked_stride", "node_stride", "num_nodes", "store_size"],
-    do_not_specialize_on_alignment=["verify_num_ptr"],
+    do_not_specialize=["ranked_stride", "node_stride", "num_nodes", "store_size"]
 )
 def _publish_draft_q_kernel(
     ranked_ptr,  # int64 [bs, *]

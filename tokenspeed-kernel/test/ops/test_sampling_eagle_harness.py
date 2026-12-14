@@ -922,13 +922,10 @@ def test_triton_tree_kernels_do_not_recompile_across_rounds() -> None:
             _triton_tree_round(rows=rows, depth=depth, verify_at=rows % 4)
 
 
-def _triton_sampled_round(
-    bs: int, slot_base: int, launch: int, width: int, verify_at: int = -1
-) -> None:
+def _triton_sampled_round(bs: int, slot_base: int, launch: int, width: int) -> None:
     """One sampled round of the Triton build's sampled-tree kernels at ``bs``
-    requests: children of ``width`` expanded rows, the q publish (its
-    ``verify_num`` at ``verify_at`` of a state buffer, -1: a tensor of its
-    own), the tree rejection and the bonus."""
+    requests: children of ``width`` expanded rows, the q publish, the tree
+    rejection and the bonus."""
     k, nc, vocab, nodes, slots = 2, 32, 300, 7, 4
 
     def int32(*shape, fill=0):
@@ -951,8 +948,7 @@ def _triton_sampled_round(
     eh_triton.triton_eagle_harness_publish_draft_q(
         torch.arange(nodes, device=_DEVICE).repeat(bs, 1), node_slot, node_pos,
         q_store, qid_store, rows, torch.zeros_like(q_store), torch.zeros_like(qid_store),
-        slot_tab, pos_tab, _count(bs),
-        _count(nodes) if verify_at < 0 else _state_count(nodes, verify_at),
+        slot_tab, pos_tab, _count(bs), _count(nodes),
     )  # fmt: skip
     probas = torch.softmax(torch.randn((bs * nodes, vocab), device=_DEVICE), -1)
     tokens = int32(bs, nodes)
@@ -976,9 +972,8 @@ def _triton_sampled_round(
 
 def test_triton_sampled_tree_kernels_do_not_recompile_across_rounds() -> None:
     """Request counts, widths, slot bases and launches are runtime arguments
-    of the Triton build's sampled-tree kernels: new rounds reuse them, also
-    with ``verify_num`` at another alignment (a W=0 round's own tensor)."""
-    _triton_sampled_round(bs=5, slot_base=0, launch=0, width=2, verify_at=19)
+    of the Triton build's sampled-tree kernels: new rounds reuse them."""
+    _triton_sampled_round(bs=5, slot_base=0, launch=0, width=2)
     with assert_no_triton_compile(
         eh_sampled._sample_children_kernel,
         eh_sampled._publish_draft_q_kernel,
@@ -992,7 +987,6 @@ def test_triton_sampled_tree_kernels_do_not_recompile_across_rounds() -> None:
             (32, 1, 63, 1),
         ):
             _triton_sampled_round(bs, slot_base, launch, width)
-            _triton_sampled_round(bs, slot_base, launch, width, verify_at=bs % 4)
 
 
 @_sampled_trees

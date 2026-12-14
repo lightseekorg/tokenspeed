@@ -1083,7 +1083,7 @@ class EagleHarness(Eagle4):
             self._round_stream.wait_stream(pending.stream)
         with torch.cuda.stream(self._round_stream):
             if pending.skip:
-                self._write_root_tree(pending.bs, pending.sampled)
+                self._write_root_tree(pending.bs)
             elif not pending.chained:
                 self._advance(pending, pause_before_wait=False)
                 if pending.graph_bs is not None:
@@ -1671,12 +1671,13 @@ class EagleHarness(Eagle4):
                 policy.verify_num,
             )
 
-    def _write_root_tree(self, bs: int, sampled: bool) -> None:
+    def _write_root_tree(self, bs: int) -> None:
         """A W=0 round's finalize: each live request's verify tree is its
         root alone (the token ``draft`` wrote at pool node 0), the next
         round's inputs; slots past it repeat the root with parent -1, as
-        ``_write_verify_tree``'s unused slots do. Eager: three short
-        kernels, on the live rows."""
+        ``_write_verify_tree``'s unused slots do. Eager, on the live rows.
+        W=0 rounds are greedy (``_make_w0_from`` refuses sampled trees), so
+        no draft q is published."""
         pool, state = self._pool, self._round
         top_index = state["top_index"][:bs]
         top_index[:, 0].zero_()
@@ -1690,22 +1691,6 @@ class EagleHarness(Eagle4):
             state["live_rows"],
             state["root_verify_num"],
         )
-        if sampled:
-            draft_q, round_q = self.runtime_states.future_draft_q, self._sampled_q
-            eagle_harness_publish_draft_q(
-                top_index,
-                round_q.slot[:bs],
-                round_q.pos[:bs],
-                round_q.q[:bs],
-                round_q.q_ids[:bs],
-                state["rows"][:bs],
-                draft_q.q,
-                draft_q.q_ids,
-                draft_q.slot,
-                draft_q.pos,
-                state["live_rows"],
-                state["root_verify_num"],
-            )
 
 
 def pad_verify_rows(
