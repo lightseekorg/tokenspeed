@@ -217,6 +217,8 @@ protected:
                                                CacheCoordinator::AdmissionShortfall* admission_shortfall) const {
         _assert(demands_.size() == groups_.size(), "demands/groups size mismatch");
         _assert(shapes_.empty() || shapes_.size() == groups_.size(), "shapes/groups size mismatch");
+        // Covers the whole plan, fast paths included, so every admission emits
+        // this span; it keeps the name profiles already use.
         ProfileSpan profile_span{"AdmissionPlanner::fitWithEviction"};
         const bool fast_eligible =
             shapes_.empty() && !copy_in_point_ && !prefix_.device.tail && prefix_.host.per_group.empty();

@@ -179,6 +179,8 @@ AdmissionResult CacheCoordinator::commitAdmission(AdmissionPlan&& plan, std::spa
     if (admitted_tokens > 0 || state_prefix_cached) {
         acquired_prefix = acquirePrefix(std::move(plan.prefix), access_epoch);
     } else {
+        // Emit an empty span so the profile timeline keeps one acquirePrefix
+        // per admission.
         ProfileSpan profile_span{"CacheCoordinator::acquirePrefix"};
     }
     if (!request_access_epoch.has_value()) {

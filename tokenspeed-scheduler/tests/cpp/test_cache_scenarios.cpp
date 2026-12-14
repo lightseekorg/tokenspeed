@@ -4192,7 +4192,8 @@ TEST(ExtendResultEvent, AwaitingResultAbsorbsEmptyIntermediateResults) {
     request.Apply(fsm::ExtendResultEvent{{}, /*await_destination=*/false});
     EXPECT_TRUE(request.Is<fsm::PrefillAwaitingResult>()) << "an empty result must not end the wait";
 
-    request.Apply(fsm::ExtendResultEvent{{42}, /*await_destination=*/false});  // the final chunk's token
+    // The final chunk's token.
+    request.Apply(fsm::ExtendResultEvent{std::vector<std::int32_t>{42}, /*await_destination=*/false});
     EXPECT_TRUE(request.Is<fsm::PrefillDone>());
     EXPECT_EQ(request.LastToken(), 42);
 }
@@ -4237,7 +4238,7 @@ TEST(ExtendResultEvent, AwaitingResultCarriesForwardsInFlightIntoPrefillDone) {
 
     request.NoteResultLanded();
     // The final chunk's token, ahead of chunk 1's result.
-    request.Apply(fsm::ExtendResultEvent{{42}, /*await_destination=*/false});
+    request.Apply(fsm::ExtendResultEvent{std::vector<std::int32_t>{42}, /*await_destination=*/false});
     EXPECT_TRUE(request.Is<fsm::PrefillDone>());
     EXPECT_EQ(request.ResultsInFlight(), 1) << "chunk 1's forward is still out against these pages";
 
@@ -4363,7 +4364,7 @@ TEST(RetractionHeadroom, ReservesOnlyTheRemainingGenerationBudget) {
                                                       /*hit_tokens=*/0, fsm::CacheProgress{},
                                                       /*copy_in_blocks=*/{},
                                                       /*load_pairs=*/{}, /*awaits_result=*/false});
-    request.Apply(fsm::ExtendResultEvent{{42}, /*await_destination=*/false});
+    request.Apply(fsm::ExtendResultEvent{std::vector<std::int32_t>{42}, /*await_destination=*/false});
     request.Apply(fsm::ScheduleDecodeEvent{/*decode_input_tokens=*/1, DecodeSlotIndex{}});
     request.Apply(fsm::ExtendResultEvent{std::vector<std::int32_t>(999, 7), /*await_destination=*/false});
     ASSERT_EQ(request.GeneratedTokens(), 1000);
@@ -4427,7 +4428,7 @@ TEST(RetractionHeadroom, SpendingTheWindowNeverMakesItCoverTheRemainder) {
                                                       /*hit_tokens=*/0, fsm::CacheProgress{},
                                                       /*copy_in_blocks=*/{},
                                                       /*load_pairs=*/{}, /*awaits_result=*/false});
-    request.Apply(fsm::ExtendResultEvent{{42}, /*await_destination=*/false});
+    request.Apply(fsm::ExtendResultEvent{std::vector<std::int32_t>{42}, /*await_destination=*/false});
     request.Apply(fsm::ScheduleDecodeEvent{/*decode_input_tokens=*/1, DecodeSlotIndex{}});
     request.Apply(fsm::ExtendResultEvent{std::vector<std::int32_t>(4096, 7), /*await_destination=*/false});
     ASSERT_EQ(request.GeneratedTokens(), 4097);
@@ -6022,7 +6023,7 @@ TEST(SnapshotRetractEvent, APrefillDoneVictimResumesAsPrefillDone) {
     ASSERT_LT(pool.NumEmptyLcmBlocks(), 8);
 
     // The last chunk's ExtendResult lands while still PrefillDone.
-    request.Apply(fsm::ExtendResultEvent{{42}, /*await_destination=*/false});
+    request.Apply(fsm::ExtendResultEvent{std::vector<std::int32_t>{42}, /*await_destination=*/false});
 
     RetractForTest(request, coordinator, slots, /*epoch=*/1);
     EXPECT_TRUE(request.Is<fsm::Retracted>());
