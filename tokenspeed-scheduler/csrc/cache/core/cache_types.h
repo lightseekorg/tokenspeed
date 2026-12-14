@@ -326,7 +326,7 @@ struct RequestProgress {
 struct PrefixMatch {
     std::vector<CacheBlockRef> blocks{};
 
-    std::int32_t NumHitBlocks() const {
+    std::int32_t NumHitBlocks() const noexcept {
         std::int32_t count = 0;
         for (const CacheBlockRef& block_ref : blocks) {
             count += block_ref ? 1 : 0;

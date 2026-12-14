@@ -350,8 +350,33 @@ public:
 
     PrefixCacheIndex(const PrefixCacheIndex&) = delete;
     PrefixCacheIndex& operator=(const PrefixCacheIndex&) = delete;
-    PrefixCacheIndex(PrefixCacheIndex&&) = default;
-    PrefixCacheIndex& operator=(PrefixCacheIndex&&) = default;
+    PrefixCacheIndex(PrefixCacheIndex&&) noexcept = default;
+    PrefixCacheIndex& operator=(PrefixCacheIndex&&) noexcept = default;
+
+    // Borrowed single-tier lookup view: resolves the pool once before probing a
+    // prompt's keys so each key lookup skips scanning cache_entries_by_pool_.
+    class TierLookup {
+    public:
+        explicit operator bool() const noexcept { return index_ != nullptr; }
+        bool Contains(const CacheKey& key) const {
+            return index_ != nullptr && owner_->findEntry(*index_, key) != index_->entries.end();
+        }
+        std::optional<CacheBlockLocation> LocationOf(const CacheKey& key) const {
+            if (index_ == nullptr) return std::nullopt;
+            const auto entry = owner_->findEntry(*index_, key);
+            if (entry == index_->entries.end()) return std::nullopt;
+            return entry->block_ref->Location();
+        }
+
+    private:
+        friend class PrefixCacheIndex;
+        TierLookup(const PrefixCacheIndex& owner, const CacheEntries* index) noexcept : owner_{&owner}, index_{index} {}
+
+        const PrefixCacheIndex* owner_;
+        const CacheEntries* index_;
+    };
+
+    TierLookup Lookup(const BlockPool& pool) const noexcept { return TierLookup{*this, findCacheEntries(pool)}; }
 
     // Maintain the intersection of one source/peer pair. The secondary index
     // owns no blocks and follows source recency; ownership is read by cursors.
@@ -434,81 +459,8 @@ public:
     void Register(const BlockPool& pool, CacheBlockRef& block_ref, const CacheKey& key, std::uint64_t access_epoch,
                   std::int32_t logical_block_index, CacheBoundaryKind boundary_kind,
                   std::vector<std::pair<CacheKey, CacheBlockRef>>* newly_cached, SessionCacheOwner session) {
-        _assert(block_ref && block_ref.IsOwnedBy(pool), "cache block must belong to the target pool");
-        _assert(pool.BoundGroup(block_ref->Location().lcm_block_id) == group_id_,
-                "cache block must belong to the prefix index group");
-        validateKey(key);
-        CacheEntries& cache_index = cacheEntries(pool);
-        CacheEntryIterator existing_it = findEntry(cache_index, block_ref->Location());
-        if (existing_it != cache_index.entries.end()) {
-            _assert(existing_it->key == key, "one cache block location cannot change cache key");
-            if (existing_it->boundary_kind < boundary_kind) {
-                existing_it->boundary_kind = boundary_kind;
-            }
-            mergeSession(*existing_it, session);
-            touchEntry(cache_index, existing_it, access_epoch);
-            notePinned(cache_index, *existing_it);
-            return;
-        }
-        // One key lookup finds the canonical entry or indexes a new one,
-        // created with its key; a throw on the way leaves neither.
-        const auto [entry_it, inserted] = cache_index.by_key.FindOrInsert(
-            key, [&] { return cache_index.entries.emplace(cache_index.entries.end(), key); });
-        if (!inserted) {
-            if (entry_it->boundary_kind < boundary_kind) {
-                entry_it->boundary_kind = boundary_kind;
-            }
-            mergeSession(*entry_it, session);
-            touchEntry(cache_index, entry_it, access_epoch);
-            block_ref = entry_it->block_ref;
-            notePinned(cache_index, *entry_it);
-            return;
-        }
-
-        ++cache_index.membership;
-        CacheEntry& entry = *entry_it;
-        entry.block_ref = block_ref;
-        entry.last_access_epoch = session && session->demoted ? 0 : access_epoch;
-        entry.logical_block_index = logical_block_index;
-        entry.boundary_kind = boundary_kind;
-        entry.max_access_epoch = access_epoch;
-        entry.session = std::move(session);
-        cache_index.by_location.Set(entry_it->block_ref->Location(), entry_it);
-        countInParent(cache_index, entry_it->block_ref->Location(), entry.last_access_epoch);
-        entry.available_order.Insert(cache_index.available_order, evictionOrder(entry), entry_it);
-        if (cache_index.boundary_tree != nullptr) {
-            // The tree keys its nodes by content hash alone.
-            _assert(key.namespace_id == kDefaultCacheNamespaceId, "a tracked boundary lies in the default namespace");
-            entry_it->boundary =
-                cache_index.boundary_tree->HoldEntry(key.content_hash, cache_index.boundary_entry_kind);
-        }
-        if (cache_index.boundary_tree && cache_index.boundary_entry_kind.state) {
-            entry.checkpoints = cache_index.boundary_tree->GdsCheckpoints();
-            if (entry.checkpoints && cache_index.boundary_entry_kind.tier == CacheTier::kDevice) {
-                entry.use_observer.Observe(entry.block_ref, recordCheckpointRelease, &entry);
-            }
-        }
-        linkCommonEntry(cache_index, entry_it);
-        linkDiskCommonEntry(cache_index, entry_it);
-        notePinned(cache_index, entry);
-        if (cache_index.boundary_tree) {
-            if (auto* checkpoints = cache_index.boundary_tree->GdsCheckpoints()) {
-                entry.recovery_residency = RecoveryIndex::Residency{*checkpoints->RecoveryDependencies(), key,
-                                                                    cache_index.boundary_entry_kind.tier};
-            }
-            if (auto* ranker = cache_index.boundary_tree->GdsRanker()) {
-                const bool is_dem = entry.demoted || (entry.session && entry.session->demoted);
-                ranker->PushEvent(GdsMutationEvent{
-                    .kind = GdsMutationKind::kEntryRegister,
-                    .tier = cache_index.boundary_entry_kind.tier,
-                    .flag = is_dem,
-                    .key = key,
-                });
-            }
-        }
-        if (newly_cached != nullptr) {
-            newly_cached->emplace_back(key, block_ref);
-        }
+        registerEntry(cacheEntries(pool), pool, block_ref, key, access_epoch, logical_block_index, boundary_kind,
+                      newly_cached, session);
     }
 
     // Registers blocks[j] under keys[j]. blocks is the caller's own storage
@@ -518,16 +470,21 @@ public:
     void RegisterFullBlocks(const BlockPool& pool, std::span<CacheBlockRef> blocks, std::span<const CacheKey> keys,
                             std::uint64_t access_epoch, std::int32_t first_logical_block,
                             CacheBoundaryKind boundary_kind,
-                            std::vector<std::pair<CacheKey, CacheBlockRef>>* newly_cached, SessionCacheOwner session) {
+                            std::vector<std::pair<CacheKey, CacheBlockRef>>* newly_cached,
+                            const SessionCacheOwner& session) {
         _assert(first_logical_block >= 0, "first_logical_block must be >= 0");
         _assert(blocks.size() == keys.size(), "one key per published block");
+        if (keys.empty()) {
+            return;
+        }
+        CacheEntries& cache_index = cacheEntries(pool);
         for (std::size_t j = 0; j < keys.size(); ++j) {
             CacheBlockRef& block_ref = blocks[j];
             if (!block_ref) {
                 continue;
             }
-            Register(pool, block_ref, keys[j], access_epoch, first_logical_block + static_cast<std::int32_t>(j),
-                     boundary_kind, newly_cached, session);
+            registerEntry(cache_index, pool, block_ref, keys[j], access_epoch,
+                          first_logical_block + static_cast<std::int32_t>(j), boundary_kind, newly_cached, session);
         }
     }
 
@@ -557,7 +514,7 @@ public:
         if (!block_ref) {
             return false;
         }
-        return std::ranges::any_of(cache_entries_by_pool_, [&](const auto& item) {
+        return std::ranges::any_of(cache_entries_by_pool_, [&block_ref](const auto& item) {
             const auto entry = item.second->by_location.Find(block_ref->Location());
             return entry != item.second->entries.end() && entry->block_ref == block_ref;
         });
@@ -1346,7 +1303,8 @@ public:
     // Pins the probed hits: marks them acquired at access_epoch and returns
     // owning references aligned with probe.hits.
     PrefixMatch AcquireMatched(const BlockPool& pool, std::span<const CacheKey> keys, std::int32_t begin_block,
-                               const GroupPrefixProbe& probe, std::uint64_t access_epoch, SessionCacheOwner session) {
+                               const GroupPrefixProbe& probe, std::uint64_t access_epoch,
+                               const SessionCacheOwner& session) {
         _assert(begin_block >= 0 && static_cast<std::size_t>(begin_block) + probe.hits.size() <= keys.size(),
                 "matched block range is out of bounds");
         PrefixMatch match;
@@ -1391,7 +1349,7 @@ public:
     // Present source blocks refresh matching entries without pinning or inserting them.
     // Reuse by another or untagged owner also clears exclusivity on this tier.
     void TouchExisting(const BlockPool& pool, std::span<const CacheKey> keys, std::span<const CacheBlockRef> blocks,
-                       std::uint64_t access_epoch, SessionCacheOwner session) {
+                       std::uint64_t access_epoch, const SessionCacheOwner& session) {
         _assert(blocks.size() <= keys.size(), "source block span exceeds key span");
         CacheEntries* entries = findCacheEntries(pool);
         if (entries == nullptr) {
@@ -1529,6 +1487,86 @@ private:
         // TrackParentEntries: by LCM block id; empty when not tracked.
         std::vector<ParentEntries> parent_entries;
     };
+
+    void registerEntry(CacheEntries& cache_index, const BlockPool& pool, CacheBlockRef& block_ref, const CacheKey& key,
+                       std::uint64_t access_epoch, std::int32_t logical_block_index, CacheBoundaryKind boundary_kind,
+                       std::vector<std::pair<CacheKey, CacheBlockRef>>* newly_cached,
+                       const SessionCacheOwner& session) {
+        _assert(block_ref && block_ref.IsOwnedBy(pool), "cache block must belong to the target pool");
+        _assert(pool.BoundGroup(block_ref->Location().lcm_block_id) == group_id_,
+                "cache block must belong to the prefix index group");
+        validateKey(key);
+        CacheEntryIterator existing_it = findEntry(cache_index, block_ref->Location());
+        if (existing_it != cache_index.entries.end()) {
+            _assert(existing_it->key == key, "one cache block location cannot change cache key");
+            if (existing_it->boundary_kind < boundary_kind) {
+                existing_it->boundary_kind = boundary_kind;
+            }
+            mergeSession(*existing_it, session);
+            touchEntry(cache_index, existing_it, access_epoch);
+            notePinned(cache_index, *existing_it);
+            return;
+        }
+        // One key lookup finds the canonical entry or indexes a new one,
+        // created with its key; a throw on the way leaves neither.
+        const auto [entry_it, inserted] = cache_index.by_key.FindOrInsert(
+            key, [&] { return cache_index.entries.emplace(cache_index.entries.end(), key); });
+        if (!inserted) {
+            if (entry_it->boundary_kind < boundary_kind) {
+                entry_it->boundary_kind = boundary_kind;
+            }
+            mergeSession(*entry_it, session);
+            touchEntry(cache_index, entry_it, access_epoch);
+            block_ref = entry_it->block_ref;
+            notePinned(cache_index, *entry_it);
+            return;
+        }
+
+        ++cache_index.membership;
+        CacheEntry& entry = *entry_it;
+        entry.block_ref = block_ref;
+        entry.last_access_epoch = session && session->demoted ? 0 : access_epoch;
+        entry.logical_block_index = logical_block_index;
+        entry.boundary_kind = boundary_kind;
+        entry.max_access_epoch = access_epoch;
+        entry.session = session;
+        cache_index.by_location.Set(entry_it->block_ref->Location(), entry_it);
+        countInParent(cache_index, entry_it->block_ref->Location(), entry.last_access_epoch);
+        entry.available_order.Insert(cache_index.available_order, evictionOrder(entry), entry_it);
+        if (cache_index.boundary_tree != nullptr) {
+            // The tree keys its nodes by content hash alone.
+            _assert(key.namespace_id == kDefaultCacheNamespaceId, "a tracked boundary lies in the default namespace");
+            entry_it->boundary =
+                cache_index.boundary_tree->HoldEntry(key.content_hash, cache_index.boundary_entry_kind);
+        }
+        if (cache_index.boundary_tree && cache_index.boundary_entry_kind.state) {
+            entry.checkpoints = cache_index.boundary_tree->GdsCheckpoints();
+            if (entry.checkpoints && cache_index.boundary_entry_kind.tier == CacheTier::kDevice) {
+                entry.use_observer.Observe(entry.block_ref, recordCheckpointRelease, &entry);
+            }
+        }
+        linkCommonEntry(cache_index, entry_it);
+        linkDiskCommonEntry(cache_index, entry_it);
+        notePinned(cache_index, entry);
+        if (cache_index.boundary_tree) {
+            if (auto* checkpoints = cache_index.boundary_tree->GdsCheckpoints()) {
+                entry.recovery_residency = RecoveryIndex::Residency{*checkpoints->RecoveryDependencies(), key,
+                                                                    cache_index.boundary_entry_kind.tier};
+            }
+            if (auto* ranker = cache_index.boundary_tree->GdsRanker()) {
+                const bool is_dem = entry.demoted || (entry.session && entry.session->demoted);
+                ranker->PushEvent(GdsMutationEvent{
+                    .kind = GdsMutationKind::kEntryRegister,
+                    .tier = cache_index.boundary_entry_kind.tier,
+                    .flag = is_dem,
+                    .key = key,
+                });
+            }
+        }
+        if (newly_cached != nullptr) {
+            newly_cached->emplace_back(key, block_ref);
+        }
+    }
 
     void linkCommonEntry(CacheEntries& cache_index, CacheEntryIterator entry) {
         if (cache_index.common_peer == nullptr) {

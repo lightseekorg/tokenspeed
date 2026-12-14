@@ -74,9 +74,13 @@ public:
             static_cast<std::int32_t>(std::min(keys.size(), static_cast<std::size_t>(std::max(end_block, 0))));
         GroupPrefixProbe probe;
         probe.location_pool = &pool;
+        const PrefixCacheIndex::TierLookup tier = index.Lookup(pool);
+        if (!tier && extra_hits == nullptr) {
+            return probe;
+        }
         for (std::int32_t j = begin_block; j < bounded_end_block; ++j) {
             const CacheKey& key = keys[static_cast<std::size_t>(j)];
-            const auto location = index.LocationOf(pool, key);
+            const auto location = tier.LocationOf(key);
             if (!location && (extra_hits == nullptr || !extra_hits->contains(key))) {
                 break;
             }
@@ -129,16 +133,21 @@ public:
         if (begin_block >= bounded_end_block) {
             return probe;
         }
+        const PrefixCacheIndex::TierLookup tier = index.Lookup(pool);
+        const auto is_hit = [&tier, keys, extra_hits](std::int32_t i) {
+            const CacheKey& key = keys[static_cast<std::size_t>(i)];
+            return tier.Contains(key) || (extra_hits != nullptr && extra_hits->contains(key));
+        };
         // A missing head block rules out every boundary beyond that block.
         // Slots below begin_block are supplied by the preceding tier.
         for (std::int32_t i = begin_block; i < std::min(sink_blocks_, bounded_end_block); ++i) {
-            if (!PrefixKeyIsHit(index, pool, keys[static_cast<std::size_t>(i)], extra_hits)) {
+            if (!is_hit(i)) {
                 bounded_end_block = i;
                 break;
             }
         }
-        const auto mark_sink = [&] {
-            const auto end = std::min(sink_blocks_, begin_block + static_cast<std::int32_t>(probe.hits.size()));
+        const auto mark_sink = [sink_blocks = sink_blocks_, begin_block, &probe] {
+            const auto end = std::min(sink_blocks, begin_block + static_cast<std::int32_t>(probe.hits.size()));
             for (std::int32_t i = begin_block; i < end; ++i) {
                 probe.hits[static_cast<std::size_t>(i - begin_block)] = 1;
             }
@@ -149,9 +158,7 @@ public:
             mark_sink();
             return probe;
         }
-        const auto [boundary, hits_begin] = findResumableBoundary(
-            [&](std::int32_t i) { return PrefixKeyIsHit(index, pool, keys[static_cast<std::size_t>(i)], extra_hits); },
-            begin_block, bounded_end_block);
+        const auto [boundary, hits_begin] = findResumableBoundary(is_hit, begin_block, bounded_end_block);
         if (boundary == begin_block) {
             return probe;
         }

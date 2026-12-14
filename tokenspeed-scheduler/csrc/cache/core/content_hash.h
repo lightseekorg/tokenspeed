@@ -44,7 +44,7 @@ class ContentHash {
 public:
     using Digest = std::array<std::uint8_t, 32>;
 
-    ContentHash() : value_{std::string{}} {}
+    ContentHash() noexcept : value_{std::in_place_type<std::string>} {}
     // A string literal. Taking the array rather than a pointer leaves no way
     // to pass a null pointer, which std::string_view cannot hold.
     template <std::size_t N>
@@ -52,7 +52,7 @@ public:
     explicit ContentHash(const std::string& text) : ContentHash(std::string_view{text}) {}
     explicit ContentHash(std::string_view text) : value_{parse(text)} {}
     explicit ContentHash(std::string&& text) : value_{parse(std::move(text))} {}
-    explicit ContentHash(Digest digest) : value_{digest} {}
+    explicit ContentHash(Digest digest) noexcept : value_{std::in_place_type<Digest>, digest} {}
 
     bool empty() const noexcept {
         const auto* text = std::get_if<std::string>(&value_);

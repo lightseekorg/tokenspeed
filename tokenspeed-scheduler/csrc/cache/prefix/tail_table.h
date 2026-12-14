@@ -135,8 +135,8 @@ public:
     }
 
     bool Contains(const ContentHash& hash) const { return !prior_of_.empty() && prior_of_.contains(hash); }
-    std::size_t Size() const { return prior_of_.size(); }
-    std::int64_t CapEvictions() const { return cap_evictions_; }
+    std::size_t Size() const noexcept { return prior_of_.size(); }
+    std::int64_t CapEvictions() const noexcept { return cap_evictions_; }
 
     void Clear() {
         tails_by_prior_.clear();
