@@ -303,10 +303,13 @@ def build_w_table(
             f"curve of {min_rounds}+ rounds"
         )
     # Per bucket, W=0 from the smallest batch size from which it wins there
-    # in every row.
+    # in every row; an eager row (past max_graph_bs: serving's W=0 rounds
+    # replay graphs) logs no W=0 round and keeps its widths.
     table_rows = [(bs, list(row)) for bs, row, _ in rows]
     for k in range(buckets):
         for i in reversed(range(len(rows))):
+            if max_graph_bs is not None and rows[i][0] > max_graph_bs:
+                continue
             if not rows[i][2][k]:
                 break
             table_rows[i][1][k] = 0

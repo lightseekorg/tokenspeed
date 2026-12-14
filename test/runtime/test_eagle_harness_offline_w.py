@@ -250,6 +250,26 @@ def test_build_scores_w0_and_makes_each_bucket_w0_from_its_first_win() -> None:
     assert build_w_table(data, accept, **kw)[0].w0_from == 0
 
 
+def test_build_leaves_eager_rows_out_of_w0() -> None:
+    costs = [{1: 5.0, 8: 10.0, 16: 12.0}, {1: 6.0, 8: 11.0, 16: 14.0}]
+    data = {bs: _cost(costs) for bs in (64, 128, 256)}
+    al = {1: 1.0, 8: 3.0, 16: 3.1}
+    accept = {
+        bs: {8: {"rounds": 100, "ms": 30.0, "requests": 100 * bs, "al": al}}
+        for bs in data
+    }
+    # bs64 and bs128 win W=0 everywhere (8.5, 8 ms); bs256 runs eagerly
+    # (past the CUDA graph sizes, 128), where no round is W=0 and the row
+    # keeps the full window.
+    for bs, ms in ((64, 8.5), (128, 8.0)):
+        accept[bs][1] = {"rounds": 100, "ms": ms, "requests": 0, "al": {}}
+    kw = {"verify_num": 16, "max_context": 4096}
+    table, _ = build_w_table(data, accept, **kw)
+    assert table.w0_from == 0
+    table, _ = build_w_table(data, accept, max_graph_bs=128, **kw)
+    assert table.rows == ((64, (0,) * 5), (128, (0,) * 5), (256, (16,) * 5))
+
+
 def test_parse_accept_logs_reads_w0_rounds(tmp_path) -> None:
     log = tmp_path / "w0.log"
     log.write_text("x EAGLE-Harness accept curves: bs96 w1 300r 25.00ms\n")
