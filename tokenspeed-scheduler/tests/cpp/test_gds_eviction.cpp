@@ -231,7 +231,7 @@ protected:
 };
 
 TEST(GdsAdmission, NoEvictionStillPublishesAndAllocates) {
-    for (const auto config : {PrefixCacheEvictionConfig::Lru(), PrefixCacheEvictionConfig::Gds({0.25, 0})}) {
+    for (const auto& config : {PrefixCacheEvictionConfig::Lru(), PrefixCacheEvictionConfig::Gds({0.25, 0})}) {
         SCOPED_TRACE(config.policy == PrefixCacheEvictionConfig::Policy::kGds ? "gds" : "lru");
         BlockPool device{16, {1, 1}};
         auto cache = MakeCoordinator(Specs(), kPage, device, false, nullptr, nullptr, nullptr, false, false, 0);
@@ -787,7 +787,9 @@ protected:
                   reject_incoming ? resident_tokens : 0);
         EXPECT_EQ(cache.GdsStats().logical_evictions, fresh ? 0u : 1u);
         EXPECT_EQ(cache.GdsStats().logical_rejections, fresh ? 1u : 0u);
-        if (fresh) EXPECT_DOUBLE_EQ(cache.GdsStats().host_watermark, 0);
+        if (fresh) {
+            EXPECT_DOUBLE_EQ(cache.GdsStats().host_watermark, 0);
+        }
         EXPECT_DOUBLE_EQ(cache.GdsWatermark(), 0);
     }
 };
@@ -1300,10 +1302,11 @@ TEST(GdsCapacityCompleteness, EveryFeasibleLegacyAdmissionAlsoFitsGds) {
                     while (host.NumEmptyLcmBlocks()) host_pins.push_back(host.AcquireBlock(0));
                     std::vector<BlockTable> tables(2);
                     const auto admission = AdmitForTest(cache, tables, tokens);
-                    if (!gds)
+                    if (!gds) {
                         lru_fits = admission.has_value();
-                    else if (lru_fits)
+                    } else if (lru_fits) {
                         EXPECT_TRUE(admission);
+                    }
                     cache.Free(tables);
                 }
             }

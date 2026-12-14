@@ -271,7 +271,9 @@ TEST(KvEventPrefixView, RandomBatchesMatchResidentAncestorClosure) {
         }
         for (const auto& event : view.Apply(std::move(batch))) {
             if (const auto* stored = std::get_if<KvBlockStoredEvent>(&event)) {
-                if (stored->parent_block_hash) EXPECT_TRUE(visible.contains(*stored->parent_block_hash));
+                if (stored->parent_block_hash) {
+                    EXPECT_TRUE(visible.contains(*stored->parent_block_hash));
+                }
                 EXPECT_TRUE(visible.insert(stored->block_hashes.front()).second);
             } else {
                 const auto hash = std::get<KvBlockRemovedEvent>(event).block_hashes.front();
@@ -616,6 +618,7 @@ TEST(FlatPointerIndex, MoveResetsMovedFromSizeAndAllowsReuse) {
     FlatPointerIndex<const Entry*, int, KeyOfEntry, std::hash<int>> b{std::move(a)};
     EXPECT_EQ(b.size(), 100u);
     EXPECT_EQ(b.Find(77), &entries[77]);
+    // NOLINTNEXTLINE(bugprone-use-after-move): checks the moved-from state
     EXPECT_EQ(a.size(), 0u);
     EXPECT_TRUE(a.empty());
     EXPECT_EQ(a.Find(77), nullptr);
@@ -629,6 +632,7 @@ TEST(FlatPointerIndex, MoveResetsMovedFromSizeAndAllowsReuse) {
     a = std::move(b);
     EXPECT_EQ(a.size(), 100u);
     EXPECT_EQ(a.Find(42), &entries[42]);
+    // NOLINTNEXTLINE(bugprone-use-after-move): checks the moved-from state
     EXPECT_EQ(b.size(), 0u);
     EXPECT_TRUE(b.empty());
     EXPECT_EQ(b.Find(42), nullptr);
@@ -655,6 +659,7 @@ TEST(KvEventPrefixView, MoveConstructAndMoveAssignSupportReuse) {
     const auto moved_evict = Feed(moved.ApplyMutations(std::vector<KvEventMutation>{Gone(32)}));
     EXPECT_EQ(moved_evict, (EventList{{false, KvEventMedium::kDevice, 32}}));
 
+    // NOLINTNEXTLINE(bugprone-use-after-move): checks the moved-from state
     const auto reused_store = Feed(src.ApplyMutations(std::vector<KvEventMutation>{
         Resident(500, std::nullopt, kOnDevice),
         Resident(501, 500, kOnDevice),
@@ -676,6 +681,7 @@ TEST(KvEventPrefixView, MoveConstructAndMoveAssignSupportReuse) {
     const auto target_evict = Feed(target.ApplyMutations(std::vector<KvEventMutation>{Gone(31)}));
     EXPECT_EQ(target_evict, (EventList{{false, KvEventMedium::kDevice, 31}}));
 
+    // NOLINTNEXTLINE(bugprone-use-after-move): checks the moved-from state
     const auto moved_reused = Feed(moved.ApplyMutations(std::vector<KvEventMutation>{
         Resident(600, std::nullopt, kOnDevice),
     }));
@@ -719,7 +725,7 @@ TEST(KvEventPrefixView, WideSingleDepthAndSkewedBatchesPreserveExactOrder) {
     skewed_add.reserve(192);
     skewed_del.reserve(192);
     for (int i = 0; i < 12; ++i) {
-        const std::uint64_t parent_h = static_cast<std::uint64_t>(i + 1);
+        const std::uint64_t parent_h = static_cast<std::uint64_t>(i) + 1;
         const std::uint64_t child_h = 1000u + static_cast<std::uint64_t>((i * 7 + 3) % 12);
         skewed_add.push_back(Resident(child_h, parent_h, kOnDevice));
         skewed_del.push_back(Gone(child_h));
