@@ -422,3 +422,34 @@ def test_dfly_mixed_batch_context_slot_resolution():
     # Transient prefill top-k slots are cleared immediately after consumption.
     assert router.get_shared_prefill_topk_slots(0) is None
     assert router.get_shared_topk_slots(0) is decode_slots
+
+
+def test_engram_inputs_normalize_hash_multimodal_pad_values():
+    from types import SimpleNamespace
+
+    from tokenspeed.runtime.models.hy4_flash_engram import build_hy4_engram_inputs
+    from tokenspeed.runtime.multimodal.inputs import (
+        _MM_PAD_BASE,
+        _MM_PAD_HASH_SLOTS,
+    )
+
+    cfg = SimpleNamespace(
+        engram_pad_id=0,
+        engram_max_ngram_size=3,
+        image_token_id=120120,
+        video_token_id=120122,
+    )
+    img_hash = _MM_PAD_BASE + 123
+    vid_hash = _MM_PAD_BASE + _MM_PAD_HASH_SLOTS + 456
+    audio_hash = _MM_PAD_BASE + 2 * _MM_PAD_HASH_SLOTS + 789
+    raw_ids = torch.tensor(
+        [10, img_hash, 11, vid_hash, 12, audio_hash], dtype=torch.int64
+    )
+    positions = torch.arange(raw_ids.shape[0], dtype=torch.int64)
+
+    ngram_tokens, engram_mask = build_hy4_engram_inputs(raw_ids, positions, config=cfg)
+    assert engram_mask.tolist() == [True, False, True, False, True, False]
+    # Caller input_ids is untouched; n-gram lookbacks see canonical HF placeholder IDs.
+    assert raw_ids[1].item() == img_hash
+    assert ngram_tokens[2].tolist() == [11, 120120, 10]
+    assert ngram_tokens[4].tolist() == [12, 120122, 11]

@@ -37,6 +37,11 @@ from tokenspeed.runtime.configs.hy4_flash_config import HYV4FlashTextConfig
 from tokenspeed.runtime.distributed.comm_ops import all_reduce
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.execution.request_token_history import RequestTokenHistoryView
+from tokenspeed.runtime.multimodal.inputs import (
+    Modality,
+    is_mm_pad_value,
+    is_mm_pad_value_for,
+)
 from tokenspeed.runtime.utils.env import global_server_args_dict
 
 logger = logging.getLogger(__name__)
@@ -86,15 +91,28 @@ def build_hy4_engram_inputs(
     pad_id = config.engram_pad_id
     max_ngram_size = config.engram_max_ngram_size
 
+    # Normalize hash-derived multimodal pad IDs on a local copy so visual
+    # tokens are masked out of Engram and recorded in history under their HF
+    # placeholder IDs instead of out-of-vocab hashes.
+    is_img_pad = is_mm_pad_value_for(input_ids, Modality.IMAGE)
+    is_vid_pad = is_mm_pad_value_for(input_ids, Modality.VIDEO)
+    is_other_mm_pad = is_mm_pad_value(input_ids) & ~is_img_pad & ~is_vid_pad
+    normalized_ids = torch.where(
+        is_img_pad,
+        config.image_token_id,
+        torch.where(is_vid_pad, config.video_token_id, input_ids),
+    )
+
     engram_mask = (
-        (input_ids != config.image_token_id)
-        & (input_ids != config.video_token_id)
-        & (input_ids != pad_id)
+        (normalized_ids != config.image_token_id)
+        & (normalized_ids != config.video_token_id)
+        & (normalized_ids != pad_id)
+        & ~is_other_mm_pad
     )
 
     if request_token_history is None:
         ngram_tokens = build_hy4_ngram_tokens_from_positions(
-            input_ids,
+            normalized_ids,
             positions,
             max_ngram_size=max_ngram_size,
             pad_id=pad_id,
@@ -106,8 +124,8 @@ def build_hy4_engram_inputs(
         starts = request_token_history.input_start_offsets
         active_reqs = request_token_history.active_request_mask
 
-        num_tokens = input_ids.shape[0]
-        device = input_ids.device
+        num_tokens = normalized_ids.shape[0]
+        device = normalized_ids.device
         bs = req_slots.shape[0]
         pad_slot = history.shape[0] - 1
         cap = history.shape[1]
@@ -128,9 +146,9 @@ def build_hy4_engram_inputs(
 
             safe_slot = torch.where(active, slot, pad_slot)
             safe_write_pos = torch.where(active, hist_pos.clamp(min=0, max=cap - 1), 0)
-            history[safe_slot, safe_write_pos] = input_ids.to(history.dtype)
+            history[safe_slot, safe_write_pos] = normalized_ids.to(history.dtype)
 
-            ids64 = input_ids.to(torch.int64)
+            ids64 = normalized_ids.to(torch.int64)
             cols = [torch.where(active, ids64, pad_id)]
             for offset in range(1, max_ngram_size):
                 read_pos = (hist_pos - offset).clamp(min=0, max=cap - 1)

@@ -339,6 +339,9 @@ class DFly(BaseDrafter):
             last_pos_3d = self.input_buffers.mrope_positions_buf[:, last_rows].to(
                 torch.int64
             )
+            # Advance all 3 axes uniformly from max_pos + 1 (matching target decode
+            # M-RoPE even when a prompt ends directly on a vision token).
+            last_pos_3d = last_pos_3d.amax(dim=0, keepdim=True).expand(3, -1)
         else:
             last_pos_1d = self.input_buffers.positions_buf[last_rows].to(torch.int64)
             last_pos_3d = last_pos_1d.unsqueeze(0).expand(3, -1)
