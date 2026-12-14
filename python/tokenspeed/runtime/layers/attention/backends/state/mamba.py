@@ -194,6 +194,17 @@ def _build_cu_extend_seq_lens_cpu(
     return bounds
 
 
+@dataclass(frozen=True)
+class _DeferredPrefillScan:
+    """An eager extend's convolution and scan-plan inputs, built on first use."""
+
+    metadata: MambaForwardMetadata
+    query_start_loc: torch.Tensor
+    extend_seq_lens_cpu: torch.Tensor
+    # None where the forward scans without a whole-batch plan (a split MIXED).
+    scan_query_start_loc: torch.Tensor | None
+
+
 @dataclass
 class MambaForwardMetadata:
     query_start_loc: torch.Tensor | None
@@ -313,6 +324,8 @@ class MambaAttnBackend(AttentionBackend):
     # Whether a chain verify's conv update writes dense q/k/v rows and the
     # ReplaySSM payload (GDN's q | k | v channels and scalar a/b gates).
     _verify_conv_writes_rows: bool = False
+    # The last eager extend's deferred convolution and scan-plan inputs.
+    _deferred_prefill_scan: _DeferredPrefillScan | None = None
 
     def __init__(self, config: AttnConfig, spec: SoftmaxAttnConfig):
         super().__init__(config, spec)
@@ -1155,19 +1168,18 @@ class MambaAttnBackend(AttentionBackend):
             extend_seq_lens_cpu=extend_seq_lens_cpu,
             cu_extend_seq_lens_cpu=cu_extend_seq_lens_cpu,
             query_start_loc_int64=scan_query_start_loc.to(dtype=torch.int64),
-            conv_prefill_metadata=build_causal_conv1d_prefill_metadata(
-                query_start_loc, extend_seq_lens_cpu, CAUSAL_CONV1D_BLOCK_M
-            ),
             state_in_blocks_by_group=state_in_blocks_by_group,
             state_out_blocks_by_group=state_out_blocks_by_group,
             state_checkpoints=batch_checkpoints,
             scan_state_checkpoints=scan_state_checkpoints,
             scan_checkpoint_rows=scan_checkpoint_rows,
-            prefill_scan_plan=(
-                None
-                if split_mixed
-                else self._build_prefill_scan_plan(scan_query_start_loc)
-            ),
+        )
+        # A prefill-graph replay swaps in capacity metadata that plans its own.
+        self._deferred_prefill_scan = _DeferredPrefillScan(
+            metadata=self.forward_metadata,
+            query_start_loc=query_start_loc,
+            extend_seq_lens_cpu=extend_seq_lens_cpu,
+            scan_query_start_loc=None if split_mixed else scan_query_start_loc,
         )
 
         if split_mixed:
@@ -2239,6 +2251,7 @@ class MambaAttnBackend(AttentionBackend):
                 )
 
             mixed_qkv_t = mixed_qkv.transpose(0, 1)
+            conv_metadata = self._eager_prefill_metadata().conv_prefill_metadata
             prefill_conv = self._fused_prefill_conv(
                 mixed_qkv,
                 conv_weights,
@@ -2263,7 +2276,7 @@ class MambaAttnBackend(AttentionBackend):
                         bias,
                         conv_states,
                         l2norm_head_dim=head_k_dim,
-                        prefill_metadata=self.forward_metadata.conv_prefill_metadata,
+                        prefill_metadata=conv_metadata,
                     )
                 ):
                     conv_l2norm_head_dim = head_k_dim
@@ -2278,7 +2291,7 @@ class MambaAttnBackend(AttentionBackend):
                         has_initial_state=has_initial_states,
                         cache_indices=conv_cache_indices,
                         query_start_loc=query_start_loc,
-                        prefill_metadata=self.forward_metadata.conv_prefill_metadata,
+                        prefill_metadata=conv_metadata,
                         key_dim=key_dim // attn_tp_size,
                         l2norm_head_dim=conv_l2norm_head_dim,
                     )
@@ -2295,7 +2308,7 @@ class MambaAttnBackend(AttentionBackend):
                     has_initial_state=has_initial_states,
                     cache_indices=conv_cache_indices,
                     query_start_loc=query_start_loc,
-                    prefill_metadata=self.forward_metadata.conv_prefill_metadata,
+                    prefill_metadata=conv_metadata,
                 ).transpose(0, 1)[:seq_len]
                 if extend_seq_lens_cpu is not None:
                     # The conv leaves padding rows unset; a capacity scan reads them.
@@ -2828,6 +2841,25 @@ class MambaAttnBackend(AttentionBackend):
     ) -> torch.Tensor:
         """Return the device boundary tensor consumed by prefill scans."""
         return query_start_loc
+
+    def _eager_prefill_metadata(self) -> MambaForwardMetadata:
+        """``forward_metadata``, with an eager extend's convolution metadata
+        and scan plan built on first use (a replay's capacity metadata carries
+        its own)."""
+        deferred = self._deferred_prefill_scan
+        metadata = self.forward_metadata
+        if deferred is not None and deferred.metadata is metadata:
+            metadata.conv_prefill_metadata = build_causal_conv1d_prefill_metadata(
+                deferred.query_start_loc,
+                deferred.extend_seq_lens_cpu,
+                CAUSAL_CONV1D_BLOCK_M,
+            )
+            if deferred.scan_query_start_loc is not None:
+                metadata.prefill_scan_plan = self._build_prefill_scan_plan(
+                    deferred.scan_query_start_loc
+                )
+            self._deferred_prefill_scan = None
+        return metadata
 
     def _build_prefill_scan_plan(self, scan_query_start_loc: torch.Tensor) -> Any:
         """Plan this forward's prefill scans once for all layers.
