@@ -926,10 +926,14 @@ class EagleHarness(Eagle4):
                 # The joined requests' mean, the rest at the decode batch's.
                 ctx_len = (bs * ctx_len + (joined - bs) * self._decode_ctx) // joined
             # An eager forward (no graph) verifies the full window whatever
-            # its tree: a W=0 round there would only drop its drafts.
-            skip = kv_only or (
-                graph_bs is not None and self._skip_round(joined, ctx_len)
-            )
+            # its tree: a W=0 round there would only drop its drafts. A
+            # prefill-only forward always runs eagerly; the joined batch's
+            # next verify replays a graph when one holds the joined batch.
+            if num_extends == bs:
+                graphed = any(b >= joined for b, _ in self._depth_graphs)
+            else:
+                graphed = graph_bs is not None
+            skip = kv_only or (graphed and self._skip_round(joined, ctx_len))
             if self._accept_stats is not None:
                 if graph_bs is None:
                     # The forward ran eagerly: it verified the full window

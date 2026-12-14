@@ -916,7 +916,9 @@ def test_a_w0_prefill_round_keeps_the_decode_batchs_drafted_trees(
     table's W=0 row is W=0 (it publishes no ``verify_num``), while the decode
     batch below that row drafted its trees the round before: the next verify
     holds their width (no waiting tree has a node past it), not the W=0
-    roots' one row. A drafting prefill round holds them the same way."""
+    roots' one row. A drafting prefill round holds them the same way. The
+    prefill forward runs eagerly: its round is W=0 when a captured graph
+    holds the joined batch (without graphs it drafts)."""
     _write_cost_data(
         str(tmp_path), verify_slope=0.02, tree_verify_widths=(0, 5, 11, 31)
     )
@@ -956,9 +958,9 @@ def test_a_w0_prefill_round_keeps_the_decode_batchs_drafted_trees(
         decode_num = drafter._wait_verify_num()
         rounds.draft(prefill_bs, rng, prefill)
         drafter.prepare_round_sampling([SamplingParams(temperature=0.0)] * prefill_bs)
+        # A prefill-only forward runs eagerly (no graph), as served.
         drafter.finish_round(
-            replace(rounds.decode_ctx(prefill_bs), num_extends=prefill_bs),
-            rounds.graph_bs(prefill_bs),
+            replace(rounds.decode_ctx(prefill_bs), num_extends=prefill_bs), None
         )
         drafter.complete_round()
         assert drafter._skip_inputs == w0
@@ -980,6 +982,21 @@ def test_a_w0_prefill_round_keeps_the_decode_batchs_drafted_trees(
             # The decode batch's trees are wider than the W=0 roots.
             assert decode_num > 1 and width > 1
             assert (parents[2:] == -1).all()
+    # Without graphs the joined batch verifies eagerly, the full window: its
+    # prefill rounds draft.
+    with envs.TOKENSPEED_EAGLE_HARNESS_W_TABLE.override(
+        '{"step": 1024, "caps": {"4": [0]}}'
+    ):
+        eager = _rounds(str(tmp_path), late=True, forward_cycles=0, shape=_TREE)
+    slots = rng.sample(range(POOL), 4)
+    eager.draft(2, rng, slots[:2])
+    eager.finish_round(2)
+    eager.drafter.complete_round()
+    eager.draft(2, rng, slots[2:])
+    eager.drafter.prepare_round_sampling([SamplingParams(temperature=0.0)] * 2)
+    eager.drafter.finish_round(replace(eager.decode_ctx(2), num_extends=2), None)
+    eager.drafter.complete_round()
+    assert not eager.drafter._skip_inputs
 
 
 @needs_host_chain
