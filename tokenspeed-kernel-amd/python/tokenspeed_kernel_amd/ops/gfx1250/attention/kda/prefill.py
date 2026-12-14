@@ -626,6 +626,16 @@ def _walk_chunks(
         )
         q_ring = gl.allocate_shared_memory(gl.bfloat16, [RING, BT, K], key_layout)
         a_ring = gl.allocate_shared_memory(gl.bfloat16, [RING, BT, BT], a_layout)
+        # A chunk's output leaves through an LDS slot as one TDM store of
+        # whole rows, clipped at the sequence's end by the descriptor: stored
+        # from the WMMA layout it is a 2-byte store per element, which took
+        # a quarter to a third of the walk.
+        o_desc = cdna5.tdm.make_tensor_descriptor(
+            output + value_base, (length, V), (H * V, 1), (BT, BV), u_layout
+        )
+        o_ring = gl.allocate_shared_memory(
+            output.dtype.element_ty, [RING, BT, BV], u_layout
+        )
     else:
         q_desc = w_desc
         a_desc = w_desc
@@ -660,8 +670,11 @@ def _walk_chunks(
     for local_chunk in range(chunk_lo, chunk_hi):
         token0 = local_chunk * BT
         slot = (local_chunk - chunk_lo) % RING
-        # Wait for this chunk's copies only, before issuing the one RING - 1
-        # ahead into the slot the previous chunk freed.
+        # Wait for this chunk's copies, before issuing the one RING - 1 ahead
+        # into the slot the previous chunk freed. The output stores count
+        # too, so past the first chunks this also waits for a few of the next
+        # chunk's copies; the store that last used this chunk's output slot
+        # is older than its copies, so it has left LDS.
         cdna5.tdm.async_wait((RING - 2) * LOADS)
         ahead = local_chunk + RING - 1
         _walk_issue(
@@ -705,14 +718,9 @@ def _walk_chunks(
                 gl.convert_layout(gl.permute(v, [1, 0]), out_b),
                 out,
             )
-            # Buffer stores still form an address on masked-off lanes.
-            out_token = gl.minimum(out_rows[:, None], length - token0 - 1) + token0
-            cdna5.buffer_store(
-                out.to(output.dtype.element_ty),
-                output + value_base,
-                out_token * (H * V) + value0 + out_cols[None, :],
-                mask=out_rows[:, None] < length - token0,
-            )
+            o_ring.index(slot).store(out.to(output.dtype.element_ty))
+            gl.barrier()
+            cdna5.tdm.async_store(o_desc, [token0, value0], o_ring.index(slot))
         kg_tile = kg_ring.index(slot).load(b_op)
         state = cdna5.wmma(v_a, kg_tile, state * chunk_decay[None, :])
         chunk_decay = next_decay
@@ -1275,7 +1283,7 @@ def _walk_ring(
 
     slot = 2 * tile(key_dim) + tile(block_value)
     if write_output:
-        slot += tile(key_dim) + tile(chunk_size)
+        slot += tile(key_dim) + tile(chunk_size) + tile(block_value)
     return max(2, min(_WALK_RING_MAX, _WALK_RING_BYTES // slot))
 
 
