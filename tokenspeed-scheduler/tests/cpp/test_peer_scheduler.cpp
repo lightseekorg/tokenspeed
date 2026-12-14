@@ -1481,7 +1481,9 @@ TEST(PeerHostLandingGdsTest, HybridShardsChargeTheOwningRanksInBytes) {
         const auto fetch = reader.ReservePeerHost(lookup.lease, 5 * kP, retry);
         EXPECT_EQ(fetch.has_value(), limit == needed);
         EXPECT_FALSE(retry);
-        if (fetch) EXPECT_EQ(fetch->destinations.size(), 8u);
+        if (fetch) {
+            EXPECT_EQ(fetch->destinations.size(), 8u);
+        }
     }
 }
 
