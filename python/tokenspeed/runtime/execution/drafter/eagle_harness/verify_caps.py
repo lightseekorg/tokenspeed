@@ -310,13 +310,9 @@ def _fit_window(table: WTable | None, window: int, where: str) -> WTable | None:
     # A narrower server window is the user's limit; a wider one leaves widths unscored.
     log = logger.info if window < table.window else logger.warning
     log(
-        "EAGLE-Harness verify width table (%s) was built for verify window %d, "
-        "the server verifies %d (--speculative-num-draft-tokens): rounds verify "
-        "at most %d",
-        where,
-        table.window,
-        window,
-        limit,
+        f"EAGLE-Harness verify width table ({where}) was built for verify window "
+        f"{table.window}, the server verifies {window} "
+        f"(--speculative-num-draft-tokens): rounds verify at most {limit}"
     )
     return WTable(step=table.step, rows=tuple(rows), window=window)
 
