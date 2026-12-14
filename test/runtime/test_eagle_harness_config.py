@@ -156,9 +156,10 @@ class TestEagleHarnessConfig:
             "enable_speculative_sampling": True,
             "sampling_backend": "flashinfer",
         }
-        assert config.SAMPLED_MAX_ROWS == 1024
+        # Both builds' noise key holds the row in 10 bits.
+        assert config.sampled_max_rows() == 1024
         for topk, steps, nodes in ((8, 13, 64), (4, 12, 16)):
-            seqs = config.SAMPLED_MAX_ROWS // topk  # 128 at top-k 8, 256 at 4
+            seqs = config.sampled_max_rows() // topk  # 128 at top-k 8, 256 at 4
             sa = self._resolve_tree(
                 "EAGLE4", topk, steps, nodes, **sampled, max_num_seqs=seqs
             )
