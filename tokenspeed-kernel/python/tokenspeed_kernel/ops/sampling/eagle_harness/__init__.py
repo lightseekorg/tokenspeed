@@ -55,6 +55,7 @@ __all__ = [
     "eagle_harness_stable_topk_desc",
     "eagle_harness_write_verify_tree",
     "eagle_harness_sample_children",
+    "eagle_harness_sampled_max_rows",
     "eagle_harness_tree_reject_sample",
     "eagle_harness_residual_sample",
     "eagle_harness_publish_draft_q",
@@ -255,6 +256,14 @@ def eagle_harness_sample_children(
         round_counter,
         launch,
     )
+
+
+def eagle_harness_sampled_max_rows() -> int:
+    """The most expanded rows (requests * rows per request)
+    ``eagle_harness_sample_children`` draws for in one launch, as its
+    implementation declares (``max_rows``): 1024 on both builds, whose
+    noise key packs the row into 10 bits."""
+    return _kernel("eagle_harness_sample_children").impl.max_rows()
 
 
 def eagle_harness_tree_reject_sample(

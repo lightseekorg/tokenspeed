@@ -984,6 +984,15 @@ def triton_eagle_harness_sample_children(
     )
 
 
+def _sample_children_max_rows() -> int:
+    """The most expanded rows ``eagle_harness_sample_children`` draws for in
+    one launch: its noise key packs the row into 10 bits."""
+    return _sampled.MAX_KEYED
+
+
+triton_eagle_harness_sample_children.max_rows = _sample_children_max_rows
+
+
 @register_kernel(
     "sampling",
     "eagle_harness_tree_reject_sample",
