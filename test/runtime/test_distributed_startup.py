@@ -282,3 +282,58 @@ def test_the_worker_pins_its_numa_node_before_creating_its_cuda_context() -> Non
     if "pin skipped" in result.stdout:
         pytest.skip("the worker pin or its memory bind is a no-op on this host")
     assert "memory bound to host node" in result.stdout
+
+
+# Run with ``python -S``: the child reports where it starts before importing anything.
+_CHILD_PLACEMENT = "\n".join(
+    [
+        "import ctypes, ctypes.util, json, os",
+        "numa = ctypes.CDLL(ctypes.util.find_library('numa'))",
+        "mode, mask = ctypes.c_int(), (ctypes.c_ulong * 16)()",
+        "numa.get_mempolicy(ctypes.byref(mode), mask, 16 * 64 + 1, None, 0)",
+        "nodes = [n for n in range(16 * 64) if mask[n // 64] >> (n % 64) & 1]",
+        "print(json.dumps([sorted(os.sched_getaffinity(0)), mode.value, nodes]))",
+    ]
+)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="reads the CUDA driver's host NUMA node of a GPU",
+)
+def test_a_worker_child_starts_pinned_and_bound(monkeypatch) -> None:
+    """A child created inside ``numa_bound_worker_start`` runs on its device's
+    NUMA-local CPUs with its memory bound to the device's host node from its
+    first instruction, before any import."""
+    import json
+
+    from tokenspeed_kernel.host_memory import host_numa_node
+    from tokenspeed_kernel.platform import current_platform
+
+    from tokenspeed.runtime.cache.host_allocation import numa_binding_available
+    from tokenspeed.runtime.utils.common import numa_bound_worker_start
+
+    monkeypatch.setenv("TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY", "true")
+    cpu_sets = current_platform().numa_cpu_affinity
+    node = host_numa_node(0)
+    if not (
+        os.sched_getaffinity(0) == set(range(os.cpu_count()))
+        and cpu_sets
+        and cpu_sets[0]
+        and node is not None
+        and numa_binding_available()
+    ):
+        pytest.skip("needs an unconstrained process, a GPU host node and libnuma")
+    with numa_bound_worker_start(0):
+        child = subprocess.run(
+            [sys.executable, "-S", "-c", _CHILD_PLACEMENT],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+    assert child.returncode == 0, child.stderr[-2000:]
+    affinity, mode, nodes = json.loads(child.stdout)
+    assert affinity == sorted(cpu_sets[0])
+    # MPOL_BIND to the device's host node.
+    assert (mode, nodes) == (2, [node])
+    assert os.sched_getaffinity(0) == set(range(os.cpu_count()))

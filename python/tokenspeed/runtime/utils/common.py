@@ -22,6 +22,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import functools
 import json
@@ -36,7 +37,7 @@ import sys
 import tempfile
 import threading
 from collections import OrderedDict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from functools import lru_cache
 from pathlib import Path
 from typing import (
@@ -58,6 +59,7 @@ from tokenspeed_kernel.platform import current_platform
 from tokenspeed.runtime.cache.host_allocation import (
     bind_pages_to_node,
     numa_binding_available,
+    pages_on_node,
 )
 from tokenspeed.runtime.metrics.config import metrics_enabled
 from tokenspeed.runtime.utils.network import (  # noqa: F401
@@ -113,6 +115,53 @@ def maybe_inference_mode():
         return torch.no_grad()
 
 
+def _numa_worker_cpus(device_id: int) -> tuple[int, ...]:
+    """``device_id``'s NUMA-local CPUs when its worker is pinned to them: the
+    env var is on, the platform is NVIDIA and the process's affinity is not
+    already constrained (e.g., by taskset). Empty otherwise."""
+    from tokenspeed.runtime.utils.env import envs
+
+    if not envs.TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY.get():
+        return ()
+    platform = current_platform()
+    if not platform.is_nvidia or device_id >= len(platform.numa_cpu_affinity):
+        return ()
+    if psutil.Process().cpu_affinity() != list(range(psutil.cpu_count())):
+        return ()
+    return tuple(platform.numa_cpu_affinity[device_id])
+
+
+@contextlib.contextmanager
+def numa_bound_worker_start(device_id: int) -> Iterator[None]:
+    """Start ``device_id``'s worker process already pinned and bound.
+
+    While the child is created, this thread takes the CPUs and host-node
+    memory policy :func:`maybe_set_numa_aware_cpu_affinity` gives the worker,
+    and the child inherits both before its first allocation. Pinned only in
+    the worker, its imports would place its heap and its libraries' private
+    pages on the launcher's node. Both are restored afterwards; the worker
+    then finds its affinity constrained and keeps what it inherited.
+    """
+    cpu_affinity = _numa_worker_cpus(device_id)
+    if not cpu_affinity:
+        yield
+        return
+    numa_node = host_numa_node(device_id)
+    if numa_node is not None and not numa_binding_available():
+        numa_node = None
+    saved = os.sched_getaffinity(0)
+    os.sched_setaffinity(0, cpu_affinity)
+    try:
+        with pages_on_node(numa_node):
+            yield
+    finally:
+        os.sched_setaffinity(0, saved)
+    logger.info(
+        f"Device {device_id!s}'s worker started on {len(cpu_affinity)!s} "
+        f"NUMA-local CPUs with its memory on host node {numa_node!s}."
+    )
+
+
 def maybe_set_numa_aware_cpu_affinity(device_id: int) -> None:
     """Pin the current process to ``device_id``'s NUMA-local CPU set, and bind
     the memory this thread and the threads it starts later allocate to the
@@ -124,25 +173,11 @@ def maybe_set_numa_aware_cpu_affinity(device_id: int) -> None:
     libnuma, or the process may not set memory policies (e.g., a container
     without ``CAP_SYS_NICE``).
     """
-    from tokenspeed.runtime.utils.env import envs
-
-    if not envs.TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY.get():
-        return
-    platform = current_platform()
-    if not platform.is_nvidia:
-        return
-
-    proc = psutil.Process()
-    if proc.cpu_affinity() != list(range(psutil.cpu_count())):
-        return
-
-    if device_id >= len(platform.numa_cpu_affinity):
-        return
-
-    cpu_affinity = platform.numa_cpu_affinity[device_id]
+    cpu_affinity = _numa_worker_cpus(device_id)
     if not cpu_affinity:
         return
 
+    proc = psutil.Process()
     proc.cpu_affinity(list(cpu_affinity))
     numa_node = host_numa_node(device_id)
     memory_bind = ""

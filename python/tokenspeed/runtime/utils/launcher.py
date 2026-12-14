@@ -461,6 +461,16 @@ def prepare_worker_start_context(
     """Return the subprocess context for a worker's rank mapping."""
     from tokenspeed.runtime.utils.env import envs
 
+    if device == "cuda":
+        from tokenspeed.runtime.utils.common import numa_bound_worker_start
+
+        @contextlib.contextmanager
+        def cuda_start_context(rank_mapping: Mapping):
+            with numa_bound_worker_start(rank_mapping.gpu_id), configure_subprocess():
+                yield
+
+        return cuda_start_context
+
     if device != "npu" or not envs.TOKENSPEED_NPU_NUMA_AWARE_WORKER_AFFINITY.get():
         return lambda _: configure_subprocess()
 

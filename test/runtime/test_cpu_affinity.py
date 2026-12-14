@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from test.ci_system.ci_register import register_cuda_ci
 
@@ -158,7 +158,6 @@ def test_nvidia_permission_errors_still_propagate(monkeypatch, worker):
         ("npu", None, "false", [4, 2]),
         ("npu", "true", "false", [4, 2]),
         ("npu", "false", "true", [None, None]),
-        ("cuda", "true", "true", [None, None]),
     ],
 )
 def test_npu_spawn_policy_is_independent(
@@ -212,3 +211,42 @@ def test_npu_spawn_policy_is_independent(
                 raise FileNotFoundError("missing worker executable")
         assert not configured and not bound
     assert observed == expected
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_a_cuda_worker_starts_on_its_numa_node(monkeypatch, worker, enabled):
+    """The launcher creates each CUDA worker while this thread holds the
+    device's NUMA-local CPUs and host-node memory policy, so the child
+    inherits both; the thread gets its own back afterwards."""
+    process, platform = worker
+    monkeypatch.setenv("TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY", str(enabled).lower())
+    monkeypatch.setattr(common, "current_platform", lambda: platform)
+    affinity = [set(range(8))]
+    monkeypatch.setattr(common.os, "sched_getaffinity", lambda pid: affinity[-1])
+    monkeypatch.setattr(
+        common.os, "sched_setaffinity", lambda pid, cpus: affinity.append(set(cpus))
+    )
+    nodes = []
+
+    @contextmanager
+    def pages_on_node(node):
+        nodes.append(node)
+        try:
+            yield
+        finally:
+            nodes.pop()
+
+    monkeypatch.setattr(common, "pages_on_node", pages_on_node)
+    start_context = prepare_worker_start_context(
+        "cuda", Mapping(world_size=2), 2, nullcontext
+    )
+    seen = []
+    for rank in (1, 0):
+        with start_context(Mapping(rank=rank, world_size=2)):
+            seen.append((affinity[-1], list(nodes)))
+        assert affinity[-1] == set(range(8)) and not nodes
+    if enabled:
+        assert seen == [({2, 3, 6, 7}, [1]), ({0, 1, 4, 5}, [0])]
+    else:
+        assert seen == [(set(range(8)), [])] * 2
+    assert process.memory_nodes == []
