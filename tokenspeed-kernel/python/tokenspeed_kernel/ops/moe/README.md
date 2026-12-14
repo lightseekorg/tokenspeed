@@ -1023,7 +1023,7 @@ NVFP4 kernels and the gfx950 A4W4 kernel declare it; the A4W4 kernel defers
 with token-order rows (zero for experts outside `[0, E)`) and no row map,
 which `moe_finalize_gate_add` takes as `None`. Without post-MoE
 communication, a model whose next operation is a hyper-connection
-combine-norm (Qwen4) passes these operands on unfinalized, and
+combine-norm passes these operands on unfinalized, and
 `residual.gated_residual_finalize_combine_norm` runs the same finalize inside
 that launch (see `ops/residual/README.md`).
 
