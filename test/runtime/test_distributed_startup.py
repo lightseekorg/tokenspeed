@@ -269,7 +269,7 @@ def test_the_worker_pins_its_numa_node_before_creating_its_cuda_context() -> Non
             sys.executable,
             "-c",
             "from test.runtime.test_distributed_startup import "
-            "_check_the_pin_precedes_the_cuda_context as check; check()",
+            + "_check_the_pin_precedes_the_cuda_context as check; check()",
         ],
         cwd=Path(__file__).resolve().parents[2],
         env={**os.environ, "TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY": "true"},
