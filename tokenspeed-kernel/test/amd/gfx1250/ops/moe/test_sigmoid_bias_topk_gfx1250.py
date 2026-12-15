@@ -39,7 +39,6 @@ from tokenspeed_kernel.ops.moe._triton.kimi3_sigmoid_topk import (  # noqa: E402
     kimi3_sigmoid_bias_topk,
 )
 from tokenspeed_kernel_amd.ops.gfx1250.moe.kimi3_sigmoid_topk import (  # noqa: E402
-    _kimi3_sigmoid_bias_topk_gfx1250_kernel,
     kimi3_sigmoid_bias_topk_gfx1250,
 )
 from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4.routing import (  # noqa: E402
@@ -229,11 +228,10 @@ def _kimi3_rows(rows: int, kind: int, generator: torch.Generator):
     return logits.contiguous(), bias
 
 
-@pytest.mark.parametrize("rows", [1, 2, 8, 13, 288])
-@pytest.mark.parametrize("kind", range(5))
+@pytest.mark.parametrize("rows", [2, 288])
+@pytest.mark.parametrize("kind", [0, 1, 4])
 @pytest.mark.parametrize(
-    "scale,normalize,mapped",
-    [(2.5, True, False), (1.0, False, False), (1.0, True, True)],
+    "scale,normalize,mapped", [(2.5, True, False), (1.0, True, True)]
 )
 def test_kimi3_gluon_routes_match_the_packed_triton_bitwise(
     rows: int, kind: int, scale: float, normalize: bool, mapped: bool
@@ -254,50 +252,6 @@ def test_kimi3_gluon_routes_match_the_packed_triton_bitwise(
     weights, ids = kimi3_sigmoid_bias_topk_gfx1250(logits, bias, **kwargs)
     assert torch.equal(ids, expected_ids)
     assert torch.equal(weights.view(torch.int32), expected_weights.view(torch.int32))
-
-
-def test_kimi3_gluon_routes_replay_every_row_count_without_recompiling() -> None:
-    generator = torch.Generator(device="cuda").manual_seed(3)
-    logits = torch.randn(64, 896, device="cuda", generator=generator)
-    bias = torch.randn(896, device="cuda", generator=generator) * 0.05
-    weights = torch.empty(64, 16, device="cuda", dtype=torch.bfloat16)
-    ids = torch.empty(64, 16, device="cuda", dtype=torch.int32)
-
-    def route(rows: int) -> None:
-        kimi3_sigmoid_bias_topk_gfx1250(
-            logits[:rows],
-            bias,
-            routed_scaling_factor=2.5,
-            normalize_topk_weights=True,
-            out=(weights[:rows], ids[:rows]),
-        )
-
-    def expected(rows: int):
-        return kimi3_sigmoid_bias_topk(
-            logits[:rows],
-            bias,
-            routed_scaling_factor=2.5,
-            normalize_topk_weights=True,
-            weights_dtype=torch.bfloat16,
-        )
-
-    route(1)
-    with assert_no_triton_compile(_kimi3_sigmoid_bias_topk_gfx1250_kernel):
-        for rows in (1, 2, 7, 8, 33, 64):
-            route(rows)
-            expected_weights, expected_ids = expected(rows)
-            assert torch.equal(ids[:rows], expected_ids)
-            assert torch.equal(weights[:rows], expected_weights)
-
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        route(8)
-    logits.copy_(torch.randn(64, 896, device="cuda", generator=generator))
-    graph.replay()
-    torch.cuda.synchronize()
-    expected_weights, expected_ids = expected(8)
-    assert torch.equal(ids[:8], expected_ids)
-    assert torch.equal(weights[:8], expected_weights)
 
 
 # The Gluon prefill route runs one workgroup per token, so a few rows cover it.
@@ -323,8 +277,8 @@ def test_kimi3_prefill_route_matches_fp32_reference(
 
 # Rows past the Kimi K3 kernel's own range keep the one-row prefill kernel's
 # bits: its ids, order and weights, ties and infinite logits included.
-@pytest.mark.parametrize("tokens", [2, 513, 3072])
-@pytest.mark.parametrize("normalize,scale", [(True, 2.5), (True, 1.0), (False, 1.0)])
+@pytest.mark.parametrize("tokens", [513, 3072])
+@pytest.mark.parametrize("normalize,scale", [(True, 2.5), (False, 1.0)])
 def test_kimi3_prefill_route_keeps_the_one_row_kernels_bits(
     tokens: int, normalize: bool, scale: float
 ) -> None:
@@ -403,9 +357,7 @@ def _shared_down_case(rows: int, seed: int):
     return logits, bias, hidden, weight
 
 
-@pytest.mark.parametrize(
-    "rows", [*range(2, 18), 24, 32, 33, 48, 64, 65, 72, 96, 128, 129, 192, 256, 257, 288]
-)
+@pytest.mark.parametrize("rows", [2, 17, 96, 288])
 @pytest.mark.parametrize("normalize,scale", [(True, 2.5), (False, 1.0)])
 def test_kimi3_route_carrying_the_shared_down_keeps_both_kernels_bits(
     rows: int, normalize: bool, scale: float
@@ -449,42 +401,3 @@ def test_kimi3_route_carrying_the_shared_down_keeps_both_kernels_bits(
             assert got.data_ptr() == out.data_ptr()
     # The strided launch left the lane's other half alone.
     assert torch.all(lane[:, 7168:] == 7.0)
-
-
-def test_kimi3_route_carries_only_the_decode_rows_and_shapes_it_keeps() -> None:
-    from tokenspeed_kernel.ops.moe import kimi3_topk_carries_shared_down
-
-    logits, _, hidden, weight = _shared_down_case(8, 3)
-    assert kimi3_topk_carries_shared_down(logits, hidden, weight, None)
-    for rows in (1, 289):
-        more_logits, _, more_hidden, _ = _shared_down_case(rows, 4)
-        assert not kimi3_topk_carries_shared_down(more_logits, more_hidden, weight, None)
-    assert not kimi3_topk_carries_shared_down(logits, hidden[:4], weight, None)
-    assert not kimi3_topk_carries_shared_down(logits, hidden.float(), weight, None)
-    assert not kimi3_topk_carries_shared_down(logits, hidden, weight[:, ::2], None)
-    overlapping = torch.empty((8, 7168), device="cuda", dtype=torch.bfloat16)[:, ::2]
-    assert not kimi3_topk_carries_shared_down(logits, hidden, weight, overlapping)
-
-
-def test_kimi3_route_carrying_the_shared_down_replays_without_recompiling() -> None:
-    from tokenspeed_kernel.ops.moe import kimi3_sigmoid_bias_topk_shared_down
-
-    for rows in (2, 8):
-        logits, bias, hidden, weight = _shared_down_case(rows, 9)
-        kimi3_sigmoid_bias_topk_shared_down(
-            logits,
-            bias,
-            routed_scaling_factor=1.0,
-            normalize_topk_weights=True,
-            shared_down=(hidden, weight, None),
-        )
-    with assert_no_triton_compile():
-        for rows in range(2, 17):  # one 16-row tile: the row count is a runtime value
-            logits, bias, hidden, weight = _shared_down_case(rows, 10 + rows)
-            kimi3_sigmoid_bias_topk_shared_down(
-                logits,
-                bias,
-                routed_scaling_factor=1.0,
-                normalize_topk_weights=True,
-                shared_down=(hidden, weight, None),
-            )

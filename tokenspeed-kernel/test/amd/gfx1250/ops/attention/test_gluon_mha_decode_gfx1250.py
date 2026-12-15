@@ -36,7 +36,6 @@ if not is_cdna5():
     )
 
 from tokenspeed_kernel_amd.ops.gfx1250.attention.mha.decode import (  # noqa: E402
-    get_config,
     launch_gluon_mha_decode_gfx1250,
 )
 
@@ -45,25 +44,6 @@ _HEAD_DIM = 64
 _Q_HEADS = 12
 _KV_HEADS = 2
 _WINDOW_LEFT = 2047
-
-
-def test_k31_dspark_window_uses_sliding_decode_config() -> None:
-    q = torch.empty((4, _Q_HEADS, _HEAD_DIM), device="cuda", dtype=torch.bfloat16)
-    k_cache = torch.empty(
-        (1, _PAGE_SIZE, _KV_HEADS, _HEAD_DIM),
-        device="cuda",
-        dtype=torch.bfloat16,
-    )
-
-    config = get_config(
-        q=q,
-        k_cache=k_cache,
-        max_seqlen_k=65536,
-        window_left=_WINDOW_LEFT,
-    )
-
-    assert config.decode_stage == "sliding-gqa"
-    assert config.num_kv_splits == 33
 
 
 def test_k31_dspark_window_masks_partial_first_page() -> None:

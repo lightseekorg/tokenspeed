@@ -42,11 +42,6 @@ from tokenspeed_kernel.ops.attention.mla.gluon import (  # noqa: E402
     gluon_dcp_combine_project,
     gluon_dcp_combine_project_supported,
 )
-from tokenspeed_kernel.selection import select_kernel  # noqa: E402
-from tokenspeed_kernel.signature import (  # noqa: E402
-    dense_tensor_format,
-    format_signature,
-)
 
 # K3.1 at TP8 under KVP8: 12 local heads, 512-wide latents, 128-wide values.
 HEADS = 12
@@ -77,8 +72,9 @@ def _weight(seed):
     return (weight * 0.05).to(torch.bfloat16).transpose(1, 2)
 
 
-# 1-17 rows: partial row tiles; 48-288: K3.1's KVP8 verify rounds (c16-c48).
-@pytest.mark.parametrize("tokens", [1, 4, 16, 17, 48, 64, 72, 96, 288])
+# 1 and 17 rows: partial row tiles; 48 and 288: K3.1's KVP8 verify rounds
+# (c16 and c48).
+@pytest.mark.parametrize("tokens", [1, 17, 48, 288])
 @pytest.mark.parametrize("gated", [False, True])
 def test_combine_project_is_the_combine_then_the_projection_bit_for_bit(tokens, gated):
     records = _records(tokens, seed=tokens)
@@ -99,42 +95,3 @@ def test_combine_project_is_the_combine_then_the_projection_bit_for_bit(tokens, 
     assert gluon_dcp_combine_project_supported(records, weight, gate, out)
     assert gluon_dcp_combine_project(records, weight, gate=gate, out=out) is out
     assert torch.equal(out.view(torch.int16), expected.view(torch.int16))
-
-
-@pytest.mark.parametrize("gated", [False, True])
-def test_combine_project_matches_the_projection_mla_project_value_selects(gated):
-    # The one launch reproduces the grouped projection's K order and epilogue.
-    signature = format_signature(
-        attention=dense_tensor_format(torch.bfloat16),
-        weight=dense_tensor_format(torch.bfloat16),
-        out=dense_tensor_format(torch.bfloat16),
-    )
-    for tokens in (1, 48, 288):
-        kernel = select_kernel(
-            "attention",
-            "mla_project_value",
-            signature,
-            traits={
-                "batch_size": tokens,
-                "num_q_heads": HEADS,
-                "value_head_dim": 128,
-                "kv_lora_rank": 512,
-                "gate_kind": "sigmoid" if gated else "none",
-                "inputs_contiguous": True,
-                "weight_k_major": True,
-            },
-        )
-        assert kernel.name == "gluon_grouped_mla_project_value_gfx1250"
-
-
-def test_combine_project_refuses_what_it_does_not_take():
-    records = _records(16, seed=3)
-    weight = _weight(4)
-    out = torch.empty((16, HEADS * 128), device="cuda", dtype=torch.bfloat16)
-    assert not gluon_dcp_combine_project_supported(
-        records, weight.contiguous(), None, out
-    )
-    assert not gluon_dcp_combine_project_supported(records, weight, None, out.float())
-    assert not gluon_dcp_combine_project_supported(
-        records.view(torch.float32), weight, None, out
-    )

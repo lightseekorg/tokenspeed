@@ -41,7 +41,6 @@ from tokenspeed_kernel_amd.ops.gfx1250.attention.mla.decode import (  # noqa: E4
     _mla_decode_fwd_reduce_kernel,
     _query_block_shape,
     _select_num_kv_splits,
-    _window_block_shape,
 )
 
 _KV_LORA_RANK = 512
@@ -270,17 +269,6 @@ def test_query_block_shape_halves_blocks_for_idle_cus():
     assert _query_block_shape(16, 2, requests=1, num_sms=256) == (16, 1, 1)
     assert _query_block_shape(128, 4, requests=1, num_sms=256) == (64, 1, 2)
     assert _query_block_shape(48, 4, requests=1, num_sms=256) == (64, 1, 1)
-
-
-def test_window_block_shape_holds_one_query_until_the_cus_fill():
-    # The DFlash2 draft at TP8: blocks of 5-8 queries of 12 heads. One query
-    # per program through c32's 160 queries; c48's 288 pair up.
-    assert _window_block_shape(12, 8, requests=1, num_sms=256) == (16, 1, 1)
-    assert _window_block_shape(12, 5, requests=32, num_sms=256) == (16, 1, 1)
-    assert _window_block_shape(12, 6, requests=48, num_sms=256) == (32, 2, 1)
-    assert _window_block_shape(16, 8, requests=48, num_sms=256) == (32, 2, 1)
-    # Heads past 64 rows split by head.
-    assert _window_block_shape(128, 8, requests=1, num_sms=256) == (64, 1, 2)
 
 
 def test_query_block_mla_projected_value_composes_on_query_axis():

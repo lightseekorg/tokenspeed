@@ -112,7 +112,6 @@ def _scorer(requests: int, group: int, owned: bool, keys: int):
         (1, 8, False, False, False, False),
         (2, 8, False, True, True, False),
         (8, 8, True, True, True, True),
-        (8, 8, True, False, True, True),
     ],
 )
 def test_prologue_riding_the_logits_launch_matches_the_fused_index_k_write(

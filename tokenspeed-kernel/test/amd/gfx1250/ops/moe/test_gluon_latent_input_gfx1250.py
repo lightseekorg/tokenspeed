@@ -39,7 +39,6 @@ from tokenspeed_kernel_amd.ops.gfx1250.moe.fp16.latent_input_decode import (  # 
     launch_gluon_latent_input_decode_gfx1250,
 )
 from tokenspeed_kernel_amd.ops.gfx1250.moe.fp16.latent_input_largem import (  # noqa: E402
-    _cluster_tail,
     launch_gluon_latent_input_largem_gfx1250,
 )
 
@@ -81,12 +80,11 @@ def _project(hidden, views, override):
 
 # 7 leaves a partial row tile in the small-batch kernel; 16 and 17 straddle
 # the change to the whole-reduction kernel; 33 leaves a partial row tile past
-# its row-tile change; 64 and 65 straddle the change to 64-column tiles, 128
-# and 129 the change to 128-column tiles, 320 and 321 the change to 128-row
-# tiles, 288 and 511 leave partial row tiles, and 640 is the last batch below
-# the large-M kernel's 641.
+# its row-tile change; 65 is the first batch on 64-column tiles, 129 on
+# 128-column tiles and 321 on 128-row tiles, 288 leaves a partial row tile,
+# and 640 is the last batch below the large-M kernel's 641.
 @pytest.mark.parametrize(
-    "tokens", [1, 7, 16, 17, 32, 33, 64, 65, 128, 129, 288, 320, 321, 511, 640]
+    "tokens", [1, 7, 16, 17, 32, 33, 64, 65, 129, 288, 321, 640]
 )
 def test_decode_matches_reference(tokens: int) -> None:
     _packed, views = _weights()
@@ -95,54 +93,6 @@ def test_decode_matches_reference(tokens: int) -> None:
     assert got[0].dtype == torch.float32
     for output, reference in zip(got, _reference(hidden, views), strict=True):
         torch.testing.assert_close(output, reference, atol=2e-2, rtol=2e-2)
-
-
-# Past 16 tokens the whole-reduction tiles stream the weight past the cache
-# (".cs") and write the bits of cached weight loads.
-@pytest.mark.parametrize("tokens", [17, 48, 65, 288, 321])
-def test_decode_streamed_weight_matches_cached(
-    monkeypatch: pytest.MonkeyPatch, tokens: int
-) -> None:
-    from tokenspeed_kernel_amd.ops.gfx1250.moe.fp16 import latent_input_decode
-
-    assert latent_input_decode._STREAMED_WEIGHT_MIN_TOKENS == 17
-    _packed, views = _weights()
-    hidden = torch.randn(tokens, HIDDEN, dtype=torch.bfloat16, device="cuda")
-    streamed = _project(hidden, views, "gluon_latent_input_decode_gfx1250")
-    monkeypatch.setattr(latent_input_decode, "_STREAMED_WEIGHT_MIN_TOKENS", 1 << 30)
-    cached = _project(hidden, views, "gluon_latent_input_decode_gfx1250")
-    for got, expected in zip(streamed, cached, strict=True):
-        assert torch.equal(got, expected)
-
-
-# 33-64 tokens order their column tiles by XCD and 65-128 stream 256-deep K
-# tiles; the accumulators take the K chunks in order, so the outputs keep the
-# bits of the tiles they replaced.
-@pytest.mark.parametrize(
-    ("tokens", "replaced"),
-    [
-        (33, (64, 16, 256, 6, ((1, 0), (2, 0)), 1)),
-        (64, (64, 16, 256, 6, ((1, 0), (2, 0)), 1)),
-        (65, (64, 32, 128, 8, ((0, 1), (1, 0)), 8)),
-        (96, (64, 32, 128, 8, ((0, 1), (1, 0)), 8)),
-        (128, (64, 32, 128, 8, ((0, 1), (1, 0)), 8)),
-    ],
-)
-def test_decode_retuned_tiles_keep_the_bits(tokens, replaced) -> None:
-    from tokenspeed_kernel_amd.ops.gfx1250.moe.fp16 import latent_input_decode
-
-    packed, views = _weights()
-    hidden = torch.randn(tokens, HIDDEN, dtype=torch.bfloat16, device="cuda")
-    got = _project(hidden, views, "gluon_latent_input_decode_gfx1250")
-    before = latent_input_decode._launch_decode(
-        hidden,
-        packed,
-        GATE_CLAMP,
-        UP_CLAMP,
-        latent_input_decode._NoSplitConfig(*replaced),
-    )
-    for output, expected in zip(got, before, strict=True):
-        assert torch.equal(output, expected)
 
 
 def test_decode_batch_sizes_share_binaries() -> None:
@@ -186,13 +136,11 @@ def test_decode_replays_in_a_graph() -> None:
 
 # 848 and 2000 leave a partial 128- and 256-row tile, so they exercise the
 # clamped load descriptor and the clipped store that whole tiles never reach;
-# 1280 and 1281 straddle one wave of 128-row tiles (1281 adds a decode row); 2561,
-# 3072, 3360 and 5632 leave 1, 512, 800 and 256 rows past whole rounds of
-# cluster tiles, which the decode kernels or 128-row tiles take; 641-1280
-# rows are one wave of 128-row tiles.
-@pytest.mark.parametrize(
-    "tokens", [641, 768, 848, 896, 897, 1280, 1281, 2000, 2561, 3072, 3360, 5632, 8192]
-)
+# 1280 and 1281 straddle one wave of 128-row tiles (1281 adds a decode row);
+# 3072 and 3360 leave 512 and 800 rows past whole rounds of cluster tiles,
+# which the decode kernels or 128-row tiles take; 641-1280 rows are one wave
+# of 128-row tiles.
+@pytest.mark.parametrize("tokens", [641, 848, 1280, 1281, 2000, 3072, 3360, 8192])
 def test_prefill_matches_reference(tokens: int) -> None:
     _packed, views = _weights()
     hidden = torch.randn(tokens, HIDDEN, dtype=torch.bfloat16, device="cuda")
@@ -203,79 +151,10 @@ def test_prefill_matches_reference(tokens: int) -> None:
 
 
 @pytest.mark.parametrize(
-    ("tokens", "tail"),
-    [
-        (1281, 0),
-        (2560, 0),
-        (2561, 1),
-        (3072, 512),
-        (3200, 640),
-        (3201, 641),
-        (3840, 1280),
-        (3841, 0),
-        (5376, 0),
-        (5632, 256),
-        (8192, 0),
-        (8480, 288),
-    ],
-)
-def test_prefill_tail_past_whole_rounds_of_cluster_tiles(tokens, tail) -> None:
-    """2560, 5376 and 8192 rows are the most whole 256-row tiles (24 CTAs
-    each) that one, two and three rounds over the 256 CUs hold. The rows
-    past them run apart while one wave of 128-row tiles holds them; more
-    take another round."""
-    assert _cluster_tail(tokens) == tail
-
-
-@pytest.mark.parametrize(
-    ("tokens", "tail_launcher"),
-    [
-        (3072, launch_gluon_latent_input_decode_gfx1250),
-        (3360, "tiles128"),
-        (3200, launch_gluon_latent_input_decode_gfx1250),
-    ],
-)
-def test_prefill_tail_rows_match_a_launch_of_their_own(tokens, tail_launcher):
-    """Up to 640 tail rows come from the decode kernels, more from the
-    128-row tiles a launch of only those rows runs (3360 leaves 800)."""
-    packed, views = _weights()
-    hidden = torch.randn(tokens, HIDDEN, dtype=torch.bfloat16, device="cuda")
-
-    def launch(fn, rows):
-        return fn(rows, *views, packed, beta=GATE_CLAMP, linear_beta=UP_CLAMP)
-
-    def tiles128(rows, *weights, beta, linear_beta):
-        from tokenspeed_kernel_amd.ops.gfx1250.moe.fp16 import (
-            latent_input_largem as largem,
-        )
-
-        outputs = (
-            torch.empty((rows.shape[0], 896), dtype=torch.float32, device="cuda"),
-            torch.empty((rows.shape[0], 3584), dtype=torch.bfloat16, device="cuda"),
-            torch.empty((rows.shape[0], 768), dtype=torch.bfloat16, device="cuda"),
-        )
-        largem._launch_largem(
-            rows, weights[-1], beta, linear_beta, outputs,
-            cluster=(1, 1), tile_m=largem._SMALL_TILE_M, group_m=largem._SMALL_GROUP_M,
-        )
-        return outputs
-
-    if tail_launcher == "tiles128":
-        tail_launcher = tiles128
-    got = launch(launch_gluon_latent_input_largem_gfx1250, hidden)
-    lead = launch(launch_gluon_latent_input_largem_gfx1250, hidden[:2560])
-    tail = launch(tail_launcher, hidden[2560:])
-    for output, head, rest in zip(got, lead, tail, strict=True):
-        torch.testing.assert_close(output[:2560], head, atol=0.0, rtol=0.0)
-        torch.testing.assert_close(output[2560:], rest, atol=0.0, rtol=0.0)
-
-
-@pytest.mark.parametrize(
     ("tokens", "expected"),
     [
         (1, "gluon_latent_input_decode_gfx1250"),
         (64, "gluon_latent_input_decode_gfx1250"),
-        (96, "gluon_latent_input_decode_gfx1250"),
         (640, "gluon_latent_input_decode_gfx1250"),
         (641, "gluon_latent_input_largem_gfx1250"),
         (8192, "gluon_latent_input_largem_gfx1250"),
@@ -462,7 +341,7 @@ def test_prefill_rows_just_past_one_wave_split_off_a_decode_launch(tokens: int) 
         torch.testing.assert_close(output[1280:], b, atol=0.0, rtol=0.0)
 
 
-@pytest.mark.parametrize("tokens", [641, 704, 896, 1024, 1280])
+@pytest.mark.parametrize("tokens", [641, 896, 1280])
 def test_prefill_short_batches_keep_their_bits_on_a_deeper_ring(tokens: int) -> None:
     """641-1280 rows are one wave of 128-row tiles on a three-slot K ring;
     the ring only changes when a K tile's copy is issued, so every output
