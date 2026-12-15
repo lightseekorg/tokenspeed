@@ -41,8 +41,8 @@ Local adaptations and tuning target H96 with Q4/Q8, B=1/4/16/64 and
   request, enabling native H96/Q4/Q8. TMA zero-fills partial Q tiles;
   output, LSE and empty-output stores stop at valid rows. Both cluster
   shapes derive causal bounds from the original query-token positions.
-- Schedule packed rows in units of 256 for mixed clusters or 128 for
-  dedicated pairs. Only requests with multiple splits need scratch space.
+- Schedule M256 tiles, dedicated M128 pairs or one M256 plus an M128
+  tail. Only rows assigned multiple splits need scratch space.
 - Reduce only real query rows, using vector partial loads and prefetching
   up to 32 splits ahead of LSE reduction. Specialize the reducer capacity
   in buckets while keeping the actual split count a runtime argument.
@@ -108,23 +108,68 @@ def _next_work(
 
 
 @cute.jit
-def _mixed_split_width(total, width, splits, preferred_batches, batch):
-    """Both cluster shapes must choose the same interval for a logical tile."""
-    if preferred_batches > 0:
-        if splits == 2:
-            # Only the tail requests split. Two short chunks can run in
-            # sequence while another pair processes a long one.
-            width = total if batch < preferred_batches else cute.ceil_div(2 * total, 3)
-        elif total >= 16 * splits:
-            # Give the last partition four parts for every five assigned
-            # to the earlier ones. Keep short sequences uniformly split.
-            width = cute.ceil_div(5 * total, 5 * splits - 1)
-    return width
+def _wide_splits(tail_splits):
+    """Invert the host plan's ceil(8 * wide_splits / 7)."""
+    return 7 * tail_splits // 8
 
 
 @cute.jit
-def _output_coord(coord, splits, preferred_batches):
+def _pair_tail_coord(raw, batches, splits, preferred_batches, capacity):
+    """Assign whole M256 tiles first, inserting narrow work for spare pairs."""
+    rank, item, _ = raw
+    full = batches * _wide_splits(splits)
+    if splits == 2 and batches > preferred_batches:
+        # In the first wave leave space for the pairs that cannot
+        # participate in a preferred cluster. Resume the full tiles next.
+        gap = capacity - preferred_batches
+        if preferred_batches <= item and item < full + gap:
+            item = full + item - preferred_batches if item < capacity else item - gap
+    batch = item % batches
+    tile = cutlass.Int32(0)
+    split = item // batches
+    if item >= full:
+        narrow = 2 * (item - full) + rank // 2
+        batch = narrow % batches
+        split = narrow // batches
+        tile = cutlass.Int32(1)
+    return rank, batch * 2 + tile, split
+
+
+@cute.jit
+def _pair_tail_width(total, splits):
+    """Give M128 shorter walks to compensate for its lower throughput."""
+    # At high split counts two half-length tails fit on a spare pair.
+    # For two or three splits, reserve one eighth or one seventh of K
+    # for the last walk, so one pair can finish several of them.
+    width = cute.ceil_div(3 * total, 7) if splits == 3 else cute.ceil_div(7 * total, 8)
+    return cute.ceil_div(2 * total, 2 * splits - 1) if splits > 3 else width
+
+
+@cute.jit
+def _mixed_partition(total, splits, preferred_batches, batch, part):
+    """Split the last regular chunk only on requests that spill onto pairs."""
+    regular = splits - 1 if preferred_batches > 0 else splits
+    width = cute.ceil_div(total, regular)
+    start = part * width
+    count = min(regular, cute.ceil_div(total, max(1, width)))
+    if preferred_batches > 0 and batch >= preferred_batches:
+        boundary = (regular - 1) * width
+        tail = max(0, total - boundary)
+        first = cute.ceil_div(2 * tail, 3)
+        if part >= regular - 1:
+            start = boundary + (part - regular + 1) * first
+            width = first
+        if tail > first:
+            count += 1
+    return start, width, count
+
+
+@cute.jit
+def _output_coord(coord, splits, preferred_batches, pair_tail: cutlass.Constexpr):
     """Only the split requests index scratch. Direct outputs keep the original batch."""
+    if cutlass.const_expr(pair_tail):
+        tile = 0 if splits == 2 and coord[-3] == 2 else coord[-3]
+        return (*coord[:-3], tile, coord[-2], coord[-1])
     batch = coord[-2]
     if splits == 2 and batch >= preferred_batches:
         batch -= preferred_batches
@@ -369,7 +414,7 @@ class _Sm107FallbackBlackwellBase:
         self.load_tma_k_warp_id = 9
         self.load_tma_v_warp_id = 10
         self.mma_pv_warp_id = 11  # was empty_warp_ids[0]
-        # Keep the same 16-warp register allocation in both cluster shapes.
+        # The static mixed grid adjusts this budget for its 12 active warps.
         self.num_active_warps = 12
         self.threads_per_cta = 16 * self.threads_per_warp
         self.softmax_reg_num = 160
@@ -485,14 +530,23 @@ class _Sm107FallbackBlackwellBase:
 
         k_tile_total = cute.ceil_div(K, self.mma_qk_tiler[1])
         # Keep tile counts in scalar form: make_tile rejects a dynamic int_tuple.
-        k_tile_per_cta = cute.ceil_div(k_tile_total, split_kv)
-        if cutlass.const_expr(self.pairs_per_tile == 2 and not self.use_clc):
-            k_tile_per_cta = _mixed_split_width(
-                k_tile_total, k_tile_per_cta, split_kv, preferred_batches, blk_coord[2]
+        if cutlass.const_expr(self.pair_tail):
+            k_tile_per_cta = cutlass.Int32(0)
+            if blk_coord[1] < 2:
+                split_kv = _wide_splits(split_kv)
+                k_tile_per_cta = cute.ceil_div(k_tile_total, split_kv)
+            else:
+                k_tile_per_cta = _pair_tail_width(k_tile_total, split_kv)
+            k_index = blk_coord[3] * k_tile_per_cta
+        elif cutlass.const_expr(self.pairs_per_tile == 2 and not self.use_clc):
+            k_index, k_tile_per_cta, _ = _mixed_partition(
+                k_tile_total, split_kv, preferred_batches, blk_coord[2], blk_coord[3]
             )
             if split_kv == 2 and blk_coord[2] < preferred_batches:
                 split_kv = cutlass.Int32(1)
-        k_index = blk_coord[3] * k_tile_per_cta
+        else:
+            k_tile_per_cta = cute.ceil_div(k_tile_total, split_kv)
+            k_index = blk_coord[3] * k_tile_per_cta
         k_tile_count = max(0, min(k_tile_total, k_index + k_tile_per_cta) - k_index)
         return k_index, k_tile_count, split_kv
 
@@ -1706,6 +1760,7 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
         force_branch: str,
         reducer_max_splits: int,
         partial_fp16: bool,
+        pair_tail: bool,
         use_clc: bool,
     ):
         """Initializes the SM107 FP8 MLA decode kernel configuration.
@@ -1747,6 +1802,7 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
         :type reducer_max_splits: int
         :param partial_fp16: Store normalized pair partials in FP16. Always
             combine in FP32 and keep LSE in FP32.
+        :param pair_tail: Schedule the third M128 tile separately from the first M256.
         :param use_clc: Let resident clusters claim subsequent work items.
         """
 
@@ -1754,6 +1810,11 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
             raise ValueError(f"mma_qk_tiler_mn[0] must be {SM107_MLA_M_TILE}")
         if num_heads <= 0 or seq_len_q <= 0:
             raise ValueError("num_heads and seq_len_q must be positive")
+        if pair_tail and (force_branch != "auto" or use_clc or is_var_split_kv):
+            raise ValueError(
+                "M128 tails require static mixed scheduling with a shared split plan"
+            )
+        self.pair_tail = pair_tail
         if force_branch not in ("auto", "preferred", "fallback"):
             raise ValueError(f"Unsupported force_branch: {force_branch}")
         if not 1 <= reducer_max_splits <= MAX_SPLITS:
@@ -1797,8 +1858,6 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
         self.threads_per_warp = 32
         self.num_clc_stage = 1
         self.num_clc_response_bytes = 16
-        # On multi-wave grids, W9 pipelines the next CLC query with its current Q/K TMA work in
-        # both cluster shapes; W12-W15 remain register donors.
         mma_qk_tiler_k = self.rope_dim * 2
         self.mma_qk_tiler = (
             self.mma_qk_tiler_mn[0],
@@ -1852,11 +1911,10 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
         self.correction_warp_ids = self.compute_warp_ids
         self.second_correction_warp_ids = self.second_compute_warp_ids
         self.tmem_allocator_warp_id = self.mma_pv_warp_id
-        # Only the legacy auto mega-entry needs a common 512-thread ABI.
-        # A separately compiled preferred entry keeps its native 12-warps /
-        # 384-thread launch so ptxas never sees the fallback warp layout.
+        # CLC uses W12 as the scheduler. A static grid needs only W0-W11
+        # in both branches of the mixed kernel.
         self.num_active_warps = 12
-        self.num_dummy_warps = 4 if force_branch == "auto" else 0
+        self.num_dummy_warps = 4 if force_branch == "auto" and use_clc else 0
         self.threads_per_cta = self.threads_per_warp * (
             self.num_active_warps + self.num_dummy_warps
         )
@@ -1868,16 +1926,11 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
         self.correction_reg_num = 256
         self.other_reg_num = 48
         self.dummy_reg_num = 48
-        # Branch-local targets for the 512-thread mixed entry. The fallback
-        # body retains its own native 160/32 protocol.
-        # Keep the two preferred CTA roles on the same 208/48 protocol. Each
-        # 512-thread CTA exactly consumes the 64K-register CTA budget:
-        # 8 * 208 + 8 * 48 = 2048 registers per lane across its 16 warps.
+        # The CLC launch uses the whole CTA register budget
+        # (8 * 208 + 8 * 48 per lane). Static grids omit the last group.
         self.mixed_preferred_softmax_reg_num = 208
         self.mixed_preferred_correction_reg_num = 208
         self.mixed_preferred_other_reg_num = 48
-        # Auto launches 512 threads. Runtime setmaxnreg donation redistributes
-        # the CTA register pool after common initialization.
         # Keep the softmax TMEM load chunked so its score fragment does not
         # unnecessarily raise the active-warp target.
         # Ten warps retrieve the TMEM pointer on either role. QK uses g0, g1,
@@ -1926,18 +1979,6 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
                 + self.threads_per_warp * self.num_total_compute_warps
             ),
         )
-        # UBLKCP variant: per-softmax-group barrier ordering the group's 128
-        # STS threads before the single-warp cp.async.bulk P send (g0 -> 9,
-        # g1 -> 10). Pairs with the thread-scope proxy fence per the
-        # memory-model guide's Optimal STS->bulk pattern.
-        self.p_src_write_bar_0 = pipeline.NamedBarrier(
-            barrier_id=9,
-            num_threads=(self.threads_per_warp * self.num_compute_warps),
-        )
-        self.p_src_write_bar_1 = pipeline.NamedBarrier(
-            barrier_id=10,
-            num_threads=(self.threads_per_warp * self.num_compute_warps),
-        )
         # Cross-group (row_max, row_sum) handoff seed for online softmax.
         self.init_row_max = -float("inf")
         # 2-CTA fallback in its native shape: half-M tilers; the 256-row unit
@@ -1973,6 +2014,7 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
             is_causal=is_causal,
             causal_num_heads=num_heads,
             combine_loads=self.combine_loads,
+            pair_tail=self.pair_tail,
             use_clc=use_clc,
             pairs_per_tile=self.work_m_tile // SM107_MLA_PAIR_M_TILE,
         )
@@ -2024,9 +2066,8 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
         # giving each softmax group double buffering of its own sends —
         # funded by dropping one K stage and one V stage.
         self.p_stage = 4
-        # Two slots let static assignments alternate the two softmax
-        # groups. Persistent clusters benefit from a deeper queue.
-        self.p_cor_stage = 4 if self.use_clc else 2
+        # Use a deeper correction queue for persistent and mixed-height grids.
+        self.p_cor_stage = 4 if self.use_clc or self.pair_tail else 2
         self.mma_o_stage = self.iterations_pv_n
 
         # Role-dependent TMEM layouts (offsets of the two roles may overlap, they
@@ -2210,7 +2251,12 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
         if cutlass.const_expr(o.stride[1] != 1):
             raise ValueError("o must have leading dimension 1")
 
-        first_split_batch = preferred_batches if split_kv == 2 else 0
+        first_split_batch = cutlass.Int32(0)
+        first_split_row = cutlass.Int32(0)
+        if cutlass.const_expr(self.pair_tail):
+            first_split_row = SM107_MLA_M_TILE if split_kv == 2 else 0
+        elif split_kv == 2:
+            first_split_batch = preferred_batches
         acc_o, acc_lse = self.initialize_workspace(
             o.shape[0],
             o.shape[1],
@@ -2611,8 +2657,8 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
             # UBLKCP variant: local P staging, placed at the FRONT of the
             # role data (offset 1024, right after the shared mbar header).
             # Softmax writes P here (same PISL-swizzled layout as the PV
-            # pair's smem_p), then one warp bulk-copies the 16KB stage to the
-            # peer PV CTA in a single cp.async.bulk transaction.
+            # pair's smem_p). Each warp forwards its own 4 KiB strip
+            # to the matching offset in the PV peer.
             smem_p_src: cute.struct.Align[
                 cute.struct.MemRange[self.q_dtype, cute.cosize(p_smem_layout_staged)],
                 1024,
@@ -2716,9 +2762,7 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
             ),
         )
         _mixed_smem_bytes = max(smem_size_bytes, _fb_shared_storage.size_in_bytes())
-        # Auto uses the fallback body's 512-thread launch ABI; W12-W15 are
-        # register donors in the preferred body. Forced preferred remains at
-        # its native 384 threads because const_expr removes the fallback body.
+        # Each mixed launch uses the same CTA size in both branches.
         if cutlass.const_expr(self.force_branch == "fallback"):
             _mixed_cluster = (self.cta_pair_size, 1, 1)
             _mixed_fallback = None
@@ -2731,7 +2775,21 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
             _mixed_cluster = self.cluster_shape_mnk
             _mixed_fallback = (self.cta_pair_size, 1, 1)
             _mixed_block = max(self.threads_per_cta, self._fb.threads_per_cta)
-        grid = self._compute_grid(o, split_kv, _mixed_cluster)
+        if cutlass.const_expr(self.pair_tail):
+            # Each group of four blocks covers one M256 tile or two
+            # independent M128 tails, even when scheduled as two pairs.
+            batches = cute.size(o.shape[3])
+            grid = (4, batches * _wide_splits(split_kv) + batches // 2 * split_kv, 1)
+        elif cutlass.const_expr(self.force_branch == "auto" and not self.use_clc):
+            # Only overflow requests have a final short split.
+            grid = (
+                4,
+                (cute.size(o.shape[3]) * split_kv - preferred_batches)
+                * cute.size(o.shape[2]),
+                1,
+            )
+        else:
+            grid = self._compute_grid(o, split_kv, _mixed_cluster)
         self.mixed_split_kv_kernel(
             qk_tiled_mma,
             pv_tiled_mma,
@@ -2804,7 +2862,11 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
                 block_split_kvs,
                 output_scale,
             ).launch(
-                grid=(self.total_q_rows, 1, o.shape[3] - first_split_batch),
+                grid=(
+                    self.total_q_rows - first_split_row,
+                    1,
+                    o.shape[3] - first_split_batch,
+                ),
                 block=[self.threads_per_warp * self.num_compute_warps, 1, 1],
                 smem=(
                     0
@@ -2904,6 +2966,24 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
         allocate their SMEM from offset 0 — the launch merges the exclusive
         branches (``smem_merge_branch_allocs``).
         """
+        first_coord = cute.arch.block_idx()
+        if cutlass.const_expr(self.pair_tail):
+            first_coord = _pair_tail_coord(
+                first_coord,
+                cute.size(mO.shape[3]),
+                split_kv,
+                preferred_batches,
+                self.max_active_clusters,
+            )
+        elif cutlass.const_expr(self.force_branch == "auto" and not self.use_clc):
+            rank, item, _ = first_coord
+            tiles = cute.size(mO.shape[2])
+            work = tiles * cute.size(mO.shape[3])
+            split = item // work
+            row = item % work
+            if split == split_kv - 1:
+                row += tiles * preferred_batches
+            first_coord = (rank, row, split)
         if cutlass.const_expr(self.force_branch == "preferred"):
             self.preferred_kernel_body(
                 tiled_mma_qk,
@@ -2948,6 +3028,7 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
                 smem_size_bytes,
                 preferred_batches,
                 work_q_fdd,
+                first_coord,
             )
         elif cutlass.const_expr(self.force_branch == "fallback"):
             self._fb.fallback_kernel_body(
@@ -2986,10 +3067,14 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
                 fb_SharedStorage,
                 preferred_batches,
                 work_q_fdd,
+                first_coord,
             )
         else:
             _cb_x, _, _ = cute.arch.block_in_cluster_dim()
-            if _cb_x == self.cluster_shape_mnk[0]:
+            use_full = _cb_x == self.cluster_shape_mnk[0]
+            if cutlass.const_expr(self.pair_tail):
+                use_full = use_full and first_coord[1] % 2 == 0
+            if use_full:
                 self.preferred_kernel_body(
                     tiled_mma_qk,
                     tiled_mma_pv,
@@ -3033,6 +3118,7 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
                     smem_size_bytes,
                     preferred_batches,
                     work_q_fdd,
+                    first_coord,
                 )
             else:
                 self._fb.fallback_kernel_body(
@@ -3071,6 +3157,7 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
                     fb_SharedStorage,
                     preferred_batches,
                     work_q_fdd,
+                    first_coord,
                 )
 
     @cute.jit
@@ -3160,6 +3247,7 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
         smem_size_bytes: cutlass.Constexpr,
         preferred_batches: cutlass.Int32,
         work_q_fdd,
+        first_coord: cute.Coord,
     ):
         """The device split_kv kernel implementation of the Multi-Head Latent Attention.
 
@@ -3456,8 +3544,8 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
         cute.arch.griddepcontrol_wait()
         cute.arch.griddepcontrol_launch_dependents()
 
-        # W12-W15 retain their original donation before compute requests its
-        # budget. Auto's CTA0/W12 then schedules independently of Q/K TMA.
+        # On CLC launches W12-W15 donate registers. W12 on CTA 0
+        # then schedules independently of Q/K TMA.
         if cutlass.const_expr(self.force_branch == "auto"):
             if warp_idx >= self.num_active_warps:
                 cute.arch.setmaxregister_decrease(self.dummy_reg_num)
@@ -3502,9 +3590,7 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
                         pipeline.PipelineUserType.Producer, self.k_armed_stage
                     )
                     clc_pipeline, work_tile, clc_consumer_state = (
-                        self.make_clc_consumer(
-                            shared_clc_pipeline,
-                        )
+                        self.make_clc_consumer(shared_clc_pipeline, first_coord)
                     )
                     clc_producer_state = pipeline.make_pipeline_state(
                         pipeline.PipelineUserType.ProducerConsumer, self.num_clc_stage
@@ -3624,9 +3710,7 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
                         pipeline.PipelineUserType.Consumer, self.k_armed_stage
                     )
                     clc_pipeline, work_tile, clc_consumer_state = (
-                        self.make_clc_consumer(
-                            shared_clc_pipeline,
-                        )
+                        self.make_clc_consumer(shared_clc_pipeline, first_coord)
                     )
                     while work_tile.is_valid_tile:
                         _raw = work_tile.tile_idx
@@ -3779,9 +3863,7 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
                         pipeline.PipelineUserType.Producer, self.mma_s_stage
                     )
                     clc_pipeline, work_tile, clc_consumer_state = (
-                        self.make_clc_consumer(
-                            shared_clc_pipeline,
-                        )
+                        self.make_clc_consumer(shared_clc_pipeline, first_coord)
                     )
                     while work_tile.is_valid_tile:
                         _raw = work_tile.tile_idx
@@ -3885,9 +3967,7 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
                         pipeline.PipelineUserType.Producer, self.mma_o_stage
                     )
                     clc_pipeline, work_tile, clc_consumer_state = (
-                        self.make_clc_consumer(
-                            shared_clc_pipeline,
-                        )
+                        self.make_clc_consumer(shared_clc_pipeline, first_coord)
                     )
                     while work_tile.is_valid_tile:
                         _raw = work_tile.tile_idx
@@ -4016,7 +4096,7 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
                     p_producer_state.advance()
                     p_cor_producer_state.advance()
                 clc_pipeline, work_tile, clc_consumer_state = self.make_clc_consumer(
-                    shared_clc_pipeline,
+                    shared_clc_pipeline, first_coord
                 )
                 while work_tile.is_valid_tile:
                     if cutlass.const_expr(self.force_branch == "auto"):
@@ -4115,7 +4195,7 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
                 )
 
                 clc_pipeline, work_tile, clc_consumer_state = self.make_clc_consumer(
-                    shared_clc_pipeline,
+                    shared_clc_pipeline, first_coord
                 )
                 while work_tile.is_valid_tile:
                     if cutlass.const_expr(self.force_branch == "auto"):
@@ -4154,7 +4234,10 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
                     if k_tile_count > 0:
                         compute_common_params = SimpleNamespace(
                             blk_coord=_output_coord(
-                                role_blk_coord, split_kv, preferred_batches
+                                role_blk_coord,
+                                split_kv,
+                                preferred_batches,
+                                self.pair_tail,
                             ),
                             split_kv=split_kv,
                             local_split_kv=local_split_kv,
@@ -4259,7 +4342,7 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
                 p_cor_producer_state.advance()
 
                 clc_pipeline, work_tile, clc_consumer_state = self.make_clc_consumer(
-                    shared_clc_pipeline,
+                    shared_clc_pipeline, first_coord
                 )
                 while work_tile.is_valid_tile:
                     _raw = work_tile.tile_idx
@@ -4363,18 +4446,34 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
         before output scaling. FP32 partials already include output_scale.
         """
         bidx, _, partial_batch = cute.arch.block_idx()
-        batch = partial_batch + (preferred_batches if split_kv == 2 else 0)
+        batch = partial_batch
+        if cutlass.const_expr(self.pair_tail):
+            if split_kv == 2:
+                bidx += SM107_MLA_M_TILE
+        elif split_kv == 2:
+            batch += preferred_batches
         tidx, _, _ = cute.arch.thread_idx()
         row = bidx % self.work_m_tile
         tile = bidx // self.work_m_tile
         local_split_kv = block_split_kvs[batch] if self.is_var_split_kv else split_kv
         k_tiles = cute.ceil_div(cache_seqs[batch], self.mma_qk_tiler[1])
-        tiles_per_split = cute.ceil_div(k_tiles, local_split_kv)
-        if cutlass.const_expr(self.force_branch == "auto" and not self.use_clc):
-            tiles_per_split = _mixed_split_width(
-                k_tiles, tiles_per_split, local_split_kv, preferred_batches, batch
+        scratch_tile = tile
+        if cutlass.const_expr(self.pair_tail):
+            tiles_per_split = cutlass.Int32(0)
+            if tile == 0:
+                tiles_per_split = cute.ceil_div(k_tiles, _wide_splits(split_kv))
+            else:
+                tiles_per_split = _pair_tail_width(k_tiles, split_kv)
+                if split_kv == 2:
+                    scratch_tile = cutlass.Int32(0)
+            local_split_kv = cute.ceil_div(k_tiles, max(1, tiles_per_split))
+        elif cutlass.const_expr(self.force_branch == "auto" and not self.use_clc):
+            _, _, local_split_kv = _mixed_partition(
+                k_tiles, local_split_kv, preferred_batches, batch, cutlass.Int32(0)
             )
-        local_split_kv = cute.ceil_div(k_tiles, max(1, tiles_per_split))
+        else:
+            tiles_per_split = cute.ceil_div(k_tiles, local_split_kv)
+            local_split_kv = cute.ceil_div(k_tiles, max(1, tiles_per_split))
 
         if cutlass.const_expr(self.register_reduction):
             scales = cute.make_rmem_tensor(
@@ -4396,7 +4495,7 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
 
         threads = self.threads_per_warp * self.num_compute_warps
         vec = self.latent_dim // threads
-        partials = mAccO[row, None, None, tile, partial_batch]
+        partials = mAccO[row, None, None, scratch_tile, partial_batch]
         copy_atom = cute.make_copy_atom(
             cute.nvgpu.CopyUniversalOp(),
             self.partial_dtype,
@@ -4417,7 +4516,7 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
         )
         first_partials = self._reducer_load_partials(params, 0)
 
-        gLSE = mAccLSE[row, None, tile, partial_batch]
+        gLSE = mAccLSE[row, None, scratch_tile, partial_batch]
         if cutlass.const_expr(self.register_reduction):
             # Broadcast loads are cheaper than a block barrier at small
             # split counts. Match the shuffle reduction order of warp 0.
@@ -4609,14 +4708,19 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
             split_kv = block_split_kvs[blk_coord[3]]
 
         k_tile_total = cute.ceil_div(K, self.mma_qk_tiler[1])
-        k_tile_per_cta = cute.ceil_div(k_tile_total, split_kv)
-        if cutlass.const_expr(self.force_branch == "auto" and not self.use_clc):
-            k_tile_per_cta = _mixed_split_width(
-                k_tile_total, k_tile_per_cta, split_kv, preferred_batches, blk_coord[3]
+        if cutlass.const_expr(self.pair_tail):
+            split_kv = _wide_splits(split_kv)
+            k_tile_per_cta = cute.ceil_div(k_tile_total, split_kv)
+            k_index = blk_coord[4] * k_tile_per_cta
+        elif cutlass.const_expr(self.force_branch == "auto" and not self.use_clc):
+            k_index, k_tile_per_cta, _ = _mixed_partition(
+                k_tile_total, split_kv, preferred_batches, blk_coord[3], blk_coord[4]
             )
             if split_kv == 2 and blk_coord[3] < preferred_batches:
                 split_kv = cutlass.Int32(1)
-        k_index = blk_coord[4] * k_tile_per_cta
+        else:
+            k_tile_per_cta = cute.ceil_div(k_tile_total, split_kv)
+            k_index = blk_coord[4] * k_tile_per_cta
         k_tile_count = max(0, min(k_tile_total, k_index + k_tile_per_cta) - k_index)
 
         return k_index, k_tile_count, split_kv
@@ -4904,6 +5008,17 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
         )
         k_bar_base = v_params.load_k_pipeline.producer_get_barrier(_zero_state)
 
+        # When a K half-tile occupies one page, overlap the next page-table
+        # read with the wait for this stage. CLC keeps its demand loads.
+        prefetch_page = (
+            self.page_size == self.mma_qk_tiler[1] // self.cta_pair_size
+            and not self.use_clc
+        )
+        next_page = cutlass.Int32(0)
+        if cutlass.const_expr(prefetch_page):
+            next_page = _page_index(
+                mPT, k_index * k_thr_shape + common_params.blk_coord[0]
+            )
         # loopQ: mirror the two Q slot occupancies at each work-tile start.
         # W9 armed these slots for Q and remote-arrived k_armed; wait it (so
         # the k_armed phase bookkeeping stays symmetric on every round) and
@@ -4929,17 +5044,23 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
             k_pidx = cute.make_rmem_tensor(
                 cute.make_layout(k_page_per_tile), cutlass.Int32
             )
-            for i in cutlass.range_constexpr(k_page_per_tile):
-                k_pidx[i] = (
-                    _page_index(common_params.mPT, k_index)
-                    if self.mma_qk_tiler[1] // self.page_size == 1
-                    else _page_index(
-                        common_params.mPT,
-                        (k_index * k_thr_shape + common_params.blk_coord[0])
-                        * k_page_per_tile
-                        + i,
-                    )
+            if cutlass.const_expr(prefetch_page):
+                k_pidx[0] = next_page
+                next_page = _page_index(
+                    mPT, (k_index + 1) * k_thr_shape + common_params.blk_coord[0]
                 )
+            else:
+                for i in cutlass.range_constexpr(k_page_per_tile):
+                    k_pidx[i] = (
+                        _page_index(common_params.mPT, k_index)
+                        if self.mma_qk_tiler[1] // self.page_size == 1
+                        else _page_index(
+                            common_params.mPT,
+                            (k_index * k_thr_shape + common_params.blk_coord[0])
+                            * k_page_per_tile
+                            + i,
+                        )
+                    )
             # Wait for the paired QK CTA's W9 to arm the stage (local empty
             # observed + leader expect_tx armed) before writing into it.
             # ABA fix: wait on the 9-deep notify cursor; K data barrier and
@@ -6479,10 +6600,6 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
         # critShort: mailbox publish + order-bar release were hoisted to right
         # after the merge (see above); nothing to publish here.
 
-        # UBLKCP 2+2: stage P locally, then push the whole 16KB stage to the
-        # paired PV CTA with a single cp.async.bulk (SASS: UBLKCP) posting one
-        # transaction on the peer's p_full — replacing the 1024 x 16B
-        # st.async micro-transactions of the STAS scheme.
         # Build the per-stage (M,K) PISL-swizzled view over the LOCAL staging
         # buffer (byte-identical layout to the PV pair's smem_p).
         sP = softmax_params.sP_src[None, None, None, (None, p_mma_producer_state.index)]
@@ -6527,25 +6644,18 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
         softmax_params.p_empty_mbar.wait(
             p_mma_producer_state.index, p_mma_producer_state.phase
         )
-        # Guide-optimal STS -> bulk sequence (memory-model guide §5):
-        # STS -> fence.proxy.async.shared::cta -> bar.sync -> elect issue.
+        # One warp owns 32 full rows. A 128-byte swizzle stays within its
+        # 4 KiB strip, so the proxy fence and warp rendezvous suffice for
+        # this copy. All four strips complete against the same peer p_full.
         cute.copy(smem_tiled_copy, rP_copy_view, sP_copy_view)
         cute.arch.fence_view_async_shared()
-        if cutlass.const_expr(self.force_branch == "auto"):
-            # Keep each group's staging fence on its own 128-thread resource.
-            cute.arch.barrier(
-                barrier_id=9 + order_group,
-                number_of_threads=self.threads_per_warp * self.num_compute_warps,
-            )
-        elif is_second_compute_warp:
-            self.p_src_write_bar_1.arrive_and_wait()
-        else:
-            self.p_src_write_bar_0.arrive_and_wait()
-        # One warp ships the whole stage via the official bulk S2S atom (the
-        # atom lowering elect_syncs internally). tx (16KB) lands on the PEER
-        # PV CTA's p_full — same-CTA data/mbar pairing per the ISA.
-        _p_stage_off = p_mma_producer_state.index * self.p_tx_bytes_per_cta
-        _p_flat_layout = cute.make_layout(self.p_tx_bytes_per_cta)
+        cute.arch.sync_warp()
+        warp_idx = cute.arch.make_warp_uniform(tidx // self.threads_per_warp)
+        warp_bytes = self.p_tx_bytes_per_cta // self.num_compute_warps
+        _p_stage_off = (
+            p_mma_producer_state.index * self.p_tx_bytes_per_cta + warp_idx * warp_bytes
+        )
+        _p_flat_layout = cute.make_layout(warp_bytes)
         _p_src_flat = cute.make_tensor(
             (softmax_params.smem_p_src_ptr + _p_stage_off).align(min_align=16),
             _p_flat_layout,
@@ -6558,8 +6668,6 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
             cute.nvgpu.cpasync.CopyBulkS2SOp(), self.q_dtype
         )
 
-        # Keep address preparation outside the issuing-warp condition so
-        # that the conditional region contains only the bulk copy.
         # Preserve the cluster-encoded barrier address.
         _p_full_local = softmax_params.p_full_mbar.get_barrier(
             p_mma_producer_state.index
@@ -6573,19 +6681,14 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
             assumed_align=8,
         )
 
-        def _send_p_bulk() -> None:
-            with cute.arch.elect_one():
-                cute.copy(
-                    _bulk_s2s_atom,
-                    _p_src_flat,
-                    _p_dst_flat,
-                    mbar_ptr=_p_full_peer_s3,
-                    cta_rank=softmax_params.dsmem_data_peer,
-                )
-
-        # Select the first warp of each four-warp softmax group (W0 or W4).
-        warp_idx = tidx // self.threads_per_warp
-        if_generate(warp_idx == 0, _send_p_bulk)
+        with cute.arch.elect_one():
+            cute.copy(
+                _bulk_s2s_atom,
+                _p_src_flat,
+                _p_dst_flat,
+                mbar_ptr=_p_full_peer_s3,
+                cta_rank=softmax_params.dsmem_data_peer,
+            )
         p_mma_producer_state.advance()
 
         return (
@@ -7272,6 +7375,7 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
         """CTA0/W12 produces and consumes responses without blocking Q/K TMA."""
         clc_pipeline, work_tile, consumer_state = self.make_clc_consumer(
             clc_pipeline,
+            cute.arch.block_idx(),
         )
         producer_state = pipeline.make_pipeline_state(
             pipeline.PipelineUserType.ProducerConsumer, self.num_clc_stage
@@ -7312,12 +7416,12 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
         )
 
     @cute.jit
-    def make_clc_consumer(self, clc_pipeline):
+    def make_clc_consumer(self, clc_pipeline, first_coord):
         """Reuse initialized barriers; keep each role's progress independent."""
         consumer_state = pipeline.make_pipeline_state(
             pipeline.PipelineUserType.Consumer, self.num_clc_stage
         )
-        work_tile = utils.WorkTileInfo(cute.arch.block_idx(), cutlass.Boolean(True))
+        work_tile = utils.WorkTileInfo(first_coord, cutlass.Boolean(True))
         return clc_pipeline, work_tile, consumer_state
 
     @staticmethod
@@ -7399,6 +7503,15 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
         acc_o, acc_lse = None, None
         if cutlass.const_expr(workspace is not None):
             align = 256 // self.q_dtype.width
+            staged_rows = H * S
+            if cutlass.const_expr(self.pair_tail):
+                # With a single wide walk the tail uses tile zero in scratch.
+                # Otherwise its 128 live rows immediately follow the 256 wide rows.
+                staged_rows = (
+                    SM107_MLA_PAIR_M_TILE
+                    if split_kv == 2
+                    else 3 * SM107_MLA_PAIR_M_TILE
+                )
             # Each lane writes a contiguous part of a 128-channel stripe.
             # Group 16 adjacent rows of a stripe per split. The reducer
             # still reads four contiguous FP32 values per lane.
@@ -7420,7 +7533,7 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
                         cute.assume(D * rows, align),
                         (1, cols * rows),
                         cute.assume(split_kv * H * D, align),
-                        cute.assume(H * split_kv * S * D, align),
+                        cute.assume(staged_rows * split_kv * D, align),
                     ),
                 )
             else:
@@ -7431,16 +7544,16 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
                         cute.assume(D, align),
                         1,
                         cute.assume(split_kv * H * D, align),
-                        cute.assume(H * split_kv * S * D, align),
+                        cute.assume(staged_rows * split_kv * D, align),
                     ),
                 )
             acc_o_iter = cute.recast_ptr(workspace.iterator, dtype=self.partial_dtype)
             acc_o = cute.make_tensor(acc_o_iter, acc_o_layout)
             # Put adjacent rows together for coalesced LSE writes on short walks.
             lse_stride = (
-                (1, H * S, H, H * split_kv * S)
+                (1, H * S, H, staged_rows * split_kv)
                 if self.combine_loads
-                else (split_kv, 1, H * split_kv, H * split_kv * S)
+                else (split_kv, 1, H * split_kv, staged_rows * split_kv)
             )
             acc_lse_layout = cute.make_layout(
                 (H, split_kv, S, B),
@@ -7449,7 +7562,8 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
             # Advance by whole elements: a byte offset wraps 32-bit dynamic
             # arithmetic once cosize * width reaches 2^31 bits.
             acc_lse_iter = cute.recast_ptr(
-                acc_o_iter + cute.cosize(acc_o_layout), dtype=acc_dtype
+                acc_o_iter + cutlass.Int64(staged_rows) * split_kv * D * B,
+                dtype=acc_dtype,
             )
             acc_lse = cute.make_tensor(acc_lse_iter, acc_lse_layout)
         return acc_o, acc_lse
@@ -7535,6 +7649,7 @@ class _MixedFallbackBase(_Sm107FallbackBlackwellBase):
         causal_num_heads: int,
         pairs_per_tile: int,
         combine_loads: bool,
+        pair_tail: bool,
         use_clc: bool,
         **kwargs,
     ):
@@ -7547,6 +7662,12 @@ class _MixedFallbackBase(_Sm107FallbackBlackwellBase):
         self.pairs_per_tile = pairs_per_tile
         self.use_clc = use_clc
         self.combine_loads = combine_loads
+        self.pair_tail = pair_tail
+        if pairs_per_tile == 2 and not use_clc:
+            self.threads_per_cta = self.num_active_warps * self.threads_per_warp
+            self.softmax_reg_num = 208
+            self.correction_reg_num = 208
+            self.other_reg_num = 48
 
     def _setup_attributes(self):
         _Sm107FallbackBlackwellBase._setup_attributes(self)
@@ -8397,12 +8518,12 @@ class _MixedFallbackPrep(_MixedFallbackBase):
         )
 
     @cute.jit
-    def make_clc_consumer(self, clc_pipeline):
+    def make_clc_consumer(self, clc_pipeline, first_coord):
         """Reuse initialized barriers; keep each role's progress independent."""
         consumer_state = pipeline.make_pipeline_state(
             pipeline.PipelineUserType.Consumer, 1
         )
-        work_tile = utils.WorkTileInfo(cute.arch.block_idx(), cutlass.Boolean(True))
+        work_tile = utils.WorkTileInfo(first_coord, cutlass.Boolean(True))
         return clc_pipeline, work_tile, consumer_state
 
     @staticmethod
@@ -8910,6 +9031,9 @@ class _MixedFallbackPrep(_MixedFallbackBase):
             )
             batch, tile = decode_work_y(raw[1], tiles, work_q_fdd)
             return raw[0] % 2, tile, batch, raw[0] // 2
+        if cutlass.const_expr(self.pair_tail):
+            tile = 2 if raw[1] % 2 != 0 else raw[0] // 2
+            return raw[0] % 2, tile, raw[1] // 2, raw[2]
         batch, tile = decode_work_y(raw[1], num_pair_tiles // 2, work_q_fdd)
         return raw[0] % 2, 2 * tile + raw[0] // 2, batch, raw[2]
 
@@ -8951,6 +9075,7 @@ class _MixedFallbackPrep(_MixedFallbackBase):
         SharedStorage: cutlass.Constexpr,
         preferred_batches: cutlass.Int32,
         work_q_fdd,
+        first_coord: cute.Coord,
     ):
         """The device split_kv kernel implementation of the Multi-Head Latent Attention.
 
@@ -9047,6 +9172,9 @@ class _MixedFallbackPrep(_MixedFallbackBase):
 
         # When CLC is enabled, the active warps in both CTAs consume the
         # response. W9 in CTA rank zero also produces the next query.
+        if cutlass.const_expr(self.pair_tail):
+            # Separate the two pair-local pipeline masks of a four-CTA cluster.
+            cta_layout_vmnk = cute.tiled_divide(cute.make_layout((2, 1, 2)), (2,))
         shared_clc_pipeline = self.make_and_init_clc_pipeline(
             storage.clc_mbar_ptr.data_ptr(),
             cta_layout_vmnk,
@@ -9175,7 +9303,7 @@ class _MixedFallbackPrep(_MixedFallbackBase):
                 pipeline.PipelineUserType.Producer, self.load_k_stage
             )
             clc_pipeline, work_tile, clc_consumer_state = self.make_clc_consumer(
-                shared_clc_pipeline,
+                shared_clc_pipeline, first_coord
             )
             clc_producer_state = pipeline.make_pipeline_state(
                 pipeline.PipelineUserType.ProducerConsumer, 1
@@ -9263,7 +9391,7 @@ class _MixedFallbackPrep(_MixedFallbackBase):
                 pipeline.PipelineUserType.Consumer, self.load_v_stage
             )
             clc_pipeline, work_tile, clc_consumer_state = self.make_clc_consumer(
-                shared_clc_pipeline,
+                shared_clc_pipeline, first_coord
             )
             while work_tile.is_valid_tile:
                 blk_coord = self._pair_work_coord(
@@ -9326,7 +9454,7 @@ class _MixedFallbackPrep(_MixedFallbackBase):
                 pipeline.PipelineUserType.Producer, self.mma_s_stage
             )
             clc_pipeline, work_tile, clc_consumer_state = self.make_clc_consumer(
-                shared_clc_pipeline,
+                shared_clc_pipeline, first_coord
             )
             while work_tile.is_valid_tile:
                 blk_coord = self._pair_work_coord(
@@ -9402,7 +9530,7 @@ class _MixedFallbackPrep(_MixedFallbackBase):
                 pipeline.PipelineUserType.Producer, self.mma_o_stage
             )
             clc_pipeline, work_tile, clc_consumer_state = self.make_clc_consumer(
-                shared_clc_pipeline,
+                shared_clc_pipeline, first_coord
             )
             while work_tile.is_valid_tile:
                 blk_coord = self._pair_work_coord(
@@ -9482,7 +9610,7 @@ class _MixedFallbackPrep(_MixedFallbackBase):
             tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
 
             clc_pipeline, work_tile, clc_consumer_state = self.make_clc_consumer(
-                shared_clc_pipeline,
+                shared_clc_pipeline, first_coord
             )
             while work_tile.is_valid_tile:
                 blk_coord = self._pair_work_coord(
@@ -9560,7 +9688,7 @@ class _MixedFallbackPrep(_MixedFallbackBase):
             tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
 
             clc_pipeline, work_tile, clc_consumer_state = self.make_clc_consumer(
-                shared_clc_pipeline,
+                shared_clc_pipeline, first_coord
             )
             while work_tile.is_valid_tile:
                 blk_coord = self._pair_work_coord(
@@ -9583,7 +9711,9 @@ class _MixedFallbackPrep(_MixedFallbackBase):
                 )
                 if k_tile_count > 0:
                     compute_common_params = SimpleNamespace(
-                        blk_coord=_output_coord(blk_coord, split_kv, preferred_batches),
+                        blk_coord=_output_coord(
+                            blk_coord, split_kv, preferred_batches, self.pair_tail
+                        ),
                         split_kv=split_kv,
                         local_split_kv=local_split_kv,
                         smem_exchange=epilogue_smem_exchange,

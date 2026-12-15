@@ -902,11 +902,16 @@ def _sm107_mixed_schedule(
         prefix = preferred_batches * query_tiles
         if max_clusters < work and 3 * (work - prefix) <= 2 * (capacity - prefix):
             return 2, preferred_batches
-        # When only the last partition spills onto pairs, shorten it
-        # instead of scheduling three waves and a larger reduction.
+        # Finish each full cluster's last chunk in one pass. Divide the
+        # spillover between two pairs of shorter walks on the remaining SMs.
         splits = wave // work
-        if 3 <= splits <= 8 and (splits - 1) * work <= max_clusters < splits * work:
-            return splits, preferred_batches
+        overflow = splits * work - prefix
+        if (
+            3 <= splits < 8
+            and 0 < overflow < work
+            and 3 * overflow <= 2 * (capacity - prefix)
+        ):
+            return splits + 1, (work - overflow) // query_tiles
     waves = 3 if max_seq_len >= 98304 and 4 * work >= wave else 1
     return max(min_split_kv, min(15, waves * wave // work)), 0
 
@@ -917,6 +922,40 @@ class _Sm107DecodePlan(NamedTuple):
     workspace_size: int
     preferred_batches: int
     partial_fp16: bool
+    pair_tail: bool
+
+
+def _sm107_pair_tail_splits(
+    batch_size: int,
+    query_rows: int,
+    max_seq_len: int,
+    min_split_kv: int,
+    max_pairs: int,
+    max_clusters: int,
+) -> int:
+    """Return the split count for a third M128 tile, or zero for a uniform grid."""
+    # One M256 tile shares each K transfer across twice as many rows.
+    # Its last M128 neighbour needs shorter walks to finish at the same time.
+    pair_rows = SM107_MLA_PAIR_M_TILE
+    if not (2 * pair_rows < query_rows <= 3 * pair_rows) or max_seq_len < 65536:
+        return 0
+    work = batch_size * 3
+    waves = ceil_div(work, max_pairs)
+    full_splits = max(1, max_pairs // work)
+    if full_splits < min_split_kv or waves > 2 or batch_size % 2:
+        return 0
+    # Keep the grid close to a full wave. Budget up to three short
+    # tail walks for each spare pair per wave.
+    spare = waves * max_pairs - work * full_splits
+    if not (batch_size <= spare * 3 * waves and 8 * spare <= waves * max_pairs):
+        return 0
+    if batch_size * full_splits > waves * max_clusters:
+        return 0
+    # A high split count pays for a second tail on long walks, provided
+    # there is room for the additional full and half-length chunks.
+    if 8 <= full_splits <= 14 and max_seq_len >= 98304 and 2 * spare >= 3 * batch_size:
+        return ceil_div(8 * full_splits, 7)
+    return ceil_div(8 * full_splits, 7) if full_splits <= 2 else 0
 
 
 def _plan_sm107_decode(
@@ -932,6 +971,25 @@ def _plan_sm107_decode(
     m_tile = _select_sm107_m_tile(
         batch_size, query_rows, max_seq_len, output_dtype, max_pairs
     )
+    if m_tile == SM107_MLA_PAIR_M_TILE and query_rows > SM107_MLA_M_TILE:
+        max_clusters = get_max_active_clusters(4)
+        tail_splits = _sm107_pair_tail_splits(
+            batch_size, query_rows, max_seq_len, min_split_kv, max_pairs, max_clusters
+        )
+        if tail_splits:
+            # With one full-width walk only the final M128 needs scratch.
+            staged_rows = SM107_MLA_PAIR_M_TILE * (1 if tail_splits == 2 else 3)
+            size = batch_size * staged_rows * tail_splits * (kv_lora_rank + 1) * 4
+            if size // 4 >= (1 << 31):
+                raise ValueError("split-KV workspace exceeds the Int32 offset limit")
+            return _Sm107DecodePlan(
+                SM107_MLA_M_TILE,
+                tail_splits,
+                size,
+                min(batch_size, max_clusters),
+                False,
+                True,
+            )
     query_tiles = ceil_div(query_rows, m_tile)
     preferred_batches = 0
     max_blocks = 2 * max_pairs
@@ -971,7 +1029,7 @@ def _plan_sm107_decode(
     if split_kv == 2 and preferred_batches:
         workspace_size = workspace_size // batch_size * (batch_size - preferred_batches)
     return _Sm107DecodePlan(
-        m_tile, split_kv, workspace_size, preferred_batches, partial_fp16
+        m_tile, split_kv, workspace_size, preferred_batches, partial_fp16, False
     )
 
 
@@ -989,6 +1047,7 @@ def _get_compiled_sm107_mla_kernel(
     output_dtype: torch.dtype,
     m_tile: int,
     partial_fp16: bool,
+    pair_tail: bool,
 ) -> Callable:
     """Compile and cache SM107 FP8-input decode with FP8 or BF16 output.
 
@@ -1004,7 +1063,7 @@ def _get_compiled_sm107_mla_kernel(
     use_clc = (
         is_workspace_size_zero
         or output_dtype != torch.float8_e4m3fn
-        or (m_tile == SM107_MLA_M_TILE and reducer_max_splits > 8)
+        or (m_tile == SM107_MLA_M_TILE and reducer_max_splits > 8 and not pair_tail)
     )
     kernel_obj = Sm107MultiHeadLatentAttentionForwardFP8(
         acc_dtype=cutlass.Float32,
@@ -1014,9 +1073,14 @@ def _get_compiled_sm107_mla_kernel(
         max_active_clusters=_get_sm107_max_active_clusters(),
         page_size=page_size,
         # Retain the normalization base for small maximum increases to skip
-        # PV rescaling. These log2 thresholds bound P by 16 for unsplit walks
-        # and 256 for split chunks, below the FP8 E4M3 maximum of 448.
-        skip_correction_threshold=4.0 if is_workspace_size_zero else 8.0,
+        # PV rescaling. Keep the tighter bound of 16 for direct output,
+        # including the mixed grid that can store its M256 tile directly.
+        # The remaining split grids bound P by 256 (E4M3 max is 448).
+        skip_correction_threshold=(
+            4.0
+            if is_workspace_size_zero or (pair_tail and reducer_max_splits <= 8)
+            else 8.0
+        ),
         # The grid always covers every logical item at launch.
         is_persistent=False,
         is_var_seq=is_var_seq,
@@ -1030,6 +1094,7 @@ def _get_compiled_sm107_mla_kernel(
         use_clc=use_clc,
         partial_fp16=partial_fp16,
         force_branch="fallback" if m_tile == SM107_MLA_PAIR_M_TILE else "auto",
+        pair_tail=pair_tail,
         reducer_max_splits=reducer_max_splits,
     )
     fp8 = cutlass.Float8E4M3FN
@@ -1191,7 +1256,7 @@ def _sm107_fp8_out_decode(
             f"{tuple(out.shape)}"
         )
 
-    m_tile, split_kv, workspace_size, preferred_batches, partial_fp16 = (
+    m_tile, split_kv, workspace_size, preferred_batches, partial_fp16, pair_tail = (
         _plan_sm107_decode(
             B, q_len * H, kv_lora_rank, max_seq_len, min_split_kv, out.dtype
         )
@@ -1217,6 +1282,7 @@ def _sm107_fp8_out_decode(
         output_dtype=out.dtype,
         m_tile=m_tile,
         partial_fp16=partial_fp16,
+        pair_tail=pair_tail,
     )
     # The kernel always writes LSE; it is returned only when requested.
     lse = torch.empty((B, q_len, H), dtype=torch.float32, device=q_latent.device)
