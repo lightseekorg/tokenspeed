@@ -458,3 +458,166 @@ def test_local_decode_selection_reuse_and_refresh(rank, monkeypatch):
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))
+
+
+@pytest.mark.parametrize("rows", [0, 1, 64, 65, 193])
+def test_prefill_index_history_reuse_and_invalidation(rows):
+    table = torch.tensor([3, 1, 4, 2], dtype=torch.int32)
+    storage = torch.arange(5 * 64 * 84).remainder(256).byte().reshape(5, 64, 84)
+    cache = storage[:, :, :68]
+    placement = CachePlacement(64, 5, (0,), 0)
+    reuse = kvp.PrefillIndexHistoryCache(kvp.index_history_reuse_bytes(rows, 68))
+
+    def read():
+        return reuse.gather(
+            cache, table, table, owner=20, request=0, rows=rows, placement=placement
+        )
+
+    first = read()
+    expected = kvp.gather_paged_history(
+        cache, table, table, rows=rows, placement=placement
+    )
+    torch.testing.assert_close(first, expected, rtol=0, atol=0)
+    assert read() is first
+    assert reuse.retained_bytes == first.numel()
+    cache.fill_(17)
+    reuse.clear()
+    second = read()
+    assert second is not first
+    expected = kvp.gather_paged_history(
+        cache, table, table, rows=rows, placement=placement
+    )
+    torch.testing.assert_close(second, expected, rtol=0, atol=0)
+
+
+def test_prefill_index_history_bounded_eviction():
+    cache = torch.ones((5, 64, 68), dtype=torch.uint8)
+    table = torch.tensor([1], dtype=torch.int32)
+    placement = CachePlacement(64, 5, (0,), 0)
+    size = kvp.index_history_reuse_bytes(64, 68)
+    reuse = kvp.PrefillIndexHistoryCache(size * 2)
+
+    def read(request):
+        return reuse.gather(
+            cache, table, table, owner=20, request=request, rows=64, placement=placement
+        )
+
+    first, second = read(0), read(1)
+    assert read(0) is first
+    read(2)
+    assert read(0) is first
+    assert read(1) is not second
+    assert reuse.retained_bytes == size * 2
+    reuse.clear()
+    assert reuse.retained_bytes == 0
+
+
+def test_index_history_backend_lifetime():
+    from test.runtime.test_deepseek_v41_cache import _backend, _extend, _tables
+
+    backend = _backend("cpu", 2)
+    tables = _tables("cpu")
+    cache = torch.ones((2, 64, 68), dtype=torch.uint8)
+    table = torch.tensor([1], dtype=torch.int32)
+    placement = CachePlacement(64, 2, (0,), 0)
+
+    def read():
+        return backend._index_history.gather(
+            cache, table, table, owner=20, request=0, rows=64, placement=placement
+        )
+
+    previous = read()
+    backend.begin_indexer_forward()
+    first = read()
+    assert first is not previous
+    backend.begin_indexer_stage()
+    assert read() is first
+    _extend(backend, tables, [8], [0], [0], [8])
+    assert read() is not first
+    backend.end_indexer_forward()
+    assert backend._index_history.retained_bytes == 0
+    previous = read()
+    backend.begin_indexer_stage()
+    assert read() is not previous
+    backend.set_cache_pool(backend.cache_pool)
+    assert backend._index_history.retained_bytes == 0
+
+
+def test_index_history_rejects_oversize_without_evicting():
+    cache = torch.zeros((3, 64, 68), dtype=torch.uint8)
+    table = torch.tensor([1, 2], dtype=torch.int32)
+    placement = CachePlacement(64, 3, (0,), 0)
+    reuse = kvp.PrefillIndexHistoryCache(kvp.index_history_reuse_bytes(64, 68))
+    first = reuse.gather(
+        cache, table, table, owner=20, request=0, rows=64, placement=placement
+    )
+    with pytest.raises(ValueError, match="reserved workspace"):
+        reuse.gather(
+            cache, table, table, owner=20, request=1, rows=65, placement=placement
+        )
+    assert (
+        reuse.gather(
+            cache, table, table, owner=20, request=0, rows=64, placement=placement
+        )
+        is first
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA cache scatter")
+def test_index_history_global_write_invalidates_packed_bytes():
+    from test.runtime.test_deepseek_v41_cache import R1, _backend, _extend, _tables
+
+    from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+
+    backend = _backend("cuda", 2)
+    tables = _tables("cuda")
+    meta = _extend(backend, tables, [8], [0], [0], [8])
+    cache = backend.cache_pool.index_k(20)
+    cache.zero_()
+    table = tables[R1][0]
+    host = table.cpu()
+    placement = CachePlacement(64, cache.shape[0], (0,), 0)
+
+    def read():
+        return backend._index_history.gather(
+            cache, table, host, owner=20, request=0, rows=8, placement=placement
+        )
+
+    before = read()
+    backend.write_global(
+        20,
+        torch.ones(8, 512, device="cuda", dtype=torch.bfloat16),
+        torch.ones(8, 128, device="cuda", dtype=torch.bfloat16),
+        meta.positions,
+        meta.request_indices,
+        ForwardMode.EXTEND,
+        main_rope_cache=None,
+    )
+    assert backend._index_history.retained_bytes == 0
+    after = read()
+    assert not torch.equal(after, before)
+    expected = kvp.gather_paged_history(cache, table, host, rows=8, placement=placement)
+    torch.testing.assert_close(after, expected, rtol=0, atol=0)
+
+
+def test_index_history_owner_and_visible_range_are_distinct():
+    table = torch.tensor([1, 2], dtype=torch.int32)
+    first_cache = torch.full((3, 64, 68), 11, dtype=torch.uint8)
+    second_cache = torch.full_like(first_cache, 23)
+    placement = CachePlacement(64, 3, (0,), 0)
+    reuse = kvp.PrefillIndexHistoryCache(kvp.index_history_reuse_bytes(512, 68))
+    first = reuse.gather(
+        first_cache, table, table, owner=20, request=0, rows=64, placement=placement
+    )
+    other = reuse.gather(
+        second_cache, table, table, owner=24, request=0, rows=64, placement=placement
+    )
+    longer = reuse.gather(
+        first_cache, table, table, owner=20, request=0, rows=65, placement=placement
+    )
+    assert first is not other and first is not longer
+    assert first.shape == other.shape == (2, 64, 68)
+    assert longer.shape == (3, 64, 68)
+    assert (first[1:] == 11).all() and (other[1:] == 23).all()
+    assert (longer[1:] == 11).all()
+    assert reuse.retained_bytes == first.numel() + other.numel() + longer.numel()

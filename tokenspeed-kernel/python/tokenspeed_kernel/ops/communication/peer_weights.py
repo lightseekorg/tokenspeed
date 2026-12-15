@@ -67,6 +67,19 @@ class ExpertWeightShard:
     replicate: bool
 
 
+class ExpertWeightStorage(Protocol):
+    """External device mappings participating in the weights release region."""
+
+    def release_storage(self, *, backup: bool) -> None:
+        """Unmap resident storage, reserving its addresses; save contents if backup is true."""
+
+    def resume_storage(self, *, backup: bool) -> None:
+        """Remap released storage at its original addresses; restore saved contents if requested.
+
+        After discard, the caller must reload weights before reading them.
+        """
+
+
 @dataclass(frozen=True)
 class PreparedExpertWeights:
     """Expert-major outputs of a kernel weight preprocessor.
@@ -77,6 +90,7 @@ class PreparedExpertWeights:
 
     layout: str
     shards: tuple[ExpertWeightShard, ...]
+    storage: ExpertWeightStorage | None = None
 
     def bind(self, module: torch.nn.Module, views: dict[str, torch.Tensor]) -> None:
         if set(views) != {shard.name for shard in self.shards}:

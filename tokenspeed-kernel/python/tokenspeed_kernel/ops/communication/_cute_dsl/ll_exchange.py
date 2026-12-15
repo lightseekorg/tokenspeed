@@ -70,6 +70,8 @@ THREADS = 512
 MAX_CTAS = 64
 # Per-rank float-gather payloads from which a call takes every SM.
 WIDE_FLOAT_BYTES = 256 << 10
+# An owned-score region's head: every rank's scores address, the scores 128-byte aligned.
+_SCORE_HEAD = 128
 
 
 def _asm(code, constraints, operands, loc, ip):
@@ -376,6 +378,7 @@ class LLExchangeState:
         *,
         cap_bytes: int,
         float_cap_bytes: int,
+        score_cap_bytes: int,
         multicast: bool,
         timeout_ns: int,
     ) -> None:
@@ -417,9 +420,13 @@ class LLExchangeState:
             self.float_peers_view = None
             self.float_multicast_ptr = 0
             self.float_ctrl: torch.Tensor | None = None
+            # The owned-score region trails the float workspace: one mapping.
+            score_tail = _SCORE_HEAD + score_cap_bytes if score_cap_bytes else 0
             if self.float_cap_units:
                 self.float_workspace, self.float_handle, self.float_peers = (
-                    self._workspace(group, self.float_cap_units * UNIT, 0xFF, device)
+                    self._workspace(
+                        group, self.float_cap_units * UNIT, 0xFF, device, score_tail
+                    )
                 )
                 self.float_peers_view = from_dlpack(self.float_peers, assumed_align=8)
                 self.float_multicast_ptr = (
@@ -433,23 +440,55 @@ class LLExchangeState:
                     True,
                     device.index,
                 )
+            # Scores peers read in place, after every rank's scores address (no ordinary storage).
+            self.score_cap_bytes = score_cap_bytes
+            self.score_region: torch.Tensor | None = None
+            if score_cap_bytes:
+                start = 2 * self.ranks * self.float_cap_units * UNIT
+                self.score_region = self.float_workspace[start : start + score_tail]
+                bases = torch.tensor(
+                    [
+                        ptr + start + _SCORE_HEAD
+                        for ptr in self.float_handle.buffer_ptrs
+                    ],
+                    dtype=torch.int64,
+                )
+                self.score_region[: 8 * self.ranks].copy_(bases.view(torch.uint8))
             torch.cuda.synchronize(device)
         # Every rank's workspaces are set before any peer stores into them.
         dist.barrier(group=group)
 
-    def _workspace(self, group, slot_bytes: int, fill: int, device):
+    def _workspace(
+        self, group, slot_bytes: int, fill: int, device, tail_bytes: int = 0
+    ):
         """Return a mapped workspace as (workspace, handle, peer addresses).
 
-        It holds two parities of ``slot_bytes`` per rank, filled with ``fill``
-        and mapped by every rank.
+        It holds two parities of ``slot_bytes`` per rank, then ``tail_bytes``,
+        filled with ``fill`` and mapped by every rank.
         """
         workspace = symm_mem.empty(
-            (2 * self.ranks * max(slot_bytes, UNIT),), dtype=torch.uint8, device=device
+            (2 * self.ranks * max(slot_bytes, UNIT) + tail_bytes,),
+            dtype=torch.uint8,
+            device=device,
         )
         workspace.fill_(fill)
         handle = symm_mem.rendezvous(workspace, group=group)
         peers = torch.tensor(list(handle.buffer_ptrs), dtype=torch.int64, device=device)
         return workspace, handle, peers
+
+    def scores(self, nbytes: int) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """The first ``nbytes`` of this rank's owned-score region and every
+        rank's region address (int64 ``[ranks]``), or None when the region is
+        smaller.
+
+        Peers read the region in place, so between their reads and this rank's
+        next write to it the group must pass a collective every rank enters
+        after its reads.
+        """
+        if self.score_region is None or nbytes > self.score_cap_bytes:
+            return None
+        peers = self.score_region[: 8 * self.ranks].view(torch.int64)
+        return self.score_region[_SCORE_HEAD : _SCORE_HEAD + nbytes], peers
 
     def serves(self, payload_bytes: int, *, floats: bool) -> bool:
         """Whether a per-rank payload of this size fits one call.
@@ -496,6 +535,7 @@ def build_ll_exchange_state(
     *,
     cap_bytes: int,
     float_cap_bytes: int,
+    score_cap_bytes: int,
     multicast: bool,
     timeout_ns: int,
 ) -> LLExchangeState:
@@ -505,6 +545,7 @@ def build_ll_exchange_state(
         device,
         cap_bytes=cap_bytes,
         float_cap_bytes=float_cap_bytes,
+        score_cap_bytes=score_cap_bytes,
         multicast=multicast,
         timeout_ns=timeout_ns,
     )

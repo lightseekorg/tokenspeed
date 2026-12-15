@@ -79,6 +79,7 @@ from tokenspeed.runtime.sampling.dp_sampling_config import (
     slice_dp_vocab_mask,
 )
 from tokenspeed.runtime.sampling.prefill import PrefillSamplingState
+from tokenspeed.runtime.sampling.sampling_params import _TOP_K_DISABLED
 from tokenspeed.runtime.sampling.tree_verify import (
     accepted_path_rows,
 )
@@ -326,8 +327,9 @@ class FlashInferSamplingBackend(SamplingBackend):
         self._temperature_pool = torch.ones(
             (pool_rows,), dtype=torch.float32, device=config.device
         )
-        self._top_k_pool = torch.ones(
-            (pool_rows,), dtype=torch.int32, device=config.device
+        # Padding must not trigger a top-k pass on one shard of a top-p batch.
+        self._top_k_pool = torch.full(
+            (pool_rows,), _TOP_K_DISABLED, dtype=torch.int32, device=config.device
         )
         self._top_p_pool = torch.ones(
             (pool_rows,), dtype=torch.float32, device=config.device

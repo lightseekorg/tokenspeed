@@ -82,6 +82,7 @@ from tokenspeed.runtime.model_loader.weight_utils import (
 )
 from tokenspeed.runtime.models.base import BaseCausalLM
 from tokenspeed.runtime.models.base.decoder_layer import capture_layer_input
+from tokenspeed.runtime.models.base.transformer_model import notify_target_capture
 from tokenspeed.runtime.models.utils import validate_attention_partition
 from tokenspeed.runtime.utils import set_weight_attrs
 from tokenspeed.runtime.utils.cuda_stream import StreamFork
@@ -826,8 +827,10 @@ class NemotronHModel(nn.Module):
             mapping,
             config.num_hidden_layers,
         )
-        # Ascending blocks whose input a draft reads; num_hidden_layers means the final norm's.
+        # Ascending blocks whose input a draft reads; num_hidden_layers + 1 means the final norm's.
         self.layers_to_capture: list[int] = []
+        # DFLASH: each capture's positional tap index; set_dflash_layers_to_capture().
+        self._dflash_capture_idx_map: dict[int, int] = {}
 
     def forward(
         self,
@@ -846,20 +849,39 @@ class NemotronHModel(nn.Module):
         for index, layer in enumerate(self.layers):
             previous, residual = layer(previous, residual, ctx)
             # After the norm's TP all-reduce and add, residual is this block's full input.
-            capture_layer_input(
-                layer.norm.comm_manager,
-                residual,
-                ctx,
-                aux_hidden_states if index in self.layers_to_capture else None,
+            self._capture(
+                layer.norm.comm_manager, residual, ctx, index, aux_hidden_states
             )
         hidden_states, _, residual = self.norm.add_norm(previous, residual, None, ctx)
-        capture_layer_input(
+        self._capture(
             self.norm.comm_manager,
             residual,
             ctx,
-            aux_hidden_states if len(self.layers) in self.layers_to_capture else None,
+            len(self.layers) + 1,
+            aux_hidden_states,
         )
         return hidden_states, aux_hidden_states
+
+    def _capture(
+        self,
+        comm_manager: CommManager,
+        residual: torch.Tensor,
+        ctx: ForwardContext,
+        capture_index: int,
+        aux_hidden_states: list[torch.Tensor] | None,
+    ) -> None:
+        """Tap the stream at ``capture_index`` if a draft reads it, and hand
+        the tap to the forward's capture sink."""
+        if capture_index not in self.layers_to_capture:
+            return
+        capture_layer_input(comm_manager, residual, ctx, aux_hidden_states)
+        if ctx.target_capture_sink is not None:
+            notify_target_capture(
+                ctx.target_capture_sink,
+                self._dflash_capture_idx_map,
+                capture_index,
+                aux_hidden_states,
+            )
 
 
 class NemotronHForCausalLM(BaseCausalLM):
