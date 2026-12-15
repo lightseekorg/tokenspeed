@@ -1433,6 +1433,9 @@ class ServerArgs:
         if self.served_model_name is None:
             self.served_model_name = self.model
 
+        if self.ep_num_redundant_experts > 0 and self.ep_dispatch_algorithm is None:
+            self.ep_dispatch_algorithm = "static"
+
         if self.seed is None:
             self.seed = random.randint(0, 1 << 30)
 
@@ -3789,9 +3792,8 @@ class ServerArgs:
     def validate_expert_placement_options(self):
         """Check the expert placement flags (redundant experts, recorded load).
 
-        A placement needs an explicit dispatch algorithm, and under rl-bitwise
-        a deterministic one: the replicated-input EP path relies on every rank
-        choosing the same replica for a route. Online rebalancing
+        Under rl-bitwise, dispatch must be deterministic because replicated-input
+        EP relies on every rank choosing the same replica for a route. Online rebalancing
         (``--enable-eplb``) requires the load counters, a static dispatch
         algorithm and the snapshot interval.
         """
@@ -3874,11 +3876,9 @@ class ServerArgs:
         if expert_placement_requested(self):
             if self.ep_dispatch_algorithm is None:
                 raise ValueError(
-                    "--ep-dispatch-algorithm is required with "
-                    "--ep-num-redundant-experts, a non-trivial "
-                    "--init-expert-location or --expert-distribution-recorder-mode: "
-                    "static_with_zero_expert for models with zero experts, "
-                    "static otherwise."
+                    "--ep-dispatch-algorithm is required for expert placement "
+                    "without redundant experts. Use static_with_zero_expert "
+                    "for models with zero experts, static otherwise."
                 )
             if (
                 self.numerics == "rl-bitwise"
@@ -5298,9 +5298,9 @@ class ServerArgs:
             type=str,
             default=ServerArgs.ep_dispatch_algorithm,
             choices=list(EP_DISPATCH_ALGORITHMS),
-            help="How routing picks among an expert's replicas; required with an "
-            "expert placement. static_with_zero_expert for models with zero "
-            "experts (LongCat), static otherwise; dynamic* draw at random.",
+            help="How routing picks among an expert's replicas. Defaults to static "
+            "with redundant experts. Other placements require an explicit choice. "
+            "Use static_with_zero_expert for LongCat. Dynamic variants draw at random.",
         )
         parser.add_argument(
             "--eplb-algorithm",
@@ -5326,7 +5326,7 @@ class ServerArgs:
             "with the EPLB algorithm and the expert weights move between slots, "
             "--eplb-rebalance-layers-per-chunk layers per scheduling round. "
             "Requires --expert-distribution-recorder-mode stat and a static "
-            "--ep-dispatch-algorithm, both explicit; the RebalanceExpertsReqInput "
+            "--ep-dispatch-algorithm. The RebalanceExpertsReqInput "
             "control operation triggers one rebalance manually.",
         )
         parser.add_argument(
