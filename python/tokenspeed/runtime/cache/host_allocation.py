@@ -97,12 +97,13 @@ def _numa_node_memory_bytes(numa_node: int) -> tuple[int, int] | None:
 
 
 def _cgroup_hard_memory_bytes() -> tuple[int, int, str] | None:
-    """Return ``(limit_bytes, available_bytes, scope)`` for the tightest hard cgroup cap.
+    """Return ``(limit_bytes, available_bytes, scope)`` for the tightest prefault budget.
 
-    Inspects only hard limits (``memory.max`` on cgroup v2,
-    ``memory.limit_in_bytes`` on cgroup v1) and excludes dirty/writeback file
-    pages from reclaimable cache so soft ``memory.high`` thresholds do not
-    falsely reject healthy containers.
+    Compare levels after reserving headroom, but return the original counters
+    so sizing and allocation checks each deduct the reserve exactly once.
+    Only hard limits (``memory.max`` on cgroup v2, ``memory.limit_in_bytes``
+    on cgroup v1) count. Exclude dirty and writeback pages from reclaimable
+    cache and ignore soft ``memory.high`` thresholds.
     """
     from tokenspeed.runtime.cache.transfer.lanes import (
         _CGROUP_V1_UNLIMITED,
@@ -125,6 +126,7 @@ def _cgroup_hard_memory_bytes() -> tuple[int, int, str] | None:
         ),
     }
     tightest: tuple[int, int, str] | None = None
+    least_room: int | None = None
     for version, directory, mount in _memory_cgroup_dirs():
         limit_name, usage_name, file_keys, dirty_keys = hard_files[version]
         while True:
@@ -149,7 +151,9 @@ def _cgroup_hard_memory_bytes() -> tuple[int, int, str] | None:
                     - sum(stat_map.get(k, 0) for k in dirty_keys),
                 )
                 available = max(0, limit - max(0, usage - clean_file))
-                if tightest is None or available < tightest[1]:
+                room = available - _prefault_reserve_bytes(limit)
+                if least_room is None or room < least_room:
+                    least_room = room
                     tightest = (limit, available, f"cgroup {version} {directory}")
             if directory == mount or directory.parent == directory:
                 break

@@ -1641,6 +1641,8 @@ class TestHostMemoryShareTest:
                 return_value=host_lcm_block_bytes,
             ),
             patch.object(executor_module, "HostCacheStorage", return_value=storage),
+            # The slot-state arena also uses the simulated NUMA node.
+            patch.object(executor_module, "pages_on_node", return_value=nullcontext()),
             patch.object(
                 executor_module.host_memory, "host_numa_node", return_value=numa_node
             ),
@@ -1779,6 +1781,69 @@ class TestHostMemoryShareTest:
         # for the snapshot. Only one 256 MiB L2 block fits.
         assert executor.num_snapshot_pages - 1 == 2
         assert executor.num_host_pages - 1 == 1
+
+    @pytest.mark.parametrize(
+        "version,limit_file,usage_file",
+        [
+            ("v1", "memory.limit_in_bytes", "memory.usage_in_bytes"),
+            ("v2", "memory.max", "memory.current"),
+        ],
+    )
+    def test_chunked_snapshot_respects_parent_cgroup_reserve(
+        self, tmp_path, monkeypatch, version, limit_file, usage_file
+    ):
+        from tokenspeed.runtime.cache import host_allocation
+
+        gib = 1 << 30
+        parent = tmp_path
+        child = parent / "worker"
+        child.mkdir()
+        # The child has 2 GiB free and can spend 1 GiB. The parent has
+        # 4.5 GiB free but must keep 4 GiB, so both pools share 512 MiB.
+        (child / limit_file).write_text(str(20 * gib))
+        (child / usage_file).write_text(str(18 * gib))
+        (parent / limit_file).write_text(str(80 * gib))
+        parent_usage = 80 * gib - 9 * gib // 2
+        (parent / usage_file).write_text(str(parent_usage))
+        monkeypatch.setattr(
+            _lanes_module(), "_memory_cgroup_dirs", lambda: [(version, child, parent)]
+        )
+        monkeypatch.setattr(
+            host_allocation, "_numa_node_memory_bytes", lambda node: None
+        )
+        executor, _ = self._build(
+            available_gb=2 * gib / self.GB,
+            nprocs_per_node=1,
+            numa_node=0,
+            device_lcm_blocks=2,
+            host_lcm_block_bytes=gib // 4,
+            snapshot_pool=RetractionPoolRequest(
+                host_gb=0,
+                ratio=0.5,
+                max_retracted_requests=1,
+                tail_lcm_blocks_per_request=1,
+            ),
+            is_nvidia=True,
+            host_register_chunk_bytes=gib,
+            host_headroom_bytes=gib,
+        )
+        assert executor.num_snapshot_pages - 1 == 1
+        assert executor.num_host_pages - 1 == 1
+
+        # The guard must re-read the parent if another worker consumes
+        # one page between sizing and prefaulting.
+        host_allocation.check_host_memory_available(gib // 2, numa_node=0)
+        (parent / usage_file).write_text(str(parent_usage + mmap.PAGESIZE))
+        with pytest.raises(MemoryError, match=f"cgroup {version}"):
+            host_allocation.check_host_memory_available(gib // 2, numa_node=0)
+
+        # Once the parent frees space, the child's 1 GiB budget binds.
+        (parent / usage_file).write_text(str(parent_usage - gib))
+        host_allocation.check_host_memory_available(gib, numa_node=0)
+        with pytest.raises(MemoryError, match=f"cgroup {version}.*worker"):
+            host_allocation.check_host_memory_available(
+                gib + mmap.PAGESIZE, numa_node=0
+            )
 
     def test_ratio_alignment_agrees_across_unequal_pp_stages(
         self, tmp_path, monkeypatch
