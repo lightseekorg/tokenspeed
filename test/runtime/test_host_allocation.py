@@ -433,6 +433,29 @@ def test_register_failure_reports_numeric_code_and_unwinds(
     assert cuda_registration.last_error == 0
 
 
+def test_invalid_registration_reports_numa_memory_without_retry(
+    cuda_registration, monkeypatch, tmp_path
+):
+    from tokenspeed.runtime.cache import host_allocation
+
+    node = tmp_path / "node1"
+    node.mkdir()
+    (node / "meminfo").write_text(
+        "Node 1 MemTotal: 65536 kB\nNode 1 MemFree: 8192 kB\n"
+    )
+    monkeypatch.setattr(host_allocation, "_NUMA_MEMINFO_DIR", str(tmp_path))
+    cuda_registration.register_status = lambda address, size: 1
+    chunk = mmap.PAGESIZE
+    with host_allocation._RegisteredHostBuffer(2 * chunk) as buffer:
+        with pytest.raises(RuntimeError) as failure:
+            buffer.register(chunk, serialize=True, numa_node=1)
+    message = str(failure.value)
+    assert "cudaHostRegister failed on device 0" in message
+    assert f"offset=0, bytes={chunk}, total={2 * chunk}, status=1" in message
+    assert "numa_node=1, numa_available_bytes=8388608" in message
+    assert len(cuda_registration.registrations) == 1
+
+
 def test_unregister_failure_reports_numeric_code(cuda_registration):
     from tokenspeed.runtime.cache.host_allocation import allocate_registered_host_buffer
 
