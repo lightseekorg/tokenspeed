@@ -14,6 +14,13 @@ per-thread addition order, including when no tokens are cut. Its aligned
 read loop is unrolled to issue independent loads earlier; it does not skip
 renormalization or change the reduction tree.
 
+In-place skip mode (`in_place_skip=True`) neither reads nor writes greedy rows
+(top-k 1) or rows that cut nothing (top-k off, top-p 1); rows that cut come
+out bitwise as from the out-of-place call. The FlashInfer verifier uses it
+outside bitwise numerics envelopes and then writes its greedy rows with
+`greedy_one_hot`. That saves the out-of-place call's output memset and its
+two reads and one write of every row that cuts nothing.
+
 The Top-P radix passes accumulate each bucket's mantissas with 32-bit shared
 memory atomics. Each wrap of the low word increments the high word once.
 The two words are read together only after the CTA barrier, so the global
@@ -242,6 +249,21 @@ target probabilities at `L - 1` directly. vLLM-derived position-keyed Gumbel
 sampling reduces candidates per vocabulary block, then selects the winner.
 Its two launches use temporary block-sized scratch rather than a full CDF;
 the ordinary verifier still runs before the synthetic output override.
+
+## Greedy one-hot rows (`greedy_one_hot`)
+
+`greedy_one_hot(logits, top_ks, out)` writes each greedy row (top-k 1) of an
+FP32 probability table as `1.0` at the lowest index of the row's largest logit
+and `0.0` elsewhere. NaN never wins, `-inf` still competes, and a row without
+a non-NaN logit becomes all zeros. Other rows keep their values.
+
+The Triton leaf runs one program per row. A row whose top-k is not 1 loads it
+and exits without touching the table, so a batch without greedy rows costs one
+launch. A greedy row scans its logits in blocks of up to 4096 columns for the
+maximum, keeping the earlier block on ties, and then writes the row. Row
+offsets are 64-bit; row strides and view offsets are runtime arguments, so row
+counts and views reuse one binary per vocabulary. The CPU path is the torch
+reference.
 
 ## Vocabulary-parallel top-k
 

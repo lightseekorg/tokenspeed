@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING
 
 import torch
 from tokenspeed_kernel.ops.sampling import argmax as sampling_argmax
-from tokenspeed_kernel.ops.sampling import chain_verify_coins
+from tokenspeed_kernel.ops.sampling import chain_verify_coins, greedy_one_hot
 from tokenspeed_kernel.ops.sampling.block_verify import block_speculative_sampling
 from tokenspeed_kernel.ops.sampling.cuda import (
     chain_speculative_sampling_target_only,
@@ -164,6 +164,51 @@ def canonical_greedy_verify(
         num_draft_tokens=n,
         active_mask=greedy_positions.view(bs, n)[:, 0],
     )
+
+
+def verify_target_probabilities(
+    logits: torch.Tensor,
+    *,
+    temperatures: torch.Tensor,
+    top_ks: torch.Tensor,
+    top_ps: torch.Tensor,
+    bitwise_envelope: bool,
+) -> torch.Tensor:
+    """Return the filtered target probabilities that verification reads.
+
+    Each row is ``softmax(logits / temperature)`` cut to the row's top-k and
+    top-p and renormalized; a greedy row (top-k 1) is one-hot at the lowest
+    index of its largest logit.
+
+    Args:
+        logits: Contiguous ``[rows, vocab]`` verify logits.
+        temperatures: FP32 ``[rows]`` temperature of each row.
+        top_ks: Contiguous int32 ``[rows]`` top-k of each row.
+        top_ps: FP32 ``[rows]`` top-p of each row.
+        bitwise_envelope: Whether a bitwise numerics envelope is served. It
+            keeps the batch-invariant softmax and the out-of-place fused
+            renorm, which also renormalizes rows that cut nothing. Otherwise
+            such rows keep their softmax values: the fused renorm reads and
+            writes only the rows that cut, in place, and greedy rows are
+            written one-hot from their logits.
+
+    Returns:
+        FP32 ``[rows, vocab]`` probabilities.
+    """
+    if not _FUSED_TOPK_TOPP_AVAILABLE:
+        normalize = softmax_batch_invariant if bitwise_envelope else softmax
+        probs = normalize(logits, temperature=temperatures)
+        probs = top_k_renorm_prob(probs, top_ks)
+        return top_p_renorm_prob(probs, top_ps, is_deterministic=True)
+    if bitwise_envelope:
+        probs = softmax_batch_invariant(logits, temperature=temperatures)
+        return fused_topk_topp_renorm(probs, top_ks, top_ps, in_place_skip=False)
+    # Greedy rows skip the softmax and the cut until their one-hot is written;
+    # a row that cuts nothing is neither read nor written by the renorm.
+    probs = softmax(logits, temperature=temperatures, skip_greedy_top_ks=top_ks)
+    probs = fused_topk_topp_renorm(probs, top_ks, top_ps, in_place_skip=True)
+    greedy_one_hot(logits, top_ks, probs)
+    return probs
 
 
 class FlashInferSamplingBackend(SamplingBackend):
@@ -871,14 +916,15 @@ class FlashInferSamplingBackend(SamplingBackend):
                 n=n,
             )
 
-            target_probs = self._verify_softmax(
+            target_probs = verify_target_probabilities(
                 logits,
-                temperature=temperatures,
-            )
-            target_probs = self._filter_target_probs(
-                logits, target_probs, top_ks, top_ps
-            )
-            target_probs = target_probs.reshape(bs, n, -1)
+                temperatures=temperatures,
+                top_ks=top_ks,
+                top_ps=top_ps,
+                bitwise_envelope=(
+                    global_server_args_dict["numerics"] in BITWISE_ENVELOPES
+                ),
+            ).reshape(bs, n, -1)
 
             if self.config.enable_output_logprobs and n > 1:
                 # The verifier writes the prefix and bonus; seed the unscored tail.

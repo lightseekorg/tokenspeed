@@ -414,9 +414,11 @@ The native DeepSeek V4.1 `DSPARK` drafter runs block or synthetic verification
 on the fixed-width FlashInfer verifier (`--sampling-backend flashinfer`), with
 shared or DP-local CUDA graphs (`--enable-dp-local-cuda-graph`). Adaptive
 verification (`--enable-dsv41-adaptive-dspark`) keeps the token-wise rule, and
-this drafter does not record proposals for the Triton backend. Compare throughput at the same
-filter settings. Unfiltered verification on both backends normalizes full
-target rows.
+this drafter does not record proposals for the Triton backend. Compare
+throughput at the same filter settings. Unfiltered verification on both
+backends normalizes full target rows. Outside bitwise numerics envelopes, a
+row whose top-k and top-p cut nothing keeps its softmax values, so the fused
+Top-K/Top-P renorm reads and writes only the rows that cut.
 
 Sampled drafts follow the request temperature. Greedy drafts and fixed-width
 DeepSeek V4.1 DSpark drafts with attention TP greater than one record one-hot
