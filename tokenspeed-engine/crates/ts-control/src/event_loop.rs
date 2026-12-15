@@ -1122,8 +1122,11 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
     fn requests_idle(&self) -> bool {
         // The scheduler's counts are a pass over its requests per state: ask
         // for them only once the loop's own state says nothing runs.
+        // A held pinned Host store is cache work no plan has named yet: the
+        // next plan, having no forward, emits it.
         if !self.in_flight.is_empty()
             || self.cache_ops.open() != 0
+            || self.scheduler.has_unplanned_write_backs()
             || self.replay_retirements_pending()
             || self.outputs.num_running() != 0
             || self
@@ -3634,7 +3637,8 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 && drained
                 && !self.controls.weights_busy()
                 && self.transfers_idle()
-                && self.cache_ops.open() == 0;
+                && self.cache_ops.open() == 0
+                && !self.scheduler.has_unplanned_write_backs();
             if self.config.controls.replica_memory_transitions {
                 self.memory_all(ready)?
             } else {
@@ -3670,9 +3674,12 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             return Ok(());
         }
         if matches!(drain, Drain::Reload)
-            && (!self.transfers_idle() || !self.scheduler.storage_non_storage_clearable())
+            && (!self.transfers_idle()
+                || !self.scheduler.storage_non_storage_clearable()
+                || self.scheduler.has_unplanned_write_backs())
         {
-            // Capture writes KV pages a transfer or a Host write-back could still touch.
+            // Capture writes KV pages a transfer or a Host write-back could
+            // still touch, including a held store no plan has emitted yet.
             return Ok(());
         }
         if let Drain::Release(tags) = drain {
