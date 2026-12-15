@@ -240,7 +240,6 @@ grids and high-split pair grids use static scheduling. Other grids retain
 cluster launch control. Explicit split minima above one use uniform
 partitions, with empty trailing splits removed.
 
-See the [SM107 measurements](benchmarks/results/sm107_k3_fp8_decode/README.md).
 For tile height `M` and `B_split` requests assigned multiple splits, the
 workspace needs `B_split * ceil(H * q_len / M) * M * split_kv * (512 * P + 4)`
 bytes, with `P` equal to 2 for FP16 partial outputs or 4 for FP32. Unsplit
