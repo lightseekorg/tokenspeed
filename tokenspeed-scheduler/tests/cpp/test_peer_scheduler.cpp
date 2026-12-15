@@ -541,6 +541,22 @@ TEST_P(PeerSchedulerTest, LookupBoundCanExcludeAPublishedTailCheckpoint) {
     EXPECT_LT(bounded, wide);
 }
 
+TEST(PeerScheduler, HostPinGaugeReadsTheReferenceCountBeforeTheReleaseCallback) {
+    Scheduler holder{PeerConfigFor("holder")};
+    auto& cache = SchedulerTestAccess::Coordinator(holder);
+    auto* host = cache.Store().HostPool();
+    ASSERT_NE(host, nullptr);
+    std::vector<CacheBlockRef> pins{host->AcquireBlock(0)};
+    const CacheKey key{.group_id = 0, .content_hash = ContentHash{"peer"}};
+    cache.Host().CacheHostBlock(pins.front(), key, std::nullopt);
+    PeerPinRelease ticket(pins);
+    EXPECT_EQ(holder.HostPoolPinnedBlocks(), 1);
+    ASSERT_TRUE(ticket.Release());
+    EXPECT_EQ(holder.HostPoolPinnedBlocks(), 0);
+    ticket.Close();
+    EXPECT_EQ(holder.HostPoolPinnedBlocks(), 0);
+}
+
 TEST(VersionedPeerLanding, MatchingRetirementReturnsFrozenPagesToTheHostPool) {
     for (const bool frozen : {false, true}) {
         auto cfg = PeerConfigFor("reader");

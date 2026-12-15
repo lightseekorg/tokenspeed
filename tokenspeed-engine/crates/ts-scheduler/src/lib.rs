@@ -1656,7 +1656,8 @@ impl Scheduler {
         ffi::sizes(self.get())
     }
 
-    /// Pinned Host entries. Walks the cache index; use only for low-cadence sampling.
+    /// Pinned Host entries. With peer exports, sampling walks the index to
+    /// include reference count changes that precede owner callbacks.
     pub fn host_pinned_entries(&self) -> i32 {
         ffi::host_pinned_entries(self.get())
     }

@@ -398,7 +398,11 @@ public:
     std::int32_t HostPoolFreeBlocks() const { return coordinator_.Host().NumFreeLcmBlocks(); }
     // Host pool parents, empty or not (0 without a Host pool).
     std::int32_t HostPoolTotalBlocks() const { return host_pool_.NumLcmBlocks(); }
-    std::int32_t HostPoolPinnedBlocks() const { return coordinator_.Host().NumPinnedHostCachedBlocks(); }
+    std::int32_t HostPoolPinnedBlocks() const {
+        // PeerPinRelease can drop refs off-thread before the pin observers run.
+        if (peer_exports_) return coordinator_.Host().NumPinnedHostCachedBlocks();
+        return coordinator_.Store().Boundaries().PinnedHostEntries();
+    }
     HostCacheStats GetHostCacheStats() const;
     std::vector<CacheReleaseStats> GetCacheReleaseStats() const { return coordinator_.ReleaseStats(); }
     std::size_t DemoteSession(const std::string& id, bool ended) { return coordinator_.DemoteSession(id, ended); }

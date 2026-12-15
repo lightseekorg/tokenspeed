@@ -465,6 +465,10 @@ public:
         };
     }
 
+    // Counts Host entries, not references. A peer can drop its last pin
+    // before the control thread runs the corresponding observer.
+    std::int32_t PinnedHostEntries() const noexcept { return pinned_host_entries_; }
+
     // Only a complete Device prefix without a pending store at or above it can
     // replace a Host copy. Prune whole blocked subtrees and stop at the first
     // possible duplicate; pins and checkpoint windows are checked by the
@@ -670,7 +674,7 @@ private:
                 node.closed_entries_[hold.tier_] += hold.closed_ ? delta : 0;
                 node.closed_pairs_ += hold.paired_ ? delta : 0;
                 node.disk_host_pairs_ += hold.disk_paired_ ? delta : 0;
-                node.pinned_host_entries_ += hold.host_pinned_ ? delta : 0;
+                if (hold.host_pinned_) changeHostPinned(node, delta);
                 if ((hold.tier_ != kDevice || (hold.state_ && config_.has_disk_tier)) && lower_tier_entries_observer_) {
                     lower_tier_entries_observer_(node.hash);
                 }
@@ -800,6 +804,7 @@ private:
 
     void changeHostPinned(Node& node, std::int32_t delta) noexcept {
         node.pinned_host_entries_ += delta;
+        pinned_host_entries_ += delta;
         FatalCheck(node.pinned_host_entries_ >= 0, "a boundary node lost a pinned Host entry it did not have");
     }
 
@@ -1047,6 +1052,8 @@ private:
     Node* last_root_{nullptr};
     Node* first_host_leaf_{nullptr};
     Node* last_host_leaf_{nullptr};
+    // Sum of the per-node pinned entry counts, including unlinked roots.
+    std::int32_t pinned_host_entries_{0};
     // How many nodes have HasHostKvDuplicate.
     std::int32_t host_kv_duplicates_{0};
     // How many nodes currently satisfy isLocallyDeadOrGap.

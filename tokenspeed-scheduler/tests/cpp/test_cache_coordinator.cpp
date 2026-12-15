@@ -3410,6 +3410,51 @@ TEST(CacheCoordinatorHostReplacement, ReusesOneColdChildBeforeRebindingAParent) 
     EXPECT_TRUE(coordinator.Host().ContainsHostCachedBlock(second));
 }
 
+TEST(CacheCoordinatorHostReplacement, PinCountFollowsOwnersAcrossGroupsRelocationAndInvalidation) {
+    BlockPool device(4, {2, 1});
+    BlockPool host(6, {2, 1});
+    const std::array specs{
+        CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 2, .block_granularity = 2},
+        CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = 2},
+    };
+    auto cache = MakeCoordinator(specs, 2, device, false, &host, nullptr, nullptr, false, true, 0);
+    const auto& tree = cache.Store().Boundaries();
+    auto expect = [&](int count) {
+        EXPECT_EQ(tree.PinnedHostEntries(), count);
+        EXPECT_EQ(tree.PinnedHostEntries(), cache.Host().NumPinnedHostCachedBlocks());
+    };
+    expect(0);
+    auto a = host.AcquireBlock(0);
+    auto b = host.AcquireBlock(1);
+    auto c = host.AcquireBlock(0);
+    cache.Host().CacheHostBlock(a, Key("same", 0), std::nullopt);
+    cache.Host().CacheHostBlock(b, Key("same", 1), std::nullopt);
+    cache.Host().CacheHostBlock(c, Key("other", 0), std::nullopt);
+    expect(3);
+    auto& index = cache.GroupPrefixIndex(0);
+    auto extra = index.Find(host, Key("same", 0));
+    ASSERT_TRUE(extra);
+    a.reset();
+    expect(3);
+    extra.reset();
+    expect(2);
+    extra = index.Find(host, Key("same", 0));
+    expect(3);
+    auto replacement = host.AcquireBlock(0);
+    index.Relocate(host, extra->Location(), replacement);
+    expect(3);
+    replacement.reset();
+    expect(2);
+    extra.reset();
+    expect(2);
+    index.Invalidate(host);
+    expect(1);
+    c.reset();
+    expect(1);
+    b.reset();
+    expect(0);
+}
+
 TEST(CacheCoordinatorHostReplacement, RebindsACompleteEvictableParentAcrossGroups) {
     BlockPool device_pool(2, {2, 1});
     BlockPool host_pool(1, {2, 1});
