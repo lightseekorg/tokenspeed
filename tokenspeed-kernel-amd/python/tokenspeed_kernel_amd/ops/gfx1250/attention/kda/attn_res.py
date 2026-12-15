@@ -2433,9 +2433,7 @@ def _use_staged_tile(tokens: int, num_valid_blocks: int) -> bool:
     From four snapshots the register tile fills a compute unit's registers
     with one token, so past one token per CU the rest wait a whole round. The
     LDS-staged kernel (at most eight snapshots, 128 KB) fits two tokens per
-    CU: 1.1-1.6x from 257 to 3072 tokens at 4-8 snapshots (288 tokens, eight
-    snapshots: 9.0 -> 7.1 us, 10.1 -> 7.6 us with delta), even at four
-    without delta. Through a token per CU the register tile is as fast.
+    CU. Through a token per CU the register tile serves.
     """
     return tokens > _NUM_CUS and 4 <= num_valid_blocks <= 8
 
@@ -2455,12 +2453,9 @@ def _ring_plan(
     per token.
 
     A ring program loads its next token while it mixes the current one, and
-    mixes as the per-token kernel does, bit for bit. On MI455X it is faster
-    from 1024 to 8192 tokens with two snapshots, one or two with delta, and
-    four to eight without delta or four with it, by 4-21% per mix: a K3.1
-    forward's 187 mixes take 2.22/5.65/14.45 ms at 1024/3072/8192 tokens on
-    the per-token kernels and 2.10/5.31/13.55 ms so. The other mixes keep the
-    per-token kernels, which the ring matches or trails.
+    mixes as the per-token kernel does, bit for bit. It serves long prefills
+    with two snapshots, one or two with delta, and four to eight without
+    delta or four with it; the other mixes keep the per-token kernels.
     """
     if tokens < _RING_MIN_TOKENS or hidden != 7168 or block_write_idx >= 0:
         return None
@@ -2503,9 +2498,7 @@ def _num_warps(
     grids leave most WGPs idle and each workgroup is VALU-bound: eight warps
     suit small batches and small tiles, while wider tiles at larger batches
     spread over sixteen warps. Kimi K3's 7168-wide rows with five to eight
-    snapshots run fastest on four warps, or eight with delta (48-96 rows on
-    MI455X, us: eight snapshots 4.37-4.51 -> 3.42-3.60, with delta
-    4.37-4.52 -> 4.26-4.36; five with delta 4.56-4.69 -> 3.61-3.73).
+    snapshots take four warps, or eight with delta.
     """
     if tokens >= 256:
         return 8 if num_valid_blocks >= 10 else 4
@@ -2519,7 +2512,7 @@ def _num_warps(
 def _partial_num_warps(tokens: int, num_blocks: int) -> int:
     """Pick the dual partial's workgroup size; every token runs on one.
 
-    Four warps are fastest through 256 tokens except where their tile spills
+    Four warps serve through 256 tokens except where their tile spills
     registers, at 7, 9 and 11 snapshots, and with at most two snapshots, where
     sixteen warps spread the short reduction. Longer prefills take eight warps,
     or sixteen with at most three snapshots.
@@ -2536,7 +2529,7 @@ def _combine_partial_num_warps(num_blocks: int) -> int:
 
     The combine's registers make four warps spill from five snapshots on, so
     eight warps run three or more; one snapshot takes sixteen and two take
-    four, as measured on MI455X.
+    four.
     """
     if num_blocks == 1:
         return 16

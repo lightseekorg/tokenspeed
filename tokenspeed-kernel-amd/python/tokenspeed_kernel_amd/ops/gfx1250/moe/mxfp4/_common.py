@@ -652,8 +652,8 @@ def create_descriptor(
             other=0,
         )
         if GATHER_SHIFT:
-            # A signed // top_k here made the K3 gate/up GEMM 7% slower: its
-            # sign fix moves the indices to scalar registers.
+            # A shift, not a signed // top_k, whose sign fix moves the
+            # indices to scalar registers.
             gathered_m = gathered_m >> GATHER_SHIFT
         gathered_m = gathered_m.to(cfg.index_type)
 

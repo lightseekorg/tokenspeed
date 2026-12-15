@@ -222,10 +222,7 @@ def select_warp_pipelined_gemms(
 # Gate/up weights, as (experts, K, N), whose persistent decode GEMM gives each
 # XCD a contiguous run of tiles. Dealt round-robin, an M block's N tiles land
 # on different XCDs: each gathers the block's rows through its own L2, and
-# each 128-byte output line is written in halves by two L2s. Kimi K3 TP8 on
-# MI455X, median of three rounds: the gate/up's step in the layer at 128 /
-# 288 tokens 60.6 / 70.9 -> 57.3 / 65.6 us; the whole layer at 17 tokens
-# 39.3 -> 38.6, 128 100.2 -> 96.8, 288 120.1 -> 116.6, 896 189.9 -> 171.6.
+# each 128-byte output line is written in halves by two L2s. Kimi K3 TP8.
 _DECODE_GATE_UP_XCD_SWIZZLE: dict[tuple[int, int, int], int] = {
     (896, 3584, 768): 8,
 }

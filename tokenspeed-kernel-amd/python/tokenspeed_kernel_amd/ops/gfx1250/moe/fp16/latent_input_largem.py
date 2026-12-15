@@ -63,22 +63,15 @@ _SMALL_GROUP_M = 8
 _N_SLICES = 24
 _NUM_CUS = 256
 # Rows past the last whole round of cluster tiles would start a nearly empty
-# round that costs 57-84 us. Up to this many of them go to the decode kernels
-# instead (17-34 us; 3072 tokens: 144.1 -> 116.3 us, 8480: 348.9 -> 302.2),
-# and more, while one wave holds them, to 128-row tiles (3360: 154.9 ->
-# 140.8, 3840: 163.5 -> 158.4, on two-slot rings).
+# round. Up to this many of them go to the decode kernels instead, and more,
+# while one wave holds them, to 128-row tiles.
 _DECODE_TAIL_MAX = 640
 # K tiles a 128-row tile keeps in LDS. Its step is short next to a copy, so
-# with two slots (one tile in flight) every step waited out a copy's latency:
-# three slots take cold weights at 1024 rows from 62.1 to 46.3 us and 1280
-# rows from 65.4 to 49.1 us, the time two slots reach on cached weights. That
-# also beats two decode launches from 641 rows (641: 50.1 -> 44.5 us, 768:
-# 50.9 -> 44.4, 896: 58.9 -> 45.5). Four slots, and three of 256-row tiles,
-# do not fit LDS.
+# with two slots (one tile in flight) every step would wait out a copy's
+# latency. Four slots, and three of 256-row tiles, do not fit LDS.
 _SMALL_RING = 3
 # Just past one wave of 128-row tiles, a wave of them plus a decode launch
-# for the rest beats the 256-row cluster tiles (1281 rows 74.2 -> 57.2 us,
-# 1408: 74.4 -> 62.7, 1536: 73.9 -> 67.9); from about 1600 rows they tie.
+# for the rest replaces the 256-row cluster tiles.
 _SMALL_WAVE_ROWS = _NUM_CUS // _N_SLICES * _SMALL_TILE_M
 _SMALL_WAVE_TAIL_MAX = 256
 # MI450 places consecutive workgroups on its eight XCDs in turn.

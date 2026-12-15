@@ -38,7 +38,7 @@ _NUM_WARPS = 4
 _GROUPED_VALUE = 128
 _GROUPED_BLOCK_K = 128
 _GROUPED_NUM_BUFFERS = 4
-# MI455X: the smallest row tile wins until its grid passes ~192 programs, and
+# The smallest row tile serves until its grid passes ~192 programs, and
 # 64-row tiles take 8 warps once theirs passes ~1024.
 _GROUPED_MAX_PROGRAMS = 192
 _GROUPED_WIDE_PROGRAMS = 1024

@@ -297,10 +297,8 @@ def kimi3_sigmoid_bias_topk_gfx1250(
 
 
 #: Rows of the fused launch: from two, where the decode router is the regular
-#: path's kernel, through the rows measured faster in one launch (MI455X, cold
-#: weights, router then K3's 7168 x 768 shared down -> one launch: 8 rows
-#: 4.5 -> 2.5 us, 32 rows 5.2 -> 3.1, 64 rows 5.6 -> 4.8, 128 rows 5.5 -> 4.6,
-#: 288 rows 7.4 -> 6.8; routing programs ahead of the tiles measured the same).
+#: path's kernel, through the largest batch that routes and projects in one
+#: launch.
 _SHARED_DOWN_ROWS = (2, 288)
 
 
