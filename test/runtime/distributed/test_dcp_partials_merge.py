@@ -237,6 +237,7 @@ def _memory_worker(rank: int, rendezvous: str) -> None:
             decode_rows=_ROWS,
             float_words=False,
             pull_bytes=0,
+            score_pull_bytes=0,
         )
 
         def ordinary_bytes() -> int:
