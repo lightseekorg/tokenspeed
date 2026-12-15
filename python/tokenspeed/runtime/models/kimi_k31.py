@@ -1216,7 +1216,7 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
             q_latent, projected_q, index_query, written_index_query = (
                 self._decode_front(q_latent, latent_cache, index_key_weights, ctx)
             )
-        with self.decode_topk_fork.scope(enable=ctx.num_extends == 0, hip_graph=False):
+        with self.decode_topk_fork.scope(enable=ctx.num_extends == 0):
             return self.forward_dsa_core(
                 positions,
                 hidden_states,

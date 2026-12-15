@@ -61,7 +61,7 @@ from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfi
 from tokenspeed.runtime.moe.expert_load_rows import ExpertLoadRowMask
 from tokenspeed.runtime.moe.expert_location import get_global_expert_location_metadata
 from tokenspeed.runtime.utils import add_prefix
-from tokenspeed.runtime.utils.cuda_stream import StreamFork, graph_branches_overlap
+from tokenspeed.runtime.utils.cuda_stream import StreamFork
 from tokenspeed.runtime.utils.env import global_server_args_dict
 from tokenspeed.runtime.utils.nvtx import nvtx_range
 
@@ -746,9 +746,7 @@ class DeepseekV4MoE(nn.Module):
                     routing_staged=routing_staged,
                 )
         shared = None
-        with self.stream_fork.scope(
-            enable=get_is_capture_mode(), hip_graph=False
-        ) as fork:
+        with self.stream_fork.scope(enable=get_is_capture_mode()) as fork:
             with nvtx_range("moe_mega_experts"):
                 routed = self._forward_routed_experts(
                     hidden_states,
@@ -830,6 +828,8 @@ class DeepseekV4MoE(nn.Module):
         """Return (routed, shared) with ``split_shared``, else (sum, None)."""
         if hidden_states.shape[0] == 0 and not self.use_gluon_petit:
             return (hidden_states if out is None else out.copy_(hidden_states)), None
+        with nvtx_range("moe_select_experts"):
+            topk_output = self._compute_topk_output(hidden_states, input_ids)
         # The deferred finalize adds the shared expert, which split_shared keeps apart.
         deferred_finalize = (
             not split_shared
@@ -837,20 +837,7 @@ class DeepseekV4MoE(nn.Module):
             and self.experts.supports_deferred_cuda_finalize
         )
         shared = None
-        # Under a HIP graph the shared expert forks before the router, so it runs
-        # beside the router, top-k and sorting, whose small grids leave CUs idle.
-        # Captured after the routed experts, it takes the graph's side queue and
-        # the routed chain and the join keep the capturing queue.
-        hip_fork = not graph_branches_overlap()
-        if not hip_fork:
-            with nvtx_range("moe_select_experts"):
-                topk_output = self._compute_topk_output(hidden_states, input_ids)
-        with self.stream_fork.scope(
-            enable=get_is_capture_mode(), hip_graph=hip_fork
-        ) as fork:
-            if hip_fork:
-                with nvtx_range("moe_select_experts"):
-                    topk_output = self._compute_topk_output(hidden_states, input_ids)
+        with self.stream_fork.scope(enable=get_is_capture_mode()) as fork:
             with nvtx_range("moe_experts"):
                 routed = self._forward_routed_experts(
                     hidden_states,

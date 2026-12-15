@@ -1030,7 +1030,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
                 live_rows = live_indices[:batch_size]
                 slot_rows = self._decode_execution_slots[:batch_size]
             fork = self._verify_producer_forks[layer_id]
-            with fork.scope(enable=True, hip_graph=False) as producer_fork:
+            with fork.scope(enable=True) as producer_fork:
                 with producer_fork.branch():
                     g_raw = self._kda_gate(g_raw, f_a_out, f_b_weight)[:rows]
                 conv_qkv = kda_verify_conv_update(
