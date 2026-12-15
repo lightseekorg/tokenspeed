@@ -563,9 +563,23 @@ class VocabParallelEmbedding(torch.nn.Module):
             return logits[:, : self.org_vocab_size]
         shards = logits.unflatten(1, (self.tp_size, self.num_embeddings_per_partition))
         base_width = self.shard_indices.num_org_elements_padded
-        base = shards[:, :, :base_width].flatten(1)[:, : self.org_vocab_size]
-        added = shards[:, :, base_width:].flatten(1)[:, : self.num_added_embeddings]
-        return torch.cat((base, added), dim=1)
+        added_width = self.num_embeddings_per_partition - base_width
+        parts: list[torch.Tensor] = []
+        remaining = self.org_vocab_size
+        for rank in range(self.tp_size):
+            take = min(base_width, remaining)
+            if take <= 0:
+                break
+            parts.append(shards[:, rank, :take])
+            remaining -= take
+        remaining = self.num_added_embeddings
+        for rank in range(self.tp_size):
+            take = min(added_width, remaining)
+            if take <= 0:
+                break
+            parts.append(shards[:, rank, base_width : base_width + take])
+            remaining -= take
+        return torch.cat(parts, dim=1)
 
     def _partial_lookup(self, input_: torch.Tensor) -> torch.Tensor:
         """This rank's vocab shard's contribution to every row of ``input_``:

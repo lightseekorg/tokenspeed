@@ -2472,3 +2472,56 @@ def test_unpad_gathered_logits_matches_dense_reference(rows, base, added, tp):
     expected = hidden @ weights.T
     for head in heads:
         torch.testing.assert_close(head.unpad_gathered_logits(gathered), expected)
+
+
+def test_sampled_vocab_shard_gate_checks_both_full_and_last_shard_widths():
+    """Both full partition width and last-rank width must pass supports() on every rank."""
+    vocab = 1023
+    group = (0, 1)
+    # Full partition is 512 columns, last rank is 511 columns.
+    for rank in range(2):
+        proc = LogitsProcessor(
+            SimpleNamespace(vocab_size=vocab),
+            tp_rank=rank,
+            tp_size=2,
+            tp_group=group,
+            attn_tp_size=2,
+            dp_lm_head_tp=False,
+        )
+        head = ParallelLMHead(
+            vocab,
+            2,
+            org_num_embeddings=vocab,
+            params_dtype=torch.bfloat16,
+            tp_rank=rank,
+            tp_size=2,
+            tp_group=group,
+        )
+        # Rejecting the full partition width (512) must disable sharded sampling on both ranks.
+        assert not proc.keep_sampled_logits_vocab_sharded(
+            head, lambda dtype, columns, size: columns <= 511
+        )
+
+
+@torch.no_grad()
+def test_skip_all_gather_with_added_tokens_preserves_local_shard():
+    """Explicitly rank-local skip_all_gather must not unflatten a single rank's shard."""
+    base, added = 63, 2
+    vocab = base + added
+    weights = torch.randn(vocab, 8, dtype=torch.bfloat16)
+    hidden = torch.randn(2, 8, dtype=torch.bfloat16)
+    heads = _make_sharded_vocab_heads(weights, base, ParallelLMHead, tp_size=2)
+    for rank, head in enumerate(heads):
+        proc = LogitsProcessor(
+            SimpleNamespace(vocab_size=vocab),
+            tp_rank=rank,
+            tp_size=2,
+            tp_group=(0, 1),
+            attn_tp_size=2,
+            skip_all_gather=True,
+            dp_lm_head_tp=False,
+        )
+        metadata = LogitsMetadata(forward_mode=ForwardMode.DECODE, query_shard=None)
+        result = proc(None, hidden, head, metadata)
+        expected_local = (hidden @ head.weight.T).float()
+        torch.testing.assert_close(result.next_token_logits, expected_local)
