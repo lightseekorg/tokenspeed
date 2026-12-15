@@ -313,9 +313,7 @@ class MoEBlock(nn.Module):
         # Warm the shared-expert branch serially on its capture stream, then
         # overlap it with routed experts during capture.
         with self.stream_fork.scope(
-            enable=get_is_cuda_graph_phase(),
-            overlap=get_is_capture_mode(),
-            hip_graph=False,
+            enable=get_is_cuda_graph_phase(), overlap=get_is_capture_mode()
         ) as fork:
             topk_output, routing_prepared = self.route(hidden_states)
 

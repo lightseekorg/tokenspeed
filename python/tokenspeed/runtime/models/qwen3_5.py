@@ -582,9 +582,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             main_stream = torch.cuda.current_stream(hidden_states.device)
             # Events fork after input production and join before either output
             # is consumed. PDL remains local to each stream, including in graphs.
-            with self._ba_fork.scope(
-                enable=True, overlap=True, hip_graph=False
-            ) as fork:
+            with self._ba_fork.scope(enable=True, overlap=True) as fork:
                 with fork.branch():
                     hidden_states.record_stream(
                         torch.cuda.current_stream(hidden_states.device)

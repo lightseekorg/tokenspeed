@@ -64,7 +64,7 @@ def test_staged_branch_event_generations(monkeypatch, enable, overlap):
     monkeypatch.setattr(cuda_stream.torch.cuda, "stream", stream_context)
     fork = cuda_stream.StreamFork("aux")
     for _ in range(2):
-        with fork.scope(enable=enable, overlap=overlap, hip_graph=False):
+        with fork.scope(enable=enable, overlap=overlap):
             with fork.branch():
                 fork.record_checkpoint()
             fork.join_checkpoint()
@@ -119,7 +119,7 @@ def test_captured_join_leaves_main_one_dependency(explicit_join):
     fork = cuda_stream.StreamFork(aux)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph, stream=main):
-        with fork.scope(enable=True, hip_graph=False):
+        with fork.scope(enable=True):
             fork.join()  # nothing to join yet
             with fork.branch():
                 x.add_(1)
@@ -138,12 +138,11 @@ def test_captured_join_leaves_main_one_dependency(explicit_join):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
-@pytest.mark.parametrize("hip_graph", [False, True])
-def test_captured_branch_stream_follows_platform(hip_graph):
+def test_captured_branch_stream_follows_platform():
     """A captured branch runs on the auxiliary stream, except on HIP, whose
     graphs with concurrent branches pay cross-queue synchronization on every
-    launch; there it stays on the capturing stream unless the scope sets
-    hip_graph. Either way the captured work replays in order."""
+    launch; there it stays on the capturing stream. Either way the captured
+    work replays in order."""
     main, aux = torch.cuda.Stream(), torch.cuda.Stream()
     x = torch.zeros(16, device="cuda")
     y = torch.zeros(16, device="cuda")
@@ -151,20 +150,20 @@ def test_captured_branch_stream_follows_platform(hip_graph):
     branch_streams = []
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph, stream=main):
-        with fork.scope(enable=True, hip_graph=hip_graph):
+        with fork.scope(enable=True):
             with fork.branch():
                 branch_streams.append(torch.cuda.current_stream())
                 x.add_(1)
             y.add_(2)
         y.add_(x)
-    expected = main if torch.version.hip is not None and not hip_graph else aux
+    expected = main if torch.version.hip is not None else aux
     assert branch_streams == [expected]
     graph.replay()
     torch.cuda.synchronize()
     assert torch.equal(x, torch.ones_like(x))
     assert torch.equal(y, torch.full_like(y, 3))
     # Outside a capture the branch keeps the auxiliary stream on every platform.
-    with fork.scope(enable=True, hip_graph=False):
+    with fork.scope(enable=True):
         with fork.branch():
             assert torch.cuda.current_stream() == aux
             x.add_(1)

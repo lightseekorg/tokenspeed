@@ -2531,9 +2531,7 @@ class MuseSparkMoE(nn.Module):
             # Without an auxiliary stream (gfx950) the branch runs inline. Otherwise
             # the graph phase warms the fork serially, so capture never first-touches it.
             with self.stream_fork.scope(
-                enable=get_is_cuda_graph_phase(),
-                overlap=get_is_capture_mode(),
-                hip_graph=False,
+                enable=get_is_cuda_graph_phase(), overlap=get_is_capture_mode()
             ) as fork:
                 norm_weight = self.pre_expert_norm.weight
                 if owned_global_rows is not None:
@@ -2769,9 +2767,7 @@ class MuseSparkMoE(nn.Module):
             return hidden_states.new_empty((0, output_size))
         if rows:
             with self.stream_fork.scope(
-                enable=get_is_cuda_graph_phase(),
-                overlap=get_is_capture_mode(),
-                hip_graph=False,
+                enable=get_is_cuda_graph_phase(), overlap=get_is_capture_mode()
             ) as fork:
                 compressed = self.pre_expert_norm(
                     self.pre_expert_proj(hidden_states), hidden_states.dtype

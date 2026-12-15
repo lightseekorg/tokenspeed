@@ -3781,7 +3781,6 @@ class KimiLinearMoE(nn.Module):
         with self.stream_fork.scope(
             enable=get_is_cuda_graph_phase() and MOE_ROUTING_STREAM_FORK,
             overlap=get_is_capture_mode(),
-            hip_graph=False,
         ) as fork:
             with fork.branch():
                 if fused_routing:
@@ -3932,7 +3931,6 @@ class KimiLinearMoE(nn.Module):
         with self.stream_fork.scope(
             enable=graph_phase,
             overlap=get_is_capture_mode(),
-            hip_graph=False,
         ) as fork:
             shared_output = None
             if shared_communication is not None:
@@ -4258,7 +4256,7 @@ class KimiLinearMoE(nn.Module):
             routed_in = shared_partial = None
 
         # Eager, prefill-graph and decode-graph forwards overlap the shared branch alike.
-        with self.stream_fork.scope(enable=True, hip_graph=False) as fork:
+        with self.stream_fork.scope(enable=True) as fork:
             # Queued ahead of the branch, so the branch cannot delay the latent gather.
             if routed_in is None:
                 routed_in, _ = self.routed_expert_down_proj(hidden_states)
@@ -5324,7 +5322,7 @@ class KimiLinearDecoderLayer(nn.Module):
             else None
         )
         attn_kwargs = {} if output_reduce is None else {"output_reduce": output_reduce}
-        with self.attn_fork.scope(enable=fork_enabled, hip_graph=False) as fork:
+        with self.attn_fork.scope(enable=fork_enabled) as fork:
             with fork.branch():
                 if next_mix is not None:
                     next_layer, _ = next_mix
