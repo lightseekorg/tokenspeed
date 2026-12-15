@@ -63,11 +63,11 @@ def _warmup_group_sizes(
 ) -> tuple[int, ...]:
     """Cache native-legal groups for one head geometry and startup row budget."""
     # Keep the private policy dependency inside startup group enumeration.
-    from flashinfer.attention.prims_ts._q_token_kv_block_sparse_policy import (
-        SUPPORTED_GROUP_SIZES,
-    )
     from flashinfer.attention.prims_ts.decode import (
         validate_q_token_kv_block_sparse_group_size,
+    )
+    from flashinfer.attention.prims_ts.variants.q_token_kv_block_sparse_metadata.selection import (
+        SUPPORTED_GROUP_SIZES,
     )
 
     offsets = torch.tensor([0, max_rows], dtype=torch.int32, device="cpu")
@@ -173,7 +173,7 @@ class _PrimTSQSARunner:
             for routes in route_counts
         }
         if fp4_kv and decode_warmup_shape is not None:
-            from flashinfer.attention.prims_ts.kernels.fmha_decode.fmha_decode_config import (
+            from flashinfer.attention.prims_ts.variants.decode.kernel.config import (
                 get_max_active_clusters_for_cluster_size,
             )
 
@@ -333,6 +333,7 @@ class _PrimTSQSARunner:
         split_kv: bool,
     ) -> torch.Tensor:
         q = q.contiguous()
+        out_dtype = torch.bfloat16 if q.dtype == torch.float8_e4m3fn else q.dtype
         page_size = metadata.page_size
 
         # HND is the logical ABI; PrimTS accepts the underlying NHD strides.
@@ -390,7 +391,7 @@ class _PrimTSQSARunner:
                 metadata.block_table,
                 block_topk=topk,
                 max_seq_len_kv=max_kv,
-                out_dtype=q.dtype,
+                out_dtype=out_dtype,
                 qo_indptr=qo_indptr,
                 group_size=group_size,
                 kv_block_size=metadata.block_size,
@@ -433,7 +434,7 @@ class _PrimTSQSARunner:
                 mask_type="causal",
                 q_dtype=q.dtype,
                 kv_dtype=k.dtype,
-                out_dtype=q.dtype,
+                out_dtype=out_dtype,
             )
             plan = _PrimTSQSAPlan(wrapper, qo_indptr)
         elif key in plans:
@@ -454,18 +455,18 @@ class _PrimTSQSARunner:
             qo_indptr=plan.qo_indptr,
             sm_scale=scale,
             v_scale=v_scale,
-            out=torch.empty_like(q),
+            out=torch.empty_like(q, dtype=out_dtype),
             kv_scale_factors=kv_scale_factors,
         )
         if new_plan:
             if group_size == 1:
                 # Clear the frozen plan's tensor defaults in place. The outer
                 # plan checks the tuple to route the live single-query inputs.
-                attention = plan.wrapper._prepared_plan._attention_plan
+                attention = plan.wrapper.prepared_plan.attention_plan
                 object.__setattr__(
                     attention,
-                    "_direct_q1_inputs",
-                    (None,) * len(attention._direct_q1_inputs),
+                    "direct_q1_inputs",
+                    (None,) * len(attention.direct_q1_inputs),
                 )
             # Bound eager geometries per layer. Captures own their plans
             # outside this LRU.
@@ -499,11 +500,11 @@ def qsa_attention(
     """Run grouped causal QSA attention with paged K/V and logical IDs.
 
     Args:
-        q: Packed BF16 query tensor [tokens, heads, head_dim].
-        k_cache: Flattened BF16 or packed FP4 keys [slots, kv_heads, width].
+        q: Packed BF16 or E4M3 FP8 queries [tokens, heads, head_dim].
+        k_cache: Flattened BF16, E4M3 FP8, or packed FP4 keys [slots, kv_heads, width].
         v_cache: Flattened values matching the keys.
         metadata: Logical block selection and request geometry.
-        scale: Softmax scale, including any key descale.
+        scale: Softmax scale, including any query and key descales.
         v_scale: Scalar value descale applied to the output.
         kv_scale_factors: FP4 scale planes, with token-major K and interleaved V.
             Pass ``None`` for BF16 or inline FP4 scales.

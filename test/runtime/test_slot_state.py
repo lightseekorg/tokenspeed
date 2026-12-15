@@ -751,7 +751,11 @@ def test_kda_backend_slot_state_is_complete():
     config, spec = _backend_config("cpu")
     config = replace(config, max_bs=MAX_BS, max_resident_requests=MAX_RESIDENT_REQUESTS)
     backend = KdaAttnBackend(
-        config, spec, enable_prefill_graph=False, kda_backend="auto"
+        config,
+        spec,
+        enable_prefill_graph=False,
+        kda_backend="auto",
+        writes_state_checkpoints_in_forward=False,
     )
     backend.set_kv_pool(make_kimi_pool("cpu", usable_pages=24))
     backend.preallocate_verify_workspace(MAX_BS, config.speculative_num_draft_tokens)
@@ -760,7 +764,12 @@ def test_kda_backend_slot_state_is_complete():
     # The retained records and their accepted counts are execution-slot
     # workspace, folded before a retraction releases the slot: declared as
     # such, never imaged, and one row per execution slot, not per request row.
-    retained = ("_retained_records", "_replay_length")
+    retained = (
+        "_retained_records",
+        "_retained_slot_state",
+        "_replay_length",
+        "_qkv_ring",
+    )
     assert set(retained) <= set(backend.workspace_slot_state)
     execution_rows = RequestSlotLayout(MAX_BS).capacity
     assert execution_rows != POOL_ROWS
@@ -792,14 +801,20 @@ def test_kda_recycled_and_restored_slots_start_without_accepted_records():
     config, spec = _backend_config("cpu")
     config = replace(config, max_bs=MAX_BS, max_resident_requests=MAX_RESIDENT_REQUESTS)
     backend = KdaAttnBackend(
-        config, spec, enable_prefill_graph=False, kda_backend="auto"
+        config,
+        spec,
+        enable_prefill_graph=False,
+        kda_backend="auto",
+        writes_state_checkpoints_in_forward=False,
     )
     backend.set_kv_pool(make_kimi_pool("cpu", usable_pages=24))
     backend.preallocate_verify_workspace(MAX_BS, config.speculative_num_draft_tokens)
-    # One accepted count per execution slot, which every KDA layer shares.
+    # One accepted count and ring state per execution slot, shared by every KDA layer.
+    retained_slot_state = backend._retained_slot_state
     counts = backend._replay_length
+    assert retained_slot_state.shape == (RequestSlotLayout(MAX_BS).capacity, 2)
     assert counts.shape == (RequestSlotLayout(MAX_BS).capacity, 1)
-    counts.fill_(5)
+    retained_slot_state.fill_(5)
     # Request rows 2 and 4 start serving new admissions
     # (RuntimeStates.bind_stop_criteria), and a restore imports no KDA rows.
     backend.reset_request_workspace(torch.tensor([2, 4]), stream=None)
@@ -811,7 +826,7 @@ def test_kda_recycled_and_restored_slots_start_without_accepted_records():
     backend.reset_execution_workspace(torch.tensor([1, 3]), stream=None)
     for slot in range(counts.shape[0]):
         expected = 0 if slot in (1, 3) else 5
-        assert counts[slot].item() == expected, slot
+        assert retained_slot_state[slot].tolist() == [expected, expected], slot
 
 
 @pytest.mark.parametrize("cls", SAMPLING_BACKENDS, ids=lambda cls: cls.__name__)
@@ -1030,8 +1045,10 @@ def _gdn_pending():
     return GdnPendingState(
         torch.empty(2, MAX_BS * 4, 128 + 2 * 128 + 4, dtype=torch.bfloat16),
         torch.zeros(2, 2, 2),
-        slot_count=POOL_ROWS,
+        request_slot_count=POOL_ROWS,
+        verify_width=4,
         geometry=(1, 2, 128, 128),
+        state_dtype=torch.bfloat16,
         state_addresses=torch.zeros(2, dtype=torch.uint64),
         state_row_strides=torch.full((2,), 2 * 128 * 128, dtype=torch.int64),
         rows_aligned=True,
@@ -1041,7 +1058,9 @@ def _gdn_pending():
 
 def test_gdn_pending_metadata_is_complete_and_snapshots_require_materialization():
     owner = _gdn_pending()
-    _assert_slot_state_complete(owner, exporter=owner, slot_domains={POOL_ROWS})
+    _assert_slot_state_complete(
+        owner, exporter=owner, slot_domains={POOL_ROWS, MAX_BS + 2}
+    )
     owner.records[3] = torch.tensor([7, -1, 100, -1])
     layout = SlotStateLayout([owner])
     image = torch.empty(layout.nbytes, dtype=torch.uint8)

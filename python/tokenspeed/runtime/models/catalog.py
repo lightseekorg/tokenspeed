@@ -66,6 +66,7 @@ BUILTIN_MODELS = {
     "DSparkDraftModel": ImportRef(
         "tokenspeed.runtime.models.dspark", "DSparkDraftModel"
     ),
+    "ErgoForCausalLM": ImportRef("tokenspeed.runtime.models.ergo", "ErgoForCausalLM"),
     "GlmMoeDsaForCausalLM": ImportRef(
         "tokenspeed.runtime.models.glm5", "GlmMoeDsaForCausalLM"
     ),

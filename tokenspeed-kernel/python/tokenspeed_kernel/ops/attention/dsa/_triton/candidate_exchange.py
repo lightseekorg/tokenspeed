@@ -22,6 +22,7 @@
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel.platform import pdl_enabled
 
 # Number of candidate scores processed by one Triton program.
 _SCORE_BLOCK_SIZE = 256
@@ -29,17 +30,70 @@ _SCORE_BLOCK_SIZE = 256
 _MAX_GATHER_BLOCK_SIZE = 2048
 
 
-def pack_index_candidates(offsets: torch.Tensor, scores: torch.Tensor) -> torch.Tensor:
-    """Return contiguous int32 [rows, candidates, 2], preserving score bits.
+def candidate_record_width(records: torch.Tensor) -> int:
+    """Candidates per row of packed BF16 bytes or interleaved FP32 records."""
+    return records.shape[-1] // 6 if records.dtype == torch.uint8 else records.shape[-2]
 
-    Inputs are int32 positions and FP32 scores of the same shape. Reuse their
-    storage when the producer already emitted interleaved candidate views.
+
+def _bf16_row_bytes(width: int) -> int:
+    # One int32 position and one BF16 score per candidate, aligned for the next row.
+    return (6 * width + 3) // 4 * 4
+
+
+def candidate_record_views(records: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """View position and score matrices in a local or rank-major exchange.
+
+    FP32 records interleave two int32 words. BF16 rows keep all int32 positions
+    first so every position stays aligned, then two scores per word.
     """
+    if records.dtype == torch.uint8:
+        width = candidate_record_width(records)
+        offsets = records[..., : 4 * width].view(torch.int32)
+        scores = records[..., 4 * width : 6 * width].view(torch.bfloat16)
+        return offsets, scores
+    return records[..., 0], records[..., 1].view(torch.float32)
+
+
+def new_candidate_records(
+    rows: int, width: int, score_dtype: torch.dtype, device: torch.device
+) -> torch.Tensor:
+    """Allocate packed rows for ``width`` int32 positions and their scores."""
+    if score_dtype == torch.bfloat16:
+        records = torch.empty(
+            (rows, _bf16_row_bytes(width)), device=device, dtype=torch.uint8
+        )
+        if width % 2:
+            records[:, -2:].zero_()
+        return records
+    return torch.empty((rows, width, 2), device=device, dtype=torch.int32)
+
+
+def pack_index_candidates(offsets: torch.Tensor, scores: torch.Tensor) -> torch.Tensor:
+    """Pack positions and scores, reusing the candidate kernel's storage."""
     rows, width = offsets.shape
+    same_storage = (
+        scores.untyped_storage().data_ptr() == offsets.untyped_storage().data_ptr()
+    )
+    if scores.dtype == torch.bfloat16:
+        row_bytes = _bf16_row_bytes(width)
+        if (
+            same_storage
+            and offsets.stride() == (row_bytes // 4, 1)
+            and scores.stride() == (row_bytes // 2, 1)
+            and scores.storage_offset() == 2 * (offsets.storage_offset() + width)
+        ):
+            return offsets.view(torch.uint8).as_strided(
+                (rows, row_bytes), (row_bytes, 1)
+            )
+        packed = new_candidate_records(rows, width, scores.dtype, offsets.device)
+        ids, values = candidate_record_views(packed)
+        ids.copy_(offsets)
+        values.copy_(scores)
+        return packed
     if (
-        offsets.stride() == (width * 2, 2)
+        same_storage
+        and offsets.stride() == (width * 2, 2)
         and scores.stride() == offsets.stride()
-        and scores.untyped_storage().data_ptr() == offsets.untyped_storage().data_ptr()
         and scores.storage_offset() == offsets.storage_offset() + 1
     ):
         return offsets.as_strided((rows, width, 2), (width * 2, 2, 1))
@@ -48,20 +102,30 @@ def pack_index_candidates(offsets: torch.Tensor, scores: torch.Tensor) -> torch.
 
 @triton.jit(do_not_specialize=["rows"])
 def _extract_rank_major_scores(
-    records,
+    offsets,
+    values,
     scores,
     rows,
+    ID_STRIDE: tl.constexpr,
+    SCORE_STRIDE: tl.constexpr,
+    STEP: tl.constexpr,
     WIDTH: tl.constexpr,
     DEGREE: tl.constexpr,
     BLOCK: tl.constexpr,
+    ENABLE_PDL: tl.constexpr,
 ):
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
     row = tl.program_id(0).to(tl.int64)
     col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     source, local = col // WIDTH, col % WIDTH
-    address = ((source * rows + row) * WIDTH + local) * 2
-    position = tl.load(records + address, col < DEGREE * WIDTH, other=-1)
-    bits = tl.load(records + address + 1, col < DEGREE * WIDTH, other=0)
-    score = bits.to(tl.float32, bitcast=True)
+    base = source.to(tl.int64) * rows + row
+    position = tl.load(
+        offsets + base * ID_STRIDE + local * STEP, col < DEGREE * WIDTH, other=-1
+    )
+    score = tl.load(
+        values + base * SCORE_STRIDE + local * STEP, col < DEGREE * WIDTH, other=0
+    ).to(tl.float32)
     valid = (position >= 0) & (score == score) & (score > -float("inf"))
     tl.store(
         scores + row * DEGREE * WIDTH + col,
@@ -72,18 +136,23 @@ def _extract_rank_major_scores(
 
 @triton.jit(do_not_specialize=["rows"])
 def _select_through_threshold(
-    records,
+    offsets,
     scores,
     order,
     positions,
     counts,
     rows,
+    ID_STRIDE: tl.constexpr,
+    STEP: tl.constexpr,
     COLUMNS: tl.constexpr,
     WIDTH: tl.constexpr,
     TOPK: tl.constexpr,
     TOPK_BLOCK: tl.constexpr,
     BLOCK: tl.constexpr,
+    ENABLE_PDL: tl.constexpr,
 ):
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
     # Any exact top-k has the k-th largest score as minimum and keeps all above it.
     row = tl.program_id(0).to(tl.int64)
     threshold = tl.full((), float("inf"), tl.float32)
@@ -120,9 +189,8 @@ def _select_through_threshold(
             score > -float("inf")
         )
         source, local = col // WIDTH, col % WIDTH
-        position = tl.load(
-            records + ((source * rows + row) * WIDTH + local) * 2, keep, other=-1
-        )
+        base = source.to(tl.int64) * rows + row
+        position = tl.load(offsets + base * ID_STRIDE + local * STEP, keep, other=-1)
         slot = count + tl.cumsum(keep.to(tl.int32), axis=0) - 1
         tl.store(positions + row * TOPK + slot, position, keep)
         count += tl.sum(keep.to(tl.int32))
@@ -134,22 +202,29 @@ def _select_through_threshold(
 
 
 def rank_major_scores(records: torch.Tensor) -> torch.Tensor:
-    """FP32 [rows, shards * candidates] scores of int32 [shards, rows,
-    candidates, 2] records, rank-major; invalid candidates score ``-inf``."""
-    degree, rows, width, _ = records.shape
+    """Unpack FP32 or BF16 records to FP32 merge scores, invalid ones set to -inf."""
+    offsets, values = candidate_record_views(records)
+    degree, rows, width = offsets.shape
     scores = torch.empty(
         (rows, degree * width), device=records.device, dtype=torch.float32
     )
     if rows:
+        enable_pdl = pdl_enabled()
         _extract_rank_major_scores[
             (rows, triton.cdiv(degree * width, _SCORE_BLOCK_SIZE))
         ](
-            records,
+            offsets,
+            values,
             scores,
             rows,
+            ID_STRIDE=offsets.stride(1),
+            SCORE_STRIDE=values.stride(1),
+            STEP=offsets.stride(2),
             WIDTH=width,
             DEGREE=degree,
             BLOCK=_SCORE_BLOCK_SIZE,
+            ENABLE_PDL=enable_pdl,
+            **({"launch_pdl": True} if enable_pdl else {}),
         )
     return scores
 
@@ -165,22 +240,28 @@ def select_through_threshold(
     [rows, topk] positions in candidate order with -1 after the valid ones,
     and int32 [rows] counts of valid positions.
     """
-    _, rows, width, _ = records.shape
+    offsets, _ = candidate_record_views(records)
+    _, rows, width = offsets.shape
     positions = torch.empty((rows, topk), device=records.device, dtype=torch.int32)
     counts = torch.empty((rows,), device=records.device, dtype=torch.int32)
     if rows:
+        enable_pdl = pdl_enabled()
         _select_through_threshold[(rows,)](
-            records,
+            offsets,
             scores,
             order,
             positions,
             counts,
             rows,
+            ID_STRIDE=offsets.stride(1),
+            STEP=offsets.stride(2),
             COLUMNS=scores.shape[1],
             WIDTH=width,
             TOPK=topk,
             TOPK_BLOCK=triton.next_power_of_2(min(topk, _MAX_GATHER_BLOCK_SIZE)),
             BLOCK=_MAX_GATHER_BLOCK_SIZE,
+            ENABLE_PDL=enable_pdl,
+            **({"launch_pdl": True} if enable_pdl else {}),
         )
     return positions, counts
 
@@ -188,7 +269,7 @@ def select_through_threshold(
 def merge_packed_index_candidates(
     records: torch.Tensor, *, topk: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Select global logical positions from int32 [shards, rows, candidates, 2].
+    """Select global logical positions from rank-major candidate records.
 
     The contiguous records keep the collective's source-rank layout. Filtering
     and selection use the same rank/candidate order as a row-major exchange.

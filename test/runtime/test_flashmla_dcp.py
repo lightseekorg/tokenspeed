@@ -881,6 +881,7 @@ def test_dsa_decode_partitions_candidates_and_merges_gathered_heads(
     backend.spec_num_tokens = query_width
     # configure_runtime's probe verdicts: both need an FP8 cache.
     backend._dcp_decode_records_core = False
+    backend._dcp_padded_decode_query = False
     backend._dense_backend = SimpleNamespace(
         forward_decode_metadata=SimpleNamespace(
             num_extends=0,
@@ -1221,6 +1222,7 @@ def test_select_dsa_topk_merges_every_tile_once(monkeypatch):
         causal,
         *,
         page_size,
+        query_group_size,
         columns,
         index_k_format,
         logits_dtype,
@@ -1234,6 +1236,7 @@ def test_select_dsa_topk_merges_every_tile_once(monkeypatch):
             torch.zeros(n, local_table.shape[1], dtype=torch.int32),
             torch.zeros(n, local_table.shape[1], dtype=torch.int32),
             torch.arange(n, dtype=torch.int32).unsqueeze(1),
+            query_group_size=1,
         )
 
     def candidates(q, weights, index_k_cache, local_table, requests, causal, **kw):
@@ -1275,6 +1278,7 @@ def test_select_dsa_topk_merges_every_tile_once(monkeypatch):
         placement=placement,
         page_size=page_size,
         logits_dtype=torch.float32,
+        query_group_size=None,
     )
     assert len(plans) == 1 and metadata.pages.kernel == "fake"
     assert metadata.local_page_table.dtype == torch.int32
@@ -1510,6 +1514,7 @@ def test_select_dsa_topk_plans_owned_width_tiles(monkeypatch):
             torch.zeros(n, width, dtype=torch.int32),
             torch.zeros(n, width, dtype=torch.int32),
             torch.zeros(n, 1, dtype=torch.int32),
+            1,
             None if kw["columns"] is None else torch.zeros(n, dtype=torch.int32),
         )
 
@@ -1593,6 +1598,7 @@ def test_select_dsa_topk_plans_owned_width_tiles(monkeypatch):
         page_size=page_size,
         columns=2,
         logits_dtype=torch.float32,
+        query_group_size=None,
     )
     assert metadata.columns == 2 and plans == [(rows, 2)]
     for actual, want in zip(select(metadata=metadata), expected, strict=True):

@@ -12,7 +12,7 @@ backend with `--attention-backend` and run with `--disable-kvstore`.
 - Install TokenSpeed and make the `tokenspeed` command available on your `PATH`.
   For installation instructions, see
   [Getting started](../guides/getting-started.md).
-- Use four NVIDIA GPUs for the example commands, which set
+- Use four NVIDIA GPUs of one supported platform. The commands set
   `--tensor-parallel-size 4`.
 - Make the `nvidia/MiniMax-M3-NVFP4` target checkpoint and your chosen draft
   checkpoint available: `Inferact/MiniMax-M3-EAGLE3` or
@@ -21,86 +21,25 @@ backend with `--attention-backend` and run with `--disable-kvstore`.
   `--trust-remote-code`.
 - Make TCP port `8000` available and install `curl` for the verification steps.
 
-## Serve with an EAGLE3 draft
+## Launch the server
 
-1. Start the server with the EAGLE3 draft and an 81,920-token context limit.
-   The command uses the published checkpoint IDs. If your checkpoints are stored
-   locally, replace `nvidia/MiniMax-M3-NVFP4` and
-   `Inferact/MiniMax-M3-EAGLE3` with their local paths:
+Select your hardware and a draft model. The builder prints the launch command
+and the request that verifies the server. Hardware without a command for this
+model is unavailable.
 
-   ```bash
-   tokenspeed serve nvidia/MiniMax-M3-NVFP4 \
-       --tensor-parallel-size 4 \
-       --max-model-len 81920 \
-       --max-num-seqs 16 \
-       --max-prefill-tokens 8192 \
-       --chunked-prefill-size 8192 \
-       --disable-cuda-graph-padding \
-       --attention-backend trtllm \
-       --kv-cache-dtype fp8 \
-       --moe-backend flashinfer_trtllm \
-       --speculative-algorithm EAGLE3 \
-       --speculative-draft-model-path Inferact/MiniMax-M3-EAGLE3 \
-       --speculative-num-steps 3 \
-       --speculative-eagle-topk 1 \
-       --speculative-num-draft-tokens 4 \
-       --disable-kvstore \
-       --trust-remote-code \
-       --host 0.0.0.0 \
-       --port 8000
-   ```
+<RecipeBuilder :models="['minimax-m3']" />
 
-2. From another terminal, check whether the server is ready. If you changed
-   `--host` or `--port`, replace `127.0.0.1:8000` with the server's address:
+The draft model sets the context limit: 81,920 tokens with the EAGLE3 draft and
+262,144 tokens with the DSpark draft. `nvidia/MiniMax-M3-DSpark` is a six-layer
+Qwen3-shaped grouped-query attention (GQA) block drafter with a vanilla Markov
+head.
 
-   ```bash
-   curl --fail --silent --show-error http://127.0.0.1:8000/readiness
-   ```
+The commands use the published checkpoint IDs. If your checkpoints are stored
+locally, replace the target and draft IDs with their local paths.
 
-   When the server is ready, the endpoint returns HTTP `200`, and `curl` exits
-   successfully.
-
-## Serve with a DSpark draft
-
-`nvidia/MiniMax-M3-DSpark` is a six-layer Qwen3-shaped grouped-query attention
-(GQA) block drafter with a vanilla Markov head.
-
-1. Start the server with the DSpark draft and a 262,144-token context limit.
-   The command uses the published checkpoint IDs. If your checkpoints are stored
-   locally, replace `nvidia/MiniMax-M3-NVFP4` and `nvidia/MiniMax-M3-DSpark`
-   with their local paths:
-
-   ```bash
-   tokenspeed serve nvidia/MiniMax-M3-NVFP4 \
-       --tensor-parallel-size 4 \
-       --max-model-len 262144 \
-       --max-num-seqs 16 \
-       --max-prefill-tokens 8192 \
-       --chunked-prefill-size 8192 \
-       --disable-cuda-graph-padding \
-       --attention-backend trtllm \
-       --kv-cache-dtype fp8 \
-       --moe-backend flashinfer_trtllm \
-       --speculative-algorithm DSPARK \
-       --speculative-draft-model-path nvidia/MiniMax-M3-DSpark \
-       --speculative-num-steps 8 \
-       --speculative-eagle-topk 1 \
-       --speculative-num-draft-tokens 9 \
-       --disable-kvstore \
-       --trust-remote-code \
-       --host 0.0.0.0 \
-       --port 8000
-   ```
-
-2. From another terminal, check whether the server is ready. If you changed
-   `--host` or `--port`, replace `127.0.0.1:8000` with the server's address:
-
-   ```bash
-   curl --fail --silent --show-error http://127.0.0.1:8000/readiness
-   ```
-
-   When the server is ready, the endpoint returns HTTP `200`, and `curl` exits
-   successfully.
+Run the verification request from another terminal. When the server is ready,
+the endpoint returns HTTP `200`, and `curl` exits successfully. If you changed
+`--host` or `--port`, replace `127.0.0.1:8000` with the server's address.
 
 ### DSpark configuration and validation
 
@@ -125,6 +64,6 @@ backend with `--attention-backend` and run with `--disable-kvstore`.
   target's dtype rather than the standalone fp32-to-fp16 default, because the
   two exchange hidden states and share the target's embedding and language model
   (LM) head.
-- Measured on 4x GB300 with the preceding launch: GSM8K `mean_acc` 0.9719 versus
+- Measured on 4x GB300 with the DSpark launch: GSM8K `mean_acc` 0.9719 versus
   0.9704 without speculative decoding (paired disagreement 10 versus 8, McNemar
   p ~ 0.81, within run-to-run noise), so the draft does not move accuracy.

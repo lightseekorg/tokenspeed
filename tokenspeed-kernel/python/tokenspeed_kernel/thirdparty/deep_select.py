@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
+from inspect import signature
 from types import ModuleType
 
 import torch
@@ -53,6 +54,30 @@ def is_deep_select_available() -> bool:
     except ImportError:
         return False
     return True
+
+
+@lru_cache(maxsize=1)
+def require_ascend_deep_select() -> ModuleType:
+    """Require the NPU top-k API used by Ascend Full and Reindex decode."""
+    try:
+        api = deep_select_api()
+    except ImportError as exc:
+        raise ImportError(
+            "Ascend indexer decode requires the DeepSelect 1.1.0 NPU extension"
+        ) from exc
+    required = {
+        "end",
+        "return_value",
+        "sorted_index",
+        "idx_oob_fill_value",
+        "value_oob_fill_value",
+    }
+    missing = required.difference(signature(api.topk).parameters)
+    if missing:
+        raise ImportError(
+            f"Ascend indexer decode requires DeepSelect 1.1.0 NPU topk arguments {sorted(missing)}"
+        )
+    return api
 
 
 def deep_select_alignment() -> tuple[int, int]:

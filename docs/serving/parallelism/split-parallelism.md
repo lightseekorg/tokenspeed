@@ -156,7 +156,10 @@ default stays replicated. A shared MTP head uses the same row layout.
 When the LM-head group stays within a single attention TP group (including
 when LM-head TP equals attention TP), its peers already hold identical
 hidden states, so the input row exchange is skipped. The output still
-gathers the vocabulary unless the consumer requests greedy token IDs.
+gathers the vocabulary unless the consumer requests greedy token IDs or
+uses `--dp-sampling` with matching LM-head and attention TP groups. In the
+latter case, each rank verifies a subset of whole requests and the group
+gathers the results. Sampled draft steps still gather full logits.
 
 For greedy heads, eligible cross-DP layouts reduce each row's vocabulary
 maximum and global token ID before selecting the owning DP rows. They use
@@ -178,8 +181,9 @@ no host sync. The shapes without a table -- a prefill's one row per request
 or its logprob rows, a MIXED round, a model selecting its own logits rows --
 exchange the counts. A drafter sharing the target's head must build its own
 head on the same layout (the NextN, Eagle3-MLA and Llama-Eagle3 drafters do;
-TokenSpeed refuses the others with a clear error). It cannot combine with
-`--dp-sampling`, and admission refuses a request asking for prompt logprobs
+TokenSpeed refuses the others with a clear error). A sharded head with a
+different TP width from attention cannot combine with `--dp-sampling`.
+Admission refuses a request asking for prompt logprobs
 (`logprob_start_len`): that path pushes the prompt rows through the LM head
 in per-request chunks, a per-rank number of row exchanges the group cannot
 agree on.
@@ -248,10 +252,17 @@ must match the rank a prefill pin selects, so a frontend pins the prefill
 rank and mints the room from one decision. Without a pin, a PD request
 follows the room residue (`room % dp_size`).
 
-Under `ts serve`, the engine's attention-DP ranks register with the bundled
-gateway as one grouped worker, which places each unpinned request on its
-least-loaded rank itself; the gateway's `--dp-aware` expansion does not apply
-to it.
+Under `ts serve`, the bundled gateway registers each attention-DP rank as a
+worker of its own, and its routing policy (`--policy`) picks the rank of each
+request. With attention DP, `ts serve` defaults to `--policy round_robin`,
+which spreads requests evenly over the ranks. Each rank keeps its own prefix
+cache, so multi-turn sessions reuse their history only when every turn
+reaches the same rank: route them by a header that identifies the session,
+for example `--policy consistent_hashing --routing-key-headers
+x-correlation-id`. The gateway reads the key only from the headers that
+`--routing-key-headers` names. The gateway's `--dp-aware` option is
+deprecated and ignored, since every rank already registers as a worker, and
+`--grouped-dp-sticky` has no effect on such workers.
 
 ## Identify scheduler ranks
 

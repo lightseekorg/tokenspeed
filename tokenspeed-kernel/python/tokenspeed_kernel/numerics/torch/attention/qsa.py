@@ -163,6 +163,40 @@ def torch_qsa_selected_attention(
     return output.to(q.dtype)
 
 
+def torch_qsa_fp8_single_tile(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    selected_slots: torch.Tensor,
+    scale: float,
+    v_scale: float,
+) -> torch.Tensor:
+    """Reference for PrimTS E4M3 probabilities with one softmax tile per row.
+
+    Q/K/V are the MMA operands after rounding. The caller folds Q and K
+    descales into `scale`. PrimTS uses the FP8-rounded exponentials in both
+    the weighted sum and its denominator.
+    """
+    output = torch.zeros_like(q, dtype=torch.bfloat16)
+    kv_heads = k_cache.shape[1]
+    query_heads_per_kv = q.shape[1] // kv_heads
+    fp8 = torch.float8_e4m3fn
+    fp8_max = torch.finfo(fp8).max
+    for row in range(q.shape[0]):
+        slots = selected_slots[row][selected_slots[row] > 0].long()
+        if slots.numel() == 0:
+            continue
+        query = q[row].float().reshape(kv_heads, query_heads_per_kv, q.shape[-1])
+        keys = k_cache[slots].float().transpose(0, 1)
+        values = v_cache[slots].float().transpose(0, 1)
+        logits = (query @ keys.transpose(1, 2)) * scale
+        shifted = (logits - logits.amax(dim=-1, keepdim=True)).exp()
+        weights = (shifted * fp8_max).to(fp8).float()
+        result = (weights @ values) / weights.sum(dim=-1, keepdim=True)
+        output[row] = result.flatten(0, 1) * v_scale
+    return output
+
+
 @register_kernel(
     "attention",
     "qsa_paged_block_scores",

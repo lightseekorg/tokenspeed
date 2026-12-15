@@ -28,6 +28,7 @@ from dataclasses import replace
 from test.runtime.cache_pool_test_utils import (
     make_mha_pool_for_groups,
     make_qsa_pool_for_layers,
+    make_qwen4_exp_recipe,
 )
 from types import SimpleNamespace
 
@@ -59,6 +60,10 @@ from tokenspeed.runtime.configs.qwen4_exp_config import (
 )
 from tokenspeed.runtime.distributed.comm_manager import CommManager
 from tokenspeed.runtime.distributed.mapping import Mapping
+from tokenspeed.runtime.execution.breakable_cuda_graph import (
+    active_forward,
+    eager_padded_forward,
+)
 from tokenspeed.runtime.execution.context import ForwardContext
 from tokenspeed.runtime.execution.factory import _check_shared_head_layout
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
@@ -88,9 +93,6 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.scheduler_bridge impor
     SchedulerLimits,
     capacity_model,
 )
-from tokenspeed.runtime.layers.attention.kv_cache.recipes.setup import (
-    prepare_cache_setup,
-)
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
     FULL_ATTENTION,
     LINEAR_ATTENTION,
@@ -109,6 +111,7 @@ from tokenspeed.runtime.layers.attention.qsa.metadata import (
     QSASelection,
     qsa_forward_layout,
 )
+from tokenspeed.runtime.layers.attention.qsa.slot_expansion import physical_slots
 from tokenspeed.runtime.layers.hyperconnection import (
     GatedResidualSimple,
     GroupedGemmaRMSNorm,
@@ -794,6 +797,9 @@ def test_qwen4_exp_qsa_forwards_topk_policy(monkeypatch, path, budget_mb) -> Non
 
     monkeypatch.setenv("TOKENSPEED_QWEN4_EXP_QSA_TOPK_PATH", path)
     monkeypatch.setenv("TOKENSPEED_QWEN4_EXP_QSA_MAX_LOGITS_MB", str(budget_mb))
+    backend = _qsa_root(
+        kernel_page_size=64, max_bs=4, spec=4, is_draft=False
+    ).indexer_backend
     monkeypatch.setattr(qsa_indexer_module, "qwen4_exp_qsa_block_topk", select_blocks)
     monkeypatch.setattr(
         qsa_indexer_module,
@@ -810,6 +816,9 @@ def test_qwen4_exp_qsa_forwards_topk_policy(monkeypatch, path, budget_mb) -> Non
         full_page_size=64,
         complete_blocks=complete,
         queries_per_request=8,
+        defer_slots=False,
+        live_page_counts=None,
+        backend=backend,
     )
     assert selection.selected_slots is output
     assert selection.selected_blocks.shape == (8, indexer.block_topk)
@@ -818,6 +827,36 @@ def test_qwen4_exp_qsa_forwards_topk_policy(monkeypatch, path, budget_mb) -> Non
     assert calls[0]["path"] == path
     assert calls[0]["max_logits_bytes"] == budget_mb << 20
     assert calls[0]["queries_per_request"] == 8
+    assert calls[0]["live_page_counts"] is None
+
+
+def test_qsa_deferred_slots_stay_with_the_eager_target_forward() -> None:
+    # An exact-size graph break has an active forward but no padding.
+    # A padded eager break has real rows without a captured graph.
+    ctx = ForwardContext(
+        attn_backend=None,
+        token_to_kv_pool=None,
+        bs=2,
+        num_extends=2,
+        output_layout=ForwardOutputLayout(2, 2, 0, 1),
+        input_num_tokens=7,
+        forward_mode=ForwardMode.EXTEND,
+    )
+    query = torch.empty(7, 2, 8)
+
+    def can_defer(*, draft, share):
+        return qsa_indexer_module._can_defer_slots(
+            ctx, query, is_draft=draft, share_topk=share
+        )
+
+    assert can_defer(draft=False, share=False)
+    with active_forward(ctx):
+        assert not can_defer(draft=False, share=False)
+    with eager_padded_forward(7, 8):
+        assert not can_defer(draft=False, share=False)
+    assert not can_defer(draft=True, share=False)
+    assert not can_defer(draft=False, share=True)
+    assert can_defer(draft=False, share=False)
 
 
 def test_qwen4_exp_qsa_publishes_and_reuses_backend_topk(monkeypatch) -> None:
@@ -1531,7 +1570,8 @@ def test_qwen4_exp_qsa_does_not_mix_adjacent_requests() -> None:
 
 
 @_requires_cuda
-def test_qwen4_exp_qsa_select_slots_matches_reference() -> None:
+@pytest.mark.parametrize("defer_slots", [False, True])
+def test_qwen4_exp_qsa_select_slots_matches_reference(defer_slots) -> None:
     device = "cuda"
     indexer, pool, _, _, _ = _qsa_cache_test_indexer(device)
     # The scoring dot product needs head_dim >= 8, and the streaming block
@@ -1562,8 +1602,13 @@ def test_qwen4_exp_qsa_select_slots_matches_reference() -> None:
         full_page_size=full_page_size,
         complete_blocks=complete.to(torch.int32),
         queries_per_request=1,
+        defer_slots=defer_slots,
+        live_page_counts=None,
+        backend=_qsa_root(
+            kernel_page_size=64, max_bs=4, spec=4, is_draft=False
+        ).indexer_backend,
     )
-    selected = selection.selected_slots
+    selected = physical_slots(selection.selected_slots)
     for row in range(2):
         count = int(complete[row])
         assert set(selection.selected_blocks[row, :count].tolist()) == set(range(count))
@@ -1998,10 +2043,14 @@ def test_qwen4_exp_qsa_sparse_attention_reads_the_cache(
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("query_width", [None, 1, 4])
-def test_qsa_passes_logical_selection_to_kernel(query_width: int | None) -> None:
+@pytest.mark.parametrize("fp8_query", [False, True], ids=["bf16", "fp8"])
+def test_qsa_passes_logical_selection_to_kernel(
+    query_width: int | None, fp8_query: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from test.runtime.cache_pool_test_utils import make_mha_memory_plan, make_pool
 
     from tokenspeed_kernel.numerics.torch.attention.qsa import (
+        torch_qsa_fp8_single_tile,
         torch_qsa_selected_attention,
     )
     from tokenspeed_kernel.ops.attention.qsa.triton import qwen4_exp_qsa_selected_slots
@@ -2012,19 +2061,21 @@ def test_qsa_passes_logical_selection_to_kernel(query_width: int | None) -> None
 
     if current_platform().arch_version not in (ArchVersion(10, 0), ArchVersion(10, 3)):
         pytest.skip("PrimTS QSA requires SM100 or SM103")
+    cache_dtype = torch.float8_e4m3fn if fp8_query else torch.bfloat16
+    monkeypatch.setenv("TOKENSPEED_QWEN4_EXP_QSA_FP8_QUERY", "1" if fp8_query else "0")
     plan = make_mha_memory_plan(
         size=512,
         prefix_granularity=64,
         layer_num=1,
         kv_heads=1,
         head_dim=256,
-        dtype=torch.bfloat16,
+        dtype=cache_dtype,
     )
     _, pool = make_pool(
         MHATokenToKVPool,
         plan,
         device="cuda",
-        dtype=torch.bfloat16,
+        dtype=cache_dtype,
         head_num=1,
         head_dim=256,
         layer_num=1,
@@ -2038,16 +2089,18 @@ def test_qsa_passes_logical_selection_to_kernel(query_width: int | None) -> None
         attn_tp_size=1,
     )
     config = replace(
-        _qsa_config(kernel_page_size=64, max_bs=2, spec=4),
+        _qsa_config(kernel_page_size=64, max_bs=2, spec=query_width or 4),
         device="cuda",
+        kv_cache_dtype=cache_dtype,
         context_len=512,
         components=(spec,),
     )
     router = attention_registry.create_paged_router(
         config, AttentionArch.MHA, backend_name="qsa"
     )
-    router.set_cache_pool(pool)
-    router.init_cuda_graph_state(2)
+    root = Qwen4ExpBackend(config, router, None, None)
+    root.set_cache_pool(pool)
+    root.init_cuda_graph_state(2)
     backend = router.leaves[FULL_ATTENTION]
     lengths = (3, 2) if query_width is None else (query_width, query_width)
     rows = sum(lengths)
@@ -2121,7 +2174,7 @@ def test_qsa_passes_logical_selection_to_kernel(query_width: int | None) -> None
         reset_draft_tags=None,
     )
     ctx = ForwardContext(
-        attn_backend=router,
+        attn_backend=root,
         token_to_kv_pool=pool,
         bs=2,
         num_extends=2 if query_width is None else 0,
@@ -2142,12 +2195,30 @@ def test_qsa_passes_logical_selection_to_kernel(query_width: int | None) -> None
         rotary_emb=None,
         qk_norm=None,
     )
+    layer.bind_cache_group(FULL_ATTENTION)
     k, v = pool.get_kv_buffer(0)
     torch.manual_seed(91)
-    k.copy_(torch.randn_like(k) * 0.25)
-    v.copy_(torch.randn_like(v) * 0.25)
+    k.copy_(torch.randn(k.shape, dtype=torch.bfloat16, device=k.device) * 0.25)
+    v.copy_(torch.randn(v.shape, dtype=torch.bfloat16, device=v.device) * 0.25)
     q = torch.randn(rows, 8, 256, dtype=torch.bfloat16, device="cuda")
-    expected = torch_qsa_selected_attention(q, k, v, slots, 1 / 16, 1.0, 1.0).flatten(1)
+    if fp8_query:
+        k_rows = torch.randn(rows, 256, dtype=torch.bfloat16, device=k.device) * 0.25
+        v_rows = torch.randn_like(k_rows) * 0.25
+        prepared = layer.prologue(q, k_rows, v_rows, logical, ctx).q.view_as(q)
+        assert prepared.dtype is torch.bfloat16
+        q = prepared
+        expected = torch_qsa_fp8_single_tile(
+            q.to(torch.float8_e4m3fn),
+            k.to(torch.bfloat16),
+            v.to(torch.bfloat16),
+            slots,
+            1 / 16,
+            1.0,
+        ).flatten(1)
+    else:
+        expected = torch_qsa_selected_attention(
+            q, k, v, slots, 1 / 16, 1.0, 1.0
+        ).flatten(1)
     with kernel_override(
         "attention", "qsa_sparse_attention", "flashinfer_prims_qsa_sparse_attention"
     ):
@@ -2162,13 +2233,13 @@ def test_qsa_passes_logical_selection_to_kernel(query_width: int | None) -> None
         MHATokenToKVPool,
         plan,
         device="cuda",
-        dtype=torch.bfloat16,
+        dtype=cache_dtype,
         head_num=1,
         head_dim=256,
         layer_num=1,
         rank=0,
     )
-    router.set_cache_pool(replacement)
+    root.set_cache_pool(replacement)
     ctx.token_to_kv_pool = replacement
     del k, v, pool
     gc.collect()
@@ -2351,11 +2422,10 @@ def test_qwen4_exp_cache_recipe_adds_ple_and_qsa_groups() -> None:
         kv_offload_config=None,
         mamba_ssm_dtype="float32",
         enable_qsa_prefill_bf16_scratch=False,
-        qwen4_exp_flat_kv=False,
     )
 
-    setup = prepare_cache_setup(
-        family="qwen4_exp",
+    setup = make_qwen4_exp_recipe(
+        flat_kv=False,
         server_args=server_args,
         model_config=model_config,
         attn_config=attn_config,
@@ -2365,7 +2435,7 @@ def test_qwen4_exp_cache_recipe_adds_ple_and_qsa_groups() -> None:
         probe_batch_rows=None,
         decode_input_tokens=1,
         overlap_schedule_depth=0,
-    )
+    ).setup()
     fields = {field.field_id: field for field in setup.spec.memory_plan.fields}
     groups = {group.group_id: group for group in setup.spec.cache_group_specs}
 
@@ -2521,10 +2591,9 @@ def _fp8_kv_qwen4_exp_cache_setup(*, with_ple: bool):
         mamba_ssm_dtype="float32",
         mapping=Mapping(rank=0, world_size=1),
         enable_qsa_prefill_bf16_scratch=False,
-        qwen4_exp_flat_kv=False,
     )
-    return prepare_cache_setup(
-        family="qwen4_exp",
+    return make_qwen4_exp_recipe(
+        flat_kv=False,
         server_args=server_args,
         model_config=model_config,
         attn_config=attn_config,
@@ -2534,7 +2603,7 @@ def _fp8_kv_qwen4_exp_cache_setup(*, with_ple: bool):
         probe_batch_rows=None,
         decode_input_tokens=1,
         overlap_schedule_depth=0,
-    )
+    ).setup()
 
 
 def test_qwen4_exp_ple_state_wider_than_an_fp8_k_page_adds_no_parent_bytes() -> None:

@@ -32,6 +32,8 @@ from tokenspeed_kernel.ops.attention.qsa import (
     QSAWorkspace,
     qsa_sparse_attention,
 )
+from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.registry import KernelRegistry
 
 from tokenspeed.runtime.execution.breakable_cuda_graph import (
     current_valid_rows,
@@ -55,6 +57,11 @@ from tokenspeed.runtime.layers.attention.qsa.metadata import (
     QSASelection,
     decode_query_lengths,
 )
+from tokenspeed.runtime.layers.attention.qsa.slot_expansion import (
+    DeferredQSASlots,
+    physical_slots,
+)
+from tokenspeed.runtime.utils.env import envs
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.execution.context import ForwardContext
@@ -76,6 +83,7 @@ class QSAAttnBackend(MHAAttnBackend):
     # Its sparse decode does not take the call sites that read
     # --enable-draft-forward-batch-invariant; only the dense fallback does.
     supports_draft_forward_batch_invariance: bool = False
+    _fp8_query: bool = False
 
     @classmethod
     def resolve_kernel_page_size(
@@ -97,6 +105,21 @@ class QSAAttnBackend(MHAAttnBackend):
         )
         self._metadata_capacity_rows = 0
         self._qsa_workspace = QSAWorkspace()
+        self._fp8_query = (
+            envs.TOKENSPEED_QWEN4_EXP_QSA_FP8_QUERY.get() and not self.is_draft
+        )
+        if self._fp8_query:
+            if self.dtype is not torch.bfloat16:
+                raise ValueError("QSA FP8 queries require BF16 activations")
+            if self.kv_cache_dtype is not torch.float8_e4m3fn or self.is_mxfp8:
+                raise ValueError("QSA FP8 queries require E4M3 FP8 KV cache")
+            # Init-time capability probe so unsupported GPUs fail at startup,
+            # not at the first sparse attention dispatch.
+            primts = KernelRegistry.get().get_by_name(
+                "flashinfer_prims_qsa_sparse_attention"
+            )
+            if primts is None or not primts.capability.satisfied_by(current_platform()):
+                raise ValueError("QSA FP8 queries require PrimTS on SM100 or SM103")
         # The target's BF16 copy of large FP8 prefill calls, allocated from
         # the plan the cache recipe reserved (preallocate_bf16_scratch).
         self._bf16_scratch: QSABf16PrefillScratch | None = None
@@ -226,7 +249,7 @@ class QSAAttnBackend(MHAAttnBackend):
         q: torch.Tensor,
         layer: PagedAttention,
         token_to_kv_pool: CachePool,
-        topk_indices: torch.Tensor,
+        topk_indices: torch.Tensor | DeferredQSASlots,
         ctx: ForwardContext,
     ) -> torch.Tensor:
         if self.is_mxfp8:
@@ -234,6 +257,19 @@ class QSAAttnBackend(MHAAttnBackend):
                 "QSA sparse attention does not support MXFP8 KV cache"
             )
         num_real = current_valid_rows()
+        if isinstance(topk_indices, DeferredQSASlots):
+            share = ctx.attn_backend.sparse_topk
+            if num_real is not None or ctx.draft_narrowing is not None:
+                raise RuntimeError(
+                    "deferred QSA selection reached a graph or draft row gather"
+                )
+            if not isinstance(share.qsa_selection, QSASelection) or not isinstance(
+                share.qsa_metadata, QSALayout
+            ):
+                raise RuntimeError(
+                    "deferred QSA selection requires current logical metadata"
+                )
+            topk_indices.check_owner(share.qsa_selection, share.qsa_metadata)
         if num_real is not None:
             q, topk_indices = slice_to_real_tokens(num_real, q, topk_indices)
         q = q.view(-1, layer.tp_q_head_num, layer.head_dim)
@@ -283,7 +319,10 @@ class QSAAttnBackend(MHAAttnBackend):
                 selected_blocks = draft_rows.selected_blocks
                 request_indices = draft_rows.request_indices
                 query_positions = draft_rows.query_positions
-            elif selection.selected_slots.shape[0] != rows:
+            elif selected_blocks.shape[0] != rows or (
+                isinstance(selection.selected_slots, torch.Tensor)
+                and selection.selected_slots.shape[0] != rows
+            ):
                 raise RuntimeError("QSA selection must have one row per query")
             if max_seqlen_q is None:
                 metadata = self.forward_extend_metadata
@@ -337,11 +376,14 @@ class QSAAttnBackend(MHAAttnBackend):
             k_scale = v_scale = 1.0
         else:
             k_scale = v_scale = None
+        fp8_query = self._fp8_query and sparse_metadata is not None
+        if fp8_query:
+            q = q.to(torch.float8_e4m3fn)
         output = qsa_sparse_attention(
             q,
             k_cache,
             v_cache,
-            topk_indices,
+            physical_slots(topk_indices),
             scale=layer.scaling,
             max_seqlen_q=max_seqlen_q,
             metadata_capacity_rows=max(q.shape[0], self._metadata_capacity_rows),
@@ -350,6 +392,7 @@ class QSAAttnBackend(MHAAttnBackend):
             override=None,
             solution=None,
             sparse_metadata=sparse_metadata,
+            q_scale=1.0 if fp8_query else None,
         )
         return output.reshape(q.shape[0], -1)
 
@@ -364,7 +407,7 @@ class QSAAttnBackend(MHAAttnBackend):
         bs,
         *,
         # Both are required; explicit topk_indices=None selects dense MHA.
-        topk_indices: torch.Tensor | None,
+        topk_indices: torch.Tensor | DeferredQSASlots | None,
         ctx: ForwardContext,
         **kwargs,
     ):
@@ -386,7 +429,7 @@ class QSAAttnBackend(MHAAttnBackend):
         bs,
         *,
         # Both are required; explicit topk_indices=None selects dense MHA.
-        topk_indices: torch.Tensor | None,
+        topk_indices: torch.Tensor | DeferredQSASlots | None,
         ctx: ForwardContext,
         **kwargs,
     ):

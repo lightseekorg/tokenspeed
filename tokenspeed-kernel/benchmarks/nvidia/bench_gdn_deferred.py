@@ -300,7 +300,9 @@ def run(args):
                         initial_state=pool.get_component(layer, "recurrent_state"),
                         initial_state_indices=slots,
                         tree_ancestors=None,
-                        pending_replay=pending.descriptor(layer, batch),
+                        pending_replay=pending.descriptor(
+                            layer, batch, after_convolution=False
+                        ),
                     )
                 conv_commit()
                 pending.prepare_acceptance(stopped, frontier)
@@ -372,7 +374,9 @@ def run(args):
                     initial_state=pool.get_component(0, "recurrent_state"),
                     initial_state_indices=slots,
                     tree_ancestors=None,
-                    pending_replay=pending.descriptor(0, batch),
+                    pending_replay=pending.descriptor(
+                        0, batch, after_convolution=False
+                    ),
                 )
 
             single = timed(

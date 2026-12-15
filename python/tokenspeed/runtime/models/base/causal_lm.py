@@ -25,6 +25,7 @@ from __future__ import annotations
 import functools
 import inspect
 from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
@@ -66,8 +67,11 @@ def _record_loaded_names(load_weights: Callable) -> Callable:
             if depth == 0:
                 rejected = self._weight_update_non_unit_kv_scales
                 complete = self._weight_update_required_names is not None
-                if rejected is not None or complete:
+                normalize = self.canonical_checkpoint_items
+                if rejected is not None or complete or normalize is not None:
                     weights = args[0] if args else kwargs["weights"]
+                    if normalize is not None:
+                        weights = normalize(weights)
                     if complete:
                         weights = self._record_weight_update_sources(weights)
                     if rejected is not None:
@@ -151,6 +155,25 @@ def tied_lm_head_logits_processor(
         attn_tp_size=attn.tp_size,
         dp_lm_head_tp=False,
     )
+
+
+@dataclass(frozen=True)
+class RoutedExpertShape:
+    """The routed-expert shape a model passes to MoELayer, reported before the
+    model is built by its ``get_routed_expert_shape(config)`` classmethod.
+
+    Attributes:
+        num_experts: Routed experts per MoE layer, across all EP ranks.
+        top_k: Routed experts each token is sent to.
+        hidden_size: Width of the routed experts' input and output rows; a
+            latent MoE's routed width, not the model's hidden size.
+        intermediate_size: Each routed expert's intermediate width.
+    """
+
+    num_experts: int
+    top_k: int
+    hidden_size: int
+    intermediate_size: int
 
 
 class BaseCausalLM(nn.Module):
@@ -390,49 +413,53 @@ class BaseCausalLM(nn.Module):
     def set_eagle3_layers_to_capture(self, layer_ids: list[int] | None = None) -> None:
 
         self.require_aux_capture()
-        self.capture_aux_hidden_states = True
-
         if layer_ids is None:
-
             num_layers = self.config.num_hidden_layers
-            self.model.layers_to_capture = [2, num_layers // 2, num_layers - 3]
-
+            capture_layers = [2, num_layers // 2, num_layers - 3]
         else:
-
-            self.model.layers_to_capture = [val + 1 for val in layer_ids]
+            capture_layers = self._capture_indices("EAGLE3", layer_ids)
+        self.capture_aux_hidden_states = True
+        self.model.layers_to_capture = capture_layers
 
     def set_dflash_layers_to_capture(self, layer_ids: list[int]) -> None:
         """Capture the target hidden states a DFLASH/DSpark draft consumes.
 
-        Checkpoints name layer *outputs*, but a layer captures the residual
-        entering it -- hence the ``+ 1`` shift, same as EAGLE3. The last
-        layer's output enters no layer: it is the final norm's residual,
-        captured after the loop under EAGLE3's ``num_layers + 1`` id. Each
-        forward that wants the taps handed over as they are produced attaches
-        a ``ctx.target_capture_sink``; otherwise they are only collected.
+        Each forward that wants the taps handed over as they are produced
+        attaches a ``ctx.target_capture_sink``; otherwise they are only
+        collected.
         """
 
         self.require_aux_capture()
-        num_layers = len(self.model.layers)
-        if len(set(layer_ids)) != len(layer_ids):
-            raise ValueError("DFLASH target_layer_ids must be unique.")
-        invalid = [val for val in layer_ids if val < 0 or val >= num_layers]
-        if invalid:
-            raise ValueError(
-                "DFLASH target_layer_ids must map to capturable target layer "
-                f"outputs. Got invalid ids {invalid}; valid range is "
-                f"[0, {num_layers - 1}] for {num_layers} target layers."
-            )
-
+        capture_layers = self._capture_indices("DFLASH", layer_ids)
         self.capture_aux_hidden_states = True
-        capture_layers = sorted(
-            val + 1 if val + 1 < num_layers else num_layers + 1 for val in layer_ids
-        )
         self.model.layers_to_capture = capture_layers
         # The draft concatenates captures in ascending layer order.
         self.model._dflash_capture_idx_map = {
             layer_idx: i for i, layer_idx in enumerate(capture_layers)
         }
+
+    def _capture_indices(self, draft: str, layer_ids: list[int]) -> list[int]:
+        """Map a draft's target layer ids to the forward's capture indices.
+
+        Checkpoints name layer *outputs*, but a layer captures the residual
+        entering it -- hence the ``+ 1`` shift. The last layer's output enters
+        no layer: it is the final norm's residual, captured after the loop at
+        index ``num_layers + 1``. Returns the indices in ascending order, the
+        order in which the forward appends the taps.
+        """
+        num_layers = len(self.model.layers)
+        if len(set(layer_ids)) != len(layer_ids):
+            raise ValueError(f"{draft} target layer ids must be unique.")
+        invalid = [val for val in layer_ids if val < 0 or val >= num_layers]
+        if invalid:
+            raise ValueError(
+                f"{draft} target layer ids must map to capturable target layer "
+                f"outputs. Got invalid ids {invalid}; valid range is "
+                f"[0, {num_layers - 1}] for {num_layers} target layers."
+            )
+        return sorted(
+            val + 1 if val + 1 < num_layers else num_layers + 1 for val in layer_ids
+        )
 
     @torch.no_grad()
     def forward(
@@ -492,6 +519,12 @@ class BaseCausalLM(nn.Module):
         return model_kwargs
 
     # Weight loading.
+
+    # Models with alternate checkpoint namespaces use the same names for
+    # tensor writes, complete-update accounting and safetensors shape checks.
+    canonical_checkpoint_items: ClassVar[
+        Callable[[Iterable[tuple[str, Any]]], Iterable[tuple[str, Any]]] | None
+    ] = None
 
     def get_stacked_params_mapping(self) -> list[tuple[str, str, int | str]]:
 
@@ -649,6 +682,14 @@ class BaseCausalLM(nn.Module):
             raise ValueError(
                 f"{type(self).__name__}: missing checkpoint weights: {sorted(missing)}"
             )
+
+    def weight_update_rejection(self, *, distributed: bool) -> str | None:
+        """Return a refusal before cache flush, or None to continue admission.
+
+        This local check must not mutate state or perform collectives.
+        Only trainer broadcasts set distributed, regardless of model topology.
+        """
+        return None
 
     def begin_weight_update(self) -> None:
         """Enter a live weight-update session.

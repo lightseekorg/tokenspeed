@@ -79,6 +79,37 @@ def _rank(bits, prefix, block):
 
 
 @cute.jit
+def _scan_bitmap(
+    bits, prefix, warp_sums, total_out, bitmap_words, tid, threads: cutlass.Constexpr
+):
+    """Write each bitmap word's exclusive population count and the total population."""
+    span = (bitmap_words + threads - 1) // threads
+    begin = min(tid * span, bitmap_words)
+    end = min(begin + span, bitmap_words)
+    count = Int32(0)
+    for word in range(begin, end):
+        count += Int32(cute.arch.popc(bits[word]))
+    total = count
+    for shift in cutlass.range_constexpr(5):
+        other = cute.arch.shuffle_sync_up(total, 1 << shift)
+        if tid % 32 >= (1 << shift):
+            total += other
+    if tid % 32 == 31:
+        warp_sums[tid // 32] = total
+    cute.arch.sync_threads()
+    rank = total - count
+    for warp in cutlass.range_constexpr(threads // 32 - 1):
+        if tid // 32 > warp:
+            rank += warp_sums[warp]
+    for word in range(begin, end):
+        prefix[word] = rank
+        rank += Int32(cute.arch.popc(bits[word]))
+    if tid == threads - 1:
+        total_out[0] = rank
+    cute.arch.sync_threads()
+
+
+@cute.jit
 def _visible_tokens(positions, row):
     position = Int64(positions[row])
     if cutlass.const_expr(positions.element_type is Int64):
@@ -246,32 +277,10 @@ def _qsa_build_byte_union_kernel(
                     )
         cute.arch.sync_threads()
 
-        # Scan contiguous stripes of the bitmap. Every thread participates, including empty stripes.
-        span = (bitmap_words + _THREADS - 1) // _THREADS
-        begin = min(tid * span, bitmap_words)
-        end = min(begin + span, bitmap_words)
-        count = Int32(0)
-        for word in range(begin, end):
-            count += Int32(cute.arch.popc(bits[word]))
-        total = count
-        for shift in cutlass.range_constexpr(5):
-            other = cute.arch.shuffle_sync_up(total, 1 << shift)
-            if tid % 32 >= (1 << shift):
-                total += other
-        if tid % 32 == 31:
-            header[17 + tid // 32] = total
-        cute.arch.sync_threads()
-        rank = total - count
-        for warp in cutlass.range_constexpr(_THREADS // 32 - 1):
-            if tid // 32 > warp:
-                rank += header[17 + warp]
-        for word in range(begin, end):
-            prefix[word] = rank
-            rank += Int32(cute.arch.popc(bits[word]))
-        if tid == _THREADS - 1:
-            header[3] = rank
-        cute.arch.sync_threads()
-        full_count = header[3]
+        warp_sums = cute.make_tensor(sm + 17, cute.make_layout(_THREADS // 32))
+        total_out = cute.make_tensor(sm + 3, cute.make_layout(1))
+        _scan_bitmap(bits, prefix, warp_sums, total_out, bitmap_words, tid, _THREADS)
+        full_count = total_out[0]
         for index in range(tid, full_count, _THREADS):
             membership[index] = Uint32(0)
         for word in range(tid, bitmap_words, _THREADS):

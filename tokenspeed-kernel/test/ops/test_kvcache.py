@@ -1092,6 +1092,78 @@ def test_verify_commit_rows_compile_once_across_batch_sizes(device: str) -> None
             run(batch_size)
 
 
+def test_verify_commit_rows_do_not_specialize_on_row_pointer_alignment(
+    device: str,
+) -> None:
+    """The commit packs its source and destination rows into one ``[2, layers *
+    batch]`` allocation, so the destination row pointer moves ``layers * batch``
+    int32 with the batch: every alignment class of it must share one binary."""
+    num_layers, verify_width, words = 2, 3, 24
+
+    def run(batch_size: int) -> None:
+        accepted = torch.randint(
+            0, verify_width + 2, (batch_size,), device=device, dtype=torch.int32
+        )
+        # Slices of a wider buffer, as the per-batch tables are.
+        pool = torch.arange(1, 2 * batch_size + 9, device=device, dtype=torch.int32)
+        pages = pool[batch_size % 3 + 1 :][:batch_size]
+        src_rows, dst_rows = torch.empty(
+            (2, num_layers * batch_size), device=device, dtype=torch.int32
+        ).unbind(0)
+        state_verify_commit_rows(
+            accepted,
+            pages,
+            src_rows,
+            dst_rows,
+            verify_width=verify_width,
+            num_layers=num_layers,
+            group_indices=None,
+        )
+        scratch = [
+            torch.randint(
+                0, 1000, (batch_size * (verify_width + 1), words), device=device
+            ).int()
+            for _ in range(num_layers)
+        ]
+        committed = [
+            torch.full(
+                (2 * batch_size + 12, words), -1, device=device, dtype=torch.int32
+            )
+            for _ in range(num_layers)
+        ]
+
+        def table(tensors: list[torch.Tensor], address: bool) -> torch.Tensor:
+            return torch.tensor(
+                [t.data_ptr() if address else t.stride(0) for t in tensors],
+                device=device,
+                dtype=torch.uint64 if address else torch.int64,
+            )
+
+        copy_state_rows(
+            table(scratch, True),
+            table(committed, True),
+            src_rows,
+            dst_rows,
+            row_bytes=words * 4,
+            src_row_strides=table(scratch, False),
+            dst_row_strides=table(committed, False),
+        )
+        rows = torch.arange(batch_size, device=device) * (
+            verify_width + 1
+        ) + accepted.long().clamp(1, verify_width)
+        for layer in range(num_layers):
+            torch.testing.assert_close(
+                committed[layer][pages.long()], scratch[layer][rows], rtol=0, atol=0
+            )
+
+    run(4)
+    with assert_no_triton_compile(
+        _state_verify_commit_rows_kernel, _copy_state_rows_kernel
+    ):
+        for batch_size in (1, 2, 3, 5, 6, 7, 9, 11, 17, 33):
+            run(batch_size)
+
+
 def test_state_verify_commit_rows_single_layer_matches_tiled_prefix(
     device: str,
 ) -> None:

@@ -320,6 +320,7 @@ def test_expand_kpool_empty_input_and_invalid_table_contract() -> None:
 @pytest.mark.parametrize(
     ("topk", "seq_lens"),
     [
+        pytest.param(3, [63, 4101], id="topk-3"),
         pytest.param(64, [2048, 4099], id="portable"),
         pytest.param(512, [63, 4101], id="production"),
         pytest.param(512, [63, 1029, 2051, 4101], id="production-16-rows"),

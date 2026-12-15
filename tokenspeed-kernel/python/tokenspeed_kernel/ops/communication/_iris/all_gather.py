@@ -44,6 +44,7 @@ from tokenspeed_kernel.warmup import (
     kernel_launcher,
     register_triton_warmup,
 )
+from tokenspeed_kernel.workspace import persistent_workspace_region
 
 hip_utils = triton.language.extra.hip.utils
 
@@ -71,7 +72,10 @@ class IrisAllGather:
         self.ready_flags = producer.peers.ctx.zeros(
             (84, producer.peers.world_size), dtype=torch.int32
         )
-        self.output = torch.empty_like(producer.data)
+        # Local, not symmetric: it outlives the gathers that borrow it, so it
+        # keeps its storage and address across a memory release.
+        with persistent_workspace_region():
+            self.output = torch.empty_like(producer.data)
 
     def can_run(self, tensor: torch.Tensor) -> bool:
         """Check prepared TP4/TP8 storage for a possibly chunked hidden-shard gather."""
@@ -351,6 +355,10 @@ def iris_pull_allgather_columns(
         mask = local_word < LOCAL_WORDS
         row = local_word // LOCAL_HIDDEN_WORDS
         column = local_word % LOCAL_HIDDEN_WORDS
+        # Issue every peer load before the first store: the stores may alias the
+        # loads, so a load-store pair per peer would serialize the WORLD_SIZE
+        # remote reads.
+        loaded = ()
         for peer in gl.static_range(0, WORLD_SIZE):
             peer_heap = _iris_heap_base(peer, *heaps)
             peer_input = tl.cast(
@@ -359,14 +367,20 @@ def iris_pull_allgather_columns(
             output_offset = (
                 row * TOTAL_HIDDEN_WORDS + peer * LOCAL_HIDDEN_WORDS + column
             )
-            packed = gl.load(
-                peer_input + output_offset,
-                mask=mask,
-                other=0,
-                cache_modifier=PEER_PAYLOAD_LOAD_CACHE,
+            loaded += (
+                gl.load(
+                    peer_input + output_offset,
+                    mask=mask,
+                    other=0,
+                    cache_modifier=PEER_PAYLOAD_LOAD_CACHE,
+                ),
+            )
+        for peer in gl.static_range(0, WORLD_SIZE):
+            output_offset = (
+                row * TOTAL_HIDDEN_WORDS + peer * LOCAL_HIDDEN_WORDS + column
             )
             gl.amd.cdna4.buffer_store(
-                packed,
+                loaded[peer],
                 output_words,
                 output_offset.to(gl.int32),
                 mask=mask,
@@ -431,13 +445,22 @@ def iris_pull_allgather_rows(
     lanes = gl.arange(0, BLOCK, layout=layout)
     for tile in range(program, gl.cdiv(local_elements, BLOCK), gl.num_programs(0)):
         offsets = tile * BLOCK + lanes
+        # Issue every peer load before the first store: the stores may alias the
+        # loads, so a load-store pair per peer would serialize the WORLD_SIZE
+        # remote reads.
+        loaded = ()
         for step in gl.static_range(WORLD_SIZE):
             destination = ((RANK + step) % WORLD_SIZE) * local_elements + offsets
             mask = (offsets < local_elements) & (destination < rows * WIDTH)
-            values = gl.amd.cdna4.buffer_load(
-                peers[(RANK + step) % WORLD_SIZE], offsets, mask, 0, cache=".cg"
+            loaded += (
+                gl.amd.cdna4.buffer_load(
+                    peers[(RANK + step) % WORLD_SIZE], offsets, mask, 0, cache=".cg"
+                ),
             )
-            gl.amd.cdna4.buffer_store(values, output, destination, mask)
+        for step in gl.static_range(WORLD_SIZE):
+            destination = ((RANK + step) % WORLD_SIZE) * local_elements + offsets
+            mask = (offsets < local_elements) & (destination < rows * WIDTH)
+            gl.amd.cdna4.buffer_store(loaded[step], output, destination, mask)
     # The next producer may reuse the owner scratch.
     WAIT_VMEM()
     gl.barrier()

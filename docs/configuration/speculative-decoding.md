@@ -44,8 +44,9 @@ For more information, see [Whole-graph draft overlap](../design/unified_path.md#
 
 The greedy and sonic sampling backends accept it, and the flashinfer backend
 only over sampled drafts (`--enable-speculative-sampling`). Speculative
-decoding must be enabled, and `--dp-sampling`, `--enable-output-logprobs`,
-and draft trees are rejected at startup, as are the other sampling backends.
+decoding must be enabled, and `--enable-output-logprobs` and draft trees are
+rejected at startup, as are the other sampling backends. Prefill-only workers
+accept these settings without allocating synthetic or draft-probability state.
 On the greedy backend, token selection is always argmax, so stochastic sampling
 and penalties do not apply there; use unconstrained greedy requests
 (`temperature: 0`) with it.
@@ -361,6 +362,12 @@ differently:
 
 A checkpoint that declares no `block_size` leaves both flags as given.
 
+For a native `DSparkDraftModel`, set `is_causal` or `dflash_config.causal`
+to `true` to mask later proposal rows, or `false` for bidirectional block
+attention. `is_causal` takes precedence. TokenSpeed supplies the published
+Ergo draft's causal declaration when it loads the matching target and draft together.
+Legacy DSpark exports without these fields retain bidirectional blocks.
+
 ### DFlash2 architectures
 
 A checkpoint whose architecture is `DFlash2DraftModel` uses the same `DFLASH`
@@ -433,9 +440,10 @@ over the full vocabulary with zeros outside the draft vocabulary. Every
 zero outside each step's `K` edges and a Domino corrector's outside its
 candidate pool. The feature is disabled by default; without it, the greedy
 DSpark path and the token-wise EAGLE3 and DFLASH verifiers are unchanged. The
-initial support scope is aggregate TP, including DCP, without
-attention DP, DP sampling, pipeline parallelism, or PD disaggregation. Other
-combinations fail at startup.
+verifier supports attention DP and PD decode; the FlashInfer backend also
+supports DP sampling. Prefill-only workers accept the settings but do not
+verify chains or allocate draft probabilities. Pipeline parallelism is not
+supported.
 
 Draft probabilities follow the request temperature; greedy requests retain
 one-hot proposals. Target filtering and grammar masks still apply before

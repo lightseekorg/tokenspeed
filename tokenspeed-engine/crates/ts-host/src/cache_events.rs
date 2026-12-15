@@ -436,6 +436,9 @@ fn completion(record: &Bound<'_, PyAny>) -> PyResult<Value> {
         return Err(PyValueError::new_err("invalid cache observation kind"));
     }
     let kind = kind.to_str()?;
+    if kind == "host_transfer" {
+        return transfer_completion(record);
+    }
     let (event, expected_fields) = match kind {
         "snapshot_restore" => ("restore_completed", 21),
         "prefix_load" => ("prefix_load_completed", 14),
@@ -510,6 +513,36 @@ fn completion(record: &Bound<'_, PyAny>) -> PyResult<Value> {
         copy_batch_timing(&required(record, "h2d_batch_timing")?, batch_id)?,
     );
     Ok(result.into())
+}
+
+/// Batch-local copy latency; does not pretend to identify one request's completion.
+fn transfer_completion(record: &Bound<'_, PyDict>) -> PyResult<Value> {
+    let phase: String = required(record, "phase")?.extract()?;
+    let direction = match phase.as_str() {
+        "write_back" | "snapshot_store" => "d2h",
+        "prefix_load" | "snapshot_restore" => "h2d",
+        _ => return Err(PyValueError::new_err("invalid host transfer phase")),
+    };
+    if record.len() != 8 {
+        return Err(PyValueError::new_err("unexpected host transfer fields"));
+    }
+    let mut result = json!({
+        "event": "host_transfer_completed", "scope": "local_physical_batch",
+        "kind": "host_transfer", "phase": phase, "direction": direction,
+        "latency_scope": "submission_to_observed_completion",
+    });
+    for key in [
+        "operation_count",
+        "elapsed_ns",
+        "l2_rows",
+        "l2_bytes",
+        "pool_rows",
+        "pool_bytes",
+    ] {
+        let value: u64 = required(record, key)?.extract()?;
+        result[key] = value.into();
+    }
+    Ok(result)
 }
 
 #[cfg(test)]

@@ -34,6 +34,9 @@ register_cuda_ci(est_time=5, suite="runtime-1gpu")
 
 from tokenspeed_kernel.ops.sampling import prepare_sampling_offsets
 
+from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
+from tokenspeed.runtime.sampling.backends.greedy import GreedySamplingBackend
+from tokenspeed.runtime.sampling.backends.triton import TritonSamplingBackend
 from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
 
 
@@ -112,3 +115,29 @@ def test_reused_slot_recomputes_position_and_empty_call_does_not_write(device):
     prepare_sampling_offsets(frontier, slots[:0], None, out=offsets)
     assert torch.equal(offsets, before)
     assert offsets.data_ptr() == address
+
+
+def test_warmup_sampling_offsets_handles_pool_and_greedy_backends():
+    """Warmup succeeds on pool and greedy backends without mutating lengths."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    config = SamplingBackendConfig(
+        synthetic_acceptance_length=None,
+        enable_speculative_sampling=False,
+        sampling_stream="per-request",
+        logprob_order="torch",
+        enable_packed_verify=False,
+        max_bs=4,
+        max_draft_tokens_per_req=1,
+        max_req_pool_size=3,
+        vocab_size=64,
+        device=torch.device("cuda"),
+    )
+    frontier = torch.tensor([0, 7, 13, 29], dtype=torch.int32, device="cuda")
+    before = frontier.clone()
+
+    for backend in (TritonSamplingBackend(config), GreedySamplingBackend(config)):
+        backend.warmup_sampling_offsets(frontier)
+
+    torch.cuda.synchronize()
+    assert torch.equal(frontier, before)

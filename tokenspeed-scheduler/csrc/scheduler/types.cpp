@@ -77,6 +77,7 @@ PrefixCacheEvictionConfig SchedulerConfig::ResolveEvictionConfig() const {
     }
     auto eviction = PrefixCacheEvictionConfig::Parse(prefix_cache_evict_policy, cost);
     eviction.disk_block_costs = prefix_cache_gds_disk_block_costs;
+    eviction.evict_host_tail_checkpoints_first = evict_host_tail_checkpoints_first;
     eviction.Validate();
     if (eviction.policy == PrefixCacheEvictionConfig::Policy::kGds &&
         (HasDiskCache() ? eviction.disk_block_costs.size() != cache_groups.size() : !eviction.disk_block_costs.empty()))
@@ -86,13 +87,31 @@ PrefixCacheEvictionConfig SchedulerConfig::ResolveEvictionConfig() const {
 
 void SchedulerConfig::Validate() const {
     const auto eviction = ResolveEvictionConfig();
-    if (eviction.policy == PrefixCacheEvictionConfig::Policy::kGds && disable_prefix_cache) {
-        throw std::invalid_argument("Scheduler: gds requires prefix caching");
+    if (evict_host_tail_checkpoints_first && host_write_policy != HostWritePolicy::kWriteBack) {
+        throw std::invalid_argument("--kvstore-evict-tail-checkpoints-first requires write_back");
     }
-    if (eviction.policy == PrefixCacheEvictionConfig::Policy::kGds &&
-        std::ranges::none_of(
-            cache_groups, [](const auto& group) { return group.attn_kind == AttnKind::kState && !group.replayable; })) {
-        throw std::invalid_argument("Scheduler: gds requires a cacheable State group");
+    const bool has_l1_mapped_host_pool =
+        std::ranges::any_of(cache_groups, [](const CacheGroupConfig& group) { return group.l1_mapped_host_pool; });
+    if (eviction.policy == PrefixCacheEvictionConfig::Policy::kGds || evict_host_tail_checkpoints_first) {
+        if (has_l1_mapped_host_pool) {
+            throw std::invalid_argument(
+                evict_host_tail_checkpoints_first
+                    ? "Scheduler: l1_mapped_host_pool is not supported with --kvstore-evict-tail-checkpoints-first"
+                    : "Scheduler: l1_mapped_host_pool is not supported with GDS eviction");
+        }
+        const std::string policy = evict_host_tail_checkpoints_first ? "--kvstore-evict-tail-checkpoints-first" : "gds";
+        if (disable_prefix_cache) throw std::invalid_argument("Scheduler: " + policy + " requires prefix caching");
+        if (std::ranges::none_of(cache_groups, [](const auto& group) {
+                return group.attn_kind == AttnKind::kState && !group.replayable;
+            })) {
+            throw std::invalid_argument("Scheduler: " + policy + " requires a cacheable State group");
+        }
+    }
+    if (has_l1_mapped_host_pool && HasHostCache()) {
+        throw std::invalid_argument("Scheduler: l1_mapped_host_pool is not supported with Host L2 cache");
+    }
+    if (has_l1_mapped_host_pool && peer_config.has_value()) {
+        throw std::invalid_argument("Scheduler: l1_mapped_host_pool is not supported with peer prefix sharing");
     }
     ValidateCapacityInputs();
     if (prefill_scheduling_policy) {
@@ -156,6 +175,11 @@ void SchedulerConfig::Validate() const {
     if (demote_superseded_state_checkpoints && !state_checkpoint_in_forward && role != Role::kD) {
         throw std::invalid_argument(
             "Scheduler: demote_superseded_state_checkpoints requires state_checkpoint_in_forward");
+    }
+    if (short_prefill_aging != ShortPrefillAging::kBypass && !enable_short_prefill_first &&
+        prefill_scheduling_policy != PrefillSchedulingPolicyKind::kShortPrefillFirst) {
+        throw std::invalid_argument(
+            "Scheduler: non-default --short-prefill-aging requires short-prefill-first scheduling");
     }
     if (prefill_chunk_yield_tokens < 0) {
         throw std::invalid_argument(

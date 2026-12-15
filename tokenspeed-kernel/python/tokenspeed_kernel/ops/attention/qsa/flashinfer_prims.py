@@ -77,13 +77,15 @@ def flashinfer_prims_qsa_sparse_attention(
     k_scale: float | torch.Tensor | None,
     v_scale: float | torch.Tensor | None,
     sparse_metadata: QSASparseMetadata,
+    q_scale: float | None = None,
 ) -> torch.Tensor:
     """Use logical candidates to reuse KV within request-local query groups.
 
     Args:
-        q: BF16 queries [tokens, query_heads, head_dim].
-        k_cache: Flattened BF16 or D256 FP4 keys, including inline scales if used.
-        v_cache: Flattened values with the same layout as the keys.
+        q: BF16 or E4M3 FP8 queries [tokens, query_heads, head_dim].
+        k_cache: Flattened BF16, E4M3 FP8, or D256 FP4 keys, including inline
+            scales if used.
+        v_cache: Flattened values with the same dtype and layout as the keys.
         selected_slots: Equivalent physical candidates used by fallback kernels.
         scale: QK softmax scale.
         max_seqlen_q: Uniform decode query width, or ``None`` for ragged queries.
@@ -94,6 +96,7 @@ def flashinfer_prims_qsa_sparse_attention(
         v_scale: Optional scalar value descale or four-token-interleaved FP4
             scale plane.
         sparse_metadata: Logical candidates, positions and request boundaries.
+        q_scale: Scalar descale for FP8 queries.
 
     Returns:
         BF16 output with the query shape.
@@ -105,6 +108,8 @@ def flashinfer_prims_qsa_sparse_attention(
     fp4_kv = k_cache.dtype == torch.uint8
     kv_scale_factors = None
     if fp4_kv:
+        if q_scale is not None:
+            raise TypeError("PrimTS FP4 QSA does not support q_scale")
         if k_scale is not None or v_scale is not None:
             if not isinstance(k_scale, torch.Tensor) or not isinstance(
                 v_scale, torch.Tensor
@@ -115,9 +120,15 @@ def flashinfer_prims_qsa_sparse_attention(
             kv_scale_factors = (k_scale, v_scale)
         value_descale = 1.0
     else:
-        if isinstance(k_scale, torch.Tensor) or isinstance(v_scale, torch.Tensor):
-            raise TypeError("PrimTS BF16 QSA requires Python scalar K/V scales")
+        if (
+            isinstance(q_scale, torch.Tensor)
+            or isinstance(k_scale, torch.Tensor)
+            or isinstance(v_scale, torch.Tensor)
+        ):
+            raise TypeError("PrimTS QSA requires Python scalar Q/K/V scales")
         scale *= 1.0 if k_scale is None else k_scale
+        if q_scale is not None:
+            scale *= q_scale
         value_descale = 1.0 if v_scale is None else v_scale
     split_kv = fp4_kv and max_seqlen_q is not None
     # Logical metadata supplies the candidates and actual ragged row geometry.
@@ -147,10 +158,13 @@ if current_platform().is_nvidia:
         ),
         signatures=frozenset(
             {
-                format_signature(
-                    q=dense_tensor_format(torch.bfloat16),
-                    k_cache=dense_tensor_format(torch.bfloat16),
-                    v_cache=dense_tensor_format(torch.bfloat16),
+                *(
+                    format_signature(
+                        q=dense_tensor_format(dtype),
+                        k_cache=dense_tensor_format(dtype),
+                        v_cache=dense_tensor_format(dtype),
+                    )
+                    for dtype in (torch.bfloat16, torch.float8_e4m3fn)
                 ),
                 format_signature(
                     q=dense_tensor_format(torch.bfloat16),
@@ -163,7 +177,7 @@ if current_platform().is_nvidia:
                 ),
             }
         ),
-        features=frozenset({"qsa_sparse_metadata"}),
+        features=frozenset({"qsa_sparse_metadata", "q_scale"}),
         traits={
             "has_sparse_metadata": frozenset({True}),
             "supported_primts_layout": frozenset({True}),

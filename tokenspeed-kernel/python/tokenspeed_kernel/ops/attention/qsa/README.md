@@ -68,8 +68,13 @@ logical-ID boundary retain their synchronization contracts.
 * Four-query requests prefer streaming from 384 rows at capacity 32768.
 
 Other shapes retain the existing row/logits-budget policy. Smaller grids
-keep logits where producer/selector overhead outweighs reuse. Explicit path
-and backend arguments retain their normal selection semantics.
+keep logits where producer/selector overhead outweighs reuse. Complete
+four-query SM107 target verification may also use live host compressed-page
+counts to prefer logits for short or sparsely occupied long tables; padded
+requests never affect this policy. Ordinary auto checks support on the actual
+tensors, so FP16 and other unsupported stream layouts retain logits. Explicit
+paths bypass that budget and host policy without reading page spans. Backend
+arguments retain their normal selection semantics.
 
 Shared storage is allocated once outside request-group branches. Full
 single-owner groups bypass the ownership loop; mixed-owner groups and tails
@@ -182,6 +187,11 @@ size. Graph replay reads refreshed buffers through the same entry. PDL waits
 before producer-owned reads and signals after output stores.
 
 ## PrimTS plan preparation
+
+On SM100 and SM103, PrimTS QSA supports E4M3 FP8 Q and KV with BF16 output.
+The kernel API takes the FP8 query descale as `q_scale`. Set
+`TOKENSPEED_QWEN4_EXP_QSA_FP8_QUERY=1` with `--kv-cache-dtype fp8_e4m3`
+to cast the prepared target Q to E4M3 at unit scale before sparse attention.
 
 FlashInfer 0.7.6rc1 PrimTS supports D256 FP4 KV with BF16 Q on SM100/SM103.
 It consumes the logical candidate metadata shared with BF16 QSA and reads the
@@ -607,3 +617,22 @@ K makes the scores available, and retiring the last half of V makes P reusable.
 A group that changes its pivot corrects O before publishing P. The final PV
 signals that the numerator is ready to read. Each output warp normalizes one
 head using a shared denominator across its feature dimensions.
+
+### Packed ten-query FP8 prefill on SM107
+
+With 24 BF16 query heads and two E4M3FN KV heads of width 256,
+`TOKENSPEED_KERNEL_OVERRIDE_ATTENTION_QSA_BLOCK_PREFILL=cute_dsl_qsa_rowtile_prefill`
+selects a ten-query provider for `--enable-qsa-prefill-bf16-scratch`. The
+six-query provider remains the default.
+
+Each layer packs visible KV into BF16, builds token unions and membership
+masks within each request, and writes the result in the original query
+order. The caller supplies a separate BF16 output. The packed provider
+uses the host KV lengths to bound its per-call temporaries to 1 GiB before
+allocation. If lengths are unavailable or the packing geometry or budget
+does not fit, the grouped entry tries the direct-cache six-query provider.
+
+Preparation and attention run on the caller's current CUDA stream. The
+compiled functions accept the current tensors on every call, so new cache
+and output addresses or a different prefill length reuse the same compiled
+code for a given device, position dtype and head layout.

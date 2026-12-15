@@ -36,6 +36,7 @@ from compressed_tensors.quantization import QuantizationStrategy
 from tokenspeed_kernel.ops.attention import attn_merge_state
 from tokenspeed_kernel.ops.attention.mla import (
     mla_project_value,
+    mla_project_value_fp8,
     mla_project_value_prefers_contiguous_weight,
     select_mla_query_fp8_kernel,
 )
@@ -47,6 +48,7 @@ from tokenspeed_kernel.ops.gemm.trtllm import dsv3_fused_a_gemm
 from tokenspeed_kernel.platform import current_platform
 from torch import nn
 from transformers import PretrainedConfig
+from typing_extensions import override
 
 from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
 from tokenspeed.runtime.configs.utils import get_rope_theta
@@ -125,17 +127,17 @@ from tokenspeed.runtime.model_loader.weight_utils import (
     bind_or_copy,
     default_weight_loader,
 )
-from tokenspeed.runtime.models.base import BaseCausalLM
+from tokenspeed.runtime.models.base import BaseCausalLM, BaseTransformerModel
 from tokenspeed.runtime.models.base.decoder_layer import (
     BaseDecoderLayer,
     capture_layer_input,
 )
-from tokenspeed.runtime.models.base.transformer_model import notify_target_capture
 from tokenspeed.runtime.moe.expert_location import ModelConfigForExpertLocation
 from tokenspeed.runtime.utils import (
     LazyValue,
     add_prefix,
     get_colorful_logger,
+    make_layers,
 )
 from tokenspeed.runtime.utils.env import global_server_args_dict
 from tokenspeed.runtime.utils.torch_memory_saver_adapter import initialize_communication
@@ -1523,7 +1525,9 @@ class DeepseekV3AttentionMLA(nn.Module):
             )
         if use_projected_value_decode:
             return attn_output
-        return self.project_attended_heads(attn_output, ctx, output, gate=output_gate)
+        return self.project_attended_heads(
+            attn_output, ctx, output, gate=output_gate, output_fp8=None
+        )
 
     def sparse_prefill_attn_v_proj(
         self,
@@ -1535,6 +1539,7 @@ class DeepseekV3AttentionMLA(nn.Module):
         topk_slots: torch.Tensor,
         topk_lens: torch.Tensor,
         max_seq_len: int,
+        output_fp8: GroupFp8Rows | None,
         output_gate: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """The sparse prefill core over this rank's extend rows, then
@@ -1544,7 +1549,8 @@ class DeepseekV3AttentionMLA(nn.Module):
         query shard attends the gathered history and is joined by an empty
         shard too; under head TP the tokens-to-heads exchange; the local
         ``w_vc``). ``topk_slots`` / ``topk_lens`` / ``kv_seq_lens`` are the
-        backend's sparse-prefill arguments for ``Q``'s rows. ``output_gate``
+        backend's sparse-prefill arguments for ``Q``'s rows; ``output_fp8``
+        is as :meth:`project_attended_heads` takes it. ``output_gate``
         optionally applies the raw sigmoid gate in the value projection."""
         attn_output = ctx.attn_backend.forward_sparse_prefill(
             q=Q,
@@ -1555,7 +1561,9 @@ class DeepseekV3AttentionMLA(nn.Module):
             topk_lens=topk_lens,
             max_seq_len=max_seq_len,
         )
-        return self.project_attended_heads(attn_output, ctx, output, gate=output_gate)
+        return self.project_attended_heads(
+            attn_output, ctx, output, gate=output_gate, output_fp8=output_fp8
+        )
 
     def project_attended_heads(
         self,
@@ -1564,6 +1572,7 @@ class DeepseekV3AttentionMLA(nn.Module):
         output: torch.Tensor,
         *,
         gate: torch.Tensor | None,
+        output_fp8: GroupFp8Rows | None,
     ) -> torch.Tensor:
         """The value projection of core attention's output into ``output``.
 
@@ -1573,7 +1582,9 @@ class DeepseekV3AttentionMLA(nn.Module):
         group's collective rows before the local ``w_vc``; the attention-TP
         slice otherwise, projected in place. A forward with no rows to
         project (an empty query shard, a wholly idle head group) returns
-        ``output`` untouched.
+        ``output`` untouched. With ``output_fp8`` (ungated) the projection
+        writes ``o_proj``'s E4M3 rows and per-128-column scales there instead
+        of ``output``, which it then leaves untouched.
         """
         if self.head_tp_exchanges(ctx):
             attn_output = self.head_tp_gather_heads(
@@ -1582,6 +1593,18 @@ class DeepseekV3AttentionMLA(nn.Module):
         else:
             attn_output = attn_output.view(-1, self.num_local_heads, self.kv_lora_rank)
         if attn_output.shape[0] == 0:
+            return output
+        if output_fp8 is not None:
+            if gate is not None:
+                raise ValueError("the quantizing value projection takes no gate")
+            mla_project_value_fp8(
+                attn_output,
+                self.w_vc,
+                codes_out=output_fp8.codes,
+                scales_out=output_fp8.scales,
+                override=None,
+                solution=None,
+            )
             return output
         return mla_project_value(attn_output, self.w_vc, gate=gate, out=output)
 
@@ -2000,7 +2023,9 @@ class DeepseekV3DecoderLayer(BaseDecoderLayer[PretrainedConfig]):
         )
 
 
-class DeepseekV3Model(nn.Module):
+class DeepseekV3Model(BaseTransformerModel):
+    layer_cls = DeepseekV3DecoderLayer
+
     def __init__(
         self,
         config: PretrainedConfig,
@@ -2008,70 +2033,34 @@ class DeepseekV3Model(nn.Module):
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
     ) -> None:
-        super().__init__()
-        self.mapping = mapping
-        self.vocab_size = config.vocab_size
-
-        self.embed_tokens = VocabParallelEmbedding(
-            config.vocab_size,
-            config.hidden_size,
-        )
+        # Set before the base constructor, whose resolve_layers() reads it.
         self.alt_stream = torch.cuda.Stream()
-        self.layers = nn.ModuleList(
-            [
-                DeepseekV3DecoderLayer(
-                    config,
-                    layer_id,
-                    mapping=self.mapping,
-                    quant_config=quant_config,
-                    prefix=add_prefix(f"layers.{layer_id}", prefix),
-                    alt_stream=self.alt_stream,
-                )
-                for layer_id in range(config.num_hidden_layers)
-            ]
-        )
-        self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        # For EAGLE3 support: set of layer indices whose *input* hidden states
-        # are captured. Populated by set_eagle3_layers_to_capture().
-        self.layers_to_capture: set = set()
-        # DFLASH: each capture layer's positional tap index.
-        self._dflash_capture_idx_map: dict[int, int] = {}
+        super().__init__(config, mapping, quant_config, prefix)
 
-    def forward(
+    @override
+    def resolve_embed(self, config: PretrainedConfig, prefix: str) -> nn.Module:
+        """Return a token embedding replicated on every rank."""
+        return VocabParallelEmbedding(config.vocab_size, config.hidden_size)
+
+    @override
+    def resolve_layers(
         self,
-        input_ids: torch.Tensor,
-        positions: torch.Tensor,
-        ctx: ForwardContext,
-        input_embeds: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, list[torch.Tensor] | None]:
-        if input_embeds is not None:
-            hidden_states = input_embeds
-        else:
-            hidden_states = self.embed_tokens(input_ids)
-        residual = None
-        aux_hidden_states = [] if self.layers_to_capture else None
-        for i in range(len(self.layers)):
-            layer = self.layers[i]
-            capture = i in self.layers_to_capture
-            hidden_states, residual = layer(
-                positions,
-                hidden_states,
-                ctx,
-                residual,
-                aux_hidden_states=aux_hidden_states if capture else None,
-            )
-            if capture and ctx.target_capture_sink is not None:
-                notify_target_capture(
-                    ctx.target_capture_sink,
-                    self._dflash_capture_idx_map,
-                    i,
-                    aux_hidden_states,
-                )
-        if not ctx.forward_mode.is_idle():
-            hidden_states, _ = layer.comm_manager.final_norm(
-                hidden_states, residual, ctx, self.norm
-            )
-        return hidden_states, aux_hidden_states
+        config: PretrainedConfig,
+        quant_config: QuantizationConfig | None,
+        prefix: str,
+    ) -> nn.ModuleList:
+        return make_layers(
+            config.num_hidden_layers,
+            lambda idx, prefix: self.layer_cls(
+                config=config,
+                layer_id=idx,
+                mapping=self.mapping,
+                quant_config=quant_config,
+                prefix=prefix,
+                alt_stream=self.alt_stream,
+            ),
+            prefix=add_prefix("layers", prefix),
+        )
 
 
 class DeepseekV3ForCausalLM(BaseCausalLM):
@@ -2092,37 +2081,6 @@ class DeepseekV3ForCausalLM(BaseCausalLM):
     @property
     def routed_experts_weights_of_layer(self):
         return self._routed_experts_weights_of_layer.value
-
-    def set_eagle3_layers_to_capture(self, layer_ids: list[int] | None = None):
-        self.require_aux_capture()
-        # layer_ids are 0-indexed from the external API; +1 because a layer
-        # captures the residual entering it, so index i captures layer i-1's output.
-        if layer_ids is None:
-            num_layers = self.config.num_hidden_layers
-            self.model.layers_to_capture = {2, num_layers // 2, num_layers - 3}
-        else:
-            self.model.layers_to_capture = {val + 1 for val in layer_ids}
-
-    def set_dflash_layers_to_capture(self, layer_ids: list[int]) -> None:
-        self.require_aux_capture()
-        # DFlash checkpoints name 0-indexed target layer outputs. A layer
-        # captures the residual entering it, so capture at i + 1 for layer i's output.
-        num_layers = len(self.model.layers)
-        if len(set(layer_ids)) != len(layer_ids):
-            raise ValueError("DFLASH target_layer_ids must be unique.")
-
-        invalid = [val for val in layer_ids if val < 0 or val + 1 >= num_layers]
-        if invalid:
-            raise ValueError(
-                "DFLASH target_layer_ids must map to capturable target layer "
-                f"outputs. Got invalid ids {invalid}; valid range is "
-                f"[0, {num_layers - 2}] for {num_layers} target layers."
-            )
-        self.model.layers_to_capture = {val + 1 for val in layer_ids}
-        self.model._dflash_capture_idx_map = {
-            layer_idx: i
-            for i, layer_idx in enumerate(sorted(self.model.layers_to_capture))
-        }
 
     def get_param(self, params_dict, name):
         if name in params_dict:

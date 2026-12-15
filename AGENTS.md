@@ -159,6 +159,9 @@ change.
   per decoder layer, stages handing off through tagged mailboxes, every
   layer of a forward launching or none, the per-step state, shared cache
   layouts, and the deadlock rule.
+* `docs/design/row-junction.md` — prefill row junctions: the row-owned
+  all-reduce and AttnRes mix, windows taken as their GEMM lands, the rounds
+  that make stale signals harmless, and why a waiting launch cannot deadlock.
 
 ## Public pull requests
 
@@ -176,6 +179,12 @@ change.
 * `tokenspeed` runtime dependencies should stay vendor-neutral.
 * Runtime code should use `tokenspeed-kernel` as its only kernel package
   boundary.
+* For multi-silicon support (CUDA, ROCm, and NPU), keep
+  `python/tokenspeed/runtime/` hardware-agnostic and portable. Avoid `if`/`else`
+  branches based on device type wherever possible. Put device-specific
+  branching and implementations in `tokenspeed-kernel`,
+  `tokenspeed-kernel-amd`, and `tokenspeed-kernel-npu`, behind the common
+  kernel interface.
 * Third-party kernel libraries belong under `tokenspeed-kernel`; avoid direct
   runtime dependencies or imports that bypass it.
 * Runtime code (`python/tokenspeed/`) should dispatch kernels across hardware

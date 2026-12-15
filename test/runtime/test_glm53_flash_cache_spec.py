@@ -79,7 +79,7 @@ def _recipe(
         conv_kernel_size=4,
         layer_ids=_LINEAR_LAYER_IDS,
         tp_size=linear_tp_size,
-        kda_history_capacity=kda_history_capacity,
+        history_capacity=kda_history_capacity,
     )
     attn_config = AttnConfig(
         device="cpu",
@@ -405,16 +405,23 @@ def test_glm_workspace_reserves_retained_verify_and_kpool_tail(
     layers, batch, heads, dim = 34, 16, 8, 128
     conv_channels = 3 * heads * dim
     # The 16 execution slots plus the null and graph-padding rows each hold
-    # FP32 U/K/decay records per layer, plus one INT32 accepted count every
-    # layer shares. The 8 resident requests past max_bs hold none; the
+    # FP32 U/K/decay records and a width + 3 row BF16 pre-convolution ring per
+    # layer, plus one INT32 accepted count and ring state every layer shares.
+    # Each batch row keeps its execution slot and the prepare's (count, ring
+    # head) snapshot. The 8 resident requests past max_bs hold none; the
     # request-keyed KPool tail still has a row for each of the 26.
     slots = 18
     assert recipe.pool_options().num_request_slots == 26
     expected = (
-        layers * batch * width * conv_channels * 2
-        + slots * (layers * 3 * heads * capacity * dim * 4 + 4)
-        + layers * (12 * 8 + 4)
+        slots
+        * (
+            layers * 3 * heads * capacity * dim * 4
+            + layers * (width + 3) * conv_channels * 2
+            + 2 * 4
+        )
+        + layers * (13 * 8 + 4)
         + batch * 8
+        + batch * 2 * 4
     )
     assert recipe.workspace_bytes() == recipe.pool_options().workspace_bytes + expected
     recipe.server_args.disaggregation_mode = "prefill"

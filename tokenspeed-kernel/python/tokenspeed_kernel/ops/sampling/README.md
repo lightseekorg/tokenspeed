@@ -9,6 +9,16 @@ the current mask even when the preceding batch allowed every token.
 
 ## CUDA fused Top-K / Top-P
 
+The CUDA Top-K/Top-P apply stage retains its 128-thread FP32 reduction and
+per-thread addition order, including when no tokens are cut. Its aligned
+read loop is unrolled to issue independent loads earlier; it does not skip
+renormalization or change the reduction tree.
+
+The Top-P radix passes accumulate each bucket's mantissas with 32-bit shared
+memory atomics. Each wrap of the low word increments the high word once.
+The two words are read together only after the CTA barrier, so the global
+histogram still receives the exact 64-bit sum.
+
 The multi-block Top-K radix pass publishes each CTA's histogram updates before
 thread 0 increments `finished_block_cnt`. Every writer executes a device fence,
 then all threads meet at a CTA barrier before that completion notification.
@@ -38,6 +48,15 @@ still writing it counts values the later passes no longer see, which exceeds
 the output capacity in the same way as an undercount. `test/nvidia/ops/test_sampling_topk_pdl.py` runs the pipeline behind
 a producer that signals launch completion before it stores the probabilities,
 and checks the renormalized rows and the Top-P input pointers in both modes.
+
+## Pool-indexed verification
+
+CUDA chain verification accepts optional `draft_pool_indices`, and Triton block
+verification (`block_speculative_sampling`) requires `draft_pool_indices`, for
+read-only slot-indexed proposal probabilities. Both preserve the acceptance
+arithmetic and residual scan, replacing the batch gather with 64-bit row
+addressing so every sampling backend (chain, block, synthetic, and full) reads
+the proposal pool directly without a gather buffer.
 
 ## Packed probability sampling (`packed_verify.py`)
 
@@ -161,10 +180,14 @@ draws stochastically (or takes the canonical one-hot `top_k == 1` argmax) and
 records normalized FP32 probabilities in `RuntimeStates.draft_probs`.
 
 * `dspark_markov_softmax` folds the Markov bigram lookup (`embedding[anchor]`),
-  matrix product with `projection.T`, addition to `base_logits[:, step]`,
-  per-row temperature scaling (`exp2`), and normalization into a single
-  preallocated `workspace.probs` buffer (writing `1.0` at the lowest-index
-  argmax for `top_k == 1`), optionally prefetched from pool scalars on step 0.
+  FP32-accumulated bigram projection (`embedding @ projection.T`), addition to
+  `base_logits[:, step]`, per-row temperature scaling (`exp2`), and
+  normalization into a single preallocated `workspace.probs` buffer (writing
+  `1.0` at the lowest-index argmax for `top_k == 1`), optionally prefetched
+  from pool scalars on step 0. The projection uses
+  `torch.mm(..., out_dtype=torch.float32)` for BF16/FP16 CUDA inputs and an
+  FP32-accumulating Triton fallback otherwise, with IEEE dot products for FP32
+  inputs.
 * Optional in-place Top-K / Top-P renormalization (`fused_topk_topp_renorm`
   with `in_place_skip=True` for vocabularies `>= 1024`) operates directly on
   `workspace.probs` using static scratch, leaving greedy and uncut rows
@@ -186,6 +209,51 @@ and `L - 1` accepted drafts. The target token is either given per row or read
 from the row's target predictions at column `L - 1`, and `L` past the verify
 width counts as the width. One Triton program writes one row, so a captured
 step pays one launch for the override; the CPU path is the torch reference.
+
+For sampled verification, `sample_synthetic_targets` reads each request's
+target probabilities at `L - 1` directly. vLLM-derived position-keyed Gumbel
+sampling reduces candidates per vocabulary block, then selects the winner.
+Its two launches use temporary block-sized scratch rather than a full CDF;
+the ordinary verifier still runs before the synthetic output override.
+
+## Vocabulary-parallel top-k
+
+`VocabParallelTopK` and ordinary sampling share the `vocab_shard_topk` entry.
+Dispatch uses the requested mask, softcap and additional outputs. On
+SM 10.0, 10.3 and 10.7, uncapped, unmasked pair output with at least 8192 shard
+columns and `9 <= k <= 2048` uses GVR at any row count for BF16, FP16 and FP32;
+narrower shards, `k <= 8`, and `k > 2048` stay on Triton. The lower cutoffs
+(`n >= 8192`, `k >= 9`) are measured SM 10.0 / SM 10.3 performance choices,
+while `k <= 2048` matches the validated GVR envelope. Hopper (SM 9.0) and
+other architectures use the portable Triton implementation. GVR's underlying
+prefill engine also has SM90 plans, but its vocabulary adapter has not been
+validated on Hopper and is registered for SM 10.0, 10.3 and 10.7.
+
+Candidate buffers and selection sizes derive from `k`. Each tile selects a
+power-of-two candidate count, at least four for GVR's output alignment and
+no larger than the padded tile width; the final kernel writes exactly `k`
+pairs. Non-power-of-two `k` uses the same path.
+
+Each GVR tile holds up to 32768 columns for 16-bit logits
+and 28672 for FP32. For 16-bit inputs
+the selection key encodes the scaled score, rounded to the logits dtype, and
+the reversed local column index. For FP32 inputs GVR selects on the upper 24
+bits of the ordered score. If it selected only part of the cutoff bin, the
+remaining eight bits and the token ID determine which members survive.
+When a block keeps every lane, the correction merges its candidates
+incrementally instead of compiling one tile-wide sorting network.
+
+The final kernel merges tile winners and writes descending scores and global
+token IDs into the FP32 rows that the tensor-parallel all-gather consumes.
+Lower token IDs win ties.
+
+The fixed shard width and process PDL setting determine the GVR prefill plans.
+Each GVR call prepares all three row tiers for that setting once, so startup
+warmup compiles them regardless of the dummy batch size and later eager batches
+and CUDA graph replay reuse them. Captured graphs retain their PDL setting.
+Masking, softcapping before selection and full-logit outputs use Triton. The
+ordinary sampler's 64/128-candidate selections use the same capability and
+static shape rules.
 
 ## Full-vocabulary binary scores
 
@@ -255,3 +323,33 @@ multistep bitpack/unpack, TP candidate sharding, and verification resolve
 * Sampling metadata (`vocab_mask`, `draft_probs`, `top_p`, `min_p`, `top_k`,
   `temperature`, penalties) remains compatible in both whole-vocab and TP-sharded
   paths, and Triton compiles stay invariant to runtime `query_start_loc` extents.
+
+## Canonical draft probability recording
+
+`draft_sample_workspace` requires an explicit `probability_order`. `tiled`
+uses the fused tile reduction; `canonical` retains the existing softmax,
+Gumbel-max and canonical argmax leaves, fusing parameter preparation, finite
+checks, mixed greedy rows and the direct pool write around them. The canonical
+recipe does not change the RNG counter layout or introduce an all-greedy path.
+It supports mapped vocabularies, biased logits and strided output columns.
+Bias must match the logits shape exactly, including the step dimension.
+Canonical workspaces allocate only canonical scratch; tiled reduction storage
+has zero columns and retains only the common row-capacity metadata.
+Both recipes dispatch through the sampling registry; a canonical request
+requires the `canonical_probability` feature, so an override cannot silently
+substitute a different probability reduction.
+
+The runtime selects the canonical recipe for `rl-bitwise`. Construct its
+workspace inside the executor's CPU-backed `runtime_states` named region.
+Scratch is batch-local or refreshed from the restored request frontier; the
+recorded q and request parameters remain with their existing slot-state owners.
+
+Independent proposal steps may be supplied as `[S, B, V]` logits with a
+strided `[B, S]` output. They use the same sampling leaves in one batch,
+with each row retaining its request seed and `step + s` counter. DFLASH
+uses this form; autoregressive drafters still supply one step at a time.
+Workspace capacity counts proposal rows (`S * B`), and remains owned by the
+existing runtime-state memory region.
+The canonical softmax groups rows only within its original dispatch recipe:
+steps whose serial batch uses the split-vocabulary reduction never become a
+single-CTA reduction merely because several steps are sampled together.

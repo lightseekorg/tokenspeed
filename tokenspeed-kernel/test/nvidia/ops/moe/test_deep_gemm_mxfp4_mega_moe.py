@@ -176,6 +176,7 @@ def test_uneven_empty_and_graph_replay(group):
             ids,
             max_num_tokens_per_gpu=rows + 3,
             do_finalize=True,
+            routing_staged=False,
         )
         actual = run()
         torch.cuda.synchronize()
@@ -350,6 +351,7 @@ def test_heterogeneous_dp_graph_replay_with_shared_expert(group, monkeypatch):
             ids,
             max_num_tokens_per_gpu=256,
             do_finalize=True,
+            routing_staged=False,
         )
         eager = run()
         torch.cuda.synchronize()

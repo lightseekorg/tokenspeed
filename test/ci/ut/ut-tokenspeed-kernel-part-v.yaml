@@ -20,8 +20,9 @@ env:
   CI: "true"
 install:
   - bash test/ci_system/install_deps.sh
+  - python3 -m pip install --break-system-packages pytest-xdist==3.8.0
 ut:
   commands:
-    - python3 -m pytest tokenspeed-kernel/test/nvidia/ops/ -v --ignore=tokenspeed-kernel/test/nvidia/ops/attention --ignore=tokenspeed-kernel/test/nvidia/ops/moe --ignore-glob='*/nvidia/ops/test_qsa*.py' --ignore-glob='*/nvidia/ops/test_gdn*.py' --ignore=tokenspeed-kernel/test/nvidia/ops/test_gemm_autotune_capacity_formats.py
+    - python3 -m pytest tokenspeed-kernel/test/nvidia/ops/ -v -n 4 --dist loadfile --ignore=tokenspeed-kernel/test/nvidia/ops/attention --ignore=tokenspeed-kernel/test/nvidia/ops/moe --ignore-glob='*/nvidia/ops/test_qsa*.py' --ignore-glob='*/nvidia/ops/test_gdn*.py' --ignore=tokenspeed-kernel/test/nvidia/ops/test_gemm_autotune_capacity_formats.py
 report:
   github_step_summary: true

@@ -1,30 +1,54 @@
 <script setup lang="ts">
 import { withBase } from "vitepress";
 import { computed, onMounted, reactive, ref, watch } from "vue";
-import { recipes, type Effect, type Option, type Recipe, type Variant } from "./recipes";
+import {
+  platforms,
+  recipes,
+  type Effect,
+  type Option,
+  type Platform,
+  type Recipe,
+  type Variant
+} from "./recipes";
 
-const families = [...new Set(recipes.map((recipe) => recipe.family))].map((family) => ({
+// `models` limits the builder to the recipes of one page, in the given order.
+// Without it, the builder offers every recipe and links to its page.
+const props = defineProps<{ models?: string[] }>();
+
+const shown: Recipe[] = props.models
+  ? props.models.map((id) => recipes.find((r) => r.id === id)!)
+  : recipes;
+
+const families = [...new Set(shown.map((recipe) => recipe.family))].map((family) => ({
   family,
-  recipes: recipes.filter((recipe) => recipe.family === family)
+  recipes: shown.filter((recipe) => recipe.family === family)
 }));
 
+const variantsOn = (r: Recipe, platform: Platform) =>
+  r.variants.filter((v) => v.platforms.includes(platform));
+const firstPlatform = (r: Recipe) => platforms.find((p) => variantsOn(r, p.id).length)!.id;
+
 const state = reactive({
-  recipe: recipes[0].id,
-  variant: recipes[0].variants[0].id,
+  recipe: shown[0].id,
+  platform: firstPlatform(shown[0]) as Platform,
+  variant: variantsOn(shown[0], firstPlatform(shown[0]))[0].id,
   values: {} as Record<string, string>,
   nodeRank: 0
 });
 
-const recipe = computed<Recipe>(() => recipes.find((r) => r.id === state.recipe) ?? recipes[0]);
+const recipe = computed<Recipe>(() => shown.find((r) => r.id === state.recipe) ?? shown[0]);
+const configs = computed<Variant[]>(() => variantsOn(recipe.value, state.platform));
 const variant = computed<Variant>(
-  () => recipe.value.variants.find((v) => v.id === state.variant) ?? recipe.value.variants[0]
+  () => configs.value.find((v) => v.id === state.variant) ?? configs.value[0]
 );
+const platform = computed(() => platforms.find((p) => p.id === state.platform)!);
 
 function optionValue(option: Option): string {
   return state.values[option.id] ?? option.default;
 }
 
 function isVisible(option: Option): boolean {
+  if (option.platforms && !option.platforms.includes(state.platform)) return false;
   if (!option.when) return true;
   const options = variant.value.options ?? [];
   return Object.entries(option.when).every(([id, value]) => {
@@ -92,9 +116,7 @@ const plan = computed(() => {
   };
 });
 
-const pageLink = computed(() =>
-  withBase(`/recipes/${recipe.value.page}${variant.value.section ? `#${variant.value.section}` : ""}`)
-);
+const pageLink = computed(() => withBase(`/recipes/${recipe.value.page}`));
 
 function escapeHtml(text: string): string {
   return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
@@ -118,18 +140,30 @@ async function copy(key: string, text: string) {
   }, 1500);
 }
 
+// Keeps the selected hardware when the new model has a command for it.
 function selectRecipe(id: string) {
+  const next = shown.find((r) => r.id === id)!;
+  const keep = variantsOn(next, state.platform).length > 0;
   state.recipe = id;
-  state.variant = recipes.find((r) => r.id === id)!.variants[0].id;
+  state.platform = keep ? state.platform : firstPlatform(next);
+  state.variant = variantsOn(next, state.platform)[0].id;
+}
+
+// Unavailable hardware stays focusable so its state is announced; ignore it.
+function selectPlatform(id: Platform) {
+  const available = variantsOn(recipe.value, id);
+  if (!available.length) return;
+  state.platform = id;
+  state.variant = available[0].id;
 }
 
 function selectVariant(id: string) {
   state.variant = id;
 }
 
-// Options and the node rank belong to one variant; reset them on change.
+// Options and the node rank belong to one configuration; reset them on change.
 watch(
-  () => [state.recipe, state.variant],
+  () => [state.recipe, state.platform, state.variant],
   () => {
     state.values = {};
     state.nodeRank = 0;
@@ -142,38 +176,47 @@ function setValue(option: Option, value: string) {
 
 const ready = ref(false);
 
+// Restores a shared selection from the query string: model, hw, cfg, one
+// parameter per option, and node.
 onMounted(() => {
   const params = new URLSearchParams(window.location.search);
-  const r = recipes.find((x) => x.id === params.get("model"));
-  if (r) {
-    const v = r.variants.find((x) => x.id === params.get("hw")) ?? r.variants[0];
-    const values: Record<string, string> = {};
-    for (const option of v.options ?? []) {
-      const value = params.get(option.id);
-      const valid = option.choices
-        ? option.choices.some((c) => c.id === value)
-        : value === "on" || value === "off";
-      if (value !== null && valid) values[option.id] = value;
-    }
-    const node = Number(params.get("node"));
-    state.recipe = r.id;
-    state.variant = v.id;
-    // Apply after the reset watcher runs for the new recipe and variant.
-    setTimeout(() => {
-      state.values = values;
-      state.nodeRank = v.nodes && node > 0 && node < v.nodes ? node : 0;
-      ready.value = true;
-    });
-  } else {
+  const r = shown.find((x) => x.id === params.get("model")) ?? shown[0];
+  const hw = platforms.find((p) => p.id === params.get("hw") && variantsOn(r, p.id).length);
+  if (!params.has("model") && !hw) {
     ready.value = true;
+    return;
   }
+  const platformId = hw?.id ?? firstPlatform(r);
+  const available = variantsOn(r, platformId);
+  const v = available.find((x) => x.id === params.get("cfg")) ?? available[0];
+  const values: Record<string, string> = {};
+  for (const option of v.options ?? []) {
+    const value = params.get(option.id);
+    const valid = option.choices
+      ? option.choices.some((c) => c.id === value)
+      : value === "on" || value === "off";
+    if (value !== null && valid) values[option.id] = value;
+  }
+  const node = Number(params.get("node"));
+  state.recipe = r.id;
+  state.platform = platformId;
+  state.variant = v.id;
+  // Apply after the reset watcher runs for the new selection.
+  setTimeout(() => {
+    state.values = values;
+    state.nodeRank = v.nodes && node > 0 && node < v.nodes ? node : 0;
+    ready.value = true;
+  });
 });
 
 watch(
-  () => [state.recipe, state.variant, state.values, state.nodeRank],
+  () => [state.recipe, state.platform, state.variant, state.values, state.nodeRank],
   () => {
     if (!ready.value) return;
-    const params = new URLSearchParams({ model: state.recipe, hw: state.variant });
+    const params = new URLSearchParams();
+    if (shown.length > 1) params.set("model", state.recipe);
+    params.set("hw", state.platform);
+    if (configs.value.length > 1) params.set("cfg", variant.value.id);
     for (const [id, value] of Object.entries(state.values)) params.set(id, value);
     if (state.nodeRank) params.set("node", String(state.nodeRank));
     const url = `${window.location.pathname}?${params}${window.location.hash}`;
@@ -185,11 +228,15 @@ watch(
 
 <template>
   <div class="rb">
-    <div class="rb-row">
+    <div v-if="shown.length > 1" class="rb-row">
       <div class="rb-label">Model</div>
       <div class="rb-families">
-        <div v-for="group in families" :key="group.family" class="rb-family">
-          <span class="rb-family-name">{{ group.family }}</span>
+        <div
+          v-for="group in families"
+          :key="group.family"
+          :class="{ 'rb-family': families.length > 1 }"
+        >
+          <span v-if="families.length > 1" class="rb-family-name">{{ group.family }}</span>
           <div class="rb-choices">
             <button
               v-for="r in group.recipes"
@@ -208,18 +255,40 @@ watch(
 
     <div class="rb-row">
       <div class="rb-label">Hardware</div>
+      <div>
+        <div class="rb-choices">
+          <button
+            v-for="p in platforms"
+            :key="p.id"
+            type="button"
+            class="rb-choice rb-stacked"
+            :aria-disabled="variantsOn(recipe, p.id).length === 0"
+            :aria-pressed="p.id === state.platform"
+            @click="selectPlatform(p.id)"
+          >
+            <span>{{ p.label }}</span>
+            <span class="rb-sub">
+              {{ variantsOn(recipe, p.id).length ? p.vendor : "No command yet" }}
+            </span>
+          </button>
+        </div>
+        <p class="rb-help">Applies to {{ platform.covers }}.</p>
+      </div>
+    </div>
+
+    <div class="rb-row">
+      <div class="rb-label">Configuration</div>
       <div class="rb-choices">
         <button
-          v-for="v in recipe.variants"
+          v-for="v in configs"
           :key="v.id"
           type="button"
-          class="rb-choice rb-variant"
+          class="rb-choice rb-stacked"
           :aria-pressed="v.id === variant.id"
           @click="selectVariant(v.id)"
         >
-          <span class="rb-vendor">{{ v.vendor }}</span>
-          <span>{{ v.hardware }}</span>
-          <span class="rb-weights">{{ v.weights }}</span>
+          <span>{{ v.topology }}</span>
+          <span class="rb-sub">{{ v.weights }}</span>
         </button>
       </div>
     </div>
@@ -293,7 +362,7 @@ watch(
         <li v-if="hasPlaceholder">Replace the highlighted placeholders with your values.</li>
         <li v-for="note in plan.notes" :key="note">{{ note }}</li>
       </ul>
-      <p class="rb-more">
+      <p v-if="!props.models" class="rb-more">
         <a :href="pageLink">Full {{ recipe.name }} recipe</a>
       </p>
     </div>
@@ -359,8 +428,21 @@ watch(
   cursor: pointer;
 }
 
-.rb-choice:hover {
+.rb-choice:hover:not([aria-disabled="true"]) {
   background: var(--ts-surface-hover);
+}
+
+.rb-choice:focus-visible,
+.rb-copy:focus-visible {
+  outline: 2px solid var(--ts-link);
+  outline-offset: 2px;
+}
+
+.rb-choice[aria-disabled="true"] {
+  border-style: dashed;
+  background: transparent;
+  color: var(--ts-secondary);
+  cursor: not-allowed;
 }
 
 .rb-choice[aria-pressed="true"] {
@@ -369,13 +451,12 @@ watch(
   box-shadow: inset 0 0 0 1px var(--ts-link);
 }
 
-.rb-variant {
+.rb-stacked {
   display: flex;
   flex-direction: column;
 }
 
-.rb-vendor,
-.rb-weights {
+.rb-sub {
   font-size: 12px;
   color: var(--ts-secondary);
 }

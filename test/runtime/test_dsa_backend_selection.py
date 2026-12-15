@@ -207,6 +207,7 @@ _K31_SPARSE_LEAF = dict(
     kvp_group=(0,),
     kvp_rank=0,
     qcp_group=(0,),
+    num_local_heads=12,
     data_type=torch.bfloat16,
     q_data_type=torch.bfloat16,
     qk_nope_head_dim=128,
@@ -226,6 +227,7 @@ _K31_SPARSE_LEAF = dict(
     kvp_prefill_query_layout=False,
     _dcp_records_core=False,
     _dcp_padded_query=False,
+    _dcp_padded_decode_query=False,
     _dcp_decode_records_core=False,
     _row_shard_prefill=False,
 )
@@ -786,6 +788,44 @@ def test_dcp_decode_records_core_follows_every_decode_selection(monkeypatch, cas
     assert backend._dcp_decode_records_core is (case == "gfx950")
 
 
+@pytest.mark.parametrize(
+    "case", ["trtllm", "verify_other_core", "planned", "bf16_cache", "no_kvp"]
+)
+def test_dcp_padded_decode_query_follows_every_decode_selection(monkeypatch, case):
+    """A KVP decode lands its gathered heads in the trtllm-gen core's padded
+    query only where both decode selections pick that core: one row per
+    request and the verify rows. A planned decode keeps its core, a BF16
+    cache's query keeps the ordinary gather, and a leaf without KVP gathers
+    nothing.
+    """
+    backend, _ = _sparse_leaf_backend(
+        monkeypatch,
+        data_type=torch.bfloat16 if case == "bf16_cache" else torch.float8_e4m3fn,
+        kvp_group=(0,) if case == "no_kvp" else (0, 1, 2, 3),
+        decode_kernel_plan=_plan("planned_decode", []) if case == "planned" else None,
+    )
+
+    def select(family, mode, signature, *, traits, solution):
+        assert family == "attention"
+        if mode == "dsa_decode":
+            other = case == "verify_other_core" and traits["q_len"] > 1
+            return SimpleNamespace(
+                name="triton_dsa_decode" if other else "flashinfer_trtllm_dsa_decode"
+            )
+        return SimpleNamespace(name=f"fake_{mode}")
+
+    monkeypatch.setattr(dsa, "select_kernel", select)
+    backend.configure_runtime(
+        block_granularity=128,
+        virtual_block_count=17,
+        shard_count=len(backend.kvp_group),
+    )
+    assert backend._dcp_padded_decode_query is (case == "trtllm")
+    assert not backend._dcp_padded_query
+    with pytest.raises(ValueError, match="sparse mode"):
+        backend._probe_dcp_padded_query("dsa_verify")
+
+
 @pytest.mark.parametrize("kvp", [1, 8])
 def test_trtllm_sparse_buffers_are_reserved_before_any_forward(monkeypatch, kvp):
     """configure_runtime reserves the trtllm-gen cores' persistent buffers for
@@ -864,6 +904,22 @@ def test_dcp_records_core_on_the_real_k31_selection(monkeypatch, solution, kvp):
     assert backend._dcp_padded_query is (
         kvp > 1 and solution is None and trtllm_outranks and not prims
     )
+    # SM107's KVP decodes of 96+ heads take the batch-invariant core.
+    batch_invariant = tuple(torch.cuda.get_device_capability()) == (10, 7)
+    assert backend._dcp_padded_decode_query is (
+        kvp > 1
+        and solution is None
+        and trtllm_outranks
+        and not prims
+        and not batch_invariant
+    )
+    if solution is None and batch_invariant and kvp > 1:
+        for _, mode, signature, traits, pin, _ in backend._sparse_leaf_probes():
+            if mode == "dsa_decode":
+                core = dsa.select_kernel(
+                    "attention", mode, signature, traits=traits, solution=pin
+                )
+                assert core.name == "flashinfer_batch_invariant_dsa_decode"
     if solution is None and prims:
         for _, mode, signature, traits, pin, _ in backend._sparse_leaf_probes():
             if mode in ("dsa_prefill", "dsa_decode"):

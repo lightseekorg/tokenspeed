@@ -83,6 +83,89 @@ from tokenspeed_kernel.thirdparty.deep_select import deep_select_alignment
 
 platform = current_platform()
 
+if platform.is_ascend_950 and has_optional_package("tile_kernels"):
+    from tokenspeed_kernel.thirdparty.ascend.paged_history import (
+        ascend_tile_load_global_histories,
+    )
+    from tokenspeed_kernel.thirdparty.ascend.swa_prefill import (
+        ascend_swa_decode,
+        ascend_swa_prefill,
+    )
+    from tokenspeed_kernel.thirdparty.ascend.tile_kernels import (
+        ascend_tile_index_query_rope_quant,
+    )
+
+    register_kernel(
+        "attention",
+        "dsv41_swa_prefill_rows",
+        name="ascend_tile_swa_prefill_rows",
+        solution="tile_kernels",
+        capability=CapabilityRequirement(vendors=frozenset({"ascend"})),
+        signatures=[format_signature(x=dense_tensor_format(torch.bfloat16))],
+        traits={"simd_input": frozenset({True})},
+        priority=Priority.SPECIALIZED,
+    )(ascend_swa_prefill)
+
+    register_kernel(
+        "attention",
+        "dsv41_swa_decode_rows",
+        name="ascend_tile_swa_decode_rows",
+        solution="tile_kernels",
+        capability=CapabilityRequirement(vendors=frozenset({"ascend"})),
+        signatures=[format_signature(x=dense_tensor_format(torch.bfloat16))],
+        traits={"simd_input": frozenset({True})},
+        priority=Priority.SPECIALIZED,
+    )(ascend_swa_decode)
+
+    register_kernel(
+        "attention",
+        "dsv41_load_global_histories",
+        name="ascend_tile_load_global_histories",
+        solution="tile_kernels",
+        capability=CapabilityRequirement(vendors=frozenset({"ascend"})),
+        signatures=[format_signature(x=dense_tensor_format(torch.uint8))],
+        traits={"compact_page": frozenset({True})},
+        priority=Priority.SPECIALIZED,
+    )(ascend_tile_load_global_histories)
+
+    register_kernel(
+        "attention",
+        "dsv41_index_query_rope_quant",
+        name="ascend_tile_index_query_rope_quant",
+        solution="tile_kernels",
+        capability=CapabilityRequirement(vendors=frozenset({"ascend"})),
+        signatures=[format_signature(x=dense_tensor_format(torch.bfloat16))],
+        priority=Priority.SPECIALIZED,
+    )(ascend_tile_index_query_rope_quant)
+
+
+if (
+    platform.is_ascend_950
+    and has_optional_package("deep_gemm")
+    and has_optional_package("tile_kernels")
+):
+    from tokenspeed_kernel.ops.attention.dsv41._deep_gemm.ascend import (
+        ascend_deep_gemm_dsv41_index_topk,
+    )
+
+    register_kernel(
+        "attention",
+        "dsv41_index_topk",
+        name="ascend_deep_gemm_dsv41_index_topk",
+        solution="deep_gemm",
+        capability=CapabilityRequirement(vendors=frozenset({"ascend"})),
+        signatures=frozenset({format_signature(x=dense_tensor_format(torch.bfloat16))}),
+        priority=Priority.SPECIALIZED,
+        traits={
+            "supports_selection_slots": frozenset({True}),
+            "writes_dense_prefill_slots": frozenset({True}),
+            "index_query_input_heads": frozenset(range(4, 65, 4)),
+            "index_k_format": frozenset({"mxfp4"}),
+            "index_shards": frozenset({1}),
+            "index_heads": frozenset(range(4, 65, 4)),
+        },
+    )(ascend_deep_gemm_dsv41_index_topk)
+
 if platform.is_blackwell and has_optional_package("deep_gemm"):
     prepare_cuda_toolkit_env()
     import deep_gemm
@@ -438,26 +521,61 @@ def _paged_scores(
     )
 
 
-def _pack_index_keys(cache, page_table, history_rows):
+def _pack_index_keys(cache, page_table, history_rows, index_metadata=None):
     """Gather each request history once into one packed key buffer.
 
     history_rows gives the consecutive query rows sharing one history. Returns
     (keys, scales) for all histories back to back, the flattened history page
     list they came from, and each row's int32 start.
-    Host ints only drive slicing and fills, so no host-device copy or sync.
+    Run boundaries reach the device through one pinned upload, or as host
+    slices and fills under CUDA graph capture; neither waits for the stream,
+    and geometry is cached within a shared IndexMetadata.
     """
     page_size = 64
-    span = page_table.shape[1] * page_size
-    starts = torch.empty(
-        page_table.shape[0], dtype=torch.int32, device=page_table.device
-    )
-    rows = []
-    first = 0
-    for run, count in enumerate(history_rows):
-        rows.append(page_table[first : first + 1])
-        starts[first : first + count].fill_(run * span)
-        first += count
-    pages = rows[0][0] if len(rows) == 1 else torch.cat(rows).reshape(-1)
+    columns = page_table.shape[1]
+    span = columns * page_size
+    device = page_table.device
+    entry = None if index_metadata is None else index_metadata.dense.get(columns)
+    if entry is None:
+        runs = len(history_rows)
+        if runs == 1:
+            pages = page_table[0]
+            starts = torch.zeros(page_table.shape[0], dtype=torch.int32, device=device)
+        else:
+            first_rows = []
+            first = 0
+            for count in history_rows:
+                first_rows.append(first)
+                first += count
+            if device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+                # Captured copies would re-read the host buffer on replay.
+                starts = torch.empty(
+                    page_table.shape[0], dtype=torch.int32, device=device
+                )
+                for run, (row, count) in enumerate(
+                    zip(first_rows, history_rows, strict=True)
+                ):
+                    starts[row : row + count].fill_(run * span)
+                pages = torch.cat([page_table[row : row + 1] for row in first_rows])
+                pages = pages.reshape(-1)
+            else:
+                host = torch.tensor(
+                    first_rows + list(history_rows),
+                    dtype=torch.int64,
+                    pin_memory=device.type == "cuda",
+                ).to(device, non_blocking=True)
+                pages = page_table.index_select(0, host[:runs]).reshape(-1)
+                starts = torch.repeat_interleave(
+                    torch.arange(
+                        0, runs * span, span, dtype=torch.int32, device=device
+                    ),
+                    host[runs:],
+                    output_size=page_table.shape[0],
+                )
+        if index_metadata is not None:
+            index_metadata.dense[columns] = (pages, starts)
+    else:
+        pages, starts = entry
     return gather_index_pages(cache, pages, page_size), pages, starts
 
 
@@ -496,8 +614,8 @@ def _dense_scores(
     traits={
         "native_indexer": frozenset({True}),
         "supports_selection_slots": frozenset({True}),
-        "supports_index_query_input": frozenset({True}),
-        "supports_prepared_index_query": frozenset({True}),
+        "index_query_input_heads": frozenset({32}),
+        "prepared_index_query_heads": frozenset({32}),
     },
     capability=CapabilityRequirement(
         min_arch_version=ArchVersion(10, 0),
@@ -601,7 +719,7 @@ def index_topk(
     key_offsets = None
     if dense:
         keys, history_pages, key_offsets = _pack_index_keys(
-            cache, page_table, history_rows
+            cache, page_table, history_rows, index_metadata
         )
     for begin in range(0, n, tile):
         end = min(begin + tile, n)
@@ -857,7 +975,7 @@ def _warmup_hopper_indexer(heads: int, device: torch.device, enable_pdl: bool) -
     )
     # The selector compiles on first use, which cannot happen inside a capture:
     # compile every cluster variant of both selection capacities up front.
-    row_select.warmup((_ROW_CAPACITY, _BLOCK_CAPACITY), device)
+    row_select.warmup((_ROW_CAPACITY, _BLOCK_CAPACITY), device, enable_pdl=enable_pdl)
 
 
 def _hopper_api(queries):
@@ -1255,7 +1373,9 @@ def index_candidates(index_q, weights, index_cache, table, visible, candidates, 
         )
 
         requests = torch.arange(table.shape[0], device=table.device, dtype=torch.int64)
-        pages, positions, lengths = compact_index_pages(table, requests, visible, 64)
+        pages, positions, lengths = compact_index_pages(
+            table, requests, visible, 64, query_group_size=1
+        )
         scores = _hopper_paged_scores(
             (queries,),
             index_cache,

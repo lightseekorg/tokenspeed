@@ -367,8 +367,6 @@ class PagedDSAScore:
             (SM90_WGMMA_M, self.n),  # N = queries_per_wg * heads
         )
 
-        # cute.slice_(mma_tiler_mnk, (None, 0, None))
-        # cute.append(a_smem_shape, self.stages)
         # k_smem_layout: [SM90_WGMMA_M, k, stages]
         k_smem_layout = sm90.make_smem_layout_a(
             LayoutEnum.ROW_MAJOR,

@@ -5,6 +5,18 @@ with 52 decoder layers: 9 full-attention layers and 43 sliding-window layers
 with a 512-token window. Use this recipe to serve Beam on supported NVIDIA
 hardware or AMD gfx950.
 
+## Launch the server
+
+Select your hardware and the features you need. For the 2-node NVIDIA
+configuration, also select the node: only `--node-rank` differs between the
+nodes. The builder prints the launch command and the request that verifies
+the server. Hardware without a command for this model is unavailable.
+
+<RecipeBuilder :models="['beam']" />
+
+Replace the checkpoint placeholders with local checkpoint paths. A ready
+server returns HTTP `200 OK` to the readiness request.
+
 ## Serve Beam on NVIDIA
 
 Beam's BF16, FP8, and NVFP4 checkpoints run with the same NVIDIA command. The
@@ -45,43 +57,20 @@ SM100 to SM103.
 
 ### Start and verify the NVIDIA replica
 
-The first start on a fresh machine tunes kernels for 30 to 45 minutes. Add
-`--engine-startup-timeout 5400` to the launch command for that start. Later
-starts reuse the caches.
+The first start on a fresh machine tunes kernels for 30 to 45 minutes. Turn on
+**First start on this machine** in the builder to add
+`--engine-startup-timeout 5400` for that start. Later starts reuse the caches.
 
-1. On both nodes, start the replica. Change only `--node-rank` between the two
-   commands, and point `--dist-init-addr` at node 0, the only rank that serves
-   the HTTP API. Replace `<beam-checkpoint-dir>` and
-   `<drafter-checkpoint-dir>` with the local checkpoint paths, and replace
-   `<node0-host>` with node 0's hostname or IP address:
+Start the replica on both nodes. Change only `--node-rank` between the two
+commands, and point `--dist-init-addr` at node 0, the only rank that serves the
+HTTP API. Replace `<beam-checkpoint-dir>` and `<drafter-checkpoint-dir>` with
+the local checkpoint paths, and replace `<node0-host>` with node 0's hostname
+or IP address.
 
-   ```bash
-   # node 0 (serves the HTTP API); node 1 runs it with --node-rank 1
-   ts serve --model <beam-checkpoint-dir> \
-     --nnodes 2 --node-rank 0 --nprocs-per-node 4 --world-size 8 \
-     --dist-init-addr <node0-host>:29000 \
-     --tensor-parallel-size 8 \
-     --dtype bfloat16 \
-     --max-model-len 1048576 \
-     --grammar-backend xgrammar \
-     --enable-mixed-batch --prefill-graph-max-tokens 8192 \
-     --speculative-algorithm DFLASH \
-     --speculative-draft-model-path <drafter-checkpoint-dir> \
-     --drafter-attention-backend trtllm \
-     --served-model-name reflection/Beam-1.0-501B-A23B-NVFP4 \
-     --host 0.0.0.0 --port 8000
-   ```
+Without `--served-model-name`, the API model ID is the full checkpoint path.
 
-   Without `--served-model-name`, the API model ID is the full checkpoint path.
-
-2. After startup completes on both nodes, query the readiness endpoint on node
-   0. Use the same `<node0-host>` value as in the launch command:
-
-   ```bash
-   curl --fail http://<node0-host>:8000/readiness
-   ```
-
-   A ready server returns HTTP `200 OK`.
+After startup completes on both nodes, query the readiness endpoint on node 0.
+Use the same `<node0-host>` value as in the launch command.
 
 ### NVIDIA execution behavior
 
@@ -121,7 +110,8 @@ Set reasoning effort to `low`, `medium` (the default), `high`, `xhigh`, or
 ### Increase the NVIDIA batch limit
 
 For batches above 160, or above 80 with the drafter, set all three scheduling
-and graph flags. For 512 requests, use these values:
+and graph flags. The **512-request batches** option in the builder sets these
+values:
 
 ```bash
 --max-num-seqs 512 \
@@ -148,46 +138,20 @@ checkpoint chat template.
 
 ### Start and verify the AMD server
 
-1. On the eight-GPU host, start the server. Replace
-   `<beam-fp8-checkpoint-dir>` with the FP8 target checkpoint path and
-   `<beam-dflash2-checkpoint-dir>` with the BF16 DFlash2 drafter checkpoint
-   path:
+Start the server on the eight-GPU host. Replace `<beam-fp8-checkpoint-dir>`
+with the FP8 target checkpoint path and `<beam-dflash2-checkpoint-dir>` with
+the BF16 DFlash2 drafter checkpoint path. After startup completes, query the
+readiness endpoint on the same host.
 
-   ```bash
-   ts serve --model <beam-fp8-checkpoint-dir> \
-     --tensor-parallel-size 8 --ep-size 1 \
-     --dtype bfloat16 --kv-cache-dtype bfloat16 \
-     --attention-backend mha --moe-backend gluon --all2all-backend none \
-     --sampling-backend triton_full --grammar-backend xgrammar \
-     --disable-tf32 --layer-boundary-norm unfused \
-     --max-model-len 262144 --max-num-seqs 16 --chunked-prefill-size 8192 \
-     --prefill-graph-max-tokens 8192 \
-     --max-cudagraph-capture-size 16 --cudagraph-capture-sizes 1 2 4 8 16 \
-     --gpu-memory-utilization 0.85 --disable-kvstore --disable-prefix-caching \
-     --enable-mixed-batch --speculative-algorithm DFLASH \
-     --speculative-draft-model-path <beam-dflash2-checkpoint-dir> \
-     --speculative-draft-model-quantization unquant \
-     --drafter-attention-backend mha \
-     --speculative-num-steps 15 --speculative-num-draft-tokens 16 \
-     --host 127.0.0.1 --port 8000
-   ```
-
-2. After startup completes, query the readiness endpoint on the same host:
-
-   ```bash
-   curl --fail http://127.0.0.1:8000/readiness
-   ```
-
-   A ready server returns HTTP `200 OK`.
-
-3. Before deployment, independently check raw generation, parsed chat and tool
-   APIs, numerical parity, and performance against your expected results.
+Before deployment, independently check raw generation, parsed chat and tool
+APIs, numerical parity, and performance against your expected results.
 
 ### Adjust the AMD target and memory budgets
 
-For a BF16 target, use its checkpoint and `--moe-backend triton` with the same
-attention, dtype, and unfused-boundary settings. Omit the speculative arguments
-for target-only decoding.
+For a BF16 target, select **BF16** as the target checkpoint in the builder. The
+command then uses the BF16 checkpoint and `--moe-backend triton` with the same
+attention, dtype, and unfused-boundary settings. For target-only decoding, turn
+off **Speculative decoding**, which omits the speculative arguments.
 
 The context and memory fraction in the example are starting budgets, not a
 capacity guarantee. Check the startup allocation for the chosen checkpoint and

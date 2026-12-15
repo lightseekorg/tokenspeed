@@ -50,30 +50,27 @@ def _committed_files() -> list[str]:
 def test_committed_file_is_wellformed(path):
     name = os.path.basename(path)
     assert name.startswith("gcn_arch=") and " " not in name
-    assert set(tuning.hipblaslt_file_validators(path)) == _STAMP_KEYS
-    entries = 0
-    with open(path) as f:
-        for line in f:
-            fields = line.rstrip("\n").split(",")
-            assert len(fields) in (3, 4), line
-            if fields[0] == "Validator":
-                continue
-            op, params, solution, ms = fields
-            assert op.startswith("GemmTunableOp_"), line
-            assert solution.startswith(("Gemm_Hipblaslt_", "Gemm_Rocblas_")), line
+    sections = tuning.hipblaslt_file_sections(path)
+    stamps = [stamp for stamp, _ in sections]
+    # One section per stack, all of one architecture.
+    assert all(set(stamp) == _STAMP_KEYS for stamp in stamps)
+    assert len({stamp["GCN_ARCH_NAME"] for stamp in stamps}) == 1
+    assert len({tuple(sorted(stamp.items())) for stamp in stamps}) == len(stamps)
+    for _, rows in sections:
+        assert rows
+        for row in rows:
+            op, params, solution, ms = row.split(",")
+            assert op.startswith("GemmTunableOp_"), row
+            assert solution.startswith(("Gemm_Hipblaslt_", "Gemm_Rocblas_")), row
             assert float(ms) > 0
-            entries += 1
-    assert entries > 0
 
 
 @pytest.mark.parametrize("path", _committed_files(), ids=os.path.basename)
 def test_committed_file_lists_each_gemm_once(path):
     # TunableOp keeps one of two rows for a GEMM, by file order.
-    with open(path) as f:
-        keys = [
-            tuple(line.split(",")[:2]) for line in f if not line.startswith("Validator")
-        ]
-    assert len(keys) == len(set(keys))
+    for _, rows in tuning.hipblaslt_file_sections(path):
+        keys = [tuple(row.split(",")[:2]) for row in rows]
+        assert len(keys) == len(set(keys))
 
 
 _GFX950 = "gfx950:sramecc+:xnack-"
@@ -90,7 +87,7 @@ def _gemm_keys(path) -> set[tuple[str, str]]:
     "arch_name, file, rows",
     [
         # Every gfx950 GPU, whatever name its driver reports, loads one file.
-        (_GFX950, "gcn_arch=gfx950.csv", 75),
+        (_GFX950, "gcn_arch=gfx950.csv", 1205),
         ("gfx942", None, 0),
     ],
 )
@@ -290,6 +287,53 @@ def test_online_tuning_stops_on_error():
             with tuning.hipblaslt_online_tuning():
                 raise RuntimeError("warmup failed")
     assert not fake.tuning and fake.rotating_mb == 0
+
+
+@pytest.fixture
+def _no_replayed():
+    saved = tuning._replayed
+    tuning._set_replayed(frozenset())
+    yield
+    tuning._set_replayed(saved)
+
+
+def test_default_solution_rows_are_not_replayed(tmp_path, _no_replayed):
+    # TunableOp records "Default" when no candidate beat the default
+    # solution; that GEMM runs the untuned default.
+    path = tmp_path / "tuned.csv"
+    _write_stamped(
+        path,
+        _GFX950,
+        (
+            "GemmTunableOp_BFloat16_TN,tuned,Gemm_Hipblaslt_1,0.01",
+            "GemmTunableOp_BFloat16_TN,default,Default,0.01",
+        ),
+    )
+    ((stamp, _),) = tuning.hipblaslt_file_sections(str(path))
+    fake = _FakeTunable(enabled=False, results=0)
+    with (
+        _patched_tunable(fake),
+        patch.object(torch.version, "hip", "7.2"),
+        patch.object(tuning, "_current_validators", return_value=stamp),
+        patch.object(tuning, "_read_section", return_value=True),
+    ):
+        assert tuning.load_hipblaslt_tuned_solutions(str(path))
+    assert tuning.replays_hipblaslt_tuned_solution("GemmTunableOp_BFloat16_TN", "tuned")
+    assert not tuning.replays_hipblaslt_tuned_solution(
+        "GemmTunableOp_BFloat16_TN", "default"
+    )
+
+
+def test_online_default_solutions_are_not_replayed(_no_replayed):
+    fake = _FakeTunable(enabled=False, results=0)
+    with _patched_tunable(fake):
+        with tuning.hipblaslt_online_tuning():
+            fake.results = [
+                ("op", "tuned", "Gemm_Rocblas_1", 1.0),
+                ("op", "default", "Default", 1.0),
+            ]
+    assert tuning.replays_hipblaslt_tuned_solution("op", "tuned")
+    assert not tuning.replays_hipblaslt_tuned_solution("op", "default")
 
 
 @pytest.mark.parametrize(

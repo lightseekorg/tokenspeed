@@ -23,7 +23,8 @@
 On node-local GPUs that run the LL exchange kernels: every byte value at sizes
 from one unit to the capacity, many calls through both parity slots, calls past
 the point a 32-bit epoch would wrap to the zeroed workspace's, graph replays
-with fresh inputs, the refusal vote and argument errors.
+with fresh inputs, the refusal vote and argument errors, and the owned-score
+region every rank reads in place.
 """
 
 from datetime import timedelta
@@ -73,6 +74,7 @@ def _exchange_matches_nccl(rank, size, rendezvous):
         device,
         cap_bytes=CAP_BYTES,
         float_cap_bytes=CAP_BYTES,
+        score_cap_bytes=0,
         timeout_ns=TIMEOUT_NS,
         eligible=True,
     )
@@ -133,6 +135,7 @@ def _graph_replays_fresh_inputs(rank, size, rendezvous):
         device,
         cap_bytes=CAP_BYTES,
         float_cap_bytes=CAP_BYTES,
+        score_cap_bytes=0,
         timeout_ns=TIMEOUT_NS,
         eligible=True,
     )
@@ -178,6 +181,7 @@ def _epochs_skip_zero(rank, size, rendezvous):
         device,
         cap_bytes=CAP_BYTES,
         float_cap_bytes=CAP_BYTES,
+        score_cap_bytes=0,
         timeout_ns=TIMEOUT_NS,
         eligible=True,
     )
@@ -209,6 +213,7 @@ def _refusals(rank, size, rendezvous):
         device,
         cap_bytes=CAP_BYTES,
         float_cap_bytes=CAP_BYTES,
+        score_cap_bytes=0,
         timeout_ns=TIMEOUT_NS,
         eligible=rank != 1,
     )
@@ -218,6 +223,7 @@ def _refusals(rank, size, rendezvous):
         device,
         cap_bytes=CAP_BYTES + 8,
         float_cap_bytes=CAP_BYTES,
+        score_cap_bytes=0,
         timeout_ns=TIMEOUT_NS,
         eligible=True,
     )
@@ -227,6 +233,7 @@ def _refusals(rank, size, rendezvous):
         device,
         cap_bytes=4096,
         float_cap_bytes=CAP_BYTES,
+        score_cap_bytes=0,
         timeout_ns=TIMEOUT_NS,
         eligible=True,
     )
@@ -249,6 +256,7 @@ def _refusals(rank, size, rendezvous):
         device,
         cap_bytes=CAP_BYTES,
         float_cap_bytes=0,
+        score_cap_bytes=0,
         timeout_ns=TIMEOUT_NS,
         eligible=True,
     )
@@ -264,6 +272,7 @@ def _refusals(rank, size, rendezvous):
             device,
             cap_bytes=CAP_BYTES,
             float_cap_bytes=CAP_BYTES * (1 + rank % 2),
+            score_cap_bytes=0,
             timeout_ns=TIMEOUT_NS,
             eligible=True,
         )
@@ -303,6 +312,7 @@ def _exchange_without_multicast(rank, size, rendezvous):
         device,
         cap_bytes=CAP_BYTES,
         float_cap_bytes=CAP_BYTES,
+        score_cap_bytes=0,
         timeout_ns=TIMEOUT_NS,
         eligible=True,
     )
@@ -360,3 +370,59 @@ def test_exchange_without_multicast_matches_nccl(tmp_path, monkeypatch):
     """Real rendezvous with multicast disabled falls back cleanly to unicast."""
     monkeypatch.setenv("TORCH_SYMM_MEM_DISABLE_MULTICAST", "1")
     _spawn(_exchange_without_multicast, tmp_path)
+
+
+def _ordinary_allocated(device) -> int:
+    """Bytes of live blocks in ordinary Torch CUDA allocator segments."""
+    return sum(
+        block["size"]
+        for segment in torch.cuda.memory_snapshot()
+        if segment["device"] == device.index
+        and tuple(segment["segment_pool_id"]) == (0, 0)
+        for block in segment["blocks"]
+        if block["state"] == "active_allocated"
+    )
+
+
+def _owned_score_region(rank, size, rendezvous):
+    device, group = _init(rank, size, rendezvous)
+    states = {}
+    allocated = {}
+    # The first state also compiles; the next two differ only in the region.
+    for score_cap in (-1, 0, 4096):
+        before = _ordinary_allocated(device)
+        states[score_cap] = create_ll_exchange_state(
+            group,
+            device,
+            cap_bytes=CAP_BYTES,
+            float_cap_bytes=CAP_BYTES,
+            score_cap_bytes=max(score_cap, 0),
+            timeout_ns=TIMEOUT_NS,
+            eligible=True,
+        )
+        allocated[score_cap] = _ordinary_allocated(device) - before
+    # The region and its address table take no ordinary allocator storage.
+    assert allocated[4096] == allocated[0], allocated
+    assert states[0].scores(16) is None
+    state = states[4096]
+    assert state.scores(4096 + 16) is None
+    local, peers = state.scores(4096)
+    local.copy_(torch.full((4096,), rank + 1, dtype=torch.uint8, device=device))
+    torch.cuda.synchronize(device)
+    dist.barrier(group=group)
+    # Every rank's address names that rank's scores: read through the peer's
+    # mapping at the same place, they hold the peer's bytes.
+    assert peers.shape == (size,) and peers.dtype == torch.int64
+    offset = local.data_ptr() - state.float_workspace.data_ptr()
+    for peer, (address, base) in enumerate(
+        zip(peers, state.float_handle.buffer_ptrs, strict=True)
+    ):
+        assert int(address) == base + offset
+        mapped = state.float_handle.get_buffer(peer, (4096,), torch.uint8, offset)
+        assert bool((mapped == peer + 1).all()), peer
+    dist.barrier(group=group)
+    dist.destroy_process_group()
+
+
+def test_owned_score_region_names_every_ranks_scores(tmp_path):
+    _spawn(_owned_score_region, tmp_path)

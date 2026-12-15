@@ -569,7 +569,12 @@ class CacheGroupRouter(AttentionBackend):
     def writeback_accepted_kv(self, accept_lengths):
         """Write accepted offloaded KV to Host and join before completion."""
         if self._offload_adapter is not None:
-            self._offload_adapter.engine.commit(accept_lengths)
+            self._offload_adapter.commit(accept_lengths)
+
+    def prepare_kv_release(self) -> None:
+        """Drop transient per-step offload tensors before kv_cache sleep."""
+        if self._offload_adapter is not None:
+            self._offload_adapter.clear_step_state()
 
     def invalidate_cache_residency(self, request_slots, *, stream):
         """Fence offloading streams and discard recycled slots' hot tags."""
@@ -960,7 +965,7 @@ class CacheGroupRouter(AttentionBackend):
         if out.dtype != GROUP_WRITE_SLOT_DTYPE:
             raise ValueError("draft write slots require an int64 destination")
         view = self.draft_history_view()
-        if view.table.is_cuda:
+        if view.table.is_cuda or view.table.device.type == "npu":
             from tokenspeed.runtime.execution.cache_loc_kernel import (
                 compute_out_cache_loc_uniform,
             )

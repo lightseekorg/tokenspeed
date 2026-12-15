@@ -208,6 +208,55 @@ class CopyObservation:
         }
 
 
+@dataclass(frozen=True, slots=True)
+class TransferObservation:
+    """One completed physical copy batch, including prerequisite and polling wait.
+
+    Payload bytes count KV/state-cache fields, excluding slot-state blob copies.
+    The interval is host-observed latency, not CUDA kernel execution time.
+    """
+
+    phase: str
+    operation_count: int
+    elapsed_ns: int
+    l2: CopyCounts
+    pool: CopyCounts
+
+    def payload(self) -> dict[str, object]:
+        """Return bounded scalar metadata without operation or request ID lists."""
+        return {
+            "kind": "host_transfer",
+            "phase": self.phase,
+            "operation_count": self.operation_count,
+            "elapsed_ns": self.elapsed_ns,
+            "l2_rows": self.l2.rows,
+            "l2_bytes": self.l2.bytes,
+            "pool_rows": self.pool.rows,
+            "pool_bytes": self.pool.bytes,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class TransferTiming:
+    """CPU-only timing metadata carried by the existing copy completion ACK."""
+
+    phase: str
+    operation_count: int
+    started_ns: int
+    l2: CopyCounts
+    pool: CopyCounts
+
+    def complete(self, completed_ns: int) -> TransferObservation:
+        """Freeze the latency at the successful event poll, before log export."""
+        return TransferObservation(
+            self.phase,
+            self.operation_count,
+            completed_ns - self.started_ns,
+            self.l2,
+            self.pool,
+        )
+
+
 class ObservationBatch(NamedTuple):
     """Frozen per-ACK records and loss count; neither retains device storage.
 
@@ -216,7 +265,7 @@ class ObservationBatch(NamedTuple):
         dropped: Observations refused while capturing this batch.
     """
 
-    records: tuple[CopyObservation, ...] = ()
+    records: tuple[CopyObservation | TransferObservation, ...] = ()
     dropped: int = 0
 
 
@@ -269,7 +318,7 @@ class CompletedObservations:
         if type(capacity) is not int or capacity < 0:
             raise ValueError("Observation capacity must be a nonnegative integer")
         self.capacity: int = capacity
-        self._records: deque[CopyObservation] = deque()
+        self._records: deque[CopyObservation | TransferObservation] = deque()
         self._dropped: int = 0
 
     @property

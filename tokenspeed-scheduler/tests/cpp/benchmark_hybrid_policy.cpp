@@ -31,7 +31,7 @@
 #include "cache/prefix/prefix_hasher.h"
 #include "cache_test_access.h"
 
-using namespace tokenspeed;
+using namespace tokenspeed;  // NOLINT(google-build-using-namespace): a standalone benchmark binary
 
 // Compare read-only admission plans on an unchanged populated checkpoint chain.
 // "blocked" has no reclaimable Host capacity; it measures migration/loss trials,

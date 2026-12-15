@@ -23,6 +23,13 @@
 use super::*;
 use crate::tests_support::NativeLibrary;
 
+mod prometheus_test {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/prometheus.rs"
+    ));
+}
+
 fn layout(base: Option<u64>) -> String {
     let mut value: serde_json::Value =
         serde_json::from_str(&crate::layout::contract::tests::wire()).unwrap();
@@ -62,13 +69,11 @@ fn shared(native: &NativeLibrary) -> Shared {
         },
         state: Mutex::new(State::default()),
         status_rank: 0,
-        failed_session_ttl: Duration::from_secs(30),
         metrics: None,
         layerwise: None,
         deferred: false,
         interval_fields: vec![],
         metadata_ready: Condvar::new(),
-        unsafe_retirement_timeout: None,
     }
 }
 
@@ -113,6 +118,46 @@ fn identical_registration_remains_idempotent() {
     register(&peer, "cache-a", "127.0.0.1:41001", 42001);
     register(&peer, "cache-a", "127.0.0.1:41001", 42001);
     assert_eq!(preallocate(&peer, "cache-a", 1), Ok(()));
+}
+
+#[test]
+fn local_sender_replacement_errors_leave_the_decode_route_available() {
+    let native = NativeLibrary::new();
+    let mut peer = shared(&native);
+    let session = "127.0.0.1:41001";
+    register(&peer, "old", session, 42001);
+    preallocate(&peer, "old", 7).unwrap();
+    let old = peer.state().registrations["old"].clone();
+    peer.write_copies(7, &old, &[]).unwrap();
+    register(&peer, "new", session, 42002);
+    preallocate(&peer, "new", 8).unwrap();
+    let new = peer.state().registrations["new"].clone();
+    let destinations = peer.state().destinations[&8].clone();
+
+    let mut engines = Vec::new();
+    while let Ok(engine) =
+        ts_mooncake::Engine::start(peer.transport.library.clone(), "local", "rdma", "")
+    {
+        engines.push(engine);
+    }
+    assert!(peer
+        .write_copies(8, &new, &[])
+        .unwrap_err()
+        .contains("did not start"));
+    assert!(peer.live_registrations(&destinations).is_ok());
+    drop(engines);
+
+    // The fixture supports eight regions per engine. A local failure to
+    // register the replacement sender's source must also leave D available.
+    Arc::get_mut(&mut peer.transport).unwrap().regions =
+        (0..9).map(|i| (0x1000 + i * 8, 8)).collect();
+    assert!(peer
+        .write_copies(8, &new, &[])
+        .unwrap_err()
+        .contains("registering"));
+    assert!(peer.live_registrations(&destinations).is_ok());
+    Arc::get_mut(&mut peer.transport).unwrap().regions.clear();
+    peer.write_copies(8, &new, &[]).unwrap();
 }
 
 #[test]
@@ -335,9 +380,16 @@ fn deferred_allocation_peer(
     let listener = ts_collective::Listener::bind("127.0.0.1").unwrap();
     let address = format!("127.0.0.1:{}", listener.port().unwrap());
     let mesh = Mesh::connect(0, listener, &[address], Duration::from_secs(2)).unwrap();
+    let queues = Arc::new(Vec::new());
+    let outbox = PrefillOutbox {
+        shared: shared.clone(),
+        queues: queues.clone(),
+        armed_steps: Arc::new(Mutex::new(0)),
+    };
     (
         PrefillPeer {
-            shared: shared.clone(),
+            shared,
+            queues,
             stop: Arc::new(AtomicBool::new(false)),
             bootstrap_timeout,
             order: Vec::new(),
@@ -347,12 +399,7 @@ fn deferred_allocation_peer(
             drain_logged_at: None,
             timeout_logged: false,
         },
-        PrefillOutbox {
-            shared,
-            queues: Arc::new(Vec::new()),
-            staged: Staged::default(),
-            armed_steps: Arc::new(Mutex::new(0)),
-        },
+        outbox,
         mesh,
         Group::new(0, vec![0], 0).unwrap(),
     )
@@ -412,9 +459,7 @@ fn announce_until_answered(
 /// length, then per series its key's length, the key padded to 8 bytes, its
 /// value and a timestamp).
 fn timeouts(native: &NativeLibrary) -> Vec<(String, f64)> {
-    let file = native
-        .path()
-        .with_file_name(format!("counter_{}.db", std::process::id()));
+    let file = prometheus_test::unique_process_file(native.path().parent().unwrap(), "counter");
     let Ok(bytes) = std::fs::read(file) else {
         return Vec::new();
     };

@@ -22,10 +22,11 @@
 the far end of a pool read exactly as the same rows of a small pool do.
 
 A TP8 GLM-5.3 rank holds 4.1M FP8 latent rows of 576 bytes per layer
-(2.36 GB), which the 32-key and 64-key cores address with unsigned 32-bit
-buffer offsets; a pool past 2**32 bytes takes 64-bit copies there. Each pool
-here is just past its bound and only its last pages are written, so the test
-stays cheap."""
+(2.36 GB), which the 32-key core, the 64-key prefill core, the 128-key
+decode core and the union prefill core address with unsigned 32-bit buffer
+offsets; a pool past 2**32 bytes takes 64-bit copies there. Each pool here is
+just past its bound and only its last pages are written, so the test stays
+cheap."""
 
 from __future__ import annotations
 
@@ -41,6 +42,9 @@ if not is_cdna4():
 from tokenspeed_kernel_amd.ops.gfx950.attention.dsa import (  # noqa: E402
     attention as gfx950_dsa,
 )
+from tokenspeed_kernel_amd.ops.gfx950.attention.dsa import (  # noqa: E402
+    union_prefill,
+)
 
 _DIM = 576
 _RANK = 512
@@ -49,15 +53,22 @@ _NOPE = 192
 _TOPK = 2048
 # Rows past a pool's addressing bound, then a few pages more.
 _FAR_ROWS = 4096
+# FP8 E4M3 (fn) NaN.
+_NAN_BYTE = 0x7F
 
 
 @pytest.fixture(scope="module", params=(2**31, 2**32), ids=("past-2^31", "past-2^32"))
 def far_pool(request):
     """A pool just past ``request.param`` bytes whose last pages hold random
-    latent rows, and those rows alone as a small pool."""
+    latent rows and the rest NaN bytes, and those rows alone as a small
+    pool."""
     rows = (request.param + _DIM - 1) // _DIM + _FAR_ROWS
     generator = torch.Generator(device="cuda").manual_seed(0)
-    pool = torch.empty((rows, _DIM), device="cuda", dtype=torch.float8_e4m3fn)
+    # The rows before the near ones hold FP8 NaN bytes, as a free or stale
+    # page may: no core may read a row its selection does not reach.
+    pool = torch.full((rows, _DIM), _NAN_BYTE, device="cuda", dtype=torch.uint8).view(
+        torch.float8_e4m3fn
+    )
     near = (
         torch.randn((_FAR_ROWS, _DIM), device="cuda", generator=generator) * 0.5
     ).to(torch.float8_e4m3fn)
@@ -127,4 +138,21 @@ def test_far_rows_project_as_near_rows(far_pool, tokens: int) -> None:
     gfx950_dsa.launch_gluon_dsa_decode_projected_value_gfx950(
         q, pool, _far(rows, pool), lens, pool.shape[0], *args, value_weight, out=out
     )
+    assert torch.equal(out.view(torch.int16), expected.view(torch.int16))
+
+
+@pytest.mark.parametrize("tokens", (1, 4, 33))
+def test_far_rows_read_as_near_rows_in_the_union_prefill(far_pool, tokens: int) -> None:
+    """The union core lists slots in first-selection order, which does not
+    depend on their values, so far rows reproduce the near result bit for
+    bit."""
+    pool, near = far_pool
+    q, rows, lens = _selection(tokens, seed=200 + tokens)
+    args = (_NOPE, _RANK, _ROPE, 1.0 / math.sqrt(_NOPE + _ROPE), 64)
+    kwargs = dict(
+        q_len_per_req=1, logit_cap=0.0, k_scale=1.0, return_lse=False, out=None
+    )
+    launch = union_prefill.launch_gluon_dsa_prefill_union_gfx950
+    expected = launch(q, near, None, rows, lens, _FAR_ROWS, *args, **kwargs)
+    out = launch(q, pool, None, _far(rows, pool), lens, pool.shape[0], *args, **kwargs)
     assert torch.equal(out.view(torch.int16), expected.view(torch.int16))

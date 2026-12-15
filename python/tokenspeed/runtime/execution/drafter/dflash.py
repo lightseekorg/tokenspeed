@@ -103,6 +103,8 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
     from tokenspeed.runtime.sampling.backends.base import SamplingBackend
 
+from tokenspeed_kernel.ops.dflash import ascend as _npu_dflash_ops
+
 logger = get_colorful_logger(__name__)
 
 
@@ -179,7 +181,13 @@ def _gqa_fused_kv_rows(layers) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
     attns = [layer.self_attn for layer in layers]
     return (
         [
-            attn.qkv_proj.weight[attn.q_size : attn.q_size + 2 * attn.kv_size]
+            # Non-DFlashAttention layers (e.g. lightweight test stubs in
+            # test_dflash2._GqaAttention) do not define kv_proj_weight().
+            (
+                attn.kv_proj_weight()
+                if hasattr(attn, "kv_proj_weight")
+                else attn.qkv_proj.weight[attn.q_size : attn.q_size + 2 * attn.kv_size]
+            )
             for attn in attns
         ],
         [attn.k_norm.weight for attn in attns],
@@ -1169,6 +1177,10 @@ class DFlash(BaseDrafter):
         super().on_target_weights_updated()
         self._restack_fused_kv_weights()
 
+    def _prepare_fused_kv_weight(self, weight: torch.Tensor) -> torch.Tensor:
+        """Prepare the stacked GQA K|V projection weight (hook for packed layouts)."""
+        return weight.contiguous()
+
     def _restack_fused_kv_weights(self) -> None:
         """Rewrite the stacked K|V projection rows and norm weights from the
         draft's current weights, in place: captured graphs read them."""
@@ -1185,7 +1197,8 @@ class DFlash(BaseDrafter):
         else:
             weight_rows, norm_rows = _gqa_fused_kv_rows(layers)
             self._fused_kv_flat_weight = bind_or_copy(
-                self._fused_kv_flat_weight, torch.cat(weight_rows, dim=0)
+                self._fused_kv_flat_weight,
+                self._prepare_fused_kv_weight(torch.cat(weight_rows, dim=0)),
             )
         self._fused_kv_k_norm_weight = bind_or_copy(
             self._fused_kv_k_norm_weight, torch.stack(norm_rows, dim=0)
@@ -1275,12 +1288,37 @@ class DFlash(BaseDrafter):
             self._fused_kv_n_layers = n_layers
             self._fused_kv_layer_out_dim = 2 * kv_size
 
+            k_buffers = [
+                self.token_to_kv_pool.get_key_buffer(layer.self_attn.attn.layer_id)
+                for layer in layers
+            ]
+            v_buffers = [
+                self.token_to_kv_pool.get_value_buffer(layer.self_attn.attn.layer_id)
+                for layer in layers
+            ]
+            if self.device.type == "npu":
+                ws_dtype = self.draft_model_runner.model.fc.weight.dtype
+                if not _npu_dflash_ops.supports_dflash_kv_scatter_npu(
+                    kv_dtype=ws_dtype,
+                    cache_dtype=k_buffers[0].dtype,
+                    head_dim=head_dim,
+                    rotary_dim=rotary_dim,
+                    require_op=True,
+                ):
+                    logger.info(
+                        "DFLASH fused KV materialization disabled: AscendC KV scatter "
+                        "op is unavailable or does not support this geometry."
+                    )
+                    return
+
             kv_weight_rows, k_norm_rows = _gqa_fused_kv_rows(layers)
             eps_values = [
                 float(layer.self_attn.k_norm.variance_epsilon) for layer in layers
             ]
 
-            self._fused_kv_flat_weight = torch.cat(kv_weight_rows, dim=0).contiguous()
+            self._fused_kv_flat_weight = self._prepare_fused_kv_weight(
+                torch.cat(kv_weight_rows, dim=0)
+            )
             self._fused_kv_k_norm_weight = torch.stack(k_norm_rows, dim=0).contiguous()
             self._fused_kv_eps = torch.tensor(
                 eps_values, dtype=torch.float32, device=self.device
@@ -1291,14 +1329,8 @@ class DFlash(BaseDrafter):
                 cos_sin_cache = cos_sin_cache.to(self.device)
             self._fused_kv_cos_sin_cache = cos_sin_cache
 
-            self._fused_kv_k_buffers = [
-                self.token_to_kv_pool.get_key_buffer(layer.self_attn.attn.layer_id)
-                for layer in layers
-            ]
-            self._fused_kv_v_buffers = [
-                self.token_to_kv_pool.get_value_buffer(layer.self_attn.attn.layer_id)
-                for layer in layers
-            ]
+            self._fused_kv_k_buffers = k_buffers
+            self._fused_kv_v_buffers = v_buffers
 
             _get_kv_buffer_ptrs(self._fused_kv_k_buffers, self._fused_kv_v_buffers)
 
@@ -1656,6 +1688,19 @@ class DFlash(BaseDrafter):
     ) -> torch.Tensor:
         return self._draft_native(current_tokens, base_ctx=base_ctx)
 
+    def _prepare_first_layer_inputs(
+        self, block_ids: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Build first-layer embeddings and optional pre-zeroed residual."""
+        bs = int(block_ids.shape[0])
+        input_embeds = self._first_layer_embeds(block_ids.reshape(-1))
+        if self.mask_embedding_partial is not None:
+            # Row 0 is the anchor; every later row is the mask token.
+            input_embeds.view(bs, self.draft_query_width, -1)[:, 1:].copy_(
+                self.mask_embedding_partial
+            )
+        return input_embeds, None
+
     @nvtx_range("dflash_native_draft", color="purple")
     def _draft_native(
         self,
@@ -1683,9 +1728,7 @@ class DFlash(BaseDrafter):
             )
 
         is_capturing = is_current_stream_capturing(block_positions.device)
-        # MLA block rows are all decode rows. Treating them as extends makes
-        # MLA backends slice the entire block out of their decode metadata.
-        metadata_num_extends = 0 if self.attention_kind == "kimi_mla" else bs
+        metadata_num_extends = self._block_num_extends(bs)
         if not is_capturing:
             # Same unified refresh the wrapper's decode path uses; a captured
             # graph instead re-derives the block-end seq_lens in-graph.
@@ -1713,21 +1756,20 @@ class DFlash(BaseDrafter):
         ctx = self._block_context(bs, metadata_num_extends)
 
         flat_ids = block_ids.reshape(-1)
-        input_embeds = self._first_layer_embeds(flat_ids)
-        if self.mask_embedding_partial is not None:
-            # Row 0 is the anchor; every later row is the mask token.
-            input_embeds.view(bs, self.draft_query_width, -1)[:, 1:].copy_(
-                self.mask_embedding_partial
-            )
+        input_embeds, residual = self._prepare_first_layer_inputs(block_ids)
+
+        forward_kwargs: dict[str, Any] = {
+            "ctx": ctx,
+            "input_ids": flat_ids,
+            "positions": block_positions.reshape(-1),
+            "captured_hidden_states": None,
+            "input_embeds": input_embeds,
+        }
+        if residual is not None:
+            forward_kwargs["residual"] = residual
 
         with torch.inference_mode():
-            logits_output = self.draft_model_runner.forward(
-                ctx=ctx,
-                input_ids=flat_ids,
-                positions=block_positions.reshape(-1),
-                captured_hidden_states=None,
-                input_embeds=input_embeds,
-            )
+            logits_output = self.draft_model_runner.forward(**forward_kwargs)
 
         draft_hidden = logits_output.hidden_states
         if draft_hidden is None:
@@ -1820,6 +1862,12 @@ class DFlash(BaseDrafter):
                 hidden, self.block_ids_buf[:0], self.next_tokens_buf[:0], base_ctx=ctx
             )
 
+    def _block_num_extends(self, bs: int) -> int:
+        """The block forward's extend count, the same in every round."""
+        # MLA block rows are all decode rows. Treating them as extends makes
+        # MLA backends slice the entire block out of their decode metadata.
+        return 0 if self.attention_kind == "kimi_mla" else bs
+
     def _block_context(self, bs: int, num_extends: int) -> ForwardContext:
         """The block forward's context: ``bs`` requests of the draft query width."""
         return ForwardContext(
@@ -1905,10 +1953,7 @@ class DFlash(BaseDrafter):
                 require_full_vocab=True,
             )
             block_logits = logits.view(num_steps, bs, logits.shape[-1])
-        for step in range(num_steps):
-            next_tokens[:, step + 1].copy_(
-                sampler.propose(block_logits[step], step=step)
-            )
+        sampler.propose(block_logits, step=0, out=next_tokens[:, 1:])
 
     # ------------------------------------------------------------------
     # Prefill-round block graphs
@@ -1917,18 +1962,14 @@ class DFlash(BaseDrafter):
     def _block_graphs_supported(self) -> bool:
         """Whether a pure extend round can replay its block draft as a graph.
 
-        The block rows of an MLA draft are decode rows whatever the round
+        The block forward reads the draft's decode metadata whatever the round
         (``_draft_native``), so one graph per request count serves every
         prefill round of that count. Every rank running the drafter's
         collectives must reach the same replay decision: attention DP decides
         per rank, and pipeline stages are not validated.
         """
         mapping = self.draft_model_runner.mapping
-        return (
-            self.attention_kind == "kimi_mla"
-            and mapping.attn.dp_size == 1
-            and mapping.pp_size == 1
-        )
+        return mapping.attn.dp_size == 1 and mapping.pp_size == 1
 
     @override
     def extend_graph_plan(
@@ -1987,12 +2028,13 @@ class DFlash(BaseDrafter):
         observer: AbstractContextManager[None],
     ) -> _BlockGraph:
         """Warm up and capture the block draft for ``bs`` requests."""
-        ctx = self._block_context(bs, 0)
+        ctx = self._block_context(bs, self._block_num_extends(bs))
         current_tokens = self.block_ids_buf[:bs, 0]
         cap = BreakableCapture(
             pool=self._block_graph_pool,
             stream=capture.stream,
             handoff_storage=self._block_graph_handoffs,
+            memory_saver_adapter=capture.memory_saver_adapter,
             run_segments_while_capturing=True,
         )
         cap.stream.wait_stream(torch.cuda.current_stream())
@@ -2031,7 +2073,7 @@ class DFlash(BaseDrafter):
             seq_lens_after,
             forward_mode=ForwardMode.DECODE,
             block_tables=self.round_block_tables,
-            num_extends=0,
+            num_extends=self._block_num_extends(bs),
             for_graph_replay=True,
         )
 

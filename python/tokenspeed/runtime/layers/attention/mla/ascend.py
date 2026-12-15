@@ -335,7 +335,7 @@ class FusedMLADecode:
         attended = result.transpose(0, 1)
         if layer.head_tp_exchanges(ctx):
             attended = attended.contiguous()
-        layer.project_attended_heads(attended, ctx, output, gate=None)
+        layer.project_attended_heads(attended, ctx, output, gate=None, output_fp8=None)
         return layer.o_proj(output)[0]
 
 

@@ -1,5 +1,5 @@
 <a id="inkling-2"></a>
-# Serve Inkling 2 on NVIDIA or AMD
+# Inkling 2
 
 Serve Inkling 2 Small or Inkling 2 Mini with the bundled DSpark draft on a
 validated four-GPU configuration.
@@ -14,14 +14,28 @@ Before you start, make sure that you have:
   - Inkling 2 Small: `thinkingmachines/Inkling-2-Small`.
   - Inkling 2 Mini: `thinkingmachines/Inkling-2-Mini`.
 - One of the validated hardware configurations:
-  - Inkling 2 Small on NVIDIA: four B300 GPUs.
-  - Inkling 2 Small on AMD: four MI350X GPUs.
-  - Inkling 2 Mini on AMD: four MI350X GPUs.
+
+  | Model | Hardware |
+  | --- | --- |
+  | Inkling 2 Small | Four B300 GPUs, or four MI350X GPUs |
+  | Inkling 2 Mini | Four MI350X GPUs |
 
 The first start on a machine autotunes kernel tactics, which takes about 10
 minutes on four B300 GPUs. The results are saved under
 `~/.cache/tokenspeed/flashinfer-autotune`, so later starts with the same layout
 come up in about 80 seconds.
+
+## Launch the server
+
+Select the model, your hardware, and the features you need. The builder prints
+the launch command and the request that verifies the server. Hardware without
+a command for the selected model is unavailable.
+
+<RecipeBuilder :models="['inkling-2-small', 'inkling-2-mini']" />
+
+The commands contain complete checkpoint IDs and parameter values, so you don't
+need to replace any placeholders. After `ts serve` reports ready,
+[verify server readiness](#verify-server-readiness).
 
 ## Serve Inkling 2 Small
 
@@ -32,35 +46,10 @@ directory, so `--speculative-algorithm DSPARK` needs no draft path. The
 checkpoint sets the draft width to seven proposals per round. `ts serve` selects
 the `inkling2` reasoning and tool-call parsers.
 
-1. Optional: To serve JSON requests that use `response_format`, add
-   `--grammar-backend xgrammar` to your launch command. Requests without a
-   schema decode as fast as they do without a grammar backend.
-2. On the serving host, start Inkling 2 Small with the command that matches your
-   hardware. The commands contain complete checkpoint IDs and parameter values,
-   so you don't need to replace any placeholders.
-
-   **NVIDIA: four B300 GPUs**
-
-   ```bash
-   TRITON_USE_SLP_VECTORIZER=1 ts serve thinkingmachines/Inkling-2-Small \
-       --tp 4 --ep-size 4 --mm-encoder-tp-mode data \
-       --max-model-len 1048552 --sampling-backend triton \
-       --kv-cache-dtype mxfp8 --speculative-algorithm DSPARK
-   ```
-
-   **AMD: four MI350X GPUs**
-
-   ```bash
-   ts serve thinkingmachines/Inkling-2-Small \
-       --tp 4 --ep-size 4 --mm-encoder-tp-mode data \
-       --max-model-len 1048552 --sampling-backend triton \
-       --attention-backend triton --drafter-attention-backend triton \
-       --mm-attention-backend triton_attn \
-       --speculative-algorithm DSPARK
-   ```
-
-3. After `ts serve` reports ready, [verify server
-   readiness](#verify-server-readiness).
+To serve JSON requests that use `response_format`, turn on
+**JSON response_format** in the builder, which adds
+`--grammar-backend xgrammar`. Requests without a schema decode as fast as they
+do without a grammar backend.
 
 ### Small configuration and performance
 
@@ -104,23 +93,6 @@ As with Inkling 2 Small, the DSpark draft ships in the same directory, and
 `ts serve` selects the `inkling2` reasoning parser. The checkpoint sets no draft
 width, so DSpark proposes three tokens per round.
 
-1. On a host with four MI350X GPUs, start Inkling 2 Mini. The command contains
-   the complete checkpoint ID and parameter values, so you don't need to replace
-   any placeholders:
-
-   ```bash
-   ts serve thinkingmachines/Inkling-2-Mini \
-       --tp 4 --ep-size 4 --mm-encoder-tp-mode data \
-       --max-model-len 262120 --sampling-backend triton \
-       --attention-backend triton --drafter-attention-backend triton \
-       --mm-attention-backend triton_attn \
-       --speculative-algorithm DSPARK --decode-monokernel \
-       --cudagraph-capture-sizes 1 2 4 8 16 32 64
-   ```
-
-2. After `ts serve` reports ready, [verify server
-   readiness](#verify-server-readiness).
-
 ### Mini configuration
 
 The AMD command for Inkling 2 Mini changes three settings from the Inkling 2
@@ -156,14 +128,8 @@ sequence-parallel prefill. A PD prefill server must pass
 After startup, `ts serve` prints a `ts serve ready` message with the gateway
 URL. To confirm that the engine has registered with the gateway, request the
 readiness endpoint. If you set `--host` or `--port`, replace the loopback
-address and port with values that reach your gateway:
-
-```bash
-curl --silent --show-error \
-  --output /dev/null \
-  --write-out '%{http_code}\n' \
-  http://127.0.0.1:8000/readiness
-```
+address and port in the builder's verification request with values that reach
+your gateway.
 
 When the server is ready, the command prints `200`:
 

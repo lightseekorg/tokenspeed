@@ -98,6 +98,7 @@ def test_hybrid_moe_dispatches_from_actual_topk_format(
         ),
         num_global_tokens=2,
         max_num_tokens_per_gpu=2,
+        routing_staged=False,
     )
     layer(
         hidden_states,
@@ -108,6 +109,7 @@ def test_hybrid_moe_dispatches_from_actual_topk_format(
         ),
         num_global_tokens=2,
         max_num_tokens_per_gpu=2,
+        routing_staged=False,
     )
 
     assert bypassed_output.dtype == hidden_states.dtype
@@ -181,6 +183,9 @@ def test_moe_layer_builds_ep8_local_expert_partition(
     assert layer.ep_size == 8
     assert layer.activation_situ_beta == 4.0
     assert layer.activation_situ_linear_beta == 25.0
+    # Kimi K3 experts are bias-free: the fields exist and are None.
+    assert layer.w13_weight_bias is None
+    assert layer.w2_weight_bias is None
     assert captured["spec"].num_local_experts == 112
     assert captured["plan"]["a2a_backend"] == "none"
     assert captured["spec"].a2a_backend == "none"
@@ -361,6 +366,7 @@ def test_kernel_routing_rejects_missing_logits(monkeypatch) -> None:
             ),
             num_global_tokens=1,
             max_num_tokens_per_gpu=1,
+            routing_staged=False,
         )
     apply.assert_not_called()
 
@@ -512,10 +518,20 @@ def test_deferred_routes_carry_the_precomputed_weights(monkeypatch) -> None:
         None,
     )
     expected = layer(
-        x, routes, num_global_tokens=5, max_num_tokens_per_gpu=5, do_finalize=True
+        x,
+        routes,
+        num_global_tokens=5,
+        max_num_tokens_per_gpu=5,
+        do_finalize=True,
+        routing_staged=False,
     )
     gemm2_out, weights, expanded_idx = layer(
-        x, routes, num_global_tokens=5, max_num_tokens_per_gpu=5, do_finalize=False
+        x,
+        routes,
+        num_global_tokens=5,
+        max_num_tokens_per_gpu=5,
+        do_finalize=False,
+        routing_staged=False,
     )
     assert weights is routes.topk_weights
     actual = moe_finalize_fuse_shared(

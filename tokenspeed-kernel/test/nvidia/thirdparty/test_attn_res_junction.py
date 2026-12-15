@@ -24,7 +24,8 @@ One launch must leave the residual and the mixed input exactly as the plain BT
 all-reduce followed by ``attn_res_fwd_packed`` does: with and without a delta,
 for 1 to 12 sources, on both sides of the payload threshold, the resident-grid
 size and the mailbox capacity, eagerly and in replayed graphs that alternate
-the parities. Run with 8 ranks, for example ``torchrun --nproc-per-node=8`` or
+the parities. Before a block-write layer the sum lands in its snapshot slot, as
+the BT all-reduce and the snapshot copy leave it. Run with 8 ranks, for example ``torchrun --nproc-per-node=8`` or
 one srun task per GPU with WORLD_SIZE, RANK, LOCAL_RANK, MASTER_ADDR and
 MASTER_PORT set.
 """
@@ -40,6 +41,7 @@ from tokenspeed_kernel.ops.communication.allreduce_fusion import (
     all_reduce_supported,
     create_all_reduce_workspace,
 )
+from tokenspeed_kernel.ops.residual import attn_res_fwd
 from tokenspeed_kernel.thirdparty.cuda.attn_res import (
     AttnResJunction,
     attn_res_fwd_packed,
@@ -205,3 +207,57 @@ def test_captured_junctions_replay(workspace, junction, rows, sources):
             what = f"replay {replay}, junction {k} at {rows} rows"
             _agree(_same_bits(layers[k], residual), f"residual of {what}")
             _agree(_same_bits(outs[k], mixed), f"mix of {what}")
+
+
+@pytest.mark.parametrize("rows", [THRESHOLD_ROWS, 2 * SMS + 1, CAPACITY])
+@pytest.mark.parametrize("sources", [1, 2, 9, 12])
+def test_junction_writes_the_block_snapshot(workspace, junction, rows, sources):
+    blocks, _, weights, partial = _inputs(rows, sources, 20 * rows + sources)
+    valid = sources - 1
+    # The write slot and the slot past it hold values the junction must neither read nor keep.
+    unused = torch.randn((2, rows, H), device=blocks.device).to(torch.bfloat16)
+    storage = torch.cat((blocks, unused))
+    reduced = all_reduce(partial, workspace, torch.empty_like(partial))
+    # The separate path: BT, the mix, then the snapshot copy.
+    mixed = attn_res_fwd_packed(
+        reduced[:, None],
+        blocks[:, :, None],
+        weights[0],
+        weights[1],
+        EPS,
+        out_norm_weight=weights[2],
+        num_blocks=valid,
+    )[:, 0]
+    expected = storage.clone()
+    expected[valid] = reduced
+    # Where no junction serves, the registry's CUDA AttnRes writes the same snapshot.
+    registry = storage.clone()
+    registry_mixed = attn_res_fwd(
+        reduced.clone(),
+        registry,
+        weights[0],
+        weights[1],
+        EPS,
+        out_norm_weight=weights[2],
+        num_valid_blocks=valid,
+        block_write_idx=valid,
+    )
+    torch.cuda.synchronize()
+    _agree(_same_bits(registry, expected), f"registry snapshot at {rows} rows")
+    _agree(_same_bits(registry_mixed, mixed), f"registry mix at {rows} rows")
+    for parity in (0, 1):
+        written = storage.clone()
+        out = junction(
+            partial,
+            parity,
+            written[valid],
+            False,
+            written[:valid],
+            valid,
+            *weights,
+            EPS,
+        )
+        torch.cuda.synchronize()
+        what = f"{rows} rows, {sources} sources, parity {parity}"
+        _agree(_same_bits(written, expected), f"snapshots at {what}")
+        _agree(_same_bits(out, mixed), f"mix at {what}")

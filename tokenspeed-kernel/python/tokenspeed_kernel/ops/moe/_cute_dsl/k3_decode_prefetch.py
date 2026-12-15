@@ -39,6 +39,8 @@ MIB = 1 << 20
 OPROJ_DOWN = "3-7:1"
 # Rows whose attention prefetches its o-projection and the MoE layer's BF16 weights.
 ATTENTION_MOE = {"kda": "5-8:1", "mla": "8:1"}
+# The ATTENTION_MOE launch's one-warp CTAs.
+ATTENTION_MOE_GRID = 32
 # Next attention's weights once the routed experts launch: MiB cap or cap.carveout.
 NEXT_ATTENTION = "1:96.100,2-3:96,4-7:64,8:32"
 # Rows whose routed experts prefetch the next attention's weights in-kernel: MiB cap.
@@ -55,13 +57,20 @@ def oproj_down_batches(served: tuple[int, ...]) -> tuple[int, ...]:
     return _turned_on(OPROJ_DOWN, served)
 
 
-def attention_moe_batches(mla: bool, served: tuple[int, ...]) -> tuple[int, ...]:
+def attention_moe_batches(
+    mla: bool, served: tuple[int, ...], free: dict[int, int]
+) -> tuple[int, ...]:
     """The ``served`` row counts with an ``ATTENTION_MOE`` prefetch.
 
     At those row counts the MLA (or KDA) attention prefetches its o-projection
-    and the MoE layer's BF16 weights.
+    and the MoE layer's BF16 weights. ``free`` maps a row count to the SMs left
+    beside the attention core and the o-projection producer it launches. Where
+    those SMs hold the whole prefetch, the producer loads its weights beside the
+    core at the same time, and the prefetch only takes HBM bandwidth from those
+    loads: such row counts take no prefetch. Row counts without an entry keep it.
     """
-    return _turned_on(ATTENTION_MOE["mla" if mla else "kda"], served)
+    turned_on = _turned_on(ATTENTION_MOE["mla" if mla else "kda"], served)
+    return tuple(b for b in turned_on if free.get(b, 0) < ATTENTION_MOE_GRID)
 
 
 def next_attention_groups(

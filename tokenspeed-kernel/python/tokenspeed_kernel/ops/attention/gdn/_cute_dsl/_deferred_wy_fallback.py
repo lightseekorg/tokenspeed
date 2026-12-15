@@ -76,11 +76,19 @@ def _product(a, b, lane: Int32):
 
 
 class GdnDeferredWYStridedKernel:
-    def __init__(self, heads: int, vheads: int, normalize: bool, enable_pdl: bool):
+    def __init__(
+        self,
+        heads: int,
+        vheads: int,
+        normalize: bool,
+        enable_pdl: bool,
+        prepared_lengths: bool,
+    ):
         self.heads = heads
         self.vheads = vheads
         self.normalize = normalize
         self.enable_pdl = enable_pdl
+        self.prepared_lengths = prepared_lengths
 
     @cute.jit
     def __call__(
@@ -167,19 +175,28 @@ class GdnDeferredWYStridedKernel:
         old_bank, old_row = Int32(0), Int32(0)
         if code >= 0 and idx > 0:
             old_bank, old_row = code // capacity, code % capacity
-            if (
-                Int64(
-                    pages[
-                        Int64(old_bank) * page_bank_stride + page_layer_offset + old_row
-                    ]
-                )
-                == idx
-            ):
-                accepted = Int32(steps[code])
+            if cutlass.const_expr(self.prepared_lengths):
+                accepted = Int32(steps[batch])
                 if accepted < 0:
                     accepted = Int32(0)
                 if accepted > 4:
                     accepted = Int32(4)
+            else:
+                if (
+                    Int64(
+                        pages[
+                            Int64(old_bank) * page_bank_stride
+                            + page_layer_offset
+                            + old_row
+                        ]
+                    )
+                    == idx
+                ):
+                    accepted = Int32(steps[code])
+                    if accepted < 0:
+                        accepted = Int32(0)
+                    if accepted > 4:
+                        accepted = Int32(4)
         old_base = (
             Int64(old_bank) * payload_bank_stride
             + payload_layer_offset

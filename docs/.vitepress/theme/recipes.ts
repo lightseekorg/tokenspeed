@@ -1,8 +1,25 @@
 // Launch configurations for the model recipe command builder.
 //
-// Every command here mirrors a launch command in docs/recipes/*.md. Keep the
-// two in sync: change the recipe page first, then the matching entry here.
-// `args` holds one flag per entry so options can replace or remove a flag.
+// The builder on each recipe page is the only place a launch command is
+// written down; the page explains the configuration around it. `args` holds
+// one flag per entry so options can replace or remove a flag.
+//
+// test/ci_system/test_eval_configs.py reads the Kimi K3.1 Pro MI355X entry
+// and fails when it drifts from the CI jobs that serve the same command.
+
+/**
+ * Hardware the builder offers, in display order. A model lists a platform
+ * only when one of its configurations has a command for it; the builder
+ * shows the others as unavailable.
+ */
+export const platforms = [
+  { id: "gb200", label: "GB200", vendor: "NVIDIA", covers: "GB200 and B200 (SM100)" },
+  { id: "gb300", label: "GB300", vendor: "NVIDIA", covers: "GB300 and B300 (SM103)" },
+  { id: "vera-rubin", label: "Vera Rubin", vendor: "NVIDIA", covers: "Vera Rubin (SM107)" },
+  { id: "mi355x", label: "MI355X", vendor: "AMD", covers: "MI355X and MI350X (gfx950)" }
+] as const;
+
+export type Platform = (typeof platforms)[number]["id"];
 
 export interface Effect {
   /** Flags to add, or to replace in place when the flag is already present. */
@@ -34,12 +51,17 @@ export interface Option {
   default: string;
   /** Show the option only while another option has this value. */
   when?: Record<string, string>;
+  /** Show the option only on these platforms. Defaults to all of the variant's. */
+  platforms?: Platform[];
 }
 
 export interface Variant {
   id: string;
-  vendor: "NVIDIA" | "AMD" | "Ascend" | "NVIDIA or AMD";
-  hardware: string;
+  /** Platforms this command runs on. */
+  platforms: Platform[];
+  /** GPU count and node layout, such as "2 nodes × 4 GPUs". */
+  topology: string;
+  /** What sets this configuration apart: checkpoint format, draft, or layout. */
   weights: string;
   nodes?: number;
   bin: string;
@@ -52,8 +74,6 @@ export interface Variant {
   options?: Option[];
   verify: string;
   notes?: string[];
-  /** Section of the recipe page that documents this command. */
-  section?: string;
 }
 
 export interface Recipe {
@@ -118,6 +138,12 @@ const kimiK31NvidiaArgs = [
   "--drafter-attention-backend mha",
   "--host 0.0.0.0",
   "--port 8000"
+];
+
+const kimiK31MultiNodeArgs = [
+  "--nnodes 2",
+  "--node-rank 0",
+  "--dist-init-addr <first-node>:<port>"
 ];
 
 const kimiK31DsparkOff = speculativeOff(
@@ -191,8 +217,8 @@ export const recipes: Recipe[] = [
     variants: [
       {
         id: "tp8",
-        vendor: "NVIDIA or AMD",
-        hardware: "8 GPUs",
+        platforms: ["gb200", "gb300", "mi355x"],
+        topology: "8 GPUs",
         weights: "MXFP4 MoE",
         bin: "tokenspeed serve",
         model: "deepseek-ai/DeepSeek-V4.1-Flash",
@@ -234,16 +260,6 @@ export const recipes: Recipe[] = [
             on: { set: ["--speculative-algorithm DSPARK"] }
           },
           {
-            id: "fp8act",
-            label: "FP8 MoE activations (Hopper)",
-            help: "W4A8 MXFP4 experts. Faster, at a few percent of relative error on expert outputs.",
-            default: "off",
-            on: {
-              set: ["--moe-mxfp4-fp8-activation"],
-              note: "Opt-in: confirm accuracy on GSM8K or a similar check before relying on it."
-            }
-          },
-          {
             id: "blacklist",
             label: "Allow masked token IDs",
             help: "Lets BOS, PAD, and image control tokens be sampled.",
@@ -251,8 +267,7 @@ export const recipes: Recipe[] = [
             on: { set: ["--disable-deepseek-v41-token-blacklist"] }
           }
         ],
-        verify: "curl --fail --silent --show-error http://127.0.0.1:8000/readiness",
-        section: "start-the-server"
+        verify: "curl --fail --silent --show-error http://127.0.0.1:8000/readiness"
       }
     ]
   },
@@ -264,8 +279,8 @@ export const recipes: Recipe[] = [
     variants: [
       {
         id: "nvidia",
-        vendor: "NVIDIA",
-        hardware: "8 GPUs",
+        platforms: ["gb200", "gb300"],
+        topology: "8 GPUs",
         weights: "Base checkpoint",
         bin: "ts serve",
         model: "zai-org/GLM-5.3",
@@ -282,13 +297,12 @@ export const recipes: Recipe[] = [
           "--speculative-algorithm MTP",
           "--speculative-num-steps 3"
         ],
-        verify: readiness,
-        section: "serve-on-nvidia"
+        verify: readiness
       },
       {
         id: "amd",
-        vendor: "AMD",
-        hardware: "8× MI350X / MI355X",
+        platforms: ["mi355x"],
+        topology: "8 GPUs",
         weights: "Quark MXFP4",
         bin: "ts serve",
         model: "amd/GLM-5.3-Quark-MXFP4-AttnFP8",
@@ -309,8 +323,7 @@ export const recipes: Recipe[] = [
         verify: readiness,
         notes: [
           "Keep --sampling-backend triton: without it, AMD uses greedy sampling and ignores temperature, top_p, and top_k."
-        ],
-        section: "serve-on-amd"
+        ]
       }
     ]
   },
@@ -322,8 +335,8 @@ export const recipes: Recipe[] = [
     variants: [
       {
         id: "nvidia",
-        vendor: "NVIDIA",
-        hardware: "8 GPUs",
+        platforms: ["gb200", "gb300"],
+        topology: "8 GPUs",
         weights: "Base checkpoint",
         bin: "ts serve",
         model: "zai-org/GLM-5.3-Flash",
@@ -339,13 +352,12 @@ export const recipes: Recipe[] = [
           "--speculative-num-draft-tokens 3"
         ],
         options: [multimodal],
-        verify: readiness,
-        section: "serve-on-nvidia"
+        verify: readiness
       },
       {
         id: "amd",
-        vendor: "AMD",
-        hardware: "4× MI350X / MI355X",
+        platforms: ["mi355x"],
+        topology: "4 GPUs",
         weights: "Quark MXFP4",
         bin: "ts serve",
         model: "amd/GLM-5.3-Flash-Quark-MXFP4",
@@ -373,8 +385,7 @@ export const recipes: Recipe[] = [
         verify: readiness,
         notes: [
           "--max-total-tokens 1048576 holds sixteen concurrent 50K-token requests in the KV cache."
-        ],
-        section: "serve-on-amd-mi350x-or-mi355x"
+        ]
       }
     ]
   },
@@ -386,8 +397,8 @@ export const recipes: Recipe[] = [
     variants: [
       {
         id: "nvidia",
-        vendor: "NVIDIA",
-        hardware: "8 GPUs",
+        platforms: ["gb200", "gb300"],
+        topology: "8 GPUs",
         weights: "FP8",
         bin: "tokenspeed serve",
         model: "zai-org/GLM-5.2-FP8",
@@ -405,8 +416,7 @@ export const recipes: Recipe[] = [
           "--port 8000"
         ],
         verify: "curl --fail http://127.0.0.1:8000/v1/models",
-        notes: ["The reasoning parser defaults to glm45; pass --reasoning-parser to override it."],
-        section: "start-and-verify-the-server"
+        notes: ["The reasoning parser defaults to glm45; pass --reasoning-parser to override it."]
       }
     ]
   },
@@ -418,14 +428,13 @@ export const recipes: Recipe[] = [
     variants: [
       {
         id: "nvidia",
-        vendor: "NVIDIA",
-        hardware: "4 GPUs",
+        platforms: ["gb200", "gb300"],
+        topology: "4 GPUs",
         weights: "NVFP4",
         bin: "tokenspeed serve",
         model: "nvidia/Kimi-K2.5-NVFP4",
         args: kimiK25Args("kimi-k2.5"),
-        verify: readiness,
-        section: "start-the-target-model"
+        verify: readiness
       }
     ]
   },
@@ -437,8 +446,8 @@ export const recipes: Recipe[] = [
     variants: [
       {
         id: "nvidia",
-        vendor: "NVIDIA",
-        hardware: "4 GPUs",
+        platforms: ["gb200", "gb300"],
+        topology: "4 GPUs",
         weights: "NVFP4",
         bin: "tokenspeed serve",
         model: "nvidia/Kimi-K2.6-NVFP4",
@@ -461,8 +470,7 @@ export const recipes: Recipe[] = [
             }
           }
         ],
-        verify: readiness,
-        section: "optional-add-a-dflash-draft-to-kimi-k2-6"
+        verify: readiness
       }
     ]
   },
@@ -474,8 +482,8 @@ export const recipes: Recipe[] = [
     variants: [
       {
         id: "nvidia",
-        vendor: "NVIDIA",
-        hardware: "8× B300",
+        platforms: ["gb300"],
+        topology: "8 GPUs",
         weights: "Base checkpoint",
         bin: "tokenspeed serve",
         setup: ["pip install flash-linear-attention"],
@@ -496,24 +504,6 @@ export const recipes: Recipe[] = [
         ],
         options: [
           {
-            id: "arch",
-            label: "GPU architecture",
-            default: "blackwell",
-            choices: [
-              { id: "blackwell", label: "Blackwell" },
-              {
-                id: "hopper",
-                label: "Hopper",
-                set: [
-                  "--moe-backend triton",
-                  "--attention-backend flashmla",
-                  "--kv-cache-dtype bfloat16"
-                ],
-                note: "The fused MoE path and the default tokenspeed_mla attention need Blackwell."
-              }
-            ]
-          },
-          {
             id: "ep",
             label: "Expert parallelism",
             help: "Recommended. Turn off for plain TP8.",
@@ -526,17 +516,15 @@ export const recipes: Recipe[] = [
             label: "CuTe-DSL dense GEMM",
             help: "Runs block-FP8 attention projections on TRT-LLM CuTe-DSL. Validate accuracy on your workload.",
             default: "off",
-            when: { arch: "blackwell" },
             on: { set: ["--dense-gemm-backend trtllm_cutedsl"] }
           }
         ],
-        verify: kimiK3Verify("kimi-k3"),
-        section: "nvidia"
+        verify: kimiK3Verify("kimi-k3")
       },
       {
         id: "amd-eagle3",
-        vendor: "AMD",
-        hardware: "8× MI350X / MI355X",
+        platforms: ["mi355x"],
+        topology: "8 GPUs",
         weights: "EAGLE3 draft",
         bin: "tokenspeed serve",
         model: "moonshotai/Kimi-K3",
@@ -573,13 +561,12 @@ export const recipes: Recipe[] = [
         notes: [
           "To raise --max-num-seqs, extend --cudagraph-capture-sizes and --max-cudagraph-capture-size with it.",
           "AMD defaults to greedy sampling, which ignores per-request temperature, top_p, and top_k."
-        ],
-        section: "serve-with-the-eagle3-draft"
+        ]
       },
       {
         id: "amd",
-        vendor: "AMD",
-        hardware: "8× MI350X / MI355X",
+        platforms: ["mi355x"],
+        topology: "8 GPUs",
         weights: "No draft (TP8/EP8)",
         bin: "tokenspeed serve",
         model: "moonshotai/Kimi-K3",
@@ -598,13 +585,12 @@ export const recipes: Recipe[] = [
           "--host 0.0.0.0",
           "--port 8000"
         ],
-        verify: kimiK3Verify("kimi-k3"),
-        section: "serve-without-speculative-decoding"
+        verify: kimiK3Verify("kimi-k3")
       },
       {
         id: "amd-petit",
-        vendor: "AMD",
-        hardware: "8× gfx950",
+        platforms: ["mi355x"],
+        topology: "8 GPUs",
         weights: "Gluon Petit MegaMoE",
         bin: "tokenspeed serve",
         env: ["TORCH_NCCL_BLOCKING_WAIT=1"],
@@ -626,9 +612,7 @@ export const recipes: Recipe[] = [
           "--disable-kvstore",
           "--disable-autotune"
         ],
-        verify: kimiK3Verify("moonshotai/Kimi-K3"),
-        notes: ["Gluon Petit MegaMoE supports at most 1024 tokens per rank."],
-        section: "serve-with-gluon-petit-megamoe"
+        verify: kimiK3Verify("moonshotai/Kimi-K3")
       }
     ]
   },
@@ -640,21 +624,20 @@ export const recipes: Recipe[] = [
     variants: [
       {
         id: "nvidia",
-        vendor: "NVIDIA",
-        hardware: "8× Blackwell",
+        platforms: ["gb200", "gb300"],
+        topology: "8 GPUs",
         weights: "DSpark draft",
         bin: "tokenspeed serve",
         setup: ["pip install flash-linear-attention"],
         model: "moonshotai/Kimi-K3.1-Pro",
         args: kimiK31NvidiaArgs,
         options: [kimiK31DsparkOff],
-        verify: readiness,
-        section: "serve-on-nvidia-gpus"
+        verify: readiness
       },
       {
         id: "nvidia-2node",
-        vendor: "NVIDIA",
-        hardware: "2 nodes × 4 GPUs",
+        platforms: ["gb200", "gb300"],
+        topology: "2 nodes × 4 GPUs",
         weights: "DSpark draft",
         nodes: 2,
         bin: "tokenspeed serve",
@@ -662,36 +645,52 @@ export const recipes: Recipe[] = [
         model: "moonshotai/Kimi-K3.1-Pro",
         args: [
           ...kimiK31NvidiaArgs.slice(0, -2),
-          "--nnodes 2",
-          "--node-rank 0",
-          "--dist-init-addr <first-node>:<port>",
+          ...kimiK31MultiNodeArgs,
+          ...kimiK31NvidiaArgs.slice(-2)
+        ],
+        options: [kimiK31DsparkOff],
+        verify: readiness
+      },
+      {
+        id: "vera-rubin-2node",
+        platforms: ["vera-rubin"],
+        topology: "2 nodes × 4 GPUs",
+        weights: "DSpark draft",
+        nodes: 2,
+        bin: "tokenspeed serve",
+        setup: ["pip install flash-linear-attention"],
+        model: "moonshotai/Kimi-K3.1-Pro",
+        args: [
+          ...kimiK31NvidiaArgs.slice(0, -2),
+          "--kv-parallel-size 8",
+          "--decode-context-parallel-size 8",
+          "--cudagraph-capture-sizes 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 24 32 40 48 56 64",
+          ...kimiK31MultiNodeArgs,
           ...kimiK31NvidiaArgs.slice(-2)
         ],
         options: [
           kimiK31DsparkOff,
           {
-            id: "sm107",
-            label: "Vera Rubin (SM107) GPUs",
-            help: "Adds KV parallelism and decode context parallelism.",
-            default: "off",
-            on: { set: ["--kv-parallel-size 8", "--decode-context-parallel-size 8"] }
-          },
-          {
             id: "moe",
             label: "Mixed MoE TP and EP",
             help: "Faster decode at 16-64 concurrent requests; about 8% slower at 8.",
             default: "off",
-            when: { sm107: "on" },
             on: { set: ["--ep-size 2", "--moe-tp-size 4"] }
+          },
+          {
+            id: "prefill",
+            label: "16k prefill chunks",
+            help: "About 8% faster first token for 16k- and 32k-token prompts.",
+            default: "off",
+            on: { set: ["--chunked-prefill-size 16384", "--max-prefill-tokens 16384"] }
           }
         ],
-        verify: readiness,
-        section: "serve-on-nvidia-gpus"
+        verify: readiness
       },
       {
-        id: "amd",
-        vendor: "AMD",
-        hardware: "8× MI350X / MI355X",
+        id: "mi355x",
+        platforms: ["mi355x"],
+        topology: "8 GPUs",
         weights: "DSpark draft",
         bin: "tokenspeed serve",
         env: ["GPU_MAX_HW_QUEUES=2"],
@@ -718,8 +717,7 @@ export const recipes: Recipe[] = [
           "--port 8000"
         ],
         verify: readiness,
-        notes: ["CI's Kimi-K3.1 AMD accuracy and performance jobs serve this same command."],
-        section: "serve-on-amd-gpus"
+        notes: ["CI's Kimi-K3.1 AMD accuracy and performance jobs serve this same command."]
       }
     ]
   },
@@ -731,8 +729,8 @@ export const recipes: Recipe[] = [
     variants: [
       {
         id: "nvidia",
-        vendor: "NVIDIA",
-        hardware: "4 GPUs",
+        platforms: ["gb200", "gb300"],
+        topology: "4 GPUs",
         weights: "NVFP4",
         bin: "tokenspeed serve",
         model: "nvidia/MiniMax-M3-NVFP4",
@@ -778,8 +776,7 @@ export const recipes: Recipe[] = [
             ]
           }
         ],
-        verify: "curl --fail --silent --show-error http://127.0.0.1:8000/readiness",
-        section: "serve-with-an-eagle3-draft"
+        verify: "curl --fail --silent --show-error http://127.0.0.1:8000/readiness"
       }
     ]
   },
@@ -791,8 +788,8 @@ export const recipes: Recipe[] = [
     variants: [
       {
         id: "nvidia",
-        vendor: "NVIDIA",
-        hardware: "4× Blackwell",
+        platforms: ["gb200", "gb300"],
+        topology: "4 GPUs",
         weights: "MXFP8 + NVFP4 experts",
         bin: "tokenspeed serve",
         setup: ["model_dir=$(hf download MiniMaxAI/MiniMax-M3.1-Flash --quiet)"],
@@ -818,8 +815,7 @@ export const recipes: Recipe[] = [
           "curl --fail --silent --show-error \\",
           "  --output /dev/null --write-out '%{http_code}\\n' \\",
           "  http://127.0.0.1:8000/readiness"
-        ].join("\n"),
-        section: "start-the-server"
+        ].join("\n")
       }
     ]
   },
@@ -831,8 +827,8 @@ export const recipes: Recipe[] = [
     variants: [
       {
         id: "nvidia",
-        vendor: "NVIDIA",
-        hardware: "4× B200 / GB200 / B300 / GB300",
+        platforms: ["gb200", "gb300"],
+        topology: "4 GPUs",
         weights: "NVFP4",
         bin: "ts serve",
         model: "thinkingmachines/Inkling-NVFP4",
@@ -864,13 +860,12 @@ export const recipes: Recipe[] = [
             on: { setup: ["docker pull lightseekorg/tokenspeed:latest"] }
           }
         ],
-        verify: readiness,
-        section: "nvidia-1"
+        verify: readiness
       },
       {
         id: "amd",
-        vendor: "AMD",
-        hardware: "4× MI350X / MI355X",
+        platforms: ["mi355x"],
+        topology: "4 GPUs",
         weights: "MXFP4",
         bin: "ts serve",
         model: "lightseekorg/Inkling-MXFP4",
@@ -900,8 +895,7 @@ export const recipes: Recipe[] = [
             on: { setup: ["docker pull lightseekorg/tokenspeed-amd:latest"] }
           }
         ],
-        verify: readiness,
-        section: "amd-1"
+        verify: readiness
       }
     ]
   },
@@ -913,8 +907,8 @@ export const recipes: Recipe[] = [
     variants: [
       {
         id: "nvidia",
-        vendor: "NVIDIA",
-        hardware: "4× B300",
+        platforms: ["gb300"],
+        topology: "4 GPUs",
         weights: "NVFP4 + MXFP8 experts",
         bin: "ts serve",
         env: ["TRITON_USE_SLP_VECTORIZER=1"],
@@ -932,13 +926,12 @@ export const recipes: Recipe[] = [
         verify: inkling2Verify,
         notes: [
           "The first start autotunes kernels for about 10 minutes; later starts reuse ~/.cache/tokenspeed/flashinfer-autotune."
-        ],
-        section: "serve-inkling-2-small"
+        ]
       },
       {
         id: "amd",
-        vendor: "AMD",
-        hardware: "4× MI350X",
+        platforms: ["mi355x"],
+        topology: "4 GPUs",
         weights: "NVFP4 + MXFP8 experts",
         bin: "ts serve",
         model: "thinkingmachines/Inkling-2-Small",
@@ -955,7 +948,7 @@ export const recipes: Recipe[] = [
         ],
         options: inkling2SmallOptions,
         verify: inkling2Verify,
-        section: "serve-inkling-2-small"
+        notes: ["Validated on four MI350X GPUs."]
       }
     ]
   },
@@ -967,8 +960,8 @@ export const recipes: Recipe[] = [
     variants: [
       {
         id: "amd",
-        vendor: "AMD",
-        hardware: "4× MI350X",
+        platforms: ["mi355x"],
+        topology: "4 GPUs",
         weights: "NVFP4 + MXFP8 experts",
         bin: "ts serve",
         model: "thinkingmachines/Inkling-2-Mini",
@@ -995,7 +988,7 @@ export const recipes: Recipe[] = [
           }
         ],
         verify: inkling2Verify,
-        section: "serve-inkling-2-mini-on-amd"
+        notes: ["Validated on four MI350X GPUs."]
       }
     ]
   },
@@ -1007,21 +1000,20 @@ export const recipes: Recipe[] = [
     variants: [
       {
         id: "tp16",
-        vendor: "NVIDIA",
-        hardware: "2 nodes × 8 GPUs",
+        platforms: ["gb200", "gb300"],
+        topology: "2 nodes × 8 GPUs",
         weights: "FP8 · TP16",
         nodes: 2,
         bin: "tokenspeed serve",
         model: "Qwen/Qwen3.8-2.4T-A95B",
         args: qwen38Args(["--attn-tp-size 16", "--moe-backend auto"]),
         verify: "curl --fail http://<node0-host>:8000/readiness",
-        notes: ["TP16 gives lower TTFT and TPOT at batch sizes 1-2."],
-        section: "tp16"
+        notes: ["TP16 gives lower TTFT and TPOT at batch sizes 1-2."]
       },
       {
         id: "deepep",
-        vendor: "NVIDIA",
-        hardware: "2 nodes × 8 GPUs",
+        platforms: ["gb200", "gb300"],
+        topology: "2 nodes × 8 GPUs",
         weights: "FP8 · TP8 DP2 EP16 (DeepEP)",
         nodes: 2,
         bin: "tokenspeed serve",
@@ -1039,8 +1031,7 @@ export const recipes: Recipe[] = [
         notes: [
           "This layout pulls ahead from mid-sized batches upward.",
           "Size --low-latency-max-num-tokens-per-gpu to the real per-rank decode token bound; on RoCE, mirror the NCCL settings into the NVSHMEM_IB_* variables."
-        ],
-        section: "tp8-dp2-ep16-deepep"
+        ]
       }
     ]
   },
@@ -1052,8 +1043,8 @@ export const recipes: Recipe[] = [
     variants: [
       {
         id: "nvidia",
-        vendor: "NVIDIA",
-        hardware: "1 GPU",
+        platforms: ["gb200", "gb300"],
+        topology: "1 GPU",
         weights: "FP8",
         bin: "tokenspeed serve",
         model: "Qwen/Qwen3.8-27B-FP8",
@@ -1070,8 +1061,7 @@ export const recipes: Recipe[] = [
           "--speculative-draft-model-path Qwen/Qwen3.8-27B-FP8",
           "--speculative-num-steps 3"
         ],
-        verify: readiness,
-        section: "qwen3-8-27b"
+        verify: readiness
       }
     ]
   },
@@ -1083,8 +1073,8 @@ export const recipes: Recipe[] = [
     variants: [
       {
         id: "nvidia",
-        vendor: "NVIDIA",
-        hardware: "4 GPUs",
+        platforms: ["gb200", "gb300", "vera-rubin"],
+        topology: "4 GPUs",
         weights: "FP8",
         bin: "ts serve",
         model: "Qwen/Qwen3.8-Flash-Next-FP8",
@@ -1107,19 +1097,19 @@ export const recipes: Recipe[] = [
           },
           {
             id: "routing",
-            label: "SM107 MoE routing override",
-            help: "Fused routing kernel for this model's routes; set it only for this model.",
+            label: "Fused MoE routing kernel",
+            help: "Selects the fused routing kernel for this model's routes. Set it only for this model.",
             default: "off",
+            platforms: ["vera-rubin"],
             on: { env: ["FLASHINFER_ROUTING_FORCE_BLOCK_PER_TOKEN=0"] }
           }
         ],
-        verify: readiness,
-        section: "start-on-nvidia"
+        verify: readiness
       },
       {
         id: "amd-1gpu",
-        vendor: "AMD",
-        hardware: "1× MI350X / MI355X",
+        platforms: ["mi355x"],
+        topology: "1 GPU",
         weights: "Quark MXFP4",
         bin: "ts serve",
         model: "amd/Qwen3.8-Flash-Next-Quark-MXFP4",
@@ -1192,13 +1182,12 @@ export const recipes: Recipe[] = [
         notes: [
           "Set <N> above the target concurrency; the flags were tuned at about twice the concurrency.",
           "Size --kvstore-size so that it, the 4 GB snapshot pool, and the offloaded PLE table fit in host memory per GPU."
-        ],
-        section: "serve-on-one-gpu"
+        ]
       },
       {
         id: "amd-2gpu",
-        vendor: "AMD",
-        hardware: "2× MI350X / MI355X",
+        platforms: ["mi355x"],
+        topology: "2 GPUs",
         weights: "Quark MXFP4",
         bin: "ts serve",
         model: "amd/Qwen3.8-Flash-Next-Quark-MXFP4",
@@ -1216,8 +1205,7 @@ export const recipes: Recipe[] = [
         verify: readiness,
         notes: [
           "Raise --max-num-seqs and --max-cudagraph-capture-size together for throughput."
-        ],
-        section: "serve-on-two-gpus"
+        ]
       }
     ]
   },
@@ -1229,8 +1217,8 @@ export const recipes: Recipe[] = [
     variants: [
       {
         id: "nvidia-fp8",
-        vendor: "NVIDIA",
-        hardware: "1 GPU",
+        platforms: ["gb200", "gb300"],
+        topology: "1 GPU",
         weights: "FP8",
         bin: "ts serve",
         model: "Qwen/Qwen4-35B-A3B-FP8",
@@ -1244,24 +1232,12 @@ export const recipes: Recipe[] = [
           "--speculative-algorithm MTP",
           "--speculative-num-steps 3"
         ],
-        options: [
-          {
-            id: "arch",
-            label: "GPU architecture",
-            default: "blackwell",
-            choices: [
-              { id: "blackwell", label: "Blackwell" },
-              { id: "hopper", label: "Hopper", set: ["--moe-backend flashinfer_cutlass"] }
-            ]
-          }
-        ],
-        verify: readiness,
-        section: "serve-fp8-weights"
+        verify: readiness
       },
       {
         id: "nvidia-bf16",
-        vendor: "NVIDIA",
-        hardware: "1 GPU",
+        platforms: ["gb200", "gb300"],
+        topology: "1 GPU",
         weights: "BF16",
         bin: "ts serve",
         model: "Qwen/Qwen4-35B-A3B",
@@ -1274,13 +1250,12 @@ export const recipes: Recipe[] = [
           "--speculative-algorithm MTP",
           "--speculative-num-steps 3"
         ],
-        verify: readiness,
-        section: "serve-bf16-weights"
+        verify: readiness
       },
       {
         id: "amd",
-        vendor: "AMD",
-        hardware: "1× MI350X / MI355X",
+        platforms: ["mi355x"],
+        topology: "1 GPU",
         weights: "Quark MXFP4",
         bin: "ts serve",
         model: "/path/to/Qwen4-35B-A3B-Quark-MXFP4",
@@ -1302,8 +1277,7 @@ export const recipes: Recipe[] = [
         verify: readiness,
         notes: [
           "Quantize the routed and shared experts to MXFP4 with AMD Quark first; keep the rest, including the MTP layer, in BF16."
-        ],
-        section: "serve-on-amd"
+        ]
       }
     ]
   },
@@ -1315,8 +1289,8 @@ export const recipes: Recipe[] = [
     variants: [
       {
         id: "nvidia",
-        vendor: "NVIDIA",
-        hardware: "2 GPUs",
+        platforms: ["gb200", "gb300"],
+        topology: "2 GPUs",
         weights: "BF16",
         bin: "tokenspeed serve",
         model: "Qwen/Qwen3-30B-A3B",
@@ -1330,58 +1304,7 @@ export const recipes: Recipe[] = [
           "--host 0.0.0.0",
           "--port 8000"
         ],
-        verify: readiness,
-        section: "serve-qwen3-30b-a3b-with-expert-parallelism"
-      }
-    ]
-  },
-  {
-    id: "qwen3-0-6b",
-    family: "Qwen",
-    name: "Qwen3-0.6B",
-    page: "qwen3",
-    variants: [
-      {
-        id: "npu",
-        vendor: "Ascend",
-        hardware: "1 NPU",
-        weights: "BF16",
-        bin: "python3 -m tokenspeed.cli serve",
-        setup: [
-          "bash test/ci_system/install_deps_npu.sh",
-          'export PYTHONPATH="$PWD/python:$PWD/tokenspeed-kernel/python:$PWD/tokenspeed-kernel-npu/python:$PWD/tokenspeed-scheduler/python${PYTHONPATH:+:$PYTHONPATH}"',
-          "export TORCH_DEVICE_BACKEND_AUTOLOAD=1",
-          "export PYTORCH_NPU_ALLOC_CONF=expandable_segments:False",
-          "export TORCH_HCCL_ZERO_COPY=0",
-          "export TASK_QUEUE_ENABLE=1",
-          "export ASCEND_LAUNCH_BLOCKING=0",
-          "MODEL_PATH=<path-to-Qwen3-0.6B>",
-          'test -r "$MODEL_PATH/config.json"'
-        ],
-        model: '"$MODEL_PATH"',
-        modelFlag: true,
-        args: [
-          "--served-model-name Qwen3-0.6B",
-          "--device npu",
-          "--tensor-parallel-size 1",
-          "--dtype bfloat16",
-          "--attention-backend mha",
-          "--sampling-backend greedy",
-          "--disable-prefill-graph",
-          "--enforce-eager",
-          "--disable-pdl",
-          "--max-model-len 4096",
-          "--max-num-seqs 4",
-          "--max-total-tokens 16384",
-          "--host 127.0.0.1",
-          "--port 8000"
-        ],
-        verify: readiness,
-        notes: [
-          "Run the setup from the repository root after loading the CANN environment.",
-          "Greedy sampling performs argmax, so send temperature=0."
-        ],
-        section: "qwen3-06b-on-ascend-npu"
+        verify: readiness
       }
     ]
   },
@@ -1393,8 +1316,8 @@ export const recipes: Recipe[] = [
     variants: [
       {
         id: "tp4",
-        vendor: "NVIDIA or AMD",
-        hardware: "4 GPUs",
+        platforms: ["gb200", "gb300", "mi355x"],
+        topology: "4 GPUs",
         weights: "MXFP4",
         bin: "tokenspeed serve",
         model: "openai/gpt-oss-120b",
@@ -1409,13 +1332,12 @@ export const recipes: Recipe[] = [
           "--host 0.0.0.0",
           "--port 8000"
         ],
-        verify: readiness,
-        section: "start-gpt-oss-120b"
+        verify: readiness
       },
       {
         id: "amd-petit",
-        vendor: "AMD",
-        hardware: "8× gfx950",
+        platforms: ["mi355x"],
+        topology: "8 GPUs",
         weights: "MXFP4 · Gluon Petit MegaMoE",
         bin: "tokenspeed serve",
         env: ["TORCH_NCCL_BLOCKING_WAIT=1"],
@@ -1432,9 +1354,7 @@ export const recipes: Recipe[] = [
           "--disable-autotune",
           "--disable-kvstore"
         ],
-        verify: readiness,
-        notes: ["Gluon Petit MegaMoE supports at most 1024 prefill or decode tokens per rank."],
-        section: "gluon-petit-megamoe-on-amd-cdna4"
+        verify: readiness
       }
     ]
   },
@@ -1446,8 +1366,8 @@ export const recipes: Recipe[] = [
     variants: [
       {
         id: "tp1",
-        vendor: "NVIDIA or AMD",
-        hardware: "1 GPU",
+        platforms: ["gb200", "gb300", "mi355x"],
+        topology: "1 GPU",
         weights: "MXFP4",
         bin: "tokenspeed serve",
         model: "openai/gpt-oss-20b",
@@ -1460,8 +1380,7 @@ export const recipes: Recipe[] = [
           "--host 0.0.0.0",
           "--port 8000"
         ],
-        verify: readiness,
-        section: "start-gpt-oss-20b"
+        verify: readiness
       }
     ]
   },
@@ -1473,8 +1392,8 @@ export const recipes: Recipe[] = [
     variants: [
       {
         id: "amd",
-        vendor: "AMD",
-        hardware: "8× MI355X",
+        platforms: ["mi355x"],
+        topology: "8 GPUs",
         weights: "Quark MXFP4",
         bin: "ts serve",
         env: ["DEBUG_HIP_FORCE_GRAPH_QUEUES=1", "DEBUG_HIP_GRAPH_BATCH_SIZE=1"],
@@ -1529,13 +1448,12 @@ export const recipes: Recipe[] = [
         verify: readiness,
         notes: [
           "--prefill-decode-interval needs a tokenspeed-scheduler release that includes it; with an older scheduler, leave it at 0."
-        ],
-        section: "serve-on-eight-mi355x-gpus-with-mxfp4"
+        ]
       },
       {
         id: "nvidia",
-        vendor: "NVIDIA",
-        hardware: "4× B300",
+        platforms: ["gb300"],
+        topology: "4 GPUs",
         weights: "NVFP4",
         bin: "ts serve",
         model: "meta-models/Muse-Spark-Open-816B-A42B-NVFP4",
@@ -1562,8 +1480,7 @@ export const recipes: Recipe[] = [
             on: { set: ["--kv-cache-dtype fp8_e4m3"] }
           }
         ],
-        verify: readiness,
-        section: "serve-on-four-b300-gpus-with-nvfp4"
+        verify: readiness
       }
     ]
   },
@@ -1575,8 +1492,8 @@ export const recipes: Recipe[] = [
     variants: [
       {
         id: "nvidia",
-        vendor: "NVIDIA",
-        hardware: "1 GPU",
+        platforms: ["gb200", "gb300"],
+        topology: "1 GPU",
         weights: "NVFP4",
         bin: "tokenspeed serve",
         model: "nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4",
@@ -1603,8 +1520,7 @@ export const recipes: Recipe[] = [
             }
           }
         ],
-        verify: readiness,
-        section: "start-the-server"
+        verify: readiness
       }
     ]
   },
@@ -1616,8 +1532,8 @@ export const recipes: Recipe[] = [
     variants: [
       {
         id: "nvidia",
-        vendor: "NVIDIA",
-        hardware: "2 nodes × 4 GPUs",
+        platforms: ["gb200", "gb300"],
+        topology: "2 nodes × 4 GPUs",
         weights: "BF16, FP8, or NVFP4",
         nodes: 2,
         bin: "ts serve",
@@ -1674,15 +1590,15 @@ export const recipes: Recipe[] = [
         ],
         verify: "curl --fail http://<node0-host>:8000/readiness",
         notes: [
+          "Validated on GB200. The attention and MoE defaults also apply on GB300.",
           "Use target revision f40a3a29 (BF16), 21052137 (FP8), or 81a5ab6b (NVFP4), and drafter reflection/Beam-1.0-501B-A23B-DFlash2 at 8d26c952.",
           "Don't set --reasoning-parser or --tool-call-parser."
-        ],
-        section: "start-and-verify-the-nvidia-replica"
+        ]
       },
       {
         id: "amd",
-        vendor: "AMD",
-        hardware: "8× gfx950",
+        platforms: ["mi355x"],
+        topology: "8 GPUs",
         weights: "FP8 or BF16",
         bin: "ts serve",
         model: "<beam-fp8-checkpoint-dir>",
@@ -1745,8 +1661,7 @@ export const recipes: Recipe[] = [
         verify: "curl --fail http://127.0.0.1:8000/readiness",
         notes: [
           "The context and memory fraction are starting budgets; check the startup allocation for your checkpoint and request lengths."
-        ],
-        section: "start-and-verify-the-amd-server"
+        ]
       }
     ]
   }

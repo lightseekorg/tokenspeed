@@ -23,6 +23,7 @@ from __future__ import annotations
 import math
 
 import torch
+from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
 from tokenspeed_kernel.selection import select_kernel
 from tokenspeed_kernel.signature import (
@@ -387,6 +388,7 @@ def kpool_decode_topk(
     tokens, num_heads, head_dim = q.shape
     traits = {
         "q_len": int(q_len_per_req),
+        "index_heads": int(num_heads),
         "head_dim": int(head_dim),
         "page_size": int(page_size),
         "pool_size": int(pool_size),
@@ -488,7 +490,8 @@ def kpool_prefill_topk(
         softmax_scale: Scale applied to indexer scores.
         apply_relu: Whether to apply ReLU before top-k selection.
         append_tail: Whether to append visible partial-pool tokens.
-        chunk_pools: Number of pools scored per reduction window.
+        chunk_pools: Pools scored per reduction window by the portable
+            path; the AMD Gluon path scores each row's prefix in one window.
         req_ids: Optional precomputed request id for every query token.
         causal_lens: Optional precomputed visible raw-token length per query.
         pool_workspace_slots: Optional physical pooled-cache slots concatenated
@@ -541,6 +544,12 @@ def kpool_prefill_topk(
         signature,
         traits=traits,
     )
+    if is_warming_up():
+        from tokenspeed_kernel.ops.attention.kpool.triton import (
+            warmup_dense_kpool_decode_fallback,
+        )
+
+        warmup_dense_kpool_decode_fallback(topk_pools, q.device)
     shape_params = {
         "tokens": int(tokens),
         "requests": int(query_start_loc.numel() - 1),
@@ -592,6 +601,384 @@ def kpool_prefill_topk(
         )
 
 
+def kpool_prefill_select_pools(
+    q: torch.Tensor,
+    pooled_k_cache: torch.Tensor,
+    weights: torch.Tensor,
+    index_block_table: torch.Tensor,
+    *,
+    req_ids: torch.Tensor,
+    causal_lens: torch.Tensor,
+    pool_workspace_slots: torch.Tensor,
+    row_starts: torch.Tensor,
+    row_ends: torch.Tensor,
+    max_num_pools: int,
+    pool_size: int,
+    page_size: int,
+    topk_pools: int,
+    softmax_scale: float,
+    apply_relu: bool,
+    max_logits_bytes: int | None,
+) -> torch.Tensor:
+    """Select ragged-prefill pools as request-local pool ids, unexpanded.
+
+    The planned selection of :func:`kpool_prefill_topk` before its FlatKV
+    expansion: :func:`kpool_expand_pools` over the result gives the slots
+    :func:`kpool_prefill_topk` returns. A leaf selects each row from that
+    row's inputs and the batch-wide ``max_num_pools`` alone, so a subset of
+    the rows (with the same ``max_num_pools``) selects what the whole batch
+    selects for them; tensor-parallel callers split the rows on that. A
+    leaf may round a row's FP32 scores with its place in a tile, so pools
+    whose scores tie a row's ``topk_pools``-th within rounding may swap, as
+    they may between devices or runs of the whole batch.
+
+    Args:
+        q: Packed indexer queries shaped ``[tokens, heads, head_dim]``.
+        pooled_k_cache: Paged compressed index-key cache.
+        weights: Per-token indexer head weights.
+        index_block_table: Page table for ``pooled_k_cache``.
+        req_ids: Request id of every query token.
+        causal_lens: Visible raw-token length of every query token.
+        pool_workspace_slots: Physical pooled-cache slots concatenated in
+            request-major logical-pool order.
+        row_starts: Inclusive workspace start of every query token.
+        row_ends: Exclusive workspace end of every query token.
+        max_num_pools: Host-known maximum completed-pool count of the batch.
+        pool_size: Number of raw tokens represented by a pooled row.
+        page_size: Number of pooled rows per index-cache page.
+        topk_pools: Number of completed pools to select.
+        softmax_scale: Scale applied to indexer scores.
+        apply_relu: Whether to apply ReLU before top-k selection.
+        max_logits_bytes: Optional temporary-logits memory cap.
+
+    Returns:
+        Int32 ``[tokens, topk_pools]`` request-local pool ids, ``-1`` past a
+        row's selection. Rows with at most ``topk_pools`` completed pools hold
+        unspecified values: their expansion takes every pool.
+    """
+    _validate_kpool_topk_inputs(
+        q, pooled_k_cache, weights, pool_size, topk_pools, page_size
+    )
+    tokens, num_heads, head_dim = q.shape
+    traits = {
+        "index_heads": int(num_heads),
+        "head_dim": int(head_dim),
+        "page_size": int(page_size),
+        "pool_size": int(pool_size),
+        "topk_pools": int(topk_pools),
+        "has_prefill_plan": True,
+        "index_k_format": "fp8_scaled",
+        "score_activation": "relu" if apply_relu else "none",
+        "topk_layout": "pool_ids",
+    }
+    signature = _attention_format_signature(q=q)
+    kernel = select_kernel(
+        "attention",
+        "kpool_prefill_select_pools",
+        signature,
+        traits=traits,
+    )
+    shape_params = {
+        "tokens": int(tokens),
+        "num_heads": int(num_heads),
+        "head_dim": int(head_dim),
+        "pool_size": int(pool_size),
+        "topk_pools": int(topk_pools),
+        "page_size": int(page_size),
+        "workspace_rows": int(pool_workspace_slots.numel()),
+    }
+    ShapeCapture.get().record(
+        "attention", "kpool_prefill_select_pools", kernel.name, q.dtype, shape_params
+    )
+    with kernel_scope(
+        "attention",
+        "kpool_prefill_select_pools",
+        q.dtype,
+        kernel_name=kernel.name,
+        **shape_params,
+    ):
+        return kernel(
+            q=q,
+            pooled_k_cache=pooled_k_cache,
+            weights=weights,
+            index_block_table=index_block_table,
+            req_ids=req_ids,
+            causal_lens=causal_lens,
+            pool_workspace_slots=pool_workspace_slots,
+            row_starts=row_starts,
+            row_ends=row_ends,
+            max_num_pools=max_num_pools,
+            pool_size=pool_size,
+            page_size=page_size,
+            topk_pools=topk_pools,
+            softmax_scale=softmax_scale,
+            apply_relu=apply_relu,
+            max_logits_bytes=max_logits_bytes,
+        )
+
+
+def kpool_expand_pools(
+    pool_indices: torch.Tensor,
+    causal_lens: torch.Tensor,
+    req_ids: torch.Tensor,
+    kv_block_table: torch.Tensor,
+    *,
+    pool_size: int,
+    kv_page_size: int,
+    append_tail: bool,
+    out: torch.Tensor | None,
+    lens_out: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Expand selected request-local pools into global FlatKV slots.
+
+    A row with at most ``pool_indices.shape[1]`` completed pools takes every
+    pool in order and ignores its ids; otherwise each id expands to its
+    ``pool_size`` raw slots in column order. With ``append_tail`` the
+    visible incomplete pool's slots follow.
+
+    Args:
+        pool_indices: Int32 ``[tokens, topk_pools]`` selected pool ids, as
+            :func:`kpool_prefill_select_pools` returns them.
+        causal_lens: Visible raw-token length of every query token.
+        req_ids: Request id of every query token.
+        kv_block_table: Page table for the raw FlatKV cache.
+        pool_size: Number of raw tokens represented by a pooled row.
+        kv_page_size: Number of raw tokens per FlatKV page.
+        append_tail: Whether to append visible partial-pool tokens.
+        out: Optional int32 ``[tokens, topk_pools * pool_size + tail]``
+            global-slot output buffer.
+        lens_out: Optional int32 ``[tokens]`` selected-length output buffer.
+
+    Returns:
+        Global FlatKV slots (``-1`` past each row's count) and raw-token
+        counts.
+    """
+    tokens, topk_pools = pool_indices.shape
+    kernel = select_kernel(
+        "attention",
+        "kpool_expand_pools",
+        _attention_format_signature(pool_indices=pool_indices),
+        traits={"pool_size": int(pool_size), "topk_layout": "global_slots"},
+    )
+    shape_params = {
+        "tokens": int(tokens),
+        "topk_pools": int(topk_pools),
+        "pool_size": int(pool_size),
+        "kv_page_size": int(kv_page_size),
+    }
+    ShapeCapture.get().record(
+        "attention",
+        "kpool_expand_pools",
+        kernel.name,
+        pool_indices.dtype,
+        shape_params,
+    )
+    with kernel_scope(
+        "attention",
+        "kpool_expand_pools",
+        pool_indices.dtype,
+        kernel_name=kernel.name,
+        **shape_params,
+    ):
+        return kernel(
+            pool_indices=pool_indices,
+            causal_lens=causal_lens,
+            req_ids=req_ids,
+            kv_block_table=kv_block_table,
+            pool_size=pool_size,
+            kv_page_size=kv_page_size,
+            append_tail=append_tail,
+            out=out,
+            lens_out=lens_out,
+        )
+
+
+def kpool_decode_select_candidates(
+    q: torch.Tensor,
+    pooled_k_cache: torch.Tensor,
+    weights: torch.Tensor,
+    seq_lens: torch.Tensor,
+    index_block_table: torch.Tensor,
+    *,
+    part: int,
+    num_parts: int,
+    pool_size: int,
+    page_size: int,
+    topk_pools: int,
+    softmax_scale: float,
+    q_len_per_req: int,
+    apply_relu: bool,
+    max_seq_len: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Select one part of every decode row's pools: candidates with scores.
+
+    Part ``part`` of ``num_parts`` holds a row's visible completed pools on
+    its request's index pages ``part, part + num_parts, ...``; the parts of
+    a row partition its pools. Each part keeps its ``topk_pools`` best
+    pools with their scores, scored as the whole-row selection scores them,
+    so the ``topk_pools`` best of every part's candidates (a
+    ``dsa_merge_candidates`` over them) are a row's whole-row selection, up
+    to pools whose FP32 scores tie its ``topk_pools``-th within rounding.
+    ``num_parts=1`` gives the whole-row selection's pools.
+
+    Args:
+        q: Indexer queries shaped ``[tokens, heads, head_dim]``.
+        pooled_k_cache: Paged compressed index-key cache.
+        weights: Per-token indexer head weights.
+        seq_lens: Raw-token history length for each request.
+        index_block_table: Page table for ``pooled_k_cache``.
+        part: This selection's part, ``0 <= part < num_parts``.
+        num_parts: Parts the rows' pages are dealt to.
+        pool_size: Number of raw tokens represented by a pooled row.
+        page_size: Number of pooled rows per index-cache page.
+        topk_pools: Candidates kept per row.
+        softmax_scale: Scale applied to indexer scores.
+        q_len_per_req: Query rows per request.
+        apply_relu: Whether to apply ReLU before top-k selection.
+        max_seq_len: Static context bound, so CUDA graph replays reuse one
+            launch shape.
+
+    Returns:
+        Int32 ``[tokens, topk_pools]`` request-local pool ids (``-1`` past a
+        row's candidates) and FP32 ``[tokens, topk_pools]`` scores (``-inf``
+        there), in no fixed order.
+    """
+    _validate_kpool_topk_inputs(
+        q, pooled_k_cache, weights, pool_size, topk_pools, page_size
+    )
+    tokens, num_heads, head_dim = q.shape
+    traits = {
+        "q_len": int(q_len_per_req),
+        "index_heads": int(num_heads),
+        "head_dim": int(head_dim),
+        "page_size": int(page_size),
+        "pool_size": int(pool_size),
+        "topk_pools": int(topk_pools),
+        "index_k_format": "fp8_scaled",
+        "score_activation": "relu" if apply_relu else "none",
+        "topk_layout": "pool_candidates",
+    }
+    kernel = select_kernel(
+        "attention",
+        "kpool_decode_select_candidates",
+        _attention_format_signature(q=q),
+        traits=traits,
+    )
+    shape_params = {
+        "tokens": int(tokens),
+        "num_heads": int(num_heads),
+        "head_dim": int(head_dim),
+        "pool_size": int(pool_size),
+        "topk_pools": int(topk_pools),
+        "page_size": int(page_size),
+        "q_len_per_req": int(q_len_per_req),
+        "num_parts": int(num_parts),
+    }
+    ShapeCapture.get().record(
+        "attention",
+        "kpool_decode_select_candidates",
+        kernel.name,
+        q.dtype,
+        shape_params,
+    )
+    with kernel_scope(
+        "attention",
+        "kpool_decode_select_candidates",
+        q.dtype,
+        kernel_name=kernel.name,
+        **shape_params,
+    ):
+        return kernel(
+            q,
+            pooled_k_cache,
+            weights,
+            seq_lens,
+            index_block_table,
+            part=part,
+            num_parts=num_parts,
+            pool_size=pool_size,
+            page_size=page_size,
+            topk_pools=topk_pools,
+            softmax_scale=softmax_scale,
+            q_len_per_req=q_len_per_req,
+            apply_relu=apply_relu,
+            max_seq_len=max_seq_len,
+        )
+
+
+def kpool_decode_expand_pools(
+    pool_indices: torch.Tensor,
+    seq_lens: torch.Tensor,
+    kv_block_table: torch.Tensor,
+    *,
+    q_len_per_req: int,
+    pool_size: int,
+    kv_page_size: int,
+    append_tail: bool,
+    out: torch.Tensor | None,
+    lens_out: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Expand decode rows' selected pools into global FlatKV slots.
+
+    :func:`kpool_expand_pools` for decode rows: row ``t`` is query
+    ``t % q_len_per_req`` of request ``t // q_len_per_req`` and sees the
+    request's history up to its own position.
+
+    Args:
+        pool_indices: Int32 ``[tokens, topk_pools]`` selected pool ids.
+        seq_lens: Raw-token history length for each request.
+        kv_block_table: Page table for the raw FlatKV cache.
+        q_len_per_req: Query rows per request.
+        pool_size: Number of raw tokens represented by a pooled row.
+        kv_page_size: Number of raw tokens per FlatKV page.
+        append_tail: Whether to append visible partial-pool tokens.
+        out: Optional int32 global-slot output buffer.
+        lens_out: Optional int32 selected-length output buffer.
+
+    Returns:
+        Global FlatKV slots and raw-token counts.
+    """
+    tokens, topk_pools = pool_indices.shape
+    kernel = select_kernel(
+        "attention",
+        "kpool_decode_expand_pools",
+        _attention_format_signature(pool_indices=pool_indices),
+        traits={"pool_size": int(pool_size), "topk_layout": "global_slots"},
+    )
+    shape_params = {
+        "tokens": int(tokens),
+        "topk_pools": int(topk_pools),
+        "pool_size": int(pool_size),
+        "kv_page_size": int(kv_page_size),
+        "q_len_per_req": int(q_len_per_req),
+    }
+    ShapeCapture.get().record(
+        "attention",
+        "kpool_decode_expand_pools",
+        kernel.name,
+        pool_indices.dtype,
+        shape_params,
+    )
+    with kernel_scope(
+        "attention",
+        "kpool_decode_expand_pools",
+        pool_indices.dtype,
+        kernel_name=kernel.name,
+        **shape_params,
+    ):
+        return kernel(
+            pool_indices,
+            seq_lens,
+            kv_block_table,
+            q_len_per_req=q_len_per_req,
+            pool_size=pool_size,
+            kv_page_size=kv_page_size,
+            append_tail=append_tail,
+            out=out,
+            lens_out=lens_out,
+        )
+
+
 # Backend registration (side-effect imports)
 # isort: off
 import tokenspeed_kernel.ops.attention.kpool.triton  # noqa: E402,F401
@@ -607,4 +994,8 @@ __all__ = [
     "kpool_decode_append",
     "kpool_decode_topk",
     "kpool_prefill_topk",
+    "kpool_prefill_select_pools",
+    "kpool_expand_pools",
+    "kpool_decode_select_candidates",
+    "kpool_decode_expand_pools",
 ]

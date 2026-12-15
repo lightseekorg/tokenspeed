@@ -23,9 +23,12 @@
 from __future__ import annotations
 
 import torch
+from tokenspeed_kernel._optional import has_optional_package
 from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.ops.attention.dsv41.triton import (
+    _CACHE_CAPABILITY,
     _cache,
+    _decode_positive_e4m3,
     _e2m1_encode,
     _global_e4m3_scale,
     _integers,
@@ -33,12 +36,27 @@ from tokenspeed_kernel.ops.attention.dsv41.triton import (
     _planar_offset,
     _rotate_interleaved,
     _same_device,
+    _ue8m0_exponent,
     _ue8m0_word,
 )
-from tokenspeed_kernel.platform import CapabilityRequirement
+from tokenspeed_kernel.platform import (
+    CapabilityRequirement,
+    current_platform,
+    pdl_enabled,
+)
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 from tokenspeed_kernel.warmup import kernel_launcher, register_triton_warmup
+
+
+@triton.jit
+def _ascend_pack_index_rows(groups, scaled_max, ROWS: tl.constexpr):
+    exponent = _ue8m0_exponent(scaled_max)
+    scale = (exponent << 23).to(tl.float32, bitcast=True)
+    values = tl.div_rn(groups, scale[:, :, None])
+    codes = _e2m1_encode(values)
+    low, high = tl.split(tl.reshape(codes, (ROWS, 64, 2)))
+    return low | (high << 4), exponent
 
 
 @triton.jit
@@ -57,7 +75,7 @@ def _normalized_index_keys(
     MAX_POS: tl.constexpr,
     ROWS: tl.constexpr,
 ):
-    rows = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+    rows = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
     d = tl.arange(0, 128)
     x = tl.load(X + rows[:, None] * X0 + d[None, :] * X1, rows[:, None] < N, 0.0).to(
         tl.float32
@@ -102,13 +120,18 @@ def _index_key_norm_rope(
     R: tl.constexpr,
     MAX_POS: tl.constexpr,
     ROWS: tl.constexpr,
+    enable_pdl: tl.constexpr,
 ):
-    rows = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+    if enable_pdl:
+        tl.extra.cuda.gdc_wait()
+    rows = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
     d = tl.arange(0, 128)
     result = _normalized_index_keys(
         X, W, POS, CS, N, X0, X1, P0, CS0, EPS, R, MAX_POS, ROWS
     )
     tl.store(OUT + rows[:, None] * 128 + d[None, :], result, rows[:, None] < N)
+    if enable_pdl:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 def _validate_index_key_inputs(values, weight, positions, cos_sin_cache, eps):
@@ -116,7 +139,7 @@ def _validate_index_key_inputs(values, weight, positions, cos_sin_cache, eps):
         values.ndim != 2
         or values.shape[1] != 128
         or values.dtype != torch.bfloat16
-        or not values.is_cuda
+        or (not values.is_cuda and values.device.type != "npu")
     ):
         raise ValueError("Index keys must be GPU BF16 [tokens, 128]")
     if (
@@ -182,6 +205,7 @@ def triton_dsv41_index_key_norm_rope(
     _validate_index_key_inputs(values, weight, positions, cos_sin_cache, eps)
     out = torch.empty(values.shape, dtype=values.dtype, device=values.device)
     if values.shape[0]:
+        enable_pdl = pdl_enabled()
         _index_key_norm_rope[(triton.cdiv(values.shape[0], 4),)](
             values,
             weight,
@@ -196,14 +220,18 @@ def triton_dsv41_index_key_norm_rope(
             cos_sin_cache.shape[1],
             cos_sin_cache.shape[0],
             4,
+            enable_pdl=enable_pdl,
             num_warps=4,
             enable_fp_fusion=False,
             debug=True,
+            **({"launch_pdl": True} if enable_pdl else {}),
         )
     return out
 
 
-@triton.jit
+# A weight row stride varies with its producer: a fused projection passes a
+# strided column slice.
+@triton.jit(do_not_specialize=["W0"], do_not_specialize_on_alignment=["W"])
 def _index_query_rope_weights(
     Q,
     W,
@@ -213,13 +241,16 @@ def _index_query_rope_weights(
     Q0: tl.constexpr,
     Q1: tl.constexpr,
     Q2: tl.constexpr,
-    W0: tl.constexpr,
+    W0,
     W1: tl.constexpr,
     P0: tl.constexpr,
     CS0: tl.constexpr,
     SCALE: tl.constexpr,
     MAX_POS: tl.constexpr,
+    enable_pdl: tl.constexpr,
 ):
+    if enable_pdl:
+        tl.extra.cuda.gdc_wait()
     token = tl.program_id(0).to(tl.int64)
     head = tl.program_id(1).to(tl.int64)
     position = tl.maximum(tl.load(POS + token * P0).to(tl.int64), 0)
@@ -240,6 +271,8 @@ def _index_query_rope_weights(
     # Match Torch's FP32 multiplication followed by BF16 rounding.
     scaled = (weight * tl.full((), SCALE, tl.float32)).to(tl.bfloat16)
     tl.store(OUT + token * tl.num_programs(1) + head, scaled)
+    if enable_pdl:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 def _validate_index_query_inputs(query, head_weights, positions, cos_sin_cache):
@@ -247,7 +280,7 @@ def _validate_index_query_inputs(query, head_weights, positions, cos_sin_cache):
         query.ndim != 3
         or query.shape[2] != 128
         or query.dtype != torch.bfloat16
-        or not query.is_cuda
+        or (not query.is_cuda and query.device.type != "npu")
         or query.shape[1] < 1
     ):
         raise ValueError("Index queries must be GPU BF16 [tokens, heads, 128]")
@@ -275,7 +308,7 @@ def _validate_index_query_inputs(query, head_weights, positions, cos_sin_cache):
     name="triton_dsv41_index_query_rope_weights",
     solution="triton",
     signatures=[format_signature(x=dense_tensor_format(torch.bfloat16))],
-    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
+    capability=_CACHE_CAPABILITY,
     priority=Priority.PORTABLE,
 )
 def triton_dsv41_index_query_rope_weights(
@@ -308,6 +341,7 @@ def triton_dsv41_index_query_rope_weights(
         raise ValueError("Index query must not have broadcast writes")
     out = torch.empty(query.shape[:2], dtype=query.dtype, device=query.device)
     if query.shape[0]:
+        enable_pdl = pdl_enabled()
         _index_query_rope_weights[(query.shape[0], query.shape[1])](
             query,
             head_weights,
@@ -320,9 +354,11 @@ def triton_dsv41_index_query_rope_weights(
             cos_sin_cache.stride(0),
             weight_scale,
             cos_sin_cache.shape[0],
+            enable_pdl=enable_pdl,
             num_warps=1,
             enable_fp_fusion=False,
             debug=True,
+            **({"launch_pdl": True} if enable_pdl else {}),
         )
     return query, out
 
@@ -345,12 +381,16 @@ def _index_key_norm_rope_scatter(
     CR: tl.constexpr,
     CB: tl.constexpr,
     S0: tl.constexpr,
+    ASCEND: tl.constexpr,
     EPS: tl.constexpr,
     R: tl.constexpr,
     MAX_POS: tl.constexpr,
     ROWS: tl.constexpr,
+    enable_pdl: tl.constexpr,
 ):
-    rows = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+    if enable_pdl:
+        tl.extra.cuda.gdc_wait()
+    rows = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
     values = (
         _normalized_index_keys(X, W, POS, CS, N, X0, X1, P0, CS0, EPS, R, MAX_POS, ROWS)
         .to(tl.bfloat16)
@@ -360,7 +400,10 @@ def _index_key_norm_rope_scatter(
     amax = tl.max(tl.abs(groups), 2)
     # Match cache_scatter's multiplication and the materialized BF16 RoPE.
     scaled_max = tl.maximum(amax, 6 * 2.0**-126) * (1.0 / 6.0)
-    packed, exponent = _mxfp4_index_rows(groups, scaled_max, ROWS)
+    if ASCEND:
+        packed, exponent = _ascend_pack_index_rows(groups, scaled_max, ROWS)
+    else:
+        packed, exponent = _mxfp4_index_rows(groups, scaled_max, ROWS)
     slots = tl.load(SLOTS + rows * S0, rows < N, -1).to(tl.int64)
     valid = (rows < N) & (slots >= 0) & (slots < CAP)
     base = CACHE + (slots // 64) * CP
@@ -376,6 +419,8 @@ def _index_key_norm_rope_scatter(
         exponent.to(tl.uint8),
         valid[:, None],
     )
+    if enable_pdl:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 @register_kernel(
@@ -384,7 +429,7 @@ def _index_key_norm_rope_scatter(
     name="triton_dsv41_index_key_norm_rope_scatter",
     solution="triton",
     signatures=[format_signature(x=dense_tensor_format(torch.bfloat16))],
-    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
+    capability=_CACHE_CAPABILITY,
     priority=Priority.PORTABLE,
 )
 def triton_dsv41_index_key_norm_rope_scatter(
@@ -400,6 +445,31 @@ def triton_dsv41_index_key_norm_rope_scatter(
     _integers(slots, (values.shape[0],), "slots")
     _same_device(values, (cache, slots))
     if values.shape[0]:
+        if (
+            values.device.type == "npu"
+            and current_platform().is_ascend_950
+            and has_optional_package("tilelang")
+            and has_optional_package("tile_kernels")
+            and values.stride(1) == 1
+            and cos_sin_cache.shape[1] == 64
+            and cache.stride(1) == 68
+            and cache.stride(2) == 1
+        ):
+            from tokenspeed_kernel_npu.ops.fp8_projection import (
+                ascend_dsv41_index_key_norm_rope_scatter_kernel,
+            )
+
+            flat_cache = cache.as_strided(
+                (cache.shape[0], 64 * 68), (cache.stride(0), 1)
+            )
+            kernel = ascend_dsv41_index_key_norm_rope_scatter_kernel(
+                float(eps),
+                "int64" if positions.dtype == torch.int64 else "int32",
+                "int64" if slots.dtype == torch.int64 else "int32",
+            )
+            kernel(values, weight, positions, cos_sin_cache, slots, flat_cache)
+            return
+        enable_pdl = pdl_enabled()
         _index_key_norm_rope_scatter[(triton.cdiv(values.shape[0], 4),)](
             values,
             weight,
@@ -414,19 +484,22 @@ def triton_dsv41_index_key_norm_rope_scatter(
             cos_sin_cache.stride(0),
             *cache.stride(),
             slots.stride(0),
+            values.device.type == "npu",
             eps,
             cos_sin_cache.shape[1],
             cos_sin_cache.shape[0],
             4,
+            enable_pdl=enable_pdl,
             num_warps=4,
             enable_fp_fusion=False,
             debug=True,
+            **({"launch_pdl": True} if enable_pdl else {}),
         )
 
 
 @triton.jit(
     do_not_specialize=["N", "Q0", "Q1", "Q2", "W0", "W1", "P0", "CS0"],
-    do_not_specialize_on_alignment=["POS"],
+    do_not_specialize_on_alignment=["POS", "W"],
 )
 def _index_query_rope_quant(
     Q,
@@ -446,6 +519,7 @@ def _index_query_rope_quant(
     W1,
     P0,
     CS0,
+    ASCEND: tl.constexpr,
     SCALE: tl.constexpr,
     MAX_POS: tl.constexpr,
     ROWS: tl.constexpr,
@@ -453,7 +527,10 @@ def _index_query_rope_quant(
     DENSE_WEIGHTS: tl.constexpr,
     DENSE_POSITIONS: tl.constexpr,
     DENSE_ROPE: tl.constexpr,
+    enable_pdl: tl.constexpr,
 ):
+    if enable_pdl:
+        tl.extra.cuda.gdc_wait()
     # Layout specialization restores vector addressing without putting live
     # counts or arbitrary strides in the compilation key.
     if DENSE_QUERY:
@@ -478,6 +555,8 @@ def _index_query_rope_quant(
             )
             tl.store(SCALES + rows, 0x01010101, rows < N)
             tl.store(WEIGHTS + rows, 0, rows < N)
+            if enable_pdl:
+                tl.extra.cuda.gdc_launch_dependents()
             return
         live = live & (token < num_live_rows)
     d = tl.arange(0, 128)
@@ -498,7 +577,10 @@ def _index_query_rope_quant(
     q = tl.where((d >= 64)[None, :], rotated, q).to(tl.bfloat16).to(tl.float32)
     groups = tl.reshape(q, (ROWS, 4, 32))
     amax = tl.maximum(tl.max(tl.abs(groups), 2), 6 * 2.0**-126)
-    packed, exponent = _mxfp4_index_rows(groups, tl.div_rn(amax, 6.0), ROWS)
+    if ASCEND:
+        packed, exponent = _ascend_pack_index_rows(groups, tl.div_rn(amax, 6.0), ROWS)
+    else:
+        packed, exponent = _mxfp4_index_rows(groups, tl.div_rn(amax, 6.0), ROWS)
     weight = tl.load(W + token * W0 + head * W1, live, 0).to(tl.float32)
     scaled = (weight * tl.full((), SCALE, tl.float32)).to(tl.bfloat16)
     scale_words = _ue8m0_word(exponent)
@@ -509,6 +591,8 @@ def _index_query_rope_quant(
     )
     tl.store(SCALES + rows, scale_words, rows < N)
     tl.store(WEIGHTS + rows, scaled, rows < N)
+    if enable_pdl:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 @register_kernel(
@@ -517,7 +601,7 @@ def _index_query_rope_quant(
     name="triton_dsv41_index_query_rope_quant",
     solution="triton",
     signatures=[format_signature(x=dense_tensor_format(torch.bfloat16))],
-    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
+    capability=_CACHE_CAPABILITY,
     priority=Priority.PORTABLE,
 )
 def triton_dsv41_index_query_rope_quant(
@@ -548,7 +632,8 @@ def triton_dsv41_index_query_rope_quant(
         raise ValueError("num_live_rows must be a single int64 on the query device")
     count = query.shape[0] * query.shape[1]
     if count:
-        _index_query_rope_quant[(triton.cdiv(count, 4),)](
+        enable_pdl = pdl_enabled()
+        kernel_launcher(_index_query_rope_quant, (triton.cdiv(count, 4),))(
             query,
             head_weights,
             positions,
@@ -563,6 +648,7 @@ def triton_dsv41_index_query_rope_quant(
             *head_weights.stride(),
             positions.stride(0),
             cos_sin_cache.stride(0),
+            query.device.type == "npu",
             weight_scale,
             cos_sin_cache.shape[0],
             4,
@@ -570,11 +656,19 @@ def triton_dsv41_index_query_rope_quant(
             head_weights.stride() == (query.shape[1], 1),
             positions.stride(0) == 1,
             cos_sin_cache.stride(0) == 64,
+            enable_pdl=enable_pdl,
             num_warps=4,
             enable_fp_fusion=False,
             debug=True,
+            **({"launch_pdl": True} if enable_pdl else {}),
         )
     return (data, scales), weights
+
+
+register_triton_warmup(
+    _index_query_rope_quant,
+    variants=({"DENSE_WEIGHTS": (False, True)},),
+)
 
 
 @triton.jit(
@@ -597,7 +691,11 @@ def _global_rope_scatter(
     S0,
     MAX_POS: tl.constexpr,
     CONTIGUOUS_ROW: tl.constexpr,
+    ASCEND: tl.constexpr,
+    enable_pdl: tl.constexpr,
 ):
+    if enable_pdl:
+        tl.extra.cuda.gdc_wait()
     token = tl.program_id(0).to(tl.int64)
     position = tl.maximum(tl.load(POS + token * POS0).to(tl.int64), 0)
     position_valid = position < MAX_POS
@@ -623,6 +721,8 @@ def _global_rope_scatter(
         amax = tl.max(tl.abs(grouped), axis=1)
         scale = _global_e4m3_scale(amax)
         scale_bytes = scale.to(tl.float8e4nv).to(tl.uint8, bitcast=True)
+        if ASCEND:
+            scale = _decode_positive_e4m3(scale_bytes)
         scaled = tl.reshape(tl.div_rn(grouped, scale[:, None]), (512,))
         lo, hi = tl.split(tl.reshape(_e2m1_encode(scaled), (256, 2)))
         base = CACHE + (slot // 64) * C0
@@ -641,6 +741,8 @@ def _global_rope_scatter(
             else (scales // 288) * C1 + (scales % 288) * C2
         )
         tl.store(base + scales_offset, scale_bytes)
+    if enable_pdl:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 @register_kernel(
@@ -649,7 +751,7 @@ def _global_rope_scatter(
     name="triton_dsv41_global_rope_scatter",
     solution="triton",
     signatures=[format_signature(x=dense_tensor_format(torch.bfloat16))],
-    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
+    capability=_CACHE_CAPABILITY,
     priority=Priority.PORTABLE,
 )
 def triton_dsv41_global_rope_scatter(
@@ -698,6 +800,29 @@ def triton_dsv41_global_rope_scatter(
     ):
         raise ValueError("Global cache must not have broadcast writes")
     if values.shape[0]:
+        if (
+            values.device.type == "npu"
+            and current_platform().is_ascend_950
+            and has_optional_package("tilelang")
+            and has_optional_package("tile_kernels")
+            and values.stride(1) == 1
+            and cache.stride(1) == 288
+            and cache.stride(2) == 1
+        ):
+            from tokenspeed_kernel_npu.ops.fp8_projection import (
+                ascend_dsv41_global_rope_scatter_kernel,
+            )
+
+            flat_cache = cache.as_strided(
+                (cache.shape[0], 64 * 288), (cache.stride(0), 1)
+            )
+            kernel = ascend_dsv41_global_rope_scatter_kernel(
+                "int64" if positions.dtype == torch.int64 else "int32",
+                "int64" if slots.dtype == torch.int64 else "int32",
+            )
+            kernel(values, positions, cos_sin_cache, slots, flat_cache)
+            return
+        enable_pdl = pdl_enabled()
         kernel_launcher(_global_rope_scatter, (values.shape[0],))(
             values,
             positions,
@@ -712,9 +837,12 @@ def triton_dsv41_global_rope_scatter(
             slots.stride(0),
             cos_sin_cache.shape[0],
             cache.stride(1) == 288 * cache.stride(2),
+            ASCEND=values.device.type == "npu",
+            enable_pdl=enable_pdl,
             num_warps=4 if values.shape[0] <= 512 else 1,
             enable_fp_fusion=False,
             debug=True,
+            **({"launch_pdl": True} if enable_pdl else {}),
         )
 
 

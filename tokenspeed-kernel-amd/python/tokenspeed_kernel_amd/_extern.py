@@ -424,3 +424,38 @@ def shared_store_i64_masked(address, index, value, live, _semantic):
         is_pure=False,
         _semantic=_semantic,
     )
+
+
+@tl.core.extern
+def shared_compare_swap_i32_masked(address, index, compare, value, live, _semantic):
+    """Atomically replace a 32-bit LDS element equal to ``compare`` with
+    ``value`` in live lanes; return the old element (0 in other lanes).
+    Workgroup scope, relaxed order. Launch with
+    :func:`extern_compile_options`.
+    """
+    return _call(
+        "shared",
+        "compare_swap_i32_masked",
+        [address, index, compare, value, live],
+        (tl.int32, tl.int32, tl.int32, tl.int32, tl.int32),
+        tl.int32,
+        is_pure=False,
+        _semantic=_semantic,
+    )
+
+
+@tl.core.extern
+def shared_or_i32_masked(address, index, value, live, _semantic):
+    """Atomically OR ``value`` into a 32-bit LDS element in live lanes;
+    return the old element (0 in other lanes). Workgroup scope, relaxed
+    order. Launch with :func:`extern_compile_options`.
+    """
+    return _call(
+        "shared",
+        "or_i32_masked",
+        [address, index, value, live],
+        (tl.int32, tl.int32, tl.int32, tl.int32),
+        tl.int32,
+        is_pure=False,
+        _semantic=_semantic,
+    )

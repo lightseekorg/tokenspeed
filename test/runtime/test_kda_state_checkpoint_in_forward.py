@@ -154,6 +154,7 @@ class _Server:
             *_backend_config("cuda"),
             enable_prefill_graph=False,
             kda_backend=_prefill_solution(),
+            writes_state_checkpoints_in_forward=True,
         )
         self.backend.set_kv_pool(self.pool)
         # InputBuffers.execution_slots_buf, as the executor binds it.

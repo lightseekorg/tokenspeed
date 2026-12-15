@@ -45,6 +45,7 @@ register_cuda_ci(
     suite="runtime-2gpu",
     disabled_on_runners=["amd-*"],
     disabled_on_runners_reason="the one-hop exchange is an NVIDIA NVLink path",
+    exclusive_group="process-groups",
 )
 
 _CAP = 64 << 10
@@ -94,11 +95,11 @@ def _worker(rank: int, degree: int, rendezvous: str) -> None:
         set_global_backend(backend)
         nccl = backend.nccl
         global_server_args_dict["force_deterministic_rsag"] = True
-        assert not prepare_small_exchange(group, _CAP, _CAP, _TIMEOUT_NS)
+        assert not prepare_small_exchange(group, _CAP, _CAP, 0, _TIMEOUT_NS)
         global_server_args_dict["force_deterministic_rsag"] = False
-        assert prepare_small_exchange(group, _CAP, _CAP, _TIMEOUT_NS)
+        assert prepare_small_exchange(group, _CAP, _CAP, 0, _TIMEOUT_NS)
         # A second caller of no larger capacity shares it.
-        assert prepare_small_exchange(group, _CAP // 2, _CAP, _TIMEOUT_NS)
+        assert prepare_small_exchange(group, _CAP // 2, _CAP, 0, _TIMEOUT_NS)
         state = backend._small_exchanges[group]
 
         def calls() -> int:

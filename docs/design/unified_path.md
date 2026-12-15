@@ -131,6 +131,29 @@ can never see a silently-defaulted one. This is deliberate — a `= False`
 default once hid `extend_with_prefix` being swallowed by a composite's
 `**kwargs`, and FlashMLA planned a ragged prefill for a prefix-cached batch.
 
+Where the leaf prefills over gathered histories (`dsa_kvp_history_prefill`:
+on AMD, and on NVIDIA where the registry's sparse prefill core declares
+`row_shard`), it plans a pure KVP extend from the same host mirror instead:
+every rank gathers each request group's history pages from their owners into
+a fixed workspace. On AMD each rank then attends every row with its own heads.
+Where the core declares `row_shard` (one read of a row's selected KV serves
+all its heads; `dsa_kvp_history_rows_sharded`), each rank instead scores and
+attends only its share of each group's rows with every rank's heads, and
+hands the heads back (the row-sharded arm).
+
+The row-sharded arm's workspace holds `min(context_len, 128k)` tokens, and a
+group's gather takes the group size times its busiest owner's page count.
+
+On AMD every pure KVP extend takes the gathered arm. Where the core shards
+rows, an extend takes the row-sharded arm only if its rows pay for the gather
+(a measured bound on history tokens per extend row; `_row_shards_kvp_extend`,
+on host sums) and then every request's owner-padded gather fits
+(`_history_fits_workspace`, which counts page owners only once the first
+holds). Otherwise it gathers no history and keeps the head-sharded KVP arm:
+every rank gathers the group's query heads, attends its own pages, and the
+partials merge. On such a core a short extend on a long prefix always lands
+there.
+
 Extend planning uses the existing CPU length mirrors for host arithmetic:
 total cache length is the cached prefix plus the current input length.
 FlashInfer receives host CSR metadata derived from those mirrors, with fresh
@@ -150,6 +173,11 @@ including eager collective writes into preallocated workspaces.
 NPU graph task updates and replay run in inference mode because they write the
 output tensors allocated during capture. This applies to active and idle DP
 ranks; callers need not establish an inference context.
+
+DeepSeek V4.1 DSpark can use a fixed proposal count from one through the
+checkpoint block size. The draft evaluates that many rows per request. The
+target verifies those proposals plus the anchor in both eager and graph mode.
+Omitting the width uses the full trained block.
 
 ### Whole-graph draft overlap
 
@@ -220,6 +248,14 @@ supported logits dtype up front, keyed by the head's
 the prepared state matching `logits.dtype`, with the portable packed-key
 all-reduce prepared as the fallback for any other dtype. They never construct,
 rendezvous or allocate communication state.
+
+Before KV sizing, a gate-independent pass prepares only the vocabulary-to-request
+exchange for shared attention-DP heads, sized by the per-rank decode token capacity.
+The later sampling-wired pass reuses it and resolves argmax state, avoiding
+unused draft argmax allocations before speculative sampling disables that gate. Draft and
+target heads reuse the backend-owned exchange for a shared vocabulary width.
+Prepared even BF16 exchanges write caller-owned full-vocabulary rows directly,
+without a separate receive-layout copy; other layouts keep the generic collective.
 
 ### Ascend context-parallel decode
 
@@ -389,8 +425,9 @@ from one first bound to that pool:
   pool's specs, page counts, and request-slot capacity), `init_cuda_graph_state`,
   `init_prefill_graph_state` and `preallocate_verify_workspace` again after
   a rebind, as after a first bind. A probe pool must still hold `max_bs`
-  state rows for live dense checkpoints. KDA stores its FP32 records and one
-  accepted count per request slot in a separate allocation. The backend tree
+  state rows for live dense checkpoints. KDA stores its FP32 records,
+  pre-convolution rings and `retained_slot_state` (one accepted count and one ring
+  state) per request slot in a separate allocation. The backend tree
   covers only itself: the executor's own pool references
   (`token_to_kv_pool`, its cache runtime contract, the drafter's
   pool) and the layer-to-group stamps `bind_cache_groups` writes on the
@@ -416,7 +453,11 @@ from one first bound to that pool:
   memory profile cannot hold it, since a serving arena would not fit either)
   and captures a few entries of each
   ladder -- the widest three, then one a third and one two thirds of the
-  way down -- with a driver-memory delta around each capture. The widest
+  way down -- with a driver-memory delta around each capture. After a
+  ladder's first capture, each delta drops what the allocator's default pool
+  grew by: an eager warmup or attention break can leave a block live in that
+  pool, and the block pins its segment until a later capture frees it, so the
+  raw delta can include whole segments that are not graph memory. The widest
   samples form a window priced at its positive bytes, plus one granule the
   window may hide (readings move in 2 MiB, from the driver's graph memory
   and the allocator's segments alike), over every marginal; each sample
@@ -512,8 +553,26 @@ Each padded stage also marks the same live prefix in the expert load recording
 mask when recording is configured. Both filters are restored before eager
 narrowing or the next forward. Exact fits use (1, 1) directly.
 
+V4.1 can skip that staging: its MegaMHC join writes the FFN input's FP8 codes
+and scales, and its fused router the routes, straight into MegaMoE's buffer
+(`MegaMoEStagingBuffers`). Only uncaptured forwards do this, since they are
+unpadded and see (1, 1); captured decode graphs and prefill graph segments
+stage through the kernel. Under expert placement the kernel still stages the
+routes, mapping and counting them. The fused router allocates its per-stream
+barrier at its first uncaptured launch on a stream, inside the persistent
+workspace region, so a capture must follow a warmup on its stream.
+
 FlashInfer MXFP4 MegaMoE uses the same pair in its route-tail clear, masking
 graph filler and unused workspace rows together without additional storage.
+
+Kimi K3 decode also routes no experts for a padded replay's filler rows. Its
+model reads the live row count on device from the KDA decode metadata: the
+last `query_start_loc` offset, which the padded refresh writes as live
+requests times the verify width. The TP8 decode chain's experts group and
+finalize only the leading live rows and publish zero partials for the rest;
+the layer path's biased-sigmoid top-k (`num_token_non_padded`) gives the rest
+ids -1 and weights 0, which the routing plan skips. Live rows keep their
+routes, their order and their weights.
 
 For full decode the pair counts requests, so one pair serves the replay's forwards
 of different rows per request, such as the DeepSeek V4.1 target's rows and
@@ -574,12 +633,14 @@ reads those buffers before the next refresh rewrites them. KDA's refresh then
 readies every layer's retained history in one launch, outside the graph and
 ahead of the replay, the eager forward or a mixed forward's decode rows: a
 request whose accepted count would overflow the history capacity folds its
-records into its live blocks, and one that moves to a live block gets its
-dense base copied there, so verify only reads live blocks
-(`KdaAttnBackend._prepare_retained_history`). An extend clears its rows'
-counts once, after the last KDA layer's gather, eager or replayed.
+records into its live blocks, a moved request gets its dense base copied, and
+an unseeded slot has its pre-convolution rings seeded from the input block's
+convolution taps (`KdaAttnBackend._prepare_retained_history`). The launch also
+snapshots each row's `(eff, head)` for verify and commit. An extend
+materializes any seeded ring into its live blocks before prefill convolution
+and clears `(count, qkv_ring_state)` once after the last KDA layer's gather.
 
-After verification, GDN, KDA, and PLE resolve the accepted state's destination
+After verification, staged GDN and PLE resolve the accepted state's destination
 with `commit_state_pages`, once per state group and only for live requests:
 the live slot, with the acceptance clamped, in one launch.
 `state_verify_commit_rows` maps those blocks to layers and computes
@@ -588,9 +649,9 @@ Its inputs and outputs are contiguous: blocks are `[groups, batch_size]` for
 grouped state or `[batch_size]` for PLE, so no explicit strides are needed.
 Non-positive blocks resolve to row -1 so copies skip the null page. Keep this
 arithmetic in the kernels, without eager casts, gathers, `index_select` or
-`repeat`. GDN and KDA share their backend block resolver; PLE uses its own
-group's block vector and copies the shared context once and local convolution
-states in one batched launch.
+`repeat`. PLE uses its own group's block vector and copies the shared context
+once and local convolution states in one batched launch. Retained GDN and
+KDA reuse the refreshed `[groups, bs]` page bank directly in one commit launch.
 
 GDN (prefill, decode, and verify), QSA, and gated residual kernels follow
 `pdl_enabled()`, passed explicitly to QSA indexing kernels. Waits precede
@@ -698,6 +759,23 @@ an extend to its prefill kernel, also runs its cached-prefix extend kernel on
 the same rows during this traversal; that kernel compiles every variant a
 later batch can pick.
 
+The dummy extend commits every row and fills whole KPool pools, so on its own
+rows it also runs the partial-write MLA prologue, the KPool tail write and
+every KPool selection path. Work only live requests reach (cached-prefix
+planning, state paging, the post-verify commit) compiles in the backends'
+`warmup_prefill_kernels` and `warmup_decode_kernels` hooks, which the executor
+calls after the traversal and composites forward to their children; a hook
+leaves the cache and every request's state unchanged. A mixed batch runs its
+decode rows eagerly at their own request count, on slices from its first
+decode row, so those kernels do not specialize on the alignment of sliced
+pointers and compile every request-count plan under `kernel_warmup`.
+
+GVR warmup prepares prefill selection plans for serving batches without a
+decode plan. KPool prefill also prepares its dense-decode fallback during
+warmup. DSA prepares GVR plans only when startup reaches selection; a short
+prefill that selects all candidates can leave the first eager serving call
+to compile them.
+
 CuTe QSA keeps query rows and selected-slot row strides dynamic; model
 geometry, selection budgets and launch configurations stay static. Warmup
 covers encountered static signatures, including aligned and partial stream
@@ -743,9 +821,10 @@ QSA top-k uses separate CUDA, Triton, and Gluon solutions selected through
 On NVIDIA, QSA scoring and both CUDA and Triton top-k follow the captured PDL
 setting and wait before producer-owned reads when enabled. gfx950 Gluon has
 no dependency wait. DSA persistent decode selection also follows that
-setting, including cluster launches. Small non-cluster PDL grids use a one-block
-register budget when their row count fits the SM count; larger grids retain the
-two-block budget. These precompiled launch-bounds variants use the same algorithm and
+setting, including cluster launches. GVR decode and prefill selection retain
+the same PDL setting in their compiled plans. Small non-cluster PDL grids use a
+one-block register budget when their row count fits the SM count; larger grids
+retain the two-block budget. These precompiled launch-bounds variants use the same algorithm and
 captured shapes, without reading device lengths. The compiler determines
 register allocation and occupancy. Register and streaming selectors retain both
 budgets: spreading waiting CTAs also benefits short-row selection while scoring finishes.
@@ -883,11 +962,18 @@ and optional `None` leaves. Each tensor lands in stable handoff storage before
 the next segment runs; same-shaped leaves that are live together have separate
 buffers. Replay of a tuple output rejects changed structure, dtype, device or
 trailing dimensions; any output may have shorter leading rows, and replay clears
-the padded tail on every leaf. Sequential
+the padded tail on every leaf. A buffer a break writes in place for a later
+segment is no leaf, so the break zeroes its padded tail itself (GLM-MoE-DSA's
+FP8 `o_proj` rows, `output_fp8`). Sequential
 breaks may reuse handoffs after their previous results are consumed, and captures
 that never replay concurrently may share those storage slots across token buckets.
 Tensor inputs keep their weak storage aliases and context arguments are rebound
-to the live forward context, independently of the output structure.
+to the live forward context, independently of the output structure. A
+non-contiguous leaf keeps its strides: its handoff is an `as_strided` view over
+a zero-initialized flat buffer sized for the leaf's span. MN-major leaves whose
+column stride is the row count rounded up (such as 4-row-aligned scales) share
+one slot across token buckets, so widest-first captures reuse the widest
+bucket's buffer.
 
 ### One output layout per forward
 
@@ -995,6 +1081,12 @@ same uniform padded decode counts as their target batches.
 
 V4.1 completes deferred HC posts and reductions before stage handoffs or
 Engram updates. The fixed graph input state contains only completed residuals.
+An Engram layer's MXFP8 table rows depend only on the Engram layer's hash IDs.
+In every phase including prefill graph capture, the preceding decoder layer in
+the same stage gathers the Engram layer's rows on the HC stream beside the
+preceding layer's own FFN and joins the fork before returning complete rows.
+The fork opens after the attention break, so this overlap relies on the FFN
+holding no graph break; a decode monokernel launch skips Engram prefetch.
 On SM100/SM103, target and DSpark decode use packed CuTe mHC for up to 16
 local attention rows or 336 local FFN rows after padding and row selection.
 Its reduction order can change greedy tokens, so bitwise numerics use the canonical path.
@@ -1023,7 +1115,9 @@ count is a dummy extend of that many one-token requests, which the probe
 arena's floor covers. They are breakable graphs in one private pool, apart
 from the target's prefill and decode pools. Their static buffers are
 allocated outside the measured windows, like the target graph's static
-outputs, so the utilization headroom funds them. A drafter's single prefill
+outputs, so the utilization headroom funds them. These static buffers use the
+executor's CPU-backed regions, including lazy outputs and a growing K/V tile;
+graph-private scratch remains discardable. A drafter's single prefill
 graph of its own (`captures_prefill_graph`, the `prefill:drafter` ladder) is a
 separate hook with its own contract.
 
@@ -1050,16 +1144,18 @@ one replay decision on every rank that runs the round's collectives: no
 attention DP, no pipeline. Tensor- and expert-parallel ranks run the same
 round, so they replay alike.
 
-A block drafter (DFlash, DSpark) over an MLA draft writes the round's draft
-context K/V eagerly, as its rows follow the round's tokens, and replays the
-block draft: the block forward and the proposal sampling, recorded per
-request count. The block rows of an MLA draft are decode rows whatever the
-round, so before a replay the host stages the block-end lengths and positions
-and refreshes the draft decode metadata over the graph's fixed buffers
-(`for_graph_replay`), as the decode graph's refresh does; the graph fills the
-block-end lengths in place, and the attention stays at its breaks. A round
-replays under the same conditions as Eagle's decode steps: a pure extend at a
-captured count, no attention DP, query shard or pipeline.
+A block drafter (DFlash, DSpark) writes the round's draft context K/V
+eagerly, as its rows follow the round's tokens, and replays the block draft:
+the block forward and the proposal sampling, recorded per request count. The
+block forward reads the draft's decode metadata whatever the round (an MLA
+draft's block rows are decode rows; an MHA draft's block decode ignores the
+extend count), so before a replay the host stages the block-end lengths and
+positions and refreshes the draft decode metadata over the graph's fixed
+buffers (`for_graph_replay`), as the decode graph's refresh does; the graph
+fills the block-end lengths in place, and the attention stays at its breaks.
+The capture, the staging and the eager block draft use the same extend
+count. A round replays under the same conditions as Eagle's decode steps: a
+pure extend at a captured count, no attention DP, query shard or pipeline.
 
 A one-layer draft whose rows meet only at attention (the MTP heads of Qwen3.5
 and Qwen4-Exp, each a `SplitExtendDraft`) splits its extend rounds. A row's
@@ -1333,19 +1429,20 @@ executor and output-processor path.
 
 Synthetic acceptance length shares executor scheduling, logit processing,
 persistent output buffers and downstream state updates with ordinary
-verification. Only the greedy sampler supports this benchmark mode. It runs
-its ordinary full-width verification kernel
-before overriding the result with a forced draft prefix and a target token
-at the selected cutoff. This retains verification cost in the benchmark;
-synchronization and downstream state updates consume only the final synthetic
-outputs. The override reuses the target argmax at the cutoff, without resampling
-or a second executor path. DP sampling and other sampling backends are rejected.
-The persistent length
-buffer is refreshed in `prepare_step` or `prepare_capture`, outside graph
-capture, using a private device generator. Preparation must remain
-asynchronous so it does not stall forward launches.
+verification. The greedy and Sonic samplers support this benchmark mode.
+FlashInfer supports it with sampled drafts. Each runs its ordinary full-width
+verification before overriding the result with a forced draft prefix and a
+target token at the selected cutoff. With FlashInfer batch-DP sampling, each
+rank verifies whole requests and applies their forced lengths before the
+group gathers the outputs. A sharded head must share the attention TP
+group so every peer starts with the same request rows.
+The sampler refreshes the persistent length buffer in `prepare_step` or
+`prepare_capture` using a private device generator outside graph capture.
+Preparation stays asynchronous so it does not stall forward launches.
 The sampler precomputes the configured length's floor, fractional part and
 integer flag at initialization and reuses them for each buffer refresh.
+Capture preparation restores the private generator before returning, so
+capturing additional graph variants does not change the serving sequence.
 
 ### Non-speculative serving is the N == 1 case, not a second path
 
@@ -1380,8 +1477,10 @@ the verify width. The target's model config supplies the context when
 `--max-model-len` is omitted. For DeepSeek YaRN, the draft can cover up to the
 native table size (`ceil(original_max_position_embeddings * factor)`)
 regardless of its declared `max_position_embeddings`. Startup fails if the
-resolved target context exceeds that capacity. Other DFlash drafts use their
-declared context.
+resolved target context exceeds that capacity. With default RoPE, DFlash and
+DSpark keep the declared table and extend it when the target's context plus
+speculative lookahead reaches past its last row. The additional rows use the
+same frequencies and allow a final block to finish at the advertised limit.
 
 ### Sampling positions are independent of the KV frontier
 
@@ -1665,8 +1764,18 @@ Required `logits`/`stream` features keep backend overrides within the requested
 algorithm, including forced kernel names that bypass ordinary operator matching.
 CUDA selection owns its launch details and scratch. Automatic
 selection uses query rows, table capacity, and supported layouts, never the
-prefill/decode mode. The caller's logits budget forces streaming when the score
-matrix would exceed it. Explicit paths bypass that automatic budget.
+prefill/decode mode. Complete four-query target verification on SM107 also uses
+the scheduler's read-only host page spans, excluding padding and without a D2H
+read. Metadata refresh reuses the host page spans already transferred with the
+batch; QSA reads them only when live history can change the shape-selected
+kernel at that physical graph width. Only then does the target capture a logits
+companion graph, retaining the original sampler route and draft graphs. Replay
+selects after the metadata refresh. The prefill indexer's eager break uses the
+same shape-and-budget policy without live decode history. Other widths and models
+keep their existing graph keys and shape routing. Mixed/draft layouts do not
+borrow target live lengths. The caller's logits budget forces streaming when the
+score matrix would exceed it. Explicit paths bypass that budget and host policy
+without reading page spans.
 
 Blackwell CuTe streaming supports four BF16 index heads of width 128,
 64-block pages, block top-k 512, and up to 2048 page-table columns. Within
@@ -1754,8 +1863,14 @@ geometries, including separate scale planes on SM90.
 Other supported NVIDIA inputs use FA2 or Triton over equivalent physical slots.
 All kernels share the cache writer and sparse-attention call. The indexer
 returns physical slots across graph breaks and keeps logical candidates
-in the existing per-forward share for both stages. Draft steps carrying
-only physical slots use the direct-slot kernels.
+in the existing per-forward share for both stages.
+
+A pure eager target prefill with the grouped FP8 reader can consume logical
+blocks directly. The indexer passes the layer's selection and row layout to
+attention, which expands physical slots on first use if the reader requires
+them. Warmup, draft reuse, and query-sharded forwards keep the tensor
+handoff. Draft steps carrying only physical slots use the direct-slot
+kernels.
 
 The QSA leaf owns PrimTS plans and per-device scratch for its current KV pool.
 Calls, including graph replays, are ordered across streams. Rebinding drops
@@ -1805,12 +1920,14 @@ the arena. Replay capability determines this reservation even without a drafter;
 prefill-only engines do not reserve decode records. NVIDIA target verification and
 commit use saved corrections for both BF16 and FP16 activations; the same
 batched recovery also handles a layer subset. AMD uses its registered
-batched recovery over saved records. Fused convolution verification retains
-original QKV in its records workspace. The registered backend owns the gate
+batched recovery over saved records. Fused convolution verification reads
+its convolution history from, and writes its candidates' raw QKV rows to, the
+request slot's pre-convolution ring. The registered backend owns the gate
 projection when the model does not supply a gate. Split convolution producers
-retain original QKV in the same launch that computes convolved rows. Both
-arrangements write the existing replay workspace; commit reads that workspace
-after acceptance. A missing batched binding is an error,
+do both in the same launch. After acceptance, KDA reuses the refreshed page
+bank in a single cross-layer retained commit (`commit_verified_state`) that
+updates `(count, qkv_ring_state)` for continuing requests and materializes
+records and ring taps only for requests ending in that forward. A missing batched binding is an error,
 not a reason to recompute each layer through a second commit path. Since forward
 mode is derived from the extend count, zero means decode at this entry. Hybrid
 delegates to the recurrent child.
@@ -1853,7 +1970,9 @@ summarizes what each layer can and cannot access:
 | state consumers (Mamba/KDA, Inkling conv, V4.1) | their own groups' raw `block_tables[gid]` (block vocabulary) | other groups' tables, runner padding |
 
 The runner (`ForwardStepRunner`) does one thing with tables: hand the
-bridge's `block_tables` dict to the top-level backend. Capture / idle /
+bridge's read-only `block_tables` mapping to the top-level backend. It also
+carries the scheduler row spans already read during packing, so QSA's graph
+selection does not query the scheduler a second time. Capture / idle /
 prefill-graph dummy forwards use the runner's `placeholder_block_tables(bs)`
 (full-width zero tables, null page 0, slices of one persistent allocation) —
 **always-contract delivery**: the dict is complete on every path, so no
@@ -1894,7 +2013,11 @@ one launch for every state group.
 The slot math lives in
 `paged/write_locations.py` as pure functions with one invariant: `slot = table[req, pos // P] * P + pos % P` is page-size
 invariant, so locations computed over the kernel-page stack equal
-raw-table locations bit for bit.
+raw-table locations bit for bit. Decode and window gathers keep inactive lanes
+on a valid request row and select column zero for overflow before addressing
+the table. Overflow still produces dummy slot zero, even if the first page
+is live. A table with zero columns yields zero slots without a page load.
+Only the active output prefix is written.
 
 `CacheBatchMetadata` travels no further than the runner; no backend receives
 it (`cache_metadata` / `forward_batch` kwargs are gone). V4.1 consumes the
@@ -1936,6 +2059,29 @@ tails — and doubles as that state's per-forward reset point. Paged KV
 leaves ignore it; it carries no table or page vocabulary.
 
 ## Write locations have one owner
+
+DFLASH's batch-invariant GQA context writer can project all layers' K/V
+columns together. The model prepares the stacked weights and GEMM plan
+before cache budgeting, in the persistent workspace region. The model runner
+registers that region before invoking model preparation; the executor is built
+later and cannot retroactively manage allocations made during this pass. Weight
+loading refreshes the stack in place so captured addresses survive an update.
+Each layer keeps its original K norm. For a native cache with the same dtype,
+the attention prologue rotates the normalized K and writes K/V together.
+A cache conversion keeps the separate RoPE result before conversion, preserving
+both rounding steps. The decode/mixed-round behavior is unchanged.
+Quantized or otherwise unsupported projection layouts keep their existing
+per-layer projection.
+
+Stacked context projections require the original batch-invariant,
+unquantized `DFlashAttention` projection contract. Ordinary GEMMs and
+DFlash2 projection layouts retain their per-layer projection path. Fused
+RoPE/cache writes keep `apply_k_rope`'s raw-position semantics rather than
+introducing a subclass position remapping in this optimization.
+
+Context projection preparation publishes the stacked plan only after its weights
+are initialized, and requires matching layer weight dtypes. Pools without an
+attention-prologue write target retain the separate RoPE and cache scatter.
 
 `write_locations(layer, forward_mode)` on the top-level backend addresses
 authoritative history — models, drafters, and the runner neither compute nor
@@ -2046,6 +2192,11 @@ A drafter sharing a target head constructs its head and logits processor from
 under attention DP the head is normally replicated even when attention uses
 multiple ranks. The factory checks the two logits layouts before binding.
 
+DFlash and DSpark cast shared target embeddings to the draft decoder's
+precision before the first layer. A caller-supplied residual must match
+these hidden states in shape, dtype and device. When the caller omits the
+residual, the draft clears its own buffer in the same precision.
+
 DFlash and DSpark retain the target's head shards across attention-DP ranks.
 Their shared head projection gathers the group's request rows; greedy
 proposals select across vocabulary shards, while sampled proposals return
@@ -2054,7 +2205,29 @@ DFlash selects each proposal independently. Eager idle ranks join the same colle
 The target and drafter keep the same head storage, so no additional full head
 is retained when cache capacity is profiled. Persistent head-group walk and
 gather scratch use the memory saver's workspace region.
+On Ascend 950, V4.1 DSpark and its target project the shared BF16 vocabulary
+weights directly into FP32 logits with the registered GEMM when the numerics
+envelope allows it. The draft Markov walk consumes those FP32 logits.
 DFlash2 retains a replicated head for its rank-local candidate selector.
+
+Draft heads with uniform, unpadded vocabulary shards select shard-local
+value/ID pairs through the shared `vocab_shard_topk` sampling entry before
+the existing packed all-gather and global merge. Selection preserves scaling in
+the logits dtype and exact global token IDs. The registry selects GVR on
+SM 10.0, 10.3 and 10.7 for uncapped, unmasked pair output with at least 8192
+shard columns and `9 <= k <= 2048` (all row counts and BF16/FP16/FP32), and
+Triton for narrower shards, smaller/larger `k`, Hopper, masking, pre-selection
+softcapping or full-logit outputs. Selection sizes derive from `k`; the lower
+`n` and `k` bounds are measured performance choices, not GVR correctness
+limits. GVR selection shares attention's runtime-managed workspace and process
+PDL setting, and warms its fixed tile width across all three row tiers on the
+first call so later eager batches and graph replay reuse the prepared plans.
+
+Whole-row sampled proposals use tiled statistics, a row reduction, and a
+direct FP32 `q` write to the request pool. DSpark's Markov bias is added
+inside these kernels, preserving activation rounding and the existing RNG
+stream. The verifier keeps its recorded-probability contract; scratch is
+allocated with sampled-drafting state before serving.
 
 Checkpoint tap labels remain zero-based completed-layer IDs. Prefix tap L is
 produced after L. AttnRes tap L is produced at L+1's entry by that layer's
@@ -2308,10 +2481,12 @@ and each live checkpoint's scratch row, token index and block. An unused
 slot keeps an in-range token index and block `-1`, which the masked writers
 of the conv window and the recurrent state skip. The stored states are the scan's own, so the checkpoint
 blocks match eager bit for bit; the cost is the extra scratch writes and the
-shared scratch. A backend without the flag, and every other family, keeps such
-a forward on its live metadata at the eager break. There KDA, whose scan
-kernels store no interior state, scans each checkpointed row's tokens before
-its checkpoint a second time and stores that scan's final state.
+shared scratch. KDA does the same where its prefill kernel stores interior
+states (`kda_paged_prefill_stores_state_checkpoints`; the gfx950 Gluon scan),
+its eager forwards included. A backend without the flag, and every other
+family, keeps such a forward on its live metadata at the eager break. There a
+KDA scan kernel that stores no interior state scans each checkpointed row's
+tokens before its checkpoint a second time and stores that scan's final state.
 
 Qwen4-Exp's composite passes these seams to its attention child, so its GDN
 layers run inline; PLE and the QSA indexer keep their breaks over their own
@@ -2453,8 +2628,11 @@ chunk on every rank, the executor builds a `QueryShardPlan` from the request
 lengths (`execution/query_shard.py`) and puts it on
 `ForwardContext.query_shard`. The shard is zigzag per request: every
 request's new rows are cut into `2N` near-equal segments and rank `r` takes
-segments `r` and `2N - 1 - r` of every request, so every rank holds an early
-and a late part of sufficiently long requests — under causal attention the
+segments `s` and `2N - 1 - s`, where `s = (r - i) % N` for request
+`i`. Rotating the owners spreads retained CED tails across ranks without a
+boundary exchange. A single request retains the original ownership. Every rank
+still holds an early and a late part of sufficiently long requests — under
+causal attention the
 two approximately balance. Short requests can leave ranks empty; those ranks
 still join every history collective.
 A contiguous split of the chunk would hand whole requests to single ranks
@@ -2649,6 +2827,10 @@ The contract a model (in tree or a plugin) implements:
   `gather_sampled_rows` and by any model that narrows to its live rows
   itself. A draft model's FULL capture under a shard is the shard's rows,
   which is what the next depth consumes.
+* Persistent LM-head exchange buffers are prepared before profiling the KV-cache
+  budget. The executor repeats preparation after shared heads and sampling are
+  wired; unchanged exchanges reuse their storage. Disabling graph-memory probing
+  does not exclude these buffers from startup memory accounting.
 * Prompt logprobs (`InputLogprobPlan`, `--input-logprob-chunk-tokens`): the
   plan's rows are full-layout rows. The forward thread stages the whole
   plan's targets and slots on every rank (the shifted ids are the whole span
@@ -2937,12 +3119,17 @@ ownership, graph lifetime and supported configurations.
 
 ### V4.1 context encoder/decoder with attention DP
 
-With attention DP, ordinary EP requires TP1 for attention, dense and MoE
-layers and `--disable-prefill-graph` for prefill. Each rank exchanges its
-narrowed row count on a dedicated host process group before the source FFN
-and again before the remaining decoder layers. Idle ranks join both exchanges
-and the expert collectives with zero rows. Pure decode uses the scheduler's
-counts. Fused EP manages its own dispatch and row-count exchange.
+With attention DP, attention and dense layers run TP1, and the MoE runs either
+ordinary EP (MoE TP1) or an MoE TPxEP group that spans every rank, such as DP2
+attention with MoE TP2: each MoE gathers every DP rank's rows over that group
+and reduce-scatters the partial sums back, the same exchange whether the group
+splits the experts or their intermediate dimension. Other attention-DP layouts
+(attention or dense TP > 1) are rejected during model construction. Prefill
+requires `--disable-prefill-graph`. Each rank exchanges its narrowed row count
+on a dedicated host process group before the source FFN and again before the
+remaining decoder layers. Idle ranks join both exchanges and the expert
+collectives with zero rows. Pure decode uses the scheduler's counts. Fused EP
+manages its own dispatch and row-count exchange.
 
 For mixed text/image prefills, ordinary EP gathers the routing mask with
 the activations in eight additional aligned lanes. The mask therefore
@@ -3065,8 +3252,9 @@ reserved write extent. The sampled path currently requires attention TP1.
 
 ## Deferred GDN accepted state
 
-`--enable-deferred-gdn-state` opts NVIDIA BF16 K128/V128 chain T4 verify into
-accepted recurrent replay at the next layer's WY read. Convolution still
+`--enable-deferred-gdn-state` enables single-round replay for NVIDIA BF16
+K128/V128 chain T4 verify when no history capacity is set. The next verify's
+WY read replays the accepted update. Convolution still
 commits during acceptance. Token and KV frontiers advance normally; pending
 recurrent state is a separate fact, never an artificially shortened frontier.
 
@@ -3076,12 +3264,19 @@ Stable slot records carry a generation, bank/row, logical frontier and current
 batch membership. The preceding accepted pages remain in the payload bank's
 metadata. A new forward toggles the destination bank, matches its slots against
 the old generation and materializes rows absent from the new batch before
-convolution can reuse their bank. Each layer consumes the matched old row;
+convolution can reuse their bank. The snapshot records the matched length in
+the current row workspace after checking the source pages across all layers.
+Verify reads that length directly. Each layer consumes the matched old row;
 acceptance retires that generation and records the new one. Padding owns no
 pending row. Batch counts, strides, bank choices and accepted lengths are
 runtime kernel inputs, including when the graph bucket changes. Acceptance
 refreshes its execution choice from the current forward. This lets graph
 replays defer acceptance again after an eager prefill.
+
+In the banked chain path, convolution waits for the snapshot and old
+state before signaling its successor. The deferred replay descriptor
+carries that ordering. WY uses a completion dependency on the banked
+convolution; other pending callers retain PDL.
 
 Only an in-place live state may be deferred. A first decode or checkpoint
 rotation with distinct source/destination blocks commits immediately, as do
@@ -3094,8 +3289,66 @@ that would remove the opportunity to share the next WY state read. The runtime
 retires replay before consumers use the live state
 ([Deferred recurrent state](scheduler.md#deferred-recurrent-state)).
 
-At a request exit, the device looks up the affected slots in the same records
+Single-round replay advertises request-exit writeback so the host retires
+pending records before cache reuse.
+At a request exit, the device looks up the affected slots in the records
 to select replay for writeback. The pinned slot
 uploads remain alive through the completion event. All metadata stages,
 including acceptance and exit operations outside target capture, are warmed
 before serving. Pipeline-parallel execution commits immediately.
+
+### Retained GDN history
+
+GDN and KDA default to 16 records on supported decode configurations.
+Ordinary decode uses a one-token window. `--linear-attn-history-capacity`
+sets the capacity and selects retained history when both GDN options are
+given. Each execution slot owns its accepted count, FP32 records, and
+pre-convolution ring. These survive reordering and rounds where the request
+is absent. A fresh owner starts with an empty slot.
+
+One cross-layer launch prepares the live rows before eager or graph decode.
+It folds accepted records when the next full window would exceed capacity. A
+State page move copies the dense base and keeps the records when they still
+fit. The ring is seeded from the input page on the first verify and follows
+the execution slot across page moves. Verify writes convolution inputs and
+recurrent records for its candidates. One acceptance launch advances the
+accepted counts and ring heads and materializes both states for ended
+requests. The recurrent fold reads the prepared counts and heads while the
+slot metadata is updated.
+
+Each prefill layer folds retained recurrent history into its gathered input
+and restores accepted convolution taps in the live page. The scan starts
+from that input and writes its final state. The last layer clears the
+extend rows' history after gathering. In a mixed batch the leading extend
+rows restore only their own inputs, while the trailing decode rows carry
+their verify history. Retraction uses the same State fold and peer
+acknowledgment as KDA. The cache recipe budgets the records, rings, and verify
+metadata in the CPU-backed `attention_state` region.
+
+## Canonical draft sampling scratch
+
+The `rl-bitwise` draft sampler selects the canonical probability recipe through
+kernel traits. It preserves the softmax, Gumbel and argmax leaves and fuses only
+their bookkeeping. On AMD, independent draft positions execute serially with
+the original per-position row count, RNG offsets and output columns. Flattening
+positions into the batch can change ROCm softmax probability bits, so canonical
+sampling does not batch positions on AMD. NVIDIA retains block sampling.
+The executor's existing `runtime_states` region owns its
+persistent scratch, including offsets and finite-check partials. A weights
+release restores their contents and addresses before captured graphs replay.
+The softmax leaf's lazily cached workspace uses the registered persistent
+workspace region as well, so its first eager call cannot retain an ordinary
+allocator segment across a release.
+The same region owns the draft model's reusable zero residual and lazy DSA
+length rows. State-verify row grids use their bound pool's `attention_state`
+region, or the registered workspace region before pool binding. Their eager
+growth can happen after startup or at a batch size outside the capture ladder; it must preserve the
+same release/resume contract as buffers allocated during initialization.
+Retraction images continue to carry q, the request parameters and the committed
+frontier through their existing owners. Batch-local round offsets are rebuilt
+from that frontier before each proposal round, including after a slot move.
+
+The DSA wrapper refreshes mixed-forward indexer metadata through the same
+per-batch-size buffers as decode. Context rows, causal KV lengths and the
+retained plan allocate on first use; later forwards overwrite them in place.
+Only decode rows enter a mixed-forward indexer plan.

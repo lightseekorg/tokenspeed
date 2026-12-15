@@ -55,9 +55,11 @@ import torch.distributed as dist
 from torch.multiprocessing.reductions import StorageWeakRef
 
 from tokenspeed.runtime.epd.recv_pool import (
+    RVQ_HTTP_MAX_SHARD_BYTES,
     is_epd_receive_node,
     recv_pool_geometry,
     split_slot,
+    use_http_rvq,
 )
 from tokenspeed.runtime.multimodal.inputs import MultimodalDataItem
 from tokenspeed.runtime.pd.host_peer import (
@@ -133,6 +135,7 @@ class EpdReceiveSettings:
     timeout_s: float
     # Aggregated receivers own transport; PD receivers share the KV peer.
     transport: PeerSettings | None = None
+    http_host: str | None = None
 
 
 class ReceivePools:
@@ -146,17 +149,33 @@ class ReceivePools:
     """
 
     def __init__(
-        self, *, slots: int, slot_bytes: int, num_deepstack: int, device: Any
+        self,
+        *,
+        slots: int,
+        slot_bytes: int,
+        num_deepstack: int,
+        device: Any,
+        http_rvq: bool,
     ) -> None:
         self.slots = slots
         self.slot_bytes, self.deepstack_slot_bytes = split_slot(
             slot_bytes, num_deepstack
         )
+        self.http_rvq = http_rvq
         self.buffer = torch.empty(
             slots * (self.slot_bytes + self.deepstack_slot_bytes),
             dtype=torch.uint8,
-            device=device,
+            device="cpu" if http_rvq else device,
+            pin_memory=http_rvq and torch.device(device).type in ("cuda", "npu"),
         )
+
+    def write_http(self, slot: int, body: bytes, required: int) -> None:
+        """Copy a validated body into the host slot used for asynchronous H2D."""
+        if not self.http_rvq or len(body) != required or required > self.slot_bytes:
+            raise ValueError("Invalid RVQ HTTP receive body")
+        start = slot * self.slot_bytes
+        tensor = torch.frombuffer(bytearray(body), dtype=torch.uint8)
+        self.buffer[start : start + required].copy_(tensor)
 
     @property
     def base(self) -> int:
@@ -300,6 +319,7 @@ class EmbeddingPublisher:
         self,
         landed: Sequence[tuple[Sequence[MultimodalDataItem], Sequence[LandedItem]]],
         admissions: Sequence[int] | None = None,
+        rvq_bytes: Sequence[Sequence[bytes | None]] | None = None,
     ) -> None:
         """Copy each landed item's rows out of its slot onto it: ``landed``
         holds one request's multimodal items and the items that landed since
@@ -317,8 +337,19 @@ class EmbeddingPublisher:
                     )
                 with self._lock:
                     charge = self._reserved[admissions[batch]]
-            for index, slot, row_start, row_count, rows in landed_items:
+            for position, (index, slot, row_start, row_count, rows) in enumerate(
+                landed_items
+            ):
                 item = items[index]
+                if slot is not None and self._pools.http_rvq:
+                    if (
+                        rvq_bytes is None
+                        or (body := rvq_bytes[batch][position]) is None
+                    ):
+                        raise RuntimeError("a landed RVQ HTTP slot is missing its body")
+                    self._pools.write_http(
+                        slot, body, row_count * self._hidden * self._dtype.itemsize
+                    )
                 item.encoded = self._take(
                     slot, row_start, row_count, rows, self._hidden, deepstack=False
                 )
@@ -415,8 +446,11 @@ class EmbeddingPublisher:
         a shard's other rows are left for the rebuild."""
         embedding = torch.empty((rows, width), dtype=self._dtype, device=self._device)
         if slot is not None:
-            embedding[row_start : row_start + row_count] = self._pools.rows(
-                slot, row_count, width, self._dtype, deepstack=deepstack
+            embedding[row_start : row_start + row_count].copy_(
+                self._pools.rows(
+                    slot, row_count, width, self._dtype, deepstack=deepstack
+                ),
+                non_blocking=self._pools.http_rvq,
             )
         return embedding
 
@@ -481,6 +515,9 @@ def build_epd_receive(
     # Resolved only past the gate: reading the vision tower's dtype raises on
     # a text-only model, and every text-only PD node calls this.
     facts = encoder_model_facts()
+    http_rvq = use_http_rvq()
+    if http_rvq and (facts.dtype != torch.int32 or facts.num_deepstack):
+        raise ValueError("HTTP EPD requires int32 RVQ without deepstack")
     shards = None
     if _agreed_shard_flag(attn_tp_size, attn_tp_cpu_group):
         shards = ShardGroup(
@@ -497,20 +534,24 @@ def build_epd_receive(
         ).current_stream().synchronize()
         logger.info(f"EPD embedding row sharding over {attn_tp_size} attn-TP ranks")
     slots, slot_mb = recv_pool_geometry()
+    slot_bytes = slot_mb << 20
+    if http_rvq:
+        slot_bytes = min(slot_bytes, RVQ_HTTP_MAX_SHARD_BYTES)
     pools = None
     if slots:
         pools = ReceivePools(
             slots=slots,
-            slot_bytes=slot_mb << 20,
+            slot_bytes=slot_bytes,
             num_deepstack=facts.num_deepstack,
             device=facts.device,
+            http_rvq=http_rvq,
         )
         logger.info(
-            f"EPD receive pool: {slots} slots x {slot_mb} MB "
+            f"EPD receive pool: {slots} slots x {slot_bytes} B "
             f"({pools.slot_bytes} B rows, {pools.deepstack_slot_bytes} B deepstack)"
         )
     transport = None
-    if server_args.disaggregation_mode == "null":
+    if server_args.disaggregation_mode == "null" and not http_rvq:
         local_ip = get_local_ip_by_remote()
         enable_mooncake_ipv6_for_host(local_ip)
         transport = PeerSettings(
@@ -523,9 +564,10 @@ def build_epd_receive(
         )
     settings = EpdReceiveSettings(
         transport=transport,
+        http_host=get_local_ip_by_remote() if http_rvq else None,
         slots=slots,
         slot_bytes=pools.slot_bytes if pools is not None else 0,
-        pool_base=pools.base if pools is not None else 0,
+        pool_base=pools.base if pools is not None and not http_rvq else 0,
         deepstack_slot_bytes=pools.deepstack_slot_bytes if pools is not None else 0,
         deepstack_base=pools.deepstack_base if pools is not None else 0,
         tp_size=attn_tp_size,

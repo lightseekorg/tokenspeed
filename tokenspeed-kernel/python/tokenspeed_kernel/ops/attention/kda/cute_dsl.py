@@ -26,6 +26,9 @@ plan uses live sequence boundaries for eager execution and capacity replay.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from dataclasses import replace
+
 import torch
 from tokenspeed_kernel._optional import has_optional_package
 from tokenspeed_kernel.ops.attention.kda import (
@@ -55,6 +58,10 @@ from tokenspeed_kernel.thirdparty.flashinfer.kda import cutedsl_kda_prefill
 from tokenspeed_kernel.thirdparty.flashinfer.kda_plan import (
     KdaPrefillPlan,
     build_kda_prefill_plan,
+)
+from tokenspeed_kernel.thirdparty.flashinfer.kda_segments import (
+    cutedsl_kda_segment_prefill,
+    kda_segment_scan_splits,
 )
 
 _SUPPORTED_ARCHES = frozenset(
@@ -102,7 +109,74 @@ def cutedsl_kda_nvidia_paged_prefill(
 ) -> KdaPrefillResult:
     """Use tensor extent and live boundaries after the facade admits capacity."""
     return _nvidia_kda_prefill(
-        cutedsl_kda_chunk_prefill, plan=plan, plan_layer=plan_layer, **kwargs
+        cutedsl_kda_chunk_prefill,
+        plan=plan,
+        plan_layer=plan_layer,
+        scan=cutedsl_kda_prefill,
+        **kwargs,
+    )
+
+
+@register_kernel(
+    "attention",
+    "kda_paged_prefill",
+    name="cutedsl_kda_nvidia_segment_paged_prefill",
+    solution="cutedsl_kda",
+    capability=CapabilityRequirement(
+        min_arch_version=ArchVersion(10, 0),
+        max_arch_version=ArchVersion(10, 7),
+        vendors=frozenset({"nvidia"}),
+    ),
+    signatures=format_signatures(("q", "k", "v"), "dense", {torch.bfloat16}),
+    # Above the serial chain, which scans the batches it cannot split.
+    priority=Priority.SPECIALIZED + 1,
+    traits={
+        "prefill_capacity": frozenset({True}),
+        "prefill_plan": frozenset({True}),
+        "recurrent_layout": frozenset({"v_major"}),
+    },
+)
+def cutedsl_kda_nvidia_segment_paged_prefill(
+    *,
+    capacity: KdaPrefillCapacity | None,
+    plan: KdaPrefillPlan | None,
+    plan_layer: int,
+    **kwargs,
+) -> KdaPrefillResult:
+    """Split long sequences into segments scanned side by side, then combined.
+
+    Batches that would not split run exactly the serial chain, so this kernel
+    serves every shape the serial chain does with the same plan and traits.
+    Exact-length calls decide from their host lengths; a capacity shape, which
+    replays other lengths, decides from its shape.
+
+    Args:
+        capacity: The capacity shape a captured prefill replays, or None for an
+            exact-length call.
+        plan: The per-forward KDA prefill plan, holding the segment schedule.
+        plan_layer: This layer's index into the plan's per-layer state.
+        **kwargs: The serial chain's inputs, passed through unchanged: ``q``,
+            ``k``, ``v``, the gate and beta inputs, the initial state and
+            ``cu_seqlens`` with its host copy ``cu_seqlens_cpu``.
+
+    Returns:
+        The prefill output and each sequence's final state, as the serial
+        chain returns them.
+    """
+    q = kwargs["q"]
+    splits = kda_segment_scan_splits(
+        kwargs["cu_seqlens_cpu"],
+        heads=q.shape[2],
+        total_tokens=q.shape[1],
+        live=capacity is None,
+        device=q.device,
+    )
+    return _nvidia_kda_prefill(
+        cutedsl_kda_chunk_prefill,
+        plan=plan,
+        plan_layer=plan_layer,
+        scan=cutedsl_kda_segment_prefill if splits else cutedsl_kda_prefill,
+        **kwargs,
     )
 
 
@@ -122,6 +196,7 @@ def cutedsl_kda_chunk_prefill(
     beta_is_logit: bool = True,
     plan: KdaPrefillPlan | None,
     plan_layer: int,
+    scan: Callable[..., tuple[torch.Tensor, torch.Tensor]],
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Scan BF16 Q/K/V views with FlashInfer's CuTe kernels.
 
@@ -132,6 +207,7 @@ def cutedsl_kda_chunk_prefill(
     this backend plans from device boundaries without a D2H. ``plan`` is a
     ``build_kda_prefill_plan`` shared by the batch's layers, ``plan_layer``
     this launch's row in it; without one, this call builds its own.
+    ``scan`` is ``cutedsl_kda_prefill`` or ``cutedsl_kda_segment_prefill``.
     Returns BF16 output and a separate FP32 final state.
     """
     if not beta_is_logit:
@@ -159,7 +235,7 @@ def cutedsl_kda_chunk_prefill(
     cu_seqlens = cu_seqlens.to(torch.int64)
     if plan is None:
         plan = build_kda_prefill_plan(cu_seqlens, heads=heads, layers=1)
-    out, final_state = cutedsl_kda_prefill(
+    out, final_state = scan(
         q,
         k,
         v,
@@ -174,6 +250,63 @@ def cutedsl_kda_chunk_prefill(
         plan_layer=plan_layer,
     )
     return out.view(batch, tokens, heads, dim), final_state
+
+
+def _split_producer_verify(
+    mixed_qkv: torch.Tensor,
+    conv_weights: torch.Tensor,
+    f_a_out: torch.Tensor | None,
+    f_b_weight: torch.Tensor,
+    beta_logits: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    *,
+    g_raw: torch.Tensor | None,
+    state_pool: torch.Tensor,
+    read_indices: torch.Tensor,
+    num_heads: int,
+    head_dim: int,
+    draft_token_num: int,
+    lower_bound: float | None,
+    retained_records: KdaRetainedRecords,
+    output_norm: KdaOutputNorm | None,
+) -> torch.Tensor:
+    """Run split conv/gate producers then CuTe DSL retained verify."""
+    if g_raw is None:
+        g_raw = torch.nn.functional.linear(f_a_out, f_b_weight)
+    conv_qkv = kda_verify_conv_update(
+        mixed_qkv,
+        conv_weights,
+        read_indices,
+        live_indices=retained_records.history.live_state_indices,
+        qkv_ring=retained_records.qkv_ring,
+        record_slots=retained_records.history.record_slots,
+        page_count=state_pool.shape[0],
+        num_heads=num_heads,
+        head_dim=head_dim,
+        draft_token_num=draft_token_num,
+        recurrent_layout="v_major",
+        query_start_loc=retained_records.query_start_loc,
+    )
+    return triton_nvidia_kda_fused_paged_verify_split(
+        mixed_qkv,
+        conv_weights,
+        f_a_out,
+        f_b_weight,
+        beta_logits,
+        A_log,
+        dt_bias,
+        state_pool=state_pool,
+        read_indices=read_indices,
+        num_heads=num_heads,
+        head_dim=head_dim,
+        draft_token_num=draft_token_num,
+        lower_bound=lower_bound,
+        retained_records=replace(retained_records, qkv_ring=None),
+        output_norm=output_norm,
+        g_raw=g_raw,
+        conv_qkv=conv_qkv,
+    )
 
 
 if current_platform().is_nvidia and has_optional_package("cutlass", "quack"):
@@ -320,7 +453,6 @@ if current_platform().is_nvidia and has_optional_package("cutlass", "quack"):
     def cute_dsl_kda_fused_paged_verify_step(
         mixed_qkv: torch.Tensor,
         conv_weights: torch.Tensor,
-        conv_states: torch.Tensor,
         f_a_out: torch.Tensor,
         f_b_weight: torch.Tensor,
         beta_logits: torch.Tensor,
@@ -337,26 +469,16 @@ if current_platform().is_nvidia and has_optional_package("cutlass", "quack"):
         output_norm: KdaOutputNorm | None,
         g_raw: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Run one-token record verify with the gate and convolution producers fused.
-
-        Same results as the split producers (``f_a_out @ f_b_weight.T`` and
-        ``kda_verify_conv_update``) followed by ``kda_recoverssm_verify``:
-        outputs, correction and key/gate records, and the pre-convolution rows
-        in ``retained_records.original_qkv``. The recurrent
-        and convolution states are read only. Inputs the CuTe DSL kernel
-        cannot address run those split producers instead. ``output_norm``
-        is applied before the store.
-
-        Returns the verify output as ``[1, tokens, num_heads, head_dim]``, or
-        with ``output_norm`` the normed ``[tokens, num_heads * head_dim]``.
-        """
+        """CuTe DSL 1-token fused verify entry; falls back to split producers when unsupported."""
         from tokenspeed_kernel.ops.attention.kda._cute_dsl.fused_verify_step import (
             fused_verify_step,
             fused_verify_step_supported,
         )
 
-        if retained_records is None or retained_records.original_qkv is None:
-            raise ValueError("fused verify step requires records with original rows")
+        if retained_records is None or retained_records.qkv_ring is None:
+            raise ValueError(
+                "fused verify step requires records with a pre-convolution ring"
+            )
         if draft_token_num != 1:
             raise ValueError(
                 f"fused verify step takes one-token windows, got {draft_token_num}"
@@ -366,17 +488,17 @@ if current_platform().is_nvidia and has_optional_package("cutlass", "quack"):
         mixed_qkv = mixed_qkv[:rows]
         f_a_out = None if f_a_out is None else f_a_out[:rows]
         beta_logits = beta_logits[:rows]
-        query_start_loc = retained_records.query_start_loc
+        query_start_loc = retained_records.query_start_loc[: batch + 1]
         if g_raw is not None or not fused_verify_step_supported(
             mixed_qkv,
             conv_weights,
-            conv_states,
+            retained_records.qkv_ring,
             f_a_out,
             f_b_weight,
             beta_logits,
             A_log,
             dt_bias,
-            state_pool,
+            state_pool[:, :num_heads],
             retained_records.history,
             query_start_loc,
             read_indices,
@@ -384,38 +506,25 @@ if current_platform().is_nvidia and has_optional_package("cutlass", "quack"):
             head_dim,
             lower_bound,
         ):
-            if g_raw is None:
-                g_raw = torch.nn.functional.linear(f_a_out, f_b_weight)
-            conv_qkv = kda_verify_conv_update(
+            return _split_producer_verify(
                 mixed_qkv,
                 conv_weights,
-                conv_states,
-                read_indices,
-                num_heads=num_heads,
-                head_dim=head_dim,
-                draft_token_num=draft_token_num,
-                recurrent_layout="v_major",
-                query_start_loc=query_start_loc,
-            )
-            return triton_nvidia_kda_fused_paged_verify_split(
-                mixed_qkv,
-                conv_weights,
-                conv_states,
                 f_a_out,
                 f_b_weight,
                 beta_logits,
                 A_log,
                 dt_bias,
+                g_raw=g_raw,
                 state_pool=state_pool,
                 read_indices=read_indices,
                 num_heads=num_heads,
                 head_dim=head_dim,
                 draft_token_num=draft_token_num,
                 lower_bound=lower_bound,
-                retained_records=retained_records,
+                retained_records=replace(
+                    retained_records, query_start_loc=query_start_loc
+                ),
                 output_norm=output_norm,
-                g_raw=g_raw,
-                conv_qkv=conv_qkv,
             )
         out = torch.empty(
             1, rows, num_heads, head_dim, dtype=mixed_qkv.dtype, device=mixed_qkv.device
@@ -423,7 +532,7 @@ if current_platform().is_nvidia and has_optional_package("cutlass", "quack"):
         fused_verify_step(
             mixed_qkv,
             conv_weights,
-            conv_states,
+            retained_records.qkv_ring,
             f_a_out,
             f_b_weight,
             beta_logits,
@@ -432,13 +541,14 @@ if current_platform().is_nvidia and has_optional_package("cutlass", "quack"):
             lower_bound,
             state_pool[:, :num_heads],
             retained_records.history,
-            retained_records.original_qkv,
-            query_start_loc[: batch + 1],
+            query_start_loc,
             read_indices,
             num_heads,
             head_dim,
             out.view(rows, num_heads * head_dim),
             output_norm,
+            # fused_verify_step_supported held above for these operands.
+            _validated=True,
         )
         return out if output_norm is None else out.view(rows, num_heads * head_dim)
 
@@ -477,7 +587,6 @@ if current_platform().is_nvidia and has_optional_package("cutlass", "quack"):
     def cute_dsl_kda_fused_paged_verify_window(
         mixed_qkv: torch.Tensor,
         conv_weights: torch.Tensor,
-        conv_states: torch.Tensor,
         f_a_out: torch.Tensor,
         f_b_weight: torch.Tensor,
         beta_logits: torch.Tensor,
@@ -494,26 +603,16 @@ if current_platform().is_nvidia and has_optional_package("cutlass", "quack"):
         output_norm: KdaOutputNorm | None,
         g_raw: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Run multi-token record verify with the gate and convolution producers fused.
-
-        Same results as the split producers (``f_a_out @ f_b_weight.T`` and
-        ``kda_verify_conv_update``) followed by ``kda_recoverssm_verify`` for
-        windows of 2 to 16 tokens: outputs, correction and key/gate records, and
-        the pre-convolution rows in ``retained_records.original_qkv``.
-        The recurrent and convolution states are read only. Inputs the CuTe
-        DSL kernel cannot address run those split producers instead.
-        ``output_norm`` is applied before the store.
-
-        Returns the verify output as ``[1, tokens, num_heads, head_dim]``, or
-        with ``output_norm`` the normed ``[tokens, num_heads * head_dim]``.
-        """
+        """CuTe DSL multi-token fused verify entry; falls back to split producers when unsupported."""
         from tokenspeed_kernel.ops.attention.kda._cute_dsl.fused_verify_window import (
             fused_verify_window,
             fused_verify_window_supported,
         )
 
-        if retained_records is None or retained_records.original_qkv is None:
-            raise ValueError("fused verify window requires records with original rows")
+        if retained_records is None or retained_records.qkv_ring is None:
+            raise ValueError(
+                "fused verify window requires records with a pre-convolution ring"
+            )
         batch = read_indices.shape[0]
         rows = batch * draft_token_num
         mixed_qkv = mixed_qkv[:rows]
@@ -523,13 +622,13 @@ if current_platform().is_nvidia and has_optional_package("cutlass", "quack"):
         if g_raw is not None or not fused_verify_window_supported(
             mixed_qkv,
             conv_weights,
-            conv_states,
+            retained_records.qkv_ring,
             f_a_out,
             f_b_weight,
             beta_logits,
             A_log,
             dt_bias,
-            state_pool,
+            state_pool[:, :num_heads],
             retained_records.history,
             query_start_loc,
             read_indices,
@@ -538,38 +637,25 @@ if current_platform().is_nvidia and has_optional_package("cutlass", "quack"):
             draft_token_num,
             lower_bound,
         ):
-            if g_raw is None:
-                g_raw = torch.nn.functional.linear(f_a_out, f_b_weight)
-            conv_qkv = kda_verify_conv_update(
+            return _split_producer_verify(
                 mixed_qkv,
                 conv_weights,
-                conv_states,
-                read_indices,
-                num_heads=num_heads,
-                head_dim=head_dim,
-                draft_token_num=draft_token_num,
-                recurrent_layout="v_major",
-                query_start_loc=query_start_loc,
-            )
-            return triton_nvidia_kda_fused_paged_verify_split(
-                mixed_qkv,
-                conv_weights,
-                conv_states,
                 f_a_out,
                 f_b_weight,
                 beta_logits,
                 A_log,
                 dt_bias,
+                g_raw=g_raw,
                 state_pool=state_pool,
                 read_indices=read_indices,
                 num_heads=num_heads,
                 head_dim=head_dim,
                 draft_token_num=draft_token_num,
                 lower_bound=lower_bound,
-                retained_records=retained_records,
+                retained_records=replace(
+                    retained_records, query_start_loc=query_start_loc
+                ),
                 output_norm=output_norm,
-                g_raw=g_raw,
-                conv_qkv=conv_qkv,
             )
         out = torch.empty(
             1, rows, num_heads, head_dim, dtype=mixed_qkv.dtype, device=mixed_qkv.device
@@ -577,7 +663,7 @@ if current_platform().is_nvidia and has_optional_package("cutlass", "quack"):
         fused_verify_window(
             mixed_qkv,
             conv_weights,
-            conv_states,
+            retained_records.qkv_ring,
             f_a_out,
             f_b_weight,
             beta_logits,
@@ -586,7 +672,6 @@ if current_platform().is_nvidia and has_optional_package("cutlass", "quack"):
             lower_bound,
             state_pool[:, :num_heads],
             retained_records.history,
-            retained_records.original_qkv,
             query_start_loc,
             read_indices,
             num_heads,
@@ -594,5 +679,7 @@ if current_platform().is_nvidia and has_optional_package("cutlass", "quack"):
             draft_token_num,
             out.view(rows, num_heads * head_dim),
             output_norm,
+            # fused_verify_window_supported held above for these operands.
+            _validated=True,
         )
         return out if output_norm is None else out.view(rows, num_heads * head_dim)

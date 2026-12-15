@@ -66,6 +66,20 @@ _PREFILL_SHAPES = frozenset(
         (7168, 4224),  # dense MLP down
         (3584, 7168),  # latent down
         (7168, 3584),  # latent up
+        # Qwen4-35B-A3B TP1 GDN in_proj and attention q|gate|k|v: 1-11%
+        # faster than hipBLASLt at every token count from 512 to 16384 where
+        # the CU rule below takes this kernel (cold-cache graph replay on
+        # MI350X). Its PLE key/value projection (10240 x 2048) lost 6% at
+        # 3072 tokens and stays off the list.
+        (12352, 2048),
+        (9216, 2048),
+        # Qwen4 attention o_proj (2048 x 4096): rows where the CU rule takes
+        # this kernel, 6145-8192 and 12545-16384 (audit harness: cold weights,
+        # graph replay, two placements, every 256th row): 0.90-0.93x
+        # hipBLASLt at 6145-6656 and 12545-13056, 0.87x at 16384, 1.00-1.01x
+        # at 7424-8192 and 14592-16128, 1.02-1.04x at 6912-7168 and
+        # 13568-14336 (hipBLASLt's pick jumps with M).
+        (2048, 4096),
     }
 )
 # Each workgroup computes one 256x256 output block and occupies a whole CU, so

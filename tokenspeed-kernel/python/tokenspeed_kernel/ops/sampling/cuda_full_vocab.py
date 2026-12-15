@@ -95,4 +95,5 @@ if full_vocab_scoring.available():
             ),
             signatures=format_signatures("values", "dense", {torch.float32}),
             priority=Priority.SPECIALIZED,
+            prepare_implementation=full_vocab_scoring.build,
         )(impl)

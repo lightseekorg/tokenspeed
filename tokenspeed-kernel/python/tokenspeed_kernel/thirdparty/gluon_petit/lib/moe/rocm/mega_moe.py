@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from functools import cache
 
 from lib.moe.rocm.fused_moe import (
+    FusedMoESolutionId,
     IsGfx950,
     MegaMoEProducerGeometry,
     MegaMoETileShape,
@@ -86,7 +87,7 @@ def _MegaMoESolutions():
             solution = base.WithMegaMoEConfig(
                 ranks, experts, topk, hidden, inter, producer, MegaMoETileShape.kN256
             )
-            entries.append((solution.Repr(), MegaMoESolutionAdapter(solution)))
+            entries.append(solution.Repr())
 
     P = MegaMoEProducerGeometry
     register(
@@ -141,7 +142,7 @@ def _MegaMoESolutions():
                 2560,
                 (P.kCta56, P.kCta64, P.kCta128, P.kCta192),
             )
-    return dict(entries)
+    return frozenset(entries)
 
 
 class MegaMoESolutionAdapter:
@@ -184,7 +185,19 @@ class MegaMoESolutionAdapter:
             C.kActDType,
         )
 
-    def Invoke(self, params):
+    def Stage1Tile(self, num_tokens):
+        """Return the stage-1 tile flags ``(m64, w8)`` for a per-rank count."""
+        C = self.Config
+        return num_tokens >= C.kM64MinTokens, num_tokens >= C.kM64W8MinTokens
+
+    def Invoke(self, params, compile_only):
+        """Launch the three kernels, or with ``compile_only`` only compile them.
+
+        ``compile_only`` builds exactly the specializations a launch with the
+        same params would (tile, producer geometry, rank, Triton's integer
+        classes of ``num_tokens``) and launches nothing, so it is not a
+        collective and may run on one rank alone.
+        """
         C, p = self.Config, params
         external_input_count = sum(
             x is not None
@@ -202,16 +215,20 @@ class MegaMoESolutionAdapter:
         ):
             return kFusedMoEErrorInvalidArgument
         stage1, stage2, combine = self.Kernels(
-            external_input_count == 3,
-            p.num_tokens >= C.kM64MinTokens,
-            p.num_tokens >= C.kM64W8MinTokens,
-            p.reduce_routes,
+            external_input_count == 3, *self.Stage1Tile(p.num_tokens), p.reduce_routes
         )
         import torch
         from lib.streams import native_stream
 
+        def Launch(kernel, grid):
+            return kernel.warmup if compile_only else kernel[grid]
+
+        def Grid(blocks):
+            # warmup() takes the grid as a keyword; a launch takes it above.
+            return {"grid": blocks} if compile_only else {}
+
         with torch.cuda.stream(native_stream(p.stream, p.workspace.device)):
-            MegaMoEStage1[(C.kNumSMs,)](
+            Launch(MegaMoEStage1, (C.kNumSMs,))(
                 p.w13,
                 p.scales_w13,
                 p.num_tokens,
@@ -224,8 +241,9 @@ class MegaMoESolutionAdapter:
                 stage1,
                 num_warps=stage1.kNumWarps,
                 enable_fp_fusion=False,
+                **Grid((C.kNumSMs,)),
             )
-            MegaMoEStage2[(stage2.kStage2GridBlocks,)](
+            Launch(MegaMoEStage2, (stage2.kStage2GridBlocks,))(
                 p.w2,
                 p.scales_w2,
                 p.w2_bias,
@@ -234,8 +252,9 @@ class MegaMoESolutionAdapter:
                 stage2,
                 num_warps=stage2.kNumWarps,
                 enable_fp_fusion=False,
+                **Grid((stage2.kStage2GridBlocks,)),
             )
-            MegaMoECombine[(combine.kNumSMs,)](
+            Launch(MegaMoECombine, (combine.kNumSMs,))(
                 p.out,
                 p.num_tokens,
                 p.output_row_stride,
@@ -244,21 +263,47 @@ class MegaMoESolutionAdapter:
                 combine,
                 num_warps=combine.kNumWarps,
                 enable_fp_fusion=False,
+                **Grid((combine.kNumSMs,)),
             )
         return 0
 
 
-def MegaMoECompute(params, solution_id):
-    adapter = _MegaMoESolutions().get(int(solution_id))
+@cache
+def _MegaMoESolution(solution_id):
+    """Return the adapter for a registered solution at its encoded token capacity.
+
+    The registry holds solutions without a capacity. Returns None for an
+    unregistered solution or one that encodes no capacity; raises ValueError
+    when the capacity's workspace exceeds 32-bit offsets.
+    """
+    solution = FusedMoESolutionId.FromRepr(solution_id)
+    registered = solution.WithMaxTokensPerRank(0).Repr() in _MegaMoESolutions()
+    if not registered or solution.MaxTokensPerRank() == 0:
+        return None
+    return MegaMoESolutionAdapter(solution)
+
+
+def MegaMoECompute(params, solution_id, compile_only):
+    """Launch MegaMoE, or with ``compile_only`` compile its kernels only."""
+    adapter = _MegaMoESolution(int(solution_id))
     if adapter is None:
         return kFusedMoEErrorInvalidSolution
     if not IsGfx950(params.stream, params.workspace.device):
         return kFusedMoEErrorUnsupported
-    return adapter.Invoke(params)
+    return adapter.Invoke(params, compile_only)
+
+
+def MegaMoEStage1Tile(solution_id, num_tokens):
+    """Name the stage-1 tile one rank launches for ``num_tokens`` rows."""
+    adapter = _MegaMoESolution(int(solution_id))
+    if adapter is None:
+        raise ValueError("unsupported MegaMoE solution_id")
+    m64, w8 = adapter.Stage1Tile(int(num_tokens))
+    return "m64_w8" if w8 else "m64_w4" if m64 else "m32"
 
 
 def GetMegaMoEWorkspaceInfo(rank, solution_id):
-    adapter = _MegaMoESolutions().get(int(solution_id))
+    adapter = _MegaMoESolution(int(solution_id))
     if adapter is None:
         raise ValueError("unsupported MegaMoE solution_id")
     return adapter.GetWorkspaceInfo(rank)

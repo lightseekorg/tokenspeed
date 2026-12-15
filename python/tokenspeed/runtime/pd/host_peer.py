@@ -27,15 +27,16 @@ the data plane knows: the rank's cache transfer contract and arena, built
 once into the settings the host starts its peer from, and the device fences
 a plan's remote stream waits on.
 
-``DeviceHandle`` calls ``execute(op, landing_fences=..., fence_device=...)``
-with the plan's remote stream. On a Prefill rank, device prerequisites are met
-behind the drafter's pending round (whose KV goes out too) and ``execute`` runs
-without fences. On a Decode rank, ``execute`` may precede page-zeroing and
-Host-load completion by passing ``landing_fences``; the host takes ownership of
-the staged stream immediately and synchronizes those fences on its ordered
-worker before planning and sending manifests (``outbox.remote_stream_ready``).
-The outbox is an object the host provides; a sleep releases the cache's transfer
-registration through it and a wake restores it.
+On a Prefill rank, completed prompts' remote decodes publish directly from the
+control thread through ``TransferPeer::send_remote_decode`` once their result
+fence lands. On a Decode rank, ``DeviceHandle`` calls
+``execute(op, landing_fences=..., fence_device=...)`` with the plan's remote
+prefill stream; ``execute`` may precede page-zeroing and Host-load completion
+by passing ``landing_fences``, and the host takes ownership of the staged
+stream immediately and synchronizes those fences on its ordered worker before
+planning and sending manifests (``outbox.remote_stream_ready``). The outbox is
+an object the host provides; a sleep releases the cache's transfer registration
+through it and a wake restores it.
 """
 
 from __future__ import annotations
@@ -97,8 +98,7 @@ class PrefillSettings:
             control port, which the host adds.
         bootstrap_timeout_s: How long a request may wait for its Decode
             ranks' pre-allocations.
-        failed_session_ttl_s: How long a session whose transfer failed
-            fails fast; 0 disables.
+        failed_session_ttl_s: Deprecated. Accepted for compatibility and ignored.
         transfer_workers: Transfer worker threads.
         layout: This rank's cache transfer contract's wire bytes, with its
             fields' landing addresses: the stage's resident fields only
@@ -141,12 +141,10 @@ class DecodeSettings:
         tp_size: The attention TP size.
         tp_rank: The attention TP rank.
         waiting_timeout_s: Maximum wait before manifest publication and, separately,
-            from publication until KV arrival; cancellation still fences remote writes,
-            and a failed receive still unfenced after another such wait revokes the
-            transfer engine.
+            from publication until KV arrival.
         heartbeat_interval_s: How often the Prefill nodes' health is checked.
-        retirement_timeout_s: Optional cancellation drain deadline; expiry fails
-            the engine without releasing unfenced KV pages.
+        retirement_timeout_s: ACK grace measured from the first attempt to send Cancel.
+            The default is 60 seconds.
         heartbeat_max_failures: Failed checks after which a node is lost.
     """
 
@@ -211,40 +209,6 @@ class _HostPeer:
         self.role_settings = role_settings
         self._outbox = outbox
 
-    def execute(
-        self,
-        op: Any,
-        *,
-        landing_fences: Sequence[Any],
-        fence_device: tuple[str, int] | None = None,
-    ) -> None:
-        """Hand off the plan's remote stream, deferring fence sync off-thread.
-
-        The host takes ownership of the staged stream immediately on the forward
-        thread. When landing fences are provided on Decode, the host
-        synchronizes them and dispatches manifests on an ordered worker thread
-        so ``ts-forward`` never stalls behind device completion.
-
-        Args:
-            op: Remote stream op from the current plan (unused; the host reads
-                the staged stream from the plan itself).
-            landing_fences: Device events that must complete before CPU-side
-                RDMA writes touch the admitted pages; empty on the no-fence
-                path.
-            fence_device: ``(device_type, device_index)`` identifying the device
-                context for off-thread fence synchronization, or ``None`` when
-                no explicit device index is available.
-        """
-        del op  # The host reads the stream off the plan itself.
-        fences = list(landing_fences)
-        if not fences:
-            self._outbox.remote_stream_ready([])
-            return
-        device_type, device_index = (
-            fence_device if fence_device is not None else (None, None)
-        )
-        self._outbox.remote_stream_ready(fences, device_type, device_index)
-
     def release_cache_registration(self) -> None:
         """A sleep releases the cache: the host deregisters it from its
         transfer engine before the memory saver unmaps it (refused while a
@@ -297,9 +261,43 @@ class HostPrefillPeer(_HostPeer):
 
 
 class HostDecodePeer(_HostPeer):
-    """A Decode rank's peer: its settings."""
+    """A Decode rank's peer: its settings and forward-thread receive hand-off."""
 
     mode = "decode"
+
+    def execute(
+        self,
+        op: Any,
+        *,
+        landing_fences: Sequence[Any],
+        fence_device: tuple[str, int] | None = None,
+    ) -> None:
+        """Hand off the plan's remote prefill, deferring fence sync off-thread.
+
+        The host takes ownership of the staged stream immediately on the forward
+        thread. When landing fences are provided, the host synchronizes them and
+        dispatches manifests on an ordered worker thread so ``ts-forward`` never
+        stalls behind device completion.
+
+        Args:
+            op: Remote prefill op from the current plan (unused; the host reads
+                the staged stream from the plan itself).
+            landing_fences: Device events that must complete before CPU-side
+                RDMA writes touch the admitted pages; empty on the no-fence
+                path.
+            fence_device: ``(device_type, device_index)`` identifying the device
+                context for off-thread fence synchronization, or ``None`` when
+                no explicit device index is available.
+        """
+        del op  # The host reads the stream off the plan itself.
+        fences = list(landing_fences)
+        if not fences:
+            self._outbox.remote_stream_ready([])
+            return
+        device_type, device_index = (
+            fence_device if fence_device is not None else (None, None)
+        )
+        self._outbox.remote_stream_ready(fences, device_type, device_index)
 
 
 def build_host_peer(

@@ -58,7 +58,7 @@ sys.path.insert(
 )
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
-register_cuda_ci(est_time=600, suite="runtime-2gpu")
+register_cuda_ci(est_time=600, suite="runtime-2gpu", exclusive_group="process-groups")
 
 from test.runtime.test_kvp_prefix_chunk_gather import (  # noqa: E402
     _chunk_plan,
