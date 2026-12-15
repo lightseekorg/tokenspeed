@@ -546,7 +546,7 @@ def test_index_candidates_facade():
     weights = torch.rand(rows, 32, device="cuda")
     common = dict(page_size=_PAGE, logits_dtype=torch.float32, index_k_format="mxfp4")
     pages = dsa_ops.plan_dsa_index_candidates(
-        q, weights, plane, table, requests, causal, **common
+        q, weights, plane, table, requests, causal, query_group_size=q_len, **common
     )
     assert pages is not None
     assert pages.kernel == "gluon_dsa_index_candidates_mxfp4_gfx1250"

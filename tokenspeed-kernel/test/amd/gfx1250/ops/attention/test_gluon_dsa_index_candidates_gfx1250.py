@@ -369,7 +369,7 @@ def test_owned_page_candidates_windows_scores_out_and_graph_replay():
         pages = plan_dsa_index_candidates(
             q, weights, cache, table, requests, causal,
             page_size=_PAGE_SIZE, logits_dtype=torch.float32,
-            query_group_size=6,
+            query_group_size=1,
         )
         return dsa_index_candidates(
             q,
