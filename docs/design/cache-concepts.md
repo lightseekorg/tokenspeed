@@ -451,8 +451,9 @@ first. For each deferred copy it keeps only a borrowed key, the Device access
 epoch, and the Host location. If placement needs those copies, it consumes
 them in order without traversing the index again. Both passes observe the
 same ownership state within one plan.
-Admission and Host placement keep temporary lookup nodes in a memory
-resource scoped to the plan; Host placement also uses it for snapshots.
+Host placement reserves snapshot space from each boundary's Host entry
+count. Flat tables track selected pages and locations within the plan.
+The victim list determines eviction order and the reverse restoration order.
 The returned plan owns its victim list and the arena holding the victims'
 members until the admission commits; no snapshot, lookup table or planner
 arena survives the call. Every later plan observes fresh ownership, access

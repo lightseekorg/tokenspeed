@@ -683,7 +683,7 @@ HostCache::HostPlacementPlan HostCache::planHostSegments(std::span<const std::ui
         bool required{true};
     };
     std::vector<Victim> victims;
-    std::pmr::unordered_set<CacheBlockLocation, CacheBlockLocationHash> taken{&scratch};
+    FlatHashSet<CacheBlockLocation> taken{&scratch};
     const CheckpointAging aging = history_.CheckpointAgingFor(CacheTier::kHost);
     // Aged checkpoints a taken descendant turned back into leaves.
     std::pmr::unordered_set<const BoundaryTree::Node*> unaged{&scratch};
@@ -703,10 +703,9 @@ HostCache::HostPlacementPlan HostCache::planHostSegments(std::span<const std::ui
     // Per node, how many Host checkpoint boundaries at or under it a victim
     // takes.
     std::pmr::unordered_map<const BoundaryTree::Node*, std::int32_t> taken_checkpoint_boundary_counts{&scratch};
-    // Per node, the victim that took its Host page (its KV entries); a
-    // victim that takes only a node's checkpoints leaves the page and is
-    // not recorded.
-    std::pmr::unordered_map<const BoundaryTree::Node*, std::size_t> victim_index_taking_page{&scratch};
+    // The restore pass needs to know whether a parent page is still
+    // selected. Taking only a node's checkpoints leaves its page in place.
+    FlatHashSet<const BoundaryTree::Node*> pages_taken{&scratch};
     const auto num_remaining_host_checkpoint_boundaries = [&](const BoundaryTree::Node& node) {
         const auto it = taken_checkpoint_boundary_counts.find(&node);
         return node.checkpoint_boundaries_in_subtree[BoundaryTree::kHost] -
@@ -777,6 +776,8 @@ HostCache::HostPlacementPlan HostCache::planHostSegments(std::span<const std::ui
     const auto host_entries_of = [&](const BoundaryTree::Node& node) -> const std::pmr::vector<HostEntry>& {
         HostEntries& entries = entries_for(node);
         if (!entries.all_loaded) {
+            // The boundary counts all its indexed Host entries, including State.
+            entries.all.reserve(static_cast<std::size_t>(node.Entries(BoundaryTree::kHost)));
             entries.all = entries.states;
             store_.ForEachBoundaryKey(
                 CacheKey{.content_hash = node.hash}, node.tail_tokens, [&](std::size_t i, const CacheKey& key) {
@@ -1052,17 +1053,17 @@ HostCache::HostPlacementPlan HostCache::planHostSegments(std::span<const std::ui
 
     // One joint fit over every segment: victims leave the shadow until
     // every row fits or no candidate is left.
-    std::pmr::unordered_set<const BoundaryTree::Node*> parents_added_as_candidates{&scratch};
+    FlatHashSet<const BoundaryTree::Node*> parents_added_as_candidates{&scratch};
     // Per page above a taken victim, the first of its children the check
     // has not yet found empty of Host entries. The children before it stay
     // empty for the rest of the plan (walked_by_taken_victims and taken
     // only grow), so each check resumes there instead of walking a wide
     // fork's children again for every branch that leaves.
-    std::pmr::unordered_map<const BoundaryTree::Node*, const BoundaryTree::Node*> next_child_to_check{&scratch};
+    FlatHashMap<const BoundaryTree::Node*, const BoundaryTree::Node*> next_child_to_check{&scratch};
     // The nodes a taken victim's walk covered: every Host page under them
     // is taken, so no later walk descends into them again (a chain taken
     // page by page would otherwise be walked once per page).
-    std::pmr::unordered_set<const BoundaryTree::Node*> walked_by_taken_victims{&scratch};
+    FlatHashSet<const BoundaryTree::Node*> walked_by_taken_victims{&scratch};
     bool added_kv_duplicates = false;
     // Demoted checkpoint boundaries (VictimClass::kDemoted) wait for the Host
     // copies of KV a request holds on the Device, and the copies of unheld
@@ -1107,7 +1108,7 @@ HostCache::HostPlacementPlan HostCache::planHostSegments(std::span<const std::ui
                     deferred = true;
                     return false;
                 }
-                if (taken.insert(duplicate.location).second) {
+                if (taken.insert(duplicate.location)) {
                     take_location(duplicate.group_id, duplicate.location);
                     Victim victim;
                     victim.members.emplace_back(duplicate.group_id, duplicate.location);
@@ -1245,7 +1246,7 @@ HostCache::HostPlacementPlan HostCache::planHostSegments(std::span<const std::ui
             add_candidate(candidate_node);
             continue;
         }
-        walked_by_taken_victims.insert(walked.begin(), walked.end());
+        for (const auto* node : walked) walked_by_taken_victims.insert(node);
         for (const TakenNode& taken_node : taken_nodes) {
             bool takes_checkpoints = false;
             for (const HostEntry& entry : taken_node.entries) {
@@ -1261,7 +1262,7 @@ HostCache::HostPlacementPlan HostCache::planHostSegments(std::span<const std::ui
                 }
             }
             if (taken_node.takes_page) {
-                victim_index_taking_page.emplace(taken_node.node, victims.size());
+                pages_taken.insert(taken_node.node);
                 victim.nodes_with_page_taken.push_back(taken_node.node);
             }
         }
@@ -1275,7 +1276,7 @@ HostCache::HostPlacementPlan HostCache::planHostSegments(std::span<const std::ui
             num_remaining_host_checkpoint_boundaries(*nearest_untaken_page) == 0 &&
             !parents_added_as_candidates.contains(nearest_untaken_page)) {
             const BoundaryTree::Node*& child =
-                next_child_to_check.try_emplace(nearest_untaken_page, nearest_untaken_page->first_child).first->second;
+                *next_child_to_check.TryEmplace(nearest_untaken_page, nearest_untaken_page->first_child).first;
             for (; child != nullptr; child = child->next_sibling) {
                 if (child->OnHost() && !walked_by_taken_victims.contains(child) &&
                     !untaken_entries_of(*child).empty()) {
@@ -1304,7 +1305,7 @@ HostCache::HostPlacementPlan HostCache::planHostSegments(std::span<const std::ui
     // gone, or the Host would keep a page without its parent.
     for (std::size_t v = victims.size(); v > 0; --v) {
         Victim& victim = victims[v - 1];
-        if (victim.nearest_untaken_page != nullptr && victim_index_taking_page.contains(victim.nearest_untaken_page)) {
+        if (victim.nearest_untaken_page != nullptr && pages_taken.contains(victim.nearest_untaken_page)) {
             continue;
         }
         for (const auto& [group_id, location] : victim.members) {
@@ -1318,7 +1319,7 @@ HostCache::HostPlacementPlan HostCache::planHostSegments(std::span<const std::ui
         }
         victim.required = false;
         for (const BoundaryTree::Node* node : victim.nodes_with_page_taken) {
-            victim_index_taking_page.erase(node);
+            pages_taken.Erase(node);
         }
     }
 

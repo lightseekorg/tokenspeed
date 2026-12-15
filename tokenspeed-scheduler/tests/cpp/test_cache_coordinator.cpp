@@ -13063,6 +13063,18 @@ TEST(HostSegmentPlanWithoutStateTest, AWideForkPageBecomesAHostLeafOnceItsLastBr
     ASSERT_TRUE(c0_on_device && CacheCoordinatorTestAccess::EvictCachedBlock(coordinator, 0, *c0_on_device));
     const std::vector<CacheBlockRef> held = host_pool.AcquireBlocks(0, host_pool.NumEmptyLcmBlocks());
     ASSERT_EQ(host_pool.NumEmptyLcmBlocks(), 0);
+    // A segment larger than the entire fork must return every selected
+    // page, including the parent, before the next placement can use it.
+    const std::vector<std::uint32_t> oversized(kBranches + 2, 0);
+    const std::vector<std::int32_t> oversized_buckets(oversized.size(), 0);
+    const std::array whole{HostCache::HostSegmentRows{.first_row = 0, .past_end_row = oversized.size()}};
+    const auto rejected = coordinator.Host().AcquireHostSegments(oversized, oversized_buckets, whole);
+    EXPECT_EQ(rejected.stats.allocated, 0u);
+    EXPECT_TRUE(coordinator.Host().ContainsHostCachedBlock(Key(c0, 0)));
+    for (const std::string& hash : branches) {
+        EXPECT_TRUE(coordinator.Host().ContainsHostCachedBlock(Key(hash, 0)));
+    }
+
     const std::vector<std::uint32_t> groups(kBranches, 0);
     const std::vector<std::int32_t> buckets(kBranches, 0);
     const std::array segments{HostCache::HostSegmentRows{.first_row = 0, .past_end_row = kBranches}};
