@@ -122,6 +122,7 @@ def _ihc_post_kernel(
     stride_rn,
     stride_bt,
     stride_pt,
+    stride_pn,
     stride_ot,
     stride_on,
     HC_MULT: tl.constexpr,
@@ -138,7 +139,7 @@ def _ihc_post_kernel(
         tl.float32
     )
     for n in tl.static_range(0, HC_MULT):
-        p = tl.load(post_ptr + token * stride_pt + n).to(tl.float32)
+        p = tl.load(post_ptr + token * stride_pt + n * stride_pn).to(tl.float32)
         res = tl.load(
             residual_ptr + token * stride_rt + n * stride_rn + cols,
             mask=mask,
@@ -365,6 +366,7 @@ def ihc_post(
         residual.stride(1),
         branch_output.stride(0),
         post_weights.stride(0),
+        post_weights.stride(1),
         out.stride(0),
         out.stride(1),
         HC_MULT=hc_mult,

@@ -359,9 +359,9 @@ def _compute_hy4_flash_mrope_positions(
         else None
     )
 
-    # First try explicit placeholder offsets supplied on multimodal items.
+    # Preserve explicit offsets for every item that supplies them, and only
+    # fallback-scan input_ids for items without explicit offsets.
     segments: list[tuple[int, int, tuple[int, int, int]]] = []
-    use_offsets = bool(mm_items)
     image_grids_fallback: list[torch.Tensor] = []
     video_grids_fallback: list[torch.Tensor] = []
 
@@ -369,16 +369,16 @@ def _compute_hy4_flash_mrope_positions(
         model_specific = getattr(item, "model_specific_data", None) or {}
         if "image_grid_thw" in model_specific:
             grids = _as_grid_rows(model_specific["image_grid_thw"], "image_grid_thw")
-            image_grids_fallback.append(grids)
+            target_fallback = image_grids_fallback
         elif "video_grid_thw" in model_specific:
             grids = _as_grid_rows(model_specific["video_grid_thw"], "video_grid_thw")
-            video_grids_fallback.append(grids)
+            target_fallback = video_grids_fallback
         else:
             continue
 
         offsets = getattr(item, "offsets", None)
         if not offsets or len(offsets) != len(grids):
-            use_offsets = False
+            target_fallback.append(grids)
             continue
         for (start, end), row in zip(offsets, grids.tolist(), strict=True):
             start_i, end_i = int(start), int(end)
@@ -389,8 +389,8 @@ def _compute_hy4_flash_mrope_positions(
                 )
             segments.append((start_i, end_i, (int(row[0]), int(row[1]), int(row[2]))))
 
-    if not use_offsets:
-        segments = []
+    if image_grids_fallback or video_grids_fallback:
+        resolved_ranges = sorted((s, e) for s, e, _ in segments)
         image_iter = iter(
             torch.cat(image_grids_fallback, dim=0).tolist()
             if image_grids_fallback
@@ -401,10 +401,28 @@ def _compute_hy4_flash_mrope_positions(
             if video_grids_fallback
             else ()
         )
+        has_fallback_images = bool(image_grids_fallback)
+        has_fallback_videos = bool(video_grids_fallback)
+        resolved_idx = 0
         idx = 0
         while idx < seq_len:
+            while (
+                resolved_idx < len(resolved_ranges)
+                and resolved_ranges[resolved_idx][1] < idx
+            ):
+                resolved_idx += 1
+            if (
+                resolved_idx < len(resolved_ranges)
+                and resolved_ranges[resolved_idx][0]
+                <= idx
+                <= resolved_ranges[resolved_idx][1]
+            ):
+                idx = resolved_ranges[resolved_idx][1] + 1
+                continue
             token = int(input_ids[idx])
-            if token == image_token_id or token == video_token_id:
+            if (token == image_token_id and has_fallback_images) or (
+                token == video_token_id and has_fallback_videos
+            ):
                 grid_iter = image_iter if token == image_token_id else video_iter
                 try:
                     t, h, w = next(grid_iter)
@@ -429,6 +447,11 @@ def _compute_hy4_flash_mrope_positions(
                 )
                 start_i = idx
                 scan_end = min(start_i + expected_len, seq_len)
+                if (
+                    resolved_idx < len(resolved_ranges)
+                    and resolved_ranges[resolved_idx][0] < scan_end
+                ):
+                    scan_end = resolved_ranges[resolved_idx][0]
                 while idx < scan_end and int(input_ids[idx]) in allowed:
                     idx += 1
                 end_i = idx - 1

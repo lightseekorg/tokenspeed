@@ -289,11 +289,12 @@ def test_fp8_kv_attention_allocates_bf16_output_buffers(monkeypatch):
     )
 
     # 1) Dense prefill allocates BF16 output even when expanded.query is FP8.
+    # Mirror TRTLLMMLAChunkedPrefillMetadata (uses chunked_loop_num, not max_extend_prefix_len).
     chunk_meta = SimpleNamespace(
         cum_extend_seq_lens=torch.tensor([0, 3], dtype=torch.int32),
         max_extend_seq_len=3,
         extend_seq_lens=torch.tensor([3], dtype=torch.int32),
-        max_extend_prefix_len=0,
+        chunked_loop_num=0,
     )
 
     class _FakeDenseLeaf:

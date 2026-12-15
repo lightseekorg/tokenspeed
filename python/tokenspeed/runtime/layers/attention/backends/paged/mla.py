@@ -804,7 +804,8 @@ class MLAAttnBackend(MLAMetadataBackend):
         num_extends = metadata.num_extends
         q_len_per_req = q.shape[0] // bs if bs > 0 else 1
 
-        window_left = int(getattr(layer, "sliding_window_size", -1) or -1)
+        raw_window = getattr(layer, "sliding_window_size", None)
+        window_left = -1 if raw_window is None else int(raw_window)
         sinks = kwargs.get("sinks")
         noncausal_block_size = (
             self.spec_num_tokens
@@ -1102,7 +1103,8 @@ class MLAAttnBackend(MLAMetadataBackend):
     ) -> torch.Tensor:
         metadata = self.forward_prefill_metadata
         assert metadata is not None
-        window_left = int(getattr(layer, "sliding_window_size", -1) or -1)
+        raw_window = getattr(layer, "sliding_window_size", None)
+        window_left = -1 if raw_window is None else int(raw_window)
         sinks = kwargs.get("sinks")
         want_lse = sinks is not None
         if metadata.use_absorbed_cached_extend:
