@@ -146,13 +146,21 @@ def _registration_limit_rank(rank, rendezvous):
                 host_register_chunk_bytes=2 * mmap.PAGESIZE,
                 world_cpu_group=torch.distributed.group.WORLD,
             )
-        # Each NUMA node can spare 1 GiB after its reserve. Ranks sharing
-        # the same node split that space before sizing their L2 pools.
         from tokenspeed.runtime.cache import host_allocation
 
         gib = 1 << 30
-        # If one rank cannot fit even one block, neither may start pinning.
-        for node, free, expected in ((0, 2, 1), (rank, 2, 3), (rank, 2 - rank, 0)):
+        # After the 1 GiB reserve, rank 0 can fit the full 1.25 GiB request
+        # in the last case. Only rank 1's zero budget should stop rank 0.
+        budget_error = (
+            "Not enough Host memory on every rank"
+            if rank == 0
+            else "Not enough Host memory for the compact Host cache"
+        )
+        for node, free, expected in (
+            (0, 2, 1),  # Both ranks split a single NUMA node's spare GiB.
+            (rank, 2, 3),  # Each rank has its own spare GiB.
+            (rank, 4 if rank == 0 else 1, 0),
+        ):
             with (
                 patch.object(
                     host_allocation,
@@ -165,7 +173,7 @@ def _registration_limit_rank(rank, rendezvous):
                 (
                     nullcontext()
                     if expected
-                    else pytest.raises(ValueError, match="Not enough Host memory")
+                    else pytest.raises(ValueError, match=budget_error)
                 ),
             ):
                 executor, _ = tests._build(
@@ -184,6 +192,7 @@ def _registration_limit_rank(rank, rendezvous):
                     host_register_chunk_bytes=gib,
                     world_cpu_group=torch.distributed.group.WORLD,
                 )
+            if expected:
                 assert executor.num_host_pages - 1 == expected
     finally:
         torch.distributed.destroy_process_group()
