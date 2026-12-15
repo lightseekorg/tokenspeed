@@ -134,12 +134,15 @@ STATIC_CAST_RE = re.compile(
 )
 SCALAR_CTOR_CAST_RE = re.compile(
     r"^(?:(?:std::)?(?:u?int(?:8|16|32|64)_t|size_t|ptrdiff_t)|int|long|unsigned)\s*"
-    r"(?:\((.*)\)|\{(.*)\})$",
+    + r"(?:\((.*)\)|\{(.*)\})$",
     re.DOTALL,
 )
 DIVISOR_CAST_PREFIX_RE = re.compile(
     r"^(?:(?:static_cast|const_cast|reinterpret_cast)\s*<[^<>]*>\s*|"
-    r"(?:std::)?(?:u?int(?:8|16|32|64)_t|size_t|ptrdiff_t)\s*)"
+    + r"(?:std::)?(?:u?int(?:8|16|32|64)_t|size_t|ptrdiff_t)\s*)"
+)
+DIVIDEND_PRECEDING_KEYWORDS = frozenset(
+    {"return", "co_return", "case", "else", "throw", "and", "or", "not"}
 )
 
 
@@ -465,6 +468,26 @@ def _extract_divisor_expr(clean_code: str, start: int) -> str:
     return clean_code[expr_start:i].strip()
 
 
+def _is_standalone_dividend_paren(clean_code: str, open_index: int) -> bool:
+    """Return False when ``(`` is a call/macro argument list or RHS of ``*``/``/``/``%``."""
+    k = open_index - 1
+    while k >= 0 and clean_code[k].isspace():
+        k -= 1
+    if k < 0:
+        return True
+    prev_ch = clean_code[k]
+    if prev_ch in {"/", "*", "%"}:
+        return False
+    if prev_ch.isalnum() or prev_ch == "_":
+        start = k
+        while start > 0 and (
+            clean_code[start - 1].isalnum() or clean_code[start - 1] == "_"
+        ):
+            start -= 1
+        return clean_code[start : k + 1] in DIVIDEND_PRECEDING_KEYWORDS
+    return True
+
+
 def find_hand_rolled_ceil_div_lines(clean_code: str) -> list[int]:
     """Return 1-based line numbers of hand-rolled ``(a + b - 1) / b`` expressions.
 
@@ -491,7 +514,9 @@ def find_hand_rolled_ceil_div_lines(clean_code: str) -> list[int]:
             stack[-1].is_single_expr = False
         elif ch == ")" and stack:
             frame = stack.pop()
-            if not frame.is_single_expr:
+            if not frame.is_single_expr or not _is_standalone_dividend_paren(
+                clean_code, frame.open_index
+            ):
                 i += 1
                 continue
             j = i + 1

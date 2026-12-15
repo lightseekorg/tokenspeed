@@ -136,6 +136,13 @@ def test_hand_rolled_ceil_div_flags_round_up_and_allows_non_ceil_divisions(
         + "int ok_last_page(int offset, int length, int page_size) {\n"
         + "  return (offset + length - 1) / page_size;\n"
         + "}\n"
+        + "int ok_call(int a, int b) { return foo(a + b - 1) / b; }\n"
+        + "int ok_chained_div(int total, int a, int b) {\n"
+        + "  return total / (a + b - 1) / b;\n"
+        + "}\n"
+        + "int ok_scaled_div(int scale, int a, int b) {\n"
+        + "  return scale * (a + b - 1) / b;\n"
+        + "}\n"
         + "int bad(int a, int b) { return (a + b - 1) / b; }\n"
         + "std::int64_t bad_cast(std::vector<int>& v, int g) {\n"
         + "  return (static_cast<std::int64_t>(v.size()) + g - 1) /\n"
@@ -156,14 +163,14 @@ def test_hand_rolled_ceil_div_flags_round_up_and_allows_non_ceil_divisions(
 
     findings = checker.scan_csrc(tmp_path)
     assert [(f.rule, f.rel_path, f.line) for f in findings] == [
-        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 8),
-        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 10),
-        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 14),
+        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 15),
         ("hand-rolled-ceil-div", "scheduler/foo.cpp", 17),
-        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 18),
-        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 19),
-        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 20),
-        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 22),
+        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 21),
+        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 24),
+        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 25),
+        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 26),
+        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 27),
+        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 29),
     ]
 
 
