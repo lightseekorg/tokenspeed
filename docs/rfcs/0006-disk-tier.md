@@ -219,17 +219,19 @@ peer's demoted chain and superseded checkpoint inputs are not written.
 
 Cleaning copies; it never removes anything from Host, so a partly cleaned
 segment opens no gap. The write-back segment plan (which places what Device
-evictions write back) and GDS Host placement take, in order: dead entries,
-entries the Device holds, clean entries, then dirty entries by recency,
-checking that a whole victim's expanded dependencies are also clean. Under the
-default LRU policy, block placement for prefetch and peer landings uses
-Disk-clean-first parent-fit eviction (taking full Disk-clean parents, clean
-State checkpoints, and needed clean holes in eviction-key order before falling
-back to dirty LRU, without per-landing dead-tree or Device-duplicate scans;
-dead entries are still reclaimed each plan by `CollectDeadEntries`). Device KV
-duplicates must preserve the contiguous Device prefix and required Host
-windows; a State victim includes its unpinned siblings. Disk-only ancestors
-keep Host descendants live in both placement and collection.
+evictions write back) and GDS Host placement both take safe copies first, in
+order: dead entries, entries the Device holds, then clean entries (checking that
+a whole victim's expanded dependencies are also clean); once safe copies are
+exhausted, the write-back segment plan evicts dirty entries by recency, whereas
+GDS ranks dirty Host victims by GDS Host score. Under the default LRU policy,
+block placement for prefetch and peer landings uses Disk-clean-first parent-fit
+eviction (taking full Disk-clean parents, clean State checkpoints, and needed
+clean holes in eviction-key order before falling back to dirty LRU, without
+per-landing dead-tree or Device-duplicate scans; dead entries are still
+reclaimed each plan by `CollectDeadEntries`). Device KV duplicates must preserve
+the contiguous Device prefix and required Host windows; a State victim includes
+its unpinned siblings. Disk-only ancestors keep Host descendants live in both
+placement and collection.
 
 ### Prefetch
 

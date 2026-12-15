@@ -36,12 +36,15 @@ namespace tokenspeed {
 namespace {
 
 // Parent-fit eviction pays an O(P) parent pass to skip mixed-epoch fragmented
-// packed parents. When every non-State group has packing == 1, every eviction
-// already frees a whole parent, so incremental O(k log N) Fit() avoids
-// scanning the entire Disk pool on small per-branch cleaning allocations.
+// packed parents. When every cached non-State Disk group has packing == 1 (or
+// no packed non-State group holds Disk entries; replayable groups never
+// publish to Disk), every eviction already frees a whole parent, so
+// incremental O(k log N) Fit() avoids scanning the entire Disk pool on small
+// per-branch cleaning allocations.
 bool HasPackedNonStateGroup(const CacheStore& store, const BlockPool& pool) {
     for (std::size_t i = 0; i < store.Groups().size(); ++i) {
-        if (!store.GroupIsState(i) && pool.Packing(static_cast<std::uint32_t>(i)) > 1) {
+        if (!store.GroupIsState(i) && !store.GroupIsReplayable(static_cast<std::int32_t>(i)) &&
+            pool.Packing(static_cast<std::uint32_t>(i)) > 1 && store.Groups()[i].Index().NumEntries(pool) > 0) {
             return true;
         }
     }

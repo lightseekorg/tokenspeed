@@ -59,7 +59,7 @@ void VisitHostKvDuplicateCandidates(const CacheStore& store,
 // GDS continues to rank dead/Device-covered copies via its own planner).
 class HostCopyCursor {
 public:
-    explicit HostCopyCursor(const CacheStore& store, bool disk_clean_only = false);
+    explicit HostCopyCursor(const CacheStore& store, bool disk_clean_only);
     ~HostCopyCursor();
     HostCopyCursor(const HostCopyCursor&) = delete;
     HostCopyCursor& operator=(const HostCopyCursor&) = delete;

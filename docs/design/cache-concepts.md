@@ -385,21 +385,30 @@ parents (an uncached replayable window, a State group, or cross-group
 reallocation on Host) cannot finish until some parent loses its last occupant,
 and a parent of a cached group empties only once the walk reaches its newest
 entry: when placement has mixed access epochs inside parents, that is most of
-the cache, and `Minimize` hands nearly all of it back. Each non-State cached
-group's Device and Host indexes therefore keep, per LCM parent, its entry count
-and newest access epoch (`PrefixCacheIndex::ParentEntries`), and both Device
-(`AdmissionPlanner::candidatesThroughParentFit`) and single-shot Host placement
-(`TierEvictionPlanner::FitWhole`) build the walk's selection through the
-demand's first fit via `PlanParentFitEviction`: merging non-State
-`EmptiableParents`, a State-only checkpoint-aging traversal (preserving
-`StaysAged` and Host boundary sibling expansion) with request reclaims, and
-lazy per-group hole cursors only for non-State groups that still need holes,
-leaving out non-emptying entries of groups whose holes already suffice. This is
-not a second policy: it selects and keeps exactly what the walk would, in the
-same order, and falls back to the walk where its prerequisites do not hold
-(segment eviction, a reclaim in a cached non-State group, or seeded/Disk-copy
-Host plans). `test_parent_fit_eviction.cpp` holds the shortcut and the walk to
-the same plans on both Device and Host.
+the cache, and `Minimize` hands nearly all of it back. Each non-State,
+non-replayable cached group's Device, Host, and Disk indexes therefore keep, per
+LCM parent, its entry count and newest access epoch
+(`PrefixCacheIndex::ParentEntries`). Device
+(`AdmissionPlanner::candidatesThroughParentFit`), single-shot Host placement
+(`TierEvictionPlanner::FitWhole`, using a Disk-clean-first phase when Disk is
+enabled), and single-shot Disk placement (`AcquireDiskBlocks` /
+`AcquireDiskBlocksPrefix`, when a cached non-State Disk group has
+`packing > 1`) build the selection through the demand's first fit via
+`PlanParentFitEviction`: merging non-State `EmptiableParents`, a State-only
+checkpoint-aging traversal (preserving `StaysAged` and Host boundary sibling
+expansion) with request reclaims, and lazy per-group hole cursors only for
+non-State groups that still need holes, leaving out non-emptying entries of
+groups whose holes already suffice. On Device, Disk, Host-without-Disk, and
+Host+Disk clean-only steps, this is not a second policy: it selects and keeps
+exactly what the walk would, in the same order, and falls back to the walk where
+its prerequisites do not hold (segment eviction, a reclaim in a cached non-State
+group, or seeded Host plans). When Host+Disk clean capacity runs out and Phase 1
+falls through to Phase 2 dirty LRU, deferred mixed parents remain ranked by
+their all-slot newest epoch (recomputed only for parents touched by Phase 1
+clean hole cursors) while Phase 1 entries stay ahead of Phase 2 so `Minimize`
+restores excess dirty victims first. `test_parent_fit_eviction.cpp` holds the
+shortcut and the walk to exact parity on Device, Host, Disk, and Host+Disk
+clean-only plans, and bounds mixed-phase dirty victims on Host+Disk.
 
 Replicated groups have one ownership bucket: every Host hit needs a Device
 destination in that bucket, without looking up or temporarily owning the Host
