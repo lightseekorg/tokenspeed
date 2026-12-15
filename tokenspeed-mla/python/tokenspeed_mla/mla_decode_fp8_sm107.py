@@ -41,9 +41,8 @@ Local adaptations and tuning target H96 with Q4/Q8, B=1/4/16/64 and
   request, enabling native H96/Q4/Q8. TMA zero-fills partial Q tiles;
   output, LSE and empty-output stores stop at valid rows. Both cluster
   shapes derive causal bounds from the original query-token positions.
-- Select split-KV using four CTAs per work item and up to two scheduling
-  waves, accounting for pipeline and partial-output costs. An already
-  full grid stays unsplit.
+- Schedule packed rows in units of 256 for mixed clusters or 128 for
+  dedicated pairs. Size split-KV work and FP32 partials in the same units.
 - Reduce only real query rows, using 128-bit partial loads and prefetching
   up to 32 splits ahead of LSE reduction. Specialize the reducer capacity
   in buckets while keeping the actual split count a runtime argument.
@@ -82,6 +81,7 @@ from tokenspeed_mla.mla_helpers_sm107 import (
 
 # QK M tile: 2 CTAs x 128 TMEM lanes.
 SM107_MLA_M_TILE = 256
+SM107_MLA_PAIR_M_TILE = SM107_MLA_M_TILE // 2
 
 
 @cute.jit
@@ -276,8 +276,10 @@ class _Sm107FallbackBlackwellBase:
         # When fold_sq=True but the derived ratio is 1, the folding branch
         # is taken with F=1 (a no-op transform).
         self.fold_sq = fold_sq
-        self.fold_sq_ratio = self.compute_fold_sq_ratio(
-            num_heads, seq_len_q, mma_qk_tiler_mn[0]
+        self.fold_sq_ratio = (
+            self.compute_fold_sq_ratio(num_heads, seq_len_q, mma_qk_tiler_mn[0])
+            if fold_sq
+            else 1
         )
         self.cluster_shape_mnk = (2, 1, 1)
         self.use_2cta_instrs = True
@@ -1885,7 +1887,10 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
         self.reducer_batch_splits = min(self.reducer_max_splits, 32)
         self.is_causal = is_causal
         # Packed query rows: row r of a request is head r % num_heads of
-        # token r // num_heads; M tile t holds rows [256 t, 256 t + 256).
+        # token r // num_heads. Only mixed grids need two pairs per tile.
+        self.work_m_tile = (
+            SM107_MLA_PAIR_M_TILE if force_branch == "fallback" else SM107_MLA_M_TILE
+        )
         self.causal_num_heads = num_heads
         self.causal_seq_len_q = seq_len_q
         self.total_q_rows = num_heads * seq_len_q
@@ -2080,6 +2085,7 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
             use_fp16_softmax=use_fp16_softmax,
             is_causal=is_causal,
             causal_num_heads=num_heads,
+            pairs_per_tile=self.work_m_tile // SM107_MLA_PAIR_M_TILE,
             early_compute_clc=force_branch == "auto",
             merge_softmax_loops=False,
         )
@@ -2238,7 +2244,7 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
 
         # Packed rows r = q_tok * H + head need stride(S_q) == H * stride(H).
         num_q_rows = q_latent.shape[1] * q_latent.shape[2]
-        num_q_tiles = cute.ceil_div(num_q_rows, SM107_MLA_M_TILE)
+        num_q_tiles = cute.ceil_div(num_q_rows, self.work_m_tile)
 
         # [B, S_q, H, D] -> [S_q*H, D, 1, B]: the TMA row bound zero-fills
         # the rows of a partial last M tile.
@@ -2251,17 +2257,17 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
                 ),
             )
 
-        # [B, S_q, H, D] -> [256, D, num_q_tiles, B]; stores stop at the real
+        # [B, S_q, H, D] -> [work_m_tile, D, num_q_tiles, B]; stores stop at the real
         # rows, which the last tile may not fill.
         def _packed_tiles(t):
             return cute.make_tensor(
                 t.iterator,
                 cute.make_layout(
-                    (SM107_MLA_M_TILE, t.shape[3], num_q_tiles, t.shape[0]),
+                    (self.work_m_tile, t.shape[3], num_q_tiles, t.shape[0]),
                     stride=(
                         t.stride[2],
                         t.stride[3],
-                        SM107_MLA_M_TILE * t.stride[2],
+                        self.work_m_tile * t.stride[2],
                         t.stride[0],
                     ),
                 ),
@@ -2293,14 +2299,14 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
             ),
         )
 
-        # [B, S_q, H] -> [256, num_q_tiles, B]
+        # [B, S_q, H] -> [work_m_tile, num_q_tiles, B]
         lse = cute.make_tensor(
             lse.iterator,
             cute.make_layout(
-                (SM107_MLA_M_TILE, num_q_tiles, lse.shape[0]),
+                (self.work_m_tile, num_q_tiles, lse.shape[0]),
                 stride=(
                     lse.stride[2],
-                    SM107_MLA_M_TILE * lse.stride[2],
+                    self.work_m_tile * lse.stride[2],
                     lse.stride[0],
                 ),
             ),
@@ -2682,7 +2688,6 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
         self.cor_tx_bytes = self.corr_rows * self.corr_words_per_row * 4
 
         assert self.pv_n_splits == 1, "CLC scheduler requires unsplit PV-N in mixed MLA"
-        grid = self._compute_grid(o, split_kv, self.cluster_shape_mnk)
 
         # Two role-specific storage structs sharing an IDENTICAL mbarrier header
         # (same field sequence => same offsets). Every CTA constructs both views
@@ -2831,6 +2836,7 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
             _mixed_cluster = self.cluster_shape_mnk
             _mixed_fallback = (self.cta_pair_size, 1, 1)
             _mixed_block = max(self.threads_per_cta, self._fb.threads_per_cta)
+        grid = self._compute_grid(o, split_kv, _mixed_cluster)
         self.mixed_split_kv_kernel(
             qk_tiled_mma,
             pv_tiled_mma,
@@ -4390,8 +4396,8 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
         """
         bidx, _, batch = cute.arch.block_idx()
         tidx, _, _ = cute.arch.thread_idx()
-        row = bidx % SM107_MLA_M_TILE
-        tile = bidx // SM107_MLA_M_TILE
+        row = bidx % self.work_m_tile
+        tile = bidx // self.work_m_tile
         local_split_kv = block_split_kvs[batch] if self.is_var_split_kv else split_kv
         k_tiles = cute.ceil_div(cache_seqs[batch], self.mma_qk_tiler[1])
         tiles_per_split = cute.ceil_div(k_tiles, local_split_kv)
@@ -4537,19 +4543,20 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
         :type K: int
         :param mma_qk_tiler_mn: MLA tiling parameters
         :type mma_qk_tiler_mn: tuple
-        :param max_active_blocks: CTAs that fit in full 4-CTA clusters
+        :param max_active_blocks: CTAs that fit in the selected cluster shape
         :type max_active_blocks: int
         :return: Split_kv value
         :rtype: int
         """
         k_tiles = ceil_div(K, mma_qk_tiler_mn[1])
-        # Budget four CTAs per work item and reserve 1/16 of the full clusters
-        # to reduce tail work on slower 2-CTA fallback pairs. Prefer one wave
-        # to limit partial-output traffic and reduction work. Some shapes
-        # benefit from more splits; the wrapper preserves min_split_kv.
-        clusters = max_active_blocks // 4
+        # Dedicated pairs can use the full wave. Only mixed grids risk
+        # tail work on slower fallback pairs and reserve 1/16 of the wave.
+        if mma_qk_tiler_mn[0] == SM107_MLA_PAIR_M_TILE:
+            target = max_active_blocks // 2
+        else:
+            clusters = max_active_blocks // 4
+            target = clusters - clusters // 16
         work_items = B * S
-        target = clusters - clusters // 16
         if work_items >= target or k_tiles <= 1:
             return 1
         return min(k_tiles, target // work_items)
@@ -7219,8 +7226,8 @@ class Sm107MultiHeadLatentAttentionForwardFP8:
     ) -> Tuple[int, int, int]:
         """Return the unswizzled CLC grid: CTA rank, batch/query tile, KV split.
 
-        The grid is aligned to the preferred cluster. A fallback pair covers
-        half of its M rows; both cluster sizes use the same CLC coordinates.
+        Each Y coordinate covers one output tile. In a mixed grid, the
+        two fallback pairs at that coordinate each cover half its rows.
         """
         return cute.round_up(
             (
@@ -7403,6 +7410,7 @@ class _MixedFallbackBase(_Sm107FallbackBlackwellBase):
         use_fp16_softmax: bool,
         is_causal: bool,
         causal_num_heads: int,
+        pairs_per_tile: int,
         early_compute_clc: bool,
         merge_softmax_loops: bool,
         **kwargs,
@@ -7413,6 +7421,7 @@ class _MixedFallbackBase(_Sm107FallbackBlackwellBase):
         # Rows map to original query tokens by these heads, not the fallback's
         # half-M num_heads.
         self.causal_num_heads = causal_num_heads
+        self.pairs_per_tile = pairs_per_tile
         # Query the next CLC work early (mixed launches only).
         self.early_compute_clc = early_compute_clc
         self.merge_softmax_loops = merge_softmax_loops
@@ -8541,16 +8550,14 @@ class _MixedFallbackPrep(_MixedFallbackBase):
         :raises TypeError: If tensor data types don't match or aren't supported
         """
 
-        # mixed-CGA: present the 2M-row unit as (M rows, s = 2 row
-        # blocks) — the baseline's native multi-token form (pure stride
-        # re-view; the kernel walk hands pair p the s = p block).
-        # Packed Q stays a flat row view: its 128-row TMA tiles are the same
-        # half-M blocks, and the row bound zero-fills a partial last block.
-        o = self._halve_rows(o, 2)
-        lse = self._halve_rows(lse, 1)
-        if cutlass.const_expr(acc_o is not None):
-            acc_o = self._halve_rows(acc_o, 3)
-            acc_lse = self._halve_rows(acc_lse, 2)
+        # Mixed grids share M256 views with the 4-CTA body. A dedicated
+        # pair grid already has M128 views, including its split workspace.
+        if cutlass.const_expr(self.pairs_per_tile == 2):
+            o = self._halve_rows(o, 2)
+            lse = self._halve_rows(lse, 1)
+            if cutlass.const_expr(acc_o is not None):
+                acc_o = self._halve_rows(acc_o, 3)
+                acc_lse = self._halve_rows(acc_lse, 2)
         # setup static attributes before smem/grid/tma computation
         self.q_dtype = q_latent.element_type
         self.k_dtype = c_latent.element_type
@@ -8960,6 +8967,16 @@ class _MixedFallbackPrep(_MixedFallbackBase):
         ), SplitKVKernelSharedStorage
 
     @cute.jit
+    def _pair_work_coord(self, raw, num_pair_tiles, work_q_fdd):
+        """Map CLC coordinates to the pair rank, M128 tile, batch and split."""
+        batch, tile = decode_work_y(
+            raw[1], num_pair_tiles // self.pairs_per_tile, work_q_fdd
+        )
+        if cutlass.const_expr(self.pairs_per_tile == 2):
+            tile = 2 * tile + raw[0] // 2
+        return raw[0] % 2, tile, batch, raw[2]
+
+    @cute.jit
     def fallback_kernel_body(
         self,
         tiled_mma_qk: cute.TiledMma,
@@ -9227,20 +9244,8 @@ class _MixedFallbackPrep(_MixedFallbackBase):
                     with cute.arch.elect_one():
                         cute.arch.issue_clc_query(mbarrier_addr, clc_response_ptr)
                     clc_producer_state.advance()
-                # CLC's M coordinate spans four logical rows. A fallback pair
-                # maps rows 0/1 to s=0 and rows 2/3 to s=1; M parity is the
-                # rank inside the native 2-CTA baseline pair.
-                _raw = work_tile.tile_idx
-                _batch_idx, _query_idx = decode_work_y(
-                    _raw[1],
-                    cute.size(mO.shape[2]) // 2,
-                    work_q_fdd,
-                )
-                blk_coord = (
-                    _raw[0] % 2,
-                    2 * _query_idx + _raw[0] // 2,
-                    _batch_idx,
-                    _raw[2],
+                blk_coord = self._pair_work_coord(
+                    work_tile.tile_idx, cute.size(mO.shape[2]), work_q_fdd
                 )
                 k_index, k_tile_count, local_split_kv = self.get_k_tile_count(
                     split_kv,
@@ -9301,19 +9306,8 @@ class _MixedFallbackPrep(_MixedFallbackBase):
                 shared_clc_pipeline,
             )
             while work_tile.is_valid_tile:
-                # Decode the four logical CLC rows into the fallback pair's
-                # native rank and the re-viewed s=2 row block.
-                _raw = work_tile.tile_idx
-                _batch_idx, _query_idx = decode_work_y(
-                    _raw[1],
-                    cute.size(mO.shape[2]) // 2,
-                    work_q_fdd,
-                )
-                blk_coord = (
-                    _raw[0] % 2,
-                    2 * _query_idx + _raw[0] // 2,
-                    _batch_idx,
-                    _raw[2],
+                blk_coord = self._pair_work_coord(
+                    work_tile.tile_idx, cute.size(mO.shape[2]), work_q_fdd
                 )
                 k_index, k_tile_count, local_split_kv = self.get_k_tile_count(
                     split_kv,
@@ -9372,19 +9366,8 @@ class _MixedFallbackPrep(_MixedFallbackBase):
                 shared_clc_pipeline,
             )
             while work_tile.is_valid_tile:
-                # Decode the four logical CLC rows into the fallback pair's
-                # native rank and the re-viewed s=2 row block.
-                _raw = work_tile.tile_idx
-                _batch_idx, _query_idx = decode_work_y(
-                    _raw[1],
-                    cute.size(mO.shape[2]) // 2,
-                    work_q_fdd,
-                )
-                blk_coord = (
-                    _raw[0] % 2,
-                    2 * _query_idx + _raw[0] // 2,
-                    _batch_idx,
-                    _raw[2],
+                blk_coord = self._pair_work_coord(
+                    work_tile.tile_idx, cute.size(mO.shape[2]), work_q_fdd
                 )
                 k_index, k_tile_count, local_split_kv = self.get_k_tile_count(
                     split_kv,
@@ -9454,19 +9437,8 @@ class _MixedFallbackPrep(_MixedFallbackBase):
                 shared_clc_pipeline,
             )
             while work_tile.is_valid_tile:
-                # Decode the four logical CLC rows into the fallback pair's
-                # native rank and the re-viewed s=2 row block.
-                _raw = work_tile.tile_idx
-                _batch_idx, _query_idx = decode_work_y(
-                    _raw[1],
-                    cute.size(mO.shape[2]) // 2,
-                    work_q_fdd,
-                )
-                blk_coord = (
-                    _raw[0] % 2,
-                    2 * _query_idx + _raw[0] // 2,
-                    _batch_idx,
-                    _raw[2],
+                blk_coord = self._pair_work_coord(
+                    work_tile.tile_idx, cute.size(mO.shape[2]), work_q_fdd
                 )
                 k_index, k_tile_count, local_split_kv = self.get_k_tile_count(
                     split_kv,
@@ -9540,19 +9512,8 @@ class _MixedFallbackPrep(_MixedFallbackBase):
                 shared_clc_pipeline,
             )
             while work_tile.is_valid_tile:
-                # Decode the four logical CLC rows into the fallback pair's
-                # native rank and the re-viewed s=2 row block.
-                _raw = work_tile.tile_idx
-                _batch_idx, _query_idx = decode_work_y(
-                    _raw[1],
-                    cute.size(mO.shape[2]) // 2,
-                    work_q_fdd,
-                )
-                blk_coord = (
-                    _raw[0] % 2,
-                    2 * _query_idx + _raw[0] // 2,
-                    _batch_idx,
-                    _raw[2],
+                blk_coord = self._pair_work_coord(
+                    work_tile.tile_idx, cute.size(mO.shape[2]), work_q_fdd
                 )
                 k_index, k_tile_count, local_split_kv = self.get_k_tile_count(
                     split_kv,
@@ -9644,19 +9605,8 @@ class _MixedFallbackPrep(_MixedFallbackBase):
             # is_first_tile guard. Bar is num_total_compute_warps (256 threads)
             # so wait-side 128 + signal-side 128 = 256 → release.
             while work_tile.is_valid_tile:
-                # Decode the four logical CLC rows into the fallback pair's
-                # native rank and the re-viewed s=2 row block.
-                _raw = work_tile.tile_idx
-                _batch_idx, _query_idx = decode_work_y(
-                    _raw[1],
-                    cute.size(mO.shape[2]) // 2,
-                    work_q_fdd,
-                )
-                blk_coord = (
-                    _raw[0] % 2,
-                    2 * _query_idx + _raw[0] // 2,
-                    _batch_idx,
-                    _raw[2],
+                blk_coord = self._pair_work_coord(
+                    work_tile.tile_idx, cute.size(mO.shape[2]), work_q_fdd
                 )
                 k_index, k_tile_count, local_split_kv = self.get_k_tile_count(
                     split_kv,
@@ -9735,19 +9685,8 @@ class _MixedFallbackPrep(_MixedFallbackBase):
                 shared_clc_pipeline,
             )
             while work_tile.is_valid_tile:
-                # Decode the four logical CLC rows into the fallback pair's
-                # native rank and the re-viewed s=2 row block.
-                _raw = work_tile.tile_idx
-                _batch_idx, _query_idx = decode_work_y(
-                    _raw[1],
-                    cute.size(mO.shape[2]) // 2,
-                    work_q_fdd,
-                )
-                blk_coord = (
-                    _raw[0] % 2,
-                    2 * _query_idx + _raw[0] // 2,
-                    _batch_idx,
-                    _raw[2],
+                blk_coord = self._pair_work_coord(
+                    work_tile.tile_idx, cute.size(mO.shape[2]), work_q_fdd
                 )
                 k_index, k_tile_count, local_split_kv = self.get_k_tile_count(
                     split_kv,

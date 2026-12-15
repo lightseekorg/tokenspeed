@@ -177,20 +177,26 @@ an explicit `compute_capability=(10, 0)`, `(10, 3)`, or `(10, 7)`.
 
 On SM107, an `out` tensor with dtype `torch.float8_e4m3fn` selects
 [`mla_decode_fp8_sm107.py`](python/tokenspeed_mla/mla_decode_fp8_sm107.py).
-The kernel packs query/head rows into M256 tiles and uses 4-CTA clusters
-to separate QK/softmax from PV, with a 2-CTA fallback. BF16 output keeps
-using the shared kernel.
+The wrapper packs rows in query-token then head order. The mixed grid
+schedules M256 tiles on four CTAs, splitting QK/softmax and PV between
+pairs. A fallback pair handles one 128-row half. A dedicated two-CTA grid
+uses the same pair code and schedules M128 tiles directly.
 
-The M256 kernel and its 2-CTA fallback also support native BF16 output for
-direct launches through `_sm107_fp8_out_decode`. The compilation helper takes
-an explicit `output_dtype`, which determines the output tensor type and is
-part of the compile cache key. Epilogues, the split-KV reducer, and empty-row
-stores write the selected dtype directly; no conversion kernel is needed.
-Q/KV and probabilities remain FP8, and split-KV partials remain FP32. Changing
-the output dtype does not change split selection or softmax precision.
-BF16 results are checked against an FP32 reference; bitwise equality with
-the shared M128 kernel is not guaranteed because the computation order and
-normalization parameters differ.
+FP8 output uses a dedicated pair when all rows fit in M128. For three M128
+tiles, the pair grid saves 25% of the rows processed by two M256 tiles.
+It is selected at KV capacities of at least 16,384 tokens when two splits
+fit in one wave or unsplit work fills at least 75% of the available pair
+slots across waves. This avoids extra reduction overhead for short contexts
+and sparse final waves. Larger grids save fewer rows relative to the extra
+KV reads. H96/Q4 has 384 rows and can use three pairs. H96/Q8 fills three
+M256 tiles and keeps the mixed grid.
+
+The public BF16 output path keeps using the shared kernel. Direct BF16
+launches through `_sm107_fp8_out_decode` keep the mixed grid. The output
+dtype and selected tile height are part of the compile cache key. Batch
+size and KV length do not enter that key. Both grids write the selected
+dtype directly, including in the reducer and empty-row stores. Q/KV and
+probabilities remain FP8, and split-KV partials remain FP32.
 
 The public wrapper uses FP32 for softmax exponentials and row sums. Packed
 FP16 softmax remains an explicit option for direct kernel construction.
@@ -203,27 +209,23 @@ unnormalized probabilities by 16 and 256 respectively, within FP8 E4M3's range.
 The normalization base affects FP8 rounding, so output and LSE accuracy are
 checked against an FP32 reference.
 
-Automatic split-KV planning uses the capacity of full 4-CTA clusters, reserves
-`clusters // 16` slots, and targets one wave of work. The wrapper preserves
-an explicit `min_split_kv` and normalizes the result to nonempty partitions.
-This limits workspace traffic and reduction work, but can reduce parallelism
-too far for some shapes. The H96/B16/Q4 cases regress when the split count
-drops from three to one.
+Automatic split-KV planning targets one wave of the selected cluster size.
+Pairs use the full two-CTA capacity. Mixed grids reserve `clusters // 16`
+four-CTA slots to limit slower fallback work. The wrapper applies
+`min_split_kv` before removing empty trailing splits. For tile height `M`,
+the workspace requires `B * ceil(H * q_len / M) * M * split_kv * 513 * 4`
+bytes, or zero when unsplit. A different grid can increase the split count
+even when it processes fewer rows. The reducer uses the same tile height
+as the partial stores.
 
-The M256 kernel always packs query/head rows into 256-row tiles and supports
-up to four tiles per request for either output dtype, including H96 and
-partial final tiles.
-The kernel supports causal/non-causal attention, split-KV, LSE, PDL, and CUDA
-graphs; it does not support sliding windows, DCP, or `local_visible_lens`.
-Rows with no visible keys produce zero output and `-inf` LSE.
+The SM107 kernel supports up to 1,024 query rows per request, partial final
+tiles, causal and non-causal attention, split-KV, LSE, PDL and CUDA graphs.
+It does not support sliding windows, DCP or `local_visible_lens`. Rows with
+no visible keys produce zero output and `-inf` LSE.
 
 SM107 FP8/BF16-output compilation and GPU regression tests reject CuTe DSL warnings.
 The mixed-cluster kernel issues CLC queries directly and owns its unswizzled
 grid and response decoding, avoiding the deprecated example scheduler classes.
-
-H96/Q4 fills 75% of M256 tiles; H96/Q8 fills them completely. M128 packing
-fills three and six tiles respectively, so relative performance depends on
-tile utilization as well as batch size and split-KV scheduling.
 
 Other optimizations include:
 

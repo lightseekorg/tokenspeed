@@ -38,6 +38,7 @@ from tokenspeed_mla._triton import tl, triton
 from tokenspeed_mla.mla_decode_fp8 import BlackwellMultiHeadLatentAttentionForwardFP8
 from tokenspeed_mla.mla_decode_fp8_sm107 import (
     SM107_MLA_M_TILE,
+    SM107_MLA_PAIR_M_TILE,
     Sm107MultiHeadLatentAttentionForwardFP8,
 )
 from tokenspeed_mla.mla_decode_fp16 import BlackwellMultiHeadLatentAttentionForwardFP16
@@ -780,6 +781,33 @@ def _get_sm107_max_active_clusters() -> int:
     return max(get_max_active_clusters(4), get_max_active_clusters(2) * 2 // 4)
 
 
+def _select_sm107_m_tile(
+    batch_size: int,
+    query_rows: int,
+    max_seq_len: int,
+    output_dtype: torch.dtype,
+    max_active_pairs: int,
+) -> int:
+    """Select the packed row count per work item before planning splits."""
+    pair_tiles = ceil_div(query_rows, SM107_MLA_PAIR_M_TILE)
+    if output_dtype != torch.float8_e4m3fn:
+        return SM107_MLA_M_TILE
+    if pair_tiles == 1:
+        return SM107_MLA_PAIR_M_TILE
+    # Three M128 tiles save a quarter of the work vs two M256 tiles.
+    # With more tiles the smaller saving doesn't reliably offset extra
+    # KV reads. At short lengths the additional split reduction can dominate.
+    if pair_tiles != 3 or max_seq_len < 16384:
+        return SM107_MLA_M_TILE
+    # Use pairs when we can split, or when at least 3/4 of the pair
+    # slots are useful. Otherwise a sparse last wave eats up the saving.
+    work = batch_size * pair_tiles
+    waves = ceil_div(work, max_active_pairs)
+    if 2 * work <= max_active_pairs or 4 * work >= 3 * waves * max_active_pairs:
+        return SM107_MLA_PAIR_M_TILE
+    return SM107_MLA_M_TILE
+
+
 @functools.cache
 def _get_sm107_split_kv_and_workspace_size(
     B: int,
@@ -790,11 +818,10 @@ def _get_sm107_split_kv_and_workspace_size(
     max_seq_len: int,
     min_split_kv: int,
 ) -> Tuple[int, int]:
-    """Return the split count and workspace bytes for the SM107 FP8-output
-    kernel, sized for its packed [H_eff, q_len_eff] = [256, M tiles] layout."""
+    """Return the split count and bytes for the selected packed SM107 layout."""
     tile_n = 128
     split_kv = Sm107MultiHeadLatentAttentionForwardFP8.get_split_kv(
-        B, q_len_eff, max_seq_len, (SM107_MLA_M_TILE, tile_n), max_active_blocks
+        B, q_len_eff, max_seq_len, (H_eff, tile_n), max_active_blocks
     )
     split_kv = max(split_kv, min_split_kv)
     # Drop empty trailing partitions while keeping the uniform chunk width.
@@ -812,6 +839,31 @@ def _get_sm107_split_kv_and_workspace_size(
     return split_kv, workspace_size
 
 
+def _plan_sm107_decode(
+    batch_size: int,
+    query_rows: int,
+    kv_lora_rank: int,
+    max_seq_len: int,
+    min_split_kv: int,
+    output_dtype: torch.dtype,
+) -> tuple[int, int, int]:
+    """Return rows per work item, nonempty splits and FP32 workspace bytes."""
+    m_tile = _select_sm107_m_tile(
+        batch_size, query_rows, max_seq_len, output_dtype, get_max_active_clusters(2)
+    )
+    cluster_size = 2 if m_tile == SM107_MLA_PAIR_M_TILE else 4
+    split_kv, workspace_size = _get_sm107_split_kv_and_workspace_size(
+        batch_size,
+        ceil_div(query_rows, m_tile),
+        m_tile,
+        kv_lora_rank,
+        get_max_active_clusters(cluster_size) * cluster_size,
+        max_seq_len,
+        min_split_kv,
+    )
+    return m_tile, split_kv, workspace_size
+
+
 @functools.cache
 def _get_compiled_sm107_mla_kernel(
     page_size: int,
@@ -824,6 +876,7 @@ def _get_compiled_sm107_mla_kernel(
     use_fp16_softmax: bool,
     reducer_max_splits: int,
     output_dtype: torch.dtype,
+    m_tile: int,
 ) -> Callable:
     """Compile and cache SM107 FP8-input decode with FP8 or BF16 output.
 
@@ -832,6 +885,8 @@ def _get_compiled_sm107_mla_kernel(
     cache_seqs, block_split_kvs (None), softmax_scale, output_scale).
     Scalars must be pre-wrapped as Int32/Float32.
     """
+    if m_tile not in (SM107_MLA_PAIR_M_TILE, SM107_MLA_M_TILE):
+        raise ValueError(f"Unsupported SM107 packed tile height {m_tile}")
     kernel_obj = Sm107MultiHeadLatentAttentionForwardFP8(
         acc_dtype=cutlass.Float32,
         lse_dtype=cutlass.Float32,
@@ -852,7 +907,9 @@ def _get_compiled_sm107_mla_kernel(
         seq_len_q=seq_len_q,
         is_causal=causal_mask,
         use_fp16_softmax=use_fp16_softmax,
-        force_branch="auto",
+        # Compile the pair body alone for M128. It also handles fallback
+        # pairs inside a mixed M256 launch.
+        force_branch="fallback" if m_tile == SM107_MLA_PAIR_M_TILE else "auto",
         reducer_max_splits=reducer_max_splits,
     )
     fp8 = cutlass.Float8E4M3FN
@@ -967,7 +1024,7 @@ def _sm107_fp8_out_decode(
     """Launch SM107 FP8-input decode with FP8 or BF16 output.
 
     The public wrapper selects this entry for FP8 output. Direct callers can
-    also supply BF16 output; both dtypes use the same M256 split-KV planner.
+    also supply BF16 output, which retains its mixed M256 grid.
     """
     B, q_len, H, kv_lora_rank = q_latent.shape
     qk_rope_head_dim = q_rope.shape[-1]
@@ -980,10 +1037,10 @@ def _sm107_fp8_out_decode(
         raise ValueError(f"SM107 decode requires FP8 E4M3 Q/KV, got {q_latent.dtype}")
     if window_left != -1 or cp_world != 1 or cp_rank != 0 or causal_seqs is not None:
         raise ValueError(
-            "SM107 M256 decode does not support sliding windows or decode context parallel"
+            "SM107 decode does not support sliding windows or decode context parallel"
         )
     if local_visible_lens is not None:
-        raise ValueError("SM107 M256 decode does not support local_visible_lens")
+        raise ValueError("SM107 decode does not support local_visible_lens")
     if not Sm107MultiHeadLatentAttentionForwardFP8.can_implement(
         H,
         q_len,
@@ -997,7 +1054,7 @@ def _sm107_fp8_out_decode(
         pack_q=True,
     ):
         raise ValueError(
-            f"SM107 M256 decode: unsupported configuration (q_len={q_len}, num_heads={H}, "
+            f"SM107 decode: unsupported configuration (q_len={q_len}, num_heads={H}, "
             f"kv_lora_rank={kv_lora_rank}, qk_rope_head_dim={qk_rope_head_dim}, "
             f"page_size={page_size}, out_dtype={out.dtype}); needs "
             f"at most 4 {SM107_MLA_M_TILE}-row tiles of num_heads * q_len rows"
@@ -1006,23 +1063,15 @@ def _sm107_fp8_out_decode(
     if q_latent.stride(1) != H * q_latent.stride(2) or out.stride(1) != H * out.stride(
         2
     ):
-        raise ValueError(
-            "SM107 M256 decode requires adjacent query tokens in query and out"
-        )
+        raise ValueError("SM107 decode requires adjacent query tokens in query and out")
     if out.shape != (B, q_len, H, kv_lora_rank) or not out.is_contiguous():
         raise ValueError(
             f"out must be contiguous {(B, q_len, H, kv_lora_rank)}, got "
             f"{tuple(out.shape)}"
         )
 
-    split_kv, workspace_size = _get_sm107_split_kv_and_workspace_size(
-        B,
-        ceil_div(q_len * H, SM107_MLA_M_TILE),
-        SM107_MLA_M_TILE,
-        kv_lora_rank,
-        get_max_active_clusters(4) * 4,
-        max_seq_len,
-        min_split_kv,
+    m_tile, split_kv, workspace_size = _plan_sm107_decode(
+        B, q_len * H, kv_lora_rank, max_seq_len, min_split_kv, out.dtype
     )
     assert (
         workspace_buffer.dtype == torch.int8
@@ -1043,6 +1092,7 @@ def _sm107_fp8_out_decode(
         use_fp16_softmax=_SM107_FP16_SOFTMAX,
         reducer_max_splits=_get_reducer_max_splits(split_kv),
         output_dtype=out.dtype,
+        m_tile=m_tile,
     )
     # The kernel always writes LSE; it is returned only when requested.
     lse = torch.empty((B, q_len, H), dtype=torch.float32, device=q_latent.device)
@@ -1105,7 +1155,7 @@ def tokenspeed_mla_decode(
 
     M128 kernels pack adjacent query/head rows when this uses fewer tiles than
     query folding. Equal tile counts, M64 kernels and token-gapped views keep
-    folding. The SM107 FP8-output kernel always uses packed 256-row tiles.
+    folding. SM107 FP8 output packs queries into 128- or 256-row tiles.
 
     Parameters
     ----------
@@ -1121,8 +1171,9 @@ def tokenspeed_mla_decode(
           (0 when split_kv == 1, which happens when B >= num_SMs / 2)
         - The TokenSpeed runtime backend grows this buffer from the actual
           q_len before each decode launch.
-        - Packed M128 queries use ``B * 128 * ceil(H*q_len/128) * split_kv *
-          (kv_lora_rank + 1) * 4`` bytes (zero for split_kv=1).
+        - Packed queries use ``B * M * ceil(H*q_len/M) * split_kv *
+          (kv_lora_rank + 1) * 4`` bytes (zero for split_kv=1). M is 128
+          except for SM107 mixed clusters, which use 256.
     kv_lora_rank : int
         Latent dimension (e.g. 512).
     qk_rope_head_dim : int

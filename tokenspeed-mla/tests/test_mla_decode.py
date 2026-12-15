@@ -415,6 +415,50 @@ def test_sm107_split_selection_fills_one_wave_of_four_cta_clusters(
     assert size == (batch * q_tiles * 256 * splits * 513 * 4 if splits > 1 else 0)
 
 
+@pytest.mark.parametrize(
+    "batch,rows,kv_len,pairs,expected_tile",
+    [
+        (1, 48, 65536, 102, 128),
+        (4, 128, 1024, 102, 128),
+        (4, 129, 65536, 102, 256),
+        (16, 384, 8192, 102, 256),
+        (16, 384, 65536, 102, 128),
+        (18, 384, 65536, 102, 256),  # Can't split, just over half a wave.
+        (18, 384, 65536, 108, 128),  # Two splits fit on a larger GPU.
+        (32, 320, 65536, 102, 128),
+        (36, 384, 65536, 102, 256),  # Sparse second wave.
+        (64, 384, 131072, 102, 128),
+        (64, 768, 131072, 102, 256),
+    ],
+)
+def test_sm107_packed_tile_selection(batch, rows, kv_len, pairs, expected_tile):
+    from tokenspeed_mla.mla_decode import _select_sm107_m_tile
+
+    tile = _select_sm107_m_tile(batch, rows, kv_len, torch.float8_e4m3fn, pairs)
+    assert tile == expected_tile
+    assert _select_sm107_m_tile(batch, rows, kv_len, torch.bfloat16, pairs) == 256
+
+
+@pytest.mark.parametrize(
+    "batch,tiles,kv_len,minimum,expected",
+    [
+        (1, 3, 65536, 1, 32),
+        (4, 3, 65536, 1, 8),
+        (16, 1, 65536, 1, 6),
+        (16, 3, 65536, 4, 4),
+        (64, 3, 131072, 1, 1),
+    ],
+)
+def test_sm107_pair_workspace(batch, tiles, kv_len, minimum, expected):
+    from tokenspeed_mla.mla_decode import _get_sm107_split_kv_and_workspace_size
+
+    splits, size = _get_sm107_split_kv_and_workspace_size(
+        batch, tiles, 128, 512, 204, kv_len, minimum
+    )
+    assert splits == expected
+    assert size == (batch * tiles * 128 * splits * 513 * 4 if splits > 1 else 0)
+
+
 def test_sm107_split_minimum_is_preserved():
     from tokenspeed_mla.mla_decode import _get_sm107_split_kv_and_workspace_size
 
@@ -546,6 +590,7 @@ class TestCompile:
                     use_fp16_softmax={fp16_softmax},
                     reducer_max_splits=32,
                     output_dtype=torch.{output_dtype},
+                    m_tile=256,
                 )
                 assert compiled is not None
             """)
@@ -1058,7 +1103,17 @@ def _check_sm107_output_gpu(
         decode._SM107_FP16_SOFTMAX = fp16_softmax
 
     q, kv, tables, lengths = _make_inputs(case, "fp8", variable_kv, "cuda")
-    workspace = torch.zeros(256 * 1024**2, dtype=torch.int8, device="cuda")
+    _, _, workspace_bytes = decode._plan_sm107_decode(
+        case.batch,
+        case.q_len * case.heads,
+        512,
+        case.kv_len,
+        min_split_kv,
+        output_dtype,
+    )
+    # Guard the planned size. A pair grid must not write padded M256 partials.
+    storage = torch.full((workspace_bytes + 256,), -1, dtype=torch.int8, device="cuda")
+    workspace = storage[:workspace_bytes]
     output_elements = case.batch * case.q_len * case.heads * 512
     out_storage = torch.empty(
         output_elements + 64,
@@ -1125,6 +1180,7 @@ def _check_sm107_output_gpu(
             )
             assert relative_rmse < 0.05, f"Relative RMSE too large: {relative_rmse:.6f}"
         assert torch.all(out_storage[output_elements:].view(torch.uint8) == 0xA5)
+        assert torch.all(storage[workspace_bytes:] == -1)
 
     result, lse = _call_sm107_decode(**kwargs)
     assert result.data_ptr() == out.data_ptr()
@@ -1222,7 +1278,7 @@ def _check_sm107_output_empty_rows_gpu(heads, min_split_kv, fp16_softmax, output
     warnings.simplefilter("error")
     decode._SM107_FP16_SOFTMAX = fp16_softmax
 
-    # 64 requests also run 2-CTA fallback clusters. K = 0 rows and K < q_len
+    # H12 exercises a dedicated pair on FP8 output. K = 0 rows and K < q_len
     # rows have query tokens with no visible key; 5-page tables end inside the
     # last 128-token tile. H=96 packs 384 rows, so the last M tile is half full.
     case = _Case(64, 300, heads, 4)
@@ -2098,7 +2154,13 @@ class TestGPU:
     @pytest.mark.parametrize(
         "case,variable_kv,causal_mask,min_split_kv",
         [
-            # 384 packed rows: the second M tile is half full.
+            # Long contexts use three M128 tiles, with a partial last tile at H80.
+            (_Case(1, 65536, 96, 4), True, True, 1),
+            (_Case(3, 16385, 80, 4), True, True, 3),
+            # One M128 tile, including an odd head count.
+            (_Case(2, 16385, 12, 4), True, False, 1),
+            (_Case(2, 257, 1, 4), True, True, 1),
+            # Short contexts retain the half-full second M256 tile.
             (_Case(2, 300, 96, 4), False, True, 1),
             (_Case(3, 1000, 96, 4), True, True, 3),
             (_Case(2, 300, 96, 4), False, False, 2),
@@ -2169,7 +2231,7 @@ class TestGPU:
     @pytest.mark.parametrize("output_dtype", [torch.float8_e4m3fn, torch.bfloat16])
     @pytest.mark.parametrize("fp16_softmax", [True, False])
     @pytest.mark.parametrize("min_split_kv", [1, 3])
-    @pytest.mark.parametrize("heads", [128, 96])
+    @pytest.mark.parametrize("heads", [128, 96, 12])
     def test_sm107_output_empty_rows(
         self, heads, min_split_kv, fp16_softmax, output_dtype
     ):
