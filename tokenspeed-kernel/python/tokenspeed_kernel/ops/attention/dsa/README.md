@@ -382,6 +382,11 @@ KVP decode and prefill. The prefill leaf gathers its workspace rows from the
 plane and takes no rows (`index_k_workspace_rows`), so query-context-parallel
 prefill refuses an mxfp4 plane at construction.
 
+On Blackwell, `dsa_index_pack` uses CuTe DSL for 16-byte aligned BF16
+query rows with contiguous channels. One launch writes the normalized
+index keys and packs eight query heads per CTA into separate code and
+scale buffers. Triton handles other layouts and the combined MLA prologue.
+
 `--indexer-logits-dtype bfloat16` selects BF16 head-weight reduction and
 logits for DeepGEMM's Blackwell FP8 and MXFP4 indexers, in prefill and decode.
 The default is `float32`. Top-k reads BF16 directly, and tiling counts two
