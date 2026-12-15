@@ -868,15 +868,9 @@ class AttentionProgram:
         the row block and resets its counter to 0."""
         cfg = self.cfg
         counter_offset = self.split_counter_offset()
-        # The splits of a row block can run on different XCDs, whose L2
-        # caches are not coherent. The partials are stored write-through
-        # (store_split) and the merge loads them past the caches, so the count
-        # needs no release or acquire; an acq_rel increment would write back
-        # the whole L2 of this XCD (BUFFER_WBL2) on every split. Every wave
-        # waits until its write-through stores have landed (s_waitcnt
-        # vmcnt(0), whose release fence keeps the stores above it), and with
-        # more than one wave the barrier orders all waves' waits before the
-        # one thread's increment.
+        # Write-through partials and cache-bypassing merge loads: the count
+        # is relaxed. Every wave waits for its own stores; with more than one
+        # wave the barrier orders all waves' waits before the one increment.
         release_wait_vmem()
         if cfg.NUM_WARPS > 1:
             gl.barrier()
@@ -1363,7 +1357,7 @@ def gluon_mha_decode_gfx950(
         m_i, l_i, acc = stream_split_pipelined(
             program, q, m_i, l_i, acc, k_cache_ptr, v_cache_ptr, NUM_STAGES
         )
-    program.store_split(acc, l_i, m_i, "")
+    program.store_split(acc, l_i, m_i, CACHE="")
 
 
 @gluon.jit
@@ -1552,7 +1546,7 @@ def _mha_decode_sliding_split_atomic(
             program, q, m_i, l_i, acc, k_cache_ptr, v_cache_ptr, NUM_STAGES
         )
 
-    program.store_split(acc, l_i, m_i, ".wt")
+    program.store_split(acc, l_i, m_i, CACHE=".wt")
     program.finalize_splits(
         out_ptr, sink_ptr, counters_ptr, HAS_SINK, gate, GATE_EPS, HAS_GATE
     )
@@ -1815,9 +1809,10 @@ def get_config(
         block_m, num_warps = _row_tile(max_seqlen_q, group_size)
     num_row_blocks = math.ceil(max_seqlen_q * group_size / block_m)
     if short_window:
-        # Each split work-group adds an arrival on its row block's counter
-        # and a partial to merge, so a split covers at least two pages and a
-        # window of 3 pages or fewer runs unsplit.
+        # A split covers at least two pages and a window of 3 pages or fewer
+        # runs unsplit. This was tuned when a split's merge (an acq_rel
+        # counter bump) cost about as much as streaming two pages; the merge
+        # is cheaper now, so the bound may be retuned.
         # Past 4 requests the grid is busier, so divide the splits by the
         # request's row blocks, keeping its work-group count near the
         # 4-request one.

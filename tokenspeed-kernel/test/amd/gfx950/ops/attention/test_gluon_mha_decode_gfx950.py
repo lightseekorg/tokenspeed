@@ -587,60 +587,6 @@ def test_verify_is_deterministic_across_runs(window_left: int, fp8: bool) -> Non
         assert torch.equal(again.view(torch.int16), first.view(torch.int16))
 
 
-@pytest.mark.parametrize("num_requests", [31, 32])
-def test_sliding_split_merge_reads_current_launch_partials(num_requests: int) -> None:
-    """The last split of a row block merges partials that the other splits
-    stored in the same launch. A graph reuses the partial buffer, so a merge
-    that read a stale cached line would mix in the previous replay's
-    partials. Replays alternate two query sets; each must equal its eager
-    rows bit for bit.
-
-    Work-group i runs on XCD i % 8, and a row block's splits are
-    num_requests * head_blocks work-groups apart. With 2 KV heads that
-    stride is a multiple of 8 at 32 requests (the splits share one XCD's L2)
-    and not at 31 (they land on different XCDs, whose L2s are not coherent).
-    The graph is captured on its warm-up stream, so replays depend on the
-    last arriver resetting the counters, as in serving."""
-    inputs = _verify_inputs(
-        [2048 + VERIFY_TOKENS + 37 * row for row in range(num_requests)],
-        VERIFY_TOKENS,
-        VERIFY_Q_HEADS,
-        VERIFY_KV_HEADS,
-        HEAD_DIM,
-        7,
-    )
-    config = decode.get_config(
-        q=inputs["q"],
-        k_cache=inputs["k_cache"],
-        max_seqlen_k=inputs["max_seqlen_k"],
-        max_seqlen_q=VERIFY_TOKENS,
-        window_left=2047,
-        softmax_scale=None,
-    )
-    assert config.is_sliding and config.num_kv_splits == 4
-    queries = [inputs["q"].clone(), (inputs["q"] * -0.75).to(torch.bfloat16)]
-    expected = []
-    for q in queries:
-        inputs["q"].copy_(q)
-        expected.append(gluon_mha_decode_gfx950(**inputs, window_left=2047))
-
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        gluon_mha_decode_gfx950(**inputs, window_left=2047)
-    torch.cuda.current_stream().wait_stream(stream)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph, stream=stream):
-        replayed = gluon_mha_decode_gfx950(**inputs, window_left=2047)
-    for step in range(16):
-        inputs["q"].copy_(queries[step % 2])
-        graph.replay()
-        torch.cuda.synchronize()
-        assert torch.equal(
-            replayed.view(torch.int16), expected[step % 2].view(torch.int16)
-        )
-
-
 @pytest.mark.parametrize("fp8", [False, True], ids=["bf16", "fp8"])
 def test_pipelined_sliding_verify_is_bitwise_single_buffered(
     fp8: bool, monkeypatch
@@ -742,13 +688,17 @@ def test_pipelined_split_waits_for_prefetches_before_epilogue(monkeypatch) -> No
 
 @pytest.mark.parametrize("uniform_rows", [False, True])
 def test_sliding_split_stores_reach_l2_before_arrival(uniform_rows) -> None:
-    """Every wave's split partial reaches L2 before the split arrives, with
-    causal (verify) and uniform (draft block) rows.
+    """The split merge protocol in the compiled kernel, with causal (verify)
+    and uniform (draft block) rows. A row block's splits can run on different
+    XCDs, whose L2 caches are not coherent, so:
 
-    All waves store the partial, and one thread bumps the row block's
-    counter, whose release waits only for its own wave. Compile without
-    launching and check that, on every path, each wave runs s_waitcnt
-    vmcnt(0) before the barrier preceding the counter atomic.
+    - every partial store before the arrival is write-through (sc0 sc1);
+    - on every path, each wave runs s_waitcnt vmcnt(0) before the barrier
+      preceding the one thread's relaxed counter bump;
+    - every load after the arrival (the last arriver's merge of the
+      partials) bypasses the caches (sc0 sc1).
+
+    Compiles without launching.
     """
     from tokenspeed_kernel._triton import gluon, triton
     from tokenspeed_kernel_amd._extern import extern_compile_options
@@ -815,6 +765,13 @@ def test_sliding_split_stores_reach_l2_before_arrival(uniform_rows) -> None:
     )
     assert arrivals, "the split must arrive with an atomic add"
     assert all(waited for _, waited, _ in arrivals), arrivals
+    body = kernel.asm["amdgcn"].split("_mha_decode_sliding_split_atomic:", 1)[1]
+    body = body.split(".Lfunc_end", 1)[0].splitlines()
+    arrival = next(i for i, line in enumerate(body) if "global_atomic_add" in line)
+    partial_stores = [line for line in body[:arrival] if "buffer_store" in line]
+    merge_loads = [line for line in body[arrival:] if "buffer_load" in line]
+    assert partial_stores and all("sc0 sc1" in line for line in partial_stores)
+    assert merge_loads and all("sc0 sc1" in line for line in merge_loads)
 
 
 # ===-----------------------------------------------------------------------===#

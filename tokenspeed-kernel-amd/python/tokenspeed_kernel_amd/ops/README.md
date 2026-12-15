@@ -3044,13 +3044,9 @@ single-buffered loop's bit for bit.
 Every split stores its partial and LSE (-inf for rows without keys in it), so
 the reduce does not read cache lengths.
 
-The sliding-window split kernel merges in the same launch with the split-K
-protocol of the dense BF16 projections above: each split stores its partials
-write-through (`.wt`), waits for them and bumps its row block's arrival counter
-`relaxed`, and the last arrival merges the partials in split order with
-cache-bypassing (`.cv`) loads. The splits can run on different XCDs, whose L2
-caches are not coherent; an `acq_rel` bump would instead write back the whole
-L2 of each split's XCD (`BUFFER_WBL2`).
+The sliding-window split kernel merges in the same launch with the dense BF16
+decode protocol above: write-through partials, a relaxed arrival counter, and a
+merge in split order by the last arrival with cache-bypassing loads.
 
 #### Balanced split schedule
 
