@@ -236,6 +236,8 @@ reusing a previously failed or cancelled room after retirement still fails in
 the prefill peer under its tombstone contract. If any Decode rank still has a
 cancellation retry record when a new request registers, the first replica poll
 rejects the new request with a bootstrap failure (409) and reports it stopped.
+Decode starts the route lookup and connection only after that poll agrees to
+connect. Cancellation before the first poll also prevents a connection.
 No landing pages were admitted and the old cancellation continues independently.
 `TransferPeer::register` enforces
 the same uniqueness invariant at the peer boundary, and `abort_room` ignores

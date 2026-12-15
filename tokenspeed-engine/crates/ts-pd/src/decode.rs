@@ -163,11 +163,10 @@ struct State {
     /// Changes whenever the cache is restored, even if its address is reused.
     cache_id: String,
     rooms: RoomTable,
-    /// The rooms of the requests the scheduling loop tracks. Only these
-    /// keep state: a late report, connection or admission of a room the
-    /// loop forgot must not bring it back.
+    /// Only rooms approved by the replica can accept reports, connections
+    /// or admissions. Late messages cannot bring a forgotten room back.
     tracked: HashSet<u64>,
-    /// The tracked requests' rooms, by request.
+    /// All registered requests, including those awaiting their first poll.
     rooms_by_rid: HashMap<String, u64>,
     expected: HashMap<u64, BTreeSet<i64>>,
     responses: HashMap<u64, BTreeSet<i64>>,
@@ -1015,7 +1014,7 @@ impl DecodeOutbox {
     /// refused while a tracked request's KV may still land.
     pub fn release_registration(&self) -> Result<(), String> {
         let state = self.shared.state();
-        let mut receiving: Vec<u64> = state.tracked.iter().copied().collect();
+        let mut receiving: Vec<u64> = state.rooms_by_rid.values().copied().collect();
         if !receiving.is_empty() {
             receiving.sort_unstable();
             return Err(format!(
@@ -1289,11 +1288,24 @@ fn receive_manifest(
     );
 }
 
+/// The first poll uses the same replica MIN as transfer progress. These
+/// votes never go on the wire. A conflict wins even over a concurrent abort.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BootstrapVote {
+    RoomConflict = -3,
+    Cancelled = -2,
+    Connect = -1,
+}
+
+struct PendingConnection {
+    vote: BootstrapVote,
+    version: Option<String>,
+}
+
 /// One request's transfer as the scheduling loop tracks it.
 struct Receiver {
     room: u64,
-    /// Latched at registration even if the old cancellation is acknowledged before poll.
-    room_conflict: bool,
+    pending: Option<PendingConnection>,
     addr: String,
     started: Instant,
     /// When every Prefill rank's notice had arrived for an announced room:
@@ -1303,9 +1315,6 @@ struct Receiver {
     concluded: Option<TransferPoll>,
     draining: Option<Draining>,
 }
-
-// Replica-only vote below Failed so a conflict on any rank wins the first poll.
-const ROOM_CONFLICT: i64 = -1;
 
 // Replica MIN delays retirement while any rank is waiting. Once all are
 // ready, a timeout on any rank is counted once by the replica leader.
@@ -1478,30 +1487,63 @@ impl DecodePeer {
             .retain(|addr, _| state.routes.contains_key(addr) || pending.contains(addr.as_str()));
     }
 
+    fn start_connection(&mut self, index: usize) -> Result<(), PdError> {
+        let rid = &self.order[index];
+        let receiver = self.receivers.get_mut(rid).expect("tracked");
+        let PendingConnection { version, .. } = receiver.pending.take().expect("first poll");
+        let room = receiver.room;
+        let addr = &receiver.addr;
+        {
+            let mut state = self.shared.state();
+            state.tracked.insert(room);
+            state.rooms.update(room, TransferPoll::Bootstrapping);
+        }
+        if !self.connect.contains_key(addr) {
+            let (sender, rooms) = mpsc::channel::<(u64, Option<String>)>();
+            let shared = self.shared.clone();
+            let endpoint = addr.clone();
+            thread::Builder::new()
+                .name("ts-pd-connect".to_owned())
+                .spawn(move || {
+                    while let Ok((room, version)) = rooms.recv() {
+                        if let Err(reason) = shared.connect(room, &endpoint, version.as_deref()) {
+                            shared.state().fail(room, reason);
+                        }
+                    }
+                })
+                .map_err(|error| PdError::Peer(error.to_string()))?;
+            self.connect.insert(addr.clone(), sender);
+        }
+        self.connect[addr]
+            .send((room, version))
+            .map_err(|_| PdError::Peer("the PD connect thread stopped".to_owned()))
+    }
+
     fn forget(&mut self, rid: &str) {
         let Some(receiver) = self.receivers.remove(rid) else {
             return;
         };
         self.active_rooms.remove(&receiver.room);
         self.order.retain(|tracked| tracked != rid);
-        if receiver.room_conflict {
-            return;
-        }
         let mut state = self.shared.state();
-        state.clear(receiver.room, &receiver.addr);
         state.rooms_by_rid.remove(rid);
+        if receiver.pending.is_none() {
+            state.clear(receiver.room, &receiver.addr);
+        }
     }
 }
 
 impl Drop for DecodePeer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        self.shared
+        let mut state = self
+            .shared
             .state
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .tracked
-            .clear();
+            .unwrap_or_else(|error| error.into_inner());
+        state.tracked.clear();
+        state.rooms_by_rid.clear();
+        drop(state);
         self.shared.registration_replied.notify_all();
     }
 }
@@ -1539,22 +1581,23 @@ impl TransferPeer for DecodePeer {
         }
         self.reap_connect_workers();
         let addr = join_host_port(&bootstrap.host, bootstrap.port);
-        let room_conflict = {
+        let vote = {
             let mut state = self.shared.state();
-            let conflict = state.retiring.contains_key(&room);
-            if !conflict {
-                state.tracked.insert(room);
-                state.rooms_by_rid.insert(rid.to_owned(), room);
-                state.rooms.update(room, TransferPoll::Bootstrapping);
+            // Block cache release immediately, but leave the room inactive
+            // until the first poll agrees to connect on every rank.
+            state.rooms_by_rid.insert(rid.to_owned(), room);
+            if state.retiring.contains_key(&room) {
+                BootstrapVote::RoomConflict
+            } else {
+                BootstrapVote::Connect
             }
-            conflict
         };
         self.receivers.insert(
             rid.to_owned(),
             Receiver {
                 room,
-                room_conflict,
-                addr: addr.clone(),
+                pending: Some(PendingConnection { vote, version }),
+                addr,
                 started: Instant::now(),
                 noticed: None,
                 local: TransferPoll::Bootstrapping,
@@ -1564,29 +1607,7 @@ impl TransferPeer for DecodePeer {
         );
         self.order.push(rid.to_owned());
         self.active_rooms.insert(room, rid.to_owned());
-        if room_conflict {
-            // Keep the same poll order on every rank without touching the old room.
-            return Ok(());
-        }
-        if !self.connect.contains_key(&addr) {
-            let (sender, rooms) = mpsc::channel::<(u64, Option<String>)>();
-            let shared = self.shared.clone();
-            let endpoint = addr.clone();
-            thread::Builder::new()
-                .name("ts-pd-connect".to_owned())
-                .spawn(move || {
-                    while let Ok((room, version)) = rooms.recv() {
-                        if let Err(reason) = shared.connect(room, &endpoint, version.as_deref()) {
-                            shared.state().fail(room, reason);
-                        }
-                    }
-                })
-                .map_err(|error| PdError::Peer(error.to_string()))?;
-            self.connect.insert(addr.clone(), sender);
-        }
-        self.connect[&addr]
-            .send((room, version))
-            .map_err(|_| PdError::Peer("the PD connect thread stopped".to_owned()))
+        Ok(())
     }
 
     fn poll(&mut self, mesh: &mut Mesh, replica: &Group) -> Result<Vec<PdEvent>, PdError> {
@@ -1600,8 +1621,8 @@ impl TransferPeer for DecodePeer {
             let mut state = self.shared.state();
             for rid in &self.order {
                 let receiver = self.receivers.get_mut(rid).expect("tracked");
-                if receiver.room_conflict {
-                    polls.push(ROOM_CONFLICT);
+                if let Some(pending) = &receiver.pending {
+                    polls.push(pending.vote as i64);
                     continue;
                 }
                 // An announced room is reported connecting until its
@@ -1720,10 +1741,14 @@ impl TransferPeer for DecodePeer {
 
         let mut events = Vec::new();
         let mut ended = Vec::new();
-        for ((rid, &poll), &retired) in self.order.iter().zip(&agreed).zip(&retired) {
+        for (index, (&poll, &retired)) in agreed.iter().zip(&retired).enumerate() {
+            let rid = &self.order[index];
             let receiver = self.receivers.get_mut(rid).expect("tracked");
-            if poll == ROOM_CONFLICT {
-                // No rank could have admitted pages before replica bootstrap.
+            if poll == BootstrapVote::Connect as i64 {
+                self.start_connection(index)?;
+                continue;
+            }
+            if poll == BootstrapVote::RoomConflict as i64 {
                 let room = receiver.room;
                 tracing::warn!(rid, room, "PD bootstrap failed on a retiring room");
                 events.push(PdEvent::BootstrapFailed {
@@ -1734,7 +1759,13 @@ impl TransferPeer for DecodePeer {
                 ended.push(rid.clone());
                 continue;
             }
-            let poll = TransferPoll::from_wire(poll).unwrap_or(TransferPoll::Failed);
+            // A pre-connect abort has no remote work to retire. Report the
+            // ordinary failure and stop in this poll without sending Cancel.
+            let poll = if poll == BootstrapVote::Cancelled as i64 {
+                TransferPoll::Failed
+            } else {
+                TransferPoll::from_wire(poll).unwrap_or(TransferPoll::Failed)
+            };
             if receiver.local == TransferPoll::Bootstrapping && poll == TransferPoll::Bootstrapped {
                 receiver.local = TransferPoll::Bootstrapped;
                 events.push(PdEvent::Bootstrapped(rid.clone()));
@@ -1856,6 +1887,12 @@ impl TransferPeer for DecodePeer {
 
     fn cancel(&mut self, rid: &str) {
         if let Some(receiver) = self.receivers.get_mut(rid) {
+            if let Some(pending) = &mut receiver.pending {
+                if pending.vote == BootstrapVote::Connect {
+                    pending.vote = BootstrapVote::Cancelled;
+                }
+                return;
+            }
             receiver.concluded = Some(TransferPoll::Failed);
             self.shared.cancel(receiver.room);
         }
