@@ -5023,9 +5023,9 @@ never reaches memory.
   sigmoid gate, so only the accumulation order differs (at most one ulp).
   Split partials are summed in split order, so results are deterministic.
 - Row counts are runtime arguments within the decode tile buckets (down
-  projection at `4 * H <= 8192`: up to 128, 192 and 256 rows, otherwise up to
+  projection at `4 * H <= 8192`: up to 128, 192, and 256 rows, otherwise up to
   32 and 256; up projection at a single 256 head: up to 192 and 256 rows,
-  with a tail: up to 64, 128 and 256) and one prefill tile. The workgroup
+  with a tail: up to 64, 128, and 256) and one prefill tile. The workgroup
   bound is where the split-K pair
   stops beating the GEMM path (cold cache, rows 193 to 256 at
   H2048 / R256: about 25 us against 30 us; 256 rows at H2560 / R320: 1 to 2 us

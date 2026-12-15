@@ -2187,9 +2187,8 @@ def test_k3_loader_still_skips_unknown_tensors() -> None:
 # ---------------------------------------------------------------- sparse cores
 
 
-def _dsa_leaf(pool, *, q_len: int, heads: int, padded_prefill_replay: bool = False):
-    """The GPU DSA leaf over the K3.1 pool, at K3's latent geometry."""
-    from tokenspeed.runtime.layers.attention.backends.paged.dsa import DSABackend
+def _dsa_leaf_config(*, q_len: int, heads: int, padded_prefill_replay: bool):
+    """The GPU DSA leaf's attention config and DSA spec at K3's latent geometry."""
     from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
     from tokenspeed.runtime.layers.attention.configs.dsa import DSAConfig
 
@@ -2223,6 +2222,16 @@ def _dsa_leaf(pool, *, q_len: int, heads: int, padded_prefill_replay: bool = Fal
         kv_cache_quant_method=None,
         speculative_num_draft_tokens=q_len,
         components=(spec,),
+    )
+    return config, spec
+
+
+def _dsa_leaf(pool, *, q_len: int, heads: int, padded_prefill_replay: bool = False):
+    """The GPU DSA leaf over the K3.1 pool, at K3's latent geometry."""
+    from tokenspeed.runtime.layers.attention.backends.paged.dsa import DSABackend
+
+    config, spec = _dsa_leaf_config(
+        q_len=q_len, heads=heads, padded_prefill_replay=padded_prefill_replay
     )
     leaf = DSABackend(
         config,
@@ -2277,6 +2286,61 @@ def test_dsa_leaf_admits_prefill_graphs_only_under_padded_replay(
         "Prefill CUDA graphs disabled by DSABackend" in line for line in messages
     )
     assert vetoed is not admits
+
+
+@requires_gpu
+@pytest.mark.parametrize("row_shard", [False, True])
+def test_a_kvp_dsa_leaf_keeps_prefill_graphs_under_padded_replay(
+    row_shard, monkeypatch
+) -> None:
+    """Under padded replay a KVP leaf on NVIDIA admits prefill graphs whether
+    or not its sparse prefill core declares ``row_shard``: with it the
+    row-sharded arm keeps its gathers and exchanges in the break; without it
+    (a lower-priority core declares it, as on SM100-SM103) the leaf gathers no
+    histories and keeps the sharded arm. The registry is stood in for."""
+    from dataclasses import replace
+
+    from tokenspeed.runtime.layers.attention.backends.paged import dsa
+    from tokenspeed.runtime.layers.attention.backends.support import (
+        resolve_cuda_graph_support,
+    )
+    from tokenspeed.runtime.layers.attention.configs import dsa as dsa_configs
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+
+    chosen = (
+        "flashinfer_trtllm_dsa_prefill" if row_shard else "flashinfer_prims_dsa_prefill"
+    )
+
+    def select(family, mode, signature, *, traits, features=None):
+        return SimpleNamespace(
+            name="flashinfer_trtllm_dsa_prefill" if features else chosen
+        )
+
+    monkeypatch.setattr(dsa_configs, "select_kernel", select)
+    monkeypatch.setattr(
+        dsa_configs,
+        "current_platform",
+        lambda: SimpleNamespace(is_amd=False, is_nvidia=True),
+    )
+    monkeypatch.setitem(global_server_args_dict, "numerics", "auto")
+    connected = []
+    monkeypatch.setattr(
+        dsa, "connect_row_exchange", lambda group, device: connected.append(group)
+    )
+    config, spec = _dsa_leaf_config(q_len=1, heads=16, padded_prefill_replay=True)
+    config = replace(config, kvp_size=8, kvp_group=tuple(range(8)))
+    assert dsa_configs.dsa_kvp_history_prefill(config) is row_shard
+    leaf = dsa.DSABackend(
+        config,
+        spec,
+        kernel_page_size=dsa.DSABackend.resolve_kernel_page_size(config, 128),
+    )
+
+    assert leaf._history_prefill is row_shard
+    assert leaf._history_rows_sharded is row_shard
+    assert connected == ([tuple(range(8))] if row_shard else [])
+    assert leaf.cuda_graph_support.prefill_graph
+    assert resolve_cuda_graph_support(leaf).prefill_graph
 
 
 def _mla_layer(heads: int):

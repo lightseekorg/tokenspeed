@@ -43,6 +43,60 @@ class TestInklingCacheContract:
             frozenset({"full_history", "sliding_window", "state"})
         )
 
+    def test_only_a_target_verify_defers_the_live_publish(self):
+        """A target verify publishes its window after acceptance; a draft
+        depth's decode publishes it live. The side is the wrapped router's."""
+        from tokenspeed.runtime.execution.context import ForwardContext
+        from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+        from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
+        from tokenspeed.runtime.layers.attention.backends.paged.router import (
+            CacheGroupRouter,
+        )
+        from tokenspeed.runtime.layers.attention.backends.specific.inkling import (
+            InklingAttnBackend,
+            InklingConvMetadata,
+            InklingConvStatePool,
+        )
+        from tokenspeed.runtime.models.inkling import sconv_decodes_without_publish
+
+        k = 4
+        deferred = {}
+        for is_draft in (False, True):
+            router = CacheGroupRouter(
+                # Never called: the router builds its leaves at pool binding.
+                lambda group_id, granularity: None,
+                is_draft=is_draft,
+                spec_num_tokens=k,
+                device="cpu",
+                consumed_group_ids=None,
+            )
+            pool = InklingConvStatePool(
+                num_layers=1,
+                num_slots=3,
+                conv_dim=2,
+                ring_size=3 + k,
+                dtype=torch.float32,
+                device="cpu",
+            )
+            backend = InklingAttnBackend(router, pool, spec_num_tokens=k)
+            backend.conv_decode_metadata = InklingConvMetadata(
+                query_start_loc=torch.tensor([0, k], dtype=torch.int32),
+                cache_indices=torch.tensor([1], dtype=torch.int32),
+                has_initial_state=torch.ones(1, dtype=torch.bool),
+                num_extends=0,
+            )
+            ctx = ForwardContext(
+                attn_backend=backend,
+                token_to_kv_pool=None,
+                bs=1,
+                num_extends=0,
+                input_num_tokens=k,
+                forward_mode=ForwardMode.DECODE,
+                output_layout=ForwardOutputLayout(0, 0, 1, k),
+            )
+            deferred[is_draft] = sconv_decodes_without_publish(ctx)
+        assert deferred == {False: True, True: False}
+
     def test_remote_restore_pending_is_consumed_once_and_cleared_on_reuse(self):
         from tokenspeed.runtime.layers.attention.backends.specific.inkling import (
             InklingAttnBackend,

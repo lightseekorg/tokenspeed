@@ -58,8 +58,6 @@ from tokenspeed.runtime.layers.dense.w8a16_fp8_block import W8A16Fp8BlockLinearM
 from tokenspeed.runtime.layers.parameter import (
     BaseWeightParameter,
     BlockQuantScaleParameter,
-    PackedColumnParameter,
-    PackedWeightParameter,
     PerTensorScaleParameter,
     RowParallelWeightParameter,
 )
@@ -627,13 +625,11 @@ class MergedColumnParallelLinear(ColumnParallelLinear):
             )
 
         else:
-            ignore_warning = getattr(param, "ignore_warning", False)
-            if not ignore_warning:
-                logger.warning(
-                    "Loading a weight without `output_dim` attribute in "
-                    "MergedColumnParallelLinear, assume the weight is "
-                    "the same for all partitions."
-                )
+            logger.warning(
+                "Loading a weight without `output_dim` attribute in "
+                "MergedColumnParallelLinear, assume the weight is "
+                "the same for all partitions."
+            )
 
         assert param_data.shape == loaded_weight.shape
         param_data.copy_(loaded_weight)
@@ -658,20 +654,10 @@ class MergedColumnParallelLinear(ColumnParallelLinear):
             current_shard_offset += output_size
 
         for shard_id, shard_offset, shard_size in shard_offsets:
-            # Special case for Quantization.
-            # If quantized, we need to adjust the offset and size to account
-            # for the packing.
-            if (
-                isinstance(param, (PackedColumnParameter, PackedWeightParameter))
-                and param.packed_dim == param.output_dim
-            ):
-                shard_size, shard_offset = param.adjust_shard_indexes_for_packing(
-                    shard_size=shard_size, shard_offset=shard_offset
-                )
             # Special case for block-wise quantization scales.
             # The scale tensor is smaller than the weight tensor by a factor
             # of block_n, so we need to adjust offset and size accordingly.
-            elif isinstance(param, BlockQuantScaleParameter):
+            if isinstance(param, BlockQuantScaleParameter):
                 weight_block_size = self.quant_method.quant_config.weight_block_size
                 block_n = weight_block_size[0]
                 shard_offset = (shard_offset + block_n - 1) // block_n
@@ -856,17 +842,6 @@ class QKVParallelLinear(ColumnParallelLinear):
         ]
 
         for shard_id, shard_offset, shard_size in shard_offsets:
-            # Special case for Quantization.
-            # If quantized, we need to adjust the offset and size to account
-            # for the packing.
-            if (
-                isinstance(param, (PackedColumnParameter, PackedWeightParameter))
-                and param.packed_dim == param.output_dim
-            ):
-                shard_size, shard_offset = param.adjust_shard_indexes_for_packing(
-                    shard_size=shard_size, shard_offset=shard_offset
-                )
-
             if not self.use_presharded_weights:
                 loaded_weight_shard = loaded_weight.narrow(
                     param.output_dim, shard_offset, shard_size
@@ -984,13 +959,11 @@ class QKVParallelLinear(ColumnParallelLinear):
                 param_data, loaded_weight, loaded_shard_id
             )
         else:
-            ignore_warning = getattr(param, "ignore_warning", False)
-            if not ignore_warning:
-                logger.warning(
-                    "Loading a weight without `output_dim` attribute in "
-                    "QKVParallelLinear, assume the weight is the same "
-                    "for all partitions."
-                )
+            logger.warning(
+                "Loading a weight without `output_dim` attribute in "
+                "QKVParallelLinear, assume the weight is the same "
+                "for all partitions."
+            )
 
         assert param_data.shape == loaded_weight.shape
         param_data.copy_(loaded_weight)
