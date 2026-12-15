@@ -109,6 +109,23 @@ The FP16/BF16 implementation retains its existing split-KV heuristic, reducer
 capacity and PDL waits. The selected layout is part of the compile cache key.
 The wrapper keeps tiling, workspace sizing, and kernel selection consistent.
 
+On SM100 and SM103 the persistent FP8 M128 kernel shares four stages of
+storage between K and V. Each CTA reads 64 keys for QK. For PV it keeps half of
+each 256-channel group and loads the other 64 keys for its own channels.
+QK completion permits that overwrite. PV completion releases the whole
+stage to the K loader. This halves the V transfer volume without changing
+the softmax, partial output precision, or reduction.
+
+For fixed lengths (`is_var_seq=False`) with automatic splitting, the
+Blackwell M128 path also considers distributing long KV sequences over
+several waves of CTA pairs. It uses the caller's available workspace and
+keeps the original one-wave plan for short sequences or small grids.
+For example, on B200 with B16, H96 and KV64K, three splits use 36.07 MiB
+at Q4 and 72.14 MiB at Q8. A caller with zero workspace can still run
+these shapes unsplit. Changing the split count can change FP8 rounding.
+Variable-length and per-request decode keep independent K and V loads
+and their original split budgets.
+
 A uniform split cuts every request of the batch into `split_kv` chunks, so in
 a batch of very different lengths the longest request sets the kernel time.
 FP8, BF16 and FP16 decode can instead take per-request split counts
@@ -143,6 +160,16 @@ The startup bound covers all batches up to the configured maximum. Counts and
 offsets and the chunk map are refreshed in place between CUDA graph replays,
 without recompilation. A sliced batch keeps the original plan's entire chunk
 map and slices only counts and offsets; the kernel rebases its request indices.
+
+The compact workspace view covers the launch grid's chunk capacity. That
+capacity sets the stride between heads, so reserving a larger buffer for
+other batches no longer spreads partials across the whole allocation. The
+grid still covers every chunk a retained slice may use. On Blackwell the
+FP8 per-request reducer loads up to eight splits at a time for capacities
+up to 32. This reduces register use on short rows while preserving the
+split counts and FP32 accumulation order. Neither change reads device
+lengths on the host.
+
 Target verification, chain drafting, multi-depth MTP and block drafting
 refresh the same metadata when their cache lengths change. With compacted
 KVP/DCP pages, planning follows the local-length refresh and uses the gathered
@@ -268,7 +295,7 @@ Other optimizations include:
   settings are included in the compile cache.
 - Use the 2CTA UTCMMA instruction to reduce shared memory usage.
 - Use as few mbarriers as possible.
-- Split the KV loading warp to get more latency-hiding ability. After loading K, V is already in the L2 cache. Loading K of the next tile does not have to wait for the completion of V loading.
+- Separate K and V load warps can issue requests for different tiles concurrently.
 - Use multiple stages (sub-tiling) for STG in the epilogue.
 
 Collect the performance numbers with this command line:

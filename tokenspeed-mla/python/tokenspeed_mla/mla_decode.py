@@ -349,6 +349,34 @@ def _split_wave(
 
 
 @functools.cache
+def _blackwell_split_floor(
+    query_tiles: int,
+    kv_tiles: int,
+    active_pairs: int,
+    workspace_splits: int,
+) -> int:
+    """Balance a long, fixed-length M128 grid across whole waves of CTA pairs.
+
+    Both tile counts include padding. Query tiles span the batch, KV tiles
+    describe one request. A floor of one leaves the one-wave heuristic alone.
+    """
+    if query_tiles * 2 <= active_pairs:
+        return 1
+    # On B200 short chunks lost the gain to the reducer. Average at least
+    # 64 KV tiles per chunk and limit partial traffic to four grid waves.
+    limit = min(4, kv_tiles // 64, 4 * active_pairs // query_tiles, workspace_splits)
+    direct_steps = ceil_div(query_tiles, active_pairs) * kv_tiles
+    best_steps, best_splits = direct_steps, 1
+    for splits in range(2, limit + 1):
+        waves = ceil_div(query_tiles * splits, active_pairs)
+        steps = waves * ceil_div(kv_tiles, splits)
+        if steps < best_steps:
+            best_steps, best_splits = steps, splits
+    # Leave headroom for partial stores and reduction on a nearly full grid.
+    return best_splits if 4 * best_steps <= 3 * direct_steps else 1
+
+
+@functools.cache
 def _get_split_kv(
     B: int,
     q_len: int,
@@ -1347,7 +1375,9 @@ def tokenspeed_mla_decode(
     min_split_kv : int
         Minimum number of KV splits used by the decode kernel, in [1, 256].
         The effective value is capped to avoid creating empty partitions.
-        Defaults to 1, which enables automatic split selection.
+        Defaults to 1, which enables automatic split selection. For fixed
+        lengths, Blackwell FP8 M128 may use spare workspace for extra splits
+        to balance the last wave. This can change the FP8 rounding order.
         With per-request counts, it controls the planner's chunk budget and
         grid capacity; individual requests may use fewer splits.
 
@@ -1580,6 +1610,7 @@ def tokenspeed_mla_decode(
         # splits even when its own uniform budget is one.
         if B == 1 and uniform_split == 1 and block_split_tasks.numel() == 1:
             split_kv = 1
+        workspace_size = 0
         if split_kv > 1:
             slots = min(B * split_kv, B * uniform_split + B - 1)
             if block_split_tasks.numel() < slots:
@@ -1601,10 +1632,27 @@ def tokenspeed_mla_decode(
                     f"per-request split schedule packs {chunks} chunks into the "
                     "launch grid's Y dimension, limited to 65535"
                 )
-        # The caller reserves the aggregate split bound, including when slicing
-        # a plan made for a larger batch. Kernels derive its capacity in slots.
-        workspace_size = workspace_buffer.numel() if split_kv > 1 else 0
+            # The kernel uses the workspace capacity as its head stride. Keep
+            # the full grid (including retained slices), but exclude unused
+            # capacity reserved for larger batches from the partials' layout.
+            workspace_size = chunks * bytes_per_slot
     else:
+        # Only fixed lengths tell us how much work each wave actually does.
+        # Extra splits are optional within the caller's existing buffer.
+        if (
+            is_fp8
+            and compute_capability in ((10, 0), (10, 3))
+            and mma_qk_tiler_mn[0] == 128
+            and not is_var_seq
+            and min_split_kv == 1
+        ):
+            bytes_per_split = B * q_len_eff * H_eff * (kv_lora_rank + 1) * 4
+            min_split_kv = _blackwell_split_floor(
+                B * q_len_eff,
+                ceil_div(max_seq_len, mma_qk_tiler_mn[1]),
+                get_max_active_clusters(2),
+                workspace_buffer.numel() // bytes_per_split,
+            )
         split_kv, workspace_size = _get_split_kv_and_workspace_size(
             B,
             q_len_eff,
