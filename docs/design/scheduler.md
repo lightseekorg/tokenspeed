@@ -1995,11 +1995,14 @@ restores like any other.
 restore resumes a streaming client and takes no budget — then decodes: a
 client is streaming them, and a long prefill chunk must not starve them of
 token budget; then the shared local-prefill phases (resident chunks, then new
-prompts) spend what remains, then `maybeRetractForCapacity`. The decode batch
-leaves `pending_prefill_reserve` untouched when a local prefill is pending:
-the budget a hit chunk needs to re-feed its replay window and still advance
-(`MinPrefillChunkTokens`, §1.3; zero without replayable groups). A restore
-that failed for capacity seals new-prompt admission for the round
+prompts) spend what remains, then `maybeRetractForCapacity`. For an eligible
+local prefill, the scheduler sets `pending_prefill_reserve` to
+`MinPrefillChunkTokens` (§1.3) so a hit chunk can replay its window and
+still advance. A new prompt can trigger this reserve only when admission
+is open and a request slot is free. Resident chunks already hold a slot
+and remain eligible when new prompts are blocked.
+
+A restore that failed for capacity seals new-prompt admission for the round
 (`new_prompts_sealed`), as on the D role, and a lone-request compaction ends
 the round's prefill work, resident chunks included (`scheduleLocalPrefillWork`,
 so on the P role too; §1.4).

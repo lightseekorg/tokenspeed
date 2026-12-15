@@ -2477,8 +2477,7 @@ void Scheduler::ageWaitingPrefills(const PlanBuild& build, std::span<Request* co
     if (waiting.empty()) {
         return;
     }
-    const bool newcomers_can_run =
-        !new_prompts_sealed && req_pool_allocator_.AvailableSlots() > 0 && prefillAllowed(*waiting.front(), build);
+    const bool newcomers_can_run = newcomersCanRun(new_prompts_sealed) && prefillAllowed(*waiting.front(), build);
     if (!newcomers_can_run && !std::ranges::any_of(candidates, [&build](const Request* request) {
             return request->Is<fsm::Prefilling>() && !build.Scheduled(*request);
         })) {
@@ -2696,7 +2695,7 @@ void Scheduler::buildFusedPlan(AdmissionFeedback& feedback, PlanBuild& build, st
         // readmission sealed newcomers (or no request slot is free) and no
         // chunked prefill is in progress, no prefill can run so decodes take
         // the whole budget instead of starving behind a sealed prompt.
-        const bool newcomers_can_run = !new_prompts_sealed && req_pool_allocator_.AvailableSlots() > 0;
+        const bool newcomers_can_run = newcomersCanRun(new_prompts_sealed);
         const bool has_local_prefill =
             !interval_owes_decodes &&
             std::ranges::any_of(candidates, [this, &build, newcomers_can_run](const Request* request) {

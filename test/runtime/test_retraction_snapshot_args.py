@@ -456,6 +456,7 @@ def _device_request(**overrides):
         group_specs=specs,
         prefix_granularity=PAGE,
         virtual_packing={"full": 1, "swa": 1},
+        independent_group_ids=frozenset(),
     )
     return _retraction_pool_request(
         SimpleNamespace(**knobs),

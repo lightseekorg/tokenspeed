@@ -1024,6 +1024,9 @@ private:
     // reached max_consecutive_prefill_rounds.
     bool prefillRunCappedBelowThreshold() const;
     bool belowPrefillWatermark() const;
+    bool newcomersCanRun(bool new_prompts_sealed) const {
+        return !new_prompts_sealed && req_pool_allocator_.AvailableSlots() > 0;
+    }
     bool prefillAllowed(const Request& request, const PlanBuild& build) const;
     void ageWaitingPrefills(const PlanBuild& build, std::span<Request* const> candidates, bool new_prompts_sealed);
     void schedulePrefillWork(AdmissionFeedback& feedback, PlanBuild& build, std::span<Request* const> candidates,
