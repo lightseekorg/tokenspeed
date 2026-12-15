@@ -125,7 +125,10 @@ def memory(monkeypatch, request):
     monkeypatch.setattr(
         adapter,
         "_buffer_memory_savers",
-        {"persistent_buffers": CpuMemorySaver(allocations)},
+        {
+            "persistent_buffers": CpuMemorySaver(allocations),
+            "kv_persistent_buffers": CpuMemorySaver(allocations),
+        },
         raising=False,
     )
     return saver
@@ -162,6 +165,30 @@ def test_multiple_preparations_finish_before_region_returns(memory):
         assert outputs == []
     saver.pause(tag="weights")
     assert [tensor.item() for tensor in outputs] == [3, 5, 7]
+
+
+def test_kv_persistent_region_isolates_from_discardable_and_survives_weights_sleep(
+    memory,
+):
+    saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    kv_pool = adapter._buffer_memory_savers["kv_persistent_buffers"]
+    assert kv_pool is not memory
+    assert kv_pool is not adapter._buffer_memory_savers["persistent_buffers"]
+    with saver.region(tag="kv_cache", enable_cpu_backup=False):
+        discardable_kv = memory.allocate(13)
+    with saver.kv_persistent_region():
+        seq_table = kv_pool.allocate(42)
+    # Weights-only sleep leaves kv_persistent_region intact.
+    saver.pause(tag="weights")
+    assert seq_table.item() == 42
+    saver.resume(tag="weights")
+    assert seq_table.item() == 42
+    # Full/KV sleep discards primary discardable KV while backing up kv_persistent_region.
+    saver.pause(tag="kv_cache")
+    assert discardable_kv.item() == seq_table.item() == 0
+    saver.resume(tag="kv_cache")
+    assert discardable_kv.item() == 0
+    assert seq_table.item() == 42
 
 
 def test_failed_weight_load_does_not_initialize_communication(memory):

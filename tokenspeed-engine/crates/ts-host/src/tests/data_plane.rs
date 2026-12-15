@@ -573,6 +573,12 @@ class Plane:
     def control_thread_guard(self):
         return Guard(self)
 
+    def set_signal_poller(self, handle):
+        pass
+
+    def check_device_health(self):
+        pass
+
     def enter_forward_thread(self):
         self.note("enter_forward_thread")
 
@@ -1508,4 +1514,84 @@ fn a_pool_ranks_loads_run_and_are_acknowledged_in_the_host() {
         .extract::<bool>(py)
         .unwrap()));
     assert!(call("load").unwrap_err().contains("have stopped"));
+}
+
+#[test]
+fn stalled_signal_surfaces_async_device_health_error() {
+    use std::sync::atomic::AtomicU32;
+
+    let (plane, mut scheduler) = plane();
+    let words = Box::new([
+        AtomicU32::new(0),
+        AtomicU32::new(0),
+        AtomicU32::new(0),
+        AtomicU32::new(0),
+        AtomicU32::new(0),
+        AtomicU32::new(0),
+    ]);
+    let words_addr = words.as_ptr() as usize;
+    let mut data_plane = start(&plane);
+    data_plane
+        .signal_poller
+        .register_host_buffer(words_addr, 6)
+        .unwrap();
+    data_plane.signal_poller.set_health_probe_interval_ms(15);
+
+    // Attach a check_device_health hook that simulates an asynchronous CUDA/NPU
+    // stream fault once `fault` is flipped on.
+    Python::attach(|py| {
+        let code = CString::new(
+            "def _install(plane):\n\
+             \tplane.async_fault = False\n\
+             \tplane.health_checks = 0\n\
+             \tdef _check():\n\
+             \t\tplane.health_checks += 1\n\
+             \t\tif plane.async_fault:\n\
+             \t\t\traise RuntimeError('async device illegal memory access')\n\
+             \tplane.check_device_health = _check\n",
+        )
+        .unwrap();
+        let module = PyModule::from_code(py, &code, c"health_test.py", c"health_test").unwrap();
+        module
+            .getattr("_install")
+            .unwrap()
+            .call1((plane.bind(py),))
+            .unwrap();
+    });
+
+    let batch = batch();
+    let dispatch = Dispatch {
+        forward: Some(&batch),
+        ..Dispatch::default()
+    };
+    let forward = data_plane
+        .execute(scheduler.next_execution_plan(true, false), &dispatch)
+        .unwrap()
+        .unwrap();
+    // Wait for ts-forward to launch the forward, then bind a pending signal
+    // sequence whose 4-byte D2H copy never lands.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !data_plane.shared.has_launched(forward) {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    data_plane
+        .signal_poller
+        .record_forward_signal_for_test(forward, 1);
+    assert!(!data_plane.is_complete_ready(&forward).unwrap());
+
+    // Flip the async device fault; after the stall interval elapses,
+    // is_complete_ready() must surface the error rather than return Ok(false)
+    // forever.
+    Python::attach(|py| plane.setattr(py, "async_fault", true).unwrap());
+    std::thread::sleep(Duration::from_millis(25));
+    let err = data_plane.is_complete_ready(&forward).unwrap_err();
+    assert!(
+        err.0.contains("async device illegal memory access"),
+        "{}",
+        err.0
+    );
+    // Subsequent polls also fail immediately.
+    assert!(data_plane.poll_cache_events().is_err());
+    drop(words);
 }

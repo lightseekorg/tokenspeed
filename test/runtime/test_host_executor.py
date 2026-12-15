@@ -380,6 +380,7 @@ class TestGroupAwareWireTest:
         executor = executor_module.HostCacheExecutor.__new__(
             executor_module.HostCacheExecutor
         )
+        executor._signal_emitter = None
         executor._cache_observations = executor_module.CompletedObservations(0)
         executor._ack_lock = threading.Lock()
         executor.attn_tp_rank = 0
@@ -505,6 +506,7 @@ class TestGroupAwareWireTest:
 
         tracker = Mock()
         executor = HostCacheExecutor.__new__(HostCacheExecutor)
+        executor._signal_emitter = None
         executor._ack_lock = threading.Lock()
         executor._load_trackers = [(tracker, 1)]
         executor._load_poisoned = False
@@ -521,6 +523,7 @@ class TestGroupAwareWireTest:
         executor = executor_module.HostCacheExecutor.__new__(
             executor_module.HostCacheExecutor
         )
+        executor._signal_emitter = None
         executor.block_owners = _identity_owners(num_groups)
         executor.snapshot_block_owners = _identity_owners(num_groups)
         return executor_module, executor
@@ -559,6 +562,7 @@ class TestGroupAwareWireTest:
                 executor = executor_module.HostCacheExecutor.__new__(
                     executor_module.HostCacheExecutor
                 )
+                executor._signal_emitter = None
                 executor.block_owners = BlockOwnerTranslation(
                     shard_counts=[2],
                     device_virtual_counts=[9],
@@ -595,6 +599,7 @@ class TestGroupAwareWireTest:
         HostCacheExecutor = executor_module.HostCacheExecutor
         lanes_module = _lanes_module()
         executor = HostCacheExecutor.__new__(HostCacheExecutor)
+        executor._signal_emitter = None
         executor._cache_observations = executor_module.CompletedObservations(0)
         executor._ack_lock = threading.Lock()
         executor._ready_load_acks = []
@@ -2566,6 +2571,7 @@ class TestL3FlatKvExecutorTest:
         # layer fence and still acknowledges the op (the hooks' replica
         # intersection waits for the owners).
         executor = HostCacheExecutor.__new__(HostCacheExecutor)
+        executor._signal_emitter = None
         executor._cache_observations = CompletedObservations(0)
         executor._ack_lock = threading.Lock()
         executor._ready_load_acks = []
@@ -2578,6 +2584,51 @@ class TestL3FlatKvExecutorTest:
         assert ([(type(e).__name__, int(e.op_id)) for e in events]) == (
             [("LoadBackDoneEvent", 9)]
         )
+
+    def test_signal_emitter_ack_routing_for_empty_load(self):
+        try:
+            from tokenspeed.runtime.cache.l2.executor import (
+                CompletedObservations,
+                HostCacheExecutor,
+            )
+            from tokenspeed.runtime.cache.transfer.lanes import CompletionQueue
+            from tokenspeed.runtime.engine.host_signal_emitter import LANE_L2_LOAD
+        except (ImportError, ModuleNotFoundError) as exc:
+            pytest.skip(f"needs runtime dependencies: {exc}")
+
+        emitted: list[tuple[int, str, list[int], object, bool]] = []
+
+        class _FakeEmitter:
+            def __init__(self, cache_lanes: bool) -> None:
+                self.cache_lanes = cache_lanes
+
+            def emit_cache_op(
+                self, lane, kind, op_ids, *, stream=None, immediate=False
+            ):
+                emitted.append((lane, kind, list(op_ids), stream, immediate))
+
+        # With cache_lanes=True, empty load ACKs route through the signal emitter.
+        executor = HostCacheExecutor.__new__(HostCacheExecutor)
+        executor._signal_emitter = _FakeEmitter(cache_lanes=True)
+        executor._cache_observations = CompletedObservations(0)
+        executor._ack_lock = threading.Lock()
+        executor._ready_load_acks = []
+        executor._load_poisoned = False
+        executor._completions = CompletionQueue()
+        executor._load_trackers = [(Mock(), 1)]
+        assert executor._start_loading([11], [], prerequisite_stream=object()) is None
+        assert emitted == [(LANE_L2_LOAD, "LoadBackDoneEvent", [11], None, True)]
+        assert executor.poll_results() == []
+
+        # With cache_lanes=False, ACKs fall back to Python's CompletionQueue.
+        emitted.clear()
+        executor._signal_emitter = _FakeEmitter(cache_lanes=False)
+        assert executor._start_loading([12], [], prerequisite_stream=object()) is None
+        assert emitted == []
+        events = executor.poll_results()
+        assert [(type(e).__name__, int(e.op_id)) for e in events] == [
+            ("LoadBackDoneEvent", 12)
+        ]
 
 
 class TestCompactLayoutRoundTripTest:

@@ -312,6 +312,23 @@ pub trait DataPlane {
         dispatch: &Dispatch<'_>,
     ) -> Result<Option<Self::Pending>, DataPlaneError>;
 
+    /// Whether [`DataPlane::is_complete_ready`] can tell, without blocking,
+    /// that a forward's results landed. With peer prefix sharing, the loop
+    /// then commits a forward only once it is ready (at the round head) and
+    /// keeps serving peer and cache work while the device runs it.
+    fn supports_async_complete(&self) -> bool {
+        false
+    }
+
+    /// Whether `complete(pending)` would return without waiting for the
+    /// device: `Ok(false)` only while `pending` is known to still run; a data
+    /// plane that cannot tell answers `Ok(true)`, so the commit blocks in
+    /// `complete` as without async completion. Errors are the data plane's
+    /// failure, reported at once instead of at the next commit.
+    fn is_complete_ready(&self, _pending: &Self::Pending) -> Result<bool, DataPlaneError> {
+        Ok(true)
+    }
+
     /// Wait for a forward's results.
     fn complete(&mut self, pending: Self::Pending) -> Result<ForwardResult, DataPlaneError>;
 
@@ -1314,12 +1331,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             let plan = self
                 .scheduler
                 .next_execution_plan(false, self.config.prefill_delay.is_some());
-            if let Some(l3) = &self.l3 {
-                busy |= l3.submit(&plan)?;
-            }
-            if let Some(disk) = &mut self.disk {
-                busy |= disk.submit(&plan)?;
-            }
+            busy |= self.dispatch_prefetch(&plan)?;
             if let Some(shared_l2) = self.shared_l2.as_mut() {
                 busy |= shared_l2.dispatch(&plan, self.in_flight.len())?;
             }
@@ -1334,7 +1346,6 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             } else {
                 None
             };
-            self.dispatch_peer(&plan);
             // The storage tick disabled forward planning: scheduler aborts arise
             // only in that build, and frozen rounds reset the no-progress streak.
             self.record_scheduler_metrics(None, &cache_ops, 0);
@@ -1381,15 +1392,33 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         } else {
             busy |= self.shared_l2_round()?;
             self.send_outputs_and_load(Vec::new());
-            let allow_prefill = self.prefill_delay_allows_prefill();
-            busy |= self.plan_and_dispatch(
-                &mut stop,
-                &mut events,
-                &mut outputs,
-                &mut released,
-                allow_prefill,
-            )?;
-            self.poll_transfers(&mut events, &mut outputs, &mut released)?;
+            let async_complete = self.async_complete();
+            if async_complete {
+                busy |= self.commit_ready(&mut outputs)?;
+            }
+            if async_complete && self.in_flight.len() > self.config.in_flight_depth {
+                // The device queue is full (in_flight_depth + 1): plan no
+                // forward or device cache ops, but advance L3/Disk/Peer
+                // Host-tier prefetching through the shared unbounded
+                // single-policy prefetch stage.
+                let plan = self.scheduler.prepare_prefetch();
+                busy |= self.dispatch_prefetch(&plan)?;
+                self.poll_transfers(&mut events, &mut outputs, &mut released)?;
+            } else {
+                let allow_prefill = self.prefill_delay_allows_prefill();
+                busy |= self.plan_and_dispatch(
+                    &mut stop,
+                    &mut events,
+                    &mut outputs,
+                    &mut released,
+                    allow_prefill,
+                    async_complete,
+                )?;
+                self.poll_transfers(&mut events, &mut outputs, &mut released)?;
+            }
+            if async_complete && stop && !self.in_flight.is_empty() {
+                self.commit_down_to(0, &mut events, &mut outputs, &mut released)?;
+            }
         }
         // The forward-result feedback point: everything committed this round
         // reaches the scheduler before the next round plans.
@@ -1432,6 +1461,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         busy |= !replies.is_empty();
         for reply in replies {
             self.frontend.reply(reply);
+        }
+        if !busy && !self.in_flight.is_empty() && self.async_complete() {
+            self.wait_for_head_forward();
         }
         drop(round_span);
         if busy {
@@ -1481,6 +1513,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         outputs: &mut Vec<StreamedOutput>,
         released: &mut Vec<String>,
         allow_prefill: bool,
+        async_complete: bool,
     ) -> Result<bool, LoopError> {
         let _span = profile::span("EventLoop::plan_and_dispatch");
         let plan = self
@@ -1500,13 +1533,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 }
             }
         }
-        // The storage operations start on the L3 executor at once, apart
-        // from the device work.
-        let storage_work = match (&self.l3, &mut self.disk) {
-            (Some(l3), _) => l3.submit(&plan)?,
-            (None, Some(disk)) => disk.submit(&plan)?,
-            (None, None) => false,
-        };
+        // L3, Disk, and Peer Host-tier prefetch operations start independently
+        // of device forward scheduling.
+        let prefetch_work = self.dispatch_prefetch(&plan)?;
         // So do a plan's shared L2 ops, on the pool's client; its writes once
         // the forwards in flight landed.
         let shared_l2_work = match self.shared_l2.as_mut() {
@@ -1519,7 +1548,6 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         // Counted here because `execute` below always runs this plan.
         let cache_ops = plan.cache_ops();
         self.cache_ops.dispatched(&cache_ops);
-        self.dispatch_peer(&plan);
         let aborts = plan.aborts();
         let retirement_id = if self.replay_retirements.is_some()
             && (!aborts.is_empty()
@@ -1655,13 +1683,17 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
 
         // Commit from the head once the queue exceeds the depth; a round with
         // no new work drains fully so results never wait on future traffic.
-        let depth = if has_forward {
-            self.config.in_flight_depth
-        } else {
-            0
-        };
-        self.commit_down_to(depth, events, outputs, released)?;
-        Ok(device_work || storage_work || shared_l2_work || remote_decode_work)
+        // Under async_complete, head forwards commit non-blockingly at the head
+        // of the next round once all TP ranks observe the host signal word.
+        if !async_complete {
+            let depth = if has_forward {
+                self.config.in_flight_depth
+            } else {
+                0
+            };
+            self.commit_down_to(depth, events, outputs, released)?;
+        }
+        Ok(device_work || prefetch_work || shared_l2_work || remote_decode_work)
     }
 
     fn dispatch_remote_decode(&mut self, plan: &ExecutionPlan) -> Result<bool, LoopError> {
@@ -4116,13 +4148,28 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         Ok(!round.events.is_empty())
     }
 
+    /// Submit a plan's Host/I/O prefetch operations (L3, Disk, and Peer) along
+    /// one shared path used by normal, frozen, and saturated rounds alike.
+    fn dispatch_prefetch(&mut self, plan: &ExecutionPlan) -> Result<bool, LoopError> {
+        let mut work = false;
+        if let Some(l3) = &self.l3 {
+            work |= l3.submit(plan)?;
+        }
+        if let Some(disk) = &mut self.disk {
+            work |= disk.submit(plan)?;
+        }
+        work |= self.dispatch_peer(plan);
+        Ok(work)
+    }
+
     /// A plan's peer work goes out: its landings start (each read waits for
     /// this plan's device work on its member), and the lookups it queued are
     /// sent.
-    fn dispatch_peer(&mut self, plan: &ExecutionPlan) {
+    fn dispatch_peer(&mut self, plan: &ExecutionPlan) -> bool {
         if let Some(peer) = self.peer.as_mut() {
             let fetches = plan.peer_fetches();
             let lookups = self.scheduler.take_peer_lookups();
+            let dispatched = !fetches.is_empty() || !lookups.is_empty();
             if let Some(metrics) = &self.metrics {
                 for choice in plan.peer_local_choices() {
                     if let Some(usage) = self.outputs.peer_usage(&choice.request_id) {
@@ -4150,7 +4197,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 }
             }
             peer.dispatch(fetches, lookups, self.peer_now_us);
+            return dispatched;
         }
+        false
     }
 
     /// With attention DP, every rank's batch this round, and whether any
@@ -4430,6 +4479,99 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             }
         }
         Ok(())
+    }
+
+    /// Whether this engine commits completed forwards non-blockingly at the
+    /// head of the next round via host signal words rather than stalling
+    /// inside `plan_and_dispatch`.
+    ///
+    /// Deliberately restricted to `Role::Prefill` (peer-enabled, non-DP
+    /// overlap engines), where blocking inside `complete()` stalls peer
+    /// lookup/landing admission behind a long prefill forward (tens to
+    /// hundreds of milliseconds). Decode and fused engines are intentionally
+    /// excluded so short decode steps do not incur up to 500 us of extra
+    /// per-step polling latency in `wait_for_head_forward()` and instead wake
+    /// immediately on the blocking `commit_down_to` event wait.
+    fn async_complete(&self) -> bool {
+        // Keep gated on peer prefix sharing for now: while non-peer prefill
+        // paths (e.g. PD transfer, disk/L3, shared L2) could also benefit from
+        // non-blocking completion, those scenarios have not been tested yet.
+        self.peer.is_some()
+            // Only P-role prefill enables async_complete; exclude Decode/Fused
+            // to avoid adding up to 500 us per-step polling overhead to decode.
+            && self.outputs.role() == crate::output::Role::Prefill
+            && self.ranks.dp.is_none()
+            && self.config.in_flight_depth > 0
+            && self.data_plane.supports_async_complete()
+    }
+
+    /// Commit every head-of-queue forward that all replica ranks report ready,
+    /// advance the scheduler, and release finished requests before this round
+    /// plans new device work.
+    fn commit_ready(&mut self, outputs: &mut Vec<StreamedOutput>) -> Result<bool, LoopError> {
+        let mut committed = false;
+        let mut committed_events = Vec::new();
+        let mut committed_released = Vec::new();
+        while let Some((_, _, pending)) = self.in_flight.front() {
+            let local_ready = self.data_plane.is_complete_ready(pending)?;
+            if self.replica_any(!local_ready)? {
+                break;
+            }
+            let target = self.in_flight.len() - 1;
+            self.commit_down_to(
+                target,
+                &mut committed_events,
+                outputs,
+                &mut committed_released,
+            )?;
+            committed = true;
+        }
+        if !committed_events.is_empty() {
+            if let Some(transfer) = self.transfer.as_mut() {
+                for event in &committed_events {
+                    if event.kind == ForwardEventKind::Abort {
+                        transfer.cancel(&event.request_id);
+                    }
+                }
+            }
+            // Principle 3 mid-round advance point (`docs/design/event-loop.md`):
+            // under `async_complete`, head forwards commit at round head instead
+            // of the previous round's tail, so the scheduler must see their
+            // completion events before `plan_and_dispatch` plans this round.
+            self.scheduler
+                .advance(&committed_events)
+                .map_err(|error| LoopError::Scheduler(error.what().to_owned()))?;
+        }
+        if !committed_released.is_empty() {
+            // Release finished requests (and issue their replay retirement
+            // fence) before `plan_and_dispatch` can unlock `self.scheduler` or
+            // reuse slots freed by the `advance` above.
+            let retirement_id = self.issue_replay_retirement();
+            self.data_plane
+                .release(&committed_released, retirement_id)?;
+        }
+        Ok(committed)
+    }
+
+    /// Yield briefly while waiting for the head in-flight prefill forward to
+    /// finish, releasing `self.scheduler` and opening a peer progress window
+    /// when no unconfirmed device copies are pending.
+    ///
+    /// Only reached on `Role::Prefill` under `async_complete()` (where a 500 us
+    /// backoff avoids spinning the control loop and replica mesh while keeping
+    /// overhead negligible relative to prefill step times, without imposing
+    /// 500 us scheduling latency on decode steps).
+    fn wait_for_head_forward(&mut self) {
+        let _window = self
+            .peer
+            .as_ref()
+            .filter(|_| self.copies_confirmed_at.is_none())
+            .and_then(|p| {
+                p.cache_window(crate::peer::CacheWait::Complete, self.forwards_completed)
+            });
+        ArcMutexGuard::unlocked(&mut self.scheduler, || {
+            std::thread::sleep(Duration::from_micros(500));
+        });
     }
 
     /// Commit dispatched forwards from the oldest until at most `depth`
