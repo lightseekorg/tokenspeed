@@ -536,7 +536,10 @@ def test_producer_direct_outputs_follow_topology_and_mailbox(
     group = tuple(range(8))
     like = torch.empty(1, dtype=torch.bfloat16, device="cuda")
     peers = SimpleNamespace(
-        ctx=SimpleNamespace(zeros=partial(torch.zeros, device=like.device)),
+        ctx=SimpleNamespace(
+            zeros=partial(torch.zeros, device=like.device),
+            empty=partial(torch.empty, device=like.device),
+        ),
         group=None,
         rank=0,
         world_size=len(group),
