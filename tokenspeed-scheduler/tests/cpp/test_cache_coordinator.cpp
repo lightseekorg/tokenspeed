@@ -10984,6 +10984,30 @@ TEST_F(HostKvDuplicateReclaimTest, ADeviceHeldCopyKeepsPriorityAmongUnheldCopies
     ExpectHostCheckpoints();
 }
 
+TEST_F(HostKvDuplicateReclaimTest, HeldAndDeferredDuplicatesShareAPlanAndRespectHostPins) {
+    PublishKvCopiesAndHostOnlyCheckpoints();
+    auto host_pin = coordinator_.Store().AcquireHostCachedBlock(Key(hashes_[0], 0));
+    const auto device_pin = coordinator_.GroupPrefixIndex(0).Find(pool_, Key(hashes_[2], 0));
+    ASSERT_TRUE(host_pin);
+    ASSERT_TRUE(device_pin);
+    HoldFreeCapacity(host_pool_, /*spare_parents=*/0);
+
+    const auto batch = Allocate(std::array<std::uint32_t, 2>{0, 0});
+    ASSERT_EQ(batch.stats.allocated, 2u);
+    EXPECT_TRUE(coordinator_.Host().ContainsHostCachedBlock(Key(hashes_[0], 0)));
+    EXPECT_FALSE(coordinator_.Host().ContainsHostCachedBlock(Key(hashes_[1], 0)));
+    EXPECT_FALSE(coordinator_.Host().ContainsHostCachedBlock(Key(hashes_[2], 0)));
+    EXPECT_TRUE(coordinator_.Host().ContainsHostCachedBlock(Key(hashes_[3], 0)));
+    EXPECT_EQ(coordinator_.Evictor().HostEvictions().duplicate_kv.blocks, 2u);
+
+    host_pin.reset();
+    const auto next = Allocate(std::array<std::uint32_t, 1>{0});
+    ASSERT_EQ(next.stats.allocated, 1u);
+    EXPECT_FALSE(coordinator_.Host().ContainsHostCachedBlock(Key(hashes_[0], 0)));
+    EXPECT_TRUE(coordinator_.Host().ContainsHostCachedBlock(Key(hashes_[3], 0)));
+    ExpectHostCheckpoints();
+}
+
 TEST_F(HostKvDuplicateReclaimTest, OldStateCapacityCanBeReusedByKvInTheSharedPool) {
     const std::string old = CheckpointOnHost(100, {1, 2, 3}, /*device_keeps_checkpoint=*/false);
     PublishKvCopiesAndHostOnlyCheckpoints();

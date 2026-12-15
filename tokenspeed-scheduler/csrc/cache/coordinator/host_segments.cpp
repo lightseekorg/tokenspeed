@@ -93,7 +93,7 @@ public:
             std::optional<std::uint64_t> epoch;
             for (const auto& entry : next_) {
                 if (entry) {
-                    epoch = std::max(epoch.value_or(0), entry->source.metadata.eviction.last_access_epoch);
+                    epoch = std::max(epoch.value_or(0), entry->epoch);
                 }
             }
             if (!epoch) {
@@ -105,18 +105,18 @@ public:
                 return std::nullopt;
             }
             for (std::size_t i = 0; i < closed_groups_.size(); ++i) {
-                while (next_[i] && next_[i]->source.metadata.eviction.last_access_epoch == *epoch) {
-                    const PrefixCacheIndex::CommonEntry& device = *next_[i];
+                while (next_[i] && next_[i]->epoch == *epoch) {
+                    const Duplicate& duplicate = *next_[i];
                     const bool boundary_key =
-                        device.key->namespace_id == kDefaultCacheNamespaceId && device.key->page_offset >= 0 &&
-                        device.key->page_offset <
+                        duplicate.key->namespace_id == kDefaultCacheNamespaceId && duplicate.key->page_offset >= 0 &&
+                        duplicate.key->page_offset <
                             store_.BlocksPerBoundary(static_cast<std::int32_t>(closed_groups_[i]));
                     const BoundaryTree::Node* node =
-                        boundary_key ? store_.Boundaries().Find(device.key->content_hash) : nullptr;
-                    if (node != nullptr && !device.peer.pinned && eligible(*node)) {
+                        boundary_key ? store_.Boundaries().Find(duplicate.key->content_hash) : nullptr;
+                    if (node != nullptr && eligible(*node)) {
                         batch_.push_back(HostKvDuplicateCandidate{
                             .group_id = store_.Groups()[closed_groups_[i]].Id(),
-                            .location = device.peer.location,
+                            .location = duplicate.host_location,
                             .boundary_tokens = node->boundary_tokens,
                             .device_in_use = pinned_phase_,
                         });
@@ -253,19 +253,28 @@ private:
         return true;
     }
 
-    std::optional<PrefixCacheIndex::CommonEntry> nextEntry(std::size_t i, bool pinned) {
+    // The second pass borrows the key within this plan. Keeping the two
+    // complete snapshots would also keep both session owners alive.
+    struct Duplicate {
+        const CacheKey* key;
+        std::uint64_t epoch;
+        CacheBlockLocation host_location;
+    };
+
+    std::optional<Duplicate> nextEntry(std::size_t i, bool pinned) {
         if (pinned) {
             while (const auto entry = store_.Groups()[closed_groups_[i]].Index().NextCommonRecentEntry(
                        store_.DevicePool(), cursors_[i])) {
-                if (entry->source.pinned) {
-                    return entry;
-                }
-                unpinned_[i].push_back(*entry);
+                if (entry->peer.pinned) continue;
+                const Duplicate copy{entry->key, entry->source.metadata.eviction.last_access_epoch,
+                                     entry->peer.location};
+                if (entry->source.pinned) return copy;
+                unpinned_[i].push_back(copy);
             }
             return std::nullopt;
         }
         // The first pass exhausted the index before reaching this class.
-        // Its borrowed snapshots retain the same order and ownership facts.
+        // The deferred copies remain in Device access order.
         if (next_unpinned_[i] < unpinned_[i].size()) {
             return unpinned_[i][next_unpinned_[i]++];
         }
@@ -290,9 +299,9 @@ private:
     FlatHashMap<const BoundaryTree::Node*, std::uint8_t> device_prefix_backed_{&scratch_};
     FlatHashMap<const BoundaryTree::Node*, std::uint8_t> eligible_nodes_{&scratch_};
     std::vector<PrefixCacheIndex::CommonCursor> cursors_;
-    std::vector<std::vector<PrefixCacheIndex::CommonEntry>> unpinned_;
+    std::vector<std::vector<Duplicate>> unpinned_;
     std::vector<std::size_t> next_unpinned_;
-    std::vector<std::optional<PrefixCacheIndex::CommonEntry>> next_;
+    std::vector<std::optional<Duplicate>> next_;
     std::vector<HostKvDuplicateCandidate> batch_;
     std::size_t batch_index_{0};
     bool pinned_phase_{true};

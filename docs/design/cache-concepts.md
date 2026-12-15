@@ -446,10 +446,11 @@ no additional recency index over all entries is maintained.
 Duplicate scans expand only prefix-closed groups and reuse key storage across
 boundaries. Victim inspection reads non-owning snapshots, so merely ranking
 entries does not create temporary block owners.
-While visiting pinned Device copies first, the ordered scan retains borrowed
-snapshots of the unpinned entries it skips. If placement still needs them,
-it consumes those snapshots in the same order without traversing the index
-again. Both ownership classes are observed within the same unchanged plan.
+The ordered scan skips pinned Host copies and visits held Device copies
+first. For each deferred copy it keeps only a borrowed key, the Device access
+epoch, and the Host location. If placement needs those copies, it consumes
+them in order without traversing the index again. Both passes observe the
+same ownership state within one plan.
 Admission and Host placement keep temporary lookup nodes in a memory
 resource scoped to the plan; Host placement also uses it for snapshots.
 The returned plan owns its victim list and the arena holding the victims'
