@@ -587,6 +587,47 @@ def test_verify_is_deterministic_across_runs(window_left: int, fp8: bool) -> Non
         assert torch.equal(again.view(torch.int16), first.view(torch.int16))
 
 
+def test_sliding_split_merge_reads_this_launchs_partials() -> None:
+    """The last split of a row block merges partials that splits on other
+    XCDs stored in the same launch. A graph reuses the partial buffer, so a
+    merge that read a stale cached line would mix in the previous replay's
+    partials. Replays alternate two query sets; each must equal its eager
+    rows bit for bit. 32 requests of four splits fill every XCD."""
+    inputs = _verify_inputs(
+        [2048 + VERIFY_TOKENS + 37 * row for row in range(32)],
+        VERIFY_TOKENS,
+        VERIFY_Q_HEADS,
+        VERIFY_KV_HEADS,
+        HEAD_DIM,
+        20261215,
+    )
+    config = decode.get_config(
+        q=inputs["q"],
+        k_cache=inputs["k_cache"],
+        max_seqlen_k=inputs["max_seqlen_k"],
+        max_seqlen_q=VERIFY_TOKENS,
+        window_left=2047,
+        softmax_scale=None,
+    )
+    assert config.is_sliding and config.num_kv_splits == 4
+    queries = [inputs["q"].clone(), (inputs["q"] * -0.75).to(torch.bfloat16)]
+    expected = []
+    for q in queries:
+        inputs["q"].copy_(q)
+        expected.append(gluon_mha_decode_gfx950(**inputs, window_left=2047))
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        replayed = gluon_mha_decode_gfx950(**inputs, window_left=2047)
+    for step in range(16):
+        inputs["q"].copy_(queries[step % 2])
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(
+            replayed.view(torch.int16), expected[step % 2].view(torch.int16)
+        )
+
+
 @pytest.mark.parametrize("fp8", [False, True], ids=["bf16", "fp8"])
 def test_pipelined_sliding_verify_is_bitwise_single_buffered(
     fp8: bool, monkeypatch

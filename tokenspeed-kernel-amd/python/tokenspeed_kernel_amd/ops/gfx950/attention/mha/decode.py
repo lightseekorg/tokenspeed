@@ -730,8 +730,15 @@ class AttentionProgram:
         mid_lse_offsets = (
             tokens * cfg.NUM_Q_HEADS + q_heads
         ) * cfg.NUM_KV_SPLITS + self.split_id
-        cdna4.buffer_store(part_o, self.mid_o_ptr, mid_o_offsets, mask=valid[:, None])
-        cdna4.buffer_store(part_lse, self.mid_lse_ptr, mid_lse_offsets, mask=valid)
+        # Write-through (sc0 sc1): the partials reach memory, where the last
+        # arriving split, possibly on another XCD, loads them past its caches
+        # (merge_splits). So publishing them needs no L2 write-back.
+        cdna4.buffer_store(
+            part_o, self.mid_o_ptr, mid_o_offsets, mask=valid[:, None], cache=".wt"
+        )
+        cdna4.buffer_store(
+            part_lse, self.mid_lse_ptr, mid_lse_offsets, mask=valid, cache=".wt"
+        )
 
     @gluon.jit
     def load_output_gate(self, gate_ptr, gate_stride):
@@ -860,20 +867,19 @@ class AttentionProgram:
         the row block and resets its counter to 0."""
         cfg = self.cfg
         counter_offset = self.split_counter_offset()
-        if cfg.NUM_WARPS > 1:
-            # One thread performs the increment, and its release waits only
-            # for its own wave's stores. So every wave runs s_waitcnt
-            # vmcnt(0), which waits until its stores have reached L2 (CDNA4
-            # ISA 4.4); S_BARRIER waits on no counter, so the barrier the
-            # compiler places before the acq_rel atomic then orders every
-            # wave's stores before the increment. The release then writes
-            # back the L2 cache (BUFFER_WBL2), which makes all of those stores
-            # visible to the other L2 caches.
-            wait_vmem()
+        # The partials are stored write-through and the merge loads them past
+        # the caches, so the count needs no release or acquire: an acq_rel
+        # increment writes back the whole L2 of this XCD (BUFFER_WBL2) on
+        # every split, which cost ~20 us per call at 32 requests. Every wave
+        # waits until its write-through stores have landed (s_waitcnt
+        # vmcnt(0)), and the barrier orders all waves' waits before the one
+        # thread's increment.
+        wait_vmem()
+        gl.barrier()
         old = gl.atomic_add(
             counters_ptr + counter_offset,
             1,
-            sem="acq_rel",
+            sem="relaxed",
             scope="gpu",
         )
         return old
@@ -905,33 +911,28 @@ class AttentionProgram:
             dtype=gl.float32,
             layout=cfg.store_layout,
         )
-        # Each split's waves stored their partials before its acq_rel
-        # increment, so this split's increment orders the partial loads
-        # after all of them, and the loads can be ordinary cached loads;
-        # volatile loads would bypass the caches and slow the merge. Only
-        # the incrementing wave acquires, but its BUFFER_INV invalidates
-        # the CU's whole vector L1 cache, which all of the work-group's
-        # waves share, and the L2's non-coherently cached lines (CDNA4
-        # ISA 9.1.10.2, Table 52), and the barrier that
-        # broadcasts the old count orders their loads after it.
+        # Every split's partials landed in memory before its increment
+        # (arrive), and this split saw all increments, so loads past the
+        # caches (sc0 sc1) read them; a cached load could hit a stale L1 or
+        # L2 line, as the count acquires nothing.
         for split in range(0, cfg.NUM_KV_SPLITS):
             base = (
                 (tokens[:, None] * cfg.NUM_Q_HEADS + q_heads[:, None])
                 * cfg.NUM_KV_SPLITS
                 + split
             ) * cfg.HEAD_DIM + offs_d[None, :]
-            part_o = gl.load(
-                self.mid_o_ptr + base,
-                mask=valid[:, None],
-                other=0.0,
+            part_o = cdna4.buffer_load(
+                self.mid_o_ptr, base, mask=valid[:, None], other=0.0, cache=".cv"
             ).to(gl.float32)
             lse_offset = (
                 tokens * cfg.NUM_Q_HEADS + q_heads
             ) * cfg.NUM_KV_SPLITS + split
-            part_lse = gl.load(
-                self.mid_lse_ptr + lse_offset,
+            part_lse = cdna4.buffer_load(
+                self.mid_lse_ptr,
+                lse_offset,
                 mask=valid,
                 other=-float("inf"),
+                cache=".cv",
             ).to(gl.float32)
             next_m = maximum(final_m, part_lse)
             if cfg.CAUSAL_ROWS:
