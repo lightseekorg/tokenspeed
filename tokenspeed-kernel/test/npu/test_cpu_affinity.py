@@ -668,6 +668,34 @@ def test_missing_and_inconsistent_topology_is_diagnosed(tmp_path):
         read_cpu_topology((16, 17), root)
 
 
+def test_standalone_npu_affinity(tmp_path):
+    # Reproduce an install containing only the vendor package, even on serving CI.
+    (tmp_path / "tokenspeed_kernel_npu").symlink_to(
+        Path(_npu_affinity.__file__).resolve().parent, target_is_directory=True
+    )
+    script = """
+import os
+from tokenspeed_kernel_npu.cpu_affinity import affinity_for_spawn, prepare_worker_affinity_from_env
+assert prepare_worker_affinity_from_env((0,)) is None
+if hasattr(os, "sched_getaffinity"):
+    original = os.sched_getaffinity(0)
+    selected = {min(original)}
+    with affinity_for_spawn(tuple(selected)):
+        assert os.sched_getaffinity(0) == selected
+    assert os.sched_getaffinity(0) == original
+"""
+    subprocess.run(
+        [sys.executable, "-S", "-c", script],
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "PYTHONPATH": str(tmp_path),
+            "TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY": "false",
+        },
+        check=True,
+    )
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="Requires Linux scheduler affinity")
 def test_spawn_and_new_threads_inherit_mask_and_parent_restores():
     previous = os.sched_getaffinity(0)

@@ -79,7 +79,7 @@ def test_nvml_masks_follow_cuda_pci_identity(monkeypatch):
 
     # CUDA ordinals are in a different order than physical PCI addresses.
     # Exercise an out-of-range ID and CPUs beyond the first NVML word.
-    buses = (0x83, 0x12)
+    buses = (0x83, 0x12, 0x34)
     monkeypatch.setattr(platform.torch.cuda, "device_count", lambda: len(buses))
     monkeypatch.setattr(
         platform.torch.cuda,
@@ -91,17 +91,28 @@ def test_nvml_masks_follow_cuda_pci_identity(monkeypatch):
     bits = ctypes.sizeof(ctypes.c_ulong) * 8
     monkeypatch.setattr(os, "cpu_count", lambda: 2 * bits)
     by_pci = {"00000000:83:00.0": (0, 4), "00000000:12:00.0": (2, 0)}
+
+    def get_mask(pci_bus_id, size):
+        if pci_bus_id == "00000000:34:00.0":
+            raise RuntimeError("Device unavailable")
+        return by_pci[pci_bus_id][:size]
+
     monkeypatch.setitem(
         sys.modules,
         "pynvml",
         SimpleNamespace(
             nvmlInit=lambda: None,
             nvmlShutdown=lambda: None,
-            nvmlDeviceGetHandleByPciBusId=by_pci.__getitem__,
-            nvmlDeviceGetCpuAffinity=lambda words, size: words[:size],
+            nvmlDeviceGetHandleByPciBusId=lambda pci: pci,
+            nvmlDeviceGetCpuAffinity=get_mask,
         ),
     )
-    assert platform._detect_cuda_numa_cpu_affinity((1, 0, 2)) == ((1,), (bits + 2,), ())
+    assert platform._detect_cuda_numa_cpu_affinity((1, 2, 0, 3)) == (
+        (1,),
+        (),
+        (bits + 2,),
+        (),
+    )
 
 
 def test_empty_visibility_does_not_initialize_launcher_cuda():

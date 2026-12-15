@@ -16,7 +16,8 @@ Before you configure worker affinity, prepare the deployment environment:
 
 - Install the TokenSpeed runtime, `tokenspeed-kernel`, and
   `tokenspeed-kernel-npu` from the same revision. Older NPU wheels do not
-  contain this planner.
+  contain this planner. The Ascend affinity planner and spawn helper can also
+  be used directly from the standalone `tokenspeed-kernel-npu` package.
 - For automatic placement, make the ACL and DCMI libraries and valid device
   mappings available to the launcher.
 - Expose `/sys/devices/system/node/node*/cpulist` and
@@ -125,10 +126,13 @@ export TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY=false
 
 Ascend and NVIDIA share this switch, which defaults to `true`. Each platform
 sets affinity before starting each scheduler or encode worker. NVIDIA uses the
-visible GPU's NUMA-local CPU list. GPUs on the same node can share CPUs. When
-a taskset or container cpuset already restricts the launcher, NVIDIA workers
-inherit that mask. Ascend partitions its allowed CPUs as described below.
-ROCm workers inherit the launcher's mask.
+visible GPU's NUMA-local CPU list, respecting the order in `CUDA_VISIBLE_DEVICES`.
+GPUs on the same node can share CPUs. If the GPU locality query fails for one
+visible device, its worker inherits the launcher's CPU mask and the other
+workers use their available GPU-local masks. When a taskset or container
+cpuset already restricts the launcher, all NVIDIA workers inherit that mask.
+Ascend partitions its allowed CPUs as described below. ROCm workers inherit
+the launcher's mask.
 
 When upgrading, replace `TOKENSPEED_NPU_NUMA_AWARE_WORKER_AFFINITY` with
 `TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY` in Ascend launch scripts. Ascend

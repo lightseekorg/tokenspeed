@@ -843,22 +843,28 @@ def _detect_cuda_numa_cpu_affinity(
             if not 0 <= device_id < device_count:
                 affinities.append(())
                 continue
-            props = torch.cuda.get_device_properties(device_id)
-            pci_bus_id = (
-                f"{props.pci_domain_id:08X}:{props.pci_bus_id:02X}:"
-                f"{props.pci_device_id:02X}.0"
-            )
-            handle = pynvml.nvmlDeviceGetHandleByPciBusId(pci_bus_id)
-            masks = pynvml.nvmlDeviceGetCpuAffinity(
-                handle, math.ceil(cpu_count / c_ulong_bits)
-            )
-            affinities.append(
-                tuple(
-                    cpu
-                    for cpu in range(cpu_count)
-                    if masks[cpu // c_ulong_bits] & (1 << (cpu % c_ulong_bits))
+            try:
+                props = torch.cuda.get_device_properties(device_id)
+                pci_bus_id = (
+                    f"{props.pci_domain_id:08X}:{props.pci_bus_id:02X}:"
+                    f"{props.pci_device_id:02X}.0"
                 )
-            )
+                handle = pynvml.nvmlDeviceGetHandleByPciBusId(pci_bus_id)
+                masks = pynvml.nvmlDeviceGetCpuAffinity(
+                    handle, math.ceil(cpu_count / c_ulong_bits)
+                )
+                affinities.append(
+                    tuple(
+                        cpu
+                        for cpu in range(cpu_count)
+                        if masks[cpu // c_ulong_bits] & (1 << (cpu % c_ulong_bits))
+                    )
+                )
+            except Exception as exc:
+                logger.warning(
+                    f"Cannot read CPU affinity for visible GPU {device_id}: {exc}"
+                )
+                affinities.append(())
     except Exception as e:
         logger.warning(f"NVML failed to query NUMA affinity: {e!s}")
         return ()

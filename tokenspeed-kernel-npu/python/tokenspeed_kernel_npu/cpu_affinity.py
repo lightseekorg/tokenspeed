@@ -31,7 +31,7 @@ import tempfile
 import warnings
 from collections import Counter
 from collections.abc import Callable
-from contextlib import AbstractContextManager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -539,11 +539,29 @@ def plan_cpu_affinity(
     )
 
 
-def affinity_for_spawn(cpus: tuple[int, ...]) -> AbstractContextManager[None]:
-    # Keep the ACL discovery subprocess independent of the common kernel package.
-    from tokenspeed_kernel.worker_affinity import affinity_for_spawn as bind
+@contextmanager
+def affinity_for_spawn(cpus: tuple[int, ...]):
+    """Narrow only the launching thread; fork/exec and new threads inherit it.
 
-    return bind(cpus)
+    Restore the launcher even when starting a child fails. No post-fork Python
+    callback or rebinding of unrelated launcher threads is required.
+    """
+    previous = os.sched_getaffinity(0)
+    if not cpus or not set(cpus).issubset(previous):
+        raise RuntimeError(
+            "Planned NPU CPUs are no longer allowed by the launcher cpuset"
+        )
+    try:
+        os.sched_setaffinity(0, cpus)
+        if os.sched_getaffinity(0) != set(cpus):
+            raise RuntimeError(
+                "Kernel did not apply the complete NPU CPU affinity mask"
+            )
+        yield
+    finally:
+        os.sched_setaffinity(0, previous)
+        if os.sched_getaffinity(0) != previous:
+            raise RuntimeError("Failed to restore launcher CPU affinity")
 
 
 def _read_worker_masks(
@@ -743,22 +761,28 @@ def prepare_worker_affinity_from_env(
     device_ids: tuple[int, ...],
 ) -> Callable[[int], AbstractContextManager[None]] | None:
     """Resolve Ascend launch settings and return a binder for the visible NPU IDs."""
-    from tokenspeed_kernel.worker_affinity import AFFINITY_SWITCH, affinity_enabled
-
+    shared = "TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY"
     legacy = "TOKENSPEED_NPU_NUMA_AWARE_WORKER_AFFINITY"
-    shared_set = bool(os.getenv(AFFINITY_SWITCH, "").strip())
-    switch = AFFINITY_SWITCH
+    shared_set = bool(os.getenv(shared, "").strip())
+    switch = shared
     if legacy in os.environ:
         action = (
-            f"Ignoring it because {AFFINITY_SWITCH} is set."
+            f"Ignoring it because {shared} is set."
             if shared_set
-            else f"Using it until you set {AFFINITY_SWITCH}."
+            else f"Using it until you set {shared}."
         )
         warnings.warn(f"{legacy} is deprecated. {action}", FutureWarning, stacklevel=2)
         if not shared_set:
             switch = legacy
-    if (shared_set or switch == legacy) and not affinity_enabled(switch):
-        return None
+    if shared_set or switch == legacy:
+        raw = os.environ[switch].lower()
+        if raw in ("false", "0", "no", "n"):
+            return None
+        if raw not in ("true", "1", "yes", "y"):
+            warnings.warn(
+                f'Invalid value for {switch}: "{raw}" is not a valid boolean value, using default "True"',
+                stacklevel=2,
+            )
 
     name = "TOKENSPEED_NPU_CPU_RESERVE_PERCENT"
     raw = os.getenv(name, str(_DEFAULT_CPU_RESERVE_PERCENT))

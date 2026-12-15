@@ -45,7 +45,19 @@ def _cpu_list(pid: int) -> str:
     raise AssertionError(f"Missing CPU list for PID {pid}")
 
 
-def test_serving_workers_inherit_cpu_affinity_after_uuid_reorder():
+def register_worker_device_probe():
+    """Record the active CUDA device in each serving process after model init."""
+    from tokenspeed.runtime.plugins.registry import register_post_model_init_hook
+
+    def record(_context):
+        props = torch.cuda.get_device_properties(torch.cuda.current_device())
+        path = Path(os.environ["WORKER_DEVICE_PROBE_DIR"]) / f"{os.getpid()}.uuid"
+        path.write_text("GPU-" + str(props.uuid).removeprefix("GPU-"))
+
+    register_post_model_init_hook("worker_device_probe", record)
+
+
+def test_serving_workers_inherit_cpu_affinity_after_uuid_reorder(tmp_path):
     if not torch.version.cuda:
         pytest.skip("Requires NVIDIA CUDA")
     assert torch.cuda.device_count() >= 2, "This test requires the two-GPU allocation"
@@ -81,6 +93,17 @@ def test_serving_workers_inherit_cpu_affinity_after_uuid_reorder():
     finally:
         pynvml.nvmlShutdown()
 
+    # Query inside the worker so container PID namespaces and secondary CUDA
+    # contexts on peer GPUs cannot obscure which device the rank actually uses.
+    metadata = tmp_path / "worker_device_probe-1.0.dist-info"
+    metadata.mkdir()
+    (metadata / "METADATA").write_text(
+        "Metadata-Version: 2.1\nName: worker-device-probe\nVersion: 1.0\n"
+    )
+    (metadata / "entry_points.txt").write_text(
+        "[tokenspeed.plugins]\nworker-device-probe = "
+        "test.runtime.test_worker_affinity_visible_devices:register_worker_device_probe\n"
+    )
     visibility = ",".join(uuids)
     with WireDriver(
         [
@@ -103,8 +126,14 @@ def test_serving_workers_inherit_cpu_affinity_after_uuid_reorder():
         routing="round_robin",
         startup_timeout_s=360,
         env={
-            # The ranks set their process titles. Preserve /proc/PID/environ for the assertion below.
-            "SPT_NOENV": "1",
+            "PYTHONPATH": os.pathsep.join(
+                (
+                    str(tmp_path),
+                    str(Path(__file__).resolve().parents[2]),
+                    os.environ.get("PYTHONPATH", ""),
+                )
+            ),
+            "WORKER_DEVICE_PROBE_DIR": str(tmp_path),
             "CUDA_VISIBLE_DEVICES": visibility,
             "TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY": "true",
         },
@@ -122,14 +151,15 @@ def test_serving_workers_inherit_cpu_affinity_after_uuid_reorder():
         }
         for rank, uuid in enumerate(uuids):
             worker = workers[f"tokenspeed::scheduler_tp{rank}"]
+            actual_uuid = (tmp_path / f"{worker.pid}.uuid").read_text()
             actual = os.sched_getaffinity(worker.pid)
             policy = "NUMA-local" if unrestricted else "inherited cpuset"
             print(
-                f"Worker affinity rank={rank} visible_device={rank} uuid={uuid} "
+                f"Worker affinity rank={rank} pid={worker.pid} uuid={actual_uuid} "
                 f"policy={policy} cpus={_cpu_list(worker.pid)}",
                 flush=True,
             )
-            assert worker.environ()["CUDA_VISIBLE_DEVICES"] == visibility
+            assert actual_uuid == uuid, (rank, worker.pid, uuid, actual_uuid)
             assert actual == expected[rank], (
                 rank,
                 uuid,

@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Linux thread affinity shared by the accelerator launch policies."""
+"""Linux thread affinity utilities for worker launch."""
 
 import os
 import warnings
