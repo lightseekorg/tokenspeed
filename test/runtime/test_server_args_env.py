@@ -114,11 +114,25 @@ def test_adaptive_dspark_rejects_synthetic_acceptance():
             prepare_server_args(argv + ["--synthetic-acceptance-length", length])
 
 
+@pytest.mark.parametrize("head_tp", [1, 4])
+def test_adaptive_dspark_rejects_smaller_lm_head_groups(head_tp):
+    argv = (
+        "--model x --tp 8 --speculative-algorithm DSPARK --sampling-backend greedy "
+        "--grammar-backend none --disable-prefill-graph --enable-dsv41-adaptive-dspark"
+    ).split()
+    with pytest.raises(ValueError, match="adaptive DSpark requires.*attention TP"):
+        prepare_server_args(argv + ["--lm-head-tp-size", str(head_tp)])
+
+
 def test_adaptive_dspark_cli_reaches_runtime_and_resets():
     original = global_server_args_dict.copy()
     try:
         args = prepare_server_args(
             [
+                "--tp",
+                "8",
+                "--lm-head-tp-size",
+                "8",
                 "--model",
                 "x",
                 "--speculative-algorithm",

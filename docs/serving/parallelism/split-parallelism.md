@@ -174,6 +174,8 @@ the head must use the attention TP group or be replicated under attention DP.
 
 The V4.1 DSpark Markov walk scores local rows. Its projection must use the
 target head's vocabulary group within one attention replica.
+With `--enable-dsv41-adaptive-dspark`, the LM head must use the full
+attention TP group so all ranks agree on the verification budget.
 
 `--lm-head-tp-size` under attention DP gathers distinct DP groups' logits rows,
 runs the vocab-shard GEMM and transposes the shards back to each rank's own

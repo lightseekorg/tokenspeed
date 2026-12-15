@@ -852,21 +852,51 @@ def test_block_drafter_binds_local_embedding_on_last_pipeline_stage():
     assert drafter.embed_tokens is embedding
 
 
-def test_deepseek_dspark_wire_target_only_binds_resources():
-    drafter = DeepseekV41DSpark.__new__(DeepseekV41DSpark)
-    drafter.dp_local_graph = False
-    draft_head = object()
-    drafter.draft_model = SimpleNamespace(lm_head=draft_head)
-    target = SimpleNamespace(
-        logits_processor=SimpleNamespace(tp_group=(0, 1)),
-        set_dspark_layers_to_capture=mock.Mock(
-            side_effect=AssertionError("capture changed during binding")
-        ),
+@pytest.fixture
+def dspark_models(monkeypatch):
+    from test.runtime.test_deepseek_v41_dspark import _draft_config
+    from test.runtime.test_deepseek_v41_model import _loader_model, _quant
+
+    from tokenspeed.runtime.models.deepseek_v41_dspark import (
+        DeepseekV41ForCausalLMDSpark,
     )
+
+    mapping = Mapping(
+        rank=3,
+        world_size=4,
+        attn_tp_size=4,
+        moe_ep_size=4,
+        moe_tp_size=1,
+        lm_head_tp_size=2,
+    )
+    target = _loader_model(monkeypatch, _draft_config(), 3, "cpu", mapping=mapping)
+    draft = DeepseekV41ForCausalLMDSpark(target.config, mapping, _quant())
+    return target, draft
+
+
+def test_deepseek_dspark_wire_target_only_binds_resources(dspark_models):
+    from tokenspeed.runtime.execution.input_buffer import InputBuffers
+
+    target, draft = dspark_models
+    target.set_dspark_layers_to_capture([0, 1])
+    drafter = DeepseekV41DSpark(
+        spec_num_tokens=6,
+        spec_num_steps=5,
+        draft_model_runner=SimpleNamespace(
+            model=draft, mapping=draft.mapping, device="cpu"
+        ),
+        attn_backend=None,
+        token_to_kv_pool=None,
+        runtime_states=None,
+        input_buffers=InputBuffers(3, 1024, 8, device="cpu"),
+        vocab_size=draft.model.config.vocab_size,
+    )
+    assert drafter.tp_group == (2, 3)
     drafter.wire_target(target)
-    assert drafter.lm_head is draft_head
-    assert drafter.tp_group == (0, 1)
-    target.set_dspark_layers_to_capture.assert_not_called()
+    assert drafter.target_model is target
+    assert drafter.lm_head is draft.lm_head
+    assert drafter.tp_group == target.logits_processor.tp_group
+    assert target.model.dspark_capture_layers == (0, 1)
 
 
 class _WeightUpdatingRunner:
@@ -1285,44 +1315,19 @@ def test_ordinary_block_models_declare_capture_setup(family):
     target.set_dflash_layers_to_capture.assert_called_once_with([2, 7])
 
 
-def test_deepseek_block_models_configure_capture_through_common_setup(monkeypatch):
-    from tokenspeed.runtime.models.deepseek_v41_dspark import (
-        DeepseekV41ForCausalLMDSpark,
-    )
-    from tokenspeed.runtime.models.target_capture import TargetCaptureConfigurator
-
-    model_class = DeepseekV41ForCausalLMDSpark
-    draft = model_class.__new__(model_class)
-    torch.nn.Module.__init__(draft)
-    draft.model = SimpleNamespace(target_layer_ids=(10, 20))
-    target = SimpleNamespace(set_dspark_layers_to_capture=mock.Mock())
-    assert isinstance(draft, TargetCaptureConfigurator)
-    monkeypatch.setattr(
-        factory,
-        "get_drafter_impl",
-        lambda algorithm, model: SimpleNamespace(shares_target_embed_head=False),
-    )
+def test_deepseek_block_models_configure_capture_through_common_setup(dspark_models):
+    target, draft = dspark_models
     factory.configure_draft_target(
         _server_args("DSPARK"),
         SimpleNamespace(
-            model=target, model_config=SimpleNamespace(hf_text_config=object())
+            model=target,
+            mapping=target.mapping,
+            model_config=SimpleNamespace(hf_text_config=target.config.text_config),
         ),
         _draft_runner(draft),
     )
-    target.set_dspark_layers_to_capture.assert_called_once_with([10, 20])
-    target.set_dspark_layers_to_capture.side_effect = AssertionError(
-        "resource binding must not reconfigure capture"
-    )
-    draft.lm_head = object()
-    target.logits_processor = SimpleNamespace(tp_group=(0, 1))
-    drafter_class = DeepseekV41DSpark
-    drafter = drafter_class.__new__(drafter_class)
-    drafter.draft_model = draft
-    drafter.wire_target(target)
-    assert drafter.target_model is target
-    assert drafter.lm_head is draft.lm_head
-    assert drafter.tp_group == (0, 1)
-    target.set_dspark_layers_to_capture.assert_called_once_with([10, 20])
+    assert target.model.dspark_capture_layers == tuple(draft.model.target_layer_ids)
+    assert draft.lm_head.weight is target.lm_head.weight
 
 
 # ---------------------------------------------------------------------------
