@@ -1373,7 +1373,6 @@ pub struct Scheduler {
 // `&mut self`.
 unsafe impl Send for Scheduler {}
 
-// Unpin and owner-side revocation synchronize inside the ticket.
 /// A revocable handle to one native lease's existing strong references.
 pub struct PeerReleaseHandle(cxx::SharedPtr<ffi::PeerPinRelease>);
 impl PeerReleaseHandle {
@@ -1383,7 +1382,9 @@ impl PeerReleaseHandle {
     }
 }
 use ffi::PeerPinRelease;
+// SAFETY: unpin and owner-side revocation synchronize inside the ticket.
 unsafe impl Send for PeerPinRelease {}
+// SAFETY: as for `Send` above.
 unsafe impl Sync for PeerPinRelease {}
 
 impl Scheduler {

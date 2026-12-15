@@ -37,6 +37,7 @@ from collections.abc import Callable
 from functools import partial
 
 import torch
+from tokenspeed_kernel.ops.attention.dsa._triton.lse import mask_empty_lse_rows
 from tokenspeed_kernel.ops.tuning import untuned
 from tokenspeed_kernel.platform import (
     ArchVersion,
@@ -111,6 +112,7 @@ def _register_flashinfer_trtllm_dsa(
     qk_nope_head_dim: frozenset[int],
     qk_rope_head_dim: frozenset[int],
     topk: frozenset[int],
+    features: frozenset[str],
     return_lse: frozenset[bool] = frozenset({False}),
 ):
     return register_kernel(
@@ -118,6 +120,7 @@ def _register_flashinfer_trtllm_dsa(
         mode,
         name=name,
         solution="flashinfer_trtllm",
+        features=set(features),
         capability=CapabilityRequirement(
             min_arch_version=ArchVersion(10, 0),
             vendors=frozenset({"nvidia"}),
@@ -148,11 +151,12 @@ def _get_dsa_sparse_workspace(
     device = torch.device(device)
     workspace = _dsa_sparse_workspace_buffers.get((device, lse))
     if workspace is None:
-        workspace = torch.zeros(
-            _DSA_LSE_WORKSPACE_BYTES if lse else _DSA_SPARSE_WORKSPACE_BYTES,
-            dtype=torch.uint8,
-            device=device,
-        )
+        with persistent_workspace_region():
+            workspace = torch.zeros(
+                _DSA_LSE_WORKSPACE_BYTES if lse else _DSA_SPARSE_WORKSPACE_BYTES,
+                dtype=torch.uint8,
+                device=device,
+            )
         _dsa_sparse_workspace_buffers[(device, lse)] = workspace
     return workspace
 
@@ -210,7 +214,9 @@ def _get_dsa_sparse_counter_buffer(
             )
         if counter is not None:
             _retired_dsa_sparse_counter_buffers.append(counter)
-        counter = torch.zeros(required_bytes, dtype=torch.uint8, device=device)
+        # A forward may grow it past its reservation; keep it in the retained region.
+        with persistent_workspace_region():
+            counter = torch.zeros(required_bytes, dtype=torch.uint8, device=device)
         _dsa_sparse_counter_buffers[device] = counter
     return counter
 
@@ -222,13 +228,14 @@ def reserve_flashinfer_trtllm_dsa_buffers(
     query heads takes and, for an LSE call, its multi-CTA counter, before any
     forward does.
 
-    Left to the first call, they are allocated mid-forward, where the caching
-    allocator may split them off a freed activation block; ``empty_cache``
-    then cannot return the rest of that block's segment while they live, and
-    the startup residue the CUDA-graph reserve charges grows by it. Allocated
-    on an emptied cache, each takes a segment of its own. An LSE call's
-    counter is sized by its chunk, fixed by the head count; a call without an
-    LSE sizes it by its token count, so that one still grows on first use.
+    Both live in the persistent workspace region the runtime registers, so
+    reserving them at startup sizes that region's footprint before the KV
+    cache is budgeted and keeps their allocation out of serving. An LSE
+    call's counter is sized by its chunk, fixed by the head count; a call
+    without an LSE sizes it by its token count, so a longer one still grows it
+    in that region. The ``empty_cache`` below matters only to standalone
+    calls without a registered region, whose buffers then take segments of
+    their own rather than split a freed activation block's.
     """
     device = torch.device(device)
     if device.type == "cuda" and device.index is None:
@@ -398,10 +405,8 @@ def _flashinfer_trtllm_dsa_impl(
         result = result[:, :num_heads]
     if lse is not None:
         # Rows with no local slots get LSE -inf, so DCP combines ignore their output.
-        lse = (
-            lse.reshape(num_tokens, kernel_heads)[:, :num_heads]
-            .masked_fill((seq_lens == 0)[:, None], -float("inf"))
-            .contiguous()
+        lse = mask_empty_lse_rows(
+            lse.reshape(num_tokens, kernel_heads), seq_lens, num_heads
         )
     if out is not None:
         if num_heads != kernel_heads:
@@ -563,6 +568,7 @@ if platform.is_nvidia and platform.is_hopper_plus:
         qk_nope_head_dim=frozenset({128, 192}),
         qk_rope_head_dim=frozenset({64}),
         topk=frozenset({512, 1024, 2048}),
+        features=frozenset(),
         return_lse=frozenset({False, True}),
     )
     def flashinfer_trtllm_dsa_decode(**kwargs) -> torch.Tensor:
@@ -575,6 +581,7 @@ if platform.is_nvidia and platform.is_hopper_plus:
         qk_nope_head_dim=frozenset({256}),
         qk_rope_head_dim=frozenset({0}),
         topk=frozenset({2051}),
+        features=frozenset(),
     )
     def flashinfer_trtllm_nope_dsa_decode(**kwargs) -> torch.Tensor:
         return _flashinfer_trtllm_dsa_impl(**kwargs)
@@ -586,6 +593,8 @@ if platform.is_nvidia and platform.is_hopper_plus:
         qk_nope_head_dim=frozenset({128, 192}),
         qk_rope_head_dim=frozenset({64}),
         topk=frozenset({512, 1024, 2048}),
+        # One read of a row's selected KV serves all its heads (MQA latent).
+        features=frozenset({"row_shard"}),
         return_lse=frozenset({False, True}),
     )
     def flashinfer_trtllm_dsa_prefill(**kwargs) -> torch.Tensor:
@@ -598,6 +607,7 @@ if platform.is_nvidia and platform.is_hopper_plus:
         qk_nope_head_dim=frozenset({256}),
         qk_rope_head_dim=frozenset({0}),
         topk=frozenset({2051}),
+        features=frozenset(),
     )
     def flashinfer_trtllm_nope_dsa_prefill(**kwargs) -> torch.Tensor:
         return _flashinfer_trtllm_dsa_impl(**kwargs)

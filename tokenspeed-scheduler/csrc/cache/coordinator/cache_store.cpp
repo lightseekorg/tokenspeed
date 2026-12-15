@@ -128,7 +128,15 @@ CacheStore::CacheStore(std::vector<CacheGroup> groups, std::int32_t prefix_granu
             "a Disk tier needs a Host tier under the write-back policy");
     for (CacheGroup& group : groups_) {
         const CacheGroupSpec& spec = group.Spec();
-        pool_.RegisterGroup(group.Id(), spec.cache_blocks_per_lcm_block, spec.shard_count);
+        if (spec.l1_mapped_host_blocks) {
+            _assert(spec.attn_kind == AttnKind::kFull && spec.shard_count == 1,
+                    "L1 mapped host pools require an unsharded Full group");
+            _assert(host_pool_ == nullptr && disk_pool_ == nullptr && !write_back_evictions_,
+                    "L1 mapped host pools are not supported with Host/Disk L2 tiers or write-back evictions");
+            pool_.RegisterL1MappedHostGroup(group.Id(), spec.l1_mapped_host_blocks);
+        } else {
+            pool_.RegisterGroup(group.Id(), spec.cache_blocks_per_lcm_block, spec.shard_count);
+        }
         if (host_pool_ != nullptr) {
             host_pool_->RegisterGroup(group.Id(), host_pool_->Packing(group.Id()), spec.shard_count);
         }
@@ -152,12 +160,15 @@ CacheStore::CacheStore(std::vector<CacheGroup> groups, std::int32_t prefix_granu
         // cached groups on Device and Host; State groups stay on the
         // checkpoint-aging traversal, and replayable groups publish nothing.
         if (spec.attn_kind != AttnKind::kState && !spec.replayable) {
-            group.Index().TrackParentEntries(pool_);
+            if (!spec.l1_mapped_host_blocks) {
+                group.Index().TrackParentEntries(pool_);
+            }
             if (host_pool_ != nullptr) {
                 group.Index().TrackParentEntries(*host_pool_);
             }
         }
     }
+    active_parents_.SyncL1MappedHostGroups();
 }
 
 std::int32_t CacheStore::BlocksPerBoundary(std::int32_t i) const {

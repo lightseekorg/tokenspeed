@@ -537,8 +537,9 @@ def _cache_backend_name(
 ) -> str:
     """Identify the cache producer, including MSA's dense sub-backend.
 
-    This is startup compatibility metadata only. MSA still constructs its
-    dense/sparse routers from the original config, on the common path.
+    This is startup compatibility metadata only. MSA builds its dense router
+    from an MHA compute view of the config (see ``MSAHybridAttnBackend``) and
+    its sparse router from the original config. Both share the same cache pool.
     """
     name = full_attn_backend_name or _get_default_backend_name(arch)
     if isinstance(softmax_attn, MSAConfig):
@@ -1640,7 +1641,7 @@ def create_attn_components(
         logging.DEBUG if probe_batch_rows is not None else logging.INFO,
         f"Cache resident: pp_rank={server_args.mapping.pp_rank}, "
         f"window={layer_ownership.resident_cache_window}, "
-        f"parent_bytes={spec.memory_plan.arena_bytes // (spec.memory_plan.num_lcm_blocks + 1)}, "
+        f"parent_bytes={sum(plane.bytes_per_lcm_block for plane in spec.memory_plan.planes)}, "
         f"parents={spec.memory_plan.num_lcm_blocks}, "
         f"local_limit={cache_setup.local_parent_limit}, "
         f"agreed_limit={cache_setup.agreed_parent_limit}, "
