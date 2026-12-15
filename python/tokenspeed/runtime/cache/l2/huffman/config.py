@@ -97,6 +97,7 @@ class HuffmanSettings(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     group_id: str | None = None
     online: OnlineCalibration | None = None
     table_path: str | None = None
+    chunk_blocks: int | None = None
 
     @classmethod
     def from_json(cls, value: str) -> HuffmanSettings:
@@ -109,6 +110,8 @@ class HuffmanSettings(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     def __post_init__(self) -> None:
         if not 1 <= self.tail_count < 2**31 or not 1 <= self.packing < 2**31:
             raise ValueError("packing and tail_count must be positive int32 values")
+        if self.chunk_blocks is not None and not 1 <= self.chunk_blocks < 2**31:
+            raise ValueError("chunk_blocks must be a positive int32 value")
         if (self.online is None) == (self.table_path is None):
             raise ValueError("choose exactly one of online and table_path")
         if self.table_path == "" or self.group_id == "":
@@ -166,11 +169,13 @@ class HuffmanSettings(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
             )
         if self.tail_count < parts:
             raise ValueError("tail_count must cover at least one whole KV block")
-        # Bound each direction's raw scratch to 32 MiB or one larger block.
-        chunk_blocks = min(
-            layout.num_lcm_blocks * group.cache_blocks_per_lcm_block,
-            max(1, (32 << 20) // block_bytes),
-        )
+        device_blocks = layout.num_lcm_blocks * group.cache_blocks_per_lcm_block
+        chunk_blocks = self.chunk_blocks
+        if chunk_blocks is None:
+            # Default to 32 MiB of raw scratch per direction or one larger block.
+            chunk_blocks = min(device_blocks, max(1, (32 << 20) // block_bytes))
+        elif chunk_blocks > device_blocks:
+            raise ValueError("chunk_blocks exceeds the Device group's block count")
         return HuffmanConfig(
             group_id=group.group_id,
             parts=parts,

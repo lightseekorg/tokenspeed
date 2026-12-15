@@ -30,6 +30,8 @@
 #include <utility>
 #include <vector>
 
+#include "utils.h"
+
 namespace tokenspeed {
 
 struct HostTailConfig {
@@ -183,6 +185,7 @@ private:
     void release(std::int32_t block) noexcept {
         std::lock_guard lock(mutex_);
         const auto it = rows_.find(block);
+        FatalCheck(it != rows_.end(), "released Host tail reservation has no row");
         for (auto id : it->second->ids)
             if (id >= 0) free_.push_back(id);
         rows_.erase(it);

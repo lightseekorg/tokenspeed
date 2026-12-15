@@ -219,6 +219,13 @@ configuration is
   refused if it exceeds capacity or the required slots are pinned.
   Check the worker's `Host Huffman L2` log for usable parents, packing and
   pages per block. State and retraction snapshots retain their raw layout.
+- `chunk_blocks` optionally sets the maximum KV blocks processed together on
+  the GPU, up to the Device group's block count. By default the raw buffer
+  in each direction fits 32 MiB or one larger block, capped by that count.
+  Larger chunks reduce launches but increase GPU memory use. For example,
+  with 3.25 MiB blocks, setting `"chunk_blocks":64` instead of the default 9
+  adds about 715 MiB across both directions, including slots and tails.
+  This does not reduce the tails reserved for the whole write.
 - Choose exactly one codebook source. `online` learns from the first
   `target_pages` codec pages on each start. Allow enough tails for the
   full calibration sample rounded up to whole blocks and for writes
@@ -227,7 +234,7 @@ configuration is
   For reuse, replace
   `"online":{...}` with `"table_path":"/path/to/table.npz"` on the worker.
 
-For offline calibration, save a representative sample as a uint8 NumPy
+For offline calibration, save a representative sample as a `uint8` NumPy
 array with axes `[page, K/V, layer, token, byte channel]`, keys first.
 Use the serving model's consumer order and omit padding and unused rows.
 

@@ -21,6 +21,7 @@
 """Host compression settings use the same merged cache geometry as raw L2."""
 
 import json
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -101,6 +102,20 @@ def test_online_uses_compact_parent_and_charges_overflow_against_host_budget():
     assert plan.parents * size + plan.tail_stride * plan.tail_count <= 12 * size
 
 
+def test_chunk_blocks_only_changes_transfer_batch_size():
+    layout, specs = _layout()
+    plan = HostCachePlan.build(layout, group_specs=specs, block_alignment=1)
+    default = HuffmanSettings.from_json(json.dumps(_ONLINE)).resolve(
+        layout, specs, parent_bytes=plan.parent_bytes
+    )
+    small = HuffmanSettings.from_json(
+        json.dumps(_ONLINE | {"chunk_blocks": 1})
+    ).resolve(layout, specs, parent_bytes=plan.parent_bytes)
+    assert default.chunk_blocks == layout.num_lcm_blocks
+    assert small.chunk_blocks == 1
+    assert small == replace(default, chunk_blocks=1)
+
+
 def test_offline_table_uses_participating_layers_and_byte_channels(tmp_path):
     layout, specs = _layout()
     path = tmp_path / "codebook.npz"
@@ -119,6 +134,9 @@ def test_offline_table_uses_participating_layers_and_byte_channels(tmp_path):
     "override",
     [
         {"packing": True},
+        {"chunk_blocks": 0},
+        {"chunk_blocks": 2**31},
+        {"chunk_blocks": True},
         {"packing": 0},
         {"tail_count": 2**31},
         {"unexpected": 1},
@@ -136,6 +154,7 @@ def test_invalid_options_rejected_at_parse(override):
     "override",
     [
         {"packing": 2},
+        {"chunk_blocks": 9},
         {"packing": 9999},
         {"group_id": "state"},
         {"tail_count": 7},

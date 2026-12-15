@@ -20,6 +20,8 @@
 
 """Parallel Huffman coding for packed byte pages. See the KV cache README."""
 
+from typing import NamedTuple
+
 import torch
 from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.ops.kvcache.huffman import STREAM_BYTES as _STREAM_BYTES
@@ -239,7 +241,15 @@ def _check(tensor, dtype, shape, device):
         raise ValueError(f"expected contiguous {dtype} {shape} on {device}")
 
 
-def _layout(pages):
+class _PageLayout(NamedTuple):
+    count: int
+    layers: int
+    tokens: int
+    channels: int
+    page_bytes: int
+
+
+def _layout(pages: torch.Tensor) -> _PageLayout:
     if (
         pages.ndim != 5
         or pages.dtype != torch.uint8
@@ -256,7 +266,7 @@ def _layout(pages):
         or (n > 1 and pages.stride(0) < size)
     ):
         raise ValueError("invalid page layout or in-page index range")
-    return n, layers, tokens, channels, size
+    return _PageLayout(n, layers, tokens, channels, size)
 
 
 @register_kernel(
@@ -270,53 +280,59 @@ def _layout(pages):
 )
 def triton_kv_byte_histogram(pages, counts):
     """Accumulate selected byte pages into caller-owned int64 channel counts."""
-    n, layers, tokens, channels, size = _layout(pages)
-    _check(counts, torch.int64, (2, layers, channels, 256), pages.device)
-    if n:
-        _histogram[(n * triton.cdiv(size, 1024),)](
-            pages, counts, pages.stride(0), tokens, channels, size, 1024
+    layout = _layout(pages)
+    _check(counts, torch.int64, (2, layout.layers, layout.channels, 256), pages.device)
+    if layout.count:
+        _histogram[(layout.count * triton.cdiv(layout.page_bytes, 1024),)](
+            pages,
+            counts,
+            pages.stride(0),
+            layout.tokens,
+            layout.channels,
+            layout.page_bytes,
+            1024,
         )
 
 
 def _run(pages, groups, table, slots, tails, *, encode, first_layer, layer_count):
-    n, layers, tokens, channels, size = _layout(pages)
+    layout = _layout(pages)
     if encode:
-        layer_count = layers
-    if first_layer < 0 or layer_count <= 0 or first_layer + layer_count > layers:
+        layer_count = layout.layers
+    if first_layer < 0 or layer_count <= 0 or first_layer + layer_count > layout.layers:
         raise ValueError("invalid layer range")
     device = pages.device
-    _check(groups, torch.uint8, (2, layers, channels), device)
+    _check(groups, torch.uint8, (2, layout.layers, layout.channels), device)
     if table.ndim != 2 or not 1 <= table.shape[0] <= 256:
         raise ValueError("expected 1 to 256 Huffman groups")
     _check(table, torch.int32, (table.shape[0], 256 if encode else 2048), device)
-    field_bytes = tokens * channels
+    field_bytes = layout.tokens * layout.channels
     width = triton.cdiv(field_bytes, _STREAM_BYTES)
-    streams = 2 * layers * width
+    streams = 2 * layout.layers * width
     if slots.ndim != 2 or slots.shape[1] < 1 + streams or streams > 65535:
         raise ValueError("stream directory must fit in one scan and in each slot")
     words = slots.shape[1]
-    _check(slots, torch.int32, (n, words), device)
-    tail = max(0, size - 4 * (words - 1))
-    _check(tails, torch.uint8, (n, tail), device)
-    if not n:
+    _check(slots, torch.int32, (layout.count, words), device)
+    tail = max(0, layout.page_bytes - 4 * (words - 1))
+    _check(tails, torch.uint8, (layout.count, tail), device)
+    if not layout.count:
         return
     if encode:
-        _measure[(n * triton.cdiv(width, 8), 2 * layers)](
+        _measure[(layout.count * triton.cdiv(width, 8), 2 * layout.layers)](
             pages,
             groups,
             table,
             slots,
             pages.stride(0),
             field_bytes,
-            channels,
+            layout.channels,
             width,
             words,
             _STREAM_BYTES,
             8,
         )
-        _plan[(n,)](slots, streams, words, triton.next_power_of_2(streams))
+        _plan[(layout.count,)](slots, streams, words, triton.next_power_of_2(streams))
     lanes = min(_LANES, triton.next_power_of_2(width))
-    _transfer[(n * triton.cdiv(width, lanes), 2 * layer_count)](
+    _transfer[(layout.count * triton.cdiv(width, lanes), 2 * layer_count)](
         pages,
         groups,
         table,
@@ -324,9 +340,9 @@ def _run(pages, groups, table, slots, tails, *, encode, first_layer, layer_count
         tails,
         pages.stride(0),
         first_layer,
-        layers,
+        layout.layers,
         field_bytes,
-        channels,
+        layout.channels,
         width,
         words,
         tail,

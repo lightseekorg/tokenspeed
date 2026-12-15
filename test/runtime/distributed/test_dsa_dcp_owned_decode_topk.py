@@ -39,6 +39,9 @@ and the rider change in place, must select what the eager merge selects
 for the new batch and gather the new riders. All of it holds again on CDNA4
 with the score gather pulling its input from an Iris pull exchange, and with
 the scores merged by the Iris gather-merge, the rider riding it, at bs 16.
+On NVIDIA with an owned-score region, bs 64 (256 rows) gathers only each
+rank's best scores and reads the ranks they cannot vouch for in place, with
+the same selection, rider and replays.
 """
 
 import sys
@@ -166,7 +169,9 @@ def _verify_rows(seq_lens: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return requests, causal
 
 
-def _index_queries(q: torch.Tensor) -> list[tuple[torch.Tensor, torch.Tensor | None]]:
+def _index_queries(
+    q: torch.Tensor, logits_dtype: torch.dtype
+) -> list[tuple[torch.Tensor, torch.Tensor | None]]:
     """The BF16 index query, and the FP8 one with its scales where a
     candidate scorer takes it."""
     from tokenspeed_kernel.ops.quantization import quantize_fp8
@@ -186,6 +191,7 @@ def _index_queries(q: torch.Tensor) -> list[tuple[torch.Tensor, torch.Tensor | N
                 weights=dense_tensor_format(torch.bfloat16),
             ),
             traits={
+                "logits_dtype": logits_dtype,
                 "index_heads": _HEADS,
                 "head_dim": _DIM,
                 "page_size": _PAGE,
@@ -204,7 +210,9 @@ def _assert_same_rows(slots: torch.Tensor, expected: torch.Tensor) -> None:
     )
 
 
-def _worker(rank, degree, rendezvous, pull_exchange, topk_merge):
+def _worker(
+    rank, degree, rendezvous, pull_exchange, topk_merge, owned_topm, logits_dtype
+):
     torch.set_num_threads(1)
     torch.cuda.set_device(rank)
     # Runtime imports may initialize CUDA, so select the rank's device first.
@@ -212,6 +220,7 @@ def _worker(rank, degree, rendezvous, pull_exchange, topk_merge):
 
     from tokenspeed.runtime.distributed.comm_backend.auto import AutoBackend
     from tokenspeed.runtime.distributed.comm_backend.registry import set_global_backend
+    from tokenspeed.runtime.distributed.comm_ops import prepare_small_exchange
     from tokenspeed.runtime.distributed.process_group_manager import (
         process_group_manager,
     )
@@ -220,6 +229,7 @@ def _worker(rank, degree, rendezvous, pull_exchange, topk_merge):
         owned_dsa_topk_fits,
         select_dsa_topk,
         select_owned_dsa_topk,
+        takes_owned_topm,
     )
     from tokenspeed.runtime.layers.attention.dcp.placement import (
         CachePlacement,
@@ -272,6 +282,14 @@ def _worker(rank, degree, rendezvous, pull_exchange, topk_merge):
             backend.iris.install_pull_exchange(group, exchange)
             if merge is not None:
                 backend.iris.install_topk_merge(group, merge)
+        if owned_topm:
+            from tokenspeed_kernel.ops.communication.fabric import gather_fabric_map
+
+            # The one-hop exchange, with a region for 256 rows' scores.
+            gather_fabric_map()
+            assert prepare_small_exchange(
+                group, 1 << 20, 8 << 20, 64 * _Q_LEN * _TOPK * 4, 60 * 10**9
+            )
         kwargs = dict(
             page_size=_PAGE,
             topk=_TOPK,
@@ -292,7 +310,8 @@ def _worker(rank, degree, rendezvous, pull_exchange, topk_merge):
                 causal,
                 placement=placement,
                 page_size=_PAGE,
-                logits_dtype=torch.float32,
+                query_group_size=_Q_LEN,
+                logits_dtype=logits_dtype,
             )
 
         def merged(q, q_scales, weights, plane, table, seq_lens, placement):
@@ -311,7 +330,7 @@ def _worker(rank, degree, rendezvous, pull_exchange, topk_merge):
                 metadata=metadata,
                 q_scales=q_scales,
                 **kwargs,
-                logits_dtype=torch.float32,
+                logits_dtype=logits_dtype,
             )
             slots, lens = local_topk_to_global_slots(
                 local_topk_offsets=offsets,
@@ -331,7 +350,7 @@ def _worker(rank, degree, rendezvous, pull_exchange, topk_merge):
             dist.all_gather_into_tensor(riders, rider)
             return riders
 
-        for bs in (1, 16):
+        for bs in (1, 16, 64) if owned_topm else (1, 16):
             # Every rank derives the same batch from the seed.
             generator = torch.Generator().manual_seed(6100 + 13 * bs)
             seq_list = _requests(bs, generator)
@@ -339,6 +358,10 @@ def _worker(rank, degree, rendezvous, pull_exchange, topk_merge):
             table = _page_table(placed).to(device)
             seq_lens = torch.tensor(seq_list, dtype=torch.int32, device=device)
             rows = bs * _Q_LEN
+            # The best-scores leaves take FP32 scores only.
+            assert takes_owned_topm(rows, _TOPK, group, logits_dtype) == (
+                owned_topm and bs == 64 and logits_dtype == torch.float32
+            )
             # Seeded, so a failure reproduces; rank 0's draw is broadcast.
             torch.manual_seed(6900 + 1000 * degree + 13 * bs)
             keys = torch.randn(
@@ -348,10 +371,17 @@ def _worker(rank, degree, rendezvous, pull_exchange, topk_merge):
             weights = torch.randn(rows, _HEADS, device=device, dtype=torch.bfloat16)
             for tensor in (keys, q, weights):
                 dist.broadcast(tensor, 0)
+            if logits_dtype == torch.bfloat16:
+                # Keep a strict gap at K. Independent local top-k launches
+                # can return tied BF16 candidates in different orders.
+                q.abs_()
+                weights.abs_()
+                keys.abs_()
+                keys.view(-1, _PAGE, _DIM)[table[:, _TOPK // _PAGE :]] = -1
             placement = CachePlacement(_BLOCK, virtual_blocks, group, rank)
             plane = _plane(keys, virtual_blocks, placement, device)
             del keys
-            queries = _index_queries(q)
+            queries = _index_queries(q, logits_dtype)
             for query, scales in queries:
                 metadata = metadata_of(
                     query, weights, plane, table, seq_lens, placement
@@ -421,7 +451,7 @@ def _worker(rank, degree, rendezvous, pull_exchange, topk_merge):
                 torch.testing.assert_close(ridden_counts, counts, rtol=0, atol=0)
                 assert torch.equal(gathered, gathered_riders(rider))
 
-        # Capture a forward's build and owned selection at bs 16, as a
+        # Capture a forward's build and owned selection at the last bs, as a
         # decode graph holds them, its rider riding along, and replay it
         # for other batches and riders.
         query, scales = queries[-1]
@@ -445,8 +475,9 @@ def _worker(rank, degree, rendezvous, pull_exchange, topk_merge):
 
         for _ in range(2):
             step()
-        torch.cuda.synchronize()
-        dist.barrier(group=coordination)
+            # Peers read each rank's owned scores until they move on, as the value exchange ensures in a forward.
+            torch.cuda.synchronize()
+            dist.barrier(group=coordination)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, stream=torch.cuda.Stream()):
             gathered = step()
@@ -485,29 +516,37 @@ def _worker(rank, degree, rendezvous, pull_exchange, topk_merge):
         dist.destroy_process_group()
 
 
-# NCCL at two and four ranks, the pull exchange at two and at K3.1's eight,
-# then the gather-merge beside it.
+# NCCL at two and four ranks, with and without the owned-score region, the
+# pull exchange at two and at K3.1's eight, then the gather-merge beside it.
 @pytest.mark.parametrize(
-    "degree,pull_exchange,topk_merge",
+    "degree,pull_exchange,topk_merge,owned_topm,logits_dtype",
     [
-        (2, False, False),
-        (4, False, False),
-        (2, True, False),
-        (8, True, False),
-        (2, True, True),
-        (8, True, True),
+        (2, False, False, False, torch.float32),
+        (2, False, False, False, torch.bfloat16),
+        (4, False, False, False, torch.float32),
+        (2, False, False, True, torch.float32),
+        (2, False, False, True, torch.bfloat16),
+        (4, False, False, True, torch.float32),
+        (2, True, False, False, torch.float32),
+        (8, True, False, False, torch.float32),
+        (2, True, True, False, torch.float32),
+        (8, True, True, False, torch.float32),
     ],
 )
 def test_owned_decode_topk_is_each_ranks_share_of_the_merge(
-    tmp_path, degree, pull_exchange, topk_merge
+    tmp_path, degree, pull_exchange, topk_merge, owned_topm, logits_dtype
 ):
     from tokenspeed_kernel.platform import ArchVersion, current_platform
 
     if not torch.cuda.is_available() or torch.cuda.device_count() < degree:
         pytest.skip(f"requires {degree} GPUs")
     platform = current_platform()
+    if logits_dtype == torch.bfloat16 and not platform.is_blackwell:
+        pytest.skip("BF16 indexer logits require Blackwell")
     if pull_exchange and not platform.is_cdna4:
         pytest.skip("Iris pull exchanges run on CDNA4")
+    if owned_topm and not platform.is_nvidia:
+        pytest.skip("owned-score regions belong to the NVIDIA one-hop exchange")
     if not platform.is_cdna4 and not (
         platform.is_nvidia
         and ArchVersion(10, 0) <= platform.arch_version <= ArchVersion(10, 7)
@@ -515,7 +554,14 @@ def test_owned_decode_topk_is_each_ranks_share_of_the_merge(
         pytest.skip("the owned selection runs on CDNA4, SM100, SM103, and SM107")
     mp.spawn(
         _worker,
-        args=(degree, f"file://{tmp_path / 'rendezvous'}", pull_exchange, topk_merge),
+        args=(
+            degree,
+            f"file://{tmp_path / 'rendezvous'}",
+            pull_exchange,
+            topk_merge,
+            owned_topm,
+            logits_dtype,
+        ),
         nprocs=degree,
         join=True,
     )

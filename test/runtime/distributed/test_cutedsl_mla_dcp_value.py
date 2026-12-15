@@ -131,6 +131,7 @@ def _prepare_value_tail(group: tuple[int, ...], rows: int) -> "DcpValueTail":
         decode_rows=rows,
         float_words=False,
         pull_bytes=0,
+        score_pull_bytes=0,
     )
     return comm._VALUE_TAILS[group]
 

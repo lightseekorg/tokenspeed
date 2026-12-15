@@ -251,17 +251,17 @@ The caller owns all device buffers, including table storage. Each operation
 uses the current stream. Complete a write before publishing its slot and
 retain the writer's table and any raw tail until the last reader finishes.
 
-* `kv_byte_histogram` **adds** one count per byte to an int64 tensor shaped
+* `kv_byte_histogram` **adds** one count per byte to an `int64` tensor shaped
   `[2, layers, channels, 256]`. Zero the counts before the first batch.
-* `huffman_lookups` builds CPU int32 tables from right-aligned uint16 codes and
-  uint8 widths, with one complete prefix code per group. Each encoding entry
+* `huffman_lookups` builds CPU `int32` tables from right-aligned `uint16` codes and
+  `uint8` widths, with one complete prefix code per group. Each encoding entry
   stores the length above bit 15 and the code below it. Each 11-bit lookup
   yields the length above bit 7 and the symbol below it.
 * `huffman_encode` writes a slot and, on overflow, a raw tail.
   `huffman_decode` restores both keys and values in the requested layer range.
   It leaves the other layers untouched.
 
-A uint8 page has shape `[2, layers, tokens, channels]` in contiguous K then V
+A `uint8` page has shape `[2, layers, tokens, channels]` in contiguous K then V
 order. The leading batch dimension may have a larger stride. Channel groups
 have shape `[2, layers, channels]`. The group IDs, tables and stored pages are
 trusted inputs and must belong to the same pool. All buffers are disjoint.
@@ -270,14 +270,14 @@ Pages and slots use 64-bit base offsets. The kernels allocate no GPU tensors.
 Each layer of keys or values forms an independent field. A field of B bytes
 uses W = ceil(B / 512) streams. Stream j codes positions j, j + W, ... in
 most-significant-bit order with zero padding to a 32-bit word. The first
-int32 in a slot is the total number of used words, followed by the start
+`int32` in a slot is the total number of used words, followed by the start
 word of each stream relative to the slot base. The directory doubles as
 temporary space for the length scan. The slot must hold the directory, and
 one page must fit a single scan with at most 65,535 streams.
 
 A zero first word marks raw storage. All bytes after that word hold the
 beginning of the page, up to the page size. For slots shaped `[pages, words]`,
-reserve contiguous uint8 tails of shape
+reserve contiguous `uint8` tails of shape
 `[pages, max(0, page_bytes - 4 * (words - 1))]`. Only raw pages use them.
 This representation has no embedded pointers or device-specific addresses.
 

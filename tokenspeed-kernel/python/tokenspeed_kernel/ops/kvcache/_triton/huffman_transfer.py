@@ -74,26 +74,26 @@ def _fields(
 def triton_huffman_fields(
     pages, arena, fields, pairs, *, first_layer, layer_count, gather
 ):
-    n, layers, tokens, channels, _ = _layout(pages)
+    layout = _layout(pages)
     if (
         not pages.is_contiguous()
-        or not 0 <= first_layer < first_layer + layer_count <= layers
+        or not 0 <= first_layer < first_layer + layer_count <= layout.layers
     ):
         raise ValueError("invalid packed pages or layer range")
     _check(arena, torch.uint8, (arena.numel(),), pages.device)
-    _check(fields, torch.int64, (2, layers, 2), pages.device)
+    _check(fields, torch.int64, (2, layout.layers, 2), pages.device)
     _check(pairs, torch.int64, (len(pairs), 2), pages.device)
-    if not n or not len(pairs) or n % len(pairs):
+    if not layout.count or not len(pairs) or layout.count % len(pairs):
         raise ValueError("expected whole cache blocks")
-    size = tokens * channels
-    _fields[(n * triton.cdiv(size, 1024), 2 * layer_count)](
+    size = layout.tokens * layout.channels
+    _fields[(layout.count * triton.cdiv(size, 1024), 2 * layer_count)](
         arena,
         fields,
         pairs,
         pages,
         first_layer,
-        layers,
-        n // len(pairs),
+        layout.layers,
+        layout.count // len(pairs),
         size,
         gather,
         1024,
@@ -262,25 +262,25 @@ def triton_huffman_host(
             or host.stride(0) < host[0].numel()
         ):
             raise ValueError("expected nonoverlapping pinned Host rows")
-    n, layers, tokens, channels, size = _layout(pages)
+    layout = _layout(pages)
     device = pages.device
-    width = triton.cdiv(tokens * channels, _STREAM_BYTES)
-    streams = 2 * layers * width
+    width = triton.cdiv(layout.tokens * layout.channels, _STREAM_BYTES)
+    streams = 2 * layout.layers * width
     if (
-        n != len(pairs) * parts
-        or not 0 <= first_layer < first_layer + layer_count <= layers
-        or (write and layer_count != layers)
+        layout.count != len(pairs) * parts
+        or not 0 <= first_layer < first_layer + layer_count <= layout.layers
+        or (write and layer_count != layout.layers)
         or words < 1 + streams
         or streams > 65535
-        or tail != size - 4 * (words - 1)
+        or tail != layout.page_bytes - 4 * (words - 1)
     ):
         raise ValueError("inconsistent Host page layout or layer range")
-    if device.type != "cuda" or not n or max(tail, words * 4) > 2**31 - 1024:
+    if device.type != "cuda" or not layout.count or max(tail, words * 4) > 2**31 - 1024:
         raise ValueError("invalid device workspace")
     _check(pairs, torch.int64, (len(pairs), 2), device)
-    _check(tail_ids, torch.int32, (n,), device)
-    _check(slots, torch.int32, (n, words), device)
-    _check(tails, torch.uint8, (n, tail), device)
+    _check(tail_ids, torch.int32, (layout.count,), device)
+    _check(slots, torch.int32, (layout.count, words), device)
+    _check(tails, torch.uint8, (layout.count, tail), device)
     platform = current_platform()
     args = (
         pairs,
@@ -298,18 +298,18 @@ def triton_huffman_host(
     )
     if write:
         span = triton.cdiv(words * 4, 1024) + triton.cdiv(tail, 1024)
-        _store[(n * span,)](*args, 1024)
+        _store[(layout.count * span,)](*args, 1024)
     else:
         # Each stream can use up to eleven bits per byte, rounded to words.
         max_bytes = layer_count * width * triton.cdiv(_STREAM_BYTES * 11, 32) * 4
         span = triton.cdiv(max_bytes, 2048)
-        _load[(n * span, 2)](
+        _load[(layout.count * span, 2)](
             *args,
             first_layer,
             layer_count,
             span,
-            tokens * channels,
-            layers,
+            layout.tokens * layout.channels,
+            layout.layers,
             width,
             2048,
         )

@@ -48,6 +48,10 @@ std::optional<WriteBackOperation> TierTransferManager::StartPendingStores(StoreS
     ProfileSpan profile_span{"TierTransferManager::StartPendingStores"};
     _assert(cause == HostStoreCause::kPublication || cause == HostStoreCause::kFinish,
             "only publication and finish drain the pending-store queue");
+    // Called every plan and at every finish: skip collecting the in-flight keys when nothing is queued.
+    if (!coordinator_.Host().HasPendingStores()) {
+        return std::nullopt;
+    }
     WriteBackStats& stats = write_back_stats_[static_cast<std::size_t>(cause)];
     // Keys already travelling: every ticket of every in-flight write-back
     // whose ACK publishes it -- an eviction write-back's key may never be
@@ -155,6 +159,9 @@ TierTransferManager::StoreSources TierTransferManager::acquireStoreSources(
 
 std::vector<SharedL2WriteOperation> TierTransferManager::StartSharedL2Writes(const SharedL2Config& limits) {
     ProfileSpan profile_span{"TierTransferManager::StartSharedL2Writes"};
+    if (!coordinator_.Host().HasPendingStores()) {
+        return {};
+    }
     WriteBackStats& stats = write_back_stats_[static_cast<std::size_t>(HostStoreCause::kPublication)];
     std::unordered_set<CacheKey, CacheKeyHash> storing_keys;
     for (const auto& [op_id, write] : shared_l2_writes_) {
@@ -362,7 +369,8 @@ std::optional<WriteBackOperation> TierTransferManager::StartEvictionStores() {
             in_flight = std::make_shared<StoreInFlight>();
         }
         transfers.push_back(CacheTransfer{.group_id = member.key.group_id,
-                                          .source_page = allocator.ResolveDeviceCacheBlockId(member.device_location),
+                                          .source_page = coordinator_.Store().DevicePool().ResolveCacheBlockId(
+                                              member.key.group_id, member.device_location),
                                           .destination_page = allocator.ResolveCacheBlockId(*destination),
                                           .content_hash = member.key.content_hash.ToString(),
                                           .page_offset = member.key.page_offset});

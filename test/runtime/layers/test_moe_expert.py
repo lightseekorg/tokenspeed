@@ -183,6 +183,9 @@ def test_moe_layer_builds_ep8_local_expert_partition(
     assert layer.ep_size == 8
     assert layer.activation_situ_beta == 4.0
     assert layer.activation_situ_linear_beta == 25.0
+    # Kimi K3 experts are bias-free: the fields exist and are None.
+    assert layer.w13_weight_bias is None
+    assert layer.w2_weight_bias is None
     assert captured["spec"].num_local_experts == 112
     assert captured["plan"]["a2a_backend"] == "none"
     assert captured["spec"].a2a_backend == "none"

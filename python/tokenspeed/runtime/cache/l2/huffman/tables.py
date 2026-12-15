@@ -40,10 +40,8 @@ def _lengths(counts: np.ndarray) -> np.ndarray:
     level = leaves
     for _ in range(MAX_BITS - 1):
         # Two adjacent items at this depth cost one item at the next depth.
-        pairs = (
-            (a[0] + b[0], a[1] + b[1])
-            for a, b in zip(level[::2], level[1::2], strict=False)
-        )
+        items = iter(level)
+        pairs = ((a[0] + b[0], a[1] + b[1]) for a, b in zip(items, items, strict=False))
         level = list(merge(leaves, pairs, key=lambda item: item[0]))
     symbols = [s for _, package in level[: 2 * _SYMBOLS - 2] for s in package]
     return np.bincount(symbols, minlength=_SYMBOLS).astype(np.uint8)

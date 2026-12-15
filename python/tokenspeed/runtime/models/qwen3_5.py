@@ -1423,22 +1423,6 @@ class Qwen3_5ForConditionalGeneration(BaseCausalLM):
     def get_input_embeddings(self):
         return self.model.embed_tokens
 
-    def set_eagle3_layers_to_capture(self, layer_ids: list[int] | None = None) -> None:
-        # Id i is tapped entering layer i + 1, and id num_layers at the final norm.
-        if layer_ids is not None:
-            num_layers = len(self.model.layers)
-            invalid = [
-                val
-                for val in layer_ids
-                if not (0 <= val < num_layers - 1 or val == num_layers)
-            ]
-            if invalid:
-                raise ValueError(
-                    f"Qwen3.5 EAGLE3 target layer ids must be in [0, {num_layers - 2}] "
-                    f"or {num_layers} (the final norm); got {invalid}."
-                )
-        super().set_eagle3_layers_to_capture(layer_ids)
-
     @override
     def prepare_model_kwargs(
         self, ctx: ForwardContext, input_ids: torch.Tensor, kwargs: dict[str, Any]

@@ -92,7 +92,7 @@ def _advance(scheduler, event):
     scheduler.advance(batch)
 
 
-def _exercise(*, compressed_prefix: bool):
+def _exercise(*, compressed_prefix: bool, chunk_blocks: int | None):
     from tempfile import TemporaryDirectory
 
     import numpy as np
@@ -206,7 +206,9 @@ def _exercise(*, compressed_prefix: bool):
         with TemporaryDirectory() as folder:
             path = Path(folder) / "table.npz"
             calibrate(pages, groups_per_kind=1).save(path)
-            settings = HuffmanSettings(packing=3, tail_count=4, table_path=str(path))
+            settings = HuffmanSettings(
+                packing=3, tail_count=4, table_path=str(path), chunk_blocks=chunk_blocks
+            )
             config = settings.resolve(
                 combine_cache_transfer_layouts(target, draft, group_ids=("kv", "aux")),
                 specs,
@@ -367,7 +369,7 @@ def _exercise(*, compressed_prefix: bool):
     not torch.cuda.is_available() or torch.version.hip is not None,
     reason="memory saver subprocess requires CUDA preload hooks",
 )
-@pytest.mark.parametrize("storage", ["raw", "huffman"])
+@pytest.mark.parametrize("storage", ["raw", "huffman", "huffman_chunked"])
 def test_mixed_prefix_release_and_resume(storage):
     import torch_memory_saver
 
@@ -378,4 +380,8 @@ def test_mixed_prefix_release_and_resume(storage):
 
 
 if __name__ == "__main__":
-    _exercise(compressed_prefix=sys.argv[1] == "huffman")
+    # With one block of scratch the two-block copy must reuse it on both streams.
+    _exercise(
+        compressed_prefix=sys.argv[1] != "raw",
+        chunk_blocks=1 if sys.argv[1] == "huffman_chunked" else None,
+    )
