@@ -14,6 +14,11 @@ per-thread addition order, including when no tokens are cut. Its aligned
 read loop is unrolled to issue independent loads earlier; it does not skip
 renormalization or change the reduction tree.
 
+The Top-P radix passes accumulate each bucket's mantissas with 32-bit shared
+memory atomics. Each wrap of the low word increments the high word once.
+The two words are read together only after the CTA barrier, so the global
+histogram still receives the exact 64-bit sum.
+
 The multi-block Top-K radix pass publishes each CTA's histogram updates before
 thread 0 increments `finished_block_cnt`. Every writer executes a device fence,
 then all threads meet at a CTA barrier before that completion notification.

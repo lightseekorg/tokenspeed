@@ -2722,10 +2722,16 @@ def test_flashinfer_qsa_runner_reuses_one_high_watermark_buffer(
 def test_qsa_sparse_attention_flashinfer_fa2_supports_graph_replay(
     device: str,
     cache_dtype: torch.dtype,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     platform = current_platform()
     if not platform.is_nvidia or platform.arch_version < ArchVersion(9, 0):
         pytest.skip("graph test requires FlashInfer FA2 on Hopper or newer")
+    import tokenspeed_kernel.ops.attention.qsa._flashinfer.runner as runner_module
+
+    # Keep the captured two-row capacity local to this test.
+    monkeypatch.setattr(runner_module, "_runners", {})
+
     torch.manual_seed(97)
     cache_slots, width = 4096, 2051
     q = torch.randn(1, 6, 256, device=device, dtype=torch.bfloat16)

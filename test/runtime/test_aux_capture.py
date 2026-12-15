@@ -92,8 +92,6 @@ class _DeferredReduceLayer:
             final_norm=lambda hidden, residual, ctx, norm: (hidden, None),
         )
         self.comm_manager = comm
-        self.branch_comm = [comm, comm]
-        self.final_norm_comm = comm
         self.input_stream: torch.Tensor | None = None
 
     def __call__(self, positions, hidden_states, ctx, residual, aux_hidden_states=None):
@@ -567,6 +565,7 @@ def test_capture_is_accepted_where_forward_returns_taps(model_cls):
     [
         DeepseekV3ForCausalLM,
         GlmMoeDsaForCausalLM,
+        LongcatFlashForCausalLM,
         Qwen3_5ForConditionalGeneration,
         Qwen3_5MoeForCausalLM,
     ],
@@ -604,23 +603,6 @@ def test_capture_refuses_ids_no_layer_outputs(model_cls, draft):
     with pytest.raises(ValueError, match=f"{draft} target layer ids must be unique"):
         set_layers([1, 1])
     assert "layers_to_capture" not in vars(lm.model)
-
-
-@pytest.mark.parametrize("draft", ["EAGLE3", "DFLASH"])
-def test_longcat_refuses_the_last_layer_its_loop_never_taps(draft):
-    lm = _bare(LongcatFlashForCausalLM)
-    lm.model.layers = nn.ModuleList(nn.Identity() for _ in range(4))
-    set_layers = {
-        "EAGLE3": lm.set_eagle3_layers_to_capture,
-        "DFLASH": lm.set_dflash_layers_to_capture,
-    }[draft]
-
-    with pytest.raises(ValueError, match=r"not the final norm; got ids \[3\]"):
-        set_layers([0, 3])
-
-    set_layers([2, 0])
-
-    assert lm.model.layers_to_capture == [1, 3]
 
 
 if __name__ == "__main__":
