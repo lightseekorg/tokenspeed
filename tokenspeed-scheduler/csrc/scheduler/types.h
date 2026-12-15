@@ -142,7 +142,7 @@ struct SchedulerConfig {
 
     // How long a pinned Host store (a write-through publication or finish,
     // StoreSourceGuard::kPinnedUntilAck) may wait in the scheduler before a
-    // plan carries it (docs/design/scheduler.md §3.1). A decode-only plan
+    // plan carries it (docs/design/scheduler.md §2). A decode-only plan
     // holds it back, since a launched copy costs the decode step a fixed
     // amount whatever its size; the next plan that already carries cache work
     // or an extend emits every held store in one batch. Required exactly when

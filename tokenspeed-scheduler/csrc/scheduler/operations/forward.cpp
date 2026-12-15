@@ -922,7 +922,7 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
         // compaction are in flight, and only fall back to a cold start when
         // quiescent so the cached checkpoint can be evicted to fund slot 1.
         if (!admission && !others_hold_pages && !must_complete && coordinator_.NumStateGroups() > 0 && had_state_hit &&
-            lone_requests_.QuiescentForFirstChunk() && !coordinator_.LastAdmissionShortfall().L1MappedHostOnly()) {
+            !coordinator_.LastAdmissionShortfall().L1MappedHostOnly() && lone_requests_.QuiescentForFirstChunk()) {
             if (std::optional<ColdFirstChunkAdmission> cold_admission = tryAdmitLoneFirstChunkWithoutPrefixHit(
                     plan, *request, source, tables, unyielded_budget, decode_input_tokens, kv_token_limit, yield_tokens,
                     headroom, state_checkpoint)) {
@@ -1874,13 +1874,15 @@ void Scheduler::maybeRetractForCapacity(AdmissionFeedback& feedback, PlanBuild& 
     // eviction write-backs -- hold nothing and gate nothing; an in-flight
     // restore gates nothing because its request is Restoring, invisible to
     // chooseVictim.) A pinned store the scheduler still holds
-    // (held_write_backs_) has no copy out to land: the round then decides as
-    // if it could retract, and where it would retract it emits every held
-    // store instead (emit_held_, below), so the retry after their ACK sees
-    // the pages they release. A round that would not retract anyway keeps
-    // holding them.
-    const bool pinned_stores_in_flight = tier_transfers_.HasPinnedStoresInFlight();
-    if (tier_transfers_.HasLoadBacksInFlight() || (pinned_stores_in_flight && held_write_backs_.empty())) {
+    // (held_write_backs_) has no copy out yet, and it pins exactly the kind
+    // of pages the blocker waits for (a finish's decode pages, blocks a
+    // sliding window let go): every capacity-blocked round emits them all
+    // (emit_held_), whatever it decides below, so their ACK lands and the
+    // retry follows as it would had they gone out when they started. Their
+    // tickets are in flight already, so the round then defers retraction
+    // like any other pinned store's.
+    emit_held_ |= !held_write_backs_.empty();
+    if (tier_transfers_.HasLoadBacksInFlight() || tier_transfers_.HasPinnedStoresInFlight()) {
         return;
     }
     ProfileSpan profile_span{"Scheduler::maybeRetractForCapacity"};
@@ -2023,12 +2025,6 @@ void Scheduler::maybeRetractForCapacity(AdmissionFeedback& feedback, PlanBuild& 
             } else if (!empty_round || !decode_left) {
                 return;
             }
-        }
-        if (pinned_stores_in_flight) {
-            // The first pass would retract or abort here; nothing has changed
-            // yet. The held stores go out with this plan instead.
-            emit_held_ = true;
-            return;
         }
         // A victim nobody can image, or one retractVictim refuses after
         // publishing, is aborted: the last resort frees its pages all the same.

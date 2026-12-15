@@ -1563,9 +1563,10 @@ the flags are not given) a decode-only plan keeps its pinned stores in
 `held_write_backs_`, and the next plan that has an extend, a stream-ordered
 store, an image, a load-back, a restore or a state commit emits every held
 store in its one `WriteBackBatch`. So does a plan with no forward (an idle,
-paused or frozen round), a gate a held store refused during the build (below
-and §1.4), the plan at which the oldest held store is `max_plans` plans old,
-and the plan at which the held stores reach `max_blocks` transfers. The
+paused or frozen round), a capacity-blocked round (below), a lone-request
+compaction a pinned store refused (§1.4), the plan at which the oldest held
+store is `max_plans` plans old, and the plan at which the held stores reach
+`max_blocks` transfers. The
 decision reads plan and transfer counts only, so mirrored ranks agree; both
 caps 0 emits every store in the plan that started it. The queue still drains
 every plan: a held store's ticket is taken when it starts, so its sources are
@@ -1600,11 +1601,14 @@ writing pages its admission owns, and the victim policy cannot see that write.
 And an in-flight *pinned* store: it holds Device capacity the ack returns by
 itself, so retracting anyone for that capacity would be the thrash of §4 — the
 blocked admission retries against the released pins next round instead. A
-pinned store the scheduler still holds has no ack coming: while one exists the
-round decides as if it could retract, and where it would retract or abort it
-changes nothing and emits every held store in its plan instead (`emit_held_`),
-so the ack lands and the retry follows a plan later. A round that would not
-retract anyway keeps holding them.
+pinned store the scheduler still holds has no ack coming yet, and it pins the
+very pages a blocked admission waits for (a finish's decode pages, blocks a
+sliding window let go), so every capacity-blocked round with no prefill
+progress emits every held store in its plan (`emit_held_`), whether or not it
+would retract; their tickets are in flight, so the gate then defers
+retraction as for any pinned store. So no held store stays held past the
+first round a blocked admission waits in: a finish's store, started between
+plans, goes out in the same plan it would have without the hold.
 Stream-ordered stores — both legs of an image, and eviction write-backs —
 hold nothing and gate nothing, and an in-flight restore gates nothing: its
 request is `Restoring`, invisible to `chooseVictim`.
@@ -2512,10 +2516,10 @@ must use matching contracts; releases follow the sequence in AGENTS.md.
   debug victim sitting the round out stays offered), and in a lone-request
   compaction's plan not one whose blocks the plan's copies or zeroing still
   fill (1.4); an in-flight load-back or an in-flight pinned store defers all
-  retraction, and a plan that would retract but for a held pinned store emits
-  the held stores; stream-ordered stores and in-flight restores defer nothing. A
-  victim that would serve nobody is not retracted, and a round with no room
-  left for the grant retracts nobody. A victim whose image does not fit is
+  retraction, and a capacity-blocked plan emits every held pinned store;
+  stream-ordered stores and in-flight restores defer nothing. A victim that
+  would serve nobody is not retracted, and a round with no room left for the
+  grant retracts nobody. A victim whose image does not fit is
   aborted through `onImageDoesNotFit` and nowhere else; the debug knob aborts
   only a victim whose image is refused after its publication, and leaves one
   its probe refuses running with nothing published.

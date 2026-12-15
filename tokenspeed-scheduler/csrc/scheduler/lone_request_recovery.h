@@ -93,8 +93,8 @@ public:
     // Whether no Device-pinning transfer or compaction is in flight against a
     // lone first chunk's pages: a failed admission then cannot become
     // admissible merely by waiting for an in-flight transfer ACK or compaction.
-    // Asked only where a compaction or a cold start is wanted: a refusal by a
-    // pinned store is recorded (PinnedStoreRefusedInPlan).
+    // Ask it last, where a compaction or a cold start is otherwise allowed: a
+    // refusal by a pinned store is recorded (PinnedStoreRefusedInPlan).
     bool QuiescentForFirstChunk();
     // Compactions that moved a block, and the blocks they moved (accounting
     // only; LoneRequestAdmission).

@@ -1196,14 +1196,19 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
     // holds them back, and the next plan that pays for cache work anyway --
     // an extend, a stream-ordered store, an image, a load-back, a restore or
     // a state commit -- emits them all in one batch. So does a plan with no
-    // forward (an idle, paused or frozen round), a gate a held store refused
-    // during this build (emit_held_: the capacity retraction or lone-request
-    // compaction waits for their ACK), and either cap. The decision reads
-    // plan counts and transfer counts only, so every mirrored rank agrees.
+    // forward (an idle, paused or frozen round), a plan whose build met a
+    // capacity blocker or a lone-request compaction a pinned store refused
+    // (emit_held_: either waits for their ACK), and either cap. The decision
+    // reads plan counts and transfer counts only, so every mirrored rank
+    // agrees.
     // Their tickets were taken when they started: the Device sources stay
     // pinned and later stores skip their keys, so no transfer repeats in the
     // plan that emits them.
     if (!held_write_backs_.empty()) {
+        // A refused compaction leaves its lone request unforwarded, so today
+        // its plan has no forward or only other admissions' extends and emits
+        // anyway; the record keeps the compaction from waiting out the age
+        // cap should a lone request's plan ever carry a decode.
         emit_held_ |= lone_requests_.PinnedStoreRefusedInPlan();
         const bool holds = config_.HoldsPinnedHostStores() && *config_.host_store_hold_max_plans > 0;
         const bool emit = !holds || !builds_work || builds_extends || emit_held_ || !write_back_operations.empty() ||

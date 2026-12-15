@@ -1102,13 +1102,14 @@ private:
     bool forward_allowed_{true};
     // Pinned Host stores no plan has carried yet: finishes' stores started
     // between plans and the publications decode-only plans held back
-    // (NextExecutionPlan, docs/design/scheduler.md §3.1). Their tickets are in
+    // (NextExecutionPlan, docs/design/scheduler.md §2). Their tickets are in
     // flight from the first, so later stores skip their keys and the gates on
     // pinned stores (maybeRetractForCapacity, lone-request compaction) see
     // them. held_since_plan_ is the plan_calls_ value when the oldest was
     // started (empty when nothing is held), held_blocks_ their transfers, and
-    // emit_held_ is set by a gate the held stores refused during this plan's
-    // build: that plan emits them, so the ACK the gate waits for can land.
+    // emit_held_ is set during this plan's build by a capacity blocker
+    // (maybeRetractForCapacity) or a compaction a pinned store refused: that
+    // plan emits them, so the ACK the blocked admission waits for can land.
     std::vector<WriteBackOperation> held_write_backs_;
     std::optional<std::int64_t> held_since_plan_{};
     std::size_t held_blocks_{0};
