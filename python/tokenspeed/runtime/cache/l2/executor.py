@@ -74,6 +74,7 @@ from tokenspeed_kernel.platform import current_platform
 
 from tokenspeed.runtime.cache.host_allocation import (
     HOST_BUFFER_ALIGNMENT_BYTES,
+    host_prefault_share,
     host_register_enabled,
     pages_on_node,
     registered_host_bytes,
@@ -289,6 +290,22 @@ def _min_over_ranks(value: int, cpu_group) -> int:
     return int(tensor.item())
 
 
+def _ranks_on_numa_node(numa_node: int | None, nprocs_per_node: int, cpu_group) -> int:
+    """Count ranks bound to this NUMA node on this host only."""
+    if cpu_group is None or nprocs_per_node == 1:
+        return nprocs_per_node
+    # Even ranks without a NUMA binding must join the collective. World
+    # ranks are contiguous by host and NUMA IDs repeat on different hosts.
+    local = torch.tensor(
+        [numa_node if numa_node is not None else -1], dtype=torch.int64
+    )
+    nodes = torch.empty(torch.distributed.get_world_size(cpu_group), dtype=torch.int64)
+    torch.distributed.all_gather_into_tensor(nodes, local, group=cpu_group)
+    rank = torch.distributed.get_rank(cpu_group)
+    start = rank - rank % nprocs_per_node
+    return int((nodes[start : start + nprocs_per_node] == local).sum().item())
+
+
 def allocate_blob_arena(
     rows: int, nbytes: int, *, numa_node: int | None
 ) -> torch.Tensor:
@@ -336,8 +353,9 @@ class HostCacheExecutor:
             host_size_gb: L2 size in decimal gigabytes; overrides the ratio
                 when positive. Alignment may reduce whole blocks to avoid a
                 larger pinned bucket; one that exceeds Host memory is refused.
-            host_register_chunk_bytes: L2 registration chunk bytes; zero uses PyTorch.
-            host_register_serialize: Whether to serialize L2 registration across workers.
+            host_register_chunk_bytes: L2 and snapshot registration chunk bytes.
+                Zero uses PyTorch.
+            host_register_serialize: Serialize both pools' registrations across workers.
             snapshot_pool: The retraction snapshot pool's knobs as
                 ``ServerArgs`` resolved them, sized here against this
                 rank's layout (``resolve_retraction_pool``); a disabled
@@ -450,6 +468,26 @@ class HostCacheExecutor:
             raise ValueError("Chunked Host registration requires NVIDIA CUDA L2")
         if host_register_serialize and not chunked_registration:
             raise ValueError("Serialized registration requires a positive chunk size")
+        # A GPU's stores to the other node's pages are several times slower and stall its kernels.
+        host_node = (
+            host_memory.host_numa_node(torch.cuda.current_device())
+            if self.layout.buffers[0].device.type == "cuda"
+            else None
+        )
+        if chunked_registration:
+            numa_ranks = _ranks_on_numa_node(
+                host_node, nprocs_per_node, world_cpu_group
+            )
+            # NUMA-bound mappings check the remaining memory again under
+            # the prefault lock. Budget both pools before either is pinned.
+            if host_node is not None:
+                prefault = host_prefault_share(
+                    numa_node=host_node,
+                    ranks_on_numa_node=numa_ranks,
+                    nprocs_per_node=nprocs_per_node,
+                )
+                if prefault is not None and prefault[0] < share_bytes:
+                    share_bytes, share_source = prefault
         align_host_buffer = l2_tier and (
             chunked_registration
             or block_alignment > 1
@@ -460,8 +498,12 @@ class HostCacheExecutor:
             if align_host_buffer and not chunked_registration
             else 0
         )
-        # Size each buffer using the effective pinned allocator configuration.
-        pool_pinned_bytes = pinned_host_bytes(snapshot_bytes) + pinned_host_bytes(
+        # The L2 and snapshot page pools share a registration policy. The
+        # separate slot-state arena always uses the PyTorch pinned allocator.
+        page_pool_reservation = (
+            registered_host_bytes if chunked_registration else pinned_host_bytes
+        )
+        pool_pinned_bytes = page_pool_reservation(snapshot_bytes) + pinned_host_bytes(
             arena_bytes
         )
         aligned_l2_blocks = host_lcm_blocks
@@ -525,9 +567,7 @@ class HostCacheExecutor:
                 f"--kvstore-ratio {host_ratio} asks for more. The "
                 f"{nprocs_per_node} ranks of a node pin Host memory together, "
                 "under the pinned allocator settings; this rank's share "
-                f"is {share_bytes / 1e9:.2f} GB (the node's available Host "
-                f"memory, from {share_source}, over its ranks, less "
-                f"{host_headroom_bytes / 1e9:.2f} GB headroom each)"
+                f"is {share_bytes / 1e9:.2f} GB after headroom (from {share_source})"
             )
             host_lcm_blocks = fitting_l2_blocks
         # The ranks' mirrored schedulers share one page count per Host tier,
@@ -574,18 +614,20 @@ class HostCacheExecutor:
         )
         l2_bytes = host_lcm_blocks * host_lcm_block_bytes
         # Both tiers count against the one check, at the sizes they pin.
-        l2_allocation_bytes = l2_bytes + alignment_padding
-        l2_pinned_bytes = (
-            registered_host_bytes(l2_bytes)
-            if chunked_registration
-            else pinned_host_bytes(l2_allocation_bytes)
-        )
+        l2_pinned_bytes = page_pool_reservation(l2_bytes + alignment_padding)
         check_host_memory(
             l2_pinned_bytes + pool_pinned_bytes,
             share_bytes=share_bytes,
             share_source=share_source,
             purpose="the compact Host cache",
         )
+        if chunked_registration and fitting_l2_blocks < host_lcm_blocks:
+            # A peer failed its local budget check. Do not pin on the
+            # remaining ranks when even one block or an explicit size fails.
+            raise ValueError(
+                f"Not enough Host memory on every rank for {host_lcm_blocks} "
+                f"Host L2 blocks. The tightest rank fits {fitting_l2_blocks}."
+            )
         logger.info(
             f"Host pinned memory budget: L2 payload={l2_bytes / 1e9:.2f} GB, "
             f"L2 reservation={l2_pinned_bytes / 1e9:.2f} GB, "
@@ -593,12 +635,6 @@ class HostCacheExecutor:
             f"rank share={share_bytes / 1e9:.2f} GB"
         )
 
-        # A GPU's stores to the other node's pages are several times slower and stall its kernels.
-        host_node = (
-            host_memory.host_numa_node(torch.cuda.current_device())
-            if self.layout.buffers[0].device.type == "cuda"
-            else None
-        )
         self.host_storage: HostCacheStorage | None = None
         self.block_owners: BlockOwnerTranslation | None = None
         self._transfer_geometry = None
@@ -640,8 +676,8 @@ class HostCacheExecutor:
                     num_host_lcm_blocks=snapshot_lcm_blocks,
                     block_alignment=block_alignment,
                     align_host_buffer=False,
-                    register_chunk_bytes=0,
-                    register_serialize=False,
+                    register_chunk_bytes=host_register_chunk_bytes,
+                    register_serialize=host_register_serialize,
                     numa_node=host_node,
                 )
             self.snapshot_block_owners = BlockOwnerTranslation.for_host_pool(

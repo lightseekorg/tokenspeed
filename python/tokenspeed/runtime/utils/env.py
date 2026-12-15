@@ -443,11 +443,6 @@ class Envs:
     # fails at startup instead of silently turning the simulation off.
     TOKENSPEED_SPEC_SIMULATED_ACCEPT_LEN = EnvStr("")
     TOKENSPEED_ENABLE_TORCH_INFERENCE_MODE = EnvBool(True)
-    TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY = EnvBool(True)
-    # Deprecated alias for Ascend deployments that predate the shared switch.
-    TOKENSPEED_NPU_NUMA_AWARE_WORKER_AFFINITY = EnvBool(True)
-    TOKENSPEED_NPU_CPU_RESERVE_PERCENT = EnvInt(20)
-    TOKENSPEED_NPU_CPU_TOPOLOGY_PATH = EnvStr(None)
     TOKENSPEED_REQUEST_CONVERSION_WORKERS = EnvInt(8)
 
     # Qwen cache
@@ -465,23 +460,6 @@ class Envs:
     TOKENSPEED_MM_SKIP_COMPUTE_HASH = EnvBool(False)
 
     # fmt: on
-
-    def npu_worker_affinity_enabled(self) -> bool:
-        shared = self.TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY
-        legacy = self.TOKENSPEED_NPU_NUMA_AWARE_WORKER_AFFINITY
-        shared_set = bool(os.getenv(shared.name, "").strip())
-        if legacy.is_set():
-            action = (
-                f"Ignoring it because {shared.name} is set."
-                if shared_set
-                else f"Using it until you set {shared.name}."
-            )
-            warnings.warn(
-                f"{legacy.name} is deprecated. {action}", FutureWarning, stacklevel=2
-            )
-            if not shared_set:
-                return legacy.get()
-        return shared.get() if shared_set else shared.default
 
 
 envs = Envs()
