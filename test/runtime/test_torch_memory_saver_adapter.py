@@ -185,8 +185,9 @@ def test_kv_persistent_region_isolates_from_discardable_and_survives_weights_sle
     assert seq_table.item() == 42
     # Full/KV sleep discards primary discardable KV while backing up kv_persistent_region.
     saver.pause(tag="kv_cache")
-    assert discardable_kv.item() == 0
+    assert discardable_kv.item() == seq_table.item() == 0
     saver.resume(tag="kv_cache")
+    assert discardable_kv.item() == 0
     assert seq_table.item() == 42
 
 
