@@ -200,7 +200,7 @@ def main():
             )
 
             def run():
-                with fork.scope(enable=True, overlap=True):
+                with fork.scope(enable=True, overlap=True, hip_graph=False):
                     with fork.branch():
                         gathered = candidate.shared_communication.gather_inputs(
                             x, counts

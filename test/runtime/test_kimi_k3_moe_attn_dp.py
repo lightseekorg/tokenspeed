@@ -253,7 +253,7 @@ def test_attn_dp_exchanges_latents_and_returns_reduced_local_rows(
     events = []
 
     @contextmanager
-    def scope(*, enable, overlap):
+    def scope(*, enable, overlap, hip_graph):
         assert enable == graph_phase
         assert overlap == capture_mode
         events.append("fork")
@@ -579,7 +579,7 @@ def test_attn_tp_ranks_route_each_row_once_and_return_replica_outputs(
         return hidden + 10 + torch.cat((latent, latent), dim=-1) + hidden * 3
 
     @contextmanager
-    def scope(*, enable, overlap):
+    def scope(*, enable, overlap, hip_graph):
         yield fork
 
     fork = SimpleNamespace(

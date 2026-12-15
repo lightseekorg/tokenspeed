@@ -681,6 +681,7 @@ class NemotronHMoE(nn.Module):
         with self.stream_fork.scope(
             enable=hidden_states.shape[0] > 0 and get_is_cuda_graph_phase(),
             overlap=get_is_capture_mode(),
+            hip_graph=False,
         ) as fork:
             with fork.branch():
                 router_logits = self.gate(hidden_states)

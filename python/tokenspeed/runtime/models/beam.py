@@ -1069,7 +1069,9 @@ class BeamVendorMoE(BeamMoE):
         # and the experts take the (packed FP4, block scales) pair. Launched
         # without PDL: on the auxiliary stream it follows the fork event.
         with self.stream_fork.scope(
-            enable=get_is_cuda_graph_phase(), overlap=get_is_capture_mode()
+            enable=get_is_cuda_graph_phase(),
+            overlap=get_is_capture_mode(),
+            hip_graph=False,
         ) as fork:
             with fork.branch():
                 quantized = fp4_quantize(

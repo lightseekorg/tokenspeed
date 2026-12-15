@@ -444,7 +444,7 @@ class Qwen4ExpAttentionDecoderLayer(
             # Project on main: GEMM providers can share stream-local workspace.
             raw_q, token_k = self.indexer._project_qk_raw(hidden_states)
             main_stream = torch.cuda.current_stream()
-        with self.qsa_fork.scope(enable=overlap, overlap=True):
+        with self.qsa_fork.scope(enable=overlap, overlap=True, hip_graph=False):
             if overlap:
                 with self.qsa_fork.branch():
                     if not capturing:

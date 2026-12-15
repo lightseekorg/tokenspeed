@@ -1581,8 +1581,8 @@ def test_attention_reduction_precedes_hc_join_unless_fusible(
     scope = layer.hc_stream_fork.scope
 
     @contextmanager
-    def record_scope(*, enable, overlap):
-        with scope(enable=enable, overlap=overlap) as fork:
+    def record_scope(*, enable, overlap, hip_graph):
+        with scope(enable=enable, overlap=overlap, hip_graph=hip_graph) as fork:
             yield fork
         events.append("hc_join")
 
@@ -1895,9 +1895,9 @@ def test_shifted_mhc_gpu_layer_matches_fallback(
     scope = layer.hc_stream_fork.scope
 
     @contextmanager
-    def record_scope(*, enable, overlap):
+    def record_scope(*, enable, overlap, hip_graph):
         scopes.append(enable)
-        with scope(enable=enable, overlap=overlap) as fork:
+        with scope(enable=enable, overlap=overlap, hip_graph=hip_graph) as fork:
             yield fork
 
     monkeypatch.setattr(layer.hc_stream_fork, "scope", record_scope)
@@ -2461,8 +2461,10 @@ def test_cross_layer_reduction_uses_consumer_norm(
     original_scope = producer.hc_stream_fork.scope
 
     @contextmanager
-    def scope(*, enable, overlap):
-        with original_scope(enable=enable, overlap=overlap) as fork:
+    def scope(*, enable, overlap, hip_graph):
+        with original_scope(
+            enable=enable, overlap=overlap, hip_graph=hip_graph
+        ) as fork:
             yield fork
         events.append("join")
 

@@ -409,6 +409,7 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
                 and get_is_cuda_graph_phase()
             ),
             overlap=get_is_capture_mode(),
+            hip_graph=False,
         ) as fork:
             with fork.branch():
                 if self.shared_expert is not None and num_tokens > 0:
@@ -484,6 +485,7 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
                 and get_is_cuda_graph_phase()
             ),
             overlap=get_is_capture_mode(),
+            hip_graph=False,
         ) as fork:
             with fork.branch():
                 if self.shared_expert is not None:

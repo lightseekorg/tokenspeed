@@ -846,7 +846,7 @@ class TestAttnResTests:
 
         class Fork:
             @contextmanager
-            def scope(self, *, enable):
+            def scope(self, *, enable, hip_graph):
                 self.assert_enabled = enable
                 yield self
                 # An enabled StreamFork joins before leaving the scope.
@@ -1006,7 +1006,7 @@ class TestAttnResTests:
 
         class Fork:
             @contextmanager
-            def scope(self, *, enable):
+            def scope(self, *, enable, hip_graph):
                 yield self
 
             @contextmanager
@@ -1239,7 +1239,7 @@ class TestAttnResTests:
     def test_moe_layer_hands_the_next_attention_mix_to_its_tail(self, subtests):
         class Fork:
             @contextmanager
-            def scope(self, *, enable):
+            def scope(self, *, enable, hip_graph):
                 yield self
 
             @contextmanager
