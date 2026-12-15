@@ -23,7 +23,7 @@ Peripheral threads stay off the round: the wire's Tokio runtime
 (`ts_control::transport`, which also encodes each round's outputs), the PD
 transfer peer's workers (`ts-pd`), the grammar compilers, the KV event
 publisher, the expert-rebalance solver. With a shared L2 pool, so do the
-pool client's threads (its writes, its notices, its loads' reads).
+pool client's threads (provisional lookups, writes, notices and reads for loads).
 
 Request traces use a bounded, lossy background queue. Plugins register a provider
 with `register_trace_provider`, selected explicitly by `--trace-provider NAME`.
@@ -282,8 +282,8 @@ thread an empty plan per round, each costing a turn of the GIL.
 
 With a shared L2 pool the control thread also calls the pool's client
 (`RankClient`, `ts-control/src/shared_l2/client.rs`), which is Rust like the
-L3 executor: no call takes the GIL or touches a stream. The lookup sends one
-request to the pool's owner and waits for the reply; the other calls hand
+L3 executor: no call takes the GIL or touches a stream. Only the admission
+lookup waits on the control thread for the owner's reply. The other calls hand
 work to the client's threads and read what they finished or where they
 failed: the poll once at the head of every round, the failure check once
 when a forward has landed. A load from the pool is the forward thread's to
@@ -489,7 +489,7 @@ Consequences:
   behind them runs. A new blocking operation on the per-round path is a bug.
   One is registered here: with a shared L2 pool, a round makes one blocking
   lookup request before its plan when prompts wait to be looked up
-  (`shared_l2_round`). The wait is bounded by the pool client's request
+  (`lookup_for_admission`). The wait is bounded by the pool client's request
   timeout, and a request that fails or is not answered in time stops the
   engine (the *Shared L2 pool* entry of *Subsystems in detail*).
 * Keep per-forward state resets asynchronous on the execution stream too.
@@ -791,7 +791,7 @@ single call:
 | `output` | committing a forward's results: request state, the scheduler's events, the frontend's outputs, logprobs |
 | `cache_ops` | the open cache-op count and the replica-agreed acknowledgments |
 | `l3` | the replica's agreement on its storage executors' reports: the clock, the forward and storage permissions, the queue pressure, each storage operation's outcome |
-| `shared_l2` | a shared L2 pool's client: as the loop sees it, with the writes in flight there, and the client itself (the owner's wire, its write and notice threads, its loads); and the pool's owner, which no rank runs (the *Shared L2 pool* entry of *Subsystems in detail*) |
+| `shared_l2` | the rank's provisional lookup and writes in flight, the client (owner protocol, lookup, write and notice threads, loads) and the separate pool owner (see *Shared L2 pool* in *Subsystems in detail*) |
 | `control` | pause and resume, memory release and resume, the weight-operation and internal-operation queues |
 | `pd` | the transfer peer as the loop sees it, and the per-round agreement on transfer progress |
 | `grammar` | grammar compilation, its cache, and the matchers |
@@ -829,16 +829,16 @@ scheduler's state advances, and why:
   request whose stored prefix landed in Host, a suspended request's restore,
   which waits for both of its store ACKs, then its own -- are delayed by a
   full round. With a shared L2 pool a finished write is one more kind of
-  acknowledgment in the same batch. Its lookups' answers are applied after
-  it, right before the plan, in `shared_l2_round`, which `round_with` calls
-  (`apply_shared_l2_answers`, one call). An answer is not an event: the proxy
-  blocks it creates go back to the pool's client.
+  acknowledgment in the same batch. After that batch, `lookup_for_admission`
+  applies the owner's answers before the plan. The client receives the
+  resulting proxy block mappings immediately.
 * **Tail of the round** — forward results and PD transfer events, funneled
   through the round's single `events` list, through `advance`; all events
   must advance before the *next* round plans. While a forward runs,
   `service_control_during_forward` uses the same calls to apply peer
-  updates (`advance_peer`), cache acknowledgments (`advance_head`) and
-  completed PD transfers (`advance`).
+  updates (`advance_peer`), cache acknowledgments (`advance_head`),
+  provisional lookup replies (`prepare_provisional_lookups`) and completed
+  PD transfers (`advance`).
 * **Peer holder synchronization** — in coordinated mode, after a lock-release
   window where `ts-peer-servicer` may have answered `Lookup`/`Pin`/`Release`
   RPCs (`warm_up`, `gate()` when single-member with no in-flight forward or
@@ -913,7 +913,7 @@ NaN guard's flags, the next inputs and where the grammars ended. Every stage
 then commits the same result against its own mirrored plan, so its finishes
 and aborts are the last stage's.
 
-After dispatch, `commit_down_to` calls `wait_for_oldest_forward` before
+After dispatch, `commit_down_to` calls `wait_until_ready_to_commit` before
 each commit. Each rank waits up to 2 ms for its result. The ranks then
 check whether the entire replica is ready. If any rank is still waiting,
 all ranks handle new requests, aborts, cache and storage acknowledgments,
@@ -1435,23 +1435,39 @@ answers.
 
 The loop's part:
 
-* *Lookups.* A round that may forward starts, right before its plan
-  (`shared_l2_round`, one call in `round_with`), the lookups of the waiting
-  prompts the scheduler has not handed out yet (`start_shared_l2_lookups`)
-  and, if there are any, asks the owner about all of them in one request
-  (`PoolClient::lookup`). The round waits for the reply, for up to the
-  client's request timeout, and applies the answers in one call before it
-  plans (`apply_shared_l2_answers`): a prompt taken in at
-  the head of a round is admitted by that round's plan, behind the prefix
-  the pool holds for it, and a miss, which is only an answer in which the
-  owner names no page for the prompt, computes as on a rank without a pool.
-  The proxy blocks the answers created go back to the client in one call
-  (`map_proxy_blocks`), which maps them to pool pages before any plan can
-  load from them. No
-  lookup is sent anywhere else. On ranks whose rounds attention DP keeps in
-  step, the request lies between the round's two DP collectives, the gate
-  and the batch gather, on the asking rank alone: its peers wait for it at
-  the gather as they wait for a rank whose commit takes longer.
+* *During a forward.* `prepare_provisional_lookups` polls the previous batch
+  without waiting. When the slot is free, it asks the scheduler for newly
+  waiting prompts (`start_provisional_shared_l2_lookups`). Control checks
+  replica completion again immediately after preparing a batch. If every
+  rank is ready, it discards the unsent batch and proceeds to commit.
+  Otherwise it removes cancelled and finished requests and hands the
+  remaining batch to `ts-shared-l2-lookup` only if it is nonempty.
+  The worker uses its own connection and may send the RPC after the wait
+  ends. Control never waits for it to send or cancels an accepted job.
+  Later arrivals stay in the scheduler. A timely hit protects the prefix
+  and updates the load estimate. Forward completion, commit, early writes
+  and output publication can all proceed while the reply is outstanding.
+* *Admission.* At each ordinary round head, `lookup_for_admission` first
+  invalidates any unconsumed provisional reply, even one already queued.
+  When forwarding is allowed, `start_shared_l2_lookups` checks Device again
+  and selects unsettled prompts, including provisional hits, misses and
+  unanswered requests. Control sends one synchronous request for those
+  still needing a lookup on its own connection (`PoolClient::lookup`).
+  This refresh can see prefixes published during the wait. Both timely
+  provisional replies and admission replies go through `apply_lookup_answers`,
+  which hands the whole batch to the scheduler in one call and maps proxy blocks
+  to pool pages before any plan can load them. In attention DP the admission
+  request runs between the gate and batch gather. Peers wait at the gather.
+* *Unused replies.* A superseded batch still occupies the rank's single
+  provisional slot. The loop polls it after the admission refresh, even
+  when Device covers every prompt, and on frozen and idle rounds. It can
+  also retire during the next forward. A cancelled, retired or replaced
+  request cannot claim an answer. `ProvisionalAnswers` releases tickets
+  for discarded answers. Control takes the remaining answers immediately
+  before handing them to the scheduler. If the scheduler rejects an answer,
+  serving stops and the owner reclaims outstanding tickets on client timeout.
+  A pending lookup holds pins only at the owner, so it does not block a
+  local cache flush. Idle rounds keep their bounded frontend wait.
 * *Poll.* The head of every round polls the client
   (`PoolClient::poll_writes`, which never waits), whether or not a write is
   in flight. The poll returns
@@ -1498,8 +1514,9 @@ The special cases, one sentence each, with where the code is:
   touch the owner refused, a ping the owner did not answer, an owner that
   does not know the rank (`PoolError` in `ts-control/src/shared_l2/mod.rs`,
   raised by the lookup, by the poll and by the check when a forward has
-  landed; `ApplySharedL2Answers` for an answer). A panic of the client's
-  load thread, of a write thread or of its notice thread is that thread's
+  landed; `ApplySharedL2Answers` for an answer). A failed provisional RPC
+  still fails the poll after admission has superseded it. A panic of the
+  client's lookup, load, write or notice thread is that thread's
   failure and stops the engine the same way (`panic_as_failure`, same
   file).
 * *A write names blocks a forward in flight may still be filling.* The
@@ -1526,7 +1543,16 @@ The special cases, one sentence each, with where the code is:
   client's `FailureLatch`), and the loop checks the client when the forward
   has landed, before it commits (`Pool::forward_landed`, called from
   `commit_down_to`).
-* *A client thread that does not end at shutdown.* A thread that still
+* *Provisional lookup replies.* The pool keeps one batch in flight on a
+  separate connection. At dispatch it records the last admission ID assigned
+  on this rank. The control thread polls without waiting and claims an
+  answer only if the request is still active and its admission ID is at
+  most that value. A reused request ID has a newer admission ID. This
+  check is local to the rank. Dropping the reply releases all unclaimed
+  tickets. A superseded RPC still reports errors.
+* *Shutdown.* Dropping the loop also drops any unread reply. The lookup
+  worker and unconsumed replies keep the notice thread alive until the last
+  unused ticket release has been queued. A thread that still
   waits for the owner or for a copy when the rank closes keeps its socket,
   the transfer engine, the registered cache and the signal words in use, and
   a stream may still wait on a ready word it would have set, so the close
@@ -1922,9 +1948,10 @@ For orientation, one `EventLoop::round`:
 3. Frozen? Commit what is dispatched, plan (the tick forbade forwards, so
    the plan carries cache and storage work only) and dispatch that work,
    and join the attention-DP agreement.
-   Otherwise: with a shared L2 pool, look the waiting prompts not asked yet
-   up in one request, wait for the reply and apply the answers
-   (`shared_l2_round`); then plan
+   Otherwise: with a shared L2 pool, look the waiting prompts not settled yet
+   (including provisional lookups from the prior completion wait) up in one
+   request, wait for the reply and apply the answers
+   (`lookup_for_admission`). Then plan
    (`next_execution_plan`), count its cache ops, finish the
    requests the plan aborted (`plan.aborts`: a capacity retraction whose
    victim could not be imaged aborted the newest resident inside the plan
@@ -2127,9 +2154,13 @@ requests. `num_waiting_uncached_tokens` sums waiting prompts less the cache
 hit observed by cache lookup or admission, plus unscheduled local prefill
 tokens. Without shared L2, a local-prefill request's submission probes its
 local cache prefix once and retains the lookup keys for admission. With shared
-L2, the existing Device probe and the pool's answer update the estimate before
-admission; only a usable checkpoint hit counts, never KV coverage without its
-state. Reporting does not trigger a probe or claim cache pages, and admission
+L2, the estimate uses the hits observed so far. A prompt waiting for the
+provisional slot may still count at full length. When a reply frees the
+slot, the loop reports any change from probing the waiting prompts, even
+if it discarded the reply and Device covers every new prompt. An applied
+provisional reply and the admission refresh can also refine the estimate.
+Only a usable checkpoint counts. A superseded reply cannot change the load.
+Reporting does not trigger a probe or claim cache pages, and admission
 always rechecks cache residency.
 Both optional wire fields are declared in the handshake and retain `None`
 when decoding reports from older engines. New engines report zero when idle.

@@ -57,7 +57,7 @@ use ts_control::{
     ingress::{Admission, IngressLimits, LogprobServability},
     kv_events::{KvEventProgress, KvEventPublisher, KvEventsConfig},
     output::{FinishLog, ForwardResult, LogprobPlan, OutputProcessor, Role, StreamedOutput},
-    shared_l2::{PoolClient, PoolError},
+    shared_l2::{LookupReplySender, PoolClient, PoolError},
     startup,
     transport::EngineTransport,
 };
@@ -367,6 +367,7 @@ struct FakeDevice {
     /// Every plan run, in order.
     plans: Arc<Mutex<Vec<ExecutedPlan>>>,
     forward_gate: Arc<Gate>,
+    finish_forward_on_admit: Option<&'static str>,
     /// Every prefill row's request ID and matching prefix length.
     prefill_prefixes: Arc<Mutex<Vec<(String, i32)>>>,
     /// Cache ops run and not acknowledged yet, in the order they ran, each
@@ -983,6 +984,9 @@ impl DataPlane for FakeDevice {
         for request in requests {
             assert!(request.state.admission > self.last_admission);
             assert_eq!(request.spec.admission_id, request.state.admission);
+            if self.finish_forward_on_admit == Some(request.rid.as_str()) {
+                self.forward_gate.open();
+            }
             self.last_admission = request.state.admission;
             self.generated.insert(request.rid.clone(), 0);
             if let Some(bootstrap) = &request.bootstrap {
@@ -2026,6 +2030,8 @@ struct Pd {
 /// What an engine runs with beyond its layout, depth and cache tiers.
 #[derive(Default, Clone)]
 struct Setup {
+    /// Complete the in-flight forward while Control is admitting this request.
+    finish_forward_on_admit: Option<&'static str>,
     /// A separate metrics directory for each rank.
     metrics_dir: Option<PathBuf>,
     /// Keep test producers alive through post-run gauge assertions.
@@ -2566,6 +2572,7 @@ fn fake_device(layout: Layout, rank: usize, setup: &Setup) -> FakeDevice {
             .map(|dir| dir.join(rank.to_string())),
         last_admission: 0,
         forward_gate: Gate::opened(),
+        finish_forward_on_admit: setup.finish_forward_on_admit,
         ack_polls: setup.cache_ack_polls.map_or(0, |polls| polls(rank)),
         replay_ack_polls: setup.replay_ack_polls.map(|polls| polls(rank)),
         ack_gate: if setup.held_cache_acks {
@@ -3668,6 +3675,54 @@ async fn shared_l2_cached_work_reaches_frontend_before_forward_completion() {
     assert_pending_work_reported_before_forward_completion(engine, 1).await;
 }
 
+// The enclosing test sets a deadline and opens its gates on timeout.
+async fn wait_until(ready: impl Fn() -> bool) {
+    while !ready() {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
+/// Hold the device at the first commit so new prompts arrive during the wait.
+async fn start_shared_l2_forward(
+    depth: usize,
+    mut setup: Setup,
+    first: TokenizedGenerateReqInput,
+) -> (Engine, Arc<Mutex<FakePool>>, RequestStream) {
+    let pool = setup.pool.get_or_insert_default().clone();
+    let engine = start_ranks_with(Layout::Single, depth, Tiers::SharedL2, setup).await;
+    let rank = &engine.ranks[0];
+    *rank.forward_gate.open.lock().unwrap() = false;
+    let stream = engine.client.generate(first).await.unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        wait_until(|| rank.plans.lock().unwrap().len() > depth),
+    )
+    .await
+    .expect("the device did not reach the first commit");
+    (engine, pool, stream)
+}
+
+/// Submit a prompt and wait for the pool to pin its hit and hold the reply.
+async fn submit_with_held_reply(
+    engine: &Engine,
+    pool: &Arc<Mutex<FakePool>>,
+    gate: &Arc<Gate>,
+    request: TokenizedGenerateReqInput,
+    pages: usize,
+) -> RequestStream {
+    let Some(StrOrList::One(rid)) = &request.rid else {
+        panic!("a single prompt must have an id");
+    };
+    {
+        let mut pool = pool.lock().unwrap();
+        pool.held.insert(rid.clone(), pages);
+        pool.hold_next_reply = Some(gate.clone());
+    }
+    let stream = engine.client.generate(request).await.unwrap();
+    wait_until(|| pool.lock().unwrap().hold_next_reply.is_none()).await;
+    stream
+}
+
 fn reports_waiting_load(engine: &Engine, waiting_requests: i64, uncached_tokens: i64) -> bool {
     engine
         .client
@@ -3729,6 +3784,359 @@ async fn reports_waiting_tokens_when_grammar_or_embeddings_become_ready() {
         assert_eq!(tokens(&collect(first).await), [1000]);
         assert_eq!(tokens(&collect(next).await), expected);
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forward_finishing_during_admission_skips_the_provisional_lookup() {
+    let setup = Setup {
+        finish_forward_on_admit: Some("next"),
+        ..Setup::default()
+    };
+    let mut first = request("first", 32, budget(1));
+    first.input_ids = Some(vec![77; 32]);
+    let (engine, pool, first) = start_shared_l2_forward(0, setup, first).await;
+    // Admitting next completes the forward before its lookup can be sent.
+    let next = engine
+        .client
+        .generate(request("next", 49, budget(1)))
+        .await
+        .unwrap();
+    assert_eq!(tokens(&collect(first).await), [1000]);
+    assert_eq!(tokens(&collect(next).await), [1000]);
+    flush_until_idle(&engine).await;
+    let lookups = pool
+        .lock()
+        .unwrap()
+        .lookup_batches()
+        .filter(|rids| *rids == ["next"])
+        .count();
+    assert_eq!(lookups, 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_provisional_hit_corrects_load_and_frees_the_slot_during_the_same_forward() {
+    // Fill both in-flight positions without sharing a Device prefix with hit.
+    let mut first = request("first", 1, budget(2));
+    first.input_ids = Some(vec![99]);
+    let (engine, pool, first) = start_shared_l2_forward(1, Setup::default(), first).await;
+    let rank = &engine.ranks[0];
+    let gate = Gate::closed();
+    let observed = tokio::time::timeout(Duration::from_secs(5), async {
+        let hit =
+            submit_with_held_reply(&engine, &pool, &gate, request("hit", 49, budget(1)), 2).await;
+        let mut cold = request("cold", 17, budget(1));
+        cold.input_ids = Some(vec![77; 17]);
+        let cold = engine.client.generate(cold).await.unwrap();
+        let asked_about_cold = || {
+            pool.lock()
+                .unwrap()
+                .lookup_batches()
+                .any(|rids| rids == ["cold"])
+        };
+        wait_until(|| reports_waiting_load(&engine, 2, 49 + 17)).await;
+        let occupied = !asked_about_cold();
+        gate.open();
+        wait_until(|| reports_waiting_load(&engine, 2, 49 - 32 + 17) && asked_about_cold()).await;
+        (
+            hit,
+            cold,
+            occupied,
+            rank.plans.lock().unwrap().len(),
+            *rank.commits.lock().unwrap(),
+        )
+    })
+    .await;
+    let log = pool.lock().unwrap().log.clone();
+    let loads = engine.client.fresh_loads(Duration::from_secs(3));
+    gate.open();
+    rank.forward_gate.open();
+    let (hit, cold, occupied, plans, commits) = observed
+        .unwrap_or_else(|_| panic!("no load correction before completion: {log:?}, {loads:?}"));
+    assert!(occupied);
+    assert_eq!((plans, commits), (2, 0));
+    assert_eq!(tokens(&collect(first).await), [1000, 1001]);
+    for stream in [hit, cold] {
+        assert_eq!(tokens(&collect(stream).await), [1000]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn retiring_a_late_provisional_reply_reports_a_device_hit_before_the_heartbeat() {
+    let (engine, pool, warm) =
+        start_shared_l2_forward(0, Setup::default(), request("warm", 32, budget(1))).await;
+    let rank = &engine.ranks[0];
+    let provisional = Gate::closed();
+    let admission = Gate::closed();
+    let observed = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut old = request("old", 17, budget(1));
+        old.input_ids = Some(vec![77; 17]);
+        let old = submit_with_held_reply(&engine, &pool, &provisional, old, 1).await;
+
+        // Let warm populate Device. Pause old at admission so we can hold
+        // its forward while its superseded lookup still occupies the slot.
+        pool.lock().unwrap().hold_next_reply = Some(admission.clone());
+        rank.forward_gate.open();
+        wait_until(|| pool.lock().unwrap().hold_next_reply.is_none()).await;
+        *rank.forward_gate.open.lock().unwrap() = false;
+        admission.open();
+        wait_until(|| rank.plans.lock().unwrap().len() >= 2).await;
+        let next = engine
+            .client
+            .generate(request("next", 33, budget(1)))
+            .await
+            .unwrap();
+        wait_until(|| reports_waiting_load(&engine, 1, 33)).await;
+        // Freeing the slot lets next discover all 32 reusable tokens on
+        // Device. No RPC or further input will trigger a load report.
+        provisional.open();
+        let corrected = tokio::time::timeout(
+            Duration::from_millis(500),
+            wait_until(|| reports_waiting_load(&engine, 1, 1)),
+        )
+        .await;
+        (old, next, corrected)
+    })
+    .await;
+    provisional.open();
+    admission.open();
+    rank.forward_gate.open();
+    let (old, next, corrected) = observed.expect("no initial load while the lookup slot was busy");
+    corrected.expect("the Device hit was not reported before the one-second heartbeat");
+    for stream in [warm, old, next] {
+        assert_eq!(tokens(&collect(stream).await), [1000]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_abort_while_waiting_for_the_lookup_slot_skips_the_cancelled_prompt() {
+    // A one-token prompt has no reusable prefix. In that case the only
+    // candidate for the next lookup is the cancelled request.
+    for next_len in [33, 1] {
+        let mut first = request("first", 1, budget(1));
+        first.input_ids = Some(vec![99]);
+        let (engine, pool, first) = start_shared_l2_forward(0, Setup::default(), first).await;
+        let rank = &engine.ranks[0];
+        let gate = Gate::closed();
+        let observed = tokio::time::timeout(Duration::from_secs(5), async {
+            let held =
+                submit_with_held_reply(&engine, &pool, &gate, request("held", 49, budget(1)), 1)
+                    .await;
+            let cancelled = engine
+                .client
+                .generate(request("cancelled", 17, budget(1)))
+                .await
+                .unwrap();
+            assert!(engine.client.abort("cancelled").await.unwrap());
+            let next = engine
+                .client
+                .generate(request("next", next_len, budget(1)))
+                .await
+                .unwrap();
+            let waiting = 49 + 17 + next_len as i64;
+            wait_until(|| reports_waiting_load(&engine, 3, waiting)).await;
+            gate.open();
+            wait_until(|| reports_waiting_load(&engine, 3, waiting - 16)).await;
+            // Once the following lookup reaches the pool, every earlier
+            // batch is observable, including an erroneous empty RPC.
+            let probe = engine
+                .client
+                .generate(request("probe", 65, budget(1)))
+                .await
+                .unwrap();
+            wait_until(|| {
+                pool.lock()
+                    .unwrap()
+                    .lookup_batches()
+                    .flatten()
+                    .any(|rid| rid == "probe")
+            })
+            .await;
+            let batches: Vec<_> = pool
+                .lock()
+                .unwrap()
+                .lookup_batches()
+                .map(<[_]>::to_vec)
+                .collect();
+            (held, cancelled, next, probe, batches)
+        })
+        .await;
+        gate.open();
+        rank.forward_gate.open();
+        let (held, cancelled, next, probe, batches) = observed.expect("no subsequent lookup");
+        if next_len == 1 {
+            assert_eq!(batches, [["held"], ["probe"]]);
+        } else {
+            assert_eq!(batches, [["held"], ["next"], ["probe"]]);
+        }
+        assert_eq!(
+            collect(cancelled)
+                .await
+                .last()
+                .unwrap()
+                .finish_reason
+                .as_deref(),
+            Some("abort")
+        );
+        for stream in [first, held, next, probe] {
+            assert_eq!(tokens(&collect(stream).await), [1000]);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_abort_releases_a_provisional_hit_before_request_removal() {
+    let mut first = request("first", 1, budget(1));
+    first.input_ids = Some(vec![99]);
+    let (engine, pool, first) = start_shared_l2_forward(0, Setup::default(), first).await;
+    let rank = &engine.ranks[0];
+    let gate = Gate::closed();
+    let observed = tokio::time::timeout(Duration::from_secs(5), async {
+        let cancelled = submit_with_held_reply(
+            &engine,
+            &pool,
+            &gate,
+            request("cancelled", 49, budget(1)),
+            1,
+        )
+        .await;
+        assert!(engine.client.abort("cancelled").await.unwrap());
+        // The following request's load report shows that Control saw the
+        // preceding abort while the cancelled request was still registered.
+        let next = engine
+            .client
+            .generate(request("next", 17, budget(1)))
+            .await
+            .unwrap();
+        wait_until(|| reports_waiting_load(&engine, 2, 49 + 17)).await;
+        gate.open();
+        wait_until(|| pool.lock().unwrap().log.contains(&PoolEvent::Released(1))).await;
+        (cancelled, next, *rank.commits.lock().unwrap())
+    })
+    .await;
+    gate.open();
+    rank.forward_gate.open();
+    let (cancelled, next, commits) = observed.expect("the cancelled lookup kept its ticket");
+    assert_eq!(commits, 0);
+    assert_eq!(
+        collect(cancelled)
+            .await
+            .last()
+            .unwrap()
+            .finish_reason
+            .as_deref(),
+        Some("abort")
+    );
+    assert_eq!(tokens(&collect(first).await), [1000]);
+    assert_eq!(tokens(&collect(next).await), [1000]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_provisional_hit_is_released_on_pd_failure_while_the_forward_still_runs() {
+    let wire = Arc::new(Mutex::new(Wire {
+        prefill_ranks: 1,
+        ..Wire::default()
+    }));
+    wire.lock()
+        .unwrap()
+        .rooms
+        .entry(7)
+        .or_default()
+        .preallocated = Some(1);
+    let setup = Setup {
+        pd: Some(Pd {
+            role: Role::Prefill,
+            wire: wire.clone(),
+        }),
+        deferred_allocation: true,
+        ..Setup::default()
+    };
+    let mut first = disaggregated("first", 7, 1, 1);
+    first.input_ids = Some(vec![99]);
+    let (engine, pool, first) = start_shared_l2_forward(0, setup, first).await;
+    let rank = &engine.ranks[0];
+    let gate = Gate::closed();
+    let progress = tokio::time::timeout(Duration::from_secs(5), async {
+        let old =
+            submit_with_held_reply(&engine, &pool, &gate, disaggregated("failed", 8, 49, 1), 1)
+                .await;
+        wire.lock().unwrap().rooms.entry(8).or_default().fails = true;
+        let aborted = collect(old).await;
+        assert_eq!(
+            aborted.last().unwrap().finish_reason.as_deref(),
+            Some("abort")
+        );
+        gate.open();
+        wait_until(|| pool.lock().unwrap().log.contains(&PoolEvent::Released(1))).await;
+        assert_eq!(*rank.commits.lock().unwrap(), 0);
+    })
+    .await;
+    gate.open();
+    rank.forward_gate.open();
+    progress.expect("a failed transfer's provisional hit must be retired");
+    assert!(!pool.lock().unwrap().log.contains(&PoolEvent::Mapped(1)));
+    let chunks = collect(first).await;
+    assert_ne!(
+        chunks.last().unwrap().finish_reason.as_deref(),
+        Some("abort")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_provisional_lookup_cannot_delay_commit_or_replace_the_admission_hit() {
+    let mut first = request("first", 32, budget(1));
+    first.input_ids = Some(vec![77; 32]);
+    let (engine, pool, first) = start_shared_l2_forward(0, Setup::default(), first).await;
+    let rank = &engine.ranks[0];
+    let gate = Gate::closed();
+    let completed = tokio::time::timeout(Duration::from_secs(5), async {
+        let next =
+            submit_with_held_reply(&engine, &pool, &gate, request("next", 49, budget(1)), 1).await;
+        // The first reply already pins one page. While it is on the wire
+        // another rank publishes a second page. Let only admission see it.
+        pool.lock().unwrap().held.insert("next".to_owned(), 2);
+        rank.forward_gate.open();
+        let outputs = (collect(first).await, collect(next).await);
+        wait_until(|| {
+            pool.lock().unwrap().log.iter().any(|event| {
+                matches!(
+                    event,
+                    PoolEvent::Wrote {
+                        blocks: 2,
+                        commits: 1,
+                        ..
+                    }
+                )
+            })
+        })
+        .await;
+        // Let local transfers drain, keeping the lookup reply on the wire.
+        // The owner still holds its ticket when the local flush succeeds.
+        flush_until_idle(&engine).await;
+        assert!(!pool.lock().unwrap().log.contains(&PoolEvent::Released(1)));
+        outputs
+    })
+    .await;
+    rank.forward_gate.open();
+    gate.open();
+    let (first, next) = completed.expect("a provisional reply blocked commit or local cache flush");
+    assert_eq!(tokens(&first), [1000]);
+    assert_eq!(tokens(&next), [1000]);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        wait_until(|| pool.lock().unwrap().log.contains(&PoolEvent::Released(1))),
+    )
+    .await
+    .expect("late hit not released while idle");
+    let pool = pool.lock().unwrap();
+    assert!(pool.log.contains(&PoolEvent::Mapped(2)), "{:?}", pool.log);
+    assert!(!pool.log.contains(&PoolEvent::Mapped(1)), "{:?}", pool.log);
+    assert_eq!(
+        pool.log
+            .iter()
+            .filter(|e| **e == PoolEvent::Released(1))
+            .count(),
+        1
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -11773,9 +12181,13 @@ enum PoolEvent {
 /// one, scripted by the test.
 #[derive(Default)]
 struct FakePool {
+    /// Pause delivery after the owner has answered, leaving other RPCs free.
+    hold_next_reply: Option<Arc<Gate>>,
     /// How many of its prompt's full pages the pool holds, per request; a
     /// request not named misses.
     held: HashMap<String, usize>,
+    /// Report a prefix longer than this prompt to exercise scheduler rejection.
+    invalid_hit: Option<&'static str>,
     /// The owner answers no lookup request.
     fail_lookups: bool,
     /// Every write fails; the next poll reports it.
@@ -11795,7 +12207,17 @@ struct FakePool {
     log: Vec<PoolEvent>,
 }
 
+impl FakePool {
+    fn lookup_batches(&self) -> impl Iterator<Item = &[String]> {
+        self.log.iter().filter_map(|event| match event {
+            PoolEvent::Lookup { rids, .. } => Some(rids.as_slice()),
+            _ => None,
+        })
+    }
+}
+
 /// One rank's client of a [`FakePool`].
+#[derive(Clone)]
 struct FakePoolClient {
     pool: Arc<Mutex<FakePool>>,
     /// The rank's device: the plans it ran and the forwards committed.
@@ -11804,6 +12226,26 @@ struct FakePoolClient {
 }
 
 impl PoolClient for FakePoolClient {
+    fn start_provisional_lookup(
+        &mut self,
+        batch: Vec<SharedL2LookupView>,
+        reply: LookupReplySender,
+    ) -> Result<(), PoolError> {
+        let mut client = self.clone();
+        std::thread::spawn(move || {
+            let result = client.lookup(&batch);
+            reply.send(result, move |ticket| {
+                client
+                    .pool
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .log
+                    .push(PoolEvent::Released(ticket));
+            });
+        });
+        Ok(())
+    }
+
     fn lookup(
         &mut self,
         lookups: &[SharedL2LookupView],
@@ -11834,7 +12276,11 @@ impl PoolClient for FakePoolClient {
             answers.push(SharedL2AnswerView {
                 request_id: lookup.request_id.clone(),
                 ticket: if hit > 0 { pool.tickets } else { 0 },
-                num_tokens: 16 * hit as i32,
+                num_tokens: if pool.invalid_hit == Some(lookup.request_id.as_str()) {
+                    lookup.max_tokens + 1
+                } else {
+                    16 * hit as i32
+                },
                 kv_tokens: 16 * hit as i32,
                 tail_tokens: 0,
                 tail_hash: String::new(),
@@ -11849,6 +12295,11 @@ impl PoolClient for FakePoolClient {
                 buckets: vec![0; hit],
                 pool_pages: (1..=hit as i32).map(|page| first_page + page).collect(),
             });
+        }
+        let hold = pool.hold_next_reply.take();
+        drop(pool);
+        if let Some(gate) = hold {
+            gate.pass();
         }
         Ok(answers)
     }
@@ -12066,6 +12517,36 @@ fn metadata_demotion_ack_precedes_the_next_forward() {
         assert!(!plans.lock().unwrap().is_empty());
         assert_eq!(replies.lock().unwrap().len(), 2);
     }
+}
+
+#[test]
+fn a_rejected_answer_stops_serving_without_releasing_the_accepted_hit() {
+    let mut script: Script = vec![Vec::new(); 3];
+    script[0] = vec![
+        add("accepted", 1, 33, 1),
+        add("bad", 101, 33, 1),
+        add("later", 201, 33, 1),
+    ];
+    let (rank, log) = run_with_pool(
+        FakePool {
+            held: HashMap::from([
+                ("accepted".into(), 1),
+                ("bad".into(), 1),
+                ("later".into(), 1),
+            ]),
+            invalid_hit: Some("bad"),
+            ..FakePool::default()
+        },
+        0,
+        script,
+        no_reaction,
+    );
+    let error = rank.outcome.unwrap_err();
+    assert!(error.contains("outside the prompt"), "{error}");
+    assert_eq!(rank.forwards, 0);
+    assert!(rank.outputs.is_empty());
+    // The scheduler took the first hit before it rejected the second answer.
+    assert!(!log.contains(&PoolEvent::Released(1)), "{log:?}");
 }
 
 #[test]

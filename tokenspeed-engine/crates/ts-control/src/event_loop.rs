@@ -65,7 +65,8 @@ use ts_metrics::{DiskMetrics, EngineMetrics, L3Metrics};
 use ts_pd::{EmbeddingItem, EmbeddingReceiver, LandedItems, PdError, PdEvent, TransferPeer};
 use ts_scheduler::{
     profile, CacheEvent, CacheOpKind, ExecutionPlan, ForwardBatchView, ForwardEvent,
-    ForwardEventKind, Scheduler, SchedulerSizes, StorageRound, StorageTickView,
+    ForwardEventKind, Scheduler, SchedulerSizes, SharedL2AnswerView, SharedL2LookupView,
+    StorageRound, StorageTickView,
 };
 use ts_wire::{
     control::{FlushCacheReqOutput, ProfileReqOutput},
@@ -167,8 +168,16 @@ enum CommitWait {
     /// Wait only for results when scheduling is frozen or a plan is
     /// already built but has yet to reach the data plane.
     Blocking,
-    /// After dispatch, handle requests, cache acknowledgments and PD transfers.
+    /// After dispatch, handle requests, cache acknowledgments, provisional lookups and PD transfers.
     ServiceControl,
+}
+
+/// Work done while waiting for a forward. The next completion check
+/// decides whether the prepared lookups still need to be sent.
+#[derive(Default)]
+struct ControlProgress {
+    busy: bool,
+    provisional_lookups: Vec<SharedL2LookupView>,
 }
 
 /// How long the scheduler's active page count is reused before it is taken
@@ -1283,6 +1292,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         let forward_allowed = self.forward_allowed(memory_resident);
 
         busy |= self.advance_head_feedback(&storage_reports, forward_allowed)?;
+        busy |= self.lookup_for_admission(forward_allowed)?;
 
         let mut events = Vec::new();
         if !forward_allowed {
@@ -1366,7 +1376,6 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 });
             }
         } else {
-            busy |= self.shared_l2_round()?;
             self.send_outputs_and_load(Vec::new());
             let allow_prefill = self.prefill_delay_allows_prefill();
             busy |= self.plan_and_dispatch(
@@ -1510,23 +1519,22 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
 
     /// Process requests, cache acknowledgments and PD transfers without
     /// planning another forward.
-    /// Return whether the loop found work to do.
     fn service_control_during_forward(
         &mut self,
         events: &mut Vec<ForwardEvent>,
         outputs: &mut Vec<StreamedOutput>,
         released: &mut Vec<String>,
-    ) -> Result<bool, LoopError> {
+    ) -> Result<ControlProgress, LoopError> {
         debug_assert!(self.forward_allowed(!self.controls.memory_released()));
         // Once a control request is queued for next round, leave new
         // messages in the frontend so they cannot overtake it.
         let received = if self.owns_frontend() && self.next_round_inputs.is_empty() {
             let mut received = self.frontend.receive(None);
-            if let Some(first_control) = received
+            if let Some(first_control_index) = received
                 .iter()
                 .position(|message| matches!(message, EngineRequest::Control(_)))
             {
-                self.next_round_inputs = received.split_off(first_control);
+                self.next_round_inputs = received.split_off(first_control_index);
             }
             received
         } else {
@@ -1544,32 +1552,41 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         busy |= self.peer_round(&peer_reports)?;
         busy |= self.process_inputs(messages, decisions, outputs, released)?;
         busy |= self.advance_head_feedback(&storage_reports, true)?;
+        let mut progress = self.prepare_provisional_lookups()?;
+        progress.busy |= busy;
         self.poll_transfers(events, outputs, released)?;
-        busy |= self.advance_tail_feedback(events)?;
-        if busy || !outputs.is_empty() || !released.is_empty() {
-            busy |= self.publish_progress(outputs, released)?;
+        progress.busy |= self.advance_tail_feedback(events)?;
+        if progress.busy || !outputs.is_empty() || !released.is_empty() {
+            progress.busy |= self.publish_progress(outputs, released)?;
         } else if self
             .last_load_report
             .is_none_or(|last| last.elapsed() >= Duration::from_secs(1))
         {
             self.send_outputs_and_load(Vec::new());
         }
-        Ok(busy)
+        Ok(progress)
     }
 
     /// Wait until every rank in this replica can commit the oldest forward.
     /// All ranks must agree before any rank leaves the loop because handling
     /// new requests also uses replica collectives.
-    fn wait_for_oldest_forward(
+    fn wait_until_ready_to_commit(
         &mut self,
         events: &mut Vec<ForwardEvent>,
         outputs: &mut Vec<StreamedOutput>,
         released: &mut Vec<String>,
     ) -> Result<(), LoopError> {
-        let _span = profile::span("EventLoop::wait_for_oldest_forward");
-        let mut timeout = CONTROL_POLL_INTERVAL;
+        let _span = profile::span("EventLoop::wait_until_ready_to_commit");
+        let mut progress = ControlProgress::default();
         loop {
-            let all_ranks_ready = {
+            // Recheck immediately after handling work, including preparing
+            // a lookup. Otherwise sleep until completion or the next poll.
+            let timeout = if progress.busy {
+                Duration::ZERO
+            } else {
+                CONTROL_POLL_INTERVAL
+            };
+            let replica_ready_to_commit = {
                 let _window = self
                     .peer
                     .as_ref()
@@ -1593,17 +1610,25 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                         != 0
                 }
             };
-            if all_ranks_ready {
+            // The forward may have finished while we handled inputs and
+            // built the batch. Admission will recheck any unsent prompts.
+            if replica_ready_to_commit {
                 return Ok(());
             }
-            let busy = self.service_control_during_forward(events, outputs, released)?;
-            // Check for completion immediately after doing work. If idle,
-            // sleep until the forward finishes or it is time to poll again.
-            timeout = if busy {
-                Duration::ZERO
-            } else {
-                CONTROL_POLL_INTERVAL
-            };
+            // A cancelled request can still be waiting in the scheduler.
+            let mut lookups = progress.provisional_lookups;
+            lookups.retain(|lookup| {
+                self.outputs
+                    .active_admission_id(&lookup.request_id)
+                    .is_some()
+            });
+            if !lookups.is_empty() {
+                self.shared_l2
+                    .as_mut()
+                    .expect("provisional lookups require a shared L2 pool")
+                    .start_provisional_lookup(lookups, self.outputs.last_admission_id())?;
+            }
+            progress = self.service_control_during_forward(events, outputs, released)?;
         }
     }
 
@@ -2071,28 +2096,64 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         Ok(())
     }
 
-    /// With a shared L2 pool, the waiting prompts not looked up yet ask the
-    /// pool in one request, and the round waits for its answers: a prompt is
-    /// in no plan before its answer, so that a prefix the pool holds is not
-    /// recomputed. An answer is no event of the head's batch: the proxy
-    /// blocks it creates go back to the pool's client. Returns whether any
-    /// prompt was asked about.
-    fn shared_l2_round(&mut self) -> Result<bool, LoopError> {
-        let Some(shared_l2) = self.shared_l2.as_mut() else {
+    /// Supersede the previous forward's lookup before selecting prompts,
+    /// even on a frozen round or when Device now covers every prompt.
+    fn lookup_for_admission(&mut self, forward_allowed: bool) -> Result<bool, LoopError> {
+        let Some(pool) = &mut self.shared_l2 else {
             return Ok(false);
         };
-        let lookups = self.scheduler.start_shared_l2_lookups();
-        if lookups.is_empty() {
-            return Ok(false);
+        pool.invalidate_provisional_lookup();
+        let mut lookup_sent = false;
+        if forward_allowed {
+            let lookups = self.scheduler.start_shared_l2_lookups();
+            if !lookups.is_empty() {
+                let _span = profile::span("EventLoop::lookup_for_admission");
+                let answers = pool.lookup(&lookups)?;
+                Self::apply_lookup_answers(&mut self.scheduler, pool, &answers)?;
+                lookup_sent = true;
+            }
         }
-        let _span = profile::span("EventLoop::shared_l2_round");
-        let answers = shared_l2.lookup(&lookups)?;
-        let proxy_blocks = self
-            .scheduler
-            .apply_shared_l2_answers(&answers)
+        // Keep any old pins through the refresh. Even an idle round can
+        // retire a late reply without waiting for it.
+        pool.poll_provisional_lookup(|_| None)?;
+        Ok(lookup_sent)
+    }
+
+    /// Poll the previous batch and prepare the next one. Report a finished
+    /// lookup even if the Device probe updates the load without another RPC.
+    fn prepare_provisional_lookups(&mut self) -> Result<ControlProgress, LoopError> {
+        let Some(pool) = &mut self.shared_l2 else {
+            return Ok(ControlProgress::default());
+        };
+        let was_pending = pool.has_provisional_lookup();
+        if let Some(reply) =
+            pool.poll_provisional_lookup(|rid| self.outputs.active_admission_id(rid))?
+        {
+            let answers = reply.into_answers();
+            Self::apply_lookup_answers(&mut self.scheduler, pool, &answers)?;
+        }
+        // Selecting prompts advances their scheduler state. Leave them
+        // untouched until the previous batch (even a discarded one) retires.
+        if pool.has_provisional_lookup() {
+            return Ok(ControlProgress::default());
+        }
+        let provisional_lookups = self.scheduler.start_provisional_shared_l2_lookups();
+        Ok(ControlProgress {
+            busy: was_pending || !provisional_lookups.is_empty(),
+            provisional_lookups,
+        })
+    }
+
+    fn apply_lookup_answers(
+        scheduler: &mut Scheduler,
+        pool: &mut Pool,
+        answers: &[SharedL2AnswerView],
+    ) -> Result<(), LoopError> {
+        let proxy_blocks = scheduler
+            .apply_shared_l2_answers(answers)
             .map_err(|error| LoopError::Scheduler(error.what().to_owned()))?;
-        shared_l2.map_proxy_blocks(&proxy_blocks);
-        Ok(true)
+        pool.map_proxy_blocks(&proxy_blocks);
+        Ok(())
     }
 
     /// The round's storage input to the scheduler. With L3 or the Disk
@@ -4587,7 +4648,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         while self.in_flight.len() > depth {
             let _span = profile::span("EventLoop::commit");
             if wait_mode == CommitWait::ServiceControl {
-                self.wait_for_oldest_forward(events, outputs, released)?;
+                self.wait_until_ready_to_commit(events, outputs, released)?;
             }
             let (batch, input_logprobs, pending) = self.in_flight.pop_front().expect("non-empty");
             let data_plane = &mut self.data_plane;
