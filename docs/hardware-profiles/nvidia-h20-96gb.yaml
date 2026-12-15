@@ -1,0 +1,37 @@
+schema_version: 2
+name: NVIDIA H20 96GB
+device:
+  vendor: NVIDIA
+  sku: H20
+  form_factor: SXM
+  memory_gb: 96
+  power_watts: 400
+  partition: full_device
+  match_names: [NVIDIA H20]
+units: {compute: FLOP/s, hbm: byte/s}
+compute_flops_per_second:
+  bf16_tensor: 148000000000000
+  fp16_tensor: 148000000000000
+  fp8_e4m3_tensor: 296000000000000
+  fp32_simt: 44000000000000
+compute_metadata:
+  bf16_tensor: &tensor
+    precision: bf16
+    engine: tensor
+    sparsity: dense
+    source_id: spec
+    published_value: 148
+    published_unit: TFLOP/s
+    published_sparsity: dense
+    dense_conversion_factor: 1
+  fp16_tensor: {<<: *tensor, precision: fp16}
+  fp8_e4m3_tensor: {<<: *tensor, precision: fp8_e4m3, published_value: 296}
+  fp32_simt: {<<: *tensor, precision: fp32, engine: simt, published_value: 44}
+hbm_bytes_per_second: 4000000000000
+bandwidth_source_id: spec
+source: HGX H20 dense rates and bandwidth.
+sources:
+  - id: spec
+    title: HGX H20 dense rates and bandwidth
+    url: "https://www.nesc.cn/timerfiles/upload/report/2023/11/12/15813284.pdf#page=4"
+    accessed: "2026-12-13"

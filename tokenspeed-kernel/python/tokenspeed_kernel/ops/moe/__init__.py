@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 import torch
+from tokenspeed_kernel.op_profile import record_selected_kernel
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
 from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
 from tokenspeed_kernel.registry import KernelRegistry, Priority
@@ -3256,6 +3257,7 @@ def moe_apply(
         output_kwargs["out"] = out
     if defer_topk_reduce:
         output_kwargs["defer_topk_reduce"] = True
+    record_selected_kernel(kernel.name, plan["solution"], implementation=kernel.impl)
     return kernel(
         plan=plan,
         x=x,

@@ -28,6 +28,7 @@ from typing import Any
 
 import torch
 import torch.nn as nn
+from tokenspeed_kernel.op_profile import profiled
 from tokenspeed_kernel.ops.activation.triton import sigmoid_mul
 from tokenspeed_kernel.ops.attention.kda import KdaOutputNorm
 from tokenspeed_kernel.ops.gemm.cublaslt import warmup_gdn_projection
@@ -783,6 +784,7 @@ class Qwen3_5DecoderLayer(nn.Module):
         """Hook: subclasses narrow residual to match a sliced attn output."""
         return residual
 
+    @profiled(level="layer")
     def forward(
         self,
         positions: torch.Tensor,

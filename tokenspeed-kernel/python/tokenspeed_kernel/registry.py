@@ -34,6 +34,7 @@ from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Mapping
 if TYPE_CHECKING:
     import torch
 
+    from tokenspeed_kernel.op_profile import OpProfile
     from tokenspeed_kernel.selection import SelectedKernel
 
 from tokenspeed_kernel.import_ref import ImportRef, resolve_callable
@@ -355,8 +356,18 @@ class KernelRegistry:
         finally:
             self._import_records.reset(token)
 
-    def register(self, spec: KernelSpec, impl: Callable | ImportRef[Callable]) -> None:
-        """Register a kernel specification and its implementation."""
+    def register(
+        self,
+        spec: KernelSpec,
+        impl: Callable | ImportRef[Callable],
+        *,
+        profile: OpProfile | None = None,
+    ) -> None:
+        """Register a kernel and optionally profile a synchronous function."""
+        if profile is not None:
+            from tokenspeed_kernel.op_profile import wrap_op_for_profiling
+
+            impl = wrap_op_for_profiling(impl, spec=spec, profile=profile)
         if not spec.registration_module:
             # Direct registrations can also be made by a module body.
             if owner := _module_body_owner(sys._getframe(1)):
@@ -729,6 +740,7 @@ def register_kernel(
     availability: Callable[[], bool] | None = None,
     prepare_implementation: Callable[[], None] | None = None,
     traits_factory: Callable[[], dict[str, frozenset[Any]]] | None = None,
+    profile: OpProfile | None = None,
 ) -> Callable:
     """Decorator to register a kernel function or stateful kernel class.
 
@@ -754,6 +766,9 @@ def register_kernel(
 
     Returns:
         A decorator that records and returns the implementation or reference.
+
+    ``profile`` opts synchronous functions into op/layer host metadata collection.
+    Omission leaves the implementation unchanged; stateful classes are not yet supported.
 
     Example::
 
@@ -802,6 +817,10 @@ def register_kernel(
             traits_factory=traits_factory,
         )
 
+        if profile is not None:
+            from tokenspeed_kernel.op_profile import wrap_op_for_profiling
+
+            impl = wrap_op_for_profiling(impl, spec=spec, profile=profile)
         KernelRegistry.get().register(spec, impl)
         return impl
 

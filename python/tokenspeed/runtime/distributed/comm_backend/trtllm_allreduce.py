@@ -33,7 +33,9 @@ once at init; model-level preparation may later grow it in place.
 """
 
 import torch
+from tokenspeed_kernel.op_profile import current_op_metadata
 from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.profile_communication import profile_all_reduce
 
 from tokenspeed.runtime.distributed.comm_backend.base import CommBackend, Group
 
@@ -281,6 +283,7 @@ class TrtllmAllReduceBackend(CommBackend):
     # CommBackend interface
     # ------------------------------------------------------------------
 
+    @profile_all_reduce("trtllm_all_reduce")
     def all_reduce(
         self,
         tensor: torch.Tensor | tuple[torch.Tensor, ...],
@@ -288,7 +291,20 @@ class TrtllmAllReduceBackend(CommBackend):
         op=None,
     ) -> torch.Tensor | tuple[torch.Tensor, ...]:
         if not isinstance(tensor, torch.Tensor):
-            return super().all_reduce(tensor, group, op=op)
+            result = super().all_reduce(tensor, group, op=op)
+            metadata = current_op_metadata()
+            if metadata is not None and len(tensor) > 1:
+                # Individual payloads may select different strategies. Keep
+                # their aggregate traffic, without claiming one route capacity.
+                for key in (
+                    "comm_algorithm",
+                    "comm_protocol",
+                    "comm_transport",
+                    "comm_transport_source",
+                ):
+                    metadata.pop(key, None)
+                metadata["comm_route_unavailable"] = "multiple payload route decisions"
+            return result
 
         if op is None:
             op = torch.distributed.ReduceOp.SUM

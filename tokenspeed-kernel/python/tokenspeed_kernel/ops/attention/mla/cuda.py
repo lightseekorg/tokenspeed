@@ -19,6 +19,7 @@
 # SOFTWARE.
 
 from tokenspeed_kernel._optional import has_optional_package
+from tokenspeed_kernel.op_profile import OpProfile, profile_function
 from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.registry import error_fn
 
@@ -32,5 +33,18 @@ if current_platform().is_hopper_plus and has_optional_package("flash_mla"):
         flash_mla_with_kvcache,
         get_mla_metadata,
     )
+
+    # Preserve the vendor's signature, optional arguments and return values.
+    flash_mla_with_kvcache = profile_function(
+        "attention",
+        "mla_decode",
+        implementation="flashmla_decode",
+        profile=OpProfile(
+            "flashmla_decode.v1",
+            scalar_args=("head_dim_v", "causal", "is_fp8_kvcache"),
+            integer_tensor_args=("cache_seqlens",),
+        ),
+    )(flash_mla_with_kvcache)
+
 
 __all__ = ["flash_mla_sparse_fwd", "flash_mla_with_kvcache", "get_mla_metadata"]
