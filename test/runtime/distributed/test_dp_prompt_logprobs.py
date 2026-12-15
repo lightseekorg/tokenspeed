@@ -1,0 +1,169 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+"""DP prompt chunks include peers with no prompt rows, over real NCCL."""
+
+import sys
+from datetime import timedelta
+from pathlib import Path
+
+import pytest
+import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from ci_system.ci_register import register_cuda_ci  # noqa: E402
+
+register_cuda_ci(est_time=60, suite="runtime-4gpu", exclusive_group="process-groups")
+
+# One idle rank, two uneven prefill plans and a decode-only peer.
+COUNTS = (0, 1, 7, 2)
+
+
+def _worker(rank: int, rendezvous: str):
+    torch.cuda.set_device(rank)
+    device = torch.device("cuda", rank)
+    dist.init_process_group(
+        "nccl",
+        init_method=rendezvous,
+        rank=rank,
+        world_size=len(COUNTS),
+        device_id=device,
+        timeout=timedelta(seconds=90),
+    )
+    try:
+        _check_prompt_chunks(rank, device)
+    finally:
+        dist.destroy_process_group()
+
+
+def _check_prompt_chunks(rank: int, device: torch.device):
+    from transformers import PretrainedConfig
+
+    from tokenspeed.runtime.distributed.comm_backend.nccl import NcclBackend
+    from tokenspeed.runtime.distributed.comm_backend.registry import set_global_backend
+    from tokenspeed.runtime.distributed.process_group_manager import (
+        process_group_manager,
+    )
+    from tokenspeed.runtime.execution.context import InputLogprobRows
+    from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+    from tokenspeed.runtime.layers.logits_processor import (
+        LogitsMetadata,
+        LogitsProcessor,
+    )
+    from tokenspeed.runtime.layers.vocab_parallel_embedding import ParallelLMHead
+    from tokenspeed.runtime.sampling.utils import (
+        gather_token_logprobs,
+        top_token_logprobs,
+    )
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+
+    torch.backends.cuda.matmul.allow_tf32 = False
+    group = tuple(range(len(COUNTS)))
+    process_group_manager.register_process_group("nccl", group, dist.group.WORLD)
+    set_global_backend(NcclBackend())
+    vocab, hidden_size = 32768, 8
+    # Dyadic products make the reference independent of cuBLAS's tiling.
+    weight = (
+        torch.arange(vocab * hidden_size, device=device).reshape(vocab, hidden_size)
+        % 31
+        - 15
+    ).float() / 16
+    head = (
+        ParallelLMHead(
+            vocab,
+            hidden_size,
+            params_dtype=torch.float32,
+            padding_size=1,
+            tp_rank=rank,
+            tp_size=len(group),
+            tp_group=group,
+        )
+        .to(device)
+        .requires_grad_(False)
+    )
+    with torch.no_grad():
+        head.weight.copy_(weight.chunk(len(group))[rank])
+    for order in ("torch", "blockwise"):
+        global_server_args_dict["logprob_order"] = order
+        processor = LogitsProcessor(
+            PretrainedConfig(vocab_size=vocab),
+            tp_rank=rank,
+            tp_size=len(group),
+            tp_group=group,
+            attn_tp_size=1,
+            dp_lm_head_tp=True,
+            skip_all_gather=True,
+        )
+        processor.prepare_communication(head)
+        for chunk in (1, 3, 16):
+            count = COUNTS[rank]
+            hidden = (
+                torch.arange(count * hidden_size, device=device).reshape(
+                    count, hidden_size
+                )
+                % 13
+                - 6
+            ).float() / 8
+            targets = torch.arange(count, device=device, dtype=torch.int64) * 13 + rank
+            plan = None
+            top_k = 5 if order == "torch" else 0
+            if rank in (1, 2):
+                plan = InputLogprobRows(
+                    rows=torch.arange(count, device=device),
+                    targets=targets,
+                    slots=torch.zeros(count, device=device, dtype=torch.int64),
+                    num_input_rows=count,
+                    chunk_tokens=chunk + rank % 2,
+                    rows_per_rank=None,
+                    gathered_to_rows=None,
+                    top_k=top_k,
+                )
+            metadata = LogitsMetadata(
+                forward_mode=ForwardMode.DECODE if rank == 3 else ForwardMode.EXTEND,
+                query_shard=None,
+                input_logprob_rows=plan,
+                gather_ids=torch.arange(count, device=device),
+                all_decode_or_idle=False,
+                global_num_tokens=list(COUNTS),
+                logits_rows_selected=rank == 0,
+            )
+            output = processor(None, hidden, head, metadata)
+            expected = hidden @ weight.T
+            assert torch.equal(output.next_token_logits, expected)
+            if plan is None:
+                assert output.input_token_logprobs is None
+            else:
+                expected_scores = gather_token_logprobs(
+                    expected, targets, logprob_order=order
+                )
+                assert torch.equal(output.input_token_logprobs, expected_scores)
+                if top_k:
+                    values, ids = top_token_logprobs(expected, top_k)
+                    assert torch.equal(output.input_top_logprobs_val, values)
+                    assert torch.equal(output.input_top_logprobs_idx, ids)
+
+
+@pytest.mark.skipif(
+    torch.cuda.device_count() < len(COUNTS), reason="requires four GPUs"
+)
+def test_dp_prompt_chunks_nccl(tmp_path):
+    mp.spawn(_worker, args=((tmp_path / "rv").as_uri(),), nprocs=len(COUNTS))

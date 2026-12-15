@@ -423,6 +423,7 @@ class LogitsProcessor(nn.Module):
         if dp_lm_head_tp and max(tp_size, attn_tp_size) % min(tp_size, attn_tp_size):
             raise ValueError("LM head and attention TP groups must tile each other")
         self._row_replicas = min(attn_tp_size, tp_size) if dp_lm_head_tp else 1
+        self._head_spans_dp = dp_lm_head_tp and tp_size > attn_tp_size
 
         # DP head gathers contain the sampled/verify rows across DP groups,
         # not all prefill tokens. Larger prompt-logprob batches use NCCL.
@@ -932,6 +933,15 @@ class LogitsProcessor(nn.Module):
         model has them), whole on every rank.
         """
         shard = self._query_shard(logits_metadata)
+        input_token_logprobs = input_top = None
+        if logits_metadata.input_logprob_rows is not None or (
+            self._head_spans_dp and not logits_metadata.all_decode_or_idle
+        ):
+            # DP peers without prompt rows must join the same chunk exchanges.
+            input_token_logprobs, input_top = self.compute_input_token_logprobs(
+                hidden_states, lm_head, logits_metadata, shard
+            )
+
         # Cache-only chunks may have no logits rows. DP heads still join
         # their peers' exchange, and every layout retains the empty taps.
         if logits_metadata.logits_rows_selected and hidden_states.shape[0] == 0:
@@ -967,15 +977,6 @@ class LogitsProcessor(nn.Module):
                 next_token_logits=logits,
                 next_token_ids=next_token_ids,
                 hidden_states=capture,
-            )
-
-        # Prompt logprobs read the [num_input_rows, hidden] activations this
-        # rank holds, so they are scored before the sampled-row selection
-        # below (on a shard: before the sampled rows leave it).
-        input_token_logprobs = input_top = None
-        if logits_metadata.input_logprob_rows is not None:
-            input_token_logprobs, input_top = self.compute_input_token_logprobs(
-                hidden_states, lm_head, logits_metadata, shard
             )
 
         # Get the last hidden states and last logits for the next token prediction
@@ -1134,7 +1135,7 @@ class LogitsProcessor(nn.Module):
         lm_head: VocabParallelEmbedding,
         logits_metadata: LogitsMetadata,
         shard: QueryShardPlan | None,
-    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
+    ) -> tuple[torch.Tensor | None, tuple[torch.Tensor, torch.Tensor] | None]:
         """Logprob of each named prompt row's next token, position-chunked.
 
         The rows (``logits_metadata.input_logprob_rows``) are pushed through the
@@ -1183,27 +1184,46 @@ class LogitsProcessor(nn.Module):
             fp32 ``[plan rows]`` logprobs in row order, the whole plan's, and
             with a ``top_k`` the ``([plan rows, top_k]`` fp32 values,
             ``[plan rows, top_k]`` int64 ids``) of each row's most likely next
-            tokens, most likely first; None without one.
+            tokens, most likely first; None without one. A peer participating
+            only in the head exchanges returns two None values.
 
         Raises:
             ValueError: The model narrowed its logits rows (``hidden_states``
                 does not cover every input row it computed), so prompt rows
                 have no activations to read.
-            RuntimeError: The head is vocab-sharded over attention-DP ranks
-                (``dp_lm_head_tp``); admission refuses such requests
-                (``LogprobServability``), so reaching here is a routing
-                error.
         """
         plan = logits_metadata.input_logprob_rows
-        if self.dp_lm_head_tp:
-            # Each chunk's LM-head TP exchange needs every peer, and the peers
-            # hold different numbers of prompt rows (attention DP), so their
-            # chunk loops would not line up; refuse rather than hang.
-            raise RuntimeError(
-                "prompt logprobs are not supported with --lm-head-tp-size > 1 "
-                "under attention DP"
+        local_plan = plan is not None
+        chunk_tokens = plan.chunk_tokens if plan is not None else 0
+        total_rows = plan.num_result_rows if plan is not None else 0
+        if self._head_spans_dp:
+            # This agreement runs only in extend/mixed forwards. Decode uses
+            # the scheduler's host counts and introduces no device sync.
+            header = torch.tensor(
+                [[total_rows, chunk_tokens]],
+                dtype=torch.int64,
+                device=hidden_states.device,
             )
-        if logits_metadata.logits_rows_selected or (
+            headers = all_gather(header, self.tp_group, dim=0).tolist()
+            if any(rows > 0 and chunk <= 0 for rows, chunk in headers):
+                raise ValueError("input_logprob_chunk_tokens must be positive")
+            total_rows = max(rows for rows, _ in headers)
+            if total_rows == 0:
+                return None, None
+            chunk_tokens = min(chunk for rows, chunk in headers if rows > 0)
+            if plan is None:
+                empty = torch.empty(0, dtype=torch.int64, device=hidden_states.device)
+                plan = InputLogprobRows(
+                    rows=empty,
+                    targets=empty,
+                    slots=empty,
+                    num_input_rows=hidden_states.shape[0],
+                    chunk_tokens=chunk_tokens,
+                    rows_per_rank=None,
+                    gathered_to_rows=None,
+                )
+        assert plan is not None
+        if (logits_metadata.logits_rows_selected and local_plan) or (
             hidden_states.shape[0] != plan.num_input_rows
         ):
             raise ValueError(
@@ -1261,8 +1281,9 @@ class LogitsProcessor(nn.Module):
                     (num_rows, top_k), dtype=torch.int64, device=hidden_states.device
                 ),
             )
-        for begin in range(0, num_rows, plan.chunk_tokens):
-            end = min(begin + plan.chunk_tokens, num_rows)
+        for offset in range(0, total_rows, chunk_tokens):
+            begin = min(offset, num_rows)
+            end = min(offset + chunk_tokens, num_rows)
             rows = source[begin:end] if index is None else source[index[begin:end]]
             logits = self._get_logits(
                 rows,
@@ -1271,15 +1292,18 @@ class LogitsProcessor(nn.Module):
                 plan=None,
                 require_full_vocab=True,
             )
-            out[begin:end] = gather_token_logprobs(
-                logits,
-                plan.targets[begin:end],
-                logprob_order=self.logprob_order,
-            )
-            if top is not None:
-                top[0][begin:end], top[1][begin:end] = top_token_logprobs(logits, top_k)
+            if begin < end:
+                out[begin:end] = gather_token_logprobs(
+                    logits,
+                    plan.targets[begin:end],
+                    logprob_order=self.logprob_order,
+                )
+                if top is not None:
+                    top[0][begin:end], top[1][begin:end] = top_token_logprobs(
+                        logits, top_k
+                    )
             del logits
-        return out, top
+        return (out, top) if local_plan else (None, None)
 
     def _lm_head_tp_row_counts(
         self, hidden_states: torch.Tensor, logits_metadata: LogitsMetadata

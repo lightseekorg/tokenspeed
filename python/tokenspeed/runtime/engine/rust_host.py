@@ -687,8 +687,6 @@ class HostConfig:
         max_req_input_len: The longest prompt.
         logprob_servability: Which logprobs the engine returns; its
             ingress refuses the others.
-        lm_head_tp_under_dp: LM-head TP under attention DP, which cannot
-            compute prompt logprobs.
         stream_interval: The server's streaming interval.
         spec_num_tokens: The verify width with speculative decoding, else
             None.
@@ -797,7 +795,6 @@ class HostConfig:
     max_model_len: int
     max_req_input_len: int
     logprob_servability: LogprobServability
-    lm_head_tp_under_dp: bool
     stream_interval: int
     spec_num_tokens: int | None
     ngram_context_len: int
@@ -2011,7 +2008,6 @@ class HostBootstrap:
                     supports_prompt_logprobs=specs.supports_prompt_logprobs,
                     vocab_size=model_config.vocab_size,
                 ),
-                lm_head_tp_under_dp=mapping.attn.has_dp and mapping.lm_head.has_tp,
                 stream_interval=server_args.stream_interval,
                 spec_num_tokens=(
                     decode_input_tokens if spec_algorithm is not None else None
