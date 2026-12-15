@@ -103,6 +103,8 @@ def test_serving_workers_inherit_cpu_affinity_after_uuid_reorder():
         routing="round_robin",
         startup_timeout_s=360,
         env={
+            # The ranks set their process titles. Preserve /proc/PID/environ for the assertion below.
+            "SPT_NOENV": "1",
             "CUDA_VISIBLE_DEVICES": visibility,
             "TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY": "true",
         },
@@ -120,7 +122,6 @@ def test_serving_workers_inherit_cpu_affinity_after_uuid_reorder():
         }
         for rank, uuid in enumerate(uuids):
             worker = workers[f"tokenspeed::scheduler_tp{rank}"]
-            assert worker.environ()["CUDA_VISIBLE_DEVICES"] == visibility
             actual = os.sched_getaffinity(worker.pid)
             policy = "NUMA-local" if unrestricted else "inherited cpuset"
             print(
@@ -128,6 +129,7 @@ def test_serving_workers_inherit_cpu_affinity_after_uuid_reorder():
                 f"policy={policy} cpus={_cpu_list(worker.pid)}",
                 flush=True,
             )
+            assert worker.environ()["CUDA_VISIBLE_DEVICES"] == visibility
             assert actual == expected[rank], (
                 rank,
                 uuid,
