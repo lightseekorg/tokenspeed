@@ -29,6 +29,15 @@ import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
 
 _LARGEM_MIN_M = 512
+# K tiles a 128-row warp pipeline tile keeps in LDS. With two (one tile's
+# copies in flight) every step of so short a tile waited out a copy's latency;
+# with three, one wave of these tiles beats the 128 x 128 tiles' two waves
+# and the clusters' underfilled one by 21-32% (cold weights, MI455X: qkvfab
+# 1024 rows 61.3 -> 47.8 us, latent up 1024 37.2 -> 26.5, o_proj 1024 19.4 ->
+# 13.2, shared down 1024 11.9 -> 8.3, 7168 x 3584 at 1280 rows 55.7 -> 44.1).
+# Where one wave of the dense kernel's 128 x 128 tiles holds the output, that
+# stays faster (7168 x 3584 at 1024 rows: 35.5 against 42.4 us).
+_SMALL_WAVE_RING = 3
 _LARGEM_BLOCK_M_CROSSOVER = 12288
 _LARGEM_WIDE_N = 3072
 # From this many rows the 256 x 256 warp pipeline tile fills the device.
@@ -3487,21 +3496,41 @@ def _largem_warp_pipeline_consume(
     BLOCK_K: gl.constexpr,
     REFILL: gl.constexpr,
     CLUSTER: gl.constexpr,
+    AHEAD: gl.constexpr = 0,
+    refill=None,
 ):
     # One K tile in two half-K steps. The two waves sharing a SIMD alternate
     # between stage0 (TDM issue + LDS reads) and stage1 (WMMA), so one wave's
-    # LDS reads overlap the other wave's matrix work.
+    # LDS reads overlap the other wave's matrix work. AHEAD later K tiles'
+    # copies may still be in flight. ``refill`` predicates the refill: a
+    # predicated-off copy moves nothing but still counts for the waits.
     HALF_K: gl.constexpr = BLOCK_K // 2
-    gl.amd.cdna5.tdm.async_wait(0)
+    gl.amd.cdna5.tdm.async_wait(2 * AHEAD)
     with gl.amd.warp_pipeline_stage("stage0"):
         if REFILL:
             # Waves 0-3 (one per SIMD) issue the refill of the other slot.
-            gl.amd.cdna5.tdm.async_load(
-                a_desc, [0, 0], a_smem.index(refill_slot), warp_used_hint=0b1111
-            )
-            gl.amd.cdna5.tdm.async_load(
-                b_desc, [0, 0], b_smem.index(refill_slot), warp_used_hint=0b1111
-            )
+            if refill is None:
+                gl.amd.cdna5.tdm.async_load(
+                    a_desc, [0, 0], a_smem.index(refill_slot), warp_used_hint=0b1111
+                )
+                gl.amd.cdna5.tdm.async_load(
+                    b_desc, [0, 0], b_smem.index(refill_slot), warp_used_hint=0b1111
+                )
+            else:
+                gl.amd.cdna5.tdm.async_load(
+                    a_desc,
+                    [0, 0],
+                    a_smem.index(refill_slot),
+                    warp_used_hint=0b1111,
+                    pred=refill,
+                )
+                gl.amd.cdna5.tdm.async_load(
+                    b_desc,
+                    [0, 0],
+                    b_smem.index(refill_slot),
+                    warp_used_hint=0b1111,
+                    pred=refill,
+                )
         a = a_smem.index(slot).slice(0, HALF_K, 1).load(layout=DOT_A)
         b = b_smem.index(slot).slice(0, HALF_K, 1).permute([1, 0]).load(layout=DOT_B)
     with gl.amd.warp_pipeline_stage("stage1"):
@@ -3533,15 +3562,16 @@ def _largem_warp_pipeline_consume(
 
 
 @gluon.constexpr_function
-def _largem_warp_pipeline_layouts(cta_m, cta_n, block_k, num_warps):
-    """LDS and WMMA layouts for a ``cta_m x cta_n`` cluster of 256 x 256 tiles.
+def _largem_warp_pipeline_layouts(cta_m, cta_n, block_k, num_warps, tile_m=256):
+    """LDS and WMMA layouts for a ``cta_m x cta_n`` cluster of ``tile_m`` x 256
+    tiles (256 x 256 unless ``tile_m`` says otherwise).
 
     The layouts span the whole cluster tile, and their CGA part places each
     CTA's 256 x 256 slice, so one TDM load multicasts an A row panel to the
     CTAs of a cluster row and a B column panel to those of a cluster column.
     """
     tile = 256
-    block_m, block_n = cta_m * tile, cta_n * tile
+    block_m, block_n = cta_m * tile_m, cta_n * tile
     # CTA-id bits walk M first, then N; the same bases as
     # make_cga_layout([cta_m, cta_n], [cta_m, cta_n], [0, 1]).
     cga = [[1 << i, 0] for i in range(cta_m.bit_length() - 1)] + [
@@ -3564,7 +3594,7 @@ def _largem_warp_pipeline_layouts(cta_m, cta_n, block_k, num_warps):
         [16, 16, 32],
         a_transposed=False,
         b_transposed=True,
-        slice_m=tile,
+        slice_m=tile_m,
         slice_n=tile,
         transposed=True,
     )
@@ -3575,7 +3605,7 @@ def _largem_warp_pipeline_layouts(cta_m, cta_n, block_k, num_warps):
     # B sits in LDS as [N, K], so its CGA bases swap the operand's (K, N).
     cga_b = [[x[1], x[0]] for x in gl.DotOperandLayout(1, wmma_layout, 8).cga_layout]
     shared_a, shared_b, _ = gl.amd.cdna5.make_partitioned_dot_layouts(
-        tile,
+        tile_m,
         tile,
         gl.PaddedSharedLayout.with_identity_for(
             [[block_k, 8]], [block_m, block_k], [1, 0], cga_a
@@ -3587,7 +3617,7 @@ def _largem_warp_pipeline_layouts(cta_m, cta_n, block_k, num_warps):
         [16, 16, 32],
         a_transposed=False,
         b_transposed=True,
-        slice_m=tile,
+        slice_m=tile_m,
         slice_n=tile,
         transposed=True,
     )
@@ -3618,6 +3648,8 @@ def _wmma_tdm_dense_largem_warp_pipeline_kernel(
     BLOCK_K: gl.constexpr,
     GROUP_M: gl.constexpr,
     NUM_XCDS: gl.constexpr,
+    TILE_M: gl.constexpr = 256,
+    RING: gl.constexpr = 2,
 ):
     """Eight-wave warp pipeline BF16 CDNA5 GEMM for wide large-M projections.
 
@@ -3628,15 +3660,22 @@ def _wmma_tdm_dense_largem_warp_pipeline_kernel(
     handled by bounding the TDM descriptors at the real M and N, which
     zero-fills the loads past the edge and clips the TDM store; CTAs wholly
     past the edge still run the loop, so every cluster barrier completes.
+
+    ``TILE_M`` rows per CTA (256, or 128 for one wave of a few hundred rows)
+    and ``RING`` K tiles in LDS: with two, one tile's copies are in flight
+    while the tile before it multiplies; a 128-row tile's step is short next
+    to a copy, so it keeps three.
     """
     gl.static_assert(gl.num_warps() == 8, "the warp pipeline needs two waves per SIMD")
     gl.static_assert(gl.num_ctas() == CTA_M * CTA_N, "one CTA per cluster tile")
-    BLOCK_M: gl.constexpr = CTA_M * 256
+    BLOCK_M: gl.constexpr = CTA_M * TILE_M
     BLOCK_N: gl.constexpr = CTA_N * 256
     CLUSTER: gl.constexpr = CTA_M * CTA_N > 1
     # Built here rather than passed in: layout objects are not valid launch
     # arguments for the JIT hooks (compile monitor) that serialize them.
-    layouts: gl.constexpr = _largem_warp_pipeline_layouts(CTA_M, CTA_N, BLOCK_K, 8)
+    layouts: gl.constexpr = _largem_warp_pipeline_layouts(
+        CTA_M, CTA_N, BLOCK_K, 8, TILE_M
+    )
     SHARED_A: gl.constexpr = layouts[0]
     SHARED_B: gl.constexpr = layouts[1]
     SHARED_OUT: gl.constexpr = layouts[2]
@@ -3668,49 +3707,99 @@ def _wmma_tdm_dense_largem_warp_pipeline_kernel(
         layout=SHARED_B,
     )
     a_smem = gl.allocate_shared_memory(
-        a_ptr.dtype.element_ty, [2, BLOCK_M, BLOCK_K], SHARED_A
+        a_ptr.dtype.element_ty, [RING, BLOCK_M, BLOCK_K], SHARED_A
     )
     b_smem = gl.allocate_shared_memory(
-        b_ptr.dtype.element_ty, [2, BLOCK_N, BLOCK_K], SHARED_B
+        b_ptr.dtype.element_ty, [RING, BLOCK_N, BLOCK_K], SHARED_B
     )
 
-    gl.amd.cdna5.tdm.async_load(a_desc, [0, 0], a_smem.index(0), warp_used_hint=0b1111)
-    gl.amd.cdna5.tdm.async_load(b_desc, [0, 0], b_smem.index(0), warp_used_hint=0b1111)
-    a_desc = gl.amd.cdna5.tdm.update_tensor_descriptor(a_desc, add_offsets=[0, BLOCK_K])
-    b_desc = gl.amd.cdna5.tdm.update_tensor_descriptor(b_desc, add_offsets=[0, BLOCK_K])
-    acc = gl.zeros((BLOCK_M, BLOCK_N), gl.float32, WMMA_LAYOUT)
-    num_k_tiles = gl.cdiv(K, BLOCK_K)
-    gl.assume(num_k_tiles > 0)
-    # Double buffer: consuming K tile i refills the other slot with tile i + 1.
-    for i in range(0, num_k_tiles - 1):
+    if RING == 2:
+        gl.amd.cdna5.tdm.async_load(
+            a_desc, [0, 0], a_smem.index(0), warp_used_hint=0b1111
+        )
+        gl.amd.cdna5.tdm.async_load(
+            b_desc, [0, 0], b_smem.index(0), warp_used_hint=0b1111
+        )
+        a_desc = gl.amd.cdna5.tdm.update_tensor_descriptor(
+            a_desc, add_offsets=[0, BLOCK_K]
+        )
+        b_desc = gl.amd.cdna5.tdm.update_tensor_descriptor(
+            b_desc, add_offsets=[0, BLOCK_K]
+        )
+        acc = gl.zeros((BLOCK_M, BLOCK_N), gl.float32, WMMA_LAYOUT)
+        num_k_tiles = gl.cdiv(K, BLOCK_K)
+        gl.assume(num_k_tiles > 0)
+        # Double buffer: consuming K tile i refills the other slot with tile
+        # i + 1.
+        for i in range(0, num_k_tiles - 1):
+            a_desc, b_desc, acc = _largem_warp_pipeline_consume(
+                a_smem,
+                b_smem,
+                i % 2,
+                (i + 1) % 2,
+                a_desc,
+                b_desc,
+                acc,
+                dot_a,
+                dot_b,
+                BLOCK_K,
+                True,
+                CLUSTER,
+            )
         a_desc, b_desc, acc = _largem_warp_pipeline_consume(
             a_smem,
             b_smem,
-            i % 2,
-            (i + 1) % 2,
+            (num_k_tiles - 1) % 2,
+            0,
             a_desc,
             b_desc,
             acc,
             dot_a,
             dot_b,
             BLOCK_K,
-            True,
+            False,
             CLUSTER,
         )
-    a_desc, b_desc, acc = _largem_warp_pipeline_consume(
-        a_smem,
-        b_smem,
-        (num_k_tiles - 1) % 2,
-        0,
-        a_desc,
-        b_desc,
-        acc,
-        dot_a,
-        dot_b,
-        BLOCK_K,
-        False,
-        CLUSTER,
-    )
+    else:
+        gl.static_assert(not CLUSTER, "a deeper ring runs without a cluster")
+        num_k_tiles = gl.cdiv(K, BLOCK_K)
+        gl.assume(num_k_tiles >= RING)
+        # RING - 1 K tiles lead the one being multiplied.
+        for lead in gl.static_range(RING - 1):
+            gl.amd.cdna5.tdm.async_load(
+                a_desc, [0, 0], a_smem.index(lead), warp_used_hint=0b1111
+            )
+            gl.amd.cdna5.tdm.async_load(
+                b_desc, [0, 0], b_smem.index(lead), warp_used_hint=0b1111
+            )
+            a_desc = gl.amd.cdna5.tdm.update_tensor_descriptor(
+                a_desc, add_offsets=[0, BLOCK_K]
+            )
+            b_desc = gl.amd.cdna5.tdm.update_tensor_descriptor(
+                b_desc, add_offsets=[0, BLOCK_K]
+            )
+        acc = gl.zeros((BLOCK_M, BLOCK_N), gl.float32, WMMA_LAYOUT)
+        # Consuming K tile i refills the slot tile i - 1 left with tile
+        # i + RING - 1. The last RING - 1 tiles refill nothing: their copies
+        # are predicated off, so every step waits on the same count (a wait
+        # may not sit between the stages of two tiles outside the loop).
+        for i in range(0, num_k_tiles):
+            a_desc, b_desc, acc = _largem_warp_pipeline_consume(
+                a_smem,
+                b_smem,
+                i % RING,
+                (i + RING - 1) % RING,
+                a_desc,
+                b_desc,
+                acc,
+                dot_a,
+                dot_b,
+                BLOCK_K,
+                True,
+                False,
+                RING - 2,
+                (i + RING - 1 < num_k_tiles).to(gl.int32),
+            )
 
     # The operand buffers are dead here, so the output staging tile reuses
     # their LDS; one TDM store then writes the clipped tile.
@@ -3942,10 +4031,54 @@ def _warp_pipeline_lead(m: int, n: int, k: int, cluster: tuple[int, int]) -> int
     return m
 
 
+def _largem_small_wave(m: int, n: int, k: int) -> bool:
+    """Whether an ``[m, n]`` large-M output runs as one wave of 128-row warp
+    pipeline tiles: they hold it, one wave of the dense kernel's 128 x 128
+    tiles does not, and the reduction is deep enough for their ring."""
+    return (
+        n >= _LARGEM_WARP_PIPELINE_MIN_N
+        and k % _LARGEM_BLOCK_K == 0
+        and k // _LARGEM_BLOCK_K >= _SMALL_WAVE_RING
+        and triton.cdiv(m, 128) * triton.cdiv(n, 256) <= _NUM_CUS
+        and triton.cdiv(m, 128) * triton.cdiv(n, 128) > _NUM_CUS
+    )
+
+
 def _launch_largem(A: torch.Tensor, B: torch.Tensor, out: torch.Tensor) -> None:
     """Store ``A @ B.T`` in ``out``'s dtype with the large-M kernels."""
     m, k = A.shape
     n = B.shape[0]
+    if (
+        _largem_small_wave(m, n, k)
+        and out.is_contiguous()
+        and A.is_contiguous()
+        and out.dtype == torch.bfloat16
+    ):
+        # One wave of 128-row warp pipeline tiles on a three-slot K ring.
+        _wmma_tdm_dense_largem_warp_pipeline_kernel[
+            (triton.cdiv(m, 128) * triton.cdiv(n, 256),)
+        ](
+            A,
+            B,
+            out,
+            A.stride(0),
+            B.stride(0),
+            out.stride(0),
+            m,
+            n,
+            k,
+            CTA_M=1,
+            CTA_N=1,
+            BLOCK_K=_LARGEM_BLOCK_K,
+            GROUP_M=8,
+            NUM_XCDS=_LARGEM_NUM_XCDS,
+            TILE_M=128,
+            RING=_SMALL_WAVE_RING,
+            num_warps=8,
+            waves_per_eu=2,
+            num_ctas=1,
+        )
+        return
     # The warp pipeline kernel writes its tile with one TDM store, so it needs a
     # contiguous output.
     cluster = _largem_warp_pipeline_cluster(m, n) if out.is_contiguous() else None

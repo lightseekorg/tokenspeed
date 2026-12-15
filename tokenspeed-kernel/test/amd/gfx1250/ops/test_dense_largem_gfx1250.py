@@ -126,24 +126,68 @@ def test_largem_one_wave_runs_dense_128_tiles(monkeypatch, m, n, k):
     torch.testing.assert_close(actual, expected, atol=1e-2, rtol=1e-2)
 
 
-def test_largem_past_one_dense_wave_keeps_largem_tiles(monkeypatch):
+# Past one wave of the dense kernel's 128 x 128 tiles, while one wave of
+# 128-row warp pipeline tiles holds the output: qkvfab from 641 rows, latent
+# up and the shared down through 1152, a short reduction, ragged rows and
+# 7168 x 3584 at 1280 rows, which the 256-row clusters ran before.
+@pytest.mark.parametrize(
+    "m,n,k",
+    [
+        (641, 6288, 7168),
+        (1024, 6288, 7168),
+        (1280, 6288, 7168),
+        (1152, 7168, 3584),
+        (1024, 7168, 768),
+        (1000, 6288, 7168),
+        (1280, 3584, 7168),
+    ],
+)
+def test_largem_one_wave_of_128_row_tiles_keeps_the_largem_tiles_bits(
+    monkeypatch, m, n, k
+):
+    """The wave runs the warp pipeline kernel on 128-row tiles and a
+    three-slot K ring, and every output has the bits of the large-M kernel's
+    128 x 128 tiles, which ran these outputs before."""
     grids = []
-    kernel = mm_mod._wmma_tdm_dense_largem_kernel
+    kernel = _wmma_tdm_dense_largem_warp_pipeline_kernel
 
     class Recorder:
         def __getitem__(self, grid):
             grids.append(grid)
             return kernel[grid]
 
-    m, n, k = 1024, 7168, 768
-    assert mm_mod._largem_warp_pipeline_cluster(m, n) is None
-    monkeypatch.setattr(mm_mod, "_wmma_tdm_dense_largem_kernel", Recorder())
+    assert mm_mod._largem_small_wave(m, n, k)
+    monkeypatch.setattr(
+        mm_mod, "_wmma_tdm_dense_largem_warp_pipeline_kernel", Recorder()
+    )
     torch.manual_seed(m + n + k)
     a = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
     b = torch.randn(n, k, device="cuda", dtype=torch.bfloat16) / k**0.5
     actual = _project(a, b)
-    assert grids == [(8 * 56,)]
-    torch.testing.assert_close(actual, a @ b.T, atol=1e-2, rtol=1e-2)
+    assert grids == [(-(-m // 128) * -(-n // 256),)]
+    expected = torch.empty_like(actual)
+    mm_mod._launch_largem_tiles(a, b, expected)
+    torch.testing.assert_close(actual, expected, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(
+        actual, (a.float() @ b.float().T).to(torch.bfloat16), atol=1e-2, rtol=1e-2
+    )
+
+
+@pytest.mark.parametrize(
+    "m,n,k",
+    [
+        (640, 6288, 7168),
+        (1024, 3584, 7168),
+        (1281, 6288, 7168),
+        (1280, 7168, 3584),
+        (1024, 7168, 256),
+        (1024, 1408, 7168),
+    ],
+)
+def test_largem_128_row_wave_leaves_the_other_outputs(m, n, k):
+    """One dense wave, more than one wave of 128-row tiles, a reduction
+    shorter than the ring and a narrow output keep their kernels."""
+    assert not mm_mod._largem_small_wave(m, n, k)
 
 
 def test_largem_shared_gate_up_leaves_long_batches_to_hipblaslt():
