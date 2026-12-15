@@ -508,8 +508,8 @@ def test_owner_aligned_ep_rejects_cuda():
         )
 
 
-def test_owner_aligned_ep_rejects_kvp_without_attention_dp():
-    with pytest.raises(ValueError, match="PP1, TP1|forward coordination"):
+def test_owner_aligned_ep_rejects_kvp_with_nonlocal_attention_tp():
+    with pytest.raises(ValueError, match="Peer expert weights require PP1, TP1"):
         prepare_server_args(
             BASE
             + [
