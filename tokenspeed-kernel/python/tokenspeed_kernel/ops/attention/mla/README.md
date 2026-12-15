@@ -70,10 +70,7 @@ outputs, each lane reducing 16 consecutive latents. Its K-major registration
 reads the `[heads, 128, 512]` storage behind the K-major `w_vc` that Kimi-K3.1's
 absorbed decode keeps, two 128-bit loads per output row, and a gate that is a
 column view of a wider row, with no per-call copy. Both layouts reduce in the
-same lanes and order, so they give the same bits. On MI455X, with 12 heads,
-the K-major path takes 1.9 µs at one row and 11.8 µs at 128, against 6.1 and
-17.0 µs for `torch.bmm` and 9.8 µs at one row for copying the weight and gate
-into the latent-major kernel. It registers rows 1 to 128.
+same lanes and order, so they give the same bits. It registers rows 1 to 128.
 
 ## KVP decode value tail (`DcpValueTail`)
 
