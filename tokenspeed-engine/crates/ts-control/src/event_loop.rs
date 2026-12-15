@@ -1494,6 +1494,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             let plan = self
                 .scheduler
                 .next_execution_plan(false, self.config.prefill_delay.is_some());
+            self.publish_retirements(&outputs, &released)?;
             if let Some(l3) = &self.l3 {
                 busy |= l3.submit(&plan)?;
             }
@@ -1729,7 +1730,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             }
         }
         // Terminal publication precedes this independent all-resource certificate.
-        let physical_releases_retired = self.publish_retirements()?;
+        let physical_releases_retired = self.publish_retirements(&[], &[])?;
         // A deferred pause or release resolves once the scheduler drained.
         self.finish_drain(
             release_pending,
@@ -1869,6 +1870,10 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             // What was dispatched commits first, as no local batch follows.
             self.commit_down_to(0, events, outputs, released)?;
         }
+        // Planning removes finished native registrations. Publish old completed
+        // releases now, before an unrelated forward; this round's pending
+        // terminal output and release batch remain fenced until the footer.
+        self.publish_retirements(outputs, released)?;
         // Gathered before this round's commits: a commit may end requests
         // the batch still names.
         let ngram = match &forward {
@@ -3764,7 +3769,12 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             if !was_recording {
                 self.data_plane.set_expert_recording(true)?;
             }
-            return Ok((true, format!("expert load snapshot after {remaining} more forwards; placement commits {delay} forwards later")));
+            return Ok((
+                true,
+                format!(
+                    "expert load snapshot after {remaining} more forwards; placement commits {delay} forwards later"
+                ),
+            ));
         }
         let op = controller
             .request_snapshot()
@@ -5788,7 +5798,11 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
     }
 
     /// Returns the replica's physical release fence for Pause as well as receipts.
-    fn publish_retirements(&mut self) -> Result<bool, LoopError> {
+    fn publish_retirements(
+        &mut self,
+        unpublished_outputs: &[StreamedOutput],
+        pending_releases: &[String],
+    ) -> Result<bool, LoopError> {
         // Actual Python release completions are rank-local. Carry a failure
         // through the mandatory agreement before any rank leaves this round.
         let release_error = self
@@ -5832,6 +5846,8 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 enrollment: pending.enrollment.clone(),
                 outcome: pending.outcome.clone(),
                 output,
+                publication_pending: pending_releases.iter().any(|id| id == rid)
+                    || unpublished_outputs.iter().any(|row| &row.rid == rid),
                 scheduler,
                 forward,
                 transfer,

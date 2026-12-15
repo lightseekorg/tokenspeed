@@ -44,6 +44,38 @@ local socket result, not delivery acknowledgment. Active ownership is never
 cleared by age; unresolved peers retain the dependency and fail retirement or
 drain explicitly instead of certifying zero resources.
 
+## Query progress and round timing
+
+A query's 300 ms reply window schedules a retry after bounded backoff. Each
+replica processes its already-collected control inbox before that decision.
+A slow control round must not invalidate a reply that arrived while the thread
+was busy. Selecting an Available offer starts a separate wait for its
+Description.
+
+The round clock is collected before replica synchronization and control sends,
+so it cannot timestamp a later Probe or Describe. The first subsequent shared
+round clock arms that send's 300 ms window. This can defer the start of an
+unanswered query's timer by one control round, and avoids another collective
+just to timestamp a send. Receiving a matching Available clears the old window;
+its Description wait is armed from the next post-send clock too.
+
+Scheduling a retry retains the current epoch, peer and offer until the next
+Probe is actually sent. An idle target can poll faster than a healthy source's
+control rounds: discarding that binding at 300 ms would reject valid replies
+during the backoff, even though no replacement query exists yet. A scheduled
+retry does not repeatedly increase backoff on every empty round. When capacity
+and peer availability permit the next Probe, it replaces the binding and
+advances the epoch. A bounded scan containing only self or unavailable peers
+advances its cursor without replacing the binding or epoch; the next round
+continues scanning. A genuinely unanswered query therefore still retries;
+replies of a superseded epoch cannot reopen it. This retained query metadata
+does not allocate or certify retirement of native resources.
+
+Only the live epoch and selected peer/offer may start an import. Pause, idle,
+drain, the original request deadline, capacity checks and closed-epoch fences
+still apply before allocation. Query progress never proves resource retirement
+or extends the request's execution or retirement deadline.
+
 ## Closed frontend admission sessions
 
 A positive Busy reply describes only one native submission attempt. It cannot

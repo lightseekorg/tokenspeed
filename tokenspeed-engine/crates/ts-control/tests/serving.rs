@@ -407,6 +407,8 @@ struct FakeDevice {
     release_disconnect: bool,
     release_gate: Option<Arc<Gate>>,
     release_waiting: Option<Arc<AtomicUsize>>,
+    release_completed: Option<Arc<AtomicUsize>>,
+    execution_started: Option<Arc<AtomicUsize>>,
     release_witness: Option<Arc<AtomicUsize>>,
     /// Tokens generated per request so far.
     generated: HashMap<String, i32>,
@@ -1130,6 +1132,9 @@ impl DataPlane for FakeDevice {
             );
         }
         let ops = plan.cache_ops();
+        if let Some(started) = &self.execution_started {
+            started.fetch_add(1, Ordering::Release);
+        }
         self.plans.lock().unwrap().push((
             self.polls,
             forward.map_or_else(Vec::new, |batch| batch.request_ids.clone()),
@@ -1339,6 +1344,7 @@ impl DataPlane for FakeDevice {
             let witness = self.release_witness.clone();
             let gate = self.release_gate.clone();
             let waiting = self.release_waiting.clone();
+            let completed = self.release_completed.clone();
             let delay = Duration::from_millis(u64::try_from(self.release_delay).unwrap());
             thread::spawn(move || {
                 if let Some(gate) = gate {
@@ -1354,6 +1360,9 @@ impl DataPlane for FakeDevice {
                     witness.fetch_add(count, Ordering::SeqCst);
                 }
                 let _ = done.send(Ok(()));
+                if let Some(completed) = completed {
+                    completed.fetch_add(1, Ordering::Release);
+                }
             });
         }
         Ok(completion)
@@ -2185,6 +2194,8 @@ struct Setup {
     release_gate_rank: Option<usize>,
     release_gate: Option<Arc<Gate>>,
     release_waiting: Option<Arc<AtomicUsize>>,
+    release_completed: Option<Arc<AtomicUsize>>,
+    execution_started: Option<Arc<AtomicUsize>>,
     scripted_rank_timeout: Option<Duration>,
     release_witness: Option<Arc<AtomicUsize>>,
     /// A separate metrics directory for each rank.
@@ -2733,6 +2744,8 @@ fn fake_device(layout: Layout, rank: usize, setup: &Setup) -> FakeDevice {
             .then(|| setup.release_gate.clone())
             .flatten(),
         release_waiting: setup.release_waiting.clone(),
+        release_completed: setup.release_completed.clone(),
+        execution_started: setup.execution_started.clone(),
         release_witness: setup.release_witness.clone(),
         ack_polls: setup.cache_ack_polls.map_or(0, |polls| polls(rank)),
         replay_ack_polls: setup.replay_ack_polls.map(|polls| polls(rank)),
@@ -11986,10 +11999,14 @@ fn one_rank_release_error_is_agreed_before_any_replica_retirement_collective() {
         ranks[1].released.is_empty(),
         "failed cleanup retains the real admitted request"
     );
-    assert!(ranks.iter().all(|rank| rank.outcome.as_ref().is_err_and(|error|
-        error.contains("injected request release failure"))),
+    assert!(
+        ranks.iter().all(|rank| rank
+            .outcome
+            .as_ref()
+            .is_err_and(|error| error.contains("injected request release failure"))),
         "all native ranks must observe the same cleanup failure, not a later collective connection failure: {:?}",
-        ranks.iter().map(|rank| &rank.outcome).collect::<Vec<_>>());
+        ranks.iter().map(|rank| &rank.outcome).collect::<Vec<_>>()
+    );
 }
 
 #[test]
@@ -12019,10 +12036,13 @@ fn one_rank_missing_release_reply_is_agreed_before_any_replica_retirement_collec
         ranks[1].released.is_empty(),
         "unknown cleanup retains the real admitted request"
     );
-    assert!(ranks.iter().all(|rank| rank.outcome.as_ref().is_err_and(|error|
-        error.contains("data-plane release exited without a resource completion"))),
+    assert!(
+        ranks.iter().all(|rank| rank.outcome.as_ref().is_err_and(
+            |error| error.contains("data-plane release exited without a resource completion")
+        )),
         "all native ranks must observe the same missing completion, not a later collective connection failure: {:?}",
-        ranks.iter().map(|rank| &rank.outcome).collect::<Vec<_>>());
+        ranks.iter().map(|rank| &rank.outcome).collect::<Vec<_>>()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -12161,7 +12181,13 @@ fn a_local_decode_cancel_retires_before_its_first_execution_permit() {
                 vec![script],
                 no_reaction,
             );
-            assert!(wire.lock().unwrap().rooms[&9].preallocated.is_some(), "probe never acquired its real resident row; outputs={:?}, finished={:?}, released={:?}", ranks[0].outputs, ranks[0].finished, ranks[0].released);
+            assert!(
+                wire.lock().unwrap().rooms[&9].preallocated.is_some(),
+                "probe never acquired its real resident row; outputs={:?}, finished={:?}, released={:?}",
+                ranks[0].outputs,
+                ranks[0].finished,
+                ranks[0].released
+            );
             assert!(
                 ranks[0]
                     .outputs

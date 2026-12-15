@@ -23,7 +23,10 @@
 
 use super::*;
 use ts_control::ready::{Coordinator, Settings};
-use ts_pd::ready::{ControlMessageIdentity, HandoffId, ReadyShard, ReadyTransport, WriteReceipt};
+use ts_pd::ready::{
+    ControlMessageIdentity, ControlOperationIdentity, HandoffId, ReadyShard, ReadyTransport,
+    WriteReceipt,
+};
 use ts_wire::{ReadyClaim, ReadyNotice};
 
 type ReleaseLog = Arc<Mutex<Vec<(String, i32)>>>;
@@ -42,6 +45,13 @@ struct Network {
     landings: HashMap<u16, Arc<Mutex<Vec<Landing>>>>,
     releases: HashMap<u16, ReleaseLog>,
     wires: HashMap<u16, Arc<Mutex<Wire>>>,
+    control_poll_delay: HashMap<u16, Duration>,
+    release_gate: Option<Arc<Gate>>,
+    release_waiting: Option<Arc<AtomicUsize>>,
+    release_completed: Option<Arc<AtomicUsize>>,
+    execution_started: Option<Arc<AtomicUsize>>,
+    plans: HashMap<u16, Arc<Mutex<Vec<ExecutedPlan>>>>,
+    retired_sender: Option<std::sync::mpsc::Sender<ts_wire::RequestRetired>>,
     hold_writes: bool,
     uncertain_write: bool,
     drop_first_accept: bool,
@@ -243,6 +253,15 @@ impl ReadyTransport for Peer {
         Ok(())
     }
     fn poll_control(&mut self) -> Vec<Vec<u8>> {
+        let delay = self
+            .network
+            .lock()
+            .unwrap()
+            .control_poll_delay
+            .remove(&self.port);
+        if let Some(delay) = delay {
+            thread::sleep(delay);
+        }
         self.network
             .lock()
             .unwrap()
@@ -262,9 +281,13 @@ struct Adapter {
     admissions: Vec<ts_wire::AdmissionReply>,
     admission_seals: Vec<ts_wire::AdmissionSealReply>,
     retired: Vec<ts_wire::RequestRetired>,
+    retired_sender: Option<std::sync::mpsc::Sender<ts_wire::RequestRetired>>,
 }
 impl Frontend for Adapter {
     fn retired(&mut self, receipt: ts_wire::RequestRetired) {
+        if let Some(sender) = &self.retired_sender {
+            let _ = sender.send(receipt.clone());
+        }
         self.retired.push(receipt);
     }
     fn admission_sealed(&mut self, reply: ts_wire::AdmissionSealReply) {
@@ -375,7 +398,21 @@ fn worker_on_mesh(
             },
         );
     }
+    let (release_gate, release_waiting, release_completed, execution_started) = {
+        let net = network.lock().unwrap();
+        (
+            net.release_gate.clone(),
+            net.release_waiting.clone(),
+            net.release_completed.clone(),
+            net.execution_started.clone(),
+        )
+    };
     let setup = Setup {
+        release_gate_rank: Some(0),
+        release_gate,
+        release_waiting,
+        release_completed,
+        execution_started,
         decode_ready: true,
         grammar: grammars.is_some(),
         resident_requests: Some(16),
@@ -393,6 +430,11 @@ fn worker_on_mesh(
     )));
     let device = fake_device(Layout::Single, 0, &setup);
     let idle_forwards = device.idle_forwards.clone();
+    network
+        .lock()
+        .unwrap()
+        .plans
+        .insert(port, device.plans.clone());
     network
         .lock()
         .unwrap()
@@ -445,7 +487,10 @@ fn worker_on_mesh(
         Some(("worker".into(), port)),
     )
     .unwrap();
-    let mut adapter = Adapter::default();
+    let mut adapter = Adapter {
+        retired_sender: network.lock().unwrap().retired_sender.clone(),
+        ..Adapter::default()
+    };
     for room in rooms {
         let mut req = disaggregated(
             &format!("r{room}"),
@@ -2968,8 +3013,10 @@ fn source_cancel_retires_a_target_prepared_before_exclusive_claim() {
             );
             break;
         }
-        assert!(std::time::Instant::now() < retired_by,
-            "source cancellation left its described target's native preparation alive beyond 2s without an exclusive claim");
+        assert!(
+            std::time::Instant::now() < retired_by,
+            "source cancellation left its described target's native preparation alive beyond 2s without an exclusive claim"
+        );
         std::thread::sleep(Duration::from_millis(1));
     }
     assert!(network.lock().unwrap().writes.is_empty());
@@ -3694,4 +3741,574 @@ fn stale_acceptance_cannot_evict_the_current_generation_in_one_native_batch() {
             "old or duplicate ACK displaced the current generation"
         );
     }
+}
+
+#[derive(Clone, Copy)]
+enum QueryReplyTiming {
+    QueuedBeforeNextRound,
+    DuringRetryBackoff,
+}
+
+struct DelayedQueryCandidate {
+    rid: String,
+    request_generation: u64,
+    residency_id: u64,
+    ready_generation: u64,
+    landing_id: String,
+    executor_id: String,
+}
+
+impl DelayedQueryCandidate {
+    fn from_reply(identity: &ControlMessageIdentity) -> Self {
+        let ControlOperationIdentity::Offer {
+            rid,
+            request_generation,
+            residency_id,
+            ready_generation,
+            ..
+        } = &identity.operation
+        else {
+            panic!("query reply must identify its offered request")
+        };
+        Self {
+            rid: rid.clone(),
+            request_generation: *request_generation,
+            residency_id: *residency_id,
+            ready_generation: *ready_generation,
+            landing_id: identity.sender.instance.clone(),
+            executor_id: identity
+                .recipient_instance
+                .as_ref()
+                .expect("query reply must name its target")
+                .clone(),
+        }
+    }
+
+    fn matches(&self, id: &HandoffId) -> bool {
+        id.rid == self.rid
+            && id.request_generation == self.request_generation
+            && id.residency_id == self.residency_id
+            && id.ready_generation == self.ready_generation
+            && id.landing_id == self.landing_id
+            && id.executor_id == self.executor_id
+    }
+}
+
+// Exercise real coordinators and schedulers with original reply bytes. Only
+// the transport delays their delivery across a busy or empty receiving round.
+fn query_write_with_slow_round(
+    reply: Option<ts_pd::ready::ControlMessageKind>,
+    poll_delay: Duration,
+    timing: QueryReplyTiming,
+) -> usize {
+    let network = Arc::new(Mutex::new(Network {
+        hold_writes: true,
+        ..Network::default()
+    }));
+    let mut source = worker(1, 2, network.clone(), &(1..=9).collect::<Vec<_>>(), 100);
+    let mut target = worker(2, 1, network.clone(), &[100], 100);
+    for _ in 0..15 {
+        source.round(false).unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut cursor = network.lock().unwrap().sent_identities.len();
+    let mut delayed_candidate = None;
+    while Instant::now() < deadline {
+        if !poll_delay.is_zero() {
+            network
+                .lock()
+                .unwrap()
+                .control_poll_delay
+                .insert(2, poll_delay);
+        }
+        target.round(false).unwrap();
+        if !poll_delay.is_zero() {
+            // The peer has not run yet: this is a genuine empty next poll,
+            // even though it follows immediately after the delayed send.
+            target.round(false).unwrap();
+        }
+        source.round(false).unwrap();
+        let slow_reply_queued = {
+            let net = network.lock().unwrap();
+            let matching_reply = net.sent_identities[cursor..].iter().find(|identity| {
+                identity.sender.port == 1
+                    && matches!(
+                        (reply, identity.kind),
+                        (
+                            Some(ts_pd::ready::ControlMessageKind::Available),
+                            ts_pd::ready::ControlMessageKind::Available
+                        ) | (
+                            Some(ts_pd::ready::ControlMessageKind::Description),
+                            ts_pd::ready::ControlMessageKind::Description
+                        )
+                    )
+            });
+            if delayed_candidate.is_none() {
+                delayed_candidate = matching_reply.map(DelayedQueryCandidate::from_reply);
+            }
+            let queued = matching_reply.is_some();
+            cursor = net.sent_identities.len();
+            if !net.writes.is_empty() {
+                break;
+            }
+            queued
+        };
+        if slow_reply_queued {
+            let delayed = if matches!(timing, QueryReplyTiming::DuringRetryBackoff) {
+                let messages = network.lock().unwrap().inboxes.remove(&2).unwrap();
+                // Arm the post-send clock without delivering the response.
+                target.round(false).unwrap();
+                Some(messages)
+            } else {
+                None
+            };
+            thread::sleep(Duration::from_millis(410));
+            if let Some(messages) = delayed {
+                // Schedule a retry on an empty round, then deliver the valid
+                // response before any replacement Probe has actually been sent.
+                target.round(false).unwrap();
+                network
+                    .lock()
+                    .unwrap()
+                    .inboxes
+                    .entry(2)
+                    .or_default()
+                    .extend(messages);
+            }
+        } else {
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+    let net = network.lock().unwrap();
+    eprintln!(
+        "slow control round reply={reply:?} native_writes={}",
+        net.writes.len()
+    );
+    if let Some(candidate) = delayed_candidate {
+        assert!(
+            net.writes.iter().all(|id| candidate.matches(id)),
+            "an unrelated write cannot satisfy the delayed query"
+        );
+    }
+    net.writes.len()
+}
+
+#[test]
+fn ready_query_queued_available_survives_a_slow_control_round() {
+    assert_eq!(
+        query_write_with_slow_round(
+            Some(ts_pd::ready::ControlMessageKind::Available),
+            Duration::ZERO,
+            QueryReplyTiming::QueuedBeforeNextRound,
+        ),
+        1
+    );
+}
+
+#[test]
+fn ready_query_queued_description_survives_a_slow_control_round() {
+    assert_eq!(
+        query_write_with_slow_round(
+            Some(ts_pd::ready::ControlMessageKind::Description),
+            Duration::ZERO,
+            QueryReplyTiming::QueuedBeforeNextRound,
+        ),
+        1
+    );
+}
+
+#[test]
+fn ready_query_superseded_description_rejects_a_late_allocation() {
+    let network = Arc::new(Mutex::new(Network {
+        hold_writes: true,
+        ..Network::default()
+    }));
+    let mut source = worker(1, 2, network.clone(), &(1..=9).collect::<Vec<_>>(), 100);
+    let mut target = worker(2, 1, network.clone(), &[100], 100);
+    for _ in 0..15 {
+        source.round(false).unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let (old_epoch, old_rid) = loop {
+        target.round(false).unwrap();
+        source.round(false).unwrap();
+        let net = network.lock().unwrap();
+        if let Some(identity) = net.sent_identities.iter().find(|identity| {
+            identity.sender.port == 1
+                && matches!(identity.kind, ts_pd::ready::ControlMessageKind::Description)
+        }) {
+            let ControlOperationIdentity::Offer { epoch, rid, .. } = &identity.operation else {
+                panic!("Description must identify its query epoch")
+            };
+            break (*epoch, rid.clone());
+        }
+        drop(net);
+        assert!(
+            Instant::now() < deadline,
+            "source must publish a description"
+        );
+        thread::sleep(Duration::from_millis(2));
+    };
+    // Unlike a busy control thread, the transport has not delivered this reply.
+    let delayed = network.lock().unwrap().inboxes.remove(&2).unwrap();
+    // Establish the first shared clock after the Describe was queued.
+    target.round(false).unwrap();
+    thread::sleep(Duration::from_millis(410));
+    target.round(false).unwrap();
+    // The safety fence is the actual replacement epoch, not the earlier retry
+    // timer. A genuinely unanswered query must still reach this bounded retry.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        target.round(false).unwrap();
+        if network
+            .lock()
+            .unwrap()
+            .sent_identities
+            .iter()
+            .any(|identity| {
+                identity.sender.port == 2
+                    && matches!(
+                        &identity.operation,
+                        ControlOperationIdentity::Query { epoch } if *epoch > old_epoch
+                    )
+            })
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "unanswered query must retry");
+        thread::sleep(Duration::from_millis(2));
+    }
+    network.lock().unwrap().inboxes.insert(2, delayed);
+    target.round(false).unwrap();
+    let net = network.lock().unwrap();
+    assert!(net.imports_started.is_empty());
+    assert!(net.writes.is_empty());
+    assert!(net.sent_identities.iter().any(|identity| {
+        identity.sender.port == 2
+            && matches!(
+                identity.kind,
+                ts_pd::ready::ControlMessageKind::PreparationReleased
+            )
+            && matches!(
+                &identity.operation,
+                ControlOperationIdentity::Preparation { epoch, rid, .. }
+                    if *epoch == old_epoch && *rid == old_rid
+            )
+    }));
+}
+
+#[test]
+fn ready_query_available_received_during_retry_backoff_remains_valid() {
+    assert_eq!(
+        query_write_with_slow_round(
+            Some(ts_pd::ready::ControlMessageKind::Available),
+            Duration::ZERO,
+            QueryReplyTiming::DuringRetryBackoff,
+        ),
+        1
+    );
+}
+
+#[test]
+fn ready_query_description_received_during_retry_backoff_remains_valid() {
+    assert_eq!(
+        query_write_with_slow_round(
+            Some(ts_pd::ready::ControlMessageKind::Description),
+            Duration::ZERO,
+            QueryReplyTiming::DuringRetryBackoff,
+        ),
+        1
+    );
+}
+
+#[test]
+fn ready_query_reply_window_starts_after_a_delayed_send() {
+    assert_eq!(
+        query_write_with_slow_round(
+            None,
+            Duration::from_millis(410),
+            QueryReplyTiming::QueuedBeforeNextRound,
+        ),
+        1
+    );
+}
+
+// A two-position scan may contain only self and a retired peer. Such a scan
+// must advance the cursor without superseding an outstanding usable reply.
+fn query_after_empty_retry_scan(deliver_reply: bool) {
+    let network = Arc::new(Mutex::new(Network {
+        hold_writes: true,
+        deployment: [(1, vec![1]), (2, vec![2]), (3, vec![3])].into(),
+        ..Network::default()
+    }));
+    let mut source = worker(2, 1, network.clone(), &(1..=9).collect::<Vec<_>>(), 100);
+    let mut target = worker(1, 2, network.clone(), &[100], 100);
+    let mut retiring = worker(3, 1, network.clone(), &[], 100);
+    // No bootstrap means no target query can advance the initial cursor.
+    let landing = target.frontend_mut().messages.pop().unwrap();
+    for _ in 0..15 {
+        source.round(false).unwrap();
+    }
+    request_service_drain(&mut retiring);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !service_drain_acknowledged(&mut retiring) {
+        target.round(false).unwrap();
+        source.round(false).unwrap();
+        retiring.round(false).unwrap();
+        assert!(
+            Instant::now() < deadline,
+            "third peer must retire before probing"
+        );
+    }
+    target.frontend_mut().messages.push(landing);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let (old_epoch, candidate) = loop {
+        target.round(false).unwrap();
+        source.round(false).unwrap();
+        let net = network.lock().unwrap();
+        if let Some(identity) = net.sent_identities.iter().find(|identity| {
+            identity.sender.port == 2
+                && matches!(identity.kind, ts_pd::ready::ControlMessageKind::Description)
+        }) {
+            let ControlOperationIdentity::Offer { epoch, .. } = &identity.operation else {
+                panic!("Description must identify its query epoch")
+            };
+            break (*epoch, DelayedQueryCandidate::from_reply(identity));
+        }
+        drop(net);
+        assert!(
+            Instant::now() < deadline,
+            "source must publish the initial Description"
+        );
+        thread::sleep(Duration::from_millis(2));
+    };
+    let delayed = network.lock().unwrap().inboxes.remove(&1).unwrap();
+    target.round(false).unwrap();
+    thread::sleep(Duration::from_millis(410));
+    target.round(false).unwrap();
+    // Initial backoff doubles from 10 to 20 ms, plus at most 30 ms jitter.
+    thread::sleep(Duration::from_millis(65));
+    let before_scan = network.lock().unwrap().sent_identities.len();
+    target.round(false).unwrap();
+    assert!(
+        network.lock().unwrap().sent_identities[before_scan..]
+            .iter()
+            .all(|identity| identity.sender.port != 1
+                || !matches!(identity.kind, ts_pd::ready::ControlMessageKind::Probe)),
+        "the retired-peer/self scan must not actually send a Probe"
+    );
+    if deliver_reply {
+        network.lock().unwrap().inboxes.insert(1, delayed);
+        for _ in 0..12 {
+            target.round(false).unwrap();
+            source.round(false).unwrap();
+        }
+        let net = network.lock().unwrap();
+        assert_eq!(
+            net.writes.len(),
+            1,
+            "empty retry scan discarded a usable reply"
+        );
+        assert!(net.writes.iter().all(|id| candidate.matches(id)));
+    } else {
+        // Continuing the cursor must retry immediately on the next round,
+        // rather than leaving the empty scan as an unanswered phantom query.
+        let before_retry = network.lock().unwrap().sent_identities.len();
+        target.round(false).unwrap();
+        assert!(
+            network.lock().unwrap().sent_identities[before_retry..]
+                .iter()
+                .any(|identity| identity.sender.port == 1
+                    && matches!(&identity.operation,
+                    ControlOperationIdentity::Query { epoch } if *epoch > old_epoch)),
+            "cursor must continue to a live peer on the next round"
+        );
+    }
+}
+
+#[test]
+fn ready_query_empty_retry_scan_preserves_the_live_description() {
+    query_after_empty_retry_scan(true);
+}
+
+#[test]
+fn ready_query_empty_retry_scan_continues_to_a_live_peer() {
+    query_after_empty_retry_scan(false);
+}
+
+// The GPU substitute controls release and execution timing. Ownership and
+// certificates use the real event loop, coordinator and native scheduler.
+fn completed_release_probe(cancel: bool) {
+    use std::sync::mpsc;
+    let release = Gate::closed();
+    let waiting = Arc::new(AtomicUsize::new(0));
+    let completed = Arc::new(AtomicUsize::new(0));
+    let execution_started = Arc::new(AtomicUsize::new(0));
+    let (proof_tx, proof_rx) = mpsc::channel();
+    let network = Arc::new(Mutex::new(Network {
+        release_gate: Some(release.clone()),
+        release_waiting: Some(waiting.clone()),
+        release_completed: Some(completed.clone()),
+        execution_started: Some(execution_started.clone()),
+        retired_sender: Some(proof_tx),
+        ..Network::default()
+    }));
+    let (command_tx, command_rx) = mpsc::channel::<Option<bool>>();
+    let (round_tx, round_rx) = mpsc::channel();
+    let child_network = network.clone();
+    let child = thread::spawn(move || {
+        let mut worker = worker(1, 2, child_network, &[1, 2], 100);
+        for message in &mut worker.frontend_mut().messages {
+            if let EngineRequest::Add(request) = message {
+                match &request.rid {
+                    Some(ts_wire::StrOrList::One(rid)) if rid == "r1" => {
+                        request.retirement_nonce = Some("completed-release:decode".into());
+                        request.sampling_params.max_new_tokens =
+                            Some(if cancel { 2000 } else { 4 });
+                    }
+                    Some(ts_wire::StrOrList::One(rid)) if rid == "r2" => {
+                        request.sampling_params.max_new_tokens = Some(2000);
+                    }
+                    _ => panic!("unexpected request identity"),
+                }
+            }
+        }
+        let mut accepted = std::collections::HashSet::new();
+        while let Some(cancel_now) = command_rx.recv().unwrap() {
+            let claims: Vec<_> = worker
+                .frontend_mut()
+                .notices
+                .iter()
+                .filter(|n| n.kind == "ExecutorHello")
+                .map(|n| n.claim.clone())
+                .collect();
+            for claim in &claims {
+                if accepted.insert(claim.claim_id.clone()) {
+                    worker
+                        .frontend_mut()
+                        .messages
+                        .push(EngineRequest::ExecutorAccepted(Box::new(claim.clone())));
+                }
+            }
+            if cancel_now {
+                let claim = claims.iter().find(|c| c.rid == "r1").unwrap().clone();
+                worker
+                    .frontend_mut()
+                    .messages
+                    .push(EngineRequest::ReadyCancel(Box::new(ts_wire::ReadyCancel {
+                        rid: claim.rid.clone(),
+                        request_generation: claim.request_generation,
+                        claim: Some(claim),
+                    })));
+            }
+            worker.round(false).unwrap();
+            let generated: usize = worker
+                .frontend_mut()
+                .output
+                .iter()
+                .filter(|o| o.rid == "r1")
+                .map(|o| o.output_ids.len())
+                .sum();
+            round_tx.send(generated).unwrap();
+        }
+        (
+            worker.frontend_mut().retired.clone(),
+            worker.frontend_mut().output.clone(),
+        )
+    });
+    // These guards also release test threads on an assertion unwind.
+    struct OpenOnDrop(Arc<Gate>);
+    impl Drop for OpenOnDrop {
+        fn drop(&mut self) {
+            self.0.open();
+        }
+    }
+    let _open = OpenOnDrop(release.clone());
+    let mut cancelled = false;
+    for _ in 0..100 {
+        command_tx.send(Some(false)).unwrap();
+        let tokens = round_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        if cancel && tokens >= 2 && !cancelled {
+            command_tx.send(Some(true)).unwrap();
+            round_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            cancelled = true;
+        }
+        if waiting.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        waiting.load(Ordering::SeqCst) > 0,
+        "old request never entered actual async release"
+    );
+    assert!(
+        proof_rx.try_recv().is_err(),
+        "proof preceded the held actual cleanup"
+    );
+    let (plans, released) = {
+        let net = network.lock().unwrap();
+        (net.plans[&1].clone(), net.releases[&1].clone())
+    };
+    release.open();
+    let until = Instant::now() + Duration::from_secs(5);
+    while completed.load(Ordering::Acquire) == 0 {
+        assert!(Instant::now() < until, "release worker did not finish");
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(released.lock().unwrap().iter().any(|(rid, _)| rid == "r1"));
+    let completed_plan_count = plans.lock().unwrap().len();
+    let previous_execution = execution_started.load(Ordering::Acquire);
+    let blocked_gpu = plans.lock().unwrap();
+    command_tx.send(Some(false)).unwrap();
+    let until = Instant::now() + Duration::from_secs(5);
+    while execution_started.load(Ordering::Acquire) == previous_execution {
+        assert!(Instant::now() < until, "unrelated forward was not entered");
+        thread::yield_now();
+    }
+    let prompt_proof = proof_rx.try_recv();
+    let before_unrelated_forward = prompt_proof.is_ok();
+    drop(blocked_gpu);
+    round_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let proof =
+        prompt_proof.unwrap_or_else(|_| proof_rx.recv_timeout(Duration::from_secs(5)).unwrap());
+    for _ in 0..4 {
+        command_tx.send(Some(false)).unwrap();
+        round_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+    command_tx.send(None).unwrap();
+    let (proofs, outputs) = child.join().unwrap();
+    assert!(proof.is_valid());
+    assert_eq!(proof.rid, "r1");
+    assert_eq!(proof.replica_ranks, vec![0]);
+    assert_eq!(
+        proof.outcome,
+        if cancel { "cancelled" } else { "completed" }
+    );
+    assert_eq!(proofs.iter().filter(|r| r.rid == "r1").count(), 1);
+    assert!(plans
+        .lock()
+        .unwrap()
+        .iter()
+        .skip(completed_plan_count)
+        .all(|(_, rids, _)| rids.iter().all(|rid| rid != "r1")));
+    if !cancel {
+        assert!(outputs
+            .iter()
+            .any(|o| o.rid == "r1" && o.finish_reason.is_some()));
+    }
+    assert!(
+        before_unrelated_forward,
+        "completed cleanup waited behind an unrelated forward"
+    );
+}
+
+#[test]
+fn completed_release_does_not_wait_for_an_unrelated_forward() {
+    completed_release_probe(false);
+}
+
+#[test]
+fn cancelled_release_does_not_wait_for_an_unrelated_forward() {
+    completed_release_probe(true);
 }

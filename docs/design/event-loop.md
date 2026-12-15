@@ -282,6 +282,14 @@ remain available to the cache. Other requests' owners do not delay this proof.
 Terminal output and stage notices remain separate; they precede the certificate
 on the same output FIFO and cannot establish it.
 
+Finished scheduler registrations are removed when the next plan is built. The
+loop therefore checks completed retirement again after planning, before an
+unrelated forward can delay publication. This uses the same all-rank resource
+vote as the round footer. A terminal output batch not yet published, or a request
+in this round's pending release batch, makes that request ineligible until the
+footer. In particular, a native-only preparation cannot publish before the
+release batch has been validated. An empty registry still adds no collective.
+
 A Description can reach a target after its source's output ended. The source
 therefore owns an exact per-target preparation lease before sending it. Source
 retirement waits for positive evidence for every potential target, including an

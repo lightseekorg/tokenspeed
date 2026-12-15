@@ -379,11 +379,21 @@ struct AcceptedReply {
     control_bytes: usize,
 }
 
+const QUERY_REPLY_WAIT_MS: u64 = 300;
+
+#[derive(Clone, Copy)]
+enum ReplyWindow {
+    AwaitingClock,
+    WaitingUntil(u64),
+    RetryScheduled,
+}
+
 /// A single in-flight query, including the peer and candidate whose description
 /// is awaited. The epoch changes on completion, idle expiry and manual pause.
 struct Query {
     epoch: u64,
-    until: u64,
+    // Armed by the first shared round clock known to follow the send.
+    window: ReplyWindow,
     asked: Vec<Address>,
     selected: Option<(Node, Offer)>,
 }
@@ -1823,15 +1833,12 @@ impl Coordinator {
         if std::mem::take(&mut self.activity) {
             self.last_bootstrap = Some(elapsed);
         }
-        if self.query.as_ref().is_some_and(|q| q.until <= elapsed) {
-            self.query = None;
-            self.backoff_ms = self.backoff_ms.saturating_mul(2).min(2000);
-            let jitter = self
-                .epoch
-                .wrapping_mul(37)
-                .wrapping_add(u64::from(messenger.node.address.1))
-                % 31;
-            self.probe_after = elapsed.saturating_add(self.backoff_ms + jitter);
+
+        if let Some(query) = &mut self.query {
+            if matches!(query.window, ReplyWindow::AwaitingClock) {
+                query.window =
+                    ReplyWindow::WaitingUntil(elapsed.saturating_add(QUERY_REPLY_WAIT_MS));
+            }
         }
 
         let preference_ms = if self.settings.local_peers.len() > 1 {
@@ -2081,6 +2088,22 @@ impl Coordinator {
                 elapsed,
             )?;
         }
+        // Replies collected for this round precede its no-progress timeout.
+        // A busy control thread must not discard a reply already in its inbox.
+        if let Some(query) = self.query.as_mut().filter(
+            |query| matches!(query.window, ReplyWindow::WaitingUntil(until) if until <= elapsed),
+        ) {
+            // The timer schedules retry pacing, not a new query identity. Keep
+            // the binding until its replacement Probe is actually sent below.
+            query.window = ReplyWindow::RetryScheduled;
+            self.backoff_ms = self.backoff_ms.saturating_mul(2).min(2000);
+            let jitter = self
+                .epoch
+                .wrapping_mul(37)
+                .wrapping_add(u64::from(messenger.node.address.1))
+                % 31;
+            self.probe_after = elapsed.saturating_add(self.backoff_ms + jitter);
+        }
         for ack in std::mem::take(&mut self.acknowledgements) {
             if let Some(import) = self.imports.get_mut(&ack.rid) {
                 if import.stage == ImportStage::Imported
@@ -2153,7 +2176,10 @@ impl Coordinator {
         supply.preparing_local = supply.preparing_local.saturating_add(new_imports);
         supply.free_resident = supply.free_resident.saturating_sub(new_imports);
         self.progress(round, &messenger, now, &candidates)?;
-        if self.query.is_none()
+        if self
+            .query
+            .as_ref()
+            .is_none_or(|query| matches!(query.window, ReplyWindow::RetryScheduled))
             && elapsed >= self.probe_after
             && self.pull_enabled(elapsed)
             && !self.settings.peers.is_empty()
@@ -2164,10 +2190,6 @@ impl Coordinator {
                 .iter()
                 .any(|peer| peer != &messenger.node.address && self.peer_lifecycle.available(peer))
         {
-            self.epoch = self
-                .epoch
-                .checked_add(1)
-                .ok_or_else(|| protocol("query generation exhausted"))?;
             let mut asked = Vec::new();
             for _ in 0..self.settings.peers.len().min(2) {
                 let peer = self.settings.peers[self.cursor % self.settings.peers.len()].clone();
@@ -2176,16 +2198,26 @@ impl Coordinator {
                     && !asked.contains(&peer)
                     && self.peer_lifecycle.available(&peer)
                 {
-                    messenger.send(round, &peer, None, Message::Probe { epoch: self.epoch });
                     asked.push(peer);
                 }
             }
-            self.query = Some(Query {
-                epoch: self.epoch,
-                until: elapsed.saturating_add(300),
-                asked,
-                selected: None,
-            });
+            // Scanning self or retired peers advances the cursor, but does
+            // not supersede a live binding until a Probe is actually queued.
+            if !asked.is_empty() {
+                self.epoch = self
+                    .epoch
+                    .checked_add(1)
+                    .ok_or_else(|| protocol("query generation exhausted"))?;
+                for peer in &asked {
+                    messenger.send(round, peer, None, Message::Probe { epoch: self.epoch });
+                }
+                self.query = Some(Query {
+                    epoch: self.epoch,
+                    window: ReplyWindow::AwaitingClock,
+                    asked,
+                    selected: None,
+                });
+            }
         }
         self.publish_preparations(round, &messenger);
         self.progress_peer_retirement(round, &messenger, pending_control, elapsed)?;
@@ -2274,6 +2306,9 @@ impl Coordinator {
                         && !self.accepted_replies.contains_key(&offer.rid)
                     {
                         query.selected = Some((peer.clone(), offer.clone()));
+                        // The current shared clock predates this send. The next
+                        // round starts the Description's no-progress window.
+                        query.window = ReplyWindow::AwaitingClock;
                         net.reply(round, peer, Message::Describe { epoch, offer });
                     }
                 }

@@ -312,7 +312,7 @@ impl Tracker {
                 Err(mpsc::TryRecvError::Disconnected) => {
                     return Err(DataPlaneError(
                         "data-plane release exited without a resource completion".into(),
-                    ))
+                    ));
                 }
             }
         }
@@ -519,6 +519,7 @@ pub(crate) struct Vote {
     pub enrollment: Enrollment,
     pub outcome: String,
     pub output: bool,
+    pub publication_pending: bool,
     pub scheduler: bool,
     pub forward: bool,
     pub transfer: bool,
@@ -531,6 +532,7 @@ impl Vote {
     pub fn eligible(&self) -> bool {
         self.release_complete
             && !self.output
+            && !self.publication_pending
             && !self.scheduler
             && !self.forward
             && !self.transfer
