@@ -5752,7 +5752,7 @@ TEST(DiskTierTest, CleanReserveStatusTracksHostPinsAndDiskInvalidationInO1) {
         EXPECT_FALSE(cache.coordinator.Host().CleanReserveStatus(/*target_parents=*/3).meets_target);
         EXPECT_TRUE(cache.coordinator.Host().CleanReserveStatus(/*target_parents=*/2).meets_target);
     }
-    // Dropping `pin` fires host_pin_observer and restores clean reserve immediately.
+    // Dropping `pin` decrements the bound pinned counters in finishRelease and restores clean reserve immediately.
     EXPECT_TRUE(cache.coordinator.Host().CleanReserveStatus(/*target_parents=*/3).meets_target);
 
     // Pinning leaf P1.KV via AcquireCleaningSource() blocks P0's subtree as
