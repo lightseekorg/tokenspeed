@@ -60,8 +60,9 @@ to a larger graph.
 ### Tune NVIDIA prefill graphs
 
 On NVIDIA, prefill CUDA graphs replay with the DSA attention at eager breaks
-on the PD prefill role (with `--disaggregation-layerwise-interval 0`) and on
-the aggregated role, mixed rounds included; elsewhere prefill runs eager.
+on the PD prefill role (with `--disaggregation-layerwise-interval 0`, or with
+layerwise transfer under `--enable-layerwise-prefill-graph`) and on the
+aggregated role, mixed rounds included; elsewhere prefill runs eager.
 `--disable-prefill-graph` turns them off. On the aggregated role, the default
 bucket ladder takes about 7.5 GB more per GPU, out of the KV cache, and adds
 about 7 minutes to startup. Use `--prefill-graph-capture-token-sizes` to
@@ -178,6 +179,14 @@ The following constraints apply across deployment topologies:
   up to 6 on gfx950.
 - The DSA layers run attention TP only; TokenSpeed refuses the Kimi-K3 QKV
   and output projection TP subgroups at startup.
+- A PD prefill server that streams KV layer by layer (the default
+  `--disaggregation-layerwise-interval 1`) runs prefill eager unless you pass
+  `--enable-layerwise-prefill-graph`. With it, prefill graphs replay with the
+  DSA and KDA attention at eager breaks, which still mark each layer's KV
+  ready for transfer, and the draft's prefill-round graphs replay as well.
+  The graphs take their memory out of the KV cache. A replay of 1,024 or more
+  rows keeps the residual stream replicated where eager prefill may shard it
+  by rows, so its outputs can round differently from eager.
 
 ## Choose a DSpark draft
 

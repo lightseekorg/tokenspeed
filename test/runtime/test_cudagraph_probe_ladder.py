@@ -127,6 +127,7 @@ def _prefill_graph(buckets, *, decoder_buckets=None, context_len=4096, sizes=Non
         max_num_seqs=8,
         data_parallel_size=1,
         prefill_graph_capture_batch_sizes=sizes,
+        prefill_graph_ordinary_only=False,
     )
     graph.dp_size = 1
     graph.reset_backend = []
