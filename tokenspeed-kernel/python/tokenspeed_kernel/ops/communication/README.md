@@ -25,6 +25,8 @@ The NVIDIA Triton token all-gather launches eight CTAs per rank, including
 ranks with zero rows. Reduce-scatter scales from four to 32 CTAs using the
 largest rank's row count. Both collectives need matching grids across ranks
 because each CTA synchronizes with its peers by block index.
+With PDL enabled, both wait for the producer and trigger dependents before
+the entry barrier. Consumers must wait before reading the collective's output.
 
 ## Plain all-reduce through FlashInfer BT
 
