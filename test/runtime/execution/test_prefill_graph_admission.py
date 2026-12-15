@@ -259,9 +259,7 @@ def test_kda_admits_only_the_enabled_capacity_extend_path() -> None:
 def test_kda_on_amd_admits_capacity_prefill_where_its_kernel_takes_one(
     monkeypatch, supports_capacity
 ) -> None:
-    # AMD resolves every KDA prefill backend name to "auto" and selects the
-    # kernel by registry priority, so the selected kernel's prefill_capacity
-    # trait decides; NVIDIA keeps its backend names.
+    # The selected kernel's prefill_capacity trait decides on every platform.
     from tokenspeed.runtime.layers.attention.backends.state import kda as kda_module
 
     backend = KdaAttnBackend.__new__(KdaAttnBackend)
@@ -276,9 +274,9 @@ def test_kda_on_amd_admits_capacity_prefill_where_its_kernel_takes_one(
             lambda is_amd=is_amd: SimpleNamespace(is_amd=is_amd),
         )
         admitted = backend.admits_prefill_graph(8, 1, ForwardMode.EXTEND)
-        assert admitted is (is_amd and supports_capacity)
+        assert admitted is supports_capacity
         # Only AMD's capacity launch reads a device count of the live requests.
-        assert backend._capacity_counts_live_requests is admitted
+        assert backend._capacity_counts_live_requests is (is_amd and admitted)
 
 
 def test_kda_on_amd_keeps_live_metadata_for_uncaptured_forwards(monkeypatch) -> None:
@@ -294,15 +292,18 @@ def test_kda_on_amd_keeps_live_metadata_for_uncaptured_forwards(monkeypatch) -> 
     backend.kda_backend = "auto"
     backend.step_counter = None
     backend._prefill_supports_capacity = True
+    backend._state_checkpoint_interval = None
     backend._prefill_metadata = {}
     backend._prefill_metadata_pool = None
     live = SimpleNamespace(state_checkpoints=None)
     backend.forward_metadata = live
     assert backend.prepare_prefill_metadata(8, 1, ForwardMode.EXTEND, capture=False)
     assert backend.forward_metadata is live
-    for name in ("cutedsl_kda", "cudnn"):
-        backend.kda_backend = name
-        assert backend._capacity_layout_when_uncaptured
+    assert not backend._capacity_layout_when_uncaptured
+    monkeypatch.setattr(
+        kda_module, "current_platform", lambda: SimpleNamespace(is_amd=False)
+    )
+    assert backend._capacity_layout_when_uncaptured
 
 
 def _promoting_graph(promotes):
