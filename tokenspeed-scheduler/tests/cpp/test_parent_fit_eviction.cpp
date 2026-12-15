@@ -934,6 +934,8 @@ TEST_P(HostDiskParentFitEvictionTest, CleanFirstHostAndDiskTierParentFit) {
     std::size_t disk_shortcuts = 0;
     std::size_t clean_only_steps = 0;
     std::size_t mixed_phase_steps = 0;
+    std::size_t total_fast_mixed_dirty = 0;
+    std::size_t total_walk_mixed_dirty = 0;
 
     for (int step = 0; step < 600; ++step) {
         if (step < 40 || random() % 3 == 0) {
@@ -1048,8 +1050,12 @@ TEST_P(HostDiskParentFitEvictionTest, CleanFirstHostAndDiskTierParentFit) {
                 if (!fast_host.Victims().empty()) {
                     ++clean_only_steps;
                 }
-            } else if (fast_dirty > 0) {
-                ++mixed_phase_steps;
+            } else {
+                total_fast_mixed_dirty += fast_dirty;
+                total_walk_mixed_dirty += walk_dirty;
+                if (fast_dirty > 0) {
+                    ++mixed_phase_steps;
+                }
             }
             // Verify minimized fast victims still satisfy the full demand.
             ShadowOccupancy verify_shadow{host_pool, store.Groups()};
@@ -1085,6 +1091,10 @@ TEST_P(HostDiskParentFitEvictionTest, CleanFirstHostAndDiskTierParentFit) {
     EXPECT_GT(disk_shortcuts, 50u);
     EXPECT_GT(clean_only_steps, 20u);
     EXPECT_GT(mixed_phase_steps, 20u);
+    // In mixed-phase fallthrough, deferred mixed parents rank by all-slot
+    // newest epoch; in aggregate, parent-fit must not lose more dirty entries
+    // than the block-by-block walk.
+    EXPECT_LE(total_fast_mixed_dirty, total_walk_mixed_dirty);
 }
 
 TEST_P(HostDiskParentFitEvictionTest, FallbackCleanOrderMatchesFastPathOnTiedEpoch) {

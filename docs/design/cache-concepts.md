@@ -1869,8 +1869,8 @@ Its responsibilities:
   Device block's bucket, so under KV parallelism every rank copies only the
   rows it owns; a segment one bucket cannot fill is dropped whole, even when
   another bucket has room. After dead and Device-covered segments, before
-  taking Host-only cache, placement reclaims
-  unpinned prefix-closed KV copies within a contiguous Device KV prefix,
+  taking Host-only cache, write-back segment placement and GDS Host placement
+  reclaim unpinned prefix-closed KV copies within a contiguous Device KV prefix,
   independently of Host checkpoints. A Host-only checkpoint can still resume
   on that Device prefix. Nonaligned KV tails stay whole. Sliding-window
   protection follows the actual missing Device blocks behind each checkpoint:
@@ -1887,7 +1887,13 @@ Its responsibilities:
   the held copies and before the unheld ones. With a Disk tier, clean
   Host-only cache (the Disk holds every entry the victim takes) goes after
   every Device-covered copy and before any dirty entry, whatever its age:
-  dropping it loses nothing a prefetch cannot read back. A checkpoint ranks
+  dropping it loses nothing a prefetch cannot read back. Under the default LRU
+  policy, Host block placement (`AcquireHostBlocks` / `AcquireHostLanding`,
+  used for Disk prefetch and Peer landings) uses Disk-clean-first parent-fit
+  eviction directly—bypassing the `O(N)` dead and Device-duplicate scan stages
+  on the hot path (dead entries remain collected each plan by
+  `CollectDeadEntries`)—and falls back to parent-fit dirty LRU only when clean
+  capacity cannot satisfy the batch. A checkpoint ranks
   clean by its State; one whose victim would also take a dirty page (above it
   or under it) ranks with the dirty Host-only cache instead. Evictions in the
   clean class count as `HostEvictionStats::clean`. With

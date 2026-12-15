@@ -317,7 +317,7 @@ public:
         // heap first and remaining parents wait in `deferred_dirty_` until
         // EnterSecondPhase() is called.
         EmptiableParents(const std::vector<CacheGroup>& groups, const std::vector<bool>& cached, const BlockPool& pool,
-                         const LocationSet& protected_locations, bool clean_first = false)
+                         const LocationSet& protected_locations, bool clean_first)
             : groups_{groups},
               pool_{pool},
               protected_locations_{protected_locations},

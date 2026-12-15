@@ -1260,7 +1260,7 @@ protected:
         const ParentFitOutcome outcome =
             PlanParentFitEviction(store_, pool_, block_demands, device_aging_, constraints.protected_locations,
                                   constraints.request_reclaim_candidates, constraints.request_reclaim_locations,
-                                  /*expand_state_siblings=*/false);
+                                  /*expand_state_siblings=*/false, /*clean_first=*/false);
         if (outcome.status != ParentFitStatus::kFit) {
             return std::nullopt;
         }

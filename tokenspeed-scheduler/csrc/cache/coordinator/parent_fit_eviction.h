@@ -91,13 +91,18 @@ struct ParentFitOutcome {
 // When `clean_first` is true (Host L2 with Disk tier), runs a Disk-clean phase
 // first using full Disk-clean EmptiableParents plus lazy `disk_common_order`
 // State and hole cursors, falling through seamlessly to the general LRU phase
-// only if clean capacity cannot satisfy `block_demands`.
+// only if clean capacity cannot satisfy `block_demands`. On fallthrough,
+// deferred mixed parents (holding both clean and dirty slots) remain ranked by
+// their newest child across all slots, recomputed on EnterSecondPhase() only
+// for parents that lost clean holes in Phase 1; this parent-granularity
+// approximation keeps Index metadata overhead zero while keeping Phase 1
+// entries ahead of Phase 2 so Minimize() restores excess dirty victims first.
 inline ParentFitOutcome PlanParentFitEviction(
     const CacheStore& store, const BlockPool& pool, std::span<const BlockPlacementDemand> block_demands,
     CheckpointAging aging, const CacheEvictionCandidates::LocationSet& protected_locations,
     std::span<const CacheEvictionCandidates::Candidate> request_reclaim_candidates,
     const CacheEvictionCandidates::LocationSet& request_reclaim_locations, bool expand_state_siblings,
-    bool clean_first = false) {
+    bool clean_first) {
     ProfileSpan profile_span{"PlanParentFitEviction"};
     const std::vector<CacheGroup>& groups = store.Groups();
     _assert(block_demands.size() == groups.size(), "parent-fit eviction needs one demand per group");

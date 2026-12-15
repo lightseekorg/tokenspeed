@@ -514,7 +514,7 @@ TEST(IndependentPoolTest, SharedShortfallSkipsLargeIdleIndependentPoolAndUsesPar
     const CacheEvictionCandidates::LocationSet empty_locations{&arena};
     const ParentFitOutcome outcome =
         PlanParentFitEviction(store, pool, block_demands, CheckpointAging{}, empty_locations, {}, empty_locations,
-                              /*expand_state_siblings=*/false);
+                              /*expand_state_siblings=*/false, /*clean_first=*/false);
     ASSERT_EQ(outcome.status, ParentFitStatus::kFit);
     EXPECT_LE(outcome.eviction.block_candidates, 16u) << "idle Host independent pool must not be scanned";
     EXPECT_EQ(outcome.eviction.group_scans, 1u);
@@ -619,7 +619,7 @@ TEST(IndependentPoolTest, IndependentShortfallSkipsIdleSharedGroupsAndUsesParent
     const CacheEvictionCandidates::LocationSet empty_locations{&arena};
     const ParentFitOutcome outcome =
         PlanParentFitEviction(store, pool, block_demands, CheckpointAging{}, empty_locations, {}, empty_locations,
-                              /*expand_state_siblings=*/false);
+                              /*expand_state_siblings=*/false, /*clean_first=*/false);
     ASSERT_EQ(outcome.status, ParentFitStatus::kFit);
     EXPECT_EQ(outcome.eviction.group_scans, 1u) << "only independent Group 0 should be scanned";
     EXPECT_EQ(outcome.eviction.block_candidates, 4u) << "only the 4 oldest Group 0 entries should be scanned";
@@ -653,7 +653,7 @@ TEST(IndependentPoolTest, IndependentShortfallSkipsIdleSharedGroupsAndUsesParent
         CacheEvictionCandidates::Sort(shared_reclaims);
         const ParentFitOutcome with_reclaims =
             PlanParentFitEviction(store, pool, block_demands, CheckpointAging{}, empty_locations, shared_reclaims,
-                                  shared_reclaim_locs, /*expand_state_siblings=*/false);
+                                  shared_reclaim_locs, /*expand_state_siblings=*/false, /*clean_first=*/false);
         ASSERT_EQ(with_reclaims.status, ParentFitStatus::kFit);
         EXPECT_EQ(with_reclaims.eviction.group_scans, 1u);
         EXPECT_EQ(with_reclaims.eviction.block_candidates, 4u);
@@ -813,7 +813,8 @@ TEST(IndependentPoolTest, JointShortfallStopsPreScanAtGroupShortfallAndMatchesWa
     AdmissionCandidateConstraints empty_constraints{&arena};
     const ParentFitOutcome outcome =
         PlanParentFitEviction(store, pool, block_demands, CheckpointAging{}, empty_constraints.protected_locations, {},
-                              empty_constraints.request_reclaim_locations, /*expand_state_siblings=*/false);
+                              empty_constraints.request_reclaim_locations, /*expand_state_siblings=*/false,
+                              /*clean_first=*/false);
     ASSERT_EQ(outcome.status, ParentFitStatus::kFit);
     EXPECT_LE(outcome.eviction.block_candidates, 24u)
         << "PlanParentFitEviction must stop scanning Group 0 once its shortfall is covered";
@@ -881,7 +882,8 @@ TEST(IndependentPoolTest, JointShortfallStopsPreScanAtGroupShortfallAndMatchesWa
     });
     const ParentFitOutcome impossible =
         PlanParentFitEviction(store, pool, block_demands, CheckpointAging{}, all_gpu_protected, {},
-                              empty_constraints.request_reclaim_locations, /*expand_state_siblings=*/false);
+                              empty_constraints.request_reclaim_locations, /*expand_state_siblings=*/false,
+                              /*clean_first=*/false);
     EXPECT_EQ(impossible.status, ParentFitStatus::kImpossible);
 }
 

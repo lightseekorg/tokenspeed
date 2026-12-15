@@ -33,6 +33,22 @@
 #include "utils.h"
 
 namespace tokenspeed {
+namespace {
+
+// Parent-fit eviction pays an O(P) parent pass to skip mixed-epoch fragmented
+// packed parents. When every non-State group has packing == 1, every eviction
+// already frees a whole parent, so incremental O(k log N) Fit() avoids
+// scanning the entire Disk pool on small per-branch cleaning allocations.
+bool HasPackedNonStateGroup(const CacheStore& store, const BlockPool& pool) {
+    for (std::size_t i = 0; i < store.Groups().size(); ++i) {
+        if (!store.GroupIsState(i) && pool.Packing(static_cast<std::uint32_t>(i)) > 1) {
+            return true;
+        }
+    }
+    return false;
+}
+
+}  // namespace
 
 DiskCache::DiskAllocationBatch DiskCache::AcquireDiskBlocks(std::span<const std::uint32_t> group_ids,
                                                             std::span<const std::int32_t> buckets) {
@@ -59,19 +75,25 @@ DiskCache::DiskAllocationBatch DiskCache::AcquireDiskBlocks(std::span<const std:
         std::vector<std::size_t> accepted;
         {
             std::vector<BlockPlacementDemand> block_demands = EmptyBlockDemands(store_);
-            for (const std::size_t row : unresolved) {
-                ++block_demands[group_ids[row]].blocks_by_bucket[buckets[row]];
-            }
-            TierEvictionPlanner whole_planner{store_, history_, pool, CacheTier::kDisk};
-            if (whole_planner.FitWhole(block_demands)) {
-                accepted = unresolved;
-                whole_planner.Minimize(block_demands);
-                victims = whole_planner.TakeVictims();
-            } else {
-                TierEvictionPlanner row_planner{store_, history_, pool, CacheTier::kDisk};
-                for (BlockPlacementDemand& demand : block_demands) {
-                    std::ranges::fill(demand.blocks_by_bucket, 0);
+            bool whole_fitted = false;
+            if (HasPackedNonStateGroup(store_, pool)) {
+                for (const std::size_t row : unresolved) {
+                    ++block_demands[group_ids[row]].blocks_by_bucket[buckets[row]];
                 }
+                TierEvictionPlanner whole_planner{store_, history_, pool, CacheTier::kDisk};
+                if (whole_planner.FitWhole(block_demands)) {
+                    whole_fitted = true;
+                    accepted = unresolved;
+                    whole_planner.Minimize(block_demands);
+                    victims = whole_planner.TakeVictims();
+                } else {
+                    for (BlockPlacementDemand& demand : block_demands) {
+                        std::ranges::fill(demand.blocks_by_bucket, 0);
+                    }
+                }
+            }
+            if (!whole_fitted) {
+                TierEvictionPlanner row_planner{store_, history_, pool, CacheTier::kDisk};
                 for (const std::size_t row : unresolved) {
                     auto& bucket_blocks = block_demands[group_ids[row]].blocks_by_bucket[buckets[row]];
                     ++bucket_blocks;
@@ -136,7 +158,7 @@ DiskCache::DiskAllocationBatch DiskCache::AcquireDiskBlocksPrefix(std::span<cons
         {
             std::vector<BlockPlacementDemand> block_demands = EmptyBlockDemands(store_);
             bool whole_fitted = false;
-            if (!avoid_victim) {
+            if (!avoid_victim && HasPackedNonStateGroup(store_, pool)) {
                 for (std::size_t row = first_miss; row < group_ids.size(); ++row) {
                     _assert(group_ids[row] < store_.Groups().size(), "Disk block group id out of range");
                     _assert(
