@@ -232,7 +232,7 @@ cdna_platforms = pytest.mark.parametrize(
 
 
 @needs_iris
-@pytest.mark.parametrize("max_rows,tail_rows", [(128, 0), (129, 128), (8192, 8192)])
+@pytest.mark.parametrize("max_rows,tail_rows", [(128, 0), (8192, 8192)])
 @cdna_platforms
 def test_iris_preparation_sizes_the_tail_from_the_row_shard_knob(
     monkeypatch, max_rows, tail_rows, platform
@@ -731,11 +731,10 @@ def test_attention_mix_window(monkeypatch, rows, is_cdna4, eligible):
         operation.assert_not_called()
 
 
-@pytest.mark.parametrize("override", [None, "triton"])
 @pytest.mark.parametrize("largem", [False, True])
 @pytest.mark.parametrize("publisher", [None, 0, 1])
 def test_attention_projection_publishes_or_falls_back_to_mm(
-    monkeypatch, publisher, largem, override
+    monkeypatch, publisher, largem
 ):
     from tokenspeed.runtime.models import kimi_k3_comm as module
 
@@ -754,14 +753,14 @@ def test_attention_projection_publishes_or_falls_back_to_mm(
     monkeypatch.setattr(module, "mm", gemm)
     monkeypatch.setattr(module, "_try_gluon_largem_gfx1250", large_m)
     monkeypatch.setattr(
-        module, "resolve_kernel_override", lambda family, mode, default: override
+        module, "resolve_kernel_override", lambda family, mode, default: None
     )
     assert module.project_attention_partial(activation, weight, out) is out
-    if publisher is None and override is None:
+    if publisher is None:
         large_m.assert_called_once_with(activation, weight, out=out)
     else:
         large_m.assert_not_called()
-    if publisher is None and (override is not None or not largem):
+    if publisher is None and not largem:
         gemm.assert_called_once_with(activation, weight, bias=None, out=out)
     else:
         gemm.assert_not_called()

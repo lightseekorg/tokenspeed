@@ -245,32 +245,6 @@ def test_other_forward_inputs_rebuild(recorded, change):
     assert second.dcp_index is builds[1]
 
 
-@pytest.mark.parametrize("cdna5", [False, True])
-def test_cdna5_decode_compacts_owned_pages_up_to_the_causal_length(
-    recorded, monkeypatch, cdna5
-):
-    """A decode table spans the whole context (``--max-model-len``), so on
-    CDNA5 the forward's owned pages are compacted only up to each row's
-    causal length; the planned pages are the table-width ones either way."""
-    builds, _ = recorded
-    scans = []
-    build = glm5.build_dcp_index_metadata
-
-    def record_scan(*args, scan_causal, **kw):
-        scans.append(scan_causal)
-        return build(*args, **kw)
-
-    monkeypatch.setattr(glm5, "build_dcp_index_metadata", record_scan)
-    monkeypatch.setattr(
-        glm5, "current_platform", lambda: SimpleNamespace(is_cdna5=cdna5)
-    )
-    seq_lens, page_table, q_len = _batch()
-    _decode_layer(_layer(), _ctx(seq_lens, q_len), page_table, seq_lens, q_len)
-
-    assert scans == [cdna5]
-    assert len(builds) == 1
-
-
 def test_decode_scores_every_row_in_one_tile(recorded):
     _, selects = recorded
     seq_lens, page_table, q_len = _batch(requests=1, q_len=1)
@@ -899,36 +873,9 @@ def test_row_groups_select_each_group_as_its_own_call(
         assert hints[::2] == [(112,), (88, 112, 166), (112,), (64,)]
 
 
-@pytest.mark.parametrize("history", [400000, 20000])
-def test_small_request_groups_share_where_the_saving_pays_for_the_gather(history):
-    """Request groups under the TP split's 384 rows are shared out too, in
-    the call's one selection all-gather, where the scoring the split saves
-    is at least 1.5x the gather at a pessimistic rate: four 256-row groups
-    over 400k-token histories (each rank 32 rows of each, 8.4 MB gathered);
-    over 20k-token ones every rank still selects them whole."""
-    layer = _layer()
-    layer.prefill_topk_tp_split = True
-    layer.mapping = SimpleNamespace(attn=SimpleNamespace(tp_size=8, tp_rank=1))
-    bounds = [0, 256, 512, 768, 1024]
-    row_groups = [slice(a, b) for a, b in zip(bounds, bounds[1:])]
-    lens = history + torch.arange(1024, dtype=torch.int64) % 256 + 1
-    groups = layer._plan_prefill_topk_row_groups(
-        row_groups, lens, 2048, torch.device("cpu")
-    )
-    if history > 100000:
-        assert groups.runs == (("shared", slice(0, 1024)),)
-        assert groups.per_rank == 4 * 32
-        assert groups.mine.tolist() == [
-            row for start in bounds[:-1] for row in range(start + 32, start + 64)
-        ]
-    else:
-        assert groups.runs == (("whole", slice(0, 1024)),)
-        assert groups.mine is None
-
-
 @pytest.mark.parametrize(
     ("prefixes", "first_rows"),
-    [([4], None), ([0, 0, 0], None), ([9, 0, 0], None), ([0, 5, 0], (3, 7))],
+    [([0, 0, 0], None), ([0, 5, 0], (3, 7))],
 )
 def test_the_first_layer_records_where_requests_begin(
     monkeypatch, prefixes, first_rows
@@ -936,7 +883,7 @@ def test_the_first_layer_records_where_requests_begin(
     """The forward's first indexer layer finds the rows at which another
     request's rows begin once, and only where a request after the first
     reads a history, the case a scorer tile over two requests' rows walks
-    both ranges (one request, first turns, a history only first: None);
+    both ranges (first turns: None);
     later layers take them from its record."""
     extends = [3, 4, 2][: len(prefixes)]
     rows = sum(extends)

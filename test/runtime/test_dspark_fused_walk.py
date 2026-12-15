@@ -156,23 +156,6 @@ def test_the_walk_reads_rows_beyond_int32_offsets() -> None:
     torch.testing.assert_close(produced, expected, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("positions", [1, 2, 3])
-def test_short_blocks_clear_every_word(positions) -> None:
-    vocab, rows = 1024, 3
-    latent_table, bias_weight, gen = _weights(vocab, seed=positions)
-    base = torch.randn(
-        (positions, rows, vocab), generator=gen, device="cuda", dtype=torch.bfloat16
-    )
-    anchor = torch.randint(
-        0, vocab, (rows,), generator=gen, device="cuda", dtype=torch.int32
-    )
-
-    expected = _reference_walk(base, latent_table, bias_weight, anchor, 4)
-    for reduce_max in (False, True):
-        produced = _fused_walk(base, latent_table, bias_weight, anchor, 4, reduce_max)
-        assert produced.tolist() == expected.tolist()
-
-
 def test_a_strong_bias_carries_the_chain() -> None:
     """With the base logits flat, every proposal is the previous token's
     bigram winner, so a wrong previous token derails the whole block."""

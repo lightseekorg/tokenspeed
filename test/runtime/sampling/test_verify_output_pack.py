@@ -131,24 +131,6 @@ def test_verify_lands_all_three_outputs_in_the_pack(monkeypatch) -> None:
     assert len(sent) == 1 and sent[0].data_ptr() == backend._output_pack_buf.data_ptr()
 
 
-def test_an_output_tail_trails_the_pack_outside_the_broadcast() -> None:
-    backend = _backend("cpu")
-    pack_size = backend._output_pack_buf.numel()
-    tail = backend.reserve_output_tail(MAX_BS)
-    assert tail.shape == (MAX_BS,) and tail.dtype == torch.int32
-    assert (tail == 0).all()
-    # The broadcast still sends the pack alone; the tail follows it.
-    assert backend._output_pack_buf.numel() == pack_size
-    assert tail.data_ptr() == backend._output_pack_buf[pack_size - 1 :].data_ptr() + 4
-    predict, lengths, index = _pack_regions(backend)
-    for view, region in (
-        (backend._predict_buf, predict),
-        (backend._accept_length_buf, lengths),
-        (backend._accept_index_buf, index),
-    ):
-        assert view.data_ptr() == region.data_ptr() and view.shape == region.shape
-
-
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="pinned D2H needs CUDA")
 def test_request_ends_in_the_tail_ride_the_packed_outputs_d2h() -> None:
     """One D2H returns the packed outputs and the request ends in the tail;

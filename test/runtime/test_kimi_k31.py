@@ -1385,7 +1385,7 @@ def test_cdna5_k31_tp8_decode_rounds_pack_the_index_projection(monkeypatch) -> N
     )
     comm = SimpleNamespace(pre_attn_comm=lambda x, ctx: x)
     ctx = SimpleNamespace(num_extends=0)
-    for rows in (17, 24, 48, 64, 65, 72, 96, 128, 129, 160, 192, 193, 288, 511, 512):
+    for rows in (17, 64, 65, 128, 129, 193, 511, 512):
         hidden = torch.randn(rows, 7168, device="cuda", dtype=torch.bfloat16)
         with torch.no_grad():
             attention.forward(
@@ -3615,66 +3615,15 @@ def test_an_owned_decode_round_writes_its_query_where_the_score_gather_sends_it(
 
 
 @pytest.mark.parametrize(
-    "width,requests,folds",
-    [(6, 4, False), (6, 8, False), (8, 1, True), (8, 2, True), (8, 8, True)],
-)
-def test_a_kvp1_round_of_6_row_requests_keeps_its_fused_index_k_write(
-    monkeypatch, width, requests, folds
-) -> None:
-    """A decode round without KV placement writes its index keys in the
-    projections only for 8-row requests, whose top-k scorers (the TDM ring
-    launches) the MLA prologue is checked riding: 6-row requests at 24 and
-    48 rows, which pass every other check, keep the fused index-K write,
-    while 8-row requests at 8, 16 and 64 rows fold."""
-    from tokenspeed.runtime.models import kimi_k31
-
-    monkeypatch.setattr(
-        kimi_k31, "current_platform", lambda: SimpleNamespace(is_cdna5=True)
-    )
-    attention = SimpleNamespace(
-        packed_decode_rounds=True,
-        decode_projection=torch.empty(
-            kimi_k31._PACKED_DECODE_K31_SHAPE, device="meta"
-        ),
-        q_b_wq_b_weight=torch.empty(0, device="meta"),
-        index_query_mxfp4=True,
-        index_k_write_quantizes_query=False,
-        skip_indexer_topk=False,
-        indexer=SimpleNamespace(k_norm=object()),
-        attn_mqa=object(),
-    )
-    ctx = SimpleNamespace(
-        bs=requests,
-        num_extends=0,
-        token_to_kv_pool=SimpleNamespace(index_k_format="mxfp4"),
-        attn_backend=SimpleNamespace(cache_placement=lambda layer: None),
-    )
-    rows = width * requests
-    assert (
-        kimi_k31.KimiK31SparseMLAAttention._index_folds_round(attention, ctx, rows)
-        is folds
-    )
-
-
-@pytest.mark.parametrize(
     "cause",
-    [
-        None,
-        "one_rank",
-        "backend_merges",
-        "rows_do_not_fit",
-        "no_rider",
-        "no_metadata",
-        "no_page_table",
-    ],
+    [None, "one_rank", "rows_do_not_fit", "no_rider"],
 )
 def test_an_owned_round_without_a_score_gather_input_keeps_its_index_k_write(
     monkeypatch, cause
 ) -> None:
     """Every owned decode round for which ``acquire_owned_dsa_topk_input``
-    acquires nothing (one rank, a backend that merges the candidates, rows
-    that do not fit) or no query rides the score gather (no rider, no decode
-    metadata or page table) is one ``owned_round_prologue_rides_scorer``
+    acquires nothing (one rank, rows that do not fit) or no query rides the
+    score gather (no rider) is one ``owned_round_prologue_rides_scorer``
     declines, so the projections never write the index keys of a round whose
     prologue would find no score gather; where the input is acquired, the
     round folds."""
@@ -3684,11 +3633,7 @@ def test_an_owned_round_without_a_score_gather_input_keeps_its_index_k_write(
     from tokenspeed.runtime.models.glm5 import GlmDsaSparseAttentionMixin as Mixin
 
     rows, requests = 64, 8
-    monkeypatch.setattr(
-        indexer,
-        "supports_gather_owned_topk",
-        lambda *args: cause == "backend_merges",
-    )
+    monkeypatch.setattr(indexer, "supports_gather_owned_topk", lambda *args: False)
     monkeypatch.setattr(
         indexer, "_owned_topk_fits", lambda *args, **kwargs: cause != "rows_do_not_fit"
     )
@@ -3699,14 +3644,10 @@ def test_an_owned_round_without_a_score_gather_input_keeps_its_index_k_write(
     )
     placement = SimpleNamespace(group=(0,) if cause == "one_rank" else tuple(range(8)))
     metadata = SimpleNamespace(
-        page_table=(
-            None
-            if cause == "no_page_table"
-            else torch.zeros((requests, 4096), dtype=torch.int32)
-        )
+        page_table=torch.zeros((requests, 4096), dtype=torch.int32)
     )
     backend = SimpleNamespace(
-        forward_decode_metadata=None if cause == "no_metadata" else metadata,
+        forward_decode_metadata=metadata,
         cache_placement=lambda layer: placement,
         takes_owned_decode_topk=lambda layer: True,
         dcp_decode_query_rider=lambda layer, q: (

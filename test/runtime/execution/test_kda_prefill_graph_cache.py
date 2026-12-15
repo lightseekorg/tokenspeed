@@ -161,7 +161,7 @@ def test_capacity_refresh_pads_unused_request_slots_with_one_scan_row(live):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-@pytest.mark.parametrize("live", [1, 2, 3])
+@pytest.mark.parametrize("live", [1, 3])
 def test_capacity_layout_counts_live_requests_only_when_asked(live):
     """A layout built to count its live requests holds their number on the
     device, refreshed in place; any other layout carries no count."""

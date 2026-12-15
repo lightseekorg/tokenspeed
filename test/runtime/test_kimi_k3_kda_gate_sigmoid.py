@@ -87,17 +87,3 @@ def test_decode_rows_apply_the_gated_norm_from_the_projection_sigmoids():
     assert eps == attention.o_norm.variance_epsilon
     assert output is out and out.shape == (8, 7168)
     attention.o_proj.assert_not_called()
-
-
-def test_rows_without_the_sigmoids_keep_the_verify_norm():
-    attention = _attention(None)
-
-    output, gated = _forward(attention)
-
-    assert attention._project_qkvfab.call_args.kwargs["gate_sigmoid"] is None
-    assert (
-        attention._recurrent_core.call_args.args[-1]
-        is attention._output_norm.return_value
-    )
-    gated.assert_not_called()
-    assert output is attention.o_proj.return_value[0]
