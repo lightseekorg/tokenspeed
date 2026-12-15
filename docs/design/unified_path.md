@@ -1429,17 +1429,16 @@ executor and output-processor path.
 
 Synthetic acceptance length shares executor scheduling, logit processing,
 persistent output buffers and downstream state updates with ordinary
-verification. Only the greedy sampler supports this benchmark mode. It runs
-its ordinary full-width verification kernel
-before overriding the result with a forced draft prefix and a target token
-at the selected cutoff. This retains verification cost in the benchmark;
-synchronization and downstream state updates consume only the final synthetic
-outputs. The override reuses the target argmax at the cutoff, without resampling
-or a second executor path. DP sampling and other sampling backends are rejected.
-The persistent length
-buffer is refreshed in `prepare_step` or `prepare_capture`, outside graph
-capture, using a private device generator. Preparation must remain
-asynchronous so it does not stall forward launches.
+verification. The greedy and Sonic samplers support this benchmark mode.
+FlashInfer supports it with sampled drafts. Each runs its ordinary full-width
+verification before overriding the result with a forced draft prefix and a
+target token at the selected cutoff. With FlashInfer batch-DP sampling, each
+rank verifies whole requests and applies their forced lengths before the
+group gathers the outputs. A sharded head must share the attention TP
+group so every peer starts with the same request rows.
+The sampler refreshes the persistent length buffer in `prepare_step` or
+`prepare_capture` using a private device generator outside graph capture.
+Preparation stays asynchronous so it does not stall forward launches.
 The sampler precomputes the configured length's floor, fractional part and
 integer flag at initialization and reuses them for each buffer refresh.
 Capture preparation restores the private generator before returning, so

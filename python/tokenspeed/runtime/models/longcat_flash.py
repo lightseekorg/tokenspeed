@@ -66,18 +66,13 @@ from tokenspeed.runtime.layers.quantization.base_config import (
 from tokenspeed.runtime.layers.quantization.utils import (
     should_ignore_quant_layer as _should_ignore_quant_layer,
 )
-from tokenspeed.runtime.layers.vocab_parallel_embedding import (
-    VocabParallelEmbedding as _VocabParallelEmbedding,
-)
 from tokenspeed.runtime.model_loader.weight_utils import (
     default_weight_loader as _default_weight_loader,
 )
 from tokenspeed.runtime.models.base import BaseCausalLM as _BaseCausalLM
+from tokenspeed.runtime.models.base import BaseTransformerModel as _BaseTransformerModel
 from tokenspeed.runtime.models.base.decoder_layer import (
     capture_layer_input as _capture_layer_input,
-)
-from tokenspeed.runtime.models.base.transformer_model import (
-    notify_target_capture as _notify_target_capture,
 )
 from tokenspeed.runtime.models.deepseek_v3 import (
     DeepseekV3AttentionMLA as _DeepseekV3AttentionMLA,
@@ -98,7 +93,12 @@ from tokenspeed.runtime.moe.expert_location import (
 from tokenspeed.runtime.moe.expert_location import (
     get_global_expert_location_metadata as _get_global_expert_location_metadata,
 )
-from tokenspeed.runtime.utils import LazyValue, add_prefix, get_colorful_logger
+from tokenspeed.runtime.utils import (
+    LazyValue,
+    add_prefix,
+    get_colorful_logger,
+    make_layers,
+)
 from tokenspeed.runtime.utils.cuda_stream import StreamFork as _StreamFork
 from tokenspeed.runtime.utils.env import global_server_args_dict
 
@@ -673,7 +673,8 @@ class _RuntimeLongcatDecoderLayer(nn.Module):
             )
             for branch_id in range(2)
         ]
-        self.final_norm_comm = self.branch_comm[1]
+        # The base loop's embedding-fusion and final-norm manager; both dense legs decide alike.
+        self.comm_manager = self.branch_comm[1]
         # Without attention TP the one rank of the attention-TP group holds
         # every row of its DP group either way, so the two layouts coincide
         # and no bridge is needed (pure attention DP with EP lands here).
@@ -878,7 +879,7 @@ class _RuntimeLongcatDecoderLayer(nn.Module):
         return hidden_states, residual
 
 
-class _RuntimeLongcatModel(nn.Module):
+class _RuntimeLongcatModel(_BaseTransformerModel):
     def __init__(
         self,
         config: _PretrainedConfig,
@@ -886,80 +887,29 @@ class _RuntimeLongcatModel(nn.Module):
         quant_config: _QuantizationConfig | None = None,
         prefix: str = "",
     ) -> None:
-        super().__init__()
         _ensure_longcat_config(config)
-        self.mapping = mapping
-        self.vocab_size = config.vocab_size
-
-        self.embed_tokens = _VocabParallelEmbedding(
-            config.vocab_size,
-            config.hidden_size,
-            tp_rank=self.mapping.attn.tp_rank,
-            tp_size=self.mapping.attn.tp_size,
-            tp_group=self.mapping.attn.tp_group,
-        )
+        # Set before the base constructor, whose resolve_layers() reads it.
         self.alt_stream = torch.cuda.Stream() if torch.cuda.is_available() else None
-        self.layers = nn.ModuleList(
-            [
-                _RuntimeLongcatDecoderLayer(
-                    config,
-                    layer_id,
-                    mapping=self.mapping,
-                    quant_config=quant_config,
-                    prefix=add_prefix(f"layers.{layer_id}", prefix),
-                    alt_stream=self.alt_stream,
-                )
-                for layer_id in range(config.num_hidden_layers)
-            ]
-        )
-        self.norm = _RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.layers_to_capture: list[int] = []
-        # DFLASH: each capture's positional tap index; set_dflash_layers_to_capture().
-        self._dflash_capture_idx_map: dict[int, int] = {}
+        super().__init__(config, mapping, quant_config, prefix)
 
-    def forward(
+    def resolve_layers(
         self,
-        input_ids: torch.Tensor,
-        positions: torch.Tensor,
-        ctx: _ForwardContext,
-        input_embeds: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, list[torch.Tensor] | None]:
-        if input_embeds is not None:
-            hidden_states = input_embeds
-        else:
-            # Under query context parallelism the ids are this rank's shard;
-            # the embedding gathers them to the span for its vocab shards and
-            # reduce-scatters the rows back.
-            hidden_states = self.embed_tokens(input_ids, query_shard=ctx.query_shard)
-
-        residual = None
-        aux_hidden_states = [] if self.layers_to_capture else None
-        layer = None
-        for layer_id, layer in enumerate(self.layers):
-            capture = layer_id in self.layers_to_capture
-            hidden_states, residual = layer(
-                positions,
-                hidden_states,
-                ctx,
-                residual,
-                aux_hidden_states=aux_hidden_states if capture else None,
-            )
-            if capture and ctx.target_capture_sink is not None:
-                _notify_target_capture(
-                    ctx.target_capture_sink,
-                    self._dflash_capture_idx_map,
-                    layer_id,
-                    aux_hidden_states,
-                )
-
-        if not ctx.forward_mode.is_idle() and layer is not None:
-            hidden_states, _ = layer.final_norm_comm.final_norm(
-                hidden_states,
-                residual,
-                ctx,
-                self.norm,
-            )
-        return hidden_states, aux_hidden_states
+        config: _PretrainedConfig,
+        quant_config: _QuantizationConfig | None,
+        prefix: str,
+    ) -> nn.ModuleList:
+        return make_layers(
+            config.num_hidden_layers,
+            lambda idx, prefix: _RuntimeLongcatDecoderLayer(
+                config,
+                idx,
+                mapping=self.mapping,
+                quant_config=quant_config,
+                prefix=prefix,
+                alt_stream=self.alt_stream,
+            ),
+            prefix=add_prefix("layers", prefix),
+        )
 
 
 class LongcatFlashForCausalLM(_BaseCausalLM):
@@ -1007,18 +957,6 @@ class LongcatFlashForCausalLM(_BaseCausalLM):
             if isinstance(layer.mlp, _RuntimeLongcatMoE):
                 return layer.mlp.expert_placement
         return None
-
-    def _capture_indices(self, draft: str, layer_ids: list[int]) -> list[int]:
-        # The loop taps layer inputs only; the final norm's residual is never captured.
-        num_layers = len(self.model.layers)
-        invalid = [val for val in layer_ids if val + 1 >= num_layers]
-        if invalid:
-            raise ValueError(
-                f"LongCat taps layer i + 1's input for {draft} target layer i "
-                f"and not the final norm; got ids {invalid} for {num_layers} "
-                "target layers."
-            )
-        return super()._capture_indices(draft, layer_ids)
 
     def get_param(self, params_dict, name):
         if name in params_dict:
