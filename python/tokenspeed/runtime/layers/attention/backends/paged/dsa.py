@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import math
 import os
 from contextlib import nullcontext
 from typing import TYPE_CHECKING
@@ -65,6 +66,7 @@ from tokenspeed.runtime.layers.attention.backends.paged.base import (
 )
 from tokenspeed.runtime.layers.attention.backends.paged.mla import MLAAttnBackend
 from tokenspeed.runtime.layers.attention.backends.paged.trtllm_mla import (
+    TRTLLM_BLOCK_CONSTRAINT,
     TRTLLMMLABackend,
 )
 from tokenspeed.runtime.layers.attention.backends.support import CudaGraphSupport
@@ -118,6 +120,7 @@ from tokenspeed.runtime.layers.attention.prefill_head_exchange import (
     exchange_query_rows_padded,
     return_head_rows,
 )
+from tokenspeed.runtime.utils.common import round_up
 from tokenspeed.runtime.utils.env import global_server_args_dict
 
 if TYPE_CHECKING:
@@ -393,6 +396,12 @@ class DSABackend(PagedAttentionBackend):
         )
         self.kvp_group = tuple(config.kvp_group)
         self.kvp_rank = config.kvp_rank
+        # The grouped scorer strides by one verify token. Keep request rows
+        # contiguous and preserve the dense delegate's page alignment.
+        alignment = math.lcm(
+            self.spec_num_tokens, TRTLLM_BLOCK_CONSTRAINT // kernel_page_size
+        )
+        self._dense_backend.max_num_pages = round_up(self.max_num_pages, alignment)
         self.kvp_block_granularity: int | None = None
         self.kvp_virtual_block_count: int | None = None
         if len(self.kvp_group) > 1 and spec.index_kpool is not None:
@@ -1339,7 +1348,9 @@ class DSABackend(PagedAttentionBackend):
         return self._dense_backend.override_num_extends(num_extends)
 
     def init_cuda_graph_state(self, max_bs: int) -> None:
-        self._dense_backend.init_cuda_graph_state(max_bs)
+        # The last overlapping token row can extend past the last request.
+        # Only the backing allocation grows, never the active batch.
+        self._dense_backend.init_cuda_graph_state(max_bs + 1)
 
     # Capture is inherited: the leaf default routes through this wrapper's
     # refresh, whose lazy arm fills the dense leaf's per-bs cached metadata

@@ -137,7 +137,49 @@ def _check_workspace_survives_release() -> None:
 
     dcp_plan = None
     if current_platform().is_blackwell:
+        from tokenspeed.runtime.layers.attention.backends.paged.dsa import DSABackend
+        from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
+        from tokenspeed.runtime.layers.attention.configs.dsa import DSAConfig
+
+        spec = DSAConfig(
+            backend_name="dsa",
+            num_attention_heads=96,
+            num_kv_heads=1,
+            head_dim=576,
+            attn_tp_size=1,
+            kv_lora_rank=512,
+            qk_nope_head_dim=128,
+            qk_rope_head_dim=64,
+            v_head_dim=128,
+            kv_cache_dim=576,
+            scaling=192**-0.5,
+            index_topk=2048,
+            index_head_dim=128,
+            index_n_heads=32,
+            index_k_format="mxfp4",
+            indexer_logits_dtype=torch.bfloat16,
+        )
+        config = AttnConfig(
+            device="cuda",
+            dtype=torch.bfloat16,
+            kv_cache_dtype=torch.float8_e4m3fn,
+            kv_cache_quant_method="none",
+            context_len=4096,
+            max_bs=2,
+            max_resident_requests=2,
+            components=(spec,),
+            speculative_num_draft_tokens=6,
+        )
         with saver.named_region("runtime_states"):
+            backend = DSABackend(config, spec, kernel_page_size=64)
+            backend.init_cuda_graph_state(max_bs=2)
+            pages = torch.arange(128, dtype=torch.int32, device=device).view(2, 64)
+            backend.refresh_decode_metadata(2, 2, seq_lens[:2].clamp_max(4096), pages)
+            table = backend.forward_decode_metadata.page_table
+            token_rows = dsa_deep_gemm._logits_block_table(table, 6)
+            assert token_rows.data_ptr() == table.data_ptr()
+            table_ptr = table.data_ptr()
+            expected_pages = pages.cpu()
             dcp_q = torch.zeros(8, 32, 128, device=device, dtype=torch.bfloat16)
             dcp_weights = torch.ones(8, 32, device=device)
             dcp_cache = torch.zeros(3 * 64, 132, device=device, dtype=torch.uint8)
@@ -227,6 +269,9 @@ def _check_workspace_survives_release() -> None:
             ordinary_bytes = _ordinary_bytes()
             assert ordinary_bytes == 0, ordinary_bytes
             saver.resume()
+            if dcp_plan is not None:
+                assert token_rows.data_ptr() == table.data_ptr() == table_ptr
+                assert torch.equal(token_rows[::6, :64].cpu(), expected_pages)
             # A workspace that lost its zeros miscounts the multi-CTA rows.
             assert torch.equal(select(), expected)
             if req_rows_ptr is not None:
