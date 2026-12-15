@@ -173,6 +173,7 @@ def verify_target_probabilities(
     top_ks: torch.Tensor,
     top_ps: torch.Tensor,
     bitwise_envelope: bool,
+    draft_residual: bool,
 ) -> torch.Tensor:
     """Return the filtered target probabilities that verification reads.
 
@@ -186,22 +187,29 @@ def verify_target_probabilities(
         top_ks: Contiguous int32 ``[rows]`` top-k of each row.
         top_ps: FP32 ``[rows]`` top-p of each row.
         bitwise_envelope: Whether a bitwise numerics envelope is served. It
-            keeps the batch-invariant softmax and the out-of-place fused
-            renorm, which also renormalizes rows that cut nothing. Otherwise
-            such rows keep their softmax values: the fused renorm reads and
-            writes only the rows that cut, in place, and greedy rows are
-            written one-hot from their logits.
+            normalizes with the batch-invariant softmax and keeps the
+            out-of-place fused renorm, which also rewrites rows that cut
+            nothing with its FP32 normalization.
+        draft_residual: Whether the CUDA chain verifier draws rejected tokens
+            from ``max(p - q, 0)`` against recorded draft probabilities. Its
+            draw has no target fallback when rounding leaves that residual
+            without mass, so these rows are renormalized out of place too.
+            Without either flag only the rows that cut are renormalized, in
+            place; rows that cut nothing keep their softmax values, and greedy
+            rows are written one-hot from their logits.
 
     Returns:
         FP32 ``[rows, vocab]`` probabilities.
     """
-    if not _FUSED_TOPK_TOPP_AVAILABLE:
-        normalize = softmax_batch_invariant if bitwise_envelope else softmax
+    normalize = softmax_batch_invariant if bitwise_envelope else softmax
+    # Sub-tile vocabularies need the generic filter; the fused radix
+    # implementation can leave those probability rows empty.
+    if not _FUSED_TOPK_TOPP_AVAILABLE or logits.shape[1] < _FUSED_TOPK_TOPP_MIN_VOCAB:
         probs = normalize(logits, temperature=temperatures)
         probs = top_k_renorm_prob(probs, top_ks)
         return top_p_renorm_prob(probs, top_ps, is_deterministic=True)
-    if bitwise_envelope:
-        probs = softmax_batch_invariant(logits, temperature=temperatures)
+    if bitwise_envelope or draft_residual:
+        probs = normalize(logits, temperature=temperatures)
         return fused_topk_topp_renorm(probs, top_ks, top_ps, in_place_skip=False)
     # Greedy rows skip the softmax and the cut until their one-hot is written;
     # a row that cuts nothing is neither read nor written by the renorm.
@@ -915,6 +923,9 @@ class FlashInferSamplingBackend(SamplingBackend):
                 top_p=self._top_p_pool,
                 n=n,
             )
+            # Both chain and block verification read the RuntimeStates proposal
+            # pool directly via pool_indices.
+            use_draft_prob = n > 1
 
             target_probs = verify_target_probabilities(
                 logits,
@@ -924,14 +935,18 @@ class FlashInferSamplingBackend(SamplingBackend):
                 bitwise_envelope=(
                     global_server_args_dict["numerics"] in BITWISE_ENVELOPES
                 ),
+                # Synthetic acceptance replaces the chain outcome and block
+                # verification falls back to the target law on an empty
+                # residual, so only the standard draft-probability rule
+                # emits the CUDA chain kernel's residual draw.
+                draft_residual=(
+                    use_draft_prob and not (synthetic or self._block_verify)
+                ),
             ).reshape(bs, n, -1)
 
             if self.config.enable_output_logprobs and n > 1:
                 # The verifier writes the prefix and bonus; seed the unscored tail.
                 predict.copy_(target_probs.argmax(dim=-1).reshape(-1))
-            # Both chain and block verification read the RuntimeStates proposal
-            # pool directly via pool_indices.
-            use_draft_prob = n > 1
             if (self._block_verify or synthetic) and not use_draft_prob:
                 raise RuntimeError(
                     "block verification and synthetic acceptance on this backend "

@@ -133,8 +133,11 @@ def test_far_rows_use_int64_offsets(far):
     """
     vocab = 7
     stride = (1 << 31) + 1024
+    # The view spans stride + vocab elements; only its far row is touched.
     big = torch.empty(
-        2 * stride, device="cuda", dtype=torch.float16 if far == "logits" else None
+        stride + vocab,
+        device="cuda",
+        dtype=torch.float16 if far == "logits" else None,
     )
     big = big.as_strided((2, vocab), (stride, 1))
     if far == "logits":
