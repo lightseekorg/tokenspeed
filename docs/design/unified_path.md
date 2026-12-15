@@ -702,10 +702,10 @@ its predecessor; it waits before loading the prefix and the partial scratch
 stores, and a later wait cannot repair values already loaded into registers.
 
 Gated RMSNorm preloads weights only with `weights_independent`; a contiguous
-copy disables this preload. At RSAG-to-AR boundaries the next combine-norm
-preloads the all-gathered residual before its wait, so that collective must
-not trigger early. FlashInfer adapters preserve the upstream CuTe body and
-keep PDL compilation caches separate.
+copy disables this preload. At RSAG-to-AR boundaries, combine-norm can
+preload the gathered residual before its wait because the Triton all-gather's
+`safe=True` clone completes before combine-norm runs. FlashInfer adapters
+preserve the upstream CuTe body and keep PDL compilation caches separate.
 
 The Rubin GDN decode adapter skips a CTA when either state index is negative,
 before entering the upstream body that would otherwise redirect padding to

@@ -426,6 +426,13 @@ def token_major_query_heads(gathered: torch.Tensor, padded_heads: int) -> torch.
     ranks, tokens, heads, dim = gathered.shape
     if padded_heads < ranks * heads:
         raise ValueError("padded query heads must hold every gathered head")
+    # The joint LL gather already places each token's heads side by side.
+    by_token = gathered.transpose(0, 1)
+    if by_token.is_contiguous():
+        if padded_heads == ranks * heads:
+            return by_token.view(tokens, padded_heads, dim)
+        gathered = by_token.view(1, tokens, ranks * heads, dim)
+        ranks = 1
     src = gathered.view(torch.uint8).view(ranks, tokens, -1)
     row = padded_heads * dim * gathered.element_size()
     if src.shape[-1] % 8 == 0 and row % 8 == 0:
