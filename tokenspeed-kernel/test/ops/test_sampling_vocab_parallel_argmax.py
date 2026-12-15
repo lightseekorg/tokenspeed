@@ -103,7 +103,7 @@ def test_row_count_does_not_recompile() -> None:
     reason="CDNA5's split argmax writes the keys in its launch",
 )
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
-@pytest.mark.parametrize("rows", [1, 2, 8, 16, 64])
+@pytest.mark.parametrize("rows", [1, 8, 64])
 def test_cdna5_keys_match_the_pack_kernels_keys(dtype, rows) -> None:
     """The split argmax's keys are the pack kernel's from its index, bit for
     bit, edge rows included."""

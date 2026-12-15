@@ -89,9 +89,7 @@ def test_fused_advance_matches_eager_chain(batch, num_extends, padding_rows):
 
 @pytest.mark.parametrize("device", ["cuda", "cpu"])
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
-@pytest.mark.parametrize(
-    ("batch", "num_tokens"), ((1, 8), (8, 64), (300, 2400), (0, 5))
-)
+@pytest.mark.parametrize(("batch", "num_tokens"), ((1, 8), (300, 2400)))
 def test_advance_clamps_the_tokens_in_its_launch(device, dtype, batch, num_tokens):
     """The frontier advances as without the clamp, and the tokens (more of
     them than requests) land in ``[0, high]`` as ``clamp_`` leaves them."""

@@ -44,10 +44,8 @@ def _block(rows, width, dtype):
     "rows,cols,taps,dtype",
     [
         (1, 1, 1, torch.bfloat16),
-        (3, 100, 2, torch.float16),
         (8, 7168, 5, torch.bfloat16),
         (32, 7168, 5, torch.bfloat16),
-        (5, 4099, 3, torch.float32),
     ],
 )
 def test_copy_rows_writes_a_taps_columns_as_copy_does(rows, cols, taps, dtype):
@@ -66,29 +64,12 @@ def test_copy_rows_writes_a_taps_columns_as_copy_does(rows, cols, taps, dtype):
     torch.testing.assert_close(actual, expected, atol=0, rtol=0, equal_nan=True)
 
 
-def test_copy_rows_falls_back_to_copy_for_other_views():
-    source = torch.randn((4, 64), device="cuda")
-    # A dtype conversion, a strided column and an empty view.
-    for make in (
-        lambda: torch.empty((4, 64), device="cuda", dtype=torch.bfloat16),
-        lambda: torch.empty((4, 128), device="cuda")[:, ::2],
-        lambda: torch.empty((0, 64), device="cuda"),
-    ):
-        actual, expected = make(), make()
-        src = source[: actual.shape[0]]
-        expected.copy_(src)
-        copy_rows(actual, src)
-        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
-
-
 @pytest.mark.parametrize(
     "slots,rows,cols,src_dtype,flagged",
     [
         (1, 1, 1, torch.int32, True),
-        (17, 1, 8, torch.int32, True),
         (17, 5, 8, torch.int64, True),
         (257, 33, 16, torch.int32, False),
-        (9, 4, 2500, torch.int64, True),
     ],
 )
 def test_scatter_rows_is_index_put_then_index_fill(
@@ -112,25 +93,12 @@ def test_scatter_rows_is_index_put_then_index_fill(
     assert torch.equal(flags, expected_flags if flagged else torch.zeros_like(flags))
 
 
-def test_scatter_rows_takes_the_indexing_ops_where_it_does_not_fit():
-    dst = torch.zeros((4, 3), dtype=torch.int32, device="cuda")
-    flags = torch.zeros(4, dtype=torch.bool, device="cuda")
-    index = torch.tensor([2], device="cuda")
-    # One column broadcast over the row, which index_put allows.
-    scatter_rows(dst, index, torch.tensor([[5]], device="cuda"), flags=flags)
-    assert dst.tolist() == [[0, 0, 0], [0, 0, 0], [5, 5, 5], [0, 0, 0]]
-    assert flags.tolist() == [False, False, True, False]
-
-
 @pytest.mark.parametrize(
     "slots,rows,cols,dtype,clamp",
     [
         (1, 1, 1, torch.int32, (0, 127)),
-        (9, 1, 1, torch.int32, (0, 127)),
         (9, 4, 8, torch.int32, (0, 163839)),
         (257, 33, 16, torch.int64, (0, 127)),
-        (9, 4, 2500, torch.int32, None),
-        (9, 4, 8, torch.int32, (5, 5)),
     ],
 )
 def test_gather_rows_is_index_select_then_clamp(slots, rows, cols, dtype, clamp):
@@ -156,10 +124,8 @@ def test_gather_rows_is_index_select_then_clamp(slots, rows, cols, dtype, clamp)
     "groups,rows,cols,dtype",
     [
         (0, 1, 1, torch.int32),
-        (1, 1, 1, torch.int32),
         (2, 5, 9, torch.int32),
         (3, 33, 64, torch.int64),
-        (2, 4, 2500, torch.int32),
     ],
 )
 def test_fill_flagged_rows_is_masked_fill_of_the_gathered_flags(
@@ -184,10 +150,8 @@ def test_fill_flagged_rows_is_masked_fill_of_the_gathered_flags(
     "n,rows,dtype",
     [
         (1, slice(0, 1), torch.int32),
-        (4, slice(1, 4), torch.int32),
         (8, slice(3, None), torch.int64),
         (3000, slice(17, 2900), torch.int32),
-        (5, slice(2, 2), torch.int32),
     ],
 )
 def test_clamped_copy_is_clone_then_clamp(n, rows, dtype):

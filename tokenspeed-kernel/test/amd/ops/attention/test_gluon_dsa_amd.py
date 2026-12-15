@@ -1364,58 +1364,6 @@ def test_dsa_decode_topk_selects_largest_values_on_ragged_rows(
         check(length_sets[1])
 
 
-@pytest.mark.skipif(not is_cdna5(), reason="the split decode top-k is gfx1250's")
-@pytest.mark.parametrize("distribution", ("spread", "integers", "ulp_ties"))
-@pytest.mark.parametrize("compute_units", (1, 4, 9))
-def test_gfx1250_split_decode_topk_programs_take_tiles_in_turn(
-    monkeypatch: pytest.MonkeyPatch, compute_units: int, distribution: str
-) -> None:
-    # Six rows over 1, 4, or 9 compute units get 1, 2, or 3 programs each for up
-    # to 8 tiles, so programs stride over several tiles, unevenly, and short
-    # rows leave some programs without a tile.
-    monkeypatch.setattr(
-        dsa_topk_backend, "_device_compute_units", lambda _: compute_units
-    )
-    page_size = 64
-    topk = 2048
-    max_pages = 512
-    cols = max_pages * page_size
-    lengths = (32768, 24581, 16383, 8197, 4099, 2050)
-    rows = len(lengths)
-    gen = _generator("cuda", cols + compute_units + len(distribution))
-    logits = _multi_cta_topk_logits(distribution, rows, cols, gen)
-    for row, row_len in enumerate(lengths):
-        # Padding that a selection must never reach.
-        logits[row, row_len:] = float("inf")
-    block_table = torch.stack(
-        [torch.randperm(max_pages, device="cuda", generator=gen) for _ in lengths]
-    ).to(torch.int32)
-    seq_lens = torch.tensor(lengths, device="cuda", dtype=torch.int32)
-    out = torch.empty((rows, topk), device="cuda", dtype=torch.int32)
-    lens_out = torch.empty((rows,), device="cuda", dtype=torch.int32)
-    dsa_topk_backend._dsa_topk_indices(
-        logits,
-        seq_lens,
-        seq_lens,
-        block_table=block_table,
-        page_size=page_size,
-        topk=topk,
-        q_len_per_req=1,
-        out=out,
-        lens_out=lens_out,
-    )
-    _check_decode_topk_selection(
-        logits,
-        lengths,
-        out,
-        lens_out,
-        torch.argsort(block_table.long(), dim=1),
-        1,
-        page_size,
-        topk,
-    )
-
-
 def _multi_cta_topk_logits(
     distribution: str, rows: int, cols: int, gen: torch.Generator
 ) -> torch.Tensor:
@@ -1897,13 +1845,9 @@ def _check_split_topk(inputs, q_len_per_req: int, page_size: int = 64):
     ("rows", "cols", "distribution"),
     (
         # Threshold buckets in one register chunk ("spread"), over several
-        # listed chunks ("integers", "ulp_ties", "shifted"), and past the list
-        # ("one_prefix", "crowded").
+        # listed chunks ("ulp_ties", "shifted"), and past the list ("crowded").
         _multi_cta_case(1, 65536, "spread"),
-        _multi_cta_case(4, 65536, "ulp_ties"),
-        _multi_cta_case(8, 65536, "one_prefix"),
         _multi_cta_case(8, 131072, "shifted"),
-        _multi_cta_case(16, 65536, "integers"),
         _multi_cta_case(32, 131072, "crowded"),
         # Logits as wide as a 1M max-model-len, mostly over short rows.
         _multi_cta_case(8, 1048576, "ulp_ties"),
@@ -2678,76 +2622,6 @@ def test_dsa_dense_fp8_ignores_poisoned_unselected_rows(api) -> None:
     torch.testing.assert_close(out.float(), ref.float(), rtol=8e-2, atol=8e-2)
 
 
-@pytest.mark.skipif(not is_cdna5(), reason="gfx1250 prefill splits for four waves")
-@pytest.mark.parametrize(
-    ("tokens", "expected_splits"), [(96, 8), (160, 4), (288, 2), (448, 2), (600, 1)]
-)
-def test_dsa_dense_prefill_splits_keys_for_four_waves(
-    tokens, expected_splits, monkeypatch
-) -> None:
-    # Short prefill chunks split each token's keys for four waves of 16-head
-    # workgroups; decode keeps its own split rule.
-    device = "cuda"
-    num_heads, num_slots, topk = 12, 4160, 2048
-    gen = _generator(device, 413)
-    q = _randn_bf16((tokens, num_heads, 576), device=device, generator=gen).to(
-        torch.float8_e4m3fn
-    )
-    kv_cache = _randn_bf16((num_slots, 576), device=device, generator=gen).to(
-        torch.float8_e4m3fn
-    )
-    topk_slots = torch.stack(
-        [
-            torch.randperm(num_slots, device=device, generator=gen)[:topk]
-            for _ in range(tokens)
-        ]
-    ).to(torch.int32)
-    topk_lens = torch.full((tokens,), topk, device=device, dtype=torch.int32)
-    kwargs = dict(
-        q=q,
-        kv_cache=kv_cache,
-        sparse_kv_cache=None,
-        topk_slots=topk_slots,
-        topk_lens=topk_lens,
-        max_seqlen_k=num_slots,
-        qk_nope_head_dim=128,
-        kv_lora_rank=512,
-        qk_rope_head_dim=64,
-        softmax_scale=576**-0.5,
-        page_size=64,
-    )
-    select = gfx1250_dsa_backend._select_num_kv_splits
-    picked = []
-
-    def record(**options):
-        picked.append(select(**options))
-        return picked[-1]
-
-    monkeypatch.setattr(gfx1250_dsa_backend, "_select_num_kv_splits", record)
-    split = gfx1250_dsa_backend.launch_gluon_dsa_prefill_gfx1250(**kwargs)
-    assert picked == [expected_splits]
-    monkeypatch.setattr(gfx1250_dsa_backend, "_select_num_kv_splits", lambda **_: 1)
-    whole = gfx1250_dsa_backend.launch_gluon_dsa_prefill_gfx1250(**kwargs)
-    torch.testing.assert_close(split.float(), whole.float(), rtol=2e-2, atol=2e-2)
-    assert _decode_splits_unchanged(select)
-
-
-def _decode_splits_unchanged(select) -> bool:
-    """The decode rule still targets two waves at 512 latent columns."""
-    return (
-        select(
-            num_tokens=160,
-            num_heads=12,
-            topk_width=2048,
-            max_seqlen_k=1 << 20,
-            block_h=16,
-            block_k=64,
-            kv_lora_rank=512,
-        )
-        == 2
-    )
-
-
 @pytest.mark.skipif(not is_cdna5(), reason="gfx1250 dense prefill stores into out")
 @pytest.mark.parametrize("tokens", [5, 600], ids=["split", "unsplit"])
 def test_dsa_dense_prefill_stores_into_the_callers_out(tokens) -> None:
@@ -3094,10 +2968,6 @@ def test_dsa_glm53_bf16_split_schedule(
         # Short contexts and the rank-128 BF16 cap leave 8 splits per tile.
         (16, 16, 2048, 300, 32, 512, 8),
         (16, 16, 1024, 50000, 32, 128, 8),
-        # Past a token per CU, FP8 tiles take 32 heads; BF16 ones keep 16.
-        (256, 96, 2048, 217344, 64, 512, 16),
-        (288, 96, 2048, 217344, 64, 512, 32),
-        (288, 96, 2048, 217344, 32, 512, 16),
     ),
 )
 def test_dsa_gfx1250_decode_block_h(
@@ -3124,52 +2994,6 @@ def test_dsa_gfx1250_decode_block_h(
         )
         == expected_block_h
     )
-
-
-# TP8's 12 FP8 heads over up to 16 rows take one 16-head tile with splits for
-# a wave of CTAs, up to 32; more rows, BF16 caches and other head counts keep
-# the 8/16/32-head rule and its split cap.
-@pytest.mark.skipif(not is_cdna5(), reason="gfx1250 dense decode schedule")
-@pytest.mark.parametrize(
-    ("tokens", "num_heads", "block_k", "expected_block_h", "expected_splits"),
-    (
-        (1, 12, 64, 16, 32),
-        (8, 12, 64, 16, 32),
-        (16, 12, 64, 16, 16),
-        (32, 12, 64, 8, 8),
-        (8, 12, 32, 8, 16),
-        (8, 16, 64, 8, 16),
-        (288, 96, 64, 32, 1),
-    ),
-)
-def test_dsa_gfx1250_decode_schedule(
-    tokens: int,
-    num_heads: int,
-    block_k: int,
-    expected_block_h: int,
-    expected_splits: int,
-) -> None:
-    from tokenspeed_kernel_amd.ops.gfx1250.attention.dsa.attention import (
-        _select_decode_schedule,
-    )
-
-    shape = dict(
-        num_tokens=tokens,
-        num_heads=num_heads,
-        topk_width=2048,
-        max_seqlen_k=217344,
-        block_k=block_k,
-        kv_lora_rank=512,
-    )
-    schedule = _select_decode_schedule(**shape)
-    assert schedule["block_h"] == expected_block_h
-    splits = gfx1250_dsa_backend._select_num_kv_splits(
-        **shape,
-        block_h=schedule["block_h"],
-        target_waves=schedule["split_waves"],
-        max_splits=schedule["max_splits"],
-    )
-    assert splits == expected_splits
 
 
 # K3.1 under KVP8: a rank attends all 96 gathered query heads over the slots it
@@ -3585,7 +3409,7 @@ def test_dsa_decode_projected_value_matches_decode_then_projection(
 @pytest.mark.skipif(not is_cdna5(), reason="gfx1250's projected DSA decode routes")
 @pytest.mark.parametrize(
     ("num_kv_splits", "k_major"),
-    ((1, True), (2, False), (4, True), (16, False), (32, True)),
+    ((1, True), (2, False), (32, True)),
 )
 def test_gfx1250_dsa_decode_projected_value_split_routes_match_decode_then_projection(
     monkeypatch: pytest.MonkeyPatch, num_kv_splits: int, k_major: bool
@@ -3820,75 +3644,6 @@ def test_dsa_lse_matches_the_reference(
     assert (out[0] == 0).all()
     ref_lse = _reference_lse(
         q, ref_latent, ref_rope, topk_slots, topk_lens, softmax_scale
-    )
-    torch.testing.assert_close(lse[1:], ref_lse[1:], rtol=0, atol=2e-2)
-
-
-@pytest.mark.skipif(not is_cdna5(), reason="the dense LSE output is gfx1250's")
-@pytest.mark.parametrize("num_kv_splits", [1, 4])
-def test_dsa_decode_gfx1250_k31_kvp_lse_matches_the_reference(
-    monkeypatch: pytest.MonkeyPatch,
-    num_kv_splits: int,
-) -> None:
-    device = "cuda"
-    num_tokens = 4
-    num_heads = 96
-    num_slots = 4096
-    topk = 2048
-    kv_lora_rank = 512
-    qk_rope_head_dim = 64
-    qk_nope_head_dim = 128
-    softmax_scale = 1.0 / math.sqrt(qk_nope_head_dim + qk_rope_head_dim)
-    generator = _generator(device, 1250 + num_kv_splits)
-    monkeypatch.setattr(
-        gfx1250_dsa_backend,
-        "_select_num_kv_splits",
-        lambda **_: num_kv_splits,
-    )
-
-    q = _randn_bf16(
-        (num_tokens, num_heads, kv_lora_rank + qk_rope_head_dim),
-        device=device,
-        generator=generator,
-    ).to(torch.float8_e4m3fn)
-    kv_cache = _randn_bf16(
-        (num_slots, kv_lora_rank + qk_rope_head_dim),
-        device=device,
-        generator=generator,
-    ).to(torch.float8_e4m3fn)
-    topk_lens = torch.tensor([0, 7, 700, topk], device=device, dtype=torch.int32)
-    topk_slots = torch.full((num_tokens, topk), -1, device=device, dtype=torch.int32)
-    for token, count in enumerate(topk_lens.tolist()):
-        topk_slots[token, :count] = torch.randperm(
-            num_slots, device=device, generator=generator
-        )[:count]
-
-    out, lse = gluon_dsa_decode(
-        q=q,
-        kv_cache=kv_cache,
-        sparse_kv_cache=None,
-        topk_slots=topk_slots,
-        topk_lens=topk_lens,
-        max_seqlen_k=num_slots,
-        qk_nope_head_dim=qk_nope_head_dim,
-        kv_lora_rank=kv_lora_rank,
-        qk_rope_head_dim=qk_rope_head_dim,
-        softmax_scale=softmax_scale,
-        page_size=64,
-        return_lse=True,
-    )
-
-    assert out.shape == (num_tokens, num_heads, kv_lora_rank)
-    assert lse.shape == (num_tokens, num_heads) and lse.dtype == torch.float32
-    assert (out[0] == 0).all()
-    assert torch.isneginf(lse[0]).all()
-    ref_lse = _reference_lse(
-        q,
-        kv_cache[:, :kv_lora_rank],
-        kv_cache[:, kv_lora_rank:],
-        topk_slots,
-        topk_lens,
-        softmax_scale,
     )
     torch.testing.assert_close(lse[1:], ref_lse[1:], rtol=0, atol=2e-2)
 

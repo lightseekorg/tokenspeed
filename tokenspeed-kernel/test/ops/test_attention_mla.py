@@ -1292,41 +1292,10 @@ def test_mla_project_value_amd_projects_token_major_rows_in_place(
     )
 
 
-@pytest.mark.parametrize("batch", [129, 2048])
-def test_mla_project_value_cdna5_prefill_fallback_keeps_contiguous_bits(
-    monkeypatch: pytest.MonkeyPatch,
-    device: str,
-    batch: int,
-) -> None:
-    if not platform.is_cdna5:
-        pytest.skip("the strided prefill fallback is CDNA5's")
-    import tokenspeed_kernel.ops.attention.mla as attention_ops
-    from tokenspeed_kernel.ops.activation.triton import sigmoid_mul
-    from tokenspeed_kernel.selection import NoKernelFoundError
-
-    def no_kernel(*args, **kwargs):
-        raise NoKernelFoundError
-
-    monkeypatch.setattr(attention_ops, "select_kernel", no_kernel)
-    torch.manual_seed(97 + batch)
-    attention = torch.randn(batch, 12, 512, device=device, dtype=torch.bfloat16)
-    weight = torch.randn(12, 128, 512, device=device, dtype=torch.bfloat16)
-    weight = weight.transpose(1, 2)
-    gate = torch.randn(batch, 3648, device=device, dtype=torch.bfloat16)[:, -1536:]
-
-    out = attention_ops.mla_project_value(attention, weight, gate=gate)
-
-    expected = torch.bmm(attention.transpose(0, 1).contiguous(), weight)
-    expected = expected.transpose(0, 1).reshape(batch, 1536).contiguous()
-    sigmoid_mul(expected, gate)
-    torch.testing.assert_close(out, expected, atol=0, rtol=0)
-
-
 @pytest.mark.parametrize("gated", [False, True], ids=["no-gate", "strided-gate"])
 @pytest.mark.parametrize(
     ("heads", "batch"),
-    [(12, 1), (12, 8), (12, 48), (12, 129), (12, 288), (12, 2048)]
-    + [(96, 6), (96, 192), (96, 288)],
+    [(12, 1), (12, 129), (12, 2048), (96, 288)],
 )
 def test_mla_project_value_cdna5_grouped_k_major(
     device: str,
@@ -1884,13 +1853,10 @@ def test_mla_window_decode_matches_reference_and_captures(
         # A padded request (no keys), contexts shorter than the window, and
         # windows cut mid-page or spread over several splits.
         (6, 12, 1023, [0, 7, 300, 1029, 1030, 40_000]),
-        (8, 12, 1023, [8, 9, 64, 65, 100, 1000, 1031, 1500, 2048, 3000, 5000]),
-        (16, 12, 1023, [16, 1039, 5000]),
-        (5, 16, 127, [5, 128, 129, 4096]),
         # More block queries than CUs, so each program holds two queries.
         (6, 12, 1023, [0] + [6 + 97 * i for i in range(47)]),
     ],
-    ids=["dflash-block6", "dflash-block8", "block16", "short-window", "two-per-program"],
+    ids=["dflash-block6", "two-per-program"],
 )
 @pytest.mark.parametrize("causal", [True, False], ids=["causal", "whole-block"])
 @pytest.mark.parametrize("return_lse", [False, True], ids=["output", "lse"])

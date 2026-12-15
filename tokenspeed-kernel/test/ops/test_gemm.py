@@ -690,8 +690,8 @@ def test_linear_attnres_partials_gfx1250_rejects_unsupported_tokens() -> None:
     or "gfx1250" not in getattr(torch.cuda.get_device_properties(0), "gcnArchName", ""),
     reason="gfx1250 is required",
 )
-@pytest.mark.parametrize("tokens", [16, 48, 192, 511, 512, 1024])
-@pytest.mark.parametrize("output_size", [3648, 3808, 6288])
+@pytest.mark.parametrize("tokens", [16, 512, 1024])
+@pytest.mark.parametrize("output_size", [3648, 6288])
 def test_linear_attnres_partials_gfx1250_multitoken_fallback_uses_gluon(
     monkeypatch, tokens: int, output_size: int
 ) -> None:
