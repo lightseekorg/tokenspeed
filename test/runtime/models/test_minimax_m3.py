@@ -1,11 +1,20 @@
 from __future__ import annotations
 
+import os
+import sys
 from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 import torch
 from transformers import MiniMaxM3VLTextConfig
+
+sys.path.insert(
+    0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+)
+from ci_system.ci_register import register_cuda_ci
+
+register_cuda_ci(est_time=10, suite="runtime-1gpu")
 
 from tokenspeed.runtime.configs import MiniMaxM3Config
 from tokenspeed.runtime.configs.minimax_m3_config import MiniMaxM3VisionConfig
