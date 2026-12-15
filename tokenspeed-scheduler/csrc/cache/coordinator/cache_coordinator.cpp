@@ -717,27 +717,19 @@ CoordinatorMatch CacheCoordinator::acquireTierWithKeys(std::span<const std::vect
         }
         // A State group's hits count from page 0 (PrefixProbe::Tier).
         const std::int32_t begin_block = GroupIsState(i) ? 0 : floor_tokens / store_.Geometry()[i].BlockGranularity();
-        out.per_group[i] = store_.Groups()[i].Index().AcquireMatched(
-            pool, group_keys[i], begin_block, probe.per_group[i], access_epoch, SessionForAccess(access_epoch));
+        const BlockPool* refresh = Tier == CacheTier::kDevice ? store_.HostPool() : nullptr;
+        out.per_group[i] =
+            store_.Groups()[i].Index().AcquireMatchedAndTouch(pool, group_keys[i], begin_block, probe.per_group[i],
+                                                              access_epoch, SessionForAccess(access_epoch), refresh);
         if constexpr (Tier == CacheTier::kDevice) {
-            if (store_.HostPool() != nullptr) {
-                store_.Groups()[i].Index().TouchExisting(
-                    *store_.HostPool(), std::span{group_keys[i]}.subspan(begin_block), out.per_group[i].blocks,
-                    access_epoch, SessionForAccess(access_epoch));
-            }
             recordDeviceHits(std::span{group_keys[i]}.subspan(begin_block), out.per_group[i].blocks);
         }
         if (probe.tail && !probe.tail->group_keys[i].empty()) {
             // The tail's blocks follow the full pages in the same table.
-            PrefixMatch tail_match = store_.Groups()[i].Index().AcquireMatched(
-                pool, probe.tail->group_keys[i],
-                /*begin_block=*/0, probe.tail->per_group[i], access_epoch, SessionForAccess(access_epoch));
+            PrefixMatch tail_match = store_.Groups()[i].Index().AcquireMatchedAndTouch(
+                pool, probe.tail->group_keys[i], /*begin_block=*/0, probe.tail->per_group[i], access_epoch,
+                SessionForAccess(access_epoch), refresh);
             if constexpr (Tier == CacheTier::kDevice) {
-                if (store_.HostPool() != nullptr) {
-                    store_.Groups()[i].Index().TouchExisting(*store_.HostPool(), probe.tail->group_keys[i],
-                                                             tail_match.blocks, access_epoch,
-                                                             SessionForAccess(access_epoch));
-                }
                 recordDeviceHits(probe.tail->group_keys[i], tail_match.blocks);
             }
             out.per_group[i].blocks.insert(out.per_group[i].blocks.end(),

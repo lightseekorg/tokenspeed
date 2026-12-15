@@ -1053,6 +1053,34 @@ TEST(PrefixCacheIndexDeviceOrderTest, RankTracksTiesRelocationAndRemoval) {
     EXPECT_EQ(tree.RankedDeviceSegments().size(), 2u);
 }
 
+TEST(PrefixCacheIndexCommonOrderTest, DeviceHitRefreshesOnlyMatchedPeersWithoutPinningThem) {
+    for (const bool paired : {false, true}) {
+        SCOPED_TRACE(paired);
+        BlockPool device(5, {1}), host(5, {1});
+        PrefixCacheIndex index(kGroupId);
+        if (paired) index.TrackCommonEntries(device, host);
+        const std::vector<CacheKey> keys{KeyOf("past"), KeyOf("older"), KeyOf("skip"), KeyOf("newer"), KeyOf("absent")};
+        for (const char* name : {"older", "newer", "absent"}) Cache(index, device, name, 5);
+        const auto past = Cache(index, host, "past", 1);
+        const auto older = Cache(index, host, "older", 2);
+        const auto skip = Cache(index, host, "skip", 3);
+        const auto newer = Cache(index, host, "newer", 30);
+        const GroupPrefixProbe probe{.hits = {1, 0, 1, 1}};
+        const auto acquired = index.AcquireMatchedAndTouch(device, keys, /*begin_block=*/1, probe, /*access_epoch=*/20,
+                                                           /*session=*/nullptr, &host);
+        ASSERT_EQ(acquired.blocks.size(), probe.hits.size());
+        EXPECT_FALSE(acquired.blocks[1]);
+        EXPECT_EQ(index.NumPinnedEntries(device), 3);
+        EXPECT_EQ(index.NumPinnedEntries(host), 0);
+        EXPECT_EQ(index.MetadataFor(host, past)->eviction.last_access_epoch, 1u);
+        EXPECT_EQ(index.MetadataFor(host, older)->eviction.last_access_epoch, 20u);
+        EXPECT_EQ(index.MetadataFor(host, skip)->eviction.last_access_epoch, 3u);
+        EXPECT_EQ(index.MetadataFor(host, newer)->eviction.last_access_epoch, 30u);
+        EXPECT_EQ(index.NumEntries(host), 4);
+        EXPECT_EQ(DrainEvictionOrder(index, host), (std::vector<CacheBlockLocation>{past, skip, older, newer}));
+    }
+}
+
 TEST(PrefixCacheIndexCommonOrderTest, TracksBothTiersAndUsesOnlySourceRecency) {
     BlockPool source(4, {1});
     BlockPool peer(4, {1});

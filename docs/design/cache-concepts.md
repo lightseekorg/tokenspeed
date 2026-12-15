@@ -1809,8 +1809,11 @@ Its responsibilities:
   along. The plan accounts for the full State cascade before picking another
   victim. Every placed block retains its requested owner bucket.
   Device prefix hits and publications refresh existing Host copies of the
-  same entries without allocating, pinning, or transferring blocks. A refresh
-  preserves a newer Host access epoch unless its exclusive session is demoted.
+  same entries without allocating, pinning, or transferring blocks. On a
+  Device hit, prefix-closed groups follow the existing link to the Host
+  copy. Other groups look up the key. Both paths merge session ownership
+  before refreshing the Host access epoch and preserve a newer epoch
+  unless the exclusive session is demoted.
   Touching history alone does not refresh an unused State checkpoint at the
   same boundary.
   No group has a fixed share of the pool; capacity follows the access pattern,
