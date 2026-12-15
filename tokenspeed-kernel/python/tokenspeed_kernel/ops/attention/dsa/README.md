@@ -453,24 +453,33 @@ require 16-byte aligned Q and K addresses, non-overlapping outer strides
 that are multiples of 16 bytes, and unit stride in the head dimension.
 The context lengths use unit stride.
 
-On SM90, consecutive groups of eight or four queries from the same request
-share a 64-token K tile in one CTA. The larger group is used when it divides
-the request width and the query and head axes can be flattened as a view.
-Other layouts use a single query per CTA. Each query retains its own head
-weights, visible length and output row. With 32 heads and eight queries, two
-compute warpgroups each score four queries against the same K tile.
+On SM90 a CTA packs 1, 2, 4 or 8 consecutive queries from one request.
+The group size divides the request width and shrinks for small batches. If
+the query and head axes cannot be flattened as a view, the CTA scores one
+query. Each query retains its own weights, visible length and output row.
 
-The paged scorer estimates the K tile count from the number of query groups
-and the history width rounded down to a power of two. It targets
-eight tiles per CTA and caps the budget at three CTA waves when the estimate
-is at most 8,192 tiles. Larger estimates use the default partition policy.
-For grouped queries with different visible K tile counts, each group receives
-one CTA and shares the remaining CTAs in proportion to its tile count. Equal
-tile counts retain the rectangular assignment. The original grid fills masked
-output tails independently, including rows with zero visible tokens. Streaming
-K TMA loads use `L2::evict_first`, epilogue FP32 score writes use
-`L2::evict_last` to keep scores warm for downstream top-k selection, and CTAs
-signal `griddepcontrol.launch_dependents` when PDL is enabled.
+One producer loads 64-token K tiles shared by up to four compute warpgroups.
+Each warpgroup scores at most 64 query heads. With 32 heads and a full group
+of eight queries, four warpgroups each score two queries. Grouped queries use
+one accumulator per warpgroup and three K stages. Each lane reduces its
+fragment to two FP32 partial sums per query, reuses the accumulator to issue
+the next WGMMA, then finishes the previous tile's shuffles and stores.
+Single queries alternate between two accumulators with four K stages to
+overlap reduction and WGMMA.
+
+The launch targets one SM-wide wave for four compute warpgroups and two
+for smaller schedules, increasing the target when rounding would leave more
+than 10% of the target CTAs unused. A single group uses at most one CTA per
+SM. For groups of four or eight queries with different visible K tile counts,
+each group receives one CTA and shares the remaining CTAs in proportion to
+its tile count. Equal tile counts retain the rectangular assignment. The
+original grid fills masked output tails independently, including empty rows.
+K TMA loads use `L2::evict_first` and FP32 writes use `L2::evict_last`.
+
+The optional `enable_pdl` keyword overrides the process default for this
+call. When enabled, all CTAs signal dependent launches at entry. The caller
+must arrange a matching wait in any dependent consumer before reading scores.
+Changing the setting on an existing CUDA Graph requires recapture.
 
 ## Fused decode top-k (`cute_dsl_dsa_decode_topk`)
 

@@ -119,20 +119,36 @@ def test_paged_bf16_scores_subtile_history(width):
     )
 
 
-@pytest.mark.parametrize("q_len,heads", [(4, 32), (8, 16), (8, 32), (16, 32)])
+@pytest.mark.parametrize(
+    "batch,q_len,heads",
+    [
+        (2, 4, 32),
+        (2, 8, 16),
+        (2, 8, 32),
+        (8, 4, 32),
+        (8, 8, 8),
+        (8, 8, 16),
+        (8, 8, 32),
+        (16, 8, 32),
+        (4, 16, 32),
+    ],
+)
 @pytest.mark.parametrize("page_size", [64, 128])
 @pytest.mark.parametrize("mixed", [False, True])
-def test_spec_scores_match_independent_queries(q_len, heads, page_size, mixed):
+def test_spec_scores_match_independent_queries(batch, q_len, heads, page_size, mixed):
     rng = torch.Generator(device="cuda").manual_seed(812)
-    rows, width = 2 * q_len, page_size * 5 + 3
+    rows = batch * q_len
     q = torch.randn(
         (rows, heads, 128), device="cuda", dtype=torch.bfloat16, generator=rng
     )
     k = q.new_empty((8 * page_size, 128)).normal_(generator=rng)
     w = torch.randn((rows, heads), device="cuda", generator=rng)
+    # Cycle through the K stages with holes between valid pages. A pending
+    # score must retain its own page validity while the next tile is in flight.
     pages = torch.tensor(
         [[0, 4, -1, 5, 1, 7], [3, -1, 0, 2, 6, 4]], device="cuda", dtype=torch.int32
-    )
+    ).repeat(batch // 2, 17)
+    width = (pages.shape[1] - 1) * page_size + 3
     # The longest row can be anywhere in the group, including before an empty row.
     lengths = torch.tensor(
         [width, 0, 64, 1, 65, 2, 193, 3], device="cuda", dtype=torch.int32
@@ -140,10 +156,20 @@ def test_spec_scores_match_independent_queries(q_len, heads, page_size, mixed):
     if mixed:
         lengths[q_len:] = lengths[q_len:].clamp(max=1)
     expected = dsa_paged_score(
-        q, k, w, pages.repeat_interleave(q_len, dim=0), lengths, width, page_size, 1
+        q,
+        k,
+        w,
+        pages.repeat_interleave(q_len, dim=0),
+        lengths,
+        width,
+        page_size,
+        1,
+        enable_pdl=False,
     )
     out = torch.full_like(expected, float("nan"))
-    actual = dsa_paged_score(q, k, w, pages, lengths, width, page_size, q_len, out=out)
+    actual = dsa_paged_score(
+        q, k, w, pages, lengths, width, page_size, q_len, out=out, enable_pdl=True
+    )
     assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
 
     padded_q = q.new_empty((rows, heads + 1, 128))[:, :heads].copy_(q)
@@ -155,7 +181,7 @@ def test_spec_scores_match_independent_queries(q_len, heads, page_size, mixed):
 def _record_partition(lengths, result, q_len: cutlass.Constexpr):
     group, part, _ = cute.arch.block_idx()
     groups, partitions = result.shape[0], result.shape[1]
-    scorer = PagedDSAScore(32, 64, q_len)
+    scorer = PagedDSAScore(32, 64, q_len, enable_pdl=False)
     tiles = scorer.group_tiles(group, 1024, lengths)
     owner, offset, count, tiles = scorer.partition_work(
         group, part, partitions, tiles, groups, 1024, lengths
@@ -204,7 +230,8 @@ def test_spec_cta_allocation(groups, q_len):
         assert result.flatten(0, 1).tolist() == expected
 
 
-def test_paged_bf16_graph_replay_and_dynamic_shapes():
+@pytest.mark.parametrize("enable_pdl", [False, True])
+def test_paged_bf16_graph_replay_and_dynamic_shapes(enable_pdl):
     rng = torch.Generator(device="cuda").manual_seed(406)
     page_size, q_len, heads, width = 64, 8, 16, 8193
     rows = 64
@@ -227,7 +254,13 @@ def test_paged_bf16_graph_replay_and_dynamic_shapes():
     table = table.repeat(rows // q_len, 1)
     lengths = torch.full((rows,), width, device="cuda", dtype=torch.int32)
     output = torch.empty((rows, width), device="cuda")
-    kwargs = dict(max_seq_len=width, page_size=64, q_len_per_req=q_len, out=output)
+    kwargs = dict(
+        max_seq_len=width,
+        page_size=64,
+        q_len_per_req=q_len,
+        out=output,
+        enable_pdl=enable_pdl,
+    )
     dsa_paged_score(q, k, w, table, lengths, **kwargs)
     with assert_no_cute_compile():
         dsa_paged_score(
@@ -239,6 +272,7 @@ def test_paged_bf16_graph_replay_and_dynamic_shapes():
             max_seq_len=65,
             page_size=64,
             q_len_per_req=1,
+            enable_pdl=enable_pdl,
         )
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
@@ -271,6 +305,7 @@ def test_paged_bf16_graph_replay_and_dynamic_shapes():
         (3, 4, 32 * 1024 + 1),
         (1, 8, 64 * 1024),
         (3, 8, 32 * 1024),
+        (8, 8, 32 * 1024 + 1),
     ],
 )
 @pytest.mark.parametrize("page_size", [64, 128])
