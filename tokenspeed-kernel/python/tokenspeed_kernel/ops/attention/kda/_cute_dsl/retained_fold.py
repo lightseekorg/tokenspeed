@@ -2445,6 +2445,9 @@ def cutedsl_batched_prepare_eligible(
         return False
     if batch > _MAX_GRID_X or num_heads > _MAX_GRID_YZ or layers > _MAX_GRID_YZ:
         return False
+    # The FP32 fold loop narrows the record slot index to Int32 (slot32) to
+    # save a register pair; `resident` bounds slot by record_slot_count ==
+    # records[0].shape[0], so reject pools whose slot ids would not fit.
     if records[0].shape[0] > 0x7FFF_FFFF:
         return False
     for rec in records:

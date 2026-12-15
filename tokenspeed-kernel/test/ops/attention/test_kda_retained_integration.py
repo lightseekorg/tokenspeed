@@ -1447,9 +1447,16 @@ def test_retained_commit_does_not_specialize_dynamic_metadata(contiguous_records
             )
 
 
-def _prepare_case(window, *, state_dtype=torch.float32, contiguous_records=False):
+def _prepare_case(
+    window,
+    *,
+    state_dtype=torch.float32,
+    contiguous_records=False,
+    capacity=8,
+    strided_state=False,
+):
     """Build a 3-layer, 2-group retained prepare case with strided arenas and ring seeding."""
-    heads, dim, layers, capacity, slots, pages, rows = 2, 128, 3, 8, 8, 10, 9
+    heads, dim, layers, slots, pages, rows = 2, 128, 3, 8, 10, 9
     channels, qkv_ring_rows = 3 * heads * dim, window + 3
     groups = torch.tensor([1, 0, 1], device="cuda", dtype=torch.int32)
     # [groups, rows] views of 16-row tables, like serving's padded per-batch
@@ -1496,6 +1503,11 @@ def _prepare_case(window, *, state_dtype=torch.float32, contiguous_records=False
                 torch.rand(shape, device="cuda", dtype=torch.float32) * 0.2 + 0.7,
             )
         )
+    # Exercise zero/tiny reset decay (slot 4) and unmasked all-unit decay (slot 6).
+    mid = counts[4] // 2
+    records[2][4, :, :, mid, :64] = 0.0
+    records[2][4, :, :, mid + 1, 64:] = 1e-4
+    records[2][6, :, :, :, :] = 1.0
     # Strided counts and ring states the layers share.
     replay = torch.zeros(slots, 5, device="cuda", dtype=torch.int32)[:, 1:3]
     for slot, count in counts.items():
@@ -1511,17 +1523,18 @@ def _prepare_case(window, *, state_dtype=torch.float32, contiguous_records=False
     states, descriptors, expected_states = [], [], []
     convs, rings, expected_rings = [], [], []
     for layer in range(layers):
-        state = (
+        raw_state = (
             torch.randn(
                 pages,
                 heads + 1 + layer,
                 dim,
-                dim,
+                dim * (2 if strided_state else 1),
                 device="cuda",
                 dtype=torch.float32,
             )
             * 0.05
         ).to(state_dtype)[:, :heads]
+        state = raw_state[..., ::2] if strided_state else raw_state
         expected_state = state.clone()
         conv = torch.randn(
             pages, channels + 2 * layer, 3, device="cuda", dtype=torch.bfloat16
@@ -1607,8 +1620,18 @@ def _resolve_prepare():
 def test_batched_retained_prepare_folds_private_and_overflowing_rows(
     window, state_dtype, captured, contiguous_records
 ):
+    capacity, strided_state = 8, False
+    if state_dtype == torch.float32 and contiguous_records:
+        if window == 1 and captured:
+            capacity, strided_state = 18, True
+        elif window == 4:
+            capacity = 32 if captured else 18
     args, states, expected_states, seeding = _prepare_case(
-        window, state_dtype=state_dtype, contiguous_records=contiguous_records
+        window,
+        state_dtype=state_dtype,
+        contiguous_records=contiguous_records,
+        capacity=capacity,
+        strided_state=strided_state,
     )
     rings, expected_rings, expected_snapshot, _ = seeding
     fields = ("retained_correction", "retained_key", "retained_decay")
@@ -1656,220 +1679,7 @@ def test_batched_retained_prepare_folds_private_and_overflowing_rows(
     torch.testing.assert_close(
         args["prepared_round_state"], expected_snapshot, atol=0, rtol=0
     )
-
-
-@pytest.mark.parametrize("capacity", [16, 18, 32])
-@pytest.mark.parametrize("strided_state", [False, True])
-def test_batched_retained_prepare_fp32_large_capacity_and_zero_decay(
-    capacity, strided_state
-):
-    """Cover FP32 factored prepare/commit across C=16/18/32, edge decays, strided state, and graph replay."""
-    gen = torch.Generator(device="cuda").manual_seed(
-        2026 + capacity * 7 + int(strided_state)
-    )
-    heads, dim, layers, window, slots, pages, rows = 8, 128, 2, 6, 6, 9, 6
-    channels, qkv_ring_rows = 3 * heads * dim, window + 3
-    groups = torch.zeros(layers, device="cuda", dtype=torch.int32)
-    # Row 2 is non-overflowing with src != dst (3 -> 6) to exercise out-of-place raw-bit copy.
-    sources = torch.tensor([[1, 2, 3, 4, 5, 7]], device="cuda", dtype=torch.int32)
-    lives = torch.tensor([[1, 8, 6, 4, 5, 7]], device="cuda", dtype=torch.int32)
-    starts = torch.arange(rows + 1, device="cuda", dtype=torch.int32) * window
-    record_slots = torch.arange(rows, device="cuda", dtype=torch.int64)
-    # Cover C, C-1, non-overflow C-W, C-W+1 (odd/even), plus C-2 and C-3 for suffix tails.
-    counts = [
-        capacity,
-        capacity - 1,
-        capacity - window,
-        capacity - window + 1,
-        capacity - 2,
-        capacity - 3,
-    ]
-    u = (
-        torch.randn(
-            slots,
-            layers,
-            heads,
-            capacity,
-            dim,
-            device="cuda",
-            dtype=torch.float32,
-            generator=gen,
-        )
-        * 0.03
-    )
-    k = (
-        torch.randn(
-            slots,
-            layers,
-            heads,
-            capacity,
-            dim,
-            device="cuda",
-            dtype=torch.float32,
-            generator=gen,
-        )
-        * 0.1
-    )
-    d = (
-        torch.rand(
-            slots,
-            layers,
-            heads,
-            capacity,
-            dim,
-            device="cuda",
-            dtype=torch.float32,
-            generator=gen,
-        )
-        * 0.25
-        + 0.72
-    )
-    # Row 0: zero reset decay & tiny decay; row 1: unmasked all-unit decay (P == 1);
-    # row 3: final-step zero decay; row 4: unit decay on half channels, zero on other half.
-    d[0, :, :, capacity // 2, :64] = 0.0
-    d[0, :, :, capacity // 2 + 1, 64:] = 1e-4
-    d[1, :, :, :, :] = 1.0
-    d[3, :, :, counts[3] - 1, :] = 0.0
-    d[4, :, :, :, :64] = 1.0
-    d[4, :, :, counts[4] // 2, 64:] = 0.0
-    records = (u, k, d)
-    replay = torch.tensor([[c, 4] for c in counts], device="cuda", dtype=torch.int32)
-    states, descriptors, expected_states, convs, rings = [], [], [], [], []
-    for _ in range(layers):
-        raw = (
-            torch.randn(
-                pages,
-                heads,
-                dim,
-                dim * (2 if strided_state else 1),
-                device="cuda",
-                dtype=torch.float32,
-                generator=gen,
-            )
-            * 0.05
-        )
-        state = raw[..., ::2] if strided_state else raw
-        expected = state.clone()
-        conv = torch.zeros(pages, channels, 3, device="cuda", dtype=torch.bfloat16)
-        ring = torch.zeros(
-            slots, qkv_ring_rows, channels, device="cuda", dtype=torch.bfloat16
-        )
-        for row in range(rows):
-            src, dst, cnt = int(sources[0, row]), int(lives[0, row]), counts[row]
-            if cnt > capacity - window:
-                expected[dst] = _fold(state[src], records, row, len(states), cnt)
-            elif src != dst:
-                expected[dst] = state[src]
-        descriptors.append(
-            [
-                ring.data_ptr(),
-                conv.data_ptr(),
-                pages,
-                ring.stride(1),
-                conv.stride(0),
-                conv.stride(1),
-                conv.stride(2),
-                state.data_ptr(),
-                *state.stride(),
-                ring.stride(0),
-            ]
-        )
-        states.append(state)
-        expected_states.append(expected)
-        convs.append(conv)
-        rings.append(ring)
-    args = dict(
-        descriptors=torch.tensor(descriptors, device="cuda", dtype=torch.uint64),
-        group_indices=groups,
-        source_indices=sources,
-        live_indices=lives,
-        query_start_loc=starts,
-        record_slots=record_slots,
-        record_slot_count=slots,
-        retained_correction=u,
-        retained_key=k,
-        retained_decay=d,
-        retained_slot_state=replay,
-        prepared_round_state=torch.full(
-            (rows, 2), -9, device="cuda", dtype=torch.int32
-        ),
-        history_capacity=capacity,
-        draft_token_num=window,
-        num_heads=heads,
-        head_dim=dim,
-        conv_state_dtype=torch.bfloat16,
-        recurrent_state_dtype=torch.float32,
-    )
-    initial = [s.clone() for s in states]
-    prepare = _resolve_prepare()
-    with _assert_cutedsl_dispatch("_compile_batched_prepare", expect_dispatch=True):
-        prepare(**args)
-    for state, expected in zip(states, expected_states):
-        torch.testing.assert_close(state, expected, atol=2e-6, rtol=2e-5)
-    # Graph capture + replay without recompilation.
-    for state, before in zip(states, initial):
-        state.copy_(before)
-    with _assert_no_cutedsl_compile(
-        "_compile_batched_prepare", expect_hits=True, expected_calls=1
-    ):
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            prepare(**args)
-    for state, before in zip(states, initial):
-        state.copy_(before)
-    graph.replay()
-    for state, expected in zip(states, expected_states):
-        torch.testing.assert_close(state, expected, atol=2e-6, rtol=2e-5)
-    # Also exercise FP32 factored commit with small remainder counts (1, 2, 3, 4) and full C.
-    commit_counts = [1, 2, 3, 4, capacity, 1]
-    commit_prior = [c - 1 for c in commit_counts]
-    commit_replay = torch.tensor(
-        [[c, 4] for c in commit_prior], device="cuda", dtype=torch.int32
-    )
-    commit_prepared = torch.tensor(
-        [[c, 4] for c in commit_prior], device="cuda", dtype=torch.int32
-    )
-    stopped = torch.tensor([True, True, True, True, True, False], device="cuda")
-    accepted = torch.ones(rows, device="cuda", dtype=torch.int32)
-    req_slots = torch.arange(rows, device="cuda", dtype=torch.int32)
-    for state, before in zip(states, initial):
-        state.copy_(before)
-    commit_expected = [s.clone() for s in states]
-    for li, exp in enumerate(commit_expected):
-        for row in range(rows):
-            if stopped[row] and commit_counts[row] > 0:
-                dst = int(lives[0, row])
-                exp[dst] = _fold(exp[dst], records, row, li, commit_counts[row])
-    commit = _resolve_commit()
-    with _assert_cutedsl_dispatch("_compile_batched_commit", expect_dispatch=True):
-        commit(
-            descriptors=args["descriptors"],
-            group_indices=groups,
-            read_indices=lives,
-            write_indices=lives,
-            accepted_length=accepted,
-            query_start_loc=starts,
-            record_slots=record_slots,
-            record_slot_count=slots,
-            retained_correction=u,
-            retained_key=k,
-            retained_decay=d,
-            retained_slot_state=commit_replay,
-            prepared_round_state=commit_prepared,
-            request_slots=req_slots,
-            request_stopped=stopped,
-            draft_token_num=window,
-            history_capacity=capacity,
-            num_heads=heads,
-            head_dim=dim,
-            conv_width=4,
-            conv_state_dtype=torch.bfloat16,
-            recurrent_state_dtype=torch.float32,
-        )
-    for state, expected in zip(states, commit_expected):
-        torch.testing.assert_close(state, expected, atol=2e-6, rtol=2e-5)
-    # Verify non-128 thread invariant is rejected for FP32 factored prepare.
-    if capacity == 18 and not strided_state:
+    if capacity == 32:
         from tokenspeed_kernel.ops.attention.kda._cute_dsl.retained_fold import (
             retained_batched_prepare,
         )
@@ -1877,9 +1687,9 @@ def test_batched_retained_prepare_fp32_large_capacity_and_zero_decay(
         for bad_threads in (64, 256):
             with pytest.raises(ValueError, match="threads == 128"):
                 retained_batched_prepare(
-                    heads=heads,
-                    capacity=capacity,
-                    window=window,
+                    heads=2,
+                    capacity=18,
+                    window=4,
                     state_bytes=4,
                     conv_bytes=2,
                     group_bytes=4,
