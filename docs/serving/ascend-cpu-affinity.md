@@ -6,9 +6,9 @@ number of physical cores and logical CPUs within one NUMA node. Each worker
 receives all allowed SMT siblings of its assigned cores, and workers never
 share a physical core within the same launch.
 
-NPU affinity is enabled by default. TokenSpeed reserves at least 20% of the
+NPU affinity is enabled by default. TokenSpeed reserves at least 10% of the
 allowed physical cores outside worker masks. Rounding or NUMA locality can
-leave more cores unused. This reserve is global, not 20% on every NUMA node.
+leave more cores unused. The reserve applies across the whole launcher cpuset.
 
 ## Prerequisites
 
@@ -50,10 +50,10 @@ Configure the launcher environment before starting the server:
 
    ```bash
    export TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY=true
-   export TOKENSPEED_NPU_CPU_RESERVE_PERCENT=20
+   export TOKENSPEED_NPU_CPU_RESERVE_PERCENT=10
    ```
 
-   This example explicitly sets both defaults. Replace `20` with the global
+   This example explicitly sets both defaults. Replace `10` with the global
    percentage of allowed physical cores to reserve, from `0` through `99`.
 
 3. Launch TokenSpeed with your model and parallelism arguments. This example
@@ -176,9 +176,9 @@ the global physical-core reserve.
 
 For example, consider 90 full SMT2 cores and 20 single-thread groups on
 one node, with 50 full SMT2 cores and 30 single-thread groups on another.
-With four local workers on each node and a 20% reserve, each worker gets
-12 full cores and five single-thread groups (17 physical cores, 29 logical
-CPUs). If all eight NPUs can use either node equally, the planner places
+With four local workers on each node and an explicit 20% reserve, each
+worker gets 12 full cores and five single-thread groups (17 physical cores,
+29 logical CPUs). If all eight NPUs can use either node equally, the planner places
 five workers on the first node and three on the second. Each worker gets
 15 full cores and four single-thread groups (19 physical cores, 34 logical
 CPUs). This leaves 38 of 190 physical cores free.

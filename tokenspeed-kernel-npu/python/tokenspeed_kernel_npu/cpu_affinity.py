@@ -37,6 +37,8 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
+_DEFAULT_CPU_RESERVE_PERCENT = 10
+
 # DCMI's TOPO_INFO_MAX_LENTH; length is an output, not a buffer-size input.
 _TOPO_INFO_MAX_LENGTH = 32
 
@@ -759,15 +761,16 @@ def prepare_worker_affinity_from_env(
         return None
 
     name = "TOKENSPEED_NPU_CPU_RESERVE_PERCENT"
-    raw = os.getenv(name, "20")
+    raw = os.getenv(name, str(_DEFAULT_CPU_RESERVE_PERCENT))
     try:
         reserve_percent = int(raw)
     except ValueError:
         warnings.warn(
-            f'Invalid value for {name}: "{raw}" is not a valid integer value, using default "20"',
+            f'Invalid value for {name}: "{raw}" is not a valid integer value, '
+            f'using default "{_DEFAULT_CPU_RESERVE_PERCENT}"',
             stacklevel=2,
         )
-        reserve_percent = 20
+        reserve_percent = _DEFAULT_CPU_RESERVE_PERCENT
     return prepare_worker_cpu_affinity(
         device_ids,
         reserve_percent,

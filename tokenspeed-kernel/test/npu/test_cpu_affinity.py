@@ -26,6 +26,7 @@ import os
 import subprocess
 import sys
 import time
+from contextlib import nullcontext
 from pathlib import Path
 
 import pytest
@@ -467,6 +468,43 @@ def test_spawn_mask_is_selected_by_visible_device_id(launcher_cpus, monkeypatch,
         with bind(device_id):
             assert current == expected
         assert current == allowed
+
+
+@pytest.mark.parametrize(
+    "value,expected_cores", [(None, 9), ("invalid", 9), ("20", 8), ("0", 10)]
+)
+def test_reserve_from_env_controls_worker_mask(
+    launcher_cpus, monkeypatch, value, expected_cores
+):
+    cores = _cores([10], smt=2)
+    allowed = {cpu for core in cores for cpu in core.cpus}
+    launcher_cpus.clear()
+    launcher_cpus.update(allowed)
+    monkeypatch.setattr(_npu_affinity, "read_cpu_topology", lambda *_: cores)
+
+    def probe(args, **kwargs):
+        Path(args[-1]).write_text(json.dumps([sorted(allowed)]))
+        return subprocess.CompletedProcess(args, 0)
+
+    monkeypatch.setattr(subprocess, "run", probe)
+    monkeypatch.setenv("TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY", "true")
+    monkeypatch.delenv("TOKENSPEED_NPU_NUMA_AWARE_WORKER_AFFINITY", raising=False)
+    monkeypatch.delenv("TOKENSPEED_NPU_CPU_TOPOLOGY_PATH", raising=False)
+    name = "TOKENSPEED_NPU_CPU_RESERVE_PERCENT"
+    if value is None:
+        monkeypatch.delenv(name, raising=False)
+    else:
+        monkeypatch.setenv(name, value)
+    warning = (
+        pytest.warns(UserWarning, match='using default "10"')
+        if value == "invalid"
+        else nullcontext()
+    )
+    with warning:
+        bind = _npu_affinity.prepare_worker_affinity_from_env((0,))
+    with bind(0):
+        assert len(launcher_cpus) == expected_cores * 2
+    assert launcher_cpus == allowed
 
 
 def test_exact_masks_bypass_probe_and_preserve_mixed_smt(launcher_cpus, tmp_path):
