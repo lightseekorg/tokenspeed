@@ -265,9 +265,7 @@ def test_startup_warmup_covers_every_served_admission_shape():
     def serve(op):
         slots = op.request_pool_indices
         criteria = [StopCriteria(stop_token_ids=(7,), token_limit=99)] * len(slots)
-        admission = runtime.prefill_admission(
-            list(range(len(slots))), slots, criteria
-        )
+        admission = runtime.prefill_admission(list(range(len(slots))), slots, criteria)
         ib.stage_input_buffers(
             op,
             runtime,
