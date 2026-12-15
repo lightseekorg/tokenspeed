@@ -186,7 +186,7 @@ def test_decode_replays_in_a_graph() -> None:
 
 # 848 and 2000 leave a partial 128- and 256-row tile, so they exercise the
 # clamped load descriptor and the clipped store that whole tiles never reach;
-# 1280 and 1281 straddle the change from 128-row to 256-row tiles; 2561,
+# 1280 and 1281 straddle one wave of 128-row tiles (1281 adds a decode row); 2561,
 # 3072, 3360 and 5632 leave 1, 512, 800 and 256 rows past whole rounds of
 # cluster tiles, which the decode kernels or 128-row tiles take; 641-1280
 # rows are one wave of 128-row tiles.
@@ -437,6 +437,29 @@ def test_decode_nosplit_pipeline(
     )
     for output, reference in zip((router, routed, shared), expected, strict=True):
         torch.testing.assert_close(output, reference, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize("tokens", [1281, 1408, 1536])
+def test_prefill_rows_just_past_one_wave_split_off_a_decode_launch(tokens: int) -> None:
+    """1281-1536 rows: the first 1280 are one wave of 128-row tiles and the
+    rest a decode launch of their own, bit for bit."""
+    from tokenspeed_kernel_amd.ops.gfx1250.moe.fp16 import (
+        latent_input_largem as largem,
+    )
+
+    packed, views = _weights()
+    hidden = torch.randn(tokens, HIDDEN, dtype=torch.bfloat16, device="cuda")
+
+    def launch(fn, rows):
+        return fn(rows, *views, packed, beta=GATE_CLAMP, linear_beta=UP_CLAMP)
+
+    assert largem._SMALL_WAVE_ROWS == 1280
+    got = launch(launch_gluon_latent_input_largem_gfx1250, hidden)
+    head = launch(launch_gluon_latent_input_largem_gfx1250, hidden[:1280])
+    rest = launch(launch_gluon_latent_input_decode_gfx1250, hidden[1280:])
+    for output, a, b in zip(got, head, rest, strict=True):
+        torch.testing.assert_close(output[:1280], a, atol=0.0, rtol=0.0)
+        torch.testing.assert_close(output[1280:], b, atol=0.0, rtol=0.0)
 
 
 @pytest.mark.parametrize("tokens", [641, 704, 896, 1024, 1280])
