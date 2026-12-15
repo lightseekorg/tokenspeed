@@ -30,6 +30,14 @@ prepared variants using the existing shape and topology policies. Different
 staging geometries have separate synchronization buffers because their workgroup
 IDs cover different element ranges. Triton RSAG remains independent.
 
+A generic state, which `IrisBackend` creates for a group the model did not
+prepare, covers the group's window (`iris_all_reduce_max_bytes`) both staged
+and producer-direct: 16 MiB at TP4 and TP8 on gfx950, where the pulls beat
+RCCL at every measured size, and the 512 KiB staged / 1 MiB producer-direct
+defaults elsewhere. That keeps decode verify rows and prefill chunks up to
+2048 rows of 4096 on Iris. The state stays inside the heap's minimum size, so
+the window costs no device memory; larger payloads take RCCL.
+
 A model can also install its prepared `ProducerAllReduce` as a group's ordinary
 all-reduce. The backend then reduces caller-owned BF16 tensors in place through
 `reduce_ordinary`: Lamport windows directly, the TP4 push window with a copy

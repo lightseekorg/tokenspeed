@@ -94,7 +94,7 @@ class _Harness:
         )
         components = (spec,)
         if history_capacity is not None:
-            # --kda-history-capacity reaches the backend through this component.
+            # --linear-attn-history-capacity reaches the backend through this component.
             components += (
                 LinearAttnConfig(
                     num_k_heads=self.H,
@@ -104,7 +104,7 @@ class _Harness:
                     conv_kernel_size=4,
                     layer_ids=tuple(sorted(self.pool.state_group_by_layer)),
                     tp_size=1,
-                    kda_history_capacity=history_capacity,
+                    history_capacity=history_capacity,
                 ),
             )
         config = AttnConfig(
@@ -124,7 +124,11 @@ class _Harness:
         self.config = config
         with saver.named_region("attention_state"):
             self.backend = KdaAttnBackend(
-                config, spec, enable_prefill_graph=False, kda_backend="auto"
+                config,
+                spec,
+                enable_prefill_graph=False,
+                kda_backend="auto",
+                writes_state_checkpoints_in_forward=False,
             )
             self.backend.set_kv_pool(self.pool)
         with saver.named_region("runtime_states"):
@@ -575,7 +579,7 @@ def test_standard_decode_replay_workspace_matches_recipe(draft_tokens):
     )
     assert planned_bytes == allocated_bytes
     _prepare_fixed_workspaces(
-        server_args=recipe.server_args,
+        verify_width=harness.width,
         config=harness.config,
         backend=harness.backend,
         draft_backend=None,
@@ -600,7 +604,6 @@ def test_replay_planning_matches_allocation_and_rejects_drift():
         harness.backend.max_bs, T
     )
     assert planned_bytes == allocated_bytes
-    server_args = SimpleNamespace(speculative_num_draft_tokens=T)
     config = SimpleNamespace(max_bs=8, max_resident_requests=8, qcp_size=1, kvp_size=1)
     backend = HybridLinearAttnBackend(
         AttentionBackend(harness.config, harness.config.components[0]),
@@ -609,7 +612,7 @@ def test_replay_planning_matches_allocation_and_rejects_drift():
     )
 
     _prepare_fixed_workspaces(
-        server_args=server_args,
+        verify_width=T,
         config=config,
         backend=backend,
         draft_backend=None,
@@ -624,7 +627,7 @@ def test_replay_planning_matches_allocation_and_rejects_drift():
         match="planned fixed workspace does not match allocated tensors",
     ):
         _prepare_fixed_workspaces(
-            server_args=server_args,
+            verify_width=T,
             config=config,
             backend=backend,
             draft_backend=None,
@@ -1169,7 +1172,7 @@ def test_decode_records_commit_after_acceptance(draft_tokens, captured):
     )
     planned_bytes = recipe.workspace_bytes()
     _prepare_fixed_workspaces(
-        server_args=recipe.server_args,
+        verify_width=actual.width,
         config=actual.config,
         backend=actual.backend,
         draft_backend=None,
@@ -1581,7 +1584,10 @@ def test_mixed_decode_commit_matches_separate_forwards(
         return outputs
 
     count = max(1, width - 1)
-    # A forward that stores in-forward checkpoints convolves separately.
+    # A forward that stores in-forward checkpoints by a second scan convolves
+    # separately; a scan storing them itself keeps the fused convolution, and
+    # its checkpoint is the state its own walk reaches 128 tokens in.
+    scan_stores_checkpoints = actual.backend._scan_stores_checkpoints
     prompt_outputs, prompt_states = _reference_round(
         actual,
         {group: [source] for group, source in sources.items()},
@@ -1589,7 +1595,7 @@ def test_mixed_decode_commit_matches_separate_forwards(
         [prompt],
         slots=[extend_slot],
         prefill=True,
-        fused_conv=not checkpoint,
+        fused_conv=not checkpoint or scan_stores_checkpoints,
     )
     decode_outputs, decode_states = _reference_round(
         actual,
@@ -1608,6 +1614,7 @@ def test_mixed_decode_commit_matches_separate_forwards(
             [128],
             slots=[extend_slot],
             prefill=True,
+            fused_conv=scan_stores_checkpoints,
         )
     stored_before = {
         (layer, name): actual.pool.get_component(layer, name)[
@@ -2410,6 +2417,7 @@ def test_retained_nonsquare_pool_is_rejected_before_publication():
         harness.config.components[0],
         enable_prefill_graph=False,
         kda_backend="auto",
+        writes_state_checkpoints_in_forward=False,
     )
     with pytest.raises((ValueError, RuntimeError), match="geometry"):
         fresh.set_kv_pool(malformed)
@@ -2447,10 +2455,15 @@ def test_unsupported_retained_pool_rejected_before_publication(invalid):
                 config.components[0],
                 enable_prefill_graph=False,
                 kda_backend="auto",
+                writes_state_checkpoints_in_forward=False,
             )
         return
     backend = KdaAttnBackend(
-        config, config.components[0], enable_prefill_graph=False, kda_backend="auto"
+        config,
+        config.components[0],
+        enable_prefill_graph=False,
+        kda_backend="auto",
+        writes_state_checkpoints_in_forward=False,
     )
     with pytest.raises(ValueError, match="retained|geometry|length"):
         backend.set_kv_pool(pool)

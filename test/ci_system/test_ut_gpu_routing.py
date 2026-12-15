@@ -171,7 +171,7 @@ def test_two_gpu_pack_respects_node_capacity(tmp_path):
         load_task_pack(tmp_path, manifest)
 
 
-def test_finish_requires_the_selected_unit_branch(tmp_path):
+def test_pipeline_requires_the_selected_unit_branch(tmp_path):
     workflow = yaml.safe_load(
         (
             Path(__file__).resolve().parents[2]
@@ -181,29 +181,26 @@ def test_finish_requires_the_selected_unit_branch(tmp_path):
     script = workflow["jobs"]["finish"]["steps"][0]["run"]
     env = {
         **os.environ,
-        "SCAN_RESULT": "success",
-        "UNIT_HAS_TASKS": "false",
-        "UNIT_TEST_RESULT": "skipped",
-        "GB200_UNIT_HAS_TASKS": "true",
-        "GB200_UNIT_TEST_RESULT": "success",
-        "MODEL_HAS_TASKS": "false",
-        "MODEL_TEST_RESULT": "skipped",
+        "PLAN": "success",
+        "UNIT_TEST": "false:skipped",
+        "PACKED_UNIT_TEST": "true:success",
+        "MODEL_TEST": "false:skipped",
     }
     assert (
         subprocess.run(["bash", "-c", script], env=env, capture_output=True).returncode
         == 0
     )
-    env["GB200_UNIT_TEST_RESULT"] = "skipped"
+    env["PACKED_UNIT_TEST"] = "true:skipped"
     assert (
         subprocess.run(["bash", "-c", script], env=env, capture_output=True).returncode
         == 1
     )
-    env["GB200_UNIT_HAS_TASKS"] = "false"
+    env["PACKED_UNIT_TEST"] = "false:skipped"
     assert (
         subprocess.run(["bash", "-c", script], env=env, capture_output=True).returncode
         == 0
     )
-    env["SCAN_RESULT"] = "failure"
+    env["PLAN"] = "failure"
     assert (
         subprocess.run(["bash", "-c", script], env=env, capture_output=True).returncode
         == 1

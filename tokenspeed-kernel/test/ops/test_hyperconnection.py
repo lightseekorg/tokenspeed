@@ -575,6 +575,9 @@ def test_grouped_gemma_rmsnorm_production_shape(rows: int, dtype: torch.dtype) -
         (torch.float16, True, True, 4097, 4, 2560),
         (torch.bfloat16, False, False, 4097, 4, 2560),
         (torch.bfloat16, False, True, 65536, 4, 2560),
+        (torch.bfloat16, False, False, 4096, 4, 2048),
+        (torch.bfloat16, True, True, 4097, 4, 2048),
+        (torch.float16, False, True, 4096, 4, 2048),
     ],
 )
 def test_combine_norm_matches_separate_kernels(

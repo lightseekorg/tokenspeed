@@ -31,7 +31,7 @@ use std::{
 };
 use ts_control::{
     event_loop::Load,
-    output::{FinishLog, ForwardResult, OutputProcessor, Role},
+    output::{ForwardResult, OutputProcessor, RequestLogConfig, Role},
     request::RequestState,
     transport::output_batch,
 };
@@ -152,9 +152,9 @@ fn processor(specs: &[RequestSpec]) -> OutputProcessor {
         None,
         Role::Plain,
         false,
-        FinishLog {
-            enabled: false,
-            request_stats: false,
+        RequestLogConfig {
+            is_reporting_rank: false,
+            include_finish_stats: false,
         },
         false,
         None,
@@ -169,7 +169,11 @@ fn processor(specs: &[RequestSpec]) -> OutputProcessor {
             false,
         );
         p.assign_admission(&mut state);
-        p.register(r.request_id.clone(), state);
+        p.register(
+            r.request_id.clone(),
+            state,
+            &ts_wire::SamplingParams::default(),
+        );
     }
     p
 }

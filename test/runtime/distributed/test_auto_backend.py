@@ -10,6 +10,7 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from tokenspeed_kernel.ops.communication.iris import iris_all_reduce_max_bytes
 from tokenspeed_kernel.platform import ArchVersion, current_platform
 
 from tokenspeed.runtime.distributed.comm_backend import auto as auto_module
@@ -113,9 +114,10 @@ def test_word_max_is_not_prepared_for_a_group_its_kernel_does_not_serve():
     assert not backend.try_word_max(torch.zeros(4, dtype=torch.int64), (0, 1))
 
 
-def test_iris_ordinary_all_reduce_keeps_512_kib_limit(monkeypatch):
+def test_iris_ordinary_all_reduce_serves_the_group_window(monkeypatch):
     backend = IrisBackend(Mock(), producer_direct_max_bytes=1024 * 1024)
     group = tuple(range(8))
+    window_numel = iris_all_reduce_max_bytes(len(group)) // torch.bfloat16.itemsize
     tensor = Mock(
         is_cuda=True,
         is_contiguous=Mock(return_value=True),
@@ -127,9 +129,9 @@ def test_iris_ordinary_all_reduce_keeps_512_kib_limit(monkeypatch):
         lambda: SimpleNamespace(is_amd=True),
     )
 
-    tensor.numel.return_value = 36 * 7168
+    tensor.numel.return_value = window_numel
     assert backend.can_run(tensor, group)
-    tensor.numel.return_value = 37 * 7168
+    tensor.numel.return_value = window_numel + 1
     assert not backend.can_run(tensor, group)
     assert backend.producer_direct_max_bytes == 1024 * 1024
 
@@ -244,7 +246,7 @@ def test_prepared_group_stages_ordinary_all_reduces_up_to_its_capacity(monkeypat
 
     assert backend.can_run(rows(8192), group)
     assert not backend.can_run(rows(8193), group)
-    # Unprepared groups keep the 512 KiB default.
+    # Unprepared groups keep their window (iris_all_reduce_max_bytes).
     assert not backend.can_run(rows(8192), other_group)
 
 

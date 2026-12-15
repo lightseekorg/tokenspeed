@@ -720,7 +720,6 @@ def select_experts(
             use_sigmoid_bias_topk = (
                 topk_config.uses_sigmoid_bias_topk
                 and 0 < top_k <= num_experts
-                and num_token_non_padded is None
                 and (
                     expert_location_dispatch_info is None
                     or logical_to_physical_map is not None
@@ -739,7 +738,10 @@ def select_experts(
                     topk_weights_dtype=topk_config.topk_weights_dtype,
                     topk_indices_dtype=out[1].dtype if out is not None else torch.int32,
                     out=out,
+                    num_token_non_padded=num_token_non_padded,
                 )
+                # The kernel already gave the padded rows no expert.
+                num_token_non_padded = None
             else:
                 if out is not None:
                     raise ValueError(

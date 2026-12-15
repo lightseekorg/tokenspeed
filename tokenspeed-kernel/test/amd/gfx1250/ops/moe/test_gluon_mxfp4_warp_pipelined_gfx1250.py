@@ -861,6 +861,7 @@ def test_kimi_k3_tp8_apply_uses_measured_kernels_gfx1250(tokens: int) -> None:
             router_logits,
             topk_weights=topk_weights,
             topk_ids=topk_ids,
+            routing_staged=False,
         )
     )
 

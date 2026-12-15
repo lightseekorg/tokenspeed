@@ -46,6 +46,7 @@ from tokenspeed_kernel.platform import (
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 from tokenspeed_kernel.thirdparty.flashinfer.trtllm_block_scaled_bmm import (
+    BlockScaleMode,
     load_block_scaled_bmm_module,
 )
 
@@ -60,16 +61,22 @@ def _block_scaled_bmm_tile(routes: int, experts: int) -> int:
 
 @functools.lru_cache(maxsize=4096)
 def _block_scaled_bmm_launch(
-    nvfp4: bool, tile: int, n: int, k: int, experts: int, tokens: int, top_k: int
+    mode: BlockScaleMode,
+    tile: int,
+    n: int,
+    k: int,
+    experts: int,
+    tokens: int,
+    top_k: int,
 ) -> tuple[int, int, int]:
     """(config, activation scale layout, workspace bytes) of one GEMM."""
     module = load_block_scaled_bmm_module()
-    config = module.block_scaled_bmm_config(nvfp4, tile, n, k, experts, tokens, top_k)
+    config = module.block_scaled_bmm_config(mode, tile, n, k, experts, tokens, top_k)
     return (
         config,
-        module.block_scaled_bmm_sf_layout(nvfp4, tile, config),
+        module.block_scaled_bmm_sf_layout(mode, tile, config),
         module.block_scaled_bmm_workspace(
-            nvfp4, tile, n, k, experts, tokens, top_k, config
+            mode, tile, n, k, experts, tokens, top_k, config
         ),
     )
 
@@ -165,13 +172,17 @@ def flashinfer_trtllm_block_scaled_moe_routes(
         return x.new_empty((0, 1 if fold_slots else top_k, hidden))
     module = load_block_scaled_bmm_module()
     nvfp4 = (formats[0] == "nvfp4", formats[1] == "nvfp4")
+    modes = tuple(
+        BlockScaleMode.NVFP4_PER_TOKEN if is_nvfp4 else BlockScaleMode.MXFP8
+        for is_nvfp4 in nvfp4
+    )
     tile = _block_scaled_bmm_tile(route_count, experts)
     shape = (local_experts, tokens, top_k)
     config1, layout1, workspace1 = _block_scaled_bmm_launch(
-        nvfp4[0], tile, 2 * intermediate, hidden, *shape
+        modes[0], tile, 2 * intermediate, hidden, *shape
     )
     config2, layout2, workspace2 = _block_scaled_bmm_launch(
-        nvfp4[1], tile, hidden, intermediate, *shape
+        modes[1], tile, hidden, intermediate, *shape
     )
     unit = _unit_scales(x.device, local_experts)
     enable_pdl = pdl_enabled()
@@ -226,7 +237,7 @@ def flashinfer_trtllm_block_scaled_moe_routes(
         gate_up,
         *metadata,
         torch.empty(workspace1, device=x.device, dtype=torch.uint8),
-        nvfp4[0],
+        modes[0],
         tile,
         tokens,
         top_k,
@@ -275,7 +286,7 @@ def flashinfer_trtllm_block_scaled_moe_routes(
         down,
         *metadata,
         torch.empty(workspace2, device=x.device, dtype=torch.uint8),
-        nvfp4[1],
+        modes[1],
         tile,
         tokens,
         top_k,

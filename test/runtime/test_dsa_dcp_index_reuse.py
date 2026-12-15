@@ -334,7 +334,7 @@ def owned_prefill(monkeypatch):
         assert local_table.shape[1] >= kw["columns"]
         plans.append((q.shape[0], kw["columns"]))
         empty = torch.zeros((0, 0), dtype=torch.int32)
-        return DSAIndexCandidatePages("fake", empty, empty, empty, empty)
+        return DSAIndexCandidatePages("fake", empty, empty, empty, 1, empty)
 
     def select(q, weights, index_k_cache, page_table, requests, causal, **kw):
         selects.append((kw["metadata"], requests, causal))
@@ -607,12 +607,18 @@ def test_a_history_prefill_selects_each_group_over_its_gathered_pages(
     # Requests of histories [6, 5, 5] continuing [2, 4, 0] cached rows with
     # chunks of [4, 1, 5]: the first two share a group.
     groups = (
-        SimpleNamespace(requests=slice(0, 2), query=slice(0, 5)),
-        SimpleNamespace(requests=slice(2, 3), query=slice(5, 10)),
+        SimpleNamespace(
+            requests=slice(0, 2), query=slice(0, 5), rows=slice(0, 5), row_width=5
+        ),
+        SimpleNamespace(
+            requests=slice(2, 3), query=slice(5, 10), rows=slice(5, 10), row_width=5
+        ),
     )
     slots = torch.tensor([*range(11), *range(5)])
     plan = SimpleNamespace(
         groups=groups,
+        rows_sharded=False,
+        rows=torch.arange(10),
         slots=slots,
         page_table=torch.tensor(
             [[0, 1, 2, 3, 4, 5], [6, 7, 8, 9, 10, 0], [0, 1, 2, 3, 4, 0]],
@@ -620,7 +626,14 @@ def test_a_history_prefill_selects_each_group_over_its_gathered_pages(
         ),
         page_size=1,
         index_groups=(
-            (SimpleNamespace(requests=slice(0, 3), query=slice(0, 10)),)
+            (
+                SimpleNamespace(
+                    requests=slice(0, 3),
+                    query=slice(0, 10),
+                    rows=slice(0, 10),
+                    row_width=10,
+                ),
+            )
             if joined
             else groups
         ),
@@ -938,3 +951,97 @@ def test_the_first_layer_records_where_requests_begin(
     backend.cache_placement = lambda layer: object()
     layer._compute_prefill_topk_indices(output, ctx, rows)
     assert hints == [first_rows, first_rows]
+
+
+@pytest.mark.parametrize("share", [slice(0, 4), slice(4, 7)])
+@pytest.mark.parametrize("first_end", [14, 4])
+def test_a_row_sharded_history_plan_projects_the_widest_share_on_every_rank(
+    monkeypatch, share, first_end
+):
+    """With the rows split over the KVP group, 7 rows over two ranks give
+    shares of 4 and 3: both ranks project 4 rows, so the projection GEMM has
+    one shape across the tuning group, and each scores only its own rows on
+    its own, with no TP row split or gather. A group no row of which has more
+    than top-k candidates skips the projection on every rank."""
+    monkeypatch.setattr(
+        glm5, "workspace_topk_to_global_slots", _workspace_slots_on_host
+    )
+    groups = (SimpleNamespace(query=slice(0, 7), rows=share, row_width=4),)
+    slots = torch.arange(20)
+    plan = SimpleNamespace(
+        groups=groups,
+        rows_sharded=True,
+        rows=torch.arange(share.start, share.stop),
+        slots=slots,
+        page_table=torch.arange(20, dtype=torch.int32).unsqueeze(0),
+        page_size=1,
+        # A row-sharded plan joins no request groups.
+        index_groups=groups,
+        index_slots=slots,
+        kv_groups=groups,
+    )
+    backend = SimpleNamespace(
+        cache_placement=lambda layer: _PLACEMENT,
+        sparse_topk=SimpleNamespace(prefill=None, decode=None),
+        history_prefill_plan=lambda: plan,
+        gather_history_index_k_pages=lambda layer_id, pool, group: torch.zeros(
+            (20, 132), dtype=torch.uint8
+        ),
+    )
+    pool = SimpleNamespace(
+        get_index_k_buffer=lambda layer_id: torch.zeros(128, 132, dtype=torch.uint8),
+        index_k_page_size=64,
+        index_k_format="fp8_scaled",
+    )
+    ctx = SimpleNamespace(attn_backend=backend, token_to_kv_pool=pool, num_extends=1)
+    layer = _layer()
+    layer.index_topk = _TOPK
+    layer.mapping = SimpleNamespace(attn=SimpleNamespace(tp_size=2, tp_rank=0))
+    projected, scored = [], []
+
+    def project(rows):
+        projected.append(rows.shape[0])
+        return rows
+
+    def score(**kw):
+        scored.append(kw["query"])
+        rows = kw["query"].shape[0]
+        return torch.zeros((rows, _TOPK), dtype=torch.int32), kw["row_ends"].clone()
+
+    def gather(*args):
+        raise AssertionError("a row share is selected on its rank alone")
+
+    layer._score_prefill_topk_rows = score
+    layer._gather_prefill_topk_rows = gather
+    q = torch.arange(7 * 8, dtype=torch.bfloat16).view(7, 1, 8)
+    row_ends = torch.arange(first_end, first_end + 7, dtype=torch.int32)
+    output = glm5.GlmDsaIndexerOutput(
+        query=q,
+        key=torch.zeros(7, 8, dtype=torch.bfloat16),
+        weights=torch.zeros(7, 1),
+        query_proj=project,
+    )
+    record = layer._compute_prefill_topk_indices_portable(
+        indexer_output=output,
+        ctx=ctx,
+        seq_lens=torch.tensor([20], dtype=torch.int32),
+        page_table=torch.zeros((1, 4), dtype=torch.int32),
+        kv_workspace_slots=torch.arange(20),
+        row_starts=torch.zeros(7, dtype=torch.int32),
+        row_ends=row_ends,
+        candidate_lens_cpu=row_ends.long(),
+        kv_seq_lens=row_ends,
+        max_seq_len=20,
+        num_prefill_tokens=7,
+        topk=_TOPK,
+        dcp_index=None,
+        row_requests=torch.zeros(7, dtype=torch.int32),
+    )
+
+    assert record.workspace_indices.shape[0] == share.stop - share.start
+    if first_end + 6 <= _TOPK:
+        assert projected == [] and scored == []
+        return
+    assert projected == [4]
+    (query,) = scored
+    assert torch.equal(query, q[share])

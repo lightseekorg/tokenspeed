@@ -386,13 +386,33 @@ public:
     std::int32_t NumFreeSnapshotLcmBlocks() const {
         return store_.SnapshotPool() == nullptr ? 0 : store_.SnapshotPool()->NumEmptyLcmBlocks();
     }
-    // Capacity views for scheduling code, counted in LCM parent blocks. The
-    // counts are opaque capacity units to the scheduler: all packing/geometry
-    // arithmetic stays behind these methods.
+    // Which physical pools lacked capacity on the most recent failed Admit /
+    // AdmitWith / Restore attempt (both false after a successful admission).
+    struct AdmissionShortfall {
+        bool shared{false};
+        bool l1_mapped_host{false};
+
+        bool L1MappedHostOnly() const noexcept { return l1_mapped_host && !shared; }
+    };
+    AdmissionShortfall LastAdmissionShortfall() const noexcept { return last_admission_shortfall_; }
+    void RestoreLastAdmissionShortfall(AdmissionShortfall shortfall) noexcept { last_admission_shortfall_ = shortfall; }
+
+    // Capacity views for scheduling code. The counts are opaque capacity units
+    // to the scheduler: all packing/geometry arithmetic stays behind these
+    // methods.
     //
-    // Number of LCM blocks that become reclaimable after dropping the exact
-    // request-owned refs in tables. Used only to rank Retraction victims.
-    std::int32_t NumNewlyReleasableLcmBlocks(std::span<const BlockTable> tables) const;
+    // Blocks that become reclaimable after dropping the exact request-owned
+    // refs in tables:
+    //   * shared_lcm_blocks: shared Device LCM parent blocks that become
+    //     empty or cache-only;
+    //   * l1_mapped_host_blocks: blocks across L1 mapped host groups that
+    //     become free or cache-only.
+    // Used only to rank Retraction victims.
+    struct ReleasableCapacity {
+        std::int32_t shared_lcm_blocks{0};
+        std::int32_t l1_mapped_host_blocks{0};
+    };
+    ReleasableCapacity EstimateReleasableCapacity(std::span<const BlockTable> tables) const;
     // Empty parents plus parents whose every child is an unpinned cache entry.
     // Scans the pool and every group's index: a diagnostic, not a per-step
     // gauge. Per-step accounting composes NumEmptyLcmBlocks and
@@ -403,10 +423,17 @@ public:
     // Distinct LCM blocks the request tables hold, counted by the tables'
     // own ParentRefs as they change, so reading it walks nothing.
     std::int32_t NumActiveLcmBlocks() const noexcept { return store_.ActiveParentGauge().Count(); }
+    // Distinct blocks held by live request tables in one L1 mapped host group,
+    // counted by the tables' own ParentRefs in O(1).
+    std::int32_t ActiveL1MappedHostBlocks(std::uint32_t group_id) const {
+        return store_.ActiveParentGauge().L1MappedHostCount(group_id);
+    }
     // The same count taken by walking the given per-request table sets:
     // the reference debug builds check NumActiveLcmBlocks against, and the
     // count for a subset of the requests.
     std::int32_t CountActiveLcmBlocks(std::span<const std::span<const BlockTable>> request_tables) const;
+    std::int32_t CountActiveL1MappedHostBlocks(std::uint32_t group_id,
+                                               std::span<const std::span<const BlockTable>> request_tables) const;
     // Free pages (group page units) this group could still place, counting its
     // partially filled parents and every empty parent.
     std::int32_t GroupAvailablePages(std::int32_t group_index) const;
@@ -444,7 +471,8 @@ public:
     // Ordinary clear preparation: indexed pins must be clearable after the
     // supplied storage references retire. Unindexed owners keep their blocks
     // and do not participate in an index-only clear, as in CacheIsClearable.
-    bool CacheIsClearableAfterStorageDrain(std::span<const CacheBlockRef* const> storage_refs) const;
+    bool CacheIsClearableAfterStorageDrain(std::span<const CacheBlockRef* const> storage_refs,
+                                           std::span<const CacheBlockRef* const> disk_storage_refs) const;
     // Recovery preflight: all remaining Host owners must be exactly these
     // borrowed storage refs. No inspection may acquire an extra owning ref.
     bool CacheIsClearableRetainingStorage(std::span<const CacheBlockRef* const> storage_refs) const;
@@ -555,7 +583,7 @@ public:
                           CacheBoundaryKind boundary_kind, std::uint64_t access_epoch);
 
     // Reports real Device cache entry insertions and removals, and changes of
-    // a boundary's Host entries (CacheMutation). The scheduler folds the
+    // a boundary's Host or Disk entries (CacheMutation). The scheduler folds the
     // per-group mutations into one externally visible prefix event per medium.
     void SetCacheMutationSink(CacheMutationSink sink) { store_.SetMutationSink(std::move(sink)); }
     struct BoundaryEventStatus {
@@ -564,22 +592,19 @@ public:
         bool disk_publishable;
         bool retains_descriptor;
     };
-    // Routing requires every continuous-history group on the medium (the
-    // Device, or the Host); auxiliary windows and State do not gate
-    // publication. Without continuous history, no boundary is publishable.
-    // Any Device entry, Host entry or pending Host store retains the
-    // descriptor: a write-back store follows the Device eviction.
-    BoundaryEventStatus GetBoundaryEventStatus(const CacheKey& boundary, std::int32_t tail_tokens) const;
+    // Refreshes dirty subtrees and returns boundaries whose route or local
+    // residency needs reconciliation. A change of Disk policy visits the forest.
+    std::vector<ContentHash> RefreshBoundaryRoutes(bool disk_enabled);
+    BoundaryEventStatus BoundaryEventStatusFor(const CacheKey& boundary, std::int32_t tail_tokens) const;
+    // Whether `content_hash` currently has a resident entry on Host or Disk.
+    bool HasLowerTierBoundary(const ContentHash& content_hash) const;
+    // Drains pending route changes for standalone queries. Do not interleave with DrainKvEventBatch.
+    BoundaryEventStatus GetBoundaryEventStatus(const CacheKey& boundary, std::int32_t tail_tokens, bool disk_enabled);
     // Whether every State group caches its checkpoint published under the
     // chain hash content_hash, on the Device or the Host, as the probe takes
     // each from whichever tier holds it (false for a model without State
     // groups).
     bool HoldsStateCheckpoint(const ContentHash& content_hash) const;
-    // Whether any non-replayable SWA block required at `boundary` resides on
-    // Disk without a Device or Host copy (e.g. partial Host eviction of a
-    // multi-block DFLASH SWA boundary).
-    bool HasDiskOnlySwaEntry(const CacheKey& boundary, std::int32_t tail_tokens) const;
-
     const CheckpointTree& Checkpoints() const { return store_.Checkpoints(); }
 
     // Published tail boundaries the probe can enumerate, and how many the
@@ -589,6 +614,45 @@ public:
 
 private:
     friend struct CacheCoordinatorTestAccess;
+
+    struct BoundaryRouteRefreshStats {
+        std::size_t visited_nodes{0};
+        std::size_t ancestor_steps{0};
+        std::size_t examined_child_links{0};
+    };
+    struct BoundaryRouteRefreshFrame {
+        BoundaryTree::Node* node{nullptr};
+        std::int64_t dirty_local_until_tokens{0};
+        bool leaving{false};
+    };
+    struct BoundaryRouteRefreshScratch {
+        BoundaryTree::RouteChanges changes;
+        std::vector<std::int32_t> blocks_per_page;
+        std::vector<std::int32_t> sink_limits;
+        std::unordered_set<ContentHash> missing;
+        std::vector<BoundaryTree::Node*> roots;
+        std::unordered_set<const BoundaryTree::Node*> climbed;
+        std::vector<BoundaryTree::Node*> endpoints;
+        std::unordered_set<const BoundaryTree::Node*> visited_subtree;
+        std::vector<BoundaryTree::Node*> dirty_parents;
+        std::vector<BoundaryRouteRefreshFrame> stack;
+
+        void Clear() noexcept {
+            if (!changes.subtrees.empty()) changes.subtrees.clear();
+            if (!changes.endpoints.empty()) changes.endpoints.clear();
+            if (!changes.parents.empty()) changes.parents.clear();
+            if (!missing.empty()) missing.clear();
+            roots.clear();
+            if (!climbed.empty()) climbed.clear();
+            endpoints.clear();
+            if (!visited_subtree.empty()) visited_subtree.clear();
+            dirty_parents.clear();
+            stack.clear();
+        }
+    };
+    template <bool TrackStats>
+    std::vector<ContentHash> refreshBoundaryRoutesImpl(bool disk_enabled, BoundaryRouteRefreshStats* stats);
+    std::vector<ContentHash> refreshBoundaryRoutesForTest(bool disk_enabled, BoundaryRouteRefreshStats& stats);
 
     struct AcquiredPrefix {
         CoordinatorMatch device;
@@ -673,6 +737,8 @@ private:
             store_.Groups()[static_cast<std::size_t>(i)].Spec(), num_computed_tokens);
     }
     // The cache's groups, geometry, pools and boundary tree.
+    std::optional<bool> boundary_routes_disk_enabled_;
+    BoundaryRouteRefreshScratch route_refresh_scratch_;
     CacheStore store_;
     // Device eviction and the write-back records it leaves.
     CacheEvictor evictor_{store_};
@@ -701,6 +767,7 @@ private:
     // SetDeviceHitCollection.
     bool collects_device_hits_{false};
     std::vector<CacheKey> device_hits_;
+    AdmissionShortfall last_admission_shortfall_{};
 };
 
 // The prefix-match policy of one spec: full attention is prefix-closed with

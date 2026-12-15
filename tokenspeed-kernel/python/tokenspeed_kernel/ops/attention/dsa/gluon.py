@@ -36,6 +36,7 @@ from tokenspeed_kernel.traits import (
     CANDIDATE_LENS_CPU_FEATURE,
     REQUEST_FIRST_ROWS_FEATURE,
 )
+from tokenspeed_kernel.workspace import add_state_region_setter
 
 if current_platform().is_amd:
     _DSA_FULL_TOPK_WIDTHS = frozenset({512, 1024, 2048, 2049, 2050, 2051})
@@ -89,6 +90,9 @@ if current_platform().is_amd:
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.sparse_mla import (
         launch_gluon_dsa_prefill_topk_standard_gfx950 as _dsa_prefill_topk_standard_impl,
     )
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.sparse_mla import (
+        set_topk_workspace_region,
+    )
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.union_prefill import (
         launch_gluon_dsa_prefill_union_gfx950 as _dsa_prefill_union_impl,
     )
@@ -126,6 +130,10 @@ if current_platform().is_amd:
     from tokenspeed_kernel_amd.ops.gfx1250.attention.dsa.sparse_mla import (
         launch_gluon_dsa_prefill_topk_standard_gfx1250 as _dsa_prefill_topk_standard_gfx1250_impl,
     )
+
+    # The gfx950 top-k's cached per-stream workspaces follow the zeroed-state
+    # region, as the split-K partials do.
+    add_state_region_setter(set_topk_workspace_region)
 
     @register_kernel(
         "attention",
@@ -318,11 +326,13 @@ if current_platform().is_amd:
             *args, warm_variants=is_warming_up(), **kwargs
         )
 
+    # Host row lengths size the logits of rows over several histories.
     @register_kernel(
         "attention",
         "dsa_prefill_topk",
         name="gluon_dsa_prefill_topk_mxfp4_rows_gfx950",
         solution="gluon",
+        features={CANDIDATE_LENS_CPU_FEATURE},
         capability=CapabilityRequirement(
             min_arch_version=ArchVersion(9, 5),
             max_arch_version=ArchVersion(9, 5),
@@ -1323,7 +1333,11 @@ if current_platform().is_amd:
             raise ValueError("gfx950 owned-page scorer requires query scales")
         if pages is None:
             physical, positions, lengths = compact_index_pages(
-                local_page_table, query_requests, causal_lens, page_size
+                local_page_table,
+                query_requests,
+                causal_lens,
+                page_size,
+                query_group_size=1,
             )
         else:
             physical, positions, lengths = pages.pages, pages.positions, pages.lengths

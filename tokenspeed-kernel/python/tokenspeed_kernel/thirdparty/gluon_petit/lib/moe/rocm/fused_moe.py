@@ -162,6 +162,14 @@ class FusedMoESolutionId:
     def ProducerBlocks(self):
         return (56, 64, 128, 192)[self.ProducerGeometry()]
 
+    def MaxTokensPerRank(self):
+        # Counted in 32-row sorted-token blocks.
+        return ((self.Repr() >> 52) & 0x7FF) * 32
+
+    def WithMaxTokensPerRank(self, max_tokens_per_rank):
+        kMask = 0x7FF << 52
+        return self.FromRepr((self.Repr() & ~kMask) | (max_tokens_per_rank // 32 << 52))
+
     def Stage1TileShape(self):
         return FusedMoEStage1TileShape((self.Repr() >> 41) & 1)
 

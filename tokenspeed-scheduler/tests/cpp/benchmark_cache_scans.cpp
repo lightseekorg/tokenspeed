@@ -197,7 +197,7 @@ void FillAdmissionCache(CacheCoordinator& coordinator, BlockPool& pool, std::int
             pool, block,
             CacheKey{
                 .group_id = 0, .content_hash = ContentHash{"admission-cache-" + std::to_string(i)}, .page_offset = 0},
-            /*access_epoch=*/static_cast<std::uint64_t>(i + 1), /*logical_block_index=*/-1, CacheBoundaryKind::kChunk,
+            /*access_epoch=*/static_cast<std::uint64_t>(i) + 1, /*logical_block_index=*/-1, CacheBoundaryKind::kChunk,
             /*newly_cached=*/nullptr, /*session=*/nullptr);
     }
 }
@@ -262,7 +262,7 @@ void MeasurePinnedAdmission(std::int32_t pool_size, std::int32_t iterations) {
         coordinator.GroupPrefixIndex(0).Register(
             pool, pins[static_cast<std::size_t>(i)],
             CacheKey{.group_id = 0, .content_hash = ContentHash{"pinned-" + std::to_string(i)}, .page_offset = 0},
-            /*access_epoch=*/static_cast<std::uint64_t>(i + 1), /*logical_block_index=*/-1, CacheBoundaryKind::kChunk,
+            /*access_epoch=*/static_cast<std::uint64_t>(i) + 1, /*logical_block_index=*/-1, CacheBoundaryKind::kChunk,
             /*newly_cached=*/nullptr, /*session=*/nullptr);
     }
     BlockTable table;
@@ -307,7 +307,7 @@ void MeasureHostBlockAcquisition(std::int32_t pool_size, std::int32_t iterations
         coordinator.GroupPrefixIndex(0).Register(
             host_pool, block,
             CacheKey{.group_id = 0, .content_hash = ContentHash{"host-cache-" + std::to_string(i)}, .page_offset = 0},
-            /*access_epoch=*/static_cast<std::uint64_t>(i + 1), /*logical_block_index=*/-1, CacheBoundaryKind::kChunk,
+            /*access_epoch=*/static_cast<std::uint64_t>(i) + 1, /*logical_block_index=*/-1, CacheBoundaryKind::kChunk,
             /*newly_cached=*/nullptr, /*session=*/nullptr);
     }
 

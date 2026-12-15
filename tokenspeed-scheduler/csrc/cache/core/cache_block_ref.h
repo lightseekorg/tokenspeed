@@ -52,11 +52,13 @@ struct CacheBlockLocationHash {
 
 class CacheBlock {
 public:
-    CacheBlock(BlockPool& pool, CacheBlockLocation location) noexcept : pool_{&pool}, location_{location} {}
+    CacheBlock(BlockPool& pool, CacheBlockLocation location, std::uint64_t generation) noexcept
+        : pool_{&pool}, location_{location}, generation_{generation} {}
     CacheBlock(const CacheBlock&) = delete;
     CacheBlock& operator=(const CacheBlock&) = delete;
     ~CacheBlock() noexcept;
 
+    std::uint64_t Generation() const noexcept { return generation_; }
     CacheBlockLocation Location() const noexcept { return location_; }
     const BlockPool& OwnerPool() const noexcept { return *pool_; }
     bool IsOwnedBy(const BlockPool& pool) const noexcept { return pool_ == &pool; }
@@ -64,6 +66,7 @@ public:
 private:
     BlockPool* pool_{nullptr};
     CacheBlockLocation location_{};
+    std::uint64_t generation_;
 };
 
 namespace internal_cache_block_ref {
@@ -72,7 +75,8 @@ namespace internal_cache_block_ref {
 // destroyed together with the control when the last CacheBlockRef releases it.
 class CacheBlockControl {
 public:
-    CacheBlockControl(BlockPool& owner_pool, CacheBlockLocation location) noexcept : object_{owner_pool, location} {}
+    CacheBlockControl(BlockPool& owner_pool, CacheBlockLocation location, std::uint64_t generation) noexcept
+        : object_{owner_pool, location, generation} {}
     CacheBlockControl(const CacheBlockControl&) = delete;
     CacheBlockControl& operator=(const CacheBlockControl&) = delete;
     CacheBlockControl(CacheBlockControl&&) = delete;

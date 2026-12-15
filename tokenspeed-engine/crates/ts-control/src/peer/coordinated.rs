@@ -409,7 +409,8 @@ impl Control {
             if let Some((g, source)) = self
                 .known
                 .get(&target)
-                .filter(|_| !self.rediscover.contains(&target))
+                // A remappable holder may have cycled while this reader stayed online.
+                .filter(|_| !self.require_retirement && !self.rediscover.contains(&target))
             {
                 if let Some(m) = a.query(&self.gen, &self.layout, g, source.clone()) {
                     self.send(m);
@@ -453,6 +454,16 @@ impl Control {
             .map(|b| Report::decode(b).ok_or(PeerError::Report))
             .collect()
     }
+    fn record_decisions(&self, before: usize, round: &PeerRound) {
+        if self.rank != 0 || round.decisions.len() == before {
+            return;
+        }
+        if let Some(meter) = self.logical_meter.as_ref().or(self.meter.as_ref()) {
+            for (_, reason) in &round.decisions[before..] {
+                meter.decision(reason);
+            }
+        }
+    }
     fn receive(&mut self, received: i64, m: Message, s: &mut Scheduler, round: &mut PeerRound) {
         let now = round.now_us;
         match &m {
@@ -461,14 +472,16 @@ impl Control {
                     || self
                         .attempts
                         .get(id)
-                        .is_none_or(|a| a.lookup.holder != g.name)
+                        .is_none_or(|a| !a.accepts_layout(&g.name, now))
                 {
                     return;
                 }
                 if *sid != self.layout.semantic {
+                    let decisions = round.decisions.len();
                     if let Some(attempt) = self.attempts.get_mut(id) {
                         attempt.reject_discovery(round);
                     }
+                    self.record_decisions(decisions, round);
                     return;
                 }
                 let Some(source) = Replica::decode(*sid, wire.clone()) else {
@@ -505,8 +518,23 @@ impl Control {
                 } else {
                     Message::Offered(k.clone(), None)
                 };
-                if matches!(&reply, Message::Offered(_, Some((o, _, _))) if Some(o.id) != previous)
-                {
+                let reply = match reply {
+                    Message::Offered(k, Some((_, _, pages)))
+                        if pages.len() > super::v1::MAX_MANIFEST_ROWS =>
+                    {
+                        tracing::warn!(
+                            rows = pages.len(),
+                            limit = super::v1::MAX_MANIFEST_ROWS,
+                            "peer offer exceeded manifest row limit; answering as miss"
+                        );
+                        Message::Offered(k, None)
+                    }
+                    other => other,
+                };
+                if matches!(
+                    &reply,
+                    Message::Offered(_, Some((o, _, _))) if Some(o.id) != previous
+                ) {
                     self.proposals.push((now, m.clone(), reply.clone()));
                 }
                 self.send(reply);
@@ -534,17 +562,7 @@ impl Control {
                     let count = round.events.len();
                     let decisions = round.decisions.len();
                     a.answer(&m, received, round);
-                    if self.rank == 0 && round.decisions.len() != decisions {
-                        if let Some(meter) = &self.meter {
-                            meter.decision(
-                                round
-                                    .decisions
-                                    .last()
-                                    .expect("an answer recorded a decision")
-                                    .1,
-                            );
-                        }
-                    }
+                    self.record_decisions(decisions, round);
                     tracing::debug!(
                         rank = self.rank,
                         lease = k.lease,
@@ -560,7 +578,14 @@ impl Control {
                     self.send(Message::Grant(k.clone(), o.clone(), false));
                     return;
                 }
-                let (reply, v) = self.offers.pin(k, o, s, self.pusher.as_ref(), now);
+                let (reply, v) = self.offers.pin(
+                    k,
+                    o,
+                    s,
+                    self.pusher.as_ref(),
+                    self.replica_can_serve_disk,
+                    now,
+                );
                 if let Some(v) = v {
                     self.votes.push(v);
                 }
@@ -641,7 +666,7 @@ impl Control {
         {
             tracing::error!(
                 holder = %self.gen.name,
-                "holder member quarantined Disk push serving; truncating future peer offers to Device/Host"
+                "holder member disabled Disk push serving; truncating future peer offers to Device/Host"
             );
         }
         self.replica_can_serve_disk = all_can_serve_disk;
@@ -682,7 +707,7 @@ impl Control {
         for (i, r) in reports.iter().enumerate() {
             for v in &r.votes {
                 let reply = match v.stage {
-                    PINNED | CLOSED => self.offers.vote(i, v, s, now),
+                    PINNED | CLOSED => self.offers.vote(i, v, s, self.replica_can_serve_disk, now),
                     READY | DONE | FREEZE => self
                         .attempts
                         .get_mut(&v.key.lease)
@@ -715,6 +740,7 @@ impl Control {
             }
         }
         let mut outgoing = Vec::new();
+        let decisions_before_tick = round.decisions.len();
         for a in self.attempts.values_mut() {
             if self.async_host {
                 if let Some(v) = a.reserve_host(s, &self.layout, now, round)? {
@@ -736,6 +762,7 @@ impl Control {
                 outgoing.push(m);
             }
         }
+        self.record_decisions(decisions_before_tick, round);
         self.attempts.retain(|_, attempt| {
             if let Some(release) = attempt.take_pending_release(now) {
                 self.pending_releases.insert(release, now);

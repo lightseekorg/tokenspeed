@@ -95,6 +95,7 @@ def _engram_hash_values(
     offsets,
     multipliers,
     layer,
+    NATIVE_REMAINDER: tl.constexpr,
     heads: tl.constexpr,
     pad_id: tl.constexpr,
     ROWS: tl.constexpr,
@@ -116,10 +117,13 @@ def _engram_hash_values(
     column = layer * 3 * heads + head
     prime = tl.load(primes + column, head < 3 * heads, other=1).to(tl.uint64)
     offset = tl.load(offsets + column, head < 3 * heads, other=0).to(tl.uint64)
-    reciprocal = tl.load(reciprocals + column, head < 3 * heads, other=0).to(tl.uint64)
-    return (
-        _engram_remainder(value, prime[None, :], reciprocal[None, :]) + offset[None, :]
-    )
+    if NATIVE_REMAINDER:
+        # Triton-Ascend cannot lower the uint64 high multiply used on GPUs.
+        remainder = value % prime[None, :]
+    else:
+        reciprocal = tl.load(reciprocals + column, head < 3 * heads, other=0)
+        remainder = _engram_remainder(value, prime[None, :], reciprocal[None, :])
+    return remainder + offset[None, :]
 
 
 @triton.jit
@@ -137,8 +141,8 @@ def _ngram_prefix(
     vocab: tl.constexpr,
 ):
     slot = tl.load(slots + request, live, other=0)
-    seed = tl.load(reset + request, live, other=0).to(tl.int1) | tl.load(
-        needs_seed + slot, live, other=False
+    seed = (tl.load(reset + request, live, other=0) != 0) | (
+        tl.load(needs_seed + slot, live, other=False) != 0
     )
     delta = tl.load(cache_lengths + slot, live, other=0).to(tl.int64) - tl.load(
         positions + request, live, other=0
@@ -216,6 +220,7 @@ def _prepare_ngram_hash(
     tail,
     needs_seed,
     ids,
+    bounded_ids,
     previous,
     token_mask,
     prefix,
@@ -230,6 +235,7 @@ def _prepare_ngram_hash(
     bs,
     uniform_length,
     check_history,
+    NATIVE_REMAINDER: tl.constexpr,
     vocab: tl.constexpr,
     layers: tl.constexpr,
     heads: tl.constexpr,
@@ -294,6 +300,7 @@ def _prepare_ngram_hash(
         offsets,
         multipliers,
         layer,
+        NATIVE_REMAINDER,
         heads,
         pad_id,
         ROWS,
@@ -306,6 +313,10 @@ def _prepare_ngram_hash(
         (rows[:, None] < capacity) & (head[None, :] < 3 * heads),
     )
     if layer == 0:
+        if bounded_ids is not None:
+            tl.store(
+                bounded_ids + rows, tl.minimum(tl.maximum(raw, 0), vocab - 1), live
+            )
         tl.store(token_mask + rows, valid, rows < capacity)
         # Nonempty requests reuse the first token's lookbacks above. Only empty
         # requests need a separate prefix read for a later zero-accept commit.
@@ -349,6 +360,8 @@ def prepare_ngram_inputs(
     vocab_size: int,
     uniform_length: int,
     hash_params: NGramHashParams,
+    *,
+    bounded_ids: torch.Tensor | None = None,
 ) -> None:
     """Resolve raw lookbacks, token masks and hashes in one read-only state pass.
 
@@ -361,14 +374,31 @@ def prepare_ngram_inputs(
     ``previous`` [capacity,3], ``token_mask`` [capacity] and ``hashes``
     [capacity,layers,3*heads] are caller-owned stable outputs. Rows after
     ``total`` are dead padding. Uniform positive request length selects direct
-    indexing; zero selects ragged indexing. All modes use this same operation.
+    indexing; zero selects ragged indexing. Optional bounded_ids receives the
+    live input IDs clamped to the model vocabulary. The hash always reads
+    the original IDs, which only need storage for the live rows.
     """
+    if not 0 <= total <= min(ids.numel(), previous.shape[0]):
+        raise ValueError("live Engram rows must fit the input and output buffers")
+    if bounded_ids is not None and (
+        bounded_ids.shape != (total,)
+        or bounded_ids.device != ids.device
+        or bounded_ids.dtype != ids.dtype
+        or not bounded_ids.is_contiguous()
+        or (
+            total
+            and bounded_ids.untyped_storage().data_ptr()
+            == ids.untyped_storage().data_ptr()
+        )
+    ):
+        raise ValueError("bounded model IDs require a separate contiguous output")
     bs = slots.numel()
-    if not ids.is_cuda:
+    if ids.device.type not in ("cuda", "npu"):
         seed = reset.bool() | needs_seed[slots]
         delta = cache_lengths[slots] - positions
+        covered = (~seed | ((delta >= 0) & (delta <= 1))).all()
         torch._assert_async(
-            (~seed | ((delta >= 0) & (delta <= 1))).all(),
+            covered,
             "Engram seed snapshot does not cover the accepted input frontier",
         )
         distances = torch.arange(1, 4, device=ids.device)
@@ -392,7 +422,14 @@ def prepare_ngram_inputs(
         token_mask[:total].copy_((ids[:total] >= 0) & (ids[:total] < vocab_size))
         previous[total:].fill_(-1)
         token_mask[total:].zero_()
-        hashes.copy_(hash_params.hash(ids[: previous.shape[0]], previous, token_mask))
+        if bounded_ids is not None:
+            bounded_ids.copy_(ids[:total].clamp(0, vocab_size - 1))
+        hash_ids = ids[: previous.shape[0]]
+        if hash_ids.numel() < previous.shape[0]:
+            hash_ids = torch.nn.functional.pad(
+                hash_ids, (0, previous.shape[0] - hash_ids.numel()), value=-1
+            )
+        hashes.copy_(hash_params.hash(hash_ids, previous, token_mask))
         return
     capacity = previous.shape[0]
     if max(capacity, bs) == 0:
@@ -413,6 +450,7 @@ def prepare_ngram_inputs(
         tail,
         needs_seed,
         ids,
+        bounded_ids,
         previous,
         token_mask,
         prefix,
@@ -427,6 +465,7 @@ def prepare_ngram_inputs(
         bs,
         uniform_length,
         int(capacity > 2048),
+        ids.device.type == "npu",
         vocab_size,
         layers,
         heads,
@@ -443,7 +482,19 @@ def prepare_ngram_inputs(
 _COMMIT_ROWS = 128
 
 
-@triton.jit(do_not_specialize=["bs", "num_extends", "capacity"])
+@triton.jit(
+    do_not_specialize=[
+        "bs",
+        "num_extends",
+        "capacity",
+        "output_prefills",
+        "output_decodes",
+        "decode_width",
+        "emitted_stride",
+        "future_stride0",
+        "future_stride1",
+    ]
+)
 def _commit_ngram(
     slots,
     lengths,
@@ -455,17 +506,25 @@ def _commit_ngram(
     tail,
     needs_seed,
     cache_lengths,
+    emitted,
+    future_inputs,
+    output_prefills,
+    output_decodes,
+    decode_width,
+    emitted_stride,
+    future_stride0,
+    future_stride1,
     bs,
     num_extends,
     padding_slot: tl.constexpr,
     capacity,
     ROWS: tl.constexpr,
 ):
-    first = tl.program_id(0) * ROWS
+    first = tl.program_id(0).to(tl.int64) * ROWS
     rows = first + tl.arange(0, ROWS)
     cols = tl.arange(0, 4)
     valid = rows < bs
-    slot = tl.load(slots + rows, valid, other=padding_slot)
+    slot = tl.load(slots + rows, valid, other=padding_slot).to(tl.int64)
     live = valid & (slot != padding_slot)
     sizes = tl.load(lengths + rows, valid, other=0)
     count = tl.load(accepted + rows, valid, other=0)
@@ -477,6 +536,7 @@ def _commit_ngram(
     last = tl.minimum(
         tl.maximum(start + tl.cumsum(sizes) - sizes + delta - 1, 0), capacity - 1
     )
+    last = last.to(tl.int64)
     advancing = live & (delta > 0)
     raw = tl.load(ids + last, advancing, other=-1).to(tl.int64)
     mask = tl.load(token_mask + last, advancing, other=False)
@@ -504,6 +564,33 @@ def _commit_ngram(
     tl.store(needs_seed + slot, False, live)
     frontier = tl.load(cache_lengths + slot, live, other=0)
     tl.store(cache_lengths + slot, frontier + delta, live)
+    if emitted is not None:
+        # Open chunks have no emitted row. A padded request never publishes
+        # into the future map, even if it shares the padding slot with a peer.
+        prefill = live & (rows < output_prefills)
+        decode = live & (rows >= num_extends) & (rows < num_extends + output_decodes)
+        source = tl.where(
+            prefill, rows, output_prefills + (rows - num_extends) * decode_width
+        )
+        for col in range(decode_width):
+            publish = decode | (prefill & (col == 0))
+            next_token = tl.load(emitted + (source + col) * emitted_stride, publish, 0)
+            tl.store(
+                future_inputs + slot * future_stride0 + col * future_stride1,
+                next_token,
+                publish,
+            )
+
+
+@dataclass(frozen=True)
+class NGramNextInputs:
+    """Packed sampled outputs and the pool table that owns the next-round input."""
+
+    emitted: torch.Tensor
+    future_inputs: torch.Tensor
+    prefill_outputs: int
+    decode_requests: int
+    decode_width: int
 
 
 def commit_ngram_inputs(
@@ -519,6 +606,8 @@ def commit_ngram_inputs(
     cache_lengths: torch.Tensor,
     num_extends: int,
     padding_slot: int,
+    *,
+    next_inputs: NGramNextInputs | None = None,
 ) -> None:
     """Commit accepted input history and cache frontier together after verification.
 
@@ -528,7 +617,18 @@ def commit_ngram_inputs(
     must remain alive through commit, including after embedding IDs are clamped.
     """
     bs = slots.numel()
-    if not ids.is_cuda:
+    if next_inputs is not None:
+        nxt = next_inputs
+        if not (
+            0 <= nxt.prefill_outputs <= num_extends <= bs
+            and 0 <= nxt.decode_requests <= bs - num_extends
+            and 1 <= nxt.decode_width <= nxt.future_inputs.shape[1]
+            and nxt.emitted.shape
+            == (nxt.prefill_outputs + nxt.decode_requests * nxt.decode_width,)
+            and nxt.emitted.device == nxt.future_inputs.device == ids.device
+        ):
+            raise ValueError("invalid next-round output layout")
+    if ids.device.type not in ("cuda", "npu"):
         rows = torch.arange(bs, device=slots.device)
         delta = torch.where(rows < num_extends, lengths, accepted)
         live = slots != padding_slot
@@ -541,6 +641,18 @@ def commit_ngram_inputs(
         tail[slots[live]] = value[live]
         needs_seed[slots[live]] = False
         cache_lengths[slots[live]] += delta[live]
+        if next_inputs is not None:
+            decoded = slice(num_extends, num_extends + nxt.decode_requests)
+            complete = slice(0, nxt.prefill_outputs)
+            nxt.future_inputs[slots[complete][live[complete]], 0] = nxt.emitted[
+                complete
+            ][live[complete]].to(nxt.future_inputs.dtype)
+            values = nxt.emitted[nxt.prefill_outputs :].reshape(
+                nxt.decode_requests, nxt.decode_width
+            )
+            nxt.future_inputs[slots[decoded][live[decoded]], : nxt.decode_width] = (
+                values[live[decoded]].to(nxt.future_inputs.dtype)
+            )
         return
     if bs:
         rows = _COMMIT_ROWS
@@ -555,6 +667,14 @@ def commit_ngram_inputs(
             tail,
             needs_seed,
             cache_lengths,
+            None if next_inputs is None else nxt.emitted,
+            None if next_inputs is None else nxt.future_inputs,
+            0 if next_inputs is None else nxt.prefill_outputs,
+            0 if next_inputs is None else nxt.decode_requests,
+            0 if next_inputs is None else nxt.decode_width,
+            0 if next_inputs is None else nxt.emitted.stride(0),
+            0 if next_inputs is None else nxt.future_inputs.stride(0),
+            0 if next_inputs is None else nxt.future_inputs.stride(1),
             bs,
             num_extends,
             padding_slot,

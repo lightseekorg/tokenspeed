@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import IO, List, Mapping
 
 from ci_system import cuda_coredump
@@ -51,6 +52,41 @@ NON_RETRIABLE_PATTERNS = [
     r"ConnectionRefusedError",
     r"FileNotFoundError",
 ]
+
+
+def host_resources(root: Path = Path("/")) -> tuple[int, int]:
+    """CPUs and bytes of memory this process may use.
+
+    Starts from its CPU affinity and the machine's memory, then applies the
+    cgroup v2 limits of its own group and every ancestor, so a Slurm step or
+    a container reports its share rather than the node.
+
+    Args:
+        root: Filesystem root holding ``proc`` and ``sys/fs/cgroup``; the
+            default reads this host's.
+
+    Returns:
+        The CPU count and the memory in bytes.
+    """
+    cpus = len(os.sched_getaffinity(0))
+    meminfo = (root / "proc/meminfo").read_text()
+    memory = int(re.search(r"^MemTotal:\s+(\d+) kB$", meminfo, re.M).group(1)) << 10
+    entry = re.search(r"^0::(\S*)$", (root / "proc/self/cgroup").read_text(), re.M)
+    if entry is None:
+        return cpus, memory
+    top = root / "sys/fs/cgroup"
+    group = top / entry.group(1).lstrip("/")
+    for level in (group, *[p for p in group.parents if p.is_relative_to(top)]):
+        memory_max = level / "memory.max"
+        limit = memory_max.read_text().strip() if memory_max.exists() else "max"
+        if limit != "max":
+            memory = min(memory, int(limit))
+        cpu_max = level / "cpu.max"
+        if cpu_max.exists():
+            quota, period = cpu_max.read_text().split()
+            if quota != "max":
+                cpus = min(cpus, -(-int(quota) // int(period)))
+    return cpus, memory
 
 
 def is_retriable_failure(output: str) -> tuple[bool, str]:
@@ -126,7 +162,14 @@ def _can_start(
         r.test.exclusive_gpu is not None for r in running
     ):
         return False
-    return len(running) < max_parallel_files
+    return not _waits_for_group(test, running) and len(running) < max_parallel_files
+
+
+def _waits_for_group(test: CIRegistry, running: List[_Attempt]) -> bool:
+    """Whether another file of ``test``'s exclusive group is running."""
+    return test.exclusive_group is not None and any(
+        r.test.exclusive_group == test.exclusive_group for r in running
+    )
 
 
 def run_unittest_files(
@@ -143,8 +186,8 @@ def run_unittest_files(
     ``max_parallel_files`` at once on the runner's GPUs.
 
     Files declaring ``exclusive_gpu`` run first, one at a time and alone; the
-    rest start longest first. Each file's output is printed as one block when
-    it finishes.
+    rest start longest first, at most one file of each ``exclusive_group`` at
+    a time. Each file's output is printed as one block when it finishes.
 
     Args:
         files: Registered test files to run.
@@ -287,15 +330,14 @@ def run_unittest_files(
                                 (test.filename, "retry not run after another failure")
                             )
                     pending.clear()
-            # Start the next files in order; a retry waits out its delay.
-            while pending:
-                due = [p for p in pending if p[3] <= now]
-                if not due:
-                    break
-                index, test, attempt, _ = due[0]
+            # Start due files in order; one waiting for its group lets later ones pass.
+            for entry in [p for p in pending if p[3] <= now]:
+                index, test, attempt, _ = entry
+                if _waits_for_group(test, running):
+                    continue
                 if not _can_start(test, running, max_parallel_files):
                     break
-                pending.remove(due[0])
+                pending.remove(entry)
                 running.append(start(index, test, attempt))
             time.sleep(0.5)
     finally:

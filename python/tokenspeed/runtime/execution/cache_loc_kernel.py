@@ -71,7 +71,7 @@ def compute_out_cache_loc_kernel(
 
     ``max_pages`` is a runtime scalar: the page table's width grows with
     context, so specializing on it recompiles the kernel once per distinct
-    width. It only feeds the overflow test, the clamp and the row stride,
+    width. It only feeds the bounds check and the row stride,
     none of which need a compile-time constant.
     """
     tl.static_assert(out_cache_loc_ptr.dtype.element_ty == tl.int64)
@@ -105,23 +105,19 @@ def compute_out_cache_loc_kernel(
 
         # Compute page indices and offsets
         page_indices = positions // page_size
-        overflow = page_indices >= max_pages
-        # Clamp to last valid page to avoid OOB GMEM read.
-        page_indices = tl.minimum(page_indices, max_pages - 1)
         offsets_in_page = positions % page_size
 
-        # Load page IDs from the batch-ordered page table.
-        page_ptrs = page_table_ptr + req_idx * max_pages + page_indices
-        page_ids = tl.load(page_ptrs, mask=mask, other=0).to(tl.int64)
+        # Load page IDs from the batch-ordered page table. Clamp before forming
+        # the address because Ascend can access masked-off lanes.
+        safe_page_indices = tl.minimum(page_indices, tl.maximum(max_pages - 1, 0))
+        page_ptrs = page_table_ptr + req_idx * max_pages + safe_page_indices
+        page_ids = tl.load(
+            page_ptrs, mask=mask & (page_indices < max_pages), other=0
+        ).to(tl.int64)
 
-        # Compute physical cache locations
+        # Masked overflow reads and null/hole pages both use the fixed dummy slot.
         cache_locs = page_ids * page_size + offsets_in_page
-        # For overflow tokens, route to slot 0 (a fixed safe dummy target that
-        # never aliases a real request's KV data). This avoids using a dynamic
-        # page_table[0][0] load whose value can change at runtime and corrupt
-        # other requests' KV cache or trigger IndexKernel out-of-bounds.
-        # Null/hole pages (id <= 0) route to slot 0 as well.
-        cache_locs = tl.where(overflow | (page_ids <= 0), 0, cache_locs)
+        cache_locs = tl.where(page_ids > 0, cache_locs, 0)
 
         # Store to output
         output_ptrs = out_cache_loc_ptr + output_offset + token_offsets
@@ -158,7 +154,7 @@ def fused_decode_input_prep_kernel(
     NOT produced here — the attention backends own all slot math
     (CacheGroupRouter / write_locations).
     """
-    req_idx = tl.program_id(0)
+    req_idx = tl.program_id(0).to(tl.int64)
     pool_idx = tl.load(req_pool_indices_ptr + req_idx)
     if WRITE_ROWS:
         tl.store(state_write_out_ptr + req_idx, pool_idx)
@@ -203,6 +199,8 @@ def fused_decode_input_prep(
     if (state_write_out is None) != (input_lengths_out is None):
         raise ValueError("state_write_out and input_lengths_out go together")
     batch_size = req_pool_indices.shape[0]
+    if batch_size == 0:
+        return
     BLOCK_SIZE = 128
     grid = (batch_size,)
     write_rows = state_write_out is not None
@@ -239,7 +237,7 @@ def dflash_prepare_decode_kernel(
     BLOCK_SIZE: tl.constexpr,
     WRITE_LEAF_LENS: tl.constexpr,
 ):
-    req_idx = tl.program_id(0)
+    req_idx = tl.program_id(0).to(tl.int64)
     pool_idx = tl.load(req_pool_indices_ptr + req_idx)
     accept_len = tl.load(accept_lengths_ptr + req_idx)
     old_len = tl.load(valid_cache_lengths_ptr + pool_idx)
@@ -294,6 +292,8 @@ def dflash_prepare_decode(
     clamped to ``[low, high]``: that backend's ``fill_block_decode_seq_lens``
     of the block-end lengths."""
     batch_size = req_pool_indices.shape[0]
+    if batch_size == 0:
+        return
     leaf_lens, leaf_low, leaf_high = (
         (block_end_lens, 0, 0) if block_seq_lens_out is None else block_seq_lens_out
     )
@@ -344,7 +344,14 @@ def compute_out_cache_loc_uniform(
     where each request decodes exactly ``spec_num_steps - 1`` tokens.
     """
     batch_size = cache_start.shape[0]
+    if batch_size == 0 or uniform_input_length == 0:
+        return
     max_pages = page_table.shape[1]
+    if max_pages == 0:
+        # An empty page table has no valid address to clamp masked loads to on
+        # Ascend; every output location maps to the fixed dummy slot 0.
+        out_cache_loc_ptr[: batch_size * uniform_input_length].zero_()
+        return
 
     BLOCK_SIZE = 128
     grid = (batch_size,)

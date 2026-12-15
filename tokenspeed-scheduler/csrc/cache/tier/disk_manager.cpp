@@ -42,6 +42,13 @@ namespace {
 
 constexpr std::size_t kMaxPlacementAttempts = 4;
 constexpr std::size_t kMaxReserveDeclines = 32;
+// Bound fallback LRU RB-tree traversal per tick so a single empty repair scan
+// never walks hundreds of thousands of Host blocks synchronously on the
+// scheduler thread, while counting surviving dirty repair candidates separately
+// and rotating `repair_scan_resume_epoch_` across ticks so newer repairable
+// ancestors behind thousands of older clean entries are never starved.
+constexpr std::size_t kMaxRepairFallbackRawSteps = 16384;
+constexpr std::size_t kMaxRepairFallbackCandidates = 512;
 
 // Maintain a Host clean reserve bounded by the configured write credits, in
 // whole LCM parents. `max_write_host_blocks` counts blocks in the densest
@@ -67,6 +74,12 @@ bool MetadataIsCleanable(const PrefixCacheIndex::CachedBlockMetadata& metadata) 
 constexpr std::uint32_t kMaxConsecutiveWriteFailures = 3;
 constexpr std::uint32_t kInitialWriteBackoffTicks = 8;
 constexpr std::uint32_t kMaxWriteBackoffTicks = 256;
+constexpr std::uint32_t kInitialIdleScanBackoffTicks = 8;
+constexpr std::uint32_t kMaxIdleScanBackoffTicks = 256;
+// After this many consecutive signal-triggered wakeups that still produce zero
+// placements, enforce the exponential tick cooldown unconditionally so
+// continuous churn of un-cleanable blocks cannot defeat backoff.
+constexpr std::uint32_t kMaxImmediateEmptyWakeups = 3;
 
 struct PlannedBranch {
     std::optional<ContentHash> tip_hash;
@@ -102,8 +115,11 @@ struct NodeGroupKeyHash {
 }  // namespace
 
 void DiskConfig::Validate() const {
-    if (max_operations <= 0 || max_blocks_per_operation <= 0 || max_host_blocks <= 0 || max_write_host_blocks <= 0 ||
-        max_queued_cleanings <= 0 || min_prefetch_tokens <= 0 || wait_timeout_us <= 0 || ready_timeout_us <= 0) {
+    if (max_blocks_per_operation <= 0 || max_blocks_per_operation > (1 << 20)) {
+        throw std::invalid_argument("Disk tier max_blocks_per_operation must be in [1, 1048576]");
+    }
+    if (max_operations <= 0 || max_host_blocks <= 0 || max_write_host_blocks <= 0 || max_queued_cleanings <= 0 ||
+        min_prefetch_tokens <= 0 || wait_timeout_us <= 0 || ready_timeout_us <= 0) {
         throw std::invalid_argument("Disk tier limits and deadlines must be positive");
     }
     if (max_write_host_blocks > max_host_blocks) {
@@ -118,6 +134,56 @@ DiskTransferManager::DiskTransferManager(CacheCoordinator& coordinator, DiskConf
     : coordinator_{coordinator}, config_{config} {
     config_.Validate();
     FatalCheck(coordinator_.Disk().HasPool(), "the Disk tier's transfers need a Disk pool");
+    coordinator_.Store().ConfigureDiskCleaningAdmission(config_.min_clean_tokens);
+}
+
+DiskTransferManager::CleaningWakeState DiskTransferManager::captureCleaningWakeState() const {
+    const CacheStore& store = coordinator_.Store();
+    const BlockPool* host_pool = store.HostPool();
+    const BlockPool* disk_pool = store.DiskPool();
+    CleaningWakeState state{
+        .qualifying_host_inserts = store.QualifyingHostInserts(),
+        .repair_host_inserts = store.RepairHostInserts(),
+        .pending_host_keys = store.PendingHostKeys().size(),
+        .pending_host_key_settlements = store.PendingHostKeySettlements(),
+    };
+    const bool hybrid = store.NumStateGroups() > 0;
+    for (const auto& group : store.Groups()) {
+        if (disk_pool != nullptr) {
+            state.disk_membership += group.Index().Membership(*disk_pool);
+        }
+        if (host_pool != nullptr && (store.UsesGds() || !hybrid || store.GroupIsState(group.Id()))) {
+            state.qualifying_first_acquires += group.Index().QualifyingFirstAcquires(*host_pool);
+            state.qualifying_undemotions += group.Index().QualifyingUndemotions(*host_pool);
+        }
+    }
+    return state;
+}
+
+bool DiskTransferManager::cleaningWakeStateChanged() const {
+    const CleaningWakeState cur = captureCleaningWakeState();
+    const CleaningWakeState& prev = last_empty_scan_wake_;
+    if (cur.disk_membership != prev.disk_membership || cur.repair_host_inserts != prev.repair_host_inserts ||
+        cur.qualifying_undemotions != prev.qualifying_undemotions) {
+        return true;
+    }
+    if (!config_.require_reuse_for_cleaning && cur.qualifying_host_inserts != prev.qualifying_host_inserts) {
+        return true;
+    }
+    if (config_.require_reuse_for_cleaning && cur.qualifying_first_acquires != prev.qualifying_first_acquires) {
+        return true;
+    }
+    if (prev.pending_host_keys > 0 && cur.pending_host_key_settlements != prev.pending_host_key_settlements) {
+        return true;
+    }
+    return false;
+}
+
+void DiskTransferManager::resetIdleScanBackoff() noexcept {
+    consecutive_empty_scans_ = 0;
+    consecutive_empty_wakeups_ = 0;
+    idle_scan_backoff_ticks_ = 0;
+    repair_scan_resume_epoch_.reset();
 }
 
 std::uint64_t DiskTransferManager::nextId() {
@@ -128,7 +194,12 @@ std::uint64_t DiskTransferManager::nextId() {
 }
 
 bool DiskTransferManager::HasProgressPending() const {
-    return std::ranges::any_of(operations_, [](const auto& entry) { return !entry.second.completed; });
+    return std::ranges::any_of(operations_,
+                               [](const auto& entry) { return !entry.second.completed && !entry.second.quarantined; });
+}
+
+bool DiskTransferManager::HasCurrentPending() const {
+    return std::ranges::any_of(operations_, [](const auto& entry) { return !entry.second.quarantined; });
 }
 
 std::size_t DiskTransferManager::NumHeldHostBlocks() const {
@@ -144,7 +215,7 @@ std::size_t DiskTransferManager::numOperations(DiskOpKind kind) const {
 }
 
 bool DiskTransferManager::HasReadCredits() const {
-    return operations_.size() < static_cast<std::size_t>(config_.max_operations) &&
+    return !disabled_ && operations_.size() < static_cast<std::size_t>(config_.max_operations) &&
            NumHeldHostBlocks() < static_cast<std::size_t>(config_.max_host_blocks);
 }
 
@@ -164,6 +235,21 @@ std::vector<const CacheBlockRef*> DiskTransferManager::HeldHostBlockRefs() const
         }
         for (const CacheBlockRef& block : ticket.host_blocks) {
             if (block) refs.push_back(&block);
+        }
+    }
+    return refs;
+}
+
+std::vector<const CacheBlockRef*> DiskTransferManager::HeldDiskBlockRefs() const {
+    std::vector<const CacheBlockRef*> refs;
+    for (const auto& [id, ticket] : operations_) {
+        for (const auto& block : ticket.disk_blocks) {
+            if (block) refs.push_back(&block);
+        }
+        for (const Ticket::Branch& branch : ticket.branches) {
+            for (const auto& block : branch.disk_dependencies) {
+                if (block) refs.push_back(&block);
+            }
         }
     }
     return refs;
@@ -192,6 +278,7 @@ DiskOperation DiskTransferManager::command(std::uint64_t id, const Ticket& ticke
 
 DiskTransferManager::ReadStartResult DiskTransferManager::TryStartRead(const PromptPrefix& prompt,
                                                                        std::int32_t local_tokens) {
+    if (disabled_) return {.retryable = false};
     const std::vector<CacheKey> hits = coordinator_.Disk().PrefixHits(prompt);
     if (hits.empty()) return {.retryable = false};
     // Only report `retryable = true` when Disk actually extends the resumable
@@ -242,7 +329,20 @@ void DiskTransferManager::QueueCleaning(std::span<const CacheKey>) {
 
 void DiskTransferManager::DropCleaning() {}
 
+void DiskTransferManager::Disable() {
+    if (disabled_) return;
+    disabled_ = true;
+    DropCleaning();
+    coordinator_.Disk().InvalidateAll();
+    // Still in the scheduler's outbox, so no executor can own these blocks.
+    for (const DiskOperation& command : commands_) {
+        Complete(cache::DiskDone{.op_id = command.op_id, .success = false});
+    }
+    commands_.clear();
+}
+
 void DiskTransferManager::StartCleaning() {
+    if (disabled_) return;
     if (write_backoff_ticks_remaining_ > 0) {
         --write_backoff_ticks_remaining_;
         return;
@@ -263,8 +363,34 @@ void DiskTransferManager::StartCleaning() {
     const std::size_t credits =
         std::min({limit - held, write_limit - write_held, static_cast<std::size_t>(config_.max_blocks_per_operation)});
 
+    // After an empty scan (e.g., Host filled with entries filtered by
+    // `min_clean_tokens`, `require_reuse_for_cleaning`, or demotion), avoid
+    // rescanning the entire Host pool on every tick while churn continues.
+    // Wake immediately on a genuine Disk/qualifying-Host signal unless
+    // consecutive wakeups have repeatedly found nothing to clean (in which
+    // case the exponential tick cooldown is enforced unconditionally).
+    bool woke_from_signal = false;
+    if (idle_scan_backoff_ticks_ > 0) {
+        if (consecutive_empty_wakeups_ < kMaxImmediateEmptyWakeups && cleaningWakeStateChanged()) {
+            idle_scan_backoff_ticks_ = 0;
+            repair_scan_resume_epoch_.reset();
+            woke_from_signal = true;
+        } else {
+            --idle_scan_backoff_ticks_;
+            ++idle_scan_skips_;
+            return;
+        }
+    }
+
     const BlockPool& host_pool = *store.HostPool();
     const BlockPool* disk_pool = store.DiskPool();
+
+    const std::int32_t target = HostCleanReserveTargetParents(store, host_pool, config_);
+    const HostCache::CleanReserveReport reserve = coordinator_.Host().CleanReserveStatus(target);
+    if (reserve.meets_target || reserve.disk_saturated) {
+        resetIdleScanBackoff();
+        return;
+    }
 
     std::unordered_set<CacheKey, CacheKeyHash> writing;
     for (const auto& [id, ticket] : operations_) {
@@ -293,12 +419,6 @@ void DiskTransferManager::StartCleaning() {
         }
         return !config_.require_reuse_for_cleaning || meta.eviction.was_acquired;
     };
-
-    const std::int32_t target = HostCleanReserveTargetParents(store, host_pool, config_);
-    const HostCache::CleanReserveReport reserve = coordinator_.Host().CleanReserveStatus(target);
-    if (reserve.meets_target || reserve.disk_saturated) {
-        return;
-    }
 
     // Incremental per-branch placement: pin only the current branch's new Disk
     // prerequisites (never upfront across multiple branches), allocate Disk
@@ -634,18 +754,23 @@ void DiskTransferManager::StartCleaning() {
         // amortized O(1) per full-page node + O(window + sink), materializing
         // full chains only for validated branches.
         const std::int32_t page = store.PrefixGranularity();
+        std::int32_t expected_closed_blocks = 0;
+        for (const std::size_t g : store.RoutingHistoryGroups()) {
+            expected_closed_blocks += store.BlocksPerBoundary(static_cast<std::int32_t>(g));
+        }
         std::vector<std::size_t> swa_groups;
-        std::int32_t max_sink_pages = 0;
+        std::int64_t max_sink_pages = 0;
         for (const std::size_t g : store.MatchOrder()) {
             if (store.GroupIsState(g) || store.Groups()[g].Matcher().IsPrefixClosed()) continue;
             swa_groups.push_back(g);
             const std::int32_t sink_blocks = store.Groups()[g].Allocator().KeptHeadBlocks();
             if (sink_blocks > 0) {
-                const std::int32_t per_page = store.BlocksPerBoundary(static_cast<std::int32_t>(g));
-                max_sink_pages = std::max(max_sink_pages, (sink_blocks + per_page - 1) / per_page);
+                const std::int64_t per_page = store.BlocksPerBoundary(static_cast<std::int32_t>(g));
+                const std::int64_t pages = (static_cast<std::int64_t>(sink_blocks) + per_page - 1) / per_page;
+                max_sink_pages = std::max(max_sink_pages, pages);
             }
         }
-        const std::int32_t max_sink_tokens = max_sink_pages * page;
+        const std::int64_t max_sink_tokens = max_sink_pages * static_cast<std::int64_t>(page);
 
         enum class HdStatus : std::uint8_t { kDisk, kHostDirty, kBad };
         const auto device_cleanable = [&](std::size_t g, const CacheKey& key, bool is_state) -> bool {
@@ -656,12 +781,15 @@ void DiskTransferManager::StartCleaning() {
             }
             return true;
         };
-        const auto host_or_disk_status = [&](std::size_t g, const CacheKey& key, bool is_state) -> HdStatus {
+        const auto host_or_disk_status = [&](std::size_t g, const CacheKey& key, bool is_state,
+                                             const BoundaryTree::Node* hint_node = nullptr) -> HdStatus {
             const auto& index = store.Groups()[g].Index();
-            if (disk_pool != nullptr && index.Contains(*disk_pool, key)) {
+            if (disk_pool != nullptr && (hint_node == nullptr || hint_node->OnDisk()) &&
+                index.Contains(*disk_pool, key)) {
                 return HdStatus::kDisk;
             }
-            if (writing.contains(key) || store.PendingHostKeys().contains(key) || store.HasReservedHostKey(key)) {
+            if ((hint_node != nullptr && !hint_node->OnHost()) || writing.contains(key) ||
+                store.PendingHostKeys().contains(key) || store.HasReservedHostKey(key)) {
                 return HdStatus::kBad;
             }
             const auto host_entry = index.Inspect(host_pool, key);
@@ -714,29 +842,41 @@ void DiskTransferManager::StartCleaning() {
                 if (!running.valid_chain || n->tail_tokens != 0 || n->boundary_tokens != expected_tokens) {
                     running = PrefixSummary{.valid_chain = false};
                 } else {
-                    bool all_dev = (running.device_full_split == parent_tokens);
-                    bool any_bad = false;
+                    bool all_dev = (running.device_full_split == parent_tokens) &&
+                                   n->ClosedEntries(BoundaryTree::kDevice) == expected_closed_blocks;
+                    const bool all_closed_on_disk =
+                        disk_pool != nullptr && n->ClosedEntries(BoundaryTree::kDisk) == expected_closed_blocks;
+                    const bool no_closed_on_host_or_disk = expected_closed_blocks > 0 &&
+                                                           n->ClosedEntries(BoundaryTree::kDisk) == 0 &&
+                                                           n->ClosedEntries(BoundaryTree::kHost) == 0;
+                    bool any_bad = no_closed_on_host_or_disk;
                     bool any_dirty = false;
-                    for (const std::size_t g : store.RoutingHistoryGroups()) {
-                        const std::int32_t per_page = store.BlocksPerBoundary(static_cast<std::int32_t>(g));
-                        const auto group_id = store.Groups()[g].Id();
-                        for (std::int32_t offset = 0; offset < per_page; ++offset) {
-                            const CacheKey key{.group_id = group_id, .content_hash = n->hash, .page_offset = offset};
-                            if (all_dev && !device_cleanable(g, key, /*is_state=*/false)) {
-                                all_dev = false;
-                            }
-                            const HdStatus st = host_or_disk_status(g, key, /*is_state=*/false);
-                            if (st == HdStatus::kBad) {
-                                any_bad = true;
-                            } else if (st == HdStatus::kHostDirty) {
-                                any_dirty = true;
+                    const bool need_hd_check = !all_closed_on_disk && !no_closed_on_host_or_disk;
+                    if (all_dev || need_hd_check) {
+                        for (const std::size_t g : store.RoutingHistoryGroups()) {
+                            const std::int32_t per_page = store.BlocksPerBoundary(static_cast<std::int32_t>(g));
+                            const auto group_id = store.Groups()[g].Id();
+                            for (std::int32_t offset = 0; offset < per_page; ++offset) {
+                                const CacheKey key{
+                                    .group_id = group_id, .content_hash = n->hash, .page_offset = offset};
+                                if (all_dev && !device_cleanable(g, key, /*is_state=*/false)) {
+                                    all_dev = false;
+                                }
+                                if (need_hd_check) {
+                                    const HdStatus st = host_or_disk_status(g, key, /*is_state=*/false, n);
+                                    if (st == HdStatus::kBad) {
+                                        any_bad = true;
+                                    } else if (st == HdStatus::kHostDirty) {
+                                        any_dirty = true;
+                                    }
+                                }
                             }
                         }
                     }
                     if (all_dev) running.device_full_split = n->boundary_tokens;
                     if (any_bad) running.max_bad_host_disk_tokens = n->boundary_tokens;
                     if (any_dirty) running.max_dirty_full_tokens = n->boundary_tokens;
-                    if (max_sink_tokens > 0 && n->boundary_tokens <= max_sink_tokens) {
+                    if (max_sink_tokens > 0 && static_cast<std::int64_t>(n->boundary_tokens) <= max_sink_tokens) {
                         running.sink_tip = n;
                     }
                 }
@@ -770,14 +910,15 @@ void DiskTransferManager::StartCleaning() {
             }
 
             bool has_dirty_non_full = false;
-            if (include_state) {
+            if (include_state && tip.StateEntries(BoundaryTree::kDisk) < store.NumStateGroups()) {
                 for (const std::size_t g : store.MatchOrder()) {
                     if (!store.GroupIsState(g)) continue;
                     const CacheKey key{.group_id = store.Groups()[g].Id(), .content_hash = tip.hash, .page_offset = 0};
-                    const HdStatus st = host_or_disk_status(g, key, /*is_state=*/true);
+                    const HdStatus st = host_or_disk_status(g, key, /*is_state=*/true, &tip);
                     if (st == HdStatus::kHostDirty) {
                         has_dirty_non_full = true;
-                    } else if (st == HdStatus::kBad && !device_cleanable(g, key, /*is_state=*/true)) {
+                    } else if (st == HdStatus::kBad &&
+                               (!tip.OnDevice() || !device_cleanable(g, key, /*is_state=*/true))) {
                         return std::nullopt;
                     }
                 }
@@ -1102,10 +1243,14 @@ void DiskTransferManager::StartCleaning() {
         };
 
         // For KV/SWA-only mode, memoize whether a subtree contains any
-        // qualifying Disk tip so empty subtrees prune in O(1).
+        // qualifying Disk tip so empty subtrees prune in O(1). Across all
+        // repair searches in a tick, `exhausted_repair_subtrees` prunes
+        // subtrees whose repair tips have all been visited or proven dead so
+        // shared prefixes do not trigger quadratic O(ancestors * subtree) BFS.
         std::unordered_map<const BoundaryTree::Node*, bool> has_disk_tip_cache;
+        std::unordered_set<const BoundaryTree::Node*> exhausted_repair_subtrees;
         const auto subtree_has_repair_tip = [&](const BoundaryTree::Node* start) -> bool {
-            if (start == nullptr) return false;
+            if (start == nullptr || exhausted_repair_subtrees.contains(start)) return false;
             if (store.NumStateGroups() > 0) {
                 return start->checkpoint_boundaries_in_subtree[BoundaryTree::kDisk] > 0 ||
                        start->checkpoint_boundaries_in_subtree[BoundaryTree::kDevice] > 0;
@@ -1171,6 +1316,8 @@ void DiskTransferManager::StartCleaning() {
                 }
             };
             std::priority_queue<QueueItem, std::vector<QueueItem>, std::greater<>> pq;
+            std::vector<const BoundaryTree::Node*> visited_in_search;
+            bool any_pruned_or_skipped = false;
             std::uint64_t next_seq = 0;
             pq.push(QueueItem{start->boundary_tokens, next_seq++, start});
             while (!pq.empty()) {
@@ -1181,19 +1328,26 @@ void DiskTransferManager::StartCleaning() {
                     if (win.first > req_block_index) {
                         // Every deeper descendant has an even higher window
                         // start and can never reference `required_key`.
+                        any_pruned_or_skipped = true;
                         continue;
                     }
                 }
-                bool include_state = false;
-                if (is_qualifying_repair_tip(*n, include_state) && !visited_tips.contains(n) &&
-                    !failed_repair_tips.contains(n)) {
-                    auto branch = resolve_branch(*n, include_state);
-                    if (!branch) {
+                visited_in_search.push_back(n);
+                if (!visited_tips.contains(n) && !failed_repair_tips.contains(n)) {
+                    bool include_state = false;
+                    if (!is_qualifying_repair_tip(*n, include_state)) {
                         failed_repair_tips.insert(n);
-                    } else if (std::ranges::any_of(branch->rows,
-                                                   [&](const auto& row) { return row.second == required_key; })) {
-                        visited_tips.insert(n);
-                        return branch;
+                    } else {
+                        auto branch = resolve_branch(*n, include_state);
+                        if (!branch) {
+                            failed_repair_tips.insert(n);
+                        } else if (std::ranges::any_of(branch->rows,
+                                                       [&](const auto& row) { return row.second == required_key; })) {
+                            visited_tips.insert(n);
+                            return branch;
+                        } else {
+                            any_pruned_or_skipped = true;
+                        }
                     }
                 }
                 for (const BoundaryTree::Node* child = n->first_child; child != nullptr; child = child->next_sibling) {
@@ -1201,6 +1355,9 @@ void DiskTransferManager::StartCleaning() {
                         pq.push(QueueItem{child->boundary_tokens, next_seq++, child});
                     }
                 }
+            }
+            if (!any_pruned_or_skipped) {
+                exhausted_repair_subtrees.insert(visited_in_search.begin(), visited_in_search.end());
             }
             return std::nullopt;
         };
@@ -1228,11 +1385,22 @@ void DiskTransferManager::StartCleaning() {
                     store.Groups()[g].Index().NumEntries(store.DevicePool()) > 0) {
                     has_repairable_state_entries = true;
                 }
-                store.Groups()[g].Index().ForEachEntry(
-                    host_pool, [&](const CacheKey& key, const PrefixCacheIndex::CachedBlockSnapshot& entry) {
+                store.Groups()[g].Index().ForEachEntryWithBoundary(
+                    host_pool, [&](const CacheKey& key, const PrefixCacheIndex::CachedBlockSnapshot& entry,
+                                   const BoundaryTree::Node* bound_node) {
                         if (entry.pinned) return;
-                        const BoundaryTree::Node* node = store.Boundaries().Find(key.content_hash);
-                        if (node == nullptr || !seen_ckpt_nodes.insert(node).second) return;
+                        const BoundaryTree::Node* node =
+                            bound_node != nullptr ? bound_node : store.Boundaries().Find(key.content_hash);
+                        if (node == nullptr) return;
+                        if (config_.min_clean_tokens > 0 && node->boundary_tokens > 0 &&
+                            node->boundary_tokens < config_.min_clean_tokens) {
+                            return;
+                        }
+                        if (config_.require_reuse_for_cleaning && !entry.metadata.eviction.was_acquired &&
+                            !node->OnDisk()) {
+                            return;
+                        }
+                        if (!seen_ckpt_nodes.insert(node).second) return;
                         if (node->tail_tokens > 0 && !store.Boundaries().Tails().Contains(node->hash)) return;
 
                         std::uint64_t state_epoch = 0;
@@ -1243,14 +1411,16 @@ void DiskTransferManager::StartCleaning() {
                         bool any_state_on_disk = false;
                         std::int32_t present_on_any_tier = 0;
                         std::int32_t present_on_disk_or_device = 0;
+                        const bool node_on_disk = node->OnDisk();
+                        const bool node_on_device = node->OnDevice();
                         for (std::size_t sg = 0; sg < store.Groups().size(); ++sg) {
                             if (!store.GroupIsState(sg)) continue;
                             const CacheKey skey{
                                 .group_id = store.Groups()[sg].Id(), .content_hash = node->hash, .page_offset = 0};
                             const auto sentry = store.Groups()[sg].Index().Inspect(host_pool, skey);
-                            const bool on_disk =
-                                disk_pool != nullptr && store.Groups()[sg].Index().Contains(*disk_pool, skey);
-                            const bool on_device = device_cleanable(sg, skey, /*is_state=*/true);
+                            const bool on_disk = node_on_disk && disk_pool != nullptr &&
+                                                 store.Groups()[sg].Index().Contains(*disk_pool, skey);
+                            const bool on_device = node_on_device && device_cleanable(sg, skey, /*is_state=*/true);
                             if (on_disk) any_state_on_disk = true;
                             if (on_disk || on_device) ++present_on_disk_or_device;
                             if (sentry || on_disk || on_device) ++present_on_any_tier;
@@ -1338,21 +1508,49 @@ void DiskTransferManager::StartCleaning() {
                 keep_scanning = feed_branch(*branch);
             }
             // Repair dirty Host history needed by Disk-only or split
-            // Disk/Device checkpoints whose State already left Host.
-            if (keep_scanning && has_repairable_state_entries) {
+            // Disk/Device checkpoints whose State already left Host. Skip the
+            // full-Host LRU scan once a primary write op is already placed for
+            // this tick; the next tick will revisit remaining work immediately.
+            if (!placed && keep_scanning && has_repairable_state_entries) {
+                std::vector<std::uint32_t> history_groups;
+                history_groups.reserve(store.Groups().size());
+                for (const auto& group : store.Groups()) {
+                    if (!store.GroupIsState(group.Id())) {
+                        history_groups.push_back(group.Id());
+                    }
+                }
                 std::pmr::monotonic_buffer_resource scratch;
                 const CacheEvictionCandidates::LocationSet empty_locations{&scratch};
-                CacheEvictionCandidates candidates{store.Groups(), host_pool, CheckpointAging{}};
+                CacheEvictionCandidates candidates{store.Groups(), history_groups, host_pool, CheckpointAging{}};
+                if (repair_scan_resume_epoch_) {
+                    candidates.SeekAfterEpoch(*repair_scan_resume_epoch_);
+                }
                 std::unordered_set<NodeGroupKey, NodeGroupKeyHash> checked_history;
+                std::size_t raw_steps = 0;
+                std::size_t repair_candidates = 0;
+                std::optional<std::uint64_t> last_seen_epoch;
+                std::optional<std::uint64_t> last_completed_epoch;
+                bool hit_scan_budget = false;
                 while (keep_scanning) {
+                    if (raw_steps >= kMaxRepairFallbackRawSteps || repair_candidates >= kMaxRepairFallbackCandidates) {
+                        hit_scan_budget = true;
+                        break;
+                    }
                     const auto candidate =
                         candidates.Next({}, empty_locations, empty_locations, [](CacheBlockLocation) { return false; });
                     if (!candidate) break;
-                    if (store.GroupIsState(candidate->group_id)) continue;
-                    const auto key = store.Groups()[candidate->group_id].Index().KeyOf(host_pool, candidate->location);
-                    if (!key || chosen.contains(*key) || !dirty(*key)) continue;
-                    const BoundaryTree::Node* node = store.Boundaries().Find(key->content_hash);
+                    ++raw_steps;
+                    if (last_seen_epoch && candidate->last_access_epoch != *last_seen_epoch) {
+                        last_completed_epoch = last_seen_epoch;
+                    }
+                    last_seen_epoch = candidate->last_access_epoch;
+                    const auto& index = store.Groups()[candidate->group_id].Index();
+                    const BoundaryTree::Node* node = index.BoundaryOf(host_pool, candidate->location);
                     if (node == nullptr || !subtree_has_repair_tip(node)) continue;
+                    const auto key = index.KeyOf(host_pool, candidate->location);
+                    if (!key || chosen.contains(*key) || writing.contains(*key)) continue;
+                    if (node->OnDisk() && disk_pool != nullptr && index.Contains(*disk_pool, *key)) continue;
+                    if (!mayClean(*key)) continue;
                     const bool prefix_closed = store.Groups()[key->group_id].Matcher().IsPrefixClosed();
                     const NodeGroupKey dedup_key{
                         .node = node,
@@ -1360,11 +1558,23 @@ void DiskTransferManager::StartCleaning() {
                         .page_offset = prefix_closed ? 0 : key->page_offset,
                     };
                     if (!checked_history.insert(dedup_key).second) continue;
+                    ++repair_candidates;
                     while (keep_scanning) {
                         auto branch = find_resolvable_repair_branch(node, *key);
                         if (!branch) break;
                         keep_scanning = feed_branch(*branch);
                         if (placed) break;
+                    }
+                }
+                if (!placed) {
+                    if (hit_scan_budget && (last_completed_epoch || last_seen_epoch)) {
+                        // Resume strictly after the last fully scanned epoch so
+                        // remaining entries in a straddling epoch are never
+                        // skipped; fall back to `last_seen_epoch` only when one
+                        // epoch alone consumed the entire budget.
+                        repair_scan_resume_epoch_ = last_completed_epoch ? *last_completed_epoch : *last_seen_epoch;
+                    } else {
+                        repair_scan_resume_epoch_.reset();
                     }
                 }
             }
@@ -1503,22 +1713,46 @@ void DiskTransferManager::StartCleaning() {
             // Phase 2: Fallback LRU scan for any remaining dirty unpinned
             // entries (e.g., interior entries under pinned leaves or SWA
             // window repairs not reachable from Phase 1).
-            if (keep_scanning) {
+            if (!placed && keep_scanning) {
                 std::pmr::monotonic_buffer_resource scratch;
                 const CacheEvictionCandidates::LocationSet empty_locations{&scratch};
                 CacheEvictionCandidates candidates{store.Groups(), host_pool, CheckpointAging{}};
+                if (repair_scan_resume_epoch_) {
+                    candidates.SeekAfterEpoch(*repair_scan_resume_epoch_);
+                }
+                std::size_t raw_steps = 0;
+                std::size_t repair_candidates = 0;
+                std::optional<std::uint64_t> last_seen_epoch;
+                std::optional<std::uint64_t> last_completed_epoch;
+                bool hit_scan_budget = false;
                 while (keep_scanning) {
+                    if (raw_steps >= kMaxRepairFallbackRawSteps || repair_candidates >= kMaxRepairFallbackCandidates) {
+                        hit_scan_budget = true;
+                        break;
+                    }
                     const auto candidate =
                         candidates.Next({}, empty_locations, empty_locations, [](CacheBlockLocation) { return false; });
                     if (!candidate) break;
-                    const auto key = store.Groups()[candidate->group_id].Index().KeyOf(host_pool, candidate->location);
-                    if (!key || chosen.contains(*key) || !dirty(*key)) continue;
-                    const BoundaryTree::Node* node = store.Boundaries().Find(key->content_hash);
-                    if (node == nullptr) continue;
+                    ++raw_steps;
+                    if (last_seen_epoch && candidate->last_access_epoch != *last_seen_epoch) {
+                        last_completed_epoch = last_seen_epoch;
+                    }
+                    last_seen_epoch = candidate->last_access_epoch;
+                    const auto& index = store.Groups()[candidate->group_id].Index();
+                    const BoundaryTree::Node* node = index.BoundaryOf(host_pool, candidate->location);
+                    const auto key = index.KeyOf(host_pool, candidate->location);
+                    if (!key || chosen.contains(*key) || writing.contains(*key)) continue;
+                    if (node == nullptr) {
+                        node = store.Boundaries().Find(key->content_hash);
+                        if (node == nullptr) continue;
+                    }
+                    if (node->OnDisk() && disk_pool != nullptr && index.Contains(*disk_pool, *key)) continue;
+                    if (!mayClean(*key)) continue;
                     if (!checked_nodes.insert(make_dedup_key(node, *key)).second) continue;
 
                     bool handled_as_host_tip = false;
                     if (node_is_host_tip(*node)) {
+                        ++repair_candidates;
                         if (visited_tips.insert(node).second) {
                             auto branch = resolve_branch(*node, /*include_state=*/false);
                             if (branch) {
@@ -1529,7 +1763,8 @@ void DiskTransferManager::StartCleaning() {
                             handled_as_host_tip = true;
                         }
                     }
-                    if (!handled_as_host_tip && keep_scanning) {
+                    if (!handled_as_host_tip && keep_scanning && subtree_has_repair_tip(node)) {
+                        ++repair_candidates;
                         // Repair lost Disk ancestors under a qualifying
                         // Disk-only or Host-clean descendant.
                         while (keep_scanning) {
@@ -1538,6 +1773,13 @@ void DiskTransferManager::StartCleaning() {
                             keep_scanning = feed_branch(*branch);
                             if (placed) break;
                         }
+                    }
+                }
+                if (!placed) {
+                    if (hit_scan_budget && (last_completed_epoch || last_seen_epoch)) {
+                        repair_scan_resume_epoch_ = last_completed_epoch ? *last_completed_epoch : *last_seen_epoch;
+                    } else {
+                        repair_scan_resume_epoch_.reset();
                     }
                 }
             }
@@ -1550,25 +1792,58 @@ void DiskTransferManager::StartCleaning() {
     dropped_cleanings_ += std::min(skipped_keys.size(), credits);
 
     if (!placed) {
+        if (consecutive_empty_scans_ < std::numeric_limits<std::uint32_t>::max()) {
+            ++consecutive_empty_scans_;
+        }
+        if (woke_from_signal && consecutive_empty_wakeups_ < std::numeric_limits<std::uint32_t>::max()) {
+            ++consecutive_empty_wakeups_;
+        }
+        const std::uint32_t shift = std::min<std::uint32_t>(consecutive_empty_scans_ - 1, 5);
+        idle_scan_backoff_ticks_ =
+            std::min<std::uint32_t>(kInitialIdleScanBackoffTicks << shift, kMaxIdleScanBackoffTicks);
+        last_empty_scan_wake_ = captureCleaningWakeState();
         return;
     }
+    resetIdleScanBackoff();
 
     const std::uint64_t id = nextId();
     commands_.push_back(command(id, ticket));
     operations_.emplace(id, std::move(ticket));
 }
 
+void DiskTransferManager::Quarantine(std::uint64_t op_id) {
+    const auto it = operations_.find(op_id);
+    if (!disabled_ || it == operations_.end() || it->second.completed || it->second.quarantined) {
+        throw std::invalid_argument("Disk quarantine requires a disabled tier and an issued operation");
+    }
+    // The operation will never receive a replica completion. Its buffer
+    // references stay owned by this ticket, even after the request detaches.
+    Ticket& ticket = it->second;
+    ticket.recovery_metadata = {};
+    ticket.branches.clear();
+    ticket.metadata.clear();
+    ticket.quarantined = true;
+    has_quarantined_ = true;
+}
+
 void DiskTransferManager::Complete(const cache::DiskDone& event) {
     const auto it = operations_.find(event.op_id);
-    if (it == operations_.end() || it->second.completed) {
+    if (it == operations_.end() || it->second.completed || it->second.quarantined) {
         throw std::invalid_argument("a Disk completion names no pending operation");
     }
     Ticket& ticket = it->second;
+    if ((event.success && !event.failed_rows.empty()) ||
+        std::ranges::any_of(event.failed_rows, [&](std::size_t row) { return row >= ticket.keys.size(); })) {
+        throw std::invalid_argument("a Disk completion has invalid failed rows");
+    }
     ticket.completed = true;
+    resetIdleScanBackoff();
     if (ticket.kind == DiskOpKind::kRead) {
         if (event.success) {
             read_blocks_ += ticket.keys.size();
-            if (!ticket.detached) {
+            // The Host boundary is atomic: every owner must move every row
+            // before publishing Full, SWA and State together with the tail.
+            if (!disabled_ && !ticket.detached) {
                 for (std::size_t i = 0; i < ticket.keys.size(); ++i) {
                     coordinator_.Host().CacheHostBlock(ticket.host_blocks[i], ticket.keys[i],
                                                        /*inherited_metadata=*/std::nullopt);
@@ -1576,12 +1851,14 @@ void DiskTransferManager::Complete(const cache::DiskDone& event) {
                 if (ticket.tail) {
                     coordinator_.Host().CacheHostTail(ticket.tail_prior, *ticket.tail);
                 }
+            } else {
+                ticket.host_blocks.clear();
             }
         } else {
             ++failed_reads_;
-            spdlog::warn("[Disk] read op_id={} of {} blocks failed; dropping their Disk entries", event.op_id,
-                         ticket.keys.size());
-            for (std::size_t i = 0; i < ticket.keys.size(); ++i)
+            spdlog::warn("[Disk] read op_id={} of {} blocks failed, {} confirmed unreadable", event.op_id,
+                         ticket.keys.size(), event.failed_rows.size());
+            for (const std::size_t i : event.failed_rows)
                 coordinator_.Disk().DropUnreadableEntry(ticket.keys[i], ticket.disk_blocks[i]);
             ticket.host_blocks.clear();
         }
@@ -1595,30 +1872,34 @@ void DiskTransferManager::Complete(const cache::DiskDone& event) {
         consecutive_write_failures_ = 0;
         write_backoff_ticks_remaining_ = 0;
         written_blocks_ += ticket.keys.size();
-        const auto* host = coordinator_.Store().HostPool();
-        for (const Ticket::Branch& branch : ticket.branches) {
-            bool valid = branchDependenciesIndexed(branch);
-            for (std::size_t i = branch.first_row; valid && i < branch.past_end_row; ++i) {
-                if (!mayClean(ticket.keys[i])) valid = false;
-            }
-            if (!valid) {
-                dropped_cleanings_ += branch.past_end_row - branch.first_row;
-                continue;
-            }
-            for (std::size_t i = branch.first_row; i < branch.past_end_row; ++i) {
-                const auto& key = ticket.keys[i];
-                const auto& index = coordinator_.Store().Groups()[key.group_id].Index();
-                if (index.Find(*host, key) != ticket.cleaning_sources[i].Block()) {
-                    // Never skip a vanished history row and publish a later
-                    // dependent suffix/State row in the same branch.
-                    dropped_cleanings_ += branch.past_end_row - i;
-                    break;
+        if (!disabled_) {
+            const auto* host = coordinator_.Store().HostPool();
+            for (const Ticket::Branch& branch : ticket.branches) {
+                bool valid = branchDependenciesIndexed(branch);
+                for (std::size_t i = branch.first_row; valid && i < branch.past_end_row; ++i) {
+                    if (!mayClean(ticket.keys[i])) valid = false;
                 }
-                // Content is immutable while owned. Inherit a newer use,
-                // rather than resurrecting an older demotion at a late ACK.
-                const auto metadata = index.MetadataFor(*host, ticket.cleaning_sources[i].Block()->Location());
-                coordinator_.Disk().CacheDiskBlock(ticket.disk_blocks[i], key, *metadata);
+                if (!valid) {
+                    dropped_cleanings_ += branch.past_end_row - branch.first_row;
+                    continue;
+                }
+                for (std::size_t i = branch.first_row; i < branch.past_end_row; ++i) {
+                    const auto& key = ticket.keys[i];
+                    const auto& index = coordinator_.Store().Groups()[key.group_id].Index();
+                    if (index.Find(*host, key) != ticket.cleaning_sources[i].Block()) {
+                        // Never skip a vanished history row and publish a later
+                        // dependent suffix/State row in the same branch.
+                        dropped_cleanings_ += branch.past_end_row - i;
+                        break;
+                    }
+                    // Content is immutable while owned. Inherit a newer use,
+                    // rather than resurrecting an older demotion at a late ACK.
+                    const auto metadata = index.MetadataFor(*host, ticket.cleaning_sources[i].Block()->Location());
+                    coordinator_.Disk().CacheDiskBlock(ticket.disk_blocks[i], key, *metadata);
+                }
             }
+        } else {
+            dropped_cleanings_ += ticket.keys.size();
         }
         operations_.erase(it);
         return;
@@ -1645,6 +1926,7 @@ void DiskTransferManager::detach(std::uint64_t id) noexcept {
     FatalCheck(it != operations_.end() && !it->second.detached, "a Disk lease names an attached operation");
     Ticket& ticket = it->second;
     ticket.detached = true;
+    resetIdleScanBackoff();
     if (ticket.completed) {
         operations_.erase(it);
         return;

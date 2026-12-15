@@ -30,6 +30,7 @@ from tokenspeed.runtime.utils.server_args import ServerArgs
 global_server_args_dict: dict = {
     "model": None,
     "enable_memory_saver": ServerArgs.enable_memory_saver,
+    "distributed_timeout_seconds": ServerArgs.distributed_timeout_seconds,
     "revision": None,
     "disaggregation_mode": ServerArgs.disaggregation_mode,
     "disaggregation_layerwise_interval": ServerArgs.disaggregation_layerwise_interval,
@@ -123,6 +124,7 @@ def global_server_args_dict_update(server_args: ServerArgs):
         {
             "model": server_args.model,
             "enable_memory_saver": server_args.enable_memory_saver,
+            "distributed_timeout_seconds": server_args.distributed_timeout_seconds,
             "revision": server_args.revision,
             "disaggregation_mode": server_args.disaggregation_mode,
             "disaggregation_layerwise_interval": server_args.disaggregation_layerwise_interval,
@@ -393,6 +395,7 @@ class Envs:
     MOONCAKE_DEVICE = EnvStr("")
     MOONCAKE_MASTER_METRICS_PORT = EnvInt(9003)
     MOONCAKE_CHECK_SERVER = EnvBool(False)
+    # Deprecated. Transfer failures close only the affected PD request.
     TOKENSPEED_DISAGGREGATION_FAILED_SESSION_TTL = EnvInt(30)
     TOKENSPEED_DISAGGREGATION_HEARTBEAT_INTERVAL = EnvFloat(5.0)
     TOKENSPEED_DISAGGREGATION_HEARTBEAT_MAX_FAILURE = EnvInt(2)
@@ -401,6 +404,7 @@ class Envs:
     TOKENSPEED_DISAGGREGATION_BOOTSTRAP_TIMEOUT = EnvInt(120)
     TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT = EnvInt(300)
     TOKENSPEED_EPD_ENCODE_RING_SLOTS = EnvInt(64)
+    TOKENSPEED_EPD_RVQ_TRANSPORT = EnvStr(None)
     TOKENSPEED_EPD_ENCODE_RING_SLOT_MB = EnvInt(None)
     TOKENSPEED_EPD_ENCODE_EMBED_CACHE_MB = EnvInt(4096)
     TOKENSPEED_EPD_ENCODE_EMBED_CACHE_DRAM_MB = EnvInt(0)
@@ -434,17 +438,24 @@ class Envs:
     # "uniform" routes each token to a fixed random set of experts, so dummy
     # weights spread MoE traffic like a trained router does.
     TOKENSPEED_MOE_ROUTING_SIMULATION = EnvStr("")
+    TOKENSPEED_DSV41_PREFILL_RANDOM_MEGA_GATE = EnvBool(False)
+    TOKENSPEED_DSV41_DECODE_RANDOM_MEGA_GATE = EnvBool(False)
+    TOKENSPEED_DSV41_ASCEND_DECODE_MEGA_ATTN = EnvBool(False)
+    TOKENSPEED_DSV41_ASCEND_DECODE_FUSED_OUTPUT = EnvBool(False)
     # Tokens per request each speculative verify step keeps, on average, in
     # place of what verification accepted. A raw string so malformed input
     # fails at startup instead of silently turning the simulation off.
     TOKENSPEED_SPEC_SIMULATED_ACCEPT_LEN = EnvStr("")
     TOKENSPEED_ENABLE_TORCH_INFERENCE_MODE = EnvBool(True)
     TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY = EnvBool(True)
+    # Deprecated alias for Ascend deployments that predate the shared switch.
     TOKENSPEED_NPU_NUMA_AWARE_WORKER_AFFINITY = EnvBool(True)
     TOKENSPEED_NPU_CPU_RESERVE_PERCENT = EnvInt(20)
+    TOKENSPEED_NPU_CPU_TOPOLOGY_PATH = EnvStr(None)
     TOKENSPEED_REQUEST_CONVERSION_WORKERS = EnvInt(8)
 
-    # Qwen4-Exp QSA
+    # Qwen cache
+    TOKENSPEED_QWEN_FLAT_KV = EnvBool(True)
     TOKENSPEED_QWEN4_EXP_QSA_TOPK_PATH = EnvStr("auto")
     TOKENSPEED_QWEN4_EXP_QSA_MAX_LOGITS_MB = EnvInt(256)
     TOKENSPEED_QWEN4_EXP_QSA_FP8_QUERY = EnvBool(False)
@@ -458,6 +469,23 @@ class Envs:
     TOKENSPEED_MM_SKIP_COMPUTE_HASH = EnvBool(False)
 
     # fmt: on
+
+    def npu_worker_affinity_enabled(self) -> bool:
+        shared = self.TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY
+        legacy = self.TOKENSPEED_NPU_NUMA_AWARE_WORKER_AFFINITY
+        shared_set = bool(os.getenv(shared.name, "").strip())
+        if legacy.is_set():
+            action = (
+                f"Ignoring it because {shared.name} is set."
+                if shared_set
+                else f"Using it until you set {shared.name}."
+            )
+            warnings.warn(
+                f"{legacy.name} is deprecated. {action}", FutureWarning, stacklevel=2
+            )
+            if not shared_set:
+                return legacy.get()
+        return shared.get() if shared_set else shared.default
 
 
 envs = Envs()

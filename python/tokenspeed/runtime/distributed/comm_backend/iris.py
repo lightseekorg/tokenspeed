@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
+from tokenspeed_kernel.ops.communication.iris import iris_all_reduce_max_bytes
 from tokenspeed_kernel.ops.communication.iris_support import iris_kernels_supported
 from tokenspeed_kernel.platform import current_platform
 
@@ -49,7 +50,6 @@ if TYPE_CHECKING:
     from tokenspeed_kernel.ops.communication.iris import IrisAllReduce
 
 _DEFAULT_PRODUCER_DIRECT_MAX_BYTES = 1024 * 1024
-_DEFAULT_ALL_REDUCE_MAX_BYTES = 512 * 1024
 # Fewer decode rows keep the gathered owned top-k: the gather-merge's
 # whole-row round, which skewed rows take, costs more than it saves there.
 _TOPK_MERGE_MIN_ROWS = 48
@@ -72,16 +72,33 @@ class IrisBackend(CommBackend):
         self._word_maxes: dict[Group, LamportWordMax] = {}
         self._topk_merges: dict[Group, IrisTopkGatherMerge] = {}
         self._producer_direct_max_bytes = producer_direct_max_bytes
-        self._max_numel = (
-            min(producer_direct_max_bytes, _DEFAULT_ALL_REDUCE_MAX_BYTES)
-            // torch.bfloat16.itemsize
-        )
         # Staged payload bounds a model prepared above the default, per group.
         self._staged_limits: dict[tuple[Group, torch.dtype], int] = {}
 
     @property
     def producer_direct_max_bytes(self) -> int:
         return self._producer_direct_max_bytes
+
+    def _default_capacities(self, group: Group, dtype: torch.dtype) -> tuple[int, int]:
+        """Staged and producer-direct elements of a state this backend creates.
+
+        Both cover the group's Iris all-reduce window
+        (``iris_all_reduce_max_bytes``), the payloads Iris reduces faster than
+        RCCL; producer-direct memory holds at least the configured bytes.
+        Models that prepare their own capacities keep them.
+        """
+        window = iris_all_reduce_max_bytes(len(group))
+        return (
+            window // dtype.itemsize,
+            max(window, self._producer_direct_max_bytes) // dtype.itemsize,
+        )
+
+    def _producer_direct_capacity_bytes(self, group: Group, dtype: torch.dtype) -> int:
+        """Producer-direct bytes of the group's state, prepared or default."""
+        state = self.state(group, dtype)
+        if state is not None:
+            return state.producer_direct_max_numel * state.dtype.itemsize
+        return self._default_capacities(group, dtype)[1] * dtype.itemsize
 
     def state(self, group: Group, dtype: torch.dtype) -> "IrisAllReduce | None":
         """Return this group's prepared all-reduce state without allocating."""
@@ -185,6 +202,16 @@ class IrisBackend(CommBackend):
         if previous is not None and previous is not state:
             raise RuntimeError("cannot replace a prepared Iris pull exchange")
         self._pull_exchanges[group] = state
+
+    def pull_exchange(self, group: Group) -> "IrisPullExchange | None":
+        """The group's installed pull exchange, or None."""
+        return self._pull_exchanges.get(group)
+
+    def lends_exchange_input(self, nbytes: int, group: Group) -> bool:
+        """Whether :meth:`acquire_exchange_input` of ``nbytes`` borrows the
+        group's pull exchange input."""
+        state = self._pull_exchanges.get(group)
+        return state is not None and 0 < nbytes <= state.max_bytes
 
     def acquire_exchange_input(
         self, nbytes: int, like: torch.Tensor, group: Group
@@ -335,12 +362,7 @@ class IrisBackend(CommBackend):
     def _get_or_create(self, group: Group, dtype: torch.dtype) -> "IrisAllReduce":
         state = self.state(group, dtype)
         if state is None:
-            state = self._create(
-                group,
-                dtype,
-                self._max_numel,
-                self._producer_direct_max_bytes // dtype.itemsize,
-            )
+            state = self._create(group, dtype, *self._default_capacities(group, dtype))
         return state
 
     def prepare_all_reduce_runtime(self, group: Group, dtype: torch.dtype) -> bool:
@@ -392,7 +414,8 @@ class IrisBackend(CommBackend):
             return True
         state = self.state(group, tensor.dtype)
         max_numel = max(
-            self._max_numel, self._staged_limits.get((group, tensor.dtype), 0)
+            self._default_capacities(group, tensor.dtype)[0],
+            self._staged_limits.get((group, tensor.dtype), 0),
         )
         if state is not None:
             max_numel = min(max_numel, state.staged_max_numel)
@@ -510,11 +533,7 @@ class IrisBackend(CommBackend):
         ):
             return False
         state = self.state(group, like.dtype)
-        max_bytes = (
-            state.producer_direct_max_numel * state.dtype.itemsize
-            if state is not None
-            else self._producer_direct_max_bytes
-        )
+        max_bytes = self._producer_direct_capacity_bytes(group, like.dtype)
         total_numel = sum(numels)
         if total_numel * like.dtype.itemsize > max_bytes:
             return False
@@ -533,6 +552,21 @@ class IrisBackend(CommBackend):
             max_bytes=max_bytes,
         )
 
+    def supports_all_reduce_mhc_post(self, x: torch.Tensor, group: Group) -> bool:
+        """Whether the prepared Lamport two-shot fuses the mHC post for this spec.
+
+        The fused pull is slower than the pull and a separate post, so only
+        the Lamport two-shot is admitted.
+        """
+        if not current_platform().is_cdna4:
+            return False
+        state = self.state(group, x.dtype)
+        return (
+            state is not None
+            and state.lamport_mhc_post_serves(tuple(x.shape))
+            and self.can_acquire_all_reduce_outputs((tuple(x.shape),), x, group)
+        )
+
     def all_reduce_mhc_post(
         self,
         tensor: torch.Tensor,
@@ -540,17 +574,25 @@ class IrisBackend(CommBackend):
         post: torch.Tensor,
         comb: torch.Tensor,
         group: Group,
+        addend: torch.Tensor | None = None,
     ) -> torch.Tensor | None:
         """Fuse CDNA4 all-reduce and mHC post when prepared Iris state permits.
 
-        Return None on other platforms, without state, or for ineligible operands.
+        A producer-direct ``tensor`` takes the prepared reduction; a partial in
+        ordinary memory, or one with an ``addend``, takes the Lamport
+        two-shot. Return None on other platforms, without state, or for
+        ineligible operands.
         """
         if not current_platform().is_cdna4:
             return None
         state = self.state(group, tensor.dtype)
-        if state is None or not state.can_reduce_mhc_post(tensor, residual, post, comb):
+        if state is None:
             return None
-        return state.all_reduce_symmetric_mhc_post(tensor, residual, post, comb)
+        if addend is None and state.can_reduce_mhc_post(tensor, residual, post, comb):
+            return state.all_reduce_symmetric_mhc_post(tensor, residual, post, comb)
+        if state.can_reduce_mhc_post_local(tensor, addend, residual, post, comb):
+            return state.all_reduce_mhc_post_local(tensor, addend, residual, post, comb)
+        return None
 
     def can_reduce_outputs(
         self,
@@ -582,12 +624,7 @@ class IrisBackend(CommBackend):
         ):
             gather = self.get_prepared_all_gather(group, tensor.dtype)
             if gather is None:
-                state = self.state(group, tensor.dtype)
-                max_bytes = (
-                    state.producer_direct_max_numel * tensor.element_size()
-                    if state is not None
-                    else self._producer_direct_max_bytes
-                )
+                max_bytes = self._producer_direct_capacity_bytes(group, tensor.dtype)
                 from tokenspeed_kernel.ops.communication._iris.all_gather import (
                     IrisAllGather,
                     all_gather_columns_can_run,
@@ -612,11 +649,9 @@ class IrisBackend(CommBackend):
         if gather is not None:
             capacity = gather.producer.data.numel()
         else:
-            state = self.state(group, tensor.dtype)
             capacity = (
-                state.producer_direct_max_numel
-                if state is not None
-                else self._producer_direct_max_bytes // tensor.element_size()
+                self._producer_direct_capacity_bytes(group, tensor.dtype)
+                // tensor.element_size()
             )
         return tensor.numel() * len(group) <= capacity
 
@@ -661,6 +696,8 @@ class IrisBackend(CommBackend):
         tensor: torch.Tensor,
         group: Group,
         scattered_num_tokens: list[int],
+        *,
+        safe: bool = True,
     ) -> torch.Tensor:
         raise NotImplementedError("Use AutoBackend for token-aware ops")
 

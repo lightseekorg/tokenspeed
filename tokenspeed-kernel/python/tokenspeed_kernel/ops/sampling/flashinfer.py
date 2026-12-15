@@ -22,6 +22,7 @@ from tokenspeed_kernel.registry import error_fn
 
 min_p_sampling_from_probs = error_fn
 softmax = error_fn
+softmax_batch_invariant = error_fn
 top_k_renorm_prob = error_fn
 top_k_top_p_sampling_from_probs = error_fn
 top_k_top_p_sampling_from_logits = error_fn
@@ -42,13 +43,17 @@ if current_platform().is_nvidia:
         pass
 
     try:
-        from tokenspeed_kernel.thirdparty.cuda.flashinfer_softmax import softmax
+        from tokenspeed_kernel.thirdparty.cuda.flashinfer_softmax import (
+            softmax,
+            softmax_batch_invariant,
+        )
     except ImportError:
         pass
 
 __all__ = [
     "min_p_sampling_from_probs",
     "softmax",
+    "softmax_batch_invariant",
     "top_k_renorm_prob",
     "top_k_top_p_sampling_from_logits",
     "top_k_top_p_sampling_from_probs",

@@ -194,7 +194,11 @@ rust::Vec<PeerPageView> ToView(const std::vector<tokenspeed::PeerPage>& pages) {
     out.reserve(pages.size());
     for (const tokenspeed::PeerPage& page : pages) {
         out.push_back(PeerPageView{
-            .group_id = page.group_id, .slot = page.slot, .tier = ToView(page.tier), .block_id = page.block_id});
+            .group_id = page.group_id,
+            .slot = page.slot,
+            .tier = ToView(page.tier),
+            .block_id = page.block_id,
+            .slot_gen = page.slot_gen});
     }
     return out;
 }
@@ -214,7 +218,11 @@ std::vector<tokenspeed::PeerPage> FromView(rust::Slice<const PeerPageView> pages
     out.reserve(pages.size());
     for (const PeerPageView& page : pages) {
         out.push_back(tokenspeed::PeerPage{
-            .group_id = page.group_id, .slot = page.slot, .tier = FromView(page.tier), .block_id = page.block_id});
+            .group_id = page.group_id,
+            .slot = page.slot,
+            .tier = FromView(page.tier),
+            .block_id = page.block_id,
+            .slot_gen = page.slot_gen});
     }
     return out;
 }
@@ -441,7 +449,10 @@ void advance(tokenspeed::Scheduler& scheduler, rust::Slice<const ForwardEvent> e
 void advance_head(tokenspeed::Scheduler& scheduler, rust::Slice<const StorageTickView> ticks,
                   rust::Slice<const StorageCancellationView> cancellations,
                   rust::Slice<const StorageDoneView> done, rust::Slice<const DiskDoneView> disk_done,
+                  bool disk_degraded, rust::Slice<const std::uint64_t> disk_quarantined,
                   rust::Slice<const CacheEvent> cache_events) {
+    if (disk_degraded) scheduler.DisableDisk();
+    for (auto op_id : disk_quarantined) scheduler.QuarantineDiskOperation(op_id);
     // One batch, in the order the Python hooks built it: the storage clock,
     // the cancellations, the storage and Disk completions, then the Host
     // copies' ACKs.
@@ -477,7 +488,11 @@ void advance_head(tokenspeed::Scheduler& scheduler, rust::Slice<const StorageTic
         });
     }
     for (const DiskDoneView& completion : disk_done) {
-        execution_event.With(tokenspeed::cache::DiskDone{.op_id = completion.op_id, .success = completion.success});
+        execution_event.With(tokenspeed::cache::DiskDone{
+            .op_id = completion.op_id,
+            .success = completion.success,
+            .failed_rows = std::vector<std::size_t>(completion.failed_rows.begin(), completion.failed_rows.end()),
+        });
     }
     for (const CacheEvent& event : cache_events) {
         switch (event.kind) {
@@ -537,7 +552,7 @@ AdmissionSnapshot admission_snapshot(const tokenspeed::Scheduler& scheduler, std
     AdmissionSnapshot snapshot;
     snapshot.free_slots = scheduler.FreeRequestSlots();
     snapshot.total_slots = scheduler.TotalRequestSlots();
-    snapshot.available_blocks = scheduler.AvailableLcmBlocks();
+    snapshot.available_blocks = scheduler.EffectiveAvailableLcmBlocks();
     snapshot.total_blocks = scheduler.TotalLcmBlocks();
     snapshot.host_free_blocks = scheduler.HostPoolFreeBlocks();
     snapshot.host_total_blocks = scheduler.HostPoolTotalBlocks();
@@ -564,7 +579,7 @@ SchedulerSizes sizes(const tokenspeed::Scheduler& scheduler) {
         .remote_prefilling = scheduler.RemotePrefillSize(),
         .pd_transfer = scheduler.PdTransferSize(),
         .prefill_inflight = scheduler.PrefillInflightSize(),
-        .empty_lcm_blocks = scheduler.EmptyLcmBlocks(),
+        .empty_lcm_blocks = scheduler.EffectiveEmptyLcmBlocks(),
         .host_total_blocks = scheduler.HostPoolTotalBlocks(),
         .host_free_blocks = scheduler.HostPoolFreeBlocks(),
         .host_cached_entries = scheduler.HostPoolCachedBlocks(),
@@ -573,7 +588,7 @@ SchedulerSizes sizes(const tokenspeed::Scheduler& scheduler) {
 
 std::int32_t host_pinned_entries(const tokenspeed::Scheduler& scheduler) { return scheduler.HostPoolPinnedBlocks(); }
 
-std::int32_t active_lcm_blocks(const tokenspeed::Scheduler& scheduler) { return scheduler.ActiveLcmBlocks(); }
+std::int32_t active_lcm_blocks(const tokenspeed::Scheduler& scheduler) { return scheduler.EffectiveActiveLcmBlocks(); }
 
 PrefillGateProbe probe_prefill_gate(const tokenspeed::Scheduler& scheduler) {
     const tokenspeed::Scheduler::PrefillGateProbe probe = scheduler.ProbePrefillGate();
@@ -668,6 +683,7 @@ bool can_abort_before_admission(const tokenspeed::Scheduler& scheduler, rust::St
 
 bool defers_decode_state(const tokenspeed::Scheduler& scheduler) { return scheduler.DefersDecodeState(); }
 
+bool disk_has_quarantined(const tokenspeed::Scheduler& scheduler) { return scheduler.DiskHasQuarantined(); }
 bool storage_pending(const tokenspeed::Scheduler& scheduler) { return scheduler.StoragePending(); }
 bool storage_current_pending(const tokenspeed::Scheduler& scheduler) { return scheduler.StorageCurrentPending(); }
 bool storage_progress_pending(const tokenspeed::Scheduler& scheduler) { return scheduler.StorageProgressPending(); }

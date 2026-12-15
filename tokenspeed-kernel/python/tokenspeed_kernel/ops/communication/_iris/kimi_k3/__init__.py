@@ -102,15 +102,15 @@ def _k3_lamport_numel(producer_direct_max_numel: int) -> int:
 
 def _k3_two_shot_min_numel() -> int:
     """Smallest payload the K3 Lamport two-shot serves past its row minimum:
-    ProducerLamportTwoShot's threshold on gfx1250 (whose TP8 spans two trays),
+    ProducerLamportTwoShotTP8's threshold on gfx1250 (whose TP8 spans two trays),
     0 (no extra floor) elsewhere."""
     if not current_platform().is_cdna5:
         return 0
     from tokenspeed_kernel.ops.communication._iris.all_reduce import (
-        ProducerLamportTwoShot,
+        ProducerLamportTwoShotTP8,
     )
 
-    return ProducerLamportTwoShot.min_numel(8, torch.bfloat16)
+    return ProducerLamportTwoShotTP8.min_numel(8, torch.bfloat16)
 
 
 def _k3_two_shot_numel(producer_direct_max_numel: int) -> int:
@@ -1446,6 +1446,38 @@ class K3IrisState:
         return self.sharded.moe_row_sharded_inputs(
             hidden_states,
             packed_weight,
+            beta=beta,
+            linear_beta=linear_beta,
+            route=route,
+            attention_gather=attention_gather,
+        )
+
+    def moe_row_sharded_inputs_and_shared(
+        self,
+        hidden_states: torch.Tensor,
+        packed_weight: torch.Tensor,
+        down_weight: torch.Tensor,
+        outputs: tuple[torch.Tensor, torch.Tensor],
+        *,
+        beta: float,
+        linear_beta: float | None,
+        route,
+        attention_gather,
+    ):
+        """Route owned rows; defer the shared expert, which waits for ``attention_gather``.
+
+        See ``IrisAllReduceShardedState.moe_row_sharded_inputs_and_shared``;
+        ``outputs`` are the borrowed ``(routed, shared)`` producer inputs.
+        ``None``, launching nothing, when the sharded state is absent or
+        declines.
+        """
+        if self.sharded is None or not self.all_reduce.owns_outputs(outputs):
+            return None
+        return self.sharded.moe_row_sharded_inputs_and_shared(
+            hidden_states,
+            packed_weight,
+            down_weight,
+            *outputs,
             beta=beta,
             linear_beta=linear_beta,
             route=route,

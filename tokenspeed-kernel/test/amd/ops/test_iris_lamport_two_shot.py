@@ -30,7 +30,7 @@ pytest.importorskip("iris")
 from tokenspeed_kernel.ops.communication import iris as iris_ops  # noqa: E402
 from tokenspeed_kernel.ops.communication._iris import all_reduce as ar  # noqa: E402
 
-TwoShot = ar.ProducerLamportTwoShot
+TwoShot = ar.ProducerLamportTwoShotTP8
 # Kimi K3's paired MoE payload per row: hidden plus routed latent.
 ROW = 7168 + 3584
 WINDOW = ar.ProducerLamport.ALL_REDUCE_MAX_NUMEL
@@ -46,7 +46,7 @@ def _state(two_shot_max_rows: int | None) -> tuple:
         two_shot.max_numel = two_shot_max_rows * ROW
     state = object.__new__(iris_ops.IrisAllReduce)
     state.lamport = one_shot
-    state.lamport_two_shot = two_shot
+    state.lamport_two_shot_tp8 = two_shot
     return state, one_shot, two_shot
 
 

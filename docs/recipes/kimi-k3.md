@@ -89,7 +89,7 @@ sigmoid-bias top-k route supports the full scheduled token count.
 ### Serve with Gluon Petit MegaMoE
 
 For Gluon Petit MegaMoE on one node with 8x gfx950 and MXFP4 expert weights,
-the command uses attention DP8 and EP8, with at most 1024 tokens per rank.
+the command uses attention DP8 and EP8.
 
 Because this command doesn't set `--served-model-name`, the verification
 request uses `moonshotai/Kimi-K3` as the model ID.

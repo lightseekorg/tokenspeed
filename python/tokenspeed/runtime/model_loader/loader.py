@@ -122,6 +122,29 @@ def device_loading_context(
         # New parameters or parameters already on target device are untouched
 
 
+def run_post_load_hooks(model: nn.Module, target_device: torch.device) -> None:
+    """Run each module's post-load hooks once: its quant method's
+    ``process_weights_after_loading``, then its own.
+
+    Hooks repack, quantize or shuffle the loaded weights for the selected
+    kernels; ``post_load_transformed_modules`` must recognise every hook run
+    here. Modules are visited in ``named_modules`` order, and a module's
+    children are read only after its hooks return, so a hook that takes over
+    a submodule's weights detaches the submodule and its hooks never run
+    (``MoEBlock`` fusing its shared expert into the routed launch). Parameters
+    are moved to ``target_device`` for the hooks (``device_loading_context``).
+    """
+    for _, module in model.named_modules():
+        quant_method = getattr(module, "quant_method", None)
+        if quant_method is not None:
+            with device_loading_context(module, target_device):
+                quant_method.process_weights_after_loading(module)
+        process_method = getattr(module, "process_weights_after_loading", None)
+        if process_method is not None:
+            with device_loading_context(module, target_device):
+                module.process_weights_after_loading(module)
+
+
 from tokenspeed.runtime.utils.startup_timing import startup_phase
 
 logger = get_colorful_logger(__name__)
@@ -247,11 +270,20 @@ def _load_kv_cache_scales(model: nn.Module, scales: dict[str, torch.Tensor]) -> 
     model.load_kv_cache_scales(scales)
 
 
+@dataclasses.dataclass(frozen=True)
+class LoadedCheckpointSource:
+    """One resolved checkpoint and its explicitly selected shards, if any."""
+
+    path: str
+    weight_names: tuple[str, ...] | None = None
+
+
 class BaseModelLoader(ABC):
     """Base class for model loaders."""
 
     def __init__(self, load_config: LoadConfig) -> None:
         self.load_config = load_config
+        self.checkpoint_sources: list[LoadedCheckpointSource] = []
 
     @abstractmethod
     def download_model(self, model_config: ModelConfig) -> None:
@@ -490,6 +522,7 @@ class DefaultModelLoader(BaseModelLoader):
             source.fall_back_to_pt,
             source.weight_files,
         )
+        self.checkpoint_sources.append(LoadedCheckpointSource(hf_folder))
         hf_weights_files.sort()
         # Filtered models can consume different shard lists on different ranks.
         # Keep their independent prefetch rather than assign reads to absent peers.
@@ -578,6 +611,7 @@ class DefaultModelLoader(BaseModelLoader):
         model: nn.Module,
         mapping: Mapping,
     ) -> Generator[_PreparedWeights, None, None]:
+        self.checkpoint_sources.clear()
         # Draft (NextN/MTP) models embedded in the target checkpoint expose
         # ``checkpoint_weight_name_filter`` so only the shards holding their
         # weights are read instead of the whole checkpoint.
@@ -596,6 +630,12 @@ class DefaultModelLoader(BaseModelLoader):
                 weight_files,
             )
             bind_checkpoint_dir(hf_folder)
+            # File-based side tables and the primary stream must come from the
+            # same Hub snapshot. A streamer's remote objects keep their URI.
+            from tokenspeed.runtime.model_loader.object_store import is_object_store_uri
+
+            if not is_object_store_uri(model_path):
+                model_path = hf_folder
         # A model that reads a stage-specific checkpoint subset names its own
         # group; otherwise the caller says which ranks load this model at all.
         checkpoint_load_group = getattr(model, "checkpoint_load_group", None)
@@ -670,24 +710,7 @@ class DefaultModelLoader(BaseModelLoader):
                     _load_kv_cache_scales(model, kv_cache_scales)
 
             with startup_phase("weights.postprocess"):
-                # post_load_transformed_modules must recognise every hook run here.
-                for _, module in model.named_modules():
-                    quant_method = getattr(module, "quant_method", None)
-                    if quant_method is not None:
-                        # When quant methods need to process weights after loading
-                        # (for repacking, quantizing, etc), they expect parameters
-                        # to be on the global target device. This scope is for the
-                        # case where cpu offloading is used, where we will move the
-                        # parameters onto device for processing and back off after.
-                        with device_loading_context(module, target_device):
-                            quant_method.process_weights_after_loading(module)
-
-                    process_method = getattr(
-                        module, "process_weights_after_loading", None
-                    )
-                    if process_method is not None:
-                        with device_loading_context(module, target_device):
-                            module.process_weights_after_loading(module)
+                run_post_load_hooks(model, target_device)
 
             with startup_phase("weights.post_quant_warmup"):
                 post_quant_warmup = getattr(model, "post_quant_warmup", None)
@@ -722,9 +745,10 @@ def post_load_transformed_modules(model: nn.Module) -> list[str]:
 
     After ``load_weights``, ``DefaultModelLoader.load_model`` runs each module's
     quant-method hook and the module's own ``process_weights_after_loading``
-    once. Those hooks repack, quantize, shuffle or derive copies of what was
-    loaded and cannot run a second time, so checkpoint tensors streamed into
-    such a module later land in the processed layout. A hook counts as a
+    once (``run_post_load_hooks``). Those hooks repack, quantize, shuffle or
+    derive copies of what was loaded and cannot run a second time, so
+    checkpoint tensors streamed into such a module later land in the
+    processed layout. A hook counts as a
     transform unless it is in ``no_op_post_load_hooks``; an MoE layer's hook
     transforms exactly when its planned kernel has a weight preprocessor, and a
     DeepSeek V4 MoE block's or an ``MoEBlock``'s exactly when it fused its
@@ -779,6 +803,10 @@ class ExtensibleModelLoader:
         load_config.load_format = LoadFormat.AUTO
         self.base_lm_loader = DefaultModelLoader(load_config)
         self.ext_yaml = load_config.ext_yaml
+
+    @property
+    def checkpoint_sources(self) -> list[LoadedCheckpointSource]:
+        return self.base_lm_loader.checkpoint_sources
 
     @property
     def checkpoint_shapes(self) -> dict[str, tuple[int, ...]]:
@@ -842,13 +870,7 @@ class DummyModelLoader(BaseModelLoader):
             if getattr(model, "post_load_weights", None):
                 model.post_load_weights()
 
-            for _, module in model.named_modules():
-                quant_method = getattr(module, "quant_method", None)
-                if quant_method is not None:
-                    quant_method.process_weights_after_loading(module)
-                process_method = getattr(module, "process_weights_after_loading", None)
-                if process_method is not None:
-                    module.process_weights_after_loading(module)
+            run_post_load_hooks(model, torch.device(device_config.device))
 
             post_quant_warmup = getattr(model, "post_quant_warmup", None)
             if callable(post_quant_warmup):
@@ -975,26 +997,26 @@ class ShardedStateLoader(BaseModelLoader):
         with set_default_torch_dtype(model_config.dtype):
             with torch.device(device_config.device):
                 model = _initialize_model(model_config, self.load_config)
-                for _, module in model.named_modules():
-                    quant_method = getattr(module, "quant_method", None)
-                    if quant_method is not None:
-                        quant_method.process_weights_after_loading(module)
-                    process_method = getattr(
-                        module, "process_weights_after_loading", None
-                    )
-                    if process_method is not None:
-                        module.process_weights_after_loading(module)
+                run_post_load_hooks(model, torch.device(device_config.device))
             rank = model_config.mapping.rank
             pattern = os.path.join(
                 local_model_path,
                 self.pattern.format(rank=rank, part="*"),
             )
-            filepaths = glob.glob(pattern)
+            filepaths = sorted(glob.glob(pattern))
             if not filepaths:
                 raise ValueError(
                     f"Could not find checkpoint files '{pattern}', only "
                     f"pre-sharded checkpoints are currently supported!"
                 )
+            self.checkpoint_sources = [
+                LoadedCheckpointSource(
+                    local_model_path,
+                    tuple(
+                        os.path.relpath(path, local_model_path) for path in filepaths
+                    ),
+                )
+            ]
             state_dict = self._filter_subtensors(model.state_dict())
             for path in filepaths:
                 with safe_open(path, framework="pt") as f:
@@ -1084,6 +1106,7 @@ class RunaiModelStreamerLoader(DefaultModelLoader):
             )
         self.concurrency: int | None = concurrency
         self.memory_limit: int | None = memory_limit
+        self.rank_local_reload = False
         self.distributed: bool = distributed
         self.distributed_scope: str | None = distributed_scope
 
@@ -1177,31 +1200,42 @@ class RunaiModelStreamerLoader(DefaultModelLoader):
 
         from tokenspeed.runtime.model_loader.object_store import is_object_store_uri
 
-        if self.distributed and checkpoint_load_group is not None:
-            raise ValueError(
-                "runai_streamer distributed=True is incompatible with "
-                f"checkpoint_load_group={checkpoint_load_group!r}: Run:ai "
-                "distributed streaming broadcasts across the full default "
-                "process group rather than a rank subset."
+        if self.rank_local_reload:
+            # Run:ai 0.16.1 discovers peers before checking is_distributed=False.
+            weights_iterator = safetensors_filtered_weights_iterator(
+                hf_weights_files, prefixed_filter, local_rank=0, local_world_size=1
             )
-        weights_iterator = runai_streamer_weights_iterator(
-            hf_weights_files,
-            distributed=self.distributed,
-            distributed_scope=self.distributed_scope,
-            weight_name_filter=prefixed_filter,
-            index_weight_map=index_weight_map,
-            concurrency=self.concurrency,
-            memory_limit=self.memory_limit,
-        )
+        else:
+            if self.distributed and checkpoint_load_group is not None:
+                raise ValueError(
+                    "runai_streamer distributed=True is incompatible with "
+                    f"checkpoint_load_group={checkpoint_load_group!r}: Run:ai "
+                    "distributed streaming broadcasts across the full default "
+                    "process group rather than a rank subset."
+                )
+            weights_iterator = runai_streamer_weights_iterator(
+                hf_weights_files,
+                distributed=self.distributed,
+                distributed_scope=self.distributed_scope,
+                weight_name_filter=prefixed_filter,
+                index_weight_map=index_weight_map,
+                concurrency=self.concurrency,
+                memory_limit=self.memory_limit,
+            )
+        if is_object_store_uri(source.model_or_path):
+            root = source.model_or_path.rstrip("/")
+            names = tuple(uri.removeprefix(root + "/") for uri in hf_weights_files)
+            loaded_source = LoadedCheckpointSource(root, names)
+            local_files = ()
+        else:
+            loaded_source = LoadedCheckpointSource(hf_folder)
+            local_files = tuple(hf_weights_files)
+        self.checkpoint_sources.append(loaded_source)
         return _PreparedWeights(
             weights=(
                 (source.prefix + name, tensor) for name, tensor in weights_iterator
             ),
-            safetensors_files=(
-                ()
-                if is_object_store_uri(source.model_or_path)
-                else tuple(hf_weights_files)
-            ),
+            safetensors_files=local_files,
             prefix=source.prefix,
         )
 

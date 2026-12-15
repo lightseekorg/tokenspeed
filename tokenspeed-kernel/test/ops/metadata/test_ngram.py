@@ -34,12 +34,15 @@ def hash_params(device):
         primes,
         engram_hash_reciprocals(primes),
         primes.flatten(1).cumsum(-1) - primes.flatten(1),
-        torch.tensor([[13, 17, 23, 29], [31, 37, 41, 43]], device=device),
+        # The second layer exercises 64-bit products beyond exact FP64 integers.
+        torch.tensor(
+            [[13, 17, 23, 29], [2**53 + 1, 2**54 - 1, 2**55 - 3, 43]], device=device
+        ),
         2,
     )
 
 
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("device", ["cpu", "cuda", "npu"])
 @pytest.mark.parametrize(
     "bs,max_length",
     [(1, 1), (16, 1), (16, 4), (16, 256), (128, 3), (3, 2731), (5000, 3)],
@@ -49,8 +52,12 @@ def hash_params(device):
 def test_ngram_preparation(bs, max_length, graph, device, uniform):
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("requires CUDA")
+    if device == "npu":
+        pytest.importorskip("torch_npu")
+        if not torch.npu.is_available():
+            pytest.skip("requires an NPU")
     if graph and device == "cpu":
-        pytest.skip("CUDA graph")
+        pytest.skip("requires a device graph")
     generator = torch.Generator().manual_seed(1043317292)
     width, vocab, pool = 3, 128, bs + 3
     slots = torch.randperm(pool, generator=generator)[:bs]
@@ -85,7 +92,7 @@ def test_ngram_preparation(bs, max_length, graph, device, uniform):
         lengths.cumsum(0),
         tail,
         needs_seed,
-        ids,
+        ids[:total] if uniform else ids,
         previous,
         mask,
     ]
@@ -121,17 +128,35 @@ def test_ngram_preparation(bs, max_length, graph, device, uniform):
             expected_mask[start + local] = 0 <= ids[start + local] < vocab
         start += int(lengths[row])
     uniform_length = max_length if uniform else 0
-    prepare_ngram_inputs(*gpu, prefix, hashes, total, vocab, uniform_length, params)
+    bounded = torch.empty_like(gpu[8][:total])
+    prepare_ngram_inputs(
+        *gpu, prefix, hashes, total, vocab, uniform_length, params, bounded_ids=bounded
+    )
     if graph:
-        capture = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(capture):
+        # Capture different token IDs so replay must read the refreshed inputs.
+        gpu[8].fill_(-1)
+        backend = torch.npu if device == "npu" else torch.cuda
+        capture = backend.NPUGraph() if device == "npu" else backend.CUDAGraph()
+        with backend.graph(capture):
             prepare_ngram_inputs(
-                *gpu, prefix, hashes, total, vocab, uniform_length, params
+                *gpu,
+                prefix,
+                hashes,
+                total,
+                vocab,
+                uniform_length,
+                params,
+                bounded_ids=bounded,
             )
         for target, source in zip(gpu, inputs):
             target.copy_(source)
+        hashes.fill_(-1)
+        prefix.fill_(-2)
+        bounded.fill_(-3)
         capture.replay()
     for actual, expected in [
+        (bounded, ids[:total].clamp(0, vocab - 1)),
+        (gpu[8], inputs[8]),
         (gpu[6], tail),
         (gpu[7], needs_seed),
         (prefix, expected_prefix),

@@ -424,6 +424,14 @@ class Kimi3LatentProjection(ReplicatedLinear):
             return local
         return all_gather(local.contiguous(), self.column_group, dim=-1)
 
+    def gathers_columns(self, num_tokens: int) -> bool:
+        """Whether ``forward`` projects this rank's columns and all-gathers them at this width."""
+        return (
+            self.narrowed
+            and self.column_group is not None
+            and not self.multicast_down.handles(num_tokens)
+        )
+
     def project_shard(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """This rank's ``output_size/tp`` columns, ungathered.
 
@@ -811,6 +819,7 @@ class LatentMoELayer(nn.Module):
                 num_global_tokens=num_global_tokens,
                 max_num_tokens_per_gpu=max_num_tokens_per_gpu,
                 out=routed_target if self.experts.supports_out else None,
+                routing_staged=False,
             )
             _check_shape(routed_latent, latent_shape, "routed experts")
 

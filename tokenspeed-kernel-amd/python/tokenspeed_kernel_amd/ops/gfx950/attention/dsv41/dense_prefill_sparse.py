@@ -31,7 +31,6 @@ validated DeepSeek-V4.1 prefill shapes: B=1, D=512, H in {64, 128}, topk>=128.
 from __future__ import annotations
 
 import torch
-from tokenspeed_kernel_amd._triton import cdna4_async_copy as cdna4_async
 from tokenspeed_kernel_amd._triton import (
     gl,
     gluon,
@@ -166,13 +165,13 @@ def gluon_dsv41_dense_prefill_sparse_k64_gfx950(
     q_smem = gl.allocate_shared_memory(
         q.dtype.element_ty, [BLOCK_H, BLOCK_D], q_smem_layout
     )
-    cdna4_async.buffer_load_to_shared(
+    gl.amd.cdna4.async_copy.buffer_load_to_shared(
         q_smem,
         q + query_idx * stride_qm,
         q_off,
         cache_modifier=".cg",
     )
-    cdna4_async.commit_group()
+    gl.amd.cdna4.async_copy.commit_group()
 
     LOG2E: gl.constexpr = 1.4426950408889634
     qk_scale = scale * LOG2E
@@ -195,28 +194,30 @@ def gluon_dsv41_dense_prefill_sparse_k64_gfx950(
     index_smem = gl.allocate_shared_memory(
         topk_idxs.dtype.element_ty, [2, BLOCK_K], slot_smem_layout
     )
-    cdna4_async.buffer_load_to_shared(
+    gl.amd.cdna4.async_copy.buffer_load_to_shared(
         index_smem.index(0),
         topk_base,
         slot_off * stride_topk_k,
     )
-    cdna4_async.commit_group()
-    cdna4_async.buffer_load_to_shared(
+    gl.amd.cdna4.async_copy.commit_group()
+    gl.amd.cdna4.async_copy.buffer_load_to_shared(
         index_smem.index(1),
         topk_base,
         (BLOCK_K + slot_off) * stride_topk_k,
     )
-    cdna4_async.commit_group()
-    cdna4_async.wait_group(2)
-    q_dot = cdna4_async.load_shared_relaxed(q_smem, qk_a)
+    gl.amd.cdna4.async_copy.commit_group()
+    gl.amd.cdna4.async_copy.wait_group(2)
+    q_dot = gl.amd.cdna4.async_copy.load_shared_relaxed(q_smem, qk_a)
 
     kv_smem = gl.allocate_shared_memory(
         kv.dtype.element_ty, [2, BLOCK_D, BLOCK_K], kv_smem_layout
     )
 
-    cdna4_async.wait_group(1)
-    index0 = cdna4_async.load_shared_relaxed(index_smem.index(0), sl_k_kv)
-    index0_mfma = cdna4_async.load_shared_relaxed(index_smem.index(0), sl_k_mma)
+    gl.amd.cdna4.async_copy.wait_group(1)
+    index0 = gl.amd.cdna4.async_copy.load_shared_relaxed(index_smem.index(0), sl_k_kv)
+    index0_mfma = gl.amd.cdna4.async_copy.load_shared_relaxed(
+        index_smem.index(0), sl_k_mma
+    )
     valid0_pos = k_pos < active_topk_len
     if ASSUME_COMPACT_INDICES:
         valid0 = valid0_pos
@@ -225,10 +226,10 @@ def gluon_dsv41_dense_prefill_sparse_k64_gfx950(
     kv_off0 = (
         dim_kv[:, None] * stride_kvd + gl.where(valid0, index0, 0)[None, :] * stride_kvn
     )
-    cdna4_async.buffer_load_to_shared(
+    gl.amd.cdna4.async_copy.buffer_load_to_shared(
         kv_smem.index(0), kv, kv_off0, mask=valid0[None, :]
     )
-    cdna4_async.commit_group()
+    gl.amd.cdna4.async_copy.commit_group()
     valid_mfma_pos = k_pos_mfma < active_topk_len
     if ASSUME_COMPACT_INDICES:
         valid_mfma = valid_mfma_pos
@@ -242,26 +243,28 @@ def gluon_dsv41_dense_prefill_sparse_k64_gfx950(
     # Stage indices two tiles ahead and KV one tile ahead.
     for i in tl.range(0, num_iters - 2):
         future_index_pos = (i + 2) * BLOCK_K + slot_off
-        cdna4_async.buffer_load_to_shared(
+        gl.amd.cdna4.async_copy.buffer_load_to_shared(
             index_smem.index(i % 2),
             topk_base,
             future_index_pos * stride_topk_k,
         )
-        cdna4_async.commit_group()
-        cdna4_async.wait_group(1)
+        gl.amd.cdna4.async_copy.commit_group()
+        gl.amd.cdna4.async_copy.wait_group(1)
         current_buffer = i % 2
-        k_dot = cdna4_async.load_shared_relaxed(kv_smem.index(current_buffer), qk_b)
+        k_dot = gl.amd.cdna4.async_copy.load_shared_relaxed(
+            kv_smem.index(current_buffer), qk_b
+        )
         scores = gl.zeros([BLOCK_H, BLOCK_K], gl.float32, mma)
         scores = gl.amd.cdna4.mfma(q_dot, k_dot, scores)
 
         next_buffer = (i + 1) % 2
-        cdna4_async.wait_group(2)
-        next_index = cdna4_async.load_shared_relaxed(
+        gl.amd.cdna4.async_copy.wait_group(2)
+        next_index = gl.amd.cdna4.async_copy.load_shared_relaxed(
             index_smem.index(next_buffer), sl_k_kv
         )
         next_pos = (i + 1) * BLOCK_K + k_pos
         next_mfma_pos = (i + 1) * BLOCK_K + gl.arange(0, BLOCK_K, layout=sl_k_mma)
-        next_index_mfma = cdna4_async.load_shared_relaxed(
+        next_index_mfma = gl.amd.cdna4.async_copy.load_shared_relaxed(
             index_smem.index(next_buffer), sl_k_mma
         )
         next_valid_pos = next_pos < active_topk_len
@@ -286,10 +289,10 @@ def gluon_dsv41_dense_prefill_sparse_k64_gfx950(
             dim_kv[:, None] * stride_kvd
             + gl.where(next_valid, next_index, 0)[None, :] * stride_kvn
         )
-        cdna4_async.buffer_load_to_shared(
+        gl.amd.cdna4.async_copy.buffer_load_to_shared(
             kv_smem.index(next_buffer), kv, next_kv_off, mask=next_valid[None, :]
         )
-        cdna4_async.commit_group()
+        gl.amd.cdna4.async_copy.commit_group()
 
         current_valid = valid_mfma
         scores *= qk_scale
@@ -300,7 +303,7 @@ def gluon_dsv41_dense_prefill_sparse_k64_gfx950(
         p = gl.where(current_valid[None, :], p, 0.0)
         running_sum = running_sum * alpha + gl.sum(p, axis=1)
         running_max = new_max
-        v_dot = cdna4_async.load_shared_relaxed(
+        v_dot = gl.amd.cdna4.async_copy.load_shared_relaxed(
             kv_smem.index(current_buffer).permute([1, 0]), qk_b
         )
         p_dot = gl.convert_layout(p.to(kv.dtype.element_ty), qk_a)
@@ -311,8 +314,8 @@ def gluon_dsv41_dense_prefill_sparse_k64_gfx950(
     # Load the final KV tile, then drain the final two tiles.
     final_buffer = (num_iters - 1) % 2
     final_pos = (num_iters - 1) * BLOCK_K + k_pos
-    cdna4_async.wait_group(1)
-    final_index = cdna4_async.load_shared_relaxed(
+    gl.amd.cdna4.async_copy.wait_group(1)
+    final_index = gl.amd.cdna4.async_copy.load_shared_relaxed(
         index_smem.index(final_buffer), sl_k_kv
     )
     final_load_pos_valid = final_pos < active_topk_len
@@ -328,18 +331,18 @@ def gluon_dsv41_dense_prefill_sparse_k64_gfx950(
         dim_kv[:, None] * stride_kvd
         + gl.where(final_load_valid, final_index, 0)[None, :] * stride_kvn
     )
-    cdna4_async.buffer_load_to_shared(
+    gl.amd.cdna4.async_copy.buffer_load_to_shared(
         kv_smem.index(final_buffer), kv, final_kv_off, mask=final_load_valid[None, :]
     )
-    cdna4_async.commit_group()
+    gl.amd.cdna4.async_copy.commit_group()
 
-    cdna4_async.wait_group(1)
+    gl.amd.cdna4.async_copy.wait_group(1)
     penultimate_tile = num_iters - 2
     penultimate_buffer = penultimate_tile % 2
     penultimate_pos = penultimate_tile * BLOCK_K + gl.arange(
         0, BLOCK_K, layout=sl_k_mma
     )
-    penultimate_index = cdna4_async.load_shared_relaxed(
+    penultimate_index = gl.amd.cdna4.async_copy.load_shared_relaxed(
         index_smem.index(penultimate_buffer), sl_k_mma
     )
     penultimate_pos_valid = penultimate_pos < active_topk_len
@@ -351,7 +354,9 @@ def gluon_dsv41_dense_prefill_sparse_k64_gfx950(
             & (penultimate_index >= 0)
             & (penultimate_index.to(tl.int64) < num_kv_rows)
         )
-    k_dot = cdna4_async.load_shared_relaxed(kv_smem.index(penultimate_buffer), qk_b)
+    k_dot = gl.amd.cdna4.async_copy.load_shared_relaxed(
+        kv_smem.index(penultimate_buffer), qk_b
+    )
     scores = gl.zeros([BLOCK_H, BLOCK_K], gl.float32, mma)
     scores = gl.amd.cdna4.mfma(q_dot, k_dot, scores)
     scores = gl.where(penultimate_valid[None, :], scores, float("-inf"))
@@ -362,16 +367,16 @@ def gluon_dsv41_dense_prefill_sparse_k64_gfx950(
     p = gl.where(penultimate_valid[None, :], p, 0.0)
     running_sum = running_sum * alpha + gl.sum(p, axis=1)
     running_max = new_max
-    v_dot = cdna4_async.load_shared_relaxed(
+    v_dot = gl.amd.cdna4.async_copy.load_shared_relaxed(
         kv_smem.index(penultimate_buffer).permute([1, 0]), qk_b
     )
     p_dot = gl.convert_layout(p.to(kv.dtype.element_ty), qk_a)
     acc *= alpha[:, None]
     acc = gl.amd.cdna4.mfma(p_dot, v_dot, acc)
 
-    cdna4_async.wait_group(0)
+    gl.amd.cdna4.async_copy.wait_group(0)
     final_mfma_pos = (num_iters - 1) * BLOCK_K + gl.arange(0, BLOCK_K, layout=sl_k_mma)
-    final_mfma_index = cdna4_async.load_shared_relaxed(
+    final_mfma_index = gl.amd.cdna4.async_copy.load_shared_relaxed(
         index_smem.index(final_buffer), sl_k_mma
     )
     final_mfma_pos_valid = final_mfma_pos < active_topk_len
@@ -383,7 +388,9 @@ def gluon_dsv41_dense_prefill_sparse_k64_gfx950(
             & (final_mfma_index >= 0)
             & (final_mfma_index.to(tl.int64) < num_kv_rows)
         )
-    k_dot = cdna4_async.load_shared_relaxed(kv_smem.index(final_buffer), qk_b)
+    k_dot = gl.amd.cdna4.async_copy.load_shared_relaxed(
+        kv_smem.index(final_buffer), qk_b
+    )
     scores = gl.zeros([BLOCK_H, BLOCK_K], gl.float32, mma)
     scores = gl.amd.cdna4.mfma(q_dot, k_dot, scores)
     scores = gl.where(final_valid[None, :], scores, float("-inf"))
@@ -394,7 +401,7 @@ def gluon_dsv41_dense_prefill_sparse_k64_gfx950(
     p = gl.where(final_valid[None, :], p, 0.0)
     running_sum = running_sum * alpha + gl.sum(p, axis=1)
     running_max = new_max
-    v_dot = cdna4_async.load_shared_relaxed(
+    v_dot = gl.amd.cdna4.async_copy.load_shared_relaxed(
         kv_smem.index(final_buffer).permute([1, 0]), qk_b
     )
     p_dot = gl.convert_layout(p.to(kv.dtype.element_ty), qk_a)
@@ -551,13 +558,13 @@ def gluon_dsv41_dense_prefill_sparse_k32_gfx950(
     q_smem = gl.allocate_shared_memory(
         q.dtype.element_ty, [BLOCK_H, BLOCK_D], q_smem_layout
     )
-    cdna4_async.buffer_load_to_shared(
+    gl.amd.cdna4.async_copy.buffer_load_to_shared(
         q_smem,
         q + query_idx * stride_qm,
         q_off,
         cache_modifier=".cg",
     )
-    cdna4_async.commit_group()
+    gl.amd.cdna4.async_copy.commit_group()
 
     LOG2E: gl.constexpr = 1.4426950408889634
     qk_scale = scale * LOG2E
@@ -576,8 +583,8 @@ def gluon_dsv41_dense_prefill_sparse_k32_gfx950(
     dim_kv = gl.arange(0, BLOCK_D, layout=sl_d_kv)
     topk_base = topk_idxs + query_idx * stride_topk_m
 
-    cdna4_async.wait_group(0)
-    q_dot = cdna4_async.load_shared_relaxed(q_smem, qk_a)
+    gl.amd.cdna4.async_copy.wait_group(0)
+    q_dot = gl.amd.cdna4.async_copy.load_shared_relaxed(q_smem, qk_a)
 
     kv_smem = gl.allocate_shared_memory(
         kv.dtype.element_ty, [2, BLOCK_D, BLOCK_K], kv_smem_layout
@@ -597,10 +604,10 @@ def gluon_dsv41_dense_prefill_sparse_k32_gfx950(
     kv_off0 = (
         dim_kv[:, None] * stride_kvd + gl.where(valid0, index0, 0)[None, :] * stride_kvn
     )
-    cdna4_async.buffer_load_to_shared(
+    gl.amd.cdna4.async_copy.buffer_load_to_shared(
         kv_smem.index(0), kv, kv_off0, mask=valid0[None, :]
     )
-    cdna4_async.commit_group()
+    gl.amd.cdna4.async_copy.commit_group()
     valid_mfma_pos = k_pos_mfma < active_topk_len
     if ASSUME_COMPACT_INDICES:
         valid_mfma = valid_mfma_pos
@@ -613,9 +620,11 @@ def gluon_dsv41_dense_prefill_sparse_k32_gfx950(
 
     # Stage indices two tiles ahead and KV one tile ahead.
     for i in tl.range(0, num_iters - 2):
-        cdna4_async.wait_group(0)
+        gl.amd.cdna4.async_copy.wait_group(0)
         current_buffer = i % 2
-        k_dot = cdna4_async.load_shared_relaxed(kv_smem.index(current_buffer), qk_b)
+        k_dot = gl.amd.cdna4.async_copy.load_shared_relaxed(
+            kv_smem.index(current_buffer), qk_b
+        )
         scores = gl.zeros([BLOCK_H, BLOCK_K], gl.float32, mma)
         scores = gl.amd.cdna4.mfma(q_dot, k_dot, scores)
 
@@ -650,10 +659,10 @@ def gluon_dsv41_dense_prefill_sparse_k32_gfx950(
             dim_kv[:, None] * stride_kvd
             + gl.where(next_valid, next_index, 0)[None, :] * stride_kvn
         )
-        cdna4_async.buffer_load_to_shared(
+        gl.amd.cdna4.async_copy.buffer_load_to_shared(
             kv_smem.index(next_buffer), kv, next_kv_off, mask=next_valid[None, :]
         )
-        cdna4_async.commit_group()
+        gl.amd.cdna4.async_copy.commit_group()
 
         current_valid = valid_mfma
         scores *= qk_scale
@@ -664,7 +673,7 @@ def gluon_dsv41_dense_prefill_sparse_k32_gfx950(
         p = gl.where(current_valid[None, :], p, 0.0)
         running_sum = running_sum * alpha + gl.sum(p, axis=1)
         running_max = new_max
-        v_dot = cdna4_async.load_shared_relaxed(
+        v_dot = gl.amd.cdna4.async_copy.load_shared_relaxed(
             kv_smem.index(current_buffer).permute([1, 0]), qk_b
         )
         p_dot = gl.convert_layout(p.to(kv.dtype.element_ty), qk_a)
@@ -691,12 +700,12 @@ def gluon_dsv41_dense_prefill_sparse_k32_gfx950(
         dim_kv[:, None] * stride_kvd
         + gl.where(final_load_valid, final_index, 0)[None, :] * stride_kvn
     )
-    cdna4_async.buffer_load_to_shared(
+    gl.amd.cdna4.async_copy.buffer_load_to_shared(
         kv_smem.index(final_buffer), kv, final_kv_off, mask=final_load_valid[None, :]
     )
-    cdna4_async.commit_group()
+    gl.amd.cdna4.async_copy.commit_group()
 
-    cdna4_async.wait_group(1)
+    gl.amd.cdna4.async_copy.wait_group(1)
     penultimate_tile = num_iters - 2
     penultimate_buffer = penultimate_tile % 2
     penultimate_pos = penultimate_tile * BLOCK_K + gl.arange(
@@ -714,7 +723,9 @@ def gluon_dsv41_dense_prefill_sparse_k32_gfx950(
             & (penultimate_index >= 0)
             & (penultimate_index.to(tl.int64) < num_kv_rows)
         )
-    k_dot = cdna4_async.load_shared_relaxed(kv_smem.index(penultimate_buffer), qk_b)
+    k_dot = gl.amd.cdna4.async_copy.load_shared_relaxed(
+        kv_smem.index(penultimate_buffer), qk_b
+    )
     scores = gl.zeros([BLOCK_H, BLOCK_K], gl.float32, mma)
     scores = gl.amd.cdna4.mfma(q_dot, k_dot, scores)
     scores = gl.where(penultimate_valid[None, :], scores, float("-inf"))
@@ -725,14 +736,14 @@ def gluon_dsv41_dense_prefill_sparse_k32_gfx950(
     p = gl.where(penultimate_valid[None, :], p, 0.0)
     running_sum = running_sum * alpha + gl.sum(p, axis=1)
     running_max = new_max
-    v_dot = cdna4_async.load_shared_relaxed(
+    v_dot = gl.amd.cdna4.async_copy.load_shared_relaxed(
         kv_smem.index(penultimate_buffer).permute([1, 0]), qk_b
     )
     p_dot = gl.convert_layout(p.to(kv.dtype.element_ty), qk_a)
     acc *= alpha[:, None]
     acc = gl.amd.cdna4.mfma(p_dot, v_dot, acc)
 
-    cdna4_async.wait_group(0)
+    gl.amd.cdna4.async_copy.wait_group(0)
     final_mfma_pos = (num_iters - 1) * BLOCK_K + gl.arange(0, BLOCK_K, layout=sl_k_mma)
     final_mfma_index = gl.load(
         topk_base + final_mfma_pos * stride_topk_k,
@@ -746,7 +757,9 @@ def gluon_dsv41_dense_prefill_sparse_k32_gfx950(
             & (final_mfma_index >= 0)
             & (final_mfma_index.to(tl.int64) < num_kv_rows)
         )
-    k_dot = cdna4_async.load_shared_relaxed(kv_smem.index(final_buffer), qk_b)
+    k_dot = gl.amd.cdna4.async_copy.load_shared_relaxed(
+        kv_smem.index(final_buffer), qk_b
+    )
     scores = gl.zeros([BLOCK_H, BLOCK_K], gl.float32, mma)
     scores = gl.amd.cdna4.mfma(q_dot, k_dot, scores)
     scores = gl.where(final_valid[None, :], scores, float("-inf"))
@@ -757,7 +770,7 @@ def gluon_dsv41_dense_prefill_sparse_k32_gfx950(
     p = gl.where(final_valid[None, :], p, 0.0)
     running_sum = running_sum * alpha + gl.sum(p, axis=1)
     running_max = new_max
-    v_dot = cdna4_async.load_shared_relaxed(
+    v_dot = gl.amd.cdna4.async_copy.load_shared_relaxed(
         kv_smem.index(final_buffer).permute([1, 0]), qk_b
     )
     p_dot = gl.convert_layout(p.to(kv.dtype.element_ty), qk_a)

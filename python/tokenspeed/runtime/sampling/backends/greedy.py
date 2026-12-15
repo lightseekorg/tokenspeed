@@ -60,6 +60,7 @@ def _verify_chain_greedy_torch(
     target_predict: torch.Tensor,  # [bs, N] int64 (argmax output)
     batch_size: int,
     num_draft_tokens: int,
+    active_mask: torch.Tensor | None = None,
 ) -> None:
     """Pure-torch equivalent of tokenspeed_kernel.verify_chain_greedy.
 
@@ -68,6 +69,22 @@ def _verify_chain_greedy_torch(
 
     bs = batch_size
     n = num_draft_tokens
+    if candidates.device.type == "npu" and 1 <= n <= 1024 and bs > 0:
+        # Bypass the sampling-chain CUDA extension on NPU and avoid AICPU
+        # cumprod/argmax kernels in the PyTorch fallback.
+        from tokenspeed_kernel.ops.sampling.triton import verify_chain_greedy_triton
+
+        verify_chain_greedy_triton(
+            predicts,
+            accept_index,
+            accept_token_num,
+            candidates,
+            target_predict,
+            bs,
+            n,
+            active_mask=active_mask,
+        )
+        return
 
     # For i in 1..n-1: candidates[b, i] accepted iff it equals target_predict[b, i-1].
     # Accepted prefix length per row = longest-leading-1s of the match array.
@@ -81,14 +98,21 @@ def _verify_chain_greedy_torch(
     # prefix are harmless because accept_index keeps them at -1 and callers
     # mask on that. The CUDA kernel writes only the accepted prefix and the
     # bonus slot, leaving the rest as the caller passed them in.
-    predicts.copy_(target_predict.reshape(-1).to(torch.int32))
+    targets = target_predict.reshape(-1).to(torch.int32)
+    if active_mask is not None:
+        targets = torch.where(active_mask.repeat_interleave(n), targets, predicts)
+    predicts.copy_(targets)
 
     device = candidates.device
     pos = torch.arange(n, device=device).unsqueeze(0)  # [1, n]
     batch_off = torch.arange(bs, device=device).unsqueeze(1) * n  # [bs, 1]
     flat_idx = (batch_off + pos).to(torch.int32)  # [bs, n]
     valid = pos <= num_accepted.unsqueeze(1)  # [bs, n]
-    accept_index.copy_(torch.where(valid, flat_idx, torch.full_like(accept_index, -1)))
+    indices = torch.where(valid, flat_idx, torch.full_like(accept_index, -1))
+    if active_mask is not None:
+        indices = torch.where(active_mask[:, None], indices, accept_index)
+        num_accepted = torch.where(active_mask, num_accepted, accept_token_num)
+    accept_index.copy_(indices)
     accept_token_num.copy_(num_accepted)
 
 
@@ -100,7 +124,34 @@ def _verify_chain_greedy(
     target_predict: torch.Tensor,
     batch_size: int,
     num_draft_tokens: int,
+    active_mask: torch.Tensor | None = None,
 ) -> None:
+    if active_mask is not None and (
+        active_mask.shape != (batch_size,)
+        or active_mask.dtype != torch.bool
+        or active_mask.device != candidates.device
+    ):
+        raise ValueError("active_mask must be bool [batch] on the candidates device")
+    if candidates.is_cuda and active_mask is not None:
+        if (
+            candidates.shape != (batch_size, num_draft_tokens)
+            or target_predict.shape != candidates.shape
+        ):
+            raise ValueError(
+                "Masked greedy verification requires matching [batch, width] inputs"
+            )
+        # The chain verifier has no registry family; its shared GPU kernel owns
+        # masked writes, so random rows retain the stochastic verifier's outputs.
+        verify_chain_target_sampled(
+            predicts=predicts,
+            accept_index=accept_index,
+            accept_token_num=accept_token_num,
+            candidates=candidates,
+            target_sampled=target_predict,
+            write_rejected_targets=True,
+            active_mask=active_mask,
+        )
+        return
     # Prefer the CUDA kernel when available AND the tensors are on CUDA.
     if _verify_chain_greedy_cuda is not error_fn and candidates.is_cuda:
         # The CUDA kernel writes only accepted indices; other implementations
@@ -145,6 +196,7 @@ def _verify_chain_greedy(
         target_predict=target_predict,
         batch_size=batch_size,
         num_draft_tokens=num_draft_tokens,
+        active_mask=active_mask,
     )
 
 

@@ -199,7 +199,7 @@ index f41a17f0cc0a3832c8f2dd294b44b756048917bb..bed8b76e48c4bc99dcc36a665ead52cf
 -                   nvfp4_4over6_code);
 +                   nvfp4_4over6_code, expected_m);
 diff --git a/csrc/nv_internal/tensorrt_llm/deep_gemm/compiler.cuh b/csrc/nv_internal/tensorrt_llm/deep_gemm/compiler.cuh
-index fbdc902972668033d6bd8653d60c875dd51889f7..5cf6590c561c80f0ca7c7d6f30e6c58ff6622e76 100644
+index d2dcadb832333e3996c2a9bdb7024beaf9d35f0f..4389e82e8ec84ce0228029a14e1977572eb06600 100644
 --- a/csrc/nv_internal/tensorrt_llm/deep_gemm/compiler.cuh
 +++ b/csrc/nv_internal/tensorrt_llm/deep_gemm/compiler.cuh
 @@ -141 +141,3 @@ inline std::string generateKernel(uint32_t const shape_n, uint32_t const shape_k
@@ -779,22 +779,22 @@ index ae03a82216126c5554e49ca491c874484573d325..4af226025cc42d34e1556109e3e3bb49
 +                scheduler.n_boundary, m_block_idx * BLOCK_M + r * kPairedRowOffset, SHAPE_M,
 +                SHAPE_M);
 diff --git a/csrc/nv_internal/tensorrt_llm/deep_gemm/jit_utils.cuh b/csrc/nv_internal/tensorrt_llm/deep_gemm/jit_utils.cuh
-index 8e26486d4d5596e4ef2b244cec59987c798216c0..b478cfb85548cf1ebaa152391f20aeef159fe12b 100644
+index b7c97dfe9f81477189a190f79b59df9f256695e6..4d5c63998786439b2b79655d5b7c08eea0ce1313 100644
 --- a/csrc/nv_internal/tensorrt_llm/deep_gemm/jit_utils.cuh
 +++ b/csrc/nv_internal/tensorrt_llm/deep_gemm/jit_utils.cuh
-@@ -62 +62,2 @@ int div_up(int a, int b);
+@@ -65 +65,2 @@ int div_up(int a, int b);
 -int get_smem_size(int num_stages, int k, int block_m, int block_n, int block_k, bool swap_ab);
 +int get_smem_size(int num_stages, int k, int block_m, int block_n, int block_k, bool swap_ab,
 +                  bool paired_rows);
-@@ -66 +67 @@ GemmConfig get_best_gemm_config(uint32_t shape_m, uint32_t shape_n, uint32_t sha
+@@ -69 +70 @@ GemmConfig get_best_gemm_config(uint32_t shape_m, uint32_t shape_n, uint32_t sha
 -                                bool swap_ab);
 +                                bool swap_ab, int max_num_stages, bool paired_rows);
-@@ -91,2 +92,2 @@ inline int div_up(int a, int b) { return (a + b - 1) / b; }
+@@ -94,2 +95,2 @@ inline int div_up(int a, int b) { return (a + b - 1) / b; }
 -inline int get_smem_size(int num_stages, int k, int block_m, int block_n, int block_k = 128,
 -                         bool swap_ab = false) {
 +inline int get_smem_size(int num_stages, int k, int block_m, int block_n, int block_k,
 +                         bool swap_ab, bool paired_rows) {
-@@ -111,3 +112,8 @@ inline int get_smem_size(int num_stages, int k, int block_m, int block_n, int bl
+@@ -114,3 +115,8 @@ inline int get_smem_size(int num_stages, int k, int block_m, int block_n, int bl
 -    int smem_d = block_n * block_m * 2;
 -    int smem_a_per_stage = block_m * block_k;              // weight
 -    int smem_scales_a_per_stage = div_up(k, block_k) * 4;  // weight scales
@@ -806,11 +806,11 @@ index 8e26486d4d5596e4ef2b244cec59987c798216c0..b478cfb85548cf1ebaa152391f20aeef
 +    int smem_a_per_stage = row_blocks * block_m * block_k;  // weight
 +    int smem_scales_a_per_stage =
 +        scale_buffers * row_blocks * div_up(k, block_k) * 4;  // weight scales
-@@ -139 +145,2 @@ inline GemmConfig get_best_gemm_config(uint32_t shape_m, uint32_t shape_n, uint3
+@@ -142 +148,2 @@ inline GemmConfig get_best_gemm_config(uint32_t shape_m, uint32_t shape_n, uint3
 -                                       bool is_grouped_contiguous = false, bool swap_ab = false) {
 +                                       bool is_grouped_contiguous, bool swap_ab,
 +                                       int max_num_stages, bool paired_rows) {
-@@ -206 +213,5 @@ inline GemmConfig get_best_gemm_config(uint32_t shape_m, uint32_t shape_n, uint3
+@@ -209 +216,5 @@ inline GemmConfig get_best_gemm_config(uint32_t shape_m, uint32_t shape_n, uint3
 -    int smem_size = get_smem_size(num_stages, shape_k, best_block_m, best_block_n, 128, swap_ab);
 +    if (max_num_stages > 0 && num_stages > max_num_stages) {
 +      continue;
@@ -1277,7 +1277,7 @@ index 65f7df141ec42a26d4da27ba567740fa4a530794..333cb9a89153f187d2b62d73af6269e8
 @@ -1045,0 +1081 @@ class CutlassMoeFCRunner : public CutlassMoeFCRunnerInterface {
 +  float* deepseek_fc2_scales_{};
 diff --git a/flashinfer/fused_moe/core.py b/flashinfer/fused_moe/core.py
-index 4da9974d516dba753cdf6af17d1f669fd3731ec1..4d3974a796409df4888982d5854fd79c8be2d3b5 100644
+index 832c73d17778c09c2a1d9e6c687b53dff3cc7b4d..1f1f2a28e170299d7f4ad32c9ad6d86c68f01bb2 100644
 --- a/flashinfer/fused_moe/core.py
 +++ b/flashinfer/fused_moe/core.py
 @@ -885,0 +886,23 @@ def convert_to_block_layout(input_tensor: torch.Tensor, blockK: int) -> torch.Te

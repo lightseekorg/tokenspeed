@@ -308,7 +308,7 @@ def test_dsa_index_candidates_table_width():
         table = torch.zeros(rows, cols, dtype=torch.int32, device=DEVICE)
         table[: base.shape[0], : base.shape[1]] = base
         pages, positions, lengths = ic.compact_index_pages(
-            table, requests, causal, page
+            table, requests, causal, page, query_group_size=1
         )
         want = torch_dsa_compact_index_pages(
             table.cpu(), requests.cpu(), causal.cpu(), page
@@ -353,12 +353,14 @@ def test_dsa_index_candidates_table_width():
             scores, torch.where(live, score, -float("inf")), rtol=0, atol=0
         )
 
-    # _compact buckets the column range to a power of two; stay in one bucket.
     run(16, 3)
     run(9, 4)
-    with assert_no_triton_compile(ic._compact, ic._mask_scores, ic._gather_candidates):
-        for cols, rows in ((10, 3), (11, 5), (13, 6), (15, 3)):
+    with assert_no_triton_compile(
+        ic._compact_bounded, ic._mask_scores, ic._gather_candidates
+    ):
+        for cols, rows in ((10, 3), (11, 5), (13, 6), (15, 3), (17, 4), (33, 3)):
             run(cols, rows)
+        run(1025, 5)
 
 
 def test_dsa_mark_forced_logits_width():
@@ -1005,6 +1007,29 @@ def test_kpool_dense_scores_width():
             got = run(extra_pools, extra_cols)
             torch.testing.assert_close(got[:, :num_pools], expected, rtol=0, atol=0)
             assert torch.all(got[:, num_pools:] == -float("inf"))
+
+
+def test_kpool_decode_metadata_token_count_and_query_rows():
+    from tokenspeed_kernel.ops.attention.kpool import triton as kpool_triton
+
+    seq_lens = torch.arange(100, 100 + 300, dtype=torch.int32, device=DEVICE)
+
+    def run(requests, q_len):
+        req_ids, causal_lens = kpool_triton._prepare_kpool_decode_metadata(
+            seq_lens, requests * q_len, q_len
+        )
+        tokens = torch.arange(requests * q_len, device=DEVICE)
+        expected_reqs = tokens // q_len
+        expected_lens = seq_lens[expected_reqs] - (q_len - 1) + tokens % q_len
+        assert torch.equal(req_ids, expected_reqs.to(torch.int32))
+        assert torch.equal(causal_lens, expected_lens.clamp_min(0).to(torch.int32))
+
+    run(4, 4)
+    # Draft (one row a request) and verify (K + 1 rows) forwards and every
+    # batch size share the warmed binary.
+    with assert_no_triton_compile(kpool_triton._kpool_decode_metadata_kernel):
+        for requests, q_len in ((1, 1), (3, 4), (17, 6), (300, 1), (64, 8)):
+            run(requests, q_len)
 
 
 def test_compact_kvp_pages_table_width():

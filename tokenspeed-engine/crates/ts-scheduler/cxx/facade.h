@@ -85,6 +85,7 @@ void advance(tokenspeed::Scheduler& scheduler, rust::Slice<const ForwardEvent> e
 void advance_head(tokenspeed::Scheduler& scheduler, rust::Slice<const StorageTickView> ticks,
                   rust::Slice<const StorageCancellationView> cancellations,
                   rust::Slice<const StorageDoneView> done, rust::Slice<const DiskDoneView> disk_done,
+                  bool disk_degraded, rust::Slice<const std::uint64_t> disk_quarantined,
                   rust::Slice<const CacheEvent> cache_events);
 void advance_peer(tokenspeed::Scheduler& scheduler, std::int64_t now_us, rust::Slice<const PeerEventView> events);
 bool release_peer_pin(const std::shared_ptr<tokenspeed::PeerPinRelease>& handle);
@@ -133,6 +134,7 @@ rust::Slice<const std::uint8_t> kv_event_media(const tokenspeed::KvEventBatch& b
 std::int32_t request_token_size(const tokenspeed::Scheduler& scheduler, rust::Str request_id);
 bool can_abort_before_admission(const tokenspeed::Scheduler& scheduler, rust::Str request_id);
 bool defers_decode_state(const tokenspeed::Scheduler& scheduler);
+bool disk_has_quarantined(const tokenspeed::Scheduler& scheduler);
 bool storage_pending(const tokenspeed::Scheduler& scheduler);
 bool storage_current_pending(const tokenspeed::Scheduler& scheduler);
 bool storage_progress_pending(const tokenspeed::Scheduler& scheduler);

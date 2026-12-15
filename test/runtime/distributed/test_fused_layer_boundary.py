@@ -28,29 +28,22 @@ all-reduced by the next dense layer's input norm.
 """
 
 import os
-import socket
 import sys
 
 import pytest
 import torch
-import torch.distributed as dist
-import torch.multiprocessing as mp
 
-sys.path.insert(
-    0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-)
+_TEST_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, _TEST_DIR)  # ``ci_system``
+sys.path.insert(0, os.path.dirname(_TEST_DIR))  # ``test.runtime.*``
+from test.runtime.rank_workers_test_utils import RankWorkers
+
 from ci_system.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=60, suite="runtime-2gpu")
+register_cuda_ci(est_time=60, suite="runtime-2gpu", exclusive_group="process-groups")
 
 WORLD = 2
 HIDDEN = 1024
-
-
-def _open_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("", 0))
-        return s.getsockname()[1]
 
 
 def _rms(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
@@ -131,13 +124,7 @@ def _forward(rank, mapping, layers, x, attn, mlp, norm_weights, fusion):
     return hidden
 
 
-def _worker(rank, port, layers, num_tokens):
-    """One spawned rank: run ``layers`` over ``num_tokens`` in both fusion modes.
-
-    Each rank builds the same random inputs, runs the stack unfused and fused,
-    compares both results with the single-rank fp32 reference and then destroys
-    its process group.
-    """
+def _setup(rank, world_size, rendezvous):
     from tokenspeed.runtime.distributed.mapping import Mapping
     from tokenspeed.runtime.distributed.process_group_manager import (
         process_group_manager as pg_manager,
@@ -145,20 +132,17 @@ def _worker(rank, port, layers, num_tokens):
     from tokenspeed.runtime.utils.env import global_server_args_dict
 
     torch.cuda.set_device(rank)
-    device = torch.device("cuda", rank)
     # Attention and dense TP span both ranks; the MoE runs whole on each.
     mapping = Mapping(
         rank=rank,
-        world_size=WORLD,
-        attn_tp_size=WORLD,
-        dense_tp_size=WORLD,
+        world_size=world_size,
+        attn_tp_size=world_size,
+        dense_tp_size=world_size,
         moe_tp_size=1,
         moe_ep_size=1,
     )
     pg_manager.init_distributed(
-        mapping=mapping,
-        distributed_init_method=f"tcp://localhost:{port}",
-        backend="nccl",
+        mapping=mapping, distributed_init_method=rendezvous, backend="nccl"
     )
     pg_manager.init_process_group(mapping.attn.tp_group)
     global_server_args_dict.update(
@@ -172,6 +156,24 @@ def _worker(rank, port, layers, num_tokens):
         comm_fusion_max_num_tokens=1024,
     )
 
+
+@pytest.fixture(scope="module")
+def ranks(tmp_path_factory):
+    workers = RankWorkers(_setup, tmp_path_factory.mktemp("ranks"), timeout_s=600)
+    yield workers
+    workers.close()
+
+
+def _case(rank, layers, num_tokens):
+    """Run ``layers`` over ``num_tokens`` in both fusion modes on every rank.
+
+    Each rank builds the same random inputs, runs the stack unfused and fused,
+    and compares both results with the single-rank fp32 reference.
+    """
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+
+    mapping = global_server_args_dict["mapping"]
+    device = torch.device("cuda", rank)
     generator = torch.Generator(device=device).manual_seed(0)
     scale = HIDDEN**-0.5
 
@@ -196,7 +198,6 @@ def _worker(rank, port, layers, num_tokens):
             rtol=5e-2,
             msg=lambda detail: f"fusion={fusion}: {detail}",
         )
-    dist.destroy_process_group()
 
 
 # is_moe of each layer.
@@ -206,7 +207,7 @@ def _worker(rank, port, layers, num_tokens):
     ids=["dense_to_moe", "moe_to_dense"],
 )
 @pytest.mark.parametrize("num_tokens", [6, 5, 1])
-def test_fused_boundary_follows_the_producer_layout(layers, num_tokens):
+def test_fused_boundary_follows_the_producer_layout(ranks, layers, num_tokens):
     if torch.cuda.device_count() < WORLD:
         pytest.skip(f"needs {WORLD} GPUs")
-    mp.spawn(_worker, args=(_open_port(), layers, num_tokens), nprocs=WORLD, join=True)
+    ranks.run(WORLD, _case, layers, num_tokens)

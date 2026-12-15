@@ -154,7 +154,7 @@ def test_kpool_decode_forwards_configured_context_bound(monkeypatch) -> None:
     out = torch.empty((5, 2051), dtype=torch.int32)
     lens_out = torch.empty(5, dtype=torch.int32)
 
-    KPoolRuntime(pool_size=4, index_topk=2048).select_decode(
+    KPoolRuntime(pool_size=4, index_topk=2048, tp_group=(0,), tp_rank=0).select_decode(
         query=query,
         weights=weights,
         softmax_scale=0.125,
@@ -507,7 +507,7 @@ def test_nextn_reuses_first_draft_selection_only_when_configured(
 
     attention = model.model.decoder.self_attn
     assert attention.skip_indexer_topk is bool(share_indices)
-    runtime = KPoolRuntime(pool_size=4, index_topk=8)
+    runtime = KPoolRuntime(pool_size=4, index_topk=8, tp_group=(0,), tp_rank=0)
     backend = SimpleNamespace(
         sparse_topk=SparseTopKShare(),
         require_kpool_runtime=lambda: runtime,
@@ -574,6 +574,8 @@ def test_nextn_reuses_first_draft_selection_only_when_configured(
             torch.zeros((1, 16)),
             ctx,
             model.model.decoder.comm_manager,
+            hidden_fp8=None,
+            out=None,
         )
         state = drafter._extract_dsa_topk(state)
         expected_selection = 10 if share_indices else 10 * (step + 1)

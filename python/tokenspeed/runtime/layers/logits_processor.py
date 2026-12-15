@@ -65,6 +65,7 @@ from tokenspeed.runtime.distributed.comm_ops import (
     all_gather_single,
     all_reduce,
     all_to_all_transpose,
+    prepare_shard_exchange,
     token_all_gather,
     token_all_gather_rows,
 )
@@ -164,13 +165,43 @@ def _dist_argmax_vetoed() -> bool:
     )
 
 
-def prepare_logits_communication(model: nn.Module) -> None:
-    """Prepare distributed argmax for registered head/processor pairs.
+def prepare_logits_exchanges(model: nn.Module, *, max_tokens: int) -> None:
+    """Budget gate-independent head exchanges before KV-cache sizing.
 
-    Traverse the loaded model after shared heads and sampling configuration
-    are wired. Nested language models and draft models use the same boundary;
-    models without a logits processor have no communication to prepare.
+    Args:
+        model: Loaded target or draft, including nested language models.
+        max_tokens: Maximum local logits rows exchanged in a decode step.
     """
+    for owner in model.modules():
+        processor = owner._modules.get("logits_processor")
+        if isinstance(processor, LogitsProcessor):
+            if processor.dp_lm_head_tp and processor._row_replicas == 1:
+                from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+                    initialize_communication,
+                )
+
+                initialize_communication(
+                    functools.partial(
+                        prepare_shard_exchange,
+                        processor.tp_group,
+                        owner.lm_head.num_embeddings_per_partition * processor.tp_size,
+                        max_tokens,
+                        torch.bfloat16,
+                    )
+                )
+
+
+def prepare_logits_communication(model: nn.Module, *, max_tokens: int) -> None:
+    """Prepare exchanges and argmax after the sampling configuration is wired.
+
+    Args:
+        model: Loaded target or draft, including nested language models.
+        max_tokens: Maximum local logits rows exchanged in a decode step.
+
+    Exchanges prepared before KV sizing reuse their storage. Argmax state
+    is resolved only after sampling determines whether it will be used.
+    """
+    prepare_logits_exchanges(model, max_tokens=max_tokens)
     for owner in model.modules():
         processor = owner._modules.get("logits_processor")
         if isinstance(processor, LogitsProcessor):
@@ -357,13 +388,10 @@ class LogitsProcessor(nn.Module):
     ):
         """``tp_*`` describe the group ``lm_head`` is vocab-sharded over.
 
-        ``dp_lm_head_tp`` selects the layout where that group's ranks are
-        data-parallel for attention. ``attn_tp_size`` describes replicated
-        rows within each attention TP group: each DP slot is gathered once
-        before the logits GEMM and full-vocab logits returned to its peers.
-        This layout requires ``skip_all_gather`` because it uses a dedicated
-        vocab exchange. With ``dp_lm_head_tp=False``, every rank of the head
-        group holds the same rows.
+        ``dp_lm_head_tp`` marks a vocabulary-sharded head under attention DP.
+        Ranks in the same attention TP group already have the same input rows.
+        A head spanning multiple DP replicas gathers their rows before the
+        GEMM. Both layouts set ``skip_all_gather`` to use their own exchange.
         """
         super().__init__()
         self.config = config
@@ -444,6 +472,14 @@ class LogitsProcessor(nn.Module):
         # Global token id of this rank's first vocabulary column when the
         # sampled rows stay vocab-sharded; see keep_sampled_logits_vocab_sharded.
         self._sampled_shard_start: int | None = None
+        # When enabled by a sampler that reads zero-copy 3-D
+        # ``[rows, tp_size, vocab_shard]`` logits directly, decode
+        # ``all_to_all_transpose`` skips the materializing transpose copy.
+        self._allow_untransposed_decode_logits: bool = False
+
+    def allow_untransposed_decode_logits(self, enabled: bool = True) -> None:
+        """Allow decode LM-head all-to-all to return zero-copy 3-D logits."""
+        self._allow_untransposed_decode_logits = bool(enabled)
 
     def require_full_vocab_logits(self) -> None:
         """Turn the fused draft argmax off so every forward returns full-vocab logits.
@@ -586,10 +622,20 @@ class LogitsProcessor(nn.Module):
                 lm_head_tp_row_counts=None,
                 local_dp_rows=None,
                 require_full_vocab=False,
+                is_decode=False,
             ),
         )
 
+    @property
+    def dp_sampling_replicated_head(self) -> bool:
+        """Whether batch-DP verification can split rows before the head GEMM."""
+        return self.skip_all_gather and not self.dp_lm_head_tp
+
     def configure_dp_logits_layout(self, runtime: DpSamplingRuntimeConfig) -> None:
+        if self.dp_lm_head_tp and self.tp_size != self.attn_tp_size:
+            raise ValueError(
+                "DP sampling requires aligned attention and LM head TP groups"
+            )
         if (
             not runtime.enabled
             or runtime.topology is None
@@ -1061,6 +1107,11 @@ class LogitsProcessor(nn.Module):
             hidden_states=hidden_states_to_store,
             logits_layout_plan=logits_layout_plan,
             vocab_shard=vocab_shard,
+            untransposed_vocab_size=(
+                self.config.vocab_size
+                if sampled_logits is not None and sampled_logits.ndim == 3
+                else None
+            ),
             input_token_logprobs=input_token_logprobs,
             input_top_logprobs_val=None if input_top is None else input_top[0],
             input_top_logprobs_idx=None if input_top is None else input_top[1],
@@ -1323,13 +1374,17 @@ class LogitsProcessor(nn.Module):
             return kernel_mm(cast_hidden, lm_head.weight)
         if self._use_fused_lm_head:
             return _lm_head_matmul(cast_hidden, lm_head.weight)
-        return torch.matmul(cast_hidden, lm_head.weight.T)
+        return self._dense_logits_matmul(cast_hidden, lm_head.weight)
+
+    def _dense_logits_matmul(self, hidden_states: torch.Tensor, weight: torch.Tensor):
+        """Dense vocabulary projection after quantized and bitwise plans are resolved."""
+        return torch.matmul(hidden_states, weight.T)
 
     def _get_logits(
         self,
         hidden_states: torch.Tensor,
         lm_head: VocabParallelEmbedding,
-        logits_metadata: LogitsMetadata,
+        logits_metadata: LogitsMetadata | None,
         embedding_bias: torch.Tensor | None = None,
         plan: LogitsLayoutPlan | None = None,
         *,
@@ -1338,6 +1393,10 @@ class LogitsProcessor(nn.Module):
         """Get logits from hidden_states.
 
         Args:
+            logits_metadata: Forward metadata for the step, or ``None`` when
+                projecting rows directly without a forward context (treated as
+                not-decode; valid only when the ``dp_lm_head_tp`` row-count
+                exchange is inactive).
             require_full_vocab: The caller reads the whole distribution of
                 every row and keeps the tensor across further device work
                 (prompt logprobs). Under TP this disables two shortcuts the
@@ -1363,13 +1422,16 @@ class LogitsProcessor(nn.Module):
             lm_head_tp_row_counts,
             local_dp_rows=local_dp_rows,
             require_full_vocab=require_full_vocab,
+            is_decode=(
+                logits_metadata is not None and logits_metadata.forward_mode.is_decode()
+            ),
         )
 
     def _compute_logits(
         self,
         hidden_states: torch.Tensor,
         lm_head: VocabParallelEmbedding,
-        logits_metadata: LogitsMetadata,
+        logits_metadata: LogitsMetadata | None,
         *,
         embedding_bias: torch.Tensor | None,
         plan: LogitsLayoutPlan | None,
@@ -1382,7 +1444,7 @@ class LogitsProcessor(nn.Module):
                 "configured with dp_sampling"
             )
 
-        if dp_sampling and self.skip_all_gather:
+        if dp_sampling and self.dp_sampling_replicated_head:
             if self._logits_layout_executor is None:
                 raise RuntimeError(
                     "dp_sampling logits layout executor is not configured"
@@ -1393,14 +1455,16 @@ class LogitsProcessor(nn.Module):
 
         lm_head_tp_row_counts: list[int] | None = None
         local_dp_rows: slice | None = None
-        if self.dp_lm_head_tp:
-            if dp_sampling:
-                raise RuntimeError("dp_lm_head_tp cannot combine with DP sampling")
+        if self.dp_lm_head_tp and not dp_sampling:
             if self._row_replicas == self.tp_size:
                 # The head stays within one attention TP group. Every peer
                 # already owns the same hidden rows; no input exchange is needed.
                 local_dp_rows = slice(0, hidden_states.shape[0])
             else:
+                if logits_metadata is None:
+                    raise RuntimeError(
+                        "dp_lm_head_tp row-count exchange requires logits_metadata"
+                    )
                 lm_head_tp_row_counts = self._lm_head_tp_row_counts(
                     hidden_states, logits_metadata
                 )
@@ -1484,6 +1548,7 @@ class LogitsProcessor(nn.Module):
             lm_head_tp_row_counts,
             local_dp_rows=local_dp_rows,
             require_full_vocab=False,
+            is_decode=False,
         )
         # A DP fallback has already gathered the full vocabulary. Never apply
         # the prepared distributed argmax to these DP-local, unrelated rows.
@@ -1498,6 +1563,7 @@ class LogitsProcessor(nn.Module):
         *,
         local_dp_rows: slice | None,
         require_full_vocab: bool,
+        is_decode: bool,
     ) -> torch.Tensor:
         """Whole scaled, softcapped rows from this rank's raw head logits.
 
@@ -1526,10 +1592,32 @@ class LogitsProcessor(nn.Module):
         elif lm_head_tp_row_counts is not None:
             # [T_full, V / W] -> [T_own, V]: this rank's rows with every
             # rank's vocab shard, in rank order like the plain all-gather.
-            logits = all_to_all_transpose(
-                logits, self.tp_group, input_split_sizes=lm_head_tp_row_counts
+            keep_3d = (
+                is_decode
+                and self._allow_untransposed_decode_logits
+                and not require_full_vocab
+                and not self.final_logit_softcapping
+                and not self.do_argmax
+                and logits.dtype in (torch.bfloat16, torch.float32)
+                and self.tp_size > 1
+                and logits.shape[0] > 0
             )
-        elif dp_sampling and not self.skip_all_gather:
+            if keep_3d:
+                logits = all_to_all_transpose(
+                    logits,
+                    self.tp_group,
+                    input_split_sizes=lm_head_tp_row_counts,
+                    return_untransposed=True,
+                )
+                if logits.ndim == 3:
+                    return logits
+            else:
+                logits = all_to_all_transpose(
+                    logits,
+                    self.tp_group,
+                    input_split_sizes=lm_head_tp_row_counts,
+                )
+        elif dp_sampling and not self.dp_sampling_replicated_head:
             if self._logits_layout_executor is None:
                 raise RuntimeError(
                     "dp_sampling logits layout executor is not configured"

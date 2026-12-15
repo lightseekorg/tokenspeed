@@ -209,6 +209,37 @@ def _estimate_series(
     return CudagraphSeriesEstimate(max(first, 0) + sum(observed), unsampled)
 
 
+def graph_samples(
+    samples: Mapping[str, Sequence[int]],
+    default_pool_samples: Mapping[str, Sequence[int]],
+) -> dict[str, list[int]]:
+    """Each ladder's readings, net of the allocator's default pool after its first.
+
+    Default-pool segments that eager blocks pin across captures are no
+    graph's memory; a ladder's first capture keeps them, since it creates the
+    graph pool (docs/design/unified_path.md).
+
+    Args:
+        samples: Driver-memory deltas per ladder, in capture order.
+        default_pool_samples: The default pool's growth over the same captures.
+
+    Returns:
+        The readings ``estimate_cudagraph_memory`` prices, per ladder.
+    """
+    return {
+        name: [
+            readings[0],
+            *(
+                taken - pooled
+                for taken, pooled in zip(
+                    readings[1:], default_pool_samples[name][1:], strict=True
+                )
+            ),
+        ]
+        for name, readings in samples.items()
+    }
+
+
 def estimate_cudagraph_memory(
     samples: Mapping[str, Sequence[int]],
     ladders: Mapping[str, CapturedLadder],
@@ -330,7 +361,9 @@ def probe_cudagraph_memory(
     executor.capture_graphs(entries=PROBE_ENTRIES_PER_LADDER, observer=observer)
 
     ladders = _ladders(executor, PROBE_ENTRIES_PER_LADDER)
-    estimate = estimate_cudagraph_memory(observer.samples, ladders)
+    estimate = estimate_cudagraph_memory(
+        graph_samples(observer.samples, observer.default_pool_samples), ladders
+    )
     # A net release over startup never lowers the reserve below the graphs' projection.
     startup = max(startup_resident_bytes, 0)
     reserve = _hungriest_rank(

@@ -43,8 +43,9 @@
 #include "cache/coordinator/flat_hash_map.h"
 #include "cache/coordinator/group_geometry.h"
 #include "cache/coordinator/gds_planner.h"
-#include "cache/coordinator/shadow_occupancy.h"
+#include "cache/coordinator/parent_fit_eviction.h"
 #include "cache/coordinator/planned_eviction.h"
+#include "cache/coordinator/shadow_occupancy.h"
 #include "cache/core/block_placement_demand.h"
 #include "core/profile_span.h"
 #include "utils.h"
@@ -185,10 +186,11 @@ public:
           publication_{publication} {}
 
     // The returned victim members use result_resource, which outlives the result.
-    std::optional<AdmissionDecisions> Plan(std::pmr::memory_resource* result_resource) const {
+    std::optional<AdmissionDecisions> Plan(std::pmr::memory_resource* result_resource,
+                                           CacheCoordinator::AdmissionShortfall* admission_shortfall = nullptr) const {
         AdmissionCapacity capacity = buildCapacity();
         AdmissionSelectionState selection{store_, result_resource};
-        if (!fitWithEviction(capacity.block_demands, selection)) {
+        if (!fitWithEviction(capacity.block_demands, selection, admission_shortfall)) {
             return std::nullopt;
         }
         // Assign the pairs against the space left by the final victim set.
@@ -211,8 +213,8 @@ protected:
     using VictimCandidate = CacheEvictionCandidates::Candidate;
     using NodeEntry = CacheStore::NodeEntry;
 
-    bool fitWithEviction(std::span<const BlockPlacementDemand> block_demands,
-                         AdmissionSelectionState& selection) const {
+    bool fitWithEviction(std::span<const BlockPlacementDemand> block_demands, AdmissionSelectionState& selection,
+                         CacheCoordinator::AdmissionShortfall* admission_shortfall = nullptr) const {
         ProfileSpan profile_span{"AdmissionPlanner::fitWithEviction"};
         // Existing local holes plus empty parents are the zero-eviction
         // capacity. Do not discard cache merely to make placement denser: a
@@ -222,7 +224,7 @@ protected:
         if (selection.eviction_plan.Fits(block_demands)) {
             return true;
         }
-        if (!couldFitAfterEviction(block_demands)) {
+        if (!couldFitAfterEviction(block_demands, admission_shortfall)) {
             return false;
         }
 
@@ -232,7 +234,13 @@ protected:
         if (store_.UsesGds() && store_.NumStateGroups() > 0) {
             auto eviction =
                 PlanGdsEviction(store_, constraints, block_demands, selection.eviction_plan, selection.member_resource);
-            if (!eviction) return false;
+            if (!eviction) {
+                if (admission_shortfall != nullptr) {
+                    *admission_shortfall =
+                        CacheCoordinator::AdmissionShortfall{.shared = true, .l1_mapped_host = false};
+                }
+                return false;
+            }
             selection.eviction = std::move(*eviction);
             return true;
         }
@@ -243,8 +251,43 @@ protected:
                 selection.eviction_plan.Minimize(std::move(selection.eviction.victims), block_demands);
             return true;
         }
-        CacheEvictionCandidates candidates{groups_, pool_, device_aging_};
-        if (!couldFitAfterReleasingCandidates(candidates, constraints, block_demands)) {
+        std::vector<std::uint32_t> active_groups;
+        std::vector<std::uint32_t> active_l1_mapped_host_groups;
+        bool shared_short = true;
+        bool include_state_aging = false;
+        bool any_l1_mapped_host_reclaim = false;
+        if (pool_.HasL1MappedHostGroups()) {
+            shared_short = selection.eviction_plan.SharedParentShortfall(block_demands) > 0;
+            for (std::size_t i = 0; i < groups_.size(); ++i) {
+                const auto group_id = static_cast<std::uint32_t>(i);
+                if (pool_.IsL1MappedHostGroup(group_id) &&
+                    selection.eviction_plan.L1MappedHostGroupShortfall(group_id, block_demands[i]) > 0) {
+                    active_l1_mapped_host_groups.push_back(group_id);
+                }
+            }
+            const bool any_l1_mapped_host_short = !active_l1_mapped_host_groups.empty();
+            active_groups.reserve(groups_.size());
+            for (std::size_t i = 0; i < groups_.size(); ++i) {
+                const auto group_id = static_cast<std::uint32_t>(i);
+                if (pool_.IsL1MappedHostGroup(group_id)) {
+                    if (selection.eviction_plan.L1MappedHostGroupShortfall(group_id, block_demands[i]) > 0) {
+                        active_groups.push_back(group_id);
+                    }
+                } else if (shared_short || (evicts_segments_ && any_l1_mapped_host_short && store_.GroupIsState(i))) {
+                    active_groups.push_back(group_id);
+                    include_state_aging = include_state_aging || store_.GroupIsState(i);
+                }
+            }
+            any_l1_mapped_host_reclaim =
+                std::ranges::any_of(constraints.request_reclaim_candidates,
+                                    [&](const VictimCandidate& c) { return pool_.IsL1MappedHostGroup(c.group_id); });
+        }
+        CacheEvictionCandidates candidates =
+            pool_.HasL1MappedHostGroups()
+                ? CacheEvictionCandidates{groups_, active_groups, pool_,
+                                          include_state_aging ? device_aging_ : CheckpointAging{}}
+                : CacheEvictionCandidates{groups_, pool_, device_aging_};
+        if (!couldFitAfterReleasingCandidates(candidates, constraints, block_demands, admission_shortfall)) {
             return false;
         }
         // Room for the blocks the free slots lack, about what the selected
@@ -265,9 +308,12 @@ protected:
         std::size_t next_retry_segment = 0;
         const bool fits = selection.eviction_plan.SelectUntilFits(block_demands, [&] {
             while (true) {
+                const std::span<const VictimCandidate> reclaim_candidates =
+                    pool_.HasL1MappedHostGroups() && !evicts_segments_ && !shared_short && !any_l1_mapped_host_reclaim
+                        ? std::span<const VictimCandidate>{}
+                        : std::span<const VictimCandidate>{constraints.request_reclaim_candidates};
                 std::optional<VictimCandidate> candidate = candidates.Next(
-                    constraints.request_reclaim_candidates, constraints.protected_locations,
-                    constraints.request_reclaim_locations,
+                    reclaim_candidates, constraints.protected_locations, constraints.request_reclaim_locations,
                     [&](CacheBlockLocation location) { return selection.set_member_by_location.contains(location); });
                 if (!candidate && next_deferred_shared_page < selection.deferred_shared_pages.size()) {
                     // The candidates ran out before the demand fits, and pages two
@@ -332,11 +378,54 @@ protected:
                 }
                 reclaim_selection_changed =
                     takeVictimSet(std::move(*expanded), candidate->location, selection) || reclaim_selection_changed;
+                if (pool_.HasL1MappedHostGroups()) {
+                    if (!active_l1_mapped_host_groups.empty()) {
+                        std::erase_if(active_l1_mapped_host_groups, [&](std::uint32_t group_id) {
+                            if (selection.eviction_plan.L1MappedHostGroupShortfall(group_id, block_demands[group_id]) ==
+                                0) {
+                                candidates.DisableGroup(group_id);
+                                return true;
+                            }
+                            return false;
+                        });
+                    }
+                    if (shared_short && !active_l1_mapped_host_groups.empty() &&
+                        (evicts_segments_ || !pool_.IsL1MappedHostGroup(candidate->group_id)) &&
+                        selection.eviction_plan.SharedParentShortfall(block_demands) == 0) {
+                        shared_short = false;
+                        for (const std::uint32_t group_id : active_groups) {
+                            if (!pool_.IsL1MappedHostGroup(group_id) &&
+                                (!evicts_segments_ || !store_.GroupIsState(group_id))) {
+                                candidates.DisableGroup(group_id);
+                            }
+                        }
+                        if (!evicts_segments_) {
+                            candidates.DisableAging();
+                        }
+                    }
+                }
                 return true;
             }
         });
 
-        if (!fits) return false;
+        if (!fits) {
+            if (admission_shortfall != nullptr) {
+                bool l1_mapped_host_short = false;
+                for (std::size_t i = 0; i < groups_.size(); ++i) {
+                    const auto group_id = static_cast<std::uint32_t>(i);
+                    if (pool_.IsL1MappedHostGroup(group_id) &&
+                        selection.eviction_plan.L1MappedHostGroupShortfall(group_id, block_demands[i]) > 0) {
+                        l1_mapped_host_short = true;
+                        break;
+                    }
+                }
+                *admission_shortfall = CacheCoordinator::AdmissionShortfall{
+                    .shared = selection.eviction_plan.SharedParentShortfall(block_demands) > 0,
+                    .l1_mapped_host = l1_mapped_host_short,
+                };
+            }
+            return false;
+        }
         selection.eviction.victims =
             selection.eviction_plan.Minimize(std::move(selection.eviction.victims), block_demands);
         return true;
@@ -410,12 +499,12 @@ protected:
     // Once the segment rules and their retries have nothing left to offer, a
     // subclass may go on with candidates of its own, expanded its own way
     // (LoneRequestPlanner, lone_request_admission.cpp). This planner stops there.
-    virtual std::optional<VictimCandidate> nextCandidatePastSegments(AdmissionSelectionState& selection) const {
+    virtual std::optional<VictimCandidate> nextCandidatePastSegments(AdmissionSelectionState& /*selection*/) const {
         return std::nullopt;
     }
     virtual std::optional<ExpandedVictimSet> expandCandidatePastSegments(
-        const VictimCandidate& candidate, const AdmissionCandidateConstraints& constraints,
-        AdmissionSelectionState& selection) const {
+        const VictimCandidate& /*candidate*/, const AdmissionCandidateConstraints& /*constraints*/,
+        AdmissionSelectionState& /*selection*/) const {
         _assert(false, "a planner that offers no candidates past the segment rules expands none");
         return std::nullopt;
     }
@@ -951,8 +1040,10 @@ protected:
         return allocation;
     }
 
-    bool couldFitAfterEviction(std::span<const BlockPlacementDemand> block_demands) const {
+    bool couldFitAfterEviction(std::span<const BlockPlacementDemand> block_demands,
+                               CacheCoordinator::AdmissionShortfall* shortfall = nullptr) const {
         std::int64_t parents_needed = 0;
+        bool l1_mapped_host_short = false;
         for (std::size_t i = 0; i < groups_.size(); ++i) {
             const std::int64_t need = block_demands[i].TotalBlocks();
             // Only this step's released input or newly expired window slots
@@ -975,6 +1066,15 @@ protected:
             const std::int64_t removable =
                 static_cast<std::int64_t>(groups_[i].Index().PotentiallyEvictableEntries(pool_)) + request_reclaim;
             const std::int64_t excess = need - pool_.NumFreeSlots(static_cast<std::uint32_t>(i)) - removable;
+            if (pool_.IsL1MappedHostGroup(static_cast<std::uint32_t>(i))) [[unlikely]] {
+                if (excess > 0) {
+                    if (shortfall == nullptr) {
+                        return false;
+                    }
+                    l1_mapped_host_short = true;
+                }
+                continue;
+            }
             const std::int64_t packing = pool_.Packing(static_cast<std::uint32_t>(i));
             // Existing holes cannot move to another group by themselves.
             // Emptying any parent requires releasing at least the smallest
@@ -984,7 +1084,14 @@ protected:
             parents_needed +=
                 excess > 0 ? (excess + packing - 1) / packing : -std::min((-excess) / packing, parents_reclaimable);
         }
-        return parents_needed <= pool_.NumEmptyLcmBlocks();
+        const bool shared_short = parents_needed > pool_.NumEmptyLcmBlocks();
+        if (shortfall != nullptr && (shared_short || l1_mapped_host_short)) {
+            *shortfall = CacheCoordinator::AdmissionShortfall{
+                .shared = shared_short,
+                .l1_mapped_host = l1_mapped_host_short,
+            };
+        }
+        return !shared_short && !l1_mapped_host_short;
     }
 
     // Ignore segment restrictions, but preserve actual parent occupancy and
@@ -993,23 +1100,97 @@ protected:
     // by themselves, so test those before visiting the cache's available index.
     bool couldFitAfterReleasingCandidates(CacheEvictionCandidates& candidates,
                                           const AdmissionCandidateConstraints& constraints,
-                                          std::span<const BlockPlacementDemand> block_demands) const {
+                                          std::span<const BlockPlacementDemand> block_demands,
+                                          CacheCoordinator::AdmissionShortfall* shortfall = nullptr) const {
         ShadowOccupancy maximum{pool_, groups_};
         for (const VictimCandidate& candidate : constraints.request_reclaim_candidates) {
             maximum.Remove(candidate.group_id, candidate.location);
         }
-        // The fit is asked again only once enough blocks have left to close
-        // the shortfall (ShadowOccupancy::ParentShortfall): at most once
-        // before an epoch's end and once at it, never in an epoch too short
-        // to complete the fit. The walk thus usually stops releasing at the
-        // block that completes the fit; that block's epoch is still read
-        // whole.
-        std::int64_t removals_until_fit = maximum.ParentShortfall(block_demands);
-        if (removals_until_fit == 0) {
+        if (!pool_.HasL1MappedHostGroups()) {
+            // The fit is asked again only once enough blocks have left to close
+            // the shortfall (ShadowOccupancy::ParentShortfall): at most once
+            // before an epoch's end and once at it, never in an epoch too short
+            // to complete the fit. The walk thus usually stops releasing at the
+            // block that completes the fit; that block's epoch is still read
+            // whole.
+            std::int64_t removals_until_fit = maximum.ParentShortfall(block_demands);
+            if (removals_until_fit == 0) {
+                return true;
+            }
+            const bool fit = candidates.PreScanUntil(
+                [&](std::uint32_t group_id, std::span<const PrefixCacheIndex::EvictionCandidate> entries) {
+                    bool asked = false;
+                    for (const auto& entry : entries) {
+                        if (constraints.protected_locations.contains(entry.location) ||
+                            constraints.request_reclaim_locations.contains(entry.location)) {
+                            continue;
+                        }
+                        maximum.Remove(group_id, entry.location);
+                        if (removals_until_fit > 0) {
+                            --removals_until_fit;
+                        }
+                        if (removals_until_fit == 0 && !asked) {
+                            asked = true;
+                            removals_until_fit = maximum.ParentShortfall(block_demands);
+                            if (removals_until_fit == 0) {
+                                return true;
+                            }
+                        }
+                    }
+                    if (removals_until_fit == 0) {
+                        removals_until_fit = maximum.ParentShortfall(block_demands);
+                    }
+                    return removals_until_fit == 0;
+                });
+            if (!fit && shortfall != nullptr) {
+                *shortfall = CacheCoordinator::AdmissionShortfall{.shared = true, .l1_mapped_host = false};
+            }
+            return fit;
+        }
+
+        // Mixed pool path: track shared LCM shortfall and each L1 mapped host
+        // group's shortfall separately so PreScanUntil advances immediately
+        // once the current group's pool has enough capacity.
+        std::int64_t shared_shortfall = maximum.SharedParentShortfall(block_demands);
+        std::vector<std::int64_t> l1_mapped_host_shortfall(groups_.size(), 0);
+        std::size_t unsatisfied_l1_mapped_host = 0;
+        for (std::size_t i = 0; i < groups_.size(); ++i) {
+            const auto group_id = static_cast<std::uint32_t>(i);
+            if (!pool_.IsL1MappedHostGroup(group_id)) {
+                continue;
+            }
+            l1_mapped_host_shortfall[i] = maximum.L1MappedHostGroupShortfall(group_id, block_demands[i]);
+            if (l1_mapped_host_shortfall[i] > 0) {
+                ++unsatisfied_l1_mapped_host;
+            }
+        }
+        if (shared_shortfall == 0 && unsatisfied_l1_mapped_host == 0) {
             return true;
         }
-        return candidates.PreScanUntil(
+        const bool fit = candidates.PreScanUntil(
             [&](std::uint32_t group_id, std::span<const PrefixCacheIndex::EvictionCandidate> entries) {
+                if (pool_.IsL1MappedHostGroup(group_id)) {
+                    std::int64_t& group_shortfall = l1_mapped_host_shortfall[group_id];
+                    for (const auto& entry : entries) {
+                        if (constraints.protected_locations.contains(entry.location) ||
+                            constraints.request_reclaim_locations.contains(entry.location)) {
+                            continue;
+                        }
+                        maximum.Remove(group_id, entry.location);
+                        if (group_shortfall <= 0) {
+                            continue;
+                        }
+                        --group_shortfall;
+                        if (group_shortfall == 0) {
+                            --unsatisfied_l1_mapped_host;
+                            return shared_shortfall == 0 && unsatisfied_l1_mapped_host == 0
+                                       ? CacheEvictionCandidates::PreScanAction::kFit
+                                       : CacheEvictionCandidates::PreScanAction::kNextGroup;
+                        }
+                    }
+                    return group_shortfall == 0 ? CacheEvictionCandidates::PreScanAction::kNextGroup
+                                                : CacheEvictionCandidates::PreScanAction::kContinue;
+                }
                 bool asked = false;
                 for (const auto& entry : entries) {
                     if (constraints.protected_locations.contains(entry.location) ||
@@ -1017,154 +1198,77 @@ protected:
                         continue;
                     }
                     maximum.Remove(group_id, entry.location);
-                    if (removals_until_fit > 0) {
-                        --removals_until_fit;
+                    if (shared_shortfall > 0) {
+                        --shared_shortfall;
                     }
-                    if (removals_until_fit == 0 && !asked) {
+                    if (shared_shortfall == 0 && !asked) {
                         asked = true;
-                        removals_until_fit = maximum.ParentShortfall(block_demands);
-                        if (removals_until_fit == 0) {
-                            return true;
+                        shared_shortfall = maximum.SharedParentShortfall(block_demands);
+                        if (shared_shortfall == 0) {
+                            return unsatisfied_l1_mapped_host == 0 ? CacheEvictionCandidates::PreScanAction::kFit
+                                                                   : CacheEvictionCandidates::PreScanAction::kNextGroup;
                         }
                     }
                 }
-                if (removals_until_fit == 0) {
-                    removals_until_fit = maximum.ParentShortfall(block_demands);
+                if (shared_shortfall == 0) {
+                    shared_shortfall = maximum.SharedParentShortfall(block_demands);
                 }
-                return removals_until_fit == 0;
+                if (shared_shortfall == 0) {
+                    return unsatisfied_l1_mapped_host == 0 ? CacheEvictionCandidates::PreScanAction::kFit
+                                                           : CacheEvictionCandidates::PreScanAction::kNextGroup;
+                }
+                return CacheEvictionCandidates::PreScanAction::kContinue;
+            },
+            [&](std::uint32_t group_id) {
+                if (pool_.IsL1MappedHostGroup(group_id)) {
+                    return l1_mapped_host_shortfall[group_id] > 0;
+                }
+                return shared_shortfall > 0;
             });
+        if (!fit && shortfall != nullptr) {
+            *shortfall = CacheCoordinator::AdmissionShortfall{
+                .shared = shared_shortfall > 0,
+                .l1_mapped_host = unsatisfied_l1_mapped_host > 0,
+            };
+        }
+        return fit;
     }
 
     // The candidates the walk in fitWithEviction would select up to the
     // demand's first fit, less those that cannot change what it keeps; or
     // nullopt where that is not shown here, and the walk runs instead.
     //
-    // A demand some uncached group (a replayable window, say) cannot place in
-    // its holes needs empty parents, and a parent of a cached group empties
-    // only once the walk reaches its newest entry: with the epochs mixed in
-    // every parent, that is most of the cache. Each tracked parent's newest
-    // epoch gives that point directly (EmptiableParents). The
-    // walk's fit holds first at the event F where the demand fits with every
-    // cached group's own holes taken as enough -- a parent emptying, or a
-    // request reclaim -- once each cached group's oldest candidates outside
-    // the parents emptied by F (Q) give it the holes it lacks, all before F.
-    // Then the walk selects exactly what this returns plus cached entries
-    // outside those parents and newer than Q, which only add holes no group
-    // still needs: no fit and no Minimize decision changes with them, and
-    // Minimize restores every one. Without segments every candidate leaves
-    // alone; State groups rank by checkpoint aging, which a parent's epoch
-    // does not give, so either keeps the walk.
+    // A demand that needs empty parents or holes in specific groups reaches
+    // its first fit by merging three streams in exact Before order
+    // (PlanParentFitEviction): non-State tracked parents emptying at their
+    // newest entry (EmptiableParents), State groups plus request reclaims on
+    // the ordinary checkpoint-aging traversal, and per-group hole cursors only
+    // for non-State cached groups that still need holes. Every omitted entry
+    // is a non-emptying entry of a non-State group that already has enough
+    // holes from earlier entries, so no fit and no Minimize decision changes
+    // with it, and Minimize restores every one. Without segment eviction every
+    // candidate leaves alone; segment eviction keeps the walk.
     //
     // Virtual so that a test can compare the selection with the walk; an
     // override returns nullopt or this function's result.
     virtual std::optional<std::vector<VictimCandidate>> candidatesThroughParentFit(
         std::span<const BlockPlacementDemand> block_demands, const AdmissionCandidateConstraints& constraints) const {
         ProfileSpan profile_span{"AdmissionPlanner::candidatesThroughParentFit"};
-        if (evicts_segments_ || store_.NumStateGroups() > 0) {
+        if (evicts_segments_) {
             return std::nullopt;
         }
-        // The demand with the cached groups' share dropped: what must fit
-        // when their holes are taken as enough.
-        std::vector<bool> cached(groups_.size(), false);
-        std::vector<BlockPlacementDemand> uncached_demands(block_demands.begin(), block_demands.end());
-        for (std::size_t i = 0; i < groups_.size(); ++i) {
-            const PrefixCacheIndex& index = groups_[i].Index();
-            if (index.NumEntries(pool_) == 0) {
-                continue;
-            }
-            if (index.EntriesByParent(pool_).empty()) {
-                return std::nullopt;
-            }
-            cached[i] = true;
-            uncached_demands[i] = BlockPlacementDemand{
-                .blocks_by_bucket = std::vector<std::int64_t>(block_demands[i].blocks_by_bucket.size(), 0)};
-        }
-        // A reclaim in a cached group would take holes from it as Minimize
-        // restores it. Checking the candidates covers every reclaim location
-        // (EmptiableParents does not filter them) only while the two match
-        // one to one (BuildAdmissionCandidateConstraints).
-        _assert(constraints.request_reclaim_locations.size() == constraints.request_reclaim_candidates.size(),
-                "every request reclaim location has its candidate");
-        if (std::ranges::any_of(constraints.request_reclaim_candidates,
-                                [&](const VictimCandidate& candidate) { return cached[candidate.group_id]; })) {
+        const ParentFitOutcome outcome =
+            PlanParentFitEviction(store_, pool_, block_demands, device_aging_, constraints.protected_locations,
+                                  constraints.request_reclaim_candidates, constraints.request_reclaim_locations,
+                                  /*expand_state_siblings=*/false);
+        if (outcome.status != ParentFitStatus::kFit) {
             return std::nullopt;
         }
-        ShadowOccupancy shadow{pool_, groups_};
-        if (shadow.Fits(uncached_demands)) {
-            // Only cached holes are short: the walk ends within the oldest entries.
-            return std::nullopt;
-        }
-
-        // Events in walk order until the demand fits on the uncached groups.
         std::vector<VictimCandidate> through_fit;
-        // By LCM block id: the parents the events emptied.
-        std::vector<bool> emptied(static_cast<std::size_t>(pool_.NumLcmBlocks()) + 1, false);
-        CacheEvictionCandidates::EmptiableParents parents{groups_, cached, pool_, constraints.protected_locations};
-        std::size_t next_reclaim = 0;
-        std::optional<VictimCandidate> fit;
-        while (!fit) {
-            const std::span<const VictimCandidate> children = parents.Earliest();
-            const VictimCandidate* reclaim = next_reclaim < constraints.request_reclaim_candidates.size()
-                                                 ? &constraints.request_reclaim_candidates[next_reclaim]
-                                                 : nullptr;
-            if (!children.empty() &&
-                (reclaim == nullptr || CacheEvictionCandidates::Before(children.back(), *reclaim))) {
-                for (const VictimCandidate& child : children) {
-                    shadow.Remove(child.group_id, child.location);
-                    through_fit.push_back(child);
-                }
-                emptied[static_cast<std::size_t>(children.back().location.lcm_block_id)] = true;
-                if (shadow.Fits(uncached_demands)) {
-                    fit = children.back();
-                }
-                parents.PopEarliest();
-            } else if (reclaim != nullptr) {
-                shadow.Remove(reclaim->group_id, reclaim->location);
-                through_fit.push_back(*reclaim);
-                ++next_reclaim;
-                if (shadow.Fits(uncached_demands)) {
-                    fit = *reclaim;
-                }
-            } else {
-                return std::nullopt;
-            }
+        through_fit.reserve(outcome.eviction.entries.size());
+        for (const ParentFitEviction::Entry& entry : outcome.eviction.entries) {
+            through_fit.push_back(entry.trigger);
         }
-
-        // Q: each cached group's oldest candidates outside the emptied
-        // parents, until its holes are enough; all must precede the fit.
-        std::vector<std::int64_t> pair_scratch;
-        const auto short_of_holes = [&](std::uint32_t i) {
-            const std::span<const std::int64_t> holes = shadow.HolesByBucket(i);
-            pair_scratch.assign(holes.size(), 0);
-            return ParentsNeededForBucketsAndPairs(block_demands[i], holes, pool_.Packing(i), pair_scratch) > 0;
-        };
-        std::size_t num_short = 0;
-        for (std::uint32_t i = 0; i < groups_.size(); ++i) {
-            if (cached[i] && short_of_holes(i)) {
-                ++num_short;
-            }
-        }
-        CacheEvictionCandidates oldest{groups_, pool_, device_aging_};
-        // Selection only matters to checkpoint aging, which needs a State group.
-        const auto not_selected = [](CacheBlockLocation) { return false; };
-        while (num_short > 0) {
-            const std::optional<VictimCandidate> candidate =
-                oldest.Next(std::span<const VictimCandidate>{}, constraints.protected_locations,
-                            constraints.request_reclaim_locations, not_selected);
-            if (!candidate || !CacheEvictionCandidates::Before(*candidate, *fit)) {
-                return std::nullopt;
-            }
-            if (emptied[static_cast<std::size_t>(candidate->location.lcm_block_id)] ||
-                !short_of_holes(candidate->group_id)) {
-                continue;
-            }
-            shadow.Remove(candidate->group_id, candidate->location);
-            through_fit.push_back(*candidate);
-            if (!short_of_holes(candidate->group_id)) {
-                --num_short;
-            }
-        }
-        CacheEvictionCandidates::Sort(through_fit);
         return through_fit;
     }
 
@@ -1226,7 +1330,7 @@ std::optional<AdmissionPlan> planAdmissionWith(
     std::optional<std::int32_t> num_computed_tokens, std::optional<std::int32_t> copy_in_point,
     std::span<const PlannedShape> shapes,
     std::span<const std::pair<std::uint32_t, CacheBlockLocation>> planned_claim_locations, bool evicts_segments,
-    const CheckpointPublication* publication) {
+    const CheckpointPublication* publication, CacheCoordinator::AdmissionShortfall* shortfall = nullptr) {
     ProfileSpan profile_span{"planAdmission"};
     _assert(demands.size() == store.Groups().size(), "demands/groups size mismatch");
 
@@ -1234,7 +1338,7 @@ std::optional<AdmissionPlan> planAdmissionWith(
     const Planner planner{store,           device_aging, demands, num_computed_tokens,
                           copy_in_point,   prefix,       shapes,  planned_claim_locations,
                           evicts_segments, publication};
-    std::optional<AdmissionDecisions> decisions = planner.Plan(member_resource.get());
+    std::optional<AdmissionDecisions> decisions = planner.Plan(member_resource.get(), shortfall);
     if (!decisions) return std::nullopt;
     return AdmissionPlan{.prefix = std::move(prefix),
                          .member_resource = std::move(member_resource),
@@ -1246,10 +1350,11 @@ inline std::optional<AdmissionPlan> planAdmission(
     const CacheStore& store, CheckpointAging device_aging, PrefixProbe&& prefix, std::span<const GroupDemand> demands,
     std::optional<std::int32_t> num_computed_tokens, std::optional<std::int32_t> copy_in_point,
     std::span<const PlannedShape> shapes,
-    std::span<const std::pair<std::uint32_t, CacheBlockLocation>> planned_claim_locations, bool evicts_segments) {
+    std::span<const std::pair<std::uint32_t, CacheBlockLocation>> planned_claim_locations, bool evicts_segments,
+    CacheCoordinator::AdmissionShortfall* shortfall = nullptr) {
     return planAdmissionWith<AdmissionPlanner>(store, device_aging, std::move(prefix), demands, num_computed_tokens,
-                                               copy_in_point, shapes, planned_claim_locations, evicts_segments,
-                                               nullptr);
+                                               copy_in_point, shapes, planned_claim_locations, evicts_segments, nullptr,
+                                               shortfall);
 }
 
 template <typename Planner>
@@ -1260,6 +1365,7 @@ std::optional<AdmissionResult> CacheCoordinator::AdmitWith(PrefixProbe&& prefix,
                                                            std::optional<std::uint64_t> request_access_epoch,
                                                            const std::string& session_id,
                                                            const std::string& cache_group_id) {
+    last_admission_shortfall_ = {};
     const std::vector<GroupDemand> replayed =
         prepareAdmission(prefix, demands, progress, copy_in_blocks, copy_in_point);
     if (!replayed.empty()) {
@@ -1273,7 +1379,7 @@ std::optional<AdmissionResult> CacheCoordinator::AdmitWith(PrefixProbe&& prefix,
         progress.num_computed_tokens, copy_in_point ? std::optional<std::int32_t>{copy_in_point->tokens} : std::nullopt,
         /*shapes=*/{},
         /*planned_claim_locations=*/{}, write_back_evictions_,
-        progress.completed_pages ? &*progress.completed_pages : nullptr);
+        progress.completed_pages ? &*progress.completed_pages : nullptr, &last_admission_shortfall_);
     if (!plan) {
         return std::nullopt;
     }

@@ -45,7 +45,7 @@ namespace tokenspeed {
 // request waits in Prefetching, then holds the published Host entries as its
 // Ready hold until its admission acquires them. A cleaning write belongs to
 // no request and retires on its own.
-class DiskTransferManager : public StorageLeaseIssuer {
+class DiskTransferManager final : public StorageLeaseIssuer {
 public:
     DiskTransferManager(CacheCoordinator& coordinator, DiskConfig config);
     DiskTransferManager(const DiskTransferManager&) = delete;
@@ -85,27 +85,36 @@ public:
     void StartCleaning();
     // Retained as a no-op: residency cleaning holds no pending notification queue.
     void DropCleaning();
+    // Permanently stop Disk work and revoke indexed entries. Issued tickets
+    // still own their blocks until completion.
+    void Disable();
+    bool Disabled() const { return disabled_; }
 
     // Publishes what a finished operation moved: a read's Host entries, a
-    // write's Disk entries. A failed read drops the Disk entries it read.
+    // write's Disk entries. A failed read drops only confirmed failing rows.
     void Complete(const cache::DiskDone& event);
     std::vector<DiskOperation> TakeCommands();
 
     bool HasPending() const { return !operations_.empty(); }
     // Pending work a waiting request can still see finish.
     bool HasProgressPending() const;
+    bool HasCurrentPending() const;
+    bool HasQuarantined() const { return has_quarantined_; }
+    void Quarantine(std::uint64_t op_id);
     std::size_t NumOperations() const { return operations_.size(); }
     std::size_t NumHeldHostBlocks() const;
     // The Host blocks the operations hold: a write's indexed sources, a
     // read's unpublished targets. A cache clear drains them
     // (CacheCoordinator::CacheIsClearableAfterStorageDrain).
     std::vector<const CacheBlockRef*> HeldHostBlockRefs() const;
+    std::vector<const CacheBlockRef*> HeldDiskBlockRefs() const;
     std::size_t NumQueuedCleanings() const { return 0; }
     std::uint64_t WrittenBlocks() const { return written_blocks_; }
     std::uint64_t ReadBlocks() const { return read_blocks_; }
     std::uint64_t FailedReads() const { return failed_reads_; }
     std::uint64_t FailedWrites() const { return failed_writes_; }
     std::uint64_t DroppedCleanings() const { return dropped_cleanings_; }
+    std::uint64_t IdleScanSkips() const { return idle_scan_skips_; }
 
 private:
     struct Ticket {
@@ -146,7 +155,18 @@ private:
         std::optional<TailPublication> tail;
         bool detached{false};
         bool completed{false};
+        bool quarantined{false};
         CacheCoordinator::RecoveryMetadata recovery_metadata;
+    };
+
+    struct CleaningWakeState {
+        std::uint64_t disk_membership{0};
+        std::uint64_t qualifying_host_inserts{0};
+        std::uint64_t repair_host_inserts{0};
+        std::uint64_t qualifying_first_acquires{0};
+        std::uint64_t qualifying_undemotions{0};
+        std::size_t pending_host_keys{0};
+        std::uint64_t pending_host_key_settlements{0};
     };
 
     std::uint64_t nextId();
@@ -158,11 +178,16 @@ private:
     bool branchDependenciesIndexed(const Ticket::Branch& branch) const;
     bool deviceCleanable(const CacheKey& key) const;
     void filterCleaning(Ticket& ticket);
+    CleaningWakeState captureCleaningWakeState() const;
+    bool cleaningWakeStateChanged() const;
+    void resetIdleScanBackoff() noexcept;
 
     CacheCoordinator& coordinator_;
     const DiskConfig config_;
     std::map<std::uint64_t, Ticket> operations_;
     std::vector<DiskOperation> commands_;
+    bool disabled_{false};
+    bool has_quarantined_{false};
     std::uint64_t next_id_{1};
     std::uint64_t written_blocks_{0};
     std::uint64_t read_blocks_{0};
@@ -170,6 +195,15 @@ private:
     std::uint64_t failed_writes_{0};
     std::uint32_t consecutive_write_failures_{0};
     std::uint32_t write_backoff_ticks_remaining_{0};
+    std::uint32_t consecutive_empty_scans_{0};
+    std::uint32_t consecutive_empty_wakeups_{0};
+    std::uint32_t idle_scan_backoff_ticks_{0};
+    CleaningWakeState last_empty_scan_wake_{};
+    // Epoch cursor for bounded multi-tick fallback repair scans: resumes
+    // strictly after this epoch on the next probe until wrap-around so newer
+    // repairable ancestors behind thousands of clean entries are never starved.
+    std::optional<std::uint64_t> repair_scan_resume_epoch_;
+    std::uint64_t idle_scan_skips_{0};
     std::uint64_t dropped_cleanings_{0};
 };
 

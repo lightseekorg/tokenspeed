@@ -46,6 +46,7 @@ register_cuda_ci(
     suite="runtime-2gpu",
     disabled_on_runners=["amd-*"],
     disabled_on_runners_reason="the value tail is an NVIDIA NVLink path",
+    exclusive_group="process-groups",
 )
 
 _HEADS, _LATENT, _ROWS = 12, 512, 64
@@ -104,7 +105,13 @@ def _worker(rank: int, degree: int, rendezvous: str) -> None:
         backend = AutoBackend()
         set_global_backend(backend)
         comm.prepare_decode_exchange(
-            group, 120, value_heads=_HEADS, decode_rows=_ROWS, float_words=False
+            group,
+            120,
+            value_heads=_HEADS,
+            decode_rows=_ROWS,
+            float_words=False,
+            pull_bytes=0,
+            score_pull_bytes=0,
         )
         tail = comm._VALUE_TAILS[group]
 

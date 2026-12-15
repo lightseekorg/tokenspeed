@@ -813,8 +813,8 @@ def test_prefill_weight_reload_preserves_graph(dtype):
 @pytest.mark.skipif(
     not torch.cuda.is_available()
     or torch.version.hip is not None
-    or torch.cuda.get_device_capability() != (10, 7),
-    reason="requires SM107",
+    or torch.cuda.get_device_capability() not in {(10, 0), (10, 3), (10, 7)},
+    reason="requires SM100/SM103/SM107",
 )
 @pytest.mark.parametrize(("world_size", "dense_tp"), [(1, 1), (2, 2), (2, 1)])
 @torch.inference_mode()
@@ -901,8 +901,9 @@ def test_target_prefill_weight_admission(
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
-    reason="requires SM107",
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() not in {(10, 0), (10, 3), (10, 7)},
+    reason="requires SM100/SM103/SM107",
 )
 @torch.inference_mode()
 def test_fused_prefill_graph_replay() -> None:

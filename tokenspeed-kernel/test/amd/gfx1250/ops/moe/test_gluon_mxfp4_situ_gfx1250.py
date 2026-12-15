@@ -155,6 +155,7 @@ def test_kimi_k3_tp_situ_matches_a8w4_reference_gfx1250(
         router_logits,
         topk_weights=topk_weights,
         topk_ids=topk_ids,
+        routing_staged=False,
     )
     expected = mxfp4_situ_moe_experts(
         hidden_states,
@@ -195,6 +196,7 @@ def test_kimi_k3_tp_situ_compiles_and_matches_with_upcast_indices_gfx1250(
             router_logits,
             topk_weights=topk_weights,
             topk_ids=topk_ids,
+            routing_staged=False,
         ).clone()
 
     narrow = apply()
@@ -235,6 +237,7 @@ def _situ_apply_recording_kernels(
             router_logits,
             topk_weights=topk_weights,
             topk_ids=topk_ids,
+            routing_staged=False,
         ).clone()
     finally:
         monkeypatch.undo()
@@ -318,6 +321,7 @@ def test_kimi_k3_tp_situ_is_cuda_graph_capturable_gfx1250() -> None:
         router_logits,
         topk_weights=topk_weights,
         topk_ids=topk_ids,
+        routing_staged=False,
     ).clone()
     output = torch.empty_like(expected)
 
@@ -330,6 +334,7 @@ def test_kimi_k3_tp_situ_is_cuda_graph_capturable_gfx1250() -> None:
             topk_weights=topk_weights,
             topk_ids=topk_ids,
             out=output,
+            routing_staged=False,
         )
         assert result.data_ptr() == output.data_ptr()
         return result
@@ -386,6 +391,7 @@ def test_kimi_k3_tp_situ_stores_down_weight_in_k_planes_gfx1250() -> None:
             router_logits,
             topk_weights=topk_weights,
             topk_ids=topk_ids,
+            routing_staged=False,
         )
 
 
@@ -407,6 +413,7 @@ def test_kimi_k3_tp_situ_paired_down_tiles_match_gfx1250(
             router_logits,
             topk_weights=topk_weights,
             topk_ids=topk_ids,
+            routing_staged=False,
         ).clone()
 
     single = apply()
