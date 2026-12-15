@@ -612,6 +612,13 @@ class DeepseekV41ForCausalLMDSpark(DeepseekV41ForCausalLM, TargetCaptureConfigur
     def configure_target(self, target_model, target_config) -> None:
         """Install the checkpoint's target taps before draft execution exists."""
         del target_config
+        group = self.model.markov_projection.tp_group
+        target_group = target_model.logits_processor.tp_group
+        if group != target_group:
+            raise ValueError(
+                f"DSpark Markov projection uses TP group {group} but the target "
+                f"LM head uses {target_group}. Both must use the same vocabulary shards."
+            )
         target_model.set_dspark_layers_to_capture(list(self.model.target_layer_ids))
 
     def __init__(self, config, mapping, quant_config):

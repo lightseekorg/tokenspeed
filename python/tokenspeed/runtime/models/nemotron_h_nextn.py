@@ -157,6 +157,7 @@ class NemotronHForCausalLMNextN(nn.Module):
             tp_size=head.tp_size,
             tp_group=head.tp_group,
         )
+        # require_single_tp_group excludes attention DP for Nemotron-H.
         self.logits_processor = LogitsProcessor(
             config,
             skip_all_gather=False,

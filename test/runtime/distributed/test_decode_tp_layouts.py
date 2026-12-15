@@ -404,6 +404,10 @@ def _worker_lm_head_subgroup(rank, rendezvous):
                 torch.testing.assert_close(
                     logits, hidden @ table.T, atol=1e-5, rtol=1e-5
                 )
+                # Each subgroup computes greedy draft logits independently.
+                reference = logits.detach().contiguous().clone()
+                dist.broadcast(reference, src=0)
+                torch.testing.assert_close(logits, reference, atol=0, rtol=0)
     finally:
         dist.destroy_process_group()
 

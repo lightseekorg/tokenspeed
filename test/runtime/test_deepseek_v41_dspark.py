@@ -278,6 +278,22 @@ def test_markov_walk_requires_identical_rows_across_the_head_group():
         DeepseekV41DSparkModel(_draft_config(), mapping, _quant(), "")
 
 
+def test_markov_walk_rejects_a_target_on_a_different_head_group(monkeypatch):
+    config = _draft_config()
+    target = _loader_model(monkeypatch, config, 0, "cpu")
+    mapping = Mapping(
+        rank=0,
+        world_size=4,
+        attn_tp_size=4,
+        moe_ep_size=4,
+        moe_tp_size=1,
+        lm_head_tp_size=2,
+    )
+    draft = DeepseekV41ForCausalLMDSpark(target.config, mapping, _quant())
+    with pytest.raises(ValueError, match="Markov projection"):
+        draft.configure_target(target, config)
+
+
 def test_markov_projection_loads_the_target_vocabulary_shard(monkeypatch):
     config = _draft_config()
     mapping = Mapping(
@@ -290,6 +306,7 @@ def test_markov_projection_loads_the_target_vocabulary_shard(monkeypatch):
     )
     target = _loader_model(monkeypatch, config, 3, "cpu", mapping=mapping)
     draft = DeepseekV41ForCausalLMDSpark(target.config, mapping, _quant())
+    draft.configure_target(target, config)
     weights = _draft_checkpoint(draft.model)
     table = weights["mtp.2.markov_head.head.weight"]
     table[: len(table) // 2].zero_()

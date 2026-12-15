@@ -146,10 +146,17 @@ raises, not a configuration the operator can hit.
 Without attention DP, each attention TP rank already holds the same hidden
 rows. For example, `--attn-tp-size 8 --ep-size 8 --lm-head-tp-size 4` gives
 ranks 0–3 and 4–7 one copy of the vocabulary each. Each rank loads a quarter
-of the head and gathers logits within its group of four. Sampling still
-synchronizes across the eight attention ranks. Use 1 for a full head on
+of the head and gathers logits within its group of four. Target sampling
+still synchronizes across the eight attention ranks. Use 1 for a full head on
 each rank. The head width must divide the stage size and is independent of
 MoE EP.
+
+Greedy drafts select tokens independently in each LM head group. All groups
+in an attention replica must select the same token before the next step.
+Use a deterministic projection for identical input rows, or keep the full
+attention TP group if the projection cannot guarantee agreement. Changing
+the head width can change the GEMM and round logits differently, even when
+the selected tokens agree.
 
 With `--sampling-backend sonic`, a narrower LM head disables shard-local
 top-k sampling. Each LM head group gathers full vocabulary logits before
@@ -161,11 +168,12 @@ tied embeddings requires LM head TP 1 because its embedding is replicated.
 The Muse Spark DFlash2 draft with `--decode-monokernel` requires the LM head
 to share the attention TP8 group.
 
-Query context parallelism gathers sharded rows over the attention TP group,
-and `--dp-sampling` partitions the batch over it. Both require the full
-attention TP width.
-The V4.1 DSpark Markov walk scores local rows, so its head group must
-stay within one attention replica.
+Query context parallelism gathers sharded rows over the full attention TP
+group and requires the LM head to use that group. With `--dp-sampling`,
+the head must use the attention TP group or be replicated under attention DP.
+
+The V4.1 DSpark Markov walk scores local rows. Its projection must use the
+target head's vocabulary group within one attention replica.
 
 `--lm-head-tp-size` under attention DP gathers distinct DP groups' logits rows,
 runs the vocab-shard GEMM and transposes the shards back to each rank's own
@@ -180,7 +188,10 @@ default stays replicated. A shared MTP head uses the same row layout.
 When the LM-head group stays within a single attention TP group (including
 when LM-head TP equals attention TP), its peers already hold identical
 hidden states, so the input row exchange is skipped. The output still
-gathers the vocabulary unless the consumer requests greedy token IDs.
+gathers the vocabulary unless the consumer requests greedy token IDs or
+uses `--dp-sampling` with matching LM-head and attention TP groups. In the
+latter case, each rank verifies a subset of whole requests and the group
+gathers the results. Sampled draft steps still gather full logits.
 
 For greedy heads, eligible cross-DP layouts reduce each row's vocabulary
 maximum and global token ID before selecting the owning DP rows. They use
@@ -202,8 +213,9 @@ no host sync. The shapes without a table -- a prefill's one row per request
 or its logprob rows, a MIXED round, a model selecting its own logits rows --
 exchange the counts. A drafter sharing the target's head must build its own
 head on the same layout (the NextN, Eagle3-MLA and Llama-Eagle3 drafters do;
-TokenSpeed refuses the others with a clear error). It cannot combine with
-`--dp-sampling`, and admission refuses a request asking for prompt logprobs
+TokenSpeed refuses the others with a clear error). A sharded head with a
+different TP width from attention cannot combine with `--dp-sampling`.
+Admission refuses a request asking for prompt logprobs
 (`logprob_start_len`): that path pushes the prompt rows through the LM head
 in per-request chunks, a per-rank number of row exchanges the group cannot
 agree on.

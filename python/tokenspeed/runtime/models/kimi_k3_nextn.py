@@ -330,10 +330,9 @@ class KimiK3NextNForCausalLM(nn.Module):
             tp_size=head.tp_size,
             tp_group=head.tp_group,
         )
-        # Distributed argmax over the vocab-parallel head: every TP rank must
-        # emit the SAME draft token ids (per-rank shard-local argmax silently
-        # diverges and caps chain acceptance at whatever rank 0's vocab shard
-        # happens to contain).
+        # Argmax combines vocabulary shards within each LM head group. Smaller
+        # groups must independently pick the same draft IDs from identical rows
+        # because the next attention step consumes them without a broadcast.
         self.logits_processor = LogitsProcessor(
             config,
             skip_all_gather=mapping.attn.has_dp,

@@ -2048,17 +2048,12 @@ class ServerArgs:
             )
         if (
             self.dp_sampling
-            and not attn.has_dp
+            and (not attn.has_dp or self.mapping.lm_head.has_tp)
             and self.mapping.lm_head.tp_size != attn.tp_size
         ):
             raise ValueError(
-                "--dp-sampling partitions the batch across attention TP ranks "
-                "and requires --lm-head-tp-size to equal --attn-tp-size"
-            )
-        if attn.has_dp and self.mapping.lm_head.has_tp and self.dp_sampling:
-            raise ValueError(
-                "--lm-head-tp-size > 1 under attention DP transposes the logits "
-                "back to each rank's own rows and cannot combine with --dp-sampling"
+                "--dp-sampling requires the LM head to use the attention TP "
+                "group or be replicated under attention DP"
             )
 
     def validate_tp_batch_invariant_weights(
@@ -2310,10 +2305,16 @@ class ServerArgs:
             except json.JSONDecodeError as exc:
                 raise ValueError("--kv-offload-config must be valid JSON") from exc
         required = {"layers", "hot_tokens", "host_gb", "overlap"}
-        if not isinstance(options, dict) or set(options) != required:
+        optional = {"independent_host_groups"}
+        if (
+            not isinstance(options, dict)
+            or not required <= options.keys() <= required | optional
+        ):
             raise ValueError(
-                f"--kv-offload-config requires a JSON object with exactly {sorted(required)}"
+                f"--kv-offload-config requires {sorted(required)}; optional: {sorted(optional)}"
             )
+        if type(options.get("independent_host_groups", False)) is not bool:
+            raise ValueError("independent_host_groups must be a bool")
         layers = options["layers"]
         if (
             not isinstance(layers, list)
@@ -3246,6 +3247,7 @@ class ServerArgs:
                     ),
                 ),
                 ("--disable-prefix-caching", not self.enable_prefix_caching),
+                ("--kv-offload-config", self.kv_offload_config is not None),
                 (
                     "--kvstore-storage-backend",
                     self.kvstore_storage_backend is not None,
@@ -3295,6 +3297,7 @@ class ServerArgs:
                     self.kvstore_write_policy != "write_back",
                 ),
                 ("--disable-prefix-caching", not self.enable_prefix_caching),
+                ("--kv-offload-config", self.kv_offload_config is not None),
                 (
                     "--kvstore-storage-backend",
                     self.kvstore_storage_backend is not None,
@@ -4702,8 +4705,9 @@ class ServerArgs:
             type=str,
             default=ServerArgs.kv_offload_config,
             help='Sparse KV offload JSON object with explicit "layers", "hot_tokens", '
-            '"host_gb" (GiB), and "overlap". Model-specific options remain in '
-            "--extra-server-args; unsupported cache recipes reject this configuration.",
+            '"host_gb" (GiB), and "overlap". Optional "independent_host_groups" gives '
+            "fully offloaded history its own Host page capacity on supported recipes. "
+            "Model-specific options remain in --extra-server-args.",
         )
         parser.add_argument(
             "--disable-kvstore",
@@ -6022,7 +6026,7 @@ class ServerArgs:
             "for correctness evaluation. Selects the synthetic rejection method. "
             "Requires --sampling-backend greedy or sonic (or flashinfer with "
             "--enable-speculative-sampling for sampled drafts) without "
-            "--dp-sampling or --enable-output-logprobs. Unset disables it.",
+            "--enable-output-logprobs. Unset disables it.",
         )
         parser.add_argument(
             "--enable-speculative-sampling",
@@ -6461,8 +6465,10 @@ class ServerArgs:
             help="Shard the LM head vocabulary across contiguous ranks. "
             "Defaults to attention TP without attention DP, or 1 with it. "
             "The width must divide the pipeline stage size and either divide "
-            "or be a multiple of attention TP. Tied embeddings, query "
-            "sharding and --dp-sampling require the attention TP group.",
+            "or be a multiple of attention TP. Tied heads follow the embedding "
+            "layout. Query sharding requires the full attention TP group. "
+            "With --dp-sampling the head must use that group or be "
+            "replicated under attention DP.",
         )
         parser.add_argument(
             "--tp-batch-invariant",

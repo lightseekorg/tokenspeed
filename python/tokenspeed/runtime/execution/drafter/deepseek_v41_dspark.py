@@ -269,7 +269,6 @@ class DeepseekV41DSpark(BaseDrafter):
         # Bound by wire_target.
         self.target_model: torch.nn.Module | None = None
         self.lm_head: torch.nn.Module | None = None
-        self.tp_group: tuple[int, ...] | None = None
         validate_block_widths(
             "DSPARK",
             self.model.block_size,
@@ -287,8 +286,9 @@ class DeepseekV41DSpark(BaseDrafter):
         self.start_pos_buf = torch.empty(
             (max_bs,), dtype=torch.int64, device=self.device
         )
+        self.tp_group = self.draft_model.mapping.lm_head.tp_group
         self.candidates, self.partials = dspark_greedy_workspace(
-            self.draft_model.mapping.lm_head.tp_size,
+            len(self.tp_group),
             max_bs,
             int(self.model.markov_projection.num_embeddings_per_partition),
             self.device,
@@ -691,7 +691,6 @@ class DeepseekV41DSpark(BaseDrafter):
         """Bind execution resources; model setup already configured capture."""
         self.target_model = target_model
         self.lm_head = self.draft_model.lm_head
-        self.tp_group = target_model.logits_processor.tp_group
 
     def prepare_request_state(
         self,

@@ -2622,8 +2622,9 @@ class Eagle3DeepseekV2ForCausalLM(DeepseekV3ForCausalLM):
         if self.config.tie_word_embeddings:
             if self.mapping.lm_head.has_tp:
                 raise ValueError(
-                    "--lm-head-tp-size > 1 vocab-shards the LM head, but this "
-                    "draft ties it to its replicated embedding (tie_word_embeddings)"
+                    "DeepSeek EAGLE3 ties the LM head to its replicated embedding. "
+                    f"Pass --lm-head-tp-size 1 (got {self.mapping.lm_head.tp_size}). "
+                    "Without attention DP, the LM head width defaults to attention TP."
                 )
             self.lm_head = self.model.embed_tokens
         else:
