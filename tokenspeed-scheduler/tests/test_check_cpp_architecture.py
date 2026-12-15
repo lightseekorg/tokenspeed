@@ -156,6 +156,9 @@ def test_hand_rolled_ceil_div_flags_round_up_and_allows_non_ceil_divisions(
         + "int ok_cast_scaled_div(int scale, int a, int b) {\n"
         + "  return scale * std::int64_t(a + b - 1) / b;\n"
         + "}\n"
+        + "int ok_grouped_minus_one(int a, int b) {\n"
+        + "  return (a + (b - 1)) / (b - 1);\n"
+        + "}\n"
         + "int bad(int a, int b) { return (a + b - 1) / b; }\n"
         + "std::int64_t bad_cast(std::vector<int>& v, int g) {\n"
         + "  return (static_cast<std::int64_t>(v.size()) + g - 1) /\n"
@@ -183,6 +186,9 @@ def test_hand_rolled_ceil_div_flags_round_up_and_allows_non_ceil_divisions(
         + "int bad_compound_div(int n, int payload, int header) {\n"
         + "  return (n + (payload + header) - 1) / (payload + header);\n"
         + "}\n"
+        + "int bad_compound_sub_div(int n, int p) {\n"
+        + "  return (n + (p - 1) - 1) / (p - 1);\n"
+        + "}\n"
         + "std::int64_t bad_widened_prod(std::int64_t n, int a, std::vector<int>& b) {\n"
         + "  return (n + static_cast<std::int64_t>(a) * b.size() - 1) / (a * b.size());\n"
         + "}\n"
@@ -202,24 +208,25 @@ def test_hand_rolled_ceil_div_flags_round_up_and_allows_non_ceil_divisions(
 
     findings = checker.scan_csrc(tmp_path)
     assert [(f.rule, f.rel_path, f.line) for f in findings] == [
-        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 28),
-        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 30),
-        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 34),
+        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 31),
+        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 33),
         ("hand-rolled-ceil-div", "scheduler/foo.cpp", 37),
-        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 38),
-        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 39),
         ("hand-rolled-ceil-div", "scheduler/foo.cpp", 40),
+        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 41),
         ("hand-rolled-ceil-div", "scheduler/foo.cpp", 42),
+        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 43),
         ("hand-rolled-ceil-div", "scheduler/foo.cpp", 45),
         ("hand-rolled-ceil-div", "scheduler/foo.cpp", 48),
-        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 50),
         ("hand-rolled-ceil-div", "scheduler/foo.cpp", 51),
         ("hand-rolled-ceil-div", "scheduler/foo.cpp", 53),
+        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 54),
         ("hand-rolled-ceil-div", "scheduler/foo.cpp", 56),
         ("hand-rolled-ceil-div", "scheduler/foo.cpp", 59),
         ("hand-rolled-ceil-div", "scheduler/foo.cpp", 62),
         ("hand-rolled-ceil-div", "scheduler/foo.cpp", 65),
-        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 66),
+        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 68),
+        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 71),
+        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 72),
     ]
 
 

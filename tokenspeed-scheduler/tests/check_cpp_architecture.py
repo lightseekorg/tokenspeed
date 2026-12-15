@@ -376,18 +376,11 @@ def _normalize_operand(expr: str) -> str:
     return re.sub(r"\s+", "", _strip_balanced_casts(expr))
 
 
-def _flatten_additive_terms(expr: str) -> tuple[list[tuple[str, str]], list[str]]:
-    """Split ``expr`` into ``(terms, grouped_positive_candidates)``.
-
-    Recursively unwraps grouping parentheses on positive terms so grouped
-    forms like ``((a + b) - 1)`` and ``(a + (b - 1))`` flatten identically to
-    ``a + b - 1``, while also preserving compound grouped positive operands
-    (e.g. ``(payload + header)`` in ``(n + (payload + header) - 1)``) as
-    divisor-match candidates when at least two top-level positive terms exist.
-    """
+def _split_top_level_additive(expr: str) -> list[tuple[str, str]]:
+    """Split ``expr`` into top-level ``(sign, term)`` additive pieces."""
     cur = _strip_outer_parens(expr)
     if not cur:
-        return [], []
+        return []
     raw_terms: list[tuple[str, str]] = []
     depth_paren = 0
     depth_bracket = 0
@@ -432,21 +425,33 @@ def _flatten_additive_terms(expr: str) -> tuple[list[tuple[str, str]], list[str]
     tail = cur[start:].strip()
     if tail:
         raw_terms.append((sign, tail))
+    return raw_terms
 
-    raw_positive_count = sum(1 for term_sign, _ in raw_terms if term_sign == "+")
+
+def _flatten_additive_terms(expr: str) -> list[tuple[str, str]]:
+    """Recursively unwrap grouping parentheses on positive additive terms."""
     flattened: list[tuple[str, str]] = []
-    grouped_candidates: list[str] = []
-    for term_sign, piece in raw_terms:
+    for term_sign, piece in _split_top_level_additive(expr):
         stripped = _strip_outer_parens(piece)
         if term_sign == "+" and stripped != piece:
-            if raw_positive_count >= 2:
-                grouped_candidates.append(stripped)
-            sub_terms, sub_candidates = _flatten_additive_terms(stripped)
-            flattened.extend(sub_terms)
-            grouped_candidates.extend(sub_candidates)
+            flattened.extend(_flatten_additive_terms(stripped))
         else:
             flattened.append((term_sign, stripped))
-    return flattened, grouped_candidates
+    return flattened
+
+
+def _terms_match_ceil_div(terms: list[tuple[str, str]], norm_divisor: str) -> bool:
+    """Return True if ``terms`` has >=2 positive terms, a ``- 1``, and ``norm_divisor``."""
+    if len(terms) < 3:
+        return False
+    has_minus_one = any(
+        sign == "-" and ONE_LITERAL_RE.match(_normalize_operand(term))
+        for sign, term in terms
+    )
+    if not has_minus_one:
+        return False
+    positive_terms = [_normalize_operand(term) for sign, term in terms if sign == "+"]
+    return len(positive_terms) >= 2 and norm_divisor in positive_terms
 
 
 def _try_consume_template_args(text: str, open_angle: int) -> int | None:
@@ -552,7 +557,7 @@ def _is_blocked_before_cast_or_paren(prefix: str) -> bool:
 
 def _is_standalone_dividend_paren(clean_code: str, open_index: int) -> bool:
     """Return False when ``(`` is a call/macro argument list or RHS of ``*``/``/``/``%``."""
-    prefix = clean_code[:open_index].rstrip()
+    prefix = clean_code[max(0, open_index - 128) : open_index].rstrip()
     if not prefix:
         return True
 
@@ -610,9 +615,7 @@ def find_hand_rolled_ceil_div_lines(clean_code: str) -> list[int]:
             stack[-1].is_single_expr = False
         elif ch == ")" and stack:
             frame = stack.pop()
-            if not frame.is_single_expr or not _is_standalone_dividend_paren(
-                clean_code, frame.open_index
-            ):
+            if not frame.is_single_expr:
                 i += 1
                 continue
             j = i + 1
@@ -621,33 +624,19 @@ def find_hand_rolled_ceil_div_lines(clean_code: str) -> list[int]:
             if j >= n or clean_code[j] != "/" or clean_code[j : j + 2] == "/=":
                 i += 1
                 continue
+            if not _is_standalone_dividend_paren(clean_code, frame.open_index):
+                i += 1
+                continue
             divisor = _extract_divisor_expr(clean_code, j + 1)
             norm_divisor = _normalize_operand(divisor)
             if not norm_divisor:
                 i += 1
                 continue
             inner = clean_code[frame.open_index + 1 : i]
-            terms, grouped_candidates = _flatten_additive_terms(inner)
-            if len(terms) < 3:
-                i += 1
-                continue
-            has_minus_one = any(
-                sign == "-" and ONE_LITERAL_RE.match(_normalize_operand(term))
-                for sign, term in terms
-            )
-            if not has_minus_one:
-                i += 1
-                continue
-            positive_terms = [
-                _normalize_operand(term) for sign, term in terms if sign == "+"
-            ]
-            if len(positive_terms) < 2:
-                i += 1
-                continue
-            candidate_addends = set(positive_terms) | {
-                _normalize_operand(cand) for cand in grouped_candidates
-            }
-            if norm_divisor in candidate_addends:
+            raw_terms = _split_top_level_additive(inner)
+            if _terms_match_ceil_div(raw_terms, norm_divisor) or _terms_match_ceil_div(
+                _flatten_additive_terms(inner), norm_divisor
+            ):
                 matched_lines.append(frame.open_line)
         i += 1
 
