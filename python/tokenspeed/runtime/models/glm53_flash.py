@@ -1229,9 +1229,10 @@ class Glm53FlashAttention(GlmMoeDsaAttention):
         topk: int,
         query_rider: torch.Tensor | None = None,
         rider_ready: Callable[[], None] | None = None,
+        query_pitch: int | None = None,
     ) -> GlmDsaDecodeTopK:
         del topk
-        if query_rider is not None or rider_ready is not None:
+        if query_rider is not None or rider_ready is not None or query_pitch is not None:
             raise ValueError("GLM-5.3-Flash selects no owned decode top-k")
         writes_full_workspace = decode_start == 0 and num_decode_tokens == num_tokens
         topk_indices = self._get_decode_topk_workspace(
