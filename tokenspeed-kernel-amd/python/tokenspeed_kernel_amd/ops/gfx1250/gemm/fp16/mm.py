@@ -29,14 +29,8 @@ import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
 
 _LARGEM_MIN_M = 512
-# K tiles a 128-row warp pipeline tile keeps in LDS. With two (one tile's
-# copies in flight) every step of so short a tile waited out a copy's latency;
-# with three, one wave of these tiles beats the 128 x 128 tiles' two waves
-# and the clusters' underfilled one by 21-32% (cold weights, MI455X: qkvfab
-# 1024 rows 61.3 -> 47.8 us, latent up 1024 37.2 -> 26.5, o_proj 1024 19.4 ->
-# 13.2, shared down 1024 11.9 -> 8.3, 7168 x 3584 at 1280 rows 55.7 -> 44.1).
-# Where one wave of the dense kernel's 128 x 128 tiles holds the output, that
-# stays faster (7168 x 3584 at 1024 rows: 35.5 against 42.4 us).
+# K tiles a 128-row warp pipeline tile keeps in LDS. Three keep two tiles'
+# copies in flight, so a step does not wait out a copy's latency.
 _SMALL_WAVE_RING = 3
 _LARGEM_BLOCK_M_CROSSOVER = 12288
 _LARGEM_WIDE_N = 3072
@@ -50,8 +44,7 @@ _LARGEM_WARP_PIPELINE_MIN_N = 1536
 _LARGEM_WARP_PIPELINE_CLUSTER = (2, 2)
 # Its 256 x 256 tile does four 128 x 128 tiles' work in about twice their time,
 # so below _LARGEM_WIDE_M rows it runs when it needs under half the 128 x 128
-# kernel's waves (1.4-1.9x at 1536-4095 rows on the 6288- and 7168-wide K3
-# projections), in the first of these clusters that pads the output to the
+# kernel's waves, in the first of these clusters that pads the output to the
 # fewest waves.
 _LARGEM_WARP_PIPELINE_CLUSTERS = ((2, 2), (2, 1), (1, 2), (1, 1))
 # MI450 has eight XCDs, each with its own L2; workgroups are dispatched
@@ -64,17 +57,15 @@ _LARGEM_NUM_XCDS = 8
 _LARGEM_TAIL_MAX_N = 256
 # Likewise, fewer rows than the large-M kernels take past the most 256-row
 # tiles that one round fewer of warp pipeline CTAs holds run as their own row
-# count would, instead of in a mostly idle extra round (qkvfab 2576 rows
-# 144.2 -> 94.1 us, latent up 2560 71.0 -> 57.2, o_proj 2560 36.3 -> 28.9),
-# on reductions this deep, and below _LARGEM_ROW_TAIL_NARROW_K deep only on
-# outputs this wide (2304 x 1536 at 8480 rows: 35.1 -> 38.3 us).
+# count would, instead of in a mostly idle extra round, on reductions this
+# deep, and below _LARGEM_ROW_TAIL_NARROW_K deep only on outputs this wide.
 _LARGEM_ROW_TAIL_MIN_K = 768
 _LARGEM_ROW_TAIL_NARROW_K = 3584
 _LARGEM_ROW_TAIL_NARROW_MIN_N = 4096
 # On these shapes below _LARGEM_WIDE_M rows, a tail of exactly _LARGEM_MIN_M
 # rows past such a lead runs on the large-M kernel's own 128 x 128 tiles, which
 # round like the warp pipeline kernel, so the output keeps the single launch's
-# bits (qkvfab 3072 rows as 2560 + 512: 143.7 -> 133.4 us).
+# bits.
 _LARGEM_ROW_TAIL_LARGEM_SHAPES = {(7168, 6288)}
 _DENSE_M64_MIN_M = 17
 _DENSE_MAX_M = 64
@@ -82,56 +73,41 @@ _DENSE_M64_MAX_N = 8192
 # 17-64 rows run one 64-row tile per program. Through this many columns a
 # 64 x 32 grid leaves the CUs short of B bandwidth, so 64 x 64 tiles split K
 # instead, as deep as one wave of them allows while each split keeps
-# _DENSE_M64_SPLIT_MIN_K_TILES 128-deep K tiles: 1.2-1.6x at 24-64 rows on
-# 7168-deep outputs of 1536 to 3840 columns (shared gate/up at 32 rows 9.9 ->
-# 6.1 us split 8, MLA qkv_a 9.1 -> 7.1 us split 4).
+# _DENSE_M64_SPLIT_MIN_K_TILES 128-deep K tiles.
 _DENSE_M64_SPLIT_MAX_N = 4096
-# Seven keeps the shared gate/up's split 8; the 1536-deep 2304-column
-# projection, which a split slows, stays whole.
+# Seven keeps the shared gate/up's split 8 and leaves the 1536-deep
+# 2304-column projection whole.
 _DENSE_M64_SPLIT_MIN_K_TILES = 7
 # The K3.1 TP8 decode projections the 64-row tile gives 32 columns instead
 # run 32-row tiles of 32 columns through 32 rows and of 64 columns from 33,
 # their row tiles adjacent on one XCD, on the same K tiles and split, so
-# every output keeps its sum (cold weights, MI455X: qkvfab 24/48/64 rows
-# 10.55/10.83/11.66 -> 7.90/10.22/10.75 us, o_proj 4.28/4.71/4.20 ->
-# 3.26/3.79/3.95, latent up 6.66/6.88/7.82 -> 4.95/6.36/6.73, q_b/wq_b
-# 4.12/4.72/5.50 -> 3.32/3.95/3.95, shared down 3.29/4.75/5.01 ->
-# 3.13/3.56/3.65).
+# every output keeps its sum.
 _DENSE_M32_WEIGHTS = frozenset(
     {(6288, 7168), (7168, 3584), (7168, 1536), (6400, 1536), (7168, 768)}
 )
 _DENSE_M32_NARROW_MAX_M = 32
 # 1-16 rows run one 16-row tile per program, and through this many columns
 # 16 x 64 tiles split K by the same rule, on 256-deep K tiles when each split
-# still gets _DENSE_M64_SPLIT_MIN_K_TILES of them (6-12 rows: shared gate/up
-# 5.7-6.2 -> 5.2-5.4 us split 8, MLA qkv_a 6.7 -> 5.8-6.0 us split 4).
+# still gets _DENSE_M64_SPLIT_MIN_K_TILES of them.
 _DENSE_M16_SPLIT_MAX_N = 4096
-# Shallower K pipelines too few 256-deep tiles (768-deep shared down at 6-12
-# rows: 3.5 -> 3.2 us on 128-deep tiles).
+# Shallower K pipelines too few 256-deep tiles and keeps 128-deep ones.
 _DENSE_M16_MIN_K_256 = 1536
 # Unsplit outputs of 6144 or more columns through this K take 16 x 64 tiles
-# on four warps, half the programs of 16 x 32 tiles, each re-reading A
-# (2-16 rows, cold weights: 7168-column o_proj 3.56-4.31 -> 3.53-4.28 us,
-# 4.01 -> 3.78 at 8 rows; 768-deep shared down 3.21-3.80 -> 3.14-3.68).
-# Deeper K keeps 32 columns, as a doubled per-program B stream loses (latent
-# up at 8 rows 5.51 -> 5.73, qkvfab 8.17 -> 8.59).
+# on four warps, half the programs of 16 x 32 tiles, each re-reading A.
+# Deeper K keeps 32 columns, which do not double each program's B stream.
 _DENSE_M16_WIDE_MAX_K = 1536
 # The K3.1 TP8 o_proj, shared down, latent up and qkvfab give each XCD a
-# contiguous run of their 16-row tiles' columns (cold weights, MI455X, 8/16
-# rows: o_proj 3.75/4.22 -> 3.43/3.61 us, latent up 4.99/6.41 -> 4.97/5.13,
-# qkvfab 8.30/8.61 -> 7.89/7.93, shared down 2.97/3.55 -> 3.01/3.03); the
-# tiles, so every sum, stay.
+# contiguous run of their 16-row tiles' columns; the tiles, so every sum,
+# stay.
 _DENSE_M16_XCD_WEIGHTS = frozenset(
     {(7168, 1536), (7168, 768), (7168, 3584), (6288, 7168)}
 )
 # Mid-M (65-511 row) tiles as (block_m, block_n, block_k), in preference
 # order; the first whose grid fits one wave over the CUs with at least the
 # listed programs runs, on four warps and the deepest ring LDS allows. Through
-# _DENSE_MID_M_SHORT_K, 64 x 128 tiles keep each program's B stream long
-# enough to win from ~100 programs: 1.2-2x over 128-row tiles on the K3
-# 7168-wide projections at 96-240 rows. Deeper K re-reads B from L2 once per
-# row tile, so 128-row tiles come first and need more programs (qkvfab 192
-# rows 27.8 -> 21.3 us, MLA qkv_a 15.4 -> 11.1 us).
+# _DENSE_MID_M_SHORT_K, 64 x 128 tiles come first: they keep each program's
+# B stream long. Deeper K re-reads B from L2 once per row tile, so 128-row
+# tiles come first and need more programs.
 _DENSE_MID_M_SHORT_K = 3584
 _DENSE_MID_M_SHORT_K_TILES = ((64, 128, 128), (128, 128, 128))
 _DENSE_MID_M_SHORT_K_MIN_PROGRAMS = 100
@@ -146,36 +122,25 @@ _DENSE_MID_M_LONG_K_MIN_PROGRAMS = 130
 # block that still leaves this many programs; fewer starve the 256 CUs of B
 # bandwidth.
 _DENSE_MID_M_MIN_PROGRAMS = 150
-# Through these many columns the 64-row tile keeps streaming B fastest
-# (1536-deep 2304 columns at 72-192 rows: 3.9-4.7 us, 128-row tiles 4.9-5.6).
+# Through these many columns the 64-row tile stays.
 _DENSE_MID_M_NARROW_N = 2304
 # 128-row tiles this deep or deeper read A and B from separate LDS partitions
-# (_dense_layouts): 1.00-1.10x on the 3584- and 7168-deep K3 projections at
-# 160-511 rows (MLA qkv_a 288 rows 19.0 -> 17.8 us, latent up 15.7 -> 15.2 us).
-# The 1536-deep ones measured 6-10% slower.
+# (_dense_layouts); shallower K keeps one partition.
 _DENSE_MID_M_PARTITIONED_MIN_K = 3584
 # The same K3.1 TP8 decode projections read partitioned LDS on the rule's
 # 64-row tiles of 64 or more columns through 192 rows, and through 128 rows
 # on 64 x 64 tiles; the K tiles and the unsplit sum stay, so every output
-# keeps its bits (cold weights, MI455X: o_proj 72/96/128/192 rows
-# 5.41/5.59/5.95/6.41 -> 4.23/4.41/4.68/5.94 us, latent up
-# 9.63/9.72/9.93/10.73 -> 7.49/7.59/8.09/10.09, q_b/wq_b
-# 5.31/5.45/5.81/6.24 -> 4.17/4.86/5.02/5.79, shared down
-# 4.28/4.43/4.68/4.94 -> 3.44/3.58/3.70/4.47, qkvfab 72/96 rows
-# 12.96/13.28 -> 12.78/12.85).
+# keeps its bits.
 _DENSE_MID_M_PARTITIONED_WEIGHTS = _DENSE_M32_WEIGHTS
 _DENSE_MID_M_PARTITIONED_MAX_M = 192
 _DENSE_MID_M_NARROW_TILE_MAX_M = 128
-# The K3.1 TP8 DSpark draft fc, as (N, K), unrolls its 140 K tiles into
-# 99 KB of code, past the instruction cache, so it loops over them instead.
+# The K3.1 TP8 DSpark draft fc, as (N, K), has 140 K tiles, whose unrolled
+# code would not fit the instruction cache, so it loops over them instead.
 _DENSE_ROLLED_K_WEIGHTS = frozenset({(896, 35840)})
 # The K3.1 TP8 layer 0 dense MLP gate/up, as (N, K), is wider than
-# _DENSE_M64_MAX_N, so past 16 rows it ran on hipBLASLt. Through
-# _K3_DENSE_GATE_UP_MAX_M rows the decode entry runs it on these tiles,
-# one K split, XCD-ordered (cold weights, MI455X, us at 17/48/64/96/128/
-# 192/288 rows: 19.0/22.0/23.0/26.5/31.3/40.3/104.1 -> 10.7/13.1/13.2/
-# 18.0/18.1/20.1/34.0); K is summed in another order, with the same error
-# against an FP32 product.
+# _DENSE_M64_MAX_N. Through _K3_DENSE_GATE_UP_MAX_M rows the decode entry
+# runs it on these tiles, one K split, XCD-ordered. K is summed in another
+# order than the vendor GEMM's, with the same error against an FP32 product.
 _K3_DENSE_GATE_UP = (8448, 7168)
 _K3_DENSE_GATE_UP_MAX_M = 288
 # This package runs on gfx1250, and that part has 256 CUs.
@@ -187,10 +152,7 @@ _LDS_BYTES = 320 * 1024
 _DENSE_BUFFERS = 8
 # Projections, as (N, K) of their weights, that the dense kernel streams with
 # non-temporal (".cs") weight loads from this many rows on: each weight is read
-# once, and caching it evicts the activation rows every program rereads. Kimi
-# K3.1 TP8 at 288 rows, run back to back over cold weights: QKVFAB 41.7 ->
-# 33.8 us, DSA projection 46.1 -> 29.9, latent up 33.9 -> 27.0, output
-# projection 15.0 -> 13.7, q_b 11.0 -> 10.5, shared down 9.8 -> 8.2.
+# once, and caching it evicts the activation rows every program rereads.
 _DENSE_STREAMED_WEIGHTS = frozenset(
     {(6288, 7168), (3808, 7168), (7168, 3584), (7168, 1536), (6400, 1536), (7168, 768)}
 )
@@ -207,12 +169,10 @@ _WARP_BASES_N8 = ((0, 1), (0, 2), (0, 4))
 # K3.1 TP8 c48 decode steps verify 288 rows (48 x 6). Through these rows
 # from _K31_C48_ROWS[0] these projections, as (N, K), run on these tiles as
 # (block_m, block_n, warp_bases, partitioned), XCD-ordered, instead of the
-# mid-M rule's. Inside the step's graph the latent up's 128 x 128 tiles ran
-# 20-33 us a call by layer: their epilogue reads the add3 operands, fresh
-# from memory, as 128 rows of 256 B a program (4-7 us, 2 alone); 32 x 256
-# tiles run a flat 20 (alone they take 17.7 us to 15.3). In the step q_b
-# runs 8.0 -> 7.7 us and the shared down 7.1 -> 6.3. The K tile and split
-# stay, so every output keeps its bits.
+# mid-M rule's. The latent up's epilogue reads the add3 operands fresh from
+# memory, and its 32-row tiles read fewer rows of them a program than
+# 128-row tiles would. The K tile and split stay, so every output keeps its
+# bits.
 _K31_C48_ROWS = (257, 288)
 _K31_C48_TILES = {
     (7168, 3584): (32, 256, _WARP_BASES_N4, False),
@@ -220,9 +180,8 @@ _K31_C48_TILES = {
     (7168, 768): (128, 128, _WARP_BASES_4, True),
 }
 # At c48's rows these projections, as (N, K), loop over their K tiles: the
-# step fetches each kernel's code cold, and unrolled they are 13-68 KB. The
-# latent up add3 and the 7168 x 1536 o-projections ran slower in the step
-# rolled, so they stay unrolled.
+# step fetches each kernel's code cold, and unrolled code is larger. The
+# latent up add3 and the 7168 x 1536 o-projections stay unrolled.
 _K31_C48_ROLLED_K_WEIGHTS = frozenset(
     {
         (6288, 7168),
@@ -246,27 +205,20 @@ _LARGEM_SHAPES = {
     (7168, 6288),
     (7168, 8448),
 }
-# Past these rows hipBLASLt measured as fast or faster over the rest of the
-# range; the shared expert gate/up's 128 x 128 tiles beat it by 1.1-1.5x up to
-# there (52 us vs 79 us at 3072 rows).
+# Past these rows the shared expert gate/up leaves its 128 x 128 tiles for
+# hipBLASLt.
 _LARGEM_MAX_M = {(7168, 1536): 4095}
-# From this K the 128 x 64 dense tiles, where one wave of them covers the
-# output, beat the large-M kernel's 128 x 128 tiles; shorter K loses to them.
+# From this K the 128 x 64 dense tiles run where one wave of them covers the
+# output; shorter K keeps the large-M kernel's 128 x 128 tiles.
 _LARGEM_DENSE_MIN_K = 1024
 # The K3 MLA [qkv_a | gate] weight (2112 + 1536 rows) runs as one GEMM over
 # the packed weight at these rows, on kernels without CTA clusters: one wave
 # of the dense kernel's 128 x 64 tiles where it covers the output, else of its
 # 128 x 128 tiles, up to _MLA_QKV_GATE_PACKED_DENSE_MAX_M rows, then the
-# large-M kernel's own tiles (256 x 256 from 4096 rows). Between the ranges
-# two GEMMs are as fast (3073-4095 rows) or faster (hipBLASLt past 4352 rows,
-# where the 256 x 256 tiles take a second wave, except at 5889-7168: hipBLASLt
-# takes 152 us at 5888 rows and 260-264 us from 5889). It stores the two
-# GEMMs' bits at 641-1024 (the gate half splits K through 640 rows) and
-# 2689-3072; elsewhere only the order of the K sums differs.
-# Two GEMMs -> one, us (x8pfd15, x8pfe1): 512 45.4 -> 26.6, 704 49.9 -> 33.0,
-# 1536 75.9 -> 57.7, 2048 96.3 -> 62.5, 2688 108.0 -> 99.2, 4096 131.5 ->
-# 109.5, 4352 242.0 -> 111.3, 5889 264.1 -> 203.8, 6144 257.6 -> 202.3, 6912
-# 352.5 -> 209.9.
+# large-M kernel's own tiles (256 x 256 from 4096 rows). Other rows keep two
+# GEMMs. It stores the two GEMMs' bits at 641-1024 (the gate half splits K
+# through 640 rows) and 2689-3072; elsewhere only the order of the K sums
+# differs.
 _MLA_QKV_GATE_PACKED_SHAPE = (7168, 3648)
 _MLA_QKV_GATE_PACKED_ROWS = ((512, 3072), (4096, 4352), (5889, 7168))
 _MLA_QKV_GATE_PACKED_DENSE_MAX_M = 1024
@@ -1753,8 +1705,7 @@ def _dense_mid_m_tiles(
     ):
         return 64, 32, 256, _WARP_BASES_4, _DENSE_BUFFERS
     row_tiles = triton.cdiv(m, 128)
-    # 128 x 128 tiles run a 64 x 64 block per warp on four warps: 1.15x over
-    # eight warps' 32 x 64 blocks on the 7168-deep qkvfab at 384-511 rows.
+    # 128 x 128 tiles run a 64 x 64 block per warp on four warps.
     if row_tiles * triton.cdiv(n, 128) >= _DENSE_MID_M_MIN_PROGRAMS:
         return 128, 128, 128, _WARP_BASES_4, 4
     if row_tiles * triton.cdiv(n, 64) >= _DENSE_MID_M_MIN_PROGRAMS:
@@ -1813,9 +1764,7 @@ def _launch_dense_mid_m(
         warp_bases=warp_bases,
         split_k=1 if split_k is None else split_k,
         num_buffers=num_buffers,
-        # A column strip's row tiles then share its B reads in one L2. Cold
-        # weights at 96-288 rows: 1.06-1.44x on 17 of 21 K3.1 projection cases
-        # (qkvfab 288 rows 33.4 -> 23.2 us), at most 3% slower on the others.
+        # A column strip's row tiles then share its B reads in one L2.
         num_xcds=_LARGEM_NUM_XCDS,
         partitioned=partitioned,
         rolled_k=_dense_rolled_k(m, k, n),
@@ -1829,12 +1778,11 @@ def use_gluon_wmma_dense_gfx1250(m: int, k: int, n: int) -> bool:
     Up to 16 rows run as one 16-row tile. Past that, two 16-row tiles would
     each re-read all of B, so 17 to 64 rows run as one 64-row tile that
     streams B once. From 65 rows until the large-M kernel takes over at 512,
-    ``_dense_mid_m_tiles`` picks 64- or 128-row tiles; rocBLAS measured 1.1x
-    to 5x slower there on the K3 projections. Through 8192 columns the 64-row
-    tile gives each of the 256 CUs one 32-column block; wider outputs need a
-    second round of blocks, and rocBLAS keeps those from 17 rows. Preferring
-    this over the M == 1 row-CTA GEMV is the registry's choice, not this
-    predicate's.
+    ``_dense_mid_m_tiles`` picks 64- or 128-row tiles. Through 8192 columns
+    the 64-row tile gives each of the 256 CUs one 32-column block; wider
+    outputs need a second round of blocks, and rocBLAS keeps those from 17
+    rows. Preferring this over the M == 1 row-CTA GEMV is the registry's
+    choice, not this predicate's.
     """
     if k % 128 != 0 or n % 16 != 0:
         return False
@@ -4029,10 +3977,9 @@ def _warp_pipeline_lead(m: int, n: int, k: int, cluster: tuple[int, int]) -> int
         ):
             return lead
     # A longer tail that one wave of 128-row warp pipeline tiles holds also
-    # beats the extra round it saves, with the single launch's bits. The wave
-    # barely slows with its rows while the lead's rounds shorten with theirs,
-    # so the tail takes as many rows as one wave holds (latent up 3072 rows
-    # as 2048 + 1024: 76.9 -> 68.9 us).
+    # replaces the extra round, with the single launch's bits. The wave barely
+    # slows with its rows while the lead's rounds shorten with theirs, so the
+    # tail takes as many rows as one wave holds.
     best = m
     while lead > 0 and triton.cdiv(m - lead, 128) * triton.cdiv(n, 256) <= _NUM_CUS:
         if _largem_small_wave(m - lead, n, k):
@@ -4160,8 +4107,7 @@ def _launch_largem(A: torch.Tensor, B: torch.Tensor, out: torch.Tensor) -> None:
 
     if triton.cdiv(m, 128) * triton.cdiv(n, 128) <= _NUM_CUS:
         # One wave of the dense kernel's 128 x 128 tiles, on its four-deep
-        # ring, beats this kernel's two buffers by 1.3x (qkvfab at 512 rows,
-        # o_proj at 512, MLA qkv_a at 640); past one wave it loses.
+        # ring, runs the output it covers; past one wave this kernel does.
         _launch_wmma_tdm_dense_tiles(
             A,
             B,
