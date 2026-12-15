@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <array>
+#include <compare>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -33,7 +34,6 @@
 #include <optional>
 #include <span>
 #include <string>
-#include <tuple>
 #include <utility>
 #include <unordered_set>
 #include <vector>
@@ -143,7 +143,15 @@ public:
     // All cached groups are prefix-closed. Without a reclaim, the first
     // block of a boundary in eviction order decides its entire subtree.
     // The rank fields common to all such blocks drop out of evictionKey.
-    using DeviceRank = std::tuple<std::uint64_t, std::int32_t, std::uint32_t, std::int32_t, std::int32_t>;
+    struct DeviceRank {
+        std::uint64_t last_access_epoch{0};
+        std::int32_t position_rank{0};
+        std::uint32_t group_id{0};
+        std::int32_t lcm_block_id{0};
+        std::int32_t slot_index{0};
+
+        auto operator<=>(const DeviceRank&) const noexcept = default;
+    };
     struct DeviceMember {
         const CacheBlockRef* block;
         const std::uint64_t* epoch;
@@ -153,8 +161,13 @@ public:
 
         DeviceRank Rank() const noexcept {
             const auto location = (*block)->Location();
-            return std::tuple{*epoch, -std::max(logical_position, 0), group_id, location.lcm_block_id,
-                              location.slot_index};
+            return DeviceRank{
+                .last_access_epoch = *epoch,
+                .position_rank = -std::max(logical_position, 0),
+                .group_id = group_id,
+                .lcm_block_id = location.lcm_block_id,
+                .slot_index = location.slot_index,
+            };
         }
     };
     using DeviceOrder = std::map<DeviceRank, const Node*>;
@@ -350,8 +363,11 @@ public:
         // reaches the full check, as do ties and demotions.
         void OnChange(std::uint64_t epoch, CacheBlockLocation location) noexcept {
             if (!node_) return;
-            const auto& [first_epoch, position, group, parent, slot] = node_->device_segment_->position->first;
-            if (epoch > first_epoch && (location.lcm_block_id != parent || location.slot_index != slot)) return;
+            const DeviceRank& first = node_->device_segment_->position->first;
+            if (epoch > first.last_access_epoch &&
+                (location.lcm_block_id != first.lcm_block_id || location.slot_index != first.slot_index)) {
+                return;
+            }
             Rekey();
         }
 
@@ -361,7 +377,7 @@ public:
             auto& segment = *node_->device_segment_;
             auto rank = segment.members.front().Rank();
             for (const auto& member : std::span{segment.members}.subspan(1)) {
-                if (*member.epoch <= std::get<0>(rank)) rank = std::min(rank, member.Rank());
+                if (*member.epoch <= rank.last_access_epoch) rank = std::min(rank, member.Rank());
             }
             if (rank == segment.position->first) return;
             auto& order = node_->tree_->device_order_;
