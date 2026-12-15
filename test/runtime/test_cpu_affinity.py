@@ -19,6 +19,8 @@
 # SOFTWARE.
 
 import os
+import signal
+import time
 from contextlib import contextmanager, nullcontext
 from test.ci_system.ci_register import register_cuda_ci
 
@@ -33,8 +35,8 @@ register_cuda_ci(est_time=5, suite="runtime-1gpu")
 
 
 @pytest.fixture
-def nvidia_launcher(monkeypatch):
-    """Model Linux scheduler calls and the topology returned by two visible GPUs."""
+def nvidia_cpus(monkeypatch):
+    """Model an unrestricted Linux launcher on a CUDA build."""
     allowed = set(range(8))
     monkeypatch.setattr(os, "cpu_count", lambda: 8)
     monkeypatch.setattr(nvidia_affinity, "_online_cpus", lambda: set(range(8)))
@@ -50,13 +52,56 @@ def nvidia_launcher(monkeypatch):
     monkeypatch.setattr(kernel_platform.torch.version, "cuda", "13.0")
     monkeypatch.setattr(kernel_platform.torch.version, "hip", None)
     monkeypatch.setenv("TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY", "true")
+    return allowed
+
+
+@pytest.fixture
+def nvidia_launcher(monkeypatch, nvidia_cpus):
     masks = {0: (0, 1, 4, 5), 1: (2, 3, 6, 7)}
     monkeypatch.setattr(
         nvidia_affinity,
         "_read_masks",
-        lambda ids: {i: masks[i] for i in ids if i in masks},
+        lambda ids, *, stop_requested: {i: masks[i] for i in ids if i in masks},
     )
-    return allowed
+    return nvidia_cpus
+
+
+def test_shutdown_interrupts_and_reaps_cuda_affinity_probe(
+    tmp_path, monkeypatch, nvidia_cpus
+):
+    # Replace the driver probe in the fresh interpreter with a real stalled child.
+    package = tmp_path / "tokenspeed_kernel"
+    package.mkdir()
+    (package / "__init__.py").touch()
+    pid_path = tmp_path / "probe.pid"
+    (package / "_nvidia_worker_affinity.py").write_text(
+        "import os, signal, time\n"
+        "from pathlib import Path\n"
+        f"Path({str(pid_path)!r}).write_text(str(os.getpid()))\n"
+        "os.kill(os.getppid(), signal.SIGTERM)\n"
+        "time.sleep(10)\n"
+    )
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    stopped_at = []
+
+    def request_stop(*_):
+        stopped_at.append(time.monotonic())
+
+    previous = signal.signal(signal.SIGTERM, request_stop)
+    try:
+        with pytest.raises(InterruptedError):
+            prepare_worker_start_context(
+                "cuda",
+                Mapping(world_size=1),
+                1,
+                nullcontext,
+                stop_requested=lambda: bool(stopped_at),
+            )
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+    assert time.monotonic() - stopped_at[0] < 5
+    with pytest.raises(ChildProcessError):
+        os.waitpid(int(pid_path.read_text()), os.WNOHANG)
 
 
 def test_gpu_spawn_uses_node_local_visible_id(monkeypatch, nvidia_launcher):

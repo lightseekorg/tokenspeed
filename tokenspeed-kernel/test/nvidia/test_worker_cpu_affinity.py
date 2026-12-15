@@ -43,7 +43,9 @@ def test_worker_exec_inherits_each_mask_and_launcher_restores(monkeypatch):
     monkeypatch.setenv("TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY", "true")
     first, second = sorted(original)[:2]
     monkeypatch.setattr(
-        affinity, "_read_masks", lambda ids: {2: (first,), 4: (second,)}
+        affinity,
+        "_read_masks",
+        lambda ids, *, stop_requested: {2: (first,), 4: (second,)},
     )
     bind = affinity.prepare_nvidia_worker_affinity((2, 4))
     code = """

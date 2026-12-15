@@ -26,6 +26,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Callable
 from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
@@ -39,24 +40,51 @@ from tokenspeed_kernel.worker_affinity import (
 logger = logging.getLogger(__name__)
 
 
-def _read_masks(device_ids: tuple[int, ...]) -> dict[int, tuple[int, ...]]:
+def _wait_for_probe(
+    probe: subprocess.Popen, stop_requested: Callable[[], bool] | None
+) -> int:
+    timeout_s = 60
+    if stop_requested is None:
+        return probe.wait(timeout=timeout_s)
+    deadline = time.monotonic() + timeout_s
+    while True:
+        if stop_requested():
+            raise InterruptedError("CUDA affinity probe cancelled by launcher shutdown")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(probe.args, timeout_s)
+        try:
+            return probe.wait(timeout=min(0.1, remaining))
+        except subprocess.TimeoutExpired:
+            continue
+
+
+def _read_masks(
+    device_ids: tuple[int, ...], *, stop_requested: Callable[[], bool] | None = None
+) -> dict[int, tuple[int, ...]]:
     # A new interpreter sees the same device order as the upcoming exec, even
     # if an embedding launcher initialized CUDA under a different environment.
     try:
         with tempfile.TemporaryDirectory(prefix="tokenspeed-cuda-affinity-") as tmp:
             result = Path(tmp) / "cpus.json"
-            subprocess.run(
-                [
-                    sys.executable,
-                    "-m",
-                    "tokenspeed_kernel._nvidia_worker_affinity",
-                    str(result),
-                    *map(str, device_ids),
-                ],
-                check=True,
-                timeout=60,
-            )
+            command = [
+                sys.executable,
+                "-m",
+                "tokenspeed_kernel._nvidia_worker_affinity",
+                str(result),
+                *map(str, device_ids),
+            ]
+            with subprocess.Popen(command) as probe:
+                try:
+                    status = _wait_for_probe(probe, stop_requested)
+                except BaseException:
+                    probe.kill()
+                    raise  # Popen.__exit__ reaps the child before propagating.
+                if status:
+                    raise subprocess.CalledProcessError(status, command)
             masks = json.loads(result.read_text())
+    except InterruptedError:
+        raise
     except (OSError, subprocess.SubprocessError) as exc:
         logger.warning(f"CUDA worker affinity probe unavailable: {exc}")
         return {}
@@ -80,7 +108,7 @@ def _online_cpus() -> set[int]:
 
 
 def prepare_nvidia_worker_affinity(
-    device_ids: tuple[int, ...],
+    device_ids: tuple[int, ...], *, stop_requested: Callable[[], bool] | None = None
 ) -> Callable[[int], AbstractContextManager[None]] | None:
     if not affinity_enabled(AFFINITY_SWITCH):
         return None
@@ -93,7 +121,7 @@ def prepare_nvidia_worker_affinity(
     # A taskset such as 0-1 must not look like an unrestricted two-CPU host.
     if os.sched_getaffinity(0) != all_cpus or all_cpus != _online_cpus():
         return None
-    masks = _read_masks(device_ids)
+    masks = _read_masks(device_ids, stop_requested=stop_requested)
     if not masks:
         return None
 

@@ -457,6 +457,8 @@ def prepare_worker_start_context(
     mapping: Mapping,
     worker_count: int,
     configure_subprocess: Callable[[], contextlib.AbstractContextManager],
+    *,
+    stop_requested: Callable[[], bool] | None = None,
 ) -> Callable[[Mapping], contextlib.AbstractContextManager]:
     """Return the subprocess context for a worker's rank mapping."""
     # CPU affinity is a launch policy, so it uses the platform API directly.
@@ -465,7 +467,9 @@ def prepare_worker_start_context(
     device_ids = tuple(
         mapping.base_gpu_id + i * mapping.gpu_id_step for i in range(worker_count)
     )
-    bind_cpu = prepare_worker_cpu_affinity(device, device_ids)
+    bind_cpu = prepare_worker_cpu_affinity(
+        device, device_ids, stop_requested=stop_requested
+    )
     if bind_cpu is None:
         return lambda _: configure_subprocess()
 

@@ -1027,8 +1027,13 @@ def prepare_npu_worker_cpu_affinity(
 def prepare_worker_cpu_affinity(
     device: str,
     device_ids: tuple[int, ...],
+    *,
+    stop_requested: Callable[[], bool] | None = None,
 ) -> Callable[[int], contextlib.AbstractContextManager[None]] | None:
-    """Return a spawn context factory for the local visible device IDs, or None to inherit."""
+    """Return a spawn context factory for the local visible device IDs, or None to inherit.
+
+    A shutdown request interrupts the NVIDIA topology probe before rank creation.
+    """
     if device == "npu":
         from tokenspeed_kernel_npu.cpu_affinity import prepare_worker_affinity_from_env
 
@@ -1038,5 +1043,5 @@ def prepare_worker_cpu_affinity(
             prepare_nvidia_worker_affinity,
         )
 
-        return prepare_nvidia_worker_affinity(device_ids)
+        return prepare_nvidia_worker_affinity(device_ids, stop_requested=stop_requested)
     return None

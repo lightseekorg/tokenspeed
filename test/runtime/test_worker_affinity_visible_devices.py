@@ -30,7 +30,7 @@ import pytest
 import torch
 
 register_cuda_ci(
-    est_time=90,
+    est_time=180,
     suite="runtime-2gpu",
     disabled_on_runners=["amd-*"],
     disabled_on_runners_reason="NVIDIA NVML affinity",
@@ -57,12 +57,26 @@ def register_worker_device_probe():
     register_post_model_init_hook("worker_device_probe", record)
 
 
-def test_serving_workers_inherit_cpu_affinity_after_uuid_reorder(tmp_path):
+@pytest.fixture(params=["inherited", "taskset"])
+def launcher_cpus(request):
     if not torch.version.cuda:
         pytest.skip("Requires NVIDIA CUDA")
-    assert torch.cuda.device_count() >= 2, "This test requires the two-GPU allocation"
-    import pynvml
+    original = os.sched_getaffinity(0)
+    if request.param == "inherited":
+        yield original
+        return
+    restricted = set(sorted(original)[: min(8, max(1, len(original) // 2))])
+    try:
+        os.sched_setaffinity(0, restricted)
+        yield restricted
+    finally:
+        os.sched_setaffinity(0, original)
 
+
+def test_serving_workers_inherit_cpu_affinity_after_uuid_reorder(
+    tmp_path, launcher_cpus
+):
+    assert torch.cuda.device_count() >= 2, "This test requires the two-GPU allocation"
     from tokenspeed.runtime.entrypoints.wire_driver import WireDriver, generate_request
 
     # Restrict the engine to devices already allocated to this test.
@@ -71,27 +85,35 @@ def test_serving_workers_inherit_cpu_affinity_after_uuid_reorder(tmp_path):
         for i in (1, 0)
     ]
     assert uuids[0] != uuids[1]
-    original = os.sched_getaffinity(0)
     online = Path("/sys/devices/system/cpu/online").read_text().strip()
-    unrestricted = _cpu_list(os.getpid()) == online and original == set(
+    unrestricted = _cpu_list(os.getpid()) == online and launcher_cpus == set(
         range(os.cpu_count())
     )
 
-    pynvml.nvmlInit()
-    try:
-        expected = []
-        bits = ctypes.sizeof(ctypes.c_ulong) * 8
-        ncpus = os.cpu_count()
-        for uuid in uuids:
-            handle = pynvml.nvmlDeviceGetHandleByUUID(uuid)
-            words = pynvml.nvmlDeviceGetCpuAffinity(handle, (ncpus + bits - 1) // bits)
-            local = {
-                cpu for cpu in range(ncpus) if words[cpu // bits] & (1 << (cpu % bits))
-            }
-            assert local, f"NVML returned no local CPUs for {uuid}"
-            expected.append(local if unrestricted else original)
-    finally:
-        pynvml.nvmlShutdown()
+    if unrestricted:
+        import pynvml
+
+        pynvml.nvmlInit()
+        try:
+            expected = []
+            bits = ctypes.sizeof(ctypes.c_ulong) * 8
+            ncpus = os.cpu_count()
+            for uuid in uuids:
+                handle = pynvml.nvmlDeviceGetHandleByUUID(uuid)
+                words = pynvml.nvmlDeviceGetCpuAffinity(
+                    handle, (ncpus + bits - 1) // bits
+                )
+                local = {
+                    cpu
+                    for cpu in range(ncpus)
+                    if words[cpu // bits] & (1 << (cpu % bits))
+                }
+                assert local, f"NVML returned no local CPUs for {uuid}"
+                expected.append(local)
+        finally:
+            pynvml.nvmlShutdown()
+    else:
+        expected = [launcher_cpus] * len(uuids)
 
     # Query inside the worker so container PID namespaces and secondary CUDA
     # contexts on peer GPUs cannot obscure which device the rank actually uses.
@@ -143,7 +165,7 @@ def test_serving_workers_inherit_cpu_affinity_after_uuid_reorder(tmp_path):
         )
         assert len(reply.output_ids) == 1
         launcher = psutil.Process(engine.process.pid)
-        assert os.sched_getaffinity(launcher.pid) == original
+        assert os.sched_getaffinity(launcher.pid) == launcher_cpus
         workers = {
             child.cmdline()[0]: child
             for child in launcher.children()
