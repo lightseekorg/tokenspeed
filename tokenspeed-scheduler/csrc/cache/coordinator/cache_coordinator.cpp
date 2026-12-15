@@ -2027,11 +2027,4 @@ CacheCoordinator MakeCoordinator(std::span<const CacheGroupSpec> specs, std::int
                             checkpoint_retention_leaf_distance};
 }
 
-void FreeRequest(CacheCoordinator& coordinator, std::vector<BlockTable>& tables) {
-    if (tables.empty()) {
-        return;  // request never got tables, or a failure path already released them
-    }
-    coordinator.Free(tables);
-}
-
 }  // namespace tokenspeed

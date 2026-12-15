@@ -23,8 +23,8 @@
 #include <utility>
 #include <vector>
 
-#include "cache/coordinator/cache_coordinator.h"
 #include "core/token_container.h"
+#include "fsm/forward_events.h"
 #include "fsm/pd_states.h"
 #include "fsm/storage_states.h"
 #include "utils.h"
@@ -61,7 +61,7 @@ Finished TransferStoppedEvent::operator()(PdTransferring&& state) {
     _assert(coordinator_ != nullptr, "TransferStoppedEvent requires a cache coordinator");
     // A local forward still out against the pages is ordered ahead of any
     // reuse on the device stream, as at an abort; only the transfer was not.
-    FreeRequest(*coordinator_, state.resources.block_tables);
+    FreeBlockTables(*coordinator_, state.resources.block_tables);
     return Finished{};
 }
 
