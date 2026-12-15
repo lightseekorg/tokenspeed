@@ -165,12 +165,11 @@ class OwnedTopMSend(_RadixRow):
         hist = smem.allocate_tensor(Uint32, cute.make_layout(BINS), 16)
         scan = smem.allocate_tensor(Uint32, cute.make_layout(WARPS), 16)
         info = smem.allocate_tensor(Int32, cute.make_layout(8), 16)
-        if cutlass.const_expr(self.enable_pdl):
-            cute.arch.griddepcontrol_wait()
-
         values = []
         keys = []
         live = Uint32(0)
+        if cutlass.const_expr(self.enable_pdl):
+            cute.arch.griddepcontrol_wait()
         for i in cutlass.range_constexpr(self.keys):
             value = scores[row, tid + THREADS * i]
             key = _live_key(value)
@@ -212,6 +211,8 @@ class OwnedTopMSend(_RadixRow):
         for c in cutlass.range(tid, self.sent, THREADS, unroll=1):
             if c >= Int32(count):
                 out[row, c] = bits_float(Uint32(NEG_INF_BITS))
+        if cutlass.const_expr(self.enable_pdl):
+            cute.arch.griddepcontrol_launch_dependents()
 
 
 class OwnedSelectTopM(_RadixRow):

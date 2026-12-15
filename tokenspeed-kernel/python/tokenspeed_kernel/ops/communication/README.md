@@ -298,6 +298,8 @@ matches; CUDA graph replays need no host state.
 reserves `4 * ranks * cap_bytes` of symmetric memory before the KV cache is
 sized. Calls on a group run in the same order on every rank and never
 overlap one another; every wait is bounded by the state's timeout and traps.
+With PDL, each call waits before reading the shared counter and signals
+dependents after writing the output, before updating the counter.
 The runtime prepares one per KVP group (`prepare_small_exchange`), and
 `AutoBackend` routes fitting `all_gather_single`, equal-split
 `all_to_all_single` and `all_gather` calls to it (on a multicast group, an

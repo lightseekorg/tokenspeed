@@ -294,8 +294,10 @@ candidates on Hopper) and `indexer_topk_prefill` (prefill). The FP8 fused
 prefill scorer, which never materializes logits, is unchanged.
 
 Decode, prefill, KVP candidate selection and the decode fallback use the
-process PDL setting. With PDL enabled, each CTA waits before reading scores
+process PDL setting. With PDL enabled, each GVR CTA waits before reading scores
 or row bounds and signals the next grid, including on empty and short rows.
+KVP slot translation, MXFP4 index packing, candidate gathering and top-m
+score selection signal dependents after their final stores.
 Warmup caches plans for the selected setting, which CUDA graphs retain on replay.
 
 GVR samples each row to place a threshold bracket, counts the whole row into

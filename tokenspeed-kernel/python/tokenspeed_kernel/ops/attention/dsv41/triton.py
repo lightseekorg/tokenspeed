@@ -3736,14 +3736,15 @@ def _index_k_write_pack_query_kernel(
     HEADS: tl.constexpr,
     enable_pdl: tl.constexpr,
 ):
-    if enable_pdl:
-        tl.extra.cuda.gdc_wait()
     token = tl.program_id(0).to(tl.int64)
     head = tl.program_id(1)
-    _pack_index_query_row(X, V, S, X0, X1, X2, token * HEADS + head, HEADS)
+    row = token * HEADS + head
+    if enable_pdl:
+        tl.extra.cuda.gdc_wait()
+    _pack_index_query_row(X, V, S, X0, X1, X2, row, HEADS)
     if weights_out_ptr is not None:
         w = tl.load(weights_ptr + token * weights_stride + head).to(tl.float32)
-        tl.store(weights_out_ptr + token * HEADS + head, w * softmax_scale)
+        tl.store(weights_out_ptr + row, w * softmax_scale)
     # A row's first head also writes its key.
     if head == 0:
         _index_k_layernorm_fp8_scatter_row(
@@ -3769,6 +3770,8 @@ def _index_k_write_pack_query_kernel(
             MXFP4,
             UE8M0,
         )
+    if enable_pdl:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 @triton.jit

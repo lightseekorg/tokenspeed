@@ -62,6 +62,7 @@ from cutlass import Int32, Int64, Uint32, Uint64
 from cutlass._mlir.dialects import llvm
 from cutlass.cute.runtime import from_dlpack, make_fake_compact_tensor, make_fake_stream
 from cutlass.cutlass_dsl import T, dsl_user_op
+from tokenspeed_kernel.platform import pdl_enabled
 
 # Payload bytes per unit; a unit occupies twice that in a receive slot.
 UNIT = 16
@@ -292,10 +293,13 @@ def _wait_at_least(addr, value, deadline, *, loc=None, ip=None):
 class LLExchange:
     """One call: push this rank's units, then receive every rank's."""
 
-    def __init__(self, ranks: int, gather: bool, multicast: bool, floats: bool):
+    def __init__(
+        self, ranks: int, gather: bool, multicast: bool, floats: bool, enable_pdl: bool
+    ):
         self.ranks = ranks
         self.gather = gather
         self.multicast = multicast
+        self.enable_pdl = enable_pdl
         # Float words travel as themselves (see SENTINEL), else as LL elements.
         self.floats = floats
         self.slot = UNIT if floats else 2 * UNIT
@@ -305,7 +309,10 @@ class LLExchange:
         self.kernel(
             src, out, peers, ctrl, units, cap, rank, grid, multicast, timeout, query
         ).launch(  # fmt: skip
-            grid=(grid, 1, 1), block=(THREADS, 1, 1), stream=stream
+            grid=(grid, 1, 1),
+            block=(THREADS, 1, 1),
+            stream=stream,
+            use_pdl=self.enable_pdl,
         )
 
     @cute.kernel
@@ -313,14 +320,16 @@ class LLExchange:
         """Push this rank's units for the call's parity, then poll every rank's."""
         tid, _, _ = cute.arch.thread_idx()
         block, _, _ = cute.arch.block_idx()
+        total = Int64(self.ranks) * Int64(units)
+        start = Int64(block) * THREADS + Int64(tid)
+        stride = Int64(grid) * THREADS
+        if cutlass.const_expr(self.enable_pdl):
+            cute.arch.griddepcontrol_wait()
         deadline = _globaltimer() + timeout
         count = _load_count(ctrl) + Uint64(1)
         epoch = Uint32((count - Uint64(1)) % Uint64(0xFFFFFFFF) + Uint64(1))
         parity = Int64(count & Uint64(1))
         sender_row = (parity * self.ranks + Int64(rank)) * Int64(cap)
-        total = Int64(self.ranks) * Int64(units)
-        start = Int64(block) * THREADS + Int64(tid)
-        stride = Int64(grid) * THREADS
         # Push: unit j for rank d into d's slot [parity][rank][j].
         i = start
         if cutlass.const_expr(self.multicast):
@@ -360,6 +369,8 @@ class LLExchange:
                 _poll_unit(slot, out + i * UNIT, epoch, deadline)
             i = i + stride
         cute.arch.sync_threads()
+        if cutlass.const_expr(self.enable_pdl):
+            cute.arch.griddepcontrol_launch_dependents()
         if tid == 0:
             _finish(ctrl, Uint32(grid), count)
 
@@ -381,13 +392,24 @@ class LLExchange:
 
 
 @functools.cache
-def _compiled(ranks: int, gather: bool, multicast: bool, floats: bool, device_index: int, *, with_query: bool):  # fmt: skip
+def _compiled(
+    ranks: int,
+    gather: bool,
+    multicast: bool,
+    floats: bool,
+    device_index: int,
+    *,
+    with_query: bool,
+    enable_pdl: bool,
+):
     with torch.cuda.device(device_index):
         peers = make_fake_compact_tensor(cutlass.Int64, (ranks,), assumed_align=8)
         args = (Int64(0), Int64(0), peers, Int64(0), Int32(1), Int32(1), Int32(0))
         query = (Int64(0), Int64(0), Int32(1), Int32(1)) if with_query else None
         args += (Int32(1), Int64(0), Int64(1), query, make_fake_stream())
-        return cute.compile(LLExchange(ranks, gather, multicast, floats), *args)
+        return cute.compile(
+            LLExchange(ranks, gather, multicast, floats, enable_pdl), *args
+        )
 
 
 class LLExchangeState:
@@ -435,6 +457,7 @@ class LLExchangeState:
                     False,
                     device.index,
                     with_query=False,
+                    enable_pdl=pdl_enabled(),
                 )
             # A float cap's slots start armed with the sentinel.
             self.float_workspace: torch.Tensor | None = None
@@ -464,6 +487,7 @@ class LLExchangeState:
                         True,
                         device.index,
                         with_query=with_query,
+                        enable_pdl=pdl_enabled(),
                     )
             # Scores peers read in place, after every rank's scores address (no ordinary storage).
             self.score_cap_bytes = score_cap_bytes
@@ -562,6 +586,7 @@ class LLExchangeState:
             floats,
             self.device.index,
             with_query=query is not None,
+            enable_pdl=pdl_enabled(),
         )(
             Int64(src.data_ptr()),
             Int64(out.data_ptr()),
