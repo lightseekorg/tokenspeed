@@ -169,9 +169,10 @@ including custom capture-size lists that omit batch size 1.
 
 Fixed-width greedy verification, fixed-width Sonic verification, fixed-width
 Sonic sampled verification (`--sampling-backend sonic
---enable-speculative-sampling`), and fixed-width FlashInfer block verification
-(`--sampling-backend flashinfer --enable-speculative-sampling
---speculative-rejection-sample-method block`) can use the flag without adaptive
+--enable-speculative-sampling`), and fixed-width FlashInfer block or synthetic
+verification (`--sampling-backend flashinfer --enable-speculative-sampling`
+with `--speculative-rejection-sample-method block` or
+`--synthetic-acceptance-length`) can use the flag without adaptive
 verification. For the block verification rule and its costs, see
 [Block verification](../configuration/speculative-decoding.md#block-verification-experimental).
 Sampled adaptive verification uses the existing requirements above, including

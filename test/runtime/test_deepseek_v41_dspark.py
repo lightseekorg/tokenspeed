@@ -2402,10 +2402,47 @@ def test_dp_local_graphs_accept_flashinfer_block_verification(extra):
 
 
 @pytest.mark.parametrize(
+    "extra",
+    [
+        ["--synthetic-acceptance-length", "3.51"],
+        [
+            "--speculative-rejection-sample-method",
+            "synthetic",
+            "--synthetic-acceptance-length",
+            "3.51",
+        ],
+        [
+            "--speculative-rejection-sample-method",
+            "synthetic",
+            "--synthetic-acceptance-length",
+            "3.51",
+            "--sampling-stream",
+            "per-request",
+        ],
+    ],
+)
+def test_dp_local_graphs_accept_flashinfer_synthetic_verification(extra):
+    """DP-local graphs admit synthetic verification on flashinfer."""
+    args = prepare_server_args(
+        _dp_local_sampled_dspark_cli("--sampling-backend", "flashinfer", *extra)
+    )
+    assert args.enable_dp_local_cuda_graph
+    assert args.sampling_backend == "flashinfer"
+    assert args.speculative_rejection_sample_method == "synthetic"
+    assert args.synthetic_acceptance_length == 3.51
+    assert args.mapping.attn.dp_size == 16
+    assert args.mapping.attn.tp_size == 1
+
+
+@pytest.mark.parametrize(
     "extra,error",
     [
-        # Fixed-width flashinfer verifies sampled drafts by block only.
-        (["--sampling-backend", "flashinfer"], "flashinfer with block verification"),
+        # Fixed-width flashinfer verifies sampled drafts by block or synthetic
+        # only.
+        (
+            ["--sampling-backend", "flashinfer"],
+            "flashinfer with block or synthetic verification",
+        ),
         # The native V4.1 drafter records no proposals for triton.
         (
             [
@@ -2414,7 +2451,7 @@ def test_dp_local_graphs_accept_flashinfer_block_verification(extra):
                 "--speculative-rejection-sample-method",
                 "block",
             ],
-            "flashinfer with block verification",
+            "flashinfer with block or synthetic verification",
         ),
         # The packed adaptive verifier has the token-wise rule only.
         (
@@ -2429,6 +2466,20 @@ def test_dp_local_graphs_accept_flashinfer_block_verification(extra):
                 "--disable-prefill-graph",
             ],
             "standard rejection sampling",
+        ),
+        # Adaptive verification requires real acceptance, not synthetic.
+        (
+            [
+                "--sampling-backend",
+                "flashinfer",
+                "--synthetic-acceptance-length",
+                "3.51",
+                "--enable-dsv41-adaptive-dspark",
+                "--sampling-stream",
+                "per-request",
+                "--disable-prefill-graph",
+            ],
+            "adaptive DSpark requires real acceptance",
         ),
     ],
 )
@@ -2522,7 +2573,10 @@ def test_bind_sampling_backend_contracts_for_sonic():
         return_value=SimpleNamespace(multi_processor_count=4),
     ):
         triton_backend = TritonSamplingBackend(sonic_cfg)
-    with pytest.raises(ValueError, match="block flashinfer, or fixed-width sonic"):
+    with pytest.raises(
+        ValueError,
+        match="adaptive, block, or synthetic flashinfer, or fixed-width sonic",
+    ):
         _drafter(adaptive=False).bind_sampling_backend(triton_backend)
 
 
@@ -2583,7 +2637,10 @@ def test_bind_sampling_backend_rejects_token_wise_fixed_width_flashinfer(
     )
     with pytest.raises(
         ValueError,
-        match="flashinfer sampled V4.1 DSpark requires adaptive or block verification",
+        match=(
+            "flashinfer sampled V4.1 DSpark requires adaptive, block, or "
+            "synthetic verification"
+        ),
     ):
         drafter.bind_sampling_backend(flashinfer)
 
@@ -2636,7 +2693,14 @@ def _sampled_v41_draft_model(monkeypatch, rejection_method: str):
     return config, adapter
 
 
-def _fixed_width_sampler(sampling_backend: str, *, rows: int, width: int, vocab: int):
+def _fixed_width_sampler(
+    sampling_backend: str,
+    *,
+    rows: int,
+    width: int,
+    vocab: int,
+    synthetic_acceptance_length: float | None,
+):
     """A fixed-width verifier with three requests admitted into slots 1..3.
 
     Args:
@@ -2644,6 +2708,7 @@ def _fixed_width_sampler(sampling_backend: str, *, rows: int, width: int, vocab:
         rows: Most requests per step.
         width: Verify width: the anchor and the draft block.
         vocab: Vocabulary size.
+        synthetic_acceptance_length: Forced acceptance length, or ``None``.
 
     Returns:
         The verifier, holding a filtered, a top-k and a greedy request.
@@ -2656,7 +2721,7 @@ def _fixed_width_sampler(sampling_backend: str, *, rows: int, width: int, vocab:
     from tokenspeed.runtime.sampling.sampling_params import SamplingParams
 
     config = SamplingBackendConfig(
-        synthetic_acceptance_length=None,
+        synthetic_acceptance_length=synthetic_acceptance_length,
         enable_speculative_sampling=True,
         sampling_stream="batch",
         logprob_order="torch",
@@ -2800,7 +2865,10 @@ class _DraftRound:
 
 
 def _sampled_draft_round(
-    monkeypatch, sampling_backend: str, rejection_method: str
+    monkeypatch,
+    sampling_backend: str,
+    rejection_method: str,
+    synthetic_acceptance_length: float | None,
 ) -> _DraftRound:
     """Three requests of a sampled V4.1 drafter bound to a fixed-width verifier.
 
@@ -2808,6 +2876,7 @@ def _sampled_draft_round(
         monkeypatch: Pytest fixture scoping the server-args overrides.
         sampling_backend: ``"sonic"`` or ``"flashinfer"``.
         rejection_method: The server's speculative rejection method.
+        synthetic_acceptance_length: Forced acceptance length, or ``None``.
 
     Returns:
         The round, with block 5 (width 6) drafts over three requests.
@@ -2844,7 +2913,11 @@ def _sampled_draft_round(
     )
     drafter.bind_sampling_backend(
         _fixed_width_sampler(
-            sampling_backend, rows=rows, width=width, vocab=config.vocab_size
+            sampling_backend,
+            rows=rows,
+            width=width,
+            vocab=config.vocab_size,
+            synthetic_acceptance_length=synthetic_acceptance_length,
         )
     )
     return _DraftRound(
@@ -2867,20 +2940,32 @@ def _sampled_draft_round(
     reason="sampled V4.1 DSpark verifiers require NVIDIA CUDA",
 )
 @pytest.mark.parametrize(
-    "sampling_backend,rejection_method",
-    [("sonic", "standard"), ("flashinfer", "block")],
+    "sampling_backend,rejection_method,synthetic_acceptance_length",
+    [
+        ("sonic", "standard", None),
+        ("flashinfer", "block", None),
+        ("flashinfer", "synthetic", 3.51),
+    ],
 )
 @torch.inference_mode()
 def test_fixed_width_dspark_drafter_runs_sampled_and_cuda_graph(
-    monkeypatch, sampling_backend, rejection_method
+    monkeypatch,
+    sampling_backend,
+    rejection_method,
+    synthetic_acceptance_length,
 ):
     """Fixed-width verifiers arm sampled V4.1 drafts that replay in a graph.
 
-    Sonic (token-wise) and flashinfer (block verification) each bind the
-    drafter, which then records normalized proposal laws, replays them
+    Sonic (token-wise) and flashinfer (block or synthetic verification) each
+    bind the drafter, which then records normalized proposal laws, replays them
     bit-exactly from a CUDA graph, and writes only its state write slots.
     """
-    draft_round = _sampled_draft_round(monkeypatch, sampling_backend, rejection_method)
+    draft_round = _sampled_draft_round(
+        monkeypatch,
+        sampling_backend,
+        rejection_method,
+        synthetic_acceptance_length,
+    )
     drafter = draft_round.drafter
     assert drafter.adaptive_verify is None
     assert drafter._sampled_workspace is not None
