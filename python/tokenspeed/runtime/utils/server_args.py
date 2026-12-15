@@ -1281,8 +1281,8 @@ class ServerArgs:
             and not flashinfer_block_verify
         ):
             raise ValueError(
-                "DP-local CUDA graphs require greedy, sonic, or adaptive DSpark "
-                "sampling, or flashinfer block verification"
+                "DP-local CUDA graphs require greedy or sonic sampling, adaptive "
+                "DSpark, or flashinfer with block verification"
             )
 
     def validate_dsv41_adaptive_dspark(self) -> None:
@@ -5893,8 +5893,9 @@ class ServerArgs:
             default=ServerArgs.enable_dp_local_cuda_graph,
             help="Select decode CUDA graph capacities independently on attention-DP "
             "ranks. Currently requires a supported DSPARK drafter, target and draft "
-            "MegaMoE, TP1 for attention/dense/MoE/LM head, and greedy, sonic, or "
-            "adaptive DSpark sampling, or flashinfer block verification.",
+            "MegaMoE, and TP1 for attention/dense/MoE/LM head. The sampler must be "
+            "greedy, sonic, adaptive DSpark, or flashinfer with "
+            "--speculative-rejection-sample-method block.",
         )
         parser.add_argument(
             "--enable-dsv41-adaptive-dspark",

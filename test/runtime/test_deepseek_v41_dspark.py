@@ -2405,7 +2405,7 @@ def test_dp_local_graphs_accept_flashinfer_block_verification(extra):
     "extra,error",
     [
         # Fixed-width flashinfer verifies sampled drafts by block only.
-        (["--sampling-backend", "flashinfer"], "flashinfer block verification"),
+        (["--sampling-backend", "flashinfer"], "flashinfer with block verification"),
         # The native V4.1 drafter records no proposals for triton.
         (
             [
@@ -2414,7 +2414,7 @@ def test_dp_local_graphs_accept_flashinfer_block_verification(extra):
                 "--speculative-rejection-sample-method",
                 "block",
             ],
-            "flashinfer block verification",
+            "flashinfer with block verification",
         ),
         # The packed adaptive verifier has the token-wise rule only.
         (
