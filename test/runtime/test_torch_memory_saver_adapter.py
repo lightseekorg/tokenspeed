@@ -3010,14 +3010,12 @@ def test_fixed_width_dspark_sampled_drafting_survives_sleep_with_zero_ordinary_b
     cycles leave zero ordinary allocator bytes and keep addresses and data.
     """
     memory_saver = pytest.importorskip("torch_memory_saver")
+    command = (
+        f"from test.runtime.test_torch_memory_saver_adapter import {check}; {check}()"
+    )
     with memory_saver.configure_subprocess():
         subprocess.run(
-            [
-                sys.executable,
-                "-c",
-                f"from test.runtime.test_torch_memory_saver_adapter import {check}; "
-                f"{check}()",
-            ],
+            [sys.executable, "-c", command],
             cwd=Path(__file__).resolve().parents[2],
             check=True,
             timeout=90,
