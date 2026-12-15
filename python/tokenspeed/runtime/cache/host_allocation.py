@@ -174,6 +174,30 @@ def host_prefault_lock(numa_node: int | None) -> Iterator[None]:
         yield
 
 
+def _prefault_reserve_bytes(total_bytes: int) -> int:
+    return min(_HOST_HEADROOM_CAP_BYTES, total_bytes // 20)
+
+
+def host_prefault_share(
+    *, numa_node: int, ranks_on_numa_node: int, nprocs_per_node: int
+) -> tuple[int, str] | None:
+    """Split each shared limit after setting aside its prefault reserve once."""
+    shares = []
+    node = _numa_node_memory_bytes(numa_node)
+    if node is not None:
+        total, available = node
+        room = max(0, available - _prefault_reserve_bytes(total))
+        shares.append(
+            (room // ranks_on_numa_node, f"NUMA node {numa_node} prefault budget")
+        )
+    cgroup = _cgroup_hard_memory_bytes()
+    if cgroup is not None:
+        total, available, scope = cgroup
+        room = max(0, available - _prefault_reserve_bytes(total))
+        shares.append((room // nprocs_per_node, f"{scope} prefault budget"))
+    return min(shares, default=None)
+
+
 def check_host_memory_available(
     required_bytes: int,
     *,
@@ -207,7 +231,7 @@ def check_host_memory_available(
     for total_bytes, available_bytes, scope in checks:
         if total_bytes <= 0:
             continue
-        reserve_bytes = min(_HOST_HEADROOM_CAP_BYTES, total_bytes // 20)
+        reserve_bytes = _prefault_reserve_bytes(total_bytes)
         if required_bytes + reserve_bytes > available_bytes:
             raise MemoryError(
                 f"{scope} has {available_bytes / (1 << 30):.2f} GiB available "

@@ -185,7 +185,16 @@ is rounded up to OS pages independently. The separate slot-state arena keeps
 the PyTorch allocation policy. Failed registration releases completed chunks.
 Tensor views retain the mapping. Final release waits for the allocating
 worker's CUDA device, unregisters every chunk, then unmaps it. Chunking reduces
-individual registration size, not total pinned memory or host budget checks.
+the size of each registration. The full mappings still count against the
+pinned memory budget.
+
+For NUMA-bound mappings, ratio sizing limits the combined pools to the
+tighter of the configured per-rank budget and the available prefault budget.
+Each NUMA node and hard memory cgroup reserves 5% of its capacity (up to
+4 GiB) before the remaining free memory is divided among its ranks. The
+snapshot keeps its requested size and Host L2 shrinks to fit. An explicit
+L2 size that exceeds the budget is rejected. Each allocation checks free
+memory again before touching the pages.
 
 Registration chunks are rounded down to multiples of both the Host LCM block
 and the OS page size; the requested limit must fit at least one such unit.

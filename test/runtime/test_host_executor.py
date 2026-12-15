@@ -146,6 +146,45 @@ def _registration_limit_rank(rank, rendezvous):
                 host_register_chunk_bytes=2 * mmap.PAGESIZE,
                 world_cpu_group=torch.distributed.group.WORLD,
             )
+        # Each NUMA node can spare 1 GiB after its reserve. Ranks sharing
+        # the same node split that space before sizing their L2 pools.
+        from tokenspeed.runtime.cache import host_allocation
+
+        gib = 1 << 30
+        # If one rank cannot fit even one block, neither may start pinning.
+        for node, free, expected in ((0, 2, 1), (rank, 2, 3), (rank, 2 - rank, 0)):
+            with (
+                patch.object(
+                    host_allocation,
+                    "_numa_node_memory_bytes",
+                    return_value=(20 * gib, free * gib),
+                ),
+                patch.object(
+                    host_allocation, "_cgroup_hard_memory_bytes", return_value=None
+                ),
+                (
+                    nullcontext()
+                    if expected
+                    else pytest.raises(ValueError, match="Not enough Host memory")
+                ),
+            ):
+                executor, _ = tests._build(
+                    available_gb=64,
+                    nprocs_per_node=2,
+                    numa_node=node,
+                    device_lcm_blocks=2,
+                    host_lcm_block_bytes=gib // 4,
+                    snapshot_pool=RetractionPoolRequest(
+                        host_gb=0,
+                        ratio=0.5,
+                        max_retracted_requests=1,
+                        tail_lcm_blocks_per_request=1,
+                    ),
+                    is_nvidia=True,
+                    host_register_chunk_bytes=gib,
+                    world_cpu_group=torch.distributed.group.WORLD,
+                )
+                assert executor.num_host_pages - 1 == expected
     finally:
         torch.distributed.destroy_process_group()
 
@@ -1529,6 +1568,8 @@ class TestHostMemoryShareTest:
         world_cpu_group=None,
         is_nvidia=False,
         host_register_chunk_bytes=0,
+        host_headroom_bytes=None,
+        numa_node=None,
         block_alignment=1,
     ):
         """An executor at --kvstore-ratio 2, L2-only by default, and its mocked
@@ -1591,6 +1632,9 @@ class TestHostMemoryShareTest:
                 return_value=host_lcm_block_bytes,
             ),
             patch.object(executor_module, "HostCacheStorage", return_value=storage),
+            patch.object(
+                executor_module.host_memory, "host_numa_node", return_value=numa_node
+            ),
             patch.object(lanes_module.psutil, "virtual_memory", return_value=available),
             patch.object(lanes_module, "cgroup_memory_headroom", return_value=None),
             patch.object(executor_module, "LayerwiseLoadTracker", return_value=tracker),
@@ -1615,6 +1659,7 @@ class TestHostMemoryShareTest:
                 pool,
                 host_register_chunk_bytes=host_register_chunk_bytes,
                 host_register_serialize=False,
+                host_headroom_bytes=host_headroom_bytes,
                 l2_tier=l2_tier,
                 host_ratio=2.0,
                 host_size_gb=host_size_gb,
@@ -1669,6 +1714,63 @@ class TestHostMemoryShareTest:
         assert registered_host_bytes(blocks * self.BLOCK_BYTES) <= room
         assert registered_host_bytes((blocks + 1) * self.BLOCK_BYTES) > room
 
+    def test_chunked_snapshot_and_l2_round_to_separate_pages(self):
+        page = mmap.PAGESIZE
+        executor, _ = self._build(
+            available_gb=(self.headroom + 13 * page // 2) / self.GB,
+            nprocs_per_node=1,
+            device_lcm_blocks=2,
+            host_lcm_block_bytes=3 * page // 2,
+            snapshot_pool=RetractionPoolRequest(
+                host_gb=0,
+                ratio=0.5,
+                max_retracted_requests=1,
+                tail_lcm_blocks_per_request=1,
+            ),
+            is_nvidia=True,
+            host_register_chunk_bytes=3 * page,
+        )
+        # The snapshot takes two pages. A third L2 block needs five L2
+        # pages, so the two mappings would exceed the 6.5-page budget.
+        assert executor.num_snapshot_pages - 1 == 1
+        assert executor.num_host_pages - 1 == 2
+
+    def test_chunked_ratio_preserves_cgroup_reserve_for_snapshot(
+        self, tmp_path, monkeypatch
+    ):
+        from tokenspeed.runtime.cache import host_allocation
+
+        lanes = _lanes_module()
+        gib = 1 << 30
+        (tmp_path / "memory.max").write_text(str(25 * gib))
+        (tmp_path / "memory.current").write_text(str(23 * gib))
+        monkeypatch.setattr(
+            lanes, "_memory_cgroup_dirs", lambda: [("v2", tmp_path, tmp_path)]
+        )
+        monkeypatch.setattr(
+            host_allocation, "_numa_node_memory_bytes", lambda node: None
+        )
+        executor, _ = self._build(
+            available_gb=2 * gib / self.GB,
+            nprocs_per_node=1,
+            numa_node=0,
+            device_lcm_blocks=2,
+            host_lcm_block_bytes=gib // 4,
+            snapshot_pool=RetractionPoolRequest(
+                host_gb=0,
+                ratio=1.0,
+                max_retracted_requests=1,
+                tail_lcm_blocks_per_request=1,
+            ),
+            is_nvidia=True,
+            host_register_chunk_bytes=gib,
+            host_headroom_bytes=gib,
+        )
+        # Of 2 GiB free, keep 1.25 GiB for the cgroup guard and 0.5 GiB
+        # for the snapshot. Only one 256 MiB L2 block fits.
+        assert executor.num_snapshot_pages - 1 == 2
+        assert executor.num_host_pages - 1 == 1
+
     def test_ratio_alignment_agrees_across_unequal_pp_stages(
         self, tmp_path, monkeypatch
     ):
@@ -1688,7 +1790,9 @@ class TestHostMemoryShareTest:
             join=True,
         )
 
-    def test_chunk_limit_rejected_on_all_pp_stages(self, tmp_path, monkeypatch):
+    def test_chunk_limits_and_prefault_budgets_across_ranks(
+        self, tmp_path, monkeypatch
+    ):
         torch = import_module("torch")
         if (
             not torch.distributed.is_available()
