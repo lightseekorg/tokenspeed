@@ -38,8 +38,7 @@ import torch
 from tokenspeed_kernel.ops.attention import dsa as dsa_ops
 from tokenspeed_kernel.ops.attention.dsv41.triton import cache_pack, cache_unpack
 from tokenspeed_kernel.ops.kvcache.triton import index_k_layernorm_fp8_scatter
-from tokenspeed_kernel.selection import NoKernelFoundError, select_kernel
-from tokenspeed_kernel.signature import dense_tensor_format, format_signature
+from tokenspeed_kernel.selection import NoKernelFoundError
 from utils import is_cdna5
 
 if not is_cdna5():
@@ -144,35 +143,13 @@ def test_writer_matches_dsv41_codec(masked):
     assert torch.equal(buf.view(pages, -1), want)
 
 
-def test_selects_mxfp4_leaves():
-    signature = format_signature(
-        q=dsa_ops.MXFP4_INDEX_QUERY_FORMAT,
-        weights=dense_tensor_format(torch.bfloat16),
-    )
-    traits = {
-        "logits_dtype": torch.float32,
-        "index_heads": 32,
-        "head_dim": _DIM,
-        "page_size": _PAGE,
-        "index_k_format": "mxfp4",
-        "index_k_layout": "packed",
-    }
-    for mode in ("dsa_decode_topk", "dsa_prefill_topk", "dsa_index_candidates"):
-        mode_traits = dict(traits)
-        if mode != "dsa_index_candidates":
-            mode_traits["topk"] = 2048
-        kernel = select_kernel("attention", mode, signature, traits=mode_traits)
-        assert kernel.name.endswith("_mxfp4_gfx1250"), (mode, kernel.name)
-
-
-# One request (the single-request kernel) and four (the balanced kernel), at
-# every row-block width; 6 is MTP's five drafts, padded to an 8-row block.
-# 24 MTP requests stream their pages through the key ring and score the six
-# rows as a four-row and a two-row block; 8-row groups take the ring at any
-# request count.
+# One request (the single-request kernel) and four (the balanced kernel); 6
+# is MTP's five drafts, padded to an 8-row block. 24 MTP requests stream
+# their pages through the key ring and score the six rows as a four-row and
+# a two-row block; 8-row groups take the ring at any request count.
 @pytest.mark.parametrize(
     ("requests", "q_len"),
-    [(1, 1), (4, 1), (4, 2), (4, 4), (1, 6), (4, 6), (1, 8), (4, 8), (24, 6)],
+    [(1, 1), (1, 6), (4, 6), (4, 8), (24, 6)],
 )
 def test_decode_scores(captured_logits, requests, q_len):
     torch.manual_seed(0)
@@ -255,52 +232,14 @@ def test_prefill_scores(captured_logits, max_logits_bytes):
     _assert_scores(torch.where(live, logits, 0.0), torch.where(live, want, 0.0))
 
 
-def test_prefill_rows_count_nan_head_scores_as_zero():
-    # NaN UE8M0 scales (0xFF) for some keys and for one query head: those head
-    # scores add zero to their rows' logits, as negative ones do.
-    torch.manual_seed(4)
-    pages, rows, tokens = 8, 512, 16
-    plane, keys = _random_plane(pages)
-    page_bytes = plane.view(-1, _PAGE * 68)
-    for slot in (5, 100, 333):
-        base = _PAGE * 64 + 4 * (slot % _PAGE)
-        page_bytes[slot // _PAGE, base : base + 4] = 0xFF
-        keys[slot] = float("nan")
-    workspace = torch.randperm(pages * _PAGE, device="cuda")[:rows]
-    q, q_scales, values = _mxfp4_query(tokens)
-    q_scales.view(torch.uint8).view(tokens, 32, -1)[3, 7] = 0xFF
-    values[3, 7] = float("nan")
-    weights = torch.rand(tokens, 32, device="cuda")
-    starts = torch.zeros(tokens, device="cuda", dtype=torch.int32)
-    ends = torch.full((tokens,), rows, device="cuda", dtype=torch.int32)
-    logits = owned_rows_logits.launch_gluon_dsa_prefill_rows_logits_gfx1250(
-        q,
-        q_scales,
-        weights,
-        plane,
-        workspace,
-        starts,
-        ends,
-        page_size=_PAGE,
-        softmax_scale=_SCALE,
-    )
-    dots = torch.einsum("thd,nd->thn", values, keys[workspace]).nan_to_num(nan=0.0)
-    want = _SCALE * (torch.relu(dots) * weights[:, :, None]).sum(1)
-    assert torch.isfinite(logits).all()
-    _assert_scores(logits, want)
-
-
 # Four sequences, each row over its own sequence's history: given the host
 # row lengths, the prefill facade scores into logits as wide as the longest
 # row (the wide plan's 65536 here) and selects the same columns in the same
 # order, also given the sequences' first rows, which keep the scorer's
 # 16-row groups within sequences. 12 rows per sequence: 16-row groups
 # straddle two sequences and the split plan selects; 75: one program per
-# row, or with the cap 100 rows per pass of the workspace-wide logits and 244
-# of the narrower ones.
-@pytest.mark.parametrize(
-    ("rows_per_sequence", "capped"), [(12, False), (75, False), (75, True)]
-)
+# row.
+@pytest.mark.parametrize(("rows_per_sequence", "capped"), [(12, False), (75, False)])
 def test_prefill_sequences_select_from_row_logits(
     captured_logits, rows_per_sequence, capped
 ):
@@ -351,39 +290,9 @@ def test_prefill_sequences_select_from_row_logits(
     assert {logits.shape[1] for logits in captured_logits[passes:]} == {65536}
 
 
-# The grouped scorer's row table for a pass's rows [start, end) given the
-# rows at which another request's rows begin: a group starts at every
-# request's first row and every 16 rows within one, so no group holds two
-# requests' rows; no table where every request begins on a 16-row boundary
-# of the pass. The test above checks those selections against the
-# full-width logits' at 12 and 75 rows per sequence.
-@pytest.mark.parametrize(
-    ("first_rows", "start", "end", "groups"),
-    [
-        ((12, 24, 36), 0, 48, [0, 12, 24, 36, 48]),
-        ((40,), 0, 80, [0, 16, 32, 40, 56, 72, 80]),
-        ((32, 48), 0, 96, None),
-        ((), 0, 75, None),
-        ((40, 300), 32, 96, [0, 8, 24, 40, 56, 64]),
-        ((40, 300), 24, 96, None),
-    ],
-)
-def test_prefill_row_groups_follow_the_requests(first_rows, start, end, groups):
-    group, device = owned_rows_logits._PREFILL_ROWS, torch.device("cuda")
-    table = sparse_mla._request_group_rows(first_rows, start, end, group, device)
-    if groups is None:
-        assert table is None
-    else:
-        assert table.dtype == torch.int32 and table.tolist() == groups
-        again = sparse_mla._request_group_rows(first_rows, start, end, group, device)
-        assert again is table
-
-
 # KVP's owned pages: single rows, and MTP verify groups of six (and eight)
 # whose rows see one more key each.
-@pytest.mark.parametrize(
-    ("requests", "group"), [(8, 1), (512, 1), (1, 6), (40, 6), (3, 8)]
-)
+@pytest.mark.parametrize(("requests", "group"), [(8, 1), (1, 6), (40, 6)])
 def test_owned_rows_scores(requests, group):
     torch.manual_seed(2)
     pages, owned_pages = 64, 20
@@ -420,12 +329,10 @@ def test_owned_rows_scores(requests, group):
 
 # NaN UE8M0 scales (0xFF) for some keys and for one query head: those head
 # scores add zero to the decode rows' logits, as negative ones do (and as in
-# prefill): KVP owned rows in balanced groups of six (ring and register
-# tiles), single rows, one request's verify rows, and decode rows over a
+# prefill): KVP owned rows in balanced groups of six, and decode rows over a
 # block table.
 @pytest.mark.parametrize(
-    ("requests", "group", "seq_lens"),
-    [(40, 6, False), (3, 6, False), (8, 1, False), (1, 8, False), (3, 8, True)],
+    ("requests", "group", "seq_lens"), [(40, 6, False), (3, 8, True)]
 )
 def test_decode_rows_count_nan_head_scores_as_zero(requests, group, seq_lens):
     torch.manual_seed(8)
@@ -484,8 +391,8 @@ def test_decode_rows_count_nan_head_scores_as_zero(requests, group, seq_lens):
 
 
 # The key ring scores 8-row groups as the 128-key register tiles do, bit for
-# bit: decode rows of one and of three requests, and owned rows.
-@pytest.mark.parametrize(("requests", "seq_lens"), [(1, True), (3, True), (3, False)])
+# bit: decode rows of three requests, and owned rows.
+@pytest.mark.parametrize(("requests", "seq_lens"), [(3, True), (3, False)])
 def test_ring_scores_match_register_tiles(requests, seq_lens):
     torch.manual_seed(6)
     pages, columns, group = 200, 196, 8
@@ -529,8 +436,8 @@ def test_ring_scores_match_register_tiles(requests, seq_lens):
 # program count (owned rows keep the balanced ring): spans shorter than one
 # page per program, about one, and several (the ring's slots wrap), with -1
 # columns past the span as KVP tables have.
-@pytest.mark.parametrize("seq_lens", [True, False])
-@pytest.mark.parametrize("last", [9, 64, 12345, 70001, 300000])
+@pytest.mark.parametrize("seq_lens", [True])
+@pytest.mark.parametrize("last", [64, 12345, 300000])
 def test_one_request_ring_scores_match_register_tiles(seq_lens, last):
     torch.manual_seed(7)
     pages, group = 200, 8

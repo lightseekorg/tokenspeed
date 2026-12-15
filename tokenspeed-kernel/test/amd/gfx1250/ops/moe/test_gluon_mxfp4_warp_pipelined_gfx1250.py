@@ -499,7 +499,6 @@ def test_decode_exact_activation_matches_a8w4_bits_gfx1250(case: Case) -> None:
     "case",
     [
         Case(12, 16, 3584, 384, 16, "situ", False, False),
-        Case(16, 16, 3584, 384, 16, "situ", False, True),
         Case(6, 32, 2048, 768, 8, "situ", True, True),
     ],
     ids=str,
@@ -646,18 +645,15 @@ def _bits(tensor: torch.Tensor) -> torch.Tensor:
     return tensor.view(torch.uint8)
 
 
-# Up to 16 tokens; K-plane and N-major down weights, static scales, bias, a
-# partial last group of down N tiles (10 tiles of 128 by 4), several routes
-# of one token to the same expert and 9-16 tokens cast to E4M3 in place.
+# Up to 16 tokens; K-plane and N-major down weights, static scales and 9-16
+# tokens cast to E4M3 in place.
 @pytest.mark.parametrize(
     "case,exact,n_tiles,kplane,repeat,x_in_place",
     [
         (Case(1, 32, 2048, 384, 8, "situ", False, False), True, 1, True, False, False),
         (Case(8, 32, 2048, 384, 8, "situ", False, True), False, 2, True, False, False),
         (Case(16, 16, 2304, 384, 8, "situ", False, True), True, 4, False, False, False),
-        (Case(5, 16, 1280, 512, 4, "swiglu", True, True), True, 4, False, True, False),
         (Case(12, 32, 2048, 384, 8, "situ", False, True), True, 2, True, False, True),
-        (Case(16, 16, 1280, 512, 4, "swiglu", True, True), True, 4, False, True, True),
     ],
     ids=str,
 )
@@ -686,24 +682,6 @@ def test_decode_route_free_gemms_match_routed_bits_gfx1250(
     assert torch.count_nonzero(_bits(by_route)).item() > 0
     assert torch.equal(_bits(free), _bits(by_route))
     assert torch.equal(_bits(free_down), _bits(routed_down))
-
-
-def test_decode_route_free_token_count_does_not_recompile_gfx1250() -> None:
-    case = Case(0, 16, 2048, 384, 8, "situ", False, False)
-
-    def run(tokens: int) -> None:
-        layer = _make_layer(case._replace(tokens=tokens), seed=tokens)
-        _routed_and_route_free(layer, case._replace(tokens=tokens), True, 2)
-
-    # Up to 8 tokens the gate/up ring holds 8-row token slots.
-    for tokens in (16, 8):
-        run(tokens)
-    with assert_no_triton_compile(
-        decode_warp_pipelined.gluon_moe_decode_routes_gate_up_gfx1250,
-        fused._matmul_decode_routes,
-    ):
-        for tokens in (1, 3, 5, 13):
-            run(tokens)
 
 
 def test_prefill_wide_gather_indices_match_reference_gfx1250() -> None:

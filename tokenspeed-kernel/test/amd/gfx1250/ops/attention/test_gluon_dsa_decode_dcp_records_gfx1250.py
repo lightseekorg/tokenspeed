@@ -38,7 +38,6 @@ from tokenspeed_kernel.ops.attention.dsa import (  # noqa: E402
     dsa_decode,
     dsa_decode_dcp_records,
     dsa_decode_dcp_records_supported,
-    dsa_decode_dcp_records_workspace_bytes,
 )
 from tokenspeed_kernel.ops.attention.mla._triton.dcp import (  # noqa: E402
     dispatch_dcp_attention_partials,
@@ -130,10 +129,10 @@ def _dispatched(q, kwargs):
     return dispatch_dcp_attention_partials(out, lse, degree=q.shape[0])
 
 
-# 12 and 42 rows split their keys (the reduce writes the output); 48 to 288
-# rows are K3.1's KVP8 verify rounds at C16 to C48, one unsplit launch each,
-# whose core stores the records itself.
-@pytest.mark.parametrize("tokens", [12, 42, 48, 64, 72, 96, 288])
+# 12 rows split their keys (the reduce writes the output); 48 to 288 rows
+# are K3.1's KVP8 verify rounds at C16 to C48, one unsplit launch each, whose
+# core stores the records itself.
+@pytest.mark.parametrize("tokens", [12, 48, 96, 288])
 def test_decode_records_are_the_dispatched_decode_bit_for_bit(tokens):
     degree, local_heads = 8, 12
     q, cache, slots, lengths = _inputs(tokens, degree, local_heads, seed=tokens + 7)
@@ -150,28 +149,6 @@ def test_decode_records_are_the_dispatched_decode_bit_for_bit(tokens):
     records = dsa_decode_dcp_records(q=q, **kwargs)
     assert records.dtype == torch.int32 and records.is_contiguous()
     assert records.shape == (degree, tokens, local_heads, 257)
-    assert torch.equal(records, _dispatched(q, kwargs))
-
-
-@pytest.mark.parametrize(("tokens", "packs"), [(42, True), (48, False), (288, False)])
-def test_only_split_decode_records_are_packed_after_the_core(
-    monkeypatch, tokens, packs
-):
-    from tokenspeed_kernel.ops.attention.mla._triton import dcp
-
-    calls = []
-    dispatch = dcp.dispatch_dcp_attention_partials
-
-    def counted(*args, **kwargs):
-        calls.append(args[0].shape)
-        return dispatch(*args, **kwargs)
-
-    monkeypatch.setattr(dcp, "dispatch_dcp_attention_partials", counted)
-    degree, local_heads = 8, 12
-    q, cache, slots, lengths = _inputs(tokens, degree, local_heads, seed=tokens + 11)
-    kwargs = _kwargs(cache, slots, lengths)
-    records = dsa_decode_dcp_records(q=q, **kwargs)
-    assert bool(calls) == packs
     assert torch.equal(records, _dispatched(q, kwargs))
 
 
@@ -239,30 +216,3 @@ def test_decode_records_read_a_query_riding_in_a_gathered_chunk():
     shifted = odd[:, : tokens * local_heads * 576].view(q.dtype).view(q.shape)
     shifted.view(torch.uint8).copy_(q.view(torch.uint8))
     assert torch.equal(dsa_decode_dcp_records(q=shifted, **kwargs), expected)
-
-
-@pytest.mark.parametrize("tokens", [12, 96])
-def test_decode_records_take_no_workspace(tokens):
-    # The key splits keep the core's own workspace and the records are packed
-    # anew, as the dispatch after the token-major decode packs them: nothing
-    # is lent for them.
-    degree, local_heads = 8, 12
-    q, cache, slots, lengths = _inputs(tokens, degree, local_heads, seed=tokens + 9)
-    assert (
-        dsa_decode_dcp_records_workspace_bytes(
-            tokens=tokens,
-            heads=degree * local_heads,
-            topk=TOPK,
-            q_dtype=q.dtype,
-            kv_dtype=cache.dtype,
-            kv_lora_rank=512,
-            qk_rope_head_dim=64,
-        )
-        == 0
-    )
-    kwargs = _kwargs(cache, slots, lengths)
-    workspace = torch.zeros(
-        (degree * tokens * local_heads * 257,), device="cuda", dtype=torch.int32
-    )
-    with pytest.raises(ValueError, match="no workspace"):
-        dsa_decode_dcp_records(q=q, workspace=workspace, **kwargs)

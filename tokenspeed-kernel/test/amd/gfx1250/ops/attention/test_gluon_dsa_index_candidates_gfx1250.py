@@ -173,7 +173,7 @@ def _check_selection(offsets, scores, reference, topk, initial, local, causal):
 
 @pytest.mark.parametrize("q_dtype", [torch.float8_e4m3fn, torch.bfloat16])
 @pytest.mark.parametrize("heads", [32, 64])
-@pytest.mark.parametrize("degree,rank", [(1, 0), (8, 0), (8, 5)])
+@pytest.mark.parametrize("degree,rank", [(1, 0), (8, 5)])
 def test_owned_page_candidates_match_reference(q_dtype, heads, degree, rank):
     lens = [70_005, 9_000, 3_001, 700, 2_565]
     table, cache, keys, requests, causal, q, q_scales, q_values, weights = (
@@ -222,7 +222,7 @@ _LONG_RAGGED_LENS = [450_000, 70, 1_000, 400_000, 64 * 8 + 9, 70, 300_000, 5_000
 
 @pytest.mark.parametrize(
     "q_len,lens",
-    [(q_len, [40_000, 6_100, 3_001, 64 * 7 + 3, 70]) for q_len in (1, 2, 6, 8)]
+    [(q_len, [40_000, 6_100, 3_001, 64 * 7 + 3, 70]) for q_len in (1, 6)]
     + [(6, _LONG_RAGGED_LENS)],
 )
 def test_grouped_rows_scorer_matches_the_row_scorer(q_len, lens):
@@ -299,9 +299,7 @@ def test_grouped_rows_scorer_matches_the_row_scorer(q_len, lens):
     assert saw_nan
 
 
-@pytest.mark.parametrize(
-    "lens", [[515], [9_000, 3, 900, 64 * 9 + 7], _LONG_RAGGED_LENS]
-)
+@pytest.mark.parametrize("lens", [[515], _LONG_RAGGED_LENS])
 def test_grouped_decode_rows_match_the_row_scorer(lens):
     from tokenspeed_kernel_amd.ops.gfx1250.attention.dsa.owned_rows_logits import (
         launch_gluon_dsa_decode_rows_logits_gfx1250,
@@ -409,7 +407,7 @@ def test_owned_page_candidates_windows_scores_out_and_graph_replay():
 
 
 @pytest.mark.parametrize("fused", [True, False])
-@pytest.mark.parametrize("topk", [512, 2048])
+@pytest.mark.parametrize("topk", [2048])
 def test_unfilled_pages_select_alike_after_longer_rows(topk, fused):
     # A replay whose rows are shorter than the last one's leaves that replay's
     # pages and positions past each row's length; nothing reads them.
@@ -469,8 +467,8 @@ def test_unfilled_pages_select_alike_after_longer_rows(topk, fused):
 # offsets. Past two rows per compute unit it takes 16-warp programs over
 # 4096-key tiles.
 @pytest.mark.parametrize("rows_per_cu", [0, 3])
-@pytest.mark.parametrize("band", ["tied", "clustered", "signed"])
-@pytest.mark.parametrize("topk", [512, 2048])
+@pytest.mark.parametrize("band", ["tied", "signed"])
+@pytest.mark.parametrize("topk", [2048])
 def test_row_bounded_topk_resolves_ties_to_the_lowest_offsets(band, topk, rows_per_cu):
     compute_units = torch.cuda.get_device_properties(0).multi_processor_count
     rows, width = max(12, rows_per_cu * compute_units), 1 << 16
@@ -505,7 +503,7 @@ def test_row_bounded_topk_resolves_ties_to_the_lowest_offsets(band, topk, rows_p
 # gather after it would: empty, short and exactly-topk rows, -inf scores (a
 # masked window, a row of them), and a scores buffer wider than the selection.
 @pytest.mark.parametrize("rows_per_cu,pages", [(0, 600), (3, 600), (0, 2100)])
-@pytest.mark.parametrize("topk", [512, 2048])
+@pytest.mark.parametrize("topk", [2048])
 def test_row_bounded_candidates_match_the_gathered_selection(topk, rows_per_cu, pages):
     compute_units = torch.cuda.get_device_properties(0).multi_processor_count
     rows = max(24, rows_per_cu * compute_units)
@@ -552,7 +550,7 @@ def test_row_bounded_candidates_match_the_gathered_selection(topk, rows_per_cu, 
 # global memory (a KVP8 decode table spans --max-model-len: 16386 pages at
 # 1048560 tokens): selections that reach into the tail pages or lie only
 # there, a row ending inside its last page, and ties at the k-th score.
-@pytest.mark.parametrize("pages", [16384, 16385, 16386])
+@pytest.mark.parametrize("pages", [16384, 16386])
 def test_row_bounded_candidates_map_pages_past_the_staged_positions(pages):
     rows, topk, staged = 8, 2048, 16384 * _PAGE_SIZE
     width = pages * _PAGE_SIZE

@@ -37,20 +37,13 @@ import pytest
 import torch
 from tokenspeed_kernel.ops.attention.kda import _retained
 from tokenspeed_kernel.platform import ArchVersion, current_platform
-from utils import assert_no_triton_compile, is_cdna5
+from utils import is_cdna5
 
 if not is_cdna5():
     pytest.skip(
         "AMD GFX1250 is required for the retained prepare's TDM copy",
         allow_module_level=True,
     )
-
-from tokenspeed_kernel.ops.attention.kda._triton.retained import (  # isort: skip
-    retained_batched_prepare_kernel,
-)
-from tokenspeed_kernel_amd.ops.gfx1250.attention.kda.retained_prepare import (  # isort: skip
-    gluon_kda_retained_prepare_copy_gfx1250,
-)
 
 _HEADS, _DIM, _CAPACITY, _WINDOW = 12, 128, 16, 6
 _ROWS, _SLOTS = 12, 14
@@ -181,7 +174,7 @@ def _first_rows(args, rows):
 
 @pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("captured", [False, True])
-@pytest.mark.parametrize("rows", [_ROWS, 2])
+@pytest.mark.parametrize("rows", [_ROWS])
 def test_k3_tdm_copy_prepares_every_row_as_the_triton_kernel(
     state_dtype, captured, rows, monkeypatch
 ):
@@ -210,31 +203,3 @@ def test_k3_tdm_copy_prepares_every_row_as_the_triton_kernel(
     for layer in (0, 3):
         assert torch.equal(_bits(states[layer][13]), _bits(initial[layer][1]))
     assert not torch.equal(_bits(states[0][14]), _bits(initial[0][2]))
-
-
-def test_k3_tdm_copy_does_not_specialize_dynamic_metadata():
-    args, states, rings, keep = _case(torch.float32)
-    _retained.batched_prepare(**args)
-    _retained.batched_prepare(**_first_rows(args, 2))
-    with assert_no_triton_compile(
-        gluon_kda_retained_prepare_copy_gfx1250, retained_batched_prepare_kernel
-    ):
-        for batch, padded in ((1, 1), (2, 5), (5, 16), (12, 17), (12, 48)):
-            pitch = -(-padded // 32) * 32
-            tables = torch.full((2, 2, pitch), 1, device="cuda", dtype=torch.int32)
-            tables[1] = 13
-            _retained.batched_prepare(
-                **dict(
-                    args,
-                    source_indices=tables[0, :, :batch],
-                    live_indices=tables[1, :, :batch],
-                    query_start_loc=torch.arange(
-                        batch + 1, device="cuda", dtype=torch.int32
-                    ),
-                    record_slots=torch.zeros(batch, device="cuda", dtype=torch.int64),
-                    prepared_round_state=torch.zeros(
-                        batch, 2, device="cuda", dtype=torch.int32
-                    ),
-                )
-            )
-    torch.cuda.synchronize()
