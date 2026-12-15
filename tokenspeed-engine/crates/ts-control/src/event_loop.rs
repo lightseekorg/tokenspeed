@@ -194,7 +194,7 @@ impl ActivePages {
 
 const HOST_CACHE_REFRESH: Duration = Duration::from_secs(1);
 
-/// A coherent Host snapshot; never walk pinned entries on every round, even idle.
+/// Coalesce Host cache capacity gauges to a 1 s reporting cadence.
 #[derive(Default)]
 struct HostCacheSample {
     taken_at: Option<Instant>,
@@ -1277,7 +1277,8 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                     admission.state.admission;
                 self.data_plane.admit(std::slice::from_ref(&admission))?;
                 let rid = admission.rid.clone();
-                self.outputs.register(rid.clone(), admission.state);
+                self.outputs
+                    .register(rid.clone(), admission.state, &admission.sampling_params);
                 let submitted = match self.outputs.role() {
                     crate::output::Role::Plain => self.scheduler.submit_requests(&[admission.spec]),
                     crate::output::Role::Prefill => self
@@ -2348,6 +2349,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             }
             for reason in request.peer_local_reasons {
                 metrics.peer.decision(&reason);
+            }
+            for (reason, tokens) in request.peer_unreused_tokens {
+                metrics.peer.unreused_tokens(&reason, tokens);
             }
             for (expected, actual, outcome) in request.peer_usage {
                 metrics.peer.usage(expected, actual, outcome);
@@ -4710,6 +4714,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 if let Some(usage) = self.outputs.peer_usage(&rid) {
                     usage.window = Some((begin, end));
                     usage.disposition = "unused_after_landing";
+                    if usage.actual.is_some() && usage.local_reason.is_none() {
+                        usage.local_reason = Some("landing_admission_fallback".to_owned());
+                    }
                     if let Some(start) = usage.lookup_at.take() {
                         metrics
                             .peer
@@ -5005,6 +5012,15 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 PdEvent::Succeeded(rid) => {
                     events.push(pd_event(ForwardEventKind::PdSucceeded, &rid, -1));
                     absorb(self.outputs.finish_prefill(&rid), events, outputs, released);
+                }
+                PdEvent::BootstrapFailed { rid, room } => {
+                    events.push(pd_event(ForwardEventKind::PdFailed, &rid, -1));
+                    absorb(
+                        self.outputs.fail_bootstrap(&rid, room),
+                        events,
+                        outputs,
+                        released,
+                    );
                 }
                 PdEvent::Failed(rid) => {
                     // The scheduler ends the request on the event; its pages
@@ -5566,8 +5582,11 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         self.data_plane.admit(&admissions)?;
         let mut submissions = Vec::with_capacity(admissions.len());
         for (admission, room_lease) in admissions.into_iter().zip(room_leases) {
-            self.outputs
-                .register(admission.rid.clone(), admission.state);
+            self.outputs.register(
+                admission.rid.clone(),
+                admission.state,
+                &admission.sampling_params,
+            );
             let submission = Submission {
                 rid: admission.rid,
                 spec: admission.spec,

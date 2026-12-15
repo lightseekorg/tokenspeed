@@ -120,6 +120,35 @@ def test_batch_sizes_and_lengths_reuse_one_kernel():
                 assert torch.equal(actual.cpu(), ref)
 
 
+def test_mixed_batch_row_offsets_reuse_one_kernel():
+    """A mixed batch's decode requests follow its extends, so their
+    candidates, targets and lengths are slices from any request on; none may
+    compile another kernel."""
+    width = 4
+    rows = 64
+    candidates, targets, lengths = _inputs(rows, width, True, seed=5)
+    candidates, targets, lengths = (t.cuda() for t in (candidates, targets, lengths))
+    outputs = _outputs(rows, width, "cuda")
+    write_synthetic_verify_outputs(candidates, targets, lengths, *outputs)
+    with assert_no_triton_compile(_write_synthetic_outputs):
+        for first in (1, 2, 3, 5):
+            decode = slice(first, rows)
+            count = rows - first
+            sliced = (
+                outputs[0][: count * width],
+                outputs[1][:count],
+                outputs[2][:count],
+            )
+            write_synthetic_verify_outputs(
+                candidates[decode], targets[decode], lengths[decode], *sliced
+            )
+            reference = _expected(
+                candidates[decode].cpu(), targets[decode].cpu(), lengths[decode].cpu()
+            )
+            for actual, ref in zip(sliced, reference):
+                assert torch.equal(actual.cpu(), ref)
+
+
 def test_misshaped_or_misplaced_inputs_are_refused():
     candidates, targets, lengths = _inputs(4, 8, True, seed=1)
     with pytest.raises(ValueError, match=r"targets must be \[4\] or \[4, 8\]"):

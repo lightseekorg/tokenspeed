@@ -844,6 +844,8 @@ fn uring_keeps_dontfork_pages_across_fork_and_closes_twice() {
     assert!(child >= 0);
     if child == 0 {
         let mut residency = 0;
+        // SAFETY: `residency` holds the one page `mincore` reports for
+        // `ALIGNMENT` bytes; `_exit` skips the parent's atexit handlers.
         unsafe {
             let rc = libc::mincore(address as *mut libc::c_void, ALIGNMENT, &mut residency);
             libc::_exit(i32::from(rc != -1));

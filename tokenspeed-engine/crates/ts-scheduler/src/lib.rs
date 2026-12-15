@@ -1387,7 +1387,6 @@ pub struct Scheduler {
 // `&mut self`.
 unsafe impl Send for Scheduler {}
 
-// Unpin and owner-side revocation synchronize inside the ticket.
 /// A revocable handle to one native lease's existing strong references.
 pub struct PeerReleaseHandle(cxx::SharedPtr<ffi::PeerPinRelease>);
 impl PeerReleaseHandle {
@@ -1397,7 +1396,9 @@ impl PeerReleaseHandle {
     }
 }
 use ffi::PeerPinRelease;
+// SAFETY: unpin and owner-side revocation synchronize inside the ticket.
 unsafe impl Send for PeerPinRelease {}
+// SAFETY: as for `Send` above.
 unsafe impl Sync for PeerPinRelease {}
 
 impl Scheduler {
@@ -1690,7 +1691,8 @@ impl Scheduler {
         ffi::business_running_size(self.get())
     }
 
-    /// Pinned Host entries. Walks the cache index; use only for low-cadence sampling.
+    /// Pinned Host entries across all cache groups, summed in O(1) per group
+    /// from `CacheBlockControl`-maintained counters.
     pub fn host_pinned_entries(&self) -> i32 {
         ffi::host_pinned_entries(self.get())
     }

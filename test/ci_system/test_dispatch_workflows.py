@@ -181,10 +181,7 @@ def test_amd_workflow_builds_architecture_matrices(
     arguments = plan_arguments(f"{group}-tests.yml")
     assert arguments["runner_group"] == group
     stages = arguments["stages"]
-    model_stages = (
-        ["model-test", "perf-test"] if group == "amd-mi350" else ["model-test"]
-    )
-    assert stages == ["import-check", "unit-test", *model_stages]
+    assert stages == ["import-check", "unit-test", "model-test"]
     monkeypatch.setenv("TOKENSPEED_CI_EXCLUDED_RUNNER_LABELS", "")
     values = plan.plan(
         group,
@@ -206,10 +203,14 @@ def test_amd_workflow_builds_architecture_matrices(
     }
     assert bool(matrices["unit-test"]) == full
     if not full:
-        assert all(matrices[stage] == [] for stage in model_stages)
+        assert matrices["model-test"] == []
     assert bool(matrices["import-check"]) == imports
-    for stage in ["unit-test", *model_stages]:
-        assert all(entry["workflow_stage"] == stage for entry in matrices[stage])
+    assert all(
+        entry["workflow_stage"] == "unit-test" for entry in matrices["unit-test"]
+    )
+    assert all(
+        entry["workflow_stage"] == "model-test" for entry in matrices["model-test"]
+    )
     if imports:
         suffix = "mi350" if group == "amd-mi350" else "mi450-sim"
         assert [entry["config"] for entry in matrices["import-check"]] == [
@@ -533,7 +534,7 @@ def test_runtime_1gpu_tasks_run_every_partition_once_per_runner():
         "h100-1gpu",
         "b200-1gpu",
         "gb200-1gpu",
-        "amd-mi355-1gpu",
+        "amd-mi35x-1gpu-test",
     }
     for label, parts in partitions.items():
         size = parts[0][1]
@@ -611,8 +612,9 @@ def test_amd_kernel_benchmarks_run_in_their_own_workflow():
     assert workflow["name"] == "AMD Kernel Benchmark"
     triggers = workflow.get("on") or workflow.get(True)
     assert "labeled" not in triggers["pull_request"]["types"]
-    # tokenspeed-mla is NVIDIA-only, so its changes must not start a main run.
-    assert "tokenspeed-mla/**" not in triggers["push"]["paths"]
+    # Main Tests calls it for pushes to main.
+    assert "push" not in triggers
+    assert "workflow_call" in triggers
     jobs = workflow["jobs"]
     assert plan_arguments("amd-kernel-benchmark.yml") == {
         "runner_group": "amd-mi350",
@@ -1277,7 +1279,7 @@ def test_gb300_slurm_per_commit_workflow_is_isolated_and_automatic():
         if step.get("name") == "Checkout dispatcher"
     )
 
-    assert set(triggers) == {"push", "pull_request"}
+    assert set(triggers) == {"workflow_call", "pull_request"}
     assert plan_arguments("nvidia-gb300-tests.yml") == {
         "runner_group": "nvidia-gb300-slurm",
         "stages": ["unit-test", "model-test"],

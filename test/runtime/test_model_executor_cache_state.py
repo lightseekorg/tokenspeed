@@ -414,3 +414,64 @@ def test_input_allocation_covers_decode(
             draft_attn_backend=None,
             draft_token_to_kv_pool=None,
         )
+
+
+def test_rebound_slots_invalidate_cache_residency_on_execution_stream(monkeypatch):
+    import tokenspeed.runtime.execution.model_executor as module
+    from tokenspeed.runtime.layers.attention.backends.base import CachePoolBinding
+
+    class _StopAfterRebind(Exception):
+        pass
+
+    calls = []
+
+    class _Backend(CachePoolBinding):
+        def reset_request_workspace(self, request_slots, *, stream):
+            calls.append(("reset_workspace", request_slots.tolist(), stream))
+
+        def invalidate_cache_residency(self, request_slots, *, stream):
+            calls.append(("invalidate_residency", request_slots.tolist(), stream))
+
+    executor = ModelExecutor.__new__(ModelExecutor)
+    executor.device = "cpu"
+    executor.device_module = SimpleNamespace(stream=lambda _s: nullcontext())
+    executor.default_stream = object()
+    executor.execution_stream = _ExecutionStream()
+    executor.log_step = 0
+    executor.forward_step = SimpleNamespace(draft_overlap=None)
+    executor.nan_guard = SimpleNamespace(reset=lambda _bs: None)
+    executor.attn_backend = _Backend()
+    executor.runtime_states = SimpleNamespace(
+        bind_stop_criteria=lambda *_a: torch.tensor([3, 5], dtype=torch.int64)
+    )
+    executor._reset_valid_cache_length = lambda _op: None
+    executor.memory_saver_adapter = None
+    executor._cache_runtime_contract = None
+    executor._validate_page_ids = False
+    monkeypatch.setattr(
+        module,
+        "build_managed_cache_metadata",
+        lambda *_a, **_k: (_ for _ in ()).throw(_StopAfterRebind()),
+    )
+
+    forward_op = SimpleNamespace(
+        request_ids=[10, 11],
+        request_pool_indices=[3, 5],
+        input_lengths=[1, 1],
+        num_extends=lambda: 0,
+    )
+    with pytest.raises(_StopAfterRebind):
+        executor.execute_forward_op(
+            forward_op,
+            [],
+            ngram_inputs=None,
+            request_history_seeds=None,
+            input_logprob_plan=None,
+            sampled_top_k=0,
+            stop_criteria=(),
+            admission_ids=(1, 2),
+        )
+    assert calls == [
+        ("reset_workspace", [3, 5], executor.execution_stream),
+        ("invalidate_residency", [3, 5], executor.execution_stream),
+    ]

@@ -191,11 +191,18 @@ __device__ inline float calcFloatValue(uint32_t count, uint32_t exponent, uint64
     return reinterpret_cast<float&>(bitFloat);
 }
 
-template <typename T, typename HisT_>
-__device__ constexpr void histAtomicAdd(HisT_* dst, T value) {
-    uint32_t m = calcMantissa(value);
-    atomicAdd(reinterpret_cast<unsigned long long*>(dst), static_cast<uint64_t>(m));
-}
+struct SharedMantissaSum {
+    uint32_t low, high;
+
+    __device__ void add(float value) {
+        const uint32_t m = calcMantissa(value);
+        const uint32_t old = atomicAdd(&low, m);
+        if (old + m < old) atomicAdd(&high, 1u);
+    }
+
+    // Only read after the CTA barrier, once every wrap has recorded its carry.
+    __device__ uint64_t sum() const { return (uint64_t{high} << 32) | low; }
+};
 
 template <typename T, typename Func>
 __device__ void vectorizedProcess(size_t threadRank, size_t numThreads, T const* in, IdxT len,
@@ -230,10 +237,11 @@ __device__ void vectorizedProcess(size_t threadRank, size_t numThreads, T const*
 template <typename T, typename HisT_>
 __device__ __forceinline__ void filterAndHistogram(T const* inBuf, T* outBuf, int previousLen,
                                                    Counter<T>* counter, HisT_* histogram,
-                                                   IdxT* countHistogram, HisT_* histogramSmem,
+                                                   IdxT* countHistogram,
+                                                   SharedMantissaSum* histogramSmem,
                                                    IdxT* countHistogramSmem, int pass) {
     for (IdxT i = threadIdx.x; i < NUM_BUCKETS; i += blockDim.x) {
-        histogramSmem[i] = 0;
+        histogramSmem[i] = {};
         countHistogramSmem[i] = 0;
     }
     __syncthreads();
@@ -242,7 +250,7 @@ __device__ __forceinline__ void filterAndHistogram(T const* inBuf, T* outBuf, in
     if (pass == 0) {
         auto f = [startBit, mask, histogramSmem, countHistogramSmem](T value, IdxT) {
             int bucket = calcBucket<T>(value, startBit, mask);
-            histAtomicAdd<T>(histogramSmem + bucket, value);
+            histogramSmem[bucket].add(value);
             atomicAdd(countHistogramSmem + bucket, static_cast<IdxT>(1));
         };
         vectorizedProcess<T>(static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x,
@@ -261,7 +269,7 @@ __device__ __forceinline__ void filterAndHistogram(T const* inBuf, T* outBuf, in
                     outBuf[pos] = value;
                 }
                 int bucket = calcBucket<T>(value, startBit, mask);
-                histAtomicAdd<T>(histogramSmem + bucket, value);
+                histogramSmem[bucket].add(value);
                 atomicAdd(countHistogramSmem + bucket, static_cast<IdxT>(1));
             }
         };
@@ -270,9 +278,9 @@ __device__ __forceinline__ void filterAndHistogram(T const* inBuf, T* outBuf, in
     }
     __syncthreads();
     for (int i = threadIdx.x; i < NUM_BUCKETS; i += blockDim.x) {
-        if (histogramSmem[i] != 0) {
-            atomicAdd(reinterpret_cast<unsigned long long*>(histogram + i),
-                      static_cast<unsigned long long>(histogramSmem[i]));
+        const uint64_t sum = histogramSmem[i].sum();
+        if (sum != 0) {
+            atomicAdd(reinterpret_cast<unsigned long long*>(histogram + i), sum);
         }
         if (countHistogramSmem[i] != 0) atomicAdd(countHistogram + i, countHistogramSmem[i]);
     }
@@ -313,7 +321,7 @@ __global__ void AirTopPRadixKernel(Counter<T>* counters, HisT<T>* histograms,
     }
     auto histogram = histograms + batchId * NUM_BUCKETS;
     auto countHistogram = countHistograms + batchId * NUM_BUCKETS;
-    __shared__ HisT_ histogramSmem[NUM_BUCKETS];
+    __shared__ SharedMantissaSum histogramSmem[NUM_BUCKETS];
     __shared__ IdxT countHistogramSmem[NUM_BUCKETS];
     filterAndHistogram<T, HisT_>(inBuf, outBuf, previousLen, counter, histogram, countHistogram,
                                  histogramSmem, countHistogramSmem, pass);

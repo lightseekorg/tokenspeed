@@ -30,6 +30,7 @@ expansion remains portable Triton.
 from __future__ import annotations
 
 from collections.abc import Callable
+from functools import partial
 
 import torch
 from tokenspeed_kernel._triton import gl, gluon, triton
@@ -214,6 +215,7 @@ def _select_pools_gluon(
     score_logits: _SelectionStage,
     score_plan_logits: _SelectionStage,
     logical_topk: _SelectionStage,
+    warm_variants: bool,
 ) -> torch.Tensor:
     """Score every row's pools in one window and select its top pools.
 
@@ -222,6 +224,9 @@ def _select_pools_gluon(
     tree head reduction and one architecture-native selection over the whole
     prefix, with no per-window selections to merge. Query rows are tiled so
     the logits and selection workspaces honor ``max_logits_bytes``.
+
+    ``warm_variants`` also runs the selections the batch did not take on
+    its first row tile (``_warm_selection_paths``), for startup warmup.
     """
     plan_parts = (pool_workspace_slots, row_starts, row_ends)
     has_prefill_plan = all(part is not None for part in plan_parts)
@@ -259,108 +264,208 @@ def _select_pools_gluon(
         )
         rows_per_tile = triton.cdiv(num_tokens, triton.cdiv(num_tokens, rows_per_tile))
 
+    def score(
+        rows: slice,
+        ordered_head_fold: bool,
+        logits: torch.Tensor,
+        ends: torch.Tensor,
+    ) -> None:
+        if has_prefill_plan:
+            assert pool_workspace_slots is not None
+            assert row_starts is not None
+            assert row_ends is not None
+            score_plan_logits(
+                q[rows],
+                pooled_k_cache,
+                weights[rows],
+                pool_workspace_slots,
+                row_starts[rows],
+                row_ends[rows],
+                pool_size=pool_size,
+                page_size=page_size,
+                pool_offset=0,
+                window_cols=logits.shape[1],
+                softmax_scale=softmax_scale,
+                ordered_head_fold=ordered_head_fold,
+                out=logits,
+                row_ends_out=ends,
+            )
+        else:
+            score_logits(
+                q[rows],
+                pooled_k_cache,
+                weights[rows],
+                causal_lens[rows],
+                req_ids[rows],
+                index_block_table,
+                pool_size=pool_size,
+                page_size=page_size,
+                pool_offset=0,
+                window_cols=logits.shape[1],
+                softmax_scale=softmax_scale,
+                ordered_head_fold=ordered_head_fold,
+                out=logits,
+                row_ends_out=ends,
+            )
+
     logits_workspace = torch.empty(
         (rows_per_tile, window_width), dtype=torch.float32, device=q.device
     )
     local_row_ends_workspace = torch.empty(
         rows_per_tile, dtype=torch.int32, device=q.device
     )
-    if use_deterministic_sort:
-        sorted_vals_workspace = torch.empty_like(logits_workspace)
-        sorted_pools_workspace = torch.empty(
-            logits_workspace.shape, dtype=torch.int32, device=q.device
-        )
-    else:
-        selection_starts = torch.zeros(
-            rows_per_tile, dtype=torch.int32, device=q.device
-        )
-        positions_workspace = torch.empty(
-            (rows_per_tile, topk_pools), dtype=torch.int32, device=q.device
-        )
-        lens_workspace = torch.empty(rows_per_tile, dtype=torch.int32, device=q.device)
-
+    select_tile = (
+        _SortedTileSelection(logits_workspace, pool_size, topk_pools)
+        if use_deterministic_sort
+        else _TopKTileSelection(logits_workspace, topk_pools, logical_topk)
+    )
     for row_start in range(0, num_tokens, rows_per_tile):
         row_end = min(row_start + rows_per_tile, num_tokens)
         tile_rows = row_end - row_start
         tile_logits = logits_workspace[:tile_rows]
         tile_local_ends = local_row_ends_workspace[:tile_rows]
-        if has_prefill_plan:
-            assert pool_workspace_slots is not None
-            assert row_starts is not None
-            assert row_ends is not None
-            score_plan_logits(
-                q[row_start:row_end],
-                pooled_k_cache,
-                weights[row_start:row_end],
-                pool_workspace_slots,
-                row_starts[row_start:row_end],
-                row_ends[row_start:row_end],
-                pool_size=pool_size,
-                page_size=page_size,
-                pool_offset=0,
-                window_cols=window_width,
-                softmax_scale=softmax_scale,
-                ordered_head_fold=use_deterministic_sort,
-                out=tile_logits,
-                row_ends_out=tile_local_ends,
-            )
-        else:
-            score_logits(
-                q[row_start:row_end],
-                pooled_k_cache,
-                weights[row_start:row_end],
-                causal_lens[row_start:row_end],
-                req_ids[row_start:row_end],
-                index_block_table,
-                pool_size=pool_size,
-                page_size=page_size,
-                pool_offset=0,
-                window_cols=window_width,
-                softmax_scale=softmax_scale,
-                ordered_head_fold=use_deterministic_sort,
-                out=tile_logits,
-                row_ends_out=tile_local_ends,
-            )
-        if use_deterministic_sort:
-            tile_sorted_vals = sorted_vals_workspace[:tile_rows]
-            tile_sorted_pools = sorted_pools_workspace[:tile_rows]
-            _kpool_sort_topk_kernel[(tile_rows,)](
-                tile_logits,
-                tile_local_ends,
-                tile_sorted_vals,
-                tile_sorted_pools,
-                0,
-                logits_stride=tile_logits.stride(0),
-                pool_size=pool_size,
-                chunk_pools=window_width,
-                LENS_ARE_POOL_COUNTS=True,
-                num_warps=8,
-            )
-            # Sorting starts past topk_pools (the caller's max_num_pools > topk_pools).
-            result[row_start:row_end].copy_(
-                torch.where(
-                    torch.isfinite(tile_sorted_vals[:, :topk_pools]),
-                    tile_sorted_pools[:, :topk_pools],
-                    -1,
-                )
-            )
-            continue
-
-        tile_positions = positions_workspace[:tile_rows]
-        tile_lens = lens_workspace[:tile_rows]
-        logical_topk(
+        score(
+            slice(row_start, row_end),
+            use_deterministic_sort,
             tile_logits,
-            selection_starts[:tile_rows],
             tile_local_ends,
-            topk=topk_pools,
-            out=tile_positions,
-            lens_out=tile_lens,
         )
-        _emit_selected_pools(
-            tile_logits, tile_positions, tile_lens, result[row_start:row_end]
+        select_tile(tile_logits, tile_local_ends, result[row_start:row_end])
+
+    if warm_variants:
+        _warm_selection_paths(
+            score,
+            first_tile=slice(0, min(rows_per_tile, num_tokens)),
+            ran_window=window_width,
+            ran_sort=use_deterministic_sort,
+            device=q.device,
+            pool_size=pool_size,
+            topk_pools=topk_pools,
+            logical_topk=logical_topk,
+        )
+    return result
+
+
+class _SortedTileSelection:
+    """Rows of at most 2048 pools: a stable sort keeps ascending pool ids
+    among equal scores."""
+
+    def __init__(
+        self, logits_workspace: torch.Tensor, pool_size: int, topk_pools: int
+    ) -> None:
+        self.sorted_vals = torch.empty_like(logits_workspace)
+        self.sorted_pools = torch.empty(
+            logits_workspace.shape, dtype=torch.int32, device=logits_workspace.device
+        )
+        self.pool_size = pool_size
+        self.topk_pools = topk_pools
+
+    def __call__(
+        self, logits: torch.Tensor, local_ends: torch.Tensor, out: torch.Tensor
+    ) -> None:
+        rows = logits.shape[0]
+        sorted_vals = self.sorted_vals[:rows]
+        sorted_pools = self.sorted_pools[:rows]
+        _kpool_sort_topk_kernel[(rows,)](
+            logits,
+            local_ends,
+            sorted_vals,
+            sorted_pools,
+            0,
+            logits_stride=logits.stride(0),
+            pool_size=self.pool_size,
+            chunk_pools=logits.shape[1],
+            LENS_ARE_POOL_COUNTS=True,
+            num_warps=8,
+        )
+        # Sorting starts past topk_pools (the caller's max_num_pools > topk_pools).
+        out.copy_(
+            torch.where(
+                torch.isfinite(sorted_vals[:, : self.topk_pools]),
+                sorted_pools[:, : self.topk_pools],
+                -1,
+            )
         )
 
-    return result
+
+class _TopKTileSelection:
+    """Longer rows: one architecture-native top-k over each row's prefix,
+    whose selected columns an emit pass turns into pool ids."""
+
+    def __init__(
+        self,
+        logits_workspace: torch.Tensor,
+        topk_pools: int,
+        logical_topk: _SelectionStage,
+    ) -> None:
+        rows = logits_workspace.shape[0]
+        device = logits_workspace.device
+        self.starts = torch.zeros(rows, dtype=torch.int32, device=device)
+        self.positions = torch.empty(
+            (rows, topk_pools), dtype=torch.int32, device=device
+        )
+        self.lens = torch.empty(rows, dtype=torch.int32, device=device)
+        self.topk_pools = topk_pools
+        self.logical_topk = logical_topk
+
+    def __call__(
+        self, logits: torch.Tensor, local_ends: torch.Tensor, out: torch.Tensor
+    ) -> None:
+        rows = logits.shape[0]
+        positions = self.positions[:rows]
+        lens = self.lens[:rows]
+        self.logical_topk(
+            logits,
+            self.starts[:rows],
+            local_ends,
+            topk=self.topk_pools,
+            out=positions,
+            lens_out=lens,
+        )
+        _emit_selected_pools(logits, positions, lens, out)
+
+
+def _warm_selection_paths(
+    score: Callable[[slice, bool, torch.Tensor, torch.Tensor], None],
+    *,
+    first_tile: slice,
+    ran_window: int,
+    ran_sort: bool,
+    device: torch.device,
+    pool_size: int,
+    topk_pools: int,
+    logical_topk: _SelectionStage,
+) -> None:
+    """Score and select ``first_tile`` again, into scratch, through every
+    selection a batch's longest row can pick but this batch did not.
+
+    The startup's dummy extend has no prefix, so its rows sort at one
+    window width, while serving prefixes sort at the other widths up to 2048
+    pools (the sort and its scorer specialize on the width) and take the
+    top-k past them. Under warmup the top-k stage also compiles the plans
+    other row and column counts pick.
+    """
+    rows = first_tile.stop - first_tile.start
+    scratch = torch.empty((rows, topk_pools), dtype=torch.int32, device=device)
+    widths = {
+        _window_width(pools)
+        for pools in range(topk_pools + 1, _DETERMINISTIC_SORT_MAX_POOLS + 1)
+    }
+    for width in sorted(widths):
+        if ran_sort and width == ran_window:
+            continue
+        logits = torch.empty((rows, width), dtype=torch.float32, device=device)
+        ends = torch.empty(rows, dtype=torch.int32, device=device)
+        score(first_tile, True, logits, ends)
+        _SortedTileSelection(logits, pool_size, topk_pools)(logits, ends, scratch)
+    if not ran_sort:
+        return
+    # Any width past the sort's takes the top-k: its plans do not depend on
+    # the scorer's window, which is a runtime argument.
+    logits = torch.empty((rows, ran_window), dtype=torch.float32, device=device)
+    ends = torch.empty(rows, dtype=torch.int32, device=device)
+    score(first_tile, False, logits, ends)
+    _TopKTileSelection(logits, topk_pools, logical_topk)(logits, ends, scratch)
 
 
 def _validate_prefill_plan(
@@ -418,6 +523,7 @@ def _select_prefill_pools(
     score_logits: _SelectionStage,
     score_plan_logits: _SelectionStage,
     logical_topk: _SelectionStage,
+    warm_variants: bool,
 ) -> torch.Tensor:
     """Request-local prefill pool ids; rows of at most ``topk_pools`` pools
     are left unset, as the expansion takes every pool of such a row."""
@@ -445,6 +551,7 @@ def _select_prefill_pools(
         score_logits=score_logits,
         score_plan_logits=score_plan_logits,
         logical_topk=logical_topk,
+        warm_variants=warm_variants,
     )
 
 
@@ -469,6 +576,7 @@ def _kpool_prefill_select_pools_fp8(
     score_logits: _SelectionStage,
     score_plan_logits: _SelectionStage,
     logical_topk: _SelectionStage,
+    warm_variants: bool,
 ) -> torch.Tensor:
     """Planned GLM KPool pool selection through architecture-native stages,
     without the FlatKV expansion (``kpool_prefill_select_pools``)."""
@@ -514,6 +622,7 @@ def _kpool_prefill_select_pools_fp8(
         score_logits=score_logits,
         score_plan_logits=score_plan_logits,
         logical_topk=logical_topk,
+        warm_variants=warm_variants,
     )
 
 
@@ -546,6 +655,7 @@ def _kpool_prefill_topk_fp8(
     score_logits: _SelectionStage,
     score_plan_logits: _SelectionStage,
     logical_topk: _SelectionStage,
+    warm_variants: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Select GLM KPool candidates through architecture-native Gluon stages.
 
@@ -657,6 +767,7 @@ def _kpool_prefill_topk_fp8(
         score_logits=score_logits,
         score_plan_logits=score_plan_logits,
         logical_topk=logical_topk,
+        warm_variants=warm_variants,
     )
     return expand_kpool_to_flat_kv(
         pool_indices,
@@ -700,6 +811,7 @@ def _kpool_prefill_topk_impl(
     score_logits: _SelectionStage,
     score_plan_logits: _SelectionStage,
     logical_topk: _SelectionStage,
+    warm_variants: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Select KPool candidates with the production hybrid Gluon path.
 
@@ -735,15 +847,20 @@ def _kpool_prefill_topk_impl(
         score_logits=score_logits,
         score_plan_logits=score_plan_logits,
         logical_topk=logical_topk,
+        warm_variants=warm_variants,
     )
 
 
 def gluon_kpool_prefill_topk_fp8_gfx950(*args, **kwargs):
+    warm_variants = is_warming_up()
     return _kpool_prefill_topk_impl(
         *args,
         score_logits=gluon_dsa_kpool_prefill_logits_gfx950,
         score_plan_logits=gluon_dsa_kpool_prefill_plan_logits_gfx950,
-        logical_topk=gluon_dsa_logical_topk_gfx950,
+        logical_topk=partial(
+            gluon_dsa_logical_topk_gfx950, warm_variants=warm_variants
+        ),
+        warm_variants=warm_variants,
         **kwargs,
     )
 
@@ -754,16 +871,21 @@ def gluon_kpool_prefill_topk_fp8_gfx1250(*args, **kwargs):
         score_logits=gluon_dsa_kpool_prefill_logits_gfx1250,
         score_plan_logits=gluon_dsa_kpool_prefill_plan_logits_gfx1250,
         logical_topk=gluon_dsa_logical_topk_gfx1250,
+        warm_variants=is_warming_up(),
         **kwargs,
     )
 
 
 def gluon_kpool_prefill_select_pools_fp8_gfx950(*args, **kwargs):
+    warm_variants = is_warming_up()
     return _kpool_prefill_select_pools_fp8(
         *args,
         score_logits=gluon_dsa_kpool_prefill_logits_gfx950,
         score_plan_logits=gluon_dsa_kpool_prefill_plan_logits_gfx950,
-        logical_topk=gluon_dsa_logical_topk_gfx950,
+        logical_topk=partial(
+            gluon_dsa_logical_topk_gfx950, warm_variants=warm_variants
+        ),
+        warm_variants=warm_variants,
         **kwargs,
     )
 
@@ -774,6 +896,7 @@ def gluon_kpool_prefill_select_pools_fp8_gfx1250(*args, **kwargs):
         score_logits=gluon_dsa_kpool_prefill_logits_gfx1250,
         score_plan_logits=gluon_dsa_kpool_prefill_plan_logits_gfx1250,
         logical_topk=gluon_dsa_logical_topk_gfx1250,
+        warm_variants=is_warming_up(),
         **kwargs,
     )
 

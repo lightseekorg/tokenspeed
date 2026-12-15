@@ -44,9 +44,8 @@ GRAPH_DEBUG_ENV = "TOKENSPEED_GRAPH_DEBUG"
 # Decode-graph-visible metadata slots. Prefill slots stay out: extend
 # metadata is rebuilt fresh each round by design (init_forward_metadata) and
 # the decode graph never reads it. Slots are looked up through ``vars()``,
-# not ``getattr``, so attribute-mirroring wrappers (Inkling's ``__getattr__``)
-# and delegating properties (DSA) do not double-report their child's slots —
-# children are reached through ``child_backends()`` instead.
+# not ``getattr``, so delegating properties (DSA) do not double-report their
+# child's slots — children are reached through ``child_backends()`` instead.
 _GRAPH_METADATA_SLOTS = (
     "forward_decode_metadata",
     "forward_metadata",

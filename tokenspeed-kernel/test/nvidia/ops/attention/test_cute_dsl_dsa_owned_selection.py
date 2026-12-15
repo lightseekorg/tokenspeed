@@ -41,9 +41,9 @@ from tokenspeed_kernel import platform  # noqa: E402
 if (
     not platform.ArchVersion(10, 0)
     <= platform.current_platform().arch_version
-    <= platform.ArchVersion(10, 3)
+    <= platform.ArchVersion(10, 7)
 ):
-    pytest.skip("requires SM100 or SM103", allow_module_level=True)
+    pytest.skip("requires SM100, SM103 or SM107", allow_module_level=True)
 
 from tokenspeed_kernel.ops.attention.dsa import (  # noqa: E402
     dsa_select_owned_candidates,
@@ -151,6 +151,7 @@ def _merged_then_compacted(table, virtual_blocks, positions, scores, q_len, topk
 
 # Eight ranks, 16 requests of 4 verify rows, top-2048: K3.1's KVP8 decode.
 # The score bands that stress the radix passes and the tie quota run there.
+@pytest.mark.parametrize("score_dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize(
     "degree,rows,q_len,topk,band",
     [(2, 64, 4, 512, "uniform"), (4, 64, 4, 2048, "uniform")]
@@ -159,7 +160,7 @@ def _merged_then_compacted(table, virtual_blocks, positions, scores, q_len, topk
     + [(8, 64, 4, 2048, band) for band in ("tied", "narrow", "single", "short")],
 )
 def test_owned_selection_is_each_ranks_share_of_the_merge(
-    degree, rows, q_len, topk, band
+    degree, rows, q_len, topk, band, score_dtype
 ):
     table, virtual_blocks, positions, scores = _owned_candidates(
         degree, rows, q_len, topk, seed=degree * 1000 + rows + topk
@@ -183,12 +184,13 @@ def test_owned_selection_is_each_ranks_share_of_the_merge(
         # Every row's history fits the top-k: each rank keeps all it holds.
         positions[:, :, topk // (2 * degree) :] = -1
         scores[positions < 0] = -torch.inf
+    scores = scores.to(score_dtype)
     expected = _merged_then_compacted(
-        table, virtual_blocks, positions, scores, q_len, topk
+        table, virtual_blocks, positions, scores.float(), q_len, topk
     )
     # Each rank's shard of a send buffer wider than the scores.
     gathered = torch.full(
-        (degree, rows * topk + 32), torch.nan, device="cuda", dtype=torch.float32
+        (degree, rows * topk + 32), torch.nan, device="cuda", dtype=score_dtype
     )
     gathered[:, : rows * topk] = scores.view(degree, -1)
     gathered = gathered[:, : rows * topk].view(degree, rows, topk)
@@ -253,13 +255,14 @@ def test_owned_selection_reads_positions_past_int32_offsets():
     assert int(lens_out[0]) == 7 and int(lens_out[rows + 1]) == 7
 
 
-def test_owned_selection_compiles_once_across_batch_rows():
+@pytest.mark.parametrize("score_dtype", [torch.float32, torch.bfloat16])
+def test_owned_selection_compiles_once_across_batch_rows(score_dtype):
     def select(rows):
         table, virtual_blocks, positions, scores = _owned_candidates(
             8, rows, 1, 2048, seed=rows
         )
         dsa_select_owned_candidates(
-            scores,
+            scores.to(score_dtype),
             positions[1].contiguous(),
             _local_pages(table, virtual_blocks, 8, 1),
             torch.arange(rows, device="cuda", dtype=torch.int32),
@@ -275,9 +278,14 @@ def test_owned_selection_compiles_once_across_batch_rows():
             select(rows)
 
 
-def test_owned_selection_refuses_gathered_scores_it_cannot_take():
+@pytest.mark.parametrize("score_dtype", [torch.float32, torch.bfloat16])
+def test_owned_selection_refuses_gathered_scores_it_cannot_take(score_dtype):
     assert dsa_select_owned_candidates_supported(
-        ranks=8, rows=64, topk=2048, rank_stride=64 * 2048 + 1152
+        ranks=8,
+        rows=64,
+        topk=2048,
+        rank_stride=64 * 2048 + 1152,
+        score_dtype=score_dtype,
     )
     # Such KVP decodes keep the merge.
     for ranks, topk, rank_stride in (
@@ -291,5 +299,9 @@ def test_owned_selection_refuses_gathered_scores_it_cannot_take():
         (8, 2048, 2047),
     ):
         assert not dsa_select_owned_candidates_supported(
-            ranks=ranks, rows=1, topk=topk, rank_stride=rank_stride
+            ranks=ranks,
+            rows=1,
+            topk=topk,
+            rank_stride=rank_stride,
+            score_dtype=score_dtype,
         )

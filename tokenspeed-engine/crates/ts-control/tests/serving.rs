@@ -57,7 +57,7 @@ use ts_control::{
     health::{Health, HealthLifecycle},
     ingress::{Admission, IngressLimits, LogprobServability},
     kv_events::{KvEventProgress, KvEventPublisher, KvEventsConfig},
-    output::{FinishLog, ForwardResult, LogprobPlan, OutputProcessor, Role, StreamedOutput},
+    output::{ForwardResult, LogprobPlan, OutputProcessor, RequestLogConfig, Role, StreamedOutput},
     shared_l2::{PoolClient, PoolError},
     startup,
     transport::EngineTransport,
@@ -626,6 +626,8 @@ struct WireRoom {
     sent_by: Vec<usize>,
     /// The transfer breaks.
     fails: bool,
+    /// Decode rejected a room still awaiting cancellation acknowledgments.
+    retiring: bool,
     /// The transfer breaks on this prefill rank alone.
     fails_on_prefill_rank: Option<usize>,
     /// Cancellation was requested; the peer must still acknowledge retirement.
@@ -765,6 +767,14 @@ impl TransferPeer for FakePeer {
             .retain_mut(|(rid, room, bootstrapped, failed)| {
                 let state = agreed.next().expect("one state per tracked request");
                 let (poll, retired) = (state[0], state[1]);
+                if wire.rooms.get(room).is_some_and(|room| room.retiring) {
+                    events.push(PdEvent::BootstrapFailed {
+                        rid: rid.clone(),
+                        room: *room,
+                    });
+                    events.push(PdEvent::Stopped(rid.clone()));
+                    return false;
+                }
                 let room = wire.rooms.entry(*room).or_default();
                 match TransferPoll::from_wire(poll).unwrap_or(TransferPoll::Failed) {
                     TransferPoll::Failed => {
@@ -2551,9 +2561,9 @@ fn run_rank<F: Frontend>(
         None,
         role,
         false,
-        FinishLog {
-            enabled: true,
-            request_stats: true,
+        RequestLogConfig {
+            is_reporting_rank: true,
+            include_finish_stats: true,
         },
         metrics_dir.is_some(),
         None,
@@ -3910,9 +3920,9 @@ async fn follower_local_stop_keeps_idle_probe_collectives_aligned() {
                 None,
                 Role::Plain,
                 false,
-                FinishLog {
-                    enabled: false,
-                    request_stats: false,
+                RequestLogConfig {
+                    is_reporting_rank: false,
+                    include_finish_stats: false,
                 },
                 false,
                 None,
@@ -12926,6 +12936,56 @@ async fn wait_for_room(wire: &Arc<Mutex<Wire>>, room: u64, ready: impl Fn(&WireR
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn retiring_room_fails_bootstrap_and_decode_serves_the_next_request() {
+    let wire = Arc::new(Mutex::new(Wire {
+        prefill_ranks: 1,
+        ..Wire::default()
+    }));
+    wire.lock().unwrap().rooms.entry(42).or_default().retiring = true;
+    let engine = start_ranks_with(
+        Layout::Tp(2),
+        1,
+        Tiers::DeviceOnly,
+        Setup {
+            pd: Some(Pd {
+                role: Role::Decode,
+                wire: wire.clone(),
+            }),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let chunks = run(&engine.client, disaggregated("reuse", 42, 16, 3)).await;
+    assert!(tokens(&chunks).is_empty());
+    let last = chunks.last().unwrap();
+    assert_eq!(last.finish_reason.as_deref(), Some("abort"));
+    let details = &last.finish_details.as_ref().unwrap().0;
+    assert!(details.iter().any(|(k, v)| {
+        k == "message" && *v == Value::from(
+        "PD bootstrap failed because room 42 is still retiring. Retry with a new bootstrap_room."
+    )
+    }));
+    assert!(details
+        .iter()
+        .any(|(k, v)| k == "status_code" && *v == Value::from(409i64)));
+    assert!(wire.lock().unwrap().rooms[&42].preallocated.is_none());
+    wire.lock().unwrap().rooms.insert(
+        43,
+        WireRoom {
+            sent: Some(1000),
+            sent_by: vec![0],
+            ..WireRoom::default()
+        },
+    );
+    let next = run(&engine.client, disaggregated("next", 43, 16, 3)).await;
+    assert_eq!(tokens(&next), [1000, 1001, 1002]);
+    engine.settle().await;
+    for rank in 0..2 {
+        assert_eq!(engine.released_on(rank).len(), 2);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn duplicate_bootstrap_room_is_refused_with_409_while_active_and_reusable_after_retirement() {
     for layout in [Layout::Single, Layout::Tp(2)] {
         for role in [Role::Decode, Role::Prefill] {
@@ -14519,9 +14579,9 @@ fn event_loop_rejects_kv_event_publisher_when_draining_is_disabled() {
             None,
             Role::Plain,
             false,
-            FinishLog {
-                enabled: false,
-                request_stats: false,
+            RequestLogConfig {
+                is_reporting_rank: false,
+                include_finish_stats: false,
             },
             false,
             None,

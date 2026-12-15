@@ -670,6 +670,8 @@ def isl_stage(mb, task, ops, STAGE: gl.constexpr):
         True,
         ".cv",
         -float("inf"),
+        ops.logits,
+        False,
     )
     # The select's stores land before another wave reads them back.
     _extern.release_wait_vmem()
@@ -764,6 +766,8 @@ def _merge_select(mb, row, ops, STAGE: gl.constexpr):
         True,
         ".cv",
         floor,
+        ops.logits,
+        False,
     )
 
 
@@ -807,6 +811,8 @@ def _cand_select(mb, row, ops, STAGE: gl.constexpr):
         True,
         ".cv",
         -float("inf"),
+        ops.logits,
+        False,
     )
 
 
@@ -943,5 +949,7 @@ def ibs_stage(mb, row, ops, STAGE: gl.constexpr):
         True,
         ".cv",
         -float("inf"),
+        ops.logits,
+        False,
     )
     mb.stamp(STAGE, trace.END)

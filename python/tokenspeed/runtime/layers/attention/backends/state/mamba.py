@@ -520,6 +520,27 @@ class MambaAttnBackend(AttentionBackend):
         """Whether target decode publishes state after acceptance."""
         return not self.is_draft and self.spec_num_tokens > 1
 
+    def warmup_decode_kernels(self) -> None:
+        """Compile the target verify's state paging (``_verify_state_blocks``):
+        one live request whose table holds no block resolves into the
+        batch-of-one page rows, which every refresh rewrites."""
+        super().warmup_decode_kernels()
+        if not (self.state_paging_active and self.deferred_state_commit):
+            return
+        groups = self._state_groups()
+        table = torch.zeros((1, 2), dtype=torch.int32, device=self.device)
+        self._verify_state_blocks(
+            1,
+            1,
+            {group_id: table for group_id in groups},
+            pages_out={
+                group_id: self.state_in_by_group[group_id][0] for group_id in groups
+            },
+            live_pages_out={
+                group_id: self.state_out_by_group[group_id][0] for group_id in groups
+            },
+        )
+
     def _verify_state_blocks(
         self,
         bs: int,

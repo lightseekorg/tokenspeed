@@ -44,9 +44,9 @@ from tokenspeed_kernel import platform  # noqa: E402
 if (
     not platform.ArchVersion(10, 0)
     <= platform.current_platform().arch_version
-    <= platform.ArchVersion(10, 3)
+    <= platform.ArchVersion(10, 7)
 ):
-    pytest.skip("requires SM100 or SM103", allow_module_level=True)
+    pytest.skip("requires SM100, SM103 or SM107", allow_module_level=True)
 
 from tokenspeed_kernel.ops.attention.dsa import cute_dsl as dsa_cute_dsl  # noqa: E402
 from tokenspeed_kernel.ops.attention.dsa import (  # noqa: E402
@@ -143,8 +143,8 @@ def test_kvp_decode_candidates_match_the_deep_gemm_candidates(group, degree, ran
     )
     pages = plan_dsa_index_candidates(
         q, weights, plane, table, requests, causal, page_size=PAGE,
-        solution="deep_gemm",
-     logits_dtype=torch.float32)  # fmt: skip
+        solution="deep_gemm", logits_dtype=torch.float32, query_group_size=group,
+    )  # fmt: skip
     assert pages is not None
     assert dsa_decode_index_candidates_supported(
         requests=len(lengths),
@@ -159,8 +159,8 @@ def test_kvp_decode_candidates_match_the_deep_gemm_candidates(group, degree, ran
     ref_positions, ref_scores = dsa_index_candidates(
         q, weights, plane, table, requests, causal, page_size=PAGE, topk=TOPK,
         softmax_scale=SOFTMAX_SCALE, initial_tokens=0, local_tokens=0,
-        solution="deep_gemm", pages=pages,
-     logits_dtype=torch.float32)  # fmt: skip
+        solution="deep_gemm", pages=pages, query_group_size=group, logits_dtype=torch.float32,
+    )  # fmt: skip
     buffer = torch.full((q.shape[0], TOPK + 4), 11.0, device="cuda")
     positions, scores = dsa_decode_index_candidates(
         q,
@@ -189,8 +189,8 @@ def test_kvp_decode_candidates_compile_once_across_batches():
         )
         pages = plan_dsa_index_candidates(
             q, weights, plane, table, row_requests, causal, page_size=PAGE,
-            solution="deep_gemm",
-         logits_dtype=torch.float32)  # fmt: skip
+            solution="deep_gemm", logits_dtype=torch.float32, query_group_size=8,
+        )  # fmt: skip
         dsa_decode_index_candidates(
             q,
             weights,
@@ -223,13 +223,13 @@ def test_deep_gemm_candidates_compile_nothing_after_warmup(logits_dtype):
         )
         pages = plan_dsa_index_candidates(
             q, weights, plane, table, requests, causal, page_size=PAGE,
-            solution="deep_gemm",
-         logits_dtype=logits_dtype)  # fmt: skip
+            solution="deep_gemm", logits_dtype=logits_dtype, query_group_size=group,
+        )  # fmt: skip
         positions, _ = dsa_index_candidates(
             q, weights, plane, table, requests, causal, page_size=PAGE, topk=TOPK,
             softmax_scale=SOFTMAX_SCALE, initial_tokens=0, local_tokens=0,
-            solution="deep_gemm", pages=pages,
-         logits_dtype=logits_dtype)  # fmt: skip
+            solution="deep_gemm", pages=pages, query_group_size=group, logits_dtype=logits_dtype,
+        )  # fmt: skip
         for row in positions.tolist():
             live = [position for position in row if position >= 0]
             assert len(set(live)) == len(live)
@@ -279,8 +279,8 @@ def test_kvp_decode_candidates_refuse_more_requests_than_the_scorer_holds():
     )
     pages = plan_dsa_index_candidates(
         q, weights, plane, table, request_ids, causal, page_size=PAGE,
-        solution="deep_gemm",
-     logits_dtype=torch.float32)  # fmt: skip
+        solution="deep_gemm", logits_dtype=torch.float32, query_group_size=1,
+    )  # fmt: skip
     with pytest.raises(ValueError, match="at most"):
         dsa_cute_dsl.cute_dsl_dsa_decode_index_candidates(
             q,

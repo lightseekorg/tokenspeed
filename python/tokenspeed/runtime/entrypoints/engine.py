@@ -241,6 +241,7 @@ def _start_ranks(
         server_args.mapping,
         len(ranks),
         memory_saver_adapter.configure_subprocess,
+        stop_requested=stop_requested,
     )
     procs, readers = [], []
     try:
@@ -283,7 +284,11 @@ def _start_encode_ranks(
     binary = host_binary()
     ranks = _scheduler_ranks(server_args)
     start_context = prepare_worker_start_context(
-        server_args.device, server_args.mapping, len(ranks), contextlib.nullcontext
+        server_args.device,
+        server_args.mapping,
+        len(ranks),
+        contextlib.nullcontext,
+        stop_requested=stop_requested,
     )
     procs, readers = [], []
     try:
