@@ -240,20 +240,27 @@ def test_largem_warp_pipeline_bulk_n(m, n, k, bulk_n):
 # CTAs holds run on their own on reductions from 768 deep, outputs under 4096
 # columns only from 3584 deep: qkvfab past 2560 rows, MLA qkv-a (one round
 # through 4096 rows) past 4096 and 8192, latent up, o_proj and shared down
-# past 2304. So does qkvfab's 512-row tail at 3072 rows. Other tails, single
-# rounds, shallower reductions and narrow shallow outputs keep one launch.
+# past 2304. So does qkvfab's 512-row tail at 3072 rows, and a longer tail
+# that one wave of 128-row warp pipeline tiles holds, which then takes as many
+# rows as the wave has room for (latent up 3072 rows as 2048 + 1024). Other
+# tails, single rounds, shallower reductions and narrow shallow outputs keep
+# one launch.
 @pytest.mark.parametrize(
     "m,n,k,lead",
     [
         (2576, 6288, 7168, 2560),
         (3071, 6288, 7168, 2560),
         (3072, 6288, 7168, 2560),
-        (3328, 6288, 7168, 3328),
-        (5120, 6288, 7168, 5120),
+        (3328, 6288, 7168, 2048),
+        (5120, 6288, 7168, 3840),
+        (5376, 6288, 7168, 4096),
         (2560, 6288, 7168, 2560),
         (8480, 6288, 7168, 8192),
         (3072, 3648, 7168, 3072),
-        (2816, 7168, 3584, 2816),
+        (2816, 7168, 3584, 1792),
+        (3072, 7168, 3584, 2048),
+        (3328, 7168, 1536, 2304),
+        (5120, 3648, 7168, 3072),
         (4112, 3648, 7168, 4096),
         (8480, 3648, 7168, 8192),
         (2560, 7168, 3584, 2304),
@@ -287,6 +294,30 @@ def test_largem_row_tail_matches_launches_of_its_own(m, n):
     rest = mm_mod.gluon_wmma_tdm_dense_gfx1250(a[lead:], b, split_k=None)
     torch.testing.assert_close(actual[:lead], head, atol=0, rtol=0)
     torch.testing.assert_close(actual[lead:], rest, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize(
+    "m,n,k", [(3072, 7168, 3584), (3328, 6288, 7168), (5376, 7168, 1536)]
+)
+def test_largem_row_tail_on_128_row_tiles_keeps_one_launch_bits(monkeypatch, m, n, k):
+    """A tail one wave of 128-row warp pipeline tiles holds runs there, the
+    rows before it as a launch of their own, and every row has the bits the
+    cluster tiles give the whole output in one launch."""
+    lead = mm_mod._warp_pipeline_lead(
+        m, n, k, mm_mod._largem_warp_pipeline_cluster(m, n)
+    )
+    assert lead < m and mm_mod._largem_small_wave(m - lead, n, k)
+    torch.manual_seed(m + n + k)
+    a = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+    b = torch.randn(n, k, device="cuda", dtype=torch.bfloat16) / k**0.5
+    actual = _project(a, b)
+    head = gluon_mm_a16w16_largem_gfx1250(a[:lead], b)
+    rest = torch.empty((m - lead, n), device="cuda", dtype=torch.bfloat16)
+    mm_mod._launch_largem_tiles(a[lead:], b, rest)
+    torch.testing.assert_close(actual[:lead], head, atol=0, rtol=0)
+    torch.testing.assert_close(actual[lead:], rest, atol=0, rtol=0)
+    monkeypatch.setattr(mm_mod, "_warp_pipeline_lead", lambda m, n, k, cluster: m)
+    torch.testing.assert_close(actual, _project(a, b), atol=0, rtol=0)
 
 
 def test_largem_qkvfab_largem_row_tail_keeps_one_launch_bits(monkeypatch):
