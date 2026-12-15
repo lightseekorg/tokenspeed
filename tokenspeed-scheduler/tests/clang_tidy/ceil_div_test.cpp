@@ -67,10 +67,17 @@ void examples(int n, int d, int k, int shift, int a, int b, unsigned u, Geometry
     (void)((n + Wide(a << shift) * k - 1) / ((a << shift) * k));
     // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-ceil-div]
     (void)((n + Wide(count<1 <= 3>(n) + b) * k - 1) / ((count<1 <= 3>(n) + b) * k));
+    // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-ceil-div]
+    (void)(((d - 1) + (k - 1)) / d);
+    // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-ceil-div]
+    (void)((n + d - 1) / Wide{d});
 
+    constexpr int kConst = 4;
     (void)((n + k - 1) / d);
     (void)((Wide(n) + static_cast<int>(u) - 1) / u);
     (void)((Wide(n) + static_cast<unsigned>(d) - 1) / d);
+    (void)((n + kConst - 1) / unsigned{kConst});
+    (void)((n + Wide{static_cast<unsigned char>(d)} - 1) / d);
     (void)((n + nextDivisor() - 1) / nextDivisor());
     (void)((n + d - 1) / (d + 1));
     (void)((d - 1 - k) / d);
@@ -79,6 +86,7 @@ void examples(int n, int d, int k, int shift, int a, int b, unsigned u, Geometry
     (void)((n + static_cast<unsigned char>(d) - 1) / d);
     (void)((n + cfg->page_size - 1) / other->page_size);
     (void)((n + (d - 1)) / (d - 1));
+    (void)(((d - 1) + n) / (d - 1));
     (void)((n + Wide(a < b ? a : b) * k - 1) / (a < b ? a : b * k));
     (void)((n + Wide(a << shift) * k - 1) / (a << (shift * k)));
     (void)(n / d + (n % d != 0));

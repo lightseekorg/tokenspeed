@@ -40,6 +40,10 @@ const Expr* operand(const Expr* expr, const ASTContext& context) {
     expr = expr->IgnoreParenImpCasts();
     while (const auto* cast = dyn_cast<ExplicitCastExpr>(expr)) {
         const Expr* inner = cast->getSubExpr()->IgnoreParenImpCasts();
+        if (const auto* init = dyn_cast<InitListExpr>(inner)) {
+            if (!cast->getType()->isIntegerType() || init->getNumInits() != 1) break;
+            inner = init->getInit(0)->IgnoreParenImpCasts();
+        }
         if (!preservesRange(inner->getType(), cast->getType(), context)) break;
         expr = inner;
     }
@@ -92,21 +96,29 @@ public:
         const auto* add = dyn_cast<BinaryOperator>(operand(sum ? sum : numerator, context));
         if (!add || add->getOpcode() != BO_Add) return;
 
+        // The repeated operand must be safe to evaluate only once.
+        if (divisor->HasSideEffects(context)) return;
+
         // Consume the rounding -1 exactly once, in (n + d) - 1 or n + (d - 1).
         const Expr* a = add->getLHS();
         const Expr* b = add->getRHS();
-        if (!sum) {
+        auto matchesDivisor = [&](const Expr* lhs, const Expr* rhs) {
+            return sameDivisor(lhs, divisor, context) || sameDivisor(rhs, divisor, context);
+        };
+        bool matches = false;
+        if (sum) {
+            matches = matchesDivisor(a, b);
+        } else {
             if (const Expr* base = beforeMinusOne(b, context)) {
-                b = base;
-            } else if (const Expr* base = beforeMinusOne(a, context)) {
-                a = base;
-            } else {
-                return;
+                matches = matchesDivisor(a, base);
+            }
+            if (!matches) {
+                if (const Expr* base = beforeMinusOne(a, context)) {
+                    matches = matchesDivisor(base, b);
+                }
             }
         }
-        // The repeated operand must be safe to evaluate only once.
-        if (divisor->HasSideEffects(context)) return;
-        if (sameDivisor(a, divisor, context) || sameDivisor(b, divisor, context)) {
+        if (matches) {
             diag(division->getOperatorLoc(), "use CeilDiv from utils.h to avoid overflow in the rounding addition");
         }
     }
