@@ -230,6 +230,8 @@ class EmbeddingPublisher:
     """The data plane's side of the receive: publishing landed rows onto
     their items, and reporting the slots whose rows were copied out."""
 
+    _signal_emitter: Any = None
+
     def __init__(
         self,
         pools: ReceivePools | None,

@@ -1929,10 +1929,12 @@ For orientation, one `EventLoop::round`:
    overlap engines), commit any head forwards that all replica ranks report
    ready (`commit_ready`, advancing their events and releasing finished requests
    before planning); if the in-flight queue is still saturated
-   (`in_flight.len() > in_flight_depth`), skip forward planning and poll
-   transfers while `peer_round` stays responsive, yielding briefly in
-   `wait_for_head_forward` (opening a peer progress window when copies are
-   clear) when the round produced no other work. Otherwise plan
+   (`in_flight.len() > in_flight_depth`), run `prepare_prefetch` +
+   `dispatch_prefetch` (advancing L3/Disk/Peer Host-tier prefetching through
+   the same single policy without planning a forward or device cache ops) and
+   poll transfers, yielding briefly in `wait_for_head_forward` (opening a peer
+   progress window when copies are clear) when the round produced no other
+   work. Otherwise plan
    (`next_execution_plan`), count its cache ops, finish the
    requests the plan aborted (`plan.aborts`: a capacity retraction whose
    victim could not be imaged aborted the newest resident inside the plan

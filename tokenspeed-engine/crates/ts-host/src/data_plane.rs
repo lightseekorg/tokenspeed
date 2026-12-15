@@ -455,6 +455,16 @@ impl PythonDataPlane {
         self.shared.fail(failure.clone());
         DataPlaneError(failure)
     }
+
+    fn probe_device_health_if_stalled(&self) -> Result<(), DataPlaneError> {
+        if !self.signal_poller.take_health_probe_due() {
+            return Ok(());
+        }
+        self.query(|plane| {
+            plane.call_method0("check_device_health")?;
+            Ok(())
+        })
+    }
 }
 
 /// A control struct as one msgpack frame.
@@ -543,10 +553,14 @@ impl DataPlane for PythonDataPlane {
         // A forward launched without a recorded sequence commits through the
         // blocking `complete`, on every replica member alike (the loop agrees
         // on readiness before committing).
-        Ok(self
+        let ready = self
             .signal_poller
             .is_forward_ready(*pending)
-            .unwrap_or(true))
+            .unwrap_or(true);
+        if !ready {
+            self.probe_device_health_if_stalled()?;
+        }
+        Ok(ready)
     }
 
     fn complete(&mut self, forward: ForwardId) -> Result<ForwardResult, DataPlaneError> {
@@ -578,7 +592,11 @@ impl DataPlane for PythonDataPlane {
         // The cache lanes: the ACKs' host signal words, read without the GIL.
         if self.signal_poller.cache_lanes_active() {
             self.failed()?;
-            return Ok(self.signal_poller.poll_cache_events());
+            let events = self.signal_poller.poll_cache_events();
+            if events.is_empty() && self.signal_poller.has_pending_cache_ops() {
+                self.probe_device_health_if_stalled()?;
+            }
+            return Ok(events);
         }
         let polled: Vec<(String, u32)> = self.query(|plane| {
             let events = plane.call_method0("poll_cache_events")?.extract()?;
@@ -610,7 +628,11 @@ impl DataPlane for PythonDataPlane {
     fn poll_replay_retirement(&mut self) -> Result<u64, DataPlaneError> {
         if self.signal_poller.is_active() {
             self.failed()?;
-            return Ok(self.signal_poller.poll_replay_retirement());
+            let completed = self.signal_poller.poll_replay_retirement();
+            if self.signal_poller.has_pending_replay() {
+                self.probe_device_health_if_stalled()?;
+            }
+            return Ok(completed);
         }
         self.query(|plane| plane.call_method0("poll_replay_retirement")?.extract())
     }
@@ -735,7 +757,11 @@ impl DataPlane for PythonDataPlane {
     fn epd_released(&mut self) -> Result<Vec<usize>, DataPlaneError> {
         if self.signal_poller.is_active() {
             self.failed()?;
-            return Ok(self.signal_poller.poll_epd_released());
+            let slots = self.signal_poller.poll_epd_released();
+            if slots.is_empty() && self.signal_poller.has_pending_epd() {
+                self.probe_device_health_if_stalled()?;
+            }
+            return Ok(slots);
         }
         self.query(|plane| {
             plane

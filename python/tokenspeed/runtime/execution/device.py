@@ -481,6 +481,7 @@ class DeviceHandle:
     """
 
     _additional_discard_reload_types: tuple[type, ...] = ()
+    _signal_emitter: HostSignalEmitter | None = None
 
     def __init__(
         self,
@@ -579,9 +580,10 @@ class DeviceHandle:
     def attach_signal_poller(self, handle: Any) -> HostSignalEmitter | None:
         """Create and bind a ``HostSignalEmitter`` on CUDA/NPU devices.
 
-        Allocates the device sequence table inside ``runtime_states`` so
-        memory-saver pause/resume backs up and unmaps it without pinning an
-        ordinary caching-allocator segment.
+        Binds the device sequence table to the KV-cache memory-saver lifecycle
+        (``cache_transfer`` on NPU, CPU-backed ``kv_cache`` on CUDA) so
+        weights-only sleep keeps L2 cache signals mapped while full sleep backs
+        it up and unmaps it without pinning an ordinary allocator segment.
         """
         if self._forward_device.type not in ("cuda", "npu"):
             return None
@@ -592,6 +594,7 @@ class DeviceHandle:
             handle,
             self._forward_device,
             memory_saver_adapter=self._executor.memory_saver_adapter,
+            probe_streams=(self._executor.execution_stream,),
         )
         self._signal_emitter = emitter
         if isinstance(self._l2, HostCacheExecutor):

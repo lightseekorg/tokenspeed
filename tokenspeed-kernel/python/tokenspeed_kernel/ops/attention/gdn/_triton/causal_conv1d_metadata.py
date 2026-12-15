@@ -222,7 +222,8 @@ def build_causal_conv1d_prefill_metadata(
             STORE_BLOCK=256,
         )
     else:
-        host_indices = torch.empty((2, num_programs), dtype=torch.int32)
+        pin = query_start_loc.device.type in ("cuda", "npu")
+        host_indices = torch.empty((2, num_programs), dtype=torch.int32, pin_memory=pin)
         cursor = 0
         for request, count in enumerate(counts):
             if count > 0:
@@ -231,8 +232,5 @@ def build_causal_conv1d_prefill_metadata(
                     count, dtype=torch.int32
                 )
                 cursor += count
-        if query_start_loc.device.type != "cpu":
-            indices.copy_(host_indices.pin_memory(), non_blocking=True)
-        else:
-            indices.copy_(host_indices)
+        indices.copy_(host_indices, non_blocking=pin)
     return metadata

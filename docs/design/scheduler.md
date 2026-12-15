@@ -1761,8 +1761,14 @@ prefill policy selects the request, ordinary first-chunk admission rechecks
 the local Device and Host hits and grants the pages for load-back and suffix
 computation together.
 A full landing quota alone does not advance either GDS watermark. Actual cache
-evictions follow the ordinary tier policy. Deferring peer lookup while local
-Disk read credits are transiently busy uses a deadline on `peer_now_us_`
+evictions follow the ordinary tier policy. Both `NextExecutionPlan()` and the
+saturated-queue entry point `PreparePrefetch()` run the exact same unbounded
+`L3 -> Disk -> Peer` prefetch stage (`preparePrefetchStage`, with no per-round
+request budget) and shared operation collection (`collectPrefetchOperations`):
+`StorageTick` settles already-completed Disk/L3 reads before checking
+`wait_timeout_us`, and `PreparePrefetch()` emits no forward batch, device cache
+ops, or background cleaning. Deferring peer lookup while local Disk read
+credits are transiently busy uses a deadline on `peer_now_us_`
 (`min(50 ms, disk_config.wait_timeout_us)`) so timeout behavior stays
 independent of `EventLoop` polling cadence under `async_complete`.
 

@@ -62,6 +62,7 @@ class HostSignalEmitter:
         device: torch.device,
         *,
         memory_saver_adapter: TorchMemorySaverAdapter,
+        probe_streams: Sequence[Any] = (),
     ) -> None:
         self._handle = handle
         self._device = torch.device(device)
@@ -71,15 +72,28 @@ class HostSignalEmitter:
             )
         self._dev_mod = torch.get_device_module(self._device.type)
         # Keep both tensors alive for the entire lifetime of HostDataPlane.
-        # Allocate the device sequence table inside ``runtime_states`` so
-        # memory-saver pause/resume backs up and unmaps it without pinning an
-        # ordinary caching-allocator segment.
+        # Bind the device sequence table to the KV-cache lifecycle so weights-
+        # only sleep (which still permits L2 copies and state_commit_fence)
+        # keeps it mapped, while full sleep backs it up and unmaps it without
+        # pinning an ordinary caching-allocator segment.
         self._host_words = torch.zeros(NUM_LANES, dtype=torch.int32, pin_memory=True)
-        with memory_saver_adapter.named_region("runtime_states"):
+        seq_region = (
+            memory_saver_adapter.named_region("cache_transfer")
+            if self._device.type == "npu"
+            else memory_saver_adapter.region(tag="kv_cache", enable_cpu_backup=True)
+        )
+        with seq_region:
             self._dev_seq_table = torch.arange(
                 0, _SEQ_RING_SIZE, dtype=torch.int32, device=self._device
             )
+        # Ensure the async `arange` initialization on the current stream is
+        # visible to all non-default streams before emitting any signal copy.
+        self._dev_mod.current_stream(self._device).synchronize()
         self._signal_stream = self._dev_mod.Stream(device=self._device)
+        self._probe_streams: tuple[Any, ...] = tuple(
+            stream for stream in probe_streams if stream is not None
+        )
+        self._lane_streams: list[Any] = [None] * NUM_LANES
         self._seqs = [0] * NUM_LANES
         self._handle.register_host_buffer(int(self._host_words.data_ptr()), NUM_LANES)
 
@@ -91,11 +105,28 @@ class HostSignalEmitter:
     def _emit_on_stream(self, lane: int, stream: Any) -> int:
         seq = (self._seqs[lane] + 1) & _SEQ_MASK
         self._seqs[lane] = seq
+        self._lane_streams[lane] = stream
         with self._dev_mod.stream(stream):
             self._host_words[lane : lane + 1].copy_(
                 self._dev_seq_table[seq : seq + 1], non_blocking=True
             )
         return seq
+
+    def check_device_health(self) -> None:
+        """Non-blocking stream query called only when a pending signal stalls.
+
+        Surfaces sticky asynchronous CUDA/NPU execution errors so the control
+        loop never spins indefinitely waiting on a signal copy that cannot land.
+        """
+        seen: set[int] = set()
+        for stream in (*self._probe_streams, *self._lane_streams, self._signal_stream):
+            if stream is None:
+                continue
+            sid = id(stream)
+            if sid in seen:
+                continue
+            seen.add(sid)
+            stream.query()
 
     def emit_cache_op(
         self,

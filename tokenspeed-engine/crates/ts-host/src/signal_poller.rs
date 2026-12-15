@@ -46,6 +46,7 @@ use std::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
+    time::Instant,
 };
 
 use parking_lot::Mutex;
@@ -60,6 +61,9 @@ const LANE_REPLAY_RETIRE: usize = 3;
 const LANE_EPD_RELEASE: usize = 4;
 const LANE_FORWARD_DONE: usize = 5;
 const NUM_LANES: usize = 6;
+/// Interval without signal progress before probing device streams for async
+/// execution faults so a faulted kernel cannot stall the control loop forever.
+const DEFAULT_HEALTH_PROBE_INTERVAL_MS: u64 = 2_000;
 
 /// Whether a 16-bit wrapping sequence value `current` has reached `target`.
 #[inline]
@@ -99,6 +103,9 @@ pub(crate) struct SignalPoller {
     epd_queue: Mutex<VecDeque<PendingEpd>>,
     pending_forward_seq: Mutex<Option<u32>>,
     forward_seqs: Mutex<HashMap<u64, u32>>,
+    created_at: Instant,
+    last_progress_ms: AtomicU64,
+    health_probe_interval_ms: AtomicU64,
 }
 
 impl SignalPoller {
@@ -120,7 +127,52 @@ impl SignalPoller {
             epd_queue: Mutex::new(VecDeque::new()),
             pending_forward_seq: Mutex::new(None),
             forward_seqs: Mutex::new(HashMap::new()),
+            created_at: Instant::now(),
+            last_progress_ms: AtomicU64::new(0),
+            health_probe_interval_ms: AtomicU64::new(DEFAULT_HEALTH_PROBE_INTERVAL_MS),
         }
+    }
+
+    #[inline]
+    fn now_ms(&self) -> u64 {
+        self.created_at.elapsed().as_millis() as u64
+    }
+
+    #[inline]
+    fn note_progress(&self) {
+        self.last_progress_ms
+            .store(self.now_ms(), Ordering::Relaxed);
+    }
+
+    /// Whether a pending signal has made no progress for at least
+    /// `health_probe_interval_ms`, consuming one probe window when true.
+    pub(crate) fn take_health_probe_due(&self) -> bool {
+        let now = self.now_ms();
+        let last = self.last_progress_ms.load(Ordering::Relaxed);
+        let interval = self.health_probe_interval_ms.load(Ordering::Relaxed);
+        if now.saturating_sub(last) < interval {
+            return false;
+        }
+        self.last_progress_ms
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_health_probe_interval_ms(&self, ms: u64) {
+        self.health_probe_interval_ms.store(ms, Ordering::Relaxed);
+    }
+
+    pub(crate) fn has_pending_cache_ops(&self) -> bool {
+        self.cache_queues.iter().any(|q| !q.lock().is_empty())
+    }
+
+    pub(crate) fn has_pending_replay(&self) -> bool {
+        !self.replay_queue.lock().is_empty()
+    }
+
+    pub(crate) fn has_pending_epd(&self) -> bool {
+        !self.epd_queue.lock().is_empty()
     }
 
     /// Whether the data plane registered its host signal buffer.
@@ -156,6 +208,7 @@ impl SignalPoller {
         }
         self.host_addr.store(addr, Ordering::Release);
         self.num_lanes.store(num_lanes, Ordering::Release);
+        self.note_progress();
         self.active.store(true, Ordering::Release);
         Ok(())
     }
@@ -179,12 +232,18 @@ impl SignalPoller {
             .cache_queues
             .get(lane)
             .ok_or_else(|| format!("invalid cache lane {lane}"))?;
-        queue.lock().push_back(PendingCacheOp {
+        let mut q = queue.lock();
+        let was_empty = q.is_empty();
+        q.push_back(PendingCacheOp {
             target_seq,
             immediate,
             kind,
             op_ids,
         });
+        drop(q);
+        if was_empty {
+            self.note_progress();
+        }
         Ok(())
     }
 
@@ -210,12 +269,16 @@ impl SignalPoller {
                 }
             }
         }
+        if !out.is_empty() {
+            self.note_progress();
+        }
         out
     }
 
     /// Control thread (no GIL): advance and return the latest completed
     /// replay retirement ID.
     pub(crate) fn poll_replay_retirement(&self) -> u64 {
+        let mut progressed = false;
         let mut q = self.replay_queue.lock();
         if !q.is_empty() {
             let cur = self.read_lane(LANE_REPLAY_RETIRE);
@@ -226,7 +289,12 @@ impl SignalPoller {
                 let entry = q.pop_front().expect("checked non-empty");
                 self.completed_replay
                     .store(entry.retirement_id, Ordering::Release);
+                progressed = true;
             }
+        }
+        drop(q);
+        if progressed {
+            self.note_progress();
         }
         self.completed_replay.load(Ordering::Acquire)
     }
@@ -246,6 +314,10 @@ impl SignalPoller {
             let entry = q.pop_front().expect("checked non-empty");
             out.extend(entry.slots);
         }
+        drop(q);
+        if !out.is_empty() {
+            self.note_progress();
+        }
         out
     }
 
@@ -253,7 +325,13 @@ impl SignalPoller {
     /// `execute` ran to the host's `ForwardId`.
     pub(crate) fn bind_forward(&self, forward_id: u64) {
         if let Some(seq) = self.pending_forward_seq.lock().take() {
-            self.forward_seqs.lock().insert(forward_id, seq);
+            let mut seqs = self.forward_seqs.lock();
+            let was_empty = seqs.is_empty();
+            seqs.insert(forward_id, seq);
+            drop(seqs);
+            if was_empty {
+                self.note_progress();
+            }
         }
     }
 
@@ -265,7 +343,22 @@ impl SignalPoller {
         }
         let seq = self.forward_seqs.lock().get(&forward_id).copied()?;
         let cur = self.read_lane(LANE_FORWARD_DONE);
-        Some(reached_u16(cur, seq))
+        let ready = reached_u16(cur, seq);
+        if ready {
+            self.note_progress();
+        }
+        Some(ready)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_forward_signal_for_test(&self, forward_id: u64, seq: u32) {
+        let mut seqs = self.forward_seqs.lock();
+        let was_empty = seqs.is_empty();
+        seqs.insert(forward_id, seq);
+        drop(seqs);
+        if was_empty {
+            self.note_progress();
+        }
     }
 
     /// Control thread: forget a committed forward's sequence.
@@ -332,11 +425,17 @@ impl Handle {
     }
 
     fn push_replay_retirement(&self, target_seq: u32, retirement_id: u64, immediate: bool) {
-        self.poller.replay_queue.lock().push_back(PendingReplay {
+        let mut q = self.poller.replay_queue.lock();
+        let was_empty = q.is_empty();
+        q.push_back(PendingReplay {
             target_seq,
             immediate,
             retirement_id,
         });
+        drop(q);
+        if was_empty {
+            self.poller.note_progress();
+        }
     }
 
     fn completed_replay_retirement(&self) -> u64 {
@@ -344,11 +443,17 @@ impl Handle {
     }
 
     fn push_epd_release(&self, target_seq: u32, slots: Vec<usize>, immediate: bool) {
-        self.poller.epd_queue.lock().push_back(PendingEpd {
+        let mut q = self.poller.epd_queue.lock();
+        let was_empty = q.is_empty();
+        q.push_back(PendingEpd {
             target_seq,
             immediate,
             slots,
         });
+        drop(q);
+        if was_empty {
+            self.poller.note_progress();
+        }
     }
 
     fn record_forward_signal(&self, target_seq: u32) {
@@ -505,5 +610,24 @@ mod tests {
         assert_eq!(poller.is_forward_ready(0), Some(true));
         poller.remove_forward(0);
         assert_eq!(poller.is_forward_ready(0), None);
+    }
+
+    #[test]
+    fn health_probe_triggers_once_per_stall_interval_and_resets_on_progress() {
+        let words = Words::new();
+        let poller = words.poller(true);
+        poller.health_probe_interval_ms.store(15, Ordering::Relaxed);
+        *poller.pending_forward_seq.lock() = Some(1);
+        poller.bind_forward(0);
+        assert_eq!(poller.is_forward_ready(0), Some(false));
+        assert!(!poller.take_health_probe_due());
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        assert!(poller.take_health_probe_due());
+        // Consumed until another interval elapses.
+        assert!(!poller.take_health_probe_due());
+        // Progress resets the stall timer.
+        words.signal(LANE_FORWARD_DONE, 1);
+        assert_eq!(poller.is_forward_ready(0), Some(true));
+        assert!(!poller.take_health_probe_due());
     }
 }

@@ -1331,12 +1331,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             let plan = self
                 .scheduler
                 .next_execution_plan(false, self.config.prefill_delay.is_some());
-            if let Some(l3) = &self.l3 {
-                busy |= l3.submit(&plan)?;
-            }
-            if let Some(disk) = &mut self.disk {
-                busy |= disk.submit(&plan)?;
-            }
+            busy |= self.dispatch_prefetch(&plan)?;
             if let Some(shared_l2) = self.shared_l2.as_mut() {
                 busy |= shared_l2.dispatch(&plan, self.in_flight.len())?;
             }
@@ -1351,7 +1346,6 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             } else {
                 None
             };
-            busy |= self.dispatch_peer(&plan);
             // The storage tick disabled forward planning: scheduler aborts arise
             // only in that build, and frozen rounds reset the no-progress streak.
             self.record_scheduler_metrics(None, &cache_ops, 0);
@@ -1404,8 +1398,11 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             }
             if async_complete && self.in_flight.len() > self.config.in_flight_depth {
                 // The device queue is full (in_flight_depth + 1): plan no
-                // forward until the head forward commits, while keeping
-                // peer_round() and transfer polling responsive on every round.
+                // forward or device cache ops, but advance L3/Disk/Peer
+                // Host-tier prefetching through the shared unbounded
+                // single-policy prefetch stage.
+                let plan = self.scheduler.prepare_prefetch();
+                busy |= self.dispatch_prefetch(&plan)?;
                 self.poll_transfers(&mut events, &mut outputs, &mut released)?;
             } else {
                 let allow_prefill = self.prefill_delay_allows_prefill();
@@ -1536,13 +1533,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 }
             }
         }
-        // The storage operations start on the L3 executor at once, apart
-        // from the device work.
-        let storage_work = match (&self.l3, &mut self.disk) {
-            (Some(l3), _) => l3.submit(&plan)?,
-            (None, Some(disk)) => disk.submit(&plan)?,
-            (None, None) => false,
-        };
+        // L3, Disk, and Peer Host-tier prefetch operations start independently
+        // of device forward scheduling.
+        let prefetch_work = self.dispatch_prefetch(&plan)?;
         // So do a plan's shared L2 ops, on the pool's client; its writes once
         // the forwards in flight landed.
         let shared_l2_work = match self.shared_l2.as_mut() {
@@ -1555,7 +1548,6 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         // Counted here because `execute` below always runs this plan.
         let cache_ops = plan.cache_ops();
         self.cache_ops.dispatched(&cache_ops);
-        let peer_work = self.dispatch_peer(&plan);
         let aborts = plan.aborts();
         let retirement_id = if self.replay_retirements.is_some()
             && (!aborts.is_empty()
@@ -1701,7 +1693,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             };
             self.commit_down_to(depth, events, outputs, released)?;
         }
-        Ok(device_work || storage_work || shared_l2_work || remote_decode_work || peer_work)
+        Ok(device_work || prefetch_work || shared_l2_work || remote_decode_work)
     }
 
     fn dispatch_remote_decode(&mut self, plan: &ExecutionPlan) -> Result<bool, LoopError> {
@@ -4154,6 +4146,20 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             .advance_peer(round.now_us, &round.events)
             .map_err(|error| LoopError::Scheduler(error.what().to_owned()))?;
         Ok(!round.events.is_empty())
+    }
+
+    /// Submit a plan's Host/I/O prefetch operations (L3, Disk, and Peer) along
+    /// one shared path used by normal, frozen, and saturated rounds alike.
+    fn dispatch_prefetch(&mut self, plan: &ExecutionPlan) -> Result<bool, LoopError> {
+        let mut work = false;
+        if let Some(l3) = &self.l3 {
+            work |= l3.submit(plan)?;
+        }
+        if let Some(disk) = &mut self.disk {
+            work |= disk.submit(plan)?;
+        }
+        work |= self.dispatch_peer(plan);
+        Ok(work)
     }
 
     /// A plan's peer work goes out: its landings start (each read waits for

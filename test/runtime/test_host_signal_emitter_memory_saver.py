@@ -70,7 +70,7 @@ class _FakeSignalHandle:
 
 @torch.inference_mode()
 def _check_host_signal_emitter_release() -> None:
-    """Verify HostSignalEmitter allocates in ``runtime_states`` and survives pause/resume."""
+    """Verify HostSignalEmitter binds to ``kv_cache`` and survives weights-only and full sleep."""
     from tokenspeed.runtime.engine.host_signal_emitter import (
         LANE_FORWARD_DONE,
         LANE_L2_WRITE,
@@ -108,6 +108,15 @@ def _check_host_signal_emitter_release() -> None:
 
     emit_and_verify(1)
 
+    # Weights-only sleep must keep `_dev_seq_table` mapped so L2 cache copies
+    # and state_commit_fence signals remain functional while weights are paused.
+    torch.cuda.synchronize()
+    saver.pause(tag="weights")
+    emitter.emit_cache_op(LANE_L2_WRITE, "WriteBackDoneEvent", [99], stream=work_stream)
+    torch.cuda.synchronize()
+    assert int(emitter._host_words[LANE_L2_WRITE].item()) == 2
+    saver.resume(tag="weights")
+
     for cycle in range(2):
         torch.cuda.synchronize()
         table = emitter._dev_seq_table
@@ -131,7 +140,15 @@ def _check_host_signal_emitter_release() -> None:
         saver.resume()
         assert emitter._dev_seq_table.data_ptr() == pointer
         assert torch.equal(emitter._dev_seq_table.view(torch.uint8).cpu(), snapshot)
-        emit_and_verify(cycle + 2)
+        emitter.emit_cache_op(
+            LANE_L2_WRITE, "WriteBackDoneEvent", [cycle + 3], stream=work_stream
+        )
+        ev = torch.cuda.Event()
+        ev.record(work_stream)
+        emitter.emit_forward_done(ev)
+        torch.cuda.synchronize()
+        assert int(emitter._host_words[LANE_L2_WRITE].item()) == cycle + 3
+        assert int(emitter._host_words[LANE_FORWARD_DONE].item()) == cycle + 2
 
 
 @pytest.mark.skipif(

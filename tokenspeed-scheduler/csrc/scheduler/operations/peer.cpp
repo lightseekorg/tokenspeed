@@ -418,7 +418,7 @@ void Scheduler::startPeerHostLanding(Request& request) {
                                           std::move(tail)});
 }
 
-void Scheduler::preparePeer(Request& request) {
+void Scheduler::preparePeer(Request& request, bool planning_forward) {
     auto* submitted = request.GetIf<fsm::Submitted>();
     if (submitted == nullptr) {
         return;
@@ -452,15 +452,15 @@ void Scheduler::preparePeer(Request& request) {
         submitted->admission.peer_prepared = true;
         return;
     }
-    // When a request is still queued behind resident capacity and local Disk
-    // genuinely has resumable blocks beyond `local` waiting on transient in-flight
-    // Disk I/O credits, wait briefly (on the peer clock, independent of round
-    // cadence) for `prepareDisk` before querying the peer holder; never defer
-    // when forward admission has free slots right now (which would admit the
-    // request locally without querying the peer) or indefinitely.
+    // When a request is not being admitted locally right now (either resident
+    // slots are full, forwards are frozen, or this is a prefetch-only round
+    // while in_flight is saturated) and local Disk is transiently busy with
+    // in-flight reads, wait briefly (on the peer clock, independent of round
+    // cadence) for `prepareDisk` to claim freed Disk credits before querying
+    // the peer holder.
     if (disk_transfers_ && storage_allowed_ && coordinator_.Disk().NumDiskCachedBlocks() > 0 &&
         !submitted->admission.storage_prepared && disk_transfers_->HasProgressPending() &&
-        (!forward_allowed_ || req_pool_allocator_.AvailableSlots() == 0)) {
+        (!forward_allowed_ || !planning_forward || req_pool_allocator_.AvailableSlots() == 0)) {
         const std::int64_t wait_us = std::min(kMaxPeerDiskWaitUs, config_.disk_config->wait_timeout_us);
         if (!submitted->admission.peer_disk_wait_deadline_us) {
             submitted->admission.peer_disk_wait_deadline_us = PeerDeadline(peer_now_us_, wait_us);

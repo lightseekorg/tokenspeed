@@ -179,6 +179,7 @@ class CpuDevice:
         self.stopped = False
     def control_thread_guard(self): return nullcontext()
     def set_signal_poller(self, handle): pass
+    def check_device_health(self): pass
     def enter_forward_thread(self): pass
     def exit_forward_thread(self): pass
     def admit(self, rows): pass
