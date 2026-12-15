@@ -76,6 +76,11 @@ _DECODE_TAIL_MAX = 640
 # 50.9 -> 44.4, 896: 58.9 -> 45.5). Four slots, and three of 256-row tiles,
 # do not fit LDS.
 _SMALL_RING = 3
+# Just past one wave of 128-row tiles, a wave of them plus a decode launch
+# for the rest beats the 256-row cluster tiles (1281 rows 74.2 -> 57.2 us,
+# 1408: 74.4 -> 62.7, 1536: 73.9 -> 67.9); from about 1600 rows they tie.
+_SMALL_WAVE_ROWS = _NUM_CUS // _N_SLICES * _SMALL_TILE_M
+_SMALL_WAVE_TAIL_MAX = 256
 # MI450 places consecutive workgroups on its eight XCDs in turn.
 _NUM_XCDS = 8
 
@@ -613,11 +618,11 @@ def launch_gluon_latent_input_largem_gfx1250(
     if beta <= 0.0 or (linear_beta is not None and linear_beta <= 0.0):
         raise ValueError("Kimi K3 SiTU beta values must be positive")
 
-    if triton.cdiv(tokens, _SMALL_TILE_M) * _N_SLICES <= _NUM_CUS:
+    if tokens <= _SMALL_WAVE_ROWS + _SMALL_WAVE_TAIL_MAX:
         # One short wave: a per-K-tile cluster barrier costs more than the
-        # multicast saves.
+        # multicast saves. Rows past the wave go to the decode kernels.
         cluster, tile_m, group_m, ring = (1, 1), _SMALL_TILE_M, _SMALL_GROUP_M, _SMALL_RING
-        tail = 0
+        tail = max(0, tokens - _SMALL_WAVE_ROWS)
     else:
         cluster, tile_m, group_m, ring = _CLUSTER, _TILE_M, _GROUP_M, 2
         tail = _cluster_tail(tokens)
