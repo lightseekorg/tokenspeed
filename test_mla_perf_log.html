@@ -80,10 +80,10 @@ pre { margin:15px 0; border-radius:10px; padding:18px; color:#e7f7ff; background
 select { border:1px solid #bcccd4; border-radius:7px; padding:8px 12px; color:var(--ink); background:white; font:inherit; max-width:100% }
 .tools,.links,select { font-size:14px }
 output { color:var(--muted) }
-#samples,#r1-samples { padding-top:28px }
+#samples,#r1-samples,#r2-samples { padding-top:28px }
 .sample-head h3 { margin:0 }
 figure { margin:0 }
-#plot,#r1-plot { display:block; width:100%; margin:12px auto; background:#f7f9fb; border-radius:10px }
+#plot,#r1-plot,#r2-plot { display:block; width:100%; margin:12px auto; background:#f7f9fb; border-radius:10px }
 .legend { display:inline-block; vertical-align:middle; width:16px; border-top:3px solid var(--blue); margin:0 6px 0 12px }
 .legend.opt { border-color:var(--green) }
 .links { margin-top:12px }
@@ -109,11 +109,11 @@ footer { padding:24px 0 36px; text-align:center }
   @page { size:A4 landscape; margin:12mm }
   body { font-size:12px; background:white; print-color-adjust:exact; -webkit-print-color-adjust:exact }
   main { width:100% }
-  nav,.tools,#samples,#r1-samples,footer,.links { display:none!important }
+  nav,.tools,#samples,#r1-samples,#r2-samples,footer,.links { display:none!important }
   header,section { padding:18px; margin:0 0 16px }
   #cases,#method { break-before:page }
   .scroll { overflow:visible }
-  #matrix tr[hidden],#r1-matrix tr[hidden] { display:table-row!important }
+  #matrix tr[hidden],#r1-matrix tr[hidden],#r2-matrix tr[hidden] { display:table-row!important }
   th,td,.rollup th,.rollup td { padding:4px 8px; font-size:11px }
   h2,h3 { break-after:avoid }
   tr,.diagram,pre { break-inside:avoid }
@@ -121,93 +121,101 @@ footer { padding:24px 0 36px; text-align:center }
 }
 details { margin-top:24px }
 summary { color:var(--blue); background:white; cursor:pointer; border:1px solid var(--line); border-radius:12px; padding:18px 24px; font-weight:650 }
-#history[open] summary { margin-bottom:16px }
+details[open] summary { margin-bottom:16px }
 .down { color:#9b3f27 }
 .down::before { background:#ffe0d5 }
 .walk { display:flex; margin:12px 0; gap:6px }
 .walk span { flex:1; text-align:center; line-height:2.5; background:#245e76; border-radius:5px; color:white; font:600 15px/2.5 var(--mono) }
 .walk span.load { background:#bde9d8; color:#134937 }
 .walk b { width:42px; line-height:2.5 }
-#history { scroll-margin-top:15px }
+#history,#round2 { scroll-margin-top:15px }
 @media(max-width:600px){ .walk span{ font-size:12px } .walk b{width:26px} }
+header code { color:#d5f6ee; background:#244758 }
+.batches { display:grid; grid-template-columns:repeat(8,minmax(0,1fr)); gap:4px; margin:10px 0 }
+.batches span { font:600 14px/34px var(--mono); border-radius:4px; text-align:center; background:#245e76; color:white }
+.batches span:nth-last-child(-n+2) { background:#bde9d8; color:#134937 }
+#matrix th,#matrix td { padding-left:8px; padding-right:8px }
+#matrix .rate { min-width:90px }
+@media(max-width:600px){ nav .flex {gap:9px;justify-content:end} nav strong{font-size:13px} nav a{font-size:13px} .batches span {font-size:12px} }
 </style>
 </head>
 <body>
 <nav aria-label="报告导航">
   <strong>TokenSpeed / MLA 2</strong>
-  <div class="flex"><a href="#results">本轮结果</a><a href="#design">优化细节</a><a href="#cases">逐项数据</a><a href="#method">复现</a><a href="#history">第一轮</a></div>
+  <div class="flex"><a href="#results">本轮结果</a><a href="#design">优化细节</a><a href="#cases">逐项数据</a><a href="#method">复现</a><a href="#round2">第二轮</a><a href="#history">第一轮</a></div>
 </nav>
 <main>
 <header>
-  <div class="kicker">第二轮 &nbsp; / &nbsp; SM107 &nbsp; / &nbsp; KIMI K3 &nbsp; / &nbsp; FP8 E4M3</div>
+  <div class="kicker">第三轮 &nbsp; / &nbsp; SM107 &nbsp; / &nbsp; KIMI K3 &nbsp; / &nbsp; FP8 E4M3</div>
   <h1>Rubin 上的 MLA Decode 优化</h1>
-  <p>以第一轮提交 <code>33562b2b3</code> 为基线，H96 的 16 组形状全部加速。两次运行各自超过 5% 的目标。本轮保持 M 分块和 FP32 softmax，改进了 K/V 读取、分片调度和归约。</p>
+  <p>与第二轮提交 <code>09e6d21d3</code> 相比，保留 FP32 分片输出后，16 组 H96 加速 +3.34%，低于 5% 目标。原先的 +5.68% 包含 3 组 FP16 分片暂存，仅作为精度对照。主要收益来自 B1 的双 CTA 流水线和 B16 · Q8 的尾部请求分片。</p>
   <div class="summary">
-    <div><b>+5.77%</b><span>H96 几何平均加速</span></div>
-    <div><b>5.45%</b><span>H96 耗时降幅</span></div>
-    <div><b>+5.12%</b><span>H96 · Q4 加速</span></div>
-    <div><b>+6.42%</b><span>H96 · Q8 加速</span></div>
+    <div><b>+3.34%</b><span>H96 几何平均加速</span></div>
+    <div><b>3.23%</b><span>H96 耗时降幅</span></div>
+    <div><b>+1.91%</b><span>H96 · Q4 加速</span></div>
+    <div><b>+4.79%</b><span>H96 · Q8 加速</span></div>
   </div>
 </header>
 <section id="results">
   <span class="num">01 / RESULTS</span>
-  <h2>H96 正序加速 5.61%，逆序加速 5.80%</h2>
+  <h2>保持原始精度，H96 正序加速 3.48%，逆序加速 3.29%</h2>
   <p>H 表示每卡的注意力头数，Q 表示每个请求的查询 token 数，B 表示批量。每组覆盖 B 为 1、4、16、64 和 KV 长度为 64K、128K 的组合。H12 模拟 TP8 按头均分后的单卡形状，单独统计。</p>
   <div class="scroll">
   <table class="rollup" aria-label="分组几何平均加速与耗时降幅">
-    <thead><tr><th scope="col">形状</th><th>组数</th><th>正序加速</th><th>逆序加速</th><th>合并加速</th><th>合并耗时降幅</th></tr></thead>
+    <thead><tr><th scope="col">形状</th><th>组数</th><th>正序加速</th><th>逆序加速</th><th>合并加速</th><th>合并耗时降幅</th><th scope="col">FP16 暂存实验</th></tr></thead>
     <tbody>
-<tr><th scope="row">H96 合计</th><td>16</td><td>+5.61%</td><td>+5.80%</td><td><b>+5.77%</b></td><td>+5.45%</td></tr>
-<tr><th scope="row">H96 · Q4</th><td>8</td><td>+4.73%</td><td>+5.16%</td><td><b>+5.12%</b></td><td>+4.87%</td></tr>
-<tr><th scope="row">H96 · Q8</th><td>8</td><td>+6.49%</td><td>+6.44%</td><td><b>+6.42%</b></td><td>+6.03%</td></tr>
-<tr><th scope="row">H12 · Q4 模拟</th><td>8</td><td>−1.17%</td><td>−1.42%</td><td><b>−1.40%</b></td><td>−1.42%</td></tr>
+<tr><th scope="row">H96 合计</th><td>16</td><td>+3.48%</td><td>+3.29%</td><td><b>+3.34%</b></td><td>+3.23%</td><td>+5.68%</td></tr>
+<tr><th scope="row">H96 · Q4</th><td>8</td><td>+2.20%</td><td>+1.86%</td><td><b>+1.91%</b></td><td>+1.87%</td><td>+5.54%</td></tr>
+<tr><th scope="row">H96 · Q8</th><td>8</td><td>+4.77%</td><td>+4.75%</td><td><b>+4.79%</b></td><td>+4.57%</td><td>+5.82%</td></tr>
+<tr><th scope="row">H12 · Q4 模拟</th><td>8</td><td>+0.64%</td><td>+0.54%</td><td><b>+0.48%</b></td><td>+0.48%</td><td>+0.37%</td></tr>
     </tbody>
   </table>
   </div>
   <p class="small">合并时，对每种实现的 30 个单次耗时样本取中位数。每个形状的加速比等于基线中位数除以优化后中位数。各形状等权取几何平均值得到 G，表中加速为 G − 1，耗时降幅为 1 − 1/G。负数表示变慢。</p>
-  <p class="note"><b>收益最大的是 B16 · H96 · Q8 · KV 128K。</b> 单次耗时从 593.40 µs 降到 515.24 µs，节省 78.16 µs，加速 15.17%。分片从 1 增加到 3，工作区从 0 增至 72.14 MiB。</p>
-  <p><b>对照组有回退。</b> H12 · Q4 的 8 组几何平均加速为 −1.40%。其中 B4 · 64K 从 26.24 µs 增至 27.38 µs，速度下降 4.17%。这组测试模拟 TP8 下每卡的头数，未测跨卡通信。</p>
+  <p class="small">主结果默认使用 FP32 暂存。最右列单独开启 FP16 暂存，仍与第二轮对比，不计入本轮收益。两组实验各有自己的基线计时。三轮均按单卡 kernel 计时，不含模型其他算子和跨卡通信。</p>
+  <p class="note"><b>B1 · H96 · Q8 · 64K 加速 16.47%。</b> 耗时从 33.45 µs 降到 28.72 µs。B16 · Q8 · 64K 从 293.97 µs 降到 261.04 µs，加速 12.61%。B1 · Q4 在 64K 和 128K 分别加速 8.19% 和 8.06%。</p>
+  <p><b>大批量基本持平。</b> H96 的 4 组 B64 合并加速介于 −0.53% 和 +0.05% 之间，最大回退为 Q4 · 128K。GPU 未锁频，可在下方曲线查看逐轮波动。</p>
 </section>
 <section id="design">
   <span class="num">02 / KERNEL</span>
-  <h2>相同的 M 分块，减少重复搬运和等待</h2>
-  <p>这里的 M 是一整个计算块处理的查询行数，按 token 和 head 展平。H96 · Q4 对应 384 行，分为 3 个 M128。H96 · Q8 对应 768 行，分为 3 个 M256。一个 M128 由两个 CTA 各负责 64 行。完整的四 CTA 集群中，QK 两个 CTA 各算 128 行，PV 两个 CTA 接着处理同一批行。混合调度也允许两对 CTA 各处理半个 M256。</p>
+  <h2>小批量减少搬运，大批量只归约需要分片的请求</h2>
+  <p>M 表示一个计算块处理的查询行数。双 CTA 共同处理一个 M128。完整的四 CTA 集群用一对 CTA 算 QK 和 softmax，另一对算同一批 M256 的 PV。混合网格也能用双 CTA 分别处理 M256 的两半。</p>
   <div class="grid">
     <div>
-      <h3>双 CTA 共用 K/V 缓冲区</h3>
-      <p>每个 CTA 读取一半的 token。QK 读完后，PV 可以直接用其中两个 128 通道的数据块，只需补齐另外两个。七级流水线在 PV 读完后才允许新 K 覆盖该位置。</p>
+      <h3>B1 的双 CTA 流水线</h3>
+      <p>H96 · Q8 · 64K 从 3 个 M256 改为 6 个 M128，分片从 15 调到 16，产生 96 对 CTA 的工作，接近设备可同时运行的 102 对。到 128K 时仍用 M256，让更多查询行共用 K。</p>
       <figure class="diagram">
-        <div class="walk"><b>K</b><span>A0</span><span>B0</span><span>C0</span><span>D0</span></div>
-        <div class="walk"><b>V</b><span>A0</span><span class="load">A1</span><span>C0</span><span class="load">C1</span></div>
-        <figcaption>以第一个 CTA 为例。字母标明通道块，0 和 1 表示前后各 64 个 token。深色的 A0、C0 保留在原位，浅色的 A1、C1 需要加载。</figcaption>
+        <div class="walk"><b>K</b><span>0</span><span>1</span><span>2</span><span>3</span><span>4</span><span>5</span></div>
+        <div class="walk"><b>V</b><span class="load">·</span><span class="load">·</span><span class="load">·</span><span>0</span><span>1</span><span>2</span></div>
+        <figcaption>单个 warp 发起两种 TMA 传输。V 落后 K 三个块，在 QK 用完共享内存后补齐 V。上图表示发起顺序，结束时还需发完剩下的 V。</figcaption>
       </figure>
-      <p>同一组 4 个 warp 连续处理一个分片的所有 KV 块。行最大值和行和留在寄存器里，省掉两组 warp 交替时的读写与同步。原先的另 4 个 warp 让出寄存器。</p>
+      <p>分片较多时用六级流水线，避免额外的动态领取工作。相邻行连续写分片 LSE，减小零散写入开销。</p>
     </div>
     <div>
-      <h3>四 CTA 通过 TMA 多播复用 K</h3>
-      <p>页长不超过 64 时，K 中符合 PV 布局的部分同时送到 QK 和 PV 两侧。两个环形缓冲区使用相同的槽位编号。Q 占用 K 的两个位置时，PV 也保留对应位置，两个 CTA 都到达后再释放。页长 128 时沿用独立的 V 加载。</p>
-      <h3>长序列分得更细</h3>
-      <p>计时插桩显示，原版 B16 · Q8 · 64K 的四 CTA 集群约 218 µs 完成，双 CTA 集群需要约 268 µs。长任务切短后，先完成的集群可以通过 CLC 领取下一份工作。128K 时，B4 从 3 片增加到 12 片，B16 从 1 片增加到 3 片，两者的工作区均为 72.14 MiB。</p>
-      <h3>减少归约开销</h3>
-      <p>分片数不超过 16 时，各线程在寄存器内计算权重，沿用原来的求和顺序。双 CTA 自动分片恰好为 33 或 34 时，以 32 片为目标，避免第二轮加载。显式指定的最少分片数仍然生效。</p>
+      <h3>B16 · Q8 只拆最后两个请求</h3>
+      <p>每个请求需要 3 个 M256。设备可同时执行 42 个完整集群，正好覆盖 14 个请求。其余两个请求按约 2∶1 划分 KV，缩短剩余工作的耗时。</p>
+      <figure class="diagram">
+        <div class="batches" aria-label="请求 1 到 14 直接写输出，15 和 16 分成两片"><span>1</span><span>2</span><span>3</span><span>4</span><span>5</span><span>6</span><span>7</span><span>8</span><span>9</span><span>10</span><span>11</span><span>12</span><span>13</span><span>14</span><span>15</span><span>16</span></div>
+        <figcaption>深色的 14 个请求直接写最终结果，浅色的 2 个请求写入分片缓冲再归约。分界由硬件容量和请求行数计算，分片区间只依赖逻辑索引和实际长度。</figcaption>
+      </figure>
+      <p>128K 的工作区从 72.14 MiB 减至 6.01 MiB。64K 从无工作区变为 6.01 MiB。B4 · Q8 · 128K 则从 12 片调到 4 片，缩短最后一片，工作区从 72.14 MiB 减至 24.05 MiB。</p>
     </div>
   </div>
-  <h3>单项实验与取舍</h3>
-  <p class="small">下列快测用于筛选方案。每项对比同一轮基线，覆盖范围不同，结果不能相加。最终结果采用上方的完整正反序测试。</p>
-  <div class="scroll"><table aria-label="优化实验记录"><thead><tr><th>实验</th><th>快测范围</th><th>几何平均加速</th><th>结论</th></tr></thead>
-  <tbody>
-    <tr><th scope="row">双 CTA 仅共享 K/V 缓冲区</th><td>Q4 全部 8 组</td><td>+1.52%</td><td>保留</td></tr>
-    <tr><th scope="row">共享 K/V、单组 softmax 和提前领取工作</th><td>Q4 全部 8 组</td><td>+3.50%</td><td>保留</td></tr>
-    <tr><th scope="row">单 warp 依次发出 K、V 传输</th><td>Q4 全部 8 组</td><td>+1.13%</td><td>大批量收益较小</td></tr>
-    <tr><th scope="row">4 个 warp 分别发送 4 KiB 的 P</th><td>Q8 全部 8 组</td><td>+0.14%</td><td>保持整块发送</td></tr>
-    <tr><th scope="row">把 P 的发送提前到行求和前</th><td>Q8 全部 8 组</td><td>−7.10%</td><td>舍弃</td></tr>
-    <tr><th scope="row">每个线程直接向对端写入 P</th><td>Q8 的 B1、4、64</td><td>−32.53%</td><td>舍弃</td></tr>
-  </tbody></table></div>
+  <h3>Split-KV 的中间结果与最终输出</h3>
+  <p>每个分片为每个有效查询行计算一个 512 维的局部注意力输出和一个 log2 LSE。和 <code>main</code> 的 <code>920e6af6a</code> 一致，二者默认都以 FP32 写入工作区。归约核根据各片的 LSE 计算权重，以 FP32 加权合并各片输出，最后转换为 FP8。未分片的请求直接写出 FP8 结果。</p>
+  <h3>FP16 分片暂存的收益和代价</h3>
+  <p>默认路径保持原始精度。Q、KV、概率和输出为 FP8，softmax、LSE、累加、分片暂存和归约为 FP32。显式设置 <code>TOKENSPEED_MLA_FP16_PARTIALS=1</code> 可复现额外对照。此时每个请求有多个 M128 且分片超过 8 时才启用 FP16 暂存，增加一次舍入。下表单列这些形状。</p>
+  <div class="scroll"><table aria-label="三个 B1 形状的暂存精度对照">
+    <thead><tr><th>B1 · H96</th><th>对基线 · FP32</th><th>对基线 · FP16</th><th>FP32 µs</th><th>FP16 µs</th><th>单独切换加速</th><th>相对 RMSE</th></tr></thead>
+    <tbody><tr><th scope="row">Q4 · 64K</th><td>+8.19%</td><td>+19.31%</td><td>19.40</td><td>17.67</td><td class="up">+9.80%</td><td>2.7431% → 2.7430%</td></tr><tr><th scope="row">Q4 · 128K</th><td>+8.06%</td><td>+30.52%</td><td>33.55</td><td>27.61</td><td class="up">+21.50%</td><td>2.6938% → 2.6938%</td></tr><tr><th scope="row">Q8 · 64K</th><td>+16.47%</td><td>+25.80%</td><td>28.36</td><td>26.45</td><td class="up">+7.22%</td><td>2.7414% → 2.7414%</td></tr></tbody></table></div>
+  <p class="small">前两列加速来自两套完整测试。后三列计时和加速来自第三次配对实验，同一进程交替运行第三轮的 FP32 和 FP16 两种暂存方式，分片数、输入和调度完全相同。相对 RMSE 列按 FP32 暂存 → FP16 暂存列出，参考值来自 FP32 attention。不同实验的百分比不能相加。</p>
+  <h3>其余尝试</h3>
+  <p>额外试过增加 QK 缓冲级数，Q8 的四个 64K 形状快测平均慢 0.47%。提前预取 KV 到 L2 在大批量上有回退。这两项均未保留。B1 的补充快测覆盖 H80 · Q8 和 H128 · Q4，KV 取 16K、32K、48K、64K，均支持在短分片上选用 M128。补充快测未计入主结果。</p>
 </section>
 <section id="cases">
   <span class="num">03 / MEASUREMENTS</span>
-  <div class="flex"><h2>24 组形状的逐项数据</h2><a class="small" href="tokenspeed-mla/benchmarks/results/sm107_k3_fp8_decode/round2/summary.csv" download>下载汇总 CSV</a></div>
-  <p class="small">耗时单位为 µs，工作区单位为 MiB。M 是整个计算块的查询行数。箭头从基线指向优化后，单个值表示未变。绿色表示加速，红色表示回退，满格为 16%。点击形状可查看两次运行的计时曲线。</p>
+  <div class="flex"><h2>24 组形状的逐项数据</h2><a class="small" href="tokenspeed-mla/benchmarks/results/sm107_k3_fp8_decode/round3/fp32/summary.csv" download>下载汇总 CSV</a></div>
+  <p class="small">耗时单位为 µs，工作区单位为 MiB。M 是整个计算块的查询行数。箭头从基线指向优化后，单个值表示未变。绿色表示加速，红色表示回退，满格为 32%。分片数 1 + 2* 表示前 14 个请求各 1 片，其余 2 个请求各 2 片。表中展示 FP32 暂存方案，点击形状可查看计时曲线，并切换到 FP16 暂存对照。</p>
   <div class="tools" id="tools" hidden>
     <label>分组 <select id="group"><option value="">全部形状</option><option value="0">H96 · Q4</option><option value="1">H96 · Q8</option><option value="2">H12 · Q4 模拟</option></select></label>
     <label>KV <select id="kv"><option value="">全部长度</option><option value="64">64K</option><option value="128">128K</option></select></label>
@@ -215,175 +223,175 @@ summary { color:var(--blue); background:white; cursor:pointer; border:1px solid 
   </div>
   <div class="scroll" tabindex="0" role="region" aria-label="逐项测量表，可横向滚动">
     <table id="matrix" aria-label="各形状中位耗时与工作区">
-      <thead><tr><th>形状</th><th>B</th><th>KV</th><th>M</th><th>分片数</th><th>基线 µs</th><th>优化后 µs</th><th>加速</th><th>工作区 MiB</th><th>相对 RMSE</th></tr></thead>
+      <thead><tr><th>形状</th><th>B</th><th>KV</th><th>M</th><th>分片数</th><th>基线 µs</th><th>优化后 µs</th><th>加速</th><th>分片暂存</th><th>工作区 MiB</th><th>相对 RMSE</th></tr></thead>
       <tbody>
 <tr data-group="0" data-kv="64">
   <th scope="row"><a href="#samples" data-index="0">H96 · Q4</a></th>
   <td>1</td><td>64K</td><td>128</td><td>32</td>
-  <td>21.56</td><td>21.27</td>
-  <td class="rate up" style="--width:8.44%"><span>+1.35%</span></td>
-  <td>24.05</td><td>2.743%</td>
+  <td>21.15</td><td>19.55</td>
+  <td class="rate up" style="--width:25.59%"><span>+8.19%</span></td>
+  <td>FP32</td><td>24.05</td><td>2.743%</td>
 </tr>
 <tr data-group="0" data-kv="128">
   <th scope="row"><a href="#samples" data-index="1">H96 · Q4</a></th>
-  <td>1</td><td>128K</td><td>128</td><td>34 → 32</td>
-  <td>38.92</td><td>36.78</td>
-  <td class="rate up" style="--width:36.36%"><span>+5.82%</span></td>
-  <td>25.55 → 24.05</td><td>2.694%</td>
+  <td>1</td><td>128K</td><td>128</td><td>32</td>
+  <td>36.43</td><td>33.71</td>
+  <td class="rate up" style="--width:25.18%"><span>+8.06%</span></td>
+  <td>FP32</td><td>24.05</td><td>2.694%</td>
 </tr>
 <tr data-group="0" data-kv="64">
   <th scope="row"><a href="#samples" data-index="2">H96 · Q4</a></th>
   <td>4</td><td>64K</td><td>128</td><td>8</td>
-  <td>50.80</td><td>49.41</td>
-  <td class="rate up" style="--width:17.61%"><span>+2.82%</span></td>
-  <td>24.05</td><td>2.744%</td>
+  <td>49.59</td><td>49.65</td>
+  <td class="rate down" style="--width:0.40%"><span>−0.13%</span></td>
+  <td>FP32</td><td>24.05</td><td>2.744%</td>
 </tr>
 <tr data-group="0" data-kv="128">
   <th scope="row"><a href="#samples" data-index="3">H96 · Q4</a></th>
   <td>4</td><td>128K</td><td>128</td><td>8</td>
-  <td>103.48</td><td>97.89</td>
-  <td class="rate up" style="--width:35.66%"><span>+5.71%</span></td>
-  <td>24.05</td><td>2.713%</td>
+  <td>97.75</td><td>97.52</td>
+  <td class="rate up" style="--width:0.73%"><span>+0.23%</span></td>
+  <td>FP32</td><td>24.05</td><td>2.713%</td>
 </tr>
 <tr data-group="0" data-kv="64">
   <th scope="row"><a href="#samples" data-index="4">H96 · Q4</a></th>
   <td>16</td><td>64K</td><td>128</td><td>2</td>
-  <td>195.23</td><td>184.74</td>
-  <td class="rate up" style="--width:35.49%"><span>+5.68%</span></td>
-  <td>24.05</td><td>2.753%</td>
+  <td>184.95</td><td>185.00</td>
+  <td class="rate down" style="--width:0.09%"><span>−0.03%</span></td>
+  <td>FP32</td><td>24.05</td><td>2.753%</td>
 </tr>
 <tr data-group="0" data-kv="128">
   <th scope="row"><a href="#samples" data-index="5">H96 · Q4</a></th>
   <td>16</td><td>128K</td><td>128</td><td>2</td>
-  <td>351.92</td><td>340.58</td>
-  <td class="rate up" style="--width:20.81%"><span>+3.33%</span></td>
-  <td>24.05</td><td>2.727%</td>
+  <td>339.38</td><td>339.37</td>
+  <td class="rate up" style="--width:0.01%"><span>0.00%</span></td>
+  <td>FP32</td><td>24.05</td><td>2.727%</td>
 </tr>
 <tr data-group="0" data-kv="64">
   <th scope="row"><a href="#samples" data-index="6">H96 · Q4</a></th>
   <td>64</td><td>64K</td><td>128</td><td>1</td>
-  <td>703.91</td><td>661.42</td>
-  <td class="rate up" style="--width:40.15%"><span>+6.42%</span></td>
-  <td>0.00</td><td>2.909%</td>
+  <td>658.89</td><td>659.36</td>
+  <td class="rate down" style="--width:0.22%"><span>−0.07%</span></td>
+  <td>—</td><td>0.00</td><td>2.909%</td>
 </tr>
 <tr data-group="0" data-kv="128">
   <th scope="row"><a href="#samples" data-index="7">H96 · Q4</a></th>
   <td>64</td><td>128K</td><td>128</td><td>1</td>
-  <td>1488.99</td><td>1353.10</td>
-  <td class="rate up" style="--width:62.77%"><span>+10.04%</span></td>
-  <td>0.00</td><td>2.929%</td>
+  <td>1348.21</td><td>1355.38</td>
+  <td class="rate down" style="--width:1.65%"><span>−0.53%</span></td>
+  <td>—</td><td>0.00</td><td>2.929%</td>
 </tr>
 <tr data-group="1" data-kv="64">
   <th scope="row"><a href="#samples" data-index="8">H96 · Q8</a></th>
-  <td>1</td><td>64K</td><td>256</td><td>13 → 15</td>
-  <td>37.43</td><td>33.73</td>
-  <td class="rate up" style="--width:68.57%"><span>+10.97%</span></td>
-  <td>19.54 → 22.54</td><td>2.745%</td>
+  <td>1</td><td>64K</td><td>256 → 128</td><td>15 → 16</td>
+  <td>33.45</td><td>28.72</td>
+  <td class="rate up" style="--width:51.46%"><span>+16.47%</span></td>
+  <td>FP32</td><td>22.54 → 24.05</td><td>2.741%</td>
 </tr>
 <tr data-group="1" data-kv="128">
   <th scope="row"><a href="#samples" data-index="9">H96 · Q8</a></th>
-  <td>1</td><td>128K</td><td>256</td><td>13 → 15</td>
-  <td>48.21</td><td>46.60</td>
-  <td class="rate up" style="--width:21.61%"><span>+3.46%</span></td>
-  <td>19.54 → 22.54</td><td>2.705%</td>
+  <td>1</td><td>128K</td><td>256</td><td>15</td>
+  <td>46.58</td><td>46.66</td>
+  <td class="rate down" style="--width:0.54%"><span>−0.17%</span></td>
+  <td>FP32</td><td>22.54</td><td>2.705%</td>
 </tr>
 <tr data-group="1" data-kv="64">
   <th scope="row"><a href="#samples" data-index="10">H96 · Q8</a></th>
-  <td>4</td><td>64K</td><td>256</td><td>3 → 4</td>
-  <td>87.80</td><td>83.81</td>
-  <td class="rate up" style="--width:29.75%"><span>+4.76%</span></td>
-  <td>18.04 → 24.05</td><td>2.747%</td>
+  <td>4</td><td>64K</td><td>256</td><td>4</td>
+  <td>86.24</td><td>82.87</td>
+  <td class="rate up" style="--width:12.70%"><span>+4.06%</span></td>
+  <td>FP32</td><td>24.05</td><td>2.749%</td>
 </tr>
 <tr data-group="1" data-kv="128">
   <th scope="row"><a href="#samples" data-index="11">H96 · Q8</a></th>
-  <td>4</td><td>128K</td><td>256</td><td>3 → 12</td>
-  <td>162.58</td><td>148.43</td>
-  <td class="rate up" style="--width:59.55%"><span>+9.53%</span></td>
-  <td>18.04 → 72.14</td><td>2.709%</td>
+  <td>4</td><td>128K</td><td>256</td><td>12 → 4</td>
+  <td>153.58</td><td>151.08</td>
+  <td class="rate up" style="--width:5.16%"><span>+1.65%</span></td>
+  <td>FP32</td><td>72.14 → 24.05</td><td>2.713%</td>
 </tr>
 <tr data-group="1" data-kv="64">
   <th scope="row"><a href="#samples" data-index="12">H96 · Q8</a></th>
-  <td>16</td><td>64K</td><td>256</td><td>1</td>
-  <td>292.09</td><td>286.36</td>
-  <td class="rate up" style="--width:12.52%"><span>+2.00%</span></td>
-  <td>0.00</td><td>2.898%</td>
+  <td>16</td><td>64K</td><td>256</td><td>1 → 1 + 2*</td>
+  <td>293.97</td><td>261.04</td>
+  <td class="rate up" style="--width:39.41%"><span>+12.61%</span></td>
+  <td>FP32</td><td>0.00 → 6.01</td><td>2.761%</td>
 </tr>
 <tr data-group="1" data-kv="128">
   <th scope="row"><a href="#samples" data-index="13">H96 · Q8</a></th>
-  <td>16</td><td>128K</td><td>256</td><td>1 → 3</td>
-  <td>593.40</td><td>515.24</td>
-  <td class="rate up" style="--width:94.81%"><span>+15.17%</span></td>
-  <td>0.00 → 72.14</td><td>2.717%</td>
+  <td>16</td><td>128K</td><td>256</td><td>3 → 1 + 2*</td>
+  <td>535.56</td><td>508.92</td>
+  <td class="rate up" style="--width:16.36%"><span>+5.23%</span></td>
+  <td>FP32</td><td>72.14 → 6.01</td><td>2.760%</td>
 </tr>
 <tr data-group="1" data-kv="64">
   <th scope="row"><a href="#samples" data-index="14">H96 · Q8</a></th>
   <td>64</td><td>64K</td><td>256</td><td>1</td>
-  <td>1039.25</td><td>1016.43</td>
-  <td class="rate up" style="--width:14.03%"><span>+2.25%</span></td>
-  <td>0.00</td><td>2.911%</td>
+  <td>1016.85</td><td>1019.81</td>
+  <td class="rate down" style="--width:0.91%"><span>−0.29%</span></td>
+  <td>—</td><td>0.00</td><td>2.911%</td>
 </tr>
 <tr data-group="1" data-kv="128">
   <th scope="row"><a href="#samples" data-index="15">H96 · Q8</a></th>
   <td>64</td><td>128K</td><td>256</td><td>1</td>
-  <td>2129.27</td><td>2048.28</td>
-  <td class="rate up" style="--width:24.71%"><span>+3.95%</span></td>
-  <td>0.00</td><td>2.918%</td>
+  <td>2072.50</td><td>2071.42</td>
+  <td class="rate up" style="--width:0.16%"><span>+0.05%</span></td>
+  <td>—</td><td>0.00</td><td>2.918%</td>
 </tr>
 <tr data-group="2" data-kv="64">
   <th scope="row"><a href="#samples" data-index="16">H12 · Q4</a></th>
   <td>1</td><td>64K</td><td>128</td><td>86</td>
-  <td>15.54</td><td>15.70</td>
-  <td class="rate down" style="--width:6.15%"><span>−0.98%</span></td>
-  <td>21.54</td><td>2.757%</td>
+  <td>15.68</td><td>15.50</td>
+  <td class="rate up" style="--width:3.56%"><span>+1.14%</span></td>
+  <td>FP32</td><td>21.54</td><td>2.757%</td>
 </tr>
 <tr data-group="2" data-kv="128">
   <th scope="row"><a href="#samples" data-index="17">H12 · Q4</a></th>
   <td>1</td><td>128K</td><td>128</td><td>94</td>
-  <td>19.45</td><td>20.06</td>
-  <td class="rate down" style="--width:18.92%"><span>−3.03%</span></td>
-  <td>23.55</td><td>2.682%</td>
+  <td>19.96</td><td>19.77</td>
+  <td class="rate up" style="--width:2.98%"><span>+0.95%</span></td>
+  <td>FP32</td><td>23.55</td><td>2.682%</td>
 </tr>
 <tr data-group="2" data-kv="64">
   <th scope="row"><a href="#samples" data-index="18">H12 · Q4</a></th>
   <td>4</td><td>64K</td><td>128</td><td>25</td>
-  <td>26.24</td><td>27.38</td>
-  <td class="rate down" style="--width:26.08%"><span>−4.17%</span></td>
-  <td>25.05</td><td>2.739%</td>
+  <td>27.68</td><td>27.39</td>
+  <td class="rate up" style="--width:3.34%"><span>+1.07%</span></td>
+  <td>FP32</td><td>25.05</td><td>2.739%</td>
 </tr>
 <tr data-group="2" data-kv="128">
   <th scope="row"><a href="#samples" data-index="19">H12 · Q4</a></th>
   <td>4</td><td>128K</td><td>128</td><td>25</td>
-  <td>44.36</td><td>45.00</td>
-  <td class="rate down" style="--width:8.87%"><span>−1.42%</span></td>
-  <td>25.05</td><td>2.702%</td>
+  <td>44.77</td><td>44.54</td>
+  <td class="rate up" style="--width:1.59%"><span>+0.51%</span></td>
+  <td>FP32</td><td>25.05</td><td>2.702%</td>
 </tr>
 <tr data-group="2" data-kv="64">
   <th scope="row"><a href="#samples" data-index="20">H12 · Q4</a></th>
   <td>16</td><td>64K</td><td>128</td><td>6</td>
-  <td>75.74</td><td>75.82</td>
-  <td class="rate down" style="--width:0.63%"><span>−0.10%</span></td>
-  <td>24.05</td><td>2.750%</td>
+  <td>75.51</td><td>75.40</td>
+  <td class="rate up" style="--width:0.43%"><span>+0.14%</span></td>
+  <td>FP32</td><td>24.05</td><td>2.750%</td>
 </tr>
 <tr data-group="2" data-kv="128">
   <th scope="row"><a href="#samples" data-index="21">H12 · Q4</a></th>
   <td>16</td><td>128K</td><td>128</td><td>6</td>
-  <td>132.88</td><td>135.45</td>
-  <td class="rate down" style="--width:11.86%"><span>−1.90%</span></td>
-  <td>24.05</td><td>2.706%</td>
+  <td>134.98</td><td>134.76</td>
+  <td class="rate up" style="--width:0.51%"><span>+0.16%</span></td>
+  <td>FP32</td><td>24.05</td><td>2.706%</td>
 </tr>
 <tr data-group="2" data-kv="64">
   <th scope="row"><a href="#samples" data-index="22">H12 · Q4</a></th>
   <td>64</td><td>64K</td><td>128</td><td>1</td>
-  <td>279.44</td><td>278.02</td>
-  <td class="rate up" style="--width:3.20%"><span>+0.51%</span></td>
-  <td>0.00</td><td>2.896%</td>
+  <td>274.21</td><td>274.74</td>
+  <td class="rate down" style="--width:0.61%"><span>−0.19%</span></td>
+  <td>—</td><td>0.00</td><td>2.896%</td>
 </tr>
 <tr data-group="2" data-kv="128">
   <th scope="row"><a href="#samples" data-index="23">H12 · Q4</a></th>
   <td>64</td><td>128K</td><td>128</td><td>1</td>
-  <td>539.30</td><td>539.53</td>
-  <td class="rate down" style="--width:0.27%"><span>−0.04%</span></td>
-  <td>0.00</td><td>2.875%</td>
+  <td>537.08</td><td>536.58</td>
+  <td class="rate up" style="--width:0.29%"><span>+0.09%</span></td>
+  <td>—</td><td>0.00</td><td>2.875%</td>
 </tr>
       </tbody>
     </table>
@@ -391,13 +399,14 @@ summary { color:var(--blue); background:white; cursor:pointer; border:1px solid 
   <div id="samples" hidden>
     <div class="sample-head">
       <h3>逐轮计时</h3>
+      <select id="series" aria-label="计时实验"><option value="0">默认 FP32 暂存与第二轮</option><option value="1">FP16 暂存实验与第二轮</option></select>
       <select id="choose" aria-label="选择要查看的形状">
 <option value="0">H96 · Q4 · B1 · 64K</option>
-<option value="1">H96 · Q4 · B1 · 128K</option>
+<option value="1" selected>H96 · Q4 · B1 · 128K</option>
 <option value="2">H96 · Q4 · B4 · 64K</option>
 <option value="3">H96 · Q4 · B4 · 128K</option>
 <option value="4">H96 · Q4 · B16 · 64K</option>
-<option value="5" selected>H96 · Q4 · B16 · 128K</option>
+<option value="5">H96 · Q4 · B16 · 128K</option>
 <option value="6">H96 · Q4 · B64 · 64K</option>
 <option value="7">H96 · Q4 · B64 · 128K</option>
 <option value="8">H96 · Q8 · B1 · 64K</option>
@@ -433,6 +442,335 @@ summary { color:var(--blue); background:white; cursor:pointer; border:1px solid 
       <h3>环境与输入</h3>
       <ul>
         <li>单张 Rubin SM107，204 个 SM，112 MiB L2，未锁频。CUDA 查询到 102 对 CTA 或 42 个完整四 CTA 集群。PyTorch 2.11.0+cu130，CuTe DSL 4.8.0。</li>
+        <li>QK 维度为 576，输出维度为 512，缩放为 1/√192。Q、KV、输出使用 FP8 E4M3。softmax、累加和 LSE 使用 FP32，分片暂存精度见逐项表。</li>
+        <li>固定批内等长、因果掩码，页长 64，页号打乱且互不重叠，随机种子 42。64K 对应 65,536 个 token，128K 对应 131,072 个。自动分片，关闭 PDL，返回 LSE。</li>
+      </ul>
+    </div>
+    <div>
+      <h3>计时协议</h3>
+      <ul>
+        <li>每次运行在同一进程中，给两个版本传递相同输入，每轮交替启动。第二次运行同时反转形状顺序和每轮内的先后顺序。</li>
+        <li>每个版本预热 5 轮，测量 15 轮，每轮在 CUDA Graph 中调用 20 次。轮换的 KV 缓冲区合计至少为 L2 容量的 4 倍。CUDA event 记录整图耗时，包含主核和归约，排除编译、建图、输入生成和参考计算。</li>
+        <li>预留 256 MiB 工作区。表中按实际分片数计算所需容量，本轮候选最大为 25.05 MiB。硬件容量、请求长度分布或显存预算改变时应重新测量。</li>
+      </ul>
+    </div>
+  </div>
+  <h3>验证结果</h3>
+  <p>每个形状取图内最后一份输入的全部请求，分别验证 eager 和 CUDA Graph。以关闭 TF32 的 FP32 attention 为参考，基线和默认版本的最大相对 RMSE 均为 2.929%，以 2 为底的 LSE 最大绝对误差均为 3.81 × 10⁻⁶。5 组 Q8 的分片或计算顺序发生变化，相对 RMSE 略有差异，保留数据类型并不保证逐位一致。</p>
+  <p>本轮通过 300 项主机、编译和 SM107 GPU 测试。恢复默认 FP32 暂存后，复测的 162 项均通过，24 组默认调度与 FP32 计时记录一致。新增覆盖包括混合分片与动态批量、变长请求、32/64/128 三种页长、连续 8 次 CUDA Graph 重放、工作区边界，分片均值相消时设置 65,536 倍输出缩放，以及无分片时主核直接应用缩放。</p>
+  <p class="small"><b>工具检查限制</b>　在 KV 实长 1024、容量 64K 的变长检查中，Compute Sanitizer 在第二轮基线和第三轮候选均报告 TMA 跨 CTA 的 barrier 写入错误。涉及 B1 · Q4、B1 · Q8 和 B16 · Q8。仅关闭张量传输检查后，候选的其余 memcheck 项未报错。独立的双 CTA TMA 搬运样例在不使用 MLA 时也重现了报错，单 CTA 方式通过。普通运行时两者搬运的 64 个元素均正确。完整 memcheck 仍未通过，原因尚未确认。</p>
+  <h3>复现命令</h3>
+  <p class="small">在包含基线提交的仓库根目录执行，需准备支持 SM107 的工具链。脚本从 Git 读取基线的两个源文件，独立导入后与当前版本比较。每次运行写出 JSON 原始样本和同名 CSV。</p>
+  <pre>source .venv/bin/activate
+export PYTHONPATH="$PWD/tokenspeed-mla/python:$PYTHONPATH"
+script=tokenspeed-mla/benchmarks/results/sm107_k3_fp8_decode/compare.py
+base=09e6d21d353993f25a641e0c5770099b018ddf39
+for mode in 0 1; do
+  TOKENSPEED_MLA_FP16_PARTIALS=$mode python "$script" --baseline "$base" --baseline-layout packed --output "/tmp/k3-round3-$mode-forward.json"
+  TOKENSPEED_MLA_FP16_PARTIALS=$mode python "$script" --baseline "$base" --baseline-layout packed --output "/tmp/k3-round3-$mode-reverse.json" --reverse
+done
+python -m pytest -q tokenspeed-mla/tests/test_mla_decode.py -k 'sm107 or not TestGPU'</pre>
+  <div class="links"><a href="tokenspeed-mla/benchmarks/results/sm107_k3_fp8_decode/README.md">实验说明</a><a href="tokenspeed-mla/benchmarks/results/sm107_k3_fp8_decode/compare.py">对比脚本</a><a href="tokenspeed-mla/benchmarks/results/sm107_k3_fp8_decode/round3/fp32/forward.json">正序 JSON</a><a href="tokenspeed-mla/benchmarks/results/sm107_k3_fp8_decode/round3/fp32/reverse.json">逆序 JSON</a><a href="tokenspeed-mla/benchmarks/results/sm107_k3_fp8_decode/round3/fp32/forward.csv">正序 CSV</a><a href="tokenspeed-mla/benchmarks/results/sm107_k3_fp8_decode/round3/fp32/reverse.csv">逆序 CSV</a></div>
+  <div class="links"><a href="tokenspeed-mla/benchmarks/results/sm107_k3_fp8_decode/round3/summary.csv">FP16 对照 CSV</a><a href="tokenspeed-mla/benchmarks/results/sm107_k3_fp8_decode/round3/partials/summary.csv">暂存精度单项 CSV</a><a href="tokenspeed-mla/benchmarks/results/sm107_k3_fp8_decode/round3/partials/forward.json">单项正序 JSON</a><a href="tokenspeed-mla/benchmarks/results/sm107_k3_fp8_decode/round3/partials/reverse.json">单项逆序 JSON</a></div>
+  <p class="small">表格和曲线已嵌入本页，可以离线查看。文件链接使用仓库相对路径。</p>
+</section>
+<details id="round2">
+<summary>第二轮完整记录 &nbsp; · &nbsp; 33562b2b3 → 09e6d21d3 &nbsp; · &nbsp; H96 加速 5.77%</summary>
+<header>
+  <div class="kicker">第二轮 &nbsp; / &nbsp; SM107 &nbsp; / &nbsp; KIMI K3 &nbsp; / &nbsp; FP8 E4M3</div>
+  <h2 style="margin:12px 0">第二轮 · K/V 复用、softmax 和分片归约</h2>
+  <p>以第一轮提交 <code>33562b2b3</code> 为基线，H96 的 16 组形状全部加速。两次运行各自超过 5% 的目标。本轮保持 M 分块和 FP32 softmax，改进了 K/V 读取、分片调度和归约。</p>
+  <div class="summary">
+    <div><b>+5.77%</b><span>H96 几何平均加速</span></div>
+    <div><b>5.45%</b><span>H96 耗时降幅</span></div>
+    <div><b>+5.12%</b><span>H96 · Q4 加速</span></div>
+    <div><b>+6.42%</b><span>H96 · Q8 加速</span></div>
+  </div>
+</header>
+<section id="r2-results">
+  <span class="num">01 / RESULTS</span>
+  <h2>H96 正序加速 5.61%，逆序加速 5.80%</h2>
+  <p>H 表示每卡的注意力头数，Q 表示每个请求的查询 token 数，B 表示批量。每组覆盖 B 为 1、4、16、64 和 KV 长度为 64K、128K 的组合。H12 模拟 TP8 按头均分后的单卡形状，单独统计。</p>
+  <div class="scroll">
+  <table class="rollup" aria-label="分组几何平均加速与耗时降幅">
+    <thead><tr><th scope="col">形状</th><th>组数</th><th>正序加速</th><th>逆序加速</th><th>合并加速</th><th>合并耗时降幅</th></tr></thead>
+    <tbody>
+<tr><th scope="row">H96 合计</th><td>16</td><td>+5.61%</td><td>+5.80%</td><td><b>+5.77%</b></td><td>+5.45%</td></tr>
+<tr><th scope="row">H96 · Q4</th><td>8</td><td>+4.73%</td><td>+5.16%</td><td><b>+5.12%</b></td><td>+4.87%</td></tr>
+<tr><th scope="row">H96 · Q8</th><td>8</td><td>+6.49%</td><td>+6.44%</td><td><b>+6.42%</b></td><td>+6.03%</td></tr>
+<tr><th scope="row">H12 · Q4 模拟</th><td>8</td><td>−1.17%</td><td>−1.42%</td><td><b>−1.40%</b></td><td>−1.42%</td></tr>
+    </tbody>
+  </table>
+  </div>
+  <p class="small">合并时，对每种实现的 30 个单次耗时样本取中位数。每个形状的加速比等于基线中位数除以优化后中位数。各形状等权取几何平均值得到 G，表中加速为 G − 1，耗时降幅为 1 − 1/G。负数表示变慢。</p>
+  <p class="note"><b>收益最大的是 B16 · H96 · Q8 · KV 128K。</b> 单次耗时从 593.40 µs 降到 515.24 µs，节省 78.16 µs，加速 15.17%。分片从 1 增加到 3，工作区从 0 增至 72.14 MiB。</p>
+  <p><b>对照组有回退。</b> H12 · Q4 的 8 组几何平均加速为 −1.40%。其中 B4 · 64K 从 26.24 µs 增至 27.38 µs，速度下降 4.17%。这组测试模拟 TP8 下每卡的头数，未测跨卡通信。</p>
+</section>
+<section id="r2-design">
+  <span class="num">02 / KERNEL</span>
+  <h2>相同的 M 分块，减少重复搬运和等待</h2>
+  <p>这里的 M 是一整个计算块处理的查询行数，按 token 和 head 展平。H96 · Q4 对应 384 行，分为 3 个 M128。H96 · Q8 对应 768 行，分为 3 个 M256。一个 M128 由两个 CTA 各负责 64 行。完整的四 CTA 集群中，QK 两个 CTA 各算 128 行，PV 两个 CTA 接着处理同一批行。混合调度也允许两对 CTA 各处理半个 M256。</p>
+  <div class="grid">
+    <div>
+      <h3>双 CTA 共用 K/V 缓冲区</h3>
+      <p>每个 CTA 读取一半的 token。QK 读完后，PV 可以直接用其中两个 128 通道的数据块，只需补齐另外两个。七级流水线在 PV 读完后才允许新 K 覆盖该位置。</p>
+      <figure class="diagram">
+        <div class="walk"><b>K</b><span>A0</span><span>B0</span><span>C0</span><span>D0</span></div>
+        <div class="walk"><b>V</b><span>A0</span><span class="load">A1</span><span>C0</span><span class="load">C1</span></div>
+        <figcaption>以第一个 CTA 为例。字母标明通道块，0 和 1 表示前后各 64 个 token。深色的 A0、C0 保留在原位，浅色的 A1、C1 需要加载。</figcaption>
+      </figure>
+      <p>同一组 4 个 warp 连续处理一个分片的所有 KV 块。行最大值和行和留在寄存器里，省掉两组 warp 交替时的读写与同步。原先的另 4 个 warp 让出寄存器。</p>
+    </div>
+    <div>
+      <h3>四 CTA 通过 TMA 多播复用 K</h3>
+      <p>页长不超过 64 时，K 中符合 PV 布局的部分同时送到 QK 和 PV 两侧。两个环形缓冲区使用相同的槽位编号。Q 占用 K 的两个位置时，PV 也保留对应位置，两个 CTA 都到达后再释放。页长 128 时沿用独立的 V 加载。</p>
+      <h3>长序列分得更细</h3>
+      <p>计时插桩显示，原版 B16 · Q8 · 64K 的四 CTA 集群约 218 µs 完成，双 CTA 集群需要约 268 µs。长任务切短后，先完成的集群可以通过 CLC 领取下一份工作。128K 时，B4 从 3 片增加到 12 片，B16 从 1 片增加到 3 片，两者的工作区均为 72.14 MiB。</p>
+      <h3>减少归约开销</h3>
+      <p>分片数不超过 16 时，各线程在寄存器内计算权重，沿用原来的求和顺序。双 CTA 自动分片恰好为 33 或 34 时，以 32 片为目标，避免第二轮加载。显式指定的最少分片数仍然生效。</p>
+    </div>
+  </div>
+  <h3>单项实验与取舍</h3>
+  <p class="small">下列快测用于筛选方案。每项对比同一轮基线，覆盖范围不同，结果不能相加。最终结果采用上方的完整正反序测试。</p>
+  <div class="scroll"><table aria-label="优化实验记录"><thead><tr><th>实验</th><th>快测范围</th><th>几何平均加速</th><th>结论</th></tr></thead>
+  <tbody>
+    <tr><th scope="row">双 CTA 仅共享 K/V 缓冲区</th><td>Q4 全部 8 组</td><td>+1.52%</td><td>保留</td></tr>
+    <tr><th scope="row">共享 K/V、单组 softmax 和提前领取工作</th><td>Q4 全部 8 组</td><td>+3.50%</td><td>保留</td></tr>
+    <tr><th scope="row">单 warp 依次发出 K、V 传输</th><td>Q4 全部 8 组</td><td>+1.13%</td><td>大批量收益较小</td></tr>
+    <tr><th scope="row">4 个 warp 分别发送 4 KiB 的 P</th><td>Q8 全部 8 组</td><td>+0.14%</td><td>保持整块发送</td></tr>
+    <tr><th scope="row">把 P 的发送提前到行求和前</th><td>Q8 全部 8 组</td><td>−7.10%</td><td>舍弃</td></tr>
+    <tr><th scope="row">每个线程直接向对端写入 P</th><td>Q8 的 B1、4、64</td><td>−32.53%</td><td>舍弃</td></tr>
+  </tbody></table></div>
+</section>
+<section id="r2-cases">
+  <span class="num">03 / MEASUREMENTS</span>
+  <div class="flex"><h2>24 组形状的逐项数据</h2><a class="small" href="tokenspeed-mla/benchmarks/results/sm107_k3_fp8_decode/round2/summary.csv" download>下载汇总 CSV</a></div>
+  <p class="small">耗时单位为 µs，工作区单位为 MiB。M 是整个计算块的查询行数。箭头从基线指向优化后，单个值表示未变。绿色表示加速，红色表示回退，满格为 16%。点击形状可查看两次运行的计时曲线。</p>
+  <div class="tools" id="r2-tools" hidden>
+    <label>分组 <select id="r2-group"><option value="">全部形状</option><option value="0">H96 · Q4</option><option value="1">H96 · Q8</option><option value="2">H12 · Q4 模拟</option></select></label>
+    <label>KV <select id="r2-kv"><option value="">全部长度</option><option value="64">64K</option><option value="128">128K</option></select></label>
+    <output id="r2-count" aria-live="polite">显示 24 / 24 组</output>
+  </div>
+  <div class="scroll" tabindex="0" role="region" aria-label="逐项测量表，可横向滚动">
+    <table id="r2-matrix" aria-label="各形状中位耗时与工作区">
+      <thead><tr><th>形状</th><th>B</th><th>KV</th><th>M</th><th>分片数</th><th>基线 µs</th><th>优化后 µs</th><th>加速</th><th>工作区 MiB</th><th>相对 RMSE</th></tr></thead>
+      <tbody>
+<tr data-group="0" data-kv="64">
+  <th scope="row"><a href="#r2-samples" data-index="0">H96 · Q4</a></th>
+  <td>1</td><td>64K</td><td>128</td><td>32</td>
+  <td>21.56</td><td>21.27</td>
+  <td class="rate up" style="--width:8.44%"><span>+1.35%</span></td>
+  <td>24.05</td><td>2.743%</td>
+</tr>
+<tr data-group="0" data-kv="128">
+  <th scope="row"><a href="#r2-samples" data-index="1">H96 · Q4</a></th>
+  <td>1</td><td>128K</td><td>128</td><td>34 → 32</td>
+  <td>38.92</td><td>36.78</td>
+  <td class="rate up" style="--width:36.36%"><span>+5.82%</span></td>
+  <td>25.55 → 24.05</td><td>2.694%</td>
+</tr>
+<tr data-group="0" data-kv="64">
+  <th scope="row"><a href="#r2-samples" data-index="2">H96 · Q4</a></th>
+  <td>4</td><td>64K</td><td>128</td><td>8</td>
+  <td>50.80</td><td>49.41</td>
+  <td class="rate up" style="--width:17.61%"><span>+2.82%</span></td>
+  <td>24.05</td><td>2.744%</td>
+</tr>
+<tr data-group="0" data-kv="128">
+  <th scope="row"><a href="#r2-samples" data-index="3">H96 · Q4</a></th>
+  <td>4</td><td>128K</td><td>128</td><td>8</td>
+  <td>103.48</td><td>97.89</td>
+  <td class="rate up" style="--width:35.66%"><span>+5.71%</span></td>
+  <td>24.05</td><td>2.713%</td>
+</tr>
+<tr data-group="0" data-kv="64">
+  <th scope="row"><a href="#r2-samples" data-index="4">H96 · Q4</a></th>
+  <td>16</td><td>64K</td><td>128</td><td>2</td>
+  <td>195.23</td><td>184.74</td>
+  <td class="rate up" style="--width:35.49%"><span>+5.68%</span></td>
+  <td>24.05</td><td>2.753%</td>
+</tr>
+<tr data-group="0" data-kv="128">
+  <th scope="row"><a href="#r2-samples" data-index="5">H96 · Q4</a></th>
+  <td>16</td><td>128K</td><td>128</td><td>2</td>
+  <td>351.92</td><td>340.58</td>
+  <td class="rate up" style="--width:20.81%"><span>+3.33%</span></td>
+  <td>24.05</td><td>2.727%</td>
+</tr>
+<tr data-group="0" data-kv="64">
+  <th scope="row"><a href="#r2-samples" data-index="6">H96 · Q4</a></th>
+  <td>64</td><td>64K</td><td>128</td><td>1</td>
+  <td>703.91</td><td>661.42</td>
+  <td class="rate up" style="--width:40.15%"><span>+6.42%</span></td>
+  <td>0.00</td><td>2.909%</td>
+</tr>
+<tr data-group="0" data-kv="128">
+  <th scope="row"><a href="#r2-samples" data-index="7">H96 · Q4</a></th>
+  <td>64</td><td>128K</td><td>128</td><td>1</td>
+  <td>1488.99</td><td>1353.10</td>
+  <td class="rate up" style="--width:62.77%"><span>+10.04%</span></td>
+  <td>0.00</td><td>2.929%</td>
+</tr>
+<tr data-group="1" data-kv="64">
+  <th scope="row"><a href="#r2-samples" data-index="8">H96 · Q8</a></th>
+  <td>1</td><td>64K</td><td>256</td><td>13 → 15</td>
+  <td>37.43</td><td>33.73</td>
+  <td class="rate up" style="--width:68.57%"><span>+10.97%</span></td>
+  <td>19.54 → 22.54</td><td>2.745%</td>
+</tr>
+<tr data-group="1" data-kv="128">
+  <th scope="row"><a href="#r2-samples" data-index="9">H96 · Q8</a></th>
+  <td>1</td><td>128K</td><td>256</td><td>13 → 15</td>
+  <td>48.21</td><td>46.60</td>
+  <td class="rate up" style="--width:21.61%"><span>+3.46%</span></td>
+  <td>19.54 → 22.54</td><td>2.705%</td>
+</tr>
+<tr data-group="1" data-kv="64">
+  <th scope="row"><a href="#r2-samples" data-index="10">H96 · Q8</a></th>
+  <td>4</td><td>64K</td><td>256</td><td>3 → 4</td>
+  <td>87.80</td><td>83.81</td>
+  <td class="rate up" style="--width:29.75%"><span>+4.76%</span></td>
+  <td>18.04 → 24.05</td><td>2.747%</td>
+</tr>
+<tr data-group="1" data-kv="128">
+  <th scope="row"><a href="#r2-samples" data-index="11">H96 · Q8</a></th>
+  <td>4</td><td>128K</td><td>256</td><td>3 → 12</td>
+  <td>162.58</td><td>148.43</td>
+  <td class="rate up" style="--width:59.55%"><span>+9.53%</span></td>
+  <td>18.04 → 72.14</td><td>2.709%</td>
+</tr>
+<tr data-group="1" data-kv="64">
+  <th scope="row"><a href="#r2-samples" data-index="12">H96 · Q8</a></th>
+  <td>16</td><td>64K</td><td>256</td><td>1</td>
+  <td>292.09</td><td>286.36</td>
+  <td class="rate up" style="--width:12.52%"><span>+2.00%</span></td>
+  <td>0.00</td><td>2.898%</td>
+</tr>
+<tr data-group="1" data-kv="128">
+  <th scope="row"><a href="#r2-samples" data-index="13">H96 · Q8</a></th>
+  <td>16</td><td>128K</td><td>256</td><td>1 → 3</td>
+  <td>593.40</td><td>515.24</td>
+  <td class="rate up" style="--width:94.81%"><span>+15.17%</span></td>
+  <td>0.00 → 72.14</td><td>2.717%</td>
+</tr>
+<tr data-group="1" data-kv="64">
+  <th scope="row"><a href="#r2-samples" data-index="14">H96 · Q8</a></th>
+  <td>64</td><td>64K</td><td>256</td><td>1</td>
+  <td>1039.25</td><td>1016.43</td>
+  <td class="rate up" style="--width:14.03%"><span>+2.25%</span></td>
+  <td>0.00</td><td>2.911%</td>
+</tr>
+<tr data-group="1" data-kv="128">
+  <th scope="row"><a href="#r2-samples" data-index="15">H96 · Q8</a></th>
+  <td>64</td><td>128K</td><td>256</td><td>1</td>
+  <td>2129.27</td><td>2048.28</td>
+  <td class="rate up" style="--width:24.71%"><span>+3.95%</span></td>
+  <td>0.00</td><td>2.918%</td>
+</tr>
+<tr data-group="2" data-kv="64">
+  <th scope="row"><a href="#r2-samples" data-index="16">H12 · Q4</a></th>
+  <td>1</td><td>64K</td><td>128</td><td>86</td>
+  <td>15.54</td><td>15.70</td>
+  <td class="rate down" style="--width:6.15%"><span>−0.98%</span></td>
+  <td>21.54</td><td>2.757%</td>
+</tr>
+<tr data-group="2" data-kv="128">
+  <th scope="row"><a href="#r2-samples" data-index="17">H12 · Q4</a></th>
+  <td>1</td><td>128K</td><td>128</td><td>94</td>
+  <td>19.45</td><td>20.06</td>
+  <td class="rate down" style="--width:18.92%"><span>−3.03%</span></td>
+  <td>23.55</td><td>2.682%</td>
+</tr>
+<tr data-group="2" data-kv="64">
+  <th scope="row"><a href="#r2-samples" data-index="18">H12 · Q4</a></th>
+  <td>4</td><td>64K</td><td>128</td><td>25</td>
+  <td>26.24</td><td>27.38</td>
+  <td class="rate down" style="--width:26.08%"><span>−4.17%</span></td>
+  <td>25.05</td><td>2.739%</td>
+</tr>
+<tr data-group="2" data-kv="128">
+  <th scope="row"><a href="#r2-samples" data-index="19">H12 · Q4</a></th>
+  <td>4</td><td>128K</td><td>128</td><td>25</td>
+  <td>44.36</td><td>45.00</td>
+  <td class="rate down" style="--width:8.87%"><span>−1.42%</span></td>
+  <td>25.05</td><td>2.702%</td>
+</tr>
+<tr data-group="2" data-kv="64">
+  <th scope="row"><a href="#r2-samples" data-index="20">H12 · Q4</a></th>
+  <td>16</td><td>64K</td><td>128</td><td>6</td>
+  <td>75.74</td><td>75.82</td>
+  <td class="rate down" style="--width:0.63%"><span>−0.10%</span></td>
+  <td>24.05</td><td>2.750%</td>
+</tr>
+<tr data-group="2" data-kv="128">
+  <th scope="row"><a href="#r2-samples" data-index="21">H12 · Q4</a></th>
+  <td>16</td><td>128K</td><td>128</td><td>6</td>
+  <td>132.88</td><td>135.45</td>
+  <td class="rate down" style="--width:11.86%"><span>−1.90%</span></td>
+  <td>24.05</td><td>2.706%</td>
+</tr>
+<tr data-group="2" data-kv="64">
+  <th scope="row"><a href="#r2-samples" data-index="22">H12 · Q4</a></th>
+  <td>64</td><td>64K</td><td>128</td><td>1</td>
+  <td>279.44</td><td>278.02</td>
+  <td class="rate up" style="--width:3.20%"><span>+0.51%</span></td>
+  <td>0.00</td><td>2.896%</td>
+</tr>
+<tr data-group="2" data-kv="128">
+  <th scope="row"><a href="#r2-samples" data-index="23">H12 · Q4</a></th>
+  <td>64</td><td>128K</td><td>128</td><td>1</td>
+  <td>539.30</td><td>539.53</td>
+  <td class="rate down" style="--width:0.27%"><span>−0.04%</span></td>
+  <td>0.00</td><td>2.875%</td>
+</tr>
+      </tbody>
+    </table>
+  </div>
+  <div id="r2-samples" hidden>
+    <div class="sample-head">
+      <h3>逐轮计时</h3>
+      <select id="r2-choose" aria-label="选择要查看的形状">
+<option value="0">H96 · Q4 · B1 · 64K</option>
+<option value="1">H96 · Q4 · B1 · 128K</option>
+<option value="2">H96 · Q4 · B4 · 64K</option>
+<option value="3">H96 · Q4 · B4 · 128K</option>
+<option value="4">H96 · Q4 · B16 · 64K</option>
+<option value="5" selected>H96 · Q4 · B16 · 128K</option>
+<option value="6">H96 · Q4 · B64 · 64K</option>
+<option value="7">H96 · Q4 · B64 · 128K</option>
+<option value="8">H96 · Q8 · B1 · 64K</option>
+<option value="9">H96 · Q8 · B1 · 128K</option>
+<option value="10">H96 · Q8 · B4 · 64K</option>
+<option value="11">H96 · Q8 · B4 · 128K</option>
+<option value="12">H96 · Q8 · B16 · 64K</option>
+<option value="13">H96 · Q8 · B16 · 128K</option>
+<option value="14">H96 · Q8 · B64 · 64K</option>
+<option value="15">H96 · Q8 · B64 · 128K</option>
+<option value="16">H12 · Q4 · B1 · 64K</option>
+<option value="17">H12 · Q4 · B1 · 128K</option>
+<option value="18">H12 · Q4 · B4 · 64K</option>
+<option value="19">H12 · Q4 · B4 · 128K</option>
+<option value="20">H12 · Q4 · B16 · 64K</option>
+<option value="21">H12 · Q4 · B16 · 128K</option>
+<option value="22">H12 · Q4 · B64 · 64K</option>
+<option value="23">H12 · Q4 · B64 · 128K</option>
+      </select>
+    </div>
+    <figure>
+      <div class="small flex"><span id="r2-range"></span><span><i class="legend"></i>基线<i class="legend opt"></i>优化后</span></div>
+      <svg xmlns="http://www.w3.org/2000/svg" id="r2-plot" role="img" aria-label="所选形状的正序与逆序单次耗时，单位为微秒"></svg>
+      <figcaption>每个点是一次 CUDA Graph 重放中 20 次调用的平均耗时。两侧各有 15 轮，共用同一纵轴。纵轴按当前形状的数据范围缩放，悬停在点上可看数值。</figcaption>
+    </figure>
+  </div>
+</section>
+<section id="r2-method">
+  <span class="num">04 / REPRODUCTION</span>
+  <h2>测量条件与正确性验证</h2>
+  <div class="grid">
+    <div>
+      <h3>环境与输入</h3>
+      <ul>
+        <li>单张 Rubin SM107，204 个 SM，112 MiB L2，未锁频。CUDA 查询到 102 对 CTA 或 42 个完整四 CTA 集群。PyTorch 2.11.0+cu130，CuTe DSL 4.8.0。</li>
         <li>QK 维度为 576，输出维度为 512，缩放为 1/√192。Q、KV、输出使用 FP8 E4M3。softmax 和分片中间结果保留 FP32。</li>
         <li>固定批内等长、因果掩码，页长 64，页号打乱且互不重叠，随机种子 42。64K 对应 65,536 个 token，128K 对应 131,072 个。自动分片，关闭 PDL，返回 LSE。</li>
       </ul>
@@ -450,7 +788,7 @@ summary { color:var(--blue); background:white; cursor:pointer; border:1px solid 
   <p>每个形状都用图内最后一份输入的全部请求验证 eager 和 CUDA Graph。以禁用 TF32 的 FP32 attention 为参考，候选最大相对 RMSE 为 2.929%，以 2 为底的 LSE 最大绝对误差为 3.81 × 10⁻⁶。两次运行的 24 组均通过精度校验。</p>
   <p>新增的 6 组 GPU 回归用例覆盖 M128、M256 和 32、64、128 三种页长，包含非整页、变长、因果掩码、连续 8 次 CUDA Graph 重放和输出及工作区越界检查。本轮共通过 252 项主机端、SM107 编译和 GPU 回归测试。</p>
   <h3>复现命令</h3>
-  <p class="small">在包含基线提交的仓库根目录执行，需准备支持 SM107 的工具链。脚本从 Git 读取基线的两个源文件，独立导入后与当前版本比较。每次运行写出 JSON 原始样本和同名 CSV。</p>
+  <p class="small">使用第二轮提交 09e6d21d3 中的代码和脚本，在包含基线提交的仓库根目录执行，需准备支持 SM107 的工具链。脚本从 Git 读取基线的两个源文件，独立导入后与当前版本比较。每次运行写出 JSON 原始样本和同名 CSV。</p>
   <pre>source .venv/bin/activate
 export PYTHONPATH="$PWD/tokenspeed-mla/python:$PYTHONPATH"
 script=tokenspeed-mla/benchmarks/results/sm107_k3_fp8_decode/compare.py
@@ -461,6 +799,7 @@ python -m pytest -q tokenspeed-mla/tests/test_mla_decode.py -k 'sm107 or (not Te
   <div class="links"><a href="tokenspeed-mla/benchmarks/results/sm107_k3_fp8_decode/README.md">实验说明</a><a href="tokenspeed-mla/benchmarks/results/sm107_k3_fp8_decode/compare.py">对比脚本</a><a href="tokenspeed-mla/benchmarks/results/sm107_k3_fp8_decode/round2/forward.json">正序 JSON</a><a href="tokenspeed-mla/benchmarks/results/sm107_k3_fp8_decode/round2/reverse.json">逆序 JSON</a><a href="tokenspeed-mla/benchmarks/results/sm107_k3_fp8_decode/round2/forward.csv">正序 CSV</a><a href="tokenspeed-mla/benchmarks/results/sm107_k3_fp8_decode/round2/reverse.csv">逆序 CSV</a></div>
   <p class="small">表格和曲线已嵌入本页，可以离线查看。文件链接使用仓库相对路径。</p>
 </section>
+</details>
 <details id="history">
 <summary>第一轮完整记录 &nbsp; · &nbsp; 920e6af6a → 33562b2b3 &nbsp; · &nbsp; H96 加速 8.09%</summary>
 <header>
@@ -784,10 +1123,10 @@ python -m pytest -q tokenspeed-mla/tests/test_mla_decode.py -k 'sm107 or (not Te
 </section>
 </details>
 </main>
-<footer>TokenSpeed MLA 2 &nbsp; · &nbsp; SM107 FP8 Decode &nbsp; · &nbsp; 第二轮基线 33562b2b3</footer>
+<footer>TokenSpeed MLA 2 &nbsp; · &nbsp; SM107 FP8 Decode &nbsp; · &nbsp; 第三轮基线 09e6d21d3</footer>
 <script>
 "use strict";
-function bindMeasurements(prefix, samples) {
+function bindMeasurements(prefix, samples, control) {
 const byId = id => document.getElementById(prefix + id);
 const rows = [...byId("matrix").querySelectorAll("tbody tr")];
 const choose = byId("choose");
@@ -808,7 +1147,7 @@ function filterRows() {
 }
 
 function draw() {
-  const series = samples[choose.value];
+  const series = (control && byId("series").value === "1" ? control : samples)[choose.value];
   const values = series.flat(2);
   const low = Math.min(...values);
   const high = Math.max(...values);
@@ -864,10 +1203,58 @@ for (const link of byId("matrix").querySelectorAll("a")) {
   });
 }
 window.addEventListener("resize", draw);
-if (prefix) document.getElementById("history").addEventListener("toggle", draw);
+if (prefix) byId("matrix").closest("details").addEventListener("toggle", draw);
+if (control) byId("series").addEventListener("change", draw);
 filterRows();
 }
-bindMeasurements("", [[[[21.852800250053406,21.78400009870529,21.886399388313293,21.43999934196472,21.670399606227875,21.566399931907654,21.670399606227875,21.537600457668304,21.695999801158905,21.39360010623932,21.454399824142456,21.36320024728775,21.57920002937317,21.353599429130554,21.396799385547638],[21.352000534534454,21.350400149822235,21.326400339603424,21.49440050125122,21.294400095939636,21.423999965190887,21.3359996676445,21.49440050125122,21.17599993944168,21.270400285720825,21.2336003780365,21.36480063199997,21.15360051393509,21.36320024728775,21.187199652194977]],[[21.555200219154358,21.641600131988525,21.609599888324738,21.649600565433502,21.52480036020279,21.836799383163452,21.52319997549057,21.7616006731987,21.369600296020508,21.492800116539,21.430400013923645,21.555200219154358,21.404799818992615,21.636800467967987,21.358400583267212],[21.321600675582886,21.238400042057037,21.49440050125122,21.17439955472946,21.33760005235672,21.198399364948273,21.321600675582886,21.219199895858765,21.25920057296753,21.166400611400604,21.2351992726326,21.140800416469574,21.265600621700287,21.089600026607513,21.17920070886612]]],
+bindMeasurements("", [[[[21.209600567817688,21.20479941368103,21.249599754810333,21.12800031900406,21.20320051908493,21.14720046520233,21.299199759960175,21.087999641895294,21.23039960861206,21.07039988040924,21.238400042057037,21.07519954442978,21.193599700927734,21.139200031757355,21.137599647045135],[19.486400485038757,19.575999677181244,19.623999297618866,19.726400077342987,19.579200446605682,19.79839950799942,19.551999866962433,19.705599546432495,19.48319971561432,19.518400728702545,19.44960057735443,19.53119933605194,19.355200231075287,19.6383997797966,19.420799612998962]],[[21.038399636745453,21.220800280570984,21.105599403381348,21.211199462413788,21.062399446964264,21.184000372886658,21.033599972724915,21.249599754810333,21.054400503635406,21.15200012922287,21.030400693416595,21.223999559879303,21.04160040616989,21.171200275421143,21.004800498485565],[19.617600739002228,19.53119933605194,19.56319957971573,19.409599900245667,19.568000733852386,19.45119947195053,19.545599818229675,19.4815993309021,19.58560049533844,19.404800236225128,19.631999731063843,19.486400485038757,19.627200067043304,19.486400485038757,19.592000544071198]]],
+[[[36.004799604415894,36.33120059967041,36.65120005607605,36.77439987659454,36.48959994316101,36.60160005092621,35.85279881954193,36.983999609947205,36.28639876842499,36.60480082035065,36.558398604393005,36.75679862499237,36.36640012264252,37.088000774383545,36.70560121536255],[34.34720039367676,32.92480111122131,33.89599919319153,33.33919942378998,33.84639918804169,33.59360098838806,34.56160128116608,33.88000130653381,32.975998520851135,33.47199857234955,34.31839942932129,32.923200726509094,34.04479920864105,33.510398864746094,34.91680026054382]],[[35.943999886512756,36.12799942493439,36.553600430488586,36.291199922561646,36.5231990814209,36.05920076370239,36.743998527526855,36.33599877357483,36.56480014324188,36.00639998912811,36.89759969711304,35.88959872722626,36.238399147987366,36.1952006816864,36.161598563194275],[33.66079926490784,34.36320126056671,33.296000957489014,34.009599685668945,34.248000383377075,33.76159965991974,33.5536003112793,33.478400111198425,34.07680094242096,34.02239978313446,34.91840064525604,32.83360004425049,33.49440097808838,32.894399762153625,33.4879994392395]]],
+[[[48.99680018424988,49.00960028171539,48.80000054836273,48.982399702072144,48.98880124092102,49.028798937797546,48.96480143070221,49.09279942512512,48.85439872741699,49.10559952259064,49.12480115890503,49.057599902153015,48.82400035858154,48.96639883518219,53.196799755096436],[48.98880124092102,49.17120039463043,49.272000789642334,49.04319941997528,49.27999973297119,48.9872008562088,49.20159876346588,48.9872008562088,48.927998542785645,49.2031991481781,48.97280037403107,48.97119998931885,49.18400049209595,49.081599712371826,53.86880040168762]],[[50.278401374816895,49.59999918937683,49.91199970245361,49.57920014858246,50.436800718307495,50.067198276519775,50.41760206222534,50.37440061569214,50.73760151863098,50.571197271347046,50.36479830741882,50.42880177497864,50.705599784851074,50.47039985656738,50.63999891281128],[49.83679950237274,49.81119930744171,49.85919892787933,49.79200065135956,49.513599276542664,50.24799704551697,50.09920001029968,50.58559775352478,50.278401374816895,50.387197732925415,50.062400102615356,50.440001487731934,50.08800029754639,50.380802154541016,50.04640221595764]]],
+[[[88.61439824104309,93.23359727859497,92.8704023361206,92.85119771957397,92.6912009716034,92.78879761695862,92.60640144348145,95.42400240898132,97.40800261497498,98.22400212287903,98.44160079956055,98.3456015586853,98.52319955825806,97.87200093269348,98.82559776306152],[91.63680076599121,92.46240258216858,92.79199838638306,92.71360039710999,92.80480146408081,92.70560145378113,92.7295982837677,92.89119839668274,98.31839799880981,97.39360213279724,98.19679856300354,97.32480049133301,98.2047975063324,97.93760180473328,98.13439846038818]],[[86.07680201530457,85.72319746017456,85.95200181007385,86.0256016254425,102.52799987792969,101.93439722061157,102.9647946357727,103.05919647216797,102.9520034790039,102.27839946746826,97.61919975280762,98.26880097389221,97.59520292282104,98.36639761924744,98.44639897346497],[85.7695996761322,86.03839874267578,85.74399948120117,86.21919751167297,88.5919988155365,103.54399681091309,103.3568024635315,103.51359844207764,103.36639881134033,98.1823980808258,97.99039959907532,98.1823980808258,97.87359833717346,97.64320254325867,98.33599925041199]]],
+[[[184.33760404586792,184.54240560531616,184.52320098876953,184.66559648513794,184.86080169677734,184.47519540786743,184.67040061950684,184.73440408706665,184.58080291748047,184.35039520263672,184.88160371780396,184.6783995628357,184.68159437179565,184.49759483337402,184.41120386123657],[184.71360206604004,184.74719524383545,184.49440002441406,184.64479446411133,184.22240018844604,185.00959873199463,184.5088005065918,184.51999425888062,184.4256043434143,184.78399515151978,184.72000360488892,184.63679552078247,184.26239490509033,184.9984049797058,184.5728039741516]],[[185.3376030921936,185.28319597244263,185.26079654693604,185.40639877319336,185.70719957351685,185.58080196380615,185.0208044052124,185.1680040359497,185.40960550308228,185.5023980140686,185.4207992553711,185.51199436187744,185.06879806518555,185.9328031539917,185.08800268173218],[184.6176028251648,185.03680229187012,185.52160263061523,185.61279773712158,185.4416012763977,185.3983998298645,185.58080196380615,185.7103943824768,185.71200370788574,185.50080060958862,185.5839967727661,185.2992057800293,185.68480014801025,185.44479608535767,185.5280041694641]]],
+[[[338.9823913574219,339.59200382232666,339.38560485839844,339.3984079360962,339.1871929168701,339.8688077926636,340.4927968978882,340.5200004577637,340.4752016067505,340.9663915634155,340.55678844451904,341.6703939437866,341.6975975036621,341.67680740356445,341.4479970932007],[339.55039978027344,339.0079975128174,339.35840129852295,339.1792058944702,339.53919410705566,339.45600986480713,340.5280113220215,339.95680809020996,340.64319133758545,340.3808116912842,340.58399200439453,341.34719371795654,341.5519952774048,341.15519523620605,341.540789604187]],[[337.38720417022705,336.12959384918213,336.3487958908081,336.5664005279541,336.32640838623047,336.6192102432251,337.2368097305298,337.6528024673462,338.08960914611816,338.09120655059814,338.27199935913086,339.4000053405762,339.2767906188965,339.4399881362915,339.3712043762207],[339.03040885925293,340.0719881057739,336.46240234375,336.4383935928345,336.3424062728882,337.174391746521,337.51840591430664,337.57920265197754,337.6368045806885,337.8528118133545,337.9728078842163,339.34240341186523,339.4047975540161,339.300799369812,339.37599658966064]]],
+[[[642.3279762268066,644.3935871124268,644.1887855529785,648.6767768859863,647.8352069854736,650.8831977844238,650.8319854736328,649.2527961730957,650.9407997131348,650.5263805389404,650.0080108642578,652.7919769287109,654.9983978271484,655.8735847473145,655.2720069885254],[644.8944091796875,644.371223449707,644.377613067627,646.9088077545166,648.8351821899414,648.6976146697998,650.8560180664062,650.5919933319092,650.4255771636963,651.5967845916748,651.2256145477295,651.9184112548828,655.3455829620361,655.998420715332,655.1775932312012]],[[661.902379989624,664.302396774292,671.8800067901611,673.796796798706,674.726390838623,674.9631881713867,675.3712177276611,674.9951839447021,674.454402923584,674.619197845459,674.7935771942139,674.3872165679932,675.3168106079102,674.7375965118408,684.5232009887695],[662.713623046875,674.4304180145264,669.6303844451904,674.3135929107666,674.0335941314697,674.619197845459,673.8463878631592,674.2191791534424,675.2624034881592,674.6032238006592,673.7247943878174,674.721622467041,674.1424083709717,675.267219543457,675.3056049346924]]],
+[[[1294.9711799621582,1312.8479957580566,1313.1600379943848,1312.9823684692383,1313.4511947631836,1430.0512313842773,1419.372844696045,1384.7295761108398,1379.58402633667,1366.7471885681152,1362.1919631958008,1352.177619934082,1352.7088165283203,1349.118423461914,1347.3055839538574],[1310.3631973266602,1313.0016326904297,1313.270378112793,1313.2287979125977,1366.8496131896973,1410.2255821228027,1413.924789428711,1400.7247924804688,1377.0848274230957,1373.408031463623,1365.8160209655762,1367.4575805664062,1345.9903717041016,1353.1295776367188,1345.8911895751953]],[[1283.847999572754,1281.9791793823242,1287.77437210083,1290.1280403137207,1297.0447540283203,1284.7455978393555,1428.651237487793,1406.6096305847168,1382.5823783874512,1382.363224029541,1364.8223876953125,1362.1968269348145,1340.5903816223145,1337.4159812927246,1336.7103576660156],[1284.1504096984863,1270.3840255737305,1292.4495697021484,1296.3664054870605,1299.6288299560547,1374.2032051086426,1424.7103691101074,1401.587200164795,1391.209602355957,1373.7183570861816,1364.6080017089844,1355.8608055114746,1354.8944473266602,1338.0080223083496,1337.6848220825195]]],
+[[[33.855998516082764,32.8575998544693,33.68160128593445,33.27839970588684,33.90879929065704,32.43840038776398,33.4416002035141,32.785600423812866,33.67840051651001,33.748799562454224,33.75680148601532,33.46560001373291,33.587199449539185,34.07360017299652,33.70879888534546],[29.16319966316223,28.53119969367981,29.505598545074463,28.547200560569763,29.13919985294342,28.7663996219635,29.40320074558258,28.729599714279175,28.907200694084167,28.913599252700806,28.708800673484802,28.455999493598938,29.344001412391663,28.915199637413025,29.267200827598572]],[[32.892799377441406,32.838401198387146,33.72800052165985,33.44320058822632,33.372798562049866,33.428800106048584,32.77919888496399,33.95200073719025,32.83199965953827,33.798399567604065,33.23200047016144,33.80959928035736,33.23520123958588,33.136001229286194,33.452799916267395],[29.001599550247192,28.622400760650635,28.12640070915222,29.16800081729889,28.030401468276978,28.404799103736877,28.26560139656067,29.604798555374146,28.10719907283783,28.360000252723694,27.766400575637817,28.47200036048889,28.12640070915222,28.785601258277893,28.24000120162964]]],
+[[[46.0783988237381,46.535998582839966,46.20159864425659,46.47679924964905,46.296000480651855,46.65600061416626,46.41920030117035,46.63360118865967,46.243199706077576,46.52320146560669,46.33280038833618,46.51840031147003,46.163201332092285,46.45119905471802,46.41279876232147],[46.724799275398254,46.481600403785706,46.57280147075653,46.57439887523651,46.4495986700058,46.42080068588257,46.45279943943024,46.487998962402344,46.670401096343994,46.49919867515564,46.64640128612518,46.52160108089447,46.641600131988525,46.58559858798981,46.98080122470856]],[[46.63519859313965,46.62080109119415,46.6592013835907,46.619200706481934,46.7631995677948,46.534401178359985,46.88960015773773,46.52639925479889,46.75520062446594,46.694400906562805,47.03679978847504,46.79360091686249,46.92640006542206,46.747198700904846,47.02079892158508],[46.70400023460388,46.79679870605469,46.61279916763306,46.75360023975372,46.481600403785706,46.884799003601074,46.54240012168884,46.90079987049103,46.696001291275024,47.12960124015808,47.196799516677856,47.283199429512024,47.071999311447144,47.092801332473755,46.774399280548096]]],
+[[[83.16479921340942,83.52640271186829,83.051198720932,83.45280289649963,83.23519825935364,83.28319787979126,82.92319774627686,87.39200234413147,87.24960088729858,87.35039830207825,87.05599904060364,87.24960088729858,86.3152027130127,86.42719984054565,86.05920076370239],[79.60799932479858,79.2464017868042,79.58080172538757,79.41439747810364,79.55679893493652,79.75360155105591,82.82080292701721,83.79359841346741,83.41119885444641,83.85760188102722,83.61920118331909,83.82239937782288,82.85599946975708,82.95040130615234,82.77440071105957]],[[85.50080060958862,85.37120223045349,85.72959899902344,85.38240194320679,85.57119965553284,85.74399948120117,86.43839955329895,86.18720173835754,86.40159964561462,86.37760281562805,86.29279732704163,86.68959736824036,87.67039775848389,87.48319745063782,87.46880292892456],[82.45120048522949,82.44799971580505,82.259202003479,82.56639838218689,82.4944019317627,82.88959860801697,83.45440030097961,82.79359936714172,83.051198720932,83.1167995929718,83.0560028553009,83.94079804420471,84.19679999351501,83.70879888534546,83.71840119361877]]],
+[[[145.00319957733154,155.68640232086182,155.11200428009033,155.70080280303955,156.67040348052979,155.44960498809814,154.99680042266846,153.23359966278076,153.32800149917603,153.65760326385498,152.673602104187,153.5856008529663,153.42559814453125,153.5696029663086,153.46399545669556],[153.67679595947266,153.48960161209106,154.1648030281067,153.57600450515747,153.79680395126343,154.32159900665283,151.10080242156982,153.08799743652344,150.86560249328613,151.2928009033203,150.40960311889648,151.03039741516113,151.0319948196411,151.55839920043945,151.3967990875244]],[[153.63199710845947,153.41440439224243,154.06559705734253,154.94879484176636,155.01279830932617,155.4368019104004,153.07519435882568,152.74560451507568,153.91839742660522,152.96319723129272,153.12960147857666,153.51040363311768,153.19839715957642,153.76319885253906,153.0400037765503],[143.61599683761597,150.48480033874512,150.3600001335144,153.34559679031372,153.52319478988647,152.75039672851562,149.85120296478271,149.89279508590698,150.93120336532593,151.05119943618774,150.4032015800476,150.08000135421753,151.11199617385864,150.35359859466553,151.06719732284546]]],
+[[[292.29280948638916,292.1999931335449,299.7391939163208,302.45280265808105,295.02880573272705,293.46721172332764,291.86079502105713,293.85759830474854,292.3759937286377,290.7504081726074,288.8832092285156,290.7072067260742,289.3615961074829,289.4848108291626,290.064001083374],[258.69760513305664,257.9648017883301,265.8128023147583,266.22400283813477,259.604811668396,259.3280076980591,259.28640365600586,259.6303939819336,259.39838886260986,259.9936008453369,260.35680770874023,259.5247983932495,260.5952024459839,260.82239151000977,259.8927974700928]],[[294.2608118057251,293.49119663238525,294.61119174957275,293.51840019226074,303.63519191741943,304.0127992630005,303.4303903579712,304.51838970184326,304.52959537506104,304.30400371551514,294.75839138031006,294.07360553741455,295.5296039581299,293.3903932571411,295.3711986541748],[259.82720851898193,261.2623929977417,261.3215923309326,265.51361083984375,268.39520931243896,268.5744047164917,268.0543899536133,268.0959939956665,268.36159229278564,267.0367956161499,261.97760105133057,261.32960319519043,261.5823984146118,260.67678928375244,261.5312099456787]]],
+[[[537.8208160400391,535.9407901763916,534.555196762085,537.8799915313721,535.3759765625,536.9071960449219,537.2623920440674,535.1039886474609,538.2815837860107,538.0799770355225,540.6847953796387,540.5712127685547,544.8160171508789,540.9200191497803,544.2607879638672],[509.168004989624,509.2671871185303,509.1872215270996,507.8864097595215,508.92958641052246,508.68639945983887,510.28480529785156,508.91361236572266,511.99841499328613,510.8287811279297,513.9584064483643,514.4320011138916,515.8239841461182,512.6255989074707,513.4943962097168]],[[528.2192230224609,526.6960144042969,524.4143962860107,527.459192276001,528.2368183135986,526.9455909729004,528.718376159668,526.1119842529297,527.7919769287109,533.3983898162842,530.4319858551025,537.6912117004395,537.1471881866455,535.7376098632812,531.1888217926025],[502.77438163757324,501.3631820678711,500.1664161682129,500.7711887359619,501.68957710266113,503.3103942871094,503.2224178314209,503.4287929534912,502.89602279663086,509.2944145202637,506.990385055542,509.665584564209,511.411190032959,508.91361236572266,506.2528133392334]]],
+[[[984.5855712890625,985.3967666625977,990.9343719482422,1009.9247932434082,1008.2624435424805,1006.2623977661133,1004.6928405761719,1005.1168441772461,1008.7488174438477,1068.2016372680664,1081.8976402282715,1065.4512405395508,1059.721565246582,1053.5408020019531,1042.2991752624512],[986.0527992248535,985.8528137207031,996.3007926940918,1002.4911880493164,999.129581451416,997.6096153259277,1005.0175666809082,1007.6255798339844,1008.3807945251465,1038.7455940246582,1078.446388244629,1069.7360038757324,1055.7231903076172,1041.2447929382324,1045.8815574645996]],[[1005.5999755859375,1010.5504035949707,1015.2288436889648,1011.2784385681152,1018.7888145446777,1016.7008399963379,1016.9936180114746,1015.4623985290527,1079.9407958984375,1107.0287704467773,1076.3824462890625,1072.3072052001953,1054.8944473266602,1054.25443649292,1051.5999794006348],[1012.5632286071777,1019.4592475891113,1018.2368278503418,1018.0848121643066,1020.1536178588867,1018.4752464294434,1016.385555267334,1033.9263916015625,1060.8176231384277,1110.0367546081543,1104.5295715332031,1061.5568161010742,1058.8656425476074,1054.5439720153809,1053.5648345947266]]],
+[[[1994.3904876708984,2203.2224655151367,2182.5952529907227,2113.5984420776367,2095.5440521240234,2070.876884460449,2058.790397644043,2057.4159622192383,2042.6383972167969,2074.1151809692383,2086.079978942871,2096.4000701904297,2091.823959350586,2095.0927734375,2098.543930053711],[2035.04638671875,2146.1503982543945,2152.129554748535,2140.0543212890625,2089.107131958008,2072.0287322998047,2059.1567993164062,2051.0704040527344,2057.2959899902344,2055.009651184082,2093.2640075683594,2094.4799423217773,2100.819206237793,2096.486473083496,2091.5552139282227]],[[1955.3024291992188,1952.6687622070312,2164.6528244018555,2136.3632202148438,2082.414436340332,2051.1104583740234,2040.297508239746,2038.1343841552734,2017.7568435668945,2009.3168258666992,2047.6800918579102,2061.5840911865234,2076.6239166259766,2075.8655548095703,2068.027114868164],[1955.201530456543,1977.1936416625977,2140.239906311035,2105.0432205200195,2093.1455612182617,2052.0687103271484,2055.521583557129,2045.1759338378906,2032.713508605957,2020.9152221679688,2049.12166595459,2069.937515258789,2070.8032608032227,2080.3375244140625,2077.1663665771484]]],
+[[[15.724800527095795,15.663999319076538,15.659199655056,15.703999996185303,15.695999562740326,15.689599514007568,15.729600191116333,15.670399367809296,15.732799470424652,15.68479984998703,15.719999372959137,15.68640023469925,15.707199275493622,15.708799660205841,15.723200142383575],[15.510399639606476,15.547199547290802,15.491199493408203,15.486399829387665,15.516799688339233,15.564799308776855,15.512000024318695,15.57600051164627,15.479999780654907,15.57600051164627,15.462400019168854,15.502400696277618,15.516799688339233,15.568000078201294,15.534399449825287]],[[15.63200056552887,15.591999888420105,15.636800229549408,15.668800473213196,15.699200332164764,15.654399991035461,15.667200088500977,15.60640037059784,15.598399937152863,15.671999752521515,15.63040018081665,15.628799796104431,15.680000185966492,15.625600516796112,15.719999372959137],[15.430399775505066,15.41920006275177,15.518400073051453,15.404799580574036,15.49919992685318,15.512000024318695,15.47199934720993,15.455999970436096,15.49919992685318,15.468800067901611,15.513600409030914,15.451200306415558,15.49759954214096,15.432000160217285,15.468800067901611]]],
+[[[19.923199713230133,19.916799664497375,19.98240053653717,19.8512002825737,19.918400049209595,19.897599518299103,20.163199305534363,19.806399941444397,20.057600736618042,19.95840072631836,19.870400428771973,19.830399751663208,20.030400156974792,19.838400185108185,19.95999962091446],[19.707199931144714,19.785599410533905,19.679999351501465,19.758400321006775,19.53279972076416,19.6943998336792,19.82720047235489,19.763199985027313,19.753600656986237,19.790400564670563,19.708800315856934,19.700799882411957,19.76799964904785,19.750399887561798,19.623999297618866]],[[19.963200390338898,19.98559981584549,19.910399615764618,20.27519941329956,20.022399723529816,20.049600303173065,19.836799800395966,20.01439929008484,20.049600303173065,20.09280025959015,20.01120001077652,20.203199982643127,19.93439942598343,19.87999975681305,19.95519995689392],[19.7952002286911,19.77279931306839,19.963200390338898,19.72319930791855,19.95519995689392,19.72160041332245,19.82239931821823,19.779199361801147,19.883200526237488,19.841599464416504,19.87839937210083,19.74080055952072,19.857600331306458,19.793599843978882,19.87680047750473]]],
+[[[27.553600072860718,27.238398790359497,27.60320007801056,27.292799949645996,27.47040092945099,27.118399739265442,27.49600112438202,27.09920108318329,27.270400524139404,26.899200677871704,27.505600452423096,26.976001262664795,27.30880081653595,27.084800601005554,27.316799759864807],[26.93600058555603,27.011200785636902,27.263998985290527,27.164798974990845,26.80799961090088,27.083200216293335,26.814401149749756,27.140799164772034,26.504001021385193,27.030399441719055,26.85759961605072,27.033600211143494,26.948800683021545,27.07040011882782,26.69599950313568]],[[28.28800082206726,28.15999984741211,28.279998898506165,28.415998816490173,28.193598985671997,28.043198585510254,27.905601263046265,28.497600555419922,28.169599175453186,28.244799375534058,27.75680124759674,28.171199560165405,28.60639989376068,29.08479869365692,28.563201427459717],[28.124800324440002,27.510398626327515,28.116801381111145,27.65919864177704,27.878400683403015,27.585598826408386,27.73439884185791,27.728000283241272,27.992001175880432,27.878400683403015,27.902400493621826,28.123199939727783,28.387200832366943,28.283199667930603,28.968000411987305]]],
+[[[46.12320065498352,45.99039852619171,46.05439901351929,46.187201142311096,46.193599700927734,46.18079960346222,46.14880084991455,46.17120027542114,46.22719883918762,46.116799116134644,45.89119851589203,46.164798736572266,46.142399311065674,46.30399942398071,46.110400557518005],[45.929598808288574,45.99840044975281,45.80959975719452,46.12480103969574,45.9199994802475,45.9663987159729,46.10239863395691,45.819199085235596,46.193599700927734,46.01440131664276,46.23999893665314,46.140798926353455,46.01759910583496,45.94720005989075,45.90240120887756]],[[43.62559914588928,43.2671993970871,43.25439929962158,43.462398648262024,43.36479902267456,43.355199694633484,43.44480037689209,43.272000551223755,43.58400106430054,43.403199315071106,43.404799699783325,43.34399998188019,43.65119934082031,43.3135986328125,43.36639940738678],[42.91520118713379,43.27839910984039,43.1088000535965,43.1088000535965,43.21120083332062,43.00160109996796,43.006399273872375,43.01120042800903,43.17120015621185,43.02879869937897,42.985600233078,43.0512011051178,43.059200048446655,43.219199776649475,43.12160015106201]]],
+[[[73.00159931182861,72.85439968109131,73.21760058403015,72.9695975780487,72.97279834747314,73.18879961967468,73.17280173301697,74.20799732208252,74.20960068702698,74.59840178489685,74.51679706573486,74.76959824562073,74.71680045127869,75.00960230827332,74.59520101547241],[72.91359901428223,72.816002368927,72.56960272789001,72.42720127105713,72.86400198936462,72.68959879875183,72.99839854240417,73.15999865531921,74.46240186691284,74.69760179519653,74.72000122070312,74.42560195922852,74.80159997940063,74.35359954833984,74.78560209274292]],[[77.49119997024536,77.48960256576538,77.78400182723999,77.36480236053467,77.5871992111206,77.27680206298828,77.72639989852905,77.5327980518341,77.50399708747864,76.62240266799927,76.3808012008667,76.09919905662537,76.1568009853363,76.05760097503662,76.00799798965454],[77.36960053443909,77.46559977531433,77.49919891357422,77.35360264778137,77.26399898529053,77.54560112953186,77.20159888267517,77.52000093460083,77.53599882125854,76.01760029792786,76.00799798965454,76.11520290374756,76.15039944648743,76.08320116996765,76.12159848213196]]],
+[[[138.67520093917847,135.0000023841858,134.90560054779053,135.47040224075317,135.03199815750122,135.00640392303467,134.96960401535034,134.94559526443481,134.98239517211914,135.51520109176636,135.60479879379272,135.55680513381958,135.3327989578247,135.6927990913391,135.59999465942383],[133.9408040046692,134.39359664916992,134.9503993988037,135.1248025894165,134.86239910125732,135.30559539794922,134.65440273284912,134.80960130691528,135.12320518493652,135.05280017852783,135.23520231246948,136.10559701919556,135.5839967727661,135.3119969367981,135.72959899902344]],[[133.11519622802734,132.99360275268555,132.96960592269897,132.94719457626343,133.06080102920532,133.42880010604858,134.990394115448,134.79520082473755,134.76799726486206,134.65759754180908,134.64479446411133,134.51999425888062,135.08800268173218,133.98879766464233,135.01280546188354],[131.75840377807617,133.42560529708862,133.23359489440918,132.79520273208618,133.19040536880493,133.76480340957642,134.70560312271118,134.1488003730774,134.94559526443481,134.6735954284668,134.29919481277466,134.81119871139526,134.51679944992065,135.1423978805542,134.43039655685425]]],
+[[[270.8928108215332,270.20320892333984,269.67198848724365,271.4848041534424,270.70720195770264,271.2208032608032,270.9023952484131,271.05119228363037,271.0495948791504,271.5167999267578,270.71518898010254,270.7711935043335,270.9343910217285,270.45280933380127,270.78559398651123],[270.14238834381104,270.0655937194824,270.963191986084,271.05441093444824,270.6559896469116,270.04480361938477,270.41919231414795,271.5712070465088,271.4416027069092,270.10719776153564,271.1728096008301,271.5280055999756,270.39198875427246,270.6127882003784,272.3167896270752]],[[276.89759731292725,277.1087884902954,278.6799907684326,278.34720611572266,278.9423942565918,278.52320671081543,278.7791967391968,278.2576084136963,276.93920135498047,277.50399112701416,277.9007911682129,278.222393989563,278.33120822906494,277.0400047302246,278.9936065673828],[278.42719554901123,277.4399995803833,277.8815984725952,278.1008005142212,278.0191898345947,278.50239276885986,278.6655902862549,277.1615982055664,278.26240062713623,277.3695945739746,277.512001991272,277.9968023300171,277.5552034378052,278.66880893707275,277.46078968048096]]],
+[[[538.4016036987305,537.6927852630615,536.9472026824951,537.4112129211426,538.0608081817627,538.4655952453613,536.521577835083,538.1728172302246,538.3039951324463,538.3008003234863,537.7103805541992,538.1487846374512,538.2031917572021,538.7375831604004,538.4511947631836],[538.263988494873,536.5071773529053,536.4367961883545,536.6576194763184,538.1360054016113,538.1103992462158,537.721586227417,538.4096145629883,538.0496025085449,538.270378112793,538.486385345459,538.2336139678955,538.5471820831299,537.988805770874,538.2832050323486]],[[531.879997253418,532.3215961456299,532.2015762329102,532.0896148681641,531.8384170532227,532.3008060455322,532.4863910675049,533.128023147583,533.139181137085,532.4975967407227,533.4288120269775,532.7343940734863,536.7839813232422,537.2111797332764,537.2191905975342],[532.0847988128662,531.7056179046631,532.2544097900391,532.2768211364746,531.9647789001465,532.5888156890869,532.0240020751953,533.0448150634766,533.1535816192627,532.692813873291,533.2911968231201,534.3200206756592,535.8128070831299,536.8351936340332,536.6864204406738]]]], [[[[21.34079933166504,21.10240012407303,21.31199985742569,21.20800018310547,21.273599565029144,21.166400611400604,21.28320038318634,21.07360064983368,21.251200139522552,21.04959934949875,21.212799847126007,21.104000508785248,21.211199462413788,21.054400503635406,21.199999749660492],[17.774400115013123,17.849600315093994,17.80479997396469,17.9407998919487,17.847999930381775,18.089599907398224,17.633600533008575,17.710399627685547,17.734399437904358,17.86559969186783,17.75680035352707,17.80959963798523,17.65120029449463,17.660799622535706,17.665599286556244]],[[21.07360064983368,21.198399364948273,21.04800045490265,21.193599700927734,21.143999695777893,21.222400665283203,21.031999588012695,21.223999559879303,21.065600216388702,21.225599944591522,21.055999398231506,21.18239998817444,21.089600026607513,21.172800660133362,21.07039988040924],[17.88640022277832,17.671999335289,17.841599881649017,17.720000445842743,17.720000445842743,17.708800733089447,17.80959963798523,17.692799866199493,17.871999740600586,17.718400061130524,17.875200510025024,17.72480010986328,17.764799296855927,17.710399627685547,17.744000256061554]]],
+[[[36.49759888648987,36.39200031757355,36.62559986114502,37.39840090274811,36.57599985599518,36.44320070743561,36.92480027675629,36.587199568748474,36.53919994831085,36.62720024585724,36.561599373817444,36.979201436042786,36.86240017414093,36.03839874267578,36.54080033302307],[28.244799375534058,27.478399872779846,28.518399596214294,27.41279900074005,28.121599555015564,28.47200036048889,28.31520140171051,27.182400226593018,29.319998621940613,28.71519923210144,28.329598903656006,27.963200211524963,28.98240089416504,27.9695987701416,27.641600370407104]],[[35.5536013841629,36.24640107154846,36.14720106124878,36.4080011844635,36.24480068683624,35.681599378585815,36.055999994277954,36.507201194763184,36.75200045108795,35.655999183654785,36.8367999792099,36.09760105609894,36.291199922561646,36.188799142837524,36.62079870700836],[28.05440127849579,27.408000826835632,28.046399354934692,28.00160050392151,27.807998657226562,28.411200642585754,27.188798785209656,27.33440101146698,27.299201488494873,27.78559923171997,27.078399062156677,28.193598985671997,27.611199021339417,27.766400575637817,27.100801467895508]]],
+[[[48.85919988155365,48.769599199295044,48.48960041999817,49.04960095882416,48.950400948524475,48.93119931221008,48.870399594306946,49.110400676727295,48.97119998931885,48.93920123577118,48.80639910697937,53.60320210456848,53.74720096588135,53.68319749832153,53.547197580337524],[48.93440008163452,48.91999959945679,48.80479872226715,48.8752007484436,49.26240146160126,49.01280105113983,48.94720017910004,49.01440143585205,48.96160066127777,49.06400144100189,50.58559775352478,53.699201345443726,53.79679799079895,53.89919877052307,54.10400032997131]],[[49.73919987678528,50.121599435806274,49.81920123100281,49.5743989944458,49.827200174331665,49.99679923057556,49.856001138687134,50.03200173377991,54.53439950942993,54.74399924278259,54.790401458740234,54.91520166397095,54.790401458740234,54.830402135849,54.85600233078003],[49.876800179481506,49.774399399757385,49.96480047702789,49.8416006565094,50.03839731216431,49.84959959983826,49.78559911251068,50.90559720993042,54.75199818611145,54.67039942741394,54.582399129867554,54.812800884246826,54.95200157165527,54.950398206710815,54.75199818611145]]],
+[[[88.26079964637756,88.26720118522644,88.54560256004333,88.79680037498474,91.02720022201538,102.78879404067993,103.14879417419434,102.39839553833008,103.09280157089233,102.86879539489746,102.4832010269165,102.92160511016846,98.44319820404053,98.27039837837219,98.83840084075928],[88.3679986000061,88.47039937973022,88.50399851799011,88.39679956436157,103.02560329437256,102.90720462799072,103.42400074005127,102.8831958770752,103.11039686203003,102.89920568466187,103.3903956413269,102.6144027709961,98.5696017742157,98.48319888114929,98.33920001983643]],[[87.95040249824524,87.9423975944519,88.05440068244934,88.1775975227356,90.3216004371643,102.12639570236206,103.50879430770874,102.68959999084473,103.06400060653687,102.4880051612854,103.15840244293213,102.93439626693726,103.20800542831421,102.85439491271973,102.61119604110718],[88.09760212898254,88.19360136985779,88.00320029258728,88.10240030288696,88.05760145187378,103.04960012435913,103.40960025787354,103.27520370483398,103.05919647216797,103.25599908828735,102.74399518966675,102.86719799041748,102.93279886245728,103.06400060653687,102.81280279159546]]],
+[[[184.40159559249878,184.4864010810852,184.77439880371094,184.5855951309204,184.6783995628357,184.3119978904724,184.83519554138184,184.4655990600586,184.84959602355957,184.36319828033447,184.64159965515137,184.24960374832153,184.55040454864502,184.3775987625122,184.43039655685425],[184.50720310211182,184.0224027633667,184.43520069122314,184.443199634552,184.56480503082275,184.58880186080933,184.62239503860474,184.66559648513794,184.334397315979,184.70079898834229,184.68799591064453,184.62560176849365,184.5855951309204,185.28640270233154,184.61120128631592]],[[184.7551941871643,185.4640007019043,185.14080047607422,184.94720458984375,185.36640405654907,185.43200492858887,184.62079763412476,184.97600555419922,184.48480367660522,184.08639430999756,184.9519968032837,184.53439474105835,184.2960000038147,183.73279571533203,184.33760404586792],[158.5360050201416,185.36479473114014,185.0864052772522,184.94880199432373,185.06720066070557,184.77280139923096,184.76320505142212,184.41280126571655,184.34560298919678,184.78080034255981,184.76959466934204,185.043203830719,185.1088047027588,184.34239625930786,184.47999954223633]]],
+[[[339.37439918518066,339.34240341186523,339.76640701293945,339.1263961791992,339.7104024887085,340.6735897064209,340.9087896347046,341.09439849853516,340.9759998321533,340.53759574890137,340.6224012374878,340.8735990524292,341.7263984680176,341.71040058135986,341.7488098144531],[339.19360637664795,339.56639766693115,339.33279514312744,339.3887996673584,339.7088050842285,339.60959911346436,340.6735897064209,340.55519104003906,340.57440757751465,340.828800201416,341.049599647522,341.18878841400146,341.7664051055908,341.83199405670166,341.63520336151123]],[[335.97118854522705,338.4320020675659,335.0368022918701,335.1056098937988,336.49280071258545,337.39519119262695,337.36000061035156,337.80479431152344,337.558388710022,337.5135898590088,339.53919410705566,339.36800956726074,339.2688035964966,339.42720890045166,339.300799369812],[338.00480365753174,337.6528024673462,335.91198921203613,335.82398891448975,336.0111951828003,337.24639415740967,337.46559619903564,337.7583980560303,337.53440380096436,337.6960039138794,337.8959894180298,339.3807888031006,339.3951892852783,339.09919261932373,339.72160816192627]]],
+[[[642.4848079681396,645.0047969818115,644.2480087280273,648.7184047698975,648.7664222717285,648.2880115509033,648.2319831848145,650.3392219543457,650.7999897003174,650.4111766815186,650.4159927368164,651.8864154815674,651.1168003082275,656.492805480957,655.9616088867188],[644.5072174072266,644.8832035064697,648.364782333374,648.3888149261475,648.7472057342529,647.876787185669,648.7423896789551,650.6991863250732,650.3007888793945,652.4703979492188,651.2832164764404,650.8304119110107,656.1471939086914,655.7392120361328,657.3823928833008]],[[663.2207870483398,662.5504016876221,663.3376121520996,665.1135921478271,670.0799942016602,673.7023830413818,673.9424228668213,673.0031967163086,673.8815784454346,673.0576038360596,673.089599609375,672.976016998291,674.3504047393799,675.0688076019287,689.3343925476074],[663.047981262207,663.1311893463135,662.7871990203857,668.3728218078613,671.0063934326172,674.399995803833,674.4688034057617,673.7184047698975,674.4480133056641,673.1872081756592,673.6639976501465,674.3023872375488,672.9328155517578,675.2319812774658,673.9520072937012]]],
+[[[1280.8320045471191,1314.4207954406738,1314.2160415649414,1314.5648002624512,1318.4752464294434,1434.2720031738281,1433.0448150634766,1379.5904159545898,1375.8607864379883,1372.9951858520508,1367.627239227295,1357.759952545166,1348.1200218200684,1346.510410308838,1340.7008171081543],[1301.9887924194336,1301.5007972717285,1314.0175819396973,1314.5487785339355,1373.4352111816406,1415.835189819336,1411.2000465393066,1404.8992156982422,1373.5487937927246,1377.143955230713,1366.766357421875,1356.9696426391602,1350.227165222168,1357.4687957763672,1345.3007698059082]],[[1269.223976135254,1268.0144309997559,1290.2239799499512,1283.7151527404785,1303.2079696655273,1290.5664443969727,1439.7088050842285,1413.5583877563477,1385.2944374084473,1379.7904014587402,1364.3440246582031,1361.9327545166016,1353.8703918457031,1355.8655738830566,1343.3664321899414],[1265.5535697937012,1268.785572052002,1284.3520164489746,1277.5744438171387,1281.4592361450195,1337.1552467346191,1434.1279983520508,1400.915241241455,1397.5536346435547,1373.0159759521484,1370.5504417419434,1365.3039932250977,1364.1087532043457,1334.4223976135254,1341.641616821289]]],
+[[[33.99200141429901,33.771198987960815,33.55199992656708,33.742401003837585,33.44640135765076,32.99680054187775,32.99039900302887,33.454400300979614,33.956798911094666,33.93760025501251,33.535999059677124,33.90879929065704,33.532801270484924,33.73279869556427,33.716800808906555],[26.657599210739136,26.468798518180847,26.99199914932251,26.289600133895874,26.657599210739136,26.841598749160767,26.82879865169525,26.48960053920746,26.955199241638184,26.54080092906952,26.947200298309326,26.3808012008667,26.819199323654175,26.54080092906952,27.079999446868896]],[[32.74399936199188,33.875200152397156,32.83199965953827,33.41119885444641,32.6880007982254,33.88639986515045,33.16799998283386,33.72640013694763,32.29759931564331,33.84160101413727,32.79840052127838,33.78880023956299,33.01919996738434,33.31040143966675,33.46880078315735],[26.891198754310608,26.99359953403473,26.32800042629242,26.611199975013733,26.449599862098694,27.01759934425354,26.51520073413849,26.982399821281433,26.252800226211548,27.003198862075806,26.099199056625366,27.129599452018738,26.64799988269806,26.82879865169525,26.348799467086792]]],
+[[[46.17440104484558,46.22560143470764,46.07039988040924,46.35519981384277,46.0640013217926,46.615999937057495,46.1216002702713,46.457600593566895,46.30399942398071,46.457600593566895,46.2336003780365,46.51840031147003,46.20319902896881,46.41279876232147,46.15359902381897],[46.537598967552185,46.481600403785706,46.5039998292923,46.299201250076294,46.673598885536194,46.300798654556274,46.590399742126465,46.49119973182678,46.5936005115509,46.41599953174591,46.54079973697662,46.3375985622406,46.71359956264496,46.42719924449921,46.54240012168884]],[[46.65760099887848,46.44800126552582,46.63360118865967,46.52639925479889,46.73439860343933,46.59999907016754,46.777600049972534,46.62559926509857,46.747198700904846,46.54400050640106,46.57759964466095,46.49760127067566,46.77119851112366,46.510401368141174,46.720001101493835],[46.60640060901642,46.881601214408875,46.694400906562805,46.81279957294464,46.508800983428955,46.84639871120453,46.57599925994873,46.828800439834595,46.563199162483215,46.963199973106384,46.665599942207336,47.00640141963959,46.726399660110474,46.93920016288757,46.61279916763306]]],
+[[[83.12960267066956,83.30399990081787,82.97119736671448,82.90560245513916,82.96639919281006,87.03039884567261,86.63520216941833,87.12800145149231,86.85600161552429,87.38560080528259,86.87040209770203,86.48639917373657,85.86239814758301,86.39360070228577,85.86879968643188],[79.72319722175598,79.74720001220703,79.69440221786499,79.34560179710388,82.18560218811035,83.84640216827393,83.35520029067993,83.45119953155518,83.51359963417053,83.4879994392395,82.41599798202515,82.69280195236206,82.93920159339905,82.80159831047058,82.75840282440186]],[[87.81279921531677,87.37919926643372,88.24800252914429,88.00320029258728,88.34720253944397,87.6911997795105,87.91999816894531,87.68799901008606,88.04479837417603,87.60160207748413,87.79360055923462,87.54879832267761,88.04640173912048,87.82879710197449,86.71200275421143],[83.99839997291565,84.17440056800842,84.31839942932129,84.21440124511719,84.36959981918335,83.95360112190247,84.48479771614075,83.90560150146484,84.10720229148865,84.07359719276428,84.13919806480408,83.88320207595825,83.75200033187866,83.97600054740906,84.14559960365295]]],
+[[[152.6255965232849,153.4000039100647,155.71520328521729,155.90239763259888,155.65919876098633,153.54080200195312,156.11679553985596,152.76639461517334,153.06400060653687,152.95039415359497,152.95519828796387,153.99680137634277,153.17280292510986,154.3344020843506,153.38079929351807],[151.39360427856445,150.77760219573975,153.6352038383484,154.46720123291016,153.3776044845581,151.9376039505005,151.2719988822937,151.5328049659729,151.0543942451477,150.74080228805542,151.59200429916382,151.25759840011597,151.9312024116516,151.36640071868896,151.13600492477417]],[[155.32159805297852,155.68480491638184,155.25920391082764,152.80319452285767,153.44959497451782,152.72639989852905,153.30400466918945,152.89440155029297,153.64320278167725,153.43199968338013,153.47520112991333,154.07999753952026,153.5871982574463,152.85600423812866,153.18559408187866],[140.89280366897583,152.81120538711548,152.8447985649109,150.13279914855957,151.07200145721436,151.16959810256958,150.11359453201294,150.32639503479004,150.7680058479309,150.36640167236328,150.2992033958435,151.26559734344482,151.26080513000488,150.93920230865479,151.03360414505005]]],
+[[[290.14720916748047,292.00639724731445,290.28000831604004,290.27040004730225,286.18719577789307,291.82560443878174,292.4511909484863,290.61920642852783,291.4639949798584,294.3311929702759,292.3248052597046,293.76800060272217,291.4560079574585,293.69919300079346,293.5231924057007],[259.27679538726807,258.735990524292,259.988808631897,256.9904088973999,258.9983940124512,258.9695930480957,258.74080657958984,259.01761054992676,260.21759510040283,259.2672109603882,259.8736047744751,259.50400829315186,259.20801162719727,260.19999980926514,259.53919887542725]],[[303.1152009963989,304.0096044540405,304.4111967086792,303.81600856781006,300.91519355773926,295.3984022140503,294.7439908981323,293.95039081573486,294.80481147766113,294.8096036911011,295.29919624328613,294.5280075073242,294.7920083999634,295.3471899032593,304.86559867858887],[267.05760955810547,267.6975965499878,267.32959747314453,268.6527967453003,268.01440715789795,259.9584102630615,260.56480407714844,261.2864017486572,260.7759952545166,260.76319217681885,261.49439811706543,261.0624074935913,260.84320545196533,269.29121017456055,268.59519481658936]]],
+[[[536.3039970397949,533.9231967926025,538.4463787078857,539.9807929992676,540.7663822174072,541.7632102966309,543.8496112823486,539.0912055969238,539.9072170257568,539.1215801239014,539.3184185028076,540.8160209655762,541.4112091064453,536.1328125,535.152006149292],[510.32958030700684,510.8304023742676,511.4031791687012,510.1935863494873,515.61279296875,515.9232139587402,517.844820022583,513.372802734375,512.9839897155762,512.1088027954102,514.0096187591553,514.1024112701416,513.263988494873,510.3312015533447,510.9951972961426]],[[526.6464233398438,524.0143775939941,523.851203918457,525.2416133880615,525.5551815032959,525.4432201385498,525.3471851348877,534.5104217529297,535.5504035949707,537.2879981994629,529.3871879577637,538.4511947631836,535.4671955108643,536.8512153625488,541.1712169647217],[503.39999198913574,501.3120174407959,501.59358978271484,502.9632091522217,501.55038833618164,503.85918617248535,501.7632007598877,509.116792678833,509.67679023742676,509.07201766967773,502.53758430480957,509.8927974700928,505.1216125488281,510.28480529785156,510.25280952453613]]],
+[[[983.6447715759277,991.4175987243652,995.5776214599609,998.908805847168,1001.7168045043945,1008.6864471435547,1004.3231964111328,1005.947208404541,1009.0911865234375,1082.9584121704102,1086.3615989685059,1064.9040222167969,1053.5504341125488,1043.400001525879,1037.2991561889648],[983.6480140686035,989.5440101623535,1001.8608093261719,1001.195240020752,998.3887672424316,1002.228832244873,995.0320243835449,998.3519554138184,1002.3920059204102,1037.7311706542969,1082.408046722412,1065.510368347168,1050.8031845092773,1050.5488395690918,1044.11039352417]],[[1008.7103843688965,1011.3984107971191,1015.0943756103516,1010.2432250976562,1014.094352722168,1013.2719993591309,1015.3632164001465,1016.4640426635742,1081.499195098877,1106.2000274658203,1076.6048431396484,1077.7008056640625,1064.5119667053223,1055.2096366882324,1051.4927864074707],[1009.9360466003418,1015.8687591552734,1015.7888412475586,1015.8143997192383,1015.1856422424316,1016.5488243103027,1012.5519752502441,1035.1728439331055,1058.9648246765137,1109.9743843078613,1099.89595413208,1069.5568084716797,1063.9311790466309,1054.5087814331055,1053.6767959594727]]],
+[[[1993.008041381836,2201.091194152832,2186.4240646362305,2115.0543212890625,2111.534309387207,2061.4784240722656,2054.3392181396484,2045.680046081543,2043.6847686767578,2074.955177307129,2085.9487533569336,2101.326370239258,2102.230453491211,2089.339256286621,2094.9695587158203],[2024.1647720336914,2141.6383743286133,2137.455940246582,2127.8079986572266,2093.0368423461914,2072.787284851074,2048.030471801758,2045.9199905395508,2045.3487396240234,2056.660842895508,2089.788818359375,2089.3856048583984,2095.9360122680664,2086.2911224365234,2078.4719467163086]],[[1952.2415161132812,1953.316879272461,2167.7343368530273,2133.443260192871,2071.8032836914062,2060.456085205078,2039.0975952148438,2024.166488647461,2018.1888580322266,2013.9392852783203,2055.179214477539,2063.1040573120117,2075.6576538085938,2077.505683898926,2075.8224487304688],[1956.510353088379,1996.9968795776367,2134.4911575317383,2122.999954223633,2094.4000244140625,2055.401611328125,2046.0111618041992,2030.5871963500977,2014.3056869506836,2015.603256225586,2050.1216888427734,2080.4447174072266,2077.859115600586,2083.9231491088867,2082.9856872558594]]],
+[[[15.689599514007568,15.718400478363037,15.641599893569946,15.68319946527481,15.673600137233734,15.654399991035461,15.691199898719788,15.697599947452545,15.652799606323242,15.694400668144226,15.71200042963028,15.681600570678711,15.699200332164764,15.649600327014923,15.68640023469925],[15.484799444675446,15.55359959602356,15.49600064754486,15.547199547290802,15.459200739860535,15.588800609111786,15.531200170516968,15.593600273132324,15.529599785804749,15.52640050649643,15.537600219249725,15.520000457763672,15.545600652694702,15.478399395942688,15.49600064754486]],[[15.65600037574768,15.641599893569946,15.643200278282166,15.628799796104431,15.617600083351135,15.662400424480438,15.659199655056,15.641599893569946,15.646399557590485,15.662400424480438,15.670399367809296,15.643200278282166,15.68640023469925,15.651200711727142,15.619200468063354],[15.459200739860535,15.468800067901611,15.502400696277618,15.52640050649643,15.488000214099884,15.468800067901611,15.491199493408203,15.478399395942688,15.486399829387665,15.49600064754486,15.467199683189392,15.479999780654907,15.516799688339233,15.443199872970581,15.49919992685318]]],
+[[[19.968000054359436,19.82239931821823,19.838400185108185,19.977599382400513,19.85280066728592,19.82080042362213,20.03519982099533,19.77120041847229,19.98240053653717,19.95999962091446,19.935999810695648,19.82879936695099,20.049600303173065,19.966399669647217,19.96160000562668],[19.77120041847229,19.72000002861023,19.732800126075745,19.865599274635315,19.569599628448486,19.644799828529358,19.571200013160706,19.870400428771973,19.761599600315094,19.817599654197693,19.64000016450882,19.753600656986237,19.63520050048828,19.750399887561798,19.68960016965866]],[[19.98080015182495,19.913600385189056,20.071999728679657,19.993600249290466,19.90240067243576,20.0655996799469,19.940799474716187,19.93439942598343,20.11519968509674,19.995200634002686,19.90240067243576,20.08640021085739,19.92959976196289,19.95519995689392,19.862399995326996],[19.948799908161163,19.859200716018677,19.90399956703186,19.726400077342987,20.020799338817596,19.952000677585602,19.84640061855316,19.681599736213684,19.843199849128723,19.784000515937805,19.939200580120087,19.750399887561798,19.9535995721817,19.892799854278564,20.01280039548874]]],
+[[[27.475199103355408,27.411198616027832,27.456000447273254,27.224001288414,27.489599585533142,27.33120024204254,27.535998821258545,27.19840109348297,27.17759907245636,27.076798677444458,27.164798974990845,27.139198780059814,27.089598774909973,27.036800980567932,27.478399872779846],[26.943999528884888,26.868799328804016,26.88480019569397,27.214398980140686,27.09600031375885,27.155199646949768,27.191999554634094,27.4399995803833,26.93920135498047,27.38560140132904,26.702401041984558,26.824000477790833,26.793599128723145,27.039998769760132,26.795199513435364]],[[27.568000555038452,27.73759961128235,27.799999713897705,27.687999606132507,27.475199103355408,27.86400020122528,27.49280035495758,27.875199913978577,27.579200267791748,27.964800596237183,27.70879864692688,27.857598662376404,27.529600262641907,27.959999442100525,27.49919891357422],[27.529600262641907,27.478399872779846,27.535998821258545,27.46559977531433,27.612799406051636,27.28799879550934,27.535998821258545,27.299201488494873,27.768000960350037,27.303999662399292,27.475199103355408,27.36479938030243,27.532801032066345,27.3360013961792,27.540799975395203]]],
+[[[46.748799085617065,46.697598695755005,46.70400023460388,46.87359929084778,46.54400050640106,46.73599898815155,46.71199917793274,46.68799936771393,46.84639871120453,46.76960110664368,46.66399955749512,46.60159945487976,46.63360118865967,46.78240120410919,46.81600034236908],[46.323201060295105,46.511998772621155,46.47360146045685,46.3919997215271,46.804800629615784,46.483200788497925,46.566399931907654,46.193599700927734,46.23520076274872,46.52320146560669,46.45119905471802,46.41920030117035,46.380800008773804,46.3344007730484,46.47360146045685]],[[43.36160123348236,43.12320053577423,43.33919882774353,43.05439889431,43.37120056152344,43.321600556373596,43.49760115146637,43.296000361442566,43.44319999217987,43.246400356292725,43.29439997673035,43.18079948425293,43.33919882774353,43.22719871997833,43.33760142326355],[43.0976003408432,43.04960072040558,43.137601017951965,42.924800515174866,42.96320080757141,42.8959995508194,42.99199879169464,43.31839978694916,43.1088000535965,43.0976003408432,43.243199586868286,43.09599995613098,43.19680035114288,43.33760142326355,42.977601289749146]]],
+[[[72.92960286140442,73.10400009155273,72.8655993938446,72.95359969139099,73.04480075836182,72.816002368927,72.71040081977844,72.80160188674927,73.0288028717041,74.55520033836365,74.44800138473511,74.64960217475891,74.6608018875122,74.54079985618591,74.65119957923889],[72.9632019996643,72.97279834747314,73.16319942474365,73.0512022972107,73.17759990692139,72.89119958877563,72.7728009223938,72.99519777297974,74.70399737358093,74.5248019695282,74.77120161056519,74.43040013313293,74.94400143623352,74.56480264663696,74.76000189781189]],[[78.98079752922058,78.84799838066101,78.87679934501648,78.8752019405365,78.69279980659485,78.80480289459229,78.91200184822083,78.87840270996094,77.31680274009705,77.5439977645874,75.9440004825592,75.67039728164673,76.2224018573761,75.98239779472351,76.31840109825134],[78.54080200195312,78.86239886283875,78.82879972457886,78.62880229949951,78.62719893455505,78.98880243301392,78.9408028125763,78.24159860610962,77.34559774398804,76.63519978523254,75.87680220603943,76.29280090332031,75.8575975894928,76.19040012359619,75.82560181617737]]],
+[[[136.23199462890625,135.82079410552979,135.41439771652222,135.45119762420654,135.94720363616943,135.52639484405518,135.19680500030518,136.188805103302,135.8288049697876,135.46559810638428,135.80479621887207,135.79200506210327,135.39520502090454,135.67359447479248,135.9120011329651],[135.78239679336548,135.62079668045044,135.1583957672119,134.9568009376526,135.08479595184326,135.23520231246948,135.50560474395752,135.2512001991272,135.88320016860962,135.0864052772522,136.25760078430176,135.73280572891235,135.68639755249023,135.28480529785156,135.66720485687256]],[[131.36639595031738,131.20959997177124,134.62239503860474,134.66880321502686,134.93119478225708,134.88160371780396,134.75040197372437,134.64319705963135,134.78879928588867,134.35519933700562,134.91840362548828,134.43520069122314,134.54560041427612,134.63679552078247,134.88800525665283],[131.04159832000732,131.27360343933105,131.9759964942932,134.71839427947998,134.30399894714355,134.82240438461304,134.607994556427,134.68159437179565,134.72479581832886,135.00159978866577,134.02559757232666,134.8464012145996,134.42399501800537,134.26239490509033,134.47840213775635]]],
+[[[271.53120040893555,270.9264039993286,271.5199947357178,271.9007968902588,272.0799922943115,271.8224048614502,271.6495990753174,272.0911979675293,271.5791940689087,271.8127965927124,272.2368001937866,272.3520040512085,271.89440727233887,271.56639099121094,271.90558910369873],[271.80159091949463,270.70720195770264,271.34079933166504,270.6079959869385,271.02720737457275,272.43359088897705,271.12159729003906,272.0288038253784,272.0495939254761,272.0560073852539,272.4384069442749,272.8528022766113,272.40800857543945,271.40159606933594,270.87841033935547]],[[277.8575897216797,278.8144111633301,277.9376029968262,277.675199508667,278.78880500793457,278.26080322265625,278.32319736480713,278.5775899887085,278.0895948410034,278.1183958053589,278.46078872680664,278.50561141967773,278.25279235839844,277.8320074081421,278.9167881011963],[277.1791934967041,277.74879932403564,277.5520086288452,278.80640029907227,278.90241146087646,278.8991928100586,278.62720489501953,277.89599895477295,277.57439613342285,278.71038913726807,278.32319736480713,277.3200035095215,277.8304100036621,278.0751943588257,277.9695987701416]]],
+[[[536.6655826568604,536.6703987121582,537.6992225646973,538.2271766662598,538.316822052002,536.2815856933594,536.2688064575195,538.588809967041,537.9039764404297,537.7439975738525,537.2000217437744,538.3967876434326,538.3359909057617,538.3056163787842,538.324785232544],[536.627197265625,536.9823932647705,538.0496025085449,537.9903793334961,538.3840084075928,538.0208015441895,537.7391815185547,538.099193572998,538.4304046630859,538.1696224212646,537.9839897155762,538.5216236114502,538.3071899414062,538.2207870483398,538.5056018829346]],[[532.6096057891846,531.4496040344238,532.3247909545898,531.990385055542,532.367992401123,531.9056034088135,532.8144073486328,532.6879978179932,533.2304000854492,532.9504013061523,533.8607788085938,533.5296154022217,536.7839813232422,536.8815898895264,537.281608581543],[532.3423862457275,531.9503784179688,532.1119785308838,531.9695949554443,532.0847988128662,531.9263935089111,532.4512004852295,532.803201675415,532.8720092773438,533.3040237426758,532.8271865844727,532.9264163970947,535.9488010406494,536.959981918335,537.0831966400146]]]]);
+bindMeasurements("r2-", [[[[21.852800250053406,21.78400009870529,21.886399388313293,21.43999934196472,21.670399606227875,21.566399931907654,21.670399606227875,21.537600457668304,21.695999801158905,21.39360010623932,21.454399824142456,21.36320024728775,21.57920002937317,21.353599429130554,21.396799385547638],[21.352000534534454,21.350400149822235,21.326400339603424,21.49440050125122,21.294400095939636,21.423999965190887,21.3359996676445,21.49440050125122,21.17599993944168,21.270400285720825,21.2336003780365,21.36480063199997,21.15360051393509,21.36320024728775,21.187199652194977]],[[21.555200219154358,21.641600131988525,21.609599888324738,21.649600565433502,21.52480036020279,21.836799383163452,21.52319997549057,21.7616006731987,21.369600296020508,21.492800116539,21.430400013923645,21.555200219154358,21.404799818992615,21.636800467967987,21.358400583267212],[21.321600675582886,21.238400042057037,21.49440050125122,21.17439955472946,21.33760005235672,21.198399364948273,21.321600675582886,21.219199895858765,21.25920057296753,21.166400611400604,21.2351992726326,21.140800416469574,21.265600621700287,21.089600026607513,21.17920070886612]]],
 [[[38.676801323890686,39.01279866695404,38.45439851284027,39.40959870815277,39.01599943637848,39.12000060081482,38.88320028781891,38.75519931316376,38.815999031066895,39.24799859523773,38.89920115470886,39.41279947757721,38.11520040035248,38.6896014213562,38.51040005683899],[37.248000502586365,37.04479932785034,36.92159950733185,36.38400137424469,36.92319989204407,36.81119978427887,36.83199882507324,36.96480095386505,37.20960021018982,36.6784006357193,37.05439865589142,36.559998989105225,37.05759942531586,36.75360083580017,37.300801277160645]],[[38.71679902076721,38.708800077438354,39.0639990568161,38.7008011341095,39.24799859523773,39.04959857463837,38.64319920539856,38.945600390434265,39.55039978027344,38.82400095462799,38.974401354789734,39.267200231552124,39.51359987258911,38.312000036239624,39.62239921092987],[36.64479851722717,37.00160086154938,36.65120005607605,36.32160127162933,35.93119978904724,36.42880022525787,36.57920062541962,37.254399061203,36.06239855289459,36.49440109729767,36.745598912239075,37.12959885597229,36.188799142837524,36.900800466537476,36.2960010766983]]],
 [[[50.432002544403076,50.547200441360474,50.516802072525024,50.598400831222534,50.56319832801819,50.58720111846924,50.569599866867065,50.4800021648407,50.62879920005798,50.71039795875549,50.60319900512695,50.82880258560181,51.23199820518494,57.2767972946167,57.0032000541687],[48.91679883003235,48.94720017910004,49.083200097084045,49.01440143585205,49.02400076389313,49.03680086135864,49.081599712371826,49.07679855823517,49.01280105113983,48.9327996969223,49.07999932765961,49.12000000476837,54.16960120201111,54.2464017868042,54.11520004272461]],[[50.862401723861694,50.862401723861694,50.65919756889343,51.02880001068115,51.097601652145386,50.59040188789368,50.77599883079529,50.55360198020935,52.112001180648804,56.95040225982666,56.87360167503357,56.82240128517151,56.79360032081604,56.81120157241821,56.79360032081604],[49.29119944572449,49.50399994850159,49.36000108718872,49.60959851741791,49.44800138473511,49.60480034351349,49.44800138473511,49.54240024089813,49.372801184654236,54.27200198173523,54.06879782676697,54.11040186882019,54.020798206329346,53.84640097618103,54.03040051460266]]],
 [[[88.52480053901672,88.5919988155365,88.51519823074341,88.70880007743835,97.39360213279724,109.9776029586792,109.54240560531616,110.30399799346924,109.74719524383545,104.63839769363403,105.02239465713501,104.1856050491333,103.65439653396606,104.16799783706665,103.9072036743164],[85.84480285644531,85.55520176887512,85.85600256919861,85.37439703941345,103.8815975189209,103.69919538497925,103.45280170440674,103.68479490280151,103.53440046310425,103.58560085296631,104.22559976577759,101.33600234985352,97.90560007095337,99.0447998046875,98.03680181503296]],[[96.77600264549255,96.13280296325684,96.44799828529358,96.60320281982422,104.18399572372437,103.38720083236694,103.61920595169067,103.30239534378052,103.9952039718628,103.36639881134033,103.94079685211182,103.47839593887329,103.47520112991333,103.45280170440674,103.45760583877563],[91.16640090942383,91.65760278701782,91.60159826278687,91.98560118675232,92.13119745254517,98.45600128173828,97.68639802932739,98.10400009155273,98.55200052261353,97.87840247154236,98.40160012245178,97.67199754714966,97.66719937324524,97.49919772148132,97.5920021533966]]],
@@ -917,9 +1304,11 @@ bindMeasurements("r1-", [
 [[[434.92960929870605,434.71999168395996,432.17601776123047,430.3311824798584,434.16481018066406,436.89441680908203,437.37120628356934,434.60001945495605,433.8208198547363,429.4303894042969,438.8688087463379,438.89918327331543,439.6592140197754,437.99519538879395,437.3983860015869],[269.95999813079834,270.22080421447754,267.7504062652588,267.99840927124023,268.95039081573486,269.9743986129761,270.01280784606934,269.5312023162842,269.9039936065674,268.5136079788208,270.9264039993286,270.3824043273926,270.93920707702637,270.4224109649658,270.03679275512695]],[[446.8160152435303,444.8160171508789,445.3551769256592,440.94557762145996,440.0735855102539,454.94561195373535,443.3311939239502,442.3823833465576,441.7407989501953,448.44961166381836,449.38879013061523,443.38879585266113,443.3199882507324,445.55678367614746,445.87841033935547],[274.65600967407227,273.144006729126,271.8672037124634,271.05278968811035,271.1024045944214,279.7600030899048,279.5072078704834,271.8224048614502,271.4128017425537,282.2880029678345,281.9135904312134,273.1951951980591,273.32000732421875,274.1919994354248,273.9311933517456]]],
 [[[869.480037689209,872.16796875,868.3631896972656,888.9103889465332,888.326358795166,872.8575706481934,872.0751762390137,884.2032432556152,868.6863899230957,880.6096076965332,858.2096099853516,872.0479965209961,855.9807777404785,884.4783782958984,866.5535926818848],[537.6031875610352,530.3440093994141,539.2191886901855,538.9967918395996,534.1648101806641,536.6159915924072,543.3616161346436,543.7808036804199,531.1935901641846,532.0623874664307,539.1568183898926,541.0240173339844,530.295991897583,524.502420425415,548.7823963165283]],[[846.8912124633789,846.5488433837891,866.4735794067383,867.0895576477051,869.1760063171387,868.3775901794434,869.4640159606934,867.6992416381836,862.3968124389648,863.1008148193359,860.4063987731934,859.5952033996582,866.8512344360352,860.3008270263672,857.0400238037109],[521.556806564331,525.3935813903809,523.3935832977295,535.4832172393799,535.8160018920898,536.3503932952881,535.4095935821533,529.088020324707,527.3551940917969,532.4031829833984,532.9232215881348,525.7904052734375,523.6832141876221,526.1023998260498,526.2256145477295]]]
 ]);
-document.querySelector('a[href="#history"]').addEventListener("click", () => {
-  document.getElementById("history").open = true;
-});
+for (const id of ["history", "round2"]) {
+  document.querySelector('a[href="#' + id + '"]').addEventListener("click", () => {
+    document.getElementById(id).open = true;
+  });
+}
 </script>
 </body>
 </html>

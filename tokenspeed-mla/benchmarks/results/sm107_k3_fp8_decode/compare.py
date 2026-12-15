@@ -159,9 +159,10 @@ def run_case(old, baseline_layout, b, q, k, h, workspace, l2_bytes, reverse):
                 samples[idx].append(start.elapsed_time(stop) * 1000 / ITERS)
     before, after = map(statistics.median, samples)
     if baseline_layout == "packed":
+        # The first two rounds only returned the first three fields.
         old_tile, old_splits, old_bytes = old._plan_sm107_decode(
             b, q * h, 512, k, 1, FP8
-        )
+        )[:3]
     else:
         old_tile = 256
         old_splits, old_bytes = old._get_sm107_split_kv_and_workspace_size(
@@ -173,7 +174,9 @@ def run_case(old, baseline_layout, b, q, k, h, workspace, l2_bytes, reverse):
             k,
             1,
         )
-    tile, splits, size = candidate._plan_sm107_decode(b, q * h, 512, k, 1, FP8)
+    tile, splits, size, preferred_batches, partial_fp16 = candidate._plan_sm107_decode(
+        b, q * h, 512, k, 1, FP8
+    )
     stats = dict(
         batch=b,
         q=q,
@@ -185,6 +188,10 @@ def run_case(old, baseline_layout, b, q, k, h, workspace, l2_bytes, reverse):
         after_splits=splits,
         before_bytes=old_bytes,
         after_bytes=size,
+        split_batches=(
+            b - preferred_batches if splits == 2 else b if splits > 1 else 0
+        ),
+        partial_dtype=("none" if splits == 1 else "fp16" if partial_fp16 else "fp32"),
         before_us=before,
         after_us=after,
         speedup=before / after,

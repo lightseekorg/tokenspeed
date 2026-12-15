@@ -1,6 +1,50 @@
 # Rubin 上的 TokenSpeed MLA 2 FP8 decode
 
-[离线交互报告](../../../../test_mla_perf_log.html) 保留两轮的数据。两轮分别与各自的基线比较。
+[离线交互报告](../../../../test_mla_perf_log.html) 按轮记录计时，每轮使用各自的基线。
+
+## 第三轮 · 短分片流水线和混合分片
+
+基线为 `09e6d21d3`。单张 SM107 上采用与前两轮相同的 16 个 H96 形状和 8 个 H12 对照。Q、KV、概率和输出为 FP8 E4M3。softmax、LSE 和累加为 FP32。合并结果对每个形状的 30 轮耗时取中位数，再按形状对加速比取几何平均。默认实现保持 FP32 分片输出，几何平均加速 3.34%，未达 5% 目标。最右列单独开启 FP16 分片暂存，作为对照。
+
+| 形状 | 正序加速 | 逆序加速 | 合并加速 | 合并耗时降幅 | FP16 暂存实验 |
+|---|---:|---:|---:|---:|---:|
+| H96 合计 | +3.48% | +3.29% | +3.34% | +3.23% | +5.68% |
+| H96 · Q4 | +2.20% | +1.86% | +1.91% | +1.87% | +5.54% |
+| H96 · Q8 | +4.77% | +4.75% | +4.79% | +4.57% | +5.82% |
+| H12 · Q4 模拟 | +0.64% | +0.54% | +0.48% | +0.48% | +0.37% |
+
+- 多个 M128 且超过 8 个分片时，用同一 warp 发出 K 和 V 的 TMA 请求，V 滞后三个块。使用六级流水线，按相邻行写入 LSE。B1 · Q8 · 64K 从 M256 的 15 片改成 M128 的 16 片，加速 16.47%。
+- B16 · Q8 只拆最后 2 个请求，前 14 个请求直接输出。64K 加速 12.61%，工作区从 0 增至 6.01 MiB。128K 加速 5.23%，工作区从 72.14 MiB 降至 6.01 MiB。B64 的四组 H96 加速介于 −0.53% 和 +0.05% 之间。
+- 在 FP16 暂存实验中，B1 的 Q4 · 64K、Q4 · 128K 和 Q8 · 64K 使用 FP16 暂存归一化的分片输出，增加一次舍入。对同一版调度单独切换暂存精度，分别加速 9.80%、21.50%、7.22%。其余计时形状保持原有暂存精度。关闭 TF32 的 FP32 attention 作为参考，基线和默认版本的最大相对 RMSE 均为 2.929%，最大 log2 LSE 绝对误差均为 3.81e-06。改变分片与归约顺序可能导致不同的 FP8 舍入结果。
+- 在 KV 实长 1024、容量 64K 的变长检查中，Compute Sanitizer 在第二轮基线和第三轮候选均报告 TMA 跨 CTA 的 barrier 写入错误。涉及 B1 · Q4、B1 · Q8 和 B16 · Q8。仅关闭张量传输检查后，候选的其余 memcheck 项未报错。独立的双 CTA TMA 搬运样例在不使用 MLA 时也重现了报错，单 CTA 方式通过。普通运行时两者搬运的 64 个元素均正确。完整 memcheck 仍未通过，原因尚未确认。
+
+与 `main` 的 `920e6af6a` 一致，默认以 FP32 暂存每个分片的 512 维局部注意力输出和 log2 LSE。归约时按 LSE 计算权重，用 FP32 合并后转换为 FP8。未分片的请求直接写出 FP8 结果。
+
+`split_batches` 表示需要归约的请求数，`after_splits` 表示最大分片数。其余请求直接写出。工作区为实际用量，计时统一预留 256 MiB。
+
+| 实验 | 合并 | 正序 | 逆序 |
+|---|---|---|---|
+| 默认 FP32 暂存与第二轮 | [CSV](round3/fp32/summary.csv) | [JSON](round3/fp32/forward.json) | [JSON](round3/fp32/reverse.json) |
+| FP16 暂存实验与第二轮 | [CSV](round3/summary.csv) | [JSON](round3/forward.json) | [JSON](round3/reverse.json) |
+| 仅切换暂存精度 | [CSV](round3/partials/summary.csv) | [JSON](round3/partials/forward.json) | [JSON](round3/partials/reverse.json) |
+
+### 复现第三轮
+
+以下命令在仓库根目录运行。0 使用原始 FP32 暂存精度，也是未设置该环境变量时的默认行为。1 复现 FP16 对照。
+
+```bash
+source .venv/bin/activate
+export PYTHONPATH="$PWD/tokenspeed-mla/python:$PYTHONPATH"
+script=tokenspeed-mla/benchmarks/results/sm107_k3_fp8_decode/compare.py
+base=09e6d21d353993f25a641e0c5770099b018ddf39
+for mode in 0 1; do
+  TOKENSPEED_MLA_FP16_PARTIALS=$mode python "$script" --baseline "$base" --baseline-layout packed --output "/tmp/k3-round3-$mode-forward.json"
+  TOKENSPEED_MLA_FP16_PARTIALS=$mode python "$script" --baseline "$base" --baseline-layout packed --output "/tmp/k3-round3-$mode-reverse.json" --reverse
+done
+python -m pytest -q tokenspeed-mla/tests/test_mla_decode.py -k 'sm107 or not TestGPU'
+```
+
+单独测量暂存精度时，在同一进程内加载两份第三轮的 `mla_decode.py`，令两份模块的 `_FP16_PARTIALS` 分别为 False 和 True。对这 3 个 B1 形状用 `compare.py` 的 `run_case` 分别按正逆序交替计时。单项数据与完整测试的基线不同，不能直接相加。
 
 ## 第二轮 · K/V 复用、softmax 和分片归约
 
@@ -44,7 +88,7 @@
 
 ### 测量与复现
 
-两轮采用相同的硬件与计时协议。每个版本预热 5 轮，测量 15 轮，每轮 CUDA Graph 调用 20 次，包含归约。相同输入交替测量并轮换 KV，覆盖至少 4 倍 L2。逆序同时反转形状顺序和每轮的启动顺序。合并时逐个形状对每个版本的 30 个样本取中位数，再对基线和候选的中位耗时比取几何平均。最大相对 RMSE 为 2.929%，log2 LSE 最大绝对误差为 3.81e-06。
+以下复现命令使用第二轮提交 `09e6d21d3` 中的代码和脚本。前两轮采用相同的硬件与计时协议。每个版本预热 5 轮，测量 15 轮，每轮 CUDA Graph 调用 20 次，包含归约。相同输入交替测量并轮换 KV，覆盖至少 4 倍 L2。逆序同时反转形状顺序和每轮的启动顺序。合并时逐个形状对每个版本的 30 个样本取中位数，再对基线和候选的中位耗时比取几何平均。最大相对 RMSE 为 2.929%，log2 LSE 最大绝对误差为 3.81e-06。
 
 [正序原始计时](round2/forward.json) · [逆序原始计时](round2/reverse.json) · [合并结果](round2/summary.csv)
 
