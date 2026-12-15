@@ -18,6 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
+import importlib
 from functools import partial
 from types import SimpleNamespace
 from unittest import mock
@@ -305,10 +306,46 @@ def test_workspace_rejects_world_size_outside_the_profile(
 
 
 def test_megamoe_config_sizes_the_workspace_for_its_capacity() -> None:
-    # 7808 is the largest DSv4.1 Flash capacity at EP4.
-    config = _megamoe_config(_DSV41_FLASH_PROFILE, 4, 7808)
+    # A 32,768-token step at EP8 makes each rank's receive slot, and with it the
+    # heap's offsets, pass 2^32 bytes.
+    config = _megamoe_config(_DSV41_FLASH_PROFILE, 8, 32768)
     info = _import_petit_kernel().ops.mega_moe_workspace_info(0, config._solution_id)
-    assert config.max_tokens_per_rank == info.max_tokens_per_rank == 7808
+    assert config.max_tokens_per_rank == info.max_tokens_per_rank == 32768
+    assert info.rank_slot_bytes > 1 << 32
+    assert info.input_tokens_offset > info.local_offset > 8 * info.rank_slot_bytes
+
+
+@pytest.mark.parametrize("ep_size", [4, 8])
+@pytest.mark.parametrize(
+    "profile",
+    [_DSV41_FLASH_PROFILE, _DSV41_FLASH_DSPARK_PROFILE],
+    ids=["dsv41_flash", "dsv41_flash_dspark"],
+)
+def test_capacity_holds_a_32k_token_prefill_step(profile, ep_size) -> None:
+    # A rank's 32,768-token prefill step fits the workspace.
+    assert _largest_max_tokens_per_rank(profile, ep_size) >= 32768
+
+
+def test_workspace_names_the_area_past_one_buffer_resource() -> None:
+    # Above 61664 tokens per rank at EP8, DSv4.1 Flash's local area, which one
+    # buffer resource addresses, reaches 2^32 bytes.
+    _megamoe_config(_DSV41_FLASH_PROFILE, 8, 61664)
+    with pytest.raises(
+        _import_petit_kernel().ops.MegaMoeWorkspaceTooLarge,
+        match=r"local area take \d+ bytes, past the 2\^32-byte range",
+    ):
+        _megamoe_config(_DSV41_FLASH_PROFILE, 8, 61696)
+
+
+def test_kernels_specialize_for_one_expert_receiving_every_rank_step() -> None:
+    # 4 ranks x 32,768 tokens may all route to one expert: its 131,072 rows
+    # pass the 17-bit receive count Petit once packed beside each expert's
+    # block base, which refused to specialize the kernels for this capacity.
+    config = _megamoe_config(_DSV41_FLASH_PROFILE, 4, 32768)
+    mega_moe = importlib.import_module("lib.moe.rocm.mega_moe")
+    adapter = mega_moe._MegaMoESolution(config._solution_id_for_tokens(32768))
+    for m64, w8 in ((False, False), (True, False), (True, True)):
+        adapter.Kernels(True, m64, w8, True)
 
 
 def test_megamoe_config_rejects_a_partial_token_block() -> None:
@@ -317,24 +354,25 @@ def test_megamoe_config_rejects_a_partial_token_block() -> None:
 
 
 def test_workspace_names_the_largest_capacity_that_fits() -> None:
-    # The DSv4.1 Flash heap at EP4 passes 32-bit offsets above 7808 rows.
+    # DSv4.1 Flash's local area at EP8 reaches 2^32 bytes above 61664 rows.
     with (
         mock.patch(
             "tokenspeed_kernel.ops.moe.gluon.dist.is_initialized", return_value=True
         ),
         mock.patch(
-            "tokenspeed_kernel.ops.moe.gluon.dist.get_world_size", return_value=4
+            "tokenspeed_kernel.ops.moe.gluon.dist.get_world_size", return_value=8
         ),
         pytest.raises(
             ValueError,
-            match="fits at most 7808 tokens per rank for dsv41_flash at EP4; got 8192",
+            match="fits at most 61664 tokens per rank for dsv41_flash at EP8; "
+            "got 61696",
         ),
     ):
-        _build_workspace(torch.device("cuda", 0), _DSV41_FLASH_PROFILE, 8192)
+        _build_workspace(torch.device("cuda", 0), _DSV41_FLASH_PROFILE, 61696)
 
 
 def test_capacity_search_propagates_errors_other_than_the_heap_size() -> None:
-    # Only a workspace past 32-bit offsets means "does not fit".
+    # Only a workspace area past one buffer resource's range means "does not fit".
     with (
         mock.patch(
             "tokenspeed_kernel.ops.moe.gluon._megamoe_config",
