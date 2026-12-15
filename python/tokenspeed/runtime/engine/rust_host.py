@@ -51,6 +51,7 @@ from __future__ import annotations
 import faulthandler
 import functools
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -63,6 +64,7 @@ from dataclasses import dataclass
 from multiprocessing import Pipe
 from multiprocessing.connection import Connection
 from multiprocessing.reduction import ForkingPickler
+from pathlib import Path
 
 import msgspec
 import torch
@@ -396,6 +398,35 @@ class HostProcess:
             self._popen.kill()
 
 
+_THP_ROOT = Path("/sys/kernel/mm/transparent_hugepage")
+
+
+def _thp_policy(path: Path) -> str:
+    """Return the active, bracketed THP policy from a Linux sysfs policy file."""
+    # Example sysfs content: "always [madvise] never".
+    (mode,) = re.findall(r"\[(\w+)\]", path.read_text())
+    return mode
+
+
+def _large_thp_enabled() -> bool:
+    """Whether Linux allows anonymous PMD-sized THP of at least 512 MiB."""
+    try:
+        pmd_bytes = int((_THP_ROOT / "hpage_pmd_size").read_text())
+        if pmd_bytes < (512 << 20):
+            return False
+        per_size = _THP_ROOT / f"hugepages-{pmd_bytes // 1024}kB" / "enabled"
+        try:
+            policy = _thp_policy(per_size)
+        except FileNotFoundError:  # Older kernels have only the global policy.
+            policy = "inherit"
+        if policy == "inherit":
+            policy = _thp_policy(_THP_ROOT / "enabled")
+        return policy in ("always", "madvise")
+    except (OSError, ValueError):
+        # Leave the allocator alone when sysfs is unavailable or unrecognized.
+        return False
+
+
 def start_rust_host(
     binary: str,
     server_args: ServerArgs,
@@ -457,6 +488,12 @@ def start_rust_host(
             # Set each native writer's fallback before the host initializes logging.
             level = server_args.log_level.lower()
             host_env = os.environ.copy()
+            # Set the default before PyTorch and the Rust host load mimalloc.
+            if (
+                not any(k.upper() == "MIMALLOC_ALLOW_THP" for k in host_env)
+                and _large_thp_enabled()
+            ):
+                host_env["MIMALLOC_ALLOW_THP"] = "0"
             if host_env.get("LD_PRELOAD"):
                 # Nested allocator contexts can repeat an inherited hook. Preserve
                 # library order without changing the parent's environment.
@@ -708,10 +745,8 @@ class HostConfig:
         spec_num_steps: Draft steps per verify, 0 without speculation.
         cache_state_group_ids: The state-family cache groups.
         log_spec_accept_lengths: ``TOKENSPEED_LOG_SPEC_ACCEPT_LENGTHS``.
-        finish_log: This rank logs each request's finish line: the
-            attention-TP group's first rank.
-        log_request_stats: ``--enable-log-request-stats``: the finish line is
-            the request's timing summary.
+        log_request_stats: Include detailed request statistics in the finish
+            event when ``--enable-log-request-stats`` is set.
         kv_events: This rank's scheduler records and drains KV cache events:
             the attention-TP group's first rank on the first pipeline stage
             when ``--kv-events-config`` enables a publishing backend (``None``
@@ -732,7 +767,8 @@ class HostConfig:
             from; else None.
         disk_metrics: This rank reports the Disk tier's metrics: with the
             tier and ``--enable-metrics``.
-        attn_tp_rank: This rank's attention-TP rank, an L3 metrics label.
+        attn_tp_rank: This rank's attention-TP rank. Rank zero emits request
+            lifecycle logs and sampled request traces for the group.
         engine_role: ``--disaggregation-mode``, an L3 metrics label.
         eplb: With ``--enable-eplb``, the rebalance's settings; else None.
         epd_receive_enabled: An EPD prefill node: requests whose images an encode
@@ -797,7 +833,6 @@ class HostConfig:
     spec_num_steps: int
     cache_state_group_ids: tuple[str, ...]
     log_spec_accept_lengths: bool
-    finish_log: bool
     log_request_stats: bool
     kv_events: bool
     kv_events_publisher: KVEventsConfig | None
@@ -2054,7 +2089,6 @@ class HostBootstrap:
                 spec_num_steps=specs.spec_num_steps,
                 cache_state_group_ids=tuple(specs.cache_state_group_ids),
                 log_spec_accept_lengths=envs.TOKENSPEED_LOG_SPEC_ACCEPT_LENGTHS.get(),
-                finish_log=attn_tp_rank == 0,
                 log_request_stats=server_args.enable_log_request_stats,
                 kv_events=kv_events,
                 kv_events_publisher=kv_events_publisher,

@@ -49,6 +49,7 @@ from tokenspeed.runtime.distributed.comm_backend import (
     Group,
     get_global_backend,
 )
+from tokenspeed.runtime.distributed.comm_backend.base import PeerScores
 from tokenspeed.runtime.distributed.comm_backend.projection import (
     ProjectionSpec,
     ProjectionWorkspace,
@@ -470,6 +471,26 @@ def all_reduce_mhc_norm(
     )
 
 
+def defers_all_reduce_to_mhc_post() -> bool:
+    """Whether a deferred producer all-reduce completes in all_reduce_mhc_post.
+
+    See ``CommBackend.defers_all_reduce_to_mhc_post``.
+    """
+    return get_global_backend().defers_all_reduce_to_mhc_post()
+
+
+def supports_all_reduce_mhc_post(x: torch.Tensor, group: Group) -> bool:
+    """Select all_reduce_mhc_post before scheduling the producer's all-reduce.
+
+    ``x`` describes the producer's anticipated [T, H] output. When this
+    returns True, the producer leaves the reduction to its consumer's
+    ``all_reduce_mhc_post``. Its output may be in ``acquire_all_reduce_outputs``
+    memory (the prepared reduction) or in ordinary memory, optionally with an
+    ``addend`` (a reduction that reads the partial locally).
+    """
+    return get_global_backend().supports_all_reduce_mhc_post(x, group)
+
+
 def all_reduce_mhc_post(
     tensor: torch.Tensor,
     residual: torch.Tensor,
@@ -477,15 +498,18 @@ def all_reduce_mhc_post(
     comb: torch.Tensor,
     group: Group,
     backend: CommBackend | None = None,
+    addend: torch.Tensor | None = None,
 ) -> torch.Tensor | None:
     """Fused all-reduce + hc=4 mHC post, or None if the backend has none.
 
     See ``CommBackend.all_reduce_mhc_post``. On None nothing has run, and the
-    caller reduces ``tensor`` and applies the post itself.
+    caller reduces ``tensor`` (plus ``addend``) and applies the post itself.
     """
     if backend is None:
         backend = get_global_backend()
-    return backend.all_reduce_mhc_post(tensor, residual, post, comb, group)
+    if addend is None:
+        return backend.all_reduce_mhc_post(tensor, residual, post, comb, group)
+    return backend.all_reduce_mhc_post(tensor, residual, post, comb, group, addend)
 
 
 def prepare_all_reduce_lane(
@@ -537,6 +561,7 @@ def prepare_small_exchange(
     group: Group,
     cap_bytes: int,
     float_cap_bytes: int,
+    score_cap_bytes: int,
     timeout_ns: int,
     backend: CommBackend | None = None,
 ) -> bool:
@@ -554,6 +579,8 @@ def prepare_small_exchange(
         cap_bytes: Largest per-rank payload the exchange serves, a multiple of 16.
         float_cap_bytes: Largest per-rank float-word gather it serves, a
             multiple of 16, or 0 for none.
+        score_cap_bytes: Largest :func:`owned_scores` region it lends, a
+            multiple of 16, or 0 for none.
         timeout_ns: Bound of every in-kernel wait for a peer.
         backend: Backend to prepare, or ``None`` for the global backend.
 
@@ -562,7 +589,61 @@ def prepare_small_exchange(
     """
     if backend is None:
         backend = get_global_backend()
-    return backend.prepare_small_exchange(group, cap_bytes, float_cap_bytes, timeout_ns)
+    return backend.prepare_small_exchange(
+        group, cap_bytes, float_cap_bytes, score_cap_bytes, timeout_ns
+    )
+
+
+def owned_scores(
+    nbytes: int, group: Group, backend: CommBackend | None = None
+) -> PeerScores | None:
+    """A region of ``nbytes`` per rank that every rank of ``group`` reads in
+    place, as this rank's bytes and every rank's region address, or None
+    where the backend lends none (see ``CommBackend.owned_scores``)."""
+    if backend is None:
+        backend = get_global_backend()
+    return backend.owned_scores(nbytes, group)
+
+
+def reserve_pull_exchange(
+    group: Group, max_bytes: int, backend: CommBackend | None = None
+) -> None:
+    """Reserve what :func:`prepare_pull_exchange` takes for ``group``; call
+    before the backend's shared buffers exist (the communication
+    preparation's first collective creates them)."""
+    if backend is None:
+        backend = get_global_backend()
+    backend.reserve_pull_exchange(group, max_bytes)
+
+
+def prepare_pull_exchange(
+    group: Group, max_bytes: int, backend: CommBackend | None = None
+) -> bool:
+    """Prepare ``group``'s exchange of lent inputs before graph capture.
+
+    Inputs of up to ``max_bytes`` per rank that :func:`acquire_exchange_input`
+    lends are then pulled in place, in one hop, by :func:`all_gather_single`
+    and even :func:`all_to_all_single` (see :func:`lends_exchange_input`).
+    Collective: every rank of ``group`` calls in the same order with the same
+    arguments, after :func:`reserve_pull_exchange`.
+
+    Returns:
+        Whether the group lends inputs of ``max_bytes``.
+    """
+    if backend is None:
+        backend = get_global_backend()
+    return backend.prepare_pull_exchange(group, max_bytes)
+
+
+def lends_exchange_input(
+    nbytes: int, group: Group, backend: CommBackend | None = None
+) -> bool:
+    """Whether :func:`acquire_exchange_input` of ``nbytes`` lends storage the
+    group's exchanges pull in place: a producer that writes elsewhere copies
+    into it only then. Host values only, alike on every rank of ``group``."""
+    if backend is None:
+        backend = get_global_backend()
+    return backend.lends_exchange_input(nbytes, group)
 
 
 def prepare_broadcast(

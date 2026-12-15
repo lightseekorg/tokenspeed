@@ -692,6 +692,14 @@ though they compile once per tile, not per shape: their route was measured
 only inside captured graphs, so eager calls after the mark keep cuBLASLt
 (`tokenspeed-kernel/python/tokenspeed_kernel/ops/gemm/README.md`).
 
+Host allocator stalls can propagate across ranks too. On Linux, `khugepaged`
+can repeatedly rebuild large transparent huge pages in a mimalloc arena as
+the allocator releases and reuses parts of it. A page fault on the control
+or forward thread can then wait for the address space lock and delay the next
+round. PyTorch and the Rust host can each embed mimalloc, so the launcher
+[sets the rank's allocator policy](../configuration/scheduler-memory.md#host-transparent-huge-pages)
+before either library loads.
+
 A full garbage collection is a stall of the same kind, for every Python
 thread of the process at once. Startup leaves millions of long-lived Python
 objects behind (modules, parameters, captured graphs, kernel caches), and
@@ -1285,8 +1293,10 @@ thread in a collective the trainer drives or an SDK read; a DP peer that had
 not yet dequeued its copy would keep looping and wait for this rank in the
 per-round agreement, a deadlock. One operation completes per round. Before a
 weight load's cache flush and load, the replica MIN-reduces each rank's device
-prerequisites (weights resident, KV released under discard, an SDK update
-under discard): a refusal on any rank means no rank flushes or loads, so a
+prerequisites (model admission, weights resident, KV released under discard,
+an SDK update under discard). Admission checks the same outermost causal LMs
+as the update session, including those inside multimodal wrappers.
+A refusal on any rank means no rank flushes or loads, so a
 ready rank never enters a loading collective its peer skips, and every rank's
 weights and caches stay untouched for a retry. A refused cache flush likewise
 loads nothing. After the load the replica MIN-reduces its result before the

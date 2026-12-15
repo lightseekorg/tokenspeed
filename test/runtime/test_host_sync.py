@@ -346,3 +346,107 @@ def test_arena_copy_block_byte_ranges_host_region_allows_host_sync(
     assert host_buf[2 * page_bytes : 3 * page_bytes].eq(29).all()
     torch.cuda.set_sync_debug_mode(0)
     assert dev_buf[2 * page_bytes : 3 * page_bytes].eq(17).all()
+
+
+@requires_cuda
+def test_arena_clear_and_release_host_storage_allow_host_sync(
+    monkeypatch, sync_debug_off
+):
+    from types import SimpleNamespace
+
+    from tokenspeed_kernel.ops.kvcache import zero_byte_ranges
+
+    from tokenspeed.runtime.layers.attention.kv_cache.arena import CacheArena
+
+    side_stream = torch.cuda.Stream()
+    offload_syncs = 0
+    offload_clears = 0
+    released_calls = 0
+
+    def sync_offload() -> None:
+        nonlocal offload_syncs
+        side_stream.synchronize()
+        offload_syncs += 1
+
+    def clear_offload() -> None:
+        nonlocal offload_clears
+        offload_clears += 1
+
+    class _FakeHostBacking:
+        def __init__(self) -> None:
+            self._released = False
+
+        def release(self, *, synchronized: bool = False) -> None:
+            nonlocal released_calls
+            assert synchronized is True
+            self._released = True
+            released_calls += 1
+
+    arena = CacheArena.__new__(CacheArena)
+    arena.device = "cuda"
+    arena._host_numa_node = None
+    arena._registered_host_regions = {"p_host": _FakeHostBacking()}
+    arena.offload = SimpleNamespace(synchronize=sync_offload, clear=clear_offload)
+    dev_buf = torch.full((256,), 7, dtype=torch.uint8, device="cuda")
+    host_buf = torch.full((256,), 9, dtype=torch.uint8, device="cpu", pin_memory=True)
+    arena.regions = {"p_dev": dev_buf, "p_host": host_buf}
+    # Warm Triton binary load before arming data-plane sync debug, mirroring serving startup.
+    zero_byte_ranges(dev_buf, [(0, dev_buf.nbytes)], device="cuda")
+    dev_buf.fill_(7)
+    torch.cuda.synchronize()
+
+    monkeypatch.setenv("TOKENSPEED_DATA_PLANE_SYNC_DEBUG", "error")
+    device_module.arm_data_plane_sync_debug("cuda")
+    assert torch.cuda.get_sync_debug_mode() == 2
+
+    arena.clear()
+    assert torch.cuda.get_sync_debug_mode() == 2
+    assert offload_syncs == 1
+    assert offload_clears == 1
+    assert host_buf.eq(0).all()
+
+    arena.release_host_storage(synchronized=False)
+    assert torch.cuda.get_sync_debug_mode() == 2
+    assert offload_syncs == 2
+    assert released_calls == 1
+    torch.cuda.set_sync_debug_mode(0)
+    assert dev_buf.eq(0).all()
+
+
+def test_arena_clear_zeros_host_written_after_restore_unless_explicitly_fresh(
+    monkeypatch,
+):
+    from tokenspeed.runtime.layers.attention.kv_cache import arena as arena_mod
+
+    class _FakeHostBacking:
+        def __init__(self) -> None:
+            self._released = True
+
+    def fake_restore(released, *, numa_node=None):
+        restored = set()
+        for region_id, backing in released:
+            backing._released = False
+            restored.add(region_id)
+        return restored
+
+    monkeypatch.setattr(arena_mod, "restore_registered_host_buffers", fake_restore)
+
+    arena = arena_mod.CacheArena.__new__(arena_mod.CacheArena)
+    arena.device = "cpu"
+    arena._host_numa_node = None
+    arena._registered_host_regions = {"p_host": _FakeHostBacking()}
+    arena.offload = None
+    host_buf = torch.zeros(64, dtype=torch.uint8, device="cpu")
+    arena.regions = {"p_host": host_buf}
+
+    # Restore, then write before clear(): clear() without freshly_restored_host_regions must zero.
+    restored = arena.restore_host_storage()
+    assert restored == {"p_host"}
+    host_buf.fill_(42)
+    arena.clear()
+    assert host_buf.eq(0).all()
+
+    # Passing freshly_restored_host_regions skips redundant CPU zeroing for already-zeroed pages.
+    host_buf.fill_(13)
+    arena.clear(freshly_restored_host_regions=restored)
+    assert host_buf.eq(13).all()

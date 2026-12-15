@@ -308,7 +308,7 @@ def test_dsa_index_candidates_table_width():
         table = torch.zeros(rows, cols, dtype=torch.int32, device=DEVICE)
         table[: base.shape[0], : base.shape[1]] = base
         pages, positions, lengths = ic.compact_index_pages(
-            table, requests, causal, page
+            table, requests, causal, page, query_group_size=1
         )
         want = torch_dsa_compact_index_pages(
             table.cpu(), requests.cpu(), causal.cpu(), page
@@ -353,12 +353,14 @@ def test_dsa_index_candidates_table_width():
             scores, torch.where(live, score, -float("inf")), rtol=0, atol=0
         )
 
-    # _compact buckets the column range to a power of two; stay in one bucket.
     run(16, 3)
     run(9, 4)
-    with assert_no_triton_compile(ic._compact, ic._mask_scores, ic._gather_candidates):
-        for cols, rows in ((10, 3), (11, 5), (13, 6), (15, 3)):
+    with assert_no_triton_compile(
+        ic._compact_bounded, ic._mask_scores, ic._gather_candidates
+    ):
+        for cols, rows in ((10, 3), (11, 5), (13, 6), (15, 3), (17, 4), (33, 3)):
             run(cols, rows)
+        run(1025, 5)
 
 
 def test_dsa_mark_forced_logits_width():

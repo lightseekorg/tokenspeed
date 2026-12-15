@@ -25,6 +25,7 @@ from __future__ import annotations
 import math
 import mmap
 from collections.abc import Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from contextlib import nullcontext
 
 import numpy as np
@@ -197,7 +198,6 @@ class CacheArena:
         self.offload: SparseKVOffload | None = None
         self.regions: dict[str, torch.Tensor] = {}
         self._registered_host_regions: dict[str, _RegisteredHostBuffer] = {}
-        self._freshly_restored_host_regions: set[str] = set()
         # Device history regions and SparseKVOffload's GPU hot/metadata buffers
         # live in the memory saver's kv_cache pool; pinned Host regions (sparse
         # offload history) are allocated outside the CUDA VMM pool and, when
@@ -867,10 +867,12 @@ class CacheArena:
         if not self._registered_host_regions:
             return
         if not synchronized:
-            self.synchronize()
-            if torch.device(self.device).type == "cuda":
-                torch.cuda.synchronize(self.device)
-        self._freshly_restored_host_regions.clear()
+            with allow_host_sync(
+                "drain GPU writers before releasing registered Host KV pages"
+            ):
+                self.synchronize()
+                if torch.device(self.device).type == "cuda":
+                    torch.cuda.synchronize(self.device)
         for backing in self._registered_host_regions.values():
             backing.release(synchronized=True)
 
@@ -883,11 +885,7 @@ class CacheArena:
         ]
         if not released:
             return set()
-        restored = restore_registered_host_buffers(
-            released, numa_node=self._host_numa_node
-        )
-        self._freshly_restored_host_regions.update(restored)
-        return restored
+        return restore_registered_host_buffers(released, numa_node=self._host_numa_node)
 
     def release_probe_storage(self) -> None:
         """Discard a quiesced startup probe arena before allocating its replacement.
@@ -908,29 +906,40 @@ class CacheArena:
                 buffer.untyped_storage().resize_(0)
 
     @torch.no_grad()
-    def clear(self) -> None:
+    def clear(
+        self,
+        *,
+        freshly_restored_host_regions: AbstractSet[str] = frozenset(),
+    ) -> None:
         """Zero the arena after sleep/wake remaps its storage.
 
         Exactly one owner, so callers may fan this out over every compute
         view without double-clearing or needing a "views skip" rule. Any
         registered Host regions released across sleep are re-faulted as
-        zeroed NUMA-local pages and re-pinned first; remaining Host regions
-        are zeroed in place, and the sparse offload's hot-pool tags and
-        replacement state are reset with them.
+        zeroed NUMA-local pages and re-pinned first; callers that already
+        restored them via :meth:`restore_host_storage` without writing in
+        between may pass those region ids in ``freshly_restored_host_regions``
+        to skip redundant CPU zeroing. Remaining Host regions are zeroed in
+        place, and the sparse offload's hot-pool tags and replacement state
+        are reset with them.
         """
-        restored_host = (
-            self.restore_host_storage() | self._freshly_restored_host_regions
-        )
-        self._freshly_restored_host_regions.clear()
-        if self.offload is not None:
-            self.offload.synchronize()
-            self.offload.clear()
+        restored_host = self.restore_host_storage() | set(freshly_restored_host_regions)
         has_unrestored_host = any(
             buffer.device.type == "cpu" and region_id not in restored_host
             for region_id, buffer in self.regions.items()
         )
-        if has_unrestored_host and torch.device(self.device).type == "cuda":
-            torch.cuda.current_stream(self.device).synchronize()
+        if self.offload is not None or (
+            has_unrestored_host and torch.device(self.device).type == "cuda"
+        ):
+            with allow_host_sync(
+                "drain offload and GPU streams before clearing host-backed KV buffers"
+            ):
+                if self.offload is not None:
+                    self.offload.synchronize()
+                if has_unrestored_host and torch.device(self.device).type == "cuda":
+                    torch.cuda.current_stream(self.device).synchronize()
+        if self.offload is not None:
+            self.offload.clear()
         for region_id, buffer in self.regions.items():
             if buffer.device.type == "cpu":
                 if region_id not in restored_host:

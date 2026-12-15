@@ -163,7 +163,8 @@ retry path until `TargetRetired` and `RELEASE(Abort)` are emitted.
 
 A reader with frozen versioned Device targets pauses new peer reads across
 holders. The scheduler suppresses new lookups and discards answered but
-unreserved peer hits before admission, recording `reader_retirement_pending`.
+unreserved peer hits before admission, recording `local_blocked` (which
+consolidates reader-side capacity and retirement blocks).
 Requests continue through local cache matching and prefill with the remaining
 capacity. In-flight reads and holder serving keep their existing lifetimes.
 Only retirement of the last frozen target enables peer reads for new requests
@@ -2526,6 +2527,12 @@ draft backends/pools, cache storage, field placement, readiness, and optional
 physical arena. The builder passes these values explicitly to PD; none are
 attached to the event loop or added to the allocation owner after construction.
 
+MSA's dense and sparse routers bind the same cache pool. The model's MSA
+component owns that cache description; the dense router receives an MHA
+compute configuration with the shared head geometry and its dense options.
+Changing that compute view never allocates a second cache or changes the
+model's storage family.
+
 `CacheRecipe` (`recipes/base.py`) is a template method: `setup_for_layers()` is
 the one place the four stages appear in order. `setup()` delegates to it with
 the complete layer window and a standalone capacity validator. A family fills in uniformly named
@@ -3681,7 +3688,10 @@ admission, eviction, prefill watermarking, and victim selection track each
 L1 mapped host pool alongside the GPU LCM pool without cross-pool candidate
 scanning, and reject unsupported GDS or Host L2 combinations explicitly.
 The group's prefix location index starts at its own parent, not at the first
-shared parent.
+shared parent. Only L1 mapped Host groups count pinned prefix entries
+incrementally so admission can read their reclaimable capacity without
+walking the index. Shared GPU and Disk groups skip this accounting. Host L2
+continues to track pins per boundary for eviction.
 The normal scheduler tables and PD transfer manifests carry the pages of
 each group, so the prefill and decode ranks may use different placements.
 Device history, hot rows and metadata fit the ordinary device budget.
@@ -3755,12 +3765,16 @@ slot reuse. Batch lifecycle hooks broadcast to child backends.
 seed flags and LRU for reused slots, preserving authoritative history and
 scheduler-owned blocks. PD transfer completion gates the first seed.
 
-**Capacity abort.** Offloading disables the retraction snapshot pool. It
-uses the scheduler's existing no-pool path: a quiescent capacity victim is
-aborted, its cache blocks and request slot return to their allocators, and
-the blocked grant can proceed in the same plan. The runtime reports a
-`CapacityAbort` finish to the client. It never suspends or resumes that request.
-Explicit snapshot capacity and forced-retraction options are rejected.
+**Retraction and capacity aborts.** Coupled offloading disables the retraction
+snapshot pool and rejects explicit snapshot capacity and forced retraction.
+With independent Host groups and a snapshot pool, the scheduler snapshots
+device-resident groups and slot state while retaining the Host pages in place.
+Restore uses copy-on-write for shared or published writable tails. Retraction
+cannot free those retained pages. On Host pressure, the scheduler prefers
+aborting a retracted holder that releases pages. See the
+[retraction policy](scheduler.md#scheduler-admission-retraction-and-restore).
+Without a snapshot pool, a capacity victim releases its blocks and slot and
+the client receives a `CapacityAbort` finish.
 
 Authoritative Host history follows the logical blocks' lifetime. The hot
 payload is a fixed allocation; releasing a request slot makes that slot's
@@ -3768,7 +3782,7 @@ partition available rather than freeing the serving arena. Before a new PD
 owner uses it, `invalidate_cache_residency` fences transfer streams and
 clears tags, seed flags, and LRU. Accepted writeback is joined to execution
 before completion, so page and slot reuse cannot race its writes. Offloaded
-arenas support neither L2/snapshot copies nor local recovery prefill.
+arenas do not support L2 transfers or local recovery prefill.
 
 The LongCat2 plugin supports PD decode with PP=1, unsplit KV rows and
 KVStore disabled, using the target router directly. Local offloaded prefill
@@ -4220,3 +4234,26 @@ row counts and payload bytes. Unsupported timing devices report no duration.
 These observations do not alter admission or retention. Full planning-attempt,
 cleaning and dependency-mutation profile spans include failed attempts; the
 committed-plan time counter alone is not total cache or scheduler CPU time.
+
+### V4.1 prefill Indexer packed-history scratch
+
+KVP Indexer history materialization may retain its packed result within one
+model forward. This is disposable execution scratch, not a prefix-cache entry
+or request state: LCM pages remain authoritative and no scratch survives a
+forward boundary or retraction. The backend clears it on pool publication,
+metadata replacement, global writes, and forward begin/end. Standalone stages
+clear it before use as well.
+
+Reuse keys are canonical owner, request index and history row count. Query
+counts and scoring-window counts are deliberately absent: ranks with no local
+queries still visit the request and participate in its first gather. Repeated
+local scoring windows reuse the same packed bytes, including page-local scales
+and the zero null page. Reindex can reuse K but still computes its own scores.
+Decode keeps its existing fixed-shape materialization and local-index paths.
+
+Retention is bounded by the packed size of one maximum-context ratio-1 history,
+charged separately to prefill KVP workspace. Eviction uses the common sequence
+of canonical request keys, with consecutive duplicate visits permitted across
+ranks. Requests larger than the reservation fail rather than silently taking
+rank-dependent fallback collectives. This requires identical owner/request
+traversal and cache invalidation on all members of the KVP group.

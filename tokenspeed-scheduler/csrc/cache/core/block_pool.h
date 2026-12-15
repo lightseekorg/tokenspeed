@@ -937,6 +937,7 @@ private:
             FatalCheck(!free_parent_ids_.empty() && free_parent_ids_.front() == location.lcm_block_id,
                        "empty LCM placement must consume the next free parent");
             FatalCheck(parent.slots == 0 && parent.occupancy == 0, "empty LCM parent must not retain child slots");
+            FatalCheck(buckets > 0, "an LCM parent binds to a registered group");
             FatalCheck(slots_per_parent <= kInlineOccupancySlots || parent.wide_occupancy != nullptr,
                        "a wide LCM parent binds without its occupancy words");
             parent.slots = slots_per_parent;

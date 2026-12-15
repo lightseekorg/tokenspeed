@@ -509,7 +509,7 @@ TEST(IndependentPoolTest, SharedShortfallSkipsLargeIdleIndependentPoolAndUsesPar
             coordinator.GroupPrefixIndex(kIndexGroup)
                 .Register(pool, gpu_blocks[static_cast<std::size_t>(i)],
                           CacheKey{.group_id = kIndexGroup, .content_hash = ContentHash{"gpu_" + std::to_string(i)}},
-                          /*access_epoch=*/static_cast<std::uint64_t>(i) + 50000, /*logical_block_index=*/i,
+                          /*access_epoch=*/50000 + static_cast<std::uint64_t>(i), /*logical_block_index=*/i,
                           CacheBoundaryKind::kChunk, nullptr, nullptr);
         }
     }
@@ -614,7 +614,7 @@ TEST(IndependentPoolTest, IndependentShortfallSkipsIdleSharedGroupsAndUsesParent
             coordinator.GroupPrefixIndex(kHostGroup)
                 .Register(pool, host_blocks[static_cast<std::size_t>(i)],
                           CacheKey{.group_id = kHostGroup, .content_hash = ContentHash{"h_" + std::to_string(i)}},
-                          /*access_epoch=*/static_cast<std::uint64_t>(i) + 100, i, CacheBoundaryKind::kChunk, nullptr,
+                          /*access_epoch=*/100 + static_cast<std::uint64_t>(i), i, CacheBoundaryKind::kChunk, nullptr,
                           nullptr);
         }
     }
@@ -756,7 +756,7 @@ TEST(IndependentPoolTest, JointShortfallStopsPreScanAtGroupShortfallAndMatchesWa
             coordinator.GroupPrefixIndex(kIndexGroup)
                 .Register(pool, gpu_blocks[static_cast<std::size_t>(i)],
                           CacheKey{.group_id = kIndexGroup, .content_hash = ContentHash{"jg_" + std::to_string(i)}},
-                          /*access_epoch=*/static_cast<std::uint64_t>(i) + 50000, i, CacheBoundaryKind::kChunk, nullptr,
+                          /*access_epoch=*/50000 + static_cast<std::uint64_t>(i), i, CacheBoundaryKind::kChunk, nullptr,
                           nullptr);
         }
     }
@@ -1568,6 +1568,117 @@ TEST(IndependentPoolTest, SegmentedLocationIndexForEachParentSliceHonorsFirstPar
 
     EXPECT_TRUE(index.ForEachParentSlice(kFirstParent, collect));
     EXPECT_EQ(visited, (std::vector<std::pair<std::int32_t, std::int32_t>>{{3, 303}, {41, 410}}));
+}
+
+TEST(IndependentPoolTest, SharedTiersKeepHostBoundaryPinsWithoutMappedHostCounts) {
+    BlockPool device(2, {1});
+    BlockPool host(2, {1});
+    BlockPool disk(2, {1});
+    BoundaryTree tree(BoundaryTree::Config{.prefix_granularity = 8,
+                                           .closed_blocks_per_page = 1,
+                                           .num_state_groups = 0,
+                                           .has_prefix_closed_groups = true,
+                                           .has_host_tier = true,
+                                           .has_disk_tier = true,
+                                           .queue_dead_candidates = true},
+                      /*checkpoints=*/nullptr);
+    PrefixCacheIndex index(0);
+    index.TrackBoundaries(tree, device, &host, &disk, /*state=*/false, /*closed=*/true);
+    const CacheKey key{.group_id = 0, .content_hash = ContentHash{"page"}, .page_offset = 0};
+    for (BlockPool* pool : {&device, &host, &disk}) {
+        CacheBlockRef block = pool->AcquireBlock(0);
+        index.Register(*pool, block, key, /*access_epoch=*/1, /*logical_block_index=*/0, CacheBoundaryKind::kChunk,
+                       /*newly_cached=*/nullptr, /*session=*/nullptr);
+        const auto* node = tree.Find(key.content_hash);
+        ASSERT_NE(node, nullptr);
+        EXPECT_THROW(index.NumTrackedPinnedEntries(*pool), std::runtime_error);
+        EXPECT_EQ(index.NumPinnedEntries(*pool), 1);
+        EXPECT_EQ(node->PinnedHostEntries(), pool == &host ? 1 : 0);
+
+        CacheBlockRef hit = index.Find(*pool, key);
+        ASSERT_TRUE(hit);
+        block.reset();
+        EXPECT_EQ(node->PinnedHostEntries(), pool == &host ? 1 : 0);
+        hit.reset();
+        EXPECT_EQ(node->PinnedHostEntries(), 0);
+        EXPECT_EQ(index.NumPinnedEntries(*pool), 0);
+    }
+}
+
+TEST(IndependentPoolTest, PrefixCacheIndexTracksPinnedEntryCountAcrossPinLifecycle) {
+    BlockPool pool{/*num_lcm_blocks=*/4, {1}};
+    pool.RegisterL1MappedHostGroup(kHostGroup, /*usable_blocks=*/8);
+    {
+        PrefixCacheIndex index(kHostGroup);
+        const auto make_key = [](std::string_view name) {
+            return CacheKey{.group_id = kHostGroup, .content_hash = ContentHash{name}, .page_offset = 0};
+        };
+        // The O(1) tracked count must always equal the exact owner walk.
+        const auto pinned = [&] {
+            EXPECT_EQ(index.NumTrackedPinnedEntries(pool), index.NumPinnedEntries(pool));
+            return index.NumTrackedPinnedEntries(pool);
+        };
+
+        EXPECT_EQ(pinned(), 0);
+
+        // Registering keeps the entry pinned until the caller's ref drops.
+        CacheBlockRef a = pool.AcquireBlock(kHostGroup);
+        ASSERT_TRUE(a);
+        index.Register(pool, a, make_key("a"), /*access_epoch=*/1, /*logical_block_index=*/0, CacheBoundaryKind::kChunk,
+                       /*newly_cached=*/nullptr, /*session=*/nullptr);
+        EXPECT_EQ(pinned(), 1);
+
+        // Deduplicating an already-pinned entry does not double count.
+        CacheBlockRef a_dup = pool.AcquireBlock(kHostGroup);
+        ASSERT_TRUE(a_dup);
+        index.Register(pool, a_dup, make_key("a"), /*access_epoch=*/2, /*logical_block_index=*/0,
+                       CacheBoundaryKind::kChunk,
+                       /*newly_cached=*/nullptr, /*session=*/nullptr);
+        EXPECT_EQ(pinned(), 1);
+
+        a.reset();
+        EXPECT_EQ(pinned(), 1);
+        a_dup.reset();
+        EXPECT_EQ(pinned(), 0);
+
+        // Find() pins an unpinned entry and decrements once released.
+        {
+            CacheBlockRef found = index.Find(pool, make_key("a"));
+            ASSERT_TRUE(found);
+            EXPECT_EQ(pinned(), 1);
+            CacheBlockRef found2 = index.Find(pool, make_key("a"));
+            ASSERT_TRUE(found2);
+            EXPECT_EQ(pinned(), 1);
+        }
+        EXPECT_EQ(pinned(), 0);
+
+        // Relocate preserves pinned accounting across the block swap.
+        CacheBlockRef b = pool.AcquireBlock(kHostGroup);
+        ASSERT_TRUE(b);
+        const CacheBlockLocation old_loc = b->Location();
+        index.Register(pool, b, make_key("b"), /*access_epoch=*/3, /*logical_block_index=*/1, CacheBoundaryKind::kChunk,
+                       /*newly_cached=*/nullptr, /*session=*/nullptr);
+        EXPECT_EQ(pinned(), 1);
+        {
+            CacheBlockRef moved = pool.AcquireBlock(kHostGroup);
+            ASSERT_TRUE(moved);
+            index.Relocate(pool, old_loc, moved);
+            EXPECT_EQ(pinned(), 1);
+            b.reset();
+            EXPECT_EQ(pinned(), 1);
+        }
+        EXPECT_EQ(pinned(), 0);
+
+        // Invalidate while pinned cleanly decrements the counter without underflow on later release.
+        CacheBlockRef held = index.Find(pool, make_key("b"));
+        ASSERT_TRUE(held);
+        EXPECT_EQ(pinned(), 1);
+        EXPECT_TRUE(index.Invalidate(pool, make_key("b")));
+        EXPECT_EQ(index.NumTrackedPinnedEntries(pool), 0);
+        held.reset();
+        EXPECT_EQ(pinned(), 0);
+        index.Invalidate(pool);
+    }
 }
 
 TEST(IndependentPoolTest, RejectsNonZeroSnapshotHostPackingForL1MappedHostGroup) {
