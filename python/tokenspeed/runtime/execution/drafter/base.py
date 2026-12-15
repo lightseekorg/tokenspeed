@@ -129,6 +129,13 @@ class BaseDrafter:
     supports_speculative_sampling = False
     supports_dp_local_graph: bool = False
 
+    @property
+    def root_verify_decodes(self) -> bool:
+        """Whether the target decodes a one-row verify's linear-attention
+        state in place, its root always accepted (EAGLE-Harness W=0
+        rounds)."""
+        return False
+
     # Whether the recorded q is DFlash2's sparse ``RuntimeStates.future_draft_q``
     # instead of the dense ``RuntimeStates.draft_probs`` rows.
     records_sparse_draft_q = False
@@ -399,6 +406,13 @@ class BaseDrafter:
         """
         return nullcontext()
 
+    def target_forward_outputs(
+        self, ctx: ForwardContext, logits_output: LogitsProcessorOutput
+    ) -> LogitsProcessorOutput:
+        """The target forward's outputs as sampling reads them, after
+        ``target_forward_context`` restored ``ctx``. Default: unchanged."""
+        return logits_output
+
     def verify_candidates(self) -> torch.Tensor:
         """Return the live ``[num_decodes, spec_num_tokens]`` packed-verify inputs.
 
@@ -533,6 +547,15 @@ class BaseDrafter:
     ) -> None:
         del admission_id
         unpack_slot_rows(self.slot_state_rows(slot), src, stream)
+
+    def on_slots_reset(self, slots: Sequence[int] | None) -> None:
+        """Called on the forward thread when ``ModelExecutor`` (re)starts
+        request slots' histories: a forward's extends (``execute_forward_op``,
+        before its own round), a PD decode landing with or without remote
+        candidates (``reset_remote_prefill_cache_lengths``), or every slot
+        (None, ``forget_served_inputs``) before a recapture. Most drafters
+        need no action."""
+        del slots
 
     @abstractmethod
     def run(

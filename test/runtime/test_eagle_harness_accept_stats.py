@@ -1,0 +1,111 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+"""EAGLE-Harness acceptance curves (CPU)."""
+
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import torch  # noqa: E402
+from ci_system.ci_register import register_cuda_ci  # noqa: E402
+
+register_cuda_ci(est_time=5, suite="runtime-1gpu")
+
+from tokenspeed.runtime.execution.drafter.eagle_harness.accept_stats import (  # noqa: E402
+    AcceptStats,
+)
+
+
+def _stats() -> AcceptStats:
+    return AcceptStats(8, [0, 1, 2, 4, 4], 4, torch.device("cpu"))
+
+
+def test_counterfactual_curve():
+    stats = _stats()
+    stats.open_round(2, extends=False)
+    stats.verify_width(8)
+    # Request 0 accepts slots 0, 2, 5; request 1 slots 0, 1 (flat indices b * 8 + slot).
+    stats.path[:2] = torch.tensor(
+        [[0, 2, 5, -1, -1, -1, -1, -1], [8, 9, -1, -1, -1, -1, -1, -1]],
+        dtype=torch.int32,
+    )
+    ranked = torch.arange(1, 9, dtype=torch.float32)
+    stats.accepted(2, 0, ranked, torch.zeros(1, dtype=torch.int32))
+    # Booked into the sums allocated with the drafter: nothing allocates here.
+    assert stats._sums[(2, 8)].data_ptr() == stats._all_sums[1, 7].data_ptr()
+    stats.open_round(2, extends=False)
+    text = stats.summary()
+    assert text.startswith("bs2 w8 1r")
+    # Width 1: 1 + 1, width 2: 1 + 2, width 4: 2 + 2, width 8: 3 + 2 (per request / 2).
+    assert "2q [1:1.000/1.000 2:1.500/2.000 4:2.000/4.000 8:2.500/8.000]" in text
+
+
+def test_skips_unclean_rounds():
+    stats = _stats()
+    flat = torch.zeros(1, dtype=torch.int32)
+    ranked = torch.ones(8)
+    # No tree drafted yet, then a prefill round: each verify sets its width,
+    # so only the round's state skips it.
+    stats.verify_width(4)
+    stats.accepted(2, 0, ranked, flat)
+    stats.open_round(2, extends=True)
+    stats.verify_width(4)
+    stats.accepted(2, 0, ranked, flat)
+    stats.open_round(3, extends=False)
+    # The round's open consumed the width: a verify that set none books nothing.
+    stats.accepted(3, 0, ranked, torch.ones(1, dtype=torch.int32))
+    assert stats.summary() == ""
+    # A batch change, then a mixed round.
+    stats.verify_width(4)
+    stats.accepted(2, 0, ranked, flat)
+    stats.accepted(3, 1, ranked, flat)
+    assert stats.summary() == ""
+    # A flat round counts, but not in the curve.
+    stats.accepted(3, 0, ranked, torch.ones(1, dtype=torch.int32))
+    assert stats.summary() == "bs4 w4 0r flat 1"
+
+
+def test_curve_reaches_a_window_of_32():
+    stats = AcceptStats(32, [0, 1], 1, torch.device("cpu"))
+    stats.open_round(1, extends=False)
+    stats.verify_width(32)
+    # Accepts slots 0, 3, 20.
+    stats.path[0] = -1
+    stats.path[0, :3] = torch.tensor([0, 3, 20], dtype=torch.int32)
+    stats.accepted(1, 0, torch.ones(32), torch.zeros(1, dtype=torch.int32))
+    text = stats.summary()
+    assert text.endswith(
+        "1q [1:1.000/1.000 2:1.000/1.000 4:2.000/1.000 8:2.000/1.000 "
+        "16:2.000/1.000 32:3.000/1.000]"
+    ), text
+
+
+def test_w0_rounds_book_time_at_width_1_and_no_curve():
+    stats = _stats()
+    flat = torch.zeros(1, dtype=torch.int32)
+    stats.open_round(2, extends=False)
+    # A W=0 round's tree (the root alone) is verified on the one-row graph.
+    stats.verify_width(1)
+    stats.path[:2] = torch.tensor([[0] + [-1] * 7, [8] + [-1] * 7], dtype=torch.int32)
+    stats.accepted(2, 0, torch.ones(8), flat)
+    stats.open_round(2, extends=False)
+    text = stats.summary()
+    assert text.startswith("bs2 w1 1r ") and text.endswith("ms")

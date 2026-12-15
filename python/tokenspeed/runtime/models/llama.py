@@ -154,6 +154,9 @@ class LlamaAttention(nn.Module):
         qkv, _ = self.qkv_proj(hidden_states)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
         attn_output = self._attn(positions, q, k, v, ctx)
+        if attn_output is None:
+            # A K/V-only draft step (ctx.draft_kv_only) has no output.
+            return None
         output, _ = self.o_proj(attn_output)
         return output
 

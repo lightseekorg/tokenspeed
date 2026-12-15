@@ -819,6 +819,12 @@ class ModelExecutor:
             draft_token_to_kv_pool=draft_token_to_kv_pool,
             draft_attn_backend=draft_attn_backend,
         )
+        # Backend-declared CUDA-graph support, AND-composed over the target
+        # and draft trees (the decode graph records the whole step, drafter
+        # loop included). Startup-time and class-attribute-driven, so every
+        # DP rank resolves the same answer.
+        graph_support = resolve_cuda_graph_support(attn_backend, draft_attn_backend)
+
         if self.config.spec_algo is not None and self._pp_is_last_stage:
             # Model-to-model wiring (shared embed/head, eagle3 capture ids)
             # already happened in create_model_runner, right after both
@@ -837,7 +843,12 @@ class ModelExecutor:
                     EagleHarness,
                 )
 
-                DrafterImpl = partial(EagleHarness, harness=config.eagle_harness)
+                # Without decode graphs every decode runs eagerly, verifying
+                # the full window.
+                harness = config.eagle_harness
+                if not graph_support.decode_graph:
+                    harness = replace(harness, eager_decode=True)
+                DrafterImpl = partial(EagleHarness, harness=harness)
             with self.memory_saver_adapter.named_region("runtime_states"):
                 self.drafter = DrafterImpl(
                     spec_num_tokens=config.spec_num_tokens,
@@ -907,33 +918,8 @@ class ModelExecutor:
                 f"per request on average, of up to {config.output_length:d}"
             )
 
-        self.tree_spec: TreeSpec | None = None
-        if config.spec_draft_tree:
-            self._init_tree_spec(max_bs)
-
-        self.grammar_runtime = create_grammar_runtime(
-            grammar_backend=config.grammar_backend,
-            disable_capturable=config.disable_capturable_grammar,
-            is_nvidia=current_platform().is_nvidia,
-            max_bs=max_bs,
-            vocab_size=config.vocab_size,
-            max_tokens_per_req=spec_num_tokens,
-            device=self.device,
-        )
-
-        # A backend that defers dense state writes completes them in the
-        # decode commit of the forward that ends a request.
-        self.attn_backend.bind_request_stop_flags(self.runtime_states.stopped)
-        # Each forward row's execution slot; padding rows hold max_bs + 1.
-        self.attn_backend.bind_execution_slots(self.input_buffers.execution_slots_buf)
-        self._configure_for_pools()
-
-        # Backend-declared CUDA-graph support, AND-composed over the target
-        # and draft trees (the decode graph records the whole step, drafter
-        # loop included). Startup-time and class-attribute-driven, so every
-        # DP rank resolves the same answer.
-        graph_support = resolve_cuda_graph_support(attn_backend, draft_attn_backend)
-
+        # Before the draft tree binds: a drafter's verify graphs read whether
+        # the target's logits come in the DP sampling layout.
         self.dp_sampling_runtime_config = setup_dp_sampling(
             model=self.model_runner.model,
             sampling_backend=self.sampling_backend,
@@ -951,6 +937,30 @@ class ModelExecutor:
         self._last_dp_sampling_route_log: (
             tuple[str, int, bool, int, int, bool, int] | None
         ) = None
+
+        self.tree_spec: TreeSpec | None = None
+        if config.spec_draft_tree:
+            # The tree state, verify inputs and the drafter's policy persist
+            # across memory saver releases, as the runtime states do.
+            with self.memory_saver_adapter.named_region("runtime_states"):
+                self._init_tree_spec(max_bs)
+
+        self.grammar_runtime = create_grammar_runtime(
+            grammar_backend=config.grammar_backend,
+            disable_capturable=config.disable_capturable_grammar,
+            is_nvidia=current_platform().is_nvidia,
+            max_bs=max_bs,
+            vocab_size=config.vocab_size,
+            max_tokens_per_req=spec_num_tokens,
+            device=self.device,
+        )
+
+        # A backend that defers dense state writes completes them in the
+        # decode commit of the forward that ends a request.
+        self.attn_backend.bind_request_stop_flags(self.runtime_states.stopped)
+        # Each forward row's execution slot; padding rows hold max_bs + 1.
+        self.attn_backend.bind_execution_slots(self.input_buffers.execution_slots_buf)
+        self._configure_for_pools()
 
         self._active_multimodal_context = None
         self._active_positions_override = None
@@ -1032,14 +1042,19 @@ class ModelExecutor:
             device=torch.device(self.device),
         )
         self.runtime_states.init_draft_trees(config.spec_num_tokens)
-        self.attn_backend.bind_tree_verify(
-            TreeVerifyInputs(
-                self.tree_spec.mask_buf,
-                config.spec_num_tokens,
-                parent=self.tree_spec.parent_buf,
-            )
+        verify_inputs = TreeVerifyInputs(
+            self.tree_spec.mask_buf,
+            config.spec_num_tokens,
+            parent=self.tree_spec.parent_buf,
+        )
+        self.attn_backend.bind_tree_verify(verify_inputs)
+        self.tree_spec.verify_inputs = verify_inputs
+        self.tree_spec.root_verify_supported = (
+            self.attn_backend.root_verify_decode_supported()
         )
         self.drafter.bind_tree(self.tree_spec)
+        if self.drafter.root_verify_decodes:
+            self.attn_backend.set_root_verify_decode(True)
 
     def _compact_accepted_tree(
         self, bs: int, logits_output: LogitsProcessorOutput
@@ -1105,6 +1120,8 @@ class ModelExecutor:
         self.runtime_states.reset_states(
             slots, torch.zeros_like(slots, dtype=torch.int32)
         )
+        if self.drafter is not None:
+            self.drafter.on_slots_reset(None)
         # Reset execution slots after the last fill so capture dummy forwards
         # never read served slots.
         self.device_module.current_stream(self.device).wait_stream(
@@ -2399,6 +2416,7 @@ class ModelExecutor:
         else:
             with self.drafter.target_forward_context(ctx):
                 logits_output = self._run_target_forward(ctx)
+            logits_output = self.drafter.target_forward_outputs(ctx, logits_output)
 
         if self.config.pp_size > 1 and not self._pp_is_last_stage:
             # Mid-pipeline stage: the model returned the boundary bundle, not
@@ -3040,10 +3058,12 @@ class ModelExecutor:
         num_extends = forward_op.num_extends()
         if num_extends <= 0:
             return
+        slots = forward_op.request_pool_indices[:num_extends]
         rows = self._write_valid_cache_lengths(
-            forward_op.request_pool_indices[:num_extends],
-            forward_op.prefill_lengths[:num_extends],
+            slots, forward_op.prefill_lengths[:num_extends]
         )
+        if self.drafter is not None:
+            self.drafter.on_slots_reset(slots)
         self.attn_backend.reset_request_workspace(rows, stream=self.execution_stream)
 
     def _write_valid_cache_lengths(self, pool_indices, lengths) -> torch.Tensor:
@@ -3117,6 +3137,8 @@ class ModelExecutor:
                 ),
             )
         num_extends = forward_op.num_extends()
+        if num_extends > 0 and self.drafter is not None:
+            self.drafter.on_slots_reset(forward_op.request_pool_indices[:num_extends])
         packed_extend = num_extends > 0 and uses_packed_prefill_metadata(self.device)
         if not packed_extend:
             self._reset_valid_cache_length(forward_op)

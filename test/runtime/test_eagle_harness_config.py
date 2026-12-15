@@ -21,6 +21,7 @@
 """EAGLE-Harness server arguments: the trees and chains it serves and the
 settings it refuses."""
 
+import json
 import os
 import sys
 import tempfile
@@ -37,13 +38,16 @@ from ci_system.ci_register import register_cuda_ci
 register_cuda_ci(est_time=2, suite="runtime-1gpu", exclusive_group="process-groups")
 
 from tokenspeed.runtime.execution.drafter.eagle_harness.config import (
+    DEFAULT_TREE_VERIFY_WINDOW,
     _routes_experts,
     chain_table_width,
     chain_width_table,
     check_cost_tp_size,
+    cost_data_verify_width,
     decode_graph_floors,
     first_rank_value,
 )
+from tokenspeed.runtime.execution.drafter.eagle_harness.cost import max_batch_size
 from tokenspeed.runtime.utils.server_args import ServerArgs
 
 
@@ -110,7 +114,11 @@ class TestEagleHarnessConfig:
             (("EAGLE4", 2, 65, 64), harness, "2..64 steps"),
             (("EAGLE4", 2, 33, 64), harness, "for at most 32 steps"),
             (("EAGLE4", 3, 6, 16), harness, "1, 2, 4 or 8"),
-            (tree, {**harness, "max_num_seqs": 80}, "serve at most 32"),
+            (
+                tree,
+                {**harness, "max_num_seqs": max_batch_size("high_intensity") + 1},
+                f"serve at most {max_batch_size('high_intensity')}",
+            ),
             (("EAGLE4", 1, 16, 16), chain, "at most 15 steps"),
             # Chain cost data covers widths up to 16 whatever the chain serving it verifies.
             (
@@ -136,6 +144,37 @@ class TestEagleHarnessConfig:
                 pytest.raises(ValueError, match=message),
             ):
                 self._resolve_tree(algorithm, topk, steps, nodes, **overrides)
+
+    def test_sampled_tree_rows_bound(self, monkeypatch):
+        """A sampled round draws children for at most 1024 rows per depth
+        (requests * topk, the draft noise key's row bits): refused above
+        it, whatever the platform's tree cap."""
+        import tokenspeed.runtime.execution.drafter.eagle_harness.config as config
+
+        # AMD CDNA's tree cap, so the bound binds on every platform.
+        monkeypatch.setattr(config, "max_batch_size", lambda intensity: 256)
+        harness = {"speculative_exec_mode": 0, "speculative_data_path": "/cost/data"}
+        sampled = {
+            **harness,
+            "enable_speculative_sampling": True,
+            "sampling_backend": "flashinfer",
+        }
+        # Both builds' noise key holds the row in 10 bits.
+        assert config.sampled_max_rows() == 1024
+        for topk, steps, nodes in ((8, 13, 64), (4, 12, 16)):
+            seqs = config.sampled_max_rows() // topk  # 128 at top-k 8, 256 at 4
+            sa = self._resolve_tree(
+                "EAGLE4", topk, steps, nodes, **sampled, max_num_seqs=seqs
+            )
+            assert sa.enable_speculative_sampling and sa.max_num_seqs == seqs
+            if seqs < 256:
+                with pytest.raises(ValueError, match=r"must be <= 1024, got 129 \* 8"):
+                    self._resolve_tree(
+                        "EAGLE4", topk, steps, nodes, **sampled, max_num_seqs=seqs + 1
+                    )
+        # Greedy trees draw no noise.
+        sa = self._resolve_tree("EAGLE4", 8, 13, 64, **harness, max_num_seqs=256)
+        assert sa.max_num_seqs == 256
 
     def test_eagle_harness_chain_width_table(self, subtests):
         chain = {
@@ -227,6 +266,52 @@ class TestEagleHarnessConfig:
         # A ladder above --max-num-seqs ends at it.
         ladder = floors(cudagraph_capture_sizes=[1, 32, 128])
         assert ladder == {1: 0, 32: 1, 63: 32, 64: 63}
+
+    def test_tree_verify_window_default(self, tmp_path):
+        """An EAGLE-Harness tree without --speculative-num-draft-tokens
+        verifies up to 32, limited by its tree and its cost data; an explicit
+        window always wins."""
+        harness = {
+            "speculative_exec_mode": 0,
+            "speculative_data_path": str(tmp_path),
+            "max_num_seqs": 4,
+        }
+
+        def tree(topk=4, steps=12, nodes=None, **overrides):
+            return self._resolve_tree(
+                "EAGLE4", topk, steps, nodes, **{**harness, **overrides}
+            )
+
+        assert DEFAULT_TREE_VERIFY_WINDOW == 32
+        # No cost data yet (or unreadable): the default.
+        assert cost_data_verify_width(str(tmp_path)) is None
+        assert tree().speculative_num_draft_tokens == 32
+        # The user's window wins, narrower or wider.
+        assert tree(nodes=16).speculative_num_draft_tokens == 16
+        assert tree(nodes=48).speculative_num_draft_tokens == 48
+        # A tree of fewer nodes: 1 + 2 + (2 - 1) * 2 * 2 = 7.
+        assert tree(topk=2, steps=2).speculative_num_draft_tokens == 7
+
+        def cost(widths):
+            for bs in (1, 8):
+                d = tmp_path / "cost" / f"bs_{bs}" / "model_llm"
+                d.mkdir(parents=True, exist_ok=True)
+                (d / "model_interval_0.json").write_text(
+                    json.dumps({"index": [w - 1 for w in widths]})
+                )
+
+        # Cost data measured to 16 serves window 16; to 32, window 32.
+        cost([1, 4, 8, 16])
+        assert cost_data_verify_width(str(tmp_path)) == 16
+        assert tree().speculative_num_draft_tokens == 16
+        assert tree(nodes=32).speculative_num_draft_tokens == 32
+        # Exec mode 2 measures into the run directory: not limited by it.
+        assert tree(speculative_exec_mode=2).speculative_num_draft_tokens == 32
+        cost([1, 4, 8, 16, 32])
+        assert tree().speculative_num_draft_tokens == 32
+        # Other trees still need their node budget.
+        with pytest.raises(ValueError, match="node budget"):
+            self._resolve_tree("EAGLE3", 4, 5, None)
 
     def test_moe_targets(self):
         # Dense variants of some configs set the expert counts to None.

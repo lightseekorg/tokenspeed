@@ -35,6 +35,7 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.cost import (
     max_batch_size,
     measured_batch_sizes,
 )
+from tokenspeed.runtime.execution.drafter.eagle_harness.verify_caps import target_key
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.configs.model_config import ModelConfig
@@ -46,8 +47,11 @@ __all__ = [
     "EagleHarnessConfig",
     "chain_table_width",
     "chain_width_table",
+    "DEFAULT_TREE_VERIFY_WINDOW",
     "check_chain_cost_domain",
+    "cost_data_verify_width",
     "decode_graph_floors",
+    "default_tree_verify_window",
     "first_rank_value",
     "load_run_config",
     "validate_server_args",
@@ -185,6 +189,11 @@ class EagleHarnessConfig:
     max_requests: int
     # (padded batch, floor) per decode graph: it serves floor + 1 to padded batch live requests.
     decode_graph_floors: tuple[tuple[int, int], ...]
+    # The target's (model_type, hidden size, layers), keying its default verify caps.
+    target: tuple = ()
+    # No decode graph (--enforce-eager, or a backend without decode graphs):
+    # every verify forwards the full window.
+    eager_decode: bool = False
 
     @classmethod
     def from_server_args(
@@ -204,6 +213,8 @@ class EagleHarnessConfig:
             chain_width_table=chain_width_table(server_args),
             max_requests=server_args.max_num_seqs,
             decode_graph_floors=decode_graph_floors(server_args),
+            target=target_key(model_config.hf_text_config),
+            eager_decode=server_args.enforce_eager,
         )
 
 
@@ -319,6 +330,59 @@ def check_chain_measure_shape(num_steps: int, num_draft_tokens: int) -> None:
         )
 
 
+def sampled_max_rows() -> int:
+    """Most rows a sampled round draws children for at one depth (requests *
+    topk), as the platform's ``eagle_harness_sample_children`` declares."""
+    from tokenspeed_kernel.ops.sampling.eagle_harness import (
+        eagle_harness_sampled_max_rows,
+    )
+
+    return eagle_harness_sampled_max_rows()
+
+
+# The verify window (--speculative-num-draft-tokens) of an EAGLE-Harness tree
+# that does not set one; the verify width table caps it per batch.
+DEFAULT_TREE_VERIFY_WINDOW = 32
+
+
+def cost_data_verify_width(data_path: str) -> int | None:
+    """The widest verify width the cost data under ``data_path`` measured
+    (its smallest batch size's first target interval; None: no readable
+    cost data)."""
+    cost_dir = os.path.join(data_path, "cost")
+    try:
+        sizes = measured_batch_sizes(cost_dir)
+        if not sizes:
+            return None
+        path = os.path.join(
+            cost_dir, f"bs_{sizes[0]}", "model_llm", "model_interval_0.json"
+        )
+        with open(path, encoding="utf-8") as f:
+            return int(max(json.load(f)["index"])) + 1
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def default_tree_verify_window(server_args: ServerArgs) -> tuple[int, str]:
+    """The verify window of an EAGLE-Harness tree without
+    ``--speculative-num-draft-tokens``: :data:`DEFAULT_TREE_VERIFY_WINDOW`,
+    limited by what the serving arguments can run (the tree's node count,
+    and outside exec mode 2 the widest width its cost data measured), and
+    what limited it (empty: nothing)."""
+    topk, steps = server_args.speculative_eagle_topk, server_args.speculative_num_steps
+    window, limit = DEFAULT_TREE_VERIFY_WINDOW, ""
+    nodes = min(64, 1 + topk + max(steps - 1, 0) * topk * topk)
+    if nodes < window:
+        window, limit = nodes, f"{topk=} over {steps} steps drafts {nodes - 1} nodes"
+    if server_args.speculative_exec_mode != 2 and server_args.speculative_data_path:
+        data_path = server_args.speculative_data_path
+        measured = cost_data_verify_width(data_path)
+        if measured is not None and 2 <= measured < window:
+            window = measured
+            limit = f"the cost data in {data_path} measured widths up to {measured}"
+    return window, limit
+
+
 def validate_server_args(server_args: ServerArgs) -> None:
     """Refuse EAGLE-4 settings it cannot serve. Exec mode -1 (static chains
     and trees) only checks speculative sampling; exec modes 0 to 2
@@ -408,6 +472,16 @@ def validate_server_args(server_args: ServerArgs) -> None:
             f"requests per rank{' in exec mode 2' if mode == 2 else ''}; got "
             f"--max-num-seqs {server_args.max_num_seqs}"
         )
+    if server_args.enable_speculative_sampling:
+        # A sampled round draws children for requests * topk rows per depth.
+        sampled_rows = sampled_max_rows()
+        if server_args.max_num_seqs * topk > sampled_rows:
+            raise ValueError(
+                f"EAGLE-Harness samples at most {sampled_rows} drafted rows per "
+                "depth (the draft noise key's row bits): --max-num-seqs * "
+                f"--speculative-eagle-topk must be <= {sampled_rows}, got "
+                f"{server_args.max_num_seqs} * {topk}"
+            )
     if chain and mode != 2:
         _validate_chain_rule_domain(server_args)
     steps = server_args.speculative_num_steps

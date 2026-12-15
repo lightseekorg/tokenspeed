@@ -57,6 +57,9 @@ from tokenspeed_kernel.ops.attention.tree import (
     tree_decode_query_dtype,
     tree_window_attention,
 )
+from tokenspeed_kernel.ops.sampling.eagle_harness import (
+    eagle_harness_device_chain_available,
+)
 
 from tokenspeed.runtime.execution.drafter.eagle_harness.config import (
     check_chain_measure_shape,
@@ -72,7 +75,9 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.cost import (
     save_records,
 )
 from tokenspeed.runtime.execution.drafter.eagle_harness.measurement import (
+    DEFAULT_SPECULATIVE_CAPTURE_SIZE,
     draft_widths,
+    verify_graph_width,
     verify_widths,
 )
 from tokenspeed.runtime.layers.attention.backends.paged.trtllm import (
@@ -122,8 +127,9 @@ def attention_samples(
     kernel serves the cache (``mha`` on gfx950), serving and this timing run
     it instead: one pass over the prefix and the window.
 
-    Serving forwards all ``rows`` whatever the round's width, so one timing
-    per context stands for every swept width.
+    Each sample stands for every width in ``widths``: the caller times each
+    verify graph's rows once (``verify_graph_width``: serving forwards a
+    round's width at the narrowest captured width holding it).
 
     Returns:
         A sample per (context, width): microseconds over ``repeat`` layers.
@@ -331,6 +337,30 @@ def _full_attention_layers(config) -> int:
     return sum(t == "full_attention" for t in types)
 
 
+def measured_verify_rows(args, batch_size: int, verifies) -> dict[int, list[int]]:
+    """The rows per request each verify width forwards (the narrowest verify
+    graph holding it) -> those widths. A batch past the CUDA graph sizes
+    (``--max-cudagraph-capture-size``, default
+    :data:`DEFAULT_SPECULATIVE_CAPTURE_SIZE`) runs eagerly, at the full
+    window, as chains and device-chained rounds do."""
+    capture_size = args.max_cudagraph_capture_size
+    if capture_size is None:
+        capture_size = DEFAULT_SPECULATIVE_CAPTURE_SIZE
+    eager = batch_size > capture_size
+    full_only = (
+        args.compute_intensity == "chain_intensity"
+        or eagle_harness_device_chain_available()
+        or eager
+    )
+    verify_rows: dict[int, list[int]] = {}
+    for w in verifies:
+        rows = verify_graph_width(
+            batch_size, w, args.num_draft_tokens, full_only=full_only
+        )
+        verify_rows.setdefault(rows, []).append(w)
+    return verify_rows
+
+
 def measure_batch(args, engine, input_ids, batch_size, target_cfg, draft_cfg) -> bool:
     """Measure one batch size; whether its averages converged."""
     from tokenspeed.runtime.entrypoints.wire_driver import generate_request
@@ -363,13 +393,18 @@ def measure_batch(args, engine, input_ids, batch_size, target_cfg, draft_cfg) ->
     repeat = 8 if args.fast else 16
     if args.context_stop >= 16384:
         repeat = max(repeat // 2, 1)
-    for kind, widths, rows, window, shape, sliding in (
-        ("llm", verifies, args.num_draft_tokens, args.num_draft_tokens,
-         (heads, kv_heads, head_dim), 0),
+    verify_rows = measured_verify_rows(args, batch_size, verifies)
+    timings = [
+        ("llm", widths, rows, args.num_draft_tokens, (heads, kv_heads, head_dim), 0)
+        for rows, widths in sorted(verify_rows.items())
+    ]
+    timings.append(
         ("slm", drafts, args.topk, (args.num_steps - 1) * args.topk,
-         (d_heads, d_kv_heads, d_head_dim), d_window),
-    ):  # fmt: skip
-        records = attention_samples(
+         (d_heads, d_kv_heads, d_head_dim), d_window)
+    )  # fmt: skip
+    records = []
+    for kind, widths, rows, window, shape, sliding in timings:
+        records += attention_samples(
             attention_backend=args.attention_backend,
             kv_cache_dtype=_KV_CACHE_DTYPES[args.kv_cache_dtype], batch_size=batch_size, rows=rows, window=window,
             num_q_heads=shape[0] // tp, num_kv_heads=max(1, shape[1] // tp),
@@ -377,7 +412,7 @@ def measure_batch(args, engine, input_ids, batch_size, target_cfg, draft_cfg) ->
             context_stop=args.context_stop, fast=args.fast, repeat=repeat,
             widths=widths, category=f"cache_{kind}",
         )  # fmt: skip
-        save_records(test, records)
+    save_records(test, records)
     rates = []
     for kind, widths, max_q, layers, window_layers, sliding in (
         ("slm", drafts, args.topk, 1, 1 if d_window else 0, d_window),
@@ -454,6 +489,15 @@ def main(argv: list[str] | None = None) -> None:
         help="the engine's share of each GPU; the rest leaves room for the "
         "attention microbenchmark on rank 0's GPU",
     )
+    parser.add_argument(
+        "--max-cudagraph-capture-size",
+        type=int,
+        default=DEFAULT_SPECULATIVE_CAPTURE_SIZE,
+        help="largest batch run in a CUDA graph, as serving runs it (default "
+        f"{DEFAULT_SPECULATIVE_CAPTURE_SIZE}, speculative serving's on GPUs of "
+        "25 GB or more; pass 8 for TP1/TP2 on smaller ones); larger batches "
+        "measure eager rounds",
+    )
     parser.add_argument("--context-step", type=int, default=64)
     parser.add_argument("--context-stop", type=int, default=8192)
     parser.add_argument(
@@ -503,6 +547,7 @@ def main(argv: list[str] | None = None) -> None:
             "--speculative-compute-intensity", args.compute_intensity,
             "--log-level", "warning", "--mamba-ssm-dtype", args.mamba_ssm_dtype,
             "--gpu-memory-utilization", str(args.gpu_memory_utilization),
+            "--max-cudagraph-capture-size", str(args.max_cudagraph_capture_size),
         ],
         num_engines=1,
         routing="round_robin",

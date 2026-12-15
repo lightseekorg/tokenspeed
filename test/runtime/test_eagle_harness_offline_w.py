@@ -1,0 +1,353 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+
+"""EAGLE-Harness offline verify width table builder: acceptance log
+parsing, the per (batch size, context bucket) widths, compaction and the
+build CLI (host only)."""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import pytest  # noqa: E402
+from ci_system.ci_register import register_cuda_ci  # noqa: E402
+
+register_cuda_ci(est_time=5, suite="runtime-1gpu")
+
+from tokenspeed.runtime.execution.drafter.eagle_harness import (  # noqa: E402
+    offline_w,
+)
+from tokenspeed.runtime.execution.drafter.eagle_harness.cost import (  # noqa: E402
+    BatchCost,
+    IntervalCost,
+)
+from tokenspeed.runtime.execution.drafter.eagle_harness.offline_w import (  # noqa: E402
+    build_w_table,
+    compact_w_table,
+    parse_accept_logs,
+)
+from tokenspeed.runtime.execution.drafter.eagle_harness.verify_caps import (  # noqa: E402
+    VerifyCaps,
+    WTable,
+    parse_w_table,
+    resolve_verify_caps,
+    run_dir_w_table,
+)
+
+
+def _cost(ms_per_width: list[dict[int, float]], step: int = 1024) -> BatchCost:
+    """Cost data with one interval per ``ms_per_width`` entry (its target
+    verify ms per width)."""
+    intervals = []
+    for ms in ms_per_width:
+        widths = sorted(ms)
+        target = IntervalCost(
+            value=[1000 * ms[w] for w in widths],
+            ratio=[ms[w] / ms[widths[0]] for w in widths],
+            index=[w - 1 for w in widths],
+        )
+        intervals.append((target, IntervalCost(value=[100.0], ratio=[1.0], index=[0])))
+    return BatchCost(
+        intervals=intervals,
+        cache_length_step=step,
+        model_ratio=[1.0] * len(intervals),
+    )
+
+
+def _curves(bs: int, width: int, rounds: int, ms: float, al: dict[int, float]) -> str:
+    points = " ".join(f"{w}:{a:.3f}/{a:.1f}" for w, a in al.items())
+    return f"bs{bs} w{width} {rounds}r {ms:.2f}ms {bs * rounds}q [{points}]"
+
+
+_AL = {1: 1.0, 2: 1.7, 4: 2.6, 8: 3.6, 16: 4.0}
+
+
+def test_parse_accept_logs_reads_each_logs_last_line(tmp_path) -> None:
+    a, b = tmp_path / "a.log", tmp_path / "b.log"
+    a.write_text(
+        "x EAGLE-Harness accept curves: " + _curves(16, 16, 10, 99.0, _AL) + "\n"
+        "noise\n"
+        "x EAGLE-Harness accept curves: "
+        + _curves(16, 16, 100, 30.0, _AL)
+        + " | "
+        + _curves(16, 8, 50, 24.0, {1: 1.0, 8: 3.5})
+        + "\n"
+    )
+    b.write_text(
+        "x EAGLE-Harness accept curves: "
+        + _curves(16, 16, 300, 34.0, {1: 1.0, 8: 4.0})
+        + " | bs1 w16 5r\n"
+    )
+    accept = parse_accept_logs([str(a), str(b)])
+    e = accept[16][16]
+    assert e["rounds"] == 400 and e["requests"] == 16 * 400
+    assert e["ms"] == pytest.approx((100 * 30.0 + 300 * 34.0) / 400)
+    # Requests-weighted: 100 rounds at 3.6, 300 at 4.0.
+    assert e["al"][8] == pytest.approx(3.9)
+    assert accept[16][8]["al"] == {1: 1.0, 8: 3.5}
+    assert accept[1][16] == {"rounds": 5, "ms": 0.0, "requests": 0, "al": {}}
+    empty = tmp_path / "empty.log"
+    empty.write_text("nothing\n")
+    assert parse_accept_logs([str(empty)]) == {}
+
+
+def test_build_takes_the_most_tokens_per_round_time() -> None:
+    # Widths 1, 4, 8, 16; a second interval 2 ms dearer at 16 only.
+    flat = {1: 15.0, 4: 15.0, 8: 18.0, 16: 23.0}
+    data = {
+        4: _cost([{1: 10.0, 4: 10.0, 8: 10.5, 16: 11.0}]),
+        16: _cost([flat, {**flat, 16: 30.0}], step=1024),
+    }
+    accept = {
+        # bs4: w16 well measured, cheap: 4.0 / 20 ms beats 3.6 / 19.5 ms.
+        4: {16: {"rounds": 100, "ms": 20.0, "requests": 400, "al": _AL}},
+        # bs16 at width 16: 4.0 / 30 ms vs 3.6 / (30 - 5) ms at width 8
+        # (from width 16's time); a curve without enough rounds still counts.
+        16: {
+            16: {"rounds": 100, "ms": 30.0, "requests": 1600, "al": _AL},
+            8: {"rounds": 5, "ms": 1.0, "requests": 80, "al": {8: 3.0}},
+        },
+        # No cost data: no row.
+        32: {16: {"rounds": 100, "ms": 30.0, "requests": 3200, "al": _AL}},
+    }
+    table, report = build_w_table(data, accept, verify_num=16, step=1024)
+    # The cost data's last interval (1) starts at 2k: buckets [0, 1k),
+    # [1k, 2k), [2k, 3k); begin_round puts the middles 512, 1536 in interval
+    # 0 and 2560 in interval 1.
+    assert table == WTable(step=1024, rows=((4, (16, 16, 16)), (16, (8, 8, 8))))
+    assert set(report[16][0]) == {4, 8, 16}
+    a, ms, tps = report[16][0][8]
+    assert (a, ms) == (3.6, 25.0) and tps == pytest.approx(1000 * 3.6 * 16 / 25.0, 0.01)
+    # Interval 1, where width 16 is 7 ms dearer.
+    assert report[16][2][16][1] == 37.0
+    # Buckets past the cost data: middles 3584, 4608 read interval 1 too.
+    table, _ = build_w_table(data, accept, verify_num=16, step=1024, max_context=4096)
+    assert table.rows[1] == (16, (8, 8, 8, 8, 8))
+    # A narrower window: no wider candidates.
+    table, _ = build_w_table(data, accept, verify_num=8, step=1024)
+    assert table.rows == ((4, (8, 8, 8)), (16, (8, 8, 8)))
+    # Its own well-measured time at a width beats the reference's.
+    accept[16][8]["rounds"] = 100
+    accept[16][8]["ms"] = 40.0
+    table, _ = build_w_table(data, accept, verify_num=16, step=1024)
+    # In interval 1 width 4's 2.6 / 22 ms beats width 16's 4.0 / 37 ms.
+    assert table.rows[1] == (16, (16, 16, 4))
+
+
+def test_build_scores_the_cost_datas_last_interval_by_default() -> None:
+    # Width 8 is 12 ms dearer in the last interval (contexts 2k+) only.
+    flat = {1: 15.0, 4: 15.0, 8: 18.0, 16: 23.0}
+    data = {16: _cost([flat, {**flat, 8: 30.0}])}
+    accept = {16: {16: {"rounds": 100, "ms": 30.0, "requests": 1600, "al": _AL}}}
+    table, _ = build_w_table(data, accept, verify_num=16, step=1024)
+    # 3.6 / 25 ms at width 8 until 2k, then 4.0 / 30 ms at 16 beats 3.6 / 37.
+    assert table.rows == ((16, (8, 8, 16)),)
+    for cached, cap in ((0, 8), (2047, 8), (2048, 16), (100_000, 16)):
+        assert compact_w_table(table, 16).cap(16, cached, 16) == cap
+
+
+def test_build_costs_a_verify_past_the_widest_measured_width() -> None:
+    # Window 32 (graphs 4, 8, 16, 32): measure_run timed width 24 on the
+    # 32-row graph, which the full-window verify logged at w32 replays.
+    data = {16: _cost([{1: 15.0, 4: 15.0, 8: 21.0, 16: 23.0, 24: 33.0}])}
+    al = {**_AL, 24: 4.2, 32: 4.3}
+    accept = {16: {32: {"rounds": 100, "ms": 40.0, "requests": 1600, "al": al}}}
+    table, report = build_w_table(data, accept, verify_num=32, step=1024)
+    # Width 16: 4.0 / (40 - 10) ms beats 4.2 / 40 ms at 24, 4.3 / 40 ms at
+    # 32 and 3.6 / 28 at 8.
+    assert table.rows == ((16, (16, 16)),)
+    assert report[16][0][32][1] == report[16][0][24][1] == 40.0
+    assert report[16][0][16][1] == 30.0
+    # Cost data up to a rung (16): the w32 verify's graph is not measured.
+    data = {16: _cost([{1: 15.0, 4: 15.0, 8: 21.0, 16: 23.0}])}
+    with pytest.raises(ValueError):
+        build_w_table(data, accept, verify_num=32, step=1024)
+
+
+def test_build_costs_an_eager_batchs_verifies_at_the_full_window() -> None:
+    # Window 32, bs16 past the CUDA graph sizes (8): measure_run timed every
+    # width eagerly, at 32 rows; serving logged the full window (w32).
+    data = {16: _cost([{1: 30.0, 4: 30.0, 8: 30.2, 16: 30.4}])}
+    al = {**_AL, 32: 4.2}
+    accept = {16: {32: {"rounds": 100, "ms": 40.0, "requests": 1600, "al": al}}}
+    # As graphs, width 16's 16-row graph is not the w32 verify's.
+    with pytest.raises(ValueError):
+        build_w_table(data, accept, verify_num=32, step=1024)
+    table, report = build_w_table(
+        data, accept, verify_num=32, step=1024, max_graph_bs=8
+    )
+    # Every width forwards the same 32 rows: only the full window scores,
+    # however the timings of the narrower widths jitter.
+    assert table.rows == ((16, (32, 32)),)
+    assert set(report[16][0]) == {32} and report[16][0][32][1] == 40.0
+    data = {16: _cost([{1: 30.0, 4: 30.0, 8: 20.0, 16: 30.4}])}
+    table, _ = build_w_table(data, accept, verify_num=32, step=1024, max_graph_bs=8)
+    assert table.rows == ((16, (32, 32)),)
+
+
+def test_build_scores_w0_and_makes_each_bucket_w0_from_its_first_win() -> None:
+    # Root verify (width 1) 5 ms, 1 ms dearer in the second interval.
+    costs = [{1: 5.0, 8: 10.0, 16: 12.0}, {1: 6.0, 8: 11.0, 16: 14.0}]
+    data = {bs: _cost(costs) for bs in (8, 64, 96, 128)}
+    al = {1: 1.0, 8: 3.0, 16: 3.1}
+
+    def logs(bs: int, w0_ms: float | None) -> dict:
+        e = {8: {"rounds": 100, "ms": 30.0, "requests": 100 * bs, "al": al}}
+        if w0_ms is not None:
+            # W=0 rounds: time at width 1, no curve.
+            e[1] = {"rounds": 100, "ms": w0_ms, "requests": 0, "al": {}}
+        return e
+
+    # Buckets 0, 1 read interval 0, buckets 2-4 interval 1. Width 8 wins
+    # the drafting widths: 3.0 / 30 ms (31 ms in interval 1), so W=0 wins
+    # below 10 ms (below 31 / 3 ms with its root verify 1 ms dearer).
+    accept = {
+        8: logs(8, 9.5),
+        64: logs(64, 8.5),
+        96: logs(96, 9.4),
+        128: logs(128, 8.0),
+    }
+    kw = {"verify_num": 16, "max_context": 4096}
+    table, report = build_w_table(data, accept, **kw)
+    # Every row wins interval 0: buckets 0 and 1 are W=0 from 8. bs8 loses
+    # interval 1 (10.5 ms), bs64 wins it, but bs96 does not (10.4 ms):
+    # buckets 2-4 are W=0 from 128.
+    short = (0, 0, 8, 8, 8)
+    assert table.rows == ((8, short), (64, short), (96, short), (128, (0,) * 5))
+    assert table.w0_from == 8 and table.w0(96, 2047) and not table.w0(96, 2048)
+    assert report[128][2][0] == (1.0, 9.0, round(1000 * 128 / 9.0, 1))
+    accept[96] = logs(96, 8.9)
+    table, _ = build_w_table(data, accept, **kw)
+    assert compact_w_table(table, 16) == WTable(
+        step=1024, rows=((8, (0, 0, 8)), (64, (0,)))
+    )
+    # Without W=0 logs (or too few rounds) no entry is W=0.
+    accept[128][1]["rounds"] = 5
+    assert build_w_table(data, accept, **kw)[0].w0_from == 0
+    for bs in accept:
+        accept[bs].pop(1, None)
+    assert build_w_table(data, accept, **kw)[0].w0_from == 0
+
+
+def test_build_leaves_eager_rows_out_of_w0() -> None:
+    costs = [{1: 5.0, 8: 10.0, 16: 12.0}, {1: 6.0, 8: 11.0, 16: 14.0}]
+    data = {bs: _cost(costs) for bs in (64, 128, 256)}
+    al = {1: 1.0, 8: 3.0, 16: 3.1}
+    accept = {
+        bs: {8: {"rounds": 100, "ms": 30.0, "requests": 100 * bs, "al": al}}
+        for bs in data
+    }
+    # bs64 and bs128 win W=0 everywhere (8.5, 8 ms); bs256 runs eagerly
+    # (past the CUDA graph sizes, 128), where no round is W=0 and the row
+    # keeps the full window.
+    for bs, ms in ((64, 8.5), (128, 8.0)):
+        accept[bs][1] = {"rounds": 100, "ms": ms, "requests": 0, "al": {}}
+    kw = {"verify_num": 16, "max_context": 4096}
+    table, _ = build_w_table(data, accept, **kw)
+    assert table.w0_from == 0
+    table, _ = build_w_table(data, accept, max_graph_bs=128, **kw)
+    assert table.rows == ((64, (0,) * 5), (128, (0,) * 5), (256, (16,) * 5))
+
+
+def test_parse_accept_logs_reads_w0_rounds(tmp_path) -> None:
+    log = tmp_path / "w0.log"
+    log.write_text("x EAGLE-Harness accept curves: bs96 w1 300r 25.00ms\n")
+    assert parse_accept_logs([str(log)]) == {
+        96: {1: {"rounds": 300, "ms": 25.0, "requests": 0, "al": {}}}
+    }
+
+
+def test_build_needs_a_well_measured_curve() -> None:
+    data = {4: _cost([{1: 10.0, 8: 11.0}])}
+    accept = {4: {8: {"rounds": 5, "ms": 20.0, "requests": 20, "al": _AL}}}
+    with pytest.raises(ValueError):
+        build_w_table(data, accept, verify_num=8)
+    assert build_w_table(data, accept, verify_num=8, min_rounds=5)[0].rows == (
+        (4, (8, 8)),
+    )
+
+
+def test_compact_drops_what_reads_the_same() -> None:
+    table = WTable(
+        step=1024,
+        rows=(
+            (1, (16, 16)),
+            (2, (16, 16)),
+            (8, (32, 32)),  # past the window: 16
+            (16, (8, 16, 16)),
+            (24, (8, 16)),
+            (32, (8, 8, 8)),
+        ),
+    )
+    compact = compact_w_table(table, 16)
+    assert compact == WTable(step=1024, rows=((16, (8, 16)), (32, (8,))))
+    for bs in (1, 8, 16, 23, 24, 31, 32, 256):
+        for cached in (0, 1023, 1024, 3000, 100_000):
+            assert compact.cap(bs, cached, 16) == table.cap(bs, cached, 16)
+    uncapped = compact_w_table(WTable(step=512, rows=((4, (16,)),)), 16)
+    assert uncapped == WTable(step=512, rows=((4, (16,)),))
+
+
+def test_build_cli_writes_the_run_dirs_table(tmp_path, monkeypatch, capsys) -> None:
+    flat = {1: 15.0, 4: 15.0, 8: 18.0, 16: 23.0}
+    data = {1: _cost([{1: 9.0, 8: 9.0, 16: 9.5}]), 16: _cost([flat])}
+    loaded = []
+
+    def load(path):
+        loaded.append(path)
+        return data
+
+    monkeypatch.setattr(offline_w, "load_cost_data", load)
+    log = tmp_path / "acc_c16.log"
+    log.write_text(
+        "x EAGLE-Harness accept curves: "
+        + _curves(1, 16, 100, 12.0, _AL)
+        + " | "
+        + _curves(16, 16, 100, 30.0, _AL)
+        + "\n"
+    )
+    run = tmp_path / "run"
+    run.mkdir()
+    offline_w.main(["build", "--run-dir", str(run), "--accept-log", str(log)])
+    assert loaded == [os.path.join(str(run), "cost")]
+    written = json.loads((run / run_dir_w_table(16)).read_text())
+    assert written["step"] == 1024 and written["caps"] == {"16": [8]}
+    assert written["window"] == 16
+    assert written["meta"]["accept_logs"] == ["acc_c16.log"]
+    assert written["meta"]["verify_num"] == 16
+    assert written["meta"]["max_cudagraph_capture_size"] == 80
+    # The served table reads the same file.
+    table = parse_w_table(str(run / run_dir_w_table(16)))
+    assert table == WTable(step=1024, rows=((16, (8,)),), window=16)
+    for name in ("W_TABLE", "ACCEPT_STATS"):
+        monkeypatch.delenv(f"TOKENSPEED_EAGLE_HARNESS_{name}", raising=False)
+    assert resolve_verify_caps((), 16, "", str(run)) == VerifyCaps(table, "run_dir")
+    assert "bs16" in capsys.readouterr().out
+    # -: stdout only.
+    (run / run_dir_w_table(16)).unlink()
+    offline_w.main(
+        ["build", "--run-dir", str(run), "--accept-log", str(log), "--out", "-"]
+    )
+    assert not (run / run_dir_w_table(16)).exists()
+    assert '"caps": {"16": [8]}' in capsys.readouterr().out

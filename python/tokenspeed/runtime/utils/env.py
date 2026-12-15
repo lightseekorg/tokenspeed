@@ -342,6 +342,18 @@ class Envs:
     TOKENSPEED_VALIDATE_PAGE_IDS = EnvBool(False)
     # Rank 0 logs EAGLE-Harness rounds per batch bucket and verify width every N rounds (0: off).
     TOKENSPEED_EAGLE_HARNESS_ROUND_STATS = EnvInt(0)
+    # EAGLE-Harness verify width table (the Verify CAP matrix): caps per (live batch
+    # size, mean cached length bucket), inline JSON or a JSON file's path ("": none,
+    # full-width verifies, as the acceptance calibration runs). Unset: none while
+    # TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS is on, else the run directory's
+    # w_table_h<verify window>.json (built offline by python -m
+    # tokenspeed.runtime.execution.drafter.eagle_harness.offline_w build), else the
+    # target's shipped table, else the run directory's table of another window, else
+    # none (eagle_harness/verify_caps.py resolve_verify_caps).
+    TOKENSPEED_EAGLE_HARNESS_W_TABLE = EnvStr("")
+    # EAGLE-Harness acceptance curves per verify width, logged with the round stats (0: off).
+    # On, the drafter runs no verify width table unless TOKENSPEED_EAGLE_HARNESS_W_TABLE is set.
+    TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS = EnvInt(0)
     TOKENSPEED_PROFILER_DIR = EnvStr("/tmp")
     # torch.cuda sync-debug mode, always armed once serving starts (after
     # capture and tuning, which synchronize legitimately): "warn" reports
