@@ -190,6 +190,7 @@ def test_owned_page_candidates_match_reference(q_dtype, heads, degree, rank):
     pages = plan_dsa_index_candidates(
         q, weights, cache, table, requests, causal,
         page_size=_PAGE_SIZE, logits_dtype=torch.float32,
+        query_group_size=6,
     )
     assert pages is not None and pages.kernel == _LEAF
     offsets, scores = dsa_index_candidates(
@@ -255,6 +256,7 @@ def test_grouped_rows_scorer_matches_the_row_scorer(q_len, lens):
         causal,
         page_size=_PAGE_SIZE,
         logits_dtype=torch.float32,
+        query_group_size=q_len,
     )
     assert owned_rows_logits_supported(
         q,
@@ -367,6 +369,7 @@ def test_owned_page_candidates_windows_scores_out_and_graph_replay():
         pages = plan_dsa_index_candidates(
             q, weights, cache, table, requests, causal,
             page_size=_PAGE_SIZE, logits_dtype=torch.float32,
+            query_group_size=6,
         )
         return dsa_index_candidates(
             q,
@@ -426,7 +429,7 @@ def test_unfilled_pages_select_alike_after_longer_rows(topk, fused):
         pages = plan_dsa_index_candidates(
             q, weights, cache, table, requests, causal,
             page_size=_PAGE_SIZE, logits_dtype=torch.float32,
-            scan_causal=True, fill=fill,
+            query_group_size=6, fill=fill,
         )
         return dsa_index_candidates(
             q,

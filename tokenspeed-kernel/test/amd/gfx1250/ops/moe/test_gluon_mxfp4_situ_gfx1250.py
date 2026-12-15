@@ -468,6 +468,7 @@ def test_kimi_k3_tp_situ_kplane_gate_up_matches_nmajor_gfx1250(
             router_logits,
             topk_weights=topk_weights,
             topk_ids=topk_ids,
+            routing_staged=False,
         ).clone()
 
     kplane = apply()
@@ -549,6 +550,7 @@ def test_kimi_k3_tp_situ_cached_prefill_launch_matches_matmul_gfx1250(
                 router_logits,
                 topk_weights=topk_weights,
                 topk_ids=topk_ids,
+                routing_staged=False,
             ).clone()
         return out, len(matmuls), _launch_signature(launches)
 
@@ -600,6 +602,7 @@ def test_kimi_k3_tp_situ_cached_prefill_gathers_through_route_rows_gfx1250(
                 router_logits,
                 topk_weights=topk_weights,
                 topk_ids=topk_ids,
+                routing_staged=False,
             ).clone()
         return out, routes, launches
 
