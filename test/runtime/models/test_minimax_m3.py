@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from tokenspeed_kernel.platform import ArchVersion, current_platform
 from transformers import MiniMaxM3VLTextConfig
 
 sys.path.insert(
@@ -408,6 +409,11 @@ def _mixed_precision_config() -> "ModelOptMixedConfig":
     return config
 
 
+@pytest.mark.skipif(
+    current_platform().is_nvidia
+    and current_platform().arch_version < ArchVersion(10, 0),
+    reason="NVFP4 expert dispatch requires Blackwell on NVIDIA",
+)
 def test_minimax_m3_mixed_precision_quant_dispatch(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -477,6 +483,11 @@ def test_minimax_m3_language_only_keeps_vision_modules_disabled(
         model.get_image_feature([])
 
 
+@pytest.mark.skipif(
+    current_platform().is_nvidia
+    and current_platform().arch_version < ArchVersion(10, 0),
+    reason="NVFP4 expert dispatch requires Blackwell on NVIDIA",
+)
 def test_minimax_m3_mxfp8_nvfp4_quant_dispatch_and_expert_names(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -544,6 +555,8 @@ def test_minimax_m3_mxfp8_nvfp4_quant_dispatch_and_expert_names(
         ("amd", (9, 4), "auto", False),
         ("amd", (12, 5), "auto", False),
         ("amd", (9, 5), "flashinfer_trtllm", False),
+        ("nvidia", (9, 0), "auto", False),
+        ("nvidia", (9, 0), "flashinfer_trtllm", False),
         ("nvidia", (9, 0), "gluon", False),
         ("nvidia", (10, 0), "gluon", False),
     ],
