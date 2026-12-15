@@ -131,6 +131,29 @@ can never see a silently-defaulted one. This is deliberate — a `= False`
 default once hid `extend_with_prefix` being swallowed by a composite's
 `**kwargs`, and FlashMLA planned a ragged prefill for a prefix-cached batch.
 
+Where the leaf prefills over gathered histories (`dsa_kvp_history_prefill`:
+on AMD, and on NVIDIA where the registry's sparse prefill core declares
+`row_shard`), it plans a pure KVP extend from the same host mirror instead:
+every rank gathers each request group's history pages from their owners into
+a fixed workspace. On AMD each rank then attends every row with its own heads.
+Where the core declares `row_shard` (one read of a row's selected KV serves
+all its heads; `dsa_kvp_history_rows_sharded`), each rank instead scores and
+attends only its share of each group's rows with every rank's heads, and
+hands the heads back (the row-sharded arm).
+
+The row-sharded arm's workspace holds `min(context_len, 128k)` tokens, and a
+group's gather takes the group size times its busiest owner's page count.
+
+On AMD every pure KVP extend takes the gathered arm. Where the core shards
+rows, an extend takes the row-sharded arm only if its rows pay for the gather
+(a measured bound on history tokens per extend row; `_row_shards_kvp_extend`,
+on host sums) and then every request's owner-padded gather fits
+(`_history_fits_workspace`, which counts page owners only once the first
+holds). Otherwise it gathers no history and keeps the head-sharded KVP arm:
+every rank gathers the group's query heads, attends its own pages, and the
+partials merge. On such a core a short extend on a long prefix always lands
+there.
+
 Extend planning uses the existing CPU length mirrors for host arithmetic:
 total cache length is the cached prefix plus the current input length.
 FlashInfer receives host CSR metadata derived from those mirrors, with fresh
@@ -1406,17 +1429,16 @@ executor and output-processor path.
 
 Synthetic acceptance length shares executor scheduling, logit processing,
 persistent output buffers and downstream state updates with ordinary
-verification. Only the greedy sampler supports this benchmark mode. It runs
-its ordinary full-width verification kernel
-before overriding the result with a forced draft prefix and a target token
-at the selected cutoff. This retains verification cost in the benchmark;
-synchronization and downstream state updates consume only the final synthetic
-outputs. The override reuses the target argmax at the cutoff, without resampling
-or a second executor path. DP sampling and other sampling backends are rejected.
-The persistent length
-buffer is refreshed in `prepare_step` or `prepare_capture`, outside graph
-capture, using a private device generator. Preparation must remain
-asynchronous so it does not stall forward launches.
+verification. The greedy and Sonic samplers support this benchmark mode.
+FlashInfer supports it with sampled drafts. Each runs its ordinary full-width
+verification before overriding the result with a forced draft prefix and a
+target token at the selected cutoff. With FlashInfer batch-DP sampling, each
+rank verifies whole requests and applies their forced lengths before the
+group gathers the outputs. A sharded head must share the attention TP
+group so every peer starts with the same request rows.
+The sampler refreshes the persistent length buffer in `prepare_step` or
+`prepare_capture` using a private device generator outside graph capture.
+Preparation stays asynchronous so it does not stall forward launches.
 The sampler precomputes the configured length's floor, fractional part and
 integer flag at initialization and reuses them for each buffer refresh.
 Capture preparation restores the private generator before returning, so
