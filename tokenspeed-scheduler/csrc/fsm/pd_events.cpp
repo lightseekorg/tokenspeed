@@ -23,10 +23,10 @@
 #include <utility>
 #include <vector>
 
+#include "cache/coordinator/cache_coordinator.h"
 #include "core/token_container.h"
 #include "fsm/pd_states.h"
 #include "fsm/storage_states.h"
-#include "scheduler/operations/cache.h"
 #include "utils.h"
 
 namespace tokenspeed {

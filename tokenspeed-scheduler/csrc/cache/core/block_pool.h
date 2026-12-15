@@ -61,7 +61,7 @@ inline std::int64_t ParentsNeededForBuckets(std::span<const std::int64_t> blocks
     // Every eviction candidate asks again; one slot per parent or bucket, the
     // common geometry, skips the integer divisions.
     const auto parents_for = [](std::int64_t blocks, std::int64_t slots_per_parent) {
-        return slots_per_parent == 1 ? blocks : (blocks + slots_per_parent - 1) / slots_per_parent;
+        return slots_per_parent == 1 ? blocks : CeilDiv(blocks, slots_per_parent);
     };
     const std::int64_t per_parent = buckets == 1 ? packing : packing / buckets;
     std::int64_t parents = 0;

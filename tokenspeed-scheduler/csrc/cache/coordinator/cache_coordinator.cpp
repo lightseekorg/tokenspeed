@@ -35,7 +35,6 @@
 #include <utility>
 
 #include "cache/coordinator/recovery_route.h"
-#include "cache/tier/peer.h"
 #include "cache/prefix/prefix_matcher.h"
 #include "utils.h"
 
@@ -1638,7 +1637,7 @@ std::int32_t CacheCoordinator::PublishedSinkPages(const CompletedPages& complete
         for (const CacheStore::PublishedRange& range : store_.CompletedBlockRanges(i, completed)) {
             if (range.sink) {
                 const std::int32_t past_end = range.first_cache_block + static_cast<std::int32_t>(range.keys.size());
-                pages = std::max(pages, (past_end + blocks_per_page - 1) / blocks_per_page);
+                pages = std::max(pages, CeilDiv(past_end, blocks_per_page));
             }
         }
     }
@@ -2026,6 +2025,13 @@ CacheCoordinator MakeCoordinator(std::span<const CacheGroupSpec> specs, std::int
                             write_back_evictions,
                             checkpoint_retention_requests,
                             checkpoint_retention_leaf_distance};
+}
+
+void FreeRequest(CacheCoordinator& coordinator, std::vector<BlockTable>& tables) {
+    if (tables.empty()) {
+        return;  // request never got tables, or a failure path already released them
+    }
+    coordinator.Free(tables);
 }
 
 }  // namespace tokenspeed

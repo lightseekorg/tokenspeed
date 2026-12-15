@@ -904,7 +904,7 @@ std::int32_t Scheduler::EffectiveActiveLcmBlocks() const {
         const std::int64_t group_total = pool.L1MappedHostBlockCount(group_id);
         const std::int64_t group_active = coordinator_.ActiveL1MappedHostBlocks(group_id);
         if (group_total > 0 && group_active > 0) {
-            const std::int64_t scaled = (group_active * total + group_total - 1) / group_total;
+            const std::int64_t scaled = CeilDiv(group_active * total, group_total);
             effective = std::max(effective, static_cast<std::int32_t>(std::min<std::int64_t>(scaled, total)));
         }
     }
@@ -924,7 +924,7 @@ std::int32_t Scheduler::EffectiveEmptyLcmBlocks() const {
         const std::int64_t group_available = pool.NumAvailableSlots(group_id);
         const std::int64_t group_used = std::max<std::int64_t>(0, group_total - group_available);
         if (group_total > 0 && group_used > 0) {
-            const std::int64_t scaled = (group_used * total + group_total - 1) / group_total;
+            const std::int64_t scaled = CeilDiv(group_used * total, group_total);
             effective_used = std::max(effective_used, static_cast<std::int32_t>(std::min<std::int64_t>(scaled, total)));
         }
     }
@@ -1010,7 +1010,7 @@ std::vector<std::int64_t> Scheduler::AdmissionCapacityCurve(std::int32_t token_s
             for (const std::uint32_t group_id : pool.L1MappedHostGroups()) {
                 const std::int64_t group_total = pool.L1MappedHostBlockCount(group_id);
                 if (group_total > 0 && group_id < pages.size() && pages[group_id] > 0) {
-                    const std::int64_t scaled = (pages[group_id] * total + group_total - 1) / group_total;
+                    const std::int64_t scaled = CeilDiv(pages[group_id] * total, group_total);
                     needed = std::max(needed, std::min<std::int64_t>(scaled, total));
                 }
             }

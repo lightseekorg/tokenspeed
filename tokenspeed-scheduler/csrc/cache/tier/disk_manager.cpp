@@ -961,8 +961,7 @@ void DiskTransferManager::StartCleaning() {
                         if (sink.first < sink.past_end) {
                             const std::int32_t sink_full_end = std::min(sink.past_end, full / grain);
                             if (sink.first < sink_full_end) {
-                                max_sink_page_end =
-                                    std::max(max_sink_page_end, (sink_full_end + per_page - 1) / per_page);
+                                max_sink_page_end = std::max(max_sink_page_end, CeilDiv(sink_full_end, per_page));
                             }
                         }
                     }

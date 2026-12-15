@@ -783,4 +783,6 @@ CacheCoordinator MakeCoordinator(std::span<const CacheGroupSpec> specs, std::int
                                  BlockPool* snapshot_pool, bool stream_device_cache_to_host, bool write_back_evictions,
                                  std::int64_t checkpoint_retention_requests,
                                  std::int32_t checkpoint_retention_leaf_distance = 0);
+
+void FreeRequest(CacheCoordinator& coordinator, std::vector<BlockTable>& tables);
 }  // namespace tokenspeed

@@ -22,7 +22,6 @@
 
 #include <utility>
 
-#include "scheduler/operations/cache.h"
 #include "core/token_container.h"
 #include "fsm/pd_states.h"
 
