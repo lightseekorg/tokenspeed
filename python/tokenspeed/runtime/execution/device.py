@@ -151,6 +151,7 @@ from __future__ import annotations
 
 import contextlib
 import enum
+import gc
 import json
 import os
 from collections import deque
@@ -1048,7 +1049,12 @@ class DeviceHandle:
                 clear = getattr(torch._C, "_cuda_clearCublasWorkspaces", None)
                 if clear is not None:
                     clear()
+        gc.collect()
         self._executor.device_module.empty_cache()
+        if self._forward_device.type == "cuda" and torch.cuda.is_initialized():
+            ipc_collect = getattr(torch.cuda, "ipc_collect", None)
+            if callable(ipc_collect):
+                ipc_collect()
 
     def prepare_kv_release(self) -> None:
         """Quiesce everything that can touch the KV arena before it is unmapped.

@@ -94,3 +94,13 @@ def unregister_comm_lifecycle_owner(owner: CommLifecycleOwner) -> None:
 
 def comm_lifecycle_owners() -> tuple[CommLifecycleOwner, ...]:
     return tuple(_comm_owners.values())
+
+
+def should_release_symmetric_comm_on_sleep() -> bool:
+    """Return True when symmetric-memory comm workspaces should release on sleep."""
+    from tokenspeed.runtime.utils.env import envs, global_server_args_dict
+
+    return bool(
+        global_server_args_dict.get("enable_memory_saver", False)
+        and envs.TOKENSPEED_RELEASE_SYMMETRIC_COMM_ON_SLEEP.get()
+    )

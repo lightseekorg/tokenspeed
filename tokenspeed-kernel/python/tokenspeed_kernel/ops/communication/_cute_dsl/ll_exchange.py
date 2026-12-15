@@ -62,6 +62,10 @@ from cutlass import Int32, Int64, Uint32, Uint64
 from cutlass._mlir.dialects import llvm
 from cutlass.cute.runtime import from_dlpack, make_fake_compact_tensor, make_fake_stream
 from cutlass.cutlass_dsl import T, dsl_user_op
+from tokenspeed_kernel.ops.communication._cuda.symmetric_memory import (
+    empty_owned_symmetric,
+)
+from tokenspeed_kernel.workspace import persistent_workspace_region
 
 # Payload bytes per unit; a unit occupies twice that in a receive slot.
 UNIT = 16
@@ -399,7 +403,8 @@ class LLExchangeState:
             self.multicast_ptr = int(self.handle.multicast_ptr or 0) if multicast else 0
             # Each workspace's call count, then the CTA ticket in the low half
             # of word 1.
-            self.ctrl = torch.zeros(2, dtype=torch.int64, device=device)
+            with persistent_workspace_region():
+                self.ctrl = torch.zeros(2, dtype=torch.int64, device=device)
             self.peers_view = from_dlpack(self.peers, assumed_align=8)
             self.sms = torch.cuda.get_device_properties(device).multi_processor_count
             for gather in (True, False):
@@ -425,7 +430,8 @@ class LLExchangeState:
                 self.float_multicast_ptr = (
                     int(self.float_handle.multicast_ptr or 0) if multicast else 0
                 )
-                self.float_ctrl = torch.zeros(2, dtype=torch.int64, device=device)
+                with persistent_workspace_region():
+                    self.float_ctrl = torch.zeros(2, dtype=torch.int64, device=device)
                 _compiled(
                     self.ranks,
                     True,
@@ -443,13 +449,32 @@ class LLExchangeState:
         It holds two parities of ``slot_bytes`` per rank, filled with ``fill``
         and mapped by every rank.
         """
-        workspace = symm_mem.empty(
+        workspace = empty_owned_symmetric(
             (2 * self.ranks * max(slot_bytes, UNIT),), dtype=torch.uint8, device=device
         )
         workspace.fill_(fill)
         handle = symm_mem.rendezvous(workspace, group=group)
-        peers = torch.tensor(list(handle.buffer_ptrs), dtype=torch.int64, device=device)
+        with persistent_workspace_region():
+            peers = torch.tensor(
+                list(handle.buffer_ptrs), dtype=torch.int64, device=device
+            )
         return workspace, handle, peers
+
+    def close(self) -> None:
+        """Drop rendezvous handles and DLPack views before releasing storage."""
+        self.peers_view = None
+        self.float_peers_view = None
+        self.handle = None
+        self.float_handle = None
+        self.peers = None
+        self.float_peers = None
+        self.ctrl = None
+        self.float_ctrl = None
+        self.workspace = None
+        self.float_workspace = None
+
+    def __del__(self) -> None:
+        self.close()
 
     def serves(self, payload_bytes: int, *, floats: bool) -> bool:
         """Whether a per-rank payload of this size fits one call.
@@ -643,7 +668,7 @@ class LLBroadcastState:
         self.timeout_ns = timeout_ns
         with torch.cuda.device(device):
             # Zeroed: call count 0, every ack 0, and every LL element unwritten.
-            self.workspace = symm_mem.empty(
+            self.workspace = empty_owned_symmetric(
                 (_broadcast_slots(self.ranks) + 2 * self.cap_units * 2 * UNIT,),
                 dtype=torch.uint8,
                 device=device,
@@ -661,6 +686,15 @@ class LLBroadcastState:
             torch.cuda.synchronize(device)
         # Every rank's workspace is set before any peer stores into it.
         dist.barrier(group=group)
+
+    def close(self) -> None:
+        """Drop rendezvous handle and DLPack view before releasing storage."""
+        self.peers_view = None
+        self.handle = None
+        self.workspace = None
+
+    def __del__(self) -> None:
+        self.close()
 
     def serves(self, payload_bytes: int) -> bool:
         """Whether a payload of this size, whole 32-bit words, fits one call."""

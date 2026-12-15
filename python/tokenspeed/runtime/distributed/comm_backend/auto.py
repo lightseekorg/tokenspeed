@@ -135,10 +135,82 @@ class AutoBackend(CommBackend):
         # Lamport token/channel-shard exchanges prepared by layers at build
         # time (prepare_shard_exchange), keyed by (group, full channel width).
         self._shard_exchanges: dict[tuple[Group, int], object] = {}
+        self._shard_exchange_specs: dict[tuple[Group, int], tuple[int, torch.dtype]] = (
+            {}
+        )
         # One-hop LL exchanges of small payloads (prepare_small_exchange).
         self._small_exchanges: dict[Group, object] = {}
+        self._small_exchange_specs: dict[Group, tuple[int, int, int]] = {}
         # One-hop LL broadcasts from a group's first rank (prepare_broadcast).
         self._broadcasts: dict[Group, object] = {}
+        self._broadcast_specs: dict[Group, tuple[int, int]] = {}
+        self._lifecycle_registered = False
+
+    def _ensure_symmetric_lifecycle_registered(self) -> None:
+        """Opt-in registration with CommLifecycleOwner to free symmetric states on sleep."""
+        if self._lifecycle_registered:
+            return
+        from tokenspeed.runtime.distributed.comm_backend.registry import (
+            register_comm_lifecycle_owner,
+            should_release_symmetric_comm_on_sleep,
+        )
+
+        if should_release_symmetric_comm_on_sleep():
+            register_comm_lifecycle_owner(self)
+            self._lifecycle_registered = True
+
+    def release(self) -> None:
+        """Idempotently release AutoBackend symmetric-memory comm workspaces."""
+        for state in self._shard_exchanges.values():
+            close = getattr(state, "close", None)
+            if callable(close):
+                close()
+        self._shard_exchanges.clear()
+        for state in self._small_exchanges.values():
+            close = getattr(state, "close", None)
+            if callable(close):
+                close()
+        self._small_exchanges.clear()
+        for state in self._broadcasts.values():
+            close = getattr(state, "close", None)
+            if callable(close):
+                close()
+        self._broadcasts.clear()
+        self._rsag.release()
+
+    def restore(self) -> None:
+        """Idempotently restore released AutoBackend symmetric-memory workspaces."""
+        for (group, channels), (max_rows, dtype) in list(
+            self._shard_exchange_specs.items()
+        ):
+            if (group, channels) not in self._shard_exchanges:
+                self.prepare_shard_exchange(group, channels, max_rows, dtype)
+        for group, (cap_bytes, float_cap_bytes, timeout_ns) in list(
+            self._small_exchange_specs.items()
+        ):
+            if group not in self._small_exchanges:
+                self.prepare_small_exchange(
+                    group, cap_bytes, float_cap_bytes, timeout_ns
+                )
+        for group, (cap_bytes, timeout_ns) in list(self._broadcast_specs.items()):
+            if group not in self._broadcasts:
+                self.prepare_broadcast(group, cap_bytes, timeout_ns)
+        self._rsag.restore()
+
+    def close(self) -> None:
+        """Drop symmetric workspaces and unregister from the lifecycle registry."""
+        self.release()
+        self._shard_exchange_specs.clear()
+        self._small_exchange_specs.clear()
+        self._broadcast_specs.clear()
+        self._rsag.close()
+        if self._lifecycle_registered:
+            from tokenspeed.runtime.distributed.comm_backend.registry import (
+                unregister_comm_lifecycle_owner,
+            )
+
+            unregister_comm_lifecycle_owner(self)
+            self._lifecycle_registered = False
 
     @property
     def nccl(self) -> NcclBackend:
@@ -363,6 +435,7 @@ class AutoBackend(CommBackend):
         safe: bool = True,
     ) -> torch.Tensor:
         if self.route(Collective.TOKEN_ALL_GATHER, tensor, group) is Route.MULTIMEM:
+            self._ensure_symmetric_lifecycle_registered()
             return self._rsag.token_all_gather(
                 tensor, group, scattered_num_tokens, safe=safe
             )
@@ -382,6 +455,7 @@ class AutoBackend(CommBackend):
                 tensor, group, scattered_num_tokens
             )
         if route is Route.MULTIMEM:
+            self._ensure_symmetric_lifecycle_registered()
             return self._rsag.token_reduce_scatter(tensor, group, scattered_num_tokens)
         return self._nccl.token_reduce_scatter(tensor, group, scattered_num_tokens)
 
@@ -723,6 +797,7 @@ class AutoBackend(CommBackend):
                 gathered = self._small_all_gather(tensor, group, dim)
             if gathered is not None:
                 return gathered
+            self._ensure_symmetric_lifecycle_registered()
             return self._rsag.all_gather(tensor, group, dim)
         gathered = self._small_all_gather(tensor, group, dim)
         if gathered is not None:
@@ -892,6 +967,8 @@ class AutoBackend(CommBackend):
         if state is None:
             return False
         self._small_exchanges[group] = state
+        self._small_exchange_specs[group] = (cap_bytes, float_cap_bytes, timeout_ns)
+        self._ensure_symmetric_lifecycle_registered()
         return True
 
     def prepare_broadcast(self, group: Group, cap_bytes: int, timeout_ns: int) -> bool:
@@ -916,6 +993,8 @@ class AutoBackend(CommBackend):
         if state is None:
             return False
         self._broadcasts[group] = state
+        self._broadcast_specs[group] = (cap_bytes, timeout_ns)
+        self._ensure_symmetric_lifecycle_registered()
         return True
 
     def all_gather_float_words_single(
@@ -1048,6 +1127,8 @@ class AutoBackend(CommBackend):
         ):
             state.prepare_chunk_exchange(chunk_threshold_bytes)
         self._shard_exchanges[(group, channels)] = state
+        self._shard_exchange_specs[(group, channels)] = (max_rows, dtype)
+        self._ensure_symmetric_lifecycle_registered()
         return True
 
     def try_shard_exchange(
