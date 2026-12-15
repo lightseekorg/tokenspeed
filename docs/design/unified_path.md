@@ -2862,13 +2862,14 @@ The contract a model (in tree or a plugin) implements:
   that trades the `[rows, vocab]` all-gather for per-row partials is the
   deferred `logprob.topology-invariant` item of [Numerics
   envelopes](numerics.md).)
-* When the vocabulary-sharded head spans attention DP replicas, extend and
-  mixed rounds agree on the largest local prompt row count and the smallest
-  active chunk limit within the head group. Each rank projects its local
+* The existing DP batch exchange identifies ranks whose current chunk has
+  prompt rows to score. Only LM-head groups spanning attention DP replicas
+  with at least one such rank agree on the largest local prompt row count
+  and the smallest active chunk limit. Each rank projects its local
   rows through the shared head, joining with zero rows once its own plan is
   exhausted. Idle and decode-only peers join from the first chunk. Scores
-  stay with the request owner. Pure decode uses the scheduler's row counts
-  and skips this agreement.
+  stay with the request owner. Pure decode and unscored prefill chunks skip
+  this agreement, including chunks before the requested logprob start.
 * Pipeline parallelism: the last stage scores the prompt logprobs (on its
   shard, under QCP) and the control plane's share of its result
   (`adopt_last_stage`) carries `output_logprobs`, `input_token_logprobs`,

@@ -258,6 +258,7 @@ class LogitsMetadata:
     # Prompt rows whose next-token logprob the forward returns (SGLang
     # ``logprob_start_len``); None when none is wanted.
     input_logprob_rows: InputLogprobRows | None = None
+    prompt_logprob_ranks: frozenset[int] = frozenset()
     # The forward's per-rank row tables (attention DP), for the LM-head TP
     # group's row counts; see LogitsProcessor._lm_head_tp_row_counts.
     all_decode_or_idle: bool = False
@@ -274,6 +275,14 @@ class LogitsMetadata:
     # Buffer to gather logits from all ranks.
     forward_batch_gathered_buffer: torch.Tensor | None = None
 
+    def needs_prompt_scoring(self, dp_head_group: tuple[int, ...] | None) -> bool:
+        """Join prompt scoring for local rows or a peer sharing the head."""
+        return self.input_logprob_rows is not None or (
+            dp_head_group is not None
+            and bool(self.prompt_logprob_ranks)
+            and not self.prompt_logprob_ranks.isdisjoint(dp_head_group)
+        )
+
     @classmethod
     def from_forward_context(cls, ctx: ForwardContext):
         return cls(
@@ -288,6 +297,7 @@ class LogitsMetadata:
             gather_ids=ctx.gather_ids,
             logits_rows_selected=ctx.logits_rows_selected,
             input_logprob_rows=ctx.input_logprob_rows,
+            prompt_logprob_ranks=ctx.prompt_logprob_ranks,
             query_shard=ctx.query_shard,
             all_decode_or_idle=ctx.all_decode_or_idle,
             global_num_tokens=ctx.global_num_tokens,
@@ -934,8 +944,8 @@ class LogitsProcessor(nn.Module):
         """
         shard = self._query_shard(logits_metadata)
         input_token_logprobs = input_top = None
-        if logits_metadata.input_logprob_rows is not None or (
-            self._head_spans_dp and not logits_metadata.all_decode_or_idle
+        if logits_metadata.needs_prompt_scoring(
+            self.tp_group if self._head_spans_dp else None
         ):
             # DP peers without prompt rows must join the same chunk exchanges.
             input_token_logprobs, input_top = self.compute_input_token_logprobs(
@@ -1197,8 +1207,7 @@ class LogitsProcessor(nn.Module):
         chunk_tokens = plan.chunk_tokens if plan is not None else 0
         total_rows = plan.num_result_rows if plan is not None else 0
         if self._head_spans_dp:
-            # This agreement runs only in extend/mixed forwards. Decode uses
-            # the scheduler's host counts and introduces no device sync.
+            # The host already established that a peer has prompt rows.
             header = torch.tensor(
                 [[total_rows, chunk_tokens]],
                 dtype=torch.int64,

@@ -38,6 +38,28 @@ register_cuda_ci(est_time=60, suite="runtime-4gpu", exclusive_group="process-gro
 COUNTS = (0, 1, 7, 2)
 
 
+def test_only_head_groups_with_planned_rows_join_prompt_scoring():
+    from tokenspeed.runtime.execution.context import ForwardContext
+    from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+    from tokenspeed.runtime.execution.types import DpForwardMetadata
+    from tokenspeed.runtime.layers.logits_processor import LogitsMetadata
+
+    # An idle rank must join its own peer, but not another group's prefill.
+    ctx = ForwardContext(None, None, 0, 0, 0, ForwardMode.IDLE, None)
+    for scoring, join in [((), False), ((2,), False), ((1,), True), ((), False)]:
+        dp = DpForwardMetadata.from_ranks(
+            global_num_tokens=list(COUNTS),
+            global_batch_size=[0, 1, 1, 1],
+            global_num_extends=[0, 1, 1, 0],
+            prompt_logprob_ranks=frozenset(scoring),
+            need_idle_forward=True,
+        )
+        ctx.apply_dp_metadata(dp, required=True)
+        metadata = LogitsMetadata.from_forward_context(ctx)
+        assert metadata.needs_prompt_scoring((0, 1)) is join
+        assert not metadata.needs_prompt_scoring(None)
+
+
 def _worker(rank: int, rendezvous: str):
     torch.cuda.set_device(rank)
     device = torch.device("cuda", rank)
@@ -141,6 +163,7 @@ def _check_prompt_chunks(rank: int, device: torch.device):
                 forward_mode=ForwardMode.DECODE if rank == 3 else ForwardMode.EXTEND,
                 query_shard=None,
                 input_logprob_rows=plan,
+                prompt_logprob_ranks=frozenset((1, 2)),
                 gather_ids=torch.arange(count, device=device),
                 all_decode_or_idle=False,
                 global_num_tokens=list(COUNTS),

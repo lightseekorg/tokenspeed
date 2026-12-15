@@ -1048,7 +1048,7 @@ class HostDataPlane:
     def execute(
         self,
         plan,
-        dp: tuple[list[int], list[int], list[int], bool] | None,
+        dp: tuple[list[int], list[int], list[int], list[int], bool] | None,
         ngram: tuple[list[list[int]], list[int]] | None,
         grammar_advance: list[bool] | None,
         logprobs: tuple[tuple[list[int], list[int], list[int], int] | None, int] | None,
@@ -1060,8 +1060,8 @@ class HostDataPlane:
         Args:
             plan: The round's plan.
             dp: With attention DP, every rank's batch: tokens, requests and
-                prefill rows each, and whether this rank runs an idle forward
-                in place of its batch. None without attention DP.
+                prefill rows each, ranks scoring prompts, and whether this rank
+                runs an idle forward in place of its batch. None without attention DP.
             ngram: Engram's input windows and positions for the batch, None
                 for a model without Engram.
             grammar_advance: With a grammar row in the batch, whether each
@@ -1079,11 +1079,12 @@ class HostDataPlane:
         dp_metadata = None
         idle_forward = False
         if dp is not None:
-            num_tokens, batch_sizes, num_extends, idle_forward = dp
+            num_tokens, batch_sizes, num_extends, prompt_ranks, idle_forward = dp
             dp_metadata = DpForwardMetadata.from_ranks(
                 global_num_tokens=num_tokens,
                 global_batch_size=batch_sizes,
                 global_num_extends=num_extends,
+                prompt_logprob_ranks=frozenset(prompt_ranks),
                 need_idle_forward=idle_forward,
             )
         forward_ops = plan.forward
@@ -1312,15 +1313,18 @@ class HostDataPlane:
         (``run_remote_prefill_landing``)."""
         self._device.run_remote_prefill_landing(spec_candidates, cache_slot)
 
-    def idle_forward(self, dp: tuple[list[int], list[int], list[int]]) -> None:
+    def idle_forward(
+        self, dp: tuple[list[int], list[int], list[int], list[int]]
+    ) -> None:
         """A frozen round's idle forward: every rank's tokens, requests and
-        prefill rows."""
-        num_tokens, batch_sizes, num_extends = dp
+        prefill rows, plus the ranks scoring prompts."""
+        num_tokens, batch_sizes, num_extends, prompt_ranks = dp
         self._device.run_idle_forward(
             DpForwardMetadata.from_ranks(
                 global_num_tokens=num_tokens,
                 global_batch_size=batch_sizes,
                 global_num_extends=num_extends,
+                prompt_logprob_ranks=frozenset(prompt_ranks),
                 need_idle_forward=True,
             )
         )
