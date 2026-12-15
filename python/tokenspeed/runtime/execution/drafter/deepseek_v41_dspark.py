@@ -416,9 +416,12 @@ class DeepseekV41DSpark(BaseDrafter):
         if self.draft_model.mapping.attn.tp_size != 1:
             raise ValueError("sampled V4.1 DSpark requires attention TP1")
         if isinstance(sampling_backend, FlashInferSamplingBackend):
-            if self.adaptive_verify is None:
+            # flashinfer verifies these drafts adaptively (the packed
+            # token-wise rule) or at fixed width by block verification.
+            if self.adaptive_verify is None and not sampling_backend.block_verify:
                 raise ValueError(
-                    "flashinfer sampled V4.1 DSpark requires adaptive verification"
+                    "flashinfer sampled V4.1 DSpark requires adaptive or block "
+                    "verification"
                 )
         elif isinstance(sampling_backend, SonicSamplingBackend):
             if self.adaptive_verify is not None:
@@ -431,7 +434,7 @@ class DeepseekV41DSpark(BaseDrafter):
                 )
         else:
             raise ValueError(
-                "sampled V4.1 DSpark requires adaptive flashinfer or "
+                "sampled V4.1 DSpark requires adaptive or block flashinfer, or "
                 "fixed-width sonic verification"
             )
         vocab_size = int(self.vocab_size)

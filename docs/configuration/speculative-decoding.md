@@ -445,6 +445,15 @@ supports DP sampling. Prefill-only workers accept the settings but do not
 verify chains or allocate draft probabilities. Pipeline parallelism is not
 supported.
 
+The native DeepSeek V4.1 `DSPARK` drafter runs block verification on the
+fixed-width FlashInfer verifier (`--sampling-backend flashinfer`), with shared
+or DP-local CUDA graphs (`--enable-dp-local-cuda-graph`). Adaptive verification
+(`--enable-dsv41-adaptive-dspark`) keeps the token-wise rule, and this drafter
+does not record proposals for the Triton backend. The FlashInfer verifier
+normalizes whole target rows at every verify position, so it costs more per
+step than Sonic's sampled verification, which works on each row's top 128
+candidates. Measure throughput before comparing the two.
+
 Draft probabilities follow the request temperature; greedy requests retain
 one-hot proposals. Target filtering and grammar masks still apply before
 verification. The verifier uses clipped prefix likelihood ratios, selects the
