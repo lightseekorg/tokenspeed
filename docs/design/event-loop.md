@@ -1715,10 +1715,12 @@ completed native teardown and released the sockets. Encode ranks apply the
 same barrier to their native EPD senders, including startup failures.
 EPD send workers finish an ongoing transfer and discard queued jobs on shutdown.
 
-Normal teardown destroys the engines before the wait completes. Setup keeps the Python
-bootstrap outside the teardown guard, so an error after peer startup
-also waits before releasing Python memory. Only after the barrier does the host
-close the Python caches and communication groups and enter process exit. An
+Normal teardown destroys the engines before the wait completes. If native
+deregistration fails, Mooncake quarantines the engine and its registration
+records, skips native destruction, and reports the failure after the wait.
+Setup keeps the Python bootstrap outside the teardown guard, so an error after
+peer startup also waits before releasing Python memory. Only after the barrier
+does the host close the Python caches and communication groups and enter process exit. An
 HTTP-only EPD receiver has no native engine to wait for; HTTP RVQ sender jobs
 own their payload bytes independently of Python's send ring.
 
