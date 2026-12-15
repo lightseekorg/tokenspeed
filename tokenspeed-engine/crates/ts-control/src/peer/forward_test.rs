@@ -964,3 +964,445 @@ fn restoring_a_queued_disk_offer_requires_a_disk_capable_holder_descriptor() {
     assert!(Attempt::restore(&fetch, &k.reader, &(k.holder.clone(), disk)).is_some());
     assert!(Attempt::restore(&fetch, &k.reader, &(k.holder.clone(), layout())).is_none());
 }
+
+fn scheduler_with_max_leases(
+    name: &str,
+    budget: Duration,
+    max_leases: usize,
+) -> Arc<Mutex<Scheduler>> {
+    crate::init_test_scheduler();
+    Python::attach(|py| {
+        let globals = PyDict::new(py);
+        globals
+            .set_item("ts", ts_scheduler::python_module(py).unwrap())
+            .unwrap();
+        globals.set_item("name", name).unwrap();
+        globals
+            .set_item("timeout_us", budget.as_micros() as u64)
+            .unwrap();
+        globals.set_item("max_leases", max_leases).unwrap();
+        let code = r#"
+cfg = ts.SchedulerConfig()
+cfg.role = ts.SchedulerConfig.Role.P
+cfg.prefix_granularity = 4
+cfg.max_scheduled_tokens = 256
+cfg.max_batch_size = 8
+cfg.max_resident_requests = 8
+cfg.num_device_pages = 64
+cfg.num_snapshot_pages = 1
+cfg.disable_l2_cache = False
+cfg.num_host_pages = 64
+cfg.host_group_packing = [8]
+cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteBack
+cfg.cache_groups = [ts.CacheGroupConfig(group_id="full", block_granularity=4, total_pages=64, cache_blocks_per_lcm_block=8,
+    attn_kind=ts.AttnKind.Full, transfer_policy=ts.CacheTransferPolicy.FullSuffix, shard_count=8)]
+cfg.peer_config = ts.PeerConfig(name=name, incarnation=1, max_leases=max_leases, soft_pin_us=1000000,
+    hard_pin_us=1000000, lookup_timeout_us=timeout_us, min_fetch_tokens=4,
+    landing_tier=ts.PeerLandingTier.Host, max_host_landing_bytes=128, host_block_bytes=[1], host_rank_count=8, host_ready_timeout_us=1000000,
+    versioned_shards=True)
+result = ts.Scheduler(cfg)
+"#;
+        py.run(&CString::new(code).unwrap(), Some(&globals), None)
+            .unwrap();
+        Arc::new(Mutex::new(
+            Scheduler::from_python(&globals.get_item("result").unwrap().unwrap()).unwrap(),
+        ))
+    })
+}
+
+#[test]
+fn offers_lookup_truncates_gated_tail_copy_page_and_pin_grants_prefix() {
+    use super::super::{offers::Offers, servicer::DevicePinGate};
+    use ts_scheduler::{CopyDestinationPage, ForwardEvent, ForwardEventKind};
+
+    let layout = layout();
+    let generation = |name: &str| Generation {
+        name: name.into(),
+        incarnation: 1,
+        epoch: 1,
+    };
+    let reader = generation("reader:1");
+    let holder = generation("holder:1");
+    let event = |kind, id: &str, tokens| ForwardEvent {
+        kind,
+        request_id: id.into(),
+        tokens,
+        spec_candidate_ids: vec![],
+        reserve_num_tokens: 0,
+        bootstrap_token: -1,
+    };
+    // Seed 16 tokens (4 pages of 4 tokens) on all 8 holder schedulers.
+    let caches: Vec<_> = (0..8)
+        .map(|_| {
+            let s = scheduler(&holder.name, Duration::from_secs(1));
+            let mut c = s.lock();
+            c.submit_requests(&[RequestSpec {
+                admission_id: 0,
+                request_id: "seed".into(),
+                session_id: String::new(),
+                cache_group_id: String::new(),
+                shared_prefix_tokens: vec![],
+                peer_holder: String::new(),
+                tokens: (1..=17).collect(),
+                max_new_tokens: 1,
+                max_cached_prefix_tokens: i32::MAX,
+            }])
+            .unwrap();
+            c.advance(&[event(ForwardEventKind::PdBootstrapped, "seed", vec![])])
+                .unwrap();
+            assert!(!c
+                .next_execution_plan(true, false)
+                .forward_batches()
+                .is_empty());
+            c.advance(&[event(ForwardEventKind::ExtendResult, "seed", vec![1])])
+                .unwrap();
+            c.next_execution_plan(true, false);
+            c.advance(&[event(ForwardEventKind::PdSucceeded, "seed", vec![])])
+                .unwrap();
+            drop(c);
+            s
+        })
+        .collect();
+
+    let reader_sched = scheduler(&reader.name, Duration::from_millis(50));
+    let mut rs = reader_sched.lock();
+    rs.submit_requests(&[RequestSpec {
+        admission_id: 0,
+        request_id: "follow".into(),
+        session_id: String::new(),
+        cache_group_id: String::new(),
+        shared_prefix_tokens: vec![],
+        peer_holder: holder.name.clone(),
+        tokens: (1..=17).collect(),
+        max_new_tokens: 1,
+        max_cached_prefix_tokens: i32::MAX,
+    }])
+    .unwrap();
+    rs.advance(&[event(ForwardEventKind::PdBootstrapped, "follow", vec![])])
+        .unwrap();
+    rs.next_execution_plan(true, false);
+    let q = rs.take_peer_lookups().pop().unwrap();
+    drop(rs);
+    let mut attempt = Attempt::new(q);
+    let query = attempt
+        .query(&reader, &layout, &holder, layout.clone())
+        .unwrap();
+    let Message::Lookup(ref key, ..) = query else {
+        unreachable!()
+    };
+
+    // Inspect the full 4-page answer first to read the real block IDs of page 0 and page 3.
+    let mut probe_offers = Offers::new(Arc::default());
+    let full_reply = probe_offers.lookup(
+        key,
+        &holder,
+        &layout,
+        false,
+        &query,
+        &mut caches[0].lock(),
+        &NoPush,
+        10,
+    );
+    let Message::Offered(_, Some((full_offer, _, full_pages))) = full_reply else {
+        panic!("expected 4-page full offer");
+    };
+    assert_eq!(full_offer.end, 16);
+    assert_eq!(full_pages.len(), 4);
+    let page0_block = full_pages.iter().find(|p| p.slot == 0).unwrap().block_id;
+    let page3_block = full_pages.iter().find(|p| p.slot == 3).unwrap().block_id;
+
+    // (b) When page 0 is gated in `DevicePinGate`, `Offers::lookup` returns `Offered(None)`.
+    let gate = Arc::new(DevicePinGate::default());
+    gate.record_unconfirmed_copies(
+        1,
+        &[CopyDestinationPage {
+            group_id: 0,
+            block_id: page0_block,
+        }],
+    );
+    let mut offers: Vec<_> = (0..8).map(|_| Offers::new(gate.clone())).collect();
+    let page0_reply = offers[0].lookup(
+        key,
+        &holder,
+        &layout,
+        false,
+        &query,
+        &mut caches[0].lock(),
+        &NoPush,
+        20,
+    );
+    assert_eq!(page0_reply, Message::Offered(key.clone(), None));
+
+    // (a) Confirm page 0 and gate tail page 3: `Offers::lookup` offers `[page_0..page_2]`
+    // (12 tokens) and `Offers::pin` across all 8 members grants `true`!
+    gate.confirm_copies_through(1);
+    gate.record_unconfirmed_copies(
+        2,
+        &[CopyDestinationPage {
+            group_id: 0,
+            block_id: page3_block,
+        }],
+    );
+    let truncated = offers[0].lookup(
+        key,
+        &holder,
+        &layout,
+        false,
+        &query,
+        &mut caches[0].lock(),
+        &NoPush,
+        30,
+    );
+    let Message::Offered(_, Some((offer, _, pages))) = &truncated else {
+        panic!("expected truncated 3-page offer, got {truncated:?}");
+    };
+    assert_eq!(offer.end, 12);
+    assert_eq!(pages.len(), 3);
+    assert!(pages.iter().all(|p| p.slot < 3));
+    for h in &mut offers[1..] {
+        h.install(&query, &truncated, 4, 8, 30);
+    }
+    let mut votes = Vec::new();
+    for (h, c) in offers.iter_mut().zip(&caches) {
+        let (_, v) = h.pin(key, offer, &mut c.lock(), &NoPush, false, 40);
+        let v = v.unwrap();
+        assert_eq!(v.value, 1, "truncated confirmed prefix must pin cleanly");
+        votes.push(v);
+    }
+    for (h, c) in offers.iter_mut().zip(&caches) {
+        let mut grant = None;
+        for (rank, v) in votes.iter().enumerate() {
+            grant = h.vote(rank, v, &mut c.lock(), false, 40).or(grant);
+        }
+        assert_eq!(
+            grant,
+            Some(Message::Grant(key.clone(), offer.clone(), true))
+        );
+    }
+}
+
+#[test]
+fn answer_lookups_local_preserves_per_key_pin_and_release_capacity_fifo_barriers() {
+    use ts_scheduler::{ForwardEvent, ForwardEventKind};
+
+    let layout = layout();
+    let listener = PeerListener::bind("127.0.0.1", 0).unwrap();
+    let holder_name = format!("127.0.0.1:{}", listener.port());
+    let holder_gen = Generation {
+        name: holder_name.clone(),
+        incarnation: 1,
+        epoch: 1,
+    };
+    let ch = listener.versioned_channel();
+    let _endpoint = start_endpoint(
+        listener,
+        Arc::new(Mutex::new(Some((holder_gen.clone(), layout.clone())))),
+    )
+    .unwrap();
+
+    let (reader_tx, reader_rx) = mpsc::channel();
+    let reader_net = super::super::net::PeerNet::start("127.0.0.1", 0, reader_tx).unwrap();
+    let reader_gen = Generation {
+        name: format!("127.0.0.1:{}", reader_net.port()),
+        incarnation: 1,
+        epoch: 1,
+    };
+
+    let event = |kind, id: &str, tokens| ForwardEvent {
+        kind,
+        request_id: id.into(),
+        tokens,
+        spec_candidate_ids: vec![],
+        reserve_num_tokens: 0,
+        bootstrap_token: -1,
+    };
+    // Configure `max_leases = 1` on the holder schedulers so capacity gating is exact.
+    let caches: Vec<_> = (0..8)
+        .map(|_| {
+            let s = scheduler_with_max_leases(&holder_name, Duration::from_secs(1), 1);
+            let mut c = s.lock();
+            c.submit_requests(&[RequestSpec {
+                admission_id: 0,
+                request_id: "seed".into(),
+                session_id: String::new(),
+                cache_group_id: String::new(),
+                shared_prefix_tokens: vec![],
+                peer_holder: String::new(),
+                tokens: (1..=17).collect(),
+                max_new_tokens: 1,
+                max_cached_prefix_tokens: i32::MAX,
+            }])
+            .unwrap();
+            c.advance(&[event(ForwardEventKind::PdBootstrapped, "seed", vec![])])
+                .unwrap();
+            c.next_execution_plan(true, false);
+            c.advance(&[event(ForwardEventKind::ExtendResult, "seed", vec![1])])
+                .unwrap();
+            c.next_execution_plan(true, false);
+            c.advance(&[event(ForwardEventKind::PdSucceeded, "seed", vec![])])
+                .unwrap();
+            drop(c);
+            s
+        })
+        .collect();
+
+    let origin = Instant::now();
+    let inbox = ch.inbox.clone();
+    let mut ch_opt = Some(ch);
+    let mut controls: Vec<Control> = (0..8)
+        .map(|rank| {
+            let (c, _) = Control::new(
+                origin,
+                layout.clone(),
+                rank,
+                holder_gen.clone(),
+                ch_opt.take(),
+                Arc::default(),
+                Arc::new(NoPush),
+                0,
+                5_000_000,
+                Duration::from_secs(1),
+            );
+            c
+        })
+        .collect();
+
+    // Build two real Lookup messages `lookup_k1` and `lookup_k2` from a reader scheduler.
+    let make_lookup = |lease_idx: u64, rid: &str| -> (Key, Message) {
+        let rs = scheduler(&reader_gen.name, Duration::from_secs(1));
+        let mut s = rs.lock();
+        s.submit_requests(&[RequestSpec {
+            admission_id: lease_idx,
+            request_id: rid.into(),
+            session_id: String::new(),
+            cache_group_id: String::new(),
+            shared_prefix_tokens: vec![],
+            peer_holder: holder_name.clone(),
+            tokens: (1..=17).collect(),
+            max_new_tokens: 1,
+            max_cached_prefix_tokens: i32::MAX,
+        }])
+        .unwrap();
+        s.advance(&[event(ForwardEventKind::PdBootstrapped, rid, vec![])])
+            .unwrap();
+        s.next_execution_plan(true, false);
+        let mut q = s.take_peer_lookups().pop().unwrap();
+        q.lease.id = lease_idx;
+        let mut a = Attempt::new(q);
+        let msg = a
+            .query(&reader_gen, &layout, &holder_gen, layout.clone())
+            .unwrap();
+        let Message::Lookup(ref k, ..) = msg else {
+            unreachable!()
+        };
+        (k.clone(), msg)
+    };
+    let (k0, lookup_k0) = make_lookup(10, "r0");
+    let (k1, lookup_k1) = make_lookup(11, "r1");
+    let (k2, lookup_k2) = make_lookup(12, "r2");
+
+    let recv_msg = || {
+        let frames = reader_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        Message::decode(&frames[1], true).unwrap()
+    };
+
+    // Issue `lookup_k1` locally on rank 0 at t = 100 to establish soft `offer_1` (`until = 2_000_100`).
+    inbox.lock().push_back((Instant::now(), lookup_k1.clone()));
+    assert_eq!(
+        controls[0].answer_lookups_local(&mut caches[0].lock(), 100),
+        1
+    );
+    let Message::Offered(got_k1, Some((offer_1, _, _))) = recv_msg() else {
+        panic!("expected soft offer_1 for k1");
+    };
+    assert_eq!(got_k1, k1);
+
+    // Part A: Queue `[Lookup(K0), Pin(K1, offer_1), Lookup(K1)]` in `inbox`.
+    // Calling `answer_lookups_local` at `now = 2_500_000` (past `offer_1.until`)
+    // MUST hoist `Lookup(K0)` (`returns 1`) while keeping `Lookup(K1)` behind
+    // `Pin(K1, offer_1)` so `offer_1` is NOT overwritten!
+    {
+        let mut q_inbox = inbox.lock();
+        let now_inst = Instant::now();
+        q_inbox.push_back((now_inst, lookup_k0));
+        q_inbox.push_back((now_inst, Message::Pin(k1.clone(), offer_1.clone())));
+        q_inbox.push_back((now_inst, lookup_k1));
+    }
+    assert_eq!(
+        controls[0].answer_lookups_local(&mut caches[0].lock(), 2_500_000),
+        1
+    );
+    let Message::Offered(got_k0, Some(_)) = recv_msg() else {
+        panic!("expected Lookup(K0) ahead of Pin(K1) to be answered locally");
+    };
+    assert_eq!(got_k0, k0);
+    assert_eq!(inbox.lock().len(), 2);
+
+    // Run the coordinated round at t = 500_000 (two ticks: Pin -> PINNED votes -> Grant):
+    // `Pin(K1, offer_1)` runs BEFORE `Lookup(K1)` and grants `Grant(K1, offer_1, true)`!
+    let step_all = |controls: &mut [Control], caches: &[Arc<Mutex<Scheduler>>], now_us: i64| {
+        let raw_reports: Vec<Vec<u8>> = controls.iter_mut().map(Control::report).collect();
+        for (rank, c) in controls.iter_mut().enumerate() {
+            let unpacked = Control::unpack(&raw_reports).unwrap();
+            let mut round = PeerRound {
+                now_us,
+                ..Default::default()
+            };
+            c.advance(unpacked, &mut caches[rank].lock(), None, &mut round)
+                .unwrap();
+        }
+    };
+    step_all(&mut controls, &caches, 500_000);
+    // `Lookup(K1)` ran AFTER `Pin(K1, offer_1)` transitioned `K1` to `Preparing`,
+    // so `Lookup(K1)` returned a harmless miss without disturbing `Pin(K1)`!
+    assert_eq!(recv_msg(), Message::Offered(k1.clone(), None));
+    step_all(&mut controls, &caches, 500_100);
+    assert_eq!(
+        recv_msg(),
+        Message::Grant(k1.clone(), offer_1.clone(), true)
+    );
+
+    // Part B: With `K1` holding the sole active lease (`max_leases = 1`), queue
+    // `[Release(K1, offer_1.id, Complete), Lookup(K2)]` in `inbox`.
+    // `answer_lookups_local` MUST NOT hoist `Lookup(K2)` ahead of `Release(K1)`.
+    {
+        let mut q_inbox = inbox.lock();
+        let now_inst = Instant::now();
+        q_inbox.push_back((
+            now_inst,
+            Message::Release(k1.clone(), offer_1.id, Disposition::Complete),
+        ));
+        q_inbox.push_back((now_inst, lookup_k2.clone()));
+    }
+    assert_eq!(
+        controls[0].answer_lookups_local(&mut caches[0].lock(), 600_000),
+        0,
+        "Lookup(K2) must not bypass an earlier Release(K1) in inbox"
+    );
+    assert_eq!(inbox.lock().len(), 2);
+
+    // Keep only `Release(K1)` for the close+unpin round, then verify `Lookup(K2)`
+    // succeeds immediately once `Release(K1)` has freed the `max_leases = 1` slot!
+    let saved_lookup_k2 = inbox.lock().pop_back().unwrap().1;
+    step_all(&mut controls, &caches, 600_100);
+    step_all(&mut controls, &caches, 600_200);
+    assert_eq!(
+        recv_msg(),
+        Message::Ack(
+            k1.clone(),
+            offer_1.id,
+            Disposition::Complete,
+            Closure::Closed
+        )
+    );
+    inbox.lock().push_back((Instant::now(), saved_lookup_k2));
+    assert_eq!(
+        controls[0].answer_lookups_local(&mut caches[0].lock(), 600_300),
+        1
+    );
+    let Message::Offered(got_k2, Some((offer_2, _, _))) = recv_msg() else {
+        panic!("expected Lookup(K2) to hit once Release(K1) freed capacity");
+    };
+    assert_eq!(got_k2, k2);
+    assert_eq!(offer_2.end, 16);
+}

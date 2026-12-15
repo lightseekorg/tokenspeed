@@ -186,11 +186,16 @@ pub struct PeerRound {
     pub landed: Vec<(String, i32, i32)>,
     /// Attribution for lookup decisions and failed landings on the reporting owner.
     pub decisions: Vec<(String, &'static str)>,
+    /// Async Host landings reserved directly by `reserve_host` (rank 0 summary).
+    pub async_fetches: Vec<PeerFetchView>,
 }
 
 impl PeerRound {
     fn has_feedback(&self) -> bool {
-        !self.events.is_empty() || !self.decisions.is_empty() || !self.landed.is_empty()
+        !self.events.is_empty()
+            || !self.decisions.is_empty()
+            || !self.landed.is_empty()
+            || !self.async_fetches.is_empty()
     }
 }
 

@@ -391,6 +391,7 @@ public:
 
     std::int32_t CacheGroupTotalPages(const std::string& group_id) const;
     std::int32_t CacheGroupAvailablePages(const std::string& group_id) const;
+    const std::vector<std::string>& CacheGroupIds() const { return cache_group_ids_; }
 
     // Test/diagnostic view of pdTransferInFlight by request id.
     bool PdTransferPinned(const std::string& request_id) const;

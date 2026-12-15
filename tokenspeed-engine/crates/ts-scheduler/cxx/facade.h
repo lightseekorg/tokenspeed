@@ -74,6 +74,7 @@ struct PinSampleView;
 struct PeerStatsView;
 struct PeerLeaseView;
 struct PeerPageView;
+struct CopyDestinationPage;
 
 std::uint32_t cache_event_protocol_version();
 void install_cache_event_observer(tokenspeed::Scheduler& scheduler, rust::Box<CacheEventObserver> observer);
@@ -163,6 +164,8 @@ rust::Vec<ForwardBatchView> plan_forward_batches(const tokenspeed::ExecutionPlan
 rust::Vec<rust::String> plan_completed_prompts(const tokenspeed::ExecutionPlan& plan);
 bool plan_needs_device(const tokenspeed::ExecutionPlan& plan);
 bool plan_has_pages_to_copy(const tokenspeed::ExecutionPlan& plan);
+rust::Vec<CopyDestinationPage> plan_copy_destination_pages(const tokenspeed::ExecutionPlan& plan,
+                                                           const tokenspeed::Scheduler& scheduler);
 rust::Vec<ForwardBatchView> plan_remote_decode(const tokenspeed::ExecutionPlan& plan);
 rust::Vec<ForwardBatchView> plan_remote_prefill(const tokenspeed::ExecutionPlan& plan);
 rust::Vec<TransferBatchView> plan_forward_transfer(const tokenspeed::ExecutionPlan& plan);

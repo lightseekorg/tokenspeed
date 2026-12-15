@@ -1051,6 +1051,31 @@ bool plan_has_pages_to_copy(const tokenspeed::ExecutionPlan& plan) {
     return false;
 }
 
+rust::Vec<CopyDestinationPage> plan_copy_destination_pages(const tokenspeed::ExecutionPlan& plan,
+                                                           const tokenspeed::Scheduler& scheduler) {
+    rust::Vec<CopyDestinationPage> out;
+    const auto& group_ids = scheduler.CacheGroupIds();
+    for (const auto& [group_id, pairs] : plan.pages_to_copy) {
+        if (pairs.empty()) continue;
+        const auto it = std::find(group_ids.begin(), group_ids.end(), group_id);
+        if (it == group_ids.end()) {
+            // Fail closed: signal an unknown group so the peer DevicePinGate
+            // blocks all Device pins until this forward confirms.
+            out.push_back(CopyDestinationPage{
+                .group_id = std::numeric_limits<std::uint32_t>::max(),
+                .block_id = -1,
+            });
+            continue;
+        }
+        const auto gid = static_cast<std::uint32_t>(std::distance(group_ids.begin(), it));
+        for (const auto& [src, dst] : pairs) {
+            (void)src;
+            out.push_back(CopyDestinationPage{.group_id = gid, .block_id = dst});
+        }
+    }
+    return out;
+}
+
 rust::Vec<ForwardBatchView> plan_remote_decode(const tokenspeed::ExecutionPlan& plan) {
     return optional_batch(plan.remote_decode);
 }

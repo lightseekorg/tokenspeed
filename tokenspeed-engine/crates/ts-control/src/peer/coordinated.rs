@@ -464,6 +464,101 @@ impl Control {
             }
         }
     }
+
+    fn handle_lookup(&mut self, m: &Message, s: &mut Scheduler, now: i64) {
+        let Message::Lookup(k, ..) = m else {
+            return;
+        };
+        let previous = self.offers.offer_id(k);
+        let reply = if self.admission {
+            self.offers.lookup(
+                k,
+                &self.gen,
+                &self.layout,
+                self.replica_can_serve_disk,
+                m,
+                s,
+                self.pusher.as_ref(),
+                now,
+            )
+        } else {
+            Message::Offered(k.clone(), None)
+        };
+        let reply = match reply {
+            Message::Offered(k, Some((_, _, pages)))
+                if pages.len() > super::v1::MAX_MANIFEST_ROWS =>
+            {
+                tracing::warn!(
+                    rows = pages.len(),
+                    limit = super::v1::MAX_MANIFEST_ROWS,
+                    "peer offer exceeded manifest row limit; answering as miss"
+                );
+                Message::Offered(k, None)
+            }
+            other => other,
+        };
+        if matches!(
+            &reply,
+            Message::Offered(_, Some((o, _, _))) if Some(o.id) != previous
+        ) {
+            self.proposals.push((now, m.clone(), reply.clone()));
+        }
+        self.send(reply);
+    }
+
+    /// Leader-only fast path: answer inbound read-only `Message::Lookup`
+    /// requests immediately without waiting for all replica members to align on
+    /// the same `CacheWait` point. Non-lookup messages stay in `inbox` in exact
+    /// FIFO order for the next coordinated round, and positive soft-offer
+    /// proposals are queued ahead of any subsequent `Pin` on `reports[0]`.
+    pub fn answer_lookups_local(&mut self, s: &mut Scheduler, now: i64) -> usize {
+        if self.rank != 0 {
+            return 0;
+        }
+        let Some(ch) = &self.ch else {
+            return 0;
+        };
+        let mut lookups = Vec::new();
+        {
+            let mut inbox = ch.inbox.lock();
+            if !inbox.iter().any(|(_, m)| matches!(m, Message::Lookup(..))) {
+                return 0;
+            }
+            let mut keep = VecDeque::with_capacity(inbox.len());
+            let mut blocked_keys: HashSet<Key> = HashSet::new();
+            let mut saw_release = false;
+            for (at, msg) in inbox.drain(..) {
+                match &msg {
+                    Message::Pin(k, ..) => {
+                        blocked_keys.insert(k.clone());
+                        keep.push_back((at, msg));
+                    }
+                    Message::Release(k, ..) => {
+                        saw_release = true;
+                        blocked_keys.insert(k.clone());
+                        keep.push_back((at, msg));
+                    }
+                    Message::Lookup(k, ..) if !saw_release && !blocked_keys.contains(k) => {
+                        lookups.push(msg);
+                    }
+                    _ => {
+                        keep.push_back((at, msg));
+                    }
+                }
+            }
+            if lookups.is_empty() {
+                *inbox = keep;
+                return 0;
+            }
+            *inbox = keep;
+        }
+        let count = lookups.len();
+        for m in &lookups {
+            self.handle_lookup(m, s, now);
+        }
+        count
+    }
+
     fn receive(&mut self, received: i64, m: Message, s: &mut Scheduler, round: &mut PeerRound) {
         let now = round.now_us;
         match &m {
@@ -502,42 +597,8 @@ impl Control {
                     self.send(q);
                 }
             }
-            Message::Lookup(k, ..) if self.rank == 0 => {
-                let previous = self.offers.offer_id(k);
-                let reply = if self.admission {
-                    self.offers.lookup(
-                        k,
-                        &self.gen,
-                        &self.layout,
-                        self.replica_can_serve_disk,
-                        &m,
-                        s,
-                        self.pusher.as_ref(),
-                        now,
-                    )
-                } else {
-                    Message::Offered(k.clone(), None)
-                };
-                let reply = match reply {
-                    Message::Offered(k, Some((_, _, pages)))
-                        if pages.len() > super::v1::MAX_MANIFEST_ROWS =>
-                    {
-                        tracing::warn!(
-                            rows = pages.len(),
-                            limit = super::v1::MAX_MANIFEST_ROWS,
-                            "peer offer exceeded manifest row limit; answering as miss"
-                        );
-                        Message::Offered(k, None)
-                    }
-                    other => other,
-                };
-                if matches!(
-                    &reply,
-                    Message::Offered(_, Some((o, _, _))) if Some(o.id) != previous
-                ) {
-                    self.proposals.push((now, m.clone(), reply.clone()));
-                }
-                self.send(reply);
+            Message::Lookup(..) if self.rank == 0 => {
+                self.handle_lookup(&m, s, now);
             }
             Message::Offered(k, offer) => {
                 // A restarted holder can only reject a lookup carrying its old
@@ -743,7 +804,7 @@ impl Control {
         let decisions_before_tick = round.decisions.len();
         for a in self.attempts.values_mut() {
             if self.async_host {
-                if let Some(v) = a.reserve_host(s, &self.layout, now, round)? {
+                if let Some(v) = a.reserve_host(s, &self.layout, self.rank, now, round)? {
                     self.votes.push(v);
                 }
             }

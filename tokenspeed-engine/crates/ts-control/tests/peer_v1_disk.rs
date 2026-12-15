@@ -409,6 +409,8 @@ struct MultiRankReplica {
     next_seed: u8,
     /// Last LookupAnswered offered pages observed on rank 0.
     last_offered_pages: Vec<PeerPageView>,
+    /// Async Host landings observed on rank 0 in the last round.
+    last_async_fetches: Vec<PeerFetchView>,
     /// Whether rank 0 observed `FetchFrozen`.
     saw_frozen: bool,
 }
@@ -773,6 +775,7 @@ impl MultiRankReplica {
             write_gate,
             next_seed: 1,
             last_offered_pages: Vec::new(),
+            last_async_fetches: Vec::new(),
             saw_frozen: false,
         }
     }
@@ -991,6 +994,7 @@ impl MultiRankReplica {
             }
 
             if r.rank == 0 {
+                self.last_async_fetches = round.async_fetches;
                 r0_fetches = fetches;
                 r0_rows = plan
                     .forward_batches()
@@ -1089,7 +1093,11 @@ fn drive_peer_landing(
         );
         holder.round();
         let (rows, fetches) = reader.round();
-        if let Some(f) = fetches.into_iter().find(|f| f.request_id == request_id) {
+        if let Some(f) = fetches
+            .into_iter()
+            .chain(reader.last_async_fetches.drain(..))
+            .find(|f| f.request_id == request_id)
+        {
             observed_fetch = Some(f);
         }
         if let Some((_, prefix)) = rows.into_iter().find(|(r, _)| r == request_id) {

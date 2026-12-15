@@ -1340,6 +1340,12 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             self.record_scheduler_metrics(None, &cache_ops, 0);
             let frozen_has_copies = plan.has_pages_to_copy();
             let device_work = plan.needs_device() || retirement_id.is_some();
+            if device_work && frozen_has_copies {
+                if let Some(peer) = self.peer.as_ref() {
+                    let copy_dests = plan.copy_destination_pages(&self.scheduler);
+                    peer.record_unconfirmed_copy_pages(self.forwards_dispatched + 1, &copy_dests);
+                }
+            }
             busy |= device_work;
             if device_work {
                 self.data_plane.execute(
@@ -1354,7 +1360,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 // No forward of its own: the next one dispatched is behind it.
                 self.copies_confirmed_at = Some(self.forwards_dispatched + 1);
             }
-            let copies_clear = self.copies_confirmed_at.is_none();
+            let mut copies_clear = self.copies_confirmed_at.is_none();
             let mut forwarded = false;
             if let Some(dp) = self.dp_round(None, &mut stop, copies_clear)? {
                 if dp.idle_forward && memory_resident {
@@ -1366,6 +1372,8 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                             data_plane.idle_forward(&dp)
                         })?;
                     }
+                    self.confirm_copy_pages_on_idle_forward();
+                    copies_clear = self.copies_confirmed_at.is_none();
                     forwarded = true;
                 }
             }
@@ -1544,13 +1552,19 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 self.outputs.mark_planned(&batch.request_ids, false);
             }
         }
-        // Keep `self.scheduler` locked for coordinated peers and whenever
-        // `pages_to_copy` may still be pending on the device; an autonomous
-        // single-member peer can safely use the scheduler during the DP
-        // collective when no device copy batch is unconfirmed.
-        let dp_unlock = self.peer.as_ref().is_some_and(Peer::lends_scheduler)
-            && !has_device_copies
-            && self.copies_confirmed_at.is_none();
+        // Record any unconfirmed `pages_to_copy` Device destination pages in the
+        // peer `DevicePinGate` BEFORE lending `self.scheduler`. That protects
+        // those specific destination pages until their confirming forward
+        // completes, while keeping `ts-peer-shards` unblocked for `Lookup`,
+        // `Release`, `Host`/`Disk` pins, and unrelated `Device` pins during
+        // `dp_round`, `data_plane.execute`, and `commit_down_to`.
+        if has_device_copies {
+            if let Some(peer) = self.peer.as_ref() {
+                let copy_dests = plan.copy_destination_pages(&self.scheduler);
+                peer.record_unconfirmed_copy_pages(self.forwards_dispatched + 1, &copy_dests);
+            }
+        }
+        let dp_unlock = self.peer.as_ref().is_some_and(Peer::lends_scheduler);
         let dp = self.dp_round(forward.as_ref(), stop, dp_unlock)?;
         if dp.as_ref().is_some_and(|dp| dp.idle_forward) {
             // Padding for a peer is not a local request batch.
@@ -1622,9 +1636,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         let mut queued = false;
         let device_work = plan.needs_device() || idle_forward || retirement_id.is_some();
         if device_work {
-            let copies_clear = !has_device_copies && self.copies_confirmed_at.is_none();
-            let executed = if copies_clear
-                && (idle_forward || self.peer.as_ref().is_some_and(Peer::lends_scheduler))
+            let executed = if idle_forward || self.peer.as_ref().is_some_and(Peer::lends_scheduler)
             {
                 let _window = self.peer.as_ref().and_then(|p| {
                     p.cache_window(crate::peer::CacheWait::Execute, self.forwards_dispatched)
@@ -1646,7 +1658,11 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 queued = true;
             }
         }
-        if device_work && has_device_copies {
+        if idle_forward {
+            // Synchronous idle forward ran behind any earlier or current-round
+            // device copies without incrementing `self.forwards_dispatched`.
+            self.confirm_copy_pages_on_idle_forward();
+        } else if device_work && has_device_copies {
             // Its own forward runs behind the copies; without one, the next
             // forward dispatched does.
             self.copies_confirmed_at = Some(self.forwards_dispatched + u64::from(!queued));
@@ -3027,12 +3043,28 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         Ok(agreed != 0)
     }
 
+    fn confirm_copy_pages_on_idle_forward(&mut self) {
+        let target = self.forwards_dispatched + 1;
+        if let Some(peer) = self.peer.as_ref() {
+            peer.confirm_copy_pages_through(target);
+        }
+        if self.copies_confirmed_at.is_some_and(|at| target >= at) {
+            self.copies_confirmed_at = None;
+        }
+    }
+
     /// One clear attempt: None yields to the normal round so native I/O can
     /// retire. Explicit unsafe access or the drain deadline selects recovery.
     fn clear_cache(&mut self) -> Result<Option<ClearResult>, LoopError> {
         let result = self.advance_cache_clear()?;
         if result.is_some() {
             self.cache_clear_started = None;
+        }
+        if result == Some(ClearResult::Cleared) {
+            self.copies_confirmed_at = None;
+            if let Some(peer) = self.peer.as_ref() {
+                peer.clear_unconfirmed_copy_pages();
+            }
         }
         Ok(result)
     }
@@ -4084,7 +4116,11 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                     if result == "admission" {
                         usage.admission_at = Some(Instant::now());
                     } else if result == "landing" {
-                        usage.admission_at = None;
+                        if let Some(start) = usage.admission_at.take() {
+                            metrics
+                                .peer
+                                .stage("admission", "ok", start.elapsed().as_secs_f64());
+                        }
                     } else if let Some(start) = usage.lookup_at.take() {
                         metrics.peer.stage(
                             "lookup_to_ready",
@@ -4437,13 +4473,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             let (batch, input_logprobs, pending) = self.in_flight.pop_front().expect("non-empty");
             let data_plane = &mut self.data_plane;
             let result = {
-                let _window = self
-                    .peer
-                    .as_ref()
-                    .filter(|_| self.copies_confirmed_at.is_none())
-                    .and_then(|p| {
-                        p.cache_window(crate::peer::CacheWait::Complete, self.forwards_completed)
-                    });
+                let _window = self.peer.as_ref().and_then(|p| {
+                    p.cache_window(crate::peer::CacheWait::Complete, self.forwards_completed)
+                });
                 ArcMutexGuard::unlocked(&mut self.scheduler, || data_plane.complete(pending))?
             };
             if let Some(metrics) = &self.metrics {
@@ -4459,6 +4491,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 );
             }
             self.forwards_completed += 1;
+            if let Some(peer) = self.peer.as_ref() {
+                peer.confirm_copy_pages_through(self.forwards_completed);
+            }
             if self
                 .copies_confirmed_at
                 .is_some_and(|at| self.forwards_completed >= at)

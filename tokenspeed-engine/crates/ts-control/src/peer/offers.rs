@@ -269,12 +269,14 @@ impl Offers {
         }
         let hash: Digest = Sha256::digest(msg.encode()).into();
         // Expiration may run after this round's messages. Replace only unpinned
-        // metadata; a new lookup always gets a fresh holder-issued capability.
-        if self
-            .records
-            .get(key)
-            .is_some_and(|r| r.phase == Phase::Soft && r.until <= now)
-        {
+        // metadata (including soft offers whose Device pages became gated by a
+        // newly recorded `pages_to_copy`); a new lookup always gets a fresh
+        // holder-issued capability.
+        if self.records.get(key).is_some_and(|r| {
+            r.phase == Phase::Soft
+                && (r.until <= now
+                    || (r.query == hash && !self.device_pin_gate.allows(&r.checkpoint.pages)))
+        }) {
             self.records.remove(key);
         }
         if let Some(r) = self.records.get(key) {
@@ -282,6 +284,7 @@ impl Offers {
                 || r.phase != Phase::Soft
                 || r.until <= now
                 || (!can_push_disk && r.checkpoint.pages.iter().any(|p| p.tier == PeerTier::Disk))
+                || !self.device_pin_gate.allows(&r.checkpoint.pages)
             {
                 return miss();
             }
@@ -304,11 +307,15 @@ impl Offers {
         // its Device/Host prefix instead of returning a full miss.
         let mut answer = query_answer(&event, can_push_disk);
         let grain = layout.contract.plan.prefix_granularity as i32;
-        if answer.pages.len() > MAX_MANIFEST_ROWS && grain > 0 && answer.num_tokens >= grain {
+        if (answer.pages.len() > MAX_MANIFEST_ROWS || !self.device_pin_gate.allows(&answer.pages))
+            && grain > 0
+            && answer.num_tokens >= grain
+        {
             // Cap the offered checkpoint to the longest valid prefix whose
-            // manifest fits within MAX_MANIFEST_ROWS so the encoded Offer and
-            // replica proposal report always round-trip cleanly through
-            // v1::Message::decode without halting the control loop.
+            // manifest fits within MAX_MANIFEST_ROWS and whose Device pages are
+            // all allowed by `device_pin_gate`, so the encoded Offer always
+            // round-trips cleanly and an immediate reader PIN never fails
+            // `Grant(false)` on an unconfirmed `pages_to_copy` destination.
             let mut best = None;
             let mut lo = 1i32;
             let mut hi = if answer.num_tokens % grain != 0 {
@@ -337,7 +344,9 @@ impl Offers {
                     checkpoint: event.checkpoint.clone(),
                 };
                 let candidate = query_answer(&probe, can_push_disk);
-                if candidate.pages.len() <= MAX_MANIFEST_ROWS {
+                if candidate.pages.len() <= MAX_MANIFEST_ROWS
+                    && self.device_pin_gate.allows(&candidate.pages)
+                {
                     if candidate.num_tokens > 0 && !candidate.pages.is_empty() {
                         best = Some(candidate);
                     }
@@ -357,6 +366,7 @@ impl Offers {
             || end as usize > p.tokens.len()
             || answer.pages.is_empty()
             || answer.pages.len() > MAX_MANIFEST_ROWS
+            || !self.device_pin_gate.allows(&answer.pages)
             || answer.pages.iter().any(|page| match page.tier {
                 PeerTier::Device | PeerTier::Host => false,
                 PeerTier::Disk => {
@@ -1187,5 +1197,100 @@ mod verification {
             }
             other => panic!("expected capped offer for 65,537 rows, got {other:?}"),
         }
+
+        // Case 3: DevicePinGate truncates unconfirmed tail Device copy pages to
+        // the longest confirmed prefix, and returns `Offered(None)` when page 0
+        // itself is gated (including invalidating an existing cached soft offer).
+        let gate = Arc::new(DevicePinGate::default());
+        let mut gated_offers = Offers::new(gate.clone());
+        let synth_device = |candidate: &PeerEventView| {
+            let blocks = candidate.max_tokens / 16;
+            let pages = (0..blocks)
+                .map(|slot| PeerPageView {
+                    group_id: 0,
+                    slot,
+                    tier: PeerTier::Device,
+                    block_id: slot + 1,
+                    slot_gen: 0,
+                })
+                .collect();
+            PeerAnswerView {
+                lease: candidate.lease.clone(),
+                kind: ts_scheduler::PeerAnswerKind::Lookup,
+                num_tokens: blocks * 16,
+                held: false,
+                pages,
+            }
+        };
+
+        // First populate a 4-page (64-token) cached soft offer while ungated.
+        let (key_gate, lookup_gate) = make_lookup(10, 4);
+        let initial_reply = gated_offers.lookup_with(
+            &key_gate,
+            &local,
+            &layout,
+            false,
+            &lookup_gate,
+            1_000_000,
+            |candidate, _| synth_device(candidate),
+        );
+        match initial_reply {
+            Message::Offered(_, Some((offer, _, pages))) => {
+                assert_eq!(offer.id, 1);
+                assert_eq!(offer.end, 64);
+                assert_eq!(pages.len(), 4);
+            }
+            other => panic!("expected full 4-page soft offer, got {other:?}"),
+        }
+
+        // Now gate tail block_id = 4 (slot 3): repeating the lookup must drop
+        // the now-blocked cached soft offer and truncate cleanly to 3 pages (48 tokens).
+        gate.record_unconfirmed_copies(
+            1,
+            &[ts_scheduler::CopyDestinationPage {
+                group_id: 0,
+                block_id: 4,
+            }],
+        );
+        let truncated_reply = gated_offers.lookup_with(
+            &key_gate,
+            &local,
+            &layout,
+            false,
+            &lookup_gate,
+            1_000_100,
+            |candidate, _| synth_device(candidate),
+        );
+        match truncated_reply {
+            Message::Offered(_, Some((offer, _, pages))) => {
+                assert_eq!(offer.id, 2);
+                assert_eq!(offer.end, 48);
+                assert_eq!(pages.len(), 3);
+                assert!(pages.iter().all(|p| p.block_id <= 3));
+            }
+            other => panic!("expected truncated 3-page offer, got {other:?}"),
+        }
+
+        // Gate block_id = 1 (page 0): lookup must return `Offered(None)` without
+        // consuming an offer ID.
+        gate.record_unconfirmed_copies(
+            2,
+            &[ts_scheduler::CopyDestinationPage {
+                group_id: 0,
+                block_id: 1,
+            }],
+        );
+        let (key_page0, lookup_page0) = make_lookup(11, 4);
+        let miss_reply = gated_offers.lookup_with(
+            &key_page0,
+            &local,
+            &layout,
+            false,
+            &lookup_page0,
+            1_000_200,
+            |candidate, _| synth_device(candidate),
+        );
+        assert_eq!(miss_reply, Message::Offered(key_page0, None));
+        assert_eq!(gated_offers.next, 3);
     }
 }

@@ -465,6 +465,7 @@ impl Attempt {
         &mut self,
         scheduler: &mut ts_scheduler::Scheduler,
         local: &Replica,
+        rank: usize,
         now: i64,
         round: &mut PeerRound,
     ) -> Result<Option<Vote>, super::PeerError> {
@@ -481,7 +482,26 @@ impl Attempt {
             .reserve_peer_host(&self.lookup.lease, end, &mut retry)
             .map_err(|e| super::PeerError::Worker(e.to_string()))?;
         if let Some(fetch) = fetches.into_iter().next() {
-            return Ok(self.reserve(fetch, local, 0, now));
+            let summary = (rank == 0).then(|| PeerFetchView {
+                request_id: fetch.request_id.clone(),
+                lease: fetch.lease.clone(),
+                holder: fetch.holder.clone(),
+                begin_tokens: fetch.begin_tokens,
+                end_tokens: fetch.end_tokens,
+                destinations: fetch.destinations.clone(),
+                tokens: Vec::new(),
+                prefix_hashes: Vec::new(),
+                checkpoint: Vec::new(),
+            });
+            let rid = fetch.request_id.clone();
+            let vote = self.reserve(fetch, local, rank, now);
+            if vote.is_some() {
+                round.decisions.push((rid, "landing"));
+                if let Some(s) = summary {
+                    round.async_fetches.push(s);
+                }
+            }
+            return Ok(vote);
         }
         if !retry || now >= self.deadline {
             round
@@ -541,8 +561,12 @@ impl Attempt {
     }
     fn close(&mut self, d: Disposition, now: i64) -> Message {
         self.phase = Phase::Closing(d);
-        self.retry = now.saturating_add(50_000);
-        self.deadline = now.saturating_add(2_000_000);
+        self.retry = now.saturating_add(25_000);
+        let timeout_us = match d {
+            Disposition::Complete => 5_000_000,
+            Disposition::Abort => 2_000_000,
+        };
+        self.deadline = now.saturating_add(timeout_us);
         Message::Release(
             self.key.clone().unwrap(),
             self.offer.as_ref().unwrap().id,
@@ -1094,12 +1118,22 @@ mod verification {
             let (mut a, key, offer) = granted_candidate();
             let release = a.close(Disposition::Complete, 1);
             let mut round = PeerRound::default();
-            let (_, retry) = a.tick(
+            let (_, early_retry) = a.tick(
                 100,
                 None,
                 None,
                 Duration::from_secs(1),
                 3_000_001,
+                &mut round,
+            );
+            assert_eq!(early_retry, Some(release.clone()));
+            assert!(round.events.is_empty());
+            let (_, retry) = a.tick(
+                100,
+                None,
+                None,
+                Duration::from_secs(1),
+                6_000_001,
                 &mut round,
             );
             assert_eq!(retry, Some(release));

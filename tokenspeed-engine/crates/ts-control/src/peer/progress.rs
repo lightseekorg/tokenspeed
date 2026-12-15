@@ -91,12 +91,33 @@ impl Progress {
                 let mut run = || -> Result<(), PeerError> {
                     while !stopped.load(Ordering::Acquire) {
                         if leader {
+                            if point_worker.lock().is_some() {
+                                if let Some(mut cache) = scheduler.try_lock() {
+                                    if point_worker.lock().is_some() {
+                                        let now = i64::try_from(origin.elapsed().as_micros())
+                                            .unwrap_or(i64::MAX);
+                                        control.lock().answer_lookups_local(&mut cache, now);
+                                    }
+                                }
+                            }
+                            if point_worker.lock().is_none() || !control.lock().has_work() {
+                                thread::park();
+                                continue;
+                            }
                             thread::park_timeout(Duration::from_millis(1));
                             if stopped.load(Ordering::Acquire) {
                                 break;
                             }
+                            if point_worker.lock().is_some() {
+                                if let Some(mut cache) = scheduler.try_lock() {
+                                    if point_worker.lock().is_some() {
+                                        let now = i64::try_from(origin.elapsed().as_micros())
+                                            .unwrap_or(i64::MAX);
+                                        control.lock().answer_lookups_local(&mut cache, now);
+                                    }
+                                }
+                            }
                             if point_worker.lock().is_none() || !control.lock().has_work() {
-                                thread::park();
                                 continue;
                             }
                         }
@@ -174,6 +195,7 @@ impl Progress {
                     round.decisions.extend(result.decisions);
                     round.events.extend(result.events);
                     round.landed.extend(result.landed);
+                    round.async_fetches.extend(result.async_fetches);
                 }
                 Ok(Err(e)) => return Err(e),
                 Err(mpsc::TryRecvError::Empty) => return Ok(()),

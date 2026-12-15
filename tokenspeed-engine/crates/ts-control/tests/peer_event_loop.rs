@@ -1495,3 +1495,210 @@ fn a_live_reader_rediscovers_the_holder_and_fences_reused_transport_addresses() 
         rank.thread.join().unwrap().unwrap();
     }
 }
+
+#[test]
+fn idle_forward_confirms_copy_gate_and_flush_cache_clears_unconfirmed_copy_pages() {
+    use ts_scheduler::CopyDestinationPage;
+
+    const STRIDE: u64 = 32_768;
+    let stop = Arc::new(AtomicBool::new(false));
+    let arena = Arc::new(Arena::new(4 * STRIDE as usize));
+    arena.write(STRIDE, &[0x41; PAGE_BYTES as usize * PAGES]);
+    arena.write(2 * STRIDE, &[0x52; PAGE_BYTES as usize * PAGES]);
+
+    // Build a 2-rank attention-DP holder group (`dp_ranks = Some([0, 1])`):
+    // - DP rank 0 gates Device copies until `confirmed_at = 2` (1 seed forward
+    //   advances `forwards_completed` to 1, leaving `confirmed_at = 2` gated until
+    //   DP rank 0 runs a synchronous `idle_forward` while DP rank 1 runs!).
+    // - DP rank 1 gates Device copies until `confirmed_at = 999_999` (only cleared
+    //   when `FlushCache` -> `clear_cache()` clears `DevicePinGate`!).
+    let dp_listeners: Vec<_> = (0..2)
+        .map(|_| Listener::bind("127.0.0.1").unwrap())
+        .collect();
+    let dp_addrs: Vec<_> = dp_listeners
+        .iter()
+        .map(|l| format!("127.0.0.1:{}", l.port().unwrap()))
+        .collect();
+
+    let mut dp_holders = Vec::new();
+    for (rank, (listener, gate_at)) in dp_listeners.into_iter().zip([2u64, 999_999u64]).enumerate()
+    {
+        let pl = PeerListener::bind("127.0.0.1", 0).unwrap();
+        let name = format!("127.0.0.1:{}", pl.port());
+        let scheduler = Arc::new(Mutex::new(configured_peer_scheduler(
+            &name, 5_000_000, 1, "Fused",
+        )));
+        let base = (rank as u64 + 1) * STRIDE;
+        let session = format!("dp-holder-{rank}");
+        let mut peer = Peer::start(
+            peer_settings(&name),
+            0,
+            test_layout(base, &session),
+            Some(pl),
+            scheduler.clone(),
+            PeerTransfers {
+                reader: arena.clone(),
+                pusher: Arc::new(NoPushes),
+            },
+            300_000,
+        )
+        .unwrap();
+        peer.record_unconfirmed_copy_pages(
+            gate_at,
+            &[CopyDestinationPage {
+                group_id: u32::MAX,
+                block_id: -1,
+            }],
+        );
+        peer.start_versioned_progress(None).unwrap();
+        let frontend = Arc::new(FrontendState::default());
+        let thread = spawn_rank(
+            rank,
+            listener,
+            dp_addrs.clone(),
+            vec![rank],
+            Some(vec![0, 1]),
+            scheduler,
+            Some(frontend.clone()),
+            Arc::new(DeviceHooks {
+                peer_fence: Some(peer.fence()),
+                memory: None,
+            }),
+            Some(peer),
+            None,
+            0,
+            stop.clone(),
+        );
+        dp_holders.push((name, frontend, thread));
+    }
+
+    // Standalone reader rank.
+    let reader_pl = PeerListener::bind("127.0.0.1", 0).unwrap();
+    let reader_name = format!("127.0.0.1:{}", reader_pl.port());
+    let reader_sched = Arc::new(Mutex::new(configured_peer_scheduler(
+        &reader_name,
+        5_000_000,
+        1,
+        "Fused",
+    )));
+    let mut reader_peer = Peer::start(
+        peer_settings(&reader_name),
+        0,
+        test_layout(3 * STRIDE, "reader"),
+        Some(reader_pl),
+        reader_sched.clone(),
+        PeerTransfers {
+            reader: arena.clone(),
+            pusher: Arc::new(NoPushes),
+        },
+        300_000,
+    )
+    .unwrap();
+    reader_peer.start_versioned_progress(None).unwrap();
+    let reader_fe = Arc::new(FrontendState::default());
+    let reader_listener = Listener::bind("127.0.0.1").unwrap();
+    let reader_addr = format!("127.0.0.1:{}", reader_listener.port().unwrap());
+    let reader_thread = spawn_rank(
+        0,
+        reader_listener,
+        vec![reader_addr],
+        vec![0],
+        None,
+        reader_sched.clone(),
+        Some(reader_fe.clone()),
+        Arc::new(DeviceHooks {
+            peer_fence: Some(reader_peer.fence()),
+            memory: None,
+        }),
+        Some(reader_peer),
+        None,
+        0,
+        stop.clone(),
+    );
+
+    let prefix: Vec<i32> = (1..=2 * PAGE).collect();
+    let mut reader_flushes = 0usize;
+    let mut query_holder = |endpoint: &str, rid: &str| -> u64 {
+        reader_fe.push(EngineRequest::Control(Box::new(
+            ControlRequest::FlushCache(FlushCacheReqInput {
+                rid: None,
+                http_worker_ipc: None,
+            }),
+        )));
+        reader_flushes += 1;
+        assert!(matches!(
+            &reader_fe.wait_replies(reader_flushes)[reader_flushes - 1],
+            ControlOutput::FlushCache(reply) if reply.success
+        ));
+        let mut tokens = prefix.clone();
+        tokens.push(999);
+        let EngineRequest::Add(mut req) = add_req(rid, tokens, 1) else {
+            unreachable!()
+        };
+        req.peer_holder = Some(endpoint.to_owned());
+        req.peer_expected_tokens = Some(prefix.len() as u64);
+        let before = reader_sched.lock().peer_stats().landed_tokens;
+        reader_fe.push(EngineRequest::Add(req));
+        assert_eq!(reader_fe.wait_finished(rid), "length");
+        reader_sched.lock().peer_stats().landed_tokens - before
+    };
+
+    // 1. Seed DP rank 0 (1 forward -> `forwards_completed == 1 < 2`):
+    //    DP rank 0's Device pages remain gated at `confirmed_at = 2`.
+    dp_holders[0].1.push(add_req("seed-dp0", prefix.clone(), 1));
+    assert_eq!(dp_holders[0].1.wait_finished("seed-dp0"), "length");
+    assert_eq!(
+        query_holder(&dp_holders[0].0, "before-idle-forward"),
+        0,
+        "DP rank 0 must stay gated before its confirming forward or idle_forward"
+    );
+
+    // 2. Seed DP rank 1: DP rank 0 runs a synchronous `idle_forward` (without
+    //    incrementing `forwards_dispatched`), which confirms `1 + 1 = 2` on DP rank 0!
+    dp_holders[1].1.push(add_req("seed-dp1", prefix.clone(), 1));
+    assert_eq!(dp_holders[1].1.wait_finished("seed-dp1"), "length");
+    assert_eq!(
+        query_holder(&dp_holders[0].0, "after-idle-forward"),
+        prefix.len() as u64,
+        "synchronous idle_forward on DP rank 0 must confirm its gated copy pages"
+    );
+
+    // 3. DP rank 1 is still gated at `confirmed_at = 999_999` until `FlushCache` clears it.
+    assert_eq!(
+        query_holder(&dp_holders[1].0, "dp1-before-flush"),
+        0,
+        "DP rank 1 must stay gated at 999_999 before FlushCache"
+    );
+    for (_, fe, _) in &dp_holders {
+        fe.push(EngineRequest::Control(Box::new(
+            ControlRequest::FlushCache(FlushCacheReqInput {
+                rid: None,
+                http_worker_ipc: None,
+            }),
+        )));
+    }
+    for (_, fe, _) in &dp_holders {
+        assert!(matches!(
+            &fe.wait_replies(1)[0],
+            ControlOutput::FlushCache(reply) if reply.success
+        ));
+    }
+    dp_holders[1]
+        .1
+        .push(add_req("seed-dp1-after-flush", prefix.clone(), 1));
+    assert_eq!(
+        dp_holders[1].1.wait_finished("seed-dp1-after-flush"),
+        "length"
+    );
+    assert_eq!(
+        query_holder(&dp_holders[1].0, "dp1-after-flush"),
+        prefix.len() as u64,
+        "FlushCache must clear unconfirmed DevicePinGate entries"
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    reader_thread.join().unwrap().unwrap();
+    for (_, _, thread) in dp_holders {
+        thread.join().unwrap().unwrap();
+    }
+}

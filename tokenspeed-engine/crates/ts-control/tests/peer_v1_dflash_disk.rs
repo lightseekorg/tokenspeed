@@ -889,6 +889,7 @@ impl DflashReplica {
 
             if r.rank == 0 {
                 r0_fetches = fetches;
+                r0_fetches.extend(round.async_fetches);
                 r0_rows = plan
                     .forward_batches()
                     .into_iter()

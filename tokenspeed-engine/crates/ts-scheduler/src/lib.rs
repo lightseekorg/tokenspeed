@@ -292,6 +292,15 @@ mod ffi {
         host_blocks: Vec<i32>,
     }
 
+    /// A Device cache page being written by an unconfirmed `pages_to_copy` op.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct CopyDestinationPage {
+        /// Cache group ordinal (`u32::MAX` sentinel means fail closed for all Device pins).
+        group_id: u32,
+        /// Destination Device block id.
+        block_id: i32,
+    }
+
     /// One cache op a plan puts in flight; each is acknowledged on its own.
     #[derive(Debug, Clone, PartialEq)]
     struct CacheOpView {
@@ -1186,6 +1195,10 @@ mod ffi {
         fn plan_completed_prompts(plan: &ExecutionPlan) -> Vec<String>;
         fn plan_needs_device(plan: &ExecutionPlan) -> bool;
         fn plan_has_pages_to_copy(plan: &ExecutionPlan) -> bool;
+        fn plan_copy_destination_pages(
+            plan: &ExecutionPlan,
+            scheduler: &Scheduler,
+        ) -> Vec<CopyDestinationPage>;
         fn plan_remote_decode(plan: &ExecutionPlan) -> Vec<ForwardBatchView>;
         fn plan_remote_prefill(plan: &ExecutionPlan) -> Vec<ForwardBatchView>;
         fn plan_forward_transfer(plan: &ExecutionPlan) -> Vec<TransferBatchView>;
@@ -1250,13 +1263,13 @@ mod ffi {
 
 pub use ffi::{
     BlockTableView, CacheEvent, CacheEventKind, CacheGroupPages, CacheObservation,
-    CacheObservationKind, CacheOpKind, CacheOpView, CacheReleaseView, DiskDoneView, DiskOpKind,
-    DiskOpView, DiskStatsView, ForwardBatchView, ForwardEvent, ForwardEventKind, GdsStatsView,
-    KvEventView, PeerAnswerKind, PeerAnswerView, PeerEventKind, PeerEventView, PeerFetchView,
-    PeerLeaseView, PeerLookupView, PeerPageView, PeerStatsView, PeerTier, PinSampleView,
-    PrefillGateProbe, PrefixHitView, RequestSpec, SchedulerAbortView, SchedulerSizes,
-    SharedL2AnswerView, SharedL2CheckpointView, SharedL2LookupView, SharedL2OpKind, SharedL2OpView,
-    SharedL2PoolStatsView, SharedL2ProxyBlockView, SharedL2ReservationView,
+    CacheObservationKind, CacheOpKind, CacheOpView, CacheReleaseView, CopyDestinationPage,
+    DiskDoneView, DiskOpKind, DiskOpView, DiskStatsView, ForwardBatchView, ForwardEvent,
+    ForwardEventKind, GdsStatsView, KvEventView, PeerAnswerKind, PeerAnswerView, PeerEventKind,
+    PeerEventView, PeerFetchView, PeerLeaseView, PeerLookupView, PeerPageView, PeerStatsView,
+    PeerTier, PinSampleView, PrefillGateProbe, PrefixHitView, RequestSpec, SchedulerAbortView,
+    SchedulerSizes, SharedL2AnswerView, SharedL2CheckpointView, SharedL2LookupView, SharedL2OpKind,
+    SharedL2OpView, SharedL2PoolStatsView, SharedL2ProxyBlockView, SharedL2ReservationView,
     StorageCancellationView, StorageDoneView, StorageKeyView, StorageOpKind, StorageOpView,
     StorageStatsView, StorageTickView, TransferBatchView,
 };
@@ -2134,6 +2147,12 @@ impl ExecutionPlan {
     /// `next_execution_plan` before `copy_cache_pages` runs on the device.
     pub fn has_pages_to_copy(&self) -> bool {
         ffi::plan_has_pages_to_copy(&self.0)
+    }
+
+    /// The specific Device destination pages written by `pages_to_copy`,
+    /// resolved to `(group_id, block_id)` for fine-grained Peer pin gating.
+    pub fn copy_destination_pages(&self, scheduler: &Scheduler) -> Vec<CopyDestinationPage> {
+        ffi::plan_copy_destination_pages(&self.0, scheduler.get())
     }
 
     /// P role: the prompts whose KV goes to their decode node now.

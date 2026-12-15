@@ -86,14 +86,15 @@ impl Peer {
             settings.timeouts.quarantine_us.max(0),
             Duration::from_micros(settings.timeouts.push_us.max(0) as u64),
         );
-        if control.reader() && control.layout.members.len() == 1 {
+        if control.reader() {
             let mut sched = scheduler.lock();
-            if !sched.enable_async_host_peer() {
+            if sched.enable_async_host_peer() {
+                control.async_host = true;
+            } else if control.layout.members.len() == 1 {
                 return Err(PeerError::Configuration(
                     "a registered reader requires peer exports",
                 ));
             }
-            control.async_host = true;
         }
         let reads = read::Reads::start(
             transfers.reader,
@@ -200,6 +201,23 @@ impl Peer {
     /// Gate new Device pins immediately, including when the protocol runs in the background.
     pub fn block_device_pins(&self, blocked: bool) {
         self.device_pin_gate.block(blocked);
+    }
+    /// Gate specific Device destination pages written by `pages_to_copy` until `confirmed_at`.
+    pub fn record_unconfirmed_copy_pages(
+        &self,
+        confirmed_at: u64,
+        pages: &[ts_scheduler::CopyDestinationPage],
+    ) {
+        self.device_pin_gate
+            .record_unconfirmed_copies(confirmed_at, pages);
+    }
+    /// Release `pages_to_copy` gates confirmed by forwards completed through `completed`.
+    pub fn confirm_copy_pages_through(&self, completed: u64) {
+        self.device_pin_gate.confirm_copies_through(completed);
+    }
+    /// Clear all unconfirmed `pages_to_copy` gates after a cache clear invalidates old blocks.
+    pub fn clear_unconfirmed_copy_pages(&self) {
+        self.device_pin_gate.clear_unconfirmed_copies();
     }
     /// The data-plane fence endpoint.
     pub fn fence(&self) -> PeerFence {
