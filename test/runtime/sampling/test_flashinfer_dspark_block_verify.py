@@ -34,16 +34,17 @@ from __future__ import annotations
 
 import importlib.util
 import math
-import os
 import sys
 from dataclasses import dataclass
+from pathlib import Path
 
 import pytest
 import torch
 
-sys.path.insert(
-    0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-)
+# The repository's test/ directory: it holds ci_system and sits next to
+# tokenspeed-kernel/, whose test helpers this file loads.
+_TEST_DIR = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(_TEST_DIR))
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
 register_cuda_ci(
@@ -53,6 +54,13 @@ register_cuda_ci(
     disabled_on_runners_reason="The flashinfer sampling backend runs on NVIDIA GPUs.",
 )
 
+from tokenspeed_kernel.ops.sampling.triton import (  # noqa: E402
+    block_verify,
+    common,
+    dspark_markov,
+    positions,
+    verify_coins,
+)
 from tokenspeed_kernel.platform import current_platform  # noqa: E402
 
 from tokenspeed.runtime.layers.logits_processor import (  # noqa: E402
@@ -276,8 +284,7 @@ def test_block_verified_markov_drafts_follow_the_target_joint_law(monkeypatch):
 
 def _kernel_test_utils():
     """tokenspeed-kernel's test helpers, for ``assert_no_triton_compile``."""
-    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    path = os.path.join(os.path.dirname(root), "tokenspeed-kernel", "test", "utils.py")
+    path = _TEST_DIR.parent / "tokenspeed-kernel" / "test" / "utils.py"
     spec = importlib.util.spec_from_file_location("block_kernel_test_utils", path)
     utils = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(utils)
@@ -396,7 +403,9 @@ def _assert_busy_replay_matches_eager(state: _Round, capacity: int) -> None:
     with torch.cuda.graph(graph):
         graph_predict, graph_lengths = _run_round(state, capacity)
     state.candidates[:capacity, 1:] = -1
-    state.draft_probs[state.slots[:capacity]] = -5.0
+    # Drafting writes only the BLOCK proposal columns; the bonus column stays
+    # zero.
+    state.draft_probs[state.slots[:capacity], :BLOCK] = -5.0
     graph.replay()
     torch.testing.assert_close(graph_predict, predict, rtol=0, atol=0)
     torch.testing.assert_close(graph_lengths, lengths, rtol=0, atol=0)
@@ -434,14 +443,6 @@ def test_dp_local_capacities_replay_drafting_and_block_verify(monkeypatch):
     After the busy capacity warms the kernels, neither capacity compiles a
     Triton kernel.
     """
-    from tokenspeed_kernel.ops.sampling.triton import (
-        block_verify,
-        common,
-        dspark_markov,
-        positions,
-        verify_coins,
-    )
-
     torch.manual_seed(5)
     state = _busy_round(monkeypatch)
     _run_round(state, 4)
