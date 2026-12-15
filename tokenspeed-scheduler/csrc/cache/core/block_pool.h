@@ -308,7 +308,7 @@ public:
         mapped->recycled.reserve(static_cast<std::size_t>(usable_blocks));
         if (usable_blocks > kInlineOccupancySlots) {
             const auto words =
-                (static_cast<std::size_t>(usable_blocks) + kInlineOccupancySlots - 1) / kInlineOccupancySlots;
+                CeilDiv(static_cast<std::size_t>(usable_blocks), static_cast<std::size_t>(kInlineOccupancySlots));
             mapped->wide_occupied = std::make_unique<std::uint64_t[]>(words);
         }
         l1_mapped_host_groups_.reserve(l1_mapped_host_groups_.size() + 1);
