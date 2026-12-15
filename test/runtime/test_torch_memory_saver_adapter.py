@@ -2829,19 +2829,29 @@ def test_shared_draft_scratch_survives_sleep_with_zero_ordinary_bytes(runtime_ki
         )
 
 
-def _check_sonic_dspark_sampled_drafting_on_cuda():
-    """Check Sonic + DSpark sampled workspace and pools release/resume cleanly."""
+def _bind_sampled_dspark_drafter(saver, make_sampler, *, sampling_stream: str):
+    """Bind a sampled V4.1 DSpark drafter to a fixed-width verifier.
+
+    The runtime state, input buffers, verifier and drafter workspace are all
+    allocated in the ``runtime_states`` region, as ``ModelExecutor`` does.
+
+    Args:
+        saver: The enabled memory-saver adapter.
+        make_sampler: Builds the verifier from its ``SamplingBackendConfig``.
+        sampling_stream: The verifier's random stream.
+
+    Returns:
+        ``(states, sampler, workspace)``: the runtime state owning
+        ``draft_probs``, the verifier, and the drafter's bound workspace.
+    """
     from tokenspeed.runtime.execution.drafter.deepseek_v41_dspark import (
         DeepseekV41DSpark,
     )
     from tokenspeed.runtime.execution.input_buffer import InputBuffers
     from tokenspeed.runtime.execution.runtime_states import RuntimeStates
     from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
-    from tokenspeed.runtime.sampling.backends.sonic import SonicSamplingBackend
 
     vocab, pool, width, max_bs, rank = 1024, 6, 5, 4, 8
-    saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
-
     with saver.named_region("runtime_states"):
         states = RuntimeStates(
             req_pool_size=pool,
@@ -2857,11 +2867,11 @@ def _check_sonic_dspark_sampled_drafting_on_cuda():
             state_write_padding_pool_index=pool,
             device="cuda",
         )
-        sampler = SonicSamplingBackend(
+        sampler = make_sampler(
             SamplingBackendConfig(
                 synthetic_acceptance_length=None,
                 enable_speculative_sampling=True,
-                sampling_stream="batch",
+                sampling_stream=sampling_stream,
                 logprob_order="torch",
                 enable_packed_verify=False,
                 max_bs=max_bs,
@@ -2889,23 +2899,15 @@ def _check_sonic_dspark_sampled_drafting_on_cuda():
             )
         )
         drafter.bind_sampling_backend(sampler)
+    assert drafter._sampled_workspace is not None
+    return states, sampler, drafter._sampled_workspace
 
-    ws = drafter._sampled_workspace
-    assert ws is not None
-    assert sampler._proposal_top_k is not None
-    states.draft_probs[2, 1, :] = torch.arange(vocab, device="cuda") / vocab
-    sampler._proposal_top_k[2] = 64
-    ws.kernel_ws.probs[0, :vocab].fill_(0.25)
-    retained = [
-        states.draft_probs,
-        sampler._proposal_top_k,
-        sampler.state.temperature,
-        ws.kernel_ws.markov_embed,
-        ws.kernel_ws.probs,
-        ws.kernel_ws.partial_max,
-        ws.kernel_ws.top_ks,
-        ws.topk_topp_ws,
-    ]
+
+def _assert_weights_release_keeps(saver, retained: list[torch.Tensor]) -> None:
+    """Three ``weights`` release/resume cycles keep addresses and contents.
+
+    After each release the ordinary allocator pool holds zero bytes.
+    """
     snapshots = [(t, t.data_ptr(), t.cpu()) for t in retained]
     for _ in range(3):
         torch.cuda.synchronize()
@@ -2925,21 +2927,95 @@ def _check_sonic_dspark_sampled_drafting_on_cuda():
             torch.testing.assert_close(tensor.cpu(), reference, rtol=0, atol=0)
 
 
+def _check_sonic_dspark_sampled_drafting_on_cuda():
+    """Check Sonic + DSpark sampled workspace and pools survive release."""
+    from tokenspeed.runtime.sampling.backends.sonic import SonicSamplingBackend
+
+    saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    states, sampler, ws = _bind_sampled_dspark_drafter(
+        saver, SonicSamplingBackend, sampling_stream="batch"
+    )
+    vocab = states.draft_probs.shape[-1]
+    assert sampler._proposal_top_k is not None
+    states.draft_probs[2, 1, :] = torch.arange(vocab, device="cuda") / vocab
+    sampler._proposal_top_k[2] = 64
+    ws.kernel_ws.probs[0, :vocab].fill_(0.25)
+    _assert_weights_release_keeps(
+        saver,
+        [
+            states.draft_probs,
+            sampler._proposal_top_k,
+            sampler.state.temperature,
+            ws.kernel_ws.markov_embed,
+            ws.kernel_ws.probs,
+            ws.kernel_ws.partial_max,
+            ws.kernel_ws.top_ks,
+            ws.topk_topp_ws,
+        ],
+    )
+
+
+def _check_flashinfer_block_dspark_sampled_drafting_on_cuda():
+    """Check flashinfer block verification + DSpark workspace release/resume."""
+    from tokenspeed.runtime.sampling.backends.flashinfer import (
+        FlashInferSamplingBackend,
+    )
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+
+    global_server_args_dict.update(speculative_rejection_sample_method="block")
+    saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    states, sampler, ws = _bind_sampled_dspark_drafter(
+        saver, FlashInferSamplingBackend, sampling_stream="per-request"
+    )
+    vocab = states.draft_probs.shape[-1]
+    pools = sampler.speculative_sampling_pools()
+    states.draft_probs[2, 1, :] = torch.arange(vocab, device="cuda") / vocab
+    pools.top_k[2] = 64
+    ws.kernel_ws.probs[0, :vocab].fill_(0.25)
+    _assert_weights_release_keeps(
+        saver,
+        [
+            states.draft_probs,
+            pools.temperature,
+            pools.top_k,
+            pools.top_p,
+            pools.seed,
+            ws.kernel_ws.markov_embed,
+            ws.kernel_ws.probs,
+            ws.kernel_ws.partial_max,
+            ws.kernel_ws.top_ks,
+            ws.topk_topp_ws,
+        ],
+    )
+
+
 @pytest.mark.skipif(
     not torch.cuda.is_available() or torch.version.hip is not None,
     reason="requires native CUDA VMM memory-saver hooks",
 )
-def test_sonic_dspark_sampled_drafting_survives_sleep_with_zero_ordinary_bytes():
+@pytest.mark.parametrize(
+    "check",
+    [
+        "_check_sonic_dspark_sampled_drafting_on_cuda",
+        "_check_flashinfer_block_dspark_sampled_drafting_on_cuda",
+    ],
+)
+def test_fixed_width_dspark_sampled_drafting_survives_sleep_with_zero_ordinary_bytes(
+    check,
+):
+    """A fixed-width verifier's bound DSpark workspace survives weight sleep.
+
+    Each check runs in a memory-saver subprocess: Sonic token-wise and
+    flashinfer block verification bind the drafter, then three release/resume
+    cycles leave zero ordinary allocator bytes and keep addresses and data.
+    """
     memory_saver = pytest.importorskip("torch_memory_saver")
+    command = (
+        f"from test.runtime.test_torch_memory_saver_adapter import {check}; {check}()"
+    )
     with memory_saver.configure_subprocess():
         subprocess.run(
-            [
-                sys.executable,
-                "-c",
-                "from test.runtime.test_torch_memory_saver_adapter import "
-                "_check_sonic_dspark_sampled_drafting_on_cuda; "
-                "_check_sonic_dspark_sampled_drafting_on_cuda()",
-            ],
+            [sys.executable, "-c", command],
             cwd=Path(__file__).resolve().parents[2],
             check=True,
             timeout=90,

@@ -3178,8 +3178,8 @@ prefill; cumulative output probabilities remain rejected at startup. With
 verify (`query_start_loc`) for chain sampling (`candidates`, `predicts`,
 `vocab_mask`, `output_logprobs`) while sampled speculative DSpark
 (`--enable-speculative-sampling`) remains restricted to FlashInfer;
-`--enable-dp-local-cuda-graph` supports both `greedy` and `sonic` without
-requiring adaptive DSpark. Chain
+`--enable-dp-local-cuda-graph` supports `greedy`, `sonic`, and fixed-width
+FlashInfer block verification without requiring adaptive DSpark. Chain
 `accept_index` entries stay flat `request * width + column` values. Output
 logprob scoring subtracts the request base before adding the packed CSR start.
 A `-1` tail entry uses the request anchor and remains excluded by the accepted
@@ -3207,6 +3207,12 @@ initial supported combination. Its captured model contexts carry local row
 counts rather than fabricated peer extents; MegaMoE's fixed-capacity symmetric
 buffer supplies the common communication geometry. Scheduler write reservations
 are unchanged.
+
+A DP-local graph's sampler communicates only within the attention TP group,
+which is a single rank under these graphs. Each rank therefore verifies at its
+own request capacity, including an idle rank's padding-only replay, and no
+sampling collective crosses attention-DP ranks. A verifier that needs such a
+collective (DP sampling, for example) is refused with DP-local graphs.
 
 Serving and startup profiling use the same budget policy. Local DP graphs at TP1
 select budgets on GPU in `finish_round` (`dsv41.select_verify_budget`) from live
@@ -3243,12 +3249,18 @@ missing calibration without adding device reads or collectives. Startup clears
 these counters before serving.
 
 Sampled V4.1 DSpark uses the same packed-query boundary for full-width and
-shortened verification. The sampler returns ordinary fixed-width outputs
-and an accepted length including the residual or bonus token, so runtime
-frontier and Engram commit remain shared. Proposal distributions belong to
-`RuntimeStates`, are invalidated at PD landing and slot reuse, and are exported
-with retraction state. Query capacity does not shorten the scheduler's
-reserved write extent. The sampled path currently requires attention TP1.
+shortened verification. That adaptive verifier applies the token-wise rule
+only. Fixed-width sampled drafts verify on Sonic by the token-wise rule or on
+FlashInfer by block verification
+(`--speculative-rejection-sample-method block`), under shared or DP-local
+graphs.
+
+The sampler returns ordinary fixed-width outputs and an accepted length
+including the residual or bonus token, so runtime frontier and Engram commit
+remain shared. Proposal distributions belong to `RuntimeStates`, are
+invalidated at PD landing and slot reuse, and are exported with retraction
+state. Query capacity does not shorten the scheduler's reserved write extent.
+The sampled path currently requires attention TP1.
 
 ## Deferred GDN accepted state
 
