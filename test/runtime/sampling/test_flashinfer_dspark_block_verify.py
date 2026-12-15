@@ -59,6 +59,7 @@ from tokenspeed_kernel.ops.sampling.triton import (  # noqa: E402
     common,
     dspark_markov,
     positions,
+    synthetic,
     verify_coins,
 )
 from tokenspeed_kernel.platform import current_platform  # noqa: E402
@@ -106,15 +107,33 @@ SUPPORT = 6
 ITERS = 4000
 
 
-def _backend(monkeypatch, max_bs: int) -> FlashInferSamplingBackend:
-    """A flashinfer verifier that block-verifies sampled chains."""
+def _backend(
+    monkeypatch,
+    max_bs: int,
+    *,
+    rejection_method: str,
+    synthetic_acceptance_length: float | None,
+) -> FlashInferSamplingBackend:
+    """A flashinfer verifier for fixed-width sampled chains.
+
+    Args:
+        monkeypatch: Pytest fixture scoping the server-args overrides.
+        max_bs: Maximum request rows per verify step.
+        rejection_method: ``"block"`` or ``"synthetic"``.
+        synthetic_acceptance_length: Forced acceptance length, or ``None``.
+
+    Returns:
+        The configured ``FlashInferSamplingBackend``.
+    """
     monkeypatch.setitem(
-        global_server_args_dict, "speculative_rejection_sample_method", "block"
+        global_server_args_dict,
+        "speculative_rejection_sample_method",
+        rejection_method,
     )
     monkeypatch.setitem(global_server_args_dict, "enable_dsv41_adaptive_dspark", False)
     backend = FlashInferSamplingBackend(
         SamplingBackendConfig(
-            synthetic_acceptance_length=None,
+            synthetic_acceptance_length=synthetic_acceptance_length,
             enable_speculative_sampling=True,
             sampling_stream="per-request",
             logprob_order="torch",
@@ -127,7 +146,7 @@ def _backend(monkeypatch, max_bs: int) -> FlashInferSamplingBackend:
             spec_reject_draft_prob_threshold=THRESHOLD,
         )
     )
-    assert backend.block_verify
+    assert backend.block_verify == (rejection_method == "block")
     return backend
 
 
@@ -205,7 +224,12 @@ def test_block_verified_markov_drafts_follow_the_target_joint_law(monkeypatch):
     torch.manual_seed(97)
     rows = 4
     temperature = 0.9
-    backend = _backend(monkeypatch, rows)
+    backend = _backend(
+        monkeypatch,
+        rows,
+        rejection_method="block",
+        synthetic_acceptance_length=None,
+    )
     _admit(
         backend,
         [
@@ -320,10 +344,29 @@ class _Round:
     candidates: torch.Tensor
 
 
-def _busy_round(monkeypatch) -> _Round:
-    """Three live requests with mixed filters, then one padding row."""
+def _busy_round(
+    monkeypatch,
+    *,
+    rejection_method: str,
+    synthetic_acceptance_length: float | None,
+) -> _Round:
+    """Three live requests with mixed filters, then one padding row.
+
+    Args:
+        monkeypatch: Pytest fixture scoping the server-args overrides.
+        rejection_method: ``"block"`` or ``"synthetic"``.
+        synthetic_acceptance_length: Forced acceptance length, or ``None``.
+
+    Returns:
+        The staged ``_Round`` holding persistent drafting and verify tensors.
+    """
     rows = 4
-    backend = _backend(monkeypatch, rows)
+    backend = _backend(
+        monkeypatch,
+        rows,
+        rejection_method=rejection_method,
+        synthetic_acceptance_length=synthetic_acceptance_length,
+    )
     _admit(
         backend,
         [
@@ -394,8 +437,14 @@ def _assert_emitted_tokens_valid(predict: torch.Tensor, lengths: torch.Tensor) -
     assert ((tokens >= 0) & (tokens < VOCAB)).all()
 
 
-def _assert_busy_replay_matches_eager(state: _Round, capacity: int) -> None:
-    """A captured round reproduces the eager round's outputs and laws."""
+def _assert_busy_replay_matches_eager(
+    state: _Round, capacity: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """A captured round reproduces the eager round's outputs and laws.
+
+    Returns:
+        ``(predict, lengths)`` from the verified eager round.
+    """
     predict, lengths = (t.clone() for t in _run_round(state, capacity))
     proposals = state.candidates[:capacity].clone()
     laws = state.draft_probs.clone()
@@ -413,13 +462,19 @@ def _assert_busy_replay_matches_eager(state: _Round, capacity: int) -> None:
     torch.testing.assert_close(state.draft_probs, laws, rtol=0, atol=0)
     _assert_emitted_tokens_valid(predict, lengths)
     graph.reset()
+    return predict, lengths
 
 
-def _assert_idle_replay_stays_on_padding(state: _Round, capacity: int) -> None:
+def _assert_idle_replay_stays_on_padding(
+    state: _Round, capacity: int
+) -> tuple[torch.Tensor, torch.Tensor]:
     """A round over padding rows only leaves every live slot's laws alone.
 
     Padding rows share the padding slot, so their recorded laws race and only
     the outputs' validity is checked.
+
+    Returns:
+        ``(predict, lengths)`` from the captured idle replay.
     """
     state.slots[:capacity] = POOL
     live_laws = state.draft_probs[:POOL].clone()
@@ -431,6 +486,7 @@ def _assert_idle_replay_stays_on_padding(state: _Round, capacity: int) -> None:
     _assert_emitted_tokens_valid(predict, lengths)
     torch.testing.assert_close(state.draft_probs[:POOL], live_laws, rtol=0, atol=0)
     graph.reset()
+    return predict, lengths
 
 
 @torch.inference_mode()
@@ -444,7 +500,11 @@ def test_dp_local_capacities_replay_drafting_and_block_verify(monkeypatch):
     Triton kernel.
     """
     torch.manual_seed(5)
-    state = _busy_round(monkeypatch)
+    state = _busy_round(
+        monkeypatch,
+        rejection_method="block",
+        synthetic_acceptance_length=None,
+    )
     _run_round(state, 4)
     torch.cuda.synchronize()
     kernels = (
@@ -465,6 +525,45 @@ def test_dp_local_capacities_replay_drafting_and_block_verify(monkeypatch):
     with _kernel_test_utils().assert_no_triton_compile(*kernels):
         _assert_busy_replay_matches_eager(state, 4)
         _assert_idle_replay_stays_on_padding(state, 2)
+
+
+@torch.inference_mode()
+def test_dp_local_capacities_replay_drafting_and_synthetic_verify(monkeypatch):
+    """Every local request capacity replays drafting and synthetic verify.
+
+    DP-local ranks replay capacity 4 (three live requests and a padding row)
+    and capacity 2 (padding rows only) with a forced synthetic acceptance
+    length of 2. The busy replay matches eager bit-exactly, every row emits
+    length 2, the idle replay leaves live slots untouched, and neither
+    capacity compiles a Triton kernel after warm-up.
+    """
+    torch.manual_seed(6)
+    state = _busy_round(
+        monkeypatch,
+        rejection_method="synthetic",
+        synthetic_acceptance_length=2.0,
+    )
+    _run_round(state, 4)
+    torch.cuda.synchronize()
+    kernels = (
+        synthetic._synthetic_target_partials,
+        synthetic._synthetic_target_reduce,
+        synthetic._write_synthetic_outputs,
+        common._gather_and_expand_scalars_kernel,
+        positions._prepare_sampling_offsets,
+        verify_coins._chain_verify_coins,
+        dspark_markov._dspark_markov_init_kernel,
+        dspark_markov._dspark_markov_stage1_kernel,
+        dspark_markov._dspark_markov_stage1_triton_dot_kernel,
+        dspark_markov._dspark_markov_stage2_norm_kernel,
+        dspark_markov._dspark_scatter_and_mass_kernel,
+        dspark_markov._dspark_select_and_embed_kernel,
+    )
+    with _kernel_test_utils().assert_no_triton_compile(*kernels):
+        _, busy_lengths = _assert_busy_replay_matches_eager(state, 4)
+        _, idle_lengths = _assert_idle_replay_stays_on_padding(state, 2)
+    assert (busy_lengths == 2).all()
+    assert (idle_lengths == 2).all()
 
 
 if __name__ == "__main__":

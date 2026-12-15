@@ -3183,7 +3183,8 @@ verify (`query_start_loc`) for chain sampling (`candidates`, `predicts`,
 `vocab_mask`, `output_logprobs`) while sampled speculative DSpark
 (`--enable-speculative-sampling`) remains restricted to FlashInfer;
 `--enable-dp-local-cuda-graph` supports `greedy`, `sonic`, and fixed-width
-FlashInfer block verification without requiring adaptive DSpark. Chain
+FlashInfer block or synthetic verification without requiring adaptive DSpark.
+Chain
 `accept_index` entries stay flat `request * width + column` values. Output
 logprob scoring subtracts the request base before adding the packed CSR start.
 A `-1` tail entry uses the request anchor and remains excluded by the accepted
@@ -3255,9 +3256,9 @@ these counters before serving.
 Sampled V4.1 DSpark uses the same packed-query boundary for full-width and
 shortened verification. That adaptive verifier applies the token-wise rule
 only. Fixed-width sampled drafts verify on Sonic by the token-wise rule or on
-FlashInfer by block verification
-(`--speculative-rejection-sample-method block`), under shared or DP-local
-graphs.
+FlashInfer by block or synthetic verification
+(`--speculative-rejection-sample-method block` or `synthetic`), under shared or
+DP-local graphs.
 
 The sampler returns ordinary fixed-width outputs and an accepted length
 including the residual or bonus token, so runtime frontier and Engram commit

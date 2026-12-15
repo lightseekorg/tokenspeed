@@ -1267,21 +1267,23 @@ class ServerArgs:
                 "DP-local CUDA graphs require attention/dense/MoE/LM-head TP1, "
                 "no head TP, PP1/KVP1/DCP1/QCP1 and no DP sampling"
             )
-        # Block verification of sampled drafts runs on the fixed-width
-        # flashinfer verifier. Its collectives span only the attention TP
-        # group, one rank here, so each rank replays it at its own capacity.
-        flashinfer_block_verify = (
+        # Block or synthetic verification of sampled drafts runs on the
+        # fixed-width flashinfer verifier. Its collectives span only the
+        # attention TP group, one rank here, so each rank replays it at its own
+        # capacity.
+        flashinfer_fixed_verify = (
             self.sampling_backend == "flashinfer"
-            and self.speculative_rejection_sample_method == "block"
+            and self.enable_speculative_sampling
+            and self.speculative_rejection_sample_method in ("block", "synthetic")
         )
         if (
             self.sampling_backend not in ("greedy", "sonic")
             and not self.enable_dsv41_adaptive_dspark
-            and not flashinfer_block_verify
+            and not flashinfer_fixed_verify
         ):
             raise ValueError(
                 "DP-local CUDA graphs require greedy or sonic sampling, adaptive "
-                "DSpark, or flashinfer with block verification"
+                "DSpark, or flashinfer with block or synthetic verification"
             )
 
     def validate_dsv41_adaptive_dspark(self) -> None:
@@ -5892,7 +5894,7 @@ class ServerArgs:
             "ranks. Currently requires a supported DSPARK drafter, target and draft "
             "MegaMoE, and TP1 for attention/dense/MoE/LM head. The sampler must be "
             "greedy, sonic, adaptive DSpark, or flashinfer with "
-            "--speculative-rejection-sample-method block.",
+            "--speculative-rejection-sample-method block or synthetic.",
         )
         parser.add_argument(
             "--enable-dsv41-adaptive-dspark",
