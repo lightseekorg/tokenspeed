@@ -2940,9 +2940,11 @@ class ServerArgs:
     def resolve_disaggregation(self):
         timeout = self.disaggregation_retirement_timeout
         if timeout is not None:
-            if not 0 < timeout < float("inf"):
+            # Rust Duration rounds to nanoseconds and stores whole seconds in u64.
+            if not 5e-10 <= timeout < 2**64:
                 raise ValueError(
-                    "--disaggregation-retirement-timeout must be finite and positive"
+                    "--disaggregation-retirement-timeout must be finite and positive "
+                    "and fit a nonzero duration (at least 0.5 ns and below 2**64 seconds)"
                 )
             if self.disaggregation_mode != "decode":
                 raise ValueError(

@@ -21,6 +21,7 @@
 """Decode configuration for the CancelAck waiting period."""
 
 import argparse
+import math
 import sys
 from pathlib import Path
 
@@ -65,7 +66,20 @@ def test_non_decode_refuses_retirement_timeout(role):
         )
 
 
-@pytest.mark.parametrize("timeout", [0, -1, float("nan"), float("inf"), -float("inf")])
+@pytest.mark.parametrize(
+    "timeout",
+    [
+        0,
+        -1,
+        math.nan,
+        math.inf,
+        -math.inf,
+        1e-12,
+        math.nextafter(5e-10, 0),
+        2.0**64,
+        1e20,
+    ],
+)
 def test_retirement_timeout_must_be_finite_and_positive(timeout):
     with pytest.raises(ValueError, match="finite and positive"):
         DecodeArgs(
@@ -73,6 +87,21 @@ def test_retirement_timeout_must_be_finite_and_positive(timeout):
             disaggregation_mode="decode",
             disaggregation_retirement_timeout=timeout,
         )
+
+
+@pytest.mark.parametrize("timeout", [5e-10, 1e-9, math.nextafter(2.0**64, 0)])
+def test_cli_accepts_representable_retirement_deadlines(timeout):
+    args = parse_args(
+        [
+            "--model",
+            "unused",
+            "--disaggregation-mode",
+            "decode",
+            "--disaggregation-retirement-timeout",
+            str(timeout),
+        ]
+    )
+    assert args.disaggregation_retirement_timeout == timeout
 
 
 def test_cli_uses_native_default_without_retirement_deadline():

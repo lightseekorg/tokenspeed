@@ -209,7 +209,8 @@ refused enqueue or unavailable connection. Retries do not extend the deadline.
 This wait is independent of the earlier receive timeout.
 
 `--disaggregation-retirement-timeout SECONDS` sets this wait on Decode
-(default: 60 seconds; must be positive). A room can retire when every target
+(default 60 seconds). The value must round to a nonzero duration in
+nanoseconds and be less than 2⁶⁴ seconds. A room can retire when every target
 acknowledges, or when this deadline expires. Decode ranks agree before reporting
 `Stopped`; the scheduler releases the request's KV after its remaining local
 forwards finish. A room that never advertised landing pages can retire locally.
