@@ -25,6 +25,7 @@ memory back with its storage."""
 from __future__ import annotations
 
 import os
+from test.ci_system.ci_register import register_cuda_ci
 from test.runtime.cache_pool_test_utils import make_arena, make_mha_memory_plan
 
 import pytest
@@ -33,6 +34,12 @@ from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.rdma import device_registration_charges_memory
 
 from tokenspeed.runtime.pd.host_peer import cache_arena_pool, mooncake_library
+
+register_cuda_ci(
+    est_time=5,
+    suite="runtime-1gpu",
+    exclusive_gpu="reads device-wide free memory",
+)
 
 requires_gpu = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="requires a GPU"
@@ -88,6 +95,18 @@ def test_the_arena_takes_its_device_regions_from_the_pool_and_returns_them() -> 
     arena.release_probe_storage()
     torch.cuda.empty_cache()
     assert torch.cuda.memory_reserved() <= reserved - plan.arena_bytes
+
+
+@requires_gpu
+def test_the_arena_refuses_a_pool_under_the_memory_saver() -> None:
+    device = f"cuda:{torch.cuda.current_device()}"
+    with pytest.raises(ValueError, match="memory saver"):
+        make_arena(
+            _arena_plan(),
+            device,
+            device_pool=torch.cuda.MemPool(),
+            enable_memory_saver=True,
+        )
 
 
 @requires_gpu

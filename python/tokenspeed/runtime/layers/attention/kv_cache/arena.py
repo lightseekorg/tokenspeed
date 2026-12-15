@@ -174,6 +174,11 @@ class CacheArena:
             raise ValueError(
                 "cache arena requires at least one cache group spec to publish"
             )
+        if device_pool is not None and enable_memory_saver:
+            raise ValueError(
+                "a cache arena cannot take its device regions from a pool under "
+                "the memory saver, which remaps them at fixed addresses"
+            )
         self.plan = plan
         self.device = device
         if (
