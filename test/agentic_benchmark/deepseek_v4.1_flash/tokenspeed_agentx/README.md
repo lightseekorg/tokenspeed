@@ -14,7 +14,6 @@ with `SPEC_MODE`:
 | `DEPLOYMENT` | Topology | Serving GPUs / nodes | DSpark (`k` / golden acceptance length) | Decode max batch / extra slots | Default concurrency |
 | --- | --- | --- | --- | --- | --- |
 | `4p1d_dep4_dep16_ds3` | 4x DEP4 prefill + DEP16 decode | 32 / 8 (+1 frontend) | `k=3` / 2.90 | 160 / 256 | 7600 |
-| `7p1d_dep2_dep16_ds3` | 7x DEP2 prefill + DEP16 decode | 30 / 8 (+1 frontend) | `k=3` / 2.90 | 128 / 256 | 6800 |
 | `7p1d_dep4_dep32_ds3` | 7x DEP4 prefill + DEP32 decode | 60 / 15 (+1 frontend) | `k=3` / 2.90 | 96 / 256 | 13200 |
 | `9p1d_dep2_dep32_ds5` | 9x DEP2 prefill + DEP32 decode | 50 / 13 (+1 frontend) | `k=5` / 3.51 | 48 / 192 | 8800 |
 | `4p1d_dep4_dep32_ds5` | 4x DEP4 prefill + DEP32 decode | 48 / 12 (+1 frontend) | `k=5` / 3.51 | 38 / 192 | 7200 |
@@ -25,7 +24,6 @@ with `SPEC_MODE`:
 | `DEPLOYMENT` | Total tok/s/GPU | Output tok/s/GPU | Output tok/s/decode GPU | P90 interactivity (tok/s/user) | Valid requests / errors |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | `4p1d_dep4_dep16_ds3` | 1,254,275 | 9,078.8 | 18,157.6 | 125.69 | 1,028,697 / 0 |
-| `7p1d_dep2_dep16_ds3` | 1,221,307 | 8,822.4 | 16,541.9 | 146.27 | 933,782 / 0 |
 | `7p1d_dep4_dep32_ds3` | 1,175,289 | 8,508.6 | 15,953.6 | 176.53 | 1,789,998 / 425 |
 | `9p1d_dep2_dep32_ds5` | 970,826 | 7,029.7 | 10,983.9 | 246.42 | 1,223,379 / 5 |
 | `4p1d_dep4_dep32_ds5` | 876,949 | 6,286.3 | 9,429.5 | 265.54 | 1,050,025 / 0 |
