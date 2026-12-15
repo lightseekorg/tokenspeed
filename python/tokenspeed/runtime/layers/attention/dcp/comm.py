@@ -160,6 +160,7 @@ def prepare_decode_exchange(
     decode_rows: int,
     float_words: bool,
     pull_bytes: int,
+    score_pull_bytes: int,
 ) -> bool:
     """Collectively prepare the KVP group's one-hop exchange of small payloads.
 
@@ -177,6 +178,13 @@ def prepare_decode_exchange(
     gather and partial records then land in it and move in one hop
     (gfx950's Iris pull exchange).
 
+    The one-hop exchange also lends ``score_pull_bytes`` per rank that peers
+    read by address: an owned decode top-k scores its rows there, and its
+    selection reads a rank's scores in full where that rank's best ones cannot
+    vouch for the rest (``owned_scores``). Unlike the lent input, one buffer
+    per group that the same call's gather takes and only exchanges read, these
+    scores stay readable beside it, by an attention kernel.
+
     Args:
         group: Global ranks of the KVP group.
         timeout_s: The process group's timeout; in-kernel waits end before it.
@@ -187,6 +195,8 @@ def prepare_decode_exchange(
             workspace is allocated.
         pull_bytes: Largest per-rank input one of the decode's lent exchanges
             sends (``kvp_decode_exchange_bytes``), or 0 for none.
+        score_pull_bytes: Bytes of one rank's candidate scores its peers read
+            in place (``kvp_score_pull_bytes``), or 0 for none.
 
     Returns:
         Whether the group exchanges through it.
@@ -221,7 +231,7 @@ def prepare_decode_exchange(
             _VALUE_TAILS[group] = tail
     float_cap = DECODE_FLOAT_EXCHANGE_CAP_BYTES if float_words else 0
     prepared = prepare_small_exchange(
-        group, DECODE_EXCHANGE_CAP_BYTES, float_cap, timeout_ns
+        group, DECODE_EXCHANGE_CAP_BYTES, float_cap, score_pull_bytes, timeout_ns
     )
     pulled = not prepared and prepare_pull_exchange(group, pull_bytes)
     if torch.distributed.get_rank() == group[0]:

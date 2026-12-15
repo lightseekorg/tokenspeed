@@ -2269,6 +2269,15 @@ def build_device_side(
                 # The DSA attentions' owned decode top-k gathers float words.
                 float_words=bool(dsa_attentions),
                 pull_bytes=kvp_pull_bytes,
+                score_pull_bytes=max(
+                    (
+                        attention.kvp_score_pull_bytes(
+                            max_batch_size * decode_input_tokens
+                        )
+                        for attention in dsa_attentions
+                    ),
+                    default=0,
+                ),
             )
             if takes_group_value_weight(kvp_group):
                 for attention, weight in value_attentions:
