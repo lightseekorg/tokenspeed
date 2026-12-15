@@ -18,6 +18,13 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <string>
+#include <vector>
+
 #include "integration_test_helper.h"
 
 namespace tokenspeed::test {
@@ -175,6 +182,290 @@ TEST_F(SamePlanPrefixStoreTest, ARecordedStoreDoesNotDelayAPromptThatForbidsReus
     EXPECT_EQ(batch->request_ids, (std::vector<std::string>{"pressure", "uncached"}));
     EXPECT_EQ(batch->extend_prefix_lens, (std::vector<std::int32_t>{0, 0}));
     EXPECT_FALSE(ExtractCacheOpsOfKind<WriteBackBatch>(plan).empty());
+}
+
+// Write-through streaming with a Host store hold
+// (SchedulerConfig::host_store_hold_max_plans): a decode-only plan carries no
+// pinned Host store; the stores wait in the scheduler until a plan that has
+// an extend, other cache work or no forward, a gate they refuse, or a cap
+// emits them all at once.
+class HostStoreHoldTest : public SchedulerTestSuite {
+protected:
+    SchedulerConfig MakeConfig() override {
+        SchedulerConfig config = SchedulerTestSuite::MakeConfig();
+        config.host_store_hold_max_plans = hold_plans_;
+        config.host_store_hold_max_blocks = hold_blocks_;
+        return config;
+    }
+
+    void Rebuild(std::int32_t plans, std::int32_t blocks) {
+        hold_plans_ = plans;
+        hold_blocks_ = blocks;
+        SetUp();
+    }
+
+    static std::vector<std::uint32_t> WriteBackIds(const ExecutionPlan& plan) {
+        std::vector<std::uint32_t> ids;
+        for (const CacheOperation& op : ExtractCacheOpsOfKind<WriteBackBatch>(plan)) {
+            const auto& batch = std::get<WriteBackBatch>(op);
+            ids.insert(ids.end(), batch.op_ids.begin(), batch.op_ids.end());
+        }
+        return ids;
+    }
+
+    // Plans once; every request the plan forwards gets a token back.
+    ExecutionPlan Step() {
+        ExecutionPlan plan = PlanOnce();
+        if (const ForwardBatch* batch = FindForwardBatch(plan)) {
+            for (const std::string& id : batch->request_ids) {
+                SendForwardDone(id, {next_token_++});
+            }
+        }
+        return plan;
+    }
+
+    // `id` prefilled 2 pages and its first decode, which starts the pinned
+    // store of its prompt pages, ran: that store is held.
+    void StartHeldDecode(const std::string& id) {
+        Submit(RequestSpec{.request_id = id, .tokens = MakeTokens(4), .max_new_tokens = 32});
+        const ExecutionPlan prefill = Step();
+        ASSERT_TRUE(WriteBackIds(prefill).empty());
+        const ExecutionPlan first_decode = Step();
+        ASSERT_EQ(FindForwardBatch(first_decode)->request_ids, std::vector<std::string>{id});
+        ASSERT_TRUE(WriteBackIds(first_decode).empty()) << "a decode-only plan holds the store it started";
+        ASSERT_TRUE(scheduler_->HasUnplannedWriteBacks());
+    }
+
+    std::int32_t hold_plans_{4};
+    std::int32_t hold_blocks_{64};
+    std::int32_t next_token_{900};
+};
+
+TEST_F(HostStoreHoldTest, DecodePlansHoldTheStoreUntilItsAgeCap) {
+    StartHeldDecode("a");  // the store started in this plan: age 0
+    for (std::int32_t age = 1; age < hold_plans_; ++age) {
+        const ExecutionPlan decode = Step();
+        ASSERT_NE(FindForwardBatch(decode), nullptr);
+        EXPECT_TRUE(WriteBackIds(decode).empty()) << "age " << age;
+        EXPECT_TRUE(scheduler_->HasUnplannedWriteBacks());
+    }
+    const ExecutionPlan capped = Step();
+    ASSERT_NE(FindForwardBatch(capped), nullptr);
+    const std::vector<CacheOperation> stores = ExtractCacheOpsOfKind<WriteBackBatch>(capped);
+    ASSERT_EQ(stores.size(), 1u) << "the plan at the age cap emits every held store in one batch";
+    const auto& batch = std::get<WriteBackBatch>(stores.front());
+    EXPECT_FALSE(batch.op_ids.empty());
+    EXPECT_TRUE(std::ranges::all_of(batch.source_pinned, [](bool pinned) { return pinned; }));
+    EXPECT_FALSE(scheduler_->HasUnplannedWriteBacks());
+}
+
+TEST_F(HostStoreHoldTest, AnExtendEmitsTheHeldStores) {
+    StartHeldDecode("a");
+    Submit(RequestSpec{.request_id = "x", .tokens = MakeTokens(4, 501), .max_new_tokens = 4});
+    const ExecutionPlan extend = Step();
+    ASSERT_GE(FindForwardBatch(extend)->NumExtends(), 1u);
+    EXPECT_FALSE(WriteBackIds(extend).empty());
+    EXPECT_FALSE(scheduler_->HasUnplannedWriteBacks());
+}
+
+TEST_F(HostStoreHoldTest, APlanWithoutAForwardEmitsTheHeldStores) {
+    StartHeldDecode("a");
+    SendFinish("a");
+    EXPECT_TRUE(scheduler_->HasUnplannedWriteBacks());
+    const ExecutionPlan idle = PlanOnce();
+    const ForwardBatch* batch = FindForwardBatch(idle);
+    EXPECT_TRUE(batch == nullptr || batch->empty());
+    EXPECT_FALSE(WriteBackIds(idle).empty()) << "the prompt store and the finish store go out";
+    EXPECT_FALSE(scheduler_->HasUnplannedWriteBacks());
+}
+
+TEST_F(HostStoreHoldTest, AFrozenRoundEmitsTheHeldStores) {
+    StartHeldDecode("a");
+    ExecutionEvent freeze;
+    freeze.With(cache::StorageTick{.now_us = 1, .allow_forward = false, .allow_storage = false});
+    scheduler_->Advance(std::move(freeze));
+    const ExecutionPlan frozen = PlanOnce();
+    const ForwardBatch* batch = FindForwardBatch(frozen);
+    EXPECT_TRUE(batch == nullptr || batch->empty());
+    EXPECT_FALSE(WriteBackIds(frozen).empty());
+    EXPECT_FALSE(scheduler_->HasUnplannedWriteBacks());
+}
+
+TEST_F(HostStoreHoldTest, AFinishStoreWaitsBesideADecode) {
+    Submit({RequestSpec{.request_id = "a", .tokens = MakeTokens(4), .max_new_tokens = 8},
+            RequestSpec{.request_id = "b", .tokens = MakeTokens(4, 301), .max_new_tokens = 8}});
+    ASSERT_EQ(FindForwardBatch(Step())->NumExtends(), 2u);
+    ASSERT_TRUE(WriteBackIds(Step()).empty()) << "both decode: their prompt stores wait";
+    SendFinish("a");
+    EXPECT_TRUE(scheduler_->HasUnplannedWriteBacks());
+    const ExecutionPlan decode = Step();
+    ASSERT_EQ(FindForwardBatch(decode)->request_ids, std::vector<std::string>{"b"});
+    EXPECT_TRUE(WriteBackIds(decode).empty()) << "b's decode-only plan holds a's finish store too";
+    SendFinish("b");
+    const ExecutionPlan idle = PlanOnce();
+    EXPECT_FALSE(WriteBackIds(idle).empty()) << "nothing to forward: every held store goes out";
+    EXPECT_FALSE(scheduler_->HasUnplannedWriteBacks());
+}
+
+TEST_F(HostStoreHoldTest, TheBlockCapEmitsAtOnce) {
+    Rebuild(/*plans=*/64, /*blocks=*/1);
+    Submit(RequestSpec{.request_id = "a", .tokens = MakeTokens(4), .max_new_tokens = 32});
+    ASSERT_TRUE(WriteBackIds(Step()).empty());
+    const ExecutionPlan first_decode = Step();
+    EXPECT_FALSE(WriteBackIds(first_decode).empty()) << "the prompt store alone reaches the block cap";
+    EXPECT_FALSE(scheduler_->HasUnplannedWriteBacks());
+}
+
+// A forced retraction's plan carries the victim's image (a snapshot store and
+// a stream-ordered Host leg) and every held store with it: the image may pin
+// a held store's Host blocks and waits for its ACK.
+class HostStoreHoldRetractionTest : public HostStoreHoldTest {
+protected:
+    SchedulerConfig MakeConfig() override {
+        SchedulerConfig config = HostStoreHoldTest::MakeConfig();
+        config.debug_force_retraction_interval = 4;
+        return config;
+    }
+};
+
+TEST_F(HostStoreHoldRetractionTest, ARetractionPlanEmitsTheHeldStores) {
+    hold_plans_ = 16;
+    SetUp();
+    StartHeldDecode("a");                 // plans 1 and 2
+    const ExecutionPlan decode = Step();  // plan 3
+    EXPECT_TRUE(WriteBackIds(decode).empty());
+    const ExecutionPlan retraction = PlanOnce();  // plan 4: the knob retracts a
+    ASSERT_EQ(scheduler_->RetractedSize(), 1u);
+    EXPECT_FALSE(ExtractCacheOpsOfKind<SnapshotStoreBatch>(retraction).empty());
+    EXPECT_FALSE(WriteBackIds(retraction).empty());
+    EXPECT_FALSE(scheduler_->HasUnplannedWriteBacks());
+}
+
+// Holding moves only when a pinned store goes out: over one trace -- two
+// decodes that publish pages as they go and finish, a late prompt -- the
+// hold emits the same ops with the same transfers as emitting at once, never
+// earlier, and both caps 0 never holds anything.
+TEST_F(HostStoreHoldTest, HoldingDelaysTheSameOpsAndZeroCapsHoldNothing) {
+    struct Emission {
+        std::size_t plan;
+        std::vector<std::uint32_t> groups;
+        std::vector<std::int32_t> sources;
+        std::vector<std::int32_t> destinations;
+    };
+    const auto run = [&](std::int32_t plans, std::int32_t blocks) {
+        Rebuild(plans, blocks);
+        next_token_ = 900;
+        std::map<std::uint32_t, Emission> emitted;
+        const auto record = [&](std::size_t index, const ExecutionPlan& plan) {
+            for (const CacheOperation& op : ExtractCacheOpsOfKind<WriteBackBatch>(plan)) {
+                const auto& batch = std::get<WriteBackBatch>(op);
+                for (std::size_t i = 0; i < batch.op_ids.size(); ++i) {
+                    EXPECT_TRUE(emitted
+                                    .emplace(batch.op_ids[i], Emission{index, batch.group_ids[i], batch.src_pages[i],
+                                                                       batch.dst_pages[i]})
+                                    .second);
+                }
+            }
+            if (plans == 0) {
+                EXPECT_FALSE(scheduler_->HasUnplannedWriteBacks()) << "plan " << index;
+            }
+            AckWriteBacks(plan);
+        };
+        Submit({RequestSpec{.request_id = "a", .tokens = MakeTokens(4), .max_new_tokens = 8},
+                RequestSpec{.request_id = "b", .tokens = MakeTokens(6, 301), .max_new_tokens = 12}});
+        std::size_t index = 0;
+        for (; index < 16; ++index) {
+            if (index == 6) {
+                SendFinish("a");
+            }
+            if (index == 8) {
+                Submit(RequestSpec{.request_id = "c", .tokens = MakeTokens(4, 601), .max_new_tokens = 8});
+            }
+            if (index == 12) {
+                SendFinish("b");
+            }
+            record(index, Step());
+        }
+        SendFinish("c");
+        record(index, PlanOnce());
+        EXPECT_FALSE(scheduler_->HasUnplannedWriteBacks());
+        return emitted;
+    };
+    const std::map<std::uint32_t, Emission> at_once = run(0, 0);
+    const std::map<std::uint32_t, Emission> held = run(4, 64);
+    ASSERT_FALSE(at_once.empty());
+    ASSERT_EQ(held.size(), at_once.size());
+    bool any_later = false;
+    for (const auto& [op_id, emission] : at_once) {
+        const auto found = held.find(op_id);
+        ASSERT_NE(found, held.end()) << "op " << op_id;
+        EXPECT_EQ(found->second.groups, emission.groups);
+        EXPECT_EQ(found->second.sources, emission.sources);
+        EXPECT_EQ(found->second.destinations, emission.destinations);
+        EXPECT_GE(found->second.plan, emission.plan) << "op " << op_id;
+        EXPECT_LE(found->second.plan, emission.plan + static_cast<std::size_t>(hold_plans_)) << "op " << op_id;
+        any_later |= found->second.plan > emission.plan;
+    }
+    EXPECT_TRUE(any_later) << "the trace's decode-only plans held something";
+}
+
+// A capacity retraction waits for every pinned store; one the scheduler
+// still holds has no ACK coming, so the plan that would have retracted emits
+// the held stores instead, and the retraction follows their ACK one plan
+// later than without the hold. Two decodes and a waiting prompt v on 12
+// usable blocks in two groups: w stops at its next page, d1 decodes until it
+// needs one too, and the round where neither fits retracts d1.
+class HostStoreHoldCapacityTest : public HostStoreHoldTest {
+protected:
+    SchedulerConfig MakeConfig() override {
+        SchedulerConfig cfg = HostStoreHoldTest::MakeConfig();
+        cfg.device_allocator.total_pages = 13;
+        cfg.host_allocator.total_pages = 16;
+        cfg.cache_groups.clear();
+        for (const char* group_id : {"full_a", "full_b"}) {
+            cfg.cache_groups.push_back(CacheGroupConfig{
+                .group_id = group_id,
+                .block_granularity = cfg.prefix_granularity,
+                .total_pages = cfg.device_allocator.total_pages,
+                .attn_kind = AttnKind::kFull,
+            });
+        }
+        SetTestSnapshotPool(cfg);
+        return cfg;
+    }
+
+    // Plans until the first retraction (at most 12 plans), acknowledging every
+    // store as soon as a plan carries it; returns the plans.
+    std::vector<ExecutionPlan> RunUntilRetraction() {
+        Submit({RequestSpec{.request_id = "d1", .tokens = MakeTokens(2), .max_new_tokens = 6},
+                RequestSpec{.request_id = "v", .tokens = MakeTokens(4, 301), .max_new_tokens = 4},
+                RequestSpec{.request_id = "w", .tokens = MakeTokens(2, 601), .max_new_tokens = 2}});
+        std::vector<ExecutionPlan> plans;
+        while (plans.size() < 12 && scheduler_->RetractedSize() == 0) {
+            plans.push_back(Step());
+            AckWriteBacks(plans.back());
+        }
+        return plans;
+    }
+};
+
+TEST_F(HostStoreHoldCapacityTest, ACapacityGateEmitsTheHeldStores) {
+    Rebuild(/*plans=*/0, /*blocks=*/0);
+    const std::vector<ExecutionPlan> at_once = RunUntilRetraction();
+    ASSERT_EQ(scheduler_->RetractedSize(), 1u) << "the scenario retracts without a hold";
+    const std::size_t retracting = at_once.size() - 1;
+
+    Rebuild(/*plans=*/16, /*blocks=*/64);
+    const std::vector<ExecutionPlan> held = RunUntilRetraction();
+    ASSERT_EQ(scheduler_->RetractedSize(), 1u) << "the hold does not stall the retraction";
+    ASSERT_EQ(held.size(), at_once.size() + 1) << "the retraction waits one plan for the held stores' ACK";
+    for (std::size_t index = 1; index < retracting; ++index) {
+        EXPECT_TRUE(WriteBackIds(held[index]).empty()) << "decode-only plan " << index << " holds the stores";
+    }
+    const ExecutionPlan& gated = held[retracting];
+    EXPECT_FALSE(WriteBackIds(gated).empty()) << "the gated plan emits the held stores";
+    EXPECT_TRUE(ExtractCacheOpsOfKind<SnapshotStoreBatch>(gated).empty());
+    EXPECT_FALSE(ExtractCacheOpsOfKind<SnapshotStoreBatch>(held.back()).empty());
 }
 
 }  // namespace

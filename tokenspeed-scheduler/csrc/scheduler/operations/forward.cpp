@@ -1873,8 +1873,14 @@ void Scheduler::maybeRetractForCapacity(AdmissionFeedback& feedback, PlanBuild& 
     // sacrificed. (Stream-ordered stores -- both legs of an image, and
     // eviction write-backs -- hold nothing and gate nothing; an in-flight
     // restore gates nothing because its request is Restoring, invisible to
-    // chooseVictim.)
-    if (tier_transfers_.HasLoadBacksInFlight() || tier_transfers_.HasPinnedStoresInFlight()) {
+    // chooseVictim.) A pinned store the scheduler still holds
+    // (held_write_backs_) has no copy out to land: the round then decides as
+    // if it could retract, and where it would retract it emits every held
+    // store instead (emit_held_, below), so the retry after their ACK sees
+    // the pages they release. A round that would not retract anyway keeps
+    // holding them.
+    const bool pinned_stores_in_flight = tier_transfers_.HasPinnedStoresInFlight();
+    if (tier_transfers_.HasLoadBacksInFlight() || (pinned_stores_in_flight && held_write_backs_.empty())) {
         return;
     }
     ProfileSpan profile_span{"Scheduler::maybeRetractForCapacity"};
@@ -2017,6 +2023,12 @@ void Scheduler::maybeRetractForCapacity(AdmissionFeedback& feedback, PlanBuild& 
             } else if (!empty_round || !decode_left) {
                 return;
             }
+        }
+        if (pinned_stores_in_flight) {
+            // The first pass would retract or abort here; nothing has changed
+            // yet. The held stores go out with this plan instead.
+            emit_held_ = true;
+            return;
         }
         // A victim nobody can image, or one retractVictim refuses after
         // publishing, is aborted: the last resort frees its pages all the same.

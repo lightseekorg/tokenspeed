@@ -304,7 +304,17 @@ def test_host_write_policy_round_trips():
     cfg.role = ts.SchedulerConfig.Role.Fused
     cfg.host_write_policy = policy.WriteThrough
     assert cfg.host_write_policy == policy.WriteThrough
+    # Write-through streaming states its Host store hold too.
+    with pytest.raises(ValueError, match="host_store_hold_max_plans"):
+        ts.Scheduler(cfg)
+    cfg.host_store_hold_max_plans = 32
+    cfg.host_store_hold_max_blocks = 2048
+    assert cfg.host_store_hold_max_plans == 32
+    assert cfg.host_store_hold_max_blocks == 2048
     assert ts.Scheduler(cfg).host_pool_total_blocks() == 8
+    cfg.host_write_policy = policy.WriteBack
+    with pytest.raises(ValueError, match="apply only to write-through"):
+        ts.Scheduler(cfg)
 
 
 def test_host_tail_checkpoint_eviction_requires_local_lru_write_back_and_state():
@@ -462,6 +472,8 @@ def test_host_cache_stats_count_publication_and_finish_stores():
     cfg = _make_k3_config()
     cfg.num_host_pages = 33  # page 0 = null sentinel, 32 usable parents
     cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteThrough
+    cfg.host_store_hold_max_plans = 0
+    cfg.host_store_hold_max_blocks = 0
     cfg.disable_l2_cache = False
     # Two History blocks per parent; a State block still takes a whole
     # parent.

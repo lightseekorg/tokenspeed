@@ -292,6 +292,12 @@ public:
     bool PeerLeaseHeld(const PeerLeaseId& lease) const { return peer_exports_ && peer_exports_->Held(lease); }
     // Plans built so far: no cache entry leaves between two plans.
     std::int64_t PlanCalls() const { return plan_calls_; }
+    // Pinned Host stores started but not yet carried by any plan
+    // (SchedulerConfig::host_store_hold_max_plans). While true, the engine is
+    // not idle: a held store names Device pages and Host blocks, and only a
+    // later plan emits it, so the event loop must keep planning (a plan with
+    // no forward emits every held store) and must not release memory under it.
+    bool HasUnplannedWriteBacks() const { return !held_write_backs_.empty(); }
     struct PeerStats {
         std::size_t leases{0};
         std::size_t pinned_blocks{0};
@@ -664,6 +670,9 @@ private:
     // and one whose finish overtook an overlapped decode settles with that
     // decode's result -- paused or not, plan or no plan.
     void settleFinishedRequests();
+    // Queues a pinned Host store for a later plan's emission
+    // (held_write_backs_), stamping the hold's age and counting its transfers.
+    void holdWriteBack(WriteBackOperation store);
     std::optional<WriteBackOperation> publishCompletedPages(Request& request);
     // (group, kernel page id) of State blocks whose deferred decode state
     // (CacheGroupConfig::deferred_decode_state) the runtime has not committed.
@@ -1091,7 +1100,19 @@ private:
     bool storage_allowed_{false};
     std::uint64_t storage_pressure_bypasses_{0};
     bool forward_allowed_{true};
-    std::vector<WriteBackOperation> pending_write_back_operations_;
+    // Pinned Host stores no plan has carried yet: finishes' stores started
+    // between plans and the publications decode-only plans held back
+    // (NextExecutionPlan, docs/design/scheduler.md §3.1). Their tickets are in
+    // flight from the first, so later stores skip their keys and the gates on
+    // pinned stores (maybeRetractForCapacity, lone-request compaction) see
+    // them. held_since_plan_ is the plan_calls_ value when the oldest was
+    // started (empty when nothing is held), held_blocks_ their transfers, and
+    // emit_held_ is set by a gate the held stores refused during this plan's
+    // build: that plan emits them, so the ACK the gate waits for can land.
+    std::vector<WriteBackOperation> held_write_backs_;
+    std::optional<std::int64_t> held_since_plan_{};
+    std::size_t held_blocks_{0};
+    bool emit_held_{false};
     // Decoded endpoints of deferred-decode-state groups that a retraction
     // published while peers can pin: gathered while a plan is built, then
     // held under that plan's state_commit_fence until the runtime

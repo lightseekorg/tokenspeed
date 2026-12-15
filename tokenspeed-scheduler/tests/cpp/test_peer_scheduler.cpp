@@ -323,7 +323,7 @@ TEST_P(PeerPrefillProgressTest, AConfirmedHostSuffixCompletesBesideTheYieldingRe
     auto cfg = Config(64);
     cfg.max_scheduled_tokens = 8;
     cfg.prefill_chunk_yield_tokens = 4;
-    Scheduler reader{cfg};
+    Scheduler reader{WithNoStoreHold(cfg)};
     ASSERT_NO_FATAL_FAILURE(LandPeerPrefixBesideResident(reader, MakeAlignedTokens(7, kP, 100)));
 
     const auto carried = Plan(reader);
@@ -339,7 +339,7 @@ TEST_P(PeerPrefillProgressTest, AConfirmedHostPrefixYieldsBudgetBeforeAdmissionC
     auto cfg = Config(64);
     cfg.max_scheduled_tokens = 8;
     cfg.prefill_chunk_yield_tokens = 4;
-    Scheduler reader{cfg};
+    Scheduler reader{WithNoStoreHold(cfg)};
 
     // Publish 14 shared KV tokens. The seed's final State belongs to its own last page.
     auto peer_tokens = MakeAlignedTokens(8, kP, 100);
@@ -443,7 +443,7 @@ SchedulerConfig PeerPolicyConfig(SchedulerConfig config, const PeerCacheScenario
         config.prefix_cache_evict_policy = "gds";
         config.prefix_cache_gds_prefill_cost = std::array{1.0, 0.5};
     }
-    return config;
+    return WithNoStoreHold(std::move(config));
 }
 
 // The holder writes through so the H2D-before-PIN case has completed Host
@@ -545,7 +545,7 @@ TEST(VersionedPeerLanding, MatchingRetirementReturnsFrozenPagesToTheHostPool) {
     for (const bool frozen : {false, true}) {
         auto cfg = PeerConfigFor("reader");
         cfg.peer_config->versioned_shards = true;
-        Scheduler reader{cfg};
+        Scheduler reader{WithNoStoreHold(cfg)};
         const auto available = reader.HostPoolFreeBlocks();
         reader.SubmitRequests(
             {RequestSpec{.request_id = "r", .peer_holder = "holder", .tokens = MakeAlignedTokens(8, kP)}});
@@ -581,7 +581,7 @@ TEST(PeerSchedulerCancellation, PdStopDoesNotRetireACancelledHostLanding) {
         SetTestSnapshotPool(cfg);
         cfg.cache_groups.front().transfer_policy = CacheTransferPolicy::FullSuffix;
         cfg.peer_config->versioned_shards = versioned;
-        Scheduler reader{cfg};
+        Scheduler reader{WithNoStoreHold(cfg)};
         const auto available = reader.HostPoolFreeBlocks();
         reader.SubmitRequests(
             {RequestSpec{.request_id = "r", .peer_holder = "holder", .tokens = MakeAlignedTokens(8, kP)}});
@@ -618,7 +618,7 @@ TEST(VersionedPeerLanding, FrozenTransfersStopNewReadsUntilEveryTargetRetires) {
     for (const bool hybrid : {false, true}) {
         auto cfg = PeerConfigFor("reader", hybrid);
         cfg.peer_config->versioned_shards = true;
-        Scheduler reader{cfg};
+        Scheduler reader{WithNoStoreHold(cfg)};
         const auto available = reader.HostPoolFreeBlocks();
         reader.SubmitRequests({
             RequestSpec{.request_id = "frozen-a", .peer_holder = "holder-a", .tokens = MakeAlignedTokens(8, kP)},
@@ -689,7 +689,7 @@ TEST(PeerSchedulerLongContext, PlansAllPagesOfAOneMillionTokenLanding) {
     cfg.peer_config->max_host_landing_bytes = pages;
     cfg = WithHostPackingFromDevice(cfg);
     for (const std::int32_t prefix_tokens : {1 << 17, 1 << 18, full_prefix_tokens}) {
-        Scheduler reader{cfg};
+        Scheduler reader{WithNoStoreHold(cfg)};
         const auto prefix_pages = prefix_tokens / tokens_per_page;
         reader.SubmitRequests({RequestSpec{.request_id = "long",
                                            .peer_holder = "127.0.0.1:1001",
@@ -711,7 +711,7 @@ TEST(PeerSchedulerLongContext, PlansAllPagesOfAOneMillionTokenLanding) {
 TEST(VersionedPeerLanding, AnOfferAlreadyQueuedBeforeFreezeFallsBackWithoutAnotherLanding) {
     auto cfg = PeerConfigFor("reader");
     cfg.peer_config->versioned_shards = true;
-    Scheduler reader{cfg};
+    Scheduler reader{WithNoStoreHold(cfg)};
     reader.SubmitRequests(
         {RequestSpec{.request_id = "frozen", .peer_holder = "holder", .tokens = MakeAlignedTokens(8, kP)}});
     Plan(reader);
@@ -1157,7 +1157,7 @@ SchedulerConfig DecodePeerConfigFor(const std::string& name) {
     SchedulerConfig cfg = PeerConfigFor(name);
     cfg.role = Role::kD;
     cfg.cache_groups.front().transfer_policy = CacheTransferPolicy::FullSuffix;
-    return cfg;
+    return WithNoStoreHold(std::move(cfg));
 }
 
 class PeerDecodeHolderTest : public ::testing::Test, protected PeerPair {
@@ -1215,7 +1215,7 @@ TEST_F(PeerDecodeHolderTest, ADecodeReplicaNeverReads) {
 TEST(VersionedPeerLanding, CancelledHostReservationIsHeldUntilMatchingRetirement) {
     auto cfg = PeerConfigFor("reader", /*hybrid=*/false);
     cfg.peer_config->versioned_shards = true;
-    Scheduler reader{cfg};
+    Scheduler reader{WithNoStoreHold(cfg)};
     const auto free = reader.HostPoolFreeBlocks();
     reader.SubmitRequests(
         {RequestSpec{.request_id = "r", .peer_holder = "holder", .tokens = MakeAlignedTokens(8, kP)}});
@@ -1439,7 +1439,7 @@ TEST(PeerHostLandingGdsTest, OversizedExactBoundaryDoesNotConsumeOrEvictPages) {
     cfg.prefix_cache_evict_policy = "gds";
     cfg.prefix_cache_gds_prefill_cost = std::array{1.0, 0.5};
     cfg.peer_config->max_host_landing_bytes = 2;
-    Scheduler reader{cfg};
+    Scheduler reader{WithNoStoreHold(cfg)};
     ASSERT_TRUE(reader.EnableAsyncHostPeer());
     const auto large = MakeAlignedTokens(5, kP);
     reader.SubmitRequests({RequestSpec{.request_id = "large", .peer_holder = "holder", .tokens = large}});
@@ -1471,7 +1471,7 @@ TEST(PeerHostLandingGdsTest, HybridShardsChargeTheOwningRanksInBytes) {
     const auto needed = state_bytes + 2 * 4 + 3 * 8;
     for (const auto limit : {needed - 1, needed}) {
         cfg.peer_config->max_host_landing_bytes = limit;
-        Scheduler reader{cfg};
+        Scheduler reader{WithNoStoreHold(cfg)};
         ASSERT_TRUE(reader.EnableAsyncHostPeer());
         reader.SubmitRequests(
             {RequestSpec{.request_id = "peer", .peer_holder = "holder", .tokens = MakeAlignedTokens(6, kP)}});
@@ -1749,7 +1749,7 @@ TEST(PeerDiskInterleavingTest, DiskCreditsAndLookingReadyHoldCoordinateCleanlyWi
     cfg.max_batch_size = 1;
     cfg.max_resident_requests = 1;
     SetTestSnapshotPool(cfg);
-    Scheduler reader{cfg};
+    Scheduler reader{WithNoStoreHold(cfg)};
 
     Send(reader, cache::StorageTick{.now_us = 1, .allow_forward = true, .allow_storage = true});
     const std::vector<std::int32_t> short_prefix(full_prefix.begin(), full_prefix.begin() + 2 * kP);
@@ -1841,7 +1841,7 @@ TEST(PeerDiskInterleavingTest, DiskReadyHoldSurvivesFailedPeerHostLandingAsFallb
     cfg.max_batch_size = 1;
     cfg.max_resident_requests = 1;
     SetTestSnapshotPool(cfg);
-    Scheduler reader{cfg};
+    Scheduler reader{WithNoStoreHold(cfg)};
 
     Send(reader, cache::StorageTick{.now_us = 1, .allow_forward = true, .allow_storage = true});
     const std::vector<std::int32_t> short_prefix(full_prefix.begin(), full_prefix.begin() + 2 * kP);
@@ -1928,7 +1928,7 @@ TEST(PeerDiskInterleavingTest, DiskReadyHoldSurvivesASuccessfulPeerHostLandingUn
     cfg.max_batch_size = 1;
     cfg.max_resident_requests = 1;
     SetTestSnapshotPool(cfg);
-    Scheduler reader{cfg};
+    Scheduler reader{WithNoStoreHold(cfg)};
 
     Send(reader, cache::StorageTick{.now_us = 1, .allow_forward = true, .allow_storage = true});
     const std::vector<std::int32_t> short_prefix(full_prefix.begin(), full_prefix.begin() + 2 * kP);
@@ -2029,7 +2029,7 @@ TEST(PeerDiskInterleavingTest, AsyncHostPeerWithDiskReadyHoldCompletesAndPreserv
         cfg.max_batch_size = 1;
         cfg.max_resident_requests = 1;
         SetTestSnapshotPool(cfg);
-        return Scheduler{cfg};
+        return Scheduler{WithNoStoreHold(cfg)};
     };
 
     const std::vector<std::int32_t> short_prefix(full_prefix.begin(), full_prefix.begin() + 2 * kP);
@@ -2180,7 +2180,7 @@ TEST(PeerDiskInterleavingTest, LandingReadyHoldExpiryAndAbortDropBothLandingAndD
         cfg.max_batch_size = 1;
         cfg.max_resident_requests = 1;
         SetTestSnapshotPool(cfg);
-        return Scheduler{cfg};
+        return Scheduler{WithNoStoreHold(cfg)};
     };
 
     const std::vector<std::int32_t> short_prefix(full_prefix.begin(), full_prefix.begin() + 2 * kP);
@@ -2331,7 +2331,7 @@ TEST(PeerLandingReuseMissTest, ReadyHoldExpiryBaseEvictionCacheClearAndTailDispl
         cfg.peer_config->host_ready_timeout_us = 50;
         cfg.max_batch_size = 1;
         cfg.max_resident_requests = 1;
-        return Scheduler{cfg};
+        return Scheduler{WithNoStoreHold(cfg)};
     };
 
     std::vector<std::int32_t> prompt = prefix;
@@ -2660,7 +2660,7 @@ TEST(PeerDiskInterleavingTest, PreparePrefetchPreservesDiskPriorityWithFreeSlots
     cfg.max_batch_size = 4;
     cfg.max_resident_requests = 4;
     SetTestSnapshotPool(cfg);
-    Scheduler reader{cfg};
+    Scheduler reader{WithNoStoreHold(cfg)};
 
     Send(reader, cache::StorageTick{.now_us = 1, .allow_forward = true, .allow_storage = true});
     Send(reader, cache::PeerTick{.now_us = 1, .expire = false});
@@ -2756,7 +2756,7 @@ TEST(PeerDiskInterleavingTest, PeerDiskWaitUsesPeerClockDeadlineAcrossPollingRou
     cfg.max_batch_size = 1;
     cfg.max_resident_requests = 1;
     SetTestSnapshotPool(cfg);
-    Scheduler reader{cfg};
+    Scheduler reader{WithNoStoreHold(cfg)};
 
     Send(reader, cache::StorageTick{.now_us = 1, .allow_forward = true, .allow_storage = true});
     Send(reader, cache::PeerTick{.now_us = 1, .expire = false});

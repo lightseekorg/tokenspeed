@@ -76,16 +76,26 @@ public:
     LoneRequestRecovery& operator=(const LoneRequestRecovery&) = delete;
 
     // A plan build starts: nothing has acted in it yet.
-    void StartPlan() { acted_in_plan_ = false; }
+    void StartPlan() {
+        acted_in_plan_ = false;
+        pinned_store_refused_in_plan_ = false;
+    }
     // Whether a compaction ran, or a request's completed pages were published
     // first, in this plan build: the plan then admits nothing more, retracts
     // no request whose blocks its copies fill, and is never the no-progress
     // abort's. At most one compaction runs per plan.
     bool ActedInPlan() const { return acted_in_plan_; }
+    // Whether a pinned Host store in flight refused a compaction this plan
+    // build wanted. The scheduler then emits the pinned stores it still
+    // holds in this plan (Scheduler::NextExecutionPlan), so the compaction
+    // can run after their ACK.
+    bool PinnedStoreRefusedInPlan() const { return pinned_store_refused_in_plan_; }
     // Whether no Device-pinning transfer or compaction is in flight against a
     // lone first chunk's pages: a failed admission then cannot become
     // admissible merely by waiting for an in-flight transfer ACK or compaction.
-    bool QuiescentForFirstChunk() const;
+    // Asked only where a compaction or a cold start is wanted: a refusal by a
+    // pinned store is recorded (PinnedStoreRefusedInPlan).
+    bool QuiescentForFirstChunk();
     // Compactions that moved a block, and the blocks they moved (accounting
     // only; LoneRequestAdmission).
     std::uint64_t Compactions() const { return admission_.Compactions(); }
@@ -112,6 +122,7 @@ public:
 private:
     bool alone(const Request& request) const;
     bool hasPendingSharedL2Stores() const;
+    bool pinnedStoresInFlight();
     // Records an admission's pages on the plan; returns it.
     std::optional<AdmissionResult> record(ExecutionPlan& plan, std::optional<AdmissionResult> admission);
     // The compaction for the admission `retry` repeats: gathers the request's
@@ -135,6 +146,7 @@ private:
     // The coordinator's side of it.
     LoneRequestAdmission admission_;
     bool acted_in_plan_{false};
+    bool pinned_store_refused_in_plan_{false};
 };
 
 }  // namespace tokenspeed

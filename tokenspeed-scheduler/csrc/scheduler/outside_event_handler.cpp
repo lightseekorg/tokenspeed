@@ -153,11 +153,20 @@ void Scheduler::settleFinishedRequests() {
         }
         if (request->GetIf<fsm::Finishing>()->publish_completed_pages) {
             if (auto store = publishCompletedPages(*request)) {
-                pending_write_back_operations_.push_back(std::move(*store));
+                holdWriteBack(std::move(*store));
             }
         }
         request->Apply(fsm::ReleaseEvent{&coordinator_});
     }
+}
+
+void Scheduler::holdWriteBack(WriteBackOperation store) {
+    _assert(store.source_pinned, "only a pinned Host store may wait for a later plan");
+    if (!held_since_plan_) {
+        held_since_plan_ = plan_calls_;
+    }
+    held_blocks_ += store.transfers.size();
+    held_write_backs_.push_back(std::move(store));
 }
 
 std::optional<WriteBackOperation> Scheduler::publishCompletedPages(Request& request) {

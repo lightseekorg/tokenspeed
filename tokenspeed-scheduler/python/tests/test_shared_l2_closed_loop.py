@@ -97,6 +97,9 @@ class _Pool:
         cfg.shared_l2_config = ts.SharedL2Config(
             max_writes_in_flight=self.limits[0], max_keys_per_write=self.limits[1]
         )
+        # Shared-pool writes keep their own bound; no Host store hold applies.
+        cfg.host_store_hold_max_plans = None
+        cfg.host_store_hold_max_blocks = None
 
 
 class _Planned:

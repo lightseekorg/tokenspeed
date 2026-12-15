@@ -1127,7 +1127,9 @@ parents they leave return to the empty FIFO, and the admission is retried once
 in the same plan build. It runs only when all of these hold: the admission
 failed in its last variant, no other request holds pages, no forward result or
 PD transfer of the request is out, no load-back or pinned store is in flight
-(a retraction's two global gates, §2), with a shared L2 pool no publication
+(a retraction's two global gates, §2; a refusal by a pinned store the
+scheduler still holds makes the plan emit the held stores,
+`LoneRequestRecovery::PinnedStoreRefusedInPlan`), with a shared L2 pool no publication
 waits in the store queue for its write (the special cases of the *Shared L2
 pool* entry in `event-loop.md` say why), and a dense layout of the blocks plus
 the demand fits the pool bucket by bucket (`DenseLayoutParents`:
@@ -1550,8 +1552,25 @@ are issued with
 each source, so the block stays cached and unevictable — the admission planner
 cannot take it, `ClearDeviceCache` refuses, `NumNewlyReleasableLcmBlocks` does
 not count it — until `CompleteWriteBack` publishes the Host entry and drops the
-pin. Nothing else needs to know the copy is in flight, so the runtime copies
-on its own stream and no forward waits. A cached block is never written again
+pin. The runtime copies on its own stream and no forward waits. A pinned store
+need not go out in the plan that started it: launching a copy costs a decode
+step a fixed amount whatever the copy's size (+0.35 to +1.0 ms measured at
+25-32 running requests), so with `host_store_hold_max_plans` /
+`host_store_hold_max_blocks` (`--kvstore-store-hold-max-plans` /
+`--kvstore-store-hold-max-blocks`, required with write-through streaming to a
+local Host L2) a decode-only plan keeps its pinned stores in
+`held_write_backs_`, and the next plan that has an extend, a stream-ordered
+store, an image, a load-back, a restore or a state commit emits every held
+store in its one `WriteBackBatch`. So does a plan with no forward (an idle,
+paused or frozen round), a gate a held store refused during the build (below
+and §1.4), the plan at which the oldest held store is `max_plans` plans old,
+and the plan at which the held stores reach `max_blocks` transfers. The
+decision reads plan and transfer counts only, so mirrored ranks agree; both
+caps 0 emits every store in the plan that started it. The queue still drains
+every plan: a held store's ticket is taken when it starts, so its sources are
+pinned and later stores skip its keys from then on, and only its emission
+moves. `HasUnplannedWriteBacks` tells the event loop a held store exists
+(`event-loop.md`). A cached block is never written again
 by its owner (prefix reuse already depends on that), so the pin alone makes
 the copy race-free. Both guards share one ticket (`StartPendingStores(guard,
 cause)` drains the publication queue; `StartRetractionStores` builds the
@@ -1579,7 +1598,12 @@ when that result lands. Two global gates remain. An in-flight load-back: it is
 writing pages its admission owns, and the victim policy cannot see that write.
 And an in-flight *pinned* store: it holds Device capacity the ack returns by
 itself, so retracting anyone for that capacity would be the thrash of §4 — the
-blocked admission retries against the released pins next round instead.
+blocked admission retries against the released pins next round instead. A
+pinned store the scheduler still holds has no ack coming: while one exists the
+round decides as if it could retract, and where it would retract or abort it
+changes nothing and emits every held store in its plan instead (`emit_held_`),
+so the ack lands and the retry follows a plan later. A round that would not
+retract anyway keeps holding them.
 Stream-ordered stores — both legs of an image, and eviction write-backs —
 hold nothing and gate nothing, and an in-flight restore gates nothing: its
 request is `Restoring`, invisible to `chooseVictim`.
@@ -2487,7 +2511,8 @@ must use matching contracts; releases follow the sequence in AGENTS.md.
   debug victim sitting the round out stays offered), and in a lone-request
   compaction's plan not one whose blocks the plan's copies or zeroing still
   fill (1.4); an in-flight load-back or an in-flight pinned store defers all
-  retraction; stream-ordered stores and in-flight restores defer nothing. A
+  retraction, and a plan that would retract but for a held pinned store emits
+  the held stores; stream-ordered stores and in-flight restores defer nothing. A
   victim that would serve nobody is not retracted, and a round with no room
   left for the grant retracts nobody. A victim whose image does not fit is
   aborted through `onImageDoesNotFit` and nowhere else; the debug knob aborts
@@ -2572,7 +2597,9 @@ must use matching contracts; releases follow the sequence in AGENTS.md.
   granted away in the same round — and only such ops may be fenced ahead of
   the plan's page reuse by the runtime. A new store site chooses its guard
   explicitly (`StartPendingStores` has no default). Under write-back no
-  store pins its sources.
+  store pins its sources. Pinned stores may be held between plans
+  (`host_store_hold_max_plans`, §2); stream-ordered ones go out in the plan
+  that made them, never later.
 - What an admission or a restore evicts under write-back is drained in the
   plan that evicted it (`StartEvictionStores`, right after the build); no
   record outlives its plan (by construction: only the build records, and that

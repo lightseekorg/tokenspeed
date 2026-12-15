@@ -295,6 +295,27 @@ void SchedulerConfig::Validate() const {
     if (HasHostCache() && host_write_policy == HostWritePolicy::kUnspecified) {
         throw std::invalid_argument("Scheduler: a Host L2 cache requires an explicit host_write_policy");
     }
+    if (HoldsPinnedHostStores()) {
+        if (!host_store_hold_max_plans || !host_store_hold_max_blocks) {
+            throw std::invalid_argument(
+                "Scheduler: write-through streaming to a local Host L2 requires explicit host_store_hold_max_plans "
+                "and host_store_hold_max_blocks (--kvstore-store-hold-max-plans, --kvstore-store-hold-max-blocks; "
+                "both 0 emits every store at once)");
+        }
+        const std::int32_t plans = *host_store_hold_max_plans;
+        const std::int32_t blocks = *host_store_hold_max_blocks;
+        if (plans < 0 || blocks < 0 || (plans == 0) != (blocks == 0)) {
+            throw std::invalid_argument(
+                "Scheduler: host_store_hold_max_plans and host_store_hold_max_blocks (--kvstore-store-hold-max-plans, "
+                "--kvstore-store-hold-max-blocks) must be both 0 (no hold) or both positive; got " +
+                std::to_string(plans) + " and " + std::to_string(blocks));
+        }
+    } else if (host_store_hold_max_plans || host_store_hold_max_blocks) {
+        throw std::invalid_argument(
+            "Scheduler: host_store_hold_max_plans and host_store_hold_max_blocks (--kvstore-store-hold-max-plans, "
+            "--kvstore-store-hold-max-blocks) apply only to write-through streaming to a local Host L2 on the fused "
+            "and prefill roles");
+    }
     if (shared_l2_config) {
         shared_l2_config->Validate();
         // A lookup asks for a prompt's cacheable prefix, and a write stores

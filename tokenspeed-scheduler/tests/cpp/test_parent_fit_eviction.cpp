@@ -366,7 +366,7 @@ SchedulerConfig HybridFiveGroupConfig(std::int32_t parents, std::int32_t host_pa
     add_history("packed", 4, 8, shards, std::nullopt);
     add_state("state_0");
     add_state("state_1");
-    return config;
+    return WithNoStoreHold(std::move(config));
 }
 
 class HybridParentFitEvictionTest : public ::testing::TestWithParam<HybridDeviceParam> {
