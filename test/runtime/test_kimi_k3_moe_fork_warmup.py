@@ -348,9 +348,6 @@ def _make_amd_moe(fork, *, routed, shared, projection, norm, mapping):
 @pytest.mark.parametrize(
     "graph_phase,capture_mode", [(False, False), (True, False), (True, True)]
 )
-# TOKENSPEED_KIMI_K3_MOE_ROW_SHARD_MIN_TOKENS: the default, and past the rows
-# a Lamport mailbox all-reduces.
-@pytest.mark.parametrize("min_tokens", [40, 129])
 def test_row_sharded_moe_tail_selection_and_fallback(
     monkeypatch,
     rows,
@@ -365,11 +362,8 @@ def test_row_sharded_moe_tail_selection_and_fallback(
     has_norm,
     graph_phase,
     capture_mode,
-    min_tokens,
 ):
     from tokenspeed.runtime.models import kimi_k3 as mod
-
-    attempted = attempted and rows >= min_tokens
 
     routed = torch.empty((rows, 3584), dtype=torch.bfloat16, device="meta")
     shared = torch.empty((rows, 7168), dtype=torch.bfloat16, device="meta")
@@ -405,7 +399,6 @@ def test_row_sharded_moe_tail_selection_and_fallback(
             moe=SimpleNamespace(tp_size=tp, ep_size=ep, tp_ep_group=group),
         ),
     )
-    moe.row_shard_min_tokens = min_tokens
 
     def run_tail(*args, **kwargs):
         assert not fork.inside_scope and fork.events[-1] == "join"

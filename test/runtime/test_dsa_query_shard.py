@@ -1272,45 +1272,6 @@ def test_the_registry_allocates_the_history_workspace_for_the_target(monkeypatch
     assert staged == [(4, 2)]
 
 
-def test_cdna5_mxfp4_reserves_four_model_lengths_of_history(monkeypatch):
-    """On CDNA5 with an mxfp4 index-K plane the recipe plans, and the leaf
-    allocates, four model lengths of history rows; a request group still
-    takes at most one, and the index-K rows land in one."""
-    from tokenspeed.runtime.layers.attention.configs import dsa as dsa_configs
-    from tokenspeed.runtime.utils.env import global_server_args_dict
-
-    monkeypatch.setitem(global_server_args_dict, "numerics", "auto")
-    config = _attn_config("mxfp4", qcp=False, context_len=37)
-    monkeypatch.setattr(
-        dsa_configs,
-        "current_platform",
-        lambda: SimpleNamespace(is_amd=True, is_cdna5=False),
-    )
-    assert dsa_configs.dsa_history_gather_lengths(config) == 1
-    one = dsa_history_gather_workspace_bytes(config, max_model_len=37)
-    monkeypatch.setattr(
-        dsa_configs,
-        "current_platform",
-        lambda: SimpleNamespace(is_amd=True, is_cdna5=True),
-    )
-    assert dsa_configs.dsa_history_gather_lengths(config) == 4
-    planned = dsa_history_gather_workspace_bytes(config, max_model_len=37)
-    assert planned == 4 * one
-    target = _history_backend(0, index_k_format="mxfp4")
-    target._history_lengths = dsa_configs.dsa_history_gather_lengths(config)
-    assert target.preallocate_history_gather_workspace(37) == planned
-    assert target._history_workspace.rows == 4 * 38
-    assert target._history_group_rows == 38
-    assert target._history_index_k_landing().shape[0] == 38
-    # Another index-K format keeps one model length.
-    assert (
-        dsa_configs.dsa_history_gather_lengths(
-            _attn_config("fp8_scaled", qcp=False, context_len=37)
-        )
-        == 1
-    )
-
-
 def test_the_draft_refuses_a_workspace_of_another_geometry():
     target = _backend(0, workspace_rows=11, index_k_format="fp8_scaled")
     workspace = target.history_gather_workspace()

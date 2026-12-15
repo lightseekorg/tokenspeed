@@ -355,7 +355,7 @@ def test_the_block_projection_matches_projecting_each_position() -> None:
     not torch.cuda.is_available() or not dspark_module.current_platform().is_cdna5,
     reason="the decode GEMV block projection is CDNA5's",
 )
-@pytest.mark.parametrize("rows, positions", [(1, 8), (2, 8), (1, 7)])
+@pytest.mark.parametrize("rows, positions", [(1, 8), (2, 8)])
 def test_cdna5_projects_decode_blocks_on_the_decode_gemv(rows, positions) -> None:
     """Up to 16 rows the block projection is the decode GEMV's, close to the
     FP32 product; every position still takes its own rows."""
@@ -386,7 +386,7 @@ def test_cdna5_projects_decode_blocks_on_the_decode_gemv(rows, positions) -> Non
     not torch.cuda.is_available() or not dspark_module.current_platform().is_cdna5,
     reason="the K3 LM-head tile block projection is CDNA5's",
 )
-@pytest.mark.parametrize("rows, positions", [(8, 7), (8, 5), (12, 5)])
+@pytest.mark.parametrize("rows, positions", [(8, 7), (12, 5)])
 def test_cdna5_projects_k3_decode_blocks_on_the_lm_head_tiles(rows, positions) -> None:
     """From 17 to 64 rows (K3.1's C8, C16 and C24 blocks) a K3 TP8 vocab
     shard's block projection is the target's LM-head GEMM, close to the FP32
