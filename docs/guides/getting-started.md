@@ -239,3 +239,11 @@ request in [Launching a server](launching.md#minimal-launch). Architecture
 detection reports RDNA4 separately
 from CDNA4/CDNA5. CDNA-specific matrix and async-copy capabilities remain
 disabled for `gfx1201`.
+
+On a 32 GB card, the CUDA graph reserve or the request and context limits can
+leave no room for the KV cache at startup. The startup error then names the
+flags that free memory, such as `--disable-prefill-graph` or a lower
+`--max-num-seqs`. Qwen4 models on one card also need their per-layer embedding
+(PLE) table in host memory: pass
+`--hf-overrides '{"ple_offload_embedding": true}'` (see
+[Override model configuration](../recipes/qwen3-8-flash-next.md#optional-override-model-configuration)).

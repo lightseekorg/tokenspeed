@@ -1511,7 +1511,11 @@ def create_attn_components(
             post_profile_bytes=post_profile_bytes,
             world_group=server_args.mapping.world_group,
         )
-    cache_memory = reserve_cache_budget(profiled_cache_bytes, graph_reserve_bytes)
+    cache_memory = reserve_cache_budget(
+        profiled_cache_bytes,
+        graph_reserve_bytes,
+        prefill_graphs=not server_args.disable_prefill_graph,
+    )
     if cache_family in _ORDINARY_CACHE_FAMILIES:
         config = _pin_fixed_kernel_page(
             config, model_config, target_full_attn_backend_name

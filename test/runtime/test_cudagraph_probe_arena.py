@@ -735,7 +735,8 @@ def test_the_boot_probes_rebuilds_and_captures_in_order() -> None:
     lines = [line.strip() for line in ast.unparse(factory).splitlines()]
     assert (
         "cache_memory = reserve_cache_budget(profiled_cache_bytes, "
-        "graph_reserve_bytes)" in lines
+        "graph_reserve_bytes, prefill_graphs=not server_args.disable_prefill_graph)"
+        in lines
     )
 
 

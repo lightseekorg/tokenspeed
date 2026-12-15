@@ -873,6 +873,18 @@ def test_the_reserve_comes_out_of_the_profiled_budget(profiled, reserve, expecte
     assert attn_utils.reserve_cache_budget(profiled, reserve) == expected
 
 
+@pytest.mark.parametrize("prefill_graphs", [True, False])
+def test_a_spent_budget_names_prefill_graphs_only_where_they_are_captured(
+    prefill_graphs,
+):
+    with pytest.raises(ValueError) as refusal:
+        attn_utils.reserve_cache_budget(1 * GIB, 4 * GIB, prefill_graphs=prefill_graphs)
+    message = str(refusal.value)
+    assert ("--disable-prefill-graph" in message) is prefill_graphs
+    assert ("--prefill-graph-max-tokens" in message) is prefill_graphs
+    assert "--disable-cudagraph-memory-reserve" in message
+
+
 @pytest.mark.parametrize(
     "probe, profiled, fits",
     [
@@ -889,6 +901,19 @@ def test_a_probe_arena_the_profile_cannot_hold_is_refused(probe, profiled, fits)
         return
     with pytest.raises(ValueError, match=r"needs \d+\.\d+ GiB .* left -?\d+\.\d+ GiB"):
         attn_utils.check_probe_cache_fits(probe, profiled)
+
+
+@pytest.mark.parametrize(
+    "profiled, names_context", [(8 * GIB, True), (-2 * GIB, False)]
+)
+def test_a_refused_arena_suggests_a_shorter_context_only_where_one_can_fit(
+    profiled, names_context
+):
+    with pytest.raises(ValueError) as refusal:
+        attn_utils.check_probe_cache_fits(9 * GIB, profiled)
+    message = str(refusal.value)
+    assert ("--max-num-seqs" in message) is names_context
+    assert ("--max-model-len" in message) is names_context
 
 
 if __name__ == "__main__":
