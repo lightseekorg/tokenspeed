@@ -3274,9 +3274,10 @@ KDA and GDN verify windows wider than one token default to 16 records on
 supported configurations. GDN at verify width 1 (ordinary decode, or MTP with
 `--speculative-num-steps 0`) retains history only when
 `--linear-attn-history-capacity` is set. The option sets the capacity and
-selects retained history when both GDN options are given. Each execution slot owns its accepted count, FP32 records,
-and pre-convolution ring. These survive reordering and rounds where the
-request is absent. A fresh owner starts with an empty slot.
+selects retained history when both GDN options are given. Each execution slot
+owns its accepted count, FP32 records, and pre-convolution ring. These survive
+reordering and rounds where the request is absent. A fresh owner starts with
+an empty slot.
 
 One cross-layer launch prepares the live rows before eager or graph decode.
 It folds accepted records when the next full window would exceed capacity. A
