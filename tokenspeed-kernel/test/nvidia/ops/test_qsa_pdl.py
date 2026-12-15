@@ -518,10 +518,16 @@ def test_qsa_compression_orders_ring_reuse(enabled, write_rows, restore_pdl):
 @pytest.mark.parametrize("solution", ["cute_dsl", "flashinfer"])
 @pytest.mark.parametrize("cache_dtype", [torch.bfloat16, torch.float8_e4m3fn])
 def test_qsa_attention_waits_for_slots_and_kv(
-    enabled, solution, cache_dtype, restore_pdl
+    enabled, solution, cache_dtype, restore_pdl, monkeypatch
 ):
     if solution == "cute_dsl" and not current_platform().is_blackwell:
         pytest.skip("CuTe QSA requires Blackwell")
+    if solution == "flashinfer":
+        import tokenspeed_kernel.ops.attention.qsa._flashinfer.runner as runner_module
+
+        # Direct graph capture pins the runner's metadata capacity to four rows.
+        monkeypatch.setattr(runner_module, "_runners", {})
+
     torch.manual_seed(317)
     rows, heads, dim = 4, 6, 256
     query = torch.randn(rows, heads, dim, device="cuda", dtype=torch.bfloat16)
@@ -534,7 +540,6 @@ def test_qsa_attention_waits_for_slots_and_kv(
     sources = (query, keys, values, slots)
     targets = tuple(torch.empty_like(t) for t in sources)
 
-    # FA2 plans are stream-private; initialize once on the capture stream via forward.
     def forward(enable_pdl):
         pdl_enabled(enable_pdl)
         _publish(sources, targets)

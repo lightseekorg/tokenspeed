@@ -453,6 +453,26 @@ def _request_rows(
     )
 
 
+def _logits_block_table(block_table: torch.Tensor, q_len_per_req: int) -> torch.Tensor:
+    """Read-only page rows for DeepGEMM's paged MQA scorer."""
+    if q_len_per_req == 1:
+        return block_table
+
+    # SM100PagedMQALogitsScheduler reads only the first row of each run
+    # of equal request IDs. Row r * q_len_per_req must address request r.
+    # The intervening rows overlap and must never be read independently.
+    requests, pages = block_table.shape
+    stride, remainder = divmod(block_table.stride(0), q_len_per_req)
+    if _MX_SCORING and not remainder and block_table.stride(1) == 1:
+        rows = requests * q_len_per_req
+        end = block_table.storage_offset() + (rows - 1) * stride + pages
+        if end * block_table.element_size() <= block_table.untyped_storage().nbytes():
+            return block_table.as_strided((rows, pages), (stride, 1))
+
+    # SM90 and callers without the padded backing storage need physical rows.
+    return block_table.repeat_interleave(q_len_per_req, dim=0).contiguous()
+
+
 # mxfp4 planes (DSV4.1's index rows, ``kvcache/triton.py``
 # ``index_k_layernorm_fp8_scatter``): each 64-row page holds the rows' E2M1
 # codes, 64 bytes per 128-element key, then one int32 word of four UE8M0
@@ -679,13 +699,7 @@ if _HAS_DEEP_GEMM:
             device=device,
         )
 
-        # DeepGEMM takes per-token rows; repeated request IDs preserve KV reuse
-        # across a request's speculative queries in both the plan and scorer.
-        logits_block_table = (
-            block_table.repeat_interleave(q_len_per_req, dim=0).contiguous()
-            if q_len_per_req > 1
-            else block_table
-        )
+        logits_block_table = _logits_block_table(block_table, q_len_per_req)
         if deep_gemm.get_pdl() != pdl_enabled():
             deep_gemm.set_pdl(pdl_enabled())
         logits = deep_gemm.fp8_fp4_paged_mqa_logits(
@@ -1252,6 +1266,7 @@ if _HAS_DEEP_GEMM:
         causal_lens: torch.Tensor,
         *,
         page_size: int,
+        query_group_size: int,
         topk: int,
         initial_tokens: int,
         local_tokens: int,
@@ -1275,20 +1290,22 @@ if _HAS_DEEP_GEMM:
                 query_requests,
                 causal_lens,
                 page_size,
+                query_group_size=query_group_size,
             )
+            scoring_lengths = lengths.clamp_min(1)
+            plan = None
         else:
             # Compacted once per forward, shared by every tile and layer.
+            scoring_lengths = pages.scoring_lengths
+            plan = pages.scoring_plan
             pages, positions, lengths = pages.pages, pages.positions, pages.lengths
         if deep_gemm.get_pdl() != pdl_enabled():
             deep_gemm.set_pdl(pdl_enabled())
-        # DeepGEMM's scheduler requires nonempty work even when this rank
-        # owns no rows. Read the reserved null page for empty rows, then mask
-        # every dummy score using the original (zero) lengths below.
-        scoring_lengths = lengths.clamp_min(1)
-        rows = _request_rows(queries[0].shape[0], queries[0].device, 1)
-        plan = deep_gemm.get_paged_mqa_logits_metadata(
-            scoring_lengths, page_size, deep_gemm.get_num_sms(), indices=rows
-        )
+        rows = _request_rows(queries[0].shape[0], queries[0].device, query_group_size)
+        if plan is None:
+            plan = deep_gemm.get_paged_mqa_logits_metadata(
+                scoring_lengths, page_size, deep_gemm.get_num_sms(), indices=rows
+            )
         logits = deep_gemm.fp8_fp4_paged_mqa_logits(
             queries,
             index_k_cache,
@@ -1350,6 +1367,7 @@ if _HAS_DEEP_GEMM:
         *,
         logits_dtype: torch.dtype,
         page_size: int,
+        query_group_size: int,
         topk: int,
         softmax_scale: float,
         initial_tokens: int,
@@ -1376,6 +1394,7 @@ if _HAS_DEEP_GEMM:
             query_requests,
             causal_lens,
             page_size=page_size,
+            query_group_size=query_group_size,
             topk=topk,
             initial_tokens=initial_tokens,
             local_tokens=local_tokens,
@@ -1450,6 +1469,7 @@ if _HAS_DEEP_GEMM:
             query_requests,
             causal_lens,
             page_size=page_size,
+            query_group_size=query_group_size,
             topk=topk,
             initial_tokens=initial_tokens,
             local_tokens=local_tokens,

@@ -515,6 +515,7 @@ def create_ll_exchange_state(
     *,
     cap_bytes: int,
     float_cap_bytes: int,
+    score_cap_bytes: int,
     timeout_ns: int,
     eligible: bool,
 ) -> "LLExchangeState | None":
@@ -537,6 +538,9 @@ def create_ll_exchange_state(
             (``cute_dsl_ll_all_gather_floats``), a multiple of 16, or 0 for
             none; equal on every rank. Its workspace holds ``2 * ranks *
             float_cap_bytes``.
+        score_cap_bytes: Bytes of the owned-score region every rank's peers
+            read in place (``LLExchangeState.scores``), a multiple of 16, or 0
+            for none; equal on every rank. A region needs a float cap.
         timeout_ns: Bound of every in-kernel wait; a peer that does not reach
             the same call within it fails the kernel with a trap.
         eligible: The caller's own verdict for this rank, voted on with the
@@ -560,6 +564,10 @@ def create_ll_exchange_state(
         and float_cap_bytes >= 0
         and float_cap_bytes % 16 == 0
         and 2 * degree * float_cap_bytes < 2**31
+        and score_cap_bytes >= 0
+        and score_cap_bytes % 16 == 0
+        # The region trails the float workspace.
+        and (score_cap_bytes == 0 or float_cap_bytes > 0)
         and timeout_ns > 0
     )
     if local_ok:
@@ -580,14 +588,17 @@ def create_ll_exchange_state(
     # MIN over the group; a negated value gives its MAX.
     votes = torch.tensor(
         [int(local_ok), int(multicast), cap_bytes, -cap_bytes]
-        + [float_cap_bytes, -float_cap_bytes],
+        + [float_cap_bytes, -float_cap_bytes, score_cap_bytes, -score_cap_bytes],
         dtype=torch.int64,
     )
     dist.all_reduce(votes, op=dist.ReduceOp.MIN, group=group)
-    ok, all_multicast, low, high, float_low, float_high = votes.tolist()
+    ok, all_multicast, low, high, float_low, float_high, score_low, score_high = (
+        votes.tolist()
+    )
     for name, least, most in (
         ("cap_bytes", low, -high),
         ("float_cap_bytes", float_low, -float_high),
+        ("score_cap_bytes", score_low, -score_high),
     ):
         if ok and least != most:
             raise ValueError(
@@ -601,6 +612,7 @@ def create_ll_exchange_state(
         device,
         cap_bytes=cap_bytes,
         float_cap_bytes=float_cap_bytes,
+        score_cap_bytes=score_cap_bytes,
         multicast=bool(all_multicast),
         timeout_ns=timeout_ns,
     )
