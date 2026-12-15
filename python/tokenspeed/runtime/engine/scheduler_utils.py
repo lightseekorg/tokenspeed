@@ -136,6 +136,8 @@ def make_config(
     num_disk_pages: int,
     disk_config: DiskConfig | None,
     host_write_policy: str,
+    host_store_hold_max_plans: int | None,
+    host_store_hold_max_blocks: int | None,
     prefill_decode_interval: int,
     prefill_decode_min_interval: int,
     max_consecutive_prefill_rounds: int,
@@ -209,6 +211,14 @@ def make_config(
             refuses it where it cannot run). Required on every role; without a
             Host tier write_through has no effect, and the decode role's Host
             tier holds retraction images only.
+        host_store_hold_max_plans: The Host store hold
+            (``ServerArgs.store_hold_caps``): the most plans a write-through
+            Host store may wait for a plan that carries other cache work.
+            Required where write-through streams to a local Host L2 (fused
+            and prefill roles; 0 holds nothing) and None everywhere else;
+            ``SchedulerConfig::Validate`` refuses any other combination.
+        host_store_hold_max_blocks: With host_store_hold_max_plans, the most
+            Host blocks held stores may copy before a plan emits them all.
         evict_host_tail_checkpoints_first: With local LRU write-back, evict
             dirty Host-only partial-page State checkpoints before other dirty entries.
         prefill_decode_interval: ``--prefill-decode-interval``: decode rounds
@@ -390,6 +400,12 @@ def make_config(
         cfg.shared_l2_config = shared_l2_config
     cfg.disable_l2_cache = disable_l2_cache
     cfg.host_write_policy = _HOST_WRITE_POLICIES[host_write_policy]
+    # Set only where given: elsewhere Validate refuses the caps, and an older
+    # scheduler wheel without the hold keeps working there.
+    if host_store_hold_max_plans is not None:
+        cfg.host_store_hold_max_plans = host_store_hold_max_plans
+    if host_store_hold_max_blocks is not None:
+        cfg.host_store_hold_max_blocks = host_store_hold_max_blocks
 
     cfg.enable_mixed_prefill_decode = enable_mixed_prefill_decode
     if prefill_decode_interval:

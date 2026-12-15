@@ -378,6 +378,8 @@ def test_native_image_plan_preserves_transfer_rows_and_restore_identity(
     cfg.overlap_schedule_depth = 0
     cfg.disable_l2_cache = cfg.disable_prefix_cache = cfg.enable_l3_storage = False
     cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteThrough
+    cfg.host_store_hold_max_plans = 0
+    cfg.host_store_hold_max_blocks = 0
     cfg.host_group_packing = [1, 1]
     cfg.debug_force_retraction_interval = 3
     cfg.cache_groups = [

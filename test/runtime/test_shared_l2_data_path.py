@@ -743,6 +743,8 @@ def test_a_pool_rank_runs_no_other_host_cache_op(ranks):
             host_group_packing=(1,),
             max_retracted_requests=0,
             host_write_policy="write_through",
+            host_store_hold_max_plans=0,
+            host_store_hold_max_blocks=0,
             prefill_decode_interval=0,
             prefill_decode_min_interval=0,
             max_consecutive_prefill_rounds=0,

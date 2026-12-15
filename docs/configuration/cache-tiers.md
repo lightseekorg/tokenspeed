@@ -46,6 +46,16 @@ to Host L2:
   one, it copies them to the Host in the same scheduling step, and they can
   be reused from there once the copy completes.
 
+Under `write_through`, `--kvstore-store-hold-max-plans N` and
+`--kvstore-store-hold-max-blocks B` (given together) let a copy to the Host
+wait for a scheduling step that already carries other cache work, so a
+decode-only step launches no copy: starting a copy costs a decode step a
+fixed amount whatever its size. A copy waits at most `N` steps, and the
+waiting copies at most `B` Host blocks; a step with a prefill chunk, a step
+without a forward, or one that copies anything else takes every waiting
+copy. Both 0, the default, wait for nothing. The flags are refused under
+`write_back`, without the local Host L2, and on a decode server.
+
 `write_back` lets the two tiers cache more together: the GPU and the Host
 hold mostly different pages, up to about the sum of their capacities less
 pages in use or in transit, where under `write_through` the Host spends its

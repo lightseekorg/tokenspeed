@@ -1557,8 +1557,9 @@ need not go out in the plan that started it: launching a copy costs a decode
 step a fixed amount whatever the copy's size (+0.35 to +1.0 ms measured at
 25-32 running requests), so with `host_store_hold_max_plans` /
 `host_store_hold_max_blocks` (`--kvstore-store-hold-max-plans` /
-`--kvstore-store-hold-max-blocks`, required with write-through streaming to a
-local Host L2) a decode-only plan keeps its pinned stores in
+`--kvstore-store-hold-max-blocks`; `SchedulerConfig` requires them with
+write-through streaming to a local Host L2, and the server passes 0 and 0 when
+the flags are not given) a decode-only plan keeps its pinned stores in
 `held_write_backs_`, and the next plan that has an extend, a stream-ordered
 store, an image, a load-back, a restore or a state commit emits every held
 store in its one `WriteBackBatch`. So does a plan with no forward (an idle,

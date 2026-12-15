@@ -358,6 +358,8 @@ def test_make_config_requires_and_maps_the_host_write_policy():
         storage_config=None,
         num_disk_pages=0,
         disk_config=None,
+        host_store_hold_max_plans=None,
+        host_store_hold_max_blocks=None,
         prefill_decode_interval=0,
         prefill_decode_min_interval=0,
         max_consecutive_prefill_rounds=0,
@@ -1225,6 +1227,55 @@ def test_an_unknown_host_write_policy_is_refused():
         ServerArgs(model="x", max_num_seqs=8, kvstore_write_policy="write_around")
 
 
+_HOLD = ["--kvstore-store-hold-max-plans", "32", "--kvstore-store-hold-max-blocks"]
+
+
+@pytest.mark.parametrize(
+    "flags, caps",
+    [
+        ([], (0, 0)),
+        ([*_HOLD, "2048"], (32, 2048)),
+        (["--disaggregation-mode", "prefill", *_HOLD, "2048"], (32, 2048)),
+        (["--disaggregation-mode", "decode"], (None, None)),
+        (["--kvstore-write-policy", "write_back"], (None, None)),
+        (["--disable-kvstore"], (None, None)),
+    ],
+    ids=["default", "fused", "prefill", "decode", "write_back", "no_host"],
+)
+def test_the_host_store_hold_follows_its_flags(flags, caps):
+    # Write-through streaming to the local Host L2 states the hold, 0 and 0
+    # (no hold) when the flags are not given; elsewhere the caps stay unset,
+    # which is what SchedulerConfig.Validate requires there.
+    args = prepare_server_args(["--model", "x", "--max-num-seqs", "8", *flags])
+    cfg = _config(
+        args, _specs(num_host_pages=17, num_snapshot_pages=5, max_retracted=8)
+    )
+    assert (cfg.host_store_hold_max_plans, cfg.host_store_hold_max_blocks) == caps
+
+
+@pytest.mark.parametrize(
+    "flags, message",
+    [
+        (
+            ["--disaggregation-mode", "decode", *_HOLD, "2048"],
+            "apply only to --kvstore-write-policy write_through",
+        ),
+        (
+            ["--kvstore-write-policy", "write_back", *_HOLD, "2048"],
+            "apply only to --kvstore-write-policy write_through",
+        ),
+        (["--disable-kvstore", *_HOLD, "2048"], "apply only to"),
+        (["--kvstore-store-hold-max-plans", "32"], "given together"),
+        ([*_HOLD, "0"], r"both be 0 \(no hold\) or both positive"),
+        ([*_HOLD, "-1"], r"both be 0 \(no hold\) or both positive"),
+    ],
+    ids=["decode", "write_back", "no_host", "plans_alone", "one_zero", "negative"],
+)
+def test_the_host_store_hold_is_refused_where_it_cannot_apply(flags, message):
+    with pytest.raises(ValueError, match=message):
+        prepare_server_args(["--model", "x", "--max-num-seqs", "8", *flags])
+
+
 def test_a_decode_server_takes_the_in_forward_state_checkpoint_flag_as_a_no_op():
     # A decode server computes no prompt, so a PD launcher may pass the flag
     # to both roles while disabling prefix caching only on decode; neither
@@ -1350,6 +1401,8 @@ def test_make_config_sets_the_prefill_chunk_yield_only_when_on():
         num_disk_pages=0,
         disk_config=None,
         host_write_policy="write_through",
+        host_store_hold_max_plans=None,
+        host_store_hold_max_blocks=None,
         prefill_decode_interval=0,
         prefill_decode_min_interval=0,
         max_consecutive_prefill_rounds=0,
