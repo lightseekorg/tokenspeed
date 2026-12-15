@@ -35,6 +35,7 @@ from __future__ import annotations
 import torch
 from tokenspeed_kernel._triton import TensorDescriptor, tl, triton
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
+from tokenspeed_kernel.workspace import zeroed_state
 
 SKINNY_MM_MAX_ROWS = 32
 _BLOCK_W = 64
@@ -43,8 +44,6 @@ _NARROW_BLOCK_W = 16
 # Every call tiles 32 rows, so a row's arithmetic never depends on M.
 _BLOCK_T = 32
 _BLOCK_K = 256
-# Per (device, N, K): calls of one shape run in stream order.
-_COUNTERS: dict[tuple[torch.device, int, int], torch.Tensor] = {}
 _SM_COUNTS: dict[torch.device, int] = {}
 
 
@@ -267,12 +266,9 @@ def skinny_mm(
         if splits > 1
         else out
     )
-    key = (x.device, tiles, k)
-    counters = _COUNTERS.get(key)
-    if counters is None:
-        counters = _COUNTERS[key] = torch.zeros(
-            tiles, dtype=torch.int32, device=x.device
-        )
+    counters = (
+        zeroed_state(tiles, dtype=torch.int32, device=x.device) if splits > 1 else out
+    )
     enable_pdl = pdl_enabled()
     _skinny_mm_kernel[(tiles * splits,)](
         x,

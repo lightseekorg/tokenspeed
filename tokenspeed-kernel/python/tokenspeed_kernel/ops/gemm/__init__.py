@@ -382,6 +382,21 @@ def _online_quantize_mxfp8(
         "gluon_mm_mxfp8_ue8m0_gfx1250",
         "gluon_mm_mxfp8_ue8m0_largem_gfx1250",
     }
+    if (
+        kernel_name is not None
+        and _reads_tma_mn_major_scales(kernel_name)
+        and scale_encoding == "float32"
+        and A.dtype == torch.bfloat16
+        and A.is_contiguous()
+    ):
+        return quantize_fp8(
+            A,
+            granularity="token_group",
+            group_size=block_size[1],
+            scale_encoding=scale_encoding,
+            enable_pdl=False,
+            override="trtllm_quantize_fp8_mn_major_tma",
+        )
     return quantize_fp8(
         A,
         granularity="token_group",

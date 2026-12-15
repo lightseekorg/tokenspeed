@@ -116,7 +116,8 @@ def _dsa_store_output(
         )
         if HAS_SINKS:
             sink_val = tl.load(sinks + heads, mask=head_mask, other=0.0).to(tl.float32)
-            result = result * tl.sigmoid(lse_nat - sink_val)[:, None]
+            gate = tl.where(l_i > 0.0, tl.sigmoid(lse_nat - sink_val), 0.0)
+            result = result * gate[:, None]
         tl.store(
             out + rows[:, None] * kv_lora_rank + dims[None, :],
             result.to(out.dtype.element_ty),
@@ -539,7 +540,8 @@ def _dsa_merge_splits_kernel(
     if HAS_SINKS:
         head = row % num_heads
         sink_val = tl.load(sinks + head).to(tl.float32)
-        out_val = out_val * tl.sigmoid(lse_nat - sink_val)
+        gate = tl.where(total > 0.0, tl.sigmoid(lse_nat - sink_val), 0.0)
+        out_val = out_val * gate
     tl.store(
         out + row * kv_lora_rank + dims,
         out_val.to(out.dtype.element_ty),
@@ -591,6 +593,12 @@ def _launch_dsa_kernel(
         else None
     )
     has_sinks = sinks is not None
+    if sinks is not None:
+        if sinks.ndim != 1 or sinks.shape[0] != num_heads or sinks.device != q.device:
+            raise ValueError(
+                f"sinks must be 1D of length {num_heads} on {q.device}, "
+                f"got shape={tuple(sinks.shape)} on {sinks.device}"
+            )
     sinks_arg = sinks.contiguous() if sinks is not None else out
     head_blocks = triton.cdiv(num_heads, _BLOCK_H)
     num_splits = _num_kv_splits(tokens * head_blocks, topk)

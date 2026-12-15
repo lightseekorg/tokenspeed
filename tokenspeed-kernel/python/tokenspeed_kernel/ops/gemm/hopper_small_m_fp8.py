@@ -124,6 +124,7 @@ def _hopper_small_m_fp8_kernel(
     offs_n = n0 + tl.arange(0, BN)
     offs_n_i64 = offs_n.to(tl.int64)
     offs_m = tl.arange(0, BM)
+    offs_m_i64 = offs_m.to(tl.int64)
     mask_m = offs_m < M
 
     acc = tl.zeros((BN, BM), dtype=tl.float32)
@@ -135,13 +136,13 @@ def _hopper_small_m_fp8_kernel(
         )
         ws = tl.load(Ws + scale_row * K_BLKS + kb).to(tl.float32)
         x_fp8 = tl.load(
-            Xq + offs_m[:, None] * K + offs_k[None, :],
+            Xq + offs_m_i64[:, None] * K + offs_k[None, :],
             mask=mask_m[:, None],
             other=0.0,
             eviction_policy="evict_last",
         )
         xs = tl.load(
-            Xs + offs_m * stride_xsm + kb * stride_xsk,
+            Xs + offs_m_i64 * stride_xsm + tl.cast(kb, tl.int64) * stride_xsk,
             mask=mask_m,
             other=0.0,
         ).to(tl.float32)
@@ -151,7 +152,7 @@ def _hopper_small_m_fp8_kernel(
     out_mask = mask_m[None, :] & (offs_n < N)[:, None]
     if SPLITS == 1:
         tl.store(
-            Y + offs_m[None, :] * stride_ym + offs_n[:, None],
+            Y + offs_m_i64[None, :] * stride_ym + offs_n_i64[:, None],
             acc.to(Y.dtype.element_ty),
             mask=out_mask,
         )
@@ -175,7 +176,7 @@ def _hopper_small_m_fp8_kernel(
                 )
             tl.store(Counters + w_tile, 0)
             tl.store(
-                Y + offs_m[None, :] * stride_ym + offs_n[:, None],
+                Y + offs_m_i64[None, :] * stride_ym + offs_n_i64[:, None],
                 total.to(Y.dtype.element_ty),
                 mask=out_mask,
             )
@@ -211,6 +212,10 @@ def hopper_small_m_fp8_supported(
         and b.dtype == torch.float8_e4m3fn
         and a_scales.dtype == torch.float32
         and b_scales.dtype == torch.float32
+        and a_scales.device == a.device
+        and b_scales.device == a.device
+        and tuple(a_scales.shape) == (m, k // _BLOCK_K)
+        and tuple(b_scales.shape) == (triton.cdiv(n, _BLOCK_K), k // _BLOCK_K)
         and a.is_contiguous()
         and b.is_contiguous()
         and b_scales.is_contiguous()
@@ -232,6 +237,17 @@ def hopper_small_m_fp8_mm(
     n = b.shape[0]
     if out is None:
         out = torch.empty((m, n), dtype=torch.bfloat16, device=a.device)
+    else:
+        if (
+            tuple(out.shape) != (m, n)
+            or out.dtype != torch.bfloat16
+            or out.device != a.device
+            or out.stride(1) != 1
+        ):
+            raise ValueError(
+                f"out must be row-contiguous BF16 {(m, n)} on {a.device}, "
+                f"got shape={tuple(out.shape)} dtype={out.dtype} stride={out.stride()}"
+            )
     if m == 0:
         return out
 

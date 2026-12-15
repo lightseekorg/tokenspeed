@@ -69,6 +69,9 @@ def fp8_quantize_1x128(
     m, n = x.shape
     if n % 16 != 0:
         raise ValueError(f"x.shape[1] must be a multiple of 16, but got {n}")
+    # The CUDA kernel loads pairs as 4-byte-aligned __nv_bfloat162.
+    if x.data_ptr() % 4 != 0:
+        x = x.clone()
     m_padded = (m + 3) // 4 * 4
     groups = (n + 127) // 128
     values = torch.empty((m_padded, n), dtype=torch.float8_e4m3fn, device=x.device)
