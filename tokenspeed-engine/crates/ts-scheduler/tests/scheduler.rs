@@ -742,6 +742,98 @@ assert actual == expected, (actual, expected)",
     assert_eq!(losses.take(), 0);
 }
 
+/// Write-through to a local Host L2 with the Host store hold: a pinned Host
+/// store may wait up to four plans for one that carries other cache work.
+const HOLDING_SCHEDULER: &str = r#"
+import tokenspeed_scheduler as ts
+cfg = ts.SchedulerConfig()
+cfg.role = ts.SchedulerConfig.Role.Fused
+cfg.prefix_granularity = 16
+cfg.max_scheduled_tokens = 512
+cfg.max_batch_size = 8
+cfg.max_resident_requests = 8
+cfg.num_device_pages = 64
+cfg.num_host_pages = 65
+cfg.host_group_packing = [1]
+cfg.disable_l2_cache = False
+cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteThrough
+cfg.host_store_hold_max_plans = 4
+cfg.host_store_hold_max_blocks = 64
+cfg.num_snapshot_pages = 1
+cfg.cache_groups = [ts.CacheGroupConfig("full_attention", 16, 64, ts.AttnKind.Full)]
+result = ts.Scheduler(cfg)
+"#;
+
+fn write_back_ids(plan: &ts_scheduler::ExecutionPlan) -> Vec<u32> {
+    plan.cache_ops()
+        .iter()
+        .filter(|op| op.kind == CacheOpKind::WriteBack)
+        .map(|op| op.op_id)
+        .collect()
+}
+
+/// A held store is cache work no plan names yet: the event loop reads
+/// `has_unplanned_write_backs` to keep planning (a plan without a forward
+/// emits it) and to keep a drain from passing it, and the cache cannot be
+/// cleared under it.
+#[test]
+fn a_held_host_store_is_unplanned_work_until_a_plan_emits_it() {
+    interpreter();
+    let mut scheduler =
+        Python::attach(|py| Scheduler::from_python(&run(py, HOLDING_SCHEDULER)).unwrap());
+    scheduler
+        .submit_requests(&[spec("r1", (1..=40).collect())])
+        .unwrap();
+    let prefill = scheduler.next_execution_plan(true, false);
+    assert_eq!(prefill.forward_batches()[0].num_extends, 1);
+    assert!(!scheduler.has_unplanned_write_backs());
+    scheduler
+        .advance(&[event(ForwardEventKind::ExtendResult, "r1", vec![42])])
+        .unwrap();
+
+    // The first decode publishes the prompt's two pages; their pinned store
+    // starts, and the decode-only plan holds it.
+    let decode = scheduler.next_execution_plan(true, false);
+    assert_eq!(decode.forward_batches()[0].request_ids, ["r1"]);
+    assert_eq!(decode.forward_batches()[0].num_extends, 0);
+    assert!(write_back_ids(&decode).is_empty());
+    assert!(scheduler.has_unplanned_write_backs());
+    assert!(!scheduler.storage_non_storage_clearable());
+    assert!(!scheduler.can_clear_cache());
+
+    scheduler
+        .advance(&[
+            event(ForwardEventKind::ExtendResult, "r1", vec![43]),
+            event(ForwardEventKind::Finish, "r1", Vec::new()),
+        ])
+        .unwrap();
+    assert!(scheduler.has_unplanned_write_backs());
+    // Nothing to forward: the plan emits every held store.
+    let idle = scheduler.next_execution_plan(true, false);
+    assert!(idle
+        .forward_batches()
+        .iter()
+        .all(|batch| batch.request_ids.is_empty()));
+    let stores = write_back_ids(&idle);
+    assert!(!stores.is_empty());
+    assert!(!scheduler.has_unplanned_write_backs());
+    assert!(
+        !scheduler.can_clear_cache(),
+        "the emitted stores are in flight"
+    );
+    let acks: Vec<CacheEvent> = stores
+        .iter()
+        .map(|&op_id| CacheEvent {
+            kind: CacheEventKind::WriteBackDone,
+            op_id,
+        })
+        .collect();
+    scheduler
+        .advance_head(&StorageRound::default(), &acks)
+        .unwrap();
+    assert!(scheduler.can_clear_cache());
+}
+
 /// A small scheduler with the L3 tier and its storage credits.
 const STORAGE_SCHEDULER: &str = r#"
 import tokenspeed_scheduler as ts

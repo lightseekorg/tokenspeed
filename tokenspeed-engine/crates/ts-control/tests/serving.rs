@@ -163,6 +163,7 @@ fn new_scheduler(tiers: Tiers, role: Role, kv_shard_count: usize, setup: &Setup)
     let resident_requests = setup.resident_requests.unwrap_or(8);
     let host_blocks = setup.l3_host_blocks.unwrap_or(1024);
     let forced_interval = setup.debug_force_retraction_interval.unwrap_or(3);
+    let (hold_plans, hold_blocks) = setup.store_hold.unwrap_or((0, 0));
     let policy = if setup.deferred_allocation {
         "Deferred"
     } else {
@@ -184,8 +185,8 @@ fn new_scheduler(tiers: Tiers, role: Role, kv_shard_count: usize, setup: &Setup)
             "cfg.disable_l2_cache = False\n\
              cfg.num_host_pages = 1025\n\
              cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteThrough\n\
-             cfg.host_store_hold_max_plans = cfg.host_store_hold_max_blocks = (\n\
-                 None if cfg.role == ts.SchedulerConfig.Role.D else 0)"
+             cfg.host_store_hold_max_plans, cfg.host_store_hold_max_blocks = (\n\
+                 (None, None) if cfg.role == ts.SchedulerConfig.Role.D else (hold_plans, hold_blocks))"
         }
         Tiers::HostL2WriteBack => {
             "cfg.disable_l2_cache = False\n\
@@ -215,8 +216,8 @@ fn new_scheduler(tiers: Tiers, role: Role, kv_shard_count: usize, setup: &Setup)
             "cfg.disable_l2_cache = False\n\
              cfg.num_host_pages = 1025\n\
              cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteThrough\n\
-             cfg.host_store_hold_max_plans = cfg.host_store_hold_max_blocks = (\n\
-                 None if cfg.role == ts.SchedulerConfig.Role.D else 0)\n\
+             cfg.host_store_hold_max_plans, cfg.host_store_hold_max_blocks = (\n\
+                 (None, None) if cfg.role == ts.SchedulerConfig.Role.D else (hold_plans, hold_blocks))\n\
              cfg.enable_l3_storage = True\n\
              cfg.storage_config = ts.StorageConfig(\n\
                  8, 8, storage_host_credits, 64, 1024, 1, 10**9, 10**9,\n\
@@ -251,6 +252,7 @@ cfg.num_device_pages = ({device_pages} - 1) // {kv_shard_count} + 1
 cfg.num_snapshot_pages = 1
 cfg.enable_kv_cache_events = {kv_events}
 forced_interval = {forced_interval}
+hold_plans, hold_blocks = {hold_plans}, {hold_blocks}
 cfg.cache_groups = [ts.CacheGroupConfig(group_id="full_attention", block_granularity=16,
                                         total_pages={device_pages}, attn_kind=ts.AttnKind.Full,
                                         cache_blocks_per_lcm_block={kv_shard_count},
@@ -2092,6 +2094,10 @@ struct Setup {
     cache_ack_polls: Option<fn(usize) -> usize>,
     /// The devices acknowledge no cache op until the test opens their gates.
     held_cache_acks: bool,
+    /// Write-through to the local Host L2 (`Tiers::HostL2`, `Tiers::L3`):
+    /// the Host store hold's caps, (max plans, max blocks); both 0, no hold,
+    /// when unset.
+    store_hold: Option<(i32, i32)>,
     /// Give only this rank a write-through Host cache to exercise a
     /// rank-local finish store with a real scheduler.
     host_l2_rank: Option<usize>,
@@ -10064,22 +10070,27 @@ async fn memory_release_waits_for_the_host_stores_in_flight() {
     // late. Under write-through a finished request's prefix is stored to the
     // Host; under write-back, what the third of three 3000-token prompts
     // evicts of the first one. Either way the KV cache cannot be cleared, nor
-    // released, until the stores land.
+    // released, until the stores land. Under write-through with the Host
+    // store hold, the decode-only plans and the finish hold the stores in the
+    // scheduler: the loop keeps planning until a plan emits them, and the
+    // release waits for them as for any store in flight.
     for layout in [
         Layout::Single,
         Layout::Tp(2),
         Layout::TpKvp(2, 2),
         Layout::Dp(2),
     ] {
-        for (tiers, prompts) in [
-            (Tiers::HostL2, &[("r1", 0, 65)][..]),
+        for (tiers, prompts, store_hold) in [
+            (Tiers::HostL2, &[("r1", 0, 65)][..], None),
+            (Tiers::HostL2, &[("r1", 0, 65)][..], Some((4, 64))),
             (
                 Tiers::HostL2WriteBack,
                 &[("a", 0, 3000), ("b", 10_000, 3000), ("c", 20_000, 3000)][..],
+                None,
             ),
         ] {
             let write_back = matches!(tiers, Tiers::HostL2WriteBack);
-            let case = format!("{layout:?}, write-back {write_back}");
+            let case = format!("{layout:?}, write-back {write_back}, store hold {store_hold:?}");
             let num_engines = layout.sizes().2;
             let engine = start_ranks_with(
                 layout,
@@ -10088,6 +10099,7 @@ async fn memory_release_waits_for_the_host_stores_in_flight() {
                 Setup {
                     cache_ack_polls: Some(|rank| 3 * (rank % 2)),
                     held_cache_acks: true,
+                    store_hold,
                     ..Setup::default()
                 },
             )

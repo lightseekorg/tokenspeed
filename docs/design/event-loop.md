@@ -1089,8 +1089,10 @@ a round takes them for the load report, and as it planned only when the
 metrics or a batch line read them (they share that read); the idle check takes
 them only when the loop holds no request, in-flight forward or open cache op.
 A pinned Host store the scheduler still holds (`has_unplanned_write_backs`)
-also keeps the loop from idling: the next plan, having no forward, emits it.
-A drain for a memory release or a Reload waits for it the same way.
+also keeps the loop from idling, or from waiting for embeddings: the next
+plan, having no forward, emits it. A memory release's drain waits for it the
+same way; a Reload's clearability check already refuses it, since a held
+store's ticket is in flight.
 
 ## Subsystems in detail
 

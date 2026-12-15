@@ -1094,6 +1094,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             || self.cache_clear_started.is_some()
             || !self.in_flight.is_empty()
             || self.cache_ops.open() != 0
+            // A held pinned Host store: the next plan, having no forward,
+            // emits it, so the round must not wait first.
+            || self.scheduler.has_unplanned_write_backs()
             || self.replay_retirements_pending()
             // A handed slot's copy out is work: the next item leases it as
             // soon as the copy finishes, so the round polls instead of
@@ -3674,12 +3677,11 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             return Ok(());
         }
         if matches!(drain, Drain::Reload)
-            && (!self.transfers_idle()
-                || !self.scheduler.storage_non_storage_clearable()
-                || self.scheduler.has_unplanned_write_backs())
+            && (!self.transfers_idle() || !self.scheduler.storage_non_storage_clearable())
         {
             // Capture writes KV pages a transfer or a Host write-back could
-            // still touch, including a held store no plan has emitted yet.
+            // still touch. A held Host store no plan has emitted yet holds its
+            // ticket already, so storage_non_storage_clearable refuses it too.
             return Ok(());
         }
         if let Drain::Release(tags) = drain {
