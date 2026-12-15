@@ -40,8 +40,6 @@ def load_prebuilt_library(name: str) -> tvm_ffi.Module:
     Raises:
         RuntimeError: The library has not been built.
     """
-    import tvm_ffi
-
     so_path = prebuilt_library_path(name)
     if not so_path.exists():
         raise RuntimeError(
@@ -49,4 +47,6 @@ def load_prebuilt_library(name: str) -> tvm_ffi.Module:
             "Run `pip install -e tokenspeed-kernel/python/ --no-build-isolation` "
             "from the repository root to build it."
         )
+    import tvm_ffi
+
     return tvm_ffi.load_module(str(so_path))
