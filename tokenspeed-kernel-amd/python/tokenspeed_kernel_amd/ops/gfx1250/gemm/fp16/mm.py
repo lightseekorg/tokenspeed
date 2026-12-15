@@ -222,6 +222,11 @@ _LARGEM_DENSE_MIN_K = 1024
 _MLA_QKV_GATE_PACKED_SHAPE = (7168, 3648)
 _MLA_QKV_GATE_PACKED_ROWS = ((512, 3072), (4096, 4352), (5889, 7168))
 _MLA_QKV_GATE_PACKED_DENSE_MAX_M = 1024
+# K3.1's DSA input projection packs the indexer's rows after [qkv_a | gate]
+# (3648 + 160 rows). From _LARGEM_MIN_M rows it takes the packed [qkv_a | gate]
+# projection's tiles, which need no CTA clusters and leave no partial wave of
+# them.
+_K31_INPUT_PACKED_SHAPE = (7168, 3808)
 
 
 def use_gluon_largem_gfx1250(m: int, k: int, n: int) -> bool:
@@ -3867,6 +3872,19 @@ def gluon_mm_a16w16_mla_qkv_gate_packed_gfx1250(
             "gfx1250 MLA packed projection requires contiguous GPU BF16 inputs"
         )
     out = A.new_empty((m, n))
+    _launch_packed_projection(A, B, out)
+    return out
+
+
+def _launch_packed_projection(
+    A: torch.Tensor, B: torch.Tensor, out: torch.Tensor
+) -> None:
+    """Store a packed K3 projection on kernels without CTA clusters: one wave
+    of the dense kernel's 128 x 64 tiles where it covers the output, else its
+    128 x 128 tiles through ``_MLA_QKV_GATE_PACKED_DENSE_MAX_M`` rows, then the
+    large-M kernel's own tiles."""
+    m, k = map(int, A.shape)
+    n = int(B.shape[0])
     if m > _MLA_QKV_GATE_PACKED_DENSE_MAX_M:
         _launch_largem_tiles(A, B, out)
     elif triton.cdiv(m, 128) * triton.cdiv(n, 64) > _NUM_CUS:
@@ -3895,7 +3913,6 @@ def gluon_mm_a16w16_mla_qkv_gate_packed_gfx1250(
             warp_bases=_WARP_BASES_8,
             split_k=1,
         )
-    return out
 
 
 def _largem_warp_pipeline_cluster(m: int, n: int) -> tuple[int, int] | None:
@@ -4297,6 +4314,15 @@ def gluon_mm_a16w16_gfx1250(
             f"out must be GPU {out_dtype} ({m}, {n}) with unit column stride"
         )
 
+    if (
+        (k, n) == _K31_INPUT_PACKED_SHAPE
+        and m >= _LARGEM_MIN_M
+        and out_dtype == torch.bfloat16
+        and A.is_contiguous()
+        and out.is_contiguous()
+    ):
+        _launch_packed_projection(A, B, out)
+        return out
     tiles = _mm_a16w16_wide_tiles(m, n) or _mm_a16w16_tiles(m, n, k)
     if tiles is None:
         _launch_largem(A, B, out)

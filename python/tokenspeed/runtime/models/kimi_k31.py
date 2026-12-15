@@ -56,6 +56,7 @@ from tokenspeed_kernel.ops.attention.dsa import (
 from tokenspeed_kernel.ops.attention.mla import mla_project_value
 from tokenspeed_kernel.ops.attention.prologue import KVCacheFormat, LatentKVCache
 from tokenspeed_kernel.ops.gemm import (
+    _try_gluon_largem_gfx1250,
     kimi3_mla_gate_projection,
     mm,
     mv_rmsnorm,
@@ -63,7 +64,11 @@ from tokenspeed_kernel.ops.gemm import (
     plan_dense_gemm,
 )
 from tokenspeed_kernel.platform import current_platform
-from tokenspeed_kernel.selection import NoKernelFoundError, select_kernel
+from tokenspeed_kernel.selection import (
+    NoKernelFoundError,
+    resolve_kernel_override,
+    select_kernel,
+)
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 from torch import nn
 
@@ -117,9 +122,6 @@ _DECODE_FRONT_MAX_ROWS = 32
 # shape at which CDNA5's packed GEMM also writes a decode round's index keys
 # (``_index_folds_round``).
 _PACKED_DECODE_K31_SHAPE = (3808, 7168)
-# Most rows CDNA5 projects through the packed [q | kv | gate | indexer] weight:
-# the packed shape has no large-M tiles of its own, which prefill batches need.
-_PACKED_INPUT_MAX_ROWS_CDNA5 = 511
 
 
 class KimiK31Indexer(nn.Module):
@@ -682,7 +684,6 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
             self.qkv_gate_indexer_weight is not None
             and block_scale is None
             and attnres_partial_args is None
-            and self._packs_input_rows(hidden_states.shape[0])
         ):
             # The rows the projection reads are the round's own where no
             # attention gather replaces them.
@@ -753,17 +754,6 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
         )
         return attn_output if gate is None else sigmoid_mul(attn_output, gate)
 
-    def _packs_input_rows(self, rows: int) -> bool:
-        """Whether these rows project through the packed input weight. CDNA5's
-        unsharded projection packs through ``_PACKED_INPUT_MAX_ROWS_CDNA5``
-        rows; longer batches keep the q/kv/gate projection's large-M tiles
-        and the indexer's own projection."""
-        return (
-            self.qkv_parallel is not None
-            or not current_platform().is_cdna5
-            or rows <= _PACKED_INPUT_MAX_ROWS_CDNA5
-        )
-
     def _project_qkv_gate_indexer(
         self,
         hidden_states: torch.Tensor,
@@ -779,11 +769,21 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
             if index_fold:
                 packed = self._project_writing_index_keys(hidden_states, ctx)
             else:
-                packed = mm(
-                    hidden_states,
-                    self.qkv_gate_indexer_weight,
-                    plan=self.qkv_gate_indexer_plan,
-                )
+                packed = None
+                if (
+                    self.qkv_gate_indexer_plan is None
+                    and resolve_kernel_override("gemm", "mm", None) is None
+                ):
+                    # CDNA5's own tiles for prefill batches; None elsewhere.
+                    packed = _try_gluon_largem_gfx1250(
+                        hidden_states, self.qkv_gate_indexer_weight
+                    )
+                if packed is None:
+                    packed = mm(
+                        hidden_states,
+                        self.qkv_gate_indexer_weight,
+                        plan=self.qkv_gate_indexer_plan,
+                    )
         elif index_fold:
             raise RuntimeError("a sharded projection writes no index keys")
         else:

@@ -562,6 +562,26 @@ def test_kimi3_gfx1250_large_m_linear_o_proj_shape_matches() -> None:
     torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
 
 
+# One wave of 128 x 64 tiles, 128 x 128 dense tiles, then the large-M tiles.
+@pytest.mark.parametrize("num_tokens", [512, 1024, 4096])
+def test_kimi31_gfx1250_packed_dsa_input_projection_matches(num_tokens: int) -> None:
+    from tokenspeed_kernel.ops.gemm import mm
+
+    generator = torch.Generator(device="cuda")
+    generator.manual_seed(3700 + num_tokens)
+    hidden_states = torch.randn(
+        num_tokens, 7168, device="cuda", dtype=torch.bfloat16, generator=generator
+    )
+    weight = torch.randn(
+        3808, 7168, device="cuda", dtype=torch.bfloat16, generator=generator
+    )
+    expected = torch.nn.functional.linear(hidden_states, weight)
+
+    actual = mm(hidden_states, weight)
+    torch.cuda.synchronize()
+    torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
+
+
 # Auto runs the Gluon kernel only for BF16, on both its 16- and 64-row tiles;
 # FP16 auto and a forced torch solution keep torch.mm.
 @pytest.mark.parametrize(
