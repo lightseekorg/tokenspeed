@@ -883,7 +883,7 @@ std::int32_t Scheduler::EffectiveAvailableLcmBlocks() const {
         const auto& index = coordinator_.Store().Groups()[group_id].Index();
         const std::int64_t evictable =
             std::max<std::int64_t>(0, static_cast<std::int64_t>(index.NumEntries(pool)) -
-                                          static_cast<std::int64_t>(index.NumTrackedPinnedEntries(pool)));
+                                          static_cast<std::int64_t>(index.NumPinnedEntries(pool)));
         const std::int64_t group_available = std::min<std::int64_t>(
             group_total, static_cast<std::int64_t>(pool.NumAvailableSlots(group_id)) + evictable);
         const std::int64_t scaled = (group_available * total) / group_total;

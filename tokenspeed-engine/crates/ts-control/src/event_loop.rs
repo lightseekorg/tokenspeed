@@ -192,7 +192,7 @@ impl ActivePages {
 
 const HOST_CACHE_REFRESH: Duration = Duration::from_secs(1);
 
-/// A coherent Host snapshot; never walk pinned entries on every round, even idle.
+/// Coalesce Host cache capacity gauges to a 1 s reporting cadence.
 #[derive(Default)]
 struct HostCacheSample {
     taken_at: Option<Instant>,
