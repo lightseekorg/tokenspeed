@@ -738,9 +738,11 @@ def _spawn(check, args: tuple) -> None:
         # at 8 rows only.
         (8, 37, 4, False, True, True),
         # Two requests' verify rows (8 and 6 rows each) in one launch: eight
-        # snapshots with the gated norm, and a block-writing layer.
-        (16, 37, 8, False, True, True),
+        # snapshots, a block-writing layer, and the gated norm (which this
+        # test checks against the unfused norm, not the regular ops).
+        (16, 37, 8, False, True, False),
         (16, 48, 5, True, False, False),
+        (16, 37, 4, False, True, True),
         (12, 37, 4, False, True, False),
         # An odd row count above 8: its expert pick table ends in half a
         # cleared block.
@@ -752,8 +754,9 @@ def _spawn(check, args: tuple) -> None:
         "plain-rows8",
         "block_write-rows8",
         "gated_norm-rows8",
-        "eight_blocks_gated_norm-rows16",
+        "eight_blocks-rows16",
         "block_write-rows16",
+        "gated_norm-rows16",
         "plain-rows12",
         "plain-rows9",
     ],
