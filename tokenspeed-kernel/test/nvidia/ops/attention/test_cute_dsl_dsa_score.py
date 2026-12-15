@@ -251,6 +251,92 @@ def test_spec_cta_allocation(groups, q_len):
         assert result.flatten(0, 1).tolist() == expected
 
 
+@pytest.mark.parametrize(
+    "q_len,width,offset,enable_pdl",
+    [
+        (4, 32771, 0, False),
+        (8, 32768, 0, False),
+        (8, 32768, 1, False),
+        (16, 32768, 0, True),
+    ],
+)
+def test_spec_graph_repartitions_growing_requests(q_len, width, offset, enable_pdl):
+    # One graph sees uniform lengths, skew, empty groups and requests growing
+    # across different page boundaries. The page mapping differs per request.
+    # Keep 64 groups. With Q16, two successive Q8 groups use one page table.
+    batch, heads, page_size = 64 * min(q_len, 8) // q_len, 32, 64
+    pages = (width + page_size - 1) // page_size
+    rows = batch * q_len
+    rng = torch.Generator(device="cuda").manual_seed(124)
+    q = torch.randn(
+        (rows, heads, 128), device="cuda", dtype=torch.bfloat16, generator=rng
+    )
+    keys = torch.randn(
+        (pages * page_size, 128), device="cuda", dtype=torch.bfloat16, generator=rng
+    )
+    weights = torch.randn((rows, heads), device="cuda", generator=rng)
+    requests = torch.arange(batch, device="cuda", dtype=torch.int32)
+    columns = torch.arange(pages, device="cuda", dtype=torch.int32)
+    table = (columns[None, :] + requests[:, None]) % pages
+    lengths = requests.new_full((rows,), width)
+    storage = torch.empty(rows * width + offset, dtype=torch.float32, device="cuda")
+    output = storage[offset:].view(rows, width)
+
+    # Warm only the short rectangular launch before capturing a long batch.
+    dsa_paged_score(
+        q,
+        keys,
+        weights,
+        table,
+        lengths,
+        page_size,
+        page_size,
+        q_len,
+        enable_pdl=enable_pdl,
+    )
+    graph = torch.cuda.CUDAGraph()
+    ends = lengths.new_tensor([0, 1, 63, 64, 127, 1025, 16384, width - 7]).repeat(
+        batch // 8
+    )
+    offsets = torch.arange(q_len, device="cuda", dtype=torch.int32) + 1 - q_len
+    with assert_no_cute_compile():
+        with torch.cuda.graph(graph):
+            dsa_paged_score(
+                q,
+                keys,
+                weights,
+                table,
+                lengths,
+                width,
+                page_size,
+                q_len,
+                out=output,
+                enable_pdl=enable_pdl,
+            )
+        for step in range(5):
+            if step == 1:
+                lengths.zero_()
+            elif step >= 2:
+                if step > 2:
+                    ends += requests % q_len + 1
+                lengths.copy_((ends[:, None] + offsets).clamp(0, width).flatten())
+                table[::3, step] = -1
+            output.fill_(float("nan"))
+            graph.replay()
+            expected = dsa_paged_score(
+                q,
+                keys,
+                weights,
+                table.repeat_interleave(q_len, dim=0),
+                lengths,
+                width,
+                page_size,
+                1,
+                enable_pdl=enable_pdl,
+            )
+            assert torch.equal(output.view(torch.int32), expected.view(torch.int32))
+
+
 @pytest.mark.parametrize("enable_pdl", [False, True])
 def test_paged_bf16_graph_replay_and_dynamic_shapes(enable_pdl):
     rng = torch.Generator(device="cuda").manual_seed(406)

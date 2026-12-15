@@ -30,7 +30,7 @@ import cutlass.utils.hopper_helpers as sm90
 import torch
 from cuda.bindings.driver import CUstream
 from cutlass import Uint64
-from cutlass._mlir.dialects import llvm
+from cutlass._mlir.dialects import llvm, nvvm
 from cutlass.cute.runtime import from_dlpack
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.tensor_utils import LayoutEnum
@@ -42,7 +42,15 @@ from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 SM90_WGMMA_M = 64
 SM90_WGMMA_K = 16  # BF16
 _QUERY_GROUPS = (1, 2, 4, 8)
+# Model the per-group setup as a few K tiles. This spreads tiny groups
+# across CTAs without issuing any extra loads or WGMMA instructions.
+_GROUP_SETUP_TILES = 3
 _TMA_EVICT_FIRST = 0x12F0000000000000
+
+
+@dsl_user_op
+def _invalidate_barrier(barrier, *, loc=None, ip=None):
+    nvvm.mbarrier_inval(barrier.to_llvm_ptr(loc=loc, ip=ip), loc=loc, ip=ip)
 
 
 @dsl_user_op
@@ -132,7 +140,7 @@ def _score_launch_geometry(rows, qlen, heads, max_seq_len, num_sm):
             if parts_per_bsz * pack_bsz * 10 >= 9 * target:
                 break
         parts_per_bsz = min(tiles, parts_per_bsz)
-    # The grid has one column per packed group and one row per K partition.
+    # The rectangular grid also defines how CTAs fill the output tails.
     return schedule, pack_bsz, parts_per_bsz
 
 
@@ -259,6 +267,7 @@ def _compile_score(heads, page_size, device_index, enable_pdl: bool):
     output = torch.empty((2, SM90_WGMMA_M), device=device, dtype=torch.float32)
     return cute.compile(
         _launch_paged_score,
+        torch.cuda.get_device_properties(device).multi_processor_count,
         heads,
         page_size,
         enable_pdl,
@@ -271,6 +280,7 @@ def _compile_score(heads, page_size, device_index, enable_pdl: bool):
 
 @cute.jit
 def _launch_paged_score(
+    num_sm: cutlass.Constexpr,
     heads: cutlass.Constexpr,
     page_size: cutlass.Constexpr,
     enable_pdl: cutlass.Constexpr,
@@ -298,6 +308,7 @@ def _launch_paged_score(
                 output,
                 qolen,
                 partitions,
+                num_sm,
                 stream,
             )
 
@@ -340,6 +351,7 @@ class PagedDSAScore:
         output: cute.Tensor,  # [rows, max_seq_len]
         qolen: cutlass.Int32,
         partitions: cutlass.Int32,
+        num_sm: cutlass.Constexpr,
         stream: CUstream,
     ):
         # WGMMA: Key [64,128] @ Query.T [128,self.n]
@@ -403,7 +415,7 @@ class PagedDSAScore:
             (1, self.heads_per_cta, 128),
         )
 
-        self.kernel(
+        args = (
             k_tma_map,
             k_global_idx,
             q_tma_map,
@@ -417,11 +429,25 @@ class PagedDSAScore:
             q_smem_layout,
             qolen,
             partitions,
-        ).launch(
-            grid=(query.shape[0], partitions, 1),
-            block=(128 * (1 + self.compute_wgs), 1, 1),
-            stream=stream,
         )
+        block = (128 * (1 + self.compute_wgs), 1, 1)
+        grid = (query.shape[0], partitions, 1)
+        if cutlass.const_expr(self.heads == 32 and self.queries_per_cta >= 4):
+            # On H200, amortize group switches over long tile ranges and
+            # keep rectangular grids within 3% of their target CTA count.
+            workers = num_sm if self.compute_wgs == 4 else 2 * num_sm
+            ctas = cutlass.Int64(query.shape[0]) * partitions
+            long_ranges = output.shape[1] >= partitions * 128 * SM90_WGMMA_M
+            # At 32 or more partitions per group, assigning whole CTAs
+            # already balanced the measured workloads well.
+            if partitions < 32 and long_ranges and ctas * 100 <= workers * 97:
+                self.kernel(*args, True).launch(
+                    grid=(workers, 1, 1), block=block, stream=stream
+                )
+            else:
+                self.kernel(*args, False).launch(grid=grid, block=block, stream=stream)
+        else:
+            self.kernel(*args, False).launch(grid=grid, block=block, stream=stream)
 
     # ========================================================================
     # SECTION 3/6 — CTA resources
@@ -442,43 +468,86 @@ class PagedDSAScore:
         q_smem_layout: cute.ComposedLayout,
         qolen: cutlass.Int32,
         partitions: cutlass.Int32,
+        split_groups: cutlass.Constexpr,
     ):
         # Signal even CTAs with no assigned tiles. PDL eligibility requires
         # every CTA in the grid to signal or retire.
         if cutlass.const_expr(self.enable_pdl):
             cute.arch.griddepcontrol_launch_dependents()
-        group, part, _ = cute.arch.block_idx()
         width = output.shape[1]
-        tiles = self.group_tiles(group, width, context_lens)
-        # Padding stays on the original rectangular grid, including all-empty rows.
-        self.fill_score_tail(
-            output, cutlass.Int64(group) * self.queries_per_cta, tiles, partitions
+        groups = query.shape[0]
+        args = (
+            k_tma_map,
+            key,
+            q_tma_map,
+            query,
+            weights,
+            page_table,
+            context_lens,
+            output,
+            mma,
+            k_smem_layout,
+            q_smem_layout,
+            qolen,
         )
-        if cutlass.const_expr(self.queries_per_cta >= 4):
-            if query.shape[0] > 1 and partitions > 1:
-                group, part, partitions, tiles = self.partition_work(
-                    group, part, partitions, tiles, query.shape[0], width, context_lens
-                )
-        tiles_per_cta = cutlass.Int32(cute.ceil_div(tiles, partitions))
-        tile_begin = part * tiles_per_cta
-        if tile_begin < tiles:
-            self.score_range(
-                group,
-                tile_begin,
-                cutlass.min(tiles_per_cta, tiles - tile_begin),
-                k_tma_map,
-                key,
-                q_tma_map,
-                query,
-                weights,
-                page_table,
-                context_lens,
-                output,
-                mma,
-                k_smem_layout,
-                q_smem_layout,
-                qolen,
+        if cutlass.const_expr(split_groups):
+            worker, _, _ = cute.arch.block_idx()
+            workers, _, _ = cute.arch.grid_dim()
+            # The first groups * partitions CTAs fill the original grid's tails.
+            # Only valid K work is repartitioned across all workers.
+            group = worker % groups
+            part = worker // groups
+            if part < partitions:
+                tiles = self.group_tiles(group, width, context_lens)
+                first_row = cutlass.Int64(group) * self.queries_per_cta
+                if (width % 2 == 0) & (output.iterator.toint() % 8 == 0):
+                    self.fill_score_tail(output, first_row, tiles, partitions, part, 2)
+                else:
+                    self.fill_score_tail(output, first_row, tiles, partitions, part, 1)
+            group, start, remaining, tiles = self.partition_tiles(
+                worker, workers, groups, width, context_lens
             )
+            first_range = cutlass.Boolean(True)
+            while remaining > 0:
+                # A CTA can cross a group boundary, but a WGMMA never does.
+                step = cutlass.min(remaining, tiles + _GROUP_SETUP_TILES - start)
+                # A range may start inside the virtual setup cost.
+                if start < tiles:
+                    count = cutlass.min(step, tiles - start)
+                    self.score_range(group, start, count, first_range, *args)
+                    first_range = cutlass.Boolean(False)
+                remaining -= step
+                if remaining > 0:
+                    group += 1
+                    start = cutlass.Int32(0)
+                    tiles = self.group_tiles(group, width, context_lens)
+        else:
+            group, part, _ = cute.arch.block_idx()
+            tiles = self.group_tiles(group, width, context_lens)
+            # Padding stays on the original rectangular grid, including all-empty rows.
+            self.fill_score_tail(
+                output,
+                cutlass.Int64(group) * self.queries_per_cta,
+                tiles,
+                partitions,
+                part,
+                1,
+            )
+            if cutlass.const_expr(self.queries_per_cta >= 4):
+                if groups > 1 and partitions > 1:
+                    group, part, partitions, tiles = self.partition_work(
+                        group, part, partitions, tiles, groups, width, context_lens
+                    )
+            tiles_per_cta = cutlass.Int32(cute.ceil_div(tiles, partitions))
+            tile_begin = part * tiles_per_cta
+            if tile_begin < tiles:
+                self.score_range(
+                    group,
+                    tile_begin,
+                    cutlass.min(tiles_per_cta, tiles - tile_begin),
+                    True,
+                    *args,
+                )
 
     @cute.jit
     def group_tiles(self, group, width, context_lens):
@@ -489,9 +558,7 @@ class PagedDSAScore:
         return self.tiles_in_row(width, longest)
 
     @cute.jit
-    def partition_work(
-        self, group, part, partitions, tiles, groups, width, context_lens
-    ):
+    def lane_work(self, groups, width, context_lens, reference_tiles):
         # One lane per group in small batches. For larger batches each lane
         # sums a contiguous range, then the owning lane's range is refined.
         lane = cute.arch.lane_idx()
@@ -501,18 +568,67 @@ class PagedDSAScore:
         if first < groups:
             first_tiles = self.group_tiles(first, width, context_lens)
         weight = cutlass.Int64(first_tiles)
-        mixed = (first < groups) & (first_tiles != tiles)
+        mixed = cutlass.Boolean(False)
+        if cutlass.const_expr(reference_tiles is not None):
+            mixed = (first < groups) & (first_tiles != reference_tiles)
         for g in cutlass.range(first + 1, cutlass.min(first + span, groups), unroll=1):
             n = self.group_tiles(g, width, context_lens)
             weight += n
-            mixed |= n != tiles
+            if cutlass.const_expr(reference_tiles is not None):
+                mixed |= n != reference_tiles
+        return span, first, first_tiles, weight, mixed
 
+    @cute.jit
+    def tile_prefix(self, weight):
+        lane = cute.arch.lane_idx()
+        prefix = weight
+        for level in cutlass.range_constexpr(5):
+            delta = cute.arch.shuffle_sync_up(prefix, 1 << level)
+            if lane >= 1 << level:
+                prefix += delta
+        return prefix
+
+    @cute.jit
+    def partition_tiles(self, worker, workers, groups, width, context_lens):
+        # Each CTA owns one contiguous interval in the prefix sum of K
+        # tiles and per-group setup costs. Use the same rule for all lengths.
+        span, first, first_tiles, weight, _ = self.lane_work(
+            groups, width, context_lens, None
+        )
+        lane_groups = cutlass.max(0, cutlass.min(span, groups - first))
+        weight += cutlass.Int64(lane_groups) * _GROUP_SETUP_TILES
+        prefix = self.tile_prefix(weight)
+        total = cute.arch.shuffle_sync(prefix, 31)
+        # Each group has positive setup cost, even for an empty history.
+        # Consequently begin < total, including workers with begin == end.
+        begin = total * worker // workers
+        end = total * (worker + 1) // workers
+        owner = cute.arch.popc(cute.arch.vote_ballot_sync(prefix <= begin))
+        group = cutlass.Int32(owner) * span
+        before = cute.arch.shuffle_sync(prefix - weight, owner)
+        tiles = cute.arch.shuffle_sync(first_tiles, owner)
+        while before + tiles + _GROUP_SETUP_TILES <= begin:
+            group += 1
+            before += tiles + _GROUP_SETUP_TILES
+            tiles = self.group_tiles(group, width, context_lens)
+        # One worker per group or more bounds each interval by the largest
+        # group (width / 64 plus setup), so its local offsets fit in int32.
+        return (
+            cute.arch.make_warp_uniform(group),
+            cute.arch.make_warp_uniform(cutlass.Int32(begin - before)),
+            cute.arch.make_warp_uniform(cutlass.Int32(end - begin)),
+            cute.arch.make_warp_uniform(tiles),
+        )
+
+    @cute.jit
+    def partition_work(
+        self, group, part, partitions, tiles, groups, width, context_lens
+    ):
+        span, first, first_tiles, weight, mixed = self.lane_work(
+            groups, width, context_lens, tiles
+        )
         if cute.arch.vote_ballot_sync(mixed) != 0:
-            prefix = weight
-            for level in cutlass.range_constexpr(5):
-                delta = cute.arch.shuffle_sync_up(prefix, 1 << level)
-                if lane >= 1 << level:
-                    prefix += delta
+            prefix = self.tile_prefix(weight)
             total = cute.arch.shuffle_sync(prefix, 31)
             # Group g owns the CTAs between successive cumulative limits.
             # Give each group one CTA, distributing the rest by visible tiles.
@@ -546,6 +662,7 @@ class PagedDSAScore:
         row,
         tile_begin,
         count,
+        first_range,
         k_tma_map,
         key,
         q_tma_map,
@@ -587,6 +704,12 @@ class PagedDSAScore:
         full_barriers = barrier_storage
         empty_barriers = barrier_storage + self.stages
         if tid == 0:
+            # score_range ends in a CTA sync. All consumers have drained
+            # their WGMMA before the same barrier storage is initialized again.
+            if not first_range:
+                for stage in cutlass.range_constexpr(self.stages):
+                    _invalidate_barrier(full_barriers + stage)
+                    _invalidate_barrier(empty_barriers + stage)
             for stage in cutlass.range_constexpr(self.stages):
                 cute.arch.mbarrier_init(full_barriers + stage, 1)
                 cute.arch.mbarrier_init(empty_barriers + stage, self.compute_warps)
@@ -691,24 +814,44 @@ class PagedDSAScore:
         cute.arch.sync_threads()
 
     @cute.jit
-    def fill_score_tail(self, output, first_row, tiles, partitions):
-        _, cta_id_in_query, _ = cute.arch.block_idx()
+    def fill_score_tail(
+        self, output, first_row, tiles, partitions, part, vector: cutlass.Constexpr
+    ):
         tid, _, _ = cute.arch.thread_idx()
         blk_dim, _, _ = cute.arch.block_dim()
-
-        # wgmma::m level write output[row, invalid_idx] with -inf
-        tail_begin = tiles * SM90_WGMMA_M
-        idx = cta_id_in_query * blk_dim + tid
-        for column in cutlass.range(
-            tail_begin + idx,
-            cutlass.Int32(output.shape[1]),
+        # The epilogue masks individual queries within the scored tiles.
+        # Fill all remaining columns, including the entire row for empty groups.
+        start = tiles * (SM90_WGMMA_M // vector) + part * blk_dim + tid
+        if cutlass.const_expr(vector == 2):
+            row_stride = cutlass.Int64(output.stride[0])
+            pair = cute.make_rmem_tensor((2,), cutlass.Float32)
+            pair.fill(-float("inf"))
+            store = cute.make_copy_atom(
+                cute.nvgpu.CopyUniversalOp(), cutlass.Float32, num_bits_per_copy=64
+            )
+        for index in cutlass.range(
+            start,
+            cutlass.Int32(output.shape[1]) // vector,
             partitions * blk_dim,
             unroll=1,
         ):
             for q in cutlass.range_constexpr(self.queries_per_cta):
-                output[first_row + q, cutlass.Int64(column)] = cutlass.Float32(
-                    float("-inf")
-                )
+                if cutlass.const_expr(vector == 2):
+                    offset = (first_row + q) * row_stride + cutlass.Int64(
+                        index
+                    ) * vector
+                    ptr = cute.make_ptr(
+                        cutlass.Float32,
+                        (output.iterator + offset).toint(),
+                        assumed_align=8,
+                    )
+                    cute.copy(
+                        store, pair, cute.make_tensor(ptr, cute.make_layout((2,)))
+                    )
+                else:
+                    output[first_row + q, cutlass.Int64(index)] = cutlass.Float32(
+                        -float("inf")
+                    )
 
     # ========================================================================
     # SECTION 4/6 — TMA producer: Map logical tokens to physical K slots

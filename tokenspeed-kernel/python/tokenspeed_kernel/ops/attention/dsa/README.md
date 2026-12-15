@@ -453,7 +453,7 @@ require 16-byte aligned Q and K addresses, non-overlapping outer strides
 that are multiples of 16 bytes, and unit stride in the head dimension.
 The context lengths use unit stride.
 
-On SM90 a CTA packs 1, 2, 4 or 8 consecutive queries from one request.
+On SM90 a group packs 1, 2, 4 or 8 consecutive queries from one request.
 The group size divides the request width and shrinks for small batches. If
 the query and head axes cannot be flattened as a view, the CTA scores one
 query. Each query retains its own weights, visible length and output row.
@@ -475,10 +475,25 @@ finish their shuffles before the masked stores.
 The launch targets one CTA per SM for four compute warpgroups and two for
 smaller schedules, increasing the target when rounding would leave more
 than 10% of the target CTAs unused. A single group uses at most one CTA per
-SM. For groups of four or eight queries with different visible K tile counts,
-each group receives one CTA and shares the remaining CTAs in proportion to
-its tile count. Equal tile counts retain the rectangular assignment. The
-original grid fills masked output tails independently, including empty rows.
+SM. On a rectangular grid, groups of four or eight queries with different
+visible K tile counts each receive one CTA and share the remaining CTAs in
+proportion to their tile counts. Equal tile counts retain the grid assignment.
+
+For 32 heads and groups of four or eight queries, the launcher can distribute
+the visible K tiles across the full CTA target. It does this when the initial
+grid leaves at least 3% of the target unused, has fewer than 32 partitions per
+group and allows at least 128 K tiles per partition at the output width.
+
+Each warp computes a prefix sum of group tile counts inside the score kernel.
+A small setup cost per group spreads short groups across CTAs. Each CTA owns
+one contiguous interval. At a group boundary it drains the pipeline, reloads
+Q and weights and uses the new group's request page table. Uniform and mixed
+batches follow the same rule. The launch depends only on shapes and device
+geometry, so graph replay picks up changed lengths without a host read.
+
+The original grid assignment covers masked columns beyond the last scored
+tile, including empty rows. When distributing tiles across groups, aligned
+even-width rows use paired FP32 stores for this padding.
 K TMA loads use `L2::evict_first` and FP32 writes use `L2::evict_last`.
 
 The optional `enable_pdl` keyword overrides the process default for this
