@@ -453,6 +453,26 @@ def _request_rows(
     )
 
 
+def _logits_block_table(block_table: torch.Tensor, q_len_per_req: int) -> torch.Tensor:
+    """Read-only page rows for DeepGEMM's paged MQA scorer."""
+    if q_len_per_req == 1:
+        return block_table
+
+    # SM100PagedMQALogitsScheduler reads only the first row of each run
+    # of equal request IDs. Row r * q_len_per_req must address request r.
+    # The intervening rows overlap and must never be read independently.
+    requests, pages = block_table.shape
+    stride, remainder = divmod(block_table.stride(0), q_len_per_req)
+    if _MX_SCORING and not remainder and block_table.stride(1) == 1:
+        rows = requests * q_len_per_req
+        end = block_table.storage_offset() + (rows - 1) * stride + pages
+        if end * block_table.element_size() <= block_table.untyped_storage().nbytes():
+            return block_table.as_strided((rows, pages), (stride, 1))
+
+    # SM90 and callers without the padded backing storage need physical rows.
+    return block_table.repeat_interleave(q_len_per_req, dim=0).contiguous()
+
+
 # mxfp4 planes (DSV4.1's index rows, ``kvcache/triton.py``
 # ``index_k_layernorm_fp8_scatter``): each 64-row page holds the rows' E2M1
 # codes, 64 bytes per 128-element key, then one int32 word of four UE8M0
@@ -679,13 +699,7 @@ if _HAS_DEEP_GEMM:
             device=device,
         )
 
-        # DeepGEMM takes per-token rows; repeated request IDs preserve KV reuse
-        # across a request's speculative queries in both the plan and scorer.
-        logits_block_table = (
-            block_table.repeat_interleave(q_len_per_req, dim=0).contiguous()
-            if q_len_per_req > 1
-            else block_table
-        )
+        logits_block_table = _logits_block_table(block_table, q_len_per_req)
         if deep_gemm.get_pdl() != pdl_enabled():
             deep_gemm.set_pdl(pdl_enabled())
         logits = deep_gemm.fp8_fp4_paged_mqa_logits(

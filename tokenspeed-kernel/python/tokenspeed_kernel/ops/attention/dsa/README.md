@@ -429,6 +429,13 @@ On SM100 it flattens these lengths for the vendor API but repeats each
 request ID across its query rows in both planning and scoring, allowing KV
 reuse across a speculative window. Top-k still applies each row's causal bound.
 
+The SM100 paged scorer reads the page table only at each request’s first
+query. For verify width `k`, the runtime aligns the row stride to a multiple
+of `k` and reserves one extra row. A read-only view with stride `row_stride / k`
+then maps query `r * k` to request `r` without copying the table. Intermediate
+rows overlap and cannot be used independently. Slot mapping uses the original
+table. Other schedulers and incompatible layouts use repeated rows.
+
 A `dsa_decode_topk` leaf bounds every query row itself: row `j` of a request
 scored with `q_len_per_req` rows (spec verify, a multi-depth draft's k-row
 window) selects over the first `seq_lens[req] - (q_len_per_req - 1) + j`
