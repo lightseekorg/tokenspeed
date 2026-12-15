@@ -39,6 +39,7 @@ from tokenspeed.runtime.distributed.comm_backend.base import (
     CommWork,
     Group,
     PeerScores,
+    ScoreGather,
 )
 from tokenspeed.runtime.distributed.comm_backend.iris import (
     IrisBackend,
@@ -957,6 +958,42 @@ class AutoBackend(CommBackend):
         cute_dsl_ll_all_gather_floats(state, _aligned(input), target)
         if target is not output:
             output.copy_(target)
+
+    def prepare_score_gather(
+        self,
+        shape: tuple[int, int],
+        dtype: torch.dtype,
+        like: torch.Tensor,
+        group: Group,
+        query: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, ScoreGather]:
+        state = self._small_exchanges.get(group)
+        rows, width = shape
+        score_bytes = rows * width * dtype.itemsize
+        if (
+            state is None
+            or query is None
+            or query.shape[1] % 16
+            or score_bytes % 16
+            or not state.serves(score_bytes + query.nbytes, floats=True)
+        ):
+            return super().prepare_score_gather(shape, dtype, like, group, query)
+
+        from tokenspeed_kernel.ops.communication.cute_dsl import (
+            cute_dsl_ll_all_gather_with_query,
+        )
+
+        local = like.new_empty(shape, dtype=dtype)
+
+        def gather():
+            scores = local.new_empty((len(group), *shape))
+            heads = query.new_empty((rows, len(group), query.shape[1]))
+            cute_dsl_ll_all_gather_with_query(
+                state, local, _aligned(query), scores, heads
+            )
+            return scores, heads.transpose(0, 1)
+
+        return local, gather
 
     def _small_exchange(
         self, output: torch.Tensor, input: torch.Tensor, group: Group, gather: bool

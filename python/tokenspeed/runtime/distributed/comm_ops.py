@@ -49,7 +49,7 @@ from tokenspeed.runtime.distributed.comm_backend import (
     Group,
     get_global_backend,
 )
-from tokenspeed.runtime.distributed.comm_backend.base import PeerScores
+from tokenspeed.runtime.distributed.comm_backend.base import PeerScores, ScoreGather
 from tokenspeed.runtime.distributed.comm_backend.projection import (
     ProjectionSpec,
     ProjectionWorkspace,
@@ -1002,6 +1002,17 @@ def all_gather_float_words_single(
     if backend is None:
         backend = get_global_backend()
     backend.all_gather_float_words_single(output, input, group)
+
+
+def prepare_score_gather(
+    shape: tuple[int, int],
+    dtype: torch.dtype,
+    like: torch.Tensor,
+    group: Group,
+    query: torch.Tensor | None,
+) -> tuple[torch.Tensor, ScoreGather]:
+    """Reserve score rows and defer the joint gather until both producers finish."""
+    return get_global_backend().prepare_score_gather(shape, dtype, like, group, query)
 
 
 def all_gather_single_async(

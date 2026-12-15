@@ -52,12 +52,12 @@ from tokenspeed_kernel.ops.kvcache.triton_cache_placement import (
 from tokenspeed.runtime.distributed.comm_ops import (
     acquire_exchange_input,
     all_gather,
-    all_gather_float_words_single,
     all_gather_single,
     all_to_all_single,
     gather_owned_topk,
     lends_exchange_input,
     owned_scores,
+    prepare_score_gather,
     supports_gather_owned_topk,
 )
 from tokenspeed.runtime.layers.attention.dcp.placement import CachePlacement
@@ -943,14 +943,8 @@ def select_owned_dsa_topk(
             lens_out=lens_out,
         )
     score_dtype = metadata.logits_dtype
-    score_bytes = rows * topk * score_dtype.itemsize
     if len(group) > 1:
-        # Every rank's chunk is its scores, then its rider rows, written
-        # where an exchange that pulls in place reads them.
-        send = acquire_exchange_input(
-            score_bytes + (0 if rider is None else rider.numel()), q, group
-        )
-        local = send[:score_bytes].view(score_dtype).view(rows, topk)
+        local, gather = prepare_score_gather((rows, topk), score_dtype, q, group, rider)
     else:
         local = torch.empty((rows, topk), device=q.device, dtype=score_dtype)
     positions, _ = _score_owned_rows(
@@ -970,23 +964,11 @@ def select_owned_dsa_topk(
     # The rider's producer may run beside the scoring until here.
     if rider_ready is not None:
         rider_ready()
-    if len(group) > 1 and rider is not None:
-        send[score_bytes:].view(rows, -1).copy_(rider)
-    gathered_rider = None
     if len(group) > 1:
-        gathered = torch.empty(
-            (len(group), send.numel()), device=q.device, dtype=torch.uint8
-        )
-        all_gather_float_words_single(gathered.flatten(), send, group)
-        scores = (
-            gathered[:, :score_bytes].view(score_dtype).view(len(group), rows, topk)
-        )
-        if rider is not None:
-            gathered_rider = gathered[:, score_bytes:].view(len(group), rows, -1)
+        scores, gathered_rider = gather()
     else:
         scores = local.unsqueeze(0)
-        if rider is not None:
-            gathered_rider = rider.unsqueeze(0)
+        gathered_rider = None if rider is None else rider.unsqueeze(0)
     out, lens_out = dsa_select_owned_candidates(
         scores,
         positions,
@@ -1048,27 +1030,19 @@ def _select_owned_topm(
         scores_out=scores,
     )
     sent = _owned_topm_sent(topk)
-    sent_bytes = rows * sent * score_dtype.itemsize
-    send = acquire_exchange_input(
-        sent_bytes + (0 if rider is None else rider.numel()), q, group
-    )
+    local, gather = prepare_score_gather((rows, sent), score_dtype, q, group, rider)
     dsa_send_owned_topm(
         scores,
         ranks=len(group),
-        out=send[:sent_bytes].view(score_dtype).view(rows, sent),
+        out=local,
         solution=None,
     )
     # The rider's producer may run beside the scoring until here.
     if rider_ready is not None:
         rider_ready()
-    if rider is not None:
-        send[sent_bytes:].view(rows, -1).copy_(rider)
-    gathered = torch.empty(
-        (len(group), send.numel()), device=q.device, dtype=torch.uint8
-    )
-    all_gather_float_words_single(gathered.flatten(), send, group)
+    gathered_scores, gathered_rider = gather()
     out, lens_out = dsa_select_owned_topm(
-        gathered[:, :sent_bytes].view(score_dtype).view(len(group), rows, sent),
+        gathered_scores,
         region.peers,
         positions,
         metadata.local_page_table,
@@ -1079,9 +1053,6 @@ def _select_owned_topm(
         solution=None,
         out=out,
         lens_out=lens_out,
-    )
-    gathered_rider = (
-        None if rider is None else gathered[:, sent_bytes:].view(len(group), rows, -1)
     )
     return out, lens_out, gathered_rider
 
