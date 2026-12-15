@@ -128,21 +128,38 @@ ALLOWED_LAYER_DEPS: dict[str, frozenset[str]] = {
 
 INCLUDE_RE = re.compile(r'^\s*#include\s+"([^"]+)"')
 ONE_LITERAL_RE = re.compile(r"^1[uUlL]*$")
-STATIC_CAST_RE = re.compile(
-    r"^(?:static_cast|const_cast|reinterpret_cast)\s*<[^<>]*>\s*\((.*)\)$",
-    re.DOTALL,
-)
-SCALAR_CTOR_CAST_RE = re.compile(
-    r"^(?:(?:std::)?(?:u?int(?:8|16|32|64)_t|size_t|ptrdiff_t)|int|long|unsigned)\s*"
-    + r"(?:\((.*)\)|\{(.*)\})$",
-    re.DOTALL,
+CAST_PREFIX_RE = re.compile(
+    r"(?:(?:static_cast|const_cast|reinterpret_cast)\s*<[^<>]*>\s*|"
+    + r"\b(?:(?:std::)?(?:u?int(?:8|16|32|64)_t|size_t|ptrdiff_t)|int|long|unsigned)\s*)"
 )
 DIVISOR_CAST_PREFIX_RE = re.compile(
     r"^(?:(?:static_cast|const_cast|reinterpret_cast)\s*<[^<>]*>\s*|"
     + r"(?:std::)?(?:u?int(?:8|16|32|64)_t|size_t|ptrdiff_t)\s*)"
 )
-DIVIDEND_PRECEDING_KEYWORDS = frozenset(
-    {"return", "co_return", "case", "else", "throw", "and", "or", "not"}
+DIVIDEND_PRECEDING_TOKENS = frozenset(
+    {
+        "return",
+        "co_return",
+        "case",
+        "else",
+        "throw",
+        "and",
+        "or",
+        "not",
+        "int",
+        "long",
+        "unsigned",
+        "int8_t",
+        "int16_t",
+        "int32_t",
+        "int64_t",
+        "uint8_t",
+        "uint16_t",
+        "uint32_t",
+        "uint64_t",
+        "size_t",
+        "ptrdiff_t",
+    }
 )
 
 
@@ -317,34 +334,62 @@ def _strip_outer_parens(expr: str) -> str:
     return cur
 
 
+def _find_matching_delim(text: str, open_pos: int, open_ch: str, close_ch: str) -> int:
+    """Return index of matching ``close_ch`` for ``open_ch`` at ``open_pos``, or -1."""
+    depth = 0
+    for idx in range(open_pos, len(text)):
+        if text[idx] == open_ch:
+            depth += 1
+        elif text[idx] == close_ch:
+            depth -= 1
+            if depth == 0:
+                return idx
+    return -1
+
+
+def _strip_balanced_casts(expr: str) -> str:
+    """Unwrap balanced scalar cast wrappers without corrupting surrounding factors."""
+    cur = _strip_outer_parens(expr)
+    out: list[str] = []
+    i = 0
+    n = len(cur)
+    while i < n:
+        match = CAST_PREFIX_RE.match(cur, i)
+        if match is not None and (
+            i == 0 or not (cur[i - 1].isalnum() or cur[i - 1] in {"_", ":"})
+        ):
+            open_pos = match.end()
+            if open_pos < n and cur[open_pos] in {"(", "{"}:
+                open_ch = cur[open_pos]
+                close_ch = ")" if open_ch == "(" else "}"
+                close_pos = _find_matching_delim(cur, open_pos, open_ch, close_ch)
+                if close_pos > open_pos:
+                    inner = _strip_balanced_casts(cur[open_pos + 1 : close_pos])
+                    out.append(inner)
+                    i = close_pos + 1
+                    continue
+        out.append(cur[i])
+        i += 1
+    return _strip_outer_parens("".join(out))
+
+
 def _normalize_operand(expr: str) -> str:
     """Normalize an operand for ceil-div addend/divisor comparison."""
-    cur = _strip_outer_parens(expr)
-    while True:
-        prev = cur
-        cast_match = STATIC_CAST_RE.match(cur)
-        if cast_match is not None:
-            cur = _strip_outer_parens(cast_match.group(1))
-        else:
-            ctor_match = SCALAR_CTOR_CAST_RE.match(cur)
-            if ctor_match is not None:
-                inner = ctor_match.group(1) or ctor_match.group(2) or ""
-                cur = _strip_outer_parens(inner)
-        if cur == prev:
-            break
-    return re.sub(r"\s+", "", cur)
+    return re.sub(r"\s+", "", _strip_balanced_casts(expr))
 
 
-def _flatten_additive_terms(expr: str) -> list[tuple[str, str]]:
-    """Split ``expr`` into top-level ``(sign, term)`` additive pieces.
+def _flatten_additive_terms(expr: str) -> tuple[list[tuple[str, str]], list[str]]:
+    """Split ``expr`` into ``(terms, grouped_positive_candidates)``.
 
     Recursively unwraps grouping parentheses on positive terms so grouped
     forms like ``((a + b) - 1)`` and ``(a + (b - 1))`` flatten identically to
-    ``a + b - 1``.
+    ``a + b - 1``, while also preserving compound grouped positive operands
+    (e.g. ``(payload + header)`` in ``(n + (payload + header) - 1)``) as
+    divisor-match candidates when at least two top-level positive terms exist.
     """
     cur = _strip_outer_parens(expr)
     if not cur:
-        return []
+        return [], []
     raw_terms: list[tuple[str, str]] = []
     depth_paren = 0
     depth_bracket = 0
@@ -368,45 +413,73 @@ def _flatten_additive_terms(expr: str) -> list[tuple[str, str]]:
             depth_brace += 1
         elif ch == "}":
             depth_brace = max(0, depth_brace - 1)
-        elif ch == "<":
-            depth_angle += 1
-        elif ch == ">":
-            if i > 0 and cur[i - 1] == "-":
-                i += 1
-                continue
-            depth_angle = max(0, depth_angle - 1)
-        elif (
-            ch in {"+", "-"}
-            and depth_paren == 0
-            and depth_bracket == 0
-            and depth_brace == 0
-            and depth_angle == 0
-        ):
-            # Ignore ->, ++, --, and unary signs at the start of a term.
-            if ch == "-" and i + 1 < n and cur[i + 1] == ">":
+        elif depth_paren == 0 and depth_bracket == 0 and depth_brace == 0:
+            if cur[i : i + 2] in {"<<", "<=", ">>", ">=", "->"}:
                 i += 2
                 continue
-            if i + 1 < n and cur[i + 1] == ch:
-                i += 2
-                continue
-            piece = cur[start:i].strip()
-            if piece:
-                raw_terms.append((sign, piece))
-                sign = ch
-                start = i + 1
+            if ch == "<":
+                depth_angle += 1
+            elif ch == ">":
+                depth_angle = max(0, depth_angle - 1)
+            elif ch in {"+", "-"} and depth_angle == 0:
+                if i + 1 < n and cur[i + 1] == ch:
+                    i += 2
+                    continue
+                piece = cur[start:i].strip()
+                if piece:
+                    raw_terms.append((sign, piece))
+                    sign = ch
+                    start = i + 1
         i += 1
     tail = cur[start:].strip()
     if tail:
         raw_terms.append((sign, tail))
 
+    raw_positive_count = sum(1 for term_sign, _ in raw_terms if term_sign == "+")
     flattened: list[tuple[str, str]] = []
+    grouped_candidates: list[str] = []
     for term_sign, piece in raw_terms:
         stripped = _strip_outer_parens(piece)
         if term_sign == "+" and stripped != piece:
-            flattened.extend(_flatten_additive_terms(stripped))
+            if raw_positive_count >= 2:
+                grouped_candidates.append(stripped)
+            sub_terms, sub_candidates = _flatten_additive_terms(stripped)
+            flattened.extend(sub_terms)
+            grouped_candidates.extend(sub_candidates)
         else:
             flattened.append((term_sign, stripped))
-    return flattened
+    return flattened, grouped_candidates
+
+
+def _try_consume_template_args(text: str, open_angle: int) -> int | None:
+    """If ``text[open_angle:]`` starts ``<template-args>(``, return index after ``>``."""
+    n = len(text)
+    if (
+        open_angle >= n
+        or text[open_angle] != "<"
+        or text[open_angle : open_angle + 2] in {"<<", "<="}
+    ):
+        return None
+    depth = 0
+    i = open_angle
+    while i < n:
+        two = text[i : i + 2]
+        if two in {"&&", "||", "==", "!=", "->", "<<", "<=", ">>", ">="}:
+            return None
+        ch = text[i]
+        if ch in {";", "{", "}", "?"}:
+            return None
+        if ch == "<":
+            depth += 1
+        elif ch == ">":
+            depth -= 1
+            if depth == 0:
+                j = i + 1
+                while j < n and text[j].isspace():
+                    j += 1
+                return i + 1 if j < n and text[j] == "(" else None
+        i += 1
+    return None
 
 
 def _extract_divisor_expr(clean_code: str, start: int) -> str:
@@ -427,16 +500,8 @@ def _extract_divisor_expr(clean_code: str, start: int) -> str:
             i = after_prefix
 
     def _consume_balanced(pos: int, open_ch: str, close_ch: str) -> int:
-        depth = 0
-        while pos < n:
-            if clean_code[pos] == open_ch:
-                depth += 1
-            elif clean_code[pos] == close_ch:
-                depth -= 1
-                if depth == 0:
-                    return pos + 1
-            pos += 1
-        return pos
+        end = _find_matching_delim(clean_code, pos, open_ch, close_ch)
+        return end + 1 if end >= 0 else n
 
     if i < n and clean_code[i] == "(":
         i = _consume_balanced(i, "(", ")")
@@ -446,7 +511,8 @@ def _extract_divisor_expr(clean_code: str, start: int) -> str:
         while i < n and (clean_code[i].isalnum() or clean_code[i] in {"_", ":"}):
             i += 1
 
-    # Consume postfix member access, calls, and subscripts (`a.b()->c[0]`).
+    # Consume postfix member access, template calls, calls, and subscripts
+    # (`std::get<0>(sizes)`, `a.b()->c[0]`).
     while i < n:
         if clean_code[i] == ".":
             i += 1
@@ -456,6 +522,11 @@ def _extract_divisor_expr(clean_code: str, start: int) -> str:
             i += 2
             while i < n and (clean_code[i].isalnum() or clean_code[i] == "_"):
                 i += 1
+        elif clean_code[i] == "<":
+            after_angles = _try_consume_template_args(clean_code, i)
+            if after_angles is None:
+                break
+            i = after_angles
         elif clean_code[i] == "(":
             i = _consume_balanced(i, "(", ")")
         elif clean_code[i] == "[":
@@ -484,7 +555,7 @@ def _is_standalone_dividend_paren(clean_code: str, open_index: int) -> bool:
             clean_code[start - 1].isalnum() or clean_code[start - 1] == "_"
         ):
             start -= 1
-        return clean_code[start : k + 1] in DIVIDEND_PRECEDING_KEYWORDS
+        return clean_code[start : k + 1] in DIVIDEND_PRECEDING_TOKENS
     return True
 
 
@@ -492,9 +563,10 @@ def find_hand_rolled_ceil_div_lines(clean_code: str) -> list[int]:
     """Return 1-based line numbers of hand-rolled ``(a + b - 1) / b`` expressions.
 
     Normalizes grouping parentheses (``((a + b) - 1) / b``, ``((a + b - 1)) / b``,
-    ``(a + b - (1)) / b``) and verifies that a positive addend matches the
-    divisor after ``/`` so non-ceil expressions like
-    ``(offset + length - 1) / page_size`` are not flagged.
+    ``(a + b - (1)) / b``) and verifies that an actual addition has a positive
+    addend matching the divisor after ``/`` so non-ceil expressions like
+    ``(offset + length - 1) / page_size`` and ``(page_size - offset - 1) / page_size``
+    are not flagged.
     """
     matched_lines: list[int] = []
     stack: list[_ParenFrame] = []
@@ -531,7 +603,7 @@ def find_hand_rolled_ceil_div_lines(clean_code: str) -> list[int]:
                 i += 1
                 continue
             inner = clean_code[frame.open_index + 1 : i]
-            terms = _flatten_additive_terms(inner)
+            terms, grouped_candidates = _flatten_additive_terms(inner)
             if len(terms) < 3:
                 i += 1
                 continue
@@ -542,10 +614,16 @@ def find_hand_rolled_ceil_div_lines(clean_code: str) -> list[int]:
             if not has_minus_one:
                 i += 1
                 continue
-            positive_addends = {
+            positive_terms = [
                 _normalize_operand(term) for sign, term in terms if sign == "+"
+            ]
+            if len(positive_terms) < 2:
+                i += 1
+                continue
+            candidate_addends = set(positive_terms) | {
+                _normalize_operand(cand) for cand in grouped_candidates
             }
-            if norm_divisor in positive_addends:
+            if norm_divisor in candidate_addends:
                 matched_lines.append(frame.open_line)
         i += 1
 

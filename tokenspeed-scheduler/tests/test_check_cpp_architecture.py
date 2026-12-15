@@ -143,6 +143,13 @@ def test_hand_rolled_ceil_div_flags_round_up_and_allows_non_ceil_divisions(
         + "int ok_scaled_div(int scale, int a, int b) {\n"
         + "  return scale * (a + b - 1) / b;\n"
         + "}\n"
+        + "int ok_sub_only_1(int page_size, int offset) {\n"
+        + "  return (page_size - offset - 1) / page_size;\n"
+        + "}\n"
+        + "int ok_sub_only_2(int page_size, int offset) {\n"
+        + "  return (page_size - 1 - offset) / page_size;\n"
+        + "}\n"
+        + "int ok_abs(int a, int b) { return std::abs(a + b - 1) / b; }\n"
         + "int bad(int a, int b) { return (a + b - 1) / b; }\n"
         + "std::int64_t bad_cast(std::vector<int>& v, int g) {\n"
         + "  return (static_cast<std::int64_t>(v.size()) + g - 1) /\n"
@@ -158,19 +165,47 @@ def test_hand_rolled_ceil_div_flags_round_up_and_allows_non_ceil_divisions(
         + "int bad_grouped_tail(int a, int b) { return (a + (b - 1)) / b; }\n"
         + "std::int64_t bad_cast_div(std::int64_t n, int g) {\n"
         + "  return (n + g - 1) / static_cast<std::int64_t>(g);\n"
+        + "}\n"
+        + "int bad_shift(int n, int shift) {\n"
+        + "  return (n + (1 << shift) - 1) / (1 << shift);\n"
+        + "}\n"
+        + "int bad_cmp(int a, int b, int p) {\n"
+        + "  return ((a < b ? a : b) + p - 1) / p;\n"
+        + "}\n"
+        + "int bad_dup_addend(int b) { return (b + b - 1) / b; }\n"
+        + "int bad_commuted(int n, int p) { return (p + n - 1) / p; }\n"
+        + "int bad_compound_div(int n, int payload, int header) {\n"
+        + "  return (n + (payload + header) - 1) / (payload + header);\n"
+        + "}\n"
+        + "std::int64_t bad_widened_prod(std::int64_t n, int a, std::vector<int>& b) {\n"
+        + "  return (n + static_cast<std::int64_t>(a) * b.size() - 1) / (a * b.size());\n"
+        + "}\n"
+        + "int bad_template_div(int n, std::tuple<int> sizes) {\n"
+        + "  return (n + std::get<0>(sizes) - 1) / std::get<0>(sizes);\n"
+        + "}\n"
+        + "std::int64_t bad_ctor_cast(int a, int b) {\n"
+        + "  return std::int64_t(a + b - 1) / b;\n"
         + "}\n",
     )
 
     findings = checker.scan_csrc(tmp_path)
     assert [(f.rule, f.rel_path, f.line) for f in findings] == [
-        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 15),
-        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 17),
-        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 21),
+        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 22),
         ("hand-rolled-ceil-div", "scheduler/foo.cpp", 24),
-        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 25),
-        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 26),
-        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 27),
-        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 29),
+        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 28),
+        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 31),
+        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 32),
+        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 33),
+        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 34),
+        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 36),
+        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 39),
+        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 42),
+        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 44),
+        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 45),
+        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 47),
+        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 50),
+        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 53),
+        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 56),
     ]
 
 
