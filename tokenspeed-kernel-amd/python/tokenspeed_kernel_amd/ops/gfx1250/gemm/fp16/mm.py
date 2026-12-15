@@ -4028,7 +4028,22 @@ def _warp_pipeline_lead(m: int, n: int, k: int, cluster: tuple[int, int]) -> int
             and _warp_pipeline_rounds(lead, n, k, lead_cluster) < rounds
         ):
             return lead
-    return m
+    # A longer tail that one wave of 128-row warp pipeline tiles holds also
+    # beats the extra round it saves, with the single launch's bits. The wave
+    # barely slows with its rows while the lead's rounds shorten with theirs,
+    # so the tail takes as many rows as one wave holds (latent up 3072 rows
+    # as 2048 + 1024: 76.9 -> 68.9 us).
+    best = m
+    while lead > 0 and triton.cdiv(m - lead, 128) * triton.cdiv(n, 256) <= _NUM_CUS:
+        if _largem_small_wave(m - lead, n, k):
+            lead_cluster = _largem_warp_pipeline_cluster(lead, n)
+            if (
+                lead_cluster is not None
+                and _warp_pipeline_rounds(lead, n, k, lead_cluster) < rounds
+            ):
+                best = lead
+        lead -= 256
+    return best
 
 
 def _largem_small_wave(m: int, n: int, k: int) -> bool:
@@ -4044,40 +4059,47 @@ def _largem_small_wave(m: int, n: int, k: int) -> bool:
     )
 
 
+def _small_wave_takes(A: torch.Tensor, out: torch.Tensor) -> bool:
+    """Whether the warp pipeline kernel takes these operands: its TDM store
+    needs a contiguous BF16 output, its loads a contiguous A."""
+    return out.is_contiguous() and A.is_contiguous() and out.dtype == torch.bfloat16
+
+
+def _launch_small_wave(A: torch.Tensor, B: torch.Tensor, out: torch.Tensor) -> None:
+    """One wave of 128-row warp pipeline tiles on a three-slot K ring."""
+    m, k = A.shape
+    n = B.shape[0]
+    _wmma_tdm_dense_largem_warp_pipeline_kernel[
+        (triton.cdiv(m, 128) * triton.cdiv(n, 256),)
+    ](
+        A,
+        B,
+        out,
+        A.stride(0),
+        B.stride(0),
+        out.stride(0),
+        m,
+        n,
+        k,
+        CTA_M=1,
+        CTA_N=1,
+        BLOCK_K=_LARGEM_BLOCK_K,
+        GROUP_M=8,
+        NUM_XCDS=_LARGEM_NUM_XCDS,
+        TILE_M=128,
+        RING=_SMALL_WAVE_RING,
+        num_warps=8,
+        waves_per_eu=2,
+        num_ctas=1,
+    )
+
+
 def _launch_largem(A: torch.Tensor, B: torch.Tensor, out: torch.Tensor) -> None:
     """Store ``A @ B.T`` in ``out``'s dtype with the large-M kernels."""
     m, k = A.shape
     n = B.shape[0]
-    if (
-        _largem_small_wave(m, n, k)
-        and out.is_contiguous()
-        and A.is_contiguous()
-        and out.dtype == torch.bfloat16
-    ):
-        # One wave of 128-row warp pipeline tiles on a three-slot K ring.
-        _wmma_tdm_dense_largem_warp_pipeline_kernel[
-            (triton.cdiv(m, 128) * triton.cdiv(n, 256),)
-        ](
-            A,
-            B,
-            out,
-            A.stride(0),
-            B.stride(0),
-            out.stride(0),
-            m,
-            n,
-            k,
-            CTA_M=1,
-            CTA_N=1,
-            BLOCK_K=_LARGEM_BLOCK_K,
-            GROUP_M=8,
-            NUM_XCDS=_LARGEM_NUM_XCDS,
-            TILE_M=128,
-            RING=_SMALL_WAVE_RING,
-            num_warps=8,
-            waves_per_eu=2,
-            num_ctas=1,
-        )
+    if _largem_small_wave(m, n, k) and _small_wave_takes(A, out):
+        _launch_small_wave(A, B, out)
         return
     # The warp pipeline kernel writes its tile with one TDM store, so it needs a
     # contiguous output.
@@ -4088,6 +4110,11 @@ def _launch_largem(A: torch.Tensor, B: torch.Tensor, out: torch.Tensor) -> None:
             _launch_largem(A[:lead], B, out[:lead])
             if m - lead < _LARGEM_MIN_M:
                 gluon_wmma_tdm_dense_gfx1250(A[lead:], B, out=out[lead:], split_k=None)
+            elif _largem_small_wave(m - lead, n, k) and _small_wave_takes(
+                A[lead:], out[lead:]
+            ):
+                # The same bits as the large-M 128 x 128 tiles, in one wave.
+                _launch_small_wave(A[lead:], B, out[lead:])
             else:
                 _launch_largem_tiles(A[lead:], B, out[lead:])
             return
