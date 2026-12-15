@@ -2388,9 +2388,8 @@ def _gfx1250_gated_norm_dense_problem(m: int, n: int, k: int) -> bool:
             )
         }
     ),
-    # Through 8 rows the norm costs the GEMV less than the KDA verify's norm
-    # epilogue costs it (MI455X, 7168 x 1536, cold weights: +0.78 us vs
-    # +1.21); 9-16 rows norm twice the rows (+1.33 us).
+    # Through 8 rows only: 9-16 rows norm twice the rows and keep the KDA
+    # verify's norm epilogue.
     traits={
         "m": frozenset(range(2, 9)),
         "mnk_problem_filter": frozenset({_gfx1250_gated_norm_dense_problem}),

@@ -173,8 +173,7 @@ def dsa_history_gather_workspace_bytes(
 # A KVP prefill over gathered histories on CDNA5 with an mxfp4 index-K plane
 # (K3.1) attends runs of request groups, each at most one model length of
 # history, whose latents fit this many model lengths in one gather and one
-# sparse core call: 2.4 GB at K3.1's 1M-token length and FP8 latents, 0.84%
-# of a 215 GB arena per GPU.
+# sparse core call: 2.4 GB at K3.1's 1M-token length and FP8 latents.
 _HISTORY_GATHER_LENGTHS_CDNA5 = 4
 
 

@@ -80,8 +80,8 @@ _GFX950_LAUNCH = K3LaunchConfig(24, 2048, 4, 128, 2048, 4, 32)
 # Rows of (max rows, launch, longest AttnRes history the attention gather mixes
 # itself). The ordinary mixer is faster in the middle token range. At larger
 # sizes, longer histories also need enough rows to amortize live peer pointers.
-# gfx1250 was measured at TP8 across two MI455X trays. It never fuses the mix:
-# its attn_res_fwd has no row mix for the gather to share.
+# gfx1250 never fuses the mix: its attn_res_fwd has no row mix for the gather
+# to share.
 _K3_LAUNCHES = {
     ArchVersion(9, 5): (
         (1023, _GFX950_LAUNCH, 6),

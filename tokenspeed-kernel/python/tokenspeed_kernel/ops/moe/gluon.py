@@ -749,8 +749,7 @@ if platform.is_amd:
         weights_dtype: torch.dtype = torch.float32,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         # The Kimi K3 kernel's selection with the one-row prefill route's
-        # rounding: the same ids, order and weights (MI455X graph replay:
-        # 1024 rows 7.50 -> 4.03 us, 3072 rows 13.04 -> 6.85).
+        # rounding: the same ids, order and weights.
         if topk != 16:
             raise ValueError(f"Kimi K3 top-k supports only topk=16, got {topk}")
         return kimi3_sigmoid_bias_topk_gfx1250(
@@ -802,8 +801,7 @@ if platform.is_amd:
 
     # Above the packed Triton kernel, whose routes it reproduces bit for bit:
     # a group-maximum bound and an LDS rank count replace its bitonic top-k
-    # over 1024 keys (MI455X graph replay: 8 rows 3.03 -> 2.12 us, 288 rows
-    # 4.16 -> 2.62).
+    # over 1024 keys.
     _KIMI3_ROWS_CDNA5 = {
         "tokens": range(2, 513),
         "experts": frozenset({896}),
@@ -1690,9 +1688,7 @@ if platform.is_amd:
 _ROUTE_DIRECT_DECODE_MAX_TOKENS = 16
 _GFX1250_DECODE_MAX_AVERAGE_BPE = 16
 # The A8W4 SiTU MoE (Kimi K3) keeps the decode kernels up to 20 routed rows per
-# expert, where they measured faster than the prefill kernels and write the
-# same bits. K3 TP8 layer, us prefill vs decode: 1024 tokens (18 rows per
-# expert) 170.9 vs 166.2, 1152 (21) 175.5 vs 174.8, 1280 (23) 179.7 vs 183.2.
+# expert, where they write the same bits as the prefill kernels.
 _GFX1250_SITU_DECODE_MAX_AVERAGE_BPE = 20
 _warmed_a4w4_ep_families: set[tuple] = set()
 
@@ -4088,8 +4084,8 @@ if platform.is_amd:
             "latent_size": frozenset({3584}),
             "shared_size": frozenset({768}),
             "inputs_contiguous": frozenset({True}),
-            # Two waves of its 64-row tiles beat the large-M kernel's one
-            # partial wave through 640 tokens (512: 58.5 -> 43.4 us).
+            # Through 640 tokens: two waves of its 64-row tiles, where the
+            # large-M kernel would fill one wave only partly.
             "tokens": frozenset(range(1, 641)),
         },
     )

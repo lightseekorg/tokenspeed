@@ -114,17 +114,15 @@ _INDEX_K_NORM_EPS = 1e-6
 _DECODE_FRONT_MAX_ROWS = 32
 
 # The CDNA5 decode rounds that project the a-rows and the indexer's keys and
-# head weights in one GEMM: 16-row tiles, where the indexer's own split-K GEMV
-# and its reduction cost 4.3 us a layer more (MI455X, 8 rows).
+# head weights in one GEMM: 16-row tiles, where the indexer's own GEMV splits
+# K and reduces in a second launch.
 _PACKED_DECODE_MAX_ROWS = 16
-# K3.1 TP8 decode rounds of up to _PACKED_DECODE_K31_MAX_ROWS rows pack too:
-# the one GEMM saves 5-9 us a layer at 24-192 rows and 31 at 288 (MI455X),
-# where the indexer's 160 columns ran on 15 programs. The a-rows sum K as the
-# separate qkv/gate GEMM does at every size, the index keys and head weights
-# as the indexer's own GEMM does at 65-128 and 193-511 rows; at 17-64 and
-# 129-192 rows they sum K in another order (four K splits for its eight,
-# 128-wide K tiles for 256-wide), which moves a few of them by a BF16 ulp and
-# keeps them as close to the FP64 product.
+# K3.1 TP8 decode rounds of up to _PACKED_DECODE_K31_MAX_ROWS rows pack too.
+# The a-rows sum K as the separate qkv/gate GEMM does at every size, the index
+# keys and head weights as the indexer's own GEMM does at 65-128 and 193-511
+# rows; at 17-64 and 129-192 rows they sum K in another order (four K splits
+# for its eight, 128-wide K tiles for 256-wide), which moves a few of them by
+# a BF16 ulp and keeps them as close to the FP64 product.
 _PACKED_DECODE_K31_MAX_ROWS = 511
 _PACKED_DECODE_K31_SHAPE = (3808, 7168)
 

@@ -797,8 +797,8 @@ class K3IrisState:
         wmma = current_platform().is_cdna5
         import os
 
-        # gfx1250's WMMA gather tail measured no gain end to end (a31, Dec 11:
-        # c1 -3.9%, c48 +0.6%), so it stays off unless TOKENSPEED_K3_GATHER_TAIL=1.
+        # gfx1250's WMMA gather tail is opt-in: it stays off unless
+        # TOKENSPEED_K3_GATHER_TAIL=1.
         if wmma and os.environ.get("TOKENSPEED_K3_GATHER_TAIL", "0") != "1":
             return False
         return (

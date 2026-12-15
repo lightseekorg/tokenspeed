@@ -590,9 +590,9 @@ class ProducerLamportTwoShot:
     # iris_lamport_twoshot_bf16_allreduce reduces one 128-element tile of
     # every shard per program.
     ALIGN = WORLD_SIZE * 128
-    # Kimi K3.1's MoE payload (7168 + 3584 BF16 per row) at AgentX c48's
-    # 288-row decode batches, past the one-shot's window. The mailboxes hold
-    # NUM_STAGES * 2 copies of the largest payload: 36 MiB per rank.
+    # Kimi K3.1's MoE payload (7168 + 3584 BF16 per row) at 288-row decode
+    # batches, past the one-shot's window. The mailboxes hold NUM_STAGES * 2
+    # copies of the largest payload: 36 MiB per rank.
     ALL_REDUCE_MAX_NUMEL = 288 * 10752
     NUM_STAGES = 3
     TRANSACTION_BYTES = 16
@@ -610,10 +610,8 @@ class ProducerLamportTwoShot:
             and dtype == torch.bfloat16
         ):
             return 0
-        # On by default from 512 KiB across gfx1250's two trays (a31, Dec 12,
-        # per user against head: c8 +5.7%, c16 +5.9%, c24 +10%, c32 +16%, c48
-        # +21%); the variable overrides it, and 0 keeps every payload on the
-        # one-shot.
+        # On by default from 512 KiB (gfx1250's TP8 spans two trays); the
+        # variable overrides it, and 0 keeps every payload on the one-shot.
         value = os.environ.get(ProducerLamportTwoShot.MIN_BYTES_ENV)
         min_bytes = int(value) if value not in (None, "") else ProducerLamportTwoShot.DEFAULT_MIN_BYTES
         return -(-min_bytes // dtype.itemsize) if min_bytes > 0 else 0
@@ -785,7 +783,7 @@ def _iris_subgroup_any(flags):
     Wave32 targets reduce the flags instead, since their lanes can hold
     several. The reduction spans the workgroup, so on wave32 the result is
     uniform per workgroup and every subgroup must reach each call. Without a
-    clobber, LLVM hoisted the peer reads out of the retry loop on wave32 (the
+    clobber, LLVM hoists the peer reads out of the retry loop on wave32 (the
     gfx1250 Lamport codegen test checks they stay in it), so a per-element
     v_mov copy, which does no work, carries the memory clobber there.
 
