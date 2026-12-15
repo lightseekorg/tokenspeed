@@ -2421,8 +2421,11 @@ occupied-parent storage, not copied payload bytes or resident RAM.
 entries separately. Pinned entries are a subset of cached entries; one parent
 can contain many entries, so entry counts may exceed physical block capacity.
 Neither metric reports process RSS or host-memory residency. These four values
-are sampled together at most once per second, including while idle, because
-counting pinned entries walks the Host index. They may be up to one second old.
+are sampled together at most once per second, including while idle; each group
+maintains its pinned-entry count in O(1) on `CacheBlockControl` (including
+entries with a deferred peer release pending on the scheduler thread), so
+sampling sums per-group counts without walking the Host index. They may be up
+to one second old.
 Shared-L2 clients do not export these gauges: their local Host allocators hold
 proxy reservations, not physical storage. Read shared-pool capacity at its owner;
 client proxy counts must not be summed or converted to physical bytes.
