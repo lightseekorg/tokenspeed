@@ -104,7 +104,7 @@ def test_decode_batch_sizes_share_binaries() -> None:
     def run(tokens):
         return _project(hidden[:tokens], views, "gluon_latent_input_decode_gfx1250")
 
-    for tokens in (1, 2, 16, 17, 32, 33, 48, 65, 129, 321):
+    for tokens in (1, 2, 16, 17, 32, 33, 48, 65, 80, 129, 144, 321, 336):
         run(tokens)
     with assert_no_triton_compile(
         gluon_latent_input_decode_gfx1250, gluon_latent_input_decode_nosplit_gfx1250
