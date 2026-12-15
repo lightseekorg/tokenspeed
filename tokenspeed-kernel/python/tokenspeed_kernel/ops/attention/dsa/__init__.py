@@ -1655,7 +1655,7 @@ def plan_dsa_index_candidates(
         query_group_size=group,
         columns=columns,
         overflow=overflow,
-        fill=fill,
+        **({} if fill else {"fill": False}),
     )
     return DSAIndexCandidatePages(
         kernel.name,
