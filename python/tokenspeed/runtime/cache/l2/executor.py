@@ -336,8 +336,9 @@ class HostCacheExecutor:
             host_size_gb: L2 size in decimal gigabytes; overrides the ratio
                 when positive. Alignment may reduce whole blocks to avoid a
                 larger pinned bucket; one that exceeds Host memory is refused.
-            host_register_chunk_bytes: L2 registration chunk bytes; zero uses PyTorch.
-            host_register_serialize: Whether to serialize L2 registration across workers.
+            host_register_chunk_bytes: L2 and snapshot registration chunk bytes.
+                Zero uses PyTorch.
+            host_register_serialize: Serialize both pools' registrations across workers.
             snapshot_pool: The retraction snapshot pool's knobs as
                 ``ServerArgs`` resolved them, sized here against this
                 rank's layout (``resolve_retraction_pool``); a disabled
@@ -460,8 +461,12 @@ class HostCacheExecutor:
             if align_host_buffer and not chunked_registration
             else 0
         )
-        # Size each buffer using the effective pinned allocator configuration.
-        pool_pinned_bytes = pinned_host_bytes(snapshot_bytes) + pinned_host_bytes(
+        # The L2 and snapshot page pools share a registration policy. The
+        # separate slot-state arena always uses the PyTorch pinned allocator.
+        page_pool_reservation = (
+            registered_host_bytes if chunked_registration else pinned_host_bytes
+        )
+        pool_pinned_bytes = page_pool_reservation(snapshot_bytes) + pinned_host_bytes(
             arena_bytes
         )
         aligned_l2_blocks = host_lcm_blocks
@@ -574,12 +579,7 @@ class HostCacheExecutor:
         )
         l2_bytes = host_lcm_blocks * host_lcm_block_bytes
         # Both tiers count against the one check, at the sizes they pin.
-        l2_allocation_bytes = l2_bytes + alignment_padding
-        l2_pinned_bytes = (
-            registered_host_bytes(l2_bytes)
-            if chunked_registration
-            else pinned_host_bytes(l2_allocation_bytes)
-        )
+        l2_pinned_bytes = page_pool_reservation(l2_bytes + alignment_padding)
         check_host_memory(
             l2_pinned_bytes + pool_pinned_bytes,
             share_bytes=share_bytes,
@@ -640,8 +640,8 @@ class HostCacheExecutor:
                     num_host_lcm_blocks=snapshot_lcm_blocks,
                     block_alignment=block_alignment,
                     align_host_buffer=False,
-                    register_chunk_bytes=0,
-                    register_serialize=False,
+                    register_chunk_bytes=host_register_chunk_bytes,
+                    register_serialize=host_register_serialize,
                     numa_node=host_node,
                 )
             self.snapshot_block_owners = BlockOwnerTranslation.for_host_pool(

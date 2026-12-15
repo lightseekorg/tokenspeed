@@ -377,6 +377,7 @@ def allocate_registered_host_buffer(
             backing.register(
                 register_chunk_bytes,
                 serialize=serialize,
+                numa_node=numa_node,
                 chunk_alignment_bytes=chunk_alignment_bytes,
                 min_chunk_bytes=min_chunk_bytes,
             )
@@ -506,6 +507,7 @@ def allocate_registered_host_buffers(
                     backing.register(
                         chunk_bytes,
                         serialize=serialize,
+                        numa_node=numa_node,
                         chunk_alignment_bytes=alignment,
                         min_chunk_bytes=min_chunk,
                     )
@@ -796,6 +798,7 @@ class _RegisteredHostBuffer(mmap.mmap):
         chunk_bytes: int,
         *,
         serialize: bool,
+        numa_node: int | None = None,
         chunk_alignment_bytes: int = mmap.PAGESIZE,
         min_chunk_bytes: int | None = None,
     ) -> None:
@@ -820,10 +823,16 @@ class _RegisteredHostBuffer(mmap.mmap):
                         offset += size
                         continue
                     _clear_cuda_last_error(self._runtime)
+                    memory = (
+                        _numa_node_memory_bytes(numa_node)
+                        if numa_node is not None
+                        else None
+                    )
                     error = (
                         f"cudaHostRegister failed on device {self._device}: "
                         f"offset={offset}, bytes={size}, total={len(self)}, "
-                        f"status={status} ({result})"
+                        f"status={status} ({result}), numa_node={numa_node}, "
+                        f"numa_available_bytes={memory[1] if memory is not None else 'unknown'}"
                     )
                     if (
                         status not in _RETRYABLE_HOST_REGISTER_ERRORS
@@ -927,6 +936,7 @@ class _RegisteredHostBuffer(mmap.mmap):
                     self.register(
                         chunk_bytes,
                         serialize=serialize,
+                        numa_node=numa_node,
                         chunk_alignment_bytes=chunk_alignment_bytes,
                         min_chunk_bytes=min_chunk_bytes,
                     )
