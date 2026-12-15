@@ -21,6 +21,7 @@
 """Device-side safety checks for the native Ascend memory saver."""
 
 from collections.abc import Sequence
+from collections.abc import Set as AbstractSet
 
 from tokenspeed.runtime.cache.transfer.ops import RestoreOp, SnapshotOp
 from tokenspeed.runtime.engine.io_struct import UpdateWeightFromDiskReqInput
@@ -45,9 +46,13 @@ class AscendMemorySaverDeviceHandle(DeviceHandle):
         # backed-up bytes through a new transfer registration.
         self._stale_kv_backup = self._weight_memory.kv_released
 
-    def _restore_kv_contents(self) -> None:
+    def _restore_kv_contents(
+        self, *, freshly_restored_host_regions: AbstractSet[str] = frozenset()
+    ) -> None:
         if self._weight_memory.policy == "discard" or self._stale_kv_backup:
-            super()._restore_kv_contents()
+            super()._restore_kv_contents(
+                freshly_restored_host_regions=freshly_restored_host_regions
+            )
         self._stale_kv_backup = False
 
     _TRAINER_WEIGHT_UPDATE_UNSUPPORTED = (

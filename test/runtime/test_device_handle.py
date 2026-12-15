@@ -2330,6 +2330,38 @@ def test_ascend_weights_only_sleep_keeps_cache_pages_usable():
     torch.testing.assert_close(weight.cpu(), torch.full((16,), 17))
 
 
+@pytest.mark.parametrize(
+    ("policy", "stale", "clear"),
+    [
+        ("cpu_backup", False, False),
+        ("cpu_backup", True, True),
+        ("discard", False, True),
+    ],
+)
+def test_ascend_kv_resume_keeps_fresh_host_regions(policy, stale, clear):
+    from tokenspeed.runtime.execution.ascend_memory_saver_device import (
+        AscendMemorySaverDeviceHandle,
+    )
+
+    executor = _SleepExecutor([])
+    executor.token_to_kv_pool = mock.Mock()
+    handle = AscendMemorySaverDeviceHandle(
+        executor,
+        weight_memory=SimpleNamespace(policy=policy),
+        fence_l2_transfers_before_forward=False,
+    )
+    handle._stale_kv_backup = stale
+    restored = frozenset({"host-kv"})
+    handle._restore_kv_contents(freshly_restored_host_regions=restored)
+    if clear:
+        executor.token_to_kv_pool.clear_kv_buffers.assert_called_once_with(
+            freshly_restored_host_regions=restored
+        )
+    else:
+        executor.token_to_kv_pool.clear_kv_buffers.assert_not_called()
+    assert not handle._stale_kv_backup
+
+
 def test_ascend_saver_forwards_replay_retirement():
     from tokenspeed.runtime.execution.ascend_memory_saver_device import (
         AscendMemorySaverDeviceHandle,
