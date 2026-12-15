@@ -92,7 +92,7 @@ pip3 install --force-reinstall --no-deps \
 cd "${WORKSPACE}"
 
 # Rebuild only the pinned allocator; an already-installed CUDA wheel is not valid.
-pip_install_with_retry python3 "${WORKSPACE}/tokenspeed-kernel/python/tokenspeed_kernel/rocm_setup.py" install --requirements \
+pip_install_with_retry python3 "${WORKSPACE}/tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/rocm_setup.py" install --requirements \
     "${WORKSPACE}/tokenspeed-kernel/python/requirements/rocm-thirdparty.txt"
 TOKENSPEED_KERNEL_BACKEND=rocm \
 pip_install_with_retry pip3 install tokenspeed-kernel/python/ \

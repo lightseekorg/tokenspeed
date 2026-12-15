@@ -559,7 +559,7 @@ serving runtime. Full ROCm serving installs reuse that script through
 `install_deps_rocm.sh` before installing the runtime components.
 
 AMD dependency installation and runtime setup use the packaged
-`tokenspeed_kernel.rocm_setup` helper, also available to
+`tokenspeed_kernel_amd.rocm_setup` helper, also available to
 [ordinary installations](../../docs/serving/weight-memory.md#allocator-runtime-requirements).
 After installation, the shared pipeline resolves HIP and HSA SONAMEs to the
 libraries bundled with Torch. The standard AMD Dockerfile uses the same helper. This prevents a source-built memory-saver

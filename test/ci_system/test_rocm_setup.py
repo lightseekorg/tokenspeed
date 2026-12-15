@@ -18,6 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
+import importlib.util
 import os
 import subprocess
 import sys
@@ -27,10 +28,15 @@ import pytest
 
 ROCM_SETUP = (
     Path(__file__).resolve().parents[2]
-    / "tokenspeed-kernel/python/tokenspeed_kernel/rocm_setup.py"
+    / "tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/rocm_setup.py"
 )
-KERNEL_ROCM_REQUIREMENTS = ROCM_SETUP.parents[1] / "requirements/rocm-thirdparty.txt"
-sys.path.insert(0, str(ROCM_SETUP.parent))
+KERNEL_ROCM_REQUIREMENTS = (
+    Path(__file__).resolve().parents[2]
+    / "tokenspeed-kernel/python/requirements/rocm-thirdparty.txt"
+)
+_spec = importlib.util.spec_from_file_location("rocm_setup", ROCM_SETUP)
+rocm_setup = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(rocm_setup)
 
 
 def build_shared_library(path: Path, soname: str, value: int) -> None:
@@ -55,8 +61,6 @@ def build_shared_library(path: Path, soname: str, value: int) -> None:
 
 @pytest.mark.parametrize("hip_major", [6, 7])
 def test_rocm_runtime_aliases_load_the_bundled_objects(tmp_path, hip_major):
-    from rocm_setup import configure_rocm_runtime
-
     torch_lib = tmp_path / "torch-lib"
     torch_lib.mkdir()
     system_lib = tmp_path / "system-lib"
@@ -66,10 +70,10 @@ def test_rocm_runtime_aliases_load_the_bundled_objects(tmp_path, hip_major):
     for name, major in names:
         build_shared_library(torch_lib / name, f"{name}.{major}", 42)
         build_shared_library(system_lib / f"{name}.{major}", f"{name}.{major}", 99)
-    library_path = configure_rocm_runtime(torch_lib, runtime_dir)
+    library_path = rocm_setup.configure_rocm_runtime(torch_lib, runtime_dir)
     # Repeated setup must preserve the aliases; a versioned load and Torch's
     # absolute load must refer to the same object, not the system's second copy.
-    assert configure_rocm_runtime(torch_lib, runtime_dir) == library_path
+    assert rocm_setup.configure_rocm_runtime(torch_lib, runtime_dir) == library_path
     for name, major in names:
         script = (
             "import ctypes\n"
@@ -88,31 +92,25 @@ def test_rocm_runtime_aliases_load_the_bundled_objects(tmp_path, hip_major):
 
 
 def test_rocm_runtime_leaves_unified_sdk_environment_unchanged(tmp_path):
-    from rocm_setup import configure_rocm_runtime
-
     runtime_dir = tmp_path / "runtime"
-    assert configure_rocm_runtime(tmp_path / "torch-lib", runtime_dir) == ""
+    assert rocm_setup.configure_rocm_runtime(tmp_path / "torch-lib", runtime_dir) == ""
     assert not runtime_dir.exists()
 
 
 def test_rocm_runtime_rejects_incomplete_bundle(tmp_path):
-    from rocm_setup import configure_rocm_runtime
-
     torch_lib = tmp_path / "torch-lib"
     torch_lib.mkdir()
     build_shared_library(torch_lib / "libamdhip64.so", "libamdhip64.so.7", 42)
     with pytest.raises(subprocess.CalledProcessError):
-        configure_rocm_runtime(torch_lib, tmp_path / "runtime")
+        rocm_setup.configure_rocm_runtime(torch_lib, tmp_path / "runtime")
 
 
 def test_rocm_runtime_rejects_unexpected_soname(tmp_path):
-    from rocm_setup import configure_rocm_runtime
-
     torch_lib = tmp_path / "torch-lib"
     torch_lib.mkdir()
     build_shared_library(torch_lib / "libamdhip64.so", "libwrong.so.7", 42)
     with pytest.raises(ValueError, match="expected a versioned HIP/HSA SONAME"):
-        configure_rocm_runtime(torch_lib, tmp_path / "runtime")
+        rocm_setup.configure_rocm_runtime(torch_lib, tmp_path / "runtime")
 
 
 @pytest.mark.parametrize("retry", [False, True])
@@ -127,7 +125,9 @@ def test_pipeline_configures_runtime_after_install_and_cleans_up(
     import pipeline
     import yaml
 
-    helper = tmp_path / "tokenspeed-kernel/python/tokenspeed_kernel/rocm_setup.py"
+    helper = (
+        tmp_path / "tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/rocm_setup.py"
+    )
     helper.parent.mkdir(parents=True)
     shutil.copyfile(ROCM_SETUP, helper)
     bundle = tmp_path / "bundle"
@@ -198,8 +198,6 @@ def test_pipeline_configures_runtime_after_install_and_cleans_up(
 
 @pytest.mark.parametrize("selection", ["ROCM_HOME", "ROCM_PATH", "therock", "hipcc"])
 def test_memory_saver_build_uses_selected_sdk(tmp_path, selection):
-    from rocm_setup import rocm_build_env
-
     sdk = tmp_path / "sdk"
     (sdk / "bin").mkdir(parents=True)
     compiler = sdk / "bin/hipcc"
@@ -217,7 +215,7 @@ def test_memory_saver_build_uses_selected_sdk(tmp_path, selection):
     else:
         env[selection] = str(sdk)
     original = dict(env)
-    actual = rocm_build_env(env)
+    actual = rocm_setup.rocm_build_env(env)
     assert actual["ROCM_HOME"] == actual["ROCM_PATH"] == str(sdk)
     assert actual["PATH"].split(":")[0] == str(sdk / "bin")
     assert actual["TMS_PLATFORM"] == "hip"
@@ -226,18 +224,14 @@ def test_memory_saver_build_uses_selected_sdk(tmp_path, selection):
 
 
 def test_memory_saver_build_rejects_missing_compiler(tmp_path):
-    from rocm_setup import rocm_build_env
-
     with pytest.raises(RuntimeError, match="development SDK"):
-        rocm_build_env({"PATH": str(tmp_path)})
+        rocm_setup.rocm_build_env({"PATH": str(tmp_path)})
     with pytest.raises(RuntimeError, match="no executable hipcc"):
-        rocm_build_env({"ROCM_HOME": str(tmp_path), "PATH": ""})
+        rocm_setup.rocm_build_env({"ROCM_HOME": str(tmp_path), "PATH": ""})
 
 
 @pytest.mark.parametrize("new_major", [7, 8, None])
 def test_rocm_runtime_refreshes_changed_bundles(tmp_path, new_major):
-    from rocm_setup import configure_rocm_runtime
-
     runtime = tmp_path / "runtime"
     for version, major in [(1, 7), (2, new_major)]:
         bundle = tmp_path / f"torch-{version}"
@@ -245,7 +239,7 @@ def test_rocm_runtime_refreshes_changed_bundles(tmp_path, new_major):
         if major is not None:
             for name, abi in [("libamdhip64.so", major), ("libhsa-runtime64.so", 1)]:
                 build_shared_library(bundle / name, f"{name}.{abi}", version)
-        path = configure_rocm_runtime(bundle, runtime)
+        path = rocm_setup.configure_rocm_runtime(bundle, runtime)
         if version == 1:
             (runtime / "keep.txt").write_text("keep")
             (runtime / "other.so").symlink_to(bundle / "absent.so")
@@ -272,8 +266,6 @@ def test_rocm_runtime_refreshes_changed_bundles(tmp_path, new_major):
 
 
 def test_rocm_runtime_preserves_conflicting_regular_file(tmp_path):
-    from rocm_setup import configure_rocm_runtime
-
     bundle = tmp_path / "torch"
     bundle.mkdir()
     for name, abi in [("libamdhip64.so", 7), ("libhsa-runtime64.so", 1)]:
@@ -283,13 +275,14 @@ def test_rocm_runtime_preserves_conflicting_regular_file(tmp_path):
     conflict = runtime / "libamdhip64.so.7"
     conflict.write_text("owned by caller")
     with pytest.raises(FileExistsError, match="non-symlink"):
-        configure_rocm_runtime(bundle, runtime)
+        rocm_setup.configure_rocm_runtime(bundle, runtime)
     assert conflict.read_text() == "owned by caller"
 
 
 @pytest.mark.parametrize("version_source", ["requirements", "version"])
+@pytest.mark.parametrize("entrypoint", ["file", "module"])
 def test_memory_saver_replaces_installed_cuda_wheel_from_source(
-    tmp_path, version_source
+    tmp_path, version_source, entrypoint
 ):
     """Exercise real offline pip installation; the tiny package stands in for HIP."""
     import json
@@ -363,13 +356,19 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
     (sdk / "bin/hipcc").write_text("#!/bin/sh\nexit 0\n")
     (sdk / "bin/hipcc").chmod(0o755)
     env["ROCM_HOME"] = str(sdk)
+    env["PYTHONPATH"] = str(ROCM_SETUP.parents[1])
     version_args = (
         ["--requirements", str(KERNEL_ROCM_REQUIREMENTS)]
         if version_source == "requirements"
         else ["--version", "0.0.10"]
     )
+    invocation = (
+        [str(ROCM_SETUP)]
+        if entrypoint == "file"
+        else ["-m", "tokenspeed_kernel_amd.rocm_setup"]
+    )
     subprocess.run(
-        [str(python), str(ROCM_SETUP), "install", *version_args],
+        [str(python), *invocation, "install", *version_args],
         env=env,
         check=True,
         capture_output=True,
@@ -380,3 +379,62 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
         "ROCM_HOME": str(sdk),
         "ROCM_PATH": str(sdk),
     }
+
+
+@pytest.mark.parametrize("entrypoint", ["file", "module"])
+def test_rocm_runtime_entrypoint_does_not_import_gpu_packages(tmp_path, entrypoint):
+    """Runtime discovery must work before Torch can load its shared libraries."""
+    packages = tmp_path / "packages"
+    torch = packages / "torch"
+    (torch / "lib").mkdir(parents=True)
+    (torch / "__init__.py").write_text(
+        "raise RuntimeError('Torch imported before runtime setup')\n"
+    )
+    for name, major in [("libamdhip64.so", "7"), ("libhsa-runtime64.so", "1")]:
+        build_shared_library(torch / "lib" / name, f"{name}.{major}", 42)
+    shapes = tmp_path / "shapes.json"
+    shapes.write_text("existing capture")
+    runtime = tmp_path / "runtime"
+    invocation = (
+        [str(ROCM_SETUP)]
+        if entrypoint == "file"
+        else ["-m", "tokenspeed_kernel_amd.rocm_setup"]
+    )
+    result = subprocess.run(
+        [sys.executable, "-S", *invocation, "runtime", str(runtime)],
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "PYTHONPATH": os.pathsep.join([str(packages), str(ROCM_SETUP.parents[1])]),
+            "TOKENSPEED_KERNEL_PROFILE": "1",
+            "TOKENSPEED_KERNEL_CAPTURE_SHAPES": "1",
+            "TOKENSPEED_KERNEL_CAPTURE_SHAPES_OUTPUT": str(shapes),
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout.strip() == f"{runtime}:{runtime / 'torch'}"
+    assert shapes.read_text() == "existing capture"
+    assert not list(tmp_path.glob("*.hatchet"))
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import ctypes; assert ctypes.CDLL('libamdhip64.so.7').runtime_version() == 42",
+        ],
+        env={**os.environ, "LD_LIBRARY_PATH": result.stdout.strip()},
+        check=True,
+    )
+
+
+def test_rocm_module_help_works_without_torch(tmp_path):
+    result = subprocess.run(
+        [sys.executable, "-S", "-m", "tokenspeed_kernel_amd.rocm_setup", "--help"],
+        cwd=tmp_path,
+        env={**os.environ, "PYTHONPATH": str(ROCM_SETUP.parents[1])},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "install" in result.stdout and "runtime" in result.stdout

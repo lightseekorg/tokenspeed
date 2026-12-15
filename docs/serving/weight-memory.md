@@ -104,7 +104,9 @@ execution retains those workspaces because captured kernels may refer to them.
 ## Allocator runtime requirements
 
 The published `torch_memory_saver==0.0.10` Linux x86 wheel links CUDA, so a
-version pin alone does not enable HIP. The packaged `rocm_setup` helper rebuilds
+version pin alone does not enable HIP. The `tokenspeed-kernel-amd` package
+provides `rocm_setup` without importing Torch, Triton, or profiling hooks before
+the runtime search path is configured. The helper rebuilds
 it for HIP, replacing any installed wheel or cached build. It uses the selected
 `ROCM_HOME` or `ROCM_PATH`, otherwise the TheRock SDK reported by `rocm-sdk`, or
 the SDK containing `hipcc`. An executable `hipcc` is required.
@@ -113,8 +115,8 @@ For an installed TokenSpeed kernel package, use the same helper as AMD Docker
 and CI (no CI environment is needed):
 
 ```bash
-python -m tokenspeed_kernel.rocm_setup install --version 0.0.10
-runtime_path=$(python -m tokenspeed_kernel.rocm_setup runtime "$VIRTUAL_ENV/tokenspeed-rocm-runtime")
+python -m tokenspeed_kernel_amd.rocm_setup install --version 0.0.10
+runtime_path=$(python -m tokenspeed_kernel_amd.rocm_setup runtime "$VIRTUAL_ENV/tokenspeed-rocm-runtime")
 export LD_LIBRARY_PATH="${runtime_path}${runtime_path:+${LD_LIBRARY_PATH:+:}}${LD_LIBRARY_PATH:-}"
 ```
 
@@ -123,7 +125,7 @@ a source checkout, the helper can also run before the kernel package is
 installed:
 
 ```bash
-python tokenspeed-kernel/python/tokenspeed_kernel/rocm_setup.py install \
+python tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/rocm_setup.py install \
   --requirements tokenspeed-kernel/python/requirements/rocm-thirdparty.txt
 ```
 
