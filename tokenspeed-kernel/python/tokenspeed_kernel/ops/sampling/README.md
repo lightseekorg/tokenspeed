@@ -16,10 +16,11 @@ renormalization or change the reduction tree.
 
 In-place skip mode (`in_place_skip=True`) neither reads nor writes greedy rows
 (top-k 1) or rows that cut nothing (top-k off, top-p 1); rows that cut come
-out bitwise as from the out-of-place call. The FlashInfer verifier uses it
-outside bitwise numerics envelopes and then writes its greedy rows with
-`greedy_one_hot`. That saves the out-of-place call's output memset and its
-two reads and one write of every row that cuts nothing.
+out bitwise as from the out-of-place call. Outside bitwise numerics envelopes
+the FlashInfer verifier uses it for block, synthetic and target-only chain
+verification and then writes its greedy rows with `greedy_one_hot`. That
+saves the out-of-place call's output memset and its two reads and one write
+of every row that cuts nothing.
 
 The Top-P radix passes accumulate each bucket's mantissas with 32-bit shared
 memory atomics. Each wrap of the low word increments the high word once.

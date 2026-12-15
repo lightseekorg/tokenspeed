@@ -20,11 +20,12 @@
 
 """The flashinfer verify target law: rows that cut nothing keep the softmax.
 
-Outside the bitwise numerics envelopes, chain, block and synthetic
-verification read the softmax renormalized in place: a row whose top-k and
-top-p cut nothing is neither read nor written by the fused Top-K/Top-P
+Block, synthetic and target-only chain verification outside the bitwise
+numerics envelopes read the softmax renormalized in place: a row whose top-k
+and top-p cut nothing is neither read nor written by the fused Top-K/Top-P
 renorm, a row that cuts matches the out-of-place renorm bitwise, and a greedy
-row is one-hot at the lowest index of its largest logit.
+row is one-hot at the lowest index of its largest logit. Bitwise envelopes
+and draft-probability chain verification keep the out-of-place renorm.
 """
 
 import os
@@ -83,9 +84,14 @@ def _filters() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
 
 
 def _logits(seed: int) -> torch.Tensor:
-    """BF16 ``[7, VOCAB]`` logits; greedy row 5 ties at columns 10 and 3000."""
+    """BF16 ``[7, VOCAB]`` logits; greedy row 5 ties at columns 10 and 3000.
+
+    Greedy row 0 has a unique maximum at column 7, inside every vocabulary
+    prefix the tests slice.
+    """
     generator = torch.Generator().manual_seed(seed)
     logits = torch.randn(7, VOCAB, generator=generator) * 3.0
+    logits[0, 7] = 20.0
     logits[5, [10, 3000]] = 20.0
     return logits.to(torch.bfloat16).cuda()
 
@@ -112,6 +118,7 @@ def test_only_rows_that_cut_are_renormalized():
         top_ks=top_ks,
         top_ps=top_ps,
         bitwise_envelope=False,
+        draft_residual=False,
     )
     softmax_rows = softmax(logits, temperature=temperatures)
     out_of_place = fused_topk_topp_renorm(
@@ -137,6 +144,7 @@ def test_bitwise_envelope_renormalizes_every_row_out_of_place():
         top_ks=top_ks,
         top_ps=top_ps,
         bitwise_envelope=True,
+        draft_residual=False,
     )
     expected = fused_topk_topp_renorm(
         softmax_batch_invariant(logits, temperature=temperatures),
@@ -145,6 +153,61 @@ def test_bitwise_envelope_renormalizes_every_row_out_of_place():
         in_place_skip=False,
     )
     assert torch.equal(probs, expected)
+
+
+@torch.inference_mode()
+def test_draft_residual_renormalizes_every_row_out_of_place():
+    """Draft-probability chain verify reads the out-of-place renorm.
+
+    Its residual draw needs every row normalized by the renorm, so rows that
+    cut nothing are rewritten as well, with the ordinary softmax.
+    """
+    temperatures, top_ks, top_ps = _filters()
+    logits = _logits(seed=5)
+    probs = verify_target_probabilities(
+        logits,
+        temperatures=temperatures,
+        top_ks=top_ks,
+        top_ps=top_ps,
+        bitwise_envelope=False,
+        draft_residual=True,
+    )
+    expected = fused_topk_topp_renorm(
+        softmax(logits, temperature=temperatures),
+        top_ks,
+        top_ps,
+        in_place_skip=False,
+    )
+    assert torch.equal(probs, expected)
+
+
+@torch.inference_mode()
+def test_sub_tile_vocabulary_takes_the_generic_filter():
+    """A vocabulary under the fused radix tile keeps every row normalized.
+
+    Each row sums to one, top-k 32 keeps at least 32 tokens (BF16 ties may
+    add more), and greedy rows are one-hot at their largest logit.
+    """
+    temperatures, top_ks, top_ps = _filters()
+    vocab = 512
+    logits = _logits(seed=6)[:, :vocab].contiguous()
+    probs = verify_target_probabilities(
+        logits,
+        temperatures=temperatures,
+        top_ks=top_ks,
+        top_ps=top_ps,
+        bitwise_envelope=False,
+        draft_residual=False,
+    )
+    torch.testing.assert_close(
+        probs.sum(dim=-1), torch.ones(7, device="cuda"), rtol=0, atol=1e-5
+    )
+    assert int((probs[3] > 0).sum()) >= 32
+    greedy = top_ks == 1
+    assert probs[greedy].argmax(dim=-1).tolist() == [7, 10]
+    torch.testing.assert_close(
+        probs[greedy].amax(dim=-1), torch.ones(2, device="cuda"), rtol=0, atol=1e-6
+    )
 
 
 @torch.inference_mode()
@@ -166,6 +229,7 @@ def test_graph_replay_follows_each_rows_filters():
             top_ks=top_ks,
             top_ps=top_ps,
             bitwise_envelope=False,
+            draft_residual=False,
         )
 
     stream = torch.cuda.Stream()

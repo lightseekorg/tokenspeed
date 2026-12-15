@@ -655,13 +655,20 @@ row, keeping all cluster barriers on a uniform branch.
 
 FlashInfer chain, block and synthetic verification read target rows that the
 softmax and the fused Top-K/Top-P renorm produce. Under a bitwise envelope the
-renorm runs out of place and rewrites every row with its apply stage's FP32
-reduction, including rows that cut nothing, so those rows keep their earlier
-rounding. Other envelopes renormalize in place: only rows that cut are read
-and rewritten, a row that cuts nothing keeps its softmax values, and a greedy
-row is written one-hot at the lowest index of its largest logit
-(`greedy_one_hot`). Both forms work row by row, so neither depends on the
-batch.
+batch-invariant softmax keeps one row's reduction order at every batch size,
+and the renorm runs out of place, rewriting every row with its apply stage's
+FP32 normalization, including rows that cut nothing. Chain verification
+against recorded draft probabilities keeps the out-of-place renorm too: the
+CUDA chain kernel draws a rejected token from `max(p - q, 0)` and has no target
+fallback when rounding leaves that residual without mass. Elsewhere the renorm
+runs in place: only rows that cut are read and rewritten, a row that cuts
+nothing keeps its softmax values, and a greedy row is written one-hot at the
+lowest index of its largest logit (`greedy_one_hot`).
+
+Outside the bitwise envelopes the ordinary softmax changes its FP32 reduction
+order with the row count for vocabularies of 24,576 tokens or more, so those
+target rows are not batch invariant; the top-k, top-p and greedy filters still
+apply to each row independently.
 
 Accepted stop tokens and length limits are applied on the device before
 recurrent-state commit and accepted-frontier updates. Ascend uses the same
