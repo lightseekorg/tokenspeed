@@ -2051,10 +2051,15 @@ class ServerArgs:
                     else ""
                 )
             )
-        if attn.has_dp and self.mapping.lm_head.has_tp and self.dp_sampling:
+        if (
+            self.dp_sampling
+            and attn.has_dp
+            and self.mapping.lm_head.has_tp
+            and self.mapping.lm_head.tp_size != attn.tp_size
+        ):
             raise ValueError(
-                "--lm-head-tp-size > 1 under attention DP transposes the logits "
-                "back to each rank's own rows and cannot combine with --dp-sampling"
+                "--dp-sampling requires a sharded LM head to use the "
+                "same TP group as attention"
             )
 
     def validate_tp_batch_invariant_weights(
@@ -6027,7 +6032,7 @@ class ServerArgs:
             "for correctness evaluation. Selects the synthetic rejection method. "
             "Requires --sampling-backend greedy or sonic (or flashinfer with "
             "--enable-speculative-sampling for sampled drafts) without "
-            "--dp-sampling or --enable-output-logprobs. Unset disables it.",
+            "--enable-output-logprobs. Unset disables it.",
         )
         parser.add_argument(
             "--enable-speculative-sampling",
@@ -6464,9 +6469,9 @@ class ServerArgs:
             type=int,
             default=ServerArgs.lm_head_tp_size,
             help="Vocab-shard the LM head over this many contiguous ranks. "
-            "Under attention DP the default 1 "
-            "keeps the head replicated; a wider group gathers distinct DP rows "
-            "before the logits GEMM and transposes the vocab shards back. "
+            "Under attention DP the default 1 keeps the head replicated. "
+            "A sharded head supports --dp-sampling when its TP group matches "
+            "the attention TP group. "
             "Without attention DP it must equal the attention TP size.",
         )
         parser.add_argument(
