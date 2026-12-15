@@ -751,7 +751,7 @@ def _make_s0_tmap(state: cute.Tensor):
 
 def _tma_s0_f32_supported(checkpoint_state: torch.Tensor) -> bool:
     """Whether checkpoint_state meets Blackwell 4D TMA 16B alignment and stride bounds."""
-    if checkpoint_state.dtype != torch.float32:
+    if checkpoint_state.dtype != torch.float32 or checkpoint_state.ndim != 4:
         return False
     s0, s1, s2, s3 = checkpoint_state.stride()
     return (
@@ -3806,6 +3806,7 @@ def recoverssm_verify_supported(
     return (
         all(x.dtype == torch.bfloat16 for x in rows)
         # The split verify kernel also uses a signed 32-bit page extent.
+        and checkpoint_state.ndim == 4
         and checkpoint_state.shape[0] < (1 << 31)
         and checkpoint_state.dtype in (torch.float32, torch.bfloat16)
         and correction_cache.dtype == torch.float32

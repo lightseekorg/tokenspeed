@@ -54,6 +54,8 @@ from kda_fused_verify_helpers import (  # noqa: E402
 )
 from kda_retained_reference import (  # noqa: E402
     prepare_history,
+    publish,
+    retained_slot_state,
     snapshot,
 )
 from tokenspeed_kernel.ops.activation.triton import (  # noqa: E402
@@ -1094,3 +1096,294 @@ def test_padding_rows_beside_live_slot_zero_touch_no_ring_row(batch, window, ove
         ring[4, 3 : 3 + window, : 3 * WIDTH], x["mixed_qkv"][4 * window : 5 * window]
     )
     assert (out[0, window : 4 * window] == 0).all()
+
+
+def _pitched_state_pool(pool, *, pad, offset):
+    """Keep each value-major tile dense, with gaps between heads and pages."""
+    pages, heads, values, keys = pool.shape
+    head_stride = values * keys + pad
+    page_stride = heads * head_stride + pad
+    storage = pool.new_full((pages * page_stride + offset,), -7.0)
+    view = storage.as_strided(pool.shape, (page_stride, head_stride, keys, 1), offset)
+    return view.copy_(pool), storage
+
+
+def test_fp32_window_replays_published_prefixes_on_pitched_pages():
+    """Odd-16B pitched FP32 pages reuse one compiled kernel across CUDA Graph replays."""
+    window, capacity = 6, 18
+
+    def case(batch):
+        x = _inputs(batch, window, seed=600 + batch)
+        pages = x["state_pool"].shape[0]
+        indices = torch.arange(1, batch + 1, device="cuda", dtype=torch.int32)
+        indices[:5] = indices.new_tensor([pages - 1, 0, -1, pages, 1])
+        x["state_indices"] = indices
+        return x
+
+    # Same whole-head grid bucket, different batch, page count and pitches.
+    # Four FP32 elements give 16-byte alignment, even at odd multiples of four.
+    warm = case(48)
+    warm["state_pool"], _ = _pitched_state_pool(warm["state_pool"], pad=4, offset=4)
+    warm_records, _ = _packed_records(warm, capacity, 0)
+    run_verify(warm, warm_records, make_output_norm(warm, torch.bfloat16))
+
+    x = case(49)
+    pool, storage = _pitched_state_pool(x["state_pool"], pad=12, offset=4)
+    pitched = dict(x, state_pool=pool)
+    before, conv = storage.clone(), x["conv_states"].clone()
+    norm = make_output_norm(x, torch.bfloat16)
+    records, buffers = _packed_records(x, capacity, window)
+    reference, expected = _packed_records(x, capacity, window)
+    state = retained_slot_state(records.history)
+    target = retained_slot_state(reference.history)
+    state[::2, 0] = 0
+    target.copy_(state)
+    graph = torch.cuda.CUDAGraph()
+    with assert_no_cute_compile(), torch.cuda.graph(graph):
+        out = run_verify(pitched, records, norm, prepare=False)
+
+    def check_replay():
+        ready_records(pitched, records)
+        graph.replay()
+        _assert_same_bytes(state, target)
+        eager = run_verify(x, reference, norm)
+        _assert_same_bytes(out, eager)
+        for got, want in zip(buffers, expected, strict=True):
+            _assert_same_bytes(got, want)
+        _assert_same_bytes(storage, before)
+        _assert_same_bytes(x["conv_states"], conv)
+
+    check_replay()
+    pages = x["state_indices"]
+    take = torch.arange(pages.numel(), device="cuda", dtype=torch.int32) % window + 1
+    publish(
+        records.history,
+        pool,
+        pages,
+        records.query_start_loc,
+        take,
+        width=window,
+        qkv_ring=records.qkv_ring,
+        conv=x["conv_states"],
+    )
+    live = ((pages > 0) & (pages < pool.shape[0])).nonzero().flatten()
+    target[live, 0] += take[live]
+    target[live, 1] = (3 + take[live]) % (window + 3) + 1
+    _assert_same_bytes(state, target)
+
+    x["mixed_qkv"].neg_()
+    pages.copy_(pages.roll(1))
+    for history in (records.history, reference.history):
+        history.record_slots.copy_(history.record_slots.roll(1))
+    check_replay()
+
+
+def test_fp32_tensor_product_wide_outer_stride_falls_back_to_cp_async():
+    """A 16B-aligned outer stride past the TMA limit uses the 4-tile cp.async fallback."""
+    if not current_platform().is_blackwell:
+        pytest.skip("requires Blackwell FP32 tensor-core verify path")
+    device = torch.device("cuda", torch.cuda.current_device())
+    window, capacity, history_length = 6, 18, 9
+    # Enough single-head requests to select whole-head tiles naturally on any Blackwell SM count.
+    batch = max(97, torch.cuda.get_device_properties(device).multi_processor_count + 8)
+    tile = window_kernel._window_value_tile_rows(batch, 1, window, device)
+    assert tile == DIM
+    assert window_kernel._multiplies_on_tensor_cores(
+        tile, window, capacity, True, torch.float32
+    )
+
+    gen = torch.Generator(device=device).manual_seed(618)
+    dense = torch.randn(batch + 1, 1, DIM, DIM, device=device, generator=gen) * 0.03
+    wide = dense.as_strided(dense.shape, (DIM * DIM, 1 << 38, DIM, 1))
+    assert recoverssm_kernel._tma_s0_f32_supported(dense)
+    assert not recoverssm_kernel._tma_s0_f32_supported(wide)
+
+    pages = torch.arange(1, batch + 1, device=device, dtype=torch.int64)
+    starts = torch.arange(batch + 1, device=device, dtype=torch.int32) * window
+    qkv = (
+        torch.randn(batch * window, 3 * DIM, device=device, generator=gen) * 0.5
+    ).bfloat16()
+    weights = (torch.randn(3 * DIM, 4, device=device, generator=gen) * 0.5).bfloat16()
+    f_a = (
+        torch.randn(batch * window, RANK, device=device, generator=gen) * 0.5
+    ).bfloat16()
+    f_b = (torch.randn(DIM, RANK, device=device, generator=gen) * 0.1).bfloat16()
+    beta = torch.randn(batch * window, 1, device=device, generator=gen).bfloat16()
+    a_log = torch.randn(1, device=device, generator=gen) * 0.5
+    dt_bias = torch.randn(DIM, device=device, generator=gen) * 0.5
+    init = torch.full((3, batch, 1, capacity, DIM), -7.0, device=device)
+    init[0, :, :, :history_length] = (
+        torch.randn(batch, 1, history_length, DIM, device=device, generator=gen) * 0.02
+    )
+    init[1, :, :, :history_length] = F.normalize(
+        torch.randn(batch, 1, history_length, DIM, device=device, generator=gen), dim=-1
+    )
+    init[2, :, :, :history_length] = 0.7 + 0.25 * torch.rand(
+        batch, 1, history_length, DIM, device=device, generator=gen
+    )
+
+    def run(state):
+        fields = [x.clone() for x in init]
+        length = torch.full(
+            (batch, 1), history_length, device=device, dtype=torch.int32
+        )
+        hist = KdaRetainedHistory(*fields, length, pages, pages - 1)
+        rows = torch.zeros(
+            (batch, window + 3, 3 * DIM), device=device, dtype=torch.bfloat16
+        )
+        ring = KdaQkvRing(
+            rows, torch.full((batch,), 3, device=device, dtype=torch.int32)
+        )
+        out = torch.empty((batch * window, DIM), device=device, dtype=torch.bfloat16)
+        assert window_kernel.fused_verify_window_supported(
+            qkv,
+            weights,
+            ring,
+            f_a,
+            f_b,
+            beta,
+            a_log,
+            dt_bias,
+            state,
+            hist,
+            starts,
+            pages,
+            1,
+            DIM,
+            window,
+            -5.0,
+        )
+        window_kernel.fused_verify_window(
+            qkv,
+            weights,
+            ring,
+            f_a,
+            f_b,
+            beta,
+            a_log,
+            dt_bias,
+            -5.0,
+            state,
+            hist,
+            starts,
+            pages,
+            1,
+            DIM,
+            window,
+            out,
+            None,
+        )
+        return (out, *fields, rows)
+
+    for got, want in zip(run(wide), run(dense), strict=True):
+        _assert_same_bytes(got, want)
+
+
+def test_oversized_and_malformed_page_pools_reject_cute_verify():
+    """Pools with >= 2**31 pages or wrong rank reject CuTe verify and route oversized pools to Triton."""
+    window, capacity, history_length = 6, 18, 6
+    x = _inputs(4, window, seed=620)
+    ref_pool = x["state_pool"][:2].clone()
+    ref_conv = x["conv_states"][:2].clone()
+    ref_x = dict(
+        x,
+        state_pool=ref_pool,
+        conv_states=ref_conv,
+        state_indices=torch.tensor([1, 0, -1, 1], device="cuda", dtype=torch.int32),
+    )
+    expected = _split(ref_x, capacity, history_length=history_length)
+
+    max_pages = 1 << 31
+    physical = ref_pool[1:2].clone()
+    physical_before = physical.clone()
+    conv_backing = ref_conv[1:2].clone()
+    conv_before = conv_backing.clone()
+    huge = physical.expand(max_pages, HEADS, DIM, DIM)
+    huge_conv = conv_backing.expand(max_pages, *ref_conv.shape[1:])
+    huge_x = dict(
+        x,
+        state_pool=huge,
+        conv_states=huge_conv,
+        state_indices=torch.tensor(
+            [max_pages - 1, 0, -1, 1], device="cuda", dtype=torch.int32
+        ),
+    )
+    records, buffers = make_records(
+        huge_x, capacity=capacity, history_length=history_length
+    )
+    ready_records(huge_x, records)
+
+    scalar = torch.zeros((), device="cuda", dtype=torch.float32)
+    assert not recoverssm_kernel._tma_s0_f32_supported(scalar)
+
+    base_args = (
+        huge_x["mixed_qkv"],
+        huge_x["conv_weights"],
+        records.qkv_ring,
+        huge_x["f_a_out"],
+        huge_x["f_b_weight"],
+        huge_x["beta_logits"],
+        huge_x["A_log"],
+        huge_x["dt_bias"],
+    )
+    tail_args = (
+        records.history,
+        huge_x["query_start_loc"],
+        huge_x["state_indices"],
+        HEADS,
+        DIM,
+        window,
+        huge_x["lower_bound"],
+    )
+    assert window_kernel.fused_verify_window_supported(
+        *base_args, huge[: max_pages - 1], *tail_args
+    )
+    assert not window_kernel.fused_verify_window_supported(*base_args, huge, *tail_args)
+    assert not window_kernel.fused_verify_window_supported(
+        *base_args, scalar, *tail_args
+    )
+
+    dummy = torch.zeros(1, 4 * window, HEADS, DIM, device="cuda", dtype=torch.bfloat16)
+    split_head = (
+        dummy,
+        dummy,
+        dummy,
+        dummy,
+        huge_x["beta_logits"],
+        huge_x["A_log"],
+        huge_x["dt_bias"],
+    )
+    split_tail = (
+        records.history,
+        huge_x["query_start_loc"],
+        huge_x["state_indices"],
+        window,
+        huge_x["lower_bound"],
+        dummy,
+    )
+    assert recoverssm_kernel.recoverssm_verify_supported(
+        *split_head, huge[: max_pages - 1], *split_tail
+    )
+    assert not recoverssm_kernel.recoverssm_verify_supported(
+        *split_head, huge, *split_tail
+    )
+    assert not recoverssm_kernel.recoverssm_verify_supported(
+        *split_head, scalar, *split_tail
+    )
+
+    out = torch.empty((4 * window, WIDTH), device="cuda", dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="cannot address"):
+        window_kernel.fused_verify_window(
+            *base_args,
+            huge_x["lower_bound"],
+            huge,
+            *tail_args[:-1],
+            out,
+            None,
+            _validated=False,
+        )
+
+    actual_out = run_verify(huge_x, records, None, prepare=False)
+    _assert_matches(huge_x, expected, (actual_out, buffers), capacity, False)
+    _assert_same_bytes(physical, physical_before)
+    _assert_same_bytes(conv_backing, conv_before)

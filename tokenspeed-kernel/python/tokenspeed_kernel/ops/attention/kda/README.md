@@ -204,15 +204,15 @@ baseline rounding semantics and AMD's launch policy.
 The core CuTe window solver keeps main's chunked equations, compensated gate
 prefix sums, value tiles and clustered producer sharing. Tiles that split a
 head project the gate on CUDA cores from `f_b` rows staged in shared memory; a
-whole-head (128-row) tile projects it on BF16 tensor cores from `f_b` fragments
-held in registers, which keeps its footprint at two CTAs per SM. Bounded windows with
+non-TMA-gate whole-head (128-row) tile projects it on BF16 tensor cores from
+`f_b` fragments held in registers, which keeps non-streaming paths at two CTAs per SM. Bounded windows with
 `window * abs(lower_bound) <= 48` form pairwise products through factored rows;
 other windows sum intermediate gates directly so a large early gate cannot
 erase later decay. Runtime counts and arena strides remain runtime values in
-compiled launch interfaces. The window and split cores load
-the live page's base tile with one bulk copy. On 128-row value tiles with room
-for retained records, threads start loading the accepted records with the CTA
-and skip the L2 prefetch. On 64-row value tiles with packed records, the fused
+compiled launch interfaces. For non-`tensor_product` FP32 tiles, the window and split cores load the live
+page's base tile with one bulk copy, and non-TMEM 128-row value tiles with room
+for retained records start loading the accepted records with the CTA and skip
+the L2 prefetch. On 64-row value tiles with packed records, the fused
 window kernel instead bulk-copies each record's key, decay and its tile's U
 into shared memory when the grid holds at most one CTA per SM and the CTA's
 footprint with the copy region fits the device's opt-in shared memory per

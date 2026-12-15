@@ -2926,6 +2926,7 @@ def fused_verify_window_supported(
     rows = qkv_ring.rows
     return (
         2 <= window <= MAX_WINDOW
+        and checkpoint_state.ndim == 4
         and checkpoint_state.shape[0] < (1 << 31)
         and qkv_ring.window == window
         and retained_history.correction.shape[2] >= window
