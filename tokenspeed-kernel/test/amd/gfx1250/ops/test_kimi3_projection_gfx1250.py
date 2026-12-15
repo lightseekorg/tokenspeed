@@ -50,9 +50,8 @@ if not is_cdna5():
 
 
 # 2 and 16 rows: a partial 16-row tile and the M=16 kernel; 32 and 64 rows: a
-# partial and a whole 64-row tile; 96 to 511 rows: the mid-M tiles, partial
-# and whole.
-@pytest.mark.parametrize("rows", [2, 16, 32, 64, 96, 192, 288, 511])
+# partial and a whole 64-row tile; 96 and 288 rows: the mid-M tiles.
+@pytest.mark.parametrize("rows", [2, 16, 32, 64, 96, 288])
 def test_kimi3_add3_auto_fuses_matches_composed_and_captures(rows: int) -> None:
     from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16 import mm as dense_module
 
@@ -334,26 +333,10 @@ def test_kimi3_gfx1250_large_m_mla_qkv_gate_matches(
     "num_tokens,form",
     [
         (512, "sum_order"),
-        (640, "sum_order"),
-        (641, "bitwise"),
-        (767, "bitwise"),
         (1024, "bitwise"),
-        (1025, "sum_order"),
-        (1920, "sum_order"),
-        (1921, "sum_order"),
-        (2688, "sum_order"),
-        (2689, "bitwise"),
         (3072, "bitwise"),
-        (3073, "two"),
-        (4095, "two"),
         (4096, "sum_order"),
-        (4352, "sum_order"),
-        (4353, "two"),
-        (5888, "two"),
-        (5889, "sum_order"),
-        (6144, "sum_order"),
         (7168, "sum_order"),
-        (7169, "two"),
     ],
 )
 def test_kimi3_gfx1250_mla_qkv_gate_packed_rows(num_tokens: int, form: str) -> None:

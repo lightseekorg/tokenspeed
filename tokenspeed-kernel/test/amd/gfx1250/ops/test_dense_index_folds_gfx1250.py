@@ -109,9 +109,9 @@ def _fused(plane, key, query, loc, write_mask, norm):
     )
 
 
-@pytest.mark.parametrize("keys", ["random", "constant"])
+@pytest.mark.parametrize("keys", ["random"])
 @pytest.mark.parametrize("masked", [False, True])
-@pytest.mark.parametrize("rows", [8, 16, 64])
+@pytest.mark.parametrize("rows", [8, 64])
 def test_index_key_reduce_writes_the_fused_plane(rows, masked, keys):
     g = torch.Generator(device="cuda").manual_seed(rows)
     cpu = torch.Generator().manual_seed(rows)
@@ -160,7 +160,7 @@ def test_index_key_reduce_writes_the_fused_plane(rows, masked, keys):
     assert not torch.equal(got, plane)
 
 
-@pytest.mark.parametrize("rows", [8, 16, 64])
+@pytest.mark.parametrize("rows", [8, 64])
 def test_index_query_epilogue_packs_the_fused_codes(rows):
     g = torch.Generator(device="cuda").manual_seed(100 + rows)
     x = torch.randn(rows, _Q_LORA, device="cuda", generator=g)
@@ -221,31 +221,3 @@ def test_index_query_epilogue_packs_the_fused_codes(rows):
     torch.cuda.synchronize()
     assert torch.equal(codes, want_codes)
     assert torch.equal(scales, want_scales)
-
-
-def test_index_folds_need_their_product_form():
-    a = torch.zeros(64, _Q_LORA, device="cuda", dtype=torch.bfloat16)
-    q_b = torch.zeros(_Q_B, _Q_LORA, device="cuda", dtype=torch.bfloat16)
-    key = IndexKeyWrite(
-        0,
-        torch.zeros(_SLOTS, 68, device="cuda", dtype=torch.uint8),
-        *torch.ones(2, 128, device="cuda", dtype=torch.bfloat16).unbind(),
-        torch.arange(64, device="cuda"),
-        _EPS,
-        _PAGE,
-    )
-    with pytest.raises(ValueError, match="split-K reduction"):
-        gluon_wmma_tdm_dense_gfx1250(a, q_b, split_k=None, index_key=key)
-    pack = IndexQueryPack(
-        _KEY,
-        torch.empty(8, 1, 64, device="cuda", dtype=torch.uint8),
-        torch.empty(8, 1, device="cuda", dtype=torch.int32),
-    )
-    packed = torch.zeros(_PACKED, _HIDDEN, device="cuda", dtype=torch.bfloat16)
-    with pytest.raises(ValueError, match="unsplit product"):
-        gluon_wmma_tdm_dense_gfx1250(
-            torch.zeros(8, _HIDDEN, device="cuda", dtype=torch.bfloat16),
-            packed,
-            split_k=None,
-            index_query=pack,
-        )

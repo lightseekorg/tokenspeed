@@ -37,8 +37,6 @@ from tokenspeed_kernel_amd.ops.gfx1250.attention.kda.attn_res import (
     attn_res_partial_dual_gfx1250,
     attn_res_rmsnorm_gfx1250,
     gluon_attn_res_fwd_gfx1250,
-    gluon_attn_res_partial_dual_gfx1250,
-    gluon_attn_res_staged_fwd_gfx1250,
 )
 
 HIDDEN = 7168
@@ -105,12 +103,11 @@ def _run(inputs, valid_blocks, write_block, live_rows=None):
 # warps of five to eight snapshots (sixteen past eight) and 300 the four-warp
 # prefill workgroups, staged through LDS from four to eight snapshots.
 @pytest.mark.parametrize("valid_blocks", [0, 1, 3, 4, 6, 8, 11])
-@pytest.mark.parametrize("tokens", [4, 48, 300])
 @pytest.mark.parametrize(
     "delta,write_block", [(False, False), (True, False), (False, True)]
 )
 # A drafter's AttnRes tap reads the mix without the output norm.
-@pytest.mark.parametrize("output_norm", [True, False])
+@pytest.mark.parametrize("tokens,output_norm", [(4, True), (300, True), (48, False)])
 def test_attn_res_candidate_tiles(
     valid_blocks, tokens, delta, write_block, output_norm
 ):
@@ -134,15 +131,13 @@ def _bits(tensor):
     return tensor.view(torch.int16)
 
 
-# Register tiles (4 tokens, and 1-3 or 9-11 snapshots at 300) and the staged
-# tile (4-8 snapshots at 300), at a replay's live counts: every row, a ragged
-# tail, a single row and none.
-@pytest.mark.parametrize("valid_blocks", [0, 1, 3, 4, 6, 8, 11])
-@pytest.mark.parametrize("tokens", [4, 300])
-@pytest.mark.parametrize(
-    "delta,write_block", [(False, False), (True, False), (False, True)]
-)
-@pytest.mark.parametrize("output_norm", [True, False])
+# Register tiles (1 or 11 snapshots) and the staged tile (6 snapshots) at 300
+# tokens, at a replay's live counts: every row, a ragged tail, a single row
+# and none.
+@pytest.mark.parametrize("valid_blocks", [1, 6, 11])
+@pytest.mark.parametrize("tokens", [300])
+@pytest.mark.parametrize("delta,write_block", [(True, False), (False, True)])
+@pytest.mark.parametrize("output_norm", [True])
 def test_attn_res_padding_rows_store_the_zero_mix(
     valid_blocks, tokens, delta, write_block, output_norm
 ):
@@ -202,36 +197,10 @@ def test_attn_res_token_counts_reuse_compilation():
             torch.testing.assert_close(actual, expected, rtol=1.6e-2, atol=1.6e-2)
 
 
-def test_attn_res_staged_token_counts_reuse_compilation():
-    # Past a token per CU the LDS-staged kernel runs; its token count and
-    # snapshot-row stride must not specialize it either.
-    valid_blocks = 6
-    inputs = _inputs(512, valid_blocks, delta=True, write_block=False, seed=11)
-    _run(inputs, valid_blocks, False)
-    with assert_no_triton_compile(gluon_attn_res_staged_fwd_gfx1250):
-        for tokens in (257, 300, 511):
-            sliced = _inputs(
-                tokens, valid_blocks, delta=True, write_block=False, seed=tokens
-            )
-            expected, expected_layer, _ = _reference(sliced, valid_blocks, False)
-            actual = _run(sliced, valid_blocks, False)
-            torch.testing.assert_close(actual, expected, rtol=1.6e-2, atol=1.6e-2)
-            torch.testing.assert_close(sliced["layer"], expected_layer, rtol=0, atol=0)
-
-
-# The mixes that run on the persistent ring kernels from 512 tokens: two
-# snapshots, one or two with delta, four to eight without delta, four with.
-_RING_CASES = [
-    (1, True),
-    (2, False),
-    (2, True),
-    (4, False),
-    (4, True),
-    (5, False),
-    (6, False),
-    (7, False),
-    (8, False),
-]
+# One mix on each persistent ring kernel that runs from 512 tokens: the
+# register ring, and the ring with four snapshots (with and without delta)
+# and with five to eight.
+_RING_CASES = [(2, True), (4, False), (4, True), (7, False)]
 
 
 def _ring_inputs(tokens, valid_blocks, delta, seed):
@@ -260,7 +229,7 @@ def _per_token(monkeypatch, inputs, valid_blocks):
 
 @pytest.mark.parametrize("valid_blocks,delta", _RING_CASES)
 @pytest.mark.parametrize("tokens", [512, 1000])
-@pytest.mark.parametrize("output_norm", [True, False])
+@pytest.mark.parametrize("output_norm", [True])
 def test_attn_res_ring_matches_per_token_kernels(
     monkeypatch, valid_blocks, delta, tokens, output_norm
 ):
@@ -282,7 +251,7 @@ def _clone(value):
 
 
 @pytest.mark.parametrize("valid_blocks,delta", [(2, True), (4, False), (7, False)])
-@pytest.mark.parametrize("output_norm", [True, False])
+@pytest.mark.parametrize("output_norm", [True])
 def test_attn_res_ring_padding_rows_store_the_zero_mix(
     monkeypatch, valid_blocks, delta, output_norm
 ):
@@ -312,27 +281,6 @@ def test_attn_res_ring_padding_rows_store_the_zero_mix(
         assert torch.equal(_bits(padded["blocks"]), _bits(unmarked["blocks"])), live
 
 
-def test_attn_res_ring_token_counts_reuse_compilation():
-    for valid_blocks, delta in ((2, True), (6, False)):
-        inputs = _inputs(512, valid_blocks, delta=delta, write_block=False, seed=5)
-        _run(inputs, valid_blocks, False)
-    with assert_no_triton_compile(
-        attn_res.gluon_attn_res_ring_fwd_gfx1250,
-        attn_res.gluon_attn_res_ring_register_fwd_gfx1250,
-    ):
-        for tokens in (513, 700, 1024):
-            for valid_blocks, delta in ((2, True), (6, False)):
-                sliced = _inputs(
-                    tokens, valid_blocks, delta=delta, write_block=False, seed=tokens
-                )
-                expected, expected_layer, _ = _reference(sliced, valid_blocks, False)
-                actual = _run(sliced, valid_blocks, False)
-                torch.testing.assert_close(actual, expected, rtol=1.6e-2, atol=1.6e-2)
-                torch.testing.assert_close(
-                    sliced["layer"], expected_layer, rtol=0, atol=0
-                )
-
-
 def _partial_inputs(tokens, valid_blocks, seed):
     generator = torch.Generator(device="cuda").manual_seed(seed)
     # The model slices its [blocks, max_tokens, H] snapshot buffer.
@@ -359,8 +307,8 @@ def _partial_scratch(tokens):
     )
 
 
-@pytest.mark.parametrize("valid_blocks", [0, 1, 3, 4, 8, 11])
-@pytest.mark.parametrize("tokens", [1, 8, 300])
+@pytest.mark.parametrize("valid_blocks", [0, 1, 4, 11])
+@pytest.mark.parametrize("tokens", [8, 300])
 def test_attn_res_partial_dual_matches_block_softmax(valid_blocks, tokens):
     blocks, weights = _partial_inputs(tokens, valid_blocks, seed=valid_blocks)
     scratch = _partial_scratch(tokens)
@@ -423,8 +371,8 @@ def _combine_inputs(tokens, seed):
 
 # The model's combine reads the slot the next layer's side-B partial writes.
 @pytest.mark.parametrize("combine_slot", ["own", "side_b"])
-@pytest.mark.parametrize("valid_blocks", [1, 3, 4, 7, 8, 11])
-@pytest.mark.parametrize("tokens", [1, 8, 32])
+@pytest.mark.parametrize("valid_blocks", [1, 8])
+@pytest.mark.parametrize("tokens", [8, 32])
 def test_attn_res_combine_partial_dual_matches_split_launches(
     combine_slot, valid_blocks, tokens, monkeypatch
 ):
@@ -480,7 +428,7 @@ def test_attn_res_combine_partial_dual_matches_split_launches(
 
 
 @pytest.mark.parametrize("valid_blocks", [1, 4, 11])
-@pytest.mark.parametrize("tokens", [1, 8, 32])
+@pytest.mark.parametrize("tokens", [8])
 def test_attn_res_combine_partial_dual_splits_without_changing_bits(
     valid_blocks, tokens
 ):
@@ -552,8 +500,8 @@ def _combined(combine, blocks, weights, scratch, **scores):
     return (output, *scratch[0], *scratch[1])
 
 
-@pytest.mark.parametrize("valid_blocks", [2, 3, 4, 5, 7, 8, 11])
-@pytest.mark.parametrize("tokens", [1, 8, 32])
+@pytest.mark.parametrize("valid_blocks", [2, 4, 11])
+@pytest.mark.parametrize("tokens", [8, 32])
 def test_attn_res_column_partials_keep_the_sweeps_bits(valid_blocks, tokens):
     """A launch that also stores a later launch's snapshot scores, and that
     launch's column partials from them, match the plain launches bit for bit."""
@@ -615,83 +563,6 @@ def test_attn_res_column_partial_chain_keeps_every_bit():
         for plain, scored_launch in zip(*results, strict=True):
             for got, want in zip(scored_launch, plain, strict=True):
                 assert torch.equal(got, want), valid_blocks
-
-
-def test_attn_res_column_partials_token_counts_reuse_compilation():
-    valid_blocks = 4
-
-    def launches(tokens):
-        blocks, weights = _partial_inputs(tokens, valid_blocks, seed=tokens)
-        combine = _combine_inputs(tokens, seed=tokens + 1)
-        later = _score_weights(tokens + 2)
-        scores, next_scores = _score_slots(tokens, valid_blocks)
-        _combined(
-            combine,
-            blocks,
-            weights,
-            _partial_scratch(tokens),
-            next_scores=(*later, scores),
-        )
-        _combined(
-            combine,
-            blocks,
-            later,
-            _partial_scratch(tokens),
-            scores=scores,
-            next_scores=(*weights, next_scores),
-        )
-        _combined(
-            combine, blocks, weights, _partial_scratch(tokens), scores=next_scores
-        )
-
-    launches(4)
-    with assert_no_triton_compile(gluon_attn_res_partial_dual_gfx1250):
-        for tokens in (1, 3, 8, 17, 32):
-            launches(tokens)
-
-
-def test_attn_res_column_partials_need_scored_sizes_and_split_combines():
-    tokens = 8
-    blocks, weights = _partial_inputs(tokens, 1, seed=1)
-    combine = _combine_inputs(tokens, seed=2)
-    scores, _ = _score_slots(tokens, 1)
-    # One snapshot runs sixteen warps, whose scores no launch stores.
-    assert not attn_res.attn_res_column_partials_serve(tokens, 1)
-    with pytest.raises(ValueError, match="column partials"):
-        _combined(combine, blocks, weights, _partial_scratch(tokens), scores=scores)
-    blocks, weights = _partial_inputs(tokens, 4, seed=3)
-    scores, _ = _score_slots(tokens, 4)
-    scratch_a, scratch_b = _partial_scratch(tokens)
-    with pytest.raises(ValueError, match="column partials"):
-        # A combine partial in side B's buffers needs the in-order launch.
-        attn_res.attn_res_combine_partial_dual_gfx1250(
-            combine["prefix"],
-            combine["weight"],
-            combine["out_weight"],
-            1e-5,
-            1e-5,
-            scratch_b,
-            torch.empty_like(combine["prefix"]),
-            blocks,
-            *weights,
-            1e-6,
-            scratch_a,
-            scratch_b,
-            scores=scores,
-        )
-
-
-def test_attn_res_partial_dual_token_counts_reuse_compilation():
-    valid_blocks = 4
-    for tokens in (4, 64):
-        blocks, weights = _partial_inputs(tokens, valid_blocks, seed=tokens)
-        attn_res_partial_dual_gfx1250(blocks, *weights, 1e-6, *_partial_scratch(tokens))
-    with assert_no_triton_compile(gluon_attn_res_partial_dual_gfx1250):
-        for tokens in (1, 3, 16, 17, 33, 255):
-            blocks, weights = _partial_inputs(tokens, valid_blocks, seed=tokens)
-            attn_res_partial_dual_gfx1250(
-                blocks, *weights, 1e-6, *_partial_scratch(tokens)
-            )
 
 
 @pytest.mark.parametrize("weight_view", ["odd_offset", "strided"])

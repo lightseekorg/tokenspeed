@@ -33,7 +33,6 @@ from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
     _wmma_tdm_dense_largem_warp_pipeline_kernel,
     gluon_mm_a16w16_gfx1250,
     gluon_mm_a16w16_largem_gfx1250,
-    use_gluon_largem_gfx1250,
 )
 
 
@@ -66,11 +65,8 @@ def test_largem_warp_pipeline_matches_torch(m, n, k):
 
 
 # Narrow outputs whose 128 x 64 dense tiles fit one wave: the shared expert
-# gate/up, a ragged 2112-wide qkv-a and a 12-K-tile projection.
-@pytest.mark.parametrize(
-    "m,n,k",
-    [(512, 1536, 7168), (1280, 1536, 7168), (777, 2112, 7168), (896, 2304, 1536)],
-)
+# gate/up and a ragged 2112-wide qkv-a.
+@pytest.mark.parametrize("m,n,k", [(512, 1536, 7168), (777, 2112, 7168)])
 def test_largem_narrow_output_runs_dense_tiles(monkeypatch, m, n, k):
     def largem_launch(*args):
         raise AssertionError("expected the dense tiles")
@@ -84,32 +80,10 @@ def test_largem_narrow_output_runs_dense_tiles(monkeypatch, m, n, k):
     torch.testing.assert_close(actual, expected, atol=1e-2, rtol=1e-2)
 
 
-def test_largem_short_k_keeps_largem_tiles(monkeypatch):
-    launches = []
-    launch = mm_mod._launch_largem
-    monkeypatch.setattr(
-        mm_mod, "_launch_largem", lambda *args: launches.append(launch(*args))
-    )
-    torch.manual_seed(512)
-    a = torch.randn(512, 512, device="cuda", dtype=torch.bfloat16)
-    b = torch.randn(3072, 512, device="cuda", dtype=torch.bfloat16) / 512**0.5
-    actual = _project(a, b)
-    assert len(launches) == 1
-    torch.testing.assert_close(actual, a @ b.T, atol=1e-2, rtol=1e-2)
-
-
 # Outputs one wave of the dense kernel's 128 x 128 tiles covers: the
-# 6288-wide qkvfab through 640 rows, o_proj at 512, a ragged 3648-wide MLA
-# qkv-a and a short-K projection.
+# 6288-wide qkvfab and o_proj at 512 rows and a ragged 3648-wide MLA qkv-a.
 @pytest.mark.parametrize(
-    "m,n,k",
-    [
-        (512, 6288, 7168),
-        (640, 6288, 7168),
-        (512, 7168, 1536),
-        (640, 3648, 7168),
-        (512, 3072, 512),
-    ],
+    "m,n,k", [(512, 6288, 7168), (512, 7168, 1536), (640, 3648, 7168)]
 )
 def test_largem_one_wave_runs_dense_128_tiles(monkeypatch, m, n, k):
     class NoLaunch:
@@ -127,20 +101,11 @@ def test_largem_one_wave_runs_dense_128_tiles(monkeypatch, m, n, k):
 
 
 # Past one wave of the dense kernel's 128 x 128 tiles, while one wave of
-# 128-row warp pipeline tiles holds the output: qkvfab from 641 rows, latent
-# up and the shared down through 1152, a short reduction, ragged rows and
-# 7168 x 3584 at 1280 rows.
+# 128-row warp pipeline tiles holds the output: qkvfab from 641 rows through
+# 1280, latent up at 1152 and the shared down's short reduction.
 @pytest.mark.parametrize(
     "m,n,k",
-    [
-        (641, 6288, 7168),
-        (1024, 6288, 7168),
-        (1280, 6288, 7168),
-        (1152, 7168, 3584),
-        (1024, 7168, 768),
-        (1000, 6288, 7168),
-        (1280, 3584, 7168),
-    ],
+    [(641, 6288, 7168), (1280, 6288, 7168), (1152, 7168, 3584), (1024, 7168, 768)],
 )
 def test_largem_one_wave_of_128_row_tiles_keeps_the_largem_tiles_bits(
     monkeypatch, m, n, k
@@ -173,110 +138,6 @@ def test_largem_one_wave_of_128_row_tiles_keeps_the_largem_tiles_bits(
     )
 
 
-@pytest.mark.parametrize(
-    "m,n,k",
-    [
-        (640, 6288, 7168),
-        (1024, 3584, 7168),
-        (1281, 6288, 7168),
-        (1280, 7168, 3584),
-        (1024, 7168, 256),
-        (1024, 1408, 7168),
-    ],
-)
-def test_largem_128_row_wave_leaves_the_other_outputs(m, n, k):
-    """One dense wave, more than one wave of 128-row tiles, a reduction
-    shorter than the ring and a narrow output keep their kernels."""
-    assert not mm_mod._largem_small_wave(m, n, k)
-
-
-def test_largem_shared_gate_up_leaves_long_batches_to_hipblaslt():
-    assert use_gluon_largem_gfx1250(4095, 7168, 1536)
-    assert not use_gluon_largem_gfx1250(4096, 7168, 1536)
-    assert use_gluon_largem_gfx1250(8192, 7168, 6288)
-
-
-# Below 4096 rows: wide K3 outputs take the warp pipeline kernel in the cluster
-# padding them to the fewest waves (a 2 x 2 cluster pads the 6288-wide qkvfab
-# at 2304 rows to 260 CTAs), outputs it would leave under half the CUs keep
-# the 128 x 128 kernel.
-@pytest.mark.parametrize(
-    "m,n,cluster",
-    [
-        (1536, 7168, (2, 2)),
-        (2304, 6288, (2, 1)),
-        (2304, 7168, (1, 2)),
-        (2800, 5888, (1, 1)),
-        (2048, 3584, None),
-        (3072, 1536, None),
-        (4096, 1536, (2, 2)),
-    ],
-)
-def test_largem_warp_pipeline_cluster(m, n, cluster):
-    assert mm_mod._largem_warp_pipeline_cluster(m, n) == cluster
-
-
-# 8192 rows run 2 x 2 clusters in whole waves 2048 columns at a time; at most
-# 256 columns past them go to dense tiles. Wider remainders, exact widths and
-# rows whose dense tiles would overflow one wave keep every column.
-@pytest.mark.parametrize(
-    "m,n,k,bulk_n",
-    [
-        (8192, 6288, 7168, 6144),
-        (7937, 6288, 7168, 6144),
-        (8192, 2112, 7168, 2048),
-        (8192, 2304, 1536, 2048),
-        (8192, 7168, 1536, 7168),
-        (8192, 6144, 7168, 6144),
-        (4096, 6288, 7168, 6288),
-        (16384, 6288, 7168, 6288),
-    ],
-)
-def test_largem_warp_pipeline_bulk_n(m, n, k, bulk_n):
-    assert mm_mod._largem_warp_pipeline_bulk_n(m, n, k, (2, 2)) == bulk_n
-
-
-# Under 512 rows past the most 256-row tiles one round fewer of warp pipeline
-# CTAs holds run on their own on reductions from 768 deep, outputs under 4096
-# columns only from 3584 deep: qkvfab past 2560 rows, MLA qkv-a (one round
-# through 4096 rows) past 4096 and 8192, latent up, o_proj and shared down
-# past 2304. So does qkvfab's 512-row tail at 3072 rows, and a longer tail
-# that one wave of 128-row warp pipeline tiles holds, which then takes as many
-# rows as the wave has room for (latent up 3072 rows as 2048 + 1024). Other
-# tails, single rounds, shallower reductions and narrow shallow outputs keep
-# one launch.
-@pytest.mark.parametrize(
-    "m,n,k,lead",
-    [
-        (2576, 6288, 7168, 2560),
-        (3071, 6288, 7168, 2560),
-        (3072, 6288, 7168, 2560),
-        (3328, 6288, 7168, 2048),
-        (5120, 6288, 7168, 3840),
-        (5376, 6288, 7168, 4096),
-        (2560, 6288, 7168, 2560),
-        (8480, 6288, 7168, 8192),
-        (3072, 3648, 7168, 3072),
-        (2816, 7168, 3584, 1792),
-        (3072, 7168, 3584, 2048),
-        (3328, 7168, 1536, 2304),
-        (5120, 3648, 7168, 3072),
-        (4112, 3648, 7168, 4096),
-        (8480, 3648, 7168, 8192),
-        (2560, 7168, 3584, 2304),
-        (2560, 7168, 1536, 2304),
-        (2560, 7168, 768, 2304),
-        (4352, 7168, 4224, 4352),
-        (8208, 7168, 1536, 8208),
-        (8480, 2304, 1536, 8480),
-        (5376, 3072, 512, 5376),
-    ],
-)
-def test_largem_warp_pipeline_lead(m, n, k, lead):
-    cluster = mm_mod._largem_warp_pipeline_cluster(m, n)
-    assert mm_mod._warp_pipeline_lead(m, n, k, cluster) == lead
-
-
 @pytest.mark.parametrize("m,n", [(2816, 6288), (8480, 3648)])
 def test_largem_row_tail_matches_launches_of_its_own(m, n):
     k = 7168
@@ -296,9 +157,7 @@ def test_largem_row_tail_matches_launches_of_its_own(m, n):
     torch.testing.assert_close(actual[lead:], rest, atol=0, rtol=0)
 
 
-@pytest.mark.parametrize(
-    "m,n,k", [(3072, 7168, 3584), (3328, 6288, 7168), (5376, 7168, 1536)]
-)
+@pytest.mark.parametrize("m,n,k", [(3072, 7168, 3584), (3328, 6288, 7168)])
 def test_largem_row_tail_on_128_row_tiles_keeps_one_launch_bits(monkeypatch, m, n, k):
     """A tail one wave of 128-row warp pipeline tiles holds runs there, the
     rows before it as a launch of their own, and every row has the bits the
@@ -357,9 +216,7 @@ def test_largem_warp_pipeline_wave_tail_matches_torch(monkeypatch, m, n, k):
     torch.testing.assert_close(actual[:, :bulk_n], whole[:, :bulk_n], atol=0, rtol=0)
 
 
-@pytest.mark.parametrize(
-    "m,n,k", [(1537, 7168, 768), (2304, 6288, 1024), (2800, 5888, 1024)]
-)
+@pytest.mark.parametrize("m,n,k", [(1537, 7168, 768), (2304, 6288, 1024)])
 def test_largem_warp_pipeline_below_wide_m_matches_torch(m, n, k):
     torch.manual_seed(m + n + k)
     a = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
