@@ -118,6 +118,9 @@ _DECODE_FRONT_MAX_ROWS = 32
 # shape at which CDNA5's packed GEMM also writes a decode round's index keys
 # (``_index_folds_round``).
 _PACKED_DECODE_K31_SHAPE = (3808, 7168)
+# Most rows CDNA5 projects through the packed [q | kv | gate | indexer] weight:
+# the packed shape has no large-M tiles of its own, which prefill batches need.
+_PACKED_INPUT_MAX_ROWS_CDNA5 = 511
 
 
 class KimiK31Indexer(nn.Module):
@@ -680,6 +683,7 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
             self.qkv_gate_indexer_weight is not None
             and block_scale is None
             and attnres_partial_args is None
+            and self._packs_input_rows(hidden_states.shape[0])
         ):
             # The rows the projection reads are the round's own where no
             # attention gather replaces them.
@@ -749,6 +753,17 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
             index_key_weights=index_key_weights,
         )
         return attn_output if gate is None else sigmoid_mul(attn_output, gate)
+
+    def _packs_input_rows(self, rows: int) -> bool:
+        """Whether these rows project through the packed input weight. CDNA5's
+        unsharded projection packs through ``_PACKED_INPUT_MAX_ROWS_CDNA5``
+        rows; longer batches keep the q/kv/gate projection's large-M tiles
+        and the indexer's own projection."""
+        return (
+            self.qkv_parallel is not None
+            or not current_platform().is_cdna5
+            or rows <= _PACKED_INPUT_MAX_ROWS_CDNA5
+        )
 
     def _project_qkv_gate_indexer(
         self,
