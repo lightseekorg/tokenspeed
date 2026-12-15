@@ -150,11 +150,7 @@ def test_runner_restores_order_and_preserves_eager_fallback():
         )
 
 
-@pytest.mark.skipif(
-    not (torch.cuda.is_available() and torch.version.cuda is not None),
-    reason="Qwen3 vision graphs require an NVIDIA GPU",
-)
-def test_budget_graph_ignores_what_an_earlier_replay_left_in_its_padding():
+def _qwen3_tower():
     from transformers.models.qwen3_vl.configuration_qwen3_vl import (
         Qwen3VLVisionConfig,
     )
@@ -184,6 +180,15 @@ def test_budget_graph_ignores_what_an_earlier_replay_left_in_its_padding():
                 param.fill_(1.0 if name.endswith("weight") else 0.0)
             else:
                 param.normal_(0, 0.05)
+    return tower
+
+
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and torch.version.cuda is not None),
+    reason="Qwen3 vision graphs require an NVIDIA GPU",
+)
+def test_budget_graph_ignores_what_an_earlier_replay_left_in_its_padding():
+    tower = _qwen3_tower()
 
     def pre_encode(items):
         grid = torch.tensor([[1, h, w] for h, w in items], device="cuda")
@@ -223,6 +228,36 @@ def test_budget_graph_ignores_what_an_earlier_replay_left_in_its_padding():
         expected = tower.forward_blocks(tokens, tower.prepare_metadata(grid))
     assert sorted(runner.budget_graphs) == [16, 32, 64, 128, 256]
     torch.testing.assert_close(output, expected, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and torch.version.cuda is not None),
+    reason="Qwen3 vision graphs require an NVIDIA GPU",
+)
+def test_qwen3_tower_graph_encodes_image_and_video_items_like_eager():
+    from tokenspeed.runtime.multimodal.inputs import Modality, MultimodalDataItem
+
+    tower = _qwen3_tower()
+    generator = torch.Generator().manual_seed(0)
+    # Host-side features, as warmup passes them; each item holds only its own grid.
+    image = MultimodalDataItem(
+        modality=Modality.IMAGE,
+        feature=torch.randn(64, 24, generator=generator),
+        model_specific_data={"image_grid_thw": torch.tensor([[1, 8, 8]])},
+    )
+    video = MultimodalDataItem(
+        modality=Modality.VIDEO,
+        feature=torch.randn(64, 24, generator=generator),
+        model_specific_data={"video_grid_thw": torch.tensor([[2, 4, 8]])},
+    )
+    runner = tower.make_encoder_cudagraph_wrapper(Mapping(rank=0, world_size=1))
+    with torch.no_grad():
+        eager = tower.encode([image, video])
+        graphed = runner([image, video])
+    assert sorted(runner.budget_graphs) == [64, 128, 256, 512, 1024, 2048, 4096]
+    # 128 patches merge 2x2 into 32 rows of main + one deepstack feature.
+    assert eager.shape == (32, 256)
+    torch.testing.assert_close(graphed, eager, atol=1e-2, rtol=1e-2)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")

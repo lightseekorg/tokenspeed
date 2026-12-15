@@ -132,7 +132,9 @@ length. Selectors are tried in this order:
 - On SM 10.0, 10.3 and 10.7, `gvr_prefill_topk` selects every row's
   `[0, length)` range in place (see "GVR top-k") for FP32 or BF16 matrices
   with unit column stride, a 16-byte aligned base and rows padded to four
-  (FP32) or eight (BF16) elements; DeepGEMM's padded rows are widened.
+  (FP32) or eight (BF16) elements. DeepGEMM's padded rows are widened.
+  GVR reuses zero row starts across layers and skips masking when no
+  window is forced, assuming finite visible logits as in non-DCP decode.
 - On Hopper, the in-tree CuTe DSL DeepSelect selector serves `topk <= 2048`
   on CUDA FP32 matrices with unit column stride, a 16-byte aligned base, and
   rows padded to four elements. The first eager call compiles every cluster
@@ -428,6 +430,13 @@ DeepGEMM planning takes context lengths shaped `[requests, query_rows]`.
 On SM100 it flattens these lengths for the vendor API but repeats each
 request ID across its query rows in both planning and scoring, allowing KV
 reuse across a speculative window. Top-k still applies each row's causal bound.
+
+The SM100 paged scorer reads the page table only at each request’s first
+query. For verify width `k`, the runtime aligns the row stride to a multiple
+of `k` and reserves one extra row. A read-only view with stride `row_stride / k`
+then maps query `r * k` to request `r` without copying the table. Intermediate
+rows overlap and cannot be used independently. Slot mapping uses the original
+table. Other schedulers and incompatible layouts use repeated rows.
 
 A `dsa_decode_topk` leaf bounds every query row itself: row `j` of a request
 scored with `q_len_per_req` rows (spec verify, a multi-depth draft's k-row

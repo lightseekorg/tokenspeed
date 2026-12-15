@@ -192,7 +192,7 @@ impl ActivePages {
 
 const HOST_CACHE_REFRESH: Duration = Duration::from_secs(1);
 
-/// A coherent Host snapshot; never walk pinned entries on every round, even idle.
+/// Coalesce Host cache capacity gauges to a 1 s reporting cadence.
 #[derive(Default)]
 struct HostCacheSample {
     taken_at: Option<Instant>,
@@ -4367,6 +4367,15 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 PdEvent::Succeeded(rid) => {
                     events.push(pd_event(ForwardEventKind::PdSucceeded, &rid, -1));
                     absorb(self.outputs.finish_prefill(&rid), events, outputs, released);
+                }
+                PdEvent::BootstrapFailed { rid, room } => {
+                    events.push(pd_event(ForwardEventKind::PdFailed, &rid, -1));
+                    absorb(
+                        self.outputs.fail_bootstrap(&rid, room),
+                        events,
+                        outputs,
+                        released,
+                    );
                 }
                 PdEvent::Failed(rid) => {
                     // The scheduler ends the request on the event; its pages

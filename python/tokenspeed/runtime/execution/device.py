@@ -1456,6 +1456,7 @@ class DeviceHandle:
         from tokenspeed.runtime.execution.model_update import MODEL_UPDATER_REQUIRED
         from tokenspeed.runtime.models.base.weight_update import (
             complete_weight_update_names,
+            weight_update_causal_lms,
         )
 
         if type(req) not in (
@@ -1484,6 +1485,18 @@ class DeviceHandle:
             and self._executor.model_runner.model_update is None
         ):
             return False, MODEL_UPDATER_REQUIRED
+        models = (
+            self._mooncake_update_models()
+            if type(req) is UpdateWeightsFromMooncakeReqInput
+            else [self._executor.model_runner.model]
+        )
+        for model in models:
+            for causal_lm in weight_update_causal_lms(model):
+                reason = causal_lm.weight_update_rejection(
+                    distributed=type(req) is UpdateWeightsFromDistributedReqInput
+                )
+                if reason is not None:
+                    return False, reason
         state = self._weight_memory
         if state is None:
             return True, "ready for weight update"
@@ -1513,11 +1526,6 @@ class DeviceHandle:
             ):
                 # Peer identity can advance only after a complete replacement.
                 # Refuse an unsupported model while the old weights and KV are valid.
-                models = (
-                    self._mooncake_update_models()
-                    if type(req) is UpdateWeightsFromMooncakeReqInput
-                    else [self._executor.model_runner.model]
-                )
                 for model in models:
                     complete_weight_update_names(model)
         except Exception as exc:
@@ -2159,6 +2167,7 @@ def build_device_side(
         gather_group_value_weight,
         prepare_decode_exchange,
         reserve_decode_exchange,
+        streams_group_value_projection,
         takes_group_value_weight,
     )
     from tokenspeed.runtime.layers.attention.registry import (
@@ -2269,12 +2278,23 @@ def build_device_side(
                 # The DSA attentions' owned decode top-k gathers float words.
                 float_words=bool(dsa_attentions),
                 pull_bytes=kvp_pull_bytes,
+                score_pull_bytes=max(
+                    (
+                        attention.kvp_score_pull_bytes(
+                            max_batch_size * decode_input_tokens
+                        )
+                        for attention in dsa_attentions
+                    ),
+                    default=0,
+                ),
             )
             if takes_group_value_weight(kvp_group):
+                streams = streams_group_value_projection(kvp_group)
                 for attention, weight in value_attentions:
                     attention.group_value_weight = gather_group_value_weight(
                         weight, kvp_group, None
                     )
+                    attention.group_value_streams = streams
         # Large startup batches can select RCCL while a later prefix hit selects
         # Iris. Prepare that small-batch route before the serving sync guard.
         groups = server_args.mapping.all_reduce_groups

@@ -54,8 +54,9 @@ The parallel task count is not the thread-pool size: PyTorch 2.14 creates a
 persistent 128-thread pool on the first sufficiently large parallel registration.
 Choosing 2 or 4 tasks still creates that pool. Leave registration disabled or
 use one task in environments with tight thread or virtual-memory limits.
-These options affect all PyTorch pinned allocations, including the snapshot
-pool. They do not bind CPUs or memory to NUMA nodes.
+These options affect PyTorch pinned allocations, including the snapshot
+pool when chunked registration is disabled. They do not bind CPUs or memory
+to NUMA nodes.
 
 ### NUMA binding and buffer alignment
 
@@ -161,13 +162,14 @@ issue budget, while `--max-total-tokens` controls the global token pool.
 
 ## Host L2 registration chunks
 
-For NVIDIA L2 buffers, `--kvstore-host-register-chunk-size 1` opts into a
-continuous, OS-page-aligned mapping registered in sequential chunks of at most
-1 GiB. Fractional GiB values are accepted if they specify whole OS pages.
+On NVIDIA with Host L2 enabled, `--kvstore-host-register-chunk-size 1`
+registers both Host L2 and the retraction snapshot page pool in sequential
+chunks of at most 1 GiB. Each pool has its own contiguous, OS-page-aligned
+mapping. Fractional GiB values are accepted if they specify whole OS pages.
 The default `0` retains the PyTorch allocator. This controls registration
-chunk size, not KV cache pages or OS page size. Different ranks register
-concurrently; add `--kvstore-host-register-serialize` to serialize their
-registrations with a node-local, per-user lock. Serialization requires a
+chunk size and preserves KV cache and OS page sizes. Different ranks register
+concurrently. Add `--kvstore-host-register-serialize` to serialize both
+pools' registrations with the same node-local, per-user lock. This requires a
 positive chunk size. Workers must share the same `XDG_RUNTIME_DIR`, or the
 same `/tmp` when it is unset. The lock directory must belong to the current
 user with mode `0700`; without `XDG_RUNTIME_DIR`, TokenSpeed creates
@@ -178,12 +180,23 @@ Use an umask that preserves owner access, such as `0077`. Permission validation
 errors also identify the process umask as a possible cause.
 
 This path bypasses the PyTorch pinned allocator, including its registration
-thread setting and power-of-two reservation buckets. It pins the L2 payload
-rounded up to OS pages. Snapshot and slot-state pools keep the original
-PyTorch allocation policy. Failed registration releases completed chunks;
+thread setting and power-of-two reservation buckets. Each pool's reservation
+is rounded up to OS pages independently. The separate slot-state arena keeps
+the PyTorch allocation policy. Failed registration releases completed chunks.
 Tensor views retain the mapping. Final release waits for the allocating
 worker's CUDA device, unregisters every chunk, then unmaps it. Chunking reduces
-individual registration size, not total pinned memory or host budget checks.
+the size of each registration. The full mappings still count against the
+pinned memory budget.
+
+For NUMA-bound mappings, ratio sizing limits the combined pools to the
+tighter of the configured per-rank budget and the available prefault budget.
+Each NUMA node and hard memory cgroup reserves 5% of its capacity (up to
+4 GiB) before the remaining free memory is divided among its ranks. For
+nested cgroups, the smallest budget after this deduction applies, even
+when a parent has more free memory than its child. The snapshot keeps
+its requested size and Host L2 shrinks to fit. An explicit L2 size that
+exceeds the budget is rejected. Each allocation checks free memory again
+before touching the pages.
 
 Registration chunks are rounded down to multiples of both the Host LCM block
 and the OS page size; the requested limit must fit at least one such unit.

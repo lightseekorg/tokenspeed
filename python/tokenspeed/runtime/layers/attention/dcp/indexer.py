@@ -33,6 +33,9 @@ from tokenspeed_kernel.ops.attention.dsa import (
     dsa_merge_candidates,
     dsa_select_owned_candidates,
     dsa_select_owned_candidates_supported,
+    dsa_select_owned_topm,
+    dsa_select_owned_topm_supported,
+    dsa_send_owned_topm,
     plan_dsa_index_candidates,
 )
 from tokenspeed_kernel.ops.attention.dsa._triton.candidate_exchange import (
@@ -54,6 +57,7 @@ from tokenspeed.runtime.distributed.comm_ops import (
     all_to_all_single,
     gather_owned_topk,
     lends_exchange_input,
+    owned_scores,
     supports_gather_owned_topk,
 )
 from tokenspeed.runtime.layers.attention.dcp.placement import CachePlacement
@@ -62,6 +66,8 @@ from tokenspeed.runtime.layers.attention.dcp.placement import CachePlacement
 _MAX_TILE_LOGITS = 1 << 31
 # DeepGEMM rows align to both 384-token splits and 1024-byte stores.
 _LOGITS_ROW_ALIGNMENT_BYTES = 3072
+# Rows from which _select_owned_topm's smaller gather pays for its extra pass (measured).
+OWNED_TOPM_MIN_ROWS = 256
 
 
 def _tile_rows(
@@ -781,6 +787,45 @@ def owned_dsa_topk_fits(
     )
 
 
+def _owned_topm_sent(topk: int) -> int:
+    """Best scores of its ``topk`` candidates a rank gathers per row on the
+    owned top-m path."""
+    return topk // 4
+
+
+def owned_topm_score_bytes(
+    max_rows: int, *, topk: int, ranks: int, score_dtype: torch.dtype
+) -> int:
+    """Bytes of candidate scores one rank lends its peers (``owned_scores``)
+    for owned top-k selections of up to ``max_rows`` rows over ``ranks``
+    ranks, or 0 where none takes the owned top-m path. Host values only."""
+    if max_rows < OWNED_TOPM_MIN_ROWS or not dsa_select_owned_topm_supported(
+        ranks=ranks,
+        topk=topk,
+        sent=_owned_topm_sent(topk),
+        score_dtype=score_dtype,
+        solution=None,
+    ):
+        return 0
+    return max_rows * topk * score_dtype.itemsize
+
+
+def takes_owned_topm(
+    rows: int, topk: int, group: tuple[int, ...], score_dtype: torch.dtype
+) -> bool:
+    """Whether :func:`select_owned_dsa_topk` gathers only each rank's best
+    scores (:func:`_select_owned_topm`): from ``OWNED_TOPM_MIN_ROWS`` rows,
+    where the group lends a region for its scores. Host values only, the same
+    on every rank."""
+    return (
+        owned_topm_score_bytes(
+            rows, topk=topk, ranks=len(group), score_dtype=score_dtype
+        )
+        > 0
+        and owned_scores(rows * topk * score_dtype.itemsize, group) is not None
+    )
+
+
 def select_owned_dsa_topk(
     q: torch.Tensor,
     weights: torch.Tensor,
@@ -879,6 +924,24 @@ def select_owned_dsa_topk(
             out=out,
             lens_out=lens_out,
         )
+    if len(group) > 1 and takes_owned_topm(rows, topk, group, metadata.logits_dtype):
+        return _select_owned_topm(
+            q,
+            weights,
+            index_k_cache,
+            metadata,
+            page_size=page_size,
+            topk=topk,
+            softmax_scale=softmax_scale,
+            initial_tokens=initial_tokens,
+            local_tokens=local_tokens,
+            rider=rider,
+            rider_ready=rider_ready,
+            q_scales=q_scales,
+            query_group_size=query_group_size,
+            out=out,
+            lens_out=lens_out,
+        )
     score_dtype = metadata.logits_dtype
     score_bytes = rows * topk * score_dtype.itemsize
     if len(group) > 1:
@@ -935,6 +998,90 @@ def select_owned_dsa_topk(
         solution=None,
         out=out,
         lens_out=lens_out,
+    )
+    return out, lens_out, gathered_rider
+
+
+def _select_owned_topm(
+    q: torch.Tensor,
+    weights: torch.Tensor,
+    index_k_cache: torch.Tensor,
+    metadata: DCPIndexMetadata,
+    *,
+    page_size: int,
+    topk: int,
+    softmax_scale: float,
+    initial_tokens: int,
+    local_tokens: int,
+    rider: torch.Tensor | None,
+    rider_ready: Callable[[], None] | None,
+    q_scales: torch.Tensor | None,
+    query_group_size: int,
+    out: torch.Tensor,
+    lens_out: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """:func:`select_owned_dsa_topk` gathering each rank's best quarter of
+    its scores (:func:`takes_owned_topm`), with the same result.
+
+    Every rank scores its rows into the region its peers read in place
+    (``owned_scores``), so the selection reads a rank in full where its best
+    scores cannot vouch for the rest (``dsa_select_owned_topm``).
+    """
+    group = metadata.placement.group
+    rows = q.shape[0]
+    score_dtype = metadata.logits_dtype
+    region = owned_scores(rows * topk * score_dtype.itemsize, group)
+    # Peers read them until the value exchange, which each rank enters after its selection.
+    scores = region.local.view(score_dtype).view(rows, topk)
+    positions, _ = _score_owned_rows(
+        q,
+        weights,
+        index_k_cache,
+        metadata,
+        page_size=page_size,
+        topk=topk,
+        softmax_scale=softmax_scale,
+        initial_tokens=initial_tokens,
+        local_tokens=local_tokens,
+        q_scales=q_scales,
+        query_group_size=query_group_size,
+        scores_out=scores,
+    )
+    sent = _owned_topm_sent(topk)
+    sent_bytes = rows * sent * score_dtype.itemsize
+    send = acquire_exchange_input(
+        sent_bytes + (0 if rider is None else rider.numel()), q, group
+    )
+    dsa_send_owned_topm(
+        scores,
+        ranks=len(group),
+        out=send[:sent_bytes].view(score_dtype).view(rows, sent),
+        solution=None,
+    )
+    # The rider's producer may run beside the scoring until here.
+    if rider_ready is not None:
+        rider_ready()
+    if rider is not None:
+        send[sent_bytes:].view(rows, -1).copy_(rider)
+    gathered = torch.empty(
+        (len(group), send.numel()), device=q.device, dtype=torch.uint8
+    )
+    all_gather_float_words_single(gathered.flatten(), send, group)
+    out, lens_out = dsa_select_owned_topm(
+        gathered[:, :sent_bytes].view(score_dtype).view(len(group), rows, sent),
+        region.peers,
+        positions,
+        metadata.local_page_table,
+        metadata.query_requests,
+        rank=metadata.placement.rank,
+        topk=topk,
+        page_size=page_size,
+        solution=None,
+        out=out,
+        lens_out=lens_out,
+    )
+    gathered_rider = (
+        None if rider is None else gathered[:, sent_bytes:].view(len(group), rows, -1)
     )
     return out, lens_out, gathered_rider
 

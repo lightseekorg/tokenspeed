@@ -20,9 +20,9 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <atomic>
 #include <functional>
 
 #include "cache/core/prefetch.h"
@@ -32,6 +32,7 @@ namespace tokenspeed {
 class BlockPool;
 class CacheBlockRef;
 class CacheBlockUniqueObserver;
+class CacheBlockPinnedCounterBinding;
 
 // Stable logical placement of one cache block inside an LCM-sized physical
 // block. LCM block 0 remains reserved as the kernel null page.
@@ -87,12 +88,22 @@ private:
     friend class ::tokenspeed::BlockPool;
     friend class ::tokenspeed::CacheBlockRef;
     friend class ::tokenspeed::CacheBlockUniqueObserver;
+    friend class ::tokenspeed::CacheBlockPinnedCounterBinding;
 
     void retain() noexcept;
     void release() noexcept;
     // A pending owner callback keeps the control alive without pinning the page.
     static constexpr std::uint32_t kPending = 1u << 31;
     std::uint32_t useCount() const noexcept { return strong_count_.load(std::memory_order_acquire) & ~kPending; }
+    // True when another strong owner exists OR a peer thread released its ref
+    // via releaseFromPeer() and finishPeerRelease() has not yet run on the
+    // scheduler thread.
+    bool isSharedOrPending() const noexcept { return strong_count_.load(std::memory_order_acquire) > 1; }
+    bool hasPinnedCounters() const noexcept {
+        return pinned_counter_ != nullptr || secondary_pinned_counter_ != nullptr;
+    }
+    void bindPinnedCounters(std::int32_t* primary, std::int32_t* secondary) noexcept;
+    void unbindPinnedCounters() noexcept;
     void finishRelease(std::uint32_t state) noexcept;
 
     CacheBlock& object() noexcept { return object_; }
@@ -102,6 +113,11 @@ private:
     CacheBlock object_;
     std::atomic<std::uint32_t> strong_count_{1};
     CacheBlockUniqueObserver* unique_observers_{nullptr};
+    // Optional scheduler-thread counters incremented on 1 -> 2 and decremented
+    // on 2 -> 1 (including deferred peer releases at finishPeerRelease). A
+    // CacheBlock belongs to at most one PrefixCacheIndex entry at a time.
+    std::int32_t* pinned_counter_{nullptr};
+    std::int32_t* secondary_pinned_counter_{nullptr};
 };
 
 }  // namespace internal_cache_block_ref
@@ -122,6 +138,8 @@ public:
 
     std::uint32_t use_count() const noexcept;
     bool unique() const noexcept { return use_count() == 1; }
+    bool IsSharedOrPending() const noexcept { return control_ != nullptr && control_->isSharedOrPending(); }
+    bool HasPinnedCounterBinding() const noexcept { return control_ != nullptr && control_->hasPinnedCounters(); }
     // A hint for reading or releasing the block: prefetches its shared
     // control (owner count, location, pool) without reading it.
     void Prefetch() const noexcept {
@@ -137,6 +155,7 @@ private:
     friend class BlockPool;
     friend class PeerPinRelease;
     friend class CacheBlockUniqueObserver;
+    friend class CacheBlockPinnedCounterBinding;
     void releaseFromPeer() noexcept;
     void finishPeerRelease() noexcept;
 
@@ -193,6 +212,25 @@ private:
     CacheBlockUniqueObserver* next_{nullptr};
     Callback callback_{nullptr};
     void* context_{nullptr};
+};
+
+// Binds up to two scheduler-thread pinned-entry counters to a CacheBlock's
+// 1 <-> 2 ownership transitions for the lifetime of this handle. Confined to
+// the scheduler control thread; a CacheBlock may hold at most one active
+// binding at a time, and destruction unbinds before the block or counters go
+// away.
+class CacheBlockPinnedCounterBinding {
+public:
+    CacheBlockPinnedCounterBinding() noexcept = default;
+    CacheBlockPinnedCounterBinding(const CacheBlockPinnedCounterBinding&) = delete;
+    CacheBlockPinnedCounterBinding& operator=(const CacheBlockPinnedCounterBinding&) = delete;
+    ~CacheBlockPinnedCounterBinding() noexcept { Reset(); }
+
+    void Bind(const CacheBlockRef& block, std::int32_t* primary, std::int32_t* secondary = nullptr) noexcept;
+    void Reset() noexcept;
+
+private:
+    internal_cache_block_ref::CacheBlockControl* control_{nullptr};
 };
 
 }  // namespace tokenspeed

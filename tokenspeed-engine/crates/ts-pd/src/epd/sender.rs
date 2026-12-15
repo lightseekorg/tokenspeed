@@ -181,11 +181,15 @@ struct Ready {
     /// write errors or a worker unwinds before the job returns.
     safe: Vec<bool>,
     outcome: Result<(), String>,
-    started: Instant,
+    started: Option<Instant>,
 }
 
 impl Drop for Ready {
     fn drop(&mut self) {
+        // Dropping the worker's queue at shutdown is not a transfer failure.
+        if self.started.is_none() && self.shared.stop.load(Ordering::Relaxed) {
+            return;
+        }
         self.shared.complete(self);
     }
 }
@@ -340,6 +344,7 @@ impl DataTransport {
 
 struct Shared {
     transport: DataTransport,
+    stop: Arc<AtomicBool>,
     engine_rank: i64,
     bootstrap_timeout: Duration,
     state: Mutex<State>,
@@ -703,7 +708,7 @@ impl Shared {
             for info in &job.infos {
                 self.reply(info, Some(TransferPoll::Success));
             }
-            let elapsed = job.started.elapsed();
+            let elapsed = job.started.expect("successful job started").elapsed();
             tracing::trace!(
                 room = job.chunk.room,
                 shards = job.infos.len(),
@@ -743,7 +748,9 @@ impl Shared {
 
     fn run_worker(&self, queue: &mpsc::Receiver<Ready>) {
         while let Ok(mut job) = queue.recv() {
-            job.started = Instant::now();
+            if self.stop.load(Ordering::Relaxed) {
+                return;
+            }
             if self
                 .state()
                 .rooms
@@ -753,6 +760,7 @@ impl Shared {
                 job.outcome = Err("queued embedding receive cancelled".to_owned());
                 continue;
             }
+            job.started = Some(Instant::now());
             job.outcome = self.transfer(&job.chunk, &job.infos, &mut job.safe);
         }
     }
@@ -770,10 +778,10 @@ impl Shared {
             safe: vec![true; infos.len()],
             infos,
             outcome: Err("the EPD transfer queue stopped".to_owned()),
-            started: Instant::now(),
+            started: None,
         };
         // No state lock is held: an undelivered job retires through Drop.
-        if queue.send(job).is_err() {
+        if queue.send(job).is_err() && !self.stop.load(Ordering::Relaxed) {
             tracing::error!("the EPD transfer workers stopped");
         }
     }
@@ -783,7 +791,6 @@ impl Shared {
 pub struct Sender {
     shared: Arc<Shared>,
     queues: Arc<Vec<mpsc::Sender<Ready>>>,
-    stop: Arc<AtomicBool>,
 }
 
 impl Sender {
@@ -815,6 +822,7 @@ impl Sender {
         metrics: Option<Arc<ts_metrics::EncoderTransferMetrics>>,
         http_rvq: bool,
     ) -> Result<Self, StartError> {
+        let starting;
         let (incoming, messages) = mpsc::channel::<Vec<Bytes>>();
         let transport = if http_rvq {
             DataTransport::Http {
@@ -824,9 +832,18 @@ impl Sender {
         } else {
             DataTransport::Mooncake(Transport::start(&config.peer, incoming)?)
         };
+        starting = match &transport {
+            DataTransport::Mooncake(transport) => Some(crate::StartingPeer::new(transport)),
+            DataTransport::Http { .. } => None,
+        };
+        let stop = starting
+            .as_ref()
+            .map(|guard| guard.stop.clone())
+            .unwrap_or_default();
         let port = transport.sockets().port();
         let shared = Arc::new(Shared {
             transport,
+            stop: stop.clone(),
             engine_rank: config.peer.engine_rank,
             bootstrap_timeout: config.bootstrap_timeout,
             state: Mutex::new(State {
@@ -845,7 +862,6 @@ impl Sender {
             queues.push(queue);
         }
         let queues = Arc::new(queues);
-        let stop = Arc::new(AtomicBool::new(false));
         {
             let shared = shared.clone();
             let queues = queues.clone();
@@ -900,11 +916,19 @@ impl Sender {
             );
         }
         tracing::info!(port, http_rvq, "EPD embedding sender up");
-        Ok(Self {
-            shared,
-            queues,
-            stop,
-        })
+        if let Some(starting) = starting {
+            starting.started();
+        }
+        Ok(Self { shared, queues })
+    }
+
+    /// Completes after every sender worker and its native transport have stopped.
+    /// HTTP delivery has no native registered memory to wait for.
+    pub fn shutdown_completion(&self) -> Option<mpsc::Receiver<()>> {
+        match &self.shared.transport {
+            DataTransport::Mooncake(transport) => Some(transport.shutdown_completion()),
+            DataTransport::Http { .. } => None,
+        }
     }
 
     /// The control socket's port.
@@ -937,7 +961,7 @@ impl Sender {
 
 impl Drop for Sender {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.shared.stop.store(true, Ordering::Relaxed);
     }
 }
 
