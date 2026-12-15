@@ -491,6 +491,16 @@ class RuntimeStates:
             self.ngram_accepted_tokens.index_fill_(0, extend_request_pool_indices, -1)
             self.ngram_needs_seed.index_fill_(0, extend_request_pool_indices, True)
 
+    def reset_all_slots(self) -> None:
+        """Reset every request slot, the padding slot included, to its
+        starting state."""
+        slots = torch.arange(
+            self.valid_cache_lengths.numel(), dtype=torch.int64, device=self.device
+        )
+        # The fused reset takes int64 lengths, as a served reset's packet does.
+        lengths_dtype = torch.int64 if fuses_admission_rows(self.device) else torch.int32
+        self.reset_states(slots, torch.zeros_like(slots, dtype=lengths_dtype))
+
     def reset_draft_candidates(self, extend_request_pool_indices: torch.Tensor) -> None:
         # Runs in the forward's prologue, before this round's drafter records
         # the rows, so a (re)admitted request verifies its first chain against

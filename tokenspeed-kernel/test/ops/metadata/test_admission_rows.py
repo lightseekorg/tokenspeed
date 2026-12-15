@@ -36,7 +36,7 @@ from tokenspeed_kernel.ops.metadata.admission import (
     _reset_request_rows,
 )
 from tokenspeed_kernel.platform import current_platform
-from utils import assert_no_triton_compile
+from utils import assert_no_triton_compile, assert_warmup_covers
 
 # Ascend 950 runs the same kernels in test/npu/ops/test_v41_prefill_metadata.py.
 pytestmark = pytest.mark.skipif(
@@ -258,8 +258,5 @@ def test_reset_compiles_once_for_every_slot_count():
         ).unbind()
         reset_request_rows(rows, lengths, valid, ready, stopped, None, None)
 
-    reset(1)
-    with assert_no_triton_compile(_reset_request_rows):
-        for n in (2, 3, 4):
-            reset(n)
+    assert_warmup_covers((_reset_request_rows,), lambda: reset(1), reset, (2, 3, 4))
     assert valid.cpu().tolist() == [3] * 4 + [0] * 4

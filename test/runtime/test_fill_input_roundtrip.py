@@ -27,6 +27,7 @@ checks exercise the real fill path, including its asynchronous token uploads.
 from __future__ import annotations
 
 import importlib.util
+import itertools
 import os
 import sys
 
@@ -224,8 +225,8 @@ def test_packed_staging_lands_what_the_per_field_staging_does(monkeypatch, mixed
     reason="requires an NVIDIA GPU",
 )
 def test_startup_warmup_covers_every_served_admission_shape():
-    """After the startup warmup, served extends of other shapes, slot resets
-    and stop bindings compile nothing."""
+    """After the startup warmup, served extends of other shapes, slot resets,
+    stop bindings of several slots and a full-slot reset compile nothing."""
     helper_path = os.path.join(
         os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
         "..",
@@ -262,9 +263,13 @@ def test_startup_warmup_covers_every_served_admission_shape():
         runtime.warmup_admission_kernels(PAD_POOL)
         ib.warmup_packed_prefill(runtime)
 
+    admission_ids = itertools.count()
+
     def serve(op):
         slots = op.request_pool_indices
         criteria = [StopCriteria(stop_token_ids=(7,), token_limit=99)] * len(slots)
+        # Fresh admissions, so the stop binding below rebinds every slot.
+        ids = [next(admission_ids) for _ in slots]
         admission = runtime.prefill_admission(list(range(len(slots))), slots, criteria)
         ib.stage_input_buffers(
             op,
@@ -278,7 +283,9 @@ def test_startup_warmup_covers_every_served_admission_shape():
             [slots[:n], op.prefill_lengths[:n]], dtype=torch.int64, device="cuda"
         ).unbind()
         runtime.reset_states(rows, lengths)
-        runtime.bind_stop_criteria(list(range(len(slots))), slots, criteria)
+        runtime.bind_stop_criteria(ids, slots, criteria)
+        # A weights release or reload resets every slot before its graphs.
+        runtime.reset_all_slots()
 
     helper.assert_warmup_covers(
         (_prefill_input_rows, _reset_request_rows, _bind_stop_rows), warm, serve, ops

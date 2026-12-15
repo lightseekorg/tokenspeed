@@ -1100,12 +1100,7 @@ class ModelExecutor:
         if self.tree_spec is not None:
             # The last step's trees would make every warmup compact shift the positions again.
             self.tree_spec.reset_to_chain()
-        slots = torch.arange(
-            self.config.max_req_pool_size + 1, dtype=torch.int64, device=self.device
-        )
-        self.runtime_states.reset_states(
-            slots, torch.zeros_like(slots, dtype=torch.int32)
-        )
+        self.runtime_states.reset_all_slots()
         # Reset execution slots after the last fill so capture dummy forwards
         # never read served slots.
         self.device_module.current_stream(self.device).wait_stream(
