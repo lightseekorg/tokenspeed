@@ -159,6 +159,9 @@ def _projected(
     (``project_values``: its FP8 group outputs filled too)."""
     if projection is None:
         return latent
+    # The projection kernels take at least one row.
+    if latent.shape[0] == 0:
+        return projection.out
     return project_values(latent.view(latent.shape[0], heads, -1), projection)
 
 
@@ -2431,6 +2434,7 @@ class DSABackend(PagedAttentionBackend):
         topk_slots: torch.Tensor,
         topk_lens: torch.Tensor,
         max_seq_len: int,
+        value_projection: ValueProjection | None = None,
     ) -> torch.Tensor:
         """Attend to preselected KV slots and merge DCP partials.
 
@@ -2457,6 +2461,10 @@ class DSABackend(PagedAttentionBackend):
         query must carry every head (head-replicated weights, or head TP over
         the shard group, whose exchange delivers every head of the local
         rows before the core); the attention-TP slice is refused.
+
+        With ``value_projection`` it returns ``value_projection.out``, the
+        output projected through it; a head-sharded KVP combine applies it as
+        it merges (``combine_project_attention_partials``).
         """
         heads = self._query_heads(q, layer)
         if layer.logit_cap and layer.logit_cap > 0:
@@ -2497,7 +2505,9 @@ class DSABackend(PagedAttentionBackend):
             )
             if self.step_counter is not None:
                 self.step_counter.record_cache()
-            return out.reshape(-1, heads * layer.v_head_dim)
+            return _projected(
+                out.reshape(-1, heads * layer.v_head_dim), heads, value_projection
+            )
         if topk_slots.shape[0] != q.shape[0]:
             raise RuntimeError(
                 "DSA sparse prefill metadata token mismatch: "
@@ -2536,7 +2546,9 @@ class DSABackend(PagedAttentionBackend):
             )
             if self.step_counter is not None:
                 self.step_counter.record_cache()
-            return out.reshape(-1, heads * layer.v_head_dim)
+            return _projected(
+                out.reshape(-1, heads * layer.v_head_dim), heads, value_projection
+            )
         if self.query_shard_metadata is not None:
             # A rank without rows still joins every group's gather, so the
             # sharded arm runs before the empty-query return.
@@ -2566,9 +2578,13 @@ class DSABackend(PagedAttentionBackend):
             )
             if self.step_counter is not None:
                 self.step_counter.record_cache()
-            return out.reshape(-1, heads * layer.v_head_dim)
+            return _projected(
+                out.reshape(-1, heads * layer.v_head_dim), heads, value_projection
+            )
         if q.shape[0] == 0:
-            return q.new_empty((0, heads * layer.v_head_dim))
+            return _projected(
+                q.new_empty((0, heads * layer.v_head_dim)), heads, value_projection
+            )
         # KPool selection can append up to pool_size - 1 visible tail tokens,
         # so its workspace may be wider than the configured pooled top-k.
         if topk_slots.dim() != 2 or topk_slots.shape[1] <= 0:
@@ -2600,7 +2616,9 @@ class DSABackend(PagedAttentionBackend):
             )
             if self.step_counter is not None:
                 self.step_counter.record_cache()
-            return out.reshape(-1, heads * layer.v_head_dim)
+            return _projected(
+                out.reshape(-1, heads * layer.v_head_dim), heads, value_projection
+            )
         # Gathered heads of a padded query; its partials end with the padding heads'.
         live_heads = None
         if use_dcp:
@@ -2630,7 +2648,9 @@ class DSABackend(PagedAttentionBackend):
                 )
                 if self.step_counter is not None:
                     self.step_counter.record_cache()
-                return out.reshape(-1, heads * layer.v_head_dim)
+                return _projected(
+                    out.reshape(-1, heads * layer.v_head_dim), heads, value_projection
+                )
             gathered_heads = heads * len(self.kvp_group)
             core_heads = trtllm_sparse_mla_query_heads(gathered_heads)
             if (
@@ -2672,6 +2692,17 @@ class DSABackend(PagedAttentionBackend):
             if live_heads is not None:
                 local_output = local_output[:, :live_heads]
                 local_lse = local_lse[:, :live_heads]
+            if value_projection is not None and not keep_all_heads:
+                out = combine_project_attention_partials(
+                    local_output,
+                    local_lse,
+                    group=self.kvp_group,
+                    rank=self.kvp_rank,
+                    projection=value_projection,
+                )
+                if self.step_counter is not None:
+                    self.step_counter.record_cache()
+                return out
             out = combine_attention_partials(
                 local_output,
                 local_lse,
@@ -2687,7 +2718,9 @@ class DSABackend(PagedAttentionBackend):
         # observe either cache field before it is ready.
         if self.step_counter is not None:
             self.step_counter.record_cache()
-        return out.reshape(-1, heads * layer.v_head_dim)
+        return _projected(
+            out.reshape(-1, heads * layer.v_head_dim), heads, value_projection
+        )
 
     def _attend_history_pages(
         self,

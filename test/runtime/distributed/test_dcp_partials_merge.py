@@ -25,7 +25,8 @@ Where ``prepare_decode_exchange`` prepared the group's value tail,
 the tail's merge: one launch, one mailbox use per mailbox of rows, with the
 bits of the records all-to-all and combine, eager and under CUDA graph replay
 with new inputs. A sink, the head-replicated form or another width keep the
-generic exchange.
+generic exchange. The group's W_UV of a projection-first combine survives a
+memory release and resume, leaving no ordinary allocator bytes while released.
 """
 
 import gc
@@ -188,6 +189,116 @@ def _worker(rank: int, degree: int, rendezvous: str) -> None:
         dist.destroy_process_group()
 
 
+def _memory_worker(rank: int, rendezvous: str) -> None:
+    """The group's W_UV of a projection-first combine across memory release.
+
+    ``gather_group_value_weight`` allocates in the memory saver's CPU-backed
+    ``runtime_states`` region: a ``weights`` release leaves no ordinary
+    allocator bytes beyond those of the exchange prepared before it, and after
+    each resume the weight keeps its address and bits and the combine its
+    output, bit for bit.
+    """
+    torch.cuda.set_device(rank)
+    from tokenspeed_kernel.ops.communication.fabric import gather_fabric_map
+
+    from tokenspeed.runtime.distributed.comm_backend.auto import AutoBackend
+    from tokenspeed.runtime.distributed.comm_backend.registry import set_global_backend
+    from tokenspeed.runtime.distributed.process_group_manager import (
+        process_group_manager,
+    )
+    from tokenspeed.runtime.layers.attention.dcp import comm
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+    from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+        TorchMemorySaverAdapter,
+    )
+
+    device = torch.device("cuda", rank)
+    dist.init_process_group(
+        "nccl",
+        init_method=rendezvous,
+        rank=rank,
+        world_size=2,
+        device_id=device,
+        timeout=timedelta(seconds=90),
+    )
+    try:
+        gather_fabric_map()
+        group = (0, 1)
+        gloo = dist.new_group(backend="gloo")
+        process_group_manager.register_process_group("nccl", group, dist.group.WORLD)
+        process_group_manager.register_process_group("gloo", group, gloo)
+        backend = AutoBackend()
+        set_global_backend(backend)
+        global_server_args_dict.update(enable_memory_saver=True, device="cuda")
+        comm.prepare_decode_exchange(
+            group,
+            120,
+            value_heads=_HEADS,
+            decode_rows=_ROWS,
+            float_words=False,
+            pull_bytes=0,
+        )
+
+        def ordinary_bytes() -> int:
+            return sum(
+                segment["total_size"]
+                for segment in torch.cuda.memory_snapshot()
+                if segment["device"] == rank
+                and tuple(segment["segment_pool_id"]) == (0, 0)
+            )
+
+        # NCCL's barrier scalar and cuBLAS's workspace stay in the ordinary allocator.
+        dist.barrier()
+        torch.bmm(*(torch.ones((1, 8, 8), device=device, dtype=torch.bfloat16),) * 2)
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        baseline = ordinary_bytes()
+        saver = TorchMemorySaverAdapter.create(enable=True, device=str(device))
+        tokens = 2 * _ROWS + 7
+        generator = torch.Generator(device=device).manual_seed(40 + rank)
+        with saver.named_region("runtime_states"):
+            output, lse = _partials(tokens, 2, 30 + rank, device)
+            local = torch.randn(
+                (_HEADS, 128, _LATENT), device=device, generator=generator
+            )
+            local = (local / 16).to(torch.bfloat16).transpose(1, 2)
+            gate = torch.randn(
+                (tokens, _HEADS * 128), device=device, generator=generator
+            ).to(torch.bfloat16)
+            out = torch.empty_like(gate)
+        weight = comm.gather_group_value_weight(local, group, None)
+        projection = comm.ValueProjection(
+            weight=local, gate=gate, out=out, group_weight=weight
+        )
+
+        def combine() -> torch.Tensor:
+            comm.combine_project_attention_partials(
+                output, lse, group=group, rank=rank, projection=projection
+            )
+            return out.cpu()
+
+        expected = combine()
+        for _ in range(2):
+            snapshots = [(t, t.data_ptr(), t.cpu()) for t in (weight, local, gate)]
+            dist.barrier(group=gloo)
+            torch.cuda.synchronize()
+            saver.pause(tag="weights")
+            torch.cuda.empty_cache()
+            assert ordinary_bytes() == baseline
+            saver.resume(tag="weights")
+            for tensor, address, contents in snapshots:
+                assert tensor.data_ptr() == address
+                assert torch.equal(tensor.cpu().view(torch.int16), contents.view(torch.int16))  # fmt: skip
+            assert torch.equal(combine().view(torch.int16), expected.view(torch.int16))
+        dist.barrier()
+        set_global_backend(backend.nccl)
+        del backend
+        gc.collect()
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
 def _value_tail_supported() -> bool:
     return torch.cuda.get_device_capability() in ((10, 0), (10, 3), (10, 7))
 
@@ -200,3 +311,18 @@ def test_a_prepared_value_tail_merges_head_sharded_partials(degree, tmp_path):
         pytest.skip("the value tail runs on SM100, SM103 and SM107")
     rendezvous = f"file://{tmp_path / 'rendezvous'}"
     mp.spawn(_worker, args=(degree, rendezvous), nprocs=degree, join=True)
+
+
+def test_group_value_weight_survives_release_and_resume(tmp_path):
+    if torch.cuda.device_count() < 2:
+        pytest.skip("needs 2 GPUs")
+    if not _value_tail_supported():
+        pytest.skip("the value tail runs on SM100, SM103 and SM107")
+    memory_saver = pytest.importorskip("torch_memory_saver")
+    with memory_saver.configure_subprocess():
+        mp.spawn(
+            _memory_worker,
+            args=(f"file://{tmp_path / 'memory-rendezvous'}",),
+            nprocs=2,
+            join=True,
+        )

@@ -948,11 +948,13 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
         return result;
     }
 
+    // Keep the Python owner outside setup: on every early return, peers drop
+    // and native teardown finishes before the bootstrap can release its memory.
     let mut pd_shutdown = pd::Shutdown::default();
-    let (bootstrap, mut scheduler, config, data_plane, role, peers, peer_sharing, exporter) =
+    let (mut scheduler, config, data_plane, role, peers, peer_sharing, exporter) =
         Python::attach(|py| {
             let built = (|| {
-                let bootstrap = bootstrap.into_bound(py);
+                let bootstrap = bootstrap.bind(py);
                 let outbox = outbox.into_bound(py);
                 let scheduler = Scheduler::from_python(&bootstrap.getattr("scheduler")?)?;
                 let peer_sharing =
@@ -975,7 +977,7 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
                         });
                 let peers = pd::start(
                     py,
-                    &bootstrap,
+                    bootstrap,
                     outbox.get(),
                     &mut pd_shutdown,
                     transfer_metrics,
@@ -992,7 +994,6 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
                 }
                 let data_plane = bootstrap.getattr("data_plane")?.unbind();
                 Ok((
-                    bootstrap.unbind(),
                     scheduler,
                     config,
                     data_plane,

@@ -3692,10 +3692,18 @@ admission, eviction, prefill watermarking, and victim selection track each
 L1 mapped host pool alongside the GPU LCM pool without cross-pool candidate
 scanning, and reject unsupported GDS or Host L2 combinations explicitly.
 The group's prefix location index starts at its own parent, not at the first
-shared parent. Only L1 mapped Host groups count pinned prefix entries
-incrementally so admission can read their reclaimable capacity without
-walking the index. Shared GPU and Disk groups skip this accounting. Host L2
-continues to track pins per boundary for eviction.
+shared parent. Across every tier (Device L1, L1-mapped Host, Host L2, and Disk
+L3), `PrefixCacheIndex::NumPinnedEntries` maintains its pinned-entry count in
+O(1) directly on `CacheBlockControl`'s `1 <-> 2` ownership transitions via an
+RAII binding (`CacheBlockPinnedCounterBinding`), so admission, metrics, and
+clearability checks read pinned counts without walking the index; Host L2
+entries also bind their `BoundaryTree::Node` pinned counter as the secondary
+counter on `CacheBlockControl` for eviction. Each physical `CacheBlock` can
+bind to at most one `PrefixCacheIndex` entry at a time. While a cross-thread
+peer unpin (`PeerPinRelease::Release()`) is pending completion on the scheduler
+thread (`kPending` set before `finishPeerRelease()`), the entry remains counted
+as pinned until `finishPeerRelease()` drains it, keeping clearability checks
+conservative and Debug exact-walk assertions race-free.
 The normal scheduler tables and PD transfer manifests carry the pages of
 each group, so the prefill and decode ranks may use different placements.
 Device history, hot rows and metadata fit the ordinary device budget.

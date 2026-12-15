@@ -1656,7 +1656,8 @@ impl Scheduler {
         ffi::sizes(self.get())
     }
 
-    /// Pinned Host entries. Walks the cache index; use only for low-cadence sampling.
+    /// Pinned Host entries across all cache groups, summed in O(1) per group
+    /// from `CacheBlockControl`-maintained counters.
     pub fn host_pinned_entries(&self) -> i32 {
         ffi::host_pinned_entries(self.get())
     }
