@@ -1404,11 +1404,8 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             }
             if async_complete && self.in_flight.len() > self.config.in_flight_depth {
                 // The device queue is full (in_flight_depth + 1): plan no
-                // forward, but still advance the peer lookups and Host
-                // landings, which need none, so admission does not wait
-                // behind the forward in flight.
-                let plan = self.scheduler.prepare_peer_only();
-                busy |= self.dispatch_peer(&plan);
+                // forward until the head forward commits, while keeping
+                // peer_round() and transfer polling responsive on every round.
                 self.poll_transfers(&mut events, &mut outputs, &mut released)?;
             } else {
                 let allow_prefill = self.prefill_delay_allows_prefill();

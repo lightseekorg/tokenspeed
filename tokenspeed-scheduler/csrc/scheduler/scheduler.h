@@ -153,10 +153,6 @@ public:
     };
     ExecutionPlan NextExecutionPlan(PlanOptions options);
 
-    // Advance peer lookups and Host-tier landings without planning a device
-    // forward batch (used while an async overlap forward queue is at capacity).
-    ExecutionPlan PreparePeerOnly();
-
     // What the control plane's prefill-delay vote reads from every
     // attention-DP rank before deciding a plan. Read-only.
     struct PrefillGateProbe {
@@ -749,7 +745,7 @@ private:
     // A waiting prompt with a peer hint asks its holder, once; one past its
     // wait gives the holder up. With Host landings, a prompt the holder
     // answered starts its landing into Host here (startPeerHostLanding).
-    bool preparePeer(Request& request);
+    void preparePeer(Request& request);
     // The answered prompt's landing into Host blocks before its admission:
     // it waits in Prefetching, or is admitted from its local hit when the
     // Host cannot take the whole answered prefix.
