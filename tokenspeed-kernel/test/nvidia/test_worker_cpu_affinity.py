@@ -34,8 +34,13 @@ from tokenspeed_kernel import _nvidia_worker_affinity as affinity
 @pytest.mark.skipif(sys.platform != "linux", reason="Requires Linux scheduler affinity")
 def test_worker_exec_inherits_each_mask_and_launcher_restores(monkeypatch):
     original = os.sched_getaffinity(0)
-    if len(original) < 2 or original != set(range(os.cpu_count())):
-        pytest.skip("Requires two unrestricted CPUs")
+    if (
+        len(original) < 2
+        or original != set(range(os.cpu_count() or 0))
+        or original != affinity._online_cpus()
+    ):
+        pytest.skip("Requires an unrestricted host with at least two online CPUs")
+    monkeypatch.setenv("TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY", "true")
     first, second = sorted(original)[:2]
     monkeypatch.setattr(
         affinity, "_read_masks", lambda ids: {2: (first,), 4: (second,)}
