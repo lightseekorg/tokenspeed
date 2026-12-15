@@ -2393,15 +2393,18 @@ Host capacity is exported as `tokenspeed:host_cache_blocks` with
 blocks. Occupied parents equal `total - free`; a partially used parent counts
 as occupied. Multiply by the startup log's Host bytes/block for reserved or
 occupied-parent storage, not copied payload bytes or resident RAM.
-`tokenspeed:host_cache_entries{state=cached|pinned}` counts per-group cache
-entries separately. Pinned entries are a subset of cached entries; one parent
-can contain many entries, so entry counts may exceed physical block capacity.
+`tokenspeed:host_cache_entries{state=cached|pinned}` sums the entry counts
+of all cache groups. Each pinned entry counts once regardless of how many
+references pin it. If two groups pin entries for the same hash, both entries
+count toward the total.
+Pinned entries are a subset of cached entries. One parent can contain many
+entries, so entry counts may exceed physical block capacity.
 The scheduler samples these four values together at most once per second,
-including while idle. The boundary tree counts each pinned Host entry once
-across all cache groups. When peer exports are enabled, a peer can drop a
-reference before the owner processes its release callback. Those schedulers
-read the reference counts directly when sampling. The gauges can be up to
-one second old and do not measure process RSS or host-memory residency.
+including while idle. By default, the scheduler reads the pinned count from
+the boundary tree. Schedulers with peer exports enabled read reference
+counts directly because a peer can drop its last reference before the
+owner processes the release callback. The gauges can be up to one second
+old and do not measure process RSS or host-memory residency.
 Shared-L2 clients do not export these gauges: their local Host allocators hold
 proxy reservations, not physical storage. Read shared-pool capacity at its owner;
 client proxy counts must not be summed or converted to physical bytes.

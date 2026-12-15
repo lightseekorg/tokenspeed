@@ -1053,6 +1053,8 @@ private:
     Node* first_host_leaf_{nullptr};
     Node* last_host_leaf_{nullptr};
     // Sum of the per-node pinned entry counts, including unlinked roots.
+    // Each Host parent binds to one group at a time, so BlockPool's check
+    // that parent count * max packing <= INT32_MAX also bounds this sum.
     std::int32_t pinned_host_entries_{0};
     // How many nodes have HasHostKvDuplicate.
     std::int32_t host_kv_duplicates_{0};
