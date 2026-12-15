@@ -35,6 +35,7 @@
 #include <span>
 #include <string>
 #include <utility>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -322,6 +323,7 @@ public:
         DeviceRegistration& operator=(const DeviceRegistration&) = delete;
         ~DeviceRegistration() {
             if (!node_) return;
+            node_->tree_->forgetDevicePins(node_);
             auto& segment = *node_->device_segment_;
             auto member = std::ranges::find(segment.members, block_, &DeviceMember::block);
             FatalCheck(member != segment.members.end(), "a registered Device block has a boundary member");
@@ -397,9 +399,28 @@ public:
     void EnableDeviceSegmentRanking() {
         _assert(node_storage_.empty(), "Device ranking starts before publication");
         ranks_device_segments_ = true;
+        device_pins_ = std::make_unique<DevicePins>();
     }
     bool RanksDeviceSegments() const noexcept { return ranks_device_segments_; }
     const DeviceOrder& RankedDeviceSegments() const noexcept { return device_order_; }
+    void DisableDevicePinReuse() noexcept { device_pins_.reset(); }
+
+    // The borrowed reference lives in the index entry and follows relocation.
+    // Recheck ownership on every hit because pins can change between plans.
+    bool IsDeviceSubtreePinned(const Node* node) const {
+        if (!device_pins_) return false;
+        const auto it = device_pins_->find(node);
+        return it != device_pins_->end() && !it->second->unique();
+    }
+
+    void RememberDevicePin(const Node* node, const CacheBlockRef* pin) const {
+        if (!device_pins_) return;
+        for (; node && node->device_segment_; node = node->parent) {
+            auto& current = (*device_pins_)[node];
+            if (current && !current->unique()) break;
+            current = pin;
+        }
+    }
 
     // One holder's claim on one node: while it lives the node stays, and what
     // it stands for -- an index entry, an eviction write-back on its way to the
@@ -734,6 +755,7 @@ public:
     // and the queued candidates go too.
     void ClearAfterCacheClear() {
         _assert(nodes_.empty(), "a cleared cache leaves no boundary node behind");
+        _assert(!device_pins_ || device_pins_->empty(), "a cleared cache leaves no borrowed Device pins");
         _assert(locally_dead_or_gap_nodes_ == 0, "a cleared cache leaves no dead/gap boundary count");
         tails_.Clear();
         dead_candidates_.clear();
@@ -1158,9 +1180,18 @@ private:
         }
     }
 
+    // A pin can only reach an ancestor through a contiguous marked path.
+    // Detach clears that path before a gap opens or the entry goes away.
+    void forgetDevicePins(const Node* node) noexcept {
+        if (!device_pins_) return;
+        while (node && device_pins_->erase(node)) node = node->parent;
+    }
+
     Config config_;
     bool ranks_device_segments_{false};
     DeviceOrder device_order_;
+    using DevicePins = std::unordered_map<const Node*, const CacheBlockRef*>;
+    std::unique_ptr<DevicePins> device_pins_;
     // A hit refreshes consecutive boundaries in the same access epoch.
     DeviceOrder::iterator device_hint_{device_order_.end()};
     CheckpointTree* checkpoints_;

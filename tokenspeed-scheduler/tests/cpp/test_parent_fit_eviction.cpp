@@ -101,10 +101,49 @@ TEST(DeviceSegmentAdmissionTest, PinnedSegmentReportsSharedShortfallUntilRetrySu
     EXPECT_FALSE(cache.LastAdmissionShortfall().l1_mapped_host);
     EXPECT_EQ(tables[0].NumBlocks(), 0);
 
+    const auto& tree = cache.Store().Boundaries();
+    EXPECT_TRUE(tree.IsDeviceSubtreePinned(tree.Find(key.content_hash)));
     pin.reset();
+    EXPECT_FALSE(tree.IsDeviceSubtreePinned(tree.Find(key.content_hash)));
     ASSERT_TRUE(AdmitForTest(cache, tables, kPage));
     EXPECT_FALSE(cache.LastAdmissionShortfall().shared);
     EXPECT_FALSE(cache.LastAdmissionShortfall().l1_mapped_host);
+    cache.Free(tables);
+}
+
+class PinnedDeviceSubtreeTest : public SchedulerTestSuite {
+    SchedulerConfig MakeConfig() override {
+        auto config = SchedulerTestSuite::MakeConfig();
+        config.host_write_policy = SchedulerConfig::HostWritePolicy::kWriteBack;
+        config.device_allocator.total_pages = config.cache_groups[0].total_pages = 4;
+        return config;
+    }
+};
+
+TEST_F(PinnedDeviceSubtreeTest, RemovingAnIntermediatePageBreaksTheRememberedPath) {
+    auto& cache = SchedulerTestAccess::Coordinator(*scheduler_);
+    auto& device = SchedulerTestAccess::Pool(*scheduler_);
+    auto& tree = cache.Store().Boundaries();
+    const std::vector<std::string> hashes{"root", "middle", "leaf"};
+    const auto publication = tree.LinkPublication(CompletedPages{.prefix_hashes = hashes, .first_new_prefix_page = 0});
+    auto blocks = device.AcquireBlocks(0, 3);
+    ASSERT_EQ(blocks.size(), 3u);
+    for (int i = 0; i < 3; ++i) {
+        const CacheKey key{.group_id = 0, .content_hash = ContentHash{hashes[i]}};
+        cache.CacheDeviceBlock(blocks[i], key, i, CacheBoundaryKind::kChunk, /*access_epoch=*/1);
+    }
+    blocks[0].reset();
+    blocks[1].reset();
+    std::vector<BlockTable> tables(1);
+    ASSERT_FALSE(AdmitForTest(cache, tables, PrefixGranularity()));
+    PlanOnce();
+    ASSERT_TRUE(tree.IsDeviceSubtreePinned(tree.Find(ContentHash{"root"})));
+
+    // The pinned leaf no longer prevents eviction of the root across the gap.
+    ASSERT_TRUE(cache.GroupPrefixIndex(0).Invalidate(device, {.group_id = 0, .content_hash = ContentHash{"middle"}}));
+    EXPECT_FALSE(tree.IsDeviceSubtreePinned(tree.Find(ContentHash{"root"})));
+    EXPECT_TRUE(tree.IsDeviceSubtreePinned(tree.Find(ContentHash{"leaf"})));
+    ASSERT_TRUE(AdmitForTest(cache, tables, 2 * PrefixGranularity()));
     cache.Free(tables);
 }
 

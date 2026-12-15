@@ -426,6 +426,18 @@ pool shortfall. Write-back excludes independent L1 mapped Host pools.
 The randomized comparison in `test_parent_fit_eviction.cpp` checks both
 sharded and replicated placements against that walk.
 
+When a Device block has an external owner, the ranked scan remembers
+one such block for its boundary and each Device ancestor up to the first
+gap. Later admissions, including those in later plans, check the block's
+current reference count before skipping a subtree. The tree borrows the
+index entry's block reference, so a relocation follows the new block.
+Removing a member clears the marked path through its ancestors before
+the entry goes away. The table can retain its buckets between scans.
+
+Each admission still uses the current ranking, protects its own prefix
+hits, and computes its own capacity and victims. Peer exports disable
+this reuse because a peer can release a reference during a scan.
+
 Replicated groups have one ownership bucket: every Host hit needs a Device
 destination in that bucket, without looking up or temporarily owning the Host
 block to count it. Sharded groups count destinations by their Host sources'

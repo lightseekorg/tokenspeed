@@ -174,6 +174,8 @@ Scheduler::Scheduler(SchedulerConfig config, std::unique_ptr<PrefillPolicy> pref
     // through the same marks.
     coordinator_.SetCheckpointDemotion(checkpoint_lineage_.has_value() || peer_exports_ != nullptr);
     if (config_.peer_config) {
+        // Peer owners can release a reference concurrently with a scan.
+        coordinator_.Store().Boundaries().DisableDevicePinReuse();
         next_peer_lease_ = config_.peer_config->incarnation << 32;
     }
 

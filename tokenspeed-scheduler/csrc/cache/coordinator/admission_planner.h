@@ -466,8 +466,9 @@ protected:
             for (std::size_t i = 0; i < pending.size(); ++i) {
                 const Node* node = pending[i];
                 for (const auto& member : node->DeviceMembers()) {
-                    if (!member.block->unique() ||
-                        constraints.protected_locations.contains((*member.block)->Location())) {
+                    const bool pinned = !member.block->unique();
+                    if (pinned || constraints.protected_locations.contains((*member.block)->Location())) {
+                        if (pinned) boundary_tree_.RememberDevicePin(node, member.block);
                         visited[node] = Visit::kBlocked;
                         return false;
                     }
@@ -487,6 +488,7 @@ protected:
             while (next != order.end()) {
                 const Node* root = next->second;
                 ++next;
+                if (boundary_tree_.IsDeviceSubtreePinned(root)) continue;
                 if (visited.contains(root)) continue;
                 if (!can_take(root)) {
                     visited[root] = Visit::kBlocked;
