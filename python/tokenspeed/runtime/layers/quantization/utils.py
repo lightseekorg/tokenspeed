@@ -24,13 +24,8 @@ import re
 from collections.abc import Iterable, Mapping
 from types import MappingProxyType
 
-import numpy
 import torch
 from torch.nn import Module
-
-from tokenspeed.runtime.layers.quantization.compressed_tensors.scalar_type import (
-    ScalarType as ScalarType,
-)
 
 # Fused projections are absent from ModelOpt ignore lists, which name the
 # constituent shards instead (e.g. ``...ple.key_proj``/``...ple.value_proj``).
@@ -354,74 +349,6 @@ def convert_to_channelwise(
         start = end
 
     return weight_scale_channel
-
-
-def update_tensor_inplace(old: torch.Tensor, new: torch.Tensor) -> None:
-    old.copy_(new)
-
-
-# Newly generated tensors need to replace existing tensors that are
-# already registered as parameters by TokenSpeed (and won't be freed)
-def replace_parameter(
-    mod: torch.nn.Module, name: str, new: torch.Tensor | torch.nn.Parameter
-) -> None:
-
-    old = getattr(mod, name)
-    if (
-        type(old) is type(new)
-        and old.dtype == new.dtype
-        and old.untyped_storage().nbytes() == new.untyped_storage().nbytes()
-    ):
-        # If we can just update in-place to avoid re-registering
-        #   can be faster if the underlying storage is the same
-        update_tensor_inplace(old, new)
-    else:
-        # Fallback re-register parameter, convert to Parameter if necessary
-        # this not only ensures we don't register a tensor as a parameter, but
-        # also ensures that all parameter subclasses get re-registered as
-        # parameters for `torch.compile` compatibility
-        if not isinstance(new, torch.nn.Parameter):
-            new = torch.nn.Parameter(new, requires_grad=False)
-        mod.register_parameter(name, torch.nn.Parameter(new, requires_grad=False))
-
-
-def get_pack_factor(num_bits):
-    if num_bits <= 0 or 32 % num_bits != 0:
-        raise ValueError(f"Unsupported num_bits = {num_bits}")
-    return 32 // num_bits
-
-
-def unpack_cols(
-    packed_q_w: torch.Tensor,
-    num_bits: int,
-    size_k: int,
-    size_n: int,
-):
-    pack_factor = get_pack_factor(num_bits)
-    if size_n % pack_factor != 0:
-        raise ValueError(f"size_n={size_n} must be divisible by {pack_factor}.")
-    expected_shape = (size_k, size_n // pack_factor)
-    if packed_q_w.shape != expected_shape:
-        raise ValueError(
-            f"packed_q_w.shape = {packed_q_w.shape} size_k = {size_k}, "
-            f"size_n = {size_n} pack_Factor = {pack_factor}"
-        )
-
-    orig_device = packed_q_w.device
-
-    packed_q_w_cpu = packed_q_w.cpu().numpy().astype(numpy.uint32)
-    q_res = numpy.zeros((size_k, size_n), dtype=numpy.uint32)
-
-    mask = (1 << num_bits) - 1
-    for i in range(pack_factor):
-        vals = packed_q_w_cpu & mask
-        packed_q_w_cpu >>= num_bits
-        q_res[:, i::pack_factor] = vals
-
-    q_res = torch.from_numpy(q_res.astype(numpy.int32)).to(orig_device)
-    q_res = q_res.contiguous()
-
-    return q_res
 
 
 def block_dequant(

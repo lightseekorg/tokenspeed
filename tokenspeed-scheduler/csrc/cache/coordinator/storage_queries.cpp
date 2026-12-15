@@ -159,7 +159,8 @@ StorageQuery StorageQueries::MissingStorageKeys(const PromptPrefix& prompt, std:
     std::unordered_set<CacheKey, CacheKeyHash> possible;
     for (const std::size_t i : store_.MatchOrder()) {
         const auto per_prefix = store_.BlocksPerBoundary(static_cast<std::int32_t>(i));
-        const auto end = static_cast<std::size_t>(prompt.max_tokens / store_.PrefixGranularity() * per_prefix);
+        const auto end = static_cast<std::size_t>(prompt.max_tokens / store_.PrefixGranularity()) *
+                         static_cast<std::size_t>(per_prefix);
         for (std::size_t j = 0; j < end; ++j) possible.insert((*local.group_keys)[i][j]);
         for (const auto& candidate : candidates) {
             if (candidate.tail_tokens > 0) {

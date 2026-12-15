@@ -371,13 +371,10 @@ class LogitsProcessor(nn.Module):
     ):
         """``tp_*`` describe the group ``lm_head`` is vocab-sharded over.
 
-        ``dp_lm_head_tp`` selects the layout where that group's ranks are
-        data-parallel for attention. ``attn_tp_size`` describes replicated
-        rows within each attention TP group: each DP slot is gathered once
-        before the logits GEMM and full-vocab logits returned to its peers.
-        This layout requires ``skip_all_gather`` because it uses a dedicated
-        vocab exchange. With ``dp_lm_head_tp=False``, every rank of the head
-        group holds the same rows.
+        ``dp_lm_head_tp`` marks a vocabulary-sharded head under attention DP.
+        Ranks in the same attention TP group already have the same input rows.
+        A head spanning multiple DP replicas gathers their rows before the
+        GEMM. Both layouts set ``skip_all_gather`` to use their own exchange.
         """
         super().__init__()
         self.config = config
@@ -612,7 +609,16 @@ class LogitsProcessor(nn.Module):
             ),
         )
 
+    @property
+    def dp_sampling_replicated_head(self) -> bool:
+        """Whether batch-DP verification can split rows before the head GEMM."""
+        return self.skip_all_gather and not self.dp_lm_head_tp
+
     def configure_dp_logits_layout(self, runtime: DpSamplingRuntimeConfig) -> None:
+        if self.dp_lm_head_tp and self.tp_size != self.attn_tp_size:
+            raise ValueError(
+                "DP sampling requires aligned attention and LM head TP groups"
+            )
         if (
             not runtime.enabled
             or runtime.topology is None
@@ -1418,7 +1424,7 @@ class LogitsProcessor(nn.Module):
                 "configured with dp_sampling"
             )
 
-        if dp_sampling and self.skip_all_gather:
+        if dp_sampling and self.dp_sampling_replicated_head:
             if self._logits_layout_executor is None:
                 raise RuntimeError(
                     "dp_sampling logits layout executor is not configured"
@@ -1429,9 +1435,7 @@ class LogitsProcessor(nn.Module):
 
         lm_head_tp_row_counts: list[int] | None = None
         local_dp_rows: slice | None = None
-        if self.dp_lm_head_tp:
-            if dp_sampling:
-                raise RuntimeError("dp_lm_head_tp cannot combine with DP sampling")
+        if self.dp_lm_head_tp and not dp_sampling:
             if self._row_replicas == self.tp_size:
                 # The head stays within one attention TP group. Every peer
                 # already owns the same hidden rows; no input exchange is needed.
@@ -1593,7 +1597,7 @@ class LogitsProcessor(nn.Module):
                     self.tp_group,
                     input_split_sizes=lm_head_tp_row_counts,
                 )
-        elif dp_sampling and not self.skip_all_gather:
+        elif dp_sampling and not self.dp_sampling_replicated_head:
             if self._logits_layout_executor is None:
                 raise RuntimeError(
                     "dp_sampling logits layout executor is not configured"
