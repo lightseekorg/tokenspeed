@@ -155,11 +155,12 @@ def _dense_case(
     _assert_close_to_reference(replayed, reference[prompt + spec_width :], fraction)
 
 
-def _prepare_value_tail(heads: int):
-    """Prepare the KVP group's decode exchange with the fused value tail of ``heads`` heads.
+def _prepare_value_tail(attention, heads: int):
+    """Prepare the KVP group's decode exchange with the fused value tail of
+    ``heads`` heads and give ``attention`` every rank's W_UV heads.
 
     As the device setup does; returns the tail and a patch that counts its
-    projecting calls.
+    projection-first calls.
     """
     from unittest import mock
 
@@ -186,10 +187,19 @@ def _prepare_value_tail(heads: int):
         pull_bytes=0,
         score_pull_bytes=0,
     )
+    assert comm.takes_group_value_weight(group)
+    attention.group_value_weight = comm.gather_group_value_weight(
+        attention.owned_decode_value_weight(), group, None
+    )
+    attention.group_value_streams = comm.streams_group_value_projection(group)
+    assert attention.group_value_streams
     return (
         comm._VALUE_TAILS[group],
         mock.patch.object(
-            DcpValueTail, "__call__", autospec=True, side_effect=DcpValueTail.__call__
+            DcpValueTail,
+            "project_partials",
+            autospec=True,
+            side_effect=DcpValueTail.project_partials,
         ),
     )
 
@@ -206,8 +216,10 @@ def _selection_case(
 ):
     """History past index_topk: the group selects what one rank holding the
     whole history selects, and attends it to the same output; with
-    ``value_tail`` its owned decode merges and projects in the fused tail.
-    ``heads`` per rank and ``dsa_kernel_solution`` as ``_sharded_layer``."""
+    ``value_tail`` its prefill and decode project every source first and merge
+    the values in the fused tail, except a row-sharded prefill, which projects
+    the rows it hands back. ``heads`` per rank and ``dsa_kernel_solution`` as
+    ``_sharded_layer``."""
     from test.runtime.test_kimi_k31 import (
         _assert_close_to_reference,
         _k31_attention_stack,
@@ -265,7 +277,14 @@ def _selection_case(
     run = dict(prompt=prompt, spec_width=spec_width, blocks=blocks)
     if value_tail:
         assert sharded[0].owned_decode_value_weight() is not None
-        tail, projecting = _prepare_value_tail(heads)
+        from tokenspeed.runtime.layers.attention.backends.paged.dsa import DSABackend
+
+        tail, projecting = _prepare_value_tail(sharded[0], heads)
+        (leaf,) = [
+            leaf for leaf in sharded[2].leaves.values() if isinstance(leaf, DSABackend)
+        ]
+        # A row-sharded prefill projects the rows it hands back, without the tail.
+        calls, rounds = (2, 2) if leaf._history_rows_sharded else (3, 4)
         torch.cuda.synchronize()
         before = int(tail.mailbox.ctrl[0])
         with projecting as tail_calls:
@@ -273,12 +292,9 @@ def _selection_case(
                 *sharded, hidden, **run
             )
         torch.cuda.synchronize()
-        launches = int(tail.mailbox.ctrl[0]) - before
-        # A projecting tail fuses an owned top-k; else it merges, then projection runs.
-        if tail.project and sharded[2].takes_owned_decode_topk(sharded[0].attn_mqa):
-            assert tail_calls.call_count
-        else:
-            assert launches and not tail_calls.call_count
+        # The prefill, the eager decode and the captured one; the replay too.
+        assert tail_calls.call_count >= calls
+        assert int(tail.mailbox.ctrl[0]) - before >= rounds
     else:
         *outputs, (slots, counts) = _prefill_then_decode_twice(*sharded, hidden, **run)
     *expected, (expected_slots, expected_counts) = _prefill_then_decode_twice(

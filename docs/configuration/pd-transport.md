@@ -209,15 +209,19 @@ refused enqueue or unavailable connection. Retries do not extend the deadline.
 This wait is independent of the earlier receive timeout.
 
 `--disaggregation-retirement-timeout SECONDS` sets this wait on Decode
-(default: 60 seconds; must be positive). A room can retire when every target
+(default 60 seconds). The value must round to a nonzero duration in
+nanoseconds and be less than 2⁶⁴ seconds. A room can retire when every target
 acknowledges, or when this deadline expires. Decode ranks agree before reporting
 `Stopped`; the scheduler releases the request's KV after its remaining local
 forwards finish. A room that never advertised landing pages can retire locally.
+After retirement, each Decode rank retries cancellation for up to 60 more
+rounds per room, at most once per second, without retaining KV pages. It
+contacts only unacknowledged targets and stops early on full acknowledgment,
+a cache identity change, or loss of the Prefill node. Exhausting the retries
+does not prove remote writes have stopped. Use a fresh room for every request.
 
 The timeout affects only that receive. It does not stop the Decode engine or
-replace the shared registration. The old
-`--disaggregation-unsafe-retirement-on-timeout` option remains accepted for
-configuration compatibility and is no longer needed to enable this behavior.
+replace the shared registration.
 
 Timeout retirement logs `event=ts_decode_kv_timeout_release`, with missing
 targets and wait time. The replica leader increments

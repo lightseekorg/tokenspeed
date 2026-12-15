@@ -169,15 +169,29 @@ def test_decode_scores(captured_logits, heads, q_len):
         )
 
 
-def test_decode_grouped_bf16_scores_match_independent(captured_logits):
+@pytest.mark.parametrize("width", [5, 6])
+def test_decode_grouped_bf16_scores_match_independent(captured_logits, width):
     torch.manual_seed(17)
-    requests, width, heads, pages = 3, 5, 32, 66
+    requests, heads, pages = 3, 32, 66
     plane, _ = _mxfp4_plane(
         torch.randn(requests * pages * _PAGE, _DIM, device="cuda", dtype=torch.bfloat16)
     )
-    table = torch.arange(requests * pages, device="cuda", dtype=torch.int32).view(
-        requests, pages
-    )
+    # A mixed batch can start at a nonzero offset in the decode buffer.
+    storage = torch.zeros((requests + 2, pages), device="cuda", dtype=torch.int32)
+    table = storage[1:-1]
+    table.copy_(torch.randperm(requests * pages, device="cuda").view_as(table))
+    rows = dsa_deep_gemm._logits_block_table(table, width)
+    if pages % width == 0:
+        assert rows.data_ptr() == table.data_ptr()
+        assert torch.equal(rows[::width], table)
+        # A slice without the guard row cannot back the final overlapping row.
+        short = storage[2:]
+        assert torch.equal(
+            dsa_deep_gemm._logits_block_table(short, width),
+            short.repeat_interleave(width, dim=0),
+        )
+    else:
+        assert torch.equal(rows, table.repeat_interleave(width, dim=0))
     lengths = torch.tensor([3100, 777, 4100], device="cuda", dtype=torch.int32)
     q, scales, _ = _mxfp4_query(requests * width, heads)
     weights = torch.rand(requests * width, heads, device="cuda")
@@ -215,6 +229,7 @@ def test_decode_grouped_bf16_scores_match_independent(captured_logits):
     with torch.cuda.graph(graph):
         grouped_scores, grouped_counts = run(True)
     lengths.copy_(torch.tensor([3001, 0, 3999], device="cuda", dtype=torch.int32))
+    table.copy_(table.flip(0))
     q.bitwise_xor_(1)
     graph.replay()
     independent_scores, independent_counts = run(False)
