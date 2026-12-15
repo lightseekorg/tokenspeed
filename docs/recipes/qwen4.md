@@ -91,9 +91,9 @@ MoE layout:
 The launch command above serves one GPU at TP1. The following notes tune it:
 
 - The gateway reads the conventional tokenizer and Jinja chat template that
-  the checkpoint ships under `tokenizer-compat/`. It can produce different
-  token IDs than the reference encoder when user text contains
-  control-token-like strings such as `<think>`.
+  the checkpoint ships under `tokenizer-compat/`. The conventional tokenizer
+  can produce different token IDs than the reference encoder when user text
+  contains control-token-like strings such as `<think>`.
 - `--speculative-draft-moe-quantization mxfp4` applies to the MXFP4 checkpoint
   only: the MXFP4-AttnFP8-PLEFP8 checkpoint already holds MXFP4 MTP experts,
   and the flag is refused for it.
@@ -133,8 +133,9 @@ The launch command above serves one GPU at TP1. The following notes tune it:
   its indexer and attention inside its decode-step graphs.
 - `--decode-monokernel` runs each target layer of a decode step of one or
   two requests (the 3-step MTP verify of 4 or 8 rows) as one gfx950 launch,
-  the Qwen4-Exp monokernels at this checkpoint's dimensions (both
-  checkpoints), and the MTP draft layer of a draft step of up to 8 requests.
+  using the Qwen4-Exp monokernels at this checkpoint's dimensions (both
+  checkpoints). The flag runs the MTP draft layer of a draft step of up to 8
+  requests the same way.
   One request decodes about 30% faster (a 3.5 instead of 4.7 ms cycle), two
   about 5% faster, four to eight 1% to 3% faster; larger batches keep the
   regular path. Keep `--speculative-draft-moe-quantization mxfp4` with it on the
