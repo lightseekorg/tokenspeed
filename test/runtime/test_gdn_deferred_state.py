@@ -1126,3 +1126,31 @@ def test_flashinfer_retirement_then_padded_replay():
             )
             torch.testing.assert_close(conv(fi)[page], conv(ref)[page], atol=0, rtol=0)
         frontier.index_add_(0, requests[:count].long(), keep)
+
+
+@pytest.mark.parametrize("backend", ["triton", "flashinfer"])
+def test_idle_replay_leaves_retained_history_untouched(backend):
+    if backend == "flashinfer" and torch.cuda.get_device_capability() != (10, 7):
+        pytest.skip("FlashInfer retained verify requires Rubin")
+    value = case(False, 16, gdn_verify_backend=backend)
+    slots = torch.tensor([1, 2], device="cuda", dtype=torch.int32)
+    frontier = torch.zeros(10, device="cuda", dtype=torch.int32)
+    stopped = torch.zeros(10, device="cuda", dtype=torch.bool)
+    accepted = torch.tensor([3, 2], device="cuda", dtype=torch.int32)
+    refresh(value, [1, 2])
+    run(value, slots, frontier, stopped, accepted)
+    history = value.backend._retained_history
+    private = (
+        (history.state, history.keys, history.updates, history.gates)
+        if backend == "flashinfer"
+        else (history.records,)
+    )
+    # Unused lanes may hold arbitrary floating-point bits, so compare bytes.
+    tensors = [x[:, 1:3].view(torch.uint8) for x in (*private, history.ring)]
+    tensors.append(history.slot_state[1:3].view(torch.uint8))
+    before = [x.clone() for x in tensors]
+    # No row is live, so the verifier must skip the slots of the earlier round.
+    refresh(value, [])
+    value.forward()
+    for actual, expected in zip(tensors, before, strict=True):
+        assert torch.equal(actual, expected)

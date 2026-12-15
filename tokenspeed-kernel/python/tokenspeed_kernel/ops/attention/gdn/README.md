@@ -519,7 +519,9 @@ lifetimes. Stopped and retracted requests publish before the slot is reused.
 
 `verify_fp16_history` compiles the installed FlashInfer Rubin kernel for
 the Q/K/V token pitches of the convolution and the dynamic strides of the
-projection gates. The batch and pool lengths stay dynamic. It writes directly
+projection gates. The batch and pool lengths stay dynamic. FlashInfer derives
+the value heads per CTA from the batch size, so the first launch compiles
+every such tier and later batch sizes select among them. It writes directly
 into a caller-owned output, so sequential layers reuse the buffer after
 their consumers finish. The adapter uses round-to-nearest and the
 nonpersistent, single-device launch.

@@ -748,7 +748,24 @@ class GdnRetainedReplay:
 
 @dataclass(frozen=True)
 class GdnFlashInferReplay:
-    """Private slot state, prepared cursors and caller-owned verify output."""
+    """Private slot state, prepared cursors and caller-owned verify output.
+
+    Attributes:
+        state: One layer's private FP16 recurrent state ``[slots, HV, V, K]``,
+            indexed by execution slot. Verify folds flushed history into it.
+        keys: BF16 ring of normalized keys ``[slots, H, 32, K]``.
+        updates: FP16 ring of corrections ``[slots, HV, 32, V]``.
+        gates: FP32 ring of cumulative log decays ``[slots, HV, 32]``.
+        slots: INT32 ``[B]`` execution slot of each batch row, or -1 for a
+            row that verify skips.
+        lengths: INT32 ``[B]`` accepted history entries of each row's slot.
+        bases: INT32 ``[B]`` ring index of each row's first history entry.
+        output: Contiguous BF16 ``[B, T, HV, V]`` buffer that verify writes
+            and returns. The caller owns it until its last consumer and
+            clears the rows that verify skips.
+        flush_min: History length from which verify folds a row's history
+            into ``state`` before appending its candidates.
+    """
 
     state: torch.Tensor
     keys: torch.Tensor
@@ -1015,11 +1032,15 @@ def gdn_decode_mtp(
             is given exactly when ``gdn_tree_verify_needs_node_states(T,
             state_dtype=initial_state.dtype, q_dtype=q.dtype)``.
             Kernel selection requires tree support; ``None`` is a chain.
-        pending_replay: Pass None for committed-state verify. Both replay descriptors
-            require an output-only chain verify with ``replay_payload=None``.
+        pending_replay: Pass None for committed-state verify. Every replay descriptor
+            requires an output-only chain verify with ``replay_payload=None``.
             ``GdnPendingReplay`` replays accepted prefixes from payload banks.
             ``GdnRetainedReplay`` reads accepted FP32 history records and writes
             candidate records into the same arena. It requires ``output_norm=None``.
+            ``GdnFlashInferReplay`` verifies against its private FP16 slot state
+            instead of the state pool and returns its caller-owned ``output``.
+            It requires ``output_norm=None``, ``use_qk_l2norm=True`` and no
+            ``override`` or ``solution``.
         replay_payload: Optional contiguous ``[B * T, num_q_heads * head_dim +
             num_v_heads * head_v_dim + 2 * num_v_heads]`` ReplaySSM payload, in
             the inputs' dtype, that a chunked ReplaySSM tree verify fills with

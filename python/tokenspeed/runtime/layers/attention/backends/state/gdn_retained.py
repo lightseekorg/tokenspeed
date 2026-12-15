@@ -230,6 +230,17 @@ class _GdnHistoryWorkspace:
             taps=self.taps,
         )
 
+    def skip_round(self, batch: int) -> None:
+        """Keep a forward that carries no prepared round off the history.
+
+        Capture and idle replay run the verifier on ``batch`` padded rows
+        without ``prepare``. Their padded state pages already make the
+        verifier skip every row, so the base workspace has nothing to do.
+
+        Args:
+            batch: Number of leading batch rows the forward runs.
+        """
+
     def warmup(self, conv: torch.Tensor, state: torch.Tensor) -> None:
         """Compile the prepare and acceptance stages before a request owns a slot."""
         slots = torch.zeros(1, device=self.ring.device, dtype=torch.int64)

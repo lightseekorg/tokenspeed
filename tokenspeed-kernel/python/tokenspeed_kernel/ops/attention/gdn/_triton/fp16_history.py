@@ -21,11 +21,16 @@
 
 """Publish FlashInfer's private FP16 GDN history into the model's BF16 state pages."""
 
+import torch
 from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.platform import current_platform
 
 
-@triton.jit(do_not_specialize=["rows", "page_table_stride"])
+@triton.jit(
+    do_not_specialize=["rows", "page_table_stride"],
+    # A single-layer publish passes these tables from an odd 8-byte offset.
+    do_not_specialize_on_alignment=["addresses", "page_strides", "group_indices"],
+)
 def _publish_fp16_history(
     state,
     keys,
@@ -116,21 +121,21 @@ def _publish_fp16_history(
 
 
 def publish_fp16_history(
-    state,
-    keys,
-    updates,
-    gates,
+    state: torch.Tensor,
+    keys: torch.Tensor,
+    updates: torch.Tensor,
+    gates: torch.Tensor,
     *,
-    lengths,
-    bases,
-    slots,
-    pages,
-    state_addresses,
-    state_row_strides,
-    group_indices,
-    selected=None,
-    gathered=None,
-):
+    lengths: torch.Tensor,
+    bases: torch.Tensor,
+    slots: torch.Tensor,
+    pages: torch.Tensor,
+    state_addresses: torch.Tensor,
+    state_row_strides: torch.Tensor,
+    group_indices: torch.Tensor,
+    selected: torch.Tensor | None = None,
+    gathered: torch.Tensor | None = None,
+) -> None:
     """Fold the specified execution slots into their public BF16 pages in place.
 
     Private tensors are dense, layer-major FI buffers (FP16 state and updates,
@@ -139,10 +144,17 @@ def publish_fp16_history(
     Per-slot lengths (0..16) and bases describe accepted history. For each
     layer, pages[group_indices[layer], row] names a distinct writable page at
     state_addresses[layer] with its element stride. Negative slots and page
-    IDs <= 0 are skipped. Inputs, including the private state, are read only.
-    """
-    import torch
+    IDs <= 0 are skipped. The private tensors and the cursors are read only.
 
+    Args:
+        selected: Optional INT32 row list with its count at index
+            ``slots.numel()``. Only the listed rows are published; None
+            publishes every row.
+        gathered: Optional contiguous FP32 ``[rows, HV, V, K]`` destination
+            for a single layer. When given, each published row's folded
+            state overwrites its row here and the public pages are not
+            written.
+    """
     layers, capacity, hv, v, k = state.shape
     h = keys.shape[2]
     if k != 128 or v != 128 or not h or hv % h:
@@ -295,7 +307,11 @@ def _seed_private(
         tl.store(private + (layer * capacity + slot) * HV * D * D + off, value)
 
 
-@triton.jit(do_not_specialize=["batch"])
+@triton.jit(
+    do_not_specialize=["batch"],
+    # A mixed forward passes these as slices that start after its prefill rows.
+    do_not_specialize_on_alignment=["requests", "accepted"],
+)
 def _accept_rows(
     fi_slots,
     requests,
@@ -336,22 +352,56 @@ def _accept_rows(
 
 
 def prepare_fp16_history(
-    slots,
-    slot_state,
-    bases,
-    fi_slots,
-    lengths,
-    starts,
-    heads,
-    selected,
-    reads,
-    writes,
-    addresses,
-    strides,
-    groups,
-    private,
-    live,
-):
+    slots: torch.Tensor,
+    slot_state: torch.Tensor,
+    bases: torch.Tensor,
+    fi_slots: torch.Tensor,
+    lengths: torch.Tensor,
+    starts: torch.Tensor,
+    heads: torch.Tensor,
+    selected: torch.Tensor,
+    reads: torch.Tensor,
+    writes: torch.Tensor,
+    addresses: torch.Tensor,
+    strides: torch.Tensor,
+    groups: torch.Tensor,
+    private: torch.Tensor,
+    live: int,
+) -> None:
+    """Prepare one verify round's rows and seed the private state of fresh slots.
+
+    A row is live when it precedes ``live``, its execution slot is neither
+    the null slot 0 nor the last, padding slot, and it has a positive write
+    page in some group. Every other row is padding.
+
+    Args:
+        slots: INT64 or INT32 ``[B]`` execution slot of each batch row.
+        slot_state: INT32 ``[S, 2]`` accepted history length and encoded
+            convolution ring head per execution slot. Read only.
+        bases: INT32 ``[S]`` ring index of each slot's first history entry.
+            Read only.
+        fi_slots: INT32 ``[>= B]`` output: the slot of each live row and -1
+            for padding.
+        lengths: INT32 ``[>= B]`` output: each row's history length, 0 for
+            padding and for a slot without a ring head.
+        starts: INT32 ``[>= B]`` output: each row's history base, likewise 0.
+        heads: INT32 ``[>= B]`` output: each row's encoded ring head, 0 for
+            padding.
+        selected: INT32 ``[>= B + 1]`` output: the live rows whose slot has no
+            ring head, with their count at index ``B``.
+        reads: INT32 group-major ``[groups, >= B]`` page table that holds
+            each row's public checkpoint.
+        writes: INT32 page table of the same layout with each row's live
+            page.
+        addresses: UINT64 ``[L]`` address of each layer's public BF16 state
+            pool.
+        strides: INT64 ``[L]`` element stride of one page in that pool.
+        groups: INT64 ``[L]`` page-table group of each layer.
+        private: FP16 ``[L, S, HV, V, K]`` private state. The slots of the
+            selected rows are overwritten with their read pages, or with
+            zeros when a read page is not positive.
+        live: Number of leading rows that belong to requests.
+    """
     batch = slots.numel()
     layers, capacity, hv, _, dim = private.shape
     _prepare_rows[(1,)](
@@ -390,20 +440,51 @@ def prepare_fp16_history(
 
 
 def accept_fp16_history(
-    slots,
-    requests,
-    accepted,
-    stopped,
-    lengths,
-    starts,
-    heads,
-    slot_state,
-    bases,
-    selected,
-    width,
-    taps,
-    flush_min,
-):
+    slots: torch.Tensor,
+    requests: torch.Tensor,
+    accepted: torch.Tensor,
+    stopped: torch.Tensor,
+    lengths: torch.Tensor,
+    starts: torch.Tensor,
+    heads: torch.Tensor,
+    slot_state: torch.Tensor,
+    bases: torch.Tensor,
+    selected: torch.Tensor,
+    width: int,
+    taps: int,
+    flush_min: int,
+) -> None:
+    """Advance each prepared row's slot by its accepted prefix.
+
+    A row keeps ``clamp(accepted, 1, width)`` candidates. When its prepared
+    length had reached ``flush_min``, verify folded that history into the
+    private state, so the slot's base advances past it and its length
+    restarts at the kept count. Otherwise the kept count extends the length.
+    The convolution ring head advances by the kept count around the
+    ``width + taps`` ring.
+
+    Args:
+        slots: INT32 ``[>= B]`` prepared slot of each row. Rows with a slot
+            <= 0 are left untouched.
+        requests: Integer ``[B]`` request slot of each row, indexing
+            ``stopped``.
+        accepted: INT32 ``[B]`` accepted candidates per row. Its length sets
+            the number of rows.
+        stopped: Boolean stop flag per request slot.
+        lengths: INT32 ``[>= B]`` prepared history lengths. Read only.
+        starts: INT32 ``[>= B]`` prepared history bases. Read only.
+        heads: INT32 ``[>= B]`` prepared encoded ring heads, advanced in
+            place.
+        slot_state: INT32 ``[S, 2]`` per-slot table. Receives the new length
+            and the advanced head, or head 0 for a stopped request.
+        bases: INT32 ``[S]`` per-slot history bases, advanced modulo the 32
+            ring entries.
+        selected: INT32 ``[>= B + 1]`` output: the rows of stopped requests,
+            with their count at index ``B``.
+        width: Candidates per verify round.
+        taps: Convolution taps kept ahead of the candidates in the ring.
+        flush_min: History length from which verify flushes a row.
+    """
     _accept_rows[(1,)](
         slots,
         requests,

@@ -127,11 +127,11 @@ class GdnAttnBackend(CapacityPrefillBackend):
         self._defer_recurrent_state = defer_recurrent_state
         self._history_capacity = linear_attn.history_capacity
         self._pending_state: GdnPendingState | None = None
-        self._history_type = (
-            GdnFlashInferHistory
-            if linear_attn.gdn_verify_backend == "flashinfer"
-            else GdnRetainedHistory
-        )
+        # An unknown backend name fails here instead of selecting Triton.
+        self._history_type = {
+            "triton": GdnRetainedHistory,
+            "flashinfer": GdnFlashInferHistory,
+        }[linear_attn.gdn_verify_backend]
         self._retained_history: GdnRetainedHistory | GdnFlashInferHistory | None = None
         self._request_stopped: torch.Tensor | None = None
         self._request_slot_count = RequestSlotLayout(
@@ -518,6 +518,20 @@ class GdnAttnBackend(CapacityPrefillBackend):
                 device_slots = slots.pin_memory().to(self.device, non_blocking=True)
                 history.materialize(group_pages, group_pages, device_slots)
 
+    def init_forward_metadata_capture_cuda_graph(
+        self,
+        bs: int,
+        req_pool_indices: torch.Tensor,
+        seq_lens: torch.Tensor,
+        forward_mode: ForwardMode,
+        **kwargs,
+    ):
+        super().init_forward_metadata_capture_cuda_graph(
+            bs, req_pool_indices, seq_lens, forward_mode, **kwargs
+        )
+        if self._retained_history is not None:
+            self._retained_history.skip_round(bs)
+
     def refresh_decode_metadata(
         self,
         bs: int,
@@ -543,15 +557,19 @@ class GdnAttnBackend(CapacityPrefillBackend):
             **kwargs,
         )
         history = self._retained_history
-        if history is not None and self._verify_commit_ctx is not None:
-            assert self._execution_slots is not None
-            history.prepare(
-                self._execution_slots[num_extends : num_extends + bs],
-                req_pool_indices[:bs],
-                self.state_in_tables[bs - 1],
-                self.state_out_tables[bs - 1],
-                actual_bs=actual_bs,
-            )
+        if history is None:
+            return
+        if self._verify_commit_ctx is None:
+            history.skip_round(bs)
+            return
+        assert self._execution_slots is not None
+        history.prepare(
+            self._execution_slots[num_extends : num_extends + bs],
+            req_pool_indices[:bs],
+            self.state_in_tables[bs - 1],
+            self.state_out_tables[bs - 1],
+            actual_bs=actual_bs,
+        )
 
     def _prepare_prefill_state_inputs(
         self,

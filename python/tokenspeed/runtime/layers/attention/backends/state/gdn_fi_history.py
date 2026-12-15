@@ -38,7 +38,17 @@ from tokenspeed.runtime.layers.attention.backends.state.gdn_retained import (
 )
 
 
-def fi_history_extra_bytes(layers, batch, slots, capacity, h, hv, k, v, width):
+def fi_history_extra_bytes(
+    layers: int,
+    batch: int,
+    slots: int,
+    capacity: int,
+    h: int,
+    hv: int,
+    k: int,
+    v: int,
+    width: int,
+) -> int:
     """Byte difference from the FP32 retained arena, including the shared output."""
     records = layers * slots * capacity * (h * k + hv * (v + 1)) * 4
     private = layers * slots * (2 * hv * v * k + 32 * (2 * h * k + 2 * hv * v + 4 * hv))
@@ -111,8 +121,10 @@ class GdnFlashInferHistory(_GdnHistoryWorkspace):
         # FI skips negative rows. Clear them once before any layer consumes the
         # output, including when a smaller live cohort reuses a captured graph.
         self.output[actual_bs:batch].zero_()
+        # The graph-stable copy keeps the pointer alignment of a mixed-forward
+        # slice out of the kernel's specialization.
         prepare_fp16_history(
-            slots,
+            self.decode_slots[:batch],
             self.slot_state,
             self.bases,
             self.fi_slots,
@@ -128,6 +140,12 @@ class GdnFlashInferHistory(_GdnHistoryWorkspace):
             self.state,
             actual_bs,
         )
+
+    def skip_round(self, batch):
+        # FI selects rows by these slots rather than by the padded state pages,
+        # so slots left by an earlier round would be verified and flushed again.
+        self.fi_slots[:batch].fill_(-1)
+        self.output[:batch].zero_()
 
     def _publish(self, layers, slots, pages, heads, *, gathered=None):
         publish_fp16_history(

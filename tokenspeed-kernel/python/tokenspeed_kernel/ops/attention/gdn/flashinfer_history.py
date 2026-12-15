@@ -30,8 +30,29 @@ from tokenspeed_kernel.platform import ArchVersion, current_platform
 
 
 def validate_fp16_history(
-    state, heads, value_heads, key_dim, value_dim, width, capacity
-):
+    state: torch.Tensor,
+    heads: int,
+    value_heads: int,
+    key_dim: int,
+    value_dim: int,
+    width: int,
+    capacity: int,
+) -> None:
+    """Check that the FlashInfer retained verifier supports a configuration.
+
+    Args:
+        state: Public recurrent-state pool; it must be BF16.
+        heads: Key heads.
+        value_heads: Value heads, 1 to 4 per key head.
+        key_dim: Key head dimension; it must be 128.
+        value_dim: Value head dimension; it must be 128.
+        width: Candidates per verify round, 2 to 8.
+        capacity: Retained history entries per slot, ``width`` to 16.
+
+    Raises:
+        ValueError: The configuration or the current platform, which must be
+            NVIDIA SM107, is unsupported.
+    """
     platform = current_platform()
     if (
         not platform.is_nvidia
@@ -50,7 +71,15 @@ def validate_fp16_history(
         )
 
 
-def select_history_rows(mask, selected):
+def select_history_rows(mask: torch.Tensor, selected: torch.Tensor) -> None:
+    """List the rows set in a mask.
+
+    Args:
+        mask: Boolean ``[rows]`` device vector.
+        selected: INT32 ``[>= rows + 1]`` output on the same device. Receives
+            the set rows in ascending order, then their count at index
+            ``rows``.
+    """
     from tokenspeed_kernel.ops.attention.gdn.triton import _gdn_selected_requests
 
     _gdn_selected_requests[(1,)](mask, selected, mask.numel(), 128)

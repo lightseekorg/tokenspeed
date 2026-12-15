@@ -3405,6 +3405,16 @@ their verify history. Retraction uses the same State fold and peer
 acknowledgment as KDA. The cache recipe budgets the records, rings, and verify
 metadata in the CPU-backed `attention_state` region.
 
+On a Rubin GDN target, the optional FlashInfer retained verifier keeps private
+FP16 state per execution slot. A fresh slot imports its public BF16 checkpoint.
+The backend publishes accepted state and convolution taps on stop, retraction,
+or transition to prefill. It budgets one verify output shared by sequential
+layers and clears padded output rows when refreshing the decode metadata.
+This verifier selects rows by their execution slots, not by the padded State
+pages. A capture or idle replay, which prepares no round, therefore marks
+every row's slot as padding so that the verifier skips the slots of an
+earlier round.
+
 ## Canonical draft sampling scratch
 
 The `rl-bitwise` draft sampler selects the canonical probability recipe through
@@ -3432,9 +3442,3 @@ The DSA wrapper refreshes mixed-forward indexer metadata through the same
 per-batch-size buffers as decode. Context rows, causal KV lengths and the
 retained plan allocate on first use; later forwards overwrite them in place.
 Only decode rows enter a mixed-forward indexer plan.
-
-On a Rubin GDN target, the optional FlashInfer retained verifier keeps private
-FP16 state per execution slot. A fresh slot imports its public BF16 checkpoint.
-The backend publishes accepted state and convolution taps on stop, retraction,
-or transition to prefill. It budgets one verify output shared by sequential
-layers and clears padded output rows when refreshing the decode metadata.
