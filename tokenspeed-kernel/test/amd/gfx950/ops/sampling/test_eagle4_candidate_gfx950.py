@@ -120,9 +120,10 @@ def _key_reference(scores: torch.Tensor, k: int) -> torch.Tensor:
 
 def test_shard_topk_orders_negatives_nan_and_infinities(device: str) -> None:
     """Negative scores with NaN, +-inf and signed zeros: a few NaN and +inf
-    on top, -inf ties as the k-th largest, more NaN than k, and -0.0 as the
-    k-th largest below +0.0."""
-    rows, cols, k = 4, 62080, 128
+    on top, -inf ties as the k-th largest, more NaN than k, -0.0 as the k-th
+    largest below +0.0, and fewer NaN than k but more NaN and +inf than k
+    (every NaN kept above +inf)."""
+    rows, cols, k = 5, 62080, 128
     gen = torch.Generator().manual_seed(3985)
     scores = -(torch.randint(1, 17, (rows, cols), generator=gen).float() / 16)
 
@@ -139,10 +140,14 @@ def test_shard_topk_orders_negatives_nan_and_infinities(device: str) -> None:
     scores[2, spots(300)] = float("nan")
     scores[3, spots(100)] = 0.0
     scores[3, spots(100)] = -0.0
+    both = spots(200)
+    scores[4, both[:100]] = float("nan")
+    scores[4, both[100:]] = float("inf")
     scores = scores.to(device, torch.bfloat16)
     ids = torch.empty((rows, k), dtype=torch.int64, device=device)
     eagle4_shard_topk(scores, k, 11, ids)
     torch.testing.assert_close(ids, _key_reference(scores, k) + 11, rtol=0, atol=0)
+    assert int(scores[4, ids[4] - 11].isnan().sum()) == 100
     # The kept values are torch.topk's.
     kept = scores.gather(1, ids - 11).float().sort(-1, descending=True).values
     expected = torch.topk(scores.float(), k, dim=-1).values
