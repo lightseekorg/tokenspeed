@@ -276,7 +276,7 @@ memory and costs throughput per GPU.
 When the model fits on one GPU, make each rank a full replica instead:
 
 ```bash
-tokenspeed serve <model> \
+tokenspeed serve <MODEL> \
   --tensor-parallel-size 1 --data-parallel-size <DATA_PARALLEL_SIZE> \
   --moe-tp-size 1 \
   --max-num-seqs <TOTAL_REQUESTS>
@@ -284,7 +284,7 @@ tokenspeed serve <model> \
 
 Replace the following:
 
-- `<model>`: your model ID or local path.
+- `<MODEL>`: your model ID or local path.
 - `<DATA_PARALLEL_SIZE>`: the number of full-replica ranks, one per GPU.
 - `<TOTAL_REQUESTS>`: `<DATA_PARALLEL_SIZE>` multiplied by the number of
   concurrent requests that each rank serves, as one integer. For example, 4

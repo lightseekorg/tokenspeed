@@ -78,9 +78,11 @@ MoE layout:
   shards (the `amd/Qwen3.8-Flash-Next-Quark-MXFP4-AttnFP8-PLEFP8` script).
   To serve it, change the preparation steps as follows:
 
-  1. In step 1, quantize with this layout instead. The MTP experts are then
+  1. In step 1 of the preparation steps above, quantize with this layout
+     instead. The MTP experts are then
      MXFP4, not BF16.
-  2. In step 2, use the directory that contains this checkpoint.
+  2. In step 2 of the preparation steps above, use the directory that
+     contains this checkpoint.
   3. Remove `--speculative-draft-moe-quantization mxfp4` from the launch
      command. The server refuses the flag for this checkpoint.
 
@@ -103,7 +105,7 @@ The launch command above serves one GPU at TP1. The following notes tune it:
   warning that the pad indexes past the table (reads of a finished request's
   dead KV only). The limit does not change decode speed.
 - Three draft steps are the fastest MTP depth here at 1 to 64 concurrent
-  requests; 2 steps are a few percent slower and 4 or 5 steps 10 to 20%
+  requests; 2 steps are a few percent slower and 4 or 5 steps 10% to 20%
   slower. `--speculative-eagle-topk` above 1 is not supported: these
   backends have no tree verify.
 - Add `--sampling-backend triton` to apply request temperature, top-p and
@@ -134,8 +136,8 @@ The launch command above serves one GPU at TP1. The following notes tune it:
   the Qwen4-Exp monokernels at this checkpoint's dimensions (both
   checkpoints), and the MTP draft layer of a draft step of up to 8 requests.
   One request decodes about 30% faster (a 3.5 instead of 4.7 ms cycle), two
-  about 5% faster, four to eight 1-3% faster; larger batches keep the regular
-  path. Keep `--speculative-draft-moe-quantization mxfp4` with it on the
+  about 5% faster, four to eight 1% to 3% faster; larger batches keep the
+  regular path. Keep `--speculative-draft-moe-quantization mxfp4` with it on the
   MXFP4 checkpoint: the draft's monokernel reads the MXFP4 routed and shared
   experts.
 - `--kv-cache-dtype fp8_e4m3` halves the attention KV cache, which bounds
@@ -183,9 +185,9 @@ The flags work as follows:
   another GPU's decode. Every one-GPU flag above applies unchanged,
   `--decode-monokernel` and the draft quantization flags included. Throughput
   per GPU equals a single-GPU server's: DP2 and DP4 on MI350X at 16 to 64
-  requests per GPU and 400 to 512K tokens of context measure 97 to 101% of
+  requests per GPU and 400 to 512K tokens of context measure 97% to 101% of
   the single-GPU rate per GPU, the same as one server per GPU (one request
-  per GPU: 98 to 102% by decode cycle time).
+  per GPU: 98% to 102% by decode cycle time).
 - `--max-num-seqs` is the server's total. Each GPU serves `<TOTAL_REQUESTS>`
   divided by `<GPU_COUNT>` requests. `--max-cudagraph-capture-size` stays the
   per-GPU count.
