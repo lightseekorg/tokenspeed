@@ -1372,8 +1372,15 @@ void Scheduler::trackStalledRounds(std::size_t num_live_requests, bool plan_is_e
 
 void Scheduler::Advance(const ExecutionEvent& event) {
     ProfileSpan profile_span{"Scheduler::Advance"};
+    bool reconcile_storage_prefetches = false;
     for (const auto& item : event.Events()) {
+        if (std::holds_alternative<cache::StorageTick>(item)) {
+            reconcile_storage_prefetches = true;
+        }
         std::visit([this](const auto& inner) { handleEvent(inner); }, item);
+    }
+    if (reconcile_storage_prefetches) {
+        reconcileStoragePrefetches();
     }
     // Finishing is entered and forwards land only here, so this is the one
     // place a finished request can become settleable.

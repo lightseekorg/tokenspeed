@@ -163,9 +163,13 @@ void Scheduler::handleEvent(const cache::StorageTick& event) {
     storage_now_us_ = event.now_us;
     storage_allowed_ = event.allow_storage;
     forward_allowed_ = event.allow_forward;
+}
+
+void Scheduler::reconcileStoragePrefetches() {
     for (const auto& request : requests_) {
         // Settle already-completed Disk/L3 reads before checking wait_timeout_us
-        // so ticks during saturated rounds cannot falsely expire finished I/O.
+        // so ticks arriving in the same Advance() batch as StorageDone/DiskDone
+        // (or during saturated rounds) cannot falsely expire finished I/O.
         if (settleCompletedPrefetch(*request)) {
             continue;
         }

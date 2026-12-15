@@ -2682,11 +2682,15 @@ TEST(PeerDiskInterleavingTest, PreparePrefetchPreservesDiskPriorityWithFreeSlots
     ASSERT_EQ(free_disk_ops.size(), 1u);
     EXPECT_TRUE(reader.TakePeerLookups().empty());
 
-    // Complete `r-free`'s Disk read, then advance StorageTick PAST wait_timeout_us
-    // (1 + 10'000) WITHOUT calling NextExecutionPlan(). StorageTick must settle
-    // the completed read into storage_hold instead of falsely expiring it.
-    Send(reader, cache::DiskDone{.op_id = free_disk_ops[0].op_id, .success = true});
-    Send(reader, cache::StorageTick{.now_us = 15'000, .allow_forward = true, .allow_storage = true});
+    // Deliver StorageTick PAST wait_timeout_us (1 + 10'000) BEFORE DiskDone in
+    // the SAME Advance() batch — matching production `advance_head` ordering in
+    // facade.cc — WITHOUT calling NextExecutionPlan(). Advance() must apply
+    // DiskDone before evaluating prefetch expiry, settling the read into
+    // storage_hold instead of falsely expiring it.
+    ExecutionEvent tick_and_done;
+    tick_and_done.With(cache::StorageTick{.now_us = 15'000, .allow_forward = true, .allow_storage = true});
+    tick_and_done.With(cache::DiskDone{.op_id = free_disk_ops[0].op_id, .success = true});
+    reader.Advance(tick_and_done);
     EXPECT_EQ(reader.GetDiskStats().wait_timeouts, 0u);
     EXPECT_EQ(reader.GetDiskStats().ready_requests, 1u);
 

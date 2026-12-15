@@ -81,12 +81,19 @@ def _check_host_signal_emitter_release() -> None:
     )
 
     saver = TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    # Pre-allocate (and retain) a discardable KV tensor so the primary saver
+    # pool already holds a discardable segment before HostSignalEmitter creates
+    # `_dev_seq_table`; `kv_persistent_region()` must isolate the sequence table
+    # from that discardable pool.
+    with saver.region(tag="kv_cache", enable_cpu_backup=False):
+        discardable_kv = torch.full((4096,), 7, dtype=torch.int32, device="cuda")
     handle = _FakeSignalHandle(cache_lanes=True)
     emitter = HostSignalEmitter(
         handle,
         torch.device("cuda"),
         memory_saver_adapter=saver,
     )
+    assert int(discardable_kv[0].item()) == 7
     assert emitter.cache_lanes is True
     assert handle.registered == (
         int(emitter._host_words.data_ptr()),

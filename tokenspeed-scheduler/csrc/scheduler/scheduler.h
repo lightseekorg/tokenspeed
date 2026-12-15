@@ -778,6 +778,9 @@ private:
     // Transition an already-completed Disk or L3 Prefetching read into
     // Submitted + storage_hold so StorageTick cannot falsely expire it.
     bool settleCompletedPrefetch(Request& request);
+    // Reconcile Disk/L3 Prefetching settlement and timeout expiry after all
+    // cancellations and completions in the current Advance() batch ran.
+    void reconcileStoragePrefetches();
     // Unified unbounded L3 -> Disk -> Peer prefetch preparation shared by
     // NextExecutionPlan() and PreparePrefetch().
     void preparePrefetchStage(bool planning_forward);

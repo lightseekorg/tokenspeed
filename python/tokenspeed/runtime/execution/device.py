@@ -580,10 +580,10 @@ class DeviceHandle:
     def attach_signal_poller(self, handle: Any) -> HostSignalEmitter | None:
         """Create and bind a ``HostSignalEmitter`` on CUDA/NPU devices.
 
-        Binds the device sequence table to the KV-cache memory-saver lifecycle
-        (``cache_transfer`` on NPU, CPU-backed ``kv_cache`` on CUDA) so
+        Binds the device sequence table via ``kv_persistent_region()`` so
         weights-only sleep keeps L2 cache signals mapped while full sleep backs
-        it up and unmaps it without pinning an ordinary allocator segment.
+        it up and unmaps it without mixing with discardable KV/weight pools or
+        pinning an ordinary allocator segment.
         """
         if self._forward_device.type not in ("cuda", "npu"):
             return None

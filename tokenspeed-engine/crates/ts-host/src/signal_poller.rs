@@ -104,7 +104,8 @@ pub(crate) struct SignalPoller {
     pending_forward_seq: Mutex<Option<u32>>,
     forward_seqs: Mutex<HashMap<u64, u32>>,
     created_at: Instant,
-    last_progress_ms: AtomicU64,
+    lane_progress_ms: [AtomicU64; NUM_LANES],
+    last_probe_ms: AtomicU64,
     health_probe_interval_ms: AtomicU64,
 }
 
@@ -128,7 +129,8 @@ impl SignalPoller {
             pending_forward_seq: Mutex::new(None),
             forward_seqs: Mutex::new(HashMap::new()),
             created_at: Instant::now(),
-            last_progress_ms: AtomicU64::new(0),
+            lane_progress_ms: std::array::from_fn(|_| AtomicU64::new(0)),
+            last_probe_ms: AtomicU64::new(0),
             health_probe_interval_ms: AtomicU64::new(DEFAULT_HEALTH_PROBE_INTERVAL_MS),
         }
     }
@@ -139,40 +141,65 @@ impl SignalPoller {
     }
 
     #[inline]
-    fn note_progress(&self) {
-        self.last_progress_ms
-            .store(self.now_ms(), Ordering::Relaxed);
+    fn note_lane_progress(&self, lane: usize) {
+        self.lane_progress_ms[lane].store(self.now_ms(), Ordering::Relaxed);
     }
 
-    /// Whether a pending signal has made no progress for at least
-    /// `health_probe_interval_ms`, consuming one probe window when true.
-    pub(crate) fn take_health_probe_due(&self) -> bool {
+    #[inline]
+    fn is_lane_stalled(&self, lane: usize, now: u64, interval: u64) -> bool {
+        now.saturating_sub(self.lane_progress_ms[lane].load(Ordering::Relaxed)) >= interval
+    }
+
+    /// Consume one global health-probe window if `is_stalled` reports a lane
+    /// whose pending signal has made no progress for at least
+    /// `health_probe_interval_ms`.
+    fn take_probe_window(&self, is_stalled: impl FnOnce(u64, u64) -> bool) -> bool {
         let now = self.now_ms();
-        let last = self.last_progress_ms.load(Ordering::Relaxed);
         let interval = self.health_probe_interval_ms.load(Ordering::Relaxed);
-        if now.saturating_sub(last) < interval {
+        let last_probe = self.last_probe_ms.load(Ordering::Relaxed);
+        if now.saturating_sub(last_probe) < interval {
             return false;
         }
-        self.last_progress_ms
-            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+        if !is_stalled(now, interval) {
+            return false;
+        }
+        self.last_probe_ms
+            .compare_exchange(last_probe, now, Ordering::Relaxed, Ordering::Relaxed)
             .is_ok()
+    }
+
+    pub(crate) fn take_forward_health_probe_due(&self) -> bool {
+        self.take_probe_window(|now, interval| {
+            self.is_lane_stalled(LANE_FORWARD_DONE, now, interval)
+        })
+    }
+
+    pub(crate) fn take_cache_health_probe_due(&self) -> bool {
+        self.take_probe_window(|now, interval| {
+            self.cache_queues
+                .iter()
+                .enumerate()
+                .any(|(lane, q)| self.is_lane_stalled(lane, now, interval) && !q.lock().is_empty())
+        })
+    }
+
+    pub(crate) fn take_replay_health_probe_due(&self) -> bool {
+        self.take_probe_window(|now, interval| {
+            self.is_lane_stalled(LANE_REPLAY_RETIRE, now, interval)
+                && !self.replay_queue.lock().is_empty()
+        })
+    }
+
+    pub(crate) fn take_epd_health_probe_due(&self) -> bool {
+        self.take_probe_window(|now, interval| {
+            self.is_lane_stalled(LANE_EPD_RELEASE, now, interval)
+                && !self.epd_queue.lock().is_empty()
+        })
     }
 
     #[cfg(test)]
     pub(crate) fn set_health_probe_interval_ms(&self, ms: u64) {
         self.health_probe_interval_ms.store(ms, Ordering::Relaxed);
-    }
-
-    pub(crate) fn has_pending_cache_ops(&self) -> bool {
-        self.cache_queues.iter().any(|q| !q.lock().is_empty())
-    }
-
-    pub(crate) fn has_pending_replay(&self) -> bool {
-        !self.replay_queue.lock().is_empty()
-    }
-
-    pub(crate) fn has_pending_epd(&self) -> bool {
-        !self.epd_queue.lock().is_empty()
     }
 
     /// Whether the data plane registered its host signal buffer.
@@ -208,7 +235,11 @@ impl SignalPoller {
         }
         self.host_addr.store(addr, Ordering::Release);
         self.num_lanes.store(num_lanes, Ordering::Release);
-        self.note_progress();
+        let now = self.now_ms();
+        for ts in &self.lane_progress_ms {
+            ts.store(now, Ordering::Relaxed);
+        }
+        self.last_probe_ms.store(now, Ordering::Relaxed);
         self.active.store(true, Ordering::Release);
         Ok(())
     }
@@ -242,7 +273,7 @@ impl SignalPoller {
         });
         drop(q);
         if was_empty {
-            self.note_progress();
+            self.note_lane_progress(lane);
         }
         Ok(())
     }
@@ -256,11 +287,13 @@ impl SignalPoller {
                 continue;
             }
             let cur = self.read_lane(lane);
+            let mut lane_progressed = false;
             while let Some(front) = q.front() {
                 if !front.immediate && !reached_u16(cur, front.target_seq) {
                     break;
                 }
                 let entry = q.pop_front().expect("checked non-empty");
+                lane_progressed = true;
                 for op_id in entry.op_ids {
                     out.push(CacheEvent {
                         kind: entry.kind,
@@ -268,9 +301,10 @@ impl SignalPoller {
                     });
                 }
             }
-        }
-        if !out.is_empty() {
-            self.note_progress();
+            drop(q);
+            if lane_progressed {
+                self.note_lane_progress(lane);
+            }
         }
         out
     }
@@ -294,7 +328,7 @@ impl SignalPoller {
         }
         drop(q);
         if progressed {
-            self.note_progress();
+            self.note_lane_progress(LANE_REPLAY_RETIRE);
         }
         self.completed_replay.load(Ordering::Acquire)
     }
@@ -316,7 +350,7 @@ impl SignalPoller {
         }
         drop(q);
         if !out.is_empty() {
-            self.note_progress();
+            self.note_lane_progress(LANE_EPD_RELEASE);
         }
         out
     }
@@ -330,7 +364,7 @@ impl SignalPoller {
             seqs.insert(forward_id, seq);
             drop(seqs);
             if was_empty {
-                self.note_progress();
+                self.note_lane_progress(LANE_FORWARD_DONE);
             }
         }
     }
@@ -343,11 +377,7 @@ impl SignalPoller {
         }
         let seq = self.forward_seqs.lock().get(&forward_id).copied()?;
         let cur = self.read_lane(LANE_FORWARD_DONE);
-        let ready = reached_u16(cur, seq);
-        if ready {
-            self.note_progress();
-        }
-        Some(ready)
+        Some(reached_u16(cur, seq))
     }
 
     #[cfg(test)]
@@ -357,13 +387,15 @@ impl SignalPoller {
         seqs.insert(forward_id, seq);
         drop(seqs);
         if was_empty {
-            self.note_progress();
+            self.note_lane_progress(LANE_FORWARD_DONE);
         }
     }
 
     /// Control thread: forget a committed forward's sequence.
     pub(crate) fn remove_forward(&self, forward_id: u64) {
-        self.forward_seqs.lock().remove(&forward_id);
+        if self.forward_seqs.lock().remove(&forward_id).is_some() {
+            self.note_lane_progress(LANE_FORWARD_DONE);
+        }
     }
 
     pub(crate) fn clear_cache_ops(&self) {
@@ -434,7 +466,7 @@ impl Handle {
         });
         drop(q);
         if was_empty {
-            self.poller.note_progress();
+            self.poller.note_lane_progress(LANE_REPLAY_RETIRE);
         }
     }
 
@@ -452,7 +484,7 @@ impl Handle {
         });
         drop(q);
         if was_empty {
-            self.poller.note_progress();
+            self.poller.note_lane_progress(LANE_EPD_RELEASE);
         }
     }
 
@@ -620,14 +652,48 @@ mod tests {
         *poller.pending_forward_seq.lock() = Some(1);
         poller.bind_forward(0);
         assert_eq!(poller.is_forward_ready(0), Some(false));
-        assert!(!poller.take_health_probe_due());
+        assert!(!poller.take_forward_health_probe_due());
         std::thread::sleep(std::time::Duration::from_millis(25));
-        assert!(poller.take_health_probe_due());
+        assert!(poller.take_forward_health_probe_due());
         // Consumed until another interval elapses.
-        assert!(!poller.take_health_probe_due());
-        // Progress resets the stall timer.
+        assert!(!poller.take_forward_health_probe_due());
+        // Committing the forward resets the forward lane's stall timer.
         words.signal(LANE_FORWARD_DONE, 1);
         assert_eq!(poller.is_forward_ready(0), Some(true));
-        assert!(!poller.take_health_probe_due());
+        poller.remove_forward(0);
+        assert!(!poller.take_forward_health_probe_due());
+    }
+
+    #[test]
+    fn repeated_polls_of_ready_forward_and_other_lane_progress_do_not_starve_stalled_cache_probe() {
+        let words = Words::new();
+        let poller = words.poller(true);
+        poller.health_probe_interval_ms.store(20, Ordering::Relaxed);
+
+        // Queue a forward that is already locally ready (simulating TP waiting
+        // on a slower sibling rank in `commit_ready`) and a stalled L2 load op.
+        *poller.pending_forward_seq.lock() = Some(1);
+        poller.bind_forward(10);
+        words.signal(LANE_FORWARD_DONE, 1);
+        poller
+            .push_cache_op(1, 1, CacheEventKind::LoadBackDone, vec![101], false)
+            .unwrap();
+
+        // Repeatedly poll the locally ready forward AND complete ops on an
+        // unrelated cache lane (lane 0) across more than the stall interval.
+        for step in 1..=5u32 {
+            assert_eq!(poller.is_forward_ready(10), Some(true));
+            poller
+                .push_cache_op(0, step, CacheEventKind::WriteBackDone, vec![step], false)
+                .unwrap();
+            words.signal(0, step);
+            assert_eq!(poller.poll_cache_events().len(), 1);
+            std::thread::sleep(std::time::Duration::from_millis(6));
+        }
+
+        // Neither the ready-forward polls nor lane-0 write completions may
+        // postpone health probing for the stalled lane-1 load op.
+        assert!(poller.take_cache_health_probe_due());
+        assert!(!poller.take_cache_health_probe_due());
     }
 }

@@ -77,12 +77,7 @@ class HostSignalEmitter:
         # keeps it mapped, while full sleep backs it up and unmaps it without
         # pinning an ordinary caching-allocator segment.
         self._host_words = torch.zeros(NUM_LANES, dtype=torch.int32, pin_memory=True)
-        seq_region = (
-            memory_saver_adapter.named_region("cache_transfer")
-            if self._device.type == "npu"
-            else memory_saver_adapter.region(tag="kv_cache", enable_cpu_backup=True)
-        )
-        with seq_region:
+        with memory_saver_adapter.kv_persistent_region():
             self._dev_seq_table = torch.arange(
                 0, _SEQ_RING_SIZE, dtype=torch.int32, device=self._device
             )

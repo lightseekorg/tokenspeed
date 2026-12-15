@@ -456,8 +456,8 @@ impl PythonDataPlane {
         DataPlaneError(failure)
     }
 
-    fn probe_device_health_if_stalled(&self) -> Result<(), DataPlaneError> {
-        if !self.signal_poller.take_health_probe_due() {
+    fn probe_device_health_if_stalled(&self, due: bool) -> Result<(), DataPlaneError> {
+        if !due {
             return Ok(());
         }
         self.query(|plane| {
@@ -558,7 +558,9 @@ impl DataPlane for PythonDataPlane {
             .is_forward_ready(*pending)
             .unwrap_or(true);
         if !ready {
-            self.probe_device_health_if_stalled()?;
+            self.probe_device_health_if_stalled(
+                self.signal_poller.take_forward_health_probe_due(),
+            )?;
         }
         Ok(ready)
     }
@@ -593,9 +595,7 @@ impl DataPlane for PythonDataPlane {
         if self.signal_poller.cache_lanes_active() {
             self.failed()?;
             let events = self.signal_poller.poll_cache_events();
-            if events.is_empty() && self.signal_poller.has_pending_cache_ops() {
-                self.probe_device_health_if_stalled()?;
-            }
+            self.probe_device_health_if_stalled(self.signal_poller.take_cache_health_probe_due())?;
             return Ok(events);
         }
         let polled: Vec<(String, u32)> = self.query(|plane| {
@@ -629,9 +629,7 @@ impl DataPlane for PythonDataPlane {
         if self.signal_poller.is_active() {
             self.failed()?;
             let completed = self.signal_poller.poll_replay_retirement();
-            if self.signal_poller.has_pending_replay() {
-                self.probe_device_health_if_stalled()?;
-            }
+            self.probe_device_health_if_stalled(self.signal_poller.take_replay_health_probe_due())?;
             return Ok(completed);
         }
         self.query(|plane| plane.call_method0("poll_replay_retirement")?.extract())
@@ -758,9 +756,7 @@ impl DataPlane for PythonDataPlane {
         if self.signal_poller.is_active() {
             self.failed()?;
             let slots = self.signal_poller.poll_epd_released();
-            if slots.is_empty() && self.signal_poller.has_pending_epd() {
-                self.probe_device_health_if_stalled()?;
-            }
+            self.probe_device_health_if_stalled(self.signal_poller.take_epd_health_probe_due())?;
             return Ok(slots);
         }
         self.query(|plane| {
