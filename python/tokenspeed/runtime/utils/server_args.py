@@ -1094,7 +1094,6 @@ class ServerArgs:
     disaggregation_decode_allocation_policy: str | None = None
     # None uses the default 60-second CancelAck wait.
     disaggregation_retirement_timeout: float | None = None
-    disaggregation_unsafe_retirement_on_timeout: bool = False
     disaggregation_bootstrap_port: int = 8998
     disaggregation_transfer_backend: str = "mooncake"
     disaggregation_ib_device: str | None = None
@@ -1268,13 +1267,23 @@ class ServerArgs:
                 "DP-local CUDA graphs require attention/dense/MoE/LM-head TP1, "
                 "no head TP, PP1/KVP1/DCP1/QCP1 and no DP sampling"
             )
+        # Block or synthetic verification of sampled drafts runs on the
+        # fixed-width flashinfer verifier. Its collectives span only the
+        # attention TP group, one rank here, so each rank replays it at its own
+        # capacity.
+        flashinfer_fixed_verify = (
+            self.sampling_backend == "flashinfer"
+            and self.enable_speculative_sampling
+            and self.speculative_rejection_sample_method in ("block", "synthetic")
+        )
         if (
             self.sampling_backend not in ("greedy", "sonic")
             and not self.enable_dsv41_adaptive_dspark
+            and not flashinfer_fixed_verify
         ):
             raise ValueError(
-                "DP-local CUDA graphs require greedy, sonic, "
-                "or adaptive DSpark sampling"
+                "DP-local CUDA graphs require greedy or sonic sampling, adaptive "
+                "DSpark, or flashinfer with block or synthetic verification"
             )
 
     def validate_dsv41_adaptive_dspark(self) -> None:
@@ -1432,6 +1441,9 @@ class ServerArgs:
 
         if self.served_model_name is None:
             self.served_model_name = self.model
+
+        if self.ep_num_redundant_experts > 0 and self.ep_dispatch_algorithm is None:
+            self.ep_dispatch_algorithm = "static"
 
         if self.seed is None:
             self.seed = random.randint(0, 1 << 30)
@@ -2051,10 +2063,15 @@ class ServerArgs:
                     else ""
                 )
             )
-        if attn.has_dp and self.mapping.lm_head.has_tp and self.dp_sampling:
+        if (
+            self.dp_sampling
+            and attn.has_dp
+            and self.mapping.lm_head.has_tp
+            and self.mapping.lm_head.tp_size != attn.tp_size
+        ):
             raise ValueError(
-                "--lm-head-tp-size > 1 under attention DP transposes the logits "
-                "back to each rank's own rows and cannot combine with --dp-sampling"
+                "--dp-sampling requires a sharded LM head to use the "
+                "same TP group as attention"
             )
 
     def validate_tp_batch_invariant_weights(
@@ -2306,10 +2323,16 @@ class ServerArgs:
             except json.JSONDecodeError as exc:
                 raise ValueError("--kv-offload-config must be valid JSON") from exc
         required = {"layers", "hot_tokens", "host_gb", "overlap"}
-        if not isinstance(options, dict) or set(options) != required:
+        optional = {"independent_host_groups"}
+        if (
+            not isinstance(options, dict)
+            or not required <= options.keys() <= required | optional
+        ):
             raise ValueError(
-                f"--kv-offload-config requires a JSON object with exactly {sorted(required)}"
+                f"--kv-offload-config requires {sorted(required)}; optional: {sorted(optional)}"
             )
+        if type(options.get("independent_host_groups", False)) is not bool:
+            raise ValueError("independent_host_groups must be a bool")
         layers = options["layers"]
         if (
             not isinstance(layers, list)
@@ -2940,16 +2963,12 @@ class ServerArgs:
 
     def resolve_disaggregation(self):
         timeout = self.disaggregation_retirement_timeout
-        if self.disaggregation_unsafe_retirement_on_timeout:
-            logger.warning(
-                "--disaggregation-unsafe-retirement-on-timeout is deprecated. "
-                "Decode now waits for CancelAck for --disaggregation-retirement-timeout "
-                "seconds (default 60) before releasing the failed request."
-            )
         if timeout is not None:
-            if not 0 < timeout < float("inf"):
+            # Rust Duration rounds to nanoseconds and stores whole seconds in u64.
+            if not 5e-10 <= timeout < 2**64:
                 raise ValueError(
-                    "--disaggregation-retirement-timeout must be finite and positive"
+                    "--disaggregation-retirement-timeout must be finite and positive "
+                    "and fit a nonzero duration (at least 0.5 ns and below 2**64 seconds)"
                 )
             if self.disaggregation_mode != "decode":
                 raise ValueError(
@@ -3242,6 +3261,7 @@ class ServerArgs:
                     ),
                 ),
                 ("--disable-prefix-caching", not self.enable_prefix_caching),
+                ("--kv-offload-config", self.kv_offload_config is not None),
                 (
                     "--kvstore-storage-backend",
                     self.kvstore_storage_backend is not None,
@@ -3291,6 +3311,7 @@ class ServerArgs:
                     self.kvstore_write_policy != "write_back",
                 ),
                 ("--disable-prefix-caching", not self.enable_prefix_caching),
+                ("--kv-offload-config", self.kv_offload_config is not None),
                 (
                     "--kvstore-storage-backend",
                     self.kvstore_storage_backend is not None,
@@ -3776,9 +3797,8 @@ class ServerArgs:
     def validate_expert_placement_options(self):
         """Check the expert placement flags (redundant experts, recorded load).
 
-        A placement needs an explicit dispatch algorithm, and under rl-bitwise
-        a deterministic one: the replicated-input EP path relies on every rank
-        choosing the same replica for a route. Online rebalancing
+        Under rl-bitwise, dispatch must be deterministic because replicated-input
+        EP relies on every rank choosing the same replica for a route. Online rebalancing
         (``--enable-eplb``) requires the load counters, a static dispatch
         algorithm and the snapshot interval.
         """
@@ -3861,11 +3881,9 @@ class ServerArgs:
         if expert_placement_requested(self):
             if self.ep_dispatch_algorithm is None:
                 raise ValueError(
-                    "--ep-dispatch-algorithm is required with "
-                    "--ep-num-redundant-experts, a non-trivial "
-                    "--init-expert-location or --expert-distribution-recorder-mode: "
-                    "static_with_zero_expert for models with zero experts, "
-                    "static otherwise."
+                    "--ep-dispatch-algorithm is required for expert placement "
+                    "without redundant experts. Use static_with_zero_expert "
+                    "for models with zero experts, static otherwise."
                 )
             if (
                 self.numerics == "rl-bitwise"
@@ -4698,8 +4716,9 @@ class ServerArgs:
             type=str,
             default=ServerArgs.kv_offload_config,
             help='Sparse KV offload JSON object with explicit "layers", "hot_tokens", '
-            '"host_gb" (GiB), and "overlap". Model-specific options remain in '
-            "--extra-server-args; unsupported cache recipes reject this configuration.",
+            '"host_gb" (GiB), and "overlap". Optional "independent_host_groups" gives '
+            "fully offloaded history its own Host page capacity on supported recipes. "
+            "Model-specific options remain in --extra-server-args.",
         )
         parser.add_argument(
             "--disable-kvstore",
@@ -4718,13 +4737,15 @@ class ServerArgs:
             "--kvstore-host-register-chunk-size",
             type=float,
             default=ServerArgs.kvstore_host_register_chunk_size,
-            help="NVIDIA L2 registration chunk size in GiB. Positive values register a "
-            "continuous mapping in sequential chunks; 0 keeps the PyTorch allocator.",
+            help="NVIDIA Host L2 and retraction snapshot registration chunk size in GiB. "
+            "Positive values register each pool in sequential chunks. "
+            "Zero keeps the PyTorch allocator.",
         )
         parser.add_argument(
             "--kvstore-host-register-serialize",
             action="store_true",
-            help="Serialize chunked L2 registration across this node's worker processes.",
+            help="Serialize chunked Host L2 and retraction snapshot registrations "
+            "across this node's worker processes.",
         )
         parser.add_argument(
             "--kvstore-size",
@@ -5282,9 +5303,9 @@ class ServerArgs:
             type=str,
             default=ServerArgs.ep_dispatch_algorithm,
             choices=list(EP_DISPATCH_ALGORITHMS),
-            help="How routing picks among an expert's replicas; required with an "
-            "expert placement. static_with_zero_expert for models with zero "
-            "experts (LongCat), static otherwise; dynamic* draw at random.",
+            help="How routing picks among an expert's replicas. Defaults to static "
+            "with redundant experts. Other placements require an explicit choice. "
+            "Use static_with_zero_expert for LongCat. Dynamic variants draw at random.",
         )
         parser.add_argument(
             "--eplb-algorithm",
@@ -5310,7 +5331,7 @@ class ServerArgs:
             "with the EPLB algorithm and the expert weights move between slots, "
             "--eplb-rebalance-layers-per-chunk layers per scheduling round. "
             "Requires --expert-distribution-recorder-mode stat and a static "
-            "--ep-dispatch-algorithm, both explicit; the RebalanceExpertsReqInput "
+            "--ep-dispatch-algorithm. The RebalanceExpertsReqInput "
             "control operation triggers one rebalance manually.",
         )
         parser.add_argument(
@@ -5871,8 +5892,9 @@ class ServerArgs:
             default=ServerArgs.enable_dp_local_cuda_graph,
             help="Select decode CUDA graph capacities independently on attention-DP "
             "ranks. Currently requires a supported DSPARK drafter, target and draft "
-            "MegaMoE, TP1 for attention/dense/MoE/LM head, and greedy, sonic, or "
-            "adaptive DSpark sampling.",
+            "MegaMoE, and TP1 for attention/dense/MoE/LM head. The sampler must be "
+            "greedy, sonic, adaptive DSpark, or flashinfer with "
+            "--speculative-rejection-sample-method block or synthetic.",
         )
         parser.add_argument(
             "--enable-dsv41-adaptive-dspark",
@@ -6018,7 +6040,7 @@ class ServerArgs:
             "for correctness evaluation. Selects the synthetic rejection method. "
             "Requires --sampling-backend greedy or sonic (or flashinfer with "
             "--enable-speculative-sampling for sampled drafts) without "
-            "--dp-sampling or --enable-output-logprobs. Unset disables it.",
+            "--enable-output-logprobs. Unset disables it.",
         )
         parser.add_argument(
             "--enable-speculative-sampling",
@@ -6455,9 +6477,9 @@ class ServerArgs:
             type=int,
             default=ServerArgs.lm_head_tp_size,
             help="Vocab-shard the LM head over this many contiguous ranks. "
-            "Under attention DP the default 1 "
-            "keeps the head replicated; a wider group gathers distinct DP rows "
-            "before the logits GEMM and transposes the vocab shards back. "
+            "Under attention DP the default 1 keeps the head replicated. "
+            "A sharded head supports --dp-sampling when its TP group matches "
+            "the attention TP group. "
             "Without attention DP it must equal the attention TP size.",
         )
         parser.add_argument(
@@ -6854,11 +6876,6 @@ class ServerArgs:
             help="Seconds Decode waits for CancelAck after the first cancellation send "
             "attempt (default: 60). If acknowledgments are missing at expiry, Decode "
             "releases that request's pages; late remote writes may corrupt reused pages.",
-        )
-        parser.add_argument(
-            "--disaggregation-unsafe-retirement-on-timeout",
-            action="store_true",
-            help="Deprecated compatibility option. Decode always uses the CancelAck timeout.",
         )
         parser.add_argument(
             "--epd-admission-max-waiting",

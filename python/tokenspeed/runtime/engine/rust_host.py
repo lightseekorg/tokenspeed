@@ -65,6 +65,7 @@ from multiprocessing import Pipe
 from multiprocessing.connection import Connection
 from multiprocessing.reduction import ForkingPickler
 from pathlib import Path
+from typing import Any
 
 import msgspec
 import torch
@@ -192,6 +193,7 @@ from tokenspeed.runtime.utils import (
 )
 from tokenspeed.runtime.utils.env import envs
 from tokenspeed.runtime.utils.hf_transformers_utils import get_tokenizer
+from tokenspeed.runtime.utils.host_sync import allow_host_sync
 from tokenspeed.runtime.utils.jit_compile_check import (
     install_jit_compile_check,
     mark_jit_compile_serving,
@@ -910,6 +912,8 @@ class HostDataPlane:
     and touch no stream.
     """
 
+    _signal_emitter: Any = None
+
     def __init__(
         self,
         handle,
@@ -955,6 +959,19 @@ class HostDataPlane:
         # on.
         self._grammar_entries: HostGrammarEntries | None = None
         self._gc_hooks = GcHooks(full_collection_interval=FULL_COLLECTION_INTERVAL)
+        self._signal_emitter = None
+
+    def set_signal_poller(self, handle: Any) -> None:
+        """Bind Rust's zero-GIL pinned host signal poller."""
+        emitter = self._device.attach_signal_poller(handle)
+        self._signal_emitter = emitter
+        if emitter is not None and self._epd is not None:
+            self._epd.set_signal_emitter(emitter)
+
+    def check_device_health(self) -> None:
+        """Non-blocking device error check invoked on stalled signal polls."""
+        if self._signal_emitter is not None:
+            self._signal_emitter.check_device_health()
 
     @staticmethod
     def control_thread_guard() -> AbstractContextManager:
@@ -1194,6 +1211,8 @@ class HostDataPlane:
         self._gc_hooks.note_round(forwarded=results is not None or idle_forward)
         if results is None:
             return None
+        if self._signal_emitter is not None:
+            self._signal_emitter.emit_forward_done(results.copy_event)
         return _Dispatched(
             results,
             ForwardMode.from_num_extends(
@@ -1382,7 +1401,12 @@ class HostDataPlane:
             if self._replica_memory_transitions
             else nullcontext()
         )
-        with completion:
+        with (
+            allow_host_sync(
+                "memory transitions drain device work while scheduling is paused"
+            ),
+            completion,
+        ):
             for tag in tags:
                 region = self._regions[tag]
                 (region.release if release else region.resume)()

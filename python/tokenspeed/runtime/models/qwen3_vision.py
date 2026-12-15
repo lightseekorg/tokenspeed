@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Qwen3 visual tower base reused by the Qwen3.5 target models."""
+"""Qwen3 visual tower and its encode path, shared by Qwen3.5 and Qwen3-Omni."""
 
 from __future__ import annotations
 
@@ -45,8 +45,13 @@ from tokenspeed.runtime.layers.linear import ColumnParallelLinear, RowParallelLi
 from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
 from tokenspeed.runtime.layers.rotary_embedding import get_rope
 from tokenspeed.runtime.layers.vocab_parallel_embedding import VocabParallelEmbedding
+from tokenspeed.runtime.multimodal.encoder_cudagraph import (
+    EncoderForwardStepRunner,
+    VisionEncoderCudaGraphAdapter,
+)
 from tokenspeed.runtime.multimodal.inputs import Modality, MultimodalDataItem
 from tokenspeed.runtime.utils import add_prefix
+from tokenspeed.runtime.utils.env import envs
 
 
 @lru_cache(maxsize=1024)
@@ -708,3 +713,82 @@ class Qwen3VLMoeVisionModel(nn.Module):
         x = self.merger(x)
         # [seq_len, out_hidden_size * (1 + depth_of_deepstack)]
         return torch.cat([x] + deepstack_feature_lists, dim=1)
+
+    def pre_encode(
+        self, items: list[MultimodalDataItem]
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Eager patch embed before the captured region; returns ``(tokens, grid)``.
+
+        Each item's grid is ``video_grid_thw`` for video and ``image_grid_thw``
+        otherwise, so one encoder cudagraph wrapper serves image and video batches.
+        """
+        device = self.device
+        pixel_values = torch.cat(
+            [item.feature.to(device, non_blocking=True) for item in items], dim=0
+        ).type(self.dtype)
+        grid = torch.cat(
+            [
+                (
+                    item.video_grid_thw
+                    if item.modality == Modality.VIDEO
+                    else item.image_grid_thw
+                )
+                for item in items
+            ],
+            dim=0,
+        )
+        if pixel_values.dim() != 2:
+            raise ValueError(f"pixel_values must be 2D, got {pixel_values.dim()}D.")
+        if grid.dim() != 2:
+            raise ValueError(f"grid must be 2D, got {grid.dim()}D.")
+        return self.prepare_patch_embed(pixel_values, grid), grid
+
+    def post_encode(
+        self, encoder_outs: list[torch.Tensor], grid: torch.Tensor
+    ) -> torch.Tensor:
+        """Eager step after the captured region; returns features."""
+        del grid
+        return torch.cat(encoder_outs, dim=0)
+
+    def encode(self, items: list[MultimodalDataItem]) -> torch.Tensor:
+        """Eager image or video encode through the steps the cudagraph wrapper runs."""
+        tokens, grid = self.pre_encode(items)
+        encoded = self.forward_blocks(tokens, self.prepare_metadata(grid))
+        return self.post_encode([encoded], grid)
+
+    def make_encoder_cudagraph_wrapper(
+        self, mapping: Mapping
+    ) -> EncoderForwardStepRunner:
+        """One wrapper for image and video batches; captures :meth:`forward_blocks`.
+
+        Both modalities run the same region over the same post-merge token
+        budgets, so sharing one set of budget graphs halves their GPU memory.
+        The merger reduces tokens by ``spatial_merge_size ** 2``: budgets count
+        post-merge tokens while the capture input holds that many times more
+        patches. The video metadata-sequence policy also covers image batches,
+        since a video packs more sequences per item at a given budget.
+        """
+        max_metadata_sequences = (
+            envs.TOKENSPEED_MM_VIDEO_ENCODER_CUDA_GRAPH_MAX_SEQUENCES_PER_BATCH.get()
+        )
+        if max_metadata_sequences is not None:
+            max_metadata_sequences = max(1, max_metadata_sequences)
+        adapter = VisionEncoderCudaGraphAdapter(
+            tower=self,
+            pre_encode=self.pre_encode,
+            post_encode=self.post_encode,
+            out_div=self.spatial_merge_size**2,
+            merge=self.spatial_merge_size,
+            input_feature_shape=(1, self.hidden_size),
+            modality_name="vision",
+            capture_tp_size=mapping.vision.tp_size,
+            capture_tp_group=mapping.vision.tp_group,
+        )
+        return EncoderForwardStepRunner(
+            adapter=adapter,
+            budget_range=(64, 4096),
+            max_metadata_sequences_per_batch=max_metadata_sequences,
+            metadata_sequence_budget_from_encoder_output_budget=(
+                max_metadata_sequences is None
+            ),
+        )

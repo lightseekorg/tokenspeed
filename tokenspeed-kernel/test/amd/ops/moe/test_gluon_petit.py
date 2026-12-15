@@ -81,6 +81,7 @@ def test_petit_plan_selects_gluon_registration(profile, mi350_platform) -> None:
     assert plan["a2a_backend"] == "gluon_petit"
     # Per-route consumers take the unsummed routes.
     assert plan["supports_deferred_finalize"]
+    assert plan["overlaps_shared_experts"]
 
 
 def test_petit_cannot_replace_explicit_deepep(mi350_platform) -> None:

@@ -70,6 +70,7 @@ cute_dsl_gemm_reduce_scatter = error_fn
 cute_dsl_paged_row_all_gather = error_fn
 cute_dsl_ll_all_gather = error_fn
 cute_dsl_ll_all_gather_floats = error_fn
+cute_dsl_ll_all_gather_with_query = error_fn
 cute_dsl_ll_all_to_all = error_fn
 cute_dsl_ll_broadcast = error_fn
 
@@ -515,6 +516,7 @@ def create_ll_exchange_state(
     *,
     cap_bytes: int,
     float_cap_bytes: int,
+    score_cap_bytes: int,
     timeout_ns: int,
     eligible: bool,
 ) -> "LLExchangeState | None":
@@ -537,6 +539,9 @@ def create_ll_exchange_state(
             (``cute_dsl_ll_all_gather_floats``), a multiple of 16, or 0 for
             none; equal on every rank. Its workspace holds ``2 * ranks *
             float_cap_bytes``.
+        score_cap_bytes: Bytes of the owned-score region every rank's peers
+            read in place (``LLExchangeState.scores``), a multiple of 16, or 0
+            for none; equal on every rank. A region needs a float cap.
         timeout_ns: Bound of every in-kernel wait; a peer that does not reach
             the same call within it fails the kernel with a trap.
         eligible: The caller's own verdict for this rank, voted on with the
@@ -560,6 +565,10 @@ def create_ll_exchange_state(
         and float_cap_bytes >= 0
         and float_cap_bytes % 16 == 0
         and 2 * degree * float_cap_bytes < 2**31
+        and score_cap_bytes >= 0
+        and score_cap_bytes % 16 == 0
+        # The region trails the float workspace.
+        and (score_cap_bytes == 0 or float_cap_bytes > 0)
         and timeout_ns > 0
     )
     if local_ok:
@@ -580,14 +589,17 @@ def create_ll_exchange_state(
     # MIN over the group; a negated value gives its MAX.
     votes = torch.tensor(
         [int(local_ok), int(multicast), cap_bytes, -cap_bytes]
-        + [float_cap_bytes, -float_cap_bytes],
+        + [float_cap_bytes, -float_cap_bytes, score_cap_bytes, -score_cap_bytes],
         dtype=torch.int64,
     )
     dist.all_reduce(votes, op=dist.ReduceOp.MIN, group=group)
-    ok, all_multicast, low, high, float_low, float_high = votes.tolist()
+    ok, all_multicast, low, high, float_low, float_high, score_low, score_high = (
+        votes.tolist()
+    )
     for name, least, most in (
         ("cap_bytes", low, -high),
         ("float_cap_bytes", float_low, -float_high),
+        ("score_cap_bytes", score_low, -score_high),
     ):
         if ok and least != most:
             raise ValueError(
@@ -601,6 +613,7 @@ def create_ll_exchange_state(
         device,
         cap_bytes=cap_bytes,
         float_cap_bytes=float_cap_bytes,
+        score_cap_bytes=score_cap_bytes,
         multicast=bool(all_multicast),
         timeout_ns=timeout_ns,
     )
@@ -1087,6 +1100,62 @@ if current_platform().is_nvidia:
         _check_ll_tensors(state, input, out, gather=True, floats=True)
         state.launch(input, out, gather=True, floats=True)
         return out
+
+    @register_kernel(
+        "communication",
+        "ll_all_gather_with_query",
+        name="cute_dsl_ll_all_gather_with_query",
+        solution="cute_dsl",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(10, 0),
+            max_arch_version=ArchVersion(10, 7),
+            vendors=frozenset({"nvidia"}),
+        ),
+        signatures=frozenset(
+            format_signature(
+                scores=dense_tensor_format(dtype),
+                query=dense_tensor_format(torch.uint8),
+            )
+            for dtype in (torch.float32, torch.bfloat16)
+        ),
+        priority=Priority.SPECIALIZED,
+    )
+    def cute_dsl_ll_all_gather_with_query(
+        state: "LLExchangeState",
+        scores: torch.Tensor,
+        query: torch.Tensor,
+        gathered_scores: torch.Tensor,
+        gathered_query: torch.Tensor,
+    ) -> None:
+        """Gather scores in rank order and query heads in token order in one launch.
+
+        Args:
+            state: Prepared float-word exchange for the combined payload.
+            scores: Local FP32 or BF16 scores, [tokens, candidates].
+            query: E4M3 or BF16 heads viewed as uint8 [tokens, bytes_per_token].
+                As in the float-word gather, NaN payload bits may change.
+            gathered_scores: Contiguous [ranks, tokens, candidates] output.
+            gathered_query: Contiguous uint8 [tokens, ranks, bytes_per_token] output.
+        """
+        _check_ll_tensors(state, scores, gathered_scores, gather=True, floats=True)
+        _check_ll_tensors(state, query, gathered_query, gather=True, floats=True)
+        if (
+            query.dtype != torch.uint8
+            or query.ndim != 2
+            or query.shape[0] != scores.shape[0]
+            or query.shape[1] % 16
+            or not state.serves(scores.nbytes + query.nbytes, floats=True)
+        ):
+            raise ValueError(
+                "LL exchange needs aligned query rows and enough float capacity"
+            )
+        state.launch(
+            scores,
+            gathered_scores,
+            gather=True,
+            floats=True,
+            query=(query, gathered_query),
+        )
 
     @register_kernel(
         "communication",

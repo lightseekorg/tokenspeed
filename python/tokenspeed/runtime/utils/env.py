@@ -443,9 +443,6 @@ class Envs:
     # fails at startup instead of silently turning the simulation off.
     TOKENSPEED_SPEC_SIMULATED_ACCEPT_LEN = EnvStr("")
     TOKENSPEED_ENABLE_TORCH_INFERENCE_MODE = EnvBool(True)
-    TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY = EnvBool(True)
-    TOKENSPEED_NPU_NUMA_AWARE_WORKER_AFFINITY = EnvBool(True)
-    TOKENSPEED_NPU_CPU_RESERVE_PERCENT = EnvInt(20)
     TOKENSPEED_REQUEST_CONVERSION_WORKERS = EnvInt(8)
 
     # Qwen cache

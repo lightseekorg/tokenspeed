@@ -469,7 +469,12 @@ def main() -> None:
         + torch.arange(2 * q_len, device="cuda") % q_len
     )
     k31_kw = dict(
-        page_size=64, topk=2048, softmax_scale=0.1, initial_tokens=0, local_tokens=0
+        page_size=64,
+        topk=2048,
+        softmax_scale=0.1,
+        initial_tokens=0,
+        local_tokens=0,
+        query_group_size=q_len,
     )
     metadata = build_dcp_index_metadata(
         k31_q,
@@ -481,6 +486,7 @@ def main() -> None:
         placement=k31_sharded,
         page_size=64,
         logits_dtype=torch.float32,
+        query_group_size=q_len,
     )
     single, single_lens = select_dsa_topk(
         k31_q,

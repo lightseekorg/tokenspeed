@@ -112,6 +112,10 @@ class AscendMemorySaverAdapter(NpuMemorySaver, TorchMemorySaverAdapter):
             finally:
                 _named_region.active = previous
 
+    def kv_persistent_region(self):
+        """Bind CPU-backed KV-lifecycle buffers to the ``cache_transfer`` pool."""
+        return self.named_region("cache_transfer")
+
     def assert_cache_active(self) -> None:
         """Permit KV copies during weights-only sleep and reject uncertain mappings."""
         state = self._state().state  # Also checks native allocator callback failures.
