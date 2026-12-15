@@ -130,10 +130,10 @@ _INDEXER_PREFILL_MAX_LOGITS_MB_ARG = "deepseek_v4_indexer_prefill_max_logits_mb"
 _PREFILL_TOPK_TP_SPLIT_MIN_ROWS = 384
 _PREFILL_TOPK_ROW_ALIGN = 16
 # A joined KVP history call (gfx1250's mxfp4 plane) shares out its request
-# groups under _PREFILL_TOPK_TP_SPLIT_MIN_ROWS rows too where the scoring that
-# saves, at the 3.0-3.3 ps per row and candidate key the split saves on
-# MI455X, is 1.5x their selection all-gather at a pessimistic 25 GB/s across
-# trays plus 50 us (the latency only where the call gathers nothing else).
+# groups under _PREFILL_TOPK_TP_SPLIT_MIN_ROWS rows too where the scoring the
+# split saves, per row and candidate key, is the margin below times their
+# selection all-gather at a pessimistic rate across trays plus its latency
+# (the latency only where the call gathers nothing else).
 _PREFILL_TOPK_SCORE_US_PER_KEY = 3.0e-6
 _PREFILL_TOPK_GATHER_BYTES_PER_US = 25e3
 _PREFILL_TOPK_GATHER_LATENCY_US = 50.0

@@ -38,17 +38,16 @@ from tokenspeed.runtime.utils.triton import tl, triton
 
 _BLOCK_V = 64
 # On CDNA5 64-row tiles take twice the vocab columns per program: half the
-# programs, each reading the tile's 64 embedding rows (48 rows, five rank-512
-# rounds on MI455X: 64.4 -> 38.5 us). Each logit's K steps are unchanged.
+# programs, each reading the tile's 64 embedding rows. Each logit's K steps
+# are unchanged.
 _WIDE_ROWS_BLOCK_V = 128
-# On CDNA5 16-row tiles (a few requests) run unpipelined at two waves per SIMD
-# (one request, seven rounds: 36.4 -> 31.6 us); launch settings only.
+# On CDNA5 16-row tiles (a few requests) run unpipelined at two waves per
+# SIMD; launch settings only.
 _FEW_ROWS_LAUNCH = {"num_stages": 1, "waves_per_eu": 2}
 _BLOCK_K = 128
 # On CDNA5 each dot step takes 256 latent columns: K3's rank-256 bias is one
-# step, whose loads all issue at once, 0.6-0.8 us a round faster on MI455X
-# than two 128-wide steps. The K steps accumulate in the same order either
-# way, so the logits keep their bits.
+# step, whose loads all issue at once. The K steps accumulate in the same
+# order either way, so the logits keep their bits.
 _CDNA5_BLOCK_K = 256
 
 

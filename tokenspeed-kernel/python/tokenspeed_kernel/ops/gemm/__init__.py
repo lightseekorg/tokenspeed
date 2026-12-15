@@ -3615,18 +3615,12 @@ def _try_gluon_largem_gfx1250(
     )
     if use_gluon_largem_gfx1250(m, k, n):
         return gluon_mm_a16w16_largem_gfx1250(activation, weight, out=out)
-    # Past a large-M shape's row limit the vendor GEMM measured as fast or
-    # faster (_LARGEM_MAX_M); keep it there.
+    # Past a large-M shape's row limit (_LARGEM_MAX_M) the vendor GEMM stays.
     if m >= _LARGEM_MIN_M and (k, n) in _LARGEM_SHAPES:
         return None
     # Where no Gluon decode/mid-M tile takes the rows, mm() falls back to the
     # vendor GEMM, which has no tuned table on gfx1250; the general Gluon GEMM
-    # beats it there. Over 14 K3.1 TP8 projections at 23 row counts from 384
-    # to 8192 (MI455X, cold weights): 1.12x summed; e.g. the dense MLP gate/up
-    # at 384 rows 130 -> 35 us, the DSA projection (3808 x 7168) at 1024 rows
-    # 86 -> 36 us, q_b (6400 x 1536) at 2048 rows 68 -> 20 us; at most 8%
-    # slower in one cell (3808 x 7168 at 2560 rows); the mid-M tiles' rows
-    # are unchanged.
+    # takes them there. The mid-M tiles' rows are unchanged.
     if (
         m > _GLUON_MM_MIN_M_GFX1250
         and not use_gluon_wmma_dense_gfx1250(m, k, n)

@@ -213,9 +213,6 @@ def triton_mla_window_decode_with_kvcache(
     )
 
 
-# On MI455X a DFlash2 draft window (1024 keys, 12 heads, block 8) takes 11-15
-# us per layer at 1-4 requests and 88 us at 48, against 130-160 and 930-1020
-# us on the portable kernel.
 @register_kernel(
     "attention",
     "mla_decode_with_kvcache",

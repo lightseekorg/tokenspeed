@@ -44,20 +44,17 @@ _FOLDED_MAX_KV_SPLITS_CDNA5 = 64
 # On CDNA5, a stage-1 grid of the K3.1 DSpark draft's KV groups (six 64-dim
 # query heads per KV head) that passes ``programs_per_cu`` programs per compute
 # unit asks for four waves per SIMD, so its last partial round overlaps the
-# first (48 requests x 6 rows: 27.9 -> 24.2 us, 24 requests: 19.6 -> 16.1 us).
+# first.
 _FOLDED_OVERFLOW_WAVES_PER_EU_CDNA5 = 4
 # Those grids at most this many splits (two key tiles or more a split) map keys
-# without the window-sink selects and pipeline three stages deep (48 requests
-# x 6 rows: 19.3 -> 17.1 us, 16 x 6: 10.3 -> 8.9 us, 8 x 8: 7.3 -> 6.7 us);
-# one-tile splits keep two stages, which three would slow.
+# without the window-sink selects and pipeline three stages deep; one-tile
+# splits keep two stages.
 _FOLDED_DEEP_MAX_KV_SPLITS_CDNA5 = 32
 _FOLDED_DEEP_NUM_STAGES_CDNA5 = 3
 # Grids of at most this many splits, each program walking several 64-key
 # tiles of the draft's window, take gfx1250's Gluon stage 1, which gathers
 # every tile's keys by TDM ahead of the compute: the same partials, bit for
-# bit (K3.1 drafter on MI455X, in-step stage 1 a call: c48's 6 splits
-# 20.6-21.1 -> 14.8-15.3 us, c32's 16 splits 10.4-11.2 -> 9.3-9.6 us; at 32
-# and 64 splits Triton's single-tile programs were faster).
+# bit. Grids of more splits keep Triton's single-tile programs.
 _FOLDED_GLUON_MAX_KV_SPLITS_CDNA5 = 16
 
 

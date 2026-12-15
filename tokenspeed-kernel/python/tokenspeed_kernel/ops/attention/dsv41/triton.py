@@ -3391,9 +3391,7 @@ def pack_index_queries(values):
 _ABSORB_BLOCK_M = 16
 _ABSORB_BLOCK_N = 16
 # gfx1250's tiles span 64 columns: a quarter of the programs, each re-reading
-# its 16 query rows a quarter as often (K3.1, MI455X, the whole launch cold,
-# 16/48/64/72/96/288 rows: 2.34/3.22/3.40/3.58/4.22/8.87 -> 2.02/2.94/3.22/
-# 3.26/3.38/7.31 us; 8 rows 1.94 -> 1.92).
+# its 16 query rows a quarter as often.
 _ABSORB_BLOCK_N_GFX1250 = 64
 # Larger batches absorb with the standalone bmm. gfx1250's sums each output
 # as the same chain at every row count, so its decode folds through K3.1's

@@ -61,8 +61,7 @@ from tokenspeed.runtime.models.dspark import VanillaMarkov
 from tokenspeed.runtime.utils.device_stream import is_current_stream_capturing
 from tokenspeed.runtime.utils.nvtx import nvtx_range
 
-# Rows the CDNA5 block projection takes on the decode GEMV (MI455X, 20480 x
-# 7168 shard, cold: 8 rows 25.3 -> 18.4 us vs hipBLASLt).
+# Rows the CDNA5 block projection takes on the decode GEMV.
 _GEMV_LOGITS_MAX_ROWS = 16
 
 

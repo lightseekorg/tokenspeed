@@ -211,9 +211,8 @@ class ProcessGroupManager:
         With the world bound to a device, torch splits every new group's
         communicator off the world's. gfx1250's RCCL sets up its DDA fabric
         collectives only in a communicator initialized on its own, so a split
-        one runs the generic kernels: ~180 us per small all-reduce across two
-        trays against ~12 us. There each group initializes its own, eagerly on
-        the world's device.
+        one runs the generic kernels. There each group initializes its own,
+        eagerly on the world's device.
         """
         device_id = dist.distributed_c10d._get_default_group().bound_device_id
         if device_id is None or not current_platform().is_cdna5:

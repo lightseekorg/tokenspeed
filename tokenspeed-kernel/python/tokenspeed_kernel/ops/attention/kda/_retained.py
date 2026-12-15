@@ -503,16 +503,13 @@ def batched_prepare(
     # smaller set of folding rows from leaving NVIDIA SMs idle.
     if platform.is_nvidia:
         splits *= 4
-    # On gfx1250 Kimi K3's twelve heads per rank fold fastest over eight
-    # splits from 12 requests on (a third folding: 48 requests 268 -> 237 us,
-    # 32: 188 -> 169, 24: 131 -> 125, 12: 71 -> 66).
+    # On gfx1250 Kimi K3's twelve heads per rank fold over at least eight
+    # splits.
     if platform.is_cdna5 and num_heads == 12:
         splits = max(splits, 8)
     splits = min(num_heads, splits)
     # There, from three requests, a moved base that folds nothing goes by TDM,
-    # a head per program, before this kernel (K3.1 decode steps, FP32 pages,
-    # us: 8 requests 82 -> 51 + 14, 48 requests 462 -> 288 + 57; 1 request
-    # 14 -> 11 + 6, 2 requests 25 -> 17 + 8).
+    # a head per program, before this kernel.
     tdm_copy = (
         platform.is_cdna5
         and num_heads == 12

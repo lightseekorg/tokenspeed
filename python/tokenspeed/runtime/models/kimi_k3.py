@@ -2452,7 +2452,7 @@ _IRIS_MAX_TOKENS = 8192
 def _k3_row_shard_min_tokens() -> int:
     """Rows from which the TP8 MoE tail reduce-scatters its rows: the
     variable when set, else 129 on gfx1250 (past the rows the Lamport window
-    all-reduces; measured with the two-shot on a31, Dec 12) and 40 elsewhere."""
+    all-reduces) and 40 elsewhere."""
     import os
 
     if os.environ.get("TOKENSPEED_KIMI_K3_MOE_ROW_SHARD_MIN_TOKENS"):

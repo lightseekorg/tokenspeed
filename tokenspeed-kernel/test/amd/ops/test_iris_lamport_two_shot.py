@@ -104,8 +104,8 @@ def test_the_capacity_reaches_past_the_one_shot_window(cdna5, monkeypatch) -> No
 
 def test_the_heap_grows_by_the_two_shot_mailboxes(cdna5, monkeypatch) -> None:
     monkeypatch.setenv(TwoShot.MIN_BYTES_ENV, "0")
-    # The Lamport mailboxes are sized on top of the heap floor (head's
-    # all_reduce_lamport_heap_bytes), two-shot mailboxes included.
+    # The Lamport mailboxes are sized on top of the heap floor
+    # (all_reduce_lamport_heap_bytes), two-shot mailboxes included.
     base = ar.all_reduce_lamport_heap_bytes(STAGED, 8192 * ROW, 8, torch.bfloat16)
     monkeypatch.setenv(TwoShot.MIN_BYTES_ENV, "1")
     grown = ar.all_reduce_lamport_heap_bytes(STAGED, 8192 * ROW, 8, torch.bfloat16)

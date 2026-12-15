@@ -129,7 +129,7 @@ def test_largem_one_wave_runs_dense_128_tiles(monkeypatch, m, n, k):
 # Past one wave of the dense kernel's 128 x 128 tiles, while one wave of
 # 128-row warp pipeline tiles holds the output: qkvfab from 641 rows, latent
 # up and the shared down through 1152, a short reduction, ragged rows and
-# 7168 x 3584 at 1280 rows, which the 256-row clusters ran before.
+# 7168 x 3584 at 1280 rows.
 @pytest.mark.parametrize(
     "m,n,k",
     [
@@ -147,7 +147,7 @@ def test_largem_one_wave_of_128_row_tiles_keeps_the_largem_tiles_bits(
 ):
     """The wave runs the warp pipeline kernel on 128-row tiles and a
     three-slot K ring, and every output has the bits of the large-M kernel's
-    128 x 128 tiles, which ran these outputs before."""
+    128 x 128 tiles."""
     grids = []
     kernel = _wmma_tdm_dense_largem_warp_pipeline_kernel
 

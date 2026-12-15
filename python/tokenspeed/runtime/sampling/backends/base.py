@@ -414,7 +414,7 @@ class SamplingBackend(ABC):
         n_t = output_tokens.numel()
         n_l = output_lengths.numel()
         # The accept_index region between the lengths and the tail rides
-        # along; one launch beats the bytes.
+        # along, so one copy returns them all.
         cpu_pack = torch.empty(tail_start + n_e, dtype=torch.int32, pin_memory=True)
         cpu_pack.copy_(self._output_storage[: tail_start + n_e], non_blocking=True)
         return (
