@@ -353,9 +353,8 @@ def test_peer_weights_accept_cuda_memory_saver(policy, extra):
     assert args.weight_memory_policy == policy
 
 
-@pytest.mark.parametrize("device", ["cuda", "npu"])
 @pytest.mark.parametrize("world,ep", [(4, 4), (8, 4), (8, 8)])
-def test_owner_aligned_ep_accepts_aggregated_decode(tmp_path, device, world, ep):
+def test_owner_aligned_ep_accepts_aggregated_decode(tmp_path, world, ep):
     (tmp_path / "config.json").write_text(
         '{"model_type":"llama","architectures":["LlamaForCausalLM"]}'
     )
@@ -365,7 +364,7 @@ def test_owner_aligned_ep_accepts_aggregated_decode(tmp_path, device, world, ep)
             "--model",
             str(tmp_path),
             "--device",
-            device,
+            "npu",
             "--sampling-backend",
             "greedy",
             "--numerics",
@@ -395,7 +394,158 @@ def test_owner_aligned_ep_accepts_aggregated_decode(tmp_path, device, world, ep)
 
 def test_owner_aligned_ep_requires_batch_invariant_numerics():
     with pytest.raises(ValueError, match="batch-invariant numerics"):
-        prepare_server_args(BASE + ["--ep-size", "16", "--disaggregation-mode", "null"])
+        prepare_server_args(
+            BASE
+            + [
+                "--device",
+                "npu",
+                "--disable-pdl",
+                "--ep-size",
+                "16",
+                "--disaggregation-mode",
+                "null",
+            ]
+        )
+
+
+def test_owner_aligned_ep_accepts_plugin_envelope_on_direct_construction(monkeypatch):
+    from tokenspeed.runtime import plugins
+    from tokenspeed.runtime.configs.numerics import NUMERICS_ENVELOPES
+    from tokenspeed.runtime.plugins.registry import (
+        recording,
+        register_numerics_envelope,
+    )
+    from tokenspeed.runtime.utils.server_args import ServerArgs
+
+    envelope = "test-owner-aligned-bitwise"
+    plugins.ensure_loaded()
+
+    def discover():
+        if envelope not in NUMERICS_ENVELOPES:
+            register_numerics_envelope(
+                envelope,
+                bitwise=True,
+                resolve=lambda args: None,
+                validate=lambda **kwargs: None,
+            )
+
+    class Rollback(Exception):
+        pass
+
+    with pytest.raises(Rollback), recording():
+        monkeypatch.setattr(plugins, "ensure_loaded", discover)
+        args = ServerArgs(
+            model="x",
+            device="npu",
+            numerics=envelope,
+            sampling_backend="greedy",
+            world_size=4,
+            nprocs_per_node=4,
+            data_parallel_size=4,
+            attn_tp_size=1,
+            dense_tp_size=1,
+            moe_tp_size=1,
+            ep_size=4,
+            moe_weight_sharing_size=4,
+            disable_prefill_graph=True,
+            disable_pdl=True,
+        )
+        assert args.mapping.uses_shared_expert_decode_ep
+        raise Rollback
+
+
+def test_owner_aligned_ep_requires_model_decode_support(monkeypatch):
+    from types import SimpleNamespace
+
+    from tokenspeed.runtime.model_loader import loader
+
+    class PrefillOnly:
+        def close_peer_weights(self):
+            pass
+
+        def peer_weights_controller(self):
+            return None
+
+    class DualView(PrefillOnly):
+        supports_owner_aligned_ep_decode = True
+
+        def __init__(self, config, mapping, quant_config):
+            self.mapping = mapping
+
+    mapping = Mapping(
+        rank=0,
+        world_size=4,
+        attn_tp_size=1,
+        attn_dp_size=4,
+        dense_tp_size=1,
+        moe_tp_size=1,
+        moe_ep_size=4,
+        moe_weight_sharing_size=4,
+    )
+    config = SimpleNamespace(
+        mapping=mapping,
+        quantization=None,
+        is_draft_worker=False,
+        runtime_config=None,
+        is_multimodal=False,
+        model_profile=None,
+        hf_config=None,
+    )
+    monkeypatch.setattr(
+        loader, "get_model_architecture", lambda _: (PrefillOnly, "prefill")
+    )
+    with pytest.raises(ValueError, match="resident expert shards"):
+        loader._initialize_model(config, None)
+    monkeypatch.setattr(loader, "get_model_architecture", lambda _: (DualView, "dual"))
+    assert loader._initialize_model(config, None).mapping is mapping
+
+
+def test_owner_aligned_ep_rejects_cuda():
+    with pytest.raises(ValueError, match="Ascend NPU"):
+        prepare_server_args(
+            BASE
+            + ["--device", "cuda", "--ep-size", "16", "--disaggregation-mode", "null"]
+        )
+
+
+def test_owner_aligned_ep_rejects_kvp_without_attention_dp():
+    with pytest.raises(ValueError, match="PP1, TP1|forward coordination"):
+        prepare_server_args(
+            BASE
+            + [
+                "--device",
+                "npu",
+                "--ep-size",
+                "16",
+                "--disaggregation-mode",
+                "null",
+                "--data-parallel-size",
+                "1",
+                "--attn-tp-size",
+                "16",
+                "--kv-parallel-size",
+                "16",
+            ]
+        )
+
+
+def test_dense_sharing_remains_prefill_only_with_owner_aligned_ep():
+    with pytest.raises(ValueError, match="eager prefill"):
+        prepare_server_args(
+            BASE
+            + [
+                "--device",
+                "cuda",
+                "--ep-size",
+                "16",
+                "--disaggregation-mode",
+                "null",
+                "--dense-weight-sharing-size",
+                "16",
+                "--enforce-eager",
+                "--disable-prefill-graph",
+            ]
+        )
 
 
 @pytest.mark.parametrize("role", ["prefill", "decode"])

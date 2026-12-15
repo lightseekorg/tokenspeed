@@ -30,7 +30,10 @@ see [distributed immutable weights](../../design/distributed-weights.md).
 ## Share the expert store with decode
 
 Aggregated DWDP prefill with expert-parallel decode is currently supported on
-Ascend with the Lite adapter. CUDA support for this combined mode is pending.
+Ascend with the Lite adapter. Model adapters declare
+`supports_owner_aligned_ep_decode = True` when all-decode rounds read resident
+expert shards. The host requires coordinated forward metadata and rejects the
+combined mode on CUDA.
 Set the expert sharing size
 equal to the decode EP size, with MoE TP1. Multiple EP groups can tile the DP
 workers. For example, DP8 with EP4 gives ranks 0–3 and 4–7 separate stores,

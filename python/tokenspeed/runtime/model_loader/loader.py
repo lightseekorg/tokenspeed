@@ -195,6 +195,13 @@ def _initialize_model(
             raise ValueError(
                 "This model does not implement peer expert-weight ownership"
             )
+        if mapping.uses_shared_expert_decode_ep and not getattr(
+            model_class, "supports_owner_aligned_ep_decode", False
+        ):
+            raise ValueError(
+                "DWDP prefill with EP decode requires a model that reads resident "
+                "expert shards during decode"
+            )
     if (
         mapping.dense_weight_sharing_size is not None
         and not model_config.is_draft_worker
