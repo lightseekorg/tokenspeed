@@ -29,8 +29,9 @@ see [distributed immutable weights](../../design/distributed-weights.md).
 
 ## Share the expert store with decode
 
-An aggregated worker can run local DWDP prefill and expert-parallel decode when
-its model adapter implements both weight views. Set the expert sharing size
+Aggregated DWDP prefill with expert-parallel decode is currently supported on
+Ascend with the Lite adapter. CUDA support for this combined mode is pending.
+Set the expert sharing size
 equal to the decode EP size, with MoE TP1. Multiple EP groups can tile the DP
 workers. For example, DP8 with EP4 gives ranks 0–3 and 4–7 separate stores,
 each containing one copy of the routed experts.
@@ -48,9 +49,9 @@ configuration uses `--disaggregation-mode null --data-parallel-size 8
 --attn-tp-size 1 --dense-tp-size 1 --ep-size 8 --moe-tp-size 1
 --moe-weight-sharing-size 8 --disable-prefill-graph --numerics rl-bitwise
 --speculative-algorithm DFLASH`. Configure the draft model and graph sizes
-for the deployment. CUDA adapters also need a decode kernel bound to the
-owned shard before capture. Support for dedicated DWDP prefill alone covers
-only the full expert view.
+for the deployment. Each layer publishes its prepared weight layout at load
+time. Both views share that layout, which the adapter uses to bind its kernels
+before graph capture.
 
 ## Start the K3 DWDP16 prefill role
 

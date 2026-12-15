@@ -747,7 +747,7 @@ class Mapping(MappingBase):
 
     @property
     def uses_shared_expert_decode_ep(self) -> bool:
-        """Decode EP ranks own exactly the same slices as the DWDP weight owners."""
+        """Static topology: each decode EP rank owns its DWDP expert slice."""
         return (
             self.moe_weight_sharing_size is not None
             and self.moe.ep_size == self.moe_weight_sharing_size
@@ -755,7 +755,7 @@ class Mapping(MappingBase):
         )
 
     def reads_peer_experts(self, *, all_decode_or_idle: bool) -> bool:
-        """A coordinated decode step reads its resident EP shard on every rank."""
+        """Choose the expert view for a globally coordinated forward."""
         return self.moe_weight_sharing_size is not None and not (
             all_decode_or_idle and self.uses_shared_expert_decode_ep
         )
