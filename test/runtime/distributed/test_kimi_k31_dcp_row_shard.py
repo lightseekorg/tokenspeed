@@ -65,11 +65,13 @@ def _row_shard_case(
     heads: int,
     index_topk: int,
     workspace_tokens: int | None,
+    value_tail: bool,
 ):
     """A prompt a third past ``index_topk``, prefilled under the row-sharded
     arm, against one rank holding the whole history. A ``workspace_tokens``
     gather workspace too small for the prompt keeps the sharded arm instead;
-    ``None`` sizes it for the prompt."""
+    ``None`` sizes it for the prompt. With ``value_tail`` the attention holds
+    the group's W_UV heads, so the prefill projects its values first."""
     from test.runtime.test_kimi_k31 import (
         _assert_close_to_reference,
         _k31_attention_stack,
@@ -123,6 +125,10 @@ def _row_shard_case(
         leaf.preallocate_history_gather_workspace(
             prompt + 4 * _BLOCK if workspace_tokens is None else workspace_tokens
         )
+    if value_tail:
+        from test.runtime.distributed.test_kimi_k31_dcp import _prepare_value_tail
+
+        _prepare_value_tail(sharded[0], heads)
     hidden = torch.randn(
         prompt + 2 * spec_width,
         256,
@@ -330,14 +336,18 @@ def test_kvp2_row_sharded_prefill_attends_like_one_rank(
     ranks, kv_cache_dtype, spec_width, fraction
 ):
     _skip_off_nvidia()
-    ranks.run(2, _row_shard_case, kv_cache_dtype, spec_width, fraction, 48, 2048, None)
+    ranks.run(
+        2, _row_shard_case, kv_cache_dtype, spec_width, fraction, 48, 2048, None, False
+    )
 
 
 def test_kvp2_prefill_past_the_workspace_keeps_the_sharded_arm(ranks):
     """A history past the gather workspace (half the prompt) takes the
     sharded arm and still attends like one rank holding it."""
     _skip_off_nvidia()
-    ranks.run(2, _row_shard_case, torch.float8_e4m3fn, 4, 8e-2, 48, 2048, 2048 // 2)
+    ranks.run(
+        2, _row_shard_case, torch.float8_e4m3fn, 4, 8e-2, 48, 2048, 2048 // 2, False
+    )
 
 
 def test_kvp2_row_sharded_prefill_splits_several_groups_with_an_idle_rank(ranks):
@@ -352,4 +362,19 @@ def test_kvp8_row_sharded_prefill_attends_like_one_rank(ranks):
     _skip_off_nvidia()
     if torch.cuda.device_count() < 8:
         pytest.skip("requires eight GPUs")
-    ranks.run(8, _row_shard_case, torch.float8_e4m3fn, 8, 8e-2, 12, 2048, None)
+    ranks.run(8, _row_shard_case, torch.float8_e4m3fn, 8, 8e-2, 12, 2048, None, False)
+
+
+def test_kvp2_row_sharded_prefill_projects_values_like_one_rank(ranks):
+    """With the group's W_UV heads, the row-sharded prefill returns its values
+    projected, as every other sparse prefill arm does."""
+    _skip_off_nvidia()
+    if torch.cuda.is_available() and torch.cuda.get_device_capability() not in (
+        (10, 0),
+        (10, 3),
+        (10, 7),
+    ):
+        pytest.skip("the fused decode value tail runs on SM100, SM103 and SM107")
+    ranks.run(2, _row_shard_case, torch.float8_e4m3fn, 4, 8e-2, 48, 2048, None, True)
+    # The group keeps its decode exchange and value tail for its lifetime.
+    ranks.close()
