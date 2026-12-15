@@ -30,7 +30,7 @@ from tokenspeed_kernel.ops.attention.qsa.triton import (
     qwen4_exp_qsa_selected_slots,
 )
 from tokenspeed_kernel.ops.tuning import is_warming_up
-from tokenspeed_kernel.platform import pdl_enabled
+from tokenspeed_kernel.platform import current_platform, pdl_enabled
 from torch import nn
 
 from tokenspeed.runtime.execution.breakable_cuda_graph import (
@@ -353,6 +353,7 @@ class QSAIndexer(nn.Module):
         full_page_size: int,
         complete_blocks: torch.Tensor,
         queries_per_request: int | None,
+        is_prefill: bool,
         defer_slots: bool,
         live_page_counts: tuple[int, ...] | None,
         backend,
@@ -384,6 +385,19 @@ class QSAIndexer(nn.Module):
         )
         if path is None:
             path = envs.TOKENSPEED_QWEN4_EXP_QSA_TOPK_PATH.get()
+        if (
+            is_prefill
+            and not defer_slots
+            and self.block_topk == 512
+            and path == "auto"
+            and current_platform().is_ppu
+        ):
+            # PPU streaming can score more rows per launch. Its scratch is
+            # released before the physical slot matrix is allocated.
+            slot_bytes = q.shape[0] * output_width * torch.int32.itemsize
+            max_partial_bytes = max(
+                max_partial_bytes, min(slot_bytes, max_logits_bytes)
+            )
         selected_blocks = qwen4_exp_qsa_block_topk(
             q,
             cache,
@@ -628,6 +642,7 @@ class QSAIndexer(nn.Module):
             full_page_size=layout.full_kernel_page_size,
             complete_blocks=complete_blocks,
             queries_per_request=layout.queries_per_request,
+            is_prefill=ctx.forward_mode.is_extend(),
             defer_slots=root.uses_logical_qsa_prefill(num_rows)
             and _can_defer_slots(
                 ctx,

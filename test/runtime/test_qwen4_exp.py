@@ -780,21 +780,39 @@ def test_qsa_dispatch_uses_router_slots_and_records_one_pd_step(
 
 
 @pytest.mark.parametrize(
-    ("path", "budget_mb"), [("auto", 256), ("stream", 1), ("logits", 0)]
+    ("path", "budget_mb", "is_prefill", "ppu_scratch_mb"),
+    [
+        ("auto", 256, True, 256),
+        ("auto", 48, True, 48),
+        ("auto", 0, True, 32),
+        ("auto", 256, False, 32),
+        ("stream", 256, True, 32),
+        ("logits", 0, True, 32),
+    ],
 )
-def test_qwen4_exp_qsa_forwards_topk_policy(monkeypatch, path, budget_mb) -> None:
+def test_qwen4_exp_qsa_forwards_topk_policy(
+    monkeypatch, path, budget_mb, is_prefill, ppu_scratch_mb
+) -> None:
     indexer, _, _, compressed, _ = _qsa_cache_test_indexer("cpu")
-    query = torch.empty(8, 4, indexer.index_head_dim)
-    positions = torch.arange(8)
-    requests = torch.zeros(8, dtype=torch.int32)
-    complete = torch.ones(8, dtype=torch.int32)
+    rows = 8192
+    indexer.block_topk = 512
+    indexer.token_topk = indexer.block_topk * indexer.compress_ratio
+    query = torch.empty(rows, 4, indexer.index_head_dim)
+    positions = torch.arange(rows)
+    requests = torch.zeros(rows, dtype=torch.int32)
+    complete = torch.ones(rows, dtype=torch.int32)
     table = torch.ones(1, 1, dtype=torch.int32)
-    output = torch.empty(8, indexer.token_topk + indexer.compress_ratio - 1)
+    output = torch.empty(
+        rows,
+        indexer.token_topk + indexer.compress_ratio - 1,
+        dtype=torch.int32,
+        device="meta",
+    )
     calls = []
 
     def select_blocks(*args, **kwargs):
         calls.append(kwargs)
-        return torch.zeros(8, indexer.block_topk, dtype=torch.int32)
+        return torch.empty(rows, indexer.block_topk, dtype=torch.int32, device="meta")
 
     monkeypatch.setenv("TOKENSPEED_QWEN4_EXP_QSA_TOPK_PATH", path)
     monkeypatch.setenv("TOKENSPEED_QWEN4_EXP_QSA_MAX_LOGITS_MB", str(budget_mb))
@@ -817,17 +835,20 @@ def test_qwen4_exp_qsa_forwards_topk_policy(monkeypatch, path, budget_mb) -> Non
         full_page_size=64,
         complete_blocks=complete,
         queries_per_request=8,
+        is_prefill=is_prefill,
         defer_slots=False,
         live_page_counts=None,
         backend=backend,
     )
     assert selection.selected_slots is output
-    assert selection.selected_blocks.shape == (8, indexer.block_topk)
+    assert selection.selected_blocks.shape == (rows, indexer.block_topk)
     assert selection.block_size == indexer.compress_ratio
     assert len(calls) == 1
     assert calls[0]["path"] == path
     assert calls[0]["max_logits_bytes"] == budget_mb << 20
     assert calls[0]["queries_per_request"] == 8
+    scratch_mb = ppu_scratch_mb if current_platform().is_ppu else 32
+    assert calls[0]["max_partial_bytes"] == min(output.nbytes, scratch_mb << 20)
     assert calls[0]["live_page_counts"] is None
 
 
@@ -961,6 +982,7 @@ def test_qwen4_exp_qsa_publishes_and_reuses_backend_topk(monkeypatch) -> None:
     assert recent_table[:, :1].tolist() == [[3], [5]]
     assert selections[0][0][3] is qsa_table
     assert selections[0][1]["queries_per_request"] == 1
+    assert selections[0][1]["is_prefill"]
     assert torch.equal(selections[0][0][4], stacks.table(FULL_ATTENTION, 2))
     assert prepare_calls[0][1] == {
         "compressed_token_page_size": 256,
@@ -1603,6 +1625,7 @@ def test_qwen4_exp_qsa_select_slots_matches_reference(defer_slots) -> None:
         full_page_size=full_page_size,
         complete_blocks=complete.to(torch.int32),
         queries_per_request=1,
+        is_prefill=False,
         defer_slots=defer_slots,
         live_page_counts=None,
         backend=_qsa_root(
@@ -2063,7 +2086,7 @@ def test_qsa_passes_logical_selection_to_kernel(
         torch_qsa_selected_attention,
     )
     from tokenspeed_kernel.ops.attention.qsa.triton import qwen4_exp_qsa_selected_slots
-    from tokenspeed_kernel.platform import ArchVersion, current_platform
+    from tokenspeed_kernel.platform import ArchVersion
     from tokenspeed_kernel.selection import kernel_override
 
     from tokenspeed.runtime.layers.attention.kv_cache.mha import MHATokenToKVPool
