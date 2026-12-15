@@ -104,9 +104,8 @@ repos:
         entry: '\A(?=.*\bregister_cuda_ci\()(?!.*\bexclusive_(gpu|group)=).*\b(init_process_group\(|RankWorkers\(|mp\.spawn\(|multiprocessing\.spawn\(|start_processes\(|torch\.distributed\.run\b|torchrun\b)'
         args: [--multiline]
         files: ^test/runtime/.*\.py$
-      # Scheduler C++ layer dependency DAG and overflow-safe CeilDiv checks.
       - id: scheduler-cpp-architecture
-        name: tokenspeed-scheduler C++ architecture invariants
+        name: tokenspeed-scheduler C++ include dependencies
         language: system
         entry: python3 tokenspeed-scheduler/tests/check_cpp_architecture.py
         pass_filenames: false

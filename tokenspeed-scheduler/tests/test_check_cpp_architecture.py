@@ -118,188 +118,48 @@ def test_layer_include_rejects_reverse_relative_unknown_and_matcher_boundary_edg
     }
 
 
-def test_hand_rolled_ceil_div_flags_round_up_and_allows_non_ceil_divisions(
-    tmp_path: Path,
-) -> None:
+def test_only_direct_includes_create_dependencies(tmp_path: Path) -> None:
+    _write(tmp_path, "cache/tier/peer.h", "#pragma once\n")
     _write(
         tmp_path,
-        "utils.h",
-        "constexpr int CeilDiv(int a, int b) { return (a + b - 1) / b; }\n",
-    )
-    _write(
-        tmp_path,
-        "scheduler/foo.cpp",
-        "// comment: (a + b - 1) / b is unsafe\n"
-        + 'const char* msg = "(a + b - 1) / b";\n'
-        + "int ok(int a, int b) { return CeilDiv(a, b); }\n"
-        + "int ok_sub(int n, int g) { return (n - 1) / g; }\n"
-        + "int ok_last_page(int offset, int length, int page_size) {\n"
-        + "  return (offset + length - 1) / page_size;\n"
-        + "}\n"
-        + "int ok_call(int a, int b) { return foo(a + b - 1) / b; }\n"
-        + "int ok_chained_div(int total, int a, int b) {\n"
-        + "  return total / (a + b - 1) / b;\n"
-        + "}\n"
-        + "int ok_scaled_div(int scale, int a, int b) {\n"
-        + "  return scale * (a + b - 1) / b;\n"
-        + "}\n"
-        + "int ok_sub_only_1(int page_size, int offset) {\n"
-        + "  return (page_size - offset - 1) / page_size;\n"
-        + "}\n"
-        + "int ok_sub_only_2(int page_size, int offset) {\n"
-        + "  return (page_size - 1 - offset) / page_size;\n"
-        + "}\n"
-        + "int ok_abs(int a, int b) { return std::abs(a + b - 1) / b; }\n"
-        + "int ok_cast_chained_div(int total, int a, int b) {\n"
-        + "  return total / static_cast<std::int64_t>(a + b - 1) / b;\n"
-        + "}\n"
-        + "int ok_cast_scaled_div(int scale, int a, int b) {\n"
-        + "  return scale * std::int64_t(a + b - 1) / b;\n"
-        + "}\n"
-        + "int ok_grouped_minus_one(int a, int b) {\n"
-        + "  return (a + (b - 1)) / (b - 1);\n"
-        + "}\n"
-        + "int ok_unparenthesized_shift(int n, int b, int shift) {\n"
-        + "  return (n + b << shift - 1) / (b << shift);\n"
-        + "}\n"
-        + "std::int64_t ok_cast_grouping(std::int64_t n, int a, int b, int c) {\n"
-        + "  return (n + std::int64_t(a + b) * c - 1) / (a + b * c);\n"
-        + "}\n"
-        + "std::int64_t ok_cast_shift_grouping(std::int64_t n, int a, int b, int c) {\n"
-        + "  return (n + std::int64_t(a << b) * c - 1) / (a << b * c);\n"
-        + "}\n"
-        + "int ok_long_gap(int scale, int a, int b) {\n"
-        + "  return scale *\n"
-        + (" " * 140)
-        + "\n"
-        + "  (a + b - 1) / b;\n"
-        + "}\n"
-        + "int bad(int a, int b) { return (a + b - 1) / b; }\n"
-        + "std::int64_t bad_cast(std::vector<int>& v, int g) {\n"
-        + "  return (static_cast<std::int64_t>(v.size()) + g - 1) /\n"
-        + "         g;\n"
-        + "}\n"
-        + "int bad_multiline(int a, int b) {\n"
-        + "  return (foo(a, b) +\n"
-        + "          b - 1) / b;\n"
-        + "}\n"
-        + "int bad_extra_parens(int a, int b) { return ((a + b - 1)) / b; }\n"
-        + "int bad_paren_one(int a, int b) { return (a + b - (1)) / b; }\n"
-        + "int bad_grouped_sum(int a, int b) { return ((a + b) - 1) / b; }\n"
-        + "int bad_grouped_tail(int a, int b) { return (a + (b - 1)) / b; }\n"
-        + "std::int64_t bad_cast_div(std::int64_t n, int g) {\n"
-        + "  return (n + g - 1) / static_cast<std::int64_t>(g);\n"
-        + "}\n"
-        + "int bad_shift(int n, int shift) {\n"
-        + "  return (n + (1 << shift) - 1) / (1 << shift);\n"
-        + "}\n"
-        + "int bad_cmp(int a, int b, int p) {\n"
-        + "  return ((a < b ? a : b) + p - 1) / p;\n"
-        + "}\n"
-        + "int bad_dup_addend(int b) { return (b + b - 1) / b; }\n"
-        + "int bad_commuted(int n, int p) { return (p + n - 1) / p; }\n"
-        + "int bad_compound_div(int n, int payload, int header) {\n"
-        + "  return (n + (payload + header) - 1) / (payload + header);\n"
-        + "}\n"
-        + "int bad_compound_sub_div(int n, int p) {\n"
-        + "  return (n + (p - 1) - 1) / (p - 1);\n"
-        + "}\n"
-        + "std::int64_t bad_widened_prod(std::int64_t n, int a, std::vector<int>& b) {\n"
-        + "  return (n + static_cast<std::int64_t>(a) * b.size() - 1) / (a * b.size());\n"
-        + "}\n"
-        + "std::int64_t bad_cast_shift_prod(std::int64_t n, int a, int b, int c) {\n"
-        + "  return (n + std::int64_t(a << b) * c - 1) / ((a << b) * c);\n"
-        + "}\n"
-        + "int bad_template_div(int n, std::tuple<int> sizes) {\n"
-        + "  return (n + std::get<0>(sizes) - 1) / std::get<0>(sizes);\n"
-        + "}\n"
-        + "std::size_t bad_nested_template(std::tuple<std::vector<int>>& data, std::size_t p) {\n"
-        + "  return (std::get<std::vector<int>>(data).size() + p - 1) / p;\n"
-        + "}\n"
-        + "std::size_t bad_nested_template_div(std::size_t n, std::tuple<std::vector<int>>& data) {\n"
-        + "  return (n + std::get<std::vector<int>>(data).size() - 1) / std::get<std::vector<int>>(data).size();\n"
-        + "}\n"
-        + "std::int64_t bad_ctor_cast(int a, int b) {\n"
-        + "  return std::int64_t(a + b - 1) / b;\n"
-        + "}\n"
-        + "int bad_ternary_and_case(bool c, int a, int b) {\n"
-        + "  switch (c?(a+b-1)/b:0) {\n"
-        + "    case (a + b - 1) / b: return 1;\n"
-        + "  }\n"
-        + "  return 0;\n"
-        + "}\n",
+        "cache/core/types.h",
+        '// #include "cache/tier/peer.h"\n'
+        + '/*\n#include "cache/tier/peer.h"\n*/\n'
+        + "double score(double a, double b) { return (a + b - 1) / b; }\n"
+        + '# include "cache/tier/peer.h"\n',
     )
 
     findings = checker.scan_csrc(tmp_path)
-    assert [(f.rule, f.rel_path, f.line) for f in findings] == [
-        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 45),
-        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 47),
-        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 51),
-        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 54),
-        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 55),
-        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 56),
-        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 57),
-        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 59),
-        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 62),
-        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 65),
-        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 67),
-        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 68),
-        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 70),
-        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 73),
-        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 76),
-        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 79),
-        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 82),
-        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 85),
-        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 88),
-        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 91),
-        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 94),
-        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 95),
+    assert [(f.baseline_key, f.line) for f in findings] == [
+        ("layer-include|cache/core/types.h|cache/tier/peer.h", 6)
     ]
 
 
-def test_ratchet_allows_baseline_catches_regressions_and_reports_shrink(
-    tmp_path: Path,
-) -> None:
-    _write(
-        tmp_path,
-        "scheduler/foo.cpp",
-        "int a(int x, int y) { return (x + y - 1) / y; }\n",
-    )
-    findings = checker.scan_csrc(tmp_path)
-    baseline = checker.count_by_key(findings)
+def test_ratchet_tracks_each_include_edge(tmp_path: Path, capsys) -> None:
+    _write(tmp_path, "cache/tier/peer.h", "#pragma once\n")
+    _write(tmp_path, "cache/tier/disk.h", "#pragma once\n")
+    source = "cache/core/types.h"
+    include = '#include "cache/tier/peer.h"\n'
+    _write(tmp_path, source, include)
+    baseline = tmp_path / "baseline.json"
+    args = ["--csrc-root", str(tmp_path), "--baseline", str(baseline)]
 
-    regressions, shrunk = checker.evaluate(findings, baseline)
-    assert regressions == []
-    assert shrunk == {}
+    assert checker.main([*args, "--update-baseline"]) == 0
+    assert checker.main(args) == 0
+    assert capsys.readouterr().err == ""
 
-    # Adding a second violation exceeds the baseline and fails.
-    _write(
-        tmp_path,
-        "scheduler/foo.cpp",
-        "int a(int x, int y) { return (x + y - 1) / y; }\n"
-        + "int b(int x, int y) { return (x + y - 1) / y; }\n",
-    )
-    regressions, shrunk = checker.evaluate(checker.scan_csrc(tmp_path), baseline)
-    assert len(regressions) == 2
-    assert shrunk == {}
+    _write(tmp_path, source, include * 2)
+    assert checker.main(args) == 1
+    assert "count 2 > baseline 1" in capsys.readouterr().err
 
-    # Fixing the violation reports a shrink so the ratchet can be tightened.
-    _write(
-        tmp_path,
-        "scheduler/foo.cpp",
-        "int a(int x, int y) { return CeilDiv(x, y); }\n",
-    )
-    regressions, shrunk = checker.evaluate(checker.scan_csrc(tmp_path), baseline)
-    assert regressions == []
-    assert shrunk == {"hand-rolled-ceil-div|scheduler/foo.cpp|ceil-div": (0, 1)}
+    # Keeping the total count unchanged cannot hide an edge to another header.
+    _write(tmp_path, source, '#include "cache/tier/disk.h"\n')
+    assert checker.main(args) == 1
+    assert "cache/tier/disk.h" in capsys.readouterr().err
 
-    # main() succeeds and prints a tighten note even if baseline shrinks.
-    baseline_path = tmp_path / "baseline.json"
-    checker.write_baseline(baseline_path, baseline)
-    assert (
-        checker.main(["--csrc-root", str(tmp_path), "--baseline", str(baseline_path)])
-        == 0
-    )
+    _write(tmp_path, source, "#pragma once\n")
+    assert checker.main(args) == 0
+    assert "--update-baseline" in capsys.readouterr().err
 
 
 def test_repository_csrc_passes_checked_in_baseline() -> None:
