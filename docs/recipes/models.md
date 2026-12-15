@@ -33,6 +33,10 @@ procedures on their own pages.
 <!-- Published model cards link to the <a id> anchors below and to #beam (the
 Beam heading). Keep them when you edit this list. -->
 
+### Amazon Ergo
+
+[Serve Ergo with BF16 or MXFP4 routed experts and an optional DSpark drafter](ergo.md).
+
 ### Muse Spark Open
 
 [Serve Muse Spark Open on AMD or NVIDIA](muse-spark-open.md): Use MXFP4 on

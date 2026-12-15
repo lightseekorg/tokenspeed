@@ -125,16 +125,6 @@ class VerifyFeedbackCopy(Protocol):
     def read(self) -> tuple[Sequence[Sequence[float]], Sequence[int]]: ...
 
 
-class AdaptiveVerifyProvider(Protocol):
-    def allocate(
-        self,
-        packet,
-        *,
-        graph_bs: int,
-        query_capacity: int,
-    ) -> None: ...
-
-
 @dataclass(frozen=True)
 class VerifyDecision:
     query_capacity: int
@@ -143,18 +133,18 @@ class VerifyDecision:
 
 
 class AdaptiveVerifyController:
+    """Host policy and feedback only; callers own allocation and graph replay."""
+
     def __init__(
         self,
         *,
         policy: VerifyBudgetPolicy,
         feedback: VerifyFeedback,
         costs: VerifyCostTable,
-        provider: AdaptiveVerifyProvider,
     ):
         self.policy = policy
         self.feedback = feedback
         self.costs = costs
-        self.provider = provider
         self.pending: list[tuple[tuple[FeedbackSnapshot, ...], VerifyFeedbackCopy]] = []
         self.round_id = 0
 

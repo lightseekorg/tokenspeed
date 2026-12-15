@@ -269,7 +269,7 @@ def test_prefill_scores(captured_logits, heads):
 
 
 @pytest.mark.parametrize("heads", [32, 64])
-@pytest.mark.parametrize("group", [1, 4])
+@pytest.mark.parametrize("group", [1, 4, 6, 8])
 def test_index_candidates_select_owned_top_scores(heads, group):
     torch.manual_seed(2)
     pages, columns, topk = 96, 66, 1024
@@ -282,20 +282,25 @@ def test_index_candidates_select_owned_top_scores(heads, group):
         [torch.randperm(pages - 1, device="cuda")[:columns] + 1 for _ in range(4)]
     ).to(torch.int32)
     table[:, 1::2] = -1
+    table[1] = -1
     # ``group`` verify rows per request, each with its own causal length.
-    requests = torch.arange(4, device="cuda", dtype=torch.int32).repeat_interleave(
-        group
-    )
+    requests = torch.tensor(
+        [0, 1, 2, 3, -1], device="cuda", dtype=torch.int32
+    ).repeat_interleave(group)
     causal_lens = torch.tensor(
-        [n - (group - 1) + i for n in (3000, 777, 4100, 64) for i in range(group)],
+        [n - (group - 1) + i for n in (3000, 777, 4100, 64, 40) for i in range(group)],
         device="cuda",
         dtype=torch.int32,
     )
-    q, q_scales, values = _mxfp4_query(4 * group, heads)
-    weights = torch.rand(4 * group, heads, device="cuda")
+    q, q_scales, values = _mxfp4_query(5 * group, heads)
+    weights = torch.rand(5 * group, heads, device="cuda")
     inputs = (q, weights, plane, table, requests, causal_lens)
     planned = dsa_ops.plan_dsa_index_candidates(
-        *inputs, page_size=_PAGE, index_k_format="mxfp4", logits_dtype=torch.float32
+        *inputs,
+        page_size=_PAGE,
+        index_k_format="mxfp4",
+        logits_dtype=torch.float32,
+        query_group_size=group,
     )
     assert planned.kernel == "deep_gemm_dsa_index_candidates_mxfp4"
     offsets, scores = dsa_ops.dsa_index_candidates(
@@ -312,9 +317,13 @@ def test_index_candidates_select_owned_top_scores(heads, group):
         index_k_format="mxfp4",
         logits_dtype=torch.float32,
     )
-    for row in range(4 * group):
+    for row in range(5 * group):
         visible = torch.arange(int(causal_lens[row]), device="cuda")
-        page = table[int(requests[row])].long()[visible // _PAGE]
+        page = (
+            table[int(requests[row])].long()[visible // _PAGE]
+            if requests[row] >= 0
+            else torch.full_like(visible, -1)
+        )
         owned = visible[page >= 0]
         slots = page[page >= 0] * _PAGE + owned % _PAGE
         want = _reference(values[row : row + 1], weights[row : row + 1], keys[slots])[0]
@@ -325,13 +334,108 @@ def test_index_candidates_select_owned_top_scores(heads, group):
         # Every candidate is an owned, visible position carrying its score...
         where = torch.searchsorted(owned, chosen[valid])
         assert torch.equal(owned[where.clamp(max=owned.numel() - 1)], chosen[valid])
-        _assert_scores(scores[row][valid], want[where])
+        if valid.any():
+            _assert_scores(scores[row][valid], want[where])
         # ...and no position left out scores above the candidates.
         left_out = torch.ones_like(want, dtype=torch.bool)
         left_out[where] = False
         if left_out.any():
             tol = 1e-5 * want.abs().max().item() + 1e-6
             assert want[left_out].max() <= scores[row][valid].min() + tol
+
+
+def test_grouped_candidate_plan_replays_causal_page_boundaries():
+    """Grouped page tables retain new owned pages and per-query causal bounds."""
+    torch.manual_seed(31)
+    group, heads, topk = 6, 64, 1024
+    plane, _ = _mxfp4_plane(
+        torch.randn(96 * _PAGE, _DIM, device="cuda", dtype=torch.bfloat16)
+    )
+    table = torch.arange(1, 67, device="cuda", dtype=torch.int32).repeat(3, 1)
+    table[:, 1::2] = -1
+    table[1] = -1
+    requests = torch.tensor(
+        [0, 1, 2, -1], device="cuda", dtype=torch.int32
+    ).repeat_interleave(group)
+    lengths = torch.empty(requests.numel(), dtype=torch.int32, device="cuda")
+    q, scales, _ = _mxfp4_query(requests.numel(), heads)
+    weights = torch.rand(requests.numel(), heads, device="cuda", dtype=torch.bfloat16)
+
+    def select(first, last, pages, width):
+        return dsa_ops.dsa_index_candidates(
+            q[first:last],
+            weights[first:last],
+            plane,
+            table,
+            requests[first:last],
+            lengths[first:last],
+            logits_dtype=torch.bfloat16,
+            page_size=_PAGE,
+            topk=topk,
+            softmax_scale=_SCALE,
+            initial_tokens=0,
+            local_tokens=0,
+            solution="deep_gemm",
+            pages=pages,
+            q_scales=scales[first:last],
+            query_group_size=width,
+            index_k_format="mxfp4",
+        )
+
+    def run():
+        pages = dsa_ops.plan_dsa_index_candidates(
+            q,
+            weights,
+            plane,
+            table,
+            requests,
+            lengths,
+            query_group_size=group,
+            logits_dtype=torch.bfloat16,
+            page_size=_PAGE,
+            solution="deep_gemm",
+            index_k_format="mxfp4",
+        )
+        full = select(0, requests.numel(), pages.rows(0, requests.numel()), group)
+        partial = select(
+            1, requests.numel() - 1, pages.rows(1, requests.numel() - 1), 1
+        )
+        return full, partial
+
+    def set_lengths(ends):
+        lengths.copy_(
+            torch.tensor(
+                [
+                    max(0, end - group + 1 + offset)
+                    for end in ends
+                    for offset in range(group)
+                ],
+                device="cuda",
+                dtype=torch.int32,
+            )
+        )
+
+    set_lengths([4100, 4097, 65, 0])
+    run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        full, partial = run()
+    for ends in ([4100, 4097, 65, 0], [4097, 65, 129, 7], [65, 0, 4101, 0]):
+        set_lengths(ends)
+        graph.replay()
+        for first, last, actual in (
+            (0, requests.numel(), full),
+            (1, requests.numel() - 1, partial),
+        ):
+            reference = select(first, last, None, 1)
+            # BF16 scores can tie; either selection may choose any tied positions.
+            assert torch.equal(
+                actual[1].sort(dim=1).values, reference[1].sort(dim=1).values
+            )
+            live = actual[0] >= 0
+            assert torch.all(
+                actual[0][live] < lengths[first:last, None].expand_as(actual[0])[live]
+            )
 
 
 @pytest.mark.parametrize("index_k_format", ["fp8_scaled", "mxfp4"])
@@ -460,7 +564,7 @@ def test_bf16_topk_reads_deep_gemm_logits(index_k_format, mode):
             )
             counts = (selected >= 0).sum(1)
             torch.testing.assert_close(
-                scores, reference.gather(1, selected.long()).float(), rtol=0, atol=0
+                scores, reference.gather(1, selected.long()), rtol=0, atol=0
             )
     assert reference.dtype == torch.bfloat16
     assert torch.all(counts == topk)
@@ -534,3 +638,242 @@ def test_bf16_logits_cannot_override_an_fp32_only_scorer(mode):
                     solution=None,
                     **common,
                 )
+
+
+@pytest.mark.parametrize("logits_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("mode", ["prefill", "decode", "candidates"])
+def test_mxfp4_prefolded_weights_skip_combine_and_match_raw(
+    monkeypatch, logits_dtype, mode
+):
+    """Pre-folded weights (softmax_scale=1.0, contiguous logits_dtype) match
+    raw weights bit for bit and skip the standalone combine_topk_weights launch."""
+    torch.manual_seed(23)
+    tokens, heads, slots, topk = 4, 32, 4096, 512
+    q = torch.randn(tokens, heads, _DIM, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(slots, _DIM, device="cuda", dtype=torch.bfloat16)
+    # Non-contiguous column view, like a split of wk_weights_proj.
+    raw_backing = torch.rand(tokens, heads + 16, device="cuda", dtype=torch.bfloat16)
+    weights = raw_backing[:, 16:]
+    plane, _ = _mxfp4_plane(k)
+    folded = torch.empty((tokens, heads), dtype=logits_dtype, device="cuda")
+    query, q_scales = dsa_ops.dsa_quantize_index_query_mxfp4(
+        q,
+        query_weights=weights,
+        weights_out=folded,
+        softmax_scale=_SCALE,
+    )
+    table = torch.arange(slots // _PAGE, device="cuda", dtype=torch.int32)[None]
+    ends = torch.arange(slots - tokens + 1, slots + 1, device="cuda", dtype=torch.int32)
+    starts = torch.zeros_like(ends)
+    lengths = ends[:, None].contiguous()
+    plan = dsa_ops.dsa_plan(page_size=_PAGE, seq_lens_2d=lengths)
+
+    def run(w, scale):
+        common = dict(
+            page_size=_PAGE,
+            topk=topk,
+            softmax_scale=scale,
+            index_k_format="mxfp4",
+            logits_dtype=logits_dtype,
+        )
+        if mode == "prefill":
+            return dsa_ops.dsa_prefill_topk(
+                query,
+                w,
+                torch.arange(slots, device="cuda"),
+                starts,
+                ends,
+                index_k_cache=plane,
+                q_scales=q_scales,
+                candidate_lens_cpu=ends.cpu(),
+                batch_invariant=False,
+                slot_order="selection",
+                solution="deep_gemm",
+                **common,
+            )
+        if mode == "decode":
+            return dsa_ops.dsa_decode_topk(
+                query,
+                w,
+                ends[-1:],
+                table,
+                q_len_per_req=tokens,
+                index_k_cache=plane,
+                q_scales=q_scales,
+                seq_lens_2d=lengths,
+                plan=plan,
+                batch_invariant=False,
+                slot_order="selection",
+                solution="deep_gemm",
+                **common,
+            )
+        return dsa_ops.dsa_index_candidates(
+            query,
+            w,
+            plane,
+            table,
+            torch.zeros_like(ends),
+            ends,
+            initial_tokens=0,
+            local_tokens=0,
+            solution="deep_gemm",
+            q_scales=q_scales,
+            **common,
+        )
+
+    want_a, want_b = run(weights, _SCALE)
+    combines = []
+    orig_combine = dsa_deep_gemm.combine_topk_weights
+    monkeypatch.setattr(
+        dsa_deep_gemm,
+        "combine_topk_weights",
+        lambda *a, **kw: combines.append(1) or orig_combine(*a, **kw),
+    )
+    got_a, got_b = run(folded, 1.0)
+    assert combines == []
+    # Check the folded weights themselves are bit-identical to combine_topk_weights;
+    # top-k output order and BF16 threshold ties are non-deterministic in GVR top-k.
+    expected_folded = orig_combine(
+        weights,
+        None,
+        _SCALE,
+        out=torch.empty((tokens, heads), dtype=logits_dtype, device="cuda"),
+    )
+    assert torch.equal(folded, expected_folded)
+    if mode == "candidates":
+        # Candidate rows are returned in unsorted top-k order; sort both by slot.
+        got_order = got_a.argsort(dim=1)
+        want_order = want_a.argsort(dim=1)
+        if logits_dtype == torch.float32:
+            assert torch.equal(got_a.gather(1, got_order), want_a.gather(1, want_order))
+            assert torch.equal(got_b.gather(1, got_order), want_b.gather(1, want_order))
+        else:
+            # BF16 logits tie at the threshold; verify the same score multiset.
+            assert torch.equal(got_b.sort(dim=1).values, want_b.sort(dim=1).values)
+    else:
+        assert torch.equal(got_b, want_b)
+        if logits_dtype == torch.float32:
+            assert torch.equal(got_a.sort(1).values, want_a.sort(1).values)
+
+
+def test_gather_index_k_workspace():
+    """Fused workspace gather matches fancy indexing, including mid-arena planes
+    and page offsets past 2**31 bytes, without recompiling across slot counts."""
+    from tokenspeed_kernel.ops.attention.dsa._triton.topk import (
+        _gather_index_k_workspace_kernel,
+    )
+    from tokenspeed_kernel.ops.attention.dsa.triton import gather_index_k_workspace
+    from utils import assert_no_triton_compile, move_pages_past_int32
+
+    torch.manual_seed(31)
+    pages_count = 12
+    for code_bytes in (64, 128):
+        row_bytes = code_bytes + 4
+        backing = torch.randint(
+            0,
+            256,
+            ((pages_count + 2) * _PAGE * row_bytes,),
+            dtype=torch.uint8,
+            device="cuda",
+        )
+        # Plane starts one page into a larger arena buffer.
+        plane = backing[_PAGE * row_bytes : (pages_count + 1) * _PAGE * row_bytes].view(
+            pages_count, _PAGE * row_bytes
+        )
+        slots = torch.randperm(pages_count * _PAGE, device="cuda")[:333].to(torch.int32)
+        got_codes, got_scales = gather_index_k_workspace(
+            plane, slots, page_size=_PAGE, code_bytes=code_bytes
+        )
+        p, r = slots.long() // _PAGE, slots.long() % _PAGE
+        want_codes = torch.as_strided(
+            plane, (pages_count, _PAGE, code_bytes), (plane.stride(0), code_bytes, 1)
+        )[p, r]
+        want_scales = (
+            torch.as_strided(
+                plane,
+                (pages_count, _PAGE, 4),
+                (plane.stride(0), 4, 1),
+                plane.storage_offset() + _PAGE * code_bytes,
+            )[p, r]
+            .view(torch.int32)
+            .squeeze(-1)
+        )
+        assert torch.equal(got_codes, want_codes)
+        assert torch.equal(got_scales, want_scales)
+
+        # Varying slot counts and far pages past 2**31 bytes must not recompile or overflow.
+        (far_pool,), first = move_pages_past_int32(
+            (plane,), torch.zeros(1, dtype=torch.int64)
+        )
+        first = int(first)
+        assert first * _PAGE * row_bytes > 2**31
+        far_slots = slots[:117].to(torch.int64) + first * _PAGE
+        with assert_no_triton_compile(_gather_index_k_workspace_kernel):
+            far_codes, far_scales = gather_index_k_workspace(
+                far_pool, far_slots, page_size=_PAGE, code_bytes=code_bytes
+            )
+        assert torch.equal(far_codes, want_codes[:117])
+        assert torch.equal(far_scales, want_scales[:117])
+
+
+def test_decode_caches_request_rows():
+    """_request_rows caches per (device, group_size) and reuses the buffer."""
+    device = torch.device("cuda")
+    q_len, rows = 4, 12
+    r1 = dsa_deep_gemm._request_rows(rows, device, q_len)
+    r2 = dsa_deep_gemm._request_rows(rows, device, q_len)
+    assert r1 is not None and r2 is not None
+    assert r1.data_ptr() == r2.data_ptr()
+    assert r1.tolist() == [i // q_len for i in range(rows)]
+
+
+@pytest.mark.parametrize("weights_dtype", [torch.float32, torch.bfloat16])
+def test_mxfp4_pack_and_write_weights_out_no_recompile(weights_dtype):
+    """pack_index_queries and index_k_layernorm_scatter_and_pack_query with
+    weights_out must not recompile across varying token counts or non-contiguous
+    weight row strides."""
+    from tokenspeed_kernel.ops.attention.dsv41 import triton as dsv41_triton
+    from utils import assert_no_triton_compile
+
+    torch.manual_seed(41)
+    heads = 32
+    plane = torch.zeros((4 * _PAGE, 68), dtype=torch.uint8, device="cuda")
+    gamma = torch.ones(_DIM, dtype=torch.float32, device="cuda")
+    beta = torch.zeros(_DIM, dtype=torch.float32, device="cuda")
+
+    def run_both(tokens: int, extra_cols: int):
+        q = torch.randn(tokens, heads, _DIM, dtype=torch.bfloat16, device="cuda")
+        k = torch.randn(tokens, _DIM, dtype=torch.bfloat16, device="cuda")
+        weights = torch.randn(
+            tokens, heads + extra_cols, dtype=torch.bfloat16, device="cuda"
+        )[:, extra_cols:]
+        slots = torch.arange(tokens, dtype=torch.int64, device="cuda")
+        out_pack = torch.empty((tokens, heads), dtype=weights_dtype, device="cuda")
+        out_write = torch.empty((tokens, heads), dtype=weights_dtype, device="cuda")
+        dsv41_triton.pack_index_queries(
+            q, query_weights=weights, weights_out=out_pack, softmax_scale=_SCALE
+        )
+        dsv41_triton.index_k_layernorm_scatter_and_pack_query(
+            plane,
+            k,
+            gamma,
+            beta,
+            slots,
+            q,
+            eps=1e-6,
+            page_size=_PAGE,
+            write_mask=None,
+            query_weights=weights,
+            weights_out=out_write,
+            softmax_scale=_SCALE,
+        )
+        assert torch.equal(out_pack, out_write)
+
+    # Warm once before sweeping varying token counts and weight row strides.
+    run_both(4, 16)
+    with assert_no_triton_compile(
+        dsv41_triton._pack_index_queries,
+        dsv41_triton._index_k_write_pack_query_kernel,
+    ):
+        for tokens, extra_cols in ((1, 3), (7, 17), (16, 0), (25, 29)):
+            run_both(tokens, extra_cols)

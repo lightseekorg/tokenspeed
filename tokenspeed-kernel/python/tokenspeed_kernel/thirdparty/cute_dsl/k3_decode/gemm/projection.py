@@ -18,11 +18,20 @@ from flashinfer.gemm.kernels.dense_bf16_gemm_sm100_splitk import (
     _max_ab_stages_for,
 )
 from tokenspeed_kernel.platform import pdl_enabled
-
-from ..common.host import architecture
-from ..common.host import stream as current_stream
-from ..common.host import tensor_maps, to_cute
-from .splitk import SplitKGemm, SplitKTactic
+from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.common.host import (
+    architecture,
+)
+from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.common.host import (
+    stream as current_stream,
+)
+from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.common.host import (
+    tensor_maps,
+    to_cute,
+)
+from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.gemm.splitk import (
+    SplitKGemm,
+    SplitKTactic,
+)
 
 
 def matrix_view(tensor, *, output=False):

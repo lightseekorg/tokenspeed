@@ -353,6 +353,7 @@ def _decode_topk_case(rank, columns):
         kwargs = dict(
             page_size=_PAGE,
             topk=_TOPK,
+            query_group_size=_Q_LEN,
             softmax_scale=0.1,
             initial_tokens=0,
             local_tokens=0,
@@ -393,6 +394,7 @@ def _decode_topk_case(rank, columns):
                 placement=sharded,
                 page_size=_PAGE,
                 logits_dtype=torch.float32,
+                query_group_size=_Q_LEN,
             )
             assert metadata.pages is not None
             assert metadata.pages.kernel == "deep_gemm_dsa_index_candidates"
@@ -473,6 +475,7 @@ def _decode_topk_case(rank, columns):
                 placement=sharded,
                 page_size=_PAGE,
                 logits_dtype=torch.float32,
+                query_group_size=_Q_LEN,
             )
             return [
                 select_dsa_topk(
@@ -614,6 +617,7 @@ def _owned_width_case(rank):
             page_size=_PAGE,
             columns=columns,
             logits_dtype=torch.float32,
+            query_group_size=None,
         )
         assert metadata.columns == min(columns, width)
         if ownership == "one_owner":

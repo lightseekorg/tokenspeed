@@ -24,6 +24,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <memory>
 #include <optional>
@@ -37,6 +38,7 @@
 
 #include "cache/coordinator/cache_coordinator.h"
 #include "cache/core/block_pool.h"
+#include "cache/prefix/flat_pointer_index.h"
 #include "cache/tier/transfer_manager.h"
 #include "cache/tier/disk_manager.h"
 #include "cache/tier/peer_exports.h"
@@ -117,6 +119,9 @@ class Scheduler {
 public:
     explicit Scheduler(SchedulerConfig config);
     Scheduler(SchedulerConfig config, std::unique_ptr<PrefillPolicy> prefill_policy);
+    // Detaches the KV event sink first: members destroyed after the KV event
+    // index (in-flight transfers, pending Host stores) still release holds.
+    ~Scheduler();
 
     // The stall diagnostic (docs/design/scheduler.md §2): consecutive plans
     // built empty with nothing in flight before the first warning, which
@@ -352,6 +357,14 @@ public:
     // TotalLcmBlocks - EmptyLcmBlocks - ActiveLcmBlocks.
     std::int32_t EmptyLcmBlocks() const { return coordinator_.NumEmptyLcmBlocks(); }
     std::int32_t ActiveLcmBlocks() const;
+    // Bottleneck occupancy across the shared GPU LCM pool and any L1 mapped
+    // host pools, projected onto [0, TotalLcmBlocks()] for control-plane Load,
+    // GetAdmission snapshots, router MinimumCacheUsage balancing, and Prometheus
+    // occupancy gauges. Equal to Available/Active/EmptyLcmBlocks() without L1
+    // mapped host pools.
+    std::int32_t EffectiveAvailableLcmBlocks() const;
+    std::int32_t EffectiveActiveLcmBlocks() const;
+    std::int32_t EffectiveEmptyLcmBlocks() const;
     // RemotePrefilling only: a subset of PrefillSize(), never an extra total.
     std::size_t RemotePrefillSize() const;
     // Requests whose pages PD still pins. This resource count overlaps FSM states.
@@ -429,6 +442,7 @@ private:
     bool canPrepareStorageClear(bool allow_quarantined_disk) const;
     struct AdmissionMatch {
         PrefixProbe probe;
+        std::int32_t max_cacheable_tokens{0};
         bool waits_for_eviction_store{false};
         std::string prefix_diagnostic;
         // Views of the request's immutable prompt hashes. Only an admitted
@@ -444,21 +458,28 @@ private:
     // plan-building pass: batch composition lives in PlanBuild, which the
     // grammars alone hold, so nothing below them can bypass pushOperation.
     struct AdmissionFeedback {
+        struct BlockedRequest {
+            Request* request{nullptr};
+            CacheCoordinator::AdmissionShortfall shortfall{};
+        };
         // Set by the admission paths (recordAdmission, admitStep, the first
         // chunk's and a restore's) when the last admission failed for capacity (as
         // opposed to a chunk that aligned to zero tokens). The phases clear
         // it before each attempt.
         bool admission_failed{false};
+        // Pool shortfall recorded for the last failed admission attempt.
+        CacheCoordinator::AdmissionShortfall last_shortfall{};
         // The first candidate whose admission failed for capacity, in phase
         // order -- the request a retraction would serve. A readmission is
         // never recorded here: when it needs a victim, the two simply do not
         // fit together, and swapping them is pure thrash.
         Request* capacity_blocker{nullptr};
+        CacheCoordinator::AdmissionShortfall blocker_shortfall{};
         // Every candidate whose admission failed for capacity this round, in
         // phase order (the blocker first). When the victim turns out to be
         // the blocker itself, the next of these, if any, is who its pages
         // serve first (maybeRetractForCapacity lists the rest).
-        std::vector<Request*> capacity_blocked;
+        std::vector<BlockedRequest> capacity_blocked;
         // Set by a local prefill admission whose chunk the yield
         // (prefill_chunk_yield_tokens) cut shorter than the budget allowed;
         // the phases clear it before each attempt.
@@ -467,8 +488,9 @@ private:
         void NoteCapacityBlocked(Request* request) {
             if (capacity_blocker == nullptr) {
                 capacity_blocker = request;
+                blocker_shortfall = last_shortfall;
             }
-            capacity_blocked.push_back(request);
+            capacity_blocked.push_back(BlockedRequest{.request = request, .shortfall = last_shortfall});
         }
     };
 
@@ -587,6 +609,11 @@ private:
     // Registers the descriptors of full pages [first_page, past_end_page).
     void registerKvEventPrefixPages(Request& request, std::span<const std::string> prefix_hashes,
                                     std::int32_t first_page, std::int32_t past_end_page);
+    // Registers descriptors for candidate prefix pages that are already
+    // resident on Host/Disk without a local descriptor (e.g., an L3 read into
+    // Host after local eviction when a partial State read prevented a Host
+    // admission extension), while still skipping genuinely absent cold pages.
+    void registerUndescribedLowerTierKvEventPages(Request& request, std::span<const std::string> prefix_hashes);
     // The descriptors a publication mutates: its full pages from the first it
     // registers an entry under (CacheCoordinator::FirstPublishedPage) and, at
     // a tail, the partial page under its tail hash (token_ids = the rows below
@@ -605,7 +632,25 @@ private:
                                 std::span<const std::int32_t> tails);
     // The descriptor of `tail` past the full pages `prefix_hashes`.
     void registerKvEventTail(Request& request, std::span<const std::string> prefix_hashes, const TailPublication& tail);
-    void markKvEventBoundaryForReconcile(const CacheKey& boundary);
+    struct KvEventBoundary {
+        ContentHash content_hash;
+        KvEventDescriptorRef stored;
+        // Position in the prefix chain (page index). Consumers resolve a
+        // Stored event's parent_block_hash on receipt, so DrainKvEvents
+        // orders each batch by depth rather than by mutation order.
+        std::int32_t depth{0};
+        // Out on each medium (KvEventMedium order).
+        std::array<bool, kNumKvEventMedia> published{};
+        bool needs_reconcile{false};
+        KvEventBoundary* next_free{nullptr};
+    };
+    struct KvEventBoundaryKey {
+        const ContentHash& operator()(const KvEventBoundary* boundary) const noexcept { return boundary->content_hash; }
+    };
+    KvEventBoundary* acquireBoundarySlot(const ContentHash& content_hash, KvEventDescriptorRef stored,
+                                         std::int32_t depth);
+    void releaseBoundarySlot(KvEventBoundary* boundary);
+    void markKvEventBoundaryForReconcile(KvEventBoundary* boundary);
     // Finished requests whose forwards have all landed: publish the frontier
     // (state and KV tail) and release the pages. Runs after every batch of
     // events, so a request that finished quiescent settles with its Finish
@@ -899,7 +944,8 @@ private:
         std::optional<ImageShortfall> shortfall;
     };
     // `ignore_exemption`: the empty-round retraction (docs/design/scheduler.md §2).
-    VictimChoice chooseVictim(std::span<Request* const> candidates, bool ignore_exemption) const;
+    VictimChoice chooseVictim(std::span<Request* const> candidates, bool ignore_exemption,
+                              CacheCoordinator::AdmissionShortfall shortfall = {}) const;
     // The first half of a retraction: publishes the pages the victim completed
     // since its last admission (see forward.cpp). `live_state` is the
     // victim's liveDeferredStatePages, taken before the publication.
@@ -931,6 +977,7 @@ private:
     // The stall diagnostic (docs/design/scheduler.md §2), called once per
     // NextExecutionPlan. It never changes a plan.
     void trackStalledRounds(std::size_t num_live_requests, bool plan_is_empty);
+    std::string l1MappedHostPoolSummary() const;
 
     // One plan-building grammar per engine role: the roles share the
     // scheduling mechanism (schedulePrefill / scheduleDecode / admission)
@@ -1035,6 +1082,7 @@ private:
     std::uint32_t next_state_commit_fence_{0};
     std::vector<std::string> cache_group_ids_;
     std::int32_t max_single_request_tokens_{0};
+    std::int32_t max_unbudgeted_request_tokens_{0};
     // Accounting only (schedulePrefillFirstChunk); no decision reads it.
     PrefixHitStats prefix_hit_stats_;
 
@@ -1086,22 +1134,23 @@ private:
     // exactly for the boundaries with any Device cached child, including State
     // entries excluded from routing residency, or any Host entry or pending
     // Host store: their later mutations still need the descriptor.
-    struct KvEventBoundary {
-        KvEventDescriptorRef stored;
-        // Position in the prefix chain (page index). Consumers resolve a
-        // Stored event's parent_block_hash on receipt, so DrainKvEvents
-        // orders each batch by depth rather than by mutation order.
-        std::int32_t depth{0};
-        // Out on each medium (KvEventMedium order).
-        std::array<bool, kNumKvEventMedia> published{};
-        bool needs_reconcile{false};
-    };
-    std::unordered_map<CacheKey, KvEventBoundary, CacheKeyHash> kv_event_boundaries_;
+    // Declared before `kv_event_boundaries_` so the index is destroyed before its nodes.
+    std::deque<KvEventBoundary> kv_event_boundary_storage_;
+    KvEventBoundary* free_kv_event_boundaries_{nullptr};
+    FlatPointerIndex<KvEventBoundary*, ContentHash, KvEventBoundaryKey, std::hash<ContentHash>> kv_event_boundaries_{
+        nullptr};
     // The boundaries marked for reconcile. Mutations mark them in whatever
     // order the coordinator touches pages (evictions run suffix-first), so
     // this order carries no meaning; DrainKvEvents sorts the batch.
-    std::vector<CacheKey> kv_event_boundaries_to_reconcile_;
+    std::vector<KvEventBoundary*> kv_event_boundaries_to_reconcile_;
+    std::vector<KvEventMutation> kv_event_mutations_;
     KvEventPrefixView kv_event_prefix_view_;
+    // Tracks boundaries currently holding lower-tier (Host/Disk) residency with
+    // no local KV-event descriptor (such as an L3 read into Host after local
+    // eviction). Entries are added/removed by kLowerTierResidency notifications
+    // and erased once a prompt registers their descriptor, so unrelated cold
+    // admissions stay O(1) even while Host/Disk remain warm.
+    std::unordered_set<ContentHash> kv_event_undescribed_lower_tier_;
 
     // SchedulerConfig::demote_superseded_state_checkpoints where it takes
     // effect (a model with State groups, outside the D role): what finishes

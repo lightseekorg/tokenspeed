@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+import tokenspeed_kernel.ops.moe._triton.relu2  # noqa: F401
 import tokenspeed_kernel.ops.moe._triton.routed_norm  # noqa: F401
 import torch
 from tokenspeed_kernel.import_ref import ImportRef
@@ -34,6 +35,7 @@ from tokenspeed_kernel.ops.moe._triton.bf16 import _validate as _validate_bf16_m
 from tokenspeed_kernel.ops.moe._triton.decode_sigmoid_topk import (
     decode_sigmoid_bias_topk,
 )
+from tokenspeed_kernel.ops.moe._triton.expert_load import triton_record_expert_load
 from tokenspeed_kernel.ops.moe._triton.fp8 import (
     _triton_fp8_moe_impl,
     _validate_fp8_moe,
@@ -1120,3 +1122,14 @@ register_kernel(
         "triton_mxfp8_quantize_routing",
     )
 )
+
+
+register_kernel(
+    "moe",
+    "record_expert_load",
+    name="triton_record_expert_load",
+    solution="triton",
+    capability=CapabilityRequirement(vendors=frozenset({"amd", "nvidia"})),
+    signatures=format_signatures("topk_ids", "dense", {torch.int32, torch.int64}),
+    priority=Priority.PORTABLE,
+)(triton_record_expert_load)

@@ -174,7 +174,7 @@ def test_n16_preprocess_standard_finalize_and_joint_decode(
         input_projections=lambda values, output: (logits, routed_input, shared),
     )
     with torch.no_grad():
-        routed = experts(routed_input, topk, tokens, tokens)
+        routed = experts(routed_input, topk, tokens, tokens, routing_staged=False)
         expected = layer.finalize_output(routed, prefix, shared)
         actual = layer(
             hidden,

@@ -676,6 +676,13 @@ export const recipes: Recipe[] = [
             help: "Faster decode at 16-64 concurrent requests; about 8% slower at 8.",
             default: "off",
             on: { set: ["--ep-size 2", "--moe-tp-size 4"] }
+          },
+          {
+            id: "prefill",
+            label: "16k prefill chunks",
+            help: "About 8% faster first token for 16k- and 32k-token prompts.",
+            default: "off",
+            on: { set: ["--chunked-prefill-size 16384", "--max-prefill-tokens 16384"] }
           }
         ],
         verify: readiness

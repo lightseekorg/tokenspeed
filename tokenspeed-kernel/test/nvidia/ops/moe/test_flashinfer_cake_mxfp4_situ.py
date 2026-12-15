@@ -164,6 +164,7 @@ def _apply(plan, w, hidden_states, topk_ids, topk_weights):
         num_tokens_global=hidden_states.shape[0],
         max_num_tokens_per_gpu=hidden_states.shape[0],
         do_finalize=True,
+        routing_staged=False,
     )
 
 

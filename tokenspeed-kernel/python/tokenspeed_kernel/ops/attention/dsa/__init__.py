@@ -22,9 +22,13 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from functools import cached_property
 from typing import Callable
 
 import torch
+from tokenspeed_kernel.ops.attention.dsa._triton.candidate_exchange import (
+    candidate_record_width,
+)
 from tokenspeed_kernel.ops.attention.dsa._triton.index_candidates import (
     compact_index_pages,
 )
@@ -108,16 +112,28 @@ def _index_query_signature(q: torch.Tensor, weights: torch.Tensor):
 
 def dsa_quantize_index_query_mxfp4(
     q: torch.Tensor,
+    *,
+    query_weights: torch.Tensor | None = None,
+    weights_out: torch.Tensor | None = None,
+    softmax_scale: float | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize BF16 index queries ``[tokens, heads, 128]`` to mxfp4.
 
     Returns uint8 ``[tokens, heads, 64]`` codes and int32 ``[tokens, heads]``
     scale words (``MXFP4_INDEX_QUERY_FORMAT``), encoded per (token, head) by
     the codec of mxfp4 index-K rows, so queries round as the keys they meet.
+    When ``query_weights``, ``weights_out`` and ``softmax_scale`` are
+    given, the same launch folds ``query_weights * softmax_scale`` into
+    ``weights_out``.
     """
     if q.ndim != 3 or q.shape[-1] != 128 or q.dtype != torch.bfloat16:
         raise ValueError("mxfp4 index queries quantize BF16 [tokens, heads, 128]")
-    return pack_index_queries(q)
+    return pack_index_queries(
+        q,
+        query_weights=query_weights,
+        weights_out=weights_out,
+        softmax_scale=softmax_scale,
+    )
 
 
 def _selects(op: str, signature, traits: dict, solution: str | None) -> bool:
@@ -615,6 +631,7 @@ def dsa_decode(
         batch_size = tokens // q_len
 
     traits = {
+        "num_heads": int(num_heads),
         "q_len": int(q_len_per_req),
         "qk_nope_head_dim": int(qk_nope_head_dim),
         "kv_lora_rank": int(kv_lora_rank),
@@ -1394,9 +1411,9 @@ def dsa_prefill_dcp_records(
 class DSAIndexCandidatePages:
     """Compact owned Index-K pages planned for one ``dsa_index_candidates`` leaf.
 
-    Row ``i`` lists the physical pages its causal window owns locally
-    (``pages``), their logical page columns (``positions``) and its local
-    visible token count (``lengths``, ``[rows, 1]``), as
+    Rows in each verify group list the last query's local physical pages
+    (``pages``) and logical page columns (``positions``). Each row retains its
+    own visible token count (``lengths``, ``[rows, 1]``), as
     ``compact_index_pages`` lays them out. ``kernel`` names the leaf the pages
     were planned for; the facade refuses them for any other selection.
 
@@ -1406,21 +1423,47 @@ class DSAIndexCandidatePages:
     left out, zero for a row that fits. A row that overflows keeps its first
     pages and a length that counts only them, so scoring never leaves the
     row, but it scores less than its window.
+
+    Only complete decode batches carry a reusable scoring schedule. Build it
+    on first use because the fused decode scorer consumes the pages directly.
     """
 
     kernel: str
     pages: torch.Tensor
     positions: torch.Tensor
     lengths: torch.Tensor
+    query_group_size: int
     overflow: torch.Tensor | None = None
+    decode_page_size: int | None = None
+
+    @cached_property
+    def scoring_lengths(self) -> torch.Tensor:
+        """Nonempty scheduler rows. Selection still uses the true lengths."""
+        return self.lengths.clamp_min(1)
+
+    @cached_property
+    def scoring_plan(self) -> object | None:
+        """The selected scorer's schedule for all layers of this forward."""
+        if self.decode_page_size is None:
+            return None
+        spec = KernelRegistry.get().get_by_name(self.kernel)
+        return dsa_plan(
+            page_size=self.decode_page_size,
+            seq_lens_2d=self.scoring_lengths.view(-1, self.query_group_size),
+            solution=spec.solution,
+        )
 
     def rows(self, start: int, end: int) -> DSAIndexCandidatePages:
         """Views of rows ``[start, end)``, for a query tile of the planned rows."""
+        if start == 0 and end == self.pages.shape[0]:
+            return self
+        group = self.query_group_size
         return DSAIndexCandidatePages(
             self.kernel,
             self.pages[start:end],
             self.positions[start:end],
             self.lengths[start:end],
+            group if start % group == 0 and end % group == 0 else 1,
             None if self.overflow is None else self.overflow[start:end],
         )
 
@@ -1524,6 +1567,7 @@ def plan_dsa_index_candidates(
     query_requests: torch.Tensor,
     causal_lens: torch.Tensor,
     *,
+    query_group_size: int | None,
     logits_dtype: torch.dtype,
     page_size: int,
     solution: str | None = None,
@@ -1537,7 +1581,10 @@ def plan_dsa_index_candidates(
     traits, so any layer's tensors of the same geometry plan for every layer.
     Returns ``None`` when that leaf does not declare
     ``INDEX_CANDIDATE_PAGES_FEATURE`` (it compacts per call) or there are no
-    rows. The pages are fixed-shape device tensors derived from
+    rows. ``query_group_size`` describes consecutive verify rows of each
+    request and enables reuse of the scoring schedule across layers.
+    ``None`` describes arbitrary prefill rows planned per tile.
+    The pages are fixed-shape device tensors derived from
     ``local_page_table`` and ``causal_lens``, so a captured plan refreshes
     them from those buffers on replay.
 
@@ -1568,26 +1615,32 @@ def plan_dsa_index_candidates(
     )
     if not _declares_index_candidate_pages(kernel):
         return None
-    if columns is None:
-        pages, positions, lengths = compact_index_pages(
-            local_page_table,
-            query_requests.contiguous(),
-            causal_lens.contiguous(),
-            page_size,
+    group = 1 if query_group_size is None else query_group_size
+    overflow = (
+        None
+        if columns is None
+        else torch.empty(
+            (q.shape[0],), device=local_page_table.device, dtype=torch.int32
         )
-        return DSAIndexCandidatePages(kernel.name, pages, positions, lengths)
-    overflow = torch.empty(
-        (q.shape[0],), device=local_page_table.device, dtype=torch.int32
     )
     pages, positions, lengths = compact_index_pages(
         local_page_table,
         query_requests.contiguous(),
         causal_lens.contiguous(),
         page_size,
+        query_group_size=group,
         columns=columns,
         overflow=overflow,
     )
-    return DSAIndexCandidatePages(kernel.name, pages, positions, lengths, overflow)
+    return DSAIndexCandidatePages(
+        kernel.name,
+        pages,
+        positions,
+        lengths,
+        group,
+        overflow,
+        decode_page_size=page_size if query_group_size is not None else None,
+    )
 
 
 def _check_index_candidate_pages(
@@ -1653,16 +1706,17 @@ def dsa_index_candidates(
     ``logits_dtype`` selects FP32 or BF16 head reduction and score storage.
     Query rows carry request IDs and global causal lengths. Page-table columns
     retain global request order; absent pages are -1. Windows are measured in
-    global token positions. Returns global logical offsets and FP32 scores;
-    invalid candidates use (-1, -inf), mandatory candidates use +inf scores.
+    global token positions. Returns global logical offsets and scores in the
+    logits dtype unless the caller requests an FP32 output. Invalid candidates
+    use (-1, -inf), mandatory candidates use +inf scores.
     ``solution=None`` selects the best supported kernel, or force a solution.
     ``pages`` are this tile's rows of a :func:`plan_dsa_index_candidates`
     result for the same table, requests and causal lengths, at the table's
     width or planned narrower (its ``columns``).
-    ``scores_out`` (FP32 ``[rows, topk]`` with contiguous rows) receives the
-    scores, -inf for every invalid (-1) offset and NaN score, which are
-    returned as it, and the offsets come back as their own contiguous
-    matrix.
+    ``query_group_size`` consecutive rows belong to one request in causal order.
+    ``scores_out`` (FP32 or the logits dtype, ``[rows, topk]`` with contiguous
+    rows) receives the scores, -inf for every invalid (-1) offset and NaN
+    score. The offsets then come back as their own contiguous matrix.
     ``q_scales`` are FP32 per-head scales for FP8 queries, or int32 UE8M0
     scale words for mxfp4 (uint8) ones. ``index_k_format`` names the plane's
     format; None reads ``fp8_scaled`` or ``bf16`` off its dtype, so an
@@ -1671,10 +1725,13 @@ def dsa_index_candidates(
     """
     if scores_out is not None and (
         scores_out.shape != (q.shape[0], topk)
-        or scores_out.dtype != torch.float32
+        or scores_out.dtype not in (torch.float32, logits_dtype)
         or scores_out.stride(1) != 1
     ):
-        raise ValueError("candidate scores need an FP32 [rows, topk] output")
+        raise ValueError(
+            "candidate scores need an FP32 [rows, topk] output "
+            "or one matching the logits dtype"
+        )
     _check_index_candidate_inputs(
         q, weights, index_k_cache, local_page_table, query_requests, causal_lens
     )
@@ -1701,11 +1758,15 @@ def dsa_index_candidates(
         _check_index_candidate_pages(
             pages, rows=q.shape[0], columns=local_page_table.shape[1]
         )
+        if pages.query_group_size != query_group_size:
+            raise ValueError(
+                "candidate pages were planned for another query group size"
+            )
     if not q.shape[0]:
         return (
             torch.empty((0, topk), device=q.device, dtype=torch.int32),
             (
-                torch.empty((0, topk), device=q.device, dtype=torch.float32)
+                torch.empty((0, topk), device=q.device, dtype=logits_dtype)
                 if scores_out is None
                 else scores_out
             ),
@@ -1720,11 +1781,6 @@ def dsa_index_candidates(
         index_k_format=index_k_format,
     )
     pages_kwargs = _index_candidate_pages_kwargs(kernel, pages)
-    query_kwargs = (
-        {"q_scales": q_scales, "query_group_size": query_group_size}
-        if q_scales is not None
-        else {}
-    )
     spec = KernelRegistry.get().get_by_name(kernel.name)
     writes_scores = (
         scores_out is not None
@@ -1748,7 +1804,8 @@ def dsa_index_candidates(
             local_tokens=local_tokens,
             **pages_kwargs,
             logits_dtype=logits_dtype,
-            **query_kwargs,
+            query_group_size=query_group_size,
+            **({"q_scales": q_scales} if q_scales is not None else {}),
             **({"scores_out": scores_out} if writes_scores else {}),
             **_index_k_format_kwargs(index_k_format),
         )
@@ -1769,9 +1826,8 @@ def dsa_merge_candidates(
     """Select a global top-k from every KVP rank's gathered candidates.
 
     Args:
-        records: Int32 ``[ranks, rows, candidates, 2]``, each rank's
-            ``dsa_index_candidates`` output as (global offset, FP32 score
-            bits) pairs, in the all-gather's rank-major layout.
+        records: Rank-major int32 ``[ranks, rows, candidates, 2]`` offset and
+            FP32 score pairs, or uint8 rows of int32 offsets then BF16 scores.
         topk: Entries selected per row.
         solution: None selects the best supported kernel; a name forces one.
 
@@ -1792,7 +1848,7 @@ def dsa_merge_candidates(
         traits={
             "topk": topk,
             "ranks": int(records.shape[0]),
-            "candidates": int(records.shape[2]),
+            "candidates": candidate_record_width(records),
         },
         solution=solution,
     )
@@ -1808,11 +1864,12 @@ def dsa_select_owned_candidates_supported(
     rows: int,
     topk: int,
     rank_stride: int,
+    score_dtype: torch.dtype,
     solution: str | None = None,
 ) -> bool:
     """Whether :func:`dsa_select_owned_candidates` serves gathered scores of
     ``ranks`` ranks' ``rows`` rows of ``topk`` candidates, ``rank_stride``
-    elements apart.
+    elements apart, in ``score_dtype``.
 
     Host values only, so every rank of a KVP group decides alike before the
     scores are gathered: the selection the launch makes for these sizes.
@@ -1821,7 +1878,7 @@ def dsa_select_owned_candidates_supported(
     """
     return _selects(
         "dsa_select_owned_candidates",
-        format_signature(scores=dense_tensor_format(torch.float32)),
+        format_signature(scores=dense_tensor_format(score_dtype)),
         _owned_selection_traits(
             ranks=ranks, rows=rows, topk=topk, rank_stride=rank_stride
         ),
@@ -1864,7 +1921,7 @@ def dsa_select_owned_candidates(
     the other ranks select theirs of, so no positions are exchanged.
 
     Args:
-        scores: FP32 ``[ranks, rows, candidates]``, every rank's
+        scores: BF16 or FP32 ``[ranks, rows, candidates]``, every rank's
             ``dsa_index_candidates`` scores (invalid ones ``-inf``) in the
             all-gather's rank-major layout, rows contiguous; the rank stride
             may be wider.

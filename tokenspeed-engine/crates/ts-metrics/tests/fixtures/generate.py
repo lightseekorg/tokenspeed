@@ -37,6 +37,7 @@ multiprocess files in ``DIR``; it needs only ``prometheus_client``.
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import subprocess
 import sys
@@ -59,10 +60,17 @@ RELAY_EVENT = [
 
 def render(directory: str) -> str:
     """The sorted exposition of the multiprocess files in ``directory``."""
-    from prometheus_client import CollectorRegistry, generate_latest, multiprocess
+    from prometheus_client import CollectorRegistry, generate_latest
+
+    # Use the production collector without importing GPU runtime dependencies.
+    path = FIXTURE_DIR.parents[4] / "python/tokenspeed/runtime/metrics/multiprocess.py"
+    spec = importlib.util.spec_from_file_location("ts_metrics_multiprocess", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
 
     registry = CollectorRegistry()
-    multiprocess.MultiProcessCollector(registry, path=directory)
+    module.MultiProcessCollector(registry, path=directory)
     lines = generate_latest(registry).decode().splitlines()
     return "\n".join(sorted(lines)) + "\n"
 

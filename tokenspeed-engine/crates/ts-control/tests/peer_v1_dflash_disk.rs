@@ -553,13 +553,17 @@ impl DflashReplica {
                     None,
                 )
                 .unwrap();
-                let (executor, disk_layout, ring, slot_bytes) = tier.push_source().unwrap();
+                let (executor, disk_layout, ring, slot_bytes, pack_slots) =
+                    tier.push_source().unwrap();
                 let bounds: Vec<i64> = disk_layout
                     .groups
                     .iter()
                     .map(|g| (1 + disk_layout.num_lcm_blocks * g.packing * g.shard_count) as i64)
                     .collect();
                 push.serve(PushSource {
+                    pack_slots,
+                    read_ahead: 24,
+                    verifier: None,
                     executor,
                     disk_layout,
                     writer: Arc::new(ArenaWriter {

@@ -1086,6 +1086,7 @@ class BeamVendorMoE(BeamMoE):
             topk_output=topk_output,
             num_global_tokens=num_global_tokens,
             max_num_tokens_per_gpu=max_num_tokens_per_gpu,
+            routing_staged=False,
         )
 
 
@@ -1442,8 +1443,6 @@ class BeamModel(BaseTransformerModel):
         super().__init__(
             config=config, mapping=mapping, quant_config=quant_config, prefix=prefix
         )
-        # The final norm consumes the last layer's raw MLP pair.
-        self.norm = self.resolve_final_norm(config)
         # Under --enable-allreduce-fusion every boundary runs through the
         # sandwich norm helper (fused where the MNNVL workspace serves it).
         from tokenspeed.runtime.models.beam_sandwich_fusion import (
@@ -1468,7 +1467,8 @@ class BeamModel(BaseTransformerModel):
             use_presharded_weights=False,
         )
 
-    def resolve_final_norm(self, config: Any):
+    def resolve_norm(self, config: Any):
+        # The final norm consumes the last layer's raw MLP pair.
         return BeamResidualFoldRMSNorm(
             config.hidden_size,
             config.rms_norm_eps,

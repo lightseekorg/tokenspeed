@@ -152,6 +152,16 @@ struct PeerHit {
     std::vector<std::uint8_t> checkpoint;  // Original holder answer, for an exact re-PIN.
 };
 
+// Tracks a completed peer Host landing until first admission so any loss of the
+// landed prefix (full or partial reuse failure) can be attributed accurately.
+struct PeerLandingOutcome {
+    std::int32_t begin_tokens{0};
+    std::int32_t end_tokens{0};
+    bool has_tail{false};
+    bool ready_hold_expired{false};
+    bool cache_cleared{false};
+};
+
 // How far a waiting prompt's lookup at a shared L2 pool has come: not handed
 // out yet; handed out, its answer not applied yet; settled, that is answered
 // or never needed.
@@ -160,7 +170,8 @@ enum class SharedL2LookupState { kNotAsked, kAsked, kSettled };
 struct AdmissionResources {
     TokenContainer* token_container;
     std::int32_t prefix_granularity;
-    // Last admission probe's hit, for load reporting only; never reused by admission.
+    // Last usable hit observed by a lookup or probe, for load reporting only;
+    // admission always probes again.
     std::int32_t cached_prefix_tokens{0};
     bool storage_prepared{false};
     std::optional<StorageReadyHold> storage_hold;
@@ -177,6 +188,9 @@ struct AdmissionResources {
     std::optional<std::size_t> disk_retry_below_held_blocks;
     std::uint8_t disk_read_retries{0};
     std::optional<PeerHit> peer_hit;
+    // Set when a peer Host landing publishes for this request; consumed at
+    // first admission to classify reuse loss when hit_tokens < end_tokens.
+    std::optional<PeerLandingOutcome> peer_landing;
     // Oldest prompt's bypass count, or eligible prefill rounds spent waiting,
     // according to the scheduler's short-prefill aging policy.
     std::int64_t short_prefill_age{0};

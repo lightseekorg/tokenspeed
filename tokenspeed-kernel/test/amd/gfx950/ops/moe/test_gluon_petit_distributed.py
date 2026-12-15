@@ -488,6 +488,7 @@ def test_distributed_petit_reference(profile_name):
                 shared_input=None,
                 shared_weight=None,
                 shared_out=None,
+                routing_staged=False,
             )
 
         refresh(0)
@@ -563,6 +564,7 @@ def test_distributed_petit_startup_warmup_compiles_every_variant(profile_name):
             layer,
             x.new_empty((count, 0)),
             topk_weights=weights,
+            routing_staged=False,
             topk_ids=ids,
             num_tokens_global=sum(counts),
             max_num_tokens_per_gpu=max(counts),
@@ -676,6 +678,7 @@ def test_distributed_petit_deferred_routes(profile_name):
                 shared_input=None,
                 shared_weight=None,
                 shared_out=None,
+                routing_staged=False,
             )
 
         refresh(0)
@@ -773,6 +776,7 @@ def test_distributed_petit_routes_follow_back_to_back_launches():
                 shared_input=None,
                 shared_weight=None,
                 shared_out=None,
+                routing_staged=False,
             )
             sums[step].copy_(routes.float().sum(-1))
 

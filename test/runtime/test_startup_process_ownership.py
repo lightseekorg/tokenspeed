@@ -213,7 +213,9 @@ def _run_launcher(
     supervise_schedulers = engine_module._supervise_schedulers
     receive_ready_messages = engine_module.receive_ready_messages
 
-    def start_without_model(server_args, port_args, metrics_relay, parent_death_signal):
+    def start_without_model(
+        server_args, port_args, metrics_relay, parent_death_signal, *, stop_requested
+    ):
         # Replace GPU/model loading only: the launcher's supervision, signal
         # handlers and process-tree shutdown are the real implementation.
         for target, args in workers:

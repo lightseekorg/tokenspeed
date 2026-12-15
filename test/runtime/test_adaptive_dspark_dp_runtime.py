@@ -20,7 +20,9 @@
 
 """Distributed adaptive verification agreement and CED count exchange."""
 
+import gc
 import os
+import weakref
 from contextlib import contextmanager
 
 import pytest
@@ -69,8 +71,10 @@ def _make_drafter(mapping):
         VerifyBudgetPolicy(True, 4, 6, 0.02)
     )
     drafter.confidence_scores = torch.full((4, 5), float("inf"), device="cuda")
-    drafter.input_buffers = InputBuffers.__new__(InputBuffers)
-    drafter.input_buffers.req_pool_indices_buf = torch.arange(4, device="cuda")
+    drafter.input_buffers = InputBuffers(4, 24, 0, device="cuda")
+    drafter.input_buffers.req_pool_indices_buf[:4].copy_(
+        torch.arange(4, dtype=torch.int64, device="cuda")
+    )
     drafter.verify_graph_token_step = 4
     drafter._verify_rows = torch.empty(24, dtype=torch.int64, device="cuda")
     drafter._verify_indptr = torch.empty(5, dtype=torch.int64, device="cuda")
@@ -590,6 +594,15 @@ def test_local_graph_budgets_allow_independent_fallback_and_padding():
         assert counts[-1] == 1
         assert sum(counts) == 12
     torch.distributed.barrier()
+    gc_was_enabled = gc.isenabled()
+    try:
+        gc.disable()
+        layout_graph = weakref.ref(drafter._verify_budget_graphs[(2, 8)])
+        del drafter
+        assert layout_graph() is None
+    finally:
+        if gc_was_enabled:
+            gc.enable()
 
 
 @pytest.mark.skipif(

@@ -33,6 +33,11 @@ from tokenspeed.runtime.layers.moe.weights.mxfp4 import (
 from tokenspeed.runtime.layers.moe.weights.mxint4 import create_mxint4_weight_pair
 from tokenspeed.runtime.layers.moe.weights.nvfp4 import create_nvfp4_weight_pair
 from tokenspeed.runtime.layers.moe.weights.unquant import create_dense_weight_pair
+from tokenspeed.runtime.layers.quantization.w8a16_fp8_block import (
+    initialize_w8a16_dummy_codes,
+    initialize_w8a16_dummy_scales,
+)
+from tokenspeed.runtime.utils import set_weight_attrs
 
 
 def create_layer_weights(
@@ -59,18 +64,33 @@ def create_layer_weights(
         return
 
     if quant_kind in ("fp8", "w8a16_fp8_block"):
+        # Dummy values cover the allocated storage. Restore neutral padding
+        # when a checkpoint only writes the actual intermediate channels.
+        # Encoded scale formats retain their existing initialization policy.
+        fp32_scales = quant_config.weight_scale_dtype == torch.float32
         ispp = create_dense_weight_pair(
             spec,
             layer,
             params_dtype=torch.float8_e4m3fn,
             with_bias=with_bias,
+            padding_value=0.0 if fp32_scales else None,
         )
         create_fp8_block_scale_inverses(
             spec,
             layer,
             intermediate_size_per_partition=ispp,
             block_shape=quant_config.weight_block_size,
+            padding_value=1.0 if fp32_scales else None,
         )
+        if quant_kind == "w8a16_fp8_block":
+            for weight in (layer.w13_weight, layer.w2_weight):
+                set_weight_attrs(
+                    weight, {"dummy_initializer": initialize_w8a16_dummy_codes}
+                )
+            for scale in (layer.w13_weight_scale_inv, layer.w2_weight_scale_inv):
+                set_weight_attrs(
+                    scale, {"dummy_initializer": initialize_w8a16_dummy_scales}
+                )
         return
 
     if quant_kind == "fp8_channel":

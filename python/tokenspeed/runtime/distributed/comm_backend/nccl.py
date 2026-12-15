@@ -296,10 +296,14 @@ class NcclBackend(CommBackend):
         tensor: torch.Tensor,
         group: Group,
         scattered_num_tokens: list[int],
+        *,
+        safe: bool = True,
     ) -> torch.Tensor:
+        _ = safe
         """NCCL token_all_gather with padding for uneven token distribution.
 
         Pads each rank's slice to max_tokens rows, all-gathers, then strips padding.
+        Equal counts return the gathered allocation directly; no compaction is needed.
         """
         tp_size = len(scattered_num_tokens)
         max_tokens = max(scattered_num_tokens)
@@ -321,6 +325,8 @@ class NcclBackend(CommBackend):
             tp_size * max_tokens, hidden, dtype=tensor.dtype, device=tensor.device
         )
         self.all_gather_single(output, padded.contiguous(), group)
+        if min(scattered_num_tokens) == max_tokens:
+            return output
 
         chunks = []
         for i, n in enumerate(scattered_num_tokens):

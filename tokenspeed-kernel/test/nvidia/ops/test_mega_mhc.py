@@ -270,3 +270,129 @@ def test_shifted_mhc_unsupported_returns_none(monkeypatch, case):
             ),
         )
     assert try_mhc_shifted_post_pre_norm(**args) is None
+
+
+def test_shifted_mhc_direct_staging_needs_a_capable_mega_mhc(monkeypatch):
+    """Verify direct staging requires capable mega_mhc signatures or docs.
+
+    A mega_mhc without the MegaMoE staging keywords keeps its other joins and
+    declines direct staging; bindings that list the keywords only in their
+    docstring take it.
+    """
+    from tokenspeed_kernel.thirdparty.cuda import mega_mhc as native
+
+    real_api = native._api()
+    real_fn = real_api.mega_mhc
+    calls = []
+
+    def legacy_mega_mhc(
+        *,
+        x,
+        residual,
+        shifted_prev_mix,
+        post_mix,
+        comb_res_mix,
+        fn,
+        mix_scales,
+        mix_bases,
+        hc_mult,
+        hc_norm_eps,
+        hc_pre_eps,
+        hc_post_scale,
+        sinkhorn_eps,
+        num_sinkhorn_iters,
+        rmsnorm_weight,
+        rmsnorm_eps,
+        rmsnorm_scale,
+        new_residual,
+        new_prev_mix,
+        new_post_mix,
+        new_comb_res_mix,
+        y_bf16,
+        y_fp8=None,
+        y_gemm_sf=None,
+    ):
+        calls.append(y_fp8 is not None)
+        return real_fn(
+            x=x,
+            residual=residual,
+            shifted_prev_mix=shifted_prev_mix,
+            post_mix=post_mix,
+            comb_res_mix=comb_res_mix,
+            fn=fn,
+            mix_scales=mix_scales,
+            mix_bases=mix_bases,
+            hc_mult=hc_mult,
+            hc_norm_eps=hc_norm_eps,
+            hc_pre_eps=hc_pre_eps,
+            hc_post_scale=hc_post_scale,
+            sinkhorn_eps=sinkhorn_eps,
+            num_sinkhorn_iters=num_sinkhorn_iters,
+            rmsnorm_weight=rmsnorm_weight,
+            rmsnorm_eps=rmsnorm_eps,
+            rmsnorm_scale=rmsnorm_scale,
+            new_residual=new_residual,
+            new_prev_mix=new_prev_mix,
+            new_post_mix=new_post_mix,
+            new_comb_res_mix=new_comb_res_mix,
+            y_bf16=y_bf16,
+            y_fp8=y_fp8,
+            y_gemm_sf=y_gemm_sf,
+        )
+
+    class DocumentedBinding:
+        """A native binding whose signature inspect cannot read."""
+
+        def __init__(self, doc):
+            self.__doc__ = doc
+
+        def __call__(self, *args, **kwargs):
+            return real_fn(*args, **kwargs)
+
+    tokens, hidden = 8, 1024
+    args = _inputs(tokens, hidden, 20)
+    staging = dict(
+        y_fp8_out=torch.empty(tokens, hidden, device="cuda", dtype=torch.float8_e4m3fn),
+        y_routed_sf_out=torch.empty(
+            tokens, hidden // 128, device="cuda", dtype=torch.int32
+        ),
+        y_shared_sf_out=torch.empty(
+            hidden // 128, 128, device="cuda", dtype=torch.int32
+        ).mT[:tokens],
+        shared_sf_block_m=64,
+    )
+    monkeypatch.setattr(real_api, "mega_mhc", legacy_mega_mhc)
+    native.is_mega_mhc_direct_staging_available.cache_clear()
+    try:
+        assert not native.is_mega_mhc_direct_staging_available()
+        assert try_mhc_shifted_post_pre_norm(**args) is not None
+        assert try_mhc_shifted_post_pre_norm_quantize_fp8(**args) is not None
+        assert calls == [False, True]
+        assert try_mhc_shifted_post_pre_norm_quantize_fp8(**args, **staging) is None
+        assert calls == [False, True]
+        with pytest.raises(ValueError, match="together"):
+            try_mhc_shifted_post_pre_norm_quantize_fp8(
+                **args, y_fp8_out=staging["y_fp8_out"]
+            )
+        with pytest.raises(ValueError, match="together"):
+            native.shifted_post_pre_norm_quantize_fp8(
+                **args, y_fp8_out=staging["y_fp8_out"]
+            )
+        with pytest.raises(ValueError, match="together"):
+            native.shifted_post_pre_norm_quantize_fp8(
+                **args, shared_sf_block_m=staging["shared_sf_block_m"]
+            )
+
+        for doc, available in (
+            (
+                "mega_mhc(..., y_routed_sf: Tensor, y_shared_sf: Tensor, "
+                "shared_sf_block_m: int)",
+                True,
+            ),
+            ("mega_mhc(...)", False),
+        ):
+            monkeypatch.setattr(real_api, "mega_mhc", DocumentedBinding(doc))
+            native.is_mega_mhc_direct_staging_available.cache_clear()
+            assert native.is_mega_mhc_direct_staging_available() is available
+    finally:
+        native.is_mega_mhc_direct_staging_available.cache_clear()

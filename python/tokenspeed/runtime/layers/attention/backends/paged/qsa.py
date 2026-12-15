@@ -57,6 +57,10 @@ from tokenspeed.runtime.layers.attention.qsa.metadata import (
     QSASelection,
     decode_query_lengths,
 )
+from tokenspeed.runtime.layers.attention.qsa.slot_expansion import (
+    DeferredQSASlots,
+    physical_slots,
+)
 from tokenspeed.runtime.utils.env import envs
 
 if TYPE_CHECKING:
@@ -245,7 +249,7 @@ class QSAAttnBackend(MHAAttnBackend):
         q: torch.Tensor,
         layer: PagedAttention,
         token_to_kv_pool: CachePool,
-        topk_indices: torch.Tensor,
+        topk_indices: torch.Tensor | DeferredQSASlots,
         ctx: ForwardContext,
     ) -> torch.Tensor:
         if self.is_mxfp8:
@@ -253,6 +257,19 @@ class QSAAttnBackend(MHAAttnBackend):
                 "QSA sparse attention does not support MXFP8 KV cache"
             )
         num_real = current_valid_rows()
+        if isinstance(topk_indices, DeferredQSASlots):
+            share = ctx.attn_backend.sparse_topk
+            if num_real is not None or ctx.draft_narrowing is not None:
+                raise RuntimeError(
+                    "deferred QSA selection reached a graph or draft row gather"
+                )
+            if not isinstance(share.qsa_selection, QSASelection) or not isinstance(
+                share.qsa_metadata, QSALayout
+            ):
+                raise RuntimeError(
+                    "deferred QSA selection requires current logical metadata"
+                )
+            topk_indices.check_owner(share.qsa_selection, share.qsa_metadata)
         if num_real is not None:
             q, topk_indices = slice_to_real_tokens(num_real, q, topk_indices)
         q = q.view(-1, layer.tp_q_head_num, layer.head_dim)
@@ -302,7 +319,10 @@ class QSAAttnBackend(MHAAttnBackend):
                 selected_blocks = draft_rows.selected_blocks
                 request_indices = draft_rows.request_indices
                 query_positions = draft_rows.query_positions
-            elif selection.selected_slots.shape[0] != rows:
+            elif selected_blocks.shape[0] != rows or (
+                isinstance(selection.selected_slots, torch.Tensor)
+                and selection.selected_slots.shape[0] != rows
+            ):
                 raise RuntimeError("QSA selection must have one row per query")
             if max_seqlen_q is None:
                 metadata = self.forward_extend_metadata
@@ -363,7 +383,7 @@ class QSAAttnBackend(MHAAttnBackend):
             q,
             k_cache,
             v_cache,
-            topk_indices,
+            physical_slots(topk_indices),
             scale=layer.scaling,
             max_seqlen_q=max_seqlen_q,
             metadata_capacity_rows=max(q.shape[0], self._metadata_capacity_rows),
@@ -387,7 +407,7 @@ class QSAAttnBackend(MHAAttnBackend):
         bs,
         *,
         # Both are required; explicit topk_indices=None selects dense MHA.
-        topk_indices: torch.Tensor | None,
+        topk_indices: torch.Tensor | DeferredQSASlots | None,
         ctx: ForwardContext,
         **kwargs,
     ):
@@ -409,7 +429,7 @@ class QSAAttnBackend(MHAAttnBackend):
         bs,
         *,
         # Both are required; explicit topk_indices=None selects dense MHA.
-        topk_indices: torch.Tensor | None,
+        topk_indices: torch.Tensor | DeferredQSASlots | None,
         ctx: ForwardContext,
         **kwargs,
     ):

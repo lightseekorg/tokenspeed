@@ -22,8 +22,6 @@
 
 from __future__ import annotations
 
-import ctypes
-
 import pytest
 import tokenspeed_kernel.ops.attention.qsa.triton as qsa_ops
 import torch
@@ -44,6 +42,7 @@ from tokenspeed_kernel.ops.attention.qsa.triton import (
     qwen4_exp_qsa_selected_slots,
 )
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
+from utils import cuda_graph_edges
 
 pytestmark = pytest.mark.skipif(
     not current_platform().is_hopper_plus, reason="PDL requires NVIDIA SM90+"
@@ -112,44 +111,6 @@ def restore_pdl():
     pdl_enabled(previous)
 
 
-def _graph_edges(graph):
-    """Read edge data into owned buffers before inspecting graph nodes."""
-    from cuda.bindings import driver as cu
-
-    class EdgeData(ctypes.Structure):
-        _fields_ = [
-            ("from_port", ctypes.c_ubyte),
-            ("to_port", ctypes.c_ubyte),
-            ("type", ctypes.c_ubyte),
-            ("reserved", ctypes.c_ubyte * 5),
-        ]
-
-    # cuda-python's returned edge structs can reference released array storage.
-    # Keep the CUDA driver's output arrays alive until their values are copied.
-    driver = ctypes.CDLL("libcuda.so.1")
-    get_edges = driver.cuGraphGetEdges_v2
-    get_edges.argtypes = [
-        ctypes.c_void_p,
-        ctypes.POINTER(ctypes.c_void_p),
-        ctypes.POINTER(ctypes.c_void_p),
-        ctypes.POINTER(EdgeData),
-        ctypes.POINTER(ctypes.c_size_t),
-    ]
-    get_edges.restype = ctypes.c_int
-    raw = ctypes.c_void_p(graph.raw_cuda_graph())
-    count = ctypes.c_size_t()
-    assert get_edges(raw, None, None, None, ctypes.byref(count)) == 0
-    sources = (ctypes.c_void_p * count.value)()
-    targets = (ctypes.c_void_p * count.value)()
-    edges = (EdgeData * count.value)()
-    assert get_edges(raw, sources, targets, edges, ctypes.byref(count)) == 0
-    return (
-        [cu.CUgraphNode(node) for node in sources[: count.value]],
-        [cu.CUgraphNode(node) for node in targets[: count.value]],
-        [int(edge.type) for edge in edges[: count.value]],
-    )
-
-
 def _check_graph_edges(graph, enabled):
     from cuda.bindings import driver as cu
 
@@ -157,9 +118,10 @@ def _check_graph_edges(graph, enabled):
         assert result[0] == cu.CUresult.CUDA_SUCCESS, result
         return result[1:]
 
-    _, targets, edge_types = _graph_edges(graph)
+    _, targets, edge_types = cuda_graph_edges(graph)
     tested = 0
     for target, edge_type in zip(targets, edge_types):
+        target = cu.CUgraphNode(target)
         (kind,) = checked(cu.cuGraphNodeGetType(target))
         if kind == cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL:
             (params,) = checked(cu.cuGraphKernelNodeGetParams(target))
@@ -556,10 +518,16 @@ def test_qsa_compression_orders_ring_reuse(enabled, write_rows, restore_pdl):
 @pytest.mark.parametrize("solution", ["cute_dsl", "flashinfer"])
 @pytest.mark.parametrize("cache_dtype", [torch.bfloat16, torch.float8_e4m3fn])
 def test_qsa_attention_waits_for_slots_and_kv(
-    enabled, solution, cache_dtype, restore_pdl
+    enabled, solution, cache_dtype, restore_pdl, monkeypatch
 ):
     if solution == "cute_dsl" and not current_platform().is_blackwell:
         pytest.skip("CuTe QSA requires Blackwell")
+    if solution == "flashinfer":
+        import tokenspeed_kernel.ops.attention.qsa._flashinfer.runner as runner_module
+
+        # Direct graph capture pins the runner's metadata capacity to four rows.
+        monkeypatch.setattr(runner_module, "_runners", {})
+
     torch.manual_seed(317)
     rows, heads, dim = 4, 6, 256
     query = torch.randn(rows, heads, dim, device="cuda", dtype=torch.bfloat16)
@@ -572,7 +540,6 @@ def test_qsa_attention_waits_for_slots_and_kv(
     sources = (query, keys, values, slots)
     targets = tuple(torch.empty_like(t) for t in sources)
 
-    # FA2 plans are stream-private; initialize once on the capture stream via forward.
     def forward(enable_pdl):
         pdl_enabled(enable_pdl)
         _publish(sources, targets)
@@ -761,7 +728,7 @@ def test_qsa_cuda_selection_orders_strided_score_copies(
         selected = forward()
     _check_native_topk_edge(graph, enabled, rows, columns, topk)
     if column_stride != 1:
-        _, _, edge_types = _graph_edges(graph)
+        _, _, edge_types = cuda_graph_edges(graph)
         # The ordinary copy must wait for the producer's full completion.
         assert 0 in edge_types
 
@@ -813,9 +780,10 @@ def _check_native_topk_edge(graph, enabled, rows, columns, topk):
     assert error == cu.CUresult.CUDA_SUCCESS
     expected_function = int(reference_params.func)
 
-    _, targets, edge_types = _graph_edges(graph)
+    _, targets, edge_types = cuda_graph_edges(graph)
     checked = 0
     for target, edge_type in zip(targets, edge_types):
+        target = cu.CUgraphNode(target)
         error, kind = cu.cuGraphNodeGetType(target)
         assert error == cu.CUresult.CUDA_SUCCESS
         if kind != cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL:
@@ -1001,7 +969,8 @@ def test_persistent_topk_pdl_register_budget(enabled, large_grid, columns, resto
     with torch.cuda.graph(graph):
         forward()
     _check_graph_edges(graph, enabled)
-    _, nodes, _ = _graph_edges(graph)
+    _, nodes, _ = cuda_graph_edges(graph)
+    nodes = [cu.CUgraphNode(node) for node in nodes]
     assert len(nodes) == 1
     error, params = cu.cuGraphKernelNodeGetParams(nodes[0])
     assert error == cu.CUresult.CUDA_SUCCESS

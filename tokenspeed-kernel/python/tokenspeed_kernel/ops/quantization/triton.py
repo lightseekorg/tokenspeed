@@ -15,7 +15,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 import math
-from typing import Optional
+from typing import NamedTuple, Optional
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
@@ -1657,23 +1657,68 @@ def _rmsnorm_fp8_group32_ue8m0(
     BLOCK: tl.constexpr,
     LAYOUT: tl.constexpr,
     PADDED_GROUPS: tl.constexpr,
+    RETURN_NORMALIZED: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
+    RSTD=None,
 ):
     # Padding-only programs wait too: the scale buffer may reuse memory the
     # upstream kernel still reads.
     if ENABLE_PDL:
         tl.extra.cuda.gdc_wait()
         tl.extra.cuda.gdc_launch_dependents()
-    row = tl.program_id(0).to(tl.int64)
+    _rmsnorm_fp8_group32_ue8m0_row(
+        tl.program_id(0).to(tl.int64),
+        X,
+        W,
+        N,
+        Q,
+        S,
+        M,
+        X0,
+        SA,
+        K,
+        EPS,
+        BLOCK,
+        LAYOUT,
+        PADDED_GROUPS,
+        RETURN_NORMALIZED,
+        RSTD,
+    )
+
+
+@triton.jit
+def _rmsnorm_fp8_group32_ue8m0_row(
+    row,
+    X,
+    W,
+    N,
+    Q,
+    S,
+    M,
+    X0,
+    SA,
+    K: tl.constexpr,
+    EPS: tl.constexpr,
+    BLOCK: tl.constexpr,
+    LAYOUT: tl.constexpr,
+    PADDED_GROUPS: tl.constexpr,
+    RETURN_NORMALIZED: tl.constexpr,
+    RSTD,
+):
+    """Row ``row`` of :func:`_rmsnorm_fp8_group32_ue8m0` (a padding row too)."""
     col = tl.arange(0, BLOCK)
     groups = tl.arange(0, BLOCK // 32)
     k_tiles: tl.constexpr = (K + 127) // 128
     if row < M:
         x = tl.load(X + row * X0 + col, col < K, 0).to(tl.float32)
         w = tl.load(W + col, col < K, 0).to(tl.float32)
-        inv = tl.rsqrt(tl.sum(x * x, 0) / K + EPS)
-        normalized = (x * inv * w).to(N.dtype.element_ty)
-        tl.store(N + row * K + col, normalized, col < K)
+        if RSTD is None:
+            inv = tl.rsqrt(tl.sum(x * x, 0) / K + EPS)
+        else:
+            inv = tl.load(RSTD + row)
+        normalized = (x * inv * w).to(X.dtype.element_ty)
+        if RETURN_NORMALIZED:
+            tl.store(N + row * K + col, normalized, col < K)
         values = tl.reshape(normalized.to(tl.float32), (BLOCK // 32, 32))
         raw = tl.maximum(tl.max(tl.abs(values), 1), 1e-4) * (1.0 / 448.0)
         bits = raw.to(tl.int32, bitcast=True)
@@ -1683,19 +1728,17 @@ def _rmsnorm_fp8_group32_ue8m0(
             (BLOCK,),
         ).to(tl.float8e4nv)
         tl.store(Q + row * K + col, quantized, col < K)
-        if LAYOUT == "packed":
-            # Four group bytes form one little-endian int32 word, and the words
-            # are MN-major: word w of this row sits at w * SA + row. Groups past
-            # K/32 contribute zero so a trailing word carries no stale byte.
-            words: tl.constexpr = BLOCK // 128
+        if LAYOUT == "packed" or LAYOUT == "packed_int16":
+            # Each MN-major word contains adjacent UE8M0 exponent bytes.
+            pack: tl.constexpr = 2 if LAYOUT == "packed_int16" else 4
+            words: tl.constexpr = BLOCK // (32 * pack)
             packed = tl.sum(
-                tl.reshape(tl.where(groups < K // 32, exponent, 0), (words, 4))
-                << (tl.arange(0, 4) * 8)[None, :],
+                tl.reshape(tl.where(groups < K // 32, exponent, 0), (words, pack))
+                << (tl.arange(0, pack) * 8)[None, :],
                 1,
             )
-            # SA grows with the token count; widen before multiplying it.
             word = tl.arange(0, words).to(tl.int64)
-            tl.store(S + word * SA + row, packed, word < K // 128)
+            tl.store(S + word * SA + row, packed, word < K // (32 * pack))
         else:
             if LAYOUT == "swizzled":
                 offsets = _fp8_swizzled_scale_offset(row, groups, k_tiles)
@@ -1784,34 +1827,51 @@ def triton_gated_fp8_quantize(
     return values, scales
 
 
-@register_kernel(
-    "quantization",
-    "rmsnorm_fp8_group32_ue8m0",
-    name="triton_rmsnorm_fp8_group32_ue8m0",
-    solution="triton",
-    capability=CapabilityRequirement(vendors=frozenset({"amd", "nvidia"})),
-    signatures=format_signatures("x", "dense", {torch.bfloat16}),
-    traits={},
-    priority=Priority.PORTABLE,
-)
-def triton_rmsnorm_fp8_group32_ue8m0(
+class RmsnormFp8Group32Buffers(NamedTuple):
+    """The outputs and launch geometry of _rmsnorm_fp8_group32_ue8m0."""
+
+    # The BF16 normalized rows, or None.
+    normalized: torch.Tensor | None
+    # The E4M3 codes.
+    quantized: torch.Tensor
+    # The group-32 scales in the requested layout.
+    scales: torch.Tensor
+    # The number of row programs to launch.
+    rows: int
+    # The scale row stride the kernel takes.
+    scale_stride: int
+
+
+def rmsnorm_fp8_group32_buffers(
     x: torch.Tensor,
     weight: torch.Tensor,
     eps: float,
-    *,
     scale_layout: str,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Return BF16 normalized rows, E4M3 codes and group-32 UE8M0 scales.
+    return_normalized: bool,
+) -> RmsnormFp8Group32Buffers:
+    """Check the inputs of ``triton_rmsnorm_fp8_group32_ue8m0`` and allocate its outputs.
 
-    The scales follow ``scale_layout``: ``"canonical"`` uint8 ``[M, K/32]``,
-    ``"swizzled"`` the 1-D F8_128x4 bytes ``mm(prepacked_scales=True)`` reads,
-    or ``"packed"`` int32 ``[M, K/128]`` words that ``fp8_projection`` reads.
+    Args:
+        x: BF16 [M, K] rows with unit column stride, K a multiple of 32.
+        weight: Contiguous BF16 [K] norm weight on the device of x.
+        eps: Positive norm epsilon.
+        scale_layout: "canonical" (uint8 [M, K/32]), "swizzled" (1-D F8_128x4
+            bytes, M padded to a multiple of 128), "packed" (int32 [M, K/128]
+            words, K a multiple of 128) or "packed_int16" (int16 [M, K/64],
+            K a multiple of 64).
+        return_normalized: Whether to allocate the BF16 normalized rows; when
+            False, the first element is None.
+
+    Returns:
+        A RmsnormFp8Group32Buffers with the normalized rows (or None), the
+        E4M3 codes, the scales in scale_layout, the number of row programs to
+        launch and the scale row stride.
     """
-    if scale_layout not in ("canonical", "swizzled", "packed"):
+    if scale_layout not in ("canonical", "swizzled", "packed", "packed_int16"):
         raise ValueError(f"unsupported group-32 scale layout: {scale_layout!r}")
     if (
         x.ndim != 2
-        or not x.is_cuda
+        or x.device.type not in ("cuda", "npu")
         or x.dtype != torch.bfloat16
         or x.shape[1] <= 0
         or x.shape[1] % 32
@@ -1825,8 +1885,14 @@ def triton_rmsnorm_fp8_group32_ue8m0(
         raise ValueError("Expected BF16 [M,K] input and [K] weight, K divisible by 32")
     if scale_layout == "packed" and x.shape[1] % 128:
         raise ValueError("Packed group-32 scales need K divisible by 128")
+    if scale_layout == "packed_int16" and x.shape[1] % 64:
+        raise ValueError("Two packed scale bytes need K divisible by 64")
     m, k = x.shape
-    normalized = torch.empty_like(x, memory_format=torch.contiguous_format)
+    normalized = (
+        torch.empty_like(x, memory_format=torch.contiguous_format)
+        if return_normalized
+        else None
+    )
     quantized = torch.empty((m, k), dtype=torch.float8_e4m3fn, device=x.device)
     # Only the swizzled layout pads its row count; the kernel's padding-only
     # programs zero the bytes the GEMM reads past M and past K/32.
@@ -1835,6 +1901,11 @@ def triton_rmsnorm_fp8_group32_ue8m0(
     if scale_layout == "swizzled":
         scales = torch.empty(
             (rows * triton.cdiv(k, 128) * 4,), dtype=torch.uint8, device=x.device
+        )
+    elif scale_layout == "packed_int16":
+        scale_stride = m
+        scales = torch.empty_strided(
+            (m, k // 64), (1, m), dtype=torch.int16, device=x.device
         )
     elif scale_layout == "packed":
         # MN-major words with the token count padded to four, so each column
@@ -1845,28 +1916,83 @@ def triton_rmsnorm_fp8_group32_ue8m0(
         ).as_strided((m, k // 128), (1, scale_stride))
     else:
         scales = torch.empty((m, k // 32), dtype=torch.uint8, device=x.device)
+    return RmsnormFp8Group32Buffers(normalized, quantized, scales, rows, scale_stride)
+
+
+@register_kernel(
+    "quantization",
+    "rmsnorm_fp8_group32_ue8m0",
+    name="triton_rmsnorm_fp8_group32_ue8m0",
+    solution="triton",
+    capability=(
+        CapabilityRequirement(vendors=frozenset({"ascend"}))
+        if current_platform().is_ascend_950
+        else CapabilityRequirement(vendors=frozenset({"amd", "nvidia"}))
+    ),
+    signatures=format_signatures("x", "dense", {torch.bfloat16}),
+    traits={"ascend_tile_norm_geometry": frozenset({False, True})},
+    priority=Priority.PORTABLE,
+)
+def triton_rmsnorm_fp8_group32_ue8m0(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    *,
+    scale_layout: str,
+    return_normalized: bool,
+) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor]:
+    """Normalize BF16 rows, quantize to FP8, and emit group-32 UE8M0 scales.
+
+    The scales follow ``scale_layout``: ``"canonical"`` uint8 ``[M, K/32]``,
+    ``"swizzled"`` the 1-D F8_128x4 bytes ``mm(prepacked_scales=True)`` reads,
+    or ``"packed"`` int32 ``[M, K/128]`` words that ``fp8_projection`` reads.
+    When ``return_normalized`` is ``False``, the BF16 normalized tensor is
+    neither allocated nor stored, and ``None`` is returned in its slot.
+
+    Returns:
+        Tuple of normalized BF16 rows (or ``None``), E4M3 codes, and scales.
+    """
+    buffers = rmsnorm_fp8_group32_buffers(
+        x, weight, eps, scale_layout, return_normalized
+    )
+    m, k = x.shape
     if m:
+        # Match the Ascend reference's reduction order and reciprocal square
+        # root. A different FP32 statistic can change a BF16 midpoint.
+        rstd = (
+            torch.rsqrt(x.float().square().mean(-1) + eps)
+            if x.device.type == "npu"
+            else None
+        )
         enable_pdl = pdl_enabled()
-        _rmsnorm_fp8_group32_ue8m0[(rows,)](
+        kernel_launcher(_rmsnorm_fp8_group32_ue8m0, (buffers.rows,))(
             x,
             weight,
-            normalized,
-            quantized,
-            scales,
+            buffers.normalized if buffers.normalized is not None else x,
+            buffers.quantized,
+            buffers.scales,
             m,
             x.stride(0),
-            scale_stride,
+            buffers.scale_stride,
             k,
             eps,
             triton.next_power_of_2(k),
             scale_layout,
             triton.next_power_of_2(triton.cdiv(k, 128) * 4),
+            return_normalized,
             enable_pdl,
             num_warps=4,
+            RSTD=rstd,
             enable_fp_fusion=False,
             **({"launch_pdl": True} if enable_pdl else {}),
         )
-    return normalized, quantized, scales
+    return buffers.normalized, buffers.quantized, buffers.scales
+
+
+register_triton_warmup(
+    _rmsnorm_fp8_group32_ue8m0,
+    variants=({"RETURN_NORMALIZED": (False, True)},),
+)
 
 
 @triton.jit(do_not_specialize=["X0"])

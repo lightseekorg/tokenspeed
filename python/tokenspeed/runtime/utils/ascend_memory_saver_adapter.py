@@ -57,7 +57,7 @@ _named_region = _NamedRegion()
 
 
 class AscendMemorySaverAdapter(NpuMemorySaver, TorchMemorySaverAdapter):
-    supports_replica_memory_transitions: ClassVar[bool] = True
+    requires_replica_memory_transitions: ClassVar[bool] = True
 
     @classmethod
     def configure_node_hccl(

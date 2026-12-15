@@ -92,7 +92,7 @@ def _engram_group_worker(device_index, workdir, store, host, boundary):
     group.publish_loaded()
 
     ids = ids.to(device)
-    actual_codes, actual_scales = table.mxfp8_rows(ids)
+    actual_codes, actual_scales = table.mxfp8_rows(ids, scale_layout="canonical")
     assert torch.equal(actual_codes.view(torch.uint8).cpu().reshape_as(codes), codes)
     assert torch.equal(actual_scales.cpu().reshape_as(scales), scales)
     expected = (

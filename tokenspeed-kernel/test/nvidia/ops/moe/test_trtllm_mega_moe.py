@@ -273,6 +273,7 @@ def run_correctness(
             shared_input=None,
             shared_weight=None,
             shared_out=None,
+            routing_staged=False,
         )
 
     def run():
