@@ -34,7 +34,8 @@ def _on_ascend_950() -> bool:
     return current_platform().is_ascend_950
 
 
-@triton.jit(do_not_specialize=["N"])
+# Lengths may be the second row of an unbound packet, aligned only for even N.
+@triton.jit(do_not_specialize=["N"], do_not_specialize_on_alignment=["Lengths"])
 def _reset_request_rows(
     Rows,
     Lengths,
@@ -168,7 +169,9 @@ def ascend_triton_bind_stop_rows(slots, criteria, token_ids, token_limits):
         "LEN_CAP",
         "CHANGED",
         "PROMPT_COUNT",
-    ]
+    ],
+    # The token IDs follow the per-batch metadata words in the packet.
+    do_not_specialize_on_alignment=["InputPair"],
 )
 def _prefill_input_rows(
     Packet,

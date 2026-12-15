@@ -26,6 +26,7 @@ checks exercise the real fill path, including its asynchronous token uploads.
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import sys
 
@@ -38,11 +39,17 @@ from tokenspeed_engine.scheduler import (
     Scheduler,
     SchedulerConfig,
 )
+from tokenspeed_kernel.ops.metadata.admission import (
+    _bind_stop_rows,
+    _prefill_input_rows,
+    _reset_request_rows,
+)
 from tokenspeed_kernel.platform import current_platform
 
 from tokenspeed.runtime.execution import input_buffer
 from tokenspeed.runtime.execution.input_buffer import InputBuffers
 from tokenspeed.runtime.execution.runtime_states import RuntimeStates
+from tokenspeed.runtime.execution.types import StopCriteria
 from tokenspeed.runtime.multimodal.inputs import Modality, MultimodalDataItem
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -210,6 +217,74 @@ def test_packed_staging_lands_what_the_per_field_staging_does(monkeypatch, mixed
             )
         for reference, packed in zip(*staged, strict=True):
             torch.testing.assert_close(packed, reference, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not current_platform().is_nvidia,
+    reason="requires an NVIDIA GPU",
+)
+def test_startup_warmup_covers_every_served_admission_shape():
+    """After the startup warmup, served extends of other shapes, slot resets
+    and stop bindings compile nothing."""
+    helper_path = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "..",
+        "tokenspeed-kernel",
+        "test",
+        "utils.py",
+    )
+    spec = importlib.util.spec_from_file_location("admission_test_utils", helper_path)
+    helper = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(helper)
+    ib = InputBuffers(
+        max_bs=MAX_BS,
+        max_num_tokens=MAX_TOKENS,
+        state_write_padding_pool_index=PAD_POOL,
+        device="cuda",
+        reads_state_checkpoints=False,
+    )
+    runtime = RuntimeStates(
+        req_pool_size=8,
+        input_vocab_size=VOCAB_SIZE,
+        vocab_size=VOCAB_SIZE,
+        output_length=1,
+        device="cuda",
+    )
+    scheduler = _scheduler(token_budget=8, mixed=True)
+    _submit(scheduler, "a", list(range(40, 51)))
+    ops = [scheduler.next_execution_plan().forward[0]]
+    _submit(scheduler, "b", list(range(60, 66)))
+    _submit(scheduler, "c", list(range(70, 73)))
+    ops.append(scheduler.next_execution_plan().forward[0])
+    assert [len(op.request_ids) for op in ops] != [len(ops[0].request_ids)] * 2
+
+    def warm():
+        runtime.warmup_admission_kernels(PAD_POOL)
+        ib.warmup_packed_prefill(runtime)
+
+    def serve(op):
+        slots = op.request_pool_indices
+        criteria = [StopCriteria(stop_token_ids=(7,), token_limit=99)] * len(slots)
+        admission = runtime.prefill_admission(
+            list(range(len(slots))), slots, criteria
+        )
+        ib.stage_input_buffers(
+            op,
+            runtime,
+            sum(op.input_lengths),
+            last_token_rows=torch.empty(len(slots), dtype=torch.int32, device="cuda"),
+            admission=admission,
+        )
+        n = op.num_extends()
+        rows, lengths = torch.tensor(
+            [slots[:n], op.prefill_lengths[:n]], dtype=torch.int64, device="cuda"
+        ).unbind()
+        runtime.reset_states(rows, lengths)
+        runtime.bind_stop_criteria(list(range(len(slots))), slots, criteria)
+
+    helper.assert_warmup_covers(
+        (_prefill_input_rows, _reset_request_rows, _bind_stop_rows), warm, serve, ops
+    )
 
 
 def test_mid_chunk_predicate_tracks_prefill_completion(buffers):

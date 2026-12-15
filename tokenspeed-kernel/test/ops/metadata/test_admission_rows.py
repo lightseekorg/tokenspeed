@@ -31,7 +31,10 @@ from tokenspeed_kernel.ops.metadata import (
     reset_request_rows,
     stages_packed_prefill_inputs,
 )
-from tokenspeed_kernel.ops.metadata.admission import _prefill_input_rows
+from tokenspeed_kernel.ops.metadata.admission import (
+    _prefill_input_rows,
+    _reset_request_rows,
+)
 from tokenspeed_kernel.platform import current_platform
 from utils import assert_no_triton_compile
 
@@ -241,3 +244,22 @@ def test_staging_compiles_once_for_every_batch_shape():
     with assert_no_triton_compile(_prefill_input_rows):
         for counts, changed in (([1], 0), ([5, 2], 2), ([16, 1, 7], 1), ([2] * 4, 3)):
             stage(counts, changed)
+
+
+def test_reset_compiles_once_for_every_slot_count():
+    """A served reset reads its lengths from the second row of one packet,
+    16-byte aligned only for an even slot count; neither parity recompiles."""
+    valid = torch.zeros(8, dtype=torch.int32, device=_DEVICE)
+    ready, stopped = valid.bool(), valid.bool()
+
+    def reset(n):
+        rows, lengths = torch.tensor(
+            [list(range(n)), [3] * n], dtype=torch.int64, device=_DEVICE
+        ).unbind()
+        reset_request_rows(rows, lengths, valid, ready, stopped, None, None)
+
+    reset(1)
+    with assert_no_triton_compile(_reset_request_rows):
+        for n in (2, 3, 4):
+            reset(n)
+    assert valid.cpu().tolist() == [3] * 4 + [0] * 4

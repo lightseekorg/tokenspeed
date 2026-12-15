@@ -504,6 +504,33 @@ class RuntimeStates:
             # here too, before its shipped candidates arrive without q.
             self.future_draft_q.slot.index_fill_(0, extend_request_pool_indices, -1)
 
+    def warmup_admission_kernels(self, padding_index: int) -> None:
+        """Compile the fused slot reset and stop binding before serving.
+
+        Both rewrite the padding slot with the values it starts with. The
+        reset takes int64 lengths, as a served reset's packet supplies them.
+        """
+        if not fuses_admission_rows(self.device):
+            return
+        rows, lengths = torch.tensor(
+            [[padding_index], [0]], dtype=torch.int64, device=self.device
+        ).unbind()
+        reset_request_rows(
+            rows,
+            lengths,
+            self.valid_cache_lengths,
+            self.spec_candidates_ready,
+            self.stopped,
+            self.ngram_accepted_tokens,
+            self.ngram_needs_seed,
+        )
+        bind_stop_rows(
+            [padding_index],
+            [(torch.iinfo(torch.int32).max, [])],
+            self.stop_token_ids,
+            self.token_limits,
+        )
+
     def changed_stop_rows(self, admission_ids, request_pool_indices, stop_criteria):
         if len(stop_criteria) != len(admission_ids):
             raise ValueError(

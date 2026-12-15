@@ -1610,6 +1610,12 @@ class ModelExecutor:
 
         ib = self.input_buffers
         device = torch.device(self.device)
+        self.runtime_states.warmup_admission_kernels(ib.state_write_padding_pool_index)
+        if not self.config.decode_only_attention and stages_packed_prefill_inputs(
+            self.device
+        ):
+            # Before warmup_kernels, whose padding scrub clears the staged row.
+            ib.warmup_packed_prefill(self.runtime_states)
         ib.warmup_kernels(self.runtime_states.valid_cache_lengths)
         expand_block_table_rows(
             torch.tensor([[0, 1, 0, 1, 0]], dtype=torch.int32, device=device),
