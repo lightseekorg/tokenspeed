@@ -1200,9 +1200,7 @@ of tiles leaves CUs idle. Where all but at most 256 trailing columns fill
 whole waves of clusters, the warp pipeline kernel runs only those leading
 columns and the remaining strip runs as one wave of `_mm_a16w16_tiles` dense
 tiles. The strip re-reads all of A, so wider remainders keep the partial
-wave. At 8192 rows this takes the KDA projection (K 7168, N 6288) from
-302.7 to 266.8 us and K3's MLA `q_b` (K 1536, N 2304) from 33.5 to 27.5 us;
-the leading columns keep their bits. Partial waves whose remainder is wider,
+wave. The leading columns keep their bits. Partial waves whose remainder is wider,
 or whose row count needs more clusters per wave column, remain the main gap
 to the WMMA peak.
 
@@ -4402,12 +4400,9 @@ snapshots. Both weighted sums are lane-local. Each lane's four (even, odd)
 pairs interleave into eight consecutive FP32 elements, so accumulator rows
 leave in 128-bit stores.
 
-Warp counts follow MI455X measurements over 1 to 4096 tokens and 1 to 11
-snapshots: 4 warps through 256 tokens, except 8 where the 4-warp tile spills
-registers (7, 9 and 11 snapshots); 8 past 256 tokens; and 16 with at most two
-snapshots (three past 256 tokens). At 8 tokens a call takes 2.0 to 4.7 µs
-across 1 to 11 snapshots, against 2.7 to 10.9 µs for the generic Triton
-pair-tile kernel.
+Warp counts: 4 warps through 256 tokens, except 8 where the 4-warp tile
+spills registers (7, 9 and 11 snapshots); 8 past 256 tokens; and 16 with at
+most two snapshots (three past 256 tokens).
 
 #### Combine with the next partials
 
@@ -4427,9 +4422,7 @@ the combine's scratch reads from the partials' stores.
 
 The combine's registers make the 4-warp tile spill from five snapshots on, so
 the launch takes 8 warps for three or more snapshots, 16 for one and 4 for
-two. At 1 to 32 tokens it takes 3.2 to 6.1 µs over 1 to 11 snapshots on
-MI455X, against 4.0 to 7.2 µs for the Triton combine followed by the dual
-partial.
+two.
 
 ### gfx950 mHC pre-mapping
 
