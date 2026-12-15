@@ -596,7 +596,7 @@ class DFlash(BaseDrafter):
         if mask is None:
             return self._first_layer_embeds(flat_ids)
         if (
-            self._first_layer_input == "partial"
+            getattr(self, "_first_layer_input", None) == "partial"
             and type(self)._first_layer_embeds is DFlash._first_layer_embeds
             and isinstance(self.embed_tokens, VocabParallelEmbedding)
             and mask.dtype == self.embed_tokens.weight.dtype

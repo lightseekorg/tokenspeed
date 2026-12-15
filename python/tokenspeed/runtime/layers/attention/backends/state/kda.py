@@ -323,21 +323,31 @@ class KdaAttnBackend(CapacityPrefillBackend):
         return self._state_checkpoint_interval
 
     @property
+    def _amd_capacity_launch(self) -> bool:
+        # AMD resolves every prefill backend name to "auto" and selects its
+        # kernel by registry priority.
+        return (
+            current_platform().is_amd
+            and self.kda_backend == "auto"
+            and self._prefill_supports_capacity
+        )
+
+    @property
     def _capacity_layout_when_uncaptured(self) -> bool:
         # Eager forwards keep the replay metadata contract on the NVIDIA scans.
         # AMD's capacity launch plans each captured shape once and matches its
         # eager launch bit for bit, so AMD's uncaptured forwards stay live.
-        return not current_platform().is_amd
+        return not self._amd_capacity_launch
 
     @property
     def _capacity_counts_live_requests(self) -> bool:
         # AMD's capacity launch plans over the live requests on the device.
-        return current_platform().is_amd and self._prefill_supports_capacity
+        return self._amd_capacity_launch
 
     def prefill_graph_promotes(self, bucket: int, candidate: int) -> bool:
         # On gfx1250 the larger bucket's padded rows cost more than the eager
         # KDA breaks they spare once long histories bind the forward.
-        return not (current_platform().is_amd and self._prefill_supports_capacity)
+        return not self._amd_capacity_launch
 
     @override
     def prepare_prefill_metadata(
@@ -346,8 +356,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
         if (
             not capture
             and token_capacity == 3072
-            and current_platform().is_amd
-            and self._prefill_supports_capacity
+            and self._amd_capacity_launch
             and self.admits_prefill_graph(token_capacity, bs, forward_mode)
         ):
             live = self.forward_metadata.extend_seq_lens_cpu
