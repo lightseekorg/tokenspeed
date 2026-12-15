@@ -345,6 +345,9 @@ def _find_matching_delim(text: str, open_pos: int, open_ch: str, close_ch: str) 
     return -1
 
 
+COMPOUND_EXPR_OP_RE = re.compile(r"[+\-*/%&|^?]")
+
+
 def _strip_balanced_casts(expr: str) -> str:
     """Unwrap balanced scalar cast wrappers without corrupting surrounding factors."""
     cur = _strip_outer_parens(expr)
@@ -363,7 +366,11 @@ def _strip_balanced_casts(expr: str) -> str:
                 close_pos = _find_matching_delim(cur, open_pos, open_ch, close_ch)
                 if close_pos > open_pos:
                     inner = _strip_balanced_casts(cur[open_pos + 1 : close_pos])
-                    out.append(inner)
+                    is_whole_expr = i == 0 and close_pos == n - 1
+                    if not is_whole_expr and COMPOUND_EXPR_OP_RE.search(inner):
+                        out.append(f"({inner})")
+                    else:
+                        out.append(inner)
                     i = close_pos + 1
                     continue
         out.append(cur[i])
@@ -405,14 +412,30 @@ def _split_top_level_additive(expr: str) -> list[tuple[str, str]]:
         elif ch == "}":
             depth_brace = max(0, depth_brace - 1)
         elif depth_paren == 0 and depth_bracket == 0 and depth_brace == 0:
-            if cur[i : i + 2] in {"<<", "<=", ">>", ">=", "->"}:
+            two = cur[i : i + 2]
+            if two == "->":
                 i += 2
                 continue
+            if depth_angle > 0:
+                if ch == "<":
+                    depth_angle += 1
+                elif ch == ">":
+                    depth_angle -= 1
+                i += 1
+                continue
+            # Operators with lower precedence than `+`/`-` (shifts, comparisons,
+            # bitwise/logical ops, ternary) mean this group is not a plain sum.
+            if two in {"<<", ">>", "<=", ">=", "==", "!=", "&&", "||"}:
+                return []
+            if ch in {"&", "|", "^", "?"}:
+                return []
+            if ch == ":" and two != "::" and (i == 0 or cur[i - 1] != ":"):
+                return []
             if ch == "<":
                 depth_angle += 1
             elif ch == ">":
-                depth_angle = max(0, depth_angle - 1)
-            elif ch in {"+", "-"} and depth_angle == 0:
+                return []
+            elif ch in {"+", "-"}:
                 if i + 1 < n and cur[i + 1] == ch:
                     i += 2
                     continue
@@ -467,7 +490,7 @@ def _try_consume_template_args(text: str, open_angle: int) -> int | None:
     i = open_angle
     while i < n:
         two = text[i : i + 2]
-        if two in {"&&", "||", "==", "!=", "->", "<<", "<=", ">>", ">="}:
+        if two in {"&&", "||", "==", "!=", "->", "<<", "<=", ">="}:
             return None
         ch = text[i]
         if ch in {";", "{", "}", "?"}:
@@ -557,7 +580,12 @@ def _is_blocked_before_cast_or_paren(prefix: str) -> bool:
 
 def _is_standalone_dividend_paren(clean_code: str, open_index: int) -> bool:
     """Return False when ``(`` is a call/macro argument list or RHS of ``*``/``/``/``%``."""
-    prefix = clean_code[max(0, open_index - 128) : open_index].rstrip()
+    end = open_index
+    while end > 0 and clean_code[end - 1].isspace():
+        end -= 1
+    if end == 0:
+        return True
+    prefix = clean_code[max(0, end - 128) : end]
     if not prefix:
         return True
 
