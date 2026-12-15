@@ -99,23 +99,23 @@ public:
         // The repeated operand must be safe to evaluate only once.
         if (divisor->HasSideEffects(context)) return;
 
-        // Consume the rounding -1 exactly once, in (n + d) - 1 or n + (d - 1).
+        // Match a rounding -1 outside the sum or attached to either addend.
+        // When the outer -1 belongs to the other addend, as in
+        // (d - 1 + window - 1) / d, an addend still carries the rounding -1.
         const Expr* a = add->getLHS();
         const Expr* b = add->getRHS();
         auto matchesDivisor = [&](const Expr* lhs, const Expr* rhs) {
             return sameDivisor(lhs, divisor, context) || sameDivisor(rhs, divisor, context);
         };
-        bool matches = false;
-        if (sum) {
-            matches = matchesDivisor(a, b);
-        } else {
+        bool matches = sum && matchesDivisor(a, b);
+        if (!matches) {
             if (const Expr* base = beforeMinusOne(b, context)) {
                 matches = matchesDivisor(a, base);
             }
-            if (!matches) {
-                if (const Expr* base = beforeMinusOne(a, context)) {
-                    matches = matchesDivisor(base, b);
-                }
+        }
+        if (!matches) {
+            if (const Expr* base = beforeMinusOne(a, context)) {
+                matches = matchesDivisor(base, b);
             }
         }
         if (matches) {

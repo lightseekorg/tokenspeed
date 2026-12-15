@@ -70,6 +70,8 @@ void examples(int n, int d, int k, int shift, int a, int b, unsigned u, Geometry
     // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-ceil-div]
     (void)(((d - 1) + (k - 1)) / d);
     // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-ceil-div]
+    (void)((d - 1 + k - 1) / d);
+    // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-ceil-div]
     (void)((n + d - 1) / Wide{d});
 
     constexpr int kConst = 4;
