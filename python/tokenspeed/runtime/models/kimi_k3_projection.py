@@ -275,17 +275,22 @@ class KimiMLAColumnProj(DPColumnParallelLinear):
         parallel: DenseLayerMapping,
         block_fp8: bool,
         prefix: str,
+        *,
+        indexer_output_size: int = 0,
     ):
+        # Place the indexer before padding so it can use the existing TP shard capacity.
+        self.qkv_gate_rows = rows
+        output_rows = rows + indexer_output_size
         super().__init__(
             input_size=hidden,
-            output_size=rows,
+            output_size=output_rows,
             padded_output_size=(
-                ceil_div(rows, parallel.tp_size * 96) * parallel.tp_size * 96
+                ceil_div(output_rows, parallel.tp_size * 96) * parallel.tp_size * 96
                 if not block_fp8
                 and parallel.tp_size == 4
                 and hidden == 7168
                 and rows == 14400
-                else projection_storage_rows(rows, parallel.tp_size)
+                else projection_storage_rows(output_rows, parallel.tp_size)
             ),
             parallel=parallel,
             params_dtype=torch.bfloat16,
@@ -295,6 +300,15 @@ class KimiMLAColumnProj(DPColumnParallelLinear):
         self.weight.data.zero_()
         if block_fp8:
             self.weight_scale_inv.data.fill_(1)
+        elif indexer_output_size:
+            # The dummy loader's second fill would overwrite the packed index rows.
+            self.weight.dummy_initializer = self._initialize_dummy_weight
+
+    @staticmethod
+    def _initialize_dummy_weight(
+        weight: torch.Tensor, generator: torch.Generator
+    ) -> None:
+        weight.data.uniform_(-1e-3, 1e-3, generator=generator)
 
     def weight_loader(
         self,
@@ -306,7 +320,7 @@ class KimiMLAColumnProj(DPColumnParallelLinear):
             if param is not self.weight or param.dtype != torch.bfloat16:
                 super().weight_loader(param, source)
                 return
-            logical_shape = (self.logical_output_size, self.input_size)
+            logical_shape = (self.qkv_gate_rows, self.input_size)
             padded_shape = (self.output_size, self.input_size)
             if source.shape not in (logical_shape, padded_shape):
                 raise ValueError(

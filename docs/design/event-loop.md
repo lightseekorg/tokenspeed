@@ -1299,8 +1299,10 @@ thread in a collective the trainer drives or an SDK read; a DP peer that had
 not yet dequeued its copy would keep looping and wait for this rank in the
 per-round agreement, a deadlock. One operation completes per round. Before a
 weight load's cache flush and load, the replica MIN-reduces each rank's device
-prerequisites (weights resident, KV released under discard, an SDK update
-under discard): a refusal on any rank means no rank flushes or loads, so a
+prerequisites (model admission, weights resident, KV released under discard,
+an SDK update under discard). Admission checks the same outermost causal LMs
+as the update session, including those inside multimodal wrappers.
+A refusal on any rank means no rank flushes or loads, so a
 ready rank never enters a loading collective its peer skips, and every rank's
 weights and caches stay untouched for a retry. A refused cache flush likewise
 loads nothing. After the load the replica MIN-reduces its result before the
@@ -1711,10 +1713,9 @@ connection workers finish the current lookup but discard the queued lookup
 backlog. The host waits outside the GIL until the last transport owner has
 completed native teardown and released the sockets. Encode ranks apply the
 same barrier to their native EPD senders, including startup failures.
+EPD send workers finish an ongoing transfer and discard queued jobs on shutdown.
 
-Normal teardown destroys the engines before the wait completes. If native
-deregistration fails, the engine follows the shared Mooncake quarantine policy
-and the host reports that failure after the wait. Setup keeps the Python
+Normal teardown destroys the engines before the wait completes. Setup keeps the Python
 bootstrap outside the teardown guard, so an error after peer startup
 also waits before releasing Python memory. Only after the barrier does the host
 close the Python caches and communication groups and enter process exit. An
