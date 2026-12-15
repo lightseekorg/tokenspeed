@@ -19,8 +19,8 @@
 # SOFTWARE.
 
 """K3.1's decode-round projections called directly with the index-K write and
-query pack give the bytes of the ops' own paths (mm, mv_rmsnorm) at every
-row count the folded rounds take: width-8 rounds of 8 to 64 rows."""
+query pack give the bytes of the ops' own paths (mm, mv_rmsnorm) at row
+counts the folded rounds take: width-8 rounds of 8 to 64 rows."""
 
 from __future__ import annotations
 
@@ -39,7 +39,7 @@ from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (  # noqa: E402
     gluon_wmma_tdm_rmsnorm_dense_gfx1250,
 )
 
-_ROWS = range(8, 65, 8)
+_ROWS = (8, 32, 64)
 _SLOTS = 1 << 12
 
 

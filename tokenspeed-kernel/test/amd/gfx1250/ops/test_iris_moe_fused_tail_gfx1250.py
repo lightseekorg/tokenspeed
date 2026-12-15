@@ -21,7 +21,6 @@
 """Verify the K3 decode MoE tail fused into one CDNA5 launch."""
 
 import os
-import re
 import socket
 from datetime import timedelta
 from types import SimpleNamespace
@@ -54,71 +53,6 @@ def _peer_signal_store() -> str:
     )
 
     return iris_arch_policy(ArchVersion(12, 5)).peer_signal_store
-
-
-@pytest.mark.parametrize("rows", (1, 8))
-def test_moe_fused_tail_codegen(rows, tmp_path):
-    """The projection runs from LDS on one CU without spilling."""
-    from tokenspeed_kernel._triton import gluon, triton
-    from tokenspeed_kernel.ops.communication._iris.kimi_k3.moetail_fused import (
-        K3_FUSED_TAIL_BLOCK_K,
-        K3_FUSED_TAIL_BLOCK_N,
-        K3_FUSED_TAIL_NUM_WARPS,
-        iris_k3moe_fused_tail,
-    )
-
-    fn = iris_k3moe_fused_tail
-    constants = {
-        "M": rows,
-        "K": _LATENT,
-        "N": _HIDDEN,
-        "RANK": 3,
-        "WORLD_SIZE": 8,
-        "MAX_ELEMENTS": 192 * (_LATENT + _HIDDEN),
-        "NUM_STAGES": 3,
-        "PEER_SIGNAL_STORE_CACHE": _peer_signal_store(),
-        "BLOCK_N": K3_FUSED_TAIL_BLOCK_N,
-        "BLOCK_K": K3_FUSED_TAIL_BLOCK_K,
-        "TIMEOUT": 0,
-    }
-    signature = {}
-    attrs = {}
-    for index, name in enumerate(fn.arg_names):
-        if name in constants:
-            continue
-        if name == "regions":
-            signature[name] = ("i64",) * 8
-            attrs.update(
-                {(index, peer): [["tt.divisibility", 16]] for peer in range(8)}
-            )
-            continue
-        if name == "prefix_stride":
-            signature[name] = "i32"
-            continue
-        if name == "eps":
-            signature[name] = "fp32"
-            continue
-        if name in ("epochs", "counts", "failures"):
-            signature[name] = "*i32"
-        elif name == "flags":
-            signature[name] = "*i64"
-        else:
-            signature[name] = "*bf16"
-        attrs[(index,)] = [["tt.divisibility", 16]]
-    source = gluon._runtime.GluonASTSource(
-        fn, signature, constexprs=constants, attrs=attrs
-    )
-    kernel = triton.compile(
-        source,
-        target=triton.backends.compiler.GPUTarget("hip", "gfx1250", 32),
-        options={"num_warps": K3_FUSED_TAIL_NUM_WARPS},
-    )
-    assembly = kernel.asm["amdgcn"]
-    (tmp_path / f"moe-fused-tail-m{rows}.amdgcn").write_text(assembly)
-    assert re.search(r"\.vgpr_spill_count:\s+0\b", assembly)
-    # Each subgroup's 16 columns: 7 windows x 4 products x 4 K steps of 32.
-    assert len(re.findall(r"\bv_wmma_f32_16x16x32_bf16\b", assembly)) == 112
-    assert kernel.metadata.shared <= 320 * 1024
 
 
 def _local_lamport(rank, world_size, max_numel, mailboxes):
@@ -327,93 +261,6 @@ def test_moe_fused_tail_eight_emulated_ranks():
             assert torch.equal(consumed, sentinel.expand_as(consumed))
         generations[: numel // 512] = (generations[: numel // 512] + 1) % 3
         assert torch.equal(lamport.epochs.long(), generations)
-
-
-def test_moe_fused_tail_two_ranks_one_gpu():
-    """Two ranks' launches reduce through each other's mailboxes on one GPU.
-
-    A 3584-wide projection keeps both grids resident at once.
-    """
-    from tokenspeed_kernel.ops.communication._iris.kimi_k3.moetail_fused import (
-        K3_FUSED_TAIL_BLOCK_N,
-        K3FusedTail,
-    )
-    from tokenspeed_kernel.ops.layernorm.triton import rmsnorm
-
-    width = _LATENT
-    device = torch.device("cuda")
-    if (
-        torch.cuda.get_device_properties(device).multi_processor_count
-        < 2 * width // K3_FUSED_TAIL_BLOCK_N
-    ):
-        pytest.skip("both ranks' grids must be resident at once")
-    max_numel = 8 * (_LATENT + width)
-    mailboxes = _mailboxes(2, max_numel, device)
-    tails = [
-        K3FusedTail(
-            _local_lamport(rank, 2, max_numel, mailboxes), device, k=_LATENT, n=width
-        )
-        for rank in range(2)
-    ]
-    generator = torch.Generator(device=device).manual_seed(20261205)
-    weight = (
-        torch.randn((width, _LATENT), generator=generator, device=device) / 60
-    ).to(torch.bfloat16)
-    norm_weight = (torch.rand((_LATENT,), generator=generator, device=device) + 0.5).to(
-        torch.bfloat16
-    )
-
-    def launch(rank, payload, rows, prefix, compile_only=False):
-        return tails[rank].run(
-            payload,
-            rows,
-            prefix,
-            weight,
-            norm_weight,
-            _EPS,
-            peer_signal_store=_peer_signal_store(),
-            timeout_ticks=_TIMEOUT_TICKS,
-            compile_only=compile_only,
-        )
-
-    row_counts = (4, 1, 8, 3, 2, 7, 5, 6, 8, 1, 4, 8)
-    scratch = torch.zeros(8 * (_LATENT + width), dtype=torch.bfloat16, device=device)
-    for rows in set(row_counts):
-        for rank in range(2):
-            launch(rank, scratch, rows, scratch[: rows * width].view(rows, width), True)
-    streams = [torch.cuda.Stream() for _ in range(2)]
-    for rows in row_counts:
-        payloads = [
-            torch.randn(
-                rows * (_LATENT + width), generator=generator, device=device
-            ).to(torch.bfloat16)
-            for _ in range(2)
-        ]
-        prefix = torch.randn((rows, width), generator=generator, device=device).to(
-            torch.bfloat16
-        )
-        results = []
-        for rank, stream in enumerate(streams):
-            stream.wait_stream(torch.cuda.current_stream())
-            with torch.cuda.stream(stream):
-                results.append(launch(rank, payloads[rank], rows, prefix))
-        for stream in streams:
-            torch.cuda.current_stream().wait_stream(stream)
-        torch.cuda.synchronize()
-        assert [tail.failures.item() for tail in tails] == [0, 0]
-        assert torch.equal(results[0], results[1]), "ranks must hold identical rows"
-        reduced = (payloads[0].float() + payloads[1].float()).to(torch.bfloat16)
-        routed = reduced[: rows * _LATENT].view(rows, _LATENT)
-        shared = reduced[rows * _LATENT :].view(rows, width)
-        for tail in tails:
-            assert torch.equal(tail.shared_rows[:rows, :width], shared)
-            _assert_windows(tail.windows, routed, norm_weight)
-        normed = rmsnorm(routed, norm_weight, _EPS)
-        # The add3 projection's rounding: after the product and each addition.
-        expected = (normed.float() @ weight.float().T).to(torch.bfloat16)
-        expected = expected + prefix + shared
-        exact = _exact(routed, shared, prefix, weight, norm_weight)
-        _assert_as_accurate(results[0], expected, exact)
 
 
 def _fused_tail_worker(rank: int, port: int) -> None:

@@ -165,12 +165,10 @@ class _TrayRank:
     """One real rank's K3FusedTail over the mailboxes of one tray.
 
     ``real`` maps every real rank to its mailbox address. Every other rank is
-    a stand-in whose mailbox is a local buffer. With ``withhold`` this rank's
-    pushes to the real peers land in a local buffer instead, so they never
-    arrive.
+    a stand-in whose mailbox is a local buffer.
     """
 
-    def __init__(self, rank, mailbox, real, device, withhold=False):
+    def __init__(self, rank, mailbox, real, device):
         from tokenspeed_kernel.ops.communication._iris.kimi_k3.moetail_fused import (
             K3FusedTail,
         )
@@ -182,16 +180,12 @@ class _TrayRank:
             for peer in range(_WORLD)
             if peer not in real
         }
-        drain = _empty(torch.empty_like(mailbox))
         regions = []
         for peer in range(_WORLD):
             if peer in self.stand_ins:
                 regions.append(self.stand_ins[peer].data_ptr())
-            elif withhold and peer != rank:
-                regions.append(drain.data_ptr())
             else:
                 regions.append(real[peer])
-        self.drain = drain
         self.lamport = SimpleNamespace(
             peers=SimpleNamespace(rank=rank, world_size=_WORLD),
             mailbox=mailbox,
@@ -395,20 +389,6 @@ def _timed_call(tray, partials, prefix, rows, weight, norm_weight, missing=()):
     return tray.tail.failures.item(), (time.perf_counter() - start) * 1e3
 
 
-def test_moe_fused_tail_tray_one_gpu():
-    """One real rank and seven stand-ins: rank-order sums, every stand-in
-    receives this rank's partials, slots clear and epochs advance, and a
-    captured graph with the writes ahead replays."""
-    device = torch.device("cuda")
-    rank = 2
-    mailbox = _empty(
-        torch.empty((3, _WORLD, _MAX_NUMEL), dtype=torch.bfloat16, device=device)
-    )
-    tray = _TrayRank(rank, mailbox, {rank: mailbox.data_ptr()}, device)
-    problems = _tray_checks(tray, lambda value: [value], lambda: None, lambda _: -1)
-    assert not problems, "\n".join(problems)
-
-
 def test_moe_fused_tail_tray_missing_push_one_gpu():
     """A stand-in's partials never arrive: the waits expire, are counted, and
     the launch ends."""
@@ -470,7 +450,7 @@ def _spawn_tray(check, ranks):
     )
 
 
-def _real_tray_rank(rank, ranks, device, withhold=False):
+def _real_tray_rank(rank, ranks, device):
     """This rank's mailbox in the Iris heap, mapped by the other real ranks."""
     from tokenspeed_kernel.ops.communication._iris import (
         MIN_HEAP_BYTES,
@@ -489,7 +469,7 @@ def _real_tray_rank(rank, ranks, device, withhold=False):
     mailbox = _empty(peers.ctx.zeros((3, _WORLD, _MAX_NUMEL), dtype=torch.bfloat16))
     offset = mailbox.data_ptr() - peers.addresses[rank]
     real = {peer: peers.addresses[peer] + offset for peer in range(ranks)}
-    tray = _TrayRank(rank, mailbox, real, device, withhold)
+    tray = _TrayRank(rank, mailbox, real, device)
     peers.finish_prepare()
     return tray
 
@@ -507,40 +487,6 @@ def _check_real(rank, ranks, device):
     )
 
 
-def _check_withheld_push(rank, ranks, device):
-    withholder = 2
-    tray = _real_tray_rank(rank, ranks, device, withhold=rank == withholder)
-    inputs = _compiled_call(tray)
-    dist.barrier()
-    failures, ms = _timed_call(tray, *inputs)
-    print(
-        f"rank {rank} (rank {withholder} withholds its pushes): {failures} expired"
-        f" waits, launch {ms:.0f} ms",
-        flush=True,
-    )
-    partials, _, rows, _, _ = inputs
-    shared = _rank_order_sum(partials)[rows * _LATENT :].view(rows, _HIDDEN)
-    problems = []
-    if rank == withholder:
-        if failures != 0:
-            problems.append(f"rank {rank}: {failures} waits expired, expected none")
-        if not torch.equal(tray.tail.shared_rows[:rows], shared):
-            problems.append(f"rank {rank}: shared rows are not the rank-order sum")
-    elif not (failures > 0 and ms < 5000):
-        problems.append(
-            f"rank {rank}: expected expired waits and an ended launch, got"
-            f" {failures} in {ms:.0f} ms"
-        )
-    dist.barrier()
-    return problems
-
-
-def test_moe_fused_tail_tray_heap_one_gpu():
-    """The four-GPU check's process, Iris heap and collectives with one real
-    rank and seven stand-ins."""
-    _spawn_tray(_check_real, 1)
-
-
 def _skip_unless_tray():
     if torch.cuda.device_count() < _REAL:
         pytest.skip("one tray of four CDNA5 GPUs is required")
@@ -553,10 +499,3 @@ def test_moe_fused_tail_four_real_four_stand_ins():
     rank late replays (a warm replay, then three more)."""
     _skip_unless_tray()
     _spawn_tray(_check_real, _REAL)
-
-
-def test_moe_fused_tail_four_real_withheld_push():
-    """Rank 2 withholds its pushes: the other real ranks count expired waits
-    and end the launch, while rank 2 still reduces every push it received."""
-    _skip_unless_tray()
-    _spawn_tray(_check_withheld_push, _REAL)

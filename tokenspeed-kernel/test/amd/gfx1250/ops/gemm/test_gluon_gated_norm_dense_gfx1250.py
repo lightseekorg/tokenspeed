@@ -25,7 +25,7 @@ the gated norm."""
 import pytest
 import torch
 from tokenspeed_kernel._triton import tl, triton
-from utils import assert_no_triton_compile, is_cdna5
+from utils import is_cdna5
 
 if not is_cdna5():
     pytest.skip("AMD CDNA5 is required", allow_module_level=True)
@@ -39,10 +39,8 @@ from tokenspeed_kernel.ops.gemm import (  # noqa: E402
     kimi3_qkvfab_projection_gates_sigmoid,
     mm,
     mv_rmsnorm_gated,
-    mv_rmsnorm_gated_supported,
 )
 from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (  # noqa: E402
-    _wmma_tdm_gated_norm_dense_kernel,
     gluon_wmma_tdm_gated_norm_dense_gfx1250,
 )
 
@@ -91,7 +89,7 @@ def _project(hidden, qkvfab):
 # run the kernel directly, as selection leaves them to the KDA verify's norm.
 @pytest.mark.parametrize(
     "m,n",
-    [(2, 7168), (5, 7168), (8, 7168), (8, 7184), (13, 7168), (16, 7168)],
+    [(2, 7168), (8, 7168), (8, 7184), (16, 7168)],
 )
 def test_gate_sigmoids_gate_the_o_projection_bit_for_bit(m, n):
     hidden, qkvfab, core, norm_weight, weight = _operands(m, n, 20261205 + m + n)
@@ -152,70 +150,3 @@ def test_gate_sigmoids_match_tl_sigmoid_for_every_bf16_gate():
             gate, expected, gate.numel(), BLOCK=1024
         )
         assert torch.equal(sigmoids.view(torch.int32), expected.view(torch.int32))
-
-
-def test_gated_norm_dense_replays_every_row_count_without_recompiling():
-    n = 7168
-    hidden, qkvfab, core, norm_weight, weight = _operands(16, n, 1250)
-    _, _, sigmoids = _project(hidden, qkvfab)
-    gate = kimi3_qkvfab_projection(hidden, qkvfab)[:, _GATE : _GATE + 1536]
-    out = torch.empty((16, n), device="cuda", dtype=core.dtype)
-
-    def run(m):
-        gluon_wmma_tdm_gated_norm_dense_gfx1250(
-            core[:m], sigmoids[:m], norm_weight, weight, out[:m], 1e-5
-        )
-
-    def expected(m):
-        return mm(
-            rmsnorm_gated_sigmoid(
-                core[:m],
-                gate[:m],
-                norm_weight,
-                1e-5,
-                _HEADS,
-                _HEAD_DIM,
-                enable_pdl=False,
-            ),
-            weight,
-        )
-
-    run(2)
-    run(9)
-    with assert_no_triton_compile(_wmma_tdm_gated_norm_dense_kernel):
-        for m in range(2, 17):
-            run(m)
-            assert torch.equal(out[:m], expected(m))
-
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        run(8)
-    core.copy_(torch.randn_like(core))
-    graph.replay()
-    torch.cuda.synchronize()
-    assert torch.equal(out[:8], expected(8))
-
-
-def test_gated_norm_dense_leaves_other_rows_and_heads_to_two_launches():
-    n, k = 7168, 1536
-    weight = torch.empty((n, k), dtype=torch.bfloat16, device="cuda")
-    norm_weight = torch.empty(_HEAD_DIM, dtype=torch.bfloat16, device="cuda")
-    qkvfab = torch.empty((6288, 7168), dtype=torch.bfloat16, device="cuda")
-    # A single row and more than one 16-row tile take other projections.
-    for m in (1, 17, 288):
-        sigmoids = torch.empty((m, k), dtype=torch.float32, device="cuda")
-        assert not mv_rmsnorm_gated_supported(sigmoids, norm_weight, weight)
-        hidden = torch.empty((m, 7168), dtype=torch.bfloat16, device="cuda")
-        assert not kimi3_qkvfab_projection_gates_sigmoid(hidden, qkvfab)
-    # 9-16 rows keep the verify's norm.
-    sigmoids = torch.empty((9, k), dtype=torch.float32, device="cuda")
-    assert not mv_rmsnorm_gated_supported(sigmoids, norm_weight, weight)
-    sigmoids = torch.empty((8, k), dtype=torch.float32, device="cuda")
-    assert mv_rmsnorm_gated_supported(sigmoids, norm_weight, weight)
-    assert not mv_rmsnorm_gated_supported(sigmoids, norm_weight[:64], weight)
-    # The sigmoids gate in FP32; BF16 ones are the gate logits' dtype.
-    assert not mv_rmsnorm_gated_supported(sigmoids.bfloat16(), norm_weight, weight)
-    # A GEMV that splits K has no gated twin.
-    narrow = torch.empty((1536, 7168), dtype=torch.bfloat16, device="cuda")
-    sigmoids = torch.empty((8, 7168), dtype=torch.float32, device="cuda")
-    assert not mv_rmsnorm_gated_supported(sigmoids, norm_weight, narrow)

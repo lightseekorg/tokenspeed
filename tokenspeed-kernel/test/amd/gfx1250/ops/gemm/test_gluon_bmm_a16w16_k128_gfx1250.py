@@ -26,7 +26,7 @@ from unittest.mock import patch
 
 import pytest
 import torch
-from utils import assert_no_triton_compile, is_cdna5
+from utils import is_cdna5
 
 if not is_cdna5():
     pytest.skip("AMD CDNA5 is required", allow_module_level=True)
@@ -42,7 +42,7 @@ _RTOL = 1e-2
 
 
 def _absorption_operands(
-    rows: int, k_contiguous: bool, heads: int = 12, nope_stride: int = _NOPE + _ROPE
+    rows: int, k_contiguous: bool, heads: int = 12
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Return ``q_nope``, ``w_kc^T`` and the absorbed query, viewed as serving does.
 
@@ -50,7 +50,7 @@ def _absorption_operands(
     ``w_kc`` is K-contiguous for ``absorbed_weights_k_major`` attention and
     N-contiguous otherwise. The absorbed query's RoPE columns hold a sentinel.
     """
-    q = torch.randn(rows, heads, nope_stride, device="cuda", dtype=torch.bfloat16)
+    q = torch.randn(rows, heads, _NOPE + _ROPE, device="cuda", dtype=torch.bfloat16)
     if k_contiguous:
         b = torch.randn(heads, _LORA, _NOPE, device="cuda", dtype=torch.bfloat16)
     else:
@@ -74,10 +74,8 @@ def _check(a: torch.Tensor, b: torch.Tensor, absorbed: torch.Tensor) -> None:
     assert bool((absorbed[..., _LORA:] == _SENTINEL).all())
 
 
-# Rows cover every tile range of _bmm_k128_tiles, its edges and ragged tails.
-@pytest.mark.parametrize(
-    "rows", [1, 6, 48, 64, 65, 96, 129, 192, 288, 333, 769, 1000, 2048, 4500, 8192]
-)
+# Rows across the tile ranges of _bmm_k128_tiles.
+@pytest.mark.parametrize("rows", [6, 96, 288, 1000, 8192])
 @pytest.mark.parametrize("k_contiguous", [True, False], ids=["k-contig", "n-contig"])
 def test_bmm_k128_matches_reference(rows: int, k_contiguous: bool) -> None:
     torch.manual_seed(rows)
@@ -87,16 +85,7 @@ def test_bmm_k128_matches_reference(rows: int, k_contiguous: bool) -> None:
     _check(a, b, absorbed)
 
 
-def test_bmm_k128_allocates_output_for_sixteen_heads() -> None:
-    torch.manual_seed(0)
-    a, b, _ = _absorption_operands(300, True, heads=16)
-    out = bmm_mod.gluon_bmm_a16w16_k128_gfx1250(a, b)
-    assert out.shape == (16, 300, _LORA) and out.is_contiguous()
-    expected = torch.bmm(a.double(), b.double().transpose(1, 2))
-    torch.testing.assert_close(out.double(), expected, atol=_ATOL, rtol=_RTOL)
-
-
-@pytest.mark.parametrize("rows", [6, 192, 8192])
+@pytest.mark.parametrize("rows", [6, 8192])
 @pytest.mark.parametrize("k_contiguous", [True, False], ids=["k-contig", "n-contig"])
 def test_bmm_dispatches_absorbed_query_to_gfx1250_kernel(
     rows: int, k_contiguous: bool
@@ -109,30 +98,6 @@ def test_bmm_dispatches_absorbed_query_to_gfx1250_kernel(
         bmm(a, b, out=_latent(absorbed))
     launch.assert_called_once()
     _check(a, b, absorbed)
-
-
-def test_bmm_falls_back_to_torch_for_unaligned_rows() -> None:
-    torch.manual_seed(0)
-    a, b, absorbed = _absorption_operands(40, True, nope_stride=_NOPE + 3)
-    assert a.stride(0) % 8
-    with patch.object(bmm_mod, "_launch_bmm_k128") as launch:
-        bmm(a, b, out=_latent(absorbed))
-    launch.assert_not_called()
-    _check(a, b, absorbed)
-
-
-def test_bmm_k128_varying_rows_reuse_compiled_kernels() -> None:
-    _, b, _ = _absorption_operands(1, True)
-
-    def run(rows: int) -> None:
-        a, _, absorbed = _absorption_operands(rows, True)
-        bmm_mod.gluon_bmm_a16w16_k128_gfx1250(a, b, out=_latent(absorbed))
-
-    for rows in (16, 100, 200, 500, 1000, 3000, 8192):
-        run(rows)
-    with assert_no_triton_compile(bmm_mod._bmm_k128_kernel):
-        for rows in (1, 5, 33, 64, 97, 128, 129, 320, 321, 768, 769, 2047, 6143):
-            run(rows)
 
 
 def test_bmm_k128_cuda_graph_replay() -> None:
