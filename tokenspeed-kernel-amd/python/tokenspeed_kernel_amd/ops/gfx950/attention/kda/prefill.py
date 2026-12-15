@@ -69,7 +69,7 @@ import itertools
 from typing import NamedTuple
 
 import torch
-from tokenspeed_kernel_amd._triton import compile_ahead, gl, gluon
+from tokenspeed_kernel_amd._triton import compile_ahead, gl, gluon, triton
 
 _CHUNK_SIZE = 64
 _SUBCHUNK_SIZE = 16
@@ -217,13 +217,20 @@ def _conv_tile(
     row_layout: gl.constexpr = gl.SliceLayout(1, rows)
     band = gl.arange(0, NB, layout=gl.SliceLayout(1, row_layout))[:, None]
     col = gl.arange(0, D, layout=gl.SliceLayout(0, row_layout))[None, :]
-    taps_layout: gl.constexpr = gl.BlockedLayout([2, WIDTH], [64, 1], [1, NB], [1, 0])
-    tap_index = gl.arange(0, WIDTH, layout=gl.SliceLayout(0, taps_layout))[None, :]
+    TAP_COLUMNS: gl.constexpr = triton.next_power_of_2(WIDTH)
+    taps_layout: gl.constexpr = gl.BlockedLayout(
+        [2, TAP_COLUMNS], [64, 1], [1, NB], [1, 0]
+    )
+    tap_index = gl.arange(0, TAP_COLUMNS, layout=gl.SliceLayout(0, taps_layout))[
+        None, :
+    ]
     taps = gl.load(
         weight
         + (channel + gl.arange(0, D, layout=gl.SliceLayout(1, taps_layout)))[:, None]
         * weight_strides[0]
-        + tap_index * weight_strides[1]
+        + tap_index * weight_strides[1],
+        mask=tap_index < WIDTH,
+        other=0.0,
     ).to(gl.float32)
     tap = ()
     for j in gl.static_range(WIDTH):
@@ -233,25 +240,32 @@ def _conv_tile(
     # Buffer offsets are unsigned, so they start at the earliest input read.
     lead = gl.minimum(token0, WIDTH - 1)
     x -= lead.to(gl.int64) * x_stride
-    inputs = ()
-    for i in gl.static_range(BC + WIDTH - 1):
-        source = band * BC + i - (WIDTH - 1)
-        value = cdna4.buffer_load(
-            x,
-            (source + lead) * x_stride + col,
-            mask=(source + token0 >= 0) & (source < rows_left),
-        )
-        if i < WIDTH - 1:
-            before = source + token0 < 0
-            old = gl.load(
-                window
-                + (channel + col) * window_strides[0]
-                + (WIDTH - 1 + token0 + source) * window_strides[1],
-                mask=before & history,
-                other=0.0,
+    # Full chunks after the first have every row and tap in the packed input.
+    if (token0 > 0) & (rows_left >= NB * BC):
+        inputs = ()
+        for i in gl.static_range(BC + WIDTH - 1):
+            offsets = (band * BC + i) * x_stride + col
+            inputs = inputs + (cdna4.buffer_load(x, offsets),)
+    else:
+        inputs = ()
+        for i in gl.static_range(BC + WIDTH - 1):
+            source = band * BC + i - (WIDTH - 1)
+            value = cdna4.buffer_load(
+                x,
+                (source + lead) * x_stride + col,
+                mask=(source + token0 >= 0) & (source < rows_left),
             )
-            value = gl.where(before, old, value)
-        inputs = inputs + (value,)
+            if i < WIDTH - 1:
+                before = source + token0 < 0
+                old = gl.load(
+                    window
+                    + (channel + col) * window_strides[0]
+                    + (WIDTH - 1 + token0 + source) * window_strides[1],
+                    mask=before & history,
+                    other=0.0,
+                )
+                value = gl.where(before, old, value)
+            inputs = inputs + (value,)
 
     row = gl.arange(0, BC, layout=gl.SliceLayout(0, gl.SliceLayout(2, rows)))
     row = row[None, :, None]
@@ -584,12 +598,16 @@ def gluon_kda_paged_prefill_prepare_gfx950(
     k_f = k_tile.to(gl.float32)
     k_f = k_f * gl.rsqrt(gl.sum(k_f * k_f, axis=2) + 1e-6)[:, :, None]
     k_cols = k_f * fall
-    cdna4.buffer_store(
-        (k_cols * to_last).to(kg.dtype.element_ty),
-        kg + tile_base,
-        tile_offsets,
-        mask=tile_mask,
+    # A chunk's gated keys are contiguous along the walk's MFMA reduction.
+    kg_tile = gl.reshape(
+        gl.where(tile_mask, k_cols * to_last, 0).to(kg.dtype.element_ty), [BT, D]
     )
+    kg_layout: gl.constexpr = gl.BlockedLayout([1, 8], [8, 8], [NW, 1], [1, 0])
+    kg_tile = gl.convert_layout(gl.permute(kg_tile, [1, 0]), kg_layout)
+    kg_rows = gl.arange(0, D, layout=gl.SliceLayout(1, kg_layout))[:, None]
+    kg_cols = gl.arange(0, BT, layout=gl.SliceLayout(0, kg_layout))[None, :]
+    kg_plane = ((begin // BT + sequence + local_chunk) * H + head).to(gl.int64)
+    cdna4.buffer_store(kg_tile, kg + kg_plane * (D * BT), kg_rows * BT + kg_cols)
     lifted = gl.allocate_shared_memory(gl.bfloat16, [BT, D], rhs_layout)
     lifted.store(gl.reshape(k_cols.to(gl.bfloat16), [BT, D]))
     k_rows = k_f * rise
@@ -816,8 +834,11 @@ def _walk_issue(
     cdna4.async_copy.buffer_load_to_shared(
         w_ring.index(slot), w + key_base, key_offsets, mask=key_mask, other=0.0
     )
+    kg_copy: gl.constexpr = _walk_copy_layout(K, BT, NW)
+    kg_rows = gl.arange(0, K, layout=gl.SliceLayout(1, kg_copy))[:, None]
+    kg_cols = gl.arange(0, BT, layout=gl.SliceLayout(0, kg_copy))[None, :]
     cdna4.async_copy.buffer_load_to_shared(
-        kg_ring.index(slot), kg + key_base, key_offsets, mask=key_mask, other=0.0
+        kg_ring.index(slot), kg + decay_row.to(gl.int64) * BT, kg_rows * BT + kg_cols
     )
     if WRITE_OUTPUT:
         cdna4.async_copy.buffer_load_to_shared(
@@ -833,9 +854,11 @@ def _walk_issue(
             mask=a_rows[:, None] < rows_left,
             other=0.0,
         )
-    u_copy: gl.constexpr = _walk_copy_layout(BT, BV, NW)
+    # Transfer rows above V have no input U values.
+    U_WIDTH: gl.constexpr = min(BV, V)
+    u_copy: gl.constexpr = _walk_copy_layout(BT, U_WIDTH, NW)
     u_rows = gl.arange(0, BT, layout=gl.SliceLayout(1, u_copy))
-    u_cols = gl.arange(0, BV, layout=gl.SliceLayout(0, u_copy))
+    u_cols = gl.arange(0, U_WIDTH, layout=gl.SliceLayout(0, u_copy))
     if BV > V or not WRITE_OUTPUT:
         # Summary blocks hold transfer rows past V, which read no U.
         u_mask = (u_rows[:, None] < rows_left) & (u_cols[None, :] < V - value0)
@@ -923,13 +946,13 @@ def _walk_chunks(
     w_ring = gl.allocate_shared_memory(
         gl.bfloat16, [2, BT, K], _walk_ring_layout(BT, K, 4)
     )
-    # Transposed reads (W, U, Qg, Aqk) want a 4-element pad; Kg's plain
-    # B-operand reads want 16.
+    # The operand tiles use a four-element pad for their transposed LDS reads.
     kg_ring = gl.allocate_shared_memory(
-        gl.bfloat16, [2, BT, K], _walk_ring_layout(BT, K, 16)
+        gl.bfloat16, [2, K, BT], _walk_ring_layout(K, BT, 4)
     )
+    U_WIDTH: gl.constexpr = min(BV, V)
     u_ring = gl.allocate_shared_memory(
-        gl.bfloat16, [2, BT, BV], _walk_ring_layout(BT, BV, 4)
+        gl.bfloat16, [2, BT, U_WIDTH], _walk_ring_layout(BT, U_WIDTH, 4)
     )
     if WRITE_OUTPUT:
         q_ring = gl.allocate_shared_memory(
@@ -949,6 +972,7 @@ def _walk_chunks(
     out_cols = gl.arange(0, BV, layout=gl.SliceLayout(0, out_layout))
     value_base = (begin * H + head) * V
     decay_base = _decay_row(begin, sequence, head, H, K, BT)
+    kg += decay_base.to(gl.int64) * BT
 
     if chunk_lo < chunk_hi:
         _walk_issue(
@@ -1019,6 +1043,14 @@ def _walk_chunks(
         w_t = w_ring.index(slot).permute([1, 0]).load(b_op)
         zero = gl.zeros([BV, BT], gl.float32, state_layout)
         u_t = u_ring.index(slot).permute([1, 0]).load(state_layout)
+        if BV > V:
+            # Restore zero transfer rows in their MFMA register ownership.
+            upper = gl.zeros([V, BT], gl.bfloat16, state_layout)
+            u_t = gl.convert_layout(
+                gl.reshape(gl.permute(gl.join(u_t, upper), [2, 0, 1]), [BV, BT]),
+                state_layout,
+                assert_trivial=True,
+            )
         v = (u_t.to(gl.float32) - cdna4.mfma(state_a, w_t, zero)).to(gl.bfloat16)
         v_a = gl.convert_layout(v, a_op)
         if WRITE_OUTPUT:
@@ -1039,7 +1071,7 @@ def _walk_chunks(
                 (token0 + out_rows[:, None]) * (H * V) + value0 + out_cols[None, :],
                 mask=out_rows[:, None] < length - token0,
             )
-        kg_tile = kg_ring.index(slot).load(b_op)
+        kg_tile = kg_ring.index(slot).permute([1, 0]).load(b_op)
         chunk_decay = (
             d_ring.index(slot).slice(0, K).load(gl.SliceLayout(0, state_layout))
         )
@@ -1581,7 +1613,14 @@ def launch_gluon_kda_paged_prefill_gfx950(
 
     qg = torch.empty(q.shape, device=q.device, dtype=torch.bfloat16)
     w = torch.empty(k.shape, device=q.device, dtype=torch.bfloat16)
-    kg = torch.empty(k.shape, device=q.device, dtype=torch.bfloat16)
+    kg = torch.empty(
+        total_tokens // chunk_size + 2 * num_sequences,
+        heads,
+        key_dim,
+        chunk_size,
+        device=q.device,
+        dtype=torch.bfloat16,
+    )
     u = torch.empty(v.shape, device=q.device, dtype=torch.bfloat16)
     aqk = torch.empty(
         total_tokens, heads, chunk_size, device=q.device, dtype=torch.bfloat16
@@ -1779,11 +1818,16 @@ def _launch_state_walk(
     # while that still fits on the CUs.
     summary_blocks = (value_dim + key_dim, (value_dim + key_dim) // 2)
     unsplit_blocks = (32, 64, value_dim)
+    narrow_tail_geometry = (
+        output.dtype == torch.bfloat16 and heads == 16 and key_dim == value_dim == 128
+    )
 
     if warm_variants:
         entry = torch.empty(1, dtype=torch.float32, device=initial_state.device)
         transfer = torch.empty(1, dtype=torch.bfloat16, device=initial_state.device)
         walks = [(block, False) for block in unsplit_blocks]
+        if narrow_tail_geometry:
+            walks.append((16, False))
         walks += [(block, True) for block in (value_dim // 2, value_dim)]
         for (block, split), stores in itertools.product(walks, (False, True)):
             compile_ahead(
@@ -1846,6 +1890,13 @@ def _launch_state_walk(
         )
 
     if groups == 1:
+        if (
+            narrow_tail_geometry
+            and num_sequences == 1
+            and 8 <= chunks_per_sequence <= 14
+        ):
+            # Two waves per program retain the narrow walk's load vectorization.
+            unsplit_blocks = (16, *unsplit_blocks)
         # The narrowest row block that still keeps every program on its own
         # CU, with a warp per 16 rows.
         block = next(

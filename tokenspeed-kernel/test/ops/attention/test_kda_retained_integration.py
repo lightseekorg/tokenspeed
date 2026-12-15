@@ -1447,9 +1447,11 @@ def test_retained_commit_does_not_specialize_dynamic_metadata(contiguous_records
             )
 
 
-def _prepare_case(window, *, state_dtype=torch.float32, contiguous_records=False):
+def _prepare_case(
+    window, *, state_dtype=torch.float32, contiguous_records=False, heads=2, capacity=8
+):
     """Build a 3-layer, 2-group retained prepare case with strided arenas and ring seeding."""
-    heads, dim, layers, capacity, slots, pages, rows = 2, 128, 3, 8, 8, 10, 9
+    dim, layers, slots, pages, rows = 128, 3, 8, 10, 9
     channels, qkv_ring_rows = 3 * heads * dim, window + 3
     groups = torch.tensor([1, 0, 1], device="cuda", dtype=torch.int32)
     # [groups, rows] views of 16-row tables, like serving's padded per-batch
@@ -1592,30 +1594,43 @@ def _prepare_case(window, *, state_dtype=torch.float32, contiguous_records=False
     return args, states, expected_states, seeding
 
 
-def _resolve_prepare():
+def _resolve_prepare(heads=2):
     prepare = kda.resolve_kda_batched_retained_prepare(
-        torch.bfloat16, num_heads=2, head_dim=128, recurrent_layout="v_major"
+        torch.bfloat16, num_heads=heads, head_dim=128, recurrent_layout="v_major"
     )
     assert prepare is not None
     return prepare
 
 
-@pytest.mark.parametrize("window", [1, 4])
+@pytest.mark.parametrize(
+    "window,heads,capacity",
+    [
+        pytest.param(1, 2, 8, id="one_token"),
+        pytest.param(4, 2, 8, id="four_tokens"),
+        pytest.param(4, 16, 16, id="gfx950_wide_prepare"),
+    ],
+)
 @pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("captured", [False, True])
 @pytest.mark.parametrize("contiguous_records", [False, True])
 def test_batched_retained_prepare_folds_private_and_overflowing_rows(
-    window, state_dtype, captured, contiguous_records
+    window, heads, capacity, state_dtype, captured, contiguous_records
 ):
+    if heads == 16 and not current_platform().is_cdna4:
+        pytest.skip("gfx950 half-tile prepare")
     args, states, expected_states, seeding = _prepare_case(
-        window, state_dtype=state_dtype, contiguous_records=contiguous_records
+        window,
+        state_dtype=state_dtype,
+        contiguous_records=contiguous_records,
+        heads=heads,
+        capacity=capacity,
     )
     rings, expected_rings, expected_snapshot, _ = seeding
     fields = ("retained_correction", "retained_key", "retained_decay")
     records = [args[name].clone() for name in fields]
     replay = args["retained_slot_state"].clone()
     initial = [x.clone() for x in states]
-    prepare = _resolve_prepare()
+    prepare = _resolve_prepare(heads)
     with _assert_cutedsl_dispatch(
         "_compile_batched_prepare", expect_dispatch=contiguous_records
     ):

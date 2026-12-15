@@ -204,17 +204,23 @@ def _conv_reference(
 
 @pytest.mark.skipif(not is_cdna4(), reason="gfx950 applies the prefill convolution")
 @pytest.mark.parametrize(
-    ("lengths", "dtype"),
+    ("lengths", "dtype", "width"),
     [
-        ([1, 2, 3, 64, 65, 130], torch.bfloat16),
-        ([1, 2, 3, 64, 65, 130], torch.float16),
-        ([1700, 1600], torch.bfloat16),
+        pytest.param([1, 2, 3, 64, 65, 130], torch.bfloat16, 4, id="chunk_edges"),
+        pytest.param(
+            [1, 2, 3, 64, 65, 130], torch.float16, 4, id="chunk_edges_float16"
+        ),
+        pytest.param([1700, 1600], torch.bfloat16, 4, id="time_split"),
+        pytest.param([128, 130], torch.bfloat16, 2, id="interior_two_taps"),
+        pytest.param([128, 130], torch.bfloat16, 3, id="interior_three_taps"),
+        pytest.param([128, 130], torch.bfloat16, 5, id="interior_five_taps"),
     ],
-    ids=["chunk_edges", "chunk_edges_float16", "time_split"],
 )
-def test_kda_prefill_applies_conv(lengths: list[int], dtype: torch.dtype) -> None:
+def test_kda_prefill_applies_conv(
+    lengths: list[int], dtype: torch.dtype, width: int
+) -> None:
     torch.manual_seed(47)
-    heads, dim, width = 2, 128, 4
+    heads, dim = 2, 128
     channels = 3 * heads * dim
     sequences = len(lengths)
     total_tokens = sum(lengths)
@@ -442,6 +448,52 @@ def test_kda_prefill_stores_state_checkpoints(lengths, every, slow_decay) -> Non
             )
             row += 1
     assert row == checkpoints.states.shape[0]
+
+
+@pytest.mark.skipif(
+    not is_cdna4(), reason="gfx950 uses full-width time-group summaries"
+)
+def test_kda_prefill_wide_summary_with_partial_chunks_matches_head_slices() -> None:
+    # The TP4-shaped capacity groups value and transfer rows in one summary
+    # block. Two-head slices use separate blocks for those rows. Each sequence
+    # has a partial last chunk and the second sequence follows the first in memory.
+    heads, every = 16, 1024
+    lengths = [8177, 15]
+    inputs = _inputs(lengths, heads, seed=67, slow_decay=False)
+    checkpoints = _checkpoint_plan(lengths, every, heads, torch.float32)
+    output, state = launch_kda_prefill(
+        **inputs,
+        lower_bound=-5.0,
+        capacity=_prefill.PrefillCapacity(sum(lengths), len(lengths)),
+        checkpoints=checkpoints,
+    )
+
+    expected_outputs, expected_states, expected_checkpoints = [], [], []
+    for start in range(0, heads, 2):
+        end = start + 2
+        part = dict(inputs)
+        for name in ("q", "k", "v", "g_raw", "beta_logits"):
+            part[name] = inputs[name][:, :, start:end]
+        for name in ("A_log", "dt_bias"):
+            part[name] = inputs[name][start:end]
+        part["initial_state"] = inputs["initial_state"][:, start:end]
+        slices = _checkpoint_plan(lengths, every, 2, torch.float32)
+        out, final_state = launch_kda_prefill(
+            **part, lower_bound=-5.0, capacity=None, checkpoints=slices
+        )
+        expected_outputs.append(out)
+        expected_states.append(final_state)
+        expected_checkpoints.append(slices.states)
+
+    torch.testing.assert_close(
+        output.float(), torch.cat(expected_outputs, dim=2).float(), atol=2e-3, rtol=2e-2
+    )
+    torch.testing.assert_close(
+        state, torch.cat(expected_states, dim=1), atol=4e-3, rtol=2e-2
+    )
+    torch.testing.assert_close(
+        checkpoints.states, torch.cat(expected_checkpoints, dim=1), atol=4e-3, rtol=2e-2
+    )
 
 
 @pytest.mark.skipif(not is_cdna4(), reason="gfx950 stores in-scan checkpoints")
@@ -691,3 +743,93 @@ def test_kda_prefill_capacity_graph_replays_the_fused_conv() -> None:
                 final_state[: len(live)], expected_state, atol=4e-3, rtol=2e-2
             )
             torch.testing.assert_close(replayed_windows, windows, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not is_cdna4(), reason="gfx950 narrows the unsplit prefill walk")
+def test_kda_prefill_narrow_tail_capacity_graph_and_dispatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    heads, capacity_rows, every = 16, 848, 64
+    prefill_options = dict(lower_bound=-5.0, capacity=None, checkpoints=None)
+    launch_kda_prefill(
+        **_inputs([64], heads, seed=109, slow_decay=False),
+        **prefill_options,
+        warm_variants=True,
+    )
+    walk = _prefill.gluon_kda_paged_prefill_state_walk_gfx950
+    widths = []
+
+    class RecordWalk:
+        def __getitem__(self, grid):
+            def run(*args, **options):
+                widths.append(options["BV"])
+                return walk[grid](*args, **options)
+
+            return run
+
+    monkeypatch.setattr(
+        _prefill, "gluon_kda_paged_prefill_state_walk_gfx950", RecordWalk()
+    )
+    capacity = _prefill.PrefillCapacity(capacity_rows, 1)
+    static = _inputs([capacity_rows], heads, seed=110, slow_decay=False)
+    checkpoints = _checkpoint_plan([capacity_rows], every, heads, torch.float32)
+    launch = dict(
+        static,
+        lower_bound=-5.0,
+        capacity=capacity,
+        cu_seqlens_cpu=None,
+        checkpoints=checkpoints,
+    )
+    cus = torch.cuda.get_device_properties(
+        torch.cuda.current_device()
+    ).multi_processor_count
+    expected_width = 16 if cus >= 128 else 32
+    with assert_no_triton_compile(walk):
+        launch_kda_prefill(**launch)
+    assert widths[-1] == expected_width
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out, final_state = launch_kda_prefill(**launch)
+    assert widths[-1] == expected_width
+
+    for tokens in (848, 803, 512, 128):
+        static["cu_seqlens"][1] = tokens
+        checkpoints.starts[1] = tokens // every
+        graph.replay()
+
+        reference = dict(static)
+        for name in ("q", "k", "v", "g_raw", "beta_logits"):
+            reference[name] = static[name][:, :tokens]
+        reference["cu_seqlens_cpu"] = torch.tensor([0, tokens], dtype=torch.int64)
+        expected_checkpoints = _checkpoint_plan([tokens], every, heads, torch.float32)
+        with monkeypatch.context() as options:
+            options.setattr(_prefill, "_num_cus", lambda _: 64)
+            expected_out, expected_state = launch_kda_prefill(
+                **reference,
+                lower_bound=-5.0,
+                capacity=None,
+                checkpoints=expected_checkpoints,
+            )
+        assert widths[-1] == 32
+        for actual, expected in (
+            (out[:, :tokens], expected_out),
+            (final_state, expected_state),
+            (checkpoints.states[: tokens // every], expected_checkpoints.states),
+        ):
+            assert torch.equal(
+                actual.contiguous().view(torch.uint8),
+                expected.contiguous().view(torch.uint8),
+            )
+
+    for lengths, expected in (
+        ([448], 32),
+        ([449], expected_width),
+        ([896], expected_width),
+        ([897], 32),
+        ([424, 424], 32),
+    ):
+        launch_kda_prefill(
+            **_inputs(lengths, heads, seed=111, slow_decay=False), **prefill_options
+        )
+        assert widths[-1] == expected

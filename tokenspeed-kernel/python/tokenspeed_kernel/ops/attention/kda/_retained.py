@@ -601,6 +601,17 @@ def batched_prepare(
     from tokenspeed_kernel.ops.attention.kda._triton import retained
 
     keys = triton.next_power_of_2(head_dim)
+    wide_tiles = (
+        platform.is_cdna4
+        and 4 <= batch <= 16
+        and num_heads == 16
+        and head_dim == 128
+        and draft_token_num == 4
+        and history_capacity in (16, 32)
+        and conv_state_dtype == torch.bfloat16
+        and all(record.stride(-1) == 1 for record in records)
+    )
+    rows = 32 if wide_tiles else min(keys, max(1, 2048 // keys))
     retained.retained_batched_prepare_kernel[(layers, batch, splits)](
         descriptors,
         group_indices,
@@ -627,8 +638,10 @@ def batched_prepare(
         HEADS=num_heads,
         DIM=head_dim,
         KEYS=keys,
-        ROWS=min(triton.next_power_of_2(head_dim), max(1, 2048 // keys)),
+        ROWS=rows,
         SEED_BLOCK=512,
+        RECORDS_PER_STEP=2 if wide_tiles else 8,
+        SKIP_STEADY_ROWS=wide_tiles,
         num_warps=4,
     )
 
