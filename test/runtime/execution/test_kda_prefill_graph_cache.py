@@ -22,12 +22,16 @@
 
 import os
 import sys
+import time
+from contextlib import contextmanager
+from threading import Timer
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
 import pytest
 import torch
+from tokenspeed_kernel._triton import tl, triton
 
 from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
@@ -1583,6 +1587,32 @@ def kimi_host_cache():
         handle.shutdown_cache()
 
 
+@triton.jit
+def _wait_for_host_release(flag):
+    while tl.load(flag, volatile=True) == 0:
+        pass
+
+
+@contextmanager
+def _hold_load_stream(stream):
+    """Keep the stream pending until the host has submitted replay."""
+    # Mapped host memory lets the host release even a stalled device stream.
+    flag = torch.zeros(1, dtype=torch.int32, pin_memory=True)
+    with torch.cuda.stream(stream):
+        _wait_for_host_release[(1,)](flag, num_warps=1)
+    # A replay that incorrectly blocks on the held load must fail and drain.
+    watchdog = Timer(30, flag.fill_, args=(1,))
+    watchdog.start()
+    try:
+        yield
+        assert flag.item() == 0, "replay blocked on the held load stream"
+    finally:
+        watchdog.cancel()
+        watchdog.join()
+        flag.fill_(1)
+        stream.synchronize()
+
+
 @pytest.mark.parametrize(
     ("tracker_at_capture", "declared"), [(True, True), (False, True), (True, False)]
 )
@@ -1646,31 +1676,35 @@ def test_a_replay_writes_a_loaded_tail_page_after_the_load(
 
     group = cache.groups.index("full_attention")
     pool.arena.zero_blocks({"full_attention": np.asarray([page])})
-    with torch.cuda.stream(cache.executor.load_stream):
-        torch.cuda._sleep(200_000_000)
-    cache.handle.execute(
-        cache.ts.ExecutionPlan(),
-        None,
-        cache_ops=[cache.LoadBackOp(3, [group], 1, page)],
-    )
+    replay_done = torch.cuda.Event()
     kimi_pool_class = type(pool)
-    if not declared:
+    with _hold_load_stream(cache.executor.load_stream):
+        cache.handle.execute(
+            cache.ts.ExecutionPlan(),
+            None,
+            cache_ops=[cache.LoadBackOp(3, [group], 1, page)],
+        )
+        if not declared:
 
-        class Undeclared(kimi_pool_class):
-            pass
+            class Undeclared(kimi_pool_class):
+                pass
 
-        pool.__class__ = Undeclared
-    try:
-        # Under inference mode, as the forward step replays.
-        with maybe_inference_mode():
-            result = owner.replay(
-                cache.ctx,
-                torch.ones(_BUCKET, dtype=torch.int64),
-                buckets=(_BUCKET, None),
-            )
-    finally:
-        pool.__class__ = kimi_pool_class
-    assert not cache.executor.load_stream.query()
+            pool.__class__ = Undeclared
+        try:
+            # Under inference mode, as the forward step replays.
+            with maybe_inference_mode():
+                result = owner.replay(
+                    cache.ctx,
+                    torch.ones(_BUCKET, dtype=torch.int64),
+                    buckets=(_BUCKET, None),
+                )
+        finally:
+            pool.__class__ = kimi_pool_class
+        replay_done.record()
+        # Hold briefly so an unfenced replay would complete before the load runs.
+        time.sleep(0.01)
+        assert not cache.executor.load_stream.query()
+        assert not replay_done.query()
     torch.cuda.synchronize()
     assert [int(ack.op_id) for ack in cache.handle.poll_cache_results()] == [3]
     assert torch.equal(result, hidden * 2)
@@ -1744,22 +1778,26 @@ def test_an_inline_kda_replay_reads_a_loaded_state_after_the_load(kimi_host_cach
         leaf._prefill_graph_enabled = inline_kda
         leaf.forward_metadata = metadata("cuda", page)
         pool.arena.zero_blocks({group_id: np.asarray([page])})
-        with torch.cuda.stream(cache.executor.load_stream):
-            torch.cuda._sleep(200_000_000)
-        cache.handle.execute(
-            cache.ts.ExecutionPlan(),
-            None,
-            cache_ops=[
-                cache.LoadBackOp(op_id, [cache.groups.index(group_id)], 1, page)
-            ],
-        )
-        with maybe_inference_mode():
-            results[inline_kda] = owner.replay(
-                cache.ctx,
-                torch.ones(_BUCKET, dtype=torch.int64),
-                buckets=(_BUCKET, None),
-            ).clone()
-        assert not cache.executor.load_stream.query()
+        replay_done = torch.cuda.Event()
+        with _hold_load_stream(cache.executor.load_stream):
+            cache.handle.execute(
+                cache.ts.ExecutionPlan(),
+                None,
+                cache_ops=[
+                    cache.LoadBackOp(op_id, [cache.groups.index(group_id)], 1, page)
+                ],
+            )
+            with maybe_inference_mode():
+                results[inline_kda] = owner.replay(
+                    cache.ctx,
+                    torch.ones(_BUCKET, dtype=torch.int64),
+                    buckets=(_BUCKET, None),
+                ).clone()
+            replay_done.record()
+            # Hold briefly so an unfenced replay would complete before the load runs.
+            time.sleep(0.01)
+            assert not cache.executor.load_stream.query()
+            assert not replay_done.query()
         torch.cuda.synchronize()
         assert [int(ack.op_id) for ack in cache.handle.poll_cache_results()] == [op_id]
     expected = (value * 2 + host_state.reshape(-1)[: value.numel()].view_as(value)) * 3
