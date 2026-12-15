@@ -137,6 +137,9 @@ _DENSE_MID_M_NARROW_TILE_MAX_M = 128
 # The K3.1 TP8 DSpark draft fc, as (N, K), has 140 K tiles, whose unrolled
 # code would not fit the instruction cache, so it loops over them instead.
 _DENSE_ROLLED_K_WEIGHTS = frozenset({(896, 35840)})
+# Past this many K tiles a program, a launch that does not say loops over
+# them, for the same reason.
+_DENSE_UNROLLED_MAX_K_TILES = 64
 # The K3.1 TP8 layer 0 dense MLP gate/up, as (N, K), is wider than
 # _DENSE_M64_MAX_N. Through _K3_DENSE_GATE_UP_MAX_M rows the decode entry
 # runs it on these tiles, one K split, XCD-ordered. K is summed in another
@@ -1222,7 +1225,7 @@ def _launch_wmma_tdm_dense_tiles(
     partitioned: bool = False,
     silu_and_mul_out: torch.Tensor | None = None,
     sigmoid_columns: tuple[torch.Tensor, int] | None = None,
-    rolled_k: bool = False,
+    rolled_k: bool | None = None,
     index_key: IndexKeyWrite | None = None,
     index_query: IndexQueryPack | None = None,
     tile_launch=None,
@@ -1252,7 +1255,8 @@ def _launch_wmma_tdm_dense_tiles(
     of the stored product's columns ``[start, start + W)`` in the FP32
     ``[M, W]`` ``sigmoids``, and needs one K split of one product.
     ``rolled_k`` loops over the K tiles instead of unrolling them, on the
-    same sums.
+    same sums; unset, a program with more than
+    ``_DENSE_UNROLLED_MAX_K_TILES`` K tiles loops.
     ``index_key`` makes its write in the split-K reduction of one product, so
     it needs more than one K split; ``index_query`` packs in the epilogue of
     one unsplit product.
@@ -1326,6 +1330,8 @@ def _launch_wmma_tdm_dense_tiles(
                 "without another epilogue"
             )
         query_args = _index_query_args(index_query, m, n, block_n)
+    if rolled_k is None:
+        rolled_k = k_tiles // split_k > _DENSE_UNROLLED_MAX_K_TILES
     num_buffers = _dense_num_buffers(
         num_buffers,
         k_tiles // split_k,

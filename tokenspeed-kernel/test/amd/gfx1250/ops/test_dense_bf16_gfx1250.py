@@ -427,9 +427,24 @@ def test_dense_rolled_k_keeps_the_bits(m, n, k):
         split_k=1,
         num_buffers=num_buffers,
         num_xcds=8,
+        rolled_k=False,
     )
     assert torch.equal(gluon_wmma_tdm_dense_gfx1250(a, b, split_k=None), unrolled)
     torch.testing.assert_close(unrolled, a @ b.T, atol=1e-2, rtol=1e-2)
+
+
+# Prefill batches of the draft fc reach the dense tiles through the general
+# GEMM, split along K at 640 rows and unsplit at 3072; both loop over K.
+@pytest.mark.parametrize("n,k", sorted(_DENSE_ROLLED_K_WEIGHTS))
+@pytest.mark.parametrize("m", [640, 3072])
+def test_dense_deep_k_prefill_rows_match_torch(m, n, k):
+    from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import gluon_mm_a16w16_gfx1250
+
+    torch.manual_seed(m + n)
+    a = torch.randn(m, k, device="cuda", dtype=torch.bfloat16) / k**0.5
+    b = torch.randn(n, k, device="cuda", dtype=torch.bfloat16)
+    out = gluon_mm_a16w16_gfx1250(a, b, torch.bfloat16)
+    torch.testing.assert_close(out, a @ b.T, atol=1e-2, rtol=1e-2)
 
 
 # K3.1's c48 decode projections loop over their K tiles at c48's rows and
