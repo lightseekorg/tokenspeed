@@ -321,32 +321,36 @@ NUMA balancing enabled, ROCm keeps `hipHostMalloc`: NUMA balancing migrates
 registered pages, and every migration suspends the process's GPU queues (see
 the server configuration's "Scheduler and memory" section).
 
-An L2 buffer retains a 4 KiB-aligned tensor view when the Disk tier requires
-direct I/O alignment, or on NVIDIA CUDA with the native allocator and
-`pinned_use_cuda_host_register:True`.
-Allocation and the executor's pinned reservation derive their padding from the
-same alignment constant. Other allocation policies and the snapshot pool retain
-their original allocation sizes. Ratio and explicit L2 sizes may lose whole
-LCM blocks to fit alignment padding in their original pinned reservation, when
-at least one block remains. Ratio sizing is also capped to every rank's Host
-memory share; an explicit size that exceeds the Host memory budget is refused.
-When the buffer is aligned, block alignment must divide its 4 KiB alignment;
-unsupported alignments are rejected before allocation.
-Ranks agree on the resulting block count before allocation. In the default
-path, tensor ownership and asynchronous-copy lifetime tracking remain with PyTorch.
+With the PyTorch allocator, L2 retains a 4 KiB-aligned tensor view when
+the Disk tier requires direct I/O alignment or when NVIDIA CUDA uses the
+native allocator with `pinned_use_cuda_host_register:True`. The allocation
+and its pinned reservation use the same alignment padding. The retraction
+snapshot needs no such padding. Block alignment must divide 4 KiB for
+aligned buffers. PyTorch owns the tensors and tracks asynchronous copies.
 
-NVIDIA L2 may instead use an explicitly configured registration chunk size.
-Its dedicated anonymous mapping remains continuous and OS-page aligned; chunks
-change registration calls only, never cache geometry or pointers. The pinned
-budget uses the page-rounded payload rather than PyTorch allocator buckets.
-Registration proceeds sequentially within each worker and concurrently across
-workers unless node-local serialization is requested. Tensor storage retains
-the mapping through all views; its owner waits for the allocating worker's
-CUDA device before unregistering and unmapping. A failed registration rolls
-back completed chunks. If CUDA refuses cleanup, the mapping is retained
-rather than unmapped while potentially in use. Snapshot and slot-state pools
-continue to use PyTorch. These buffers are owned and used by one worker's
-CUDA device; they must not be submitted to another device.
+Both ratio and explicit L2 sizes may lose whole LCM blocks to fit alignment
+padding in the original pinned reservation if at least one block remains.
+Ratio sizing also caps L2 to each rank's Host memory share. An explicit
+size that exceeds the Host memory budget is rejected. Ranks agree on the
+resulting block count before allocation.
+
+On NVIDIA, a positive registration chunk size applies to both Host L2 and
+the retraction snapshot page pool. Each pool has a separate contiguous,
+OS-page-aligned mapping. The pinned budget rounds each payload up to whole
+OS pages independently. The separate slot-state arena still uses PyTorch.
+For NUMA-bound mappings, ranks account for the NUMA and cgroup prefault
+reserves before agreeing on the L2 block count. Each allocation rechecks
+the available memory under the prefault lock.
+
+Chunks change registration calls only, never cache geometry or pointers.
+Each worker registers chunks sequentially. Workers register concurrently
+unless node-local serialization is requested, in which case both pools
+use the same registration lock. Tensor storage retains the mapping through
+all views. Its owner waits for the allocating worker's CUDA device before
+unregistering and unmapping. A failed registration rolls back completed
+chunks. If CUDA refuses cleanup, the mapping is retained
+to avoid unmapping memory still in use. Only the allocating worker's CUDA
+device may use these buffers.
 
 Registration chunks are rounded down to multiples of both the Host LCM block
 and the OS page size; the requested limit must fit at least one such unit on every rank. Ranks

@@ -4732,13 +4732,15 @@ class ServerArgs:
             "--kvstore-host-register-chunk-size",
             type=float,
             default=ServerArgs.kvstore_host_register_chunk_size,
-            help="NVIDIA L2 registration chunk size in GiB. Positive values register a "
-            "continuous mapping in sequential chunks; 0 keeps the PyTorch allocator.",
+            help="NVIDIA Host L2 and retraction snapshot registration chunk size in GiB. "
+            "Positive values register each pool in sequential chunks. "
+            "Zero keeps the PyTorch allocator.",
         )
         parser.add_argument(
             "--kvstore-host-register-serialize",
             action="store_true",
-            help="Serialize chunked L2 registration across this node's worker processes.",
+            help="Serialize chunked Host L2 and retraction snapshot registrations "
+            "across this node's worker processes.",
         )
         parser.add_argument(
             "--kvstore-size",
