@@ -417,6 +417,8 @@ decide which sets stay selected.
 `selectClosedSegments` applies to pages with up to 32 cached blocks to bound
 the cost of maintaining the sorted list of members. State groups, cached
 windows, request reclaims, and lone-request recovery use the block walk.
+If ranked selection cannot free enough space, admission reports a shared
+pool shortfall. Write-back excludes independent L1 mapped Host pools.
 The randomized comparison in `test_parent_fit_eviction.cpp` checks both
 sharded and replicated placements against that walk.
 

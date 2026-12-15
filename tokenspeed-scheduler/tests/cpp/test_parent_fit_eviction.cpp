@@ -21,6 +21,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <numeric>
@@ -78,6 +79,34 @@ protected:
         return through_fit;
     }
 };
+
+TEST(DeviceSegmentAdmissionTest, PinnedSegmentReportsSharedShortfallUntilRetrySucceeds) {
+    BlockPool device(1, {1}), host(1, {1});
+    const std::array specs{
+        CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = kPage}};
+    auto cache = MakeCoordinator(specs, kPage, device, /*enable_l3_storage=*/false, &host,
+                                 /*disk_pool=*/nullptr, /*snapshot_pool=*/nullptr,
+                                 /*stream_device_cache_to_host=*/false, /*write_back_evictions=*/true,
+                                 /*checkpoint_retention_requests=*/0);
+    ASSERT_TRUE(cache.Store().Boundaries().RanksDeviceSegments());
+    auto pin = device.AcquireBlock(0);
+    ASSERT_TRUE(pin);
+    const CacheKey key{.group_id = 0, .content_hash = ContentHash{"held"}, .page_offset = 0};
+    cache.CacheDeviceBlock(pin, key, /*logical_block_index=*/0, CacheBoundaryKind::kChunk, /*access_epoch=*/1);
+    std::vector<BlockTable> tables(1);
+
+    // A cached block passes the optimistic bound, but its owner prevents eviction.
+    ASSERT_FALSE(AdmitForTest(cache, tables, kPage));
+    EXPECT_TRUE(cache.LastAdmissionShortfall().shared);
+    EXPECT_FALSE(cache.LastAdmissionShortfall().l1_mapped_host);
+    EXPECT_EQ(tables[0].NumBlocks(), 0);
+
+    pin.reset();
+    ASSERT_TRUE(AdmitForTest(cache, tables, kPage));
+    EXPECT_FALSE(cache.LastAdmissionShortfall().shared);
+    EXPECT_FALSE(cache.LastAdmissionShortfall().l1_mapped_host);
+    cache.Free(tables);
+}
 
 // DeepSeek V4.1's layout in miniature: two cached full-history groups and two
 // replayable windows that never cache, so a prefill needs empty parents.

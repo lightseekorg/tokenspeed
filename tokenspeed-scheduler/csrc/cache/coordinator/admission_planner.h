@@ -246,7 +246,12 @@ protected:
             return true;
         }
         if (constraints.request_reclaim_candidates.empty() && useDeviceSegmentOrder()) {
-            return selectClosedSegments(block_demands, constraints, selection);
+            const bool fits = selectClosedSegments(block_demands, constraints, selection);
+            if (!fits && admission_shortfall != nullptr) {
+                // Ranked write-back uses only the shared pool.
+                *admission_shortfall = CacheCoordinator::AdmissionShortfall{.shared = true, .l1_mapped_host = false};
+            }
+            return fits;
         }
         if (const std::optional<std::vector<VictimCandidate>> through_fit =
                 candidatesThroughParentFit(block_demands, constraints)) {
