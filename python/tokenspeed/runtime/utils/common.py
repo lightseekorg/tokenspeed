@@ -47,7 +47,6 @@ from typing import (
 )
 
 import numpy as np
-import psutil
 import torch
 import torch.distributed
 import torch.distributed as dist
@@ -106,38 +105,6 @@ def maybe_inference_mode():
         return torch.inference_mode()
     else:
         return torch.no_grad()
-
-
-def maybe_set_numa_aware_cpu_affinity(device_id: int) -> None:
-    """Pin the current process to ``device_id``'s NUMA-local CPU set.
-
-    NVIDIA-only optimization. No-op if the env var is False, the platform is not
-    NVIDIA, or the process already has a constrained affinity (e.g., taskset).
-    """
-    from tokenspeed.runtime.utils.env import envs
-
-    if not envs.TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY.get():
-        return
-    platform = current_platform()
-    if not platform.is_nvidia:
-        return
-
-    proc = psutil.Process()
-    if proc.cpu_affinity() != list(range(psutil.cpu_count())):
-        return
-
-    if device_id >= len(platform.numa_cpu_affinity):
-        return
-
-    cpu_affinity = platform.numa_cpu_affinity[device_id]
-    if not cpu_affinity:
-        return
-
-    proc.cpu_affinity(list(cpu_affinity))
-    logger.info(
-        f"Worker process {proc.pid!s} pinned to {len(cpu_affinity)!s} NUMA-local CPUs "
-        f"for device {device_id!s}.",
-    )
 
 
 def get_available_gpu_memory(
