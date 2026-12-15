@@ -87,9 +87,9 @@ perf:
 report:
   github_step_summary: true
 # Prior AITER reference: updated-runtime arm of MI350X TP4 run 48031476332.
-# One same-host paired run, not a repeated CI distribution; allow 10% margin.
+# One same-host paired run, not a repeated CI distribution; allow 5% margin.
 # Values are [decode tokens/s/user (1/TPOT), output tokens/s/GPU].
-perf_threshold: 0.9
+perf_threshold: 0.95
 perf_reference:
   8: [67.66, 110.34]
   64: [22.97, 240.22]
