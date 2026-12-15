@@ -405,38 +405,14 @@ same order, and falls back to the walk where its prerequisites do not hold
 Host plans). `test_parent_fit_eviction.cpp` holds the shortcut and the walk to
 the same plans on both Device and Host.
 
-For segment write-back with only prefix-closed cached groups, all Device
-blocks at one boundary require the same subtree to leave. The boundary tree
-indexes each boundary by its earliest block in LRU order. Registration,
-relocation, access, and removal maintain this rank. The index borrows the
-entry's block reference, so it never pins a block. When a non-leading
-member moves to an epoch later than the current minimum, the rank stays
-the same. A change to the leading member or a tie at the minimum still
-requires comparing the members' full eviction keys. Each admission checks
-current pins and protected hits, charges each newly selected boundary once,
-and emits maximal subtrees in selection order with their original postorder
-and stranded-suffix accounting. The same capacity shadow and minimization
-decide which sets stay selected.
-
-`selectClosedSegments` applies to pages with up to 32 cached blocks to bound
-the cost of maintaining the sorted list of members. State groups, cached
-windows, request reclaims, and lone-request recovery use the block walk.
-If ranked selection cannot free enough space, admission reports a shared
-pool shortfall. Write-back excludes independent L1 mapped Host pools.
-The randomized comparison in `test_parent_fit_eviction.cpp` checks both
-sharded and replicated placements against that walk.
-
-When a Device block has an external owner, the ranked scan remembers
-one such block for its boundary and each Device ancestor up to the first
-gap. Later admissions, including those in later plans, check the block's
-current reference count before skipping a subtree. The tree borrows the
-index entry's block reference, so a relocation follows the new block.
-Removing a member clears the marked path through its ancestors before
-the entry goes away. The table can retain its buckets between scans.
-
-Each admission still uses the current ranking, protects its own prefix
-hits, and computes its own capacity and victims. Peer exports disable
-this reuse because a peer can release a reference during a scan.
+For write-back with only prefix-closed cached groups and up to 32 cached
+blocks per page, evicting any Device block at a boundary removes the same
+subtree. `selectClosedSegments` ranks each boundary by its earliest block
+in LRU order. Request reclaims and lone-request recovery use the block walk.
+Each admission checks its own protected hits and capacity. Across plans,
+`BoundaryTree` remembers which block pins a subtree, rechecks its reference
+count on each lookup and clears affected paths on removal. Peer exports
+disable pin reuse.
 
 Replicated groups have one ownership bucket: every Host hit needs a Device
 destination in that bucket, without looking up or temporarily owning the Host
@@ -1827,11 +1803,8 @@ Its responsibilities:
   along. The plan accounts for the full State cascade before picking another
   victim. Every placed block retains its requested owner bucket.
   Device prefix hits and publications refresh existing Host copies of the
-  same entries without allocating, pinning, or transferring blocks. On a
-  Device hit, prefix-closed groups follow the existing link to the Host
-  copy. Other groups look up the key. Both paths merge session ownership
-  before refreshing the Host access epoch and preserve a newer epoch
-  unless the exclusive session is demoted.
+  same entries without allocating, pinning, or transferring blocks. A refresh
+  preserves a newer Host access epoch unless its exclusive session is demoted.
   Touching history alone does not refresh an unused State checkpoint at the
   same boundary.
   No group has a fixed share of the pool; capacity follows the access pattern,

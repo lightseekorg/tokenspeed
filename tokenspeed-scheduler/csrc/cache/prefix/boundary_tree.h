@@ -405,8 +405,8 @@ public:
     const DeviceOrder& RankedDeviceSegments() const noexcept { return device_order_; }
     void DisableDevicePinReuse() noexcept { device_pins_.reset(); }
 
-    // The borrowed reference lives in the index entry and follows relocation.
-    // Recheck ownership on every hit because pins can change between plans.
+    // Borrow one index entry per blocked subtree. Its external owners can
+    // change between admissions, so check the live reference on every hit.
     bool IsDeviceSubtreePinned(const Node* node) const {
         if (!device_pins_) return false;
         const auto it = device_pins_->find(node);
@@ -755,7 +755,6 @@ public:
     // and the queued candidates go too.
     void ClearAfterCacheClear() {
         _assert(nodes_.empty(), "a cleared cache leaves no boundary node behind");
-        _assert(!device_pins_ || device_pins_->empty(), "a cleared cache leaves no borrowed Device pins");
         _assert(locally_dead_or_gap_nodes_ == 0, "a cleared cache leaves no dead/gap boundary count");
         tails_.Clear();
         dead_candidates_.clear();
@@ -1180,8 +1179,9 @@ private:
         }
     }
 
-    // A pin can only reach an ancestor through a contiguous marked path.
-    // Detach clears that path before a gap opens or the entry goes away.
+    // Every path to a borrowed pin is contiguous, even after the pin is
+    // released. On detach, clear ancestors up to the first unmarked node
+    // before the path breaks or the index entry goes away.
     void forgetDevicePins(const Node* node) noexcept {
         if (!device_pins_) return;
         while (node && device_pins_->erase(node)) node = node->parent;

@@ -101,10 +101,7 @@ TEST(DeviceSegmentAdmissionTest, PinnedSegmentReportsSharedShortfallUntilRetrySu
     EXPECT_FALSE(cache.LastAdmissionShortfall().l1_mapped_host);
     EXPECT_EQ(tables[0].NumBlocks(), 0);
 
-    const auto& tree = cache.Store().Boundaries();
-    EXPECT_TRUE(tree.IsDeviceSubtreePinned(tree.Find(key.content_hash)));
     pin.reset();
-    EXPECT_FALSE(tree.IsDeviceSubtreePinned(tree.Find(key.content_hash)));
     ASSERT_TRUE(AdmitForTest(cache, tables, kPage));
     EXPECT_FALSE(cache.LastAdmissionShortfall().shared);
     EXPECT_FALSE(cache.LastAdmissionShortfall().l1_mapped_host);
@@ -115,35 +112,99 @@ class PinnedDeviceSubtreeTest : public SchedulerTestSuite {
     SchedulerConfig MakeConfig() override {
         auto config = SchedulerTestSuite::MakeConfig();
         config.host_write_policy = SchedulerConfig::HostWritePolicy::kWriteBack;
-        config.device_allocator.total_pages = config.cache_groups[0].total_pages = 4;
+        config.device_allocator.total_pages = config.cache_groups[0].total_pages = 3;
         return config;
     }
 };
 
-TEST_F(PinnedDeviceSubtreeTest, RemovingAnIntermediatePageBreaksTheRememberedPath) {
+TEST_F(PinnedDeviceSubtreeTest, AReleasedDescendantUnblocksItsAncestorsAcrossPlans) {
     auto& cache = SchedulerTestAccess::Coordinator(*scheduler_);
     auto& device = SchedulerTestAccess::Pool(*scheduler_);
     auto& tree = cache.Store().Boundaries();
+    const std::vector<std::string> hashes{"parent", "leaf"};
+    const auto publication = tree.LinkPublication(CompletedPages{.prefix_hashes = hashes, .first_new_prefix_page = 0});
+    auto parent = device.AcquireBlock(0);
+    auto leaf = device.AcquireBlock(0);
+    cache.CacheDeviceBlock(parent, {.group_id = 0, .content_hash = ContentHash{"parent"}}, 0, CacheBoundaryKind::kChunk,
+                           1);
+    cache.CacheDeviceBlock(leaf, {.group_id = 0, .content_hash = ContentHash{"leaf"}}, 1, CacheBoundaryKind::kChunk, 2);
+    parent.reset();
+    std::vector<BlockTable> tables(1);
+    ASSERT_FALSE(AdmitForTest(cache, tables, PrefixGranularity()));
+    PlanOnce();
+    EXPECT_TRUE(tree.IsDeviceSubtreePinned(tree.Find(ContentHash{"parent"})));
+    ASSERT_FALSE(AdmitForTest(cache, tables, PrefixGranularity()));
+    leaf.reset();
+    PlanOnce();
+    EXPECT_FALSE(tree.IsDeviceSubtreePinned(tree.Find(ContentHash{"parent"})));
+    ASSERT_TRUE(AdmitForTest(cache, tables, PrefixGranularity()));
+    EXPECT_FALSE(cache.LastAdmissionShortfall().shared);
+    cache.Free(tables);
+}
+
+TEST(DeviceSegmentAdmissionTest, RemovingAnIntermediateMemberBreaksOnlyItsPinnedPath) {
+    BlockPool device(4, {1}), host(4, {1});
+    const std::array specs{
+        CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = kPage}};
+    auto cache = MakeCoordinator(specs, kPage, device, false, &host, nullptr, nullptr, false, true, 0);
+    auto& tree = cache.Store().Boundaries();
     const std::vector<std::string> hashes{"root", "middle", "leaf"};
     const auto publication = tree.LinkPublication(CompletedPages{.prefix_hashes = hashes, .first_new_prefix_page = 0});
-    auto blocks = device.AcquireBlocks(0, 3);
-    ASSERT_EQ(blocks.size(), 3u);
-    for (int i = 0; i < 3; ++i) {
-        const CacheKey key{.group_id = 0, .content_hash = ContentHash{hashes[i]}};
-        cache.CacheDeviceBlock(blocks[i], key, i, CacheBoundaryKind::kChunk, /*access_epoch=*/1);
+    auto blocks = device.AcquireBlocks(0, 4);
+    for (int i = 0; i < 4; ++i) {
+        const CacheKey key{.group_id = 0, .content_hash = ContentHash{i == 3 ? "other" : hashes[i]}};
+        cache.CacheDeviceBlock(blocks[i], key, i == 3 ? 0 : i, CacheBoundaryKind::kChunk, 1);
     }
     blocks[0].reset();
     blocks[1].reset();
     std::vector<BlockTable> tables(1);
-    ASSERT_FALSE(AdmitForTest(cache, tables, PrefixGranularity()));
-    PlanOnce();
+    ASSERT_FALSE(AdmitForTest(cache, tables, kPage));
     ASSERT_TRUE(tree.IsDeviceSubtreePinned(tree.Find(ContentHash{"root"})));
-
-    // The pinned leaf no longer prevents eviction of the root across the gap.
     ASSERT_TRUE(cache.GroupPrefixIndex(0).Invalidate(device, {.group_id = 0, .content_hash = ContentHash{"middle"}}));
     EXPECT_FALSE(tree.IsDeviceSubtreePinned(tree.Find(ContentHash{"root"})));
     EXPECT_TRUE(tree.IsDeviceSubtreePinned(tree.Find(ContentHash{"leaf"})));
-    ASSERT_TRUE(AdmitForTest(cache, tables, 2 * PrefixGranularity()));
+    EXPECT_TRUE(tree.IsDeviceSubtreePinned(tree.Find(ContentHash{"other"})));
+    ASSERT_TRUE(AdmitForTest(cache, tables, 2 * kPage));
+    cache.Free(tables);
+}
+
+TEST(DeviceSegmentAdmissionTest, AProtectedHitIsLocalToOneProbe) {
+    BlockPool device(1, {1}), host(1, {1});
+    const std::array specs{
+        CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = kPage}};
+    auto cache = MakeCoordinator(specs, kPage, device, false, &host, nullptr, nullptr, false, true, 0);
+    const std::vector<std::string> hashes{"shared"};
+    auto block = device.AcquireBlock(0);
+    cache.CacheDeviceBlock(block, {.group_id = 0, .content_hash = ContentHash{"shared"}}, 0, CacheBoundaryKind::kChunk,
+                           1);
+    block.reset();
+    std::vector<BlockTable> tables(1);
+    auto probe = cache.Prober().ProbePrefix(hashes);
+    ASSERT_EQ(probe.device.num_common_tokens, kPage);
+    EXPECT_FALSE(AdmitForTest(cache, tables, std::move(probe), GroupDemand{.extent = DenseGrowth{kPage}}));
+    ASSERT_TRUE(AdmitForTest(cache, tables, kPage));
+    cache.Free(tables);
+}
+
+TEST(DeviceSegmentAdmissionTest, RemovingPinnedEntriesDropsBorrowedBlockers) {
+    BlockPool device(2, {1}), host(2, {1});
+    const std::array specs{
+        CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = kPage}};
+    auto cache = MakeCoordinator(specs, kPage, device, false, &host, nullptr, nullptr, false, true, 0);
+    const CacheKey key{.group_id = 0, .content_hash = ContentHash{"reused"}};
+    auto pin = device.AcquireBlock(0);
+    cache.CacheDeviceBlock(pin, key, 0, CacheBoundaryKind::kChunk, 1);
+    std::vector<BlockTable> tables(1);
+    ASSERT_FALSE(AdmitForTest(cache, tables, 2 * kPage));
+    cache.GroupPrefixIndex(0).Invalidate(device);
+    auto replacement = device.AcquireBlock(0);
+    ASSERT_TRUE(replacement);
+    cache.CacheDeviceBlock(replacement, key, 0, CacheBoundaryKind::kChunk, 2);
+    ASSERT_FALSE(AdmitForTest(cache, tables, kPage));
+    auto& tree = cache.Store().Boundaries();
+    EXPECT_TRUE(tree.IsDeviceSubtreePinned(tree.Find(key.content_hash)));
+    replacement.reset();
+    ASSERT_TRUE(AdmitForTest(cache, tables, kPage));
     cache.Free(tables);
 }
 
