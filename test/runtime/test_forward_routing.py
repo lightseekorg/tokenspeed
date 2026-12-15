@@ -330,6 +330,9 @@ def test_prefill_bootstrap_captures_next_input_ids_after_completing_drafter_roun
         def prepare_request_state(self, *args) -> None:
             pass
 
+        def on_slots_reset(self, slots) -> None:
+            pass
+
         def prepare_round_sampling(self, *args) -> None:
             pass
 

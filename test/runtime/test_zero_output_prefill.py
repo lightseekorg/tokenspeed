@@ -598,6 +598,7 @@ def test_drafter_future_inputs_keep_original_request_rows():
         drafter=SimpleNamespace(
             prepare_target_forward=lambda ctx: None,
             target_forward_context=lambda ctx: nullcontext(),
+            target_forward_outputs=lambda ctx, logits_output: logits_output,
             rewrite_verify_outputs=lambda ctx, output_tokens, accept_lengths: None,
             run=lambda **kwargs: draft_tokens,
         ),
@@ -905,12 +906,10 @@ def test_graph_padding_restores_live_output_layout(live_bs):
         moe_source_rows=(),
         runtime_states=None,
         _mega_moe_live_requests=live_requests,
-        moe_source_rows=(),
         device="cuda",
         config=SimpleNamespace(
             spec_algo="DFLASH", max_req_pool_size=21, spec_draft_tree=False
         ),
-        runtime_states=None,
         attn_backend=SimpleNamespace(
             commit_state_after_acceptance=lambda lengths, **kwargs: accepted_lengths.append(
                 lengths.clone()

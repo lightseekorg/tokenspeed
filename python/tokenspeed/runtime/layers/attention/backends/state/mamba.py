@@ -98,7 +98,10 @@ from tokenspeed.runtime.layers.attention.backends.state.checkpoint import (
 )
 from tokenspeed.runtime.layers.attention.backends.state.utils import row_stride_i32
 from tokenspeed.runtime.layers.attention.backends.support import TreeSupport
-from tokenspeed.runtime.layers.attention.configs.linear_attn import LinearAttnConfig
+from tokenspeed.runtime.layers.attention.configs.linear_attn import (
+    LinearAttnConfig,
+    tree_node_state_nodes,
+)
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.cache_runtime import (
     cache_debug_enabled,
 )
@@ -287,6 +290,23 @@ class _GDNReplayWorkspace:
         )
 
 
+@dataclass(frozen=True)
+class VerifyKernelTraits:
+    """How a target-verify round's recurrent kernel at a given width reads
+    and writes its operands.
+
+    Attributes:
+        reads_committed_recurrent_state: The kernel reads the committed
+            recurrent state in place, so only the conv window is seeded.
+        packed_qkv_views: The kernel reads q/k/v as strided projection views.
+        fuses_output_norm: The kernel applies the layer's gated output norm.
+    """
+
+    reads_committed_recurrent_state: bool
+    packed_qkv_views: bool
+    fuses_output_norm: bool
+
+
 _StateLayerGeometry = tuple[
     tuple[int, tuple[int, ...], torch.dtype, tuple[int, ...], torch.dtype], ...
 ]
@@ -333,6 +353,9 @@ class MambaAttnBackend(AttentionBackend):
         self._tree_node_state_workspace = (
             linear_attn is not None and linear_attn.tree_node_state_workspace
         )
+        self._packed_tree_verify = linear_attn is not None and bool(
+            linear_attn.packed_tree_verify
+        )
         self._tree_node_states: torch.Tensor | None = None
         self._replay_payload_addresses: torch.Tensor | None = None
         self._replay_payload_rows: torch.Tensor | None = None
@@ -343,6 +366,8 @@ class MambaAttnBackend(AttentionBackend):
         # itself (resolved when a pool binds; see GdnAttnBackend).
         self._verify_fuses_output_norm = False
         self._verify_commit_ctx = None
+        # Rows per request of the round's narrower verify graph (None: window).
+        self._verify_payload_width: int | None = None
         self._verify_copy_tables: dict[str, torch.Tensor | int | None] | None = None
 
     @property
@@ -639,13 +664,12 @@ class MambaAttnBackend(AttentionBackend):
                     ),
                     state_dtype=ssm.dtype,
                 )
-            if (
-                self.draft_tree
-                and self._tree_node_state_workspace
-                and gdn_tree_verify_needs_node_states(draft_token_num)
-            ):
+            node_state_nodes = tree_node_state_nodes(
+                draft_token_num, self._packed_tree_verify and max_bs > 1
+            )
+            if self.draft_tree and self._tree_node_state_workspace and node_state_nodes:
                 self._tree_node_states = torch.zeros(
-                    (max_bs, draft_token_num, *ssm.shape[1:]),
+                    (max_bs, node_state_nodes, *ssm.shape[1:]),
                     dtype=ssm.dtype,
                     device=ssm.device,
                 )
@@ -773,8 +797,14 @@ class MambaAttnBackend(AttentionBackend):
             cache[key] = rows
         return rows
 
-    def _seed_verify_scratch_batched(self, bs: int, draft_token_num: int) -> None:
-        """Seed verify scratch from each layer's committed state page."""
+    def _seed_verify_scratch_batched(
+        self, bs: int, draft_token_num: int, *, reads_committed: bool
+    ) -> None:
+        """Seed verify scratch from each layer's committed state page.
+
+        ``reads_committed`` says whether the round's verify kernel reads the
+        committed recurrent state in place, so only the conv window is seeded.
+        """
         tables = self._verify_copy_tables_get()
         state_in_by_group = self.forward_metadata.state_in_blocks_by_group
         sin_stack = torch.stack(
@@ -790,7 +820,7 @@ class MambaAttnBackend(AttentionBackend):
             src_row_strides=tables["conv_comp_stride"],
             dst_row_strides=tables["conv_scratch_stride"],
         )
-        if not self.replay_ssm and not self._verify_reads_committed_recurrent_state:
+        if not self.replay_ssm and not reads_committed:
             copy_state_rows(
                 tables["ssm_comp"],
                 tables["ssm_scratch"],
@@ -811,14 +841,50 @@ class MambaAttnBackend(AttentionBackend):
             )
         self.tree_verify = inputs
 
-    def _tree_parents(self, bs: int) -> torch.Tensor | None:
-        return None if self.tree_verify is None else self.tree_verify.parent[:bs]
+    def _tree_parents(self, bs: int, nodes: int) -> torch.Tensor | None:
+        """Each request's parents of its ``nodes`` leading (verified) nodes."""
+        if self.tree_verify is None:
+            return None
+        return self.tree_verify.row_parent(bs, nodes)
 
-    def _verify_ancestors(self, bs: int) -> torch.Tensor | None:
-        """The draft tree's ancestor masks; a chain needs no runtime tree metadata."""
+    def _verify_ancestors(self, bs: int, nodes: int) -> torch.Tensor | None:
+        """The draft tree's ancestor masks of the ``nodes`` leading nodes; a
+        chain needs no runtime tree metadata."""
         if self.tree_verify is not None:
-            return self.tree_verify.mask.view(-1, self.tree_verify.num_nodes)[:bs]
+            return self.tree_verify.row_ancestors(bs, nodes)
         return None
+
+    def set_verify_query_width(self, rows_per_request: int | None) -> None:
+        """The rows per request the round's verify graph forwards: its ReplaySSM
+        payload holds them request-major at that spacing (``None``: the
+        window). Cleared by the next verify metadata refresh."""
+        self._verify_payload_width = rows_per_request
+
+    def _verify_node_states(self, bs: int, nodes: int) -> torch.Tensor | None:
+        """Per-node recurrent states a ``nodes``-node tree verify writes, or
+        None where its kernel needs none (or the workspace is off): the
+        workspace's leading ``bs * nodes`` rows as ``[bs, nodes, ...]``."""
+        if self._tree_node_states is None or not gdn_tree_verify_needs_node_states(
+            nodes
+        ):
+            return None
+        states = self._tree_node_states
+        assert nodes <= states.shape[1], (nodes, tuple(states.shape))
+        return states.view(-1, *states.shape[2:])[: bs * nodes].view(
+            bs, nodes, *states.shape[2:]
+        )
+
+    def _verify_kernel_traits(self, verify_tokens: int) -> VerifyKernelTraits:
+        """The verify kernel's traits at ``verify_tokens`` nodes per request.
+
+        Families whose verify kernel depends on the round's width override
+        this; the default is the traits resolved for the full tree.
+        """
+        return VerifyKernelTraits(
+            reads_committed_recurrent_state=self._verify_reads_committed_recurrent_state,
+            packed_qkv_views=self._verify_packed_qkv_views,
+            fuses_output_norm=self._verify_fuses_output_norm,
+        )
 
     def _pack_projection(
         self,
@@ -952,11 +1018,17 @@ class MambaAttnBackend(AttentionBackend):
         )
         if self.replay_ssm:
             replay = self._gdn_replay
+            # A narrower verify wrote each request's payload rows at its own
+            # spacing (the scratch rows above keep the window's).
+            payload_width = self._verify_payload_width or draft_token_num
             if accepted_path is not None:
+                if payload_width != draft_token_num:
+                    # Accepted nodes are among each request's verified rows.
+                    accepted_path = accepted_path[:, :payload_width].contiguous()
                 # Replay reads the accepted tokens' payload rows in order from the window's front.
                 compact_window_rows(
                     self._replay_payload_addresses,
-                    self._replay_payload_rows[: bs * draft_token_num],
+                    self._replay_payload_rows[: bs * payload_width],
                     accepted_path,
                     row_bytes=replay.payload.shape[-1] * replay.payload.element_size(),
                 )
@@ -972,7 +1044,7 @@ class MambaAttnBackend(AttentionBackend):
                 .to(torch.int32),
                 write_indices=dst_rows.view(copy_tables["num_layers"], bs),
                 accepted_length=steps,
-                draft_token_num=draft_token_num,
+                draft_token_num=payload_width,
                 geometry=replay.geometry,
                 state_dtype=replay.state_dtype,
             )
@@ -987,6 +1059,7 @@ class MambaAttnBackend(AttentionBackend):
                 dst_row_strides=copy_tables["ssm_comp_stride"],
             )
         self._verify_commit_ctx = None
+        self._verify_payload_width = None
 
     def _cache_contract_state_blocks(
         self,
@@ -1555,6 +1628,8 @@ class MambaAttnBackend(AttentionBackend):
                     draft_token_num,
                     state_in_blocks_by_group,
                 )
+                # The drafter narrows it after this refresh (set_verify_query_width).
+                self._verify_payload_width = None
             else:
                 self._verify_commit_ctx = None
                 for group_id in self._state_groups():
@@ -2113,8 +2188,17 @@ class MambaAttnBackend(AttentionBackend):
         conv_l2norm_head_dim = None
         prefill_conv = None
         if is_target_verify:
-            draft_token_num = self.speculative_num_draft_tokens
-            batch_size = seq_len // draft_token_num
+            # Verify scratch rows keep the full tree's spacing; each request
+            # may verify fewer leading nodes (a narrower decode graph).
+            window = self.speculative_num_draft_tokens
+            batch_size = bs
+            draft_token_num = seq_len // batch_size
+            if draft_token_num * batch_size != seq_len or draft_token_num > window:
+                raise ValueError(
+                    f"{seq_len} verify rows do not split into {batch_size} requests "
+                    f"of at most {window} nodes"
+                )
+            verify_traits = self._verify_kernel_traits(draft_token_num)
             state_in_blocks, state_out_blocks, conv_comp, ssm_comp = self.layer_state(
                 layer_id
             )
@@ -2143,6 +2227,10 @@ class MambaAttnBackend(AttentionBackend):
             if fused_out is not None:
                 return fused_out
             output_indices = self.forward_metadata.mamba_output_indices
+            conv_out = output_indices[:batch_size, :draft_token_num]
+            if batch_size > 1 and draft_token_num != window:
+                # The kernels take a request-major [bs, T] row grid.
+                conv_out = conv_out.contiguous()
             ring_output = self._verify_conv_from_ring(
                 mixed_qkv,
                 conv_weights,
@@ -2176,10 +2264,13 @@ class MambaAttnBackend(AttentionBackend):
                 # Read the committed window and write per-position states into the
                 # verify scratch. The accepted position is committed afterward.
                 if layer_id == self._state_layer_ids()[0]:
-                    self._seed_verify_scratch_batched(batch_size, draft_token_num)
+                    self._seed_verify_scratch_batched(
+                        batch_size,
+                        window,
+                        reads_committed=verify_traits.reads_committed_recurrent_state,
+                    )
                 conv_states = conv_scratch
-                conv_read = self._verify_scratch_base_rows(batch_size, draft_token_num)
-                conv_out = output_indices[:batch_size]
+                conv_read = self._verify_scratch_base_rows(batch_size, window)
                 # shouldn't use contiguous here, because causal_conv1d_update
                 # support input non-contiguous
                 mixed_qkv_reshaped = mixed_qkv.view(
@@ -2193,7 +2284,7 @@ class MambaAttnBackend(AttentionBackend):
                     activation,
                     conv_state_indices=conv_read,
                     output_state_indices=conv_out,
-                    parent_indices=self._tree_parents(batch_size),
+                    parent_indices=self._tree_parents(batch_size, draft_token_num),
                     out=None if conv_rows is None else conv_rows.transpose(1, 2),
                     replay_payload=conv_replay,
                 )
@@ -2318,14 +2409,14 @@ class MambaAttnBackend(AttentionBackend):
             replay_inputs is not None
             and self._verify_scan_writes_replay
             and self.tree_verify is not None
-            and self._tree_node_states is None
+            and self._verify_node_states(batch_size, draft_token_num) is None
         ):
             scan_replay, replay_inputs = replay_inputs[0], None
         # Scans supporting strided QKV consume views of the convolution output,
         # or of the projection rows when they apply the convolution themselves.
         # Replay payloads still need the split kernel to save recovery inputs.
         verify_reads_packed_qkv = is_target_verify and (
-            self._verify_packed_qkv_views
+            verify_traits.packed_qkv_views
             or scan_replay is not None
             or conv_rows is not None
         )
@@ -2381,7 +2472,7 @@ class MambaAttnBackend(AttentionBackend):
                 ssm_comp,
                 ssm_scratch,
                 state_in_blocks,
-                output_indices,
+                conv_out,
                 layer_id=layer_id,
                 A_log=A_log,
                 dt_bias=dt_bias,
@@ -2589,7 +2680,8 @@ class MambaAttnBackend(AttentionBackend):
             ssm_scratch: Per-position recurrent verify scratch, or None on
                 ReplaySSM.
             state_in_blocks: Per-request committed-state page ids.
-            output_indices: ``[bs, T]`` verify scratch row grid.
+            output_indices: ``[bs, T]`` verify scratch row grid (the leading
+                ``T`` columns of the tree's grid on a narrower verify).
             layer_id: Layer whose previous accepted state the scan may consume.
             A_log: Per-channel decay parameter.
             dt_bias: Per-channel timestep bias.
@@ -2627,15 +2719,15 @@ class MambaAttnBackend(AttentionBackend):
         a_b = a.view(batch_size, draft_token_num, -1)
         b_b = b.view(batch_size, draft_token_num, -1)
 
+        traits = self._verify_kernel_traits(draft_token_num)
         intermediate_states = None
         output_state = None
         if self.replay_ssm:
             initial_state = ssm_comp
             initial_indices = state_in_blocks[:batch_size]
             output_state_indices = None
-            if self._tree_node_states is not None:
-                intermediate_states = self._tree_node_states[:batch_size]
-        elif self._verify_reads_committed_recurrent_state:
+            intermediate_states = self._verify_node_states(batch_size, draft_token_num)
+        elif traits.reads_committed_recurrent_state:
             # Read the committed page in place and stage each position's state
             # in the scratch: no seed copy of the committed state.
             initial_state = ssm_comp
@@ -2645,12 +2737,12 @@ class MambaAttnBackend(AttentionBackend):
         else:
             initial_state = ssm_scratch
             initial_indices = self._verify_scratch_base_rows(
-                batch_size, draft_token_num
+                batch_size, self.speculative_num_draft_tokens
             )
             output_state_indices = output_indices
         pending_replay = self._pending_replay_descriptor(layer_id, batch_size)
         fused_norm = None
-        if self._verify_fuses_output_norm and not isinstance(
+        if traits.fuses_output_norm and not isinstance(
             pending_replay, GdnRetainedReplay
         ):
             fused_norm = output_norm
@@ -2668,7 +2760,7 @@ class MambaAttnBackend(AttentionBackend):
             output_state_indices=output_state_indices,
             output_state=output_state,
             intermediate_states_buffer=intermediate_states,
-            tree_ancestors=self._verify_ancestors(batch_size),
+            tree_ancestors=self._verify_ancestors(batch_size, draft_token_num),
             replay_payload=replay_payload,
             disable_state_update=self.replay_ssm,
             pending_replay=pending_replay,

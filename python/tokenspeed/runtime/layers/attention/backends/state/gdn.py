@@ -47,6 +47,9 @@ from tokenspeed.runtime.execution.slot_state import stream_scope
 from tokenspeed.runtime.layers.attention.backends.state.gdn_retained import (
     GdnRetainedHistory,
 )
+from tokenspeed.runtime.layers.attention.backends.state.mamba import (
+    VerifyKernelTraits,
+)
 from tokenspeed.runtime.layers.attention.backends.state.prefill_capacity import (
     CapacityPrefillBackend,
 )
@@ -136,6 +139,11 @@ class GdnAttnBackend(CapacityPrefillBackend):
         self._state_checkpoint_interval: int | None = None
         self._verify_reads_committed_recurrent_state = False
         self._verify_packed_qkv_views = False
+        # The bound pool's decode-kernel traits and recurrent state dtype, and
+        # the verify traits of widths narrower than the tree, resolved lazily.
+        self._decode_traits: dict[str, int | bool] = {}
+        self._ssm_state_dtype: torch.dtype | None = None
+        self._narrow_verify_traits: dict[int, VerifyKernelTraits] = {}
         self._decode_packed_qkv_views = False
 
     @property
@@ -190,36 +198,16 @@ class GdnAttnBackend(CapacityPrefillBackend):
             "value_head_dim": self._head_v_dim,
             "strided_state": not ssm_state.is_contiguous(),
         }
-        verify_traits = {
-            **decode_traits,
-            "verify_tokens": self.speculative_num_draft_tokens,
-            "tree": self.draft_tree,
-            "output_only": self.replay_ssm
-            and not (
-                self.draft_tree
-                and gdn_tree_verify_needs_node_states(self.speculative_num_draft_tokens)
-            ),
-        }
-
+        self._decode_traits = decode_traits
+        self._ssm_state_dtype = ssm_dtype
+        self._narrow_verify_traits = {}
+        verify = self._resolve_verify_traits(self.speculative_num_draft_tokens)
         self._verify_reads_committed_recurrent_state = (
-            not self.replay_ssm
-            and gdn_decode_supports(
-                "gdn_decode_mtp",
-                self.dtype,
-                state_dtype=ssm_dtype,
-                trait="separate_output_state",
-                traits=verify_traits,
-                solution=None,
-            )
+            verify.reads_committed_recurrent_state
         )
-        self._verify_packed_qkv_views = gdn_decode_supports(
-            "gdn_decode_mtp",
-            self.dtype,
-            state_dtype=ssm_dtype,
-            trait="strided_qkv",
-            traits=verify_traits,
-            solution=None,
-        )
+        self._verify_packed_qkv_views = verify.packed_qkv_views
+        # A verify kernel applying the gated output norm saves its launch.
+        self._verify_fuses_output_norm = verify.fuses_output_norm
         self._decode_packed_qkv_views = gdn_decode_supports(
             "gdn_decode_step",
             self.dtype,
@@ -228,10 +216,53 @@ class GdnAttnBackend(CapacityPrefillBackend):
             traits=decode_traits,
             solution=None,
         )
-        # A verify kernel applying the gated output norm saves its launch.
-        self._verify_fuses_output_norm = gdn_verify_fuses_output_norm(
-            self.dtype, state_dtype=ssm_dtype, traits=verify_traits, solution=None
+
+    def _resolve_verify_traits(self, verify_tokens: int) -> VerifyKernelTraits:
+        """The ``gdn_decode_mtp`` kernel traits of a ``verify_tokens``-node
+        verify against the bound pool's state layout."""
+        ssm_dtype = self._ssm_state_dtype
+        verify_traits = {
+            **self._decode_traits,
+            "verify_tokens": verify_tokens,
+            "tree": self.draft_tree,
+            "output_only": self.replay_ssm
+            and not (
+                self.draft_tree and gdn_tree_verify_needs_node_states(verify_tokens)
+            ),
+        }
+        return VerifyKernelTraits(
+            reads_committed_recurrent_state=not self.replay_ssm
+            and gdn_decode_supports(
+                "gdn_decode_mtp",
+                self.dtype,
+                state_dtype=ssm_dtype,
+                trait="separate_output_state",
+                traits=verify_traits,
+                solution=None,
+            ),
+            packed_qkv_views=gdn_decode_supports(
+                "gdn_decode_mtp",
+                self.dtype,
+                state_dtype=ssm_dtype,
+                trait="strided_qkv",
+                traits=verify_traits,
+                solution=None,
+            ),
+            fuses_output_norm=gdn_verify_fuses_output_norm(
+                self.dtype, state_dtype=ssm_dtype, traits=verify_traits, solution=None
+            ),
         )
+
+    def _verify_kernel_traits(self, verify_tokens: int) -> VerifyKernelTraits:
+        # A narrower verify than the tree may pick another kernel (one without
+        # per-node states), so its traits resolve for its own width.
+        if verify_tokens == self.speculative_num_draft_tokens:
+            return super()._verify_kernel_traits(verify_tokens)
+        traits = self._narrow_verify_traits.get(verify_tokens)
+        if traits is None:
+            traits = self._resolve_verify_traits(verify_tokens)
+            self._narrow_verify_traits[verify_tokens] = traits
+        return traits
 
     def _admits_capacity_prefill(self) -> bool:
         return self._prefill_capturable

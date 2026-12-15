@@ -56,6 +56,9 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.cost import (
 from tokenspeed.runtime.execution.drafter.eagle_harness.device_policy import (
     write_round_slots,
 )
+from tokenspeed.runtime.layers.attention.configs.linear_attn import (
+    PACKED_TREE_VERIFY_MIN_NODES,
+)
 
 __all__ = [
     "FORCED_TOKEN",
@@ -63,6 +66,8 @@ __all__ = [
     "CostMeasurement",
     "MeasurePolicy",
     "draft_widths",
+    "verify_graph_width",
+    "verify_graph_widths",
     "verify_widths",
 ]
 
@@ -70,6 +75,53 @@ __all__ = [
 FORCED_TOKEN = 888
 # Verify (and draft) samples a batch records before it ends.
 MEASURED_ROUNDS = 512
+# The largest batch speculative serving runs in a CUDA graph unless
+# --max-cudagraph-capture-size is given (ServerArgs' default on GPUs of 25 GB
+# or more); measure_run and offline_w assume it the same way.
+DEFAULT_SPECULATIVE_CAPTURE_SIZE = 80
+
+# The narrowest verify width a one-request decode graph captures below the
+# full window (num_draft_tokens, always captured too); the next ones double
+# it. EAGLE-4's measured verify widths.
+MIN_VERIFY_WIDTH = 8
+# A batch's ladder starts at width 4: a batch's verify cost grows with its
+# rows, and EAGLE-4 normalizes every width's cost by width 1's and tiers the
+# batch size by width 8's ratio to it. Padding widths 1 and 4 to 8 rows reads
+# as a flat cost up to width 8 (the cheapest tier at every batch size) and
+# prices the step to 16 in units of a width-8 verify. Width 1 (the root alone)
+# runs as 4 rows: a one-row verify would take the attention backends' decode
+# path, and a batch's verify is weight-bound up to about 128 rows.
+BATCH_MIN_VERIFY_WIDTH = PACKED_TREE_VERIFY_MIN_NODES
+
+
+def verify_graph_widths(
+    batch_size: int, window: int, *, full_only: bool
+) -> tuple[int, ...]:
+    """The rows per request a tree round's verify graphs of ``batch_size``
+    requests forward, ascending: 8, 16, 32, ... below the ``window``
+    (num_draft_tokens; ``MIN_VERIFY_WIDTH`` doubled, a batch's start at
+    ``BATCH_MIN_VERIFY_WIDTH``, 4), then the window; the window alone when
+    ``full_only`` (chains, and rounds chained on the device)."""
+    if full_only:
+        return (window,)
+    widths = []
+    width = MIN_VERIFY_WIDTH if batch_size == 1 else BATCH_MIN_VERIFY_WIDTH
+    while width < window:
+        widths.append(width)
+        width *= 2
+    return (*widths, window)
+
+
+def verify_graph_width(
+    batch_size: int, verify_num: int, window: int, *, full_only: bool
+) -> int:
+    """The rows per request the verify of a round's ``verify_num`` nodes
+    forwards: the narrowest :func:`verify_graph_widths` holding them."""
+    return next(
+        w
+        for w in verify_graph_widths(batch_size, window, full_only=full_only)
+        if w >= min(verify_num, window)
+    )
 
 
 def draft_widths(batch_size: int, compute_intensity: str, node_top_k: int) -> list[int]:
@@ -121,6 +173,8 @@ class MeasurePolicy:
         self.draft_width = node_top_k
         self.previous_draft_width = node_top_k
         self.verify_width_now = verify_num
+        # The verify width the last written round measures (verify_ready).
+        self._verify_width_host = verify_num
         # Per depth: width, pool start, work list size, go (DevicePolicy's layout).
         self._slots = torch.zeros((4, tree_depth + 1), dtype=torch.int32, device=device)
         self.widths, self.cumu_starts, self.work_sizes, _ = self._slots.unbind(0)
@@ -156,6 +210,8 @@ class MeasurePolicy:
         start = write_round_slots(self._slots, self.node_top_k, widths, lambda d, s: 0)
         verify_count = min(self.verify_num_limit, start)
         # The tree holds only the ranked nodes; the verify forward runs every row anyway.
+        # Its forward verifies at the measured width even when fewer nodes rank.
+        self._verify_width_host = verify_num
         verify_num = min(verify_num, verify_count)
         self._counts.copy_(
             torch.tensor(
@@ -166,6 +222,12 @@ class MeasurePolicy:
 
     def go_ready(self, depth: int) -> bool:
         return depth < self.tree_depth
+
+    def verify_ready(self) -> int:
+        """The rows the current round's verify forward needs: its measured
+        verify width (the tree holds at most that many nodes), so each
+        width's sample times the verify graph that width selects."""
+        return self._verify_width_host
 
     def deltas_depth(self, depth: int) -> bool:
         return False

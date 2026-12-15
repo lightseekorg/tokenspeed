@@ -54,10 +54,17 @@ from tokenspeed_kernel.ops.attention.gdn import (
     gdn_replay_commit_supported,
     gdn_tree_verify_needs_node_states,
 )
+from tokenspeed_kernel.ops.sampling.eagle_harness import (
+    eagle_harness_device_chain_available,
+)
 
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.layers.attention.backends.state.mamba import (
     MambaAttnBackend,
+)
+from tokenspeed.runtime.layers.attention.configs.linear_attn import (
+    PACKED_TREE_VERIFY_MIN_NODES,
+    tree_node_state_nodes,
 )
 
 BATCH = 2
@@ -73,7 +80,13 @@ CONV_DIM = 2 * KEY_DIM + VALUE_DIM
 DEVICE = "cuda"
 
 
-def _config(*, replay: bool, draft_tree: bool = False, draft_tokens=DRAFT_TOKENS):
+def _config(
+    *,
+    replay: bool,
+    draft_tree: bool = False,
+    draft_tokens=DRAFT_TOKENS,
+    packed_tree_verify=None,
+):
     """(AttnConfig, primary spec) with replay_ssm on the linear component."""
     return _mamba_config_pair(
         torch,
@@ -83,6 +96,7 @@ def _config(*, replay: bool, draft_tree: bool = False, draft_tokens=DRAFT_TOKENS
         device=DEVICE,
         replay_ssm=replay,
         draft_tree=draft_tree,
+        packed_tree_verify=packed_tree_verify,
     )
 
 
@@ -93,12 +107,18 @@ def _make_backend(
     replay: bool,
     draft_tree=False,
     draft_tokens=DRAFT_TOKENS,
+    packed_tree_verify=None,
 ):
     if replay and not gdn_replay_commit_supported(torch.bfloat16):
         pytest.skip("GDN ReplaySSM kernel unavailable on this platform")
     pool = _ContractPool({0: ("linear_attention", conv_state, recurrent_state)})
     backend = MambaAttnBackend(
-        *_config(replay=replay, draft_tree=draft_tree, draft_tokens=draft_tokens)
+        *_config(
+            replay=replay,
+            draft_tree=draft_tree,
+            draft_tokens=draft_tokens,
+            packed_tree_verify=packed_tree_verify,
+        )
     )
     backend.set_kv_pool(pool)
     # The persistent decode buffers exist from construction, as at the
@@ -348,8 +368,8 @@ def test_qwen_replay_tree_matches_staged_tree(state_dtype, parents, paths):
     replay_out = _prepare_verify(replay_backend, replay_pool, inputs)
     staged_out = _prepare_verify(staged_backend, staged_pool, inputs)
     torch.cuda.synchronize()
-    assert (replay_backend._tree_node_states is not None) == (
-        gdn_tree_verify_needs_node_states(tree.num_nodes)
+    assert (replay_backend._tree_node_states is not None) == bool(
+        tree_node_state_nodes(tree.num_nodes, packed_verify=True)
     )
     tol = dict(atol=0.0, rtol=0.0)
     if not gdn_tree_verify_needs_node_states(tree.num_nodes):
@@ -534,6 +554,8 @@ def test_qwen_replay_chain_matches_staged_verify(state_dtype, draft_tokens):
     "draft_tokens",
     sorted(
         {
+            3,
+            PACKED_TREE_VERIFY_MIN_NODES,
             GDN_TREE_VERIFY_CHUNKED_MIN_NODES - 1,
             GDN_TREE_VERIFY_CHUNKED_MIN_NODES,
             16,
@@ -543,20 +565,235 @@ def test_qwen_replay_chain_matches_staged_verify(state_dtype, draft_tokens):
         }
     ),
 )
-def test_qwen_replay_tree_keeps_node_states_only_outside_the_chunked_sizes(
-    draft_tokens,
+@pytest.mark.parametrize("packed", [True, False])
+def test_qwen_replay_tree_keeps_node_states_for_its_step_by_step_widths(
+    draft_tokens, packed
 ):
-    node_states = not (
+    """A tree verified step by step keeps its nodes' states; a chunked one
+    those of its packed width-4 verify, only where a batch may verify packed
+    (EAGLE-Harness trees; none where device-side graph launch verifies the
+    full window only, nor for other draft trees, e.g. EAGLE3 with topk > 1)."""
+    chunked = (
         GDN_TREE_VERIFY_CHUNKED_MIN_NODES
         <= draft_tokens
         <= GDN_TREE_VERIFY_CHUNKED_MAX_NODES
     )
+    node_states = PACKED_TREE_VERIFY_MIN_NODES if chunked else draft_tokens
+    if chunked and (not packed or eagle_harness_device_chain_available()):
+        node_states = 0
     conv, recurrent = _initial_pools()
     backend, _ = _make_backend(
-        conv, recurrent, replay=True, draft_tree=True, draft_tokens=draft_tokens
+        conv,
+        recurrent,
+        replay=True,
+        draft_tree=True,
+        draft_tokens=draft_tokens,
+        packed_tree_verify=packed,
     )
     backend.preallocate_verify_workspace(BATCH, draft_tokens)
-    assert (backend._tree_node_states is not None) == node_states
+    if node_states == 0:
+        assert backend._tree_node_states is None
+        return
+    assert backend._tree_node_states.shape[:2] == (BATCH, node_states)
+
+
+def _verify_one_request(backend, pool, inputs, rows):
+    """Verify the first ``rows`` nodes of request 0's window (four committed
+    tokens ahead of a window of the backend's draft tokens)."""
+    seq_len = 4 + backend.speculative_num_draft_tokens
+    backend.refresh_decode_metadata(
+        1,
+        1,
+        torch.tensor([0], dtype=torch.int32, device=DEVICE),
+        torch.tensor([seq_len], dtype=torch.int32, device=DEVICE),
+        forward_mode=ForwardMode.DECODE,
+        block_tables={
+            "linear_attention": torch.tensor([[1, 5]], dtype=torch.int32, device=DEVICE)
+        },
+    )
+    return backend.forward_decode(
+        None,
+        None,
+        None,
+        layer=None,
+        out_cache_loc=None,
+        token_to_kv_pool=pool,
+        bs=1,
+        mixed_qkv=inputs["mixed_qkv"][:rows].clone(),
+        conv_weights=inputs["conv_weights"],
+        bias=None,
+        activation="silu",
+        key_dim=KEY_DIM,
+        value_dim=VALUE_DIM,
+        attention_tp_size=1,
+        head_k_dim=HEAD_K_DIM,
+        head_v_dim=HEAD_V_DIM,
+        a=inputs["a"][:rows],
+        b=inputs["b"][:rows],
+        A_log=inputs["A_log"],
+        dt_bias=inputs["dt_bias"],
+        layer_id=0,
+        seq_len=rows,
+    )
+
+
+@pytest.mark.parametrize("rows", [4, 8, 16])
+@pytest.mark.parametrize("replay", [False, True])
+def test_a_narrower_tree_verify_matches_the_padded_window(replay, rows):
+    """One request verifying the first ``rows`` nodes of a 32-node tree (the
+    EAGLE-Harness verify width buckets) outputs those rows of the full
+    verify and commits the same accepted path: the nodes come in tree order,
+    so none of the first ``rows`` reads a later one."""
+    nodes = 32
+    # A binary tree: node i's parent is (i - 1) // 2; accept 0 -> 1 -> 3 -> 7
+    # (its nodes below ``rows``).
+    tree = _tree_verify_inputs([[-1] + [(i - 1) // 2 for i in range(1, nodes)]] * 2)
+    conv, recurrent = _initial_pools(state_dtype=torch.float32)
+    inputs = _inputs(seed=5, draft_tokens=nodes)
+    outputs, states = [], []
+    for width in (nodes, rows):
+        backend, pool = _make_backend(
+            conv.clone(),
+            recurrent.clone(),
+            replay=replay,
+            draft_tree=replay,
+            draft_tokens=nodes,
+        )
+        backend.bind_tree_verify(tree)
+        backend.preallocate_verify_workspace(BATCH, nodes)
+        outputs.append(_verify_one_request(backend, pool, inputs, width)[:, :rows])
+        # The accepted path never leaves the verified rows.
+        accept = [n for n in (0, 1, 3, 7) if n < rows]
+        path = torch.full((1, nodes), -1, dtype=torch.int32, device=DEVICE)
+        path[0, : len(accept)] = torch.tensor(accept, dtype=torch.int32)
+        backend.commit_verified_state(
+            torch.tensor([len(accept)], dtype=torch.int32, device=DEVICE),
+            accepted_path=path,
+        )
+        torch.cuda.synchronize()
+        states.append(
+            tuple(
+                pool.get_component(0, c)[5] for c in ("conv_state", "recurrent_state")
+            )
+        )
+    # The 32-node ReplaySSM verify keeps node states, the narrower one is chunked:
+    # they round differently.
+    tol = dict(atol=1e-4, rtol=2**-7) if replay else dict(atol=0.0, rtol=0.0)
+    torch.testing.assert_close(outputs[1], outputs[0], **tol)
+    torch.testing.assert_close(states[1][0], states[0][0], atol=0.0, rtol=0.0)
+    torch.testing.assert_close(states[1][1], states[0][1], atol=1e-6, rtol=1e-5)
+
+
+def _verify_requests(backend, pool, inputs, width, nodes):
+    """Verify each of ``BATCH`` requests' leading ``width`` window nodes
+    (gathered request-major from ``inputs``' ``nodes``-node windows), with
+    four and nine committed tokens ahead of their windows."""
+    bs = BATCH
+    backend.refresh_decode_metadata(
+        bs,
+        bs,
+        torch.arange(bs, dtype=torch.int32, device=DEVICE),
+        torch.tensor([4 + nodes, 9 + nodes], dtype=torch.int32, device=DEVICE),
+        forward_mode=ForwardMode.DECODE,
+        block_tables={
+            "linear_attention": torch.tensor(
+                [[1, 5], [2, 6]], dtype=torch.int32, device=DEVICE
+            )
+        },
+    )
+
+    def leading(t):
+        return t.view(bs, nodes, *t.shape[1:])[:, :width].reshape(-1, *t.shape[1:])
+
+    if width != nodes:
+        backend.tree_verify.pack(bs, width)
+        backend.set_verify_query_width(width)
+    try:
+        return backend.forward_decode(
+            None,
+            None,
+            None,
+            layer=None,
+            out_cache_loc=None,
+            token_to_kv_pool=pool,
+            bs=bs,
+            mixed_qkv=leading(inputs["mixed_qkv"]).clone(),
+            conv_weights=inputs["conv_weights"],
+            bias=None,
+            activation="silu",
+            key_dim=KEY_DIM,
+            value_dim=VALUE_DIM,
+            attention_tp_size=1,
+            head_k_dim=HEAD_K_DIM,
+            head_v_dim=HEAD_V_DIM,
+            a=leading(inputs["a"]),
+            b=leading(inputs["b"]),
+            A_log=inputs["A_log"],
+            dt_bias=inputs["dt_bias"],
+            layer_id=0,
+            seq_len=bs * width,
+        )
+    finally:
+        backend.tree_verify.unpack()
+
+
+@pytest.mark.parametrize(
+    ("nodes", "rows"), [(32, 4), (32, 8), (32, 16), (16, 4), (8, 4)]
+)
+@pytest.mark.parametrize("replay", [False, True])
+def test_a_narrower_tree_verify_of_a_batch_matches_the_padded_windows(
+    replay, nodes, rows
+):
+    """Two requests verifying the first ``rows`` nodes of their ``nodes``-node
+    trees, request-major (the EAGLE-Harness verify width buckets at bs>1),
+    output those rows of the full verify and commit the same accepted
+    paths: the scratch rows keep the window's spacing, the ReplaySSM payload
+    the narrower one. A chunked tree's width-4 verify runs step by step."""
+    if replay and not gdn_tree_verify_needs_node_states(nodes):
+        if eagle_harness_device_chain_available():
+            pytest.skip("device-side graph launch verifies the full window only")
+    # Request 0: a binary tree, accept 0 -> 1 -> 3 -> 7; request 1: a chain,
+    # accept 0 -> 1 -> 2 (each its nodes below ``rows``).
+    tree = _tree_verify_inputs(
+        [[-1] + [(i - 1) // 2 for i in range(1, nodes)], list(range(-1, nodes - 1))]
+    )
+    conv, recurrent = _initial_pools(state_dtype=torch.float32)
+    inputs = _inputs(seed=7, draft_tokens=nodes)
+    outputs, states = [], []
+    for width in (nodes, rows):
+        backend, pool = _make_backend(
+            conv.clone(),
+            recurrent.clone(),
+            replay=replay,
+            draft_tree=replay,
+            draft_tokens=nodes,
+        )
+        backend.bind_tree_verify(tree)
+        backend.preallocate_verify_workspace(BATCH, nodes)
+        out = _verify_requests(backend, pool, inputs, width, nodes)
+        outputs.append(out.reshape(BATCH, width, -1)[:, :rows])
+        # The accepted paths never leave the verified rows.
+        accepts = [[n for n in a if n < rows] for a in ((0, 1, 3, 7), (0, 1, 2))]
+        path = torch.full((BATCH, nodes), -1, dtype=torch.int32, device=DEVICE)
+        for i, accept in enumerate(accepts):
+            path[i, : len(accept)] = torch.tensor(accept, dtype=torch.int32)
+        backend.commit_verified_state(
+            torch.tensor([len(a) for a in accepts], dtype=torch.int32, device=DEVICE),
+            accepted_path=path,
+        )
+        torch.cuda.synchronize()
+        states.append(
+            tuple(
+                pool.get_component(0, c)[[5, 6]]
+                for c in ("conv_state", "recurrent_state")
+            )
+        )
+    tol = dict(atol=1e-4, rtol=2**-7) if replay else dict(atol=0.0, rtol=0.0)
+    torch.testing.assert_close(outputs[1], outputs[0], **tol)
+    torch.testing.assert_close(states[1][0], states[0][0], atol=0.0, rtol=0.0)
+    torch.testing.assert_close(states[1][1], states[0][1], atol=1e-6, rtol=1e-5)
+    # The committed states moved off the initial ones.
+    assert not torch.equal(states[0][1], recurrent[[5, 6]])
 
 
 def test_qwen_replay_payload_and_commit_survive_cuda_graph_replay():
