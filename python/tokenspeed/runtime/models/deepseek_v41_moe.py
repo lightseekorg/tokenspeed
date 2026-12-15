@@ -61,7 +61,7 @@ from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfi
 from tokenspeed.runtime.moe.expert_load_rows import ExpertLoadRowMask
 from tokenspeed.runtime.moe.expert_location import get_global_expert_location_metadata
 from tokenspeed.runtime.utils import add_prefix
-from tokenspeed.runtime.utils.cuda_stream import StreamFork
+from tokenspeed.runtime.utils.cuda_stream import StreamFork, graph_branches_overlap
 from tokenspeed.runtime.utils.env import global_server_args_dict
 from tokenspeed.runtime.utils.nvtx import nvtx_range
 
@@ -832,8 +832,9 @@ class DeepseekV4MoE(nn.Module):
         # the routed experts, it leaves them and the join on the capturing
         # stream's queue.
         router_fork = (
-            torch.version.hip is not None
+            not graph_branches_overlap()
             and get_is_capture_mode()
+            and self.shared_experts is not None
             and not self.experts.overlaps_shared_experts
         )
         if not router_fork:
