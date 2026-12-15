@@ -224,8 +224,8 @@ _MLA_QKV_GATE_PACKED_ROWS = ((512, 3072), (4096, 4352), (5889, 7168))
 _MLA_QKV_GATE_PACKED_DENSE_MAX_M = 1024
 # K3.1's DSA input projection packs the indexer's rows after [qkv_a | gate]
 # (3648 + 160 rows). From _LARGEM_MIN_M rows it takes the packed [qkv_a | gate]
-# projection's tiles, which need no CTA clusters and leave no partial wave of
-# them.
+# projection's dense tiles through _MLA_QKV_GATE_PACKED_DENSE_MAX_M rows, then
+# the large-M kernels as any other wide projection does.
 _K31_INPUT_PACKED_SHAPE = (7168, 3808)
 
 
@@ -4321,7 +4321,10 @@ def gluon_mm_a16w16_gfx1250(
         and A.is_contiguous()
         and out.is_contiguous()
     ):
-        _launch_packed_projection(A, B, out)
+        if m > _MLA_QKV_GATE_PACKED_DENSE_MAX_M:
+            _launch_largem(A, B, out)
+        else:
+            _launch_packed_projection(A, B, out)
         return out
     tiles = _mm_a16w16_wide_tiles(m, n) or _mm_a16w16_tiles(m, n, k)
     if tiles is None:
