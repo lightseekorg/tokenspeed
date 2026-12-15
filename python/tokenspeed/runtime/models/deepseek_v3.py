@@ -127,7 +127,11 @@ from tokenspeed.runtime.model_loader.weight_utils import (
     bind_or_copy,
     default_weight_loader,
 )
-from tokenspeed.runtime.models.base import BaseCausalLM, BaseTransformerModel
+from tokenspeed.runtime.models.base import (
+    AuxCaptureCausalLMMixin,
+    BaseCausalLM,
+    BaseTransformerModel,
+)
 from tokenspeed.runtime.models.base.decoder_layer import (
     BaseDecoderLayer,
     capture_layer_input,
@@ -2063,9 +2067,8 @@ class DeepseekV3Model(BaseTransformerModel):
         )
 
 
-class DeepseekV3ForCausalLM(BaseCausalLM):
+class DeepseekV3ForCausalLM(AuxCaptureCausalLMMixin, BaseCausalLM):
     model_cls = DeepseekV3Model
-    supports_aux_capture = True
     # Whether the checkpoint carries routed experts for this model's MoE layers.
     has_routed_experts = True
 
