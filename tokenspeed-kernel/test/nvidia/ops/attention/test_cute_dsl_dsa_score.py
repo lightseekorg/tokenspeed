@@ -177,6 +177,27 @@ def test_spec_scores_match_independent_queries(batch, q_len, heads, page_size, m
     assert torch.equal(padded.view(torch.int32), expected.view(torch.int32))
 
 
+@pytest.mark.parametrize("q_len", [4, 8])
+def test_paged_bf16_grouped_score_lane_pairs(q_len):
+    # Use exact FP32 scores that vary by query and by offset within each page.
+    # Both writers in a four-lane group must collect all four lanes' weights.
+    batch, heads, page_size = 8, 32, 64
+    rows, pages = batch * q_len, 257
+    width = pages * page_size - 5
+    q = torch.zeros((rows, heads, 128), device="cuda", dtype=torch.bfloat16)
+    q[:, :, 0] = 1
+    keys = q.new_zeros((pages * page_size, 128))
+    tokens = torch.arange(keys.shape[0], device="cuda") % page_size + 1
+    keys[:, 0] = tokens
+    weights = torch.arange(1, heads + 1, device="cuda", dtype=torch.float32)
+    weights = weights[None, :] + torch.arange(rows, device="cuda")[:, None]
+    table = torch.arange(pages, device="cuda", dtype=torch.int32).repeat(batch, 1)
+    lengths = torch.full((rows,), width, device="cuda", dtype=torch.int32)
+    actual = dsa_paged_score(q, keys, weights, table, lengths, width, page_size, q_len)
+    expected = weights.sum(dim=1, keepdim=True) * tokens[None, :width]
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
 @cute.kernel
 def _record_partition(lengths, result, q_len: cutlass.Constexpr):
     group, part, _ = cute.arch.block_idx()

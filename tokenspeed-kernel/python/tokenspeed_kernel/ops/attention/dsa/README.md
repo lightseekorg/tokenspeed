@@ -459,16 +459,21 @@ the query and head axes cannot be flattened as a view, the CTA scores one
 query. Each query retains its own weights, visible length and output row.
 
 One producer loads 64-token K tiles shared by up to four compute warpgroups.
-Each warpgroup scores at most 64 query heads. With 32 heads and a full group
-of eight queries, four warpgroups each score two queries. Grouped queries use
-one accumulator per warpgroup and three K stages. Each lane reduces its
-fragment to two FP32 partial sums per query, reuses the accumulator to issue
-the next WGMMA, then finishes the previous tile's shuffles and stores.
-Single queries alternate between two accumulators with four K stages to
-overlap reduction and WGMMA.
+Each warpgroup scores at most 64 query heads. With 32 heads, groups of four
+or eight queries use two or four warpgroups respectively, four K stages and
+a four-tile unroll. Other grouped shapes use three K stages. Single queries
+alternate between two accumulators with four K stages.
 
-The launch targets one SM-wide wave for four compute warpgroups and two
-for smaller schedules, increasing the target when rounding would leave more
+Grouped queries use one accumulator per warpgroup. Each lane reduces its
+fragment to two FP32 partial sums per query and reuses the accumulator to
+issue the next WGMMA. In each four-lane group, lanes 0 and 1 store different
+token scores. After the first shuffle, even and odd lanes keep only the
+partial needed by their respective writer. The final shuffle pairs lanes
+0/2 and 1/3, preserving the addition order. All queries in a warpgroup
+finish their shuffles before the masked stores.
+
+The launch targets one CTA per SM for four compute warpgroups and two for
+smaller schedules, increasing the target when rounding would leave more
 than 10% of the target CTAs unused. A single group uses at most one CTA per
 SM. For groups of four or eight queries with different visible K tile counts,
 each group receives one CTA and shares the remaining CTAs in proportion to

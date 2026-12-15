@@ -89,21 +89,20 @@ class HopperSchedule:
     compute_wgs: int
     stages: int
     consumer_regs: int
+    unroll: int
 
 
 def hopper_schedule(heads, pack_qlen):
-    # Each compute warpgroup targets up to N=64. The 2-WG and 4-WG schedules
-    # handle 128 and 256 heads/CTA, respectively, with 1 resident CTA/SM each.
-    # The 4-WG schedule shares each K tile across the Q8/H32 query group.
-    heads_per_cta = pack_qlen * heads
-
-    if heads_per_cta >= 256:
-        return HopperSchedule(pack_qlen, 4, 3, 112)
+    # Each compute warpgroup handles at most 64 query heads and shares K.
+    compute_wgs = (pack_qlen * heads + 63) // 64
+    # H32 Q4/Q8 can cycle through four K stages per unrolled iteration.
+    unroll_group = heads == 32 and pack_qlen in (4, 8)
     return HopperSchedule(
-        pack_qlen,
-        2 if heads_per_cta >= 128 else 1,
-        4 if pack_qlen == 1 else 3,
-        144,
+        queries_per_cta=pack_qlen,
+        compute_wgs=compute_wgs,
+        stages=4 if pack_qlen == 1 or unroll_group else 3,
+        consumer_regs=112 if compute_wgs == 4 else 144,
+        unroll=4 if unroll_group else 1,
     )
 
 
@@ -125,7 +124,7 @@ def _score_launch_geometry(rows, qlen, heads, max_seq_len, num_sm):
     if pack_bsz == 1:
         parts_per_bsz = min(tiles, num_sm)
     else:
-        # Two compute warpgroups target two waves, with one resident CTA/SM.
+        # Target one CTA per SM for four compute warpgroups, two otherwise.
         wave_ctas = num_sm if schedule.compute_wgs == 4 else 2 * num_sm
         for k in (1, 2, 3, 4):
             target = k * wave_ctas
@@ -324,6 +323,7 @@ class PagedDSAScore:
         self.queries_per_wg = self.queries_per_cta // self.compute_wgs
         self.n = self.queries_per_wg * heads
         self.stages = schedule.stages
+        self.unroll = schedule.unroll
         self.consumer_regs = schedule.consumer_regs
         self.producer_regs = 48 if self.compute_wgs == 1 else 24
         self.inner_loop = self.dim // SM90_WGMMA_K
@@ -875,7 +875,7 @@ class PagedDSAScore:
         else:
             # Keep only two partial sums per query live across the next WGMMA.
             # The same accumulator can then be reused before shuffles and stores.
-            for i in cutlass.range(tile_count - 1, unroll=1):
+            for i in cutlass.range(tile_count - 1, unroll=self.unroll):
                 cute.nvgpu.warpgroup.wait_group(0)
                 partial, mapped = self.reduce_tile(i, acc, epilogue_operands)
                 self.issue(i + 1, mma_operands, acc)
@@ -953,15 +953,23 @@ class PagedDSAScore:
         col = tile * SM90_WGMMA_M + warp_id * 16 + lane_id // 4 + r * 8
         row_stride = cutlass.Int64(output.stride[0])
         col_i64 = cutlass.Int64(col)
+        scores = cute.make_rmem_tensor(
+            cute.make_layout(self.queries_per_wg), cutlass.Float32
+        )
         for q in cutlass.range_constexpr(self.queries_per_wg):
             v0 = partial[q, 0]
             v1 = partial[q, 1]
             v0 = v0 + cute.arch.shuffle_sync_bfly(v0, 1)
-            v0 = v0 + cute.arch.shuffle_sync_bfly(v0, 2)
             v1 = v1 + cute.arch.shuffle_sync_bfly(v1, 1)
-            v1 = v1 + cute.arch.shuffle_sync_bfly(v1, 2)
+            # XOR 2 preserves parity. Lanes 0 and 1 store v0 and v1 respectively,
+            # so their partners (2 and 3) need only the same partial sum.
+            value = v0 if r % 2 == 0 else v1
+            scores[q] = value + cute.arch.shuffle_sync_bfly(value, 2)
+
+        # Issue the independent shuffles before entering the masked stores.
+        for q in cutlass.range_constexpr(self.queries_per_wg):
             if r < 2 and col < output.shape[1]:
-                value = v0 if r == 0 else v1
+                value = scores[q]
                 if mapped == 0 or col >= contexts[q]:
                     value = cutlass.Float32(-float("inf"))
                 offset = (first_row + q) * row_stride + col_i64
