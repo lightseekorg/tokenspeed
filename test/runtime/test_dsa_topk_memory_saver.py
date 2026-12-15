@@ -170,6 +170,8 @@ def _check_workspace_survives_release() -> None:
             components=(spec,),
             speculative_num_draft_tokens=6,
         )
+        # The first DCP selection grows the cached starts to eight rows.
+        dsa_deep_gemm._zero_row_starts(4, device)
         with saver.named_region("runtime_states"):
             backend = DSABackend(config, spec, kernel_page_size=64)
             backend.init_cuda_graph_state(max_bs=2)
@@ -255,6 +257,8 @@ def _check_workspace_survives_release() -> None:
             topk, logits.dtype, torch.device("cuda"), pdl=pdl_enabled()
         )
         expected = select()
+    if dcp_plan is not None:
+        starts_ptr = dsa_deep_gemm._zero_row_starts(8, device).data_ptr()
     for row, length in enumerate(lengths):
         want = logits[row, :length].topk(topk).indices.sort().values.cpu()
         assert torch.equal(expected[0, row], want.to(torch.int32)), row
@@ -272,6 +276,9 @@ def _check_workspace_survives_release() -> None:
             if dcp_plan is not None:
                 assert token_rows.data_ptr() == table.data_ptr() == table_ptr
                 assert torch.equal(token_rows[::6, :64].cpu(), expected_pages)
+                starts = dsa_deep_gemm._zero_row_starts(8, device)
+                assert starts.data_ptr() == starts_ptr
+                assert not starts.any()
             # A workspace that lost its zeros miscounts the multi-CTA rows.
             assert torch.equal(select(), expected)
             if req_rows_ptr is not None:
