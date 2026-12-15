@@ -35,8 +35,8 @@ Two mixins split the work between the two objects a model is made of:
 * :class:`AuxCaptureCausalLMMixin` goes on the entry class (the
   ``BaseCausalLM`` the registry builds). It opts the model in to EAGLE3/DFLASH
   attach, validates the checkpoint's layer ids against the taps the backbone
-  can produce, installs ``layers_to_capture``, and refuses
-  ``--decode-monokernel``.
+  can produce (``BaseCausalLM`` maps them and installs ``layers_to_capture``),
+  and refuses ``--decode-monokernel``.
 
 How to add capture to a new model
 ---------------------------------
@@ -199,13 +199,14 @@ class AuxCaptureModelMixin:
 
 
 class AuxCaptureCausalLMMixin:
-    """Entry-class half of aux capture: opt in and install the taps.
+    """Entry-class half of aux capture: opt in and validate the taps.
 
     Put it before ``BaseCausalLM`` in the bases. ``self.model`` must be an
-    :class:`AuxCaptureModelMixin` backbone. Checkpoint layer ids are
-    validated here, so a draft cannot name a layer whose tap the forward
-    would silently skip (and fail later with a tap-count mismatch far from
-    the cause).
+    :class:`AuxCaptureModelMixin` backbone. ``BaseCausalLM``'s setters map
+    EAGLE3 and DFLASH ids alike through :meth:`_capture_indices`; this mixin
+    checks the ids there against the taps the backbone produces, so a draft
+    cannot name a layer whose tap the forward would silently skip (and fail
+    later with a tap-count mismatch far from the cause).
     """
 
     supports_aux_capture: ClassVar[bool] = True
@@ -224,84 +225,48 @@ class AuxCaptureCausalLMMixin:
         """Install the taps an EAGLE3 draft reads.
 
         Args:
-            layer_ids: The checkpoint's target layer ids, each tapped at
-                capture index ``id + 1``. ``None`` taps the default capture
-                indices ``[2, num_layers // 2, num_layers - 3]`` as given.
+            layer_ids: The checkpoint's target layer ids, mapped as DFLASH's
+                are (:meth:`_capture_indices`). ``None`` taps the default
+                capture indices ``[2, num_layers // 2, num_layers - 3]`` of
+                the backbone's layers, as given.
         """
+        if layer_ids is not None:
+            super().set_eagle3_layers_to_capture(layer_ids)
+            return
         self.require_aux_capture()
         num_layers = len(self.model.layers)
-        if layer_ids is None:
-            capture_layers = [2, num_layers // 2, num_layers - 3]
-        else:
-            # Id -1 taps the embedding output (layer 0's input); id
-            # num_layers taps the final norm's residual, if the backbone has it.
-            self._refuse_untappable(
-                layer_ids, "EAGLE3", first_id=-1, final_id=num_layers
-            )
-            capture_layers = [val + 1 for val in layer_ids]
         self.capture_aux_hidden_states = True
-        self.model.layers_to_capture = capture_layers
+        self.model.layers_to_capture = [2, num_layers // 2, num_layers - 3]
 
-    def set_dflash_layers_to_capture(self, layer_ids: list[int]) -> None:
-        """Install the taps a DFLASH/DSpark draft reads.
+    def _capture_indices(self, draft: str, layer_ids: list[int]) -> list[int]:
+        """Refuse the ids the backbone has no tap for, then map them.
 
-        Each target layer id ``i`` is tapped at capture index ``i + 1``. The
-        last layer's output enters no layer; where the backbone
-        ``taps_final_norm_residual`` it is tapped as ``num_layers + 1``,
-        otherwise it cannot be named. The draft concatenates the taps in
-        ascending capture order, which ``_dflash_capture_idx_map`` records
-        for the sink hand-off.
-        """
-        self.require_aux_capture()
-        if len(set(layer_ids)) != len(layer_ids):
-            raise ValueError("DFLASH target_layer_ids must be unique.")
-        num_layers = len(self.model.layers)
-        # The last layer's id takes the final-norm tap, if the backbone has it.
-        self._refuse_untappable(
-            layer_ids, "DFLASH", first_id=0, final_id=num_layers - 1
-        )
-        capture_layers = [
-            val + 1 if val + 1 < num_layers else num_layers + 1 for val in layer_ids
-        ]
-        capture_layers.sort()
-        self.capture_aux_hidden_states = True
-        self.model.layers_to_capture = capture_layers
-        self.model._dflash_capture_idx_map = {
-            layer_idx: i for i, layer_idx in enumerate(capture_layers)
-        }
-
-    def _refuse_untappable(
-        self, layer_ids: list[int], algorithm: str, *, first_id: int, final_id: int
-    ) -> None:
-        """Raise for the target layer ids the forward produces no tap for.
-
-        Id ``i`` from ``first_id`` to ``num_layers - 2`` is tapped at layer
-        ``i + 1``'s input; ``final_id`` names the final norm's residual
-        (capture index ``num_layers + 1``), valid only where the backbone
-        taps it.
+        Id ``i`` from ``0`` to ``num_layers - 2`` is tapped at layer
+        ``i + 1``'s input; the last layer's id names the final norm's
+        residual (capture index ``num_layers + 1``), valid only where the
+        backbone ``taps_final_norm_residual``.
         """
         num_layers = len(self.model.layers)
         tappable = self.model.capture_indices()
-        # Id i is tapped at capture index i + 1; ids from first_id up to
-        # num_layers - 2 name a layer input.
-        layer_tap_ids = sorted(
-            c - 1 for c in tappable if first_id <= c - 1 <= num_layers - 2
-        )
+        # Id i is tapped at capture index i + 1; ids up to num_layers - 2
+        # name a layer input.
+        layer_tap_ids = sorted(c - 1 for c in tappable if 0 <= c - 1 <= num_layers - 2)
         has_final = num_layers + 1 in tappable
         invalid = [
             val
             for val in layer_ids
-            if val not in layer_tap_ids and not (has_final and val == final_id)
+            if val not in layer_tap_ids and not (has_final and val == num_layers - 1)
         ]
-        if not invalid:
-            return
-        valid = []
-        if layer_tap_ids:
-            first, last = layer_tap_ids[0], layer_tap_ids[-1]
-            valid.append(str(first) if first == last else f"{first} to {last}")
-        if has_final:
-            valid.append(f"{final_id} (the final norm's residual)")
-        raise ValueError(
-            f"{algorithm} target layer ids {invalid} have no tap in this "
-            f"{num_layers}-layer model: valid ids are {', and '.join(valid) or 'none'}."
-        )
+        if invalid:
+            valid = []
+            if layer_tap_ids:
+                first, last = layer_tap_ids[0], layer_tap_ids[-1]
+                valid.append(str(first) if first == last else f"{first} to {last}")
+            if has_final:
+                valid.append(f"{num_layers - 1} (the final norm's residual)")
+            raise ValueError(
+                f"{draft} target layer ids must map to a tap in this "
+                f"{num_layers}-layer model. Got invalid ids {invalid}; valid ids "
+                f"are {', and '.join(valid) or 'none'}."
+            )
+        return super()._capture_indices(draft, layer_ids)

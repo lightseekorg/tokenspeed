@@ -113,6 +113,13 @@ def _entry(model_cls, num_layers: int = NUM_LAYERS):
     return _shell(model_cls, model=backbone)
 
 
+def _setter(lm, draft: str):
+    return {
+        "EAGLE3": lm.set_eagle3_layers_to_capture,
+        "DFLASH": lm.set_dflash_layers_to_capture,
+    }[draft]
+
+
 class _RecordingSink:
     def __init__(self) -> None:
         self.seen: list[tuple[int, torch.Tensor]] = []
@@ -137,7 +144,8 @@ def _ctx(sink=None, idle: bool = False):
 def test_eagle3_ids_shift_onto_the_next_layers_input(model_cls):
     lm = _entry(model_cls)
 
-    lm.set_eagle3_layers_to_capture([1, 5])
+    lm.set_eagle3_layers_to_capture([5, 1])
+    # Sorted: the order in which the forward appends the taps.
     assert lm.model.layers_to_capture == [2, 6]
     assert lm.capture_aux_hidden_states is True
 
@@ -158,14 +166,14 @@ def test_dflash_ids_shift_and_sort_for_the_positional_concat(model_cls):
 
 
 @pytest.mark.parametrize("model_cls", _FINAL_NORM_TAP)
-def test_dflash_last_layer_is_the_final_norm_tap(model_cls):
+def test_the_last_layer_is_the_final_norm_tap(model_cls):
     lm = _entry(model_cls)
 
     lm.set_dflash_layers_to_capture([NUM_LAYERS - 1, 1])
 
     assert lm.model.layers_to_capture == [2, NUM_LAYERS + 1]
-    # EAGLE3 names the final norm's tap as id num_layers.
-    lm.set_eagle3_layers_to_capture([1, NUM_LAYERS])
+    # EAGLE3 names the final norm's tap by the last layer's id too.
+    lm.set_eagle3_layers_to_capture([1, NUM_LAYERS - 1])
     assert lm.model.layers_to_capture == [2, NUM_LAYERS + 1]
 
 
@@ -174,62 +182,48 @@ def test_the_last_layer_cannot_be_named_without_a_final_norm_tap(model_cls):
     lm = _entry(model_cls)
     last = NUM_LAYERS - 1
 
-    with pytest.raises(ValueError, match=rf"ids \[{last}\] have no tap"):
+    with pytest.raises(ValueError, match=rf"invalid ids \[{last}\]"):
         lm.set_dflash_layers_to_capture([1, last])
-    with pytest.raises(ValueError, match=rf"ids \[{last}\] have no tap"):
+    with pytest.raises(ValueError, match=rf"invalid ids \[{last}\]"):
         lm.set_eagle3_layers_to_capture([1, last])
     assert lm.model.layers_to_capture == []
 
 
 @pytest.mark.parametrize("model_cls", _MIGRATED)
-def test_eagle3_ids_past_every_tap_are_refused(model_cls):
+@pytest.mark.parametrize("draft", ["EAGLE3", "DFLASH"])
+def test_ids_past_the_last_layer_are_refused(model_cls, draft):
     lm = _entry(model_cls)
-
-    # Capture index num_layers is no layer's input and not the final norm's.
-    with pytest.raises(ValueError, match=rf"ids \[{NUM_LAYERS - 1}\] have no tap"):
-        lm.set_eagle3_layers_to_capture([NUM_LAYERS - 1])
-    with pytest.raises(ValueError, match=rf"ids \[{NUM_LAYERS + 1}\] have no tap"):
-        lm.set_eagle3_layers_to_capture([NUM_LAYERS + 1])
-
-
-@pytest.mark.parametrize("model_cls", _MIGRATED)
-def test_dflash_ids_past_the_last_layer_are_refused(model_cls):
-    lm = _entry(model_cls)
+    set_layers = _setter(lm, draft)
 
     # Not clamped onto the final norm's tap, which only the last layer names.
-    with pytest.raises(ValueError, match=rf"ids \[{NUM_LAYERS}\] have no tap"):
-        lm.set_dflash_layers_to_capture([1, NUM_LAYERS])
-    with pytest.raises(ValueError, match=r"ids \[100\] have no tap"):
-        lm.set_dflash_layers_to_capture([100])
+    with pytest.raises(ValueError, match=rf"invalid ids \[{NUM_LAYERS}\]"):
+        set_layers([1, NUM_LAYERS])
+    with pytest.raises(ValueError, match=r"invalid ids \[100\]"):
+        set_layers([100])
     assert lm.model.layers_to_capture == []
 
 
 @pytest.mark.parametrize("model_cls", _MIGRATED)
-def test_refusals_state_the_valid_ids(model_cls):
+@pytest.mark.parametrize("draft", ["EAGLE3", "DFLASH"])
+def test_refusals_state_the_valid_ids(model_cls, draft):
     lm = _entry(model_cls)
     n = NUM_LAYERS
     final = model_cls in _FINAL_NORM_TAP
-    eagle3 = f"-1 to {n - 2}" + (
-        f", and {n} (the final norm's residual)" if final else ""
-    )
-    dflash = f"0 to {n - 2}" + (
+    valid = f"0 to {n - 2}" + (
         f", and {n - 1} (the final norm's residual)" if final else ""
     )
 
-    with pytest.raises(ValueError, match=rf"valid ids are {re.escape(eagle3)}\.$"):
-        lm.set_eagle3_layers_to_capture([n - 1])
-    with pytest.raises(ValueError, match=rf"valid ids are {re.escape(dflash)}\.$"):
-        lm.set_dflash_layers_to_capture([n])
+    with pytest.raises(ValueError, match=rf"valid ids are {re.escape(valid)}\.$"):
+        _setter(lm, draft)([n])
 
 
-def test_a_single_valid_layer_id_is_not_shown_as_a_range():
-    # Two layers and no final-norm tap: DFLASH can only name layer 0.
-    lm = _entry(LongcatFlashForCausalLM, num_layers=2)
+@pytest.mark.parametrize("draft", ["EAGLE3", "DFLASH"])
+def test_a_single_valid_layer_id_is_not_shown_as_a_range(draft):
+    # Two layers and no final-norm tap: a draft can only name layer 0.
+    lm = _entry(_NoFinalTapLM, num_layers=2)
 
-    with pytest.raises(ValueError, match=r"valid ids are -1 to 0\.$"):
-        lm.set_eagle3_layers_to_capture([1])
     with pytest.raises(ValueError, match=r"valid ids are 0\.$"):
-        lm.set_dflash_layers_to_capture([1])
+        _setter(lm, draft)([1])
 
 
 @pytest.mark.parametrize(
@@ -237,7 +231,7 @@ def test_a_single_valid_layer_id_is_not_shown_as_a_range():
     [
         (LlamaForCausalLM, 2, "0, and 1 (the final norm's residual)"),
         (LlamaForCausalLM, 1, "0 (the final norm's residual)"),
-        (LongcatFlashForCausalLM, 1, "none"),
+        (_NoFinalTapLM, 1, "none"),
     ],
 )
 def test_dflash_valid_ids_on_one_and_two_layer_models(model_cls, num_layers, valid):
@@ -248,13 +242,15 @@ def test_dflash_valid_ids_on_one_and_two_layer_models(model_cls, num_layers, val
 
 
 @pytest.mark.parametrize("model_cls", _MIGRATED)
-def test_dflash_refuses_negative_and_repeated_ids(model_cls):
+@pytest.mark.parametrize("draft", ["EAGLE3", "DFLASH"])
+def test_negative_and_repeated_ids_are_refused(model_cls, draft):
     lm = _entry(model_cls)
+    set_layers = _setter(lm, draft)
 
-    with pytest.raises(ValueError, match=r"ids \[-1\] have no tap"):
-        lm.set_dflash_layers_to_capture([-1, 2])
-    with pytest.raises(ValueError, match="must be unique"):
-        lm.set_dflash_layers_to_capture([2, 2])
+    with pytest.raises(ValueError, match=rf"{draft} .*invalid ids \[-1\]"):
+        set_layers([-1, 2])
+    with pytest.raises(ValueError, match=f"{draft} target layer ids must be unique"):
+        set_layers([2, 2])
     assert lm.model.layers_to_capture == []
 
 
@@ -344,16 +340,14 @@ class _TapLayer:
     """Appends its input stream when given the tap list; adds one.
 
     Returns its input as the residual, which BaseTransformerModel's forward
-    (Qwen3.5's and DeepSeek-V3's) requires before the final norm.
+    (the one every backbone here runs) requires before the final norm.
     """
 
     def __init__(self) -> None:
-        comm = SimpleNamespace(
+        self.comm_manager = SimpleNamespace(
             gather_residual=lambda rows, ctx: rows,
             final_norm=lambda hidden, residual, ctx, norm: (hidden, None),
         )
-        self.comm_manager = comm
-        self.final_norm_comm = comm
 
     def __call__(self, *args, aux_hidden_states=None, **kwargs):
         # Every backbone here passes (positions, hidden, ctx, residual).
