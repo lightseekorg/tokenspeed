@@ -315,7 +315,9 @@ public:
             const bool was_first = member->Rank() == segment.position->first;
             segment.members.erase(member);
             if (segment.members.empty()) {
-                node_->tree_->device_order_.erase(segment.position);
+                auto& tree = *node_->tree_;
+                if (tree.device_hint_ == segment.position) tree.device_hint_ = tree.device_order_.end();
+                tree.device_order_.erase(segment.position);
                 node_->device_segment_.reset();
             } else if (was_first) {
                 Rekey();
@@ -343,20 +345,35 @@ public:
             if (member.Rank() < node.device_segment_->position->first) Rekey();
         }
 
-        void Rekey() noexcept {
+        // A non-leading member touched past the current minimum cannot
+        // change it. Relocation keeps the epoch, so a moving leader always
+        // reaches the full check, as do ties and demotions.
+        void OnChange(std::uint64_t epoch, CacheBlockLocation location) noexcept {
             if (!node_) return;
-            auto& segment = *node_->device_segment_;
-            const auto rank = std::ranges::min_element(segment.members, {}, &DeviceMember::Rank)->Rank();
-            if (rank == segment.position->first) return;
-            auto& order = node_->tree_->device_order_;
-            auto handle = order.extract(segment.position);
-            handle.key() = rank;
-            auto result = order.insert(std::move(handle));
-            FatalCheck(result.inserted, "a Device boundary has a unique eviction rank");
-            segment.position = result.position;
+            const auto& [first_epoch, position, group, parent, slot] = node_->device_segment_->position->first;
+            if (epoch > first_epoch && (location.lcm_block_id != parent || location.slot_index != slot)) return;
+            Rekey();
         }
 
     private:
+        void Rekey() noexcept {
+            if (!node_) return;
+            auto& segment = *node_->device_segment_;
+            auto rank = segment.members.front().Rank();
+            for (const auto& member : std::span{segment.members}.subspan(1)) {
+                if (*member.epoch <= std::get<0>(rank)) rank = std::min(rank, member.Rank());
+            }
+            if (rank == segment.position->first) return;
+            auto& order = node_->tree_->device_order_;
+            auto& hint = node_->tree_->device_hint_;
+            if (hint == segment.position) hint = order.end();
+            auto handle = order.extract(segment.position);
+            handle.key() = rank;
+            hint = order.insert(hint, std::move(handle));
+            FatalCheck(hint->second == node_, "a Device boundary has a unique eviction rank");
+            segment.position = hint;
+        }
+
         Node* node_{nullptr};
         const CacheBlockRef* block_{nullptr};
     };
@@ -1132,6 +1149,8 @@ private:
     Config config_;
     bool ranks_device_segments_{false};
     DeviceOrder device_order_;
+    // A hit refreshes consecutive boundaries in the same access epoch.
+    DeviceOrder::iterator device_hint_{device_order_.end()};
     CheckpointTree* checkpoints_;
     LowerTierEntriesObserver lower_tier_entries_observer_;
     bool invalidating_disk_entries_{false};

@@ -405,7 +405,10 @@ For segment write-back with only prefix-closed cached groups, all Device
 blocks at one boundary require the same subtree to leave. The boundary tree
 indexes each boundary by its earliest block in LRU order. Registration,
 relocation, access, and removal maintain this rank. The index borrows the
-entry's block reference, so it never pins a block. Each admission checks
+entry's block reference, so it never pins a block. When a non-leading
+member moves to an epoch later than the current minimum, the rank stays
+the same. A change to the leading member or a tie at the minimum still
+requires comparing the members' full eviction keys. Each admission checks
 current pins and protected hits, charges each newly selected boundary once,
 and emits maximal subtrees in selection order with their original postorder
 and stranded-suffix accounting. The same capacity shadow and minimization

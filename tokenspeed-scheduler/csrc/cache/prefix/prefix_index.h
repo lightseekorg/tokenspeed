@@ -1688,7 +1688,7 @@ private:
     void reorderEntry(CacheEntryIterator entry_it) {
         const EvictionOrder key = evictionOrder(*entry_it);
         entry_it->available_order.Rekey(key);
-        entry_it->device_registration.Rekey();
+        entry_it->device_registration.OnChange(key.last_access_epoch, {key.lcm_block_id, key.slot_index});
         if (entry_it->common_order.Registered()) entry_it->common_order.Rekey(key);
         if (entry_it->disk_common_order.Registered()) entry_it->disk_common_order.Rekey(key);
     }

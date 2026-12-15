@@ -988,6 +988,71 @@ TEST(PrefixCacheIndexEvictionOrderTest, AnEpochBatchRanksAMovedEntryAtItsNewLoca
     EXPECT_EQ(index.Evict(pool, to), KeyOf("moved"));
 }
 
+TEST(PrefixCacheIndexDeviceOrderTest, RankTracksTiesRelocationAndRemoval) {
+    BlockPool device(8, {2});
+    BoundaryTree tree{BoundaryTree::Config{.prefix_granularity = 4,
+                                           .closed_blocks_per_page = 2,
+                                           .num_state_groups = 0,
+                                           .has_prefix_closed_groups = true,
+                                           .has_host_tier = false,
+                                           .has_disk_tier = false,
+                                           .queue_dead_candidates = false},
+                      nullptr};
+    tree.EnableDeviceSegmentRanking();
+    PrefixCacheIndex index(kGroupId);
+    index.TrackBoundaries(tree, device, /*host_pool=*/nullptr, /*disk_pool=*/nullptr, /*state=*/false, /*closed=*/true);
+    std::vector<CacheKey> keys;
+    for (const char* hash : {"a", "b", "c"}) {
+        for (int offset = 0; offset < 2; ++offset) {
+            CacheKey key = KeyOf(hash);
+            key.page_offset = offset;
+            keys.push_back(key);
+            auto block = device.AcquireBlock(kGroupId);
+            ASSERT_TRUE(block);
+            index.Register(device, block, key, /*access_epoch=*/10, offset, CacheBoundaryKind::kChunk,
+                           /*newly_cached=*/nullptr, /*session=*/nullptr);
+        }
+    }
+    const auto check = [&] {
+        for (const auto& [rank, node] : tree.RankedDeviceSegments()) {
+            const auto members = node->DeviceMembers();
+            ASSERT_FALSE(members.empty());
+            EXPECT_EQ(rank, std::ranges::min_element(members, {}, &BoundaryTree::DeviceMember::Rank)->Rank());
+        }
+    };
+    ASSERT_EQ(tree.RankedDeviceSegments().size(), 3u);
+    check();
+    const auto touch = [&](int i, std::uint64_t epoch) {
+        const auto match =
+            index.AcquireMatched(device, keys, i, GroupPrefixProbe{.hits = {1}}, epoch, /*session=*/nullptr);
+        ASSERT_EQ(match.blocks.size(), 1u);
+        EXPECT_TRUE(match.blocks.front());
+        check();
+    };
+    // Refresh the non-leading member first, tie the epochs, then move the leader back.
+    touch(0, 40);
+    touch(1, 40);
+    touch(1, 1);
+    auto block = device.AcquireBlock(kGroupId);
+    ASSERT_TRUE(block);
+    const auto from = index.LocationOf(device, keys[1]);
+    ASSERT_TRUE(from);
+    index.Relocate(device, *from, block);
+    check();
+    block.reset();
+    // Remove the last rekeyed boundary before rekeying another one.
+    for (int i : {0, 1}) {
+        const auto location = index.LocationOf(device, keys[i]);
+        ASSERT_TRUE(location);
+        EXPECT_EQ(index.Evict(device, *location), keys[i]);
+    }
+    touch(2, 45);
+    touch(3, 45);
+    touch(4, 4);
+    check();
+    EXPECT_EQ(tree.RankedDeviceSegments().size(), 2u);
+}
+
 TEST(PrefixCacheIndexCommonOrderTest, TracksBothTiersAndUsesOnlySourceRecency) {
     BlockPool source(4, {1});
     BlockPool peer(4, {1});
