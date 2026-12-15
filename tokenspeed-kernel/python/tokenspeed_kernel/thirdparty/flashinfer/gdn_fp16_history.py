@@ -83,6 +83,20 @@ def _compile(device, tokens, heads, value_heads, pitches, heads_per_cta):
     )
 
 
+@lru_cache(maxsize=32)
+def _compile_tiers(device, tokens, heads, value_heads, pitches):
+    # FlashInfer picks the value heads per CTA from the batch size: 1, then 2
+    # when it divides the value heads of a key head, then all of them. Compile
+    # every tier with the first launch, so that a batch size seen later cannot
+    # compile on the forward thread.
+    heads_per_key = value_heads // heads
+    tiers = {1, heads_per_key, 2 if heads_per_key % 2 == 0 else 1}
+    return {
+        hpc: _compile(device, tokens, heads, value_heads, pitches, hpc)
+        for hpc in sorted(tiers)
+    }
+
+
 def verify_fp16_history(
     q,
     k,
@@ -190,9 +204,9 @@ def verify_fp16_history(
         0,
         whole_device=True,
     )
-    fn = _compile(
-        device, tokens, heads, hv, tuple(x.stride(1) // dim for x in (q, k, v)), hpc
-    )
+    fn = _compile_tiers(
+        device, tokens, heads, hv, tuple(x.stride(1) // dim for x in (q, k, v))
+    )[hpc]
     fn(
         q,
         k,
