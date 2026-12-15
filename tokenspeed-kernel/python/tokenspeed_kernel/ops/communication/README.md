@@ -313,9 +313,11 @@ words is armed, then re-arms it. Its own call count and parity slots order its
 calls as described earlier, and its workspace holds
 `2 * ranks * float_cap_bytes`; a `float_cap_bytes` of 0 allocates none. A
 gather of 256 KiB per rank or more runs on every SM, a smaller one on 64 CTAs.
-`AutoBackend.all_gather_float_words_single` takes it where it serves the size;
-the owned decode top-k gathers its scores and query rider through it, so the
-KVP decode prepares it only for DSA models. That owned selection
+`AutoBackend.all_gather_float_words_single` uses it for fitting payloads.
+For DSA decode, `cute_dsl_ll_all_gather_with_query` reads separate scores
+and query heads in the same push. It receives scores in rank order and
+query heads in token order, so attention can use them directly. Both
+variants share the float workspace, prepared only for DSA. The owned selection
 (`dsa_select_owned_candidates`) runs on SM100 and SM103 only, so on SM107 a
 DSA model under KVP reserves this workspace without using it: 128 MiB per rank
 at KVP 8 (`2 * 8 * 8 MiB`), beside the 32 MiB byte workspace

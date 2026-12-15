@@ -301,15 +301,15 @@ class LLExchange:
         self.slot = UNIT if floats else 2 * UNIT
 
     @cute.jit
-    def __call__(self, src: Int64, out: Int64, peers: cute.Tensor, ctrl: Int64, units: Int32, cap: Int32, rank: Int32, grid: Int32, multicast: Int64, timeout: Int64, stream: cuda.CUstream):  # fmt: skip
+    def __call__(self, src: Int64, out: Int64, peers: cute.Tensor, ctrl: Int64, units: Int32, cap: Int32, rank: Int32, grid: Int32, multicast: Int64, timeout: Int64, query, stream: cuda.CUstream):  # fmt: skip
         self.kernel(
-            src, out, peers, ctrl, units, cap, rank, grid, multicast, timeout
+            src, out, peers, ctrl, units, cap, rank, grid, multicast, timeout, query
         ).launch(  # fmt: skip
             grid=(grid, 1, 1), block=(THREADS, 1, 1), stream=stream
         )
 
     @cute.kernel
-    def kernel(self, src: Int64, out: Int64, peers: cute.Tensor, ctrl: Int64, units: Int32, cap: Int32, rank: Int32, grid: Int32, multicast: Int64, timeout: Int64):  # fmt: skip
+    def kernel(self, src: Int64, out: Int64, peers: cute.Tensor, ctrl: Int64, units: Int32, cap: Int32, rank: Int32, grid: Int32, multicast: Int64, timeout: Int64, query):  # fmt: skip
         """Push this rank's units for the call's parity, then poll every rank's."""
         tid, _, _ = cute.arch.thread_idx()
         block, _, _ = cute.arch.block_idx()
@@ -325,13 +325,14 @@ class LLExchange:
         i = start
         if cutlass.const_expr(self.multicast):
             while i < Int64(units):
-                self.push(src + i * UNIT, multicast + (sender_row + i) * self.slot, epoch)  # fmt: skip
+                source = self.source(src, i, query)
+                self.push(source, multicast + (sender_row + i) * self.slot, epoch)
                 i = i + stride
         else:
             while i < total:
                 d = i // Int64(units)
                 j = i - d * Int64(units)
-                source = src + (j if self.gather else i) * UNIT
+                source = self.source(src, j if self.gather else i, query)
                 self.push(source, peers[Int32(d)] + (sender_row + j) * self.slot, epoch)  # fmt: skip
                 i = i + stride
         # Receive: unit j of rank s from this rank's slot [parity][s][j].
@@ -343,13 +344,33 @@ class LLExchange:
             j = i - s * Int64(units)
             slot = mine + ((parity_row + s) * Int64(cap) + j) * self.slot
             if cutlass.const_expr(self.floats):
-                _poll_float_unit(slot, out + i * UNIT, deadline)
+                dest = out + i * UNIT
+                if cutlass.const_expr(query is not None):
+                    _, query_out, score_units, row_units = query
+                    if j < score_units:
+                        dest = out + (s * score_units + j) * UNIT
+                    else:
+                        # Each sender fills its head slice in [token, rank, bytes].
+                        offset = j - score_units
+                        token = Int32(offset) // row_units
+                        shift = (Int64(token) * (self.ranks - 1) + s) * row_units
+                        dest = query_out + (offset + shift) * UNIT
+                _poll_float_unit(slot, dest, deadline)
             else:
                 _poll_unit(slot, out + i * UNIT, epoch, deadline)
             i = i + stride
         cute.arch.sync_threads()
         if tid == 0:
             _finish(ctrl, Uint32(grid), count)
+
+    @cute.jit
+    def source(self, src: Int64, unit: Int64, query):
+        address = src + unit * UNIT
+        if cutlass.const_expr(query is not None):
+            query_in, _, score_units, _ = query
+            if unit >= score_units:
+                address = query_in + (unit - score_units) * UNIT
+        return address
 
     @cute.jit
     def push(self, src: Int64, dst: Int64, epoch: Uint32):
@@ -360,11 +381,12 @@ class LLExchange:
 
 
 @functools.cache
-def _compiled(ranks: int, gather: bool, multicast: bool, floats: bool, device_index: int):  # fmt: skip
+def _compiled(ranks: int, gather: bool, multicast: bool, floats: bool, device_index: int, *, with_query: bool):  # fmt: skip
     with torch.cuda.device(device_index):
         peers = make_fake_compact_tensor(cutlass.Int64, (ranks,), assumed_align=8)
         args = (Int64(0), Int64(0), peers, Int64(0), Int32(1), Int32(1), Int32(0))
-        args += (Int32(1), Int64(0), Int64(1), make_fake_stream())
+        query = (Int64(0), Int64(0), Int32(1), Int32(1)) if with_query else None
+        args += (Int32(1), Int64(0), Int64(1), query, make_fake_stream())
         return cute.compile(LLExchange(ranks, gather, multicast, floats), *args)
 
 
@@ -412,6 +434,7 @@ class LLExchangeState:
                     gather and (self.multicast_ptr != 0),
                     False,
                     device.index,
+                    with_query=False,
                 )
             # A float cap's slots start armed with the sentinel.
             self.float_workspace: torch.Tensor | None = None
@@ -433,13 +456,15 @@ class LLExchangeState:
                     int(self.float_handle.multicast_ptr or 0) if multicast else 0
                 )
                 self.float_ctrl = torch.zeros(2, dtype=torch.int64, device=device)
-                _compiled(
-                    self.ranks,
-                    True,
-                    self.float_multicast_ptr != 0,
-                    True,
-                    device.index,
-                )
+                for with_query in (False, True):
+                    _compiled(
+                        self.ranks,
+                        True,
+                        self.float_multicast_ptr != 0,
+                        True,
+                        device.index,
+                        with_query=with_query,
+                    )
             # Scores peers read in place, after every rank's scores address (no ordinary storage).
             self.score_cap_bytes = score_cap_bytes
             self.score_region: torch.Tensor | None = None
@@ -499,13 +524,29 @@ class LLExchangeState:
         return 0 < payload_bytes <= cap and payload_bytes % UNIT == 0
 
     def launch(
-        self, src: torch.Tensor, out: torch.Tensor, *, gather: bool, floats: bool
+        self,
+        src: torch.Tensor,
+        out: torch.Tensor,
+        *,
+        gather: bool,
+        floats: bool,
+        query: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> None:
         """Run one call; the public entries validate the tensors first.
 
         ``floats`` (gathers only) sends float words as themselves.
         """
         payload = src.numel() * src.element_size() // (1 if gather else self.ranks)
+        query_args = None
+        if query is not None:
+            query_in, query_out = query
+            query_args = (
+                Int64(query_in.data_ptr()),
+                Int64(query_out.data_ptr()),
+                Int32(payload // UNIT),
+                Int32(query_in.shape[1] // UNIT),
+            )
+            payload += query_in.nbytes
         units = payload // UNIT
         # A large float gather is bandwidth-bound and takes every SM it can
         # use; smaller calls leave SMs to the kernels they overlap.
@@ -514,7 +555,14 @@ class LLExchangeState:
         stream = cuda.CUstream(torch.cuda.current_stream(self.device).cuda_stream)
         multicast_ptr = self.float_multicast_ptr if floats else self.multicast_ptr
         multicast = gather and multicast_ptr != 0
-        _compiled(self.ranks, gather, multicast, floats, self.device.index)(
+        _compiled(
+            self.ranks,
+            gather,
+            multicast,
+            floats,
+            self.device.index,
+            with_query=query is not None,
+        )(
             Int64(src.data_ptr()),
             Int64(out.data_ptr()),
             self.float_peers_view if floats else self.peers_view,
@@ -525,6 +573,7 @@ class LLExchangeState:
             Int32(grid),
             Int64(multicast_ptr),
             Int64(self.timeout_ns),
+            query_args,
             stream,
         )
 
