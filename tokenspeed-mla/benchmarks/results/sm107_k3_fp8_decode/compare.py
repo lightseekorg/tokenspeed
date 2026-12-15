@@ -120,7 +120,7 @@ def capture(backend, inputs, metadata, workspace, expected):
     return graph, start, stop, out, lse, dict(eager=eager, replay=replay)
 
 
-def run_case(old, b, q, k, h, workspace, l2_bytes, reverse):
+def run_case(old, baseline_layout, b, q, k, h, workspace, l2_bytes, reverse):
     torch.manual_seed(42)
     pages = b * k // 64
     copies = next(n for n in [2, 4, 5, 10, 20] if n * b * k * 576 >= 4 * l2_bytes)
@@ -158,9 +158,21 @@ def run_case(old, b, q, k, h, workspace, l2_bytes, reverse):
             for idx, (_, start, stop, *_) in enumerate(captures):
                 samples[idx].append(start.elapsed_time(stop) * 1000 / ITERS)
     before, after = map(statistics.median, samples)
-    old_splits, old_bytes = old._get_sm107_split_kv_and_workspace_size(
-        b, math.ceil(q * h / 256), 256, 512, 4 * old.get_max_active_clusters(4), k, 1
-    )
+    if baseline_layout == "packed":
+        old_tile, old_splits, old_bytes = old._plan_sm107_decode(
+            b, q * h, 512, k, 1, FP8
+        )
+    else:
+        old_tile = 256
+        old_splits, old_bytes = old._get_sm107_split_kv_and_workspace_size(
+            b,
+            math.ceil(q * h / old_tile),
+            old_tile,
+            512,
+            4 * old.get_max_active_clusters(4),
+            k,
+            1,
+        )
     tile, splits, size = candidate._plan_sm107_decode(b, q * h, 512, k, 1, FP8)
     stats = dict(
         batch=b,
@@ -168,6 +180,7 @@ def run_case(old, b, q, k, h, workspace, l2_bytes, reverse):
         kv=k,
         heads=h,
         tile=tile,
+        before_tile=old_tile,
         before_splits=old_splits,
         after_splits=splits,
         before_bytes=old_bytes,
@@ -189,6 +202,12 @@ def run_case(old, b, q, k, h, workspace, l2_bytes, reverse):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--baseline", required=True)
+    parser.add_argument(
+        "--baseline-layout",
+        choices=("m256", "packed"),
+        required=True,
+        help="Choose the original M256 planner or the packed M128/M256 planner for baseline metadata.",
+    )
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--reverse", action="store_true")
     args = parser.parse_args()
@@ -221,7 +240,14 @@ def main():
     with tempfile.TemporaryDirectory() as temp:
         old = load_baseline(args.baseline, Path(temp))
         for case in cases[::-1] if args.reverse else cases:
-            result = run_case(old, *case, workspace, props.L2_cache_size, args.reverse)
+            result = run_case(
+                old,
+                args.baseline_layout,
+                *case,
+                workspace,
+                props.L2_cache_size,
+                args.reverse,
+            )
             results.append(result)
             row = result["stats"]
             print(

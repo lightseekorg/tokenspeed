@@ -200,19 +200,35 @@ probabilities remain FP8, and split-KV partials remain FP32.
 
 The public wrapper uses FP32 for softmax exponentials and row sums. Packed
 FP16 softmax remains an explicit option for direct kernel construction.
-In the mixed-cluster kernel, both precisions handle each softmax group's
-final tile in the masked tail loop. This removes final-sum exchange branches
-from the full-tile loop while preserving causal masks and odd/even tile counts.
+In the two-CTA path one warp group carries the running maximum and sum in
+registers. Each CTA reads 64 keys. The PV operand can reuse half the
+128-channel slabs at the same shared memory offsets. After QK completes,
+TMA replaces only the other half. PV completion releases the slot for K.
+The shared seven-stage ring includes the K RoPE data.
+
+In the four-CTA path, two softmax groups alternate tiles. For pages of
+64 tokens or fewer, TMA multicasts the matching K slabs to the PV pair.
+The two physical rings share the same stage and barrier offsets. The PV
+pair reserves two slots when the QK pair loads the two halves of Q.
+A 128-token page uses separate V transfers because a V load spans both
+K halves.
+
 Unsplit walks retain the normalization base for maximum increases of up to
 4 log2 units; split chunks use 8. This reduces PV rescaling and bounds the
 unnormalized probabilities by 16 and 256 respectively, within FP8 E4M3's range.
 The normalization base affects FP8 rounding, so output and LSE accuracy are
 checked against an FP32 reference.
 
-Automatic split-KV planning targets one wave of the selected cluster size.
-Pairs use the full two-CTA capacity. Mixed grids reserve `clusters // 16`
-four-CTA slots to limit slower fallback work. The wrapper applies
-`min_split_kv` before removing empty trailing splits. For tile height `M`,
+Automatic split-KV planning starts with one wave. The pair grid trims
+33 or 34 splits to 32 to avoid a second reduction pass. For FP8 output
+at KV capacities of 64K or more, the mixed grid includes spare pairs in
+the wave budget. At 96K or more, work covering a quarter to one such
+wave can target three waves so cluster launch control can redistribute
+shorter walks. The wrapper honors the requested minimum before removing
+empty trailing splits. Up to 16 splits, threads compute the weights in
+registers. Larger reductions share weights through shared memory.
+See the [SM107 measurements](benchmarks/results/sm107_k3_fp8_decode/README.md)
+for the speed and workspace tradeoff. For tile height `M`,
 the workspace requires `B * ceil(H * q_len / M) * M * split_kv * 513 * 4`
 bytes, or zero when unsplit. A different grid can increase the split count
 even when it processes fewer rows. The reducer uses the same tile height

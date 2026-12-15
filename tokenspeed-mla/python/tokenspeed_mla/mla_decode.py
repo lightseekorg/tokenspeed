@@ -839,6 +839,23 @@ def _get_sm107_split_kv_and_workspace_size(
     return split_kv, workspace_size
 
 
+def _sm107_mixed_split_floor(
+    work_items: int, max_seq_len: int, max_active_pairs: int
+) -> int:
+    """Balance mixed grids across fast four-CTA clusters and leftover pairs."""
+    # A long tail of two-CTA work can dominate a single wave. Leave
+    # about 1/16 of mixed capacity free, then give CLC smaller chunks
+    # to redistribute when each unsplit walk spans at least 768 tiles.
+    capacity = max_active_pairs // 2
+    wave = capacity - capacity // 16
+    if max_seq_len < 65536 or work_items > wave:
+        return 1
+    waves = 3 if max_seq_len >= 98304 and 4 * work_items >= wave else 1
+    # Stay inside the small reduction bucket and limit the number of
+    # slower pairs used for narrow grids.
+    return min(15, waves * wave // work_items)
+
+
 def _plan_sm107_decode(
     batch_size: int,
     query_rows: int,
@@ -852,9 +869,17 @@ def _plan_sm107_decode(
         batch_size, query_rows, max_seq_len, output_dtype, get_max_active_clusters(2)
     )
     cluster_size = 2 if m_tile == SM107_MLA_PAIR_M_TILE else 4
+    query_tiles = ceil_div(query_rows, m_tile)
+    if m_tile == SM107_MLA_M_TILE and output_dtype == torch.float8_e4m3fn:
+        min_split_kv = max(
+            min_split_kv,
+            _sm107_mixed_split_floor(
+                batch_size * query_tiles, max_seq_len, get_max_active_clusters(2)
+            ),
+        )
     split_kv, workspace_size = _get_sm107_split_kv_and_workspace_size(
         batch_size,
-        ceil_div(query_rows, m_tile),
+        query_tiles,
         m_tile,
         kv_lora_rank,
         get_max_active_clusters(cluster_size) * cluster_size,

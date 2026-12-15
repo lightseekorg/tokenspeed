@@ -44,6 +44,7 @@ class _Case:
     kv_len: int
     heads: int
     q_len: int
+    page_size: int = 64
 
     def __post_init__(self):
         if min(self.batch, self.kv_len, self.heads, self.q_len) <= 0:
@@ -58,7 +59,7 @@ class _Case:
 
 def _make_inputs(case, dtype_name, variable_kv, device):
     """Return deterministic Q, paged KV, page tables and request-local KV lengths."""
-    page_size = 64
+    page_size = case.page_size
 
     generator = torch.Generator(device=device).manual_seed(42)
     dtype = {
@@ -443,6 +444,8 @@ def test_sm107_packed_tile_selection(batch, rows, kv_len, pairs, expected_tile):
     "batch,tiles,kv_len,minimum,expected",
     [
         (1, 3, 65536, 1, 32),
+        (1, 3, 131072, 1, 32),
+        (1, 3, 131072, 34, 34),
         (4, 3, 65536, 1, 8),
         (16, 1, 65536, 1, 6),
         (16, 3, 65536, 4, 4),
@@ -457,6 +460,36 @@ def test_sm107_pair_workspace(batch, tiles, kv_len, minimum, expected):
     )
     assert splits == expected
     assert size == (batch * tiles * 128 * splits * 513 * 4 if splits > 1 else 0)
+
+
+@pytest.mark.parametrize(
+    "batch,kv_len,minimum,expected",
+    [
+        (1, 32768, 1, 13),
+        (1, 65536, 1, 15),
+        (4, 65536, 1, 4),
+        (4, 131072, 1, 12),
+        (16, 65536, 1, 1),
+        (16, 131072, 1, 3),
+        (16, 131072, 5, 5),
+        (64, 131072, 1, 1),
+    ],
+)
+def test_sm107_mixed_grid_split_workspace(
+    monkeypatch, batch, kv_len, minimum, expected
+):
+    import tokenspeed_mla.mla_decode as decode
+
+    # Supply device occupancy for a GPU with 42 four-CTA slots plus 18 pairs.
+    monkeypatch.setattr(decode, "get_max_active_clusters", {2: 102, 4: 42}.__getitem__)
+    tile, splits, size = decode._plan_sm107_decode(
+        batch, 768, 512, kv_len, minimum, torch.float8_e4m3fn
+    )
+    assert (tile, splits) == (256, expected)
+    assert size == (batch * 768 * splits * 513 * 4 if splits > 1 else 0)
+    assert size <= decode.tokenspeed_mla_decode_workspace_size(
+        batch, 96, 8, 512, minimum, 204
+    )
 
 
 def test_sm107_split_minimum_is_preserved():
@@ -1192,7 +1225,9 @@ def _check_sm107_output_gpu(
     with torch.cuda.graph(graph, stream=stream):
         _, lse = _call_sm107_decode(**kwargs)
     out.fill_(0.0)
-    graph.replay()
+    # Consecutive replays exercise stage recycling without host synchronization.
+    for _ in range(8):
+        graph.replay()
     torch.cuda.synchronize()
     check(lse)
 
@@ -2068,6 +2103,23 @@ class TestGPU:
     def test_reducer_capacity_preserves_outputs(self, q_len, causal_mask):
         _run_gpu_check(
             _check_reducer_capacity_preserves_outputs, (q_len, causal_mask), 600
+        )
+
+    @pytest.mark.parametrize("page_size", [32, 64, 128])
+    @pytest.mark.parametrize("heads,q_len", [(24, 4), (96, 8)])
+    def test_sm107_kv_reuse_after_wrap(self, page_size, heads, q_len):
+        if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (
+            10,
+            7,
+        ):
+            pytest.skip("Requires SM107")
+        # Both cluster sizes reuse slots across several turns of the K ring.
+        # Include a partial page, a causal tail and uneven split lengths.
+        case = _Case(4, 32769, heads, q_len, page_size=page_size)
+        _run_gpu_check(
+            _check_sm107_output_gpu,
+            (case, True, True, 3, False, torch.float8_e4m3fn),
+            300,
         )
 
     def test_sm107_default_softmax_accuracy_and_cuda_graph(self):
