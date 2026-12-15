@@ -25,11 +25,6 @@ from typing import TYPE_CHECKING
 import torch
 from tokenspeed_kernel.ops.sampling.cuda import (
     chain_speculative_sampling_target_only,
-)
-from tokenspeed_kernel.ops.sampling.cuda import (
-    fused_topk_topp_available as _FUSED_TOPK_TOPP_AVAILABLE,
-)
-from tokenspeed_kernel.ops.sampling.cuda import (
     fused_topk_topp_renorm,
 )
 from tokenspeed_kernel.ops.sampling.flashinfer import (
@@ -324,11 +319,8 @@ class FlashInferFullSamplingBackend(FlashInferSamplingBackend):
             )
             probs = softmax(logits, temperature=temperatures.view(-1, 1))
 
-            if _FUSED_TOPK_TOPP_AVAILABLE:
-                # Fused replacement for the back-to-back top_k_renorm_prob +
-                # top_p_renorm_prob(is_deterministic=True) pair. Sentinel
-                # K = 1<<30 in top_ks routes per-row through the radix top-p
-                # only path.
+            use_fused = self._fused_renorm_supported(logits.shape[1])
+            if use_fused:
                 probs = fused_topk_topp_renorm(
                     probs,
                     top_ks,
@@ -346,7 +338,7 @@ class FlashInferFullSamplingBackend(FlashInferSamplingBackend):
                 offset=offsets,
                 deterministic=True,
             )
-            needs_tp_sync = not _FUSED_TOPK_TOPP_AVAILABLE
+            needs_tp_sync = not use_fused
         if global_server_args_dict["numerics"] in BITWISE_ENVELOPES:
             # Greedy maximizes the penalized logits.
             batch_next_token_ids = canonical_greedy_tokens(
@@ -449,11 +441,8 @@ class FlashInferFullSamplingBackend(FlashInferSamplingBackend):
         target_probs = self._verify_softmax(
             logits, temperature=temperatures.view(-1, 1)
         )
-        if _FUSED_TOPK_TOPP_AVAILABLE:
-            # Fused replacement for the back-to-back top_k_renorm_prob +
-            # top_p_renorm_prob(is_deterministic=True) pair. Sentinel
-            # K = 1<<30 in top_ks routes per-row through the radix top-p
-            # only path.
+        use_fused = self._fused_renorm_supported(logits.shape[1])
+        if use_fused:
             target_probs = fused_topk_topp_renorm(
                 target_probs,
                 top_ks,
@@ -520,7 +509,7 @@ class FlashInferFullSamplingBackend(FlashInferSamplingBackend):
         # TP-rank sync BEFORE _accumulate_counts so per-rank counts stay aligned.
         # For fused top-k + top-p, the results are bit-identical across ranks.
         # So we don't need to broadcast the results.
-        if not _FUSED_TOPK_TOPP_AVAILABLE:
+        if not use_fused:
             self.broadcast_verify_outputs()
 
         # Accumulate accepted tokens into counts. accept_index is [bs, N]

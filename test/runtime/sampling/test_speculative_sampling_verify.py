@@ -83,10 +83,10 @@ def _fake_kernels(monkeypatch, module, seen: dict) -> None:
             seen["draft_probs"] = kwargs["draft_probs"].index_select(0, mapping)
         kwargs["accept_token_num"].zero_()
 
-    monkeypatch.setattr(module, "_FUSED_TOPK_TOPP_AVAILABLE", False)
+    monkeypatch.setattr(fi, "_FUSED_TOPK_TOPP_AVAILABLE", False)
     monkeypatch.setattr(module, "gather_and_expand_scalars", gather)
     monkeypatch.setattr(
-        module, "softmax", lambda logits, temperature: torch.softmax(logits.float(), -1)
+        fi, "softmax", lambda logits, temperature: torch.softmax(logits.float(), -1)
     )
     monkeypatch.setattr(module, "top_k_renorm_prob", lambda probs, top_ks: probs)
     monkeypatch.setattr(
@@ -113,6 +113,40 @@ def _recorded_draft_probs() -> torch.Tensor:
     probs[4, :-1] = torch.softmax(torch.randn(N - 1, VOCAB), -1)
     probs[1, :-1] = torch.softmax(torch.randn(N - 1, VOCAB), -1)
     return probs
+
+
+@pytest.mark.parametrize("module", [fi, ff], ids=["flashinfer", "flashinfer_full"])
+@pytest.mark.parametrize("vocab", [32, 1023, 1024])
+def test_verify_small_vocab_uses_generic_filters_and_rank_zero_lengths(
+    monkeypatch, module, vocab
+):
+    _fake_kernels(monkeypatch, module, {})
+    backend_cls = (
+        fi.FlashInferSamplingBackend
+        if module is fi
+        else ff.FlashInferFullSamplingBackend
+    )
+    backend = backend_cls(replace(_config(enable=False), vocab_size=vocab))
+
+    def fused(probs, top_ks, top_ps, *, in_place_skip):
+        assert probs.shape[1] >= 1024
+        return probs
+
+    # The local chain accepts only the bonus. Simulate a different result on
+    # rank zero to check that the generic path publishes the agreed lengths.
+    monkeypatch.setattr(fi, "_FUSED_TOPK_TOPP_AVAILABLE", True)
+    monkeypatch.setattr(module, "fused_topk_topp_renorm", fused)
+    monkeypatch.setattr(fi, "pdl_enabled", lambda: False)
+    monkeypatch.setattr(
+        backend, "broadcast_verify_outputs", lambda: backend._accept_length_buf.fill_(N)
+    )
+    _, lengths = backend.verify(
+        LogitsProcessorOutput(next_token_logits=torch.zeros(2 * N, vocab)),
+        replace(_info(None), vocab_size=vocab),
+        torch.zeros((2, N), dtype=torch.int64),
+        tree=None,
+    )
+    assert lengths.tolist() == [N if vocab < 1024 else 1] * 2
 
 
 @pytest.mark.parametrize("module", [fi, ff], ids=["flashinfer", "flashinfer_full"])

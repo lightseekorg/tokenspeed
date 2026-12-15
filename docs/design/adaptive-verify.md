@@ -97,7 +97,8 @@ serving owns no packed scratch.
 FlashInfer supports dense packed rejection sampling and target-only sampling.
 Its compact rows use the same native temperature, top-k and deterministic top-p
 renormalization as uniform verify, gathering filters from the original request
-slots. Greedy and stochastic requests can share one graph. Startup profiles the
+slots. Both paths use generic filters for vocabularies smaller than 1024.
+Greedy and stochastic requests can share one graph. Startup profiles the
 representative nucleus path; the fast FlashInfer backend does not support
 min-p, and the penalty-bearing full backend has no packed path. The Triton
 chain also supports sparse q and target-only sampling. Sparse rejection

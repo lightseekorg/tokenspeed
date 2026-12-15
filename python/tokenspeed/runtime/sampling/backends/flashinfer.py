@@ -942,12 +942,8 @@ class FlashInferSamplingBackend(SamplingBackend):
                 logits,
                 temperature=temperatures,
             )
-            if _FUSED_TOPK_TOPP_AVAILABLE:
-                # Fused replacement for the back-to-back top_k_renorm_prob +
-                # top_p_renorm_prob(is_deterministic=True) pair. Sentinel
-                # K = 1<<30 in top_ks routes per-row through the radix top-p
-                # only path. Availability decided once in
-                # tokenspeed_kernel.ops.sampling.cuda.
+            use_fused = self._fused_renorm_supported(logits.shape[1])
+            if use_fused:
                 target_probs = fused_topk_topp_renorm(
                     target_probs,
                     top_ks,
@@ -1047,7 +1043,7 @@ class FlashInferSamplingBackend(SamplingBackend):
             # verifier meets the same requirement: fixed grids, per-program
             # reductions and no atomics, so equal inputs give equal outputs
             # on every rank.
-            needs_tp_sync = pdl_enabled() or not _FUSED_TOPK_TOPP_AVAILABLE
+            needs_tp_sync = pdl_enabled() or not use_fused
         logprobs_local = None
         if self.config.enable_output_logprobs and dp_sampling:
             # DP verify logits are still sharded by request at this point.
@@ -1165,7 +1161,7 @@ class FlashInferSamplingBackend(SamplingBackend):
         return filtered
 
     @staticmethod
-    def _fused_verify_renorm_supported(vocab_size: int) -> bool:
+    def _fused_renorm_supported(vocab_size: int) -> bool:
         return _FUSED_TOPK_TOPP_AVAILABLE and vocab_size >= _FUSED_TOPK_TOPP_MIN_VOCAB
 
     def _verify_probabilities(self, logits, temperatures, top_ks, top_ps):
@@ -1173,7 +1169,7 @@ class FlashInferSamplingBackend(SamplingBackend):
         if logits.shape[0] == 0:
             return logits.to(torch.float32).contiguous()
         probabilities = softmax(logits, temperature=temperatures)
-        if self._fused_verify_renorm_supported(logits.shape[1]):
+        if self._fused_renorm_supported(logits.shape[1]):
             return fused_topk_topp_renorm(
                 probabilities, top_ks, top_ps, in_place_skip=False
             )
@@ -1428,12 +1424,13 @@ class FlashInferSamplingBackend(SamplingBackend):
         # top-k and top-p and renormalized (a row that cuts nothing keeps its
         # softmax values). The unfused cut reads every row, so only the fused
         # one lets greedy rows skip the softmax and the cut.
+        use_fused = self._fused_renorm_supported(logits.shape[1])
         probs = softmax(
             logits,
             temperature=temperatures,
-            skip_greedy_top_ks=top_ks if _FUSED_TOPK_TOPP_AVAILABLE else None,
+            skip_greedy_top_ks=top_ks if use_fused else None,
         )
-        if _FUSED_TOPK_TOPP_AVAILABLE:
+        if use_fused:
             probs = fused_topk_topp_renorm(probs, top_ks, top_ps, in_place_skip=True)
         else:
             cut = top_k_renorm_prob(probs, top_ks)
