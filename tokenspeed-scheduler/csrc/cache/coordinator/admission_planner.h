@@ -477,6 +477,12 @@ protected:
                     if (!child->OnDevice()) continue;
                     if (const Visit* status = visited.Find(child)) {
                         if (*status == Visit::kBlocked) return false;
+                    } else if (const auto* pin = boundary_tree_.DeviceSubtreePin(child)) {
+                        // A skipped ranked root has no visit in this admission.
+                        // Restore the shared ancestor path without walking the subtree.
+                        boundary_tree_.RememberDevicePin(child, pin);
+                        visited[node] = Visit::kBlocked;
+                        return false;
                     } else {
                         pending.push_back(child);
                     }

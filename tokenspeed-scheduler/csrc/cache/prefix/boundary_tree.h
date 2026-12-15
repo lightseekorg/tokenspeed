@@ -407,18 +407,26 @@ public:
 
     // Borrow one index entry per blocked subtree. Its external owners can
     // change between admissions, so check the live reference on every hit.
-    bool IsDeviceSubtreePinned(const Node* node) const {
-        if (!device_pins_) return false;
+    const CacheBlockRef* DeviceSubtreePin(const Node* node) const {
+        if (!device_pins_) return nullptr;
         const auto it = device_pins_->find(node);
-        return it != device_pins_->end() && !it->second->unique();
+        return it != device_pins_->end() && !it->second->unique() ? it->second : nullptr;
     }
+    bool IsDeviceSubtreePinned(const Node* node) const { return DeviceSubtreePin(node) != nullptr; }
 
     void RememberDevicePin(const Node* node, const CacheBlockRef* pin) const {
         if (!device_pins_) return;
+        // A sibling's release or removal can leave a live pin below an
+        // expired or missing ancestor. Walk past the initial live entries.
+        bool updated = false;
         for (; node && node->device_segment_; node = node->parent) {
             auto& current = (*device_pins_)[node];
-            if (current && !current->unique()) break;
+            if (current && !current->unique()) {
+                if (updated) break;
+                continue;
+            }
             current = pin;
+            updated = true;
         }
     }
 

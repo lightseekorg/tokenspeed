@@ -411,7 +411,7 @@ subtree. `selectClosedSegments` ranks each boundary by its earliest block
 in LRU order. Request reclaims and lone-request recovery use the block walk.
 Each admission checks its own protected hits and capacity. Across plans,
 `BoundaryTree` remembers which block pins a subtree, rechecks its reference
-count on each lookup and clears affected paths on removal. Peer exports
+count on each lookup, and clears affected paths on removal. Peer exports
 disable pin reuse.
 
 Replicated groups have one ownership bucket: every Host hit needs a Device

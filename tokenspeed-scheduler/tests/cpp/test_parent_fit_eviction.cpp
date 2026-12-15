@@ -168,6 +168,53 @@ TEST(DeviceSegmentAdmissionTest, RemovingAnIntermediateMemberBreaksOnlyItsPinned
     cache.Free(tables);
 }
 
+TEST(DeviceSegmentAdmissionTest, ARemainingPinnedBranchRestoresTheSharedAncestorPin) {
+    for (const bool remove_released : {false, true}) {
+        SCOPED_TRACE(remove_released);
+        BlockPool device(4, {1});
+        BlockPool host(4, {1});
+        const std::array specs{
+            CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = kPage}};
+        auto cache = MakeCoordinator(specs, kPage, device, /*enable_l3_storage=*/false, &host,
+                                     /*disk_pool=*/nullptr, /*snapshot_pool=*/nullptr,
+                                     /*stream_device_cache_to_host=*/false, /*write_back_evictions=*/true,
+                                     /*checkpoint_retention_requests=*/0);
+        auto& tree = cache.Store().Boundaries();
+        const std::vector<std::string> left{"root", "a"};
+        const std::vector<std::string> right{"root", "b", "tip"};
+        const auto first = tree.LinkPublication(CompletedPages{.prefix_hashes = left, .first_new_prefix_page = 0});
+        const auto second = tree.LinkPublication(CompletedPages{.prefix_hashes = right, .first_new_prefix_page = 1});
+        const auto add = [&](const std::string& hash, int position, std::uint64_t epoch) {
+            auto block = device.AcquireBlock(0);
+            cache.CacheDeviceBlock(block, {.group_id = 0, .content_hash = ContentHash{hash}}, position,
+                                   CacheBoundaryKind::kChunk, epoch);
+            return block;
+        };
+        // The first branch pins the root. Only the second branch stays pinned on retry.
+        add("root", 0, 3);
+        auto a = add("a", 1, 1);
+        add("b", 1, 2);
+        auto tip = add("tip", 2, 2);
+        std::vector<BlockTable> tables(1);
+        ASSERT_FALSE(AdmitForTest(cache, tables, 2 * kPage));
+        const auto* root = tree.Find(ContentHash{"root"});
+        ASSERT_TRUE(tree.IsDeviceSubtreePinned(root));
+        a.reset();
+        if (remove_released) {
+            ASSERT_TRUE(
+                cache.GroupPrefixIndex(0).Invalidate(device, {.group_id = 0, .content_hash = ContentHash{"a"}}));
+        }
+        EXPECT_FALSE(tree.IsDeviceSubtreePinned(root));
+        ASSERT_TRUE(tree.IsDeviceSubtreePinned(tree.Find(ContentHash{"b"})));
+        ASSERT_FALSE(AdmitForTest(cache, tables, 2 * kPage));
+        EXPECT_TRUE(tree.IsDeviceSubtreePinned(root));
+        tip.reset();
+        EXPECT_FALSE(tree.IsDeviceSubtreePinned(root));
+        ASSERT_TRUE(AdmitForTest(cache, tables, 2 * kPage));
+        cache.Free(tables);
+    }
+}
+
 TEST(DeviceSegmentAdmissionTest, AProtectedHitIsLocalToOneProbe) {
     BlockPool device(1, {1}), host(1, {1});
     const std::array specs{
