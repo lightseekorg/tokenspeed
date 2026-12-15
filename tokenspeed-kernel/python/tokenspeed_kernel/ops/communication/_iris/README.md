@@ -211,9 +211,11 @@ before the group's next collective enters (`MuseIrisState`, "Owned-row exit
 waits", lists the regions; the state raises on a write that breaks it). The
 residual boundary writes the next layer's input rows straight into the row
 gather's pull scratch with write-through stores, so the gather skips its
-staging copy and release. Prefill, the QKVG all-to-all rows, INT8 payloads,
-draft taps, the column-split intermediate exchange and each forward's last
-gather keep their exit waits.
+staging copy and release. Startup compiles these exit-free variants
+(`warmup_owned_exit_free`), since decode capture may not reach the owned-row
+window. Prefill, the QKVG all-to-all rows, INT8 payloads, draft taps, the
+column-split intermediate exchange and each forward's last gather keep their
+exit waits.
 
 Batches below the reduce-scatter range complete their routes column-owned in
 one launch, with its own mailboxes and per-(token, owner) stages: rank q sums

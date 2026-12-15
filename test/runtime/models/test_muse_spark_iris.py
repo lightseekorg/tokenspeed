@@ -1858,6 +1858,38 @@ def _muse_boundary_warmup_worker(rank, world_size, device):
                 atol=1e-5 if got.dtype == torch.float32 else 0.015625,
                 rtol=2e-5 if got.dtype == torch.float32 else 0.008,
             )
+    # Exit-free decode layers write their next input into the row gather's
+    # source, a boundary variant no warm forward reaches; preparation compiles
+    # it from each layer's norms, so owned decode rows compile nothing.
+    from tokenspeed_kernel.ops.residual import post_norm_residual_pre_norm_bf16
+    from tokenspeed_kernel.ops.residual._triton.gated_boundary import (
+        _post_norm_residual_pre_norm_kernel,
+    )
+    from tokenspeed_kernel.platform import pdl_enabled
+
+    from tokenspeed.runtime.models.muse_spark import _warm_exit_free_boundaries
+
+    # The served post-feedforward norm carries a gain, as the pre-norm does.
+    _warm_exit_free_boundaries([(pre_norm, pre_norm)], 8192, device)
+    with assert_no_triton_compile(_post_norm_residual_pre_norm_kernel):
+        for rows in (192, 193, 320):
+            local_rows = (rows + world_size - 1) // world_size
+            post_norm_residual_pre_norm_bf16(
+                torch.randn(local_rows, 8192, device=device),
+                state.acquire_owned_post_expert_output(rows, 8192),
+                pre_norm.weight,
+                pre_norm.eps,
+                pre_norm.weight_offset,
+                alpha,
+                beta,
+                pre_norm.weight,
+                pre_norm.eps,
+                pre_norm.weight_offset,
+                pdl_enabled(),
+                None,
+                1,
+                pre_bf16_out=state.acquire_owned_gather_source(rows),
+            )
     torch.cuda.synchronize()
     dist.barrier()
 

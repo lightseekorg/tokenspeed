@@ -3973,14 +3973,24 @@ def _muse_owned_exit_free_layer_worker(rank, world_size, device, *, routing):
     """
     import time
 
+    from tokenspeed_kernel.ops.communication._iris.all_gather import (
+        iris_pull_allgather_rows,
+    )
     from tokenspeed_kernel.ops.communication._iris.muse_spark import (
         prepare_muse_communication,
+    )
+    from tokenspeed_kernel.ops.communication._iris.muse_spark.all_gather import (
+        iris_pull_allgather_moe_inputs,
+    )
+    from tokenspeed_kernel.ops.communication._iris.reduce_scatter import (
+        iris_pull_reduce_scatter,
     )
     from tokenspeed_kernel.ops.moe import routed_input_scale_rmsnorm_sum
     from tokenspeed_kernel.ops.residual import (
         post_norm_residual_pre_norm_bf16,
         residual_gate_coefficients,
     )
+    from utils import assert_no_triton_compile
 
     assert routing in ("ep", "tp")
     all_rows = (192, 193, 224, 256, 258, 320)
@@ -4002,6 +4012,9 @@ def _muse_owned_exit_free_layer_worker(rank, world_size, device, *, routing):
     for rows in all_rows:
         assert state.can_skip_owned_exit_waits(rows), rows
     assert not state.can_skip_owned_exit_waits(640)
+    # As serving startup does: the eager exit-free layers below then compile
+    # no collective variant on the forward thread.
+    state.warmup_owned_exit_free()
     nan = float("nan")
     generator = torch.Generator(device=device).manual_seed(11)
     post_weight = torch.randn(8192, device=device, generator=generator).bfloat16() * 0.1
@@ -4226,13 +4239,21 @@ def _muse_owned_exit_free_layer_worker(rank, world_size, device, *, routing):
     dist.barrier()
 
     # Eager: the exit-free layers match the waiting layers on the same state.
+    # The waiting run compiles the variants it shares with them (the last
+    # layer's waiting gather); the warmup above compiled the rest.
     for rows in all_rows:
         update(inputs[rows], 0)
         expected = layers(inputs[rows], exit_free=False)
-        for actual in (
-            layers(inputs[rows], exit_free=True),
-            contended_layers(inputs[rows]),
+        with assert_no_triton_compile(
+            iris_pull_reduce_scatter,
+            iris_pull_allgather_moe_inputs,
+            iris_pull_allgather_rows,
         ):
+            actuals = (
+                layers(inputs[rows], exit_free=True),
+                contended_layers(inputs[rows]),
+            )
+        for actual in actuals:
             assert_same(actual, expected, ("eager", rows))
     torch.cuda.synchronize()
     dist.barrier()

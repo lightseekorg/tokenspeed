@@ -1654,6 +1654,43 @@ def _owned_exit_wait(
     )
 
 
+def _warm_exit_free_boundaries(
+    norms: Iterable[tuple[nn.Module, nn.Module]], width: int, device: torch.device
+) -> None:
+    """Compile the residual boundary that writes the row gather's source.
+
+    Exit-free decode layers write their next input into pull scratch with
+    write-through stores (MuseSparkDecoderLayer), a kernel variant no startup
+    forward may reach. ``norms`` holds each layer's post-feedforward norm
+    with the next layer's input norm. One row a pair, into a scratch tensor
+    rather than the symmetric buffer: only the norms' constants, the dtypes
+    and the 16-byte alignment select the compiled kernel.
+    """
+    if resolve_kernel_override("residual", "post_norm_residual_pre_norm", None):
+        return
+    stream = torch.zeros((1, width), dtype=torch.float32, device=device)
+    branch = torch.zeros((1, width), dtype=torch.bfloat16, device=device)
+    coefficient = torch.zeros(width, dtype=torch.float32, device=device)
+    next_input = torch.empty((1, width), dtype=torch.bfloat16, device=device)
+    for post_norm, next_norm in norms:
+        post_norm_residual_pre_norm_bf16(
+            stream,
+            branch,
+            post_norm.weight,
+            post_norm.eps,
+            post_norm.weight_offset,
+            coefficient,
+            coefficient,
+            next_norm.weight,
+            next_norm.eps,
+            next_norm.weight_offset,
+            pdl_enabled(),
+            None,
+            1,
+            pre_bf16_out=next_input,
+        )
+
+
 class PreparedFP32RouterGEMV(nn.Module):
     """Own the Muse router weight and its selected GEMV's persistent layout."""
 
@@ -3304,13 +3341,21 @@ class MuseSparkDecoderLayer(nn.Module):
             hidden_states, next_attention_input, next_attention_input_fp8 = (
                 post_norm_residual_pre_norm_bf16_fp8(*boundary_args)
             )
-        elif gather_next and not exit_wait:
+        elif (
+            gather_next
+            and not exit_wait
+            # Only the Triton boundary writes into supplied storage; a kernel
+            # override keeps the staged gather.
+            and resolve_kernel_override("residual", "post_norm_residual_pre_norm", None)
+            is None
+        ):
             next_attention_input_fp8 = None
             # Exit-free decode only: the boundary writes this rank's rows
             # straight into the gather's source with write-through stores, so
             # the gather neither stages nor releases them. Same kernel and
             # arithmetic, another address. Waiting layers (prefill) keep the
-            # staged gather and the kernel variant startup compiled for them.
+            # staged gather and the kernel variant their warm forwards
+            # compile; prepare_communication_runtime compiles this one.
             hidden_states, next_attention_input = post_norm_residual_pre_norm_bf16(
                 *boundary_args,
                 pre_bf16_out=iris.acquire_owned_gather_source(owned_global_rows),
@@ -4160,6 +4205,19 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
             for projection in (layer.mlp.pre_expert_proj, layer.mlp.post_expert_proj):
                 if isinstance(projection, _MuseGatheredLinear):
                     projection.iris_state = state
+        if state.can_skip_owned_exit_waits(MUSE_OWNED_ROWS_MIN_TOKENS):
+            # Only decode layers in the owned-row window skip their exit
+            # waits, and decode capture may not reach that window.
+            state.warmup_owned_exit_free()
+            layers = self.model.layers
+            _warm_exit_free_boundaries(
+                [
+                    (layer.post_feedforward_layernorm, next_layer.input_layernorm)
+                    for layer, next_layer in zip(layers, layers[1:])
+                ],
+                self.config.hidden_size,
+                state.all_reduce.device,
+            )
         if owned_route_max_rows:
             # Startup may never run a batch in the expert TP8 owner-side
             # window; every layer shares the routed norm's eps and center.

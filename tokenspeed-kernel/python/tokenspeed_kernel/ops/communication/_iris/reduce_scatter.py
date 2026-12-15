@@ -53,8 +53,8 @@ def iris_pull_reduce_scatter(
     ceil(ROWS / WORLD_SIZE) rows to output_ptr on each rank, zeroing the padding.
     ready_flags publish the inputs; EXIT_BARRIER waits for peer reads to finish.
     Without it a peer may still read input_ptr after this launch returns, so
-    the caller must not write it again before the group's next collective has
-    passed its entry wait (MuseIrisState's owned-row protocol).
+    the caller must not write it before the group's next collective has
+    passed its entry wait.
     PRODUCER_WRITES_THROUGH requires WIDTH=4096; ordinary producers publish
     with release ordering and support the caller's width.
     INT8_BLOCK16: input_ptr holds the contributions' INT8 codes and

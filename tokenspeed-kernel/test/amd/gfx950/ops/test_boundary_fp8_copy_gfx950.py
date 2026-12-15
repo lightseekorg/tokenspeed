@@ -20,6 +20,8 @@
 """The fused layer boundary's per-row FP8 copy of its next input, and its
 next input written into supplied storage, on gfx950."""
 
+import re
+
 import pytest
 import torch
 from utils import assert_no_triton_compile, is_cdna4
@@ -160,29 +162,74 @@ def test_boundary_writes_the_next_input_into_supplied_storage(rows: int) -> None
         assert torch.equal(target.view(torch.int16), expected[1].view(torch.int16))
 
 
-def test_boundary_refuses_unusable_next_input_storage() -> None:
-    """Supplied next-input storage needs the pre-norm and contiguous BF16
-    rows of the stream's shape."""
-    torch.manual_seed(7)
-    weight = torch.randn(8192, device="cuda").bfloat16() * 0.1
-    alpha, beta = residual_gate_coefficients(torch.randn_like(weight), 0.3, 1e-3)
-    stream = torch.randn(48, 8192, device="cuda")
-    branch = torch.randn_like(stream).bfloat16()
+def test_boundary_next_input_store_codegen() -> None:
+    """Supplied next-input storage is an Iris row gather's source, published
+    without a release: only write-through stores (sc0 sc1 on gfx950) make the
+    rows visible to peers. Compile both variants without launching: they
+    issue the same store instructions; with write-through some carry sc0 sc1
+    (the next input's) and others not (the residual stream's), without it
+    none does."""
+    from tokenspeed_kernel._triton import triton
+    from tokenspeed_kernel.ops.residual._triton.gated_boundary import (
+        _post_norm_residual_pre_norm_kernel,
+    )
 
-    def call(pre_weight, out):
-        return post_norm_residual_pre_norm_bf16(
-            stream, branch, weight, 1e-6, 1.0, alpha, beta, pre_weight, 1e-6,
-            1.0, False, None, 1, pre_bf16_out=out,
-        )  # fmt: skip
-
-    good = torch.empty(48, 8192, device="cuda", dtype=torch.bfloat16)
-    with pytest.raises(ValueError, match="needs the pre-norm"):
-        call(None, good)
-    with pytest.raises(ValueError, match="contiguous BF16"):
-        call(weight, torch.empty(48, 8192, device="cuda"))
-    with pytest.raises(ValueError, match="contiguous BF16"):
-        call(
-            weight, torch.empty(8192, 96, device="cuda", dtype=torch.bfloat16)[:, :48].T
+    def stores(pre_write_through: bool) -> list[str]:
+        fn = _post_norm_residual_pre_norm_kernel
+        pointers = {
+            "stream_ptr": "*fp32",
+            "branch_ptr": "*bf16",
+            "post_weight_ptr": "*bf16",
+            "alpha_ptr": "*fp32",
+            "beta_ptr": "*fp32",
+            "pre_weight_ptr": "*bf16",
+            "out_stream_ptr": "*fp32",
+            "out_pre_fp32_ptr": "*fp32",
+            "out_pre_bf16_ptr": "*bf16",
+        }
+        # The launch's constants for an 8192-wide row with both norms.
+        constexprs = {
+            "width": 8192,
+            "post_eps": 1e-6,
+            "post_weight_offset": 1.0,
+            "pre_eps": 1e-6,
+            "pre_weight_offset": 1.0,
+            "sentinel_word": 0,
+            "sentinel_half": 0,
+            "POST_HAS_WEIGHT": True,
+            "HAS_PRE": True,
+            "BLOCK": 8192,
+            "ENABLE_PDL": False,
+            "RETURN_PRE_FP32": False,
+            "PRE_BF16_WRITE_THROUGH": pre_write_through,
+            "MAILBOX": False,
+            "MAILBOX_BLOCK_WIDTH": 8192,
+            "MAILBOX_BLOCK_STRIDE": 8192,
+        }
+        signature = {**pointers, **{name: "constexpr" for name in constexprs}}
+        attrs = {
+            (index,): [["tt.divisibility", 16]]
+            for index, name in enumerate(fn.arg_names)
+            if name in pointers
+        }
+        source = triton.compiler.ASTSource(
+            fn=fn, signature=signature, constexprs=constexprs, attrs=attrs
         )
-    with pytest.raises(ValueError, match="contiguous BF16"):
-        call(weight, good[:47])
+        kernel = triton.compile(
+            source,
+            target=triton.backends.compiler.GPUTarget("hip", "gfx950", 64),
+            options={"num_warps": 16},
+        )
+        return re.findall(
+            r"^\s*(?:global|buffer)_store_\w+[^\n]*", kernel.asm["amdgcn"], re.M
+        )
+
+    def write_through(lines: list[str]) -> list[str]:
+        return [line for line in lines if re.search(r"\bsc0 sc1\b", line)]
+
+    plain, through = stores(False), stores(True)
+    assert sorted(line.split()[0] for line in through) == sorted(
+        line.split()[0] for line in plain
+    ), (through, plain)
+    assert not write_through(plain), plain
+    assert 0 < len(write_through(through)) < len(through), through

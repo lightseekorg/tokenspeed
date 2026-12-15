@@ -211,9 +211,12 @@ class MuseIrisState:
     epoch at or past their own. A forward's last owned-row collective keeps
     its wait: ordinary reductions, gathers and later forwards write both
     buffers before their own entry. The state records the source a launch
-    leaves open and raises if one of its own writes overlaps it
-    (``_check_local_write``), so a sequence that breaks the table fails on
-    its first run or capture instead of racing.
+    leaves open and raises if one of its own calls writes into it
+    (``_check_local_write``), so such a sequence fails on its first run or
+    capture instead of racing. Generic collectives the comm backend runs on
+    this group share the producer buffer and pull scratch without that
+    check: none may run between an exit-free launch and the group's next
+    owned-row collective.
     """
 
     @staticmethod
@@ -1097,16 +1100,41 @@ class MuseIrisState:
         output = self.all_reduce.producer_pull.scratch[: local_rows * width].view(
             local_rows, width
         )
+        self._launch_pull_reduce_scatter(
+            output,
+            rows,
+            width,
+            int8_block16=int8_block16,
+            writes_through=writes_through,
+            exit_wait=exit_wait,
+            compile_only=False,
+        )
+        return output
+
+    def _launch_pull_reduce_scatter(
+        self,
+        output: torch.Tensor,
+        rows: int,
+        width: int,
+        *,
+        int8_block16: bool,
+        writes_through: bool,
+        exit_wait: bool,
+        compile_only: bool,
+    ) -> None:
+        kernel = iris_pull_reduce_scatter
         programs = (
             _MUSE_INT8_SCATTER_PROGRAMS if int8_block16 else _MUSE_ROW_SCATTER_PROGRAMS
         )
-        iris_pull_reduce_scatter[(programs,)](
+        args = (
             self.payload_codes if int8_block16 else self.all_reduce.producer.data,
             self.payload_scales if int8_block16 else None,
             output,
             self.payload_scatter_flags if int8_block16 else self.row_scatter_flags,
             self.all_reduce.peers.addresses[: self.world_size],
-            ROWS=rows,
+            rows,
+        )
+        options = dict(
             RANK=self.all_reduce.rank_in_group,
             WIDTH=width,
             # One int8-block16 tile moves the bytes of a 2048-element BF16 one.
@@ -1119,7 +1147,10 @@ class MuseIrisState:
             num_warps=4,
             WAIT_VMEM=self._arch.wait_vmem,
         )
-        return output
+        if compile_only:
+            kernel.warmup(*args, grid=(1,), **options)
+        else:
+            kernel[(programs,)](*args, **options)
 
     def acquire_owned_route_input(self, rows: int) -> torch.Tensor:
         """Borrow BF16 ``[rows * 8, 4096]`` route staging for an expert producer.
@@ -1172,14 +1203,31 @@ class MuseIrisState:
             )
         output = self.owned_route_output[: triton.cdiv(rows, self.world_size)]
         self._record_peer_reads(staged, exit_wait)
-        # Partition whole tokens: all eight routes must reach the same owner.
-        iris_pull_reduce_scatter[(_MUSE_ROW_SCATTER_PROGRAMS,)](
+        self._launch_route_scatter(
+            staged, output, rows, exit_wait=exit_wait, compile_only=False
+        )
+        return output
+
+    def _launch_route_scatter(
+        self,
+        staged: torch.Tensor,
+        output: torch.Tensor,
+        rows: int,
+        *,
+        exit_wait: bool,
+        compile_only: bool,
+    ) -> None:
+        kernel = iris_pull_reduce_scatter
+        args = (
             staged,
             None,
             output,
             self.owned_route_scatter_flags,
             self.all_reduce.peers.addresses[: self.world_size],
-            ROWS=rows,
+            rows,
+        )
+        # Partition whole tokens: all eight routes must reach the same owner.
+        options = dict(
             RANK=self.all_reduce.rank_in_group,
             WIDTH=_MUSE_TOPK * _MUSE_ROUTE_WIDTH,
             BLOCK=2048,
@@ -1191,7 +1239,10 @@ class MuseIrisState:
             num_warps=4,
             WAIT_VMEM=self._arch.wait_vmem,
         )
-        return output
+        if compile_only:
+            kernel.warmup(*args, grid=(1,), **options)
+        else:
+            kernel[(_MUSE_ROW_SCATTER_PROGRAMS,)](*args, **options)
 
     def reduce_scatter_owned_routed_rmsnorm_sum(
         self,
@@ -1577,14 +1628,37 @@ class MuseIrisState:
             dtype=tensor.dtype,
             device=self.all_reduce.device,
         )
-        iris_pull_allgather_rows[(_MUSE_ROW_GATHER_PROGRAMS,)](
+        self._launch_row_gather(
             tensor,
+            output,
+            rows,
+            producer_writes_through=producer_writes_through,
+            exit_wait=exit_wait,
+            compile_only=False,
+        )
+        return output
+
+    def _launch_row_gather(
+        self,
+        source: torch.Tensor,
+        output: torch.Tensor,
+        rows: int,
+        *,
+        producer_writes_through: bool,
+        exit_wait: bool,
+        compile_only: bool,
+    ) -> None:
+        kernel = iris_pull_allgather_rows
+        args = (
+            source,
             output,
             self.row_gather_flags,
             self.all_reduce.peers.addresses[: self.world_size],
             rows,
+        )
+        options = dict(
             RANK=self.all_reduce.rank_in_group,
-            WIDTH=tensor.shape[1],
+            WIDTH=source.shape[1],
             PRODUCER_WRITES_THROUGH=producer_writes_through,
             EXIT_BARRIER=exit_wait,
             FLAG_ROWS=_MUSE_ROW_GATHER_PROGRAMS,
@@ -1593,7 +1667,10 @@ class MuseIrisState:
             num_warps=4,
             WAIT_VMEM=self._arch.wait_vmem,
         )
-        return output
+        if compile_only:
+            kernel.warmup(*args, grid=(1,), **options)
+        else:
+            kernel[(_MUSE_ROW_GATHER_PROGRAMS,)](*args, **options)
 
     def all_gather_owned_stream_bf16(
         self, stream: torch.Tensor, rows: int
@@ -1709,15 +1786,44 @@ class MuseIrisState:
             num_warps=4,
         )
         self._record_peer_reads(packet, exit_wait)
-        iris_pull_allgather_moe_inputs[(_MUSE_ROW_GATHER_PROGRAMS,)](
+        self._launch_moe_input_gather(
             packet,
             output.view(torch.uint8),
             output_scales,
             output_ids.view(torch.uint8),
             output_weights.view(torch.uint8),
+            rows,
+            quantized=quantized,
+            exit_wait=exit_wait,
+            compile_only=False,
+        )
+        return result, output_ids, output_weights
+
+    def _launch_moe_input_gather(
+        self,
+        packet: torch.Tensor,
+        output: torch.Tensor,
+        output_scales: torch.Tensor,
+        output_ids: torch.Tensor,
+        output_weights: torch.Tensor,
+        rows: int,
+        *,
+        quantized: bool,
+        exit_wait: bool,
+        compile_only: bool,
+    ) -> None:
+        kernel = iris_pull_allgather_moe_inputs
+        args = (
+            packet,
+            output,
+            output_scales,
+            output_ids,
+            output_weights,
             self.row_gather_flags,
             self.all_reduce.peers.addresses[: self.world_size],
             rows,
+        )
+        options = dict(
             RANK=self.all_reduce.rank_in_group,
             QUANTIZED=quantized,
             EXIT_BARRIER=exit_wait,
@@ -1727,7 +1833,84 @@ class MuseIrisState:
             num_warps=4,
             WAIT_VMEM=self._arch.wait_vmem,
         )
-        return result, output_ids, output_weights
+        if compile_only:
+            kernel.warmup(*args, grid=(1,), **options)
+        else:
+            kernel[(_MUSE_ROW_GATHER_PROGRAMS,)](*args, **options)
+
+    def warmup_owned_exit_free(self) -> None:
+        """Compile the owned-row collectives' exit-free variants without running them.
+
+        Only decode (and verify) layers skip the exit waits, and startup's
+        warm prefill takes the waiting variants; decode capture may not reach
+        the owned-row window, so the first such batch would compile them while
+        peers wait at entry. Covers each launch ``exit_wait=False`` reaches:
+        the attention (8192) and expert (4096) reduce-scatters, the routed-sum
+        one with its write-through producer, the expert TP route
+        reduce-scatter, the BF16 and MXFP4 MoE-input gathers, and the row
+        gather with and without a write-through source.
+        """
+        rows = _MUSE_OWNED_MIN_ROWS
+        if not self.can_skip_owned_exit_waits(rows):
+            return
+        device = self.all_reduce.device
+        local_rows = triton.cdiv(rows, self.world_size)
+        scratch = self.all_reduce.producer_pull.scratch
+        for width, writes_through in ((8192, False), (4096, False), (4096, True)):
+            self._launch_pull_reduce_scatter(
+                scratch[: local_rows * width].view(local_rows, width),
+                rows,
+                width,
+                int8_block16=False,
+                writes_through=writes_through,
+                exit_wait=False,
+                compile_only=True,
+            )
+        if self.owned_route_max_rows >= rows:
+            self._launch_route_scatter(
+                self.owned_route_input[:rows],
+                self.owned_route_output[:local_rows],
+                rows,
+                exit_wait=False,
+                compile_only=True,
+            )
+        packet = self.acquire_owned_post_expert_output(rows, 8192).view(torch.uint8)
+        routes = torch.empty((2, rows, 8), dtype=torch.int32, device=device)
+        for quantized in (False, True):
+            output = torch.empty(
+                (rows, 2048 if quantized else 8192), dtype=torch.uint8, device=device
+            )
+            output_scales = (
+                torch.empty(
+                    (triton.cdiv(rows, 32), 4096), dtype=torch.uint8, device=device
+                ).T
+                if quantized
+                else output
+            )
+            self._launch_moe_input_gather(
+                packet.reshape(-1),
+                output,
+                output_scales,
+                routes[0].view(torch.uint8),
+                routes[1].view(torch.uint8),
+                rows,
+                quantized=quantized,
+                exit_wait=False,
+                compile_only=True,
+            )
+        source = self.acquire_owned_gather_source(rows)
+        output = torch.empty(
+            (rows, _MUSE_BOUNDARY_WIDTH), dtype=torch.bfloat16, device=device
+        )
+        for writes_through in (False, True):
+            self._launch_row_gather(
+                source,
+                output,
+                rows,
+                producer_writes_through=writes_through,
+                exit_wait=False,
+                compile_only=True,
+            )
 
     def _twoshot_boundary_serves(self, rows: int) -> bool:
         """Whether the fused two-shot boundary takes rows.
