@@ -111,6 +111,7 @@ def _worker(rank: int, degree: int, rendezvous: str) -> None:
             decode_rows=_ROWS,
             float_words=False,
             pull_bytes=0,
+            score_pull_bytes=0,
         )
         tail = comm._VALUE_TAILS[group]
 
