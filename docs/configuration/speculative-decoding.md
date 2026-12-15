@@ -416,7 +416,10 @@ CUDA graphs. Adaptive DSpark uses token-wise verification. This drafter
 does not support `triton` or `triton_full`.
 
 Compare throughput at the same filter settings. Unfiltered block verification
-on both FlashInfer and Triton normalizes full target rows.
+on both FlashInfer and Triton normalizes full target rows. Outside bitwise
+numerics envelopes, a row whose top-k and top-p cut nothing keeps its softmax
+values, so the fused Top-K/Top-P renorm reads and writes only the rows that
+cut.
 
 Sampled drafts follow the request temperature. Greedy drafts record one-hot
 proposals. Target filtering and grammar masks still apply before

@@ -653,6 +653,16 @@ leaf can skip inactive rows; other leaves compute their usual result and mask
 it afterward. CuTe skips a row only when every CTA in its cluster covers that
 row, keeping all cluster barriers on a uniform branch.
 
+FlashInfer chain, block and synthetic verification read target rows that the
+softmax and the fused Top-K/Top-P renorm produce. Under a bitwise envelope the
+renorm runs out of place and rewrites every row with its apply stage's FP32
+reduction, including rows that cut nothing, so those rows keep their earlier
+rounding. Other envelopes renormalize in place: only rows that cut are read
+and rewritten, a row that cuts nothing keeps its softmax values, and a greedy
+row is written one-hot at the lowest index of its largest logit
+(`greedy_one_hot`). Both forms work row by row, so neither depends on the
+batch.
+
 Accepted stop tokens and length limits are applied on the device before
 recurrent-state commit and accepted-frontier updates. Ascend uses the same
 Triton stop-condition kernel during eager and NPUGraph execution; the scalar

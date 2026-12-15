@@ -75,6 +75,7 @@ __all__ = [
     "blockwise_logprobs",
     "chain_verify_coins",
     "FullVocabTopK",
+    "greedy_one_hot",
     "prepare_sampling_offsets",
     "sample_synthetic_targets",
     "VOCAB_SHARD_DRAFT_BLOCK",
@@ -165,6 +166,49 @@ def chain_verify_coins(
         format_signature(coins=dense_tensor_format(coins.dtype)),
     )
     kernel(slots, seed_pool, offsets_pool, coins=coins, final_coins=final_coins)
+
+
+def greedy_one_hot(
+    logits: _torch.Tensor, top_ks: _torch.Tensor, out: _torch.Tensor
+) -> None:
+    """Overwrite each greedy row of ``out`` with a one-hot at its argmax.
+
+    A greedy row (top-k 1) of ``out`` becomes ``1.0`` at the lowest index of
+    the row's largest logit and ``0.0`` elsewhere. NaN logits never win, and
+    a row without a non-NaN logit becomes all zeros. Other rows of ``out``
+    keep their values; the Triton leaf neither reads nor writes them.
+
+    Args:
+        logits: FP16, BF16, or FP32 ``[rows, vocab]`` logits with a unit
+            column stride; the row stride may exceed ``vocab``.
+        top_ks: Contiguous int32 ``[rows]`` top-k of each row.
+        out: FP32 ``[rows, vocab]`` probabilities with a unit column stride,
+            written in place.
+
+    Returns:
+        None. ``out`` is updated in place.
+    """
+    if logits.ndim != 2 or out.shape != logits.shape:
+        raise ValueError("greedy one-hot needs [rows, vocab] logits and output")
+    if logits.stride(-1) != 1 or out.stride(-1) != 1:
+        raise ValueError("greedy one-hot needs a unit column stride")
+    if out.dtype != _torch.float32:
+        raise ValueError("greedy one-hot writes fp32 probabilities")
+    if (
+        top_ks.shape != (logits.shape[0],)
+        or top_ks.dtype != _torch.int32
+        or not top_ks.is_contiguous()
+    ):
+        raise ValueError("greedy one-hot needs contiguous int32 [rows] top-k")
+    if top_ks.device != logits.device or out.device != logits.device:
+        raise ValueError("greedy one-hot tensors must share a device")
+    kernel = select_kernel(
+        "sampling",
+        "greedy_one_hot",
+        format_signature(logits=dense_tensor_format(logits.dtype)),
+        solution="torch" if logits.device.type == "cpu" else None,
+    )
+    kernel(logits, top_ks, out)
 
 
 def _validate_argmax_out(logits: _torch.Tensor, out: _torch.Tensor) -> None:
@@ -900,6 +944,7 @@ import tokenspeed_kernel.ops.sampling.triton.canonical_draft  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.triton.draft  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.triton.dspark_markov  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.triton.full_vocab  # noqa: E402,F401
+import tokenspeed_kernel.ops.sampling.triton.greedy_one_hot  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.triton.synthetic  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.triton.verify_coins  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.triton.vocab_logprobs  # noqa: E402,F401
