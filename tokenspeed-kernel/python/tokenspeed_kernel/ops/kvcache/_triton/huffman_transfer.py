@@ -86,7 +86,9 @@ def triton_huffman_fields(
     if not layout.count or not len(pairs) or layout.count % len(pairs):
         raise ValueError("expected whole cache blocks")
     size = layout.tokens * layout.channels
-    _fields[(layout.count * triton.cdiv(size, 1024), 2 * layer_count)](
+    # Share each pair and field lookup across a wider tile on large rows.
+    tile = 8192 if size >= 8192 else 1024
+    _fields[(layout.count * triton.cdiv(size, tile), 2 * layer_count)](
         arena,
         fields,
         pairs,
@@ -96,7 +98,7 @@ def triton_huffman_fields(
         layout.count // len(pairs),
         size,
         gather,
-        1024,
+        tile,
     )
 
 
@@ -115,7 +117,10 @@ def _slot(
     return parent + ((block % PACK) * PARTS + page % PARTS) * WORDS
 
 
-@triton.jit(do_not_specialize=["parent_stride", "tail_stride"])
+@triton.jit(
+    do_not_specialize=["parent_stride", "tail_stride"],
+    do_not_specialize_on_alignment=["tail_ids"],
+)
 def _store(
     pairs,
     tail_ids,
@@ -132,7 +137,9 @@ def _store(
     TILE: tl.constexpr,
 ):
     tiles: tl.constexpr = tl.cdiv(WORDS * 4, TILE)
-    span: tl.constexpr = tiles + tl.cdiv(TAIL, TILE)
+    # A raw page shares each program between the slot and its tail.
+    # The tail can be longer than the slot.
+    span: tl.constexpr = tl.cdiv(max(WORDS * 4, TAIL), TILE)
     page = (tl.program_id(0) // span).to(tl.int64)
     tile = tl.program_id(0) % span
     slot = slots + page * WORDS
@@ -142,9 +149,9 @@ def _store(
         i = tile * (TILE // 4) + tl.arange(0, TILE // 4)
         mask = i < tl.where(used == 0, WORDS, used)
         tl.store(head + i, tl.load(slot + i, mask, 0), mask)
-    elif used == 0:
+    if (used == 0) & (tile < tl.cdiv(TAIL, TILE)):
         tail_id = tl.load(tail_ids + page).to(tl.int64)
-        i = (tile - tiles) * TILE + tl.arange(0, TILE)
+        i = tile * TILE + tl.arange(0, TILE)
         remote = host_tails.to(tl.pointer_type(tl.uint8)) + tail_id * tail_stride + i
         tl.store(remote, tl.load(tails + page * TAIL + i, i < TAIL, 0), i < TAIL)
 
@@ -156,7 +163,8 @@ def _store(
         "first_layer",
         "layer_count",
         "span",
-    ]
+    ],
+    do_not_specialize_on_alignment=["tail_ids"],
 )
 def _load(
     pairs,
@@ -297,8 +305,9 @@ def triton_huffman_host(
         tail,
     )
     if write:
-        span = triton.cdiv(words * 4, 1024) + triton.cdiv(tail, 1024)
-        _store[(layout.count * span,)](*args, 1024)
+        size = max(words * 4, tail)
+        tile = 4096 if size >= 4096 else 1024
+        _store[(layout.count * triton.cdiv(size, tile),)](*args, tile)
     else:
         # Each stream can use up to eleven bits per byte, rounded to words.
         max_bytes = layer_count * width * triton.cdiv(_STREAM_BYTES * 11, 32) * 4

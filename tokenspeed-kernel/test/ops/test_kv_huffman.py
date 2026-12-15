@@ -170,6 +170,30 @@ def test_page_stride_above_int32():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
+def test_long_codes_cross_word_with_unpaired_last_byte():
+    # The first 24 bytes occupy 31 bits. Two 11-bit codes follow, then
+    # one final byte whose missing partner must contribute no bits.
+    lengths = np.array([[1] + [8] * 3 + [9] * 249 + [10, 11, 11]], dtype=np.uint8)
+    codes = np.array(
+        [[0, 128, 129, 130] + list(range(262, 511)) + [1022, 2046, 2047]],
+        dtype=np.uint16,
+    )
+    enc, lut = (x.cuda() for x in huffman_lookups(codes, lengths))
+    field = [0] * 23 + [1, 254, 255, 2]
+    src = torch.tensor(field * 2, device="cuda", dtype=torch.uint8).view(1, 2, 1, 1, -1)
+    groups = torch.zeros((2, 1, len(field)), device="cuda", dtype=torch.uint8)
+    slots = torch.empty((1, 7), device="cuda", dtype=torch.int32)
+    tails = torch.empty((1, src.numel() - 24), device="cuda", dtype=torch.uint8)
+    huffman_encode(src, groups, enc, slots, tails)
+    bits = "0" * 23 + "10000000" + "11111111110" + "11111111111" + "10000001"
+    words = [int(bits[:32], 2), int(bits[32:].ljust(32, "0"), 2) - 2**32]
+    assert slots.tolist() == [[7, 3, 5, *words, *words]]
+    dst = torch.empty_like(src)
+    huffman_decode(dst, groups, lut, slots, tails, first_layer=0, layer_count=1)
+    assert torch.equal(src, dst)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
 def test_exact_fit_and_one_word_short():
     # One stream in each of K and V. Both start with 31 single-bit codes, then a
     # nine-bit code straddles the word boundary. Three header words plus four
@@ -246,13 +270,13 @@ def test_host_transfer_large_offsets():
     # Parent padding and shuffled tail reservations must remain independent.
     heads = torch.full((2, 1, 1, 13), -7, dtype=torch.int32, pin_memory=True)
     spills = torch.full((2, 38), 9, dtype=torch.uint8, pin_memory=True)
-    ids = torch.tensor([1, 0], device="cuda", dtype=torch.int32)
+    ids = torch.tensor([1, 0, 1, 0], device="cuda", dtype=torch.int32)
     slots = torch.full((2, 9), 37, device="cuda", dtype=torch.int32)
     slots[0, 0] = 0
     slots[1, :3] = torch.tensor([5, 3, 4], device="cuda")
     tails = torch.full((2, 32), 11, dtype=torch.uint8, device="cuda")
 
-    def copy(n):
+    def copy(n, tail_ids):
         huffman_fields(
             pages[:n],
             arena,
@@ -269,7 +293,7 @@ def test_host_transfer_large_offsets():
             huffman_host(
                 pages[:n],
                 pairs[:n],
-                ids[:n],
+                tail_ids,
                 slots[:n],
                 tails[:n],
                 heads[..., :9],
@@ -279,12 +303,76 @@ def test_host_transfer_large_offsets():
                 layer_count=1,
             )
 
-    copy(1)
+    copy(1, ids[:1])
+    # Two int32 tail IDs per block shift the second chunk by eight bytes.
     with assert_no_triton_compile(_store, _load, _fields):
-        copy(2)
+        copy(2, ids[2:])
     assert torch.equal(pages[1, 0].flatten(), arena[stride + 32 : stride + 64])
     assert torch.equal(pages[0, 1].flatten(), arena[stride : stride + 32])
     assert slots.tolist() == [[0] + [37] * 8, [5, 3, 4, 37, 37] + [0] * 4]
     assert torch.all(tails[0] == 11) and torch.all(tails[1] == 0)
     assert torch.all(heads[0, ..., 5:] == -7) and torch.all(heads[1, ..., 9:] == -7)
     assert torch.all(spills[0] == 9) and torch.all(spills[1, 32:] == 9)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
+def test_mixed_host_pages_with_long_tail_and_partial_fields():
+    from tokenspeed_kernel.ops.kvcache.huffman import huffman_fields, huffman_host
+
+    # Odd field length leaves a partial tile and unequal stream lengths.
+    size = 8195
+    words = 1201
+    src = torch.zeros((2, 2, 2, 1, size), dtype=torch.uint8, device="cuda")
+    src[0, 1].fill_(255)
+    src[1].fill_(17)
+    pages = torch.empty_like(src)
+    groups, enc, lut, slots, tails = _buffers(pages, words)
+    tail = tails.shape[1]
+    assert tail > words * 4
+    pitch = size + 3
+    rows = torch.full((3, 2, 2, pitch), 93, device="cuda", dtype=torch.uint8)
+    rows[1:, ..., :size].copy_(src.squeeze(3))
+    fields = torch.tensor(
+        [[i * pitch, 4 * pitch] for i in range(4)], device="cuda"
+    ).view(2, 2, 2)
+    pairs = torch.tensor([[1, 2], [2, 1]], device="cuda")
+    ids = torch.tensor([1, 0], dtype=torch.int32, device="cuda")
+    heads = torch.full((2, 1, 1, words + 3), -1, dtype=torch.int32, pin_memory=True)
+    spills = torch.full((2, tail + 3), 59, dtype=torch.uint8, pin_memory=True)
+    huffman_fields(
+        pages, rows.view(-1), fields, pairs, first_layer=0, layer_count=2, gather=True
+    )
+    assert torch.equal(pages, src)
+    huffman_encode(pages, groups, enc, slots, tails)
+    used, raw = slots[:, 0].tolist()
+    assert 0 < used < words and raw == 0
+    for write in (True, False):
+        if not write:
+            slots.fill_(-1)
+            tails.zero_()
+            pages.fill_(31)
+        huffman_host(
+            pages,
+            pairs,
+            ids,
+            slots,
+            tails,
+            heads[..., :words],
+            spills[:, :tail],
+            write=write,
+            first_layer=0 if write else 1,
+            layer_count=2 if write else 1,
+        )
+    huffman_decode(pages, groups, lut, slots, tails, first_layer=1, layer_count=1)
+    rows.fill_(93)
+    huffman_fields(
+        pages, rows.view(-1), fields, pairs, first_layer=1, layer_count=1, gather=False
+    )
+    assert torch.equal(rows[1:, :, 1, :size], src[:, :, 1, 0])
+    assert torch.all(rows[0] == 93) and torch.all(rows[:, :, 0] == 93)
+    assert torch.all(rows[..., size:] == 93) and torch.all(pages[:, :, 0] == 31)
+    assert torch.all(heads[1, ..., used:] == -1) and torch.all(
+        heads[0, ..., words:] == -1
+    )
+    assert torch.all(spills[0, :tail] == 17) and torch.all(spills[0, tail:] == 59)
+    assert torch.all(spills[1] == 59)

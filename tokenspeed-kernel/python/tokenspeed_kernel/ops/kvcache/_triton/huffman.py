@@ -200,13 +200,21 @@ def _transfer(
         )
     buf = tl.full((LANES,), 0, tl.uint64)
     bits = tl.full((LANES,), 0, tl.int32)
-    for step in tl.range(0, tl.cdiv(FIELD_BYTES, WIDTH), loop_unroll_factor=1):
+    for step in tl.range(0, tl.cdiv(FIELD_BYTES, WIDTH), 2, loop_unroll_factor=4):
         i = step * WIDTH + lane
         valid = (lane < WIDTH) & (i < FIELD_BYTES)
         if ENCODE:
             packed = _lookup(page, groups, table, i, valid, CHANNELS)
-            width = packed >> 16
-            buf = (buf << width.to(tl.uint64)) | (packed & 65535).to(tl.uint64)
+            # A pair adds at most 22 bits to at most 31 pending bits, so
+            # one flush suffices. The masked lookup adds zero for an odd tail.
+            j = i + WIDTH
+            second = _lookup(
+                page, groups, table, j, (lane < WIDTH) & (j < FIELD_BYTES), CHANNELS
+            )
+            shift = second >> 16
+            width = (packed >> 16) + shift
+            code = ((packed & 65535) << shift) | (second & 65535)
+            buf = (buf << width.to(tl.uint64)) | code.to(tl.uint64)
             bits += width
             flush = bits >= 32
             word = buf >> tl.maximum(bits - 32, 0).to(tl.uint64)
@@ -214,18 +222,21 @@ def _transfer(
             cursor += flush.to(tl.int32)
             bits -= flush.to(tl.int32) * 32
         else:
-            # At most 11 bits per symbol. The last lookup can use zero padding.
-            refill = bits < 11
+            # Two lookups need at most 22 bits. A refill leaves at most
+            # 53 bits in the accumulator. Pad the final lookup with zeros.
+            refill = bits < 22
             word = tl.load(slot + cursor, valid & refill & (cursor < limit), 0)
             buf = tl.where(refill, (buf << 32) | word.to(tl.uint32).to(tl.uint64), buf)
             cursor += refill.to(tl.int32)
             bits += refill.to(tl.int32) * 32
-            prefix = ((buf >> (bits - 11).to(tl.uint64)) & 2047).to(tl.int32)
-            channel = i % CHANNELS
-            g = tl.load(groups + channel, valid, 0).to(tl.int32)
-            decoded = tl.load(table + g * 2048 + prefix, valid, 0)
-            tl.store(page + i, decoded & 255, valid)
-            bits -= decoded >> 8
+            for delta in tl.static_range(2):
+                pos = i + delta * WIDTH
+                active = (lane < WIDTH) & (pos < FIELD_BYTES)
+                prefix = ((buf >> (bits - 11).to(tl.uint64)) & 2047).to(tl.int32)
+                g = tl.load(groups + pos % CHANNELS, active, 0).to(tl.int32)
+                decoded = tl.load(table + g * 2048 + prefix, active, 0)
+                tl.store(page + pos, decoded & 255, active)
+                bits -= decoded >> 8
     if ENCODE:
         word = buf << (32 - bits).to(tl.uint64)
         tl.store(slot + cursor, word.to(tl.int32), (lane < WIDTH) & (bits > 0))
@@ -317,7 +328,10 @@ def _run(pages, groups, table, slots, tails, *, encode, first_layer, layer_count
     if not layout.count:
         return
     if encode:
-        _measure[(layout.count * triton.cdiv(width, 8), 2 * layout.layers)](
+        # Group 32 adjacent byte streams for coalesced reads on wide fields.
+        # Keep the smaller reduction for narrow fields with few active lanes.
+        tile = 32 if width >= 32 else 8
+        _measure[(layout.count * triton.cdiv(width, tile), 2 * layout.layers)](
             pages,
             groups,
             table,
@@ -328,7 +342,8 @@ def _run(pages, groups, table, slots, tails, *, encode, first_layer, layer_count
             width,
             words,
             _STREAM_BYTES,
-            8,
+            tile,
+            num_warps=8 if tile == 32 else 4,
         )
         _plan[(layout.count,)](slots, streams, words, triton.next_power_of_2(streams))
     lanes = min(_LANES, triton.next_power_of_2(width))
