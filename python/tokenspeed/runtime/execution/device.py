@@ -1456,6 +1456,7 @@ class DeviceHandle:
         from tokenspeed.runtime.execution.model_update import MODEL_UPDATER_REQUIRED
         from tokenspeed.runtime.models.base.weight_update import (
             complete_weight_update_names,
+            weight_update_causal_lms,
         )
 
         if type(req) not in (
@@ -1484,6 +1485,18 @@ class DeviceHandle:
             and self._executor.model_runner.model_update is None
         ):
             return False, MODEL_UPDATER_REQUIRED
+        models = (
+            self._mooncake_update_models()
+            if type(req) is UpdateWeightsFromMooncakeReqInput
+            else [self._executor.model_runner.model]
+        )
+        for model in models:
+            for causal_lm in weight_update_causal_lms(model):
+                reason = causal_lm.weight_update_rejection(
+                    distributed=type(req) is UpdateWeightsFromDistributedReqInput
+                )
+                if reason is not None:
+                    return False, reason
         state = self._weight_memory
         if state is None:
             return True, "ready for weight update"
@@ -1513,11 +1526,6 @@ class DeviceHandle:
             ):
                 # Peer identity can advance only after a complete replacement.
                 # Refuse an unsupported model while the old weights and KV are valid.
-                models = (
-                    self._mooncake_update_models()
-                    if type(req) is UpdateWeightsFromMooncakeReqInput
-                    else [self._executor.model_runner.model]
-                )
                 for model in models:
                     complete_weight_update_names(model)
         except Exception as exc:

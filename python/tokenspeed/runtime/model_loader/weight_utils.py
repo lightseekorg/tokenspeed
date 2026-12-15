@@ -62,6 +62,7 @@ from tokenspeed.runtime.layers.quantization.inkling2 import (
     read_inkling2_manifest,
 )
 from tokenspeed.runtime.layers.quantization.modelopt_mixed import normalize_quant_algo
+from tokenspeed.runtime.layers.quantization.w8a16_fp8_block import W8A16Fp8BlockConfig
 from tokenspeed.runtime.utils import get_colorful_logger
 
 logger = get_colorful_logger(__name__)
@@ -209,6 +210,19 @@ def get_quant_config(
                     hf_quant = json.load(f).get("quantization", {})
                 hf_quant_config = with_hf_quant_layers(hf_quant_config, hf_quant)
         return quant_cls.from_config(hf_quant_config)
+    if quant_cls is W8A16Fp8BlockConfig:
+        profile = model_config.model_profile
+        if profile is None or profile.create_online_w8a16_config is None:
+            raise ValueError(
+                "W8A16 requires serialized weights or a model that supports online W8A16"
+            )
+        config = profile.create_online_w8a16_config()
+        if (
+            not isinstance(config, W8A16Fp8BlockConfig)
+            or config.is_checkpoint_fp8_serialized
+        ):
+            raise ValueError("Expected an online W8A16 configuration from the model")
+        return config
     hf_folder = _json_folder(model_config, load_config)
 
     possible_config_filenames = quant_cls.get_config_filenames()
