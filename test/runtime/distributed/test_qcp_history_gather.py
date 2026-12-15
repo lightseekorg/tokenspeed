@@ -606,10 +606,12 @@ def _run_joined_index_pages(
     leaf._history_index_blocks = True
     table = _page_table()
     plan = leaf._plan_history_prefill(
-        num_extends=3,
-        page_table_cpu=table,
-        extend_seq_lens_cpu=EXTEND,
-        extend_prefix_lens_cpu=SEQ_LENS - EXTEND,
+        leaf._history_page_owners(
+            num_extends=3,
+            page_table_cpu=table,
+            extend_seq_lens_cpu=EXTEND,
+            extend_prefix_lens_cpu=SEQ_LENS - EXTEND,
+        )
     )
     assert [group_.requests for group_ in plan.groups] == [slice(0, 2), slice(2, 3)]
     [joined] = plan.index_groups
@@ -667,10 +669,12 @@ def _run_joined_kv_pages(rank: int, port: int) -> None:
     )
     table = _page_table()
     plan = leaf._plan_history_prefill(
-        num_extends=3,
-        page_table_cpu=table,
-        extend_seq_lens_cpu=EXTEND,
-        extend_prefix_lens_cpu=SEQ_LENS - EXTEND,
+        leaf._history_page_owners(
+            num_extends=3,
+            page_table_cpu=table,
+            extend_seq_lens_cpu=EXTEND,
+            extend_prefix_lens_cpu=SEQ_LENS - EXTEND,
+        )
     )
     assert [group_.requests for group_ in plan.groups] == [slice(0, 2), slice(2, 3)]
     assert plan.index_groups is plan.groups
