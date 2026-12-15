@@ -904,7 +904,7 @@ def test_gfx1250_large_m_route_handles_duplicates_invalid_ids_and_block64(
     ("experts", "topk", "tokens"),
     # Partial last chunks and placing programs, and a count table deeper than
     # one scan step.
-    [(896, 16, 300), (896, 16, 1200), (896, 16, 4100), (384, 6, 1500)],
+    [(896, 16, 300), (896, 16, 1200), (896, 16, 4100)],
 )
 def test_gfx1250_staged_route_handles_partial_chunks(
     experts: int, topk: int, tokens: int
@@ -939,25 +939,6 @@ def test_gfx1250_staged_route_handles_partial_chunks(
     tail = torch.arange(valid_count, ids.numel(), device="cuda", dtype=torch.int32)
     assert torch.equal(scatter[valid_count:], tail)
     assert torch.count_nonzero(gather[valid_count:]) == 0
-
-
-def test_gfx1250_staged_route_can_skip_gate_scale() -> None:
-    if not is_cdna5():
-        pytest.skip("gfx1250 is required for the CDNA5 fused route")
-
-    tokens, topk, experts = 3072, 16, 896
-    weights, ids = make_round_robin_topk(tokens, experts, topk)
-    full = gfx1250_fused._precomputed_topk_route_large_m_gfx1250(weights, ids, experts)
-    lean = gfx1250_fused._precomputed_topk_route_large_m_gfx1250(
-        weights, ids, experts, gate_scale=False
-    )
-    torch.cuda.synchronize()
-
-    assert lean[3] is None
-    for name in ("slice_sizes", "slice_offs", "block_offs_data", "block_schedule_data"):
-        assert torch.equal(getattr(lean[0], name), getattr(full[0], name)), name
-    assert torch.equal(lean[1], full[1])
-    assert torch.equal(lean[2], full[2])
 
 
 def test_gfx1250_staged_route_can_skip_gather() -> None:

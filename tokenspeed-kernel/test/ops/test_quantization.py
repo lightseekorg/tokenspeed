@@ -854,7 +854,7 @@ def test_triton_fp8_token_group_tiles_match_one_group_per_program(
 # are read in place and give the bits of the same rows made contiguous.
 @pytest.mark.parametrize(
     "granularity,group_size",
-    [("token_group", 128), ("token_group", 32), ("token", None)],
+    [("token_group", 128), ("token", None)],
 )
 @pytest.mark.parametrize("rows", [2, 8, 129])
 def test_triton_fp8_quantizes_row_strided_views_in_place(

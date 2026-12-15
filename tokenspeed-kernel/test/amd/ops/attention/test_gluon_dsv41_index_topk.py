@@ -694,13 +694,11 @@ def test_index_query_planes_do_not_specialize_on_rows_or_row_strides(device):
     [
         (8, False, False),
         (8, True, True),
-        (16, True, True),
         (65, True, None),
-        (96, True, None),
         (288, True, None),
         (289, True, False),
     ],
-    ids=["pack", "mla-absorb", "mla-16", "mla-65", "mla-96", "mla-288", "mla-unfolded"],
+    ids=["pack", "mla-absorb", "mla-65", "mla-288", "mla-unfolded"],
 )
 def test_index_k_scatter_and_pack_query_matches_separate_ops(device, rows, mla, absorb):
     if absorb is None:

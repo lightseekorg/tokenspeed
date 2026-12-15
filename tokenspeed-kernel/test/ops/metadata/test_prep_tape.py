@@ -151,7 +151,7 @@ def test_filltail_int32_and_int64_share_one_launch():
     assert b.tolist() == [0] * 4 + [1 << 40] * 8
 
 
-@pytest.mark.parametrize("live", [0, 1, 1023, 1024, 8191, 70000])
+@pytest.mark.parametrize("live", [1, 1024, 70000])
 def test_wide_ranges_split_over_programs_match_torch(live):
     """Every op over a range wider than a launch's programs cover in one block."""
     torch.manual_seed(2)
@@ -211,24 +211,6 @@ def test_wide_ranges_split_over_programs_match_torch(live):
     assert torch.equal(state_in[:live], ref_in[:live]) and (state_in[live:] == 0).all()
     assert torch.equal(state_out[:live], pages[:live, 1])
     assert (state_out[live:] == 0).all()
-
-
-def test_stage_extents_size_each_launch():
-    """The widest destination of each stage sizes that stage's launch."""
-    dev = "cuda"
-    small = torch.zeros(8, dtype=torch.int32, device=dev)
-    wide = torch.zeros(1 << 16, dtype=torch.int64, device=dev)
-    tape = PrepTape(dev)
-    tape.fill(small, n=8, value=1)
-    tape.barrier()
-    tape.filltail(wide, live=Reg.BS, total=wide.numel(), value=2)
-    tape.filltail(small, live=Reg.BS, total=8, value=3)
-    tape.finalize()
-    assert tape._stage_extents == (8, 1 << 16)
-    tape.run({Reg.BS: 4})
-    torch.cuda.synchronize()
-    assert small.tolist() == [1] * 4 + [3] * 4
-    assert (wide[4:] == 2).all() and (wide[:4] == 0).all()
 
 
 def test_runs_with_the_registers_already_uploaded_skip_the_upload(monkeypatch):

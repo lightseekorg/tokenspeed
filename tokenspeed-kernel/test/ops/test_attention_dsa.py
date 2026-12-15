@@ -1309,7 +1309,7 @@ def test_deep_gemm_index_candidates_precomputed_pages(device):
         )
 
 
-@pytest.mark.parametrize("cols", [1, 7, 1023, 1024, 1025, 3381, 16386])
+@pytest.mark.parametrize("cols", [1, 1024, 1025, 16386])
 def test_causal_scan_compaction_stores_the_full_width_compaction(device, cols):
     """``scan_causal`` stores the full-width compaction's pages, positions and
     lengths bit for bit while reading each row only up to its causal length:

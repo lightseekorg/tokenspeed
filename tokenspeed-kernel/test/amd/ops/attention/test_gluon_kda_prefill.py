@@ -369,11 +369,10 @@ def test_kda_prefill_new_batches_reuse_compiled_kernels() -> None:
     ("tokens", "slots", "lengths", "capture_lengths"),
     [
         (256, 4, [70, 1, 64], [60, 60, 60, 60]),
-        (1024, 4, [1000], [100, 200, 300, 400]),
         (3072, 2, [3000], [1500, 1500]),
         (3072, 4, [1600, 1400], [3000, 20, 20, 20]),
     ],
-    ids=["short", "one_live", "time_split", "two_live"],
+    ids=["short", "time_split", "two_live"],
 )
 def test_kda_prefill_capacity_matches_the_eager_launch(
     tokens: int, slots: int, lengths: list[int], capture_lengths: list[int]

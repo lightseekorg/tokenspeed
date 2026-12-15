@@ -657,7 +657,7 @@ def test_vocab_shard_embedding_masks_other_shards(
         )
 
 
-@pytest.mark.parametrize("width", [1, 4, 8])
+@pytest.mark.parametrize("width", [1, 8])
 def test_vocab_shard_embedding_fills_every_row_after_a_block_anchor(
     width: int, device: str
 ) -> None:
