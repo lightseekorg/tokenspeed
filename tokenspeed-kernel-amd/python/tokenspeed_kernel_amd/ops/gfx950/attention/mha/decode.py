@@ -30,7 +30,7 @@ import torch
 from tokenspeed_kernel_amd._extern import (
     arithmetic_fence,
     extern_compile_options,
-    wait_vmem,
+    release_wait_vmem,
     wave_uniform_i32,
 )
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
@@ -702,7 +702,11 @@ class AttentionProgram:
         return cdna4.mfma(p, v, acc)
 
     @gluon.jit
-    def store_split(self, acc, l_i, m_i):
+    def store_split(self, acc, l_i, m_i, CACHE: gl.constexpr):
+        """Store this split's normalized partial and its LSE with the buffer
+        store cache modifier ``CACHE``: ".wt" (write-through) when the last
+        arriving split merges them in the same launch (``arrive``), "" when a
+        separate reduce launch reads them."""
         cfg = self.cfg
         offs_m = gl.arange(0, cfg.BLOCK_M, layout=gl.SliceLayout(1, cfg.store_layout))
         offs_d = gl.arange(0, cfg.HEAD_DIM, layout=gl.SliceLayout(0, cfg.store_layout))
@@ -730,14 +734,11 @@ class AttentionProgram:
         mid_lse_offsets = (
             tokens * cfg.NUM_Q_HEADS + q_heads
         ) * cfg.NUM_KV_SPLITS + self.split_id
-        # Write-through (sc0 sc1): the partials reach memory, where the last
-        # arriving split, possibly on another XCD, loads them past its caches
-        # (merge_splits). So publishing them needs no L2 write-back.
         cdna4.buffer_store(
-            part_o, self.mid_o_ptr, mid_o_offsets, mask=valid[:, None], cache=".wt"
+            part_o, self.mid_o_ptr, mid_o_offsets, mask=valid[:, None], cache=CACHE
         )
         cdna4.buffer_store(
-            part_lse, self.mid_lse_ptr, mid_lse_offsets, mask=valid, cache=".wt"
+            part_lse, self.mid_lse_ptr, mid_lse_offsets, mask=valid, cache=CACHE
         )
 
     @gluon.jit
@@ -867,15 +868,18 @@ class AttentionProgram:
         the row block and resets its counter to 0."""
         cfg = self.cfg
         counter_offset = self.split_counter_offset()
-        # The partials are stored write-through and the merge loads them past
-        # the caches, so the count needs no release or acquire: an acq_rel
-        # increment writes back the whole L2 of this XCD (BUFFER_WBL2) on
-        # every split, which cost ~20 us per call at 32 requests. Every wave
+        # The splits of a row block can run on different XCDs, whose L2
+        # caches are not coherent. The partials are stored write-through
+        # (store_split) and the merge loads them past the caches, so the count
+        # needs no release or acquire; an acq_rel increment would write back
+        # the whole L2 of this XCD (BUFFER_WBL2) on every split. Every wave
         # waits until its write-through stores have landed (s_waitcnt
-        # vmcnt(0)), and the barrier orders all waves' waits before the one
-        # thread's increment.
-        wait_vmem()
-        gl.barrier()
+        # vmcnt(0), whose release fence keeps the stores above it), and with
+        # more than one wave the barrier orders all waves' waits before the
+        # one thread's increment.
+        release_wait_vmem()
+        if cfg.NUM_WARPS > 1:
+            gl.barrier()
         old = gl.atomic_add(
             counters_ptr + counter_offset,
             1,
@@ -1359,7 +1363,7 @@ def gluon_mha_decode_gfx950(
         m_i, l_i, acc = stream_split_pipelined(
             program, q, m_i, l_i, acc, k_cache_ptr, v_cache_ptr, NUM_STAGES
         )
-    program.store_split(acc, l_i, m_i)
+    program.store_split(acc, l_i, m_i, "")
 
 
 @gluon.jit
@@ -1548,7 +1552,7 @@ def _mha_decode_sliding_split_atomic(
             program, q, m_i, l_i, acc, k_cache_ptr, v_cache_ptr, NUM_STAGES
         )
 
-    program.store_split(acc, l_i, m_i)
+    program.store_split(acc, l_i, m_i, ".wt")
     program.finalize_splits(
         out_ptr, sink_ptr, counters_ptr, HAS_SINK, gate, GATE_EPS, HAS_GATE
     )
@@ -1811,9 +1815,9 @@ def get_config(
         block_m, num_warps = _row_tile(max_seqlen_q, group_size)
     num_row_blocks = math.ceil(max_seqlen_q * group_size / block_m)
     if short_window:
-        # Each split work-group merges its partial through an atomic counter,
-        # which costs about as much as streaming two pages, so a split covers
-        # at least two pages and a window of 3 pages or fewer runs unsplit.
+        # Each split work-group adds an arrival on its row block's counter
+        # and a partial to merge, so a split covers at least two pages and a
+        # window of 3 pages or fewer runs unsplit.
         # Past 4 requests the grid is busier, so divide the splits by the
         # request's row blocks, keeping its work-group count near the
         # 4-request one.

@@ -587,19 +587,27 @@ def test_verify_is_deterministic_across_runs(window_left: int, fp8: bool) -> Non
         assert torch.equal(again.view(torch.int16), first.view(torch.int16))
 
 
-def test_sliding_split_merge_reads_this_launchs_partials() -> None:
-    """The last split of a row block merges partials that splits on other
-    XCDs stored in the same launch. A graph reuses the partial buffer, so a
-    merge that read a stale cached line would mix in the previous replay's
+@pytest.mark.parametrize("num_requests", [31, 32])
+def test_sliding_split_merge_reads_current_launch_partials(num_requests: int) -> None:
+    """The last split of a row block merges partials that the other splits
+    stored in the same launch. A graph reuses the partial buffer, so a merge
+    that read a stale cached line would mix in the previous replay's
     partials. Replays alternate two query sets; each must equal its eager
-    rows bit for bit. 32 requests of four splits fill every XCD."""
+    rows bit for bit.
+
+    Work-group i runs on XCD i % 8, and a row block's splits are
+    num_requests * head_blocks work-groups apart. With 2 KV heads that
+    stride is a multiple of 8 at 32 requests (the splits share one XCD's L2)
+    and not at 31 (they land on different XCDs, whose L2s are not coherent).
+    The graph is captured on its warm-up stream, so replays depend on the
+    last arriver resetting the counters, as in serving."""
     inputs = _verify_inputs(
-        [2048 + VERIFY_TOKENS + 37 * row for row in range(32)],
+        [2048 + VERIFY_TOKENS + 37 * row for row in range(num_requests)],
         VERIFY_TOKENS,
         VERIFY_Q_HEADS,
         VERIFY_KV_HEADS,
         HEAD_DIM,
-        20261215,
+        7,
     )
     config = decode.get_config(
         q=inputs["q"],
@@ -616,8 +624,13 @@ def test_sliding_split_merge_reads_this_launchs_partials() -> None:
         inputs["q"].copy_(q)
         expected.append(gluon_mha_decode_gfx950(**inputs, window_left=2047))
 
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        gluon_mha_decode_gfx950(**inputs, window_left=2047)
+    torch.cuda.current_stream().wait_stream(stream)
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
+    with torch.cuda.graph(graph, stream=stream):
         replayed = gluon_mha_decode_gfx950(**inputs, window_left=2047)
     for step in range(16):
         inputs["q"].copy_(queries[step % 2])
