@@ -1410,10 +1410,10 @@ def _check_sm107_mixed_schedules_gpu():
 
     # Change the number of direct and split requests within one binary.
     compiled = decode._get_compiled_sm107_mla_kernel
-    for batch in (16, 4, 15):
+    for batch, kv_len in ((16, 65536), (4, 65536), (15, 65536), (4, 65537)):
         before = compiled.cache_info().misses
         _check_sm107_output_gpu(
-            _Case(batch, 65536, 96, 8), True, True, 1, None, torch.float8_e4m3fn
+            _Case(batch, kv_len, 96, 8), True, True, 1, None, torch.float8_e4m3fn
         )
         if batch != 16:
             assert compiled.cache_info().misses == before
@@ -2353,6 +2353,9 @@ class TestGPU:
             _Case(1, 65536, 96, 8),
             _Case(1, 16384, 96, 4, page_size=128),
             _Case(1, 32768, 80, 8, page_size=32),
+            # Multiple requests, a partial M tile and padded reduction lanes.
+            _Case(2, 16385, 80, 4),
+            _Case(5, 16897, 96, 4, page_size=32),
         ],
     )
     def test_sm107_short_pair_walks(self, case):

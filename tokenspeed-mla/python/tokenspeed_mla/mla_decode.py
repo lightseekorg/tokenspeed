@@ -999,17 +999,12 @@ def _get_compiled_sm107_mla_kernel(
     """
     if m_tile not in (SM107_MLA_PAIR_M_TILE, SM107_MLA_M_TILE):
         raise ValueError(f"Unsupported SM107 packed tile height {m_tile}")
-    # Small mixed split grids assign tail chunks in launch order. CLC
-    # can steal those chunks before the leftover pairs start. Short pair
-    # walks also save a CLC round trip when every block has one job.
+    # Static grids avoid a CLC round trip for split pairs and preserve
+    # launch order when mixed grids assign the tail to spare pairs.
     use_clc = (
         is_workspace_size_zero
         or output_dtype != torch.float8_e4m3fn
-        or (
-            reducer_max_splits > 8
-            if m_tile == SM107_MLA_M_TILE
-            else reducer_max_splits <= 8
-        )
+        or (m_tile == SM107_MLA_M_TILE and reducer_max_splits > 8)
     )
     kernel_obj = Sm107MultiHeadLatentAttentionForwardFP8(
         acc_dtype=cutlass.Float32,

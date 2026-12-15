@@ -236,14 +236,20 @@ TMA replaces only the other half. PV completion releases the slot for K.
 The shared ring includes K RoPE data. It has seven stages with separate
 K and V producers. For multi-tile pair grids with more than eight splits,
 one warp issues both loads with V trailing K by three tiles in a six-stage
-ring. Adjacent rows then write adjacent partial LSE values.
+ring. K starts before the shared Q load. Adjacent rows write adjacent
+partial LSE values. For FP32 partials on these short walks, the producer
+groups 16 rows of 128 channels per stripe. The reducer uses the same
+layout and keeps four contiguous channels per lane. This changes neither
+the workspace size nor the FP32 summation order.
 
 In the four-CTA path, two softmax groups alternate tiles. For pages of
 64 tokens or fewer, TMA multicasts the matching K slabs to the PV pair.
 The two physical rings share the same stage and barrier offsets. The PV
 pair reserves two slots when the QK pair loads the two halves of Q.
 A 128-token page uses separate V transfers because a V load spans both
-K halves.
+K halves. The two softmax groups use two correction slots for static
+grids and four with cluster launch control. A static split can end before
+the causal boundary, so only tiles that reach it run the masking loop.
 
 Unsplit walks retain the normalization base for maximum increases of up to
 4 log2 units; split chunks use 8. This reduces PV rescaling and bounds the
@@ -254,7 +260,8 @@ checked against an FP32 reference.
 Automatic split-KV planning starts with one wave. A pair grid trims 17
 splits to 16 and 33 or 34 to 32 to avoid extra reduction work. Up to 16
 splits, the reducer keeps weights in registers. Larger reductions share
-weights through shared memory.
+weights through shared memory. Predicated loads zero-fill inactive splits,
+so the reducer can accumulate a whole prefetched group in split order.
 
 At a KV capacity of 64K or more, mixed grids include spare pairs in the
 wave budget. When a small tail exceeds full-cluster capacity, requests
@@ -263,9 +270,11 @@ roughly two thirds and one third of each KV range. For three to eight
 splits where only the last partition exceeds full-cluster capacity, the
 planner can shorten that partition. Both cluster shapes compute identical
 bounds from the request index and actual length. These small mixed split
-grids and high-split pair grids use static scheduling. Other grids retain
-cluster launch control. Explicit split minima above one use uniform
-partitions, with empty trailing splits removed.
+grids and split FP8 pair grids use static scheduling. Dedicated pairs
+enumerate adjacent splits of a query tile along the grid's X axis. For
+eight or more splits, TMA marks streamed K/V for early L2 eviction.
+Other grids retain cluster launch control. Explicit split minima above one
+use uniform partitions, with empty trailing splits removed.
 
 For tile height `M` and `B_split` requests assigned multiple splits, the
 workspace needs `B_split * ceil(H * q_len / M) * M * split_kv * (512 * P + 4)`
@@ -313,6 +322,40 @@ python ./tokenspeed-mla/python/tokenspeed_mla/mla_decode_fp8.py \
   --num_heads 16 \
   --skip_ref_check
 ```
+
+#### SM107 FP8 decode latency
+
+Against `583b7de73`, the geometric mean speedup over 16 H96 cases was
+**3.06%** (Q4 **4.43%**, Q8 **1.71%**). The largest gain was **20.56%**
+at B1 Q4 with 128K KV. Three H96 cases at B64 slowed down by up to
+0.57%. The eight H12 cases averaged a 1.19% speedup separately.
+
+Cells show baseline → updated median latency in microseconds, followed by
+`baseline / updated - 1`. B is batch size, H is heads per device, and Q
+is query tokens per request. KV lengths use 1K = 1,024 tokens.
+
+| B | KV | H96 Q4 | H96 Q8 | H12 Q4 |
+|--:|---:|-------:|-------:|-------:|
+| 1 | 64K | 19.52 → 18.31 (+6.62%) | 28.33 → 26.68 (+6.18%) | 15.48 → 15.11 (+2.42%) |
+| 1 | 128K | 33.46 → 27.75 (+20.56%) | 46.73 → 46.51 (+0.48%) | 19.80 → 19.19 (+3.19%) |
+| 4 | 64K | 49.99 → 48.32 (+3.45%) | 84.20 → 82.45 (+2.13%) | 27.43 → 26.55 (+3.33%) |
+| 4 | 128K | 98.24 → 93.96 (+4.55%) | 154.49 → 150.07 (+2.95%) | 43.92 → 44.31 (-0.90%) |
+| 16 | 64K | 184.54 → 182.19 (+1.29%) | 271.73 → 266.60 (+1.92%) | 75.46 → 74.62 (+1.12%) |
+| 16 | 128K | 338.29 → 336.29 (+0.59%) | 518.36 → 513.05 (+1.04%) | 134.69 → 134.01 (+0.51%) |
+| 64 | 64K | 658.38 → 657.47 (+0.14%) | 1012.10 → 1017.89 (-0.57%) | 274.74 → 274.77 (-0.01%) |
+| 64 | 128K | 1351.04 → 1355.48 (-0.33%) | 2068.18 → 2073.98 (-0.28%) | 537.14 → 537.63 (-0.09%) |
+
+One 204-SM device ran causal decode with equal sequence lengths,
+randomized 64-token pages, FP8 E4M3 inputs and output, FP32 softmax,
+partial outputs and reduction. CUDA Graph timing included decode and
+reduction with LSE enabled and PDL disabled. Both versions used the
+same split counts and workspace sizes.
+
+Each pass warmed up for five rounds, then timed 15 rounds of 20 calls
+per version, alternating which version ran first. The second pass
+reversed the case order and which version started each round. The H96
+speedups were 3.02% and 2.89% in the two passes. The table pools all
+30 timings per version and case before computing medians and ratios.
 
 ### MLA 2 decode benchmarks
 
