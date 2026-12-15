@@ -4286,21 +4286,19 @@ class _MoeTailBinding:
         rows: The decode row counts the tail runs: one request's
             (``_decode_verify_width``), and several requests' where the
             kernel takes them (up to 16 rows) and the next layer mixes its
-            input alike.
+            input alike. Always holds one request's rows.
     """
 
     layer: KimiK3MoeTailLayer
     projection_weight: torch.Tensor | None
     next_layer: "KimiLinearDecoderLayer | None"
-    rows: frozenset[int] = frozenset()
+    rows: frozenset[int]
 
     def serves(self, rows: int, ctx: "ForwardContext") -> bool:
         """Whether this forward runs the tail: a decode step of the tail's
         rows. Every rank of the group decides alike, so every rank launches
         the same layers' tails."""
-        return ctx.forward_mode.is_decode() and (
-            rows == self.layer.tail.shape.rows or rows in self.rows
-        )
+        return ctx.forward_mode.is_decode() and rows in self.rows
 
 
 class KimiLinearDecoderLayer(nn.Module):
@@ -6168,6 +6166,7 @@ class KimiLinearForCausalLM(BaseCausalLM):
                     else layer.self_attn.pack_decode_projection()
                 ),
                 next_layer=next_layer,
+                rows=frozenset({shape.rows}),
             )
             starts_step = False
         # Several requests' rows run the tail only where every layer's

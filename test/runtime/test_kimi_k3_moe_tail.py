@@ -121,7 +121,10 @@ def test_one_tp_group_for_attention_and_experts_binds_the_verify_width(
 def test_only_decode_steps_of_the_tail_rows_run_it(mode, rows, serves):
     tail = SimpleNamespace(shape=SimpleNamespace(rows=8))
     binding = kimi_k3._MoeTailBinding(
-        layer=SimpleNamespace(tail=tail), projection_weight=None, next_layer=None
+        layer=SimpleNamespace(tail=tail),
+        projection_weight=None,
+        next_layer=None,
+        rows=frozenset({8}),
     )
     ctx = SimpleNamespace(forward_mode=mode)
     assert binding.serves(rows, ctx) is serves
