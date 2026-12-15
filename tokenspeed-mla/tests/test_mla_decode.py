@@ -779,6 +779,57 @@ def _check_decode_gpu(case, variable_kv, dtype, partial_fp16, min_split_kv):
     _check_output(out[indices], expected, dtype)
 
 
+def _check_fp8_split_parity_gpu():
+    import tokenspeed_mla as mla
+
+    case = _Case(8, 81920, 32, 4)
+    query, kv, tables, lengths = _make_inputs(case, "fp8", False, "cuda")
+    # An explicit split floor keeps the partitions identical across schedules.
+    args = dict(
+        query=query,
+        kv_cache=kv,
+        workspace_buffer=torch.empty(256 << 20, dtype=torch.int8, device="cuda"),
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        block_tables=tables,
+        seq_lens=lengths,
+        max_seq_len=case.kv_len,
+        softmax_scale=192**-0.5,
+        causal_mask=True,
+        min_split_kv=9,
+        return_lse=True,
+    )
+    splits = torch.empty_like(lengths)
+    offsets = torch.empty(case.batch + 1, device="cuda", dtype=torch.int32)
+    capacity = mla.tokenspeed_mla_decode_task_capacity(
+        case.batch,
+        case.heads,
+        case.q_len,
+        args["min_split_kv"],
+        mla.get_num_sm(query.device),
+    )
+    tasks = torch.empty(capacity, device="cuda", dtype=torch.int64)
+    mla.tokenspeed_mla_decode_split_kvs(
+        lengths,
+        splits,
+        offsets,
+        tasks,
+        num_heads=case.heads,
+        q_len=case.q_len,
+        max_seq_len=case.kv_len,
+        min_split_kv=args["min_split_kv"],
+        dtype=query.dtype,
+    )
+    compact = dict(
+        block_split_kvs=splits, block_split_offsets=offsets, block_split_tasks=tasks
+    )
+    fixed, fixed_lse = mla.tokenspeed_mla_decode(is_var_seq=False, **args)
+    for plan in ({}, compact):
+        out, lse = mla.tokenspeed_mla_decode(is_var_seq=True, **args, **plan)
+        assert torch.equal(fixed.view(torch.uint8), out.view(torch.uint8))
+        assert torch.equal(fixed_lse.view(torch.uint8), lse.view(torch.uint8))
+
+
 def _check_wide_page_table_gpu():
     import tokenspeed_mla.mla_decode as decode
 
@@ -2268,14 +2319,17 @@ class TestGPU:
         )
 
     @pytest.mark.parametrize("page_size", [32, 64, 128])
-    def test_blackwell_shared_kv_ring(self, page_size):
-        # The last tile has only seven valid keys. Multiple splits exercise
-        # ring wraparound and the transition between persistent work items.
+    @pytest.mark.parametrize("variable_kv", [False, True])
+    def test_blackwell_shared_kv_ring(self, page_size, variable_kv):
+        # Exercise ring wraparound and partial last tiles on both schedules.
         case = _Case(16, 32775, 96, 4, page_size)
-        _run_gpu_check(_check_decode_gpu, (case, False, "fp8", False, 1), 180)
+        _run_gpu_check(_check_decode_gpu, (case, variable_kv, "fp8", False, 1), 180)
 
     def test_fp8_page_table_offsets_above_int32(self):
         _run_gpu_check(_check_wide_page_table_gpu, (), 180)
+
+    def test_fp8_matching_splits_preserve_output_and_lse_bits(self):
+        _run_gpu_check(_check_fp8_split_parity_gpu, (), 180)
 
     def test_packed_q_outputs_lse_tails_and_folded_paths(self):
         _run_gpu_check(_check_packed_gpu, (), 600)

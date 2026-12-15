@@ -109,12 +109,27 @@ The FP16/BF16 implementation retains its existing split-KV heuristic, reducer
 capacity and PDL waits. The selected layout is part of the compile cache key.
 The wrapper keeps tiling, workspace sizing, and kernel selection consistent.
 
-On SM100 and SM103 the persistent FP8 M128 kernel shares four stages of
-storage between K and V. Each CTA reads 64 keys for QK. For PV it keeps half of
-each 256-channel group and loads the other 64 keys for its own channels.
-QK completion permits that overwrite. PV completion releases the whole
-stage to the K loader. This halves the V transfer volume without changing
-the softmax, partial output precision, or reduction.
+On SM100 and SM103 the FP8 M128 kernel shares five stages of storage
+between K and V for both fixed and variable lengths. Each CTA reads 64
+keys for QK. After QK it keeps half of each 256-channel group and loads
+the other 64 keys for its own channels. This halves the V transfer volume.
+PV releases the stage to the K loader.
+
+QK can run two tiles ahead of PV. The persistent kernel fits the fifth
+K stage by using one probability buffer. Variable-length schedules
+benefit from two probability buffers on shorter runs. They release the
+RoPE portion after QK, so three RoPE stages suffice and leave room for
+both buffers.
+
+The load and MMA warps borrow registers from softmax. Split-KV marks
+streaming KV reads for early L2 eviction to keep partials cached for
+reduction. On SM100 each softmax lane reads its 64 FP32 scores in one
+tensor memory load when splitting KV. The FP32 operation order is unchanged.
+
+For variable lengths, both uniform and per-request splits store each
+split's output rows and LSEs contiguously within their respective buffers.
+This improves write locality without increasing workspace size. For up
+to 32 splits, the reducer loads eight at a time to limit register use.
 
 For fixed lengths (`is_var_seq=False`) with automatic splitting, the
 Blackwell M128 path also considers distributing long KV sequences over
@@ -123,8 +138,7 @@ keeps the original one-wave plan for short sequences or small grids.
 For example, on B200 with B16, H96 and KV64K, three splits use 36.07 MiB
 at Q4 and 72.14 MiB at Q8. A caller with zero workspace can still run
 these shapes unsplit. Changing the split count can change FP8 rounding.
-Variable-length and per-request decode keep independent K and V loads
-and their original split budgets.
+Variable-length and per-request decode keep their original split budgets.
 
 A uniform split cuts every request of the batch into `split_kv` chunks, so in
 a batch of very different lengths the longest request sets the kernel time.
@@ -161,14 +175,10 @@ offsets and the chunk map are refreshed in place between CUDA graph replays,
 without recompilation. A sliced batch keeps the original plan's entire chunk
 map and slices only counts and offsets; the kernel rebases its request indices.
 
-The compact workspace view covers the launch grid's chunk capacity. That
-capacity sets the stride between heads, so reserving a larger buffer for
-other batches no longer spreads partials across the whole allocation. The
-grid still covers every chunk a retained slice may use. On Blackwell the
-FP8 per-request reducer loads up to eight splits at a time for capacities
-up to 32. This reduces register use on short rows while preserving the
-split counts and FP32 accumulation order. Neither change reads device
-lengths on the host.
+The compact workspace covers the launch grid's chunk capacity, including
+every chunk a retained slice may use. Blackwell FP8 resolves the chunk
+map and KV tile range during pipeline setup. It preserves the split counts
+and FP32 accumulation order and needs no host read of the device lengths.
 
 Target verification, chain drafting, multi-depth MTP and block drafting
 refresh the same metadata when their cache lengths change. With compacted
