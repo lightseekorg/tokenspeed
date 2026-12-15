@@ -1202,6 +1202,37 @@ fn empty_shard_retirement_does_not_fence_other_rooms_or_physical_slots() {
 }
 
 #[test]
+fn sender_shutdown_finishes_the_current_write_and_drops_the_queue() {
+    let library = NativeLibrary::new();
+    let source = vec![0x41; BYTES];
+    let (server, mut sender) = sender(&library, &source);
+    let completion = sender.shutdown_completion().unwrap();
+    let first_pool = vec![0; BYTES];
+    let queued_pool = vec![0; BYTES];
+    let mut first = receiver(&library, &first_pool, Duration::from_secs(60), 1);
+    let mut queued = receiver(&library, &queued_pool, Duration::from_secs(60), 1);
+    library.block_writes();
+    first.stage("first", &[item(&server, 1)]);
+    assert!(sender.begin(1));
+    publish(&mut first, &sender, 1);
+    sender.send(chunk(&source, 1));
+    assert!(library.wait_write_entered(Duration::from_secs(5)));
+    queued.stage("queued", &[item(&server, 2)]);
+    assert!(sender.begin(2));
+    publish(&mut queued, &sender, 2);
+    sender.send(chunk(&source, 2));
+    assert!(sender.shared.state().rooms[&2].sending);
+    drop(sender);
+    library.release_writes();
+    assert_eq!(
+        completion.recv_timeout(Duration::from_secs(5)),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+    );
+    assert_eq!(first_pool, source);
+    assert_eq!(queued_pool, vec![0; BYTES]);
+}
+
+#[test]
 fn sender_shutdown_waits_for_native_destruction() {
     let library = NativeLibrary::new();
     let source = vec![1u8; BYTES];
