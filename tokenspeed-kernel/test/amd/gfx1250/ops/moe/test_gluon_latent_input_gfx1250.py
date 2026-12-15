@@ -83,9 +83,7 @@ def _project(hidden, views, override):
 # its row-tile change; 65 is the first batch on 64-column tiles, 129 on
 # 128-column tiles and 321 on 128-row tiles, 288 leaves a partial row tile,
 # and 640 is the last batch below the large-M kernel's 641.
-@pytest.mark.parametrize(
-    "tokens", [1, 7, 16, 17, 32, 33, 64, 65, 129, 288, 321, 640]
-)
+@pytest.mark.parametrize("tokens", [1, 7, 16, 17, 32, 33, 64, 65, 129, 288, 321, 640])
 def test_decode_matches_reference(tokens: int) -> None:
     _packed, views = _weights()
     hidden = torch.randn(tokens, HIDDEN, dtype=torch.bfloat16, device="cuda")
@@ -322,9 +320,7 @@ def test_decode_nosplit_pipeline(
 def test_prefill_rows_just_past_one_wave_split_off_a_decode_launch(tokens: int) -> None:
     """1281-1536 rows: the first 1280 are one wave of 128-row tiles and the
     rest a decode launch of their own, bit for bit."""
-    from tokenspeed_kernel_amd.ops.gfx1250.moe.fp16 import (
-        latent_input_largem as largem,
-    )
+    from tokenspeed_kernel_amd.ops.gfx1250.moe.fp16 import latent_input_largem as largem
 
     packed, views = _weights()
     hidden = torch.randn(tokens, HIDDEN, dtype=torch.bfloat16, device="cuda")
@@ -346,9 +342,7 @@ def test_prefill_short_batches_keep_their_bits_on_a_deeper_ring(tokens: int) -> 
     """641-1280 rows are one wave of 128-row tiles on a three-slot K ring;
     the ring only changes when a K tile's copy is issued, so every output
     has the bits of the same tiles on two slots."""
-    from tokenspeed_kernel_amd.ops.gfx1250.moe.fp16 import (
-        latent_input_largem as largem,
-    )
+    from tokenspeed_kernel_amd.ops.gfx1250.moe.fp16 import latent_input_largem as largem
 
     packed, views = _weights()
     hidden = torch.randn(tokens, HIDDEN, dtype=torch.bfloat16, device="cuda")
@@ -361,8 +355,14 @@ def test_prefill_short_batches_keep_their_bits_on_a_deeper_ring(tokens: int) -> 
         torch.empty((tokens, 768), dtype=torch.bfloat16, device="cuda"),
     )
     largem._launch_largem(
-        hidden, packed, GATE_CLAMP, UP_CLAMP, want,
-        cluster=(1, 1), tile_m=largem._SMALL_TILE_M, group_m=largem._SMALL_GROUP_M,
+        hidden,
+        packed,
+        GATE_CLAMP,
+        UP_CLAMP,
+        want,
+        cluster=(1, 1),
+        tile_m=largem._SMALL_TILE_M,
+        group_m=largem._SMALL_GROUP_M,
         ring=2,
     )
     assert largem._SMALL_RING == 3

@@ -1497,16 +1497,27 @@ def _mla_nope_write_program(
         if ASSEMBLE_FULL_QUERY:
             gl.store(
                 out + nope_offsets,
-                gl.load(q_nope + token * q_nope_stride_t + head * q_nope_stride_h + nope_offsets),
+                gl.load(
+                    q_nope
+                    + token * q_nope_stride_t
+                    + head * q_nope_stride_h
+                    + nope_offsets
+                ),
             )
             out = out + NOPE_DIM
         gl.store(
             out + rope_offsets,
-            gl.load(q_rope + token * q_rope_stride_t + head * q_rope_stride_h + rope_offsets),
+            gl.load(
+                q_rope + token * q_rope_stride_t + head * q_rope_stride_h + rope_offsets
+            ),
         )
     else:
         loc = gl.load(loc_ptr + token * loc_stride).to(gl.int64)
-        base = kv_buffer + (loc // KV_PAGE_SIZE) * kv_stride_p + (loc % KV_PAGE_SIZE) * kv_stride_t
+        base = (
+            kv_buffer
+            + (loc // KV_PAGE_SIZE) * kv_stride_p
+            + (loc % KV_PAGE_SIZE) * kv_stride_t
+        )
         nope = gl.load(k_nope + token * k_nope_stride_t + nope_offsets)
         rope = gl.load(k_rope + token * k_rope_stride_t + rope_offsets)
         if SANITIZE:
@@ -1518,7 +1529,11 @@ def _mla_nope_write_program(
         else:
             owned = gl.load(write_mask + token)
             gl.store(base + nope_offsets, nope, mask=(nope_offsets < NOPE_DIM) & owned)
-            gl.store(base + NOPE_DIM + rope_offsets, rope, mask=(rope_offsets < ROPE_DIM) & owned)
+            gl.store(
+                base + NOPE_DIM + rope_offsets,
+                rope,
+                mask=(rope_offsets < ROPE_DIM) & owned,
+            )
 
 
 @gluon.jit

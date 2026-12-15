@@ -613,7 +613,11 @@ class ProducerLamportTwoShotTP8:
         # On by default from 512 KiB (gfx1250's TP8 spans two trays); the
         # variable overrides it, and 0 keeps every payload on the one-shot.
         value = os.environ.get(ProducerLamportTwoShotTP8.MIN_BYTES_ENV)
-        min_bytes = int(value) if value not in (None, "") else ProducerLamportTwoShotTP8.DEFAULT_MIN_BYTES
+        min_bytes = (
+            int(value)
+            if value not in (None, "")
+            else ProducerLamportTwoShotTP8.DEFAULT_MIN_BYTES
+        )
         return -(-min_bytes // dtype.itemsize) if min_bytes > 0 else 0
 
     @staticmethod

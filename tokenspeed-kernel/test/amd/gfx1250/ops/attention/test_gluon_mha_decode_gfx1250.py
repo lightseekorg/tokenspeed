@@ -121,6 +121,4 @@ def test_k31_dspark_window_masks_partial_first_page() -> None:
         expected.append(output[0])
     expected = torch.stack(expected)
 
-    torch.testing.assert_close(
-        actual.float(), expected.float(), atol=2e-2, rtol=2e-2
-    )
+    torch.testing.assert_close(actual.float(), expected.float(), atol=2e-2, rtol=2e-2)

@@ -176,20 +176,24 @@ def _check_selection(offsets, scores, reference, topk, initial, local, causal):
 @pytest.mark.parametrize("degree,rank", [(1, 0), (8, 5)])
 def test_owned_page_candidates_match_reference(q_dtype, heads, degree, rank):
     lens = [70_005, 9_000, 3_001, 700, 2_565]
-    table, cache, keys, requests, causal, q, q_scales, q_values, weights = (
-        _owned_case(
-            lens,
-            q_len=6,
-            heads=heads,
-            degree=degree,
-            rank=rank,
-            q_dtype=q_dtype,
-            seed=1201 + heads + degree + rank,
-        )
+    table, cache, keys, requests, causal, q, q_scales, q_values, weights = _owned_case(
+        lens,
+        q_len=6,
+        heads=heads,
+        degree=degree,
+        rank=rank,
+        q_dtype=q_dtype,
+        seed=1201 + heads + degree + rank,
     )
     pages = plan_dsa_index_candidates(
-        q, weights, cache, table, requests, causal,
-        page_size=_PAGE_SIZE, logits_dtype=torch.float32,
+        q,
+        weights,
+        cache,
+        table,
+        requests,
+        causal,
+        page_size=_PAGE_SIZE,
+        logits_dtype=torch.float32,
         query_group_size=6,
     )
     assert pages is not None and pages.kernel == _LEAF
@@ -351,24 +355,28 @@ def test_grouped_decode_rows_match_the_row_scorer(lens):
 
 def test_owned_page_candidates_windows_scores_out_and_graph_replay():
     lens = [5_000, 1_300, 64 * 9 + 7]
-    table, cache, keys, requests, causal, q, q_scales, q_values, weights = (
-        _owned_case(
-            lens,
-            q_len=2,
-            heads=32,
-            degree=4,
-            rank=1,
-            q_dtype=torch.float8_e4m3fn,
-            seed=1202,
-        )
+    table, cache, keys, requests, causal, q, q_scales, q_values, weights = _owned_case(
+        lens,
+        q_len=2,
+        heads=32,
+        degree=4,
+        rank=1,
+        q_dtype=torch.float8_e4m3fn,
+        seed=1202,
     )
     topk, initial, local = 512, 4, 8
     scores_out = torch.full((q.shape[0], topk + 2), 7.0, device="cuda")
 
     def run():
         pages = plan_dsa_index_candidates(
-            q, weights, cache, table, requests, causal,
-            page_size=_PAGE_SIZE, logits_dtype=torch.float32,
+            q,
+            weights,
+            cache,
+            table,
+            requests,
+            causal,
+            page_size=_PAGE_SIZE,
+            logits_dtype=torch.float32,
             query_group_size=1,
         )
         return dsa_index_candidates(
@@ -406,7 +414,9 @@ def test_owned_page_candidates_windows_scores_out_and_graph_replay():
     reference = _reference_logits(
         table, keys, requests, causal, q_values, weights, 0.25
     )
-    _check_selection(graph_offsets, graph_scores, reference, topk, initial, local, causal)
+    _check_selection(
+        graph_offsets, graph_scores, reference, topk, initial, local, causal
+    )
 
 
 @pytest.mark.parametrize("fused", [True, False])
@@ -427,9 +437,16 @@ def test_unfilled_pages_select_alike_after_longer_rows(topk, fused):
 
     def run(fill):
         pages = plan_dsa_index_candidates(
-            q, weights, cache, table, requests, causal,
-            page_size=_PAGE_SIZE, logits_dtype=torch.float32,
-            query_group_size=6, fill=fill,
+            q,
+            weights,
+            cache,
+            table,
+            requests,
+            causal,
+            page_size=_PAGE_SIZE,
+            logits_dtype=torch.float32,
+            query_group_size=6,
+            fill=fill,
         )
         return dsa_index_candidates(
             q,

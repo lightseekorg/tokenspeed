@@ -2019,7 +2019,9 @@ class GlmDsaSparseAttentionMixin:
                 )
             else:
                 rows = group.query
-                first_rows = _first_rows_within(request_first_rows, rows.start, rows.stop)
+                first_rows = _first_rows_within(
+                    request_first_rows, rows.start, rows.stop
+                )
                 parts = [
                     slice(part.query.start - rows.start, part.query.stop - rows.start)
                     for part in plan.groups

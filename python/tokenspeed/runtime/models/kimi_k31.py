@@ -951,7 +951,9 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
             # Token-shaped, so it may run before the eager break.
             if self.dcp_gather_projects_query(q_norm, ctx):
                 if index_fold:
-                    raise RuntimeError("a folded round's q_b packs its own index queries")
+                    raise RuntimeError(
+                        "a folded round's q_b packs its own index queries"
+                    )
                 # The gather projects q_b itself (dcp_gathered_decode_query).
                 index_query = self._normalize_project_query(
                     q_a, kv_a, q_norm, self.indexer.wq_b.weight

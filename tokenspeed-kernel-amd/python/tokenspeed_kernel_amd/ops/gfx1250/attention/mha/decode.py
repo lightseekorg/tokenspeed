@@ -1144,15 +1144,11 @@ def get_config(
 
     is_sliding = window_left >= 0
     effective_seqlen_k = (
-        min(max_seqlen_k, window_left + 1 + block_n - 1)
-        if is_sliding
-        else max_seqlen_k
+        min(max_seqlen_k, window_left + 1 + block_n - 1) if is_sliding else max_seqlen_k
     )
 
     use_direct = (
-        not is_sliding
-        and base_workgroups >= 512
-        and max_seqlen_k >= 4 * block_n
+        not is_sliding and base_workgroups >= 512 and max_seqlen_k >= 4 * block_n
     )
     if is_sliding:
         decode_stage = "sliding-gqa"

@@ -222,7 +222,9 @@ def test_a_block_layer_keeps_the_flattened_rows_when_no_kernel_reads_the_fold(
 
 
 @pytest.mark.parametrize("query_blocks", [True, False])
-def test_a_causal_windowed_block_folds_when_a_kernel_takes_it(monkeypatch, query_blocks):
+def test_a_causal_windowed_block_folds_when_a_kernel_takes_it(
+    monkeypatch, query_blocks
+):
     """Kimi-K3.1's DFlash2 draft: causal blocks over sliding-window layers.
 
     On the query axis the kernel backs each query off the request's block-end

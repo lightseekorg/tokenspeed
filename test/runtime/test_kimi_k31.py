@@ -3423,9 +3423,7 @@ def test_an_owned_decode_round_folds_its_prologue_into_the_index_k_write(
         absorbed.append(True)
         return separate_absorb(self, *args, **kwargs)
 
-    monkeypatch.setattr(
-        KimiK31SparseMLAAttention, "forward_absorb_qkv_proj", counted
-    )
+    monkeypatch.setattr(KimiK31SparseMLAAttention, "forward_absorb_qkv_proj", counted)
     folded = decode()
     assert not absorbed
     monkeypatch.setattr(
@@ -3547,9 +3545,7 @@ def test_an_owned_decode_round_writes_its_query_where_the_score_gather_sends_it(
 
     if not current_platform().is_cdna5:
         pytest.skip("the owned round folds its prologue on CDNA5")
-    attention, _, _, decode = _owned_mxfp4_kvp2_round(
-        monkeypatch, spec_width, requests
-    )
+    attention, _, _, decode = _owned_mxfp4_kvp2_round(monkeypatch, spec_width, requests)
     monkeypatch.setattr(registry, "_global_backend", _LendingCommBackend())
     sends = []
     select = glm5.select_owned_dsa_topk

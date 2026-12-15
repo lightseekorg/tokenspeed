@@ -746,9 +746,7 @@ def _k3moe_wmma_send(
     )
     partials.store(accumulator)
     gl.barrier()
-    sums = gl.convert_layout(
-        gl.sum(partials.load(sum_layout), axis=0), store_layout
-    )
+    sums = gl.convert_layout(gl.sum(partials.load(sum_layout), axis=0), store_layout)
 
     # Add residual then shared output before one BF16 rounding, as the add3 epilogue.
     sums += prefix.to(gl.float32)

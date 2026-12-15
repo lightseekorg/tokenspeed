@@ -351,9 +351,9 @@ def _shared_down_case(rows: int, seed: int):
     hidden = torch.randn(
         (rows, 768), generator=generator, device="cuda", dtype=torch.bfloat16
     )
-    weight = (
-        torch.randn((7168, 768), generator=generator, device="cuda") * 0.02
-    ).to(torch.bfloat16)
+    weight = (torch.randn((7168, 768), generator=generator, device="cuda") * 0.02).to(
+        torch.bfloat16
+    )
     return logits, bias, hidden, weight
 
 

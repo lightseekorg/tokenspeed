@@ -102,14 +102,14 @@ def test_moe_gather_tail_wmma_codegen(has_norm, tmp_path):
         options={"num_warps": 8},
     )
     assembly = kernel.asm["amdgcn"]
-    (tmp_path / f"moe-gather-tail-wmma-norm{int(has_norm)}.amdgcn").write_text(
-        assembly
-    )
+    (tmp_path / f"moe-gather-tail-wmma-norm{int(has_norm)}.amdgcn").write_text(assembly)
     assert re.search(r"\.vgpr_spill_count:\s+0\b", assembly)
     assert len(re.findall(r"\bv_wmma_f32_16x16x32_bf16\b", assembly)) == 14
     # 16 columns x 3584 K of weights, plus the norm weights, in 16-byte copies.
     lines = assembly.splitlines()
-    copies = [i for i, line in enumerate(lines) if "global_load_async_to_lds_b128" in line]
+    copies = [
+        i for i, line in enumerate(lines) if "global_load_async_to_lds_b128" in line
+    ]
     assert len(copies) == 28 + (14 if has_norm else 0)
     first_use = next(i for i, line in enumerate(lines) if "s_wait_loadcnt" in line)
     assert copies[-1] < first_use, "the weight block must issue before any load wait"

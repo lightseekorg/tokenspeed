@@ -421,7 +421,9 @@ def gluon_latent_input_largem_gfx1250(
         block_shape=(PANEL_N, BLOCK_K),
         layout=SHARED_B,
     )
-    gl.static_assert(2 <= RING and RING <= num_k_tiles, "the ring holds 2 or more K tiles")
+    gl.static_assert(
+        2 <= RING and RING <= num_k_tiles, "the ring holds 2 or more K tiles"
+    )
     a_smem = gl.allocate_shared_memory(
         a_ptr.dtype.element_ty, [RING, BLOCK_M, BLOCK_K], SHARED_A
     )
@@ -614,7 +616,12 @@ def launch_gluon_latent_input_largem_gfx1250(
     if tokens <= _SMALL_WAVE_ROWS + _SMALL_WAVE_TAIL_MAX:
         # One short wave: a per-K-tile cluster barrier costs more than the
         # multicast saves. Rows past the wave go to the decode kernels.
-        cluster, tile_m, group_m, ring = (1, 1), _SMALL_TILE_M, _SMALL_GROUP_M, _SMALL_RING
+        cluster, tile_m, group_m, ring = (
+            (1, 1),
+            _SMALL_TILE_M,
+            _SMALL_GROUP_M,
+            _SMALL_RING,
+        )
         tail = max(0, tokens - _SMALL_WAVE_ROWS)
     else:
         cluster, tile_m, group_m, ring = _CLUSTER, _TILE_M, _GROUP_M, 2

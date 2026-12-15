@@ -29,9 +29,15 @@ import torch
 from utils import is_cdna5
 
 if not is_cdna5():
-    pytest.skip("AMD CDNA5 is required for gfx1250 dense tests", allow_module_level=True)
+    pytest.skip(
+        "AMD CDNA5 is required for gfx1250 dense tests", allow_module_level=True
+    )
 
-from tokenspeed_kernel.ops.gemm import mm, mv_rmsnorm, mv_rmsnorm_supported  # noqa: E402
+from tokenspeed_kernel.ops.gemm import (  # noqa: E402
+    mm,
+    mv_rmsnorm,
+    mv_rmsnorm_supported,
+)
 from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (  # noqa: E402
     IndexKeyWrite,
     IndexQueryPack,
@@ -82,7 +88,14 @@ def test_query_projection_with_the_query_pack_matches_the_op_path(rows):
     if mv_rmsnorm_supported(q_a, q_weight, weight, kv_a, kv_weight):
         q_norm, kv = torch.empty_like(q_a), kv_a.clone()
         want = mv_rmsnorm(
-            q_a, q_weight, weight, 1e-6, q_a.new_empty((rows, 6400)), q_norm, kv, kv_weight
+            q_a,
+            q_weight,
+            weight,
+            1e-6,
+            q_a.new_empty((rows, 6400)),
+            q_norm,
+            kv,
+            kv_weight,
         )
         q_norm_got, kv_got = torch.empty_like(q_a), kv_a.clone()
         got = gluon_wmma_tdm_rmsnorm_dense_gfx1250(
@@ -102,6 +115,10 @@ def test_query_projection_with_the_query_pack_matches_the_op_path(rows):
         q_norm = torch.randn(rows, 1536, device="cuda", dtype=torch.bfloat16)
         want = mm(q_norm, weight)
         got = gluon_wmma_tdm_dense_gfx1250(
-            q_norm, weight, out=q_norm.new_empty((rows, 6400)), split_k=None, index_query=pack
+            q_norm,
+            weight,
+            out=q_norm.new_empty((rows, 6400)),
+            split_k=None,
+            index_query=pack,
         )
     assert torch.equal(got.view(torch.int16), want.view(torch.int16))

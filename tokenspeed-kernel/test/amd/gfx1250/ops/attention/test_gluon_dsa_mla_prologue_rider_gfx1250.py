@@ -130,7 +130,9 @@ def test_prologue_riding_the_logits_launch_matches_the_fused_index_k_write(
     loc = torch.randperm(_SLOTS, device="cuda")[:rows].to(torch.int64)
     write_mask = (torch.arange(rows, device="cuda") % 3 != 1) if masked else None
     w_kc = (
-        torch.randn(_HEADS, 512, 128, device="cuda", dtype=torch.bfloat16).transpose(1, 2)
+        torch.randn(_HEADS, 512, 128, device="cuda", dtype=torch.bfloat16).transpose(
+            1, 2
+        )
         * 0.05
     )
 

@@ -2493,6 +2493,8 @@ def _k3_row_shard_min_tokens() -> int:
     if os.environ.get("TOKENSPEED_KIMI_K3_MOE_ROW_SHARD_MIN_TOKENS"):
         return envs.TOKENSPEED_KIMI_K3_MOE_ROW_SHARD_MIN_TOKENS.get()
     return 129 if getattr(current_platform(), "is_cdna5", False) else 40
+
+
 _IRIS_BASELINE_PRODUCER_DIRECT_MAX_TOKENS = 48
 # Most rows the LM head group's greedy argmax and DSpark walk reduce through
 # its word MAX; more (a prefill's rows) keep the all-reduce.

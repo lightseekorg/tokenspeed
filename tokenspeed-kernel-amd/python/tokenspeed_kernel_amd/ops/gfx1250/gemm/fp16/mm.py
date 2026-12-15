@@ -645,6 +645,7 @@ def _wmma_tdm_dense_tile(
         ).to(gl.int32)
         gl.amd.cdna5.buffer_store(acc, partial_ptr, partial_offsets, mask=mask)
 
+
 @gluon.jit(
     launch_metadata=_wmma_tdm_dense_launch_metadata,
     do_not_specialize=["ACTUAL_M", "split_stride"],
@@ -783,7 +784,6 @@ def _wmma_tdm_dense_kernel(
         query_start=query_start,
         QUERY_HEADS=QUERY_HEADS,
     )
-
 
 
 def _gluon_wmma_dense_reduce_gfx1250_launch_metadata(grid, kernel, args):
@@ -1367,7 +1367,6 @@ def _launch_wmma_tdm_dense_tiles(
         addend_args = (*addends, addends[0].stride(0), addends[1].stride(0))
     tile_grid = (groups * triton.cdiv(n, block_n), split_k, triton.cdiv(m, block_m))
     tile_args = (
-
         A,
         B,
         tile_out,
@@ -1808,8 +1807,7 @@ def use_gluon_wmma_dense_decode_gfx1250(m: int, k: int, n: int) -> bool:
     dense MLP gate/up through ``_K3_DENSE_GATE_UP_MAX_M`` rows. Only the
     decode entry takes the latter, so large-M row tails keep their rule."""
     return use_gluon_wmma_dense_gfx1250(m, k, n) or (
-        (n, k) == _K3_DENSE_GATE_UP
-        and _DENSE_M64_MIN_M <= m <= _K3_DENSE_GATE_UP_MAX_M
+        (n, k) == _K3_DENSE_GATE_UP and _DENSE_M64_MIN_M <= m <= _K3_DENSE_GATE_UP_MAX_M
     )
 
 
@@ -1903,9 +1901,7 @@ def gluon_wmma_tdm_dense_gfx1250(
     ):
         raise ValueError("the index-key and index-query folds take 1-64 rows")
     if (n, k) == _K3_DENSE_GATE_UP and m >= _DENSE_M64_MIN_M:
-        block_m, block_n, block_k, warp_bases, partitioned = _k3_dense_gate_up_tiles(
-            m
-        )
+        block_m, block_n, block_k, warp_bases, partitioned = _k3_dense_gate_up_tiles(m)
         _launch_wmma_tdm_dense_tiles(
             A,
             B,
