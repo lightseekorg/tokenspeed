@@ -991,7 +991,8 @@ def test_public_ops_select_the_balanced_path_only_with_a_schedule(tmp_path) -> N
 def test_balanced_grid_past_the_target() -> None:
     """More (request, row block) items than _BALANCED_TARGET_PROGRAMS grow the
     grid past the target: every item still gets its split."""
-    # One query row per request is one row block per KV head.
+    # One query row per request is one row block per KV head; 44 requests
+    # more put 88 items past the target.
     requests = decode._BALANCED_TARGET_PROGRAMS // VERIFY_KV_HEADS + 44
     cache_lens = [(i % 5) * 9 * PAGE_SIZE + 1 + i for i in range(requests)]
     inputs = _verify_inputs(cache_lens, 1, VERIFY_Q_HEADS, VERIFY_KV_HEADS, 64, 41)
