@@ -1265,7 +1265,7 @@ def test_the_host_store_hold_follows_its_flags(flags, caps):
             "apply only to --kvstore-write-policy write_through",
         ),
         (["--disable-kvstore", *_HOLD, "2048"], "apply only to"),
-        (["--kvstore-store-hold-max-plans", "32"], "given together"),
+        (["--kvstore-store-hold-max-plans", "32"], "must be given together"),
         ([*_HOLD, "0"], r"both be 0 \(no hold\) or both positive"),
         ([*_HOLD, "-1"], r"both be 0 \(no hold\) or both positive"),
     ],

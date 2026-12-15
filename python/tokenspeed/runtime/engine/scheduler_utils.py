@@ -218,7 +218,8 @@ def make_config(
             and prefill roles; 0 holds nothing) and None everywhere else;
             ``SchedulerConfig::Validate`` refuses any other combination.
         host_store_hold_max_blocks: With host_store_hold_max_plans, the most
-            Host blocks held stores may copy before a plan emits them all.
+            block transfers (Device pages pinned) held stores may copy before
+            a plan emits them all.
         evict_host_tail_checkpoints_first: With local LRU write-back, evict
             dirty Host-only partial-page State checkpoints before other dirty entries.
         prefill_decode_interval: ``--prefill-decode-interval``: decode rounds

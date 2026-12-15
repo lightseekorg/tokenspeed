@@ -1182,7 +1182,7 @@ class ServerArgs:
         if plans is None or blocks is None:
             raise ValueError(
                 "--kvstore-store-hold-max-plans and --kvstore-store-hold-max-blocks "
-                "are given together"
+                "must be given together"
             )
         if plans < 0 or blocks < 0 or (plans == 0) != (blocks == 0):
             raise ValueError(
@@ -4863,8 +4863,9 @@ class ServerArgs:
             "--kvstore-store-hold-max-blocks",
             type=int,
             default=ServerArgs.kvstore_store_hold_max_blocks,
-            help="With --kvstore-store-hold-max-plans, the most Host blocks "
-            "held stores may copy before the next step emits them all.",
+            help="With --kvstore-store-hold-max-plans, the most block transfers "
+            "(GPU pages pinned) held stores may copy before the next step emits "
+            "them all.",
         )
         parser.add_argument(
             "--kvstore-evict-tail-checkpoints-first",
