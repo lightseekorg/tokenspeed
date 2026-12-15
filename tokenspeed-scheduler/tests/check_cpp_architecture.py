@@ -345,7 +345,48 @@ def _find_matching_delim(text: str, open_pos: int, open_ch: str, close_ch: str) 
     return -1
 
 
-COMPOUND_EXPR_OP_RE = re.compile(r"[+\-*/%&|^?]")
+def _has_top_level_compound_op(expr: str) -> bool:
+    """Return True if ``expr`` has a top-level operator (including ``<<``/``>>`` shifts)."""
+    depth_paren = 0
+    depth_bracket = 0
+    depth_brace = 0
+    depth_angle = 0
+    i = 0
+    n = len(expr)
+    while i < n:
+        ch = expr[i]
+        if ch == "(":
+            depth_paren += 1
+        elif ch == ")":
+            depth_paren = max(0, depth_paren - 1)
+        elif ch == "[":
+            depth_bracket += 1
+        elif ch == "]":
+            depth_bracket = max(0, depth_bracket - 1)
+        elif ch == "{":
+            depth_brace += 1
+        elif ch == "}":
+            depth_brace = max(0, depth_brace - 1)
+        elif depth_paren == 0 and depth_bracket == 0 and depth_brace == 0:
+            two = expr[i : i + 2]
+            if two == "->":
+                i += 2
+                continue
+            if depth_angle > 0:
+                if ch == "<":
+                    depth_angle += 1
+                elif ch == ">":
+                    depth_angle -= 1
+                i += 1
+                continue
+            if two in {"<<", "<=", ">>", ">=", "==", "!=", "&&", "||"}:
+                return True
+            if ch == "<":
+                depth_angle += 1
+            elif ch in {">", "+", "-", "*", "/", "%", "&", "|", "^", "?"}:
+                return True
+        i += 1
+    return False
 
 
 def _strip_balanced_casts(expr: str) -> str:
@@ -367,7 +408,7 @@ def _strip_balanced_casts(expr: str) -> str:
                 if close_pos > open_pos:
                     inner = _strip_balanced_casts(cur[open_pos + 1 : close_pos])
                     is_whole_expr = i == 0 and close_pos == n - 1
-                    if not is_whole_expr and COMPOUND_EXPR_OP_RE.search(inner):
+                    if not is_whole_expr and _has_top_level_compound_op(inner):
                         out.append(f"({inner})")
                     else:
                         out.append(inner)
