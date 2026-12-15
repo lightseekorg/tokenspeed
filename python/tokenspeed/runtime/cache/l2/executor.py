@@ -336,6 +336,7 @@ class HostCacheExecutor:
         snapshot_pool: RetractionPoolRequest,
         slot_state_exporters: Sequence[SlotStateExporter] | None,
         io_backend: str,
+        huffman_config: HuffmanConfig | None,
         block_alignment: int,
         attn_tp_rank: int,
         kvp_rank: int,
@@ -343,7 +344,6 @@ class HostCacheExecutor:
         world_cpu_group,
         cache_observation_capacity: int = 0,
         host_plan: HostCachePlan | None = None,
-        huffman_config: HuffmanConfig | None = None,
     ):
         """
         Args:
@@ -386,8 +386,8 @@ class HostCacheExecutor:
             world_cpu_group: The gloo group of every rank, over which the Host
                 tier sizes are agreed and compared; None with a single rank.
             host_plan: Merged layout already sized for the retraction budget, if available.
-            huffman_config: Optional compressed L2 group. Configure and bind the
-                scheduler through host_tails before submission.
+            huffman_config: Pass None for raw prefixes. For a compressed group,
+                configure and bind the scheduler through host_tails before submission.
             cache_observation_capacity: Maximum completed CPU observations
                 retained between polls. Zero disables optional diagnostics;
                 overflow reports a loss without changing scheduler ACKs.
@@ -679,6 +679,7 @@ class HostCacheExecutor:
                     config=huffman_config,
                     capacity=capacity,
                     geometry=self._transfer_geometry,
+                    backend=self.transfer_backend,
                     memory_saver=self._memory_saver_adapter,
                 )
                 # The original allocation includes the tail region. The scheduler

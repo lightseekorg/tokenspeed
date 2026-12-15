@@ -1090,7 +1090,10 @@ native retirement. The existing group matcher chooses the reusable boundary.
 
 `HostCachePlan` derives raw packing and field offsets from the merged target
 and draft layout. The executor selects a `PrefixTransfer` once at startup.
-Both implementations share the same streams, consumer tracking and ACK queue.
+The executor takes an explicit compression configuration or `None` for raw
+prefixes. Both formats share the same streams, consumer tracking and ACK
+queue. Ordinary fields in a mixed batch use the same transfer backend policy
+as raw prefixes. The codec itself requires mapped Host access.
 
 `HuffmanPrefix` reserves whole Host parents for overflow tails before
 advertising capacity. Only the selected full-history group uses denser

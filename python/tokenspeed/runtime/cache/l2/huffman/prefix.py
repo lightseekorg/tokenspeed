@@ -78,6 +78,7 @@ class HuffmanPrefix:
         config: HuffmanConfig,
         capacity: HuffmanLayout,
         geometry: HostTransferGeometry,
+        backend: str,
         memory_saver: TorchMemorySaverAdapter,
     ):
         group_index = storage.group_ids.index(config.group_id)
@@ -114,6 +115,7 @@ class HuffmanPrefix:
         )
         self._reader = HostTransferLane(memory_saver)
         self._geometry = geometry
+        self._backend = backend
 
     def warmup(self) -> None:
         """Warm the codec on the current stream while Host blocks are unassigned."""
@@ -173,7 +175,7 @@ class HuffmanPrefix:
                 geometry=self._geometry,
                 stream=stream,
                 prerequisite_stream=None,
-                backend="triton",
+                backend=self._backend,
             )
 
     def write_back(

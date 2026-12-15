@@ -297,15 +297,35 @@ def _exercise(*, compressed_prefix: bool, chunk_blocks: int | None):
         assert tails.available == 2
     assert not executor.poll_results()
 
+    # Store one ordinary state block in a spare parent. Load it together
+    # with the two pinned KV blocks through the first consumer's fence.
+    state_parent = executor.num_host_pages - 1
+    assert (
+        max(store.dst_pages[0]) <= (state_parent - 1) * executor.host_group_packing[0]
+    )
+    aux[1].copy_(state[1])
+    executor._start_writing(
+        [99],
+        [(1, 1, state_parent)],
+        lane=executor._pinned_write_lane,
+        prerequisite_stream=main,
+    )
+    executor.write_stream.synchronize()
+    [state_ack] = executor.poll_results()
+    assert state_ack.op_id == 99
+
     def load_prefix(op_id):
         # Exercise ordinary prefix hits against the same image's pinned rows.
         transfers = tuple(
             CacheTransfer(0, h, i, "", 0) for i, h in enumerate(store.dst_pages[0], 1)
         )
+        transfers += (CacheTransfer(1, state_parent, 1, "", 0),)
         load = PrefixLoadOp(op_id, "hit", PrefixLoadTelemetry(2, 0, 1, 1), transfers)
+        aux[1].fill_(99)
         kv.fill_(99)
         executor.submit_load_backs([load], prerequisite_stream=main)
         pool.tracker.wait_for_layer(0)
+        assert torch.equal(aux[1].cpu(), state[1])
         assert torch.equal(kv[1, :4096].cpu(), source[first, :4096])
         draft_pool.tracker.wait_for_layer(0)
         assert torch.equal(kv[1].cpu(), source[first])
