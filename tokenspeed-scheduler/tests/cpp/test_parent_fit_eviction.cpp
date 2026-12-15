@@ -833,5 +833,335 @@ TEST_P(HostParentFitEvictionTest, TierPlannerMatchesWalkOnHybridHostPool) {
 
 INSTANTIATE_TEST_SUITE_P(HostShards, HostParentFitEvictionTest, ::testing::Values(1, 2));
 
+SchedulerConfig HybridFiveGroupDiskConfig(std::int32_t parents, std::int32_t host_parents, std::int32_t disk_parents,
+                                          std::int32_t shards, std::int32_t checkpoint_retention_requests) {
+    SchedulerConfig config = HybridFiveGroupConfig(parents, host_parents, shards, checkpoint_retention_requests);
+    config.host_write_policy = SchedulerConfig::HostWritePolicy::kWriteBack;
+    config.disk_allocator.total_pages = disk_parents + 1;
+    config.disk_config = DiskConfig{.max_operations = 4,
+                                    .max_blocks_per_operation = 64,
+                                    .max_host_blocks = 64,
+                                    .max_write_host_blocks = 64,
+                                    .max_queued_cleanings = 64,
+                                    .min_prefetch_tokens = 1,
+                                    .wait_timeout_us = 1000,
+                                    .ready_timeout_us = 1000};
+    return config;
+}
+
+class HostDiskParentFitEvictionTest : public ::testing::TestWithParam<std::int32_t> {
+protected:
+    HostDiskParentFitEvictionTest()
+        : scheduler_{HybridFiveGroupDiskConfig(/*parents=*/32, /*host_parents=*/36, /*disk_parents=*/48, GetParam(),
+                                               /*checkpoint_retention_requests=*/2)} {}
+
+    CacheCoordinator& Coordinator() { return SchedulerTestAccess::Coordinator(scheduler_); }
+    BlockPool& HostPool() { return *CacheCoordinatorTestAccess::Store(Coordinator()).HostPool(); }
+    BlockPool& DiskPool() { return *CacheCoordinatorTestAccess::Store(Coordinator()).DiskPool(); }
+
+    Scheduler scheduler_;
+};
+
+TEST_P(HostDiskParentFitEvictionTest, CleanFirstHostAndDiskTierParentFit) {
+    const std::int32_t shards = GetParam();
+    std::mt19937 random(20261215 + static_cast<std::uint32_t>(shards));
+    const auto pick = [&](std::size_t size) { return static_cast<std::size_t>(random() % size); };
+
+    CacheCoordinator& coordinator = Coordinator();
+    CacheStore& store = CacheCoordinatorTestAccess::Store(coordinator);
+    BlockPool& host_pool = HostPool();
+    BlockPool& disk_pool = DiskPool();
+
+    constexpr std::array<std::uint32_t, 4> kHostGroups{1, 2, 3, 4};
+    std::vector<std::vector<std::int32_t>> prompt_histories;
+    std::int32_t next_token = 1;
+    std::vector<CacheBlockRef> host_pins;
+    std::vector<CacheBlockRef> disk_pins;
+
+    const auto put_host_and_maybe_disk = [&](const std::string& hash, std::uint64_t epoch, std::int32_t logical_index,
+                                             bool include_state, bool pin_some, int clean_mode) {
+        // clean_mode: 0=dirty, 1=full clean on Disk, 2=partial clean (mix clean+dirty in same parent / multi-State)
+        for (const std::uint32_t g : kHostGroups) {
+            if (!include_state && store.GroupIsState(g)) {
+                continue;
+            }
+            const std::int32_t bucket = store.GroupIsState(g) ? 0 : static_cast<std::int32_t>(pick(shards));
+            CacheBlockRef ref = coordinator.Host().AcquireHostBlock(g, bucket);
+            if (!ref) {
+                continue;
+            }
+            const CacheKey key{.group_id = g, .content_hash = ContentHash{hash}};
+            coordinator.GroupPrefixIndex(static_cast<std::int32_t>(g))
+                .Register(host_pool, ref, key, epoch, store.GroupIsState(g) ? -1 : logical_index,
+                          CacheBoundaryKind::kEndpoint, /*newly_cached=*/nullptr, /*session=*/nullptr);
+            const bool copy_to_disk = (clean_mode == 1) || (clean_mode == 2 && (g % 2 == 1));
+            if (copy_to_disk) {
+                const std::array<std::uint32_t, 1> dg{g};
+                const std::array<std::int32_t, 1> db{bucket};
+                auto disk_alloc = coordinator.Disk().AcquireDiskBlocks(dg, db);
+                if (disk_alloc.allocated == 1u) {
+                    const auto snap =
+                        coordinator.GroupPrefixIndex(static_cast<std::int32_t>(g)).Inspect(host_pool, key);
+                    if (snap) {
+                        coordinator.Disk().CacheDiskBlock(disk_alloc.blocks[0], key, snap->metadata);
+                        if (pin_some && random() % 12 == 0 && disk_pins.size() < 4) {
+                            disk_pins.push_back(std::move(disk_alloc.blocks[0]));
+                        }
+                    }
+                }
+            }
+            if (pin_some && random() % 10 == 0 && host_pins.size() < 4) {
+                host_pins.push_back(std::move(ref));
+            }
+        }
+    };
+
+    const auto count_dirty_host_victims = [&](std::span<const TierEvictionPlanner::VictimSet> victims) {
+        std::size_t dirty = 0;
+        for (const auto& set : victims) {
+            for (const auto& m : set.members) {
+                const auto key = store.Groups()[m.group_id].Index().KeyOf(host_pool, m.location);
+                if (!key || !store.Groups()[m.group_id].Index().Contains(disk_pool, *key)) {
+                    ++dirty;
+                }
+            }
+        }
+        return dirty;
+    };
+
+    CountingTierPlanner::shortcuts = 0;
+    std::size_t host_shortcuts = 0;
+    std::size_t disk_shortcuts = 0;
+    std::size_t clean_only_steps = 0;
+    std::size_t mixed_phase_steps = 0;
+
+    for (int step = 0; step < 600; ++step) {
+        if (step < 40 || random() % 3 == 0) {
+            std::vector<std::int32_t> tokens;
+            if (!prompt_histories.empty() && random() % 3 != 0) {
+                const std::size_t recent = std::min<std::size_t>(prompt_histories.size(), 6);
+                const auto& base = prompt_histories[prompt_histories.size() - 1 - pick(recent)];
+                const std::size_t prefix_pages = base.size() / kPage;
+                tokens.assign(base.begin(), base.begin() + static_cast<std::ptrdiff_t>(prefix_pages * kPage));
+            }
+            tokens.push_back(-next_token++);
+            const std::size_t length = tokens.size() + kPage * (1 + pick(2));
+            while (tokens.size() < length) {
+                tokens.push_back(next_token++);
+            }
+            tokens.resize((tokens.size() / kPage) * kPage);
+            const TokenContainer container(tokens);
+            const std::vector<std::string> hashes = ComputePrefixHashes(container.FullPrefixPages(kPage, false), "");
+            std::uint64_t epoch = 0;
+            {
+                std::vector<BlockTable> tables(static_cast<std::size_t>(coordinator.NumGroups()));
+                const auto probed = coordinator.Prober().ProbePrefix(hashes);
+                const std::int32_t hit = probed.device.num_common_tokens;
+                const std::int32_t remaining = static_cast<std::int32_t>(tokens.size()) - hit;
+                if (remaining > 0) {
+                    if (const auto admitted =
+                            AdmitForTest(coordinator, tables, coordinator.Prober().ProbePrefix(hashes),
+                                         GroupDemand{.extent = DenseGrowth{remaining}}, RequestProgress{})) {
+                        epoch = admitted->access_epoch;
+                        const std::int32_t hit_pages = admitted->device_prefix_tokens / kPage;
+                        if (hit_pages < static_cast<std::int32_t>(hashes.size())) {
+                            const RequestProgress progress{
+                                .completed_pages =
+                                    CompletedPages{
+                                        .tokens = tokens,
+                                        .prefix_hashes = hashes,
+                                        .first_new_prefix_page = hit_pages,
+                                        .publish_state = true,
+                                        .boundary_kind = CacheBoundaryKind::kEndpoint,
+                                        .stream_completed_to_host = false,
+                                    },
+                                .num_computed_tokens = static_cast<std::int32_t>(tokens.size()),
+                            };
+                            coordinator.CacheCompletedBlocks(tables, progress, epoch);
+                        }
+                    }
+                    // Drain write-back segments so Device evictions do not keep
+                    // Host blocks pinned across steps.
+                    (void)coordinator.TakeEvictedSegments();
+                }
+            }
+            if (epoch == 0) {
+                epoch = CacheCoordinatorTestAccess::NextAccessEpoch(coordinator);
+            }
+            const int roll = static_cast<int>(pick(4));
+            const int clean_mode = (roll == 0) ? 0 : (roll == 3 ? 2 : 1);
+            for (std::size_t p = 0; p < hashes.size(); ++p) {
+                const bool is_end = (p + 1 == hashes.size());
+                put_host_and_maybe_disk(hashes[p], epoch, static_cast<std::int32_t>(p), is_end,
+                                        /*pin_some=*/step >= 30, clean_mode);
+            }
+            prompt_histories.push_back(std::move(tokens));
+        }
+
+        if (!host_pins.empty() && random() % 4 == 0) {
+            host_pins.erase(host_pins.begin() + static_cast<std::ptrdiff_t>(pick(host_pins.size())));
+        }
+        if (!disk_pins.empty() && random() % 4 == 0) {
+            disk_pins.erase(disk_pins.begin() + static_cast<std::ptrdiff_t>(pick(disk_pins.size())));
+        }
+
+        // Scatter single-entry Host evictions (creates dead/gap nodes & mixed-epoch parents).
+        if (random() % 3 == 0) {
+            std::vector<CacheKey> evictable;
+            for (const std::uint32_t g : kHostGroups) {
+                coordinator.GroupPrefixIndex(static_cast<std::int32_t>(g))
+                    .ForEachEntry(host_pool, [&](const CacheKey& key, const auto& snap) {
+                        if (!snap.pinned) evictable.push_back(key);
+                    });
+            }
+            for (int k = 0; k < 2 && !evictable.empty(); ++k) {
+                CacheCoordinatorTestAccess::EvictHostCachedBlock(coordinator, evictable[pick(evictable.size())]);
+            }
+        }
+
+        const std::size_t batch_size = 1 + pick(18);
+        std::vector<BlockPlacementDemand> full_demand = EmptyBlockDemands(store);
+        for (std::size_t r = 0; r < batch_size; ++r) {
+            const std::uint32_t g = kHostGroups[pick(kHostGroups.size())];
+            const std::int32_t b = store.GroupIsState(g) ? 0 : static_cast<std::int32_t>(pick(shards));
+            ++full_demand[g].blocks_by_bucket[b];
+        }
+
+        // 1) Host + Disk Clean-First Parent-Fit vs Clean-First Walk.
+        const std::size_t before_host = CountingTierPlanner::shortcuts;
+        CountingTierPlanner fast_host{store, coordinator.History(), host_pool, CacheTier::kHost};
+        WalkTierPlanner walk_host{store, coordinator.History(), host_pool, CacheTier::kHost};
+        const bool fast_host_ok = fast_host.FitWhole(full_demand);
+        const bool walk_host_ok = walk_host.Fit(full_demand);
+        EXPECT_EQ(fast_host_ok, walk_host_ok) << "host step " << step;
+        host_shortcuts += CountingTierPlanner::shortcuts - before_host;
+        if (fast_host_ok && walk_host_ok) {
+            fast_host.Minimize(full_demand);
+            walk_host.Minimize(full_demand);
+            const std::size_t fast_dirty = count_dirty_host_victims(fast_host.Victims());
+            const std::size_t walk_dirty = count_dirty_host_victims(walk_host.Victims());
+            if (walk_dirty == 0) {
+                EXPECT_EQ(fast_dirty, 0u) << "clean-first parent-fit must not evict dirty entries when clean suffices"
+                                          << " at step " << step;
+                EXPECT_EQ(TierVictimsOf(fast_host.Victims()), TierVictimsOf(walk_host.Victims()))
+                    << "clean-only fast path and fallback must select identical victims at step " << step;
+                if (!fast_host.Victims().empty()) {
+                    ++clean_only_steps;
+                }
+            } else if (fast_dirty > 0) {
+                ++mixed_phase_steps;
+            }
+            // Verify minimized fast victims still satisfy the full demand.
+            ShadowOccupancy verify_shadow{host_pool, store.Groups()};
+            for (const auto& set : fast_host.Victims()) {
+                for (const auto& m : set.members) {
+                    verify_shadow.Remove(m.group_id, m.location);
+                }
+            }
+            EXPECT_TRUE(verify_shadow.Fits(full_demand)) << "host step " << step;
+        }
+
+        // 2) Disk tier Parent-Fit vs Walk (must be bit-exact!).
+        const std::size_t before_disk = CountingTierPlanner::shortcuts;
+        CountingTierPlanner fast_disk{store, coordinator.History(), disk_pool, CacheTier::kDisk};
+        WalkTierPlanner walk_disk{store, coordinator.History(), disk_pool, CacheTier::kDisk};
+        const bool fast_disk_ok = fast_disk.FitWhole(full_demand);
+        const bool walk_disk_ok = walk_disk.Fit(full_demand);
+        EXPECT_EQ(fast_disk_ok, walk_disk_ok) << "disk step " << step;
+        disk_shortcuts += CountingTierPlanner::shortcuts - before_disk;
+        if (fast_disk_ok && walk_disk_ok) {
+            fast_disk.Minimize(full_demand);
+            walk_disk.Minimize(full_demand);
+            EXPECT_EQ(TierVictimsOf(fast_disk.Victims()), TierVictimsOf(walk_disk.Victims())) << "disk step " << step;
+        }
+
+        if (HasFailure()) {
+            FAIL() << "step " << step;
+        }
+    }
+    host_pins.clear();
+    disk_pins.clear();
+    EXPECT_GT(host_shortcuts, 100u);
+    EXPECT_GT(disk_shortcuts, 50u);
+    EXPECT_GT(clean_only_steps, 20u);
+    EXPECT_GT(mixed_phase_steps, 20u);
+}
+
+TEST_P(HostDiskParentFitEvictionTest, FallbackCleanOrderMatchesFastPathOnTiedEpoch) {
+    CacheCoordinator& coordinator = Coordinator();
+    CacheStore& store = CacheCoordinatorTestAccess::Store(coordinator);
+    BlockPool& host_pool = HostPool();
+
+    // Group 1 is a packed Full KV group (packing = 4). Fill all Host parents
+    // so only one clean packed parent of group 1 exists at a single tied epoch
+    // with distinct logical_block_index (0..3) and boundary kinds (kChunk on
+    // root/interior, kEndpoint on leaf), plus newer dirty State parents filling
+    // the rest of the pool.
+    constexpr std::uint32_t kKvGroup = 1;
+    const std::uint64_t tied_epoch = CacheCoordinatorTestAccess::NextAccessEpoch(coordinator);
+    std::vector<CacheBlockLocation> kv_locations;
+    std::vector<std::int32_t> tokens(4 * kPage);
+    std::iota(tokens.begin(), tokens.end(), 100);
+    const TokenContainer container(tokens);
+    const std::vector<std::string> hashes = ComputePrefixHashes(container.FullPrefixPages(kPage, false), "");
+    ASSERT_EQ(hashes.size(), 4u);
+
+    for (std::int32_t p = 0; p < 4; ++p) {
+        CacheBlockRef hblk = coordinator.Host().AcquireHostBlock(kKvGroup, 0);
+        ASSERT_TRUE(hblk);
+        const CacheKey key{.group_id = kKvGroup, .content_hash = ContentHash{hashes[static_cast<std::size_t>(p)]}};
+        const CacheBoundaryKind kind = (p == 3) ? CacheBoundaryKind::kEndpoint : CacheBoundaryKind::kChunk;
+        coordinator.GroupPrefixIndex(kKvGroup).Register(host_pool, hblk, key, tied_epoch, p, kind, nullptr, nullptr);
+        const auto snap = coordinator.GroupPrefixIndex(kKvGroup).Inspect(host_pool, key);
+        ASSERT_TRUE(snap.has_value());
+        kv_locations.push_back(snap->location);
+
+        const std::array<std::uint32_t, 1> dg{kKvGroup};
+        const std::array<std::int32_t, 1> db{0};
+        auto disk_alloc = coordinator.Disk().AcquireDiskBlocks(dg, db);
+        ASSERT_EQ(disk_alloc.allocated, 1u);
+        coordinator.Disk().CacheDiskBlock(disk_alloc.blocks[0], key, snap->metadata);
+    }
+    // Pin slot 0 on Host? No — leave all 4 slots unpinned so the tie-break
+    // between slot 0 (logical_index=0, kChunk) and slot 3 (logical_index=3,
+    // kEndpoint) is tested directly. Fill remaining Host parents with dirty
+    // State entries so the pool is completely full.
+    std::int32_t fill_seed = 10000;
+    while (host_pool.NumEmptyLcmBlocks() > 0) {
+        const std::uint64_t ep = CacheCoordinatorTestAccess::NextAccessEpoch(coordinator);
+        std::vector<std::int32_t> fill_tokens(kPage, fill_seed++);
+        const TokenContainer fc(fill_tokens);
+        const auto fhashes = ComputePrefixHashes(fc.FullPrefixPages(kPage, false), "");
+        CacheBlockRef sblk = coordinator.Host().AcquireHostBlock(3, 0);
+        ASSERT_TRUE(sblk);
+        const CacheKey key{.group_id = 3, .content_hash = ContentHash{fhashes[0]}};
+        coordinator.GroupPrefixIndex(3).Register(host_pool, sblk, key, ep, -1, CacheBoundaryKind::kEndpoint, nullptr,
+                                                 nullptr);
+    }
+
+    // Demand 1 block in group 1 (bucket 0): needs only 1 clean hole from the
+    // tied-epoch parent. Both FitWhole (fast path) and Fit (fallback) must pick
+    // the exact same victim using CacheEvictionCandidates::Before (not slot 0
+    // by physical order).
+    std::vector<BlockPlacementDemand> demand = EmptyBlockDemands(store);
+    demand[kKvGroup].blocks_by_bucket[0] = 1;
+
+    CountingTierPlanner fast{store, coordinator.History(), host_pool, CacheTier::kHost};
+    WalkTierPlanner fallback{store, coordinator.History(), host_pool, CacheTier::kHost};
+    ASSERT_TRUE(fast.FitWhole(demand));
+    ASSERT_TRUE(fallback.Fit(demand));
+    fast.Minimize(demand);
+    fallback.Minimize(demand);
+
+    const auto fast_victims = TierVictimsOf(fast.Victims());
+    const auto fallback_victims = TierVictimsOf(fallback.Victims());
+    ASSERT_EQ(fast_victims.size(), 1u);
+    EXPECT_EQ(fallback_victims, fast_victims);
+    // Must not evict root page (logical_index = 0) before deeper/higher-tier pages.
+    EXPECT_NE(fallback.Victims()[0].members[0].location, kv_locations[0]);
+}
+
+INSTANTIATE_TEST_SUITE_P(HostDiskShards, HostDiskParentFitEvictionTest, ::testing::Values(1, 2));
+
 }  // namespace
 }  // namespace tokenspeed::test

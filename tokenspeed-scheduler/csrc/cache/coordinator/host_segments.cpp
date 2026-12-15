@@ -35,6 +35,7 @@
 #include <vector>
 
 #include "cache/coordinator/clean_host_copies.h"
+#include "cache/coordinator/eviction_candidates.h"
 #include "cache/coordinator/flat_hash_map.h"
 #include "cache/coordinator/host_cache.h"
 #include "cache/coordinator/shadow_occupancy.h"
@@ -517,6 +518,11 @@ private:
             if (!min_epoch) {
                 return false;
             }
+            struct RankedCopy {
+                HostCopyVictim victim;
+                CacheEvictionCandidates::Candidate key;
+            };
+            std::vector<RankedCopy> ranked_buffered;
             for (std::size_t i = 0; i < disk_groups_.size(); ++i) {
                 const std::size_t g = disk_groups_[i];
                 const auto& group = store_.Groups()[g];
@@ -529,7 +535,10 @@ private:
                     if (seen_.contains(entry.location)) continue;
                     if (!is_state) {
                         seen_.insert(entry.location);
-                        buffered_.push_back(HostCopyVictim{*min_epoch, {{group.Id(), entry.location}}});
+                        const CacheEvictionCandidates::Candidate key = CacheEvictionCandidates::MakeCandidate(
+                            group, PrefixCacheIndex::EvictionCandidate{.location = entry.location,
+                                                                       .metadata = entry.metadata});
+                        ranked_buffered.push_back({HostCopyVictim{*min_epoch, {{group.Id(), entry.location}}}, key});
                         continue;
                     }
                     // Multi-State boundaries rank by max(unpinned sibling epochs)
@@ -539,6 +548,7 @@ private:
                     HostCopyVictim copy{*min_epoch, {}};
                     bool clean = true;
                     std::uint64_t max_epoch = *min_epoch;
+                    std::optional<PrefixCacheIndex::EvictionMetadata> first_eviction;
                     store_.ForEachBoundaryKey(*entry.key, 0, [&](std::size_t sg, const CacheKey& sibling) {
                         if (!clean || !store_.GroupIsState(sg)) return;
                         const auto host = store_.Groups()[sg].Index().Inspect(*host_pool_, sibling);
@@ -548,18 +558,33 @@ private:
                             return;
                         }
                         max_epoch = std::max(max_epoch, host->metadata.eviction.last_access_epoch);
-                        copy.members.emplace_back(static_cast<std::uint32_t>(sg), host->location);
+                        if (!seen_.contains(host->location)) {
+                            if (!first_eviction) {
+                                first_eviction = host->metadata.eviction;
+                            }
+                            copy.members.emplace_back(static_cast<std::uint32_t>(sg), host->location);
+                        }
                     });
-                    if (!clean || max_epoch > *min_epoch) continue;
+                    if (!clean || max_epoch > *min_epoch || copy.members.empty()) continue;
                     copy.epoch = max_epoch;
-                    std::erase_if(copy.members, [&](const auto& member) { return seen_.contains(member.second); });
-                    if (copy.members.empty()) continue;
                     for (const auto& [sg, loc] : copy.members) seen_.insert(loc);
-                    buffered_.push_back(std::move(copy));
+                    PrefixCacheIndex::EvictionMetadata trigger_meta = *first_eviction;
+                    trigger_meta.last_access_epoch = max_epoch;
+                    const CacheEvictionCandidates::Candidate key = CacheEvictionCandidates::MakeCandidate(
+                        store_.Groups()[copy.members.front().first],
+                        PrefixCacheIndex::EvictionCandidate{.location = copy.members.front().second,
+                                                            .metadata = trigger_meta});
+                    ranked_buffered.push_back({std::move(copy), key});
                 }
             }
-            if (buffered_.size() > 1) {
-                std::ranges::sort(buffered_, HostCopyOlder);
+            if (ranked_buffered.size() > 1) {
+                std::ranges::sort(ranked_buffered, [](const RankedCopy& lhs, const RankedCopy& rhs) {
+                    return CacheEvictionCandidates::Before(lhs.key, rhs.key);
+                });
+            }
+            buffered_.reserve(ranked_buffered.size());
+            for (RankedCopy& item : ranked_buffered) {
+                buffered_.push_back(std::move(item.victim));
             }
         }
         return true;

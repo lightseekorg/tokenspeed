@@ -28,8 +28,8 @@
 // unpinned State siblings at the same boundary along, and Minimize restores
 // every victim the demand can do without, newest first. Planning changes
 // nothing; the caller evicts the victims and allocates.
-// With Disk, Host placement first reclaims dead entries and usable Device
-// duplicates, then safe Disk-clean copies, before ordinary dirty candidates.
+// With Disk, Host placement prioritizes Disk-clean entries before dirty
+// entries using the same parent-fit + LRU order, avoiding full-pool scans.
 
 #include <array>
 #include <cstddef>
@@ -96,14 +96,15 @@ public:
     using VictimSkipPredicate = std::function<bool(std::uint32_t group_id, CacheBlockLocation location)>;
 
     // Single-shot whole-demand placement. Uses the parent-fit fast path when no
-    // prior Seed/copy victims exist on the planner; falls back to Fit() when
-    // ineligible. Must not be followed by another Fit call on the same planner.
+    // prior Seed/victims exist on the planner (clean-first on Host with Disk);
+    // falls back to Fit() when ineligible. Must not be followed by another Fit
+    // call on the same planner.
     bool FitWhole(std::span<const BlockPlacementDemand> block_demands) {
         _assert(!used_parent_fit_, "FitWhole cannot follow a parent-fit selection on the same planner");
         if (plan_.Fits(block_demands)) {
             return true;
         }
-        if (taken_.empty() && victims_.empty() && !hasNextCopy()) {
+        if (taken_.empty() && victims_.empty()) {
             ParentFitOutcome outcome = planParentFit(block_demands);
             if (outcome.status == ParentFitStatus::kFit) {
                 used_parent_fit_ = true;
@@ -199,9 +200,11 @@ protected:
         std::array<std::byte, 64> empty_buf;
         std::pmr::monotonic_buffer_resource empty_arena{empty_buf.data(), empty_buf.size()};
         const CacheEvictionCandidates::LocationSet empty_locations{&empty_arena};
+        const bool clean_first =
+            tier_ == CacheTier::kHost && store_.DiskPool() != nullptr && store_.HostPool() != nullptr;
         return PlanParentFitEviction(store_, pool_, block_demands, aging_, empty_locations,
                                      std::span<const CacheEvictionCandidates::Candidate>{}, empty_locations,
-                                     /*expand_state_siblings=*/true);
+                                     /*expand_state_siblings=*/true, clean_first);
     }
 
 private:
@@ -209,25 +212,12 @@ private:
         if (copies_initialized_) return;
         copies_initialized_ = true;
         if (tier_ == CacheTier::kHost && store_.DiskPool() != nullptr && store_.HostPool() != nullptr) {
-            copy_cursor_ = std::make_unique<HostCopyCursor>(store_);
+            copy_cursor_ = std::make_unique<HostCopyCursor>(store_, /*disk_clean_only=*/true);
         }
-    }
-
-    bool hasNextCopy() {
-        ensureCopyCursor();
-        if (peeked_copy_.has_value()) return true;
-        if (!copy_cursor_) return false;
-        peeked_copy_ = copy_cursor_->Next();
-        return peeked_copy_.has_value();
     }
 
     std::optional<HostCopyVictim> nextCopy() {
         ensureCopyCursor();
-        if (peeked_copy_.has_value()) {
-            auto copy = std::move(peeked_copy_);
-            peeked_copy_.reset();
-            return copy;
-        }
         if (!copy_cursor_) return std::nullopt;
         return copy_cursor_->Next();
     }
@@ -243,7 +233,6 @@ private:
     std::size_t parent_fit_group_scans_{0};
     std::size_t parent_fit_block_candidates_{0};
     std::unique_ptr<HostCopyCursor> copy_cursor_;
-    std::optional<HostCopyVictim> peeked_copy_;
     CacheEvictionCandidates candidates_;
     // Holds taken_'s slots until the planner dies, first in the planner's own
     // raw buffer (left uninitialized: only the arena writes it), so a small

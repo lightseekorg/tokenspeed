@@ -261,6 +261,7 @@ public:
         const CacheKey* key;
         CacheBlockLocation location;
         std::uint64_t last_access_epoch;
+        EvictionMetadata metadata;
     };
 
     // Lightweight 4-byte residency snapshot without metadata/session copies.
@@ -858,6 +859,7 @@ public:
                         .location = {.lcm_block_id = current->first.lcm_block_id,
                                      .slot_index = current->first.slot_index},
                         .last_access_epoch = epoch,
+                        .metadata = evictionMetadataOf(cache_entry),
                     });
                 }
             }

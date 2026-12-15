@@ -195,6 +195,10 @@ HostCache::HostAllocationBatch HostCache::AcquireHostLanding(std::span<const std
         if (!planner.FitWhole(demand)) return batch;
         planner.Minimize(demand);
         victims = planner.TakeVictims();
+        const TierEvictionPlanner::Stats stats = planner.GetStats();
+        batch.stats.group_scans = stats.group_scans;
+        batch.stats.block_candidates = stats.block_candidates;
+        batch.stats.parent_candidates = stats.parent_candidates;
     }
     for (const auto& set : victims)
         for (const auto& [group, location] : set.members)

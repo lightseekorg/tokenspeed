@@ -32,6 +32,7 @@
 
 #include "cache/cache_group.h"
 #include "cache/coordinator/cache_store.h"
+#include "cache/coordinator/clean_first_parent_fit.h"
 #include "cache/coordinator/eviction_candidates.h"
 #include "cache/coordinator/shadow_occupancy.h"
 #include "cache/core/block_placement_demand.h"
@@ -87,11 +88,16 @@ struct ParentFitOutcome {
 //      paused immediately once their shortfall reaches zero and resumed
 //      (for shared groups) if EmptiableParents empties a parent whose holes
 //      they relied on.
+// When `clean_first` is true (Host L2 with Disk tier), runs a Disk-clean phase
+// first using full Disk-clean EmptiableParents plus lazy `disk_common_order`
+// State and hole cursors, falling through seamlessly to the general LRU phase
+// only if clean capacity cannot satisfy `block_demands`.
 inline ParentFitOutcome PlanParentFitEviction(
     const CacheStore& store, const BlockPool& pool, std::span<const BlockPlacementDemand> block_demands,
     CheckpointAging aging, const CacheEvictionCandidates::LocationSet& protected_locations,
     std::span<const CacheEvictionCandidates::Candidate> request_reclaim_candidates,
-    const CacheEvictionCandidates::LocationSet& request_reclaim_locations, bool expand_state_siblings) {
+    const CacheEvictionCandidates::LocationSet& request_reclaim_locations, bool expand_state_siblings,
+    bool clean_first = false) {
     ProfileSpan profile_span{"PlanParentFitEviction"};
     const std::vector<CacheGroup>& groups = store.Groups();
     _assert(block_demands.size() == groups.size(), "parent-fit eviction needs one demand per group");
@@ -105,6 +111,8 @@ inline ParentFitOutcome PlanParentFitEviction(
     }
 
     const bool has_l1_mapped_host = pool.HasL1MappedHostGroups();
+    _assert(!clean_first || (!has_l1_mapped_host && request_reclaim_candidates.empty()),
+            "clean-first parent-fit eviction applies only to shared Host L2 without request reclaims");
     bool shared_short = has_l1_mapped_host ? shadow.SharedParentShortfall(block_demands) > 0 : true;
     std::vector<bool> cached_non_state(groups.size(), false);
     std::vector<std::uint32_t> state_groups;
@@ -169,7 +177,7 @@ inline ParentFitOutcome PlanParentFitEviction(
     const auto is_selected = [&](CacheBlockLocation location) { return selected_locations.contains(location); };
     const auto not_selected = [](CacheBlockLocation) { return false; };
 
-    CacheEvictionCandidates::EmptiableParents parents{groups, cached_non_state, pool, protected_locations};
+    CacheEvictionCandidates::EmptiableParents parents{groups, cached_non_state, pool, protected_locations, clean_first};
     CacheEvictionCandidates state_and_reclaim{groups, state_groups, pool,
                                               state_groups.empty() ? CheckpointAging{} : aging};
     std::optional<CacheEvictionCandidates::Candidate> next_state;
@@ -270,6 +278,40 @@ inline ParentFitOutcome PlanParentFitEviction(
 
     std::vector<std::uint32_t> active_hole_groups;
     active_hole_groups.reserve(groups.size());
+
+    detail::CleanFirstPhaseStats clean_stats;
+    std::size_t phase1_entries_end = 0;
+
+    if (clean_first && shared_short) {
+        detail::CleanFirstPhaseContext clean_ctx{.store = store,
+                                                 .pool = pool,
+                                                 .block_demands = block_demands,
+                                                 .protected_locations = protected_locations,
+                                                 .expand_state_siblings = expand_state_siblings,
+                                                 .state_groups = state_groups,
+                                                 .hole_eligible = hole_eligible,
+                                                 .arena = &arena,
+                                                 .shadow = shadow,
+                                                 .parents = parents,
+                                                 .selected_locations = selected_locations,
+                                                 .emptied_parents = emptied_parents,
+                                                 .is_short = is_short,
+                                                 .active_hole_groups = active_hole_groups,
+                                                 .shared_short = shared_short};
+        clean_stats = detail::RunCleanFirstParentFitPhase(
+            clean_ctx, short_of_holes,
+            [&](const CacheEvictionCandidates::Candidate& trigger,
+                std::span<const std::pair<std::uint32_t, CacheBlockLocation>> members) {
+                const std::size_t first_member = result.members.size();
+                result.members.insert(result.members.end(), members.begin(), members.end());
+                result.entries.push_back(
+                    {.trigger = trigger, .first_member = first_member, .num_members = members.size()});
+            });
+        std::ranges::sort(result.entries, [](const ParentFitEviction::Entry& lhs, const ParentFitEviction::Entry& rhs) {
+            return CacheEvictionCandidates::Before(lhs.trigger, rhs.trigger);
+        });
+        phase1_entries_end = result.entries.size();
+    }
 
     while (shared_short || l1_mapped_host_short_groups > 0) {
         std::optional<std::uint64_t> min_epoch;
@@ -432,17 +474,20 @@ inline ParentFitOutcome PlanParentFitEviction(
     }
     _assert(shadow.Fits(block_demands), "parent-fit selection must satisfy the demand");
 
-    std::ranges::sort(result.entries, [](const ParentFitEviction::Entry& lhs, const ParentFitEviction::Entry& rhs) {
-        return CacheEvictionCandidates::Before(lhs.trigger, rhs.trigger);
-    });
+    std::ranges::sort(std::span{result.entries}.subspan(phase1_entries_end),
+                      [](const ParentFitEviction::Entry& lhs, const ParentFitEviction::Entry& rhs) {
+                          return CacheEvictionCandidates::Before(lhs.trigger, rhs.trigger);
+                      });
 
-    result.block_candidates = parents.ScannedCandidates() + state_and_reclaim.ScannedCandidates();
+    result.block_candidates =
+        parents.ScannedCandidates() + state_and_reclaim.ScannedCandidates() + clean_stats.scanned_candidates;
     for (std::uint32_t g = 0; g < groups.size(); ++g) {
         const bool hole_scanned = hole_cursors[g] && hole_cursors[g]->GroupScanned(g);
+        const bool clean_scanned = g < clean_stats.group_scanned.size() && clean_stats.group_scanned[g];
         if (hole_cursors[g]) {
             result.block_candidates += hole_cursors[g]->ScannedCandidates();
         }
-        if (parents.ScannedGroup(g) || state_and_reclaim.GroupScanned(g) || hole_scanned) {
+        if (parents.ScannedGroup(g) || state_and_reclaim.GroupScanned(g) || hole_scanned || clean_scanned) {
             ++result.group_scans;
         }
     }
