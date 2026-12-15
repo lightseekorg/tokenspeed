@@ -20,8 +20,9 @@
 
 """FP4 expert GEMMs using routes and quantized inputs produced in one launch."""
 
+from collections.abc import Mapping
 from dataclasses import replace
-from typing import Any
+from typing import Any, Protocol
 
 import torch
 from flashinfer.autotuner import AutoTuner
@@ -80,6 +81,64 @@ def supports_fused_routing(
     )
 
 
+class _ExpertSpec(Protocol):
+    """Minimal expert partition metadata required to build an NVFP4 MoE runner."""
+
+    num_experts: int
+    top_k: int
+
+
+def make_nvfp4_runner(
+    module: Any,
+    spec: _ExpertSpec,
+    local_experts: int,
+    packed: torch.Tensor,
+    scales: torch.Tensor,
+    w: torch.nn.Module,
+    body_kwargs: Mapping[str, Any],
+) -> Any:
+    """Build a TRT-LLM shuffled-weight NVFP4 ``MoERunner`` for one expert slice.
+
+    Args:
+        module: Loaded private FlashInfer SM100 FP4 MoE namespace returned by
+            ``private_fp4_moe_module()``, exposing ``moe_op`` and ``MoERunner``.
+        spec: Layer expert specification providing global ``num_experts`` and
+            ``top_k``.
+        local_experts: Number of experts executed by this runner (all local
+            experts for single-domain execution, or half per locality domain).
+        packed: Packed uint8 NVFP4 activation codes of shape
+            ``[rows, hidden // 2]`` used to derive ``hidden_size`` and
+            activation dtype.
+        scales: E4M3 activation block scales of shape ``[rows, hidden // 16]``
+            paired with ``packed``.
+        w: Expert module supplying ``intermediate_size_per_partition``.
+        body_kwargs: FlashInfer runner options from ``_nvfp4_runner_kwargs``;
+            must contain ``gemm1_weights``, ``gemm1_weights_scale``, and
+            ``activation_type``.
+
+    Returns:
+        A configured ``module.MoERunner`` instance bound to ``module.moe_op``
+        for shuffled MajorK NVFP4 weights with ``local_experts`` local experts.
+    """
+    return module.MoERunner(
+        module.moe_op,
+        top_k=spec.top_k,
+        num_local_experts=local_experts,
+        dtype_act=core.deduce_trtllm_gen_tensor_dtype(packed, scales),
+        dtype_weights=core.deduce_trtllm_gen_tensor_dtype(
+            body_kwargs["gemm1_weights"], body_kwargs["gemm1_weights_scale"]
+        ),
+        fp8_quantization_type=core.Fp8QuantizationType.NoneFp8,
+        hidden_size=packed.shape[1] * 2,
+        intermediate_size=w.intermediate_size_per_partition,
+        activation_type=body_kwargs["activation_type"],
+        weight_layout=core.WeightLayout.MajorK,
+        use_shuffled_weight=True,
+        num_experts=spec.num_experts,
+        num_fused_shared_experts=0,
+    )
+
+
 def try_fused_routing(
     x: torch.Tensor,
     w: torch.nn.Module,
@@ -123,22 +182,8 @@ def try_fused_routing(
         per_token_scale=None,
     )
     module = private_fp4_moe_module()
-    runner = module.MoERunner(
-        module.moe_op,
-        top_k=spec.top_k,
-        num_local_experts=spec.num_local_experts,
-        dtype_act=core.deduce_trtllm_gen_tensor_dtype(packed, scales),
-        dtype_weights=core.deduce_trtllm_gen_tensor_dtype(
-            body_kwargs["gemm1_weights"], body_kwargs["gemm1_weights_scale"]
-        ),
-        fp8_quantization_type=core.Fp8QuantizationType.NoneFp8,
-        hidden_size=hidden,
-        intermediate_size=w.intermediate_size_per_partition,
-        activation_type=body_kwargs["activation_type"],
-        weight_layout=core.WeightLayout.MajorK,
-        use_shuffled_weight=True,
-        num_experts=spec.num_experts,
-        num_fused_shared_experts=0,
+    runner = make_nvfp4_runner(
+        module, spec, spec.num_local_experts, packed, scales, w, body_kwargs
     )
     tuning = runner._make_tuning_config(
         inputs,

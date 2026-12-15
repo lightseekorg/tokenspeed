@@ -749,6 +749,39 @@ def _make_s0_tmap(state: cute.Tensor):
     )
 
 
+def _tma_s0_f32_supported(checkpoint_state: torch.Tensor) -> bool:
+    """Whether checkpoint_state meets Blackwell 4D TMA 16B alignment and stride bounds."""
+    if checkpoint_state.dtype != torch.float32 or checkpoint_state.ndim != 4:
+        return False
+    s0, s1, s2, s3 = checkpoint_state.stride()
+    return (
+        s3 == 1
+        and s2 == 128
+        and ((s0 | s1) & 3) == 0
+        and (checkpoint_state.data_ptr() & 15) == 0
+        and 0 < checkpoint_state.shape[0] < (1 << 31)
+        and s0 < (1 << 38)
+        and s1 < (1 << 38)
+    )
+
+
+def _make_s0_f32_tmap(state: cute.Tensor):
+    """Build a 4D 128B-swizzled TMA descriptor for [pages, heads, 128, 128] FP32 state."""
+    return tmap.create_tensor_map_tiled(
+        global_address=state.iterator.toint(),
+        dtype=Float32,
+        global_dims=(128, 128, Int32(state.shape[1]), Int32(state.shape[0])),
+        global_strides=(
+            Int64(128 * 4 // 16),
+            Int64(state.stride[1]) * 4 // 16,
+            Int64(state.stride[0]) * 4 // 16,
+        ),
+        box_dims=(32, 128, 1, 1),
+        swizzle=tmap.TensorMapSwizzle.s128b,
+        l2_promotion=tmap.TensorMapL2Promotion.l2_128b,
+    )
+
+
 @dsl_user_op
 def _prefetch_l2_line(byte_addr: Int64, *, loc=None, ip=None):
     """Prefetch the 128-byte line holding a global address into L2."""
@@ -892,6 +925,8 @@ class _Shared(NamedTuple):
     weight_barrier: object
     norm_barrier: object
     records_barrier: object | None
+    # Subclasses with ``tensor_product``: the MMAs' mbarriers.
+    mma_barriers: object | None = None
 
 
 class RecoverSsmVerify:
@@ -963,6 +998,8 @@ class RecoverSsmVerify:
         self.mma_b_words = 64 * self.mma_n if self.use_tma_s0 else 0
         self.padded_columns = _round_up(2 * window, 4)
         self.column_vectors = self.padded_columns // 4
+        # Words of M per key (a ``tensor_product`` subclass keeps its MMAs' B operands there).
+        self.column_words = self.padded_columns
         # tile_times_columns works on multiples of 16 rows, so the factored
         # rows round up to one; the TMEM path does not use it and keeps only
         # the 2 * window active rows.
@@ -1038,6 +1075,8 @@ class RecoverSsmVerify:
         # into shared memory (``copy_records``); word offsets of the three
         # [history_rows, ...] parts of that region and its size.
         self.copy_records = False
+        # Subclasses may multiply the base rows on tensor cores (``tensor_product``).
+        self.tensor_product = False
         self.record_keys = 0
         self.record_decays = 0
         self.record_us = 0
@@ -2037,12 +2076,14 @@ class RecoverSsmVerify:
             )
         else:
             tile = smem.allocate_tensor(
-                Float32, cute.make_layout((self.tile_words,)), byte_alignment=128
+                Float32,
+                cute.make_layout((self.tile_words,)),
+                byte_alignment=1024 if self.tensor_product else 128,
             )
             columns = smem.allocate_tensor(
                 Float32,
-                cute.make_layout((self.key_dim * self.padded_columns,)),
-                byte_alignment=128,
+                cute.make_layout((self.key_dim * self.column_words,)),
+                byte_alignment=1024 if self.tensor_product else 128,
             )
         sums = smem.allocate_tensor(
             Float32, cute.make_layout((self.sums.words,)), byte_alignment=16
@@ -2063,9 +2104,16 @@ class RecoverSsmVerify:
         history = None
         history_addr = None
         if const_expr(self.history_words > 0):
-            history = smem.allocate_tensor(
-                Float32, cute.make_layout((self.history_words,)), byte_alignment=16
-            )
+            if const_expr(self.tensor_product):
+                # Warp 0 writes D only after the small MMA has released plain B.
+                history = cute.make_tensor(
+                    columns.iterator + self.key_dim * self.mma_width,
+                    cute.make_layout((self.history_words,)),
+                )
+            else:
+                history = smem.allocate_tensor(
+                    Float32, cute.make_layout((self.history_words,)), byte_alignment=16
+                )
             history_addr = Int32(history.iterator.toint())
         records = None
         if const_expr(self.copy_records):
@@ -2074,7 +2122,7 @@ class RecoverSsmVerify:
             )
         tmem = None
         tmem_addr = None
-        if const_expr(self.use_tmem):
+        if const_expr(self.use_tmem or self.tensor_product):
             tmem = smem.allocate_tensor(
                 Int32, cute.make_layout((1,)), byte_alignment=16
             )
@@ -2084,7 +2132,14 @@ class RecoverSsmVerify:
             if self.use_tma_gate
             else (7 if self.use_tma_s0 else (5 if self.copy_records else 4))
         )
+        if const_expr(self.tensor_product):
+            # Whole-head tensor products need only the four full and two empty
+            # barriers here; they use neither peer nor bulk-copy barriers.
+            num_barriers = 6
         barriers = smem.allocate_array(Int64, num_elems=num_barriers)
+        mma_barriers = None
+        if const_expr(self.tensor_product):
+            mma_barriers = smem.allocate_array(Int64, num_elems=2)
         return _Shared(
             tile=tile,
             tile_addr=Int32(tile.iterator.toint()),
@@ -2102,13 +2157,18 @@ class RecoverSsmVerify:
             tmem_addr=tmem_addr,
             s0=s0,
             s0_addr=s0_addr,
-            s0_barriers=barriers + 4 if self.use_tma_s0 else None,
+            s0_barriers=(
+                barriers
+                if self.tensor_product
+                else (barriers + 4 if self.use_tma_s0 else None)
+            ),
             fb_barriers=barriers + 7 if self.use_tma_gate else None,
             token_barrier=barriers,
             state_barrier=barriers + 1,
             weight_barrier=barriers + 2,
             norm_barrier=barriers + 3,
             records_barrier=barriers + 4 if self.copy_records else None,
+            mma_barriers=mma_barriers,
         )
 
     @cute.jit
@@ -2793,9 +2853,10 @@ class RecoverSsmVerify:
     ):
         """Load this key channel's key and decay of every history row into registers.
 
-        The loads are all in flight at once. Blocks of rows past the count
-        are skipped and the rows past it predicated off (their registers hold
-        values no one reads), and a row's offset within the records is 32-bit.
+        The tensor_product path visits all max_records rows and predicates
+        each load on p < count. Other paths skip whole blocks beyond count
+        and predicate individual loads in the last partial block. Both paths
+        compute row offsets in bytes using 64-bit arithmetic.
         """
         key_field, decay_field = retained[2], retained[3]
         key_row = key_field.iterator + (
@@ -2810,16 +2871,25 @@ class RecoverSsmVerify:
         )
         key_addr = key_row.toint()
         decay_addr = decay_row.toint()
-        key_step = Int32(key_field.stride[2]) * 4
-        decay_step = Int32(decay_field.stride[2]) * 4
-        block = self.history_rows // 4
-        for b in cutlass.range_constexpr(4):
-            if b * block < count:
-                for j in cutlass.range_constexpr(block):
-                    p = b * block + j
-                    present = Int32(p < count)
-                    keys[p] = _ldg_f32_if(present, key_addr + Int64(p * key_step))
-                    decays[p] = _ldg_f32_if(present, decay_addr + Int64(p * decay_step))
+        key_step = Int64(key_field.stride[2]) * 4
+        decay_step = Int64(decay_field.stride[2]) * 4
+        if const_expr(self.tensor_product):
+            # The window itself always reserves the last window positions.
+            for p in cutlass.range_constexpr(self.max_records):
+                present = Int32(p < count)
+                keys[p] = _ldg_f32_if(present, key_addr + Int64(p) * key_step)
+                decays[p] = _ldg_f32_if(present, decay_addr + Int64(p) * decay_step)
+        else:
+            block = self.history_rows // 4
+            for b in cutlass.range_constexpr(4):
+                if b * block < count:
+                    for j in cutlass.range_constexpr(block):
+                        p = b * block + j
+                        present = Int32(p < count)
+                        keys[p] = _ldg_f32_if(present, key_addr + Int64(p) * key_step)
+                        decays[p] = _ldg_f32_if(
+                            present, decay_addr + Int64(p) * decay_step
+                        )
 
     @cute.jit
     def _store_history_rows(
@@ -3548,11 +3618,14 @@ class RecoverSsmVerify:
 
     @cute.jit
     def _solve_window(self, shared: _Shared, channel: Int32, projections_in=None):
-        """Corrections c_t and outputs out_t of one value channel, by forward substitution."""
+        """Corrections c_t and outputs out_t of one value channel, by forward substitution.
+
+        ``projections_in`` is the channel's P row when the caller has it; None sums it from the partials.
+        """
         W = self.window
         table = self.sums
         # P[channel, :]: the checkpoint seen through every decayed key and query.
-        if const_expr(self.use_tmem):
+        if const_expr(projections_in is not None):
             projections = [projections_in[c] for c in range(2 * W)]
         else:
             projections = [Float32(0.0) for _ in range(self.padded_columns)]
@@ -3732,6 +3805,9 @@ def recoverssm_verify_supported(
     rows = (q, k, v, raw_g, out)
     return (
         all(x.dtype == torch.bfloat16 for x in rows)
+        # The split verify kernel also uses a signed 32-bit page extent.
+        and checkpoint_state.ndim == 4
+        and checkpoint_state.shape[0] < (1 << 31)
         and checkpoint_state.dtype in (torch.float32, torch.bfloat16)
         and correction_cache.dtype == torch.float32
         and all(x.dtype in floats for x in (raw_beta, A_log, dt_bias))

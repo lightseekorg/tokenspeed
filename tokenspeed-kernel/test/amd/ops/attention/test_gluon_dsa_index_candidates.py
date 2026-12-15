@@ -146,6 +146,7 @@ def test_gluon_owned_page_scorer_is_default_and_matches_reference(heads, group, 
         lens,
         page_size=PAGE_SIZE,
         logits_dtype=torch.float32,
+        query_group_size=group,
     )
     assert pages is not None and pages.kernel == GLUON
     # A BF16 query is outside the Gluon leaf's contract and keeps the
@@ -160,6 +161,7 @@ def test_gluon_owned_page_scorer_is_default_and_matches_reference(heads, group, 
             lens,
             page_size=PAGE_SIZE,
             logits_dtype=torch.float32,
+            query_group_size=group,
         )
         is None
     )
@@ -277,6 +279,7 @@ def test_gluon_owned_page_prefill_rows_score_like_one_row_groups(heads, device):
         lens,
         page_size=PAGE_SIZE,
         logits_dtype=torch.float32,
+        query_group_size=None,
     )
     lengths = pages.lengths.reshape(-1)
     assert pages.pages.shape[1] * PAGE_SIZE > 4096
@@ -344,6 +347,7 @@ def test_gluon_owned_page_scorer_compiles_once_across_batches(device):
             lens,
             page_size=PAGE_SIZE,
             logits_dtype=torch.float32,
+            query_group_size=None,
         )
         return launch_gluon_dsa_index_candidates_gfx950(
             q,
@@ -417,6 +421,7 @@ def test_gluon_owned_page_decode_runs_over_the_batch_score_alike(
         lens,
         page_size=PAGE_SIZE,
         logits_dtype=torch.float32,
+        query_group_size=None,
     )
     lengths = pages.lengths.reshape(-1)
 

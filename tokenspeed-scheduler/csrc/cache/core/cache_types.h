@@ -131,6 +131,9 @@ struct CacheGroupSpec {
     // token count and must be produced by prefill. 1 preserves arbitrary
     // natural checkpoints, including decode endpoints. No row span.
     std::int32_t checkpoint_granularity{1};
+    // Usable blocks of the L1 mapped host pool excluding null block 0, or 0
+    // for shared LCM placement.
+    std::int32_t l1_mapped_host_blocks{0};
 };
 
 // How a group's table grows in one admission. The two shapes use different

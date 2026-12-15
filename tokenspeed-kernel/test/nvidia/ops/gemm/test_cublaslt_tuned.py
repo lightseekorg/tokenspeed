@@ -43,6 +43,8 @@ def test_cublaslt_projection_warmup(tmp_path, monkeypatch):
     if any(key.startswith("PYTORCH_TUNABLEOP_") for key in os.environ):
         pytest.skip("the caller owns TunableOp configuration")
     monkeypatch.setenv("TOKENSPEED_CUBLASLT_TUNED", "1")
+    # The child runs from tmp_path, so it needs the import path the test was collected with.
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join(sys.path))
     subprocess.run([sys.executable, __file__], check=True, cwd=tmp_path, timeout=90)
     assert not list(tmp_path.iterdir())
 

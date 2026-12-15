@@ -7,8 +7,9 @@ attention TP group of a prefill engine in prefill/decode disaggregation (PD).
 
 `--query-context-parallel-size N` splits every extend forward's rows request
 by request in zigzag: every request's new rows are cut into `2N` near-equal
-segments and rank `r` computes segments `r` and `2N - 1 - r` of every request,
-against the full KV history of the request. For sufficiently long requests,
+segments and rank `r` computes segments `s` and `2N - 1 - s`, where
+`s = (r - i) % N` for request `i`, against the full KV history of the request.
+For sufficiently long requests,
 each rank holds an early and a late part, balancing causal attention and
 letting the ranks compute each history group in parallel. Short requests can
 leave some ranks empty; they still participate in all collectives. It is a

@@ -224,11 +224,11 @@ def warp_sum(value: Uint32) -> Uint32:
 
 
 @cute.jit
-def warp_totals(scan, warp, lane):
+def warp_totals(scan, warp, lane, warps: cutlass.Constexpr[int] = SELECT_WARPS):
     """(sum of ``scan`` over the warps before ``warp``, sum over all): every
-    warp scans the per-warp words itself."""
+    warp scans the per-warp words of the CTA's ``warps`` itself."""
     x = Uint32(0)
-    if lane < SELECT_WARPS:
+    if lane < warps:
         x = scan[lane]
     inclusive = warp_inclusive(x, lane)
     return (
@@ -238,14 +238,16 @@ def warp_totals(scan, warp, lane):
 
 
 @cute.jit
-def block_exclusive(value: Uint32, scan, warp, lane):
+def block_exclusive(
+    value: Uint32, scan, warp, lane, warps: cutlass.Constexpr[int] = SELECT_WARPS
+):
     """(exclusive prefix over the CTA's threads in order, total); ``scan``:
-    one word per warp."""
+    one word per warp of the CTA's ``warps``."""
     inclusive = warp_inclusive(value, lane)
     if lane == 31:
         scan[warp] = inclusive
     cute.arch.sync_threads()
-    prior, total = warp_totals(scan, warp, lane)
+    prior, total = warp_totals(scan, warp, lane, warps)
     cute.arch.sync_threads()
     return prior + inclusive - value, total
 
@@ -260,10 +262,12 @@ def topdown(
     tid,
     warp,
     lane,
+    threads: cutlass.Constexpr[int] = SELECT_THREADS,
 ):
     """info[2] = the bin where the counts summed from the top bin down reach
-    ``need``, info[3] = the count above it (the caller presets both)."""
-    per = max(1, bins // SELECT_THREADS)
+    ``need``, info[3] = the count above it (the caller presets both), over a
+    CTA of ``threads``."""
+    per = max(1, bins // threads)
     top = bins - 1 - per * tid
     mine = Uint32(0)
     if top >= 0:
@@ -273,7 +277,7 @@ def topdown(
     if lane == 31:
         scan[warp] = inclusive
     cute.arch.sync_threads()
-    prior, _ = warp_totals(scan, warp, lane)
+    prior, _ = warp_totals(scan, warp, lane, threads // 32)
     above = prior + inclusive - mine
     if above < need and above + mine >= need:
         running = above

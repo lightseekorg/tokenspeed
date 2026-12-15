@@ -605,6 +605,7 @@ def _check_managed_metadata_on_cuda():
             seq_lens=lengths,
             block_tables=packed,
             num_tokens=count,
+            cuda_graph_variant="default",
         )
         # Keep old views alive as backends do between forwards and captures.
         retained.extend(
@@ -894,6 +895,74 @@ def _run_with_cuda_memory_saver(check, *, timeout=90):
             check=True,
             timeout=timeout,
         )
+
+
+@torch.inference_mode()
+def _check_native_tp_shared_tail_on_cuda():
+    from tokenspeed_kernel.ops.activation.triton import add3
+    from tokenspeed_kernel.ops.gemm import kimi3_latent_projection
+    from tokenspeed_kernel.ops.layernorm import rmsnorm
+
+    from tokenspeed.runtime.utils.cuda_stream import StreamFork
+
+    saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    with saver.named_region("executor_inputs"):
+        weight = torch.randn(7168, 3584, device="cuda", dtype=torch.bfloat16) * 0.01
+        latent = torch.randn(59, 3584, device="cuda", dtype=torch.bfloat16)
+        norm_weight = torch.ones(3584, device="cuda", dtype=torch.bfloat16)
+        prefix = torch.randn(59, 7168, device="cuda", dtype=torch.bfloat16)
+        shared = torch.randn_like(prefix)
+    inputs = [
+        (value, value.data_ptr(), value.cpu())
+        for value in (weight, latent, norm_weight, prefix, shared)
+    ]
+    main, aux = torch.cuda.Stream(), torch.cuda.Stream()
+    fork = StreamFork(aux)
+
+    def tail(rows, *, overlap):
+        with fork.scope(enable=True, overlap=overlap):
+            with fork.branch_after_main():
+                # A one-device stand-in for RS's fresh output allocation.
+                reduced = shared[:rows].clone()
+            normalized = rmsnorm(latent[:rows], norm_weight, 1e-6)
+            projected = kimi3_latent_projection(normalized, weight)
+        return add3(prefix[:rows], projected, reduced)
+
+    main.wait_stream(torch.cuda.current_stream())
+
+    def capture_and_check():
+        with torch.cuda.stream(main):
+            for rows in (57, 59):
+                expected = tail(rows, overlap=False).cpu()
+                graph = torch.cuda.CUDAGraph()
+                with saver.cuda_graph(graph, pool=None, stream=main, tag="cuda_graph"):
+                    output = tail(rows, overlap=True)
+                graph.replay()
+                torch.testing.assert_close(output.cpu(), expected, rtol=0, atol=0)
+                torch.cuda.synchronize()
+                graph.reset()
+
+    for _ in range(3):
+        capture_and_check()
+        # DeviceHandle retires graphs before releasing native TP communication.
+        torch._C._cuda_clearCublasWorkspaces()
+        saver.pause()
+        torch.cuda.empty_cache()
+        ordinary_bytes = _ordinary_cuda_bytes()
+        assert ordinary_bytes == 0, ordinary_bytes
+        saver.resume()
+        for value, pointer, reference in inputs:
+            assert value.data_ptr() == pointer
+            torch.testing.assert_close(value.cpu(), reference, rtol=0, atol=0)
+    capture_and_check()
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="requires CUDA VMM",
+)
+def test_native_tp_shared_tail_survives_repeated_memory_release():
+    _run_with_cuda_memory_saver(_check_native_tp_shared_tail_on_cuda, timeout=180)
 
 
 def _check_retained_gdn_on_cuda():
@@ -1213,6 +1282,30 @@ def test_prefill_count_weights_survive_release_and_resume():
 
 
 @torch.inference_mode()
+def _check_k31_qkv_gate_indexer_on_cuda():
+    from test.runtime.test_kimi_k31 import _indexer_attention
+
+    saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    with saver.region(tag="weights", enable_cpu_backup=True):
+        attention = _indexer_attention(index_topk=2048)
+        attention.prepare_indexer_projections()
+        packed = attention.qkv_gate_indexer_weight
+        for part in attention.input_projection_parts():
+            part.normal_()
+        attention.prepare_indexer_projections()
+    expected = torch.cat([p.cpu() for p in attention.input_projection_parts()])
+    _check_weights_release_and_resume(saver, [(packed, packed.data_ptr(), expected)])
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="requires native CUDA VMM memory-saver hooks",
+)
+def test_k31_qkv_gate_indexer_survives_reload_and_memory_release():
+    _run_with_cuda_memory_saver(_check_k31_qkv_gate_indexer_on_cuda)
+
+
+@torch.inference_mode()
 def _check_packed_mhc_weights_on_cuda():
     from test.runtime.test_deepseek_v41_model import (
         _capture_mhc_step,
@@ -1250,6 +1343,50 @@ def test_packed_mhc_weights_survive_repeated_memory_release():
 
     _require_packed_mhc()
     _run_with_cuda_memory_saver(_check_packed_mhc_weights_on_cuda, timeout=180)
+
+
+@torch.inference_mode()
+def _check_shifted_mhc_weights_on_cuda():
+    from tokenspeed.runtime.models import deepseek_v41
+
+    def prepare_terms(weight):
+        # Stand-in for the gfx950 kernel: same shape and dtype, any platform.
+        high = weight.bfloat16()
+        return torch.stack([high, (weight - high.float()).bfloat16()])
+
+    deepseek_v41.prepare_mhc_shifted_weight = prepare_terms
+    DeepseekV41DecoderLayer = deepseek_v41.DeepseekV41DecoderLayer
+    saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    with saver.region(tag="weights", enable_cpu_backup=True):
+        layer = SimpleNamespace(
+            ffn_norm=SimpleNamespace(weight=torch.empty(1, dtype=torch.bfloat16)),
+            hc_attn_fn=torch.randn(24, 4 * 5120, device="cuda") * 0.01,
+            hc_ffn_fn=torch.randn(24, 4 * 5120, device="cuda") * 0.01,
+            hc_attn_shifted_weight=None,
+            hc_ffn_shifted_weight=None,
+        )
+        DeepseekV41DecoderLayer.prepare_shifted_mhc_weights(layer)
+    assert layer.hc_attn_shifted_weight is not None
+    assert layer.hc_ffn_shifted_weight is not None
+    buffers = (layer.hc_attn_shifted_weight, layer.hc_ffn_shifted_weight)
+    snapshots = [(b, b.data_ptr(), b.cpu()) for b in buffers]
+    for _ in range(2):
+        # A weight update refreshes the buffers in place.
+        DeepseekV41DecoderLayer.prepare_shifted_mhc_weights(layer)
+        torch.cuda.synchronize()
+        saver.pause(tag="weights")
+        torch.cuda.empty_cache()
+        assert _ordinary_cuda_bytes() == 0
+        saver.resume(tag="weights")
+        for tensor, pointer, reference in snapshots:
+            assert tensor.data_ptr() == pointer
+            torch.testing.assert_close(tensor.cpu(), reference, rtol=0, atol=0)
+
+
+def test_shifted_mhc_weights_survive_repeated_memory_release():
+    if not torch.cuda.is_available() or torch.version.hip is not None:
+        pytest.skip("requires CUDA; torch_memory_saver does not detect ROCm")
+    _run_with_cuda_memory_saver(_check_shifted_mhc_weights_on_cuda, timeout=180)
 
 
 @torch.inference_mode()
@@ -2335,6 +2472,7 @@ def test_capture_metadata_survives_sleep_for_target_and_draft(
         seq_lens=torch.ones(2, dtype=torch.int32),
         block_tables={},
         num_tokens=2,
+        cuda_graph_variant="default",
     )
     tensors = [target.tensor]
     if draft is not None:
@@ -2373,6 +2511,7 @@ def test_forward_cache_tables_use_restorable_pool_when_retained_between_rounds(
                 if kwargs["host_tables"]
                 else {}
             ),
+            spans={"full": np.array([[0, 1]] * len(op.request_ids), dtype=np.int32)},
         )
 
     monkeypatch.setattr(cache_metadata, "packed_block_tables_from_forward_op", pack)

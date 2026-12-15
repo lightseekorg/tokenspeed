@@ -284,7 +284,7 @@ result=ts.Scheduler(cfg)
             Some(1 << 24),
             Role::Plain,
             false,
-            NO_FINISH_LOG,
+            NO_REQUEST_LOG,
             false,
             None,
         ),

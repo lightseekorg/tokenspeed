@@ -1609,6 +1609,11 @@ class ModelExecutor:
             self.attn_backend.warmup_prefill_kernels()
             if self.draft_attn_backend not in (None, self.attn_backend):
                 self.draft_attn_backend.warmup_prefill_kernels()
+        if not self.config.prefill_only:
+            # Prefill-only roles never run a decode round.
+            self.attn_backend.warmup_decode_kernels()
+            if self.draft_attn_backend not in (None, self.attn_backend):
+                self.draft_attn_backend.warmup_decode_kernels()
 
         seen_arenas: set[int] = set()
         for pool in (self.token_to_kv_pool, self.draft_token_to_kv_pool):
@@ -1675,6 +1680,7 @@ class ModelExecutor:
             self.runtime_states.valid_cache_lengths
         )
 
+        # The accepted-input commit of _update_runtime_state.
         tail = self.runtime_states.ngram_accepted_tokens
         if tail is not None:
             commit_ngram_inputs(
@@ -1687,6 +1693,15 @@ class ModelExecutor:
                 ib.ngram_prefix_buf[:1],
                 tail,
                 self.runtime_states.ngram_needs_seed,
+                self.runtime_states.valid_cache_lengths,
+                0,
+                padding_index,
+            )
+        else:
+            advance_accepted_frontier(
+                padding_slots,
+                ib.input_lengths_buf[:1],
+                ones_i32,
                 self.runtime_states.valid_cache_lengths,
                 0,
                 padding_index,
@@ -3527,6 +3542,7 @@ class ModelExecutor:
                 and bs > 0
                 and total_tokens > 0
                 and ngram_inputs is None
+                and getattr(self.forward_step, "plan_mega_interstep", None) is not None
                 and self.input_buffers.ngram_previous_tokens_buf is None
                 and request_history_seeds is None
                 and input_logprob_plan is None
@@ -3632,10 +3648,14 @@ class ModelExecutor:
                     rebound_slots = self.runtime_states.bind_stop_criteria(
                         admission_ids, forward_op.request_pool_indices, stop_criteria
                     )
-                    if rebound_slots is not None:
+                    if rebound_slots is not None and rebound_slots.numel():
                         self.attn_backend.reset_request_workspace(
                             rebound_slots, stream=self.execution_stream
                         )
+                        if hasattr(self.attn_backend, "invalidate_cache_residency"):
+                            self.attn_backend.invalidate_cache_residency(
+                                rebound_slots, stream=self.execution_stream
+                            )
 
                     # Drain pending async drafting before overwriting shared decode/draft buffers.
                     self.complete_pending_drafting()
@@ -3797,10 +3817,13 @@ class ModelExecutor:
                     rebound_slots = self.runtime_states.bind_stop_criteria(
                         admission_ids, forward_op.request_pool_indices, stop_criteria
                     )
-                    if rebound_slots is not None:
+                    if rebound_slots is not None and rebound_slots.numel():
                         # A slot's new owner starts without its previous owner's
-                        # backend working state.
+                        # backend working state or KV offload residency tags.
                         self.attn_backend.reset_request_workspace(
+                            rebound_slots, stream=self.execution_stream
+                        )
+                        self.attn_backend.invalidate_cache_residency(
                             rebound_slots, stream=self.execution_stream
                         )
                 if bs > 0 and cache_metadata is None:
@@ -3816,9 +3839,7 @@ class ModelExecutor:
                         # Only an extend plans from host tables.
                         host_tables=num_extends > 0,
                     )
-                    block_tables = dict(
-                        cache_metadata.tables(active_forward_op=forward_op)
-                    )
+                    block_tables = cache_metadata.tables(active_forward_op=forward_op)
                     if num_extends > 0:
                         block_tables_cpu = dict(
                             cache_metadata.tables_cpu(active_forward_op=forward_op)
@@ -3856,8 +3877,11 @@ class ModelExecutor:
                     self.runtime_states.record_stop_owners(
                         changed, slots, admission_ids
                     )
-                    if rebound_slots is not None:
+                    if rebound_slots is not None and rebound_slots.numel():
                         self.attn_backend.reset_request_workspace(
+                            rebound_slots, stream=self.execution_stream
+                        )
+                        self.attn_backend.invalidate_cache_residency(
                             rebound_slots, stream=self.execution_stream
                         )
                 else:
