@@ -51,6 +51,9 @@ from tokenspeed_kernel.ops.model.qwen4_exp.monokernel import (  # noqa: E402
     qwen4_exp_delta_layer_decode,
     qwen4_exp_qsa_layer_decode,
 )
+from tokenspeed_kernel_amd.ops.gfx950.moe.fp8.weight_preprocess import (  # noqa: E402
+    pack_fp8_weight_n16k32,
+)
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.n16_weights import (  # noqa: E402
     preprocess_n16_mxfp4_weights,
 )
@@ -228,6 +231,92 @@ def _bf16_experts(geo: qref.Geometry) -> dict:
     }
 
 
+def _random_block_fp8(shape, g, scale: float) -> tuple[torch.Tensor, torch.Tensor]:
+    """Random E4M3 weights of ``shape`` and their 128 x 128 blocks' FP32
+    inverse scales, which put the weights at about ``scale``."""
+    codes = torch.randn(*shape, generator=g, device="cuda").to(torch.float8_e4m3fn)
+    blocks = (*shape[:-2], shape[-2] // 128, shape[-1] // 128)
+    return codes, scale * (0.5 + torch.rand(*blocks, generator=g, device="cuda"))
+
+
+def _dequantize_block_fp8(codes: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
+    return codes.float() * scales.repeat_interleave(128, -2).repeat_interleave(128, -1)
+
+
+class _Fp8Moe:
+    """A random sparse MoE block with 128 x 128 block-FP8 routed experts and
+    a BF16 shared expert (the FP8 checkpoint's), its ``"fp8"`` MoE tensors,
+    with the experts packed into N16/K32 tiles when ``packed``, and its math."""
+
+    def __init__(self, seed: int, packed: bool, geo: qref.Geometry):
+        hidden, experts, inter = geo.hidden, geo.experts, geo.inter
+        self.inter, self.top_k = inter, geo.top_k
+        g = torch.Generator(device="cuda").manual_seed(seed)
+
+        def weight(*shape, scale):
+            return (torch.randn(*shape, generator=g, device="cuda") * scale).bfloat16()
+
+        self.router_w = weight(experts, hidden, scale=0.02)
+        self.gate_w = weight(hidden, scale=0.02)
+        self.w13, self.s13 = _random_block_fp8((experts, 2 * inter, hidden), g, 0.02)
+        self.w2, self.s2 = _random_block_fp8((experts, hidden, inter), g, 0.04)
+        self.gu = weight(2 * inter, hidden, scale=0.02)
+        self.dn = weight(hidden, inter, scale=0.04)
+        self.tensors = {
+            "router_w": self.router_w,
+            "shared_gate_w": self.gate_w[None, :],
+            "experts": "fp8",
+            "top_k": geo.top_k,
+            "w13": pack_fp8_weight_n16k32(self.w13) if packed else self.w13,
+            "s13": self.s13,
+            "w2": pack_fp8_weight_n16k32(self.w2) if packed else self.w2,
+            "s2": self.s2,
+            "shared_gu": self.gu,
+            "shared_dn": self.dn,
+            "n16k32": packed,
+        }
+
+    def __call__(self, mixed: torch.Tensor) -> torch.Tensor:
+        inter = self.inter
+        logits = bf(self.router_w.float() @ mixed)
+        top_w, top_e = torch.topk(torch.softmax(logits, 0), self.top_k)
+        top_w = top_w / top_w.sum()
+
+        def expert(wgu, wdn, routed):
+            # The kernel's rounding points: a routed expert's gate, up and
+            # down results stay FP32, the shared expert's round to BF16, and
+            # both round the SwiGLU product.
+            x = wgu @ mixed
+            if not routed:
+                x = bf(x)
+            x = bf(torch.nn.functional.silu(x[:inter]) * x[inter:])
+            y = wdn @ x
+            return y if routed else bf(y)
+
+        routed = bf(
+            sum(
+                top_w[i]
+                * expert(
+                    _dequantize_block_fp8(self.w13[e], self.s13[e]),
+                    _dequantize_block_fp8(self.w2[e], self.s2[e]),
+                    True,
+                )
+                for i, e in enumerate(top_e.tolist())
+            )
+        )
+        gate = torch.sigmoid(self.gate_w.float() @ mixed)
+        shared = expert(self.gu.float(), self.dn.float(), False)
+        return bf(routed + gate * shared)
+
+
+@functools.cache
+def _fp8_experts(packed: bool, geo: qref.Geometry) -> dict:
+    """The ``"fp8"`` MoE tensors of a random FP8 block (about 2.5 GB of
+    experts at the Qwen3.8-Flash-Next dimensions), row-major or packed into
+    N16/K32 tiles."""
+    return _Fp8Moe(7, packed, geo).tensors
+
+
 def _mlp_half(w, mlp_mixer, moe):
     """The output streams from the attention half's streams ``w``."""
     mixed, gate = mlp_mixer(w.flatten())
@@ -341,24 +430,29 @@ class _Ple:
 
 # The PLE context is (t-2, t-1). An EOS t-1 blocks t-2 in the trigram heads.
 # "fp8": weight-only FP8 in_proj_qkvzba and out_proj (the AttnFP8 checkpoint).
+# "fp8" experts: 128 x 128 block-FP8 routed experts (the FP8 checkpoint's),
+# row-major or packed into N16/K32 tiles ("fp8n16k32").
 @pytest.mark.parametrize(
-    ("geo", "ple_context", "weights_format"),
+    ("geo", "ple_context", "weights_format", "experts"),
     _cases(
         [
-            (None, "bf16"),
-            ((1717, 3131), "bf16"),
-            ((1717, _Ple.EOS), "bf16"),
-            ((1717, 3131), "fp8"),
+            (None, "bf16", "mxfp4"),
+            ((1717, 3131), "bf16", "mxfp4"),
+            ((1717, _Ple.EOS), "bf16", "mxfp4"),
+            ((1717, 3131), "fp8", "mxfp4"),
+            (None, "bf16", "fp8"),
+            ((1717, 3131), "bf16", "fp8n16k32"),
         ],
         [
-            (None, "bf16"),
-            ((1717, 3131), "bf16"),
-            ((1717, _Ple.EOS), "bf16"),
-            ((1717, 3131), "fp8"),
+            (None, "bf16", "mxfp4"),
+            ((1717, 3131), "bf16", "mxfp4"),
+            ((1717, _Ple.EOS), "bf16", "mxfp4"),
+            ((1717, 3131), "fp8", "mxfp4"),
+            (None, "bf16", "fp8n16k32"),
         ],
     ),
 )
-def test_delta_layer_matches_tokenspeed_math(geo, ple_context, weights_format):
+def test_delta_layer_matches_tokenspeed_math(geo, ple_context, weights_format, experts):
     hidden, width, qkv, value = geo.hidden, geo.width, geo.qkv, geo.value
     value_heads, key = geo.value_heads, geo.key_heads * HEAD
     with_ple = ple_context is not None
@@ -375,7 +469,9 @@ def test_delta_layer_matches_tokenspeed_math(geo, ple_context, weights_format):
     ssm = (torch.randn(3, value_heads, HEAD, HEAD, generator=g) * 0.1).cuda()
     slots = torch.tensor([1, 2], dtype=torch.int32, device=dev)
     out_w = _bf16_weight(hidden, value, g)
-    moe = _Moe(g, geo)
+    moe = (
+        _Moe(g, geo) if experts == "mxfp4" else _Fp8Moe(11, experts == "fp8n16k32", geo)
+    )
     ple_block = _Ple(g, 4242, ple_context, geo) if with_ple else None
     conv_before, ssm_before = conv_state.clone(), ssm.clone()
 
@@ -1140,11 +1236,16 @@ def test_warming_the_next_layer_changes_no_result(geo):
 
 
 def _qsa_tensors(g, final: bool, experts: str, geo: qref.Geometry) -> dict:
-    """A random QSA layer's ``prepare`` tensors, with MXFP4 or BF16
-    (``experts``) experts."""
+    """A random QSA layer's ``prepare`` tensors, with MXFP4, BF16 or
+    block-FP8 (row-major ``"fp8"`` or packed ``"fp8n16k32"``) experts."""
     hidden = geo.hidden
     attn_mixer, mlp_mixer = _Mixer(g, geo), _Mixer(g, geo)
-    moe = _Moe(g, geo).tensors if experts == "mxfp4" else _bf16_experts(geo)
+    if experts == "mxfp4":
+        moe = _Moe(g, geo).tensors
+    elif experts == "bf16":
+        moe = _bf16_experts(geo)
+    else:
+        moe = _fp8_experts(experts == "fp8n16k32", geo)
     tensors = {
         "attn_mixer": attn_mixer.raw,
         "qkv": _bf16_weight(geo.qkv_n, hidden, g),
@@ -1179,6 +1280,16 @@ def _qsa_tensors(g, final: bool, experts: str, geo: qref.Geometry) -> dict:
             ((999, 2998, 64, 1203, 37, 1500, 400, 2050), True, "mxfp4", torch.bfloat16),
             ((999, 2998, 64, 1203, 37, 1500, 400, 2050), False, "bf16", torch.bfloat16),
             ((999, 2998, 64, 1203), True, "mxfp4", torch.float8_e4m3fn),
+            ((999, 2998, 64, 1203), True, "fp8", torch.bfloat16),
+            (
+                (999, 2998, 64, 1203, 37, 1500, 400, 2050),
+                False,
+                "fp8n16k32",
+                torch.bfloat16,
+            ),
+            # Packed experts at 3 and 4 rows: an MTP verify of 2 and 3 drafts.
+            ((999, 2998, 64), True, "fp8n16k32", torch.bfloat16),
+            ((999, 2998, 64, 1203), False, "fp8n16k32", torch.float8_e4m3fn),
         ],
         [
             ((999, 37), False, "mxfp4", torch.bfloat16),
@@ -1186,6 +1297,7 @@ def _qsa_tensors(g, final: bool, experts: str, geo: qref.Geometry) -> dict:
             ((999, 2998, 64, 1203, 37, 1500, 400, 2050), True, "mxfp4", torch.bfloat16),
             ((999, 2998, 64, 1203, 37, 1500, 400, 2050), False, "bf16", torch.bfloat16),
             ((999, 2998, 64, 1203), True, "mxfp4", torch.float8_e4m3fn),
+            ((999, 2998, 64), True, "fp8n16k32", torch.bfloat16),
         ],
     ),
 )
@@ -1574,7 +1686,8 @@ def test_qsa_layer_draft_steps_equal_decode_steps(geo, start, kv_dtype):
             for final in (False, True)
             for accepted in (1, 2, 3, 4)
         ]
-        + [(3, "mxfp4", False, torch.bfloat16), (2, "bf16", True, torch.float8_e4m3fn)],
+        + [(3, "mxfp4", False, torch.bfloat16), (2, "bf16", True, torch.float8_e4m3fn)]
+        + [(3, "fp8n16k32", True, torch.bfloat16)],
         [(1, "bf16", True, torch.bfloat16), (3, "mxfp4", False, torch.bfloat16)]
         + [(4, "mxfp4", True, torch.bfloat16)],
     ),

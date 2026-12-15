@@ -119,7 +119,9 @@ def prepare_qwen4_exp_delta_layer(
         tensors: The layer's weights by role (see
             ``tokenspeed_kernel_amd...qwen4_exp.weights.pack_delta_layer``).
             ``tensors["experts"]`` names the MoE block's format: ``"mxfp4"``
-            (``pack_moe``'s tensors) or ``"bf16"`` (``pack_moe_bf16``'s), and
+            (``pack_moe``'s tensors), ``"bf16"`` (``pack_moe_bf16``'s) or
+            ``"fp8"`` (``pack_moe_fp8``'s, with ``tensors["n16k32"]`` telling
+            whether the experts are packed into N16/K32 tiles), and
             ``tensors["top_k"]`` the routed experts a token takes.
         dense_tiled: Whether the dense MXFP4 weights are already in N16 tile
             order (the MFMA linear layout) rather than checkpoint order.

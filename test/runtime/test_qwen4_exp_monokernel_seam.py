@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import os
 import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -69,11 +70,15 @@ from tokenspeed.runtime.models.qwen4_exp import (  # noqa: E402
 )
 from tokenspeed.runtime.models.qwen4_exp_monokernel import (  # noqa: E402
     ATTENTION_TP,
+    NOT_BF16_SHARED,
     NOT_MXFP4,
+    NOT_RENORMALIZED,
     DeltaMonokernelLayer,
     QSAMonokernelLayer,
     Qwen4ExpMonokernelState,
+    _common_reasons,
     _dense_all,
+    _moe_tensors,
     enable_decode_monokernels,
     forward_chain,
 )
@@ -476,3 +481,86 @@ def test_packing_reads_bf16_and_per_channel_fp8_projections() -> None:
     other = _linear(UnquantizedLinearMethod(), 32, 64)
     other.weight.data = other.weight.data.float()
     assert _dense_all((bf16, other)) is None
+
+
+def _block_fp8_moe(kernel: str, shared_method) -> torch.nn.Module:
+    """A MoE block whose routed experts run ``kernel`` over 128 x 128
+    block-FP8 weights, with a shared expert of ``shared_method``."""
+    experts = torch.nn.Module()
+    experts.plan = {"apply_kernel_name": kernel}
+    for name, shape in (("w13_weight", (4, 256, 128)), ("w2_weight", (4, 128, 128))):
+        weight = torch.zeros(shape, dtype=torch.float8_e4m3fn)
+        setattr(experts, name, torch.nn.Parameter(weight, requires_grad=False))
+    experts.w13_weight_scale_inv = torch.nn.Parameter(
+        torch.ones(4, 2, 1), requires_grad=False
+    )
+    experts.w2_weight_scale_inv = torch.nn.Parameter(
+        torch.ones(4, 1, 1), requires_grad=False
+    )
+    mlp = torch.nn.Module()
+    mlp.experts = experts
+    mlp.topk = SimpleNamespace(topk_config=SimpleNamespace(top_k=2, renormalize=True))
+    mlp.gate = torch.nn.Linear(128, 4, bias=False, dtype=torch.bfloat16)
+    mlp.shared_expert_gate = torch.nn.Linear(128, 1, bias=False, dtype=torch.bfloat16)
+    mlp.shared_expert = torch.nn.Module()
+    mlp.shared_expert.gate_up_proj = _linear(shared_method, 256, 128)
+    mlp.shared_expert.down_proj = _linear(shared_method, 128, 128)
+    return mlp
+
+
+@pytest.mark.parametrize(
+    ("kernel", "n16k32"),
+    [
+        ("gluon_fp8_block_exact_mfma_moe_apply", True),
+        ("gluon_fp8_block_precomputed_moe_apply", False),
+        ("triton_fp8_block_precomputed_moe_apply", False),
+    ],
+)
+def test_packing_reads_block_fp8_experts_in_their_layout(kernel, n16k32) -> None:
+    """Block-FP8 routed experts pack as the "fp8" format: their E4M3 weights
+    and inverse scales in place, in the N16/K32 tiles of the kernel whose
+    preprocessor packs them or row-major, and the BF16 shared expert."""
+    mlp = _block_fp8_moe(kernel, UnquantizedLinearMethod())
+    experts = mlp.experts
+    tensors, tiled = _moe_tensors(mlp)
+    assert not tiled
+    assert tensors["experts"] == "fp8"
+    assert tensors["top_k"] == 2
+    assert tensors["n16k32"] is n16k32
+    for key, value in (
+        ("w13", experts.w13_weight),
+        ("s13", experts.w13_weight_scale_inv),
+        ("w2", experts.w2_weight),
+        ("s2", experts.w2_weight_scale_inv),
+        ("shared_gu", mlp.shared_expert.gate_up_proj.weight),
+        ("shared_dn", mlp.shared_expert.down_proj.weight),
+    ):
+        assert tensors[key].data_ptr() == value.data_ptr(), key
+
+
+def test_a_router_that_keeps_raw_top_k_weights_has_no_monokernel() -> None:
+    """The fused router renormalizes the selected experts' weights, so a layer
+    whose router does not (norm_topk_prob off) keeps the regular path."""
+    mlp = _block_fp8_moe(
+        "gluon_fp8_block_exact_mfma_moe_apply", UnquantizedLinearMethod()
+    )
+    layer = SimpleNamespace(
+        is_moe=True,
+        mlp=mlp,
+        mapping=SimpleNamespace(
+            attn=SimpleNamespace(tp_size=1), moe=SimpleNamespace(world_size=1)
+        ),
+    )
+    assert _common_reasons(layer) == []
+    mlp.topk.topk_config.renormalize = False
+    assert _common_reasons(layer) == [NOT_RENORMALIZED]
+
+
+def test_packing_refuses_block_fp8_experts_with_a_quantized_shared_expert() -> None:
+    """The FP8 experts' stages read a BF16 shared expert only."""
+    mlp = _block_fp8_moe(
+        "gluon_fp8_block_precomputed_moe_apply",
+        W8A8Fp8LinearMethod(W8A8Fp8Config(True)),
+    )
+    with pytest.raises(NoMonokernel, match=NOT_BF16_SHARED):
+        _moe_tensors(mlp)

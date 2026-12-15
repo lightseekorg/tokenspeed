@@ -541,6 +541,15 @@ def block_inputs(mb, task, M: gl.constexpr, W: gl.constexpr):
         ``(residual, mix, shared_gate)``: FP32 ``[RP, 4, 16]``
         (:func:`_stream_layout`), ``[RP, 4]`` and ``[RP]``.
     """
+    got_h, got_g = mb.poll_pairs(block_pairs(mb, task, M, W))
+    return block_values(task, got_h, got_g, schedule.dims(mb.plan).hidden)
+
+
+@gluon.jit
+def block_pairs(mb, task, M: gl.constexpr, W: gl.constexpr):
+    """The two tensors of mailbox pairs that :func:`block_inputs` polls
+    (``Mailbox.pairs``), for a caller that polls them with its own pairs in
+    one round trip and then calls :func:`block_values`."""
     R: gl.constexpr = schedule.rows(mb.plan)
     RP: gl.constexpr = triton.next_power_of_2(R)
     NW: gl.constexpr = gl.num_warps()
@@ -563,7 +572,22 @@ def block_inputs(mb, task, M: gl.constexpr, W: gl.constexpr):
         mb.pairs(M + "inj", mb.row_offset(gr) + gh * 4 + gb),
         mb.pairs("sg", mb.row_offset(gr) + gb * 0),
     )
-    got_h, got_g = mb.poll_pairs((mb.pairs(W, mb.row_offset(r) + column // 2), gates))
+    return mb.pairs(W, mb.row_offset(r) + column // 2), gates
+
+
+@gluon.jit
+def block_values(task, got_h, got_g, HIDDEN: gl.constexpr):
+    """:func:`block_inputs`'s result from the polled payloads of
+    :func:`block_pairs`'s two tensors (``HIDDEN``: the plan's hidden size)."""
+    NW: gl.constexpr = gl.num_warps()
+    sl: gl.constexpr = _stream_layout(NW)
+    b = gl.arange(0, 4, gl.SliceLayout(0, gl.SliceLayout(2, sl)))[None, :, None]
+    c = gl.arange(0, 16, gl.SliceLayout(0, gl.SliceLayout(1, sl)))[None, None, :]
+    column = b * HIDDEN + task * 16 + c
+    gate_l: gl.constexpr = gl.BlockedLayout(
+        [1, 1, 1], [1, 4, 16], [1, 1, NW], [2, 1, 0]
+    )
+    gh = gl.arange(0, 4, gl.SliceLayout(0, gl.SliceLayout(1, gate_l)))[None, None, :]
     residual = mx.bf16_half(got_h, column)
     halves = gl.where(gh < 2, got_g.to(gl.float32, bitcast=True), 0.0)
     logit = gl.sum(halves, axis=2).to(gl.bfloat16).to(gl.float32)
