@@ -271,9 +271,9 @@ def eagle_harness_sample_children(
 
 def _sample_children_max_rows() -> int:
     """The most expanded rows ``eagle_harness_sample_children`` draws for in
-    one launch (its ``rows <= 1024`` check): the noise key packs the row into
-    10 bits."""
-    return 1024
+    one launch, as the extension declares it (``SAMPLE_CHILDREN_MAX_ROWS``):
+    the noise key packs the row into 10 bits."""
+    return int(_module().eagle_harness_sample_children_max_rows())
 
 
 eagle_harness_sample_children.max_rows = _sample_children_max_rows
