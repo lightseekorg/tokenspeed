@@ -43,6 +43,23 @@ def _select_route_block_size(num_tokens: int, topk: int, num_experts: int) -> in
     return 64
 
 
+def _select_block_fp8_route_block_size(
+    num_tokens: int, topk: int, num_experts: int
+) -> int:
+    """Choose block-FP8 exact MFMA's routed-row tile from the average rows per
+    expert.
+
+    The 16-row tile streams compact FP8 weights straight to LDS (stage 1's
+    ``fp8_async`` pipeline), about 1.4 times as fast as the 32- and 64-row
+    tiles while a call is bound by reading every routed expert's weights
+    once. Past about 24 rows per expert the 64-row tile wins: it reads an
+    expert's weights once for four times the rows.
+    """
+    if num_tokens * topk < 24 * num_experts:
+        return 16
+    return 64
+
+
 def gluon_fp8_block_exact_mfma_moe(
     hidden_states: torch.Tensor,
     w13: torch.Tensor,
@@ -97,7 +114,9 @@ def gluon_fp8_block_exact_mfma_moe(
     block_m = (
         64
         if expert_parallel
-        else _select_route_block_size(num_tokens, topk_ids.shape[1], num_experts)
+        else _select_block_fp8_route_block_size(
+            num_tokens, topk_ids.shape[1], num_experts
+        )
     )
     sorted_ids, sorted_experts, sorted_weights, num_valid = moe_align_block_size_device(
         topk_ids,
