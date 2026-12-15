@@ -18,33 +18,28 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Deterministic C++ architecture and anti-pattern checks for tokenspeed-scheduler.
+"""Deterministic C++ architecture checks for tokenspeed-scheduler.
 
-Checks enforced on ``tokenspeed-scheduler/csrc``:
+Checks enforced on ``tokenspeed-scheduler/csrc`` without requiring C++ type
+inference (checks that depend on resolved C++ types belong in the C++ type
+system or Clang AST / clang-tidy rather than lexical Python heuristics):
+
 1. ``layer-include``: enforces a strict unidirectional layer DAG across
-   ``csrc/`` (resolving both root-relative and file-relative quote includes)
-   and keeps ``prefix_matcher.h`` independent of ``boundary_tree.h``.
-   ``scheduler/operations/`` holds split-out ``Scheduler`` method definitions
-   and belongs to the ``scheduler`` layer, while ``scheduler/outside_events/``
-   stays a strictly lower data-only layer.
+   ``csrc/`` (resolving both file-relative and root-relative quote includes,
+   failing closed on unregistered layers) and keeps ``prefix_matcher.h``
+   independent of ``boundary_tree.h``. ``scheduler/operations/`` holds
+   split-out ``Scheduler`` method definitions and belongs to the ``scheduler``
+   layer, while ``scheduler/outside_events/`` stays a strictly lower data-only
+   layer.
 2. ``hand-rolled-ceil-div``: rejects ``(a + b - 1) / b`` outside ``utils.h``
-   in favor of overflow-safe ``CeilDiv``.
-3. ``pointer-unordered-iteration``: rejects range-for iteration over
-   pointer-keyed ``unordered_map`` / ``unordered_set`` containers (including
-   nested containers and ``using`` aliases) unless justified with an
-   ``ORDER_INDEPENDENT:`` comment (protects mirrored-rank determinism).
-4. ``request-mutable-escape``: ratchets mutable ``GetIf<...>`` and
-   ``AdmissionResourcesPtr()`` calls outside ``request.h`` and ``fsm/`` while
-   allowing read-only ``const`` bindings and ``const Request`` receivers.
+   in favor of overflow-safe ``CeilDiv``. Grouping parentheses are normalized
+   and an addend must match the divisor after ``/`` so non-ceil expressions
+   such as ``(offset + length - 1) / page_size`` are not flagged.
 
-Scope and limitations:
-- This script is a fast, stdlib-only lexical/bracket scanner rather than a
-  full Clang AST pass. Complex preprocessor macros, cross-file type aliases,
-  or indirect pointer aliasing can escape heuristic detection.
-- The ratchet baseline tracks counts per ``(rule, file, symbol)`` key: fixing
-  one violation and adding a new one with the same key in the same file keeps
-  the count unchanged, so reviewers should still inspect diffs alongside
-  ``--update-baseline`` changes.
+The ratchet baseline tracks counts per ``(rule, file, symbol)`` key: fixing
+one violation and introducing another with the same key in the same file keeps
+the count unchanged, so reviewers should inspect diffs alongside baseline
+updates.
 """
 
 from __future__ import annotations
@@ -132,104 +127,19 @@ ALLOWED_LAYER_DEPS: dict[str, frozenset[str]] = {
 }
 
 INCLUDE_RE = re.compile(r'^\s*#include\s+"([^"]+)"')
-CEIL_DIV_MINUS_ONE_RE = re.compile(
-    r"(?<!-)-\s*(?:\(\s*1(?:[uUlL]*)\s*\)|1(?:[uUlL]*))\s*$"
-)
-UNORDERED_START_RE = re.compile(r"\b(?:std::(?:pmr::)?)?unordered_(?:map|set)\s*<")
-USING_ALIAS_RE = re.compile(r"\busing\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*$")
-IDENT_DECL_RE = re.compile(
-    r"^(?:\s*(?:const|volatile|mutable|constexpr|&{1,2}|\*|\[\s*\]))*\s*"
-    r"([A-Za-z_][A-Za-z0-9_]*)\b"
-)
-FOR_START_RE = re.compile(r"\bfor\s*\(")
-RANGE_VIEW_CALL_RE = re.compile(
-    r"^(?:std::as_const|as_const|(?:std::)?(?:ranges::)?views::(?:keys|values))\s*\((.*)\)$",
+ONE_LITERAL_RE = re.compile(r"^1[uUlL]*$")
+STATIC_CAST_RE = re.compile(
+    r"^(?:static_cast|const_cast|reinterpret_cast)\s*<[^<>]*>\s*\((.*)\)$",
     re.DOTALL,
 )
-MEMBER_PREFIX_RE = re.compile(
-    r"^(?:this\s*->|(?:[A-Za-z_][A-Za-z0-9_]*\s*(?:\.|->)\s*)+)"
+SCALAR_CTOR_CAST_RE = re.compile(
+    r"^(?:(?:std::)?(?:u?int(?:8|16|32|64)_t|size_t|ptrdiff_t)|int|long|unsigned)\s*"
+    r"(?:\((.*)\)|\{(.*)\})$",
+    re.DOTALL,
 )
-SIMPLE_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-SUBSCRIPT_GROUP_RE = re.compile(
-    r"^([A-Za-z_][A-Za-z0-9_]*)((?:\s*(?:\[[^\]]*\]|\.at\s*\([^)]*\)))+)$"
-)
-CLASS_OR_STRUCT_HEADER_RE = re.compile(r"\b(?:class|struct)\b")
-REQUEST_ESCAPE_CALL_RE = re.compile(r"\b(AdmissionResourcesPtr\s*\(|GetIf\s*<)")
-RECEIVER_IDENT_RE = re.compile(r"(?:^|[^.\w>])([A-Za-z_][A-Za-z0-9_]*)\s*(?:->|\.)\s*$")
-CONST_REQUEST_DECL_RE = re.compile(
-    r"(?:\bconst\s+(?:tokenspeed::)?Request\s*[*&]|"
-    r"\b(?:tokenspeed::)?Request\s+const\s*[*&])\s*"
-    r"(?:const\s+)?([A-Za-z_][A-Za-z0-9_]*)\b"
-)
-EXPLICIT_CONST_SCALAR_DECL_RE = re.compile(
-    r"^\s*(?:constexpr\s+)?const\s+"
-    r"(?:bool|char|signed|unsigned|short|int|long|float|double|"
-    r"(?:std::)?(?:u?int(?:8|16|32|64)_t|size_t|ptrdiff_t))\b"
-)
-
-CPP_KEYWORDS = frozenset(
-    {
-        "alignas",
-        "alignof",
-        "auto",
-        "bool",
-        "break",
-        "case",
-        "catch",
-        "char",
-        "class",
-        "const",
-        "constexpr",
-        "continue",
-        "decltype",
-        "default",
-        "delete",
-        "do",
-        "double",
-        "else",
-        "enum",
-        "explicit",
-        "extern",
-        "false",
-        "float",
-        "for",
-        "friend",
-        "goto",
-        "if",
-        "inline",
-        "int",
-        "long",
-        "mutable",
-        "namespace",
-        "new",
-        "noexcept",
-        "nullptr",
-        "operator",
-        "private",
-        "protected",
-        "public",
-        "return",
-        "short",
-        "signed",
-        "sizeof",
-        "static",
-        "struct",
-        "switch",
-        "template",
-        "this",
-        "throw",
-        "true",
-        "try",
-        "typedef",
-        "typename",
-        "union",
-        "unsigned",
-        "using",
-        "virtual",
-        "void",
-        "volatile",
-        "while",
-    }
+DIVISOR_CAST_PREFIX_RE = re.compile(
+    r"^(?:(?:static_cast|const_cast|reinterpret_cast)\s*<[^<>]*>\s*|"
+    r"(?:std::)?(?:u?int(?:8|16|32|64)_t|size_t|ptrdiff_t)\s*)"
 )
 
 
@@ -245,6 +155,13 @@ class Finding:
     @property
     def baseline_key(self) -> str:
         return f"{self.rule}|{self.rel_path}|{self.symbol}"
+
+
+@dataclass
+class _ParenFrame:
+    open_index: int
+    open_line: int
+    is_single_expr: bool = True
 
 
 def classify_layer(rel_path: str) -> str:
@@ -360,10 +277,6 @@ def blank_string_and_char_literals(code_text: str) -> str:
     return "".join(out)
 
 
-def _line_number_at(text: str, pos: int) -> int:
-    return text.count("\n", 0, pos) + 1
-
-
 def resolve_quote_include(
     include_rel: str, src_path: Path, csrc_root: Path
 ) -> str | None:
@@ -381,17 +294,187 @@ def resolve_quote_include(
     return None
 
 
+def _strip_outer_parens(expr: str) -> str:
+    """Strip balanced outer grouping parentheses around ``expr``."""
+    cur = expr.strip()
+    while cur.startswith("(") and cur.endswith(")"):
+        depth = 0
+        wraps_whole = True
+        for idx, ch in enumerate(cur):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and idx != len(cur) - 1:
+                    wraps_whole = False
+                    break
+        if not wraps_whole:
+            break
+        cur = cur[1:-1].strip()
+    return cur
+
+
+def _normalize_operand(expr: str) -> str:
+    """Normalize an operand for ceil-div addend/divisor comparison."""
+    cur = _strip_outer_parens(expr)
+    while True:
+        prev = cur
+        cast_match = STATIC_CAST_RE.match(cur)
+        if cast_match is not None:
+            cur = _strip_outer_parens(cast_match.group(1))
+        else:
+            ctor_match = SCALAR_CTOR_CAST_RE.match(cur)
+            if ctor_match is not None:
+                inner = ctor_match.group(1) or ctor_match.group(2) or ""
+                cur = _strip_outer_parens(inner)
+        if cur == prev:
+            break
+    return re.sub(r"\s+", "", cur)
+
+
+def _flatten_additive_terms(expr: str) -> list[tuple[str, str]]:
+    """Split ``expr`` into top-level ``(sign, term)`` additive pieces.
+
+    Recursively unwraps grouping parentheses on positive terms so grouped
+    forms like ``((a + b) - 1)`` and ``(a + (b - 1))`` flatten identically to
+    ``a + b - 1``.
+    """
+    cur = _strip_outer_parens(expr)
+    if not cur:
+        return []
+    raw_terms: list[tuple[str, str]] = []
+    depth_paren = 0
+    depth_bracket = 0
+    depth_brace = 0
+    depth_angle = 0
+    sign = "+"
+    start = 0
+    i = 0
+    n = len(cur)
+    while i < n:
+        ch = cur[i]
+        if ch == "(":
+            depth_paren += 1
+        elif ch == ")":
+            depth_paren = max(0, depth_paren - 1)
+        elif ch == "[":
+            depth_bracket += 1
+        elif ch == "]":
+            depth_bracket = max(0, depth_bracket - 1)
+        elif ch == "{":
+            depth_brace += 1
+        elif ch == "}":
+            depth_brace = max(0, depth_brace - 1)
+        elif ch == "<":
+            depth_angle += 1
+        elif ch == ">":
+            if i > 0 and cur[i - 1] == "-":
+                i += 1
+                continue
+            depth_angle = max(0, depth_angle - 1)
+        elif (
+            ch in {"+", "-"}
+            and depth_paren == 0
+            and depth_bracket == 0
+            and depth_brace == 0
+            and depth_angle == 0
+        ):
+            # Ignore ->, ++, --, and unary signs at the start of a term.
+            if ch == "-" and i + 1 < n and cur[i + 1] == ">":
+                i += 2
+                continue
+            if i + 1 < n and cur[i + 1] == ch:
+                i += 2
+                continue
+            piece = cur[start:i].strip()
+            if piece:
+                raw_terms.append((sign, piece))
+                sign = ch
+                start = i + 1
+        i += 1
+    tail = cur[start:].strip()
+    if tail:
+        raw_terms.append((sign, tail))
+
+    flattened: list[tuple[str, str]] = []
+    for term_sign, piece in raw_terms:
+        stripped = _strip_outer_parens(piece)
+        if term_sign == "+" and stripped != piece:
+            flattened.extend(_flatten_additive_terms(stripped))
+        else:
+            flattened.append((term_sign, stripped))
+    return flattened
+
+
+def _extract_divisor_expr(clean_code: str, start: int) -> str:
+    """Read the primary/postfix/cast divisor operand starting after ``/``."""
+    n = len(clean_code)
+    i = start
+    while i < n and clean_code[i].isspace():
+        i += 1
+    if i >= n:
+        return ""
+    expr_start = i
+
+    # Consume an optional cast prefix such as `static_cast<std::int64_t>` or `std::size_t`.
+    cast_prefix = DIVISOR_CAST_PREFIX_RE.match(clean_code[i:])
+    if cast_prefix is not None:
+        after_prefix = i + cast_prefix.end()
+        if after_prefix < n and clean_code[after_prefix] in {"(", "{"}:
+            i = after_prefix
+
+    def _consume_balanced(pos: int, open_ch: str, close_ch: str) -> int:
+        depth = 0
+        while pos < n:
+            if clean_code[pos] == open_ch:
+                depth += 1
+            elif clean_code[pos] == close_ch:
+                depth -= 1
+                if depth == 0:
+                    return pos + 1
+            pos += 1
+        return pos
+
+    if i < n and clean_code[i] == "(":
+        i = _consume_balanced(i, "(", ")")
+    elif i < n and clean_code[i] == "{":
+        i = _consume_balanced(i, "{", "}")
+    else:
+        while i < n and (clean_code[i].isalnum() or clean_code[i] in {"_", ":"}):
+            i += 1
+
+    # Consume postfix member access, calls, and subscripts (`a.b()->c[0]`).
+    while i < n:
+        if clean_code[i] == ".":
+            i += 1
+            while i < n and (clean_code[i].isalnum() or clean_code[i] == "_"):
+                i += 1
+        elif clean_code[i : i + 2] == "->":
+            i += 2
+            while i < n and (clean_code[i].isalnum() or clean_code[i] == "_"):
+                i += 1
+        elif clean_code[i] == "(":
+            i = _consume_balanced(i, "(", ")")
+        elif clean_code[i] == "[":
+            i = _consume_balanced(i, "[", "]")
+        elif clean_code[i] == "{":
+            i = _consume_balanced(i, "{", "}")
+        else:
+            break
+
+    return clean_code[expr_start:i].strip()
+
+
 def find_hand_rolled_ceil_div_lines(clean_code: str) -> list[int]:
     """Return 1-based line numbers of hand-rolled ``(a + b - 1) / b`` expressions.
 
-    Uses a balanced-parenthesis scan over comment- and literal-stripped code so
-    nested casts/calls (``(static_cast<std::int64_t>(n) + g - 1) / g``),
-    redundant outer parentheses (``((a + b - 1)) / b``), parenthesized ones
-    (``(a + b - (1)) / b``), and multi-line expressions are detected in O(N).
+    Normalizes grouping parentheses (``((a + b) - 1) / b``, ``((a + b - 1)) / b``,
+    ``(a + b - (1)) / b``) and verifies that a positive addend matches the
+    divisor after ``/`` so non-ceil expressions like
+    ``(offset + length - 1) / page_size`` are not flagged.
     """
     matched_lines: list[int] = []
-    # Each entry: [open_index, open_line, has_top_level_plus, is_single_expr]
-    stack: list[list[int | bool]] = []
+    stack: list[_ParenFrame] = []
     line = 1
     i = 0
     n = len(clean_code)
@@ -403,802 +486,45 @@ def find_hand_rolled_ceil_div_lines(clean_code: str) -> list[int]:
             i += 1
             continue
         if ch == "(":
-            stack.append([i, line, False, True])
+            stack.append(_ParenFrame(open_index=i, open_line=line))
         elif ch in {",", ";"} and stack:
-            stack[-1][3] = False
-        elif ch == "+" and stack:
-            prev_ch = clean_code[i - 1] if i > 0 else ""
-            next_ch = clean_code[i + 1] if i + 1 < n else ""
-            if prev_ch != "+" and next_ch not in {"+", "="}:
-                stack[-1][2] = True
+            stack[-1].is_single_expr = False
         elif ch == ")" and stack:
-            open_idx, open_line, has_plus, is_single_expr = stack.pop()
-            if has_plus and is_single_expr:
-                inner = clean_code[int(open_idx) + 1 : i]
-                if CEIL_DIV_MINUS_ONE_RE.search(inner):
-                    j = i + 1
-                    outer_idx = len(stack) - 1
-                    prev_open = int(open_idx)
-                    # Unwrap redundant outer parentheses like ((a + b - 1)) / b.
-                    while True:
-                        while j < n and clean_code[j].isspace():
-                            j += 1
-                        if (
-                            j < n
-                            and clean_code[j] == ")"
-                            and outer_idx >= 0
-                            and clean_code[
-                                int(stack[outer_idx][0]) + 1 : prev_open
-                            ].strip()
-                            == ""
-                        ):
-                            prev_open = int(stack[outer_idx][0])
-                            outer_idx -= 1
-                            j += 1
-                            continue
-                        break
-                    if j < n and clean_code[j] == "/":
-                        matched_lines.append(int(open_line))
+            frame = stack.pop()
+            if not frame.is_single_expr:
+                i += 1
+                continue
+            j = i + 1
+            while j < n and clean_code[j].isspace():
+                j += 1
+            if j >= n or clean_code[j] != "/" or clean_code[j : j + 2] == "/=":
+                i += 1
+                continue
+            divisor = _extract_divisor_expr(clean_code, j + 1)
+            norm_divisor = _normalize_operand(divisor)
+            if not norm_divisor:
+                i += 1
+                continue
+            inner = clean_code[frame.open_index + 1 : i]
+            terms = _flatten_additive_terms(inner)
+            if len(terms) < 3:
+                i += 1
+                continue
+            has_minus_one = any(
+                sign == "-" and ONE_LITERAL_RE.match(_normalize_operand(term))
+                for sign, term in terms
+            )
+            if not has_minus_one:
+                i += 1
+                continue
+            positive_addends = {
+                _normalize_operand(term) for sign, term in terms if sign == "+"
+            }
+            if norm_divisor in positive_addends:
+                matched_lines.append(frame.open_line)
         i += 1
 
     return matched_lines
-
-
-def _scan_template_args(text: str, open_angle: int) -> tuple[str, int] | None:
-    """Return ``(first_template_arg, close_angle_index)`` for ``<...>``."""
-    angle_depth = 0
-    paren_depth = 0
-    bracket_depth = 0
-    first_arg_end: int | None = None
-    i = open_angle
-    n = len(text)
-    while i < n:
-        ch = text[i]
-        if ch == "(":
-            paren_depth += 1
-        elif ch == ")":
-            paren_depth = max(0, paren_depth - 1)
-        elif ch == "[":
-            bracket_depth += 1
-        elif ch == "]":
-            bracket_depth = max(0, bracket_depth - 1)
-        elif ch == "<":
-            if paren_depth == 0 and bracket_depth == 0:
-                angle_depth += 1
-        elif ch == ">":
-            if paren_depth == 0 and bracket_depth == 0:
-                angle_depth -= 1
-                if angle_depth == 0:
-                    end_first = first_arg_end if first_arg_end is not None else i
-                    return text[open_angle + 1 : end_first], i
-        elif (
-            ch == ","
-            and angle_depth == 1
-            and paren_depth == 0
-            and bracket_depth == 0
-            and first_arg_end is None
-        ):
-            first_arg_end = i
-        elif ch in {";", "{", "}"}:
-            return None
-        i += 1
-    return None
-
-
-def _enclosing_template_depth(text: str, pos: int) -> int:
-    """Count unmatched ``<`` opening brackets before ``pos`` in the same decl."""
-    depth = 0
-    paren_depth = 0
-    bracket_depth = 0
-    i = pos - 1
-    while i >= 0:
-        ch = text[i]
-        if ch in {";", "{", "}", "="}:
-            break
-        if ch == ")":
-            paren_depth += 1
-        elif ch == "(":
-            if paren_depth == 0:
-                break
-            paren_depth -= 1
-        elif ch == "]":
-            bracket_depth += 1
-        elif ch == "[":
-            if bracket_depth == 0:
-                break
-            bracket_depth -= 1
-        elif paren_depth == 0 and bracket_depth == 0:
-            if ch == ">":
-                if i > 0 and text[i - 1] == "-":
-                    i -= 2
-                    continue
-                depth -= 1
-            elif ch == "<":
-                depth += 1
-        i -= 1
-    return max(0, depth)
-
-
-def _advance_past_enclosing_angles(text: str, pos: int, depth: int) -> int | None:
-    """Advance from ``pos`` past ``depth`` unmatched ``>`` template closings."""
-    remaining = depth
-    paren_depth = 0
-    bracket_depth = 0
-    i = pos
-    n = len(text)
-    while i < n and remaining > 0:
-        ch = text[i]
-        if ch == "(":
-            paren_depth += 1
-        elif ch == ")":
-            paren_depth = max(0, paren_depth - 1)
-        elif ch == "[":
-            bracket_depth += 1
-        elif ch == "]":
-            bracket_depth = max(0, bracket_depth - 1)
-        elif paren_depth == 0 and bracket_depth == 0:
-            if ch == "<":
-                remaining += 1
-            elif ch == ">":
-                remaining -= 1
-                if remaining == 0:
-                    return i
-        elif ch in {";", "{", "}"}:
-            return None
-        i += 1
-    return None
-
-
-def _decl_prefix_before(text: str, pos: int) -> str:
-    i = pos - 1
-    while i >= 0 and text[i] not in {";", "{", "}", "\n"}:
-        i -= 1
-    return text[i + 1 : pos]
-
-
-def _extract_declared_name(text: str, after_type_pos: int) -> str | None:
-    match = IDENT_DECL_RE.match(text[after_type_pos:])
-    if match is None:
-        return None
-    name = match.group(1)
-    if name in CPP_KEYWORDS:
-        return None
-    return name
-
-
-def _build_brace_tree(
-    clean_code: str,
-) -> tuple[list[int], dict[int, bool], dict[int, int]]:
-    """Precompute open-brace parents, class/struct flags, and matching close braces."""
-    parent: dict[int, int] = {}
-    is_class_scope: dict[int, bool] = {}
-    close_of: dict[int, int] = {}
-    stack: list[int] = []
-    seg_start = 0
-    for i, ch in enumerate(clean_code):
-        if ch == "{":
-            raw_before = clean_code[seg_start:i]
-            split_idx = max(raw_before.rfind(";"), raw_before.rfind("}"))
-            header = raw_before[split_idx + 1 :] if split_idx >= 0 else raw_before
-            parent[i] = stack[-1] if stack else -1
-            is_class_scope[i] = CLASS_OR_STRUCT_HEADER_RE.search(header) is not None
-            stack.append(i)
-            seg_start = i + 1
-        elif ch == "}":
-            if stack:
-                open_pos = stack.pop()
-                close_of[open_pos] = i
-            seg_start = i + 1
-    open_braces_sorted = sorted(parent.keys())
-    return open_braces_sorted, is_class_scope, close_of
-
-
-def _scope_path_at(
-    pos: int, open_braces_sorted: list[int], close_of: dict[int, int]
-) -> tuple[int, ...]:
-    """Return tuple of enclosing ``{`` positions active at ``pos``."""
-    active: list[int] = []
-    for ob in open_braces_sorted:
-        if ob >= pos:
-            break
-        cb = close_of.get(ob)
-        if cb is None or pos < cb:
-            active.append(ob)
-    return tuple(active)
-
-
-def _decl_in_scope(
-    decl_pos: int,
-    decl_path: tuple[int, ...],
-    use_pos: int,
-    use_path: tuple[int, ...],
-    is_class_scope: dict[int, bool],
-) -> bool:
-    """Return True if a declaration at ``decl_pos`` is lexically visible at ``use_pos``."""
-    if len(decl_path) > len(use_path) or use_path[: len(decl_path)] != decl_path:
-        return False
-    if decl_pos < use_pos:
-        return True
-    # C++ class/struct members declared after inline methods are still visible
-    # throughout the enclosing class body.
-    return bool(decl_path) and is_class_scope.get(decl_path[-1], False)
-
-
-@dataclass(frozen=True)
-class _PtrContainerDecl:
-    name: str
-    nesting_depth: int
-    pos: int
-    scope_path: tuple[int, ...]
-
-
-def extract_pointer_unordered_decls(
-    clean_code: str,
-    open_braces_sorted: list[int],
-    close_of: dict[int, int],
-) -> list[_PtrContainerDecl]:
-    """Return scoped declarations for pointer-keyed unordered containers.
-
-    ``nesting_depth`` counts how many outer template layers wrap the
-    pointer-keyed ``unordered_{map,set}`` (0 for ``unordered_set<Node*>``,
-    1 for ``array<unordered_set<Node*>, N>``, 2 for
-    ``array<array<unordered_set<Node*>, M>, N>``).
-    """
-    decls: list[_PtrContainerDecl] = []
-    # alias name -> nesting_depth
-    aliases: dict[str, int] = {}
-
-    for match in UNORDERED_START_RE.finditer(clean_code):
-        open_angle = match.end() - 1
-        scanned = _scan_template_args(clean_code, open_angle)
-        if scanned is None:
-            continue
-        first_arg, close_angle = scanned
-        # Only pointer-keyed containers have heap-address-dependent hash order.
-        if "*" not in first_arg:
-            continue
-
-        outer_depth = _enclosing_template_depth(clean_code, match.start())
-        if outer_depth > 0:
-            outer_close = _advance_past_enclosing_angles(
-                clean_code, close_angle + 1, outer_depth
-            )
-            if outer_close is None:
-                continue
-            prefix = _decl_prefix_before(clean_code, match.start())
-            using_match = re.search(r"\busing\s+([A-Za-z_][A-Za-z0-9_]*)\s*=", prefix)
-            if using_match is not None:
-                aliases[using_match.group(1)] = outer_depth
-            else:
-                name = _extract_declared_name(clean_code, outer_close + 1)
-                if name is not None:
-                    decls.append(
-                        _PtrContainerDecl(
-                            name=name,
-                            nesting_depth=outer_depth,
-                            pos=match.start(),
-                            scope_path=_scope_path_at(
-                                match.start(), open_braces_sorted, close_of
-                            ),
-                        )
-                    )
-        else:
-            prefix = _decl_prefix_before(clean_code, match.start())
-            using_match = USING_ALIAS_RE.search(prefix)
-            if using_match is not None:
-                aliases[using_match.group(1)] = 0
-            else:
-                name = _extract_declared_name(clean_code, close_angle + 1)
-                if name is not None:
-                    decls.append(
-                        _PtrContainerDecl(
-                            name=name,
-                            nesting_depth=0,
-                            pos=match.start(),
-                            scope_path=_scope_path_at(
-                                match.start(), open_braces_sorted, close_of
-                            ),
-                        )
-                    )
-
-    for alias, depth in sorted(aliases.items()):
-        alias_decl_re = re.compile(
-            rf"(?<!using\s)\b(?:const\s+)?{re.escape(alias)}"
-            r"(?:\s*(?:const|volatile|&{1,2}|\*))*\s+([A-Za-z_][A-Za-z0-9_]*)\b"
-        )
-        for m in alias_decl_re.finditer(clean_code):
-            before = _decl_prefix_before(clean_code, m.start())
-            if re.search(rf"\busing\s+{re.escape(alias)}\s*$", before):
-                continue
-            name = m.group(1)
-            if name not in CPP_KEYWORDS:
-                decls.append(
-                    _PtrContainerDecl(
-                        name=name,
-                        nesting_depth=depth,
-                        pos=m.start(),
-                        scope_path=_scope_path_at(
-                            m.start(), open_braces_sorted, close_of
-                        ),
-                    )
-                )
-
-    return decls
-
-
-def _split_top_level(expr: str, sep: str) -> list[str]:
-    parts: list[str] = []
-    depth_paren = 0
-    depth_bracket = 0
-    depth_angle = 0
-    start = 0
-    i = 0
-    n = len(expr)
-    while i < n:
-        ch = expr[i]
-        if ch == "(":
-            depth_paren += 1
-        elif ch == ")":
-            depth_paren = max(0, depth_paren - 1)
-        elif ch == "[":
-            depth_bracket += 1
-        elif ch == "]":
-            depth_bracket = max(0, depth_bracket - 1)
-        elif ch == "<":
-            depth_angle += 1
-        elif ch == ">":
-            if i > 0 and expr[i - 1] == "-":
-                i += 1
-                continue
-            depth_angle = max(0, depth_angle - 1)
-        elif ch == sep and depth_paren == 0 and depth_bracket == 0 and depth_angle == 0:
-            if sep == "|" and (
-                (i + 1 < n and expr[i + 1] == "|") or (i > 0 and expr[i - 1] == "|")
-            ):
-                i += 1
-                continue
-            parts.append(expr[start:i])
-            start = i + 1
-        i += 1
-    parts.append(expr[start:])
-    return parts
-
-
-def _unwrap_range_expr(expr: str) -> str:
-    """Strip view/const wrappers, pipes, outer parens, and pointer derefs."""
-    cur = expr.strip()
-    while True:
-        prev = cur
-        # C++20 range adaptor pipe: `map | std::views::keys`.
-        pipe_parts = _split_top_level(cur, "|")
-        if len(pipe_parts) > 1:
-            cur = pipe_parts[0].strip()
-        # Outer parentheses.
-        if cur.startswith("(") and cur.endswith(")"):
-            depth = 0
-            wraps_whole = True
-            for idx, ch in enumerate(cur):
-                if ch == "(":
-                    depth += 1
-                elif ch == ")":
-                    depth -= 1
-                    if depth == 0 and idx != len(cur) - 1:
-                        wraps_whole = False
-                        break
-            if wraps_whole:
-                cur = cur[1:-1].strip()
-        # Functional view/const wrappers: std::views::keys(map), std::as_const(map).
-        view_match = RANGE_VIEW_CALL_RE.match(cur)
-        if view_match is not None:
-            cur = view_match.group(1).strip()
-        # Leading pointer dereference: *map.
-        if cur.startswith("*"):
-            cur = cur[1:].strip()
-        if cur == prev:
-            break
-    # Strip member prefixes: this->map, state.map, ptr->map.
-    cur = MEMBER_PREFIX_RE.sub("", cur).strip()
-    return cur
-
-
-def _extract_range_for_parts(for_header: str) -> tuple[str, str] | None:
-    """Return ``(loop_var_decl, range_expr)`` for a C++ range-based ``for`` header."""
-    # Ignore any C++20 init-statement before the last top-level semicolon.
-    semi_parts = _split_top_level(for_header, ";")
-    if len(semi_parts) >= 3:
-        # Classic 3-clause for (init; cond; step).
-        return None
-    clause = semi_parts[-1]
-    depth_paren = 0
-    depth_bracket = 0
-    depth_angle = 0
-    colon_pos: int | None = None
-    i = 0
-    n = len(clause)
-    while i < n:
-        ch = clause[i]
-        if ch == "(":
-            depth_paren += 1
-        elif ch == ")":
-            depth_paren = max(0, depth_paren - 1)
-        elif ch == "[":
-            depth_bracket += 1
-        elif ch == "]":
-            depth_bracket = max(0, depth_bracket - 1)
-        elif ch == "<":
-            depth_angle += 1
-        elif ch == ">":
-            if i > 0 and clause[i - 1] == "-":
-                i += 1
-                continue
-            depth_angle = max(0, depth_angle - 1)
-        elif ch == ":" and depth_paren == 0 and depth_bracket == 0 and depth_angle == 0:
-            if (i + 1 < n and clause[i + 1] == ":") or (i > 0 and clause[i - 1] == ":"):
-                i += 1
-                continue
-            colon_pos = i
-            break
-        i += 1
-    if colon_pos is None:
-        return None
-    return clause[:colon_pos].strip(), clause[colon_pos + 1 :].strip()
-
-
-def _count_subscripts(subscript_tail: str) -> int:
-    """Count top-level ``[...]`` or ``.at(...)`` indexing operations."""
-    count = 0
-    i = 0
-    n = len(subscript_tail)
-    while i < n:
-        ch = subscript_tail[i]
-        if ch.isspace():
-            i += 1
-            continue
-        if ch == "[":
-            depth = 0
-            while i < n:
-                if subscript_tail[i] == "[":
-                    depth += 1
-                elif subscript_tail[i] == "]":
-                    depth -= 1
-                    if depth == 0:
-                        count += 1
-                        i += 1
-                        break
-                i += 1
-            continue
-        if subscript_tail.startswith(".at", i):
-            open_p = subscript_tail.find("(", i + 3)
-            if open_p < 0:
-                break
-            depth = 0
-            i = open_p
-            while i < n:
-                if subscript_tail[i] == "(":
-                    depth += 1
-                elif subscript_tail[i] == ")":
-                    depth -= 1
-                    if depth == 0:
-                        count += 1
-                        i += 1
-                        break
-                i += 1
-            continue
-        break
-    return count
-
-
-def _resolve_target_var(
-    target: str,
-    use_pos: int,
-    use_path: tuple[int, ...],
-    decls: list[_PtrContainerDecl],
-    is_class_scope: dict[int, bool],
-) -> tuple[str, int] | None:
-    """Return ``(var_name, effective_depth)`` if ``target`` refers to a tracked container."""
-    var_name: str | None = None
-    subscripts = 0
-    if SIMPLE_IDENT_RE.match(target):
-        var_name = target
-    else:
-        sub_match = SUBSCRIPT_GROUP_RE.match(target)
-        if sub_match is not None:
-            var_name = sub_match.group(1)
-            subscripts = _count_subscripts(sub_match.group(2))
-    if var_name is None:
-        return None
-
-    best: _PtrContainerDecl | None = None
-    for decl in decls:
-        if decl.name != var_name:
-            continue
-        if not _decl_in_scope(
-            decl.pos, decl.scope_path, use_pos, use_path, is_class_scope
-        ):
-            continue
-        if best is None or len(decl.scope_path) >= len(best.scope_path):
-            best = decl
-    if best is None:
-        return None
-    effective_depth = best.nesting_depth - subscripts
-    if effective_depth < 0:
-        return None
-    return var_name, effective_depth
-
-
-def find_pointer_unordered_iterations(
-    clean_code: str,
-    raw_lines: list[str],
-    decls: list[_PtrContainerDecl],
-    open_braces_sorted: list[int],
-    is_class_scope: dict[int, bool],
-    close_of: dict[int, int],
-) -> list[tuple[int, str]]:
-    """Return ``(line, var_name)`` for unannotated pointer-unordered range-fors."""
-    if not decls:
-        return []
-    active_decls = list(decls)
-    hits: list[tuple[int, str]] = []
-    n = len(clean_code)
-    for match in FOR_START_RE.finditer(clean_code):
-        open_paren = match.end() - 1
-        depth = 0
-        close_paren: int | None = None
-        i = open_paren
-        while i < n:
-            ch = clean_code[i]
-            if ch == "(":
-                depth += 1
-            elif ch == ")":
-                depth -= 1
-                if depth == 0:
-                    close_paren = i
-                    break
-            i += 1
-        if close_paren is None:
-            continue
-        parts = _extract_range_for_parts(clean_code[open_paren + 1 : close_paren])
-        if parts is None:
-            continue
-        loop_decl, range_expr = parts
-        if not range_expr:
-            continue
-        target = _unwrap_range_expr(range_expr)
-        for_path = _scope_path_at(match.start(), open_braces_sorted, close_of)
-        resolved = _resolve_target_var(
-            target, match.start(), for_path, active_decls, is_class_scope
-        )
-        if resolved is None:
-            continue
-        matched_var, effective_depth = resolved
-        if effective_depth > 0:
-            # Iterating an outer container (e.g. `for (auto& level : levels)`
-            # where `levels` has depth 1, or `for (auto& row : aged_)` where
-            # `aged_` has depth 2) binds the loop variable at depth - 1 inside
-            # the loop's body.
-            elem_match = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\s*$", loop_decl)
-            if elem_match is not None and elem_match.group(1) not in CPP_KEYWORDS:
-                j = close_paren + 1
-                while j < n and clean_code[j].isspace():
-                    j += 1
-                if j < n and clean_code[j] == "{":
-                    body_path = (*for_path, j)
-                    active_decls.append(
-                        _PtrContainerDecl(
-                            name=elem_match.group(1),
-                            nesting_depth=effective_depth - 1,
-                            pos=match.start(),
-                            scope_path=body_path,
-                        )
-                    )
-            continue
-
-        lineno = _line_number_at(clean_code, match.start())
-        raw_line = raw_lines[lineno - 1]
-        prev_raw = raw_lines[lineno - 2] if lineno >= 2 else ""
-        if (
-            "ORDER_INDEPENDENT:" not in raw_line
-            and "ORDER_INDEPENDENT:" not in prev_raw
-        ):
-            hits.append((lineno, matched_var))
-    return hits
-
-
-def _enclosing_scope_texts(clean_code: str, pos: int) -> list[str]:
-    """Return text chunks lexically in scope at ``pos``, innermost last.
-
-    Closed sibling ``{ ... }`` bodies (and their preceding ``(...)`` headers)
-    are excluded so declarations from earlier functions or sibling blocks never
-    bleed into ``pos``.
-    """
-    # Stack frames: [header_text, own_body_fragments]
-    stack: list[tuple[str, list[str]]] = [("", [])]
-    seg_start = 0
-    i = 0
-    while i < pos:
-        ch = clean_code[i]
-        if ch == "{":
-            raw_before = clean_code[seg_start:i]
-            # Split raw_before into statements belonging to the parent scope and
-            # the header of this new block (after the last `;` or `}` in it).
-            split_idx = max(raw_before.rfind(";"), raw_before.rfind("}"))
-            if split_idx >= 0:
-                stack[-1][1].append(raw_before[: split_idx + 1])
-                header = raw_before[split_idx + 1 :]
-            else:
-                header = raw_before
-            stack.append((header, []))
-            seg_start = i + 1
-        elif ch == "}":
-            if len(stack) > 1:
-                stack.pop()
-            seg_start = i + 1
-        i += 1
-    stack[-1][1].append(clean_code[seg_start:pos])
-
-    chunks: list[str] = []
-    for header, body_parts in stack:
-        if header.strip():
-            chunks.append(header)
-        body = "".join(body_parts)
-        if body.strip():
-            chunks.append(body)
-    return chunks
-
-
-def _is_const_request_receiver(clean_code: str, call_pos: int) -> bool:
-    """Return True if the call's receiver is lexically a ``const Request*`` or ``const Request&``."""
-    prefix = clean_code[:call_pos]
-    recv_match = RECEIVER_IDENT_RE.search(prefix)
-    if recv_match is None:
-        return False
-    receiver = recv_match.group(1)
-    # Match any declaration of `receiver` (including `auto& receiver`,
-    # `const auto& receiver`, `Request* receiver`, `const Request* receiver`)
-    # so inner shadowing bindings override outer `const Request*` declarations.
-    any_decl_re = re.compile(
-        rf"(?:^|[;,(]\s*)" rf"([^;,(]*?)\b{re.escape(receiver)}\b\s*(?:[=;,):{{])"
-    )
-    const_state: bool | None = None
-    for chunk in _enclosing_scope_texts(clean_code, call_pos):
-        for m in any_decl_re.finditer(chunk):
-            decl_head = m.group(1).strip()
-            if not decl_head or decl_head.startswith(("return", "if", "while")):
-                continue
-            full_decl = f"{decl_head} {receiver}"
-            if CONST_REQUEST_DECL_RE.search(full_decl):
-                const_state = True
-            elif re.search(r"\b(?:auto|Request|unique_ptr|shared_ptr)\b", decl_head):
-                const_state = False
-    return const_state is True
-
-
-def _extract_statement_prefix(clean_code: str, call_pos: int) -> str:
-    """Return the multi-line statement prefix before ``call_pos``."""
-    paren_depth = 0
-    bracket_depth = 0
-    i = call_pos - 1
-    while i >= 0:
-        ch = clean_code[i]
-        if ch == ")":
-            paren_depth += 1
-        elif ch == "(":
-            if paren_depth == 0:
-                return clean_code[i + 1 : call_pos]
-            paren_depth -= 1
-        elif ch == "]":
-            bracket_depth += 1
-        elif ch == "[":
-            if bracket_depth == 0:
-                return clean_code[i + 1 : call_pos]
-            bracket_depth -= 1
-        elif paren_depth == 0 and bracket_depth == 0 and ch in {";", "{", "}"}:
-            return clean_code[i + 1 : call_pos]
-        i -= 1
-    return clean_code[:call_pos]
-
-
-def _find_top_level_assignment_lhs(stmt_prefix: str) -> str | None:
-    """Return LHS text before a top-level ``=`` in ``stmt_prefix``, or None."""
-    paren_depth = 0
-    bracket_depth = 0
-    angle_depth = 0
-    n = len(stmt_prefix)
-    for i, ch in enumerate(stmt_prefix):
-        if ch == "(":
-            paren_depth += 1
-        elif ch == ")":
-            paren_depth = max(0, paren_depth - 1)
-        elif ch == "[":
-            bracket_depth += 1
-        elif ch == "]":
-            bracket_depth = max(0, bracket_depth - 1)
-        elif ch == "<":
-            angle_depth += 1
-        elif ch == ">":
-            if i > 0 and stmt_prefix[i - 1] == "-":
-                continue
-            angle_depth = max(0, angle_depth - 1)
-        elif ch == "=" and paren_depth == 0 and bracket_depth == 0 and angle_depth == 0:
-            prev_ch = stmt_prefix[i - 1] if i > 0 else ""
-            next_ch = stmt_prefix[i + 1] if i + 1 < n else ""
-            if prev_ch not in {"=", "!", "<", ">"} and next_ch != "=":
-                return stmt_prefix[:i].strip()
-    return None
-
-
-def _is_const_pointee_or_ref_lhs(lhs: str) -> bool:
-    """Return True for ``const T*``, ``T const*``, ``const T&``, ``T const&``.
-
-    Rejects ``const auto p`` (which deduces ``T* const``, still mutable!).
-    """
-    ptr_or_ref = max(lhs.rfind("*"), lhs.rfind("&"))
-    if ptr_or_ref < 0:
-        return False
-    before_sigil = lhs[:ptr_or_ref]
-    return re.search(r"\bconst\b", before_sigil) is not None
-
-
-def _call_ends_with_member_deref(
-    clean_code: str, call_pos: int, is_get_if: bool
-) -> bool:
-    """Return True if ``GetIf<...>()`` or ``AdmissionResourcesPtr()`` is followed by ``->``."""
-    i = call_pos
-    n = len(clean_code)
-    if is_get_if:
-        open_angle = clean_code.find("<", i)
-        if open_angle < 0:
-            return False
-        scanned = _scan_template_args(clean_code, open_angle)
-        if scanned is None:
-            return False
-        i = scanned[1] + 1
-    open_paren = clean_code.find("(", i)
-    if open_paren < 0:
-        return False
-    depth = 0
-    close_paren: int | None = None
-    while open_paren < n:
-        ch = clean_code[open_paren]
-        if ch == "(":
-            depth += 1
-        elif ch == ")":
-            depth -= 1
-            if depth == 0:
-                close_paren = open_paren
-                break
-        open_paren += 1
-    if close_paren is None:
-        return False
-    j = close_paren + 1
-    while j < n and clean_code[j].isspace():
-        j += 1
-    return clean_code[j : j + 2] == "->"
-
-
-def find_request_mutable_escapes(clean_code: str) -> list[tuple[int, str]]:
-    """Return ``(line, symbol)`` for mutable ``GetIf`` / ``AdmissionResourcesPtr`` calls."""
-    hits: list[tuple[int, str]] = []
-    for match in REQUEST_ESCAPE_CALL_RE.finditer(clean_code):
-        call_pos = match.start()
-        is_get_if = match.group(1).startswith("GetIf")
-        symbol = "GetIf-non-const" if is_get_if else "AdmissionResourcesPtr"
-
-        if _is_const_request_receiver(clean_code, call_pos):
-            continue
-
-        stmt_prefix = _extract_statement_prefix(clean_code, call_pos)
-        lhs = _find_top_level_assignment_lhs(stmt_prefix)
-        if lhs is not None:
-            if _is_const_pointee_or_ref_lhs(lhs):
-                continue
-            if _call_ends_with_member_deref(
-                clean_code, call_pos, is_get_if
-            ) and EXPLICIT_CONST_SCALAR_DECL_RE.match(lhs):
-                continue
-
-        hits.append((_line_number_at(clean_code, call_pos), symbol))
-    return hits
 
 
 def scan_csrc(csrc_root: Path) -> list[Finding]:
@@ -1214,63 +540,74 @@ def scan_csrc(csrc_root: Path) -> list[Finding]:
         src_layer = classify_layer(rel_path)
         raw_lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
         code_lines = strip_line_comments(raw_lines)
-        code_text = "\n".join(code_lines)
-        clean_code = blank_string_and_char_literals(code_text)
+        clean_code = blank_string_and_char_literals("\n".join(code_lines))
 
         # Rule 1: strict unidirectional layer DAG + BoundaryTree match guard.
-        for lineno, (raw_line, code_line) in enumerate(
-            zip(raw_lines, code_lines), start=1
-        ):
-            inc_match = INCLUDE_RE.match(code_line)
-            if inc_match is None:
-                continue
-            include_rel = resolve_quote_include(inc_match.group(1), path, csrc_root)
-            if include_rel is None:
-                continue
-            snippet = raw_line.strip()
-            if (
-                rel_path == "cache/prefix/prefix_matcher.h"
-                and include_rel == "cache/prefix/boundary_tree.h"
-            ):
-                findings.append(
-                    Finding(
-                        rule="layer-include",
-                        rel_path=rel_path,
-                        line=lineno,
-                        symbol=include_rel,
-                        snippet=snippet,
-                        guidance=(
-                            "Prefix matching must never read BoundaryTree "
-                            "(see csrc/cache/prefix/boundary_tree.h). "
-                            "Query the flat PrefixCacheIndex instead."
-                        ),
-                    )
+        allowed = ALLOWED_LAYER_DEPS.get(src_layer)
+        if allowed is None:
+            findings.append(
+                Finding(
+                    rule="layer-include",
+                    rel_path=rel_path,
+                    line=1,
+                    symbol=src_layer,
+                    snippet=raw_lines[0].strip() if raw_lines else "",
+                    guidance=(
+                        f"Layer '{src_layer}' is not registered in ALLOWED_LAYER_DEPS. "
+                        "Add it to tokenspeed-scheduler/tests/check_cpp_architecture.py "
+                        "with its allowed outgoing layer edges."
+                    ),
                 )
-                continue
-            dst_layer = classify_layer(include_rel)
-            allowed = ALLOWED_LAYER_DEPS.get(src_layer)
-            if (
-                dst_layer != src_layer
-                and allowed is not None
-                and dst_layer not in allowed
+            )
+        else:
+            for lineno, (raw_line, code_line) in enumerate(
+                zip(raw_lines, code_lines), start=1
             ):
-                allowed_list = ", ".join(sorted(allowed)) or "(none)"
-                findings.append(
-                    Finding(
-                        rule="layer-include",
-                        rel_path=rel_path,
-                        line=lineno,
-                        symbol=include_rel,
-                        snippet=snippet,
-                        guidance=(
-                            f"Layer '{src_layer}' may not depend on "
-                            f"'{dst_layer}' (allowed: {allowed_list}). "
-                            "Move shared pure types/constants down to "
-                            "cache/core/ or core/, or invert control via "
-                            "an explicit interface."
-                        ),
+                inc_match = INCLUDE_RE.match(code_line)
+                if inc_match is None:
+                    continue
+                include_rel = resolve_quote_include(inc_match.group(1), path, csrc_root)
+                if include_rel is None:
+                    continue
+                snippet = raw_line.strip()
+                if (
+                    rel_path == "cache/prefix/prefix_matcher.h"
+                    and include_rel == "cache/prefix/boundary_tree.h"
+                ):
+                    findings.append(
+                        Finding(
+                            rule="layer-include",
+                            rel_path=rel_path,
+                            line=lineno,
+                            symbol=include_rel,
+                            snippet=snippet,
+                            guidance=(
+                                "Prefix matching must never read BoundaryTree "
+                                "(see csrc/cache/prefix/boundary_tree.h). "
+                                "Query the flat PrefixCacheIndex instead."
+                            ),
+                        )
                     )
-                )
+                    continue
+                dst_layer = classify_layer(include_rel)
+                if dst_layer != src_layer and dst_layer not in allowed:
+                    allowed_list = ", ".join(sorted(allowed)) or "(none)"
+                    findings.append(
+                        Finding(
+                            rule="layer-include",
+                            rel_path=rel_path,
+                            line=lineno,
+                            symbol=include_rel,
+                            snippet=snippet,
+                            guidance=(
+                                f"Layer '{src_layer}' may not depend on "
+                                f"'{dst_layer}' (allowed: {allowed_list}). "
+                                "Move shared pure types/constants down to "
+                                "cache/core/ or core/, or invert control via "
+                                "an explicit interface."
+                            ),
+                        )
+                    )
 
         # Rule 2: forbid hand-rolled (a + b - 1) / b outside utils.h.
         if rel_path != "utils.h":
@@ -1287,66 +624,6 @@ def scan_csrc(csrc_root: Path) -> list[Finding]:
                             "near INT32_MAX / INT64_MAX. Use `CeilDiv(a, b)` from "
                             "csrc/utils.h."
                         ),
-                    )
-                )
-
-        # Rule 3: guard range-for over pointer-keyed unordered containers.
-        open_braces_sorted, is_class_scope, close_of = _build_brace_tree(clean_code)
-        ptr_decls = extract_pointer_unordered_decls(
-            clean_code, open_braces_sorted, close_of
-        )
-        for iter_lineno, var in find_pointer_unordered_iterations(
-            clean_code,
-            raw_lines,
-            ptr_decls,
-            open_braces_sorted,
-            is_class_scope,
-            close_of,
-        ):
-            findings.append(
-                Finding(
-                    rule="pointer-unordered-iteration",
-                    rel_path=rel_path,
-                    line=iter_lineno,
-                    symbol=var,
-                    snippet=raw_lines[iter_lineno - 1].strip(),
-                    guidance=(
-                        f"Iterating over pointer-keyed unordered "
-                        f"container '{var}' depends on heap address order "
-                        "and can diverge across mirrored ranks. Iterate an "
-                        "insertion-ordered container or document why order "
-                        "cannot affect outcomes with "
-                        "`// ORDER_INDEPENDENT: <reason>`."
-                    ),
-                )
-            )
-
-        # Rule 4: ratchet mutable Request backdoors outside request.h and fsm/.
-        if rel_path != "scheduler/request.h" and not rel_path.startswith("fsm/"):
-            for escape_lineno, symbol in find_request_mutable_escapes(clean_code):
-                guidance = (
-                    "Avoid mutating Request resources through "
-                    "`AdmissionResourcesPtr()` outside csrc/fsm/. Bind to "
-                    "`const auto*` for read-only inspection, or express "
-                    "state transitions as explicit FSM events via "
-                    "`request.Apply(...)`."
-                    if symbol == "AdmissionResourcesPtr"
-                    else (
-                        "Avoid non-const `GetIf<State>()` outside csrc/fsm/. "
-                        "Bind to `const auto*` / `const auto&` (or call on a "
-                        "`const Request*`) for read-only inspection, or route "
-                        "mutations through an explicit FSM event via "
-                        "`request.Apply(...)`."
-                    )
-                )
-                findings.append(
-                    Finding(
-                        rule="request-mutable-escape",
-                        rel_path=rel_path,
-                        line=escape_lineno,
-                        symbol=symbol,
-                        snippet=raw_lines[escape_lineno - 1].strip(),
-                        guidance=guidance,
                     )
                 )
 
@@ -1452,10 +729,10 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     if shrunk:
+        script_rel = Path(__file__).resolve().relative_to(SCHEDULER_ROOT.parent)
         print(
             f"Note: {len(shrunk)} architecture baseline entries improved. "
-            f"Run `python3 {Path(__file__).relative_to(SCHEDULER_ROOT.parent)} "
-            "--update-baseline` to tighten the ratchet.",
+            f"Run `python3 {script_rel} --update-baseline` to tighten the ratchet.",
             file=sys.stderr,
         )
     return 0

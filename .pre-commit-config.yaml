@@ -104,8 +104,7 @@ repos:
         entry: '\A(?=.*\bregister_cuda_ci\()(?!.*\bexclusive_(gpu|group)=).*\b(init_process_group\(|RankWorkers\(|mp\.spawn\(|multiprocessing\.spawn\(|start_processes\(|torch\.distributed\.run\b|torchrun\b)'
         args: [--multiline]
         files: ^test/runtime/.*\.py$
-      # Scheduler C++ layer DAG, overflow-safe CeilDiv, pointer-map determinism,
-      # and Request FSM encapsulation ratchet.
+      # Scheduler C++ layer dependency DAG and overflow-safe CeilDiv checks.
       - id: scheduler-cpp-architecture
         name: tokenspeed-scheduler C++ architecture invariants
         language: system

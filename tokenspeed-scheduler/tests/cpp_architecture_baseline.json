@@ -2,21 +2,5 @@
   "layer-include|cache/prefix/checkpoint_tree.h|cache/coordinator/gds_rank_worker.h": 1,
   "layer-include|cache/prefix/checkpoint_tree.h|cache/coordinator/recovery_index.h": 1,
   "layer-include|fsm/forward_states.h|scheduler/request_spec.h": 1,
-  "layer-include|fsm/pd_states.h|scheduler/request_spec.h": 1,
-  "pointer-unordered-iteration|cache/coordinator/cache_coordinator.cpp|counts": 1,
-  "pointer-unordered-iteration|cache/coordinator/recovery_index.cpp|affected": 1,
-  "pointer-unordered-iteration|cache/coordinator/recovery_index.cpp|level": 1,
-  "pointer-unordered-iteration|cache/prefix/checkpoint_tree.h|aged_": 1,
-  "request-mutable-escape|scheduler/operations/disk.cpp|AdmissionResourcesPtr": 1,
-  "request-mutable-escape|scheduler/operations/disk.cpp|GetIf-non-const": 1,
-  "request-mutable-escape|scheduler/operations/forward.cpp|GetIf-non-const": 5,
-  "request-mutable-escape|scheduler/operations/peer.cpp|AdmissionResourcesPtr": 4,
-  "request-mutable-escape|scheduler/operations/peer.cpp|GetIf-non-const": 5,
-  "request-mutable-escape|scheduler/operations/shared_l2.cpp|AdmissionResourcesPtr": 2,
-  "request-mutable-escape|scheduler/operations/storage.cpp|AdmissionResourcesPtr": 2,
-  "request-mutable-escape|scheduler/operations/storage.cpp|GetIf-non-const": 1,
-  "request-mutable-escape|scheduler/outside_event_handler.cpp|GetIf-non-const": 3,
-  "request-mutable-escape|scheduler/prefill_policy.cpp|GetIf-non-const": 2,
-  "request-mutable-escape|scheduler/scheduler.cpp|AdmissionResourcesPtr": 4,
-  "request-mutable-escape|scheduler/scheduler.cpp|GetIf-non-const": 2
+  "layer-include|fsm/pd_states.h|scheduler/request_spec.h": 1
 }

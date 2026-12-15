@@ -72,7 +72,7 @@ def test_allowed_layer_deps_is_strict_dag() -> None:
     )
 
 
-def test_layer_include_rejects_reverse_relative_and_matcher_boundary_edges(
+def test_layer_include_rejects_reverse_relative_unknown_and_matcher_boundary_edges(
     tmp_path: Path,
 ) -> None:
     _write(tmp_path, "utils.h", "#pragma once\n")
@@ -102,6 +102,11 @@ def test_layer_include_rejects_reverse_relative_and_matcher_boundary_edges(
         "cache/coordinator/cache_coordinator.cpp",
         '#include "cache/tier/peer.h"\n',
     )
+    _write(
+        tmp_path,
+        "new_layer/foo.h",
+        '#include "utils.h"\n',
+    )
 
     findings = checker.scan_csrc(tmp_path)
     keys = {f.baseline_key for f in findings}
@@ -109,10 +114,11 @@ def test_layer_include_rejects_reverse_relative_and_matcher_boundary_edges(
         "layer-include|cache/core/bad_relative.h|cache/tier/peer.h",
         "layer-include|cache/prefix/prefix_matcher.h|cache/prefix/boundary_tree.h",
         "layer-include|cache/coordinator/cache_coordinator.cpp|cache/tier/peer.h",
+        "layer-include|new_layer/foo.h|new_layer",
     }
 
 
-def test_hand_rolled_ceil_div_flags_code_only_and_allows_utils(
+def test_hand_rolled_ceil_div_flags_round_up_and_allows_non_ceil_divisions(
     tmp_path: Path,
 ) -> None:
     _write(
@@ -127,6 +133,9 @@ def test_hand_rolled_ceil_div_flags_code_only_and_allows_utils(
         + 'const char* msg = "(a + b - 1) / b";\n'
         + "int ok(int a, int b) { return CeilDiv(a, b); }\n"
         + "int ok_sub(int n, int g) { return (n - 1) / g; }\n"
+        + "int ok_last_page(int offset, int length, int page_size) {\n"
+        + "  return (offset + length - 1) / page_size;\n"
+        + "}\n"
         + "int bad(int a, int b) { return (a + b - 1) / b; }\n"
         + "std::int64_t bad_cast(std::vector<int>& v, int g) {\n"
         + "  return (static_cast<std::int64_t>(v.size()) + g - 1) /\n"
@@ -137,130 +146,24 @@ def test_hand_rolled_ceil_div_flags_code_only_and_allows_utils(
         + "          b - 1) / b;\n"
         + "}\n"
         + "int bad_extra_parens(int a, int b) { return ((a + b - 1)) / b; }\n"
-        + "int bad_paren_one(int a, int b) { return (a + b - (1)) / b; }\n",
+        + "int bad_paren_one(int a, int b) { return (a + b - (1)) / b; }\n"
+        + "int bad_grouped_sum(int a, int b) { return ((a + b) - 1) / b; }\n"
+        + "int bad_grouped_tail(int a, int b) { return (a + (b - 1)) / b; }\n"
+        + "std::int64_t bad_cast_div(std::int64_t n, int g) {\n"
+        + "  return (n + g - 1) / static_cast<std::int64_t>(g);\n"
+        + "}\n",
     )
 
     findings = checker.scan_csrc(tmp_path)
     assert [(f.rule, f.rel_path, f.line) for f in findings] == [
-        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 5),
-        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 7),
-        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 11),
+        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 8),
+        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 10),
         ("hand-rolled-ceil-div", "scheduler/foo.cpp", 14),
-        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 15),
-    ]
-
-
-def test_pointer_unordered_iteration_handles_templates_aliases_nested_and_views(
-    tmp_path: Path,
-) -> None:
-    _write(
-        tmp_path,
-        "cache/coordinator/sample.cpp",
-        "struct Holder {\n"
-        + "  void run(const std::unordered_set<const Node*>& ref_set) {\n"
-        + "    std::unordered_map<int, Node*> value_ptr_only;\n"
-        + "    for (const auto& [id, node] : value_ptr_only) {}\n"
-        + "    std::unordered_map<const Node*, std::vector<int>> nested_val;\n"
-        + "    for (int x : nested_val[nullptr]) {}\n"
-        + "    for (const auto& [n, vec] : nested_val) {}\n"
-        + "    for (const auto* n : std::views::keys(nested_val)) {}\n"
-        + "    for (const auto& v : nested_val | std::views::values) {}\n"
-        + "    for (const auto* n : this->member_map_) {}\n"
-        + "    for (const auto* n : ref_set) {}\n"
-        + "    using PtrMap = std::unordered_map<const Node*, int>;\n"
-        + "    PtrMap alias_map;\n"
-        + "    for (const auto& [n, c] : alias_map) {}\n"
-        + "    for (const Node* n : aged_[0][1]) {}\n"
-        + "    for (auto& row : aged_) {\n"
-        + "      for (auto& cell : row) {\n"
-        + "        cell.clear();\n"
-        + "      }\n"
-        + "    }\n"
-        + "    // ORDER_INDEPENDENT: commutative count\n"
-        + "    for (const auto& [n, c] : alias_map) {}\n"
-        + "  }\n"
-        + "  void vec_scope() {\n"
-        + "    std::array<std::vector<Node*>, 4> levels;\n"
-        + "    for (auto& level : levels) {\n"
-        + "      for (Node* n : level) {}\n"
-        + "    }\n"
-        + "  }\n"
-        + "  void set_scope() {\n"
-        + "    std::array<std::unordered_set<const Node*>, 4> levels;\n"
-        + "    for (auto& level : levels) {\n"
-        + "      for (const auto* n : level) {}\n"
-        + "    }\n"
-        + "  }\n"
-        + "  std::unordered_map<const Node*, int> member_map_;\n"
-        + "  std::array<std::array<std::unordered_set<const Node*>, 4>, 2> aged_;\n"
-        + "};\n",
-    )
-
-    findings = checker.scan_csrc(tmp_path)
-    assert [(f.rule, f.symbol, f.line) for f in findings] == [
-        ("pointer-unordered-iteration", "nested_val", 7),
-        ("pointer-unordered-iteration", "nested_val", 8),
-        ("pointer-unordered-iteration", "nested_val", 9),
-        ("pointer-unordered-iteration", "member_map_", 10),
-        ("pointer-unordered-iteration", "ref_set", 11),
-        ("pointer-unordered-iteration", "alias_map", 14),
-        ("pointer-unordered-iteration", "aged_", 15),
-        ("pointer-unordered-iteration", "level", 33),
-    ]
-
-
-def test_request_mutable_escape_distinguishes_const_multiline_and_scopes(
-    tmp_path: Path,
-) -> None:
-    _write(
-        tmp_path,
-        "fsm/events.cpp",
-        "void f(Request* r) {\n"
-        + "  auto* a = r->GetIf<Submitted>();\n"
-        + "  auto* p = r->AdmissionResourcesPtr();\n"
-        + "}\n",
-    )
-    _write(
-        tmp_path,
-        "scheduler/foo.cpp",
-        "void read_only(const Request* r, const Request& ref) {\n"
-        + "  auto* ok_const_ptr_recv = r->GetIf<Submitted>();\n"
-        + "  auto* ok_const_ref_recv = ref.AdmissionResourcesPtr();\n"
-        + "}\n"
-        + "void mixed(Request* r) {\n"
-        + "  const auto* ok1 = r->GetIf<Submitted>();\n"
-        + "  const fsm::Submitted* ok2 = r->GetIf<fsm::Submitted>();\n"
-        + "  const auto* ok3 =\n"
-        + "      r->GetIf<Submitted>();\n"
-        + "  const auto* ok4 = r->AdmissionResourcesPtr();\n"
-        + "  const bool ok5 =\n"
-        + "      r->GetIf<Submitted>()->admission.age >= 2;\n"
-        + "  const auto bad_top_const = r->GetIf<Submitted>();\n"
-        + "  const auto bad_top_const_adm = r->AdmissionResourcesPtr();\n"
-        + "  auto* bad1 = r->GetIf<Submitted>();\n"
-        + "  auto* bad2 = r->AdmissionResourcesPtr();\n"
-        + "  r->GetIf<Submitted>()->flag = true;\n"
-        + "}\n",
-    )
-
-    findings = checker.scan_csrc(tmp_path)
-    keys = [(f.rule, f.rel_path, f.symbol, f.line) for f in findings]
-    assert keys == [
-        ("request-mutable-escape", "scheduler/foo.cpp", "GetIf-non-const", 13),
-        (
-            "request-mutable-escape",
-            "scheduler/foo.cpp",
-            "AdmissionResourcesPtr",
-            14,
-        ),
-        ("request-mutable-escape", "scheduler/foo.cpp", "GetIf-non-const", 15),
-        (
-            "request-mutable-escape",
-            "scheduler/foo.cpp",
-            "AdmissionResourcesPtr",
-            16,
-        ),
-        ("request-mutable-escape", "scheduler/foo.cpp", "GetIf-non-const", 17),
+        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 17),
+        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 18),
+        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 19),
+        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 20),
+        ("hand-rolled-ceil-div", "scheduler/foo.cpp", 22),
     ]
 
 
@@ -299,6 +202,14 @@ def test_ratchet_allows_baseline_catches_regressions_and_reports_shrink(
     regressions, shrunk = checker.evaluate(checker.scan_csrc(tmp_path), baseline)
     assert regressions == []
     assert shrunk == {"hand-rolled-ceil-div|scheduler/foo.cpp|ceil-div": (0, 1)}
+
+    # main() succeeds and prints a tighten note even if baseline shrinks.
+    baseline_path = tmp_path / "baseline.json"
+    checker.write_baseline(baseline_path, baseline)
+    assert (
+        checker.main(["--csrc-root", str(tmp_path), "--baseline", str(baseline_path)])
+        == 0
+    )
 
 
 def test_repository_csrc_passes_checked_in_baseline() -> None:
