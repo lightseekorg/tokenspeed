@@ -136,16 +136,11 @@ DIVISOR_CAST_PREFIX_RE = re.compile(
     r"^(?:(?:static_cast|const_cast|reinterpret_cast)\s*<[^<>]*>\s*|"
     + r"(?:std::)?(?:u?int(?:8|16|32|64)_t|size_t|ptrdiff_t)\s*)"
 )
-DIVIDEND_PRECEDING_TOKENS = frozenset(
+DIVIDEND_PRECEDING_KEYWORDS = frozenset(
+    {"return", "co_return", "case", "else", "throw", "and", "or", "not"}
+)
+SCALAR_CAST_TYPES = frozenset(
     {
-        "return",
-        "co_return",
-        "case",
-        "else",
-        "throw",
-        "and",
-        "or",
-        "not",
         "int",
         "long",
         "unsigned",
@@ -160,6 +155,9 @@ DIVIDEND_PRECEDING_TOKENS = frozenset(
         "size_t",
         "ptrdiff_t",
     }
+)
+TRAILING_CAST_RE = re.compile(
+    r"(?:static_cast|const_cast|reinterpret_cast)\s*<[^<>]*>\s*$"
 )
 
 
@@ -508,8 +506,13 @@ def _extract_divisor_expr(clean_code: str, start: int) -> str:
     elif i < n and clean_code[i] == "{":
         i = _consume_balanced(i, "{", "}")
     else:
-        while i < n and (clean_code[i].isalnum() or clean_code[i] in {"_", ":"}):
-            i += 1
+        while i < n:
+            if clean_code[i].isalnum() or clean_code[i] == "_":
+                i += 1
+            elif clean_code[i : i + 2] == "::":
+                i += 2
+            else:
+                break
 
     # Consume postfix member access, template calls, calls, and subscripts
     # (`std::get<0>(sizes)`, `a.b()->c[0]`).
@@ -539,23 +542,44 @@ def _extract_divisor_expr(clean_code: str, start: int) -> str:
     return clean_code[expr_start:i].strip()
 
 
+def _is_blocked_before_cast_or_paren(prefix: str) -> bool:
+    """Return True if ``prefix`` ends with an operator that makes the RHS non-dividend."""
+    stripped = prefix.rstrip()
+    if not stripped:
+        return False
+    return stripped[-1] in {"/", "*", "%", "."} or stripped.endswith("->")
+
+
 def _is_standalone_dividend_paren(clean_code: str, open_index: int) -> bool:
     """Return False when ``(`` is a call/macro argument list or RHS of ``*``/``/``/``%``."""
-    k = open_index - 1
-    while k >= 0 and clean_code[k].isspace():
-        k -= 1
-    if k < 0:
+    prefix = clean_code[:open_index].rstrip()
+    if not prefix:
         return True
-    prev_ch = clean_code[k]
+
+    cast_match = TRAILING_CAST_RE.search(prefix)
+    if cast_match is not None:
+        return not _is_blocked_before_cast_or_paren(prefix[: cast_match.start()])
+
+    prev_ch = prefix[-1]
     if prev_ch in {"/", "*", "%"}:
         return False
     if prev_ch.isalnum() or prev_ch == "_":
-        start = k
-        while start > 0 and (
-            clean_code[start - 1].isalnum() or clean_code[start - 1] == "_"
-        ):
+        start = len(prefix) - 1
+        while start > 0 and (prefix[start - 1].isalnum() or prefix[start - 1] == "_"):
             start -= 1
-        return clean_code[start : k + 1] in DIVIDEND_PRECEDING_TOKENS
+        token = prefix[start:]
+        before = prefix[:start].rstrip()
+        if token in DIVIDEND_PRECEDING_KEYWORDS:
+            return not (
+                before.endswith(".") or before.endswith("->") or before.endswith("::")
+            )
+        if token in SCALAR_CAST_TYPES:
+            if before.endswith("std::"):
+                before = before[: -len("std::")].rstrip()
+            elif before.endswith("::"):
+                return False
+            return not _is_blocked_before_cast_or_paren(before)
+        return False
     return True
 
 
