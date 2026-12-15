@@ -40,6 +40,12 @@ public:
     std::int64_t ParentShortfall(std::span<const BlockPlacementDemand> block_demands) const {
         return shadow_.ParentShortfall(block_demands);
     }
+    std::int64_t SharedParentShortfall(std::span<const BlockPlacementDemand> block_demands) const {
+        return shadow_.SharedParentShortfall(block_demands);
+    }
+    std::int64_t L1MappedHostGroupShortfall(std::uint32_t group_id, const BlockPlacementDemand& demand) const {
+        return shadow_.L1MappedHostGroupShortfall(group_id, demand);
+    }
 
     void Remove(std::uint32_t group_id, CacheBlockLocation location) {
         shadow_.Remove(group_id, location);

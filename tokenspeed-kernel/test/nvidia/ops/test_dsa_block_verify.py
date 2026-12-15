@@ -40,9 +40,9 @@ def test_deep_gemm_block_verify_matches_expanded_queries(width):
     page_size, pages, heads, topk = 64, 64, 32, 2048
     requests = 3
     rows = requests * width
-    table = torch.arange(requests * pages, device="cuda", dtype=torch.int32).view(
-        requests, pages
-    )
+    table = torch.arange((requests + 1) * pages, device="cuda", dtype=torch.int32).view(
+        requests + 1, pages
+    )[:requests]
     lengths = torch.tensor([width, 73, 4095], device="cuda", dtype=torch.int32)
     keys, _ = _pack_index_k_cache(
         torch.randn(
