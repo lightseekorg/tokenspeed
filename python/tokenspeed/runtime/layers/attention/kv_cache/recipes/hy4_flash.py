@@ -199,13 +199,27 @@ class Hy4FlashRecipe(CacheRecipe):
             )
 
         kpool = require_positive_int("index_kpool", spec.index_kpool)
+        if kpool not in {2, 4, 8, 16}:
+            raise ValueError(
+                f"Hy4-flash KPool kernels support index_kpool in {{2, 4, 8, 16}}, got {kpool}"
+            )
         if HY4_FLASH_LOGICAL_BLOCK_TOKENS % kpool != 0:
             raise ValueError(
                 f"HY4_FLASH_LOGICAL_BLOCK_TOKENS ({HY4_FLASH_LOGICAL_BLOCK_TOKENS}) "
                 f"must be divisible by index_kpool ({kpool})"
             )
         index_rows_per_page = HY4_FLASH_LOGICAL_BLOCK_TOKENS // kpool
+        if index_rows_per_page not in {16, 64}:
+            raise ValueError(
+                f"Hy4-flash KPool selector requires index_rows_per_page in {{16, 64}}, "
+                f"got {index_rows_per_page} (block={HY4_FLASH_LOGICAL_BLOCK_TOKENS}, kpool={kpool})"
+            )
         index_head_dim = require_positive_int("index_head_dim", spec.index_head_dim)
+        if index_head_dim != 128:
+            raise ValueError(
+                f"Hy4-flash compressed KPool writer requires index_head_dim == 128, "
+                f"got {index_head_dim}"
+            )
         index_row_bytes = dsa_index_k_row_bytes(index_head_dim)
         kv_dtype_name = scatter_stored_dtype_name(config.kv_cache_dtype)
 

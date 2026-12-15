@@ -786,10 +786,15 @@ class HYV4FlashAttention(nn.Module):
             )
 
         self.num_heads = int(config.layer_num_attention_heads(layer_id))
-        self.qk_nope_head_dim = int(config.qk_nope_head_dim)
-        self.qk_rope_head_dim = int(config.qk_rope_head_dim)
+        if self.is_sliding:
+            self.qk_nope_head_dim = int(config.swa_qk_nope_head_dim)
+            self.qk_rope_head_dim = int(config.swa_qk_rope_head_dim)
+            self.v_head_dim = int(config.swa_v_head_dim)
+        else:
+            self.qk_nope_head_dim = int(config.qk_nope_head_dim)
+            self.qk_rope_head_dim = int(config.qk_rope_head_dim)
+            self.v_head_dim = int(config.v_head_dim)
         self.qk_head_dim = self.qk_nope_head_dim + self.qk_rope_head_dim
-        self.v_head_dim = int(config.v_head_dim)
         self.q_lora_rank = int(config.q_lora_rank)
         self.kv_lora_rank = int(config.kv_lora_rank)
         self.scaling = self.qk_head_dim ** (-0.5)
@@ -841,15 +846,19 @@ class HYV4FlashAttention(nn.Module):
             tp_group=tp_group,
             prefix=add_prefix("kv_b_proj", prefix),
         )
-        self.linear_gate = ColumnParallelLinear(
-            config.hidden_size,
-            self.num_heads * self.v_head_dim,
-            bias=False,
-            quant_config=quant_config,
-            tp_rank=tp_rank,
-            tp_size=tp_size,
-            tp_group=tp_group,
-            prefix=add_prefix("linear_gate", prefix),
+        self.linear_gate: ColumnParallelLinear | None = (
+            ColumnParallelLinear(
+                config.hidden_size,
+                self.num_heads * self.v_head_dim,
+                bias=False,
+                quant_config=quant_config,
+                tp_rank=tp_rank,
+                tp_size=tp_size,
+                tp_group=tp_group,
+                prefix=add_prefix("linear_gate", prefix),
+            )
+            if config.gated_mla
+            else None
         )
         self.o_proj = RowParallelLinear(
             self.num_heads * self.v_head_dim,
@@ -862,17 +871,24 @@ class HYV4FlashAttention(nn.Module):
             tp_group=tp_group,
             prefix=add_prefix("o_proj", prefix),
         )
-        self.post_proj_norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-
-        self.learnable_sink_param = nn.Parameter(
-            torch.full(
-                (self.num_local_heads,),
-                config.learnable_sink_init,
-                dtype=torch.float32,
-            ),
-            requires_grad=False,
+        self.post_proj_norm: RMSNorm | None = (
+            RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+            if config.attn_post_proj_norm
+            else None
         )
-        self.learnable_sink_param.weight_loader = sharded_weight_loader(0, tp_rank)
+
+        if config.learnable_sink:
+            self.learnable_sink_param: nn.Parameter | None = nn.Parameter(
+                torch.full(
+                    (self.num_local_heads,),
+                    config.learnable_sink_init,
+                    dtype=torch.float32,
+                ),
+                requires_grad=False,
+            )
+            self.learnable_sink_param.weight_loader = sharded_weight_loader(0, tp_rank)
+        else:
+            self.learnable_sink_param = None
 
         rope_params = config.rope_parameters[self.attention_type]
         self.rope_theta = float(rope_params["rope_theta"])
@@ -1033,7 +1049,7 @@ class HYV4FlashAttention(nn.Module):
             out=output_view,
             window_left=window_left,
         )
-        if chunk_meta.max_extend_prefix_len:
+        if chunk_meta.chunked_loop_num:
             prefix_offsets = (
                 chunk_meta.prefix_query_start_offsets
                 if isinstance(chunk_meta, Hy4FlashSWAPrefillMetadata)
@@ -1084,7 +1100,8 @@ class HYV4FlashAttention(nn.Module):
                     chunk_lse,
                     inplace=True,
                 )
-        apply_attention_sink(output_view, accum_lse, sinks, inplace=True)
+        if sinks is not None:
+            apply_attention_sink(output_view, accum_lse, sinks, inplace=True)
         return output
 
     def _forward_dsa_prefill(
@@ -1195,9 +1212,9 @@ class HYV4FlashAttention(nn.Module):
             key_rows=None,
         ).query
 
-        decode_kwargs: dict[str, object] = {
-            "sinks": self.learnable_sink_param,
-        }
+        decode_kwargs: dict[str, object] = {}
+        if self.learnable_sink_param is not None:
+            decode_kwargs["sinks"] = self.learnable_sink_param
         if self.is_indexed:
             assert self.compressed_indexer is not None
             assert isinstance(leaf, Hy4FlashDSABackend)
@@ -1247,7 +1264,9 @@ class HYV4FlashAttention(nn.Module):
             return hidden_states
 
         positions_3d = _normalize_positions_3d(positions)
-        gate_states = self.linear_gate(hidden_states)[0]
+        gate_states = (
+            self.linear_gate(hidden_states)[0] if self.linear_gate is not None else None
+        )
         q_resid = self.q_a_layernorm(self.q_a_proj(hidden_states)[0])
         q = self.q_b_proj(q_resid)[0]
         raw_latent = self.kv_a_proj_with_mqa(hidden_states)[0]
@@ -1388,9 +1407,10 @@ class HYV4FlashAttention(nn.Module):
                     window_left=self.window_left,
                 )
 
-        attn_output = attn_output * torch.sigmoid(gate_states)
+        if gate_states is not None:
+            attn_output = attn_output * torch.sigmoid(gate_states)
         out = self.o_proj(attn_output)[0]
-        return self.post_proj_norm(out)
+        return self.post_proj_norm(out) if self.post_proj_norm is not None else out
 
 
 # ===----------------------------------------------------------------------=== #
@@ -1771,6 +1791,7 @@ class HYV4FlashTextModel(nn.Module):
         positions: torch.Tensor,
         ctx: ForwardContext,
         input_embeds: torch.Tensor | None = None,
+        engram_input_ids: torch.Tensor | None = None,
         request_token_history=None,
         ngram_tokens: torch.Tensor | None = None,
         engram_mask: torch.Tensor | None = None,
@@ -1782,7 +1803,7 @@ class HYV4FlashTextModel(nn.Module):
                 else ctx.request_token_history
             )
             ngram_tokens, engram_mask = build_hy4_engram_inputs(
-                input_ids,
+                engram_input_ids if engram_input_ids is not None else input_ids,
                 positions,
                 config=self.config,
                 request_token_history=history,
@@ -1997,9 +2018,9 @@ def _load_missing_hy4_engram_tables(
     modules_dict: dict[str, nn.Module],
     loaded_params: set[str],
 ) -> None:
-    """Stream any filtered-out giant Engram embedding tables on CPU via safetensors get_slice."""
+    """Stream any filtered-out giant Engram embedding tables on CPU via safetensors slices."""
     checkpoint_dir = owner._checkpoint_dir
-    if checkpoint_dir is None:
+    if checkpoint_dir is None or owner._engram_tables_loaded_from_checkpoint:
         return
     pending: list[tuple[str, HYV4FlashEngramLayer]] = [
         (f"{mod_name}.multi_head_embedding.embedding.weight", mod)
@@ -2008,20 +2029,30 @@ def _load_missing_hy4_engram_tables(
         and f"{mod_name}.multi_head_embedding.embedding.weight" not in loaded_params
     ]
     if not pending:
+        owner._engram_tables_loaded_from_checkpoint = True
         return
 
-    from safetensors import safe_open
-    from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
+    from transformers.utils import SAFE_WEIGHTS_INDEX_NAME, SAFE_WEIGHTS_NAME
+
+    from tokenspeed.runtime.model_loader.weight_utils import open_safetensors_slice
 
     index_path = os.path.join(checkpoint_dir, SAFE_WEIGHTS_INDEX_NAME)
-    if not os.path.isfile(index_path):
-        raise FileNotFoundError(
-            f"Hy4-flash Engram slice load requires {SAFE_WEIGHTS_INDEX_NAME} in "
-            f"{checkpoint_dir}"
-        )
-    with open(index_path) as handle:
-        weight_map: dict[str, str] = json.load(handle)["weight_map"]
+    single_file_path = os.path.join(checkpoint_dir, SAFE_WEIGHTS_NAME)
+    if os.path.isfile(index_path):
+        with open(index_path) as handle:
+            weight_map: dict[str, str] = json.load(handle)["weight_map"]
+    elif os.path.isfile(single_file_path):
+        from safetensors import safe_open
 
+        with safe_open(single_file_path, framework="pt", device="cpu") as handle:
+            weight_map = {key: SAFE_WEIGHTS_NAME for key in handle.keys()}
+    else:
+        raise FileNotFoundError(
+            f"Hy4-flash Engram slice load requires {SAFE_WEIGHTS_INDEX_NAME} or "
+            f"{SAFE_WEIGHTS_NAME} in {checkpoint_dir}"
+        )
+
+    remote_file_cache: dict[str, object] = {}
     for canonical_name, engram_mod in pending:
         mapped_key = None
         for candidate in (
@@ -2034,12 +2065,17 @@ def _load_missing_hy4_engram_tables(
                 break
         if mapped_key is None:
             raise KeyError(
-                f"Missing Engram embedding tensor {canonical_name!r} in {index_path}"
+                f"Missing Engram embedding tensor {canonical_name!r} in {checkpoint_dir}"
             )
-        shard_path = os.path.join(checkpoint_dir, weight_map[mapped_key])
-        with safe_open(shard_path, framework="pt", device="cpu") as handle:
-            engram_mod.multi_head_embedding.load_sharded(handle.get_slice(mapped_key))
+        with open_safetensors_slice(
+            checkpoint_dir,
+            weight_map[mapped_key],
+            mapped_key,
+            remote_file_cache=remote_file_cache,
+        ) as slice_handle:
+            engram_mod.multi_head_embedding.load_sharded(slice_handle)
         loaded_params.add(canonical_name)
+    owner._engram_tables_loaded_from_checkpoint = True
     if torch.distributed.is_initialized():
         torch.distributed.barrier()
 
@@ -2097,9 +2133,11 @@ class HYV4FlashForCausalLM(BaseCausalLM):
             encoder_only=encoder_only,
         )
         self._checkpoint_dir: str | None = None
+        self._engram_tables_loaded_from_checkpoint: bool = False
 
     def bind_checkpoint_dir(self, checkpoint_dir: str) -> None:
         self._checkpoint_dir = checkpoint_dir
+        self._engram_tables_loaded_from_checkpoint = False
 
     @staticmethod
     def checkpoint_weight_name_filter(name: str) -> bool:
@@ -2139,6 +2177,7 @@ class HYV4FlashForCausalLM(BaseCausalLM):
         model_kwargs = {}
         for key in (
             "input_embeds",
+            "engram_input_ids",
             "request_token_history",
             "ngram_tokens",
             "engram_mask",
@@ -2197,7 +2236,11 @@ class HYV4FlashForConditionalGeneration(nn.Module):
             encoder_only=encoder_only,
         )
         if is_multimodal_active:
-            del mm_attention_backend
+            if mm_attention_backend not in (None, "auto", "sdpa"):
+                raise NotImplementedError(
+                    "Hy4-flash vision tower uses PyTorch SDPA and does not support "
+                    f"mm_attention_backend={mm_attention_backend!r}"
+                )
             vit = HYV4FlashVisionTower(config.vision_config)
             if not encoder_only:
                 vit = vit.to(dtype=self.get_input_embeddings().weight.dtype)
@@ -2267,6 +2310,61 @@ class HYV4FlashForConditionalGeneration(nn.Module):
         )
         return input_embeds
 
+    def _canonicalize_mm_input_ids_for_engram(
+        self,
+        input_ids: torch.Tensor,
+        ctx: ForwardContext,
+        multimodal_context,
+    ) -> torch.Tensor | None:
+        """Restore canonical image/video placeholder IDs on clamped extend spans for Engram."""
+        if (
+            multimodal_context is None
+            or not multimodal_context.has_extend_inputs()
+            or ctx.forward_mode.is_decode_or_idle()
+            or not self.config.text_config.engram_layer_ids
+        ):
+            return None
+        mm_list = getattr(multimodal_context, "mm_inputs", None)
+        extend_seq_lens = getattr(multimodal_context, "extend_seq_lens", None)
+        extend_prefix_lens = getattr(multimodal_context, "extend_prefix_lens", None)
+        if not mm_list or not extend_seq_lens or not extend_prefix_lens:
+            return None
+
+        text_cfg = self.config.text_config
+        engram_ids: torch.Tensor | None = None
+        base = 0
+        for req_idx, mm_inputs in enumerate(mm_list):
+            if req_idx >= len(extend_seq_lens) or req_idx >= len(extend_prefix_lens):
+                break
+            seq = int(extend_seq_lens[req_idx])
+            if mm_inputs is None or seq <= 0:
+                base += max(seq, 0)
+                continue
+            prefix = int(extend_prefix_lens[req_idx])
+            chunk_start = prefix
+            chunk_end_inc = prefix + seq - 1
+            for item in mm_inputs.mm_items:
+                if item is None or not item.offsets:
+                    continue
+                if item.modality == Modality.IMAGE:
+                    canonical_id = text_cfg.image_token_id
+                elif item.modality == Modality.VIDEO:
+                    canonical_id = text_cfg.video_token_id
+                else:
+                    canonical_id = text_cfg.engram_pad_id
+                for offset_start, offset_end in item.offsets:
+                    overlap_start = max(int(offset_start), chunk_start)
+                    overlap_end = min(int(offset_end), chunk_end_inc)
+                    if overlap_start > overlap_end:
+                        continue
+                    if engram_ids is None:
+                        engram_ids = input_ids.clone()
+                    flat_start = base + (overlap_start - prefix)
+                    flat_end = base + (overlap_end - prefix)
+                    engram_ids[flat_start : flat_end + 1] = canonical_id
+            base += seq
+        return engram_ids
+
     @torch.no_grad()
     def forward(
         self,
@@ -2279,6 +2377,11 @@ class HYV4FlashForConditionalGeneration(nn.Module):
         input_embeds = self.multimodal_input_embeds(input_ids, ctx, multimodal_context)
         if input_embeds is not None:
             kwargs["input_embeds"] = input_embeds
+        engram_input_ids = self._canonicalize_mm_input_ids_for_engram(
+            input_ids, ctx, multimodal_context
+        )
+        if engram_input_ids is not None:
+            kwargs["engram_input_ids"] = engram_input_ids
         return self.language_model.forward(
             ctx,
             input_ids,

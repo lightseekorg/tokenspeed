@@ -114,6 +114,7 @@ def triton_mla_prefill(
         "logit_cap": frozenset({False, True}),
         "return_lse": frozenset({False, True}),
         "sliding_window": frozenset({False, True}),
+        "noncausal_block_size": frozenset({1}),
     },
 )
 def triton_mla_decode_with_kvcache(

@@ -88,6 +88,10 @@ class Hy4FlashAttentionConfig(DSAConfig):
             sliding_window_tokens=hf.sliding_window,
             cache_layer_types=tuple(hf.paged_cache_layer_types),
         )
+        if server_args.kv_cache_dtype == "mxfp8":
+            raise ValueError(
+                "Hy4-flash attention does not support kv_cache_dtype='mxfp8'."
+            )
         return AttnConfig(
             components=(
                 cls(

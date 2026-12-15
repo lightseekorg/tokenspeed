@@ -430,13 +430,20 @@ class HYV4FlashDFlyAttention(nn.Module):
                 weight = _dequantize_fp8_blockwise(weight, scale_inv).to(torch.bfloat16)
             else:
                 weight = weight.to(torch.bfloat16)
+        from tokenspeed.runtime.model_loader.weight_utils import bind_or_copy
+
         w_full = weight.view(
             self.num_local_heads,
             self.qk_nope_head_dim + self.v_head_dim,
             self.kv_lora_rank,
         )
-        self.w_kc = w_full[:, : self.qk_nope_head_dim, :].contiguous()
-        self.w_vc = w_full[:, self.qk_nope_head_dim :, :].contiguous()
+        # Preserve captured tensor addresses across live draft weight refreshes.
+        self.w_kc = bind_or_copy(
+            self.w_kc, w_full[:, : self.qk_nope_head_dim, :].contiguous()
+        )
+        self.w_vc = bind_or_copy(
+            self.w_vc, w_full[:, self.qk_nope_head_dim :, :].contiguous()
+        )
 
     def _ensure_absorbed_weights(self) -> tuple[torch.Tensor, torch.Tensor]:
         if self.w_kc is None or self.w_vc is None:

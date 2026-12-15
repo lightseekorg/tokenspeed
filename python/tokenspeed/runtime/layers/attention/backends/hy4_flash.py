@@ -144,10 +144,14 @@ class Hy4FlashCacheGroupRouter(CacheGroupRouter):
         super().init_forward_metadata_capture_cuda_graph(*args, **kwargs)
 
     def prepare_kv_release(self) -> None:
-        # Prefill top-k slots are transient ordinary-allocator tensors; decode
-        # slots are views into persistent memory-saver workspaces needed across
-        # CUDA-graph replay after resume.
+        # Prefill top-k slots and per-forward KPool prefill plans are transient
+        # ordinary-allocator tensors; decode slots are views into persistent
+        # memory-saver workspaces needed across CUDA-graph replay after resume.
         self.clear_shared_prefill_topk_slots()
+        dsa_leaf = self.leaves.get("dsa") if hasattr(self, "leaves") else None
+        kpool_runtime = getattr(dsa_leaf, "kpool_runtime", None)
+        if kpool_runtime is not None:
+            kpool_runtime.reset_forward()
         super().prepare_kv_release()
 
 

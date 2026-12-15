@@ -75,6 +75,22 @@ def build_hy4_ngram_tokens_from_positions(
     return torch.stack(shifted, dim=-1)
 
 
+def _normalize_mm_pad_ids(
+    token_ids: torch.Tensor,
+    config: HYV4FlashTextConfig,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Map hash-derived multimodal pad IDs back to canonical HF placeholder IDs."""
+    is_img_pad = is_mm_pad_value_for(token_ids, Modality.IMAGE)
+    is_vid_pad = is_mm_pad_value_for(token_ids, Modality.VIDEO)
+    is_other_mm_pad = is_mm_pad_value(token_ids) & ~is_img_pad & ~is_vid_pad
+    normalized = torch.where(
+        is_img_pad,
+        config.image_token_id,
+        torch.where(is_vid_pad, config.video_token_id, token_ids),
+    )
+    return normalized, is_other_mm_pad
+
+
 def build_hy4_engram_inputs(
     input_ids: torch.Tensor,
     positions: torch.Tensor | None,
@@ -94,14 +110,7 @@ def build_hy4_engram_inputs(
     # Normalize hash-derived multimodal pad IDs on a local copy so visual
     # tokens are masked out of Engram and recorded in history under their HF
     # placeholder IDs instead of out-of-vocab hashes.
-    is_img_pad = is_mm_pad_value_for(input_ids, Modality.IMAGE)
-    is_vid_pad = is_mm_pad_value_for(input_ids, Modality.VIDEO)
-    is_other_mm_pad = is_mm_pad_value(input_ids) & ~is_img_pad & ~is_vid_pad
-    normalized_ids = torch.where(
-        is_img_pad,
-        config.image_token_id,
-        torch.where(is_vid_pad, config.video_token_id, input_ids),
-    )
+    normalized_ids, is_other_mm_pad = _normalize_mm_pad_ids(input_ids, config)
 
     engram_mask = (
         (normalized_ids != config.image_token_id)
@@ -153,6 +162,9 @@ def build_hy4_engram_inputs(
             for offset in range(1, max_ngram_size):
                 read_pos = (hist_pos - offset).clamp(min=0, max=cap - 1)
                 fetched = history[safe_slot, read_pos].to(torch.int64)
+                # Normalize reseeded history entries that may still carry raw hash pads.
+                fetched, fetched_other_mm = _normalize_mm_pad_ids(fetched, config)
+                fetched = torch.where(fetched_other_mm, pad_id, fetched)
                 cols.append(torch.where(active & (hist_pos >= offset), fetched, pad_id))
             ngram_tokens = torch.stack(cols, dim=-1)
             engram_mask = engram_mask & active

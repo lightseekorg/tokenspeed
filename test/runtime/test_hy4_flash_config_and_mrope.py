@@ -246,3 +246,39 @@ def test_hy4_flash_3d_mrope_positions_image_and_text():
     assert fallback_positions is not None
     assert torch.equal(fallback_positions, positions)
     assert torch.equal(fallback_delta, delta)
+
+    # Mixed explicit-offset hash-padded image + offset-less video preserves both spans.
+    vid_tok = cfg.video_token_id
+    mixed_ids = [
+        10,
+        1_000_123,
+        1_000_123,
+        1_000_123,
+        1_000_123,
+        1_000_123,
+        1_000_123,
+        11,
+        vid_tok,
+        img_nl,
+        12,
+    ]
+    mixed_items = [
+        MultimodalDataItem(
+            modality=Modality.IMAGE,
+            offsets=[(1, 6)],
+            feature=torch.zeros((16, 1)),
+            model_specific_data={"image_grid_thw": [[1, 4, 4]]},
+        ),
+        MultimodalDataItem(
+            modality=Modality.VIDEO,
+            offsets=None,
+            feature=torch.zeros((4, 1)),
+            model_specific_data={"video_grid_thw": [[1, 2, 2]]},
+        ),
+    ]
+    mixed_pos, mixed_delta = compute_mrope_positions(cfg, mixed_ids, mixed_items)
+    assert mixed_pos is not None
+    assert mixed_pos[:, 0].tolist() == [0, 0, 0]
+    assert mixed_pos[:, 7].tolist() == [4, 4, 4]
+    assert mixed_pos[:, -1].tolist() == [7, 7, 7]
+    assert int(mixed_delta.item()) == -3

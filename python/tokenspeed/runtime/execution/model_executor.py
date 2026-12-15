@@ -1005,11 +1005,11 @@ class ModelExecutor:
             self._sentinel_neg1 = torch.tensor(
                 -1, device=self.device, dtype=torch.int64
             )
-        self.mm_runtime = MultimodalRuntime(
-            model_is_mrope=config.model_is_mrope,
-            input_buffers=self.input_buffers,
-            device=self.device,
-        )
+            self.mm_runtime = MultimodalRuntime(
+                model_is_mrope=config.model_is_mrope,
+                input_buffers=self.input_buffers,
+                device=self.device,
+            )
 
         logger.info("ModelExecutor initialized")
 
