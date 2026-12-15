@@ -498,7 +498,9 @@ class RuntimeStates:
             self.valid_cache_lengths.numel(), dtype=torch.int64, device=self.device
         )
         # The fused reset takes int64 lengths, as a served reset's packet does.
-        lengths_dtype = torch.int64 if fuses_admission_rows(self.device) else torch.int32
+        lengths_dtype = (
+            torch.int64 if fuses_admission_rows(self.device) else torch.int32
+        )
         self.reset_states(slots, torch.zeros_like(slots, dtype=lengths_dtype))
 
     def reset_draft_candidates(self, extend_request_pool_indices: torch.Tensor) -> None:
