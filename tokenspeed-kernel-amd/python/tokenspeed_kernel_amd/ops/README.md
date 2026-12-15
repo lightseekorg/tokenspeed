@@ -3056,9 +3056,9 @@ to `mha_decode_with_kvcache`, which then selects
 `gluon_mha_decode_balanced_reduce_gfx950`.
 
 - Full attention only. Every split covers the same number of pages, the
-  fewest whose work items fit 512 (two per CU), at least 2 and at most 128
+  fewest whose work items fit 1024 (four per CU), at least 2 and at most 128
   splits per request; a padding request takes one. The grid holds at most
-  max(512, one per row block) items; positions past the last item exit.
+  max(1024, one per row block) items; positions past the last item exit.
 - A workgroup finds its request by comparing its slot with 64 requests' first
   slots per round of vector loads, and items run in XCD-contiguous order
   (`_remap_xcd`), so the row blocks of a slot, which read the same pages, share
