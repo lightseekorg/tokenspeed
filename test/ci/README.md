@@ -558,9 +558,11 @@ dependencies without building the scheduler or Rust engine or installing the
 serving runtime. Full ROCm serving installs reuse that script through
 `install_deps_rocm.sh` before installing the runtime components.
 
-After AMD dependency installation, the shared pipeline resolves HIP and HSA
-SONAMEs to the libraries bundled with the installed Torch wheel. The standard
-AMD Dockerfile applies the same setup. This prevents a source-built memory-saver
+AMD dependency installation and runtime setup use the packaged
+`tokenspeed_kernel.rocm_setup` helper, also available to
+[ordinary installations](../../docs/serving/weight-memory.md#allocator-runtime-requirements).
+After installation, the shared pipeline resolves HIP and HSA SONAMEs to the
+libraries bundled with Torch. The standard AMD Dockerfile uses the same helper. This prevents a source-built memory-saver
 preload from loading a second system HIP runtime, which can make Triton report
 `named symbol not found`. Aliases use the libraries' actual ABI majors;
 environments with no bundled HIP/HSA libraries retain their SDK search path.

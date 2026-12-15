@@ -103,17 +103,35 @@ execution retains those workspaces because captured kernels may refer to them.
 
 ## Allocator runtime requirements
 
-ROCm setup rebuilds the pinned memory saver for HIP, replacing any installed
-CUDA wheel or cached build. It uses an explicitly selected `ROCM_HOME` or
-`ROCM_PATH`, otherwise the TheRock SDK reported by `rocm-sdk`, or the SDK
-containing `hipcc`. A development SDK with an executable `hipcc` is required.
-The AMD image and shared CI installer use the same setup helper.
+The published `torch_memory_saver==0.0.10` Linux x86 wheel links CUDA, so a
+version pin alone does not enable HIP. The packaged `rocm_setup` helper rebuilds
+it for HIP, replacing any installed wheel or cached build. It uses the selected
+`ROCM_HOME` or `ROCM_PATH`, otherwise the TheRock SDK reported by `rocm-sdk`, or
+the SDK containing `hipcc`. An executable `hipcc` is required.
 
-After installation, AMD CI resolves versioned HIP/HSA names to Torch's bundled
-libraries using their actual ABI majors. Each retry starts from the original
-library path and refreshes changed aliases; compiler/runtime warnings never
-become path entries. Unified SDK installations without bundled HIP/HSA
-libraries need no path override. NVIDIA setup is unchanged.
+For an installed TokenSpeed kernel package, use the same helper as AMD Docker
+and CI (no CI environment is needed):
+
+```bash
+python -m tokenspeed_kernel.rocm_setup install --version 0.0.10
+runtime_path=$(python -m tokenspeed_kernel.rocm_setup runtime "$VIRTUAL_ENV/tokenspeed-rocm-runtime")
+export LD_LIBRARY_PATH="${runtime_path}${runtime_path:+${LD_LIBRARY_PATH:+:}}${LD_LIBRARY_PATH:-}"
+```
+
+Run this in the activated virtual environment before starting TokenSpeed. From
+a source checkout, the helper can also run before the kernel package is
+installed:
+
+```bash
+python tokenspeed-kernel/python/tokenspeed_kernel/rocm_setup.py install \
+  --requirements tokenspeed-kernel/python/requirements/rocm-thirdparty.txt
+```
+
+The `runtime` command resolves versioned HIP/HSA names to Torch's bundled
+libraries using their actual ABI majors. It prints only the library search
+path; warnings remain on stderr. Repeating it refreshes changed aliases.
+Unified SDK installations without bundled HIP/HSA libraries need no override.
+NVIDIA setup is unchanged.
 
 The allocator must recognize managed pointers when they are freed outside their
 allocation region, and must separate pools by both tag and CPU-backup policy.

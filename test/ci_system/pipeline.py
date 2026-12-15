@@ -2091,7 +2091,7 @@ def execute_task(
                     rocm_runtime_dir = tempfile.TemporaryDirectory(prefix="ts-rocm-")
                 command = [
                     "python3",
-                    "test/ci_system/verify_rocm_stack.py",
+                    "tokenspeed-kernel/python/tokenspeed_kernel/rocm_setup.py",
                     "runtime",
                     rocm_runtime_dir.name,
                 ]
