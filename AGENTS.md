@@ -218,9 +218,9 @@ Inside the root `tokenspeed-scheduler/` directory:
   erase-on-teardown code spread across call sites. `CacheBlockRef`,
   `ReqPoolIndex` and `StorageLease` are the models to follow.
 * Token counts and positions, page, block and slot indices, and LCM block
-  IDs are 32-bit. For ceiling division use `CeilDiv(n, d)` with `n >= 0` and
-  `d > 0`. Widen a factor to `std::int64_t` before multiplying. Check ranges
-  before narrowing to `std::int32_t`, including at Python and Rust boundaries.
+  IDs are 32-bit. Widen a factor to `std::int64_t` before multiplying.
+  Check ranges before narrowing to `std::int32_t`, including at Python and
+  Rust boundaries.
   Leave room for rounding and offsets when validating config and request
   limits. Guard against unsigned underflow, mixed-sign comparisons, and
   negation or `std::abs` of `INT32_MIN`. Review new and changed arithmetic
