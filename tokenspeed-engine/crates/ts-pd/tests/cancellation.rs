@@ -523,3 +523,41 @@ fn a_followers_terminal_write_error_retires_its_request_on_every_rank_and_counts
         );
     });
 }
+
+#[test]
+fn prefill_shutdown_discards_queued_layerwise_work_without_transfer_failures() {
+    let library = native::NativeLibrary::new();
+    let source = pattern();
+    let destination = vec![0u8; BYTES];
+    let steps = AtomicI64::new(0);
+    let (directory, metrics) = rank_metrics("shutdown-queued", 0);
+    let mut pair = pair_on_port_with_metrics(
+        library.path().to_owned(),
+        &source,
+        &destination,
+        Duration::from_secs(60),
+        Some(steps.as_ptr() as usize),
+        0,
+        "early",
+        Some(metrics),
+    );
+    let (mut mesh, group) = single_rank();
+    prepare(&mut pair, "queued", &mut mesh, &group);
+    for _ in 0..32 {
+        pair.prefill_outbox
+            .arm_layerwise(&prompt_forward("queued"))
+            .unwrap();
+    }
+    let completion = pair.prefill.shutdown_completion();
+    drop(pair.prefill);
+    drop(pair.prefill_outbox);
+    assert_eq!(
+        completion.recv_timeout(Duration::from_secs(3)),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+    );
+    assert!(destination.iter().all(|&byte| byte == 0));
+    assert_eq!(
+        transfer_counter(&directory, "tokenspeed:kv_transfer_failures_total"),
+        0.
+    );
+}

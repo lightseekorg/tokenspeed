@@ -1094,7 +1094,6 @@ class ServerArgs:
     disaggregation_decode_allocation_policy: str | None = None
     # None uses the default 60-second CancelAck wait.
     disaggregation_retirement_timeout: float | None = None
-    disaggregation_unsafe_retirement_on_timeout: bool = False
     disaggregation_bootstrap_port: int = 8998
     disaggregation_transfer_backend: str = "mooncake"
     disaggregation_ib_device: str | None = None
@@ -2954,16 +2953,12 @@ class ServerArgs:
 
     def resolve_disaggregation(self):
         timeout = self.disaggregation_retirement_timeout
-        if self.disaggregation_unsafe_retirement_on_timeout:
-            logger.warning(
-                "--disaggregation-unsafe-retirement-on-timeout is deprecated. "
-                "Decode now waits for CancelAck for --disaggregation-retirement-timeout "
-                "seconds (default 60) before releasing the failed request."
-            )
         if timeout is not None:
-            if not 0 < timeout < float("inf"):
+            # Rust Duration rounds to nanoseconds and stores whole seconds in u64.
+            if not 5e-10 <= timeout < 2**64:
                 raise ValueError(
-                    "--disaggregation-retirement-timeout must be finite and positive"
+                    "--disaggregation-retirement-timeout must be finite and positive "
+                    "and fit a nonzero duration (at least 0.5 ns and below 2**64 seconds)"
                 )
             if self.disaggregation_mode != "decode":
                 raise ValueError(
@@ -6870,11 +6865,6 @@ class ServerArgs:
             help="Seconds Decode waits for CancelAck after the first cancellation send "
             "attempt (default: 60). If acknowledgments are missing at expiry, Decode "
             "releases that request's pages; late remote writes may corrupt reused pages.",
-        )
-        parser.add_argument(
-            "--disaggregation-unsafe-retirement-on-timeout",
-            action="store_true",
-            help="Deprecated compatibility option. Decode always uses the CancelAck timeout.",
         )
         parser.add_argument(
             "--epd-admission-max-waiting",

@@ -372,7 +372,8 @@ impl State {
     }
 
     fn ended(&self, room: u64) -> bool {
-        self.cancelled.contains_key(&room)
+        self.shutting_down
+            || self.cancelled.contains_key(&room)
             || matches!(self.rooms.get(room), None | Some(TransferPoll::Failed))
     }
 
@@ -1230,7 +1231,7 @@ impl Shared {
     fn wait_for_step(&self, address: usize, target: u64, room: u64) -> Result<(), String> {
         loop {
             let state = self.state();
-            if state.ended(room) || state.shutting_down {
+            if state.ended(room) {
                 return Err(format!(
                     "Cache-transfer layerwise wait aborted for room {room}"
                 ));
@@ -1311,9 +1312,6 @@ impl Shared {
             }
             if let Some(metadata) = state.prefill_metadata.remove(&room) {
                 break metadata;
-            }
-            if state.shutting_down {
-                return Ok(());
             }
             let (_state, _) = self
                 .metadata_ready

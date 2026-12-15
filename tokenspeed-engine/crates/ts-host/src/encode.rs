@@ -245,11 +245,14 @@ pub fn serve(bootstrap: Py<PyAny>, stop: &AtomicBool) -> Result<(), HostError> {
             settings.tp_rank,
         ))
     });
+    let mut shutdown = crate::pd::Shutdown::default();
     let sender = if settings.http_rvq {
         Sender::start_http_rvq(settings.sender, transfer_metrics)?
     } else {
         Sender::start_with_metrics(settings.sender, transfer_metrics)?
     };
+
+    shutdown.track(sender.shutdown_completion());
 
     let listener = Listener::bind(&settings.collective_bind_host)?;
     let port = listener.port()?;
@@ -297,6 +300,7 @@ pub fn serve(bootstrap: Py<PyAny>, stop: &AtomicBool) -> Result<(), HostError> {
     let served = encode.run(stop);
     // Stops the forward thread and the sender's threads.
     drop(encode);
+    shutdown.wait();
     Ok(served?)
 }
 
