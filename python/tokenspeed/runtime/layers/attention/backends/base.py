@@ -695,11 +695,6 @@ class AttentionBackend(CachePoolBinding, ABC):
         """
         return False
 
-    def build_deferred_metadata(self) -> None:
-        """Build now the forward metadata this backend defers to the forward's
-        first read. The prefill graphs' startup capture calls it inside the
-        managed region that keeps its dummy batches' metadata."""
-
     def prepare_prefill_metadata(
         self, token_capacity: int, bs: int, forward_mode: ForwardMode, *, capture: bool
     ) -> bool:

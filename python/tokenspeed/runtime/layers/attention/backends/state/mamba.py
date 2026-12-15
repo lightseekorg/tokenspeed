@@ -2827,23 +2827,24 @@ class MambaAttnBackend(AttentionBackend):
         """Return the device boundary tensor consumed by prefill scans."""
         return query_start_loc
 
-    def build_deferred_metadata(self) -> None:
-        self._eager_prefill_metadata()
-
     def _eager_prefill_metadata(self) -> MambaForwardMetadata:
         """``forward_metadata``, with an eager extend's convolution metadata
         and scan plan built on first use (a replay's capacity metadata carries
         its own)."""
         metadata = self.forward_metadata
         if metadata.plans_on_first_read:
-            metadata.conv_prefill_metadata = build_causal_conv1d_prefill_metadata(
-                metadata.query_start_loc,
-                metadata.extend_seq_lens_cpu,
-                CAUSAL_CONV1D_BLOCK_M,
-            )
-            metadata.prefill_scan_plan = self._build_prefill_scan_plan(
-                metadata.scan_query_start_loc
-            )
+            # Where its init allocated; the eager forward reads it, never under capture.
+            with self.cache_pool.arena.memory_saver_adapter.named_region(
+                "attention_state"
+            ):
+                metadata.conv_prefill_metadata = build_causal_conv1d_prefill_metadata(
+                    metadata.query_start_loc,
+                    metadata.extend_seq_lens_cpu,
+                    CAUSAL_CONV1D_BLOCK_M,
+                )
+                metadata.prefill_scan_plan = self._build_prefill_scan_plan(
+                    metadata.scan_query_start_loc
+                )
             metadata.plans_on_first_read = False
         return metadata
 

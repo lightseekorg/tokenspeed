@@ -279,10 +279,6 @@ class HybridLinearAttnBackend(AttentionBackend):
         self.full_attn_backend.init_prefill_graph_state(max_num_tokens, max_bs)
         self.linear_attn_backend.init_prefill_graph_state(max_num_tokens, max_bs)
 
-    def build_deferred_metadata(self) -> None:
-        self.full_attn_backend.build_deferred_metadata()
-        self.linear_attn_backend.build_deferred_metadata()
-
     def preallocate_verify_workspace(self, max_bs: int, draft_token_num: int) -> int:
         return self.linear_attn_backend.preallocate_verify_workspace(
             max_bs, draft_token_num
