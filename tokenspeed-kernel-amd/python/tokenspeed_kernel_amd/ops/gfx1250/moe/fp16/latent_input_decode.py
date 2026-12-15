@@ -55,10 +55,7 @@ _TOTAL_N = _ROUTER_N + _LATENT_N + 2 * _SHARED_N
 _NUM_XCDS = 8
 # Batches from which the whole-reduction tiles stream the projection weight
 # with non-temporal (".cs") loads: it is read once, and caching it evicts the
-# activation rows every column tile rereads. With the K3.1 dense projections
-# after it, over cold weights: 24 tokens 54.2 -> 51.6 us, 48 62.4 -> 56.9,
-# 64 64.4 -> 59.9, 128 100.8 -> 97.3, 288 159.5 -> 151.9; alone 0.5-0.7 us
-# faster at 24-64 tokens.
+# activation rows every column tile rereads.
 _STREAMED_WEIGHT_MIN_TOKENS = 17
 
 _counter_cache: dict[tuple[int, int, int], torch.Tensor] = {}
@@ -582,20 +579,15 @@ def _decode_config(tokens: int) -> _SmallBatchConfig | _NoSplitConfig:
     single 16-row weight slice (472 workgroups). Past 64 tokens the row tiles
     multiply the workgroups, so 64-column tiles halve the activation re-reads.
     Past 128 tokens those would take a second wave of workgroups, and
-    128-column tiles keep the grid within one: 1.5x at 144-288 tokens (288:
-    36.8 -> 24.5 us with cold weights) and 1.2x through 511. Row tiles of a
-    column tile run on one XCD, so they read its weight slices through one L2;
-    33-64 tokens order their column tiles that way too (64 tokens 12.0 ->
-    11.1 us). The 64-column tiles stream 256-deep K tiles through a four-deep
-    ring (65-128 tokens 16.8-17.0 -> 14.4-14.8 us against 128-deep tiles in
-    an eight-deep ring) and the 128-column ones 128-deep tiles through a
-    five-deep ring (1.1x at 129-511 tokens, 288: 24.2 -> 22.4 us); the
-    16-column ones keep 256-deep tiles (128-deep: 10-11 -> 14-15 us). The
-    accumulators take the K chunks in order, so the K tile leaves every
-    output's bits.
+    128-column tiles keep the grid within one. Row tiles of a column tile run
+    on one XCD, so they read its weight slices through one L2; 33-64 tokens
+    order their column tiles that way too. The 64-column tiles stream
+    256-deep K tiles through a four-deep ring, the 128-column ones 128-deep
+    tiles through a five-deep ring, and the 16-column ones keep 256-deep
+    tiles. The accumulators take the K chunks in order, so the K tile leaves
+    every output's bits.
     Past 320 tokens the 64-row tiles would take a second wave, so 128-row
-    tiles read from partitioned LDS keep one: 1.3x at 352-512 tokens (384:
-    38.9 -> 29.5 us).
+    tiles read from partitioned LDS keep one.
     """
     if tokens <= 16:
         return _SmallBatchConfig(16, 256, 8, 2)

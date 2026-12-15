@@ -37,9 +37,8 @@ _NUM_XCDS = gl.constexpr(8)
 # multiple of the replay's four-record groups.
 _KDA_STAGED_RECORDS = 16
 # From this batch a head's panels take one program, and the chunked WMMA
-# verify (verify_wmma.py) replaces their steps. At 12-15 requests it is
-# faster than the recurrent kernel (K3.1 c24: 9.1 -> 7.8 us) with the same
-# error against an FP64 verify, in other low-order bits.
+# verify (verify_wmma.py) replaces their steps, with the same error against
+# an FP64 verify, in other low-order bits.
 _KDA_WMMA_MIN_BATCH = 12
 _norm_arrival_counters: dict[tuple[int, int, int], torch.Tensor] = {}
 
@@ -53,8 +52,7 @@ def _kda_value_splits(batch: int) -> int:
     leaving most of the 256 CUs idle. Beyond 16 rows the grid already fills
     the device and splitting only duplicates the convolution and gate work.
     From two requests the verify norms its output, and a head's norm waits
-    for the last of its splits: two requests take four rather than eight
-    (2 x 8 rows 7.1 -> 6.9 us).
+    for the last of its splits: two requests take four rather than eight.
     """
     return max(1, min(8 if batch == 1 else 4, 16 // triton.next_power_of_2(batch)))
 
@@ -64,8 +62,7 @@ def _kda_verify_panel_rows(value_splits: int) -> int:
 
     Each split owns one panel of its share of the head, so a program that
     owns a whole head updates all 128 rows per step: two 64-row panels in
-    series pay the steps' dependent chain twice (12 requests: 9.4 -> 8.5 us
-    with the record stores ahead of the steps).
+    series pay the steps' dependent chain twice.
     """
     return 128 // value_splits
 
@@ -787,7 +784,7 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx1250(
     # A program that owns its head or norms nothing stores the window's
     # records before its panel, so their acknowledgements overlap the steps
     # rather than end the program; split programs that take part in the norm
-    # measured no gain from it.
+    # store them after their panel.
     STORE_EARLY: gl.constexpr = VALUE_SPLITS == 1 or not OUTPUT_NORM
     if STORE_EARLY and owner_split:
         _kda_store_window(
@@ -1283,9 +1280,8 @@ def _launch_kda_verify_gfx1250(
         norm_eps=0.0 if output_norm is None else float(output_norm.eps),
         OUTPUT_NORM=output_norm is not None,
         num_warps=8,
-        # Split programs schedule for four waves per SIMD: 2-6% at 1-8
-        # requests (one request 4.80 -> 4.62 us); whole-head programs keep
-        # the default, which measured 1% faster at 48.
+        # Split programs schedule for four waves per SIMD; whole-head
+        # programs keep the default.
         waves_per_eu=4 if value_splits > 1 else 0,
         num_stages=2,
         debug=False,

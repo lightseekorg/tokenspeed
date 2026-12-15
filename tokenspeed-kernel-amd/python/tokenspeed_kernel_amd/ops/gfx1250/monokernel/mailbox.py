@@ -34,9 +34,8 @@ Memory rules on gfx1250:
   serve a stale line forever.
 * The 64-bit store and load are single-copy atomic, so a pair never mixes an
   old payload with a new tag.
-* A poll round is one trip to device-scope memory (about 0.5-0.7 us on
-  MI455X), and while weights stream it competes with them: poll after the
-  stage's own weight loads, not before.
+* A poll round is one trip to device-scope memory, and while weights stream
+  it competes with them: poll after the stage's own weight loads, not before.
 * Each round reduces the CTA's stale pairs to one count, so all waves of a
   CTA leave a poll at the same round.
 

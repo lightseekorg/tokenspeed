@@ -260,8 +260,8 @@ def gluon_kda_paged_prefill_prepare_gfx1250(
     ).to(gl.float32)
     beta = gl.where(beta_mask, gl.fdiv(1.0, 1.0 + gl.exp(-beta)), 0.0)
     # The column betas, the per-band factors and Q's operand wait in LDS until
-    # they are used: held in registers they kept the kernel above 341 VGPRs,
-    # which fits only 2 programs per CU instead of 3.
+    # they are used: held in registers they would keep the kernel above 341
+    # VGPRs, which fits only 2 programs per CU instead of 3.
     small_layout: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [1, 0])
     beta_smem = gl.allocate_shared_memory(gl.float32, [NB, BC], small_layout)
     beta_smem.store(beta)
@@ -303,8 +303,8 @@ def gluon_kda_paged_prefill_prepare_gfx1250(
 
     # Rows decayed to their band's pivot (lhs) and columns lifted from it; a
     # bridge exp(pivot_b - pivot_J) on row band b's rows meets column band J.
-    # Q's rows, K's rows and K's columns are formed one after the other:
-    # letting the scheduler interleave them made the kernel 10-15% slower.
+    # Q's rows, K's rows and K's columns are formed one after the other
+    # rather than interleaved by the scheduler.
     q_f = q_smem.reshape([NB, BC, D]).load(mf).to(gl.float32)
     q_f = q_f * gl.rsqrt(gl.sum(q_f * q_f, axis=2) + 1e-6)[:, :, None]
     rise = gl.exp2(in_band)
@@ -628,8 +628,7 @@ def _walk_chunks(
         a_ring = gl.allocate_shared_memory(gl.bfloat16, [RING, BT, BT], a_layout)
         # A chunk's output leaves through an LDS slot as one TDM store of
         # whole rows, clipped at the sequence's end by the descriptor: stored
-        # from the WMMA layout it is a 2-byte store per element, which took
-        # a quarter to a third of the walk.
+        # from the WMMA layout it would be a 2-byte store per element.
         o_desc = cdna5.tdm.make_tensor_descriptor(
             output + value_base, (length, V), (H * V, 1), (BT, BV), u_layout
         )
@@ -960,8 +959,7 @@ def gluon_kda_paged_prefill_chain_groups_gfx1250(
     step is short next to a load. M's B-operand reads run down columns,
     which global loads would split into 2-byte accesses. Each entry state
     leaves through an LDS slot as one TDM store of whole rows: stored from
-    the WMMA layout it is sixteen 4-byte stores a lane, which took about
-    half of a step.
+    the WMMA layout it would be sixteen 4-byte stores a lane.
 
     ``PLANNED``: as the walk's; two groups need no chain.
     """
@@ -1558,7 +1556,6 @@ def _launch_state_walk(
                 K=key_dim,
                 V=value_dim,
                 BV=16,
-                # Eight warps: a step 0.40 -> 0.36 us next to four.
                 num_warps=8,
                 **planned,
             )

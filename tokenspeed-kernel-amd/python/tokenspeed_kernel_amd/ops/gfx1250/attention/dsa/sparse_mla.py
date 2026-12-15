@@ -68,13 +68,11 @@ _TOPK_NUM_WARPS = 16
 _ROW_BOUNDED_TOPK_BLOCK_N = 8192
 _ROW_BOUNDED_TOPK_NUM_WARPS = 32
 # Two of those 32-warp programs fill a compute unit. Past this many rows per
-# unit, the wide plan's tiles and warps keep twice the rows resident (4608
-# owned rows of 27k columns: 241.9 -> 191.1 us).
+# unit, the wide plan's tiles and warps keep twice the rows resident.
 _ROW_BOUNDED_TOPK_ROWS_PER_CU = 2
 # Its first pass buckets 8 bits into one histogram copy per lane, so no two
 # lanes of a wave meet on an LDS word however the exponents cluster; the two
-# later passes take 12 bits each (c48's 288 owned rows of 27k columns: 31.7
-# -> 27.7 us, c1's 6 rows 19.7 -> 18.2 us).
+# later passes take 12 bits each.
 _ROW_BOUNDED_TOPK_RADIX0_BITS = 8
 _ROW_BOUNDED_TOPK_HIST_REPLICAS = 32
 # The fused candidate gather stages a row's page positions in LDS, at most
@@ -84,13 +82,11 @@ _ROW_BOUNDED_CANDIDATE_MAX_PAGES = 16384
 _TOPK_WAVES_PER_EU = 1
 _TOPK_HIST_REPLICAS = 4
 # The wide plan compacts its first pass's bucket only from this width; below
-# it, the row-bounded plan's per-lane first pass is faster (prefill tiles of
-# real scores, 8192 x 16384: 232.5 -> 185.1 us, 4096 x 32768: 225.4 -> 195.2).
+# it, rows take the row-bounded plan's per-lane first pass.
 _TOPK_COMPACT_MIN_COLS = 65536
 # Compacting rows walk their two sweeps on twice the warps and tiles, which
-# doubles the loads in flight of a latency-bound row (history-gather prefill
-# rows of 218k-220k scores: 128 rows 159.6 -> 130.1 us, 384 rows 244.5 ->
-# 219.9 us); the selection and its order are unchanged.
+# doubles the loads in flight of a latency-bound row; the selection and its
+# order are unchanged.
 _TOPK_COMPACT_BLOCK_N = 8192
 _TOPK_COMPACT_NUM_WARPS = 32
 # From rows this long, their first pass counts only the buckets above the one
@@ -105,18 +101,15 @@ _SAMPLE_RUN = gl.constexpr(256)
 _SAMPLE_REACH = gl.constexpr(4)
 # Wide rows up to two per compute unit split their first pass and compaction
 # sweep over segments on programs of their own, at most this many: a lone
-# program per row walks its latency-bound sweeps with other units idle (real
-# scores of ~218k-key rows: 16/32/64/80 rows 95/90/97/100 -> 33/33/43/50 us).
+# program per row walks its latency-bound sweeps with other units idle.
 # While one program per unit leaves a row at least _WIDE_SPLIT_LONE_SEGMENTS
 # segments, it takes as many; more rows share units two programs each, whose
-# sweeps store through branches (128/192/256 rows 107/115/122 -> 66/97/105 us).
+# sweeps store through branches.
 _WIDE_SPLIT_MAX_SEGMENTS = 8
 _WIDE_SPLIT_LONE_SEGMENTS = 3
 # Prefill rows over wide workspaces score and select in launch pairs of at
 # most this many rows per compute unit, whole rounds of the wide plan's two
-# programs per unit: a short last round costs as much as a full one (history
-# rows of ~218k-225k keys, 768/1024 rows in 595-row pairs 741.9/949.8 us, in
-# 512-row pairs 654.4/835.8 us).
+# programs per unit: a short last round costs as much as a full one.
 _PREFILL_TOPK_ROWS_PER_CU = 2
 # The split plan lists a row's first-pass bucket in global memory, at most this
 # many keys (larger buckets finish on one program), and ranks the list CHUNK
@@ -129,16 +122,14 @@ _DECODE_TOPK_WAVES_PER_EU = 1
 _DECODE_TOPK_HIST_REPLICAS = 8
 # Decode launches of at most this many rows over buffers at least this wide
 # split each row over BLOCK_N-key tiles: one CTA per row serializes the whole
-# radix select (57k-key rows: 36 us), while split rows run in parallel.
+# radix select, while split rows run in parallel.
 _SPLIT_TOPK_MAX_ROWS = 32
 _SPLIT_TOPK_MIN_COLS = 16384
 _SPLIT_TOPK_BLOCK_N = 4096
 # Every tile scans the 4096-bin histogram; more threads shorten that scan.
 _SPLIT_TOPK_NUM_WARPS = 32
-# From this many rows 16-warp programs finish sooner (16K-217K-key rows: 8
-# rows 11.1-14.1 -> 10.4-12.9 us, 16 and 32 rows 0.7-1.6 us faster); fewer
-# rows keep 32 warps, which the longest rows need (one 217K-key row: 11.8 us,
-# 12.3 on 16 warps).
+# From this many rows the programs take 16 warps; fewer rows keep 32 warps,
+# which the longest rows need.
 _SPLIT_TOPK_MANY_ROWS = 8
 _SPLIT_TOPK_MANY_ROWS_NUM_WARPS = 16
 # A row's programs take its tiles in turn, as many across the rows as give each
@@ -147,17 +138,13 @@ _SPLIT_TOPK_MANY_ROWS_NUM_WARPS = 16
 _SPLIT_TOPK_PROGRAMS_PER_CU = 2
 # The row's last tile ranks the threshold bucket's keys from a list of at most
 # CANDIDATES keys, CHUNK at a time; larger buckets (heavy ties) stream the row
-# again. The bucket of 57k-131k random-normal scores holds about 700-900 keys,
-# 1200-1500 once the scores sit two deviations above zero.
+# again.
 _SPLIT_TOPK_CANDIDATES = 16384
 _SPLIT_TOPK_CHUNK = 2048
 # Per row: the first-pass histogram, then the packed output counter and the
 # tile arrival counter.
 _SPLIT_TOPK_WORKSPACE_STRIDE = (1 << max(_RADIX_BITS)) + 32
-# The histogram launch counts into this many LDS copies: two take 0.8 us off
-# 629k-key rows, whose programs count two or three tiles (8 rows, 19.1 ->
-# 18.3 us for the split top-k), and leave 131k-217k-key rows as they were;
-# four and eight are slower.
+# LDS copies of the histogram that the histogram launch counts into.
 _SPLIT_TOPK_HIST_REPLICAS = 2
 _STANDARD_DECODE_BLOCK_N = 32
 _STANDARD_DECODE_CHUNK_N = 64

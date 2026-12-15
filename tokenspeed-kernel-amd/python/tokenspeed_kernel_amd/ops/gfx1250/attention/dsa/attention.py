@@ -50,9 +50,7 @@ _REGISTERED_TOPK_WIDTHS = (512, 1024, 2048, 2049, 2050, 2051)
 _FP8_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
 _GFX1250_COMPUTE_UNITS = 256
 # Prefill splits each token's selected keys for four waves of 16-head
-# workgroups; chunks of a few hundred tokens otherwise leave CUs idle
-# (12 heads over 217k-token rows: 160 tokens 34.0 -> 27.6 us on 4 splits,
-# 288 tokens 53.8 -> 42.7 on 2, 448 tokens 56.4 -> 53.7 on 2; MI455X).
+# workgroups; chunks of a few hundred tokens otherwise leave CUs idle.
 _PREFILL_SPLIT_WAVES = 4
 # The unsplit prefill kernel rounds each tile's probabilities to FP8 at 2^8
 # times their value and divides the output by it: probabilities under FP8
@@ -347,10 +345,8 @@ def _dsa_selected_dense_wmma_kernel(
         instr_shape=[16, 16, INSTR_K],
     )
     # Unsplit FP8 launches keep the softmax in the score product's layout
-    # (_dsa_selected_dense_wmma_fp8_tile), their row sums one per warp: K3.1's
-    # KVP8 records core on MI455X, 288 rows 28.9-29.1 -> 25.8-26.2 us a call,
-    # 48-96 rows 0.2-0.6 us faster; split launches ran level and keep the
-    # replicated softmax.
+    # (_dsa_selected_dense_wmma_fp8_tile), their row sums one per warp; split
+    # launches keep the replicated softmax.
     SCORE_LAYOUT_SOFTMAX: gl.constexpr = IS_FP8 and KV_SPLITS == 1
     sums_layout: gl.constexpr = gl.SliceLayout(
         2,
@@ -1859,8 +1855,7 @@ def _select_decode_block_h(
     A 16-head tile gathers each selected row once per token rather than once
     per 8 heads. Keep 8 heads while 16-head workgroups, at the split count they
     would run with, leave CUs idle. Past a token per CU, FP8 32-head tiles
-    gather it half as often again (K3.1 KVP8's 288 rows of 96 heads: 28.7 ->
-    26.9 us on MI455X; 192 rows lose 0.3 us, 48 rows 5 us).
+    gather it half as often again.
     """
     if num_heads < 16:
         return 8
@@ -1894,8 +1889,7 @@ def _select_decode_schedule(
     Nine to fifteen FP8 heads (K3.1 TP8's 12) over at most 16 tokens take one
     16-head tile, which pads as many heads as two 8-head tiles but gathers
     each selected row once per token instead of twice, with splits for one
-    wave of CTAs, up to 32 (12 heads, attention + reduce/project on MI455X:
-    8 rows 10.78 -> 10.53 us at 32 splits, 16 rows 13.66 -> 12.63 us at 16).
+    wave of CTAs, up to 32.
     """
     if (
         8 < num_heads < 16

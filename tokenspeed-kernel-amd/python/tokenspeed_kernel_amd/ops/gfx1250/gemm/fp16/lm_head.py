@@ -28,10 +28,9 @@ from .mm import _WARP_BASES_4, _launch_wmma_tdm_dense_tiles
 
 # The TP8 vocab shard (163840 / 8 rows) of the 7168-wide hidden state.
 K3_LM_HEAD_SHAPE = (20480, 7168)
-# One 64-row tile of 128 columns per program streams each weight row once
-# (MI455X, cold weights: 20.6-22.6 us at 17-64 rows, hipBLASLt 28.1-35.0).
-# Past 64 rows the tile re-reads the weight per row tile and hipBLASLt wins;
-# through 16 rows the decode GEMV already streams it once.
+# One 64-row tile of 128 columns per program streams each weight row once.
+# Past 64 rows the tile re-reads the weight per row tile, and hipBLASLt takes
+# those; through 16 rows the decode GEMV already streams it once.
 K3_LM_HEAD_ROWS = (17, 64)
 
 

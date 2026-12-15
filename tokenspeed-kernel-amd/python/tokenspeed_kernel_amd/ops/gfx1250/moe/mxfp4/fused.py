@@ -1782,10 +1782,9 @@ def _has_prefill_weight_launch(w: Any) -> bool:
 class _PrefillWeightLaunch:
     """The weight's part of ``matmul``'s launch with a preshuffled scale.
 
-    ``matmul`` wraps the weight and its scale anew on every call, and a host
-    building a prefill MoE layer's launches that way takes longer than the GPU
-    runs them. This part is built by the same steps once, kept on the weight
-    tensor, and holds no reference to the weight.
+    ``matmul`` wraps the weight and its scale anew on every call, which costs
+    the host on every prefill launch. This part is built by the same steps
+    once, kept on the weight tensor, and holds no reference to the weight.
     """
 
     def __init__(self, w: torch.Tensor, w_scale: torch.Tensor | Tensor) -> None:
@@ -1818,11 +1817,7 @@ def _prefill_weight_launch(
 
 # Prefill GEMMs launched by _launch_prefill_matmul, as (experts, K, N) of their
 # weights, that load the weights non-temporally (".cs") from the given number
-# of routed rows on. Kimi K3 TP8 gate/up and down, whole layer in graphs,
-# median of five rounds on MI455X, neither streamed vs both: 1792 tokens
-# 201.2 -> 196.0 us, 2048 213.1 -> 208.5, 3072 249.6 -> 244.4, 4096 293.3 ->
-# 289.0, 8192 471.3 -> 463.4. Streaming the gate/up alone gains less at each
-# of these sizes; at 1536 tokens both measured -0.9% in one job, +1.6% in another.
+# of routed rows on: Kimi K3 TP8 gate/up and down.
 _PREFILL_STREAMED_WEIGHTS: dict[tuple[int, int, int], int] = {
     (896, 3584, 768): 1792 * 16,
     (896, 384, 3584): 1792 * 16,
@@ -1830,9 +1825,7 @@ _PREFILL_STREAMED_WEIGHTS: dict[tuple[int, int, int], int] = {
 
 # From this many routed rows the cached prefill gate/up gathers its X rows
 # through the route rows >> log2(top_k) and the staged route skips writing
-# the gather rows. Kimi K3 TP8 MoE layer in graphs, median of five rounds on
-# MI455X, gather rows vs skipped: 2048 tokens 208.3 vs 209.3 us, 3072 245.7
-# vs 245.1, 4096 289.2 vs 288.2, 8192 464.3 vs 462.2.
+# the gather rows.
 _PREFILL_GATHER_SHIFT_MIN_ROWS = 4096 * 16
 
 
@@ -1865,8 +1858,8 @@ def _launch_prefill_matmul(
     """The launch ``matmul`` makes for a ragged prefill GEMM of a 2-D ``x``
     with an FP4 ``w`` (see :func:`_has_prefill_weight_launch`), a preshuffled
     ``w_scale``, no bias and the baseline schedule. Only the arguments that
-    change per call are built here, so the host spends a few microseconds
-    where ``matmul`` and its wrappers spend tens. With ``gather_shift``,
+    change per call are built here, which keeps the host's work per launch
+    small. With ``gather_shift``,
     output row ``i`` gathers X row ``gather_indx[i] >> gather_shift``, which
     ``matmul`` does not offer."""
     weight = _prefill_weight_launch(w, w_scale)
@@ -2383,17 +2376,11 @@ def _precomputed_topk_route_small_m_gfx1250_kernel(
 
 
 # The histogram packs two counts of up to G into each int32, so G < 2^15.
-# Below that the one launch beat the staged route, then four launches, at
-# every measured batch, with or without a quantize riding it: 896 experts
-# top-16 up to 2040 tokens (19.5 vs 29.8 us), 384 top-6 and 256 top-8 alike.
 _SMALL_ROUTE_MAX_GATES = (1 << 15) - 1
 # Lower limits for the FP8 route in graph captures by (experts, top-k), above
-# which the staged route's three launches, the cast riding the first, measured
-# faster on the GPU. Kimi K3 TP8, us small vs staged: the route alone at 1024
-# tokens 12.8 vs 13.5; the MoE layer in graphs at 1152 tokens 177.0 vs 172.0,
-# 1536 195.0 vs 186.5, 2047 230.7 vs 212.8. Eager calls keep the one launch:
-# the host bounds them, and the staged route's two more launches cost it more
-# (eager layer 292.1 vs 330.9, 300.7 vs 334.7, 303.5 vs 332.2).
+# which the staged route's three launches take over, the cast riding the
+# first. Eager calls keep the one launch: the host bounds them, and the
+# staged route's two more launches cost it more.
 _FP8_GRAPH_SMALL_ROUTE_MAX_GATES = {(896, 16): 1024 * 16}
 _SMALL_ROUTE_NUM_WARPS = 4
 # Rows per placement program. Every program rebuilds the full histogram, while
@@ -2582,8 +2569,7 @@ def _precomputed_topk_route_small_m_gfx1250(
 # (same-expert rows earlier in its chunk). 1024-gate chunks keep the table a
 # few dozen rows deep at prefill batches, so one scan step covers it, while
 # 128-gate placing programs rank their gates in one compare tile. Placing
-# costs little besides its scattered output stores, about 3 us per output at
-# 3072 tokens; walking more 128-gate steps per program only measured slower.
+# costs little besides its scattered output stores.
 _LARGE_ROUTE_CHUNK = 1024
 _LARGE_ROUTE_PLACE_CHUNK = 128
 _LARGE_ROUTE_PLACE_STEPS = 1
@@ -2955,8 +2941,7 @@ def _precomputed_topk_route_large_m_gfx1250(
     divided by the scalar ``act_scale`` tensor (or not scaled when ``None``).
     Without ``gate_scale`` the route weights are not gathered and ``None``
     takes their place; without ``gather`` neither are the gather rows (a
-    valid row's is its scatter row // top-k). Each scattered output costs
-    microseconds.
+    valid row's is its scatter row // top-k).
     """
     if quantize_into is not None and quantize_fp8_into is not None:
         raise ValueError("choose one of quantize_into and quantize_fp8_into")
@@ -3474,15 +3459,9 @@ _PREFILL_DOWN_TILES = {
 # Updates of those tiles by (experts, hidden, intermediate per partition,
 # top-k, SiTU): the gate/up and down updates, and the routed rows per expert
 # below which the down and the gate/up projections take 32-row tiles. Kimi K3
-# TP8 from 1024 to 8192 tokens: one M tile per swizzle group (GROUP_M 1), so
-# an expert's N tiles run back to back on one XCD, took 3-6% off both
-# projections. Four gate/up warps (32x128 per warp instead of 32x64, so fewer
-# LDS operand reads per WMMA) took another 2-3% off gate/up at 1024 and 8192
-# tokens; at 3072 tokens they measured 0-1% faster. 32-row tiles against
-# 64-row ones, us: down at 1024 tokens (18 rows per expert) 63.1 vs 66.3,
-# 1280 (23) 67.5 vs 68.1, 1408 (25) 69.9 vs 68.9, 1536 (27) 73.8 vs 71.3;
-# gate/up at 1024 90.5 vs 90.3, 1280 87.2 vs 91.4, 1536 91.3 vs 93.5, 1792
-# (32) 101.5 vs 98.5, 3072 (55) 124.9 vs 116.5.
+# TP8: one M tile per swizzle group (GROUP_M 1) runs an expert's N tiles back
+# to back on one XCD, and four gate/up warps (32x128 per warp instead of
+# 32x64) need fewer LDS operand reads per WMMA.
 _PREFILL_FP8_SHAPE_TILES = {
     (896, 3584, 384, 16, True): (
         {"group_m": 1, "num_warps": 4},
@@ -3519,12 +3498,7 @@ _PREFILL_MXFP4_ACTIVATION_DOWN_TILES = {
 # at 16 Kimi K3 requests, while a single request has too few programs to pair.
 _DECODE_PAIR_N_TILES_PROGRAMS_PER_CU = 16
 
-# N tiles per decode down program by batch size, where measured per shape:
-# median of three rounds of graph replays over rotated random weights on
-# MI450. Kimi K3 TP8, us at 1 / 2 / 4 N tiles: 4 tokens 5.48 / 6.10 / 8.02,
-# 8 9.74 / 8.76 / 10.14, 16 14.42 / 14.30 / 13.01, 32 22.39 / 21.03 / 23.25,
-# 48 28.71 / 26.30 / 24.96, 288 50.81 / 47.03 / 43.30; the whole layer at 48
-# tokens 80.0 -> 79.1 us, 128 110.4 -> 108.6, 288 136.3 -> 131.6.
+# N tiles per decode down program by batch size, per shape (Kimi K3 TP8).
 # Key: (experts, hidden, intermediate per partition, top-k).
 _DECODE_DOWN_N_TILES: dict[
     tuple[int, int, int, int], tuple[tuple[int, int, int], ...]
@@ -3541,8 +3515,7 @@ _DECODE_DOWN_N_TILES: dict[
 # Decode GEMMs, as (experts, K, N) of their weights, that stream the weights
 # with non-temporal (".cs") loads from the given number of rows (routes) on:
 # each expert's weights are read once, and caching them evicts the activation
-# rows that every program rereads. Kimi K3 TP8 gate/up and down, measured on
-# the whole layer; below 7 tokens the down measured no faster streamed.
+# rows that every program rereads. Kimi K3 TP8 gate/up and down.
 _DECODE_STREAMED_WEIGHTS: dict[tuple[int, int, int], int] = {
     (896, 3584, 768): 1,
     (896, 384, 3584): 7 * 16,
@@ -3557,10 +3530,7 @@ def _decode_w_cache_modifier(num_experts: int, k: int, n: int, rows: int) -> str
 # Decode GEMMs, as (experts, K, N) of their weights, that store their output
 # rows non-temporally (".cs") from the given number of rows on. The Kimi K3
 # TP8 down writes 15 MB or more of route rows there, read once by the weighted
-# sum. Whole layer, median of three rounds on MI455X: 192 tokens 106.8 ->
-# 106.6 us, 224 110.6 -> 110.3, 256 113.2 -> 111.9, 288 116.6 -> 115.0, 384
-# 126.6 -> 122.7, 768 163.1 -> 156.0; from 32 to 160 tokens it measured
-# 0.1-0.7 us slower.
+# sum.
 _DECODE_STREAMED_OUTPUTS: dict[tuple[int, int, int], int] = {
     (896, 384, 3584): 192 * 16,
 }
@@ -3658,26 +3628,12 @@ def _launch_decode_routes_down(
     return y
 
 
-# Batch sizes at which the decode MoE ran faster with GEMMs that read each
-# expert's rows straight from the top-k ids, without the routing launch, and
-# the gate/up K tile and ring depth and the down N tiles of those GEMMs:
-# median of three rounds of graph replays over rotated random weights on
-# MI450. Kimi K3 TP8 per layer on N-major gate/up weights: 1 token 15.46 ->
-# 12.20 us, 2 15.86 -> 13.20, 4 18.54 -> 17.16, 6 25.62 -> 21.97, 8 27.89 ->
-# 26.47; 12 tokens measured even. On K-plane gate/up weights, against the
-# routed launch on N-major ones: 1 token 12.29 -> 11.08, 4 17.07 -> 15.36,
-# 8 24.48 -> 22.47, 12 33.36 -> 32.39, 16 41.48 -> 36.97. At 9-15 tokens a
-# two-slot ring measured faster on MI455X (9 27.4 -> 26.8, 10 29.2 -> 27.7,
-# 12 31.2 -> 30.0, 15 34.3 -> 32.6); at 6-8 and at 16 tokens it lost 4-5 us.
-# Casting the token rows to E4M3 in their ring slots fits four three-slot
-# programs per CU instead of three, so at 9-12 tokens, where every program
-# that computes is then resident, three slots won again (9 26.98 -> 23.73,
-# 10 28.40 -> 25.19, 11 29.45 -> 26.44, 12 30.38 -> 27.34, with the routes
-# taken last to first); from 13 tokens (32.61 against 31.09) the separate
-# E4M3 tile stayed faster. At 16 tokens two slots ran five programs per CU,
-# which left some of the 1266 computing programs a second wave; two in-place
-# slots with their W padded every 512 bytes run six per CU, all 1536 programs
-# at once (35.6 -> 33.8 us; three slots before).
+# Batch sizes at which the decode MoE uses GEMMs that read each expert's rows
+# straight from the top-k ids, without the routing launch, and the gate/up K
+# tile and ring depth and the down N tiles of those GEMMs. Casting the token
+# rows to E4M3 in their ring slots fits four three-slot programs per CU
+# instead of three; at 16 tokens two in-place slots with their W padded every
+# 512 bytes fit six per CU, so every program runs in one wave.
 # Key: (experts, hidden, intermediate per partition, top-k, SiTU activation,
 # K-plane gate/up weights); entries (first tokens, last tokens, gate/up K
 # tile, ring slots, down N tiles, E4M3 cast in place).
@@ -3722,9 +3678,9 @@ def _route_free_decode_moe(
     out_dtype: torch.dtype,
     out: torch.Tensor | None,
 ) -> torch.Tensor | None:
-    """The FP8-activation decode MoE without its routing launch where
-    ``_ROUTE_FREE_DECODE`` measured it faster, else None. Each GEMM row has
-    the bits of the routed launch's, so the output does too."""
+    """The FP8-activation decode MoE without its routing launch at the batch
+    sizes ``_ROUTE_FREE_DECODE`` lists, else None. Each GEMM row has the bits
+    of the routed launch's, so the output does too."""
     w13_raw = _raw(w13_weight)
     tokens, top_k = map(int, topk_ids.shape)
     shape = (
@@ -3985,10 +3941,7 @@ def gluon_mxfp_precomputed_mxfp4_fused_moe(
                     if topk_ids.numel() < small_gate_up_rows * num_experts:
                         gate_up_block_m = 32
                 # These shapes launch their prefill GEMMs from the weights'
-                # cached part of the launch. Kimi K3 TP8 MoE layer, host time
-                # per eager call through matmul vs cached: 2048 tokens 317 vs
-                # 215 us, 8192 322 vs 217; back-to-back eager layers, which
-                # the host bounds below about 4096 tokens: 2048 323 vs 230.
+                # cached part of the launch, which saves host time per call.
                 cached_weight_launch = (
                     block_m is None
                     and not partial_tdm

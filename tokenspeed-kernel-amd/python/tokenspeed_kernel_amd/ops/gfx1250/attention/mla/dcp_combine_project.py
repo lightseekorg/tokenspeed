@@ -32,11 +32,9 @@ from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
 
 _BLOCK_M = 16
 # Tokens a program merges and projects, one per warp: half the WMMA row tile,
-# so twice the programs stream the records (MI455X, gated, 48/64/72/96/288
-# rows: 6.21/5.37/4.85/6.33/9.58 us as two launches -> 3.65/5.25/4.49/4.93/
-# 7.09 us), and a quarter up to _FEW_ROWS_MAX_TOKENS tokens, where the
-# programs' extra weight reads cost less than the streams they add (cold, 48/
-# 64/72 rows: 3.76/3.84/3.88 -> 3.36/3.58/3.56 us; 96 rows 3.99 -> 4.41).
+# so twice the programs stream the records, and a quarter up to
+# _FEW_ROWS_MAX_TOKENS tokens, where the programs' extra weight reads cost
+# less than the streams they add.
 _ROWS = 8
 _FEW_ROWS = 4
 _FEW_ROWS_MAX_TOKENS = 72

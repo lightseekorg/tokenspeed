@@ -33,25 +33,20 @@ from tokenspeed_kernel_amd.ops.gfx1250.attention.dsa.sparse_mla import (
 _WARP_SIZE = 32
 # A row's top scores share leading bits, and lanes of a wave adding to one
 # bucket serialize on its LDS word. Four 8-bit passes into a histogram copy
-# per lane keep a wave's adds in 32 banks: 288 rows of equal scores
-# 198 -> 26 us, of narrow ones 53 -> 25 us, of normal ones 23.7 -> 21.9 us
-# on MI455X against 11, 11, 10 bits with four copies in the first pass.
+# per lane keep a wave's adds in 32 banks.
 _RADIX_BITS = 8
 _HISTOGRAM_REPLICAS = _WARP_SIZE
 _NUM_WARPS = 16
 # A row's candidates from every rank stay in registers: 32 per lane.
 _MAX_COLUMNS = 32 * _WARP_SIZE * _NUM_WARPS
 # Up to a row per CU, twice the warps per row where every lane still keeps one
-# of a rank's candidates: 48-192 rows of 8 x 2048 13.4-15.8 -> 10.3-12.3 us on
-# MI455X; past a row per CU they lose (288 rows 21.2 -> 22.3 us).
+# of a rank's candidates.
 _ROW_PER_CU_NUM_WARPS = 32
 # Past a row per CU, capping VGPRs at 128 (8 waves per SIMD) lets two rows
-# share a CU: 288 rows 28.8 -> 23.2 us, 4096 rows 252 -> 202 us on MI455X.
-# Up to a row per CU the few spills that costs measured up to 0.6 us slower.
+# share a CU, at the cost of a few spills.
 _SHARED_CU_WAVES_PER_EU = 8
 # K3.1's KVP8 top-2048 rows (eight ranks of 2048 candidates) take the
-# warp-picked passes and 16-byte loads: 288 rows 19.6-23.3 -> 15.1-18.0 us,
-# 48-96 rows 10.6-13.8 -> 9.4-11.7 us on MI455X.
+# warp-picked passes and 16-byte loads.
 _WARP_PICK_SHAPES = frozenset({(8, 2048)})
 
 

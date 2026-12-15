@@ -40,17 +40,14 @@ _ROW_BYTES = _HEAD_DIM + 4
 _MXFP4_ROW_BYTES = _HEAD_DIM // 2 + 4
 _BLOCK_N = 128
 _MAX_GROUP = 8
-# Programs per compute unit sharing a decode call's key tiles: two beat one
-# and four on MI455X from 4 to 48 requests.
+# Programs per compute unit sharing a decode call's key tiles.
 _PROGRAMS_PER_CU = 2
 # From this many 6-row requests on, mxfp4 calls stream page tiles through a
 # TDM ring of _KEY_RING slots per program, _RING_PROGRAMS_PER_CU programs per
 # compute unit. 8-row groups take the ring at any request count: its 249-VGPR
-# programs run four per compute unit where 128-key register tiles run two
-# (one request over 131k / 217k / 629k keys: 7.6 / 11.2 / 22.4 -> 7.0 / 9.2 /
-# 16.7 us; two and four requests over 217k: 17.0 / 30.6 -> 13.0 / 22.0 us).
+# programs run four per compute unit where 128-key register tiles run two.
 # One request's decode rows stride each program's pages over the programs
-# (_strided_rows_logits_kernel): 6.9 / 9.1 / 16.6 -> 5.1 / 6.3 / 13.4 us.
+# (_strided_rows_logits_kernel).
 _RING_MIN_REQUESTS = 20
 _KEY_RING = 4
 _RING_PROGRAMS_PER_CU = 4
@@ -2322,15 +2319,15 @@ def launch_gluon_dsa_decode_rows_logits_gfx1250(
 
 
 # Prefill tile: sixteen rows over four warps (four rows' heads per warp) and
-# 64-key tiles beat wider tiles, which spill, on MI455X.
+# 64-key tiles; wider tiles spill.
 _PREFILL_ROWS = 16
 _PREFILL_WARPS = 4
 _PREFILL_BLOCK_N = 64
 _PREFILL_PROGRAMS_PER_CU = 8
 # Up to this many row groups, where the grid above leaves each program fewer
 # than _PREFILL_SHORT_RUN_TILES key tiles, one round of two programs per CU
-# over longer runs beats four rounds of short ones: every program loads its
-# group's queries and fills its two-tile pipeline again.
+# over longer runs replaces four rounds of short ones: every program loads
+# its group's queries and fills its two-tile pipeline again.
 _PREFILL_FEW_GROUPS = 8
 _PREFILL_SHORT_RUN_TILES = 24
 _PREFILL_FEW_GROUPS_PROGRAMS_PER_CU = 2
