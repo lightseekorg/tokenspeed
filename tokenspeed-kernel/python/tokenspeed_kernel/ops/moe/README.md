@@ -1119,8 +1119,9 @@ The kernel is sized for every SM of the device. Above 128 rows per rank its
 router spans several CTAs and deadlocks across ranks when another kernel holds
 SMs during the launch, so the caller must not overlap it with work on another
 stream. Both MXFP4 and NVFP4 MegaMoE join shared-expert work immediately before
-launch. Routing and latent projection may overlap shared computation beforehand;
-shared-expert TP reduction may overlap routed normalization and projection
+launch. Kimi stages MXFP8 or NVFP4 activations and clears unused expert
+IDs before the join, overlapping this work with the shared expert. The
+shared-expert TP reduction can overlap routed normalization and projection
 afterward.
 
 The kernel takes BF16 rows, int32 expert ids and FP32 route weights, and

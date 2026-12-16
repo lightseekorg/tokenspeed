@@ -787,6 +787,25 @@ class MoELayer(torch.nn.Module):
                 )
         return self._input_buffer_factory(num_tokens, max_tokens)
 
+    def prepare_mega_moe_inputs(
+        self,
+        hidden_states: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_weights: torch.Tensor,
+        max_tokens: int,
+    ) -> object | None:
+        """Stage local inputs before the shared stream joins.
+
+        Pass the result to the next forward as ``routing_prepared``. Plans
+        whose producers already prepared their inputs need no extra work.
+        """
+        prepare = self.plan["prepare_mega_moe_inputs"]
+        if prepare is None:
+            return None
+        return prepare(
+            self.plan, self, hidden_states, topk_ids, topk_weights, max_tokens
+        )
+
     def mega_moe_staging_buffers(self, num_tokens: int) -> MegaMoEStagingBuffers | None:
         """The planned MegaMoE launch's input views for ``num_tokens`` rows.
 

@@ -3282,6 +3282,7 @@ class KimiLinearMoE(nn.Module):
         out: torch.Tensor | None = None,
         *,
         defer_topk_reduce: bool,
+        routing_prepared: object | None = None,
     ) -> torch.Tensor:
         """Run the selected SiTU MoE (kernel-routing or precomputed-TopK)."""
         plan = self.execution_plan
@@ -3306,6 +3307,7 @@ class KimiLinearMoE(nn.Module):
             do_finalize=do_finalize,
             out=out,
             defer_topk_reduce=defer_topk_reduce,
+            routing_prepared=routing_prepared,
             routing_staged=False,
         )
         # The kernel returns this rank's partial; the caller owns its reduction.
@@ -3878,13 +3880,9 @@ class KimiLinearMoE(nn.Module):
         local_hidden = hidden_states.narrow(0, start, num_tokens)
         local_prefix = prefix_sum.narrow(0, start, num_tokens)
 
-        quant_out = None
         routing_out = None
         if self.execution_plan.use_mega_moe:
-            activation, scales, ids, weights = self.experts.input_buffers(
-                num_tokens, max_tokens
-            )
-            quant_out = (activation, scales)
+            _, _, ids, weights = self.experts.input_buffers(num_tokens, max_tokens)
             routing_out = (weights, ids)
 
         shared_communication = None
@@ -3975,27 +3973,27 @@ class KimiLinearMoE(nn.Module):
                         device=hidden_states.device,
                     )
 
-            if self.experts.plan["weight_dtype"] == "nvfp4":
+            routing_prepared = None
+            if self.execution_plan.use_mega_moe:
+                routing_prepared = self.experts.prepare_mega_moe_inputs(
+                    routed_input, topk_ids, topk_weights, max_tokens
+                )
+            elif self.experts.plan["weight_dtype"] == "nvfp4":
                 if num_tokens > 0:
                     routed_input = fp4_quantize(
                         routed_input,
                         self.experts.w13_input_scale_quant,
                         is_sf_swizzled_layout=False,
                         enable_pdl=pdl_enabled(),
-                        out=quant_out,
                     )
                 else:
                     routed_input = (
-                        quant_out
-                        if quant_out is not None
-                        else (
-                            hidden_states.new_empty(
-                                (0, self.routed_hidden // 2), dtype=torch.uint8
-                            ),
-                            hidden_states.new_empty(
-                                (0, self.routed_hidden // 16), dtype=torch.uint8
-                            ),
-                        )
+                        hidden_states.new_empty(
+                            (0, self.routed_hidden // 2), dtype=torch.uint8
+                        ),
+                        hidden_states.new_empty(
+                            (0, self.routed_hidden // 16), dtype=torch.uint8
+                        ),
                     )
 
             if shared_communication is not None:
@@ -4068,6 +4066,7 @@ class KimiLinearMoE(nn.Module):
                 max_num_tokens_per_gpu=max_tokens,
                 do_finalize=True,
                 defer_topk_reduce=False,
+                routing_prepared=routing_prepared,
             )
 
             if shared_communication is not None:
