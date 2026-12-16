@@ -102,12 +102,12 @@ other weight owners, over a dedicated named process group; ordinary prefetch,
 acquire and release do not.
 
 A prefetch submits a layer's copy-engine copies on the store's copy stream.
-With driver API 12.8 or newer, the worker uses device flags and batched
-copies. Older drivers lack batch submission and can reject stream waits
-and writes on virtual memory mappings used by expandable segments and
-memory-saver pools. On these drivers the worker uses mapped pinned host
-flags and submits individual asynchronous device copies on the same stream.
-Only the counters are host-backed. The weight data stays on the GPUs.
+The store selects batched copies on driver API 12.8 or newer and individual
+asynchronous copies on older drivers. Both use the same stream and keep the
+weight data on the GPUs. Separately, the store probes a stream write and wait
+on the actual device counters at startup. If the driver rejects the address
+(e.g. a virtual mapping from expandable segments or a memory-saver pool),
+the store uses mapped pinned host memory for the counters.
 The schedule splits each peer's bytes into chunks of 8 MB divided by the number
 of owners and takes one chunk from every peer per round, in a fixed per-rank
 random order. Submitting a layer's tens of thousands of copies blocks while

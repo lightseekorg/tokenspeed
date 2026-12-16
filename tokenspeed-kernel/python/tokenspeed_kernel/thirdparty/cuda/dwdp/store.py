@@ -38,6 +38,7 @@ from tokenspeed_kernel.ops.communication._cuda.peer_copy import (
     CopyEngineWorker,
     SequenceFlags,
     build_copy_schedule,
+    load_peer_copy_module,
 )
 from tokenspeed_kernel.ops.communication.peer_weights import (
     ExpertPartition,
@@ -181,8 +182,13 @@ class CudaPeerWeightStore:
         self._published = torch.cuda.Event()
         self._published.record(torch.cuda.current_stream(device))
         self._slots = [_Slot(0, 0, 0, None, None) for _ in range(2)]
-        self._flags = SequenceFlags(4, device)
-        self._copy_engine = CopyEngineWorker(device, self._stream, BATCH_COPIES)
+        self._flags = SequenceFlags.for_device(4, device)
+        self._copy_engine = CopyEngineWorker(
+            device,
+            self._stream,
+            BATCH_COPIES,
+            batch_copy=load_peer_copy_module().supports_batch_copy(),
+        )
         self._layers: dict[int, _Layer] = {}
         self._views: dict[int, dict[str, torch.Tensor]] = {}
         self._owned_views: dict[int, dict[str, torch.Tensor]] = {}
@@ -898,7 +904,7 @@ class CudaPeerWeightStore:
             )
         self._published.synchronize()
         self._copy_engine.close()
-        # Readers release on their own streams through device flags.
+        # Readers write release flags on their own CUDA streams.
         torch.cuda.synchronize(self.device)
         if self._finalized:
             self._barrier()
