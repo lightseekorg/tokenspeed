@@ -88,10 +88,12 @@ BANK_BLOCKS = 8
 # columns are the attention output's gate logits.
 KDA_PROJECTION = 6288
 
-# The router logits of the two paths differ only by FP32 summation order, so
-# a row whose 16th and 17th biased scores lie closer than this may still route
-# differently; such rows are left out of the comparison.
-ROUTE_MARGIN = 2**-20
+# The tail's router takes the mixed rows times the norm weight, rounded to
+# BF16 before the norm, and scales its logits by the norm's 1 / rms; the
+# regular path rounds the normalized rows. The two paths' biased scores differ
+# by those roundings, so a row whose 16th and 17th scores lie closer than this
+# may route differently; such rows are left out of the comparison.
+ROUTE_MARGIN = 2**-9
 # Per compared row: the error's norm against the norm of the row's change, and
 # its largest element against the change's root mean square. Each bound is twice
 # the largest value measured over every case, both steps and all ranks, rounded
