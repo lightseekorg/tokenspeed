@@ -272,15 +272,17 @@ def test_fused_sampled_markov_matches_reference_with_filters_and_graph_replay(
             ws,
             vocab,
             output,
-            mutate_base_logits=False,
+            mutate_base_logits=True,
         )
     base_logits.normal_()
+    base_logits_snapshot = base_logits.clone()
     start_pos += 29
     anchors.copy_((anchors + 5) % vocab)
     fused_draft_probs.fill_(-5.0)
     graph.replay()
     captured_tokens = captured.clone()
     captured_probs = fused_draft_probs[write_slots].clone()
+    base_logits.copy_(base_logits_snapshot)
     fused_draft_probs.fill_(-5.0)
     eager = torch.empty_like(captured_tokens, memory_format=torch.contiguous_format)
     sample_dspark_block_sampled(
@@ -294,7 +296,7 @@ def test_fused_sampled_markov_matches_reference_with_filters_and_graph_replay(
         ws,
         vocab,
         eager,
-        mutate_base_logits=False,
+        mutate_base_logits=True,
     )
     assert torch.equal(captured_tokens, eager)
     torch.testing.assert_close(
