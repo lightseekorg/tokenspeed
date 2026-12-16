@@ -276,6 +276,7 @@ def test_eager_liveness_completion_submits_scalar_on_execution_stream(
         global_batch_size=[0, int(bool(peer_tokens))],
         global_num_decodes=[0, int(bool(peer_tokens))],
         all_decode_or_idle=True,
+        prompt_logprob_ranks=frozenset(),
         liveness_probe=peer_tokens == 0,
         liveness_groups=(participants,),
     )
@@ -381,6 +382,7 @@ def test_all_idle_liveness_replay_uses_only_dummy_rows_and_pages():
         global_batch_size=[0, 0, 0, 0],
         global_num_extends=[0, 0, 0, 0],
         need_idle_forward=True,
+        prompt_logprob_ranks=frozenset(),
         liveness_probe=True,
     )
     ModelExecutor.execute_idle_forward(executor, metadata)

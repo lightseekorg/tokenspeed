@@ -1041,6 +1041,7 @@ fn run(
                     dp.num_tokens,
                     dp.batch_sizes,
                     dp.num_extends,
+                    dp.prompt_logprob_ranks,
                     dp.idle_forward,
                     dp.liveness_probe,
                 )
@@ -1123,6 +1124,7 @@ fn run(
                         dp.num_tokens,
                         dp.batch_sizes,
                         dp.num_extends,
+                        dp.prompt_logprob_ranks,
                         dp.liveness_probe,
                     ),),
                 )

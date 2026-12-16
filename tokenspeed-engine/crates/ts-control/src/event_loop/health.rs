@@ -518,7 +518,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         self.commit_down_to(0, events, outputs, released)?;
         events.push(pd_event(ForwardEventKind::Abort, &rid, -1));
         self.record_scheduler_metrics(None, &[], 0);
-        let dp = self.dp_round(None, stop, false, LivenessVote::Blocked)?;
+        let dp = self.dp_round(None, false, stop, false, LivenessVote::Blocked)?;
         let forwarded = dp.as_ref().is_some_and(|dp| dp.idle_forward);
         if let Some(dp) = dp.filter(|dp| dp.idle_forward) {
             if self.copies_confirmed_at.is_none() {

@@ -1521,7 +1521,7 @@ def test_a_data_parallel_forward_carries_every_ranks_batch(executor):
 
     pending = plane.execute(
         _plan_with_one_request("r1"),
-        ([3, 0], [1, 0], [1, 0], False, False),
+        ([3, 0], [1, 0], [1, 0], [], False, False),
         None,
         None,
         (None, 0),
@@ -1531,6 +1531,7 @@ def test_a_data_parallel_forward_carries_every_ranks_batch(executor):
     _, completed = plane.complete(pending)
     assert completed[0] == [100]
     (metadata,) = executor.dp_metadata
+    assert not metadata.prompt_logprob_ranks
     assert metadata.global_num_tokens == [3, 0]
     assert metadata.global_forward_mode == [
         int(ForwardMode.EXTEND),
@@ -1548,7 +1549,7 @@ def test_an_idle_data_parallel_rank_runs_an_idle_forward(executor):
     assert (
         plane.execute(
             _plan_with_one_request("r1"),
-            ([0, 6], [0, 2], [0, 0], True, False),
+            ([0, 6], [0, 2], [0, 0], [], True, False),
             None,
             None,
             None,
@@ -1562,6 +1563,13 @@ def test_an_idle_data_parallel_rank_runs_an_idle_forward(executor):
     assert metadata.need_idle_forward
     assert metadata.global_num_decodes == [0, 2]
     assert metadata.all_decode_or_idle
+
+
+def test_frozen_rank_joins_prompt_scoring_for_an_active_peer(executor):
+    plane = _data_plane(DeviceHandle(executor, fence_l2_transfers_before_forward=False))
+    plane.idle_forward(([0, 6], [0, 1], [0, 1], [1], False))
+    (metadata,) = executor.idle_forwards
+    assert metadata.prompt_logprob_ranks == {1}
 
 
 def test_a_plan_without_a_batch_runs_no_forward(executor):
@@ -1811,9 +1819,9 @@ def test_liveness_stamp_waits_for_its_one_idle_forward(executor, all_idle, ascen
     executor.device_module = Mock()
     executor.device_module.stream.return_value = nullcontext()
     dp = (
-        ([0, 0], [0, 0], [0, 0], True, True)
+        ([0, 0], [0, 0], [0, 0], [], True, True)
         if all_idle
-        else ([0, 6], [0, 2], [0, 0], True, False)
+        else ([0, 6], [0, 2], [0, 0], [], True, False)
     )
     plan = _scheduler(max_batch_size=4).next_execution_plan()
     assert plane.execute(plan, dp, None, None, None, None) is None
@@ -1839,7 +1847,7 @@ def test_frozen_idle_preserves_collective_metadata(executor, probe):
         DeviceHandle(executor, fence_l2_transfers_before_forward=False),
         liveness_groups=((0, 1),),
     )
-    plane.idle_forward(([0, 0], [0, 0], [0, 0], probe))
+    plane.idle_forward(([0, 0], [0, 0], [0, 0], [], probe))
     (metadata,) = executor.idle_forwards
     assert metadata.liveness_probe is probe
     assert metadata.liveness_groups == (((0, 1),) if probe else ())

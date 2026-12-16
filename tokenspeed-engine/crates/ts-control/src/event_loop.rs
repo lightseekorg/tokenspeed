@@ -513,6 +513,8 @@ pub struct DpRound {
     pub batch_sizes: Vec<i64>,
     /// Prefill rows in each rank's batch.
     pub num_extends: Vec<i64>,
+    /// World ranks with prompt rows to score in this chunk.
+    pub prompt_logprob_ranks: Vec<usize>,
     /// This rank has no batch while another has: it runs an idle forward so
     /// the model's collectives see every rank.
     pub idle_forward: bool,
@@ -1464,7 +1466,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             } else {
                 LivenessVote::Blocked
             };
-            if let Some(dp) = self.dp_round(None, &mut stop, copies_clear, vote)? {
+            if let Some(dp) = self.dp_round(None, false, &mut stop, copies_clear, vote)? {
                 if dp.idle_forward && memory_resident {
                     if !copies_clear {
                         self.data_plane.idle_forward(&dp)?;
@@ -1705,14 +1707,21 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         let dp_unlock = self.peer.as_ref().is_some_and(Peer::lends_scheduler)
             && !has_device_copies
             && self.copies_confirmed_at.is_none();
+        // Share the actual chunk plan with the batch counts, including when a
+        // request's scoring range starts in a later chunk.
+        let mut logprobs = forward
+            .as_ref()
+            .map(|batch| self.outputs.logprob_plan(batch));
+        let has_prompt_rows = logprobs.as_ref().is_some_and(|plan| plan.input.is_some());
         if evidence.has_business {
             self.observe_business_work();
         }
         let vote = self.liveness_vote(true);
-        let dp = self.dp_round(forward.as_ref(), stop, dp_unlock, vote)?;
+        let dp = self.dp_round(forward.as_ref(), has_prompt_rows, stop, dp_unlock, vote)?;
         if dp.as_ref().is_some_and(|dp| dp.idle_forward) {
             // Padding for a peer is not a local request batch.
             forward = None;
+            logprobs = None;
         }
         let planned_sizes = self.record_scheduler_metrics(
             forward.as_ref(),
@@ -1733,9 +1742,6 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             ),
             _ => None,
         };
-        let logprobs = forward
-            .as_ref()
-            .map(|batch| self.outputs.logprob_plan(batch));
         let history = match (&forward, self.history.as_mut()) {
             (Some(batch), Some(rows)) => rows.seeds(batch, &self.outputs)?,
             _ => None,
@@ -4381,6 +4387,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
     fn dp_round(
         &mut self,
         forward: Option<&ForwardBatchView>,
+        has_prompt_rows: bool,
         stop: &mut bool,
         allow_unlock: bool,
         vote: LivenessVote,
@@ -4423,6 +4430,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                     num_tokens: vec![0; self.ranks.mesh.world_size()],
                     batch_sizes: vec![0; self.ranks.mesh.world_size()],
                     num_extends: vec![0; self.ranks.mesh.world_size()],
+                    prompt_logprob_ranks: Vec::new(),
                     idle_forward: true,
                     liveness_probe: true,
                 }),
@@ -4436,6 +4444,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             i64::from(*stop),
             i64::from(wants_prefill),
             i64::from(has_decode_work),
+            i64::from(has_prompt_rows),
             i64::from(wants_liveness),
             i64::from(vote != LivenessVote::Blocked),
         ];
@@ -4463,8 +4472,8 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         // Padding neither requests nor completes a check for the paused rank.
         let liveness_probe = !*stop
             && !any_work
-            && rows.iter().any(|row| row[6] != 0)
-            && rows.iter().all(|row| row[7] != 0);
+            && rows.iter().any(|row| row[7] != 0)
+            && rows.iter().all(|row| row[8] != 0);
         self.dp_idle = !any_work;
         self.dp_wants_prefill = rows.iter().map(|row| row[4] != 0).collect();
         self.dp_has_decode_work = rows.iter().map(|row| row[5] != 0).collect();
@@ -4479,6 +4488,12 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             num_tokens: rows.iter().map(|row| row[0]).collect(),
             batch_sizes: rows.iter().map(|row| row[1]).collect(),
             num_extends: rows.iter().map(|row| row[2]).collect(),
+            prompt_logprob_ranks: world
+                .ranks()
+                .iter()
+                .zip(&rows)
+                .filter_map(|(&rank, row)| (row[6] != 0).then_some(rank))
+                .collect(),
             idle_forward: num_tokens == 0 && (any_work || liveness_probe),
             liveness_probe,
         }))

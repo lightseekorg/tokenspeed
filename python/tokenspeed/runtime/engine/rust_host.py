@@ -692,8 +692,6 @@ class HostConfig:
             one forward to cover every model query-shard rank.
         logprob_servability: Which logprobs the engine returns; its
             ingress refuses the others.
-        lm_head_tp_under_dp: LM-head TP under attention DP, which cannot
-            compute prompt logprobs.
         stream_interval: The server's streaming interval.
         spec_num_tokens: The verify width with speculative decoding, else
             None.
@@ -803,7 +801,6 @@ class HostConfig:
     max_req_input_len: int
     probe_prefill_tokens: int
     logprob_servability: LogprobServability
-    lm_head_tp_under_dp: bool
     stream_interval: int
     spec_num_tokens: int | None
     ngram_context_len: int
@@ -1074,7 +1071,7 @@ class HostDataPlane:
     def execute(
         self,
         plan,
-        dp: tuple[list[int], list[int], list[int], bool, bool] | None,
+        dp: tuple[list[int], list[int], list[int], list[int], bool, bool] | None,
         ngram: tuple[list[list[int]], list[int]] | None,
         grammar_advance: list[bool] | None,
         logprobs: tuple[tuple[list[int], list[int], list[int], int] | None, int] | None,
@@ -1085,8 +1082,9 @@ class HostDataPlane:
 
         Args:
             plan: The round's plan.
-            dp: Per-rank tokens, requests and prefill rows, whether this rank
-                runs an idle forward, and whether all ranks are idle for liveness.
+            dp: Per-rank tokens, requests and prefill rows, prompt scoring ranks,
+                whether this rank runs an idle forward, and whether all ranks
+                are idle for liveness.
                 A single D rank also receives this metadata when probing.
             ngram: Engram's input windows and positions for the batch, None
                 for a model without Engram.
@@ -1105,11 +1103,19 @@ class HostDataPlane:
         dp_metadata = None
         idle_forward = False
         if dp is not None:
-            num_tokens, batch_sizes, num_extends, idle_forward, liveness_probe = dp
+            (
+                num_tokens,
+                batch_sizes,
+                num_extends,
+                prompt_ranks,
+                idle_forward,
+                liveness_probe,
+            ) = dp
             dp_metadata = DpForwardMetadata.from_ranks(
                 global_num_tokens=num_tokens,
                 global_batch_size=batch_sizes,
                 global_num_extends=num_extends,
+                prompt_logprob_ranks=frozenset(prompt_ranks),
                 need_idle_forward=idle_forward,
                 liveness_probe=liveness_probe,
                 liveness_groups=self._liveness_groups if liveness_probe else (),
@@ -1354,15 +1360,18 @@ class HostDataPlane:
         (``run_remote_prefill_landing``)."""
         self._device.run_remote_prefill_landing(spec_candidates, cache_slot)
 
-    def idle_forward(self, dp: tuple[list[int], list[int], list[int], bool]) -> None:
+    def idle_forward(
+        self, dp: tuple[list[int], list[int], list[int], list[int], bool]
+    ) -> None:
         """A frozen round's idle forward: every rank's tokens, requests and
-        prefill rows."""
-        num_tokens, batch_sizes, num_extends, liveness_probe = dp
+        prefill rows, plus the ranks scoring prompts."""
+        num_tokens, batch_sizes, num_extends, prompt_ranks, liveness_probe = dp
         self._device.run_idle_forward(
             DpForwardMetadata.from_ranks(
                 global_num_tokens=num_tokens,
                 global_batch_size=batch_sizes,
                 global_num_extends=num_extends,
+                prompt_logprob_ranks=frozenset(prompt_ranks),
                 need_idle_forward=True,
                 liveness_probe=liveness_probe,
                 liveness_groups=self._liveness_groups if liveness_probe else (),
@@ -2053,7 +2062,6 @@ class HostBootstrap:
                     supports_prompt_logprobs=specs.supports_prompt_logprobs,
                     vocab_size=model_config.vocab_size,
                 ),
-                lm_head_tp_under_dp=mapping.attn.has_dp and mapping.lm_head.has_tp,
                 stream_interval=server_args.stream_interval,
                 spec_num_tokens=(
                     decode_input_tokens if spec_algorithm is not None else None

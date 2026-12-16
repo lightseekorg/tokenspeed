@@ -319,6 +319,7 @@ def test_zero_rows_return_before_lm_head_and_retain_empty_taps():
     metadata = SimpleNamespace(
         logits_rows_selected=True,
         input_logprob_rows=None,
+        needs_prompt_scoring=lambda group: False,
         capture_hidden_mode=SimpleNamespace(need_capture=lambda: True),
     )
     # No LM-head method exists on this object; reaching it fails the test.
@@ -329,6 +330,7 @@ def test_zero_rows_return_before_lm_head_and_retain_empty_taps():
             config=SimpleNamespace(vocab_size=32),
             attn_tp_size=1,
             dp_lm_head_tp=False,
+            _head_spans_dp=False,
             _query_shard=lambda metadata: None,
         ),
         torch.arange(4),
@@ -351,12 +353,14 @@ def test_selected_logits_do_not_gather_original_input_indices():
     metadata = SimpleNamespace(
         logits_rows_selected=True,
         input_logprob_rows=None,
+        needs_prompt_scoring=lambda group: False,
         gather_ids=torch.tensor([127, 255, 256]),
         capture_hidden_mode=SimpleNamespace(need_capture=lambda: False),
     )
     hidden = torch.arange(16).view(2, 8).float()
     processor = SimpleNamespace(
         _sampled_shard_start=None,
+        _head_spans_dp=False,
         _query_shard=lambda metadata: None,
         _resolve_logits_layout_plan=lambda *args: None,
         _get_logits=lambda h, *args, **kwargs: h,
@@ -552,6 +556,7 @@ def test_idle_graph_grammar_adds_an_identity_batch(liveness):
             global_batch_size=[0, int(not liveness)],
             global_num_decodes=[0, int(not liveness)],
             all_decode_or_idle=True,
+            prompt_logprob_ranks=frozenset(),
             liveness_probe=liveness,
         ),
     )

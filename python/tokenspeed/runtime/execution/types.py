@@ -50,6 +50,7 @@ class DpForwardMetadata:
     all_decode_or_idle: bool
     all_extend: bool
     need_idle_forward: bool
+    prompt_logprob_ranks: frozenset[int]
     liveness_probe: bool = False
     liveness_groups: tuple[tuple[int, ...], ...] = ()
 
@@ -61,6 +62,7 @@ class DpForwardMetadata:
         global_batch_size: list[int],
         global_num_extends: list[int],
         need_idle_forward: bool,
+        prompt_logprob_ranks: frozenset[int],
         liveness_probe: bool = False,
         liveness_groups: tuple[tuple[int, ...], ...] = (),
     ) -> DpForwardMetadata:
@@ -74,6 +76,7 @@ class DpForwardMetadata:
             need_idle_forward: This rank must participate without a local batch.
             liveness_probe: All ranks are idle and participating in a liveness probe.
             liveness_groups: Shared device groups taking part in an eager probe.
+            prompt_logprob_ranks: World ranks scoring prompt rows this round.
         """
         from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 
@@ -100,6 +103,7 @@ class DpForwardMetadata:
                 mode == int(ForwardMode.EXTEND) for mode in global_forward_mode
             ),
             need_idle_forward=need_idle_forward,
+            prompt_logprob_ranks=prompt_logprob_ranks,
             liveness_probe=liveness_probe,
             liveness_groups=liveness_groups,
         )
