@@ -108,6 +108,9 @@ weight data on the GPUs. Separately, the store probes a stream write and wait
 on the actual device counters at startup. If the driver rejects the address
 (e.g. a virtual mapping from expandable segments or a memory-saver pool),
 the store uses mapped pinned host memory for the counters.
+The initial publication event covers the probe so that even when the first
+layer is published on another stream, the probe finishes before the first
+fetch can signal readiness.
 The schedule splits each peer's bytes into chunks of 8 MB divided by the number
 of owners and takes one chunk from every peer per round, in a fixed per-rank
 random order. Submitting a layer's tens of thousands of copies blocks while

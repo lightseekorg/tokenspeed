@@ -179,10 +179,12 @@ class CudaPeerWeightStore:
         self._stream = (
             torch.cuda.Stream(device=device) if copy_stream is None else copy_stream
         )
-        self._published = torch.cuda.Event()
-        self._published.record(torch.cuda.current_stream(device))
         self._slots = [_Slot(0, 0, 0, None, None) for _ in range(2)]
         self._flags = SequenceFlags.for_device(4, device)
+        # The first publication may switch streams. Order the probe's zero
+        # write before the copy worker can signal readiness for slot 0.
+        self._published = torch.cuda.Event()
+        self._published.record(torch.cuda.current_stream(device))
         self._copy_engine = CopyEngineWorker(
             device,
             self._stream,

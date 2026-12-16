@@ -106,7 +106,7 @@ class SequenceFlags:
 
     @classmethod
     def for_device(cls, count: int, device: torch.device) -> SequenceFlags:
-        """Probe the counters on their initialization stream before publication."""
+        """Queue the probe on the current stream. Order other streams after it."""
         flags = cls(count, device, host_mapped=False)
         stream = torch.cuda.current_stream(device)
         if flags._module.supports_device_flags(flags.values, stream.cuda_stream):
