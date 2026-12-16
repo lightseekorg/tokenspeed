@@ -45,11 +45,4 @@ std::vector<CacheGroupSpec> MakeSpecsFromConfig(const SchedulerConfig& config) {
     return specs;
 }
 
-void FreeRequest(CacheCoordinator& coordinator, std::vector<BlockTable>& tables) {
-    if (tables.empty()) {
-        return;  // request never got tables, or a failure path already released them
-    }
-    coordinator.Free(tables);
-}
-
 }  // namespace tokenspeed

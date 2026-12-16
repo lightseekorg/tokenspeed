@@ -3736,14 +3736,15 @@ def _index_k_write_pack_query_kernel(
     HEADS: tl.constexpr,
     enable_pdl: tl.constexpr,
 ):
-    if enable_pdl:
-        tl.extra.cuda.gdc_wait()
     token = tl.program_id(0).to(tl.int64)
     head = tl.program_id(1)
-    _pack_index_query_row(X, V, S, X0, X1, X2, token * HEADS + head, HEADS)
+    row = token * HEADS + head
+    if enable_pdl:
+        tl.extra.cuda.gdc_wait()
+    _pack_index_query_row(X, V, S, X0, X1, X2, row, HEADS)
     if weights_out_ptr is not None:
         w = tl.load(weights_ptr + token * weights_stride + head).to(tl.float32)
-        tl.store(weights_out_ptr + token * HEADS + head, w * softmax_scale)
+        tl.store(weights_out_ptr + row, w * softmax_scale)
     # A row's first head also writes its key.
     if head == 0:
         _index_k_layernorm_fp8_scatter_row(
@@ -3769,6 +3770,8 @@ def _index_k_write_pack_query_kernel(
             MXFP4,
             UE8M0,
         )
+    if enable_pdl:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 @triton.jit
@@ -4198,6 +4201,36 @@ def mla_query_absorb_folds(q_nope: torch.Tensor, w_kc: torch.Tensor) -> bool:
     )
 
 
+@register_kernel(
+    "attention",
+    "dsa_index_pack",
+    solution="triton",
+    signatures=_QUERY_SIGNATURES,
+    priority=Priority.PORTABLE,
+)
+def triton_dsa_index_pack(
+    q, key_args, key_constexprs, weights, folded, scale, codes, scales, enable_pdl
+):
+    """Pack arbitrary query strides with the reference one-warp key reduction."""
+    tokens, heads, _ = q.shape
+    _index_k_write_pack_query_kernel[(tokens, heads)](
+        *key_args,
+        q,
+        codes,
+        scales,
+        *q.stride(),
+        weights,
+        folded,
+        0 if weights is None else weights.stride(0),
+        scale,
+        **key_constexprs,
+        HEADS=heads,
+        enable_pdl=enable_pdl,
+        num_warps=1,
+        **({"launch_pdl": True} if enable_pdl else {}),
+    )
+
+
 def index_k_layernorm_scatter_and_pack_query(
     buf: torch.Tensor,
     index_k: torch.Tensor,
@@ -4219,10 +4252,9 @@ def index_k_layernorm_scatter_and_pack_query(
 
     The plane's bytes are exactly those of ``index_k_layernorm_fp8_scatter(buf,
     index_k, norm_weight, norm_bias, loc, ..., group_size=32,
-    index_k_format="mxfp4")`` and the outputs exactly ``pack_index_queries(q)``:
-    each program packs one query head with that kernel's row function, and a
-    row's first head also writes its key with the key kernel's, the LayerNorm
-    in one warp as there.
+    index_k_format="mxfp4")`` and the outputs exactly ``pack_index_queries(q)``.
+    Both implementations preserve the scatter kernel's one-warp LayerNorm
+    reduction order.
 
     Args:
         buf: uint8 mxfp4 index-K plane, as for ``index_k_layernorm_fp8_scatter``.
@@ -4360,24 +4392,36 @@ def index_k_layernorm_scatter_and_pack_query(
             num_warps=1,
             **({"launch_pdl": True} if enable_pdl else {}),
         )
-    elif tokens:
-        enable_pdl = pdl_enabled()
-        _index_k_write_pack_query_kernel[(tokens, heads)](
-            *key_args,
+    elif tokens and heads:
+        # Each CuTe lane reads eight adjacent BF16 channels in a single load.
+        aligned = (
+            q.stride(2) == 1
+            and q.stride(1) % 8 == 0
+            and q.stride(0) % 8 == 0
+            and q.data_ptr() % 16 == 0
+        )
+        kernel = select_kernel(
+            "attention",
+            "dsa_index_pack",
+            format_signature(x=dense_tensor_format(q.dtype)),
+            traits={
+                "inputs_aligned": aligned,
+                "key_dtype": index_k.dtype,
+                "norm_dtype": frozenset((norm_weight.dtype, norm_bias.dtype)),
+                "slot_dtype": loc.dtype,
+                "weights_dtype": None if query_weights is None else query_weights.dtype,
+            },
+        )
+        kernel(
             q,
-            data,
-            scales,
-            *q.stride(),
+            key_args,
+            key_constexprs,
             query_weights,
             weights_out,
-            w_stride,
             w_scale,
-            **key_constexprs,
-            HEADS=heads,
-            enable_pdl=enable_pdl,
-            # One warp: the key's LayerNorm sums in the order of the scatter kernel's.
-            num_warps=1,
-            **({"launch_pdl": True} if enable_pdl else {}),
+            data,
+            scales,
+            pdl_enabled(),
         )
     return data, scales
 

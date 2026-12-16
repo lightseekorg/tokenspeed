@@ -37,6 +37,7 @@ mod pd;
 mod peer;
 mod shared_l2;
 mod shared_l2_owner;
+mod signal_poller;
 
 use std::{
     collections::HashSet,

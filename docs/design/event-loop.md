@@ -15,7 +15,7 @@ thread's role and ownership:
 
 | Thread | Runs | Holds |
 | --- | --- | --- |
-| control (`ts-host` main) | `ts_control::event_loop::EventLoop`: the frontend wire, the collectives between ranks, the C++ scheduler, commit post-processing, control operations; the data plane's completion queries and, with a shared L2 pool, the round's blocking lookup at the pool's owner | the scheduler, every request's state, the collective mesh; the GIL only during a completion query |
+| control (`ts-host` main) | `ts_control::event_loop::EventLoop`: the frontend wire, the collectives between ranks, the C++ scheduler, commit post-processing, control operations; the data plane's completion queries (polled via pinned host signal words without taking the GIL on CUDA/NPU when cache observations are off) and, with a shared L2 pool, the round's blocking lookup at the pool's owner | the scheduler, every request's state, the collective mesh; takes the GIL only for fallback completion queries or blocking commits |
 | forward (`ts-forward`) | the Python `HostDataPlane`'s operations, one at a time in queue order: everything that touches CUDA | the `DeviceHandle`, behind it the executor, models, KV pools, CUDA graphs; takes the GIL per operation |
 
 Peripheral threads stay off the round: the wire's Tokio runtime
@@ -839,7 +839,7 @@ Consequences:
 
 ## Principle 3: scheduler feedback is explicit and centralized
 
-The scheduler advances at three explicit points in `EventLoop` — never hidden
+The scheduler advances at four explicit points in `EventLoop` — never hidden
 inside a subsystem. Helpers RETURN their events, or push them into the round's
 `events` list. Reading `EventLoop` must reveal every point where the
 scheduler's state advances, and why:
@@ -857,6 +857,15 @@ scheduler's state advances, and why:
   it, right before the plan, in `shared_l2_round`, which `round_with` calls
   (`apply_shared_l2_answers`, one call). An answer is not an event: the proxy
   blocks it creates go back to the pool's client.
+* **Async head commit (peer-enabled non-DP prefill overlap engines)** — when
+  `async_complete()` is active (`peer.is_some() && role == Prefill &&
+  dp.is_none() && in_flight_depth > 0`), head forwards whose pinned host signal
+  words have landed on every replica rank commit in `commit_ready()` before
+  `plan_and_dispatch`. Because those forwards were left in flight across the
+  previous round's tail, their completion events must advance through
+  `advance` (and their finished requests must release through
+  `DataPlane::release` with a replay retirement fence) before
+  `plan_and_dispatch` plans new device work or unlocks the scheduler.
 * **Tail of the round** — forward results and PD transfer events, funneled
   through the round's single `events` list, through `advance`; all events
   must advance before the *next* round plans.
@@ -1942,7 +1951,16 @@ For orientation, one `EventLoop::round`:
    and join the attention-DP agreement.
    Otherwise: with a shared L2 pool, look the waiting prompts not asked yet
    up in one request, wait for the reply and apply the answers
-   (`shared_l2_round`); then plan
+   (`shared_l2_round`). Under `async_complete()` (peer-enabled non-DP prefill
+   overlap engines), commit any head forwards that all replica ranks report
+   ready (`commit_ready`, advancing their events and releasing finished requests
+   before planning); if the in-flight queue is still saturated
+   (`in_flight.len() > in_flight_depth`), run `prepare_prefetch` +
+   `dispatch_prefetch` (advancing L3/Disk/Peer Host-tier prefetching through
+   the same single policy without planning a forward or device cache ops) and
+   poll transfers, yielding briefly in `wait_for_head_forward` (opening a peer
+   progress window when copies are clear) when the round produced no other
+   work. Otherwise plan
    (`next_execution_plan`), count its cache ops, finish the
    requests the plan aborted (`plan.aborts`: a capacity retraction whose
    victim could not be imaged aborted the newest resident inside the plan

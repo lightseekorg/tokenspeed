@@ -258,6 +258,16 @@ def _triton_int_class(value: int) -> str:
     return "div16" if value % 16 == 0 else "plain"
 
 
+def _triton_storage_class(num_bytes: int) -> str:
+    """Name Triton's specialization of a tensor kernel argument by its size.
+
+    With buffer ops enabled, Triton on AMD compiles a separate kernel for a
+    tensor whose storage holds at most 2^31 - 1 bytes (a 32-bit pointer range
+    attribute) and for a larger one.
+    """
+    return "within_2gb" if num_bytes <= 2**31 - 1 else "beyond_2gb"
+
+
 def create_vmm_symmetric_heap(world_size: int):
     """Collectively create an intra-node VMM symmetric heap."""
     return ops.VmmSymmetricHeap(int(world_size))
@@ -409,12 +419,16 @@ class MegaMoeConfig:
         # Fail here, not at heap allocation, when the workspace cannot fit.
         ops.mega_moe_workspace_info(0, self._solution_id)
 
-    def variant_key(self, num_tokens: int) -> tuple[str, str, str]:
-        """Return ``(producer geometry, stage-1 tile, num_tokens class)``.
+    def variant_key(
+        self, num_tokens: int, *, reduce_routes: bool
+    ) -> tuple[str, str, str, str]:
+        """Return ``(producer geometry, stage-1 tile, num_tokens class, output class)``.
 
         Launches with equal keys on one rank reuse one set of compiled
         MegaMoE kernels (stage 1, stage 2 and combine; the rank and the
-        external-input and reduce-routes choices are fixed per caller).
+        external-input choice are fixed per caller). The output class is the
+        size class of the combine's output: ``[num_tokens, model_dim]`` rows
+        when ``reduce_routes``, else ``[num_tokens, topk, model_dim]`` routes.
         """
         geometry = _select_mega_moe_producer_geometry(
             self.num_experts, self.activation_function, num_tokens
@@ -422,18 +436,25 @@ class MegaMoeConfig:
         tile = ops.mega_moe_stage1_tile(
             self._solution_id_for_tokens(num_tokens), num_tokens
         )
-        return geometry.name, tile, _triton_int_class(num_tokens)
+        rows = num_tokens if reduce_routes else num_tokens * self.topk
+        return (
+            geometry.name,
+            tile,
+            _triton_int_class(num_tokens),
+            _triton_storage_class(rows * self.model_dim * 2),
+        )
 
-    def variant_token_counts(self) -> tuple[int, ...]:
+    def variant_token_counts(self, *, reduce_routes: bool) -> tuple[int, ...]:
         """Return one per-rank row count for each kernel variant a rank can launch.
 
         Scans every count from 0 to ``max_tokens_per_rank`` through the same
-        selectors a launch uses (``variant_key``) and keeps the smallest count
-        of each distinct key, ascending.
+        selectors a launch with this ``reduce_routes`` uses (``variant_key``)
+        and keeps the smallest count of each distinct key, ascending.
         """
-        first: dict[tuple[str, str, str], int] = {}
+        first: dict[tuple[str, str, str, str], int] = {}
         for num_tokens in range(self.max_tokens_per_rank + 1):
-            first.setdefault(self.variant_key(num_tokens), num_tokens)
+            key = self.variant_key(num_tokens, reduce_routes=reduce_routes)
+            first.setdefault(key, num_tokens)
         return tuple(sorted(first.values()))
 
     def compile_variants(
@@ -450,20 +471,22 @@ class MegaMoeConfig:
     ) -> None:
         """Compile, without launching, every kernel variant this rank can launch.
 
-        Each count of ``variant_token_counts()`` is prepared exactly as
-        ``run``/``run_routes`` prepare it with external ``inputs`` views, both
-        reduced and as routes, and its kernels are compiled but not launched:
+        Each count of ``variant_token_counts``, reduced and as routes, is
+        prepared exactly as ``run``/``run_routes`` prepare it with external
+        ``inputs`` views, and its kernels are compiled but not launched:
         nothing is a collective, no buffer is written, and ranks may call this
         independently. Compiles hit Triton's cache after the first process.
+        A count whose output exceeds 2 GiB allocates that output for the
+        compile and frees it afterwards.
         """
-        for num_tokens in self.variant_token_counts():
-            views = MegaMoeInputViews(
-                inputs.tokens[:num_tokens],
-                None if inputs.scales is None else inputs.scales[:num_tokens],
-                inputs.expert_ids[:num_tokens],
-                inputs.expert_weights[:num_tokens],
-            )
-            for reduce in (True, False):
+        for reduce in (True, False):
+            for num_tokens in self.variant_token_counts(reduce_routes=reduce):
+                views = MegaMoeInputViews(
+                    inputs.tokens[:num_tokens],
+                    None if inputs.scales is None else inputs.scales[:num_tokens],
+                    inputs.expert_ids[:num_tokens],
+                    inputs.expert_weights[:num_tokens],
+                )
                 # A reduced launch writes [num_tokens, model_dim] rows, as
                 # TokenSpeed's adapter allocates them; routes allocate their own.
                 out = (

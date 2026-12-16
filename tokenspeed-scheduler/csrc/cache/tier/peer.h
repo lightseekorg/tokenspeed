@@ -131,8 +131,6 @@ struct PeerPage {
     bool operator==(const PeerPage&) const = default;
 };
 
-inline constexpr std::int32_t kPeerStateSlot = 1;
-
 // Reader -> holder: a waiting prompt's question, sent once.
 struct PeerLookupRequest {
     std::string request_id;
