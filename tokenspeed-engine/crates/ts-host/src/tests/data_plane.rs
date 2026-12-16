@@ -792,6 +792,7 @@ fn admission_identity_and_stop_criteria_reach_python_together() {
         sampling_params: ts_wire::SamplingParams::default(),
         bootstrap: None,
         multimodal: None,
+        image_shm: None,
         embeddings: Vec::new(),
         constraint: None,
     };

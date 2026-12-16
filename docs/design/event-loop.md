@@ -171,6 +171,39 @@ misaligned output; older peers can omit the frame only for ordinary requests.
 
 ## Request identity and submission failures
 
+### Local image payloads
+
+A Linux scheduler without pipeline parallelism advertises `image_shm_claim`.
+A frontend sharing its POSIX shared memory mount can send an image as a
+`feature_shm` handle under the reserved `tsimg_v1_` prefix. The sender owns
+that name through the request attempt. Completion of a ZMQ send alone gives
+no guarantee the engine has opened the file.
+
+The receiver never unlinks the producer name. The producer keeps the
+contents immutable until the end of the attempt and removes its own name
+on completion or cancellation. Before relaying a round, the frontend rank
+takes one link per distinct producer name within each Add. Repeated items
+in that Add share the link. Separate Adds own separate links, even when
+they refer to the same source or have duplicate request ids.
+
+Each reference must describe a nonempty regular file with exactly the byte
+count implied by its shape and torch dtype. The frontend rank refuses the
+individual Add if the count is invalid, the source has disappeared, or the
+engine did not advertise the protocol. It releases any partial claims and
+relays the refusal to every replica member. Handles outside the reserved
+prefix keep their existing ownership.
+
+An admitted request carries its claim through the forward queue. Once
+the attention group has opened the segments, the data plane's existing
+multimodal consume and release operations own cleanup. Separate pipeline
+groups lack this common attachment point. They keep the ordinary wire payload.
+
+A forced process kill before attachment can leave an engine link in
+`/dev/shm` because no destructor runs. Account for these links when reusing
+a shared memory mount across engine restarts.
+
+### Request ids
+
 The wire identifies a request and its output stream by `rid` alone. A new
 request, including a retry after abort, should use a fresh id. Before ingress
 can publish a refusal or register data-plane state, the loop discards repeated
@@ -1208,6 +1241,17 @@ rank: a previously completed KV release does not authorize that collective.
 Other memory regions retain their local release semantics. Readiness is
 MIN-reduced over the replica and then attention DP
 before any release runs on the forward thread.
+
+With optional Host L2 sleep (protocol 4) or independent snapshot sleep
+(protocol 5), a weight release waits for running requests as usual. Once every
+rank has stopped admissions and drained its requests, outstanding Host copies
+and cache references share a 30-second deadline. A timeout on any rank cancels
+the release across the memory domain. All ranks must agree that the cache is
+clearable before any rank releases pages. Snapshot-only sleep keeps the L2
+index and data.
+After the device fence, Host pages are released before external weight backups
+allocate CPU memory. On wake, the adapter and external controllers restore
+weights first. Dispatch stays blocked until every rank has re-pinned its pages.
 
 Sampler state, cache-arena geometry, capture placeholders and forward metadata
 use the existing CPU-backed persistent-buffer regions. Their addresses and

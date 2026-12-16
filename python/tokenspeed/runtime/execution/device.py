@@ -211,6 +211,7 @@ from tokenspeed.runtime.utils.startup_timing import startup_phase
 logger = get_colorful_logger(__name__)
 
 if TYPE_CHECKING:
+    from tokenspeed.runtime.cache.host_allocation import HostCacheSleep
     from tokenspeed.runtime.cache.host_storage import HostCacheResources
     from tokenspeed.runtime.cache.peer import PeerGeometry
     from tokenspeed.runtime.cache.shared_l2.client import SharedL2ClientConfig
@@ -488,6 +489,7 @@ class DeviceHandle:
         executor,
         *,
         host_cache_executor=None,
+        host_cache_sleep: HostCacheSleep | None = None,
         kv_transfer=None,
         weight_memory: WeightMemoryState | None = None,
         rebuild_peer_geometry: Callable[[str], PeerGeometry] | None = None,
@@ -501,6 +503,7 @@ class DeviceHandle:
             executor: The model executor owning streams, pools, and forwards.
             host_cache_executor: Optional Host L2 / snapshot or Shared L2
                 cache executor.
+            host_cache_sleep: Rank-local mappings that follow weight sleep.
             kv_transfer: Optional PD transfer peer execution handle.
             weight_memory: Optional memory-saver weight state tracker.
             rebuild_peer_geometry: Optional callback rebuilding peer KV
@@ -537,6 +540,7 @@ class DeviceHandle:
         # with the write-backs and restores with the load-backs; their ACKs
         # ride the cache poll.
         self._l2 = host_cache_executor
+        self._host_cache_sleep = host_cache_sleep
         self._replay_retirements: deque[tuple[Any, int, torch.Tensor | None]] = deque()
         self._completed_replay_retirement = 0
         # The PD transfer peer held by this handle: on Decode, its receives
@@ -1194,6 +1198,9 @@ class DeviceHandle:
         )
 
         def operation() -> None:
+            # External weight backups may need the RAM occupied by Host KV.
+            if self._host_cache_sleep is not None:
+                self._host_cache_sleep.release()
             for controller in controllers:
                 controller.release_storage(backup=backup)
             adapter.pause(tag="weights")
@@ -1214,6 +1221,9 @@ class DeviceHandle:
             adapter.resume(tag="weights")
             for controller in controllers:
                 controller.resume_storage(backup=backup)
+            # Re-pin only after the controllers have dropped their CPU backups.
+            if self._host_cache_sleep is not None:
+                self._host_cache_sleep.restore()
 
         if self._weight_memory is None:
             operation()
@@ -2701,6 +2711,8 @@ def build_device_side(
                 server_args.kvstore_host_register_chunk_size * 1024**3
             ),
             host_register_serialize=server_args.kvstore_host_register_serialize,
+            release_host_cache_on_sleep=server_args.release_host_cache_on_sleep,
+            release_snapshot_on_sleep=server_args.release_snapshot_on_sleep,
             host_headroom_bytes=server_args.kvstore_host_headroom_gib * 1024**3,
             snapshot_pool=snapshot_pool,
             slot_state_exporters=executor.slot_state_exporters(),
@@ -3004,6 +3016,12 @@ def build_device_side(
         handle=handle_type(
             executor,
             host_cache_executor=host_cache_executor,
+            host_cache_sleep=(
+                host_cache_executor.sleep_buffers
+                if server_args.release_host_cache_on_sleep
+                or server_args.release_snapshot_on_sleep
+                else None
+            ),
             kv_transfer=kv_transfer,
             weight_memory=weight_memory,
             rebuild_peer_geometry=rebuild_peer_geometry,
