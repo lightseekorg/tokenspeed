@@ -3060,9 +3060,9 @@ to `mha_decode_with_kvcache`, which then selects
 `gluon_mha_decode_balanced_reduce_gfx950`.
 
 - Full attention only. Every split covers the same number of pages, the
-  fewest whose work items fit 512 (two per CU), at least 2 and at most 128
+  fewest whose work items fit 1024 (four per CU), at least 2 and at most 128
   splits per request; a padding request takes one. The grid holds at most
-  max(512, one per row block) items; positions past the last item exit.
+  max(1024, one per row block) items; positions past the last item exit.
 - A workgroup finds its request by comparing its slot with 64 requests' first
   slots per round of vector loads, and items run in XCD-contiguous order
   (`_remap_xcd`), so the row blocks of a slot, which read the same pages, share
@@ -3075,12 +3075,14 @@ to `mha_decode_with_kvcache`, which then selects
   count, stored next to each other, and loads them 16 bytes per lane in one
   tile of 16 or 64 splits. A row without keys merges to its sink alone.
 - The choice is by shape only: calls whose rows of one KV head take a multi-wave
-  workgroup (for example, speculative verify) take the schedule. There it
-  matched or beat the split grid at every batch (1-64 requests) and length
-  (8k-190k, uniform and mixed) measured on MI355X, counting the 4-7 us schedule
-  once per step; one-wave workgroups (plain decode) lost up to ~20% on uniform
-  batches of 4 or more requests and keep the split grid. Batch sizes and lengths
-  are runtime values: the kernels compile once per layer shape.
+  workgroup (for example, speculative verify) take the schedule. There, at two
+  workgroups per CU, it matched or beat the split grid at every batch (1-64
+  requests) and length (8k-190k, uniform and mixed) measured on MI355X,
+  counting the 4-7 us schedule once per step; four per CU was measured faster
+  than two at 20-32 requests and ~190k mean context. One-wave workgroups
+  (plain decode) lost up to ~20% on uniform batches of 4 or more requests and
+  keep the split grid. Batch sizes and lengths are runtime values: the kernels
+  compile once per layer shape.
 
 ### gfx950 MHA prefill
 
@@ -3686,7 +3688,19 @@ tile widths are capped to limit register pressure. A bounded CPU cache reuses
 configuration choices across calls. Split counts need not be powers of two;
 the final reduction masks unused partial-result slots.
 
-The gfx950 implementation uses CDNA4 buffer loads and 64-lane waves. The gfx1250
+On gfx950 each logit is read once, so the loads are non-temporal. For
+vocabularies with at least 180,000 columns and batches of 33 rows through 128
+rows, each row splits into 32,768-element tiles. Smaller batches split each
+row into narrower tiles, and larger batches use one program per row.
+The row count selects the kernel and its tile: during warmup
+(`is_warming_up()`) the operator compiles every kernel and tile that any row
+count and either output dtype select, so a new batch size compiles nothing
+while serving. The output stride is a compile-time value. Warmup compiles the
+stride of the warmed buffer and the unit stride.
+
+The gfx950 implementation uses CDNA4 buffer loads and 64-lane waves. Each
+program advances the logits pointer to its row in int64, so the 32-bit
+buffer-load offsets stay within one row at any row count. The gfx1250
 port uses 32-lane waves and buffer loads for split reductions and single tiles.
 Larger rows use double-buffered TDM loads, overlapping the next tile's transfer
 with per-lane candidate updates and reducing across lanes once per row. The
@@ -4627,8 +4641,9 @@ monokernel, it does not keep the regular path's activation quantization
 Every registration of the `kimi_k3` MoE-tail API keeps this contract.
 
 - Scope: one Kimi-K3-family decoder layer's work after the attention core,
-  for the rows of one request's decode or speculative verify step, with one
-  tensor-parallel group for attention and MoE. A registration declares the
+  for the rows of one request's decode or speculative verify step, or of
+  several requests' steps in one launch, with one tensor-parallel group for
+  attention and MoE. A registration declares the
   shapes (`KimiK3MoeTailShape`), expert weight formats and platforms it
   serves as traits. For any other shape, `kimi_k3_moe_tail_expert_layout`
   returns `None`, and the model keeps the regular path.
@@ -4636,7 +4651,9 @@ Every registration of the `kimi_k3` MoE-tail API keeps this contract.
   registration reads. The MoE layers store their banks in that layout, and
   `pack_kimi_k3_moe_tail_layer` refuses weights of any other dtype, shape or
   layout.
-- A tail's row count (`shape.rows`) is fixed. A layer's launch options (its
+- A tail's row count (`shape.rows`) is one request's. A packed layer also
+  takes the row counts that `kimi_k3_moe_tail_rows` returns for it, several
+  requests' rows in one launch. A layer's launch options (its
   index, whether it starts a step, its residual-block state, its norm
   epsilons and whether it writes the next layer's input) are fixed when it
   is packed.
@@ -4656,7 +4673,8 @@ Every registration of the `kimi_k3` MoE-tail API keeps this contract.
 #### Algorithm
 
 This kernel serves Kimi-K3 and K3.1 at TP8 (hidden size 7168, latent size
-3584, 896 routed experts) at up to eight rows, on gfx950 with 256 to 1024
+3584, 896 routed experts) at up to sixteen rows (one request's verify rows,
+or two requests'), on gfx950 with 256 to 1024
 compute units: all 256 workgroups are resident at once. Its routed experts
 read N16 banks and run A4W4: the normalized latent rows and the SiTU outputs
 are quantized to MXFP4, with one E8M0 scale per 32 values rounded up from
@@ -4670,16 +4688,18 @@ Workgroups hand off through eight-byte tagged pairs, a payload and the
 step's tag read by one atomic load. Across ranks, the reductions use
 four-byte exchange words that each consumer re-arms after reading, and the
 router logits' partials and the quantized latent rows travel as tagged pairs
-in every rank's peer buffer. A reduction across ranks adds the eight ranks'
-words in rank order, so every rank computes the same sums. One group of
-workgroups projects the attention output while another reduces it slice by
-slice, mixes the residual blocks and normalizes. The router, latent and
-shared-expert projections then read the tagged rows. Every workgroup takes
-routed gate/up tasks over the sorted union of the rows' experts, then down
-tasks, and the shared-expert and latent up projections add into the
-exchanged layer output. Each task issues its weight loads before it waits
-on its inputs. The kernel is modified from sgl-amd-mono (Apache License
-2.0); see `THIRDPARTYNOTICES`.
+in every rank's peer buffer. A launch of up to eight rows uses the
+one-request buffer regions; a wider launch uses its own regions past them,
+so one-request launches keep their layout. A reduction across ranks adds the
+eight ranks' words in rank order, so every rank computes the same sums. One
+group of workgroups projects the attention output while another reduces it
+slice by slice, mixes the residual blocks and normalizes. The router, latent
+and shared-expert projections then read the tagged rows. Every workgroup
+takes routed gate/up tasks over the sorted union of the rows' experts, then
+down tasks, and the shared-expert and latent up projections add into the
+exchanged layer output. Each task issues its weight loads before it waits on
+its inputs. The kernel is modified from sgl-amd-mono (Apache License 2.0);
+see `THIRDPARTYNOTICES`.
 
 ## Residual
 

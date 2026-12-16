@@ -354,6 +354,7 @@ type PrefillRow = (usize, String, i32);
 /// `ack_polls` polls later, and never while `ack_gate` is closed.
 #[derive(Default)]
 struct FakeDevice {
+    image_queue: Option<Arc<Mutex<Vec<Admission>>>>,
     /// Metadata replies must precede the next device dispatch.
     required_demote_ack: Option<Arc<Mutex<Vec<ControlOutput>>>>,
     /// Exported gauges checked against the actual dispatch.
@@ -1007,6 +1008,11 @@ impl DataPlane for FakeDevice {
             assert_eq!(request.spec.admission_id, request.state.admission);
             if self.finish_forward_on_admit == Some(request.rid.as_str()) {
                 self.forward_gate.open();
+            }
+            if let Some(queue) = &self.image_queue {
+                if request.multimodal.is_some() {
+                    queue.lock().unwrap().push(request.clone());
+                }
             }
             self.last_admission = request.state.admission;
             self.generated.insert(request.rid.clone(), 0);
@@ -2086,6 +2092,8 @@ struct Setup {
     pd: Option<Pd>,
     /// The expert rebalance's settings per (ranks, rank).
     eplb: Option<fn(usize, usize) -> EplbConfig>,
+    /// Keep image admissions in flight until the test opens their SHM handles.
+    image_queue: Option<Arc<Mutex<Vec<Admission>>>>,
     /// An EPD prefill node.
     epd_receive_enabled: bool,
     epd_admission: Option<(usize, Duration)>,
@@ -2221,7 +2229,9 @@ fn loop_config(in_flight_depth: usize, pipeline: bool, setup: &Setup) -> LoopCon
             max_req_input_len: 4000,
             enable_output_logprobs: setup.logprobs,
             requires_bootstrap: pd.is_some(),
-            multimodal: setup.epd_receive_enabled || setup.epd_admission.is_some(),
+            multimodal: setup.image_queue.is_some()
+                || setup.epd_receive_enabled
+                || setup.epd_admission.is_some(),
             grammar: setup.grammar,
             reasoning: None,
             reasoning_usage: setup.thinking_budget.then(thinking_markers),
@@ -2605,6 +2615,7 @@ fn fake_device(layout: Layout, rank: usize, setup: &Setup) -> FakeDevice {
             .metrics_dir
             .as_ref()
             .map(|dir| dir.join(rank.to_string())),
+        image_queue: setup.image_queue.clone(),
         last_admission: 0,
         forward_gate: Gate::opened(),
         finish_forward_on_admit: setup.finish_forward_on_admit,
@@ -3304,6 +3315,103 @@ fn startup_requests_run_on_every_rank_and_leave_nothing_behind() {
             assert_eq!(cached("client"), 0, "{layout:?}");
             assert!(cached("again") > 0, "{layout:?}");
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn shared_images_survive_relay_and_admission_only_for_their_own_request() {
+    use std::{fs, os::unix::fs::MetadataExt};
+    use ts_wire::{multimodal::IMAGE_SHM_PREFIX, ShmTensorHandle};
+
+    let publish = |data: &[u8]| {
+        let file = tempfile::Builder::new()
+            .prefix(IMAGE_SHM_PREFIX)
+            .rand_bytes(32)
+            .tempfile_in("/dev/shm")
+            .unwrap();
+        fs::write(file.path(), data).unwrap();
+        file.into_temp_path()
+    };
+    let image = |rid: &str, source: &Path| {
+        let mut req = epd_request(rid);
+        let item = &mut req.multimodal_inputs.as_mut().unwrap().mm_items[0];
+        item.encode_handshake = None;
+        item.feature_shm = Some(ShmTensorHandle {
+            shm_name: source.file_name().unwrap().to_str().unwrap().to_owned(),
+            shape: vec![1],
+            dtype: "bfloat16".into(),
+        });
+        EngineRequest::Add(Box::new(req))
+    };
+
+    for layout in [Layout::Tp(2), Layout::Pp(2)] {
+        let malformed = publish(&[0]);
+        let original = publish(&[0x80, 0x3f]);
+        let duplicate = publish(&[0, 0]);
+        let queue = Arc::new(Mutex::new(Vec::new()));
+        let mut script: Script = vec![Vec::new(); 30];
+        // Message positions include the refusal and the text request.
+        script[0] = vec![
+            image("bad", &malformed),
+            EngineRequest::Add(Box::new(request("text", 8, budget(3)))),
+            image("image", &original),
+            image("image", &duplicate),
+        ];
+        let ranks = run_scripted(
+            layout,
+            2,
+            Tiers::DeviceOnly,
+            Setup {
+                image_queue: Some(queue.clone()),
+                ..Setup::default()
+            },
+            vec![script],
+            no_reaction,
+        );
+        assert!(ranks.iter().all(|rank| rank.outcome.is_ok()));
+        assert_scripted_tokens(&ranks[0], "text", 3);
+        let refusal = |rid: &str, reason: &str| {
+            let output = ranks[0].outputs.iter().find(|o| o.rid == rid).unwrap();
+            assert_eq!(output.finish_reason, Some("abort"));
+            let details = output.finish_details.as_ref().unwrap();
+            assert_eq!(
+                details.get(&"status_code".to_owned()),
+                Some(&Value::from(400i64))
+            );
+            assert!(matches!(details.get(&"message".to_owned()),
+                Some(Value::Str(message)) if message.contains(reason)));
+        };
+        assert_eq!(malformed.metadata().unwrap().nlink(), 1);
+        assert_eq!(duplicate.metadata().unwrap().nlink(), 1);
+        let admissions = Arc::try_unwrap(queue).unwrap().into_inner().unwrap();
+        if matches!(layout, Layout::Pp(_)) {
+            refusal("image", "image SHM handoff is disabled");
+            assert!(admissions.is_empty());
+            assert_eq!(original.metadata().unwrap().nlink(), 1);
+            continue;
+        }
+
+        refusal("bad", "invalid image segment size");
+        assert_scripted_tokens(&ranks[0], "image", 3);
+        original.close().unwrap();
+        assert_eq!(admissions.len(), 2);
+        let paths = admissions
+            .iter()
+            .map(|admission| {
+                let frames = admission.multimodal.as_ref().unwrap();
+                let EngineRequest::Add(req) = EngineRequest::from_frames(frames).unwrap() else {
+                    panic!()
+                };
+                let items = req.multimodal_inputs.unwrap().mm_items;
+                Path::new("/dev/shm").join(&items[0].feature_shm.as_ref().unwrap().shm_name)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(paths[0], paths[1]);
+        assert_eq!(fs::read(&paths[0]).unwrap(), [0x80, 0x3f]);
+        // Discarding the forward queue before attach releases the last claim.
+        drop(admissions);
+        assert!(!paths[0].exists());
     }
 }
 

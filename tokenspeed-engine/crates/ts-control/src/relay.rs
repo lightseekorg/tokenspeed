@@ -52,9 +52,28 @@ pub(crate) struct RoundInputs {
     pub stop: bool,
     pub messages: Vec<EngineRequest>,
     pub decisions: Vec<ts_pd::readiness::Decision>,
+    /// Local to the frontend owner, including across a read-ahead commit.
+    pub claims: crate::image_shm::Claims,
 }
 
 impl RoundInputs {
+    pub fn local(
+        stop: bool,
+        mut messages: Vec<EngineRequest>,
+        decisions: Vec<ts_pd::readiness::Decision>,
+        image_shm_claim: bool,
+    ) -> Self {
+        // Relay the same names or the same refusal to all readers. Only the
+        // first replica member owns the links until the group attaches.
+        let claims = crate::image_shm::claim_images(&mut messages, image_shm_claim);
+        Self {
+            stop,
+            messages,
+            decisions,
+            claims,
+        }
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         encode_round(Writer::new(), self.stop, &self.messages, &self.decisions)
     }
@@ -169,6 +188,7 @@ pub(crate) fn decode_round(payload: &[u8]) -> Result<RoundInputs, RelayError> {
         stop,
         messages,
         decisions,
+        claims: Default::default(),
     })
 }
 
@@ -219,11 +239,7 @@ mod tests {
         let abort = EngineRequest::Abort(vec!["r0".to_owned()]);
         let messages = vec![add, abort];
         let decisions = vec![(2, 4, Ok("route".into())), (3, 5, Err("failed".into()))];
-        let inputs = RoundInputs {
-            stop: true,
-            messages,
-            decisions,
-        };
+        let inputs = RoundInputs::local(true, messages, decisions, false);
         assert_eq!(decode_round(&inputs.encode()).unwrap(), inputs);
         assert_eq!(
             decode_round(&encode(false, &[])).unwrap(),

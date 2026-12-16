@@ -191,6 +191,8 @@ pub struct Admission {
     /// Its multimodal inputs, for the data plane, which owns the feature
     /// records: the wire frames of a generate request carrying only them.
     pub multimodal: Option<Vec<bytes::Bytes>>,
+    /// Producer handoff owned by the frontend rank until all readers attach.
+    pub image_shm: Option<std::sync::Arc<crate::image_shm::ImageClaim>>,
     /// EPD: the items whose embeddings an encode node computes (an item
     /// names its encode handshake), which must land before it is scheduled.
     pub embeddings: Vec<EmbeddingItem>,
@@ -460,6 +462,7 @@ pub fn admit(mut request: TokenizedGenerateReqInput, limits: &IngressLimits) -> 
         sampling_params: params,
         bootstrap,
         multimodal,
+        image_shm: None,
         embeddings: embeddings.unwrap_or_default(),
         constraint,
     })))

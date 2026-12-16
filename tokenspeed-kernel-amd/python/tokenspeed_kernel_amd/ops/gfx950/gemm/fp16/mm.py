@@ -1787,7 +1787,7 @@ DECODE_M_BUCKETS = (4, 8, 16, 32, 64, 128, 256, 512)
 # bucket below up to the smallest listed one covering them with that entry, and
 # the rest with the bucket's own. A row-tail entry is keyed by the rows its
 # tiles cover, as one more row adds a whole tile.
-DECODE_M_SUB_BUCKETS = (144, 160, 192, 288)
+DECODE_M_SUB_BUCKETS = (144, 160, 192, 288, 384)
 # A ninth config element is a row tail (TAIL_M of gluon_mm_a16w16_medium_gfx950).
 _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
     # GLM-5.3 indexer wk + weights_proj (128 + 32 rows) over the 6144 hidden
@@ -2067,13 +2067,31 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
         32: (32, 32, 64, 2, 2, 8, 5, 1),
         64: (64, 16, 256, 4, 1, 2, 5, 1),
     },
-    # DeepSeek V4.1 MoE router gate (FP32 output), any TP.
+    # DeepSeek V4.1 MoE router gate (FP32 output), any TP. From 129 to 512
+    # rows (DSpark verify of 22-85 requests): 7.1-7.4 us at 132-256 rows and
+    # 9.5-9.7 us at 264-384 rows against hipBLASLt's 8.4-11.1 and 11.1-13.3 us,
+    # cold-cache HIP-graph replays on MI355X; 11.4-12.0 us at 450-512 rows
+    # against 13.1-13.3 us.
     (384, 5120): {
         4: (16, 64, 256, 1, 4, 2, 10, 1),
         8: (16, 64, 256, 1, 4, 2, 10, 1),
         16: (16, 64, 256, 1, 4, 2, 10, 1),
         32: (32, 32, 512, 2, 2, 2, 5, 1),
         64: (32, 32, 512, 2, 2, 2, 5, 8),
+        256: (64, 32, 256, 4, 1, 3, 5, 1),
+        384: (64, 32, 128, 4, 1, 2, 10, 1),
+        512: (64, 32, 256, 4, 1, 3, 5, 1),
+    },
+    # DeepSeek V4.1 DSpark draft MoE router gate (128 experts, FP32 output),
+    # any TP: 4.2-5.1 us at 5-384 rows against hipBLASLt's 7.4-10.0 us, and
+    # 6.4 us at 480 rows against 7.9 us, cold-cache HIP-graph replays on
+    # MI355X.
+    (128, 5120): {
+        **{
+            bucket: (32, 32, 256, 2, 2, 2, 10, 1)
+            for bucket in (4, 8, 16, 32, 64, 128, 256, 384)
+        },
+        512: (64, 32, 256, 4, 1, 3, 5, 1),
     },
     # Qwen3.8-Flash-Next TP1 GDN out_proj and attention o_proj (6144 = 48
     # value heads or 24 query heads x 256). From 17 to 64 rows (speculative
@@ -2453,11 +2471,14 @@ def launch_gluon_mm_a16w16_decode_gfx950(
     return C
 
 
-def compile_gluon_mm_a16w16_decode_gfx950(B: torch.Tensor) -> None:
+def compile_gluon_mm_a16w16_decode_gfx950(
+    B: torch.Tensor, out_dtype: torch.dtype | None = None
+) -> None:
     """Compile, without launching, every decode GEMM binary for a weight.
 
     That is one binary per distinct config (and weight cache hint) of the
-    weight's ``[N, K]``, for an output in the weight's dtype. The binaries do
+    weight's ``[N, K]``, for an ``out_dtype`` output (default: the weight's
+    dtype). The binaries do
     not depend on the row count (``M`` is not specialized), but Triton still
     keys them on the 16-byte alignment of the pointers and strides. They are
     compiled from fresh contiguous tensors, so they serve any row count of
@@ -2468,6 +2489,7 @@ def compile_gluon_mm_a16w16_decode_gfx950(B: torch.Tensor) -> None:
     Args:
         B: Contiguous ``[N, K]`` fp16/bf16 weight on a GPU with a measured
             decode config (``supports_gluon_mm_a16w16_decode_weight_gfx950``).
+        out_dtype: Output dtype of the launches to serve.
     """
     if B.ndim != 2 or B.dtype not in _SUPPORTED_DTYPES or not B.is_cuda:
         raise ValueError(
@@ -2481,7 +2503,7 @@ def compile_gluon_mm_a16w16_decode_gfx950(B: torch.Tensor) -> None:
     if not variants:
         raise ValueError(f"decode dense16 GEMM has no config for N={N}, K={K}")
     A = torch.empty((DECODE_MIN_M, K), dtype=B.dtype, device=B.device)
-    C = torch.empty((DECODE_MIN_M, N), dtype=B.dtype, device=B.device)
+    C = torch.empty((DECODE_MIN_M, N), dtype=out_dtype or B.dtype, device=B.device)
     for config, weight_nt in variants:
         _launch_decode_config(A, B, C, None, config, weight_nt, warm=True)
 
