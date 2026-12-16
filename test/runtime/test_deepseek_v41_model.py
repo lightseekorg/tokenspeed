@@ -7020,7 +7020,7 @@ def test_dsv41_prefill_aux_overlap_and_capture_match_eager(monkeypatch):
 def test_forward_mega_moe_defers_direct_routing_during_cuda_graph_capture(
     monkeypatch,
 ):
-    """Verify forward_mega_moe keeps routing staged during CUDA-graph capture."""
+    """Verify forward_mega_moe stages routing during CUDA-graph capture."""
     calls = []
     monkeypatch.setattr(v41, "moe_topk", _fake_moe_topk(calls))
     monkeypatch.setattr(v4, "moe_topk", _fake_moe_topk(calls))

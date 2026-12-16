@@ -172,9 +172,9 @@ def _check_mega_mhc_release() -> None:
             got_res, got_y = run_eager(tokens, stream)
             torch.testing.assert_close(got_res, exp_res, rtol=0, atol=0)
             torch.testing.assert_close(got_y, exp_y, rtol=0, atol=0)
-        graph_res.zero_()
-        graph_y.zero_()
         with torch.cuda.stream(stream):
+            graph_res.zero_()
+            graph_y.zero_()
             graph.replay()
         stream.synchronize()
         torch.testing.assert_close(graph_res.cpu(), expected[rows][0], rtol=0, atol=0)
