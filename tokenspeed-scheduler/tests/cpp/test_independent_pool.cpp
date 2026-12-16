@@ -35,6 +35,7 @@
 #include <vector>
 
 #include "cache/coordinator/admission_planner.h"
+#include "cache/coordinator/device_eviction_planner.h"
 #include "cache/coordinator/parent_fit_eviction.h"
 #include "cache/prefix/prefix_hasher.h"
 #include "cache/prefix/segmented_location_index.h"
@@ -105,6 +106,22 @@ void ExpectHistoryPages(const ForwardBatch& batch, std::int32_t usable_pages) {
         EXPECT_GE(page, 1);
         EXPECT_LE(page, usable_pages);
     }
+}
+
+TEST(IndependentPoolTest, EvictionWatermarkReclaimsMappedBlocksIndependentlyOfSharedParents) {
+    Scheduler scheduler{MixedConfig(/*l1_mapped_host_blocks=*/10)};
+    auto& cache = SchedulerTestAccess::Coordinator(scheduler);
+    auto& device = SchedulerTestAccess::Pool(scheduler);
+    for (int i = 0; i < 10; ++i) {
+        auto block = device.AcquireBlock(kHostGroup);
+        cache.CacheDeviceBlock(block, {.group_id = kHostGroup, .content_hash = ContentHash{std::to_string(i)}}, 0,
+                               CacheBoundaryKind::kChunk, i + 1);
+    }
+    cache.ConfigureEvictionWatermark(std::vector<std::int64_t>(cache.NumGroups(), 1), 0.8, 1.0);
+    cache.ReclaimDeviceCapacity();
+    EXPECT_EQ(device.NumFreeSlots(kHostGroup), 2);
+    EXPECT_EQ(device.NumEmptyLcmBlocks(), 32);
+    EXPECT_EQ(cache.DeviceEvictions().watermark.blocks, 2u);
 }
 
 TEST(IndependentPoolTest, LocationIndexUsesOnlyItsL1MappedHostParent) {
@@ -314,9 +331,9 @@ TEST(IndependentPoolTest, RejectsMissingLivePageAndShardedOrNonFullGroups) {
 
 using IndependentVictimMember = std::tuple<std::uint32_t, std::int32_t, std::int32_t, bool, bool>;
 
-class WalkIndependentPlanner final : public AdmissionPlanner {
+class WalkIndependentPlanner final : public DeviceEvictionPlanner {
 public:
-    using AdmissionPlanner::AdmissionPlanner;
+    using DeviceEvictionPlanner::DeviceEvictionPlanner;
 
 protected:
     std::optional<std::vector<VictimCandidate>> candidatesThroughParentFit(
@@ -325,9 +342,9 @@ protected:
     }
 };
 
-class CountingIndependentPlanner final : public AdmissionPlanner {
+class CountingIndependentPlanner final : public DeviceEvictionPlanner {
 public:
-    using AdmissionPlanner::AdmissionPlanner;
+    using DeviceEvictionPlanner::DeviceEvictionPlanner;
     static inline std::size_t shortcuts = 0;
 
 protected:
@@ -335,7 +352,7 @@ protected:
         std::span<const BlockPlacementDemand> block_demands,
         const AdmissionCandidateConstraints& constraints) const override {
         std::optional<std::vector<VictimCandidate>> through_fit =
-            AdmissionPlanner::candidatesThroughParentFit(block_demands, constraints);
+            DeviceEvictionPlanner::candidatesThroughParentFit(block_demands, constraints);
         shortcuts += through_fit.has_value() ? 1 : 0;
         return through_fit;
     }

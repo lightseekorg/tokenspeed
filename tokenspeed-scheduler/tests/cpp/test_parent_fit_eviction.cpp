@@ -27,12 +27,14 @@
 #include <numeric>
 #include <optional>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <tuple>
 #include <utility>
 #include <vector>
 
 #include "cache/coordinator/admission_planner.h"
+#include "cache/coordinator/device_eviction_planner.h"
 #include "cache/coordinator/tier_eviction_planner.h"
 #include "cache/prefix/prefix_hasher.h"
 #include "cache_test_access.h"
@@ -44,9 +46,9 @@ namespace {
 constexpr std::int32_t kPage = 8;
 
 // The walk alone: what the parent-fit shortcut must reproduce.
-class WalkPlanner final : public AdmissionPlanner {
+class WalkPlanner final : public DeviceEvictionPlanner {
 public:
-    using AdmissionPlanner::AdmissionPlanner;
+    using DeviceEvictionPlanner::DeviceEvictionPlanner;
 
 protected:
     bool useDeviceSegmentOrder() const override { return false; }
@@ -58,14 +60,14 @@ protected:
 };
 
 // The planner admissions use, counting the plans the shortcut selected.
-class CountingPlanner final : public AdmissionPlanner {
+class CountingPlanner final : public DeviceEvictionPlanner {
 public:
-    using AdmissionPlanner::AdmissionPlanner;
+    using DeviceEvictionPlanner::DeviceEvictionPlanner;
     static inline std::size_t shortcuts = 0;
 
 protected:
     bool useDeviceSegmentOrder() const override {
-        const bool ranked = AdmissionPlanner::useDeviceSegmentOrder();
+        const bool ranked = DeviceEvictionPlanner::useDeviceSegmentOrder();
         if (ranked) ++shortcuts;
         return ranked;
     }
@@ -74,11 +76,121 @@ protected:
         std::span<const BlockPlacementDemand> block_demands,
         const AdmissionCandidateConstraints& constraints) const override {
         std::optional<std::vector<VictimCandidate>> through_fit =
-            AdmissionPlanner::candidatesThroughParentFit(block_demands, constraints);
+            DeviceEvictionPlanner::candidatesThroughParentFit(block_demands, constraints);
         shortcuts += through_fit.has_value() ? 1 : 0;
         return through_fit;
     }
 };
+
+TEST(EvictionWatermarkTest, FractionAppliesToTheRemainingDeficitAndHonorsPins) {
+    BlockPool pool(40, {1});
+    const std::array specs{CacheGroupSpec{.attn_kind = AttnKind::kFull, .block_granularity = kPage}};
+    auto cache = MakeCoordinator(specs, kPage, pool, false, nullptr, nullptr, nullptr, false, false, 0);
+    auto blocks = pool.AcquireBlocks(0, 40);
+    for (int i = 0; i < 40; ++i) {
+        cache.CacheDeviceBlock(blocks[i], {.group_id = 0, .content_hash = ContentHash{std::to_string(i)}}, 0,
+                               CacheBoundaryKind::kChunk, i + 1);
+    }
+    cache.ConfigureEvictionWatermark(std::array<std::int64_t, 1>{40}, 0.9, 0.5);
+    cache.ReclaimDeviceCapacity();
+    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 0);
+    blocks.resize(1);
+    for (const int expected : {2, 3, 4, 4}) {
+        cache.ReclaimDeviceCapacity();
+        EXPECT_EQ(pool.NumEmptyLcmBlocks(), expected);
+    }
+    EXPECT_EQ(cache.DeviceEvictions().watermark.blocks, 4u);
+    EXPECT_TRUE(cache.GroupPrefixIndex(0).Contains(pool, {.group_id = 0, .content_hash = ContentHash{"0"}}));
+    EXPECT_FALSE(cache.GroupPrefixIndex(0).Contains(pool, {.group_id = 0, .content_hash = ContentHash{"1"}}));
+}
+
+TEST(EvictionWatermarkTest, ReclaimsOnlyAvailableCapacityWhenTheTargetIsUnreachable) {
+    BlockPool pool(10, {1});
+    const std::array specs{CacheGroupSpec{.attn_kind = AttnKind::kFull, .block_granularity = kPage}};
+    auto cache = MakeCoordinator(specs, kPage, pool, false, nullptr, nullptr, nullptr, false, false, 0);
+    auto live = pool.AcquireBlocks(0, 9);
+    auto victim = pool.AcquireBlock(0);
+    cache.CacheDeviceBlock(victim, {.group_id = 0, .content_hash = ContentHash{"cached"}}, 0, CacheBoundaryKind::kChunk,
+                           1);
+    victim.reset();
+    cache.ReclaimDeviceCapacity();
+    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 0);
+    cache.ConfigureEvictionWatermark(std::array<std::int64_t, 1>{10}, 0.6, 0.5);
+    cache.ReclaimDeviceCapacity();
+    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 1);
+    EXPECT_EQ(cache.DeviceEvictions().watermark.blocks, 1u);
+}
+
+TEST(EvictionWatermarkTest, SharedParentsAndGroupHolesFundTheSameReserve) {
+    BlockPool pool(8, {4, 2});
+    const std::array specs{
+        CacheGroupSpec{.attn_kind = AttnKind::kFull,
+                       .cache_blocks_per_lcm_block = 4,
+                       .block_granularity = kPage,
+                       .shard_count = 2},
+        CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 2, .block_granularity = kPage}};
+    auto cache = MakeCoordinator(specs, kPage, pool, false, nullptr, nullptr, nullptr, false, false, 0);
+    // Both groups need one parent's worth. Two holes together with the
+    // one shared empty parent cannot satisfy both groups yet.
+    auto filled = pool.AcquireBlocks(0, 26);
+    for (int i = 0; i < 26; ++i) {
+        cache.CacheDeviceBlock(filled[i], {.group_id = 0, .content_hash = ContentHash{std::to_string(i)}}, 0,
+                               CacheBoundaryKind::kChunk, i + 1);
+    }
+    filled.clear();
+    ASSERT_EQ(pool.NumEmptyLcmBlocks(), 1);
+    ASSERT_EQ(pool.NumFreeSlots(0), 2);
+    cache.ConfigureEvictionWatermark(std::array<std::int64_t, 2>{4, 2}, 0.75, 1.0);
+    cache.ReclaimDeviceCapacity();
+    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 1);
+    EXPECT_EQ(pool.NumFreeSlots(0), 4);
+    cache.ReclaimDeviceCapacity();
+    EXPECT_EQ(cache.DeviceEvictions().watermark.blocks, 2u);
+}
+
+class EvictionWatermarkSchedulerTest : public SchedulerTestSuite {
+    SchedulerConfig MakeConfig() override {
+        auto config = SchedulerTestSuite::MakeConfig();
+        config.host_write_policy = SchedulerConfig::HostWritePolicy::kWriteBack;
+        config.device_allocator.total_pages = config.cache_groups[0].total_pages = 21;
+        config.kv_cache_proactive_eviction_watermark = 0.9;
+        config.kv_cache_proactive_eviction_fraction = 1.0;
+        return config;
+    }
+};
+
+TEST_F(EvictionWatermarkSchedulerTest, RejectsAnIncompletePair) {
+    auto config = Config();
+    config.kv_cache_proactive_eviction_fraction.reset();
+    EXPECT_THROW(config.Validate(), std::invalid_argument);
+    config.kv_cache_proactive_eviction_watermark.reset();
+    EXPECT_NO_THROW(config.Validate());
+    config.kv_cache_proactive_eviction_fraction = 0.5;
+    EXPECT_THROW(config.Validate(), std::invalid_argument);
+}
+
+TEST_F(EvictionWatermarkSchedulerTest, ReclaimsAfterAdmissionAndDrainsInTheSamePlan) {
+    auto& cache = SchedulerTestAccess::Coordinator(*scheduler_);
+    auto& pool = SchedulerTestAccess::Pool(*scheduler_);
+    for (int i = 0; i < 18; ++i) {
+        auto block = pool.AcquireBlock(0);
+        cache.CacheDeviceBlock(block, {.group_id = 0, .content_hash = ContentHash{std::to_string(i)}}, 0,
+                               CacheBoundaryKind::kChunk, i + 1);
+    }
+    Submit(MakeRequestSpec("new", 1));
+    auto plan = PlanOnce();
+    ASSERT_NE(FindForwardBatch(plan), nullptr);
+    EXPECT_EQ(cache.DeviceEvictions().admission.blocks, 0u);
+    EXPECT_EQ(cache.DeviceEvictions().watermark.blocks, 2u);
+    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 2);
+    ASSERT_EQ(ExtractCacheOpsOfKind<WriteBackBatch>(plan).size(), 1u);
+    const CacheKey first{.group_id = 0, .content_hash = ContentHash{"0"}};
+    EXPECT_FALSE(cache.GroupPrefixIndex(0).Contains(*cache.Store().HostPool(), first));
+    AckWriteBacks(plan);
+    EXPECT_TRUE(cache.GroupPrefixIndex(0).Contains(*cache.Store().HostPool(), first));
+    SendForwardDone("new", {1});
+    SendFinish("new");
+}
 
 TEST(DeviceSegmentAdmissionTest, PinnedSegmentReportsSharedShortfallUntilRetrySucceeds) {
     BlockPool device(1, {1}), host(1, {1});

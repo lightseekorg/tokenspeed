@@ -66,6 +66,7 @@ add_library(tokenspeed_scheduler_core STATIC
 
     csrc/cache/core/cache_config.cpp
     csrc/cache/coordinator/cache_admission.cpp
+    csrc/cache/coordinator/eviction_watermark.cpp
     csrc/cache/coordinator/session_registry.cpp
     csrc/cache/coordinator/cache_store.cpp
     csrc/cache/coordinator/gds_planner.cpp

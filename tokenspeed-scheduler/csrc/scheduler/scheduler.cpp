@@ -137,6 +137,11 @@ Scheduler::Scheduler(SchedulerConfig config, std::unique_ptr<PrefillPolicy> pref
     const CapacityModel capacity{config_};
     max_single_request_tokens_ = capacity.MaxSingleRequestTokens(coordinator_.TotalLcmBlocks());
     max_unbudgeted_request_tokens_ = capacity.MaxUnbudgetedRequestTokens(coordinator_.TotalLcmBlocks());
+    if (config_.kv_cache_proactive_eviction_watermark) {
+        const auto reference = capacity.ConcurrentGroupPages(max_single_request_tokens_, max_single_request_tokens_);
+        coordinator_.ConfigureEvictionWatermark(reference, *config_.kv_cache_proactive_eviction_watermark,
+                                                *config_.kv_cache_proactive_eviction_fraction);
+    }
 
     if (config_.enable_kv_cache_events) {
         coordinator_.SetCacheMutationSink([this](const CacheKey& key, CacheMutation mutation) {
@@ -1152,6 +1157,9 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
             plan.peer_local_choices.emplace_back(request->Id(), "local_sufficient");
         }
     }
+    // Finish admission first so this plan's hits and destinations are held.
+    // Maintenance evictions join the same stream-ordered write-back drain.
+    if (builds_work && config_.kv_cache_proactive_eviction_watermark) coordinator_.ReclaimDeviceCapacity();
     // What the build's admissions and restores evicted under the write-back
     // policy goes to the Host in this plan: their pages may already be granted
     // again, so the copy is stream-ordered and the runtime runs it ahead of

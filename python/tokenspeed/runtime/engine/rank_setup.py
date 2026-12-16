@@ -428,6 +428,8 @@ def scheduler_config_from_args(
         demote_superseded_state_checkpoints=server_args.checkpoint_config.retention.demote_superseded,
         drop_short_prompt_end_checkpoints=server_args.checkpoint_config.publication.drop_short_prompt_end,
         prefix_cache_evict_policy=server_args.prefix_cache_evict_policy,
+        kv_cache_proactive_eviction_watermark=server_args.kv_cache_proactive_eviction_watermark,
+        kv_cache_proactive_eviction_fraction=server_args.kv_cache_proactive_eviction_fraction,
         evict_host_tail_checkpoints_first=server_args.kvstore_evict_tail_checkpoints_first,
         prefix_cache_gds_prefill_cost=server_args.prefix_cache_gds_prefill_cost,
         prefix_cache_gds_disk_block_costs=(

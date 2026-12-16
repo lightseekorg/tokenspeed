@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "cache/coordinator/admission_planner.h"
+#include "cache/coordinator/device_eviction_planner.h"
 #include "cache/coordinator/gds_tiered.h"
 #include "cache/core/block_placement_demand.h"
 #include "core/profile_span.h"
@@ -42,13 +43,8 @@
 namespace tokenspeed {
 namespace {
 
-// The admission planner of a lone request. Once the segment rules have
-// nothing left, it takes what they passed over again, block by block: a State
-// checkpoint leaves alone with every State group's at its hash, as a nested
-// one does; a page leaves with the blocks of its boundary that can leave and
-// everything the Device holds under it, climbing nowhere, so the Device's
-// coverage stays closed. It also lends a compaction (LoneRequestAdmission::Compact) its
-// capacity checks and victim expansion.
+// A lone request can ask whether even a dense layout would fit before
+// attempting compaction. Its demand includes the normal copy-in reservations.
 class LoneRequestPlanner final : public AdmissionPlanner {
 public:
     using AdmissionPlanner::AdmissionPlanner;
@@ -87,6 +83,14 @@ public:
         }
         return parents;
     }
+};
+
+// When whole segments cannot fund a lone request, try the candidates
+// they passed over block by block. Compaction uses the same expansion
+// for the block at a particular destination.
+class LoneRequestEvictionPlanner final : public DeviceEvictionPlanner {
+public:
+    using DeviceEvictionPlanner::DeviceEvictionPlanner;
 
     // The cache entry at `location`, expanded as the block-by-block pass
     // takes it (expandCandidatePastSegments): the entry alone, or under
@@ -100,7 +104,7 @@ public:
     // them either.
     std::optional<PlannedEviction> PlanBlockAlone(std::uint32_t group_id, CacheBlockLocation location,
                                                   const AdmissionCandidateConstraints& constraints,
-                                                  AdmissionSelectionState& selection) const {
+                                                  DeviceEvictionSelection& selection) const {
         if (!groups_[group_id].Index().UnpinnedKeyAt(pool_, location) ||
             constraints.protected_locations.contains(location) ||
             constraints.request_reclaim_locations.contains(location)) {
@@ -128,7 +132,7 @@ public:
 protected:
     bool useDeviceSegmentOrder() const override { return false; }
 
-    std::optional<VictimCandidate> nextCandidatePastSegments(AdmissionSelectionState& selection) const override {
+    std::optional<VictimCandidate> nextCandidatePastSegments(DeviceEvictionSelection& selection) const override {
         if (selection.next_passed_over == selection.passed_over.size()) {
             return std::nullopt;
         }
@@ -137,7 +141,7 @@ protected:
 
     std::optional<ExpandedVictimSet> expandCandidatePastSegments(const VictimCandidate& candidate,
                                                                  const AdmissionCandidateConstraints& constraints,
-                                                                 AdmissionSelectionState& selection) const override {
+                                                                 DeviceEvictionSelection& selection) const override {
         if (selection.set_member_by_location.contains(candidate.location)) {
             return std::nullopt;
         }
@@ -169,8 +173,9 @@ std::optional<AdmissionResult> LoneRequestAdmission::Admit(PrefixProbe&& prefix,
                                                            const std::string& session_id,
                                                            const std::string& cache_group_id) {
     ProfileSpan profile_span{"LoneRequestAdmission::Admit"};
-    return coordinator_.AdmitWith<LoneRequestPlanner>(std::move(prefix), demands, progress, copy_in_blocks,
-                                                      copy_in_point, request_access_epoch, session_id, cache_group_id);
+    return coordinator_.AdmitWith<LoneRequestEvictionPlanner>(std::move(prefix), demands, progress, copy_in_blocks,
+                                                              copy_in_point, request_access_epoch, session_id,
+                                                              cache_group_id);
 }
 
 std::optional<AdmissionResult> LoneRequestAdmission::Restore(const RetractionImage& image,
@@ -205,7 +210,7 @@ std::optional<AdmissionResult> LoneRequestAdmission::Compact(PrefixProbe&& prefi
     const auto admission_fits = [&] {
         // The aging read for each plan, as an admission reads it: the
         // compaction's evictions can empty the checkpoint tree.
-        return planAdmissionWith<LoneRequestPlanner>(
+        return planAdmissionWith<LoneRequestEvictionPlanner>(
                    store, coordinator_.History().CheckpointAgingFor(CacheTier::kDevice), PrefixProbe{prefix}, demands,
                    progress.num_computed_tokens, reserve_point, /*shapes=*/{},
                    /*planned_claim_locations=*/{}, write_back,
@@ -382,12 +387,14 @@ std::optional<AdmissionResult> LoneRequestAdmission::Compact(PrefixProbe&& prefi
     }
 
     auto member_resource = std::make_unique<std::pmr::monotonic_buffer_resource>();
-    const CheckpointAging aging = coordinator_.History().CheckpointAgingFor(CacheTier::kDevice);
-    const LoneRequestPlanner planner{store,         aging,
-                                     demands,       progress.num_computed_tokens,
-                                     reserve_point, prefix,
-                                     /*shapes=*/{}, /*planned_claim_locations=*/{},
-                                     write_back,    progress.completed_pages ? &*progress.completed_pages : nullptr};
+    const LoneRequestPlanner planner{store,
+                                     demands,
+                                     progress.num_computed_tokens,
+                                     reserve_point,
+                                     prefix,
+                                     /*shapes=*/{},
+                                     /*planned_claim_locations=*/{},
+                                     progress.completed_pages ? &*progress.completed_pages : nullptr};
     // Not fragmentation: the bound's own caveats, which compacting would
     // only churn at. The request waits as before. The count covers the
     // groups compaction gathers and the demand, not the parents the probe
@@ -398,7 +405,9 @@ std::optional<AdmissionResult> LoneRequestAdmission::Compact(PrefixProbe&& prefi
         return std::nullopt;
     }
 
-    AdmissionSelectionState selection{store, member_resource.get()};
+    const LoneRequestEvictionPlanner evictions{store, coordinator_.History().CheckpointAgingFor(CacheTier::kDevice),
+                                               write_back};
+    DeviceEvictionSelection selection{store, member_resource.get()};
     const AdmissionCandidateConstraints constraints = BuildAdmissionCandidateConstraints(
         store, demands, progress.num_computed_tokens, prefix, /*planned_claim_locations=*/{}, &selection.scratch,
         progress.completed_pages ? &*progress.completed_pages : nullptr);
@@ -487,7 +496,7 @@ std::optional<AdmissionResult> LoneRequestAdmission::Compact(PrefixProbe&& prefi
                             std::ranges::any_of(parents[p].members,
                                                 [&](std::size_t m) { return members[i][m].location == slot; }) ||
                             constraints.request_reclaim_locations.contains(slot) ||
-                            planner.PlanBlockAlone(group_id, slot, constraints, selection).has_value();
+                            evictions.PlanBlockAlone(group_id, slot, constraints, selection).has_value();
             }
             if (!vacatable) {
                 continue;
@@ -526,7 +535,7 @@ std::optional<AdmissionResult> LoneRequestAdmission::Compact(PrefixProbe&& prefi
                             return Move{.destination = candidate};
                         }
                         if (std::optional<PlannedEviction> clearing =
-                                planner.PlanBlockAlone(group_id, candidate, constraints, selection)) {
+                                evictions.PlanBlockAlone(group_id, candidate, constraints, selection)) {
                             return Move{.destination = candidate, .clearing = std::move(clearing)};
                         }
                     }
