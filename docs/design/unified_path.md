@@ -2230,7 +2230,10 @@ first call so later eager batches and graph replay reuse the prepared plans.
 Whole-row sampled proposals use tiled statistics, a row reduction, and a
 direct FP32 `q` write to the request pool. DSpark's Markov bias is added
 inside these kernels, preserving activation rounding and the existing RNG
-stream. The verifier keeps its recorded-probability contract; scratch is
+stream. K3 DSpark gathers the anchor's Markov embedding once. Each tiled
+sampling reduction except the last writes the next embedding into the same
+buffer after the bias projection consumes it.
+The verifier keeps its recorded-probability contract; scratch is
 allocated with sampled-drafting state before serving.
 
 Checkpoint tap labels remain zero-based completed-layer IDs. Prefix tap L is
