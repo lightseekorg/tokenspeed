@@ -219,6 +219,29 @@ class DeepseekV4TopK(TopK):
         return StandardTopKOutput(topk_weights, topk_ids, router_logits)
 
 
+def _takes_shared_rows(out: torch.Tensor | None, rows: torch.Tensor) -> bool:
+    """Whether the shared expert can write its rows into out first.
+
+    The routed kernel's BF16 output and the shared expert's down projection
+    need a contiguous destination, and out must not overlap the rows both
+    experts read, since the routed rows can land before the shared expert runs.
+    """
+    if out is None or out.dtype != torch.bfloat16 or not out.is_contiguous():
+        return False
+    out_start, out_end = _byte_span(out)
+    rows_start, rows_end = _byte_span(rows)
+    return out_end <= rows_start or rows_end <= out_start
+
+
+def _byte_span(tensor: torch.Tensor) -> tuple[int, int]:
+    """The device byte range a non-empty strided tensor covers."""
+    last = sum(
+        (size - 1) * stride for size, stride in zip(tensor.shape, tensor.stride())
+    )
+    start = tensor.data_ptr()
+    return start, start + (last + 1) * tensor.element_size()
+
+
 def _is_group32_fp8_projection(proj: nn.Module) -> bool:
     """Whether a projection holds E4M3 weights with UE8M0 [N, K / 32] scales."""
     method = proj.quant_method
@@ -863,14 +886,13 @@ class DeepseekV4MoE(nn.Module):
         """Return (routed, shared) with ``split_shared``, else (sum, None)."""
         if hidden_states.shape[0] == 0 and not self.use_gluon_petit:
             return (hidden_states if out is None else out.copy_(hidden_states)), None
-        # In a ROCm CUDA graph, a kernel that does not overlap shared experts
-        # forks before the router, so the shared expert runs beside the router,
-        # top-k and sorting, whose small grids leave CUs idle. Captured after
-        # the routed experts, it leaves them and the join on the capturing
-        # stream's queue.
+        # On ROCm, a kernel that does not overlap shared experts opens the fork
+        # before the router. In a CUDA graph the shared expert then runs beside
+        # the router, top-k and sorting, whose small grids leave CUs idle.
+        # Captured after the routed experts, it leaves them and the join on the
+        # capturing stream's queue. Eager forwards take the same path inline.
         router_fork = (
             not graph_branches_overlap()
-            and get_is_capture_mode()
             and self.shared_experts is not None
             and not self.experts.overlaps_shared_experts
         )
@@ -906,10 +928,9 @@ class DeepseekV4MoE(nn.Module):
                     )
             if (
                 router_fork
-                and out is not None
+                and _takes_shared_rows(out, hidden_states)
                 and not split_shared
                 and not deferred_finalize
-                and self.shared_experts is not None
                 and self.experts.supports_out_addend
             ):
                 # The routed experts add onto the shared expert's rows in out,
