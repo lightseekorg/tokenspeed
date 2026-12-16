@@ -989,6 +989,15 @@ impl EmbeddingReceiver for FakeReceiver {
     }
 }
 
+impl FakeDevice {
+    fn check_completion(&self) -> Result<(), DataPlaneError> {
+        if self.fail_completion {
+            return Err(DataPlaneError("injected completion failure".to_owned()));
+        }
+        Ok(())
+    }
+}
+
 impl DataPlane for FakeDevice {
     type Pending = ForwardResult;
 
@@ -1160,13 +1169,12 @@ impl DataPlane for FakeDevice {
         _pending: &ForwardResult,
         timeout: Duration,
     ) -> Result<bool, DataPlaneError> {
-        if self.fail_completion {
-            return Err(DataPlaneError("injected completion failure".to_owned()));
-        }
+        self.check_completion()?;
         Ok(self.forward_gate.wait(timeout))
     }
 
     fn complete(&mut self, pending: ForwardResult) -> Result<ForwardResult, DataPlaneError> {
+        self.check_completion()?;
         self.forward_gate.pass();
         *self.commits.lock().unwrap() += 1;
         Ok(pending)
@@ -4177,17 +4185,10 @@ async fn uncached_work_reaches_frontend_before_forward_completion() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn reports_a_new_request_during_a_forward_without_dispatching_it() {
-    // Hold every rank, then only rank 1. A ready peer must continue taking
-    // part in the same input and feedback rounds as the slow one.
-    for (layout, held_ranks) in [
-        (Layout::Single, &[0][..]),
-        (Layout::Tp(2), &[0, 1][..]),
-        (Layout::Tp(2), &[1][..]),
-    ] {
+    // The owner keeps serving inputs even if its peers are ready.
+    for layout in [Layout::Single, Layout::Tp(2)] {
         let engine = start_ranks(layout, 0, Tiers::DeviceOnly).await;
-        for &idx in held_ranks {
-            *engine.ranks[idx].forward_gate.open.lock().unwrap() = false;
-        }
+        *engine.ranks[0].forward_gate.open.lock().unwrap() = false;
         let first = engine
             .client
             .generate(request("in-flight", 33, budget(1)))
@@ -4223,24 +4224,64 @@ async fn reports_a_new_request_during_a_forward_without_dispatching_it() {
             .unwrap();
         tokio::time::timeout(Duration::from_secs(2), wait_until(|| reports(1, 17)))
             .await
-            .unwrap_or_else(|_| {
-                panic!("missing load while waiting for {layout:?} ranks {held_ranks:?}")
-            });
+            .unwrap_or_else(|_| panic!("missing load while waiting for {layout:?}"));
         for rank in &engine.ranks {
             assert_eq!(rank.plans.lock().unwrap().len(), 1);
             assert_eq!(*rank.commits.lock().unwrap(), 0);
         }
-        for &idx in held_ranks {
-            engine.ranks[idx].forward_gate.open();
-        }
+        engine.ranks[0].forward_gate.open();
         assert_eq!(tokens(&collect(first).await), [1000]);
         assert_eq!(tokens(&collect(second).await), [1000]);
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_slow_follower_completes_locally_in_order() {
+    for layout in [Layout::Tp(2), Layout::Pp(2)] {
+        let engine = start_ranks(layout, 0, Tiers::DeviceOnly).await;
+        *engine.ranks[1].forward_gate.open.lock().unwrap() = false;
+        let first = engine
+            .client
+            .generate(request("first", 33, budget(1)))
+            .await
+            .unwrap();
+        // In PP the first stage can complete locally but still needs the
+        // second stage's sampled tokens before publishing anything.
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            wait_until(|| {
+                *engine.ranks[0].commits.lock().unwrap() > 0
+                    && !engine.ranks[1].plans.lock().unwrap().is_empty()
+            }),
+        )
+        .await
+        .expect("owner waited on the follower before local completion");
+        assert_eq!(*engine.ranks[1].commits.lock().unwrap(), 0);
+        let second = engine
+            .client
+            .generate(request("second", 17, budget(2)))
+            .await
+            .unwrap();
+        engine.ranks[1].forward_gate.open();
+        assert_eq!(tokens(&collect(first).await), [1000]);
+        assert_eq!(tokens(&collect(second).await), [1000, 1001]);
+        engine.settle().await;
+        for rank in &engine.ranks {
+            let released: Vec<_> = rank
+                .released
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(rid, _)| rid.clone())
+                .collect();
+            assert_eq!(released, ["first", "second"]);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_request_sent_after_pause_during_a_forward_waits_for_resume() {
-    let engine = start_ranks(Layout::Single, 0, Tiers::DeviceOnly).await;
+    let engine = start_ranks(Layout::Tp(2), 0, Tiers::DeviceOnly).await;
     *engine.ranks[0].forward_gate.open.lock().unwrap() = false;
     let first = engine
         .client
@@ -4299,7 +4340,35 @@ async fn a_request_sent_after_pause_during_a_forward_waits_for_resume() {
 }
 
 #[test]
-fn a_failed_completion_stops_every_replica_rank_before_commit() {
+fn empty_batches_and_intermediate_commits_do_not_skip_rounds() {
+    for (layout, depth) in [(Layout::Tp(2), 0), (Layout::Pp(2), 2)] {
+        // The first result lands in round depth. The next round is empty
+        // and drains both remaining pipeline forwards. Only the last one
+        // may read "second". Its final token needs every remaining round.
+        let mut script = vec![Vec::new(); 2 * (depth + 2)];
+        script[0].push(add("first", 1, 33, 1));
+        script[depth + 2].push(add("second", 100, 17, 2));
+        let ranks = run_scripted(
+            layout,
+            depth,
+            Tiers::DeviceOnly,
+            Setup::default(),
+            vec![script],
+            no_reaction,
+        );
+        assert_scripted_tokens(&ranks[0], "first", 1);
+        assert_scripted_tokens(&ranks[0], "second", 2);
+        for rank in ranks {
+            assert_eq!(rank.outcome, Ok(()));
+            assert_eq!(rank.released.len(), 2);
+            assert_eq!(rank.released[0].0, "first");
+            assert_eq!(rank.released[1].0, "second");
+        }
+    }
+}
+
+#[test]
+fn a_failed_completion_surfaces_locally_and_does_not_strand_peers() {
     for layout in [Layout::Tp(2), Layout::Pp(2)] {
         for failed in [0, 1] {
             let setup = Setup {
@@ -4315,16 +4384,15 @@ fn a_failed_completion_stops_every_replica_rank_before_commit() {
                 vec![script],
                 no_reaction,
             );
-            for (index, rank) in ranks.iter().enumerate() {
-                let expected = if index == failed {
-                    "injected completion failure"
-                } else {
-                    "another rank failed to complete a forward"
-                };
-                let error = rank.outcome.as_ref().unwrap_err();
-                assert!(error.contains(expected), "{layout:?} rank {index}: {error}");
-                assert!(rank.outputs.is_empty());
-            }
+            // run_scripted bounds every rank's exit. A peer may already
+            // have committed before the failure closes the mesh.
+            let error = ranks[failed].outcome.as_ref().unwrap_err();
+            assert!(
+                error.contains("injected completion failure"),
+                "{layout:?} rank {failed}: {error}"
+            );
+            assert!(ranks[failed].outputs.is_empty());
+            assert!(ranks[failed].released.is_empty());
         }
     }
 }
@@ -5195,8 +5263,10 @@ async fn an_l3_get_admits_the_prefix_every_owner_landed() {
     .await;
     assert_eq!(tokens(&chunks[0]), [1000, 1001, 1002, 1003]);
     assert_eq!(chunks[0].last().unwrap().cached_tokens, 32);
-    assert_eq!(engine.storage_queries(), 1);
-    assert_eq!(engine.storage_gets(), 1);
+    for rank in &engine.ranks {
+        assert_eq!(*rank.storage_queries.lock().unwrap(), 1);
+        assert_eq!(*rank.storage_gets.lock().unwrap(), 1);
+    }
     assert!(engine.cache_ops(CacheOpKind::LoadBack) > 0);
     engine.settle().await;
     assert_eq!(engine.released_on(1), engine.released_on(0));
@@ -10712,6 +10782,7 @@ fn memory_release_waits_for_the_retirement_batch_queued_by_the_last_forward() {
         })))
     };
     let mut script = vec![Vec::new(); 8];
+    script[0].push(add("early", 10, 3, 1));
     script[0].push(EngineRequest::Add(Box::new(request("r", 3, budget(2)))));
     script[0].push(EngineRequest::Add(Box::new(request("s", 3, budget(2)))));
     // A weights-only release exercises drain itself without a cache clear.
@@ -10723,8 +10794,10 @@ fn memory_release_waits_for_the_retirement_batch_queued_by_the_last_forward() {
             tags: Some(vec!["weights".to_owned()]),
         }),
     )));
-    // The last forward queues both exits at the tail of round 1. The
-    // slower rank completes retirement in round 5.
+    // Consecutive releases queue two fences. The slower rank retires
+    // "early" in round 4 and the final batch in round 5. Even though the
+    // inputs crossed both commits, each fence gets its first poll in
+    // the very next round. Delaying that poll would miss the round 6 query.
     script[2].push(sleeping());
     script[4].push(sleeping());
     script[6].push(sleeping());
@@ -10740,6 +10813,7 @@ fn memory_release_waits_for_the_retirement_batch_queued_by_the_last_forward() {
         no_reaction,
     );
     let rank = &ranks[0];
+    assert_scripted_tokens(rank, "early", 1);
     assert_scripted_tokens(rank, "r", 2);
     assert_scripted_tokens(rank, "s", 2);
     assert!(rank.cache_ops.is_empty());
@@ -11338,9 +11412,50 @@ fn a_profile_keeps_the_spans_of_rounds_that_did_something() {
     );
     assert_eq!(count("Scheduler::next_execution_plan"), rounds);
     assert!(count("EventLoop::commit") >= forwards);
+    assert_eq!(count("EventLoop::broadcast_inputs"), 0);
+    assert_eq!(count("EventLoop::gather_reports"), 0);
     // The request's admission, once.
     assert_eq!(count("ingress::admit"), 1);
     assert_eq!(count("EventLoop::register"), 1);
+}
+
+#[test]
+fn a_profile_distinguishes_input_broadcasts_from_replay_reports() {
+    let _lock = PROFILE.lock().unwrap_or_else(PoisonError::into_inner);
+    let profile = ProfileRecordingGuard::start();
+    let ranks = run_scripted(
+        Layout::Tp(2),
+        0,
+        Tiers::DeviceOnly,
+        Setup {
+            replay_ack_polls: Some(|_| 1),
+            ..Setup::default()
+        },
+        vec![vec![vec![add("r", 1, 3, 2)], vec![], vec![]]],
+        no_reaction,
+    );
+    let recording = profile.stop();
+    assert_scripted_tokens(&ranks[0], "r", 2);
+    for rank in ranks {
+        assert_eq!(rank.outcome, Ok(()));
+        let tid = recording
+            .spans
+            .iter()
+            .find(|span| span.name == rank.profile_marker)
+            .unwrap()
+            .tid;
+        let count = |name: &str| {
+            recording
+                .spans
+                .iter()
+                .filter(|span| span.tid == tid && span.name == name)
+                .count()
+        };
+        // Initial inputs and two commit decisions. Only the final release
+        // creates a replay fence for the next round to acknowledge.
+        assert_eq!(count("EventLoop::broadcast_inputs"), 3);
+        assert_eq!(count("EventLoop::gather_reports"), 1);
+    }
 }
 
 /// What [`HeldQueryFrontend`] noted of a run.

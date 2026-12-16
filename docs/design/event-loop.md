@@ -66,8 +66,9 @@ connection handshake keeps its separate deadline. Expiry shuts down the mesh
 and makes it unusable, so late frames cannot satisfy another operation; the
 rank reports failure and the launcher retires the engine. Set a budget that
 covers legitimate rank skew, including weight and memory operations. It is
-disabled by default. Frontend relay exchanges deliberately remain unbounded:
-a follower may wait while the owner is idle. Shutdown still interrupts them.
+disabled by default. Completion decision broadcasts use this budget.
+Round-head input broadcasts and report all-gathers have no deadline,
+even when the reports travel separately. Shutdown still interrupts them.
 This bounds CPU transport waits, not device kernels or Python model calls;
 external engine/control supervision remains necessary for those hangs.
 
@@ -947,24 +948,42 @@ NaN guard's flags, the next inputs and where the grammars ended. Every stage
 then commits the same result against its own mirrored plan, so its finishes
 and aborts are the last stage's.
 
-After dispatch, `commit_down_to` calls `wait_until_ready_to_commit` before
-each commit. Each rank waits up to 2 ms for its result. The ranks then
-use a single MIN reduction to agree on failure (-1), waiting (0), or
-ready (1). A rank that failed still participates before returning its
-local error. Its peers also stop before commit. If any rank is still waiting,
-all ranks handle new requests, aborts, cache and storage acknowledgments,
-PD transfers and load reports together. After doing work they check the
-forward again immediately. Planning resumes next round.
+At each feedback point, `relay` returns inputs and fresh replica
+reports. Local inputs travel with the reports when possible. Inputs that
+arrived with a forward decision are already available on every member.
+The profiler records `EventLoop::broadcast_inputs` for each broadcast
+and `EventLoop::gather_reports` for each report all-gather, including one
+that also carries inputs. A local-only step emits neither span.
+
+After dispatch, `commit_after_dispatch` runs only when the queue exceeds
+the effective depth. The frontend owner waits up to 2 ms for its oldest
+result, rechecking immediately after handling work. It broadcasts its
+decision to the replica. While the result is pending, `ServiceInputs`
+carries inputs to process now. All members handle requests, aborts, cache and storage
+acknowledgments, PD transfers and load reports together. Planning resumes
+next round.
+
+Once the owner's result is ready, every member commits one forward in
+FIFO order. A slower member waits for its own result in `complete`. Each
+rank reports its own failures to the launcher. Other members can already
+have committed when the launcher stops the engine.
+
+In continuous multi-rank serving, the final commit uses
+`CommitWithNextInputs` to carry the next round's inputs, including the
+stop flag and EPD decisions. Even an empty batch counts as received.
+Members process it once, after finishing the current round. A distinct
+`Commit` tag carries no inputs. Intermediate commits, stopping rounds,
+warm-up, single steps and single-member replicas use this action.
 
 Under `async_complete()` this wait is skipped: the forward stays in flight
 past the round's tail, the next rounds keep running (prefetch-only while the
 queue is full), and `commit_ready` commits it at a round head once every rank
 reports `DataPlane::is_complete_ready`.
 
-The first `Control` message and the rest of its batch go into
-`next_round_inputs`. The frontend owner stops reading until the next round
-and processes those messages first. For example, a request sent after a
-pause must wait behind the pause.
+During a wait the frontend owner saves the first `Control` message and
+the rest of its batch in `next_round_inputs`. It resumes reading only
+when collecting the next round's inputs, placing the saved messages first.
+A request sent after a pause must wait behind the pause.
 
 When scheduling is frozen or the loop has built a plan but has yet to
 dispatch it (idle DP forward or eager grammar), `commit_down_to` waits
@@ -1435,11 +1454,10 @@ dispatches the plan, apart from device work; no L3 path takes the GIL. A
 QUERY and
 GET run before admission, only with a storage backend: a request waiting for
 its preparation is skipped before local prefix hashing, so an idle round does
-not rehash a long prompt while native I/O is outstanding. With L3, each relay
-combines the first member's messages and all members' executor reports
-(clock, queue pressure, completions, and any poll error) in one all-gather.
-The relay runs at the round head and again each time the replica services
-inputs while waiting for a forward. At each feedback point `L3::agree`
+not rehash a long prompt while native I/O is outstanding. The replica
+gathers executor reports (clock, queue pressure, completions and any poll
+error) at the round head and whenever it services inputs while waiting
+for a forward. At each feedback point `L3::agree`
 combines rank 0's clock and the worst pressure into a tick with the
 replica's agreed forward and storage permissions. A storage operation
 completes once every owner reported it: per key, success and native
@@ -1993,11 +2011,13 @@ retraction snapshots.
 
 For orientation, one `EventLoop::round`:
 
-1. The frontend's owner receives (waiting briefly only when the whole engine
-   is idle) and relays the round's messages to the replica, with its stop
-   request; with L3 every member's storage executor report rides the same
-   exchange. Admit them in arrival order — a control operation and the
-   requests before it keep their order — then apply the pause edges, admit
+1. Use the inputs received with the last commit decision, or receive fresh
+   inputs from the frontend owner. Gather storage, peer and outstanding
+   replay reports now. With fresh inputs the same all-gather carries the
+   owner's messages and stop flag. Without reports, only fresh inputs need
+   a broadcast. A single-member replica handles both locally. Agree on replay
+   retirements and apply peer updates first. Admit inputs in arrival order,
+   then apply the pause edges, admit
    the grammar queue and the EPD staged requests that are ready, and run the
    same-round gate.
 2. Agree the L3 reports into the round's storage tick (without L3, a tick
@@ -2269,8 +2289,9 @@ reads a report's age as a generate-serving engine's liveness
 from the completed group handshake, so its first report is not required
 before the bound, and a rank that dies before reporting is still named once
 the bound has passed. Allow enough time for the reporting interval and
-any delays on a healthy rank. After dispatch, the loop continues to report
-load changes and send one-second heartbeats while it waits for a forward.
+any delays on a healthy rank. After dispatch, the frontend owner continues
+to report load changes and send one-second heartbeats while it polls the
+oldest forward.
 Weight loads, memory release or resume, forward reload and blocking commits
 can still delay a report. Since the loop sends its own heartbeats, the
 client cannot tell a blocked rank from a dead one. A quiet subset while other
@@ -2388,9 +2409,12 @@ exports wait on this acknowledgment for the affected State pages.
 For single-round GDN replay, the data plane retires snapshot and abort slots
 before running the corresponding plan. Releases use the same forward queue
 and retire any remaining replay ahead of later plans. The control plane
-tracks retirement fences separately from scheduler cache operations. Peer
-export, cache clear and drain wait for replica completion, including
-releases queued after the last forward's results.
+tracks retirement fences separately from scheduler cache operations.
+At each feedback point the replica takes the minimum completed fence ID
+in the report all-gather. At a round head this includes a fresh poll after
+the preceding round's releases, even when its inputs arrived earlier.
+Device pins, cache clear and drain wait until every member has completed
+the latest issued fence.
 
 ### Sharded peer lookups during a forward
 
