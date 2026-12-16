@@ -134,6 +134,18 @@ struct distance_fn {
 };
 inline constexpr distance_fn distance{};
 
+struct fill_fn {
+    template <typename Range, typename T>
+    void operator()(Range&, const T&) const;
+};
+inline constexpr fill_fn fill{};
+
+struct find_fn {
+    template <typename Range, typename T>
+    void operator()(const Range&, const T&) const;
+};
+inline constexpr find_fn find{};
+
 namespace views {
 struct keys_fn {
     template <typename Range>
@@ -263,6 +275,9 @@ void examples(std::unordered_map<const Node*, int>& ptr_map, std::unordered_set<
     (void)std::ranges::empty(ptr_set);
     std::ranges::swap(ptr_set, ptr_set);
     (void)std::ranges::distance(ptr_set);
+    const std::unordered_set<const Node*> empty_set{};
+    std::ranges::fill(levels, empty_set);
+    std::ranges::find(levels, empty_set);
     std::ranges::for_each(int_set, [](int) {});
     if (ptr_map.find(key) != ptr_map.end() && ptr_map.contains(key)) {
         ptr_map.erase(key);

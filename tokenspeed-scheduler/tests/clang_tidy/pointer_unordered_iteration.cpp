@@ -18,6 +18,8 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
+#include <algorithm>
+
 #include "checks.h"
 #include "clang-tidy/ClangTidyCheck.h"
 #include "clang/AST/ASTContext.h"
@@ -75,7 +77,21 @@ bool isInStdRangesNamespace(const DeclContext* context) {
 
 bool isNonIteratingRangesCpo(llvm::StringRef name) {
     return name == "empty" || name == "size" || name == "ssize" || name == "end" || name == "cend" || name == "data" ||
-           name == "cdata" || name == "swap" || name == "distance";
+           name == "cdata" || name == "swap" || name == "distance" || name == "iter_move" || name == "iter_swap" ||
+           name == "advance" || name == "next" || name == "prev" || name == "single" || name == "repeat";
+}
+
+bool isTwoRangeRangesCpo(llvm::StringRef name) {
+    return name == "equal" || name == "mismatch" || name == "is_permutation" || name == "lexicographical_compare" ||
+           name == "search" || name == "find_end" || name == "find_first_of" || name == "starts_with" ||
+           name == "ends_with" || name == "contains_subrange" || name == "includes" || name == "merge" ||
+           name == "set_union" || name == "set_intersection" || name == "set_difference" ||
+           name == "set_symmetric_difference" || name == "transform" || name == "swap_ranges" ||
+           name == "uninitialized_copy" || name == "uninitialized_move";
+}
+
+bool isMultiRangeRangesCpo(llvm::StringRef name) {
+    return name == "zip" || name == "zip_transform" || name == "cartesian_product" || name == "concat";
 }
 
 class PointerUnorderedIterationCheck final : public ClangTidyCheck {
@@ -130,11 +146,13 @@ public:
             const auto* ref = dyn_cast<DeclRefExpr>(call->getArg(0)->IgnoreParenImpCasts());
             if (ref == nullptr) return;
             const auto* var = dyn_cast_or_null<VarDecl>(ref->getDecl());
-            if (var == nullptr || !isInStdRangesNamespace(var->getDeclContext()) ||
-                isNonIteratingRangesCpo(var->getName())) {
-                return;
-            }
-            for (unsigned i = 1; i < call->getNumArgs(); ++i) {
+            if (var == nullptr || !isInStdRangesNamespace(var->getDeclContext())) return;
+            const llvm::StringRef name = var->getName();
+            if (isNonIteratingRangesCpo(name)) return;
+            const unsigned max_range_arg =
+                isMultiRangeRangesCpo(name) ? call->getNumArgs() - 1 : (isTwoRangeRangesCpo(name) ? 2u : 1u);
+            const unsigned end_arg = std::min(call->getNumArgs(), max_range_arg + 1);
+            for (unsigned i = 1; i < end_arg; ++i) {
                 const Expr* arg = call->getArg(i);
                 if (arg == nullptr || arg->isTypeDependent() || refersToImplicitRangeVar(arg)) continue;
                 if (isPointerKeyedUnorderedContainer(arg->getType(), /*unwrap_pointer=*/false)) {
