@@ -28,7 +28,9 @@ from __future__ import annotations
 
 import os
 import tempfile
+import weakref
 from datetime import timedelta
+from unittest import mock
 
 import pytest
 import torch
@@ -120,24 +122,25 @@ def process_group():
             dist.destroy_process_group()
 
 
-@pytest.fixture(scope="module", params=[(896, 3584), (128, 3584)])
-def experts(request, process_group):
-    num_experts, hidden_size = request.param
-    generator = torch.Generator(device="cuda").manual_seed(20261120)
-    raw = make_mxfp4_moe_weights(
-        num_experts, hidden_size, INTERMEDIATE, generator, scale_range=(123, 126)
-    )
+@pytest.mark.skipif(
+    int(os.environ.get("WORLD_SIZE", "1")) != 16, reason="requires EP16"
+)
+def test_onesided_release_restore_and_replay(process_group):
+    """Run with torchrun and torch_memory_saver.configure_subprocess()."""
+    from torch_memory_saver import TorchMemorySaver
+
+    saver = TorchMemorySaver()
+    generator = torch.Generator(device="cuda").manual_seed(179 + dist.get_rank())
     plan = moe_plan(
         "mxfp4",
         input_dtype=torch.bfloat16,
         activation="situ",
-        requires_deferred_finalize=False,
         routing_mode="precomputed_topk",
         a2a_backend="none",
-        ep_size=process_group.size(),
+        ep_size=16,
         ispp=INTERMEDIATE,
-        hidden=hidden_size,
-        num_experts=num_experts,
+        hidden=3584,
+        num_experts=896,
         top_k=TOP_K,
         swiglu_form=None,
         activation_clamped=False,
@@ -149,6 +152,135 @@ def experts(request, process_group):
         features=frozenset(),
         solution="mega_moe",
     )
+    assert plan["apply_kernel_name"] == "onesided_mxfp4_situ_mega_moe_apply"
+    with saver.region(tag="weights", enable_cpu_backup=True):
+        w = _Experts(
+            make_mxfp4_moe_weights(
+                56, 3584, INTERMEDIATE, generator, scale_range=(123, 126)
+            ),
+            896,
+        )
+        moe_process_weights(plan, w)
+        runner = moe_prepare_input_buffers(plan, w)
+        inputs = _inputs(16, 41, w)
+        graph = torch.cuda.CUDAGraph()
+        graph.register_generator_state(
+            torch.cuda.default_generators[torch.cuda.current_device()]
+        )
+    addresses = [t.data_ptr() for t in w.parameters()]
+    local_ptr = runner(1, 1)[2].data_ptr()
+    try:
+        expected = _apply(plan, w, *inputs, 16).cpu()
+        assert torch.isfinite(expected).all() and expected.any()
+
+        # Validate the direct, prequantized launch against independent BF16
+        # quantization of exactly the same FP32 projection.
+        def check_joint():
+            hidden = torch.randn((16, 7168), dtype=torch.bfloat16, device="cuda")
+            packed = (
+                torch.randn((4480, 7168), dtype=torch.bfloat16, device="cuda") * 0.01
+            )
+            bias = torch.zeros(896, device="cuda")
+            x, sf, ids, scores = runner(16, 16)
+            staged = runner.stage_joint(hidden, packed, bias, (x, sf), (scores, ids))
+            actual = runner.run(staged, ids, scores, w._moe_backend_state, 16).clone()
+            latent = torch.mm(hidden, packed.T, out_dtype=torch.float32)[
+                :, 896:
+            ].bfloat16()
+            ref = runner.run(latent, ids, scores, w._moe_backend_state, 16)
+            torch.testing.assert_close(actual, ref, rtol=0, atol=0)
+
+        check_joint()
+        for _ in range(2):
+            # Exercise a partially filled large bucket, an idle rank, and
+            # both shared pull buckets before dropping all captured pointers.
+            for capacity in (8192, 384, 512, 384):
+                rows = 0 if dist.get_rank() == 0 else min(capacity, 5000)
+                result = _apply(plan, w, *_inputs(rows, 42, w), capacity).cpu()
+                assert result.shape == (rows, w.hidden_size)
+                assert torch.isfinite(result).all()
+                # Padded routes must be cleared after switching from a larger bucket.
+                assert (runner(capacity, capacity)[2][rows:] == -1).all()
+            with torch.cuda.graph(graph):
+                captured = _apply(plan, w, *inputs, 16)
+            graph.replay()
+            torch.testing.assert_close(captured.cpu(), expected, rtol=0, atol=0)
+            del captured
+            graph.reset()
+            staging = weakref.ref(runner._shared_buffers.x._mega_sym_root)
+            shared = weakref.ref(
+                runner._shared_buffers.shared_workspace_root._mega_sym_root
+            )
+            runner.release()
+            assert staging() is None and shared() is None
+            runner.release()
+            with pytest.raises(RuntimeError, match="released"):
+                runner(1, 1)
+            # Mirror the runtime drain after dropping graphs. Joint GEMMs
+            # acquire a cuBLAS workspace on their first eager launch.
+            torch._C._cuda_clearCublasWorkspaces()
+            saver.pause(tag="weights")
+            try:
+                torch.cuda.empty_cache()
+                ordinary = sum(
+                    seg["total_size"]
+                    for seg in torch.cuda.memory_snapshot()
+                    if seg["device"] == torch.cuda.current_device()
+                    and tuple(seg["segment_pool_id"]) == (0, 0)
+                )
+                assert ordinary == 0, ordinary
+            finally:
+                saver.resume(tag="weights")
+            runner.restore()
+            runner.restore()
+            assert [t.data_ptr() for t in w.parameters()] == addresses
+            assert runner(1, 1)[2].data_ptr() == local_ptr
+            actual = _apply(plan, w, *inputs, 16).cpu()
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        runner.release()
+    finally:
+        runner.close()
+
+
+@pytest.fixture(scope="module", params=[(896, 3584), (128, 3584)])
+def experts(request, process_group):
+    num_experts, hidden_size = request.param
+    generator = torch.Generator(device="cuda").manual_seed(20261120)
+    raw = make_mxfp4_moe_weights(
+        num_experts, hidden_size, INTERMEDIATE, generator, scale_range=(123, 126)
+    )
+    # Target FlashInfer's KimiMegaMoERunner explicitly even at K3 EP16, where
+    # solution="mega_moe" defaults to onesided_mxfp4_situ_mega_moe_apply.
+    with mock.patch.dict(
+        os.environ,
+        {
+            "TOKENSPEED_KERNEL_OVERRIDE_MOE_APPLY": (
+                "flashinfer_mxfp4_situ_mega_moe_apply"
+            )
+        },
+    ):
+        plan = moe_plan(
+            "mxfp4",
+            input_dtype=torch.bfloat16,
+            activation="situ",
+            requires_deferred_finalize=False,
+            routing_mode="precomputed_topk",
+            a2a_backend="none",
+            ep_size=process_group.size(),
+            ispp=INTERMEDIATE,
+            hidden=hidden_size,
+            num_experts=num_experts,
+            top_k=TOP_K,
+            swiglu_form=None,
+            activation_clamped=False,
+            expert_id_repeats=False,
+            internal_activation_dtype="fp8",
+            process_group=process_group,
+            fast_math=True,
+            combine_order="rank",
+            features=frozenset(),
+            solution="mega_moe",
+        )
     assert plan["apply_kernel_name"] == "flashinfer_mxfp4_situ_mega_moe_apply"
     count = num_experts // process_group.size()
     local = slice(process_group.rank() * count, (process_group.rank() + 1) * count)

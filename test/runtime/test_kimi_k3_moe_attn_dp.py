@@ -862,6 +862,7 @@ def test_attn_dp_fused_moe_keeps_inputs_local_and_owns_combine(
         experts=SimpleNamespace(
             plan={"weight_dtype": weight_dtype},
             w13_input_scale_quant=torch.ones(1),
+            concurrent_shared_max_tokens=0,
             input_buffers=lambda num_tokens, max_tokens: (*payload, ids, weights),
         ),
         moe_alltoall=None,
@@ -874,6 +875,7 @@ def test_attn_dp_fused_moe_keeps_inputs_local_and_owns_combine(
     )
     layer.shared_experts.shared_parallel = object() if shared_tp else None
     layer.shared_experts.shared_communication = SimpleNamespace(
+        fused_rows=256,
         gather_inputs=mock.Mock(
             side_effect=lambda *args: (events.append("gather"), hidden)[1]
         ),
@@ -914,6 +916,22 @@ def test_attn_dp_fused_moe_keeps_inputs_local_and_owns_combine(
         torch.testing.assert_close(result, up.forward_add3(latent, prefix, hidden))
     else:
         assert result is prefix
+
+
+@pytest.mark.parametrize(
+    "tokens,limit,fused_rows,expected",
+    [
+        (1, 0, None, False),
+        (128, 128, None, True),
+        (129, 128, None, False),
+        (128, 128, 256, True),
+        (129, 128, 256, False),
+        (64, 128, 32, False),
+        (32, 128, 32, True),
+    ],
+)
+def test_onesided_shared_overlap_bounds(tokens, limit, fused_rows, expected):
+    assert kimi_k3._can_overlap_shared_experts(tokens, limit, fused_rows) == expected
 
 
 if __name__ == "__main__":

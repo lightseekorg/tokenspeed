@@ -2650,6 +2650,66 @@ def attn_tp_route_slices(
     ]
 
 
+def _can_overlap_shared_experts(
+    max_tokens: int, concurrent_limit: int, fused_rows: int | None
+) -> bool:
+    """Both the routed kernel and the shared collective must allow overlap."""
+    return max_tokens <= concurrent_limit and (
+        fused_rows is None or max_tokens <= fused_rows
+    )
+
+
+def _try_stage_joint_routed_inputs(
+    layer: KimiLinearMoE,
+    local_hidden: torch.Tensor,
+    quant_out: tuple[torch.Tensor, torch.Tensor] | None,
+    routing_out: tuple[torch.Tensor, torch.Tensor] | None,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Project router and latent-down together when the active MegaMoE supports it."""
+    plan = layer.experts.plan
+    if (
+        not layer.execution_plan.use_mega_moe
+        or not plan.get("supports_k3_joint_projection", False)
+        or "batch_invariant" in plan.get("features", ())
+        or layer.mapping.attn.tp_size != 1
+        or layer.expert_dispatch_info is not None
+        or layer.topk.simulate_routing
+    ):
+        return None
+    packed = layer.packed_input_projection_weight
+    topk_cfg = layer.topk.topk_config
+    if (
+        packed is None
+        or layer.routed_expert_down_proj.narrowed
+        or packed.dtype != torch.bfloat16
+        or local_hidden.dtype != torch.bfloat16
+        or not topk_cfg.uses_sigmoid_bias_topk
+        or not topk_cfg.renormalize
+        or topk_cfg.routed_scaling_factor != 1.0
+        or topk_cfg.correction_bias.dtype != torch.float32
+    ):
+        return None
+    runner = layer.experts.k3_projections
+    rows = local_hidden.shape[0]
+    joint_rows = runner.num_experts + runner.hidden_size
+    if (
+        not (0 < rows <= runner.joint_rows)
+        or layer.num_experts != runner.num_experts
+        or layer.routed_hidden != runner.hidden_size
+        or layer.top_k != runner.top_k
+        or packed.shape[0] < joint_rows
+        or packed.shape[1] != local_hidden.shape[1]
+    ):
+        return None
+    return runner.stage_joint(
+        local_hidden,
+        packed[:joint_rows],
+        topk_cfg.correction_bias,
+        quant_out,
+        routing_out,
+    )
+
+
 class KimiLinearMoE(nn.Module):
     """Kimi-K3 MoE block: sigmoid / noaux_tc router + Latent MoE + shared experts.
 
@@ -3942,7 +4002,17 @@ class KimiLinearMoE(nn.Module):
                     shared_output = self.shared_experts(shared_input, down_out=None)
 
             shared_activated = None
-            if num_tokens > 0:
+            staged_joint = (
+                _try_stage_joint_routed_inputs(
+                    self, local_hidden, quant_out, routing_out
+                )
+                if num_tokens > 0 and fused_inputs is None
+                else None
+            )
+            if staged_joint is not None:
+                routed_input = staged_joint
+                topk_weights, topk_ids = routing_out
+            elif num_tokens > 0:
                 if fused_inputs is None:
                     router_logits = self.gate(local_hidden)
                 else:
@@ -4031,11 +4101,26 @@ class KimiLinearMoE(nn.Module):
                 )
                 topk_ids, topk_weights = payloads[-2:]
 
+            can_overlap_shared = (
+                self.execution_plan.use_mega_moe
+                and _can_overlap_shared_experts(
+                    max_tokens,
+                    self.experts.concurrent_shared_max_tokens,
+                    (
+                        None
+                        if shared_communication is None
+                        else shared_communication.fused_rows
+                    ),
+                )
+            )
+
             if shared_communication is not None:
-                # Main has dispatched. Finish shared GEMMs before routed BMM,
-                # then let only shared reduction overlap the finite routed
-                # work. Empty owners obey the same event/collective ordering.
-                fork.join()
+                # Main has dispatched. Finish shared GEMMs before routed BMM
+                # unless the selected MegaMoE kernel reserves SMs for a
+                # concurrent shared stream; AG was already joined at the
+                # checkpoint above.
+                if not can_overlap_shared:
+                    fork.join()
                 if not self.execution_plan.owns_ep_communication:
                     with fork.branch_after_main():
                         shared_output = shared_communication.reduce_outputs(
@@ -4059,7 +4144,7 @@ class KimiLinearMoE(nn.Module):
                 router_logits=None,
             )
             total_tokens = self.mapping.world_size * max_tokens
-            if self.execution_plan.use_mega_moe:
+            if self.execution_plan.use_mega_moe and not can_overlap_shared:
                 fork.join()
             routed_output = self._routed_experts(
                 routed_input,

@@ -2925,6 +2925,12 @@ def moe_plan(
         # routes, so routing may pick per-rank replicas. Otherwise every
         # rank routes every token and must agree on one replica per route.
         "supports_all_to_all_ep": traits["supports_all_to_all_ep"],
+        "supports_k3_joint_projection": True
+        in apply_spec.traits.get("supports_k3_joint_projection", frozenset()),
+        "concurrent_shared_max_tokens": max(
+            apply_spec.traits.get("concurrent_shared_max_tokens", frozenset({0})),
+            default=0,
+        ),
         "solution": apply_spec.solution,
         "internal_activation_dtype": internal_activation_dtype,
         "fp32_correction_bias": fp32_correction_bias,

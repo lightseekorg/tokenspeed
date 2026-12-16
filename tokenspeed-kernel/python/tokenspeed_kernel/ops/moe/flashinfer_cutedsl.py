@@ -33,6 +33,8 @@ fuses the expert-parallel dispatch and combine with the routed GEMMs.
 
 from __future__ import annotations
 
+from functools import partial
+
 import torch
 from tokenspeed_kernel.platform import (
     ArchVersion,
@@ -40,6 +42,7 @@ from tokenspeed_kernel.platform import (
     current_platform,
 )
 from tokenspeed_kernel.registry import Priority, register_kernel
+from tokenspeed_kernel.selection import traits_problem_filter
 from tokenspeed_kernel.signature import format_signatures
 
 platform = current_platform()
@@ -63,6 +66,9 @@ _REPLICATED = ("cutedsl_w1_alpha", "cutedsl_w2_alpha")
 
 if platform.is_nvidia:
     from tokenspeed_kernel.ops.moe.flashinfer import _positive_situ_value
+    from tokenspeed_kernel.thirdparty.flashinfer.kimi_onesided_mega_moe import (
+        CONCURRENT_SHARED_MAX_TOKENS,
+    )
 
     def _w13_to_cute_rows(t: torch.Tensor) -> torch.Tensor:
         """``[E, 2I, X]`` rows ``[gate | up]`` -> ``[up | gate]`` interleaved by 64 rows."""
@@ -390,6 +396,155 @@ if platform.is_nvidia:
 
     flashinfer_mxfp4_situ_mega_moe_apply._tokenspeed_prepare_input_buffers = (  # type: ignore[attr-defined]
         _prepare_kimi_mega_moe_input_buffers
+    )
+
+    # ===-------------------------------------------------------------------===#
+    # MXFP4 MegaMoE: One-Sided GenPhase (NVIDIA SM100/SM103, multi-rank EP)
+    # ===-------------------------------------------------------------------===#
+
+    def onesided_mxfp4_situ_mega_moe_weights(plan: dict, w: torch.nn.Module) -> None:
+        """Convert this rank's MXFP4 experts into block-major GenPhase layout.
+
+        Rebinds the module's four weight parameters to the transformed tensors
+        so the original checkpoint storage is released immediately and remains
+        tracked by the memory saver's ``weights`` region.
+        """
+        from tokenspeed_kernel.thirdparty.flashinfer.kimi_onesided_mega_moe import (
+            KimiOneSidedWeights,
+            load_kimi_onesided_shard,
+            prepare_kimi_onesided_mega_moe_weights,
+        )
+
+        del plan
+        if w.tp_size != 1:
+            raise ValueError("OneSided MXFP4 MegaMoE requires MoE TP=1")
+        prepared = prepare_kimi_onesided_mega_moe_weights(
+            w.w13_weight.data,
+            w.w13_weight_scale.data,
+            w.w2_weight.data,
+            w.w2_weight_scale.data,
+        )
+
+        def rebind(original, transformed, *, is_scale, is_fc1):
+            param = torch.nn.Parameter(transformed, requires_grad=False)
+            param.weight_loader = partial(
+                load_kimi_onesided_shard,
+                rows=original.shape[1],
+                columns=original.shape[2],
+                is_scale=is_scale,
+                is_fc1=is_fc1,
+            )
+            return param
+
+        w.w13_weight = rebind(
+            w.w13_weight, prepared.fc1[0], is_scale=False, is_fc1=True
+        )
+        w.w13_weight_scale = rebind(
+            w.w13_weight_scale, prepared.fc1[1], is_scale=True, is_fc1=True
+        )
+        w.w2_weight = rebind(w.w2_weight, prepared.fc2[0], is_scale=False, is_fc1=False)
+        w.w2_weight_scale = rebind(
+            w.w2_weight_scale, prepared.fc2[1], is_scale=True, is_fc1=False
+        )
+        w._moe_backend_state = KimiOneSidedWeights(
+            fc1=(w.w13_weight.data, w.w13_weight_scale.data),
+            fc2=(w.w2_weight.data, w.w2_weight_scale.data),
+        )
+
+    def _onesided_mega_moe_supports(
+        ep_size: int, num_experts: int, top_k: int, hidden: int
+    ) -> bool:
+        return (
+            ep_size > 1
+            and 0 < num_experts <= 16384
+            and num_experts % ep_size == 0
+            and 0 < top_k <= min(num_experts, 32)
+            and 0 < hidden <= 16384
+        )
+
+    @register_kernel(
+        "moe",
+        "apply",
+        name="onesided_mxfp4_situ_mega_moe_apply",
+        solution="mega_moe",
+        weight_preprocessor=onesided_mxfp4_situ_mega_moe_weights,
+        capability=CapabilityRequirement(
+            vendors=frozenset({"nvidia"}),
+            min_arch_version=ArchVersion(10, 0),
+            max_arch_version=ArchVersion(10, 3),
+        ),
+        signatures=format_signatures("x", "dense", {torch.bfloat16}),
+        traits={
+            "weight_dtype": frozenset({"mxfp4"}),
+            "activation": frozenset({"situ"}),
+            "routing_mode": frozenset({"precomputed_topk"}),
+            "topk_weights_dtype": frozenset({torch.float32}),
+            "supports_deferred_finalize": frozenset({False}),
+            "supports_ep": frozenset({True}),
+            "supports_all_to_all_ep": frozenset({False}),
+            "hidden_alignment": frozenset({512}),
+            "ispp_alignment": frozenset({128}),
+            "internal_activation_dtype": frozenset({"fp8"}),
+            "supports_bias": frozenset({False}),
+            "concurrent_shared_max_tokens": frozenset({CONCURRENT_SHARED_MAX_TOKENS}),
+            "supports_k3_joint_projection": frozenset({True}),
+            "problem_filter": frozenset(
+                {
+                    traits_problem_filter(
+                        _onesided_mega_moe_supports,
+                        "ep_size",
+                        "num_experts",
+                        "top_k",
+                        "hidden",
+                    )
+                }
+            ),
+        },
+        # Preferred over flashinfer_mxfp4_situ_mega_moe_apply (PORTABLE - 1) on
+        # multi-rank aligned MXFP4 SiTU under --moe-backend mega_moe.
+        priority=Priority.PORTABLE,
+    )
+    def onesided_mxfp4_situ_mega_moe_apply(
+        plan: dict,
+        x: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        w: torch.nn.Module,
+        router_logits: torch.Tensor | None,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        num_tokens_global: int,
+        max_num_tokens_per_gpu: int,
+        do_finalize: bool,
+        enable_pdl: bool,
+    ) -> torch.Tensor:
+        """Run one-sided GenPhase dispatch, MXFP4 SiTU experts, and combine."""
+        from tokenspeed_kernel.ops.moe.deep_gemm import current_mega_moe_live_requests
+        from tokenspeed_kernel.thirdparty.flashinfer.kimi_onesided_mega_moe import (
+            get_kimi_onesided_mega_moe_runner,
+        )
+
+        del router_logits, num_tokens_global, enable_pdl
+        if not do_finalize:
+            raise ValueError("OneSided MXFP4 MegaMoE requires complete finalization")
+        runner = get_kimi_onesided_mega_moe_runner(plan, w)
+        return runner.run(
+            x,
+            topk_ids,
+            topk_weights,
+            w._moe_backend_state,
+            max_num_tokens_per_gpu,
+            live_requests=current_mega_moe_live_requests(),
+        )
+
+    def _prepare_kimi_onesided_mega_moe_input_buffers(plan: dict, w: torch.nn.Module):
+        from tokenspeed_kernel.thirdparty.flashinfer.kimi_onesided_mega_moe import (
+            get_kimi_onesided_mega_moe_runner,
+        )
+
+        runner = get_kimi_onesided_mega_moe_runner(plan, w)
+        return runner
+
+    onesided_mxfp4_situ_mega_moe_apply._tokenspeed_prepare_input_buffers = (  # type: ignore[attr-defined]
+        _prepare_kimi_onesided_mega_moe_input_buffers
     )
 
 

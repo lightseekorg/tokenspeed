@@ -1187,6 +1187,9 @@ setup(
         # MoE's stand-alone trtllm-gen FC1 (with its FC2 config queries).
         "tokenspeed_kernel.thirdparty.flashinfer": [
             "allgather_quant.cu",
+            "csrc/k3_onesided_quant.cu",
+            "k3_onesided_engine/LICENSE",
+            "k3_onesided_engine/PROVENANCE.md",
             "sm90_moe.patch",
             "trtllm_block_scaled_bmm.cu",
             "trtllm_mxfp4_situ_fc1.cu",

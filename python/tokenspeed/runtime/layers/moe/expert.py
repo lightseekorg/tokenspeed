@@ -50,6 +50,10 @@ from tokenspeed_kernel.ops.moe.gluon import GLUON_PETIT_WORLD_SIZES
 from tokenspeed_kernel.platform import current_platform
 
 from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
+from tokenspeed.runtime.distributed.comm_backend.registry import (
+    CommLifecycleOwner,
+    register_comm_lifecycle_owner,
+)
 from tokenspeed.runtime.distributed.process_group_manager import (
     process_group_manager as pg_manager,
 )
@@ -785,6 +789,9 @@ class MoELayer(torch.nn.Module):
                 self._input_buffer_factory = kernel_moe_prepare_input_buffers(
                     self.plan, self
                 )
+            if isinstance(self._input_buffer_factory, CommLifecycleOwner):
+                # The registry deduplicates the factory shared by all MoE layers.
+                register_comm_lifecycle_owner(self._input_buffer_factory)
         return self._input_buffer_factory(num_tokens, max_tokens)
 
     def mega_moe_staging_buffers(self, num_tokens: int) -> MegaMoEStagingBuffers | None:
@@ -805,6 +812,18 @@ class MoELayer(torch.nn.Module):
     def supports_precomputed_topk(self) -> bool:
         # The fallback keeps lightweight out-of-tree/mock plans compatible.
         return self.plan.get("supports_precomputed_topk", not self.support_routing)
+
+    @property
+    def k3_projections(self):
+        """Return the selected K3 projection implementation after input setup."""
+        if self._input_buffer_factory is None:
+            raise RuntimeError("Prepare the MoE input buffers before projection")
+        return self._input_buffer_factory
+
+    @property
+    def concurrent_shared_max_tokens(self) -> int:
+        """Largest per-rank batch supporting side-stream shared-expert overlap."""
+        return int(self.plan.get("concurrent_shared_max_tokens", 0))
 
     @property
     def topk_weights_dtype(self) -> torch.dtype:

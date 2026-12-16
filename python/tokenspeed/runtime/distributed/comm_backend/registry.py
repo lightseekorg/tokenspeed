@@ -24,7 +24,7 @@ Provides global CommBackend and TritonRSAGBackend singletons and a rank-local
 registry for plugin communication lifecycle owners (CommLifecycleOwner).
 """
 
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
 from tokenspeed_kernel.platform import current_platform
 
@@ -63,6 +63,7 @@ def get_global_backend() -> CommBackend:
     return _global_backend
 
 
+@runtime_checkable
 class CommLifecycleOwner(Protocol):
     """Rank-local storage for a collective. Hooks run on the drained forward thread.
 

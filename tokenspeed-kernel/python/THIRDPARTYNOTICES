@@ -113,6 +113,14 @@ experts and omit the decode, sharded-shared-expert and tail routes.
 
 Licensed under the Apache License, Version 2.0, whose full license text is available below.
 
+Notice for the Kimi-K3 one-sided GenPhase MegaMoE engine
+(tokenspeed_kernel/thirdparty/flashinfer/k3_onesided_engine)
+
+Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+Files marked SPDX-License-Identifier: BSD-3-Clause use the BSD 3-Clause
+License reproduced below. See the bundled FlashInfer LICENSE and PROVENANCE.md
+for the upstream source path and other notices.
+
 Notice for fla-org/flash-linear-attention
 -------------------------------
 MIT License
