@@ -181,7 +181,9 @@ struct AdmissionResources {
     // The request has asked its peer holder once (or has none to ask), and
     // what the holder answered.
     bool peer_prepared{false};
-    std::int32_t disk_wait_plans{0};
+    // Deadline on `peer_now_us_` until which `preparePeer` defers querying the
+    // peer holder while local Disk read credits are transiently busy.
+    std::optional<std::int64_t> peer_disk_wait_deadline_us{std::nullopt};
     // Backoff gate when a partial Host-credit reservation retries in prepareDisk:
     // skip re-probing until held Host blocks drop below this watermark, with
     // `disk_read_retries` capping total retry attempts.

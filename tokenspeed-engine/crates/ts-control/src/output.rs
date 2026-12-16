@@ -1350,12 +1350,24 @@ impl OutputProcessor {
     /// final output; only a client abort or an already-sent final stays silent.
     /// The scheduler keeps its pages until the transfer and local forwards retire.
     pub fn fail_transfer(&mut self, rid: &str) -> Committed {
+        self.fail_pd(rid, "PD/EPD remote transfer failed or timed out", None)
+    }
+
+    pub(crate) fn fail_bootstrap(&mut self, rid: &str, room: u64) -> Committed {
+        self.fail_pd(
+            rid,
+            &format!("PD bootstrap failed because room {room} is still retiring. Retry with a new bootstrap_room."),
+            Some(409),
+        )
+    }
+
+    fn fail_pd(&mut self, rid: &str, message: &str, status_code: Option<u16>) -> Committed {
         let mut committed = Committed::default();
         let Some(mut state) = self.states.remove(rid) else {
             return committed;
         };
         if !state.to_abort && !state.finished_output {
-            state.abort("PD/EPD remote transfer failed or timed out", true, None);
+            state.abort(message, true, status_code);
         }
         if state.abort_notify_client {
             committed.outputs = Self::stream_state(

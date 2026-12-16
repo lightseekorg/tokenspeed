@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel.platform import pdl_enabled
 
 
 @triton.jit
@@ -55,9 +56,12 @@ def _translate_virtual_slots(
     RANK: tl.constexpr,
     INVALID: tl.constexpr,
     BLOCK: tl.constexpr,
+    ENABLE_PDL: tl.constexpr,
 ):
     offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     active = offsets < count
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
     raw = tl.load(source + offsets, mask=active, other=0).to(tl.int64)
     safe = tl.maximum(raw, 0)
     local, owner = virtual_block_to_local(safe // ROWS, DEGREE, RANK)
@@ -66,6 +70,8 @@ def _translate_virtual_slots(
     tl.store(destination + offsets, slot, mask=active)
     if owner_mask is not None:
         tl.store(owner_mask + offsets, owner, mask=active)
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 def virtual_slots_to_local(
@@ -120,6 +126,7 @@ def virtual_slots_to_local(
         return out, owner_mask
     if slots.is_cuda or slots.device.type == "npu":
         source = slots.contiguous()
+        enable_pdl = pdl_enabled()
         _translate_virtual_slots[(triton.cdiv(slots.numel(), 256),)](
             source,
             out,
@@ -131,6 +138,8 @@ def virtual_slots_to_local(
             RANK=rank,
             INVALID=0,
             BLOCK=256,
+            ENABLE_PDL=enable_pdl,
+            **({"launch_pdl": True} if enable_pdl else {}),
         )
     else:
         safe = slots.to(torch.int64).clamp_min(0)
@@ -187,6 +196,7 @@ def virtual_pages_to_local_table(
     if pages.numel() == 0:
         return out
     if pages.is_cuda or pages.device.type == "npu":
+        enable_pdl = pdl_enabled()
         _translate_virtual_slots[(triton.cdiv(pages.numel(), 256),)](
             pages.contiguous(),
             out,
@@ -198,6 +208,8 @@ def virtual_pages_to_local_table(
             RANK=rank,
             INVALID=-1,
             BLOCK=256,
+            ENABLE_PDL=enable_pdl,
+            **({"launch_pdl": True} if enable_pdl else {}),
         )
         return out
     local, owned = virtual_slots_to_local(

@@ -21,6 +21,8 @@
 """Abstract base class for communication backends."""
 
 from abc import ABC, abstractmethod
+from collections.abc import Callable
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 
 import torch
@@ -33,6 +35,19 @@ if TYPE_CHECKING:
         ProjectionWorkspace,
     )
     from tokenspeed.runtime.execution.workspace import WorkspacePool
+
+
+@dataclass(frozen=True)
+class PeerScores:
+    """A region every rank of a group reads in place
+    (:meth:`CommBackend.owned_scores`): this rank's bytes and every rank's
+    region address (int64 ``[ranks]``), in rank order."""
+
+    local: torch.Tensor
+    peers: torch.Tensor
+
+
+ScoreGather = Callable[[], tuple[torch.Tensor, torch.Tensor | None]]
 
 
 class CommWork(Protocol):
@@ -108,16 +123,33 @@ class CommBackend(ABC):
         return False
 
     def prepare_small_exchange(
-        self, group: Group, cap_bytes: int, float_cap_bytes: int, timeout_ns: int
+        self,
+        group: Group,
+        cap_bytes: int,
+        float_cap_bytes: int,
+        score_cap_bytes: int,
+        timeout_ns: int,
     ) -> bool:
         """Collectively prepare a one-hop exchange for small payloads.
 
         It serves ``all_gather_single``, ``all_gather`` and equal-split
         ``all_to_all_single`` calls of up to ``cap_bytes`` per rank, and
         ``all_gather_float_words_single`` calls of up to ``float_cap_bytes``
-        (0 for none); False keeps the generic collectives.
+        (0 for none), and lends :meth:`owned_scores` regions of up to
+        ``score_cap_bytes`` (0 for none); False keeps the generic collectives.
         """
         return False
+
+    def owned_scores(self, nbytes: int, group: Group) -> PeerScores | None:
+        """A region of ``nbytes`` per rank that every rank of ``group`` reads
+        in place, or None where the backend lends none.
+
+        Returns this rank's region and every rank's region address. Peers read
+        it in place: between their reads and this rank's next write to it, the
+        group must pass a collective every rank enters after its reads. Only
+        sizes and the group decide, the same on every rank.
+        """
+        return None
 
     def reserve_pull_exchange(self, group: Group, max_bytes: int) -> None:
         """Reserve the memory :meth:`prepare_pull_exchange` takes for
@@ -158,6 +190,39 @@ class CommBackend(ABC):
         back with other NaN bits.
         """
         self.all_gather_single(output, input, group)
+
+    def prepare_score_gather(
+        self,
+        shape: tuple[int, int],
+        dtype: torch.dtype,
+        like: torch.Tensor,
+        group: Group,
+        query: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, ScoreGather]:
+        """Return local score storage and a gather to run once both inputs are ready.
+
+        Scores are [tokens, candidates], optional query bytes [tokens, bytes].
+        Both results have a leading rank dimension, with arbitrary rank stride.
+        """
+        rows, width = shape
+        score_bytes = rows * width * dtype.itemsize
+        send = self.acquire_exchange_input(
+            score_bytes + (0 if query is None else query.nbytes), like, group
+        )
+        local = send[:score_bytes].view(dtype).view(shape)
+
+        def gather():
+            if query is not None:
+                send[score_bytes:].view_as(query).copy_(query)
+            received = send.new_empty((len(group), send.numel()))
+            self.all_gather_float_words_single(received.flatten(), send, group)
+            scores = received[:, :score_bytes].view(dtype).view(len(group), *shape)
+            heads = None
+            if query is not None:
+                heads = received[:, score_bytes:].view(len(group), *query.shape)
+            return scores, heads
+
+        return local, gather
 
     def try_shard_exchange(
         self, tensor: torch.Tensor, group: Group, inverse: bool
