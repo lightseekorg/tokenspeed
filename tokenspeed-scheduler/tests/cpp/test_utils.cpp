@@ -60,6 +60,7 @@ TEST(ChecksDeathTest, AFailedFatalCheckAbortsWithTheCallersLocation) {
 }
 
 TEST(CeilDivTest, StaysExactUpToInt32Max) {
+    static_assert(CeilDiv(65, 64) == 2);
     constexpr std::int32_t kInt32Max = std::numeric_limits<std::int32_t>::max();
     EXPECT_EQ(CeilDiv(0, 64), 0);
     EXPECT_EQ(CeilDiv(1, 64), 1);
@@ -73,6 +74,8 @@ TEST(CeilDivTest, StaysExactUpToInt32Max) {
 }
 
 TEST(CeilDivTest, StaysExactUpToInt64MaxAndSizeMax) {
+    static_assert(CeilDiv(std::int64_t{65}, std::int64_t{64}) == 2);
+    static_assert(CeilDiv(std::size_t{17}, std::size_t{16}) == 2);
     constexpr std::int64_t kInt64Max = std::numeric_limits<std::int64_t>::max();
     EXPECT_EQ(CeilDiv(std::int64_t{0}, std::int64_t{64}), 0);
     EXPECT_EQ(CeilDiv(std::int64_t{1}, std::int64_t{64}), 1);
@@ -90,6 +93,14 @@ TEST(CeilDivTest, StaysExactUpToInt64MaxAndSizeMax) {
     EXPECT_EQ(CeilDiv(kSizeMax, kSizeMax), std::size_t{1});
     EXPECT_EQ(CeilDiv(kSizeMax, std::size_t{1}), kSizeMax);
     EXPECT_EQ(CeilDiv(kSizeMax, std::size_t{16}), (kSizeMax / 16) + 1);
+}
+
+TEST(CeilDivTest, RejectsInvalidArguments) {
+    EXPECT_THROW((void)CeilDiv(-1, 64), std::runtime_error);
+    EXPECT_THROW((void)CeilDiv(1, 0), std::runtime_error);
+    EXPECT_THROW((void)CeilDiv(std::int64_t{-1}, std::int64_t{64}), std::runtime_error);
+    EXPECT_THROW((void)CeilDiv(std::int64_t{1}, std::int64_t{0}), std::runtime_error);
+    EXPECT_THROW((void)CeilDiv(std::size_t{1}, std::size_t{0}), std::runtime_error);
 }
 
 TEST(CheckedInt32Test, NarrowsInRangeAndThrowsPastIt) {
