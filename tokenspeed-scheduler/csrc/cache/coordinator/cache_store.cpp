@@ -182,7 +182,7 @@ std::int32_t CacheStore::TailBlocksFor(std::int32_t i, std::int32_t tail_tokens)
         return 1;
     }
     const std::int32_t block_granularity = metadata_.geometry[static_cast<std::size_t>(i)].BlockGranularity();
-    return (tail_tokens + block_granularity - 1) / block_granularity;
+    return CeilDiv(tail_tokens, block_granularity);
 }
 
 CacheStore::BlockRange CacheStore::SlidingWindowBlocks(std::int32_t i, std::int32_t boundary_tokens) const {
