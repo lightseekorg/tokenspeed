@@ -67,7 +67,8 @@ thread_local! {
 fn tracked_engine() -> Engine {
     unsafe extern "C" fn tracked_destroy(raw: *mut c_void) {
         EVENTS.with_borrow_mut(|events| events.push(Event::Destroy));
-        destroy(raw);
+        // SAFETY: forwarded from the caller, which passes a handle it owns.
+        unsafe { destroy(raw) };
     }
     unsafe extern "C" fn tracked_unregister(_: *mut c_void, addr: *mut c_void) -> c_int {
         EVENTS.with_borrow_mut(|events| events.push(Event::Unregister(addr as usize)));
@@ -474,7 +475,8 @@ fn negative_rpc_port_destroys_native_handle_and_returns_create_error() {
     }
     unsafe extern "C" fn tracked_destroy(raw: *mut c_void) {
         DESTROYED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        destroy(raw);
+        // SAFETY: forwarded from the caller, which passes a handle it owns.
+        unsafe { destroy(raw) };
     }
     DESTROYED.store(0, std::sync::atomic::Ordering::SeqCst);
     let bad_lib = Arc::new(Library {

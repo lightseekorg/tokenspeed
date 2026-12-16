@@ -355,6 +355,10 @@ def iris_pull_allgather_columns(
         mask = local_word < LOCAL_WORDS
         row = local_word // LOCAL_HIDDEN_WORDS
         column = local_word % LOCAL_HIDDEN_WORDS
+        # Issue every peer load before the first store: the stores may alias the
+        # loads, so a load-store pair per peer would serialize the WORLD_SIZE
+        # remote reads.
+        loaded = ()
         for peer in gl.static_range(0, WORLD_SIZE):
             peer_heap = _iris_heap_base(peer, *heaps)
             peer_input = tl.cast(
@@ -363,14 +367,20 @@ def iris_pull_allgather_columns(
             output_offset = (
                 row * TOTAL_HIDDEN_WORDS + peer * LOCAL_HIDDEN_WORDS + column
             )
-            packed = gl.load(
-                peer_input + output_offset,
-                mask=mask,
-                other=0,
-                cache_modifier=PEER_PAYLOAD_LOAD_CACHE,
+            loaded += (
+                gl.load(
+                    peer_input + output_offset,
+                    mask=mask,
+                    other=0,
+                    cache_modifier=PEER_PAYLOAD_LOAD_CACHE,
+                ),
+            )
+        for peer in gl.static_range(0, WORLD_SIZE):
+            output_offset = (
+                row * TOTAL_HIDDEN_WORDS + peer * LOCAL_HIDDEN_WORDS + column
             )
             gl.amd.cdna4.buffer_store(
-                packed,
+                loaded[peer],
                 output_words,
                 output_offset.to(gl.int32),
                 mask=mask,

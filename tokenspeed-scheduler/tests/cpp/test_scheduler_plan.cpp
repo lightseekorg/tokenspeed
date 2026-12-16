@@ -118,7 +118,7 @@ protected:
     }
 };
 
-TEST_F(LoadBackViaCacheTestSuite, LoadBack_TriggeredAfterPrefetchPopulatesHostCache) {
+TEST_F(LoadBackViaCacheTestSuite, LoadBackTriggeredAfterPrefetchPopulatesHostCache) {
     SetupHostCache();
 
     Submit(MakeRequestSpec("r1", /*num_pages=*/2, /*start=*/1));
@@ -137,20 +137,20 @@ TEST_F(LoadBackViaCacheTestSuite, LoadBack_TriggeredAfterPrefetchPopulatesHostCa
         << "host cache hit should trigger LoadBack inline or r1 should be in forward";
 }
 
-TEST_F(SchedulerTestSuite, LoadBack_NotTriggeredWithoutHostCacheHit) {
+TEST_F(SchedulerTestSuite, LoadBackNotTriggeredWithoutHostCacheHit) {
     Submit(MakeRequestSpec("r1", 4));
     auto plan = PlanOnce();
     auto lb = ExtractCacheOpsOfKind<LoadBackBatch>(plan);
     EXPECT_TRUE(lb.empty());
 }
 
-TEST_F(SchedulerTestSuite, NoCacheOps_WhenNoRequests) {
+TEST_F(SchedulerTestSuite, NoCacheOpsWhenNoRequests) {
     auto plan = PlanOnce();
     auto cache_ops = ExtractCacheOps(plan);
     EXPECT_TRUE(cache_ops.empty());
 }
 
-TEST_F(SchedulerTestSuite, NoCacheOps_PlainRequestNoCacheHit) {
+TEST_F(SchedulerTestSuite, NoCacheOpsPlainRequestNoCacheHit) {
     Submit(MakeRequestSpec("r1", 2));
     auto plan = PlanOnce();
     auto cache_ops = ExtractCacheOps(plan);

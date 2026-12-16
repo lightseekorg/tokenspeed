@@ -28,9 +28,9 @@ state are contiguous CUDA tensors; ``frontier`` and the rows of
 ``top_scores`` may be strided."""
 
 import functools
-from pathlib import Path
 
 import torch
+from tokenspeed_kernel.thirdparty.cuda._prebuilt import load_prebuilt_library
 
 __all__ = [
     "eagle_harness_policy_load",
@@ -43,20 +43,7 @@ __all__ = [
 
 @functools.cache
 def _module():
-    import tvm_ffi
-
-    so_path = (
-        Path(__file__).parent
-        / "objs"
-        / "eagle_harness_policy"
-        / "eagle_harness_policy.so"
-    )
-    if not so_path.exists():
-        raise RuntimeError(
-            f"tokenspeed_kernel eagle_harness_policy library not found at {so_path}. "
-            "Run: pip install -e tokenspeed_kernel/python/"
-        )
-    return tvm_ffi.load_module(str(so_path))
+    return load_prebuilt_library("eagle_harness_policy")
 
 
 def eagle_harness_policy_load() -> None:

@@ -25,24 +25,15 @@ Matches the result of flashinfer's ``top_k_renorm_prob`` followed by
 """
 
 import functools
-from pathlib import Path
 
 import torch
 from tokenspeed_kernel.platform import pdl_enabled
+from tokenspeed_kernel.thirdparty.cuda._prebuilt import load_prebuilt_library
 
 
 @functools.cache
 def _load_fused_topk_topp_module():
-    import tvm_ffi
-
-    objs_dir = Path(__file__).parent / "objs" / "fused_topk_topp"
-    so_path = objs_dir / "fused_topk_topp.so"
-    if not so_path.exists():
-        raise RuntimeError(
-            f"tokenspeed_kernel fused_topk_topp library not found at {so_path}. "
-            "Run: pip install -e tokenspeed_kernel/python/"
-        )
-    return tvm_ffi.load_module(str(so_path))
+    return load_prebuilt_library("fused_topk_topp")
 
 
 # Persistent per-device side streams used to overlap the top-p radix with the

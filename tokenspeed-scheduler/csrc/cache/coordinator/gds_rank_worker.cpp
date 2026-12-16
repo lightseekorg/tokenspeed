@@ -262,10 +262,11 @@ struct GdsRankWorker::MirrorState {
             node.tail_tokens = tail_tokens;
         }
         if (new_parent != old_parent && new_parent != id) {
-            // Prevent accidental cycle if out-of-order.
+            // Prevent accidental cycle if out-of-order. A node without children is no one's
+            // ancestor, which spares the walk to the root for each newly published page.
             bool creates_cycle = false;
-            for (std::uint32_t p = new_parent, steps = 0; p != kInvalidId && steps < 65536;
-                 p = bnodes[p].parent_id, ++steps) {
+            for (std::uint32_t p = node.child_count > 0 ? new_parent : kInvalidId, steps = 0;
+                 p != kInvalidId && steps < 65536; p = bnodes[p].parent_id, ++steps) {
                 if (p == id) {
                     creates_cycle = true;
                     break;
@@ -725,12 +726,16 @@ void GdsRankWorker::workerLoop() {
         }
         applyBatch(batch);
         auto snap = buildSnapshot(batch.epoch);
+        // Usually the last reference to a whole snapshot: free it after unlocking and waking the
+        // scheduler thread, not while that thread waits for the mutex.
+        std::shared_ptr<const GdsRankSnapshot> retired;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             completed_epoch_ = batch.epoch;
             latest_snapshot_ = snap;
             snapshot_ring_.push_back(std::move(snap));
-            while (snapshot_ring_.size() > kRingSize) {
+            if (snapshot_ring_.size() > kRingSize) {
+                retired = std::move(snapshot_ring_.front());
                 snapshot_ring_.pop_front();
             }
         }

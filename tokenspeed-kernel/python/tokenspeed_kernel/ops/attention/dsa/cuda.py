@@ -251,7 +251,8 @@ if has_persistent_topk():
             vendors=frozenset({"nvidia"}),
         ),
         signatures=frozenset(
-            {format_signature(records=dense_tensor_format(torch.int32))}
+            format_signature(records=dense_tensor_format(dtype))
+            for dtype in (torch.int32, torch.uint8)
         ),
         traits={"topk": frozenset({512, 1024, 2048})},
         priority=Priority.PERFORMANT,

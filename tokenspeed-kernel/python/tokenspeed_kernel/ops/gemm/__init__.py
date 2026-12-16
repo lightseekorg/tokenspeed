@@ -104,6 +104,7 @@ __all__ = [
     "warm_ll_bf16_splitk",
     "grouped_bf16_projection",
     "grouped_bf16_projection_quantize_fp8",
+    "mm_mxfp8_swiglu_quantize_fp8",
     "plan_fp8_projection",
     "plan_grouped_fp8_output_projection",
     "fp8_projection",
@@ -1114,6 +1115,7 @@ def mm(
             warm_gluon_mm_a16w16_skinny(A, B)
             warm_gluon_mm_a16w16_pipelined(A, B)
             warm_gluon_mm_a16w16_decode(A, B)
+            warm_gluon_gemv_a16w16(A, B)
         # Let the registry check the small-N policy's layout/alignment traits.
         small_n = prefer_bf16_small_n_splitk(M, N, K, enable_pdl=enable_pdl)
         if (
@@ -1720,6 +1722,39 @@ def grouped_bf16_projection_quantize_fp8(
             solution=None,
         )
     return kernel(x, weight)
+
+
+def mm_mxfp8_swiglu_quantize_fp8(
+    x: torch.Tensor,
+    x_scales: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scales: torch.Tensor,
+    swiglu_limit: float | None,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """A gate/up MXFP8 GEMM followed by SwiGLU and group-32 FP8 quantization.
+
+    Args:
+        x: E4M3 ``[M, K]`` activation codes.
+        x_scales: uint8 UE8M0 ``[M, K / 32]`` scales.
+        weight: E4M3 ``[gate | up]`` weight ``[2 I, K]``.
+        weight_scales: uint8 UE8M0 ``[2 I, K / 32]`` scales.
+        swiglu_limit: Optional SwiGLU limit (gate at most it, up within it).
+
+    Returns:
+        E4M3 codes ``[M, I]`` and uint8 UE8M0 scales ``[M, I / 32]``, bit for
+        bit ``silu_and_mul_quantize_fp8_group32`` of the GEMM's BF16 output,
+        or None when no fused kernel serves the call (nothing has run then).
+    """
+    try:
+        kernel = select_kernel(
+            "gemm",
+            "mxfp8_swiglu_fp8",
+            dense_format_signature(("x", "weight"), (_fp8_dtype, _fp8_dtype)),
+            traits={"n": weight.shape[0], "k": weight.shape[1]},
+        )
+    except NoKernelFoundError:
+        return None
+    return kernel(x, x_scales, weight, weight_scales, swiglu_limit)
 
 
 def _fp8_projection_signature():
@@ -3519,8 +3554,8 @@ def _use_gluon_largem(m: int, k: int, n: int) -> bool:
     return (k, n) in _KIMI3_SHAPES and supports_gluon_mm_a16w16_prefill_gfx950(m, n, k)
 
 
-# Above the K3 decode chain; in situ the split-K won at 128 rows and tied at 256.
-_KIMI3_SHARED_SPLITK_ROWS = range(65, 129)
+# Above the K3 decode chain; past 128 rows it leaves the MoE front half the SMs.
+_KIMI3_SHARED_SPLITK_ROWS = range(65, 513)
 
 
 def _try_cute_dsl_splitk_sm107(
@@ -5056,6 +5091,7 @@ if has_flashinfer_mxfp8():
 from tokenspeed_kernel.ops.gemm.gluon import (  # noqa: E402
     MXFP4_LINEAR_MFMA_LAYOUT,
     prepare_mxfp4_linear_mfma_weight,
+    warm_gluon_gemv_a16w16,
     warm_gluon_mm_a16w16_decode,
     warm_gluon_mm_a16w16_pipelined,
     warm_gluon_mm_a16w16_skinny,
