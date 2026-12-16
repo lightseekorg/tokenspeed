@@ -81,7 +81,7 @@ public:
             if (context.getIntWidth(from) <= 32 || context.getIntWidth(to) > 32) return;
             if (constantFitsInTarget(sub, to, context)) return;
             diag(cast->getExprLoc(),
-                 "implicit narrowing from %0 to %1; validate the range with CheckedInt32 or an explicit cast")
+                 "implicit narrowing from %0 to %1; validate the value against the destination range before casting")
                 << from << to;
             return;
         }

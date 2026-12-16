@@ -81,6 +81,10 @@ void examples(Int32 a, Int32 b, Int32 c, Uint32 u1, Uint32 u2, Uint16 h1, Uint16
     // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-widen-before-multiply]
     (void)static_cast<Int64>(a / (b * c));
     // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-widen-before-multiply]
+    (void)CheckedInt32((u1 * u2) % 1024u);
+    // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-widen-before-multiply]
+    (void)static_cast<Int64>((a * b) % c);
+    // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-widen-before-multiply]
     Int64 negated = -(a * b);
     // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-widen-before-multiply]
     Int64 branch = flag ? a * b : c;
@@ -114,6 +118,8 @@ void examples(Int32 a, Int32 b, Int32 c, Uint32 u1, Uint32 u2, Uint16 h1, Uint16
     (void)CheckedInt32((Uint64{u1} * u2) / 1024u);
     (void)static_cast<Int64>((Int64{a} * b) / c);
     (void)static_cast<Int64>(a / (Int64{b} * c));
+    (void)CheckedInt32((Uint64{u1} * u2) % 1024u);
+    (void)static_cast<Int64>((Int64{a} * b) % c);
     (void)(ptr + static_cast<PtrDiff>(a) * b);
     (void)ptr[static_cast<Size>(a) * b];
     (void)buf[static_cast<Size>(a) * b];

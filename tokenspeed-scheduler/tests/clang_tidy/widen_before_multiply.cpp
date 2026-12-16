@@ -44,7 +44,8 @@ void collectNarrowMultiplies(const Expr* expr, const ASTContext& context,
             out.push_back(bin);
             return;
         }
-        if (bin->getOpcode() == BO_Add || bin->getOpcode() == BO_Sub || bin->getOpcode() == BO_Div) {
+        if (bin->getOpcode() == BO_Add || bin->getOpcode() == BO_Sub || bin->getOpcode() == BO_Div ||
+            bin->getOpcode() == BO_Rem) {
             collectNarrowMultiplies(bin->getLHS(), context, out);
             collectNarrowMultiplies(bin->getRHS(), context, out);
         }

@@ -329,7 +329,8 @@ into the existing clang-tidy pass.
   `tokenspeed-scheduler/bindings/`, flags implicit integer narrowing from wider
   than 32 bits to 32 bits or narrower (including narrowing compound assignments,
   skipping compile-time constants proven to fit in the target range). Validate
-  the range with `CheckedInt32` or an explicit checked cast.
+  the value against the destination range before casting (use `CheckedInt32`
+  for signed 32-bit destinations with `int64_t`-representable inputs).
 
 Use the helper script from the repository root to build/cache
 `tokenspeed-scheduler/build/scheduler_tidy.so`, run the FileCheck fixtures, or
