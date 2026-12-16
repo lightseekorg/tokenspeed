@@ -819,7 +819,7 @@ TEST_F(KvEventFullStateL3TestSuite, PartialL3ReadRestoresResidentUndescribedHost
     const RequestSpec req{.request_id = "l3_partial", .tokens = {10, 11, 20, 21, 22, 23, 24}};
     const std::vector<std::string> hashes = scheduler_->PrefixHashesForTokens(req.tokens);
     ASSERT_EQ(hashes.size(), 3u);
-    const std::string root_hash = hashes[0];
+    const std::string& root_hash = hashes[0];
     Submit(req);
 
     // Trigger L3 QUERY (allow storage, pause forward while prefetch runs).

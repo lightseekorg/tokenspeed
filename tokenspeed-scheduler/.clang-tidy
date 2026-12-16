@@ -23,6 +23,9 @@
 # - avoid-endl: stream flush style in tests and benchmark tools.
 # - enum-size: enum underlying types are chosen explicitly at API boundaries.
 # - inefficient-string-concatenation: error/diagnostic messages favor clarity.
+# - inefficient-vector-operation: mostly flags small test-setup push_back loops.
+# - move-const-arg: flags uniform std::move() on trivially-copyable FSM states
+#   and test helpers passing ExecutionEvent to const-ref Advance().
 Checks: >-
   clang-diagnostic-*,
   clang-analyzer-*,
@@ -38,6 +41,8 @@ Checks: >-
   -performance-avoid-endl,
   -performance-enum-size,
   -performance-inefficient-string-concatenation,
+  -performance-inefficient-vector-operation,
+  -performance-move-const-arg,
   google-build-explicit-make-pair,
   google-build-namespaces,
   google-build-using-namespace,

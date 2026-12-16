@@ -134,8 +134,8 @@ public:
     KvEventPrefixView() = default;
     KvEventPrefixView(const KvEventPrefixView&) = delete;
     KvEventPrefixView& operator=(const KvEventPrefixView&) = delete;
-    KvEventPrefixView(KvEventPrefixView&& other);
-    KvEventPrefixView& operator=(KvEventPrefixView&& other);
+    KvEventPrefixView(KvEventPrefixView&& other) noexcept;
+    KvEventPrefixView& operator=(KvEventPrefixView&& other) noexcept;
 
     // One ordering point: removals leaf-first, stores parent-first. Mutations
     // may arrive in any order, including children before missing parents.
