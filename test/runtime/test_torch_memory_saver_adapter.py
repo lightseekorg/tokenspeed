@@ -252,7 +252,9 @@ def test_enabled_npu_saver_reports_its_missing_optional_package(monkeypatch):
         "tokenspeed.runtime.utils.ascend_memory_saver_adapter",
         raising=False,
     )
-    with pytest.raises(ModuleNotFoundError, match="torch-npu-memory-saver"):
+    with pytest.raises(
+        ModuleNotFoundError, match="pip install tokenspeed-torch-memory-saver-npu"
+    ):
         adapter.TorchMemorySaverAdapter.create(enable=True, device="npu")
 
 
