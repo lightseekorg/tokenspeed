@@ -296,25 +296,34 @@ flow-sensitive warnings that misfire inside libstdc++ at `-O2`
 (`maybe-uninitialized`, `free-nonheap-object`, `array-bounds`,
 `stringop-overflow`) and GCC 13's `dangling-reference`.
 
-## Integer ceiling division
+## Scheduler clang-tidy plugin (`tokenspeed-*`)
 
-The scheduler C++ lint job loads `tokenspeed-ceil-div` into its existing
-clang-tidy pass. In `tokenspeed-scheduler/csrc/`, use `CeilDiv(n, d)` from
-`utils.h` for a non-negative count and positive divisor. The check flags
-built-in integer division shaped like `(n + d - 1) / d` or `(n + (d - 1)) / d`,
-including swapped addends, macro expansions and instantiated templates.
-It compares operand trees, ignores range-preserving integer casts, and
-skips potentially side-effecting divisors and the helper itself. It does
-not prove arithmetic bounds or rewrite code.
+The scheduler C++ lint job builds `scheduler_tidy.so` from
+`tokenspeed-scheduler/tests/clang_tidy/` and loads its `tokenspeed-*` checks
+into the existing clang-tidy pass.
 
-To reproduce on Linux with the scheduler compile database and matching
-Clang and LLVM development packages, run from the repository root:
+- `tokenspeed-ceil-div`: in `tokenspeed-scheduler/csrc/`, use `CeilDiv(n, d)`
+  from `utils.h` for a non-negative count and positive divisor. The check flags
+  built-in integer division shaped like `(n + d - 1) / d` or `(n + (d - 1)) / d`,
+  including swapped addends, macro expansions and instantiated templates. It
+  compares operand trees, ignores range-preserving integer casts, and skips
+  potentially side-effecting divisors and the helper itself. It does not prove
+  arithmetic bounds or rewrite code.
+
+Use the helper script from the repository root to build/cache
+`tokenspeed-scheduler/build/scheduler_tidy.so`, run the FileCheck fixtures, or
+check changed files locally (requires matching Clang/LLVM dev packages and a
+configured `tokenspeed-scheduler/build/compile_commands.json`; set `LLVM_CONFIG`
+if multiple LLVM versions are installed):
 
 ```bash
-bin="$(llvm-config --bindir)"
-plugin="$PWD/tokenspeed-scheduler/build/ceil_div.so"
-"$bin/clang++" $(llvm-config --cxxflags) -O2 -fPIC -shared \
-  tokenspeed-scheduler/tests/clang_tidy/ceil_div.cpp -o "$plugin"
-"$bin/clang-tidy" --load="$plugin" --checks='-*,tokenspeed-ceil-div' \
-  -p tokenspeed-scheduler/build tokenspeed-scheduler/csrc/scheduler/scheduler.cpp
+# Build/cache the plugin and run FileCheck fixtures:
+python3 tokenspeed-scheduler/tests/clang_tidy/run.py --test
+
+# Check changed scheduler C++ files against HEAD (or --base origin/main):
+python3 tokenspeed-scheduler/tests/clang_tidy/run.py --changed
+
+# Check specific files (add --all-checks to run the full .clang-tidy suite):
+python3 tokenspeed-scheduler/tests/clang_tidy/run.py \
+  tokenspeed-scheduler/csrc/scheduler/scheduler.cpp
 ```

@@ -131,7 +131,7 @@ public:
     }
 };
 
-ClangTidyModuleRegistry::Add<SchedulerModule> registration("tokenspeed-scheduler", "Scheduler arithmetic checks");
+ClangTidyModuleRegistry::Add<SchedulerModule> registration("tokenspeed-scheduler", "Scheduler invariant checks");
 
 }  // namespace
 }  // namespace clang::tidy
