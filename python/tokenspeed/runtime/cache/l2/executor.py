@@ -74,6 +74,7 @@ from tokenspeed_kernel.platform import current_platform
 
 from tokenspeed.runtime.cache.host_allocation import (
     HOST_BUFFER_ALIGNMENT_BYTES,
+    HostCacheSleep,
     host_prefault_share,
     host_register_enabled,
     pages_on_node,
@@ -329,6 +330,7 @@ class HostCacheExecutor:
         host_size_gb: float,
         host_register_chunk_bytes: int,
         host_register_serialize: bool,
+        release_host_cache_on_sleep: bool = False,
         host_headroom_bytes: int | None = None,
         snapshot_pool: RetractionPoolRequest,
         slot_state_exporters: Sequence[SlotStateExporter] | None,
@@ -358,6 +360,7 @@ class HostCacheExecutor:
             host_register_chunk_bytes: L2 and snapshot registration chunk bytes.
                 Zero uses PyTorch.
             host_register_serialize: Serialize both pools' registrations across workers.
+            release_host_cache_on_sleep: Return local L2 pages on weight sleep.
             snapshot_pool: The retraction snapshot pool's knobs as
                 ``ServerArgs`` resolved them, sized here against this
                 rank's layout (``resolve_retraction_pool``); a disabled
@@ -468,6 +471,8 @@ class HostCacheExecutor:
             raise ValueError("Host registration chunk size must be nonnegative")
         if chunked_registration and (not l2_tier or not current_platform().is_nvidia):
             raise ValueError("Chunked Host registration requires NVIDIA CUDA L2")
+        if release_host_cache_on_sleep and not chunked_registration:
+            raise ValueError("Host cache sleep requires chunked Host registration")
         if host_register_serialize and not chunked_registration:
             raise ValueError("Serialized registration requires a positive chunk size")
         # A GPU's stores to the other node's pages are several times slower and stall its kernels.
@@ -500,8 +505,11 @@ class HostCacheExecutor:
             if align_host_buffer and not chunked_registration
             else 0
         )
-        # The L2 and snapshot page pools share a registration policy. The
-        # separate slot-state arena always uses the PyTorch pinned allocator.
+        self.sleep_buffers = (
+            HostCacheSleep(host_node) if release_host_cache_on_sleep else None
+        )
+        # Only the page pools use registered mappings. The slot-state arena
+        # stays allocated on the PyTorch pinned allocator across sleep.
         page_pool_reservation = (
             registered_host_bytes if chunked_registration else pinned_host_bytes
         )
@@ -651,6 +659,7 @@ class HostCacheExecutor:
                     register_chunk_bytes=host_register_chunk_bytes,
                     register_serialize=host_register_serialize,
                     numa_node=host_node,
+                    sleep_buffers=self.sleep_buffers,
                 )
             # Scheduler block ids on both ends of every L2 copy to this rank's
             # local ids.

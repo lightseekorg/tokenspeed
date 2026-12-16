@@ -739,6 +739,7 @@ class ServerArgs:
     kvstore_size: int = 0
     kvstore_host_register_chunk_size: float = 0.0
     kvstore_host_register_serialize: bool = False
+    release_host_cache_on_sleep: bool = False
     kvstore_host_headroom_gib: int = 10
     kvstore_release_checkpoint_cache: bool = False
     kvstore_io_backend: str = "kernel"
@@ -3368,6 +3369,26 @@ class ServerArgs:
         import mmap
 
         chunk_gib = self.kvstore_host_register_chunk_size
+        if self.release_host_cache_on_sleep:
+            if not self.enable_memory_saver or self.device != "cuda":
+                raise ValueError(
+                    "--release-host-cache-on-sleep requires CUDA and --enable-memory-saver"
+                )
+            if not self.enable_kvstore or chunk_gib <= 0:
+                raise ValueError(
+                    "--release-host-cache-on-sleep requires local Host L2 and a "
+                    "positive --kvstore-host-register-chunk-size"
+                )
+            if (
+                self.shared_l2_config is not None
+                or self.kvstore_storage_backend is not None
+                or self.disk_tier_paths is not None
+                or self.peer_prefix_port is not None
+            ):
+                raise ValueError(
+                    "--release-host-cache-on-sleep does not support shared L2, "
+                    "L3, Disk or peer prefix sharing"
+                )
         if not math.isfinite(chunk_gib) or chunk_gib < 0:
             raise ValueError(
                 "--kvstore-host-register-chunk-size must be finite and nonnegative"
@@ -4772,6 +4793,13 @@ class ServerArgs:
             action="store_true",
             help="Serialize chunked Host L2 and retraction snapshot registrations "
             "across this node's worker processes.",
+        )
+        parser.add_argument(
+            "--release-host-cache-on-sleep",
+            action="store_true",
+            help="Return local Host L2 pages on weight "
+            "sleep, then wake empty. KV-only pauses keep L2. Requires "
+            "NVIDIA CUDA, memory saver and chunked Host registration.",
         )
         parser.add_argument(
             "--kvstore-size",

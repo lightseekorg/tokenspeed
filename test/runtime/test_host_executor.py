@@ -2668,6 +2668,7 @@ class TestCompactLayoutRoundTripTest:
         snapshot_pool=NO_POOL,
         slot_state_exporters=None,
         register_chunk_bytes=0,
+        release_host_cache_on_sleep=False,
     ):
         """Build one rank's HostCacheExecutor over ``layout``.
 
@@ -2685,6 +2686,7 @@ class TestCompactLayoutRoundTripTest:
                 pool,
                 host_register_chunk_bytes=register_chunk_bytes,
                 host_register_serialize=register_chunk_bytes > 0,
+                release_host_cache_on_sleep=release_host_cache_on_sleep,
                 draft_pool=draft_pool,
                 l2_tier=True,
                 host_ratio=1.0,
@@ -2710,7 +2712,10 @@ class TestCompactLayoutRoundTripTest:
         )
 
     @pytest.mark.parametrize("io_backend", ["direct", "kernel"])
-    def test_chunked_snapshot_round_trip(self, io_backend, tmp_path, monkeypatch):
+    @pytest.mark.parametrize("sleep", [False, True])
+    def test_chunked_snapshot_round_trip(
+        self, io_backend, sleep, tmp_path, monkeypatch
+    ):
         from tokenspeed.runtime.cache.transfer.ops import (
             CacheTransfer,
             HostTier,
@@ -2734,6 +2739,7 @@ class TestCompactLayoutRoundTripTest:
             io_backend=io_backend,
             kvp_rank=0,
             register_chunk_bytes=4 * mmap.PAGESIZE,
+            release_host_cache_on_sleep=sleep,
             snapshot_pool=RetractionPoolRequest(
                 host_gb=0,
                 ratio=1.0,
@@ -2745,6 +2751,23 @@ class TestCompactLayoutRoundTripTest:
         for storage in (executor.host_storage, executor.snapshot_storage):
             assert storage.register_chunk_bytes == 3 * mmap.PAGESIZE
             assert storage.host_buffer_bytes == 6 * mmap.PAGESIZE
+        if sleep:
+            l2 = executor.host_storage.host_buffer
+            snapshot = executor.snapshot_storage.host_buffer
+            address = l2.data_ptr()
+            for _ in range(2):
+                l2.fill_(37)
+                snapshot.fill_(19)
+                torch.cuda.synchronize()
+                executor.sleep_buffers.release()
+                assert not l2.is_pinned()
+                assert snapshot.is_pinned()
+                executor.sleep_buffers.restore()
+                assert l2.data_ptr() == address and l2.is_pinned()
+                assert not l2.any()
+                assert (snapshot == 19).all()
+        else:
+            assert executor.sleep_buffers is None
         stream = torch.cuda.current_stream()
         transfers = tuple(CacheTransfer(0, i, i, "", 0) for i in range(1, 5))
         original = device[block:].clone()

@@ -2153,6 +2153,40 @@ def test_replica_kv_resume_completes_clear_before_registration_and_reply():
     ]
 
 
+def test_host_sleep_follows_weights_and_failed_registration_blocks_wake():
+    from tokenspeed.runtime.execution.weight_memory import WeightMemoryState
+
+    trace = []
+    executor = _SleepExecutor(trace)
+    executor.model_runner = SimpleNamespace(model=torch.nn.Identity())
+    state = WeightMemoryState(policy="cpu_backup", models=[])
+
+    def fail_restore():
+        raise RuntimeError("Host registration failed")
+
+    handle = DeviceHandle(
+        executor,
+        weight_memory=state,
+        host_cache_sleep=SimpleNamespace(
+            release=lambda: trace.append("host.release"), restore=fail_restore
+        ),
+        fence_l2_transfers_before_forward=False,
+    )
+    adapter = SimpleNamespace(
+        pause=lambda tag: trace.append(tag), resume=lambda tag: trace.append(tag)
+    )
+    handle.prepare_kv_release()
+    assert "host.release" not in trace
+    trace.clear()
+    handle.release_weights(adapter)
+    assert trace == ["device.synchronize", "host.release", "weights"]
+    trace.clear()
+    with pytest.raises(RuntimeError, match="Host registration failed"):
+        handle.resume_weights(adapter)
+    assert not trace
+    assert state.failed and not state.resident
+
+
 def test_release_and_resume_weights_manage_moe_external_storage(monkeypatch):
     from tokenspeed_kernel.ops.communication.peer_weights import PreparedExpertWeights
 

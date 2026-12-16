@@ -1044,6 +1044,25 @@ def test_host_protocol_and_capability_agree_before_device_build(
                 assert build.call_args.kwargs["replica_memory_transitions"] is expected
 
 
+def test_host_cache_sleep_requires_host_clear_protocol(monkeypatch):
+    from tokenspeed.runtime.engine import rust_host
+
+    args = _bootstrap_args(device="cuda", memory_saver=True, role="null")
+    args.release_host_cache_on_sleep = True
+    build = mock.Mock()
+    monkeypatch.setattr(rust_host, "HostBootstrap", build)
+    receiver, sender = Pipe(duplex=True)
+    with receiver, sender:
+        sender.send((args, None, None))
+        coordinated, start = rust_host.prepare_bootstrap(os.dup(receiver.fileno()))
+        assert coordinated
+        with pytest.raises(RuntimeError, match="protocol 4"):
+            start(None, 3, None, None, None)
+        build.assert_not_called()
+        start(None, 4, None, None, None)
+        build.assert_called_once()
+
+
 @pytest.mark.parametrize("memory_saver", [False, True])
 @pytest.mark.parametrize("has_peer_outbox", [False, True])
 def test_host_bootstrap_requires_peer_outbox_for_peer_prefix_sharing(

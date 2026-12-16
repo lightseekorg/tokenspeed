@@ -21,6 +21,47 @@
 use super::*;
 
 #[tokio::test(flavor = "multi_thread")]
+async fn host_prefixes_survive_kv_pause_but_not_opted_in_weight_sleep() {
+    for enabled in [false, true] {
+        let engine = start_ranks_with(
+            Layout::Tp(2),
+            1,
+            Tiers::HostL2,
+            Setup {
+                replica_memory_transitions: true,
+                release_host_cache_on_sleep: enabled,
+                cache_ack_polls: Some(|rank| 3 * rank),
+                ..Setup::default()
+            },
+        )
+        .await;
+        let warm = run(&engine.client, request("warm", 65, budget(2))).await;
+        assert_eq!(warm.last().unwrap().cached_tokens, 0);
+        for (rid, full_sleep) in [("pause", false), ("sleep", true)] {
+            let mut tags = vec!["kv_cache"];
+            if full_sleep {
+                tags.push("weights");
+            }
+            for &tag in &tags {
+                let replies = control(&engine, memory_request(true, Some(&[tag]), None)).await;
+                assert_eq!(replies, [("ReleaseMemoryOccupationReqOutput", true)]);
+            }
+            for &tag in tags.iter().rev() {
+                let replies = control(&engine, memory_request(false, Some(&[tag]), None)).await;
+                assert_eq!(replies, [("ResumeMemoryOccupationReqOutput", true)]);
+            }
+            let next = run(&engine.client, request(rid, 65, budget(2))).await;
+            let expected = if enabled && full_sleep { 0 } else { 64 };
+            assert_eq!(
+                next.last().unwrap().cached_tokens,
+                expected,
+                "{rid} {enabled}"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn only_a_backed_up_arena_keeps_its_prefix_after_independent_kv_wake() {
     for backup_device_kv in [false, true] {
         let engine = start_ranks_with(
@@ -246,17 +287,28 @@ async fn the_client_releases_and_resumes_all_memory_sharing_replicas() {
 
 #[test]
 fn cancelling_memory_release_preserves_prefixes_when_one_rank_cannot_clear_l1() {
+    check_cancelled_release(false);
+    check_cancelled_release(true);
+}
+
+fn check_cancelled_release(host_sleep: bool) {
+    let tags = if host_sleep {
+        None
+    } else {
+        Some(&["kv_cache"][..])
+    };
     let ranks = run_memory_scripted(
         Layout::Tp(2),
         true,
         Setup {
             host_l2_rank: Some(1),
+            release_host_cache_on_sleep: host_sleep,
             ..Setup::default()
         },
         vec![vec![
             vec![
                 EngineRequest::Add(Box::new(request("seed", 33, budget(1)))),
-                memory_transition(true, Some(&["kv_cache"])),
+                memory_transition(true, tags),
             ],
             vec![
                 EngineRequest::Control(Box::new(resume())),

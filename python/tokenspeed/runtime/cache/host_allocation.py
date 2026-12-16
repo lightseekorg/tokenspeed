@@ -296,6 +296,33 @@ def host_register_enabled() -> bool:
     ]
 
 
+class HostCacheSleep:
+    """Registered pools owned by one rank, released after its scheduler clears."""
+
+    def __init__(self, numa_node: int | None):
+        self.numa_node = numa_node
+        self._buffers: list[_RegisteredHostBuffer] = []
+
+    def track(self, backing: _RegisteredHostBuffer) -> None:
+        self._buffers.append(backing)
+
+    def release(self) -> None:
+        """The caller must fence the device and all transfers first."""
+        for backing in self._buffers:
+            backing.release(synchronized=True)
+
+    def restore(self) -> None:
+        """Re-pin empty pages at the same addresses before the rank can wake."""
+        restore_registered_host_buffers(
+            [
+                (str(i), buf)
+                for i, buf in enumerate(self._buffers)
+                if buf._state != "pinned"
+            ],
+            numa_node=self.numa_node,
+        )
+
+
 def allocate_host_buffer(
     nbytes: int,
     *,
@@ -306,6 +333,7 @@ def allocate_host_buffer(
     chunk_alignment_bytes: int = mmap.PAGESIZE,
     min_chunk_bytes: int | None = None,
     prefault: bool = False,
+    sleep_buffers: HostCacheSleep | None = None,
 ):
     """Allocate pinned uint8 storage, optionally returning a 4 KiB-aligned view.
 
@@ -317,6 +345,7 @@ def allocate_host_buffer(
     retry, respect ``chunk_alignment_bytes``; the last chunk may be shorter.
     NUMA-bound mappings are prefaulted before pinning. Set ``prefault`` to
     prefault under the current memory policy when no node is specified.
+    Pass ``sleep_buffers`` to include the mapping in a rank's weight sleep.
     """
     import torch
 
@@ -338,7 +367,11 @@ def allocate_host_buffer(
             min_chunk_bytes=min_chunk_bytes,
             prefault=prefault,
         )
+        if sleep_buffers is not None:
+            sleep_buffers.track(backing)
         return torch.frombuffer(backing, dtype=torch.uint8, count=nbytes)
+    if sleep_buffers is not None:
+        raise ValueError("Host cache sleep requires registered buffers")
     padding = HOST_BUFFER_ALIGNMENT_BYTES - 1 if align else 0
     with pages_on_node(numa_node):
         backing = torch.empty(nbytes + padding, dtype=torch.uint8, pin_memory=True)

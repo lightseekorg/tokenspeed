@@ -270,6 +270,63 @@ def test_cli_registration_options(chunk_gib):
     args = ServerArgs.from_cli_args(parser.parse_args(cli))
     assert args.kvstore_host_register_chunk_size == chunk_gib
     assert args.kvstore_host_register_serialize == bool(chunk_gib)
+    assert not args.release_host_cache_on_sleep
+
+
+@pytest.mark.usefixtures("argument_platform")
+def test_host_cache_sleep_cli():
+    import argparse
+
+    from tokenspeed.runtime.utils.server_args import ServerArgs
+
+    parser = argparse.ArgumentParser()
+    ServerArgs.add_cli_args(parser)
+    cli = [
+        "--model",
+        "x",
+        "--enable-prefix-caching",
+        "--kvstore-size",
+        "64",
+        "--enable-memory-saver",
+        "--weight-memory-policy",
+        "cpu_backup",
+        "--kvstore-host-register-chunk-size",
+        "1",
+        "--release-host-cache-on-sleep",
+    ]
+    args = ServerArgs.from_cli_args(parser.parse_args(cli))
+    assert args.release_host_cache_on_sleep
+
+
+@pytest.mark.usefixtures("argument_platform")
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"enable_memory_saver": False, "weight_memory_policy": None},
+        {"kvstore_host_register_chunk_size": 0},
+        {"kvstore_storage_backend": "mooncake"},
+        {"shared_l2_config": "{}"},
+        {"disk_tier_paths": ["/tmp/cache"]},
+        {"peer_prefix_port": 7070},
+    ],
+)
+def test_host_cache_sleep_rejects_unsupported_owners(override):
+    from tokenspeed.runtime.utils.server_args import ServerArgs
+
+    args = ServerArgs(
+        model="x",
+        device="cuda",
+        kvstore_size=64,
+        enable_prefix_caching=True,
+        enable_memory_saver=True,
+        weight_memory_policy="cpu_backup",
+        kvstore_host_register_chunk_size=1,
+        release_host_cache_on_sleep=True,
+    )
+    for field, value in override.items():
+        setattr(args, field, value)
+    with pytest.raises(ValueError, match="release-host-cache-on-sleep"):
+        args.validate_cache_options()
 
 
 @pytest.mark.parametrize("chunk_gib", [-1, float("inf"), float("nan"), 0.0000001])
