@@ -383,6 +383,20 @@ def _dsa_selected_dense_wmma_kernel(
         vec=1, per_phase=1, max_phase=1, order=[1, 0]
     )
 
+    ONE_TILE: gl.constexpr = (
+        IS_FP8
+        and HAS_ROPE
+        and not HEADS_PER_RANK
+        and not RETURN_LSE
+        and num_heads == 12
+        and BLOCK_H == 16
+        and BLOCK_K == 64
+        and KV_LORA_RANK == 512
+        and ROPE_LAYOUT_DIM == 64
+        and KV_SPLITS == 32
+        and TOPK == 2048
+    )
+    STAGES: gl.constexpr = 1 if ONE_TILE else 2
     token = gl.program_id(0)
     head_block = gl.program_id(1)
     split_id = gl.program_id(2)
@@ -391,6 +405,12 @@ def _dsa_selected_dense_wmma_kernel(
         0,
         gl.minimum(gl.load(topk_lens + token).to(tl.int32), TOPK),
     )
+
+    if ONE_TILE:
+        # Each split owns 64 in-bounds slot indices, even for padded rows.
+        slot_offsets = gl.arange(0, BLOCK_K, layout=slot_layout)
+        offsets = split_id * BLOCK_K + slot_offsets
+        slots = gl.load(topk_slots + token.to(tl.int64) * stride_topk_t + offsets)
 
     h_lora = head_base + gl.arange(
         0, BLOCK_H, layout=gl.SliceLayout(1, q_lora_load_layout)
@@ -467,13 +487,13 @@ def _dsa_selected_dense_wmma_kernel(
 
     lora_buffers = gl.allocate_shared_memory(
         kv_lora.dtype.element_ty,
-        [2, BLOCK_K, KV_LORA_RANK],
+        [STAGES, BLOCK_K, KV_LORA_RANK],
         kv_lora_shared_layout,
     )
     if HAS_ROPE:
         rope_buffers = gl.allocate_shared_memory(
             kv_rope.dtype.element_ty,
-            [2, BLOCK_K, ROPE_LAYOUT_DIM],
+            [STAGES, BLOCK_K, ROPE_LAYOUT_DIM],
             k_rope_shared_layout,
         )
     else:
@@ -529,7 +549,39 @@ def _dsa_selected_dense_wmma_kernel(
     tile_end = gl.minimum(tile_start + tiles_per_split, num_tiles)
     split_tiles = tile_end - tile_start
 
-    if tile_start < tile_end:
+    if ONE_TILE:
+        # One complete or partial 64-key block per split. No lookahead.
+        if split_id * BLOCK_K < valid_len:
+            cur_valid = (slots >= 0) & (offsets < valid_len)
+            safe_slots = gl.where(cur_valid, slots, total_slots)
+            gl.amd.cdna5.tdm.async_gather(lora_desc, safe_slots, lora_buffers.index(0))
+            if HAS_ROPE:
+                gl.amd.cdna5.tdm.async_gather(
+                    rope_desc, safe_slots, rope_buffers.index(0)
+                )
+            gl.amd.cdna5.tdm.async_wait(0)
+            m_i, l_i, acc = _dsa_selected_dense_wmma_tile(
+                q_lora_dot,
+                q_rope_dot,
+                lora_buffers.index(0),
+                rope_buffers.index(0),
+                cur_valid,
+                m_i,
+                l_i,
+                acc,
+                qk_layout,
+                softmax_layout,
+                pv_layout,
+                k_dot_layout,
+                p_dot_layout,
+                v_dot_layout,
+                SOFTMAX_SCALE,
+                BLOCK_H,
+                BLOCK_K,
+                HAS_ROPE,
+                IS_FP8,
+            )
+    elif tile_start < tile_end:
         gl.amd.cdna5.tdm.async_load(
             slot_desc, [0, tile_start * BLOCK_K], slot_buffers.index(0)
         )
@@ -1560,6 +1612,7 @@ def _dsa_selected_wmma_reduce_project_kernel(
     BLOCK_N: gl.constexpr,
     WEIGHT_K_MAJOR: gl.constexpr,
     HAS_GATE: gl.constexpr,
+    EIGHT_TOKENS: gl.constexpr,
 ):
     """``_dsa_selected_wmma_reduce_kernel`` then the value projection
     (``gluon_mla_project_value_gfx1250``) in one launch, bit for bit.
@@ -1594,10 +1647,25 @@ def _dsa_selected_wmma_reduce_project_kernel(
 
     num_pid_n: gl.constexpr = VALUE // BLOCK_N
     pid = gl.program_id(0)
-    token_head = pid // num_pid_n
-    token = token_head // HEADS
-    head = token_head % HEADS
-    pid_n = pid % num_pid_n
+    # Process all eight verify tokens for a weight panel consecutively.
+    # Only the program order changes. Each output keeps its row and sum.
+    if (
+        EIGHT_TOKENS
+        and HEADS == 12
+        and VALUE == 128
+        and KV_SPLITS == 32
+        and WEIGHT_K_MAJOR
+        and HAS_GATE
+    ):
+        token = pid % 8
+        head = pid // (8 * num_pid_n)
+        pid_n = (pid // 8) % num_pid_n
+        token_head = token * HEADS + head
+    else:
+        token_head = pid // num_pid_n
+        token = token_head // HEADS
+        head = token_head % HEADS
+        pid_n = pid % num_pid_n
 
     partial_base = token.to(tl.int64) * stride_pa_t + head.to(tl.int64) * stride_pa_h
     partial_desc = gl.amd.cdna5.tdm.make_tensor_descriptor(
@@ -2098,6 +2166,7 @@ def _run_dense(
             BLOCK_N=_PROJECT_BLOCK_N,
             WEIGHT_K_MAJOR=weight.transpose(1, 2).is_contiguous(),
             HAS_GATE=gate is not None,
+            EIGHT_TOKENS=q.shape[0] == 8,
             num_warps=_PROJECT_NUM_WARPS,
         )
         return projected

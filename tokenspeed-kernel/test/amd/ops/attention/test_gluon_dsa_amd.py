@@ -3455,8 +3455,10 @@ def _check_projected_value(
         generator=generator,
         scale=0.7,
     ).to(torch.float8_e4m3fn)
+    # Exercise both sides of a 64-key split and the last partial split.
+    lengths = (topk, 1500, 33, 0, 63, 64, 65, topk - 1)
     topk_lens = torch.tensor(
-        [(topk, 1500, 33, 0)[row % 4] for row in range(tokens)],
+        [lengths[row % len(lengths)] for row in range(tokens)],
         device=device,
         dtype=torch.int32,
     )
