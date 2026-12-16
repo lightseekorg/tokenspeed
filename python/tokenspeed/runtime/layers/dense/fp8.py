@@ -378,14 +378,14 @@ class Fp8LinearMethod(LinearMethodBase):
                 else "k_major"
             )
             if layout != "online":
-                if layout == "mn_major_tma" and input_2d.is_contiguous():
+                if layout == "mn_major_tma":
                     quant_override = "trtllm_quantize_fp8_mn_major_tma"
                 elif layout == "mn_major":
                     quant_override = "trtllm_quantize_fp8_mn_major"
                 else:
                     quant_override = None
                 input_2d, block_scale = quantize_fp8(
-                    input_2d,
+                    input_2d.contiguous() if quant_override is not None else input_2d,
                     granularity="token_group",
                     group_size=self.quant_config.weight_block_size[1],
                     scale_encoding=scale_encoding,

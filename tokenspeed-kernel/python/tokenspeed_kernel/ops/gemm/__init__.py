@@ -387,10 +387,9 @@ def _online_quantize_mxfp8(
         and _reads_tma_mn_major_scales(kernel_name)
         and scale_encoding == "float32"
         and A.dtype == torch.bfloat16
-        and A.is_contiguous()
     ):
         return quantize_fp8(
-            A,
+            A.contiguous(),
             granularity="token_group",
             group_size=block_size[1],
             scale_encoding=scale_encoding,
