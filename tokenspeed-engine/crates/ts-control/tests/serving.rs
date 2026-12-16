@@ -150,6 +150,8 @@ enum Tiers {
     L3,
     /// A Host tier that is the proxy of a shared L2 pool.
     SharedL2,
+    /// A shared L2 pool with separate writes for KV and recurrent State.
+    SharedL2State,
 }
 
 /// The scheduler over `tiers` for `role`, its KV cache split over
@@ -224,6 +226,14 @@ fn new_scheduler(tiers: Tiers, role: Role, kv_shard_count: usize, setup: &Setup)
              cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteThrough\n\
              cfg.shared_l2_config = ts.SharedL2Config(max_writes_in_flight=2, max_keys_per_write=64)"
         }
+        Tiers::SharedL2State => {
+            "cfg.disable_l2_cache = False\n\
+             cfg.num_host_pages = 1025\n\
+             cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteThrough\n\
+             cfg.shared_l2_config = ts.SharedL2Config(max_writes_in_flight=4, max_keys_per_write=1)\n\
+             state = ts.CacheGroupConfig('state', 0, cfg.num_device_pages, ts.AttnKind.State)\n\
+             cfg.cache_groups = [*cfg.cache_groups, state]"
+        }
     };
     let l3_default_pressure = if setup.l3_default_pressure {
         "True"
@@ -267,7 +277,7 @@ else:
 if cfg.num_host_pages > 1:
     cfg.num_host_pages = {host_blocks} // {kv_shard_count} + 1
 if cfg.num_host_pages > 1 or cfg.num_snapshot_pages > 1:
-    cfg.host_group_packing = [{kv_shard_count}]
+    cfg.host_group_packing = [group.cache_blocks_per_lcm_block for group in cfg.cache_groups]
 result = ts.Scheduler(cfg)
 "#
     );
@@ -12444,6 +12454,7 @@ enum PoolEvent {
         op_id: u32,
         blocks: usize,
         commits: usize,
+        has_state: bool,
     },
     /// A write was reported finished.
     WriteDone,
@@ -12620,6 +12631,7 @@ impl PoolClient for FakePoolClient {
                         op_id: op.op_id,
                         blocks: op.keys.len(),
                         commits,
+                        has_state: op.keys.iter().any(|key| key.group_id == 1),
                     });
                 }
                 SharedL2OpKind::Release => pool.log.push(PoolEvent::Released(op.ticket)),
@@ -13115,6 +13127,67 @@ fn a_pool_command_planned_while_paused_reaches_the_client() {
     // The frozen round's release reached the client: the engine never
     // resumed.
     assert!(log.contains(&PoolEvent::Released(1)), "{log:?}");
+}
+
+#[test]
+fn aborted_decode_holds_only_the_state_write_until_replay_retires() {
+    // Stop the same script just before retirement, at the fence and after the
+    // pool ACK. Inspect the scheduler directly: a pending replay fence alone
+    // would also make a frontend cache flush fail.
+    for (rounds, retired, acknowledged) in [(9, false, false), (10, true, false), (14, true, true)]
+    {
+        let pool = Arc::new(Mutex::new(FakePool {
+            write_polls: 3,
+            ..FakePool::default()
+        }));
+        let scheduler = Arc::new(Mutex::new(None));
+        let setup = Setup {
+            pool: Some(pool.clone()),
+            scheduler: Some(scheduler.clone()),
+            replay_ack_polls: Some(|_| 6),
+            ..Setup::default()
+        };
+        let mut script = vec![Vec::new(); rounds];
+        // Round 0 prefills, 1 rotates the prompt checkpoint and 2 decodes
+        // in place. The client abort on round 3 ends a live decode on the
+        // host. Its release fence completes on the sixth poll, in round 9.
+        script[0].push(add("writer", 1, 16, 20));
+        script[3].push(EngineRequest::Abort(vec!["writer".to_owned()]));
+        let rank = run_scripted(
+            Layout::Single,
+            0,
+            Tiers::SharedL2State,
+            setup,
+            vec![script],
+            no_reaction,
+        )
+        .remove(0);
+        assert_eq!(rank.outcome, Ok(()));
+        assert_eq!(rank.released, [("writer".to_owned(), 4)]);
+
+        // Ignore the earlier prompt checkpoint. At the fourth commit the
+        // tail's KV can go straight to the pool, its State must wait.
+        let pool = pool.lock().unwrap();
+        let tail: Vec<_> = pool
+            .log
+            .iter()
+            .filter_map(|event| match event {
+                PoolEvent::Wrote {
+                    commits: 4,
+                    has_state,
+                    ..
+                } => Some(*has_state),
+                _ => None,
+            })
+            .collect();
+        let expected: &[bool] = if retired { &[false, true] } else { &[false] };
+        assert_eq!(tail, expected, "rounds={rounds}: {:?}", pool.log);
+        // All other writes have finished. Only the State source can still
+        // pin the cache, including while its write waits inside Control.
+        assert_eq!(pool.writes.len(), usize::from(retired && !acknowledged));
+        let scheduler = scheduler.lock().unwrap().take().unwrap();
+        assert_eq!(scheduler.lock().can_clear_cache(), acknowledged);
+    }
 }
 
 #[test]
