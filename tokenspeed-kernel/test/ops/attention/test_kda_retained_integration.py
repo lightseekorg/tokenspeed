@@ -1680,25 +1680,30 @@ def test_batched_retained_prepare_folds_private_and_overflowing_rows(
         args["prepared_round_state"], expected_snapshot, atol=0, rtol=0
     )
     if capacity == 32:
-        from tokenspeed_kernel.ops.attention.kda._cute_dsl.retained_fold import (
-            retained_batched_prepare,
+        from tokenspeed_kernel.ops.attention.kda._retained import (
+            _cutedsl_fold_supported,
         )
 
-        for bad_threads in (64, 256):
-            with pytest.raises(ValueError, match="threads == 128"):
-                retained_batched_prepare(
-                    heads=2,
-                    capacity=18,
-                    window=4,
-                    state_bytes=4,
-                    conv_bytes=2,
-                    group_bytes=4,
-                    source_bytes=4,
-                    live_bytes=4,
-                    start_bytes=4,
-                    record_slot_bytes=8,
-                    threads=bad_threads,
-                )
+        if _cutedsl_fold_supported():
+            from tokenspeed_kernel.ops.attention.kda._cute_dsl.retained_fold import (
+                retained_batched_prepare,
+            )
+
+            for bad_threads in (64, 256):
+                with pytest.raises(ValueError, match="threads == 128"):
+                    retained_batched_prepare(
+                        heads=2,
+                        capacity=18,
+                        window=4,
+                        state_bytes=4,
+                        conv_bytes=2,
+                        group_bytes=4,
+                        source_bytes=4,
+                        live_bytes=4,
+                        start_bytes=4,
+                        record_slot_bytes=8,
+                        threads=bad_threads,
+                    )
 
 
 @pytest.mark.parametrize("contiguous_records", [False, True])
