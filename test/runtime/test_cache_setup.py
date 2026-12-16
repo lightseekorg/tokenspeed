@@ -15,6 +15,7 @@ from test.runtime.cache_pool_test_utils import make_qwen4_exp_recipe
 from ci_system.ci_register import register_cuda_ci
 from tokenspeed_kernel.ops.attention.gdn import (  # noqa: E402
     GDN_TREE_VERIFY_CHUNKED_MAX_NODES,
+    gdn_tree_verify_needs_node_states,
 )
 
 import tokenspeed.runtime.layers.attention.kv_cache.mha as mha_cache
@@ -589,20 +590,20 @@ def test_qwen_recipe_preserves_backend_kernel_page_size() -> None:
     # Non-replay stages conv+ssm for 8 verify rows: 8 * (8 + 8). Replay: 64
     # conv staging bytes plus the captured payload (6 rows of 7 bf16
     # channels) and the fp32 A_log/dt_bias pairs -- 64 + 84 + 16.
-    # A replayed draft tree (topk 2) adds one 8-byte ssm state per draft position: 2 * 3 * 8,
-    # except at the chunked sizes (8 to 16 nodes, or to 32 on gfx950), which keep none.
+    # A replayed draft tree (topk 2) that verifies step by step adds one 8-byte
+    # ssm state per draft position (2 * 3 * 8 at 3 nodes), added below.
     (
         (False, True, 1, 3, 128),
         (True, False, 1, 3, 128),
         (True, True, 1, 3, 164),
         (False, True, 2, 3, 128),
-        (True, True, 2, 3, 212),
-        (True, True, 2, 7, 452),
+        (True, True, 2, 3, 164),
+        (True, True, 2, 7, 340),
         (True, True, 2, 8, 384),
         (True, True, 2, 16, 736),
-        (True, True, 2, 17, 1052 if GDN_TREE_VERIFY_CHUNKED_MAX_NODES < 17 else 780),
+        (True, True, 2, 17, 780),
         *(
-            ((True, True, 2, 32, 1440), (True, True, 2, 33, 2012))
+            ((True, True, 2, 32, 1440), (True, True, 2, 33, 1484))
             if GDN_TREE_VERIFY_CHUNKED_MAX_NODES == 32
             else ()
         ),
@@ -616,6 +617,53 @@ def test_qwen_recipe_sizes_verify_workspace_for_replay_ssm(
     draft_tokens: int,
     expected_workspace_bytes: int,
 ) -> None:
+    setup, attn_config = _qwen_replay_verify_setup(
+        monkeypatch, replay_enabled, replay_supported, topk, draft_tokens, "float32"
+    )
+    if (
+        topk > 1
+        and replay_enabled
+        and replay_supported
+        and gdn_tree_verify_needs_node_states(
+            draft_tokens, state_dtype=torch.float32, q_dtype=attn_config.dtype
+        )
+    ):
+        expected_workspace_bytes += 2 * draft_tokens * 8
+    assert setup.fixed_workspace_bytes == expected_workspace_bytes
+    linear_attn = attn_config.component(LinearAttnConfig)
+    assert linear_attn is not None
+    assert linear_attn.replay_ssm is (replay_enabled and replay_supported)
+    assert linear_attn.draft_tree is (topk > 1)
+
+
+@pytest.mark.parametrize(
+    ("mamba_ssm_dtype", "expected_workspace_bytes"),
+    # With gfx950's bounds, a 4-node tree verifies step by step over an fp32
+    # state, adding one 8-byte state per node (208 + 2 * 4 * 8), and chunked
+    # over a bf16 state with bf16 q/k, adding none.
+    (("float32", 272), ("bfloat16", 208)),
+)
+def test_qwen_recipe_sizes_tree_node_states_by_ssm_dtype(
+    monkeypatch, mamba_ssm_dtype: str, expected_workspace_bytes: int
+) -> None:
+    import tokenspeed_kernel.ops.attention.gdn as gdn
+
+    monkeypatch.setattr(gdn, "GDN_TREE_VERIFY_CHUNKED_MIN_NODES", 6)
+    monkeypatch.setattr(gdn, "GDN_TREE_VERIFY_CHUNKED_MIN_NODES_BF16", 3)
+    monkeypatch.setattr(gdn, "GDN_TREE_VERIFY_CHUNKED_MAX_NODES", 32)
+    setup, _ = _qwen_replay_verify_setup(monkeypatch, True, True, 2, 4, mamba_ssm_dtype)
+    assert setup.fixed_workspace_bytes == expected_workspace_bytes
+
+
+def _qwen_replay_verify_setup(
+    monkeypatch,
+    replay_enabled: bool,
+    replay_supported: bool,
+    topk: int,
+    draft_tokens: int,
+    mamba_ssm_dtype: str,
+):
+    """Qwen GDN cache setup of a tiny target and MTP draft for verify workspace sizing."""
     from math import ceil
 
     from tokenspeed.runtime.utils.server_args import ServerArgs
@@ -664,7 +712,7 @@ def test_qwen_recipe_sizes_verify_workspace_for_replay_ssm(
         ),
         enable_replay_ssm=replay_enabled,
         enable_deferred_gdn_state=False,
-        mamba_ssm_dtype="float32",
+        mamba_ssm_dtype=mamba_ssm_dtype,
     )
 
     setup = prepare_cache_setup(
@@ -679,12 +727,7 @@ def test_qwen_recipe_sizes_verify_workspace_for_replay_ssm(
         decode_input_tokens=1,
         overlap_schedule_depth=0,
     )
-
-    assert setup.fixed_workspace_bytes == expected_workspace_bytes
-    linear_attn = attn_config.component(LinearAttnConfig)
-    assert linear_attn is not None
-    assert linear_attn.replay_ssm is (replay_enabled and replay_supported)
-    assert linear_attn.draft_tree is (topk > 1)
+    return setup, attn_config
 
 
 @pytest.mark.parametrize("speculative,width", [(False, 1), (True, 1), (True, 3)])
