@@ -215,6 +215,7 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.cache.peer import PeerGeometry
     from tokenspeed.runtime.cache.shared_l2.client import SharedL2ClientConfig
     from tokenspeed.runtime.configs.model_config import ModelConfig
+    from tokenspeed.runtime.engine.host_signal_emitter import HostSignalEmitter
     from tokenspeed.runtime.engine.scheduler_utils import SchedulerCacheGeometry
     from tokenspeed.runtime.execution.forward_reload import ForwardReloader
     from tokenspeed.runtime.execution.model_executor import ModelExecutor
@@ -480,6 +481,7 @@ class DeviceHandle:
     """
 
     _additional_discard_reload_types: tuple[type, ...] = ()
+    _signal_emitter: HostSignalEmitter | None = None
 
     def __init__(
         self,
@@ -513,6 +515,7 @@ class DeviceHandle:
         self._rebuild_peer_geometry = rebuild_peer_geometry
         # Private by convention AND by absence: nothing below returns it.
         self._executor = executor
+        self._signal_emitter: HostSignalEmitter | None = None
         # State commit fences (``ExecutionPlan.state_commit_fence``): each
         # one's ACK waits on an event behind its plan's retraction commits.
         # Its own queue, as the fence needs no Host cache.
@@ -574,6 +577,30 @@ class DeviceHandle:
         event.record(self._executor.execution_stream)
         return event
 
+    def attach_signal_poller(self, handle: Any) -> HostSignalEmitter | None:
+        """Create and bind a ``HostSignalEmitter`` on CUDA/NPU devices.
+
+        Binds the device sequence table via ``kv_persistent_region()`` so
+        weights-only sleep keeps L2 cache signals mapped while full sleep backs
+        it up and unmaps it without mixing with discardable KV/weight pools or
+        pinning an ordinary allocator segment.
+        """
+        if self._forward_device.type not in ("cuda", "npu"):
+            return None
+        from tokenspeed.runtime.cache.l2.executor import HostCacheExecutor
+        from tokenspeed.runtime.engine.host_signal_emitter import HostSignalEmitter
+
+        emitter = HostSignalEmitter(
+            handle,
+            self._forward_device,
+            memory_saver_adapter=self._executor.memory_saver_adapter,
+            probe_streams=(self._executor.execution_stream,),
+        )
+        self._signal_emitter = emitter
+        if isinstance(self._l2, HostCacheExecutor):
+            self._l2.set_signal_emitter(emitter)
+        return emitter
+
     def retire_replay(self, retirement_id: int, slots: Sequence[int]) -> None:
         """Materialize old slots after settling drafting, ahead of their reuse."""
         event = None
@@ -588,6 +615,17 @@ class DeviceHandle:
                 event = executor.device_module.Event()
                 event.record(executor.execution_stream)
             executor.default_stream.wait_event(event)
+        if self._signal_emitter is not None:
+            completed = self._signal_emitter.completed_replay_retirement()
+            while (
+                self._replay_retirements and self._replay_retirements[0][1] <= completed
+            ):
+                self._replay_retirements.popleft()
+            self._signal_emitter.emit_replay_retirement(
+                retirement_id,
+                stream=self._executor.execution_stream if slots else None,
+                immediate=not bool(slots),
+            )
         self._replay_retirements.append((event, retirement_id, staged_slots))
 
     def execute(
@@ -732,11 +770,23 @@ class DeviceHandle:
             # A peer reads from outside the streams: the scheduler lets it pin
             # the endpoints these retractions published once every replica
             # member acknowledges the commit enqueued above.
-            committed = executor.device_module.Event()
-            committed.record(executor.execution_stream)
-            done = Cache.StateCommitDoneEvent()
-            done.op_id = fence
-            self._state_commits.push(committed, done)
+            if self._signal_emitter is not None and self._signal_emitter.cache_lanes:
+                from tokenspeed.runtime.engine.host_signal_emitter import (
+                    LANE_STATE_COMMIT,
+                )
+
+                self._signal_emitter.emit_cache_op(
+                    LANE_STATE_COMMIT,
+                    "StateCommitDoneEvent",
+                    [int(fence)],
+                    stream=executor.execution_stream,
+                )
+            else:
+                committed = executor.device_module.Event()
+                committed.record(executor.execution_stream)
+                done = Cache.StateCommitDoneEvent()
+                done.op_id = fence
+                self._state_commits.push(committed, done)
         if l2 is not None and cache_ops:
             # Ahead of the zeroing: a stream-ordered store's sources may be
             # this very plan's pages_to_zero, and its fence lands on the
@@ -1456,6 +1506,7 @@ class DeviceHandle:
         from tokenspeed.runtime.execution.model_update import MODEL_UPDATER_REQUIRED
         from tokenspeed.runtime.models.base.weight_update import (
             complete_weight_update_names,
+            weight_update_causal_lms,
         )
 
         if type(req) not in (
@@ -1484,6 +1535,18 @@ class DeviceHandle:
             and self._executor.model_runner.model_update is None
         ):
             return False, MODEL_UPDATER_REQUIRED
+        models = (
+            self._mooncake_update_models()
+            if type(req) is UpdateWeightsFromMooncakeReqInput
+            else [self._executor.model_runner.model]
+        )
+        for model in models:
+            for causal_lm in weight_update_causal_lms(model):
+                reason = causal_lm.weight_update_rejection(
+                    distributed=type(req) is UpdateWeightsFromDistributedReqInput
+                )
+                if reason is not None:
+                    return False, reason
         state = self._weight_memory
         if state is None:
             return True, "ready for weight update"
@@ -1513,11 +1576,6 @@ class DeviceHandle:
             ):
                 # Peer identity can advance only after a complete replacement.
                 # Refuse an unsupported model while the old weights and KV are valid.
-                models = (
-                    self._mooncake_update_models()
-                    if type(req) is UpdateWeightsFromMooncakeReqInput
-                    else [self._executor.model_runner.model]
-                )
                 for model in models:
                     complete_weight_update_names(model)
         except Exception as exc:
@@ -2159,6 +2217,7 @@ def build_device_side(
         gather_group_value_weight,
         prepare_decode_exchange,
         reserve_decode_exchange,
+        streams_group_value_projection,
         takes_group_value_weight,
     )
     from tokenspeed.runtime.layers.attention.registry import (
@@ -2280,10 +2339,12 @@ def build_device_side(
                 ),
             )
             if takes_group_value_weight(kvp_group):
+                streams = streams_group_value_projection(kvp_group)
                 for attention, weight in value_attentions:
                     attention.group_value_weight = gather_group_value_weight(
                         weight, kvp_group, None
                     )
+                    attention.group_value_streams = streams
         # Large startup batches can select RCCL while a later prefix hit selects
         # Iris. Prepare that small-batch route before the serving sync guard.
         groups = server_args.mapping.all_reduce_groups

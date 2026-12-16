@@ -72,14 +72,10 @@ class TestServerArgsPlacementValidation:
         assert args.ep_dispatch_algorithm is None
         assert not expert_placement_requested(args)
 
-    def test_placement_requires_an_explicit_dispatch_algorithm(self):
+    def test_redundant_experts_default_to_static_dispatch(self):
         ep = dict(attn_tp_size=2, ep_size=2)
-        with pytest.raises(ValueError, match="--ep-dispatch-algorithm is required"):
-            ServerArgs(model="x", ep_num_redundant_experts=8, **ep)
-        with pytest.raises(ValueError, match="--ep-dispatch-algorithm is required"):
-            ServerArgs(model="x", init_expert_location="/tmp/load.pt")
-        with pytest.raises(ValueError, match="--ep-dispatch-algorithm is required"):
-            ServerArgs(model="x", expert_distribution_recorder_mode="stat")
+        args = ServerArgs(model="x", ep_num_redundant_experts=8, **ep)
+        assert args.ep_dispatch_algorithm == "static"
         args = ServerArgs(
             model="x",
             ep_num_redundant_experts=8,
@@ -88,6 +84,12 @@ class TestServerArgsPlacementValidation:
             **ep,
         )
         assert args.ep_dispatch_algorithm == "static_with_zero_expert"
+
+    def test_placement_without_redundant_experts_requires_explicit_dispatch(self):
+        with pytest.raises(ValueError, match="--ep-dispatch-algorithm is required"):
+            ServerArgs(model="x", init_expert_location="/tmp/load.pt")
+        with pytest.raises(ValueError, match="--ep-dispatch-algorithm is required"):
+            ServerArgs(model="x", expert_distribution_recorder_mode="stat")
 
     def test_redundant_experts_need_expert_parallelism(self):
         with pytest.raises(ValueError, match="ep_size=1"):

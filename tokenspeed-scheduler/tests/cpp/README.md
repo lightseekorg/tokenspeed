@@ -217,6 +217,16 @@ python3 test/ci_system/scheduler_perf_guard.py timing \
   --rounds 3 --cpu 2
 ```
 
+# C++ include dependencies
+
+Run `python3 tokenspeed-scheduler/tests/check_cpp_architecture.py` from the
+repository root to check direct quoted includes under `csrc/`. The pre-commit
+hook uses the same command. Existing reverse dependencies are recorded in
+`tests/cpp_architecture_baseline.json` by source and target. Stale baseline
+entries fail the check so removed dependencies stay removed; rerun with
+`--update-baseline` and verify that the diff only removes the intended
+exception.
+
 # Sanitizer builds
 
 `TOKENSPEED_SCHEDULER_SANITIZE` lists sanitizers to build the core library

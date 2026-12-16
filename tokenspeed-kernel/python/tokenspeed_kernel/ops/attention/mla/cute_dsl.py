@@ -201,6 +201,8 @@ class DcpValueTail:
     ``combine_dcp_attention_partials`` does and project them as
     ``cute_dsl_mla_project_value`` does, in one launch; :meth:`merge` stops
     at the merged latent. A tail that does not ``project`` serves merges only.
+    :meth:`project_partials` projects every source through the group's W_UV
+    first and exchanges the 128-wide values instead.
 
     Built by :func:`create_dcp_value_tail`; holds ``2 * ranks * rows * heads``
     partial rows of 1 KiB in symmetric memory.
@@ -333,6 +335,91 @@ class DcpValueTail:
         if not _rows_addressable(partials[: box.cap], 8, 16):
             raise ValueError("the DCP merge cannot address these partials")
         dcp_merge(partials, lse, box, out)
+        return out
+
+    def serves_partials(
+        self,
+        partials: torch.Tensor,
+        lse: torch.Tensor,
+        weight: torch.Tensor,
+        gate: torch.Tensor | None,
+        out: torch.Tensor,
+    ) -> bool:
+        """Whether :meth:`project_partials` serves these tensors.
+
+        Only sizes, dtypes and layouts decide, which every rank of a call shares.
+        """
+        box = self.mailbox
+        gathered = box.size * box.heads
+        rows = partials.shape[0]
+        return (
+            partials.dtype == torch.bfloat16
+            and partials.dim() == 3
+            and partials.shape[1:] == (gathered, _LATENT)
+            and rows > 0
+            and lse.dtype == torch.float32
+            and lse.shape == partials.shape[:2]
+            and lse.stride(-1) == 1
+            and weight.shape == (gathered, _VALUE, _LATENT)
+            and weight.is_contiguous()
+            and weight.dtype == torch.bfloat16
+            and out.shape == (rows, box.heads * _VALUE)
+            and out.dtype == torch.bfloat16
+            and (gate is None or (gate.shape == out.shape and gate.dtype == out.dtype))
+        )
+
+    def project_partials(
+        self,
+        partials: torch.Tensor,
+        lse: torch.Tensor,
+        weight: torch.Tensor,
+        gate: torch.Tensor | None,
+        out: torch.Tensor,
+    ) -> torch.Tensor:
+        """Project every source through its head's W_UV, then merge this rank's heads.
+
+        Each gathered head's partial projects to ``bf16(partial @ W_UV)`` with
+        FP32 accumulation (one batched GEMM of every head); the owners merge
+        the 128-wide values as ``combine_dcp_attention_partials`` merges
+        partials and round once, then times ``sigmoid(gate)`` when given. Not
+        bitwise against merging first. More rows than the mailbox holds
+        stream through it in rounds. Every rank of the group makes the same
+        calls; see :meth:`serves_partials`.
+
+        Args:
+            partials: BF16 ``[rows, group_size * heads, 512]`` attention
+                partials with unit inner stride.
+            lse: Their FP32 natural-log sums ``[rows, group_size * heads]``.
+            weight: Rank-major BF16 W_UV ``[group_size * heads, 128, 512]``
+                (``gather_group_value_weight``).
+            gate: Optional BF16 raw sigmoid gate shaped like ``out``.
+            out: BF16 ``[rows, heads * 128]`` destination with unit inner
+                stride and 4-byte aligned rows.
+
+        Returns:
+            ``out``, holding this rank's heads merged, projected and gated.
+
+        Raises:
+            ValueError: If a stride, an alignment, or a row span past int32
+                offsets is one the kernel cannot address.
+        """
+        from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.mla.dcp import (
+            dcp_value_merge,
+        )
+
+        box = self.mailbox
+        if not all(
+            _rows_addressable(t[: box.cap], 2, 4) for t in (gate, out) if t is not None
+        ):
+            raise ValueError("the DCP value merge cannot address these tensors")
+        values = partials.new_empty((partials.shape[0], box.size * box.heads, _VALUE))
+        # Every head's partials through its own W_UV, as the decode's projection does.
+        torch.bmm(
+            partials.transpose(0, 1),
+            weight.transpose(1, 2),
+            out=values.transpose(0, 1),
+        )
+        dcp_value_merge(values, lse, box, gate, out)
         return out
 
 

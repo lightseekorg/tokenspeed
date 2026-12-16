@@ -291,7 +291,7 @@ def test_dp_local_cuda_graph_accepts_sonic(spec_sampling):
         (["--enforce-eager"], "require CUDA graphs"),
         (["--disaggregation-mode", "prefill"], "decode-capable worker"),
         (["--disaggregation-mode", "encode"], "decode-capable worker"),
-        (["--sampling-backend", "flashinfer"], "greedy, sonic, or adaptive"),
+        (["--sampling-backend", "flashinfer"], "sonic sampling, adaptive DSpark"),
         (["--tensor-parallel-size", "2"], "attention/dense/MoE/LM-head TP1"),
         (
             ["--world-size", "2", "--data-parallel-size", "2"],
