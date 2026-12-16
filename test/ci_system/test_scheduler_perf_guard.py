@@ -242,7 +242,7 @@ def test_round_change_compares_medians():
     assert delta == pytest.approx(2.0)
 
 
-def test_missing_toggle_functions_parses_defined_code_symbols_only():
+def test_missing_required_symbols_parses_defined_code_symbols_only():
     nm_output = "\n".join(
         [
             "00000000000f6c70 T tokenspeed::Scheduler::SubmitRequests(std::vector<int> const&)",
@@ -254,7 +254,7 @@ def test_missing_toggle_functions_parses_defined_code_symbols_only():
     )
     symbols = guard.parse_defined_code_symbols(nm_output)
     assert (
-        guard.missing_toggle_functions(
+        guard.missing_required_symbols(
             symbols,
             (
                 "tokenspeed::Scheduler::SubmitRequests(",
@@ -264,7 +264,7 @@ def test_missing_toggle_functions_parses_defined_code_symbols_only():
         )
         == []
     )
-    assert guard.missing_toggle_functions(
+    assert guard.missing_required_symbols(
         symbols,
         (
             "tokenspeed::benchmark::HostStatsWorkload::RunQueryStep(",
@@ -306,9 +306,14 @@ side="${dir##*/}"
 echo "0000000000001000 T tokenspeed::Scheduler::SubmitRequests(int)"
 echo "0000000000001010 T tokenspeed::Scheduler::NextExecutionPlan(int)"
 echo "0000000000001020 T tokenspeed::Scheduler::Advance(int)"
+echo "0000000000001030 T tokenspeed::CacheCoordinator::Admit(int)"
 if [ "$name" = "tokenspeed_scheduler_host_stats_benchmark" ]; then
   echo "0000000000002000 W tokenspeed::benchmark::HostStatsWorkload::RunQueryStep(int)"
   echo "0000000000002010 W tokenspeed::benchmark::HostStatsWorkload::RunMutationStep(int)"
+  echo "0000000000002020 T tokenspeed::HostCache::CacheHostBlock(int)"
+  if [ "$side" = "candidate" ]; then
+    echo "0000000000002030 T tokenspeed::HostCache::NumPinnedHostCachedBlocks() const"
+  fi
 fi
 if [ "$name" = "tokenspeed_scheduler_aged_cache_benchmark" ] && [ "$side" = "candidate" ]; then
   echo "0000000000003000 W tokenspeed::benchmark::AgedCacheWorkload::RunAdmitStep(int)"
@@ -372,24 +377,42 @@ printf '  %d (50.00%%)  ???:tokenspeed::HostCache::CacheHostBlock(int) [/bench]\
     assert exit_code == 0
     report = json.loads((out_dir / "instructions.json").read_text(encoding="utf-8"))
     assert report["status"] == "bootstrap"
+    # Base missing toggle wrapper (aged_cache) or metric symbol (host_stats_query) bootstraps.
     aged_comparisons = [
         item for item in report["comparisons"] if item["case"].startswith("aged_cache_")
     ]
     assert {item["classification"] for item in aged_comparisons} == {"bootstrap"}
+    host_query_comparisons = [
+        item
+        for item in report["comparisons"]
+        if item["case"].startswith("host_stats_query_")
+    ]
+    assert {item["classification"] for item in host_query_comparisons} == {"bootstrap"}
+    host_mut_comparisons = [
+        item
+        for item in report["comparisons"]
+        if item["case"].startswith("host_stats_mutations_")
+    ]
+    assert {item["classification"] for item in host_mut_comparisons} == {
+        "within_budget"
+    }
     full_comparisons = [
         item for item in report["comparisons"] if item["case"].startswith("full_cache_")
     ]
     assert {item["classification"] for item in full_comparisons} == {"within_budget"}
     assert _status(report, "aged_cache_admit_vs_parents") == "passed"
     assert not (out_dir / "base" / "aged_cache_128_dspark-1.callgrind").exists()
+    assert not (out_dir / "base" / "host_stats_query_4k-1.callgrind").exists()
     assert (out_dir / "candidate" / "aged_cache_128_dspark-1.callgrind").exists()
 
-    # Candidate missing a required toggle symbol must fail immediately.
+    # Candidate missing a required toggle or metric symbol must fail immediately.
     bad_nm = tmp_path / "fake-nm-missing-candidate"
     _write_executable(
         bad_nm,
         """#!/bin/sh
 echo "0000000000001000 T tokenspeed::Scheduler::SubmitRequests(int)"
+echo "0000000000001010 T tokenspeed::Scheduler::NextExecutionPlan(int)"
+echo "0000000000001020 T tokenspeed::Scheduler::Advance(int)"
 """,
     )
     bad_exit = guard.main(

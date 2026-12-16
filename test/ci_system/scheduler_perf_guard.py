@@ -110,6 +110,13 @@ class InstructionCase:
     toggle_functions: tuple[str, ...]
     metrics: tuple[tuple[str, str | None], ...]
 
+    def required_symbols(self) -> tuple[str, ...]:
+        """Toggle and inclusive-metric function prefixes Callgrind must see."""
+        return (
+            *self.toggle_functions,
+            *(prefix for _, prefix in self.metrics if prefix is not None),
+        )
+
     def command(self, bin_dir: Path, samples: int) -> list[str]:
         if self.binary == FULL_CACHE:
             # POOL PAGE REQUEST BATCH HIT, then WARMUPS REPEATS MODE.
@@ -632,13 +639,13 @@ def parse_defined_code_symbols(nm_output: str) -> set[str]:
     return symbols
 
 
-def missing_toggle_functions(
-    defined_symbols: Sequence[str] | set[str], toggle_functions: Sequence[str]
+def missing_required_symbols(
+    defined_symbols: Sequence[str] | set[str], required_symbols: Sequence[str]
 ) -> list[str]:
-    """Return toggle function prefixes absent from a binary's defined symbols."""
+    """Return required function prefixes absent from a binary's defined symbols."""
     return [
         prefix
-        for prefix in toggle_functions
+        for prefix in required_symbols
         if not any(symbol.startswith(prefix) for symbol in defined_symbols)
     ]
 
@@ -672,26 +679,26 @@ def run_instructions(args: argparse.Namespace) -> int:
     for case in INSTRUCTION_CASES:
         if not _available(candidate_dir, case.binary):
             raise GuardError(f"candidate is missing {case.binary}")
-        missing = missing_toggle_functions(
+        missing = missing_required_symbols(
             defined_symbols("candidate", candidate_dir / case.binary),
-            case.toggle_functions,
+            case.required_symbols(),
         )
         if missing:
             raise GuardError(
-                f"candidate {case.binary} is missing toggle symbol(s): {', '.join(missing)}"
+                f"candidate {case.binary} is missing required symbol(s): {', '.join(missing)}"
             )
     results: dict[str, dict[str, dict[str, float]]] = {"base": {}, "candidate": {}}
     for side, bin_dir in (("base", base_dir), ("candidate", candidate_dir)):
         work = output / side
         work.mkdir(exist_ok=True)
         for case in INSTRUCTION_CASES:
-            # A base revision that predates a benchmark or its toggle wrapper
-            # has no compatible number for it.
+            # A base revision that predates a benchmark, toggle wrapper, or
+            # measured function name has no compatible number for it.
             if bin_dir is None or not _available(bin_dir, case.binary):
                 continue
-            if side == "base" and missing_toggle_functions(
+            if side == "base" and missing_required_symbols(
                 defined_symbols("base", bin_dir / case.binary),
-                case.toggle_functions,
+                case.required_symbols(),
             ):
                 continue
             results[side][case.name] = measure_instructions(
