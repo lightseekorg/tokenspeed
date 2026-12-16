@@ -59,6 +59,7 @@
 #include "scheduler/prefill_policy.h"
 #include "scheduler/request.h"
 #include "scheduler/types.h"
+#include "utils.h"
 
 namespace tokenspeed {
 
@@ -874,7 +875,7 @@ private:
                 const std::int64_t end =
                     static_cast<std::int64_t>(operation.extend_prefix_len) + operation.input_length;
                 build.kv_page_budget -=
-                    static_cast<std::int32_t>((end + config_.prefix_granularity - 1) / config_.prefix_granularity);
+                    static_cast<std::int32_t>(CeilDiv(end, std::int64_t{config_.prefix_granularity}));
             }
             build.pushed_prefill = true;
             build.prefilled.insert(&request);
