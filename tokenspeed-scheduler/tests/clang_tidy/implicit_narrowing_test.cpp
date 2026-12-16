@@ -58,6 +58,16 @@ void examples(Int64 s64, Uint64 u64, Size sz, Int32 s32, Uint32 u32, Uint8 b8, b
     // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-implicit-narrowing]
     from_s64 *= s64;
     // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-implicit-narrowing]
+    s32 += 1LL;
+    // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-implicit-narrowing]
+    s32 *= 2LL;
+    // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-implicit-narrowing]
+    s32 &= u64;
+    // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-implicit-narrowing]
+    s32 &= s64;
+    // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-implicit-narrowing]
+    s32 %= u64;
+    // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-implicit-narrowing]
     ASSIGN_NARROW(from_s64, s64);
     // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-implicit-narrowing]
     Int32 overflow_signed_const = 3000000000LL;
@@ -82,9 +92,11 @@ void examples(Int64 s64, Uint64 u64, Size sz, Int32 s32, Uint32 u32, Uint8 b8, b
     Int32 same_width_s = u32;
     Uint32 same_width_u = s32;
     Uint8 promoted_byte = flag ? b8 : 0;
-    s32 += 1LL;
-    s32 &= u64;
+    u32 &= u64;
+    u32 &= s64;
+    u32 %= u64;
+    u32 %= s64;
     s32 %= s64;
     (void)(checked + explicit_static + explicit_func + explicit_c + explicit_u + const_fit + const_u_fit +
-           const_u32_fit + same_width_s + same_width_u + promoted_byte + s32);
+           const_u32_fit + same_width_s + same_width_u + promoted_byte + s32 + u32);
 }

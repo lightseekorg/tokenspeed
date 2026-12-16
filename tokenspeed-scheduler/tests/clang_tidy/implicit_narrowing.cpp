@@ -45,6 +45,20 @@ bool constantFitsInTarget(const Expr* expr, QualType target, const ASTContext& c
     return !value->isNegative() && value->isIntN(target_bits);
 }
 
+bool compoundResultAlwaysFits(const CompoundAssignOperator* op, QualType lhs_type, QualType compute_type) {
+    if (op->getOpcode() == BO_AndAssign) {
+        // An unsigned LHS zero-extends, so masking can only clear bits; a signed
+        // LHS sign-extends negative values into the wider upper bits.
+        return lhs_type->isUnsignedIntegerType();
+    }
+    if (op->getOpcode() == BO_RemAssign) {
+        // C++ remainder keeps the dividend's sign and bounds |a % b| <= |a|,
+        // unless a signed LHS converts to an unsigned wider type.
+        return lhs_type->isUnsignedIntegerType() || compute_type->isSignedIntegerType();
+    }
+    return false;
+}
+
 class ImplicitNarrowingCheck final : public ClangTidyCheck {
 public:
     using ClangTidyCheck::ClangTidyCheck;
@@ -74,12 +88,11 @@ public:
 
         if (const auto* op =
                 dyn_cast_or_null<CompoundAssignOperator>(result.Nodes.getNodeAs<BinaryOperator>("binop"))) {
-            if (op->getOpcode() == BO_AndAssign || op->getOpcode() == BO_RemAssign) return;
             const QualType lhs_type = op->getType();
             const QualType compute_type = op->getComputationResultType();
             if (!isPlainInteger(lhs_type) || !isPlainInteger(compute_type)) return;
             if (context.getIntWidth(compute_type) <= 32 || context.getIntWidth(lhs_type) > 32) return;
-            if (constantFitsInTarget(op->getRHS(), lhs_type, context)) return;
+            if (compoundResultAlwaysFits(op, lhs_type, compute_type)) return;
             diag(op->getOperatorLoc(), "compound assignment implicitly narrows %0 to %1; validate the range explicitly")
                 << compute_type << lhs_type;
         }
