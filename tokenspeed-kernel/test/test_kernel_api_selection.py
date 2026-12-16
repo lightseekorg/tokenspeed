@@ -4779,7 +4779,8 @@ _KIMI_K3_MOE_TAIL = KimiK3MoeTailShape(
     "platform_fixture,change,layout",
     [
         ("mi350_platform", {}, "n16"),
-        ("mi350_platform", {"rows": 9}, None),
+        ("mi350_platform", {"rows": 16}, "n16"),
+        ("mi350_platform", {"rows": 17}, None),
         ("mi350_platform", {"tp_size": 4}, None),
         ("mi350_platform", {"weight_dtype": "unquant"}, None),
         ("h100_platform", {}, None),

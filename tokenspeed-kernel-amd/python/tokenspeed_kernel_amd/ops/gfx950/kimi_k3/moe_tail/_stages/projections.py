@@ -41,6 +41,7 @@ from tokenspeed_kernel_amd._triton import gl, gluon
 from tokenspeed_kernel_amd.ops.gfx950.kimi_k3.moe_tail._stages.common import (
     bf16_round,
     gemv_dot,
+    gemv_dot_part,
     gemv_loads_strided,
     gemv_reduce,
     put_pair,
@@ -131,8 +132,24 @@ def shared_gate_up(w_sgu, xbuf, xrdy, sgu, xl, red, group, tag, S: gl.constexpr,
     tid = thread_ids()
     poll_pairs(xrdy, (tid,), tag, tid < 56, "gpu", guard)
     gl.barrier()
-    rows_to_lds(xbuf, xl, 7168, S, 7168, 0, "gpu")
-    acc = gemv_dot(xl, weights, 7168, S, False)
+    if S > 8:
+        # Past 8 rows the rows' 7168 columns do not fit the LDS at once: they
+        # are staged and multiplied half at a time.
+        ML: gl.constexpr = gl.amd.AMDMFMALayout(
+            version=4,
+            instr_shape=[16, 16, 32],
+            transposed=False,
+            warps_per_cta=[8, 1, 1],
+        )
+        acc = gl.full([8, 16, 16], 0, gl.float32, ML)
+        rows_to_lds(xbuf, xl, 3584, S, 7168, 0, "gpu")
+        acc = gemv_dot_part(xl, weights, acc, 7168, S, 0, 28)
+        gl.barrier()
+        rows_to_lds(xbuf, xl, 3584, S, 7168, 3584, "gpu")
+        acc = gemv_dot_part(xl, weights, acc, 7168, S, 28, 56)
+    else:
+        rows_to_lds(xbuf, xl, 7168, S, 7168, 0, "gpu")
+        acc = gemv_dot(xl, weights, 7168, S, False)
     gemv_reduce(acc, red, S)
     token, pair = gl.minimum(tid // 8, S - 1), tid % 8
     lo = bf16_round(row_sum(red, pair * 2, token))
