@@ -301,7 +301,9 @@ def test_a_cuda_worker_starts_with_its_memory_on_its_node(
     with start(Mapping(rank=1, world_size=2)):
         bound = list(nodes)
     assert not nodes
-    assert bound == ([1] if mode == "bound" else [None])
+    # Without a CPU placement the launcher starts the worker with no start context.
+    expected = {"bound": [1], "off": [], "restricted": [], "amd": [None]}
+    assert bound == expected.get(mode, [None])
 
 
 @pytest.mark.parametrize("started_bound", [True, False])
