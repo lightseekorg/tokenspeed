@@ -117,10 +117,11 @@ sharing are unsupported. Use a matching `ts-host` build (protocol 4 or later).
 
 A KV-only pause keeps Host L2. Release `kv_cache` before or with `weights`.
 Every rank must drain outstanding copies and confirm it can clear the cache,
-including references held by suspended requests. A drain timeout leaves Host
-pages mapped. The private retraction snapshot pool stays allocated. Resume
-`weights` before or with `kv_cache` to re-pin empty L2 pages at their original
-addresses. A registration failure prevents a successful wake.
+including references held by suspended requests. The 30-second timeout for
+clearing references starts after all ranks have drained their requests. A
+timeout leaves Host pages mapped. The private retraction snapshot pool stays
+allocated. Resume `weights` before or with `kv_cache` to re-pin empty L2
+pages at their original addresses. A registration failure prevents a successful wake.
 
 With attention DP, every rank must stop admissions and drain before any rank
 releases memory. Send the release to every DP engine concurrently; a release

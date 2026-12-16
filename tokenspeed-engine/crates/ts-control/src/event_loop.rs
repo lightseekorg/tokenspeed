@@ -2968,11 +2968,6 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 self.peer.as_mut().expect("memory peer").pause_for_memory();
                 self.peer_release_deadline = Some(Instant::now() + MEMORY_CALL_TIMEOUT);
             }
-            if self.config.controls.release_host_cache_on_sleep
-                && tags.iter().any(|tag| tag == "weights")
-            {
-                self.host_release_deadline = Some(Instant::now() + MEMORY_CALL_TIMEOUT);
-            }
             self.controls.begin_release(tags);
             return Ok(true);
         }
@@ -3667,15 +3662,11 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         } else {
             false
         };
-        if let Some(deadline) = self.peer_release_deadline.or(self.host_release_deadline) {
+        if let Some(deadline) = self.peer_release_deadline {
             if !self.memory_all(Instant::now() < deadline)? {
                 self.cancel_memory_drain();
                 self.controls.cancel_memory_release(
-                    if self.config.controls.release_host_cache_on_sleep {
-                        "KV and Host cache did not drain before the timeout; Host remains mapped"
-                    } else {
-                        "KV and peer cache did not drain before the timeout; KV remains mapped"
-                    },
+                    "KV and peer cache did not drain before the timeout; KV remains mapped",
                 );
                 return Ok(());
             }
@@ -3723,6 +3714,20 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                     self.cancel_memory_drain();
                     self.controls.cancel_memory_release(&reason);
                     return Ok(());
+                }
+                // Running requests drain like a normal wait pause. Only bound
+                // the subsequent wait for cache pins to clear on every rank.
+                if clears_host {
+                    let deadline = *self
+                        .host_release_deadline
+                        .get_or_insert_with(|| Instant::now() + MEMORY_CALL_TIMEOUT);
+                    if !self.memory_all(Instant::now() < deadline)? {
+                        self.cancel_memory_drain();
+                        self.controls.cancel_memory_release(
+                            "KV and Host cache did not drain before the timeout; Host remains mapped",
+                        );
+                        return Ok(());
+                    }
                 }
                 if clears_kv {
                     let ready = if clears_host {

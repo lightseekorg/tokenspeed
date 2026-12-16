@@ -1198,10 +1198,11 @@ class DeviceHandle:
         )
 
         def operation() -> None:
-            for controller in controllers:
-                controller.release_storage(backup=backup)
+            # External weight backups may need the RAM occupied by Host KV.
             if self._host_cache_sleep is not None:
                 self._host_cache_sleep.release()
+            for controller in controllers:
+                controller.release_storage(backup=backup)
             adapter.pause(tag="weights")
 
         if self._weight_memory is None:
@@ -1217,11 +1218,12 @@ class DeviceHandle:
         )
 
         def operation() -> None:
-            if self._host_cache_sleep is not None:
-                self._host_cache_sleep.restore()
             adapter.resume(tag="weights")
             for controller in controllers:
                 controller.resume_storage(backup=backup)
+            # Re-pin only after the controllers have dropped their CPU backups.
+            if self._host_cache_sleep is not None:
+                self._host_cache_sleep.restore()
 
         if self._weight_memory is None:
             operation()

@@ -299,6 +299,22 @@ def test_host_cache_sleep_cli():
 
 
 @pytest.mark.usefixtures("argument_platform")
+def test_host_cache_sleep_rejects_encode_before_bootstrap():
+    from tokenspeed.runtime.utils.server_args import ServerArgs
+
+    with pytest.raises(ValueError, match="release-host-cache-on-sleep.*local Host L2"):
+        ServerArgs(
+            model="x",
+            device="cuda",
+            disaggregation_mode="encode",
+            enable_memory_saver=True,
+            weight_memory_policy="cpu_backup",
+            kvstore_host_register_chunk_size=1,
+            release_host_cache_on_sleep=True,
+        )
+
+
+@pytest.mark.usefixtures("argument_platform")
 @pytest.mark.parametrize(
     "override",
     [

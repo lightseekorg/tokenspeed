@@ -560,6 +560,12 @@ fn coordinated_nccl_memory_cycles_support_split_and_full_wake() {
 
 #[test]
 fn dp_memory_release_and_resume_wait_for_delayed_replicas() {
+    for host_sleep in [false, true] {
+        check_release_while_peer_decodes(host_sleep);
+    }
+}
+
+fn check_release_while_peer_decodes(host_sleep: bool) {
     let mut scripts = vec![vec![Vec::new(); 65]; 2];
     let release = |rid: &str, tags| {
         EngineRequest::Control(Box::new(ControlRequest::ReleaseMemoryOccupation(
@@ -587,7 +593,10 @@ fn dp_memory_release_and_resume_wait_for_delayed_replicas() {
     let ranks = run_memory_scripted(
         Layout::TpDp { tp: 2, dp: 2 },
         true,
-        Setup::default(),
+        Setup {
+            release_host_cache_on_sleep: host_sleep,
+            ..Setup::default()
+        },
         scripts,
     );
     assert_scripted_tokens(&ranks[0], "awake", 2);
