@@ -556,7 +556,9 @@ def test_attn_tp_route_slices_cover_each_replica_once(
 # and an idle replica beside a busy one.
 @pytest.mark.parametrize("replica_rows", [(3, 1), (1, 0), (0, 2)])
 @pytest.mark.parametrize("mega_moe", [False, True])
-@pytest.mark.parametrize("mode", ["eager", "tune", "warmup", "capture"])
+@pytest.mark.parametrize(
+    "mode", ["eager", "tune", "extend_tune", "warmup", "capture", "serial_capture"]
+)
 def test_attn_tp_ranks_route_each_row_once_and_return_replica_outputs(
     monkeypatch, replica_rows: tuple[int, int], mega_moe: bool, mode: str
 ) -> None:
@@ -581,15 +583,21 @@ def test_attn_tp_ranks_route_each_row_once_and_return_replica_outputs(
         yield fork
 
     fork = SimpleNamespace(
+        aux_stream=object(),
         scope=scope,
         branch=nullcontext,
         branch_after_main=nullcontext,
         join=lambda: None,
     )
+    graph_phase = mode in {"warmup", "capture", "serial_capture"}
+    monkeypatch.setattr(kimi_k3, "get_is_cuda_graph_phase", lambda: graph_phase)
     monkeypatch.setattr(
-        kimi_k3, "get_is_cuda_graph_phase", lambda: mode in {"warmup", "capture"}
+        kimi_k3, "get_is_capture_mode", lambda: mode in {"capture", "serial_capture"}
     )
-    monkeypatch.setattr(kimi_k3, "get_is_capture_mode", lambda: mode == "capture")
+    # HIP captures keep branches on the capturing stream.
+    monkeypatch.setattr(
+        kimi_k3, "graph_branches_overlap", lambda: mode != "serial_capture"
+    )
     for rank in range(len(counts)):
         dp_rank, tp_rank = divmod(rank, tp_size)
         mapping = Mapping(
@@ -647,6 +655,11 @@ def test_attn_tp_ranks_route_each_row_once_and_return_replica_outputs(
         up = Kimi3LatentProjection(2, 4, params_dtype=torch.float32, solution="torch")
         with torch.no_grad():
             up.weight.copy_(torch.eye(2).repeat(2, 1))
+        # Row counts of the standalone projections; fused add3 records none.
+        standalone_rows: list[int] = []
+        up.register_forward_hook(
+            lambda module, args, output: standalone_rows.append(args[0].shape[0])
+        )
         layer = SimpleNamespace(
             mapping=mapping,
             execution_plan=SimpleNamespace(
@@ -677,11 +690,26 @@ def test_attn_tp_ranks_route_each_row_once_and_return_replica_outputs(
         ctx = SimpleNamespace(
             collective_global_num_tokens=counts,
             global_num_tokens=None,
-            forward_mode=ForwardMode.DECODE,
+            forward_mode=(
+                ForwardMode.EXTEND if mode == "extend_tune" else ForwardMode.DECODE
+            ),
         )
 
-        with kernel_warmup(enabled=mode == "tune"):
+        with kernel_warmup(enabled=mode in {"tune", "extend_tune"}):
             result = KimiLinearMoE._forward_attn_dp(layer, hidden, hidden + 10, ctx)
+
+        # Only graphs whose branches overlap split the projection from add3;
+        # warmup tunes it for them, and an extend needs one row to do so.
+        own_rows = slices[tp_rank]
+        expected_rows = {
+            "eager": [],
+            "tune": [own_rows],
+            "extend_tune": [1],
+            "warmup": [own_rows],
+            "capture": [own_rows],
+            "serial_capture": [],
+        }[mode]
+        assert standalone_rows == (expected_rows if own_rows else [])
 
         # AttnRes may update the returned residual in place before the next
         # shared-expert reduce-scatter reuses the collective's storage.

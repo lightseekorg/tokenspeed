@@ -676,6 +676,9 @@ class MoELayer(torch.nn.Module):
                 num_local_experts=partition.count,
             )
 
+        # Declared for every layer; the bias-capable weight formats replace them.
+        self.register_parameter("w13_weight_bias", None)
+        self.register_parameter("w2_weight_bias", None)
         create_layer_weights(
             self._storage_spec,
             self,
@@ -850,6 +853,12 @@ class MoELayer(torch.nn.Module):
     def supports_defer_topk_reduce(self) -> bool:
         """Whether ``forward`` can leave the top-k slot rows to the caller."""
         return self.plan["supports_defer_topk_reduce"]
+
+    @property
+    def overlaps_shared_experts(self) -> bool:
+        """Whether a shared expert issued on an auxiliary stream before
+        ``forward`` runs hidden behind it, in every forward and graph."""
+        return self.plan["overlaps_shared_experts"]
 
     @property
     def supports_deferred_cuda_finalize(self) -> bool:

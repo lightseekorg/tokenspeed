@@ -42,8 +42,12 @@ from tokenspeed.runtime.layers.attention.backends.paged.write_locations import (
 from tokenspeed.runtime.utils.triton import triton
 
 
-@pytest.fixture(params=["cpu", "npu"])
+@pytest.fixture(params=["cpu", "cuda", "npu"])
 def device(request):
+    if request.param == "cuda":
+        if not torch.cuda.is_available():
+            pytest.skip("CUDA unavailable")
+        return torch.device("cuda:0")
     if request.param == "npu":
         pytest.importorskip("torch_npu")
         if not torch.npu.is_available():
@@ -98,7 +102,8 @@ def test_decode_write_locations_matches_slot_rule(device, width, window):
         expected[g, : bs * width] = torch.tensor(slots, dtype=torch.int64)
     torch.testing.assert_close(storage.cpu(), expected, rtol=0, atol=0)
 
-    if device.type == "npu":
+    interpret = device.type == "cpu" and os.getenv("TRITON_INTERPRET") == "1"
+    if device.type == "npu" or interpret:
         legacy = torch.full_like(locations, -7)
         _decode_locs_kernel[(len(page_sizes), triton.cdiv(bs * width, 128))](
             tables,
@@ -115,6 +120,24 @@ def test_decode_write_locations_matches_slot_rule(device, width, window):
             BLOCK=128,
         )
         torch.testing.assert_close(legacy.cpu(), locations.cpu(), rtol=0, atol=0)
+    if interpret:
+        tiled = torch.full_like(storage, -7)
+        _decode_locs_npu_kernel[(3,)](
+            tables,
+            sizes,
+            lengths,
+            tiled,
+            tables.stride(0),
+            tables.stride(1),
+            tables.shape[2],
+            tiled.stride(0),
+            len(page_sizes) * bs,
+            bs,
+            width,
+            width if window else 0,
+            BLOCK_TPR=min(128, triton.next_power_of_2(width)),
+        )
+        torch.testing.assert_close(tiled, expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize(
@@ -133,11 +156,10 @@ def test_empty_decode_keeps_output(device, write_locations):
     assert out.tolist() == [[-7] * 3, [-7] * 3]
 
 
-@pytest.mark.parametrize("device", ["npu"], indirect=True)
 @pytest.mark.parametrize(
     "write_locations", [decode_write_locations, window_write_locations]
 )
-def test_npu_decode_with_zero_page_columns(device, write_locations):
+def test_decode_with_zero_page_columns(device, write_locations):
     bs, width = 2, 129
     tables = torch.empty((2, bs, 0), dtype=torch.int32, device=device)
     page_sizes = torch.tensor([3, 64], dtype=torch.int32, device=device)
@@ -147,6 +169,24 @@ def test_npu_decode_with_zero_page_columns(device, write_locations):
     write_locations(tables, page_sizes, lengths, out, bs, width)
 
     assert out.tolist() == [[0] * (bs * width) + [-7] * 3] * 2
+
+
+@pytest.mark.parametrize("width", [1, 8])
+def test_decode_tail_with_wide_page_rows(device, width):
+    # One live row, no spare length entry. A 128-lane tail must not address
+    # the next request even when the row stride is large.
+    pages = 524288
+    tables = torch.full((2, 1, pages), -1, dtype=torch.int32, device=device)
+    tables[:, 0, 0] = 9
+    tables[:, 0, -1] = 7
+    sizes = torch.tensor([1, 3], dtype=torch.int32, device=device)
+    starts = torch.tensor([pages - 1], dtype=torch.int32, device=device)
+    out = torch.full((2, width + 3), -7, dtype=torch.int64, device=device)
+    window_write_locations(tables, sizes, starts, out, 1, width)
+    assert out.tolist() == [
+        [7] + [0] * (width - 1) + [-7] * 3,
+        [0] * width + [-7] * 3,
+    ]
 
 
 def test_npu_decode_reuses_compilation_within_token_bucket():

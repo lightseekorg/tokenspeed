@@ -115,6 +115,7 @@ jobs:
       - name: Lint scheduler Python and file starts
         run: |
           python -m ruff check tokenspeed-scheduler
+          python -m pytest -q tokenspeed-scheduler/tests/test_check_cpp_architecture.py
           python - <<'PY'
           import subprocess
           from pathlib import Path

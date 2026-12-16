@@ -133,7 +133,7 @@ def _layer(*, attention=torch.bfloat16, gated=True, dense=torch.bfloat16):
     def linear(dtype, **extra):
         return SimpleNamespace(weight=torch.empty(0, dtype=dtype), **extra)
 
-    def decode_projection_parts():
+    def input_projection_parts():
         # An MLA layer without the output gate may lack Q-LoRA, and then has
         # no fused projection to read.
         if not gated:
@@ -142,7 +142,7 @@ def _layer(*, attention=torch.bfloat16, gated=True, dense=torch.bfloat16):
 
     attn = SimpleNamespace(
         o_proj=linear(attention),
-        decode_projection_parts=decode_projection_parts,
+        input_projection_parts=input_projection_parts,
         qkv_parallel=None,
         output_parallel=None,
         use_output_gate=gated,

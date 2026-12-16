@@ -102,6 +102,7 @@ from tokenspeed.runtime.layers.attention.utils import (
     profile_available_cache_memory_bytes,
     reserve_cache_budget,
 )
+from tokenspeed.runtime.pd.host_peer import cache_arena_pool
 
 logger = logging.getLogger(__name__)
 
@@ -1639,7 +1640,7 @@ def create_attn_components(
         logging.DEBUG if probe_batch_rows is not None else logging.INFO,
         f"Cache resident: pp_rank={server_args.mapping.pp_rank}, "
         f"window={layer_ownership.resident_cache_window}, "
-        f"parent_bytes={spec.memory_plan.arena_bytes // (spec.memory_plan.num_lcm_blocks + 1)}, "
+        f"parent_bytes={sum(plane.bytes_per_lcm_block for plane in spec.memory_plan.planes)}, "
         f"parents={spec.memory_plan.num_lcm_blocks}, "
         f"local_limit={cache_setup.local_parent_limit}, "
         f"agreed_limit={cache_setup.agreed_parent_limit}, "
@@ -1661,6 +1662,12 @@ def create_attn_components(
         device=config.device,
         enable_memory_saver=enable_memory_saver,
         backup_device_kv=server_args.backup_device_kv,
+        device_pool=cache_arena_pool(
+            disaggregation_mode=server_args.disaggregation_mode,
+            ib_device=server_args.disaggregation_ib_device,
+            enable_memory_saver=enable_memory_saver,
+            device=config.device,
+        ),
     )
     backend, pool = _create_target_components(
         backend=reuse_target_backend,
