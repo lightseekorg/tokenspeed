@@ -19,7 +19,8 @@
 // SOFTWARE.
 
 // Copy-engine peer fetch. A worker thread per copy stream submits each layer's
-// copies with cudaMemcpyBatchAsync; the call blocks once the copy stream's
+// copies with cudaMemcpyBatchAsync or individual cudaMemcpyAsync calls on
+// older drivers. Submission blocks once the copy stream's
 // queue is full, so it runs off the forward thread. A layer goes in batches of
 // a fixed number of copies: the driver may hold a batch's copies until the call
 // returns, and with several batches the first ones copy while the rest are
@@ -50,7 +51,14 @@ using StreamValue64 = CUresult (*)(CUstream, CUdeviceptr, cuuint64_t, unsigned i
 struct DriverOps {
   StreamValue64 wait;
   StreamValue64 write;
+  bool batch_copy;
 };
+
+bool supports_batch_copy() {
+  int version = 0;
+  TVM_FFI_ICHECK(cudaDriverGetVersion(&version) == cudaSuccess);
+  return version >= 12080;
+}
 
 StreamValue64 entry_point(const char *symbol) {
   void *function = nullptr;
@@ -64,7 +72,7 @@ StreamValue64 entry_point(const char *symbol) {
 
 const DriverOps &driver() {
   static const DriverOps ops{entry_point("cuStreamWaitValue64"),
-                             entry_point("cuStreamWriteValue64")};
+                             entry_point("cuStreamWriteValue64"), supports_batch_copy()};
   return ops;
 }
 
@@ -153,6 +161,15 @@ private:
       const size_t copies = layer.size.size();
       for (size_t begin = 0; begin < copies; begin += job.batch_copies) {
         const size_t count = std::min(job.batch_copies, copies - begin);
+        if (!driver().batch_copy) {
+          for (size_t i = begin; i < begin + count; ++i) {
+            error = cudaMemcpyAsync(layer.dst[i], layer.src[i], layer.size[i],
+                                    cudaMemcpyDeviceToDevice, stream_);
+            if (error != cudaSuccess)
+              fail("cudaMemcpyAsync", error);
+          }
+          continue;
+        }
 #if CUDART_VERSION < 13000
         // CUDA 13 removed the per-copy failure index from this API.
         size_t failed_index = 0;
@@ -217,7 +234,12 @@ std::shared_ptr<Endpoint> endpoint(int64_t handle) {
 CUdeviceptr flag_address(TensorView flags, int64_t index) {
   TVM_FFI_ICHECK(flags.dtype().code == kDLInt && flags.dtype().bits == 64);
   TVM_FFI_ICHECK(index >= 0 && index < flags.numel());
-  return reinterpret_cast<CUdeviceptr>(static_cast<int64_t *>(flags.data_ptr()) + index);
+  void *base = flags.data_ptr();
+  if (flags.device().device_type != kDLCUDA) {
+    TVM_FFI_ICHECK(cudaHostGetDevicePointer(&base, flags.data_ptr(), 0) == cudaSuccess)
+        << "peer copy flags require mapped host memory";
+  }
+  return reinterpret_cast<CUdeviceptr>(static_cast<int64_t *>(base) + index);
 }
 
 void check_int64(TensorView t) {
@@ -331,6 +353,7 @@ void write_flag(TensorView flags, int64_t index, int64_t value, int64_t stream) 
   TVM_FFI_ICHECK(result == CUDA_SUCCESS) << "cuStreamWriteValue64 failed with error " << result;
 }
 
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(supports_batch_copy, supports_batch_copy);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(create_worker, create_worker);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(destroy_worker, destroy_worker);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(set_layer, set_layer);

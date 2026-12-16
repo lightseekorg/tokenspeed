@@ -87,16 +87,23 @@ def load_peer_copy_module():
     from tokenspeed_kernel.thirdparty.flashinfer.jit import build_cuda_module
 
     return build_cuda_module(
-        "tokenspeed_peer_copy_v5", [Path(__file__).with_name("peer_copy.cu")]
+        "tokenspeed_peer_copy_v6", [Path(__file__).with_name("peer_copy.cu")]
     )
 
 
 class SequenceFlags:
-    """Monotonic 64-bit counters in device memory, waited on and written by streams."""
+    """Monotonic 64-bit counters waited on and written by CUDA streams."""
 
     def __init__(self, count: int, device: torch.device) -> None:
         self._module = load_peer_copy_module()
-        self.values = torch.zeros(count, dtype=torch.int64, device=device)
+        # Older drivers reject stream memory operations on VMM-backed tensors
+        # from expandable segments and memory-saver pools.
+        if self._module.supports_batch_copy():
+            self.values = torch.zeros(count, dtype=torch.int64, device=device)
+        else:
+            self.values = torch.zeros(
+                count, dtype=torch.int64, device="cpu", pin_memory=True
+            )
 
     def wait(self, index: int, value: int, stream: torch.cuda.Stream) -> None:
         """Make ``stream`` wait until counter ``index`` reaches ``value``."""

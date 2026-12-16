@@ -32,8 +32,8 @@ from tokenspeed_kernel.platform import ArchVersion, current_platform
 from utils import is_nvidia
 
 needs_gpu = pytest.mark.skipif(
-    not is_nvidia() or current_platform().arch_version < ArchVersion(10, 0),
-    reason="DWDP copy-engine worker needs a Blackwell GPU with CUDA 13",
+    not is_nvidia() or current_platform().arch_version < ArchVersion(9, 0),
+    reason="The CUDA peer weight store requires Hopper or newer",
 )
 
 
@@ -87,6 +87,23 @@ def test_schedule_order_is_fixed_per_rank_and_differs_across_ranks():
     assert order(0) == order(0)
     assert sorted(order(0)) == list(range(1, 16))
     assert len({tuple(order(rank)) for rank in range(16)}) > 1
+
+
+@needs_gpu
+def test_sequence_flags_preserve_64_bit_values_across_resets():
+    device = torch.device("cuda", torch.cuda.current_device())
+    writer, reader = (torch.cuda.Stream(device=device) for _ in range(2))
+    flags = SequenceFlags(4, device)
+    for cycle in range(2):
+        # A resumed store reuses its counters after quiescing both streams.
+        flags.values.zero_()
+        torch.cuda.synchronize()
+        value = (1 << 40) + cycle
+        flags.write(3, value, writer)
+        flags.wait(3, value, reader)
+        flags.write(1, value + 1, reader)
+        reader.synchronize()
+        assert flags.values.tolist() == [0, value + 1, 0, value]
 
 
 @needs_gpu

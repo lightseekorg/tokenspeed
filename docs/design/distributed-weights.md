@@ -90,8 +90,8 @@ after all readers are enqueued, the layer records that its slot can be reused
 and starts the next layer's prefetch. Copies into a reused slot wait for the
 previous reader's release. This includes the final readers of a forward:
 the ordering is not reset at forward boundaries. Fetch completion and reader
-release are 64-bit sequence flags in device memory, written and waited on by
-streams. A flag wait is enqueued only after its write: a wait ahead of its
+release use 64-bit sequence flags written and waited on by CUDA streams.
+A flag wait is enqueued only after its write: a wait ahead of its
 producer blocks the GPU, and lazy module loading on any thread then deadlocks.
 
 Any side-stream weight reader must join the compute stream before release.
@@ -102,7 +102,12 @@ other weight owners, over a dedicated named process group; ordinary prefetch,
 acquire and release do not.
 
 A prefetch submits a layer's copy-engine copies on the store's copy stream.
-The worker supports the CUDA 12.8 and CUDA 13 batch-copy API signatures.
+With driver API 12.8 or newer, the worker uses device flags and batched
+copies. Older drivers lack batch submission and can reject stream waits
+and writes on virtual memory mappings used by expandable segments and
+memory-saver pools. On these drivers the worker uses mapped pinned host
+flags and submits individual asynchronous device copies on the same stream.
+Only the counters are host-backed. The weight data stays on the GPUs.
 The schedule splits each peer's bytes into chunks of 8 MB divided by the number
 of owners and takes one chunk from every peer per round, in a fixed per-rank
 random order. Submitting a layer's tens of thousands of copies blocks while
