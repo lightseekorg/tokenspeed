@@ -1668,7 +1668,6 @@ class LogitsProcessor(nn.Module):
         if self.logit_scale is not None and not self.final_logit_softcapping:
             logits.mul_(self.logit_scale)
 
-        gathered_full_vocab = self.tp_size == 1
         if local_dp_rows is not None:
             # Reassemble the vocabulary, then give both attention TP peers the
             # same DP slot. The slice is a view; no token rows are duplicated
@@ -1680,7 +1679,6 @@ class LogitsProcessor(nn.Module):
             else:
                 logits = logits.new_empty((0, logits.shape[1] * self.tp_size))
             logits = logits[local_dp_rows]
-            gathered_full_vocab = True
         elif lm_head_tp_row_counts is not None:
             # [T_full, V / W] -> [T_own, V]: this rank's rows with every
             # rank's vocab shard, in rank order like the plain all-gather.
@@ -1710,14 +1708,12 @@ class LogitsProcessor(nn.Module):
                     self.tp_group,
                     input_split_sizes=lm_head_tp_row_counts,
                 )
-            gathered_full_vocab = True
         elif dp_sampling and not self.dp_sampling_replicated_head:
             if self._logits_layout_executor is None:
                 raise RuntimeError(
                     "dp_sampling logits layout executor is not configured"
                 )
             logits = self._logits_layout_executor.swap_batch_vocab(logits, plan)
-            gathered_full_vocab = True
 
         elif not dp_sampling and self.tp_size > 1 and not self.skip_all_gather:
             if self.do_argmax and not require_full_vocab:
@@ -1737,9 +1733,8 @@ class LogitsProcessor(nn.Module):
             logits = self._gather_vocab_logits(
                 logits, lm_head, require_full_vocab=require_full_vocab
             )
-            gathered_full_vocab = True
 
-        if gathered_full_vocab and split_vocab:
+        if split_vocab and logits.shape[-1] == lm_head.num_embeddings_padded:
             logits = lm_head.unpad_gathered_logits(logits)
         logits = self._vocab_logits(logits[:, : self.config.vocab_size])
 

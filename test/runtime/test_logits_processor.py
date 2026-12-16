@@ -2126,7 +2126,7 @@ def test_sampled_rows_stay_sharded_when_the_vocabulary_ends_in_the_last_shard(
 ):
     """A head padded past the vocabulary keeps its sampled rows sharded while
     the padding stays inside the last shard; the shard selects from its real
-    columns only, and the sampler is asked about the narrowest one."""
+    columns only, and the sampler is asked about every distinct shard width."""
     from transformers import PretrainedConfig
 
     asked = []
@@ -2161,7 +2161,7 @@ def test_sampled_rows_stay_sharded_when_the_vocabulary_ends_in_the_last_shard(
             logits = torch.zeros(3, 4, dtype=torch.bfloat16)
             shards.append(processor.sampled_vocab_shard(logits, head).columns)
     if vocab > 4:
-        assert asked == [vocab - 4, vocab - 4]
+        assert asked == ([4] if vocab == 8 else [4, vocab - 4]) * 2
         assert shards == [4, vocab - 4]
 
 
@@ -2523,5 +2523,27 @@ def test_skip_all_gather_with_added_tokens_preserves_local_shard():
         )
         metadata = LogitsMetadata(forward_mode=ForwardMode.DECODE, query_shard=None)
         result = proc(None, hidden, head, metadata)
-        expected_local = (hidden @ head.weight.T).float()
+        expected_local = hidden @ head.weight.T
         torch.testing.assert_close(result.next_token_logits, expected_local)
+
+    # A replicated TP=1 head under a TP=2 processor still produces the full
+    # padded vocabulary and must unpad the base-vocabulary gap.
+    replicated_head = _make_sharded_vocab_heads(
+        weights, base, ParallelLMHead, tp_size=1
+    )[0]
+    replicated_proc = LogitsProcessor(
+        SimpleNamespace(vocab_size=vocab),
+        tp_rank=0,
+        tp_size=2,
+        tp_group=(0, 1),
+        attn_tp_size=2,
+        skip_all_gather=True,
+        dp_lm_head_tp=False,
+    )
+    replicated_result = replicated_proc(
+        None,
+        hidden,
+        replicated_head,
+        LogitsMetadata(forward_mode=ForwardMode.DECODE, query_shard=None),
+    )
+    torch.testing.assert_close(replicated_result.next_token_logits, hidden @ weights.T)
