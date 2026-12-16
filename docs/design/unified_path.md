@@ -2206,6 +2206,11 @@ DFlash uses the target's planned projection on each full padded shard, excludes
 padding from the local argmax and exchanges only the winners. This also applies
 to the initial candidates produced by a disaggregated prefill worker, which
 does not run speculative verification. Eager idle ranks join the same collectives.
+
+DSpark and Inkling2 walks supply precomputed base logits. They still project
+any added vocabulary with a separate matrix multiply. The batch-invariance
+guarantee for greedy DFlash does not cover those added logits.
+
 The target and drafter keep the same head storage, so no additional full head
 is retained when cache capacity is profiled. Persistent head-group walk and
 gather scratch use the memory saver's workspace region.

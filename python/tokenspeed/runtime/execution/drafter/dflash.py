@@ -1944,15 +1944,14 @@ class DFlash(BaseDrafter):
         all. Row ``k`` is verify column ``k``, which ``propose`` calls step
         ``k - 1`` (each step draws its own noise).
 
-        The rows go through the processor rather than a bare matmul, unlike the
-        greedy block: these logits ARE the target head's (``wire_target`` binds
-        the target's head and processor; a DFLASH draft has neither of its
-        own), so the scale and the softcap that standardize them are the
-        target's. The greedy block can skip both because a positive scale and
-        the monotone softcap leave the argmax where it is, but they move a
-        softmax, and a Muse Spark target's scale is 0.18. (DFlash2 instead
-        takes the scale and softcap of its candidate selector's own
-        projection, which the head monokernel bakes in.)
+        DFlash shares the target's head and logits processor. Sampling needs
+        the target's scale and softcap before softmax (Muse Spark scales by
+        0.18). Greedy argmax can use raw shard logits because a positive scale
+        and a monotone softcap preserve their order. In bitwise mode, greedy
+        DFlash also uses the processor's planned projection for shared heads.
+
+        DFlash2 uses its candidate selector's own scale and softcap, which
+        the head monokernel applies during projection.
         """
         bs = draft_hidden.shape[0]
         num_steps = self.spec_num_tokens - 1
