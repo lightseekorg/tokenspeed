@@ -68,7 +68,11 @@ used `torch==2.9.0+cpu`, `torch-npu==2.9.0+gitee1742b`, and
    The file at `$PIP_CONSTRAINT` contains one exact `==` version constraint for
    each of the three packages.
 
-3. From the root of one TokenSpeed checkout, build the runtime, kernels, and
+3. If you previously installed `torch-npu-memory-saver`, run
+   `python -m pip uninstall torch-npu-memory-saver` before installing the NPU
+   kernel. Both distributions provide the same `torch_npu_memory_saver` module.
+
+4. From the root of one TokenSpeed checkout, build the runtime, kernels, and
    native host. Use the matching SMG gateway to supply HTTP control. These
    commands target the older primary stack separately from the prepared
    model-CI environment. If your CANN `9.0.0` toolkit uses a different
@@ -95,12 +99,10 @@ used `torch==2.9.0+cpu`, `torch-npu==2.9.0+gitee1742b`, and
    Confirm that `verify_triton_ascend.py` exits successfully before you start
    the server.
 
-4. Install `torch-npu-memory-saver==0.1.7` (allocator ABI 5). The NPU
-   installation builds the PyPI source package against the active CANN toolkit.
-   CPython 3.12 and Linux AArch64 workers on the tested A2 CANN `9.0.0` stack
-   can instead install the
-   [prebuilt `torch-npu-memory-saver` wheel](https://github.com/yanlonghu/torch_npu_memory_saver/releases/tag/v0.1.7)
-   first.
+   The NPU kernel installs `tokenspeed-torch-memory-saver-npu==0.1.7.post20261203`
+   (allocator ABI 5) from PyPI and builds it against the active CANN toolkit.
+   To install Memory Saver separately, run
+   `python -m pip install tokenspeed-torch-memory-saver-npu`.
 
 5. Optional: To use expandable segments during ordinary prefill, set
    `PYTORCH_NPU_ALLOC_CONF=expandable_segments:True` before startup.
