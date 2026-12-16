@@ -44,10 +44,22 @@ runner = _load_runner()
 
 class SchedulerTidyRunnerTest(unittest.TestCase):
     def test_plugin_sources_and_fixtures_discovery(self) -> None:
-        sources = runner.plugin_sources()
-        fixtures = runner.fixture_files()
-        self.assertEqual([p.name for p in sources], ["ceil_div.cpp"])
-        self.assertEqual([p.name for p in fixtures], ["ceil_div_test.cpp"])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("foo.cpp", "foo_test.cpp", "bar.cpp", "common.h", "notes.md"):
+                (root / name).write_text("", encoding="utf-8")
+            self.assertEqual(
+                [p.name for p in runner.plugin_sources(root)],
+                ["bar.cpp", "foo.cpp"],
+            )
+            self.assertEqual(
+                [p.name for p in runner.fixture_files(root)],
+                ["foo_test.cpp"],
+            )
+            self.assertEqual(
+                [p.name for p in runner.plugin_headers(root)],
+                ["common.h"],
+            )
 
     def test_build_stamp_tracks_sources_headers_and_toolchain(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -134,9 +134,7 @@ def find_llvm_toolchain() -> LlvmToolchain:
 def plugin_sources(plugin_dir: Path = PLUGIN_DIR) -> list[Path]:
     """Return all C++ implementation files compiled into scheduler_tidy.so."""
     return sorted(
-        path
-        for path in plugin_dir.glob("*.cpp")
-        if not path.name.endswith("_test.cpp")
+        path for path in plugin_dir.glob("*.cpp") if not path.name.endswith("_test.cpp")
     )
 
 
@@ -278,7 +276,9 @@ def run_filecheck_tests(
 def collect_changed_files(base_ref: str, repo_root: Path = REPO_ROOT) -> list[Path]:
     """Return changed/untracked scheduler C++ files relative to merge-base(base_ref, HEAD)."""
     try:
-        merge_base = _run_capture(["git", "merge-base", base_ref, "HEAD"], cwd=repo_root)
+        merge_base = _run_capture(
+            ["git", "merge-base", base_ref, "HEAD"], cwd=repo_root
+        )
         diff_out = _run_capture(
             [
                 "git",
@@ -304,7 +304,9 @@ def collect_changed_files(base_ref: str, repo_root: Path = REPO_ROOT) -> list[Pa
         )
     except subprocess.CalledProcessError as exc:
         detail = exc.stderr.strip() or str(exc)
-        raise SystemExit(f"Failed to list changed files against {base_ref}: {detail}") from exc
+        raise SystemExit(
+            f"Failed to list changed files against {base_ref}: {detail}"
+        ) from exc
     candidates = sorted(
         {line for line in (*diff_out.splitlines(), *untracked_out.splitlines()) if line}
     )
