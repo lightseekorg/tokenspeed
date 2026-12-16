@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Kimi-K3 expert placement: 896 routed experts on 900 slots at EP20."""
+"""Kimi-K3 static expert placement with and without local DCP groups."""
 
 import os
 import sys
@@ -53,29 +53,30 @@ from tokenspeed.runtime.moe.expert_location import (  # noqa: E402
 _EXPERTS, _SLOTS, _EP, _LAYERS = 896, 900, 20, 4
 
 
-def _placement(ep_rank: int, device: str) -> ExpertLocationMetadata:
-    # Trivial placement, four GPUs per node: experts 0..3 sit on rank 0 (node
-    # 0) and again in slots 896..899 on rank 19 (node 4).
-    physical_to_logical = (torch.arange(_SLOTS) % _EXPERTS).repeat(_LAYERS, 1)
+def _placement(
+    ep_rank: int, device: str, ep_size: int, slots: int
+) -> ExpertLocationMetadata:
+    physical_to_logical = (torch.arange(slots) % _EXPERTS).repeat(_LAYERS, 1)
     return ExpertLocationMetadata.from_physical_to_logical_map(
         physical_to_logical.to(device),
         _EXPERTS,
-        ep_size=_EP,
+        ep_size=ep_size,
         ep_rank=ep_rank,
-        ep_rank_nodes=tuple(rank // 4 for rank in range(_EP)),
+        ep_rank_nodes=tuple(rank // 4 for rank in range(ep_size)),
     )
 
 
 @pytest.mark.parametrize(
-    "moe_backend,all2all_backend",
+    "moe_backend,all2all_backend,ep_size,slots,attn_tp",
     [
-        (MoeBackend.MEGA_MOE, All2AllBackend.NONE),
-        (MoeBackend.FLASHINFER_TRTLLM, All2AllBackend.FLASHINFER),
-        (MoeBackend.FLASHINFER_TRTLLM, All2AllBackend.AGRS),
+        (MoeBackend.MEGA_MOE, All2AllBackend.NONE, _EP, _SLOTS, 1),
+        (MoeBackend.MEGA_MOE, All2AllBackend.NONE, 48, 912, 4),
+        (MoeBackend.FLASHINFER_TRTLLM, All2AllBackend.FLASHINFER, _EP, _SLOTS, 1),
+        (MoeBackend.FLASHINFER_TRTLLM, All2AllBackend.AGRS, _EP, _SLOTS, 1),
     ],
 )
 def test_k3_moe_builds_physical_slots_and_a_static_router_map(
-    monkeypatch, moe_backend, all2all_backend
+    monkeypatch, moe_backend, all2all_backend, ep_size, slots, attn_tp
 ):
     class Experts(nn.Module):
         """Stands in for the routed experts, whose setup needs the EP group."""
@@ -109,7 +110,8 @@ def test_k3_moe_builds_physical_slots_and_a_static_router_map(
         "get_flashinfer_moe_alltoall",
         lambda **kwargs: transports.append(kwargs) or object(),
     )
-    set_global_expert_location_metadata(_placement(19, "cpu"))
+    rank = ep_size - 1
+    set_global_expert_location_metadata(_placement(rank, "cpu", ep_size, slots))
     try:
         layer = KimiLinearMoE(
             config=KimiLinearConfig(
@@ -121,10 +123,12 @@ def test_k3_moe_builds_physical_slots_and_a_static_router_map(
                 num_shared_experts=1,
             ),
             mapping=Mapping(
-                rank=19,
-                world_size=_EP,
-                attn_dp_size=_EP,
-                moe_ep_size=_EP,
+                rank=rank,
+                world_size=ep_size,
+                attn_dp_size=ep_size // attn_tp,
+                attn_tp_size=attn_tp,
+                attn_kvp_size=attn_tp,
+                moe_ep_size=ep_size,
                 nprocs_per_node=4,
             ),
             layer_index=3,
@@ -136,22 +140,24 @@ def test_k3_moe_builds_physical_slots_and_a_static_router_map(
         )
     finally:
         set_global_expert_location_metadata(None)
-    assert layer.experts.kwargs["num_experts"] == _SLOTS
+    assert layer.experts.kwargs["num_experts"] == slots
     assert layer.gate.weight.shape[0] == _EXPERTS
     # The all-to-all sends each route to the rank owning its slot.
     assert [t["num_experts"] for t in transports] == (
-        [_SLOTS] if all2all_backend is All2AllBackend.FLASHINFER else []
+        [slots] if all2all_backend is All2AllBackend.FLASHINFER else []
     )
-    # Rank 19 keeps experts 0..3 on its own replica slots.
+    # The final rank owns the replicas of the first logical experts.
     dispatch = layer.expert_dispatch_info.partial_logical_to_rank_dispatch_physical_map
-    assert dispatch[:5].tolist() == [896, 897, 898, 899, 4]
+    replicas = slots - _EXPERTS
+    assert dispatch[:replicas].tolist() == list(range(_EXPERTS, slots))
+    assert dispatch[replicas].item() == replicas
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="K3 routing runs on CUDA")
 @pytest.mark.parametrize("tokens", [3, 300])  # fused mapped kernel; gather after
 @pytest.mark.parametrize("ep_rank", [0, 19])
 def test_k3_router_selects_physical_slot_ids(tokens: int, ep_rank: int):
-    placement = _placement(ep_rank, "cuda")
+    placement = _placement(ep_rank, "cuda", _EP, _SLOTS)
     info = ExpertLocationDispatchInfo.init_new(
         layer_id=3,
         ep_dispatch_algorithm="static",

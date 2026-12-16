@@ -111,6 +111,30 @@ def draft_sample_workspace(
     )
 
 
+def prepare_draft_anchor(
+    table: torch.Tensor, anchors: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
+    """Copy the anchor tokens and gather their Markov embeddings.
+
+    Args:
+        table: Markov weights shaped ``[vocab, rank]``.
+        anchors: Strided anchor IDs shaped ``[batch]``.
+        out: First column of the proposal block. Negative padding IDs become
+            zero, but IDs beyond the Markov vocabulary are clamped only for lookup.
+
+    Returns:
+        A ``[batch, rank]`` tensor reused by subsequent sampled steps.
+    """
+    if table.device.type == "cpu":
+        out.copy_(anchors.clamp_min(0))
+        return table[out.long().clamp_max(table.shape[0] - 1)]
+    from tokenspeed_kernel.ops.sampling.triton.draft import gather_draft_embedding
+
+    latent = table.new_empty((anchors.numel(), table.shape[1]))
+    gather_draft_embedding(table, anchors, latent, anchor_out=out)
+    return latent
+
+
 def draft_sample_and_record(
     logits: torch.Tensor,
     slots: torch.Tensor,
@@ -129,6 +153,7 @@ def draft_sample_and_record(
     inverse_vocab_map: torch.Tensor | None,
     bias: torch.Tensor | None,
     out: torch.Tensor,
+    next_embedding: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Sample one proposal per row and record its FP32 distribution in place.
 
@@ -153,6 +178,8 @@ def draft_sample_and_record(
         bias: Optional additive logits bias, rounded to the logits dtype.
         out: Int32 or int64 ``[B]`` destination, or ``[B, S]`` for a block;
             both dimensions may be strided.
+        next_embedding: Optional ``([vocab, rank] table, [B, rank] destination)``
+            for a single step. Only the embedding lookup clamps the sampled ID.
 
     Returns:
         ``out``, with IDs in the draft vocabulary. Greedy rows record a point
@@ -163,6 +190,10 @@ def draft_sample_and_record(
     if bias is not None and bias.shape != logits.shape:
         raise ValueError("draft bias must have the same shape as logits")
     bs = logits.shape[-2]
+    if next_embedding is not None:
+        table, dest = next_embedding
+        if logits.ndim != 2 or dest.shape != (bs, table.shape[1]):
+            raise ValueError("next embedding requires one [rank] row per proposal")
     steps = 1 if logits.ndim == 2 else logits.shape[0]
     expected = (bs,) if logits.ndim == 2 else (bs, steps)
     if tuple(out.shape) != expected or slots.numel() != bs or write_slots.numel() != bs:
@@ -202,4 +233,5 @@ def draft_sample_and_record(
         inverse_vocab_map=inverse_vocab_map,
         bias=bias,
         out=out,
+        next_embedding=next_embedding,
     )

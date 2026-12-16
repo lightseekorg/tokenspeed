@@ -227,7 +227,10 @@ class GdnAttnBackend(CapacityPrefillBackend):
             "tree": self.draft_tree,
             "output_only": self.replay_ssm
             and not (
-                self.draft_tree and gdn_tree_verify_needs_node_states(verify_tokens)
+                self.draft_tree
+                and gdn_tree_verify_needs_node_states(
+                    verify_tokens, state_dtype=ssm_dtype, q_dtype=self.dtype
+                )
             ),
         }
         return VerifyKernelTraits(
