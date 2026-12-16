@@ -577,6 +577,8 @@ class Plane:
         self.failing = False
         self.completion_failing = False
         self.cumulative_probs = None
+        self.signal_handle = None
+        self.signals_forwards = False
 
     def note(self, name):
         self.calls.append((name, threading.get_ident()))
@@ -585,7 +587,7 @@ class Plane:
         return Guard(self)
 
     def set_signal_poller(self, handle):
-        pass
+        self.signal_handle = handle
 
     def check_device_health(self):
         if self.async_fault:
@@ -612,6 +614,13 @@ class Plane:
             raise TimeoutError("test did not release the held launch")
         if self.failing:
             raise RuntimeError("the launch failed")
+        if self.signals_forwards:
+            # As HostSignalEmitter.emit_forward_done would, with a copy that
+            # never lands.
+            try:
+                self.signal_handle.record_forward_signal(1)
+            except ValueError:
+                self.note("forward signal refused")
         return token
 
     def complete(self, launched):
@@ -1656,38 +1665,22 @@ fn a_pool_ranks_loads_run_and_are_acknowledged_in_the_host() {
     assert!(call("load").unwrap_err().contains("have stopped"));
 }
 
-/// Without the forward lane no forward signals its completion: the stall
-/// check never probes the device, and the forward still commits once the
-/// completion thread lands its results.
-#[test]
-fn a_forward_without_the_forward_lane_is_not_probed() {
+/// Runs one forward whose launch records its completion signal through the
+/// handle, as the Python emitter does, with a copy that never lands; then
+/// raises a device fault and waits past the stall interval. Returns the
+/// wait's result and whether the handle refused the signal.
+fn wait_on_a_stalled_signal(forward_lane: bool) -> (Result<bool, DataPlaneError>, bool) {
     use std::sync::atomic::AtomicU32;
 
     let (plane, mut scheduler) = plane();
     let words: [AtomicU32; 6] = std::array::from_fn(|_| AtomicU32::new(0));
-    let mut data_plane = start_with_forward_lane(&plane, false);
+    let mut data_plane = start_with_forward_lane(&plane, forward_lane);
     data_plane
         .signal_poller
         .register_host_buffer(words.as_ptr() as usize, 6)
         .unwrap();
     data_plane.signal_poller.set_health_probe_interval_ms(15);
-    // The Python emitter reads the decision from the handle.
-    let handle = Python::attach(|py| {
-        Py::new(
-            py,
-            crate::signal_poller::Handle::new(data_plane.signal_poller.clone()),
-        )
-        .unwrap()
-    });
-    let forward_lane = Python::attach(|py| {
-        handle
-            .bind(py)
-            .getattr("forward_lane")
-            .unwrap()
-            .extract::<bool>()
-            .unwrap()
-    });
-    assert!(!forward_lane);
+    Python::attach(|py| plane.setattr(py, "signals_forwards", true).unwrap());
 
     let completion = UnblockOnDrop::hold_completion(&plane, 100);
     let batch = batch();
@@ -1700,15 +1693,41 @@ fn a_forward_without_the_forward_lane_is_not_probed() {
         .unwrap()
         .unwrap();
     data_plane.ask(|reply| Op::Barrier { reply }).unwrap();
-    // A fault the probe would report stays unseen past the stall interval.
     Python::attach(|py| plane.setattr(py, "async_fault", true).unwrap());
     std::thread::sleep(Duration::from_millis(25));
-    assert!(!data_plane
-        .wait_for_completion(&forward, Duration::from_millis(2))
-        .unwrap());
-    Python::attach(|py| plane.setattr(py, "async_fault", false).unwrap());
-    drop(completion);
-    data_plane.complete(forward).unwrap();
+    let waited = data_plane.wait_for_completion(&forward, Duration::from_millis(2));
+    let refused = calls(&plane)
+        .iter()
+        .any(|(name, _)| name == "forward signal refused");
+    if waited.is_ok() {
+        Python::attach(|py| plane.setattr(py, "async_fault", false).unwrap());
+        drop(completion);
+        data_plane.complete(forward).unwrap();
+    }
+    (waited, refused)
+}
+
+/// With the forward lane on, a forward's stalled completion signal makes the
+/// stall check probe the device and report its fault. With the lane off the
+/// handle refuses the signal, the device is never probed, and the forward
+/// still commits once the completion thread lands its results.
+#[test]
+fn only_the_forward_lane_signals_forwards_for_the_stall_check() {
+    let (on, refused_on) = wait_on_a_stalled_signal(true);
+    assert!(!refused_on);
+    let err = on.unwrap_err();
+    assert!(
+        err.0.contains("async device illegal memory access"),
+        "{}",
+        err.0
+    );
+
+    let (off, refused_off) = wait_on_a_stalled_signal(false);
+    assert!(
+        refused_off,
+        "the handle refuses a forward signal without the lane"
+    );
+    assert!(!off.unwrap(), "no probe reports the fault without the lane");
 }
 
 fn assert_stalled_forward_error<T: std::fmt::Debug>(
