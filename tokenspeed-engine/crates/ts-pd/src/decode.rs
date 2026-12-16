@@ -1433,6 +1433,10 @@ impl DecodePeer {
     /// Start the transfer engine, register the cache, open the status
     /// socket and start the threads.
     pub fn start(config: DecodeConfig) -> Result<(Self, DecodeOutbox), StartError> {
+        crate::warn_if_shorter_than_reports(
+            "TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT",
+            config.waiting_timeout,
+        );
         let cancel_ack_timeout = config
             .retirement_timeout
             .unwrap_or(DEFAULT_CANCEL_ACK_TIMEOUT);

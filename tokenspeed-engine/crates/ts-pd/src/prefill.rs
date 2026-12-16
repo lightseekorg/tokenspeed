@@ -1911,6 +1911,10 @@ impl PrefillPeer {
     /// Start the transfer engine, register the cache, open the control
     /// socket, start the threads and register with the bootstrap server.
     pub fn start(config: PrefillConfig) -> Result<(Self, PrefillOutbox), StartError> {
+        crate::warn_if_shorter_than_reports(
+            "TOKENSPEED_DISAGGREGATION_BOOTSTRAP_TIMEOUT",
+            config.bootstrap_timeout,
+        );
         let starting;
         let (incoming, messages) = mpsc::channel();
         let transport = Transport::start(&config.peer, incoming)?;

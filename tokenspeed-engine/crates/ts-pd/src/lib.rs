@@ -134,8 +134,24 @@ const DESCRIPTOR_BATCH: usize = 4096;
 /// for admission, a Prefill rank its rooms still queued or computing. A wait
 /// restarts at each report, so the bootstrap and waiting timeouts bound a
 /// peer's silence rather than the length of its queue; they must stay well
-/// above this interval.
+/// above this interval (`warn_if_shorter_than_reports` warns at start when
+/// one does not).
 const PROGRESS_REPORT_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Warns when the wait `timeout` (named `setting`) is shorter than a few
+/// progress-report intervals: such a wait can expire on a healthy peer in the
+/// gap between two reports.
+fn warn_if_shorter_than_reports(setting: &str, timeout: Duration) {
+    if timeout < 3 * PROGRESS_REPORT_INTERVAL {
+        tracing::warn!(
+            setting,
+            ?timeout,
+            report_interval = ?PROGRESS_REPORT_INTERVAL,
+            "PD wait timeout is shorter than three progress reports; a healthy \
+             peer can time out between two reports"
+        );
+    }
+}
 
 /// A peer that failed to start.
 #[derive(Debug, thiserror::Error)]
