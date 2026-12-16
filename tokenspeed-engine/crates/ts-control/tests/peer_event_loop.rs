@@ -389,6 +389,10 @@ fn query_scheduler_pause() -> EngineRequest {
 struct DeviceHooks {
     peer_fence: Option<ts_control::peer::PeerFence>,
     memory: Option<Arc<MemoryProbe>>,
+    async_complete: bool,
+    complete_ready: Option<Arc<AtomicBool>>,
+    fail_complete_ready: Option<Arc<AtomicBool>>,
+    events: Option<Arc<StdMutex<Vec<String>>>>,
 }
 struct HookedDevice {
     gen: HashMap<String, i32>,
@@ -427,6 +431,12 @@ impl DataPlane for HookedDevice {
         let Some(b) = d.forward else {
             return Ok(None);
         };
+        if let Some(log) = &self.hooks.events {
+            let mut entries = log.lock().unwrap();
+            for rid in &b.request_ids {
+                entries.push(format!("execute:{rid}"));
+            }
+        }
         let mut res = ForwardResult::default();
         for rid in &b.request_ids {
             let g = self.gen.entry(rid.clone()).or_default();
@@ -436,6 +446,24 @@ impl DataPlane for HookedDevice {
         }
         res.output_logprobs = Some(vec![-1.0; res.output_tokens.len()]);
         Ok(Some(res))
+    }
+    fn supports_async_complete(&self) -> bool {
+        self.hooks.async_complete
+    }
+    fn is_complete_ready(&self, _: &ForwardResult) -> Result<bool, DataPlaneError> {
+        if self
+            .hooks
+            .fail_complete_ready
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            return Err(DataPlaneError("injected forward failure".into()));
+        }
+        Ok(self
+            .hooks
+            .complete_ready
+            .as_ref()
+            .is_none_or(|flag| flag.load(Ordering::Acquire)))
     }
     fn complete(&mut self, p: ForwardResult) -> Result<ForwardResult, DataPlaneError> {
         Ok(p)
@@ -450,6 +478,12 @@ impl DataPlane for HookedDevice {
         Ok(0)
     }
     fn release(&mut self, rids: &[String], _: Option<u64>) -> Result<(), DataPlaneError> {
+        if let Some(log) = &self.hooks.events {
+            let mut entries = log.lock().unwrap();
+            for r in rids {
+                entries.push(format!("release:{r}"));
+            }
+        }
         for r in rids {
             self.gen.remove(r);
         }
@@ -781,6 +815,7 @@ fn blocked_peer_read_case(remappable: bool) {
             Arc::new(DeviceHooks {
                 peer_fence: Some(peer.fence()),
                 memory: memory.clone(),
+                ..DeviceHooks::default()
             }),
             Some(peer),
             pd.map(|pd| Box::new(pd) as Box<dyn TransferPeer + Send>),
@@ -1018,6 +1053,7 @@ fn paired_memory_ranks(
                 Arc::new(DeviceHooks {
                     peer_fence: peer.as_ref().map(Peer::fence),
                     memory: Some(probe.clone()),
+                    ..DeviceHooks::default()
                 }),
                 peer,
                 None,
@@ -1334,6 +1370,7 @@ fn a_live_reader_rediscovers_the_holder_and_fences_reused_transport_addresses() 
             Arc::new(DeviceHooks {
                 peer_fence: Some(peer.fence()),
                 memory: Some(probe.clone()),
+                ..DeviceHooks::default()
             }),
             Some(peer),
             None,
@@ -1494,4 +1531,297 @@ fn a_live_reader_rediscovers_the_holder_and_fences_reused_transport_addresses() 
     for rank in [reader, holder_a, holder_b] {
         rank.thread.join().unwrap().unwrap();
     }
+}
+
+struct InstantPrefillTransfer {
+    incoming: mpsc::Receiver<Vec<PdEvent>>,
+    pending: Vec<PdEvent>,
+}
+
+impl TransferPeer for InstantPrefillTransfer {
+    fn register(&mut self, rid: &str, _: &BootstrapInfo) -> Result<(), PdError> {
+        self.pending.push(PdEvent::Bootstrapped(rid.to_owned()));
+        Ok(())
+    }
+    fn poll(&mut self, _: &mut Mesh, _: &Group) -> Result<Vec<PdEvent>, PdError> {
+        self.pending.extend(self.incoming.try_iter().flatten());
+        Ok(std::mem::take(&mut self.pending))
+    }
+    fn send_remote_decode(&mut self, rows: ts_pd::BatchRows) -> Result<(), PdError> {
+        for rid in rows.request_ids {
+            self.pending.push(PdEvent::Succeeded(rid));
+        }
+        Ok(())
+    }
+    fn record_usage(&mut self, _: &str, _: i64, _: Option<f64>, _: Option<&[u8]>) {}
+    fn cancel(&mut self, rid: &str) {
+        self.pending.push(PdEvent::Stopped(rid.to_owned()));
+    }
+    fn abort_room(&mut self, _: &str, _: u64) {}
+    fn has_in_flight(&self) -> bool {
+        !self.pending.is_empty()
+    }
+    fn has_room(&self, _: u64) -> bool {
+        false
+    }
+}
+
+fn add_pd_req(rid: &str, tokens: Vec<i32>, room: u64) -> EngineRequest {
+    let EngineRequest::Add(mut req) = add_req(rid, tokens, 1) else {
+        unreachable!()
+    };
+    req.bootstrap_host = Some("127.0.0.1".into());
+    req.bootstrap_port = Some(8998);
+    req.bootstrap_room = Some(room);
+    EngineRequest::Add(req)
+}
+
+#[test]
+fn async_complete_releases_finished_request_before_next_execute() {
+    let stop = Arc::new(AtomicBool::new(false));
+    let arena = Arena::new(200_000);
+    let pl = PeerListener::bind("127.0.0.1", 0).unwrap();
+    let name = format!("127.0.0.1:{}", pl.port());
+    let scheduler = Arc::new(Mutex::new(configured_peer_scheduler(
+        &name, 5_000_000, 1, "P",
+    )));
+    let layout = test_layout(4096, "local");
+    let mut peer = Peer::start(
+        peer_settings(&name),
+        0,
+        layout,
+        Some(pl),
+        scheduler.clone(),
+        PeerTransfers {
+            reader: Arc::new(arena),
+            pusher: Arc::new(NoPushes),
+        },
+        300_000,
+    )
+    .unwrap();
+    peer.start_versioned_progress(None).unwrap();
+
+    let fe = Arc::new(FrontendState::default());
+    let complete_ready = Arc::new(AtomicBool::new(false));
+    let events = Arc::new(StdMutex::new(Vec::<String>::new()));
+    let (pd_tx, pd_rx) = mpsc::channel();
+    let mesh = Listener::bind("127.0.0.1").unwrap();
+    let addr = format!("127.0.0.1:{}", mesh.port().unwrap());
+    let handle = spawn_rank(
+        0,
+        mesh,
+        vec![addr],
+        vec![0],
+        None,
+        scheduler,
+        Some(fe.clone()),
+        Arc::new(DeviceHooks {
+            peer_fence: Some(peer.fence()),
+            async_complete: true,
+            complete_ready: Some(complete_ready.clone()),
+            events: Some(events.clone()),
+            ..DeviceHooks::default()
+        }),
+        Some(peer),
+        Some(Box::new(InstantPrefillTransfer {
+            incoming: pd_rx,
+            pending: Vec::new(),
+        })),
+        1,
+        stop.clone(),
+    );
+
+    let wait_count = |count: usize| {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(5) {
+            if events.lock().unwrap().len() >= count {
+                return;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        panic!(
+            "timed out waiting for {count} events; got {:?}",
+            *events.lock().unwrap()
+        );
+    };
+
+    // Depth=1 allows two forwards in flight before saturation: a 300-token
+    // prompt (max_scheduled_tokens=256) dispatches two chunks of r1 while
+    // complete_ready is false.
+    fe.push(add_pd_req("r1", (1..=300).collect(), 1));
+    wait_count(2);
+
+    // While head forward is still not ready, r2 must wait behind the saturated
+    // depth-1 queue instead of dispatching a third forward.
+    fe.push(add_pd_req("r2", (301..=316).collect(), 2));
+    thread::sleep(Duration::from_millis(20));
+    assert!(
+        !events.lock().unwrap().iter().any(|e| e == "execute:r2"),
+        "r2 executed while queue was saturated and head forward was not ready"
+    );
+
+    // Fail and stop r1's transfer while its two chunks are still in flight so
+    // commit_ready finishes and releases r1 directly BEFORE plan_and_dispatch
+    // executes r2.
+    pd_tx
+        .send(vec![
+            PdEvent::Failed("r1".into()),
+            PdEvent::Stopped("r1".into()),
+        ])
+        .unwrap();
+    thread::sleep(Duration::from_millis(10));
+    complete_ready.store(true, Ordering::Release);
+    assert_eq!(fe.wait_finished("r1"), "abort");
+    assert_eq!(fe.wait_finished("r2"), "length");
+
+    let log = events.lock().unwrap().clone();
+    let release_r1 = log
+        .iter()
+        .position(|e| e == "release:r1")
+        .expect("r1 was released");
+    let execute_r2 = log
+        .iter()
+        .position(|e| e == "execute:r2")
+        .expect("r2 was executed");
+    assert!(
+        release_r1 < execute_r2,
+        "expected release:r1 before execute:r2, got {log:?}"
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    handle.join().unwrap().unwrap();
+}
+
+#[test]
+fn async_complete_propagates_forward_failure_without_hanging() {
+    let stop = Arc::new(AtomicBool::new(false));
+    let arena = Arena::new(200_000);
+    let pl = PeerListener::bind("127.0.0.1", 0).unwrap();
+    let name = format!("127.0.0.1:{}", pl.port());
+    let scheduler = Arc::new(Mutex::new(configured_peer_scheduler(
+        &name, 5_000_000, 1, "P",
+    )));
+    let layout = test_layout(4096, "local");
+    let mut peer = Peer::start(
+        peer_settings(&name),
+        0,
+        layout,
+        Some(pl),
+        scheduler.clone(),
+        PeerTransfers {
+            reader: Arc::new(arena),
+            pusher: Arc::new(NoPushes),
+        },
+        300_000,
+    )
+    .unwrap();
+    peer.start_versioned_progress(None).unwrap();
+
+    let fe = Arc::new(FrontendState::default());
+    let complete_ready = Arc::new(AtomicBool::new(false));
+    let fail_complete_ready = Arc::new(AtomicBool::new(false));
+    let events = Arc::new(StdMutex::new(Vec::<String>::new()));
+    let mesh = Listener::bind("127.0.0.1").unwrap();
+    let addr = format!("127.0.0.1:{}", mesh.port().unwrap());
+    let handle = spawn_rank(
+        0,
+        mesh,
+        vec![addr],
+        vec![0],
+        None,
+        scheduler,
+        Some(fe.clone()),
+        Arc::new(DeviceHooks {
+            peer_fence: Some(peer.fence()),
+            async_complete: true,
+            complete_ready: Some(complete_ready),
+            fail_complete_ready: Some(fail_complete_ready.clone()),
+            events: Some(events.clone()),
+            ..DeviceHooks::default()
+        }),
+        Some(peer),
+        Some(Box::new(InstantPrefillTransfer {
+            incoming: mpsc::channel().1,
+            pending: Vec::new(),
+        })),
+        1,
+        stop,
+    );
+
+    fe.push(add_pd_req("r-fail", (1..=16).collect(), 1));
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(5) {
+        if events.lock().unwrap().iter().any(|e| e == "execute:r-fail") {
+            break;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(events.lock().unwrap().iter().any(|e| e == "execute:r-fail"));
+
+    // Inject a forward-thread failure while the head forward is in flight;
+    // commit_ready must surface DataPlaneError immediately rather than hang.
+    fail_complete_ready.store(true, Ordering::Release);
+    let result = handle.join().unwrap();
+    assert!(
+        matches!(result, Err(LoopError::DataPlane(_))),
+        "expected LoopError::DataPlane, got {result:?}"
+    );
+}
+
+#[test]
+fn fused_peer_engine_keeps_blocking_commit_without_async_poll() {
+    let stop = Arc::new(AtomicBool::new(false));
+    let arena = Arena::new(200_000);
+    let pl = PeerListener::bind("127.0.0.1", 0).unwrap();
+    let name = format!("127.0.0.1:{}", pl.port());
+    let scheduler = Arc::new(Mutex::new(configured_peer_scheduler(
+        &name, 5_000_000, 1, "Fused",
+    )));
+    let layout = test_layout(4096, "local");
+    let mut peer = Peer::start(
+        peer_settings(&name),
+        0,
+        layout,
+        Some(pl),
+        scheduler.clone(),
+        PeerTransfers {
+            reader: Arc::new(arena),
+            pusher: Arc::new(NoPushes),
+        },
+        300_000,
+    )
+    .unwrap();
+    peer.start_versioned_progress(None).unwrap();
+
+    let fe = Arc::new(FrontendState::default());
+    // Leave complete_ready=false: a Fused peer engine must NOT enter
+    // async_complete polling, so r1 finishes immediately via blocking complete().
+    let complete_ready = Arc::new(AtomicBool::new(false));
+    let mesh = Listener::bind("127.0.0.1").unwrap();
+    let addr = format!("127.0.0.1:{}", mesh.port().unwrap());
+    let handle = spawn_rank(
+        0,
+        mesh,
+        vec![addr],
+        vec![0],
+        None,
+        scheduler,
+        Some(fe.clone()),
+        Arc::new(DeviceHooks {
+            peer_fence: Some(peer.fence()),
+            async_complete: true,
+            complete_ready: Some(complete_ready),
+            ..DeviceHooks::default()
+        }),
+        Some(peer),
+        None,
+        1,
+        stop.clone(),
+    );
+
+    fe.push(add_req("r-fused", (1..=16).collect(), 1));
+    assert_eq!(fe.wait_finished("r-fused"), "length");
+
+    stop.store(true, Ordering::Relaxed);
+    handle.join().unwrap().unwrap();
 }

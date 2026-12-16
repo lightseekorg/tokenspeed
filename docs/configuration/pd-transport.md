@@ -29,6 +29,30 @@ identity even if its transport IP and port are reused. The sender refreshes
 cached remote memory keys on address reuse without changing the public address
 used by EPD.
 
+<a id="registration-charge"></a>
+## Device memory the NICs register
+
+A Prefill or Decode rank registers its whole cache arena with its RDMA NICs.
+On amdgpu drivers without the KFD fix for pinned exports (Linux
+9131cc85d0de), a NIC that pins the dma-buf it registers, such as AMD Pollara
+`ionic`, is charged against the GPU's free memory on top of the allocation
+itself, so a rank that registered an ordinary arena could allocate nothing
+afterwards. At startup each RDMA rank asks `tokenspeed_kernel.rdma` whether
+registration on its device and `--disaggregation-ib-device` NICs is charged
+twice; AMD ranks probe it by registering a 64 MiB buffer. A charged rank
+allocates its arena's device regions from a pool of amdgpu GEM buffers
+(Mooncake's `HipGemAllocator`), which the driver charges once, so
+`--gpu-memory-utilization` keeps its usual value. This needs a Mooncake build
+that ships `HipGemAllocator` and registers its buffers through their own
+dma-buf; startup fails if the installed one does not. Each buffer is pinned at
+allocation through the first `--disaggregation-ib-device` NIC unless
+`MC_HIP_GEM_PIN_NIC` names another.
+
+The memory saver releases and resumes the arena at a fixed address through
+its own allocator, which cannot map GEM buffers: a charged rank refuses to
+start with `--enable-memory-saver`. Peer prefix sharing and EPD receive pools
+still register ordinary device memory.
+
 ## Decode receive capacity
 
 On a decode node, `--disaggregation-decode-extra-slots` adds shared resident
@@ -209,15 +233,19 @@ refused enqueue or unavailable connection. Retries do not extend the deadline.
 This wait is independent of the earlier receive timeout.
 
 `--disaggregation-retirement-timeout SECONDS` sets this wait on Decode
-(default: 60 seconds; must be positive). A room can retire when every target
+(default 60 seconds). The value must round to a nonzero duration in
+nanoseconds and be less than 2⁶⁴ seconds. A room can retire when every target
 acknowledges, or when this deadline expires. Decode ranks agree before reporting
 `Stopped`; the scheduler releases the request's KV after its remaining local
 forwards finish. A room that never advertised landing pages can retire locally.
+After retirement, each Decode rank retries cancellation for up to 60 more
+rounds per room, at most once per second, without retaining KV pages. It
+contacts only unacknowledged targets and stops early on full acknowledgment,
+a cache identity change, or loss of the Prefill node. Exhausting the retries
+does not prove remote writes have stopped. Use a fresh room for every request.
 
 The timeout affects only that receive. It does not stop the Decode engine or
-replace the shared registration. The old
-`--disaggregation-unsafe-retirement-on-timeout` option remains accepted for
-configuration compatibility and is no longer needed to enable this behavior.
+replace the shared registration.
 
 Timeout retirement logs `event=ts_decode_kv_timeout_release`, with missing
 targets and wait time. The replica leader increments

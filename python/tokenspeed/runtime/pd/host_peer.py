@@ -37,6 +37,11 @@ stream immediately and synchronizes those fences on its ordered worker before
 planning and sending manifests (``outbox.remote_stream_ready``). The outbox is
 an object the host provides; a sleep releases the cache's transfer registration
 through it and a wake restores it.
+
+The host registers the rank's whole cache arena with its transfer engine. On a
+device that charges an RDMA registration of ordinary device memory a second
+time (``tokenspeed_kernel.rdma``), the arena allocates its device regions from
+a pool whose buffers are charged once (``cache_arena_pool``).
 """
 
 from __future__ import annotations
@@ -49,7 +54,9 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+import torch
 from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.rdma import registrable_device_pool
 
 from tokenspeed.runtime.pd.topology import PDParallelTopology
 from tokenspeed.runtime.utils.env import envs
@@ -193,6 +200,59 @@ def mooncake_library() -> str:
             "build with the TokenSpeed C entry points"
         )
     return path
+
+
+def cache_arena_pool(
+    *,
+    disaggregation_mode: str,
+    ib_device: str | None,
+    enable_memory_saver: bool,
+    device: str,
+) -> torch.cuda.MemPool | None:
+    """The memory pool a rank's cache arena allocates its device regions from,
+    or None for the ordinary allocator.
+
+    A Prefill or Decode rank's host registers the whole arena with its RDMA
+    NICs. Where that registration charges ordinary device memory a second
+    time, the arena comes from a pool the NICs register at a single charge,
+    so the rank keeps its ``--gpu-memory-utilization`` budget.
+
+    Args:
+        disaggregation_mode: The rank's PD role (``--disaggregation-mode``).
+        ib_device: The RDMA devices it registers with, comma-separated; empty
+            or None for all (``--disaggregation-ib-device``).
+        enable_memory_saver: Whether the memory saver manages the arena.
+        device: The arena's device.
+
+    Returns:
+        A pool for this one arena, or None.
+
+    Raises:
+        ValueError: The pool is needed and the memory saver is enabled: the
+            saver releases and resumes the arena at a fixed address through
+            its own allocator, which cannot map the pool's buffers.
+    """
+    if (
+        disaggregation_mode not in ("prefill", "decode")
+        or mooncake_protocol() != "rdma"
+    ):
+        return None
+    target = torch.device(device)
+    index = (
+        target.index
+        if target.index is not None
+        else torch.get_device_module(target).current_device()
+    )
+    nics = [name for name in (ib_device or "").split(",") if name]
+    pool = registrable_device_pool(index, nics)
+    if pool is not None and enable_memory_saver:
+        raise ValueError(
+            f"--enable-memory-saver cannot serve a {disaggregation_mode} rank "
+            f"on {target}: RDMA registration of its ordinary device memory is "
+            "charged twice, so its cache arena must come from buffers the "
+            "memory saver cannot release and remap at a fixed address"
+        )
+    return pool
 
 
 class _HostPeer:

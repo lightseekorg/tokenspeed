@@ -749,6 +749,321 @@ fn coalesced_batch_decodes_cleanly_as_vllm_msgpack_and_reduces_event_count() {
     );
 }
 
+#[test]
+fn interleaved_three_tier_removed_wire_encoding_preserves_prefix_tree_equivalence() {
+    use ts_scheduler::KvEventView;
+
+    let store = |h: u64, parent: Option<u64>, medium: u8| KvEventView {
+        stored: true,
+        block_hashes: vec![h],
+        has_parent: parent.is_some(),
+        parent_block_hash: parent.unwrap_or(0),
+        token_ids: vec![(h * 2) as i32, (h * 2 + 1) as i32],
+        block_size: 2,
+        medium,
+    };
+    let remove = |hashes: Vec<u64>, medium: u8| KvEventView {
+        stored: false,
+        block_hashes: hashes,
+        has_parent: false,
+        parent_block_hash: 0,
+        token_ids: Vec::new(),
+        block_size: 0,
+        medium,
+    };
+
+    // Batch 1: populate 160 depths across Device(0), Host(1), and Disk(2).
+    let mut populate_views = Vec::with_capacity(160 * 3);
+    for depth in 0u64..160 {
+        let parent = (depth > 0).then_some(depth);
+        let h = depth + 1;
+        populate_views.push(store(h, parent, 0));
+        populate_views.push(store(h, parent, 1));
+        populate_views.push(store(h, parent, 2));
+    }
+    let populate_batch = KvEventBatch::from_events(&populate_views);
+
+    // Batch 2: multi-phase interleaved 3-tier Removed -> Stored -> Removed + empty barriers.
+    let mut evict_views = Vec::new();
+    evict_views.push(remove(Vec::new(), 1)); // leading empty barrier
+    for depth in (20u64..160).rev() {
+        let h = depth + 1;
+        evict_views.push(remove(vec![h], 2));
+        evict_views.push(remove(vec![h], 1));
+        evict_views.push(remove(vec![h], 0));
+    }
+    evict_views.push(remove(Vec::new(), 0)); // consecutive empty barriers
+    evict_views.push(remove(Vec::new(), 2));
+    // Re-store block 21 on Host in the middle to enforce phase boundary.
+    evict_views.push(store(21, Some(20), 1));
+    // Second Removed phase after Stored: interleaved Host/Disk removals + trailing empty barrier.
+    for depth in (10u64..20).rev() {
+        let h = depth + 1;
+        evict_views.push(remove(vec![h], 1));
+        evict_views.push(remove(vec![h], 2));
+    }
+    evict_views.push(remove(Vec::new(), 0));
+    let evict_batch = KvEventBatch::from_events(&evict_views);
+
+    // max_blocks = 0/1 must match raw encode_batch byte-for-byte.
+    assert_eq!(
+        encode_coalesced_batch(10.0, &evict_batch, 3, 0),
+        encode_batch(10.0, &evict_batch, 3)
+    );
+    assert_eq!(
+        encode_coalesced_batch(10.0, &evict_batch, 3, 1),
+        encode_batch(10.0, &evict_batch, 3)
+    );
+
+    let mut raw_tree = ReferencePrefixTree::default();
+    let mut coalesced_tree = ReferencePrefixTree::default();
+    for (step, batch) in [&populate_batch, &evict_batch].iter().enumerate() {
+        let raw_bytes = encode_batch(step as f64, batch, 3);
+        let coalesced_bytes =
+            encode_coalesced_batch(step as f64, batch, 3, DEFAULT_KV_EVENT_COALESCE_MAX_BLOCKS);
+        let (ts_raw, raw_events, dp_raw) = decode_wire_batch(&raw_bytes);
+        let (ts_coal, coal_events, dp_coal) = decode_wire_batch(&coalesced_bytes);
+        assert_eq!(ts_raw, ts_coal);
+        assert_eq!(dp_raw, dp_coal);
+        if step == 1 {
+            // Phase 1: 1 leading empty + 6 chunks (140 -> 128+12 per medium) + 2 middle empties
+            // + 1 Stored + Phase 2: 2 chunks (fixed Disk[10] before Host[10] even though Host
+            // appeared first in raw input) + 1 trailing empty = 13 events (down from 445 raw).
+            assert_eq!(raw_events.len(), 445);
+            assert_eq!(coal_events.len(), 13);
+            assert_eq!(
+                coal_events[1],
+                DecodedEvent::Removed {
+                    hashes: (33u64..=160).rev().collect(),
+                    medium: Some("DISK".to_owned()),
+                }
+            );
+            assert_eq!(
+                coal_events[2],
+                DecodedEvent::Removed {
+                    hashes: (21u64..=32).rev().collect(),
+                    medium: Some("DISK".to_owned()),
+                }
+            );
+            assert_eq!(
+                coal_events[10],
+                DecodedEvent::Removed {
+                    hashes: (11u64..=20).rev().collect(),
+                    medium: Some("DISK".to_owned()),
+                }
+            );
+            assert_eq!(
+                coal_events[11],
+                DecodedEvent::Removed {
+                    hashes: (11u64..=20).rev().collect(),
+                    medium: Some("CPU_PINNED".to_owned()),
+                }
+            );
+        }
+        raw_tree.apply_batch(&raw_events);
+        coalesced_tree.apply_batch(&coal_events);
+        assert_eq!(
+            raw_tree, coalesced_tree,
+            "3-tier prefix tree diverged at step {step}"
+        );
+    }
+}
+
+fn medium_rank(medium: &Option<String>) -> u8 {
+    match medium.as_deref() {
+        Some("DISK") => 0,
+        Some("CPU_PINNED") => 1,
+        None => 2,
+        other => panic!("unexpected wire medium: {other:?}"),
+    }
+}
+
+fn assert_removed_subsequence_and_fixed_order(
+    raw_events: &[DecodedEvent],
+    coal_events: &[DecodedEvent],
+    max_blocks: usize,
+) {
+    let extract_per_medium = |events: &[DecodedEvent]| -> [Vec<u64>; 3] {
+        let mut by_medium: [Vec<u64>; 3] = Default::default();
+        for ev in events {
+            if let DecodedEvent::Removed { hashes, medium } = ev {
+                by_medium[medium_rank(medium) as usize].extend_from_slice(hashes);
+            }
+        }
+        by_medium
+    };
+    // Within each full batch, every medium's flattened Removed hash sequence must match raw
+    // max_blocks=1 element-for-element.
+    assert_eq!(
+        extract_per_medium(coal_events),
+        extract_per_medium(raw_events)
+    );
+
+    // Also verify segment-by-segment (delimited by Stored or empty Removed barriers) fixed
+    // Disk -> Host -> Device order and chunk bounds.
+    let mut prev_rank: Option<u8> = None;
+    for ev in coal_events {
+        match ev {
+            DecodedEvent::Stored { .. } => {
+                prev_rank = None;
+            }
+            DecodedEvent::Removed { hashes, .. } if hashes.is_empty() => {
+                prev_rank = None;
+            }
+            DecodedEvent::Removed { hashes, medium } => {
+                assert!(
+                    hashes.len() <= max_blocks,
+                    "Removed chunk {} exceeded max_blocks {}",
+                    hashes.len(),
+                    max_blocks
+                );
+                let rank = medium_rank(medium);
+                if let Some(prev) = prev_rank {
+                    assert!(
+                        rank >= prev,
+                        "expected fixed Disk -> Host -> Device order within removal segment, saw rank {rank} after {prev}"
+                    );
+                }
+                prev_rank = Some(rank);
+            }
+        }
+    }
+}
+
+#[test]
+fn random_multi_tier_removed_property_preserves_subsequence_and_tree_equivalence() {
+    use std::collections::BTreeSet;
+    use ts_scheduler::KvEventView;
+
+    let mut rng: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut next_u64 = || {
+        rng = rng
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        rng
+    };
+
+    for trial in 0..64usize {
+        // Build a valid 3-tier tree of 40 depths across Device(0), Host(1), Disk(2).
+        let mut present: [BTreeSet<u64>; 3] = Default::default();
+        let mut init_views = Vec::new();
+        for depth in 0..40u64 {
+            let h = depth + 1;
+            let parent = (depth > 0).then_some(depth);
+            for medium in 0..3u8 {
+                init_views.push(KvEventView {
+                    stored: true,
+                    block_hashes: vec![h],
+                    has_parent: parent.is_some(),
+                    parent_block_hash: parent.unwrap_or(0),
+                    token_ids: vec![(h * 2) as i32, (h * 2 + 1) as i32],
+                    block_size: 2,
+                    medium,
+                });
+                present[medium as usize].insert(h);
+            }
+        }
+        let init_batch = KvEventBatch::from_events(&init_views);
+
+        // Build a randomized multi-phase batch with interleaved 3-tier removals,
+        // empty barriers, and re-stores.
+        let mut mut_views = Vec::new();
+        let phases = 2 + (next_u64() % 3) as usize;
+        for phase in 0..phases {
+            if phase % 2 == 0 {
+                // Removed phase: randomly interleave removals from available blocks + empty barriers.
+                let mut candidates: Vec<(u64, u8)> = Vec::new();
+                for m in 0..3u8 {
+                    let count = 2 + (next_u64() % 10) as usize;
+                    for &h in present[m as usize].iter().rev().take(count) {
+                        candidates.push((h, m));
+                    }
+                }
+                // Deterministic Fisher-Yates shuffle to stress arbitrary cross-medium interleaving.
+                for i in (1..candidates.len()).rev() {
+                    let j = (next_u64() as usize) % (i + 1);
+                    candidates.swap(i, j);
+                }
+                if next_u64() % 3 == 0 {
+                    mut_views.push(KvEventView {
+                        stored: false,
+                        block_hashes: Vec::new(),
+                        has_parent: false,
+                        parent_block_hash: 0,
+                        token_ids: Vec::new(),
+                        block_size: 0,
+                        medium: (next_u64() % 3) as u8,
+                    });
+                }
+                for (idx, (h, m)) in candidates.into_iter().enumerate() {
+                    if idx > 0 && next_u64() % 11 == 0 {
+                        mut_views.push(KvEventView {
+                            stored: false,
+                            block_hashes: Vec::new(),
+                            has_parent: false,
+                            parent_block_hash: 0,
+                            token_ids: Vec::new(),
+                            block_size: 0,
+                            medium: (next_u64() % 3) as u8,
+                        });
+                    }
+                    present[m as usize].remove(&h);
+                    mut_views.push(KvEventView {
+                        stored: false,
+                        block_hashes: vec![h],
+                        has_parent: false,
+                        parent_block_hash: 0,
+                        token_ids: Vec::new(),
+                        block_size: 0,
+                        medium: m,
+                    });
+                }
+            } else {
+                // Stored phase: re-store a valid root chain on a random tier.
+                let base = 1000 + (trial as u64) * 100 + (phase as u64) * 10;
+                let medium = (next_u64() % 3) as u8;
+                let len = 1 + (next_u64() % 4);
+                for k in 0..len {
+                    let h = base + k;
+                    present[medium as usize].insert(h);
+                    mut_views.push(KvEventView {
+                        stored: true,
+                        block_hashes: vec![h],
+                        has_parent: k > 0,
+                        parent_block_hash: if k > 0 { h - 1 } else { 0 },
+                        token_ids: vec![(h * 2) as i32, (h * 2 + 1) as i32],
+                        block_size: 2,
+                        medium,
+                    });
+                }
+            }
+        }
+        let mut_batch = KvEventBatch::from_events(&mut_views);
+
+        let (_, raw_init, _) = decode_wire_batch(&encode_batch(0.0, &init_batch, 0));
+        let (_, raw_mut, _) = decode_wire_batch(&encode_batch(1.0, &mut_batch, 0));
+        let mut raw_tree = ReferencePrefixTree::default();
+        raw_tree.apply_batch(&raw_init);
+        raw_tree.apply_batch(&raw_mut);
+
+        for max_blocks in [2usize, 3, 7, DEFAULT_KV_EVENT_COALESCE_MAX_BLOCKS] {
+            let (_, coal_init, _) =
+                decode_wire_batch(&encode_coalesced_batch(0.0, &init_batch, 0, max_blocks));
+            let (_, coal_mut, _) =
+                decode_wire_batch(&encode_coalesced_batch(1.0, &mut_batch, 0, max_blocks));
+            assert_removed_subsequence_and_fixed_order(&raw_mut, &coal_mut, max_blocks);
+
+            let mut coal_tree = ReferencePrefixTree::default();
+            coal_tree.apply_batch(&coal_init);
+            coal_tree.apply_batch(&coal_mut);
+            assert_eq!(
+                coal_tree, raw_tree,
+                "trial {trial} max_blocks={max_blocks}: tree diverged"
+            );
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum DecodedEvent {
     Stored {
@@ -894,22 +1209,41 @@ impl ReferencePrefixTree {
     }
 }
 
+fn init_scheduler_from_python(code: &str) -> ts_scheduler::Scheduler {
+    use std::{ffi::CString, sync::OnceLock};
+
+    use pyo3::{
+        prelude::*,
+        types::{PyDict, PyModule},
+    };
+    use ts_scheduler::Scheduler;
+
+    // Initialize Python and register the nanobind module once *before* acquiring the GIL
+    // on individual test threads so parallel tests never race or ABBA-deadlock on OnceLock+GIL.
+    static SCHED_MOD: OnceLock<Py<PyModule>> = OnceLock::new();
+    let module = SCHED_MOD.get_or_init(|| {
+        std::env::set_var("PYTHONHOME", env!("TS_CONTROL_TEST_PYTHONHOME"));
+        Python::initialize();
+        Python::attach(|py| ts_scheduler::python_module(py).unwrap().unbind())
+    });
+    Python::attach(|py| {
+        let globals = PyDict::new(py);
+        globals.set_item("ts", module.bind(py)).unwrap();
+        py.run(&CString::new(code).unwrap(), Some(&globals), None)
+            .unwrap();
+        Scheduler::from_python(&globals.get_item("result").unwrap().unwrap()).unwrap()
+    })
+}
+
 #[test]
 fn real_scheduler_kv_events_preserve_prefix_tree_equivalence() {
-    use std::{collections::BTreeSet, ffi::CString, sync::Once};
+    use std::collections::BTreeSet;
 
-    use pyo3::{prelude::*, types::PyDict};
     use ts_control::{
         output::{ForwardResult, OutputProcessor, RequestLogConfig, Role},
         request::RequestState,
     };
-    use ts_scheduler::{RequestSpec, Scheduler};
-
-    static START_PY: Once = Once::new();
-    START_PY.call_once(|| {
-        std::env::set_var("PYTHONHOME", env!("TS_CONTROL_TEST_PYTHONHOME"));
-        Python::initialize();
-    });
+    use ts_scheduler::RequestSpec;
 
     // Tight device page pool (24 pages x 4 tokens = 96 tokens) with chunked prefill
     // (max_scheduled_tokens = 24) forces real C++ KvEventPrefixView::ApplyMutations
@@ -938,14 +1272,7 @@ cfg.cache_groups = [ts.CacheGroupConfig(
 )]
 result = ts.Scheduler(cfg)
 "#;
-    let mut sched = Python::attach(|py| {
-        let globals = PyDict::new(py);
-        let module = ts_scheduler::python_module(py).unwrap();
-        globals.set_item("ts", module).unwrap();
-        py.run(&CString::new(code).unwrap(), Some(&globals), None)
-            .unwrap();
-        Scheduler::from_python(&globals.get_item("result").unwrap().unwrap()).unwrap()
-    });
+    let mut sched = init_scheduler_from_python(code);
 
     let mut processor = OutputProcessor::new(
         None,
@@ -1117,6 +1444,211 @@ result = ts.Scheduler(cfg)
     assert!(
         max_store_blocks > 1 && max_remove_blocks > 1,
         "expected multi-block stores and removals: max_store={max_store_blocks} max_remove={max_remove_blocks}"
+    );
+}
+
+#[test]
+fn real_scheduler_l2_kv_events_preserve_prefix_tree_equivalence() {
+    use std::collections::BTreeSet;
+
+    use ts_control::{
+        output::{ForwardResult, OutputProcessor, RequestLogConfig, Role},
+        request::RequestState,
+    };
+    use ts_scheduler::{CacheEvent, CacheEventKind, CacheOpKind, RequestSpec, StorageRound};
+
+    // Tight Device (16 pages) + Host L2 (10 pages, WriteBack) pools force real C++
+    // KvEventPrefixView::ApplyMutations to emit interleaved Device + Host Stores and Removals.
+    let code = r#"
+cfg = ts.SchedulerConfig()
+cfg.role = ts.SchedulerConfig.Role.Fused
+cfg.prefix_granularity = 4
+cfg.prefix_replay_tokens = 0
+cfg.max_scheduled_tokens = 24
+cfg.max_batch_size = 4
+cfg.max_resident_requests = 4
+cfg.num_device_pages = 16
+cfg.num_snapshot_pages = 1
+cfg.disable_l2_cache = False
+cfg.num_host_pages = 10
+cfg.host_group_packing = [1]
+cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteBack
+cfg.enable_l3_storage = False
+cfg.disable_prefix_cache = False
+cfg.enable_kv_cache_events = True
+cfg.overlap_schedule_depth = 0
+cfg.decode_input_tokens = 1
+cfg.cache_groups = [ts.CacheGroupConfig(
+    group_id="full_attention",
+    block_granularity=4,
+    total_pages=16,
+    attn_kind=ts.AttnKind.Full,
+)]
+result = ts.Scheduler(cfg)
+"#;
+    let mut sched = init_scheduler_from_python(code);
+
+    let mut processor = OutputProcessor::new(
+        None,
+        1,
+        None,
+        Role::Plain,
+        false,
+        RequestLogConfig {
+            is_reporting_rank: false,
+            include_finish_stats: false,
+        },
+        false,
+        None,
+    );
+
+    let mut rng: u64 = 0x1234_5678_9abc_def0;
+    let mut next_u64 = || {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+        rng
+    };
+    let shared_prefixes: Vec<Vec<i32>> = (0..4)
+        .map(|p| (0..12).map(|i| 3000 + p * 100 + i).collect())
+        .collect();
+
+    let mut pending_specs = Vec::new();
+    for req_idx in 0..48usize {
+        let mut tokens = Vec::new();
+        let choice = (next_u64() % 5) as usize;
+        if choice < shared_prefixes.len() {
+            let prefix_len = 4 * (1 + (next_u64() % 3) as usize);
+            tokens.extend_from_slice(&shared_prefixes[choice][..prefix_len]);
+        }
+        let extra = 8 + (next_u64() % 20) as usize;
+        for _ in 0..extra {
+            tokens.push((5000 + (next_u64() % 8000)) as i32);
+        }
+        let max_new = 1 + (next_u64() % 3) as i32;
+        let rid = format!("l2-req-{req_idx:04}");
+        let mut state = RequestState::new(
+            tokens.clone(),
+            i64::from(max_new),
+            BTreeSet::new(),
+            true,
+            None,
+            false,
+        );
+        processor.assign_admission(&mut state);
+        processor.register(rid.clone(), state, &ts_wire::SamplingParams::default());
+        pending_specs.push(RequestSpec {
+            admission_id: 0,
+            request_id: rid,
+            session_id: String::new(),
+            cache_group_id: String::new(),
+            shared_prefix_tokens: Vec::new(),
+            peer_holder: String::new(),
+            tokens,
+            max_new_tokens: max_new,
+            max_cached_prefix_tokens: i32::MAX,
+        });
+    }
+
+    let mut tree_raw = ReferencePrefixTree::default();
+    let mut tree_c128 = ReferencePrefixTree::default();
+    let mut tree_c3 = ReferencePrefixTree::default();
+    let mut dev_removes = 0usize;
+    let mut host_stores = 0usize;
+    let mut host_removes = 0usize;
+    let mut pending_acks: Vec<CacheEvent> = Vec::new();
+
+    let mut cursor = 0usize;
+    let mut round = 0usize;
+    while cursor < pending_specs.len() || !pending_acks.is_empty() || round < 320 {
+        if !pending_acks.is_empty() {
+            let acks = std::mem::take(&mut pending_acks);
+            sched.advance_head(&StorageRound::default(), &acks).unwrap();
+        }
+        if cursor < pending_specs.len() && round % 2 == 0 {
+            let take = (1 + (next_u64() % 2) as usize).min(pending_specs.len() - cursor);
+            sched
+                .submit_requests(&pending_specs[cursor..cursor + take])
+                .unwrap();
+            cursor += take;
+        }
+        let plan = sched.next_execution_plan(true, false);
+        pending_acks.extend(plan.cache_ops().into_iter().map(|op| CacheEvent {
+            kind: match op.kind {
+                CacheOpKind::WriteBack => CacheEventKind::WriteBackDone,
+                CacheOpKind::LoadBack => CacheEventKind::LoadBackDone,
+                CacheOpKind::SnapshotStore => CacheEventKind::SnapshotDone,
+                CacheOpKind::SnapshotRestore => CacheEventKind::RestoreDone,
+                _ => unreachable!("unexpected cache op kind in L2 kv_events test"),
+            },
+            op_id: op.op_id,
+        }));
+        let mut batches = plan.forward_batches();
+        let had_batch = !batches.is_empty();
+        if had_batch {
+            let batch = batches.pop().unwrap();
+            let n = batch.request_ids.len();
+            let out = ForwardResult {
+                output_tokens: vec![42; n],
+                output_lengths: vec![1; n],
+                ..ForwardResult::default()
+            };
+            let committed = processor.commit(&batch, None, &out).unwrap();
+            sched.advance(&committed.events).unwrap();
+        }
+        drop(plan);
+
+        let kv = sched.drain_kv_events();
+        if !kv.is_empty() {
+            let (_, raw_evs, _) = decode_wire_batch(&encode_batch(round as f64, &kv, 0));
+            let (_, c128_evs, _) = decode_wire_batch(&encode_coalesced_batch(
+                round as f64,
+                &kv,
+                0,
+                DEFAULT_KV_EVENT_COALESCE_MAX_BLOCKS,
+            ));
+            let (_, c3_evs, _) =
+                decode_wire_batch(&encode_coalesced_batch(round as f64, &kv, 0, 3));
+
+            assert_removed_subsequence_and_fixed_order(
+                &raw_evs,
+                &c128_evs,
+                DEFAULT_KV_EVENT_COALESCE_MAX_BLOCKS,
+            );
+            assert_removed_subsequence_and_fixed_order(&raw_evs, &c3_evs, 3);
+
+            for ev in &c128_evs {
+                match ev {
+                    DecodedEvent::Stored { hashes, medium, .. }
+                        if medium.as_deref() == Some("CPU_PINNED") =>
+                    {
+                        host_stores += hashes.len();
+                    }
+                    DecodedEvent::Removed { hashes, medium }
+                        if medium.as_deref() == Some("CPU_PINNED") =>
+                    {
+                        host_removes += hashes.len();
+                    }
+                    DecodedEvent::Removed { hashes, medium } if medium.is_none() => {
+                        dev_removes += hashes.len();
+                    }
+                    _ => {}
+                }
+            }
+
+            tree_raw.apply_batch(&raw_evs);
+            tree_c128.apply_batch(&c128_evs);
+            tree_c3.apply_batch(&c3_evs);
+            assert_eq!(tree_c128, tree_raw, "L2 round {round}: c128 diverged");
+            assert_eq!(tree_c3, tree_raw, "L2 round {round}: c3 diverged");
+        }
+        if cursor >= pending_specs.len() && pending_acks.is_empty() && !had_batch && kv.is_empty() {
+            break;
+        }
+        round += 1;
+    }
+
+    assert!(
+        dev_removes >= 10 && host_stores >= 10 && host_removes >= 5,
+        "expected real multi-tier Device+Host stores and evictions, got dev_removes={dev_removes}, host_stores={host_stores}, host_removes={host_removes}"
     );
 }
 

@@ -29,10 +29,10 @@ from __future__ import annotations
 
 import functools
 import math
-from pathlib import Path
 from typing import Tuple
 
 import torch
+from tokenspeed_kernel.thirdparty.cuda._prebuilt import load_prebuilt_library
 
 # Common scale presets — multiplying LSE by these brings it into log2 domain,
 # which is what the kernel uses internally (ex2.approx is the native PTX
@@ -43,15 +43,7 @@ LSE_LN = math.log2(math.e)  # ≈ 1.4426950408889634
 
 @functools.cache
 def _load_merge_state_module():
-    import tvm_ffi
-
-    so_path = Path(__file__).parent / "objs" / "merge_state" / "merge_state.so"
-    if not so_path.exists():
-        raise RuntimeError(
-            f"tokenspeed_kernel merge_state library not found at {so_path}. "
-            "Run: pip install -e tokenspeed_kernel/python/"
-        )
-    return tvm_ffi.load_module(str(so_path))
+    return load_prebuilt_library("merge_state")
 
 
 def merge_state(

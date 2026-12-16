@@ -127,13 +127,52 @@ std::int32_t Scheduler::cacheablePrefixTokens(const Request& request) const {
     return std::max(std::min(request.PrefillSize() - replay, request.MaxCachedPrefixTokens()), 0);
 }
 
+bool Scheduler::settleCompletedPrefetch(Request& request) {
+    auto* state = request.GetIf<fsm::Prefetching>();
+    if (state == nullptr) {
+        return false;
+    }
+    if (disk_transfers_ && state->lease.IssuedBy(*disk_transfers_)) {
+        const std::uint64_t operation = state->lease.OperationId();
+        if (!disk_transfers_->Completed(operation)) {
+            return false;
+        }
+        const auto deadline = storage_now_us_ + std::min(disk_transfers_->Config().ready_timeout_us,
+                                                         std::numeric_limits<std::int64_t>::max() - storage_now_us_);
+        spdlog::debug("[Disk] rid={} op_id={} prefetch read completed", request.Id(), operation);
+        request.Apply(fsm::FinishPrefetchEvent{deadline});
+        return true;
+    }
+    if (storage_transfers_ && state->lease.IssuedBy(*storage_transfers_)) {
+        const std::uint64_t operation = state->lease.OperationId();
+        if (!storage_transfers_->Completed(operation) || storage_transfers_->IsQuery(operation)) {
+            return false;
+        }
+        const auto deadline = storage_now_us_ + std::min(storage_transfers_->Config().ready_timeout_us,
+                                                         std::numeric_limits<std::int64_t>::max() - storage_now_us_);
+        spdlog::debug("[L3] rid={} op_id={} prefetch read completed", request.Id(), operation);
+        request.Apply(fsm::FinishPrefetchEvent{deadline});
+        return true;
+    }
+    return false;
+}
+
 void Scheduler::handleEvent(const cache::StorageTick& event) {
     if (event.now_us < storage_now_us_) throw std::invalid_argument("L3 control clock moved backwards");
     if (storage_transfers_) storage_transfers_->UpdatePressure(event.pressure);
     storage_now_us_ = event.now_us;
     storage_allowed_ = event.allow_storage;
     forward_allowed_ = event.allow_forward;
+}
+
+void Scheduler::reconcileStoragePrefetches() {
     for (const auto& request : requests_) {
+        // Settle already-completed Disk/L3 reads before checking wait_timeout_us
+        // so ticks arriving in the same Advance() batch as StorageDone/DiskDone
+        // (or during saturated rounds) cannot falsely expire finished I/O.
+        if (settleCompletedPrefetch(*request)) {
+            continue;
+        }
         const auto* prefetch = request->GetIf<fsm::Prefetching>();
         const auto* admission = request->AdmissionResourcesPtr();
         // A peer landing into Host keeps the peer clock (handleEvent(PeerTick)).
@@ -184,15 +223,10 @@ void Scheduler::prepareStorage(Request& request) {
     const auto& limits = storage_transfers_->Config();
     if (auto* state = request.GetIf<fsm::Prefetching>()) {
         if (!state->lease.IssuedBy(*storage_transfers_)) return;
-        const std::uint64_t operation = state->lease.OperationId();
-        if (storage_transfers_->Completed(operation) && !storage_transfers_->IsQuery(operation)) {
-            const auto deadline =
-                storage_now_us_ +
-                std::min(limits.ready_timeout_us, std::numeric_limits<std::int64_t>::max() - storage_now_us_);
-            spdlog::debug("[L3] rid={} op_id={} prefetch read completed", request.Id(), operation);
-            request.Apply(fsm::FinishPrefetchEvent{deadline});
+        if (settleCompletedPrefetch(request)) {
             return;
         }
+        const std::uint64_t operation = state->lease.OperationId();
         if (storage_now_us_ >= state->deadline_us) {
             expireStorage(request);
             return;

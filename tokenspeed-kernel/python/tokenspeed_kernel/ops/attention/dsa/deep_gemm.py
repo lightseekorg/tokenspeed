@@ -266,16 +266,19 @@ def _select_dcp_index_candidates(
     use_gvr = gvr_rows is not None
     deep_select = not use_gvr and _dcp_topk_supports_lengths(scores, topk)
     ragged_rows = None if use_gvr or deep_select else _dcp_ragged_rows(scores, topk)
-    index_candidates.mask_index_scores(
-        scores,
-        positions,
-        lengths,
-        causal_lens,
-        page_size,
-        initial_tokens,
-        local_tokens,
-        mask_tail=not (use_gvr or deep_select) and ragged_rows is None,
-    )
+    # Like non-DCP decode, GVR uses the row lengths and assumes finite
+    # visible logits. Only forced windows need to be marked with +inf.
+    if not use_gvr or initial_tokens or local_tokens:
+        index_candidates.mask_index_scores(
+            scores,
+            positions,
+            lengths,
+            causal_lens,
+            page_size,
+            initial_tokens,
+            local_tokens,
+            mask_tail=not (use_gvr or deep_select) and ragged_rows is None,
+        )
     values = None
     if use_gvr:
         # Each row's candidates are its [0, length) range. GVR's prefill plans
@@ -288,7 +291,7 @@ def _select_dcp_index_candidates(
         )
         gvr_prefill_topk(
             gvr_rows,
-            torch.zeros_like(row_ends),
+            _zero_row_starts(row_ends.numel(), row_ends.device),
             row_ends,
             max_row_keys=scores.shape[1],
             out=offsets,
@@ -396,6 +399,7 @@ _HAS_DEEP_GEMM = platform.is_hopper_plus and has_optional_package("deep_gemm")
 # an earlier buffer keep replaying from it.
 _unit_query_scales: dict[torch.device, list[torch.Tensor]] = {}
 _request_row_ids: dict[tuple[torch.device, int], list[torch.Tensor]] = {}
+_row_starts: dict[torch.device, list[torch.Tensor]] = {}
 
 
 def _grown_constant(
@@ -414,6 +418,15 @@ def _grown_constant(
         with persistent_workspace_region():
             buffers.append(make(size))
     return buffers[-1][:numel]
+
+
+def _zero_row_starts(rows: int, device: torch.device) -> torch.Tensor:
+    return _grown_constant(
+        _row_starts,
+        device,
+        rows,
+        lambda size: torch.zeros(size, dtype=torch.int32, device=device),
+    )
 
 
 def _query_scales(q_fp8: torch.Tensor) -> torch.Tensor | None:

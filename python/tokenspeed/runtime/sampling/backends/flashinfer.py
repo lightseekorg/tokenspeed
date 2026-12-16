@@ -360,6 +360,11 @@ class FlashInferSamplingBackend(SamplingBackend):
             seed=self._seed_pool,
         )
 
+    @property
+    def block_verify(self) -> bool:
+        """Whether verify checks sampled draft chains by block verification."""
+        return self._block_verify
+
     def _reset_slot(self, pool_idx: int, sp: SamplingParams) -> None:
         self._temperature_pool[pool_idx].fill_(float(sp.temperature))
         self._top_k_pool[pool_idx].fill_(int(sp.top_k))
