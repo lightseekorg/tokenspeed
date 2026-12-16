@@ -154,10 +154,10 @@ def _pad_index_heads(
 
 
 @functools.cache
-def _warmup_dcp_topk(capacity: int, device: torch.device) -> None:
+def _warmup_dcp_topk(capacity: int, device: torch.device, enable_pdl: bool) -> None:
     # Batch geometry can choose a different cluster during capture. Compile all
     # variants of this capacity on the first eager call, as the V4.1 indexer does.
-    _dcp_deep_select.warmup((capacity,), device)
+    _dcp_deep_select.warmup((capacity,), device, enable_pdl=enable_pdl)
 
 
 def _dcp_topk_supports_lengths(scores: torch.Tensor, topk: int) -> bool:
@@ -266,16 +266,19 @@ def _select_dcp_index_candidates(
     use_gvr = gvr_rows is not None
     deep_select = not use_gvr and _dcp_topk_supports_lengths(scores, topk)
     ragged_rows = None if use_gvr or deep_select else _dcp_ragged_rows(scores, topk)
-    index_candidates.mask_index_scores(
-        scores,
-        positions,
-        lengths,
-        causal_lens,
-        page_size,
-        initial_tokens,
-        local_tokens,
-        mask_tail=not (use_gvr or deep_select) and ragged_rows is None,
-    )
+    # Like non-DCP decode, GVR uses the row lengths and assumes finite
+    # visible logits. Only forced windows need to be marked with +inf.
+    if not use_gvr or initial_tokens or local_tokens:
+        index_candidates.mask_index_scores(
+            scores,
+            positions,
+            lengths,
+            causal_lens,
+            page_size,
+            initial_tokens,
+            local_tokens,
+            mask_tail=not (use_gvr or deep_select) and ragged_rows is None,
+        )
     values = None
     if use_gvr:
         # Each row's candidates are its [0, length) range. GVR's prefill plans
@@ -288,7 +291,7 @@ def _select_dcp_index_candidates(
         )
         gvr_prefill_topk(
             gvr_rows,
-            torch.zeros_like(row_ends),
+            _zero_row_starts(row_ends.numel(), row_ends.device),
             row_ends,
             max_row_keys=scores.shape[1],
             out=offsets,
@@ -296,7 +299,7 @@ def _select_dcp_index_candidates(
     elif deep_select:
         selector = _dcp_deep_select
         capacity = selector.capacity_for(topk)
-        _warmup_dcp_topk(capacity, scores.device)
+        _warmup_dcp_topk(capacity, scores.device, pdl_enabled())
         cluster_size = selector.choose_cluster_size(
             *scores.shape, capacity, platform.sm_count
         )
@@ -396,6 +399,7 @@ _HAS_DEEP_GEMM = platform.is_hopper_plus and has_optional_package("deep_gemm")
 # an earlier buffer keep replaying from it.
 _unit_query_scales: dict[torch.device, list[torch.Tensor]] = {}
 _request_row_ids: dict[tuple[torch.device, int], list[torch.Tensor]] = {}
+_row_starts: dict[torch.device, list[torch.Tensor]] = {}
 
 
 def _grown_constant(
@@ -414,6 +418,15 @@ def _grown_constant(
         with persistent_workspace_region():
             buffers.append(make(size))
     return buffers[-1][:numel]
+
+
+def _zero_row_starts(rows: int, device: torch.device) -> torch.Tensor:
+    return _grown_constant(
+        _row_starts,
+        device,
+        rows,
+        lambda size: torch.zeros(size, dtype=torch.int32, device=device),
+    )
 
 
 def _query_scales(q_fp8: torch.Tensor) -> torch.Tensor | None:
@@ -451,6 +464,26 @@ def _request_rows(
             )
         ),
     )
+
+
+def _logits_block_table(block_table: torch.Tensor, q_len_per_req: int) -> torch.Tensor:
+    """Read-only page rows for DeepGEMM's paged MQA scorer."""
+    if q_len_per_req == 1:
+        return block_table
+
+    # SM100PagedMQALogitsScheduler reads only the first row of each run
+    # of equal request IDs. Row r * q_len_per_req must address request r.
+    # The intervening rows overlap and must never be read independently.
+    requests, pages = block_table.shape
+    stride, remainder = divmod(block_table.stride(0), q_len_per_req)
+    if _MX_SCORING and not remainder and block_table.stride(1) == 1:
+        rows = requests * q_len_per_req
+        end = block_table.storage_offset() + (rows - 1) * stride + pages
+        if end * block_table.element_size() <= block_table.untyped_storage().nbytes():
+            return block_table.as_strided((rows, pages), (stride, 1))
+
+    # SM90 and callers without the padded backing storage need physical rows.
+    return block_table.repeat_interleave(q_len_per_req, dim=0).contiguous()
 
 
 # mxfp4 planes (DSV4.1's index rows, ``kvcache/triton.py``
@@ -679,13 +712,7 @@ if _HAS_DEEP_GEMM:
             device=device,
         )
 
-        # DeepGEMM takes per-token rows; repeated request IDs preserve KV reuse
-        # across a request's speculative queries in both the plan and scorer.
-        logits_block_table = (
-            block_table.repeat_interleave(q_len_per_req, dim=0).contiguous()
-            if q_len_per_req > 1
-            else block_table
-        )
+        logits_block_table = _logits_block_table(block_table, q_len_per_req)
         if deep_gemm.get_pdl() != pdl_enabled():
             deep_gemm.set_pdl(pdl_enabled())
         logits = deep_gemm.fp8_fp4_paged_mqa_logits(
@@ -1252,6 +1279,7 @@ if _HAS_DEEP_GEMM:
         causal_lens: torch.Tensor,
         *,
         page_size: int,
+        query_group_size: int,
         topk: int,
         initial_tokens: int,
         local_tokens: int,
@@ -1275,20 +1303,22 @@ if _HAS_DEEP_GEMM:
                 query_requests,
                 causal_lens,
                 page_size,
+                query_group_size=query_group_size,
             )
+            scoring_lengths = lengths.clamp_min(1)
+            plan = None
         else:
             # Compacted once per forward, shared by every tile and layer.
+            scoring_lengths = pages.scoring_lengths
+            plan = pages.scoring_plan
             pages, positions, lengths = pages.pages, pages.positions, pages.lengths
         if deep_gemm.get_pdl() != pdl_enabled():
             deep_gemm.set_pdl(pdl_enabled())
-        # DeepGEMM's scheduler requires nonempty work even when this rank
-        # owns no rows. Read the reserved null page for empty rows, then mask
-        # every dummy score using the original (zero) lengths below.
-        scoring_lengths = lengths.clamp_min(1)
-        rows = _request_rows(queries[0].shape[0], queries[0].device, 1)
-        plan = deep_gemm.get_paged_mqa_logits_metadata(
-            scoring_lengths, page_size, deep_gemm.get_num_sms(), indices=rows
-        )
+        rows = _request_rows(queries[0].shape[0], queries[0].device, query_group_size)
+        if plan is None:
+            plan = deep_gemm.get_paged_mqa_logits_metadata(
+                scoring_lengths, page_size, deep_gemm.get_num_sms(), indices=rows
+            )
         logits = deep_gemm.fp8_fp4_paged_mqa_logits(
             queries,
             index_k_cache,
@@ -1350,6 +1380,7 @@ if _HAS_DEEP_GEMM:
         *,
         logits_dtype: torch.dtype,
         page_size: int,
+        query_group_size: int,
         topk: int,
         softmax_scale: float,
         initial_tokens: int,
@@ -1376,6 +1407,7 @@ if _HAS_DEEP_GEMM:
             query_requests,
             causal_lens,
             page_size=page_size,
+            query_group_size=query_group_size,
             topk=topk,
             initial_tokens=initial_tokens,
             local_tokens=local_tokens,
@@ -1450,6 +1482,7 @@ if _HAS_DEEP_GEMM:
             query_requests,
             causal_lens,
             page_size=page_size,
+            query_group_size=query_group_size,
             topk=topk,
             initial_tokens=initial_tokens,
             local_tokens=local_tokens,

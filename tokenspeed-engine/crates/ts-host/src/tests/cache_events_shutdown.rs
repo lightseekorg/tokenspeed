@@ -121,6 +121,7 @@ class CpuConfig:
     pp_ranks: object = None
     dp_ranks: object = None
     collective_bind_host: str = '127.0.0.1'
+    cpu_collective_timeout_seconds: object = None
     in_flight_depth: int = 1
     vocab_size: int = 128
     eos_token_ids: tuple = ()
@@ -128,7 +129,6 @@ class CpuConfig:
     max_model_len: int = 256
     max_req_input_len: int = 128
     multimodal: bool = False
-    lm_head_tp_under_dp: bool = False
     stream_interval: int = 1
     spec_num_tokens: object = None
     ngram_context_len: int = 0
@@ -141,6 +141,8 @@ class CpuConfig:
     memory_saver: bool = False
     memory_regions: tuple = ()
     backup_device_kv: bool = False
+    release_host_cache_on_sleep: bool = False
+    release_snapshot_on_sleep: bool = False
     allow_reload_forward: bool = False
     l3: object = None
     disk: object = None
@@ -168,7 +170,6 @@ class CpuConfig:
     spec_num_steps: int = 0
     cache_state_group_ids: tuple = ()
     log_spec_accept_lengths: bool = False
-    finish_log: bool = False
     log_request_stats: bool = False
     otlp_traces_endpoint: object = None
     kv_events: bool = False
@@ -178,7 +179,10 @@ class CpuDevice:
     def __init__(self):
         self.stopped = False
     def control_thread_guard(self): return nullcontext()
+    def set_signal_poller(self, handle): pass
+    def check_device_health(self): pass
     def enter_forward_thread(self): pass
+    def enter_completion_thread(self): return nullcontext()
     def exit_forward_thread(self): pass
     def admit(self, rows): pass
     def execute(self, plan, dp, ngram, grammar, logprobs, history):

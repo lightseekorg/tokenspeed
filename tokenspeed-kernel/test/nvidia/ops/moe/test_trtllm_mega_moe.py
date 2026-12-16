@@ -257,7 +257,7 @@ def run_correctness(
     tokens = live_tokens if dist.get_rank() == 0 else max(1, live_tokens - 2)
     x, ids, weights = _inputs(tokens, w.num_experts, prequantized=prequantized)
 
-    def apply(inputs):
+    def apply(inputs, prepared=None):
         return moe_apply(
             plan,
             inputs,
@@ -273,16 +273,23 @@ def run_correctness(
             shared_input=None,
             shared_weight=None,
             shared_out=None,
+            routing_prepared=prepared,
             routing_staged=False,
         )
 
+    # Kimi quantizes into the prequantized runner's buffers before the stream join.
+    prepare = activation == "situ" and not prequantized
+
     def run():
+        if prepare:
+            staged = plan["prepare_mega_moe_inputs"](plan, w, x, ids, weights, capacity)
+            return apply(x, staged)
         return apply(x)
 
     from tokenspeed_kernel.thirdparty.cute_dsl.mega_moe.runner import get_runner
 
     external_inputs = x, ids, weights
-    runner = get_runner(plan, w, prequantized=prequantized)
+    runner = get_runner(plan, w, prequantized=prequantized or prepare)
     if not prequantized:
         # Reject each short routing tensor before any GPU staging reads it.
         for ids, weights in (
@@ -294,14 +301,16 @@ def run_correctness(
             ):
                 apply(x)
         x, ids, weights = external_inputs
-    if prequantized:
+    if prequantized or prepare:
         input_buffers = moe_prepare_input_buffers(plan, w)
         values_out, scales_out, ids_out, weights_out = input_buffers(tokens, capacity)
-        values_out.copy_(x[0])
-        scales_out[:tokens].copy_(x[1].view(torch.uint8))
+        if prequantized:
+            values_out.copy_(x[0])
+            scales_out[:tokens].copy_(x[1].view(torch.uint8))
+            x = values_out, scales_out[:tokens]
         ids_out.copy_(ids)
         weights_out.copy_(weights)
-        x, ids, weights = (values_out, scales_out[:tokens]), ids_out, weights_out
+        ids, weights = ids_out, weights_out
     # A cold tune must preserve real producer data while it profiles synthetic data.
     AutoTuner.get().clear_cache()
     expected = _reference(x, ids, weights, ref, capacity, activation)

@@ -15,14 +15,15 @@ thread's role and ownership:
 
 | Thread | Runs | Holds |
 | --- | --- | --- |
-| control (`ts-host` main) | `ts_control::event_loop::EventLoop`: the frontend wire, the collectives between ranks, the C++ scheduler, commit post-processing, control operations; the data plane's completion queries and, with a shared L2 pool, the round's blocking lookup at the pool's owner | the scheduler, every request's state, the collective mesh; the GIL only during a completion query |
+| control (`ts-host` main) | `ts_control::event_loop::EventLoop` handles the frontend wire, rank collectives, scheduling, commits, control operations, cache events and the blocking shared L2 admission lookup | the scheduler, every request's state and the collective mesh. It rarely takes the GIL during steady-state rounds: on CUDA/NPU with cache observations off, cache acknowledgments, replay retirements and EPD releases are polled via pinned host signal words. |
 | forward (`ts-forward`) | the Python `HostDataPlane`'s operations, one at a time in queue order: everything that touches CUDA | the `DeviceHandle`, behind it the executor, models, KV pools, CUDA graphs; takes the GIL per operation |
+| completion (`ts-complete`) | `HostDataPlane.complete` (`results.sync()` and result extraction) for launched forwards in FIFO order | binds the rank's CUDA device, takes the GIL only while syncing/extracting completed results, and signals `ts-host` when a forward is ready to commit |
 
 Peripheral threads stay off the round: the wire's Tokio runtime
 (`ts_control::transport`, which also encodes each round's outputs), the PD
 transfer peer's workers (`ts-pd`), the grammar compilers, the KV event
 publisher, the expert-rebalance solver. With a shared L2 pool, so do the
-pool client's threads (its writes, its notices, its loads' reads).
+pool client's threads (provisional lookups, writes, notices and reads for loads).
 
 Request traces use a bounded, lossy background queue. Plugins register a provider
 with `register_trace_provider`, selected explicitly by `--trace-provider NAME`.
@@ -58,6 +59,18 @@ idle forward when another has one. A stop request rides those collectives, so
 every rank stops after the same round; a frontend that is gone (its input
 socket closed, which does not reconnect) stops the engine the same way. One
 rank is the same path with groups of one.
+
+`--cpu-collective-timeout-seconds` optionally bounds an active Rust CPU
+collective by one budget shared by all sends, frames and peer replies. The
+connection handshake keeps its separate deadline. Expiry shuts down the mesh
+and makes it unusable, so late frames cannot satisfy another operation; the
+rank reports failure and the launcher retires the engine. Set a budget that
+covers legitimate rank skew, including weight and memory operations. It is
+disabled by default. Completion decision broadcasts use this budget.
+Round-head input broadcasts and report all-gathers have no deadline,
+even when the reports travel separately. Shutdown still interrupts them.
+This bounds CPU transport waits, not device kernels or Python model calls;
+external engine/control supervision remains necessary for those hangs.
 
 The launcher (`entrypoints/engine.py`) starts the ranks through
 `start_rust_host`, whatever the deployment: `ts serve` (SMG's gateway on its
@@ -158,6 +171,39 @@ misaligned output; older peers can omit the frame only for ordinary requests.
 
 ## Request identity and submission failures
 
+### Local image payloads
+
+A Linux scheduler without pipeline parallelism advertises `image_shm_claim`.
+A frontend sharing its POSIX shared memory mount can send an image as a
+`feature_shm` handle under the reserved `tsimg_v1_` prefix. The sender owns
+that name through the request attempt. Completion of a ZMQ send alone gives
+no guarantee the engine has opened the file.
+
+The receiver never unlinks the producer name. The producer keeps the
+contents immutable until the end of the attempt and removes its own name
+on completion or cancellation. Before relaying a round, the frontend rank
+takes one link per distinct producer name within each Add. Repeated items
+in that Add share the link. Separate Adds own separate links, even when
+they refer to the same source or have duplicate request ids.
+
+Each reference must describe a nonempty regular file with exactly the byte
+count implied by its shape and torch dtype. The frontend rank refuses the
+individual Add if the count is invalid, the source has disappeared, or the
+engine did not advertise the protocol. It releases any partial claims and
+relays the refusal to every replica member. Handles outside the reserved
+prefix keep their existing ownership.
+
+An admitted request carries its claim through the forward queue. Once
+the attention group has opened the segments, the data plane's existing
+multimodal consume and release operations own cleanup. Separate pipeline
+groups lack this common attachment point. They keep the ordinary wire payload.
+
+A forced process kill before attachment can leave an engine link in
+`/dev/shm` because no destructor runs. Account for these links when reusing
+a shared memory mount across engine restarts.
+
+### Request ids
+
 The wire identifies a request and its output stream by `rid` alone. A new
 request, including a retry after abort, should use a fresh id. Before ingress
 can publish a refusal or register data-plane state, the loop discards repeated
@@ -222,7 +268,13 @@ round, grammar queue, EPD staging, or pause withholding) or tracked by
 only replica-identical loop state, never worker-thread state such as a prefill
 peer's cancellation tombstones, so every replica member makes the same decision;
 reusing a previously failed or cancelled room after retirement still fails in
-the prefill peer under its tombstone contract. `TransferPeer::register` enforces
+the prefill peer under its tombstone contract. If any Decode rank still has a
+cancellation retry record when a new request registers, the first replica poll
+rejects the new request with a bootstrap failure (409) and reports it stopped.
+Decode starts the route lookup and connection only after that poll agrees to
+connect. Cancellation before the first poll also prevents a connection.
+No landing pages were admitted and the old cancellation continues independently.
+`TransferPeer::register` enforces
 the same uniqueness invariant at the peer boundary, and `abort_room` ignores
 rooms owned by another active request.
 
@@ -266,27 +318,33 @@ implements over the Python `HostDataPlane` (`engine/rust_host.py`): every
 operation that issues or orders device work, or changes the data plane's
 state, is queued for the forward thread, and fire-and-forget unless the loop
 needs its answer (a DP idle forward, the low-rate control operations), so a
-slow forward thread delays nothing but its own queue. The completion
-queries — a launched forward's results and the cache acknowledgments — read
-what landed and touch no stream, and the control thread calls them itself,
-taking the GIL for the call. If the queries were queued,
-the round head would wait for every forward still being launched. A commit
-waits for the forward thread to have launched its forward, then on the
-forward's copy event, which releases the GIL while it waits. Taking the GIL
-can wait for the forward thread's Python, up to the interpreter's switch
-interval; its launches and NCCL waits release it. A round with nothing for
+slow forward thread delays nothing but its own queue. Forward completion —
+waiting on the launched forward's copy event (`results.sync()`) and extracting
+its results — runs on the dedicated `ts-complete` thread in FIFO order rather
+than blocking the control thread. Once `ts-forward` launches a forward, it hands
+the launched handle to `ts-complete`, which waits on the copy event (releasing
+the GIL while waiting), extracts `ForwardResult`, and notifies the control
+thread through `DataPlane::wait_for_completion` / `DataPlane::complete`. Cache
+acknowledgments (`poll_cache_events`) read what landed without touching a stream
+and remain on the control thread. A round with nothing for
 the device (no batch, no cache op, no remote prefill: `plan.needs_device()`)
 queues nothing: a loop waiting on a transfer would otherwise hand the forward
 thread an empty plan per round, each costing a turn of the GIL.
 
+On CUDA and NPU, a pending forward signal that has stopped advancing for
+two seconds triggers a nonblocking stream health check. The same check
+covers forward polling, Peer Prefill readiness and a rank waiting for its
+local result during a blocking commit. A healthy long forward keeps running.
+Once the device signals completion, waiting for host result extraction
+does not trigger a device probe.
+
 With a shared L2 pool the control thread also calls the pool's client
 (`RankClient`, `ts-control/src/shared_l2/client.rs`), which is Rust like the
-L3 executor: no call takes the GIL or touches a stream. The lookup sends one
-request to the pool's owner and waits for the reply; the other calls hand
-work to the client's threads and read what they finished or where they
-failed: the poll once at the head of every round, the failure check once
-when a forward has landed. A load from the pool is the forward thread's to
-hand over, like a Host L2 load (through the shared L2 handle,
+L3 executor: no call takes the GIL or touches a stream. Only the admission
+lookup waits on the control thread for the owner's reply. Control polls
+the client at the round head and while servicing inputs during a forward.
+It checks for failures again when the forward lands. The forward thread
+hands off a load from the pool like a Host L2 load (through the shared L2 handle,
 `SharedL2Handle.submit_load`, which only queues it for the client's
 loader), and its acknowledgment comes back through the data plane's cache
 poll, which on a pool rank reads the loader's finished loads in the host and
@@ -488,7 +546,7 @@ Consequences:
   behind them runs. A new blocking operation on the per-round path is a bug.
   One is registered here: with a shared L2 pool, a round makes one blocking
   lookup request before its plan when prompts wait to be looked up
-  (`shared_l2_round`). The wait is bounded by the pool client's request
+  (`lookup_for_admission`). The wait is bounded by the pool client's request
   timeout, and a request that fails or is not answered in time stops the
   engine (the *Shared L2 pool* entry of *Subsystems in detail*).
 * Keep per-forward state resets asynchronous on the execution stream too.
@@ -681,6 +739,14 @@ though they compile once per tile, not per shape: their route was measured
 only inside captured graphs, so eager calls after the mark keep cuBLASLt
 (`tokenspeed-kernel/python/tokenspeed_kernel/ops/gemm/README.md`).
 
+Host allocator stalls can propagate across ranks too. On Linux, `khugepaged`
+can repeatedly rebuild large transparent huge pages in a mimalloc arena as
+the allocator releases and reuses parts of it. A page fault on the control
+or forward thread can then wait for the address space lock and delay the next
+round. PyTorch and the Rust host can each embed mimalloc, so the launcher
+[sets the rank's allocator policy](../configuration/scheduler-memory.md#host-transparent-huge-pages)
+before either library loads.
+
 A full garbage collection is a stall of the same kind, for every Python
 thread of the process at once. Startup leaves millions of long-lived Python
 objects behind (modules, parameters, captured graphs, kernel caches), and
@@ -790,7 +856,7 @@ single call:
 | `output` | committing a forward's results: request state, the scheduler's events, the frontend's outputs, logprobs |
 | `cache_ops` | the open cache-op count and the replica-agreed acknowledgments |
 | `l3` | the replica's agreement on its storage executors' reports: the clock, the forward and storage permissions, the queue pressure, each storage operation's outcome |
-| `shared_l2` | a shared L2 pool's client: as the loop sees it, with the writes in flight there, and the client itself (the owner's wire, its write and notice threads, its loads); and the pool's owner, which no rank runs (the *Shared L2 pool* entry of *Subsystems in detail*) |
+| `shared_l2` | the rank's provisional lookup and writes in flight, the client (owner protocol, lookup, write and notice threads, loads) and the separate pool owner (see *Shared L2 pool* in *Subsystems in detail*) |
 | `control` | pause and resume, memory release and resume, the weight-operation and internal-operation queues |
 | `pd` | the transfer peer as the loop sees it, and the per-round agreement on transfer progress |
 | `grammar` | grammar compilation, its cache, and the matchers |
@@ -814,7 +880,7 @@ Consequences:
 
 ## Principle 3: scheduler feedback is explicit and centralized
 
-The scheduler advances at three explicit points in `EventLoop` — never hidden
+The scheduler advances at four explicit points in `EventLoop` — never hidden
 inside a subsystem. Helpers RETURN their events, or push them into the round's
 `events` list. Reading `EventLoop` must reveal every point where the
 scheduler's state advances, and why:
@@ -828,13 +894,26 @@ scheduler's state advances, and why:
   request whose stored prefix landed in Host, a suspended request's restore,
   which waits for both of its store ACKs, then its own -- are delayed by a
   full round. With a shared L2 pool a finished write is one more kind of
-  acknowledgment in the same batch. Its lookups' answers are applied after
-  it, right before the plan, in `shared_l2_round`, which `round_with` calls
-  (`apply_shared_l2_answers`, one call). An answer is not an event: the proxy
-  blocks it creates go back to the pool's client.
+  acknowledgment in the same batch. After that batch, `lookup_for_admission`
+  applies the owner's answers before the plan. The client receives the
+  resulting proxy block mappings immediately.
+* **Async head commit (peer-enabled non-DP prefill overlap engines)** — when
+  `async_complete()` is active (`peer.is_some() && role == Prefill &&
+  dp.is_none() && in_flight_depth > 0`), head forwards whose results the
+  completion thread holds on every replica rank commit in `commit_ready()`
+  before `plan_and_dispatch`, instead of in the polling wait after dispatch.
+  Because those forwards were left in flight across the previous round's
+  tail, their completion events must advance through `advance` (and their
+  finished requests must release through `DataPlane::release` with a replay
+  retirement fence) before `plan_and_dispatch` plans new device work or
+  unlocks the scheduler.
 * **Tail of the round** — forward results and PD transfer events, funneled
   through the round's single `events` list, through `advance`; all events
-  must advance before the *next* round plans.
+  must advance before the *next* round plans. While a forward runs,
+  `service_inputs_and_feedback` uses the same calls to apply peer
+  updates (`advance_peer`), cache acknowledgments (`advance_head`),
+  provisional lookup replies (`prepare_provisional_lookups`) and completed
+  PD transfers (`advance`).
 * **Peer holder synchronization** — in coordinated mode, after a lock-release
   window where `ts-peer-servicer` may have answered `Lookup`/`Pin`/`Release`
   RPCs (`warm_up`, `gate()` when single-member with no in-flight forward or
@@ -909,15 +988,56 @@ NaN guard's flags, the next inputs and where the grammars ended. Every stage
 then commits the same result against its own mirrored plan, so its finishes
 and aborts are the last stage's.
 
-## Principle 5: publishing drains, once per round
+At each feedback point, `relay` returns inputs and fresh replica
+reports. Local inputs travel with the reports when possible. Inputs that
+arrived with a forward decision are already available on every member.
+The profiler records `EventLoop::broadcast_inputs` for each broadcast
+and `EventLoop::gather_reports` for each report all-gather, including one
+that also carries inputs. A local-only step emits neither span.
 
-KV event publishing has drain semantics: cache mutations accumulate inside
-the C++ scheduler across any number of calls (advance,
-`next_execution_plan`), so on ranks with KV-event tracking enabled, a single
-`drain_kv_events` after the round's last scheduler mutation publishes
-everything the round produced, in order, as one batch. The batch is the round's
-net change: a block evicted and cached again within the round produces no
-event. Do not add per-mutation publish calls. They only fragment batches. Only
+After dispatch, `commit_after_dispatch` runs only when the queue exceeds
+the effective depth. The frontend owner waits up to 2 ms for its oldest
+result, rechecking immediately after handling work. It broadcasts its
+decision to the replica. While the result is pending, `ServiceInputs`
+carries inputs to process now. All members handle requests, aborts, cache and storage
+acknowledgments, PD transfers and load reports together. Planning resumes
+next round.
+
+Once the owner's result is ready, every member commits one forward in
+FIFO order. A slower member waits for its own result in `complete`. Each
+rank reports its own failures to the launcher. Other members can already
+have committed when the launcher stops the engine.
+
+In continuous multi-rank serving, the final commit uses
+`CommitWithNextInputs` to carry the next round's inputs, including the
+stop flag and EPD decisions. Even an empty batch counts as received.
+Members process it once, after finishing the current round. A distinct
+`Commit` tag carries no inputs. Intermediate commits, stopping rounds,
+warm-up, single steps and single-member replicas use this action.
+
+Under `async_complete()` this wait is skipped: the forward stays in flight
+past the round's tail, the next rounds keep running (prefetch-only while the
+queue is full), and `commit_ready` commits it at a round head once every rank
+reports `DataPlane::is_complete_ready`.
+
+During a wait the frontend owner saves the first `Control` message and
+the rest of its batch in `next_round_inputs`. It resumes reading only
+when collecting the next round's inputs, placing the saved messages first.
+A request sent after a pause must wait behind the pause.
+
+When scheduling is frozen or the loop has built a plan but has yet to
+dispatch it (idle DP forward or eager grammar), `commit_down_to` waits
+only for results. This keeps new input from changing scheduler state
+between planning and dispatch.
+
+## Principle 5 — Publish KV events in batches
+
+The C++ scheduler accumulates cache changes between calls to
+`drain_kv_events`. With KV tracking enabled, `publish_progress` drains
+them once at the end of the round and whenever the loop publishes work
+while waiting for a forward. Each batch records the net change since the
+previous drain. A block evicted and cached again between two drains
+produces no event. Draining after each mutation would fragment batches. Only
 each replica's leader (attention-TP rank 0 on the first pipeline stage) with a
 publishing backend (`None` or `"zmq"`) enables scheduler KV-event recording and
 draining; non-leader TP/PP ranks and `"null"` mirror the scheduler without
@@ -1105,7 +1225,9 @@ An empty memory-resume request is a successful
 no-op while a drain is pending; it preserves that drain's admission hold
 until the owning pause or memory-release operation finishes.
 
-The following memory-release and NCCL coordination uses protocol 2.
+The following memory-release and NCCL coordination was introduced in protocol 2
+and remains part of protocol 3, used by enabled memory savers. Protocol 3 also
+confirms transition completion across the replica.
 
 With attention DP, memory release waits for every rank to stop admissions
 and drain its requests, forwards, cancelled embedding receives, cache copies,
@@ -1119,6 +1241,17 @@ rank: a previously completed KV release does not authorize that collective.
 Other memory regions retain their local release semantics. Readiness is
 MIN-reduced over the replica and then attention DP
 before any release runs on the forward thread.
+
+With optional Host L2 sleep (protocol 4) or independent snapshot sleep
+(protocol 5), a weight release waits for running requests as usual. Once every
+rank has stopped admissions and drained its requests, outstanding Host copies
+and cache references share a 30-second deadline. A timeout on any rank cancels
+the release across the memory domain. All ranks must agree that the cache is
+clearable before any rank releases pages. Snapshot-only sleep keeps the L2
+index and data.
+After the device fence, Host pages are released before external weight backups
+allocate CPU memory. On wake, the adapter and external controllers restore
+weights first. Dispatch stays blocked until every rank has re-pinned its pages.
 
 Sampler state, cache-arena geometry, capture placeholders and forward metadata
 use the existing CPU-backed persistent-buffer regions. Their addresses and
@@ -1272,8 +1405,10 @@ thread in a collective the trainer drives or an SDK read; a DP peer that had
 not yet dequeued its copy would keep looping and wait for this rank in the
 per-round agreement, a deadlock. One operation completes per round. Before a
 weight load's cache flush and load, the replica MIN-reduces each rank's device
-prerequisites (weights resident, KV released under discard, an SDK update
-under discard): a refusal on any rank means no rank flushes or loads, so a
+prerequisites (model admission, weights resident, KV released under discard,
+an SDK update under discard). Admission checks the same outermost causal LMs
+as the update session, including those inside multimodal wrappers.
+A refusal on any rank means no rank flushes or loads, so a
 ready rank never enters a loading collective its peer skips, and every rank's
 weights and caches stay untouched for a retry. A refused cache flush likewise
 loads nothing. After the load the replica MIN-reduces its result before the
@@ -1370,14 +1505,12 @@ dispatches the plan, apart from device work; no L3 path takes the GIL. A
 QUERY and
 GET run before admission, only with a storage backend: a request waiting for
 its preparation is skipped before local prefix hashing, so an idle round does
-not rehash a long prompt while native I/O is outstanding. Every round with
-L3, each member's executor report (its clock, queue pressure, completions,
-and an error, if its poll was invalid) rides the round's relay: one
-all-gather carries the first member's messages and every member's report, so
-the replica runs one exchange a round, not two. At the head the replica
-agrees on the reports (`L3::agree`): rank 0's clock and the worst pressure
-become the round's tick, with the forward and storage permissions the
-control state gives, which every member holds alike. A storage operation
+not rehash a long prompt while native I/O is outstanding. The replica
+gathers executor reports (clock, queue pressure, completions and any poll
+error) at the round head and whenever it services inputs while waiting
+for a forward. At each feedback point `L3::agree`
+combines rank 0's clock and the worst pressure into a tick with the
+replica's agreed forward and storage permissions. A storage operation
 completes once every owner reported it: per key, success and native
 retirement on every owner, an object failure on any. A rank's invalid report
 reaches every rank in the same exchange, and every rank fails after
@@ -1416,37 +1549,58 @@ answers.
 
 The loop's part:
 
-* *Lookups.* A round that may forward starts, right before its plan
-  (`shared_l2_round`, one call in `round_with`), the lookups of the waiting
-  prompts the scheduler has not handed out yet (`start_shared_l2_lookups`)
-  and, if there are any, asks the owner about all of them in one request
-  (`PoolClient::lookup`). The round waits for the reply, for up to the
-  client's request timeout, and applies the answers in one call before it
-  plans (`apply_shared_l2_answers`): a prompt taken in at
-  the head of a round is admitted by that round's plan, behind the prefix
-  the pool holds for it, and a miss, which is only an answer in which the
-  owner names no page for the prompt, computes as on a rank without a pool.
-  The proxy blocks the answers created go back to the client in one call
-  (`map_proxy_blocks`), which maps them to pool pages before any plan can
-  load from them. No
-  lookup is sent anywhere else. On ranks whose rounds attention DP keeps in
-  step, the request lies between the round's two DP collectives, the gate
-  and the batch gather, on the asking rank alone: its peers wait for it at
-  the gather as they wait for a rank whose commit takes longer.
-* *Poll.* The head of every round polls the client
-  (`PoolClient::poll_writes`, which never waits), whether or not a write is
-  in flight. The poll returns
-  the writes the client finished, which reach the scheduler as
-  acknowledgments in the head's `advance_head` and let go of the Device
-  blocks they read, and raises a failure that the client recorded on its
-  own threads for a write or a notice (a release, a touch, a ping), before
-  that round plans. An idle rank's loop still runs a round about every
+* *During a forward.* `prepare_provisional_lookups` polls the previous batch
+  without waiting. When the slot is free, Control collects candidates
+  (`start_provisional_shared_l2_lookups`) only after input work or a batch
+  retires. Grammar and embedding readiness count as input work. Control checks
+  replica completion again immediately after preparing a batch. If every
+  rank is ready, it discards the unsent batch and proceeds to commit.
+  Otherwise it removes cancelled and finished requests and hands the
+  remaining batch to `ts-shared-l2-lookup` via `submit_provisional_lookup`
+  only if it is nonempty.
+  The worker uses its own connection and may send the RPC after the wait
+  ends. Control never waits for it to send or cancels an accepted job.
+  Each prompt looked up at the owner advances its checkpoint retention
+  window, including a prompt refreshed again at admission.
+  Later arrivals stay in the scheduler. A timely hit protects the prefix
+  and updates the load estimate. Forward completion, commit, early writes
+  and output publication can all proceed while the reply is outstanding.
+* *Admission.* At each ordinary round head, `lookup_for_admission` first
+  invalidates any unconsumed provisional reply, even one already queued.
+  When forwarding is allowed, `start_shared_l2_lookups` checks Device again
+  and selects unsettled prompts, including provisional hits, misses and
+  unanswered requests. Control sends one synchronous request for those
+  still needing a lookup on its own connection (`PoolClient::lookup`).
+  This refresh can see prefixes published during the wait. Both timely
+  provisional replies and admission replies go through `apply_lookup_answers`,
+  which hands the whole batch to the scheduler in one call and maps proxy blocks
+  to pool pages before any plan can load them. In attention DP the admission
+  request runs between the gate and batch gather. Peers wait at the gather.
+* *Unused replies.* A superseded batch still occupies the rank's single
+  provisional slot. The loop polls it after the admission refresh, even
+  when Device covers every prompt, and on frozen and idle rounds. It can
+  also retire during the next forward. A cancelled, retired or replaced
+  request cannot claim an answer. `ProvisionalAnswers` releases tickets
+  for discarded answers. Control takes the remaining answers immediately
+  before handing them to the scheduler. If the scheduler rejects an answer,
+  serving stops and the owner reclaims outstanding tickets on client timeout.
+  A pending lookup holds pins only at the owner, so it does not block a
+  local cache flush. Idle rounds keep their bounded frontend wait.
+* *Poll.* Each `advance_head_feedback` calls `PoolClient::poll_writes`
+  without waiting, even when no write is in flight. The scheduler receives
+  completed writes in `advance_head` and releases the Device blocks they
+  read. The same poll reports failures recorded on the client's worker
+  threads, including a failed release, touch or ping.
+  An idle rank's loop still runs a round about every
   10 ms (its wait for a request), so it reads a failed ping within about
   that time.
-* *Ops.* Each plan's shared L2 ops (write, release, touch) go to the
-  client when the plan is dispatched, next to the L3 submit; the client
-  carries them out on its own threads. A plan that carries shared L2 ops
-  only is not handed to the data plane.
+* *Ops.* After `advance_tail_feedback` applies forward and PD results,
+  it dispatches early writes from finished requests. The scheduler pinned
+  those requests' own completed Device blocks before deduplication, so
+  unrelated forwards can keep running. The next plan carries any early
+  writes the runtime did not take, along with ordinary writes, releases
+  and touches. The client executes these operations on its own threads.
+  A plan carrying only shared L2 operations skips the data plane.
 
 A hit's load is not the loop's: it is a load-back of the plan, which the
 forward thread hands to the client's loader before it puts the load's waits
@@ -1476,10 +1630,14 @@ The special cases, one sentence each, with where the code is:
   touch the owner refused, a ping the owner did not answer, an owner that
   does not know the rank (`PoolError` in `ts-control/src/shared_l2/mod.rs`,
   raised by the lookup, by the poll and by the check when a forward has
-  landed; `ApplySharedL2Answers` for an answer). A panic of the client's
-  load thread, of a write thread or of its notice thread is that thread's
+  landed; `ApplySharedL2Answers` for an answer). A failed provisional RPC
+  still fails the poll after admission has superseded it. A panic of the
+  client's lookup, load, write or notice thread is that thread's
   failure and stops the engine the same way (`panic_as_failure`, same
   file).
+* *Writes at request finish.* After tail feedback, Control takes the
+  finished requests' early writes directly as a batch. They use the same
+  in-flight accounting and acknowledgement path as planned writes.
 * *A write names blocks a forward in flight may still be filling.* The
   scheduler starts a publication's write in the plan after its chunk's,
   whether or not the chunk's forward landed, and the client reads the
@@ -1504,7 +1662,16 @@ The special cases, one sentence each, with where the code is:
   client's `FailureLatch`), and the loop checks the client when the forward
   has landed, before it commits (`Pool::forward_landed`, called from
   `commit_down_to`).
-* *A client thread that does not end at shutdown.* A thread that still
+* *Provisional lookup replies.* The pool keeps one batch in flight on a
+  separate connection. At dispatch it records the last admission ID assigned
+  on this rank. The control thread polls without waiting and claims an
+  answer only if the request is still active and its admission ID is at
+  most that value. A reused request ID has a newer admission ID. This
+  check is local to the rank. Dropping the reply releases all unclaimed
+  tickets. A superseded RPC still reports errors.
+* *Shutdown.* Dropping the loop also drops any unread reply. The lookup
+  worker and unconsumed replies keep the notice thread alive until the last
+  unused ticket release has been queued. A thread that still
   waits for the owner or for a copy when the rank closes keeps its socket,
   the transfer engine, the registered cache and the signal words in use, and
   a stream may still wait on a ready word it would have set, so the close
@@ -1572,10 +1739,10 @@ Without a pool the loop makes none of these calls.
 pages. The prefill peer counts queued and executing transfer jobs. A failure
 agreed by the replica first stops new work on every rank and reports `Failed`,
 which parks the request without releasing its resources. Every rank must
-retire its jobs before `Stopped` reaches the scheduler. Queued
-jobs for failed rooms are dropped; executing jobs finish or return from the
-synchronous transport call before retiring. Client cancellation keeps the
-request's source ownership until that retirement event. The retirement agreement
+retire its jobs before `Stopped` reaches the scheduler. Workers skip queued
+jobs for failed rooms and check cancellation before each native write call.
+An admitted page grid retains its source pages for the whole synchronous call.
+Client cancellation keeps the request's source ownership until retirement. The retirement agreement
 is needed only in rounds with a terminal status.
 
 **PD output completion.** A prefill's computed finish is not its client's
@@ -1604,7 +1771,7 @@ not transparently migrate an in-flight transfer to a replacement prefill peer.
 transfer as well as marking the request's output. A decode receiver sends a
 cancellation to every prefill target that could write its landing pages.
 Each target stops accepting work for the room and acknowledges only after
-its queued and executing writes retire. The receiver waits for every target,
+its queued and executing writes retire. The receiver waits for every target acknowledgment or the ACK deadline,
 then agrees retirement across its replica before reporting `Stopped` to the
 scheduler; `Failed` may already have ended the client request. Failure
 notifications and receive timeouts use the same fence:
@@ -1618,12 +1785,25 @@ polls and keep the pages until the retirement event and local forwards complete.
 
 The prefill control receiver handles cancellation even when no native request
 claimed the room or its scheduler is paused. Unclaimed rooms therefore need
-not wait for the bootstrap timeout after the decode request is cancelled. P
-and D must run versions supporting this cancellation protocol. If a target
-cannot acknowledge retirement, the receiver retains its pages and the drain
-remains pending; a transport failure alone cannot make those pages safe to
-reuse. Only the receive revocation described in *Subsystems in detail*
-releases them without the acknowledgment.
+not wait for the bootstrap timeout after Decode cancels.
+For an advertised receive, the first attempt to send `Cancel` starts an
+independent acknowledgment wait. Retries keep the same deadline. A rank can
+retire once all targets acknowledge or that wait expires. Replica agreement
+precedes `Stopped`, and remaining local forwards still precede page release.
+The timeout affects only that room; it never stops the engine or rotates
+another receive's shared registration. See the
+[retirement configuration](../configuration/pd-transport.md#failed-decode-receive-retirement).
+A timeout permits reuse without claiming that a missing remote writer stopped.
+After local retirement, a lightweight record continues cancellation delivery
+without holding the request or its pages. The control receiver retries only
+unacknowledged targets, even when the scheduler has no active requests. The
+record ends after 60 additional attempts per room on each Decode rank, or
+earlier if every target acknowledges, the destination cache identity changes,
+or the bootstrap heartbeat declares that Prefill node lost. A round counts
+at most once per second, even when the queue is full. The retry limit does
+not affect the wait before retirement. Dropping the record provides no
+remote write fence. Every new request still needs a fresh room.
+
 Cancellation tombstones are retired with their destination cache identities. A
 prefill cancellation that never learns a destination identity must retain its
 room tombstone until that peer exits, since an arbitrarily late manifest must
@@ -1641,54 +1821,46 @@ attempt epoch to reject it. Bounded retention needs such a protocol guarantee
 (or a fail-closed admission policy), rather than assuming that a multiple of
 the bootstrap timeout rules out late messages.
 
-A native write error does not prove that its remote DMA stopped. The prefill
-peer marks that room uncertain and withholds cancellation acknowledgments even
-after its queued and executing calls return. Failure notices may still reach
-the receiver, but cannot release its pages. An uncertain room or an unreachable
-writer can therefore keep the receiver's drain pending indefinitely; stalled
-drains are logged periodically. A parked request also keeps operations that
-require a drained engine, such as cache flush, weight replacement and sleep
-with memory release, from completing. Recovery requires verified retirement
-of the writers or transport invalidation that makes further access to these
-registrations impossible; local forwards must also have completed before
-pages are released. A timeout can trigger diagnostics or recovery but cannot
-authorize page reuse.
+Prefill validates a page grid and checks cancellation once before handing
+the whole grid to Mooncake. Mooncake can submit further batches from that
+grid after Prefill observes cancellation. Later grids check cancellation
+at their own admission boundary. If Decode reuses its pages at the cancellation acknowledgment
+deadline, the remainder of an admitted grid may still write to those pages.
 
-**PD receive revocation.** A failed receive whose cancellation some target
-has still not acknowledged `waiting_timeout` after it failed, while its
-manifest names the current transfer engine, starts a revocation off the
-scheduling loop: the writer died, restarted at another control port, or has
-a write that may still land. The decode peer registers its cache under a
-fresh transfer engine and cache identity and makes it the one transfers use
-and registrations name; every receive attached to the replaced transport
-fails, whether it published a manifest or still waits for admission; then
-the cache is deregistered from the replaced engine. An RDMA NIC checks every
-incoming write against the destination's registration, and deregistration
-returns only once the NIC no longer uses it (this relies on the Mooncake
-library deregistering synchronously on every device), so after it succeeds
-no write through the replaced engine's keys lands: the receives whose
-manifests named that engine retire without acknowledgments. The fence, not
-the timeout, authorizes the reuse; the timeout only picks when to pay for
-it. If the deregistration fails, those receives keep waiting for
-acknowledgments and no longer trigger revocations of later engines, and
-since the replaced engine may still reach the cache, the cache is never
-released. Nor is it released while a revocation runs. Each room's
-cancellation, and its announcement under `deferred` decode allocation, names
-the cache identity its route registered, so a receive that failed before
-admission still reaches prefill under an identity it knows. Rooms that were
-still connecting, including those waiting for a registration acknowledgment,
-connect again under the fresh identity, registering it with their prefill
-ranks, and a failed receive never publishes its manifest later. The replaced
-engine stays alive for the peer's lifetime without the cache registered, so
-its session (host and RPC port) cannot be reused by a later engine that a
-revoked writer resolving its old session would reach. Only the `rdma`
-transport revokes; with others such receives stay pinned. Each outcome is
-logged as an event: `ts_decode_revocation_fenced`,
-`ts_decode_revocation_unfenced` (with the pinned rooms), or
-`ts_decode_revocation_not_started`; a release refused for an unfenced cache
-logs `ts_decode_release_refused_unfenced`. Each revocation costs every
-receive attached to that rank at that moment, which its replica peers fail
-too through the agreed transfer status, and one idle engine.
+The synchronous transport interface owns its submitted operations and retries
+until the call returns, including failure returns. Prefill keeps one work
+reference for each queued or executing job. Success and error release that
+reference; an error fails only the room. Prefill reports `Stopped` and sends
+cancellation acknowledgments only after all that room's jobs have returned.
+Returned errors do not add an indefinite wait or a destination-wide cooldown.
+A native call that has not returned still owns its source and can hold its
+worker; the Decode acknowledgment timeout is independent.
+
+The cache registration stays in place during request cancellation and timeout
+retirement. Normal memory release drains local work and deregisters the arena
+before unmapping it. Historical request timeouts cannot veto that release.
+Destination cache identity changes on ordinary sleep/resume continue to
+invalidate old sender handles.
+
+At rank shutdown, the host drains and joins the forward thread and drops the
+peer. The Python outbox holds a weak reference to the forward transport.
+Transfer workers finish admitted native calls, skip queued work after shutdown,
+and leave layerwise waits for producer steps or metadata that will no longer
+arrive. These shutdown cancellations do not count as transfer failures. EPD
+connection workers finish the current lookup but discard the queued lookup
+backlog. The host waits outside the GIL until the last transport owner has
+completed native teardown and released the sockets. Encode ranks apply the
+same barrier to their native EPD senders, including startup failures.
+EPD send workers finish an ongoing transfer and discard queued jobs on shutdown.
+
+Normal teardown destroys the engines before the wait completes. If native
+deregistration fails, Mooncake quarantines the engine and its registration
+records, skips native destruction, and reports the failure after the wait.
+Setup keeps the Python bootstrap outside the teardown guard, so an error after
+peer startup also waits before releasing Python memory. Only after the barrier
+does the host close the Python caches and communication groups and enter process exit. An
+HTTP-only EPD receiver has no native engine to wait for; HTTP RVQ sender jobs
+own their payload bytes independently of Python's send ring.
 
 **PD failure isolation.** Control messages use one bounded FIFO per destination
 endpoint. Connect and send each have a five-second deadline; a failed endpoint
@@ -1819,8 +1991,14 @@ with one exception on the prefill side: a room the decode node pre-allocated
 for before its request registered here, or one this rank failed first (an
 EPD embedding timeout), waits unclaimed; one still unclaimed after the
 bootstrap timeout is dropped, and the decode ranks that pre-allocated for it
-are told it failed. A decode room whose KV lands without the request's first
-token fails: the first decode feeds on it.
+are told it failed.
+
+Each Decode receiver counts one success per expected Prefill rank. Replays
+from that rank cannot change pending metadata or replace a completed result
+awaiting the replica poll. The receiver keeps the first available token and
+optional metadata under the existing aggregation rules. Replica agreement
+continues to reduce transfer status; it does not add a sampling consistency
+check to the communication protocol.
 
 `pd::TransferStoppedEvent` retires the transfer of the parked request. Its
 resources still wait for any outstanding local forward results before release:
@@ -1884,11 +2062,13 @@ retraction snapshots.
 
 For orientation, one `EventLoop::round`:
 
-1. The frontend's owner receives (waiting briefly only when the whole engine
-   is idle) and relays the round's messages to the replica, with its stop
-   request; with L3 every member's storage executor report rides the same
-   exchange. Admit them in arrival order — a control operation and the
-   requests before it keep their order — then apply the pause edges, admit
+1. Use the inputs received with the last commit decision, or receive fresh
+   inputs from the frontend owner. Gather storage, peer and outstanding
+   replay reports now. With fresh inputs the same all-gather carries the
+   owner's messages and stop flag. Without reports, only fresh inputs need
+   a broadcast. A single-member replica handles both locally. Agree on replay
+   retirements and apply peer updates first. Admit inputs in arrival order,
+   then apply the pause edges, admit
    the grammar queue and the EPD staged requests that are ready, and run the
    same-round gate.
 2. Agree the L3 reports into the round's storage tick (without L3, a tick
@@ -1900,9 +2080,19 @@ For orientation, one `EventLoop::round`:
 3. Frozen? Commit what is dispatched, plan (the tick forbade forwards, so
    the plan carries cache and storage work only) and dispatch that work,
    and join the attention-DP agreement.
-   Otherwise: with a shared L2 pool, look the waiting prompts not asked yet
-   up in one request, wait for the reply and apply the answers
-   (`shared_l2_round`); then plan
+   Otherwise: with a shared L2 pool, look the waiting prompts not settled yet
+   (including provisional lookups from the prior completion wait) up in one
+   request, wait for the reply and apply the answers
+   (`lookup_for_admission`). Under `async_complete()` (peer-enabled non-DP prefill
+   overlap engines), commit any head forwards that all replica ranks report
+   ready (`commit_ready`, advancing their events and releasing finished requests
+   before planning); if the in-flight queue is still saturated
+   (`in_flight.len() > in_flight_depth`), run `prepare_prefetch` +
+   `dispatch_prefetch` (advancing L3/Disk/Peer Host-tier prefetching through
+   the same single policy without planning a forward or device cache ops) and
+   poll transfers, yielding briefly in `wait_for_head_forward` (opening a peer
+   progress window when copies are clear) when the round produced no other
+   work. Otherwise plan
    (`next_execution_plan`), count its cache ops, finish the
    requests the plan aborted (`plan.aborts`: a capacity retraction whose
    victim could not be imaged aborted the newest resident inside the plan
@@ -1971,10 +2161,11 @@ For orientation, one `EventLoop::round`:
    forwarded, and so does the data plane's garbage-collection hook. Then commit
    from the queue head down to the effective depth (a pipeline's stages
    adopting the last stage's results first) and poll the PD transfers.
-5. **Advance the scheduler (tail)** with the round's `events`, publish KV
-   events (once), release the data plane's state for the requests that
-   ended, send the round's outputs with the scheduler's load, resolve any
-   pending pause or release drain, and send the control replies.
+5. **Advance the scheduler (tail)** with the remaining `events`. Publish KV
+   changes since the previous drain, release ended requests and send outputs
+   and load. The same feedback and publication steps can also run while
+   waiting to commit. Resolve any pending pause or release drain and send
+   the control replies at the end of the round.
 
 On a D node, attention backends that validate landed cache pages can opt in to
 remote admission metadata. Before the pull, the executor copies each admitted
@@ -1984,6 +2175,16 @@ slot-only children still receive their slot indices. After the transfer succeeds
 the backend receives that slot's readiness hook before its first decode.
 
 ## Startup process ownership
+
+The launcher owns each spawned rank while sending its launch arguments. The
+bootstrap socket send checks shutdown cancellation and a configurable
+`--bootstrap-send-timeout-seconds` budget (300 seconds by default). This bounds
+pipe backpressure, not model loading or readiness. Failure kills and reaps the
+partial rank before propagating to the owner of the earlier ranks.
+
+Bootstrap socket writes use the platform selector, including descriptors above
+the `select()` descriptor limit, while retaining cancellation and one total
+send deadline.
 
 The launcher starts every local rank before waiting for readiness, and
 watches their ready channels and process exits together. A rank that fails
@@ -2005,7 +2206,10 @@ can raise before the callback records a failure or requests shutdown.
 The headless readiness wait also stops once the launcher records a shutdown
 request. The launcher then supervises ranks using the grace period measured
 from the first request, including ranks blocked in startup with their ready
-pipe open.
+pipe open. Serving supervision watches all process sentinels together, so a
+failed rank does not wait behind a join for each healthy rank. Cleanup joins
+share a total budget across the owned ranks and do not restart an expired
+termination grace period.
 
 While serving generation, a fatal control-loop or forward-thread error
 signals the owning launcher once from the thread that detects it. The
@@ -2067,8 +2271,9 @@ L3 store (the flush would delete its shared namespace) and a shared L2 pool
 * New per-round work: a single call at a fixed position in the round
   (rank-identical across ranks if it contains collectives), not a branch of
   feature code.
-* Never advance the scheduler or publish KV events from a helper or
-  subsystem module.
+* Keep scheduler feedback at the explicit `EventLoop` advance points and
+  KV publication in `publish_progress`, including during a forward wait.
+  Subsystems return their events to the loop.
 * Never issue CUDA work from the control thread, or hand it something that
   can.
 * Never synchronize with the device from the data plane's per-round path;
@@ -2087,9 +2292,11 @@ waiting queue, so their sum is the output processor's live request count.
 After ingress and shared-L2 lookups, the replica's frontend owner publishes its
 current request and cache load before planning can wait for a forward. This lets
 routing replace full-prompt dispatch estimates with cache-adjusted pending work
-while the device runs. After the round's scheduler mutations and releases,
-token outputs carry the updated snapshot;
-a changed snapshot is also sent in an empty output batch. Client cancellation
+while the device runs. When a grammar finishes compiling or an embedding
+arrives during a forward, the scheduler may queue a request without new
+frontend input. The loop reports the new load immediately, even if it has
+no tokens to send. Token outputs also carry the latest load after the
+scheduler processes completions and releases. Client cancellation
 can reap the final request without producing a final token, so reporting only
 nonempty outputs would leave routing and drain checks with a stale running
 count. An unchanged idle load is sent at most once per second as a heartbeat,
@@ -2103,16 +2310,21 @@ requests. `num_waiting_uncached_tokens` sums waiting prompts less the cache
 hit observed by cache lookup or admission, plus unscheduled local prefill
 tokens. Without shared L2, a local-prefill request's submission probes its
 local cache prefix once and retains the lookup keys for admission. With shared
-L2, the existing Device probe and the pool's answer update the estimate before
-admission; only a usable checkpoint hit counts, never KV coverage without its
-state. Reporting does not trigger a probe or claim cache pages, and admission
+L2, the estimate uses the hits observed so far. A prompt waiting for the
+provisional slot may still count at full length. When a reply frees the
+slot, the loop reports any change from probing the waiting prompts, even
+if it discarded the reply and Device covers every new prompt. An applied
+provisional reply and the admission refresh can also refine the estimate.
+Only a usable checkpoint counts. A superseded reply cannot change the load.
+Reporting does not trigger a probe or claim cache pages, and admission
 always rechecks cache residency.
 Both optional wire fields are declared in the handshake and retain `None`
 when decoding reports from older engines. New engines report zero when idle.
 
 A client's connection ends for good on the first of these events: the Dead
 sentinel an engine sends as it shuts down, a failure of the client's own
-output socket, a control send failure, or the client being dropped. Control
+output socket, an undecodable engine output, a control send failure, or the
+client being dropped. Control
 send failures close the connection because late replies have no request id
 and cannot safely be assigned to a subsequent operation (see
 [control cancellation](https://github.com/lightseekorg/tokenspeed/blob/main/tokenspeed-engine/README.md#control-cancellation)).
@@ -2127,14 +2339,13 @@ reads a report's age as a generate-serving engine's liveness
 (`EngineClient::stale_engines`); an engine that has not reported yet counts
 from the completed group handshake, so its first report is not required
 before the bound, and a rank that dies before reporting is still named once
-the bound has passed. The bound must exceed the report cadence described
-earlier in this section and any round delay a healthy rank can have: a round
-publishes its report at the end, so a blocked round pauses it for as long as
-the weight load, memory release or resume, forward reload, or single forward
-it runs. A heartbeat
-emitted off the round would tell a blocked rank from a dead one; until one
-exists, the caller's age bound only bounds how long that ambiguity is
-tolerated, and it cannot tell the two apart. A quiet subset while other
+the bound has passed. Allow enough time for the reporting interval and
+any delays on a healthy rank. After dispatch, the frontend owner continues
+to report load changes and send one-second heartbeats while it polls the
+oldest forward.
+Weight loads, memory release or resume, forward reload and blocking commits
+can still delay a report. Since the loop sends its own heartbeats, the
+client cannot tell a blocked rank from a dead one. A quiet subset while other
 engines keep reporting points at those engines; the whole group quiet points
 at a blocked group rather than at every rank dying at once. A caller that
 acts on the signal must also stop routing to the engine, which the client
@@ -2242,12 +2453,19 @@ KV arrival is measured separately.
 
 ## Recurrent-state materialization feedback
 
-The data plane retires replay for snapshot and abort slots before running
-the corresponding plan. Releases use the same forward queue and retire any
-remaining replay ahead of later plans. The control plane tracks retirement
-fences separately from scheduler cache operations. Peer export, cache clear
-and drain wait for replica completion, including releases queued after the
-last forward's results.
+Retained KDA and GDN histories use scheduler cache operations for retraction
+folds. The data plane records `StateCommitDone` after the fold, and peer
+exports wait on this acknowledgment for the affected State pages.
+
+For single-round GDN replay, the data plane retires snapshot and abort slots
+before running the corresponding plan. Releases use the same forward queue
+and retire any remaining replay ahead of later plans. The control plane
+tracks retirement fences separately from scheduler cache operations.
+At each feedback point the replica takes the minimum completed fence ID
+in the report all-gather. At a round head this includes a fresh poll after
+the preceding round's releases, even when its inputs arrived earlier.
+Device pins, cache clear and drain wait until every member has completed
+the latest issued fence.
 
 ### Sharded peer lookups during a forward
 
@@ -2363,8 +2581,11 @@ occupied-parent storage, not copied payload bytes or resident RAM.
 entries separately. Pinned entries are a subset of cached entries; one parent
 can contain many entries, so entry counts may exceed physical block capacity.
 Neither metric reports process RSS or host-memory residency. These four values
-are sampled together at most once per second, including while idle, because
-counting pinned entries walks the Host index. They may be up to one second old.
+are sampled together at most once per second, including while idle; each group
+maintains its pinned-entry count in O(1) on `CacheBlockControl` (including
+entries with a deferred peer release pending on the scheduler thread), so
+sampling sums per-group counts without walking the Host index. They may be up
+to one second old.
 Shared-L2 clients do not export these gauges: their local Host allocators hold
 proxy reservations, not physical storage. Read shared-pool capacity at its owner;
 client proxy counts must not be summed or converted to physical bytes.

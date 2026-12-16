@@ -37,7 +37,7 @@ use ts_control::event_loop::{
     Subsystems,
 };
 use ts_control::ingress::{Admission, IngressLimits, LogprobServability};
-use ts_control::output::{FinishLog, ForwardResult, OutputProcessor, Role, StreamedOutput};
+use ts_control::output::{ForwardResult, OutputProcessor, RequestLogConfig, Role, StreamedOutput};
 use ts_control::request::RequestState;
 use ts_scheduler::{CacheEvent, ExecutionPlan, ForwardBatchView, Scheduler};
 use ts_wire::{
@@ -49,9 +49,9 @@ use ts_wire::{
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-const NO_FINISH_LOG: FinishLog = FinishLog {
-    enabled: false,
-    request_stats: false,
+const NO_REQUEST_LOG: RequestLogConfig = RequestLogConfig {
+    is_reporting_rank: false,
+    include_finish_stats: false,
 };
 
 /// (rid, input_length, extend_prefix_len, prefill_length)
@@ -100,7 +100,7 @@ fn bench_commit_decode() {
         Some(1 << 24),
         Role::Plain,
         false,
-        NO_FINISH_LOG,
+        NO_REQUEST_LOG,
         false,
         None,
     );
@@ -110,7 +110,7 @@ fn bench_commit_decode() {
         let mut state = RequestState::new(vec![0; 16], 1 << 30, BTreeSet::new(), true, None, false);
         p.assign_admission(&mut state);
         p.assign_admission(&mut state);
-        p.register(rid.clone(), state);
+        p.register(rid.clone(), state, &SamplingParams::default());
         let _ = p
             .commit(
                 &batch(&[(rid.as_str(), 16, 0, 16)], 1),
@@ -260,6 +260,14 @@ impl DataPlane for InstantDevice {
                 ..ForwardResult::default()
             }
         }))
+    }
+
+    fn wait_for_completion(
+        &self,
+        _pending: &ForwardResult,
+        _timeout: Duration,
+    ) -> Result<bool, DataPlaneError> {
+        Ok(true)
     }
 
     fn complete(&mut self, pending: ForwardResult) -> Result<ForwardResult, DataPlaneError> {
@@ -447,7 +455,6 @@ fn round_loop_config(shape: &RoundShape, pages: usize) -> LoopConfig {
                 blockwise_logprob_order: false,
                 pipeline_parallel: false,
                 disaggregated: false,
-                lm_head_tp_under_dp: false,
                 computes_prompt_logprobs: true,
             },
         },
@@ -458,6 +465,8 @@ fn round_loop_config(shape: &RoundShape, pages: usize) -> LoopConfig {
         request_token_history_lookback: None,
         controls: ControlConfig {
             backup_device_kv: false,
+            release_host_cache_on_sleep: false,
+            release_snapshot_on_sleep: false,
             memory_saver: false,
             replica_memory_transitions: false,
             memory_regions: Vec::new(),
@@ -531,7 +540,7 @@ fn bench_rounds(name: &str, shape: RoundShape) {
             Some(1 << 24),
             Role::Plain,
             false,
-            NO_FINISH_LOG,
+            NO_REQUEST_LOG,
             false,
             None,
         ),

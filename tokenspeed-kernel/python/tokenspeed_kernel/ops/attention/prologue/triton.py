@@ -1033,7 +1033,6 @@ def triton_gqa_prologue(
         mrope = None if rotary is None else rotary.mrope
         mrope_rows = positions.ndim == 2
         s0, s1, s2 = mrope.section if mrope_rows else (0, 0, 0)
-        block_t = _block_tokens(num_tokens, triton.next_power_of_2(head_dim))
         scales = cache.scales if cache_format is KVCacheFormat.FP8_PER_TENSOR else None
         k_scale = cache.scales.k if fp4 and cache.scales is not None else None
         v_scale = cache.scales.v if fp4 and cache.scales is not None else None
@@ -1051,6 +1050,15 @@ def triton_gqa_prologue(
             and all(x.data_ptr() % 4 == 0 and x.stride(0) % 2 == 0 for x in (q, k))
             and (q.dim() != 3 or q.stride(1) % 2 == 0)
         )
+        # Materialized and FP4 norms already reduce each head in a fixed order.
+        norm_tokens = (
+            0
+            if norm is not None
+            and norm.batch_invariant
+            and not (norm.round_before_rope or fp4)
+            else num_tokens
+        )
+        block_t = _block_tokens(norm_tokens, triton.next_power_of_2(head_dim))
         kernel = _gqa_prologue_fp4_parallel_kernel if parallel else _gqa_prologue_kernel
         launch_options = {"launch_pdl": True} if enable_pdl else {}
         if not parallel:

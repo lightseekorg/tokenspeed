@@ -14,6 +14,11 @@ per-thread addition order, including when no tokens are cut. Its aligned
 read loop is unrolled to issue independent loads earlier; it does not skip
 renormalization or change the reduction tree.
 
+The Top-P radix passes accumulate each bucket's mantissas with 32-bit shared
+memory atomics. Each wrap of the low word increments the high word once.
+The two words are read together only after the CTA barrier, so the global
+histogram still receives the exact 64-bit sum.
+
 The multi-block Top-K radix pass publishes each CTA's histogram updates before
 thread 0 increments `finished_block_cnt`. Every writer executes a device fence,
 then all threads meet at a CTA barrier before that completion notification.
@@ -44,12 +49,14 @@ the output capacity in the same way as an undercount. `test/nvidia/ops/test_samp
 a producer that signals launch completion before it stores the probabilities,
 and checks the renormalized rows and the Top-P input pointers in both modes.
 
-## CUDA chain verification
+## Pool-indexed verification
 
-CUDA chain verification accepts optional `draft_pool_indices` for read-only
-slot-indexed proposal probabilities. It preserves the acceptance arithmetic and
-residual scan, replacing the batch gather with 64-bit row addressing. The runtime
-uses the existing slot map; block verification retains its batch-ordered input.
+CUDA chain verification accepts optional `draft_pool_indices`, and Triton block
+verification (`block_speculative_sampling`) requires `draft_pool_indices`, for
+read-only slot-indexed proposal probabilities. Both preserve the acceptance
+arithmetic and residual scan, replacing the batch gather with 64-bit row
+addressing so every sampling backend (chain, block, synthetic, and full) reads
+the proposal pool directly without a gather buffer.
 
 ## Packed probability sampling (`packed_verify.py`)
 

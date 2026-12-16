@@ -1624,7 +1624,7 @@ def test_index_metadata_rejects_incompatible_request_indices(bad_indices):
     lengths = torch.ones(4, dtype=torch.int32, device="cuda")
     indices = torch.zeros(4, dtype=torch.int32, device="cuda")
     if bad_indices == "dtype":
-        indices = indices.long()
+        indices = indices.float()
     elif bad_indices == "shape":
         indices = indices[:3]
     elif bad_indices == "stride":

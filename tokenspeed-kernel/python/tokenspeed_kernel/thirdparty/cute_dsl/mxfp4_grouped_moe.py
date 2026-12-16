@@ -55,6 +55,7 @@ from cutlass._mlir.dialects import cute_nvgpu as nv_ir
 from cutlass._mlir.dialects import llvm
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cutlass_dsl import dsl_user_op
+from cutlass.experimental.primitives import barrier_cta_sync, mbarrier_inval
 
 
 # Ported from NVIDIA/TensorRT-LLM at 2f2250fb9d72695aeec990aac62b4eda24514309:
@@ -350,7 +351,8 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
                 128 if self.swap_ab and not self.fuse_situ else 216
             )
 
-        # Set barrier for cta sync, epilogue sync and tmem ptr sync
+        # Only the CTA barrier is reached by every warp. Role-specific barriers
+        # use barrier_cta_sync at their call sites for non-aligned synchronization.
         self.cta_sync_barrier = pipeline.NamedBarrier(
             barrier_id=1,
             num_threads=self.threads_per_cta,
@@ -900,6 +902,10 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
         # Define shared storage for kernel
         @cute.struct
         class SharedStorage:
+            # Keep ownership metadata at fixed offsets when tile passes reuse
+            # this arena with different pipeline barrier counts.
+            tmem_dealloc_mbar_ptr: cutlass.Int64
+            tmem_holding_buf: cutlass.Int32
             # (bidx, bidy, bidz, valid)
             sInfo: cute.struct.Align[
                 cute.struct.MemRange[
@@ -926,8 +932,6 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
                 cutlass.Int64, self.num_tile_stage * 2
             ]
             overlap_mbar_ptr: cute.struct.MemRange[cutlass.Int64, 2]
-            tmem_dealloc_mbar_ptr: cutlass.Int64
-            tmem_holding_buf: cutlass.Int32
             # (EPI_TILE_M, EPI_TILE_N, STAGE)
             sC: cute.struct.Align[
                 cute.struct.MemRange[
@@ -1814,7 +1818,10 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
                         if cutlass.const_expr(self.combined_tiles):
                             sInfo[(5, tile_info_producer_state.index)] = live_rows
                     cute.arch.fence_proxy("async.shared", space="cta")
-                    self.sched_sync_barrier.arrive_and_wait()
+                    barrier_cta_sync(
+                        self.sched_sync_barrier.barrier_id,
+                        thread_count=self.sched_sync_barrier.num_threads,
+                    )
                     tile_info_pipeline.producer_commit(tile_info_producer_state)
                     tile_info_producer_state.advance()
                 tile_sched.advance_to_next_work()
@@ -1831,7 +1838,10 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
                 "async.shared",
                 space="cta",
             )
-            self.sched_sync_barrier.arrive_and_wait()
+            barrier_cta_sync(
+                self.sched_sync_barrier.barrier_id,
+                thread_count=self.sched_sync_barrier.num_threads,
+            )
             tile_info_pipeline.producer_commit(tile_info_producer_state)
             tile_info_producer_state.advance()
             tile_info_pipeline.producer_tail(tile_info_producer_state)
@@ -2213,7 +2223,10 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
             #
             # Bar sync for retrieve tensor memory ptr from shared mem
             #
-            tmem.wait_for_alloc()
+            barrier_cta_sync(
+                self.tmem_alloc_barrier.barrier_id,
+                thread_count=self.tmem_alloc_barrier.num_threads,
+            )
 
             #
             # Retrieving tensor memory ptr and make accumulator tensor
@@ -2466,7 +2479,10 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
             #
             # Bar sync for retrieve tensor memory ptr from shared memory
             #
-            tmem.wait_for_alloc()
+            barrier_cta_sync(
+                self.tmem_alloc_barrier.barrier_id,
+                thread_count=self.tmem_alloc_barrier.num_threads,
+            )
 
             #
             # Retrieving tensor memory ptr and make accumulator tensor
@@ -2705,7 +2721,10 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
                                 overlap.consumer_release(overlap_consumer_state)
                                 overlap_consumer_state.advance()
                         if live_group:
-                            self.epilog_sync_barrier.arrive_and_wait()
+                            barrier_cta_sync(
+                                self.epilog_sync_barrier.barrier_id,
+                                thread_count=self.epilog_sync_barrier.num_threads,
+                            )
                             row = (
                                 cutlass.Int64(tile_info[1]) * self.cta_tile_shape_mnk[1]
                                 + real_group * 64
@@ -2750,7 +2769,10 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
                                     column,
                                     output_width,
                                 )
-                            self.epilog_sync_barrier.arrive_and_wait()
+                            barrier_cta_sync(
+                                self.epilog_sync_barrier.barrier_id,
+                                thread_count=self.epilog_sync_barrier.num_threads,
+                            )
                 elif cutlass.const_expr(self.fuse_situ):
                     tGate = cute.make_rmem_tensor(tTR_rAcc.shape, cutlass.Float32)
                     output_width = cute.assume(cute.size(mC_mnl.shape[1]) // 2, 128)
@@ -2873,7 +2895,10 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
                                 "async.shared",
                                 space="cta",
                             )
-                            self.epilog_sync_barrier.arrive_and_wait()
+                            barrier_cta_sync(
+                                self.epilog_sync_barrier.barrier_id,
+                                thread_count=self.epilog_sync_barrier.num_threads,
+                            )
                             #
                             # TMA store C to global memory
                             #
@@ -2886,7 +2911,10 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
                                 # Fence and barrier to make sure shared memory store is visible to TMA store
                                 c_pipeline.producer_commit()
                                 c_pipeline.producer_acquire()
-                            self.epilog_sync_barrier.arrive_and_wait()
+                            barrier_cta_sync(
+                                self.epilog_sync_barrier.barrier_id,
+                                thread_count=self.epilog_sync_barrier.num_threads,
+                            )
 
                 #
                 # Async arrive accumulator buffer empty
@@ -2912,14 +2940,37 @@ class Sm100BlockScaledContiguousGroupedGemmKernel:
             #
             # Dealloc the tensor memory buffer
             #
-            tmem.relinquish_alloc_permit()
-            self.epilog_sync_barrier.arrive_and_wait()
+            if cutlass.const_expr(not self.combined_tiles):
+                tmem.relinquish_alloc_permit()
+            barrier_cta_sync(
+                self.epilog_sync_barrier.barrier_id,
+                thread_count=self.epilog_sync_barrier.num_threads,
+            )
             tmem.free(tmem_ptr)
             #
             # Wait for C store complete
             #
             if cutlass.const_expr(not self.fuse_situ):
                 c_pipeline.producer_tail()
+
+    @cute.jit
+    def _invalidate_pass_barriers(self):
+        # Both CTAs have finished the pass before reusing these shared addresses.
+        tidx, _, _ = cute.arch.thread_idx()
+        if tidx == 0:
+            storage = self.shared_storage(cute.arch.get_dyn_smem(cutlass.Int8, 1024))
+            barrier_ranges = (
+                (storage.tmem_dealloc_mbar_ptr, int(self.use_2cta_instrs)),
+                (storage.ab_mbar_ptr.data_ptr(), 2 * self.num_ab_stage),
+                (storage.acc_mbar_ptr.data_ptr(), 2 * self.num_acc_stage),
+                (storage.tile_info_mbar_ptr.data_ptr(), 2 * self.num_tile_stage),
+                (storage.overlap_mbar_ptr.data_ptr(), 2),
+            )
+            for group in cutlass.range_constexpr(len(barrier_ranges)):
+                barrier_ptr, count = barrier_ranges[group]
+                for index in cutlass.range_constexpr(count):
+                    mbarrier_inval(barrier_ptr + index)
+        self.cta_sync_barrier.arrive_and_wait()
 
     @cute.jit
     def _store_situ(
@@ -3568,4 +3619,10 @@ class DynamicRouteTiles:
                 if cutlass.const_expr(i < 3):
                     cute.arch.cluster_arrive()
                     cute.arch.cluster_wait()
+                    self.geometries[i]._invalidate_pass_barriers()
+        # Later tile passes still allocate TMEM in the same CTA.
+        if cute.arch.warp_idx() == self.geometries[0].epilog_warp_id[0]:
+            cute.arch.relinquish_tmem_alloc_permit(
+                is_two_cta=self.geometries[0].use_2cta_instrs
+            )
         cute.arch.griddepcontrol_launch_dependents()

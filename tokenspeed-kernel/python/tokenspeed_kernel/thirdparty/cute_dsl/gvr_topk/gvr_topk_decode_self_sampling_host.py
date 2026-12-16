@@ -62,7 +62,9 @@ def _device():
     global _dev_mod
     if _dev_mod is None:
         try:
-            from . import gvr_topk_decode_self_sampling as _m  # in-tree
+            from tokenspeed_kernel.thirdparty.cute_dsl.gvr_topk import (
+                gvr_topk_decode_self_sampling as _m,  # in-tree
+            )
         except ImportError:  # standalone dir
             import gvr_topk_decode_self_sampling as _m
         _dev_mod = _m
@@ -76,7 +78,9 @@ def _tallws():
     """Lazy import of the tall-batch engine module (reached only by the batches it serves)."""
     global _tallws_mod
     if _tallws_mod is None:
-        from . import gvr_topk_decode_tall_ws as _m
+        from tokenspeed_kernel.thirdparty.cute_dsl.gvr_topk import (
+            gvr_topk_decode_tall_ws as _m,
+        )
 
         _tallws_mod = _m
     return _tallws_mod
@@ -2742,7 +2746,7 @@ def _route_fp32_varlen(
 ) -> dict:
     """Apply Rubin tuning to FP32 variable-length dispatch."""
     if sm_version == 107 and not det and r_cap == 0:
-        from .gvr_topk_rubin_dispatch import (
+        from tokenspeed_kernel.thirdparty.cute_dsl.gvr_topk.gvr_topk_rubin_dispatch import (
             make_plan,
             select_tuning,
         )
@@ -2830,7 +2834,7 @@ def _varlen_launcher(
     n_kernel = min(n_env, npad)
     n_route = max(n_kernel, k + 1)
     if low and use_rubin_tuning and sm_version == 107:
-        from .gvr_topk_rubin_dispatch import (
+        from tokenspeed_kernel.thirdparty.cute_dsl.gvr_topk.gvr_topk_rubin_dispatch import (
             select_lowp_tuning,
         )
 

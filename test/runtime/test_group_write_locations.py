@@ -35,6 +35,7 @@ from tokenspeed.runtime.layers.attention.backends.paged.group_tables import (
 )
 from tokenspeed.runtime.layers.attention.backends.paged.router import CacheGroupRouter
 from tokenspeed.runtime.layers.attention.backends.paged.write_locations import (
+    _gather_slots,
     decode_write_locations,
     extend_write_locations,
     window_write_locations,
@@ -117,6 +118,12 @@ class TestHoleOverflowRoutingTest:
         # pos 1 -> page 3 slot 1 = 7; pos 2, 3 -> hole page 0 -> 0; pos 4 ->
         # page index 2 >= width -> 0.
         assert (locs[0].tolist()) == ([7, 0, 0, 0])
+
+    def test_gather_slots_with_zero_page_columns(self):
+        table = torch.empty((2, 0), dtype=torch.int32)
+        req = torch.tensor([0, 1], dtype=torch.int64)
+        pos = torch.tensor([0, 5], dtype=torch.int64)
+        assert _gather_slots(table, req, pos, 4).tolist() == [0, 0]
 
 
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
@@ -341,9 +348,12 @@ class TestHostPageSizeMirror:
         tables = torch.tensor([3, 0, -1], dtype=torch.int32).expand(2, 3, 3).clone()
         stacks.tables.copy_(tables.to(device))
         lengths = torch.tensor([3, 7, 2**31 - 2], dtype=torch.int32, device=device)
-        # Prove the guard detects the old device-scalar fallback.
-        with pytest.raises(AssertionError, match="page-size scalar"):
-            with NoScalarReads():
+        # Only the Torch fallback reads a scalar when the mirror is absent.
+        if device == "cpu":
+            with (
+                pytest.raises(AssertionError, match="page-size scalar"),
+                NoScalarReads(),
+            ):
                 decode_write_locations(
                     stacks.tables,
                     stacks.page_sizes,
@@ -397,6 +407,34 @@ class TestHostPageSizeMirror:
                 1,
                 page_sizes_cpu=mirror,
             )
+
+
+@pytest.mark.parametrize("device_name", ["cpu", "cuda", "npu"])
+@pytest.mark.parametrize(
+    ("num_pages", "expected"),
+    [(0, [[0, 0, 0], [0, 0, 0]]), (4, [[7, 0, 0], [21, 22, 23]])],
+)
+def test_extend_write_locations_at_page_table_end(device_name, num_pages, expected):
+    if device_name == "cuda":
+        if not torch.cuda.is_available():
+            pytest.skip("CUDA unavailable")
+        device = torch.device("cuda:0")
+    elif device_name == "npu":
+        pytest.importorskip("torch_npu")
+        if not torch.npu.is_available():
+            pytest.skip("NPU unavailable")
+        device = torch.device("npu:0")
+    else:
+        device = torch.device("cpu")
+    tables = torch.full((2, 1, num_pages), 7, dtype=torch.int32, device=device)
+    page_sizes = torch.tensor([1, 3], dtype=torch.int32, device=device)
+    prefix = torch.tensor([3], dtype=torch.int32, device=device)
+    extent = torch.tensor([3], dtype=torch.int32, device=device)
+    out = torch.full((2, 6), -7, dtype=torch.int64, device=device)
+
+    extend_write_locations(tables, page_sizes, prefix, extent, 3, out)
+
+    assert out.tolist() == [row + [-7, -7, -7] for row in expected]
 
 
 def test_extend_write_locations_matches_cpu_across_page_sizes_and_edge_cases():
