@@ -186,6 +186,24 @@ fn encode_medium(encoder: &mut ts_wire::msgpack::Encoder, medium: KvEventMedium)
     }
 }
 
+const NUM_KV_EVENT_MEDIA: usize = 3;
+
+/// Fixed emission order for non-empty `BlockRemoved` buckets within a removal
+/// phase (`Disk -> Host -> Device`, matching `medium DESC`). In
+/// `tokenspeed-scheduler/csrc/scheduler/kv_cache_events.cpp`, `Device` blocks
+/// require a `Device` parent while `Host`/`Disk` blocks may attach to a parent
+/// visible on any tier. Emitting lower tiers first guarantees a `Device` parent
+/// is never removed ahead of its `Host`/`Disk` children (and a `Host` parent is
+/// never removed ahead of its `Disk` children); the one unprotected cross-tier
+/// case—a Disk-only-visible parent whose `Removed(Disk)` is emitted before a
+/// child's `Removed(Host)` in the same phase—is safe because subscribers apply
+/// removals independently per `(medium, hash)`.
+const REMOVED_MEDIUM_ORDER: [KvEventMedium; NUM_KV_EVENT_MEDIA] = [
+    KvEventMedium::Disk,
+    KvEventMedium::Host,
+    KvEventMedium::Device,
+];
+
 #[inline]
 fn medium_slot(medium: KvEventMedium) -> u8 {
     match medium {
@@ -335,7 +353,9 @@ struct StoredChainMeta {
 #[derive(Default)]
 struct CoalesceScratch {
     wire_events: Vec<WireEventRef>,
-    removed_hashes: Vec<u64>,
+    /// Per-medium reusable hash buffers indexed by [`medium_slot`]
+    /// (`0 = Device`, `1 = Host`, `2 = Disk`).
+    removed_hashes: [Vec<u64>; NUM_KV_EVENT_MEDIA],
     chains: Vec<StoredChainMeta>,
     next_ev: Vec<u32>,
     open_tail: HashMap<(u8, u64), u32, BuildFastHash>,
@@ -459,16 +479,46 @@ impl CoalesceScratch {
         self.chains[chain_idx].seen_pool_idx = new_idx;
     }
 
+    fn flush_removed_buckets(
+        &mut self,
+        starts: &mut [usize; NUM_KV_EVENT_MEDIA],
+        max_merge_blocks: usize,
+    ) {
+        for medium in REMOVED_MEDIUM_ORDER {
+            let slot = medium_slot(medium) as usize;
+            let mut pos = starts[slot];
+            let end = self.removed_hashes[slot].len();
+            while pos < end {
+                let chunk_len = (end - pos).min(max_merge_blocks);
+                self.wire_events.push(WireEventRef::Removed {
+                    medium,
+                    start: pos,
+                    len: chunk_len,
+                });
+                pos += chunk_len;
+            }
+            starts[slot] = end;
+        }
+    }
+
     /// Coalesces one round's KV cache mutations into bounded multi-block wire
     /// event descriptors in `self.wire_events` without per-chain heap
     /// allocations.
     ///
     /// Strict invariants preserved:
     /// - Never reorders across contiguous `Removed` / `Stored` phase boundaries.
-    /// - Within a contiguous `Removed` phase, merges only contiguous same-medium
-    ///   runs (chunked to `max_blocks`), strictly preserving the scheduler's
-    ///   depth-primary leaf-first ordering (`(depth DESC, medium DESC)`) even in
-    ///   multi-tier batches.
+    /// - Within a contiguous `Removed` phase, buckets non-empty removals by
+    ///   medium and emits them in fixed `Disk -> Host -> Device` order (chunked
+    ///   to `max_merge_blocks`). Each medium strictly preserves its native
+    ///   leaf-first `depth DESC` order, and emitting lower tiers first matches
+    ///   `kv_cache_events.cpp`'s tier visibility contract (a `Device` block
+    ///   requires a `Device` parent while `Host`/`Disk` blocks may attach to an
+    ///   upper-tier parent), ensuring a `Device` parent is never removed before
+    ///   its `Host`/`Disk` children. Cross-medium global depth-primary ordering
+    ///   for `BlockRemoved` is no longer guaranteed; subscribers must apply
+    ///   removals independently per `(medium, hash)` (e.g., Dynamo's separate
+    ///   `Device` / `HostPinned` / `Disk` tier indexers and `tests/kv_events.rs`'s
+    ///   `ReferencePrefixTree`).
     /// - Within a contiguous `Stored` phase, scans in native order and emits
     ///   same-medium linear `parent -> child` chains ordered by each chain's first
     ///   event's native index. Because every parent's store natively precedes its
@@ -478,6 +528,10 @@ impl CoalesceScratch {
     ///   identical positive `block_size`, exact `block_hashes.len() * block_size
     ///   == token_ids.len()`, and zero duplicate/self-referencing hashes merge.
     fn plan<'a, S: EventSource<'a> + ?Sized>(&mut self, raw: &S, max_blocks: usize) {
+        debug_assert!(
+            max_blocks > 1,
+            "CoalesceScratch::plan should only be called when coalescing is enabled (max_blocks > 1)"
+        );
         let max_blocks = max_blocks.max(1);
         let max_merge_blocks = max_blocks.min(u32::MAX as usize);
         let total = raw.len();
@@ -486,7 +540,9 @@ impl CoalesceScratch {
             "KV event batch length {total} exceeds coalescer index limit"
         );
         self.wire_events.clear();
-        self.removed_hashes.clear();
+        for buf in &mut self.removed_hashes {
+            buf.clear();
+        }
         self.chains.clear();
         self.next_ev.clear();
         self.next_ev.resize(total, NO_NEXT);
@@ -501,39 +557,31 @@ impl CoalesceScratch {
             let seg_end = idx;
 
             if !is_stored {
-                let mut run_idx = seg_start;
-                while run_idx < seg_end {
-                    let first = raw.get(run_idx);
-                    let medium = first.medium;
-                    if first.block_hashes.is_empty() {
+                let mut starts: [usize; NUM_KV_EVENT_MEDIA] =
+                    std::array::from_fn(|i| self.removed_hashes[i].len());
+                let mut has_buffered = false;
+
+                for ev_idx in seg_start..seg_end {
+                    let ev = raw.get(ev_idx);
+                    if ev.block_hashes.is_empty() {
+                        if has_buffered {
+                            self.flush_removed_buckets(&mut starts, max_merge_blocks);
+                            has_buffered = false;
+                        }
                         self.wire_events.push(WireEventRef::Removed {
-                            medium,
+                            medium: ev.medium,
                             start: 0,
                             len: 0,
                         });
-                        run_idx += 1;
                         continue;
                     }
-                    let run_start = self.removed_hashes.len();
-                    while run_idx < seg_end {
-                        let ev = raw.get(run_idx);
-                        if ev.medium != medium || ev.block_hashes.is_empty() {
-                            break;
-                        }
-                        self.removed_hashes.extend_from_slice(ev.block_hashes);
-                        run_idx += 1;
-                    }
-                    let mut pos = run_start;
-                    let run_end = self.removed_hashes.len();
-                    while pos < run_end {
-                        let chunk_len = (run_end - pos).min(max_blocks);
-                        self.wire_events.push(WireEventRef::Removed {
-                            medium,
-                            start: pos,
-                            len: chunk_len,
-                        });
-                        pos += chunk_len;
-                    }
+                    let slot = medium_slot(ev.medium) as usize;
+                    self.removed_hashes[slot].extend_from_slice(ev.block_hashes);
+                    has_buffered = true;
+                }
+
+                if has_buffered {
+                    self.flush_removed_buckets(&mut starts, max_merge_blocks);
                 }
                 continue;
             }
@@ -648,16 +696,37 @@ impl CoalesceScratch {
 
 #[cfg(test)]
 fn coalesce_wire_events(raw: &[KvEvent<'_>], max_blocks: usize) -> Vec<WireEvent> {
+    if max_blocks <= 1 {
+        return raw
+            .iter()
+            .map(|ev| {
+                if ev.stored {
+                    WireEvent::Stored {
+                        medium: ev.medium,
+                        parent: ev.has_parent.then_some(ev.parent_block_hash),
+                        hashes: ev.block_hashes.to_vec(),
+                        total_tokens: ev.token_ids.len(),
+                    }
+                } else {
+                    WireEvent::Removed {
+                        medium: ev.medium,
+                        hashes: ev.block_hashes.to_vec(),
+                    }
+                }
+            })
+            .collect();
+    }
     let mut scratch = CoalesceScratch::default();
     scratch.plan(raw, max_blocks);
     let mut out = Vec::with_capacity(scratch.wire_events.len());
     for &item in &scratch.wire_events {
         match item {
             WireEventRef::Removed { medium, start, len } => {
+                let slot = medium_slot(medium) as usize;
                 let end = start + len;
                 out.push(WireEvent::Removed {
                     medium,
-                    hashes: scratch.removed_hashes[start..end].to_vec(),
+                    hashes: scratch.removed_hashes[slot][start..end].to_vec(),
                 });
             }
             WireEventRef::Stored { chain_idx } => {
@@ -744,7 +813,7 @@ fn encode_coalesced_batch_with_scratch(
     let cols = events.columns();
     if cols.len() == 1 {
         let ev = cols.get(0);
-        if ev.stored || ev.block_hashes.len() <= max_blocks {
+        if ev.stored || ev.block_hashes.len() <= max_blocks.min(u32::MAX as usize) {
             return encode_batch(timestamp, events, dp_rank);
         }
     }
@@ -798,10 +867,11 @@ fn encode_coalesced_batch_with_scratch(
                 encode_medium(&mut encoder, chain.medium);
             }
             WireEventRef::Removed { medium, start, len } => {
+                let slot = medium_slot(medium) as usize;
                 let end = start + len;
                 encoder.array_len(3);
                 encoder.raw_bytes(TAG_BLOCK_REMOVED);
-                hashes(&mut encoder, &scratch.removed_hashes[start..end]);
+                hashes(&mut encoder, &scratch.removed_hashes[slot][start..end]);
                 encode_medium(&mut encoder, medium);
             }
         }
@@ -1573,36 +1643,31 @@ mod tests {
         let raw: Vec<_> = batch.iter().collect();
         let coalesced = coalesce_wire_events(&raw, 128);
 
-        // Expect 5 Removed (preserving exact leaf-first depth ordering across alternating media:
-        //   92(Disk), 92(Host), 91(Disk), 91(Host), 90(Device))
+        // Expect 3 per-medium coalesced Removed events in fixed Disk -> Host -> Device order
+        // (preserving exact leaf-first depth ordering within each medium:
+        //   Disk:   [92, 91],
+        //   Host:   [92, 91],
+        //   Device: [90])
         // + 5 Stored chains in first-event native order:
         //   Device: [10,11,12] (parent=None),
         //   Host:   [10,11] (parent=None),
         //   Device: [20,21] (parent=None),
         //   Disk:   [12] (parent=11),
         //   Device: [32] (parent=11).
-        assert_eq!(coalesced.len(), 10);
+        assert_eq!(coalesced.len(), 8);
         assert!(matches!(
             &coalesced[0],
-            WireEvent::Removed { medium: KvEventMedium::Disk, hashes } if hashes == &[92]
+            WireEvent::Removed { medium: KvEventMedium::Disk, hashes } if hashes == &[92, 91]
         ));
         assert!(matches!(
             &coalesced[1],
-            WireEvent::Removed { medium: KvEventMedium::Host, hashes } if hashes == &[92]
+            WireEvent::Removed { medium: KvEventMedium::Host, hashes } if hashes == &[92, 91]
         ));
         assert!(matches!(
             &coalesced[2],
-            WireEvent::Removed { medium: KvEventMedium::Disk, hashes } if hashes == &[91]
-        ));
-        assert!(matches!(
-            &coalesced[3],
-            WireEvent::Removed { medium: KvEventMedium::Host, hashes } if hashes == &[91]
-        ));
-        assert!(matches!(
-            &coalesced[4],
             WireEvent::Removed { medium: KvEventMedium::Device, hashes } if hashes == &[90]
         ));
-        match &coalesced[5] {
+        match &coalesced[3] {
             WireEvent::Stored {
                 medium,
                 parent,
@@ -1617,7 +1682,7 @@ mod tests {
             }
             _ => panic!("expected Device chain 1"),
         }
-        match &coalesced[6] {
+        match &coalesced[4] {
             WireEvent::Stored {
                 medium,
                 parent,
@@ -1630,7 +1695,7 @@ mod tests {
             }
             _ => panic!("expected Host chain"),
         }
-        match &coalesced[7] {
+        match &coalesced[5] {
             WireEvent::Stored {
                 medium,
                 parent,
@@ -1643,7 +1708,7 @@ mod tests {
             }
             _ => panic!("expected Device chain 2"),
         }
-        match &coalesced[8] {
+        match &coalesced[6] {
             WireEvent::Stored {
                 medium,
                 parent,
@@ -1656,7 +1721,7 @@ mod tests {
             }
             _ => panic!("expected Disk continuation"),
         }
-        match &coalesced[9] {
+        match &coalesced[7] {
             WireEvent::Stored {
                 medium,
                 parent,
@@ -1672,7 +1737,201 @@ mod tests {
     }
 
     #[test]
-    fn preserves_multi_tier_parent_first_and_leaf_first_ordering() {
+    fn coalesces_interleaved_three_tier_removed_evictions_by_medium() {
+        use ts_scheduler::KvEventView;
+        let remove = |h, medium| KvEventView {
+            stored: false,
+            block_hashes: vec![h],
+            has_parent: false,
+            parent_block_hash: 0,
+            token_ids: Vec::new(),
+            block_size: 0,
+            medium,
+        };
+        // 256 depths interleaved across Disk(2), Host(1), Device(0) in (depth DESC, medium DESC)
+        // order: 768 raw single-block Removed events -> must collapse 128x into 6 wire events.
+        let mut views = Vec::with_capacity(256 * 3);
+        for depth in (0u64..256).rev() {
+            views.push(remove(10_000 + depth, 2));
+            views.push(remove(20_000 + depth, 1));
+            views.push(remove(30_000 + depth, 0));
+        }
+        let batch = KvEventBatch::from_events(&views);
+        let raw: Vec<_> = batch.iter().collect();
+        let coalesced = coalesce_wire_events(&raw, 128);
+
+        assert_eq!(coalesced.len(), 6);
+        let expected_disk_0: Vec<u64> = (128u64..256).rev().map(|d| 10_000 + d).collect();
+        let expected_disk_1: Vec<u64> = (0u64..128).rev().map(|d| 10_000 + d).collect();
+        let expected_host_0: Vec<u64> = (128u64..256).rev().map(|d| 20_000 + d).collect();
+        let expected_host_1: Vec<u64> = (0u64..128).rev().map(|d| 20_000 + d).collect();
+        let expected_dev_0: Vec<u64> = (128u64..256).rev().map(|d| 30_000 + d).collect();
+        let expected_dev_1: Vec<u64> = (0u64..128).rev().map(|d| 30_000 + d).collect();
+
+        assert!(
+            matches!(&coalesced[0], WireEvent::Removed { medium: KvEventMedium::Disk, hashes } if hashes == &expected_disk_0)
+        );
+        assert!(
+            matches!(&coalesced[1], WireEvent::Removed { medium: KvEventMedium::Disk, hashes } if hashes == &expected_disk_1)
+        );
+        assert!(
+            matches!(&coalesced[2], WireEvent::Removed { medium: KvEventMedium::Host, hashes } if hashes == &expected_host_0)
+        );
+        assert!(
+            matches!(&coalesced[3], WireEvent::Removed { medium: KvEventMedium::Host, hashes } if hashes == &expected_host_1)
+        );
+        assert!(
+            matches!(&coalesced[4], WireEvent::Removed { medium: KvEventMedium::Device, hashes } if hashes == &expected_dev_0)
+        );
+        assert!(
+            matches!(&coalesced[5], WireEvent::Removed { medium: KvEventMedium::Device, hashes } if hashes == &expected_dev_1)
+        );
+
+        // max_blocks = 0 or 1 disables coalescing and preserves exact raw order/bytes.
+        let uncoalesced_0 = coalesce_wire_events(&raw, 0);
+        let uncoalesced_1 = coalesce_wire_events(&raw, 1);
+        assert_eq!(uncoalesced_0.len(), 768);
+        assert_eq!(uncoalesced_1.len(), 768);
+        assert!(matches!(
+            &uncoalesced_0[0],
+            WireEvent::Removed { medium: KvEventMedium::Disk, hashes } if hashes == &[10_255]
+        ));
+        assert!(matches!(
+            &uncoalesced_0[1],
+            WireEvent::Removed { medium: KvEventMedium::Host, hashes } if hashes == &[20_255]
+        ));
+        assert!(matches!(
+            &uncoalesced_0[2],
+            WireEvent::Removed { medium: KvEventMedium::Device, hashes } if hashes == &[30_255]
+        ));
+        assert_eq!(
+            encode_coalesced_batch(1.5, &batch, 0, 0),
+            encode_batch(1.5, &batch, 0)
+        );
+        assert_eq!(
+            encode_coalesced_batch(1.5, &batch, 0, 1),
+            encode_batch(1.5, &batch, 0)
+        );
+    }
+
+    #[test]
+    fn removed_per_medium_coalescing_never_crosses_stored_phase_boundary() {
+        use ts_scheduler::KvEventView;
+        let remove = |h, medium| KvEventView {
+            stored: false,
+            block_hashes: vec![h],
+            has_parent: false,
+            parent_block_hash: 0,
+            token_ids: Vec::new(),
+            block_size: 0,
+            medium,
+        };
+        let store = |h, medium| KvEventView {
+            stored: true,
+            block_hashes: vec![h],
+            has_parent: false,
+            parent_block_hash: 0,
+            token_ids: vec![h as i32, (h + 1) as i32],
+            block_size: 2,
+            medium,
+        };
+        let views = vec![
+            remove(102, 2),
+            remove(102, 1),
+            remove(101, 2),
+            store(200, 1),
+            remove(100, 2),
+            remove(100, 1),
+        ];
+        let batch = KvEventBatch::from_events(&views);
+        let raw: Vec<_> = batch.iter().collect();
+        let coalesced = coalesce_wire_events(&raw, 128);
+
+        assert_eq!(coalesced.len(), 5);
+        assert!(
+            matches!(&coalesced[0], WireEvent::Removed { medium: KvEventMedium::Disk, hashes } if hashes == &[102, 101])
+        );
+        assert!(
+            matches!(&coalesced[1], WireEvent::Removed { medium: KvEventMedium::Host, hashes } if hashes == &[102])
+        );
+        assert!(
+            matches!(&coalesced[2], WireEvent::Stored { medium: KvEventMedium::Host, hashes, .. } if hashes == &[200])
+        );
+        assert!(
+            matches!(&coalesced[3], WireEvent::Removed { medium: KvEventMedium::Disk, hashes } if hashes == &[100])
+        );
+        assert!(
+            matches!(&coalesced[4], WireEvent::Removed { medium: KvEventMedium::Host, hashes } if hashes == &[100])
+        );
+    }
+
+    #[test]
+    fn empty_removed_event_flushes_earlier_removals_without_reordering() {
+        use ts_scheduler::KvEventView;
+        let remove_many = |hashes: Vec<u64>, medium| KvEventView {
+            stored: false,
+            block_hashes: hashes,
+            has_parent: false,
+            parent_block_hash: 0,
+            token_ids: Vec::new(),
+            block_size: 0,
+            medium,
+        };
+        let views = vec![
+            // Leading empty Removed: nothing buffered yet, emitted in place.
+            remove_many(Vec::new(), 1),
+            remove_many(vec![103], 2),
+            remove_many(vec![203], 1),
+            remove_many(vec![102], 2),
+            // Back-to-back middle empty Removed events: flush prior buffered removals once,
+            // then emit both empty barriers in order.
+            remove_many(Vec::new(), 0),
+            remove_many(Vec::new(), 2),
+            remove_many(vec![101], 2),
+            remove_many(vec![201], 1),
+            remove_many(vec![100], 2),
+            // Trailing empty Removed: flush prior buffered removals before final empty event.
+            remove_many(Vec::new(), 0),
+        ];
+        let batch = KvEventBatch::from_events(&views);
+        let raw: Vec<_> = batch.iter().collect();
+        let coalesced = coalesce_wire_events(&raw, 128);
+
+        assert_eq!(coalesced.len(), 8);
+        assert!(
+            matches!(&coalesced[0], WireEvent::Removed { medium: KvEventMedium::Host, hashes } if hashes.is_empty())
+        );
+        assert!(
+            matches!(&coalesced[1], WireEvent::Removed { medium: KvEventMedium::Disk, hashes } if hashes == &[103, 102])
+        );
+        assert!(
+            matches!(&coalesced[2], WireEvent::Removed { medium: KvEventMedium::Host, hashes } if hashes == &[203])
+        );
+        assert!(
+            matches!(&coalesced[3], WireEvent::Removed { medium: KvEventMedium::Device, hashes } if hashes.is_empty())
+        );
+        assert!(
+            matches!(&coalesced[4], WireEvent::Removed { medium: KvEventMedium::Disk, hashes } if hashes.is_empty())
+        );
+        assert!(
+            matches!(&coalesced[5], WireEvent::Removed { medium: KvEventMedium::Disk, hashes } if hashes == &[101, 100])
+        );
+        assert!(
+            matches!(&coalesced[6], WireEvent::Removed { medium: KvEventMedium::Host, hashes } if hashes == &[201])
+        );
+        assert!(
+            matches!(&coalesced[7], WireEvent::Removed { medium: KvEventMedium::Device, hashes } if hashes.is_empty())
+        );
+
+        let mut scratch = CoalesceScratch::default();
+        assert_eq!(
+            encode_coalesced_batch_with_scratch(2.0, &batch, 0, 128, &mut scratch),
+            encode_coalesced_batch(2.0, &batch, 0, 128)
+        );
+    }
+
+    #[test]
+    fn preserves_multi_tier_stored_parent_first_and_per_medium_removed_ordering() {
         use ts_scheduler::KvEventView;
         let store = |h, parent: Option<u64>, medium| KvEventView {
             stored: true,
@@ -1693,16 +1952,21 @@ mod tests {
             medium,
         };
 
-        // Regression test for cross-medium depth-primary ordering:
-        // 1) Removed (leaf-first): deeper Device children (202, 201) coalesce as a contiguous
-        //    same-medium run and precede shallower Disk parent (200) — never inverted.
-        // 2) Stored (parent-first): Device grandparent G(100) -> Disk-only parent P(101, parent=100)
-        //    -> Host-only children C1(102, parent=101) -> C2(103, parent=102).
-        //    P(Disk) MUST precede [C1, C2](Host) on the wire while C1->C2 still coalesces.
+        // Regression test for multi-tier ordering invariants:
+        // 1) Removed (fixed Disk -> Host -> Device order, per-medium leaf-first):
+        //    Even when a deeper unrelated Device branch (999, depth=10) appears first
+        //    ahead of Disk child (202, depth=7), Host child (201, depth=6), and their
+        //    Device parent (200, depth=5), fixed Disk -> Host -> Device emission
+        //    guarantees lower-tier children precede Device parent 200 while preserving
+        //    Device's own leaf-first order [999, 200].
+        // 2) Stored (cross-medium parent-first): Device grandparent G(100) -> Disk-only
+        //    parent P(101, parent=100) -> Host-only children C1(102, parent=101) ->
+        //    C2(103, parent=102). P(Disk) MUST precede [C1, C2](Host) while C1->C2 merges.
         let views = vec![
-            remove(202, 0),
-            remove(201, 0),
-            remove(200, 2),
+            remove(999, 0),
+            remove(202, 2),
+            remove(201, 1),
+            remove(200, 0),
             store(100, None, 0),
             store(101, Some(100), 2),
             store(102, Some(101), 1),
@@ -1712,27 +1976,31 @@ mod tests {
         let raw: Vec<_> = batch.iter().collect();
         let coalesced = coalesce_wire_events(&raw, 128);
 
-        assert_eq!(coalesced.len(), 5);
+        assert_eq!(coalesced.len(), 6);
         assert!(matches!(
             &coalesced[0],
-            WireEvent::Removed { medium: KvEventMedium::Device, hashes } if hashes == &[202, 201]
+            WireEvent::Removed { medium: KvEventMedium::Disk, hashes } if hashes == &[202]
         ));
         assert!(matches!(
             &coalesced[1],
-            WireEvent::Removed { medium: KvEventMedium::Disk, hashes } if hashes == &[200]
+            WireEvent::Removed { medium: KvEventMedium::Host, hashes } if hashes == &[201]
         ));
         assert!(matches!(
             &coalesced[2],
+            WireEvent::Removed { medium: KvEventMedium::Device, hashes } if hashes == &[999, 200]
+        ));
+        assert!(matches!(
+            &coalesced[3],
             WireEvent::Stored { medium: KvEventMedium::Device, parent: None, hashes, .. }
                 if hashes == &[100]
         ));
         assert!(matches!(
-            &coalesced[3],
+            &coalesced[4],
             WireEvent::Stored { medium: KvEventMedium::Disk, parent: Some(100), hashes, .. }
                 if hashes == &[101]
         ));
         assert!(matches!(
-            &coalesced[4],
+            &coalesced[5],
             WireEvent::Stored { medium: KvEventMedium::Host, parent: Some(101), hashes, .. }
                 if hashes == &[102, 103]
         ));
@@ -1934,10 +2202,62 @@ mod tests {
                 medium: 0,
             },
         ];
+        let mut multi_phase_interleaved: Vec<KvEventView> = Vec::new();
+        for d in (0u64..25).rev() {
+            multi_phase_interleaved.push(KvEventView {
+                stored: false,
+                block_hashes: vec![10_000 + d],
+                has_parent: false,
+                parent_block_hash: 0,
+                token_ids: Vec::new(),
+                block_size: 0,
+                medium: 2,
+            });
+            multi_phase_interleaved.push(KvEventView {
+                stored: false,
+                block_hashes: vec![20_000 + d],
+                has_parent: false,
+                parent_block_hash: 0,
+                token_ids: Vec::new(),
+                block_size: 0,
+                medium: 1,
+            });
+        }
+        multi_phase_interleaved.push(KvEventView {
+            stored: true,
+            block_hashes: vec![500],
+            has_parent: false,
+            parent_block_hash: 0,
+            token_ids: vec![500, 501],
+            block_size: 2,
+            medium: 0,
+        });
+        for d in (0u64..25).rev() {
+            multi_phase_interleaved.push(KvEventView {
+                stored: false,
+                block_hashes: vec![30_000 + d],
+                has_parent: false,
+                parent_block_hash: 0,
+                token_ids: Vec::new(),
+                block_size: 0,
+                medium: 1,
+            });
+            multi_phase_interleaved.push(KvEventView {
+                stored: false,
+                block_hashes: vec![40_000 + d],
+                has_parent: false,
+                parent_block_hash: 0,
+                token_ids: Vec::new(),
+                block_size: 0,
+                medium: 2,
+            });
+        }
         let batches = [
             KvEventBatch::from_events(&long_chain),
             KvEventBatch::from_events(&mixed),
+            KvEventBatch::from_events(&multi_phase_interleaved),
             KvEventBatch::from_events(&long_chain),
+            KvEventBatch::from_events(&multi_phase_interleaved),
         ];
         let mut scratch = CoalesceScratch::default();
         for (step, batch) in batches.iter().enumerate() {
