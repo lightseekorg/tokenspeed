@@ -117,6 +117,10 @@ the attention group has opened the segments, the data plane's existing
 multimodal consume and release operations own cleanup. Separate pipeline
 groups lack this common attachment point. They keep the ordinary wire payload.
 
+A forced process kill before attachment can leave an engine link in
+`/dev/shm` because no destructor runs. Account for these links when reusing
+a shared memory mount across engine restarts.
+
 ### Request ids
 
 The wire identifies a request and its output stream by `rid` alone. A new
