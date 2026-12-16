@@ -47,6 +47,7 @@ def _tensors(value):
 
 
 def _check_on_cuda():
+    from tokenspeed_kernel.ops.sampling.draft import prepare_draft_anchor
     from tokenspeed_kernel.thirdparty.cuda.flashinfer_softmax import _get_workspace
     from tokenspeed_kernel.workspace import register_workspace_region
 
@@ -103,6 +104,8 @@ def _check_on_cuda():
         logits[1:].zero_()
         accepted = torch.full((rows,), 4, device="cuda", dtype=torch.int32)
         output = torch.empty(rows, width - 1, device="cuda", dtype=torch.int32)
+        embedding = torch.randn(vocab, 16, device="cuda", dtype=torch.bfloat16)
+        anchor = torch.empty_like(accepted)
     assert sampler._sample_workspace.probability_order == "canonical"
     params = SamplingParams(temperature=0.7, top_k=-1, top_p=0.95, seed=8191)
     params.normalize(None)
@@ -119,8 +122,14 @@ def _check_on_cuda():
 
     def run():
         sampler.prepare_round(accepted, num_extends=0)
+        latent = prepare_draft_anchor(embedding, accepted, anchor)
         for step in range(width - 1):
-            sampler.propose(logits, step=step, out=output[:, step])
+            sampler.propose(
+                logits,
+                step=step,
+                out=output[:, step],
+                next_embedding=(embedding, latent),
+            )
         sampler.propose(logits.expand(width - 1, -1, -1), step=0, out=output)
 
     # Warm both eager and graph through the same real sampler.
@@ -144,6 +153,8 @@ def _check_on_cuda():
         logits,
         accepted,
         output,
+        embedding,
+        anchor,
     ]
     snapshots = [(t, t.data_ptr(), t.cpu()) for t in retained]
     for _ in range(3):

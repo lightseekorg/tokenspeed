@@ -252,7 +252,9 @@ def test_enabled_npu_saver_reports_its_missing_optional_package(monkeypatch):
         "tokenspeed.runtime.utils.ascend_memory_saver_adapter",
         raising=False,
     )
-    with pytest.raises(ModuleNotFoundError, match="torch-npu-memory-saver"):
+    with pytest.raises(
+        ModuleNotFoundError, match="pip install tokenspeed-torch-memory-saver-npu"
+    ):
         adapter.TorchMemorySaverAdapter.create(enable=True, device="npu")
 
 
@@ -2226,7 +2228,15 @@ def _check_megamoe_buffers_on_cuda():
             stream = torch.cuda.Stream()
             stream.wait_stream(torch.cuda.current_stream())
             with saver.cuda_graph(graph, pool=None, stream=stream, tag="cuda_graph"):
-                output = experts(x, routing, rows, rows, routing_staged=False)
+                prepared = experts.prepare_mega_moe_inputs(x, ids, scores, rows)
+                output = experts(
+                    x,
+                    routing,
+                    rows,
+                    rows,
+                    routing_prepared=prepared,
+                    routing_staged=False,
+                )
             graph.replay()
             torch.cuda.synchronize()
             for _ in range(2):

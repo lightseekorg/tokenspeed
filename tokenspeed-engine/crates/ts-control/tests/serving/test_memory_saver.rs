@@ -21,6 +21,109 @@
 use super::*;
 
 #[tokio::test(flavor = "multi_thread")]
+async fn host_prefixes_survive_kv_pause_but_not_opted_in_weight_sleep() {
+    for (enabled, snapshot) in [(false, false), (true, false), (false, true), (true, true)] {
+        let engine = start_ranks_with(
+            Layout::Tp(2),
+            1,
+            Tiers::HostL2,
+            Setup {
+                replica_memory_transitions: true,
+                release_host_cache_on_sleep: enabled,
+                release_snapshot_on_sleep: snapshot,
+                cache_ack_polls: Some(|rank| 3 * rank),
+                ..Setup::default()
+            },
+        )
+        .await;
+        let warm = run(&engine.client, request("warm", 65, budget(2))).await;
+        assert_eq!(warm.last().unwrap().cached_tokens, 0);
+        for (rid, full_sleep) in [("pause", false), ("sleep", true)] {
+            let mut tags = vec!["kv_cache"];
+            if full_sleep {
+                tags.push("weights");
+            }
+            for &tag in &tags {
+                let replies = control(&engine, memory_request(true, Some(&[tag]), None)).await;
+                assert_eq!(replies, [("ReleaseMemoryOccupationReqOutput", true)]);
+            }
+            for &tag in tags.iter().rev() {
+                let replies = control(&engine, memory_request(false, Some(&[tag]), None)).await;
+                assert_eq!(replies, [("ResumeMemoryOccupationReqOutput", true)]);
+            }
+            let next = run(&engine.client, request(rid, 65, budget(2))).await;
+            let expected = if enabled && full_sleep { 0 } else { 64 };
+            assert_eq!(
+                next.last().unwrap().cached_tokens,
+                expected,
+                "{rid} l2={enabled} snapshot={snapshot}"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_sleep_times_out_a_stalled_write_back_and_can_retry() {
+    for (l2, snapshot) in [(true, false), (false, true), (true, true)] {
+        let engine = start_ranks_with(
+            Layout::Tp(2),
+            1,
+            Tiers::HostL2,
+            Setup {
+                replica_memory_transitions: true,
+                release_host_cache_on_sleep: l2,
+                release_snapshot_on_sleep: snapshot,
+                held_cache_acks: true,
+                local_clear_drain_timeout: Some(Duration::from_millis(100)),
+                ..Setup::default()
+            },
+        )
+        .await;
+        run(&engine.client, request("warm", 65, budget(2))).await;
+        // The request has retired. Only the second rank's Host store is held.
+        engine.ranks[0].ack_gate.open();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while engine.cache_ops(CacheOpKind::WriteBack) == 0
+                || engine.ranks[0].acknowledged.lock().unwrap().is_empty()
+                || engine.released_on(1).is_empty()
+            {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the Host store did not start");
+        let replies = tokio::time::timeout(
+            Duration::from_secs(3),
+            engine
+                .client
+                .control(memory_request(true, None, Some("stalled"))),
+        )
+        .await
+        .expect("missing Host acknowledgment blocked release")
+        .unwrap();
+        assert!(
+            matches!(&replies[..], [ControlOutput::ReleaseMemoryOccupation(reply)]
+            if !reply.success && reply.message.contains("Host cache did not drain"))
+        );
+        assert!(engine.ranks[1].acknowledged.lock().unwrap().is_empty());
+        for rank in &engine.ranks {
+            assert!(rank.device_ops.lock().unwrap().is_empty());
+        }
+        engine.ranks[1].ack_gate.open();
+        let probe = run(&engine.client, request("probe", 65, budget(2))).await;
+        assert_eq!(probe.last().unwrap().cached_tokens, 64);
+        assert_eq!(
+            control(&engine, memory_request(true, None, Some("retry"))).await,
+            [("ReleaseMemoryOccupationReqOutput", true)]
+        );
+        assert_eq!(
+            control(&engine, memory_request(false, None, Some("wake"))).await,
+            [("ResumeMemoryOccupationReqOutput", true)]
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn only_a_backed_up_arena_keeps_its_prefix_after_independent_kv_wake() {
     for backup_device_kv in [false, true] {
         let engine = start_ranks_with(
@@ -244,19 +347,106 @@ async fn the_client_releases_and_resumes_all_memory_sharing_replicas() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn snapshot_only_sleep_cannot_unmap_a_live_retraction_image() {
+    let engine = start_ranks_with(
+        Layout::Tp(2),
+        1,
+        Tiers::HostL2WriteBackForcedRetraction,
+        Setup {
+            replica_memory_transitions: true,
+            release_snapshot_on_sleep: true,
+            held_cache_acks: true,
+            debug_force_retraction_interval: Some(5),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let stream = engine
+        .client
+        .generate(request("victim", 20, budget(40)))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while engine.cache_ops(CacheOpKind::SnapshotStore) == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the scheduler did not retract the request");
+
+    // A live image keeps the request drain open. Cancel the observed drain
+    // instead of waiting for a cache-clear timeout that cannot start yet.
+    let (release, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(biased;
+            control(&engine, memory_request(true, None, Some("held"))),
+            async {
+                let paused = ControlRequest::IsSchedulerPaused(IsSchedulerPausedReqInput {
+                    rid: None,
+                    http_worker_ipc: None,
+                });
+                while control(&engine, paused.clone()).await == [("IsSchedulerPausedReqOutput", false)] {
+                    tokio::task::yield_now().await;
+                }
+                assert_eq!(control(&engine, resume()).await, [("ResumeSchedulerReqOutput", true)]);
+            }
+        )
+    }).await.expect("the held release did not cancel");
+    assert_eq!(release, [("ReleaseMemoryOccupationReqOutput", false)]);
+    assert_eq!(engine.cache_ops(CacheOpKind::SnapshotRestore), 0);
+    for rank in &engine.ranks {
+        assert!(rank.device_ops.lock().unwrap().is_empty());
+        rank.ack_gate.open();
+    }
+    assert_eq!(
+        tokens(&collect(stream).await),
+        (1000..1040).collect::<Vec<_>>()
+    );
+    assert!(engine.cache_ops(CacheOpKind::SnapshotRestore) > 0);
+    assert_eq!(
+        control(&engine, memory_request(true, None, Some("retry"))).await,
+        [("ReleaseMemoryOccupationReqOutput", true)]
+    );
+    assert_eq!(
+        control(&engine, memory_request(false, None, Some("wake"))).await,
+        [("ResumeMemoryOccupationReqOutput", true)]
+    );
+    for rank in &engine.ranks {
+        assert_eq!(
+            *rank.device_ops.lock().unwrap(),
+            ["release kv_cache,weights", "resume weights,kv_cache"]
+        );
+    }
+}
+
 #[test]
 fn cancelling_memory_release_preserves_prefixes_when_one_rank_cannot_clear_l1() {
+    for l2 in [false, true] {
+        for snapshot in [false, true] {
+            check_cancelled_release(l2, snapshot);
+        }
+    }
+}
+
+fn check_cancelled_release(l2: bool, snapshot: bool) {
+    let tags = if l2 || snapshot {
+        None
+    } else {
+        Some(&["kv_cache"][..])
+    };
     let ranks = run_memory_scripted(
         Layout::Tp(2),
         true,
         Setup {
             host_l2_rank: Some(1),
+            release_host_cache_on_sleep: l2,
+            release_snapshot_on_sleep: snapshot,
             ..Setup::default()
         },
         vec![vec![
             vec![
                 EngineRequest::Add(Box::new(request("seed", 33, budget(1)))),
-                memory_transition(true, Some(&["kv_cache"])),
+                memory_transition(true, tags),
             ],
             vec![
                 EngineRequest::Control(Box::new(resume())),
@@ -508,6 +698,12 @@ fn coordinated_nccl_memory_cycles_support_split_and_full_wake() {
 
 #[test]
 fn dp_memory_release_and_resume_wait_for_delayed_replicas() {
+    for (l2, snapshot) in [(false, false), (true, false), (false, true), (true, true)] {
+        check_release_while_peer_decodes(l2, snapshot);
+    }
+}
+
+fn check_release_while_peer_decodes(l2: bool, snapshot: bool) {
     let mut scripts = vec![vec![Vec::new(); 65]; 2];
     let release = |rid: &str, tags| {
         EngineRequest::Control(Box::new(ControlRequest::ReleaseMemoryOccupation(
@@ -535,7 +731,11 @@ fn dp_memory_release_and_resume_wait_for_delayed_replicas() {
     let ranks = run_memory_scripted(
         Layout::TpDp { tp: 2, dp: 2 },
         true,
-        Setup::default(),
+        Setup {
+            release_host_cache_on_sleep: l2,
+            release_snapshot_on_sleep: snapshot,
+            ..Setup::default()
+        },
         scripts,
     );
     assert_scripted_tokens(&ranks[0], "awake", 2);

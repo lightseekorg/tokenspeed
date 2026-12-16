@@ -1433,6 +1433,8 @@ def kimi_host_cache():
         pool,
         host_register_chunk_bytes=0,
         host_register_serialize=False,
+        release_host_cache_on_sleep=False,
+        release_snapshot_on_sleep=False,
         draft_pool=None,
         l2_tier=True,
         host_ratio=1.0,
@@ -1467,7 +1469,7 @@ def kimi_host_cache():
         host_cache_executor=executor,
         fence_l2_transfers_before_forward=False,
     )
-    handle.bind_forward_thread()
+    handle.bind_device_thread()
 
     leaf = object.__new__(Leaf)
     configure_prefill(leaf)

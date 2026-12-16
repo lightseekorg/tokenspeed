@@ -131,7 +131,7 @@ run during capture and on every replay, so staging state advances and reader
 release is recorded on the replay's compute stream. Warmups use the same eager
 operations; capture itself records compute without reading the weights. A
 plain decode graph capture cannot replay these host-side operations, so
-decode and aggregated workers using DWDP require `--enforce-eager`.
+decode steps that fetch peer weights require `--enforce-eager`.
 
 Both the CUDA and Ascend `PeerWeightStore` implementations support reinforcement
 learning (RL) lifecycles while keeping stable VA reservations and full-expert
@@ -178,6 +178,12 @@ of these, so it continues to reject Mooncake/disk updates and `discard` at
 startup. An Ascend peer-weight owner outside this tree must make the same
 opt-in in the same release, otherwise its online updates are refused. On Ascend
 NPU, peer weights additionally support eager `decode` and aggregated (`null`)
-roles (`--enforce-eager`). All owners must remain available for the instance
+roles (`--enforce-eager`) with local expert execution. On aggregated workers, an adapter can bind each decode EP group to the
+resident shards of its weight owners while prefill reads the full peer views.
+Several owner groups can tile a worker. The coordinated forward mode selects
+the phase on every rank. Decode sizes its exchanges from its own EP group,
+including zero-row participants.
+See [expert weight sharing](../serving/parallelism/expert-weight-sharing.md)
+for the supported configuration. All owners must remain available for the instance
 lifetime; deployment must terminate the instance on worker failure. Independent
 forwarding does not provide owner replacement or recovery after an owner fails.

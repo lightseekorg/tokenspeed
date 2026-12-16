@@ -72,7 +72,7 @@ TEST(ForwardCacheOpsFree, ReturnsAllPagesToPool) {
     ASSERT_TRUE(AdmitForTest(coordinator, tables, /*num_tokens=*/6));
     ASSERT_LT(pool.NumEmptyLcmBlocks(), free_before);
 
-    FreeRequest(coordinator, tables);
+    coordinator.Free(tables);
     EXPECT_EQ(pool.NumEmptyLcmBlocks(), free_before);
 }
 
@@ -113,7 +113,7 @@ TEST(ForwardCacheOpsPrefill, FirstChunkClaimsHitThenAcquiresOnlyRemainder) {
     CacheFullBlocksForTest(coordinator, r1, hashes8);
     const std::vector<std::int32_t> r1_full_ids = BlockTableLcmBlockIds(r1[0]);
     const std::vector<std::int32_t> r1_swa_ids = BlockTableLcmBlockIds(r1[1]);
-    FreeRequest(coordinator, r1);
+    coordinator.Free(r1);
 
     // r2: same 8-token prefix, 12-token prefill target -> 4 NEW tokens.
     {
@@ -131,7 +131,7 @@ TEST(ForwardCacheOpsPrefill, FirstChunkClaimsHitThenAcquiresOnlyRemainder) {
         EXPECT_EQ(probe[1].AvailableTokens(), 0);
         EXPECT_EQ(coordinator.GroupBlocksNeededFor(0, probe[0], /*num_tokens=*/4), 2);
         EXPECT_EQ(coordinator.GroupBlocksNeededFor(1, probe[1], /*num_tokens=*/4), 2);
-        FreeRequest(coordinator, probe);
+        coordinator.Free(probe);
     }
 
     const std::int32_t free_before = pool.NumEmptyLcmBlocks();

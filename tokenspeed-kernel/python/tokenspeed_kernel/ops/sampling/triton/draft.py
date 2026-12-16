@@ -149,6 +149,43 @@ def _draft_sample_partials(
     tl.store(partial_ids + row * TILES + tile, token)
 
 
+def _embedding_args(table, dest):
+    return table, dest, table.shape[0], table.stride(), dest.stride()
+
+
+@triton.jit
+def _gather_embedding(token, row, embedding, RANK: tl.constexpr):
+    table, dest, vocab, src_stride, dst_stride = embedding
+    token = tl.minimum(tl.maximum(token, 0), vocab - 1).to(tl.int64)
+    cols = tl.arange(0, triton.next_power_of_2(RANK)).to(tl.int64)
+    src = table + token * src_stride[0] + cols * src_stride[1]
+    dst = dest + row * dst_stride[0] + cols * dst_stride[1]
+    tl.store(dst, tl.load(src, cols < RANK, 0), cols < RANK)
+
+
+@triton.jit(do_not_specialize=["token_stride", "anchor_stride"])
+def _draft_embedding_kernel(
+    tokens, token_stride, anchor_out, anchor_stride, embedding, RANK: tl.constexpr
+):
+    row = tl.program_id(0).to(tl.int64)
+    token = tl.load(tokens + row * token_stride)
+    if anchor_out is not None:
+        tl.store(anchor_out + row * anchor_stride, tl.maximum(token, 0))
+    _gather_embedding(token, row, embedding, RANK)
+
+
+def gather_draft_embedding(table, tokens, dest, *, anchor_out=None):
+    if tokens.numel():
+        _draft_embedding_kernel[(tokens.numel(),)](
+            tokens,
+            tokens.stride(0),
+            anchor_out,
+            anchor_out.stride(0) if anchor_out is not None else 0,
+            _embedding_args(table, dest),
+            table.shape[1],
+        )
+
+
 @triton.jit(do_not_specialize=["out_stride", "out_step_stride", "bs"])
 def _draft_sample_reduce(
     partials,
@@ -160,6 +197,8 @@ def _draft_sample_reduce(
     out_stride,
     out_step_stride,
     bs,
+    embedding,
+    RANK: tl.constexpr,
     V: tl.constexpr,
     TILES: tl.constexpr,
     PAD: tl.constexpr,
@@ -184,6 +223,8 @@ def _draft_sample_reduce(
     greedy = tl.load(top_k + slot) == 1
     token = tl.where(greedy & (token == 2147483647), 0, tl.minimum(token, V - 1))
     tl.store(out + (row % bs) * out_stride + (row // bs) * out_step_stride, token)
+    if embedding is not None:
+        _gather_embedding(token, row, embedding, RANK)
 
 
 @triton.jit(
@@ -297,6 +338,7 @@ def triton_draft_sample_and_record(
     inverse_vocab_map,
     bias,
     out,
+    next_embedding,
 ):
     bs = logits.shape[-2]
     if logits.ndim == 3:
@@ -340,6 +382,8 @@ def triton_draft_sample_and_record(
         out.stride(0),
         0 if out.ndim == 1 else out.stride(1),
         bs,
+        _embedding_args(*next_embedding) if next_embedding is not None else None,
+        RANK=next_embedding[0].shape[1] if next_embedding is not None else 0,
         V=vocab,
         TILES=tiles,
         PAD=triton.next_power_of_2(tiles),

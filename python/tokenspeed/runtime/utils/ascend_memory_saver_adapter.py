@@ -35,7 +35,7 @@ except ModuleNotFoundError as exc:
     if exc.name != "torch_npu_memory_saver":
         raise
     raise ModuleNotFoundError(
-        "Install Ascend Memory Saver with 'python -m pip install torch-npu-memory-saver==0.1.7'.",
+        "Install Ascend Memory Saver with 'python -m pip install tokenspeed-torch-memory-saver-npu'.",
         name=exc.name,
     ) from exc
 
