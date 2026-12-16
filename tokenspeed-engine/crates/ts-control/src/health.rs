@@ -250,7 +250,6 @@ impl Health {
             // Current health and check deadlines use publication time, even if
             // the native runtime has not run the deadline task yet.
             self.observe_deadlines(&mut state, published_at);
-            self.expire(&mut state, published_at);
             if state.idle_timeout_at.is_some_and(|at| completed_at > at) {
                 state.idle_timeout_at = None;
             }
@@ -280,7 +279,6 @@ impl Health {
     pub fn check(&self, now: Instant) -> bool {
         let mut state = self.state();
         self.observe_deadlines(&mut state, now);
-        self.expire(&mut state, now);
         self.progress_current(&state, now)
             && Self::can_use_progress(&state)
             && (state.snapshot.no_progress_since.is_some() || self.business_fresh(&state, now))
@@ -293,7 +291,6 @@ impl Health {
             let mut state = self.state();
             let now = Instant::now();
             self.observe_deadlines(&mut state, now);
-            self.expire(&mut state, now);
             if !self.progress_current(&state, now)
                 || (state.mode == ProbeMode::Liveness && !Self::recovered(&state))
             {
@@ -376,7 +373,6 @@ impl Health {
         let mut state = self.state();
         let now = Instant::now();
         self.observe_deadlines(&mut state, now);
-        self.expire(&mut state, now);
         if !self.progress_current(&state, now)
             || state.snapshot.no_progress_since.is_some()
             || (state.mode == ProbeMode::Liveness && !Self::recovered(&state))
@@ -448,7 +444,6 @@ impl Health {
         let mut state = self.state();
         let now = Instant::now();
         self.observe_deadlines(&mut state, now);
-        self.expire(&mut state, now);
         let Some(check) = state.check.take() else {
             return;
         };
@@ -470,6 +465,12 @@ impl Health {
                 ProbeMode::Liveness => check.compute_finished.is_some() && Self::recovered(&state),
             };
         if success && state.mode == ProbeMode::Liveness {
+            // A slot can become blocked between the idle vote and retirement.
+            // Reject this retry without turning a retryable timeout into a stall.
+            if state.idle_timeout_at.is_some() && state.snapshot.no_progress_since.is_some() {
+                check.result.send_replace(Some(false));
+                return;
+            }
             state.idle_timeout_at = None;
         } else if success {
             state.recovery_success = Some(
@@ -549,6 +550,15 @@ impl Health {
     fn evaluate_deadlines(&self, state: &mut State, now: Instant, closing: bool) {
         if state.snapshot.lifecycle != HealthLifecycle::Serving {
             return;
+        }
+        // A delayed timer must not lose an elapsed probe when a busy
+        // interval invalidates its callers or maintenance changes the epoch.
+        if state
+            .check
+            .as_ref()
+            .is_some_and(|check| now >= check.intent.deadline)
+        {
+            self.expire(state, now);
         }
         if now.saturating_duration_since(state.snapshot.last_loop_progress) >= self.timeout {
             Self::fault(state, state.snapshot.last_loop_progress + self.timeout);
@@ -910,6 +920,65 @@ mod tests {
             health.observe_work(Instant::now(), false);
             assert!(health.check(Instant::now()));
         }
+    }
+
+    #[tokio::test]
+    async fn decode_expired_check_survives_delayed_timer_and_invalidation() {
+        for maintenance in [false, true] {
+            let health = active_health(TIMEOUT);
+            health.set_probe_mode(super::ProbeMode::Liveness);
+            let mut first = Box::pin(health.check_forward());
+            poll_pending(first.as_mut()).await;
+            // Simulate a delayed timer with a live loop and an older device result.
+            let now = Instant::now();
+            let deadline = now - Duration::from_secs(2);
+            health.state().check.as_mut().unwrap().intent.deadline = deadline;
+            let completed = deadline - Duration::from_secs(1);
+            if maintenance {
+                health.begin_maintenance();
+                health.mark_serving(now);
+                health.observe_work(now, true);
+            } else {
+                health.observe_work(deadline - TIMEOUT + Duration::from_secs(1), true);
+                assert!(!health.check_forward().await);
+                health.record_business_success(health.epoch(), completed);
+            }
+            assert!(!first.await);
+            assert!(!health.check_forward().await, "maintenance={maintenance}");
+            health.record_business_success(health.epoch(), Instant::now());
+            assert!(health.check_forward().await);
+        }
+    }
+
+    #[tokio::test]
+    async fn decode_retry_cannot_clear_timeout_with_pending_local_work() {
+        let health = active_health(TIMEOUT);
+        health.set_probe_mode(super::ProbeMode::Liveness);
+        let mut first = Box::pin(health.check_forward());
+        poll_pending(first.as_mut()).await;
+        let intent = health.claim_probe().unwrap();
+        health.heartbeat(intent.deadline - Duration::from_secs(1));
+        health.expire(&mut health.state(), intent.deadline);
+        assert!(!first.await);
+        health.retire_probe(intent, false);
+        for _ in 0..3 {
+            let mut retry = Box::pin(health.check_forward());
+            poll_pending(retry.as_mut()).await;
+            let next = health.claim_probe().unwrap();
+            health.observe_work(Instant::now(), true);
+            health.note_probe_compute_finished(next);
+            health.retire_probe(next, true);
+            assert!(!retry.await);
+            assert!(!health.check_forward().await);
+            health.observe_work(Instant::now(), false);
+        }
+        let mut idle = Box::pin(health.check_forward());
+        poll_pending(idle.as_mut()).await;
+        let last = health.claim_probe().unwrap();
+        health.note_probe_compute_finished(last);
+        health.retire_probe(last, true);
+        assert!(idle.await);
+        assert!(health.snapshot().last_business_success.is_none());
     }
 
     #[tokio::test]

@@ -2720,12 +2720,12 @@ fn run_rank<F: Frontend>(
     if event_loop.warm_up(startup::requests(&startup, STARTUP_OUTPUT_TOKENS), stop)? {
         return Ok(());
     }
-    if rank % tp_size == 0 && !setup.owner_handshake_delay.is_zero() {
+    if rank == 0 && !setup.owner_handshake_delay.is_zero() {
         thread::sleep(setup.owner_handshake_delay);
     }
     *event_loop.frontend_mut() = Some(frontend());
     if health.is_some() {
-        event_loop.start_serving_health(Duration::from_secs(20))?;
+        event_loop.start_serving_health()?;
     }
     event_loop.run(stop)
 }
@@ -4363,16 +4363,14 @@ async fn forward_health_expired_admission_never_dispatches_the_old_probe() {
 struct FirstCheckFrontend {
     inner: ScriptedFrontend,
     skip_receives: usize,
-    first_check: Option<(Arc<Health>, tokio::runtime::Handle)>,
+    on_receive: Box<dyn FnMut() + Send>,
 }
 
-impl Frontend for FirstCheckFrontend {
-    fn receive(&mut self, wait: Option<Duration>) -> Vec<EngineRequest> {
-        if self.skip_receives > 0 {
-            self.skip_receives -= 1;
-            return self.inner.receive(wait);
-        }
-        if let Some((health, runtime)) = self.first_check.take() {
+fn first_check(
+    mut first: Option<(Arc<Health>, tokio::runtime::Handle)>,
+) -> Box<dyn FnMut() + Send> {
+    Box::new(move || {
+        if let Some((health, runtime)) = first.take() {
             // run_rank entered Serving before the first receive. Poll the
             // native entry once so this exact round owns its probe, then
             // cancel only the caller, leaving the original timer alive.
@@ -4386,6 +4384,16 @@ impl Frontend for FirstCheckFrontend {
                 }
             });
         }
+    })
+}
+
+impl Frontend for FirstCheckFrontend {
+    fn receive(&mut self, wait: Option<Duration>) -> Vec<EngineRequest> {
+        if self.skip_receives > 0 {
+            self.skip_receives -= 1;
+            return self.inner.receive(wait);
+        }
+        (self.on_receive)();
         self.inner.receive(wait)
     }
 
@@ -4459,7 +4467,7 @@ async fn forward_health_expired_probe_propagates_expert_recording_failure() {
                     outputs: Arc::default(),
                 },
                 skip_receives: 0,
-                first_check: (rank == 0).then(|| (health[0].clone(), runtime.clone())),
+                on_receive: first_check((rank == 0).then(|| (health[0].clone(), runtime.clone()))),
             };
             let spec = RankSpec {
                 rank,
@@ -12281,7 +12289,7 @@ fn a_drain_cancels_the_requests_still_receiving_their_embeddings() {
     for (drain, undo) in [(pause("wait"), resume()), (release, wake)] {
         let tag = drain.reply_tag();
         let undo_tag = undo.reply_tag();
-        let mut script = vec![Vec::new(); 16];
+        let mut script: Script = (0..16).map(|_| Vec::new()).collect();
         script[0].push(EngineRequest::Add(Box::new(epd_request("pending"))));
         // The receive lands on the third poll. Drain on the second round
         // while it is pending, then wait for the landed rows' copy to release
@@ -14694,7 +14702,7 @@ async fn decode_liveness_stream_sync_error_marks_the_replica_fatal() {
     let mut device = fake_device(Layout::Single, 0, &setup);
     device.fail_idle_sync = true;
     let runtime = tokio::runtime::Handle::current();
-    let first_check = Some((health.clone(), runtime));
+    let on_receive = first_check(Some((health.clone(), runtime)));
     let result = tokio::task::spawn_blocking(move || {
         let spec = RankSpec {
             rank: 0,
@@ -14722,7 +14730,7 @@ async fn decode_liveness_stream_sync_error_marks_the_replica_fatal() {
                     outputs: Arc::default(),
                 },
                 skip_receives: 0,
-                first_check,
+                on_receive,
             },
             &AtomicBool::new(false),
         )
@@ -15084,25 +15092,94 @@ async fn decode_remote_arrivals_cannot_starve_an_idle_probe() {
 
 fn check_during_remote_arrivals(skip_receives: usize) {
     let timeout = Duration::from_secs(2);
-    let (mut setup, _) = remote_wait_setup(Role::Decode, timeout);
     let health = Arc::new(Health::new(timeout, Instant::now()));
-    setup.health = vec![health.clone()];
+    let script = (0..8).map(|room| vec![remote_request(room)]).collect();
+    let on_receive = first_check(Some((health.clone(), tokio::runtime::Handle::current())));
+    run_decode_check(health, timeout, script, skip_receives, on_receive);
+}
+
+fn remote_request(room: u64) -> EngineRequest {
+    EngineRequest::Add(Box::new(disaggregated(
+        &format!("remote-{room}"),
+        room,
+        6,
+        4,
+    )))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn decode_retry_cannot_recover_while_waiting_for_a_row() {
+    let timeout = Duration::from_secs(1);
+    let health = Arc::new(Health::new(timeout, Instant::now()));
+    let runtime = tokio::runtime::Handle::current();
+    // Eight rows stay in remote prefill. Bootstrap one more request after
+    // all eight have landed, then claim a retry before its first local plan.
+    let mut script: Script = (0..16).map(|_| Vec::new()).collect();
+    script[0] = (0..8).map(remote_request).collect();
+    script[10] = vec![remote_request(8)];
+    let owner = health.clone();
+    let mut retry = Box::pin(async move { owner.check_forward().await });
+    let mut round = 0;
+    let checked = Arc::new(AtomicBool::new(false));
+    let observed = checked.clone();
+    let local = health.clone();
+    let on_receive = Box::new(move || {
+        runtime.block_on(async {
+            match round {
+                0 => {
+                    assert!(local.snapshot().no_progress_since.is_none());
+                    // Hold the loop at the claim boundary. Only the idle
+                    // probe expires, never the control heartbeat.
+                    let first = local.check_forward();
+                    tokio::pin!(first);
+                    loop {
+                        tokio::select! {
+                            result = &mut first => { assert!(!result); break; }
+                            () = tokio::time::sleep(timeout / 4) => local.heartbeat(Instant::now()),
+                        }
+                    }
+                    tokio::select! {
+                        biased;
+                        result = &mut retry => panic!("retry bypassed scheduling: {result}"),
+                        () = std::future::ready(()) => {}
+                    }
+                }
+                2 => {
+                    assert!(local.snapshot().no_progress_since.is_some());
+                    assert!(local.snapshot().last_business_success.is_none());
+                    tokio::select! {
+                        biased;
+                        result = &mut retry => assert!(!result, "idle retry hid a blocked row"),
+                        () = std::future::ready(()) => panic!("retry did not retire"),
+                    }
+                    assert!(!local.check_forward().await);
+                    observed.store(true, Ordering::Relaxed);
+                }
+                _ => {}
+            }
+        });
+        round += 1;
+    });
+    run_decode_check(health, timeout, script, 11, on_receive);
+    assert!(checked.load(Ordering::Relaxed));
+}
+
+fn run_decode_check(
+    health: Arc<Health>,
+    timeout: Duration,
+    script: Script,
+    skip_receives: usize,
+    on_receive: Box<dyn FnMut() + Send>,
+) {
+    let (mut setup, _) = remote_wait_setup(Role::Decode, timeout);
+    setup.health = vec![health];
     let (mut listeners, addresses) = mesh_listeners(1);
     let device = fake_device(Layout::Single, 0, &setup);
     let idle = device.idle_forwards.clone();
     let frontend = FirstCheckFrontend {
         inner: ScriptedFrontend {
             input: None,
-            script: (0..8)
-                .map(|room| {
-                    vec![EngineRequest::Add(Box::new(disaggregated(
-                        &format!("remote-{room}"),
-                        room,
-                        6,
-                        4,
-                    )))]
-                })
-                .collect(),
+            script: script.into(),
             react: no_reaction,
             reacted: Vec::new(),
             replies: Arc::default(),
@@ -15110,7 +15187,7 @@ fn check_during_remote_arrivals(skip_receives: usize) {
             outputs: Arc::default(),
         },
         skip_receives,
-        first_check: Some((health, tokio::runtime::Handle::current())),
+        on_receive,
     };
     let spec = RankSpec {
         rank: 0,
@@ -15221,12 +15298,16 @@ async fn queued_prefill_probe_leaves_remote_wait_business_budget_idle() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn decode_liveness_after_slow_owner_handshake() {
-    let (mut setup, _) = remote_wait_setup(Role::Decode, Duration::from_millis(500));
-    setup.owner_handshake_delay = Duration::from_millis(1100);
-    let engine = start_ranks_with(Layout::Tp(2), 0, Tiers::DeviceOnly, setup).await;
-    assert_eq!(check_health(&engine).await, [true]);
-    for rank in &engine.ranks {
-        assert_eq!(rank.idle_synchronizations.load(Ordering::Relaxed), 1);
+    // Delay just one owner past the mesh operation timeout. Both its TP
+    // follower and the other DP owner must wait for registration.
+    for layout in [Layout::Tp(2), Layout::TpDp { tp: 2, dp: 2 }] {
+        let (mut setup, _) = remote_wait_setup(Role::Decode, Duration::from_millis(500));
+        setup.owner_handshake_delay = Duration::from_millis(1100);
+        let engine = start_ranks_with(layout, 0, Tiers::DeviceOnly, setup).await;
+        assert_eq!(check_health(&engine).await, vec![true; layout.sizes().2]);
+        for rank in &engine.ranks {
+            assert_eq!(rank.idle_synchronizations.load(Ordering::Relaxed), 1);
+        }
     }
 }
 

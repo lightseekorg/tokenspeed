@@ -116,14 +116,12 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
 
     /// Start the heartbeat only after registration on all owners sharing the
     /// first serving round. Independent replicas need no cross-DP barrier.
-    pub fn start_serving_health(&mut self, handshake_timeout: Duration) -> Result<(), LoopError> {
-        // Registration can outlast an active collective. Keep its own finite
-        // budget without changing the mesh timeout for subsequent rounds.
+    pub fn start_serving_health(&mut self) -> Result<(), LoopError> {
+        // As with the ingress relay, peers can arrive before the owner even
+        // starts its bounded registration. Do not start a second deadline.
         for group in std::iter::once(&self.ranks.replica).chain(self.ranks.dp.iter()) {
             if group.size() > 1 {
-                self.ranks
-                    .mesh
-                    .all_gather_with_timeout(group, &[1], Some(handshake_timeout))?;
+                self.ranks.mesh.all_gather_with_timeout(group, &[1], None)?;
             }
         }
         if let Some(health) = &self.health {

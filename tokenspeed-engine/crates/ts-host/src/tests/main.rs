@@ -627,3 +627,53 @@ fn bootstrap_selects_the_memory_protocol_for_the_rank() {
         },
     );
 }
+
+#[test]
+fn startup_wait_exits_on_sigterm() {
+    run_in_child("tests::startup_wait_exits_on_sigterm", || {
+        interrupt_registration("-TERM");
+    });
+}
+
+#[test]
+fn startup_wait_exits_on_sigint() {
+    run_in_child("tests::startup_wait_exits_on_sigint", || {
+        interrupt_registration("-INT");
+    });
+}
+
+fn interrupt_registration(signal: &str) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use ts_collective::{Group, Listener, Mesh};
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let wait = super::watch_signals(stop.clone()).unwrap();
+    let owner = Listener::bind("127.0.0.1").unwrap();
+    let follower = Listener::bind("127.0.0.1").unwrap();
+    let addresses = [&owner, &follower].map(|l| format!("127.0.0.1:{}", l.port().unwrap()));
+    let peer_addresses = addresses.clone();
+    let peer =
+        thread::spawn(move || Mesh::connect(0, owner, &peer_addresses, SIGNAL_TIMEOUT).unwrap());
+    let mut mesh = Mesh::connect(1, follower, &addresses, SIGNAL_TIMEOUT).unwrap();
+    // The owner stays connected but never enters the startup collective.
+    let held = peer.join().unwrap();
+    let replica = Group::new(1, vec![0, 1], 1).unwrap();
+    let (entered, ready) = std::sync::mpsc::channel();
+    let flag = stop.clone();
+    let worker = thread::spawn(move || {
+        wait.run(&flag, mesh.interrupt_handle().unwrap(), || {
+            entered.send(()).unwrap();
+            mesh.all_gather_with_timeout(&replica, &[1], None)?;
+            Ok(())
+        })
+    });
+    ready.recv_timeout(SIGNAL_TIMEOUT).unwrap();
+    assert!(Command::new("kill")
+        .args([signal, &std::process::id().to_string()])
+        .status()
+        .unwrap()
+        .success());
+    assert!(!worker.join().unwrap().unwrap());
+    assert!(stop.load(Ordering::Relaxed));
+    drop(held);
+}

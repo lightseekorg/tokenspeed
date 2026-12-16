@@ -99,6 +99,12 @@ ControlReplySlim.success. Typed CheckHealthReqInput returns
 CheckHealthReqOutput.success, preserving rid and http_worker_ipc. The
 transport handles these asynchronously on its independent I/O runtime.
 
+The serving heartbeat starts after the participating owners finish registration.
+The frontend handshake retains its own timeout. Waiting peers do not start
+another handshake deadline while the owner registers. SIGTERM and SIGINT
+interrupt the startup rendezvous. Once serving, ranks finish their current
+round together before stopping.
+
 A serving DP needs a recent control heartbeat. When local business work
 arrives, the DP has one timeout interval to complete a valid forward. Each
 valid business completion starts the next interval. New arrivals and health
@@ -139,7 +145,9 @@ precedence over this retry path, even after the queue drains.
 
 Queue drain and a heartbeat alone cannot resolve a progress fault. Probe
 success answers only the pending check and never refreshes business time.
-A timed-out check keeps its terminal result. Later callers may use fresh
+A retry that finishes while local work is pending cannot clear an idle
+timeout. The original deadline applies even when the timer fires late or
+maintenance intervenes. A timed-out check keeps its terminal result. Later callers may use fresh
 business evidence while previously claimed work retires. Startup and
 maintenance suspend serving health, and a Fatal device or collective error
 requires a process restart.

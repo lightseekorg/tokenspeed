@@ -870,9 +870,48 @@ impl HostConfig {
     }
 }
 
+/// Only the startup rendezvous can be interrupted. Serving ranks still
+/// finish their round together on shutdown.
+#[derive(Default)]
+struct StartupWait(Mutex<Option<ts_collective::Interrupt>>);
+
+impl StartupWait {
+    fn run(
+        &self,
+        stop: &AtomicBool,
+        interrupt: ts_collective::Interrupt,
+        register: impl FnOnce() -> Result<(), LoopError>,
+    ) -> Result<bool, LoopError> {
+        {
+            let mut slot = self.0.lock().unwrap();
+            if stop.load(Ordering::Relaxed) {
+                return Ok(false);
+            }
+            *slot = Some(interrupt);
+        }
+        let result = register();
+        // Taking the handle under the same lock prevents a late signal
+        // from closing sockets after the first serving round starts.
+        if self.0.lock().unwrap().take().is_none() {
+            return Ok(false);
+        }
+        result.map(|()| true)
+    }
+
+    fn stop(&self, stop: &AtomicBool) {
+        let mut slot = self.0.lock().unwrap();
+        stop.store(true, Ordering::Relaxed);
+        if let Some(interrupt) = slot.take() {
+            interrupt.shutdown();
+        }
+    }
+}
+
 /// Set `stop` on SIGTERM or SIGINT, so the loop finishes its round and the
 /// host shuts down in order.
-fn watch_signals(stop: Arc<AtomicBool>) -> std::io::Result<()> {
+fn watch_signals(stop: Arc<AtomicBool>) -> std::io::Result<Arc<StartupWait>> {
+    let startup = Arc::new(StartupWait::default());
+    let waiter = startup.clone();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_io()
         .build()?;
@@ -893,9 +932,9 @@ fn watch_signals(stop: Arc<AtomicBool>) -> std::io::Result<()> {
                     _ = interrupt.recv() => tracing::info!("SIGINT: stopping"),
                 }
             });
-            stop.store(true, Ordering::Relaxed);
+            waiter.stop(&stop);
         })?;
-    Ok(())
+    Ok(startup)
 }
 
 /// Select the rank's memory protocol before Python initializes the device.
@@ -937,7 +976,7 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
         })
         .transpose()?;
     let stop = Arc::new(AtomicBool::new(false));
-    watch_signals(stop.clone())?;
+    let startup_wait = watch_signals(stop.clone())?;
 
     let (bootstrap, outbox, peer_outbox, shared_l2_handle, mode, replica_memory_transitions) =
         Python::attach(|py| {
@@ -1273,6 +1312,7 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
             });
         peer.set_metrics(logical, physical);
     }
+    let interrupt = ranks.mesh.interrupt_handle()?;
     let mut event_loop = EventLoop::new(
         scheduler,
         data_plane,
@@ -1326,12 +1366,11 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
         }
         call("report_ready")?;
         call("enter_serving")?;
-        event_loop.start_serving_health(HANDSHAKE_TIMEOUT)?;
-        Ok(true)
+        Ok(startup_wait.run(&stop, interrupt, || event_loop.start_serving_health())?)
     })();
     let served = match registered {
         Ok(true) => event_loop.run(&stop),
-        // Stopped while serving the startup requests.
+        // Stopped during warm-up or registration.
         Ok(false) => Ok(()),
         Err(error) => {
             health.mark_fatal();
