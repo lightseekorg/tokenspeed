@@ -2864,10 +2864,14 @@ The contract a model (in tree or a plugin) implements:
   envelopes](numerics.md).)
 * The existing DP batch exchange identifies ranks whose current chunk has
   prompt rows to score. Only LM-head groups spanning attention DP replicas
-  with at least one such rank agree on the largest local prompt row count
-  and the smallest active chunk limit. Each rank projects its local
-  rows through the shared head, joining with zero rows once its own plan is
-  exhausted. Idle and decode-only peers join from the first chunk. Scores
+  with at least one such rank exchange prompt counts and chunk limits
+  alongside sampled row counts. All ranks derive each chunk's split sizes
+  from that exchange using the smallest active limit. With attention TP1,
+  the all-to-all returns only each owner's rows, so the limit applies per
+  owner. With replicated rows, each rank gathers the full vocabulary for
+  all owners. The limit then applies to the combined distinct rows in DP
+  order, counting each attention TP group once. Idle, decode-only and
+  exhausted peers participate with zero prompt rows. Scores
   stay with the request owner. Pure decode and unscored prefill chunks skip
   this agreement, including chunks before the requested logprob start.
 * Pipeline parallelism: the last stage scores the prompt logprobs (on its

@@ -50,7 +50,7 @@ class DpForwardMetadata:
     all_decode_or_idle: bool
     all_extend: bool
     need_idle_forward: bool
-    prompt_logprob_ranks: frozenset[int] = frozenset()
+    prompt_logprob_ranks: frozenset[int]
 
     @classmethod
     def from_ranks(
@@ -60,7 +60,7 @@ class DpForwardMetadata:
         global_batch_size: list[int],
         global_num_extends: list[int],
         need_idle_forward: bool,
-        prompt_logprob_ranks: frozenset[int] = frozenset(),
+        prompt_logprob_ranks: frozenset[int],
     ) -> DpForwardMetadata:
         """The metadata from every rank's batch, in rank order.
 

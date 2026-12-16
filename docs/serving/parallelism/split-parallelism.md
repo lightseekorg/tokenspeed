@@ -183,7 +183,8 @@ exchange the counts. A drafter sharing the target's head must build its own
 head on the same layout (the NextN, Eagle3-MLA and Llama-Eagle3 drafters do;
 TokenSpeed refuses the others with a clear error). A sharded head with a
 different TP width from attention cannot combine with `--dp-sampling`.
-To score prompt tokens, set `return_logprob=true` and `logprob_start_len=0`.
+To score prompt tokens, start the server with `--enable-output-logprobs`
+and set `return_logprob=true` and `logprob_start_len=0` in the request.
 The LM-head group coordinates the chunks even when different ranks have
 different prompt lengths. Each rank returns scores for its own requests.
 Models that discard prompt activations still cannot return prompt logprobs.

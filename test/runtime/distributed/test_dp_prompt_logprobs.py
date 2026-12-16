@@ -32,10 +32,9 @@ import torch.multiprocessing as mp
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
-register_cuda_ci(est_time=60, suite="runtime-4gpu", exclusive_group="process-groups")
+register_cuda_ci(est_time=60, suite="runtime-2gpu", exclusive_group="process-groups")
 
-# One idle rank, two uneven prefill plans and a decode-only peer.
-COUNTS = (0, 1, 7, 2)
+WORLD_SIZE = 2
 
 
 def test_only_head_groups_with_planned_rows_join_prompt_scoring():
@@ -48,7 +47,7 @@ def test_only_head_groups_with_planned_rows_join_prompt_scoring():
     ctx = ForwardContext(None, None, 0, 0, 0, ForwardMode.IDLE, None)
     for scoring, join in [((), False), ((2,), False), ((1,), True), ((), False)]:
         dp = DpForwardMetadata.from_ranks(
-            global_num_tokens=list(COUNTS),
+            global_num_tokens=[0, 1, 7, 2],
             global_batch_size=[0, 1, 1, 1],
             global_num_extends=[0, 1, 1, 0],
             prompt_logprob_ranks=frozenset(scoring),
@@ -60,6 +59,31 @@ def test_only_head_groups_with_planned_rows_join_prompt_scoring():
         assert not metadata.needs_prompt_scoring(None)
 
 
+@pytest.mark.parametrize(
+    "owners,limit", [([256] * 4, 256), ([0, 2, 7, 1], 3), ([3, 0, 1, 5], 1)]
+)
+def test_replicated_prompt_chunks_share_one_vocab_gather_budget(owners, limit):
+    from tokenspeed.runtime.layers.logits_processor import _prompt_chunks
+
+    counts = [n for n in owners for _ in range(2)]
+    schedules = [
+        list(_prompt_chunks(counts, limit, rank=rank, replicas=2))
+        for rank in range(len(counts))
+    ]
+    # Every distinct DP row is scored once, in order, including chunks
+    # spanning two owners. Both attention peers contribute the same slice.
+    consumed = [0] * len(counts)
+    for step in zip(*schedules, strict=True):
+        sizes = [end - begin for begin, end, _ in step]
+        assert sizes[::2] == sizes[1::2]
+        assert 0 < sum(sizes[::2]) <= limit
+        for rank, (begin, end, splits) in enumerate(step):
+            assert splits == sizes
+            assert begin == consumed[rank]
+            consumed[rank] = end
+    assert consumed == counts
+
+
 def _worker(rank: int, rendezvous: str):
     torch.cuda.set_device(rank)
     device = torch.device("cuda", rank)
@@ -67,7 +91,7 @@ def _worker(rank: int, rendezvous: str):
         "nccl",
         init_method=rendezvous,
         rank=rank,
-        world_size=len(COUNTS),
+        world_size=WORLD_SIZE,
         device_id=device,
         timeout=timedelta(seconds=90),
     )
@@ -99,7 +123,8 @@ def _check_prompt_chunks(rank: int, device: torch.device):
     from tokenspeed.runtime.utils.env import global_server_args_dict
 
     torch.backends.cuda.matmul.allow_tf32 = False
-    group = tuple(range(len(COUNTS)))
+    global_server_args_dict["force_deterministic_rsag"] = True
+    group = tuple(range(WORLD_SIZE))
     process_group_manager.register_process_group("nccl", group, dist.group.WORLD)
     set_global_backend(NcclBackend())
     vocab, hidden_size = 32768, 8
@@ -136,57 +161,64 @@ def _check_prompt_chunks(rank: int, device: torch.device):
             skip_all_gather=True,
         )
         processor.prepare_communication(head)
-        for chunk in (1, 3, 16):
-            count = COUNTS[rank]
-            hidden = (
-                torch.arange(count * hidden_size, device=device).reshape(
-                    count, hidden_size
+        # Uneven plans, an idle peer and a decode-only peer in turn.
+        for counts, scoring in [((1, 7), (0, 1)), ((0, 7), (1,)), ((7, 2), (0,))]:
+            for chunk in (1, 3, 16):
+                count = counts[rank]
+                hidden = (
+                    torch.arange(count * hidden_size, device=device).reshape(
+                        count, hidden_size
+                    )
+                    % 13
+                    - 6
+                ).float() / 8
+                targets = (
+                    torch.arange(count, device=device, dtype=torch.int64) * 13 + rank
                 )
-                % 13
-                - 6
-            ).float() / 8
-            targets = torch.arange(count, device=device, dtype=torch.int64) * 13 + rank
-            plan = None
-            top_k = 5 if order == "torch" else 0
-            if rank in (1, 2):
-                plan = InputLogprobRows(
-                    rows=torch.arange(count, device=device),
-                    targets=targets,
-                    slots=torch.zeros(count, device=device, dtype=torch.int64),
-                    num_input_rows=count,
-                    chunk_tokens=chunk + rank % 2,
-                    rows_per_rank=None,
-                    gathered_to_rows=None,
-                    top_k=top_k,
+                plan = None
+                top_k = 5 if order == "torch" else 0
+                if rank in scoring:
+                    plan = InputLogprobRows(
+                        rows=torch.arange(count, device=device),
+                        targets=targets,
+                        slots=torch.zeros(count, device=device, dtype=torch.int64),
+                        num_input_rows=count,
+                        chunk_tokens=chunk + rank % 2,
+                        rows_per_rank=None,
+                        gathered_to_rows=None,
+                        top_k=top_k,
+                    )
+                    mode = ForwardMode.EXTEND
+                    sampled = torch.tensor([count - 1], device=device)
+                else:
+                    mode = ForwardMode.DECODE if count else ForwardMode.IDLE
+                    sampled = torch.arange(count, device=device)
+                metadata = LogitsMetadata(
+                    forward_mode=mode,
+                    query_shard=None,
+                    input_logprob_rows=plan,
+                    prompt_logprob_ranks=frozenset(scoring),
+                    gather_ids=sampled,
+                    all_decode_or_idle=False,
+                    global_num_tokens=list(counts),
+                    logits_rows_selected=not count,
                 )
-            metadata = LogitsMetadata(
-                forward_mode=ForwardMode.DECODE if rank == 3 else ForwardMode.EXTEND,
-                query_shard=None,
-                input_logprob_rows=plan,
-                prompt_logprob_ranks=frozenset((1, 2)),
-                gather_ids=torch.arange(count, device=device),
-                all_decode_or_idle=False,
-                global_num_tokens=list(COUNTS),
-                logits_rows_selected=rank == 0,
-            )
-            output = processor(None, hidden, head, metadata)
-            expected = hidden @ weight.T
-            assert torch.equal(output.next_token_logits, expected)
-            if plan is None:
-                assert output.input_token_logprobs is None
-            else:
-                expected_scores = gather_token_logprobs(
-                    expected, targets, logprob_order=order
-                )
-                assert torch.equal(output.input_token_logprobs, expected_scores)
-                if top_k:
-                    values, ids = top_token_logprobs(expected, top_k)
-                    assert torch.equal(output.input_top_logprobs_val, values)
-                    assert torch.equal(output.input_top_logprobs_idx, ids)
+                output = processor(None, hidden, head, metadata)
+                expected = hidden @ weight.T
+                assert torch.equal(output.next_token_logits, expected[sampled])
+                if plan is None:
+                    assert output.input_token_logprobs is None
+                else:
+                    expected_scores = gather_token_logprobs(
+                        expected, targets, logprob_order=order
+                    )
+                    assert torch.equal(output.input_token_logprobs, expected_scores)
+                    if top_k:
+                        values, ids = top_token_logprobs(expected, top_k)
+                        assert torch.equal(output.input_top_logprobs_val, values)
+                        assert torch.equal(output.input_top_logprobs_idx, ids)
 
 
-@pytest.mark.skipif(
-    torch.cuda.device_count() < len(COUNTS), reason="requires four GPUs"
-)
+@pytest.mark.skipif(torch.cuda.device_count() < WORLD_SIZE, reason="requires two GPUs")
 def test_dp_prompt_chunks_nccl(tmp_path):
-    mp.spawn(_worker, args=((tmp_path / "rv").as_uri(),), nprocs=len(COUNTS))
+    mp.spawn(_worker, args=((tmp_path / "rv").as_uri(),), nprocs=WORLD_SIZE)
