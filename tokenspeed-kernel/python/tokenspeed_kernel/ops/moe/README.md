@@ -285,6 +285,16 @@ honor the layer's `SigmoidRenorm` normalization setting. This provider has
 the same weight and activation requirements as the CuTe logits path above.
 For MTP models with FP8 draft experts, select `--draft-moe-backend flashinfer_trtllm`.
 
+For single-rank service on a two-domain SM107, `--moe-backend flashinfer_dual_domain`
+places the two expert ranges on their respective memory domains. It requires
+FlashInfer locality-domain streams and CUDA driver bindings with locality-domain
+allocation support. The fused router accepts BF16 top-10 logits for 512 local
+NVFP4 experts (hidden size 2560, expert intermediate size 640) with standard
+SwiGLU. For 33–512 rows with deferred finalization it routes once and runs FC1
+and FC2 on both domain streams. Their output uses the usual slot-order reduction.
+Other row counts use the hybrid kernels on the same contiguous weight matrices.
+Weight release and resume preserve their virtual addresses.
+
 ### TRT-LLM MXFP4 activation
 
 FlashInfer TRT-LLM MXFP4 defaults to standard SwiGLU (`silu(gate) * up`)
@@ -413,6 +423,14 @@ have distinct content-keyed kernel caches, and route metadata is refreshed on
 replay. Performance depends on routing; benchmark the intended workload.
 
 ### Fused NVFP4 quantization and routing
+
+The SM107 routing frontend also has a two-domain entry for two equal expert
+ranges. It computes global top-k and activation quantization once. Each
+FlashInfer body receives tile counts, local expert IDs, and permuted token rows
+for its range. Both bodies share the inverse map into a joined FC2 output.
+The caller supplies the second body's starting row so unused workspace at
+the end of the first body is handled correctly. This kernel entry can be
+exercised independently of service dispatch and weight placement.
 
 On SM107, `TOKENSPEED_FUSED_NVFP4_ROUTING=1` lets the FlashInfer TRT-LLM
 NVFP4 backend combine three operations in one CUDA launch. It selects the
@@ -1061,6 +1079,15 @@ router and do not depend on the FlashInfer package shipping its experimental
 kernel sources (release wheels omit them). Prepare/warm up before graph capture;
 no persistent activation tensors are cached per layer by this adapter.
 
+## Kimi-K3 shared-expert reduction
+
+With attention DP and TP, decode graphs start the shared-expert reduce-scatter
+after EP combine and overlap it with routed normalization and up projection.
+Startup warmup prepares both the standalone projection and the fused projection
+with residual addition used by eager forwards. Graphs whose stream-fork
+branches stay on the capturing stream (HIP) cannot overlap the reduction, so
+they keep the fused projection.
+
 ## Kimi-K3 MXFP4 MegaMoE (`flashinfer_cutedsl.py`)
 
 `flashinfer_mxfp4_situ_mega_moe_apply` (`solution="mega_moe"`) runs FlashInfer's
@@ -1077,8 +1104,12 @@ share one set of workspaces (`thirdparty/flashinfer/kimi_mega_moe.py`).
 A workspace's token capacity is a compile-time parameter; the live row count
 is not. Both MegaMoE runners use the runtime's startup tuning capacity.
 `MoELayer.input_buffers` prepares shared storage in the CPU-backed workspace
-region during warmup. MXFP4 compiles power-of-two capacities from 128 to that
+region during warmup. MXFP4 compiles power-of-two capacities from 64 to that
 bound over shared storage, with fixed region and counter offsets across variants.
+The 64- and 128-token buckets signal each input as soon as it is ready.
+They use 64-row expert tiles when the average number of routes per expert
+at capacity (`capacity * top_k * ep_size / num_experts`) is at most 32.
+Larger buckets keep FlashInfer's default tactics.
 Each variant is warmed before capture. The router writes IDs and scores directly
 into the selected capacity's buffers, and the quantizer writes MXFP8 values
 and scales there. Only unused route rows need masking; there is no routing-copy
@@ -1414,12 +1445,10 @@ input, and an output gate on MLA; `attention_supports()` in
    (`split_tactic`): 64-row weight tiles, one token tile, the deepest K split
    in {4, 2, 1} whose grid fits the SMs (2 for every K3 shard on 212 SMs,
    about 200 CTAs for KDA) and the deepest pipeline.
-   A Kimi-K3.1 DSA layer's projection also carries its indexer's `wk` and
-   `weights_proj` rows, which read the same attention input:
-   `[q_a | kv_a | gate | wk | weights_proj]`, 3808 rows per rank. The model
-   packs that weight once when it binds the chain (`pack_decode_projection`);
-   the parameters become views of its rows, so no weight is duplicated and
-   every other path reads the same values.
+   Kimi-K3.1 DSA layers reuse the BF16 input projection shared by prefill
+   and decode. At TP8, `pack_input_projection` returns 3,808 rows per rank
+   in `[q_a | kv_a | gate | wk | weights_proj]` order. The parameters are
+   views of the packed weight, so in-place reloads update it directly.
 3. Run the attention core as usual, through the attention's `o_proj_input`
    (Kimi-K3.1's DSA layers select their indexer's top-k there, as in their
    `forward`, with the index keys and head weights read from the packed

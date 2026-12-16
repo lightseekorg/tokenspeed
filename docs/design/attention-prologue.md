@@ -23,6 +23,11 @@ When the decode top-k `StreamFork` has an auxiliary stream, DSA decode instead
 keeps the MLA prologue on the main stream to overlap with the forked top-k
 rather than folding it into the index-K write.
 
+Kimi-K3.1 DSA projects the index key and head weights together with BF16
+QKV-a and the gate in prefill and decode. With projection TP, each shard
+computes its share of the combined projection and the existing all-to-all
+restores local token rows. The cache writes read views of that result.
+
 ## One entry per attention shape
 
 `tokenspeed_kernel.ops.attention.prologue` exposes two operations, dispatched
@@ -288,6 +293,11 @@ slots and an ownership mask. Rows another rank owns, and padding rows, resolve
 to slot 0 with a False mask, and every latent store skips them. Head caches
 are never sharded, so their pools take no mask. Without a placement the slots
 pass through and the mask is None.
+
+Index-K and latent KV writes at the same versioned slots and placement
+share one translation per forward on CUDA and ROCm. Resolve it on the main
+stream before the writers fork. Each draft window invalidates the previous
+translation, and graph replay recomputes it from the refreshed slots.
 
 Under query context parallelism a rank computes only its shard of the extend
 rows but may own pages of rows another rank computed, so the write gathers

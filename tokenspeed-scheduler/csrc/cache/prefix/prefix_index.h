@@ -411,6 +411,7 @@ public:
     // The coordinator tracks the Device tier of each group it caches, before
     // anything is registered there.
     void TrackParentEntries(const BlockPool& pool) {
+        _assert(!pool.IsL1MappedHostGroup(group_id_), "L1 mapped host groups do not track LCM parent entries");
         CacheEntries& cache_index = cacheEntries(pool);
         _assert(cache_index.parent_entries.empty() && cache_index.entries.empty(),
                 "an index tier tracks its parents once, before anything is registered");
@@ -442,13 +443,14 @@ public:
             }
             mergeSession(*existing_it, session);
             touchEntry(cache_index, existing_it, access_epoch);
-            noteHostPinned(cache_index, *existing_it);
             return;
         }
         // One key lookup finds the canonical entry or indexes a new one,
         // created with its key; a throw on the way leaves neither.
-        const auto [entry_it, inserted] = cache_index.by_key.FindOrInsert(
-            key, [&] { return cache_index.entries.emplace(cache_index.entries.end(), key); });
+        const auto [entry_it, inserted] = cache_index.by_key.FindOrInsert(key, [&] {
+            _assert(!block_ref.HasPinnedCounterBinding(), "a cache block can belong to at most one PrefixCacheIndex");
+            return cache_index.entries.emplace(cache_index.entries.end(), key);
+        });
         if (!inserted) {
             if (entry_it->boundary_kind < boundary_kind) {
                 entry_it->boundary_kind = boundary_kind;
@@ -456,7 +458,6 @@ public:
             mergeSession(*entry_it, session);
             touchEntry(cache_index, entry_it, access_epoch);
             block_ref = entry_it->block_ref;
-            noteHostPinned(cache_index, *entry_it);
             return;
         }
 
@@ -485,7 +486,7 @@ public:
         }
         linkCommonEntry(cache_index, entry_it);
         linkDiskCommonEntry(cache_index, entry_it);
-        noteHostPinned(cache_index, entry);
+        entry.pin_binding.Bind(entry.block_ref, &cache_index.pinned_entries, entry.boundary.HostPinnedCounter());
         if (cache_index.boundary_tree) {
             if (auto* checkpoints = cache_index.boundary_tree->GdsCheckpoints()) {
                 entry.recovery_residency = RecoveryIndex::Residency{*checkpoints->RecoveryDependencies(), key,
@@ -585,9 +586,7 @@ public:
         auto entry = findEntry(*entries, key);
         if (entry == entries->entries.end()) return {};
         if (!entry->cleaning_registration) entry->cleaning_registration = std::make_shared<CleaningRegistration>();
-        CleaningSource source{entry->cleaning_registration, entry->block_ref};
-        noteHostPinned(*entries, *entry);
-        return source;
+        return CleaningSource{entry->cleaning_registration, entry->block_ref};
     }
 
     CacheBlockRef Find(const BlockPool& pool, const CacheKey& key) const {
@@ -595,15 +594,11 @@ public:
         if (cache_index == nullptr) {
             return {};
         }
-        auto* mutable_index = const_cast<CacheEntries*>(cache_index);
-        validateKey(key);
-        CacheEntryIterator entry_it = mutable_index->by_key.Find(key);
-        if (entry_it == mutable_index->entries.end()) {
+        const ConstCacheEntryIterator entry_it = findEntry(*cache_index, key);
+        if (entry_it == cache_index->entries.end()) {
             return {};
         }
-        CacheBlockRef result = entry_it->block_ref;
-        noteHostPinned(*mutable_index, *entry_it);
-        return result;
+        return entry_it->block_ref;
     }
 
     std::optional<CachedBlockSnapshot> Inspect(const BlockPool& pool, const CacheKey& key) const {
@@ -1008,13 +1003,19 @@ public:
         const CacheEntries* cache_index = findCacheEntries(pool);
         return cache_index == nullptr ? 0 : static_cast<std::int32_t>(cache_index->entries.size());
     }
+    // O(1) across all tiers: maintained directly on CacheBlockControl's
+    // 1 <-> 2 ownership transitions (including deferred peer releases awaiting
+    // finishPeerRelease).
     std::int32_t NumPinnedEntries(const BlockPool& pool) const {
         const CacheEntries* cache_index = findCacheEntries(pool);
         if (cache_index == nullptr) {
             return 0;
         }
-        return static_cast<std::int32_t>(std::ranges::count_if(
-            cache_index->entries, [](const CacheEntry& cache_entry) { return cache_entry.block_ref.use_count() > 1; }));
+#ifndef NDEBUG
+        _assert(cache_index->pinned_entries == countPinnedEntriesExact(*cache_index),
+                "tracked pinned entry count drifted from the tier's owners");
+#endif
+        return cache_index->pinned_entries;
     }
 
     // An upper bound: traversal removes pinned entries lazily, and ownership
@@ -1265,6 +1266,7 @@ public:
         _assert(entry_it != cache_index->entries.end(), "a moved block is indexed at its location");
         _assert(findEntry(*cache_index, to->Location()) == cache_index->entries.end(),
                 "an entry moves onto an unindexed location");
+        _assert(!to.HasPinnedCounterBinding(), "a relocation destination block cannot already be indexed");
         // Counted before the move, so that a throw below cannot leave an
         // eviction handle vouching for a moved entry.
         ++cache_index->membership;
@@ -1272,8 +1274,7 @@ public:
         cache_index->by_location.Set(to->Location(), entry_it);
         entry_it->unique_observer.Reset();
         entry_it->use_observer.Reset();
-        entry_it->host_pin_observer.Reset();
-        entry_it->boundary.SetHostPinned(false);
+        entry_it->pin_binding.Reset();
         cache_index->by_location.Erase(from);
         if (entry_it->disk_common_order.Registered() && to->Location().lcm_block_id != from.lcm_block_id) {
             const auto old_lcm = static_cast<std::size_t>(from.lcm_block_id);
@@ -1283,6 +1284,8 @@ public:
             ++cache_index->disk_common_by_parent[new_lcm];
         }
         entry_it->block_ref = to;
+        entry_it->pin_binding.Bind(entry_it->block_ref, &cache_index->pinned_entries,
+                                   entry_it->boundary.HostPinnedCounter());
         if (entry_it->checkpoints) {
             entry_it->use_observer.Observe(entry_it->block_ref, recordCheckpointRelease, &*entry_it);
         }
@@ -1294,7 +1297,6 @@ public:
         if (entry_it->available_order.Suspended()) {
             entry_it->unique_observer.Observe(entry_it->block_ref, restoreAvailable, &*entry_it);
         }
-        noteHostPinned(*cache_index, *entry_it);
     }
 
     // True when every occupied child of the LCM parent is an unpinned entry of
@@ -1342,7 +1344,6 @@ public:
             // The returned RAII owner pins the block. As for Find(), traversal
             // suspends its order node only if it actually reaches this entry.
             match.blocks[i] = entry_it->block_ref;
-            noteHostPinned(*cache_index, *entry_it);
             if (!entry_it->was_acquired) {
                 entry_it->was_acquired = true;
                 const std::int32_t btokens = entry_it->boundary ? entry_it->boundary.node().boundary_tokens : 0;
@@ -1439,9 +1440,9 @@ private:
         CacheEntry* common_peer{nullptr};
         CacheEntry* disk_peer{nullptr};
         SessionCacheOwner session;
-        // Declared after `boundary` and `block_ref` so destruction disconnects
-        // before either is torn down.
-        CacheBlockUniqueObserver host_pin_observer;
+        // Declared after `block_ref` and `boundary` so destruction unbinds
+        // pinned counters before either the block or boundary node is released.
+        CacheBlockPinnedCounterBinding pin_binding;
         RecoveryIndex::Residency recovery_residency;
         std::shared_ptr<const CleaningRegistration> cleaning_registration;
     };
@@ -1455,7 +1456,8 @@ private:
     };
 
     struct CacheEntries {
-        CacheEntries(std::int32_t packing, std::int32_t parents) : by_location{packing, parents, entries.end()} {}
+        CacheEntries(std::int32_t packing, std::int32_t parents, std::int32_t first_parent)
+            : by_location{packing, parents, entries.end(), first_parent} {}
         // The entry list allocates from entry_memory, the order indices and
         // lookup tables point into the list, and cursors and common peers
         // point at this object: it never copies or moves.
@@ -1463,6 +1465,9 @@ private:
         CacheEntries& operator=(const CacheEntries&) = delete;
         CacheEntries(CacheEntries&&) = delete;
         CacheEntries& operator=(CacheEntries&&) = delete;
+        // Declared before `entries` so ~CacheEntries() unbinds every entry's
+        // pinned_counter_ while `pinned_entries` is still alive.
+        std::int32_t pinned_entries{0};
         // Owns each CacheEntry once. The maps are non-owning secondary indices
         // into stable list nodes. available_order keeps eviction candidates
         // sorted by age; common_order keeps shared keys in source age order.
@@ -1540,18 +1545,9 @@ private:
         ++host.disk_common_by_parent[lcm_id];
     }
 
-    static void clearHostPinned(void* context) noexcept {
-        auto& entry = *static_cast<CacheEntry*>(context);
-        entry.boundary.SetHostPinned(false);
-    }
-
-    static void noteHostPinned(const CacheEntries& cache_index, CacheEntry& entry) noexcept {
-        if (cache_index.boundary_tree == nullptr || cache_index.boundary_entry_kind.tier != CacheTier::kHost ||
-            !entry.boundary || entry.block_ref.unique()) {
-            return;
-        }
-        entry.boundary.SetHostPinned(true);
-        entry.host_pin_observer.Observe(entry.block_ref, clearHostPinned, &entry);
+    static std::int32_t countPinnedEntriesExact(const CacheEntries& cache_index) noexcept {
+        return static_cast<std::int32_t>(std::ranges::count_if(
+            cache_index.entries, [](const CacheEntry& entry) { return entry.block_ref.IsSharedOrPending(); }));
     }
 
     static void recordCheckpointRelease(void* context) noexcept {
@@ -1707,9 +1703,9 @@ private:
         if (CacheEntries* cache_index = findCacheEntries(pool)) {
             return *cache_index;
         }
-        return *cache_entries_by_pool_
-                    .emplace_back(&pool, std::make_unique<CacheEntries>(pool.Packing(group_id_), pool.NumLcmBlocks()))
-                    .second;
+        const BlockPool::LocationParentRange parents = pool.LocationParents(group_id_);
+        auto entries = std::make_unique<CacheEntries>(pool.LocationSlotCount(group_id_), parents.count, parents.first);
+        return *cache_entries_by_pool_.emplace_back(&pool, std::move(entries)).second;
     }
     CacheEntries* findCacheEntries(const BlockPool& pool) {
         return const_cast<CacheEntries*>(std::as_const(*this).findCacheEntries(pool));
@@ -1779,7 +1775,7 @@ private:
             entry_it->disk_peer = nullptr;
         }
         entry_it->unique_observer.Reset();
-        entry_it->host_pin_observer.Reset();
+        entry_it->pin_binding.Reset();
         FatalCheck(cache_index.by_key.ExtractObject(entry_it->key, *entry_it) == entry_it,
                    "an indexed cache entry keeps its key");
         const CacheBlockLocation location = entry_it->block_ref->Location();

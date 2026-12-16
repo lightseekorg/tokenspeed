@@ -22,10 +22,16 @@
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel.ops.attention.dsa._triton.candidate_exchange import (
+    candidate_record_views,
+    new_candidate_records,
+)
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
 
 
-@triton.jit(do_not_specialize=["ROWS", "COLS", "STRIDE", "OUT_COLS"])
+@triton.jit(
+    do_not_specialize=["ROWS", "COLS", "STRIDE", "OUT_COLS", "QUERY_GROUP_SIZE"]
+)
 def _compact_bounded(
     Table,
     Requests,
@@ -39,6 +45,7 @@ def _compact_bounded(
     COLS,
     STRIDE,
     OUT_COLS,
+    QUERY_GROUP_SIZE,
     PAGE: tl.constexpr,
     BLOCK: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
@@ -49,11 +56,14 @@ def _compact_bounded(
     row = tl.program_id(0).to(tl.int64)
     req = tl.load(Requests + row)
     length = tl.load(Causal + row)
-    # Columns from ceil(length / PAGE) on start at or past the causal length.
-    end = tl.minimum(COLS, (tl.maximum(length, 0) + PAGE - 1) // PAGE)
+    # Share the last query's pages, but count only this query's visible tokens.
+    last = (row // QUERY_GROUP_SIZE + 1) * QUERY_GROUP_SIZE - 1
+    page_length = tl.maximum(tl.load(Causal + last), 0)
+    end = tl.minimum(COLS, page_length // PAGE + (page_length % PAGE != 0))
     end = tl.where((req >= 0) & (req < ROWS), end, 0)
     table = Table + req.to(tl.int64) * STRIDE
     found = 0
+    visible_pages = 0
     tokens = 0
     for start in range(0, end, BLOCK):
         col = start + tl.arange(0, BLOCK)
@@ -63,15 +73,14 @@ def _compact_bounded(
         stored = valid & (index < OUT_COLS)
         tl.store(Pages + row * OUT_COLS + index, page, mask=stored)
         tl.store(Positions + row * OUT_COLS + index, col, mask=stored)
-        # A column holds at most PAGE tokens, so int32 keeps the sum's type whatever Causal's dtype.
-        tokens += tl.sum(
-            tl.where(stored, tl.minimum(PAGE, length - col * PAGE).to(tl.int32), 0),
-            axis=0,
-        )
+        visible = tl.maximum(0, tl.minimum(PAGE, length - col * PAGE))
+        tokens += tl.sum(tl.where(stored, visible.to(tl.int32), 0), axis=0)
+        if Overflow is not None:
+            visible_pages += tl.sum((valid & (visible > 0)).to(tl.int32), axis=0)
         found += tl.sum(valid.to(tl.int32), axis=0)
     tl.store(Lengths + row, tokens)
     if Overflow is not None:
-        tl.store(Overflow + row, tl.maximum(found - OUT_COLS, 0))
+        tl.store(Overflow + row, tl.maximum(visible_pages - OUT_COLS, 0))
 
 
 @triton.jit
@@ -190,6 +199,7 @@ def _launch_compact_bounded(
     positions: torch.Tensor,
     lengths: torch.Tensor,
     overflow: torch.Tensor | None,
+    query_group_size: int,
 ) -> None:
     """Compact each row's pages into ``pages`` / ``positions`` (``[rows,
     columns]``, zero-filled by the caller), at most ``columns`` per row."""
@@ -206,6 +216,7 @@ def _launch_compact_bounded(
         table.shape[1],
         table.stride(0),
         pages.shape[1],
+        query_group_size,
         page_size,
         _COMPACT_BLOCK,
         ENABLE_PDL=enable_pdl,
@@ -219,23 +230,26 @@ def compact_index_pages(
     causal_lens: torch.Tensor,
     page_size: int,
     *,
+    query_group_size: int,
     columns: int | None = None,
     overflow: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Return compact physical pages, logical page positions and local lengths.
 
-    Inputs use one request ID and causal length per query. Table entries <= 0
-    are absent pages. Outputs have fixed shapes for CUDA graph replay; lengths
-    exclude invalid requests, empty shards and the unused portion of a tail.
+    Consecutive groups of ``query_group_size`` rows belong to one request in
+    causal order. Each row lists the last query's pages but retains its own
+    visible length. Table entries <= 0 are absent pages. Outputs have fixed
+    shapes for CUDA graph replay.
 
     With ``columns`` the outputs are ``[rows, columns]`` instead of the
     table's width: a row keeps its first ``columns`` pages, its length counts
     only their tokens, and ``overflow`` (an optional ``[rows]`` int32 output)
     receives the number of pages it left out, zero when they all fit. Without
     ``columns`` (decode's static width) the outputs keep the table's width.
-    Either way a row reads only the table columns its causal length reaches,
-    and one binary serves every table and output width.
+    One binary serves every table and output width.
     """
+    if query_group_size < 1 or requests.numel() % query_group_size:
+        raise ValueError("compact index pages require complete positive query groups")
     if columns is None:
         if overflow is not None:
             raise ValueError("only pages compacted to columns can overflow")
@@ -261,6 +275,7 @@ def compact_index_pages(
         positions,
         lengths,
         overflow,
+        query_group_size,
     )
     return pages, positions, lengths
 
@@ -358,7 +373,7 @@ def _gather_candidates(
     Positions,
     Lengths,
     Values,
-    Records,
+    Logical,
     Scores,
     TOPK: tl.constexpr,
     # Table and logits geometry follows the batch; runtime so every batch
@@ -370,14 +385,16 @@ def _gather_candidates(
     OFFSET_STRIDE,
     VALUE_STRIDE,
     SCORE_STRIDE,
+    ID_STRIDE: tl.constexpr,
+    STEP: tl.constexpr,
     PAGE: tl.constexpr,
     BLOCK: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
 ):
-    if ENABLE_PDL:
-        tl.extra.cuda.gdc_wait()
     row = tl.program_id(0).to(tl.int64)
     col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
     offset = tl.load(Offsets + row * OFFSET_STRIDE + col, mask=col < TOPK, other=-1)
     end = WIDTH
     if Lengths is not None:
@@ -393,27 +410,21 @@ def _gather_candidates(
         score = tl.load(
             Values + row * VALUE_STRIDE + col, mask=valid, other=-float("inf")
         )
-    score = score.to(tl.float32)
     page = tl.load(Positions + row * COLS + offset // PAGE, mask=valid, other=-1)
     valid = valid & (score > -float("inf"))
     logical = page * PAGE + offset % PAGE
-    if Scores is None:
-        base = (row * TOPK + col) * 2
-        tl.store(Records + base, tl.where(valid, logical, -1), mask=col < TOPK)
-        tl.store(
-            Records + base + 1,
-            tl.where(valid, score, -float("inf")).to(tl.int32, bitcast=True),
-            mask=col < TOPK,
-        )
-    else:
-        tl.store(
-            Records + row * TOPK + col, tl.where(valid, logical, -1), mask=col < TOPK
-        )
-        tl.store(
-            Scores + row * SCORE_STRIDE + col,
-            tl.where(valid, score, -float("inf")),
-            mask=col < TOPK,
-        )
+    tl.store(
+        Logical + row * ID_STRIDE + col * STEP,
+        tl.where(valid, logical, -1),
+        mask=col < TOPK,
+    )
+    tl.store(
+        Scores + row * SCORE_STRIDE + col * STEP,
+        tl.where(valid, score, -float("inf")),
+        mask=col < TOPK,
+    )
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 def candidate_topk_offsets(scores: torch.Tensor, topk: int) -> torch.Tensor:
@@ -442,21 +453,21 @@ def gather_index_candidates(
     selected_scores: torch.Tensor | None = None,
     scores_out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Map local offsets to interleaved logical-position/FP32-score views.
+    """Map local offsets to logical positions and scores in the logits dtype.
 
     Optional lengths bound reads when the logits tail is uninitialized.
     Optional selected_scores reuse values already returned by the selector.
-    The two outputs share contiguous int32 records for candidate exchange,
-    unless ``scores_out`` (FP32 ``[rows, topk]`` with contiguous rows, such
+    The two outputs share packed records for candidate exchange,
+    unless ``scores_out`` (``[rows, topk]`` with contiguous rows, such
     as a collective's send buffer) takes the scores: the positions are then
     their own contiguous int32 matrix and ``scores_out`` is returned.
     """
     if scores_out is None:
-        records = torch.empty(
-            (*offsets.shape, 2), device=offsets.device, dtype=torch.int32
+        logical, scores_out = candidate_record_views(
+            new_candidate_records(*offsets.shape, logits.dtype, offsets.device)
         )
     else:
-        records = torch.empty(offsets.shape, device=offsets.device, dtype=torch.int32)
+        logical = torch.empty(offsets.shape, device=offsets.device, dtype=torch.int32)
     enable_pdl = pdl_enabled()
     _gather_candidates[(offsets.shape[0], triton.cdiv(offsets.shape[1], 256))](
         offsets,
@@ -464,7 +475,7 @@ def gather_index_candidates(
         positions,
         lengths,
         selected_scores,
-        records,
+        logical,
         scores_out,
         offsets.shape[1],
         logits.stride(0),
@@ -473,12 +484,12 @@ def gather_index_candidates(
         positions.shape[1],
         offsets.stride(0),
         0 if selected_scores is None else selected_scores.stride(0),
-        0 if scores_out is None else scores_out.stride(0),
+        scores_out.stride(0),
+        logical.stride(0),
+        logical.stride(1),
         page_size,
         256,
         ENABLE_PDL=enable_pdl,
         **({"launch_pdl": True} if enable_pdl else {}),
     )
-    if scores_out is not None:
-        return records, scores_out
-    return records[..., 0], records[..., 1].view(torch.float32)
+    return logical, scores_out

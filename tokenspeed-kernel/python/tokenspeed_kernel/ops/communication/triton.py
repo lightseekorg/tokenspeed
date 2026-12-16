@@ -27,7 +27,7 @@ import torch
 import torch.distributed as dist
 import torch.distributed._symmetric_memory as symm_mem
 from tokenspeed_kernel._triton import tl, triton
-from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.platform import current_platform, pdl_enabled
 
 logger = logging.getLogger(__file__)
 
@@ -930,13 +930,11 @@ def rsag_restore_hidden(
 # these constants so the two can never drift apart.
 _RSAG_BLOCK_THREADS = 1024
 _RSAG_NUMEL_PER_THREAD = 8
-# The multimem kernels grid-stride, so the CTA count is a free tuning knob, not
-# fixed by the data. Reduce-scatter scales it with the payload between these
-# bounds: _RSAG_MIN_BLOCKS is the smallest grid we ever launch (and the
-# all-gather fallback); _RSAG_MAX_BLOCKS caps it at a count that still saturates
-# NVLink while bounding the signal-pad slots nvidia_create_rsag_state reserves.
+# Reduce-scatter scales with the payload. The maximum grid also determines
+# how many barrier slots nvidia_create_rsag_state reserves for both collectives.
 _RSAG_MIN_BLOCKS = 4
 _RSAG_MAX_BLOCKS = 32
+_RSAG_TOKEN_ALL_GATHER_BLOCKS = 8
 
 
 def nvidia_rsag_get_launch_config(
@@ -951,8 +949,6 @@ def nvidia_rsag_get_launch_config(
     ), f"The number of elements must be {bytes_per_thread} bytes aligned"
     block_size = max_block_size
     num_warps = max_block_size // warp_size
-    # Reduce-scatter passes a payload-scaled count; the all-gather paths leave it
-    # None and fall back to the minimum grid.
     num_blocks = _RSAG_MIN_BLOCKS if num_blocks is None else num_blocks
     return num_blocks, block_size, num_warps, numel_per_thread
 
@@ -1000,15 +996,19 @@ def nvidia_rsag_reduce_scatter_kernel(
     NUMEL_PER_THREAD: tl.constexpr,
     RANK: tl.constexpr,
     WORLD_SIZE: tl.constexpr,
+    ENABLE_PDL: tl.constexpr,
 ) -> None:
-    blockwise_barrier(signal_pad_ptr, None, RANK, WORLD_SIZE, sem="relaxed")
-    sync_threads()
-
     numel_vec = numel // NUMEL_PER_THREAD
     offset_vec = tl.cast(offset // NUMEL_PER_THREAD, tl.int64)
     pid = tl.program_id(axis=0)
     tid = get_flat_tid()
     block_start = pid * BLOCK_SIZE
+
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
+    blockwise_barrier(signal_pad_ptr, None, RANK, WORLD_SIZE, sem="relaxed")
+    sync_threads()
 
     while block_start < numel_vec:
         thread_offset = block_start + tid
@@ -1038,15 +1038,19 @@ def nvidia_rsag_all_gather_kernel(
     NUMEL_PER_THREAD: tl.constexpr,
     RANK: tl.constexpr,
     WORLD_SIZE: tl.constexpr,
+    ENABLE_PDL: tl.constexpr,
 ) -> None:
-    blockwise_barrier(signal_pad_ptr, None, RANK, WORLD_SIZE, sem="relaxed")
-    sync_threads()
-
     numel_vec = numel // NUMEL_PER_THREAD
     offset_vec = tl.cast(offset // NUMEL_PER_THREAD, tl.int64)
     pid = tl.program_id(axis=0)
     tid = get_flat_tid()
     block_start = pid * BLOCK_SIZE
+
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
+    blockwise_barrier(signal_pad_ptr, None, RANK, WORLD_SIZE, sem="relaxed")
+    sync_threads()
 
     while block_start < numel_vec:
         thread_offset = block_start + tid
@@ -1143,6 +1147,7 @@ def nvidia_rsag_multimem_reduce_scatter(
     symm_mem_hdl = symm_mem.rendezvous(state.comm_buff, group=state.group)
     assert state.rank_in_group == symm_mem_hdl.rank, "Mismatched rank id"
     grid = (num_blocks, 1, 1)
+    enable_pdl = pdl_enabled()
     nvidia_rsag_reduce_scatter_kernel[grid](
         output_ptr=output,
         multicast_ptr=symm_mem_hdl.multicast_ptr,
@@ -1153,7 +1158,9 @@ def nvidia_rsag_multimem_reduce_scatter(
         NUMEL_PER_THREAD=numel_per_thread,
         RANK=symm_mem_hdl.rank,
         WORLD_SIZE=symm_mem_hdl.world_size,
+        ENABLE_PDL=enable_pdl,
         num_warps=num_warps,
+        **({"launch_pdl": True} if enable_pdl else {}),
     )
 
 
@@ -1174,11 +1181,12 @@ def nvidia_rsag_multimem_all_gather(
             f"{num_elts} elements, got ptr={input_tensor.data_ptr()}, numel={input_tensor.numel()}"
         )
     num_blocks, block_size, num_warps, numel_per_thread = nvidia_rsag_get_launch_config(
-        num_elts
+        num_elts, num_blocks=_RSAG_TOKEN_ALL_GATHER_BLOCKS
     )
     symm_mem_hdl = symm_mem.rendezvous(state.comm_buff, group=state.group)
     assert state.rank_in_group == symm_mem_hdl.rank, "Mismatched rank id"
     grid = (num_blocks, 1, 1)
+    enable_pdl = pdl_enabled()
     nvidia_rsag_all_gather_kernel[grid](
         input_ptr=input_tensor,
         multicast_ptr=symm_mem_hdl.multicast_ptr,
@@ -1189,7 +1197,9 @@ def nvidia_rsag_multimem_all_gather(
         NUMEL_PER_THREAD=numel_per_thread,
         RANK=symm_mem_hdl.rank,
         WORLD_SIZE=symm_mem_hdl.world_size,
+        ENABLE_PDL=enable_pdl,
         num_warps=num_warps,
+        **({"launch_pdl": True} if enable_pdl else {}),
     )
 
 

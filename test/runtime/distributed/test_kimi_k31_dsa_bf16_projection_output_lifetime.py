@@ -85,7 +85,7 @@ def _worker(rank, rendezvous, kind):
     )
     parallel, _ = validate_projection_settings(mapping, world, world)
     m, k = 512, 7168
-    n = 4 * 12288 + 128 + 96 if kind == "kda" else 14400
+    n = 4 * 12288 + 128 + 96 if kind == "kda" else 14400 + 128 + 32
     config = KimiLinearConfig(
         hidden_size=k,
         num_hidden_layers=2,
@@ -161,11 +161,19 @@ def _worker(rank, rendezvous, kind):
     logical_indices = torch.arange(n, device=device)
     local_indices = torch.arange(modules[0].weight.shape[0], device=device)
     global_rows = rank * modules[0].weight.shape[0] + local_indices
-    valid = global_rows < n
+    valid = global_rows < (n if kind == "kda" else 14400)
     weights = (7, 11)
-    for mod, stride in zip(modules, weights):
+    for layer, mod, stride in zip(attention, modules, weights):
         mod.weight.data.zero_()
         mod.weight.data[local_indices[valid], (global_rows[valid] * stride) % k] = 1
+        if kind == "dsa":
+            offset = 14400
+            for linear in (layer.indexer.wk, layer.indexer.weights_proj):
+                rows = torch.arange(linear.weight.shape[0], device=device)
+                linear.weight.zero_()
+                linear.weight[rows, ((rows + offset) * stride) % k] = 1
+                offset += rows.numel()
+            layer.prepare_indexer_projections()
         mod.quant_method.process_weights_after_loading(mod)
     backend = AutoBackend()
     backend.configure(use_pynccl=False)
@@ -192,13 +200,7 @@ def _worker(rank, rendezvous, kind):
     def project(layer, values, context):
         if kind == "kda":
             return layer._project_qkvfab(values, context)
-        return layer._project_qkv_gate_a(
-            values,
-            context,
-            comm_manager=None,
-            block_scale=None,
-            attnres_partial_args=None,
-        )
+        return layer._project_qkv_gate_indexer(values, context, comm_manager=None)
 
     # A normal projection output remains valid after other invocations.
     retained, _ = modules[0](x, ctx=ctx)

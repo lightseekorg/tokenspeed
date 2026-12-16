@@ -21,24 +21,15 @@
 """RMSNorm ops: rmsnorm_fused_parallel (fused parallel RMSNorm for two inputs)."""
 
 import functools
-from pathlib import Path
 
 import torch
 from tokenspeed_kernel.platform import pdl_enabled
+from tokenspeed_kernel.thirdparty.cuda._prebuilt import load_prebuilt_library
 
 
 @functools.cache
 def _load_rmsnorm_module():
-    import tvm_ffi
-
-    objs_dir = Path(__file__).parent / "objs" / "rmsnorm_fused_parallel"
-    so_path = objs_dir / "rmsnorm_fused_parallel.so"
-    if not so_path.exists():
-        raise RuntimeError(
-            f"tokenspeed_kernel rmsnorm library not found at {so_path}. "
-            "Run: pip install -e tokenspeed_kernel/python/"
-        )
-    return tvm_ffi.load_module(str(so_path))
+    return load_prebuilt_library("rmsnorm_fused_parallel")
 
 
 def rmsnorm_fused_parallel(
