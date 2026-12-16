@@ -69,7 +69,7 @@ bool isInStdRangesNamespace(const DeclContext* context) {
     for (; context != nullptr; context = context->getParent()) {
         if (const auto* ns = dyn_cast<NamespaceDecl>(context)) {
             if (ns->isStdNamespace()) in_std = true;
-            if (ns->getName() == "ranges") in_ranges = true;
+            if (ns->getIdentifier() != nullptr && ns->getName() == "ranges") in_ranges = true;
         }
     }
     return in_std && in_ranges;
@@ -103,20 +103,50 @@ bool isTwoValueMinMaxCall(llvm::StringRef name, const CXXOperatorCallExpr* call)
     if (name != "min" && name != "max" && name != "minmax") return false;
     const FunctionDecl* callee = call->getDirectCallee();
     if (callee == nullptr || callee->getNumParams() < 2) return false;
-    const QualType first =
-        callee->getParamDecl(0)->getType().getNonReferenceType().getCanonicalType().getUnqualifiedType();
-    const QualType second =
-        callee->getParamDecl(1)->getType().getNonReferenceType().getCanonicalType().getUnqualifiedType();
+    const QualType first_raw = callee->getParamDecl(0)->getType();
+    const QualType second_raw = callee->getParamDecl(1)->getType();
+    if (first_raw.isNull() || second_raw.isNull() || first_raw->isDependentType() || second_raw->isDependentType()) {
+        return false;
+    }
+    const QualType first = first_raw.getNonReferenceType().getCanonicalType().getUnqualifiedType();
+    const QualType second = second_raw.getNonReferenceType().getCanonicalType().getUnqualifiedType();
     return first == second;
 }
 
 QualType findValueTypeTypedef(const CXXRecordDecl* record) {
-    if (record == nullptr) return {};
+    if (record == nullptr || !record->hasDefinition()) return {};
     for (const Decl* decl : record->decls()) {
         if (const auto* td = dyn_cast<TypedefNameDecl>(decl)) {
-            if (td->getName() == "value_type") {
+            if (td->getIdentifier() != nullptr && td->getName() == "value_type") {
                 return td->getUnderlyingType().getCanonicalType().getUnqualifiedType();
             }
+        }
+    }
+    for (const CXXBaseSpecifier& base : record->bases()) {
+        if (const QualType found = findValueTypeTypedef(base.getType()->getAsCXXRecordDecl()); !found.isNull()) {
+            return found;
+        }
+    }
+    return {};
+}
+
+QualType findElementTypeFromBegin(const CXXRecordDecl* record) {
+    if (record == nullptr || !record->hasDefinition()) return {};
+    for (const CXXMethodDecl* method : record->methods()) {
+        if (method->getIdentifier() == nullptr || method->getName() != "begin" || method->getNumParams() != 0) {
+            continue;
+        }
+        const QualType ret = method->getReturnType().getNonReferenceType().getCanonicalType();
+        if (ret->isPointerType()) {
+            return ret->getPointeeType().getCanonicalType().getUnqualifiedType();
+        }
+        if (const QualType value_type = findValueTypeTypedef(ret->getAsCXXRecordDecl()); !value_type.isNull()) {
+            return value_type;
+        }
+    }
+    for (const CXXBaseSpecifier& base : record->bases()) {
+        if (const QualType found = findElementTypeFromBegin(base.getType()->getAsCXXRecordDecl()); !found.isNull()) {
+            return found;
         }
     }
     return {};
@@ -129,22 +159,11 @@ QualType getRangeElementType(QualType range_type) {
         return array_type->getElementType().getCanonicalType().getUnqualifiedType();
     }
     const CXXRecordDecl* record = range_type->getAsCXXRecordDecl();
-    if (record == nullptr) return {};
+    if (record == nullptr || !record->hasDefinition()) return {};
     if (const QualType value_type = findValueTypeTypedef(record); !value_type.isNull()) {
         return value_type;
     }
-    for (const CXXMethodDecl* method : record->methods()) {
-        if (method->getName() == "begin" && method->getNumParams() == 0) {
-            const QualType ret = method->getReturnType().getCanonicalType();
-            if (ret->isPointerType()) {
-                return ret->getPointeeType().getCanonicalType().getUnqualifiedType();
-            }
-            if (const QualType value_type = findValueTypeTypedef(ret->getAsCXXRecordDecl()); !value_type.isNull()) {
-                return value_type;
-            }
-        }
-    }
-    return {};
+    return findElementTypeFromBegin(record);
 }
 
 bool isSingleValueDelimiter(const Expr* range_arg, const Expr* pattern_arg) {

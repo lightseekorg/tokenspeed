@@ -205,6 +205,21 @@ struct Holder {
 };
 
 template <typename T>
+struct BaseIterator {
+    using value_type = T;
+};
+
+template <typename T>
+struct InheritedIterator : BaseIterator<T> {};
+
+template <typename T>
+struct SubrangeView {
+    explicit SubrangeView(int);
+    InheritedIterator<T> begin() const;
+    InheritedIterator<T> end() const;
+};
+
+template <typename T>
 int sumPointerSet(const std::unordered_set<T*>& nodes) {
     int total = 0;
     // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-pointer-unordered-iteration]
@@ -308,6 +323,10 @@ void examples(std::unordered_map<const Node*, int>& ptr_map, std::unordered_set<
     // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-pointer-unordered-iteration]
     (void)std::views::lazy_split(ordered_ptrs, ptr_set);
 
+    const SubrangeView<Node*> subrange_ptrs(1);
+    // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-pointer-unordered-iteration]
+    (void)std::views::split(subrange_ptrs, ptr_set);
+
     // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-pointer-unordered-iteration]
     (void)std::ranges::min(ptr_set);
 
@@ -327,6 +346,8 @@ void examples(std::unordered_map<const Node*, int>& ptr_map, std::unordered_set<
     std::ranges::find(levels, empty_set);
     (void)std::views::split(levels, empty_set);
     (void)std::views::lazy_split(levels, empty_set);
+    const SubrangeView<std::unordered_set<const Node*>> subrange_levels(1);
+    (void)std::views::split(subrange_levels, empty_set);
     (void)std::ranges::min(ptr_set, ptr_set, {}, std::ranges::size);
     std::ranges::for_each(int_set, [](int) {});
     if (ptr_map.find(key) != ptr_map.end() && ptr_map.contains(key)) {
