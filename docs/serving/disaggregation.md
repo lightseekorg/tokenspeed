@@ -254,6 +254,11 @@ RDMA NICs, a 300K-token GLM-5.3 prompt reached a TP4 decode engine on the same
 host in about 2 s over RDMA and 15 s over HIP IPC, and HIP IPC slowed further
 while the prefill engine computed.
 
+Some amdgpu drivers charge a pinned dma-buf registration against the GPU's free
+memory a second time. On such GPUs each rank allocates its cache arena from
+buffers the driver charges once, so `--gpu-memory-utilization` keeps its usual
+value; see [Device memory the NICs register](../configuration/pd-transport.md#registration-charge).
+
 ## Complete deployment examples
 
 The CI launchers provide complete single-node and two-node configurations:
