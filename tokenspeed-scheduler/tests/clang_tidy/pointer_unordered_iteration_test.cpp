@@ -146,12 +146,47 @@ struct find_fn {
 };
 inline constexpr find_fn find{};
 
+struct size_fn {
+    template <typename Range>
+    decltype(sizeof(0)) operator()(const Range&) const;
+};
+inline constexpr size_fn size{};
+
+struct less {};
+
+struct min_fn {
+    template <typename T, typename Comp = less, typename Proj = int>
+    const T& operator()(const T&, const T&, Comp = {}, Proj = {}) const;
+
+    template <typename Range, typename Proj = int>
+    int operator()(const Range&, less = {}, Proj = {}) const;
+};
+inline constexpr min_fn min{};
+
 namespace views {
 struct keys_fn {
     template <typename Range>
     vector<int> operator()(const Range&) const;
 };
 inline constexpr keys_fn keys{};
+
+struct zip_fn {
+    template <typename... Ranges>
+    vector<int> operator()(const Ranges&...) const;
+};
+inline constexpr zip_fn zip{};
+
+struct split_fn {
+    template <typename Range, typename Pattern>
+    vector<int> operator()(const Range&, const Pattern&) const;
+};
+inline constexpr split_fn split{};
+
+struct lazy_split_fn {
+    template <typename Range, typename Pattern>
+    vector<int> operator()(const Range&, const Pattern&) const;
+};
+inline constexpr lazy_split_fn lazy_split{};
 }  // namespace views
 }  // namespace ranges
 
@@ -264,6 +299,18 @@ void examples(std::unordered_map<const Node*, int>& ptr_map, std::unordered_set<
     // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-pointer-unordered-iteration]
     (void)std::ranges::equal(ordered_ptrs, ptr_set);
 
+    // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-pointer-unordered-iteration]
+    (void)std::views::zip(int_set, int_set, ptr_set);
+
+    // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-pointer-unordered-iteration]
+    (void)std::views::split(ordered_ptrs, ptr_set);
+
+    // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-pointer-unordered-iteration]
+    (void)std::views::lazy_split(ordered_ptrs, ptr_set);
+
+    // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-pointer-unordered-iteration]
+    (void)std::ranges::min(ptr_set);
+
     // Safe: non-pointer keys (even when mapped values are pointers), lookups/mutations,
     // non-iterating ranges CPOs, or explicit NOLINT.
     for (const auto& entry : value_ptr_map) {
@@ -278,6 +325,9 @@ void examples(std::unordered_map<const Node*, int>& ptr_map, std::unordered_set<
     const std::unordered_set<const Node*> empty_set{};
     std::ranges::fill(levels, empty_set);
     std::ranges::find(levels, empty_set);
+    (void)std::views::split(levels, empty_set);
+    (void)std::views::lazy_split(levels, empty_set);
+    (void)std::ranges::min(ptr_set, ptr_set, {}, std::ranges::size);
     std::ranges::for_each(int_set, [](int) {});
     if (ptr_map.find(key) != ptr_map.end() && ptr_map.contains(key)) {
         ptr_map.erase(key);

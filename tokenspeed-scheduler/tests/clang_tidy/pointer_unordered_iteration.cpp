@@ -78,7 +78,8 @@ bool isInStdRangesNamespace(const DeclContext* context) {
 bool isNonIteratingRangesCpo(llvm::StringRef name) {
     return name == "empty" || name == "size" || name == "ssize" || name == "end" || name == "cend" || name == "data" ||
            name == "cdata" || name == "swap" || name == "distance" || name == "iter_move" || name == "iter_swap" ||
-           name == "advance" || name == "next" || name == "prev" || name == "single" || name == "repeat";
+           name == "advance" || name == "next" || name == "prev" || name == "single" || name == "repeat" ||
+           name == "iota" || name == "clamp" || name == "construct_at" || name == "destroy_at";
 }
 
 bool isTwoRangeRangesCpo(llvm::StringRef name) {
@@ -90,8 +91,69 @@ bool isTwoRangeRangesCpo(llvm::StringRef name) {
            name == "uninitialized_copy" || name == "uninitialized_move";
 }
 
+bool isRangePlusPatternCpo(llvm::StringRef name) {
+    return name == "split" || name == "lazy_split" || name == "join_with";
+}
+
 bool isMultiRangeRangesCpo(llvm::StringRef name) {
     return name == "zip" || name == "zip_transform" || name == "cartesian_product" || name == "concat";
+}
+
+bool isTwoValueMinMaxCall(llvm::StringRef name, const CXXOperatorCallExpr* call) {
+    if (name != "min" && name != "max" && name != "minmax") return false;
+    const FunctionDecl* callee = call->getDirectCallee();
+    if (callee == nullptr || callee->getNumParams() < 2) return false;
+    const QualType first =
+        callee->getParamDecl(0)->getType().getNonReferenceType().getCanonicalType().getUnqualifiedType();
+    const QualType second =
+        callee->getParamDecl(1)->getType().getNonReferenceType().getCanonicalType().getUnqualifiedType();
+    return first == second;
+}
+
+QualType findValueTypeTypedef(const CXXRecordDecl* record) {
+    if (record == nullptr) return {};
+    for (const Decl* decl : record->decls()) {
+        if (const auto* td = dyn_cast<TypedefNameDecl>(decl)) {
+            if (td->getName() == "value_type") {
+                return td->getUnderlyingType().getCanonicalType().getUnqualifiedType();
+            }
+        }
+    }
+    return {};
+}
+
+QualType getRangeElementType(QualType range_type) {
+    if (range_type.isNull() || range_type->isDependentType()) return {};
+    range_type = range_type.getNonReferenceType().getCanonicalType().getUnqualifiedType();
+    if (const auto* array_type = dyn_cast<ArrayType>(range_type.getTypePtr())) {
+        return array_type->getElementType().getCanonicalType().getUnqualifiedType();
+    }
+    const CXXRecordDecl* record = range_type->getAsCXXRecordDecl();
+    if (record == nullptr) return {};
+    if (const QualType value_type = findValueTypeTypedef(record); !value_type.isNull()) {
+        return value_type;
+    }
+    for (const CXXMethodDecl* method : record->methods()) {
+        if (method->getName() == "begin" && method->getNumParams() == 0) {
+            const QualType ret = method->getReturnType().getCanonicalType();
+            if (ret->isPointerType()) {
+                return ret->getPointeeType().getCanonicalType().getUnqualifiedType();
+            }
+            if (const QualType value_type = findValueTypeTypedef(ret->getAsCXXRecordDecl()); !value_type.isNull()) {
+                return value_type;
+            }
+        }
+    }
+    return {};
+}
+
+bool isSingleValueDelimiter(const Expr* range_arg, const Expr* pattern_arg) {
+    if (range_arg == nullptr || pattern_arg == nullptr) return false;
+    if (range_arg->isTypeDependent() || pattern_arg->isTypeDependent()) return false;
+    const QualType elem_type = getRangeElementType(range_arg->getType());
+    if (elem_type.isNull()) return false;
+    const QualType pattern_type = pattern_arg->getType().getNonReferenceType().getCanonicalType().getUnqualifiedType();
+    return elem_type == pattern_type;
 }
 
 class PointerUnorderedIterationCheck final : public ClangTidyCheck {
@@ -148,9 +210,16 @@ public:
             const auto* var = dyn_cast_or_null<VarDecl>(ref->getDecl());
             if (var == nullptr || !isInStdRangesNamespace(var->getDeclContext())) return;
             const llvm::StringRef name = var->getName();
-            if (isNonIteratingRangesCpo(name)) return;
-            const unsigned max_range_arg =
-                isMultiRangeRangesCpo(name) ? call->getNumArgs() - 1 : (isTwoRangeRangesCpo(name) ? 2u : 1u);
+            if (isNonIteratingRangesCpo(name) || isTwoValueMinMaxCall(name, call)) return;
+            unsigned max_range_arg = 1u;
+            if (isMultiRangeRangesCpo(name)) {
+                max_range_arg = call->getNumArgs() - 1;
+            } else if (isTwoRangeRangesCpo(name)) {
+                max_range_arg = 2u;
+            } else if (isRangePlusPatternCpo(name) && call->getNumArgs() >= 3 &&
+                       !isSingleValueDelimiter(call->getArg(1), call->getArg(2))) {
+                max_range_arg = 2u;
+            }
             const unsigned end_arg = std::min(call->getNumArgs(), max_range_arg + 1);
             for (unsigned i = 1; i < end_arg; ++i) {
                 const Expr* arg = call->getArg(i);
