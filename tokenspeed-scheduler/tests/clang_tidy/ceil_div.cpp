@@ -87,7 +87,9 @@ const Expr* beforeMinusOne(const Expr* expr, const ASTContext& context) {
     const auto* sub = dyn_cast<BinaryOperator>(operand(expr, context));
     if (!sub || sub->getOpcode() != BO_Sub) return nullptr;
     const Expr* rhs = sub->getRHS();
-    if (rhs->isTypeDependent() || rhs->isValueDependent() || rhs->getType()->isBooleanType()) return nullptr;
+    if (rhs->isTypeDependent() || rhs->isValueDependent() || rhs->IgnoreParenImpCasts()->getType()->isBooleanType()) {
+        return nullptr;
+    }
     const std::optional<llvm::APSInt> value = rhs->getIntegerConstantExpr(context);
     return value && *value == 1 ? sub->getLHS() : nullptr;
 }

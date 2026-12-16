@@ -101,6 +101,8 @@ void examples(int n, int d, int k, int shift, int a, int b, unsigned u, Size sn,
     (void)((sn + (sd - Size{1})) / sd);
 
     constexpr int kConst = 4;
+    constexpr bool kExcludeEnd = true;
+    (void)((n + d - kExcludeEnd) / d);
     (void)((sn + sd - Size{2}) / sd);
     (void)((n + k - 1) / d);
     (void)((Wide(n) + static_cast<int>(u) - 1) / u);
