@@ -200,9 +200,8 @@ std::vector<SharedL2WriteOperation> TierTransferManager::StartEarlySharedL2Write
 
 std::vector<SharedL2WriteOperation> TierTransferManager::startSharedL2WriteBatches(
     const SharedL2Config& limits, CacheCoordinator::PinnedStoreSources* pinned_sources) {
-    const auto max_writes = static_cast<std::size_t>(limits.max_writes_in_flight);
+    if (!coordinator_.Host().HasPendingStores() || !HasSharedL2WriteCapacity(limits)) return {};
     const auto max_keys = static_cast<std::size_t>(limits.max_keys_per_write);
-    if (!coordinator_.Host().HasPendingStores() || shared_l2_writes_.size() >= max_writes) return {};
 
     std::unordered_set<CacheKey, CacheKeyHash> storing_keys;
     for (const auto& [op_id, write] : shared_l2_writes_) {
@@ -224,11 +223,11 @@ std::vector<SharedL2WriteOperation> TierTransferManager::startSharedL2WriteBatch
     if (pinned_sources) {
         // The finishing request's keys can be scattered throughout the queue.
         host.DrainPendingStoresIf(
-            [&](const CacheKey& key) { return shared_l2_writes_.size() < max_writes && pinned_sources->contains(key); },
+            [&](const CacheKey& key) { return HasSharedL2WriteCapacity(limits) && pinned_sources->contains(key); },
             append);
     } else {
         // Ordinary writes only need the front of the queue.
-        while (host.HasPendingStores() && shared_l2_writes_.size() < max_writes) {
+        while (host.HasPendingStores() && HasSharedL2WriteCapacity(limits)) {
             for (const auto& candidate : host.TakePendingStores(max_keys - batch.keys.size())) {
                 append(candidate.key);
             }

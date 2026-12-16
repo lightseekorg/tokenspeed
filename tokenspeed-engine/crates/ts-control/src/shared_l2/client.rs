@@ -415,7 +415,7 @@ impl PoolClient for RankClient {
         self.owner.lookup(lookups)
     }
 
-    fn start_provisional_lookup(
+    fn submit_provisional_lookup(
         &mut self,
         batch: Vec<SharedL2LookupView>,
         reply: LookupReplySender,

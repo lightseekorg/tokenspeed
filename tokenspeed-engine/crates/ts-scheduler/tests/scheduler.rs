@@ -1896,6 +1896,52 @@ fn pool_answer(lookup: &SharedL2LookupView, ticket: u64, pages: usize) -> Shared
 }
 
 #[test]
+fn early_pool_writes_are_taken_once_and_hold_their_sources_until_ack() {
+    interpreter();
+    let mut scheduler =
+        Python::attach(|py| Scheduler::from_python(&run(py, POOL_SCHEDULER)).unwrap());
+    let mut writer = spec("writer", (1..=7).collect());
+    writer.max_new_tokens = 1;
+    scheduler.submit_requests(&[writer]).unwrap();
+    let lookup = scheduler.start_shared_l2_lookups().remove(0);
+    scheduler
+        .apply_shared_l2_answers(&[pool_answer(&lookup, 0, 0)])
+        .unwrap();
+    scheduler.next_execution_plan(true, false);
+    scheduler
+        .advance(&[event(ForwardEventKind::Finish, "writer", vec![])])
+        .unwrap();
+    assert!(scheduler.take_early_shared_l2_writes().is_empty());
+    scheduler
+        .advance(&[event(ForwardEventKind::ExtendResult, "writer", vec![9])])
+        .unwrap();
+    let writes = scheduler.take_early_shared_l2_writes();
+    let [write] = &writes[..] else {
+        panic!("expected one early write: {writes:?}");
+    };
+    assert_eq!(write.kind, SharedL2OpKind::Write);
+    assert_eq!(write.device_blocks.len(), 4);
+    assert_eq!(write.keys.len(), 4);
+    assert_eq!(write.buckets, [0; 4]);
+    assert!(scheduler.take_early_shared_l2_writes().is_empty());
+    assert!(scheduler
+        .next_execution_plan(true, false)
+        .shared_l2_ops()
+        .is_empty());
+    assert!(!scheduler.can_clear_cache());
+    scheduler
+        .advance_head(
+            &StorageRound::default(),
+            &[CacheEvent {
+                kind: CacheEventKind::SharedL2WriteDone,
+                op_id: write.op_id,
+            }],
+        )
+        .unwrap();
+    assert!(scheduler.can_clear_cache());
+}
+
+#[test]
 fn a_provisional_pool_hit_updates_waiting_work_but_does_not_admit_the_prompt() {
     interpreter();
     let mut scheduler =

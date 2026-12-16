@@ -162,14 +162,15 @@ const IDLE_WAIT: Duration = Duration::from_millis(10);
 /// How long to wait for a forward before checking for other work again.
 const CONTROL_POLL_INTERVAL: Duration = Duration::from_millis(2);
 
-/// What the control thread can do while waiting to commit a forward.
+/// How the control thread waits to commit a forward.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CommitWait {
     /// Wait only for results when scheduling is frozen or a plan is
     /// already built but has yet to reach the data plane.
     Blocking,
-    /// After dispatch, handle requests, cache acknowledgments, provisional lookups and PD transfers.
-    ServiceControl,
+    /// Poll for completion and handle inputs and feedback between checks.
+    /// Control messages wait for the next round.
+    Polling,
 }
 
 /// Work done while waiting for a forward. The next completion check
@@ -1417,7 +1418,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         let mut busy = !messages.is_empty() || !decisions.is_empty();
         self.admit(messages, outputs, released)?;
         self.apply_pause_transitions(outputs, released)?;
-        self.promote_embeddings(decisions, outputs, released)?;
+        busy |= self.promote_embeddings(decisions, outputs, released)?;
         // A grammar or embedding can become ready without new input.
         // Report the resulting load change before the next heartbeat.
         busy |= self.drain_grammar_queue(outputs, released)?;
@@ -1478,21 +1479,11 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             .advance(events)
             .map_err(|error| LoopError::Scheduler(error.what().to_owned()))?;
         events.clear();
-        self.dispatch_early_shared_l2_writes()?;
+        if let Some(pool) = &mut self.shared_l2 {
+            // These writes pin the finished request's own blocks before deduplication.
+            pool.dispatch_early_writes(self.scheduler.take_early_shared_l2_writes())?;
+        }
         Ok(true)
-    }
-
-    fn dispatch_early_shared_l2_writes(&mut self) -> Result<(), LoopError> {
-        let Some(shared_l2) = self.shared_l2.as_mut() else {
-            return Ok(());
-        };
-        let Some(plan) = self.scheduler.take_early_shared_l2_writes() else {
-            return Ok(());
-        };
-        // The scheduler pinned the finished request's own blocks before
-        // deduplication. No in-flight forward can still be writing them.
-        shared_l2.dispatch(&plan, 0)?;
-        Ok(())
     }
 
     fn publish_progress(
@@ -1519,7 +1510,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
 
     /// Process requests, cache acknowledgments and PD transfers without
     /// planning another forward.
-    fn service_control_during_forward(
+    fn service_inputs_and_feedback(
         &mut self,
         events: &mut Vec<ForwardEvent>,
         outputs: &mut Vec<StreamedOutput>,
@@ -1550,10 +1541,10 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         } = self.relay(false, received)?;
         let mut busy = self.agree_replay_retirements(replay_completed);
         busy |= self.peer_round(&peer_reports)?;
-        busy |= self.process_inputs(messages, decisions, outputs, released)?;
+        let inputs_changed = self.process_inputs(messages, decisions, outputs, released)?;
         busy |= self.advance_head_feedback(&storage_reports, true)?;
-        let mut progress = self.prepare_provisional_lookups()?;
-        progress.busy |= busy;
+        let mut progress = self.prepare_provisional_lookups(inputs_changed)?;
+        progress.busy |= busy || inputs_changed;
         self.poll_transfers(events, outputs, released)?;
         progress.busy |= self.advance_tail_feedback(events)?;
         if progress.busy || !outputs.is_empty() || !released.is_empty() {
@@ -1598,16 +1589,30 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 let data_plane = &self.data_plane;
                 let local_ready = ArcMutexGuard::unlocked(&mut self.scheduler, || {
                     data_plane.wait_for_completion(pending, timeout)
-                })?;
+                });
                 if self.ranks.replica.size() == 1 {
-                    local_ready
+                    local_ready?
                 } else {
+                    // Every rank must vote, even on failure. MIN gives an error
+                    // precedence over a pending forward and a pending one over ready.
+                    let status = match &local_ready {
+                        Err(_) => -1,
+                        Ok(false) => 0,
+                        Ok(true) => 1,
+                    };
                     let mesh = &mut self.ranks.mesh;
                     let replica = &self.ranks.replica;
-                    ArcMutexGuard::unlocked(&mut self.scheduler, || {
-                        mesh.all_reduce(replica, &[i64::from(local_ready)], Reduce::Min)
-                    })?[0]
-                        != 0
+                    let replica_status = ArcMutexGuard::unlocked(&mut self.scheduler, || {
+                        mesh.all_reduce(replica, &[status], Reduce::Min)
+                    })?[0];
+                    local_ready?;
+                    if replica_status < 0 {
+                        return Err(DataPlaneError(
+                            "another rank failed to complete a forward".to_owned(),
+                        )
+                        .into());
+                    }
+                    replica_status == 1
                 }
             };
             // The forward may have finished while we handled inputs and
@@ -1626,9 +1631,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 self.shared_l2
                     .as_mut()
                     .expect("provisional lookups require a shared L2 pool")
-                    .start_provisional_lookup(lookups, self.outputs.last_admission_id())?;
+                    .submit_provisional_lookup(lookups, self.outputs.last_admission_id())?;
             }
-            progress = self.service_control_during_forward(events, outputs, released)?;
+            progress = self.service_inputs_and_feedback(events, outputs, released)?;
         }
     }
 
@@ -1854,7 +1859,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         } else {
             0
         };
-        self.commit_down_to(depth, events, outputs, released, CommitWait::ServiceControl)?;
+        self.commit_down_to(depth, events, outputs, released, CommitWait::Polling)?;
         Ok(device_work || storage_work || shared_l2_work || remote_decode_work)
     }
 
@@ -2121,11 +2126,19 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
 
     /// Poll the previous batch and prepare the next one. Report a finished
     /// lookup even if the Device probe updates the load without another RPC.
-    fn prepare_provisional_lookups(&mut self) -> Result<ControlProgress, LoopError> {
+    fn prepare_provisional_lookups(
+        &mut self,
+        inputs_changed: bool,
+    ) -> Result<ControlProgress, LoopError> {
         let Some(pool) = &mut self.shared_l2 else {
             return Ok(ControlProgress::default());
         };
+        // New candidates arrive with input work or wait behind an outstanding
+        // batch. An idle poll with a free slot has no requests to probe.
         let was_pending = pool.has_provisional_lookup();
+        if !inputs_changed && !was_pending {
+            return Ok(ControlProgress::default());
+        }
         if let Some(reply) =
             pool.poll_provisional_lookup(|rid| self.outputs.active_admission_id(rid))?
         {
@@ -4647,7 +4660,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
     ) -> Result<(), LoopError> {
         while self.in_flight.len() > depth {
             let _span = profile::span("EventLoop::commit");
-            if wait_mode == CommitWait::ServiceControl {
+            if wait_mode == CommitWait::Polling {
                 self.wait_until_ready_to_commit(events, outputs, released)?;
             }
             let (batch, input_logprobs, pending) = self.in_flight.pop_front().expect("non-empty");
@@ -5009,9 +5022,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         decisions: Vec<ts_pd::readiness::Decision>,
         outputs: &mut Vec<StreamedOutput>,
         released: &mut Vec<String>,
-    ) -> Result<(), LoopError> {
+    ) -> Result<bool, LoopError> {
         let Some(gate) = &mut self.epd_gate else {
-            return Ok(());
+            return Ok(false);
         };
         for decision in decisions {
             if let Some((mut p, reason)) = gate.decide(decision) {
@@ -5023,7 +5036,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             }
         }
         if self.controls.admit_blocked() {
-            return Ok(());
+            return Ok(false);
         }
         let mut admissions = Vec::new();
         let mut leases = Vec::new();
@@ -5032,7 +5045,11 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             admissions.push(*p.admission);
             leases.push(p.lease);
         }
-        self.register(admissions, leases, outputs, released)
+        // A full promotion batch can leave requests ready for the next poll
+        // even if there are no new embedding decisions.
+        let promoted = !admissions.is_empty();
+        self.register(admissions, leases, outputs, released)?;
+        Ok(promoted)
     }
 
     /// Register admitted requests with the data plane and the output

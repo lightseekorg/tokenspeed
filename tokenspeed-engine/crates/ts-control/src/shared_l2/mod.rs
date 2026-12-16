@@ -202,7 +202,7 @@ pub trait PoolClient {
     ) -> Result<Vec<SharedL2AnswerView>, PoolError>;
 
     /// Hand one batch to the lookup worker without waiting for a reply.
-    fn start_provisional_lookup(
+    fn submit_provisional_lookup(
         &mut self,
         batch: Vec<SharedL2LookupView>,
         reply: LookupReplySender,
@@ -279,14 +279,14 @@ impl Pool {
     ///
     /// # Panics
     /// Panics if the previous batch still occupies the slot.
-    pub fn start_provisional_lookup(
+    pub fn submit_provisional_lookup(
         &mut self,
         batch: Vec<SharedL2LookupView>,
         max_admission_id: u64,
     ) -> Result<(), PoolError> {
         assert!(self.provisional_lookup.is_none());
         let (pending, reply) = ProvisionalLookup::pair(max_admission_id);
-        self.client.start_provisional_lookup(batch, reply)?;
+        self.client.submit_provisional_lookup(batch, reply)?;
         self.provisional_lookup = Some(pending);
         Ok(())
     }
@@ -368,7 +368,23 @@ impl Pool {
         plan: &ExecutionPlan,
         forwards_in_flight: usize,
     ) -> Result<bool, PoolError> {
-        let mut ops = plan.shared_l2_ops();
+        self.dispatch_ops(plan.shared_l2_ops(), forwards_in_flight)
+    }
+
+    /// A finishing request's writes need no wait for unrelated forwards.
+    pub(crate) fn dispatch_early_writes(
+        &mut self,
+        writes: Vec<SharedL2OpView>,
+    ) -> Result<(), PoolError> {
+        self.dispatch_ops(writes, 0)?;
+        Ok(())
+    }
+
+    fn dispatch_ops(
+        &mut self,
+        mut ops: Vec<SharedL2OpView>,
+        forwards_in_flight: usize,
+    ) -> Result<bool, PoolError> {
         if ops.is_empty() {
             return Ok(false);
         }
@@ -437,7 +453,7 @@ mod tests {
     }
 
     impl PoolClient for Recorder {
-        fn start_provisional_lookup(
+        fn submit_provisional_lookup(
             &mut self,
             _: Vec<SharedL2LookupView>,
             reply: LookupReplySender,
@@ -474,7 +490,7 @@ mod tests {
         let client = Recorder::default();
         let reply = client.reply.clone();
         let mut pool = Pool::new(Box::new(client));
-        pool.start_provisional_lookup(vec![testing::lookup("old", &testing::PROMPT)], 1)
+        pool.submit_provisional_lookup(vec![testing::lookup("old", &testing::PROMPT)], 1)
             .unwrap();
         let hit = SharedL2AnswerView {
             request_id: "old".into(),
@@ -537,7 +553,7 @@ mod tests {
         let client = Recorder::default();
         let reply = client.reply.clone();
         let mut pool = Pool::new(Box::new(client));
-        pool.start_provisional_lookup(vec![testing::lookup("old", &testing::PROMPT)], 1)
+        pool.submit_provisional_lookup(vec![testing::lookup("old", &testing::PROMPT)], 1)
             .unwrap();
         drop(reply.lock().unwrap().take());
         pool.invalidate_provisional_lookup();

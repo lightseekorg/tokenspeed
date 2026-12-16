@@ -71,6 +71,11 @@ public:
     // queue -- StartRetractionStores builds it from the victim's tables.
     // `cause` (kPublication or kFinish) only picks the counters.
     std::optional<WriteBackOperation> StartPendingStores(StoreSourceGuard guard, HostStoreCause cause);
+    // A completed request only needs to pin sources if a write can start now.
+    bool HasSharedL2WriteCapacity(const SharedL2Config& limits) const {
+        return shared_l2_writes_.size() < static_cast<std::size_t>(limits.max_writes_in_flight);
+    }
+
     // The same drain on a rank whose Host tier is the proxy of a shared L2
     // pool: the candidates go to the pool instead. At most limits.max_writes_in_flight
     // writes are in flight, each of up to limits.max_keys_per_write blocks, and

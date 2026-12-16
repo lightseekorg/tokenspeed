@@ -38,13 +38,15 @@ Scheduler::SharedL2WriteSources Scheduler::prepareSharedL2Writes(const Request& 
 
     // Skip prefix pages confirmed by the pool lookup or already queued by earlier chunks.
     const std::int32_t first_store_page = progress.shared_l2_covered_prefix_pages;
-    _assert(first_store_page >= 0 && static_cast<std::size_t>(first_store_page) <= progress.prefix_hashes.size(),
-            "shared L2 covered prefix pages out of range for published prefix hashes");
     SharedL2WriteSources sources{.first_store_page = first_store_page};
-    if (completed.completed_pages) {
-        // Pin this request's blocks before deduplication can select a block still being written.
+    if (completed.completed_pages && tier_transfers_.HasSharedL2WriteCapacity(*config_.shared_l2_config)) {
+        // Pin the finished request's own blocks before cache deduplication.
         sources.pinned_sources =
             coordinator_.PinCompletedBlocksForStore(request.BlockTablesRef(), completed, first_store_page);
+    } else {
+        // Publication still queues keys from this page even without an early write.
+        _assert(first_store_page >= 0 && static_cast<std::size_t>(first_store_page) <= progress.prefix_hashes.size(),
+                "shared L2 covered prefix pages out of range for published prefix hashes");
     }
     return sources;
 }

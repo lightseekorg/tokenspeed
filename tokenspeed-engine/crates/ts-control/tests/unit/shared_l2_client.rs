@@ -344,7 +344,7 @@ fn admission_uses_its_own_connection_and_a_late_lookup_only_releases_its_hit() {
     });
     let rank = Rank::of(&owner);
     let mut pool = Pool::new(Box::new(rank.client));
-    pool.start_provisional_lookup(vec![lookup("same", &PROMPT)], 1)
+    pool.submit_provisional_lookup(vec![lookup("same", &PROMPT)], 1)
         .unwrap();
     wait_until(|| owner.ops() == ["lookup"]);
     assert!(pool.poll_provisional_lookup(|_| Some(1)).unwrap().is_none());
@@ -406,7 +406,7 @@ fn provisional_answers_only_apply_to_the_original_live_requests() {
             lookup(rid, &PROMPT)
         })
         .collect();
-    pool.start_provisional_lookup(batch, outputs.last_admission_id())
+    pool.submit_provisional_lookup(batch, outputs.last_admission_id())
         .unwrap();
 
     // Only the first abort still has a record. The last ID now identifies a new request.
@@ -448,7 +448,7 @@ fn even_an_invalidated_lookup_reports_a_timeout_or_rejection() {
         let owner = TestOwner::serve(move |_| (!timeout).then(|| refused("unavailable")));
         let rank = Rank::join(&owner.address, 7, Duration::from_millis(200), NO_KEEPALIVE);
         let mut pool = Pool::new(Box::new(rank.client));
-        pool.start_provisional_lookup(vec![lookup("request", &PROMPT)], 1)
+        pool.submit_provisional_lookup(vec![lookup("request", &PROMPT)], 1)
             .unwrap();
         pool.invalidate_provisional_lookup();
         let mut error = None;
@@ -482,7 +482,7 @@ fn closing_during_a_lookup_leaves_the_notice_thread_alive_for_the_last_release()
     let mut rank = Rank::of(&owner);
     let (pending, reply) = crate::shared_l2::ProvisionalLookup::pair(1);
     rank.client
-        .start_provisional_lookup(vec![lookup("hit", &PROMPT), lookup("cold", &PROMPT)], reply)
+        .submit_provisional_lookup(vec![lookup("hit", &PROMPT), lookup("cold", &PROMPT)], reply)
         .unwrap();
     wait_until(|| owner.ops() == ["lookup"]);
     drop(pending);
@@ -1127,7 +1127,7 @@ fn the_client_speaks_the_owners_wire() {
     // has sent it. Dropping its receiver must return those pins too.
     let (pending, reply) = crate::shared_l2::ProvisionalLookup::pair(1);
     rank.client
-        .start_provisional_lookup(vec![lookup("unused", prompt)], reply)
+        .submit_provisional_lookup(vec![lookup("unused", prompt)], reply)
         .unwrap();
     wait_until(|| stat("pinned_blocks") == 3);
     drop(pending);

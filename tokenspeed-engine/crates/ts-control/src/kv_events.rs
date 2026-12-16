@@ -18,10 +18,10 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-//! KV cache event publishing (`pd/kv_events.py`): each round's prefix-cache
-//! mutations, drained from the scheduler once per round, go out as one
-//! `KVEventBatch` on a ZMQ PUB socket, with an optional ROUTER socket that
-//! replays recent batches to a subscriber that missed them.
+//! KV cache event publishing (`pd/kv_events.py`). Each scheduler drain
+//! batches prefix-cache changes since the previous publication, including
+//! publications during forward waits. A ZMQ PUB socket sends each
+//! `KVEventBatch` and an optional ROUTER socket replays missed batches.
 //!
 //! The wire, unchanged from the Python publisher's: `[topic, seq, payload]`
 //! frames, the sequence number 8 bytes big-endian, the payload the msgpack

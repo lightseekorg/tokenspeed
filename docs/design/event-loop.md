@@ -17,7 +17,7 @@ thread's role and ownership:
 | --- | --- | --- |
 | control (`ts-host` main) | `ts_control::event_loop::EventLoop` handles the frontend wire, rank collectives, scheduling, commits, control operations, cache events and the blocking shared L2 admission lookup | the scheduler, every request's state and the collective mesh. It rarely takes the GIL during steady-state rounds. |
 | forward (`ts-forward`) | the Python `HostDataPlane`'s operations, one at a time in queue order: everything that touches CUDA | the `DeviceHandle`, behind it the executor, models, KV pools, CUDA graphs; takes the GIL per operation |
-| completion (`ts-complete`) | `complete_forward` (`results.sync()` and result extraction) for launched forwards in FIFO order | binds the rank's CUDA device, takes the GIL only while syncing/extracting completed results, and signals `ts-host` when a forward is ready to commit |
+| completion (`ts-complete`) | `HostDataPlane.complete` (`results.sync()` and result extraction) for launched forwards in FIFO order | binds the rank's CUDA device, takes the GIL only while syncing/extracting completed results, and signals `ts-host` when a forward is ready to commit |
 
 Peripheral threads stay off the round: the wire's Tokio runtime
 (`ts_control::transport`, which also encodes each round's outputs), the PD
@@ -283,11 +283,10 @@ thread an empty plan per round, each costing a turn of the GIL.
 With a shared L2 pool the control thread also calls the pool's client
 (`RankClient`, `ts-control/src/shared_l2/client.rs`), which is Rust like the
 L3 executor: no call takes the GIL or touches a stream. Only the admission
-lookup waits on the control thread for the owner's reply. The other calls hand
-work to the client's threads and read what they finished or where they
-failed: the poll once at the head of every round, the failure check once
-when a forward has landed. A load from the pool is the forward thread's to
-hand over, like a Host L2 load (through the shared L2 handle,
+lookup waits on the control thread for the owner's reply. Control polls
+the client at the round head and while servicing inputs during a forward.
+It checks for failures again when the forward lands. The forward thread
+hands off a load from the pool like a Host L2 load (through the shared L2 handle,
 `SharedL2Handle.submit_load`, which only queues it for the client's
 loader), and its acknowledgment comes back through the data plane's cache
 poll, which on a pool rank reads the loader's finished loads in the host and
@@ -835,7 +834,7 @@ scheduler's state advances, and why:
 * **Tail of the round** — forward results and PD transfer events, funneled
   through the round's single `events` list, through `advance`; all events
   must advance before the *next* round plans. While a forward runs,
-  `service_control_during_forward` uses the same calls to apply peer
+  `service_inputs_and_feedback` uses the same calls to apply peer
   updates (`advance_peer`), cache acknowledgments (`advance_head`),
   provisional lookup replies (`prepare_provisional_lookups`) and completed
   PD transfers (`advance`).
@@ -915,7 +914,9 @@ and aborts are the last stage's.
 
 After dispatch, `commit_down_to` calls `wait_until_ready_to_commit` before
 each commit. Each rank waits up to 2 ms for its result. The ranks then
-check whether the entire replica is ready. If any rank is still waiting,
+use a single MIN reduction to agree on failure (-1), waiting (0), or
+ready (1). A rank that failed still participates before returning its
+local error. Its peers also stop before commit. If any rank is still waiting,
 all ranks handle new requests, aborts, cache and storage acknowledgments,
 PD transfers and load reports together. After doing work they check the
 forward again immediately. Planning resumes next round.
@@ -1389,14 +1390,13 @@ dispatches the plan, apart from device work; no L3 path takes the GIL. A
 QUERY and
 GET run before admission, only with a storage backend: a request waiting for
 its preparation is skipped before local prefix hashing, so an idle round does
-not rehash a long prompt while native I/O is outstanding. Every round with
-L3, each member's executor report (its clock, queue pressure, completions,
-and an error, if its poll was invalid) rides the round's relay: one
-all-gather carries the first member's messages and every member's report, so
-the replica runs one exchange a round, not two. At the head the replica
-agrees on the reports (`L3::agree`): rank 0's clock and the worst pressure
-become the round's tick, with the forward and storage permissions the
-control state gives, which every member holds alike. A storage operation
+not rehash a long prompt while native I/O is outstanding. With L3, each relay
+combines the first member's messages and all members' executor reports
+(clock, queue pressure, completions, and any poll error) in one all-gather.
+The relay runs at the round head and again each time the replica services
+inputs while waiting for a forward. At each feedback point `L3::agree`
+combines rank 0's clock and the worst pressure into a tick with the
+replica's agreed forward and storage permissions. A storage operation
 completes once every owner reported it: per key, success and native
 retirement on every owner, an object failure on any. A rank's invalid report
 reaches every rank in the same exchange, and every rank fails after
@@ -1436,14 +1436,18 @@ answers.
 The loop's part:
 
 * *During a forward.* `prepare_provisional_lookups` polls the previous batch
-  without waiting. When the slot is free, it asks the scheduler for newly
-  waiting prompts (`start_provisional_shared_l2_lookups`). Control checks
+  without waiting. When the slot is free, Control collects candidates
+  (`start_provisional_shared_l2_lookups`) only after input work or a batch
+  retires. Grammar and embedding readiness count as input work. Control checks
   replica completion again immediately after preparing a batch. If every
   rank is ready, it discards the unsent batch and proceeds to commit.
   Otherwise it removes cancelled and finished requests and hands the
-  remaining batch to `ts-shared-l2-lookup` only if it is nonempty.
+  remaining batch to `ts-shared-l2-lookup` via `submit_provisional_lookup`
+  only if it is nonempty.
   The worker uses its own connection and may send the RPC after the wait
   ends. Control never waits for it to send or cancels an accepted job.
+  Each prompt looked up at the owner advances its checkpoint retention
+  window, including a prompt refreshed again at admission.
   Later arrivals stay in the scheduler. A timely hit protects the prefix
   and updates the load estimate. Forward completion, commit, early writes
   and output publication can all proceed while the reply is outstanding.
@@ -1468,14 +1472,12 @@ The loop's part:
   serving stops and the owner reclaims outstanding tickets on client timeout.
   A pending lookup holds pins only at the owner, so it does not block a
   local cache flush. Idle rounds keep their bounded frontend wait.
-* *Poll.* The head of every round polls the client
-  (`PoolClient::poll_writes`, which never waits), whether or not a write is
-  in flight. The poll returns
-  the writes the client finished, which reach the scheduler as
-  acknowledgments in the head's `advance_head` and let go of the Device
-  blocks they read, and raises a failure that the client recorded on its
-  own threads for a write or a notice (a release, a touch, a ping), before
-  that round plans. An idle rank's loop still runs a round about every
+* *Poll.* Each `advance_head_feedback` calls `PoolClient::poll_writes`
+  without waiting, even when no write is in flight. The scheduler receives
+  completed writes in `advance_head` and releases the Device blocks they
+  read. The same poll reports failures recorded on the client's worker
+  threads, including a failed release, touch or ping.
+  An idle rank's loop still runs a round about every
   10 ms (its wait for a request), so it reads a failed ping within about
   that time.
 * *Ops.* After `advance_tail_feedback` applies forward and PD results,
@@ -1519,6 +1521,9 @@ The special cases, one sentence each, with where the code is:
   client's lookup, load, write or notice thread is that thread's
   failure and stops the engine the same way (`panic_as_failure`, same
   file).
+* *Writes at request finish.* After tail feedback, Control takes the
+  finished requests' early writes directly as a batch. They use the same
+  in-flight accounting and acknowledgement path as planned writes.
 * *A write names blocks a forward in flight may still be filling.* The
   scheduler starts a publication's write in the plan after its chunk's,
   whether or not the chunk's forward landed, and the client reads the
@@ -2020,10 +2025,11 @@ For orientation, one `EventLoop::round`:
    forwarded, and so does the data plane's garbage-collection hook. Then commit
    from the queue head down to the effective depth (a pipeline's stages
    adopting the last stage's results first) and poll the PD transfers.
-5. **Advance the scheduler (tail)** with the round's `events`, publish KV
-   events (once), release the data plane's state for the requests that
-   ended, send the round's outputs with the scheduler's load, resolve any
-   pending pause or release drain, and send the control replies.
+5. **Advance the scheduler (tail)** with the remaining `events`. Publish KV
+   changes since the previous drain, release ended requests and send outputs
+   and load. The same feedback and publication steps can also run while
+   waiting to commit. Resolve any pending pause or release drain and send
+   the control replies at the end of the round.
 
 On a D node, attention backends that validate landed cache pages can opt in to
 remote admission metadata. Before the pull, the executor copies each admitted
@@ -2116,8 +2122,9 @@ L3 store (the flush would delete its shared namespace) and a shared L2 pool
 * New per-round work: a single call at a fixed position in the round
   (rank-identical across ranks if it contains collectives), not a branch of
   feature code.
-* Never advance the scheduler or publish KV events from a helper or
-  subsystem module.
+* Keep scheduler feedback at the explicit `EventLoop` advance points and
+  KV publication in `publish_progress`, including during a forward wait.
+  Subsystems return their events to the loop.
 * Never issue CUDA work from the control thread, or hand it something that
   can.
 * Never synchronize with the device from the data plane's per-round path;

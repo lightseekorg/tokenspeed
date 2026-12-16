@@ -339,7 +339,7 @@ impl Shared {
         self.changed.notify_all();
     }
 
-    fn wait_for_completion_thread_exit(&self) {
+    fn wait_for_completion_exit_or_failure(&self) {
         let state = self.state();
         let _guard = self
             .changed
@@ -959,7 +959,7 @@ fn forward_loop(
             // the GIL while waiting so the completion thread can finish and
             // exit its guard without deadlocking.
             drop(launched_forward_tx);
-            py.detach(|| shared.wait_for_completion_thread_exit());
+            py.detach(|| shared.wait_for_completion_exit_or_failure());
             if shared.failure().is_none() {
                 if let Err(error) = plane.call_method0("exit_forward_thread") {
                     let error = describe(py, &error);
@@ -1131,12 +1131,9 @@ fn run(
             }
             match (forward, launched.is_none()) {
                 (Some(forward), false) => {
-                    if let Err(mpsc::SendError((_, launched))) =
-                        launched_forward_tx.send((forward, launched.unbind()))
-                    {
-                        drop(launched);
-                        return Err("the completion thread exited".to_owned());
-                    }
+                    launched_forward_tx
+                        .send((forward, launched.unbind()))
+                        .map_err(|_| "the completion thread exited".to_owned())?;
                 }
                 (None, true) => {}
                 (Some(_), true) => {

@@ -1048,7 +1048,7 @@ mod ffi {
             allow_prefill: bool,
             apply_prefill_watermark: bool,
         ) -> UniquePtr<ExecutionPlan>;
-        fn take_early_shared_l2_writes(scheduler: Pin<&mut Scheduler>) -> UniquePtr<ExecutionPlan>;
+        fn take_early_shared_l2_writes(scheduler: Pin<&mut Scheduler>) -> Vec<SharedL2OpView>;
         fn advance(scheduler: Pin<&mut Scheduler>, events: &[ForwardEvent]) -> Result<()>;
         fn advance_head(
             scheduler: Pin<&mut Scheduler>,
@@ -1450,13 +1450,8 @@ impl Scheduler {
     }
 
     /// Take the finished requests' writes that can run without waiting for another forward.
-    pub fn take_early_shared_l2_writes(&mut self) -> Option<ExecutionPlan> {
-        let plan = ffi::take_early_shared_l2_writes(self.pinned());
-        if plan.is_null() {
-            None
-        } else {
-            Some(ExecutionPlan(plan))
-        }
+    pub fn take_early_shared_l2_writes(&mut self) -> Vec<SharedL2OpView> {
+        ffi::take_early_shared_l2_writes(self.pinned())
     }
 
     /// Feed forward results back. Fails, applying none of `events`' later

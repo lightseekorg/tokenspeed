@@ -380,14 +380,6 @@ std::unique_ptr<tokenspeed::ExecutionPlan> next_execution_plan(tokenspeed::Sched
             .allow_prefill = allow_prefill, .apply_prefill_watermark = apply_prefill_watermark}));
 }
 
-std::unique_ptr<tokenspeed::ExecutionPlan> take_early_shared_l2_writes(tokenspeed::Scheduler& scheduler) {
-    auto writes = scheduler.TakeEarlySharedL2Writes();
-    if (writes.empty()) return nullptr;
-    auto plan = std::make_unique<tokenspeed::ExecutionPlan>();
-    for (auto& write : writes) plan->With(tokenspeed::CacheOperation{std::move(write)});
-    return plan;
-}
-
 void advance(tokenspeed::Scheduler& scheduler, rust::Slice<const ForwardEvent> events) {
     tokenspeed::ExecutionEvent execution_event;
     {
@@ -877,6 +869,26 @@ std::optional<tokenspeed::TailPublication> to_tail(std::int32_t tail_tokens, con
                                        .hash = tokenspeed::ContentHash{std::string(tail_hash)}};
 }
 
+SharedL2OpView to_rust(const tokenspeed::SharedL2WriteOperation& op) {
+    SharedL2OpView view{};
+    view.kind = SharedL2OpKind::Write;
+    view.op_id = op.op_id;
+    view.keys = to_rust(op.keys);
+    view.buckets = to_rust(op.buckets);
+    view.device_blocks = to_rust(op.device_blocks);
+    view.checkpoints.reserve(op.checkpoints.size());
+    for (const tokenspeed::CheckpointTree::Checkpoint& checkpoint : op.checkpoints) {
+        view.checkpoints.push_back(SharedL2CheckpointView{
+            .tokens = to_rust(checkpoint.tokens),
+            .prefix_hashes = ToRustStrings(checkpoint.prefix_hashes),
+            .tail_tokens = checkpoint.tail ? checkpoint.tail->tail_tokens : 0,
+            .tail_hash = rust::String(checkpoint.tail ? checkpoint.tail->hash.ToString() : std::string{}),
+            .access_epoch = checkpoint.access_epoch,
+        });
+    }
+    return view;
+}
+
 rust::Vec<SharedL2LookupView> to_rust(const std::vector<tokenspeed::SharedL2Lookup>& lookups) {
     rust::Vec<SharedL2LookupView> out;
     out.reserve(lookups.size());
@@ -1223,6 +1235,14 @@ rust::Vec<DiskOpView> plan_disk_ops(const tokenspeed::ExecutionPlan& plan) {
     return out;
 }
 
+rust::Vec<SharedL2OpView> take_early_shared_l2_writes(tokenspeed::Scheduler& scheduler) {
+    const auto writes = scheduler.TakeEarlySharedL2Writes();
+    rust::Vec<SharedL2OpView> out;
+    out.reserve(writes.size());
+    for (const auto& write : writes) out.push_back(to_rust(write));
+    return out;
+}
+
 rust::Vec<SharedL2OpView> plan_shared_l2_ops(const tokenspeed::ExecutionPlan& plan) {
     rust::Vec<SharedL2OpView> out;
     for (const tokenspeed::Operation& operation : plan.Operations()) {
@@ -1239,22 +1259,7 @@ rust::Vec<SharedL2OpView> plan_shared_l2_ops(const tokenspeed::ExecutionPlan& pl
                 using Op = std::decay_t<decltype(op)>;
                 SharedL2OpView view{};
                 if constexpr (std::is_same_v<Op, tokenspeed::SharedL2WriteOperation>) {
-                    view.kind = SharedL2OpKind::Write;
-                    view.op_id = op.op_id;
-                    view.keys = to_rust(op.keys);
-                    view.buckets = to_rust(op.buckets);
-                    view.device_blocks = to_rust(op.device_blocks);
-                    view.checkpoints.reserve(op.checkpoints.size());
-                    for (const tokenspeed::CheckpointTree::Checkpoint& checkpoint : op.checkpoints) {
-                        view.checkpoints.push_back(SharedL2CheckpointView{
-                            .tokens = to_rust(checkpoint.tokens),
-                            .prefix_hashes = ToRustStrings(checkpoint.prefix_hashes),
-                            .tail_tokens = checkpoint.tail ? checkpoint.tail->tail_tokens : 0,
-                            .tail_hash =
-                                rust::String(checkpoint.tail ? checkpoint.tail->hash.ToString() : std::string{}),
-                            .access_epoch = checkpoint.access_epoch,
-                        });
-                    }
+                    view = to_rust(op);
                 } else if constexpr (std::is_same_v<Op, tokenspeed::SharedL2ReleaseOperation>) {
                     view.kind = SharedL2OpKind::Release;
                     view.ticket = op.ticket;

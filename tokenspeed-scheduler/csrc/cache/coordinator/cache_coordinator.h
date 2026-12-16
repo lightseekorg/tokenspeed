@@ -657,6 +657,8 @@ private:
     void cacheBlocksForGroup(std::size_t group_index, std::span<CacheBlockRef> blocks, std::span<const CacheKey> keys,
                              std::int32_t first_logical_block, std::uint64_t access_epoch,
                              CacheBoundaryKind boundary_kind, bool stream_completed_to_host);
+    // An in-forward State checkpoint has its own block outside the request table.
+    std::optional<CacheKey> inForwardCheckpointKey(std::size_t group_index, const CompletedPages& completed) const;
     template <CacheTier Tier>
     void cacheCompletedBlocksForGroup(std::size_t group_index, BlockTable& table, const CompletedPages& completed,
                                       std::uint64_t access_epoch);

@@ -848,6 +848,28 @@ def test_a_shared_l2_config_refuses_what_its_proxy_cannot_serve(breaks, message)
         ts.Scheduler(cfg)
 
 
+def test_finish_queues_the_next_prefix_when_all_write_slots_are_busy():
+    pool, s = owner(), scheduler(max_writes_in_flight=1)
+    rt = Runtime(pool, 1, complete_writes=False)
+    first, second = list(range(5)), list(range(100, 107))
+    prefill(s, rt, "a", first)
+    _finish(s, "a")
+    rt.plan(s)
+    assert len(rt.open_writes) == 1
+
+    prefill(s, rt, "b", second)
+    _finish(s, "b")
+    assert not s.take_early_shared_l2_writes()
+    s.advance(rt.finish_writes())
+    rt.plan(s)
+    assert len(rt.open_writes) == 1
+    s.advance(rt.finish_writes())
+
+    reader = scheduler()
+    resumed = prefill(reader, Runtime(pool, 2), "c", second + [999])
+    assert list(resumed.extend_prefix_lens) == [len(second)]
+
+
 def test_a_flush_refused_for_a_write_in_flight_keeps_the_queued_writes():
     written = []
     for flush_while_writing in (False, True):
