@@ -38,6 +38,7 @@ from tokenspeed_kernel.ops.sampling.cute_dsl import (
 )
 from typing_extensions import override
 
+from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
 from tokenspeed.runtime.distributed.comm_backend.registry import get_global_backend
 from tokenspeed.runtime.distributed.comm_manager import dp_group_row_counts
 from tokenspeed.runtime.distributed.comm_ops import (
@@ -853,6 +854,18 @@ class DFlash(BaseDrafter):
 
         chunk_len = int(hidden_states.shape[0])
         dist_state = self._dist_argmax_state
+        # The target's batch-invariant plan covers the entire padded shard.
+        # Project it once, then exclude padding from both argmax ranges.
+        shard_logits = None
+        if (
+            base_logits is None
+            and self._shares_dp_head
+            and global_server_args_dict["numerics"] in BITWISE_ENVELOPES
+        ):
+            shard_logits = self.logits_processor._project_logits(
+                hidden_states, self.lm_head, None
+            )
+            base_logits = shard_logits[:, :num_org]
         if num_org > 0:
             if base_logits is None:
                 base_logits = torch.matmul(hidden_states, weight[:num_org].T)
@@ -882,8 +895,11 @@ class DFlash(BaseDrafter):
         if num_added > 0:
             added_start = num_org_padded
             added_end = num_org_padded + num_added
-            added_weight = weight[added_start:added_end]
-            added_logits = torch.matmul(hidden_states, added_weight.T)
+            added_logits = (
+                shard_logits[:, added_start:added_end]
+                if shard_logits is not None
+                else torch.matmul(hidden_states, weight[added_start:added_end].T)
+            )
             if bias_fn is not None:
                 added_logits = added_logits + bias_fn(added_vocab_start, num_added).to(
                     added_logits.dtype
@@ -1928,15 +1944,15 @@ class DFlash(BaseDrafter):
         all. Row ``k`` is verify column ``k``, which ``propose`` calls step
         ``k - 1`` (each step draws its own noise).
 
-        The rows go through the processor rather than a bare matmul, unlike the
-        greedy block: these logits ARE the target head's (``wire_target`` binds
-        the target's head and processor; a DFLASH draft has neither of its
-        own), so the scale and the softcap that standardize them are the
-        target's. The greedy block can skip both because a positive scale and
-        the monotone softcap leave the argmax where it is, but they move a
-        softmax, and a Muse Spark target's scale is 0.18. (DFlash2 instead
-        takes the scale and softcap of its candidate selector's own
-        projection, which the head monokernel bakes in.)
+        DFlash shares the target's head and logits processor. Sampling needs
+        the target's scale and softcap before softmax (Muse Spark scales by
+        0.18). Sharded greedy drafting takes argmax on raw logits. Scaling
+        or softcapping in finite precision can introduce ties and change the
+        winning token. In bitwise mode, greedy DFlash also uses the processor's
+        planned projection for shared heads.
+
+        DFlash2 uses its candidate selector's own scale and softcap, which
+        the head monokernel applies during projection.
         """
         bs = draft_hidden.shape[0]
         num_steps = self.spec_num_tokens - 1
