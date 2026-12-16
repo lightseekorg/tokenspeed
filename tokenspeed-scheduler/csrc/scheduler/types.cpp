@@ -181,6 +181,13 @@ void SchedulerConfig::Validate() const {
         throw std::invalid_argument(
             "Scheduler: non-default --short-prefill-aging requires short-prefill-first scheduling");
     }
+    if (short_prefill_aging == ShortPrefillAging::kWaitTime) {
+        if (short_prefill_wait_seconds <= 0) {
+            throw std::invalid_argument("Scheduler: wait-time requires positive short_prefill_wait_seconds");
+        }
+    } else if (short_prefill_wait_seconds != 0) {
+        throw std::invalid_argument("Scheduler: short_prefill_wait_seconds requires wait-time aging");
+    }
     if (prefill_chunk_yield_tokens < 0) {
         throw std::invalid_argument(
             "Scheduler: prefill_chunk_yield_tokens (--prefill-chunk-yield-tokens) must be >= 0");

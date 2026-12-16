@@ -553,6 +553,15 @@ chunk budget. On equal cost, prompts that have reached the threshold come first,
 then the one with more waiting rounds. Ties keep submission order. A steady
 stream of shorter prompts can still delay a long one.
 
+With `--short-prefill-aging wait-time`, prompts keep shortest-work order
+until they have waited at least `--short-prefill-wait-seconds` (a required
+positive integer). Eligible prompts past that threshold take priority in
+submission order. Waiting starts when the scheduler constructs the request.
+Resident chunks, prefix availability and capacity limits still apply, so
+this priority does not guarantee a first-token deadline. Each replica must
+have a single scheduler rank. Mirrored ranks could cross the threshold on
+different rounds because each reads its own monotonic clock.
+
 With `--short-prefill-aging none`, waiting prompts are ranked by remaining
 work throughout their wait. Ties keep submission order. A longer prompt can
 wait indefinitely while shorter prompts continue to arrive.

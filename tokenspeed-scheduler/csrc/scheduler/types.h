@@ -37,7 +37,7 @@
 
 namespace tokenspeed {
 
-enum class ShortPrefillAging : std::uint8_t { kBypass, kWaitRounds, kDisabled };
+enum class ShortPrefillAging : std::uint8_t { kBypass, kWaitRounds, kDisabled, kWaitTime };
 
 // Resolved once after startup validation. Legacy binding fields below remain
 // input adapters; production, publication and retention consume these contracts.
@@ -199,6 +199,7 @@ struct SchedulerConfig {
     // See docs/design/scheduler.md section 1.1.
     bool enable_short_prefill_first{false};
     ShortPrefillAging short_prefill_aging{ShortPrefillAging::kBypass};
+    std::int32_t short_prefill_wait_seconds{0};
 
     // The P and D roles ARE the cache-transfer PD protocol: there is no
     // disaggregated deployment without it, so everything PD-specific
