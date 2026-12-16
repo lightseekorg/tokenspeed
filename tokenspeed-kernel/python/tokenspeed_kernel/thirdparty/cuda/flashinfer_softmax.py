@@ -26,11 +26,13 @@ import functools
 from typing import Optional, Union
 
 import torch
+from tokenspeed_kernel.ops.sampling.triton.softmax import triton_large_vocab_softmax
 from tokenspeed_kernel.platform import pdl_enabled
 from tokenspeed_kernel.thirdparty.cuda._prebuilt import load_prebuilt_library
 from tokenspeed_kernel.workspace import persistent_workspace_region
 
 _WORKSPACE_BYTES = 1 * 1024 * 1024
+_LARGE_VOCAB_TRITON_THRESHOLD = 24576
 
 
 @functools.cache
@@ -81,6 +83,16 @@ def softmax(
 
     output = torch.empty_like(logits, dtype=torch.float32) if out is None else out
     workspace = _get_workspace(logits.device)
+    if logits.shape[1] >= _LARGE_VOCAB_TRITON_THRESHOLD:
+        return triton_large_vocab_softmax(
+            logits,
+            output,
+            temp_arr=temp_arr,
+            temp_val=float(temp_val),
+            skip_greedy_top_ks=skip_greedy_top_ks,
+            enable_pdl=enable_pdl,
+            workspace=workspace,
+        )
     _load_module().softmax(
         workspace,
         logits,
@@ -99,7 +111,7 @@ def softmax_batch_invariant(
     temperature: torch.Tensor,
     enable_pdl: bool | None = None,
 ) -> torch.Tensor:
-    """Normalize rows using the same CUDA reduction as a single request.
+    """Normalize rows using the same reduction as a single request.
 
     ``logits`` is a contiguous CUDA tensor of shape ``[rows, vocab]`` with
     dtype BF16, FP16, or FP32. ``temperature`` is a contiguous FP32 tensor
@@ -109,9 +121,10 @@ def softmax_batch_invariant(
 
     Return FP32 probabilities of shape ``[rows, vocab]`` on the logits device.
     """
-    # Match the dispatch thresholds in flashinfer_softmax.cu.
     rows, vocab = logits.shape
-    if rows <= 128 or vocab < 24576:
+    # The large-vocab two-pass Triton reduction and the small-vocab SMEM-cached
+    # CUDA kernel both reduce each row independently of batch size.
+    if vocab >= _LARGE_VOCAB_TRITON_THRESHOLD or rows <= 128 or vocab < 24576:
         return softmax(logits, temperature=temperature, enable_pdl=enable_pdl)
     output = torch.empty_like(logits, dtype=torch.float32)
     for start in range(0, rows, 128):

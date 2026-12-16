@@ -22,9 +22,16 @@
 
 from __future__ import annotations
 
+from test.utils import assert_no_triton_compile
+
 import pytest
 import torch
 from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel.ops.sampling.triton.softmax import (
+    _triton_softmax_pass1,
+    _triton_softmax_pass2,
+    triton_large_vocab_softmax,
+)
 from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.thirdparty.cuda.flashinfer_softmax import (
     softmax,
@@ -179,3 +186,66 @@ def test_softmax_skips_greedy_rows(
     stream.synchronize()
     assert torch.equal(actual[computed], expected[computed])
     assert (actual[~computed] == 7.0).all()
+
+
+def test_large_vocab_softmax_reuses_compilation_across_row_counts(device: str) -> None:
+    """Varying batch sizes reuse the compiled large-vocab softmax kernels."""
+    vocab = 129280
+    logits = torch.randn(257, vocab, dtype=torch.bfloat16, device=device)
+    temperature = torch.linspace(0.5, 1.5, 257, device=device)
+    softmax(logits[:4], temperature=temperature[:4], enable_pdl=False)
+    with assert_no_triton_compile(_triton_softmax_pass1, _triton_softmax_pass2):
+        for rows in (1, 16, 48, 128, 257):
+            actual = softmax(
+                logits[:rows], temperature=temperature[:rows], enable_pdl=False
+            )
+            expected = torch.softmax(
+                logits[:rows].float() / temperature[:rows, None], dim=-1
+            )
+            torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
+
+
+def test_large_vocab_softmax_scalar_temperature_and_all_masked_rows(
+    device: str,
+) -> None:
+    """Scalar, zero, and all-masked rows match Torch and CUDA fallback."""
+    vocab = 32768
+    logits = torch.randn(4, vocab, dtype=torch.bfloat16, device=device)
+    logits[2].fill_(float("-inf"))
+    actual = softmax(logits, temperature=0.8, enable_pdl=False)
+    expected = torch.softmax(logits.float() / 0.8, dim=-1)
+    expected[2].zero_()
+    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
+
+    # Zero temperature matches CUDA's inv_temp = 0.0 uniform fallback.
+    zero_temp = softmax(logits[:2], temperature=0.0, enable_pdl=False)
+    torch.testing.assert_close(
+        zero_temp,
+        torch.full((2, vocab), 1.0 / vocab, dtype=torch.float32, device=device),
+        rtol=1e-5,
+        atol=1e-6,
+    )
+
+
+def test_large_vocab_softmax_uses_int64_row_offsets(device: str) -> None:
+    """Row strides exceeding 2^31 elements address the far row without wrap."""
+    stride = (1 << 31) + 2048
+    vocab = 32768
+    raw = torch.empty(stride + vocab, dtype=torch.bfloat16, device=device)
+    logits = raw.as_strided((2, vocab), (stride, 1))
+    logits[0].fill_(0.0)
+    logits[1].fill_(-20.0)
+    logits[1, vocab - 1] = 10.0
+    out_raw = torch.empty(stride + vocab, dtype=torch.float32, device=device)
+    out = out_raw.as_strided((2, vocab), (stride, 1))
+    triton_large_vocab_softmax(
+        logits,
+        out,
+        temp_arr=None,
+        temp_val=1.0,
+        skip_greedy_top_ks=None,
+        enable_pdl=False,
+        workspace=None,
+    )
+    assert out[1, vocab - 1].item() == pytest.approx(1.0, abs=1e-5)
+    assert out[1, 0].item() < 1e-6

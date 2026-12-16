@@ -18,14 +18,46 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Synthetic-acceptance verify outputs in one launch."""
+"""Synthetic-acceptance verify outputs and inverse-CDF target draws."""
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.platform import CapabilityRequirement
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
-from tokenspeed_kernel.thirdparty.triton.vllm_gumbel import gumbel_noise
+from tokenspeed_kernel.thirdparty.triton.vllm_gumbel import _uniform32
+
+
+@triton.jit(
+    do_not_specialize=["row_stride", "step_stride", "col_stride"],
+    do_not_specialize_on_alignment=[
+        "row_stride",
+        "step_stride",
+        "col_stride",
+    ],
+)
+def _synthetic_target_partials(
+    probs,
+    lengths,
+    tile_mass,
+    row_stride,
+    step_stride,
+    col_stride,
+    V: tl.constexpr,
+    TILES: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    tile = tl.program_id(1)
+    columns = tile * BLOCK + tl.arange(0, BLOCK)
+    length = tl.load(lengths + row).to(tl.int64)
+    base = probs + row * row_stride + (length - 1) * step_stride
+    p = tl.load(
+        base + columns.to(tl.int64) * col_stride,
+        columns < V,
+        other=0.0,
+    )
+    tl.store(tile_mass + row * TILES + tile, tl.sum(p, axis=0))
 
 
 @triton.jit(
@@ -37,61 +69,60 @@ from tokenspeed_kernel.thirdparty.triton.vllm_gumbel import gumbel_noise
         "slot_stride",
     ],
 )
-def _synthetic_target_partials(
+def _synthetic_target_reduce(
     probs,
     lengths,
     slots,
     seeds,
     frontiers,
-    partial_scores,
-    partial_ids,
+    tile_mass,
+    out,
     row_stride,
     step_stride,
     col_stride,
     slot_stride,
     V: tl.constexpr,
     TILES: tl.constexpr,
+    PAD: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
-    tile = tl.program_id(1)
-    columns = tile * BLOCK + tl.arange(0, BLOCK)
     length = tl.load(lengths + row).to(tl.int64)
     slot = tl.load(slots + row * slot_stride).to(tl.int64)
     seed = tl.load(seeds + slot)
     position = tl.load(frontiers + slot).to(tl.int64) + length
-    base = probs + row * row_stride + (length - 1) * step_stride
-    p = tl.load(
-        base + columns.to(tl.int64) * col_stride,
-        columns < V,
-        other=0.0,
-    )
-    scores = tl.log(p) + gumbel_noise(seed, position, columns)
-    score = tl.max(scores, 0)
-    token = tl.min(
-        tl.where((columns < V) & (p > 0) & (scores == score), columns, 2147483647),
-        0,
-    )
-    tl.store(partial_scores + row * TILES + tile, score)
-    tl.store(partial_ids + row * TILES + tile, token)
+    u = _uniform32(seed, position, tl.zeros((), dtype=tl.uint32))
 
-
-@triton.jit
-def _synthetic_target_reduce(
-    partial_scores,
-    partial_ids,
-    out,
-    TILES: tl.constexpr,
-    PAD: tl.constexpr,
-):
-    row = tl.program_id(0).to(tl.int64)
     tile = tl.arange(0, PAD)
-    scores = tl.load(
-        partial_scores + row * TILES + tile, tile < TILES, other=-float("inf")
+    tile_mask = tile < TILES
+    masses = tl.load(tile_mass + row * TILES + tile, tile_mask, other=0.0)
+    total = tl.sum(masses, axis=0)
+    target = u * total
+    tile_cum = tl.cumsum(masses, axis=0)
+    tile_pre = tile_cum - masses
+    # Pick the earliest positive-mass tile whose cumulative mass crosses target.
+    tile_hit = tile_mask & (masses > 0.0) & (tile_cum > target)
+    has_tile_hit = tl.sum(tile_hit.to(tl.int32), axis=0) > 0
+    win_tile = tl.where(
+        has_tile_hit,
+        tl.min(tl.where(tile_hit, tile, TILES), axis=0),
+        tl.max(tl.where(tile_mask & (masses > 0.0), tile, 0), axis=0),
     )
-    ids = tl.load(partial_ids + row * TILES + tile, tile < TILES, other=2147483647)
-    best = tl.max(scores, 0)
-    token = tl.min(tl.where(scores == best, ids, 2147483647), 0)
+    prefix = tl.sum(tl.where(tile == win_tile, tile_pre, 0.0), axis=0)
+    rem = tl.maximum(target - prefix, 0.0)
+
+    columns = win_tile * BLOCK + tl.arange(0, BLOCK)
+    col_mask = columns < V
+    base = probs + row * row_stride + (length - 1) * step_stride
+    p = tl.load(base + columns.to(tl.int64) * col_stride, col_mask, other=0.0)
+    col_cum = tl.cumsum(p, axis=0)
+    col_hit = col_mask & (p > 0.0) & (col_cum > rem)
+    has_col_hit = tl.sum(col_hit.to(tl.int32), axis=0) > 0
+    token = tl.where(
+        has_col_hit,
+        tl.min(tl.where(col_hit, columns, V), axis=0),
+        tl.max(tl.where(col_mask & (p > 0.0), columns, 0), axis=0),
+    )
     tl.store(out + row, token.to(tl.int64))
 
 
@@ -106,34 +137,36 @@ def _synthetic_target_reduce(
 )
 def triton_synthetic_targets(probs, lengths, slots, seeds, frontiers):
     rows, _, vocab = probs.shape
-    block = 1024
+    block = 2048
     tiles = triton.cdiv(vocab, block)
-    partial_scores = torch.empty(
-        (rows, tiles), device=probs.device, dtype=torch.float32
-    )
-    partial_ids = torch.empty((rows, tiles), device=probs.device, dtype=torch.int32)
+    tile_mass = torch.empty((rows, tiles), device=probs.device, dtype=torch.float32)
     out = torch.empty(rows, device=probs.device, dtype=torch.int64)
     if rows:
         _synthetic_target_partials[(rows, tiles)](
             probs,
             lengths,
+            tile_mass,
+            *probs.stride(),
+            V=vocab,
+            TILES=tiles,
+            BLOCK=block,
+            num_warps=4,
+        )
+        _synthetic_target_reduce[(rows,)](
+            probs,
+            lengths,
             slots,
             seeds,
             frontiers,
-            partial_scores,
-            partial_ids,
+            tile_mass,
+            out,
             *probs.stride(),
             slots.stride(0),
             V=vocab,
             TILES=tiles,
-            BLOCK=block,
-        )
-        _synthetic_target_reduce[(rows,)](
-            partial_scores,
-            partial_ids,
-            out,
-            TILES=tiles,
             PAD=triton.next_power_of_2(tiles),
+            BLOCK=block,
+            num_warps=4,
         )
     return out
 

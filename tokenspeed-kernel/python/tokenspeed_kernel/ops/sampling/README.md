@@ -211,10 +211,26 @@ width counts as the width. One Triton program writes one row, so a captured
 step pays one launch for the override; the CPU path is the torch reference.
 
 For sampled verification, `sample_synthetic_targets` reads each request's
-target probabilities at `L - 1` directly. vLLM-derived position-keyed Gumbel
-sampling reduces candidates per vocabulary block, then selects the winner.
-Its two launches use temporary block-sized scratch rather than a full CDF;
-the ordinary verifier still runs before the synthetic output override.
+target probabilities at `L - 1` directly. Two Triton launches perform a
+position-keyed inverse-CDF draw: the first reduces per-tile probability mass
+into `[rows, tiles]` scratch, and the second draws one position-keyed uniform
+scalar per row, locates the winning tile, and scans that tile to select the
+token. The ordinary verifier still runs before the synthetic output override.
+
+## Large-vocabulary softmax (`triton_large_vocab_softmax`)
+
+For vocabularies of at least 24,576 tokens (where a row no longer fits in
+shared memory), `tokenspeed_kernel.thirdparty.cuda.flashinfer_softmax.softmax`
+dispatches to a two-pass Triton softmax (`ops/sampling/triton/softmax.py`):
+pass 1 computes per-tile `(max, sum_exp)` partials across `BLOCK = 2048`
+tiles, and pass 2 reduces the tile partials per row and writes normalized FP32
+probabilities. Partial storage reuses the persistent 1 MiB softmax workspace
+region when it fits (`rows * tiles * 8 <= 1 MiB`) and falls back to transient
+buffers otherwise. Because every row reduces over fixed tiles independently of
+batch size, the large-vocabulary path is natively batch-invariant across all
+row counts, supports `skip_greedy_top_ks`, and honors PDL (`gdc_wait` before
+reading temperatures, skip flags, or logits). Smaller vocabularies stay on the
+shared-memory-cached CUDA `OnlineSoftmaxFusedKernel`.
 
 ## Vocabulary-parallel top-k
 
