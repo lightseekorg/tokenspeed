@@ -34,14 +34,17 @@ def conditional_capture_supported() -> bool:
 
     HIP graphs have no conditional nodes in the supported PyTorch builds, and
     PyTorch rejects them while the caching allocator reuses blocks across
-    captured streams (``graph_capture_record_stream_reuse``). The allocator
-    settings are read once, at the first call, which the eager warm-up
-    before each capture makes.
+    captured streams (``graph_capture_record_stream_reuse``). Only the native
+    caching allocator reports that setting, so other allocator backends are
+    treated as unsupported too. The settings are read once, at the first
+    call, which the eager warm-up before each capture makes.
 
     Returns:
         Whether ``replay_if`` captures its body into a conditional node.
     """
     if torch.version.hip is not None:
+        return False
+    if torch.cuda.memory.get_allocator_backend() != "native":
         return False
     settings = torch.cuda.memory._snapshot().get("allocator_settings", {})
     return not settings.get("graph_capture_record_stream_reuse", False)
