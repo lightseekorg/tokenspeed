@@ -33,10 +33,7 @@ from tokenspeed_kernel.ops.kvcache.host_transfer import (
 )
 
 if TYPE_CHECKING:
-    from tokenspeed_kernel.ops.kvcache.host_transfer import (
-        HostTransferGeometry,
-        HostTransferWorkspace,
-    )
+    from tokenspeed_kernel.ops.kvcache.host_transfer import HostTransferGeometry
 
     from tokenspeed.runtime.cache.host_storage import HostCacheStorage
     from tokenspeed.runtime.cache.transfer.lanes import HostTransferLane
@@ -82,7 +79,7 @@ class PrefixTransfer(Protocol):
         prerequisite_stream: torch.Stream,
     ) -> PrefixWrite: ...
     def prepare_load(
-        self, rows: TransferRows, load_index: int, stream: torch.Stream
+        self, rows: TransferRows, lane: HostTransferLane, stream: torch.Stream
     ) -> PrefixLoad: ...
     def restore(
         self, rows: TransferRows, lane: HostTransferLane, stream: torch.Stream
@@ -101,13 +98,11 @@ class RawPrefix:
         *,
         geometry: HostTransferGeometry,
         backend: str,
-        workspaces: tuple[HostTransferWorkspace, ...],
     ):
         self._layout = layout
         self._storage = storage
         self._geometry = geometry
         self._backend = backend
-        self._workspaces = workspaces
 
     def warmup(self) -> None:
         """Ordinary copies are already warmed with the snapshot lanes."""
@@ -138,9 +133,9 @@ class RawPrefix:
             backend=self._backend,
         )
 
-    def prepare_load(self, rows, load_index, stream) -> PrefixLoad:
+    def prepare_load(self, rows, lane, stream) -> PrefixLoad:
         """Resolve the transport before choosing flags or per-layer events."""
-        workspace = self._workspaces[load_index]
+        workspace = lane.workspace
         geometry = self._geometry
         buffers = self._layout.buffers
         host = self._storage.host_buffer

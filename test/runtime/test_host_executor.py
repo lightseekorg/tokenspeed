@@ -407,20 +407,22 @@ class TestGroupAwareWireTest:
             num_field_rows=sum(count for _, count in layer_slices),
         )
         executor._transfer_geometry = geometry
-        workspace = MagicMock()
+        lanes_module = _lanes_module()
+        with patch.object(lanes_module, "HostTransferWorkspace", MagicMock):
+            lane = lanes_module.HostTransferLane(executor._memory_saver_adapter)
+        workspace = lane.workspace
         workspace.load_block_transfers.return_value = (1, (0, 1))
         workspace.prepare_backend.return_value = SimpleNamespace(
             backend="triton" if device_rows is not None else "dma",
             uses_device_tables=device_rows is not None,
             layer_ready=device_rows is not None,
         )
-        executor._load_workspaces = (workspace,)
+        executor._load_lanes = (lane,)
         executor._prefix = executor_module.RawPrefix(
             executor.layout,
             executor.host_storage,
             geometry=geometry,
             backend=backend,
-            workspaces=executor._load_workspaces,
         )
         return executor_module, executor, device, geometry, workspace
 
@@ -648,7 +650,6 @@ class TestGroupAwareWireTest:
             executor.host_storage,
             geometry=executor._transfer_geometry,
             backend=executor.transfer_backend,
-            workspaces=(),
         )
         return executor, device
 
@@ -1174,7 +1175,6 @@ class TestGroupAwareWireTest:
             patch.object(
                 executor_module.device_module, "stream", return_value=nullcontext()
             ),
-            patch.object(executor_module, "HostTransferWorkspace", side_effect=Mock),
             patch.object(lanes_module, "HostTransferWorkspace", side_effect=Mock),
             patch.object(
                 executor_module.HostCacheExecutor, "_warmup_restore_transfers"
@@ -1278,7 +1278,6 @@ class TestGroupAwareWireTest:
             patch.object(
                 executor_module.device_module, "stream", return_value=nullcontext()
             ),
-            patch.object(executor_module, "HostTransferWorkspace", side_effect=Mock),
             patch.object(executor_module, "StagingBuffer", side_effect=Mock),
             patch.object(lanes_module, "HostTransferWorkspace", side_effect=Mock),
             patch.object(HostCacheExecutor, "_warmup_restore_transfers"),
@@ -1669,7 +1668,6 @@ class TestHostMemoryShareTest:
             patch.object(
                 executor_module.device_module, "stream", return_value=nullcontext()
             ),
-            patch.object(executor_module, "HostTransferWorkspace", side_effect=Mock),
             patch.object(lanes_module, "HostTransferWorkspace", side_effect=Mock),
             patch.object(
                 lanes_module,
@@ -2481,7 +2479,6 @@ class TestCompactHostParentTest:
             patch.object(
                 executor_module.device_module, "stream", return_value=nullcontext()
             ),
-            patch.object(executor_module, "HostTransferWorkspace", side_effect=Mock),
             patch.object(lanes_module, "HostTransferWorkspace", side_effect=Mock),
         ):
             executor = executor_module.HostCacheExecutor(

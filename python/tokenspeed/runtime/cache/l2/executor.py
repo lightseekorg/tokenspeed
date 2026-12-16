@@ -65,7 +65,6 @@ from tokenspeed_engine.scheduler import Cache
 from tokenspeed_kernel import host_memory
 from tokenspeed_kernel.ops.kvcache.host_transfer import (
     BlockTransferBatch,
-    HostTransferWorkspace,
     StagingBuffer,
     transfer_cache_blocks,
     wait_layer_ready,
@@ -845,24 +844,20 @@ class HostCacheExecutor:
         self._restore_pool_lane = HostTransferLane(
             self._memory_saver_adapter, **load_lane_kwargs
         )
-        # A tracker waits for an event set's previous final-layer event before
-        # reusing its index. Aligning workspaces to those indices keeps each
-        # load's pinned and Device block-ID tables immutable until all
-        # consumers of that table have completed.
-        self._load_workspaces: tuple[HostTransferWorkspace, ...] = ()
+        # The tracker retires the final layer before reusing an index, so
+        # each in-flight load keeps its own pinned and Device block-ID tables.
+        self._load_lanes: tuple[HostTransferLane, ...] = ()
         if self._load_trackers:
-            load_workspace_count = len(self._load_trackers[0][0].event_sets)
+            load_lane_count = len(self._load_trackers[0][0].event_sets)
             if any(
-                len(tracker.event_sets) != load_workspace_count
+                len(tracker.event_sets) != load_lane_count
                 for tracker, _ in self._load_trackers
             ):
                 raise RuntimeError("target and draft Host-load event sets diverged")
-            self._load_workspaces = tuple(
-                HostTransferWorkspace() for _ in range(load_workspace_count)
+            self._load_lanes = tuple(
+                HostTransferLane(self._memory_saver_adapter, **load_lane_kwargs)
+                for _ in range(load_lane_count)
             )
-            if self._load_staging is not None:
-                for workspace in self._load_workspaces:
-                    workspace.bind_staging_buffer(self._load_staging)
 
         self._prefix: PrefixTransfer | None = None
         if l2_tier:
@@ -871,7 +866,6 @@ class HostCacheExecutor:
                 self.host_storage,
                 geometry=self._transfer_geometry,
                 backend=self.transfer_backend,
-                workspaces=self._load_workspaces,
             )
 
         # Submission runs on the forward thread and polling on the control
@@ -895,35 +889,32 @@ class HostCacheExecutor:
 
         # Resolve each buffer binding on its eventual copy stream at startup,
         # so the first serving transfer only uploads its per-operation rows.
-        for is_l2, storage, write_workspaces, load_workspaces in (
+        for is_l2, storage, write_lanes, load_lanes in (
             (
                 True,
                 self.host_storage,
-                (
-                    self._ordered_write_lane.workspace,
-                    self._pinned_write_lane.workspace,
-                ),
-                (self._restore_l2_lane.workspace, *self._load_workspaces),
+                (self._ordered_write_lane, self._pinned_write_lane),
+                (self._restore_l2_lane, *self._load_lanes),
             ),
             (
                 False,
                 self.snapshot_storage,
-                (self._snapshot_write_lane.workspace,),
-                (self._restore_pool_lane.workspace,),
+                (self._snapshot_write_lane,),
+                (self._restore_pool_lane,),
             ),
         ):
             if storage is None:
                 continue
-            for stream, workspaces in (
-                (self.write_stream, write_workspaces),
-                (self.load_stream, load_workspaces),
+            for stream, lanes in (
+                (self.write_stream, write_lanes),
+                (self.load_stream, load_lanes),
             ):
                 with (
                     device_module.stream(stream),
                     self._memory_saver_adapter.named_region("cache_transfer"),
                 ):
-                    for workspace in workspaces:
-                        mode = workspace.prepare_backend(
+                    for lane in lanes:
+                        mode = lane.workspace.prepare_backend(
                             self.layout.buffers,
                             storage.host_buffer,
                             backend=self.transfer_backend,
@@ -998,7 +989,7 @@ class HostCacheExecutor:
                 if (
                     not warmed_layer_ready
                     and storage is self.host_storage
-                    and self._load_workspaces
+                    and self._load_lanes
                     and geometry.layer_slices
                 ):
                     warmed_layer_ready = True
@@ -1006,7 +997,7 @@ class HostCacheExecutor:
 
     def _warmup_l2_layer_ready(self, group_index: int, storage, geometry) -> None:
         """Warm the L2 layer-ready H2D kernel and layer spin waiter at init."""
-        workspace = self._load_workspaces[0]
+        workspace = self._load_lanes[0].workspace
         device = self.layout.buffers[0].device
         num_blocks, _ = workspace.load_block_transfers(
             [(group_index, 1, 1)], geometry=geometry
@@ -1940,7 +1931,7 @@ class HostCacheExecutor:
                 self._memory_saver_adapter.named_region("cache_transfer"),
             ):
                 load = self._prefix.prepare_load(
-                    transfers, load_index, self.load_stream
+                    transfers, self._load_lanes[load_index], self.load_stream
                 )
             used_kernel = load.uses_kernel
             flags = load.flags

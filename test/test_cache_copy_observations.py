@@ -188,6 +188,7 @@ class Workspace:
 
 class Lane:
     def __init__(self, failure=False):
+        self.workspace = Workspace()
         self.failure = failure
 
     def start_h2d(
@@ -387,14 +388,13 @@ def executor_factory(monkeypatch):
             self._memory_saver_adapter = MemoryRegions()
             tracker = layerwise_load.LayerwiseLoadTracker(2)
             self._load_trackers = [(tracker, 2)]
-            self._load_workspaces = tuple(Workspace() for _ in tracker.event_sets)
+            self._load_lanes = tuple(Lane() for _ in tracker.event_sets)
             self.transfer_backend = "dma"
             self._prefix = prefix.RawPrefix(
                 self.layout,
                 self.host_storage,
                 geometry=self._transfer_geometry,
                 backend=self.transfer_backend,
-                workspaces=self._load_workspaces,
             )
 
     return CPUExecutor, device

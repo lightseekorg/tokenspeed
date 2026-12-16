@@ -1107,10 +1107,12 @@ A failed submission drains without acknowledging
 a partial copy.
 
 `HuffmanPool` orders K/V pairs by consumer. Each direction has bounded scratch
-in the memory saver's `cache_transfer` region. A load uses committed IDs and
-copies ordinary fields first. It publishes each consumer after its last
-scatter, including consumers without KV fields. Image restores wait for
-both tiers without publishing layer events.
+in the memory saver's `cache_transfer` region. Each load copies ordinary
+fields first, using the transfer lane for its tracker index. This keeps
+in-flight block IDs separate while the codec reuses scratch in stream order.
+The load publishes each consumer after its last scatter, including consumers
+without KV fields. Image restores use separate lanes and wait for both tiers
+without publishing layer events.
 
 The pool loads a saved codebook or samples the first configured number of
 pages, excluding warmup. A worker waits for the histogram copy and builds

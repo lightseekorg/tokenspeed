@@ -322,16 +322,19 @@ def _exercise(*, compressed_prefix: bool, chunk_blocks: int | None):
     [state_ack] = executor.poll_results()
     assert state_ack.op_id == 99
 
-    def load_prefix(op_id):
-        # Exercise ordinary prefix hits against the same image's pinned rows.
+    def prefix_hit(op_id, dst_parent):
+        first_kv = (dst_parent - 1) * 2 + 1
         transfers = tuple(
-            CacheTransfer(0, h, i, "", 0) for i, h in enumerate(store.dst_pages[0], 1)
+            CacheTransfer(0, h, i, "", 0)
+            for i, h in enumerate(store.dst_pages[0], first_kv)
         )
-        transfers += (CacheTransfer(1, state_parent, 1, "", 0),)
-        load = PrefixLoadOp(op_id, "hit", PrefixLoadTelemetry(2, 0, 1, 1), transfers)
+        transfers += (CacheTransfer(1, state_parent, dst_parent, "", 0),)
+        return PrefixLoadOp(op_id, "hit", PrefixLoadTelemetry(2, 0, 1, 1), transfers)
+
+    def load_prefix(op_id):
         aux[1].fill_(99)
         kv.fill_(99)
-        executor.submit_load_backs([load], prerequisite_stream=main)
+        executor.submit_load_backs([prefix_hit(op_id, 1)], prerequisite_stream=main)
         pool.tracker.wait_for_layer(0)
         assert torch.equal(aux[1].cpu(), state[1])
         assert torch.equal(kv[1, :4096].cpu(), source[first, :4096])
@@ -361,6 +364,20 @@ def _exercise(*, compressed_prefix: bool, chunk_blocks: int | None):
         finally:
             saver.resume(tag="weights")
         load_prefix(101 + i)
+
+    # Reuse the tracker slots with two mixed loads in flight. Each upload
+    # must keep its own destinations until the load stream consumes them.
+    kv.fill_(99)
+    aux[1:3].fill_(99)
+    executor.submit_load_backs([prefix_hit(103, 1)], prerequisite_stream=main)
+    executor.submit_load_backs([prefix_hit(104, 2)], prerequisite_stream=main)
+    executor.load_stream.synchronize()
+    assert sorted(ack.op_id for ack in executor.poll_results()) == [103, 104]
+    for i in (1, 2):
+        assert torch.equal(aux[i].cpu(), state[1])
+        assert torch.equal(kv[2 * i - 1].cpu(), source[first])
+        assert torch.equal(kv[2 * i].cpu(), source[second])
+
     restore_plan = scheduler.next_execution_plan()
     [restore] = restore_plan.cache
     assert set(restore.source_tiers[0]) == {0, 1}
@@ -387,7 +404,7 @@ def _exercise(*, compressed_prefix: bool, chunk_blocks: int | None):
         assert tails.available == 4
     events, _ = executor.poll_cache_observations()
     hits = [row for row in events if row["kind"] == "prefix_load"]
-    assert len(hits) == 3
+    assert len(hits) == 5
     expected_backend = "huffman" if compressed_prefix else "triton"
     assert all(row["h2d_batch_timing"]["backend"] == expected_backend for row in hits)
     executor.shutdown()

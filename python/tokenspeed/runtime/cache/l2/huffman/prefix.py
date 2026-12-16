@@ -35,7 +35,6 @@ from tokenspeed.runtime.cache.l2.huffman.config import HuffmanConfig
 from tokenspeed.runtime.cache.l2.huffman.pool import HuffmanPool
 from tokenspeed.runtime.cache.l2.huffman.storage import HostTailBinding, HuffmanLayout
 from tokenspeed.runtime.cache.l2.prefix import PrefixLoad, PrefixWrite, TransferRows
-from tokenspeed.runtime.cache.transfer.lanes import HostTransferLane
 from tokenspeed.runtime.cache.transfer.layout import CacheTransferLayout
 from tokenspeed.runtime.utils import get_device_module
 from tokenspeed.runtime.utils.host_sync import host_to_device
@@ -44,6 +43,8 @@ from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaver
 if TYPE_CHECKING:
     from tokenspeed_engine._host import scheduler as native
     from tokenspeed_kernel.ops.kvcache.host_transfer import HostTransferGeometry
+
+    from tokenspeed.runtime.cache.transfer.lanes import HostTransferLane
 
 device_module = get_device_module()
 
@@ -113,7 +114,6 @@ class HuffmanPrefix:
             host_tails=tails,
             memory_saver=memory_saver,
         )
-        self._reader = HostTransferLane(memory_saver)
         self._geometry = geometry
         self._backend = backend
 
@@ -215,12 +215,11 @@ class HuffmanPrefix:
             reservation, (words == 0).astype(np.uint8).ravel().tolist()
         )
 
-    def prepare_load(self, rows: TransferRows, load_index: int, stream) -> PrefixLoad:
-        # All chunks reuse stream-ordered scratch, independent of the tracker index.
+    def prepare_load(
+        self, rows: TransferRows, lane: HostTransferLane, stream
+    ) -> PrefixLoad:
         def submit(events):
-            self._load(
-                rows, self._reader, stream, lambda index: events[index].record(stream)
-            )
+            self._load(rows, lane, stream, lambda index: events[index].record(stream))
 
         return PrefixLoad("huffman", True, None, submit)
 
