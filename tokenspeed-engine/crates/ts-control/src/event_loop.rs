@@ -875,30 +875,6 @@ const MEMORY_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 const MIXED_PEER_MEMORY: &str =
     "remappable Peer KV must be enabled on every rank in the memory domain or on none";
 
-fn check_host_sleep_flags(
-    ranks: i64,
-    coordinated: i64,
-    l2: i64,
-    snapshot: i64,
-) -> Result<(), LoopError> {
-    for (count, flag) in [
-        (l2, "--release-host-cache-on-sleep"),
-        (snapshot, "--release-snapshot-on-sleep"),
-    ] {
-        if count != 0 && count != ranks {
-            return Err(LoopError::Control(format!(
-                "all ranks in the memory domain must agree on {flag}"
-            )));
-        }
-    }
-    if (l2 != 0 || snapshot != 0) && coordinated != ranks {
-        return Err(LoopError::Control(
-            "Host cache sleep requires coordinated transitions on every rank".into(),
-        ));
-    }
-    Ok(())
-}
-
 /// What a round starts from, the same on every replica member.
 struct Relayed {
     /// The replica's first member is stopping.
@@ -5120,6 +5096,30 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         }
         self.route(submissions, outputs, released)
     }
+}
+
+fn check_host_sleep_flags(
+    ranks: i64,
+    coordinated: i64,
+    l2: i64,
+    snapshot: i64,
+) -> Result<(), LoopError> {
+    for (count, flag) in [
+        (l2, "--release-host-cache-on-sleep"),
+        (snapshot, "--release-snapshot-on-sleep"),
+    ] {
+        if count != 0 && count != ranks {
+            return Err(LoopError::Control(format!(
+                "all ranks in the memory domain must agree on {flag}"
+            )));
+        }
+    }
+    if (l2 != 0 || snapshot != 0) && coordinated != ranks {
+        return Err(LoopError::Control(
+            "Host cache sleep requires coordinated transitions on every rank".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn prefix_hit_delta(
