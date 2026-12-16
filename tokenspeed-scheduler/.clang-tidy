@@ -17,6 +17,12 @@
 #
 # google-*: the Google style checks that catch bugs or ambiguity, not layout
 # (clang-format owns layout, and the code base does not brace every if).
+#
+# performance-*: catch accidental copies and defeated moves on hot scheduler
+# and cache paths, minus checks that add layout or formatting noise:
+# - avoid-endl: stream flush style in tests and benchmark tools.
+# - enum-size: enum underlying types are chosen explicitly at API boundaries.
+# - inefficient-string-concatenation: error/diagnostic messages favor clarity.
 Checks: >-
   clang-diagnostic-*,
   clang-analyzer-*,
@@ -28,6 +34,10 @@ Checks: >-
   -bugprone-narrowing-conversions,
   -bugprone-exception-escape,
   -bugprone-branch-clone,
+  performance-*,
+  -performance-avoid-endl,
+  -performance-enum-size,
+  -performance-inefficient-string-concatenation,
   google-build-explicit-make-pair,
   google-build-namespaces,
   google-build-using-namespace,
