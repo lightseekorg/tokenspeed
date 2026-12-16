@@ -20,6 +20,7 @@
 
 """The native frontend keeps diagnostics aligned while joining output chunks."""
 
+import asyncio
 import sys
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
@@ -199,6 +200,30 @@ def test_driver_accepts_empty_abort_without_binary_rows(driver, opted_in):
         (request.rid, _chunk([], [], [], "abort"))
     ]
     assert driver.generate([request])[0].output_full_vocab_topk == b""
+
+
+def test_async_generation_can_cancel_a_blocked_receive(driver):
+    async def run():
+        receiving = asyncio.Event()
+        stopped = asyncio.Event()
+
+        async def wait_for_peer():
+            receiving.set()
+            try:
+                await asyncio.Future()
+            finally:
+                stopped.set()
+
+        driver.frontend.next_outputs.side_effect = wait_for_peer
+        request = generate_request([1], {"max_new_tokens": 1})
+        task = asyncio.create_task(driver.generate_async([request]))
+        await asyncio.wait_for(receiving.wait(), timeout=5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert stopped.is_set()
+
+    asyncio.run(run())
 
 
 def test_driver_keeps_ordinary_output_without_binary_rows(driver):
