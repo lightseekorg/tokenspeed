@@ -23,10 +23,10 @@
 # - avoid-endl: stream flush style in tests and benchmark tools.
 # - enum-size: enum underlying types are chosen explicitly at API boundaries.
 # - inefficient-string-concatenation: error/diagnostic messages favor clarity.
-# - inefficient-vector-operation: mostly flags small test-setup push_back loops.
-# - performance-move-const-arg stays enabled for std::move on const objects,
-#   with CheckTriviallyCopyableMove and CheckMoveToConstRef disabled to avoid
-#   noise on uniform FSM state moves and const-ref Advance() test helpers.
+# - performance-move-const-arg stays enabled for const objects and const-ref
+#   sinks, with CheckTriviallyCopyableMove disabled to avoid noise on uniform
+#   FSM state moves. Tests override CheckMoveToConstRef and
+#   performance-inefficient-vector-operation in tests/.clang-tidy.
 Checks: >-
   clang-diagnostic-*,
   clang-analyzer-*,
@@ -42,7 +42,6 @@ Checks: >-
   -performance-avoid-endl,
   -performance-enum-size,
   -performance-inefficient-string-concatenation,
-  -performance-inefficient-vector-operation,
   google-build-explicit-make-pair,
   google-build-namespaces,
   google-build-using-namespace,
@@ -58,5 +57,4 @@ WarningsAsErrors: '*'
 HeaderFilterRegex: 'tokenspeed-scheduler/(csrc|bindings|tests)/'
 CheckOptions:
   performance-move-const-arg.CheckTriviallyCopyableMove: false
-  performance-move-const-arg.CheckMoveToConstRef: false
 ...

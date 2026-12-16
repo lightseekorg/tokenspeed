@@ -135,7 +135,6 @@ public:
     KvEventPrefixView(const KvEventPrefixView&) = delete;
     KvEventPrefixView& operator=(const KvEventPrefixView&) = delete;
     // Moving std::deque<Node> allocates a replacement map in libstdc++ 13.
-    // NOLINTNEXTLINE(performance-noexcept-move-constructor)
     KvEventPrefixView(KvEventPrefixView&& other) noexcept(false);
     KvEventPrefixView& operator=(KvEventPrefixView&& other) noexcept;
 
