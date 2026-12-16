@@ -133,10 +133,7 @@ def _check_prompt_chunks(rank: int, device: torch.device, *, attn_tp_size: int):
         LogitsProcessor,
     )
     from tokenspeed.runtime.layers.vocab_parallel_embedding import ParallelLMHead
-    from tokenspeed.runtime.sampling.utils import (
-        gather_token_logprobs,
-        top_token_logprobs,
-    )
+    from tokenspeed.runtime.sampling.utils import gather_token_logprobs
     from tokenspeed.runtime.utils.env import global_server_args_dict
 
     global_server_args_dict["force_deterministic_rsag"] = True
@@ -238,9 +235,17 @@ def _check_prompt_chunks(rank: int, device: torch.device, *, attn_tp_size: int):
                     )
                     assert torch.equal(output.input_token_logprobs, expected_scores)
                     if top_k:
-                        values, ids = top_token_logprobs(expected, top_k)
+                        logprobs = torch.log_softmax(
+                            expected, dim=-1, dtype=torch.float32
+                        )
+                        values = logprobs.topk(top_k, dim=-1).values
                         assert torch.equal(output.input_top_logprobs_val, values)
-                        assert torch.equal(output.input_top_logprobs_idx, ids)
+                        # The fixture repeats weights across tokens, so ties can
+                        # return different IDs for the same top-k scores.
+                        ids = output.input_top_logprobs_idx
+                        assert torch.equal(logprobs.gather(-1, ids), values)
+                        sorted_ids = ids.sort(dim=-1).values
+                        assert torch.all(sorted_ids[..., 1:] != sorted_ids[..., :-1])
 
 
 @pytest.mark.skipif(

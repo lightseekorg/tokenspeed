@@ -3060,9 +3060,9 @@ to `mha_decode_with_kvcache`, which then selects
 `gluon_mha_decode_balanced_reduce_gfx950`.
 
 - Full attention only. Every split covers the same number of pages, the
-  fewest whose work items fit 512 (two per CU), at least 2 and at most 128
+  fewest whose work items fit 1024 (four per CU), at least 2 and at most 128
   splits per request; a padding request takes one. The grid holds at most
-  max(512, one per row block) items; positions past the last item exit.
+  max(1024, one per row block) items; positions past the last item exit.
 - A workgroup finds its request by comparing its slot with 64 requests' first
   slots per round of vector loads, and items run in XCD-contiguous order
   (`_remap_xcd`), so the row blocks of a slot, which read the same pages, share
@@ -3075,12 +3075,14 @@ to `mha_decode_with_kvcache`, which then selects
   count, stored next to each other, and loads them 16 bytes per lane in one
   tile of 16 or 64 splits. A row without keys merges to its sink alone.
 - The choice is by shape only: calls whose rows of one KV head take a multi-wave
-  workgroup (for example, speculative verify) take the schedule. There it
-  matched or beat the split grid at every batch (1-64 requests) and length
-  (8k-190k, uniform and mixed) measured on MI355X, counting the 4-7 us schedule
-  once per step; one-wave workgroups (plain decode) lost up to ~20% on uniform
-  batches of 4 or more requests and keep the split grid. Batch sizes and lengths
-  are runtime values: the kernels compile once per layer shape.
+  workgroup (for example, speculative verify) take the schedule. There, at two
+  workgroups per CU, it matched or beat the split grid at every batch (1-64
+  requests) and length (8k-190k, uniform and mixed) measured on MI355X,
+  counting the 4-7 us schedule once per step; four per CU was measured faster
+  than two at 20-32 requests and ~190k mean context. One-wave workgroups
+  (plain decode) lost up to ~20% on uniform batches of 4 or more requests and
+  keep the split grid. Batch sizes and lengths are runtime values: the kernels
+  compile once per layer shape.
 
 ### gfx950 MHA prefill
 
