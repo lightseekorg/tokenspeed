@@ -126,17 +126,22 @@ class Finding:
 
 
 def classify_layer(rel_path: str) -> str:
-    """Map a csrc-relative path to its architectural layer."""
-    parts = Path(rel_path).parts
-    if len(parts) == 1:
+    """Map a csrc-relative path to its architectural layer.
+
+    Unlisted directories (including nested subdirectories under existing
+    layers) return their directory path so they fail the registered-layer check
+    instead of silently inheriting a parent layer's permissions.
+    """
+    if rel_path == "cache/cache_group.h":
+        return "cache/group"
+    parent = Path(rel_path).parent.as_posix()
+    if parent == ".":
         return "root"
-    if parts[0] == "cache":
-        if len(parts) == 2:
-            return "cache/group"
-        return f"cache/{parts[1]}"
-    if parts[0] == "scheduler" and len(parts) > 2 and parts[1] == "outside_events":
-        return "scheduler/outside_events"
-    return parts[0]
+    if parent == "scheduler/operations":
+        return "scheduler"
+    if parent == "resource/allocator":
+        return "resource"
+    return parent
 
 
 def strip_line_comments(lines: list[str]) -> list[str]:
@@ -381,10 +386,20 @@ def main(argv: list[str] | None = None) -> int:
     if shrunk:
         script_rel = Path(__file__).resolve().relative_to(SCHEDULER_ROOT.parent)
         print(
-            f"Note: {len(shrunk)} architecture baseline entries improved. "
-            f"Run `python3 {script_rel} --update-baseline` to tighten the ratchet.",
+            "tokenspeed-scheduler C++ architecture baseline has stale entries:",
             file=sys.stderr,
         )
+        for key, (actual, allowed) in shrunk.items():
+            print(
+                f"  {key} (actual {actual} < baseline {allowed})",
+                file=sys.stderr,
+            )
+        print(
+            f"Run `python3 {script_rel} --update-baseline` and commit the "
+            "tightened baseline.",
+            file=sys.stderr,
+        )
+        return 1
     return 0
 
 

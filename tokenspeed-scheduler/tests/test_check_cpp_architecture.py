@@ -65,11 +65,18 @@ def test_allowed_layer_deps_is_strict_dag() -> None:
         if state.get(layer, 0) == 0:
             visit(layer)
 
+    assert checker.classify_layer("cache/cache_group.h") == "cache/group"
+    assert (
+        checker.classify_layer("resource/allocator/req_pool_allocator.h") == "resource"
+    )
     assert checker.classify_layer("scheduler/operations/forward.cpp") == "scheduler"
     assert (
         checker.classify_layer("scheduler/outside_events/pd.h")
         == "scheduler/outside_events"
     )
+    assert checker.classify_layer("cache/stray.h") == "cache"
+    assert checker.classify_layer("scheduler/new_sub/foo.h") == "scheduler/new_sub"
+    assert checker.classify_layer("fsm/sub/foo.h") == "fsm/sub"
 
 
 def test_layer_include_rejects_reverse_relative_unknown_and_matcher_boundary_edges(
@@ -107,6 +114,16 @@ def test_layer_include_rejects_reverse_relative_unknown_and_matcher_boundary_edg
         "new_layer/foo.h",
         '#include "utils.h"\n',
     )
+    _write(
+        tmp_path,
+        "cache/stray.h",
+        '#include "utils.h"\n',
+    )
+    _write(
+        tmp_path,
+        "scheduler/new_sub/bar.h",
+        '#include "utils.h"\n',
+    )
 
     findings = checker.scan_csrc(tmp_path)
     keys = {f.baseline_key for f in findings}
@@ -115,6 +132,8 @@ def test_layer_include_rejects_reverse_relative_unknown_and_matcher_boundary_edg
         "layer-include|cache/prefix/prefix_matcher.h|cache/prefix/boundary_tree.h",
         "layer-include|cache/coordinator/cache_coordinator.cpp|cache/tier/peer.h",
         "layer-include|new_layer/foo.h|new_layer",
+        "layer-include|cache/stray.h|cache",
+        "layer-include|scheduler/new_sub/bar.h|scheduler/new_sub",
     }
 
 
@@ -158,8 +177,13 @@ def test_ratchet_tracks_each_include_edge(tmp_path: Path, capsys) -> None:
     assert "cache/tier/disk.h" in capsys.readouterr().err
 
     _write(tmp_path, source, "#pragma once\n")
+    assert checker.main(args) == 1
+    stale_err = capsys.readouterr().err
+    assert "stale entries" in stale_err
+    assert "--update-baseline" in stale_err
+
+    assert checker.main([*args, "--update-baseline"]) == 0
     assert checker.main(args) == 0
-    assert "--update-baseline" in capsys.readouterr().err
 
 
 def test_repository_csrc_passes_checked_in_baseline() -> None:
