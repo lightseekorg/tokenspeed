@@ -39,6 +39,7 @@ use crate::shared_l2::{
         owner::{field, ints, ok, op, refused, uint, TestOwner},
         prompt_keys, request, wait_until, PlainSignals, ServedOwner, PROMPT,
     },
+    Pool,
 };
 
 const KV: u32 = 0;
@@ -327,6 +328,170 @@ fn one_request_looks_up_every_prompt_and_answers_them_in_order() {
     // One request asked for all of them.
     assert_eq!(owner.ops(), ["lookup"]);
     assert_eq!(rank.client.poll_writes().unwrap(), Vec::<u32>::new());
+}
+
+#[test]
+fn admission_uses_its_own_connection_and_a_late_lookup_only_releases_its_hit() {
+    // Only the second lookup unblocks the first. Sharing the connection
+    // or waiting for the worker here would time out.
+    let mut ticket = 40;
+    let owner = TestOwner::serve_first_reply_late(move |request| match op(request) {
+        "lookup" => {
+            ticket += 1;
+            hits(vec![hit_value(ticket, [3, 4, 8])])
+        }
+        _ => Some(ok(Vec::new())),
+    });
+    let rank = Rank::of(&owner);
+    let mut pool = Pool::new(Box::new(rank.client));
+    pool.submit_provisional_lookup(vec![lookup("same", &PROMPT)], 1)
+        .unwrap();
+    wait_until(|| owner.ops() == ["lookup"]);
+    assert!(pool.poll_provisional_lookup(|_| Some(1)).unwrap().is_none());
+    pool.invalidate_provisional_lookup();
+    assert!(pool.has_provisional_lookup());
+    let answers = pool.lookup(&[lookup("same", &PROMPT)]).unwrap();
+    assert_eq!(answers[0].ticket, 42);
+    wait_until(|| {
+        assert!(pool.poll_provisional_lookup(|_| Some(1)).unwrap().is_none());
+        !pool.has_provisional_lookup()
+    });
+    assert!(rank.threads.close(TIMEOUT));
+    assert_eq!(owner.ops(), ["lookup", "lookup", "release"]);
+    assert_eq!(uint(field(&owner.requests()[2], "ticket")), 41);
+}
+
+#[test]
+fn provisional_answers_only_apply_to_the_original_live_requests() {
+    use crate::{
+        output::{OutputProcessor, RequestLogConfig, Role},
+        request::RequestState,
+    };
+
+    let owner = TestOwner::serve(|request| match op(request) {
+        "lookup" => hits(vec![
+            hit_value(41, [3, 4, 8]),
+            hit_value(42, [3, 4, 8]),
+            miss_value(),
+            hit_value(43, [3, 4, 8]),
+            hit_value(44, [3, 4, 8]),
+        ]),
+        _ => Some(ok(Vec::new())),
+    });
+    let rank = Rank::of(&owner);
+    let mut pool = Pool::new(Box::new(rank.client));
+    let mut outputs = OutputProcessor::new(
+        None,
+        1,
+        Some(4096),
+        Role::Plain,
+        false,
+        RequestLogConfig {
+            is_reporting_rank: false,
+            include_finish_stats: false,
+        },
+        false,
+        None,
+    );
+    let register = |outputs: &mut OutputProcessor, rid: &str| {
+        let mut state =
+            RequestState::new(PROMPT.to_vec(), 1, Default::default(), true, None, false);
+        outputs.assign_admission(&mut state);
+        outputs.register(rid.to_owned(), state, &ts_wire::SamplingParams::default());
+    };
+    let batch = ["cancelled", "removed", "miss", "reused", "live"]
+        .into_iter()
+        .map(|rid| {
+            register(&mut outputs, rid);
+            lookup(rid, &PROMPT)
+        })
+        .collect();
+    pool.submit_provisional_lookup(batch, outputs.last_admission_id())
+        .unwrap();
+
+    // Only the first abort still has a record. The last ID now identifies a new request.
+    for rid in ["cancelled", "removed", "reused"] {
+        outputs.mark_abort(rid, false);
+    }
+    outputs.reap_unscheduled("removed");
+    outputs.reap_unscheduled("reused");
+    register(&mut outputs, "reused");
+
+    let mut answers = None;
+    wait_until(|| {
+        answers = pool
+            .poll_provisional_lookup(|rid| outputs.active_admission_id(rid))
+            .unwrap();
+        !pool.has_provisional_lookup()
+    });
+    let accepted: Vec<_> = answers
+        .unwrap()
+        .into_answers()
+        .into_iter()
+        .map(|a| (a.request_id, a.ticket))
+        .collect();
+    assert_eq!(accepted, [("miss".to_owned(), 0), ("live".to_owned(), 44)]);
+    assert!(rank.threads.close(TIMEOUT));
+    let mut released: Vec<_> = owner
+        .requests()
+        .iter()
+        .filter(|request| op(request) == "release")
+        .map(|request| uint(field(request, "ticket")))
+        .collect();
+    released.sort_unstable();
+    assert_eq!(released, [41, 42, 43]);
+}
+
+#[test]
+fn even_an_invalidated_lookup_reports_a_timeout_or_rejection() {
+    for timeout in [true, false] {
+        let owner = TestOwner::serve(move |_| (!timeout).then(|| refused("unavailable")));
+        let rank = Rank::join(&owner.address, 7, Duration::from_millis(200), NO_KEEPALIVE);
+        let mut pool = Pool::new(Box::new(rank.client));
+        pool.submit_provisional_lookup(vec![lookup("request", &PROMPT)], 1)
+            .unwrap();
+        pool.invalidate_provisional_lookup();
+        let mut error = None;
+        wait_until(|| {
+            error = pool.poll_provisional_lookup(|_| Some(1)).err();
+            error.is_some()
+        });
+        let message = error.unwrap().0;
+        let expected = if timeout {
+            "did not answer 'lookup'"
+        } else {
+            "rejected 'lookup'"
+        };
+        assert!(message.contains(expected), "{message}");
+        assert!(!pool.has_provisional_lookup());
+        assert!(rank.threads.close(TIMEOUT));
+        assert_eq!(owner.ops(), ["lookup"]);
+    }
+}
+
+#[test]
+fn closing_during_a_lookup_leaves_the_notice_thread_alive_for_the_last_release() {
+    let (resume, held) = mpsc::channel();
+    let owner = TestOwner::serve(move |request| match op(request) {
+        "lookup" => {
+            held.recv_timeout(TIMEOUT).unwrap();
+            hits(vec![hit_value(41, [3, 4, 8]), miss_value()])
+        }
+        _ => Some(ok(Vec::new())),
+    });
+    let mut rank = Rank::of(&owner);
+    let (pending, reply) = crate::shared_l2::ProvisionalLookup::pair(1);
+    rank.client
+        .submit_provisional_lookup(vec![lookup("hit", &PROMPT), lookup("cold", &PROMPT)], reply)
+        .unwrap();
+    wait_until(|| owner.ops() == ["lookup"]);
+    drop(pending);
+    assert!(!rank.threads.close(Duration::from_millis(10)));
+    resume.send(()).unwrap();
+    assert!(rank.threads.close(TIMEOUT));
+    assert_eq!(owner.ops(), ["lookup", "release"]);
+    assert_eq!(uint(field(&owner.requests()[1], "ticket")), 41);
+    rank.client.check_failure().unwrap();
 }
 
 #[test]
@@ -956,6 +1121,16 @@ fn the_client_speaks_the_owners_wire() {
             notice(SharedL2OpKind::Touch, 0, keys[..2].to_vec()),
         ])
         .unwrap();
+    wait_until(|| stat("pinned_blocks") == 0);
+
+    // An unconsumed provisional hit owns real pins, even after the worker
+    // has sent it. Dropping its receiver must return those pins too.
+    let (pending, reply) = crate::shared_l2::ProvisionalLookup::pair(1);
+    rank.client
+        .submit_provisional_lookup(vec![lookup("unused", prompt)], reply)
+        .unwrap();
+    wait_until(|| stat("pinned_blocks") == 3);
+    drop(pending);
     wait_until(|| stat("pinned_blocks") == 0);
 
     // More than twice the owner's client timeout without a lookup, a write

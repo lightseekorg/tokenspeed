@@ -46,7 +46,7 @@ use std::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use parking_lot::Mutex;
@@ -168,9 +168,15 @@ impl SignalPoller {
             .is_ok()
     }
 
-    pub(crate) fn take_forward_health_probe_due(&self) -> bool {
+    pub(crate) fn health_probe_interval(&self) -> Duration {
+        Duration::from_millis(self.health_probe_interval_ms.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn take_forward_health_probe_due(&self, forward_id: u64) -> bool {
         self.take_probe_window(|now, interval| {
+            // A queued launch or ongoing host extraction has no pending device signal.
             self.is_lane_stalled(LANE_FORWARD_DONE, now, interval)
+                && self.is_forward_ready(forward_id) == Some(false)
         })
     }
 
@@ -652,16 +658,17 @@ mod tests {
         *poller.pending_forward_seq.lock() = Some(1);
         poller.bind_forward(0);
         assert_eq!(poller.is_forward_ready(0), Some(false));
-        assert!(!poller.take_forward_health_probe_due());
+        assert!(!poller.take_forward_health_probe_due(0));
         std::thread::sleep(std::time::Duration::from_millis(25));
-        assert!(poller.take_forward_health_probe_due());
+        assert!(!poller.take_forward_health_probe_due(1));
+        assert!(poller.take_forward_health_probe_due(0));
         // Consumed until another interval elapses.
-        assert!(!poller.take_forward_health_probe_due());
+        assert!(!poller.take_forward_health_probe_due(0));
         // Committing the forward resets the forward lane's stall timer.
         words.signal(LANE_FORWARD_DONE, 1);
         assert_eq!(poller.is_forward_ready(0), Some(true));
         poller.remove_forward(0);
-        assert!(!poller.take_forward_health_probe_due());
+        assert!(!poller.take_forward_health_probe_due(0));
     }
 
     #[test]
@@ -683,6 +690,7 @@ mod tests {
         // unrelated cache lane (lane 0) across more than the stall interval.
         for step in 1..=5u32 {
             assert_eq!(poller.is_forward_ready(10), Some(true));
+            assert!(!poller.take_forward_health_probe_due(10));
             poller
                 .push_cache_op(0, step, CacheEventKind::WriteBackDone, vec![step], false)
                 .unwrap();

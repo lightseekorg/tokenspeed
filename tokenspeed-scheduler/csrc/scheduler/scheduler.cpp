@@ -1157,9 +1157,11 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
         // longer hold: the lookups they consumed, and the load-backs that
         // landed since the last plan.
         shared_l2_operations = shared_l2_proxy_->NextOperations(coordinator_.TakeDeviceHits());
-        // The writes the finishes started pin their sources already: every
-        // plan carries them, as it does a finish's Host store, so a round
-        // without forwards does not hold them back.
+        // A runtime may leave early writes for the next plan. Collect them
+        // alongside ordinary writes even if this plan has no forward.
+        for (SharedL2WriteOperation& write : TakeEarlySharedL2Writes()) {
+            shared_l2_operations.emplace_back(std::move(write));
+        }
         for (SharedL2WriteOperation& write : std::exchange(finish_shared_l2_writes_, {})) {
             shared_l2_operations.emplace_back(std::move(write));
         }

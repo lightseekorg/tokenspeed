@@ -61,7 +61,7 @@ from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfi
 from tokenspeed.runtime.moe.expert_load_rows import ExpertLoadRowMask
 from tokenspeed.runtime.moe.expert_location import get_global_expert_location_metadata
 from tokenspeed.runtime.utils import add_prefix
-from tokenspeed.runtime.utils.cuda_stream import StreamFork
+from tokenspeed.runtime.utils.cuda_stream import StreamFork, graph_branches_overlap
 from tokenspeed.runtime.utils.env import global_server_args_dict
 from tokenspeed.runtime.utils.nvtx import nvtx_range
 
@@ -826,8 +826,20 @@ class DeepseekV4MoE(nn.Module):
         """Return (routed, shared) with ``split_shared``, else (sum, None)."""
         if hidden_states.shape[0] == 0 and not self.use_gluon_petit:
             return (hidden_states if out is None else out.copy_(hidden_states)), None
-        with nvtx_range("moe_select_experts"):
-            topk_output = self._compute_topk_output(hidden_states, input_ids)
+        # In a ROCm CUDA graph, a kernel that does not overlap shared experts
+        # forks before the router, so the shared expert runs beside the router,
+        # top-k and sorting, whose small grids leave CUs idle. Captured after
+        # the routed experts, it leaves them and the join on the capturing
+        # stream's queue.
+        router_fork = (
+            not graph_branches_overlap()
+            and get_is_capture_mode()
+            and self.shared_experts is not None
+            and not self.experts.overlaps_shared_experts
+        )
+        if not router_fork:
+            with nvtx_range("moe_select_experts"):
+                topk_output = self._compute_topk_output(hidden_states, input_ids)
         # The deferred finalize adds the shared expert, which split_shared keeps apart.
         deferred_finalize = (
             not split_shared
@@ -845,8 +857,11 @@ class DeepseekV4MoE(nn.Module):
         early_fork = self.experts.overlaps_shared_experts
         with self.stream_fork.scope(
             enable=early_fork or get_is_capture_mode(),
-            fork_in_hip_graph=early_fork,
+            fork_in_hip_graph=early_fork or router_fork,
         ) as fork:
+            if router_fork:
+                with nvtx_range("moe_select_experts"):
+                    topk_output = self._compute_topk_output(hidden_states, input_ids)
             if early_fork:
                 with fork.branch():
                     shared = self._forward_shared_experts(
