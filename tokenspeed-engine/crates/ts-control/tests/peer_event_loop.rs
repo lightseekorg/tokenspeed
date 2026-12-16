@@ -197,7 +197,6 @@ fn loop_config(in_flight_depth: usize) -> LoopConfig {
                 full_vocab_top_k: 0,
                 pipeline_parallel: false,
                 disaggregated: false,
-                lm_head_tp_under_dp: false,
                 computes_prompt_logprobs: true,
             },
         },
