@@ -1690,9 +1690,9 @@ scatter on cutting rows, so a temperature-only batch launches neither. A
 fused renorm inside a conditional body forks its own side stream
 (`conditional_body=True`): a stream that joined the enclosing capture cannot
 join the body's capture sequence. Where a capture cannot hold conditional
-nodes (HIP graphs, or PyTorch's `graph_capture_record_stream_reuse`
-allocator setting), `replay_if` captures the stage unconditionally, which the
-no-op rule keeps exact.
+nodes (HIP graphs, a non-native allocator backend, or PyTorch's
+`graph_capture_record_stream_reuse` allocator setting), `replay_if` captures
+the stage unconditionally, which the no-op rule keeps exact.
 
 ## Model-facing attention operations
 

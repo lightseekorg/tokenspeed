@@ -22,8 +22,11 @@
 
 from __future__ import annotations
 
+import json
 import os
+import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 import torch
@@ -36,7 +39,7 @@ from tokenspeed.runtime.utils.graph_conditional import (  # noqa: E402
     replay_if,
 )
 
-register_cuda_ci(est_time=10, suite="runtime-1gpu")
+register_cuda_ci(est_time=20, suite="runtime-1gpu")
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="requires a CUDA device"
@@ -47,17 +50,25 @@ requires_conditional_nodes = pytest.mark.skipif(
     reason="HIP graphs have no conditional nodes in the supported builds",
 )
 
+_ALLOCATOR_ENV_NAMES = (
+    "PYTORCH_ALLOC_CONF",
+    "PYTORCH_CUDA_ALLOC_CONF",
+    "PYTORCH_HIP_ALLOC_CONF",
+)
 
-def _capture_and_replay_twice(flag: torch.Tensor) -> tuple[list[float], list[float]]:
+
+def _replay_report() -> dict[str, object]:
     """Capture ``add 1; replay_if(flag, mul 10); add 1`` and replay it twice.
 
-    Args:
-        flag: Condition, false for the first replay and true for the second.
+    The first replay runs with the flag false, the second with it true; the
+    values start from ones and carry over between replays.
 
     Returns:
-        The values after the first replay and after the second, each replay
-        starting from ones for the first and from the first's result next.
+        ``supported`` (whether captures hold conditional nodes) and the
+        values after the first and the second replay.
     """
+    supported = conditional_capture_supported()
+    flag = torch.zeros((), dtype=torch.bool, device="cuda")
     values = torch.ones(4, device="cuda")
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
@@ -68,13 +79,51 @@ def _capture_and_replay_twice(flag: torch.Tensor) -> tuple[list[float], list[flo
             replay_if(flag, lambda: values.mul_(10.0))
             values.add_(1.0)
         values.fill_(1.0)
-        flag.fill_(False)
         graph.replay()
         after_false = values.clone()
         flag.fill_(True)
         graph.replay()
     torch.cuda.current_stream().wait_stream(stream)
-    return after_false.tolist(), values.tolist()
+    return {
+        "supported": supported,
+        "after_false": after_false.tolist(),
+        "after_true": values.tolist(),
+    }
+
+
+def _replay_report_in_fresh_process(stream_reuse: bool) -> dict[str, object]:
+    """Run ``_replay_report`` under a native allocator with ``stream_reuse``.
+
+    Args:
+        stream_reuse: The ``graph_capture_record_stream_reuse`` setting of the
+            child process; this process's allocator is left untouched.
+
+    Returns:
+        The child's report.
+    """
+    env = {
+        name: value
+        for name, value in os.environ.items()
+        if name not in _ALLOCATOR_ENV_NAMES
+    }
+    config = f"backend:native,graph_capture_record_stream_reuse:{stream_reuse}"
+    env["PYTORCH_ALLOC_CONF"] = config
+    env["PYTORCH_CUDA_ALLOC_CONF"] = config
+    code = (
+        "import json, runpy; "
+        f"ns = runpy.run_path({str(Path(__file__).resolve())!r}); "
+        "print(json.dumps(ns['_replay_report']()))"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        env=env,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        timeout=300,
+    )
+    assert result.returncode == 0, result.stdout
+    return json.loads(result.stdout.strip().splitlines()[-1])
 
 
 def test_eager_call_always_runs_the_body():
@@ -91,11 +140,12 @@ def test_graph_replays_the_body_only_while_the_flag_holds():
 
     The body sits between work that always replays, which keeps its order.
     """
-    assert conditional_capture_supported()
-    flag = torch.zeros((), dtype=torch.bool, device="cuda")
-    after_false, after_true = _capture_and_replay_twice(flag)
-    assert after_false == [3.0] * 4
-    assert after_true == [41.0] * 4
+    report = _replay_report_in_fresh_process(stream_reuse=False)
+    assert report == {
+        "supported": True,
+        "after_false": [3.0] * 4,
+        "after_true": [41.0] * 4,
+    }
 
 
 @requires_conditional_nodes
@@ -105,16 +155,9 @@ def test_stream_reuse_allocator_captures_the_body_unconditionally():
     PyTorch rejects conditional nodes under that allocator setting, so the
     body is captured into the enclosing graph instead.
     """
-    torch.cuda.memory._set_allocator_settings("graph_capture_record_stream_reuse:True")
-    conditional_capture_supported.cache_clear()
-    try:
-        assert not conditional_capture_supported()
-        flag = torch.zeros((), dtype=torch.bool, device="cuda")
-        after_false, after_true = _capture_and_replay_twice(flag)
-    finally:
-        torch.cuda.memory._set_allocator_settings(
-            "graph_capture_record_stream_reuse:False"
-        )
-        conditional_capture_supported.cache_clear()
-    assert after_false == [21.0] * 4
-    assert after_true == [221.0] * 4
+    report = _replay_report_in_fresh_process(stream_reuse=True)
+    assert report == {
+        "supported": False,
+        "after_false": [21.0] * 4,
+        "after_true": [221.0] * 4,
+    }
