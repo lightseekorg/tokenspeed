@@ -36,7 +36,7 @@
 #include "core/token_container.h"
 #include "resource/allocator/req_pool_allocator.h"
 #include "cache/tier/peer.h"
-#include "scheduler/request_spec.h"
+#include "core/request_spec.h"
 #include "utils.h"
 
 namespace tokenspeed::fsm {
