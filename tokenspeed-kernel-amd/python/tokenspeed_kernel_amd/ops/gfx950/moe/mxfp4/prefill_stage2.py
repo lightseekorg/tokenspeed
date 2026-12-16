@@ -2352,6 +2352,9 @@ def invoke_gluon_mxfp4_moe_stage2_1x2(
             A_FORMAT=a_format,
             NUM_XCDS=_NUM_XCDS if _use_reduce else 1,
             num_warps=NUM_WARPS,
+            # Left to choose, LLVM lets the largest variant exceed 168 VGPRs,
+            # dropping to two waves per SIMD, which is slower than three.
+            waves_per_eu=3,
         )
 
     if _use_reduce and do_finalize:

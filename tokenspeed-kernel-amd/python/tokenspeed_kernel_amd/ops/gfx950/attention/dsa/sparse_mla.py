@@ -6461,6 +6461,9 @@ def gluon_dsa_kpool_prefill_plan_logits_gfx950(
         < 2**31,
         num_warps=_KPOOL_PLAN_NUM_WARPS,
         waves_per_eu=_KPOOL_PLAN_WAVES_PER_EU,
+        # Within two waves' 256 VGPRs, the default scheduler spills;
+        # iterative-ilp does not.
+        llvm_fn_attrs="amdgpu-sched-strategy=iterative-ilp",
     )
     return out, row_ends_out
 
