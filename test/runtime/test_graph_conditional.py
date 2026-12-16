@@ -37,6 +37,7 @@ from ci_system.ci_register import register_cuda_ci  # noqa: E402
 from tokenspeed.runtime.utils.graph_conditional import (  # noqa: E402
     conditional_capture_supported,
     replay_if,
+    replay_if_else,
 )
 
 register_cuda_ci(est_time=20, suite="runtime-1gpu")
@@ -161,3 +162,36 @@ def test_stream_reuse_allocator_captures_the_body_unconditionally():
         "after_false": [21.0] * 4,
         "after_true": [221.0] * 4,
     }
+
+
+def test_replay_if_else_selects_branch_under_capture_and_true_eager():
+    """Eager replay_if_else runs if_true; captured replay selects by flag."""
+    values = torch.zeros(4, device="cuda")
+    replay_if_else(
+        torch.tensor(False, device="cuda"),
+        lambda: values.add_(10.0),
+        lambda: values.add_(1.0),
+    )
+    assert values.tolist() == [10.0] * 4
+    if not conditional_capture_supported():
+        return
+    flag = torch.zeros((), dtype=torch.bool, device="cuda")
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            replay_if_else(
+                flag,
+                lambda: values.add_(10.0),
+                lambda: values.add_(1.0),
+            )
+        values.zero_()
+        graph.replay()
+        after_false = values.clone()
+        flag.fill_(True)
+        graph.replay()
+        after_true = values.clone()
+    torch.cuda.current_stream().wait_stream(stream)
+    assert after_false.tolist() == [1.0] * 4
+    assert after_true.tolist() == [11.0] * 4

@@ -277,7 +277,6 @@ def test_block_verified_markov_drafts_follow_the_target_joint_law(monkeypatch):
             workspace,
             VOCAB,
             candidates[:, 1:],
-            mutate_base_logits=False,
         )
         predict, lengths = backend.verify(
             LogitsProcessorOutput(next_token_logits=target_logits),
@@ -415,7 +414,6 @@ def _run_round(state: _Round, capacity: int) -> tuple[torch.Tensor, torch.Tensor
         state.workspace,
         VOCAB,
         state.candidates[rows, 1:],
-        mutate_base_logits=False,
     )
     return state.backend.verify(
         LogitsProcessorOutput(

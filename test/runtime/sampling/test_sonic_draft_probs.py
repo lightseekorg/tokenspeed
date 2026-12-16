@@ -373,7 +373,6 @@ def test_sonic_dspark_markov_proposals_and_cuda_graph_zero_jit(vocab: int):
         ws,
         vocab,
         next_tokens[:, 1:],
-        mutate_base_logits=False,
     )
     expected_q0 = _reference_dspark_markov_probs(
         base_logits[:, 0],
@@ -434,7 +433,6 @@ def test_sonic_dspark_markov_proposals_and_cuda_graph_zero_jit(vocab: int):
                 ws,
                 vocab,
                 next_tokens[:, 1:],
-                mutate_base_logits=False,
             )
             cap_predict, cap_accept = backend.verify(
                 LogitsProcessorOutput(next_token_logits=target_logits),
@@ -550,7 +548,6 @@ def test_sonic_dspark_markov_verify_matches_target_distribution():
             ws,
             VOCAB,
             next_tokens[:, 1:],
-            mutate_base_logits=False,
         )
         offsets.fill_(step * N)
         predict, accept = backend.verify(
