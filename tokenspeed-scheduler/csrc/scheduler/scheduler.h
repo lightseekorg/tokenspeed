@@ -338,9 +338,8 @@ public:
     // Decode destination), and decodes. RemotePrefilling (waiting for the
     // peer's KV), waiting and retracted requests are not running.
     std::size_t RunningSize() const;
-    // Same waiting and running states, excluding locally submitted P probes.
+    // Same waiting states, excluding locally submitted P probes.
     std::size_t BusinessWaitingSize() const;
-    std::size_t BusinessRunningSize() const;
     // Physical resources include in-flight cleanup, even after its request
     // leaves the runnable FSM states. D-role decode permits include restore tickets.
     std::int32_t AllocatedRequestSlots() const { return TotalRequestSlots() - FreeRequestSlots(); }

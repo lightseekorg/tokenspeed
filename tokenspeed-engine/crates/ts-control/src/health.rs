@@ -94,6 +94,9 @@ struct State {
     snapshot: HealthSnapshot,
     /// Queue drain and heartbeats cannot clear a previously observed fault.
     fault_at: Option<Instant>,
+    /// A D probe timed out without a confirmed stall. Block progress shortcuts
+    /// across drains and maintenance, but allow another idle probe.
+    idle_timeout_at: Option<Instant>,
     /// Business and probes may supply recovery, but only business is cached.
     recovery_success: Option<Instant>,
     next_probe_id: u64,
@@ -126,6 +129,7 @@ impl Health {
                     no_progress_since: None,
                 },
                 fault_at: None,
+                idle_timeout_at: None,
                 recovery_success: None,
                 next_probe_id: 0,
                 check: None,
@@ -181,6 +185,8 @@ impl Health {
             state.snapshot.lifecycle,
             HealthLifecycle::Starting | HealthLifecycle::Serving
         ) {
+            // Settle the serving interval before discarding its clocks.
+            self.settle_deadlines(&mut state, Instant::now());
             Self::advance_epoch(&mut state, HealthLifecycle::Maintenance);
         }
     }
@@ -209,10 +215,11 @@ impl Health {
     pub fn observe_work(&self, now: Instant, has_work: bool) {
         let mut state = self.state();
         if state.snapshot.lifecycle == HealthLifecycle::Serving {
-            self.observe_deadlines(&mut state, now);
             if has_work {
+                self.observe_deadlines(&mut state, now);
                 state.snapshot.no_progress_since.get_or_insert(now);
             } else {
+                self.settle_deadlines(&mut state, now);
                 state.snapshot.no_progress_since = None;
             }
         }
@@ -225,7 +232,7 @@ impl Health {
             let published_at = Instant::now();
             // Preserve real gaps before compute without inventing a busy fault
             // when timely compute was merely delayed on its way to publication.
-            self.observe_deadlines(&mut state, completed_at);
+            self.settle_deadlines(&mut state, completed_at);
             state.snapshot.last_business_success = Some(
                 state
                     .snapshot
@@ -244,11 +251,22 @@ impl Health {
             // the native runtime has not run the deadline task yet.
             self.observe_deadlines(&mut state, published_at);
             self.expire(&mut state, published_at);
-            // A pending intent owns no resources yet. Actual business can answer
-            // it, while a claimed probe retains its own result and retirement.
-            if state.check.as_ref().is_some_and(|check| !check.claimed)
-                && self.progress_current(&state, published_at)
-                && Self::recovered(&state)
+            if state.idle_timeout_at.is_some_and(|at| completed_at > at) {
+                state.idle_timeout_at = None;
+            }
+            // A D intent owns no rows. If business wins the scheduling race,
+            // the owner cancels the superseded idle vote at the next relay.
+            // P and fused compute still require their normal release fences.
+            if state.check.as_ref().is_some_and(|check| {
+                !check.claimed
+                    || (state.mode == ProbeMode::Liveness
+                        && check.intent.epoch == epoch
+                        && check.result.borrow().is_none()
+                        && !check.failed
+                        && check.compute_finished.is_none()
+                        && completed_at >= check.intent.deadline - self.timeout)
+            }) && self.progress_current(&state, published_at)
+                && Self::can_use_progress(&state)
             {
                 if let Some(check) = state.check.take() {
                     check.result.send_replace(Some(true));
@@ -262,8 +280,9 @@ impl Health {
     pub fn check(&self, now: Instant) -> bool {
         let mut state = self.state();
         self.observe_deadlines(&mut state, now);
+        self.expire(&mut state, now);
         self.progress_current(&state, now)
-            && Self::recovered(&state)
+            && Self::can_use_progress(&state)
             && (state.snapshot.no_progress_since.is_some() || self.business_fresh(&state, now))
     }
 
@@ -284,12 +303,12 @@ impl Health {
                 check.intent.epoch == state.snapshot.epoch && check.result.borrow().is_none()
             }) {
                 (check.result.subscribe(), None)
-            } else if Self::recovered(&state) && self.business_fresh(&state, now) {
+            } else if Self::can_use_progress(&state) && self.business_fresh(&state, now) {
                 return true;
             } else if state.snapshot.no_progress_since.is_some() {
                 // Existing business gets its original no-progress budget; a
                 // health query must never inject competing compute into it.
-                return Self::recovered(&state);
+                return Self::can_use_progress(&state);
             } else if state.check.is_some() {
                 // Terminal or old-generation claimed work still owns resources.
                 // Without independent business evidence, wait for retirement.
@@ -342,6 +361,14 @@ impl Health {
             Err(_) => false,
         };
         healthy
+    }
+
+    /// Avoid scanning scheduler and output queues on rounds with no caller.
+    pub(crate) fn has_pending_probe(&self) -> bool {
+        self.state()
+            .check
+            .as_ref()
+            .is_some_and(|check| !check.claimed)
     }
 
     /// Claims resources only while the replica is serving and locally idle.
@@ -442,16 +469,15 @@ impl Health {
                 ProbeMode::Compute => state.fault_at.is_none_or(|fault| computed > fault),
                 ProbeMode::Liveness => check.compute_finished.is_some() && Self::recovered(&state),
             };
-        if success && state.mode == ProbeMode::Compute {
+        if success && state.mode == ProbeMode::Liveness {
+            state.idle_timeout_at = None;
+        } else if success {
             state.recovery_success = Some(
                 state
                     .recovery_success
                     .map_or(computed, |last| last.max(computed)),
             );
-        } else if !success
-            && state.snapshot.epoch == intent.epoch
-            && check.result.borrow().is_none()
-        {
+        } else if state.snapshot.epoch == intent.epoch && check.result.borrow().is_none() {
             Self::fault(&mut state, now);
         }
         check.result.send_replace(Some(success));
@@ -491,6 +517,10 @@ impl Health {
         state.recovery_success = None;
     }
 
+    fn can_use_progress(state: &State) -> bool {
+        state.idle_timeout_at.is_none() && Self::recovered(state)
+    }
+
     fn recovered(state: &State) -> bool {
         state.fault_at.is_none_or(|fault| {
             state
@@ -507,6 +537,16 @@ impl Health {
     }
 
     fn observe_deadlines(&self, state: &mut State, now: Instant) {
+        self.evaluate_deadlines(state, now, false);
+    }
+
+    // Resolve an interval against device completion, or wall time on drain
+    // and maintenance, before replacing the business clock.
+    fn settle_deadlines(&self, state: &mut State, now: Instant) {
+        self.evaluate_deadlines(state, now, true);
+    }
+
+    fn evaluate_deadlines(&self, state: &mut State, now: Instant, closing: bool) {
         if state.snapshot.lifecycle != HealthLifecycle::Serving {
             return;
         }
@@ -515,7 +555,13 @@ impl Health {
         }
         if let Some(since) = state.snapshot.no_progress_since {
             if now.saturating_duration_since(since) >= self.timeout {
-                Self::fault(state, since + self.timeout);
+                if closing {
+                    Self::fault(state, since + self.timeout);
+                } else {
+                    // Fail callers now, but settle the interval against the device
+                    // timestamp at commit, or against wall time on drain.
+                    Self::invalidate_check(state);
+                }
             }
         }
     }
@@ -527,7 +573,17 @@ impl Health {
         if now >= check.intent.deadline {
             if check.result.borrow().is_none() {
                 if check.intent.epoch == state.snapshot.epoch {
-                    Self::fault(state, check.intent.deadline);
+                    // Arrival is neither a stall nor proof of recovery. The
+                    // business and heartbeat clocks independently latch faults.
+                    if state.mode == ProbeMode::Liveness
+                        && !check.failed
+                        && now.saturating_duration_since(state.snapshot.last_loop_progress)
+                            < self.timeout
+                    {
+                        state.idle_timeout_at = Some(check.intent.deadline);
+                    } else {
+                        Self::fault(state, check.intent.deadline);
+                    }
                 }
                 check.result.send_replace(Some(false));
             }
@@ -837,6 +893,195 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn recheck_compute_poll_cannot_change_timely_commit_recovery() {
+        let now = Instant::now();
+        let start = now - Duration::from_secs(11);
+        for poll in [false, true] {
+            let health = std::sync::Arc::new(Health::new(TIMEOUT, start));
+            let epoch = health.mark_serving(start);
+            health.observe_work(start, true);
+            let completed = start + Duration::from_secs(9);
+            health.heartbeat(completed);
+            if poll {
+                assert!(!health.check_forward().await);
+            }
+            health.record_business_success(epoch, completed);
+            assert!(health.check_forward().await, "poll={poll}");
+            health.observe_work(Instant::now(), false);
+            assert!(health.check(Instant::now()));
+        }
+    }
+
+    #[tokio::test]
+    async fn interleaved_remote_wait_does_not_latch_a_decode_stall() {
+        let health = active_health(TIMEOUT);
+        health.set_probe_mode(super::ProbeMode::Liveness);
+        let mut first = Box::pin(health.check_forward());
+        poll_pending(first.as_mut()).await;
+        let intent = health.claim_probe().unwrap();
+        let start = intent.deadline - TIMEOUT;
+        // Register at 8s, then classify the request as remote-only at 9s.
+        health.observe_work(start + Duration::from_secs(8), true);
+        health.observe_work(start + Duration::from_secs(9), false);
+        health.heartbeat(start + Duration::from_secs(9));
+        health.expire(&mut health.state(), intent.deadline);
+        assert!(!first.await);
+        health.retire_probe(intent, false);
+        let mut retry = Box::pin(health.check_forward());
+        poll_pending(retry.as_mut()).await;
+        let next = health.claim_probe().unwrap();
+        assert_ne!(intent.id, next.id);
+        health.note_probe_compute_finished(next);
+        health.retire_probe(next, true);
+        assert!(retry.await);
+        assert_eq!(health.snapshot().last_business_success, None);
+    }
+
+    #[tokio::test]
+    async fn interleaved_arrival_is_not_recovery_after_idle_timeout() {
+        let health = active_health(TIMEOUT);
+        health.set_probe_mode(super::ProbeMode::Liveness);
+        let mut first = Box::pin(health.check_forward());
+        poll_pending(first.as_mut()).await;
+        let intent = health.claim_probe().unwrap();
+        health.heartbeat(intent.deadline - Duration::from_secs(1));
+        health.expire(&mut health.state(), intent.deadline);
+        assert!(!first.await);
+        health.retire_probe(intent, false);
+        let arrival = intent.deadline + Duration::from_secs(1);
+        health.observe_work(arrival, true);
+        assert!(
+            !health.check_forward().await,
+            "arrival alone returned healthy"
+        );
+        assert!(!health.check(arrival + Duration::from_secs(1)));
+        health.record_business_success(health.epoch(), arrival + Duration::from_secs(2));
+        assert!(health.check_forward().await);
+    }
+
+    #[tokio::test]
+    async fn interleaved_idle_timeout_survives_drain_maintenance_and_late_results() {
+        let health = active_health(TIMEOUT);
+        health.set_probe_mode(super::ProbeMode::Liveness);
+        let mut first = Box::pin(health.check_forward());
+        poll_pending(first.as_mut()).await;
+        let old = health.claim_probe().unwrap();
+        let before = old.deadline - Duration::from_secs(1);
+        health.heartbeat(before);
+        health.expire(&mut health.state(), old.deadline);
+        assert!(!first.await);
+        health.note_probe_compute_finished_at(old, before);
+        health.retire_probe(old, true);
+        health.record_business_success(old.epoch, before);
+        for _ in 0..2 {
+            health.observe_work(old.deadline, true);
+            assert!(!health.check_forward().await);
+            health.observe_work(old.deadline, false);
+            health.begin_maintenance();
+            health.mark_serving(old.deadline);
+        }
+        let mut retry = Box::pin(health.check_forward());
+        poll_pending(retry.as_mut()).await;
+        let next = health.claim_probe().unwrap();
+        health.retire_probe(old, true);
+        health.record_business_success(old.epoch, old.deadline + Duration::from_secs(1));
+        poll_pending(retry.as_mut()).await;
+        health.note_probe_compute_finished(next);
+        health.retire_probe(next, true);
+        assert!(retry.await);
+        health.observe_work(Instant::now(), true);
+        assert!(health.check_forward().await);
+    }
+
+    #[tokio::test]
+    async fn interleaved_business_stall_overrides_retryable_timeout() {
+        let health = active_health(TIMEOUT);
+        health.set_probe_mode(super::ProbeMode::Liveness);
+        let mut first = Box::pin(health.check_forward());
+        poll_pending(first.as_mut()).await;
+        let old = health.claim_probe().unwrap();
+        let arrival = old.deadline - Duration::from_secs(2);
+        health.heartbeat(arrival);
+        health.observe_work(arrival, true);
+        health.expire(&mut health.state(), old.deadline);
+        assert!(!first.await);
+        assert!(!health.check_forward().await);
+        let stalled = arrival + TIMEOUT;
+        health.heartbeat(stalled - Duration::from_secs(1));
+        health.observe_work(stalled, false);
+        health.retire_probe(old, true);
+        for _ in 0..3 {
+            assert!(!health.check_forward().await);
+            assert!(health.claim_probe().is_none());
+            health.begin_maintenance();
+            health.mark_serving(stalled);
+        }
+        health.record_business_success(health.epoch(), stalled + Duration::from_secs(1));
+        assert!(health.check_forward().await);
+    }
+
+    #[tokio::test]
+    async fn recheck_idle_decode_timeout_requires_a_new_probe() {
+        for claimed in [false, true] {
+            let health = active_health(TIMEOUT);
+            health.set_probe_mode(super::ProbeMode::Liveness);
+            let mut first = Box::pin(health.check_forward());
+            poll_pending(first.as_mut()).await;
+            let intent = health.state().check.as_ref().unwrap().intent;
+            if claimed {
+                assert_eq!(health.claim_probe(), Some(intent));
+            }
+            health.heartbeat(intent.deadline - Duration::from_secs(1));
+            health.expire(&mut health.state(), intent.deadline);
+            assert!(!first.await);
+            if claimed {
+                assert!(!health.check_forward().await);
+                health.note_probe_compute_finished_at(intent, Instant::now());
+                health.retire_probe(intent, true);
+            }
+            let mut retry = Box::pin(health.check_forward());
+            poll_pending(retry.as_mut()).await;
+            let next = health.claim_probe().unwrap();
+            assert_ne!(next.id, intent.id);
+            health.note_probe_compute_finished_at(next, Instant::now());
+            health.retire_probe(next, true);
+            assert!(retry.await);
+            assert_eq!(health.snapshot().last_business_success, None);
+            assert!(!health.check(Instant::now()));
+        }
+    }
+
+    #[tokio::test]
+    async fn recheck_decode_timeout_cannot_hide_business_or_loop_faults() {
+        for busy in [false, true] {
+            let health = active_health(TIMEOUT);
+            health.set_probe_mode(super::ProbeMode::Liveness);
+            let mut first = Box::pin(health.check_forward());
+            poll_pending(first.as_mut()).await;
+            let intent = health.claim_probe().unwrap();
+            if busy {
+                health.observe_work(intent.deadline - TIMEOUT, true);
+                health.heartbeat(intent.deadline - Duration::from_secs(1));
+            }
+            health.expire(&mut health.state(), intent.deadline);
+            assert!(!first.await);
+            health.observe_work(intent.deadline, false);
+            health.heartbeat(intent.deadline);
+            health.retire_probe(intent, true);
+            for _ in 0..3 {
+                assert!(!health.check_forward().await);
+                assert!(health.claim_probe().is_none());
+            }
+            health.begin_maintenance();
+            health.mark_serving(intent.deadline);
+            assert!(!health.check_forward().await);
+            health
+                .record_business_success(health.epoch(), intent.deadline + Duration::from_secs(1));
+            assert!(health.check_forward().await);
+        }
+    }
+
+    #[tokio::test]
     async fn maintenance_does_not_revive_a_recovered_decode_fault() {
         let health = active_health(TIMEOUT);
         health.set_probe_mode(super::ProbeMode::Liveness);
@@ -857,6 +1102,39 @@ mod tests {
             health.note_probe_compute_finished_at(intent, Instant::now());
             health.retire_probe(intent, true);
             assert!(check.await);
+        }
+    }
+
+    #[tokio::test]
+    async fn claimed_decode_business_resolves_pending_idle_check() {
+        let health = active_health(Duration::from_secs(2));
+        health.set_probe_mode(super::ProbeMode::Liveness);
+        let check = tokio::spawn({
+            let health = health.clone();
+            async move { health.check_forward().await }
+        });
+        let intent = claim(&health).await;
+        health.observe_work(Instant::now(), true);
+        health.record_business_success(intent.epoch, Instant::now());
+        assert!(tokio::time::timeout(Duration::from_millis(200), check)
+            .await
+            .expect("business must not wait for an idle round")
+            .unwrap());
+        assert!(health.probe_expired(intent));
+        health.retire_probe(intent, false);
+        assert!(health.check_forward().await);
+    }
+
+    #[tokio::test]
+    async fn maintenance_settles_unobserved_decode_deadlines() {
+        for expired in [false, true] {
+            let health = active_health(TIMEOUT);
+            health.set_probe_mode(super::ProbeMode::Liveness);
+            let age = if expired { TIMEOUT * 2 } else { Duration::ZERO };
+            health.observe_work(Instant::now() - age, true);
+            health.begin_maintenance();
+            let epoch = health.mark_serving(Instant::now());
+            assert_eq!(health.liveness_available(epoch), !expired);
         }
     }
 
@@ -1136,6 +1414,51 @@ mod tests {
         assert_eq!(health.snapshot().last_business_success, Some(completed_at));
         assert_eq!(health.snapshot().no_progress_since, Some(completed_at));
         assert!(health.claim_probe().is_none());
+    }
+
+    #[test]
+    fn polling_during_publication_cannot_latch_a_spurious_decode_fault() {
+        let timeout = Duration::from_secs(10);
+        let now = Instant::now();
+        let started = now - Duration::from_secs(11);
+        for poll in [false, true] {
+            let health = Health::new(timeout, started);
+            health.set_probe_mode(super::ProbeMode::Liveness);
+            let epoch = health.mark_serving(started);
+            health.observe_work(started, true);
+            let completed = started + Duration::from_secs(9);
+            health.heartbeat(completed);
+            if poll {
+                assert!(!health.check(now));
+            }
+            health.record_business_success(epoch, completed);
+            health.observe_work(Instant::now(), false);
+            assert!(health.check(Instant::now()), "poll={poll}");
+        }
+    }
+
+    #[test]
+    fn delayed_decode_commit_cannot_erase_a_control_outage_or_drained_stall() {
+        let timeout = Duration::from_secs(10);
+        let now = Instant::now();
+        let started = now - Duration::from_secs(11);
+        for drain in [false, true] {
+            let health = Health::new(timeout, started);
+            health.set_probe_mode(super::ProbeMode::Liveness);
+            let epoch = health.mark_serving(started);
+            health.observe_work(started, true);
+            let completed = started + Duration::from_secs(9);
+            if drain {
+                health.heartbeat(completed);
+                health.observe_work(now, false);
+            }
+            health.heartbeat(now);
+            health.record_business_success(epoch, completed);
+            health.observe_work(Instant::now(), false);
+            assert!(!health.check(Instant::now()), "drain={drain}");
+            health.record_business_success(epoch, Instant::now());
+            assert!(health.check(Instant::now()));
+        }
     }
 
     #[test]

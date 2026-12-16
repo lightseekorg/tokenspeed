@@ -1354,16 +1354,18 @@ class HostDataPlane:
         (``run_remote_prefill_landing``)."""
         self._device.run_remote_prefill_landing(spec_candidates, cache_slot)
 
-    def idle_forward(self, dp: tuple[list[int], list[int], list[int]]) -> None:
+    def idle_forward(self, dp: tuple[list[int], list[int], list[int], bool]) -> None:
         """A frozen round's idle forward: every rank's tokens, requests and
         prefill rows."""
-        num_tokens, batch_sizes, num_extends = dp
+        num_tokens, batch_sizes, num_extends, liveness_probe = dp
         self._device.run_idle_forward(
             DpForwardMetadata.from_ranks(
                 global_num_tokens=num_tokens,
                 global_batch_size=batch_sizes,
                 global_num_extends=num_extends,
                 need_idle_forward=True,
+                liveness_probe=liveness_probe,
+                liveness_groups=self._liveness_groups if liveness_probe else (),
             )
         )
 

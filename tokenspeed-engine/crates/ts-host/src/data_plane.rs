@@ -1119,7 +1119,12 @@ fn run(
             let ran = plane
                 .call_method1(
                     "idle_forward",
-                    ((dp.num_tokens, dp.batch_sizes, dp.num_extends),),
+                    ((
+                        dp.num_tokens,
+                        dp.batch_sizes,
+                        dp.num_extends,
+                        dp.liveness_probe,
+                    ),),
                 )
                 .map(drop)
                 .map_err(python);

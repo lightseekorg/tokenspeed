@@ -2083,10 +2083,10 @@ role's probe.
   Both validate the forward results, including numerical errors reported
   by nan_guard. A successful compute probe after an observed fault can
   supply recovery evidence. Only business admissions renew business time.
-- **D** checks device liveness only while its previous faults are resolved.
+- **D** checks device liveness unless a confirmed progress fault is unresolved.
   The owner relays a liveness intent and its epoch to every TP/PP member.
   This intent owns no request ID, output entry, scheduler row, decode permit
-  or KV pages. An unresolved fault makes the check return false immediately.
+  or KV pages. A confirmed stall makes the check return false immediately.
   A later valid business commit with a completion time after the fault, or
   a process restart, permits subsequent liveness checks.
 
@@ -2118,9 +2118,18 @@ a mixed DP round where the empty model path launches no local kernels.
 The native helper takes a process-local monotonic completion stamp as soon
 as synchronization succeeds. The replica relay requires completion
 from every TP/PP member and rejects any member failure. Each owner retires
-its own intent. D liveness success neither updates recovery evidence nor
-renews business time. A failed or expired check records a fault. Device and
+its own intent. D liveness never renews business time. Device and
 collective errors follow the normal Fatal path.
+
+An idle D timeout fails the original check and blocks the busy and fresh
+business shortcuts. The owner can retry when idle after retirement. Only
+a successful new probe or a valid business completion after the timeout
+removes this restriction. Arrivals, queue drain and maintenance preserve it.
+A confirmed business or heartbeat stall blocks idle retries until a later
+valid business completion or restart. An open business interval fails
+checks at its deadline. Commit settles the interval against the original
+completion timestamp, while drain and maintenance settle it against wall
+time. Polling during delayed publication cannot create a lasting stall.
 
 For business and Plain/P compute forwards, the native helper synchronizes
 the result before Python formats it or Rust extracts its buffers.

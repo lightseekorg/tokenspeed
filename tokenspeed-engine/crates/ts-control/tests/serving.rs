@@ -2150,6 +2150,8 @@ struct Setup {
     probe_prefill_tokens: Option<usize>,
     max_scheduled_tokens: Option<usize>,
     health_timeout: Option<Duration>,
+    small_cache_rank: Option<usize>,
+    reject_probe_rank: Option<usize>,
     owner_handshake_delay: Duration,
     held_forward_rank: Option<usize>,
     held_probe_admission_rank: Option<usize>,
@@ -2487,7 +2489,17 @@ fn run_rank<F: Frontend>(
         kv_events_progress,
     } = spec;
     let (world, tp_size, num_engines) = layout.sizes();
-    let mesh = Mesh::connect(rank, mesh_listener, &addresses, Duration::from_secs(20)).unwrap();
+    let mut mesh = Mesh::connect(rank, mesh_listener, &addresses, Duration::from_secs(20)).unwrap();
+    if !setup.owner_handshake_delay.is_zero()
+        || setup.reject_probe_rank.is_some()
+        || setup.small_cache_rank.is_some()
+    {
+        mesh.set_operation_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+    }
+    if setup.reject_probe_rank == Some(rank) {
+        config.limits.vocab_size = 0;
+    }
     let tp_first = rank / tp_size * tp_size;
     let kv_events_active = setup.kv_events_endpoint.is_some() && rank == tp_first;
     config.kv_events = kv_events_active;
@@ -2505,6 +2517,9 @@ fn run_rank<F: Frontend>(
     } else {
         tiers
     };
+    if setup.small_cache_rank == Some(rank) {
+        setup.device_pages = Some(5);
+    }
     let mut scheduler = new_scheduler(tiers, role, kv_shard_count, &setup);
     match tiers {
         Tiers::DiskQuarantined => seed_disk_write(&mut scheduler, true),
@@ -2704,7 +2719,7 @@ fn run_rank<F: Frontend>(
     }
     *event_loop.frontend_mut() = Some(frontend());
     if health.is_some() {
-        event_loop.start_serving_health()?;
+        event_loop.start_serving_health(Duration::from_secs(20))?;
     }
     event_loop.run(stop)
 }
@@ -4341,11 +4356,16 @@ async fn forward_health_expired_admission_never_dispatches_the_old_probe() {
 
 struct FirstCheckFrontend {
     inner: ScriptedFrontend,
+    skip_receives: usize,
     first_check: Option<(Arc<Health>, tokio::runtime::Handle)>,
 }
 
 impl Frontend for FirstCheckFrontend {
     fn receive(&mut self, wait: Option<Duration>) -> Vec<EngineRequest> {
+        if self.skip_receives > 0 {
+            self.skip_receives -= 1;
+            return self.inner.receive(wait);
+        }
         if let Some((health, runtime)) = self.first_check.take() {
             // run_rank entered Serving before the first receive. Poll the
             // native entry once so this exact round owns its probe, then
@@ -4432,6 +4452,7 @@ async fn forward_health_expired_probe_propagates_expert_recording_failure() {
                     finished: Arc::default(),
                     outputs: Arc::default(),
                 },
+                skip_receives: 0,
                 first_check: (rank == 0).then(|| (health[0].clone(), runtime.clone())),
             };
             let spec = RankSpec {
@@ -4501,6 +4522,54 @@ async fn forward_health_expired_probe_propagates_expert_recording_failure() {
         .any(|(_, rids, _)| rids
             .iter()
             .any(|rid| rid == "peer-business-during-probe-cancel")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_scheduler_rejects_after_probe_preflight() {
+    let engine = start_ranks_with(
+        Layout::Tp(2),
+        0,
+        Tiers::DeviceOnly,
+        Setup {
+            small_cache_rank: Some(1),
+            probe_prefill_tokens: Some(128),
+            max_scheduled_tokens: Some(128),
+            pd: Some(Pd {
+                role: Role::Prefill,
+                wire: Arc::default(),
+            }),
+            ..health_setup()
+        },
+    )
+    .await;
+    assert_eq!(check_health(&engine).await, [false]);
+    engine.settle().await;
+    assert_eq!(check_health(&engine).await, [false]);
+    engine.settle().await;
+    for capacity in admission_on_every_rank(&engine).await {
+        assert_eq!(capacity.free_slots, capacity.total_slots);
+    }
+    for rank in &engine.ranks {
+        assert!(rank.plans.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn forward_health_rejects_probe_on_one_member_without_splitting_tp() {
+    let engine = start_ranks_with(
+        Layout::Tp(2),
+        0,
+        Tiers::DeviceOnly,
+        Setup {
+            reject_probe_rank: Some(1),
+            ..health_setup()
+        },
+    )
+    .await;
+    assert_eq!(check_health(&engine).await, [false]);
+    assert_eq!(check_health(&engine).await, [false]);
+    engine.settle().await;
+    assert!(engine.released().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -14641,6 +14710,7 @@ async fn decode_liveness_stream_sync_error_marks_the_replica_fatal() {
                     finished: Arc::default(),
                     outputs: Arc::default(),
                 },
+                skip_receives: 0,
                 first_check,
             },
             &AtomicBool::new(false),
@@ -14990,6 +15060,64 @@ fn remote_wait_setup(role: Role, timeout: Duration) -> (Setup, Arc<Mutex<Wire>>)
         },
         wire,
     )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn decode_remote_arrivals_cannot_starve_an_idle_probe() {
+    // Query both at the first arrival and mid-stream, after preceding
+    // bootstrap events have had a chance to affect the business clock.
+    for skip_receives in [0, 3] {
+        check_during_remote_arrivals(skip_receives);
+    }
+}
+
+fn check_during_remote_arrivals(skip_receives: usize) {
+    let timeout = Duration::from_secs(2);
+    let (mut setup, _) = remote_wait_setup(Role::Decode, timeout);
+    let health = Arc::new(Health::new(timeout, Instant::now()));
+    setup.health = vec![health.clone()];
+    let (mut listeners, addresses) = mesh_listeners(1);
+    let device = fake_device(Layout::Single, 0, &setup);
+    let idle = device.idle_forwards.clone();
+    let frontend = FirstCheckFrontend {
+        inner: ScriptedFrontend {
+            input: None,
+            script: (0..8)
+                .map(|room| {
+                    vec![EngineRequest::Add(Box::new(disaggregated(
+                        &format!("remote-{room}"),
+                        room,
+                        6,
+                        4,
+                    )))]
+                })
+                .collect(),
+            react: no_reaction,
+            reacted: Vec::new(),
+            replies: Arc::default(),
+            finished: Arc::default(),
+            outputs: Arc::default(),
+        },
+        skip_receives,
+        first_check: Some((health, tokio::runtime::Handle::current())),
+    };
+    let spec = RankSpec {
+        rank: 0,
+        layout: Layout::Single,
+        tiers: Tiers::DeviceOnly,
+        config: loop_config(0, false, &setup),
+        setup,
+        mesh_listener: listeners.pop().unwrap(),
+        addresses,
+        scheduler_observer: None,
+        kv_events_progress: None,
+    };
+    thread::spawn(move || {
+        run_rank(spec, device, None, || frontend, &AtomicBool::new(false)).unwrap()
+    })
+    .join()
+    .unwrap();
+    assert_eq!(*idle.lock().unwrap(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]

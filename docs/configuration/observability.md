@@ -117,7 +117,7 @@ determines what the check runs and how the replica recovers after a fault.
 | --- | --- | --- |
 | Plain (combined) | An ordinary generation request runs prefill and decode. | A successful business forward or a successful compute probe after the fault. |
 | P (prefill) | A local request runs chunked prefill across every query shard. It needs no PD transfer. | Same as Plain. |
-| D (decode) | All replica members run a zero-request idle forward, participate in the model's collectives and synchronize their execution streams. | Checks return false immediately while the fault is unresolved. A later successful business forward restores eligibility. Restarting the process starts a new health history. |
+| D (decode) | All replica members run a zero-request idle forward, participate in the model's collectives and synchronize their execution streams. | After an idle timeout, retry when idle or wait for a new business completion. A confirmed business or heartbeat stall requires a later successful business forward or a restart. |
 
 D can run this check even when remote prefills hold every request row. In
 an all-idle round with graph padding enabled, every rank replays the
@@ -127,8 +127,15 @@ forward, all participants reduce one device scalar on each shared device
 group within the round. When another attention-DP rank has work, D uses
 only the collectives of the idle forward already participating in that round. In each case, the probing member writes a
 device scalar on the execution stream before synchronization. This also
-checks the device when a zero-row forward submits no kernels. Success
-neither advances business time nor clears a fault.
+checks the device when a zero-row forward submits no kernels. A successful
+retry clears only the idle timeout. It never advances business time.
+
+If an idle D probe times out, the next arrival alone cannot make the DP
+healthy. While local work is pending, checks keep failing until a valid
+forward completes after the timeout. If the DP becomes idle again, it can
+run a new probe once the old one retires. Waiting solely for remote KV
+does not consume the local forward budget. A confirmed stall takes
+precedence over this retry path, even after the queue drains.
 
 Queue drain and a heartbeat alone cannot resolve a progress fault. Probe
 success answers only the pending check and never refreshes business time.

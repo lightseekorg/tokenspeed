@@ -1833,6 +1833,18 @@ def test_liveness_stamp_waits_for_its_one_idle_forward(executor, all_idle, ascen
     assert executor.forwards == []
 
 
+@pytest.mark.parametrize("probe", [False, True])
+def test_frozen_idle_preserves_collective_metadata(executor, probe):
+    plane = _data_plane(
+        DeviceHandle(executor, fence_l2_transfers_before_forward=False),
+        liveness_groups=((0, 1),),
+    )
+    plane.idle_forward(([0, 0], [0, 0], [0, 0], probe))
+    (metadata,) = executor.idle_forwards
+    assert metadata.liveness_probe is probe
+    assert metadata.liveness_groups == (((0, 1),) if probe else ())
+
+
 def test_idle_completion_propagates_device_sync_failure(executor):
     from unittest.mock import Mock
 

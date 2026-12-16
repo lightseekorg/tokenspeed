@@ -584,10 +584,6 @@ std::size_t business_waiting_size(const tokenspeed::Scheduler& scheduler) {
     return scheduler.BusinessWaitingSize();
 }
 
-std::size_t business_running_size(const tokenspeed::Scheduler& scheduler) {
-    return scheduler.BusinessRunningSize();
-}
-
 SchedulerSizes sizes(const tokenspeed::Scheduler& scheduler) {
     return SchedulerSizes{
         .running = scheduler.RunningSize(),

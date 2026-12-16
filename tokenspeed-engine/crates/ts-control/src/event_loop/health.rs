@@ -116,8 +116,16 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
 
     /// Start the heartbeat only after registration on all owners sharing the
     /// first serving round. Independent replicas need no cross-DP barrier.
-    pub fn start_serving_health(&mut self) -> Result<(), LoopError> {
-        self.converge(true)?;
+    pub fn start_serving_health(&mut self, handshake_timeout: Duration) -> Result<(), LoopError> {
+        // Registration can outlast an active collective. Keep its own finite
+        // budget without changing the mesh timeout for subsequent rounds.
+        for group in std::iter::once(&self.ranks.replica).chain(self.ranks.dp.iter()) {
+            if group.size() > 1 {
+                self.ranks
+                    .mesh
+                    .all_gather_with_timeout(group, &[1], Some(handshake_timeout))?;
+            }
+        }
         if let Some(health) = &self.health {
             health.mark_serving(Instant::now());
         }
@@ -146,7 +154,11 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         }
     }
 
-    fn business_work(&self, reported_sizes: Option<&SchedulerSizes>) -> bool {
+    fn business_work(
+        &self,
+        reported_sizes: Option<&SchedulerSizes>,
+        events: &[ForwardEvent],
+    ) -> bool {
         if self
             .in_flight
             .iter()
@@ -180,7 +192,18 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             .cloned()
             .unwrap_or_else(|| self.scheduler.sizes());
         if self.outputs.role() == crate::output::Role::Decode {
-            sizes.waiting > 0 || sizes.running > 0
+            // Bootstrap feedback enters Waiting *after* planning. Only rows
+            // still queued after a scheduling opportunity count as blocked.
+            sizes.running > 0
+                || (sizes.waiting > 0
+                    && sizes.waiting
+                        > events
+                            .iter()
+                            .filter(|event| {
+                                event.kind == ForwardEventKind::PdBootstrapped
+                                    && self.outputs.state(&event.request_id).is_some()
+                            })
+                            .count())
         } else {
             // A local P probe can queue behind completed prompts that still
             // hold rows for transfer. It owes no business completion.
@@ -269,16 +292,24 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 let admission = available
                     .then(|| health.admission(&self.config.limits, self.outputs.role()))
                     .flatten();
-                let Some(mut admission) = admission else {
+                // Agree before any member acquires a row. Otherwise a rejecting
+                // follower would skip the next start-permission collective.
+                let admission = admission.filter(|a| {
+                    self.outputs.state(&a.rid).is_none()
+                        && self.scheduler.request_token_size(&a.rid) < 0
+                });
+                let replica = &self.ranks.replica;
+                let accepted = replica.size() == 1
+                    || self.ranks.mesh.all_reduce(
+                        replica,
+                        &[i64::from(admission.is_some())],
+                        Reduce::Min,
+                    )?[0]
+                        != 0;
+                let Some(mut admission) = admission.filter(|_| accepted) else {
                     health.reject_admission();
                     return Ok(None);
                 };
-                if self.outputs.state(&admission.rid).is_some()
-                    || self.scheduler.request_token_size(&admission.rid) >= 0
-                {
-                    health.reject_admission();
-                    return Ok(None);
-                }
                 self.outputs.assign_admission(&mut admission.state);
                 admission.spec.admission_id = admission.state.admission;
                 health.assign_admission(admission.state.admission);
@@ -332,10 +363,13 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             .map(|probe| probe.id)
             .or_else(|| health.liveness.as_ref().map(|probe| probe.id))
             .expect("a pending probe has an id");
-        let member_ready = health
-            .liveness
-            .as_ref()
-            .is_none_or(|probe| health.health.liveness_available(probe.epoch));
+        // A scheduler may reject a request after the shared preflight. Keep
+        // that member in the vote so no peer can dispatch the rejected row.
+        let member_ready = health.active.as_ref().is_none_or(|probe| !probe.failed)
+            && health
+                .liveness
+                .as_ref()
+                .is_none_or(|probe| health.health.liveness_available(probe.epoch));
         let replica = &self.ranks.replica;
         let members_ready = if replica.size() > 1 {
             // Probe-only readiness, before the owner's monotonic decision: a
@@ -421,17 +455,29 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         let arrivals = requests
             .iter()
             .any(|request| matches!(request, EngineRequest::Add(_)));
-        if arrivals {
+        // A D arrival can still be waiting on remote KV. Register starts the
+        // business clock before device admission, and a local batch always
+        // wins over the zero-row vote when the scheduler plans this round.
+        if arrivals && self.outputs.role() != crate::output::Role::Decode {
             self.observe_business_work();
+            return true;
         }
-        arrivals
+        false
     }
 
     pub(super) fn prepare_health_command(&mut self, arrivals: bool) -> Option<HealthCommand> {
-        if !self.owns_frontend() || self.forward_health.is_none() {
+        if !self.owns_frontend() {
             return None;
         }
-        let busy = arrivals || self.business_work(None);
+        let health = self.forward_health.as_ref()?;
+        if health.is_idle() && !health.health.has_pending_probe() {
+            return None;
+        }
+        // For D, claim_probe already checks the last round's local work
+        // clock. Rescanning here would include newly bootstrapped rows.
+        let busy = health.is_idle()
+            && self.outputs.role() != crate::output::Role::Decode
+            && (arrivals || self.business_work(None, &[]));
         self.forward_health.as_mut()?.command(busy)
     }
 
@@ -440,6 +486,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         stop: bool,
         memory_resident: bool,
         reported_sizes: Option<&SchedulerSizes>,
+        events: &[ForwardEvent],
     ) {
         if let Some(health) = &self.health {
             let now = Instant::now();
@@ -453,7 +500,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 if let Some((epoch, completed_at)) = committed {
                     health.record_business_success(epoch, completed_at);
                 }
-                health.observe_work(now, self.business_work(reported_sizes));
+                health.observe_work(now, self.business_work(reported_sizes, events));
             }
         }
     }

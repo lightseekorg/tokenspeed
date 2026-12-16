@@ -1556,7 +1556,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         let reported_sizes = self.send_outputs_and_load(outputs);
         // A deferred pause or release resolves once the scheduler drained.
         self.finish_drain(release_pending, nccl_release_pending)?;
-        self.finish_health_round(stop, memory_resident, reported_sizes.as_ref());
+        self.finish_health_round(stop, memory_resident, reported_sizes.as_ref(), &events);
         let replies = self.controls.take_replies();
         busy |= !replies.is_empty();
         for reply in replies {

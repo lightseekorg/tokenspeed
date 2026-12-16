@@ -78,18 +78,16 @@ TEST_F(LocalPrefillProbeTest, QueuedProbeDoesNotCountAsWaitingBusiness) {
     EXPECT_EQ(scheduler_->WaitingSize(), 1u);
     EXPECT_EQ(scheduler_->BusinessWaitingSize(), 0u);
     EXPECT_EQ(scheduler_->RunningSize(), 1u);
-    EXPECT_EQ(scheduler_->BusinessRunningSize(), 1u);
 
     Submit(MakeRequestSpec("next-client", 1));
     EXPECT_EQ(scheduler_->WaitingSize(), 2u);
     EXPECT_EQ(scheduler_->BusinessWaitingSize(), 1u);
 }
 
-TEST_F(LocalPrefillProbeTest, RunningProbeDoesNotCountAsRunningBusiness) {
+TEST_F(LocalPrefillProbeTest, AbortingRunningProbePreservesWaitingBusiness) {
     scheduler_->SubmitLocalProbe(MakeRequestSpec("probe", 3), LocalProbePlan::kPrefill);
     ASSERT_NE(FindForwardBatch(PlanOnce()), nullptr);
     EXPECT_EQ(scheduler_->RunningSize(), 1u);
-    EXPECT_EQ(scheduler_->BusinessRunningSize(), 0u);
 
     Submit(MakeRequestSpec("client", 1));
     EXPECT_EQ(scheduler_->WaitingSize(), 1u);
@@ -98,7 +96,6 @@ TEST_F(LocalPrefillProbeTest, RunningProbeDoesNotCountAsRunningBusiness) {
     SendAbortEvent("probe");
     EXPECT_EQ(scheduler_->AllocatedRequestSlots(), 1);
     EXPECT_EQ(scheduler_->RunningSize(), 0u);
-    EXPECT_EQ(scheduler_->BusinessRunningSize(), 0u);
     EXPECT_EQ(scheduler_->WaitingSize(), 1u);
     EXPECT_EQ(scheduler_->BusinessWaitingSize(), 1u);
     SendForwardDone("probe");

@@ -2460,7 +2460,6 @@ fn local_prefill_probe_counts_follow_business_queue_membership() {
     let execution = scheduler.next_execution_plan(true, false);
     assert_eq!(execution.forward_batches()[0].request_ids, ["probe"]);
     assert_eq!(scheduler.sizes().running, 1);
-    assert_eq!(scheduler.business_running_size(), 0);
 
     // A normal submission remains business even when its RID resembles a
     // health probe's private RID.

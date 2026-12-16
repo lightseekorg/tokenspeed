@@ -1327,7 +1327,7 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
         }
         call("report_ready")?;
         call("enter_serving")?;
-        event_loop.start_serving_health()?;
+        event_loop.start_serving_health(HANDSHAKE_TIMEOUT)?;
         Ok(true)
     })();
     let served = match registered {

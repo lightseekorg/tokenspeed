@@ -633,8 +633,8 @@ class DeviceHandle:
                 self._replay_retirements.popleft()
             self._signal_emitter.emit_replay_retirement(
                 retirement_id,
-                stream=self._executor.execution_stream if slots else None,
-                immediate=not bool(slots),
+                # Empty retirements also fence queued draft work.
+                stream=executor.execution_stream,
             )
         self._replay_retirements.append((event, retirement_id, staged_slots))
 

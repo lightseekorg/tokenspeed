@@ -1146,7 +1146,6 @@ mod ffi {
         ) -> Result<SharedPrefixPublication>;
         fn sizes(scheduler: &Scheduler) -> SchedulerSizes;
         fn business_waiting_size(scheduler: &Scheduler) -> usize;
-        fn business_running_size(scheduler: &Scheduler) -> usize;
         fn host_pinned_entries(scheduler: &Scheduler) -> i32;
         fn active_lcm_blocks(scheduler: &Scheduler) -> i32;
         fn probe_prefill_gate(scheduler: &Scheduler) -> PrefillGateProbe;
@@ -1692,12 +1691,6 @@ impl Scheduler {
     /// Waiting scheduler requests, excluding locally submitted P probes.
     pub fn business_waiting_size(&self) -> usize {
         ffi::business_waiting_size(self.get())
-    }
-
-    /// Running scheduler requests, excluding locally submitted P probes.
-    /// A P request waiting for its Decode destination is still running here.
-    pub fn business_running_size(&self) -> usize {
-        ffi::business_running_size(self.get())
     }
 
     /// Pinned Host entries across all cache groups, summed in O(1) per group
