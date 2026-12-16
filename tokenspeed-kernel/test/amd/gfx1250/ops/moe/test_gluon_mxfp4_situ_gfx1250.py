@@ -566,6 +566,53 @@ def test_kimi_k3_tp_situ_cached_prefill_launch_matches_matmul_gfx1250(
     torch.testing.assert_close(cached, generic, atol=0, rtol=0)
 
 
+def test_kimi_k3_tp_situ_prefill_expert_tails_gfx1250(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Route a group of 16 experts to each side of both tile boundaries.
+    # A second set of tails starts at a nonzero offset within the expert.
+    counts = [1, 31, 32, 33, 63, 64, 65, 95, 96, 97]
+    tokens = 2048
+    counts.append(tokens - sum(counts))
+    generator = torch.Generator(device="cuda").manual_seed(153)
+    module, raw = _make_mxfp4_module(
+        num_experts=896,
+        hidden_size=3584,
+        intermediate_size=384,
+        top_k=16,
+        generator=generator,
+    )
+    del raw
+    plan = _make_plan()
+    kernel_moe_process_weights(plan, module)
+    x = torch.randn(
+        tokens, 3584, dtype=torch.bfloat16, device="cuda", generator=generator
+    )
+    groups = torch.arange(len(counts)).repeat_interleave(torch.tensor(counts))
+    ids = (groups[:, None] * 16 + torch.arange(16)).to(device="cuda", dtype=torch.int32)
+    logits = torch.zeros(tokens, 896, device="cuda")
+    weights = torch.rand(tokens, 16, device="cuda", generator=generator)
+
+    def apply() -> torch.Tensor:
+        return kernel_moe_apply(
+            plan,
+            x,
+            module,
+            logits,
+            topk_weights=weights,
+            topk_ids=ids,
+            routing_staged=False,
+        ).clone()
+
+    # The generic path uses full 64-row tiles for both projections.
+    with monkeypatch.context() as patch:
+        patch.setattr(fused, "_PREFILL_FP8_SHAPE_TILES", {})
+        expected = apply()
+    actual = apply()
+    assert torch.isfinite(expected).all() and torch.count_nonzero(expected) > 0
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
 # Where the staged route runs from _PREFILL_GATHER_SHIFT_MIN_ROWS routed rows,
 # the cached prefill gate/up gathers its X rows through the route rows >>
 # log2(top_k), and the route skips the gather rows; one row short, it writes

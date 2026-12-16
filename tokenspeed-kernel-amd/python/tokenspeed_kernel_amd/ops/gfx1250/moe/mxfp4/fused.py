@@ -816,6 +816,7 @@ def _matmul(
     SWIZZLE_MX_SCALE: gl.constexpr,
     EVEN_K: gl.constexpr,
     INDEX_TYPE: gl.constexpr,
+    HALF_TAIL: gl.constexpr,
     UPCAST_INDICES: gl.constexpr = False,
     NUM_BUFFERS: gl.constexpr = 2,
     SCALE_BLOCK: gl.constexpr = 32,
@@ -856,29 +857,7 @@ def _matmul(
         gl.static_assert(SCHEDULE == "baseline")
         NUM_SUBTILES: gl.constexpr = (1, 1, 1)
 
-    cfg = MoEConfig(
-        BLOCK_M,
-        BLOCK_N,
-        BLOCK_K,
-        DTYPE_X,
-        DTYPE_W,
-        SCALE_BLOCK=SCALE_BLOCK,
-        NUM_BUFFERS=NUM_BUFFERS,
-        W_TRANSPOSE=W_TRANSPOSE,
-        WITH_X_MX_SCALE=WITH_X_MX_SCALE,
-        WITH_W_MX_SCALE=WITH_W_MX_SCALE,
-        SCALE_PRESHUFFLE=SCALE_PRESHUFFLE,
-        index_type=INDEX_TYPE,
-        PARTIAL_TDM=PARTIAL_TDM,
-        NUM_SUBTILES=NUM_SUBTILES,
-        EVEN_K=EVEN_K,
-        USE_GATHER=USE_GATHER,
-        NUM_WARPS=NUM_WARPS,
-        W_KPLANE_ROWS=W_KPLANE_ROWS,
-        W_CACHE_MODIFIER=W_CACHE_MODIFIER,
-    )
-
-    PACKED_BLOCK_K_W: gl.constexpr = BLOCK_K // cfg.DIV_FACTOR_W
+    PACKED_BLOCK_K_W: gl.constexpr = BLOCK_K // (2 if DTYPE_W == "e2m1" else 1)
 
     if _W_SLICE_SIZES_DIVISIBILITY is None:
         W_SLICE_SIZES_DIVISIBILITY: gl.constexpr = 1
@@ -941,229 +920,270 @@ def _matmul(
     else:
         eM = M
 
-    expt_id, off_m = expt_id.to(address_index_type), off_m.to(address_index_type)
-    start_m, start_z = start_m.to(address_index_type), start_z.to(address_index_type)
-    pid_n, pid_k = pid_n.to(address_index_type), pid_k.to(address_index_type)
+    # The route schedule always uses BLOCK_M. The shorter tile starts at
+    # the same row and covers every remaining row of this expert. Keep the
+    # choice uniform across the program and leave the K reduction intact.
+    gl.static_assert(not HALF_TAIL or (BLOCK_M == 64 and RAGGED_DIMENSION == "M"))
+    for tile_m in gl.static_range(32 if HALF_TAIL else BLOCK_M, BLOCK_M + 1, 32):
+        if tile_m == BLOCK_M or eM - off_m <= tile_m:
+            cfg = MoEConfig(
+                tile_m,
+                BLOCK_N,
+                BLOCK_K,
+                DTYPE_X,
+                DTYPE_W,
+                SCALE_BLOCK=SCALE_BLOCK,
+                NUM_BUFFERS=NUM_BUFFERS,
+                W_TRANSPOSE=W_TRANSPOSE,
+                WITH_X_MX_SCALE=WITH_X_MX_SCALE,
+                WITH_W_MX_SCALE=WITH_W_MX_SCALE,
+                SCALE_PRESHUFFLE=SCALE_PRESHUFFLE,
+                index_type=INDEX_TYPE,
+                PARTIAL_TDM=PARTIAL_TDM,
+                NUM_SUBTILES=NUM_SUBTILES,
+                EVEN_K=EVEN_K,
+                USE_GATHER=USE_GATHER,
+                NUM_WARPS=NUM_WARPS,
+                W_KPLANE_ROWS=W_KPLANE_ROWS,
+                W_CACHE_MODIFIER=W_CACHE_MODIFIER,
+            )
 
-    X_ptr = X + start_z * stride_x_z
-    if not cfg.USE_GATHER:
-        X_ptr += start_m * stride_x_m
+            expt_id, off_m = expt_id.to(address_index_type), off_m.to(
+                address_index_type
+            )
+            start_m, start_z = start_m.to(address_index_type), start_z.to(
+                address_index_type
+            )
+            pid_n, pid_k = pid_n.to(address_index_type), pid_k.to(address_index_type)
 
-    W_ptr = W + expt_id * stride_w_e
-    w_offs = pid_n * BLOCK_N * stride_w_n
+            X_ptr = X + start_z * stride_x_z
+            if not cfg.USE_GATHER:
+                X_ptr += start_m * stride_x_m
 
-    if cfg.WITH_X_MX_SCALE:
-        XMxScale_ptr = XMxScale + start_z.to(address_index_type) * stride_x_mx_z
-        if not cfg.USE_GATHER:
-            XMxScale_ptr += start_m * stride_x_mx_m
-    else:
-        XMxScale_ptr = XMxScale
+            W_ptr = W + expt_id * stride_w_e
+            w_offs = pid_n * BLOCK_N * stride_w_n
 
-    if cfg.WITH_W_MX_SCALE:
-        WMxScale_ptr = WMxScale + expt_id * stride_w_mx_e
-        w_scale_offs = pid_n * cfg.BLOCK_N_PRESHUFFLED * stride_w_mx_n
-    else:
-        WMxScale_ptr = WMxScale
-        w_scale_offs = 0
+            if cfg.WITH_X_MX_SCALE:
+                XMxScale_ptr = XMxScale + start_z.to(address_index_type) * stride_x_mx_z
+                if not cfg.USE_GATHER:
+                    XMxScale_ptr += start_m * stride_x_mx_m
+            else:
+                XMxScale_ptr = XMxScale
 
-    descriptor_m = M
-    if not cfg.USE_GATHER:
-        # Rows left in this expert fit i32 even when the weight slab needs the
-        # wide index type.
-        descriptor_m = (eM - off_m).to(gl.int32)
-    # The weight descriptors start at this N tile, so their bounds must too.
-    descriptor_n = (N - pid_n * BLOCK_N).to(gl.int32)
-    x_desc, w_desc, x_scale_desc, w_scale_desc, gathered_m = create_descriptor(
-        cfg,
-        X_ptr,
-        W_ptr,
-        XMxScale_ptr,
-        WMxScale_ptr,
-        off_m,
-        off_k_x,
-        w_offs,
-        w_scale_offs,
-        descriptor_m,
-        descriptor_n,
-        K,
-        stride_x_m,
-        stride_x_k,
-        stride_w_k,
-        stride_w_n,
-        stride_x_mx_m,
-        stride_x_mx_k,
-        stride_w_mx_n,
-        stride_w_mx_k,
-        GatherIndx,
-        start_m,
-        GATHER_SHIFT,
-    )
+            if cfg.WITH_W_MX_SCALE:
+                WMxScale_ptr = WMxScale + expt_id * stride_w_mx_e
+                w_scale_offs = pid_n * cfg.BLOCK_N_PRESHUFFLED * stride_w_mx_n
+            else:
+                WMxScale_ptr = WMxScale
+                w_scale_offs = 0
 
-    Y_ptr = Y + start_z_out.to(address_index_type) * stride_y_z
+            descriptor_m = M
+            if not cfg.USE_GATHER:
+                # Rows left in this expert fit i32 even when the weight slab needs the
+                # wide index type.
+                descriptor_m = (eM - off_m).to(gl.int32)
+            # The weight descriptors start at this N tile, so their bounds must too.
+            descriptor_n = (N - pid_n * BLOCK_N).to(gl.int32)
+            x_desc, w_desc, x_scale_desc, w_scale_desc, gathered_m = create_descriptor(
+                cfg,
+                X_ptr,
+                W_ptr,
+                XMxScale_ptr,
+                WMxScale_ptr,
+                off_m,
+                off_k_x,
+                w_offs,
+                w_scale_offs,
+                descriptor_m,
+                descriptor_n,
+                K,
+                stride_x_m,
+                stride_x_k,
+                stride_w_k,
+                stride_w_n,
+                stride_x_mx_m,
+                stride_x_mx_k,
+                stride_w_mx_n,
+                stride_w_mx_k,
+                GatherIndx,
+                start_m,
+                GATHER_SHIFT,
+            )
 
-    if SCHEDULE == "sliceNK":
-        pgm = MoESliceNKProgram.initialize(
-            cfg,
-            x_desc,
-            w_desc,
-            x_scale_desc,
-            w_scale_desc,
-            gathered_m,
-            off_k_x // cfg.DIV_FACTOR_X,
-        )
-    elif SCHEDULE == "sliceK":
-        pgm = MoESliceKProgram.initialize(
-            cfg,
-            x_desc,
-            w_desc,
-            x_scale_desc,
-            w_scale_desc,
-            gathered_m,
-            off_k_x // cfg.DIV_FACTOR_X,
-        )
-    else:
-        pgm = MoEPipelinedProgram.initialize(
-            cfg,
-            x_desc,
-            w_desc,
-            x_scale_desc,
-            w_scale_desc,
-            gathered_m,
-            off_k_x // cfg.DIV_FACTOR_X,
-        )
+            Y_ptr = Y + start_z_out.to(address_index_type) * stride_y_z
 
-    loop_k = K - off_k_x
-    if PINGPONG:
-        acc = pgm.warp_pipeline(loop_k)
-    else:
-        acc = pgm.pipeline(loop_k)
-    if XGlobalScale is not None and not cfg.WITH_X_MX_SCALE:
-        acc *= gl.load(XGlobalScale).to(gl.float32)
+            if SCHEDULE == "sliceNK":
+                pgm = MoESliceNKProgram.initialize(
+                    cfg,
+                    x_desc,
+                    w_desc,
+                    x_scale_desc,
+                    w_scale_desc,
+                    gathered_m,
+                    off_k_x // cfg.DIV_FACTOR_X,
+                )
+            elif SCHEDULE == "sliceK":
+                pgm = MoESliceKProgram.initialize(
+                    cfg,
+                    x_desc,
+                    w_desc,
+                    x_scale_desc,
+                    w_scale_desc,
+                    gathered_m,
+                    off_k_x // cfg.DIV_FACTOR_X,
+                )
+            else:
+                pgm = MoEPipelinedProgram.initialize(
+                    cfg,
+                    x_desc,
+                    w_desc,
+                    x_scale_desc,
+                    w_scale_desc,
+                    gathered_m,
+                    off_k_x // cfg.DIV_FACTOR_X,
+                )
 
-    # bias
-    b_dtype = B.dtype if B is not None else gl.float32
-    BLOCKED_LAYOUT_BIAS: gl.constexpr = get_blocked_layout(
-        [BLOCK_N], b_dtype, cfg.NUM_WARPS, 1
-    )
-    offs_bias_n = BLOCK_N * pid_n + gl.arange(0, BLOCK_N, BLOCKED_LAYOUT_BIAS)
-    mask_bias_n = offs_bias_n < N
-    if B is not None:
-        BPtrs = B + expt_id * stride_b_e + offs_bias_n
-        if pid_k == 0:
-            bias = gl.load(BPtrs, mask=mask_bias_n, other=0)
-        else:
-            bias = gl.full([BLOCK_N], 0, dtype=gl.float32, layout=BLOCKED_LAYOUT_BIAS)
-    else:
-        bias = gl.full([BLOCK_N], 0, dtype=gl.float32, layout=BLOCKED_LAYOUT_BIAS)
+            loop_k = K - off_k_x
+            if PINGPONG:
+                acc = pgm.warp_pipeline(loop_k)
+            else:
+                acc = pgm.pipeline(loop_k)
+            if XGlobalScale is not None and not cfg.WITH_X_MX_SCALE:
+                acc *= gl.load(XGlobalScale).to(gl.float32)
 
-    bias = gl.convert_layout(bias, gl.SliceLayout(0, cfg.acc_layout))
-    acc += bias[None, :]
+            # bias
+            b_dtype = B.dtype if B is not None else gl.float32
+            BLOCKED_LAYOUT_BIAS: gl.constexpr = get_blocked_layout(
+                [BLOCK_N], b_dtype, cfg.NUM_WARPS, 1
+            )
+            offs_bias_n = BLOCK_N * pid_n + gl.arange(0, BLOCK_N, BLOCKED_LAYOUT_BIAS)
+            mask_bias_n = offs_bias_n < N
+            if B is not None:
+                BPtrs = B + expt_id * stride_b_e + offs_bias_n
+                if pid_k == 0:
+                    bias = gl.load(BPtrs, mask=mask_bias_n, other=0)
+                else:
+                    bias = gl.full(
+                        [BLOCK_N], 0, dtype=gl.float32, layout=BLOCKED_LAYOUT_BIAS
+                    )
+            else:
+                bias = gl.full(
+                    [BLOCK_N], 0, dtype=gl.float32, layout=BLOCKED_LAYOUT_BIAS
+                )
 
-    gl.static_assert(
-        not (DO_SWIGLU and DO_SITU),
-        "SwiGLU and SiTU cannot both be enabled",
-    )
-    if DO_SITU:
-        out = _situ_gfx1250(acc, SITU_BETA, SITU_LINEAR_BETA)
-        gl.static_assert(
-            out.shape[1] == OUT_BLOCK_N,
-            f"Activation fn out.shape[1] ({out.shape[1]}) doesn't match computed OUT_BLOCK_N ({OUT_BLOCK_N})",
-        )
-    elif DO_SWIGLU:
-        out = _swiglu_gfx1250(acc, SWIGLU_ALPHA, SWIGLU_LIMIT, SWIGLU_BETA)
-        gl.static_assert(
-            out.shape[1] == OUT_BLOCK_N,
-            f"Activation fn out.shape[1] ({out.shape[1]}) doesn't match computed OUT_BLOCK_N ({OUT_BLOCK_N})",
-        )
-    else:
-        out = acc
-        gl.static_assert(
-            ACTIVATION_REDUCTION_N == 1,
-            "Activation reduction must be 1 if no activation fn is provided",
-        )
+            bias = gl.convert_layout(bias, gl.SliceLayout(0, cfg.acc_layout))
+            acc += bias[None, :]
 
-    if YMxScale is not None:
-        gl.static_assert(
-            WriteBackIndx is None and YGlobalScale is None,
-            "MXFP4 output supports neither scatter nor a global output scale",
-        )
-        store_mxfp4_tile_gfx1250(
-            out,
-            Y_ptr,
-            stride_y_m,
-            YMxScale,
-            stride_y_mx_m,
-            start_m + off_m,
-            eM - off_m,
-            OUT_BLOCK_N * pid_n,
-            yN,
-            cfg.NUM_WARPS,
-        )
-        return
+            gl.static_assert(
+                not (DO_SWIGLU and DO_SITU),
+                "SwiGLU and SiTU cannot both be enabled",
+            )
+            if DO_SITU:
+                out = _situ_gfx1250(acc, SITU_BETA, SITU_LINEAR_BETA)
+                gl.static_assert(
+                    out.shape[1] == OUT_BLOCK_N,
+                    f"Activation fn out.shape[1] ({out.shape[1]}) doesn't match computed OUT_BLOCK_N ({OUT_BLOCK_N})",
+                )
+            elif DO_SWIGLU:
+                out = _swiglu_gfx1250(acc, SWIGLU_ALPHA, SWIGLU_LIMIT, SWIGLU_BETA)
+                gl.static_assert(
+                    out.shape[1] == OUT_BLOCK_N,
+                    f"Activation fn out.shape[1] ({out.shape[1]}) doesn't match computed OUT_BLOCK_N ({OUT_BLOCK_N})",
+                )
+            else:
+                out = acc
+                gl.static_assert(
+                    ACTIVATION_REDUCTION_N == 1,
+                    "Activation reduction must be 1 if no activation fn is provided",
+                )
 
-    BLOCKED_LAYOUT_Y: gl.constexpr = get_blocked_layout(
-        [BLOCK_M, OUT_BLOCK_N], Y.dtype, cfg.NUM_WARPS
-    )
-    if YGlobalScale is not None:
-        out = out * (1.0 / gl.load(YGlobalScale).to(gl.float32))
-    out = out.to(Y.dtype.element_ty)
-    out = gl.convert_layout(out, BLOCKED_LAYOUT_Y)
+            if YMxScale is not None:
+                gl.static_assert(
+                    WriteBackIndx is None and YGlobalScale is None,
+                    "MXFP4 output supports neither scatter nor a global output scale",
+                )
+                store_mxfp4_tile_gfx1250(
+                    out,
+                    Y_ptr,
+                    stride_y_m,
+                    YMxScale,
+                    stride_y_mx_m,
+                    start_m + off_m,
+                    eM - off_m,
+                    OUT_BLOCK_N * pid_n,
+                    yN,
+                    cfg.NUM_WARPS,
+                )
+                return
 
-    OUTPUT_SHARED_LAYOUT: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
-        [[OUT_BLOCK_N, 4]], [BLOCK_M, OUT_BLOCK_N], [1, 0]
-    )
-    out_smem = gl.allocate_shared_memory(
-        Y.dtype.element_ty, (BLOCK_M, OUT_BLOCK_N), OUTPUT_SHARED_LAYOUT
-    )
-    out_smem.store(out)
+            BLOCKED_LAYOUT_Y: gl.constexpr = get_blocked_layout(
+                [tile_m, OUT_BLOCK_N], Y.dtype, cfg.NUM_WARPS
+            )
+            if YGlobalScale is not None:
+                out = out * (1.0 / gl.load(YGlobalScale).to(gl.float32))
+            out = out.to(Y.dtype.element_ty)
+            out = gl.convert_layout(out, BLOCKED_LAYOUT_Y)
 
-    if WriteBackIndx is not None:
-        WriteBackIndx += start_m
+            OUTPUT_SHARED_LAYOUT: gl.constexpr = (
+                gl.PaddedSharedLayout.with_identity_for(
+                    [[OUT_BLOCK_N, 4]], [tile_m, OUT_BLOCK_N], [1, 0]
+                )
+            )
+            out_smem = gl.allocate_shared_memory(
+                Y.dtype.element_ty, (tile_m, OUT_BLOCK_N), OUTPUT_SHARED_LAYOUT
+            )
+            out_smem.store(out)
 
-        IDX_BASE_LAYOUT: gl.constexpr = get_tdm_gather_scatter_idx_layout(
-            BLOCK_M, cfg.NUM_WARPS
-        )
-        IDX_LAYOUT: gl.constexpr = gl.SliceLayout(0, IDX_BASE_LAYOUT)
+            if WriteBackIndx is not None:
+                WriteBackIndx += start_m
 
-        idx_offs = gl.arange(0, BLOCK_M, IDX_LAYOUT)
-        idx_mask = (off_m + idx_offs < eM) & (
-            start_m + off_m + idx_offs < writeback_size
-        )
-        dst_row_indices = gl.load(
-            WriteBackIndx + off_m + idx_offs, mask=idx_mask, other=writeback_size
-        )
-        dst_row_indices = dst_row_indices.to(cfg.index_type)
+                IDX_BASE_LAYOUT: gl.constexpr = get_tdm_gather_scatter_idx_layout(
+                    tile_m, cfg.NUM_WARPS
+                )
+                IDX_LAYOUT: gl.constexpr = gl.SliceLayout(0, IDX_BASE_LAYOUT)
 
-        y_desc = gl.amd.cdna5.tdm.make_tensor_descriptor(
-            base=Y_ptr,
-            shape=(writeback_size, yN),
-            strides=(stride_y_m, stride_y_n),
-            block_shape=(BLOCK_M, OUT_BLOCK_N),
-            layout=OUTPUT_SHARED_LAYOUT,
-        )
+                idx_offs = gl.arange(0, tile_m, IDX_LAYOUT)
+                idx_mask = (off_m + idx_offs < eM) & (
+                    start_m + off_m + idx_offs < writeback_size
+                )
+                dst_row_indices = gl.load(
+                    WriteBackIndx + off_m + idx_offs,
+                    mask=idx_mask,
+                    other=writeback_size,
+                )
+                dst_row_indices = dst_row_indices.to(cfg.index_type)
 
-        # TDM descriptor offsets do not support i64
-        col_offset = OUT_BLOCK_N * _enforce_wave_uniform_i32(pid_n.to(gl.int32))
-        y_desc_s = gl.amd.cdna5.tdm.update_tensor_descriptor(
-            y_desc, add_offsets=[0, col_offset], clamp_bounds=True
-        )
-        gl.amd.cdna5.tdm.async_scatter(y_desc_s, dst_row_indices, out_smem)
-        gl.amd.cdna5.tdm.async_wait(0)
-    else:
-        y_desc = gl.amd.cdna5.tdm.make_tensor_descriptor(
-            base=Y_ptr + start_m * stride_y_m,
-            shape=(eM, yN),
-            strides=(stride_y_m, stride_y_n),
-            block_shape=(BLOCK_M, OUT_BLOCK_N),
-            layout=OUTPUT_SHARED_LAYOUT,
-        )
-        # TDM descriptor offsets do not support i64
-        gl.amd.cdna5.tdm.async_store(
-            y_desc,
-            [off_m.to(gl.int32), (OUT_BLOCK_N * pid_n).to(gl.int32)],
-            out_smem,
-        )
-        gl.amd.cdna5.tdm.async_wait(0)
+                y_desc = gl.amd.cdna5.tdm.make_tensor_descriptor(
+                    base=Y_ptr,
+                    shape=(writeback_size, yN),
+                    strides=(stride_y_m, stride_y_n),
+                    block_shape=(tile_m, OUT_BLOCK_N),
+                    layout=OUTPUT_SHARED_LAYOUT,
+                )
+
+                # TDM descriptor offsets do not support i64
+                col_offset = OUT_BLOCK_N * _enforce_wave_uniform_i32(pid_n.to(gl.int32))
+                y_desc_s = gl.amd.cdna5.tdm.update_tensor_descriptor(
+                    y_desc, add_offsets=[0, col_offset], clamp_bounds=True
+                )
+                gl.amd.cdna5.tdm.async_scatter(y_desc_s, dst_row_indices, out_smem)
+                gl.amd.cdna5.tdm.async_wait(0)
+            else:
+                y_desc = gl.amd.cdna5.tdm.make_tensor_descriptor(
+                    base=Y_ptr + start_m * stride_y_m,
+                    shape=(eM, yN),
+                    strides=(stride_y_m, stride_y_n),
+                    block_shape=(tile_m, OUT_BLOCK_N),
+                    layout=OUTPUT_SHARED_LAYOUT,
+                )
+                # TDM descriptor offsets do not support i64
+                gl.amd.cdna5.tdm.async_store(
+                    y_desc,
+                    [off_m.to(gl.int32), (OUT_BLOCK_N * pid_n).to(gl.int32)],
+                    out_smem,
+                )
+                gl.amd.cdna5.tdm.async_wait(0)
+            return
 
 
 def _can_overflow_int32(tensor: Any) -> bool:
@@ -1656,7 +1676,7 @@ def matmul(
                 ),
             }
             if decode
-            else {}
+            else {"HALF_TAIL": False}
         ),
         W_KPLANE_ROWS=kplane_rows,
         num_warps=num_warps,
@@ -1957,6 +1977,14 @@ def _launch_prefill_matmul(
         group_m,
         xcd_swizzle,
         SWIZZLE_MX_SCALE=weight.swizzle,
+        HALF_TAIL=(
+            n_slices == 896
+            and block_m == 64
+            and block_n == 256
+            and block_k == 128
+            and num_warps == 4
+            and (K, N) in ((3584, 768), (384, 3584))
+        ),
         EVEN_K=(K % block_k == 0),
         UPCAST_INDICES=weight.upcast or should_upcast_indices(x, out_matmul),
         INDEX_TYPE=gl.int16 if index_bits == 16 else gl.int32,
