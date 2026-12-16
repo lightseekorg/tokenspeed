@@ -1426,7 +1426,6 @@ export const recipes: Recipe[] = [
           "--speculative-num-steps 7",
           "--speculative-eagle-topk 1",
           "--speculative-num-draft-tokens 8",
-          "--enable-speculative-sampling",
           "--host 127.0.0.1",
           "--port 8000"
         ],

@@ -145,7 +145,7 @@ numerics.mode                       --numerics {auto, rl-bitwise}
 │                                   route's stochastic kernels resolve them
 │                                   in batch-shape-dependent reduction order;
 │                                   backends without the overlay are refused.
-│                                   Under --enable-speculative-sampling the
+│                                   With chain speculation the
 │                                   draft proposal is one more per-request
 │                                   stream: Gumbel-max noise keyed by the
 │                                   request's seed, the committed frontier
@@ -481,7 +481,7 @@ acceptance; an individual capability declaration does not establish that.
 <a id="draft-forward-batch-invariance---enable-draft-forward-batch-invariant"></a>
 ### Draft forward batch invariance (`--enable-draft-forward-batch-invariant`)
 
-Under `--enable-speculative-sampling` a DFLASH draft's tokens enter the served
+A DFLASH draft's tokens enter the served
 trajectory, so the draft's rows must not move with the batch. Two of its
 operators do, and the flag replaces them. It is off by default, also under
 `rl-bitwise`; with it off the draft keeps the adaptive attention leaf and the
@@ -769,8 +769,7 @@ roles: run a fixed prompt set under rl-bitwise twice, once plainly and once
 with `--debug-force-retraction-interval N` so every request is retracted at
 least once (several times for the longest), and assert `output_ids` and
 `output_token_logprobs` equal element-wise. The set includes a
-prompt-logprob request, an MTP configuration with
-`--enable-speculative-sampling` at temperature 1 (so the stash and the `q`
+prompt-logprob request, an MTP configuration at temperature 1 (so the stash and the `q`
 path are exercised), a `Prefilling` victim through a negative interval, and
 on PD the decode node forced. An L3 prefetch that lands short is outside
 this oracle and needs none: it happens before the request is admitted, and

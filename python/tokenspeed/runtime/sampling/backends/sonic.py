@@ -91,7 +91,6 @@ from tokenspeed_kernel.ops.sampling.sonic import (
     pick,
     scratchpad_columns,
 )
-from tokenspeed_kernel.ops.sampling.triton import verify_tree
 from tokenspeed_kernel.platform import pdl_enabled
 from typing_extensions import override
 
@@ -108,12 +107,12 @@ from tokenspeed.runtime.sampling.backends.dspark_renorm import (
     renorm_dspark_probabilities as _renorm_dspark_probabilities,
 )
 from tokenspeed.runtime.sampling.prefill import PrefillSamplingState
+from tokenspeed.runtime.sampling.sampling_batch_info import DRAFT_REJECT_THRESHOLD
 from tokenspeed.runtime.sampling.sampling_params import (
     _SAMPLING_EPS,
     _TOP_K_DISABLED,
     SamplingParams,
 )
-from tokenspeed.runtime.sampling.tree_verify import accepted_path_rows
 from tokenspeed.runtime.sampling.utils import gather_token_logprobs_torch
 from tokenspeed.runtime.utils.nvtx import nvtx_range
 
@@ -180,12 +179,8 @@ class SonicSamplingBackend(SamplingBackend):
     -1``, the ``_TOP_K_DISABLED`` sentinel) draws from its **whole
     vocabulary**: each vocabulary block keeps its best logit plus the Gumbel
     noise the candidates' draw adds there, so the row's best is a draw from
-    the whole softmax, past the top 128 too; a verify accepts a point-draw
-    draft at its probability over the whole vocabulary and draws a rejected
-    position from the rest of it. Rows with top-k, top-p or min-p select among
-    the top-128 candidates their reduction keeps (top-p's nucleus over the
-    candidates' mass), as do verify rows under
-    ``--enable-speculative-sampling``. Inherited from sonic's 16-bit packed
+    the whole softmax, past the top 128 too. Filtered draws and multi-token
+    rejection sampling use the top-128 target candidates. With 16-bit packed
     ranking: bf16 logits'
     candidates are compared at bf16 resolution (temperature, penalties and
     logit bias are applied in bf16, and the scaled logits are re-rounded), so
@@ -208,7 +203,7 @@ class SonicSamplingBackend(SamplingBackend):
     _HAS_POOL_STATE = True
     _SUPPORTS_DP_VERIFY = False
     supports_packed_verify = True
-    supports_tree_verify = True
+    supports_tree_verify = False
     # Forced lengths over sonic's verify; see ``_synthetic_outputs``.
     _SUPPORTS_SYNTHETIC_ACCEPTANCE = True
 
@@ -239,8 +234,8 @@ class SonicSamplingBackend(SamplingBackend):
         self.n_max = max(1, int(config.max_draft_tokens_per_req))
         self.gamma = self.n_max - 1
         self.spec = self.n_max > 1
-        # Drafts verify as trees (``_verify_tree``).
-        self.tree = self.spec and config.draft_tree
+        if config.draft_tree:
+            raise ValueError("Sonic has no recursive tree rejection sampler")
 
         # Slot-indexed state, +1 for the padding sentinel; timesteps=n_max serves sample and verify.
         self.pool_rows = config.max_req_pool_size + 1
@@ -277,25 +272,13 @@ class SonicSamplingBackend(SamplingBackend):
                 # Synthetic acceptance's target token per request.
                 self.synthetic_tokens = torch.empty((self.max_bs,), dtype=torch.int32)
 
-            if self.tree:
-
-                # Each node's slot, path and draw, then the walk's predict, path and lengths packed for one TP sync.
-                self._tree_slots = torch.empty((rows,), dtype=torch.int64)
-                self._tree_paths = torch.empty((rows, self.gamma), dtype=torch.int32)
-                self._tree_targets = torch.empty((rows, 1), dtype=torch.int32)
-                self._tree_pack = torch.empty(
-                    (2 * rows + self.max_bs,), dtype=torch.int32
-                )
-                # The path and lengths sit at fixed offsets: a padded graph's verify and the live batch read the same rows.
-                self._tree_rows = rows
-
             # Vocabulary-sharded rows: this rank's candidates and every rank's.
             self._shard_ranks = self._vocab_shard_ranks(config)
             # Candidates carry draft probabilities recorded over each rank's shard: a third block, and their merged copy.
             self._candidate_drafts: torch.Tensor | None = None
             if self._shard_ranks is not None:
                 width = 2 * MAX_K
-                if self.spec and config.enable_speculative_sampling:
+                if self.spec:
                     width = 3 * MAX_K
                     self._candidate_drafts = torch.empty(
                         (rows, MAX_K), dtype=torch.float32
@@ -307,7 +290,9 @@ class SonicSamplingBackend(SamplingBackend):
 
             # fp32 temperature, top-p, min-p and penalties, read with fp32 logits so none rounds to bf16.
             self.exact_scalars = (
-                torch.tensor(_EXACT_DEFAULTS, dtype=torch.float32)[:, None]
+                torch.tensor(_EXACT_DEFAULTS, dtype=torch.float32, device=self.device)[
+                    :, None
+                ]
                 .repeat(1, self.pool_rows)
                 .contiguous()
             )
@@ -317,13 +302,11 @@ class SonicSamplingBackend(SamplingBackend):
             self.pool_rows, self.n_max, self.vocab_size, config.random_seed, self.device
         )
         self._exact_state = self.state.with_scalars(self.exact_scalars)
-        if self.spec and config.enable_speculative_sampling:
+        if self.spec:
             fused_topk_topp_prepare(config.device)
         with torch.device(self.device):
-            self._proposal_top_k: torch.Tensor | None = (
-                torch.full((self.pool_rows,), _TOP_K_DISABLED, dtype=torch.int32)
-                if config.enable_speculative_sampling
-                else None
+            self._proposal_top_k = torch.full(
+                (self.pool_rows,), _TOP_K_DISABLED, dtype=torch.int32
             )
 
         # xgrammar's int32 bitmask layout, scattered per step by ``_scatter_grammar``.
@@ -386,7 +369,7 @@ class SonicSamplingBackend(SamplingBackend):
 
         The fp32 rows hold each request's temperature and top-p, and the slot
         state holds its Philox seed and top-k (1 for greedy requests). Under
-        ``enable_speculative_sampling``, ``top_k`` is ``_proposal_top_k`` — the
+        recorded proposals, ``top_k`` is ``_proposal_top_k`` — the
         raw per-request top-k with the ``_TOP_K_DISABLED`` (``1 << 30``)
         sentinel rather than the ``MAX_K``-capped ``state.top_k`` — so fused
         renorm treats ``top_k > 128`` as disabled. All rows are written on
@@ -394,11 +377,7 @@ class SonicSamplingBackend(SamplingBackend):
         """
         return SpeculativeSamplingPools(
             temperature=self._exact_state.temperature,
-            top_k=(
-                self._proposal_top_k
-                if self._proposal_top_k is not None
-                else self.state.top_k
-            ),
+            top_k=self._proposal_top_k,
             top_p=self._exact_state.top_p,
             seed=self.state.seeds,
         )
@@ -518,19 +497,15 @@ class SonicSamplingBackend(SamplingBackend):
     def _warmup_draft_tables(
         self, columns: int | None = None
     ) -> tuple[torch.Tensor | None, ...]:
-        """The draft-probability tables serving verifies with: none, and a one-slot table of ``columns`` (default the vocabulary) under ``enable_speculative_sampling``, its strides the runtime's."""
-
-        if not self.config.enable_speculative_sampling:
-
-            return (None,)
-
+        """Warm only the recorded-proposal kernel, using the serving strides."""
         table = torch.zeros(
             (1, self.n_max, columns or self.vocab_size),
             dtype=torch.float32,
             device=self.device,
         )
 
-        return (None, table)
+        table[:, :-1, 0] = 1.0
+        return (table,)
 
     def _warmup(self, dtype: torch.dtype) -> None:
         """Launch every batch size once on dummy logits gathering slot 0.
@@ -555,9 +530,6 @@ class SonicSamplingBackend(SamplingBackend):
             offsets = torch.zeros((self.pool_rows,), dtype=torch.int64)
             cand = torch.zeros((self.max_bs, self.n_max), dtype=torch.int32)
             indptr = torch.empty((self.max_bs + 1,), dtype=torch.int64)
-            nodes = torch.arange(self.n_max, dtype=torch.int32)
-            chain_parents = (nodes - 1).repeat(self.max_bs, 1)
-            chain_depths = nodes.repeat(self.max_bs, 1)
 
         for slots in (slot, shifted):
 
@@ -601,19 +573,6 @@ class SonicSamplingBackend(SamplingBackend):
                                 query_start_loc=indptr[: bs + 1],
                             )
 
-                if self.tree:
-
-                    # A chain is the tree every node count admits.
-                    predict, lengths = self._fused_tree(
-                        logits[: bs * self.n_max],
-                        slots[:bs],
-                        offsets,
-                        cand[:bs],
-                        chain_parents[:bs],
-                        chain_depths[:bs],
-                    )
-                    sonic.count_emitted(self.state, slots[:bs], predict, lengths)
-
         # The warm-up gathered slot 0 with counting on; leave it clean.
         self.reset_capture_state()
 
@@ -631,10 +590,8 @@ class SonicSamplingBackend(SamplingBackend):
         ``Indicator.from_params`` derives the bits from the same sanitized
         values written here, so every bit agrees with what the kernel reads;
         the GRAMMAR bit comes from ``sp.has_grammar`` (the masks arrive per
-        step through ``_scatter_grammar``). ``greedy_draft``: drafts are point
-        draws (chain EAGLE, topk=1), so stochastic rows verify under sonic's
-        masked-rejection regime, unless the drafter samples from and records
-        its q (``enable_speculative_sampling``)."""
+        step through ``_scatter_grammar``). Multi-step verification always
+        reads q, including the one-hot distributions of greedy requests."""
 
         temperature, top_k, top_p, min_p = _sanitize(sp)
         if self._proposal_top_k is not None:
@@ -661,7 +618,7 @@ class SonicSamplingBackend(SamplingBackend):
             top_k=top_k,
             top_p=top_p,
             min_p=min_p,
-            greedy_draft=not self.config.enable_speculative_sampling,
+            greedy_draft=False,
         )
 
         state = self.state
@@ -970,7 +927,8 @@ class SonicSamplingBackend(SamplingBackend):
         candidates: torch.Tensor,
         config: SonicConfig | None = None,
         shard: SampledVocabShard | None = None,
-        draft_probs: torch.Tensor | None = None,
+        *,
+        draft_probs: torch.Tensor,
         query_start_loc: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Launch ``verify`` over ``[rows, V]`` logits and return outputs.
@@ -982,11 +940,8 @@ class SonicSamplingBackend(SamplingBackend):
         (the default would clone-allocate). When ``query_start_loc`` is passed,
         columns past the emitted tokens are zeroed cleanly. The trailing bonus
         column is output-only: the kernel masks it out of the draft load and
-        short-circuits the residual correction there. Without ``draft_probs``
-        (point-draw drafts) sonic's masked-rejection regime accepts iff
-        u <= p(draft), residual = p with the drafted token zeroed; with the
-        drafter's recorded ``draft_probs`` it accepts iff u * q(draft) <=
-        p(draft), residual = max(p - q, 0)."""
+        short-circuits residual correction there. The verifier reads q by
+        slot and draws a correction from the positive part of p - q."""
 
         state = self._check_logits(logits, shard)
 
@@ -1017,7 +972,7 @@ class SonicSamplingBackend(SamplingBackend):
             enable_pdl=pdl_enabled(),
             shard=None if shard is None else self._vocab_shard(shard),
             draft_probs=draft_probs,
-            reject_threshold=self.config.spec_reject_draft_prob_threshold,
+            reject_threshold=DRAFT_REJECT_THRESHOLD,
             candidate_drafts=self._candidate_drafts,
             query_start_loc=query_start_loc,
         )
@@ -1145,14 +1100,9 @@ class SonicSamplingBackend(SamplingBackend):
         token, 1..γ the drafts. sonic compares its per-position selection
         against ``drafted[s]`` at the same index, so we pass
         ``drafted = candidates[:, 1:]`` and read back ``drafted`` (the accepted
-        prefix + next token) with ``accept_length = accepted + 1``. Greedy and
-        stochastic rows resolve in one pipeline via per-row indicators; point
-        drafts use masked rejection (``draft_probabilities=None``).
-
-        ``n == 1`` is non-speculative decode (the runtime's unified sampling
-        rule): one token to draw, ``accept_length == 1``. Widths other than 1
-        and ``n_max`` are refused (``v_drafted`` is ``[max_bs, n_max]``). A
-        draft tree takes ``_verify_tree``.
+        prefix + next token) with ``accept_length = accepted + 1``. Every
+        multi-token chain reads recorded proposal probabilities. Width one
+        uses ordinary sampling. Trees require a recursive verifier.
 
         Args:
             logits_output: Target logits (full-width ``[bs * n, V]`` or
@@ -1171,9 +1121,7 @@ class SonicSamplingBackend(SamplingBackend):
         """
 
         if tree is not None:
-            if query_start_loc is not None:
-                raise ValueError("tree verification does not support packed queries")
-            return self._verify_tree(logits_output, sampling_info, candidates, tree)
+            raise ValueError("Sonic has no recursive tree rejection sampler")
 
         bs, n = candidates.shape
 
@@ -1213,6 +1161,16 @@ class SonicSamplingBackend(SamplingBackend):
 
         slot_mapping = sampling_info.req_pool_indices[:bs]
 
+        table = sampling_info.draft_probs
+        local_columns = None
+        if (
+            shard is not None
+            and table is not None
+            and table.ndim == 3
+            and table.shape[2] != self.vocab_size
+        ):
+            local_columns = shard.columns
+        self._validate_draft_probs(table, n, shard_columns=local_columns)
         # Native per-draft-position grammar: scatter then mask in-fused.
         if sampling_info.vocab_mask is not None:
 
@@ -1290,118 +1248,3 @@ class SonicSamplingBackend(SamplingBackend):
             self._write_logprob_outputs(logits_output, logits, sampling_info, predict)
 
         return predict, accept_lengths
-
-    def _fused_tree(
-        self,
-        logits: torch.Tensor,
-        slot_mapping: torch.Tensor,
-        offsets: torch.Tensor,
-        candidates: torch.Tensor,
-        parents: torch.Tensor,
-        depths: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """One tree verify over ``[bs * n, V]`` whole rows; returns ``(predict, accept_lengths)``, with the path in ``accepted_path``.
-
-        Every node row draws once (``sonic.tree_targets``) and the walk packs
-        the draws along the accepted path into predict (``verify_tree``); the
-        caller counts the emitted tokens once the ranks agree on them.
-        """
-
-        state = self._check_logits(logits, None)
-
-        bs, n = candidates.shape
-        rows = bs * n
-
-        slots = self._tree_slots[:rows]
-        slots.view(bs, n).copy_(slot_mapping[:, None])
-
-        tokens = candidates.to(torch.int32)
-        paths = sonic.tree_paths(tokens, parents, depths, self._tree_paths[:rows])
-        targets = sonic.tree_targets(
-            logits,
-            state,
-            slots,
-            offsets,
-            depths.view(-1),
-            paths,
-            self._tree_targets[:rows],
-            self.scratchpad[:rows],
-            pick(logits.shape[1], rows),
-            enable_pdl=pdl_enabled(),
-        )
-
-        predict, lengths = self._tree_outputs(bs, n)
-        # The walk writes predict along each path only; past it, valid ids for the logprob gather.
-        predict.zero_()
-        verify_tree(
-            predict,
-            lengths,
-            self.accepted_path(bs, n),
-            tokens,
-            parents,
-            targets.view(-1),
-        )
-
-        return predict, lengths
-
-    def _verify_tree(
-        self,
-        logits_output: LogitsProcessorOutput,
-        sampling_info: SamplingBatchInfo,
-        candidates: torch.Tensor,
-        tree: TreeVerifyBatch,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Accept each request's draft tree on the target's own draws (``_fused_tree``) and count what it emits.
-
-        Synthetic lengths force chains only, as on the greedy backend.
-        """
-
-        if not self.tree:
-            raise RuntimeError(
-                "SonicSamplingBackend verifies draft trees only when built with "
-                "SamplingBackendConfig.draft_tree, which allocates their buffers"
-            )
-
-        bs, n = candidates.shape
-
-        logits = logits_output.next_token_logits
-        if logits_output.vocab_shard is not None:
-            logits = logits_output.vocab_shard.full_logits()
-
-        slot_mapping = sampling_info.req_pool_indices[:bs]
-        predict, accept_lengths = self._fused_tree(
-            logits,
-            slot_mapping,
-            self._prepare_sampling_offsets(sampling_info),
-            candidates,
-            tree.parents,
-            tree.depths,
-        )
-
-        # Rank 0 wins on gathered rows (see sample()), and every rank then counts the same tokens.
-        if logits_output.vocab_shard is None:
-            self.maybe_broadcast(self._tree_pack)
-        # The fp32 scalars share these decode counts.
-        sonic.count_emitted(self.state, slot_mapping, predict, accept_lengths)
-
-        if self.config.enable_output_logprobs:
-
-            # predict is packed along the path; score it against the path's own rows.
-            path_logits = logits.index_select(
-                0, accepted_path_rows(self.accepted_path(bs, n))
-            )
-            self._write_logprob_outputs(
-                logits_output, path_logits, sampling_info, predict
-            )
-
-        return predict, accept_lengths
-
-    def _tree_outputs(self, bs: int, n: int) -> tuple[torch.Tensor, torch.Tensor]:
-        """The tree verify's ``[bs * n]`` predict and ``[bs]`` lengths in ``_tree_pack``."""
-        rows = self._tree_rows
-        return self._tree_pack[: bs * n], self._tree_pack[2 * rows : 2 * rows + bs]
-
-    @override
-    def accepted_path(self, bs: int, num_nodes: int) -> torch.Tensor:
-        rows = self._tree_rows
-        return self._tree_pack[rows : rows + bs * num_nodes].view(bs, num_nodes)

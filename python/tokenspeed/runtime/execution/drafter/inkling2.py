@@ -40,6 +40,7 @@ from tokenspeed_kernel.ops.sampling.triton.vocab_parallel_argmax import (
 )
 from torch import nn
 
+from tokenspeed.runtime.distributed.comm_ops import all_gather
 from tokenspeed.runtime.execution.context import ForwardContext
 from tokenspeed.runtime.execution.drafter.dflash import DFlash
 from tokenspeed.runtime.execution.forward_step import get_is_cuda_graph_phase
@@ -70,8 +71,7 @@ class Inkling2DSpark(DFlash):
     spec_algorithm = "DSPARK"
     sample_from_anchor = False
     uses_shared_context_projection = False
-    # Its recurrent proposal is greedy: it does not sample from or record a q.
-    supports_speculative_sampling = False
+    supports_speculative_sampling = True
 
     def _init_native_buffers(self) -> None:
         context_length = self.draft_model_runner.model_config.context_len
@@ -287,10 +287,11 @@ class Inkling2DSpark(DFlash):
         count = self.model.markov_head.vocab_count
         shard = base.shape[-1]
         logits_out = self._step_logits(shard)[: hidden.shape[0]]
-        state = self._dist_argmax_state
+        sampler = self.draft_sampler
+        state = self._dist_argmax_state if sampler is None else None
         rows = hidden.shape[0]
         keys = None
-        if state is None and logits_out.is_cuda:
+        if sampler is None and state is None and logits_out.is_cuda:
             # The step logits leave their block argmax keys; one gather of
             # those picks the global argmax, the largest logit's lowest
             # vocabulary id, as the gather of every shard's maximum does.
@@ -299,6 +300,18 @@ class Inkling2DSpark(DFlash):
             landing = self._step_keys_landing[: tp_size * rows]
 
         def sample(logits: torch.Tensor, step: int) -> torch.Tensor:
+            if sampler is not None:
+                # Remove per-rank alignment before concatenating global IDs.
+                # The recurrent head retains every draw until the final stack.
+                whole = logits[:, :shard]
+                if self.logits_processor.tp_size > 1:
+                    whole = all_gather(
+                        whole.contiguous(), self.logits_processor.tp_group, dim=1
+                    )
+                # Each recurrence consumes contiguous IDs and the final stack
+                # retains every step. A strided window column cannot serve both.
+                draw = next_tokens.new_empty(rows)
+                return sampler.propose(whole[:, : self.vocab_size], step=step, out=draw)
             if state is not None:
                 # Indices over the -inf-padded shards; the head maps them back to vocabulary ids.
                 return distributed_argmax(state, logits)[1]

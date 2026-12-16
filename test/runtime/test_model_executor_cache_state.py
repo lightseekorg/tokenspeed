@@ -461,6 +461,7 @@ def test_input_allocation_covers_decode(
         device="cpu",
         max_num_seqs=160,
         enable_memory_saver=False,
+        full_vocab_top_k=0,
         data_parallel_size=dp_size,
         chunked_prefill_size=prefill_tokens,
         output_length=width,

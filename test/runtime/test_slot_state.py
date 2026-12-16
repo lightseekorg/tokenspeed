@@ -245,10 +245,8 @@ def _dsa(pool, *, is_draft: bool) -> DSABackend:
 def _sampling_backend(cls) -> SamplingBackend:
     """A sampling backend over the test pool geometry, on the CPU."""
     sonic = cls is SonicSamplingBackend
-    draft_probs = cls is not GreedySamplingBackend
     config = SamplingBackendConfig(
         synthetic_acceptance_length=None,
-        enable_speculative_sampling=draft_probs,
         sampling_stream="batch",
         logprob_order="torch",
         max_bs=MAX_BS,
@@ -405,9 +403,37 @@ def test_runtime_states_image_whether_the_candidates_are_real(candidates_real):
     assert torch.equal(states.future_input_map[7], states.future_input_map[3])
 
 
+@pytest.mark.parametrize("retract_before_first_forward", [False, True])
+def test_mtp_new_admission_cannot_inherit_a_stash(retract_before_first_forward):
+    states = _runtime_states(draft_probs=False, trees=False, history=False)
+    drafter = _mtp(states)
+    drafter.prepare_request_state([11, 12], [1, 2], num_extends=2)
+    for slot in (1, 2):
+        ids, hidden = drafter.slot_state_rows(slot)
+        ids.fill_(41)
+        hidden.fill_(3)
+    slot = 1
+    if retract_before_first_forward:
+        image = torch.empty(drafter.slot_state_bytes(), dtype=torch.uint8)
+        drafter.export_slot_state(1, image, None, admission_id=13)
+        drafter.import_slot_state(5, image, None, admission_id=13)
+        slot = 5
+    drafter.prepare_request_state([13, 12], [slot, 2], num_extends=0)
+    ids, hidden = drafter.slot_state_rows(slot)
+    assert (ids == -1).all() and not hidden.any()
+    ids, hidden = drafter.slot_state_rows(2)
+    assert (ids == 41).all() and (hidden == 3).all()
+
+
 def test_mtp_stash_round_trip():
     states = _runtime_states(draft_probs=False, trees=False, history=False)
-    _round_trip(_mtp(states), src_slot=1, dst_slot=5)
+    drafter = _mtp(states)
+    drafter.prepare_request_state([RESTORED], [1], num_extends=1)
+    _round_trip(drafter, src_slot=1, dst_slot=5)
+    saved = [x.clone() for x in drafter.slot_state_rows(5)]
+    drafter.prepare_request_state([RESTORED], [5], num_extends=0)
+    for actual, expected in zip(drafter.slot_state_rows(5), saved, strict=True):
+        assert torch.equal(actual, expected)
 
 
 def test_eagle_history_frontier_round_trip():
@@ -560,6 +586,7 @@ def test_model_executor_lists_every_owner_once_and_the_layout_is_fixed():
     executor.attn_backend = _inkling()
     leaf = executor.attn_backend.child_backends()[0]
     executor.drafter = _mtp(states)
+    executor.drafter.prepare_request_state([2], [2], num_extends=1)
     executor.sampling_backend = _sampling_backend(FlashInferFullSamplingBackend)
     # A shared draft tree is listed once; a distinct one adds its own nodes.
     executor.draft_attn_backend = executor.attn_backend

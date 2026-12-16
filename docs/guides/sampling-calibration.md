@@ -229,9 +229,8 @@ To exercise multi-token verification without draft weights:
    engine configuration.
 2. Run `gsm8k` with more than one output token per request.
 
-`DUMMY` proposes deterministic candidates and uses real target-only rejection;
-it does not support `--enable-speculative-sampling` with recorded draft
-probabilities. Keep both acceptance overrides disabled. One-token `prefill`
+`DUMMY` records a one-hot proposal for each deterministic candidate.
+Keep both acceptance overrides disabled. One-token `prefill`
 runs do not exercise speculative verification. Large-vocabulary `DUMMY`
 proposals usually reject, so inspect `spec_verify_ct` and `accept_draft_tokens` in the raw
 completions and use controlled verifier tests for acceptance and bonus coverage.

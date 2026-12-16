@@ -20,13 +20,12 @@
 
 """sonic verifies drafts sampled from a recorded q by the draft-probability rule.
 
-Under ``--enable-speculative-sampling`` the drafter samples each draft from its
+The drafter samples each draft from its
 own distribution q and records it (``draft_probs``). Verify accepts a draft x
 with probability ``min(1, p(x) / q(x))`` and otherwise draws from
 ``max(p - q, 0)``, so the emitted token still follows the target p, and a
-draft is accepted with probability ``sum(min(p, q))``. A slot with no recorded
-proposal (the sentinel above ``spec_reject_draft_prob_threshold``) rejects its
-draft and draws from p.
+draft is accepted with probability ``sum(min(p, q))``. The backend also exercises
+sentinel rows directly. The executor rejects missing proposals on live rows.
 """
 
 from __future__ import annotations
@@ -84,7 +83,6 @@ def _backend(speculative_sampling: bool = True) -> SonicSamplingBackend:
     return SonicSamplingBackend(
         SamplingBackendConfig(
             synthetic_acceptance_length=None,
-            enable_speculative_sampling=speculative_sampling,
             sampling_stream="batch",
             logprob_order="torch",
             max_bs=BS,
@@ -92,7 +90,6 @@ def _backend(speculative_sampling: bool = True) -> SonicSamplingBackend:
             max_req_pool_size=POOL,
             vocab_size=VOCAB,
             device="cuda",
-            spec_reject_draft_prob_threshold=THRESHOLD,
             enable_packed_verify=False,
         )
     )
@@ -292,7 +289,6 @@ def test_sonic_dspark_markov_proposals_and_cuda_graph_zero_jit(vocab: int):
     backend = SonicSamplingBackend(
         SamplingBackendConfig(
             synthetic_acceptance_length=None,
-            enable_speculative_sampling=True,
             sampling_stream="batch",
             logprob_order="torch",
             enable_packed_verify=False,
@@ -301,7 +297,6 @@ def test_sonic_dspark_markov_proposals_and_cuda_graph_zero_jit(vocab: int):
             max_req_pool_size=POOL,
             vocab_size=vocab,
             device="cuda",
-            spec_reject_draft_prob_threshold=THRESHOLD,
         )
     )
     specs = [

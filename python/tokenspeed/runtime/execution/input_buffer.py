@@ -135,6 +135,7 @@ class InputBuffers:
             )
             self.seq_lens_buf = torch.ones((max_bs,), dtype=torch.int32)
             self.force_single_token_verify_buf = torch.zeros(max_bs, dtype=torch.bool)
+            self.invalid_drafts_buf = torch.zeros(max_bs, dtype=torch.bool)
             self.extend_prefix_lens_buf = torch.zeros(max_bs, dtype=torch.int32)
             self.extend_seq_lens_buf = torch.zeros(max_bs, dtype=torch.int32)
             # Each extend row's whole prompt: the sampling epilogue stops a
@@ -802,7 +803,7 @@ class InputBuffers:
         *,
         ngram_inputs: NGramInputs | None,
         raw_ids: torch.Tensor | None = None,
-    ) -> None:
+    ) -> torch.Tensor | None:
         """The inputs the previous draft round writes (decode ids, n-gram
         inputs), after ``fill_input_buffers`` and once that round completes."""
         batch_size = len(forward_op.request_ids)
@@ -810,6 +811,21 @@ class InputBuffers:
         req_pool_indices_device = self.req_pool_indices_buf[:batch_size]
 
         target = self.input_ids_buf if raw_ids is None else raw_ids
+        anchor_mismatch = None
+        ready = None
+        force_single = self.force_single_token_verify_buf[num_extends:batch_size]
+        if num_extends < batch_size and runtime_states.future_input_map.shape[1] > 1:
+            self.force_single_token_verify_buf.zero_()
+            if runtime_states.draft_sample_ids is not None:
+                self.invalid_drafts_buf.zero_()
+                ready = runtime_states.spec_candidates_ready.index_select(
+                    0, req_pool_indices_device[num_extends:]
+                )
+                if runtime_states.context_only_prefill:
+                    fresh = runtime_states.context_bootstrap_rows(
+                        req_pool_indices_device[num_extends:]
+                    )
+                    force_single.copy_(~ready & fresh)
 
         def write_decode_input_ids(
             decode_req_pool_indices: torch.Tensor,
@@ -818,6 +834,7 @@ class InputBuffers:
             expected_count: int,
             context: str,
         ) -> None:
+            nonlocal anchor_mismatch
             if len(decode_input_ids) != expected_count:
                 raise RuntimeError(
                     f"{context} decode_input_ids length mismatch: "
@@ -844,13 +861,20 @@ class InputBuffers:
             # dummy token in model inputs and force the verifier to consume
             # only the first target token for those rows.
             width = runtime_states.future_input_map.shape[1]
-            candidates_ready = runtime_states.spec_candidates_ready[
-                decode_req_pool_indices
-            ]
-            force_single_token = mask.squeeze(1) & ~candidates_ready
+            if ready is not None:
+                candidates_ready = ready
+                force_single_token = force_single
+                anchor_mismatch = (mask & (ids != first_slot)).squeeze(
+                    1
+                ) & candidates_ready
+            else:
+                candidates_ready = runtime_states.spec_candidates_ready[
+                    decode_req_pool_indices
+                ]
+                force_single_token = mask.squeeze(1) & ~candidates_ready
             if width > 1:
                 tail = runtime_states.future_input_map[decode_req_pool_indices, 1:]
-                dummy_tail = ids.expand(-1, width - 1)
+                dummy_tail = torch.where(mask, ids, first_slot).expand(-1, width - 1)
                 runtime_states.future_input_map[decode_req_pool_indices, 1:] = (
                     torch.where(force_single_token.unsqueeze(1), dummy_tail, tail)
                 )
@@ -921,18 +945,25 @@ class InputBuffers:
             )
 
         width = runtime_states.future_input_map.shape[1]
-        if (
-            num_extends < batch_size
-            and width > 1
-            and runtime_states.vocab_size < runtime_states.input_vocab_size
-        ):
+        invalid = None
+        if num_extends < batch_size and width > 1:
             # Only draft columns index output probabilities. Column 0 may be
             # an explicit input-only token, as may any token in the prompt.
-            prefill_tokens = sum(forward_op.input_lengths[:num_extends])
+            slots = req_pool_indices_device[num_extends:]
+            prefill_tokens = total_tokens - slots.numel() * width
             candidates = target[prefill_tokens:total_tokens].view(-1, width)[:, 1:]
+            if ready is not None:
+                invalid = ~ready | runtime_states.invalid_draft_rows(slots, candidates)
+                if anchor_mismatch is not None:
+                    invalid |= anchor_mismatch
+                invalid &= ~force_single
+                invalid &= ~runtime_states.stopped.index_select(0, slots)
+                # Consume the record once, before the next round can publish.
+                runtime_states.consume_draft_samples(slots)
             # Preserve the verifier's defensive output bound even when the
             # embedding admits a larger input-only token range.
-            candidates.clamp_(0, runtime_states.vocab_size - 1)
+            if runtime_states.vocab_size < runtime_states.input_vocab_size:
+                candidates.clamp_(0, runtime_states.vocab_size - 1)
 
         # Defensive clamp of the target-model IDs into the valid vocab range.
         # Decode IDs come from future_input_map, written by the previous
@@ -948,6 +979,17 @@ class InputBuffers:
         )
         if raw_ids is None:
             self.input_ids_buf[:total_tokens].clamp_(0, vocab_size - 1)
+        return invalid
+
+    def isolate_invalid_drafts(self, invalid: torch.Tensor, num_extends: int) -> None:
+        """Keep one device step for scheduler progress. Host discards failed rows."""
+        rows = slice(num_extends, num_extends + invalid.numel())
+        self.invalid_drafts_buf[rows].copy_(invalid)
+        self.force_single_token_verify_buf[rows] |= invalid
+
+    def verify_slots(self, slots: torch.Tensor) -> torch.Tensor:
+        """Read the reserved slot for failed rows without changing request ownership."""
+        return slots.masked_fill(self.invalid_drafts_buf[: slots.numel()], 0)
 
     def fill_dummy_decode_buffers(self, batch_size: int, total_tokens: int):
         """Prepare padded decode graph inputs for a rank with no real tokens."""
@@ -989,6 +1031,8 @@ class InputBuffers:
             self.mrope_positions_buf[:, :total_tokens].zero_()
         self.reset_row_slots()
         if batch_size > 0:
+            self.force_single_token_verify_buf[:batch_size].zero_()
+            self.invalid_drafts_buf[:batch_size].zero_()
             self.input_lengths_buf[:batch_size].zero_()
             self.state_write_req_pool_indices_buf[:batch_size].fill_(
                 self.state_write_padding_pool_index

@@ -514,7 +514,7 @@ class LogitsProcessor(nn.Module):
         parallelism the fused path reduces the argmax across the vocab shards
         and hands back the local shard's logits, which only a greedy proposal
         can live with. A consumer that samples from the draft distribution
-        (``--enable-speculative-sampling``) calls this once after construction
+        calls this once after construction
         and before the first forward; the ordinary vocab all-gather then runs
         on every draft step. This also disables cross-DP sharded argmax,
         so the head returns each DP group's full-vocabulary rows.

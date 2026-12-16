@@ -393,6 +393,7 @@ struct HostConfig {
     limits: IngressLimits,
     stream_interval: i64,
     spec_num_tokens: Option<usize>,
+    require_remote_draft_probs: bool,
     ngram_context_len: usize,
     request_token_history: bool,
     request_token_history_lookback: Option<usize>,
@@ -700,6 +701,7 @@ impl HostConfig {
             },
             stream_interval: config.getattr("stream_interval")?.extract()?,
             spec_num_tokens: config.getattr("spec_num_tokens")?.extract()?,
+            require_remote_draft_probs: config.getattr("require_remote_draft_probs")?.extract()?,
             ngram_context_len: config.getattr("ngram_context_len")?.extract()?,
             request_token_history: config.getattr("request_token_history")?.extract()?,
             request_token_history_lookback: config
@@ -1152,6 +1154,9 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
     let loop_config = LoopConfig {
         in_flight_depth: config.in_flight_depth,
         limits: config.limits,
+        required_draft_width: config
+            .spec_num_tokens
+            .filter(|&width| config.require_remote_draft_probs && width > 1),
         kv_total_pages: config.kv_total_pages,
         kv_token_capacity: config.kv_token_capacity,
         ngram_context_len: config.ngram_context_len,

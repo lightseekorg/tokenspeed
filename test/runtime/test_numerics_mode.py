@@ -1102,7 +1102,6 @@ class TestDraftForwardBatchInvariantFlag:
             speculative_algorithm="DFLASH",
             speculative_draft_model_path="draft",
             sampling_backend="flashinfer",
-            enable_speculative_sampling=True,
         )
         options.update(overrides)
         return ServerArgs(**options)

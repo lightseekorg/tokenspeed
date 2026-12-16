@@ -568,7 +568,8 @@ def test_idle_graph_grammar_adds_an_identity_batch():
     ]
 
 
-def test_drafter_future_inputs_keep_original_request_rows():
+@pytest.mark.parametrize("proposes_on_prefill", [False, True])
+def test_drafter_future_inputs_keep_original_request_rows(proposes_on_prefill):
     import contextlib
 
     from tokenspeed.runtime.execution.types import ForwardLogprobs
@@ -599,6 +600,7 @@ def test_drafter_future_inputs_keep_original_request_rows():
         attn_backend=CachePoolBinding(),
         device_module=SimpleNamespace(current_stream=lambda: None),
         drafter=SimpleNamespace(
+            proposes_on_prefill=proposes_on_prefill,
             prepare_target_forward=lambda ctx: None,
             target_forward_context=lambda ctx: contextlib.nullcontext(),
             rewrite_verify_outputs=lambda ctx, output_tokens, accept_lengths: None,
@@ -640,9 +642,9 @@ def test_drafter_future_inputs_keep_original_request_rows():
         [11, 12, 13],
         [21, 22, 23],
     ]
-    # The rows the drafter wrote now hold real candidates; the skipped row
-    # (its request produced no output) is not marked.
-    assert sorted(drafted) == [1, 4, 5]
+    # Only a proposing prefill publishes candidates alongside its anchor.
+    # The unfinished chunk in slot 2 never publishes a window.
+    assert sorted(drafted) == ([1, 4, 5] if proposes_on_prefill else [1, 5])
 
 
 @pytest.mark.parametrize(

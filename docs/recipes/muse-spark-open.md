@@ -84,7 +84,7 @@ else in BF16. With MoE TP8 and EP1, TokenSpeed shards every expert over its
 intermediate dimension, so each GPU holds all 256 experts and no tokens are
 dispatched between GPUs. This configuration adds the DFlash2 draft and an FP8
 KV cache. The draft proposes seven tokens per step, and
-`--enable-speculative-sampling` verifies them by rejection sampling, so sampled
+the verifier applies rejection sampling to the recorded proposals, so sampled
 requests keep the target model's output distribution.
 
 ### MXFP4 context, draft, and memory behavior

@@ -33,6 +33,7 @@ from __future__ import annotations
 import importlib.util
 import os
 import sys
+from test.runtime.sampling.proposal_fixtures import point_proposals
 
 import pytest
 import torch
@@ -106,7 +107,6 @@ GRAMMAR_REQUEST = 7
 def _config(**overrides) -> SamplingBackendConfig:
     fields = dict(
         synthetic_acceptance_length=None,
-        enable_speculative_sampling=False,
         sampling_stream="batch",
         logprob_order="torch",
         enable_packed_verify=False,
@@ -277,9 +277,9 @@ def test_verify_on_shards_matches_whole_rows(monkeypatch, dtype) -> None:
         ):
             group.backend, group.slots = backend, _prepare(backend, N)
             group.drafted = backend.v_drafted[:BS]
-            predict, accept = backend.verify(
-                output, _info(group.slots, _mask(rows, N)), candidates, tree=None
-            )
+            info = _info(group.slots, _mask(rows, N))
+            info.draft_probs = point_proposals(group.slots, candidates, POOL, VOCAB)
+            predict, accept = backend.verify(output, info, candidates, tree=None)
             results.append((predict.clone(), accept.clone()))
         assert torch.equal(results[1][0], results[0][0]), step
         assert torch.equal(results[1][1], results[0][1]), step
@@ -337,6 +337,7 @@ def test_sharded_launches_compile_nothing_after_warm_up(monkeypatch, dtype) -> N
     shifted = torch.cat([slots[:1], slots])[1:]
     offsets = torch.zeros(POOL + 1, dtype=torch.int64, device="cuda")
     drafts = torch.zeros((BS, N), dtype=torch.int32, device="cuda")
+    table = point_proposals(slots, drafts, POOL, VOCAB)
     kernels = (
         prologue.bitpacked_reduction_kernel,
         prologue.whole_reduction_kernel,
@@ -357,6 +358,7 @@ def test_sharded_launches_compile_nothing_after_warm_up(monkeypatch, dtype) -> N
                     offsets,
                     drafts[:bs],
                     shard=shard,
+                    draft_probs=table,
                 )
 
 

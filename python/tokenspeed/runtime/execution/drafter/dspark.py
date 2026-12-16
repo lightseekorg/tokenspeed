@@ -17,8 +17,7 @@
 
 """Static DSpark drafter.
 
-Static Markov head and fixed verify window (verify-all). Greedy by default;
---enable-speculative-sampling samples each Markov step through the shared
+Static Markov head and fixed verify window. Each Markov step uses the shared
 sampler, on this rank's vocabulary shard when the sampled rows stay sharded.
 No confidence head / SPS-STS / ragged verify.
 """

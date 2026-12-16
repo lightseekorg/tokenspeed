@@ -39,12 +39,10 @@ from tokenspeed_kernel.ops.sampling.cute_dsl import (
 from typing_extensions import override
 
 from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
-from tokenspeed.runtime.distributed.comm_backend.registry import get_global_backend
 from tokenspeed.runtime.distributed.comm_manager import dp_group_row_counts
 from tokenspeed.runtime.distributed.comm_ops import (
     all_gather,
     all_gather_single,
-    token_all_gather_rows,
 )
 from tokenspeed.runtime.execution.breakable_cuda_graph import (
     BreakableCapture,
@@ -102,7 +100,6 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.execution.runtime_states import RuntimeStates
     from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
     from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
-    from tokenspeed.runtime.sampling.backends.base import SamplingBackend
 
 from tokenspeed_kernel.ops.dflash import ascend as _npu_dflash_ops
 
@@ -299,49 +296,6 @@ class DFlash(BaseDrafter):
         self._block_graph_pool: Any | None = None
         self._block_graph_handoffs: dict[HandoffSlot, torch.Tensor] = {}
         self._block_graph_engaged = False
-
-    @override
-    def bind_sampling_backend(self, sampling_backend: SamplingBackend) -> None:
-        """Arm sampled block drafting under --enable-speculative-sampling.
-
-        Base DFLASH then samples each block row from ``softmax(logits / T)``
-        and records the dense q, as the step drafters do; DFlash2 samples its
-        walk (sparse q, see its override) and DSpark its Markov steps.
-
-        Args:
-            sampling_backend: The executor's verifier.
-
-        Raises:
-            ValueError: The flag is on and this drafter proposes greedily, or
-                a DFLASH drafter's verifier does not read the q it records.
-        """
-        if sampling_backend.config.enable_speculative_sampling:
-            if not self.supports_speculative_sampling:
-                raise ValueError(
-                    "--enable-speculative-sampling is not supported by "
-                    f"{type(self).__name__}: it proposes a whole block greedily"
-                )
-            # ServerArgs admits both DFLASH pairings: it validates flags, and
-            # which draft this is follows from the loaded checkpoint. The
-            # pairing is therefore checked here, against the drafter built for
-            # it, rather than guessed from the draft's config.
-            if (
-                self.spec_algorithm == "DFLASH"
-                and sampling_backend.reads_sparse_draft_q()
-                != self.records_sparse_draft_q
-            ):
-                kind = "sparse" if self.records_sparse_draft_q else "dense"
-                raise ValueError(
-                    f"{type(self).__name__} records a {kind} draft q that "
-                    f"{type(sampling_backend).__name__} does not read: a "
-                    "DFlash2 draft needs --sampling-backend triton, and a base "
-                    "DFLASH draft or a Domino corrector flashinfer, "
-                    "flashinfer_full or sonic, unless "
-                    "--speculative-rejection-sample-method block, under which "
-                    "every DFLASH draft records a dense q"
-                )
-        # A no-op unless the executor allocated draft_probs (base DFLASH, DSpark).
-        super().bind_sampling_backend(sampling_backend)
 
     @override
     def require_full_draft_logits(self) -> None:
@@ -797,17 +751,6 @@ class DFlash(BaseDrafter):
                 torch.empty(capacity, dtype=max_dtype, device=device),
                 torch.empty(capacity, dtype=ids_dtype, device=device),
             )
-
-    def _greedy_sample_from_vocab_parallel_head(
-        self,
-        hidden_states: torch.Tensor,
-        out: torch.Tensor | None = None,
-        *,
-        base_logits: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        return self._greedy_argmax_vocab_parallel(
-            hidden_states, out=out, base_logits=base_logits
-        )
 
     def _greedy_argmax_vocab_parallel(
         self,
@@ -1815,58 +1758,40 @@ class DFlash(BaseDrafter):
             )
         processor = self.logits_processor
         group = processor.tp_group
-        rows, positions, hidden = draft_hidden.shape
+        rows, _, hidden = draft_hidden.shape
         counts = dp_group_row_counts(
             base_ctx.global_bs, group, group[processor.tp_rank], rows
         )
         total = sum(counts)
         if total == 0:
             return next_tokens
-        if self.draft_sampler is not None:
-            first_query = 0 if self.sample_from_anchor else 1
-            proposal_hidden = draft_hidden[:, first_query:, :]
-            proposal_positions = proposal_hidden.shape[1]
-            metadata = LogitsMetadata(
-                forward_mode=ForwardMode.DECODE,
-                query_shard=None,
-                all_decode_or_idle=True,
-                global_num_tokens=[
-                    count * proposal_positions for count in base_ctx.global_bs
-                ],
-            )
-            logits = self.logits_processor._get_logits(
-                proposal_hidden.transpose(0, 1).reshape(
-                    rows * proposal_positions, hidden
-                ),
-                self.lm_head,
-                metadata,
-                require_full_vocab=True,
-            )
-            if rows == 0:
-                return next_tokens
-            return self._sample_block(
-                draft_hidden,
-                block_ids,
-                next_tokens,
-                block_logits=logits.view(proposal_positions, rows, -1),
-            )
-        backend = get_global_backend()
-        gathered_hidden = token_all_gather_rows(
-            draft_hidden.view(rows * positions, hidden),
-            group,
-            [count * positions for count in counts],
-            backend=backend,
+        if self.draft_sampler is None:
+            raise RuntimeError("Shared drafting requires a bound proposal sampler")
+        first_query = 0 if self.sample_from_anchor else 1
+        proposal_hidden = draft_hidden[:, first_query:, :]
+        proposal_positions = proposal_hidden.shape[1]
+        metadata = LogitsMetadata(
+            forward_mode=ForwardMode.DECODE,
+            query_shard=None,
+            all_decode_or_idle=True,
+            global_num_tokens=[
+                count * proposal_positions for count in base_ctx.global_bs
+            ],
         )
-        gathered_ids = token_all_gather_rows(block_ids, group, counts, backend=backend)
-        gathered_tokens = next_tokens.new_empty((total, self.spec_num_tokens))
-        self._sample_block(
-            gathered_hidden.view(total, positions, hidden),
-            gathered_ids,
-            gathered_tokens,
+        logits = self.logits_processor._get_logits(
+            proposal_hidden.transpose(0, 1).reshape(rows * proposal_positions, hidden),
+            self.lm_head,
+            metadata,
+            require_full_vocab=True,
         )
-        start = sum(counts[: processor.tp_rank])
-        next_tokens.copy_(gathered_tokens[start : start + rows])
-        return next_tokens
+        if rows == 0:
+            return next_tokens
+        return self._sample_block(
+            draft_hidden,
+            block_ids,
+            next_tokens,
+            block_logits=logits.view(proposal_positions, rows, -1),
+        )
 
     @override
     def finish_idle_forward(self, ctx: ForwardContext) -> None:
@@ -1913,20 +1838,10 @@ class DFlash(BaseDrafter):
         """Sample the block draft tokens from the draft hidden states."""
         next_tokens[:, 0] = block_ids[:, 0]
         if self.draft_sampler is None:
-            projected = (
-                None
-                if block_logits is None
-                else block_logits.transpose(0, 1).reshape(-1, block_logits.shape[-1])
-            )
-            self._greedy_sample_from_vocab_parallel_head(
-                draft_hidden[:, 1:, :].reshape(-1, self.hidden_size),
-                out=next_tokens[:, 1:],
-                base_logits=projected,
-            )
-        else:
-            self._sample_block_from_q(
-                draft_hidden, self.draft_sampler, next_tokens, block_logits=block_logits
-            )
+            raise RuntimeError("DFLASH requires a bound proposal sampler")
+        self._sample_block_from_q(
+            draft_hidden, self.draft_sampler, next_tokens, block_logits=block_logits
+        )
         next_tokens.clamp_(min=0)
         return next_tokens
 

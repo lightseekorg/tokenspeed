@@ -22,6 +22,7 @@
 
 from __future__ import annotations
 
+from test.runtime.sampling.proposal_fixtures import point_proposals
 from types import SimpleNamespace
 
 import pytest
@@ -38,7 +39,6 @@ def _backend(device: str) -> GreedySamplingBackend:
     return GreedySamplingBackend(
         SamplingBackendConfig(
             synthetic_acceptance_length=None,
-            enable_speculative_sampling=False,
             sampling_stream="batch",
             logprob_order="torch",
             max_bs=MAX_BS,
@@ -114,10 +114,15 @@ def test_verify_lands_all_three_outputs_in_the_pack(monkeypatch) -> None:
     logits = torch.full((bs * n, 64), -1.0, device="cuda")
     logits[torch.arange(bs * n), torch.arange(bs * n) + 10] = 5.0
     # Row 0's drafts match the target at every step; row 1's second draft does not.
-    candidates = torch.tensor([[7, 10, 11], [8, 13, 99]], device="cuda")
+    candidates = torch.tensor([[7, 10, 11], [8, 13, 9]], device="cuda")
+    slots = torch.arange(bs, device="cuda")
     predict, lengths = backend.verify(
-        SimpleNamespace(next_token_logits=logits),
-        SimpleNamespace(vocab_mask=None, req_pool_indices=None),
+        SimpleNamespace(next_token_logits=logits, next_token_ids=None),
+        SimpleNamespace(
+            vocab_mask=None,
+            req_pool_indices=slots,
+            draft_probs=point_proposals(slots, candidates, 8, 64),
+        ),
         candidates,
         tree=None,
     )

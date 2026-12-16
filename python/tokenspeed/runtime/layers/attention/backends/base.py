@@ -232,6 +232,11 @@ class CachePoolBinding:
         """The nodes this one composes (graph support, pointer walk, binding); leaves: ()."""
         return ()
 
+    def mask_draft_write_locations(self, missing: torch.Tensor) -> None:
+        """Route unavailable MTP history rows to the padding slot in every cache group."""
+        for backend in self.child_backends():
+            backend.mask_draft_write_locations(missing)
+
     def replay_retirement_enabled(self) -> bool:
         """Whether the host must order request-exit replay before cache reuse."""
         return any(

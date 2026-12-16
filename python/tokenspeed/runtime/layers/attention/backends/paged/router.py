@@ -1017,6 +1017,10 @@ class CacheGroupRouter(AttentionBackend):
         i = self._draft_history_index()
         return self.stacks.decode_locs[i, : bs * num_tokens]
 
+    def mask_draft_write_locations(self, missing: torch.Tensor) -> None:
+        # All published group views alias this stack, including index-K writers.
+        self.stacks.decode_locs[:, : missing.numel()].masked_fill_(missing[None, :], 0)
+
     def advance_draft_forward_metadata(self, seq_lens: torch.Tensor) -> None:
         """Eagle chain step: republish the leaves' seq_lens, in-graph.
 

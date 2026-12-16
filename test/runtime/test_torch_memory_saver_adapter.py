@@ -1259,7 +1259,6 @@ def _check_prefill_count_weights_on_cuda():
         vocab_size=512,
         device="cuda",
         synthetic_acceptance_length=None,
-        enable_speculative_sampling=False,
         sampling_stream="per-request",
         logprob_order="torch",
         enable_packed_verify=False,
@@ -2672,19 +2671,16 @@ def _check_sampled_drafting_on_cuda(sparse: bool):
     # Constructing a real verifier needs the sampling kernels' GPU libraries;
     # the bind path reads only these three members of it.
     executor.sampling_backend = SimpleNamespace(
-        config=SimpleNamespace(
-            enable_speculative_sampling=True, sampling_stream="batch"
-        ),
+        config=SimpleNamespace(sampling_stream="batch"),
         reads_sparse_draft_q=lambda: sparse,
         speculative_sampling_pools=lambda: pools,
     )
     executor._samples_from_vocab_shard = False
     executor._init_sampled_drafting(
         SimpleNamespace(
-            enable_speculative_sampling=True,
             spec_draft_tree=False,
+            prefill_only=False,
             spec_algo="DFLASH",
-            spec_reject_draft_prob_threshold=2.0,
         ),
         width,
     )
@@ -2907,7 +2903,6 @@ def _bind_sampled_dspark_drafter(saver, make_sampler, *, sampling_stream: str):
         sampler = make_sampler(
             SamplingBackendConfig(
                 synthetic_acceptance_length=None,
-                enable_speculative_sampling=True,
                 sampling_stream=sampling_stream,
                 logprob_order="torch",
                 enable_packed_verify=False,

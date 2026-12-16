@@ -67,7 +67,7 @@ exec ts serve \
     --speculative-draft-model-path "$DRAFT_MODEL_PATH" \
     --speculative-num-steps 5 --speculative-num-draft-tokens 6 --speculative-eagle-topk 1 \
     --drafter-attention-backend mha --sampling-backend flashinfer \
-    --enable-speculative-sampling --speculative-rejection-sample-method synthetic \
+    --speculative-rejection-sample-method synthetic \
     --synthetic-acceptance-length 3.671 \
     --disable-health-check --enable-log-request-stats \
     --enable-metrics --metrics-host 0.0.0.0 --metrics-port 8010 \

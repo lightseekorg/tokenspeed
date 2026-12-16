@@ -34,7 +34,7 @@ keeps:
   each.
 
 A greedy request takes each slot's best corrected candidate. Under
-``--enable-speculative-sampling`` a sampling request draws each slot's pick
+sampling, a request draws each slot's pick
 from ``softmax(scores / T)`` over the pool through the shared proposal
 sampler, which records that q as a whole-vocabulary row, zero off the pool,
 for block verification.
@@ -132,21 +132,7 @@ class DFlash2Domino(DFlash):
 
     @override
     def bind_sampling_backend(self, sampling_backend: SamplingBackend) -> None:
-        """Arm sampled picks under ``--enable-speculative-sampling``.
-
-        Raises:
-            ValueError: The verifier reads only a sparse q, or the dense q
-                would hold this rank's vocabulary columns instead of whole rows.
-        """
-        if (
-            sampling_backend.config.enable_speculative_sampling
-            and sampling_backend.reads_sparse_draft_q()
-        ):
-            raise ValueError(
-                "DFlash2Domino records a dense draft q: with --sampling-backend "
-                "triton, --enable-speculative-sampling needs "
-                "--speculative-rejection-sample-method block"
-            )
+        """Use whole-vocabulary rows containing only the candidate pool's mass."""
         super().bind_sampling_backend(sampling_backend)
         if self.draft_sampler is None:
             return

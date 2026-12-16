@@ -25,6 +25,7 @@ from __future__ import annotations
 import importlib.util
 import os
 import sys
+from test.runtime.sampling.proposal_fixtures import point_proposals
 
 import pytest
 import torch
@@ -110,7 +111,6 @@ def _make_backend(
     """Construct a CUDA SonicSamplingBackend for packed verification tests."""
     config = SamplingBackendConfig(
         synthetic_acceptance_length=synthetic_acceptance_length,
-        enable_speculative_sampling=False,
         sampling_stream="batch",
         logprob_order="torch",
         enable_output_logprobs=enable_output_logprobs,
@@ -282,6 +282,7 @@ def test_sonic_packed_verify_shortened_empty_grammar_and_logprobs(vocab):
     output = LogitsProcessorOutput(next_token_logits=logits.clone())
     info = SamplingBatchInfo(
         req_pool_indices=slots,
+        draft_probs=point_proposals(slots, candidates, POOL, vocab),
         valid_cache_lengths=offsets,
         vocab_size=vocab,
         vocab_mask=vocab_mask,
@@ -310,6 +311,7 @@ def test_sonic_packed_verify_shortened_empty_grammar_and_logprobs(vocab):
     zero_out = LogitsProcessorOutput(next_token_logits=logits[:0])
     zero_info = SamplingBatchInfo(
         req_pool_indices=slots,
+        draft_probs=point_proposals(slots, candidates, POOL, vocab),
         valid_cache_lengths=offsets,
         vocab_size=vocab,
         vocab_mask=vocab_mask[:0],
@@ -398,7 +400,6 @@ def test_sonic_packed_verify_rejects_unsupported_modes():
     vocab = 1024
     tree_cfg = SamplingBackendConfig(
         synthetic_acceptance_length=None,
-        enable_speculative_sampling=False,
         sampling_stream="batch",
         logprob_order="torch",
         draft_tree=True,
@@ -409,7 +410,9 @@ def test_sonic_packed_verify_rejects_unsupported_modes():
         vocab_size=vocab,
         device="cuda",
     )
-    tree_backend = SonicSamplingBackend(tree_cfg)
+    with pytest.raises(ValueError, match="recursive tree rejection"):
+        SonicSamplingBackend(tree_cfg)
+    tree_backend = _make_backend(vocab, max_bs=2)
     tree = TreeVerifyBatch(
         parents=torch.tensor(
             [[-1, 0, 0, 1], [-1, 0, 0, 1]], device="cuda", dtype=torch.int32
@@ -426,7 +429,7 @@ def test_sonic_packed_verify_rejects_unsupported_modes():
         device="cuda",
     )
     logits = torch.zeros((2 * MAX_N, vocab), dtype=torch.bfloat16, device="cuda")
-    with pytest.raises(ValueError, match="tree verification"):
+    with pytest.raises(ValueError, match="recursive tree rejection"):
         tree_backend.verify(
             LogitsProcessorOutput(next_token_logits=logits),
             info,
@@ -467,6 +470,7 @@ def test_sonic_packed_verify_cuda_graph_replay_and_no_compile():
     qsl_buf = torch.tensor([0, 4, 6, 7, 10], dtype=torch.int64, device="cuda")
     offsets_buf = torch.zeros((POOL + 1,), dtype=torch.int32, device="cuda")
     cap_info = SamplingBatchInfo(
+        draft_probs=point_proposals(req_buf, cand_buf, POOL, vocab),
         req_pool_indices=req_buf,
         valid_cache_lengths=offsets_buf,
         vocab_size=vocab,
@@ -528,6 +532,7 @@ def test_sonic_packed_verify_cuda_graph_replay_and_no_compile():
                 LogitsProcessorOutput(next_token_logits=live_logits.clone()),
                 SamplingBatchInfo(
                     req_pool_indices=slots_ref,
+                    draft_probs=point_proposals(slots_ref, candidates, POOL, vocab),
                     valid_cache_lengths=offsets,
                     vocab_size=vocab,
                     device="cuda",
@@ -543,6 +548,9 @@ def test_sonic_packed_verify_cuda_graph_replay_and_no_compile():
             backend.state.decode_counts.copy_(eager_counts)
             logits_buf.copy_(live_logits)
             cand_buf.copy_(candidates)
+            cap_info.draft_probs.copy_(
+                point_proposals(req_buf, candidates, POOL, vocab)
+            )
             offsets_buf.copy_(offsets)
             qsl_buf.copy_(qsl)
             graph.replay()

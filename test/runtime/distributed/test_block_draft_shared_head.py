@@ -175,7 +175,8 @@ def _worker(rank, rendezvous, runtime_kind):
         device=device,
     )
     for sampled in (False, True):
-        drafter.draft_sampler = sampler if sampled else None
+        drafter.draft_sampler = sampler
+        pools.top_k.fill_(vocab if sampled else 1)
         for counts in ([2, 1], [2, 0], [0, 2], [0, 0], [2, 2]):
             rows = counts[rank]
             queries = drafter.draft_query_width

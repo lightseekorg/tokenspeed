@@ -113,7 +113,6 @@ def _backend(world_size: int, vocab: int, device):
     return TritonSamplingBackend(
         SamplingBackendConfig(
             synthetic_acceptance_length=None,
-            enable_speculative_sampling=True,
             sampling_stream="batch",
             logprob_order="torch",
             enable_output_logprobs=True,

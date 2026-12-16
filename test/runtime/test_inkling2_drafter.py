@@ -252,6 +252,67 @@ def test_native_setup_borrows_normalized_embedding_and_head_before_drafting(tmp_
     assert not drafter._fused_kv_enabled
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@torch.inference_mode()
+def test_sample_recurrent_proposals_from_corrected_logits(tmp_path):
+    from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
+    from tokenspeed.runtime.sampling.backends.triton import TritonSamplingBackend
+    from tokenspeed.runtime.sampling.sampling_params import SamplingParams
+
+    drafter, _, _, _, _ = build_native_drafter(tmp_path, 3, "cuda", {}, 40)
+    backend = TritonSamplingBackend(
+        SamplingBackendConfig(
+            synthetic_acceptance_length=None,
+            sampling_stream="per-request",
+            logprob_order="torch",
+            enable_packed_verify=False,
+            max_bs=3,
+            max_req_pool_size=4,
+            max_draft_tokens_per_req=4,
+            vocab_size=60,
+            device="cuda",
+        )
+    )
+    states, ib = drafter.runtime_states, drafter.input_buffers
+    states.init_draft_probs(spec_num_tokens=4, reject_threshold=2.0)
+    drafter.bind_sampling_backend(backend)
+    params = [
+        SamplingParams(temperature=1.0, seed=42),
+        SamplingParams(temperature=0.0, seed=13),
+    ]
+    for sp in params:
+        sp.normalize(None)
+    backend.prepare_step([11, 22], [2, 1], params, 4)
+    slots = torch.tensor([2, 1], device="cuda")
+    ib.req_pool_indices_buf[:2].copy_(slots)
+    ib.state_write_req_pool_indices_buf[:2].copy_(slots)
+    accepted = torch.tensor([1, 4], device="cuda", dtype=torch.int32)
+    drafter.draft_sampler.prepare_round(accepted, num_extends=0)
+    gen = torch.Generator(device="cuda").manual_seed(17)
+    features = torch.randn(8, 96, generator=gen, device="cuda").bfloat16()
+    drafter._prepare_proposal_features(_context(2, 0, 8), features, accepted)
+    hidden = torch.randn(2, 4, 32, generator=gen, device="cuda").bfloat16()
+    blocks = torch.tensor(
+        [[1, 0, 0, 0], [2, 0, 0, 0]], dtype=torch.int32, device="cuda"
+    )
+    actual = drafter._sample_block(hidden, blocks, torch.empty_like(blocks))
+    rows = hidden[:, 1:]
+    oracle = _head_oracle(
+        drafter.model.markov_head,
+        drafter.model.compute_base_logits(rows),
+        actual[:, :-1],
+        rows,
+        drafter._proposal_features_buf[:2],
+    )[:, :, :60]
+    assert not states.invalid_draft_rows(slots, actual[:, 1:]).any()
+    torch.testing.assert_close(
+        states.draft_probs[2, :-1], oracle[0].float().softmax(-1), atol=1e-6, rtol=2e-4
+    )
+    assert torch.equal(
+        states.draft_probs[1, :-1], F.one_hot(oracle[1].argmax(-1), 60).float()
+    )
+
+
 # A count of 0 takes the batch's first row, as the packed-row clamp does.
 @pytest.mark.parametrize("accepted", [0, 1, 2, 3, 4])
 def test_recurrent_feature_uses_last_accepted_row_and_proposals_reset(

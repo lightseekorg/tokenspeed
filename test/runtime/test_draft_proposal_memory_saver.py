@@ -76,7 +76,6 @@ def _check_on_cuda():
     width, pool, vocab, rows = 8, 10, 32768, 4
     config = SamplingBackendConfig(
         synthetic_acceptance_length=None,
-        enable_speculative_sampling=True,
         sampling_stream="per-request",
         logprob_order="blockwise",
         enable_packed_verify=False,
@@ -149,6 +148,8 @@ def _check_on_cuda():
         sampler._round_offsets,
         sampler._gumbel_out,
         states.draft_probs,
+        states.draft_sample_ids,
+        buffers.invalid_drafts_buf,
         states.valid_cache_lengths,
         logits,
         accepted,
@@ -201,6 +202,7 @@ def _check_on_cuda():
             row.zero_()
     states.import_slot_state(7, state_image, current, admission_id=31)
     backend.import_slot_state(7, sample_image, current, admission_id=31)
+    assert torch.equal(states.draft_sample_ids[7].cpu(), expected)
     bind(7)
     graph.replay()
     assert torch.equal(output[0].cpu(), expected)
@@ -229,6 +231,49 @@ def _check_on_cuda():
     print(
         "CANONICAL_DRAFT_RELEASE_RESTORE_OK cycles=3 ordinary_bytes=0 relocated_slot=7"
     )
+    from test.runtime.test_dflash_pd_handoff import handoff_drafter, round_trip
+
+    with saver.named_region("runtime_states"):
+        drafter = handoff_drafter(states, buffers, backend)
+        hidden = torch.randn(
+            rows, width, drafter.hidden_size, dtype=torch.bfloat16, device="cuda"
+        )
+    expected_proposals = round_trip(drafter, backend, hidden)
+    persistent = [
+        hidden,
+        drafter.lm_head.weight,
+        drafter.next_tokens_buf,
+        states.draft_probs,
+        *_tensors(drafter.draft_sampler._sample_workspace),
+    ]
+    saved = [(t, t.data_ptr(), t.detach().cpu()) for t in persistent]
+    for _ in range(3):
+        torch.cuda.synchronize()
+        # Match the eager DeviceHandle release after the projection has drained.
+        torch._C._cuda_clearCublasWorkspaces()
+        gc.collect()
+        torch.cuda.empty_cache()
+        saver.pause(tag="cuda_graph")
+        saver.pause(tag="weights")
+        torch.cuda.empty_cache()
+        ordinary = sum(
+            s["total_size"]
+            for s in torch.cuda.memory_snapshot()
+            if s["device"] == torch.cuda.current_device()
+            and tuple(s["segment_pool_id"]) == (0, 0)
+        )
+        assert ordinary == 0, ordinary
+        saver.resume(tag="weights")
+        saver.resume(tag="cuda_graph")
+        for tensor, address, contents in saved:
+            assert tensor.data_ptr() == address
+            assert torch.equal(
+                tensor.detach().view(torch.uint8).cpu(), contents.view(torch.uint8)
+            )
+        actual = round_trip(drafter, backend, hidden)
+        for got, want in zip(actual, expected_proposals, strict=True):
+            assert torch.equal(got.view(torch.int32), want.view(torch.int32))
+    print("DFLASH_FULL_Q_RELEASE_RESUME_OK cycles=3 ordinary_bytes=0")
 
 
 def test_draft_proposal_release_resume_and_slot_restore():
