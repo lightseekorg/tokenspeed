@@ -206,6 +206,10 @@ class _BucketWorkspace(kimi_runtime.KimiWorkspace):
         self.ids = buffers.ids[:capacity]
         self._live = 0
 
+    def compute(self, weights: object) -> torch.Tensor:
+        """Dispatch and compute after all other streams have joined."""
+        return self._compute(weights, output=None)
+
 
 def prepare_kimi_mega_moe_weights(
     w13: torch.Tensor,
@@ -332,7 +336,7 @@ class KimiMegaMoERunner:
                 group, configs[capacity], fleets[capacity], kernel, buffers, quantizer
             )
             self.workspaces[capacity] = workspace
-            self.run(row, ids, scores, weights, capacity)
+            self.prepare_inputs(row, ids, scores, capacity, None).compute(weights)
             quantizer = workspace._quantizer
         torch.cuda.synchronize()
 
@@ -348,30 +352,27 @@ class KimiMegaMoERunner:
             workspace.scores[:tokens],
         )
 
-    def run(
+    def prepare_inputs(
         self,
         x: torch.Tensor,
         topk_ids: torch.Tensor,
         topk_weights: torch.Tensor,
-        weights: object,
         max_tokens: int,
-        live_requests: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """Run the routed experts of this rank's rows.
+        live_requests: torch.Tensor | None,
+    ) -> _BucketWorkspace:
+        """Stage local routes and quantize activations before EP dispatch.
 
         Args:
             x: BF16 ``[local_tokens, hidden]`` routed activations.
             topk_ids: ``[local_tokens, top_k]`` int32 global expert ids.
             topk_weights: ``[local_tokens, top_k]`` float32 routing weights.
-            weights: This rank's ``prepare_kimi_mega_moe_weights`` result.
             max_tokens: Largest local token count over all ranks this step;
                 every rank passes the same value.
             live_requests: Optional device int32 (live, padded) request pair.
                 None routes every staged row; a pair masks graph filler rows.
 
         Returns:
-            BF16 ``[local_tokens, hidden]``, a view of the workspace valid until
-            its next launch.
+            The prepared bucket. Consume it before staging another layer.
         """
         import cuda.bindings.driver as cuda
         import cutlass
@@ -417,10 +418,8 @@ class KimiMegaMoERunner:
                 cuda.CUstream(stream.cuda_stream),
             )
         x.record_stream(stream)
-        # Producers already wrote the routes. The public staging entry would
-        # copy them again and retain the forward's temporary input tensors.
         workspace._live = tokens
-        return workspace._compute(weights, output=None)
+        return workspace
 
 
 def _token_capacity(tokens: int) -> int:

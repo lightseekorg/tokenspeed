@@ -1047,6 +1047,13 @@ impl DataPlane for FakeDevice {
                     .zip(seeds.tokens.iter().cloned()),
             );
         }
+        if let Some(dp) = dispatch.dp {
+            assert_eq!(
+                dp.prompt_logprob_ranks.contains(&self.ep_rank),
+                dispatch.logprobs.is_some_and(|plan| plan.input.is_some()),
+                "the DP agreement must reflect this rank's current prompt chunk"
+            );
+        }
         if dispatch.dp.is_some_and(|dp| dp.idle_forward) {
             assert!(forward.is_none(), "an idle forward replaces the batch");
             *self.idle_forwards.lock().unwrap() += 1;
@@ -2176,7 +2183,6 @@ fn loop_config(in_flight_depth: usize, pipeline: bool, setup: &Setup) -> LoopCon
                 blockwise_logprob_order: false,
                 pipeline_parallel: pipeline,
                 disaggregated: pd.is_some(),
-                lm_head_tp_under_dp: false,
                 computes_prompt_logprobs: pd.is_none_or(|pd| pd.role != Role::Decode),
             },
         },
@@ -3820,7 +3826,12 @@ async fn run_all(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn prompt_logprobs_and_alternatives_reach_the_frontend() {
-    for (layout, depth) in [(Layout::Single, 0), (Layout::Single, 1), (Layout::Tp(2), 1)] {
+    for (layout, depth) in [
+        (Layout::Single, 0),
+        (Layout::Single, 1),
+        (Layout::Tp(2), 1),
+        (Layout::Dp(2), 1),
+    ] {
         let engine = start_ranks_with(
             layout,
             depth,
