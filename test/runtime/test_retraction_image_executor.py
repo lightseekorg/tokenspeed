@@ -268,6 +268,8 @@ def _build(
     write_stream = Mock(name="write_stream")
     load_stream = Mock(name="load_stream")
     lane_names = ("ordered", "pinned", "snapshot", "restore_l2", "restore_pool")
+    if l2_tier:
+        lane_names += ("load",)
     lanes = {name: Mock(name=f"{name}_lane") for name in lane_names}
     storages = iter(
         [
@@ -328,7 +330,6 @@ def _build(
         patch.object(
             executor_module, "HostTransferLane", side_effect=list(lanes.values())
         ),
-        patch.object(executor_module, "HostTransferWorkspace", side_effect=Mock),
         patch.object(executor_module, "LayerwiseLoadTracker", return_value=tracker),
     ):
         executor = HostCacheExecutor(
