@@ -129,7 +129,6 @@ class CpuConfig:
     max_model_len: int = 256
     max_req_input_len: int = 128
     multimodal: bool = False
-    lm_head_tp_under_dp: bool = False
     stream_interval: int = 1
     spec_num_tokens: object = None
     ngram_context_len: int = 0

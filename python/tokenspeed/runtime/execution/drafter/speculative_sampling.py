@@ -252,6 +252,7 @@ class DraftProposalSampler:
         step: int,
         bias: torch.Tensor | None = None,
         out: torch.Tensor | None = None,
+        next_embedding: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """Sample this step's draft tokens and record their distribution.
 
@@ -264,6 +265,7 @@ class DraftProposalSampler:
                 column ``step + 1`` and ``q`` in ``draft_probs[:, step]``.
             bias: Optional Markov correction added in the sampling kernel.
             out: Strided token destination; required as ``[bs, S]`` for a block.
+            next_embedding: Optional (table, destination) for the next Markov step.
 
         Returns:
             ``[bs]`` int32 draft-vocab token ids.
@@ -301,6 +303,7 @@ class DraftProposalSampler:
             inverse_vocab_map=self._inverse_vocab_map,
             bias=bias,
             out=self._gumbel_out[:bs] if out is None else out,
+            next_embedding=next_embedding,
         )
 
     def propose_vocab_shard(

@@ -2701,6 +2701,7 @@ class ModelExecutor:
                 global_num_tokens=dp_metadata.global_num_tokens,
                 global_bs=dp_metadata.global_batch_size,
                 global_num_decodes=dp_metadata.global_num_decodes,
+                prompt_logprob_ranks=dp_metadata.prompt_logprob_ranks,
                 all_decode_or_idle=dp_metadata.all_decode_or_idle,
             )
             sampling_info = SamplingBatchInfo(

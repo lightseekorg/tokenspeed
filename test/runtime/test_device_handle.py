@@ -2016,8 +2016,10 @@ class _SleepPool:
     def __init__(self, trace) -> None:
         self._trace = trace
         self.arena = _SleepArena(trace)
+        self.skipped_regions = []
 
-    def clear_kv_buffers(self) -> None:
+    def clear_kv_buffers(self, *, freshly_restored_host_regions=frozenset()) -> None:
+        self.skipped_regions.append(freshly_restored_host_regions)
         self._trace.append("clear_kv_buffers")
 
 
@@ -2328,6 +2330,32 @@ def test_ascend_weights_only_sleep_keeps_cache_pages_usable():
     finally:
         saver.resume()
     torch.testing.assert_close(weight.cpu(), torch.full((16,), 17))
+
+
+@pytest.mark.parametrize(
+    ("policy", "stale", "clear"),
+    [
+        ("cpu_backup", False, False),
+        ("cpu_backup", True, True),
+        ("discard", False, True),
+    ],
+)
+def test_ascend_kv_resume_keeps_fresh_host_regions(policy, stale, clear):
+    from tokenspeed.runtime.execution.ascend_memory_saver_device import (
+        AscendMemorySaverDeviceHandle,
+    )
+
+    executor = _SleepExecutor([])
+    handle = AscendMemorySaverDeviceHandle(
+        executor,
+        weight_memory=SimpleNamespace(policy=policy),
+        fence_l2_transfers_before_forward=False,
+    )
+    handle._stale_kv_backup = stale
+    restored = frozenset({"host-kv"})
+    handle._restore_kv_contents(freshly_restored_host_regions=restored)
+    assert executor.token_to_kv_pool.skipped_regions == ([restored] if clear else [])
+    assert not handle._stale_kv_backup
 
 
 def test_ascend_saver_forwards_replay_retirement():

@@ -447,7 +447,6 @@ fn round_loop_config(shape: &RoundShape, pages: usize) -> LoopConfig {
                 blockwise_logprob_order: false,
                 pipeline_parallel: false,
                 disaggregated: false,
-                lm_head_tp_under_dp: false,
                 computes_prompt_logprobs: true,
             },
         },

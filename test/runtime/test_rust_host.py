@@ -1492,7 +1492,7 @@ def test_a_data_parallel_forward_carries_every_ranks_batch(executor):
 
     pending = plane.execute(
         _plan_with_one_request("r1"),
-        ([3, 0], [1, 0], [1, 0], False),
+        ([3, 0], [1, 0], [1, 0], [], False),
         None,
         None,
         (None, 0),
@@ -1501,6 +1501,7 @@ def test_a_data_parallel_forward_carries_every_ranks_batch(executor):
 
     assert plane.complete(pending)[0] == [100]
     (metadata,) = executor.dp_metadata
+    assert not metadata.prompt_logprob_ranks
     assert metadata.global_num_tokens == [3, 0]
     assert metadata.global_forward_mode == [
         int(ForwardMode.EXTEND),
@@ -1518,7 +1519,7 @@ def test_an_idle_data_parallel_rank_runs_an_idle_forward(executor):
     assert (
         plane.execute(
             _plan_with_one_request("r1"),
-            ([0, 6], [0, 2], [0, 0], True),
+            ([0, 6], [0, 2], [0, 0], [], True),
             None,
             None,
             None,
@@ -1532,6 +1533,13 @@ def test_an_idle_data_parallel_rank_runs_an_idle_forward(executor):
     assert metadata.need_idle_forward
     assert metadata.global_num_decodes == [0, 2]
     assert metadata.all_decode_or_idle
+
+
+def test_frozen_rank_joins_prompt_scoring_for_an_active_peer(executor):
+    plane = _data_plane(DeviceHandle(executor, fence_l2_transfers_before_forward=False))
+    plane.idle_forward(([0, 6], [0, 1], [0, 1], [1]))
+    (metadata,) = executor.idle_forwards
+    assert metadata.prompt_logprob_ranks == {1}
 
 
 def test_a_plan_without_a_batch_runs_no_forward(executor):

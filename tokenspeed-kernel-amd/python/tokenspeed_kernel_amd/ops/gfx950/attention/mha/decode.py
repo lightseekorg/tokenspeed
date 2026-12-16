@@ -30,7 +30,7 @@ import torch
 from tokenspeed_kernel_amd._extern import (
     arithmetic_fence,
     extern_compile_options,
-    wait_vmem,
+    release_wait_vmem,
     wave_uniform_i32,
 )
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
@@ -702,7 +702,11 @@ class AttentionProgram:
         return cdna4.mfma(p, v, acc)
 
     @gluon.jit
-    def store_split(self, acc, l_i, m_i):
+    def store_split(self, acc, l_i, m_i, CACHE: gl.constexpr):
+        """Store this split's normalized partial and its LSE with the buffer
+        store cache modifier ``CACHE``: ".wt" (write-through) when the last
+        arriving split merges them in the same launch (``arrive``), "" when a
+        separate reduce launch reads them."""
         cfg = self.cfg
         offs_m = gl.arange(0, cfg.BLOCK_M, layout=gl.SliceLayout(1, cfg.store_layout))
         offs_d = gl.arange(0, cfg.HEAD_DIM, layout=gl.SliceLayout(0, cfg.store_layout))
@@ -730,8 +734,12 @@ class AttentionProgram:
         mid_lse_offsets = (
             tokens * cfg.NUM_Q_HEADS + q_heads
         ) * cfg.NUM_KV_SPLITS + self.split_id
-        cdna4.buffer_store(part_o, self.mid_o_ptr, mid_o_offsets, mask=valid[:, None])
-        cdna4.buffer_store(part_lse, self.mid_lse_ptr, mid_lse_offsets, mask=valid)
+        cdna4.buffer_store(
+            part_o, self.mid_o_ptr, mid_o_offsets, mask=valid[:, None], cache=CACHE
+        )
+        cdna4.buffer_store(
+            part_lse, self.mid_lse_ptr, mid_lse_offsets, mask=valid, cache=CACHE
+        )
 
     @gluon.jit
     def load_output_gate(self, gate_ptr, gate_stride):
@@ -860,20 +868,16 @@ class AttentionProgram:
         the row block and resets its counter to 0."""
         cfg = self.cfg
         counter_offset = self.split_counter_offset()
+        # Write-through partials and cache-bypassing merge loads: the count
+        # is relaxed. Every wave waits for its own stores; with more than one
+        # wave the barrier orders all waves' waits before the one increment.
+        release_wait_vmem()
         if cfg.NUM_WARPS > 1:
-            # One thread performs the increment, and its release waits only
-            # for its own wave's stores. So every wave runs s_waitcnt
-            # vmcnt(0), which waits until its stores have reached L2 (CDNA4
-            # ISA 4.4); S_BARRIER waits on no counter, so the barrier the
-            # compiler places before the acq_rel atomic then orders every
-            # wave's stores before the increment. The release then writes
-            # back the L2 cache (BUFFER_WBL2), which makes all of those stores
-            # visible to the other L2 caches.
-            wait_vmem()
+            gl.barrier()
         old = gl.atomic_add(
             counters_ptr + counter_offset,
             1,
-            sem="acq_rel",
+            sem="relaxed",
             scope="gpu",
         )
         return old
@@ -905,33 +909,28 @@ class AttentionProgram:
             dtype=gl.float32,
             layout=cfg.store_layout,
         )
-        # Each split's waves stored their partials before its acq_rel
-        # increment, so this split's increment orders the partial loads
-        # after all of them, and the loads can be ordinary cached loads;
-        # volatile loads would bypass the caches and slow the merge. Only
-        # the incrementing wave acquires, but its BUFFER_INV invalidates
-        # the CU's whole vector L1 cache, which all of the work-group's
-        # waves share, and the L2's non-coherently cached lines (CDNA4
-        # ISA 9.1.10.2, Table 52), and the barrier that
-        # broadcasts the old count orders their loads after it.
+        # Every split's partials landed in memory before its increment
+        # (arrive), and this split saw all increments, so loads past the
+        # caches (sc0 sc1) read them; a cached load could hit a stale L1 or
+        # L2 line, as the count acquires nothing.
         for split in range(0, cfg.NUM_KV_SPLITS):
             base = (
                 (tokens[:, None] * cfg.NUM_Q_HEADS + q_heads[:, None])
                 * cfg.NUM_KV_SPLITS
                 + split
             ) * cfg.HEAD_DIM + offs_d[None, :]
-            part_o = gl.load(
-                self.mid_o_ptr + base,
-                mask=valid[:, None],
-                other=0.0,
+            part_o = cdna4.buffer_load(
+                self.mid_o_ptr, base, mask=valid[:, None], other=0.0, cache=".cv"
             ).to(gl.float32)
             lse_offset = (
                 tokens * cfg.NUM_Q_HEADS + q_heads
             ) * cfg.NUM_KV_SPLITS + split
-            part_lse = gl.load(
-                self.mid_lse_ptr + lse_offset,
+            part_lse = cdna4.buffer_load(
+                self.mid_lse_ptr,
+                lse_offset,
                 mask=valid,
                 other=-float("inf"),
+                cache=".cv",
             ).to(gl.float32)
             next_m = maximum(final_m, part_lse)
             if cfg.CAUSAL_ROWS:
@@ -1358,7 +1357,7 @@ def gluon_mha_decode_gfx950(
         m_i, l_i, acc = stream_split_pipelined(
             program, q, m_i, l_i, acc, k_cache_ptr, v_cache_ptr, NUM_STAGES
         )
-    program.store_split(acc, l_i, m_i)
+    program.store_split(acc, l_i, m_i, CACHE="")
 
 
 @gluon.jit
@@ -1547,7 +1546,7 @@ def _mha_decode_sliding_split_atomic(
             program, q, m_i, l_i, acc, k_cache_ptr, v_cache_ptr, NUM_STAGES
         )
 
-    program.store_split(acc, l_i, m_i)
+    program.store_split(acc, l_i, m_i, CACHE=".wt")
     program.finalize_splits(
         out_ptr, sink_ptr, counters_ptr, HAS_SINK, gate, GATE_EPS, HAS_GATE
     )
@@ -1810,9 +1809,10 @@ def get_config(
         block_m, num_warps = _row_tile(max_seqlen_q, group_size)
     num_row_blocks = math.ceil(max_seqlen_q * group_size / block_m)
     if short_window:
-        # Each split work-group merges its partial through an atomic counter,
-        # which costs about as much as streaming two pages, so a split covers
-        # at least two pages and a window of 3 pages or fewer runs unsplit.
+        # A split covers at least two pages and a window of 3 pages or fewer
+        # runs unsplit. This was tuned when a split's merge (an acq_rel
+        # counter bump) cost about as much as streaming two pages; the merge
+        # is cheaper now, so the bound may be retuned.
         # Past 4 requests the grid is busier, so divide the splits by the
         # request's row blocks, keeping its work-group count near the
         # 4-request one.
