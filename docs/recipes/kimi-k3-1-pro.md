@@ -148,8 +148,9 @@ The following defaults, limits, and tuning options apply to the AMD launch:
 - A PD prefill server with layerwise KV transfer (the default
   `--disaggregation-layerwise-interval 1`) replays these graphs only with
   `--enable-layerwise-prefill-graph`. On MI355X with TP8 and KVP8, it cut
-  prefill steps of 800 to 2,048 new tokens by 23% to 48%, and it costs about
-  9% of the prefill server's KV cache. See
+  prefill steps of 800 to 2,048 new tokens by 23% to 48%. The graphs reserve
+  about 2.8 GB per GPU out of the KV cache, which was about 9% of a prefill
+  server's KV cache at `--gpu-memory-utilization 0.88`. See
   [Review DSA and MoE behavior](#review-dsa-and-moe-behavior).
 - `GPU_MAX_HW_QUEUES=2` gives each stream priority one hardware queue per
   compute pipe. With ROCm's default of 4, two queues share a pipe, so
