@@ -26,7 +26,9 @@ import functools
 from typing import Optional, Union
 
 import torch
-from tokenspeed_kernel.ops.sampling.triton.softmax import triton_large_vocab_softmax
+from tokenspeed_kernel.ops.sampling.triton.large_vocab_softmax import (
+    triton_large_vocab_softmax,
+)
 from tokenspeed_kernel.platform import pdl_enabled
 from tokenspeed_kernel.thirdparty.cuda._prebuilt import load_prebuilt_library
 from tokenspeed_kernel.workspace import persistent_workspace_region
@@ -82,8 +84,22 @@ def softmax(
         temp_val = 1.0 if temperature is None else float(temperature)
 
     output = torch.empty_like(logits, dtype=torch.float32) if out is None else out
-    workspace = _get_workspace(logits.device)
     if logits.shape[1] >= _LARGE_VOCAB_TRITON_THRESHOLD:
+        assert (
+            output.is_contiguous()
+            and output.dtype == torch.float32
+            and output.shape == logits.shape
+            and output.device == logits.device
+        ), (
+            f"softmax output must be contiguous fp32 matching {tuple(logits.shape)} "
+            f"on {logits.device}"
+        )
+        if skip_greedy_top_ks is not None:
+            assert (
+                skip_greedy_top_ks.is_contiguous()
+                and skip_greedy_top_ks.dtype == torch.int32
+                and skip_greedy_top_ks.device == logits.device
+            ), "skip_greedy_top_ks must be contiguous int32 on the logits device"
         return triton_large_vocab_softmax(
             logits,
             output,
@@ -91,8 +107,8 @@ def softmax(
             temp_val=float(temp_val),
             skip_greedy_top_ks=skip_greedy_top_ks,
             enable_pdl=enable_pdl,
-            workspace=workspace,
         )
+    workspace = _get_workspace(logits.device)
     _load_module().softmax(
         workspace,
         logits,
@@ -121,18 +137,7 @@ def softmax_batch_invariant(
 
     Return FP32 probabilities of shape ``[rows, vocab]`` on the logits device.
     """
-    rows, vocab = logits.shape
-    # The large-vocab two-pass Triton reduction and the small-vocab SMEM-cached
-    # CUDA kernel both reduce each row independently of batch size.
-    if vocab >= _LARGE_VOCAB_TRITON_THRESHOLD or rows <= 128 or vocab < 24576:
-        return softmax(logits, temperature=temperature, enable_pdl=enable_pdl)
-    output = torch.empty_like(logits, dtype=torch.float32)
-    for start in range(0, rows, 128):
-        tile = slice(start, start + 128)
-        softmax(
-            logits[tile],
-            temperature=temperature[tile],
-            enable_pdl=enable_pdl,
-            out=output[tile],
-        )
-    return output
+    # Both the large-vocab two-pass Triton path (>= 24,576 tokens) and the
+    # small-vocab SMEM-cached CUDA kernel reduce each row independently of
+    # batch size.
+    return softmax(logits, temperature=temperature, enable_pdl=enable_pdl)

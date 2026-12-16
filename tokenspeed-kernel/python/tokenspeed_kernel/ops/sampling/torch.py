@@ -36,17 +36,27 @@ from tokenspeed_kernel.signature import format_signatures
     priority=Priority.PORTABLE,
 )
 def torch_synthetic_targets(probs, lengths, slots, seeds, frontiers):
-    from tokenspeed_kernel.thirdparty.triton.vllm_gumbel import gumbel_noise_torch
+    from tokenspeed_kernel.thirdparty.triton.vllm_gumbel import uniform32_torch
 
     rows, _, vocab = probs.shape
+    if rows == 0:
+        return torch.empty(0, device=probs.device, dtype=torch.int64)
     row_ids = torch.arange(rows, device=probs.device)
     selected = probs[row_ids, lengths.long() - 1]
-    noise = gumbel_noise_torch(
-        seeds[slots][:, None],
-        (frontiers[slots].long() + lengths)[:, None],
-        torch.arange(vocab, device=probs.device)[None, :],
+    u = uniform32_torch(
+        seeds[slots],
+        frontiers[slots].long() + lengths,
+        torch.zeros(rows, device=probs.device, dtype=torch.int64),
     )
-    return (selected.log() + noise).argmax(-1)
+    total = selected.sum(dim=-1)
+    target = u * total
+    cum = selected.cumsum(dim=-1)
+    cols = torch.arange(vocab, device=probs.device)[None, :]
+    hit = (selected > 0) & (cum > target[:, None])
+    has_hit = hit.any(dim=-1)
+    first_hit = torch.where(hit, cols, vocab).amin(dim=-1)
+    last_pos = torch.where(selected > 0, cols, 0).amax(dim=-1)
+    return torch.where(has_hit, first_hit, last_pos).to(torch.int64)
 
 
 @register_kernel(

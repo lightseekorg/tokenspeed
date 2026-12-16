@@ -250,3 +250,20 @@ def test_synthetic_target_draw_uses_int64_vocab_offsets():
         torch.zeros(1, device="cuda", dtype=torch.int32),
     )
     assert actual.tolist() == [6, 6]
+
+
+def test_synthetic_target_draw_matches_torch_leaf():
+    """Triton and Torch synthetic_targets leaves draw the same tokens."""
+    from tokenspeed_kernel.ops.sampling.torch import torch_synthetic_targets
+
+    rows, width, vocab = 64, 4, 5003
+    probs = torch.zeros(rows, width, vocab, device="cuda")
+    support = torch.tensor([11, 2047, 2048, 4099, 5002], device="cuda")
+    probs[:, :, support] = torch.tensor([0.1, 0.2, 0.3, 0.25, 0.15], device="cuda")
+    lengths = torch.arange(rows, device="cuda", dtype=torch.int32) % width + 1
+    slots = torch.arange(rows, device="cuda", dtype=torch.int64).flip(0)
+    seeds = torch.arange(rows, device="cuda", dtype=torch.int64) + (1 << 42)
+    frontiers = torch.arange(rows, device="cuda", dtype=torch.int32) * 7
+    actual = sample_synthetic_targets(probs, lengths, slots, seeds, frontiers)
+    expected = torch_synthetic_targets(probs, lengths, slots, seeds, frontiers)
+    assert torch.equal(actual, expected)

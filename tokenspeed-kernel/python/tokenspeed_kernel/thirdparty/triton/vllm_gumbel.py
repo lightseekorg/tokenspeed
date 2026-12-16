@@ -27,8 +27,8 @@ import torch
 from tokenspeed_kernel._triton import tl, triton
 
 
-def gumbel_noise_torch(seed, position, columns):
-    """Torch reference of the same position-keyed Murmur3 noise."""
+def uniform32_torch(seed, position, columns):
+    """Torch reference of the position-keyed Murmur3 uniform draw in (0, 1)."""
     mask = 0xFFFFFFFF
 
     def mix(h, key):
@@ -49,9 +49,14 @@ def gumbel_noise_torch(seed, position, columns):
     h = h ^ (h >> 13)
     h = (h * 0xC2B2AE35) & mask
     h = h ^ (h >> 16)
-    u = (h >> 16).float() * 1.52587890625e-05 + (
+    return (h >> 16).float() * 1.52587890625e-05 + (
         (h & 0xFFFF).float() + 0.5
     ) * 2.3283064365386963e-10
+
+
+def gumbel_noise_torch(seed, position, columns):
+    """Torch reference of the same position-keyed Murmur3 noise."""
+    u = uniform32_torch(seed, position, columns)
     log_one_minus_u = torch.where(
         u < 0.25, torch.log1p(-u), (1.0 - u).clamp(min=5.960464477539063e-08).log()
     )

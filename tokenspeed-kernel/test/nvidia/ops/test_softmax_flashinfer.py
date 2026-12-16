@@ -27,7 +27,7 @@ from test.utils import assert_no_triton_compile
 import pytest
 import torch
 from tokenspeed_kernel._triton import tl, triton
-from tokenspeed_kernel.ops.sampling.triton.softmax import (
+from tokenspeed_kernel.ops.sampling.triton.large_vocab_softmax import (
     _triton_softmax_pass1,
     _triton_softmax_pass2,
     triton_large_vocab_softmax,
@@ -188,9 +188,11 @@ def test_softmax_skips_greedy_rows(
     assert (actual[~computed] == 7.0).all()
 
 
-def test_large_vocab_softmax_reuses_compilation_across_row_counts(device: str) -> None:
-    """Varying batch sizes reuse the compiled large-vocab softmax kernels."""
-    vocab = 129280
+@pytest.mark.parametrize("vocab", [129280, 151936])
+def test_large_vocab_softmax_reuses_compilation_across_row_counts(
+    vocab: int, device: str
+) -> None:
+    """Varying batch sizes reuse compiled kernels across even and odd tiles."""
     logits = torch.randn(257, vocab, dtype=torch.bfloat16, device=device)
     temperature = torch.linspace(0.5, 1.5, 257, device=device)
     softmax(logits[:4], temperature=temperature[:4], enable_pdl=False)
@@ -245,7 +247,26 @@ def test_large_vocab_softmax_uses_int64_row_offsets(device: str) -> None:
         temp_val=1.0,
         skip_greedy_top_ks=None,
         enable_pdl=False,
-        workspace=None,
     )
     assert out[1, vocab - 1].item() == pytest.approx(1.0, abs=1e-5)
     assert out[1, 0].item() < 1e-6
+
+
+def test_large_vocab_softmax_rejects_mismatched_output(device: str) -> None:
+    """Large-vocab dispatch validates output shape, contiguity, and dtype."""
+    logits = torch.randn(4, 32768, dtype=torch.bfloat16, device=device)
+    with pytest.raises(AssertionError):
+        softmax(
+            logits,
+            out=torch.empty(4, 16384, dtype=torch.float32, device=device),
+        )
+    with pytest.raises(AssertionError):
+        softmax(
+            logits,
+            out=torch.empty(4, 65536, dtype=torch.float32, device=device)[:, ::2],
+        )
+    with pytest.raises(AssertionError):
+        softmax(
+            logits,
+            out=torch.empty(4, 32768, dtype=torch.bfloat16, device=device),
+        )

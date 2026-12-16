@@ -18,234 +18,121 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Two-pass batch-invariant Triton softmax for large vocabularies."""
+"""Row softmax at a per-row temperature (the no-filter route's verify p')."""
 
 from __future__ import annotations
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
 
-_LOG2E = tl.constexpr(1.4426950408889634)
-_SOFTMAX_BLOCK = 2048
+__all__ = ["softmax_rows"]
+
+_SOFTMAX_BLOCK = 4096
 
 
-@triton.jit(
-    do_not_specialize=["vocab_size", "tiles", "logits_row_stride"],
-    do_not_specialize_on_alignment=[
-        "vocab_size",
-        "tiles",
-        "logits_row_stride",
-    ],
-)
-def _triton_softmax_pass1(
-    logits_ptr,
-    temp_arr_ptr,
-    temp_val,
-    skip_top_ks_ptr,
-    pmax_ptr,
-    psum_ptr,
-    vocab_size,
-    tiles,
-    logits_row_stride,
-    has_temp_arr: tl.constexpr,
-    has_skip: tl.constexpr,
-    block_size: tl.constexpr,
-    enable_pdl: tl.constexpr,
-):
-    if enable_pdl:
-        tl.extra.cuda.gdc_wait()
-    row = tl.program_id(0).to(tl.int64)
-    if has_skip:
-        if tl.load(skip_top_ks_ptr + row) == 1:
-            if enable_pdl:
-                tl.extra.cuda.gdc_launch_dependents()
-            return
-    tile = tl.program_id(1)
-    if has_temp_arr:
-        temp = tl.load(temp_arr_ptr + row).to(tl.float32)
+@triton.jit
+def _row_inv_temperature(temperature_ptr, index_ptr, row, rows_per_index):
+    """``1 / T`` of a row, 0 at ``T == 0``; ``T`` read at ``index[row //
+    rows_per_index]`` when ``index_ptr`` is given, else at ``row``."""
+    if index_ptr is None:
+        temperature = tl.load(temperature_ptr + row)
     else:
-        temp = temp_val + tl.zeros((), dtype=tl.float32)
-    inv_t = tl.where(temp == 0.0, 0.0, _LOG2E / temp)
-    cols = tile * block_size + tl.arange(0, block_size)
-    mask = cols < vocab_size
-    x = tl.load(
-        logits_ptr + row * logits_row_stride + cols.to(tl.int64),
-        mask=mask,
-        other=-float("inf"),
-    ).to(tl.float32)
-    blk_max = tl.max(x, axis=0)
-    blk_exp = tl.where(
-        mask & (x != -float("inf")) & (blk_max != -float("inf")),
-        tl.exp2((x - blk_max) * inv_t),
-        0.0,
-    )
-    blk_sum = tl.sum(blk_exp, axis=0)
-    off = row * tiles + tile
-    tl.store(pmax_ptr + off, blk_max)
-    tl.store(psum_ptr + off, blk_sum)
-    if enable_pdl:
-        tl.extra.cuda.gdc_launch_dependents()
+        temperature = tl.load(
+            temperature_ptr + tl.load(index_ptr + row // rows_per_index).to(tl.int64)
+        )
+    temperature = temperature.to(tl.float32)
+    return tl.where(temperature == 0.0, 0.0, 1.0 / temperature)
 
 
-@triton.jit(
-    do_not_specialize=["vocab_size", "tiles", "logits_row_stride", "out_row_stride"],
-    do_not_specialize_on_alignment=[
-        "vocab_size",
-        "tiles",
-        "logits_row_stride",
-        "out_row_stride",
-    ],
-)
-def _triton_softmax_pass2(
+@triton.jit(do_not_specialize=["rows_per_index", "logits_row_stride", "out_row_stride"])
+def _softmax_rows_kernel(
     logits_ptr,
-    temp_arr_ptr,
-    temp_val,
-    skip_top_ks_ptr,
-    pmax_ptr,
-    psum_ptr,
+    temperature_ptr,
+    index_ptr,
     out_ptr,
-    vocab_size,
-    tiles,
+    rows_per_index,
     logits_row_stride,
     out_row_stride,
-    has_temp_arr: tl.constexpr,
-    has_skip: tl.constexpr,
-    pad_tiles: tl.constexpr,
-    block_size: tl.constexpr,
-    enable_pdl: tl.constexpr,
+    vocab_size,
+    BLOCK: tl.constexpr,
 ):
-    if enable_pdl:
-        tl.extra.cuda.gdc_wait()
-    row = tl.program_id(0).to(tl.int64)
-    if has_skip:
-        if tl.load(skip_top_ks_ptr + row) == 1:
-            if enable_pdl:
-                tl.extra.cuda.gdc_launch_dependents()
-            return
-    tile = tl.program_id(1)
-    if has_temp_arr:
-        temp = tl.load(temp_arr_ptr + row).to(tl.float32)
-    else:
-        temp = temp_val + tl.zeros((), dtype=tl.float32)
-    inv_t = tl.where(temp == 0.0, 0.0, _LOG2E / temp)
+    row = tl.program_id(0)
+    inv_temp = _row_inv_temperature(temperature_ptr, index_ptr, row, rows_per_index)
+    logits_row = logits_ptr + row.to(tl.int64) * logits_row_stride
+    out_row = out_ptr + row.to(tl.int64) * out_row_stride
+    cols = tl.arange(0, BLOCK)
 
-    t_offs = tl.arange(0, pad_tiles)
-    t_mask = t_offs < tiles
-    row_base = row * tiles
-    pm = tl.load(pmax_ptr + row_base + t_offs, mask=t_mask, other=-float("inf"))
-    ps = tl.load(psum_ptr + row_base + t_offs, mask=t_mask, other=0.0)
-    gmax = tl.max(pm, axis=0)
-    gsum = tl.sum(
-        tl.where(
-            t_mask & (pm != -float("inf")) & (gmax != -float("inf")),
-            ps * tl.exp2((pm - gmax) * inv_t),
-            0.0,
-        ),
-        axis=0,
-    )
-    inv_sum = tl.where(gsum > 0.0, 1.0 / gsum, 0.0)
+    # Per-lane running max and sum of exp(x - max), merged at the end.
+    run_max = tl.full((BLOCK,), float("-inf"), tl.float32)
+    run_sum = tl.zeros((BLOCK,), tl.float32)
+    for start in range(0, vocab_size, BLOCK):
+        mask = start + cols < vocab_size
+        x = tl.load(logits_row + start + cols, mask=mask, other=float("-inf"))
+        x = tl.where(mask, x.to(tl.float32) * inv_temp, float("-inf"))
+        new_max = tl.maximum(run_max, x)
+        safe = tl.where(new_max == float("-inf"), 0.0, new_max)
+        run_sum = run_sum * tl.exp(run_max - safe) + tl.exp(x - safe)
+        run_max = new_max
+    row_max = tl.max(run_max, axis=0)
+    safe_max = tl.where(row_max == float("-inf"), 0.0, row_max)
+    total = tl.sum(run_sum * tl.exp(run_max - safe_max), axis=0)
+    inv_total = 1.0 / total
 
-    cols = tile * block_size + tl.arange(0, block_size)
-    mask = cols < vocab_size
-    x = tl.load(
-        logits_ptr + row * logits_row_stride + cols.to(tl.int64),
-        mask=mask,
-        other=-float("inf"),
-    ).to(tl.float32)
-    probs = tl.where(
-        mask & (x != -float("inf")) & (gmax != -float("inf")),
-        tl.exp2((x - gmax) * inv_t) * inv_sum,
-        0.0,
-    )
-    tl.store(out_ptr + row * out_row_stride + cols.to(tl.int64), probs, mask=mask)
-    if enable_pdl:
-        tl.extra.cuda.gdc_launch_dependents()
+    for start in range(0, vocab_size, BLOCK):
+        mask = start + cols < vocab_size
+        x = tl.load(logits_row + start + cols, mask=mask, other=float("-inf"))
+        x = x.to(tl.float32) * inv_temp
+        tl.store(out_row + start + cols, tl.exp(x - safe_max) * inv_total, mask=mask)
 
 
-def triton_large_vocab_softmax(
+def softmax_rows(
     logits: torch.Tensor,
-    output: torch.Tensor,
+    temperature: torch.Tensor,
+    out: torch.Tensor,
     *,
-    temp_arr: torch.Tensor | None,
-    temp_val: float,
-    skip_greedy_top_ks: torch.Tensor | None,
-    enable_pdl: bool,
-    workspace: torch.Tensor | None,
+    index: torch.Tensor | None,
+    rows_per_index: int,
 ) -> torch.Tensor:
-    """Compute row-wise FP32 softmax via a batch-invariant two-pass reduction.
+    """``out[r] = softmax(logits[r] / T_r)`` in fp32.
 
     Args:
-        logits: 2D CUDA tensor ``[rows, vocab]`` in BF16, FP16, or FP32.
-        output: Preallocated FP32 CUDA tensor ``[rows, vocab]`` written in place.
-        temp_arr: Optional 1D contiguous FP32 per-row temperatures ``[rows]``.
-        temp_val: Scalar temperature used when ``temp_arr`` is ``None``.
-        skip_greedy_top_ks: Optional 1D int32 tensor ``[rows]``; rows equal to
-            ``1`` are skipped and left untouched in ``output``.
-        enable_pdl: Whether to launch with programmatic dependent launch and
-            wait on preceding stores before reading inputs.
-        workspace: Optional byte buffer reused for ``[rows, tiles]`` partials
-            when large enough; falls back to transient buffers otherwise.
+        logits: ``[rows, V]`` fp32/fp16/bf16, unit column stride.
+        temperature: fp32 temperatures: ``[rows]`` when ``index`` is None,
+            else indexed by ``index``. ``T == 0`` scales the logits by 0, as
+            the CUDA softmax does.
+        out: ``[rows, V]`` fp32, unit column stride.
+        index: ``[rows // rows_per_index]`` int32/int64 entry of
+            ``temperature`` for each run of ``rows_per_index`` rows (pool
+            slots of a verify window), or None.
+        rows_per_index: Rows sharing one ``index`` entry; 1 without one.
 
     Returns:
-        ``output``, populated with normalized FP32 probabilities for every
-        non-skipped row.
+        ``out``.
     """
     rows, vocab_size = logits.shape
+    if logits.stride(1) != 1 or out.stride(1) != 1 or out.shape != logits.shape:
+        raise ValueError(
+            f"softmax_rows: logits {tuple(logits.shape)} and out "
+            f"{tuple(out.shape)} must match with unit column strides"
+        )
+    if out.dtype != torch.float32 or temperature.dtype != torch.float32:
+        raise ValueError("softmax_rows: out and temperature must be fp32")
+    if index is None and temperature.numel() < rows:
+        raise ValueError(
+            f"softmax_rows: {temperature.numel()} temperatures for {rows} rows"
+        )
     if rows == 0:
-        return output
-    tiles = triton.cdiv(vocab_size, _SOFTMAX_BLOCK)
-    pad_tiles = triton.next_power_of_2(tiles)
-    need_floats = rows * tiles
-    need_bytes = need_floats * 8
-    if workspace is not None and workspace.numel() >= need_bytes:
-        partials = workspace[:need_bytes].view(torch.float32)
-        pmax = partials[:need_floats].view(rows, tiles)
-        psum = partials[need_floats : 2 * need_floats].view(rows, tiles)
-    else:
-        pmax = torch.empty((rows, tiles), dtype=torch.float32, device=logits.device)
-        psum = torch.empty((rows, tiles), dtype=torch.float32, device=logits.device)
-
-    has_temp_arr = temp_arr is not None
-    has_skip = skip_greedy_top_ks is not None
-    temp_ptr = temp_arr if has_temp_arr else output
-    skip_ptr = skip_greedy_top_ks if has_skip else output
-    launch_options = {"launch_pdl": True} if enable_pdl else {}
-
-    _triton_softmax_pass1[(rows, tiles)](
+        return out
+    _softmax_rows_kernel[(rows,)](
         logits,
-        temp_ptr,
-        temp_val,
-        skip_ptr,
-        pmax,
-        psum,
-        vocab_size,
-        tiles,
+        temperature,
+        index,
+        out,
+        rows_per_index,
         logits.stride(0),
-        has_temp_arr=has_temp_arr,
-        has_skip=has_skip,
-        block_size=_SOFTMAX_BLOCK,
-        enable_pdl=enable_pdl,
-        num_warps=4,
-        **launch_options,
-    )
-    _triton_softmax_pass2[(rows, tiles)](
-        logits,
-        temp_ptr,
-        temp_val,
-        skip_ptr,
-        pmax,
-        psum,
-        output,
+        out.stride(0),
         vocab_size,
-        tiles,
-        logits.stride(0),
-        output.stride(0),
-        has_temp_arr=has_temp_arr,
-        has_skip=has_skip,
-        pad_tiles=pad_tiles,
-        block_size=_SOFTMAX_BLOCK,
-        enable_pdl=enable_pdl,
-        num_warps=4,
-        **launch_options,
+        BLOCK=_SOFTMAX_BLOCK,
+        num_warps=8,
     )
-    return output
+    return out

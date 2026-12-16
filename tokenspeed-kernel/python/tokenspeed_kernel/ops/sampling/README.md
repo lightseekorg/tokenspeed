@@ -219,18 +219,23 @@ token. The ordinary verifier still runs before the synthetic output override.
 
 ## Large-vocabulary softmax (`triton_large_vocab_softmax`)
 
-For vocabularies of at least 24,576 tokens (where a row no longer fits in
-shared memory), `tokenspeed_kernel.thirdparty.cuda.flashinfer_softmax.softmax`
-dispatches to a two-pass Triton softmax (`ops/sampling/triton/softmax.py`):
-pass 1 computes per-tile `(max, sum_exp)` partials across `BLOCK = 2048`
-tiles, and pass 2 reduces the tile partials per row and writes normalized FP32
-probabilities. Partial storage reuses the persistent 1 MiB softmax workspace
-region when it fits (`rows * tiles * 8 <= 1 MiB`) and falls back to transient
-buffers otherwise. Because every row reduces over fixed tiles independently of
-batch size, the large-vocabulary path is natively batch-invariant across all
-row counts, supports `skip_greedy_top_ks`, and honors PDL (`gdc_wait` before
-reading temperatures, skip flags, or logits). Smaller vocabularies stay on the
-shared-memory-cached CUDA `OnlineSoftmaxFusedKernel`.
+For vocabularies of at least 24,576 tokens,
+`tokenspeed_kernel.thirdparty.cuda.flashinfer_softmax.softmax` dispatches to a
+two-pass Triton softmax (`ops/sampling/triton/large_vocab_softmax.py`): pass 1
+computes per-tile `(max, sum_exp)` partials across `BLOCK = 2048` tiles, and
+pass 2 reduces the tile partials per row and writes normalized FP32
+probabilities. On SM100/SM103 GPUs, the two-pass Triton kernel is faster than
+the single-CTA CUDA `OnlineSoftmaxFusedKernel` (and its map-reduce tier) from
+32k through 129k vocabularies across batch sizes from 16 to 640 rows, including
+32k–49k shared-memory-cached rows where the CUDA kernel is occupancy- and
+barrier-limited. Partial `[rows, tiles]` buffers are freshly allocated per call
+(graph-owned during CUDA graph capture), so concurrent streams never alias
+scratch and no device memory is retained after release. Because every row
+reduces over fixed tiles independently of batch size, the large-vocabulary path
+is natively batch-invariant across all row counts, supports
+`skip_greedy_top_ks`, and honors PDL (`gdc_wait` before reading temperatures,
+skip flags, or logits). Smaller vocabularies stay on CUDA
+`OnlineSoftmaxFusedKernel`.
 
 ## Vocabulary-parallel top-k
 
