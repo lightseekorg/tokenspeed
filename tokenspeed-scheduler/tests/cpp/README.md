@@ -378,8 +378,9 @@ into the existing clang-tidy pass.
   the value against the destination range before casting (use `CheckedInt32`
   for signed 32-bit destinations with `int64_t`-representable inputs).
 - `tokenspeed-pointer-unordered-iteration`: in `tokenspeed-scheduler/csrc/` and
-  `tokenspeed-scheduler/bindings/`, flags range-based `for` loops and explicit
-  `begin`/`cbegin` calls on `std::unordered_map`, `std::unordered_set`,
+  `tokenspeed-scheduler/bindings/`, flags range-based `for` loops, explicit
+  `begin`/`cbegin` calls, and iterating `std::ranges::` / `std::views::` CPO
+  calls on `std::unordered_map`, `std::unordered_set`,
   `std::unordered_multimap`, `std::unordered_multiset` (and `std::pmr::` /
   type-aliased equivalents) whose key type is a pointer. Iterating in pointer
   hash order can diverge across mirrored ranks; iterate in a deterministic order

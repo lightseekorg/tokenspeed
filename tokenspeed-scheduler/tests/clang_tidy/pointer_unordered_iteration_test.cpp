@@ -67,6 +67,28 @@ struct unordered_set {
     void insert(const Key&);
 };
 
+template <typename Key, typename T, typename Hash = void, typename Equal = void, typename Alloc = void>
+struct unordered_multimap {
+    struct value_type {
+        Key first;
+        T second;
+    };
+    using const_iterator = const value_type*;
+    value_type* begin();
+    value_type* end();
+    const value_type* begin() const;
+    const value_type* end() const;
+};
+
+template <typename Key, typename Hash = void, typename Equal = void, typename Alloc = void>
+struct unordered_multiset {
+    using const_iterator = const Key*;
+    Key* begin();
+    Key* end();
+    const Key* begin() const;
+    const Key* end() const;
+};
+
 namespace pmr {
 struct polymorphic_allocator {};
 template <typename Key, typename T, typename Hash = void, typename Equal = void>
@@ -80,6 +102,30 @@ typename Container::const_iterator begin(const Container& c);
 
 template <typename Container>
 typename Container::const_iterator cbegin(const Container& c);
+
+namespace ranges {
+struct for_each_fn {
+    template <typename Range, typename Fn>
+    void operator()(const Range&, Fn) const {}
+};
+inline constexpr for_each_fn for_each{};
+
+struct empty_fn {
+    template <typename Range>
+    bool operator()(const Range&) const;
+};
+inline constexpr empty_fn empty{};
+
+namespace views {
+struct keys_fn {
+    template <typename Range>
+    vector<int> operator()(const Range&) const;
+};
+inline constexpr keys_fn keys{};
+}  // namespace views
+}  // namespace ranges
+
+namespace views = ranges::views;
 
 }  // namespace std
 
@@ -107,6 +153,7 @@ template int sumPointerSet<const Node>(const std::unordered_set<const Node*>&);
 std::vector<int> makeRange(const Node* const* first, const Node* const* last);
 
 void examples(std::unordered_map<const Node*, int>& ptr_map, std::unordered_set<Node*>& ptr_set,
+              std::unordered_multimap<const Node*, int>& ptr_multimap, std::unordered_multiset<Node*>& ptr_multiset,
               std::pmr::unordered_map<const Node*, int>& pmr_map, NestedNodeMap& aliased_map,
               std::array<std::unordered_set<const Node*>, 4>& levels, Holder& holder, const Holder* holder_ptr,
               const std::unordered_set<const Node*>* set_ptr, std::unordered_map<int, Node*>& value_ptr_map,
@@ -118,6 +165,16 @@ void examples(std::unordered_map<const Node*, int>& ptr_map, std::unordered_set<
 
     // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-pointer-unordered-iteration]
     for (Node* node : ptr_set) {
+        (void)node;
+    }
+
+    // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-pointer-unordered-iteration]
+    for (const auto& entry : ptr_multimap) {
+        (void)entry;
+    }
+
+    // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-pointer-unordered-iteration]
+    for (Node* node : ptr_multiset) {
         (void)node;
     }
 
@@ -168,13 +225,22 @@ void examples(std::unordered_map<const Node*, int>& ptr_map, std::unordered_set<
         (void)x;
     }
 
-    // Safe: non-pointer keys (even when mapped values are pointers), lookups/mutations, or explicit NOLINT.
+    // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-pointer-unordered-iteration]
+    std::ranges::for_each(ptr_set, [](Node*) {});
+
+    // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-pointer-unordered-iteration]
+    (void)std::views::keys(ptr_map);
+
+    // Safe: non-pointer keys (even when mapped values are pointers), lookups/mutations,
+    // non-iterating ranges CPOs, or explicit NOLINT.
     for (const auto& entry : value_ptr_map) {
         (void)entry;
     }
     for (int v : int_set) {
         (void)v;
     }
+    (void)std::ranges::empty(ptr_set);
+    std::ranges::for_each(int_set, [](int) {});
     if (ptr_map.find(key) != ptr_map.end() && ptr_map.contains(key)) {
         ptr_map.erase(key);
     }

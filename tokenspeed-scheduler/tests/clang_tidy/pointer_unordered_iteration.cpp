@@ -61,6 +61,23 @@ bool refersToImplicitRangeVar(const Expr* expr) {
     return var != nullptr && var->isImplicit();
 }
 
+bool isInStdRangesNamespace(const DeclContext* context) {
+    bool in_std = false;
+    bool in_ranges = false;
+    for (; context != nullptr; context = context->getParent()) {
+        if (const auto* ns = dyn_cast<NamespaceDecl>(context)) {
+            if (ns->isStdNamespace()) in_std = true;
+            if (ns->getName() == "ranges") in_ranges = true;
+        }
+    }
+    return in_std && in_ranges;
+}
+
+bool isNonIteratingRangesCpo(llvm::StringRef name) {
+    return name == "empty" || name == "size" || name == "ssize" || name == "end" || name == "cend" || name == "data" ||
+           name == "cdata";
+}
+
 class PointerUnorderedIterationCheck final : public ClangTidyCheck {
 public:
     using ClangTidyCheck::ClangTidyCheck;
@@ -76,6 +93,7 @@ public:
                                     argumentCountIs(1), in_scheduler)
                                .bind("std_begin"),
                            this);
+        finder->addMatcher(cxxOperatorCallExpr(hasOverloadedOperatorName("()"), in_scheduler).bind("ranges_cpo"), this);
     }
 
     void check(const ast_matchers::MatchFinder::MatchResult& result) override {
@@ -103,6 +121,22 @@ public:
             const Expr* arg = call->getArg(0);
             if (arg == nullptr || arg->isTypeDependent() || refersToImplicitRangeVar(arg)) return;
             if (isPointerKeyedUnorderedContainer(arg->getType(), /*unwrap_pointer=*/false)) {
+                diag(call->getExprLoc(), kMessage);
+            }
+            return;
+        }
+        if (const auto* call = result.Nodes.getNodeAs<CXXOperatorCallExpr>("ranges_cpo")) {
+            if (call->getNumArgs() < 2) return;
+            const auto* ref = dyn_cast<DeclRefExpr>(call->getArg(0)->IgnoreParenImpCasts());
+            if (ref == nullptr) return;
+            const auto* var = dyn_cast_or_null<VarDecl>(ref->getDecl());
+            if (var == nullptr || !isInStdRangesNamespace(var->getDeclContext()) ||
+                isNonIteratingRangesCpo(var->getName())) {
+                return;
+            }
+            const Expr* range = call->getArg(1);
+            if (range == nullptr || range->isTypeDependent() || refersToImplicitRangeVar(range)) return;
+            if (isPointerKeyedUnorderedContainer(range->getType(), /*unwrap_pointer=*/false)) {
                 diag(call->getExprLoc(), kMessage);
             }
         }
