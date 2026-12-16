@@ -90,9 +90,9 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 /// to connect.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(600);
 
-// Protocol 3 extends weight-load agreement with replica-wide memory transitions.
+// Protocol 5 adds independent snapshot sleep to the Host L2 guards in v4.
 const WEIGHT_UPDATE_PROTOCOL: u32 = 2;
-const WEIGHT_UPDATE_WITH_MEMORY_TRANSITIONS_PROTOCOL: u32 = 3;
+const SNAPSHOT_SLEEP_PROTOCOL: u32 = 5;
 
 /// Collective group ids. Replicas are disjoint, and so are pipelines, so each
 /// kind shares one id.
@@ -737,6 +737,12 @@ impl HostConfig {
                 replica_memory_transitions,
                 memory_regions: config.getattr("memory_regions")?.extract()?,
                 backup_device_kv: config.getattr("backup_device_kv")?.extract()?,
+                release_host_cache_on_sleep: config
+                    .getattr("release_host_cache_on_sleep")?
+                    .extract()?,
+                release_snapshot_on_sleep: config
+                    .getattr("release_snapshot_on_sleep")?
+                    .extract()?,
                 // With L3, its namespace's weight version; peer sharing,
                 // which excludes L3, sets its own in `serve`.
                 shared_weight_version: l3.as_ref().map(|l3| l3.weight_version.clone()),
@@ -877,7 +883,7 @@ fn bootstrap_worker<'py>(
     let prepared = runtime.call_method1("prepare_bootstrap", (control_fd,))?;
     let (replica_memory_transitions, start): (bool, Py<PyAny>) = prepared.extract()?;
     let protocol = if replica_memory_transitions {
-        WEIGHT_UPDATE_WITH_MEMORY_TRANSITIONS_PROTOCOL
+        SNAPSHOT_SLEEP_PROTOCOL
     } else {
         WEIGHT_UPDATE_PROTOCOL
     };

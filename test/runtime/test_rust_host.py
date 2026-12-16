@@ -34,6 +34,7 @@ import sys
 import textwrap
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
 
@@ -1650,6 +1651,27 @@ def test_the_forward_thread_is_named_for_its_role(executor):
     thread.start()
     thread.join()
     assert names == ["tokenspeed::forward"]
+
+
+def test_the_completion_thread_is_named_and_guarded_for_its_role(executor, monkeypatch):
+    monkeypatch.setenv("TOKENSPEED_GUARD_CONTROL_PLANE", "1")
+    data_plane = _data_plane(
+        DeviceHandle(executor, fence_l2_transfers_before_forward=False)
+    )
+
+    def completion_thread():
+        guard = data_plane.enter_completion_thread()
+        try:
+            assert threading.current_thread().name == "tokenspeed::complete"
+            assert torch.ones(2, device="cpu").sum().item() == 2
+            # Enter dispatch directly, before torch.empty initializes CUDA.
+            with pytest.raises(RuntimeError, match="Principle 1"):
+                torch.ops.aten.empty.memory_format([2], device=torch.device("cuda"))
+        finally:
+            guard.__exit__(None, None, None)
+
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        worker.submit(completion_thread).result()
 
 
 def test_reused_external_id_binds_the_new_admissions_stops(executor):
