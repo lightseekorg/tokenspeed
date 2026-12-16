@@ -310,11 +310,14 @@ void SchedulerConfig::Validate() const {
                 "--kvstore-store-hold-max-blocks) must be both 0 (no hold) or both positive; got " +
                 std::to_string(plans) + " and " + std::to_string(blocks));
         }
-    } else if (host_store_hold_max_plans || host_store_hold_max_blocks) {
+    } else if (host_store_hold_max_plans.value_or(0) != 0 || host_store_hold_max_blocks.value_or(0) != 0) {
+        // Both 0 means no hold, which is valid on every tier: the server
+        // passes 0 and 0 when it streams write-through, even if this engine
+        // has no Host pages.
         throw std::invalid_argument(
-            "Scheduler: host_store_hold_max_plans and host_store_hold_max_blocks (--kvstore-store-hold-max-plans, "
-            "--kvstore-store-hold-max-blocks) apply only to write-through streaming to a local Host L2 on the fused "
-            "and prefill roles");
+            "Scheduler: positive host_store_hold_max_plans and host_store_hold_max_blocks "
+            "(--kvstore-store-hold-max-plans, --kvstore-store-hold-max-blocks) apply only to write-through streaming "
+            "to a local Host L2 on the fused and prefill roles");
     }
     if (shared_l2_config) {
         shared_l2_config->Validate();

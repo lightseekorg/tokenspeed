@@ -315,6 +315,10 @@ def test_host_write_policy_round_trips():
     cfg.host_write_policy = policy.WriteBack
     with pytest.raises(ValueError, match="apply only to write-through"):
         ts.Scheduler(cfg)
+    # Both 0 (no hold) is valid on every tier.
+    cfg.host_store_hold_max_plans = 0
+    cfg.host_store_hold_max_blocks = 0
+    assert ts.Scheduler(cfg).host_pool_total_blocks() == 8
 
 
 def test_host_tail_checkpoint_eviction_requires_local_lru_write_back_and_state():
