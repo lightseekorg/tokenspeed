@@ -219,10 +219,16 @@ a point mass at the canonical argmax. Other rows draw from the distribution.
   `base_logits[:, step]`, per-row temperature scaling (`exp2`), and
   normalization into a single preallocated `workspace.probs` buffer (writing
   `1.0` at the lowest-index argmax for `top_k == 1`), optionally prefetched
-  from pool scalars on step 0. The projection uses
-  `torch.mm(..., out_dtype=torch.float32)` for BF16/FP16 CUDA inputs and an
-  FP32-accumulating Triton fallback otherwise, with IEEE dot products for FP32
-  inputs.
+  from pool scalars on step 0. The projection uses cuBLAS for BF16/FP16 CUDA
+  inputs and an FP32-accumulating Triton fallback otherwise, with IEEE dot
+  products for FP32 inputs. When the caller allows it
+  (`mutate_base_logits=True`) and the base logits are FP32, `torch.addmm`
+  adds the bias into `base_logits[:, step]` in the GEMM epilogue, which rounds
+  the sum once as the separate add does. Stage 1 then only reduces the softmax
+  statistics, and stage 2 reads the logits from there, saving one
+  `[rows, vocab]` FP32 read and one write per step. Otherwise
+  `torch.mm(..., out_dtype=torch.float32)` writes the bias into
+  `workspace.probs` and stage 1 adds the base logits.
 * Optional in-place Top-K / Top-P renormalization (`fused_topk_topp_renorm`
   with `in_place_skip=True` for vocabularies `>= 1024`) operates directly on
   `workspace.probs` using static scratch, leaving greedy and uncut rows

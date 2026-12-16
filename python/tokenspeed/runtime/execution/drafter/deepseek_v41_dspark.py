@@ -1735,6 +1735,9 @@ class DeepseekV41DSpark(BaseDrafter):
                 self._sampled_workspace,
                 int(self.vocab_size),
                 tokens[:, 1:],
+                # The base logits are this forward's scratch, as for the
+                # greedy walk above.
+                mutate_base_logits=True,
             )
             self.runtime_states.record_draft_samples(write_slots, tokens[:, 1:], step=0)
         if capture is not None:
