@@ -649,6 +649,33 @@ def test_numa_memory_guard_rejects_over_budget_before_prefault(
     assert not memset_called
 
 
+def test_host_cache_wake_rechecks_cgroup_without_numa(cuda_registration, monkeypatch):
+    from tokenspeed.runtime.cache import host_allocation
+
+    pools = host_allocation.HostCacheSleep(numa_node=None)
+    buffer = allocate_host_buffer(
+        mmap.PAGESIZE,
+        align=False,
+        register_chunk_bytes=mmap.PAGESIZE,
+        serialize=False,
+        numa_node=None,
+        sleep_buffers=pools,
+    )
+    registration = (buffer.data_ptr(), mmap.PAGESIZE)
+    pools.release()
+    # A colocated trainer can use the freed memory while the cache sleeps.
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            host_allocation, "_cgroup_hard_memory_bytes", lambda: (1 << 30, 0, "cgroup")
+        )
+        with pytest.raises(MemoryError, match="cgroup"):
+            pools.restore()
+    assert cuda_registration.registrations == [registration]
+    pools.restore()
+    assert cuda_registration.registrations == [registration, registration]
+    pools.release()
+
+
 def test_host_cache_sleep_rolls_back_both_pools_on_partial_restore(cuda_registration):
     from tokenspeed.runtime.cache.host_allocation import HostCacheSleep
 

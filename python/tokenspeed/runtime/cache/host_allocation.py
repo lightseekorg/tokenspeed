@@ -345,7 +345,8 @@ def allocate_host_buffer(
     retry, respect ``chunk_alignment_bytes``; the last chunk may be shorter.
     NUMA-bound mappings are prefaulted before pinning. Set ``prefault`` to
     prefault under the current memory policy when no node is specified.
-    Pass ``sleep_buffers`` to include the mapping in a rank's weight sleep.
+    Mappings tracked by ``sleep_buffers`` always prefault so each wake checks
+    the current memory budget under the same lock as initial allocation.
     """
     import torch
 
@@ -365,7 +366,7 @@ def allocate_host_buffer(
             numa_node=numa_node,
             chunk_alignment_bytes=chunk_alignment_bytes,
             min_chunk_bytes=min_chunk_bytes,
-            prefault=prefault,
+            prefault=prefault or sleep_buffers is not None,
         )
         if sleep_buffers is not None:
             sleep_buffers.track(backing)

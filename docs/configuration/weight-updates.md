@@ -127,9 +127,10 @@ All ranks must agree on the switches, drain outstanding copies and confirm
 that no suspended or restoring request needs the pages. Once all ranks have
 drained their requests, copies and cache references have 30 seconds to clear.
 A timeout leaves pages mapped. Retrying starts a fresh timeout.
-Resume `weights` before or with `kv_cache` to re-pin
-empty pages for the selected pools at their original addresses. A registration
-failure prevents a successful wake.
+Resume `weights` before or with `kv_cache` to re-pin empty pages for the
+selected pools at their original addresses. Each wake rechecks available Host
+memory and any hard cgroup limit, even without a NUMA binding. Insufficient
+memory or a registration failure prevents a successful wake.
 
 With attention DP, every rank must stop admissions and drain before any rank
 releases memory. Send the release to every DP engine concurrently; a release
