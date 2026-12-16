@@ -61,14 +61,20 @@ struct WaitingQueueConfig {
             active_requests > 0 && waiting_requests > 0 && context_tokens > 0 && decode_tokens > 0 && num_rounds > 0,
             "sizes must be positive");
         Require(context_tokens % kPageSize == 0, "context_tokens must be page aligned");
+        const std::int64_t max_new_tokens = MaxNewTokens();
         if (mode == WaitingQueueMode::kKvFull) {
-            Require(MaxNewTokens() <= kPageSize, "kv_full max_new_tokens must fit inside one reserved decode page");
+            Require(max_new_tokens <= kPageSize, "kv_full max_new_tokens must fit inside one reserved decode page");
         }
-        const std::int64_t total_requests = std::int64_t{active_requests} + waiting_requests;
-        Require(total_requests * (std::int64_t{context_tokens} + kPageSize) +
-                        std::int64_t{active_requests} * MaxNewTokens() <
-                    std::numeric_limits<std::int32_t>::max(),
-                "synthetic token IDs must fit int32");
+        // Synthetic token IDs start at 1, so drawing at most INT32_MAX - 1
+        // tokens keeps next_token_ <= INT32_MAX without signed overflow.
+        constexpr std::int64_t kMaxSyntheticTokens = std::numeric_limits<std::int32_t>::max() - 1;
+        const std::int64_t waiting_tokens = std::int64_t{waiting_requests} * kWaitingPromptTokens;
+        Require(waiting_tokens <= kMaxSyntheticTokens, "synthetic token IDs must fit int32");
+        const std::int64_t remaining_tokens = kMaxSyntheticTokens - waiting_tokens;
+        const std::int64_t max_active_prompt =
+            std::int64_t{context_tokens} + (mode == WaitingQueueMode::kFullSlots ? kPageSize - 1 : 0);
+        const std::int64_t active_tokens_per_request = max_active_prompt + max_new_tokens;
+        Require(active_tokens_per_request <= remaining_tokens / active_requests, "synthetic token IDs must fit int32");
     }
 
     std::int32_t PromptTokens(std::int32_t request) const {
@@ -79,13 +85,18 @@ struct WaitingQueueConfig {
     }
 
     std::int64_t MaxNewTokens() const {
+        const std::int64_t base_round_tokens = (std::int64_t{num_rounds} + 2) * decode_tokens;
         if (mode == WaitingQueueMode::kKvFull) {
             // Keep max_new_tokens within one reserved decode page (kPageSize)
             // after prefill + the setup decode round so active requests neither
             // need new pages nor become retraction victims during kv_full.
-            return std::int64_t{num_rounds + 2} * decode_tokens;
+            return base_round_tokens;
         }
-        return std::int64_t{kMaxAdmissionReserveTokens} + std::int64_t{num_rounds + 2} * decode_tokens;
+        // Account for full-slots setup: up to kMaxAdmissionReserveTokens - 1
+        // before the final reserve round (+1 round), ceil(kPageSize /
+        // decode_tokens) extra-page rounds, and num_rounds measured rounds.
+        const std::int64_t extra_page_rounds = kPageSize / decode_tokens + (kPageSize % decode_tokens != 0 ? 1 : 0);
+        return std::int64_t{kMaxAdmissionReserveTokens} + base_round_tokens + (extra_page_rounds - 1) * decode_tokens;
     }
 };
 
@@ -97,6 +108,9 @@ inline SchedulerConfig MakeWaitingQueueSchedulerConfig(const WaitingQueueConfig&
                                            2;
     const std::int64_t total_pages = pages_per_request * workload.active_requests + 16;
     Require(total_pages < std::numeric_limits<std::int32_t>::max(), "page count must fit int32");
+    const std::int64_t max_scheduled_tokens = std::int64_t{workload.active_requests} *
+                                              (std::int64_t{workload.context_tokens} + WaitingQueueConfig::kPageSize);
+    Require(max_scheduled_tokens <= std::numeric_limits<std::int32_t>::max(), "max_scheduled_tokens must fit int32");
 
     SchedulerConfig config{};
     config.prefix_granularity = WaitingQueueConfig::kPageSize;
@@ -104,8 +118,7 @@ inline SchedulerConfig MakeWaitingQueueSchedulerConfig(const WaitingQueueConfig&
     config.host_allocator.total_pages = 1;
     config.snapshot_allocator.total_pages = 1;
     config.max_retracted_requests = 0;
-    config.max_scheduled_tokens = static_cast<std::int32_t>(std::int64_t{workload.active_requests} *
-                                                            (workload.context_tokens + WaitingQueueConfig::kPageSize));
+    config.max_scheduled_tokens = static_cast<std::int32_t>(max_scheduled_tokens);
     config.max_batch_size = workload.mode == WaitingQueueMode::kFullSlots
                                 ? workload.active_requests
                                 : workload.active_requests + WaitingQueueConfig::kOpenExtraSlots;

@@ -257,7 +257,7 @@ locally, build both revisions' benchmarks and pass their directories:
 ```bash
 python3 test/ci_system/scheduler_perf_guard.py instructions \
   --base BASE_BIN_DIR --candidate CANDIDATE_BIN_DIR --output perf-guard \
-  --valgrind valgrind --callgrind-annotate callgrind_annotate
+  --valgrind valgrind --callgrind-annotate callgrind_annotate --nm nm
 python3 test/ci_system/scheduler_perf_guard.py timing \
   --base BASE_BIN_DIR --candidate CANDIDATE_BIN_DIR --output perf-guard \
   --rounds 3 --cpu 2

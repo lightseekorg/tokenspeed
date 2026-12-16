@@ -20,6 +20,8 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 import scheduler_perf_guard as guard
 
@@ -240,6 +242,176 @@ def test_round_change_compares_medians():
     assert delta == pytest.approx(2.0)
 
 
+def test_missing_toggle_functions_parses_defined_code_symbols_only():
+    nm_output = "\n".join(
+        [
+            "00000000000f6c70 T tokenspeed::Scheduler::SubmitRequests(std::vector<int> const&)",
+            "00000000000afc70 W tokenspeed::benchmark::AgedCacheWorkload::RunAdmitStep(int)",
+            "00000000000376cc t tokenspeed::Scheduler::Advance(int) (.cold)",
+            "000000000053ed20 d tokenspeed::benchmark::HostStatsWorkload::RunQueryStep(int)",
+            "                 U tokenspeed::Scheduler::NextExecutionPlan(int)",
+        ]
+    )
+    symbols = guard.parse_defined_code_symbols(nm_output)
+    assert (
+        guard.missing_toggle_functions(
+            symbols,
+            (
+                "tokenspeed::Scheduler::SubmitRequests(",
+                "tokenspeed::benchmark::AgedCacheWorkload::RunAdmitStep(",
+                "tokenspeed::Scheduler::Advance(",
+            ),
+        )
+        == []
+    )
+    assert guard.missing_toggle_functions(
+        symbols,
+        (
+            "tokenspeed::benchmark::HostStatsWorkload::RunQueryStep(",
+            "tokenspeed::Scheduler::NextExecutionPlan(",
+        ),
+    ) == [
+        "tokenspeed::benchmark::HostStatsWorkload::RunQueryStep(",
+        "tokenspeed::Scheduler::NextExecutionPlan(",
+    ]
+
+
+def _write_executable(path, content: str) -> None:
+    path.write_text(content, encoding="utf-8")
+    path.chmod(0o755)
+
+
+def test_run_instructions_bootstraps_incompatible_base_but_requires_candidate_symbols(
+    tmp_path,
+):
+    candidate_dir = tmp_path / "candidate"
+    base_dir = tmp_path / "base"
+    candidate_dir.mkdir()
+    base_dir.mkdir()
+
+    all_binaries = {case.binary for case in guard.INSTRUCTION_CASES}
+    for binary in all_binaries:
+        (candidate_dir / binary).write_text("candidate\n", encoding="utf-8")
+        (base_dir / binary).write_text("base\n", encoding="utf-8")
+
+    nm_script = tmp_path / "fake-nm"
+    _write_executable(
+        nm_script,
+        """#!/bin/sh
+set -eu
+for arg do bin="$arg"; done
+name="${bin##*/}"
+dir="${bin%/*}"
+side="${dir##*/}"
+echo "0000000000001000 T tokenspeed::Scheduler::SubmitRequests(int)"
+echo "0000000000001010 T tokenspeed::Scheduler::NextExecutionPlan(int)"
+echo "0000000000001020 T tokenspeed::Scheduler::Advance(int)"
+if [ "$name" = "tokenspeed_scheduler_host_stats_benchmark" ]; then
+  echo "0000000000002000 W tokenspeed::benchmark::HostStatsWorkload::RunQueryStep(int)"
+  echo "0000000000002010 W tokenspeed::benchmark::HostStatsWorkload::RunMutationStep(int)"
+fi
+if [ "$name" = "tokenspeed_scheduler_aged_cache_benchmark" ] && [ "$side" = "candidate" ]; then
+  echo "0000000000003000 W tokenspeed::benchmark::AgedCacheWorkload::RunAdmitStep(int)"
+fi
+""",
+    )
+
+    valgrind_script = tmp_path / "fake-valgrind"
+    _write_executable(
+        valgrind_script,
+        """#!/bin/sh
+set -eu
+out=""
+for arg do
+  case "$arg" in
+    --callgrind-out-file=*) out="${arg#--callgrind-out-file=}" ;;
+  esac
+done
+stem="${out##*/}"
+stem="${stem%.callgrind}"
+samples="${stem##*-}"
+total=$((1000 + samples * 100))
+printf 'events: Ir\\nsummary: %d\\ntotals: %d\\n' "$total" "$total" > "$out"
+""",
+    )
+
+    annotate_script = tmp_path / "fake-annotate"
+    _write_executable(
+        annotate_script,
+        """#!/bin/sh
+set -eu
+for arg do callgrind_file="$arg"; done
+stem="${callgrind_file##*/}"
+stem="${stem%.callgrind}"
+samples="${stem##*-}"
+cost=$((500 + samples * 50))
+printf '  %d (50.00%%)  ???:tokenspeed::CacheCoordinator::Admit(int) [/bench]\\n' "$cost"
+printf '  %d (50.00%%)  ???:tokenspeed::HostCache::NumPinnedHostCachedBlocks() [/bench]\\n' "$cost"
+printf '  %d (50.00%%)  ???:tokenspeed::HostCache::CacheHostBlock(int) [/bench]\\n' "$cost"
+""",
+    )
+
+    out_dir = tmp_path / "out"
+    exit_code = guard.main(
+        [
+            "instructions",
+            "--candidate",
+            str(candidate_dir),
+            "--base",
+            str(base_dir),
+            "--output",
+            str(out_dir),
+            "--valgrind",
+            str(valgrind_script),
+            "--callgrind-annotate",
+            str(annotate_script),
+            "--nm",
+            str(nm_script),
+        ]
+    )
+    assert exit_code == 0
+    report = json.loads((out_dir / "instructions.json").read_text(encoding="utf-8"))
+    assert report["status"] == "bootstrap"
+    aged_comparisons = [
+        item for item in report["comparisons"] if item["case"].startswith("aged_cache_")
+    ]
+    assert {item["classification"] for item in aged_comparisons} == {"bootstrap"}
+    full_comparisons = [
+        item for item in report["comparisons"] if item["case"].startswith("full_cache_")
+    ]
+    assert {item["classification"] for item in full_comparisons} == {"within_budget"}
+    assert _status(report, "aged_cache_admit_vs_parents") == "passed"
+    assert not (out_dir / "base" / "aged_cache_128_dspark-1.callgrind").exists()
+    assert (out_dir / "candidate" / "aged_cache_128_dspark-1.callgrind").exists()
+
+    # Candidate missing a required toggle symbol must fail immediately.
+    bad_nm = tmp_path / "fake-nm-missing-candidate"
+    _write_executable(
+        bad_nm,
+        """#!/bin/sh
+echo "0000000000001000 T tokenspeed::Scheduler::SubmitRequests(int)"
+""",
+    )
+    bad_exit = guard.main(
+        [
+            "instructions",
+            "--candidate",
+            str(candidate_dir),
+            "--base",
+            str(base_dir),
+            "--output",
+            str(tmp_path / "out-bad"),
+            "--valgrind",
+            str(valgrind_script),
+            "--callgrind-annotate",
+            str(annotate_script),
+            "--nm",
+            str(bad_nm),
+        ]
+    )
+    assert bad_exit == 2
+
+
 def test_a_candidate_without_benchmarks_is_an_error(tmp_path):
     exit_code = guard.main(
         [
@@ -254,6 +426,8 @@ def test_a_candidate_without_benchmarks_is_an_error(tmp_path):
             "valgrind",
             "--callgrind-annotate",
             "callgrind_annotate",
+            "--nm",
+            "nm",
         ]
     )
     assert exit_code == 2

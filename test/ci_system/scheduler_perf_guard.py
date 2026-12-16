@@ -622,6 +622,33 @@ def render_instructions(report: Mapping[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def parse_defined_code_symbols(nm_output: str) -> set[str]:
+    """Demangled defined code symbol names reported by ``nm -C --defined-only``."""
+    symbols: set[str] = set()
+    for line in nm_output.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) == 3 and parts[1] in ("T", "t", "W", "w"):
+            symbols.add(parts[2])
+    return symbols
+
+
+def missing_toggle_functions(
+    defined_symbols: Sequence[str] | set[str], toggle_functions: Sequence[str]
+) -> list[str]:
+    """Return toggle function prefixes absent from a binary's defined symbols."""
+    return [
+        prefix
+        for prefix in toggle_functions
+        if not any(symbol.startswith(prefix) for symbol in defined_symbols)
+    ]
+
+
+def _defined_code_symbols(binary_path: Path, nm: str, log: Path) -> set[str]:
+    return parse_defined_code_symbols(
+        _run([nm, "-C", "--defined-only", str(binary_path)], log)
+    )
+
+
 def _available(bin_dir: Path | None, binary: str) -> bool:
     return bin_dir is not None and (bin_dir / binary).is_file()
 
@@ -631,19 +658,45 @@ def run_instructions(args: argparse.Namespace) -> int:
     output.mkdir(parents=True, exist_ok=True)
     candidate_dir = Path(args.candidate)
     base_dir = Path(args.base) if args.base else None
+    symbol_cache: dict[Path, set[str]] = {}
+
+    def defined_symbols(side: str, binary_path: Path) -> set[str]:
+        if binary_path not in symbol_cache:
+            work = output / side
+            work.mkdir(exist_ok=True)
+            symbol_cache[binary_path] = _defined_code_symbols(
+                binary_path, args.nm, work / f"{binary_path.name}.nm.log"
+            )
+        return symbol_cache[binary_path]
+
     for case in INSTRUCTION_CASES:
         if not _available(candidate_dir, case.binary):
             raise GuardError(f"candidate is missing {case.binary}")
+        missing = missing_toggle_functions(
+            defined_symbols("candidate", candidate_dir / case.binary),
+            case.toggle_functions,
+        )
+        if missing:
+            raise GuardError(
+                f"candidate {case.binary} is missing toggle symbol(s): {', '.join(missing)}"
+            )
     results: dict[str, dict[str, dict[str, float]]] = {"base": {}, "candidate": {}}
     for side, bin_dir in (("base", base_dir), ("candidate", candidate_dir)):
         work = output / side
         work.mkdir(exist_ok=True)
         for case in INSTRUCTION_CASES:
-            # A base revision that predates a benchmark has no number for it.
-            if _available(bin_dir, case.binary):
-                results[side][case.name] = measure_instructions(
-                    case, bin_dir, args.valgrind, args.callgrind_annotate, work
-                )
+            # A base revision that predates a benchmark or its toggle wrapper
+            # has no compatible number for it.
+            if bin_dir is None or not _available(bin_dir, case.binary):
+                continue
+            if side == "base" and missing_toggle_functions(
+                defined_symbols("base", bin_dir / case.binary),
+                case.toggle_functions,
+            ):
+                continue
+            results[side][case.name] = measure_instructions(
+                case, bin_dir, args.valgrind, args.callgrind_annotate, work
+            )
     report = instruction_report(results["base"] or None, results["candidate"])
     (output / "instructions.json").write_text(
         json.dumps(report, indent=2) + "\n", encoding="utf-8"
@@ -798,6 +851,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         command.add_argument("--output", required=True)
     sub.choices["instructions"].add_argument("--valgrind", required=True)
     sub.choices["instructions"].add_argument("--callgrind-annotate", required=True)
+    sub.choices["instructions"].add_argument("--nm", required=True)
     sub.choices["timing"].add_argument("--rounds", type=int, required=True)
     sub.choices["timing"].add_argument(
         "--cpu", required=True, help="CPU to pin benchmarks to ('' for none)"

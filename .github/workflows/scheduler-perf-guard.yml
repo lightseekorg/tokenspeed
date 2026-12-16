@@ -163,7 +163,7 @@ jobs:
       - name: Install Valgrind
         run: |
           sudo apt-get update
-          sudo apt-get install -y valgrind
+          sudo apt-get install -y valgrind binutils
 
       - name: Download benchmarks
         uses: actions/download-artifact@v4
@@ -178,7 +178,7 @@ jobs:
           [ -d "$base" ] || base=""
           python3 test/ci_system/scheduler_perf_guard.py instructions \
             --candidate bench/candidate --base "$base" --output results \
-            --valgrind valgrind --callgrind-annotate callgrind_annotate
+            --valgrind valgrind --callgrind-annotate callgrind_annotate --nm nm
 
       - name: Publish summary
         if: always()

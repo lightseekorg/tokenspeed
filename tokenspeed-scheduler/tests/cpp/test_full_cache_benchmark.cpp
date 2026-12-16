@@ -207,5 +207,54 @@ TEST(WaitingQueueBenchmark, DecodesActiveBatchWhileWaitingPromptsStayQueued) {
     }
 }
 
+TEST(WaitingQueueBenchmark, ValidatesSyntheticTokenBudgetsWithoutOverflow) {
+    // Waiting requests consume kWaitingPromptTokens (64), not context_tokens.
+    EXPECT_NO_THROW((WaitingQueueConfig{.active_requests = 1,
+                                        .waiting_requests = 16384,
+                                        .context_tokens = 131072,
+                                        .decode_tokens = 1,
+                                        .num_rounds = 1,
+                                        .mode = WaitingQueueMode::kFullSlots}
+                         .Validate()));
+    // 33,554,432 waiting prompts * 64 tokens exceeds INT32_MAX - 1 even with a 16-token active context.
+    EXPECT_THROW((WaitingQueueConfig{.active_requests = 1,
+                                     .waiting_requests = 33554432,
+                                     .context_tokens = 16,
+                                     .decode_tokens = 1,
+                                     .num_rounds = 1,
+                                     .mode = WaitingQueueMode::kFullSlots}
+                      .Validate()),
+                 std::runtime_error);
+    // Extreme round/active/decode bounds must reject cleanly without int32 or int64 overflow.
+    const std::int32_t kMaxInt32 = std::numeric_limits<std::int32_t>::max();
+    for (const auto mode : {WaitingQueueMode::kFullSlots, WaitingQueueMode::kKvFull}) {
+        EXPECT_THROW((WaitingQueueConfig{.active_requests = 1,
+                                         .waiting_requests = 1,
+                                         .context_tokens = 16,
+                                         .decode_tokens = 1,
+                                         .num_rounds = kMaxInt32,
+                                         .mode = mode}
+                          .Validate()),
+                     std::runtime_error);
+        EXPECT_THROW((WaitingQueueConfig{.active_requests = kMaxInt32,
+                                         .waiting_requests = 1,
+                                         .context_tokens = 16,
+                                         .decode_tokens = kMaxInt32,
+                                         .num_rounds = kMaxInt32,
+                                         .mode = mode}
+                          .Validate()),
+                     std::runtime_error);
+    }
+    // Full-slots MaxNewTokens covers setup overshoot + extra page rounds + num_rounds.
+    const WaitingQueueConfig small_decode{.active_requests = 1,
+                                          .waiting_requests = 1,
+                                          .context_tokens = 16,
+                                          .decode_tokens = 1,
+                                          .num_rounds = 5,
+                                          .mode = WaitingQueueMode::kFullSlots};
+    EXPECT_GE(small_decode.MaxNewTokens(),
+              WaitingQueueConfig::kMaxAdmissionReserveTokens + WaitingQueueConfig::kPageSize + 5);
+}
+
 }  // namespace
 }  // namespace tokenspeed::benchmark
