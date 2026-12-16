@@ -20,15 +20,15 @@
 
 #include <optional>
 
+#include "checks.h"
 #include "clang-tidy/ClangTidyCheck.h"
-#include "clang-tidy/ClangTidyModuleRegistry.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Expr.h"
 #include "clang/ASTMatchers/ASTMatchFinder.h"
 #include "llvm/ADT/APSInt.h"
 #include "llvm/ADT/FoldingSet.h"
 
-namespace clang::tidy {
+namespace clang::tidy::tokenspeed {
 namespace {
 
 bool preservesRange(QualType from, QualType to, const ASTContext& context) {
@@ -149,14 +149,10 @@ public:
     }
 };
 
-class SchedulerModule final : public ClangTidyModule {
-public:
-    void addCheckFactories(ClangTidyCheckFactories& factories) override {
-        factories.registerCheck<CeilDivCheck>("tokenspeed-ceil-div");
-    }
-};
-
-ClangTidyModuleRegistry::Add<SchedulerModule> registration("tokenspeed-scheduler", "Scheduler invariant checks");
-
 }  // namespace
-}  // namespace clang::tidy
+
+void registerCeilDivCheck(ClangTidyCheckFactories& factories) {
+    factories.registerCheck<CeilDivCheck>("tokenspeed-ceil-div");
+}
+
+}  // namespace clang::tidy::tokenspeed

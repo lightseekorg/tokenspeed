@@ -210,6 +210,14 @@ def build_plugin(
     return True
 
 
+def fixture_check_name(fixture_path: Path) -> str:
+    """Derive the clang-tidy check name tested by a *_test.cpp fixture."""
+    stem = fixture_path.stem
+    if not stem.endswith("_test"):
+        raise ValueError(f"Expected *_test.cpp fixture, got {fixture_path.name}")
+    return f"tokenspeed-{stem.removesuffix('_test').replace('_', '-')}"
+
+
 def run_filecheck_tests(
     plugin_path: Path, toolchain: LlvmToolchain, plugin_dir: Path = PLUGIN_DIR
 ) -> int:
@@ -224,6 +232,7 @@ def run_filecheck_tests(
         raise SystemExit(f"No *_test.cpp fixtures found under {plugin_dir}")
 
     for fixture_src in fixtures:
+        check_name = fixture_check_name(fixture_src)
         with tempfile.TemporaryDirectory(prefix="scheduler-tidy-test-") as tmp_dir:
             staged = Path(tmp_dir) / "tokenspeed-scheduler" / "csrc" / fixture_src.name
             staged.parent.mkdir(parents=True, exist_ok=True)
@@ -233,7 +242,7 @@ def run_filecheck_tests(
                     str(toolchain.clang_tidy),
                     f"--load={plugin_path}",
                     "--config={}",
-                    "--checks=-*,tokenspeed-*",
+                    f"--checks=-*,{check_name}",
                     str(staged),
                     "--",
                     "-std=c++20",
@@ -255,7 +264,7 @@ def run_filecheck_tests(
                 [
                     str(toolchain.filecheck),
                     str(staged),
-                    "--implicit-check-not=[tokenspeed-",
+                    f"--implicit-check-not=[{check_name}]",
                 ],
                 input=tidy_proc.stdout,
                 capture_output=True,
