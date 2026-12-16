@@ -323,21 +323,13 @@ impl Shared {
         }
     }
 
-    /// Wait for the forward to complete and take its results.
-    fn take_completed(&self, forward: ForwardId) -> Result<CompletedForward, String> {
+    /// Take a ready result without holding the state lock across a health probe.
+    fn try_take_completed(&self, forward: ForwardId) -> Result<Option<CompletedForward>, String> {
         let mut state = self.state();
-        loop {
-            if let Some(failure) = &state.failure {
-                return Err(failure.clone());
-            }
-            if let Some(completed) = state.completed.remove(&forward) {
-                return Ok(completed);
-            }
-            state = self
-                .changed
-                .wait(state)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(failure) = &state.failure {
+            return Err(failure.clone());
         }
+        Ok(state.completed.remove(&forward))
     }
 
     fn mark_completion_exited(&self) {
@@ -651,9 +643,16 @@ impl DataPlane for PythonDataPlane {
         forward: &ForwardId,
         timeout: Duration,
     ) -> Result<bool, DataPlaneError> {
-        self.shared
+        let ready = self
+            .shared
             .wait_for_completion(*forward, timeout)
-            .map_err(DataPlaneError)
+            .map_err(DataPlaneError)?;
+        if !ready {
+            self.probe_device_health_if_stalled(
+                self.signal_poller.take_forward_health_probe_due(*forward),
+            )?;
+        }
+        Ok(ready)
     }
 
     fn supports_async_complete(&self) -> bool {
@@ -661,28 +660,23 @@ impl DataPlane for PythonDataPlane {
     }
 
     fn is_complete_ready(&self, pending: &ForwardId) -> Result<bool, DataPlaneError> {
-        // Ready once the completion thread holds the results: `complete`
-        // then returns without waiting.
-        let ready = self
-            .shared
-            .wait_for_completion(*pending, Duration::ZERO)
-            .map_err(DataPlaneError)?;
-        // Probe only while the device has not signalled the results; after
-        // that the completion thread is copying them.
-        if !ready && self.signal_poller.is_forward_ready(*pending) != Some(true) {
-            self.probe_device_health_if_stalled(
-                self.signal_poller.take_forward_health_probe_due(),
-            )?;
-        }
-        Ok(ready)
+        self.wait_for_completion(pending, Duration::ZERO)
     }
 
     fn complete(&mut self, forward: ForwardId) -> Result<ForwardResult, DataPlaneError> {
         let _span = profile::span("DataPlane::complete");
-        let CompletedForward { result, launched } = self
-            .shared
-            .take_completed(forward)
-            .map_err(DataPlaneError)?;
+        let CompletedForward { result, launched } = loop {
+            if let Some(completed) = self
+                .shared
+                .try_take_completed(forward)
+                .map_err(DataPlaneError)?
+            {
+                break completed;
+            }
+            // A slower replica member can enter commit before its result lands.
+            // Wake on completion or failure, and periodically check for device faults.
+            self.wait_for_completion(&forward, self.signal_poller.health_probe_interval())?;
+        };
         self.signal_poller.remove_forward(forward);
         // The profiler counts committed forwards, on the thread it traces.
         self.queue(Op::Committed(launched))?;

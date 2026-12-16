@@ -573,6 +573,7 @@ class Plane:
         self.unblock = threading.Event()
         self.completion_held = None
         self.completion_unblock = threading.Event()
+        self.async_fault = False
         self.failing = False
         self.completion_failing = False
         self.cumulative_probs = None
@@ -587,7 +588,8 @@ class Plane:
         pass
 
     def check_device_health(self):
-        pass
+        if self.async_fault:
+            raise RuntimeError("async device illegal memory access")
 
     def enter_forward_thread(self):
         self.note("enter_forward_thread")
@@ -606,16 +608,16 @@ class Plane:
         self.note("execute")
         token = self.next_token
         self.next_token += 1
-        if token == self.held:
-            self.unblock.wait()
+        if token == self.held and not self.unblock.wait(timeout=10):
+            raise TimeoutError("test did not release the held launch")
         if self.failing:
             raise RuntimeError("the launch failed")
         return token
 
     def complete(self, launched):
         self.note("complete")
-        if launched == self.completion_held:
-            self.completion_unblock.wait()
+        if launched == self.completion_held and not self.completion_unblock.wait(timeout=10):
+            raise TimeoutError("test did not release the held completion")
         if self.completion_failing:
             raise RuntimeError("the completion failed")
         from array import array
@@ -699,8 +701,34 @@ fn batch() -> ForwardBatchView {
     }
 }
 
-fn set(plane: &Py<PyAny>, name: &str, value: i64) {
-    Python::attach(|py| plane.setattr(py, name, value).unwrap());
+/// Declare the hold after the data plane so unwinding releases the worker
+/// before the data plane joins it.
+struct UnblockOnDrop(Py<PyAny>);
+
+impl UnblockOnDrop {
+    fn hold_launch(plane: &Py<PyAny>, token: i64) -> Self {
+        Python::attach(|py| {
+            plane.setattr(py, "held", token).unwrap();
+            Self(plane.getattr(py, "unblock").unwrap())
+        })
+    }
+
+    fn hold_completion(plane: &Py<PyAny>, token: i64) -> Self {
+        Python::attach(|py| {
+            plane.setattr(py, "completion_held", token).unwrap();
+            Self(plane.getattr(py, "completion_unblock").unwrap())
+        })
+    }
+}
+
+impl Drop for UnblockOnDrop {
+    fn drop(&mut self) {
+        Python::attach(|py| {
+            if let Err(error) = self.0.call_method0(py, "set") {
+                error.write_unraisable(py, Some(self.0.bind(py)));
+            }
+        });
+    }
 }
 
 /// The calls the stand-in recorded, with the thread each ran on.
@@ -878,11 +906,9 @@ fn wait_for_completion_tracks_both_launch_and_device_sync_without_blocking() {
         forward: Some(&batch),
         ..Dispatch::default()
     };
-    Python::attach(|py| {
-        plane.setattr(py, "held", 100).unwrap();
-        plane.setattr(py, "completion_held", 100).unwrap();
-    });
     let mut data_plane = start(&plane);
+    let launch = UnblockOnDrop::hold_launch(&plane, 100);
+    let completion = UnblockOnDrop::hold_completion(&plane, 100);
     let forward = data_plane
         .execute(scheduler.next_execution_plan(true, false), &dispatch)
         .unwrap()
@@ -894,13 +920,7 @@ fn wait_for_completion_tracks_both_launch_and_device_sync_without_blocking() {
         .unwrap());
 
     // Release Phase 1; Phase 2 (device sync inside complete()) is still held.
-    Python::attach(|py| {
-        plane
-            .getattr(py, "unblock")
-            .unwrap()
-            .call_method0(py, "set")
-            .unwrap()
-    });
+    drop(launch);
     // Wait until forward thread finished execute() (Barrier passes behind Execute).
     data_plane.ask(|reply| Op::Barrier { reply }).unwrap();
     assert!(!data_plane
@@ -908,13 +928,7 @@ fn wait_for_completion_tracks_both_launch_and_device_sync_without_blocking() {
         .unwrap());
 
     // Release Phase 2; wait_for_completion wakes immediately and complete() returns the tokens.
-    Python::attach(|py| {
-        plane
-            .getattr(py, "completion_unblock")
-            .unwrap()
-            .call_method0(py, "set")
-            .unwrap()
-    });
+    drop(completion);
     assert!(data_plane
         .wait_for_completion(&forward, Duration::from_secs(2))
         .unwrap());
@@ -929,8 +943,8 @@ fn a_later_launch_does_not_wait_behind_a_slow_completion() {
         forward: Some(&batch),
         ..Dispatch::default()
     };
-    Python::attach(|py| plane.setattr(py, "completion_held", 100).unwrap());
     let mut data_plane = start(&plane);
+    let completion = UnblockOnDrop::hold_completion(&plane, 100);
     let first = data_plane
         .execute(scheduler.next_execution_plan(true, false), &dispatch)
         .unwrap()
@@ -942,26 +956,11 @@ fn a_later_launch_does_not_wait_behind_a_slow_completion() {
 
     // A barrier queued behind `second` must complete while `first` is still
     // blocked inside completion sync, proving forward overlap is preserved.
-    let (cancel, cancelled) = mpsc::channel::<()>();
-    let held = Python::attach(|py| plane.clone_ref(py));
-    let watchdog = thread::spawn(move || {
-        let timed_out = cancelled.recv_timeout(Duration::from_secs(10)).is_err();
-        Python::attach(|py| {
-            held.getattr(py, "completion_unblock")?
-                .call_method0(py, "set")
-        })
-        .unwrap();
-        timed_out
-    });
     data_plane.ask(|reply| Op::Barrier { reply }).unwrap();
     assert!(!data_plane
         .wait_for_completion(&first, Duration::from_millis(5))
         .unwrap());
-    cancel.send(()).unwrap();
-    assert!(
-        !watchdog.join().unwrap(),
-        "the forward thread waited behind the completion thread"
-    );
+    drop(completion);
     assert_eq!(data_plane.complete(first).unwrap().output_tokens, [100]);
     assert_eq!(data_plane.complete(second).unwrap().output_tokens, [101]);
 }
@@ -1041,8 +1040,8 @@ fn a_commit_does_not_wait_behind_a_later_launch() {
         forward: Some(&batch),
         ..Dispatch::default()
     };
-    set(&plane, "held", 101);
     let mut data_plane = start(&plane);
+    let launch = UnblockOnDrop::hold_launch(&plane, 101);
     let first = data_plane
         .execute(scheduler.next_execution_plan(true, false), &dispatch)
         .unwrap()
@@ -1052,21 +1051,8 @@ fn a_commit_does_not_wait_behind_a_later_launch() {
         .execute(scheduler.next_execution_plan(true, false), &dispatch)
         .unwrap()
         .unwrap();
-    // A commit queued behind it would wait forever; release the held
-    // launch after a while regardless, and fail the test then.
-    let (cancel, cancelled) = mpsc::channel::<()>();
-    let held = Python::attach(|py| plane.clone_ref(py));
-    let watchdog = thread::spawn(move || {
-        let timed_out = cancelled.recv_timeout(Duration::from_secs(10)).is_err();
-        Python::attach(|py| held.getattr(py, "unblock")?.call_method0(py, "set")).unwrap();
-        timed_out
-    });
     assert_eq!(data_plane.complete(first).unwrap().output_tokens, [100]);
-    cancel.send(()).unwrap();
-    assert!(
-        !watchdog.join().unwrap(),
-        "the commit waited for the launch"
-    );
+    drop(launch);
     assert_eq!(data_plane.complete(second).unwrap().output_tokens, [101]);
 }
 
@@ -1664,8 +1650,9 @@ fn a_pool_ranks_loads_run_and_are_acknowledged_in_the_host() {
     assert!(call("load").unwrap_err().contains("have stopped"));
 }
 
-#[test]
-fn stalled_signal_surfaces_async_device_health_error() {
+fn assert_stalled_forward_error<T: std::fmt::Debug>(
+    wait: impl FnOnce(&mut PythonDataPlane, ForwardId) -> Result<T, DataPlaneError>,
+) {
     use std::sync::atomic::AtomicU32;
 
     let (plane, mut scheduler) = plane();
@@ -1685,30 +1672,7 @@ fn stalled_signal_surfaces_async_device_health_error() {
         .unwrap();
     data_plane.signal_poller.set_health_probe_interval_ms(15);
 
-    // Attach a check_device_health hook that simulates an asynchronous CUDA/NPU
-    // stream fault once `fault` is flipped on.
-    Python::attach(|py| {
-        let code = CString::new(
-            "def _install(plane):\n\
-             \tplane.async_fault = False\n\
-             \tplane.health_checks = 0\n\
-             \tdef _check():\n\
-             \t\tplane.health_checks += 1\n\
-             \t\tif plane.async_fault:\n\
-             \t\t\traise RuntimeError('async device illegal memory access')\n\
-             \tplane.check_device_health = _check\n",
-        )
-        .unwrap();
-        let module = PyModule::from_code(py, &code, c"health_test.py", c"health_test").unwrap();
-        module
-            .getattr("_install")
-            .unwrap()
-            .call1((plane.bind(py),))
-            .unwrap();
-    });
-
-    // The completion thread's sync never returns, as on a faulted device.
-    Python::attach(|py| plane.setattr(py, "completion_held", 100).unwrap());
+    let _completion = UnblockOnDrop::hold_completion(&plane, 100);
     let batch = batch();
     let dispatch = Dispatch {
         forward: Some(&batch),
@@ -1727,12 +1691,10 @@ fn stalled_signal_surfaces_async_device_health_error() {
         .record_forward_signal_for_test(forward, 1);
     assert!(!data_plane.is_complete_ready(&forward).unwrap());
 
-    // Flip the async device fault; after the stall interval elapses,
-    // is_complete_ready() must surface the error rather than return Ok(false)
-    // forever.
+    // No result or signal will arrive. Only a health probe can report the fault.
     Python::attach(|py| plane.setattr(py, "async_fault", true).unwrap());
     std::thread::sleep(Duration::from_millis(25));
-    let err = data_plane.is_complete_ready(&forward).unwrap_err();
+    let err = wait(&mut data_plane, forward).unwrap_err();
     assert!(
         err.0.contains("async device illegal memory access"),
         "{}",
@@ -1740,13 +1702,21 @@ fn stalled_signal_surfaces_async_device_health_error() {
     );
     // Subsequent polls also fail immediately.
     assert!(data_plane.poll_cache_events().is_err());
-    // Let the completion thread leave its sync so the data plane can drop.
-    Python::attach(|py| {
-        plane
-            .getattr(py, "completion_unblock")
-            .unwrap()
-            .call_method0(py, "set")
-            .unwrap()
+}
+
+#[test]
+fn stalled_signal_surfaces_async_device_health_error() {
+    assert_stalled_forward_error(|plane, forward| plane.is_complete_ready(&forward));
+}
+
+#[test]
+fn polling_a_stalled_forward_surfaces_device_errors() {
+    assert_stalled_forward_error(|plane, forward| {
+        plane.wait_for_completion(&forward, Duration::from_millis(2))
     });
-    drop(words);
+}
+
+#[test]
+fn blocking_on_a_stalled_forward_surfaces_device_errors() {
+    assert_stalled_forward_error(PythonDataPlane::complete);
 }
