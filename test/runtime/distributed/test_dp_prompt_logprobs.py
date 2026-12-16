@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""DP prompt chunks include peers with no prompt rows, over real NCCL."""
+"""Check sharded prompt scores against a dense head over NCCL and Gloo."""
 
 import sys
 from datetime import timedelta
@@ -34,7 +34,8 @@ from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
 register_cuda_ci(est_time=60, suite="runtime-2gpu", exclusive_group="process-groups")
 
-WORLD_SIZE = 2
+NCCL_WORLD_SIZE = 2
+GLOO_WORLD_SIZE = 4
 
 
 def test_only_head_groups_with_planned_rows_join_prompt_scoring():
@@ -84,24 +85,40 @@ def test_replicated_prompt_chunks_share_one_vocab_gather_budget(owners, limit):
     assert consumed == counts
 
 
-def _worker(rank: int, rendezvous: str):
+def _nccl_worker(rank: int, rendezvous: str):
     torch.cuda.set_device(rank)
+    torch.backends.cuda.matmul.allow_tf32 = False
     device = torch.device("cuda", rank)
     dist.init_process_group(
         "nccl",
         init_method=rendezvous,
         rank=rank,
-        world_size=WORLD_SIZE,
+        world_size=NCCL_WORLD_SIZE,
         device_id=device,
         timeout=timedelta(seconds=90),
     )
     try:
-        _check_prompt_chunks(rank, device)
+        _check_prompt_chunks(rank, device, attn_tp_size=1)
     finally:
         dist.destroy_process_group()
 
 
-def _check_prompt_chunks(rank: int, device: torch.device):
+def _gloo_worker(rank: int, rendezvous: str):
+    torch.set_num_threads(1)
+    dist.init_process_group(
+        "gloo",
+        init_method=rendezvous,
+        rank=rank,
+        world_size=GLOO_WORLD_SIZE,
+        timeout=timedelta(seconds=90),
+    )
+    try:
+        _check_prompt_chunks(rank, torch.device("cpu"), attn_tp_size=2)
+    finally:
+        dist.destroy_process_group()
+
+
+def _check_prompt_chunks(rank: int, device: torch.device, *, attn_tp_size: int):
     from transformers import PretrainedConfig
 
     from tokenspeed.runtime.distributed.comm_backend.nccl import NcclBackend
@@ -122,9 +139,11 @@ def _check_prompt_chunks(rank: int, device: torch.device):
     )
     from tokenspeed.runtime.utils.env import global_server_args_dict
 
-    torch.backends.cuda.matmul.allow_tf32 = False
     global_server_args_dict["force_deterministic_rsag"] = True
-    group = tuple(range(WORLD_SIZE))
+    group = tuple(range(dist.get_world_size()))
+    owner = rank // attn_tp_size
+    # NcclBackend looks up this key for torch.distributed collectives.
+    # The registered process group selects Gloo for CPU tensors.
     process_group_manager.register_process_group("nccl", group, dist.group.WORLD)
     set_global_backend(NcclBackend())
     vocab, hidden_size = 32768, 8
@@ -156,13 +175,17 @@ def _check_prompt_chunks(rank: int, device: torch.device):
             tp_rank=rank,
             tp_size=len(group),
             tp_group=group,
-            attn_tp_size=1,
+            attn_tp_size=attn_tp_size,
             dp_lm_head_tp=True,
             skip_all_gather=True,
         )
         processor.prepare_communication(head)
         # Uneven plans, an idle peer and a decode-only peer in turn.
-        for counts, scoring in [((1, 7), (0, 1)), ((0, 7), (1,)), ((7, 2), (0,))]:
+        # With two replicas and limit 3 the first chunk takes one row from
+        # owner 0 and two from owner 1. Peers replicate rows only within an owner.
+        for rows, scoring_owners in [((1, 7), (0, 1)), ((0, 7), (1,)), ((7, 2), (0,))]:
+            counts = [rows[r // attn_tp_size] for r in group]
+            scoring = frozenset(r for r in group if r // attn_tp_size in scoring_owners)
             for chunk in (1, 3, 16):
                 count = counts[rank]
                 hidden = (
@@ -171,9 +194,10 @@ def _check_prompt_chunks(rank: int, device: torch.device):
                     )
                     % 13
                     - 6
+                    + owner
                 ).float() / 8
                 targets = (
-                    torch.arange(count, device=device, dtype=torch.int64) * 13 + rank
+                    torch.arange(count, device=device, dtype=torch.int64) * 13 + owner
                 )
                 plan = None
                 top_k = 5 if order == "torch" else 0
@@ -183,7 +207,7 @@ def _check_prompt_chunks(rank: int, device: torch.device):
                         targets=targets,
                         slots=torch.zeros(count, device=device, dtype=torch.int64),
                         num_input_rows=count,
-                        chunk_tokens=chunk + rank % 2,
+                        chunk_tokens=chunk + owner,
                         rows_per_rank=None,
                         gathered_to_rows=None,
                         top_k=top_k,
@@ -197,10 +221,10 @@ def _check_prompt_chunks(rank: int, device: torch.device):
                     forward_mode=mode,
                     query_shard=None,
                     input_logprob_rows=plan,
-                    prompt_logprob_ranks=frozenset(scoring),
+                    prompt_logprob_ranks=scoring,
                     gather_ids=sampled,
                     all_decode_or_idle=False,
-                    global_num_tokens=list(counts),
+                    global_num_tokens=counts,
                     logits_rows_selected=not count,
                 )
                 output = processor(None, hidden, head, metadata)
@@ -219,6 +243,12 @@ def _check_prompt_chunks(rank: int, device: torch.device):
                         assert torch.equal(output.input_top_logprobs_idx, ids)
 
 
-@pytest.mark.skipif(torch.cuda.device_count() < WORLD_SIZE, reason="requires two GPUs")
+@pytest.mark.skipif(
+    torch.cuda.device_count() < NCCL_WORLD_SIZE, reason="requires two GPUs"
+)
 def test_dp_prompt_chunks_nccl(tmp_path):
-    mp.spawn(_worker, args=((tmp_path / "rv").as_uri(),), nprocs=WORLD_SIZE)
+    mp.spawn(_nccl_worker, args=((tmp_path / "rv").as_uri(),), nprocs=NCCL_WORLD_SIZE)
+
+
+def test_replicated_dp_prompt_chunks_gloo(tmp_path):
+    mp.spawn(_gloo_worker, args=((tmp_path / "rv").as_uri(),), nprocs=GLOO_WORLD_SIZE)
