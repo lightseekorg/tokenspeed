@@ -23,18 +23,14 @@
 MAX_QUERY_TILE = 8192
 
 
-def query_rows_per_tile(key_capacity: int, index_k_format: str, score_bytes: int) -> int:
-    """Cap the candidate payload at 768 MiB, excluding eight header words per row."""
+def query_rows_per_tile(
+    key_capacity: int, index_k_format: str, score_bytes: int
+) -> int:
+    """Bound long tiles so the candidate records fit 256 MiB of scratch."""
     if key_capacity >= 65536:
         if index_k_format == "mxfp4" and score_bytes == 2:
-            # At 64K the selector packs BF16 scores and indices into 32 bits.
-            # At 128K each row takes 24K eight-byte records, then up to 48K.
-            if key_capacity > 131072:
-                return 2048
-            if key_capacity > 65536:
-                return 4096
+            # BF16 and a 16-bit key ID share one word through 64K keys.
+            return 2048 if key_capacity == 65536 else 1024
         if index_k_format == "fp8_scaled" and score_bytes == 4:
-            # FP8 also competes with the smaller fused scoring workspace.
-            # Use the previous long-query limit of 8 * top_k records per row.
-            return 2048
+            return 1024
     return MAX_QUERY_TILE

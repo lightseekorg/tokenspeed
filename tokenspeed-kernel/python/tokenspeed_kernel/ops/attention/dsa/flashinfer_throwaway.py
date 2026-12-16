@@ -37,7 +37,9 @@ from tokenspeed_kernel.ops.attention.dsa._triton.topk import (
     gather_mxfp4_index_k_workspace_into,
     quantize_index_query_weights,
 )
-from tokenspeed_kernel.ops.attention.dsa._workspace import current_dsa_prefill_query_rows
+from tokenspeed_kernel.ops.attention.dsa._workspace import (
+    current_dsa_prefill_query_rows,
+)
 from tokenspeed_kernel.ops.attention.dsa.deep_gemm import (
     _check_out,
     _mxfp4_scoring_weights,
@@ -114,14 +116,19 @@ class _PrefillWorkspace:
         self.mxfp4 = width == 64
         storage = torch.uint8 if self.mxfp4 else torch.float8_e4m3fn
         self.q = torch.empty((tile, heads, width), dtype=storage, device=device)
-        self.q_scales = torch.empty((tile, heads), dtype=torch.int32, device=device) if self.mxfp4 else None
+        self.q_scales = (
+            torch.empty((tile, heads), dtype=torch.int32, device=device)
+            if self.mxfp4
+            else None
+        )
         self.weights = torch.empty((tile, heads), dtype=dtype, device=device)
         self.starts = torch.empty(tile, dtype=torch.int32, device=device)
         self.ends = torch.empty_like(self.starts)
         self.k = torch.empty((capacity, width), dtype=storage, device=device)
         self.k_scales = (
             torch.empty((capacity, 4), dtype=torch.uint8, device=device)
-            if self.mxfp4 else torch.empty(capacity, dtype=torch.float32, device=device)
+            if self.mxfp4
+            else torch.empty(capacity, dtype=torch.float32, device=device)
         )
         self.indices = torch.empty((tile, topk), dtype=torch.int32, device=device)
         self.candidate_workspace = _CandidateWorkspace()
@@ -131,10 +138,12 @@ class _PrefillWorkspace:
         self, q, q_scales, weights, starts, ends, pages, slots, page_size, out, lengths
     ):
         pdl = pdl_enabled()
-        gather = gather_mxfp4_index_k_workspace_into if self.mxfp4 else gather_fp8_index_k_workspace_into
-        gather(
-            pages, slots, page_size=page_size, codes=self.k, scales=self.k_scales
+        gather = (
+            gather_mxfp4_index_k_workspace_into
+            if self.mxfp4
+            else gather_fp8_index_k_workspace_into
         )
+        gather(pages, slots, page_size=page_size, codes=self.k, scales=self.k_scales)
         tile = len(self.q)
         binding = object() if _CAPTURE_DIR and not is_warming_up() else None
         for begin in range(0, len(q), tile):
@@ -148,7 +157,13 @@ class _PrefillWorkspace:
                     starts[span],
                     ends[span],
                     lengths[span],
-                    outputs=(self.q, self.q_scales, self.weights, self.starts, self.ends),
+                    outputs=(
+                        self.q,
+                        self.q_scales,
+                        self.weights,
+                        self.starts,
+                        self.ends,
+                    ),
                     topk=self.indices.shape[1],
                     enable_pdl=pdl,
                 )
@@ -162,7 +177,12 @@ class _PrefillWorkspace:
                     self.weights[rows:].zero_()
                     self.starts[rows:].copy_(ends[span][-1:])
                     self.ends[rows:].copy_(ends[span][-1:])
-                torch.clamp(ends[span] - starts[span], min=0, max=self.indices.shape[1], out=lengths[span])
+                torch.clamp(
+                    ends[span] - starts[span],
+                    min=0,
+                    max=self.indices.shape[1],
+                    out=lengths[span],
+                )
             key_format = "mxfp4" if self.mxfp4 else "fp8_scaled"
             if self.plan is None:
                 self.plan = prepare_kimi_prefill(
@@ -191,9 +211,17 @@ class _PrefillWorkspace:
                 )
 
                 run_with_diagnostics(
-                    self.plan, self.q, self.k, self.k_scales, self.weights,
-                    self.starts, self.ends, query_scales=self.q_scales,
-                    live_rows=rows, live_keys=len(slots), directory=_CAPTURE_DIR,
+                    self.plan,
+                    self.q,
+                    self.k,
+                    self.k_scales,
+                    self.weights,
+                    self.starts,
+                    self.ends,
+                    query_scales=self.q_scales,
+                    live_rows=rows,
+                    live_keys=len(slots),
+                    directory=_CAPTURE_DIR,
                     binding=binding,
                 )
             out[span].copy_(self.indices[:rows])
@@ -205,7 +233,9 @@ def _forward_workspace(q, capacity, topk, logits_dtype):
         return None
     stream = (q.device, torch.cuda.current_stream(q.device).cuda_stream)
     longest = max(len(q), current_dsa_prefill_query_rows())
-    limit = query_tile_limit(capacity, logits_dtype, "mxfp4" if q.dtype == torch.uint8 else "fp8_scaled")
+    limit = query_tile_limit(
+        capacity, logits_dtype, "mxfp4" if q.dtype == torch.uint8 else "fp8_scaled"
+    )
     rows = min(limit, longest)
     tile = max(8, 1 << (rows - 1).bit_length())
     shape = (tile, capacity, topk, logits_dtype, q.shape[1], q.shape[2])
@@ -403,9 +433,16 @@ if _CAPABILITY.satisfied_by(current_platform()):
             workspace = _forward_workspace(q, capacity, topk, logits_dtype)
             if workspace is not None:
                 workspace.select(
-                    q, None, combined, row_starts, row_ends,
+                    q,
+                    None,
+                    combined,
+                    row_starts,
+                    row_ends,
                     index_k_cache.view(-1, page_size * 132),
-                    kv_workspace_slots, page_size, out, lens_out,
+                    kv_workspace_slots,
+                    page_size,
+                    out,
+                    lens_out,
                 )
                 return out, lens_out
             keys, scales = gather_fp8_index_k_workspace(
@@ -454,7 +491,9 @@ if _CAPABILITY.satisfied_by(current_platform()):
                 indices,
                 logits_dtype=logits_dtype,
                 enable_pdl=pdl_enabled(),
-                candidate_max_factor=serving_candidate_factor(tile, key_format, logits_dtype),
+                candidate_max_factor=serving_candidate_factor(
+                    tile, key_format, logits_dtype
+                ),
                 query_scales=words,
             )
             if _CAPTURE_DIR and not is_warming_up():

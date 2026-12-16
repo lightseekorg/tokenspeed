@@ -440,7 +440,13 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
         index_k_format = global_server_args_dict["dsa_index_k_format"] or "fp8_scaled"
         if (
             global_server_args_dict["enable_throwaway_topk"]
-            and (index_k_format == "fp8_scaled" or (index_k_format == "mxfp4" and self.indexer_logits_dtype == torch.bfloat16))
+            and (
+                index_k_format == "fp8_scaled"
+                or (
+                    index_k_format == "mxfp4"
+                    and self.indexer_logits_dtype == torch.bfloat16
+                )
+            )
             and global_server_args_dict["dsa_slot_order"] == "selection"
             and global_server_args_dict["numerics"] not in BITWISE_ENVELOPES
         ):

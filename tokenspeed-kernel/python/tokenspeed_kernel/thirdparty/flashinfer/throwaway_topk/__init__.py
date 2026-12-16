@@ -25,9 +25,10 @@ from functools import cache
 from importlib.util import module_from_spec, spec_from_file_location
 
 import torch
-
 from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._tiles import (
     MAX_QUERY_TILE as MAX_QUERY_TILE,
+)
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._tiles import (
     query_rows_per_tile,
 )
 
@@ -49,8 +50,15 @@ def serving_candidate_factor(
 ) -> int:
     """Choose the candidate capacity for the configured score format."""
     if index_k_format == "mxfp4" and logits_dtype == torch.bfloat16:
-        return 24
-    if tile >= 2048 and index_k_format == "fp8_scaled" and logits_dtype == torch.float32:
+        # Each row needs eight header words plus factor * 2048 records.
+        # For a 1K tile the largest whole factor below 256 MiB is 15.
+        # Packed 64K tiles already use at most 8 * top-k records per row.
+        return 15 if tile == 1024 else 24
+    if (
+        tile >= 1024
+        and index_k_format == "fp8_scaled"
+        and logits_dtype == torch.float32
+    ):
         return 8
     return CANDIDATE_MAX_FACTOR
 
@@ -120,7 +128,9 @@ def _mxfp4_bf16_prefill():
     original_policy = private._row_sampling_policy
 
     def sampling_policy(*args, **kwargs):
-        return dict(original_policy(*args, **kwargs), count_override=2048, rank_sigma=5.0)
+        return dict(
+            original_policy(*args, **kwargs), count_override=2048, rank_sigma=5.0
+        )
 
     private._row_sampling_policy = sampling_policy
     return private.ThrowawayTopK
@@ -163,10 +173,19 @@ def prepare_kimi_prefill(
         policy.update(kv_pairing=True, shared_kv_queries=True)
     if native_mxfp4 and q.shape[1] != 32:
         raise ValueError("Kimi MXFP4 prefill requires 32 query heads")
+    # MXFP4 shares K across queries at 256K on CuTeDSL. The measured
+    # PrimsTS wins are at 128K and above 256K for a full 1K rank tile.
     primsts = (
         _PRIMSTS
-        and not mxfp4 and logits_dtype == torch.float32
-        and len(q) == 1024 and 65536 <= len(keys) <= 262144
+        and len(q) == 1024
+        and (
+            (native_mxfp4 and (len(keys) == 131072 or len(keys) > 262144))
+            or (
+                not mxfp4
+                and logits_dtype == torch.float32
+                and 65536 <= len(keys) <= 262144
+            )
+        )
     )
     # K1-K4 overwrite this scratch on every invocation. Q/K, bounds and
     # output bindings stay private and survive other layers using the pool.
@@ -189,13 +208,18 @@ def prepare_kimi_prefill(
         **model,
         compression_ratio=1,
         logits_dtype=logits_dtype,
-        math_mode="native_bf16" if logits_dtype == torch.bfloat16 else ("relu_fast" if primsts else "relu_strict"),
+        math_mode="native_bf16" if logits_dtype == torch.bfloat16 else "relu_strict",
         pdl=enable_pdl,
         _filter_config=policy,
     )
-    if primsts:
+    if primsts and native_mxfp4:
+        if plan.resolved_backend != "primsts" or not plan.prims_mxfp4:
+            raise RuntimeError("FlashInfer did not bind the PrimsTS MXFP4 filter")
+    elif primsts:
         if not plan._prims_banked_candidates:
-            raise RuntimeError("FlashInfer did not bind the requested PrimsTS candidate filter")
+            raise RuntimeError(
+                "FlashInfer did not bind the requested PrimsTS candidate filter"
+            )
         # The prepared stages already bind the first offline choice. Drop tuning
         # closures that refer back to the plan and would retain live device tensors.
         for engine in (plan, plan._backend):

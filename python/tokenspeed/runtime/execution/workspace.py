@@ -160,7 +160,9 @@ class WorkspacePool:
         this frozen pool. As with allocate, the caller owns stream ordering.
         """
         if not self._frozen or self._block.data_ptr() != address:
-            raise RuntimeError("The bound workspace is no longer frozen at this address")
+            raise RuntimeError(
+                "The bound workspace is no longer frozen at this address"
+            )
 
     def freeze(self) -> None:
         """Pin the block's address; growth now raises. Call before graph capture."""

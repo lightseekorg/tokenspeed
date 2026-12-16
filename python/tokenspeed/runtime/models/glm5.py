@@ -1344,7 +1344,10 @@ class GlmDsaSparseAttentionMixin:
         """
         if self.prefill_indexer_model is not None:
             warmup_dsa_prefill_topk(
-                self.prefill_indexer_model, q.device, self.indexer_logits_dtype, index_k_format or "fp8_scaled"
+                self.prefill_indexer_model,
+                q.device,
+                self.indexer_logits_dtype,
+                index_k_format or "fp8_scaled",
             )
         # The host lengths are equal on every rank, so all skip the gather together.
         max_candidates = int(candidate_lens_cpu.max()) if q.shape[0] else 0
@@ -1370,7 +1373,9 @@ class GlmDsaSparseAttentionMixin:
 
         num_rows = q.shape[0]
         tp_size = self.mapping.attn.tp_size
-        if not _split_prefill_index_queries(self.prefill_topk_tp_split, tp_size, num_rows):
+        if not _split_prefill_index_queries(
+            self.prefill_topk_tp_split, tp_size, num_rows
+        ):
             return select(slice(0, num_rows))
         # 16-row slices stay 64-byte aligned, so Triton never recompiles during serving.
         per_rank = -(-num_rows // (tp_size * _PREFILL_TOPK_ROW_ALIGN)) * (

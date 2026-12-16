@@ -504,7 +504,11 @@ def prefill_topk_to_global_slots(
 
 @triton.jit(
     do_not_specialize=[
-        "num_slots", "capacity", "page_stride", "code_stride", "scale_stride"
+        "num_slots",
+        "capacity",
+        "page_stride",
+        "code_stride",
+        "scale_stride",
     ]
 )
 def _gather_index_k_workspace_kernel(
@@ -733,9 +737,16 @@ def gather_fp8_index_k_workspace_into(pages, slots, *, page_size, codes, scales)
         or not codes.is_contiguous()
         or not scales.is_contiguous()
     ):
-        raise ValueError("Expected contiguous FP8 key codes and FP32 scales on the page device")
+        raise ValueError(
+            "Expected contiguous FP8 key codes and FP32 scales on the page device"
+        )
     _gather_index_k(
-        pages, slots, page_size, 128, len(codes), torch.float32,
+        pages,
+        slots,
+        page_size,
+        128,
+        len(codes),
+        torch.float32,
         (codes.view(torch.uint8), scales),
     )
 

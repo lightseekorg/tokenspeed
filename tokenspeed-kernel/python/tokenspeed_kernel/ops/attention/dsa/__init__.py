@@ -3081,8 +3081,15 @@ __all__ = [
     "select_dsa_prefill_topk_for_rows",
 ]
 
-def observe_dsa_request_recovery(directory, requests, layer, *, rank, size, group, split):
-    """Observe a single request-scoped selective top-k operation across its TP group."""
-    from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk.diagnostics import observe_requests
 
-    return observe_requests(directory, requests, layer, rank=rank, size=size, group=group, split=split)
+def observe_dsa_request_recovery(
+    directory, requests, layer, *, rank, size, group, split
+):
+    """Observe a single request-scoped selective top-k operation across its TP group."""
+    from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk.diagnostics import (
+        observe_requests,
+    )
+
+    return observe_requests(
+        directory, requests, layer, rank=rank, size=size, group=group, split=split
+    )

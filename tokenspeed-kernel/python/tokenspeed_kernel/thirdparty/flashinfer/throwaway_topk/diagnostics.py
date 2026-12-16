@@ -33,7 +33,6 @@ from pathlib import Path
 
 import torch
 import torch.distributed as dist
-
 from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk import MAX_KEY_ROWS
 
 
@@ -112,14 +111,28 @@ class RequestRecovery:
         self.tiles = 0
 
     def add(
-        self, query, keys, scales, weights, query_scales, starts, ends, counts, needs, binding=None
+        self,
+        query,
+        keys,
+        scales,
+        weights,
+        query_scales,
+        starts,
+        ends,
+        counts,
+        needs,
+        binding=None,
     ):
         if not self.owner:
             return
         if binding is not None:
             # Each tile overwrites the query scratch. All tiles in this binding
             # share the gathered keys until the next range or layer.
-            query, weights, query_scales = query.clone(), weights.clone(), query_scales.clone()
+            query, weights, query_scales = (
+                query.clone(),
+                weights.clone(),
+                query_scales.clone(),
+            )
             if binding not in self.bound_keys:
                 self.bound_keys[binding] = keys.clone(), scales.clone()
             keys, scales = self.bound_keys[binding]
@@ -128,7 +141,9 @@ class RequestRecovery:
         padding_bounds = (
             (int(starts[-1]), int(ends[-1])) if len(starts) > live_rows else None
         )
-        values, lengths = torch.unique_consecutive(starts[:live_rows], return_counts=True)
+        values, lengths = torch.unique_consecutive(
+            starts[:live_rows], return_counts=True
+        )
         begin = 0
         for key, length in zip(values.tolist(), lengths.tolist(), strict=True):
             rid = self.requests[key]

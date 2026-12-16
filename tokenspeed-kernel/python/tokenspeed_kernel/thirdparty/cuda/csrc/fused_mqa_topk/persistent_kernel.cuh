@@ -522,7 +522,7 @@ __launch_bounds__(kNumThreads, 1) void fused_mqa_topk_fp8_prefill_kernel(
   __shared__ uint32_t tmem_ptr;
   __shared__ ClaimEntry entries[2];
   __shared__ float gate_s[kBlockRows];
-  __shared__ uint32_t sel_recover, sel_staged, sel_short,
+  __shared__ uint32_t sel_recover, sel_ambiguous, sel_staged, sel_short,
       row_offset[kBlockRows + 1];
   __shared__ uint32_t defer_head, unsafe_rows, pause_req, epoch_kind;
 

@@ -122,7 +122,6 @@ from tokenspeed.runtime.grammar.capturable_grammar import (
     create_grammar_runtime,
     setup_grammar_step,
 )
-from tokenspeed.runtime.layers.attention.dsa_recovery import observe_forward_requests
 from tokenspeed.runtime.layers.attention.backends.base import (
     resolve_cuda_graph_support,
 )
@@ -137,6 +136,7 @@ from tokenspeed.runtime.layers.attention.backends.remote_cache import (
 )
 from tokenspeed.runtime.layers.attention.backends.support import resolve_tree_support
 from tokenspeed.runtime.layers.attention.configs.base import is_block_drafter
+from tokenspeed.runtime.layers.attention.dsa_recovery import observe_forward_requests
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
     validate_scheduler_config,
     validate_state_checkpoint_in_forward,
@@ -3481,9 +3481,12 @@ class ModelExecutor:
                 ), dsa_prefill_workspaces(
                     enabled=num_extends > 0
                     and global_server_args_dict["enable_throwaway_topk"],
-                    scratch=(workspace_pool(self.device), self.execution_stream)
-                    if num_extends > 0 and global_server_args_dict["enable_throwaway_topk"]
-                    else None,
+                    scratch=(
+                        (workspace_pool(self.device), self.execution_stream)
+                        if num_extends > 0
+                        and global_server_args_dict["enable_throwaway_topk"]
+                        else None
+                    ),
                 ):
                     self._log_dp_sampling_route(bs, ctx)
                     forward_step_start = 0.0

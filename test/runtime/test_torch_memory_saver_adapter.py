@@ -3493,7 +3493,10 @@ def test_tuned_projection_survives_repeated_memory_release(monkeypatch):
 
 
 def _check_kimi_throwaway_format_on_cuda(index_format):
+    import os
+
     from tokenspeed_kernel.ops.attention.dsa import (
+        current_dsa_prefill_workspaces,
         dsa_prefill_topk,
         dsa_prefill_workspaces,
     )
@@ -3513,12 +3516,22 @@ def _check_kimi_throwaway_format_on_cuda(index_format):
         (128, 4096),
         (257, 8192),
         (1024, 131072),
+        (1024, 262144),
+        (1024, 524288),
         (16384, 131072),
         (24576, 1048576),
     ):
         with saver.named_region("runtime_states"):
-            q = torch.zeros((rows, 32, width), dtype=torch.uint8 if mxfp4 else torch.bfloat16, device="cuda")
-            qs = torch.full((rows, 32), 0x7f7f7f7f, dtype=torch.int32, device="cuda") if mxfp4 else None
+            q = torch.zeros(
+                (rows, 32, width),
+                dtype=torch.uint8 if mxfp4 else torch.bfloat16,
+                device="cuda",
+            )
+            qs = (
+                torch.full((rows, 32), 0x7F7F7F7F, dtype=torch.int32, device="cuda")
+                if mxfp4
+                else None
+            )
             weights = torch.ones((rows, 32), device="cuda")
             slots = torch.arange(keys, dtype=torch.int64, device="cuda")
             plane = torch.zeros(
@@ -3566,6 +3579,26 @@ def _check_kimi_throwaway_format_on_cuda(index_format):
                 score(rows)
                 pool.allocate(((1 << 20,), torch.int32))[0].fill_(17)
                 score(rows)
+                if (
+                    os.environ.get("TOKENSPEED_THROWAWAY_PRIMSTS") == "1"
+                    and rows >= 1024
+                ):
+                    stream = torch.cuda.current_stream()
+                    owner = current_dsa_prefill_workspaces()[
+                        (q.device, stream.cuda_stream)
+                    ]
+                    assert owner.candidate_workspace.pool is pool
+                    assert (
+                        owner.plan._candidate_arena.data_ptr()
+                        == owner.candidate_workspace.pointer
+                    )
+                    use_prims = (
+                        keys == 131072 or keys > 262144 if mxfp4 else keys <= 262144
+                    )
+                    assert owner.plan.resolved_backend == (
+                        "primsts" if use_prims else "cutedsl"
+                    )
+                    del owner
         saved = [(t, t.data_ptr(), t.cpu()) for t in (q, weights, plane, out, lens)]
         if qs is not None:
             saved.append((qs, qs.data_ptr(), qs.cpu()))
@@ -3600,7 +3633,13 @@ def _check_kimi_mxfp4_throwaway_prefill_on_cuda():
     _check_kimi_throwaway_format_on_cuda("mxfp4")
 
 
-@pytest.mark.parametrize("check", [_check_kimi_throwaway_prefill_on_cuda, _check_kimi_mxfp4_throwaway_prefill_on_cuda])
+@pytest.mark.parametrize(
+    "check",
+    [
+        _check_kimi_throwaway_prefill_on_cuda,
+        _check_kimi_mxfp4_throwaway_prefill_on_cuda,
+    ],
+)
 def test_kimi_throwaway_prefill_survives_sleep_and_growth(check):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in {
         (10, 0),

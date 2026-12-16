@@ -625,6 +625,7 @@ if (warp_idx == 8) {
         defer_head = sel_vblock;
         atomicExch(&pause_req, 1u);
       }
+      sel_ambiguous = 0;
       sel_recover = recover;
       sel_staged = staged;
       sel_short = short_rows;
@@ -660,18 +661,24 @@ if (warp_idx == 8) {
             const uint32_t cnt = __ldcg(row_counts + r);
             int* o = out + (uint64_t)r * topk;
             if (!selection::select_staged_row(codes, cnt, vals + base,
-                                              indices + base, o, topk, hist))
-              selection::select_row(codes, cnt, vals + base, indices + base, o,
-                                    topk, hist);
+                                              indices + base, o, topk, hist) &&
+                !selection::select_row(codes, cnt, vals + base, indices + base,
+                                       o, topk, hist) &&
+                lane == 0)
+              atomicExch(&sel_ambiguous, 1u);
           }
         }
         cutlass::arch::NamedBarrier(kMathThreads, kBarSelect).sync();
       }
     }
-    // Every row is final here: the last selection round ends with a barrier,
-    // and a recovered block skipped the rounds right after the barrier above.
-    // Short rows were written relative already.
-    if (!recover)
+    // The last round's barrier publishes every warp's boundary decision.
+    // Rescan each ambiguous block once, just like a candidate overflow.
+    if (!recover && sel_ambiguous && math_tid == 0) {
+      defer_next[sel_vblock] = int(defer_head);
+      defer_head = sel_vblock;
+      atomicExch(&pause_req, 1u);
+    }
+    if (!recover && !sel_ambiguous)
       make_relative(out, topk, rows, sel_row_base, starts_g, math_tid,
                     kMathThreads, [&](uint32_t local) {
                       return sel_entry.ends[local] - sel_entry.starts[local] <=

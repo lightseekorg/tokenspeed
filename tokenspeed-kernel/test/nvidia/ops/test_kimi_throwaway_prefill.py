@@ -44,7 +44,9 @@ from utils import assert_no_cute_compile, assert_no_triton_compile
 @pytest.mark.parametrize(
     "fmt,dtype", [("fp8_scaled", torch.float32), ("mxfp4", torch.bfloat16)]
 )
-def test_long_query_tiles_fit_chunked_topk_budget(rows, keys, fmt, dtype):
+def test_long_query_tiles_fit_frozen_workspace_and_chunked_topk_budget(
+    rows, keys, fmt, dtype
+):
     tile = query_tile_limit(keys, dtype, fmt)
     assert 0 < tile <= rows and rows % tile == 0
     # H32 K2 retains 3/16 of the key pool, at least 8 * 2048 entries.
@@ -56,10 +58,12 @@ def test_long_query_tiles_fit_chunked_topk_budget(rows, keys, fmt, dtype):
     records = min(factor * 2048, max(16384, 3 * keys // 16))
     record_bytes = 4 if not fp8 and keys <= 65536 else 8
     arena = tile * (records + 8) * record_bytes
-    assert arena <= (257 if fp8 else 769) << 20
+    assert arena <= 256 << 20
     chunk = (512 << 20) // (keys * dtype.itemsize)
     dense_pair = (2 * keys - chunk) * chunk * dtype.itemsize
-    bindings = keys * (132 if fp8 else 68) + tile * (8192 + 8 + 32 * (132 if fp8 else 70))
+    bindings = keys * (132 if fp8 else 68) + tile * (
+        8192 + 8 + 32 * (132 if fp8 else 70)
+    )
     quantized = rows * 32 * 132 if fp8 else 0
     assert arena + bindings + quantized < dense_pair
 
@@ -251,6 +255,7 @@ def test_dispatch_bypass_only_records_metadata(tmp_path):
 
 def _exercise_request_recovery(rank, folder):
     from pathlib import Path
+
     import torch.distributed as dist
     from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk.diagnostics import (
         RequestRecovery,
@@ -334,7 +339,6 @@ def test_severe_recovery_is_per_request_and_call_across_tp(tmp_path):
 @pytest.mark.parametrize("empty_padding", [False, True])
 def test_kimi_throwaway_recovery_captures_real_rows(tmp_path, empty_padding):
     from tokenspeed_kernel.ops.attention.dsa.flashinfer_throwaway import _pad_row_bounds
-
     from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk import (
         prepare_kimi_prefill,
     )
@@ -352,7 +356,9 @@ def test_kimi_throwaway_recovery_captures_real_rows(tmp_path, empty_padding):
     ends = torch.full_like(starts, keys)
     indices = torch.empty(rows, 2048, device="cuda", dtype=torch.int32)
     if empty_padding:
-        starts, ends = _pad_row_bounds(starts[:live_rows], ends[:live_rows], rows - live_rows)
+        starts, ends = _pad_row_bounds(
+            starts[:live_rows], ends[:live_rows], rows - live_rows
+        )
     args = query, key, scale, weights, starts, ends
     plan = prepare_kimi_prefill(
         *args,
@@ -389,7 +395,14 @@ def test_kimi_throwaway_recovery_captures_real_rows(tmp_path, empty_padding):
 
 @pytest.mark.parametrize(
     "rows,workspace_keys,span",
-    [(33, 5001, 4000), (513, 131073, 65536), (1025, 131073, 65536), (8201, 32769, 4000)],
+    [
+        (33, 5001, 4000),
+        (513, 131073, 65536),
+        (1025, 131073, 65536),
+        (8201, 32769, 4000),
+        (1024, 131072, 65536),
+        (1024, 524288, 131072),
+    ],
 )
 def test_mxfp4_selective_prefill_matches_native_bf16_scores(
     rows, workspace_keys, span, tmp_path
@@ -429,12 +442,14 @@ def test_mxfp4_selective_prefill_matches_native_bf16_scores(
     start_shape_capture()
     try:
         import sys
+
         from tokenspeed_kernel.ops.attention.dsa import (
             dsa_prefill_query_ranges,
             dsa_prefill_workspaces,
         )
-        from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk import prepare_kimi_prefill
-
+        from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk import (
+            prepare_kimi_prefill,
+        )
 
         def select_live_weights(span):
             return dsa_prefill_topk(

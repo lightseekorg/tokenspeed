@@ -35,7 +35,11 @@ without a matching native registration.
 
 ## Kimi-K3.1-Pro selective prefill
 
-MXFP4 with BF16 index logits uses a single policy across requests. K1 draws 2,048 samples with rank sigma 5. The candidate arena is capped at 24 times top-k before the kernel's own limits.
+Both MXFP4 backends draw 2,048 samples with rank sigma 5. At 1,024 rows
+per tile, the filter caps each row at 15 times top-k before the kernel's
+own limits. This leaves room for the eight header words per row in a
+256 MiB workspace. Other MXFP4 tiles keep the 24 times top-k cap. The
+exact recovery pass handles overflow and underfilled rows.
 
 On SM100/103, `--enable-throwaway-topk` opts the Kimi 32-head, 128-channel FP8 or MXFP4
 indexer into selective prefill scoring. The gate uses each query's visible
@@ -48,8 +52,8 @@ samples each row to estimate a cutoff, writes the surviving candidates, and
 recovers rows for which that cutoff did not yield a complete top-2048.
 Results use absolute workspace indices and retain `-1` padding. The requested
 FP32 or native BF16 reduction applies throughout FP8 selection. MXFP4 uses BF16
-index logits. At 256K keys the MXFP4 filter shares K across 1K and 2K
-query tiles.
+index logits. At 256K keys the MXFP4 filter shares K across
+queries in a 1K tile.
 
 For FP8 and MXFP4 prefill, each TP rank prepares the four-stage plan
 once per eligible forward. The largest eligible range on that rank determines
@@ -63,11 +67,14 @@ at `2a3fd555c377f25c1050ff5a2e892710546d0858`, apply the
 [PR runtime patch](../../../thirdparty/flashinfer/throwaway_topk/pr10769_runtime.patch)
 with `patch -p1` from the FlashInfer source root. It adds the arena hook,
 removes a reference cycle in the sample scorer and caches code in process
-when a split installation prevents computing the disk cache key. Set
-`TOKENSPEED_THROWAWAY_PRIMSTS=1` before launch to use PrimsTS for FP8 Q/K,
-FP32 logits, 1,024 padded query rows per rank and key capacities from 64K
-through 256K. The bound plan must report banked PrimsTS candidates. Smaller
-tiles were slower in measurements. MXFP4 with BF16 logits stays on CuTeDSL.
+when a split installation prevents computing the disk cache key. The patch also adds a CUTLASS TaskManager K2 filter for native
+MXFP4 with BF16 logits. K1 sampling, K3 selection and K4 recovery use the
+same policy as CuTeDSL. Set `TOKENSPEED_THROWAWAY_PRIMSTS=1` before launch
+to opt into the measured PrimsTS paths for a 1,024-row rank tile. FP8 with
+FP32 logits uses strict reduction and banked candidates at 64K through
+256K. MXFP4 with BF16 logits uses PrimsTS at a padded key capacity of
+128K or above 256K. CuTeDSL handles the remaining shapes. The binding
+checks that FlashInfer selected the requested filter.
 
 For the separate FlashInfer 0.7.7 release, use the optional
 [workspace patch](../../../thirdparty/flashinfer/throwaway_topk/candidate_workspace.patch)
@@ -77,8 +84,10 @@ at least 1,024 rows and the entire arena fits. During capture, on other
 streams, or without the hook, the plan owns its arena. The pool never grows
 for this operation. Each reuse reacquires the same address and overwrites
 the scratch. Inputs, bounds and outputs live outside the shared region.
-The default 256 MiB pool covers 1,024 MXFP4 rows at 128K keys. Increasing
-it to 385 MiB also covers 256K keys, at a cost of 129 MiB per device.
+The default pool covers 1,024 MXFP4 rows at 128K keys (192.06 MiB)
+and 256K through 1M (240.06 MiB). At 64K, packed BF16 records fit up
+to 2,048 rows. FP8 with FP32 logits uses 1,024 rows and a factor of 8
+for long contexts. Longer queries reuse one plan across tiles.
 
 Query tiles pad the tail with empty KV intervals at the final exclusive end.
 K4 then receives only live queries that require exact recovery.
@@ -519,8 +528,9 @@ a last wave of 8-row blocks on at least half the SMs unless the separate path
 needs several scoring launches. It ranks every candidate by score (no forced
 initial or local tokens) and breaks ties at the k-th score in launch order, so
 `batch_invariant` selections and forced selections stay on the separate
-scoring and top-k. The selection is exact up to ties at the k-th score to the
-24 bits of score the kernel ranks.
+scoring and top-k. The gated scan stores 24-bit candidate codes. If the boundary
+code includes both selected and excluded keys, the kernel queues that
+eight-row block for its existing FP32 rescan before returning indices.
 
 DeepGEMM planning takes context lengths shaped `[requests, query_rows]`.
 On SM100 it flattens these lengths for the vendor API but repeats each

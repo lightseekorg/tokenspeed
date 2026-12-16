@@ -41,7 +41,9 @@ def current_dsa_prefill_workspaces():
     return _prefill_workspaces.get()
 
 
-_query_range_rows: ContextVar[int] = ContextVar("dsa_prefill_query_range_rows", default=0)
+_query_range_rows: ContextVar[int] = ContextVar(
+    "dsa_prefill_query_range_rows", default=0
+)
 
 
 @contextmanager
