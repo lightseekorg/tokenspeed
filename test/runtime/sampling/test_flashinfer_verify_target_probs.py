@@ -187,16 +187,69 @@ def test_draft_residual_renormalizes_every_row_out_of_place():
     assert torch.equal(probs, expected)
 
 
+def _sub_tile_logits(seed: int) -> torch.Tensor:
+    """BF16 ``[7, 512]`` logits; greedy row 5 ties at columns 10 and 300."""
+    logits = _logits(seed)[:, :512].contiguous()
+    logits[5, 300] = 20.0
+    return logits
+
+
+@pytest.mark.parametrize(
+    "bitwise_envelope, draft_residual",
+    [(False, False), (True, False), (False, True)],
+)
 @torch.inference_mode()
-def test_sub_tile_vocabulary_takes_the_generic_filter():
+def test_sub_tile_vocabulary_keeps_every_row_normalized(
+    bitwise_envelope: bool, draft_residual: bool
+):
     """A vocabulary under the fused radix tile keeps every row normalized.
 
-    Each row sums to one, top-k 32 keeps at least 32 tokens (BF16 ties may
-    add more), and greedy rows are one-hot at their largest logit.
+    Each row sums to one, the top-k 32 row keeps exactly 32 tokens, rows that
+    cut nothing stay proportional to the softmax, and greedy rows are one-hot
+    at the lowest index of their largest logit, including the tied row 5.
     """
     temperatures, top_ks, top_ps = _filters()
-    vocab = 512
-    logits = _logits(seed=6)[:, :vocab].contiguous()
+    logits = _sub_tile_logits(seed=6)
+    probs = verify_target_probabilities(
+        logits,
+        temperatures=temperatures,
+        top_ks=top_ks,
+        top_ps=top_ps,
+        bitwise_envelope=bitwise_envelope,
+        draft_residual=draft_residual,
+    )
+    torch.testing.assert_close(
+        probs.sum(dim=-1), torch.ones(7, device="cuda"), rtol=0, atol=1e-6
+    )
+    assert int((probs[3] > 0).sum()) == 32
+    uncut = (top_ks == _TOP_K_DISABLED) & (top_ps >= 1.0)
+    torch.testing.assert_close(
+        probs[uncut],
+        softmax(logits, temperature=temperatures)[uncut],
+        rtol=1e-5,
+        atol=0,
+    )
+    greedy = top_ks == 1
+    one_hot = torch.nn.functional.one_hot(
+        torch.tensor([7, 10], device="cuda"), 512
+    ).float()
+    assert torch.equal(probs[greedy], one_hot)
+
+
+@torch.inference_mode()
+def test_sub_tile_vocabulary_retains_no_device_storage():
+    """An eager sub-tile verify leaves nothing reserved once it returns.
+
+    Weight release must free all runtime storage, so the filter may use
+    transient scratch only; the softmax's persistent workspace is created
+    before the baseline is taken.
+    """
+    temperatures, top_ks, top_ps = _filters()
+    logits = _sub_tile_logits(seed=8)
+    softmax(logits, temperature=temperatures)
+    torch.cuda.synchronize()
+    torch.cuda.empty_cache()
+    baseline = torch.cuda.memory_reserved()
     probs = verify_target_probabilities(
         logits,
         temperatures=temperatures,
@@ -205,15 +258,10 @@ def test_sub_tile_vocabulary_takes_the_generic_filter():
         bitwise_envelope=False,
         draft_residual=False,
     )
-    torch.testing.assert_close(
-        probs.sum(dim=-1), torch.ones(7, device="cuda"), rtol=0, atol=1e-5
-    )
-    assert int((probs[3] > 0).sum()) >= 32
-    greedy = top_ks == 1
-    assert probs[greedy].argmax(dim=-1).tolist() == [7, 10]
-    torch.testing.assert_close(
-        probs[greedy].amax(dim=-1), torch.ones(2, device="cuda"), rtol=0, atol=1e-6
-    )
+    del probs
+    torch.cuda.synchronize()
+    torch.cuda.empty_cache()
+    assert torch.cuda.memory_reserved() == baseline
 
 
 @torch.inference_mode()
