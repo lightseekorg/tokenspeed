@@ -1974,9 +1974,11 @@ impl OutputProcessor {
                     timings.record_decode_step(step, prefilling_others);
                 }
             }
-            if is_decode && self.spec_num_tokens.is_some() {
+            // The scheduler needs the padding step, but it verified no draft.
+            if is_decode && self.spec_num_tokens.is_some() && !invalid_draft {
                 committed.stats.spec_decode_slots += 1;
                 committed.stats.spec_accepted_tokens += output_length as i64 - 1;
+                state.spec_verify_ct += 1;
             }
 
             let nan_detected = nan_flag || state.numerical_error_detected;
@@ -2003,7 +2005,6 @@ impl OutputProcessor {
                 tracing::warn!(rid, message);
             }
             if is_decode && self.spec_num_tokens.is_some() {
-                state.spec_verify_ct += 1;
                 if let Some(limit) = self.physical_context_len {
                     let total =
                         state.prompt_len + state.output_ids.len() as i64 + output_length as i64;
@@ -5240,6 +5241,9 @@ mod tests {
             assert!(c.outputs[0].output_ids.is_empty());
             assert!(c.outputs[0].output_logprobs.is_empty());
             assert_eq!(c.outputs[0].completion_tokens, 1);
+            assert_eq!(c.outputs[0].spec.map(|(count, _)| count), Some(0));
+            assert_eq!(c.stats.spec_decode_slots, 1);
+            assert_eq!(c.stats.spec_accepted_tokens, 2);
             assert_eq!(c.outputs[1].output_ids, [5, 6, 7]);
             assert_eq!(kinds(&c)[0].2, [4]);
             assert_eq!(kinds(&c)[1].1, ForwardEventKind::Abort);

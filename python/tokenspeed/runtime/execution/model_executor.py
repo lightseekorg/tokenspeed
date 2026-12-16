@@ -2422,6 +2422,11 @@ class ModelExecutor:
                 req_pool_indices=self.input_buffers.verify_slots(
                     sampling_info.req_pool_indices
                 ),
+                point_proposal_ids=(
+                    self.runtime_states.draft_sample_ids
+                    if self.runtime_states.point_proposals
+                    else None
+                ),
             )
 
         if self.capturable_grammar is not None:
@@ -2492,14 +2497,12 @@ class ModelExecutor:
             ):
                 if requests.start == requests.stop:
                     continue
-                self.runtime_states.future_input_map[indices[requests]] = (
-                    next_round_input_ids[requests].to(torch.int32)
+                self.runtime_states.publish_draft_window(
+                    indices[requests],
+                    next_round_input_ids[requests],
+                    proposed=requests.start >= ctx.num_extends
+                    or self.drafter.proposes_on_prefill,
                 )
-                if (
-                    requests.start >= ctx.num_extends
-                    or self.drafter.proposes_on_prefill
-                ):
-                    self.runtime_states.mark_spec_candidates_drafted(indices[requests])
                 if self.tree_spec is not None:
                     self.runtime_states.future_parent_map[indices[requests]] = (
                         self.tree_spec.draft_parent_buf[requests]
@@ -2617,6 +2620,14 @@ class ModelExecutor:
             return
         # Prefill sends full rows even when the target samples sharded logits.
         self.runtime_states.context_only_prefill = not self.drafter.proposes_on_prefill
+        from tokenspeed.runtime.sampling.backends.greedy import GreedySamplingBackend
+
+        if (
+            isinstance(self.sampling_backend, GreedySamplingBackend)
+            and self.drafter.supports_point_proposals()
+        ):
+            self.runtime_states.init_point_proposals(spec_num_tokens)
+            return
         if (
             self.runtime_states.context_only_prefill
             and self.sampling_backend.local_draft_mass is not None

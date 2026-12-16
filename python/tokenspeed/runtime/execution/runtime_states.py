@@ -130,6 +130,8 @@ class RuntimeStates:
         self.draft_probs: torch.Tensor | None = None
         # Each q producer records its draw independently of window publication.
         self.draft_sample_ids: torch.Tensor | None = None
+        # Only a deterministic producer and a greedy verifier can share this representation.
+        self.point_proposals = False
         self.context_only_prefill = False
         # A local verifier may already own and snapshot its proposal storage.
         self.local_draft_mass: (
@@ -200,6 +202,11 @@ class RuntimeStates:
         self.draft_probs[:, -1, :] = 0.0
         self.init_draft_sample_ids(spec_num_tokens)
 
+    def init_point_proposals(self, spec_num_tokens: int) -> None:
+        """Represent q by its unique nonzero token in each slot and step."""
+        self.init_draft_sample_ids(spec_num_tokens)
+        self.point_proposals = True
+
     def init_draft_sample_ids(self, spec_num_tokens: int) -> None:
         pool_size = self.valid_cache_lengths.shape[0]
         self.draft_sample_ids = torch.full(
@@ -249,6 +256,10 @@ class RuntimeStates:
         across ranks. Advanced indexing reads one value per step directly.
         """
         assert self.draft_sample_ids is not None
+        if self.point_proposals:
+            valid = (candidates >= 0) & (candidates < self.vocab_size)
+            valid &= candidates == self.draft_sample_ids.index_select(0, slots)
+            return ~valid.all(dim=1)
         steps = torch.arange(candidates.shape[1], device=candidates.device)
         if self.local_draft_mass is not None:
             mass = self.local_draft_mass(slots, candidates)
@@ -738,6 +749,17 @@ class RuntimeStates:
             table.masked_fill_(stopped_rows, -1)
         return tables
 
+    def publish_draft_window(
+        self, slots: torch.Tensor, window: torch.Tensor, *, proposed: bool
+    ) -> None:
+        """Publish to the slots captured before the draft tail released the stream."""
+        ids = window.to(torch.int32)
+        if proposed and self.point_proposals:
+            self.record_draft_samples(slots, ids[:, 1:], step=0)
+        self.future_input_map[slots] = ids
+        if proposed:
+            self.mark_spec_candidates_drafted(slots)
+
     def mark_spec_candidates_drafted(self, req_pool_indices: torch.Tensor) -> None:
         """The drafter wrote these slots' next-step rows: their candidates are real.
 
@@ -749,7 +771,18 @@ class RuntimeStates:
     def bootstrap_draft_probs(self, slots: torch.Tensor) -> torch.Tensor:
         """Materialize only completed prompts in global target vocabulary order."""
         candidates = self.future_input_map[slots, 1:]
-        if self.draft_probs is not None:
+        if self.point_proposals:
+            # Expand only the final Prefill rows. Invalid IDs must reach the
+            # request-level error path without indexing outside the vocabulary.
+            bad = self.invalid_draft_rows(slots, candidates)
+            rows = torch.zeros(
+                (*candidates.shape, self.vocab_size),
+                dtype=torch.float32,
+                device=candidates.device,
+            )
+            columns = candidates.long().clamp_(0, self.vocab_size - 1)
+            rows.scatter_(2, columns.unsqueeze(-1), 1.0)
+        elif self.draft_probs is not None:
             if self.draft_probs.shape[-1] != self.vocab_size:
                 raise ValueError("PD requires whole vocabulary proposal rows")
             rows = self.draft_probs[:, :-1].index_select(0, slots)
@@ -796,18 +829,31 @@ class RuntimeStates:
             rows = np.frombuffer(draft_probs, dtype="<f4").reshape(
                 width - 1, self.vocab_size
             )
-            start = self.draft_probs_vocab_start
-            columns = (
-                self.vocab_size
-                if self.draft_probs is None
-                else self.draft_probs.shape[2]
-            )
-            staged = torch.empty(
-                (width - 1, columns), dtype=torch.float32, pin_memory=True
-            )
-            staged.numpy()[:] = rows[:, start : start + columns]
-            if self.draft_probs is not None:
-                self.draft_probs[req_pool_idx, :-1].copy_(staged, non_blocking=True)
+            if self.point_proposals:
+                # A stochastic proposal cannot be consumed by exact match.
+                # Leave an invalid landing unpublished for per-request isolation.
+                if any(
+                    not 0 <= token < self.vocab_size
+                    or row[token] != 1.0
+                    or np.count_nonzero(row) != 1
+                    for row, token in zip(rows, candidate_ids[1:], strict=True)
+                ):
+                    self.draft_sample_ids[req_pool_idx].fill_(-2)
+                    self.spec_candidates_ready[req_pool_idx].fill_(False)
+                    return
+            else:
+                start = self.draft_probs_vocab_start
+                columns = (
+                    self.vocab_size
+                    if self.draft_probs is None
+                    else self.draft_probs.shape[2]
+                )
+                staged = torch.empty(
+                    (width - 1, columns), dtype=torch.float32, pin_memory=True
+                )
+                staged.numpy()[:] = rows[:, start : start + columns]
+                if self.draft_probs is not None:
+                    self.draft_probs[req_pool_idx, :-1].copy_(staged, non_blocking=True)
         ids = torch.tensor(
             candidate_ids,
             dtype=torch.int32,
@@ -816,7 +862,7 @@ class RuntimeStates:
         ).to(self.device, non_blocking=True)
         if draft_probs is not None:
             assert self.draft_sample_ids is not None
-            if self.draft_probs is None:
+            if not self.point_proposals and self.draft_probs is None:
                 assert self.future_draft_q is not None
                 self.future_draft_q.load_chain(
                     req_pool_idx, staged.to(self.device, non_blocking=True), ids[1:]

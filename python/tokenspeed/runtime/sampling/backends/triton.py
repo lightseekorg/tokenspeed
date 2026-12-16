@@ -197,9 +197,13 @@ class TritonSamplingBackend(SamplingBackend):
         # The rejection method is a server-wide choice read from the server
         # args like ``numerics``; block verification reads the dense draft q
         # the chain drafters record under speculative sampling.
-        self._block_verify = (
+        # Prefill draws the same proposals as Decode but sizes its local
+        # verifier for a single target token.
+        self._block_rejection = (
             global_server_args_dict["speculative_rejection_sample_method"] == "block"
-            and config.max_draft_tokens_per_req > 1
+        )
+        self._block_verify = (
+            self._block_rejection and config.max_draft_tokens_per_req > 1
         )
         self._init_triton_pool_state(config)
         self._init_triton_buffers(config)
@@ -736,7 +740,7 @@ class TritonSamplingBackend(SamplingBackend):
     def reads_sparse_draft_q(self) -> bool:
         # Block verification reads the dense q the chain drafters record; every
         # other triton verify (the tree and DFlash2 chain) reads the sparse one.
-        return not self._block_verify
+        return not self._block_rejection
 
     def speculative_sampling_pools(self) -> SpeculativeSamplingPools:
         return SpeculativeSamplingPools(

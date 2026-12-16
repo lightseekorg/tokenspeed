@@ -58,6 +58,8 @@ class DFlash2(DFlash):
     supports_speculative_sampling = True
 
     supports_sparse_draft_q = True
+    # Recomputed from each live batch before the walk, including after a restore.
+    token_derived_slot_state = ("_walk_positions",)
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -81,6 +83,7 @@ class DFlash2(DFlash):
         self.candidate_topk: VocabParallelTopK | None = None
 
         self._walk_pools: SpeculativeSamplingPools | None = None
+        self._walk_positions: torch.Tensor | None = None
         self._draft_q: DraftTreeQ | None = None
         # Each dense draw's logits over the whole vocabulary, -inf off the
         # step's candidates; allocated by bind_sampling_backend under block
@@ -105,6 +108,7 @@ class DFlash2(DFlash):
                 candidates.
         """
         super().bind_sampling_backend(sampling_backend)
+        self._walk_positions = None
         if self.runtime_states.draft_probs is not None:
             width = self.runtime_states.draft_probs.shape[2]
             if width != self.runtime_states.vocab_size or width < self.draft_vocab_size:
@@ -125,6 +129,10 @@ class DFlash2(DFlash):
         if not 0 < self.selector_top_k <= self.runtime_states.vocab_size:
             raise ValueError("DFlash2 selector width must fit the target vocabulary")
         pools = sampling_backend.speculative_sampling_pools()
+        if sampling_backend.config.sampling_stream == "per-request":
+            self._walk_positions = torch.zeros_like(
+                self.runtime_states.valid_cache_lengths
+            )
         # Only the target is nucleus-filtered. Passing its top-p here would
         # make the selector take the best lane on top-p-only requests.
         self._walk_pools = SpeculativeSamplingPools(
@@ -140,6 +148,29 @@ class DFlash2(DFlash):
         )
         self._draft_q = self.runtime_states.future_draft_q
         self.runtime_states.init_draft_sample_ids(self.spec_num_tokens)
+
+    @override
+    def _prepare_proposal_sampling(
+        self, accept_lengths: torch.Tensor, *, num_extends: int
+    ) -> None:
+        positions = self._walk_positions
+        if positions is None:
+            super()._prepare_proposal_sampling(accept_lengths, num_extends=num_extends)
+            return
+        # The walk reads positions by request slot. Stage the committed frontier
+        # before replay without changing the cache lengths used by attention.
+        bs = accept_lengths.numel()
+        buffers = self.input_buffers
+        write = buffers.state_write_req_pool_indices_buf[:bs]
+        if num_extends:
+            positions.index_copy_(
+                0, write[:num_extends], buffers.seq_lens_buf[:num_extends]
+            )
+        if num_extends < bs:
+            slots = buffers.req_pool_indices_buf[num_extends:bs]
+            frontier = self.runtime_states.valid_cache_lengths.index_select(0, slots)
+            frontier.add_(accept_lengths[num_extends:])
+            positions.index_copy_(0, write[num_extends:], frontier)
 
     @override
     def prepare_communication(self) -> None:
@@ -332,10 +363,8 @@ class DFlash2(DFlash):
             raise RuntimeError("The DFlash2 selector requires bound proposal tables")
         pool_indices = self.input_buffers.req_pool_indices_buf[:bs]
         table_rows = self.input_buffers.state_write_req_pool_indices_buf[:bs]
-        # The sparse walk keys its noise by the pre-round valid cache length
-        # times the draft width, plus DRAFT_SAMPLE_OFFSET_SALT + step. The step
-        # sampler uses this base for the batch stream and the post-round
-        # committed frontier for the per-request stream.
+        # The batch stream retains its pre-round position. Per-request draws
+        # use the same frontier as DraftProposalSampler.prepare_round.
         dflash2_sample_path(
             candidate_ids,
             scores,
@@ -345,7 +374,11 @@ class DFlash2(DFlash):
             pools.top_k,
             pools.top_p,
             pools.seed,
-            self.runtime_states.valid_cache_lengths,
+            (
+                self.runtime_states.valid_cache_lengths
+                if self._walk_positions is None
+                else self._walk_positions
+            ),
             self.spec_num_tokens,
             self.draft_vocab_size,
             out,

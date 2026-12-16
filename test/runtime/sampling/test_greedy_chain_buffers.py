@@ -45,8 +45,10 @@ from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
     ],
 )
 @pytest.mark.parametrize("bs", [1, 4, 32])
-@pytest.mark.parametrize("width", [1, 6, 9])
-def test_verify_refreshes_complete_accepted_path(device, bs, width):
+@pytest.mark.parametrize(
+    "width,point", [(1, False), (6, False), (9, False), (6, True), (9, True)]
+)
+def test_verify_refreshes_complete_accepted_path(device, bs, width, point):
     backend = GreedySamplingBackend(
         SamplingBackendConfig(
             synthetic_acceptance_length=None,
@@ -75,11 +77,22 @@ def test_verify_refreshes_complete_accepted_path(device, bs, width):
     if width > 1:
         with pytest.raises(RuntimeError, match="recorded FP32 draft_probs"):
             backend.verify(logits, info, candidates, tree=None)
+    if point:
+        info.point_proposal_ids = torch.full(
+            (bs + 2, width), -1, device=device, dtype=torch.int32
+        )
+        with pytest.raises(RuntimeError, match="matching request slots and steps"):
+            backend.verify(logits, info, candidates, tree=None)
+        info.point_proposal_ids = torch.full(
+            (bs + 2, width - 1), -1, device=device, dtype=torch.int32
+        )
     for accepted in (width - 1, 0, (width - 1) // 2):
         candidates[:, 1:] = target[:, :-1]
         if accepted < width - 1:
             candidates[:, accepted + 1] = (target[:, accepted] + 1) % 64
-        if width > 1:
+        if point:
+            info.point_proposal_ids[slots] = candidates[:, 1:]
+        elif width > 1:
             info.draft_probs = point_proposals(slots, candidates, bs + 1, 64)
         tokens, lengths = backend.verify(logits, info, candidates, tree=None)
         torch.testing.assert_close(

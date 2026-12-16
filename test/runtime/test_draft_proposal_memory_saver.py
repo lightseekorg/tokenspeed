@@ -51,6 +51,7 @@ def _check_on_cuda():
     from tokenspeed_kernel.thirdparty.cuda.flashinfer_softmax import _get_workspace
     from tokenspeed_kernel.workspace import register_workspace_region
 
+    from tokenspeed.runtime.execution.drafter.dflash2 import DFlash2
     from tokenspeed.runtime.execution.drafter.speculative_sampling import (
         DraftProposalSampler,
     )
@@ -60,6 +61,7 @@ def _check_on_cuda():
     from tokenspeed.runtime.sampling.backends.flashinfer import (
         FlashInferSamplingBackend,
     )
+    from tokenspeed.runtime.sampling.backends.triton import TritonSamplingBackend
     from tokenspeed.runtime.sampling.sampling_params import SamplingParams
     from tokenspeed.runtime.utils.env import global_server_args_dict
     from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
@@ -90,6 +92,14 @@ def _check_on_cuda():
         states = RuntimeStates(pool, vocab, vocab, width, "cuda")
         states.init_draft_probs(spec_num_tokens=width, reject_threshold=2.0)
         buffers = InputBuffers(rows, rows * width, pool, "cuda")
+        walk = DFlash2.__new__(DFlash2)
+        walk.runtime_states = RuntimeStates(pool, vocab, vocab, width, "cuda")
+        walk.input_buffers = buffers
+        walk.spec_num_tokens = width
+        walk.selector_top_k = 3
+        walk.bind_sampling_backend(
+            TritonSamplingBackend(dataclasses.replace(config, logprob_order="torch"))
+        )
         sampler = DraftProposalSampler(
             pools=backend.speculative_sampling_pools(),
             runtime_states=states,
@@ -118,8 +128,10 @@ def _check_on_cuda():
 
     bind(1)
     states.valid_cache_lengths[1] = 1020
+    walk.runtime_states.valid_cache_lengths[1] = 1020
 
     def run():
+        walk._prepare_proposal_sampling(accepted, num_extends=0)
         sampler.prepare_round(accepted, num_extends=0)
         latent = prepare_draft_anchor(embedding, accepted, anchor)
         for step in range(width - 1):
@@ -141,12 +153,14 @@ def _check_on_cuda():
     graph.replay()
     torch.cuda.synchronize()
     expected = output[0].cpu()
+    assert walk._walk_positions[1].item() == 1024
     expected_q = states.draft_probs[1].cpu()
     retained = [
         *_tensors(sampler._sample_workspace),
         _get_workspace(logits.device),
         sampler._round_offsets,
         sampler._gumbel_out,
+        walk._walk_positions,
         states.draft_probs,
         states.draft_sample_ids,
         buffers.invalid_drafts_buf,
@@ -213,8 +227,10 @@ def _check_on_cuda():
     # stale batch-ordered round offset retained by the previous slot owner.
     for frontier, count in ((63, 1), (64, 4), (1023, 8), (1024, 1)):
         states.valid_cache_lengths[7] = frontier
+        walk.runtime_states.valid_cache_lengths[7] = frontier
         accepted.fill_(count)
         graph.replay()
+        assert walk._walk_positions[7].item() == frontier + count
         restored = output[0].cpu()
         restored_q = states.draft_probs[7].cpu()
         states.valid_cache_lengths[3] = frontier

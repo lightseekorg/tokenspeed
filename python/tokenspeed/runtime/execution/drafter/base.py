@@ -135,6 +135,10 @@ class BaseDrafter:
     # instead of the dense ``RuntimeStates.draft_probs`` rows.
     supports_sparse_draft_q = False
 
+    def supports_point_proposals(self) -> bool:
+        """Whether the drafter can emit deterministic IDs without a dense sampler."""
+        return False
+
     # Whether every sampled proposal comes from ``sample_draft_step`` over the
     # draft model's own head, which can then hand it this rank's vocabulary
     # shard (``keep_draft_logits_vocab_sharded``).
@@ -627,6 +631,9 @@ class HiddenStateDrafter(BaseDrafter):
     supports_pd_layerwise_finalization = True
     supports_speculative_sampling = True
     drafts_from_vocab_shard = True
+
+    def supports_point_proposals(self) -> bool:
+        return True
 
     @override
     def on_target_weights_updated(self) -> None:

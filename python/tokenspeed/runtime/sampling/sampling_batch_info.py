@@ -85,6 +85,8 @@ class SamplingBatchInfo:
     # parent and lane metadata in TreeVerifyBatch.
     draft_probs: torch.Tensor | None = None
     draft_q: DraftTreeQ | None = None
+    # Explicit point-mass chain, validated and consumed before target forward.
+    point_proposal_ids: torch.Tensor | None = None
 
     # First batch row this info covers, relative to the step's full batch.
     # Per-step row-indexed backend buffers (the coin buffers a mixed round's

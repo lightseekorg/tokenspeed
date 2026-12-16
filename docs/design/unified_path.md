@@ -188,6 +188,13 @@ indices, the event releases the execution stream for the verified-state commit,
 output copies and the next target metadata refresh. The next draft metadata
 refresh and model forward still wait for the entire previous round.
 
+An Eagle chain with the greedy backend records point masses by token ID.
+The graph tail writes the ID record, next window and ready flag using the
+same saved request indices. It must never reread indices that the next
+target round can overwrite. Loading the next window checks each candidate
+against its slot and step and consumes the record. A failed row runs on
+the reserved slot and contributes no verification or acceptance statistics.
+
 The result fence covers both the graph tail and output copies, retaining the
 graph and its events until result retirement. The control plane cannot reclaim
 request slots or pages on the prefix event. A batch membership/slot change,
@@ -196,7 +203,7 @@ tasks use the existing `DeviceHandle.settle` boundary. Graph release drains
 the round before dropping captured resources.
 
 Eligibility is one predicate, `draft_overlap_ineligibility`: NVIDIA decode
-graphs, the `Eagle` drafter itself (not a subclass) running an MTP greedy chain
+graphs, the `Eagle` drafter itself running an MTP chain on the `greedy` backend
 with at least two draft steps, DP1/PP1, disjoint target/draft cache layers and
 separate metadata owners, and no grammar, draft token history, expert-load
 recording or MegaMoE shared row mask. The draft model must declare
@@ -1105,6 +1112,11 @@ Idle ranks still participate in expert-owned dispatch/combine, which never
 defers another reduction.
 
 ### Drafter prefill graphs
+
+Eagle's extend decode steps and split K/V writer require a deterministic
+chain. The greedy backend binds point proposals before graph planning and
+leaves the draft head's argmax available. A sampler that draws from dense
+rows keeps those Eagle paths eager, even for a batch of greedy requests.
 
 The drafter's work inside an extend forward replays from graphs too. The
 drafter declares what it records (`BaseDrafter.extend_graph_plan`), and the

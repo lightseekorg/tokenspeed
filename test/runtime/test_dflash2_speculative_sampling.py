@@ -527,6 +527,95 @@ def _lattice(seed: int = 0) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     return candidate_ids.cuda(), scores.cuda(), anchors.cuda()
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("method", ["standard", "block"])
+def test_triton_walk_uses_the_same_frontier_across_roles_and_chunks(
+    monkeypatch, method
+):
+    from tokenspeed.runtime.utils.server_args import ServerArgs
+
+    monkeypatch.setitem(
+        global_server_args_dict, "speculative_rejection_sample_method", method
+    )
+    lattice = _lattice()
+    slots = torch.tensor([2, 1], device="cuda")
+    expected = None
+    for role in ("null", "prefill", "decode"):
+        args = ServerArgs(
+            model="x",
+            device="cuda",
+            speculative_algorithm="DFLASH",
+            speculative_draft_model_path="draft",
+            sampling_backend="triton",
+            sampling_stream="per-request",
+            disaggregation_mode=role,
+            speculative_num_draft_tokens=N,
+            speculative_num_steps=STEPS,
+            speculative_rejection_sample_method=method,
+        )
+        config = SamplingBackendConfig.from_server_args(
+            args,
+            hf_config=SimpleNamespace(vocab_size=VOCAB),
+            max_bs=MAX_BS,
+            max_draft_tokens_per_req=N,
+            max_req_pool_size=POOL,
+            vocab_size=VOCAB,
+            device="cuda",
+        )
+        assert config.max_draft_tokens_per_req == (1 if role == "prefill" else N)
+        executor = ModelExecutor.__new__(ModelExecutor)
+        backend = executor.sampling_backend = TritonSamplingBackend(config)
+        states = executor.runtime_states = RuntimeStates(POOL, VOCAB, VOCAB, N, "cuda")
+        executor._samples_from_vocab_shard = False
+        drafter = executor.drafter = _dflash2(states)
+        drafter.draft_sampler = None
+        drafter.device, drafter.draft_vocab_size = "cuda", VOCAB
+        buffers = drafter.input_buffers = InputBuffers(MAX_BS, MAX_BS * N, POOL, "cuda")
+        drafter._shares_dp_head = False
+        drafter.logits_processor = LogitsProcessor(
+            SimpleNamespace(vocab_size=VOCAB),
+            do_argmax=True,
+            dp_lm_head_tp=False,
+            attn_tp_size=1,
+        )
+        launch = _executor_config("DFLASH")
+        launch.prefill_only = role == "prefill"
+        executor._init_draft_probs(launch, N)
+        drafter.bind_sampling_backend(backend)
+        assert (states.draft_probs is not None) == (method == "block")
+        params = [SamplingParams(temperature=1.0, seed=seed) for seed in (7, 123)]
+        for param in params:
+            param.normalize(None)
+        backend.prepare_step([2, 1], [2, 1], params, config.max_draft_tokens_per_req)
+        buffers.req_pool_indices_buf[:2].copy_(slots)
+        buffers.state_write_req_pool_indices_buf[:2].copy_(slots)
+        buffers.seq_lens_buf[:2].fill_(64)
+        accepted = torch.tensor([1, 3], dtype=torch.int32, device="cuda")
+        for prefix in (0, 48):
+            # The same frontier reached by cold, chunked, or speculative execution.
+            states.valid_cache_lengths[slots] = (
+                64 - accepted if role == "decode" else prefix
+            )
+            before = states.valid_cache_lengths.clone()
+            drafter._prepare_proposal_sampling(
+                accepted, num_extends=0 if role == "decode" else 2
+            )
+            out = torch.empty((2, N), dtype=torch.int32, device="cuda")
+            if drafter.draft_sampler is None:
+                drafter._walk(*lattice, out)
+            else:
+                drafter._sample_dense(*lattice, out)
+            states.future_input_map[slots] = out
+            states.mark_spec_candidates_drafted(slots)
+            q = states.bootstrap_draft_probs(slots)
+            assert torch.equal(before, states.valid_cache_lengths)
+            assert not states.invalid_draft_rows(slots, out[:, 1:]).any()
+            if expected is None:
+                expected = out, q
+            assert torch.equal(out, expected[0])
+            assert torch.equal(q, expected[1])
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 def test_the_dense_walk_draws_each_step_from_the_edges_it_follows(monkeypatch):
     drafter, states = _bound_dense_dflash2(monkeypatch)

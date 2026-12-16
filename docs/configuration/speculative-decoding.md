@@ -29,9 +29,11 @@ draft model, and token count together.
 
 ## Draft graph overlap
 
-Where the configuration supports it (an MTP greedy chain of at least two steps
-on NVIDIA decode graphs with DP1/PP1 and a draft model that declares support;
-today the Qwen4-Exp MTP head), the decode graph releases the execution stream
+Overlap requires the `greedy` backend, an MTP chain of at least two draft steps,
+NVIDIA decode graphs, DP1/PP1 and a draft model that declares support
+(currently the Qwen4-Exp MTP head). A zero-temperature request on a sampling
+backend still uses that backend's proposal sampler. When overlap is enabled,
+the decode graph releases the execution stream
 after its first draft step, so the verified-state commit, output copies and the
 next round's metadata refresh run beside the rest of the draft chain. Rank 0
 logs whether it is on. `TOKENSPEED_DRAFT_GRAPH_OVERLAP=0` turns it off; `=1`
@@ -169,6 +171,13 @@ request records a point mass. When both the target and the draft are point
 masses, rejection sampling reduces to matching their deterministic picks.
 The greedy backend uses this specialization after proposal validation.
 
+For Eagle and MTP chains on the `greedy` backend, each request slot stores
+one int32 token ID per proposal step. This identifies the entire point mass
+and lets the draft head keep its fused argmax where available. Prefill still
+exports full FP32 one-hot rows across PD. Decode checks that each row has
+unit mass only at the transmitted candidate before publishing its window.
+Greedy requests on a mixed sampling backend retain that backend's q storage.
+
 | Backend | Verification scope |
 | --- | --- |
 | `flashinfer` and `flashinfer_full` | Pool-indexed FP32 chains. Full also applies penalties, bias and min-p. FlashInfer supports recursive trees. |
@@ -199,7 +208,7 @@ Upgrade Prefill and Decode together. Keep `--enable-draft-forward-batch-invarian
 only where the DFlash numerical contract requires it. Compare bitwise outputs
 only for a model and deployment with a qualified deterministic configuration.
 
-For rank-local resident capacity `C`, the proposal pool occupies
+For rank-local resident capacity `C`, the dense proposal pool occupies
 `(C + 2) × num_draft_tokens × V × 4` bytes. `V` counts output columns stored
 on the rank. Prefill exports the full vocabulary. A sharded Decode worker
 can keep its own columns. FlashInfer reads the pool directly without a
@@ -253,12 +262,20 @@ The distribution is the softmax of the outgoing edge scores at the request's
 temperature, conditional on the previous pick. A greedy row records one-hot
 mass. A top-p-only request still samples the proposal.
 
-Triton stores `K` FP32 probabilities and `K` token IDs per step. It expands
+With standard rejection, Triton stores `K` FP32 probabilities and `K` token
+IDs per step. It expands
 only the active batch for filters requiring a dense target. Dense verifiers
 and block verification use the shared proposal sampler with scores of
 negative infinity outside the candidate set. Across PD, omitted vocabulary
 columns are zero. Decode reconstructs all nonzero entries or invalidates a
 row whose support exceeds the selector width.
+
+Triton block rejection uses dense proposals on Prefill, Decode and fused
+workers, even though Prefill only needs a single target sampling row.
+With `--sampling-stream per-request`, both proposal paths key their draws by
+the end of the prompt chunk or the previous cache length plus the accepted
+length on Decode. Changing the final chunk's starting offset preserves that
+position. The batch stream keeps its pre-round offset.
 
 ## Block drafters
 
