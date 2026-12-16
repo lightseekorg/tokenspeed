@@ -252,5 +252,22 @@ def test_rocm_routed_experts_add_onto_the_shared_rows(monkeypatch, captured):
     )
 
 
+def test_shared_rows_need_a_bf16_contiguous_out_overlapping_no_input():
+    buffer = torch.zeros(64, 32, dtype=torch.bfloat16)
+    rows, out = buffer[:16], buffer[16:32]
+    codes = buffer[32:48].view(torch.uint8)[:, :32]
+    scales = buffer[48:52].view(torch.uint8)
+    takes = deepseek_v41_moe._takes_shared_rows
+    assert takes(out, rows, codes, scales)
+    assert not takes(None, rows)
+    assert not takes(buffer[8:24], rows)
+    assert not takes(buffer[47:63], rows, codes, scales)
+    assert not takes(buffer[40:56], rows, codes, scales)
+    assert takes(buffer[52:64], rows, codes, scales)
+    assert takes(buffer[16:16], rows) and takes(out, rows, codes[:0])
+    assert not takes(buffer[16:32, ::2], rows)
+    assert not takes(out.half(), rows)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
