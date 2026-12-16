@@ -197,6 +197,8 @@ class WireEngineCoreReadyResponse(msgspec.Struct):
     spatial_merge_size: int | None = None
     image_token_id: int | None = None
     video_token_id: int | None = None
+    # The native host advertises support for producer-owned image segments.
+    image_shm_claim: bool = False
 
 
 _ENC = msgspec.msgpack.Encoder()

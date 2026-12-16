@@ -32,6 +32,13 @@ ts-client = { package = "tokenspeed-client", version = "0.1.0" }
 
 ## Wire conformance
 
+`EngineClient::generate_observed` reports the serialization time, socket send
+time and total Add frame bytes for each attempted send. The byte count excludes
+the ROUTER identity, protocol headers and image data passed in shared memory.
+Only `AddOutcome::Sent` confirms that the socket accepted all frames. See
+[local image payloads](../docs/design/event-loop.md#local-image-payloads)
+for receiver ownership and cancellation.
+
 The [Rust engine CPU benchmark](crates/ts-control/benches/README.md) measures
 long-request ingress, prompt logprobs and high-frequency output streaming with
 the real wire, control and client classes, without a GPU or model weights.

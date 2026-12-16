@@ -184,6 +184,7 @@ struct AdmitRow {
     stop_token_ids: Vec<i32>,
     token_limit: i64,
     multimodal: Option<Vec<Bytes>>,
+    image_shm: Option<Arc<ts_control::image_shm::ImageClaim>>,
 }
 
 /// What the two threads share. The lock is a leaf: nobody takes the GIL
@@ -429,6 +430,7 @@ impl DataPlane for PythonDataPlane {
                 stop_token_ids: stop.stop_token_ids,
                 token_limit: stop.token_limit,
                 multimodal: request.multimodal.clone(),
+                image_shm: request.image_shm.clone(),
             });
         }
         self.queue(Op::Admit(rows))
@@ -728,9 +730,13 @@ fn run(
     let python = |error: PyErr| describe(py, &error);
     match op {
         Op::Admit(rows) => {
+            let mut claims = Vec::new();
             let rows = rows
                 .into_iter()
                 .map(|row| {
+                    if let Some(claim) = row.image_shm {
+                        claims.push(claim);
+                    }
                     PyTuple::new(
                         py,
                         [
@@ -753,6 +759,9 @@ fn run(
                 .collect::<PyResult<Vec<_>>>()
                 .map_err(python)?;
             plane.call_method1("admit", (rows,)).map_err(python)?;
+            for claim in claims {
+                claim.attached();
+            }
         }
         Op::Execute(execution) => {
             let Execution {

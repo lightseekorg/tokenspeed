@@ -696,6 +696,15 @@ fn handshake_init() {
 }
 
 #[test]
+fn older_registrations_do_not_enable_image_shm_handoff() {
+    // Old ready maps have no image_shm_claim field.
+    let frames = encode_frames(&Dict(vec![("max_model_len".to_owned(), 4096i64)]));
+    let ready: EngineCoreReadyResponse = decode_frames(&frames).unwrap();
+    assert_eq!(ready.max_model_len, 4096);
+    assert!(!ready.image_shm_claim);
+}
+
+#[test]
 fn handshake_ready_response() {
     check(
         "handshake_ready_response",
@@ -736,6 +745,7 @@ fn handshake_ready_response() {
             spatial_merge_size: Some(2),
             image_token_id: Some(248056),
             video_token_id: Some(248057),
+            image_shm_claim: false,
         },
     );
 }
