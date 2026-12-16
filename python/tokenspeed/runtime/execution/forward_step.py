@@ -237,10 +237,7 @@ def prepare_draft_extend_metadata(
     decode metadata. Drafters republish their in-loop seq_lens edits through
     advance_draft_forward_metadata / update_draft_forward_metadata. Called by
     the forward step for every extend and by the drafter prefill graph's
-    capture for its dummy extends, so both prepare the same state. A drafter
-    that refreshes before each of its own draft forwards
-    (``refreshes_own_decode_metadata``) skips step two, which nothing would
-    read.
+    capture for its dummy extends, so both prepare the same state.
 
     Args:
         draft_attn_backend: The draft model's attention backend.
@@ -271,16 +268,13 @@ def prepare_draft_extend_metadata(
         forward_mode=forward_mode,
         **kwargs,
     )
-    drafter.round_block_tables = kwargs.get("block_tables")
-    if drafter.refreshes_own_decode_metadata:
-        return
     # Step two: the draft's step-1+ decode metadata for this round, via the
     # same refresh the pure-decode path uses. Plain 1-token rows --
     # deliberately NOT the packed verify width: V4's packed-decode arm would
     # clobber forward_prefill_metadata with a DECODE-mode object and break the
     # draft's first-step prefill. Refresh writes decode-slot metadata only, so
-    # rounds that run no decode steps (vanilla MTP extend depths) simply leave
-    # it unread.
+    # rounds that run no decode steps (vanilla MTP extend depths, DFLASH block
+    # decode) simply leave it unread or overwrite it per step.
     draft_attn_backend.refresh_decode_metadata(
         padded_bs,
         padded_bs,
@@ -290,6 +284,7 @@ def prepare_draft_extend_metadata(
         num_extends=num_extends,
         block_tables=kwargs.get("block_tables"),
     )
+    drafter.round_block_tables = kwargs.get("block_tables")
 
 
 class DeepEPCudaGraphRunnerAdapter:

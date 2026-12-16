@@ -105,13 +105,13 @@ def _init(backend, *, lengths, queries, prefixes, mode, tables=None):
     return backend.forward_extend_metadata
 
 
-@pytest.mark.parametrize("width", [1, 16])
+@pytest.mark.parametrize("width,block_draft", [(1, False), (16, False), (16, True)])
 @pytest.mark.parametrize("queries,prefixes", [([1], [0]), ([63, 65], [0, 512])])
 @pytest.mark.parametrize("decodes", [1, 2, 4, 8])
 def test_mixed_metadata_covers_every_query_and_preserves_request_order(
-    width, queries, prefixes, decodes
+    width, block_draft, queries, prefixes, decodes
 ):
-    backend = _backend(width=width)
+    backend = _backend(width=width, is_draft=block_draft, block_decode=block_draft)
     lengths = [q + p for q, p in zip(queries, prefixes)] + [513 + width] * decodes
     metadata = _init(
         backend,
@@ -136,23 +136,6 @@ def test_mixed_metadata_covers_every_query_and_preserves_request_order(
     assert metadata.max_extend_seq_len == max(expected_queries)
     assert metadata.is_mixed
     assert metadata.page_table.shape[0] == len(lengths)
-
-
-@pytest.mark.parametrize("mode", [ForwardMode.EXTEND, ForwardMode.MIXED])
-def test_a_block_draft_builds_no_extend_metadata_and_refuses_extend(mode):
-    """A block draft decodes its whole block, so its extend prep builds
-    nothing and an extend forward on it fails loudly."""
-    backend = _backend(width=16, is_draft=True, block_decode=True, heads=(40, 8, 8))
-    decodes = [48] if mode.is_mixed() else []
-    metadata = _init(
-        backend, lengths=[3, *decodes], queries=[3], prefixes=[0], mode=mode
-    )
-    assert metadata is None
-    with pytest.raises(RuntimeError, match="no extend attention"):
-        backend.forward_extend(None, None, None, None, None, None, 1 + len(decodes))
-    # The request partition is still checked.
-    with pytest.raises(ValueError, match="both prefill and decode"):
-        _init(backend, lengths=[3], queries=[3], prefixes=[0], mode=ForwardMode.MIXED)
 
 
 def test_round_transitions_keep_decode_storage_and_old_extend_metadata_independent():
@@ -497,13 +480,9 @@ def test_block_draft_mixed_to_decode_refreshes_all_owners_and_reordered_slots(
             5 if gid == "draft_attention" else 6,
             1,
         )
+        assert leaf.forward_extend_metadata.extend_seq_lens.tolist() == [3, 16, 16]
+        assert leaf.forward_extend_metadata.extend_prefix_lens.tolist() == [16, 32, 64]
     target = runner.attn_backend
-    for gid in target.group_ids:
-        metadata = leaves[gid].forward_extend_metadata
-        assert metadata.extend_seq_lens.tolist() == [3, 16, 16]
-        assert metadata.extend_prefix_lens.tolist() == [16, 32, 64]
-    # The block draft decodes its whole block; it builds no extend metadata.
-    assert leaves["draft_attention"].forward_extend_metadata is None
     for gid in target.group_ids:
         padded = target.padded_write_locations(layers[gid], ForwardMode.MIXED, 64)
         expected = _expected_locations(tables[gid][:1], [16], 3)

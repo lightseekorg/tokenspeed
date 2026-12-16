@@ -948,7 +948,6 @@ class TestDeepseekV4Config:
         )
         wrapper.drafter = SimpleNamespace(
             draft_seq_lens_buf=torch.tensor([0, 0], dtype=torch.int32),
-            refreshes_own_decode_metadata=False,
         )
         wrapper.token_to_kv_pool = _fake_pool()
         wrapper.draft_token_to_kv_pool = _fake_pool()
@@ -1014,7 +1013,6 @@ class TestDeepseekV4Config:
         )
         wrapper.drafter = SimpleNamespace(
             draft_seq_lens_buf=torch.zeros(1, dtype=torch.int32),
-            refreshes_own_decode_metadata=False,
         )
         wrapper.token_to_kv_pool = _fake_pool(
             SimpleNamespace(group_id="v4.swa_kv", attn_kind="full_history"),

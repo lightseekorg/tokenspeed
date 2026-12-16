@@ -354,39 +354,5 @@ def test_a_drafter_that_captures_a_prefill_graph_declares_and_releases_it():
         assert hooks & set(vars(cls)) in (set(), hooks), cls.__name__
 
 
-def test_every_drafter_declares_whether_it_refreshes_its_own_decode_metadata():
-    """The extend prep skips its decode refresh only for the block drafters,
-    which refresh before each draft forward; a drafter that declares nothing
-    fails at the prep instead of picking a path."""
-    from tokenspeed.runtime.execution.drafter.dflash import DFlash
-
-    for name in (
-        "deepseek_v41_dspark",
-        "dflash",
-        "dflash2",
-        "dflash2_domino",
-        "dspark",
-        "eagle",
-        "inkling2",
-        "mtp",
-    ):
-        importlib.import_module(f"tokenspeed.runtime.execution.drafter.{name}")
-
-    def _descendants(cls):
-        for sub in cls.__subclasses__():
-            yield sub
-            yield from _descendants(sub)
-
-    concrete = [
-        cls
-        for cls in _descendants(BaseDrafter)
-        if cls.__module__.startswith("tokenspeed.")
-    ]
-    assert len(concrete) >= 6
-    for cls in concrete:
-        assert cls.refreshes_own_decode_metadata == issubclass(cls, DFlash), cls
-    assert "refreshes_own_decode_metadata" not in vars(BaseDrafter)
-
-
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

@@ -31,8 +31,6 @@ from tokenspeed.runtime.execution.drafter.base import BaseDrafter
 class DummyDrafter(BaseDrafter):
     """Generate a repeatable candidate window without draft weights or cache."""
 
-    refreshes_own_decode_metadata = False
-
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         if self.spec_num_tokens <= 1:
