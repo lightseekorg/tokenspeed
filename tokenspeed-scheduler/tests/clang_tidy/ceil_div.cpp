@@ -67,6 +67,19 @@ bool sameDivisor(const Expr* a, const Expr* b, const ASTContext& context) {
     return lhs == rhs;
 }
 
+bool hasVolatileRead(const Stmt* stmt) {
+    if (!stmt) return false;
+    if (const auto* cast = dyn_cast<CastExpr>(stmt)) {
+        if (cast->getCastKind() == CK_LValueToRValue && cast->getSubExpr()->getType().isVolatileQualified()) {
+            return true;
+        }
+    }
+    for (const Stmt* child : stmt->children()) {
+        if (hasVolatileRead(child)) return true;
+    }
+    return false;
+}
+
 const Expr* beforeMinusOne(const Expr* expr, const ASTContext& context) {
     const auto* sub = dyn_cast<BinaryOperator>(operand(expr, context));
     if (!sub || sub->getOpcode() != BO_Sub) return nullptr;
@@ -96,10 +109,13 @@ public:
         const auto* add = dyn_cast<BinaryOperator>(operand(sum ? sum : numerator, context));
         if (!add || add->getOpcode() != BO_Add) return;
 
-        // Skip divisors with definite side effects (increments, assignments,
-        // volatile reads). Plain getters such as store_.PrefixGranularity()
-        // are unannotated calls, so IncludePossibleEffects=true would miss them.
-        if (divisor->HasSideEffects(context, /*IncludePossibleEffects=*/false)) return;
+        // Skip divisors with definite side effects (increments, assignments) or
+        // volatile reads. Plain getters such as store_.PrefixGranularity() are
+        // unannotated calls, so IncludePossibleEffects=true would miss them;
+        // IncludePossibleEffects=false treats volatile reads as possible
+        // effects (and returns false for macro-expanded expressions), so check
+        // volatile lvalue-to-rvalue reads explicitly.
+        if (divisor->HasSideEffects(context, /*IncludePossibleEffects=*/false) || hasVolatileRead(divisor)) return;
 
         // Match a rounding -1 outside the sum or attached to either addend.
         // When the outer -1 belongs to the other addend, as in
