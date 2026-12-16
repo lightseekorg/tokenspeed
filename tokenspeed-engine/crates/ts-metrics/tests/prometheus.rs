@@ -820,19 +820,12 @@ fn disk_samples_export_counter_growth_once_and_current_gauges() {
 
 #[test]
 fn disk_bounce_bytes_exports_zero_once_without_relay_spam_and_tracks_growth() {
-    use zeromq::{PullSocket, Socket, SocketRecv};
+    use omq_tokio::{Context, Options, SocketType};
 
     let directory = scratch_dir("disk-bounce-relay");
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .enable_all()
-        .build()
-        .unwrap();
-    let mut receiver = PullSocket::new();
-    let endpoint = runtime
-        .block_on(receiver.bind("tcp://127.0.0.1:0"))
-        .unwrap()
-        .to_string();
+    let context = Context::new();
+    let receiver = context.blocking_socket(SocketType::Pull, Options::default());
+    let endpoint = receiver.bind("tcp://127.0.0.1:0").unwrap().to_string();
 
     let exporter = Exporter::new(&MetricsConfig {
         prometheus_dir: Some(directory.clone()),
@@ -881,9 +874,9 @@ fn disk_bounce_bytes_exports_zero_once_without_relay_spam_and_tracks_growth() {
 
     let mut bounce_events = Vec::new();
     loop {
-        let msg = runtime.block_on(receiver.recv()).unwrap();
-        let frame: Vec<u8> = msg.try_into().unwrap();
-        let frames = [frame.into()];
+        let msg = receiver.recv().unwrap();
+        let frames: Vec<_> = msg.iter().collect();
+        assert_eq!(frames.len(), 1, "a relay event is one frame");
         let mut decoder = ts_wire::msgpack::Decoder::new(&frames);
         assert_eq!(decoder.array_len().unwrap(), 6);
         let _ts = decoder.integer().unwrap();

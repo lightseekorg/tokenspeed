@@ -43,6 +43,7 @@
 use std::time::Duration;
 
 use bytes::Bytes;
+use omq_tokio::{Message, Options, Socket, SocketType};
 use tokio::runtime::Runtime;
 use ts_scheduler::{
     SharedL2AnswerView, SharedL2CheckpointView, SharedL2LookupView, SharedL2OpView, StorageKeyView,
@@ -51,7 +52,6 @@ use ts_wire::{
     msgpack::{Decoder, Encoder},
     Wire,
 };
-use zeromq::{DealerSocket, Socket, SocketOptions, SocketRecv, SocketSend, ZmqMessage};
 
 use crate::shared_l2::{geometry::Provider, PoolError};
 
@@ -143,8 +143,10 @@ fn decode_tokens(decoder: &mut Decoder<'_>) -> ts_wire::Result<Vec<i32>> {
         ));
     }
     Ok(bytes
-        .chunks_exact(size_of::<i32>())
-        .map(|token| i32::from_ne_bytes(token.try_into().expect("a chunk of four bytes")))
+        .as_chunks::<{ size_of::<i32>() }>()
+        .0
+        .iter()
+        .map(|token| i32::from_ne_bytes(*token))
         .collect())
 }
 
@@ -312,7 +314,7 @@ impl Reply {
 pub struct OwnerConnection {
     /// Drives the socket during a request and at no other time.
     runtime: Runtime,
-    socket: DealerSocket,
+    socket: Socket,
     client_id: u64,
     timeout: Duration,
     /// Requests sent so far: the next one's correlation frame.
@@ -334,10 +336,12 @@ impl OwnerConnection {
             .map_err(|error| failed(&error))?;
         let socket = runtime
             .block_on(async {
-                let mut options = SocketOptions::default();
-                options.connect_timeout(timeout);
-                let mut socket = DealerSocket::with_options(options);
-                socket.connect(address).await.map(|()| socket)
+                let socket = Socket::new(SocketType::Dealer, Options::default());
+                socket.connect(address).await?;
+                // Connected once the owner completes the handshake, not
+                // when the socket starts dialing it.
+                socket.wait_connected(1, timeout).await?;
+                Ok::<_, omq_tokio::Error>(socket)
             })
             .map_err(|error| failed(&error))?;
         Ok(Self {
@@ -366,21 +370,20 @@ impl OwnerConnection {
         fields(&mut encoder);
         self.sent += 1;
         let correlation = Bytes::copy_from_slice(&self.sent.to_be_bytes());
-        let message = ZmqMessage::try_from(vec![
+        let message = Message::multipart([
             correlation.clone(),
             Bytes::from(encoder.into_single_frame()),
-        ])
-        .expect("a message has frames");
-        let socket = &mut self.socket;
+        ]);
+        let socket = &self.socket;
         let answered = self.runtime.block_on(async {
             tokio::time::timeout(self.timeout, async {
                 socket.send(message).await?;
                 loop {
-                    let frames = socket.recv().await?.into_vec();
+                    let frames: Vec<Bytes> = socket.recv().await?.iter().collect();
                     // A reply to an earlier request, which timed out, is not
                     // this one's.
                     if frames.first() == Some(&correlation) {
-                        return Ok::<_, zeromq::ZmqError>(frames);
+                        return Ok::<_, omq_tokio::Error>(frames);
                     }
                 }
             })

@@ -20,9 +20,13 @@
 
 //! The frontend side of the startup handshake (see [`ts_wire::handshake`]).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 use bytes::Bytes;
+use omq_tokio::{Message, MonitorStream, Options, Socket, SocketType};
 use tokio::time::{timeout_at, Instant};
 use tracing::{debug, info};
 use ts_wire::{
@@ -30,7 +34,6 @@ use ts_wire::{
     handshake::{STATUS_HELLO, STATUS_READY},
     Dict, EngineCoreReadyResponse, HandshakeAddresses, HandshakeInitMessage, ReadyMessage,
 };
-use zeromq::{PullSocket, RouterSocket, Socket, SocketRecv, SocketSend, ZmqMessage};
 
 use crate::{
     config::ClientConfig,
@@ -50,9 +53,11 @@ pub struct EngineInfo {
 pub(crate) struct Bound {
     /// The handshake address as bound, with the port the OS chose for `:0`.
     pub handshake_address: String,
-    handshake: RouterSocket,
-    input: RouterSocket,
-    output: PullSocket,
+    handshake: Socket,
+    input: Socket,
+    output: Socket,
+    /// The output socket's connection events, from the bind on.
+    output_events: MonitorStream,
     /// The INIT message sent to every engine.
     init: Vec<Bytes>,
     expected: BTreeSet<u16>,
@@ -61,8 +66,27 @@ pub(crate) struct Bound {
 /// Bound sockets with every expected engine registered.
 pub(crate) struct Connected {
     pub engines: Vec<EngineInfo>,
-    pub input: RouterSocket,
-    pub output: PullSocket,
+    pub input: Socket,
+    pub output: Socket,
+    pub output_events: MonitorStream,
+}
+
+/// How long the input socket keeps sending the messages it accepted once the
+/// client is dropped.
+const INPUT_LINGER: Duration = Duration::from_secs(5);
+
+/// Monitor events per engine the output socket holds until the client reads
+/// them: every engine connects during the handshake.
+const OUTPUT_EVENTS_PER_ENGINE: usize = 4;
+
+/// Options for the sockets engines connect to. Engine messages carry one aux
+/// frame per tensor, so the part count is not capped. Engines are trusted:
+/// a size limit lets each large body be allocated once, at its announced
+/// size, instead of grown as it arrives.
+fn engine_options() -> Options {
+    Options::default()
+        .max_message_parts(None)
+        .max_message_size(usize::MAX)
 }
 
 /// Bind the frontend sockets.
@@ -76,12 +100,29 @@ pub(crate) async fn bind(config: &ClientConfig) -> Result<Bound> {
     }
     let expected: BTreeSet<u16> = (config.first_engine_index..=(last_index - 1) as u16).collect();
 
-    let mut handshake = RouterSocket::new();
-    let handshake_address = handshake.bind(&config.handshake_address).await?.to_string();
-    let mut input = RouterSocket::new();
-    let input_address = input.bind(&config.input_address).await?.to_string();
-    let mut output = PullSocket::new();
-    let output_address = output.bind(&config.output_address).await?.to_string();
+    let handshake = Socket::new(SocketType::Router, engine_options());
+    let handshake_address = handshake
+        .bind(config.handshake_address.as_str())
+        .await?
+        .to_string();
+    // Sends to an engine the socket does not know fail rather than vanish.
+    let input = Socket::new(
+        SocketType::Router,
+        engine_options().router_mandatory(true).linger(INPUT_LINGER),
+    );
+    let input_address = input.bind(config.input_address.as_str()).await?.to_string();
+    let options = engine_options();
+    let capacity = options
+        .monitor_capacity
+        .max(OUTPUT_EVENTS_PER_ENGINE * expected.len());
+    let output = Socket::new(SocketType::Pull, options.monitor_capacity(capacity));
+    // An engine's output connection closing ends every stream; watch from
+    // before the first one.
+    let output_events = output.monitor();
+    let output_address = output
+        .bind(config.output_address.as_str())
+        .await?
+        .to_string();
     info!(
         handshake = %handshake_address,
         input = %input_address,
@@ -105,6 +146,7 @@ pub(crate) async fn bind(config: &ClientConfig) -> Result<Bound> {
         handshake,
         input,
         output,
+        output_events,
         init,
         expected,
     })
@@ -114,9 +156,10 @@ pub(crate) async fn bind(config: &ClientConfig) -> Result<Bound> {
 pub(crate) async fn accept(bound: Bound, config: &ClientConfig) -> Result<Connected> {
     let deadline = Instant::now() + config.handshake_timeout;
     let Bound {
-        mut handshake,
-        mut input,
+        handshake,
+        input,
         output,
+        output_events,
         init,
         expected,
         ..
@@ -126,8 +169,7 @@ pub(crate) async fn accept(bound: Bound, config: &ClientConfig) -> Result<Connec
     let mut awaiting_hello = expected.clone();
     let mut awaiting_ready = expected.clone();
     while !awaiting_ready.is_empty() {
-        let message =
-            recv_before(&mut handshake, deadline, config, "READY", &awaiting_ready).await?;
+        let message = recv_before(&handshake, deadline, config, "READY", &awaiting_ready).await?;
         let (index, payload) = engine_message(message, &expected)?;
         let status: ReadyMessage = decode_bytes(&payload)?;
         match status.status.as_deref() {
@@ -135,10 +177,10 @@ pub(crate) async fn accept(bound: Bound, config: &ClientConfig) -> Result<Connec
                 if !awaiting_hello.remove(&index) {
                     return Err(Error::Handshake(format!("engine {index} sent HELLO twice")));
                 }
-                let mut reply = ZmqMessage::from(Bytes::copy_from_slice(&index.to_le_bytes()));
-                for frame in &init {
-                    reply.push_back(frame.clone());
-                }
+                let reply = Message::multipart(
+                    std::iter::once(Bytes::copy_from_slice(&index.to_le_bytes()))
+                        .chain(init.iter().cloned()),
+                );
                 handshake.send(reply).await?;
                 debug!(engine = index, "sent INIT");
             }
@@ -166,7 +208,7 @@ pub(crate) async fn accept(bound: Bound, config: &ClientConfig) -> Result<Connec
             .filter(|index| !registered.contains_key(index))
             .copied()
             .collect();
-        let message = recv_before(&mut input, deadline, config, "registration", &pending).await?;
+        let message = recv_before(&input, deadline, config, "registration", &pending).await?;
         let (index, payload) = engine_message(message, &expected)?;
         let ready: EngineCoreReadyResponse = decode_bytes(&payload)?;
         check_rank(config, index, &ready)?;
@@ -183,16 +225,17 @@ pub(crate) async fn accept(bound: Bound, config: &ClientConfig) -> Result<Connec
             .collect(),
         input,
         output,
+        output_events,
     })
 }
 
 async fn recv_before(
-    socket: &mut RouterSocket,
+    socket: &Socket,
     deadline: Instant,
     config: &ClientConfig,
     stage: &'static str,
     pending: &BTreeSet<u16>,
-) -> Result<ZmqMessage> {
+) -> Result<Message> {
     match timeout_at(deadline, socket.recv()).await {
         Ok(message) => Ok(message?),
         Err(_) => Err(Error::HandshakeTimeout {
@@ -204,8 +247,8 @@ async fn recv_before(
 }
 
 /// Split a ROUTER message into the sending engine's index and its payload.
-fn engine_message(message: ZmqMessage, expected: &BTreeSet<u16>) -> Result<(u16, Bytes)> {
-    let frames = message.into_vec();
+fn engine_message(message: Message, expected: &BTreeSet<u16>) -> Result<(u16, Bytes)> {
+    let frames: Vec<Bytes> = message.iter().collect();
     let [identity, payload] = frames.as_slice() else {
         return Err(Error::Handshake(format!(
             "expected an identity and a payload, got {} frames",

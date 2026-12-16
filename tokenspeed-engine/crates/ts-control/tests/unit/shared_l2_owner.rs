@@ -31,7 +31,6 @@ use std::{
 use parking_lot::Mutex;
 use ts_scheduler::{SharedL2AnswerView, SharedL2OpKind, SharedL2OpView};
 use ts_wire::decode_bytes;
-use zeromq::DealerSocket;
 
 use super::*;
 use crate::shared_l2::{
@@ -895,9 +894,17 @@ fn a_client_that_left_before_its_replies_does_not_stop_the_owner() {
         .enable_all()
         .build()
         .unwrap();
-    let mut leaving = runtime.block_on(async {
-        let mut socket = DealerSocket::new();
-        socket.connect(&owner.address).await.unwrap();
+    let leaving = runtime.block_on(async {
+        // It lingers, so its requests go out before it leaves.
+        let socket = Socket::new(
+            SocketType::Dealer,
+            Options::default().linger(Duration::from_secs(5)),
+        );
+        socket.connect(owner.address.as_str()).await.unwrap();
+        socket
+            .wait_connected(1, Duration::from_secs(5))
+            .await
+            .unwrap();
         socket
     });
 
@@ -909,12 +916,12 @@ fn a_client_that_left_before_its_replies_does_not_stop_the_owner() {
         runtime.block_on(async {
             for _ in 0..32 {
                 leaving
-                    .send(ZmqMessage::from(payload.clone()))
+                    .send(Message::single(payload.clone()))
                     .await
                     .unwrap();
             }
+            leaving.close().await.unwrap();
         });
-        drop(leaving);
         go_on.send(()).unwrap();
         assert_eq!(*field(&joining.join().unwrap(), "ready"), Value::from(true));
     });

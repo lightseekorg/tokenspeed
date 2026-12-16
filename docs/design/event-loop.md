@@ -2182,9 +2182,9 @@ Both optional wire fields are declared in the handshake and retain `None`
 when decoding reports from older engines. New engines report zero when idle.
 
 A client's connection ends for good on the first of these events: the Dead
-sentinel an engine sends as it shuts down, a failure of the client's own
-output socket, an undecodable engine output, a control send failure, or the
-client being dropped. Control
+sentinel an engine sends as it shuts down, an engine's output connection
+closing, a failure of the client's own output socket, an undecodable engine
+output, a control send failure, or the client being dropped. Control
 send failures close the connection because late replies have no request id
 and cannot safely be assigned to a subsequent operation (see
 [control cancellation](https://github.com/lightseekorg/tokenspeed/blob/main/tokenspeed-engine/README.md#control-cancellation)).
@@ -2193,12 +2193,13 @@ withdrawn when the group is gone
 rather than when a request next fails. The sentinel leaves when the rank
 drops its transport, before the cache release that can take seconds.
 
-An ordinary EOF on the PUSH/PULL output socket reports no peer loss, so a
-rank whose process disappears may leave no event. The Rust client therefore
+A rank whose process exits closes its output connection, which ends the
+client's connection. A rank that stops without closing it, such as a hung
+process or an unreachable host, leaves no event. The Rust client therefore
 reads a report's age as a generate-serving engine's liveness
 (`EngineClient::stale_engines`); an engine that has not reported yet counts
 from the completed group handshake, so its first report is not required
-before the bound, and a rank that dies before reporting is still named once
+before the bound, and a rank that hangs before reporting is still named once
 the bound has passed. The bound must exceed the report cadence described
 earlier in this section and any round delay a healthy rank can have: a round
 publishes its report at the end, so a blocked round pauses it for as long as

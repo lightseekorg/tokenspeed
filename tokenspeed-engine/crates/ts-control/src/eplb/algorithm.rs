@@ -71,7 +71,7 @@ pub fn balanced_packing(
     num_packs: usize,
 ) -> Result<(Indices, Indices), String> {
     let num_groups = weight.first().map_or(0, Vec::len);
-    if num_packs == 0 || num_groups % num_packs != 0 {
+    if num_packs == 0 || !num_groups.is_multiple_of(num_packs) {
         return Err(format!(
             "num_groups={num_groups} must be divisible by num_packs={num_packs}."
         ));
@@ -170,24 +170,24 @@ pub fn rebalance_experts_hierarchical(
 ) -> Result<Vec<Vec<usize>>, String> {
     let num_layers = weight.len();
     let num_logical = weight.first().map_or(0, Vec::len);
-    if num_groups == 0 || num_logical % num_groups != 0 {
+    if num_groups == 0 || !num_logical.is_multiple_of(num_groups) {
         return Err(format!(
             "num_logical_experts={num_logical} must be divisible by num_groups={num_groups}."
         ));
     }
     let group_size = num_logical / num_groups;
-    if num_nodes == 0 || num_groups % num_nodes != 0 {
+    if num_nodes == 0 || !num_groups.is_multiple_of(num_nodes) {
         return Err(format!(
             "num_groups={num_groups} must be divisible by num_nodes={num_nodes}."
         ));
     }
     let groups_per_node = num_groups / num_nodes;
-    if num_gpus == 0 || num_gpus % num_nodes != 0 {
+    if num_gpus == 0 || !num_gpus.is_multiple_of(num_nodes) {
         return Err(format!(
             "num_gpus={num_gpus} must be divisible by num_nodes={num_nodes}."
         ));
     }
-    if num_physical % num_gpus != 0 {
+    if !num_physical.is_multiple_of(num_gpus) {
         return Err(format!(
             "num_physical_experts={num_physical} must be divisible by num_gpus={num_gpus}."
         ));

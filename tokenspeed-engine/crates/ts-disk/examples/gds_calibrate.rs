@@ -74,9 +74,12 @@ fn run(args: &[String]) -> (usize, f64) {
     };
     let warmup: f64 = args[8].parse().expect("warmup seconds");
     let seconds: f64 = args[9].parse().expect("measurement seconds");
-    assert!(block > 0 && block % ALIGNMENT == 0, "block must be aligned");
+    assert!(
+        block > 0 && block.is_multiple_of(ALIGNMENT),
+        "block must be aligned"
+    );
     assert!(inflight > 0 && queue_depth > 0);
-    assert!(max_io_bytes > 0 && max_io_bytes % ALIGNMENT == 0);
+    assert!(max_io_bytes > 0 && max_io_bytes.is_multiple_of(ALIGNMENT));
     assert!(warmup.is_finite() && warmup > 0.0 && seconds.is_finite() && seconds > 0.0);
     let blocks = file_budget / block as u64;
     assert!(
@@ -96,7 +99,7 @@ fn run(args: &[String]) -> (usize, f64) {
     };
     let mut page = [0u8; ALIGNMENT];
     for offset in (0..memory.size()).step_by(ALIGNMENT) {
-        for chunk in page.chunks_exact_mut(8) {
+        for chunk in page.as_chunks_mut::<8>().0 {
             chunk.copy_from_slice(&random().to_le_bytes());
         }
         memory.write_at(offset, &page);

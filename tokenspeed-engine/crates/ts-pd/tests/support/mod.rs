@@ -140,23 +140,15 @@ pub(crate) fn prompt_forward(rid: &str) -> BatchRows {
 
 /// Push `frames` to a peer's control socket, as a foreign peer would.
 pub(crate) fn push(port: u16, frames: Vec<Bytes>) {
-    use zeromq::{Socket, SocketSend};
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    runtime.block_on(async {
-        let mut socket = zeromq::PushSocket::new();
-        socket
-            .connect(&format!("tcp://127.0.0.1:{port}"))
-            .await
-            .unwrap();
-        socket
-            .send(zeromq::ZmqMessage::try_from(frames).unwrap())
-            .await
-            .unwrap();
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    });
+    use omq_tokio::{Context, Message, Options, SocketType};
+    let socket = Context::new().blocking_socket(
+        SocketType::Push,
+        Options::default().linger(Duration::from_secs(5)),
+    );
+    socket.connect(format!("tcp://127.0.0.1:{port}")).unwrap();
+    socket.send(Message::multipart(frames)).unwrap();
+    // Closing waits until the message is out.
+    socket.close().unwrap();
 }
 
 pub(crate) fn single_rank() -> (Mesh, Group) {

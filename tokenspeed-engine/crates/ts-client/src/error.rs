@@ -27,7 +27,7 @@ use std::time::Duration;
 pub enum Error {
     /// A socket operation failed.
     #[error("zmq: {0}")]
-    Zmq(#[from] zeromq::ZmqError),
+    Zmq(#[from] omq_tokio::Error),
     /// A message did not match the wire schema.
     #[error("wire: {0}")]
     Wire(#[from] ts_wire::Error),
@@ -87,7 +87,7 @@ pub enum StreamError {
     /// missing, so every stream ends.
     #[error("an engine shut down")]
     EngineDead,
-    /// The output socket failed.
+    /// The output socket failed, or an engine's connection to it closed.
     #[error("output socket failed: {0}")]
     Transport(String),
     /// A dispatched control operation did not finish within its total budget.

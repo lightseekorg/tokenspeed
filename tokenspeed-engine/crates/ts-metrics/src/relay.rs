@@ -21,24 +21,18 @@
 //! The feed to the node's metrics relay (`metrics/relay.py`), which runs the
 //! output plugins outside the rank process (RFC 0002, "Metrics").
 //!
-//! Producers never block: events queue for one sender thread, and a full
-//! queue drops the event and counts the drop, as `MetricEventSink.emit`
-//! promises its callers.
+//! Producers never block: events queue in the PUSH socket, whose I/O thread
+//! connects, reconnects and writes, and a full queue drops the event and
+//! counts the drop, as `MetricEventSink.emit` promises its callers.
 
-use std::{
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        mpsc::{self, SyncSender, TrySendError},
-    },
-    thread,
-};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use zeromq::{PushSocket, Socket, SocketSend, ZmqMessage};
+use omq_tokio::{blocking, Context, Message, Options, SocketType, TrySendError};
 
 use crate::MetricsError;
 
-/// Events waiting for the sender thread before new ones are dropped.
-const QUEUE_CAPACITY: usize = 16 * 1024;
+/// Events waiting for the relay before new ones are dropped.
+const QUEUE_CAPACITY: u32 = 16 * 1024;
 
 /// One metric update, as `MetricEvent` carries it.
 #[derive(Debug, Clone, PartialEq)]
@@ -80,38 +74,31 @@ impl MetricEvent {
 /// The connection to the relay.
 #[derive(Debug)]
 pub(crate) struct RelaySender {
-    queue: SyncSender<Vec<u8>>,
+    socket: blocking::Socket,
     dropped: AtomicU64,
 }
 
 impl RelaySender {
-    /// Connect to the relay bound at `endpoint` and start the sender.
+    /// Connect to the relay bound at `endpoint`. The socket reconnects on its
+    /// own; events queue while the relay is away.
     pub(crate) fn connect(endpoint: &str) -> Result<Self, MetricsError> {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        let mut socket = PushSocket::new();
-        runtime.block_on(socket.connect(endpoint))?;
-        let (queue, events) = mpsc::sync_channel::<Vec<u8>>(QUEUE_CAPACITY);
-        thread::Builder::new()
-            .name("ts-metrics-relay".to_owned())
-            .spawn(move || {
-                while let Ok(event) = events.recv() {
-                    if let Err(error) = runtime.block_on(socket.send(ZmqMessage::from(event))) {
-                        tracing::warn!(%error, "metrics relay send failed; stopping the feed");
-                        return;
-                    }
-                }
-            })?;
+        let socket = Context::with_name("ts-metrics").blocking_socket(
+            SocketType::Push,
+            Options::default().send_hwm(QUEUE_CAPACITY),
+        );
+        socket.connect(endpoint)?;
         Ok(Self {
-            queue,
+            socket,
             dropped: AtomicU64::new(0),
         })
     }
 
     pub(crate) fn emit(&self, event: &MetricEvent) {
-        match self.queue.try_send(event.encode()) {
-            Ok(()) | Err(TrySendError::Disconnected(_)) => {}
+        match self.socket.try_send(Message::single(event.encode())) {
+            Ok(()) | Err(TrySendError::Closed) => {}
+            Err(TrySendError::Error(error)) => {
+                tracing::warn!(%error, "metrics relay send failed; dropping an event");
+            }
             Err(TrySendError::Full(_)) => {
                 let dropped = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
                 if dropped.is_power_of_two() {
@@ -124,5 +111,54 @@ impl RelaySender {
     /// Events dropped on a full queue so far.
     pub(crate) fn dropped(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    fn event(value: f64) -> MetricEvent {
+        MetricEvent {
+            timestamp_ns: 1,
+            metric: "tokenspeed:test_total".to_owned(),
+            operation: "inc",
+            value,
+            labels: Vec::new(),
+            weight: 1,
+        }
+    }
+
+    #[test]
+    fn events_reach_a_relay_that_binds_after_the_sender_connects() {
+        let path =
+            std::env::temp_dir().join(format!("ts-metrics-relay-{}.sock", std::process::id()));
+        let endpoint = format!("ipc://{}", path.display());
+        let sender = RelaySender::connect(&endpoint).unwrap();
+        sender.emit(&event(1.0));
+        let relay = Context::new().blocking_socket(SocketType::Pull, Options::default());
+        relay.bind(endpoint.as_str()).unwrap();
+        sender.emit(&event(2.0));
+        for value in [1.0, 2.0] {
+            let message = relay.recv_timeout(Duration::from_secs(5)).unwrap();
+            let frames: Vec<Vec<u8>> = message.iter().map(|frame| frame.to_vec()).collect();
+            assert_eq!(frames, [event(value).encode()]);
+        }
+        assert_eq!(sender.dropped(), 0);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn a_full_queue_drops_and_counts_events() {
+        let unbound = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("tcp://{}", unbound.local_addr().unwrap());
+        drop(unbound);
+        let sender = RelaySender::connect(&endpoint).unwrap();
+        for _ in 0..2 * QUEUE_CAPACITY {
+            sender.emit(&event(1.0));
+        }
+        assert!(sender.dropped() > 0);
     }
 }

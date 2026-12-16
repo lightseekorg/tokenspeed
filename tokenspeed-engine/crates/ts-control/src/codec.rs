@@ -159,8 +159,10 @@ impl<'a> Reader<'a> {
         let len = self.count()?;
         let raw = self.take(len.checked_mul(4)?)?;
         Some(
-            raw.chunks_exact(4)
-                .map(|chunk| i32::from_le_bytes(chunk.try_into().expect("four bytes")))
+            raw.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|chunk| i32::from_le_bytes(*chunk))
                 .collect(),
         )
     }
@@ -169,8 +171,10 @@ impl<'a> Reader<'a> {
         let len = self.count()?;
         let raw = self.take(len.checked_mul(8)?)?;
         Some(
-            raw.chunks_exact(8)
-                .map(|chunk| f64::from_le_bytes(chunk.try_into().expect("eight bytes")))
+            raw.as_chunks::<8>()
+                .0
+                .iter()
+                .map(|chunk| f64::from_le_bytes(*chunk))
                 .collect(),
         )
     }

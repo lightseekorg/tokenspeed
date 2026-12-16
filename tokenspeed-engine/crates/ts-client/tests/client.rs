@@ -122,6 +122,29 @@ fn tokens(chunks: &[OutputChunk]) -> Vec<i32> {
     chunks.iter().flat_map(|c| c.output_ids.clone()).collect()
 }
 
+/// Fill the send path to engine `rank`, whose input is paused, so the next
+/// send to it waits until the engine reads again. The socket queues sends
+/// and the engine's socket reads ahead, so the path is full once a send
+/// makes no progress for a while. Each filler request is aborted at once:
+/// none stays in flight, and a silent scheduler answers neither.
+async fn fill_send_queue(client: &EngineClient, rank: i64) {
+    for i in 0.. {
+        let rid = format!("filler-{i}");
+        let filler = TokenizedGenerateReqInput {
+            data_parallel_rank: Some(rank),
+            ..request(&rid, None)
+        };
+        // A filler cut off here is dropped, and its stream aborts it later.
+        let sent = tokio::time::timeout(Duration::from_millis(200), async {
+            let _stream = client.generate(filler).await.unwrap();
+            assert!(client.abort(&rid).await.unwrap());
+        });
+        if sent.await.is_err() {
+            return;
+        }
+    }
+}
+
 #[tokio::test]
 async fn malformed_output_closes_controls_streams_and_late_subscribers() {
     // A truncated, otherwise valid control reply and an invalid msgpack tag.
@@ -582,10 +605,8 @@ async fn dropping_the_stream_during_abort_send_sends_only_one_abort() {
         EngineRequest::Add(_)
     ));
     engines[0].pause_input(true).await;
-    let mut blocker = Box::pin(client.generate(TokenizedGenerateReqInput {
-        input_ids: Some(vec![i32::MAX; 1_000_000]),
-        ..request("blocker", None)
-    }));
+    fill_send_queue(&client, 0).await;
+    let mut blocker = Box::pin(client.generate(request("blocker", None)));
     assert!(poll_fn(|cx| Poll::Ready(blocker.as_mut().poll(cx)))
         .await
         .is_pending());
@@ -642,10 +663,8 @@ async fn abort_engine_unsent_abort_is_retried_when_the_stream_drops() {
         ));
         engines[0].pause_input(true).await;
         // Real socket backpressure prevents the abort send from completing.
-        let mut blocker = Box::pin(client.generate(TokenizedGenerateReqInput {
-            input_ids: Some(vec![i32::MAX; 1_000_000]),
-            ..request("blocker", None)
-        }));
+        fill_send_queue(&client, 0).await;
+        let mut blocker = Box::pin(client.generate(request("blocker", None)));
         assert!(poll_fn(|cx| Poll::Ready(blocker.as_mut().poll(cx)))
             .await
             .is_pending());
@@ -730,14 +749,14 @@ async fn dropping_send_futures_preserves_their_respective_owners() {
     next(&mut stream).await.unwrap().unwrap();
     engines[0].pause_input(true).await;
 
-    // Hold the actual socket's send queue with a message larger than its
-    // buffer. No fake send result or scheduling sleep determines the race.
-    let large = TokenizedGenerateReqInput {
+    // Fill the actual socket's send path to the engine. No fake send
+    // result determines the race.
+    fill_send_queue(&client, 0).await;
+    let interrupted = TokenizedGenerateReqInput {
         data_parallel_rank: Some(0),
-        input_ids: Some(vec![i32::MAX; 1_000_000]),
         ..request("interrupted", None)
     };
-    let mut submission = Box::pin(client.generate(large));
+    let mut submission = Box::pin(client.generate(interrupted));
     assert!(poll_fn(|cx| Poll::Ready(submission.as_mut().poll(cx)))
         .await
         .is_pending());
@@ -782,9 +801,9 @@ async fn a_finish_during_abort_send_preserves_a_later_local_owner() {
         let mut old = client.generate(request("r", None)).await.unwrap();
         next(&mut old).await.unwrap().unwrap();
         engines[0].pause_input(true).await;
+        fill_send_queue(&client, 0).await;
         let mut blocker = Box::pin(client.generate(TokenizedGenerateReqInput {
             data_parallel_rank: Some(0),
-            input_ids: Some(vec![i32::MAX; 1_000_000]),
             ..request("blocker", None)
         }));
         assert!(poll_fn(|cx| Poll::Ready(blocker.as_mut().poll(cx)))
@@ -879,6 +898,9 @@ async fn old_stream_cleanup_cannot_remove_a_later_admission() {
         engines[0].next_received().await,
         EngineRequest::Abort(vec!["r".into()])
     );
+    // The old request's output precedes the flush's on the engine's one
+    // output connection, so it cannot reach the replacement.
+    collect(client.generate(request("flush", Some(1))).await.unwrap()).await;
     // The test engine has retired the old request. Deliberately reuse its id
     // to test local ownership; real callers must use fresh wire ids.
     let mut later = client.generate(request("r", None)).await.unwrap();
@@ -1002,6 +1024,31 @@ async fn engine_shutdown_ends_every_stream() {
     assert!(matches!(
         client.generate(request("c", Some(1))).await,
         Err(Error::Unavailable(StreamError::EngineDead))
+    ));
+    assert_eq!(client.in_flight(), [0, 0]);
+}
+
+#[tokio::test]
+async fn a_killed_engine_ends_every_stream() {
+    let (client, mut engines) = connect(2, Routing::Aggregated(LoadBalance::RoundRobin)).await;
+    let mut a = client.generate(request("a", None)).await.unwrap();
+    let mut b = client.generate(request("b", None)).await.unwrap();
+    next(&mut a).await.unwrap().unwrap();
+    next(&mut b).await.unwrap().unwrap();
+
+    // Gone without the shutdown notice, as when the process is killed.
+    drop(engines.remove(0));
+    assert!(matches!(
+        next(&mut a).await,
+        Some(Err(StreamError::Transport(_)))
+    ));
+    assert!(matches!(
+        next(&mut b).await,
+        Some(Err(StreamError::Transport(_)))
+    ));
+    assert!(matches!(
+        client.generate(request("c", Some(1))).await,
+        Err(Error::Unavailable(StreamError::Transport(_)))
     ));
     assert_eq!(client.in_flight(), [0, 0]);
 }
@@ -1301,7 +1348,7 @@ async fn a_waiter_outlives_the_client_and_sees_its_drop() {
 }
 
 #[tokio::test]
-async fn stale_engines_reports_a_rank_that_vanished_without_announcing_it() {
+async fn stale_engines_reports_a_rank_that_went_silent_without_announcing_it() {
     let (client, mut engines) = connect(2, Routing::Aggregated(LoadBalance::RoundRobin)).await;
     // The handshake is each engine's last sign of life, so a just-started
     // worker is not stale even though it has not reported load yet.
@@ -1316,10 +1363,11 @@ async fn stale_engines_reports_a_rank_that_vanished_without_announcing_it() {
     }
     assert!(client.stale_engines(Duration::from_secs(30)).is_empty());
     assert_eq!(client.fresh_loads(Duration::from_secs(30)).len(), 2);
-    // Engine 0 disappears without the Dead sentinel. The client sees no peer
-    // loss and does not close, so only the silence identifies it.
-    drop(engines.remove(0));
-    // Well past the age bound below, so the vanished rank is stale on age
+    // Engine 0 hangs: it stays connected but sends nothing, not even the
+    // Dead sentinel. The client does not close, so only the silence
+    // identifies it.
+    let _hung = engines.remove(0);
+    // Well past the age bound below, so the silent rank is stale on age
     // alone. Keep the survivor reporting so its own freshness does not
     // depend on how the test thread is scheduled.
     tokio::time::sleep(Duration::from_millis(650)).await;
@@ -1340,25 +1388,24 @@ async fn stale_engines_reports_a_rank_that_vanished_without_announcing_it() {
     assert!(client.fresh_loads(bound).is_empty());
 }
 
-/// The only engine disappears without the Dead sentinel: nothing closes the
-/// client (the PULL queue simply waits with no peer), and the rank turns
-/// stale once its grace passes.
+/// The only engine hangs without the Dead sentinel and keeps its
+/// connection: nothing closes the client, and the rank turns stale once
+/// its grace passes.
 #[tokio::test]
-async fn a_silently_killed_only_engine_stays_silent_and_turns_stale() {
-    let (client, engines) = connect(1, Routing::Aggregated(LoadBalance::RoundRobin)).await;
-    drop(engines);
+async fn a_hung_only_engine_stays_silent_and_turns_stale() {
+    let (client, _engines) = connect(1, Routing::Aggregated(LoadBalance::RoundRobin)).await;
     tokio::time::sleep(Duration::from_millis(800)).await;
     assert_eq!(client.closed(), None);
     assert_eq!(client.stale_engines(Duration::from_millis(600)), vec![0]);
 }
 
-/// The whole group goes quiet without announcing it: the client stays open
-/// and names every engine. A caller reads this as a blocked group, not as
-/// every rank dying at once (see `EngineClient::stale_engines`).
+/// The whole group goes quiet, still connected, without announcing it: the
+/// client stays open and names every engine. A caller reads this as a
+/// blocked group, not as every rank dying at once (see
+/// `EngineClient::stale_engines`).
 #[tokio::test]
 async fn a_quiet_group_names_every_engine() {
-    let (client, engines) = connect(2, Routing::Aggregated(LoadBalance::RoundRobin)).await;
-    drop(engines);
+    let (client, _engines) = connect(2, Routing::Aggregated(LoadBalance::RoundRobin)).await;
     tokio::time::sleep(Duration::from_millis(800)).await;
     assert_eq!(client.closed(), None);
     assert_eq!(client.stale_engines(Duration::from_millis(600)), vec![0, 1]);

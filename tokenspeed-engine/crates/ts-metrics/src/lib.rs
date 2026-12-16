@@ -105,7 +105,7 @@ pub enum MetricsError {
     Io(#[from] std::io::Error),
     /// The relay could not be reached.
     #[error("metrics relay: {0}")]
-    Relay(#[from] zeromq::ZmqError),
+    Relay(#[from] omq_tokio::Error),
 }
 
 /// Where the metrics go.

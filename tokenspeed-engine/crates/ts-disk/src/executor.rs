@@ -562,7 +562,7 @@ impl Executor {
             ));
         }
         if config.max_io_bytes == 0
-            || config.max_io_bytes % ALIGNMENT != 0
+            || !config.max_io_bytes.is_multiple_of(ALIGNMENT)
             || config.max_io_bytes > PIECE_BYTES
         {
             return Err(StartError::Config(

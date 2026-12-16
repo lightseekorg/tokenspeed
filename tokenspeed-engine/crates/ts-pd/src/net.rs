@@ -42,7 +42,7 @@ mod zmtp;
 pub enum NetError {
     /// A socket operation failed.
     #[error("zmq: {0}")]
-    Zmq(#[from] zeromq::ZmqError),
+    Zmq(#[source] std::io::Error),
     /// The runtime did not start.
     #[error("starting the PD socket runtime: {0}")]
     Runtime(#[from] std::io::Error),
@@ -257,7 +257,7 @@ impl Sockets {
                 let port = listener.local_addr()?.port();
                 Ok::<_, std::io::Error>((listener, port))
             })
-            .map_err(zeromq::ZmqError::from)?;
+            .map_err(NetError::Zmq)?;
         runtime.spawn(zmtp::serve(
             listener,
             incoming,
@@ -392,50 +392,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn official_zeromq_push_and_pull_interoperate_with_pd() {
-        use zeromq::{Socket, SocketRecv, SocketSend, ZmqMessage};
+    fn omq_push_and_pull_interoperate_with_pd() {
+        use omq_tokio::{Context, Message, Options, SocketType};
 
         let (incoming, received) = mpsc::channel();
         let pd = Sockets::start("127.0.0.1", incoming).unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let context = Context::new();
         let frames = vec![
             ascii("CancelAck"),
             ascii(7),
             Bytes::new(),
             Bytes::from(vec![42u8; 65537]),
         ];
-        runtime.block_on(async {
-            let mut push = zeromq::PushSocket::new();
-            push.connect(&format!("tcp://127.0.0.1:{}", pd.port()))
-                .await
-                .unwrap();
-            push.send(ZmqMessage::try_from(frames.clone()).unwrap())
-                .await
-                .unwrap();
-            assert_eq!(
-                received.recv_timeout(Duration::from_secs(2)).unwrap(),
-                frames
-            );
+        let push = context.blocking_socket(SocketType::Push, Options::default());
+        push.connect(format!("tcp://127.0.0.1:{}", pd.port()))
+            .unwrap();
+        push.send(Message::multipart(frames.clone())).unwrap();
+        assert_eq!(
+            received.recv_timeout(Duration::from_secs(2)).unwrap(),
+            frames
+        );
 
-            let mut pull = zeromq::PullSocket::new();
-            let endpoint = pull.bind("tcp://127.0.0.1:0").await.unwrap();
-            let port = endpoint
-                .to_string()
-                .rsplit(':')
-                .next()
-                .unwrap()
-                .parse()
-                .unwrap();
-            pd.send("127.0.0.1", port, frames.clone()).unwrap();
-            let reply = tokio::time::timeout(Duration::from_secs(2), pull.recv())
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(reply.into_vec(), frames);
-        });
+        let pull = context.blocking_socket(SocketType::Pull, Options::default());
+        let endpoint = pull.bind("tcp://127.0.0.1:0").unwrap();
+        let port = endpoint
+            .to_string()
+            .rsplit(':')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        pd.send("127.0.0.1", port, frames.clone()).unwrap();
+        let reply = pull.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(reply.iter().collect::<Vec<Bytes>>(), frames);
     }
 
     #[test]

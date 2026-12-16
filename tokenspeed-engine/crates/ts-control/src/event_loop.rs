@@ -701,9 +701,9 @@ impl PrefillDelay {
     /// and whether it is an ALL point; `decoding` says whether any rank
     /// would decode this round.
     fn attempt_points(&self, rounds: u64, decoding: bool) -> (bool, bool) {
-        let any_point = rounds != 0 && rounds % self.any_interval == 0;
-        let all_point =
-            rounds % self.attempt_interval == 0 && !(self.single_round && rounds == 0 && decoding);
+        let any_point = rounds != 0 && rounds.is_multiple_of(self.any_interval);
+        let all_point = rounds.is_multiple_of(self.attempt_interval)
+            && !(self.single_round && rounds == 0 && decoding);
         (any_point, all_point)
     }
 }
