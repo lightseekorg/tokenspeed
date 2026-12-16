@@ -49,6 +49,7 @@ from tokenspeed.runtime.distributed.comm_backend import (
     Group,
     get_global_backend,
 )
+from tokenspeed.runtime.distributed.comm_backend.base import PeerScores, ScoreGather
 from tokenspeed.runtime.distributed.comm_backend.projection import (
     ProjectionSpec,
     ProjectionWorkspace,
@@ -560,6 +561,7 @@ def prepare_small_exchange(
     group: Group,
     cap_bytes: int,
     float_cap_bytes: int,
+    score_cap_bytes: int,
     timeout_ns: int,
     backend: CommBackend | None = None,
 ) -> bool:
@@ -577,6 +579,8 @@ def prepare_small_exchange(
         cap_bytes: Largest per-rank payload the exchange serves, a multiple of 16.
         float_cap_bytes: Largest per-rank float-word gather it serves, a
             multiple of 16, or 0 for none.
+        score_cap_bytes: Largest :func:`owned_scores` region it lends, a
+            multiple of 16, or 0 for none.
         timeout_ns: Bound of every in-kernel wait for a peer.
         backend: Backend to prepare, or ``None`` for the global backend.
 
@@ -585,7 +589,20 @@ def prepare_small_exchange(
     """
     if backend is None:
         backend = get_global_backend()
-    return backend.prepare_small_exchange(group, cap_bytes, float_cap_bytes, timeout_ns)
+    return backend.prepare_small_exchange(
+        group, cap_bytes, float_cap_bytes, score_cap_bytes, timeout_ns
+    )
+
+
+def owned_scores(
+    nbytes: int, group: Group, backend: CommBackend | None = None
+) -> PeerScores | None:
+    """A region of ``nbytes`` per rank that every rank of ``group`` reads in
+    place, as this rank's bytes and every rank's region address, or None
+    where the backend lends none (see ``CommBackend.owned_scores``)."""
+    if backend is None:
+        backend = get_global_backend()
+    return backend.owned_scores(nbytes, group)
 
 
 def reserve_pull_exchange(
@@ -985,6 +1002,17 @@ def all_gather_float_words_single(
     if backend is None:
         backend = get_global_backend()
     backend.all_gather_float_words_single(output, input, group)
+
+
+def prepare_score_gather(
+    shape: tuple[int, int],
+    dtype: torch.dtype,
+    like: torch.Tensor,
+    group: Group,
+    query: torch.Tensor | None,
+) -> tuple[torch.Tensor, ScoreGather]:
+    """Reserve score rows and defer the joint gather until both producers finish."""
+    return get_global_backend().prepare_score_gather(shape, dtype, like, group, query)
 
 
 def all_gather_single_async(

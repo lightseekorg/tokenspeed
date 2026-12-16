@@ -110,9 +110,6 @@ def test_startup_arms_the_complete_selected_fusion_window(
     monkeypatch.setattr(initializer.torch, "get_device_module", lambda _: _Device())
     monkeypatch.setattr(initializer, "get_available_gpu_memory", lambda *a, **k: 1.0)
     monkeypatch.setattr(
-        initializer, "maybe_set_numa_aware_cpu_affinity", lambda _: None
-    )
-    monkeypatch.setattr(
         initializer.pg_manager, "init_distributed", lambda *a, **k: None
     )
     monkeypatch.setattr(
@@ -175,7 +172,6 @@ def _check_the_pin_precedes_the_cuda_context() -> None:
     import tokenspeed_kernel.ops.communication.fabric as fabric
     import tokenspeed_kernel.ops.communication.iris as kernel_iris
     from tokenspeed_kernel.host_memory import host_numa_node
-    from tokenspeed_kernel.platform import current_platform
 
     import tokenspeed.runtime.distributed.comm_backend as comm_backend
     import tokenspeed.runtime.execution.distributed_initializer as initializer
@@ -210,14 +206,14 @@ def _check_the_pin_precedes_the_cuda_context() -> None:
         args, ports, gpu_id=0, global_rank=0, hidden_size=8192, max_num_tokens=8192
     )
     pinned_with_context = []
-    pin = initializer.maybe_set_numa_aware_cpu_affinity
+    pin = initializer.maybe_bind_worker_memory
 
     def recording_pin(gpu_id: int) -> None:
         pinned_with_context.append(context_active())
         pin(gpu_id)
         pinned_with_context.append(context_active())
 
-    initializer.maybe_set_numa_aware_cpu_affinity = recording_pin
+    initializer.maybe_bind_worker_memory = recording_pin
     query = initializer.get_available_gpu_memory
     # This rank's own query: the cross-rank minimum would need the network.
     initializer.get_available_gpu_memory = lambda device, gpu_id, **_: query(
@@ -235,14 +231,7 @@ def _check_the_pin_precedes_the_cuda_context() -> None:
     assert context_active()
     print("pinned before the CUDA context", flush=True)
     node = host_numa_node(0)
-    cpu_sets = current_platform().numa_cpu_affinity
-    if not (
-        unconstrained
-        and node is not None
-        and numa_binding_available()
-        and cpu_sets
-        and cpu_sets[0]
-    ):
+    if not (unconstrained and node is not None and numa_binding_available()):
         print("pin skipped: no unconstrained NUMA pin and libnuma here", flush=True)
         return
     numa = ctypes.CDLL(ctypes.util.find_library("numa"), use_errno=True)
@@ -301,25 +290,20 @@ _CHILD_PLACEMENT = "\n".join(
     not torch.cuda.is_available() or torch.version.hip is not None,
     reason="reads the CUDA driver's host NUMA node of a GPU",
 )
-def test_a_worker_child_starts_pinned_and_bound(monkeypatch) -> None:
-    """A child created inside ``numa_bound_worker_start`` runs on its device's
-    NUMA-local CPUs with its memory bound to the device's host node from its
-    first instruction, before any import."""
+def test_a_worker_child_starts_bound(monkeypatch) -> None:
+    """A child created inside ``numa_bound_worker_start`` has its memory bound
+    to the device's host node from its first instruction, before any import."""
     import json
 
     from tokenspeed_kernel.host_memory import host_numa_node
-    from tokenspeed_kernel.platform import current_platform
 
     from tokenspeed.runtime.cache.host_allocation import numa_binding_available
     from tokenspeed.runtime.utils.common import numa_bound_worker_start
 
     monkeypatch.setenv("TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY", "true")
-    cpu_sets = current_platform().numa_cpu_affinity
     node = host_numa_node(0)
     if not (
         os.sched_getaffinity(0) == set(range(os.cpu_count()))
-        and cpu_sets
-        and cpu_sets[0]
         and node is not None
         and numa_binding_available()
     ):
@@ -332,8 +316,7 @@ def test_a_worker_child_starts_pinned_and_bound(monkeypatch) -> None:
             timeout=60,
         )
     assert child.returncode == 0, child.stderr[-2000:]
-    affinity, mode, nodes = json.loads(child.stdout)
-    assert affinity == sorted(cpu_sets[0])
+    _, mode, nodes = json.loads(child.stdout)
     # MPOL_BIND to the device's host node.
     assert (mode, nodes) == (2, [node])
     assert os.sched_getaffinity(0) == set(range(os.cpu_count()))

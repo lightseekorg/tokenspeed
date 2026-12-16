@@ -48,7 +48,6 @@ from typing import (
 )
 
 import numpy as np
-import psutil
 import torch
 import torch.distributed
 import torch.distributed as dist
@@ -115,25 +114,17 @@ def maybe_inference_mode():
         return torch.no_grad()
 
 
-def _numa_worker_cpus(device_id: int) -> tuple[int, ...]:
-    """``device_id``'s NUMA-local CPUs when its worker is pinned to them: the
-    env var is on, the platform is NVIDIA and the process's affinity is not
-    already constrained (e.g., by taskset). Empty otherwise."""
-    from tokenspeed.runtime.utils.env import envs
-
-    if not envs.TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY.get():
-        return ()
-    platform = current_platform()
-    if not platform.is_nvidia or device_id >= len(platform.numa_cpu_affinity):
-        return ()
-    if psutil.Process().cpu_affinity() != list(range(psutil.cpu_count())):
-        return ()
-    return tuple(platform.numa_cpu_affinity[device_id])
-
-
 def _worker_memory_node(device_id: int) -> int | None:
-    """``device_id``'s host node when its worker may bind memory to it; warns
-    when the GPU reports a node this process may not bind to."""
+    """``device_id``'s host NUMA node when its worker binds memory to it: the
+    worker affinity switch is on, the platform is NVIDIA and the launcher's
+    CPUs are unconstrained (e.g., no taskset). Warns when the GPU reports a
+    node this process may not bind to."""
+    from tokenspeed_kernel.worker_affinity import AFFINITY_SWITCH, affinity_enabled
+
+    if not affinity_enabled(AFFINITY_SWITCH) or not current_platform().is_nvidia:
+        return None
+    if os.sched_getaffinity(0) != set(range(os.cpu_count())):
+        return None
     numa_node = host_numa_node(device_id)
     if numa_node is None or numa_binding_available():
         return numa_node
@@ -146,61 +137,42 @@ def _worker_memory_node(device_id: int) -> int | None:
 
 @contextlib.contextmanager
 def numa_bound_worker_start(device_id: int) -> Iterator[None]:
-    """Start ``device_id``'s worker process already pinned and bound.
+    """Start ``device_id``'s worker process with its memory already bound.
 
-    While the child is created, this thread takes the CPUs and host-node
-    memory policy :func:`maybe_set_numa_aware_cpu_affinity` gives the worker,
-    and the child inherits both before its first allocation. Pinned only in
-    the worker, its imports would place its heap and its libraries' private
-    pages on the launcher's node. Both are restored afterwards; the worker
-    then finds its affinity constrained and keeps what it inherited.
+    While the child is created, this thread takes the device's host-node
+    memory policy, and the child inherits it before its first allocation.
+    Bound only in the worker, its imports would place its heap and its
+    libraries' private pages on the launcher's node. The policy is restored
+    afterwards. The launcher pins the child's CPUs alongside
+    (``prepare_worker_cpu_affinity``); enter this first, while its own CPUs
+    are still unconstrained.
     """
-    cpu_affinity = _numa_worker_cpus(device_id)
-    if not cpu_affinity:
+    numa_node = _worker_memory_node(device_id)
+    with pages_on_node(numa_node):
         yield
-        return
-    numa_node = _worker_memory_node(device_id)
-    saved = os.sched_getaffinity(0)
-    os.sched_setaffinity(0, cpu_affinity)
-    try:
-        with pages_on_node(numa_node):
-            yield
-    finally:
-        os.sched_setaffinity(0, saved)
-    memory_bind = (
-        "" if numa_node is None else f" with its memory on host node {numa_node}"
-    )
-    logger.info(
-        f"Device {device_id!s}'s worker started on {len(cpu_affinity)!s} "
-        f"NUMA-local CPUs{memory_bind}."
-    )
-
-
-def maybe_set_numa_aware_cpu_affinity(device_id: int) -> None:
-    """Pin the current process to ``device_id``'s NUMA-local CPU set, and bind
-    the memory this thread and the threads it starts later allocate to the
-    device's host NUMA node (:func:`bind_pages_to_node`).
-
-    NVIDIA-only optimization. No-op if the env var is False, the platform is not
-    NVIDIA, or the process already has a constrained affinity (e.g., taskset).
-    The memory stays unbound if the GPU reports no host node, the host lacks
-    libnuma, or the process may not set memory policies (e.g., a container
-    without ``CAP_SYS_NICE``).
-    """
-    cpu_affinity = _numa_worker_cpus(device_id)
-    if not cpu_affinity:
-        return
-
-    proc = psutil.Process()
-    proc.cpu_affinity(list(cpu_affinity))
-    numa_node = _worker_memory_node(device_id)
-    memory_bind = ""
     if numa_node is not None:
-        bind_pages_to_node(numa_node)
-        memory_bind = f" and its memory to host node {numa_node}"
+        logger.info(
+            f"Device {device_id!s}'s worker started with its memory on host node "
+            f"{numa_node!s}."
+        )
+
+
+def maybe_bind_worker_memory(device_id: int) -> None:
+    """Bind the memory this thread and the threads it starts later allocate
+    to ``device_id``'s host NUMA node (:func:`bind_pages_to_node`), for a
+    worker its launcher did not start bound.
+
+    A worker started through :func:`numa_bound_worker_start` already has its
+    CPUs pinned, so this is a no-op there. Also a no-op where
+    :func:`_worker_memory_node` finds no node to bind to.
+    """
+    numa_node = _worker_memory_node(device_id)
+    if numa_node is None:
+        return
+    bind_pages_to_node(numa_node)
     logger.info(
-        f"Worker process {proc.pid!s} pinned to {len(cpu_affinity)!s} NUMA-local CPUs"
-        f"{memory_bind} for device {device_id!s}.",
+        f"Worker process {os.getpid()!s} bound its memory to host node "
+        f"{numa_node!s} for device {device_id!s}."
     )
 
 
