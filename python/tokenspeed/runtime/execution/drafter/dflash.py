@@ -1946,9 +1946,10 @@ class DFlash(BaseDrafter):
 
         DFlash shares the target's head and logits processor. Sampling needs
         the target's scale and softcap before softmax (Muse Spark scales by
-        0.18). Greedy argmax can use raw shard logits because a positive scale
-        and a monotone softcap preserve their order. In bitwise mode, greedy
-        DFlash also uses the processor's planned projection for shared heads.
+        0.18). Sharded greedy drafting takes argmax on raw logits. Scaling
+        or softcapping in finite precision can introduce ties and change the
+        winning token. In bitwise mode, greedy DFlash also uses the processor's
+        planned projection for shared heads.
 
         DFlash2 uses its candidate selector's own scale and softcap, which
         the head monokernel applies during projection.
