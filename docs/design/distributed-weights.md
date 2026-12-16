@@ -106,7 +106,7 @@ The store selects batched copies on driver API 12.8 or newer and individual
 asynchronous copies on older drivers. Both use the same stream and keep the
 weight data on the GPUs. Separately, the store probes a stream write and wait
 on the actual device counters at startup. If the driver rejects the address
-(e.g. a virtual mapping from expandable segments or a memory-saver pool),
+(for example, a virtual mapping from expandable segments or a memory-saver pool),
 the store uses mapped pinned host memory for the counters.
 The initial publication event covers the probe so that even when the first
 layer is published on another stream, the probe finishes before the first
