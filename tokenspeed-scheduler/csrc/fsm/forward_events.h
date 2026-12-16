@@ -43,6 +43,10 @@
 
 namespace tokenspeed::fsm {
 
+// Release a request's block tables if present; a request that never reached
+// admission or already released its tables on a failure path carries none.
+void FreeBlockTables(CacheCoordinator& coordinator, std::vector<BlockTable>& tables);
+
 struct SchedulePrefillFirstChunkEvent : InvalidTransitionHandler<SchedulePrefillFirstChunkEvent> {
     using InvalidTransitionHandler<SchedulePrefillFirstChunkEvent>::operator();
 
