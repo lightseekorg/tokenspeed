@@ -53,7 +53,7 @@ import torch.distributed
 import torch.distributed as dist
 from starlette.routing import Mount
 from tokenspeed_kernel.host_memory import host_numa_node
-from tokenspeed_kernel.platform import current_platform, worker_cpus_unrestricted
+from tokenspeed_kernel.platform import current_platform
 
 from tokenspeed.runtime.cache.host_allocation import (
     bind_pages_to_node,
@@ -157,6 +157,7 @@ def maybe_bind_worker_memory(device_id: int) -> None:
     (``worker_cpus_unrestricted``): a worker its launcher placed already has
     its CPUs constrained.
     """
+    from tokenspeed_kernel.platform import worker_cpus_unrestricted
     from tokenspeed_kernel.worker_affinity import AFFINITY_SWITCH, affinity_enabled
 
     if not affinity_enabled(AFFINITY_SWITCH) or not current_platform().is_nvidia:
