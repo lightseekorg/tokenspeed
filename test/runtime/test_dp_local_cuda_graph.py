@@ -285,7 +285,13 @@ def test_eager_liveness_completion_submits_scalar_on_execution_stream(
         assert calls == [(ForwardMode.IDLE, 0, 0)]
         assert len(reduced) == int(peer_tokens == 0)
         writes.clear()
-        handle.synchronize_idle_forward()
+        previous = torch.cuda.get_sync_debug_mode()
+        try:
+            torch.cuda.set_sync_debug_mode("error")
+            handle.synchronize_idle_forward()
+        finally:
+            torch.cuda.set_sync_debug_mode(previous)
+        assert stream.query()
     assert calls == [(ForwardMode.IDLE, 0, 0)]
     assert len(reduced) == int(peer_tokens == 0)
     assert len(writes) == 1

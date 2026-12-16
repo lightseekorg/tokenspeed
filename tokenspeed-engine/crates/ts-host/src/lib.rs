@@ -1327,7 +1327,7 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
         }
         call("report_ready")?;
         call("enter_serving")?;
-        health.mark_serving(Instant::now());
+        event_loop.start_serving_health()?;
         Ok(true)
     })();
     let served = match registered {

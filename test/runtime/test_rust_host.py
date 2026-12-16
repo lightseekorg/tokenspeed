@@ -1784,7 +1784,7 @@ def test_reused_external_id_binds_the_new_admissions_stops(executor):
 @pytest.mark.parametrize("all_idle", [True, False])
 @pytest.mark.parametrize("ascend", [False, True])
 def test_liveness_stamp_waits_for_its_one_idle_forward(executor, all_idle, ascend):
-    from unittest.mock import Mock
+    from unittest.mock import Mock, call
 
     from tokenspeed_engine._host import CompletionStamp
 
@@ -1807,7 +1807,7 @@ def test_liveness_stamp_waits_for_its_one_idle_forward(executor, all_idle, ascen
         handle_cls(executor, fence_l2_transfers_before_forward=False),
         liveness_groups=((0, 1),),
     )
-    executor.execution_stream = _LandedCopy()
+    executor.execution_stream = Mock()
     executor.device_module = Mock()
     executor.device_module.stream.return_value = nullcontext()
     dp = (
@@ -1817,10 +1817,15 @@ def test_liveness_stamp_waits_for_its_one_idle_forward(executor, all_idle, ascen
     )
     plan = _scheduler(max_batch_size=4).next_execution_plan()
     assert plane.execute(plan, dp, None, None, None, None) is None
-    assert executor.execution_stream.waits == 0
+    executor.device_module.Event.assert_not_called()
     stamp = plane.complete_idle_forward()
     assert isinstance(stamp, CompletionStamp)
-    assert executor.execution_stream.waits == 1
+    executor.device_module.Event.assert_called_once_with()
+    assert executor.device_module.Event.return_value.method_calls == [
+        call.record(executor.execution_stream),
+        call.synchronize(),
+    ]
+    executor.execution_stream.synchronize.assert_not_called()
     (metadata,) = executor.idle_forwards
     assert metadata.liveness_probe is all_idle
     assert metadata.liveness_groups == (((0, 1),) if all_idle else ())
@@ -1835,7 +1840,7 @@ def test_idle_completion_propagates_device_sync_failure(executor):
     executor.execution_stream = Mock()
     executor.device_module = Mock()
     executor.device_module.stream.return_value = nullcontext()
-    executor.execution_stream.synchronize.side_effect = RuntimeError(
+    executor.device_module.Event.return_value.synchronize.side_effect = RuntimeError(
         "device sync failed"
     )
     with pytest.raises(RuntimeError, match="device sync failed"):

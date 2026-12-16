@@ -1051,7 +1051,9 @@ class DeviceHandle:
         with executor.device_module.stream(stream):
             # Even an idle peer of a busy DP may have no local kernels.
             torch.empty((), dtype=torch.int32, device=executor.device).fill_(1)
-        stream.synchronize()
+            completed = executor.device_module.Event()
+            completed.record(stream)
+        completed.synchronize()
 
     def _prepare_remote_prefill_slots(self, remote_prefill) -> None:
         """Prepare a remote-prefill stream's slots, ahead of the round's

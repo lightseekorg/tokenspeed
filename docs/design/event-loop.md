@@ -2056,6 +2056,10 @@ states take precedence. TOKENSPEED_HEALTH_TIMEOUT_MS sets one timeout for
 business evidence, busy progress, the control heartbeat and the entire idle
 check. The default is 10000 milliseconds.
 
+Ranks stay in Starting until frontend registration and startup work finish
+on the members sharing the first serving round. The replica and attention-DP
+groups rendezvous before starting their heartbeat clocks.
+
 The first locally runnable business request starts the busy budget. A
 result awaiting completion still counts as work after removal from the
 in-flight queue. Only valid business completions, including middle prefill
@@ -2089,7 +2093,11 @@ role's probe.
 In the attention-DP round, ranks gather their token counts, pending
 liveness flags and ability to participate. If every rank has zero tokens
 and can participate, one pending intent makes every rank run an idle
-forward. Without an attention-DP round, the replica supplies zero counts
+forward. A paused decode rank with resident memory can pad a peer's check.
+It remains unavailable and earns no local evidence. Starting, stopping,
+Fatal and non-resident ranks cannot participate in probe-only rounds.
+
+Without an attention-DP round, the replica supplies zero counts
 for every global rank so TP and MoE consumers can index their own rows.
 With graph padding enabled, every rank replays the smallest captured
 default decode bucket using reserved slots and dummy pages. Disabling
@@ -2104,8 +2112,8 @@ collective sequence and shape. A replica with its own batch runs the
 business forward.
 
 After dispatch, each member with a pending local intent writes a device
-scalar on the idle forward's execution stream, then synchronizes that
-stream on the same forward thread. This also proves device progress on
+scalar on the idle forward's execution stream, records an event there and
+waits for that event on the forward thread. This also proves device progress on
 a mixed DP round where the empty model path launches no local kernels.
 The native helper takes a process-local monotonic completion stamp as soon
 as synchronization succeeds. The replica relay requires completion

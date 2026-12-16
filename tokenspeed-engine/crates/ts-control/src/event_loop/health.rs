@@ -22,6 +22,13 @@
 //! Keep device work and replica collectives on the scheduling thread.
 use super::*;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum LivenessVote {
+    Blocked,
+    Pad,
+    Probe,
+}
+
 pub(super) struct HealthRelay {
     pub(super) command: Option<HealthCommand>,
     pub(super) all_retired: bool,
@@ -105,6 +112,16 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 .get_or_insert_with(ReplayRetirements::default);
         }
         self.health = Some(health);
+    }
+
+    /// Start the heartbeat only after registration on all owners sharing the
+    /// first serving round. Independent replicas need no cross-DP barrier.
+    pub fn start_serving_health(&mut self) -> Result<(), LoopError> {
+        self.converge(true)?;
+        if let Some(health) = &self.health {
+            health.mark_serving(Instant::now());
+        }
+        Ok(())
     }
 
     pub(super) fn begin_health_maintenance(&self) {
@@ -454,7 +471,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         self.commit_down_to(0, events, outputs, released)?;
         events.push(pd_event(ForwardEventKind::Abort, &rid, -1));
         self.record_scheduler_metrics(None, &[], 0);
-        let dp = self.dp_round(None, stop, false, false)?;
+        let dp = self.dp_round(None, stop, false, LivenessVote::Blocked)?;
         let forwarded = dp.as_ref().is_some_and(|dp| dp.idle_forward);
         if let Some(dp) = dp.filter(|dp| dp.idle_forward) {
             if self.copies_confirmed_at.is_none() {
@@ -469,17 +486,25 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         Ok(true)
     }
 
-    pub(super) fn allow_liveness(&self) -> bool {
-        // Every participant votes on probe-only device work, including ranks
-        // without a local intent. A serving rank may pad despite a prior fault.
-        self.outputs.role() == crate::output::Role::Decode
-            && !self.stopping
-            && !self.startup_origin
-            && !self.health_maintenance()
-            && self
-                .health
-                .as_ref()
-                .is_some_and(|health| health.snapshot().lifecycle == HealthLifecycle::Serving)
+    pub(super) fn liveness_vote(&self, may_request: bool) -> LivenessVote {
+        if self.outputs.role() != crate::output::Role::Decode
+            || self.stopping
+            || self.startup_origin
+        {
+            return LivenessVote::Blocked;
+        }
+        let Some(health) = &self.forward_health else {
+            return LivenessVote::Blocked;
+        };
+        match health.health.snapshot().lifecycle {
+            HealthLifecycle::Starting | HealthLifecycle::Fatal => LivenessVote::Blocked,
+            HealthLifecycle::Serving
+                if may_request && !self.health_maintenance() && health.pending_liveness() =>
+            {
+                LivenessVote::Probe
+            }
+            HealthLifecycle::Serving | HealthLifecycle::Maintenance => LivenessVote::Pad,
+        }
     }
 
     pub(super) fn complete_liveness(&mut self, copies_clear: bool) -> Result<(), LoopError> {

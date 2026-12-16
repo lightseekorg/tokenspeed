@@ -2150,6 +2150,7 @@ struct Setup {
     probe_prefill_tokens: Option<usize>,
     max_scheduled_tokens: Option<usize>,
     health_timeout: Option<Duration>,
+    owner_handshake_delay: Duration,
     held_forward_rank: Option<usize>,
     held_probe_admission_rank: Option<usize>,
     held_replay_retirement_rank: Option<usize>,
@@ -2698,9 +2699,12 @@ fn run_rank<F: Frontend>(
     if event_loop.warm_up(startup::requests(&startup, STARTUP_OUTPUT_TOKENS), stop)? {
         return Ok(());
     }
+    if rank % tp_size == 0 && !setup.owner_handshake_delay.is_zero() {
+        thread::sleep(setup.owner_handshake_delay);
+    }
     *event_loop.frontend_mut() = Some(frontend());
-    if let Some(health) = health {
-        health.mark_serving(Instant::now());
+    if health.is_some() {
+        event_loop.start_serving_health()?;
     }
     event_loop.run(stop)
 }
@@ -15074,4 +15078,63 @@ async fn queued_prefill_probe_leaves_remote_wait_business_budget_idle() {
     assert!(!check.is_finished());
     wire.lock().unwrap().rooms.get_mut(&0).unwrap().preallocated = Some(1);
     assert!(check.await.unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn decode_liveness_after_slow_owner_handshake() {
+    let (mut setup, _) = remote_wait_setup(Role::Decode, Duration::from_millis(500));
+    setup.owner_handshake_delay = Duration::from_millis(1100);
+    let engine = start_ranks_with(Layout::Tp(2), 0, Tiers::DeviceOnly, setup).await;
+    assert_eq!(check_health(&engine).await, [true]);
+    for rank in &engine.ranks {
+        assert_eq!(rank.idle_synchronizations.load(Ordering::Relaxed), 1);
+    }
+}
+
+#[test]
+fn decode_liveness_after_peer_pause() {
+    let timeout = Duration::from_millis(500);
+    let (mut setup, _) = remote_wait_setup(Role::Decode, timeout);
+    let local = Arc::new(Health::new(timeout, Instant::now()));
+    let peer = Arc::new(Health::new(timeout, Instant::now()));
+    setup.health = vec![local.clone(), peer.clone()];
+    let (_keep_open, input) = std::sync::mpsc::channel();
+    let (tx, peer_input) = std::sync::mpsc::channel();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    run_scripted_live(
+        Layout::Dp(2),
+        0,
+        Tiers::DeviceOnly,
+        setup,
+        vec![vec![], vec![]],
+        no_reaction,
+        LiveRun {
+            inputs: vec![input, peer_input],
+            drive: |_: &[LiveObservation], stop: &AtomicBool| {
+                let transition = |request, expected| {
+                    let (ack, received) = std::sync::mpsc::channel();
+                    tx.send((vec![EngineRequest::Control(Box::new(request))], ack))
+                        .unwrap();
+                    received.recv_timeout(Duration::from_secs(5)).unwrap();
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while peer.snapshot().lifecycle != expected {
+                        assert!(Instant::now() < deadline);
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                };
+                transition(pause("keep"), HealthLifecycle::Maintenance);
+                assert!(!rt.block_on(peer.check_forward()));
+                let during = rt.block_on(local.check_forward());
+                thread::sleep(timeout + Duration::from_millis(50));
+                transition(resume(), HealthLifecycle::Serving);
+                assert!(
+                    rt.block_on(local.check_forward()),
+                    "healthy peer stayed faulted"
+                );
+                assert!(rt.block_on(peer.check_forward()));
+                assert!(during);
+                stop.store(true, Ordering::Relaxed);
+            },
+        },
+    );
 }

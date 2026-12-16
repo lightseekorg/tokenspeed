@@ -49,7 +49,7 @@
 //! in the same round.
 
 mod health;
-use self::health::{ForwardEvidence, HealthRelay};
+use self::health::{ForwardEvidence, HealthRelay, LivenessVote};
 use std::{
     collections::{HashSet, VecDeque},
     io::Read,
@@ -1459,7 +1459,12 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             }
             let copies_clear = self.copies_confirmed_at.is_none();
             let mut forwarded = false;
-            if let Some(dp) = self.dp_round(None, &mut stop, copies_clear, false)? {
+            let vote = if memory_resident {
+                self.liveness_vote(false)
+            } else {
+                LivenessVote::Blocked
+            };
+            if let Some(dp) = self.dp_round(None, &mut stop, copies_clear, vote)? {
                 if dp.idle_forward && memory_resident {
                     if !copies_clear {
                         self.data_plane.idle_forward(&dp)?;
@@ -1703,13 +1708,8 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         if evidence.has_business {
             self.observe_business_work();
         }
-        let allow_liveness = self.allow_liveness();
-        let pending_liveness = allow_liveness
-            && self
-                .forward_health
-                .as_ref()
-                .is_some_and(ForwardHealth::pending_liveness);
-        let dp = self.dp_round(forward.as_ref(), stop, dp_unlock, allow_liveness)?;
+        let vote = self.liveness_vote(true);
+        let dp = self.dp_round(forward.as_ref(), stop, dp_unlock, vote)?;
         if dp.as_ref().is_some_and(|dp| dp.idle_forward) {
             // Padding for a peer is not a local request batch.
             forward = None;
@@ -1797,7 +1797,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             } else {
                 self.data_plane.execute(plan, &dispatch)?
             };
-            if idle_forward && pending_liveness && !*stop {
+            if idle_forward && vote == LivenessVote::Probe && !*stop {
                 self.complete_liveness(copies_clear)?;
             }
             if let Some(pending) = executed {
@@ -4383,7 +4383,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         forward: Option<&ForwardBatchView>,
         stop: &mut bool,
         allow_unlock: bool,
-        allow_liveness: bool,
+        vote: LivenessVote,
     ) -> Result<Option<DpRound>, LoopError> {
         let (num_tokens, batch_size, num_extends) = match forward {
             Some(batch) => {
@@ -4411,11 +4411,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         } else {
             (false, false)
         };
-        let wants_liveness = allow_liveness
-            && self
-                .forward_health
-                .as_ref()
-                .is_some_and(ForwardHealth::pending_liveness);
+        let wants_liveness = vote == LivenessVote::Probe;
         let Some(world) = &self.ranks.dp else {
             self.dp_wants_prefill = vec![wants_prefill];
             self.dp_has_decode_work = vec![has_decode_work];
@@ -4441,7 +4437,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             i64::from(wants_prefill),
             i64::from(has_decode_work),
             i64::from(wants_liveness),
-            i64::from(allow_liveness),
+            i64::from(vote != LivenessVote::Blocked),
         ];
         let rows = if allow_unlock
             && (self.in_flight.is_empty() || self.peer.as_ref().is_some_and(Peer::lends_scheduler))
@@ -4463,8 +4459,8 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             self.begin_health_maintenance();
         }
         let any_work = rows.iter().any(|row| row[0] > 0);
-        // Frozen, cancelling, or stopping ranks still pad real batches when
-        // resident. A probe-only collective requires every device to participate.
+        // A resident paused rank can pad a peer's probe just like a real batch.
+        // Padding neither requests nor completes a check for the paused rank.
         let liveness_probe = !*stop
             && !any_work
             && rows.iter().any(|row| row[6] != 0)
