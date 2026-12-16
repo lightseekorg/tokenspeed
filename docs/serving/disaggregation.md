@@ -280,33 +280,43 @@ validate the complete model and request path separately.
 
 ### Decode Ready pooling (experimental)
 
-Decode Ready separates KV landing from decode execution. Compatible decode
-replicas use their native request slots and KV storage as bounded buffering
-between prefill production and decode consumption. Development and testing
-are ongoing; the protocol and supported configurations are not yet final.
-Use matched frontend and engine builds throughout a pool. This draft preserves
-current main’s wire prefix and is not wire-compatible with earlier Ready draft
-snapshots; mixed-version rolling upgrades are not supported.
+By default, each decode replica consumes only its own requests. In peer mode,
+another compatible replica with spare capacity can take a request **before
+the first decode**. Both paths use the same scheduler and decode loop.
+See [Starting a pool](../design/scheduler.md#starting-a-pool) for the required
+flags, pool membership and supported request types. Use matched frontend and
+engine builds. Earlier Ready drafts use a different wire format and cannot
+join a rolling upgrade.
 
-![Decode Ready architecture](../design/assets/decode-ready-architecture.png)
+![The frontend selects P and landing D1. D1 can reuse its KV or transfer it to D2. One executor streams tokens directly to the frontend.](../design/assets/decode-ready-architecture.png)
 
-The frontend chooses P and the landing D. After KV and resume state are ready,
-each D consumes local work first and can pull compatible peers when it needs
-more work. Both local and remote consumers obtain an exclusive native claim.
-The landing reports the claim independently of the consumer's executor
-connection; the frontend matches both before accepting one executor and its
-result stream. P can release its source KV protection once its transfer and
-source accesses retire, without waiting for a consumer or decode completion.
+The frontend picks the prefill worker P and the landing replica D1. P can
+release its source KV once the transfer and source accesses retire. D1 marks
+the request Ready when both KV and resume state are complete.
+
+Each replica considers local work first. D2 can use spare capacity to reserve
+a slot and cache budget, request an exclusive claim from D1, then import
+the state. A sibling attention-DP replica may get the first chance to pull,
+but it still needs its own reservation and KV transfer. While an import is
+pending, local requests can use free execution slots. Accepted imports join
+the ordinary decode queue in submission order.
 
 <details>
-<summary>Claim and executor binding</summary>
+<summary>How the frontend binds a remote executor</summary>
 
-![Claim and executor binding](../design/assets/decode-ready-executor-binding.png)
+![D1 confirms the claim and D2 reports readiness after its device fences. The frontend waits for both notices before accepting D2.](../design/assets/decode-ready-executor-binding.png)
 
-The landing's confirmation and the executor's connection may arrive in either
-order. The frontend registers the output stream and cancellation target before
-sending ExecutorAccepted. Results return directly from that executor; neither
-an output nor a control acknowledgement is resource-retirement evidence.
+ClaimConfirmed and ExecutorHello can arrive in either order. The frontend
+checks the request generation, claim, executor and prefill boundary. It
+registers the output stream and cancellation target before sending
+ExecutorAccepted. D2 then returns tokens directly to the frontend.
+
+The [300 ms query window](../design/ready-preparation-retirement.md#query-progress-and-round-timing)
+controls discovery retries. A matching reply can still arrive during backoff
+until a new probe replaces the query. This never extends the request or
+retirement deadline. After output or cancellation, a requested
+[retirement receipt](../design/event-loop.md#native-retirement-receipts)
+still requires release evidence from all participating ranks.
 
 </details>
 
