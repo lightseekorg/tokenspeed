@@ -122,7 +122,11 @@ def test_only_rows_that_cut_are_renormalized():
     )
     softmax_rows = softmax(logits, temperature=temperatures)
     out_of_place = fused_topk_topp_renorm(
-        softmax_rows.clone(), top_ks, top_ps, in_place_skip=False
+        softmax_rows.clone(),
+        top_ks,
+        top_ps,
+        in_place_skip=False,
+        conditional_body=False,
     )
     greedy = top_ks == 1
     uncut = (top_ks == _TOP_K_DISABLED) & (top_ps >= 1.0)
@@ -151,6 +155,7 @@ def test_bitwise_envelope_renormalizes_every_row_out_of_place():
         top_ks,
         top_ps,
         in_place_skip=False,
+        conditional_body=False,
     )
     assert torch.equal(probs, expected)
 
@@ -177,6 +182,7 @@ def test_draft_residual_renormalizes_every_row_out_of_place():
         top_ks,
         top_ps,
         in_place_skip=False,
+        conditional_body=False,
     )
     assert torch.equal(probs, expected)
 
@@ -245,4 +251,46 @@ def test_graph_replay_follows_each_rows_filters():
         temperatures.copy_(temperatures.roll(1))
         graph.replay()
     torch.cuda.current_stream().wait_stream(stream)
+    assert torch.equal(replayed, run())
+
+
+@torch.inference_mode()
+def test_graph_replay_skips_filters_only_for_batches_that_need_none():
+    """A replay whose rows neither cut nor are greedy equals the softmax.
+
+    The capture holds cutting and greedy rows; the first replay has every
+    row uncut and must return the plain softmax rows, and a second replay
+    with filters again must match an eager call bitwise.
+    """
+    fused_topk_topp_prepare("cuda")
+    temperatures, top_ks, top_ps = _filters()
+    logits = _logits(seed=7)
+    filters = (top_ks.clone(), top_ps.clone())
+
+    def run() -> torch.Tensor:
+        return verify_target_probabilities(
+            logits,
+            temperatures=temperatures,
+            top_ks=top_ks,
+            top_ps=top_ps,
+            bitwise_envelope=False,
+            draft_residual=False,
+        )
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        run()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            replayed = run()
+        top_ks.fill_(_TOP_K_DISABLED)
+        top_ps.fill_(1.0)
+        graph.replay()
+        unfiltered = replayed.clone()
+        top_ks.copy_(filters[0])
+        top_ps.copy_(filters[1])
+        graph.replay()
+    torch.cuda.current_stream().wait_stream(stream)
+    assert torch.equal(unfiltered, softmax(logits, temperature=temperatures))
     assert torch.equal(replayed, run())

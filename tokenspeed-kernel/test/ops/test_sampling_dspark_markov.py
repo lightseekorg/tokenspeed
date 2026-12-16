@@ -29,6 +29,11 @@ from tokenspeed_kernel.ops.sampling import (
     dspark_markov_softmax,
     dspark_probs_scatter_and_sample,
 )
+from tokenspeed_kernel.ops.sampling.cuda import (
+    fused_topk_topp_available,
+    fused_topk_topp_renorm,
+    fused_topk_topp_workspace_size,
+)
 from tokenspeed_kernel.ops.sampling.packed_verify import (
     DRAFT_POS_HASH_MUL,
     RNG_TAG_DRAFT,
@@ -79,6 +84,7 @@ def _setup(
     *,
     dtype: torch.dtype = torch.bfloat16,
     seed: int = 17,
+    record_uncut_rows: bool,
 ):
     gen = torch.Generator(device="cuda").manual_seed(seed)
     base_logits = torch.randn((rows, block, local_vocab), device="cuda", generator=gen)
@@ -100,6 +106,7 @@ def _setup(
         rank=rank,
         embed_dtype=dtype,
         device="cuda",
+        record_uncut_rows=record_uncut_rows,
     )
     return (
         base_logits,
@@ -113,6 +120,7 @@ def _setup(
     )
 
 
+@pytest.mark.parametrize("record_uncut_rows", [False, True])
 @pytest.mark.parametrize(
     ("rows", "block", "vocab", "local_vocab", "rank"),
     [
@@ -122,8 +130,18 @@ def _setup(
     ],
 )
 def test_dspark_markov_softmax_and_scatter_match_reference(
-    rows: int, block: int, vocab: int, local_vocab: int, rank: int
+    rows: int,
+    block: int,
+    vocab: int,
+    local_vocab: int,
+    rank: int,
+    record_uncut_rows: bool,
 ):
+    """Recorded laws and drawn tokens match the reference in both modes.
+
+    Every row is greedy or cuts nothing, so with ``record_uncut_rows`` the
+    softmax records each law itself and its returned rows are unspecified.
+    """
     pool_rows = 24
     (
         base_logits,
@@ -134,7 +152,15 @@ def test_dspark_markov_softmax_and_scatter_match_reference(
         top_p_pool,
         seed_pool,
         ws,
-    ) = _setup(rows, block, vocab, local_vocab, rank, pool_rows=pool_rows)
+    ) = _setup(
+        rows,
+        block,
+        vocab,
+        local_vocab,
+        rank,
+        pool_rows=pool_rows,
+        record_uncut_rows=record_uncut_rows,
+    )
     slots = torch.tensor([(i * 3 + 1) % pool_rows for i in range(rows)], device="cuda")
     write_slots = torch.tensor(
         [(pool_rows - 1 - i) % pool_rows for i in range(rows)], device="cuda"
@@ -212,8 +238,13 @@ def test_dspark_markov_softmax_and_scatter_match_reference(
             ws,
             vocab,
             prepare_step_inputs=(step == 0),
+            write_slots=write_slots,
+            draft_probs=draft_probs,
         )
-        torch.testing.assert_close(actual_p, expected_probs[-1], atol=2e-6, rtol=2e-6)
+        if not record_uncut_rows:
+            torch.testing.assert_close(
+                actual_p, expected_probs[-1], atol=2e-6, rtol=2e-6
+            )
         dspark_probs_scatter_and_sample(
             actual_p,
             write_slots,
@@ -250,7 +281,7 @@ def test_dspark_markov_softmax_and_scatter_match_reference(
 
 def test_dspark_markov_no_triton_recompilation_and_empty_rows():
     base_logits, emb, proj, t_pool, k_pool, p_pool, s_pool, ws = _setup(
-        18, 5, 2048, 2112, 64, pool_rows=16
+        18, 5, 2048, 2112, 64, pool_rows=16, record_uncut_rows=True
     )
     slots = torch.arange(18, device="cuda") % 16
     write_slots = (slots + 3) % 16
@@ -273,6 +304,8 @@ def test_dspark_markov_no_triton_recompilation_and_empty_rows():
         ws,
         2048,
         prepare_step_inputs=True,
+        write_slots=write_slots[:0],
+        draft_probs=draft_probs,
     )
     assert empty_out.shape == (0, 2048)
 
@@ -292,6 +325,8 @@ def test_dspark_markov_no_triton_recompilation_and_empty_rows():
             ws,
             2048,
             prepare_step_inputs=(step == 0),
+            write_slots=write_slots,
+            draft_probs=draft_probs,
         )
         dspark_probs_scatter_and_sample(
             probs,
@@ -332,6 +367,8 @@ def test_dspark_markov_no_triton_recompilation_and_empty_rows():
                     ws,
                     2048,
                     prepare_step_inputs=(step == 0),
+                    write_slots=write_slots[:rows],
+                    draft_probs=draft_probs,
                 )
                 dspark_probs_scatter_and_sample(
                     probs,
@@ -364,7 +401,7 @@ def test_dspark_markov_scatter_beyond_2gb_and_matches_sample_probs():
     pool_rows = 5000
     rows, block, rank = 2, 2, 64
     base_logits, emb, proj, t_pool, k_pool, p_pool, s_pool, ws = _setup(
-        rows, block, vocab, vocab, rank, pool_rows=16, seed=71
+        rows, block, vocab, vocab, rank, pool_rows=16, seed=71, record_uncut_rows=False
     )
     slots = torch.tensor([2, 9], device="cuda", dtype=torch.int64)
     write_slots = torch.tensor([1, pool_rows - 1], device="cuda", dtype=torch.int64)
@@ -392,6 +429,8 @@ def test_dspark_markov_scatter_beyond_2gb_and_matches_sample_probs():
             ws,
             vocab,
             prepare_step_inputs=True,
+            write_slots=write_slots,
+            draft_probs=draft_probs,
         )
         dspark_probs_scatter_and_sample(
             probs,
@@ -450,11 +489,13 @@ def test_dspark_markov_softmax_matches_matmul_across_dtypes(dtype: torch.dtype):
         pool_rows=pool_rows,
         dtype=dtype,
         seed=103,
+        record_uncut_rows=False,
     )
     t_pool.fill_(0.85)
     k_pool[3] = 1
     slots = torch.arange(rows, device="cuda", dtype=torch.int32)
     anchors = torch.arange(rows, device="cuda", dtype=torch.int32) * 7 % vocab
+    draft_probs = torch.empty((pool_rows, block, vocab), device="cuda")
 
     probs = dspark_markov_softmax(
         base_logits,
@@ -470,6 +511,8 @@ def test_dspark_markov_softmax_matches_matmul_across_dtypes(dtype: torch.dtype):
         ws,
         vocab,
         prepare_step_inputs=True,
+        write_slots=slots,
+        draft_probs=draft_probs,
     )
     emb = embedding[anchors.long()]
     bias = emb.float() @ projection[:vocab].float().T
@@ -478,3 +521,104 @@ def test_dspark_markov_softmax_matches_matmul_across_dtypes(dtype: torch.dtype):
     expected[3] = 0.0
     expected[3, int(torch.argmax(logits[3]).item())] = 1.0
     torch.testing.assert_close(probs, expected, atol=2e-6, rtol=2e-6)
+
+
+def _filtered_walk(
+    record_uncut_rows: bool, seed: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Draft a block with the fused renorm between softmax and scatter.
+
+    Rows mix greedy, uncut, Top-K, Top-P and both filters.
+
+    Returns:
+        ``(draft_probs, tokens)``: the ``[16, block, vocab]`` proposal table
+        and the ``[rows, block]`` drawn tokens.
+    """
+    rows, block, vocab, local_vocab, rank, pool_rows = 10, 3, 4100, 4128, 64, 16
+    base_logits, emb, proj, t_pool, k_pool, p_pool, s_pool, ws = _setup(
+        rows,
+        block,
+        vocab,
+        local_vocab,
+        rank,
+        pool_rows=pool_rows,
+        seed=seed,
+        record_uncut_rows=record_uncut_rows,
+    )
+    k_pool[:rows] = torch.tensor(
+        [1, 1 << 30, 20, 1 << 30, 50, 1, 1 << 30, 7, 1 << 30, 100],
+        dtype=torch.int32,
+    )
+    p_pool[:rows] = torch.tensor([1.0, 1.0, 1.0, 0.8, 0.9, 0.5, 1.0, 1.0, 0.95, 1.0])
+    t_pool[:rows] = torch.linspace(0.7, 1.3, rows)
+    slots = torch.arange(rows, device="cuda")
+    write_slots = (slots * 3 + 2) % pool_rows
+    start_pos = torch.arange(rows, device="cuda", dtype=torch.int64) * 13 + 5
+    anchors = torch.arange(rows, device="cuda", dtype=torch.int32) * 31 % vocab
+    draft_probs = torch.full((pool_rows, block, vocab), -3.0, device="cuda")
+    tokens = torch.empty((rows, block), device="cuda", dtype=torch.int32)
+    renorm_ws = torch.empty(
+        fused_topk_topp_workspace_size(rows, vocab), dtype=torch.uint8, device="cuda"
+    )
+    for step in range(block):
+        probs = dspark_markov_softmax(
+            base_logits,
+            step,
+            anchors,
+            emb,
+            proj,
+            slots,
+            t_pool,
+            k_pool,
+            p_pool,
+            s_pool,
+            ws,
+            vocab,
+            prepare_step_inputs=(step == 0),
+            write_slots=write_slots,
+            draft_probs=draft_probs,
+        )
+        fused_topk_topp_renorm(
+            probs,
+            ws.top_ks[:rows],
+            ws.top_ps[:rows],
+            workspace=renorm_ws,
+            out=probs,
+            in_place_skip=True,
+            conditional_body=False,
+        )
+        dspark_probs_scatter_and_sample(
+            probs,
+            write_slots,
+            draft_probs,
+            step,
+            ws.seeds[:rows],
+            start_pos,
+            1 + (step + 1) * DRAFT_POS_HASH_MUL,
+            RNG_TAG_DRAFT,
+            emb,
+            tokens,
+            ws,
+            vocab,
+            gather_next_embed=(step + 1 < block),
+        )
+    return draft_probs, tokens
+
+
+@pytest.mark.skipif(
+    not fused_topk_topp_available,
+    reason="the fused Top-K/Top-P renorm requires NVIDIA CUDA",
+)
+def test_recording_uncut_rows_keeps_laws_and_tokens_bitwise():
+    """Recording skipped rows in the softmax changes no law and no token.
+
+    With the fused in-place renorm between the softmax and the scatter, a
+    workspace that records greedy and uncut rows directly leaves the
+    proposal table and every drawn token bitwise equal to one that copies
+    all rows in the scatter.
+    """
+    for seed in (5, 6):
+        copied = _filtered_walk(record_uncut_rows=False, seed=seed)
+        recorded = _filtered_walk(record_uncut_rows=True, seed=seed)
+        assert torch.equal(recorded[0], copied[0])
+        assert torch.equal(recorded[1], copied[1])

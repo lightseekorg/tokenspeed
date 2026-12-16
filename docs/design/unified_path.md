@@ -1679,6 +1679,18 @@ unification still can NOT test: mempool reuse and hostfunc semantics — the
 e2e regression matrix keeps graph-on and graph-off configurations for this
 reason.
 
+A replay can also skip a stage its batch does not need. `replay_if` captures
+the stage into a CUDA-graph conditional IF node gated by a device flag that
+the same graph computes just before it; eager execution runs the stage
+unconditionally. The stage must therefore be a bitwise no-op whenever its
+flag is false, and it must not allocate. FlashInfer verify gates its in-place
+Top-K/Top-P renorm and greedy one-hot on `topk_topp_filters_any` (any cutting
+or greedy row), and the sampled DSpark drafter gates each step's renorm on
+cutting rows, so a temperature-only batch launches neither. A fused renorm
+inside a conditional body forks its own side stream (`conditional_body=True`):
+a stream that joined the enclosing capture cannot join the body's capture
+sequence.
+
 ## Model-facing attention operations
 
 Models call the outer `AttentionBackend`; they do not inspect a composite's

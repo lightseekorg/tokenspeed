@@ -25,7 +25,11 @@ from typing import TYPE_CHECKING
 
 import torch
 from tokenspeed_kernel.ops.sampling import argmax as sampling_argmax
-from tokenspeed_kernel.ops.sampling import chain_verify_coins, greedy_one_hot
+from tokenspeed_kernel.ops.sampling import (
+    chain_verify_coins,
+    greedy_one_hot,
+    topk_topp_filters_any,
+)
 from tokenspeed_kernel.ops.sampling.block_verify import block_speculative_sampling
 from tokenspeed_kernel.ops.sampling.cuda import (
     chain_speculative_sampling_target_only,
@@ -36,6 +40,7 @@ from tokenspeed_kernel.ops.sampling.cuda import (
 from tokenspeed_kernel.ops.sampling.cuda import (
     fused_topk_topp_prepare,
     fused_topk_topp_renorm,
+    fused_topk_topp_workspace_size,
 )
 from tokenspeed_kernel.ops.sampling.flashinfer import (
     softmax,
@@ -90,6 +95,7 @@ from tokenspeed.runtime.sampling.utils import (
     gather_token_logprobs,
 )
 from tokenspeed.runtime.utils.env import global_server_args_dict
+from tokenspeed.runtime.utils.graph_conditional import replay_if
 from tokenspeed.runtime.utils.nvtx import nvtx_range
 
 if TYPE_CHECKING:
@@ -210,12 +216,34 @@ def verify_target_probabilities(
         return top_p_renorm_prob(probs, top_ps, is_deterministic=True)
     if bitwise_envelope or draft_residual:
         probs = normalize(logits, temperature=temperatures)
-        return fused_topk_topp_renorm(probs, top_ks, top_ps, in_place_skip=False)
+        return fused_topk_topp_renorm(
+            probs, top_ks, top_ps, in_place_skip=False, conditional_body=False
+        )
     # Greedy rows skip the softmax and the cut until their one-hot is written;
     # a row that cuts nothing is neither read nor written by the renorm.
     probs = softmax(logits, temperature=temperatures, skip_greedy_top_ks=top_ks)
-    probs = fused_topk_topp_renorm(probs, top_ks, top_ps, in_place_skip=True)
-    greedy_one_hot(logits, top_ks, probs)
+    workspace = torch.empty(
+        fused_topk_topp_workspace_size(*probs.shape),
+        dtype=torch.uint8,
+        device=probs.device,
+    )
+    filters_active = torch.empty((), dtype=torch.bool, device=probs.device)
+    topk_topp_filters_any(top_ks, top_ps, filters_active, include_greedy=True)
+
+    def filter_rows() -> None:
+        fused_topk_topp_renorm(
+            probs,
+            top_ks,
+            top_ps,
+            workspace,
+            in_place_skip=True,
+            conditional_body=True,
+        )
+        greedy_one_hot(logits, top_ks, probs)
+
+    # Both are no-ops without cutting or greedy rows, so a CUDA graph skips
+    # their launches for such batches.
+    replay_if(filters_active, filter_rows)
     return probs
 
 
@@ -1172,7 +1200,11 @@ class FlashInferSamplingBackend(SamplingBackend):
         # implementation can leave those probability rows empty.
         if self._uses_fused_filter(logits):
             return fused_topk_topp_renorm(
-                probabilities, top_ks, top_ps, in_place_skip=False
+                probabilities,
+                top_ks,
+                top_ps,
+                in_place_skip=False,
+                conditional_body=False,
             )
         return self._apply_small_vocab_topk_topp(
             probabilities,
@@ -1318,7 +1350,9 @@ class FlashInferSamplingBackend(SamplingBackend):
             skip_greedy_top_ks=top_ks if fused else None,
         )
         if fused:
-            probs = fused_topk_topp_renorm(probs, top_ks, top_ps, in_place_skip=True)
+            probs = fused_topk_topp_renorm(
+                probs, top_ks, top_ps, in_place_skip=True, conditional_body=False
+            )
         else:
             cut = top_k_renorm_prob(probs, top_ks)
             cut = top_p_renorm_prob(cut, top_ps, is_deterministic=True)

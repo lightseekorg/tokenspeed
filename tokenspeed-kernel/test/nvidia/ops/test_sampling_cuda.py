@@ -59,6 +59,7 @@ def test_compact_late_winners_and_dense_candidates(enable_pdl: bool) -> None:
         torch.ones(2, device="cuda"),
         enable_pdl=enable_pdl,
         in_place_skip=False,
+        conditional_body=False,
     )
     for row, k in enumerate((40, 128)):
         ids = actual[row].nonzero().flatten()
@@ -77,6 +78,7 @@ def test_compact_rejects_overlapping_output(src: int, dst: int) -> None:
             ps,
             out=storage[dst : dst + 4096].view(2, 2048),
             in_place_skip=False,
+            conditional_body=False,
         )
     assert (storage == 1).all()
 
@@ -90,6 +92,7 @@ def test_compact_empty_batch_and_invalid_vocab() -> None:
         torch.empty(0, dtype=torch.int32, device="cuda"),
         torch.empty(0, device="cuda"),
         in_place_skip=False,
+        conditional_body=False,
     )
     assert out.shape == (0, 2048)
 
@@ -109,7 +112,13 @@ def test_compact_replay_changes_active_rows(vocab: int) -> None:
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         fused_topk_topp_renorm(
-            probs, ks, ps, workspace=workspace, out=out, in_place_skip=False
+            probs,
+            ks,
+            ps,
+            workspace=workspace,
+            out=out,
+            in_place_skip=False,
+            conditional_body=False,
         )
     for step in range(4):
         ks.copy_(ks.roll(1))
@@ -146,7 +155,12 @@ def test_top_k_tied_boundary_and_late_winners(in_place_skip: bool, vocab: int) -
         expected = ((ids >= start) & (ids < start + kept)).float() / kept
         workspace.fill_(0xA5)
         got = fused_topk_topp_renorm(
-            probs, ks, ps, workspace=workspace, in_place_skip=in_place_skip
+            probs,
+            ks,
+            ps,
+            workspace=workspace,
+            in_place_skip=in_place_skip,
+            conditional_body=False,
         )
         torch.testing.assert_close(got, expected, atol=0, rtol=2e-6)
 
@@ -178,6 +192,7 @@ def test_top_p_ties_across_mask_words_and_tail(
             out=out,
             enable_pdl=enable_pdl,
             in_place_skip=in_place_skip,
+            conditional_body=False,
         )
 
     for step in range(4):
@@ -216,7 +231,12 @@ def test_top_p_retains_distant_ties_across_probability_scales(enable_pdl: bool) 
     ks = torch.full((len(sizes),), _TOP_K_DISABLED, device="cuda", dtype=torch.int32)
     ps = torch.tensor([0.125, 0.375, 0.25, 0.375, 0.25, 0.5], device="cuda")
     got = fused_topk_topp_renorm(
-        probs, ks, ps, enable_pdl=enable_pdl, in_place_skip=False
+        probs,
+        ks,
+        ps,
+        enable_pdl=enable_pdl,
+        in_place_skip=False,
+        conditional_body=False,
     )
     torch.testing.assert_close(got, expected, atol=0, rtol=0)
 
@@ -240,7 +260,12 @@ def test_top_p_small_batch_adjacent_cutoffs(enable_pdl: bool) -> None:
     ks = torch.full((3,), _TOP_K_DISABLED, dtype=torch.int32, device="cuda")
     ps = torch.tensor([0.875, 0.875 + 2**-24, 1 - 2**-24], device="cuda")
     got = fused_topk_topp_renorm(
-        probs, ks, ps, enable_pdl=enable_pdl, in_place_skip=False
+        probs,
+        ks,
+        ps,
+        enable_pdl=enable_pdl,
+        in_place_skip=False,
+        conditional_body=False,
     )
     expected = probs[:2].clone()
     expected[0, 163839] = 0
@@ -263,7 +288,12 @@ def test_top_p_mantissa_carry(enable_pdl: bool) -> None:
     expected[0, :4096] = 1 / 4096
     expected[0, 4096:] = 0
     got = fused_topk_topp_renorm(
-        probs, ks, ps, enable_pdl=enable_pdl, in_place_skip=False
+        probs,
+        ks,
+        ps,
+        enable_pdl=enable_pdl,
+        in_place_skip=False,
+        conditional_body=False,
     )
     torch.testing.assert_close(got, expected, atol=0, rtol=0)
 
@@ -286,7 +316,13 @@ def test_uncut_rows_still_renormalize(rows: int, vocab: int, enable_pdl: bool) -
     ks = torch.full((rows,), _TOP_K_DISABLED, device="cuda", dtype=torch.int32)
     ps = torch.ones(rows, device="cuda", dtype=torch.float32)
     got = fused_topk_topp_renorm(
-        probs, ks, ps, out=out, enable_pdl=enable_pdl, in_place_skip=False
+        probs,
+        ks,
+        ps,
+        out=out,
+        enable_pdl=enable_pdl,
+        in_place_skip=False,
+        conditional_body=False,
     )
     assert got.data_ptr() == out.data_ptr()
     assert torch.equal(probs, original)
@@ -325,6 +361,7 @@ def test_mixed_top_p_graph_reuses_workspace(
             out=out,
             enable_pdl=enable_pdl,
             in_place_skip=False,
+            conditional_body=False,
         )
 
     stream = torch.cuda.Stream()
@@ -353,7 +390,12 @@ def test_mixed_top_p_graph_reuses_workspace(
         graph.replay()
         actual = out.clone()
         eager = fused_topk_topp_renorm(
-            probs, ks, ps, enable_pdl=enable_pdl, in_place_skip=False
+            probs,
+            ks,
+            ps,
+            enable_pdl=enable_pdl,
+            in_place_skip=False,
+            conditional_body=False,
         )
         reference = torch_topk_topp_renorm(probs, ks, ps)
         assert torch.equal(actual, eager)
@@ -413,6 +455,7 @@ def test_uncut_graph_producer_and_verifier(
             out=normalized,
             enable_pdl=enable_pdl,
             in_place_skip=False,
+            conditional_body=False,
         )
         # No intervening operation may serialize away the consumer's PDL wait.
         chain_speculative_sampling_target_only(

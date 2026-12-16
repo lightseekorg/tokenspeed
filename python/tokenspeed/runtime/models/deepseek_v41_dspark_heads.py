@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 
 import torch
 from tokenspeed_kernel.ops.sampling import (
@@ -21,6 +22,7 @@ from tokenspeed_kernel.ops.sampling import (
     dspark_markov_sample_workspace,
     dspark_markov_softmax,
     dspark_probs_scatter_and_sample,
+    topk_topp_filters_any,
 )
 from tokenspeed_kernel.ops.sampling.packed_verify import (
     DRAFT_POS_HASH_MUL,
@@ -45,6 +47,7 @@ from tokenspeed.runtime.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from tokenspeed.runtime.sampling.backends.base import SpeculativeSamplingPools
+from tokenspeed.runtime.utils.graph_conditional import replay_if
 
 
 class DSparkVanillaMarkov(nn.Module):
@@ -230,13 +233,20 @@ def dspark_sampled_workspace(
     renorm_probs: Callable[..., torch.Tensor],
     device: torch.device | str,
 ) -> DsparkSampledWorkspace:
-    """Allocate static scratch buffers for :func:`sample_dspark_block_sampled`."""
+    """Allocate static scratch buffers for :func:`sample_dspark_block_sampled`.
+
+    A positive ``topk_topp_workspace_bytes`` means the backend renormalizes
+    with the fused in-place renorm, which neither reads nor writes greedy rows
+    and rows that cut nothing. The Markov softmax then records those rows
+    straight into the proposal table (``record_uncut_rows``).
+    """
     kernel_ws = dspark_markov_sample_workspace(
         max_rows=max_rows,
         vocab_size=vocab_size,
         rank=rank,
         embed_dtype=embed_dtype,
         device=device,
+        record_uncut_rows=topk_topp_workspace_bytes > 0,
     )
     topk_topp_ws = (
         torch.empty((topk_topp_workspace_bytes,), dtype=torch.uint8, device=device)
@@ -288,6 +298,7 @@ def sample_dspark_block_sampled(
     pools = workspace.pools
     kernel_ws = workspace.kernel_ws
     base_positions = start_pos.to(torch.int64)
+    renorm_active: torch.Tensor | None = None
     for step in range(block):
         probs = dspark_markov_softmax(
             local_base_logits,
@@ -303,13 +314,32 @@ def sample_dspark_block_sampled(
             kernel_ws,
             vocab_size,
             prepare_step_inputs=(step == 0),
+            write_slots=write_slots,
+            draft_probs=draft_probs,
         )
-        filtered = workspace.renorm_probs(
+        renorm = partial(
+            workspace.renorm_probs,
             probs,
             kernel_ws.top_ks[:rows],
             kernel_ws.top_ps[:rows],
             workspace=workspace.topk_topp_ws,
         )
+        if kernel_ws.record_uncut_rows:
+            if renorm_active is None:
+                # Step 0 gathered the rows' filters; they hold for the block.
+                renorm_active = torch.empty((), dtype=torch.bool, device=probs.device)
+                topk_topp_filters_any(
+                    kernel_ws.top_ks[:rows],
+                    kernel_ws.top_ps[:rows],
+                    renorm_active,
+                    include_greedy=False,
+                )
+            # The fused renorm rewrites only cutting rows, in place, so a CUDA
+            # graph skips its launches for a batch without them.
+            replay_if(renorm_active, renorm)
+            filtered = probs
+        else:
+            filtered = renorm()
         dspark_probs_scatter_and_sample(
             filtered,
             write_slots,

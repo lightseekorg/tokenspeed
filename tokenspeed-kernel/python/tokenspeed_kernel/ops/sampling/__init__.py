@@ -78,6 +78,7 @@ __all__ = [
     "greedy_one_hot",
     "prepare_sampling_offsets",
     "sample_synthetic_targets",
+    "topk_topp_filters_any",
     "VOCAB_SHARD_DRAFT_BLOCK",
     "VOCAB_SHARD_DRAFT_FIELDS",
     "vocab_shard_draft_record",
@@ -209,6 +210,51 @@ def greedy_one_hot(
         solution="torch" if logits.device.type == "cpu" else None,
     )
     kernel(logits, top_ks, out)
+
+
+def topk_topp_filters_any(
+    top_ks: _torch.Tensor,
+    top_ps: _torch.Tensor,
+    flag: _torch.Tensor,
+    *,
+    include_greedy: bool,
+) -> None:
+    """Write whether any row's Top-K/Top-P filters change its probabilities.
+
+    A row cuts when its top-k is not 1 and either is at most
+    ``FUSED_TOPK_TOPP_MAX_K`` or comes with a top-p below 1: exactly the rows
+    the fused renorm's in-place skip mode rewrites.
+
+    Args:
+        top_ks: Contiguous int32 ``[rows]`` top-k of each row.
+        top_ps: Contiguous FP32 ``[rows]`` top-p of each row.
+        flag: 0-dim bool tensor on the same device, written in place.
+        include_greedy: Whether a greedy row (top-k 1) also sets the flag.
+
+    Returns:
+        None. ``flag`` becomes true when any row cuts (or, with
+        ``include_greedy``, is greedy).
+    """
+    if (
+        top_ks.ndim != 1
+        or top_ks.dtype != _torch.int32
+        or not top_ks.is_contiguous()
+        or top_ps.shape != top_ks.shape
+        or top_ps.dtype != _torch.float32
+        or not top_ps.is_contiguous()
+    ):
+        raise ValueError("filter flags need contiguous int32/fp32 [rows] top-k/top-p")
+    if flag.shape != () or flag.dtype != _torch.bool:
+        raise ValueError("the filter flag must be a 0-dim bool tensor")
+    if top_ps.device != top_ks.device or flag.device != top_ks.device:
+        raise ValueError("filter flag tensors must share a device")
+    kernel = select_kernel(
+        "sampling",
+        "topk_topp_filters_any",
+        format_signature(top_ps=dense_tensor_format(top_ps.dtype)),
+        solution="torch" if top_ks.device.type == "cpu" else None,
+    )
+    kernel(top_ks, top_ps, flag, include_greedy=include_greedy)
 
 
 def _validate_argmax_out(logits: _torch.Tensor, out: _torch.Tensor) -> None:
@@ -825,6 +871,8 @@ def dspark_markov_softmax(
     vocab_size: int,
     *,
     prepare_step_inputs: bool,
+    write_slots: _torch.Tensor,
+    draft_probs: _torch.Tensor,
 ) -> _torch.Tensor:
     """Compute normalized probabilities for one sampled DSpark Markov step.
 
@@ -844,10 +892,16 @@ def dspark_markov_softmax(
         vocab_size: Valid vocabulary width (``<= local_vocab``).
         prepare_step_inputs: Whether to gather per-row scalars and anchor
             embeddings before running the step (required on ``step == 0``).
+        write_slots: ``[rows]`` rows of ``draft_probs`` this step records.
+        draft_probs: ``[pool_rows, width, >= vocab_size]`` verifier proposal
+            table; written here only under ``workspace.record_uncut_rows``.
 
     Returns:
         Normalized ``[rows, vocab_size]`` FP32 probabilities inside
-        ``workspace.probs[:rows]``.
+        ``workspace.probs[:rows]``. Under ``workspace.record_uncut_rows``, a
+        greedy row or a row that cuts nothing is written to
+        ``draft_probs[write_slots, step]`` instead, and its row of the
+        returned view is left unspecified.
     """
     kernel = select_kernel(
         "sampling",
@@ -868,6 +922,8 @@ def dspark_markov_softmax(
         workspace,
         vocab_size,
         prepare_step_inputs=prepare_step_inputs,
+        write_slots=write_slots,
+        draft_probs=draft_probs,
     )
 
 
@@ -890,7 +946,10 @@ def dspark_probs_scatter_and_sample(
     """Record proposal laws in ``draft_probs`` and draw one DSpark Markov token.
 
     Args:
-        probs: ``[rows, vocab_size]`` normalized FP32 probabilities.
+        probs: ``[rows, vocab_size]`` normalized FP32 probabilities. Under
+            ``workspace.record_uncut_rows``, rows that
+            :func:`dspark_markov_softmax` recorded directly are read from
+            ``draft_probs`` and their rows of ``probs`` are ignored.
         write_slots: ``[rows]`` target pool rows in ``draft_probs``.
         draft_probs: ``[pool_rows, width, >= vocab_size]`` verifier proposal table.
         step: Block step column written in ``draft_probs`` and ``next_tokens_out``.
@@ -946,6 +1005,7 @@ import tokenspeed_kernel.ops.sampling.triton.dspark_markov  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.triton.full_vocab  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.triton.greedy_one_hot  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.triton.synthetic  # noqa: E402,F401
+import tokenspeed_kernel.ops.sampling.triton.topk_topp_filters  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.triton.verify_coins  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.triton.vocab_logprobs  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.triton.vocab_shard_draft  # noqa: E402,F401

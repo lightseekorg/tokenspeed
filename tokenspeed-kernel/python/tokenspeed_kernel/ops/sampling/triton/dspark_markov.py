@@ -25,13 +25,16 @@ projection.T`` to precomputed base logits, normalizes per-request temperature /
 greedy probabilities into static workspace storage, and (after optional
 in-place Top-K/Top-P renormalization) scatters normalized probabilities directly
 into the verifier's slot pool while sampling the step token with
-``Philox4x32-10`` and prefetching the next bigram embedding row.
+``Philox4x32-10`` and prefetching the next bigram embedding row. When the
+renorm skips greedy rows and rows that cut nothing, the normalization writes
+those rows straight into the slot pool and the scatter does not copy them.
 """
 
 from __future__ import annotations
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel.ops.sampling._constants import FUSED_TOPK_TOPP_MAX_K
 from tokenspeed_kernel.ops.sampling._dspark_markov import (
     DsparkMarkovSampleWorkspace,
     dspark_markov_sample_workspace,
@@ -60,6 +63,26 @@ _PHILOX_M0: tl.constexpr = tl.constexpr(0xD2511F53)
 _PHILOX_M1: tl.constexpr = tl.constexpr(0xCD9E8D57)
 _PHILOX_W0: tl.constexpr = tl.constexpr(0x9E3779B9)
 _PHILOX_W1: tl.constexpr = tl.constexpr(0xBB67AE85)
+
+
+def _validate_draft_probs(
+    draft_probs: torch.Tensor, step: int, vocab_size: int
+) -> None:
+    """Check that the proposal table covers ``step`` and the vocabulary.
+
+    Args:
+        draft_probs: ``[pool_rows, width, >= vocab_size]`` FP32 proposal table.
+        step: Block step column the caller records.
+        vocab_size: Columns the caller records per row.
+    """
+    if draft_probs.ndim != 3 or draft_probs.dtype != torch.float32:
+        raise ValueError("draft_probs must be a 3D FP32 tensor")
+    if draft_probs.stride(2) != 1 or draft_probs.shape[2] < vocab_size:
+        raise ValueError("draft_probs vocabulary axis must be contiguous and >= vocab")
+    if not 0 <= step < draft_probs.shape[1]:
+        raise ValueError(
+            f"step {step} is outside draft_probs width {draft_probs.shape[1]}"
+        )
 
 
 @triton.jit
@@ -374,27 +397,51 @@ def _dspark_markov_stage1_triton_dot_kernel(
 
 @triton.jit(
     do_not_specialize=[
+        "step",
         "vocab_size",
         "num_blocks",
         "probs_row_stride",
         "partial_stride",
+        "write_slots_stride",
+        "draft_probs_slot_stride",
+        "draft_probs_step_stride",
     ],
-    do_not_specialize_on_alignment=["probs_ptr"],
+    do_not_specialize_on_alignment=[
+        "probs_ptr",
+        "write_slots_ptr",
+        "draft_probs_ptr",
+    ],
 )
 def _dspark_markov_stage2_norm_kernel(
     probs_ptr,
     temps_ptr,
     top_ks_ptr,
+    top_ps_ptr,
+    write_slots_ptr,
+    draft_probs_ptr,
     partial_max_ptr,
     partial_sum_ptr,
     partial_idx_ptr,
+    step,
     vocab_size,
     num_blocks,
     probs_row_stride,
     partial_stride,
+    write_slots_stride,
+    draft_probs_slot_stride,
+    draft_probs_step_stride,
     BLOCK_V: tl.constexpr,
     BLOCK_P: tl.constexpr,
+    max_top_k: tl.constexpr,
+    record_uncut: tl.constexpr,
 ):
+    """Normalize one block of a step's logits into probabilities.
+
+    Reads the logits stage 1 left in ``probs_ptr``. With ``record_uncut``, a
+    row the renorm will skip (greedy, or cutting nothing) writes its
+    probabilities straight into ``draft_probs_ptr[write_slot, step]``;
+    every other row overwrites its logits in place.
+    """
     block_id = tl.program_id(0)
     row = tl.program_id(1).to(tl.int64)
     zero64 = tl.zeros((), dtype=tl.int64)
@@ -408,7 +455,20 @@ def _dspark_markov_stage2_norm_kernel(
     top_k = tl.load(top_ks_ptr + row)
     offs = block_id * BLOCK_V + tl.arange(0, BLOCK_V)
     n_mask = offs < vocab_size
-    dst = probs_ptr + row * (zero64 + probs_row_stride) + offs
+    src = probs_ptr + row * (zero64 + probs_row_stride) + offs
+    dst = src
+    if record_uncut:
+        top_p = tl.load(top_ps_ptr + row)
+        if (top_k == 1) | ((top_k > max_top_k) & (top_p >= 1.0)):
+            write_slot = tl.load(
+                write_slots_ptr + row * (zero64 + write_slots_stride)
+            ).to(tl.int64)
+            dst = (
+                draft_probs_ptr
+                + write_slot * (zero64 + draft_probs_slot_stride)
+                + (zero64 + step) * (zero64 + draft_probs_step_stride)
+                + offs
+            )
 
     if top_k == 1:
         p_idx = tl.load(partial_idx_ptr + p_base, mask=p_mask, other=vocab_size)
@@ -427,7 +487,7 @@ def _dspark_markov_stage2_norm_kernel(
             0.0,
         )
         total_sum = tl.sum(p_sum * exp_diff, axis=0)
-        logits = tl.load(dst, mask=n_mask, other=float("-inf")).to(tl.float32)
+        logits = tl.load(src, mask=n_mask, other=float("-inf")).to(tl.float32)
         valid = (
             n_mask
             & (logits != float("-inf"))
@@ -460,6 +520,8 @@ def _dspark_scatter_and_mass_kernel(
     probs_ptr,
     write_slots_ptr,
     draft_probs_ptr,
+    top_ks_ptr,
+    top_ps_ptr,
     partial_max_ptr,
     partial_sum_ptr,
     partial_idx_ptr,
@@ -471,16 +533,22 @@ def _dspark_scatter_and_mass_kernel(
     write_slots_stride,
     partial_stride,
     BLOCK_V: tl.constexpr,
+    max_top_k: tl.constexpr,
+    record_uncut: tl.constexpr,
 ):
+    """Record one block of a step's law and reduce its sampling partials.
+
+    With ``record_uncut``, a row the softmax already recorded (greedy, or
+    cutting nothing) reads its block back from ``draft_probs_ptr`` instead
+    of copying it there again.
+    """
     block_id = tl.program_id(0)
     row = tl.program_id(1).to(tl.int64)
     zero64 = tl.zeros((), dtype=tl.int64)
 
     offs = block_id * BLOCK_V + tl.arange(0, BLOCK_V)
     n_mask = offs < vocab_size
-    p = tl.load(
-        probs_ptr + row * (zero64 + probs_row_stride) + offs, mask=n_mask, other=0.0
-    ).to(tl.float32)
+    src = probs_ptr + row * (zero64 + probs_row_stride) + offs
 
     write_slot = tl.load(write_slots_ptr + row * (zero64 + write_slots_stride)).to(
         tl.int64
@@ -490,7 +558,17 @@ def _dspark_scatter_and_mass_kernel(
         + write_slot * (zero64 + draft_probs_slot_stride)
         + (zero64 + step) * (zero64 + draft_probs_step_stride)
     )
-    tl.store(dst_base + offs, p, mask=n_mask)
+    if record_uncut:
+        top_k = tl.load(top_ks_ptr + row)
+        top_p = tl.load(top_ps_ptr + row)
+        if (top_k == 1) | ((top_k > max_top_k) & (top_p >= 1.0)):
+            p = tl.load(dst_base + offs, mask=n_mask, other=0.0).to(tl.float32)
+        else:
+            p = tl.load(src, mask=n_mask, other=0.0).to(tl.float32)
+            tl.store(dst_base + offs, p, mask=n_mask)
+    else:
+        p = tl.load(src, mask=n_mask, other=0.0).to(tl.float32)
+        tl.store(dst_base + offs, p, mask=n_mask)
 
     blk_mass = tl.sum(tl.where(n_mask, p, 0.0), axis=0)
     blk_max = tl.max(tl.where(n_mask, p, -1.0), axis=0)
@@ -509,7 +587,9 @@ def _dspark_scatter_and_mass_kernel(
         "embed_vocab",
         "rank",
         "num_blocks",
-        "probs_row_stride",
+        "draft_probs_slot_stride",
+        "draft_probs_step_stride",
+        "write_slots_stride",
         "partial_stride",
         "seeds_stride",
         "pos_stride",
@@ -521,7 +601,8 @@ def _dspark_scatter_and_mass_kernel(
         "out_embed_row_stride",
     ],
     do_not_specialize_on_alignment=[
-        "probs_ptr",
+        "draft_probs_ptr",
+        "write_slots_ptr",
         "seeds_ptr",
         "positions_ptr",
         "out_tokens_ptr",
@@ -530,7 +611,8 @@ def _dspark_scatter_and_mass_kernel(
     ],
 )
 def _dspark_select_and_embed_kernel(
-    probs_ptr,
+    draft_probs_ptr,
+    write_slots_ptr,
     partial_max_ptr,
     partial_sum_ptr,
     partial_idx_ptr,
@@ -544,7 +626,9 @@ def _dspark_select_and_embed_kernel(
     embed_vocab,
     rank,
     num_blocks,
-    probs_row_stride,
+    draft_probs_slot_stride,
+    draft_probs_step_stride,
+    write_slots_stride,
     partial_stride,
     seeds_stride,
     pos_stride,
@@ -591,8 +675,15 @@ def _dspark_select_and_embed_kernel(
         before = tl.sum(tl.where(p == blk, cum - masses, 0.0), axis=0)
         offs = blk * BLOCK_V + tl.arange(0, BLOCK_V)
         in_blk = offs < vocab_size
+        # The scatter leaves every row's final law in the proposal table.
+        write_slot = tl.load(write_slots_ptr + row * (zero64 + write_slots_stride)).to(
+            tl.int64
+        )
         vals = tl.load(
-            probs_ptr + row * (zero64 + probs_row_stride) + offs,
+            draft_probs_ptr
+            + write_slot * (zero64 + draft_probs_slot_stride)
+            + (zero64 + step) * (zero64 + draft_probs_step_stride)
+            + offs,
             mask=in_blk,
             other=0.0,
         )
@@ -647,8 +738,14 @@ def triton_dspark_markov_softmax(
     vocab_size: int,
     *,
     prepare_step_inputs: bool,
+    write_slots: torch.Tensor,
+    draft_probs: torch.Tensor,
 ) -> torch.Tensor:
-    """Add Markov bigram bias to ``base_logits[:, step]`` and softmax into workspace."""
+    """Add the Markov bias to ``base_logits[:, step]`` and normalize each row.
+
+    Rows land in ``workspace.probs``; with ``workspace.record_uncut_rows``, a
+    row the renorm skips lands in ``draft_probs[write_slots, step]`` instead.
+    """
     if base_logits.ndim != 3 or base_logits.stride(2) != 1:
         raise ValueError("base_logits must be a 3D tensor with contiguous vocab axis")
     rows, block, local_vocab = base_logits.shape
@@ -658,6 +755,7 @@ def triton_dspark_markov_softmax(
         raise ValueError(
             f"vocab_size={vocab_size} must be in (0, local_vocab={local_vocab}]"
         )
+    _validate_draft_probs(draft_probs, step, vocab_size)
     if embedding.ndim != 2 or projection.ndim != 2:
         raise ValueError("embedding and projection must be 2D tensors")
     if embedding.dtype != projection.dtype:
@@ -676,8 +774,12 @@ def triton_dspark_markov_softmax(
         raise ValueError("DsparkMarkovSampleWorkspace does not cover this batch")
     if rows == 0:
         return workspace.probs[:0]
-    if slots.shape != (rows,) or anchor_ids.shape != (rows,):
-        raise ValueError("slots and anchor_ids must have shape (rows,)")
+    if (
+        slots.shape != (rows,)
+        or anchor_ids.shape != (rows,)
+        or write_slots.shape != (rows,)
+    ):
+        raise ValueError("slots, anchor_ids and write_slots must have shape (rows,)")
 
     num_blocks = triton.cdiv(vocab_size, workspace.block_size_v)
     if prepare_step_inputs:
@@ -767,15 +869,24 @@ def triton_dspark_markov_softmax(
         workspace.probs,
         workspace.temperatures,
         workspace.top_ks,
+        workspace.top_ps,
+        write_slots,
+        draft_probs,
         workspace.partial_max,
         workspace.partial_sum,
         workspace.partial_idx,
+        step,
         vocab_size,
         num_blocks,
         workspace.probs.stride(0),
         workspace.partial_max.stride(0),
+        write_slots.stride(0),
+        draft_probs.stride(0),
+        draft_probs.stride(1),
         BLOCK_V=workspace.block_size_v,
         BLOCK_P=workspace.block_p,
+        max_top_k=FUSED_TOPK_TOPP_MAX_K,
+        record_uncut=workspace.record_uncut_rows,
         num_warps=4,
     )
     return workspace.probs[:rows]
@@ -805,20 +916,17 @@ def triton_dspark_probs_scatter_and_sample(
     *,
     gather_next_embed: bool,
 ) -> None:
-    """Record ``probs`` into ``draft_probs`` at ``write_slots`` and sample step tokens."""
+    """Record each step law in ``draft_probs`` and sample the step tokens.
+
+    Rows the softmax already recorded (see ``record_uncut_rows``) are read
+    back from ``draft_probs`` rather than copied from ``probs``.
+    """
     if probs.ndim != 2 or probs.dtype != torch.float32 or probs.stride(1) != 1:
         raise ValueError("probs must be 2D FP32 with contiguous vocabulary axis")
     rows, width = probs.shape
     if width != vocab_size:
         raise ValueError(f"probs width {width} must equal vocab_size {vocab_size}")
-    if draft_probs.ndim != 3 or draft_probs.dtype != torch.float32:
-        raise ValueError("draft_probs must be a 3D FP32 tensor")
-    if draft_probs.stride(2) != 1 or draft_probs.shape[2] < vocab_size:
-        raise ValueError("draft_probs vocabulary axis must be contiguous and >= vocab")
-    if not 0 <= step < draft_probs.shape[1]:
-        raise ValueError(
-            f"step {step} is outside draft_probs width {draft_probs.shape[1]}"
-        )
+    _validate_draft_probs(draft_probs, step, vocab_size)
     if rows == 0:
         return
     if (
@@ -846,6 +954,8 @@ def triton_dspark_probs_scatter_and_sample(
         probs,
         write_slots,
         draft_probs,
+        workspace.top_ks,
+        workspace.top_ps,
         workspace.partial_max,
         workspace.partial_sum,
         workspace.partial_idx,
@@ -857,11 +967,14 @@ def triton_dspark_probs_scatter_and_sample(
         write_slots.stride(0),
         workspace.partial_max.stride(0),
         BLOCK_V=workspace.block_size_v,
+        max_top_k=FUSED_TOPK_TOPP_MAX_K,
+        record_uncut=workspace.record_uncut_rows,
         num_warps=4,
     )
 
     _dspark_select_and_embed_kernel[(rows,)](
-        probs,
+        draft_probs,
+        write_slots,
         workspace.partial_max,
         workspace.partial_sum,
         workspace.partial_idx,
@@ -875,7 +988,9 @@ def triton_dspark_probs_scatter_and_sample(
         embedding.shape[0],
         rank,
         num_blocks,
-        probs.stride(0),
+        draft_probs.stride(0),
+        draft_probs.stride(1),
+        write_slots.stride(0),
         workspace.partial_max.stride(0),
         seeds.stride(0),
         base_positions.stride(0),

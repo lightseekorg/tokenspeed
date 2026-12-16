@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import torch
+from tokenspeed_kernel.ops.sampling._constants import FUSED_TOPK_TOPP_MAX_K
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
 
@@ -73,6 +74,28 @@ def torch_greedy_one_hot(
     one_hot = (columns == best) & winners.any(dim=-1, keepdim=True)
     greedy = (top_ks == 1)[:, None]
     out.copy_(torch.where(greedy, one_hot.to(out.dtype), out))
+
+
+@register_kernel(
+    "sampling",
+    "topk_topp_filters_any",
+    name="torch_topk_topp_filters_any",
+    solution="torch",
+    signatures=format_signatures("top_ps", "dense", {torch.float32}),
+    priority=Priority.PORTABLE,
+)
+def torch_topk_topp_filters_any(
+    top_ks: torch.Tensor,
+    top_ps: torch.Tensor,
+    flag: torch.Tensor,
+    *,
+    include_greedy: bool,
+) -> None:
+    """Reference for ``sampling.topk_topp_filters_any``; writes ``flag``."""
+    cuts = (top_ks != 1) & ((top_ks <= FUSED_TOPK_TOPP_MAX_K) | (top_ps < 1.0))
+    if include_greedy:
+        cuts |= top_ks == 1
+    flag.copy_(cuts.any())
 
 
 @register_kernel(
