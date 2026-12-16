@@ -168,19 +168,8 @@ impl Health {
     pub fn mark_serving(&self, now: Instant) -> u64 {
         let mut state = self.state();
         if state.snapshot.lifecycle != HealthLifecycle::Fatal {
-            Self::invalidate_check(&mut state);
-            state.snapshot.epoch = state
-                .snapshot
-                .epoch
-                .checked_add(1)
-                .expect("health epoch overflow");
-            state.snapshot.lifecycle = HealthLifecycle::Serving;
-            state.snapshot.last_business_success = None;
+            Self::advance_epoch(&mut state, HealthLifecycle::Serving);
             state.snapshot.last_loop_progress = now;
-            state.snapshot.no_progress_since = None;
-            // Restoring lifecycle starts a new generation, not new compute.
-            // A previously observed fault still needs post-fault success.
-            state.recovery_success = None;
         }
         state.snapshot.epoch
     }
@@ -192,16 +181,7 @@ impl Health {
             state.snapshot.lifecycle,
             HealthLifecycle::Starting | HealthLifecycle::Serving
         ) {
-            Self::invalidate_check(&mut state);
-            state.snapshot.epoch = state
-                .snapshot
-                .epoch
-                .checked_add(1)
-                .expect("health epoch overflow");
-            state.snapshot.lifecycle = HealthLifecycle::Maintenance;
-            state.snapshot.last_business_success = None;
-            state.snapshot.no_progress_since = None;
-            state.recovery_success = None;
+            Self::advance_epoch(&mut state, HealthLifecycle::Maintenance);
         }
     }
 
@@ -491,6 +471,24 @@ impl Health {
                 .snapshot
                 .no_progress_since
                 .is_none_or(|since| now.saturating_duration_since(since) < self.timeout)
+    }
+
+    fn advance_epoch(state: &mut State, lifecycle: HealthLifecycle) {
+        Self::invalidate_check(state);
+        state.snapshot.epoch = state
+            .snapshot
+            .epoch
+            .checked_add(1)
+            .expect("health epoch overflow");
+        state.snapshot.lifecycle = lifecycle;
+        state.snapshot.last_business_success = None;
+        state.snapshot.no_progress_since = None;
+        // Only unresolved faults survive a generation change. Forgetting the
+        // recovery evidence alone would revive a fault that already cleared.
+        if Self::recovered(state) {
+            state.fault_at = None;
+        }
+        state.recovery_success = None;
     }
 
     fn recovered(state: &State) -> bool {
@@ -836,6 +834,62 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
         panic!("health check did not publish a probe intent");
+    }
+
+    #[tokio::test]
+    async fn maintenance_does_not_revive_a_recovered_decode_fault() {
+        let health = active_health(TIMEOUT);
+        health.set_probe_mode(super::ProbeMode::Liveness);
+        health.observe_work(Instant::now() - TIMEOUT * 2, true);
+        health.observe_work(Instant::now(), false);
+        assert!(!health.check_forward().await);
+        health.record_business_success(health.epoch(), Instant::now());
+        assert!(health.check_forward().await);
+
+        for _ in 0..2 {
+            health.begin_maintenance();
+            health.mark_serving(Instant::now());
+            assert_eq!(health.snapshot().last_business_success, None);
+            assert!(health.liveness_available(health.epoch()));
+            let mut check = Box::pin(health.check_forward());
+            poll_pending(check.as_mut()).await;
+            let intent = health.claim_probe().unwrap();
+            health.note_probe_compute_finished_at(intent, Instant::now());
+            health.retire_probe(intent, true);
+            assert!(check.await);
+        }
+    }
+
+    #[tokio::test]
+    async fn maintenance_preserves_unresolved_decode_faults_and_rejects_late_success() {
+        let health = active_health(TIMEOUT);
+        health.set_probe_mode(super::ProbeMode::Liveness);
+        let old_epoch = health.epoch();
+        health.observe_work(Instant::now() - TIMEOUT * 2, true);
+        health.observe_work(Instant::now(), false);
+        health.begin_maintenance();
+        let epoch = health.mark_serving(Instant::now());
+        health.record_business_success(old_epoch, Instant::now());
+        assert!(!health.check_forward().await);
+
+        health.record_business_success(epoch, Instant::now());
+        assert!(health.check_forward().await);
+    }
+
+    #[tokio::test]
+    async fn maintenance_rejects_old_business_success_after_a_new_decode_fault() {
+        let health = active_health(TIMEOUT);
+        health.set_probe_mode(super::ProbeMode::Liveness);
+        let epoch = health.epoch();
+        health.begin_maintenance();
+        health.mark_serving(Instant::now());
+        let mut check = Box::pin(health.check_forward());
+        poll_pending(check.as_mut()).await;
+        let intent = health.claim_probe().unwrap();
+        health.retire_probe(intent, false);
+        assert!(!check.await);
+        health.record_business_success(epoch, Instant::now());
+        assert!(!health.check_forward().await);
     }
 
     #[tokio::test]

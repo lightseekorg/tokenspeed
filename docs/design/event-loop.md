@@ -2025,6 +2025,13 @@ the backend receives that slot's readiness hook before its first decode.
 
 ## Serving health
 
+The integration in event_loop/health.rs runs on the scheduling thread.
+It captures admission IDs and the positions of probe rows before older
+commits can remove request state. The dispatch epoch is sampled just
+before device execution. At commit, cancellation and numerical errors
+are checked before output state can disappear. The round publishes
+business progress after drain processing and before its final heartbeat.
+
 Each DP owns its serving state, control heartbeat and business evidence. The
 gateway requires every expected DP to pass. Starting, maintenance and Fatal
 states take precedence. TOKENSPEED_HEALTH_TIMEOUT_MS sets one timeout for

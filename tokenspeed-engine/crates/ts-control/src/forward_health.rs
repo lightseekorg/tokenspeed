@@ -120,6 +120,44 @@ pub(crate) struct ForwardHealth {
 }
 
 impl ForwardHealth {
+    pub fn is_idle(&self) -> bool {
+        self.active.is_none() && self.liveness.is_none()
+    }
+
+    pub fn requires_retirement(&self, released: &[String]) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|probe| released.contains(&probe.rid))
+    }
+
+    /// Only an admitted compute probe has scheduler work to cancel.
+    pub fn cancel(&mut self, id: u64) -> Option<&Probe> {
+        if let Some(probe) = self.liveness.as_mut().filter(|probe| probe.id == id) {
+            probe.cancelled = true;
+            return None;
+        }
+        let probe = self.active.as_mut().filter(|probe| probe.id == id)?;
+        probe.failed = true;
+        probe.cancelled = true;
+        (probe.admission != 0).then_some(probe)
+    }
+
+    pub fn assign_admission(&mut self, id: u64) {
+        self.active.as_mut().expect("started probe").admission = id;
+    }
+
+    pub fn fail_submission(&mut self) {
+        self.active.as_mut().expect("started probe").failed = true;
+        self.note_admission_failed();
+    }
+
+    pub fn reject_admission(&mut self) {
+        let probe = self.active.as_mut().expect("started probe");
+        probe.failed = true;
+        probe.released = true;
+        self.note_admission_failed();
+    }
+
     pub fn new(health: Arc<Health>, rank: usize, role: Role) -> Self {
         health.set_probe_mode(if role == Role::Decode {
             ProbeMode::Liveness
