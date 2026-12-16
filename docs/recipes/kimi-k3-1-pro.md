@@ -60,9 +60,8 @@ to a larger graph.
 ### Tune NVIDIA prefill graphs
 
 On NVIDIA, prefill CUDA graphs replay with the DSA attention at eager breaks
-on the PD prefill role (with `--disaggregation-layerwise-interval 0`, or with
-layerwise transfer under `--enable-layerwise-prefill-graph`) and on the
-aggregated role, mixed rounds included; elsewhere prefill runs eager.
+on the PD prefill role (with `--disaggregation-layerwise-interval 0`) and on
+the aggregated role, mixed rounds included; elsewhere prefill runs eager.
 `--disable-prefill-graph` turns them off. On the aggregated role, the default
 bucket ladder takes about 7.5 GB more per GPU, out of the KV cache, and adds
 about 7 minutes to startup. Use `--prefill-graph-capture-token-sizes` to
@@ -146,6 +145,12 @@ The following defaults, limits, and tuning options apply to the AMD launch:
   instead of the default ladder's 44, which reserves about 10 GB per GPU at
   startup and leaves too few KV cache blocks with KV parallelism at a
   1M-token context.
+- A PD prefill server with layerwise KV transfer (the default
+  `--disaggregation-layerwise-interval 1`) replays these graphs only with
+  `--enable-layerwise-prefill-graph`. On MI355X with TP8 and KVP8, it cut
+  prefill steps of 800 to 2,048 new tokens by 23% to 48%, and it costs about
+  9% of the prefill server's KV cache. See
+  [Review DSA and MoE behavior](#review-dsa-and-moe-behavior).
 - `GPU_MAX_HW_QUEUES=2` gives each stream priority one hardware queue per
   compute pipe. With ROCm's default of 4, two queues share a pipe, so
   prefill's high-priority side kernels can wait behind the forward's GEMMs.
