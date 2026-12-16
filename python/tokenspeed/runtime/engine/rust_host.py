@@ -65,6 +65,7 @@ from multiprocessing import Pipe
 from multiprocessing.connection import Connection
 from multiprocessing.reduction import ForkingPickler
 from pathlib import Path
+from typing import Any
 
 import msgspec
 import torch
@@ -911,6 +912,8 @@ class HostDataPlane:
     and touch no stream.
     """
 
+    _signal_emitter: Any = None
+
     def __init__(
         self,
         handle,
@@ -956,6 +959,19 @@ class HostDataPlane:
         # on.
         self._grammar_entries: HostGrammarEntries | None = None
         self._gc_hooks = GcHooks(full_collection_interval=FULL_COLLECTION_INTERVAL)
+        self._signal_emitter = None
+
+    def set_signal_poller(self, handle: Any) -> None:
+        """Bind Rust's zero-GIL pinned host signal poller."""
+        emitter = self._device.attach_signal_poller(handle)
+        self._signal_emitter = emitter
+        if emitter is not None and self._epd is not None:
+            self._epd.set_signal_emitter(emitter)
+
+    def check_device_health(self) -> None:
+        """Non-blocking device error check invoked on stalled signal polls."""
+        if self._signal_emitter is not None:
+            self._signal_emitter.check_device_health()
 
     @staticmethod
     def control_thread_guard() -> AbstractContextManager:
@@ -1195,6 +1211,8 @@ class HostDataPlane:
         self._gc_hooks.note_round(forwarded=results is not None or idle_forward)
         if results is None:
             return None
+        if self._signal_emitter is not None:
+            self._signal_emitter.emit_forward_done(results.copy_event)
         return _Dispatched(
             results,
             ForwardMode.from_num_extends(

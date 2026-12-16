@@ -26,6 +26,7 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+from tokenspeed_kernel.ops.activation.triton import add3
 from tokenspeed_kernel.ops.communication import allreduce_residual_rmsnorm
 from tokenspeed_kernel.ops.communication import triton as triton_communication
 from tokenspeed_kernel.ops.communication.iris import (
@@ -40,7 +41,7 @@ from tokenspeed_kernel.ops.communication.triton import (
     reduce_scatter,
     row_reduce_scatter,
 )
-from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.platform import current_platform, pdl_enabled
 
 
 def get_open_port() -> int:
@@ -132,10 +133,38 @@ def worker_main(rank: int, world_size: int, port: int, hidden_size: int) -> None
             check_all_reduce(rank, world_size, device)
             check_allreduce_residual_rmsnorm(rank, world_size, device)
         else:
+            check_rsag_add3_replay(rsag, cases[1])
             check_row_reduce_scatter(rank, world_size, device)
             check_multicast_rows(rank, world_size, device)
     finally:
         dist.destroy_process_group()
+
+
+def check_rsag_add3_replay(rsag, tokens):
+    rank = rsag.rank_in_group
+    full = torch.ones_like(rsag.comm_buff[: sum(tokens)])
+    local = full.new_full((tokens[rank], rsag.hidden_dim), rank)
+
+    def run():
+        reduced = reduce_scatter(rsag, full, token_list_in_group=tokens)
+        return all_gather(rsag, add3(local, reduced, local), token_list_in_group=tokens)
+
+    previous = pdl_enabled()
+    try:
+        for enabled in (False, True):
+            pdl_enabled(enabled)
+            run()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                result = run()
+            for value in (2, 5):
+                full.fill_(value)
+                graph.replay()
+                for peer, part in enumerate(result.split(tokens)):
+                    assert (part == value * len(tokens) + 2 * peer).all()
+            graph.reset()
+    finally:
+        pdl_enabled(previous)
 
 
 def check_all_gather(

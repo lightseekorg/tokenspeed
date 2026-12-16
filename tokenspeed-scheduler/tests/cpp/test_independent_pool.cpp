@@ -1544,7 +1544,7 @@ TEST(IndependentPoolTest, SegmentedLocationIndexForEachParentSliceHonorsFirstPar
     EXPECT_EQ(visited, (std::vector<std::pair<std::int32_t, std::int32_t>>{{3, 303}, {41, 410}}));
 }
 
-TEST(IndependentPoolTest, SharedTiersKeepHostBoundaryPinsWithoutMappedHostCounts) {
+TEST(IndependentPoolTest, SharedTiersTrackPinnedEntriesAndHostBoundaryPins) {
     BlockPool device(2, {1});
     BlockPool host(2, {1});
     BlockPool disk(2, {1});
@@ -1565,13 +1565,13 @@ TEST(IndependentPoolTest, SharedTiersKeepHostBoundaryPinsWithoutMappedHostCounts
                        /*newly_cached=*/nullptr, /*session=*/nullptr);
         const auto* node = tree.Find(key.content_hash);
         ASSERT_NE(node, nullptr);
-        EXPECT_THROW(index.NumTrackedPinnedEntries(*pool), std::runtime_error);
         EXPECT_EQ(index.NumPinnedEntries(*pool), 1);
         EXPECT_EQ(node->PinnedHostEntries(), pool == &host ? 1 : 0);
 
         CacheBlockRef hit = index.Find(*pool, key);
         ASSERT_TRUE(hit);
         block.reset();
+        EXPECT_EQ(index.NumPinnedEntries(*pool), 1);
         EXPECT_EQ(node->PinnedHostEntries(), pool == &host ? 1 : 0);
         hit.reset();
         EXPECT_EQ(node->PinnedHostEntries(), 0);
@@ -1587,11 +1587,7 @@ TEST(IndependentPoolTest, PrefixCacheIndexTracksPinnedEntryCountAcrossPinLifecyc
         const auto make_key = [](std::string_view name) {
             return CacheKey{.group_id = kHostGroup, .content_hash = ContentHash{name}, .page_offset = 0};
         };
-        // The O(1) tracked count must always equal the exact owner walk.
-        const auto pinned = [&] {
-            EXPECT_EQ(index.NumTrackedPinnedEntries(pool), index.NumPinnedEntries(pool));
-            return index.NumTrackedPinnedEntries(pool);
-        };
+        const auto pinned = [&] { return index.NumPinnedEntries(pool); };
 
         EXPECT_EQ(pinned(), 0);
 
@@ -1648,7 +1644,7 @@ TEST(IndependentPoolTest, PrefixCacheIndexTracksPinnedEntryCountAcrossPinLifecyc
         ASSERT_TRUE(held);
         EXPECT_EQ(pinned(), 1);
         EXPECT_TRUE(index.Invalidate(pool, make_key("b")));
-        EXPECT_EQ(index.NumTrackedPinnedEntries(pool), 0);
+        EXPECT_EQ(index.NumPinnedEntries(pool), 0);
         held.reset();
         EXPECT_EQ(pinned(), 0);
         index.Invalidate(pool);

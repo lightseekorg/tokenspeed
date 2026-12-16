@@ -75,9 +75,8 @@ DECODE_EXCHANGE_CAP_BYTES = 1 << 20
 # query rider at 64 requests of eight tokens.
 DECODE_FLOAT_EXCHANGE_CAP_BYTES = 8 << 20
 
-# Each KVP group's fused decode value tail, when prepared: NVIDIA's merges
-# then projects; gfx950's (GluonDcpValueTail) projects every source first,
-# through the group's weight (ValueProjection.group_weight).
+# Each KVP group's fused decode value tail, when prepared: it projects every
+# source first, through the group's weight (ValueProjection.group_weight).
 _VALUE_TAILS: dict[tuple[int, ...], DcpValueTail | GluonDcpValueTail] = {}
 
 
@@ -160,6 +159,7 @@ def prepare_decode_exchange(
     decode_rows: int,
     float_words: bool,
     pull_bytes: int,
+    score_pull_bytes: int,
 ) -> bool:
     """Collectively prepare the KVP group's one-hop exchange of small payloads.
 
@@ -177,6 +177,13 @@ def prepare_decode_exchange(
     gather and partial records then land in it and move in one hop
     (gfx950's Iris pull exchange).
 
+    The one-hop exchange also lends ``score_pull_bytes`` per rank that peers
+    read by address: an owned decode top-k scores its rows there, and its
+    selection reads a rank's scores in full where that rank's best ones cannot
+    vouch for the rest (``owned_scores``). Unlike the lent input, one buffer
+    per group that the same call's gather takes and only exchanges read, these
+    scores stay readable beside it, by an attention kernel.
+
     Args:
         group: Global ranks of the KVP group.
         timeout_s: The process group's timeout; in-kernel waits end before it.
@@ -187,6 +194,8 @@ def prepare_decode_exchange(
             workspace is allocated.
         pull_bytes: Largest per-rank input one of the decode's lent exchanges
             sends (``kvp_decode_exchange_bytes``), or 0 for none.
+        score_pull_bytes: Bytes of one rank's candidate scores its peers read
+            in place (``kvp_score_pull_bytes``), or 0 for none.
 
     Returns:
         Whether the group exchanges through it.
@@ -221,7 +230,7 @@ def prepare_decode_exchange(
             _VALUE_TAILS[group] = tail
     float_cap = DECODE_FLOAT_EXCHANGE_CAP_BYTES if float_words else 0
     prepared = prepare_small_exchange(
-        group, DECODE_EXCHANGE_CAP_BYTES, float_cap, timeout_ns
+        group, DECODE_EXCHANGE_CAP_BYTES, float_cap, score_pull_bytes, timeout_ns
     )
     pulled = not prepared and prepare_pull_exchange(group, pull_bytes)
     if torch.distributed.get_rank() == group[0]:
@@ -238,8 +247,15 @@ def prepare_decode_exchange(
 def takes_group_value_weight(group: tuple[int, ...]) -> bool:
     """Whether the KVP group's prepared value tail projects every source
     before the merge, through ``gather_group_value_weight``'s weight."""
-    tail = _VALUE_TAILS.get(group)
-    return tail is not None and not isinstance(tail, DcpValueTail)
+    return group in _VALUE_TAILS
+
+
+def streams_group_value_projection(group: tuple[int, ...]) -> bool:
+    """Whether the KVP group's prepared value tail projects every source first
+    at any row count, past its capacity in rounds (``DcpValueTail``): a
+    decode without an owned top-k and a sparse prefill can then take
+    ``gather_group_value_weight``'s weight too."""
+    return isinstance(_VALUE_TAILS.get(group), DcpValueTail)
 
 
 def gather_group_value_weight(
@@ -410,6 +426,13 @@ def token_major_query_heads(gathered: torch.Tensor, padded_heads: int) -> torch.
     ranks, tokens, heads, dim = gathered.shape
     if padded_heads < ranks * heads:
         raise ValueError("padded query heads must hold every gathered head")
+    # The joint LL gather already places each token's heads side by side.
+    by_token = gathered.transpose(0, 1)
+    if by_token.is_contiguous():
+        if padded_heads == ranks * heads:
+            return by_token.view(tokens, padded_heads, dim)
+        gathered = by_token.view(1, tokens, ranks * heads, dim)
+        ranks = 1
     src = gathered.view(torch.uint8).view(ranks, tokens, -1)
     row = padded_heads * dim * gathered.element_size()
     if src.shape[-1] % 8 == 0 and row % 8 == 0:
@@ -606,8 +629,11 @@ def combine_project_attention_partials(
     """Combine head-sharded partials without a sink, then apply ``projection``.
 
     The combine is :func:`combine_attention_partials`'s. A group with a
-    prepared fused value tail runs both in one launch, bit for bit; otherwise
-    the combine and ``mla_project_value`` run in turn.
+    prepared fused value tail and ``projection.group_weight`` projects every
+    source first and merges the 128-wide values (``project_partials``; not
+    bitwise against merging first); without the weight NVIDIA's tail runs
+    both in one launch, bit for bit; otherwise the combine and
+    ``mla_project_value`` run in turn.
 
     Args:
         local_output: This rank's partials of every gathered head,
@@ -624,7 +650,7 @@ def combine_project_attention_partials(
     """
     lse = local_lse.float()
     tail = _VALUE_TAILS.get(group)
-    if isinstance(tail, DcpValueTail):
+    if isinstance(tail, DcpValueTail) and projection.group_weight is None:
         if tail.serves(
             local_output, lse, projection.weight, projection.gate, projection.out
         ):

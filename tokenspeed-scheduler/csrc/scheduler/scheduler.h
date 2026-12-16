@@ -153,6 +153,12 @@ public:
     };
     ExecutionPlan NextExecutionPlan(PlanOptions options);
 
+    // Advance L3, Disk, and Peer Host-tier prefetching without planning a
+    // device forward batch or device cache operations (used while an async
+    // overlap forward queue is at capacity). Shares the exact unbounded
+    // L3 -> Disk -> Peer stage with NextExecutionPlan().
+    ExecutionPlan PreparePrefetch();
+
     // What the control plane's prefill-delay vote reads from every
     // attention-DP rank before deciding a plan. Read-only.
     struct PrefillGateProbe {
@@ -745,7 +751,7 @@ private:
     // A waiting prompt with a peer hint asks its holder, once; one past its
     // wait gives the holder up. With Host landings, a prompt the holder
     // answered starts its landing into Host here (startPeerHostLanding).
-    void preparePeer(Request& request);
+    void preparePeer(Request& request, bool planning_forward);
     // The answered prompt's landing into Host blocks before its admission:
     // it waits in Prefetching, or is admitted from its local hit when the
     // Host cannot take the whole answered prefix.
@@ -769,6 +775,19 @@ private:
     // prefix Disk extends past its local hit reads it into Host before its
     // admission (Prefetching), and holds what it read until then.
     void prepareDisk(Request& request);
+    // Transition an already-completed Disk or L3 Prefetching read into
+    // Submitted + storage_hold so StorageTick cannot falsely expire it.
+    bool settleCompletedPrefetch(Request& request);
+    // Reconcile Disk/L3 Prefetching settlement and timeout expiry after all
+    // cancellations and completions in the current Advance() batch ran.
+    void reconcileStoragePrefetches();
+    // Unified unbounded L3 -> Disk -> Peer prefetch preparation shared by
+    // NextExecutionPlan() and PreparePrefetch().
+    void preparePrefetchStage(bool planning_forward);
+    // Drain Host/I/O prefetch operations into `plan`. When
+    // `include_background_io` is true, also schedules L3 backups and Disk
+    // cleaning (NextExecutionPlan only; never on saturated rounds).
+    bool collectPrefetchOperations(ExecutionPlan& plan, bool include_background_io);
     void releaseStorage(Request& request);
     void expireStorage(Request& request);
     // Whether L3 or the Disk tier issued `lease`, whose waits the storage

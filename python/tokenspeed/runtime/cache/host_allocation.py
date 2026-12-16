@@ -97,12 +97,13 @@ def _numa_node_memory_bytes(numa_node: int) -> tuple[int, int] | None:
 
 
 def _cgroup_hard_memory_bytes() -> tuple[int, int, str] | None:
-    """Return ``(limit_bytes, available_bytes, scope)`` for the tightest hard cgroup cap.
+    """Return ``(limit_bytes, available_bytes, scope)`` for the tightest prefault budget.
 
-    Inspects only hard limits (``memory.max`` on cgroup v2,
-    ``memory.limit_in_bytes`` on cgroup v1) and excludes dirty/writeback file
-    pages from reclaimable cache so soft ``memory.high`` thresholds do not
-    falsely reject healthy containers.
+    Compare levels after reserving headroom, but return the original counters
+    so sizing and allocation checks each deduct the reserve exactly once.
+    Only hard limits (``memory.max`` on cgroup v2, ``memory.limit_in_bytes``
+    on cgroup v1) count. Exclude dirty and writeback pages from reclaimable
+    cache and ignore soft ``memory.high`` thresholds.
     """
     from tokenspeed.runtime.cache.transfer.lanes import (
         _CGROUP_V1_UNLIMITED,
@@ -125,6 +126,7 @@ def _cgroup_hard_memory_bytes() -> tuple[int, int, str] | None:
         ),
     }
     tightest: tuple[int, int, str] | None = None
+    least_room: int | None = None
     for version, directory, mount in _memory_cgroup_dirs():
         limit_name, usage_name, file_keys, dirty_keys = hard_files[version]
         while True:
@@ -149,7 +151,9 @@ def _cgroup_hard_memory_bytes() -> tuple[int, int, str] | None:
                     - sum(stat_map.get(k, 0) for k in dirty_keys),
                 )
                 available = max(0, limit - max(0, usage - clean_file))
-                if tightest is None or available < tightest[1]:
+                room = available - _prefault_reserve_bytes(limit)
+                if least_room is None or room < least_room:
+                    least_room = room
                     tightest = (limit, available, f"cgroup {version} {directory}")
             if directory == mount or directory.parent == directory:
                 break
@@ -172,6 +176,30 @@ def host_prefault_lock(numa_node: int | None) -> Iterator[None]:
     )
     with cgroup_lock, _host_register_lock(f"tokenspeed-host-prefault-node-{node}.lock"):
         yield
+
+
+def _prefault_reserve_bytes(total_bytes: int) -> int:
+    return min(_HOST_HEADROOM_CAP_BYTES, total_bytes // 20)
+
+
+def host_prefault_share(
+    *, numa_node: int, ranks_on_numa_node: int, nprocs_per_node: int
+) -> tuple[int, str] | None:
+    """Split each shared limit after setting aside its prefault reserve once."""
+    shares = []
+    node = _numa_node_memory_bytes(numa_node)
+    if node is not None:
+        total, available = node
+        room = max(0, available - _prefault_reserve_bytes(total))
+        shares.append(
+            (room // ranks_on_numa_node, f"NUMA node {numa_node} prefault budget")
+        )
+    cgroup = _cgroup_hard_memory_bytes()
+    if cgroup is not None:
+        total, available, scope = cgroup
+        room = max(0, available - _prefault_reserve_bytes(total))
+        shares.append((room // nprocs_per_node, f"{scope} prefault budget"))
+    return min(shares, default=None)
 
 
 def check_host_memory_available(
@@ -207,7 +235,7 @@ def check_host_memory_available(
     for total_bytes, available_bytes, scope in checks:
         if total_bytes <= 0:
             continue
-        reserve_bytes = min(_HOST_HEADROOM_CAP_BYTES, total_bytes // 20)
+        reserve_bytes = _prefault_reserve_bytes(total_bytes)
         if required_bytes + reserve_bytes > available_bytes:
             raise MemoryError(
                 f"{scope} has {available_bytes / (1 << 30):.2f} GiB available "
@@ -377,6 +405,7 @@ def allocate_registered_host_buffer(
             backing.register(
                 register_chunk_bytes,
                 serialize=serialize,
+                numa_node=numa_node,
                 chunk_alignment_bytes=chunk_alignment_bytes,
                 min_chunk_bytes=min_chunk_bytes,
             )
@@ -506,6 +535,7 @@ def allocate_registered_host_buffers(
                     backing.register(
                         chunk_bytes,
                         serialize=serialize,
+                        numa_node=numa_node,
                         chunk_alignment_bytes=alignment,
                         min_chunk_bytes=min_chunk,
                     )
@@ -796,6 +826,7 @@ class _RegisteredHostBuffer(mmap.mmap):
         chunk_bytes: int,
         *,
         serialize: bool,
+        numa_node: int | None = None,
         chunk_alignment_bytes: int = mmap.PAGESIZE,
         min_chunk_bytes: int | None = None,
     ) -> None:
@@ -820,10 +851,16 @@ class _RegisteredHostBuffer(mmap.mmap):
                         offset += size
                         continue
                     _clear_cuda_last_error(self._runtime)
+                    memory = (
+                        _numa_node_memory_bytes(numa_node)
+                        if numa_node is not None
+                        else None
+                    )
                     error = (
                         f"cudaHostRegister failed on device {self._device}: "
                         f"offset={offset}, bytes={size}, total={len(self)}, "
-                        f"status={status} ({result})"
+                        f"status={status} ({result}), numa_node={numa_node}, "
+                        f"numa_available_bytes={memory[1] if memory is not None else 'unknown'}"
                     )
                     if (
                         status not in _RETRYABLE_HOST_REGISTER_ERRORS
@@ -927,6 +964,7 @@ class _RegisteredHostBuffer(mmap.mmap):
                     self.register(
                         chunk_bytes,
                         serialize=serialize,
+                        numa_node=numa_node,
                         chunk_alignment_bytes=chunk_alignment_bytes,
                         min_chunk_bytes=min_chunk_bytes,
                     )

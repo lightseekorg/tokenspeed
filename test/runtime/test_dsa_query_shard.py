@@ -57,6 +57,7 @@ from tokenspeed.runtime.layers.attention.configs.dsa import (
     index_k_row_bytes,
 )
 from tokenspeed.runtime.layers.attention.dcp import cache as history_cache
+from tokenspeed.runtime.layers.attention.dcp.comm import ValueProjection
 from tokenspeed.runtime.layers.attention.kv_cache.dsa import split_index_k_rows
 from tokenspeed.runtime.layers.attention.kv_cache.mla import MLATokenToKVPool
 from tokenspeed.runtime.layers.attention.page_table import (
@@ -181,26 +182,30 @@ def _page_table() -> torch.Tensor:
     return torch.tensor([[1, 2, 3, 0], [4, 5, 6, 0], [7, 8, 9, 0]], dtype=torch.int32)
 
 
-def _plan(rank: int) -> QueryShardPlan:
+def _plan(rank: int, extend: tuple[int, ...] = tuple(EXTEND)) -> QueryShardPlan:
     return QueryShardPlan.from_forward(
-        total_tokens=sum(EXTEND),
-        input_lengths=EXTEND,
+        total_tokens=sum(extend),
+        input_lengths=extend,
         size=WORLD,
         rank=rank,
         device="cpu",
     )
 
 
-def _init(backend: dsa.DSABackend, plan: QueryShardPlan) -> None:
+def _init(
+    backend: dsa.DSABackend,
+    plan: QueryShardPlan,
+    extend: tuple[int, ...] = tuple(EXTEND),
+) -> None:
     table = _page_table()
     backend.init_forward_metadata(
         3,
         3,
-        torch.tensor(HISTORY, dtype=torch.int32),
+        torch.tensor([p + e for p, e in zip(PREFIX, extend)], dtype=torch.int32),
         table,
         ForwardMode.EXTEND,
-        extend_seq_lens=torch.tensor(EXTEND, dtype=torch.int32),
-        extend_seq_lens_cpu=torch.tensor(EXTEND, dtype=torch.int32),
+        extend_seq_lens=torch.tensor(extend, dtype=torch.int32),
+        extend_seq_lens_cpu=torch.tensor(extend, dtype=torch.int32),
         extend_prefix_lens=torch.tensor(PREFIX, dtype=torch.int32),
         extend_prefix_lens_cpu=torch.tensor(PREFIX, dtype=torch.int32),
         extend_with_prefix=True,
@@ -550,6 +555,58 @@ def test_the_sharded_arm_refuses_a_query_carrying_the_tp_slice():
             topk_lens=torch.ones(rows, dtype=torch.int32),
             max_seq_len=6,
         )
+
+
+@pytest.mark.parametrize("sharded", [True, False])
+def test_a_query_without_rows_returns_the_value_projections_output(
+    monkeypatch, sharded
+):
+    """A rank without local rows under a query shard (it still joins every
+    group's gather) and an empty query otherwise return
+    ``value_projection.out``: the projection kernels take at least one row."""
+    extend = (1, 1, 1)
+    # Three one-row requests leave a rank of the shard group without rows.
+    rank = _plan(0, extend=extend).row_counts.index(0)
+    backend = _backend(
+        rank, workspace_rows=11, index_k_format="fp8_scaled", qcp=sharded
+    )
+    if sharded:
+        plan = _plan(rank, extend=extend)
+        assert plan.local_rows == 0
+        _init(backend, plan, extend=extend)
+    layer = SimpleNamespace(
+        layer_id=0,
+        tp_q_head_num=2,
+        head_dim=KV_DIM,
+        v_head_dim=KV_DIM - 2,
+        scaling=0.5,
+        logit_cap=0.0,
+    )
+    plane = torch.zeros((40, 1, KV_DIM), dtype=torch.bfloat16)
+    pool = SimpleNamespace(quant_method=None, get_key_buffer=lambda layer_id: plane)
+
+    def unreachable(*args, **kwargs):
+        raise AssertionError("an empty query reached a kernel")
+
+    monkeypatch.setattr(dsa, "dsa_prefill", unreachable)
+    monkeypatch.setattr(dsa, "project_values", unreachable)
+    projection = ValueProjection(
+        weight=torch.zeros((2, 4, KV_DIM - 2), dtype=torch.bfloat16),
+        gate=None,
+        out=torch.empty((0, 2 * 4), dtype=torch.bfloat16),
+        group_weight=None,
+    )
+    out = backend.forward_sparse_prefill(
+        q=torch.empty((0, 2 * KV_DIM), dtype=torch.bfloat16),
+        layer=layer,
+        token_to_kv_pool=pool,
+        kv_seq_lens=torch.empty((0,), dtype=torch.int32),
+        topk_slots=torch.empty((0, 4), dtype=torch.int32),
+        topk_lens=torch.empty((0,), dtype=torch.int32),
+        max_seq_len=6,
+        value_projection=projection,
+    )
+    assert out is projection.out
 
 
 def _history_backend(
