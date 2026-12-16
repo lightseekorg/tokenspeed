@@ -345,6 +345,32 @@ def test_dsa_padded_prefill_replay_is_admitted_on_the_prefill_and_aggregated_rol
     assert dsa_padded_prefill_replay(server_args, model_config, is_draft) is False
 
 
+@pytest.mark.parametrize("enable_layerwise_prefill_graph", [False, True])
+@pytest.mark.parametrize("layerwise_interval", [0, 1])
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+def test_layerwise_prefill_graph_lifts_only_the_prefill_role_layerwise_veto(
+    tmp_path, role, layerwise_interval, enable_layerwise_prefill_graph
+) -> None:
+    """``--enable-layerwise-prefill-graph`` admits the padded replay on a PD
+    prefill role streaming KV layerwise; without it that role is refused, and
+    the decode role is refused either way."""
+    from tokenspeed.runtime.layers.attention.configs.dsa import (
+        dsa_padded_prefill_replay,
+    )
+
+    model_config = _load_k31_model_config(tmp_path)
+    server_args = ServerArgs(model=str(tmp_path))
+    server_args.disaggregation_mode = role
+    server_args.disaggregation_layerwise_interval = layerwise_interval
+    server_args.enable_layerwise_prefill_graph = enable_layerwise_prefill_graph
+    admitted = role == "prefill" and (
+        layerwise_interval == 0 or enable_layerwise_prefill_graph
+    )
+    assert dsa_padded_prefill_replay(server_args, model_config, False) is admitted
+    # K3.1's draft declares no eager DSA extend, so it never admits.
+    assert dsa_padded_prefill_replay(server_args, model_config, True) is False
+
+
 def test_dsa_spec_carries_the_padded_prefill_replay_admission(tmp_path) -> None:
     from tokenspeed.runtime.layers.attention.configs.dsa import DSAConfig
 

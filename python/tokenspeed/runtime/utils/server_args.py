@@ -1100,6 +1100,10 @@ class ServerArgs:
     disaggregation_transfer_backend: str = "mooncake"
     disaggregation_ib_device: str | None = None
     disaggregation_layerwise_interval: int = 1
+    # Opt-in: a PD prefill role streaming KV layerwise also replays the prefill
+    # graphs of a model whose attention keeps every cache write at eager breaks
+    # (ModelConfig.dsa_padded_prefill_replay).
+    enable_layerwise_prefill_graph: bool = False
 
     # For communication + norm fusion
     comm_fusion_max_num_tokens: int = 2048
@@ -2145,6 +2149,25 @@ class ServerArgs:
         return self.disaggregation_mode not in ("prefill", "encode")
 
     @property
+    def streams_kv_layerwise(self) -> bool:
+        """Whether this engine sends prompt KV layer by layer during the
+        forward: a prefill role with a positive layerwise interval, whose
+        attention backends tick a transfer step counter."""
+        return (
+            self.disaggregation_mode == "prefill"
+            and self.disaggregation_layerwise_interval > 0
+        )
+
+    @property
+    def replays_layerwise_prefill_graphs(self) -> bool:
+        """Whether this engine replays prefill graphs while streaming KV
+        layerwise (``--enable-layerwise-prefill-graph``). The step counter
+        keeps every replay on the ordinary route (attention at eager breaks),
+        so the inline attention variants are not captured
+        (``PrefillGraph.capture_plan``)."""
+        return self.enable_layerwise_prefill_graph and self.streams_kv_layerwise
+
+    @property
     def has_host_tier(self) -> bool:
         """Whether this engine's scheduler has a Host tier: the local Host L2,
         or a shared L2 pool in its place."""
@@ -3001,6 +3024,11 @@ class ServerArgs:
                 raise ValueError(
                     "--disaggregation-retirement-timeout requires --disaggregation-mode decode"
                 )
+        if self.enable_layerwise_prefill_graph and not self.streams_kv_layerwise:
+            raise ValueError(
+                "--enable-layerwise-prefill-graph requires --disaggregation-mode "
+                "prefill with --disaggregation-layerwise-interval > 0"
+            )
         # Pipeline parallelism is a prefill-node-only capability: the chunk
         # pipeline needs the P role's structural guarantees (no decode token
         # feedback, no overlap schedule).
@@ -7041,6 +7069,16 @@ class ServerArgs:
             type=int,
             default=ServerArgs.disaggregation_layerwise_interval,
             help="The interval of layerwise transfer for disaggregation. Default is 1.",
+        )
+        parser.add_argument(
+            "--enable-layerwise-prefill-graph",
+            action="store_true",
+            help="On a PD prefill role with layerwise KV transfer "
+            "(--disaggregation-layerwise-interval > 0), also replay the prefill "
+            "CUDA graphs of a DSA model that keeps every attention cache write "
+            "at the graphs' eager breaks (Kimi-K3.1, GLM-DSA). Only the ordinary "
+            "graphs are captured, since the transfer's step counter keeps inline "
+            "attention out of every replay. Refused on other roles.",
         )
 
         parser.add_argument(
