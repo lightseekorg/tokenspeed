@@ -21,6 +21,14 @@
 using Wide = long long;
 struct Geometry {
     int page_size;
+    int BlockGranularity() const noexcept { return page_size; }
+};
+
+struct Store {
+    const Geometry& operator[](int i) const { return items[i]; }
+    Geometry& at(int i) { return items[i]; }
+    int PrefixGranularity() const noexcept { return items[0].page_size; }
+    Geometry items[2];
 };
 
 namespace tokenspeed {
@@ -36,14 +44,15 @@ T divide(T n, T d) {
 }
 template int divide<int>(int, int);
 
-int nextDivisor();
+int freeDivisor(int x);
 
 template <int N>
 [[gnu::const]] int count(int n);
 
 #define ROUND_UP(n, d) (((n) + (d) - 1) / (d))
 
-void examples(int n, int d, int k, int shift, int a, int b, unsigned u, Geometry* cfg, Geometry* other) {
+void examples(int n, int d, int k, int shift, int a, int b, unsigned u, Geometry* cfg, Geometry* other, Store& store,
+              volatile int& vol) {
     // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-ceil-div]
     (void)((n + d - 1) / d);
     // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-ceil-div]
@@ -73,6 +82,16 @@ void examples(int n, int d, int k, int shift, int a, int b, unsigned u, Geometry
     (void)((d - 1 + k - 1) / d);
     // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-ceil-div]
     (void)((n + d - 1) / Wide{d});
+    // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-ceil-div]
+    (void)((n + store.PrefixGranularity() - 1) / store.PrefixGranularity());
+    // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-ceil-div]
+    (void)((n + store[k].BlockGranularity() - 1) / store[k].BlockGranularity());
+    // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-ceil-div]
+    (void)((n + store.at(k).BlockGranularity() - 1) / store.at(k).BlockGranularity());
+    // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-ceil-div]
+    (void)((static_cast<Wide>(n) + cfg->BlockGranularity() - 1) / cfg->BlockGranularity());
+    // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-ceil-div]
+    (void)((n + freeDivisor(k) - 1) / freeDivisor(k));
 
     constexpr int kConst = 4;
     (void)((n + k - 1) / d);
@@ -80,7 +99,8 @@ void examples(int n, int d, int k, int shift, int a, int b, unsigned u, Geometry
     (void)((Wide(n) + static_cast<unsigned>(d) - 1) / d);
     (void)((n + kConst - 1) / unsigned{kConst});
     (void)((n + Wide{static_cast<unsigned char>(d)} - 1) / d);
-    (void)((n + nextDivisor() - 1) / nextDivisor());
+    (void)((n + vol - 1) / vol);
+    (void)((n + ++d - 1) / ++d);
     (void)((n + d - 1) / (d + 1));
     (void)((d - 1 - k) / d);
     (void)((n + d - 1) / k / d);

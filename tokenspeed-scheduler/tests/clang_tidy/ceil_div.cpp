@@ -96,8 +96,10 @@ public:
         const auto* add = dyn_cast<BinaryOperator>(operand(sum ? sum : numerator, context));
         if (!add || add->getOpcode() != BO_Add) return;
 
-        // The repeated operand must be safe to evaluate only once.
-        if (divisor->HasSideEffects(context)) return;
+        // Skip divisors with definite side effects (increments, assignments,
+        // volatile reads). Plain getters such as store_.PrefixGranularity()
+        // are unannotated calls, so IncludePossibleEffects=true would miss them.
+        if (divisor->HasSideEffects(context, /*IncludePossibleEffects=*/false)) return;
 
         // Match a rounding -1 outside the sum or attached to either addend.
         // When the outer -1 belongs to the other addend, as in
