@@ -22,6 +22,10 @@
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel.ops.sampling.triton._pdl import (
+    pdl_launch_options,
+    wait_for_predecessor,
+)
 from tokenspeed_kernel.platform import CapabilityRequirement
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
@@ -52,7 +56,9 @@ def _synthetic_target_partials(
     V: tl.constexpr,
     TILES: tl.constexpr,
     BLOCK: tl.constexpr,
+    enable_pdl: tl.constexpr,
 ):
+    wait_for_predecessor(enable_pdl)
     row = tl.program_id(0).to(tl.int64)
     tile = tl.program_id(1)
     columns = tile * BLOCK + tl.arange(0, BLOCK)
@@ -83,7 +89,9 @@ def _synthetic_target_reduce(
     out,
     TILES: tl.constexpr,
     PAD: tl.constexpr,
+    enable_pdl: tl.constexpr,
 ):
+    wait_for_predecessor(enable_pdl)
     row = tl.program_id(0).to(tl.int64)
     tile = tl.arange(0, PAD)
     scores = tl.load(
@@ -113,6 +121,7 @@ def triton_synthetic_targets(probs, lengths, slots, seeds, frontiers):
     )
     partial_ids = torch.empty((rows, tiles), device=probs.device, dtype=torch.int32)
     out = torch.empty(rows, device=probs.device, dtype=torch.int64)
+    enable_pdl, launch_options = pdl_launch_options()
     if rows:
         _synthetic_target_partials[(rows, tiles)](
             probs,
@@ -127,6 +136,8 @@ def triton_synthetic_targets(probs, lengths, slots, seeds, frontiers):
             V=vocab,
             TILES=tiles,
             BLOCK=block,
+            enable_pdl=enable_pdl,
+            **launch_options,
         )
         _synthetic_target_reduce[(rows,)](
             partial_scores,
@@ -134,6 +145,8 @@ def triton_synthetic_targets(probs, lengths, slots, seeds, frontiers):
             out,
             TILES=tiles,
             PAD=triton.next_power_of_2(tiles),
+            enable_pdl=enable_pdl,
+            **launch_options,
         )
     return out
 
@@ -153,7 +166,9 @@ def _write_synthetic_outputs(
     WIDTH: tl.constexpr,
     TARGET_ROWS: tl.constexpr,
     BLOCK: tl.constexpr,
+    enable_pdl: tl.constexpr,
 ):
+    wait_for_predecessor(enable_pdl)
     row = tl.program_id(0)
     col = tl.arange(0, BLOCK)
     length = tl.minimum(tl.load(lengths + row).to(tl.int32), WIDTH)
@@ -177,6 +192,7 @@ def write_synthetic_outputs(
     candidates, targets, lengths, predict, accept_index, accept_length
 ):
     rows, width = candidates.shape
+    enable_pdl, launch_options = pdl_launch_options()
     _write_synthetic_outputs[(rows,)](
         candidates,
         targets,
@@ -189,4 +205,6 @@ def write_synthetic_outputs(
         WIDTH=width,
         TARGET_ROWS=targets.ndim == 2,
         BLOCK=triton.next_power_of_2(width),
+        enable_pdl=enable_pdl,
+        **launch_options,
     )

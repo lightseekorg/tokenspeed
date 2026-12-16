@@ -23,6 +23,10 @@
 import torch
 from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.ops.sampling._constants import FUSED_TOPK_TOPP_MAX_K
+from tokenspeed_kernel.ops.sampling.triton._pdl import (
+    pdl_launch_options,
+    wait_for_predecessor,
+)
 from tokenspeed_kernel.platform import CapabilityRequirement
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
@@ -44,7 +48,9 @@ def _topk_topp_filters_any(
     max_top_k: tl.constexpr,
     include_greedy: tl.constexpr,
     block_size: tl.constexpr,
+    enable_pdl: tl.constexpr,
 ):
+    wait_for_predecessor(enable_pdl)
     columns = tl.arange(0, block_size)
     found = tl.zeros((), dtype=tl.int32)
     for start in range(0, rows, block_size):
@@ -76,6 +82,7 @@ def triton_topk_topp_filters_any(
     include_greedy: bool,
 ) -> None:
     """Write ``flag``; see ``sampling.topk_topp_filters_any``."""
+    enable_pdl, launch_options = pdl_launch_options()
     _topk_topp_filters_any[(1,)](
         top_ks,
         top_ps,
@@ -84,4 +91,6 @@ def triton_topk_topp_filters_any(
         max_top_k=FUSED_TOPK_TOPP_MAX_K,
         include_greedy=include_greedy,
         block_size=_BLOCK_SIZE,
+        enable_pdl=enable_pdl,
+        **launch_options,
     )

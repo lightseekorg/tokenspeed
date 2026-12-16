@@ -41,7 +41,10 @@ from tokenspeed_kernel.ops.sampling._dspark_markov import (
     DsparkMarkovSampleWorkspace,
     dspark_markov_sample_workspace,
 )
-from tokenspeed_kernel.platform import pdl_enabled
+from tokenspeed_kernel.ops.sampling.triton._pdl import (
+    pdl_launch_options,
+    wait_for_predecessor,
+)
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import (
     dense_tensor_format,
@@ -117,18 +120,6 @@ def _philox4x32_10_uniform(seed, position, rng_tag):
 
 
 @triton.jit
-def _wait_for_predecessor(enable_pdl: tl.constexpr):
-    """With PDL, wait for the preceding kernel and release the next one.
-
-    Every kernel here calls this before its first global memory access, so
-    an early-launched successor never reads or overwrites live data.
-    """
-    if enable_pdl:
-        tl.extra.cuda.gdc_wait()
-        tl.extra.cuda.gdc_launch_dependents()
-
-
-@triton.jit
 def _store_block_mass(
     probs, offs, n_mask, vocab_size, mass_sum_ptr, mass_max_ptr, mass_idx_ptr, off
 ):
@@ -184,7 +175,7 @@ def _dspark_markov_init_kernel(
     COPY_K: tl.constexpr,
     enable_pdl: tl.constexpr,
 ):
-    _wait_for_predecessor(enable_pdl)
+    wait_for_predecessor(enable_pdl)
     row = tl.program_id(0).to(tl.int64)
     if row >= rows:
         return
@@ -250,7 +241,7 @@ def _dspark_markov_stage1_kernel(
     with the per-block reduction outputs: maximum logit, temperature-scaled
     ``exp2`` sum, and lowest-index argmax.
     """
-    _wait_for_predecessor(enable_pdl)
+    wait_for_predecessor(enable_pdl)
     block_id = tl.program_id(0)
     row = tl.program_id(1).to(tl.int64)
     if row >= rows:
@@ -341,7 +332,7 @@ def _dspark_markov_stage1_triton_dot_kernel(
     USE_IEEE_DOT: tl.constexpr,
     enable_pdl: tl.constexpr,
 ):
-    _wait_for_predecessor(enable_pdl)
+    wait_for_predecessor(enable_pdl)
     block_id = tl.program_id(0)
     row_offs = tl.program_id(1) * ROWS + tl.arange(0, ROWS)
     row_mask = row_offs < rows
@@ -499,7 +490,7 @@ def _dspark_markov_stage2_norm_kernel(
     into the ``mass_*`` arrays; every other row writes them to
     ``probs_ptr``.
     """
-    _wait_for_predecessor(enable_pdl)
+    wait_for_predecessor(enable_pdl)
     block_id = tl.program_id(0)
     row = tl.program_id(1).to(tl.int64)
     zero64 = tl.zeros((), dtype=tl.int64)
@@ -617,7 +608,7 @@ def _dspark_scatter_and_mass_kernel(
     With ``record_uncut``, a row the normalization already recorded (greedy,
     or cutting nothing) is left alone: its law and statistics are in place.
     """
-    _wait_for_predecessor(enable_pdl)
+    wait_for_predecessor(enable_pdl)
     block_id = tl.program_id(0)
     row = tl.program_id(1).to(tl.int64)
     zero64 = tl.zeros((), dtype=tl.int64)
@@ -717,7 +708,7 @@ def _dspark_select_and_embed_kernel(
     GATHER_EMBED: tl.constexpr,
     enable_pdl: tl.constexpr,
 ):
-    _wait_for_predecessor(enable_pdl)
+    wait_for_predecessor(enable_pdl)
     row = tl.program_id(0).to(tl.int64)
     zero64 = tl.zeros((), dtype=tl.int64)
 
@@ -786,17 +777,6 @@ def _dspark_select_and_embed_kernel(
             k_mask = k_offs < rank
             vals = tl.load(src_base + k_offs, mask=k_mask, other=0.0)
             tl.store(dst_base + k_offs, vals, mask=k_mask)
-
-
-def _pdl_launch_options() -> tuple[bool, dict[str, bool]]:
-    """Return the ``enable_pdl`` constexpr and launch options for this process.
-
-    Returns:
-        ``(enable_pdl, launch_options)``: whether kernels launch with PDL, and
-        the keyword arguments that request it from the Triton launcher.
-    """
-    enable_pdl = pdl_enabled()
-    return enable_pdl, ({"launch_pdl": True} if enable_pdl else {})
 
 
 @register_kernel(
@@ -874,7 +854,7 @@ def triton_dspark_markov_softmax(
     ):
         raise ValueError("slots, anchor_ids and write_slots must have shape (rows,)")
 
-    enable_pdl, launch_options = _pdl_launch_options()
+    enable_pdl, launch_options = pdl_launch_options()
     num_blocks = triton.cdiv(vocab_size, workspace.block_size_v)
     # Stage 1 leaves the step's biased logits in the workspace, unless the
     # bias is added into the base logits (see below).
@@ -1057,7 +1037,7 @@ def triton_dspark_probs_scatter(
     if workspace.probs.shape[0] < rows:
         raise ValueError("DsparkMarkovSampleWorkspace does not cover this batch")
 
-    enable_pdl, launch_options = _pdl_launch_options()
+    enable_pdl, launch_options = pdl_launch_options()
     _dspark_scatter_and_mass_kernel[
         (triton.cdiv(vocab_size, workspace.block_size_v), rows)
     ](
@@ -1141,7 +1121,7 @@ def triton_dspark_probs_sample(
     if workspace.vocab_size != vocab_size or workspace.mass_sum.shape[0] < rows:
         raise ValueError("DsparkMarkovSampleWorkspace does not cover this batch")
 
-    enable_pdl, launch_options = _pdl_launch_options()
+    enable_pdl, launch_options = pdl_launch_options()
     _dspark_select_and_embed_kernel[(rows,)](
         draft_probs,
         write_slots,

@@ -22,6 +22,10 @@
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel.ops.sampling.triton._pdl import (
+    pdl_launch_options,
+    wait_for_predecessor,
+)
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
 
@@ -53,7 +57,9 @@ def _chain_verify_coins(
     width,
     slot_stride,
     BLOCK: tl.constexpr,
+    enable_pdl: tl.constexpr,
 ):
+    wait_for_predecessor(enable_pdl)
     row = tl.program_id(0).to(tl.int64)
     slot = tl.load(slots_ptr + row * slot_stride).to(tl.int64)
     seed = tl.load(seed_pool_ptr + slot)
@@ -76,6 +82,7 @@ def _chain_verify_coins(
 )
 def triton_chain_verify_coins(slots, seed_pool, offsets_pool, *, coins, final_coins):
     rows, width = coins.shape
+    enable_pdl, launch_options = pdl_launch_options()
     _chain_verify_coins[(rows,)](
         slots,
         seed_pool,
@@ -85,5 +92,7 @@ def triton_chain_verify_coins(slots, seed_pool, offsets_pool, *, coins, final_co
         width,
         slots.stride(0),
         BLOCK=triton.next_power_of_2(width),
+        enable_pdl=enable_pdl,
         num_warps=1,
+        **launch_options,
     )
