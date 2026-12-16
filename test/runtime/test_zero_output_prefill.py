@@ -566,7 +566,7 @@ def test_idle_graph_grammar_adds_an_identity_batch():
 
 
 def test_drafter_future_inputs_keep_original_request_rows():
-    from contextlib import nullcontext
+    import contextlib
 
     from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
     from tokenspeed.runtime.execution.types import ForwardLogprobs
@@ -576,6 +576,7 @@ def test_drafter_future_inputs_keep_original_request_rows():
         RUNTIME + "execution/model_executor.py",
         "_forward_step",
         owner="ModelExecutor",
+        contextlib=contextlib,
         ForwardLogprobs=ForwardLogprobs,
         drafter_accept_lengths=load_symbol(
             RUNTIME + "execution/model_executor.py", "drafter_accept_lengths"
@@ -597,7 +598,7 @@ def test_drafter_future_inputs_keep_original_request_rows():
         device_module=SimpleNamespace(current_stream=lambda: None),
         drafter=SimpleNamespace(
             prepare_target_forward=lambda ctx: None,
-            target_forward_context=lambda ctx: nullcontext(),
+            target_forward_context=lambda ctx: contextlib.nullcontext(),
             rewrite_verify_outputs=lambda ctx, output_tokens, accept_lengths: None,
             run=lambda **kwargs: draft_tokens,
         ),
@@ -626,6 +627,7 @@ def test_drafter_future_inputs_keep_original_request_rows():
         num_extends=2,
         output_layout=ForwardOutputLayout(2, 1, 2, 3),
         decode_query_indptr=None,
+        graph_state_commit=None,
     )
     forward(executor, 4, ctx, None)
     assert future_inputs.tolist() == [
@@ -860,6 +862,9 @@ def test_decoder_swa_excludes_history_before_its_retained_window(
 def test_graph_padding_restores_live_output_layout(live_bs):
     from contextlib import nullcontext
 
+    captured_graph = load_symbol(
+        RUNTIME + "execution/forward_step.py", "CapturedDecodeGraph"
+    )
     run = load_symbol(
         RUNTIME + "execution/forward_step.py",
         "__call__",
@@ -903,9 +908,7 @@ def test_graph_padding_restores_live_output_layout(live_bs):
         _graph_debug=False,
         _expert_load_rows=None,
         moe_source_rows=(),
-        runtime_states=None,
         _mega_moe_live_requests=live_requests,
-        moe_source_rows=(),
         device="cuda",
         config=SimpleNamespace(
             spec_algo="DFLASH", max_req_pool_size=21, spec_draft_tree=False
@@ -925,19 +928,19 @@ def test_graph_padding_restores_live_output_layout(live_bs):
             seq_lens_buf=seq_lens,
         ),
         graphs={
-            (CUDA_GRAPH_VARIANT_DEFAULT, padded_bs): SimpleNamespace(
-                replay=lambda: observed.append(
-                    (ctx.bs, ctx.output_layout, live_requests.tolist())
-                )
-            )
-        },
-        output_buffers={
-            (CUDA_GRAPH_VARIANT_DEFAULT, padded_bs): (
-                torch.arange(padded_bs * width),
-                torch.ones(padded_bs),
-                None,
-                None,
-                None,
+            (CUDA_GRAPH_VARIANT_DEFAULT, padded_bs): captured_graph(
+                graph=SimpleNamespace(
+                    replay=lambda: observed.append(
+                        (ctx.bs, ctx.output_layout, live_requests.tolist())
+                    )
+                ),
+                outputs=(
+                    torch.arange(padded_bs * width),
+                    torch.ones(padded_bs),
+                    None,
+                    None,
+                    None,
+                ),
             )
         },
     )
