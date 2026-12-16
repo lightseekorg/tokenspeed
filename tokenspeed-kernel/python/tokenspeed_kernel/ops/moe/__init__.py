@@ -3218,9 +3218,7 @@ def moe_apply(
         raise ValueError("selected MoE plan cannot write the supplied output")
     if defer_topk_reduce and not plan["supports_defer_topk_reduce"]:
         raise ValueError("selected MoE plan cannot leave top-k slot rows")
-    if out_addend is not None and (
-        out is None or not plan.get("supports_out_addend", False)
-    ):
+    if out_addend is not None and (out is None or not plan["supports_out_addend"]):
         raise ValueError("selected MoE plan cannot add the supplied addend")
     data = x[0] if isinstance(x, tuple) else x
     if valid_token_mask is not None:

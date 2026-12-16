@@ -530,6 +530,92 @@ def test_dynamic_mxfp4_deferred_ep(
     )
 
 
+@pytest.mark.parametrize("num_tokens", [1, 8, 9, 64])
+def test_precomputed_moe_out_addend(num_tokens: int) -> None:
+    """out_addend adds onto the finalized output on every route of the entry.
+
+    Below the package minimum the direct decode adds the returned rows; from
+    it the package's atomic down GEMM accumulates onto the rows the addend
+    writes into out. Either way the callback runs once.
+    """
+    if not is_cdna4():
+        pytest.skip("Dynamic MXFP4 activation is unavailable on this GPU")
+    from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused import moe
+
+    generator = torch.Generator(device="cuda").manual_seed(20261214)
+    num_experts, hidden_size, intermediate_size, top_k = 8, 256, 256, 2
+    raw = make_mxfp4_moe_weights(
+        num_experts=num_experts,
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        generator=generator,
+    )
+    module = _make_dynamic_mxfp4_moe_module(raw)
+    hidden_states = torch.randn(
+        (num_tokens, hidden_size),
+        dtype=torch.bfloat16,
+        device="cuda",
+        generator=generator,
+    )
+    topk_weights, topk_ids = make_round_robin_topk(num_tokens, num_experts, top_k)
+    addend = torch.randn(
+        (num_tokens, hidden_size),
+        dtype=torch.bfloat16,
+        device="cuda",
+        generator=generator,
+    )
+
+    def run(out, out_addend=None):
+        return gluon_mxfp_precomputed_mxfp4_fused_moe(
+            hidden_states,
+            topk_weights,
+            topk_ids,
+            module.w13_weight_triton_tensor,
+            module.w2_weight_triton_tensor,
+            w13_mx_scale=module.w13_precision_config.b_mx_scale,
+            w2_mx_scale=module.w2_precision_config.b_mx_scale,
+            expert_start=0,
+            global_num_experts=num_experts,
+            do_finalize=True,
+            x_quantized=None,
+            swiglu_alpha=1.0,
+            swiglu_limit=0.0,
+            swiglu_beta=0.0,
+            out=out,
+            **({"out_addend": out_addend} if out_addend is not None else {}),
+        )
+
+    expected = run(torch.empty_like(hidden_states)).float() + addend.float()
+    destinations = []
+
+    def out_addend(destination):
+        destinations.append(destination)
+        return addend if destination is None else destination.copy_(addend)
+
+    out = torch.full_like(hidden_states, float("nan"))
+    actual = run(out, out_addend)
+    torch.cuda.synchronize()
+    assert actual is out
+    accumulates = num_tokens >= moe._PACKAGE_PREFILL_MIN_M
+    assert destinations == [out if accumulates else None]
+    torch.testing.assert_close(actual.float(), expected, atol=3e-2, rtol=2e-2)
+    with pytest.raises(ValueError, match="out_addend requires do_finalize"):
+        gluon_mxfp_precomputed_mxfp4_fused_moe(
+            hidden_states,
+            topk_weights,
+            topk_ids,
+            module.w13_weight_triton_tensor,
+            module.w2_weight_triton_tensor,
+            w13_mx_scale=module.w13_precision_config.b_mx_scale,
+            w2_mx_scale=module.w2_precision_config.b_mx_scale,
+            expert_start=0,
+            global_num_experts=num_experts,
+            do_finalize=False,
+            x_quantized=None,
+            out_addend=out_addend,
+        )
+
+
 def test_static_fp8_activation_moe_gfx950_smoke() -> None:
     if not is_cdna4():
         pytest.skip("gfx950 is required for the CDNA4 static FP8 MoE kernel")

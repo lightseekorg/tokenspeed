@@ -852,7 +852,7 @@ class MoELayer(torch.nn.Module):
     @property
     def supports_out_addend(self) -> bool:
         """Whether ``forward`` adds an ``out_addend`` onto its ``out``."""
-        return self.plan.get("supports_out_addend", False)
+        return self.plan["supports_out_addend"]
 
     @property
     def supports_defer_topk_reduce(self) -> bool:

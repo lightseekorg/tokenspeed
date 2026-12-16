@@ -2793,7 +2793,8 @@ def _package_prefill_down(
     """Run the down GEMM over sorted block-scaled rows.
 
     ``b_layout`` names the W2 bank layout (``B_LAYOUT_*``). ``out_initialized``
-    says an atomic stage 2's ``out`` is already zero.
+    says an atomic stage 2's ``out`` already holds its base rows, zeros or an
+    ``out_addend``'s rows, which the atomic adds accumulate onto.
     """
     from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.prefill_stage2 import (
         invoke_gluon_mxfp4_moe_stage2_1x2,
