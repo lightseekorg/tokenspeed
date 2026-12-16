@@ -319,7 +319,7 @@ def host_cache(request, io_backend):
         host_cache_executor=executor,
         fence_l2_transfers_before_forward=False,
     )
-    handle.bind_forward_thread()
+    handle.bind_device_thread()
     group = [layout.group_id for layout in executor.layout.groups].index(group_id)
     try:
         with (
@@ -856,7 +856,7 @@ def test_cooperative_forward_fences_kernel_l2_load_and_leaves_direct_dma_overlap
         host_cache_executor=cache.executor,
         fence_l2_transfers_before_forward=True,
     )
-    fenced_handle.bind_forward_thread()
+    fenced_handle.bind_device_thread()
     planned = PlannedForward(
         forward_op=None,
         admission_ids=(),
