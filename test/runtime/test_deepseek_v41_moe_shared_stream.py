@@ -261,8 +261,12 @@ def test_shared_rows_need_a_bf16_contiguous_out_overlapping_no_input():
     assert takes(out, rows, codes, scales)
     assert not takes(None, rows)
     assert not takes(buffer[8:24], rows)
-    assert not takes(buffer[47:63], rows, codes, scales)
-    assert not takes(buffer[40:56], rows, codes, scales)
+    # Rows 44-45 hold only codes and row 49 only scales: each input on its own
+    # rejects out.
+    assert takes(buffer[44:46], rows, scales)
+    assert not takes(buffer[44:46], rows, codes, scales)
+    assert takes(buffer[49:50], rows, codes)
+    assert not takes(buffer[49:50], rows, codes, scales)
     assert takes(buffer[52:64], rows, codes, scales)
     assert takes(buffer[16:16], rows) and takes(out, rows, codes[:0])
     assert not takes(buffer[16:32, ::2], rows)
