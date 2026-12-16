@@ -25,9 +25,11 @@ from __future__ import annotations
 import pytest
 import torch
 from tokenspeed_kernel.ops.sampling import (
+    DsparkMarkovSampleWorkspace,
     dspark_markov_sample_workspace,
     dspark_markov_softmax,
-    dspark_probs_scatter_and_sample,
+    dspark_probs_sample,
+    dspark_probs_scatter,
 )
 from tokenspeed_kernel.ops.sampling.cuda import (
     fused_topk_topp_available,
@@ -42,6 +44,56 @@ from tokenspeed_kernel.platform import current_platform
 from utils import assert_no_triton_compile
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU")
+
+
+def _scatter_and_sample(
+    probs: torch.Tensor,
+    write_slots: torch.Tensor,
+    draft_probs: torch.Tensor,
+    step: int,
+    seeds: torch.Tensor,
+    base_positions: torch.Tensor,
+    position_delta: int,
+    rng_tag: int,
+    embedding: torch.Tensor,
+    next_tokens_out: torch.Tensor,
+    workspace: DsparkMarkovSampleWorkspace,
+    vocab_size: int,
+    *,
+    gather_next_embed: bool,
+) -> None:
+    """Record one step's laws, then draw the step tokens from them.
+
+    Args:
+        probs: Step probabilities from ``dspark_markov_softmax``.
+        write_slots: Proposal table rows the step records.
+        draft_probs: Proposal table.
+        step: Block step.
+        seeds: Per-row Philox seeds.
+        base_positions: Per-row base positions.
+        position_delta: Step offset of the Philox position.
+        rng_tag: Philox counter namespace tag.
+        embedding: Bigram embedding weights.
+        next_tokens_out: Destination token table.
+        workspace: Workspace the softmax used.
+        vocab_size: Distribution width.
+        gather_next_embed: Whether to prefetch the next step's embeddings.
+    """
+    dspark_probs_scatter(probs, write_slots, draft_probs, step, workspace, vocab_size)
+    dspark_probs_sample(
+        write_slots,
+        draft_probs,
+        step,
+        seeds,
+        base_positions,
+        position_delta,
+        rng_tag,
+        embedding,
+        next_tokens_out,
+        workspace,
+        vocab_size,
+        gather_next_embed=gather_next_embed,
+    )
 
 
 def _philox4x32_10_uniform(seed: int, position: int, tag: int) -> float:
@@ -245,7 +297,7 @@ def test_dspark_markov_softmax_and_scatter_match_reference(
             torch.testing.assert_close(
                 actual_p, expected_probs[-1], atol=2e-6, rtol=2e-6
             )
-        dspark_probs_scatter_and_sample(
+        _scatter_and_sample(
             actual_p,
             write_slots,
             draft_probs,
@@ -328,7 +380,7 @@ def test_dspark_markov_no_triton_recompilation_and_empty_rows():
             write_slots=write_slots,
             draft_probs=draft_probs,
         )
-        dspark_probs_scatter_and_sample(
+        _scatter_and_sample(
             probs,
             write_slots,
             draft_probs,
@@ -370,7 +422,7 @@ def test_dspark_markov_no_triton_recompilation_and_empty_rows():
                     write_slots=write_slots[:rows],
                     draft_probs=draft_probs,
                 )
-                dspark_probs_scatter_and_sample(
+                _scatter_and_sample(
                     probs,
                     write_slots[:rows],
                     draft_probs,
@@ -432,7 +484,7 @@ def test_dspark_markov_scatter_beyond_2gb_and_matches_sample_probs():
             write_slots=write_slots,
             draft_probs=draft_probs,
         )
-        dspark_probs_scatter_and_sample(
+        _scatter_and_sample(
             probs,
             write_slots,
             draft_probs,
@@ -587,7 +639,7 @@ def _filtered_walk(
             in_place_skip=True,
             conditional_body=False,
         )
-        dspark_probs_scatter_and_sample(
+        _scatter_and_sample(
             probs,
             write_slots,
             draft_probs,

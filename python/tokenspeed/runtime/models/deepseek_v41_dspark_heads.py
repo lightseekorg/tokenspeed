@@ -21,7 +21,8 @@ from tokenspeed_kernel.ops.sampling import (
     DsparkMarkovSampleWorkspace,
     dspark_markov_sample_workspace,
     dspark_markov_softmax,
-    dspark_probs_scatter_and_sample,
+    dspark_probs_sample,
+    dspark_probs_scatter,
     topk_topp_filters_any,
 )
 from tokenspeed_kernel.ops.sampling.packed_verify import (
@@ -261,6 +262,18 @@ def dspark_sampled_workspace(
     )
 
 
+def _record_renormalized(
+    renorm: Callable[[], torch.Tensor], record: Callable[[torch.Tensor], None]
+) -> None:
+    """Record one step's proposal laws after their Top-K/Top-P cut.
+
+    Args:
+        renorm: Renormalizes the step's probabilities and returns them.
+        record: Records probabilities in the proposal table for the draw.
+    """
+    record(renorm())
+
+
 def sample_dspark_block_sampled(
     local_base_logits: torch.Tensor,
     bonus_token_ids: torch.Tensor,
@@ -324,6 +337,14 @@ def sample_dspark_block_sampled(
             kernel_ws.top_ps[:rows],
             workspace=workspace.topk_topp_ws,
         )
+        record = partial(
+            dspark_probs_scatter,
+            write_slots=write_slots,
+            draft_probs=draft_probs,
+            step=step,
+            workspace=kernel_ws,
+            vocab_size=vocab_size,
+        )
         if kernel_ws.record_uncut_rows:
             if renorm_active is None:
                 # Step 0 gathered the rows' filters; they hold for the block.
@@ -334,14 +355,12 @@ def sample_dspark_block_sampled(
                     renorm_active,
                     include_greedy=False,
                 )
-            # The fused renorm rewrites only cutting rows, in place, so a CUDA
-            # graph skips its launches for a batch without them.
-            replay_if(renorm_active, renorm)
-            filtered = probs
+            # The softmax recorded every other row with its draw statistics,
+            # so a CUDA graph skips both launches for a batch without cuts.
+            replay_if(renorm_active, partial(_record_renormalized, renorm, record))
         else:
-            filtered = renorm()
-        dspark_probs_scatter_and_sample(
-            filtered,
+            _record_renormalized(renorm, record)
+        dspark_probs_sample(
             write_slots,
             draft_probs,
             step,

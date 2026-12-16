@@ -24,10 +24,12 @@ Each DSpark block step adds a rank-reduced bigram bias ``embedding[prev] @
 projection.T`` to precomputed base logits, normalizes per-request temperature /
 greedy probabilities into static workspace storage, and (after optional
 in-place Top-K/Top-P renormalization) scatters normalized probabilities directly
-into the verifier's slot pool while sampling the step token with
-``Philox4x32-10`` and prefetching the next bigram embedding row. When the
-renorm skips greedy rows and rows that cut nothing, the normalization writes
-those rows straight into the slot pool and the scatter does not copy them.
+into the verifier's slot pool, reducing per-block draw statistics. The step
+draw then samples the step token with ``Philox4x32-10`` from those statistics
+and prefetches the next bigram embedding row. When the renorm skips greedy rows
+and rows that cut nothing, the normalization writes those rows straight into
+the slot pool together with their draw statistics, and the scatter skips them.
+With PDL, every kernel waits for its predecessor before touching memory.
 """
 
 from __future__ import annotations
@@ -39,6 +41,7 @@ from tokenspeed_kernel.ops.sampling._dspark_markov import (
     DsparkMarkovSampleWorkspace,
     dspark_markov_sample_workspace,
 )
+from tokenspeed_kernel.platform import pdl_enabled
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import (
     dense_tensor_format,
@@ -50,7 +53,8 @@ __all__ = [
     "DsparkMarkovSampleWorkspace",
     "dspark_markov_sample_workspace",
     "triton_dspark_markov_softmax",
-    "triton_dspark_probs_scatter_and_sample",
+    "triton_dspark_probs_sample",
+    "triton_dspark_probs_scatter",
 ]
 
 _LOG2E: tl.constexpr = tl.constexpr(1.4426950408889634)
@@ -112,6 +116,35 @@ def _philox4x32_10_uniform(seed, position, rng_tag):
     return (x0 >> 8).to(tl.float32) * (1.0 / 16777216.0)
 
 
+@triton.jit
+def _wait_for_predecessor(enable_pdl: tl.constexpr):
+    """With PDL, wait for the preceding kernel and release the next one.
+
+    Every kernel here calls this before its first global memory access, so
+    an early-launched successor never reads or overwrites live data.
+    """
+    if enable_pdl:
+        tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
+
+
+@triton.jit
+def _store_block_mass(
+    probs, offs, n_mask, vocab_size, mass_sum_ptr, mass_max_ptr, mass_idx_ptr, off
+):
+    """Store one law block's mass, largest value and that value's first index.
+
+    The normalization and the scatter share this reduction, so a recorded
+    block yields the same statistics whichever kernel records it.
+    """
+    blk_mass = tl.sum(tl.where(n_mask, probs, 0.0), axis=0)
+    blk_max = tl.max(tl.where(n_mask, probs, -1.0), axis=0)
+    blk_idx = tl.min(tl.where(n_mask & (probs == blk_max), offs, vocab_size), axis=0)
+    tl.store(mass_sum_ptr + off, blk_mass)
+    tl.store(mass_max_ptr + off, blk_max)
+    tl.store(mass_idx_ptr + off, blk_idx)
+
+
 @triton.jit(
     do_not_specialize=[
         "rows",
@@ -149,7 +182,9 @@ def _dspark_markov_init_kernel(
     embed_row_stride,
     out_embed_row_stride,
     COPY_K: tl.constexpr,
+    enable_pdl: tl.constexpr,
 ):
+    _wait_for_predecessor(enable_pdl)
     row = tl.program_id(0).to(tl.int64)
     if row >= rows:
         return
@@ -202,6 +237,7 @@ def _dspark_markov_stage1_kernel(
     probs_row_stride,
     partial_stride,
     BLOCK_V: tl.constexpr,
+    enable_pdl: tl.constexpr,
 ):
     """Add base logits to bigram bias and compute block softmax statistics.
 
@@ -212,6 +248,7 @@ def _dspark_markov_stage1_kernel(
     reduction outputs: maximum logit, temperature-scaled ``exp2`` sum, and
     lowest-index argmax.
     """
+    _wait_for_predecessor(enable_pdl)
     block_id = tl.program_id(0)
     row = tl.program_id(1).to(tl.int64)
     if row >= rows:
@@ -297,7 +334,9 @@ def _dspark_markov_stage1_triton_dot_kernel(
     SUB_V: tl.constexpr,
     BLOCK_K: tl.constexpr,
     USE_IEEE_DOT: tl.constexpr,
+    enable_pdl: tl.constexpr,
 ):
+    _wait_for_predecessor(enable_pdl)
     block_id = tl.program_id(0)
     row_offs = tl.program_id(1) * ROWS + tl.arange(0, ROWS)
     row_mask = row_offs < rows
@@ -422,6 +461,9 @@ def _dspark_markov_stage2_norm_kernel(
     partial_max_ptr,
     partial_sum_ptr,
     partial_idx_ptr,
+    mass_sum_ptr,
+    mass_max_ptr,
+    mass_idx_ptr,
     step,
     vocab_size,
     num_blocks,
@@ -434,14 +476,17 @@ def _dspark_markov_stage2_norm_kernel(
     BLOCK_P: tl.constexpr,
     max_top_k: tl.constexpr,
     record_uncut: tl.constexpr,
+    enable_pdl: tl.constexpr,
 ):
     """Normalize one block of a step's logits into probabilities.
 
     Reads the logits stage 1 left in ``probs_ptr``. With ``record_uncut``, a
     row the renorm will skip (greedy, or cutting nothing) writes its
-    probabilities straight into ``draft_probs_ptr[write_slot, step]``;
-    every other row overwrites its logits in place.
+    probabilities straight into ``draft_probs_ptr[write_slot, step]`` and
+    its block's draw statistics into the ``mass_*`` arrays; every other row
+    overwrites its logits in place.
     """
+    _wait_for_predecessor(enable_pdl)
     block_id = tl.program_id(0)
     row = tl.program_id(1).to(tl.int64)
     zero64 = tl.zeros((), dtype=tl.int64)
@@ -457,9 +502,11 @@ def _dspark_markov_stage2_norm_kernel(
     n_mask = offs < vocab_size
     src = probs_ptr + row * (zero64 + probs_row_stride) + offs
     dst = src
+    recorded = False
     if record_uncut:
         top_p = tl.load(top_ps_ptr + row)
-        if (top_k == 1) | ((top_k > max_top_k) & (top_p >= 1.0)):
+        recorded = (top_k == 1) | ((top_k > max_top_k) & (top_p >= 1.0))
+        if recorded:
             write_slot = tl.load(
                 write_slots_ptr + row * (zero64 + write_slots_stride)
             ).to(tl.int64)
@@ -476,7 +523,6 @@ def _dspark_markov_stage2_norm_kernel(
             tl.where(p_mask & (p_max == global_max), p_idx, vocab_size), axis=0
         )
         p_out = tl.where(n_mask & (offs == win_idx), 1.0, 0.0).to(tl.float32)
-        tl.store(dst, p_out, mask=n_mask)
     else:
         temp = tl.maximum(tl.load(temps_ptr + row).to(tl.float32), 1.0e-20)
         inv_temp_log2e = _LOG2E / temp
@@ -497,7 +543,18 @@ def _dspark_markov_stage2_norm_kernel(
         p_out = tl.where(
             valid, tl.exp2((logits - global_max) * inv_temp_log2e) / total_sum, 0.0
         )
-        tl.store(dst, p_out, mask=n_mask)
+    tl.store(dst, p_out, mask=n_mask)
+    if recorded:
+        _store_block_mass(
+            p_out,
+            offs,
+            n_mask,
+            vocab_size,
+            mass_sum_ptr,
+            mass_max_ptr,
+            mass_idx_ptr,
+            row * (zero64 + partial_stride) + block_id,
+        )
 
 
 @triton.jit(
@@ -508,7 +565,7 @@ def _dspark_markov_stage2_norm_kernel(
         "draft_probs_slot_stride",
         "draft_probs_step_stride",
         "write_slots_stride",
-        "partial_stride",
+        "mass_stride",
     ],
     do_not_specialize_on_alignment=[
         "probs_ptr",
@@ -522,62 +579,60 @@ def _dspark_scatter_and_mass_kernel(
     draft_probs_ptr,
     top_ks_ptr,
     top_ps_ptr,
-    partial_max_ptr,
-    partial_sum_ptr,
-    partial_idx_ptr,
+    mass_max_ptr,
+    mass_sum_ptr,
+    mass_idx_ptr,
     step,
     vocab_size,
     probs_row_stride,
     draft_probs_slot_stride,
     draft_probs_step_stride,
     write_slots_stride,
-    partial_stride,
+    mass_stride,
     BLOCK_V: tl.constexpr,
     max_top_k: tl.constexpr,
     record_uncut: tl.constexpr,
+    enable_pdl: tl.constexpr,
 ):
-    """Record one block of a step's law and reduce its sampling partials.
+    """Record one block of a step's law and reduce its draw statistics.
 
-    With ``record_uncut``, a row the softmax already recorded (greedy, or
-    cutting nothing) reads its block back from ``draft_probs_ptr`` instead
-    of copying it there again.
+    With ``record_uncut``, a row the normalization already recorded (greedy,
+    or cutting nothing) is left alone: its law and statistics are in place.
     """
+    _wait_for_predecessor(enable_pdl)
     block_id = tl.program_id(0)
     row = tl.program_id(1).to(tl.int64)
     zero64 = tl.zeros((), dtype=tl.int64)
-
-    offs = block_id * BLOCK_V + tl.arange(0, BLOCK_V)
-    n_mask = offs < vocab_size
-    src = probs_ptr + row * (zero64 + probs_row_stride) + offs
-
-    write_slot = tl.load(write_slots_ptr + row * (zero64 + write_slots_stride)).to(
-        tl.int64
-    )
-    dst_base = (
-        draft_probs_ptr
-        + write_slot * (zero64 + draft_probs_slot_stride)
-        + (zero64 + step) * (zero64 + draft_probs_step_stride)
-    )
     if record_uncut:
         top_k = tl.load(top_ks_ptr + row)
         top_p = tl.load(top_ps_ptr + row)
         if (top_k == 1) | ((top_k > max_top_k) & (top_p >= 1.0)):
-            p = tl.load(dst_base + offs, mask=n_mask, other=0.0).to(tl.float32)
-        else:
-            p = tl.load(src, mask=n_mask, other=0.0).to(tl.float32)
-            tl.store(dst_base + offs, p, mask=n_mask)
-    else:
-        p = tl.load(src, mask=n_mask, other=0.0).to(tl.float32)
-        tl.store(dst_base + offs, p, mask=n_mask)
+            return
 
-    blk_mass = tl.sum(tl.where(n_mask, p, 0.0), axis=0)
-    blk_max = tl.max(tl.where(n_mask, p, -1.0), axis=0)
-    blk_idx = tl.min(tl.where(n_mask & (p == blk_max), offs, vocab_size), axis=0)
-
-    out_off = row * (zero64 + partial_stride) + block_id
-    tl.store(partial_sum_ptr + out_off, blk_mass)
-    tl.store(partial_max_ptr + out_off, blk_max)
-    tl.store(partial_idx_ptr + out_off, blk_idx)
+    offs = block_id * BLOCK_V + tl.arange(0, BLOCK_V)
+    n_mask = offs < vocab_size
+    src = probs_ptr + row * (zero64 + probs_row_stride) + offs
+    write_slot = tl.load(write_slots_ptr + row * (zero64 + write_slots_stride)).to(
+        tl.int64
+    )
+    dst = (
+        draft_probs_ptr
+        + write_slot * (zero64 + draft_probs_slot_stride)
+        + (zero64 + step) * (zero64 + draft_probs_step_stride)
+        + offs
+    )
+    p = tl.load(src, mask=n_mask, other=0.0).to(tl.float32)
+    tl.store(dst, p, mask=n_mask)
+    _store_block_mass(
+        p,
+        offs,
+        n_mask,
+        vocab_size,
+        mass_sum_ptr,
+        mass_max_ptr,
+        mass_idx_ptr,
+        row * (zero64 + mass_stride) + block_id,
+    )
 
 
 @triton.jit(
@@ -590,7 +645,7 @@ def _dspark_scatter_and_mass_kernel(
         "draft_probs_slot_stride",
         "draft_probs_step_stride",
         "write_slots_stride",
-        "partial_stride",
+        "mass_stride",
         "seeds_stride",
         "pos_stride",
         "position_delta",
@@ -613,9 +668,9 @@ def _dspark_scatter_and_mass_kernel(
 def _dspark_select_and_embed_kernel(
     draft_probs_ptr,
     write_slots_ptr,
-    partial_max_ptr,
-    partial_sum_ptr,
-    partial_idx_ptr,
+    mass_max_ptr,
+    mass_sum_ptr,
+    mass_idx_ptr,
     seeds_ptr,
     positions_ptr,
     out_tokens_ptr,
@@ -629,7 +684,7 @@ def _dspark_select_and_embed_kernel(
     draft_probs_slot_stride,
     draft_probs_step_stride,
     write_slots_stride,
-    partial_stride,
+    mass_stride,
     seeds_stride,
     pos_stride,
     position_delta,
@@ -642,15 +697,17 @@ def _dspark_select_and_embed_kernel(
     BLOCK_P: tl.constexpr,
     COPY_K: tl.constexpr,
     GATHER_EMBED: tl.constexpr,
+    enable_pdl: tl.constexpr,
 ):
+    _wait_for_predecessor(enable_pdl)
     row = tl.program_id(0).to(tl.int64)
     zero64 = tl.zeros((), dtype=tl.int64)
 
     p = tl.arange(0, BLOCK_P)
     p_mask = p < num_blocks
-    p_base = row * (zero64 + partial_stride) + p
+    p_base = row * (zero64 + mass_stride) + p
 
-    masses = tl.load(partial_sum_ptr + p_base, mask=p_mask, other=0.0)
+    masses = tl.load(mass_sum_ptr + p_base, mask=p_mask, other=0.0)
     total_mass = tl.sum(masses, axis=0)
     cum = tl.cumsum(masses, axis=0)
 
@@ -661,8 +718,8 @@ def _dspark_select_and_embed_kernel(
     coin = _philox4x32_10_uniform(seed, position, rng_tag)
     threshold = coin * total_mass
 
-    p_max = tl.load(partial_max_ptr + p_base, mask=p_mask, other=-1.0)
-    p_idx = tl.load(partial_idx_ptr + p_base, mask=p_mask, other=vocab_size)
+    p_max = tl.load(mass_max_ptr + p_base, mask=p_mask, other=-1.0)
+    p_idx = tl.load(mass_idx_ptr + p_base, mask=p_mask, other=vocab_size)
     g_max = tl.max(p_max, axis=0)
     fallback_tok = tl.min(
         tl.where(p_mask & (p_max == g_max), p_idx, vocab_size), axis=0
@@ -675,7 +732,7 @@ def _dspark_select_and_embed_kernel(
         before = tl.sum(tl.where(p == blk, cum - masses, 0.0), axis=0)
         offs = blk * BLOCK_V + tl.arange(0, BLOCK_V)
         in_blk = offs < vocab_size
-        # The scatter leaves every row's final law in the proposal table.
+        # The proposal table holds every row's final law by now.
         write_slot = tl.load(write_slots_ptr + row * (zero64 + write_slots_stride)).to(
             tl.int64
         )
@@ -713,6 +770,17 @@ def _dspark_select_and_embed_kernel(
             tl.store(dst_base + k_offs, vals, mask=k_mask)
 
 
+def _pdl_launch_options() -> tuple[bool, dict[str, bool]]:
+    """Return the ``enable_pdl`` constexpr and launch options for this process.
+
+    Returns:
+        ``(enable_pdl, launch_options)``: whether kernels launch with PDL, and
+        the keyword arguments that request it from the Triton launcher.
+    """
+    enable_pdl = pdl_enabled()
+    return enable_pdl, ({"launch_pdl": True} if enable_pdl else {})
+
+
 @register_kernel(
     "sampling",
     "dspark_markov_softmax",
@@ -744,7 +812,8 @@ def triton_dspark_markov_softmax(
     """Add the Markov bias to ``base_logits[:, step]`` and normalize each row.
 
     Rows land in ``workspace.probs``; with ``workspace.record_uncut_rows``, a
-    row the renorm skips lands in ``draft_probs[write_slots, step]`` instead.
+    row the renorm skips lands in ``draft_probs[write_slots, step]`` instead,
+    with its draw statistics in the workspace ``mass_*`` arrays.
     """
     if base_logits.ndim != 3 or base_logits.stride(2) != 1:
         raise ValueError("base_logits must be a 3D tensor with contiguous vocab axis")
@@ -772,6 +841,8 @@ def triton_dspark_markov_softmax(
         or workspace.probs.shape[0] < rows
     ):
         raise ValueError("DsparkMarkovSampleWorkspace does not cover this batch")
+    if workspace.mass_sum.stride(0) != workspace.partial_max.stride(0):
+        raise ValueError("workspace mass and partial arrays must share a row stride")
     if rows == 0:
         return workspace.probs[:0]
     if (
@@ -781,6 +852,7 @@ def triton_dspark_markov_softmax(
     ):
         raise ValueError("slots, anchor_ids and write_slots must have shape (rows,)")
 
+    enable_pdl, launch_options = _pdl_launch_options()
     num_blocks = triton.cdiv(vocab_size, workspace.block_size_v)
     if prepare_step_inputs:
         _dspark_markov_init_kernel[(rows,)](
@@ -804,6 +876,8 @@ def triton_dspark_markov_softmax(
             embedding.stride(0),
             workspace.markov_embed.stride(0),
             COPY_K=_COPY_K,
+            enable_pdl=enable_pdl,
+            **launch_options,
         )
 
     if (
@@ -832,7 +906,9 @@ def triton_dspark_markov_softmax(
             workspace.probs.stride(0),
             workspace.partial_max.stride(0),
             BLOCK_V=workspace.block_size_v,
+            enable_pdl=enable_pdl,
             num_warps=4,
+            **launch_options,
         )
     else:
         use_ieee_dot = embedding.dtype == torch.float32
@@ -862,7 +938,9 @@ def triton_dspark_markov_softmax(
             SUB_V=_SUB_V,
             BLOCK_K=_BLOCK_K,
             USE_IEEE_DOT=use_ieee_dot,
+            enable_pdl=enable_pdl,
             num_warps=4,
+            **launch_options,
         )
 
     _dspark_markov_stage2_norm_kernel[(num_blocks, rows)](
@@ -875,6 +953,9 @@ def triton_dspark_markov_softmax(
         workspace.partial_max,
         workspace.partial_sum,
         workspace.partial_idx,
+        workspace.mass_sum,
+        workspace.mass_max,
+        workspace.mass_idx,
         step,
         vocab_size,
         num_blocks,
@@ -887,21 +968,86 @@ def triton_dspark_markov_softmax(
         BLOCK_P=workspace.block_p,
         max_top_k=FUSED_TOPK_TOPP_MAX_K,
         record_uncut=workspace.record_uncut_rows,
+        enable_pdl=enable_pdl,
         num_warps=4,
+        **launch_options,
     )
     return workspace.probs[:rows]
 
 
 @register_kernel(
     "sampling",
-    "dspark_probs_scatter_and_sample",
-    name="triton_dspark_probs_scatter_and_sample",
+    "dspark_probs_scatter",
+    name="triton_dspark_probs_scatter",
     solution="triton",
     signatures=frozenset({format_signature(probs=dense_tensor_format(torch.float32))}),
     priority=Priority.PORTABLE,
 )
-def triton_dspark_probs_scatter_and_sample(
+def triton_dspark_probs_scatter(
     probs: torch.Tensor,
+    write_slots: torch.Tensor,
+    draft_probs: torch.Tensor,
+    step: int,
+    workspace: DsparkMarkovSampleWorkspace,
+    vocab_size: int,
+) -> None:
+    """Record each step law in ``draft_probs`` and reduce its draw statistics.
+
+    Rows the softmax already recorded (see ``record_uncut_rows``) are left
+    alone.
+    """
+    if probs.ndim != 2 or probs.dtype != torch.float32 or probs.stride(1) != 1:
+        raise ValueError("probs must be 2D FP32 with contiguous vocabulary axis")
+    rows, width = probs.shape
+    if width != vocab_size:
+        raise ValueError(f"probs width {width} must equal vocab_size {vocab_size}")
+    _validate_draft_probs(draft_probs, step, vocab_size)
+    if rows == 0:
+        return
+    if write_slots.shape != (rows,):
+        raise ValueError("write_slots must have shape (rows,)")
+    if workspace.probs.shape[0] < rows:
+        raise ValueError("DsparkMarkovSampleWorkspace does not cover this batch")
+
+    enable_pdl, launch_options = _pdl_launch_options()
+    _dspark_scatter_and_mass_kernel[
+        (triton.cdiv(vocab_size, workspace.block_size_v), rows)
+    ](
+        probs,
+        write_slots,
+        draft_probs,
+        workspace.top_ks,
+        workspace.top_ps,
+        workspace.mass_max,
+        workspace.mass_sum,
+        workspace.mass_idx,
+        step,
+        vocab_size,
+        probs.stride(0),
+        draft_probs.stride(0),
+        draft_probs.stride(1),
+        write_slots.stride(0),
+        workspace.mass_sum.stride(0),
+        BLOCK_V=workspace.block_size_v,
+        max_top_k=FUSED_TOPK_TOPP_MAX_K,
+        record_uncut=workspace.record_uncut_rows,
+        enable_pdl=enable_pdl,
+        num_warps=4,
+        **launch_options,
+    )
+
+
+@register_kernel(
+    "sampling",
+    "dspark_probs_sample",
+    name="triton_dspark_probs_sample",
+    solution="triton",
+    signatures=frozenset(
+        {format_signature(draft_probs=dense_tensor_format(torch.float32))}
+    ),
+    priority=Priority.PORTABLE,
+)
+def triton_dspark_probs_sample(
     write_slots: torch.Tensor,
     draft_probs: torch.Tensor,
     step: int,
@@ -916,17 +1062,13 @@ def triton_dspark_probs_scatter_and_sample(
     *,
     gather_next_embed: bool,
 ) -> None:
-    """Record each step law in ``draft_probs`` and sample the step tokens.
+    """Sample each row's step token from its recorded law.
 
-    Rows the softmax already recorded (see ``record_uncut_rows``) are read
-    back from ``draft_probs`` rather than copied from ``probs``.
+    Reads the draw statistics the softmax or the scatter reduced and the law
+    in ``draft_probs[write_slots, step]``.
     """
-    if probs.ndim != 2 or probs.dtype != torch.float32 or probs.stride(1) != 1:
-        raise ValueError("probs must be 2D FP32 with contiguous vocabulary axis")
-    rows, width = probs.shape
-    if width != vocab_size:
-        raise ValueError(f"probs width {width} must equal vocab_size {vocab_size}")
     _validate_draft_probs(draft_probs, step, vocab_size)
+    rows = write_slots.shape[0]
     if rows == 0:
         return
     if (
@@ -948,36 +1090,16 @@ def triton_dspark_probs_scatter_and_sample(
     rank = embedding.shape[1]
     if workspace.rank != rank or workspace.markov_embed.dtype != embedding.dtype:
         raise ValueError("workspace embedding shape/dtype mismatch")
+    if workspace.vocab_size != vocab_size or workspace.mass_sum.shape[0] < rows:
+        raise ValueError("DsparkMarkovSampleWorkspace does not cover this batch")
 
-    num_blocks = triton.cdiv(vocab_size, workspace.block_size_v)
-    _dspark_scatter_and_mass_kernel[(num_blocks, rows)](
-        probs,
-        write_slots,
-        draft_probs,
-        workspace.top_ks,
-        workspace.top_ps,
-        workspace.partial_max,
-        workspace.partial_sum,
-        workspace.partial_idx,
-        step,
-        vocab_size,
-        probs.stride(0),
-        draft_probs.stride(0),
-        draft_probs.stride(1),
-        write_slots.stride(0),
-        workspace.partial_max.stride(0),
-        BLOCK_V=workspace.block_size_v,
-        max_top_k=FUSED_TOPK_TOPP_MAX_K,
-        record_uncut=workspace.record_uncut_rows,
-        num_warps=4,
-    )
-
+    enable_pdl, launch_options = _pdl_launch_options()
     _dspark_select_and_embed_kernel[(rows,)](
         draft_probs,
         write_slots,
-        workspace.partial_max,
-        workspace.partial_sum,
-        workspace.partial_idx,
+        workspace.mass_max,
+        workspace.mass_sum,
+        workspace.mass_idx,
         seeds,
         base_positions,
         next_tokens_out,
@@ -987,11 +1109,11 @@ def triton_dspark_probs_scatter_and_sample(
         vocab_size,
         embedding.shape[0],
         rank,
-        num_blocks,
+        triton.cdiv(vocab_size, workspace.block_size_v),
         draft_probs.stride(0),
         draft_probs.stride(1),
         write_slots.stride(0),
-        workspace.partial_max.stride(0),
+        workspace.mass_sum.stride(0),
         seeds.stride(0),
         base_positions.stride(0),
         position_delta,
@@ -1004,5 +1126,7 @@ def triton_dspark_probs_scatter_and_sample(
         BLOCK_P=workspace.block_p,
         COPY_K=_COPY_K,
         GATHER_EMBED=gather_next_embed,
+        enable_pdl=enable_pdl,
         num_warps=4,
+        **launch_options,
     )

@@ -68,7 +68,8 @@ __all__ = [
     "argmax",
     "dspark_markov_sample_workspace",
     "dspark_markov_softmax",
-    "dspark_probs_scatter_and_sample",
+    "dspark_probs_sample",
+    "dspark_probs_scatter",
     "eagle4_candidate_supports",
     "eagle4_candidate_tail",
     "eagle4_shard_topk",
@@ -900,8 +901,9 @@ def dspark_markov_softmax(
         Normalized ``[rows, vocab_size]`` FP32 probabilities inside
         ``workspace.probs[:rows]``. Under ``workspace.record_uncut_rows``, a
         greedy row or a row that cuts nothing is written to
-        ``draft_probs[write_slots, step]`` instead, and its row of the
-        returned view is left unspecified.
+        ``draft_probs[write_slots, step]`` instead, with its draw statistics
+        in the workspace ``mass_*`` arrays, and its row of the returned view
+        is left unspecified.
     """
     kernel = select_kernel(
         "sampling",
@@ -927,8 +929,43 @@ def dspark_markov_softmax(
     )
 
 
-def dspark_probs_scatter_and_sample(
+def dspark_probs_scatter(
     probs: _torch.Tensor,
+    write_slots: _torch.Tensor,
+    draft_probs: _torch.Tensor,
+    step: int,
+    workspace: DsparkMarkovSampleWorkspace,
+    vocab_size: int,
+) -> None:
+    """Record DSpark Markov proposal laws in ``draft_probs`` for the draw.
+
+    Each recorded row's per-block draw statistics land in the workspace
+    ``mass_*`` arrays, which :func:`dspark_probs_sample` reads.
+
+    Args:
+        probs: ``[rows, vocab_size]`` normalized FP32 probabilities. Under
+            ``workspace.record_uncut_rows``, rows that
+            :func:`dspark_markov_softmax` recorded directly, with their draw
+            statistics, are skipped and their rows of ``probs`` are ignored.
+        write_slots: ``[rows]`` target pool rows in ``draft_probs``.
+        draft_probs: ``[pool_rows, width, >= vocab_size]`` verifier proposal table.
+        step: Block step column written in ``draft_probs``.
+        workspace: Static batch-sized workspace holding the ``mass_*`` arrays.
+        vocab_size: Normalized distribution width.
+
+    Returns:
+        None. Updates ``draft_probs`` and the workspace ``mass_*`` arrays in
+        place.
+    """
+    kernel = select_kernel(
+        "sampling",
+        "dspark_probs_scatter",
+        format_signature(probs=dense_tensor_format(probs.dtype)),
+    )
+    kernel(probs, write_slots, draft_probs, step, workspace, vocab_size)
+
+
+def dspark_probs_sample(
     write_slots: _torch.Tensor,
     draft_probs: _torch.Tensor,
     step: int,
@@ -943,39 +980,40 @@ def dspark_probs_scatter_and_sample(
     *,
     gather_next_embed: bool,
 ) -> None:
-    """Record proposal laws in ``draft_probs`` and draw one DSpark Markov token.
+    """Draw one DSpark Markov token per row from its recorded law.
+
+    Every row's law must be in ``draft_probs[write_slots, step]`` and its
+    draw statistics in the workspace ``mass_*`` arrays, as
+    :func:`dspark_markov_softmax` and :func:`dspark_probs_scatter` leave
+    them.
 
     Args:
-        probs: ``[rows, vocab_size]`` normalized FP32 probabilities. Under
-            ``workspace.record_uncut_rows``, rows that
-            :func:`dspark_markov_softmax` recorded directly are read from
-            ``draft_probs`` and their rows of ``probs`` are ignored.
-        write_slots: ``[rows]`` target pool rows in ``draft_probs``.
+        write_slots: ``[rows]`` pool rows of ``draft_probs`` to draw from.
         draft_probs: ``[pool_rows, width, >= vocab_size]`` verifier proposal table.
-        step: Block step column written in ``draft_probs`` and ``next_tokens_out``.
+        step: Block step column read in ``draft_probs`` and written in
+            ``next_tokens_out``.
         seeds: ``[rows]`` int64 Philox seeds.
         base_positions: ``[rows]`` int64 per-row base positions.
         position_delta: Additive step offset applied modulo ``2**64``.
         rng_tag: Philox counter namespace tag.
         embedding: ``[embed_vocab, rank]`` bigram embedding weights.
         next_tokens_out: ``[rows, > step]`` int32 destination token table.
-        workspace: Static batch-sized workspace holding partial buffers and
-            ``markov_embed``.
+        workspace: Static batch-sized workspace holding the ``mass_*`` arrays
+            and ``markov_embed``.
         vocab_size: Normalized distribution width.
         gather_next_embed: Whether to prefetch sampled tokens' embeddings into
             ``workspace.markov_embed`` for ``step + 1``.
 
     Returns:
-        None. Updates ``draft_probs``, ``next_tokens_out``, and optionally
+        None. Updates ``next_tokens_out`` and optionally
         ``workspace.markov_embed`` in place.
     """
     kernel = select_kernel(
         "sampling",
-        "dspark_probs_scatter_and_sample",
-        format_signature(probs=dense_tensor_format(probs.dtype)),
+        "dspark_probs_sample",
+        format_signature(draft_probs=dense_tensor_format(draft_probs.dtype)),
     )
     kernel(
-        probs,
         write_slots,
         draft_probs,
         step,
