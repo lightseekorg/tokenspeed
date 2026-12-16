@@ -122,6 +122,10 @@ pub struct ForwardResult {
     /// Those rows' top-k alternatives (values and ids per row, most likely
     /// first), when the plan asked for them.
     pub input_top_logprobs: Option<TopLogprobs>,
+    /// The logprobs of the token ids the plan named for those rows
+    /// (`InputLogprobPlan::token_ids`), flat in row then id order; `None`
+    /// when it named none.
+    pub input_token_ids_logprobs: Option<Vec<f64>>,
     /// The top-k alternatives of each prefill row's sampled token, in
     /// prefill output order, when the forward asked for them.
     pub output_top_logprobs: Option<TopLogprobs>,
@@ -133,7 +137,8 @@ pub use ts_wire::output::TopLogprobs;
 
 /// Which prompt rows of one forward need their next-token logprob
 /// (`InputLogprobPlan`): one triple per extend row, so the plan stays
-/// O(rows) whatever the prompt length.
+/// O(rows) whatever the prompt length. Only a plan with token id lists is
+/// larger: it adds one count per gathered row and the ids themselves.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InputLogprobPlan {
     /// Per extend row, the flat input-row index of its first gathered row.
@@ -145,6 +150,12 @@ pub struct InputLogprobPlan {
     /// Alternatives every gathered row also returns: the most any planned
     /// request asks for.
     pub top_k: usize,
+    /// Per gathered row, how many of its request's own token ids it also
+    /// scores (`token_ids_logprob_rows`); empty when no planned request has
+    /// such lists, so an ordinary plan stays O(extend rows).
+    pub token_id_counts: Vec<i64>,
+    /// Those token ids, concatenated in row order.
+    pub token_ids: Vec<i32>,
 }
 
 /// The logprobs a forward computes beyond its sampled tokens'.
@@ -216,8 +227,10 @@ impl ForwardResult {
             serving_compiles: None,
             grammar_terminated_at,
             input_token_logprobs,
-            // A pipeline computes no alternatives: the ingress refuses them.
+            // A pipeline computes no alternatives and no token id logprobs:
+            // the ingress refuses them.
             input_top_logprobs: None,
+            input_token_ids_logprobs: None,
             output_top_logprobs: None,
             full_vocab_topk: None,
         })
@@ -1634,8 +1647,11 @@ impl OutputProcessor {
             counts: Vec::with_capacity(batch.num_extends),
             position_starts: Vec::with_capacity(batch.num_extends),
             top_k: 0,
+            token_id_counts: Vec::new(),
+            token_ids: Vec::new(),
         };
         let mut row_offset = 0i64;
+        let mut planned = 0usize;
         for i in 0..batch.num_extends {
             let state = self.states.get(&batch.request_ids[i]);
             let chunk_start = i64::from(batch.extend_prefix_lens[i]);
@@ -1650,12 +1666,27 @@ impl OutputProcessor {
                 if state.wants_input_logprobs() && !state.input_logprobs_finalized() && lo < hi {
                     row = (row_offset + lo - chunk_start, hi - lo, lo);
                     input.top_k = input.top_k.max(state.top_logprobs_num);
+                    if let Some(rows) = &state.token_ids_logprob_rows {
+                        // The rows planned before this request ask for none.
+                        input.token_id_counts.resize(planned, 0);
+                        // One list per position from the start (the ingress
+                        // checked their number), so `[lo, hi)` is in range.
+                        let first = (lo - state.logprob_start_len) as usize;
+                        for ids in &rows[first..first + (hi - lo) as usize] {
+                            input.token_id_counts.push(ids.len() as i64);
+                            input.token_ids.extend_from_slice(ids);
+                        }
+                    }
                 }
             }
             input.row_starts.push(row.0);
             input.counts.push(row.1);
             input.position_starts.push(row.2);
             row_offset += chunk_len;
+            planned += row.1 as usize;
+        }
+        if !input.token_id_counts.is_empty() {
+            input.token_id_counts.resize(planned, 0);
         }
         if input.counts.iter().any(|&count| count > 0) {
             plan.input = Some(input);
@@ -1672,6 +1703,20 @@ impl OutputProcessor {
         plan: &InputLogprobPlan,
         result: &ForwardResult,
     ) -> Result<(), CommitError> {
+        // Checked before the early return below: token id logprobs the plan
+        // asked for and the forward did not return are an engine error.
+        let id_values = result
+            .input_token_ids_logprobs
+            .as_deref()
+            .unwrap_or_default();
+        let ids_planned = plan.token_id_counts.iter().sum::<i64>() as usize;
+        if id_values.len() != ids_planned {
+            return Err(CommitError::Shape {
+                rows: ids_planned,
+                column: "input_token_ids_logprobs",
+                found: id_values.len(),
+            });
+        }
         let Some(values) = &result.input_token_logprobs else {
             return Ok(());
         };
@@ -1683,12 +1728,15 @@ impl OutputProcessor {
                 found: values.len(),
             });
         }
-        let mut cursor = 0usize;
+        let (mut cursor, mut id_cursor) = (0usize, 0usize);
         for (i, &count) in plan.counts.iter().enumerate() {
             let count = count as usize;
             if count == 0 {
                 continue;
             }
+            // `None` for a plan without token ids.
+            let id_counts = plan.token_id_counts.get(cursor..cursor + count);
+            let ids_len = id_counts.map_or(0, |counts| counts.iter().sum::<i64>() as usize);
             let rid = &batch.request_ids[i];
             if let Some(state) = self.states.get_mut(rid) {
                 if state.input_logprob_rows.is_some() {
@@ -1698,11 +1746,14 @@ impl OutputProcessor {
                             window_ref(ids, cursor, count),
                         )
                     });
+                    let token_ids = id_counts
+                        .map(|counts| (counts, &id_values[id_cursor..id_cursor + ids_len]));
                     state
                         .record_input_logprobs(
                             plan.position_starts[i],
                             &values[cursor..cursor + count],
                             top,
+                            token_ids,
                         )
                         .map_err(|detail| CommitError::InputLogprobs {
                             rid: rid.clone(),
@@ -1711,6 +1762,8 @@ impl OutputProcessor {
                 }
             }
             cursor += count;
+            // A removed request's slice is consumed too.
+            id_cursor += ids_len;
         }
         Ok(())
     }
@@ -2663,6 +2716,7 @@ mod tests {
             grammar_terminated_at: None,
             input_token_logprobs: None,
             input_top_logprobs: None,
+            input_token_ids_logprobs: None,
             output_top_logprobs: None,
             full_vocab_topk: None,
         }
@@ -2708,7 +2762,9 @@ mod tests {
             .collect()
     }
 
-    /// A request scoring its prompt from `start`, with `top_k` alternatives.
+    /// A request scoring its prompt from `start`, with `top_k` alternatives
+    /// and, with `rows`, the logprobs of its own token ids per scored
+    /// position.
     fn register_scored(
         p: &mut OutputProcessor,
         rid: &str,
@@ -2716,14 +2772,27 @@ mod tests {
         start: i64,
         top_k: usize,
         computes_prompt_logprobs: bool,
+        rows: Option<Vec<Vec<i32>>>,
     ) {
         let mut state = RequestState::new(prompt, 4, BTreeSet::new(), true, None, true);
+        state.token_ids_logprob_rows = rows;
         state.set_logprobs(crate::request::LogprobRequest {
             start,
             top_logprobs_num: top_k,
             computes_prompt_logprobs,
         });
         register_state(p, rid.to_owned(), state);
+    }
+
+    /// `register_scored` for a request that asks for the logprobs of `rows`.
+    fn register_token_ids(
+        p: &mut OutputProcessor,
+        rid: &str,
+        prompt: Vec<i32>,
+        start: i64,
+        rows: Vec<Vec<i32>>,
+    ) {
+        register_scored(p, rid, prompt, start, 0, true, Some(rows));
     }
 
     fn register_full_vocab(p: &mut OutputProcessor, max_new: i64, stop: &[i32]) {
@@ -2939,7 +3008,8 @@ mod tests {
     }
 
     /// The forward result of a plan's rows: each row's logprob is
-    /// `-position`, its alternatives `k` values below it with ids from 100.
+    /// `-position`, its alternatives `k` values below it with ids from 100,
+    /// and each token id the plan names scores `-(1000 * position + id)`.
     fn scored(plan: &InputLogprobPlan, tokens: &[i32]) -> ForwardResult {
         let positions: Vec<i64> = plan
             .counts
@@ -2953,9 +3023,19 @@ mod tests {
                 (0..plan.top_k).map(|r| 100 + r as i32).collect(),
             )
         };
+        let id_positions = positions
+            .iter()
+            .zip(&plan.token_id_counts)
+            .flat_map(|(&p, &count)| std::iter::repeat_n(p, count as usize));
+        let id_values: Vec<f64> = id_positions
+            .zip(&plan.token_ids)
+            .map(|(p, &id)| -(1000 * p + i64::from(id)) as f64)
+            .collect();
         ForwardResult {
             input_token_logprobs: Some(positions.iter().map(|&p| -(p as f64)).collect()),
             input_top_logprobs: (plan.top_k > 0).then(|| positions.iter().map(top).unzip()),
+            // A forward whose rows name no id returns no such column.
+            input_token_ids_logprobs: (!id_values.is_empty()).then_some(id_values),
             ..result(tokens, &vec![1; tokens.len()])
         }
     }
@@ -4228,7 +4308,7 @@ mod tests {
     #[test]
     fn prompt_logprobs_accumulate_over_chunks_and_ship_once() {
         let mut p = processor(None);
-        register_scored(&mut p, "r", vec![5, 6, 7, 8, 9, 10], 1, 0, true);
+        register_scored(&mut p, "r", vec![5, 6, 7, 8, 9, 10], 1, 0, true, None);
         // A shorter chunk ending at logprob_start_len needs no DP scoring.
         assert!(p.logprob_plan(&batch(&[("r", 1, 0, 6)], 1)).input.is_none());
         // Two chunks, [0, 3) then [3, 6); positions 1..5 are scored.
@@ -4271,7 +4351,13 @@ mod tests {
     #[test]
     fn a_re_prefill_overwrites_the_same_prompt_positions() {
         let mut p = processor(None);
-        register_scored(&mut p, "r", vec![5, 6, 7, 8], 0, 0, true);
+        register_token_ids(
+            &mut p,
+            "r",
+            vec![5, 6, 7, 8],
+            0,
+            vec![vec![6], vec![], vec![8]],
+        );
         let chunk = batch(&[("r", 2, 0, 4)], 1);
         let plan = p.logprob_plan(&chunk).input.unwrap();
         p.commit(&chunk, Some(&plan), &scored(&plan, &[0])).unwrap();
@@ -4279,20 +4365,30 @@ mod tests {
         // the positions they score, not after the earlier ones.
         let plan = p.logprob_plan(&chunk).input.unwrap();
         assert_eq!(plan.position_starts, [0]);
-        p.commit(&chunk, Some(&plan), &scored(&plan, &[0])).unwrap();
+        let mut again = scored(&plan, &[0]);
+        again.input_token_ids_logprobs = Some(vec![-0.5]);
+        p.commit(&chunk, Some(&plan), &again).unwrap();
         let last = batch(&[("r", 2, 2, 4)], 1);
         let plan = p.logprob_plan(&last).input.unwrap();
         let c = p.commit(&last, Some(&plan), &scored(&plan, &[9])).unwrap();
+        let logprobs = c.outputs[0].input_logprobs.as_ref().unwrap();
+        assert_eq!(logprobs.values, [None, Some(0.0), Some(-1.0), Some(-2.0)]);
         assert_eq!(
-            c.outputs[0].input_logprobs.as_ref().unwrap().values,
-            [None, Some(0.0), Some(-1.0), Some(-2.0)]
+            logprobs.token_ids,
+            Some(vec![None, Some(vec![-0.5]), None, Some(vec![-2008.0])])
         );
     }
 
     #[test]
     fn replay_after_sending_prompt_logprobs_does_not_regather_or_resend_them() {
         let mut p = processor(None);
-        register_scored(&mut p, "r", vec![5, 6, 7, 8], 0, 0, true);
+        register_token_ids(
+            &mut p,
+            "r",
+            vec![5, 6, 7, 8],
+            0,
+            vec![vec![6], vec![], vec![]],
+        );
         let prompt = batch(&[("r", 4, 0, 4)], 1);
         let plan = p.logprob_plan(&prompt).input.unwrap();
         let first = p
@@ -4301,6 +4397,10 @@ mod tests {
         assert_eq!(
             first.outputs[0].input_logprobs.as_ref().unwrap().ids,
             [5, 6, 7, 8]
+        );
+        assert_eq!(
+            first.outputs[0].input_logprobs.as_ref().unwrap().token_ids,
+            Some(vec![None, Some(vec![-6.0]), None, None])
         );
         assert!(p.state("r").unwrap().input_logprobs.is_none());
         assert!(p.state("r").unwrap().input_logprobs_finalized());
@@ -4321,7 +4421,7 @@ mod tests {
     #[test]
     fn a_gap_in_the_prompt_logprobs_is_an_engine_error() {
         let mut p = processor(None);
-        register_scored(&mut p, "r", vec![5, 6, 7, 8], 0, 0, true);
+        register_scored(&mut p, "r", vec![5, 6, 7, 8], 0, 0, true, None);
         // The whole prompt in one forward whose plan gathered no rows.
         assert!(matches!(
             p.commit(&batch(&[("r", 4, 0, 4)], 1), None, &result(&[9], &[1])),
@@ -4330,9 +4430,111 @@ mod tests {
     }
 
     #[test]
+    fn token_id_logprobs_ride_the_prompt_rows_over_chunks() {
+        let mut p = processor(None);
+        register_token_ids(&mut p, "a", vec![5, 6, 7], 0, vec![vec![6, 1], vec![7]]);
+        register_token_ids(
+            &mut p,
+            "b",
+            vec![5, 6, 7, 8, 9],
+            0,
+            vec![vec![], vec![9, 9, 2], vec![], vec![]],
+        );
+        // "a" whole and the first chunk of "b": each gathered row names its
+        // own number of ids, in the request's order, repeats included.
+        let first = batch(&[("a", 3, 0, 3), ("b", 2, 0, 5)], 2);
+        let plan = p.logprob_plan(&first).input.unwrap();
+        assert_eq!(plan.counts, [2, 2]);
+        assert_eq!(plan.token_id_counts, [2, 1, 0, 3]);
+        assert_eq!(plan.token_ids, [6, 1, 7, 9, 9, 2]);
+        // "a" ends while the forward is in flight: its values are skipped,
+        // so "b" still reads its own.
+        p.states.remove("a");
+        p.commit(&first, Some(&plan), &scored(&plan, &[0, 0]))
+            .unwrap();
+        // The last chunk of "b" names no id at all: the plan keeps the
+        // per-row counts and the forward returns no such column.
+        let last = batch(&[("b", 3, 2, 5)], 1);
+        let plan = p.logprob_plan(&last).input.unwrap();
+        assert_eq!(
+            (plan.token_id_counts.as_slice(), plan.token_ids.len()),
+            (&[0, 0][..], 0)
+        );
+        let forward = scored(&plan, &[0]);
+        assert!(forward.input_token_ids_logprobs.is_none());
+        let c = p.commit(&last, Some(&plan), &forward).unwrap();
+        assert_eq!(
+            c.outputs[0].input_logprobs.as_ref().unwrap().token_ids,
+            Some(vec![
+                None,
+                None,
+                Some(vec![-1009.0, -1009.0, -1002.0]),
+                None,
+                None
+            ])
+        );
+        // The lists are dropped with their last use.
+        assert!(p.state("b").unwrap().token_ids_logprob_rows.is_none());
+
+        // Only empty lists, and no list at all for a start at the last
+        // position: one `None` per returned position. A neighbour without
+        // lists returns none.
+        register_token_ids(&mut p, "c", vec![5, 6, 7], 0, vec![vec![], vec![]]);
+        register_token_ids(&mut p, "d", vec![5, 6, 7], 2, vec![]);
+        register_scored(&mut p, "e", vec![5, 6, 7], 0, 0, true, None);
+        let whole = batch(&[("c", 3, 0, 3), ("d", 3, 0, 3), ("e", 3, 0, 3)], 3);
+        let plan = p.logprob_plan(&whole).input.unwrap();
+        assert_eq!(plan.token_id_counts, [0, 0, 0, 0]);
+        let c = p
+            .commit(&whole, Some(&plan), &scored(&plan, &[0, 0, 0]))
+            .unwrap();
+        let token_ids = |i: usize| {
+            c.outputs[i]
+                .input_logprobs
+                .as_ref()
+                .unwrap()
+                .token_ids
+                .clone()
+        };
+        assert_eq!(token_ids(0), Some(vec![None, None, None]));
+        assert_eq!(token_ids(1), Some(vec![None]));
+        assert_eq!(token_ids(2), None);
+    }
+
+    #[test]
+    fn missing_token_id_logprobs_are_an_engine_error() {
+        let mut p = processor(None);
+        register_token_ids(&mut p, "r", vec![5, 6, 7], 0, vec![vec![6], vec![7, 1]]);
+        let prompt = batch(&[("r", 3, 0, 3)], 1);
+        let plan = p.logprob_plan(&prompt).input.unwrap();
+        // The forward returned none (with the prompt logprobs or without
+        // them), or fewer than the plan named.
+        for (scalar, values) in [(true, None), (false, None), (true, Some(vec![-1.0, -2.0]))] {
+            let mut forward = scored(&plan, &[9]);
+            if !scalar {
+                forward.input_token_logprobs = None;
+            }
+            forward.input_token_ids_logprobs = values;
+            assert!(matches!(
+                p.commit(&prompt, Some(&plan), &forward),
+                Err(CommitError::Shape {
+                    column: "input_token_ids_logprobs",
+                    ..
+                })
+            ));
+        }
+        // The request lost its value slots: never a reply without them.
+        p.states.get_mut("r").unwrap().input_token_ids_logprob_rows = None;
+        assert!(matches!(
+            p.commit(&prompt, Some(&plan), &scored(&plan, &[9])),
+            Err(CommitError::InputLogprobs { .. })
+        ));
+    }
+
+    #[test]
     fn top_k_alternatives_ride_the_prompt_rows_and_the_sampled_token() {
         let mut p = processor(None);
-        register_scored(&mut p, "r", vec![5, 6, 7], 0, 2, true);
+        register_scored(&mut p, "r", vec![5, 6, 7], 0, 2, true, None);
         let prompt = batch(&[("r", 3, 0, 3)], 1);
         let plan = p.logprob_plan(&prompt);
         assert_eq!(plan.sampled_top_k, 2);
@@ -4375,7 +4577,7 @@ mod tests {
             true,
             None,
         );
-        register_scored(&mut p, "r", vec![5, 6, 7], 0, 0, false);
+        register_scored(&mut p, "r", vec![5, 6, 7], 0, 0, false, None);
         assert!(!p.state("r").unwrap().wants_input_logprobs());
         p.remote_prefill_done(
             "r",
@@ -4411,7 +4613,7 @@ mod tests {
             true,
             None,
         );
-        register_scored(&mut p, "r", vec![5, 6, 7], 0, 0, false);
+        register_scored(&mut p, "r", vec![5, 6, 7], 0, 0, false, None);
         // The prefill node sends the first token's logprob, but no cumulative
         // probability.
         p.remote_prefill_done(
@@ -4466,7 +4668,7 @@ mod tests {
             true,
             None,
         );
-        register_scored(&mut p, "r", vec![5, 6, 7], 0, 0, true);
+        register_scored(&mut p, "r", vec![5, 6, 7], 0, 0, true, None);
         let prompt = batch(&[("r", 3, 0, 3)], 1);
         let plan = p.logprob_plan(&prompt).input.unwrap();
         let c = p
@@ -5128,6 +5330,7 @@ mod tests {
     fn zero_budget_returns_prompt_scores_without_emitting_the_sample() {
         let mut p = processor(None);
         let mut state = RequestState::new(vec![5, 6, 7], 0, BTreeSet::new(), true, None, true);
+        state.token_ids_logprob_rows = Some(vec![vec![6], vec![7, 6]]);
         state.set_logprobs(crate::request::LogprobRequest {
             start: 0,
             top_logprobs_num: 0,
@@ -5145,6 +5348,10 @@ mod tests {
         let scores = output.input_logprobs.as_ref().unwrap();
         assert_eq!(scores.ids, [5, 6, 7]);
         assert_eq!(scores.values, [None, Some(0.0), Some(-1.0)]);
+        assert_eq!(
+            scores.token_ids,
+            Some(vec![None, Some(vec![-6.0]), Some(vec![-1007.0, -1006.0])])
+        );
     }
 
     #[test]

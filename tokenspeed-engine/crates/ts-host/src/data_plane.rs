@@ -1505,6 +1505,7 @@ fn complete(plane: &Bound<'_, PyAny>, launched: &Py<PyAny>) -> PyResult<ForwardR
         grammar_terminated_at,
         input_token_logprobs: input_token_logprobs.map(floats).transpose()?,
         input_top_logprobs: input_top_logprobs.map(top).transpose()?,
+        input_token_ids_logprobs: None,
         output_top_logprobs: output_top_logprobs.map(top).transpose()?,
         full_vocab_topk: full_vocab_topk
             .map(|(values, rows)| result_buffers::full_vocab_topk(values.bind(py), rows.bind(py)))
