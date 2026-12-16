@@ -114,6 +114,7 @@ def _exercise(*, compressed_prefix: bool, chunk_blocks: int | None):
         PrefixLoadTelemetry,
     )
     from tokenspeed.runtime.engine.scheduler_utils import cache_ops_from_plan
+    from tokenspeed.runtime.execution.device import DeviceHandle
     from tokenspeed.runtime.layers.attention.kv_cache.recipes.cache_runtime import (
         CacheRuntimeContract,
     )
@@ -187,6 +188,7 @@ def _exercise(*, compressed_prefix: bool, chunk_blocks: int | None):
             self.arena = self
             self.memory_saver_adapter = saver
             self.runtime_contract = contract
+            self.device = arena.device
             self.tracker = None
 
         def cache_transfer_layout(self):
@@ -241,6 +243,12 @@ def _exercise(*, compressed_prefix: bool, chunk_blocks: int | None):
         cache_observation_capacity=32,
         huffman_config=config,
     )
+    handle = DeviceHandle(
+        pool,
+        host_cache_executor=executor,
+        fence_l2_transfers_before_forward=False,
+    )
+    assert handle.supports_cache_signals() is (not compressed_prefix)
     assert executor.num_host_pages == (5 if compressed_prefix else 3)
     assert executor.host_group_packing == ((3, 1) if compressed_prefix else (2, 1))
     assert executor.snapshot_storage.group_packing == (2, 1)

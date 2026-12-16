@@ -1050,6 +1050,7 @@ mod ffi {
             allow_prefill: bool,
             apply_prefill_watermark: bool,
         ) -> UniquePtr<ExecutionPlan>;
+        fn prepare_prefetch(scheduler: Pin<&mut Scheduler>) -> UniquePtr<ExecutionPlan>;
         fn advance(scheduler: Pin<&mut Scheduler>, events: &[ForwardEvent]) -> Result<()>;
         fn advance_head(
             scheduler: Pin<&mut Scheduler>,
@@ -1448,6 +1449,14 @@ impl Scheduler {
         ))
     }
 
+    /// Advance L3, Disk, and Peer Host-tier prefetching without planning a
+    /// forward or device cache work (unbounded per round, matching
+    /// `next_execution_plan`).
+    pub fn prepare_prefetch(&mut self) -> ExecutionPlan {
+        let _span = profile::span("Scheduler::prepare_prefetch");
+        ExecutionPlan(ffi::prepare_prefetch(self.pinned()))
+    }
+
     /// Feed forward results back. Fails, applying none of `events`' later
     /// entries, on an event the request's state does not allow.
     pub fn advance(&mut self, events: &[ForwardEvent]) -> Result<(), cxx::Exception> {
@@ -1656,7 +1665,8 @@ impl Scheduler {
         ffi::sizes(self.get())
     }
 
-    /// Pinned Host entries. Walks the cache index; use only for low-cadence sampling.
+    /// Pinned Host entries across all cache groups, summed in O(1) per group
+    /// from `CacheBlockControl`-maintained counters.
     pub fn host_pinned_entries(&self) -> i32 {
         ffi::host_pinned_entries(self.get())
     }

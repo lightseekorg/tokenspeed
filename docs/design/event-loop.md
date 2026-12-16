@@ -15,7 +15,7 @@ thread's role and ownership:
 
 | Thread | Runs | Holds |
 | --- | --- | --- |
-| control (`ts-host` main) | `ts_control::event_loop::EventLoop`: the frontend wire, the collectives between ranks, the C++ scheduler, commit post-processing, control operations; the data plane's completion queries and, with a shared L2 pool, the round's blocking lookup at the pool's owner | the scheduler, every request's state, the collective mesh; the GIL only during a completion query |
+| control (`ts-host` main) | `ts_control::event_loop::EventLoop`: the frontend wire, the collectives between ranks, the C++ scheduler, commit post-processing, control operations; the data plane's completion queries (polled via pinned host signal words without taking the GIL on CUDA/NPU when cache observations are off and no Host tail report is required) and, with a shared L2 pool, the round's blocking lookup at the pool's owner | the scheduler, every request's state, the collective mesh; takes the GIL only for fallback completion queries or blocking commits |
 | forward (`ts-forward`) | the Python `HostDataPlane`'s operations, one at a time in queue order: everything that touches CUDA | the `DeviceHandle`, behind it the executor, models, KV pools, CUDA graphs; takes the GIL per operation |
 
 Peripheral threads stay off the round: the wire's Tokio runtime
@@ -233,7 +233,13 @@ round, grammar queue, EPD staging, or pause withholding) or tracked by
 only replica-identical loop state, never worker-thread state such as a prefill
 peer's cancellation tombstones, so every replica member makes the same decision;
 reusing a previously failed or cancelled room after retirement still fails in
-the prefill peer under its tombstone contract. `TransferPeer::register` enforces
+the prefill peer under its tombstone contract. If any Decode rank still has a
+cancellation retry record when a new request registers, the first replica poll
+rejects the new request with a bootstrap failure (409) and reports it stopped.
+Decode starts the route lookup and connection only after that poll agrees to
+connect. Cancellation before the first poll also prevents a connection.
+No landing pages were admitted and the old cancellation continues independently.
+`TransferPeer::register` enforces
 the same uniqueness invariant at the peer boundary, and `abort_room` ignores
 rooms owned by another active request.
 
@@ -833,7 +839,7 @@ Consequences:
 
 ## Principle 3: scheduler feedback is explicit and centralized
 
-The scheduler advances at three explicit points in `EventLoop` — never hidden
+The scheduler advances at four explicit points in `EventLoop` — never hidden
 inside a subsystem. Helpers RETURN their events, or push them into the round's
 `events` list. Reading `EventLoop` must reveal every point where the
 scheduler's state advances, and why:
@@ -851,6 +857,15 @@ scheduler's state advances, and why:
   it, right before the plan, in `shared_l2_round`, which `round_with` calls
   (`apply_shared_l2_answers`, one call). An answer is not an event: the proxy
   blocks it creates go back to the pool's client.
+* **Async head commit (peer-enabled non-DP prefill overlap engines)** — when
+  `async_complete()` is active (`peer.is_some() && role == Prefill &&
+  dp.is_none() && in_flight_depth > 0`), head forwards whose pinned host signal
+  words have landed on every replica rank commit in `commit_ready()` before
+  `plan_and_dispatch`. Because those forwards were left in flight across the
+  previous round's tail, their completion events must advance through
+  `advance` (and their finished requests must release through
+  `DataPlane::release` with a replay retirement fence) before
+  `plan_and_dispatch` plans new device work or unlocks the scheduler.
 * **Tail of the round** — forward results and PD transfer events, funneled
   through the round's single `events` list, through `advance`; all events
   must advance before the *next* round plans.
@@ -1650,6 +1665,15 @@ The timeout affects only that room; it never stops the engine or rotates
 another receive's shared registration. See the
 [retirement configuration](../configuration/pd-transport.md#failed-decode-receive-retirement).
 A timeout permits reuse without claiming that a missing remote writer stopped.
+After local retirement, a lightweight record continues cancellation delivery
+without holding the request or its pages. The control receiver retries only
+unacknowledged targets, even when the scheduler has no active requests. The
+record ends after 60 additional attempts per room on each Decode rank, or
+earlier if every target acknowledges, the destination cache identity changes,
+or the bootstrap heartbeat declares that Prefill node lost. A round counts
+at most once per second, even when the queue is full. The retry limit does
+not affect the wait before retirement. Dropping the record provides no
+remote write fence. Every new request still needs a fresh room.
 
 Cancellation tombstones are retired with their destination cache identities. A
 prefill cancellation that never learns a destination identity must retain its
@@ -1691,14 +1715,23 @@ invalidate old sender handles.
 
 At rank shutdown, the host drains and joins the forward thread and drops the
 peer. The Python outbox holds a weak reference to the forward transport.
-Transfer workers finish admitted native calls, and layerwise workers can leave
-waits for producer steps or metadata that will no longer arrive. The host waits
-outside the GIL until the last transport owner has completed native teardown
-and released the sockets. Normal teardown destroys the engines before this
-wait completes. If native deregistration fails, the engine follows the shared
-Mooncake quarantine policy and the host reports that failure after the wait.
-Only then does it close the Python caches and communication groups and enter
-process exit. An HTTP-only EPD receiver has no native engine to wait for.
+Transfer workers finish admitted native calls, skip queued work after shutdown,
+and leave layerwise waits for producer steps or metadata that will no longer
+arrive. These shutdown cancellations do not count as transfer failures. EPD
+connection workers finish the current lookup but discard the queued lookup
+backlog. The host waits outside the GIL until the last transport owner has
+completed native teardown and released the sockets. Encode ranks apply the
+same barrier to their native EPD senders, including startup failures.
+EPD send workers finish an ongoing transfer and discard queued jobs on shutdown.
+
+Normal teardown destroys the engines before the wait completes. If native
+deregistration fails, Mooncake quarantines the engine and its registration
+records, skips native destruction, and reports the failure after the wait.
+Setup keeps the Python bootstrap outside the teardown guard, so an error after
+peer startup also waits before releasing Python memory. Only after the barrier
+does the host close the Python caches and communication groups and enter process exit. An
+HTTP-only EPD receiver has no native engine to wait for; HTTP RVQ sender jobs
+own their payload bytes independently of Python's send ring.
 
 **PD failure isolation.** Control messages use one bounded FIFO per destination
 endpoint. Connect and send each have a five-second deadline; a failed endpoint
@@ -1918,7 +1951,16 @@ For orientation, one `EventLoop::round`:
    and join the attention-DP agreement.
    Otherwise: with a shared L2 pool, look the waiting prompts not asked yet
    up in one request, wait for the reply and apply the answers
-   (`shared_l2_round`); then plan
+   (`shared_l2_round`). Under `async_complete()` (peer-enabled non-DP prefill
+   overlap engines), commit any head forwards that all replica ranks report
+   ready (`commit_ready`, advancing their events and releasing finished requests
+   before planning); if the in-flight queue is still saturated
+   (`in_flight.len() > in_flight_depth`), run `prepare_prefetch` +
+   `dispatch_prefetch` (advancing L3/Disk/Peer Host-tier prefetching through
+   the same single policy without planning a forward or device cache ops) and
+   poll transfers, yielding briefly in `wait_for_head_forward` (opening a peer
+   progress window when copies are clear) when the round produced no other
+   work. Otherwise plan
    (`next_execution_plan`), count its cache ops, finish the
    requests the plan aborted (`plan.aborts`: a capacity retraction whose
    victim could not be imaged aborted the newest resident inside the plan
@@ -2397,8 +2439,11 @@ occupied-parent storage, not copied payload bytes or resident RAM.
 entries separately. Pinned entries are a subset of cached entries; one parent
 can contain many entries, so entry counts may exceed physical block capacity.
 Neither metric reports process RSS or host-memory residency. These four values
-are sampled together at most once per second, including while idle, because
-counting pinned entries walks the Host index. They may be up to one second old.
+are sampled together at most once per second, including while idle; each group
+maintains its pinned-entry count in O(1) on `CacheBlockControl` (including
+entries with a deferred peer release pending on the scheduler thread), so
+sampling sums per-group counts without walking the Host index. They may be up
+to one second old.
 Shared-L2 clients do not export these gauges: their local Host allocators hold
 proxy reservations, not physical storage. Read shared-pool capacity at its owner;
 client proxy counts must not be summed or converted to physical bytes.

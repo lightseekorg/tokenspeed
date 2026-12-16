@@ -18,22 +18,83 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""CuTe DSL entry point for Hopper sparse index scoring.
+"""CuTe DSL entry points for MXFP4 index packing and Hopper sparse scoring.
 
-This is an implementation detail of the registered ``deep_gemm_hopper`` indexer
-rather than a separately selectable solution: it replaces the dense score of a
-Reindex pass, which reads the whole history only to discard everything outside
-the candidate pool.
+The registered ``deep_gemm_hopper`` indexer uses the sparse scorer to read only
+the candidate pool during a Reindex pass.
 """
 
 import torch
+from tokenspeed_kernel._optional import has_optional_package
 from tokenspeed_kernel.platform import ArchVersion, current_platform
+from tokenspeed_kernel.registry import CapabilityRequirement, Priority, register_kernel
+from tokenspeed_kernel.signature import format_signatures
 
-__all__ = ["sparse_index_scores", "sparse_index_scores_supported"]
+__all__ = [
+    "cute_dsl_dsa_index_pack",
+    "sparse_index_scores",
+    "sparse_index_scores_supported",
+]
 
 _BLOCKS_PER_TILE = 16
 _SUPPORTED = None
 _COMPILED = {}
+
+
+@register_kernel(
+    "attention",
+    "dsa_index_pack",
+    solution="cute_dsl",
+    capability=CapabilityRequirement(
+        min_arch_version=ArchVersion(10, 0), vendors=frozenset({"nvidia"})
+    ),
+    signatures=format_signatures("x", "dense", {torch.bfloat16}),
+    traits={
+        "inputs_aligned": frozenset({True}),
+        "key_dtype": frozenset({torch.bfloat16}),
+        "norm_dtype": frozenset({torch.float32, torch.bfloat16}),
+        "slot_dtype": frozenset({torch.int32, torch.int64}),
+        "weights_dtype": frozenset({None, torch.float32, torch.bfloat16}),
+    },
+    availability=lambda: has_optional_package("cutlass"),
+    priority=Priority.PERFORMANT,
+)
+def cute_dsl_dsa_index_pack(
+    q, key_args, key_constexprs, weights, folded, scale, codes, scales, enable_pdl
+):
+    """Pack index queries and write the validated MXFP4 key rows in one launch."""
+    from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.dsa.index import (
+        compile_index_pack,
+    )
+
+    cache, _, key, gamma, beta, slots, mask, _, page_bytes, _, eps = key_args
+    kernel = compile_index_pack(
+        q.shape[1],
+        key_constexprs["PAGE_SIZE"],
+        gamma.dtype,
+        beta.dtype,
+        slots.dtype,
+        mask is not None,
+        weights.dtype if weights is not None else None,
+        folded.dtype if folded is not None else None,
+        enable_pdl,
+    )
+    kernel(
+        q,
+        key,
+        gamma,
+        beta,
+        slots,
+        None if mask is None else mask.view(torch.uint8),
+        weights,
+        cache,
+        codes,
+        scales,
+        folded,
+        eps,
+        scale,
+        page_bytes,
+    )
 
 
 class _GraphSafeDLPack:

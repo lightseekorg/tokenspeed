@@ -322,6 +322,8 @@ def allocate_blob_arena(
 class HostCacheExecutor:
     """Execute group-aware D2H/H2D operations against the two compact Host tiers."""
 
+    _signal_emitter: Any = None
+
     def __init__(
         self,
         device_pool,
@@ -880,6 +882,7 @@ class HostCacheExecutor:
         # handoff. Loads with nothing owned to copy have no event and are
         # released from ``_ready_load_acks``; the lock protects that handoff.
         self._completions = CompletionQueue()
+        self._signal_emitter = None
         self._ack_lock = threading.Lock()
         self._load_poisoned = False
         self._ready_load_acks: list[_Ack] = []
@@ -1686,14 +1689,24 @@ class HostCacheExecutor:
             )
         finish = device_module.Event()
         finish.record(self.write_stream)
-        self._completions.push(
-            finish,
-            _Ack(
-                kind=_AckKind.SNAPSHOT,
-                op_ids=[int(op.op_id) for op in ops],
-                transfer_timing=transfer_timing,
-            ),
-        )
+        if self._use_host_signal_poller():
+            from tokenspeed.runtime.engine.host_signal_emitter import LANE_L2_WRITE
+
+            self._signal_emitter.emit_cache_op(
+                LANE_L2_WRITE,
+                "SnapshotDoneEvent",
+                [int(op.op_id) for op in ops],
+                stream=self.write_stream,
+            )
+        else:
+            self._completions.push(
+                finish,
+                _Ack(
+                    kind=_AckKind.SNAPSHOT,
+                    op_ids=[int(op.op_id) for op in ops],
+                    transfer_timing=transfer_timing,
+                ),
+            )
         return finish
 
     def _start_restore(
@@ -1766,15 +1779,25 @@ class HostCacheExecutor:
                 tail.record(self.load_stream)
                 self._unretired_load_event = tail
             raise
-        self._completions.push(
-            finish,
-            _Ack(
-                kind=_AckKind.RESTORE,
-                op_ids=[int(op.op_id) for op in ops],
-                observations=observations,
-                transfer_timing=transfer_timing,
-            ),
-        )
+        if self._use_host_signal_poller():
+            from tokenspeed.runtime.engine.host_signal_emitter import LANE_L2_LOAD
+
+            self._signal_emitter.emit_cache_op(
+                LANE_L2_LOAD,
+                "RestoreDoneEvent",
+                [int(op.op_id) for op in ops],
+                stream=self.load_stream,
+            )
+        else:
+            self._completions.push(
+                finish,
+                _Ack(
+                    kind=_AckKind.RESTORE,
+                    op_ids=[int(op.op_id) for op in ops],
+                    observations=observations,
+                    transfer_timing=transfer_timing,
+                ),
+            )
         if may_launch_kernel:
             self._unretired_load_event = finish
 
@@ -1807,15 +1830,25 @@ class HostCacheExecutor:
         write = self._prefix.write_back(
             transfers, lane, self.write_stream, prerequisite_stream=prerequisite_stream
         )
-        self._completions.push(
-            write.finish,
-            _Ack(
-                kind=_AckKind.WRITE_BACK,
-                report_write=write.report,
-                op_ids=op_ids,
-                transfer_timing=transfer_timing,
-            ),
-        )
+        if self._use_host_signal_poller():
+            from tokenspeed.runtime.engine.host_signal_emitter import LANE_L2_WRITE
+
+            self._signal_emitter.emit_cache_op(
+                LANE_L2_WRITE,
+                "WriteBackDoneEvent",
+                op_ids,
+                stream=self.write_stream,
+            )
+        else:
+            self._completions.push(
+                write.finish,
+                _Ack(
+                    kind=_AckKind.WRITE_BACK,
+                    report_write=write.report,
+                    op_ids=op_ids,
+                    transfer_timing=transfer_timing,
+                ),
+            )
         return write.finish
 
     def _start_loading(
@@ -1843,15 +1876,27 @@ class HostCacheExecutor:
             # fence to arm (the trackers see no load this round), and the op
             # is acknowledged from an empty copy -- the hooks' replica
             # intersection completes it once the owners have copied theirs.
-            with self._ack_lock:
-                self._ready_load_acks.append(
-                    _Ack(
-                        _AckKind.LOAD_BACK,
-                        list(op_ids),
-                        observations,
-                        transfer_timing=transfer_timing,
-                    )
+            if self._use_host_signal_poller():
+                from tokenspeed.runtime.engine.host_signal_emitter import (
+                    LANE_L2_LOAD,
                 )
+
+                self._signal_emitter.emit_cache_op(
+                    LANE_L2_LOAD,
+                    "LoadBackDoneEvent",
+                    list(op_ids),
+                    immediate=True,
+                )
+            else:
+                with self._ack_lock:
+                    self._ready_load_acks.append(
+                        _Ack(
+                            _AckKind.LOAD_BACK,
+                            list(op_ids),
+                            observations,
+                            transfer_timing=transfer_timing,
+                        )
+                    )
             return None
         if self.attn_tp_rank == 0:
             logger.info(
@@ -1918,16 +1963,28 @@ class HostCacheExecutor:
             if timing is not None and timing.finish is not None:
                 timing.finish.record(self.load_stream)
                 finish = timing.finish
-            self._completions.push(
-                finish,
-                _Ack(
-                    kind=_AckKind.LOAD_BACK,
-                    op_ids=op_ids,
-                    observations=observations,
-                    transfer_timing=transfer_timing,
-                    timing=timing,
-                ),
-            )
+            if self._use_host_signal_poller():
+                from tokenspeed.runtime.engine.host_signal_emitter import (
+                    LANE_L2_LOAD,
+                )
+
+                self._signal_emitter.emit_cache_op(
+                    LANE_L2_LOAD,
+                    "LoadBackDoneEvent",
+                    op_ids,
+                    stream=self.load_stream,
+                )
+            else:
+                self._completions.push(
+                    finish,
+                    _Ack(
+                        kind=_AckKind.LOAD_BACK,
+                        op_ids=op_ids,
+                        observations=observations,
+                        transfer_timing=transfer_timing,
+                        timing=timing,
+                    ),
+                )
             if used_kernel:
                 self._unretired_load_event = finish
             return load_index
@@ -2018,6 +2075,12 @@ class HostCacheExecutor:
                     except BaseException:
                         pass
 
+    def set_signal_emitter(self, emitter) -> None:
+        self._signal_emitter = emitter
+
+    def _use_host_signal_poller(self) -> bool:
+        return self._signal_emitter is not None and self._signal_emitter.cache_lanes
+
     def poll_results(self) -> list:
         """The completed ops' ACKs, both tiers; event queries only, never blocks."""
         results: list = []
@@ -2083,6 +2146,9 @@ class HostCacheExecutor:
         self._unretired_write_event = None
         self._unretired_load_event = None
         self._completions.drop_all()
+        if self._use_host_signal_poller():
+            assert self._signal_emitter is not None
+            self._signal_emitter.clear_cache_ops()
         with self._ack_lock:
             self._ready_load_acks.clear()
             self._cache_observations.clear()

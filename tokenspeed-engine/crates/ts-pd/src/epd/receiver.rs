@@ -599,10 +599,14 @@ impl Receiver {
         let (connect, messages) = mpsc::channel::<Connect>();
         {
             let shared = shared.clone();
+            let connect_stop = stop.clone();
             let started = thread::Builder::new()
                 .name("ts-epd-connect".to_owned())
                 .spawn(move || {
                     while let Ok(message) = messages.recv() {
+                        if connect_stop.load(Ordering::Relaxed) {
+                            return;
+                        }
                         match message {
                             Connect::Room(room, generation, addr) => {
                                 match shared.connect(room, generation, &addr) {

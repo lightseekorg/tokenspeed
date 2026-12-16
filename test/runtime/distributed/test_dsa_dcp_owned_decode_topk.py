@@ -224,6 +224,7 @@ def _worker(
     from tokenspeed.runtime.distributed.process_group_manager import (
         process_group_manager,
     )
+    from tokenspeed.runtime.layers.attention.dcp.comm import token_major_query_heads
     from tokenspeed.runtime.layers.attention.dcp.indexer import (
         build_dcp_index_metadata,
         owned_dsa_topk_fits,
@@ -500,7 +501,16 @@ def _worker(
             )
             _assert_same_rows(out, expected)
             torch.testing.assert_close(lens_out, expected_counts, rtol=0, atol=0)
-            assert torch.equal(gathered, gathered_riders(rider))
+            expected_rider = gathered_riders(rider)
+            assert torch.equal(gathered, expected_rider)
+            if owned_topm:
+                heads = gathered.view(degree, rows, 12, 576)
+                query_heads = token_major_query_heads(heads, degree * 12)
+                assert query_heads.data_ptr() == gathered.data_ptr()
+                assert torch.equal(
+                    query_heads.view(rows, degree, _RIDER),
+                    expected_rider.transpose(0, 1),
+                )
         graph.reset()
         graph = None
         torch.cuda.synchronize()

@@ -10,6 +10,12 @@ runner:
     - tokenspeed-npu-arm64-1npu
 ut:
   commands:
+    - >-
+      PYTHONPATH="python:tokenspeed-kernel/python:tokenspeed-kernel-npu/python${PYTHONPATH:+:$PYTHONPATH}"
+      python3 -m pytest --noconftest -v
+      tokenspeed-kernel/test/npu/test_cpu_affinity.py
+      test/runtime/test_cpu_affinity.py::test_shared_affinity_switch_at_spawn
+      test/runtime/test_cpu_affinity.py::test_legacy_opt_out_preserves_pta_binding
     - bash test/ci_system/npu/run_step.sh accuracy "$NPU_CI_WORK"
     - bash test/ci_system/npu/run_step.sh performance "$NPU_CI_WORK"
 report:
