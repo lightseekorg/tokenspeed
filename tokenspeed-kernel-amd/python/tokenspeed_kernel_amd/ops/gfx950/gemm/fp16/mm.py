@@ -2471,11 +2471,14 @@ def launch_gluon_mm_a16w16_decode_gfx950(
     return C
 
 
-def compile_gluon_mm_a16w16_decode_gfx950(B: torch.Tensor) -> None:
+def compile_gluon_mm_a16w16_decode_gfx950(
+    B: torch.Tensor, out_dtype: torch.dtype | None = None
+) -> None:
     """Compile, without launching, every decode GEMM binary for a weight.
 
     That is one binary per distinct config (and weight cache hint) of the
-    weight's ``[N, K]``, for an output in the weight's dtype. The binaries do
+    weight's ``[N, K]``, for an ``out_dtype`` output (default: the weight's
+    dtype). The binaries do
     not depend on the row count (``M`` is not specialized), but Triton still
     keys them on the 16-byte alignment of the pointers and strides. They are
     compiled from fresh contiguous tensors, so they serve any row count of
@@ -2486,6 +2489,7 @@ def compile_gluon_mm_a16w16_decode_gfx950(B: torch.Tensor) -> None:
     Args:
         B: Contiguous ``[N, K]`` fp16/bf16 weight on a GPU with a measured
             decode config (``supports_gluon_mm_a16w16_decode_weight_gfx950``).
+        out_dtype: Output dtype of the launches to serve.
     """
     if B.ndim != 2 or B.dtype not in _SUPPORTED_DTYPES or not B.is_cuda:
         raise ValueError(
@@ -2499,7 +2503,7 @@ def compile_gluon_mm_a16w16_decode_gfx950(B: torch.Tensor) -> None:
     if not variants:
         raise ValueError(f"decode dense16 GEMM has no config for N={N}, K={K}")
     A = torch.empty((DECODE_MIN_M, K), dtype=B.dtype, device=B.device)
-    C = torch.empty((DECODE_MIN_M, N), dtype=B.dtype, device=B.device)
+    C = torch.empty((DECODE_MIN_M, N), dtype=out_dtype or B.dtype, device=B.device)
     for config, weight_nt in variants:
         _launch_decode_config(A, B, C, None, config, weight_nt, warm=True)
 
