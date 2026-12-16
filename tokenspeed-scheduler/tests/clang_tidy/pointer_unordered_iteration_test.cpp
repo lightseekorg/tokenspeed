@@ -215,6 +215,7 @@ struct InheritedIterator : BaseIterator<T> {};
 template <typename T>
 struct SubrangeView {
     explicit SubrangeView(int);
+    InheritedIterator<T> current;
     InheritedIterator<T> begin() const;
     InheritedIterator<T> end() const;
 };
