@@ -64,11 +64,9 @@ namespace {
 // within a couple of rounds rather than inching toward safety.
 constexpr std::int32_t kRetractionSafeSteps = 4096;
 
-// Landed images the restore phase tries per round before giving up: a large
-// image that does not fit must not seal the queue while a smaller one behind
-// it would, but every failed attempt is an admission-planner pass, so the
-// scan is bounded.
-constexpr std::int32_t kMaxRestoreAttemptsPerRound = 4;
+// Bound admission-planner passes in a normal restore round. Only idle
+// Host recovery checks the rest of the queue before aborting a holder.
+constexpr std::size_t kMaxRestoreAttemptsPerRound = 4;
 
 template <typename Operation>
 void fillBlockTables(Operation& operation, Request& request, const CacheCoordinator& coordinator,
@@ -1515,17 +1513,19 @@ std::optional<PrefillOperation> Scheduler::schedulePrefillCandidate(ExecutionPla
 // none its own round has dispatched work for).
 namespace {
 
+bool isLandedReadmission(const Request* request) {
+    const auto* retracted = request->GetIf<fsm::Retracted>();
+    return retracted != nullptr && retracted->ImageLanded();
+}
+
+auto readmissionRank(const Request* request) {
+    const auto& retracted = *request->GetIf<fsm::Retracted>();
+    return std::pair{!retracted.ResumesGeneration(), retracted.RetractionEpoch()};
+}
+
 bool hasRetainedInPlaceSlots(const Request& request) {
     const auto* retracted = request.GetIf<fsm::Retracted>();
-    if (retracted == nullptr) {
-        return false;
-    }
-    for (const ImageTable& table : retracted->image.tables) {
-        if (std::ranges::any_of(table.slots, &ImageSlot::RetainedInPlace)) {
-            return true;
-        }
-    }
-    return false;
+    return retracted != nullptr && !retracted->image.retained_host_pages.empty();
 }
 
 bool othersHoldRetainedInPlaceSlots(std::span<const std::unique_ptr<Request>> requests, const Request& self) {
@@ -1543,22 +1543,25 @@ bool othersHoldRetainedInPlaceSlots(std::span<const std::unique_ptr<Request>> re
 // progress is still guaranteed. Strictly deterministic across ranks because
 // RetractionEpoch() is strictly monotonic.
 Request* selectRetractedL1MappedHostVictim(std::span<Request* const> candidates, const CacheCoordinator& coordinator) {
-    Request* victim = nullptr;
-    std::tuple<bool, bool, std::int64_t> worst_rank{false, false, std::numeric_limits<std::int64_t>::min()};
-    for (Request* request : candidates) {
+    Request* releasing = nullptr;
+    Request* fallback = nullptr;
+    // Idle recovery passes the restore order. Walk it backwards so a releasing
+    // holder usually saves us inspecting the pages of all higher-priority images.
+    // Active blockers can pass an unsorted range, so always compare ranks.
+    for (Request* request : candidates | std::views::reverse) {
         if (!hasRetainedInPlaceSlots(*request)) {
             continue;
         }
-        const fsm::Retracted& retracted = *request->GetIf<fsm::Retracted>();
-        const bool releases_host = coordinator.EstimateReleasableL1MappedHostBlocks(retracted.image) > 0;
-        const std::tuple<bool, bool, std::int64_t> rank{releases_host, !retracted.ResumesGeneration(),
-                                                        retracted.RetractionEpoch()};
-        if (victim == nullptr || rank > worst_rank) {
-            victim = request;
-            worst_rank = rank;
+        if (releasing != nullptr && readmissionRank(request) <= readmissionRank(releasing)) {
+            continue;
+        }
+        if (coordinator.ReleasesL1MappedHostBlock(request->GetIf<fsm::Retracted>()->image)) {
+            releasing = request;
+        } else if (fallback == nullptr || readmissionRank(request) > readmissionRank(fallback)) {
+            fallback = request;
         }
     }
-    return victim;
+    return releasing != nullptr ? releasing : fallback;
 }
 
 }  // namespace
@@ -1992,6 +1995,16 @@ void Scheduler::maybeRetractForCapacity(AdmissionFeedback& feedback, PlanBuild& 
         if (blocker->IsAnyOf<fsm::Submitted, fsm::Prefilling>() && !prefillAllowed(*blocker, build)) {
             return;
         }
+        // A landed image waiting for Host capacity seals new prompts. A prompt
+        // arriving one ACK earlier must not abort the image still being stored.
+        if (blocker_shortfall.l1_mapped_host && blocker->Is<fsm::Submitted>() &&
+            std::ranges::any_of(candidates, [](const Request* request) {
+                const auto* retracted = request->GetIf<fsm::Retracted>();
+                return retracted != nullptr && !retracted->image.retained_host_pages.empty() &&
+                       !retracted->ImageLanded();
+            })) {
+            return;
+        }
         // No room left for the grant -- the batch full or the token budget
         // spent: a victim retracted now would serve nobody, and its pages
         // would wait for whoever asks first next round. (An empty round is
@@ -2169,8 +2182,7 @@ void Scheduler::maybeRetractForCapacity(AdmissionFeedback& feedback, PlanBuild& 
     }
 }
 
-void Scheduler::maybeRecoverReadmissionHostShortfall(AdmissionFeedback& feedback, PlanBuild& build,
-                                                     std::span<Request* const> candidates) {
+void Scheduler::maybeRecoverReadmissionHostShortfall(AdmissionFeedback& feedback, PlanBuild& build) {
     if (!config_.HasSnapshotPool() || !feedback.readmission_l1_mapped_host_blocked) {
         return;
     }
@@ -2192,20 +2204,24 @@ void Scheduler::maybeRecoverReadmissionHostShortfall(AdmissionFeedback& feedback
         return;
     }
     ProfileSpan profile_span{"Scheduler::maybeRecoverReadmissionHostShortfall"};
-    // Abort the lowest-priority Retracted in-place Host holder (including the
-    // lone-holder case) until a higher-priority readmission restores or no
-    // Host-blocked readmission remains.
+    // The ordinary round bounded its planner work. Before aborting anyone,
+    // try the remaining images: a shorter tail may fit the last free page.
+    auto& landed = build.readmissions;
+    auto remaining = std::span<Request* const>{landed}.subspan(std::min(landed.size(), kMaxRestoreAttemptsPerRound));
     while (true) {
-        Request* victim = selectRetractedL1MappedHostVictim(candidates, coordinator_);
+        (void)tryReadmissions(feedback, build, remaining);
+        if (!build.snapshot_restores.empty() || !feedback.readmission_l1_mapped_host_blocked) {
+            return;
+        }
+        Request* victim = selectRetractedL1MappedHostVictim(landed, coordinator_);
         if (victim == nullptr) {
             return;
         }
         onImageDoesNotFit(*victim, ImageShortfall::kL1MappedHost, build);
+        std::erase(landed, victim);
+        // Releasing a reference can change which tails need a private copy.
+        remaining = landed;
         feedback.readmission_l1_mapped_host_blocked = false;
-        (void)scheduleReadmission(feedback, build, candidates);
-        if (!build.snapshot_restores.empty() || !feedback.readmission_l1_mapped_host_blocked) {
-            return;
-        }
     }
 }
 
@@ -2262,18 +2278,9 @@ void Scheduler::maybeForceRetraction(PlanBuild& build, std::span<Request* const>
 }
 
 std::vector<Request*> Scheduler::rankedReadmissions(std::span<Request* const> candidates) {
-    const auto rank = [](const Request* request) {
-        const fsm::Retracted& retracted = *request->GetIf<fsm::Retracted>();
-        return std::pair{!retracted.ResumesGeneration(), retracted.RetractionEpoch()};
-    };
     std::vector<Request*> landed;
-    for (Request* request : candidates) {
-        const auto* retracted = request->GetIf<fsm::Retracted>();
-        if (retracted != nullptr && retracted->ImageLanded()) {
-            landed.push_back(request);
-        }
-    }
-    std::ranges::stable_sort(landed, [&rank](const Request* a, const Request* b) { return rank(a) < rank(b); });
+    std::ranges::copy_if(candidates, std::back_inserter(landed), isLandedReadmission);
+    std::ranges::stable_sort(landed, {}, readmissionRank);
     return landed;
 }
 
@@ -2289,13 +2296,14 @@ std::vector<Request*> Scheduler::rankedReadmissions(std::span<Request* const> ca
 bool Scheduler::scheduleReadmission(AdmissionFeedback& feedback, PlanBuild& build,
                                     std::span<Request* const> candidates) {
     ProfileSpan profile_span{"Scheduler::scheduleReadmission"};
+    build.readmissions = rankedReadmissions(candidates);
+    const auto landed = std::span<Request* const>{build.readmissions};
+    return tryReadmissions(feedback, build, landed.first(std::min(landed.size(), kMaxRestoreAttemptsPerRound)));
+}
+
+bool Scheduler::tryReadmissions(AdmissionFeedback& feedback, PlanBuild& build, std::span<Request* const> ranked) {
     bool new_prompts_sealed = false;
-    std::int32_t attempts = 0;
-    for (Request* readmission : rankedReadmissions(candidates)) {
-        if (attempts == kMaxRestoreAttemptsPerRound) {
-            break;
-        }
-        ++attempts;
+    for (Request* readmission : ranked) {
         feedback.admission_failed = false;
         if (scheduleRestore(feedback, build, readmission)) {
             break;
@@ -2629,7 +2637,7 @@ void Scheduler::buildDecodeWorkerPlan(AdmissionFeedback& feedback, PlanBuild& bu
     }
 
     maybeRetractForCapacity(feedback, build, candidates, write_back_operations);
-    maybeRecoverReadmissionHostShortfall(feedback, build, candidates);
+    maybeRecoverReadmissionHostShortfall(feedback, build);
 }
 
 // Fused role: one engine does everything locally. The one readmission this
@@ -2733,7 +2741,7 @@ void Scheduler::buildFusedPlan(AdmissionFeedback& feedback, PlanBuild& build, st
     }
 
     maybeRetractForCapacity(feedback, build, candidates, write_back_operations);
-    maybeRecoverReadmissionHostShortfall(feedback, build, candidates);
+    maybeRecoverReadmissionHostShortfall(feedback, build);
 
     // A retraction's grant may have scheduled the prefill, so count last; a
     // prompt the grant scheduled was not held back.
@@ -2835,9 +2843,10 @@ Scheduler::BuiltOperations Scheduler::buildForwardOperations(ExecutionPlan& plan
         std::ranges::find_if(feedback.capacity_blocked, [](const AdmissionFeedback::BlockedRequest& entry) {
             return entry.request->IsAnyOf<fsm::Submitted, fsm::Prefilling, fsm::PrefillDone, fsm::Decoding>();
         });
-    const std::vector<Request*> landed = rankedReadmissions(candidates);
+    // An earlier phase may have restored or aborted a ranked request.
+    const auto waiting = std::ranges::find_if(build.readmissions, isLandedReadmission);
     Request* const stuck = blocked != feedback.capacity_blocked.end() ? blocked->request
-                           : !landed.empty()                          ? landed.front()
+                           : waiting != build.readmissions.end()      ? *waiting
                                                                       : nullptr;
     // Request::HoldsPages() intentionally tracks GPU-resident forward states
     // so GPU lone-request compaction ignores Retracted peers. For L1-mapped

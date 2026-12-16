@@ -1066,10 +1066,16 @@ bool Scheduler::belowPrefillWatermark() const {
     }
 #ifndef NDEBUG
     std::vector<std::span<const BlockTable>> request_tables;
+    std::vector<const RetractionImage*> images;
     request_tables.reserve(requests_.size());
     for (const auto& request : requests_) {
         if (request->HoldsPages()) {
             request_tables.emplace_back(request->BlockTablesRef());
+        }
+        if (const auto* retracted = request->GetIf<fsm::Retracted>()) {
+            images.push_back(&retracted->image);
+        } else if (const auto* restoring = request->GetIf<fsm::Restoring>()) {
+            images.push_back(&restoring->image);
         }
     }
 #endif
@@ -1077,8 +1083,8 @@ bool Scheduler::belowPrefillWatermark() const {
         const std::int64_t group_total = pool.L1MappedHostBlockCount(group_id);
         const std::int64_t active = coordinator_.ActiveL1MappedHostBlocks(group_id);
 #ifndef NDEBUG
-        _assert(active == coordinator_.CountActiveL1MappedHostBlocks(group_id, request_tables),
-                "the tables' active L1 mapped host block count drifted from their contents");
+        _assert(active == coordinator_.CountActiveL1MappedHostBlocks(group_id, request_tables, images),
+                "active L1 mapped host block count drifted from request tables and images");
 #endif
         if (group_total > 0 && active * 10 > group_total * 9) {
             return false;

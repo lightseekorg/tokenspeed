@@ -1080,12 +1080,13 @@ native retirement. The existing group matcher chooses the reusable boundary.
 
 ### Retraction image: two Host tiers, one executor, one ownership translation
 
-Retraction suspends a resident request instead of recomputing it: the
-request's cache-group pages and its per-slot Device state are imaged to
-pinned Host memory, and readmission allocates Device pages again and copies
-the image back, so the request continues exactly where it stopped. The image
-is **split by publishability** (the C++ coordinator's `TakeImage` decides per
-slot; `scheduler.md` §2 and §4 describe the FSM side):
+Retraction suspends a resident request so it can resume without recomputing
+its history. Independent L1 mapped Host groups retain their original pages
+by reference. Only Device-resident groups need a copy to pinned Host memory.
+The runtime saves per-slot Device state in a separate pinned arena.
+
+The coordinator splits the copied pages by publishability in `TakeImage`.
+See `scheduler.md` §2 and §4 for the request lifecycle.
 
 * the **bulk** — every block the group publishes: those under a
   hash-complete prefix page, plus the partial last page and the live state
@@ -1099,14 +1100,14 @@ slot; `scheduler.md` §2 and §4 describe the FSM side):
   copies the victim's tail blocks into fresh blocks instead of claiming them;
 * the **tail** — every block of a group L2 never holds (a drafter-private
   group, a replayable group's private pages, a state group's unpublished
-  slot 0, a partial page the index did not take) and the request's slot-state
-  blob — goes to the **retraction snapshot pool**: a small, request-private, pinned pool
+  slot 0, a partial page the index did not take) — goes to the **retraction
+  snapshot pool**, a small, request-private, pinned pool
   sized like the Host L2 tier (an explicit `--retraction-snapshot-host-gb`,
   else `--retraction-snapshot-ratio` of the Device KV, else derived: by
   default one tail per configured snapshot request row, cache/l2/sizing.py), never
   evicted, never prefix-indexed, allocated by the scheduler like the Host L2
   pool and addressed by scheduler (virtual) block id. Without the L2 tier
-  (`--disable-kvstore`) the whole image goes there, and the derived default
+  (`--disable-kvstore`) all copied pages go there, and the derived default
   is a tenth of the Device KV -- an on-by-default pool stays cheap to pin;
   retraction-snapshot-ratio=1 uses Device KV's usable LCM-block count for
   snapshot KV. Image rows are limited separately and default to rank-local
@@ -1114,9 +1115,9 @@ slot; `scheduler.md` §2 and §4 describe the FSM side):
   takes precedence. Both rows and Host space must fit, so the default does
   not guarantee that every resident can be suspended.
 
-The runtime side is **one** `HostCacheExecutor` (`cache/l2/executor.py`)
-owning two `HostCacheStorage` buffers over the same field geometry, each with
-its own `build_transfer_geometry`; the executor only chooses a buffer per row.
+One `HostCacheExecutor` (`cache/l2/executor.py`) owns a `HostCacheStorage`
+buffer per enabled transfer tier. Each uses the same field layout and its own
+`build_transfer_geometry`. The executor chooses a buffer per row.
 Wire ops (`cache/transfer/ops.py`, the runtime image of the scheduler's
 `SnapshotStoreOperation`/`SnapshotRestoreOperation`): a `SnapshotOp`
 (`op_id, request_id, request_pool_index, snapshot_slot, transfers`) stores
@@ -3695,6 +3696,13 @@ continues to track pins per boundary for eviction.
 The normal scheduler tables and PD transfer manifests carry the pages of
 each group, so the prefill and decode ranks may use different placements.
 Device history, hot rows and metadata fit the ordinary device budget.
+
+With GPU-only retraction, `host_gb` budgets the mapped history and
+`--retraction-snapshot-host-gb` budgets the snapshot blocks. Both use
+pinned memory and neither pool can borrow spare capacity from the other.
+Budget the slot-state arena separately. A suspended request still occupies
+its history pages. Leave room in the history pool for a writable tail copy
+and the next decode step, even when snapshot space is plentiful.
 
 The arena uses explicit registration for independent groups on NVIDIA CUDA.
 Non-NVIDIA platforms use the PyTorch pinned allocator. Coupled

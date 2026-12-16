@@ -300,9 +300,6 @@ def allocate_blob_arena(
 class HostCacheExecutor:
     """Execute group-aware D2H/H2D operations against the two compact Host tiers."""
 
-    _scheduler_to_layout_group: tuple[int | None, ...] = ()
-    _has_group_remap: bool = False
-
     def __init__(
         self,
         device_pool,

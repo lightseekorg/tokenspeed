@@ -343,6 +343,7 @@ class TestGroupAwareWireTest:
         executor._unretired_write_event = None
         executor._unretired_load_event = None
         executor._l2_uses_kernel_transfers = device_rows is not None
+        executor._has_group_remap = False
         executor._snapshot_uses_kernel_transfers = False
         executor.load_stream = object() if load_stream is None else load_stream
         executor.transfer_backend = backend
@@ -477,6 +478,7 @@ class TestGroupAwareWireTest:
         )
         executor.block_owners = _identity_owners(num_groups)
         executor.snapshot_block_owners = _identity_owners(num_groups)
+        executor._has_group_remap = False
         return executor_module, executor
 
     def test_submit_preserves_group_identity(self):
@@ -497,6 +499,29 @@ class TestGroupAwareWireTest:
         )
         assert (op_ids) == ([7])
         assert (transfers) == ([(0, 5, 9), (1, 5, 9)])
+
+    @pytest.mark.parametrize("source_is_device", [True, False])
+    def test_snapshot_rows_exclude_in_place_host_history(self, source_is_device):
+        from tokenspeed.runtime.cache.transfer.ops import HostTier
+
+        _, executor = self._owner_executor()
+        # Only groups 0 and 2 have GPU payloads in the compact snapshot.
+        executor._scheduler_to_layout_group = (0, None, 1)
+        executor._has_group_remap = True
+
+        def rows(group):
+            return executor._owned_rows(
+                7,
+                [group],
+                [5],
+                [9],
+                source_is_device=source_is_device,
+                tier=HostTier.SNAPSHOT_POOL,
+            )
+
+        assert rows(2) == [(0, (1, 5, 9) if source_is_device else (1, 9, 5))]
+        with pytest.raises(ValueError, match="independent Host group"):
+            rows(1)
 
     def test_sharded_rows_keep_only_this_ranks_owned_blocks_on_both_ends(
         self, subtests
@@ -519,6 +544,7 @@ class TestGroupAwareWireTest:
                     host_virtual_counts=[9],
                     rank=rank,
                 )
+                executor._has_group_remap = False
                 op_ids: list[int] = []
                 transfers: list[tuple[int, int, int]] = []
                 executor._append_transfers(
@@ -568,6 +594,7 @@ class TestGroupAwareWireTest:
         executor._completions = lanes_module.CompletionQueue()
         executor.block_owners = _identity_owners()
         executor.write_stream = Mock(name="write_stream")
+        executor._has_group_remap = False
         # Real lanes over mocked workspaces: the staging discipline under test
         # is the lane's, the executor only picks which lane an op rides.
         for lane_name in ("_ordered_write_lane", "_pinned_write_lane"):

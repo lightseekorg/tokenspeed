@@ -818,6 +818,9 @@ private:
         // a readmission's restore: cache ops riding beside the batch.
         std::vector<SnapshotStoreOperation> snapshot_stores;
         std::vector<SnapshotRestoreOperation> snapshot_restores;
+        // Rank once per plan. Idle recovery continues where the bounded scan
+        // stopped and retries surviving requests in the same order after an abort.
+        std::vector<Request*> readmissions;
         // A round schedules each request at most once, whatever states it
         // moves through while the phases run (a prompt completed by the
         // prefill phase is PrefillDone by the time the decode phase walks
@@ -933,6 +936,10 @@ private:
     // newcomer cannot take the pages it is waiting for.
     bool scheduleReadmission(AdmissionFeedback& feedback, PlanBuild& build, std::span<Request* const> candidates);
 
+    // Try a ranked range until one image restores, returning whether any
+    // capacity failure sealed new prompts.
+    bool tryReadmissions(AdmissionFeedback& feedback, PlanBuild& build, std::span<Request* const> ranked);
+
     // The capacity-retraction entry shared by the D and fused grammars:
     // fires only when no prefill progressed and admission failed. Retracts
     // victims and RETRIES the blocked admission in the same plan build, so
@@ -945,11 +952,9 @@ private:
     // grammars: under GPU-only snapshot retraction, Retracted requests keep
     // L1-mapped Host pages pinned in place. When readmission fails on an
     // L1-mapped Host shortfall and nothing live or in flight can free Host
-    // pages on its own, aborts the newest lowest-priority in-place Host
-    // holder (including the lone-holder case) and retries readmission in the
-    // same plan build.
-    void maybeRecoverReadmissionHostShortfall(AdmissionFeedback& feedback, PlanBuild& build,
-                                              std::span<Request* const> candidates);
+    // pages, try the rest of the queue before sacrificing a Host holder.
+    // Retry in priority order after each abort in the same plan build.
+    void maybeRecoverReadmissionHostShortfall(AdmissionFeedback& feedback, PlanBuild& build);
     // Who gives way, and whether it can be imaged. `victim` is nullptr when
     // nobody can (every resident is exempt or there is no resident); with a
     // shortfall it is the newest retractable resident, to be aborted because
