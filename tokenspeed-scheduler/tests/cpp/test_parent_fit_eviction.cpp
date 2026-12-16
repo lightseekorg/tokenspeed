@@ -872,7 +872,7 @@ TEST(ParentFitEvictionPinnedTest, SkipsOldestPinnedParentsAndMatchesWalkForSingl
                                    .content_hash = ContentHash{"p-" + std::to_string(p) + "-s-" + std::to_string(s)},
                                    .page_offset = 0};
                 coordinator.GroupPrefixIndex(0).Register(
-                    pool, blocks[static_cast<std::size_t>(s)], key, /*access_epoch=*/static_cast<std::uint64_t>(p + 1),
+                    pool, blocks[static_cast<std::size_t>(s)], key, /*access_epoch=*/static_cast<std::uint64_t>(p) + 1,
                     /*logical_block_index=*/p * packing + s, CacheBoundaryKind::kEndpoint, nullptr, nullptr);
                 parent_keys[static_cast<std::size_t>(p)].push_back(key);
             }
