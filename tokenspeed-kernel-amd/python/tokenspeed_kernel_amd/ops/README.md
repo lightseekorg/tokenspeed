@@ -4391,8 +4391,11 @@ tiles are picked for resident programs and L2 sharing. Gate/up uses eight
 warps, since four would need ~560 VGPRs per wave and leave one program per
 WGP. Down loads 128-wide K steps, which divide its K of 384 exactly. Both
 swizzle tiles over the XCDs so the tiles that share an expert's weights or an
-activation tile share an L2. MXFP4-activation prefill keeps the earlier
-four-warp tile with 256-wide K steps until it is measured.
+activation tile share an L2. The down projection loads its destination rows
+before the K loop to overlap the index read with the GEMM, and K-plane tiles
+stage the cast result directly into the TDM output tile in LDS without a
+separate layout conversion and its barriers. MXFP4-activation prefill keeps the
+earlier four-warp tile with 256-wide K steps until it is measured.
 
 The launcher resolves the row tile from the gathered row count and expert
 count unless the caller pins it. The kernels mask ragged M and N edges rather
