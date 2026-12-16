@@ -1158,8 +1158,11 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
         }
     }
     // Finish admission first so this plan's hits and destinations are held.
-    // Maintenance evictions join the same stream-ordered write-back drain.
-    if (builds_work && config_.kv_cache_proactive_eviction_watermark) coordinator_.ReclaimDeviceCapacity();
+    // Compaction can leave a moved tail unpinned before its copy lands.
+    // A write-back in this plan would read the destination before that copy.
+    if (builds_work && config_.kv_cache_proactive_eviction_watermark && !lone_requests_.ActedInPlan()) {
+        coordinator_.ReclaimDeviceCapacity();
+    }
     // What the build's admissions and restores evicted under the write-back
     // policy goes to the Host in this plan: their pages may already be granted
     // again, so the copy is stream-ordered and the runtime runs it ahead of
