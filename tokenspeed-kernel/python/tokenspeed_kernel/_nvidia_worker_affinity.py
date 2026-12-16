@@ -136,7 +136,7 @@ def launcher_cpus_unrestricted() -> bool:
 
 def prepare_nvidia_worker_affinity(
     device_ids: tuple[int, ...], *, stop_requested: Callable[[], bool] | None = None
-) -> Callable[[int], AbstractContextManager[None]] | None:
+) -> Callable[[int], AbstractContextManager[int | None]] | None:
     if not affinity_enabled(AFFINITY_SWITCH):
         return None
     # Keep the historical NVIDIA opt-out for a taskset or cpuset restriction.
@@ -146,6 +146,12 @@ def prepare_nvidia_worker_affinity(
     placements = _read_placements(device_ids, stop_requested=stop_requested)
     if not placements:
         return None
+    unknown = [i for i, placement in placements.items() if placement.numa_node is None]
+    if unknown:
+        logger.info(
+            f"GPUs {unknown} report no host NUMA node: their workers start on "
+            "NUMA-local CPUs without a memory bind"
+        )
 
     @contextmanager
     def bind(device_id: int):

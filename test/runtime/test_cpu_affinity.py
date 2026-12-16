@@ -290,7 +290,9 @@ def _no_driver_query(device_id):
     raise AssertionError("the launcher queried the CUDA driver")
 
 
-@pytest.mark.parametrize("mode", ["bound", "reordered", "off", "restricted", "libnuma"])
+@pytest.mark.parametrize(
+    "mode", ["bound", "reordered", "no_node", "off", "restricted", "libnuma"]
+)
 def test_a_cuda_worker_starts_with_its_memory_on_its_probed_node(
     monkeypatch, nvidia_launcher, memory_nodes, mode
 ):
@@ -307,6 +309,12 @@ def test_a_cuda_worker_starts_with_its_memory_on_its_probed_node(
             "_read_placements",
             lambda ids, *, stop_requested: reordered,
         )
+    if mode == "no_node":
+        # A driver before r535: the probe places the CPUs and reports no node.
+        unknown = {1: nvidia_affinity.WorkerPlacement((2, 3, 6, 7), None)}
+        monkeypatch.setattr(
+            nvidia_affinity, "_read_placements", lambda ids, *, stop_requested: unknown
+        )
     if mode == "off":
         monkeypatch.setenv("TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY", "false")
     if mode == "restricted":
@@ -316,7 +324,10 @@ def test_a_cuda_worker_starts_with_its_memory_on_its_probed_node(
     start = prepare_worker_start_context("cuda", Mapping(world_size=2), 2, nullcontext)
     with start(Mapping(rank=1, world_size=2)):
         bound = list(nodes)
+        placed = set(nvidia_launcher)
     assert not nodes
+    if mode in ("bound", "no_node"):
+        assert placed == {2, 3, 6, 7}
     # Without a CPU placement the launcher starts the worker with no start context.
     expected = {"bound": [1], "reordered": [0], "off": [], "restricted": []}
     assert bound == expected.get(mode, [None])

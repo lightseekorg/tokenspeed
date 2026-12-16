@@ -142,8 +142,18 @@ def test_the_probe_reports_each_device_node_in_the_worker_device_order(tmp_path)
     reordered CUDA_VISIBLE_DEVICES reorders the nodes with the CPU masks."""
     import torch
 
-    if torch.cuda.device_count() < 2:
+    # Two of this process's own GPUs, so a shared host's other GPUs stay untouched.
+    visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if visible is None:
+        ids = [
+            f"GPU-{torch.cuda.get_device_properties(i).uuid}"
+            for i in range(torch.cuda.device_count())
+        ]
+    else:
+        ids = [i.strip() for i in visible.split(",") if i.strip()]
+    if len(ids) < 2:
         pytest.skip("Requires two visible GPUs")
+    first, second = ids[:2]
 
     def probe(visible):
         out = tmp_path / f"{visible}.json"
@@ -155,6 +165,47 @@ def test_the_probe_reports_each_device_node_in_the_worker_device_order(tmp_path)
         )
         return json.loads(out.read_text())
 
-    forward, reverse = probe("0,1"), probe("1,0")
+    forward, reverse = probe(f"{first},{second}"), probe(f"{second},{first}")
     assert reverse["nodes"] == forward["nodes"][::-1]
     assert reverse["cpus"] == forward["cpus"][::-1]
+
+
+@pytest.mark.parametrize(
+    "driver", ["supported", "no_enum", "not_supported", "invalid_value", "other_error"]
+)
+def test_a_driver_without_the_host_node_attribute_reports_no_node(driver):
+    """Bindings or drivers before r535 lack CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID:
+    the GPU reports no node and the placement keeps its CPUs. Any other
+    driver error still raises."""
+    import enum
+
+    from tokenspeed_kernel.host_memory import _CudaDriver
+
+    class CUresult(enum.Enum):
+        CUDA_SUCCESS = 0
+        CUDA_ERROR_INVALID_VALUE = 1
+        CUDA_ERROR_NOT_SUPPORTED = 801
+        CUDA_ERROR_UNKNOWN = 999
+
+    result = {
+        "supported": CUresult.CUDA_SUCCESS,
+        "not_supported": CUresult.CUDA_ERROR_NOT_SUPPORTED,
+        "invalid_value": CUresult.CUDA_ERROR_INVALID_VALUE,
+        "other_error": CUresult.CUDA_ERROR_UNKNOWN,
+    }.get(driver)
+    attributes = (
+        SimpleNamespace()
+        if driver == "no_enum"
+        else SimpleNamespace(CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID=7)
+    )
+    cuda = _CudaDriver.__new__(_CudaDriver)
+    cuda._cu = SimpleNamespace(
+        CUresult=CUresult,
+        CUdevice_attribute=attributes,
+        cuDeviceGetAttribute=lambda attribute, device: (result, 1),
+    )
+    if driver == "other_error":
+        with pytest.raises(RuntimeError, match="CUDA_ERROR_UNKNOWN"):
+            cuda.host_numa_node(0)
+        return
+    assert cuda.host_numa_node(0) == (1 if driver == "supported" else None)
