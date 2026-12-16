@@ -43,6 +43,7 @@ from ci_system.ci_register import register_cuda_ci
 register_cuda_ci(est_time=10, suite="runtime-1gpu")
 
 from tokenspeed.runtime.distributed.mapping import Mapping
+from tokenspeed.runtime.execution import forward_step
 from tokenspeed.runtime.execution.drafter.dummy import DummyDrafter
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.forward_step import (
@@ -59,6 +60,7 @@ from tokenspeed.runtime.layers.attention.backends.specific.qwen4_exp import (
 )
 from tokenspeed.runtime.moe.expert_load_rows import ExpertLoadRowMask
 from tokenspeed.runtime.sampling.backends.base import CUDA_GRAPH_VARIANT_DEFAULT
+from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 
 def _runner(
@@ -522,6 +524,70 @@ def test_runner_arms_mega_moe_counts_only_for_whole_batch_layouts(
     # staging reads; otherwise it writes none and MegaMoE routes every row.
     expected = mega_moe_live_requests(config.device) if armed else None
     assert runner._mega_moe_live_requests is expected
+
+
+@pytest.mark.parametrize("mode", ["chain", "packed", "tree", "overlap", "dependent"])
+def test_only_the_recorded_independent_chain_owns_the_state_commit(monkeypatch, mode):
+    runner, _, _ = _runner(
+        use_graph=True, has_drafter=True, consumers=(), fail_forward=False
+    )
+    binding = object()
+    prepared = []
+    forwards = []
+
+    class RecordingBackend(AttentionBackend):
+        def __init__(self):
+            self._init_pool_binding()
+
+        def refresh_decode_metadata(self, *args, **kwargs):
+            pass
+
+        def prepare_graph_state_commit(self, bs):
+            prepared.append((bs, len(forwards)))
+            return binding
+
+    def forward(*, bs, ctx, sampling_info):
+        # The warmups and capture reuse the same context. Snapshot each value.
+        forwards.append((forward_step.get_is_capture_mode(), ctx.graph_state_commit))
+        return ()
+
+    # Run the real capture loop on CPU without device graphs or a process group.
+    class Graph:
+        def pool(self):
+            return None
+
+    monkeypatch.setattr(forward_step, "global_graph_memory_pool", None)
+    monkeypatch.setattr(torch.cpu, "CUDAGraph", Graph, raising=False)
+    monkeypatch.setattr(torch.cuda, "graph", lambda *a, **kw: nullcontext())
+    runner.device_module = torch.cpu
+    runner.stream = torch.cpu.Stream()
+    runner.memory_saver_adapter = TorchMemorySaverAdapter.create(False, device="cpu")
+    runner._capture_barrier = lambda: None
+    runner.deepep_adapter = forward_step.DeepEPCudaGraphRunnerAdapter()
+    runner.dp_size = 1
+    runner.vocab_size = 32
+    runner.grammar_backend = "none"
+    runner.capturable_grammar = runner.eager_grammar_buffers = None
+    runner.draft_attn_backend = runner.sampling_backend = None
+    runner._placeholder_tables = {}
+    runner.attn_backend = RecordingBackend()
+    runner._forward_func = forward
+    runner.config.spec_draft_tree = mode == "tree"
+    runner.draft_overlap = (
+        SimpleNamespace(capture=nullcontext) if mode == "overlap" else None
+    )
+    runner.drafter.supports_concurrent_state_commit = mode != "dependent"
+    if mode == "packed":
+        runner.drafter.decode_graph_query_capacities = lambda bs: (bs * 3,)
+        runner.drafter.prepare_decode_graph_token_capture_layout = lambda **kw: None
+
+    (plan,) = runner._cuda_graph_capture_plans(bs=2)
+    recorded = runner._capture_one(plan, observer=nullcontext())
+
+    expected = binding if mode == "chain" else None
+    assert prepared == ([(plan.bs, 4)] if mode == "chain" else [])
+    assert forwards == [(False, None)] * 4 + [(True, expected)]
+    assert recorded.state_commit is expected
 
 
 def _runner_with_graph_commit():
