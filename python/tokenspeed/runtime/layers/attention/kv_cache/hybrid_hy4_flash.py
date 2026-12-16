@@ -149,7 +149,7 @@ class HybridHy4FlashTokenToKVPool(MLATokenToKVPool):
 
     @override
     def get_value_buffer(self, layer_id: int) -> torch.Tensor:
-        return self.get_key_buffer(layer_id)[..., : -self.qk_rope_head_dim]
+        return self.get_key_buffer(layer_id)[..., : self.kv_lora_rank]
 
     @override
     def set_kv_buffer(
@@ -163,10 +163,74 @@ class HybridHy4FlashTokenToKVPool(MLATokenToKVPool):
         self.set_mla_kv_buffer(
             layer,
             loc,
-            cache_k[..., : -self.qk_rope_head_dim],
-            cache_k[..., -self.qk_rope_head_dim :],
+            cache_k[..., : self.kv_lora_rank],
+            cache_k[..., self.kv_lora_rank :],
             write_mask=None,
         )
+
+    @override
+    def set_mla_kv_buffer(
+        self,
+        layer: PagedAttention,
+        loc: torch.Tensor,
+        cache_k_nope: torch.Tensor,
+        cache_k_rope: torch.Tensor,
+        sanitize: bool | None = None,
+        *,
+        write_mask: torch.Tensor | None,
+    ) -> None:
+        cache = self.get_key_buffer(layer.layer_id)
+        if not cache.is_cuda:
+            flat = cache.reshape(-1, cache.shape[-1])
+            combined = torch.cat(
+                (
+                    cache_k_nope.reshape(loc.numel(), -1),
+                    cache_k_rope.reshape(loc.numel(), -1),
+                ),
+                dim=-1,
+            ).to(flat.dtype)
+            slots = loc.to(torch.int64)
+            if write_mask is not None:
+                mask = write_mask.to(torch.bool).reshape(-1)
+                slots = slots[mask]
+                combined = combined[mask]
+            flat[slots] = combined
+            return
+        super().set_mla_kv_buffer(
+            layer,
+            loc,
+            cache_k_nope,
+            cache_k_rope,
+            sanitize=sanitize,
+            write_mask=write_mask,
+        )
+
+    @override
+    def read_latent_rows(
+        self, rows: torch.Tensor, loc: torch.Tensor, dst_dtype: torch.dtype
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        latent_dim = self.kv_lora_rank
+        rope_dim = rows.shape[-1] - latent_dim
+        if not rows.is_cuda:
+            flat = rows.reshape(-1, rows.shape[-1])
+            gathered = flat[loc.to(torch.int64)]
+            if gathered.dtype != dst_dtype:
+                gathered = gathered.to(dst_dtype)
+            nope, rope = gathered.unsqueeze(1).split((latent_dim, rope_dim), dim=-1)
+            return nope.contiguous(), rope.contiguous()
+
+        nope = torch.empty(
+            (loc.numel(), 1, latent_dim),
+            device=rows.device,
+            dtype=dst_dtype,
+        )
+        rope = torch.empty(
+            (loc.numel(), 1, rope_dim),
+            device=rows.device,
+            dtype=dst_dtype,
+        )
+        get_mla_kv_buffer_triton(rows, loc, nope, rope)
+        return nope, rope
 
     @override
     def get_mla_kv_buffer(
@@ -176,29 +240,7 @@ class HybridHy4FlashTokenToKVPool(MLATokenToKVPool):
         dst_dtype: torch.dtype | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         cache = self.get_key_buffer(layer.layer_id)
-        latent_dim = cache.shape[-1] - self.qk_rope_head_dim
-        out_dtype = dst_dtype or self.dtype
-        if not cache.is_cuda:
-            page_size = cache.shape[1]
-            slots = loc.to(torch.int64)
-            gathered = cache[slots // page_size, slots % page_size]
-            if gathered.dtype != out_dtype:
-                gathered = gathered.to(out_dtype)
-            nope, rope = gathered.split((latent_dim, self.qk_rope_head_dim), dim=-1)
-            return nope.contiguous(), rope.contiguous()
-
-        nope = torch.empty(
-            (loc.numel(), 1, latent_dim),
-            device=cache.device,
-            dtype=out_dtype,
-        )
-        rope = torch.empty(
-            (loc.numel(), 1, self.qk_rope_head_dim),
-            device=cache.device,
-            dtype=out_dtype,
-        )
-        get_mla_kv_buffer_triton(cache, loc, nope, rope)
-        return nope, rope
+        return self.read_latent_rows(cache, loc, dst_dtype or self.dtype)
 
     def get_index_k_buffer(self, layer_id: int) -> torch.Tensor:
         try:

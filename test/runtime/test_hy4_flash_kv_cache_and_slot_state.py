@@ -127,11 +127,14 @@ def test_hybrid_hy4_pool_index_k_views_and_tail_state():
 
 
 def test_hy4_router_shared_topk_slots_lifecycle():
+    from types import SimpleNamespace
+
     router = Hy4FlashCacheGroupRouter.__new__(Hy4FlashCacheGroupRouter)
     router._hy4_shared_topk_layers = frozenset()
     router._hy4_shared_topk_slots = {}
     router._hy4_shared_prefill_topk_slots = {}
     router._offload_adapter = None
+    router._sparse_topk = SimpleNamespace(write_slots={})
 
     t25 = torch.tensor([[0, 1, 2, -1]], dtype=torch.int32)
     p25 = torch.tensor([[3, 4, 5, -1]], dtype=torch.int32)
@@ -454,3 +457,138 @@ def test_engram_inputs_normalize_hash_multimodal_pad_values():
     assert raw_ids[1].item() == img_hash
     assert ngram_tokens[2].tolist() == [11, 120120, 10]
     assert ngram_tokens[4].tolist() == [12, 120122, 11]
+
+
+def test_hybrid_hy4_pool_splits_unequal_dsa_and_swa_rope_widths_at_kv_lora_rank():
+    from types import SimpleNamespace
+
+    pool = HybridHy4FlashTokenToKVPool.__new__(HybridHy4FlashTokenToKVPool)
+    pool.kv_lora_rank = 512
+    pool.qk_rope_head_dim = 64
+    pool.dtype = torch.bfloat16
+    pool.store_dtype = torch.bfloat16
+    pool.quant_method = "none"
+    pool.layerwise_load_tracker = None
+    pool.kv_buffer = [
+        torch.zeros((2, 4, 512 + 64), dtype=torch.bfloat16),
+        torch.zeros((2, 4, 512 + 128), dtype=torch.bfloat16),
+    ]
+
+    loc = torch.tensor([1, 5], dtype=torch.int64)
+    dsa_rows = torch.randn(2, 576, dtype=torch.bfloat16)
+    swa_rows = torch.randn(2, 640, dtype=torch.bfloat16)
+    dsa_layer = SimpleNamespace(layer_id=0)
+    swa_layer = SimpleNamespace(layer_id=1)
+
+    pool.set_kv_buffer(dsa_layer, loc, dsa_rows, dsa_rows)
+    pool.set_kv_buffer(swa_layer, loc, swa_rows, swa_rows)
+
+    assert pool.get_value_buffer(0).shape == (2, 4, 512)
+    assert pool.get_value_buffer(1).shape == (2, 4, 512)
+
+    dsa_nope, dsa_rope = pool.get_mla_kv_buffer(dsa_layer, loc)
+    swa_nope, swa_rope = pool.get_mla_kv_buffer(swa_layer, loc)
+    assert (dsa_nope.shape, dsa_rope.shape) == ((2, 1, 512), (2, 1, 64))
+    assert (swa_nope.shape, swa_rope.shape) == ((2, 1, 512), (2, 1, 128))
+    torch.testing.assert_close(dsa_nope.squeeze(1), dsa_rows[:, :512])
+    torch.testing.assert_close(dsa_rope.squeeze(1), dsa_rows[:, 512:])
+    torch.testing.assert_close(swa_nope.squeeze(1), swa_rows[:, :512])
+    torch.testing.assert_close(swa_rope.squeeze(1), swa_rows[:, 512:])
+
+
+def test_hy4_kpool_sparse_selection_reserves_current_group_and_caps_at_index_topk():
+    from tokenspeed_kernel.ops.attention.kpool.hy4_compress import (
+        hy4_expand_511_plus_current,
+        hy4_kpool_decode_topk,
+        hy4_quantize_and_store_index_k,
+    )
+
+    pool_size = 4
+    group_topk = 512
+    index_topk = group_topk * pool_size
+    index_page_size = 16
+    kv_page_size = 64
+    num_pools = 520
+    num_index_pages = (num_pools + index_page_size - 1) // index_page_size
+    num_kv_pages = (num_pools * pool_size + kv_page_size - 1) // kv_page_size
+
+    # Allocate packed FP8+scale index cache: 16 * 128 FP8 bytes + 16 * 4 scale bytes per page.
+    page_bytes = index_page_size * 128 + index_page_size * 4
+    pooled_k_cache = torch.zeros(
+        (num_index_pages, index_page_size, page_bytes // index_page_size),
+        dtype=torch.uint8,
+    )
+    values_view = torch.as_strided(
+        pooled_k_cache,
+        (num_index_pages, index_page_size, 128),
+        (page_bytes, 128, 1),
+    ).view(torch.float8_e4m3fn)
+    scales_view = torch.as_strided(
+        pooled_k_cache,
+        (num_index_pages, index_page_size, 4),
+        (page_bytes, 4, 1),
+        index_page_size * 128,
+    ).view(torch.int32)
+
+    # Strictly decreasing positive scores across pools 0..519 so later groups
+    # (including the query's own group 512 at ctx=2052) rank worst historically.
+    group_keys = torch.zeros((num_pools, 128), dtype=torch.float32)
+    group_keys[:, 0] = torch.linspace(10.0, 0.1, steps=num_pools)
+    hy4_quantize_and_store_index_k(
+        group_keys,
+        torch.arange(num_pools, dtype=torch.int64),
+        values_view,
+        scales_view,
+    )
+
+    index_table = torch.arange(num_index_pages, dtype=torch.int32).unsqueeze(0)
+    kv_table = torch.arange(num_kv_pages, dtype=torch.int32).unsqueeze(0)
+    q = torch.zeros((1, 2, 128), dtype=torch.bfloat16)
+    q[:, :, 0] = 1.0
+    weights = torch.ones((1, 2), dtype=torch.float32)
+
+    expected_counts = {2048: 2048, 2049: 2045, 2051: 2047, 2052: 2048, 2056: 2048}
+    for ctx_len, expected_len in expected_counts.items():
+        slots, lens = hy4_kpool_decode_topk(
+            q,
+            pooled_k_cache,
+            weights,
+            torch.tensor([ctx_len], dtype=torch.int32),
+            index_table,
+            kv_table,
+            pool_size=pool_size,
+            page_size=index_page_size,
+            kv_page_size=kv_page_size,
+            topk_pools=group_topk,
+            softmax_scale=1.0,
+        )
+        assert slots.shape == (1, index_topk)
+        assert int(lens[0].item()) == expected_len
+        valid_slots = set(slots[0, :expected_len].tolist())
+        assert (slots[0, expected_len:] == -1).all()
+        # Query's own group [g_q * 4, ctx_len) must always be recalled unconditionally.
+        g_q = (ctx_len - 1) // pool_size
+        own_group_slots = set(range(g_q * pool_size, ctx_len))
+        assert own_group_slots.issubset(valid_slots)
+        if ctx_len > index_topk:
+            # Top-511 historical pools are pools 0..510 -> raw slots 0..2043.
+            assert valid_slots == set(range(2044)) | own_group_slots
+
+    # Also verify two-stage drop-worst compaction from an unordered 512-pool candidate list.
+    shuffled_cands = torch.randperm(512, dtype=torch.int32).unsqueeze(0)
+    slots_2056, lens_2056 = hy4_expand_511_plus_current(
+        q,
+        pooled_k_cache,
+        weights,
+        shuffled_cands,
+        torch.tensor([2056], dtype=torch.int32),
+        torch.tensor([0], dtype=torch.int32),
+        index_table,
+        kv_table,
+        pool_size=pool_size,
+        page_size=index_page_size,
+        kv_page_size=kv_page_size,
+        group_topk=group_topk,
+    )
+    assert int(lens_2056[0].item()) == 2048
+    assert set(slots_2056[0].tolist()) == set(range(2044)) | set(range(2052, 2056))

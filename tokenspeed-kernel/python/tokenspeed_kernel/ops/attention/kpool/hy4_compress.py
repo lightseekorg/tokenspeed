@@ -26,8 +26,10 @@ import torch
 import torch.nn.functional as F
 from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.ops.kvcache.index_k_scale import (
+    decode_index_k_scale,
     encode_index_k_scale,
     index_k_scale_ue8m0,
+    index_k_scale_value,
     index_k_scale_word,
     round_index_k_scale,
 )
@@ -249,9 +251,697 @@ def hy4_quantize_and_store_index_k(
     )
 
 
+@triton.jit(
+    do_not_specialize=[
+        "out_stride",
+        "pool_indices_stride",
+        "index_table_stride",
+        "index_table_cols",
+        "kv_table_stride",
+        "kv_table_cols",
+    ],
+    do_not_specialize_on_alignment=[
+        "out",
+        "lens",
+        "index_block_table",
+        "kv_block_table",
+    ],
+)
+def _hy4_expand_511_plus_current_kernel(
+    out,
+    out_stride,
+    lens,
+    q,
+    pooled_k_fp8,
+    pooled_k_scale,
+    weights,
+    pool_indices,
+    pool_indices_stride,
+    causal_lens,
+    req_ids,
+    index_block_table,
+    index_table_stride,
+    index_table_cols,
+    kv_block_table,
+    kv_table_stride,
+    kv_table_cols,
+    cache_page_stride_bytes: tl.constexpr,
+    index_page_size: tl.constexpr,
+    kv_page_size: tl.constexpr,
+    pool_size: tl.constexpr,
+    group_topk: tl.constexpr,
+    out_cols: tl.constexpr,
+    num_heads: tl.constexpr,
+    softmax_scale: tl.constexpr,
+    APPLY_RELU: tl.constexpr,
+    UE8M0: tl.constexpr,
+    HAS_POOL_INDICES: tl.constexpr,
+    TILE_M: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    BLOCK_OUT: tl.constexpr,
+):
+    token = tl.program_id(0)
+    req = tl.load(req_ids + token).to(tl.int32)
+    seq_len = tl.maximum(tl.load(causal_lens + token).to(tl.int32), 0)
+    hist_pools = tl.where(seq_len > 0, (seq_len - 1) // pool_size, 0)
+
+    count = tl.zeros((), dtype=tl.int32)
+    if hist_pools < group_topk:
+        for start in range(0, out_cols, BLOCK_OUT):
+            cols = start + tl.arange(0, BLOCK_OUT)
+            in_range = cols < out_cols
+            valid = in_range & (cols < seq_len)
+            raw_slot = cols
+            page_idx = raw_slot // kv_page_size
+            valid &= page_idx < kv_table_cols
+            page = tl.load(
+                kv_block_table + req.to(tl.int64) * kv_table_stride + page_idx,
+                mask=valid,
+                other=0,
+            ).to(tl.int32)
+            global_slot = page * kv_page_size + (raw_slot - page_idx * kv_page_size)
+            tl.store(
+                out + token.to(tl.int64) * out_stride + cols,
+                tl.where(valid, global_slot, -1),
+                mask=in_range,
+            )
+            count += tl.sum(valid.to(tl.int32), axis=0)
+        tl.store(lens + token, count)
+        return
+
+    dims = tl.arange(0, 128)
+    heads = tl.arange(0, BLOCK_H)
+    q_tile = tl.load(
+        q + (token.to(tl.int64) * num_heads + heads[:, None]) * 128 + dims[None, :],
+        mask=heads[:, None] < num_heads,
+        other=0.0,
+    ).to(tl.bfloat16)
+    head_weights = tl.load(
+        weights + token.to(tl.int64) * num_heads + heads,
+        mask=heads < num_heads,
+        other=0.0,
+    ).to(tl.float32)
+
+    best_min_score = float("inf")
+    best_drop_pool = tl.full((), -1, dtype=tl.int32)
+    best_drop_rank = tl.full((), group_topk - 1, dtype=tl.int32)
+
+    for tile_start in range(0, group_topk, TILE_M):
+        r = tile_start + tl.arange(0, TILE_M)
+        in_topk = r < group_topk
+        if HAS_POOL_INDICES and hist_pools > group_topk:
+            cand = tl.load(
+                pool_indices + token.to(tl.int64) * pool_indices_stride + r,
+                mask=in_topk,
+                other=-1,
+            ).to(tl.int32)
+        else:
+            cand = r.to(tl.int32)
+        valid_cand = in_topk & (cand >= 0) & (cand < hist_pools)
+        idx_page_col = cand // index_page_size
+        valid_cand &= idx_page_col < index_table_cols
+        idx_page = tl.load(
+            index_block_table + req.to(tl.int64) * index_table_stride + idx_page_col,
+            mask=valid_cand,
+            other=0,
+        ).to(tl.int64)
+        idx_offset = (cand - idx_page_col * index_page_size).to(tl.int64)
+        fp8_base = idx_page * cache_page_stride_bytes + idx_offset * 128
+        scale_base = (
+            idx_page * (cache_page_stride_bytes // 4)
+            + (index_page_size * 128) // 4
+            + idx_offset
+        )
+        k_tile = tl.load(
+            pooled_k_fp8 + fp8_base[:, None] + dims[None, :],
+            mask=valid_cand[:, None],
+            other=0.0,
+        ).to(tl.bfloat16)
+        k_scale = index_k_scale_value(
+            tl.load(pooled_k_scale + scale_base, mask=valid_cand, other=0),
+            UE8M0,
+        )
+        head_scores = tl.dot(k_tile, tl.trans(q_tile), out_dtype=tl.float32) * (
+            k_scale[:, None] * softmax_scale
+        )
+        if APPLY_RELU:
+            head_scores = tl.maximum(head_scores, 0.0)
+        raw_scores = tl.sum(head_scores * head_weights[None, :], axis=1)
+
+        cand_scores = tl.where(
+            in_topk,
+            tl.where(valid_cand, raw_scores, -float("inf")),
+            float("inf"),
+        )
+        cand_key = tl.where(valid_cand, cand, 2147483647)
+        tile_min = tl.min(cand_scores, axis=0)
+        is_min = in_topk & (cand_scores == tile_min)
+        tile_worst_pool = tl.max(tl.where(is_min, cand_key, -1), axis=0)
+        tile_drop_rank = tl.max(
+            tl.where(
+                is_min & (cand_key == tile_worst_pool),
+                r.to(tl.int32),
+                -1,
+            ),
+            axis=0,
+        )
+        better_drop = (tile_min < best_min_score) | (
+            (tile_min == best_min_score) & (tile_worst_pool > best_drop_pool)
+        )
+        best_min_score = tl.where(better_drop, tile_min, best_min_score)
+        best_drop_pool = tl.where(better_drop, tile_worst_pool, best_drop_pool)
+        best_drop_rank = tl.where(better_drop, tile_drop_rank, best_drop_rank)
+
+    hist_cols = (group_topk - 1) * pool_size
+    tail_base = hist_pools * pool_size
+    tail_count = seq_len - tail_base
+
+    for start in range(0, out_cols, BLOCK_OUT):
+        cols = start + tl.arange(0, BLOCK_OUT)
+        in_range = cols < out_cols
+        is_hist = in_range & (cols < hist_cols)
+        out_group = cols // pool_size
+        pool_slot = cols - out_group * pool_size
+        src_rank = out_group + tl.where(out_group >= best_drop_rank, 1, 0)
+        if HAS_POOL_INDICES and hist_pools > group_topk:
+            sel_pool = tl.load(
+                pool_indices + token.to(tl.int64) * pool_indices_stride + src_rank,
+                mask=is_hist,
+                other=-1,
+            ).to(tl.int32)
+        else:
+            sel_pool = src_rank.to(tl.int32)
+        valid_hist = is_hist & (sel_pool >= 0) & (sel_pool < hist_pools)
+        hist_raw_slot = sel_pool * pool_size + pool_slot
+
+        tail_offset = cols - hist_cols
+        is_tail = in_range & (cols >= hist_cols) & (tail_offset < tail_count)
+        raw_slot = tl.where(is_tail, tail_base + tail_offset, hist_raw_slot)
+        valid = (valid_hist | is_tail) & (raw_slot >= 0) & (raw_slot < seq_len)
+
+        page_idx = raw_slot // kv_page_size
+        valid &= page_idx < kv_table_cols
+        page = tl.load(
+            kv_block_table + req.to(tl.int64) * kv_table_stride + page_idx,
+            mask=valid,
+            other=0,
+        ).to(tl.int32)
+        global_slot = page * kv_page_size + (raw_slot - page_idx * kv_page_size)
+        tl.store(
+            out + token.to(tl.int64) * out_stride + cols,
+            tl.where(valid, global_slot, -1),
+            mask=in_range,
+        )
+        count += tl.sum(valid.to(tl.int32), axis=0)
+
+    tl.store(lens + token, count)
+
+
+def _hy4_kpool_cache_views_cpu(
+    pooled_k_cache: torch.Tensor, page_size: int, head_dim: int = 128
+) -> tuple[torch.Tensor, torch.Tensor]:
+    page_stride = pooled_k_cache.stride(0)
+    values = torch.as_strided(
+        pooled_k_cache,
+        (pooled_k_cache.shape[0], page_size, head_dim),
+        (page_stride, head_dim, 1),
+    ).view(torch.float8_e4m3fn)
+    scales = torch.as_strided(
+        pooled_k_cache,
+        (pooled_k_cache.shape[0], page_size, 4),
+        (page_stride, 4, 1),
+        pooled_k_cache.storage_offset() + page_size * head_dim,
+    ).view(torch.int32)
+    return values, decode_index_k_scale(scales)
+
+
+def _hy4_select_and_expand_cpu(
+    q: torch.Tensor,
+    pooled_k_cache: torch.Tensor,
+    weights: torch.Tensor,
+    pool_indices: torch.Tensor | None,
+    causal_lens: torch.Tensor,
+    req_ids: torch.Tensor,
+    index_block_table: torch.Tensor,
+    kv_block_table: torch.Tensor,
+    *,
+    pool_size: int,
+    page_size: int,
+    kv_page_size: int,
+    group_topk: int,
+    softmax_scale: float,
+    apply_relu: bool,
+    out: torch.Tensor,
+    lens_out: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    num_tokens, _, head_dim = q.shape
+    out.fill_(-1)
+    lens_out.zero_()
+    if num_tokens == 0:
+        return out, lens_out
+
+    values_fp8, scales_fp32 = _hy4_kpool_cache_views_cpu(
+        pooled_k_cache, page_size=page_size, head_dim=head_dim
+    )
+    for tok in range(num_tokens):
+        seq_len = max(int(causal_lens[tok].item()), 0)
+        if seq_len == 0:
+            continue
+        req = int(req_ids[tok].item())
+        hist_pools = (seq_len - 1) // pool_size
+        if hist_pools < group_topk:
+            raw_slots = list(range(seq_len))
+        elif pool_indices is not None and hist_pools > group_topk:
+            cands = pool_indices[tok, :group_topk].to(torch.int64)
+            valid = (cands >= 0) & (cands < hist_pools)
+            safe_cands = torch.where(valid, cands, 0)
+            idx_pages = index_block_table[req, safe_cands // page_size].to(torch.int64)
+            idx_offs = safe_cands % page_size
+            keys = (
+                values_fp8.view(torch.uint8)[idx_pages, idx_offs]
+                .view(torch.float8_e4m3fn)
+                .float()
+                * scales_fp32[idx_pages, idx_offs]
+            )
+            head_scores = torch.matmul(q[tok].float(), keys.t()) * float(softmax_scale)
+            if apply_relu:
+                head_scores = F.relu(head_scores)
+            logits = torch.matmul(weights[tok].float(), head_scores)
+            logits = torch.where(valid, logits, torch.full_like(logits, -float("inf")))
+            min_val = float(logits.min().item())
+            cand_keys = torch.where(valid, cands, torch.full_like(cands, 2**31 - 1))
+            tie_mask = logits == min_val
+            worst_pool = int(cand_keys[tie_mask].max().item())
+            drop_rank = int(
+                torch.nonzero(tie_mask & (cand_keys == worst_pool), as_tuple=False)[
+                    -1, 0
+                ].item()
+            )
+            chosen_pools = [
+                int(cands[g + (1 if g >= drop_rank else 0)].item())
+                for g in range(group_topk - 1)
+            ]
+            raw_slots = [
+                p * pool_size + off
+                for p in chosen_pools
+                if 0 <= p < hist_pools
+                for off in range(pool_size)
+            ]
+            raw_slots.extend(range(hist_pools * pool_size, seq_len))
+        else:
+            pool_ids = torch.arange(hist_pools, dtype=torch.int64)
+            idx_pages = index_block_table[req, pool_ids // page_size].to(torch.int64)
+            idx_offs = pool_ids % page_size
+            keys = (
+                values_fp8.view(torch.uint8)[idx_pages, idx_offs]
+                .view(torch.float8_e4m3fn)
+                .float()
+                * scales_fp32[idx_pages, idx_offs]
+            )
+            head_scores = torch.matmul(q[tok].float(), keys.t()) * float(softmax_scale)
+            if apply_relu:
+                head_scores = F.relu(head_scores)
+            logits = torch.matmul(weights[tok].float(), head_scores)
+            if hist_pools == group_topk:
+                min_val = float(logits.min().item())
+                drop_rank = int(
+                    torch.nonzero(logits == min_val, as_tuple=False)[-1, 0].item()
+                )
+                chosen_pools = [
+                    g + (1 if g >= drop_rank else 0) for g in range(group_topk - 1)
+                ]
+            else:
+                chosen_pools = torch.topk(
+                    logits, k=group_topk - 1, dim=-1
+                ).indices.tolist()
+            raw_slots = [
+                p * pool_size + off for p in chosen_pools for off in range(pool_size)
+            ]
+            raw_slots.extend(range(hist_pools * pool_size, seq_len))
+
+        count = 0
+        for col, raw_slot in enumerate(raw_slots):
+            kv_page_col = raw_slot // kv_page_size
+            if kv_page_col >= kv_block_table.shape[1]:
+                continue
+            kv_page = int(kv_block_table[req, kv_page_col].item())
+            out[tok, col] = kv_page * kv_page_size + (raw_slot % kv_page_size)
+            count += 1
+        lens_out[tok] = count
+    return out, lens_out
+
+
+def hy4_expand_511_plus_current(
+    q: torch.Tensor,
+    pooled_k_cache: torch.Tensor,
+    weights: torch.Tensor,
+    pool_indices: torch.Tensor | None,
+    causal_lens: torch.Tensor,
+    req_ids: torch.Tensor,
+    index_block_table: torch.Tensor,
+    kv_block_table: torch.Tensor,
+    *,
+    pool_size: int,
+    page_size: int,
+    kv_page_size: int,
+    group_topk: int,
+    softmax_scale: float = 1.0,
+    apply_relu: bool = True,
+    out: torch.Tensor | None = None,
+    lens_out: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Expand at most ``group_topk - 1`` closed history pools plus the query's own group.
+
+    Matches ``HYV4FlashCompressedIndexer``: a query only scores groups that closed
+    strictly before its own group (``pool_id < (causal_len - 1) // pool_size``) and
+    unconditionally recalls the visible tokens of its own group, capping total
+    recalled tokens at ``group_topk * pool_size`` (2048).
+    """
+    num_tokens, num_heads, head_dim = q.shape
+    if head_dim != 128:
+        raise ValueError(
+            f"hy4_expand_511_plus_current expects head_dim=128, got {head_dim}"
+        )
+    out_cols = int(group_topk) * int(pool_size)
+    if out is None:
+        out = torch.empty((num_tokens, out_cols), dtype=torch.int32, device=q.device)
+    elif (
+        tuple(out.shape) != (num_tokens, out_cols)
+        or out.dtype != torch.int32
+        or out.device != q.device
+    ):
+        raise ValueError(f"out must be int32 {(num_tokens, out_cols)} on {q.device}")
+    if lens_out is None:
+        lens_out = torch.empty((num_tokens,), dtype=torch.int32, device=q.device)
+    elif (
+        tuple(lens_out.shape) != (num_tokens,)
+        or lens_out.dtype != torch.int32
+        or lens_out.device != q.device
+    ):
+        raise ValueError(f"lens_out must be int32 {(num_tokens,)} on {q.device}")
+    if num_tokens == 0:
+        return out, lens_out
+    if not q.is_cuda:
+        return _hy4_select_and_expand_cpu(
+            q=q,
+            pooled_k_cache=pooled_k_cache,
+            weights=weights,
+            pool_indices=pool_indices,
+            causal_lens=causal_lens,
+            req_ids=req_ids,
+            index_block_table=index_block_table,
+            kv_block_table=kv_block_table,
+            pool_size=int(pool_size),
+            page_size=int(page_size),
+            kv_page_size=int(kv_page_size),
+            group_topk=int(group_topk),
+            softmax_scale=float(softmax_scale),
+            apply_relu=bool(apply_relu),
+            out=out,
+            lens_out=lens_out,
+        )
+
+    q_contig = q.to(torch.bfloat16).contiguous()
+    w_contig = weights.contiguous()
+    causal_i32 = causal_lens.to(device=q.device, dtype=torch.int32).contiguous()
+    req_i32 = req_ids.to(device=q.device, dtype=torch.int32).contiguous()
+    idx_table_i32 = index_block_table.to(
+        device=q.device, dtype=torch.int32
+    ).contiguous()
+    kv_table_i32 = kv_block_table.to(device=q.device, dtype=torch.int32).contiguous()
+    has_pool_indices = pool_indices is not None
+    pool_idx_arg = (
+        pool_indices.to(device=q.device, dtype=torch.int32).contiguous()
+        if has_pool_indices
+        else out.new_empty((1, 1))
+    )
+
+    tile_m = max(16, min(64, triton.next_power_of_2(int(group_topk))))
+    block_h = max(16, triton.next_power_of_2(int(num_heads)))
+    block_out = min(triton.next_power_of_2(out_cols), 1024)
+    _hy4_expand_511_plus_current_kernel[(num_tokens,)](
+        out,
+        out.stride(0),
+        lens_out,
+        q_contig,
+        pooled_k_cache.view(torch.float8_e4m3fn),
+        pooled_k_cache.view(torch.int32),
+        w_contig,
+        pool_idx_arg,
+        pool_idx_arg.stride(0),
+        causal_i32,
+        req_i32,
+        idx_table_i32,
+        idx_table_i32.stride(0),
+        idx_table_i32.shape[1],
+        kv_table_i32,
+        kv_table_i32.stride(0),
+        kv_table_i32.shape[1],
+        cache_page_stride_bytes=pooled_k_cache.stride(0),
+        index_page_size=int(page_size),
+        kv_page_size=int(kv_page_size),
+        pool_size=int(pool_size),
+        group_topk=int(group_topk),
+        out_cols=out_cols,
+        num_heads=int(num_heads),
+        softmax_scale=float(softmax_scale),
+        APPLY_RELU=bool(apply_relu),
+        UE8M0=index_k_scale_ue8m0(),
+        HAS_POOL_INDICES=has_pool_indices,
+        TILE_M=tile_m,
+        BLOCK_H=block_h,
+        BLOCK_OUT=block_out,
+        num_warps=8,
+        num_stages=1,
+    )
+    return out, lens_out
+
+
+def hy4_kpool_prefill_topk(
+    q: torch.Tensor,
+    pooled_k_cache: torch.Tensor,
+    weights: torch.Tensor,
+    index_block_table: torch.Tensor,
+    kv_block_table: torch.Tensor,
+    *,
+    pool_size: int,
+    page_size: int,
+    kv_page_size: int,
+    topk_pools: int,
+    softmax_scale: float,
+    req_ids: torch.Tensor,
+    causal_lens: torch.Tensor,
+    pool_workspace_slots: torch.Tensor,
+    row_starts: torch.Tensor,
+    max_seq_len: int,
+    apply_relu: bool = True,
+    out: torch.Tensor | None = None,
+    lens_out: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Select up to ``topk_pools - 1`` closed history pools plus the current group in prefill."""
+    pool_size = int(pool_size)
+    topk_pools = int(topk_pools)
+    pool_indices: torch.Tensor | None = None
+    if q.is_cuda and q.shape[0] > 0:
+        hist_max_num_pools = max((int(max_seq_len) - 1) // pool_size, 0)
+        if hist_max_num_pools > topk_pools:
+            from tokenspeed_kernel.ops.attention.kpool import kpool_prefill_select_pools
+
+            hist_causal_lens = (
+                causal_lens.to(device=q.device, dtype=torch.int32) - 1
+            ).clamp_min(0)
+            hist_row_ends = row_starts.to(
+                device=q.device, dtype=torch.int32
+            ) + torch.div(hist_causal_lens, pool_size, rounding_mode="floor")
+            pool_indices = kpool_prefill_select_pools(
+                q.to(torch.bfloat16).contiguous(),
+                pooled_k_cache,
+                weights.contiguous(),
+                index_block_table,
+                req_ids=req_ids,
+                causal_lens=hist_causal_lens,
+                pool_workspace_slots=pool_workspace_slots,
+                row_starts=row_starts,
+                row_ends=hist_row_ends,
+                max_num_pools=hist_max_num_pools,
+                pool_size=pool_size,
+                page_size=int(page_size),
+                topk_pools=topk_pools,
+                softmax_scale=softmax_scale,
+                apply_relu=apply_relu,
+                max_logits_bytes=None,
+            )
+
+    return hy4_expand_511_plus_current(
+        q=q,
+        pooled_k_cache=pooled_k_cache,
+        weights=weights,
+        pool_indices=pool_indices,
+        causal_lens=causal_lens,
+        req_ids=req_ids,
+        index_block_table=index_block_table,
+        kv_block_table=kv_block_table,
+        pool_size=pool_size,
+        page_size=int(page_size),
+        kv_page_size=int(kv_page_size),
+        group_topk=topk_pools,
+        softmax_scale=softmax_scale,
+        apply_relu=apply_relu,
+        out=out,
+        lens_out=lens_out,
+    )
+
+
+def hy4_kpool_decode_topk(
+    q: torch.Tensor,
+    pooled_k_cache: torch.Tensor,
+    weights: torch.Tensor,
+    seq_lens: torch.Tensor,
+    index_block_table: torch.Tensor,
+    kv_block_table: torch.Tensor,
+    *,
+    pool_size: int,
+    page_size: int,
+    kv_page_size: int,
+    topk_pools: int,
+    softmax_scale: float,
+    q_len_per_req: int = 1,
+    apply_relu: bool = True,
+    max_seq_len: int | None = None,
+    out: torch.Tensor | None = None,
+    lens_out: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Select up to ``topk_pools - 1`` closed history pools plus the current group in decode."""
+    pool_size = int(pool_size)
+    topk_pools = int(topk_pools)
+    q_len_per_req = int(q_len_per_req)
+    num_tokens = q.shape[0]
+    if q_len_per_req < 1 or num_tokens % q_len_per_req:
+        raise ValueError(
+            f"q_len_per_req={q_len_per_req} must divide tokens={num_tokens}"
+        )
+    if num_tokens == 0:
+        return hy4_expand_511_plus_current(
+            q=q,
+            pooled_k_cache=pooled_k_cache,
+            weights=weights,
+            pool_indices=None,
+            causal_lens=q.new_empty((0,), dtype=torch.int32),
+            req_ids=q.new_empty((0,), dtype=torch.int32),
+            index_block_table=index_block_table,
+            kv_block_table=kv_block_table,
+            pool_size=pool_size,
+            page_size=int(page_size),
+            kv_page_size=int(kv_page_size),
+            group_topk=topk_pools,
+            softmax_scale=softmax_scale,
+            apply_relu=apply_relu,
+            out=out,
+            lens_out=lens_out,
+        )
+
+    if not q.is_cuda:
+        num_reqs = num_tokens // q_len_per_req
+        req_ids = torch.arange(
+            num_reqs, dtype=torch.int32, device=q.device
+        ).repeat_interleave(q_len_per_req)
+        q_offsets = torch.arange(
+            q_len_per_req, dtype=torch.int32, device=q.device
+        ).repeat(num_reqs)
+        base_lens = seq_lens[:num_reqs].to(device=q.device, dtype=torch.int32)
+        causal_lens = (
+            base_lens.repeat_interleave(q_len_per_req) - (q_len_per_req - 1) + q_offsets
+        ).clamp_min(0)
+        return hy4_expand_511_plus_current(
+            q=q,
+            pooled_k_cache=pooled_k_cache,
+            weights=weights,
+            pool_indices=None,
+            causal_lens=causal_lens,
+            req_ids=req_ids,
+            index_block_table=index_block_table,
+            kv_block_table=kv_block_table,
+            pool_size=pool_size,
+            page_size=int(page_size),
+            kv_page_size=int(kv_page_size),
+            group_topk=topk_pools,
+            softmax_scale=softmax_scale,
+            apply_relu=apply_relu,
+            out=out,
+            lens_out=lens_out,
+        )
+
+    from tokenspeed_kernel.ops.attention.kpool.triton import (
+        _prepare_kpool_decode_metadata,
+        _select_pools_dense,
+        _use_gvr_topk,
+    )
+
+    device = q.device
+    seq_lens_dev = seq_lens.to(device=device).contiguous()
+    req_ids, causal_lens = _prepare_kpool_decode_metadata(
+        seq_lens_dev, num_tokens, q_len_per_req
+    )
+    hist_causal_lens = (causal_lens - 1).clamp_min(0)
+    use_gvr = _use_gvr_topk(topk_pools)
+    if use_gvr or torch.cuda.is_current_stream_capturing():
+        max_num_pools = max(index_block_table.shape[1] * int(page_size), 1)
+        if max_seq_len is not None:
+            if int(max_seq_len) < 0:
+                raise ValueError(f"max_seq_len must be non-negative, got {max_seq_len}")
+            max_num_pools = min(
+                max_num_pools,
+                max((int(max_seq_len) - 1) // pool_size, 1),
+            )
+        if use_gvr:
+            max_num_pools = -(-max_num_pools // 4) * 4
+    else:
+        max_num_pools = max(int(hist_causal_lens.max().item()) // pool_size, 1)
+
+    pool_indices: torch.Tensor | None = None
+    if max_num_pools > topk_pools:
+        pool_indices = _select_pools_dense(
+            q.to(torch.bfloat16).contiguous(),
+            pooled_k_cache,
+            weights.contiguous(),
+            hist_causal_lens,
+            req_ids,
+            index_block_table.to(device=device, dtype=torch.int32).contiguous(),
+            pool_size=pool_size,
+            page_size=int(page_size),
+            topk_pools=topk_pools,
+            softmax_scale=softmax_scale,
+            apply_relu=apply_relu,
+            max_num_pools=max_num_pools,
+            use_gvr_topk=use_gvr,
+        )
+
+    return hy4_expand_511_plus_current(
+        q=q,
+        pooled_k_cache=pooled_k_cache,
+        weights=weights,
+        pool_indices=pool_indices,
+        causal_lens=causal_lens,
+        req_ids=req_ids,
+        index_block_table=index_block_table,
+        kv_block_table=kv_block_table,
+        pool_size=pool_size,
+        page_size=int(page_size),
+        kv_page_size=int(kv_page_size),
+        group_topk=topk_pools,
+        softmax_scale=softmax_scale,
+        apply_relu=apply_relu,
+        out=out,
+        lens_out=lens_out,
+    )
+
+
 __all__ = [
     "apply_interleaved_rope_last_dim",
     "compute_hy4_mrope_cos_sin",
+    "hy4_expand_511_plus_current",
+    "hy4_kpool_decode_topk",
+    "hy4_kpool_prefill_topk",
     "hy4_pool_group_keys",
     "hy4_quantize_and_store_index_k",
 ]
