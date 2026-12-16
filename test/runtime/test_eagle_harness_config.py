@@ -36,6 +36,9 @@ from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=2, suite="runtime-1gpu", exclusive_group="process-groups")
 
+from tokenspeed_kernel.ops.sampling.eagle_harness import eagle_harness_sampled_max_rows
+
+import tokenspeed.runtime.execution.drafter.eagle_harness.config as harness_config
 from tokenspeed.runtime.execution.drafter.eagle_harness.config import (
     _routes_experts,
     chain_table_width,
@@ -146,10 +149,8 @@ class TestEagleHarnessConfig:
         """A sampled round draws children for at most 1024 rows per depth
         (requests * topk, the draft noise key's row bits): refused above
         it, whatever the platform's tree cap."""
-        import tokenspeed.runtime.execution.drafter.eagle_harness.config as config
-
         # AMD CDNA's tree cap, so the bound binds on every platform.
-        monkeypatch.setattr(config, "max_batch_size", lambda intensity: 256)
+        monkeypatch.setattr(harness_config, "max_batch_size", lambda intensity: 256)
         harness = {"speculative_exec_mode": 0, "speculative_data_path": "/cost/data"}
         sampled = {
             **harness,
@@ -157,9 +158,9 @@ class TestEagleHarnessConfig:
             "sampling_backend": "flashinfer",
         }
         # Both builds' noise key holds the row in 10 bits.
-        assert config.sampled_max_rows() == 1024
+        assert eagle_harness_sampled_max_rows() == 1024
         for topk, steps, nodes in ((8, 13, 64), (4, 12, 16)):
-            seqs = config.sampled_max_rows() // topk  # 128 at top-k 8, 256 at 4
+            seqs = eagle_harness_sampled_max_rows() // topk  # 128 at top-k 8, 256 at 4
             sa = self._resolve_tree(
                 "EAGLE4", topk, steps, nodes, **sampled, max_num_seqs=seqs
             )

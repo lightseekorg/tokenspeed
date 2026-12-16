@@ -63,6 +63,7 @@ from collections import defaultdict
 from dataclasses import asdict, dataclass
 
 import numpy as np
+from tokenspeed_kernel.ops.sampling.eagle_harness import eagle_harness_policy_max_rows
 
 __all__ = [
     "CHAIN_RULE_MAX_BATCH_SIZE",
@@ -92,14 +93,9 @@ def max_batch_size(compute_intensity: str) -> int:
     chains, whose width table decides every round above
     ``CHAIN_RULE_MAX_BATCH_SIZE``; for trees, the live rows the platform's
     verify ranking replicates torch's order for (256 on AMD CDNA, 32 on
-    wave-32 AMD GPUs and NVIDIA),
-    within the cost data's batch sizes."""
+    wave-32 AMD GPUs and NVIDIA), within the cost data's batch sizes."""
     if compute_intensity == "chain_intensity":
         return 512
-    from tokenspeed_kernel.ops.sampling.eagle_harness import (
-        eagle_harness_policy_max_rows,
-    )
-
     return min(eagle_harness_policy_max_rows(), COST_BATCH_SIZES[-1])
 
 
