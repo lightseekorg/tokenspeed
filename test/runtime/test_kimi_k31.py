@@ -4690,3 +4690,20 @@ def test_two_k31_dsa_breaks_in_one_padded_capture_match_eager(
     with torch.no_grad():
         eager = composite(positions, rows, live)
     _assert_close_to_reference(replayed, eager.float(), fraction)
+
+
+@pytest.mark.parametrize(
+    ("lengths", "expected"),
+    [
+        ([65535], [(0, 1, False)]),
+        ([65536, 65537], [(0, 2, True)]),
+        (
+            [65535, 65536, 65537, 3, 4, 131072],
+            [(0, 1, False), (1, 3, True), (3, 5, False), (5, 6, True)],
+        ),
+    ],
+)
+def test_throwaway_gate_uses_each_query_visible_kv(lengths, expected):
+    from tokenspeed.runtime.models.glm5 import _throwaway_prefill_ranges
+
+    assert _throwaway_prefill_ranges(torch.tensor(lengths)) == expected

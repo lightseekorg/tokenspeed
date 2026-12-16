@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import math
+import os
 from dataclasses import dataclass
 from functools import cached_property
 from typing import Callable
@@ -28,6 +29,11 @@ from typing import Callable
 import torch
 from tokenspeed_kernel.ops.attention.dsa._triton.candidate_exchange import (
     candidate_record_width,
+)
+from tokenspeed_kernel.ops.attention.dsa._workspace import (
+    current_dsa_prefill_workspaces,
+    dsa_prefill_query_ranges,
+    dsa_prefill_workspaces,
 )
 from tokenspeed_kernel.ops.attention.dsa._triton.index_candidates import (
     compact_index_pages,
@@ -51,6 +57,9 @@ from tokenspeed_kernel.traits import (
 )
 
 AttentionResult = torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]
+
+
+_THROWAWAY_CAPTURE_DIR = os.environ.get("TOKENSPEED_THROWAWAY_TOPK_CAPTURE_DIR")
 
 
 # One UE8M0 scale per 32 consecutive head_dim elements (MXFP8).
@@ -2365,10 +2374,12 @@ def dsa_prefill_topk(
     solution: str | None = None,
     kernel_plan: KernelPlan | None = None,
     index_k_format: str | None = None,
+    indexer_model: str | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute DSA prefill top-k over packed workspace rows.
 
     Args:
+        indexer_model: Optional model-specific scoring policy.
         logits_dtype: FP32 or BF16 head-weight reduction and score storage.
         q: BF16 or FP8 E4M3 indexer query with shape
             [tokens, index_heads, head_dim], or mxfp4 uint8 E2M1 codes
@@ -2495,6 +2506,13 @@ def dsa_prefill_topk(
         "page_size": None if page_size is None else int(page_size),
         "topk": int(topk),
     }
+    if indexer_model is not None and q.shape[0] and slot_order == "selection":
+        # Use the padded key capacity in the selection cache key, so nearby
+        # request lengths reuse the model-specific choice.
+        traits.update(
+            indexer_model=indexer_model,
+            workspace_capacity=1 << max(0, kv_workspace_slots.numel() - 1).bit_length(),
+        )
     if (index_k_fp8 is None) != (index_k_scale is None):
         raise ValueError(
             "index_k_fp8 and index_k_scale must be provided together for "
@@ -2591,6 +2609,19 @@ def dsa_prefill_topk(
     ShapeCapture.get().record(
         "attention", "dsa_prefill_topk", kernel.name, q.dtype, shape_params
     )
+    if _THROWAWAY_CAPTURE_DIR:
+        from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk.diagnostics import (
+            record_prefill_dispatch,
+        )
+
+        record_prefill_dispatch(
+            _THROWAWAY_CAPTURE_DIR,
+            kernel.name,
+            indexer_model,
+            candidate_lens_cpu,
+            len(q),
+            kv_workspace_slots.numel(),
+        )
     with kernel_scope(
         "attention",
         "dsa_prefill_topk",
@@ -3003,6 +3034,9 @@ import tokenspeed_kernel.ops.attention.dsa.cuda  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.dsa.cute_dsl  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.dsa.deep_gemm  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.dsa.flashinfer  # noqa: E402,F401
+from tokenspeed_kernel.ops.attention.dsa.flashinfer_throwaway import (  # noqa: E402
+    warmup_dsa_prefill_topk,
+)
 import tokenspeed_kernel.ops.attention.dsa.flashinfer_prims  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.dsa.triton  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.dsa.gluon  # noqa: E402,F401
@@ -3038,6 +3072,7 @@ __all__ = [
     "dsa_prefill_dcp_records",
     "dsa_prefill_dcp_records_supported",
     "dsa_prefill_topk",
+    "warmup_dsa_prefill_topk",
     "dsa_decode_topk",
     "dsa_plan",
     "dsa_quantize_index_query_mxfp4",
@@ -3045,3 +3080,9 @@ __all__ = [
     "plan_dsa_topk",
     "select_dsa_prefill_topk_for_rows",
 ]
+
+def observe_dsa_request_recovery(directory, requests, layer, *, rank, size, group, split):
+    """Observe a single request-scoped selective top-k operation across its TP group."""
+    from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk.diagnostics import observe_requests
+
+    return observe_requests(directory, requests, layer, rank=rank, size=size, group=group, split=split)

@@ -438,6 +438,13 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
         # Quantized index queries where the platform registers the plane's
         # scorers: mxfp4 over an mxfp4 plane (its only scorers), else FP8.
         index_k_format = global_server_args_dict["dsa_index_k_format"] or "fp8_scaled"
+        if (
+            global_server_args_dict["enable_throwaway_topk"]
+            and (index_k_format == "fp8_scaled" or (index_k_format == "mxfp4" and self.indexer_logits_dtype == torch.bfloat16))
+            and global_server_args_dict["dsa_slot_order"] == "selection"
+            and global_server_args_dict["numerics"] not in BITWISE_ENVELOPES
+        ):
+            self.prefill_indexer_model = "Kimi-K3.1-Pro"
         quantized = _scorers_take_quantized_index_queries(
             self.indexer, index_k_format, self.indexer_logits_dtype
         )

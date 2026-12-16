@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 import numpy as np
 import torch
+from tokenspeed_kernel.ops.attention.dsa import dsa_prefill_workspaces
 from tokenspeed_kernel.ops.gemm.cublaslt import gdn_projection_warmup
 from tokenspeed_kernel.ops.gemm.hipblaslt import (
     hipblaslt_autotune_enabled,
@@ -121,6 +122,7 @@ from tokenspeed.runtime.grammar.capturable_grammar import (
     create_grammar_runtime,
     setup_grammar_step,
 )
+from tokenspeed.runtime.layers.attention.dsa_recovery import observe_forward_requests
 from tokenspeed.runtime.layers.attention.backends.base import (
     resolve_cuda_graph_support,
 )
@@ -168,7 +170,7 @@ from tokenspeed.runtime.sampling.tree_verify import TreeVerifyBatch, accepted_pa
 from tokenspeed.runtime.sampling.utils import top_token_logprobs
 from tokenspeed.runtime.utils import get_colorful_logger, is_pin_memory_available
 from tokenspeed.runtime.utils.common import maybe_inference_mode
-from tokenspeed.runtime.utils.env import envs
+from tokenspeed.runtime.utils.env import envs, global_server_args_dict
 from tokenspeed.runtime.utils.hf_transformers_utils import get_context_length
 from tokenspeed.runtime.utils.nvtx import nvtx_range
 from tokenspeed.runtime.utils.server_args import ServerArgs
@@ -3101,6 +3103,7 @@ class ModelExecutor:
             )
         return rows
 
+    @observe_forward_requests
     def execute_forward_op(
         self,
         forward_op,
@@ -3475,6 +3478,12 @@ class ModelExecutor:
                 with nvtx_range(
                     f"forward_step ext={num_extends} dec={bs - num_extends}",
                     color="blue",
+                ), dsa_prefill_workspaces(
+                    enabled=num_extends > 0
+                    and global_server_args_dict["enable_throwaway_topk"],
+                    scratch=(workspace_pool(self.device), self.execution_stream)
+                    if num_extends > 0 and global_server_args_dict["enable_throwaway_topk"]
+                    else None,
                 ):
                     self._log_dp_sampling_route(bs, ctx)
                     forward_step_start = 0.0

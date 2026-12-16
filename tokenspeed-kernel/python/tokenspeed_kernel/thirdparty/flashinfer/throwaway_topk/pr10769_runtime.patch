@@ -1,0 +1,67 @@
+--- a/flashinfer/experimental/attn_scores/kernels/selective_topk/prefill/api.py
++++ b/flashinfer/experimental/attn_scores/kernels/selective_topk/prefill/api.py
+@@ -661,7 +661,8 @@
+             qtile * words_per_recovery_row,
+             rows * (sample_extent + 32) * score_bytes // 8,
+         )
+-        self._candidate_arena = empty((arena_words,), torch.int64)
++        factory = policy.get("candidate_workspace")
++        self._candidate_arena = factory(arena_words, q.device) if factory is not None else empty((arena_words,), torch.int64)
+         self.candidates = (
+             self._candidate_arena[:candidate_words]
+             .view(torch.int32 if self.packed else torch.int64)
+--- a/flashinfer/experimental/attn_scores/prims_ts/attn_score_compile_cache.py
++++ b/flashinfer/experimental/attn_scores/prims_ts/attn_score_compile_cache.py
+@@ -384,6 +384,9 @@
+     )
+ 
+ 
++_live_kernels = {}
++
++
+ def compile_or_load(
+     kernel: Any,
+     args: tuple,
+@@ -398,8 +401,15 @@
+     from flashinfer.jit.cute_dsl_core import cute_dsl_cache_disabled
+ 
+     source_sha256 = _kernel_source_sha256()
+-    if cute_dsl_cache_disabled() or source_sha256 is None:
++    if cute_dsl_cache_disabled():
+         return _compile_with_cache(compile_fn)
++    if source_sha256 is None:
++        # The isolated overlay spans two source roots. Keep code only in this
++        # process and use the same complete kernel specialization as the disk key.
++        identity = (_disk_kernel_name(kernel, args, options, arch, tensor_specs=tensor_specs), enable_tvm_ffi)
++        if identity not in _live_kernels:
++            _live_kernels[identity] = _compile_with_cache(compile_fn)
++        return _live_kernels[identity]
+     identity = (
+         _DISK_MODULE_NAME + ("_tvm_ffi" if enable_tvm_ffi else ""),
+         _disk_kernel_name(kernel, args, options, arch, tensor_specs=tensor_specs),
+--- a/flashinfer/experimental/attn_scores/prims_ts/sample/attn_score_sample_kernel.py
++++ b/flashinfer/experimental/attn_scores/prims_ts/sample/attn_score_sample_kernel.py
+@@ -393,7 +393,7 @@
+         torch.empty((1, 2), dtype=torch.int32, device=device),
+     )
+ 
+-    def bind(choice, config=None):
++    def bind(choice, config=None, *, rebinder):
+         config = resolve(choice) if config is None else config
+ 
+         def build(*, pdl=None):
+@@ -407,10 +407,10 @@
+             config=dataclasses.asdict(config),
+             build=build,
+             variant_name=config.variant_name,
+-            with_tactic=bind,
+-        )
+-
+-    return bind(tactic, default)
++            with_tactic=functools.partial(rebinder, rebinder=rebinder),
++        )
++
++    return bind(tactic, default, rebinder=bind)
+ 
+ 
+ class PrimsTSSampleScorer(PrimsTSFP8MQASelectiveLogitsKernel):

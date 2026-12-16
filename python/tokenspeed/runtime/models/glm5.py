@@ -34,8 +34,10 @@ from tokenspeed_kernel.ops.attention.dsa import (
     dsa_decode_dcp_records_supported,
     dsa_decode_dcp_records_workspace_bytes,
     dsa_decode_topk,
+    dsa_prefill_query_ranges,
     dsa_prefill_topk,
     dsa_quantize_index_query_mxfp4,
+    warmup_dsa_prefill_topk,
 )
 from tokenspeed_kernel.ops.attention.dsa.triton import (
     local_topk_to_global_slots,
@@ -99,6 +101,7 @@ from tokenspeed.runtime.layers.attention.dcp.placement import (
     resolve_write_slots,
 )
 from tokenspeed.runtime.layers.attention.dsa.utils import DsaPrefillTopK
+from tokenspeed.runtime.layers.attention.dsa_recovery import observe_prefill_requests
 from tokenspeed.runtime.layers.attention.page_table import (
     build_prefill_kv_workspace_slots,
 )
@@ -162,6 +165,23 @@ def _int32_to_device(
         on_device[start : start + tensor.numel()]
         for tensor, start in zip(tensors, starts)
     )
+
+
+def _split_prefill_index_queries(enabled: bool, tp_size: int, rows: int) -> bool:
+    return enabled and tp_size > 1 and rows >= _PREFILL_TOPK_TP_SPLIT_MIN_ROWS
+
+
+def _throwaway_prefill_ranges(lengths: torch.Tensor) -> list[tuple[int, int, bool]]:
+    """Group adjacent queries by their causal KV length, even across packed requests."""
+    eligible = lengths >= 65536
+    boundaries = (eligible[1:] != eligible[:-1]).nonzero().flatten().add(1).tolist()
+    starts = [0, *boundaries]
+    ends = [*boundaries, len(lengths)]
+    first = bool(eligible[0])
+    return [
+        (begin, end, first if i % 2 == 0 else not first)
+        for i, (begin, end) in enumerate(zip(starts, ends))
+    ]
 
 
 def _select_every_candidate(
@@ -554,6 +574,7 @@ class GlmDsaSparseAttentionMixin:
     in place (``refresh_group_value_weight``).
     """
 
+    prefill_indexer_model: str | None = None
     index_query_fp8: bool = False
     index_query_mxfp4: bool = False
     owned_decode_topk: bool = False
@@ -1291,6 +1312,7 @@ class GlmDsaSparseAttentionMixin:
             row_requests=row_requests,
         )
 
+    @observe_prefill_requests(_split_prefill_index_queries)
     def _select_prefill_topk_rows(
         self,
         *,
@@ -1320,6 +1342,10 @@ class GlmDsaSparseAttentionMixin:
         rows it selects for. When no row has more than ``topk`` candidates,
         every rank selects all of them by position without scoring.
         """
+        if self.prefill_indexer_model is not None:
+            warmup_dsa_prefill_topk(
+                self.prefill_indexer_model, q.device, self.indexer_logits_dtype, index_k_format or "fp8_scaled"
+            )
         # The host lengths are equal on every rank, so all skip the gather together.
         max_candidates = int(candidate_lens_cpu.max()) if q.shape[0] else 0
         if max_candidates <= topk:
@@ -1344,11 +1370,7 @@ class GlmDsaSparseAttentionMixin:
 
         num_rows = q.shape[0]
         tp_size = self.mapping.attn.tp_size
-        if (
-            not self.prefill_topk_tp_split
-            or tp_size == 1
-            or num_rows < _PREFILL_TOPK_TP_SPLIT_MIN_ROWS
-        ):
+        if not _split_prefill_index_queries(self.prefill_topk_tp_split, tp_size, num_rows):
             return select(slice(0, num_rows))
         # 16-row slices stay 64-byte aligned, so Triton never recompiles during serving.
         per_rank = -(-num_rows // (tp_size * _PREFILL_TOPK_ROW_ALIGN)) * (

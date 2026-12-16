@@ -1030,6 +1030,7 @@ class ServerArgs:
     # Other models refuse a set value.
     dsa_index_k_format: str | None = None
     indexer_logits_dtype: str = "float32"
+    enable_throwaway_topk: bool = False
     low_latency_max_num_tokens_per_gpu: int = 256
     max_cudagraph_capture_size: int | None = None
     disable_prefill_graph: bool | None = False
@@ -6905,6 +6906,12 @@ class ServerArgs:
             "'mxfp4': E2M1 keys with one UE8M0 scale per 32 elements, 68 "
             "bytes, scored against MXFP4 queries on gfx950 and sm100-sm103; "
             "refused under bitwise numerics.",
+        )
+        parser.add_argument(
+            "--enable-throwaway-topk",
+            action="store_true",
+            help="Use FlashInfer throwaway top-k for supported Kimi sparse prefill "
+            "queries with at least 65536 visible KV tokens.",
         )
         parser.add_argument(
             "--indexer-logits-dtype",

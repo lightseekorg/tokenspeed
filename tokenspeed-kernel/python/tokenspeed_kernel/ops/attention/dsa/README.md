@@ -33,6 +33,85 @@ the online softmax; unused entries remain `-1`.
 Portable Triton implementations remain the fallback for trait combinations
 without a matching native registration.
 
+## Kimi-K3.1-Pro selective prefill
+
+MXFP4 with BF16 index logits uses a single policy across requests. K1 draws 2,048 samples with rank sigma 5. The candidate arena is capped at 24 times top-k before the kernel's own limits.
+
+On SM100/103, `--enable-throwaway-topk` opts the Kimi 32-head, 128-channel FP8 or MXFP4
+indexer into selective prefill scoring. The gate uses each query's visible
+KV length, including the current token. In a packed batch, rows with fewer
+than 65,536 visible tokens follow the default scorer. Decode uses its usual
+path. The server leaves this flag off by default. The `flashinfer_throwaway` solution
+gathers the paged index keys in workspace order, preserves the four block
+scales for each MXFP4 query and key, folds scalar FP8 query scales into the weights, and scores the causal ranges supplied by the scheduler. FlashInfer
+samples each row to estimate a cutoff, writes the surviving candidates, and
+recovers rows for which that cutoff did not yield a complete top-2048.
+Results use absolute workspace indices and retain `-1` padding. The requested
+FP32 or native BF16 reduction applies throughout FP8 selection. MXFP4 uses BF16
+index logits. At 256K keys the MXFP4 filter shares K across 1K and 2K
+query tiles.
+
+For FP8 and MXFP4 prefill, each TP rank prepares the four-stage plan
+once per eligible forward. The largest eligible range on that rank determines
+the query tile size. All indexer layers and all tiles, including partial tails,
+use the same device buffers. Each layer gathers its current keys and binds
+its own queries, scales, weights and causal bounds before scoring. The
+executor releases the plan and its scratch at the end of the forward.
+
+With FlashInfer PR [#10769](https://github.com/flashinfer-ai/flashinfer/pull/10769)
+at `2a3fd555c377f25c1050ff5a2e892710546d0858`, apply the
+[PR runtime patch](../../../thirdparty/flashinfer/throwaway_topk/pr10769_runtime.patch)
+with `patch -p1` from the FlashInfer source root. It adds the arena hook,
+removes a reference cycle in the sample scorer and caches code in process
+when a split installation prevents computing the disk cache key. Set
+`TOKENSPEED_THROWAWAY_PRIMSTS=1` before launch to use PrimsTS for FP8 Q/K,
+FP32 logits, 1,024 padded query rows per rank and key capacities from 64K
+through 256K. The bound plan must report banked PrimsTS candidates. Smaller
+tiles were slower in measurements. MXFP4 with BF16 logits stays on CuTeDSL.
+
+For the separate FlashInfer 0.7.7 release, use the optional
+[workspace patch](../../../thirdparty/flashinfer/throwaway_topk/candidate_workspace.patch)
+from the package parent with `patch -p1`. It lets the selector borrow the
+frozen execution-stream workspace for candidate storage when the tile has
+at least 1,024 rows and the entire arena fits. During capture, on other
+streams, or without the hook, the plan owns its arena. The pool never grows
+for this operation. Each reuse reacquires the same address and overwrites
+the scratch. Inputs, bounds and outputs live outside the shared region.
+The default 256 MiB pool covers 1,024 MXFP4 rows at 128K keys. Increasing
+it to 385 MiB also covers 256K keys, at a cost of 129 MiB per device.
+
+Query tiles pad the tail with empty KV intervals at the final exclusive end.
+K4 then receives only live queries that require exact recovery.
+
+Set `TOKENSPEED_THROWAWAY_TOPK_CAPTURE_DIR` for a separate diagnostic run
+and create an empty `collect` file in that directory after the server becomes
+ready. It observes eager sparse attention, including the eager attention break
+in prefill CUDA graphs. It counts real recovery rows per scheduler request
+and layer invocation across query tiles and TP shards. Replicated ranks count
+once. A request with four or more real recovery rows in that call saves its
+own visible Q/K, scales, weights and causal bounds for replay. Calls with up
+to three recovery rows contribute counts only. The performance runs do not
+enable this collector.
+
+The continuous key pool is limited to 1,048,576 rows by FlashInfer. Query
+tiles and padded key capacities bound the number of CuTe DSL specializations.
+At 64K or more keys, FP8 with FP32 logits processes at most 2,048
+queries per tile. At that size, keeping up to 8 times top-k per row
+limits the candidate payload to 256 MiB. K4 still recomputes overflow rows.
+MXFP4 with BF16 logits processes at most 8,192 queries
+for 64K keys, 4,096 for 128K and 2,048 for 256K through 1M. This caps
+candidate payload at 768 MiB plus row metadata. The budget excludes
+the gathered K, tile bindings and outputs. A single forward reuses the
+same plan for successive tiles. Unscoped calls drop each plan before
+binding the next one. FP8 with BF16 logits retains its 8K limit.
+The gather decodes the UE8M0 key scales and zero-fills the bucket tail in
+the same kernel that reads the paged key codes.
+When the startup forward reaches this scorer, it prepares the finite pairs of
+query tiles and key capacities for the selected precision and PDL setting.
+Only compiled functions survive warmup. The operator owns temporary storage
+for one launch. Bitwise numerics and sorted-slot execution use the model's
+existing selectors.
+
 ## FlashInfer Prims-TS FP8 D576
 
 The default `flashinfer_prims` solution consumes native E4M3 queries and KV

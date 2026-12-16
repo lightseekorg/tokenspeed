@@ -232,6 +232,23 @@ table:
 
 ## Review DSA and MoE behavior
 
+On supported Blackwell GPUs, pass `--enable-throwaway-topk` to opt into the
+Kimi prefill selector. MXFP4 index Q/K use `--dsa-index-k-format mxfp4` and
+`--indexer-logits-dtype bfloat16`. FP8 index Q/K are also supported. It is disabled by default. Each query becomes
+eligible at 65,536 visible KV tokens, including in packed batches. It
+uses the configured indexer logits dtype and requires selection slot order.
+
+To try PrimsTS for FP8 with FP32 logits, install the FlashInfer revision in
+the [DSA kernel guide](../../tokenspeed-kernel/python/tokenspeed_kernel/ops/attention/dsa/README.md)
+and set `TOKENSPEED_THROWAWAY_PRIMSTS=1` before starting the server.
+Only 1,024-row tiles per rank with 64K to 256K key capacity use this backend.
+The same guide covers optional scratch reuse for both formats. Decode
+continues to use the existing selector.
+
+A severe fallback sample contains the request’s Q/K tensors and the KV start
+and end offsets for every query in its tile. Replaying a mixed-request tile
+requires those offsets because neighboring rows affect the kernel’s traversal.
+
 The following constraints apply across deployment topologies:
 
 - Under attention DP with MoE EP, use
