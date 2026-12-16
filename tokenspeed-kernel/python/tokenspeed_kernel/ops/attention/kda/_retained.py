@@ -594,7 +594,11 @@ def batched_prepare(
                 num_heads=num_heads,
                 conv_state_dtype=conv_state_dtype,
                 recurrent_state_dtype=recurrent_state_dtype,
-                splits=splits,
+                splits=(
+                    triton.cdiv(num_heads, triton.cdiv(num_heads, splits))
+                    if (platform.is_nvidia and 0 < splits < num_heads)
+                    else splits
+                ),
             )
             return
     # Both vendors share this Triton kernel.
