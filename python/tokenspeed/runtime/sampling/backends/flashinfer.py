@@ -78,6 +78,9 @@ from tokenspeed.runtime.sampling.backends.dspark_renorm import (
 from tokenspeed.runtime.sampling.backends.dspark_renorm import (
     renorm_dspark_probabilities as _renorm_dspark_probabilities,
 )
+from tokenspeed.runtime.sampling.backends.dspark_renorm import (
+    torch_small_vocab_topk_topp_renorm,
+)
 from tokenspeed.runtime.sampling.backends.greedy import _verify_chain_greedy
 from tokenspeed.runtime.sampling.dp_sampling_config import (
     DpSamplingRuntimeConfig,
@@ -172,6 +175,20 @@ def canonical_greedy_verify(
     )
 
 
+def _uses_fused_target_filter(vocab_size: int) -> bool:
+    """Return whether verify cuts target rows with the fused renorm.
+
+    Args:
+        vocab_size: Width of the verify logits.
+
+    Returns:
+        Whether the fused Top-K/Top-P extension is built and the vocabulary
+        spans its radix tile. Replicated TP ranks agree on the fused result,
+        so only this filter lets verification skip the output broadcast.
+    """
+    return _FUSED_TOPK_TOPP_AVAILABLE and vocab_size >= _FUSED_TOPK_TOPP_MIN_VOCAB
+
+
 def verify_target_probabilities(
     logits: torch.Tensor,
     *,
@@ -202,18 +219,28 @@ def verify_target_probabilities(
             without mass, so these rows are renormalized out of place too.
             Without either flag only the rows that cut are renormalized, in
             place; rows that cut nothing keep their softmax values, and greedy
-            rows are written one-hot from their logits.
+            rows are written one-hot from their logits. Vocabularies below
+            the fused radix tile renormalize every row with either setting.
 
     Returns:
         FP32 ``[rows, vocab]`` probabilities.
     """
     normalize = softmax_batch_invariant if bitwise_envelope else softmax
-    # Sub-tile vocabularies need the generic filter; the fused radix
-    # implementation can leave those probability rows empty.
-    if not _FUSED_TOPK_TOPP_AVAILABLE or logits.shape[1] < _FUSED_TOPK_TOPP_MIN_VOCAB:
+    if not _FUSED_TOPK_TOPP_AVAILABLE:
         probs = normalize(logits, temperature=temperatures)
         probs = top_k_renorm_prob(probs, top_ks)
         return top_p_renorm_prob(probs, top_ps, is_deterministic=True)
+    if not _uses_fused_target_filter(logits.shape[1]):
+        # The fused radix implementation can leave sub-tile rows empty. The
+        # PyTorch filter cuts the same tokens using transient scratch only;
+        # as in the out-of-place renorm, every row is then renormalized and
+        # greedy rows are one-hot.
+        probs = torch_small_vocab_topk_topp_renorm(
+            normalize(logits, temperature=temperatures), top_ks, top_ps
+        )
+        probs = probs / probs.sum(dim=-1, keepdim=True)
+        greedy_one_hot(logits, top_ks, probs)
+        return probs
     if bitwise_envelope or draft_residual:
         probs = normalize(logits, temperature=temperatures)
         return fused_topk_topp_renorm(
@@ -1185,9 +1212,7 @@ class FlashInferSamplingBackend(SamplingBackend):
 
     @staticmethod
     def _uses_fused_filter(logits: torch.Tensor) -> bool:
-        return (
-            _FUSED_TOPK_TOPP_AVAILABLE and logits.shape[1] >= _FUSED_TOPK_TOPP_MIN_VOCAB
-        )
+        return _uses_fused_target_filter(logits.shape[1])
 
     def _filter_target_probs(
         self,
