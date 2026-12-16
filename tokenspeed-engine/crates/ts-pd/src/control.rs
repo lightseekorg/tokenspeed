@@ -165,6 +165,13 @@ pub enum PdEvent {
     /// P role, deferred decode allocation: every decode rank allocated
     /// the request's destination.
     DestinationReady(String),
+    /// Decode rejected a reused room before admitting any pages. Stopped follows.
+    BootstrapFailed {
+        /// The new request rejected by the replica.
+        rid: String,
+        /// The room still awaiting cancellation acknowledgments.
+        room: u64,
+    },
     /// The request's transfer failed. Its readers or writers may still be
     /// stopping: [`PdEvent::Stopped`] follows.
     Failed(String),

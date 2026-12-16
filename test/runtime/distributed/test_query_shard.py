@@ -62,13 +62,14 @@ def _zigzag_rows(lengths: list[int], size: int) -> list[list[int]]:
     """Every rank's span rows, written out segment by segment."""
     rows: list[list[int]] = [[] for _ in range(size)]
     start = 0
-    for length in lengths:
+    for request_index, length in enumerate(lengths):
         bounds = []
         for count in zigzag_segment_lengths(length, size):
             bounds.append(list(range(start, start + count)))
             start += count
         for rank in range(size):
-            rows[rank] += bounds[rank] + bounds[2 * size - 1 - rank]
+            pair = (rank - request_index) % size
+            rows[rank] += bounds[pair] + bounds[2 * size - 1 - pair]
     return rows
 
 
@@ -113,11 +114,11 @@ def test_a_request_is_cut_into_two_segments_per_rank():
     "lengths,size,expected",
     [
         ([10], 2, [[0, 1, 2, 8, 9], [3, 4, 5, 6, 7]]),
-        ([1, 1, 1], 4, [[0, 1, 2], [], [], []]),
+        ([1, 1, 1], 4, [[0], [1], [2], []]),
         (
             [5, 3, 7],
             4,
-            [[0, 5, 8], [1, 6, 9, 14], [2, 7, 10, 13], [3, 4, 11, 12]],
+            [[0, 10, 13], [1, 5, 11, 12], [2, 6, 8], [3, 4, 7, 9, 14]],
         ),
         ([], 2, [[], []]),
     ],
@@ -430,7 +431,7 @@ def test_the_drafters_first_step_reads_its_shard_and_keeps_full_gather_ids(
     from tokenspeed.runtime.execution.drafter.eagle import Eagle
 
     # Sampled rows 3, 4, 9: row 3 is request 0's segment 3 (rank 3), row 4
-    # request 1's segment 0 (rank 0), row 9 request 2's segment 4 (rank 3).
+    # request 1's segment 0 (rank 1), row 9 request 2's segment 4 (rank 1).
     lengths = [4, 1, 5]
     total = sum(lengths)
     rows = (torch.cumsum(torch.tensor(lengths), 0) - 1).tolist()
@@ -455,7 +456,7 @@ def test_the_drafters_first_step_reads_its_shard_and_keeps_full_gather_ids(
     gathered = torch.cat(
         [hidden[p.local_row_ids][p.local_sampled_index] for p in plans]
     )
-    assert gathered.flatten().tolist() == [4, 3, 9]
+    assert gathered.flatten().tolist() == [4, 9, 3]
     gathered_by_rank = {}
     for rank in range(4):
         plan = QueryShardPlan.from_forward(
@@ -477,7 +478,7 @@ def test_the_drafters_first_step_reads_its_shard_and_keeps_full_gather_ids(
         local = plan.local_sampled_index
         owned = [r for r in rows if r in plan.local_row_ids.tolist()]
         assert plan.local_row_ids[local].tolist() == owned
-        assert len(owned) == plan.local_sampled_rows == [1, 0, 0, 2][rank]
+        assert len(owned) == plan.local_sampled_rows == [0, 2, 0, 1][rank]
         monkeypatch.setattr(
             comm_manager,
             "token_all_gather_rows",
@@ -490,8 +491,8 @@ def test_the_drafters_first_step_reads_its_shard_and_keeps_full_gather_ids(
             hidden[plan.local_row_ids], plan, group=(0, 1, 2, 3)
         )
         contributed, counts = gathered_by_rank[rank]
-        assert counts == [1, 0, 0, 2]
-        # Rank 0 contributes row 4, rank 3 rows 3 and 9; the others none.
+        assert counts == [0, 2, 0, 1]
+        # Rank 1 contributes rows 4 and 9, rank 3 row 3; the others none.
         assert contributed.flatten().tolist() == owned
         # Put back in request order on every rank.
         assert out.flatten().tolist() == rows
@@ -631,3 +632,27 @@ def test_the_mtp_extend_depths_run_the_target_shard(monkeypatch):
                 query_shard=plan,
             ),
         )
+
+
+@pytest.mark.parametrize("count", range(1, 9))
+def test_rotated_ced_tails_balance_without_reassigning_rows(count):
+    lengths = [4224] * count
+    plans = _plans(sum(lengths), lengths, 8)
+    tails = torch.cat(
+        [torch.arange(i * 4224 + 4096, (i + 1) * 4224) for i in range(count)]
+    )
+    retained = [
+        plan.select_rows(
+            tails,
+            input_lengths=[128] * count,
+            sampled_rows=torch.arange(127, 128 * count, 128),
+        )
+        for plan in plans
+    ]
+    assert retained[0].row_counts == (128,) * count + (0,) * (8 - count)
+    assert retained[0].sampled_rows_per_rank == (1,) * count + (0,) * (8 - count)
+    gathered = torch.cat([tails[p.local_row_ids_cpu] for p in retained])
+    assert torch.equal(gathered[retained[0].gather_to_span_cpu], tails)
+    for original, narrowed in zip(plans, retained):
+        original_owned = set(original.local_row_ids_cpu.tolist())
+        assert set(tails[narrowed.local_row_ids_cpu].tolist()) <= original_owned

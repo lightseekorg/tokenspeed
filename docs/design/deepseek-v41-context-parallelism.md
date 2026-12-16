@@ -157,3 +157,19 @@ capacity; V4.1's small selected-attention workload does not imply a decode
 speedup. Performance and model accuracy need paired workload measurements.
 Changing collective/reduction order can change greedy outputs, so equal task
 accuracy is not a claim of token-for-token equivalence.
+
+### Same-source prefill history reuse
+
+A sharded SWA address plan retains its identity for the same source plan and
+query shard within a forward. Both inputs are held by strong references;
+equal row counts are insufficient because CED can change row ownership.
+Metadata refresh clears these plans together with the existing SWA plans.
+Empty query owners retain request entries to participate in KVP collectives.
+
+The existing owner-specific prefill layout can consequently reuse historical
+KV already held in its workspace. SWA rows are still rewritten each layer.
+An owner write, metadata refresh, or workspace replacement invalidates the
+held history. This does not retain history across chunks or change persistent
+KV allocation. Under KVP, a hit skips the attention history all-gather and
+workspace conversion; Indexer KVP history reuse is tracked separately in
+`docs/design/cache-concepts.md`.

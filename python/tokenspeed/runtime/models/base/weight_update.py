@@ -86,15 +86,13 @@ def _agree_group_errors(
         raise local_error
 
 
-def _outermost_causal_lms(module: nn.Module) -> list[BaseCausalLM]:
-    """The ``BaseCausalLM`` submodules of ``module`` not nested in another one."""
-    found: list[BaseCausalLM] = []
-    for child in module.children():
-        if isinstance(child, BaseCausalLM):
-            found.append(child)
-        else:
-            found.extend(_outermost_causal_lms(child))
-    return found
+def weight_update_causal_lms(model: object) -> list[BaseCausalLM]:
+    """Return the outermost causal LMs that participate in a weight update."""
+    if isinstance(model, BaseCausalLM):
+        return [model]
+    if not isinstance(model, nn.Module):
+        return []
+    return [lm for child in model.children() for lm in weight_update_causal_lms(child)]
 
 
 def _open_session(model: BaseCausalLM, opened: list[BaseCausalLM]) -> None:
@@ -183,7 +181,7 @@ def weight_update_session(
                     peer_controllers.append(controller)
                 # A wrapper (a multimodal entry class) streams its text weights
                 # into the causal LMs it holds; they derive once, at the end.
-                for causal_lm in _outermost_causal_lms(model):
+                for causal_lm in weight_update_causal_lms(model):
                     lm_controller = peer_weights_controller_for(causal_lm)
                     if lm_controller is not None and all(
                         lm_controller is not known for known in peer_controllers

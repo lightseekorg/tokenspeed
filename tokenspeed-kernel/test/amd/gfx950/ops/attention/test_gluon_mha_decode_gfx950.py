@@ -688,13 +688,17 @@ def test_pipelined_split_waits_for_prefetches_before_epilogue(monkeypatch) -> No
 
 @pytest.mark.parametrize("uniform_rows", [False, True])
 def test_sliding_split_stores_reach_l2_before_arrival(uniform_rows) -> None:
-    """Every wave's split partial reaches L2 before the split arrives, with
-    causal (verify) and uniform (draft block) rows.
+    """The split merge protocol in the compiled kernel, with causal (verify)
+    and uniform (draft block) rows. A row block's splits can run on different
+    XCDs, whose L2 caches are not coherent, so:
 
-    All waves store the partial, and one thread bumps the row block's
-    counter, whose release waits only for its own wave. Compile without
-    launching and check that, on every path, each wave runs s_waitcnt
-    vmcnt(0) before the barrier preceding the counter atomic.
+    - every partial store before the arrival is write-through (sc0 sc1);
+    - on every path, each wave runs s_waitcnt vmcnt(0) before the barrier
+      preceding the one thread's relaxed counter bump;
+    - every load after the arrival (the last arriver's merge of the
+      partials) bypasses the caches (sc0 sc1).
+
+    Compiles without launching.
     """
     from tokenspeed_kernel._triton import gluon, triton
     from tokenspeed_kernel_amd._extern import extern_compile_options
@@ -761,6 +765,13 @@ def test_sliding_split_stores_reach_l2_before_arrival(uniform_rows) -> None:
     )
     assert arrivals, "the split must arrive with an atomic add"
     assert all(waited for _, waited, _ in arrivals), arrivals
+    body = kernel.asm["amdgcn"].split("_mha_decode_sliding_split_atomic:", 1)[1]
+    body = body.split(".Lfunc_end", 1)[0].splitlines()
+    arrival = next(i for i, line in enumerate(body) if "global_atomic_add" in line)
+    partial_stores = [line for line in body[:arrival] if "buffer_store" in line]
+    merge_loads = [line for line in body[arrival:] if "buffer_load" in line]
+    assert partial_stores and all("sc0 sc1" in line for line in partial_stores)
+    assert merge_loads and all("sc0 sc1" in line for line in merge_loads)
 
 
 # ===-----------------------------------------------------------------------===#

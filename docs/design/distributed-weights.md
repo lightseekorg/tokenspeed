@@ -12,6 +12,12 @@ attention DP ranks, request routing, P/D rank pins, or an execution group.
 `MoELayer._spec` describes compute-visible experts. Kernel selection and routing
 use the compute specification.
 
+When experts do not divide evenly among weight owners, each owner allocates
+the same number of slots, rounded up. The checkpoint loader uses that stride
+and skips slots past the last logical expert. Before execution the model binds
+the leading logical rows of the full weight views, so padding is never routed
+or computed. Decode expert replicas use a separate placement map.
+
 <a id="loading-and-memory-ownership"></a>
 ## Weight loading and memory ownership
 

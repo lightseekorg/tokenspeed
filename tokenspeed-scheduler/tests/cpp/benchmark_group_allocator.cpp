@@ -19,10 +19,10 @@
 // SOFTWARE.
 
 // CPU timing, not an end-to-end serving benchmark. Build/run from the repo root:
-//   cmake -S tokenspeed-scheduler -B /tmp/tokenspeed-scheduler-bench \
-//     -DCMAKE_BUILD_TYPE=Release -DTOKENSPEED_SCHEDULER_BUILD_TESTS=ON \
+//   cmake -S tokenspeed-scheduler -B /tmp/tokenspeed-scheduler-bench
+//     -DCMAKE_BUILD_TYPE=Release -DTOKENSPEED_SCHEDULER_BUILD_TESTS=ON
 //     -DTOKENSPEED_SCHEDULER_BUILD_PYTHON=OFF
-//   cmake --build /tmp/tokenspeed-scheduler-bench \
+//   cmake --build /tmp/tokenspeed-scheduler-bench
 //     --target tokenspeed_scheduler_group_allocator_benchmark -j4
 //   /tmp/tokenspeed-scheduler-bench/tokenspeed_scheduler_group_allocator_benchmark
 // Run the same source/build settings on each checkout to compare actual Acquire.

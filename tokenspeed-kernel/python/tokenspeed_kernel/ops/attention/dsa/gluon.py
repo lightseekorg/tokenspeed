@@ -1089,7 +1089,11 @@ if current_platform().is_amd:
             raise ValueError("gfx950 owned-page scorer requires query scales")
         if pages is None:
             physical, positions, lengths = compact_index_pages(
-                local_page_table, query_requests, causal_lens, page_size
+                local_page_table,
+                query_requests,
+                causal_lens,
+                page_size,
+                query_group_size=1,
             )
         else:
             physical, positions, lengths = pages.pages, pages.positions, pages.lengths

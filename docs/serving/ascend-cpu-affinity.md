@@ -6,9 +6,9 @@ number of physical cores and logical CPUs within one NUMA node. Each worker
 receives all allowed SMT siblings of its assigned cores, and workers never
 share a physical core within the same launch.
 
-NPU affinity is enabled by default. TokenSpeed reserves at least 20% of the
+NPU affinity is enabled by default. TokenSpeed reserves at least 10% of the
 allowed physical cores outside worker masks. Rounding or NUMA locality can
-leave more cores unused. This reserve is global, not 20% on every NUMA node.
+leave more cores unused. The reserve applies across the whole launcher cpuset.
 
 ## Prerequisites
 
@@ -16,17 +16,16 @@ Before you configure worker affinity, prepare the deployment environment:
 
 - Install the TokenSpeed runtime, `tokenspeed-kernel`, and
   `tokenspeed-kernel-npu` from the same revision. Older NPU wheels do not
-  contain this planner.
-- Make the ACL and DCMI libraries and valid device mappings available to the
-  launcher.
+  contain this planner. The Ascend affinity planner and spawn helper can also
+  be used directly from the standalone `tokenspeed-kernel-npu` package.
+- For automatic placement, make the ACL and DCMI libraries and valid device
+  mappings available to the launcher.
 - Expose `/sys/devices/system/node/node*/cpulist` and
   `/sys/devices/system/cpu/cpu*/topology/thread_siblings_list` in the
   container.
-- TokenSpeed partitions a restricted `taskset` or container cpuset; it never
-  expands the allowed CPUs. When a container cpuset exposes mixed SMT widths
-  across physical cores (for example, host system cores reserved linearly),
-  TokenSpeed plans worker masks over the full-width physical cores and leaves
-  partial-SMT cores in the reserved pool.
+- TokenSpeed partitions the CPUs allowed by `taskset` and the container cpuset.
+  The cpuset can expose different numbers of CPUs per NUMA node or only one
+  thread of some SMT cores.
 - If you run independent launchers on the same host, assign them disjoint CPU
   sets as described in [Multiple engines on one
   host](#multiple-engines-on-one-host).
@@ -45,17 +44,17 @@ Configure the launcher environment before starting the server:
    unset CPU_AFFINITY_CONF
    ```
 
-   TokenSpeed rejects startup when this variable is set while automatic NPU
-   affinity is enabled.
+   TokenSpeed rejects startup when this variable is nonempty and NPU
+   affinity is enabled, including file-based placement.
 
 2. Enable NPU affinity and set the CPU reserve percentage:
 
    ```bash
-   export TOKENSPEED_NPU_NUMA_AWARE_WORKER_AFFINITY=true
-   export TOKENSPEED_NPU_CPU_RESERVE_PERCENT=20
+   export TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY=true
+   export TOKENSPEED_NPU_CPU_RESERVE_PERCENT=10
    ```
 
-   This example explicitly sets both defaults. Replace `20` with the global
+   This example explicitly sets both defaults. Replace `10` with the global
    percentage of allowed physical cores to reserve, from `0` through `99`.
 
 3. Launch TokenSpeed with your model and parallelism arguments. This example
@@ -76,30 +75,84 @@ Configure the launcher environment before starting the server:
    Startup logs report each worker's NPU ordinal, NUMA node, and complete CPU
    mask. Continue with [Verify worker CPU affinity](#verification).
 
-## Optional: Disable automatic worker affinity
+## Assign CPU ranges by visible NPU ID
 
-To keep the inherited CPU mask or use PTA's `CPU_AFFINITY_CONF`, disable the
-NPU switch before launch:
+Set `TOKENSPEED_NPU_CPU_TOPOLOGY_PATH` to a JSON file to supply exact worker
+masks. The keys are the NPU IDs visible to this launcher after device
+remapping. Include one entry for each NPU used by this launch. Values are
+Linux logical CPU IDs, with commas separating inclusive ranges or single IDs.
 
-```bash
-export TOKENSPEED_NPU_NUMA_AWARE_WORKER_AFFINITY=false
+For example, on a host with one thread per core, two workers sharing NUMA
+node 3 can use 38 of the 48 allowed CPUs in `144-191` and leave 10 free.
+
+```json
+{
+  "0": "144-162",
+  "1": "163-181"
+}
 ```
 
-The separate `TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY` switch controls NVIDIA
-binding. CUDA and ROCm retain their existing affinity behavior and do not load
-the NPU backend.
+Save the file as `/etc/tokenspeed/npu-cpus.json` and set the path before launch.
+
+```bash
+export TOKENSPEED_NPU_CPU_TOPOLOGY_PATH=/etc/tokenspeed/npu-cpus.json
+```
+
+The launcher reads the file once and skips ACL/DCMI affinity discovery. Choose
+the local CPUs for each NPU yourself. The launcher validates the masks against
+its allowed CPUs and host NUMA and SMT topology. For example, if CPUs 0 and 32
+are siblings, use `"0-3,32-35"` to include both threads of four such cores.
+Include every visible sibling of each selected core, even in a restricted
+cpuset. Each worker needs equal physical and logical CPU counts, exclusive
+cores, and a single NUMA node. The reserve counts **physical cores** left
+free, including their allowed siblings. The launcher applies verified masks
+exactly as written.
+
+An unreadable file, invalid map, or insufficient reserve fails startup before
+any worker starts. If host NUMA or SMT information is missing, the launcher
+cannot verify the map. It logs the file path and the missing information,
+skips binding for all local workers, and keeps their inherited CPU masks.
+Unset the path or leave it blank to return to automatic placement.
+
+## Optional: Disable automatic worker affinity
+
+To keep the inherited CPU mask or use PTA's `CPU_AFFINITY_CONF`, disable
+worker affinity before launch. This disables both automatic and file-based
+placement on Ascend.
+
+```bash
+export TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY=false
+```
+
+Ascend and NVIDIA share this switch, which defaults to `true`. Each platform
+sets affinity before starting each scheduler or encode worker. NVIDIA uses the
+visible GPU's NUMA-local CPU list, respecting the order in `CUDA_VISIBLE_DEVICES`.
+A shutdown signal during NVIDIA locality discovery stops the headless launcher's
+probe so it can release its bootstrap port. GPUs on the same node can share CPUs.
+If the locality query fails for one visible device, its worker inherits the
+launcher's CPU mask and the other
+workers use their available GPU-local masks. When a taskset or container
+cpuset already restricts the launcher, all NVIDIA workers inherit that mask.
+Ascend partitions its allowed CPUs as described below. ROCm workers inherit
+the launcher's mask.
+
+When upgrading, replace `TOKENSPEED_NPU_NUMA_AWARE_WORKER_AFFINITY` with
+`TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY` in Ascend launch scripts. Ascend
+honors the deprecated variable only when the shared switch is unset or blank.
+The warning states which setting takes effect. If the two values differed,
+set the shared switch separately for each launch. Set it to `false` when
+using PTA binding.
 
 <a id="placement-and-container-requirements"></a>
 ## CPU placement behavior
 
-The NPU implementation lives in `tokenspeed-kernel-npu`. The launcher accesses
-it through `tokenspeed-kernel` and plans all local workers together before the
-native host and PTA create threads:
+The launcher uses `tokenspeed-kernel` to plan all local workers together in
+`tokenspeed-kernel-npu` before the native host and PTA create threads.
 
 ```text
 Allowed CPUs (sched_getaffinity) + sysfs NUMA/SMT relationships
                           +
-Torch-visible NPU IDs -> ACL physical IDs -> DCMI card/chip CPU locality
+Explicit CPU lists OR driver locality (visible IDs -> ACL -> DCMI)
                           |
            equal, disjoint, single-NUMA worker masks
                           |
@@ -114,11 +167,35 @@ subsequently created threads inherit the assignment. ACL discovery runs in a
 short-lived child process, which preserves visible-device mapping without
 creating an NPU context in the launcher.
 
-Missing libraries, invalid device mappings, and incomplete topology fail
-startup with the missing detail. Only DCMI's explicit `NOT_SUPPORT` response
-selects host-NUMA balancing, as on fully connected A3 supernodes. Ascend 910B
-ARM and x86 systems use driver-reported locality; the planner requires no
-architecture-specific core counts or SMT assumptions.
+Automatic placement first maximizes the number of workers using only
+device-local CPUs. When remote placement is unavoidable, the planner prefers
+the lowest total NUMA distance if Linux exposes the distance matrix. If a
+container exposes only NUMA node 0 but includes NPUs attached to node 1,
+workers can still use disjoint cores on node 0. The launcher warns for each
+worker placed outside its reported CPU affinity.
+
+At that placement cost, the planner first assigns full-width cores while
+trying to keep the same reserve percentage on those cores. It then adds
+equal numbers of cores with fewer visible SMT threads. If those cores cannot
+fill the worker budget, it can use more full-width cores while preserving
+the global physical-core reserve.
+
+For example, consider 90 full SMT2 cores and 20 single-thread groups on
+one node, with 50 full SMT2 cores and 30 single-thread groups on another.
+With four local workers on each node and an explicit 20% reserve, each
+worker gets 12 full cores and five single-thread groups (17 physical cores,
+29 logical CPUs). If all eight NPUs can use either node equally, the planner places
+five workers on the first node and three on the second. Each worker gets
+15 full cores and four single-thread groups (19 physical cores, 34 logical
+CPUs). This leaves 38 of 190 physical cores free.
+
+If host NUMA or SMT information is missing, the launcher warns and all local
+workers inherit its CPU mask. Automatic placement also skips binding when
+DCMI reports `NOT_SUPPORT` for any device or no equal partition fits.
+An unsupported query leaves locality unknown. Use an explicit CPU map in
+that case. A device whose reported CPU list covers the entire cpuset can
+use any allowed node. Driver errors, inconsistent topology, and failures
+applying a mask propagate to the caller.
 
 Automatic affinity sets only CPU masks. It does not set NUMA memory policy or
 exclude operating-system threads, interrupts, or other applications from
@@ -179,7 +256,7 @@ CPU affinity alone does not guarantee a performance improvement. To measure
 its effect, follow these steps:
 
 1. Compare cold starts with
-   `TOKENSPEED_NPU_NUMA_AWARE_WORKER_AFFINITY` set to `false` and `true`. Keep
+   `TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY` set to `false` and `true`. Keep
    model weights, concurrency, request inputs, prefix-cache state, and runtime
    settings identical.
 2. Warm every actual batch shape before measuring.
