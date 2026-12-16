@@ -13,4 +13,4 @@ tokenspeed-mooncake==0.3.13.post20261119
 # resume). Bundles cu12/cu13 binaries; import-guarded so it's a no-op unless
 # --enable-memory-saver is set. See runtime/utils/torch_memory_saver_adapter.py.
 # 0.0.10 releases managed allocations when a CUDA MemPool dies outside its region.
-torch_memory_saver==0.0.10
+tokenspeed-torch-memory-saver==0.0.10.post20261122
