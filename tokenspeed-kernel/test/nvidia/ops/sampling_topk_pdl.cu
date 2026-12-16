@@ -93,7 +93,17 @@ int Run(bool graph_mode, uint64_t delay_cycles) {
         std::copy(row.begin(), row.end(), host_fresh.begin() + static_cast<size_t>(b) * vocab);
     }
 
-    DeviceBuffer<unsigned char> workspace(fused_topk_topp::getWorkspaceSize(batch, vocab));
+    // Zeros would only loosen the sampled bound. Put stale peaks above the
+    // fresh maximum in distinct float4s so an early read excludes real winners.
+    std::vector<float> host_stale(elements, 0.0f);
+    for (int b = 0; b < batch; ++b) {
+        for (int i = 0; i < 32; ++i) host_stale[size_t(b) * vocab + 4 * i] = 1.0f / 32;
+    }
+    DeviceBuffer<float> stale(elements);
+    CheckCuda(cudaMemcpy(stale.data(), host_stale.data(), elements * sizeof(float),
+        cudaMemcpyHostToDevice));
+    const size_t workspace_bytes = fused_topk_topp::getWorkspaceSize(batch, vocab);
+    DeviceBuffer<unsigned char> workspace(workspace_bytes);
     DeviceBuffer<float> probs(elements);
     DeviceBuffer<float> fresh(elements);
     DeviceBuffer<float> out(elements);
@@ -116,8 +126,10 @@ int Run(bool graph_mode, uint64_t delay_cycles) {
     CheckCuda(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
     CheckCuda(cudaStreamCreateWithFlags(&side_stream, cudaStreamNonBlocking));
     auto launch = [&] {
-        // Stale contents the pipeline must not observe.
-        CheckCuda(cudaMemsetAsync(probs.data(), 0, elements * sizeof(float), stream));
+        // A missing winner must not reuse a correct selection from a prior launch.
+        CheckCuda(cudaMemsetAsync(workspace.data(), 0xff, workspace_bytes, stream));
+        CheckCuda(cudaMemcpyAsync(probs.data(), stale.data(), elements * sizeof(float),
+            cudaMemcpyDeviceToDevice, stream));
         // A small grid: the sleeping producer must leave the SMs free for the pipeline.
         EarlySignalProducer<<<64, 256, 0, stream>>>(probs.data(), fresh.data(), elements,
             delay_cycles);

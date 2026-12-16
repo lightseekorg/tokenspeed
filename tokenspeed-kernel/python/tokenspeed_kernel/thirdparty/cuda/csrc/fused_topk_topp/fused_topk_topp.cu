@@ -67,30 +67,218 @@ __device__ __forceinline__ bool isSkippedRow(int32_t k, float p, int32_t max_top
     return k == 1 || (k > max_topk && p >= 1.0f);
 }
 
-// Per-row init: mark `counter.skip = 1` for rows whose top_k exceeds the
-// MAX_K bound (mode 3.2). The radix kernels in air_topk_stable.cuh check this
-// flag at the top and return immediately, so the entire stage 1 pipeline does
-// no HBM read or histogram work for those rows.
-template <typename T, typename IdxT>
-__global__ void initTopKSkipKernel(nv::air_topk_stable::Counter<T, IdxT>* counters,
-                                   int batch_size,
-                                   int32_t const* __restrict__ top_k_arr,
-                                   int max_topk) {
-    cudaGridDependencySynchronize();
-    int b = blockIdx.x * blockDim.x + threadIdx.x;
-    if (b >= batch_size) return;
-    counters[b].skip = (top_k_arr[b] > max_topk) ? 1 : 0;
+struct alignas(16) Bounds {
+    uint64_t safe;
+    int k;
+    int count;
+};
+
+__device__ __forceinline__ uint64_t rankKey(float x, int id) {
+    return (uint64_t(nv::air_topk_stable::twiddle_in(x, false)) << 32) | unsigned(id);
 }
 
-// Unified per-row init kernel: combines the topk-stage skip-flag setter, the
-// topk workspace zero-fill, and the topp-stage init kernel into a single
-// launch. Saves 2 kernel launches plus a cudaMemsetAsync.
+// Disjoint stripes: even if the estimate misses every real winner, the
+// kth nominee itself witnesses at least k distinct keys <= the safe bound.
+__device__ void sampleBounds(const float* row, int len, int k, Bounds* bounds) {
+    __shared__ uint64_t exchange[256];
+    const int head = min(len, int(((16u - (reinterpret_cast<uintptr_t>(row) & 15u)) & 15u) >> 2));
+    const auto* vec = reinterpret_cast<float4 const*>(row + head);
+    const int n = (len - head) / 4;
+    const int stripes = k > 64 ? 16 : 8;
+    const int stride = max(256, n / stripes);
+    uint64_t best = UINT64_MAX;
+#pragma unroll
+    for (int j = 0; j < stripes; ++j) {
+        const int i = j * stride + threadIdx.x;
+        if (i < n) {
+            const float4 v = vec[i];
+            const int id = head + 4 * i;
+            const float vals[] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                const uint64_t key = rankKey(vals[t], id + t);
+                if (key < best) best = key;
+            }
+        }
+    }
+    const int tid = threadIdx.x;
+#pragma unroll
+    for (int width = 2; width <= 256; width *= 2) {
+#pragma unroll
+        for (int dist = width / 2; dist; dist /= 2) {
+            uint64_t other;
+            if (dist < 32) {
+                other = __shfl_xor_sync(0xffffffff, best, dist);
+            } else {
+                exchange[tid] = best;
+                __syncthreads();
+                other = exchange[tid ^ dist];
+                __syncthreads();
+            }
+            const bool low = bool(tid & width) == bool(tid & dist);
+            if ((other < best) == low) best = other;
+        }
+    }
+    if (threadIdx.x == k - 1) bounds->safe = best;
+}
+
+// Each tile belongs to one CTA. A key outside the tile's first
+// K_TOPK_MAX cannot be in the row's top K, even on an all-equal row.
+constexpr int Tile = 2048;
+__host__ __device__ inline int capacity(int len) {
+    return ((len - 1) / Tile + 1) * K_TOPK_MAX;
+}
+
+__device__ uint64_t cutoffKey(const uint64_t* keys, int count, int k) {
+    if (count <= k) return UINT64_MAX;
+    const int tid = threadIdx.x;
+    using Scan = cub::BlockScan<int, 256>;
+    __shared__ typename Scan::TempStorage tmp;
+    __shared__ int hist[256], rank;
+    __shared__ uint64_t prefix;
+    __shared__ bool done;
+    if (tid == 0) {
+        prefix = 0;
+        rank = k;
+        done = false;
+    }
+    __syncthreads();
+    uint64_t mask = 0;
+    for (int shift = 56; shift >= 0 && !done; shift -= 8) {
+        const uint64_t target = prefix;
+        const int need = rank;
+        hist[tid] = 0;
+        __syncthreads();
+        for (int i = tid; i < count; i += 256) {
+            const uint64_t key = keys[i];
+            if ((key & mask) == target) atomicAdd(hist + ((key >> shift) & 255), 1);
+        }
+        __syncthreads();
+        const int hits = hist[tid];
+        int before;
+        Scan(tmp).ExclusiveSum(hits, before);
+        if (before < need && before + hits >= need) {
+            prefix = target | (uint64_t(tid) << shift);
+            rank = need - before;
+            done = before + hits == need;
+        }
+        mask |= uint64_t(255) << shift;
+        __syncthreads();
+    }
+    return prefix | ~mask;
+}
+
+// Use vector stores only when this output tile is naturally aligned.
+__device__ void clearTile(float* dst, int n) {
+    if ((reinterpret_cast<uintptr_t>(dst) & 15u) == 0 && n % 4 == 0) {
+        auto* vec = reinterpret_cast<float4*>(dst);
+        for (int i = threadIdx.x; i < n / 4; i += 256)
+            vec[i] = make_float4(0.f, 0.f, 0.f, 0.f);
+    } else {
+        for (int i = threadIdx.x; i < n; i += 256) dst[i] = 0.f;
+    }
+}
+
+// The tile buffer covers the worst case. Only overflowing tiles need
+// local refinement. The append order is irrelevant: IDs break all ties.
+__device__ void compactTile(const float* probs, Bounds* b, uint64_t* keys, int len, int base,
+                            float* clear) {
+    const int n = min(Tile, len - base);
+    const uint64_t safe = b->safe;
+    __shared__ uint64_t tileKeys[Tile];
+    __shared__ int size;
+    if (!threadIdx.x) size = 0;
+    __syncthreads();
+    auto collect = [=](float x, int id) {
+        const uint64_t key = rankKey(x, base + id);
+        if (key <= safe) tileKeys[atomicAdd(&size, 1)] = key;
+    };
+    const float* src = probs + size_t(blockIdx.y) * len + base;
+    // Issue both independent loads before any divergent candidate stores.
+    if (n == Tile && !(reinterpret_cast<uintptr_t>(src) & 15u)) {
+        const auto* vec = reinterpret_cast<const float4*>(src);
+        const float4 a = vec[threadIdx.x];
+        const float4 b4 = vec[threadIdx.x + 256];
+        if (clear) clearTile(clear + base, Tile);
+        const int i = threadIdx.x * 4;
+        collect(a.x, i);
+        collect(a.y, i + 1);
+        collect(a.z, i + 2);
+        collect(a.w, i + 3);
+        collect(b4.x, i + 1024);
+        collect(b4.y, i + 1025);
+        collect(b4.z, i + 1026);
+        collect(b4.w, i + 1027);
+    } else {
+        nv::air_topk_stable::vectorized_process(threadIdx.x, blockDim.x, src, n, collect);
+        if (clear) clearTile(clear + base, n);
+    }
+    __syncthreads();
+    const int count = size;
+    if (!count) return;
+    const uint64_t cutoff = cutoffKey(tileKeys, count, K_TOPK_MAX);
+    const int cap = capacity(len);
+    keys += size_t(blockIdx.y) * cap;
+    for (int i = threadIdx.x; i < count; i += 256) {
+        const uint64_t key = tileKeys[i];
+        if (key <= cutoff) keys[atomicAdd(&b->count, 1)] = key;
+    }
+}
+
+__global__ void compactKeys(const float* probs, Bounds* bounds, uint64_t* keys, int len,
+                            float* clear) {
+    cudaGridDependencySynchronize();
+    Bounds* b = bounds + blockIdx.y;
+    if (clear) clear += size_t(blockIdx.y) * len;
+    const bool active = b->k != 0;
+    if (!active && !clear) return;
+    for (int tile = blockIdx.x; tile < capacity(len) / K_TOPK_MAX; tile += gridDim.x) {
+        if (!active) {
+            clearTile(clear + tile * Tile, min(Tile, len - tile * Tile));
+            continue;
+        }
+        compactTile(probs, b, keys, len, tile * Tile, clear);
+        __syncthreads();  // Release tile storage only after all readers are done.
+    }
+}
+
+// Refine only the compact list. The packed ID breaks ties.
+__global__ void selectKeys(const Bounds* bounds, const uint64_t* keys, int len,
+                           float* values, int* indices) {
+    cudaGridDependencySynchronize();
+    const int row = blockIdx.x;
+    const Bounds b = bounds[row];
+    if (!b.k) return;
+    keys += size_t(row) * capacity(len);
+    values += size_t(row) * K_TOPK_MAX;
+    indices += size_t(row) * K_TOPK_MAX;
+    auto write = [=](int i, uint64_t key) {
+        values[i] = nv::air_topk_stable::twiddle_out<float>(unsigned(key >> 32), false);
+        indices[i] = int(unsigned(key));
+    };
+    const int tid = threadIdx.x;
+    const int count = b.count;
+    __shared__ int written;
+    __shared__ uint64_t cache[2048];
+    if (!tid) written = 0;
+    if (count <= 2048) {
+        for (int i = tid; i < count; i += 256) cache[i] = keys[i];
+        keys = cache;
+    }
+    __syncthreads();
+    const uint64_t cutoff = cutoffKey(keys, count, b.k);
+    for (int i = tid; i < count; i += 256) {
+        const uint64_t key = keys[i];
+        if (key <= cutoff) write(atomicAdd(&written, 1), key);
+    }
+}
+
+// Initialize the bounds, candidate counters and top-p state together.
 //
 // Block layout: dim3(batch_size) × dim3(256). Each block handles one row.
-template <typename T, typename IdxT, int NUM_TOPP_BUCKETS, int TOPK_NUM_BUCKETS>
+template <typename T, int NUM_TOPP_BUCKETS>
 __launch_bounds__(256) __global__ void unifiedInitKernel(
-    nv::air_topk_stable::Counter<T, IdxT>* topk_counters,
-    IdxT* topk_histograms,
+    Bounds* topk_counters,
     air_top_p::Counter<T>* topp_counters,
     air_top_p::HisT<T>* topp_histograms,
     air_top_p::IdxT* topp_count_histograms,
@@ -101,8 +289,7 @@ __launch_bounds__(256) __global__ void unifiedInitKernel(
     int32_t const* __restrict__ top_k_arr,
     int32_t max_topk,
     bool in_place_skip) {
-    // The per-row knobs come from preceding kernels, and the radix passes
-    // behind this kernel read probabilities the producer may still be storing.
+    // Wait for both the per-row parameters and the sampled probabilities.
     cudaGridDependencySynchronize();
     int const b = blockIdx.x;
     if (b >= batch_size) return;
@@ -111,19 +298,11 @@ __launch_bounds__(256) __global__ void unifiedInitKernel(
     bool const skipped = in_place_skip && isSkippedRow(k, p, max_topk);
     bool const topp_active = (k > max_topk) && !skipped;
 
-    // Set topk counter fields (thread 0). The radix kernels reset most fields
-    // themselves between passes — only `skip` matters for short-circuiting.
+    const int row_k = min(vocab_size, max(1, k));
+    auto* tkc = topk_counters + b;
     if (threadIdx.x == 0) {
-        auto* tkc = topk_counters + b;
-        tkc->k = 0;
-        tkc->len = 0;
-        tkc->previous_len = 0;
-        tkc->kth_value_bits = 0;
-        tkc->skip = (topp_active || skipped) ? 1 : 0;
-        tkc->filter_cnt = 0;
-        tkc->out_cnt = 0;
-        tkc->out_back_cnt = 0;
-        tkc->finished_block_cnt = 0;
+        tkc->k = (topp_active || skipped) ? 0 : row_k;
+        tkc->count = 0;
     }
 
     // Set topp counter fields (thread 0).
@@ -143,13 +322,12 @@ __launch_bounds__(256) __global__ void unifiedInitKernel(
         tpc->filterCnt = 0;
     }
 
-    // Neither radix reads a skipped row's histograms.
+    // A skipped row needs neither a bound nor a Top-P histogram.
     if (skipped) return;
 
-    // Zero topk histograms (per row).
-    IdxT* tk_hist = topk_histograms + static_cast<size_t>(b) * TOPK_NUM_BUCKETS;
-    for (int i = threadIdx.x; i < TOPK_NUM_BUCKETS; i += blockDim.x) {
-        tk_hist[i] = 0;
+    if (!topp_active) {
+        sampleBounds(probs + static_cast<size_t>(b) * vocab_size, vocab_size, row_k, tkc);
+        return;
     }
 
     // Zero topp histograms (per row).
@@ -163,170 +341,8 @@ __launch_bounds__(256) __global__ void unifiedInitKernel(
     }
 }
 
-// Compute workspace pointers for the air_topk multi-block path.
-template <typename T, typename IdxT, int BitsPerPass>
-static void airTopKResolveWorkspace(void* buf, IdxT len, int batch_size,
-                                    nv::air_topk_stable::Counter<T, IdxT>*& counters,
-                                    IdxT*& histograms, T*& buf1, IdxT*& idx_buf1,
-                                    T*& buf2, IdxT*& idx_buf2) {
-    using Counter = nv::air_topk_stable::Counter<T, IdxT>;
-    constexpr int num_buckets = nv::air_topk_stable::calc_num_buckets<BitsPerPass>();
-    IdxT const len_candidates = nv::air_topk_stable::calc_buf_len<T>(len);
-    std::vector<size_t> sizes = {
-        sizeof(Counter) * static_cast<size_t>(batch_size),
-        sizeof(IdxT) * static_cast<size_t>(num_buckets) * static_cast<size_t>(batch_size),
-        sizeof(T) * static_cast<size_t>(len_candidates) * static_cast<size_t>(batch_size),
-        sizeof(IdxT) * static_cast<size_t>(len_candidates) * static_cast<size_t>(batch_size),
-        sizeof(T) * static_cast<size_t>(len_candidates) * static_cast<size_t>(batch_size),
-        sizeof(IdxT) * static_cast<size_t>(len_candidates) * static_cast<size_t>(batch_size),
-    };
-    auto ptrs = nv::calc_aligned_pointers(buf, sizes);
-    counters = static_cast<Counter*>(ptrs[0]);
-    histograms = static_cast<IdxT*>(ptrs[1]);
-    buf1 = static_cast<T*>(ptrs[2]);
-    idx_buf1 = static_cast<IdxT*>(ptrs[3]);
-    buf2 = static_cast<T*>(ptrs[4]);
-    idx_buf2 = static_cast<IdxT*>(ptrs[5]);
-}
-
-// Multi-block radix top-K launcher that mirrors air_topk_stable::
-// standalone_stable_radix_topk_ but inserts initTopKSkipKernel between the
-// workspace memset and the first radix pass. We can't use the cuVS standalone
-// directly because it does the memset internally and gives no hook between
-// memset and pass 0; replicating its ~30 lines of host-side logic is the
-// simplest way to slot the init kernel in.
-template <typename T, typename IdxT, int BitsPerPass, int BlockSize>
-static void airTopKMultiBlockWithSkip(void* buf, size_t& buf_size, T const* in, int batch_size,
-                                      IdxT len, IdxT k, T* out, IdxT* out_idx,
-                                      bool select_min, bool fused_last_filter, unsigned grid_dim,
-                                      int32_t const* top_k_arr, int max_topk,
-                                      cudaStream_t stream, bool enable_pdl,
-                                      bool skip_init = false) {
-    static_assert(nv::air_topk_stable::calc_num_passes<T, BitsPerPass>() > 1);
-    constexpr int num_buckets = nv::air_topk_stable::calc_num_buckets<BitsPerPass>();
-
-    using Counter = nv::air_topk_stable::Counter<T, IdxT>;
-
-    IdxT const len_candidates = nv::air_topk_stable::calc_buf_len<T>(len);
-    std::vector<size_t> sizes = {
-        sizeof(Counter) * static_cast<size_t>(batch_size),
-        sizeof(IdxT) * static_cast<size_t>(num_buckets) * static_cast<size_t>(batch_size),
-        sizeof(T) * static_cast<size_t>(len_candidates) * static_cast<size_t>(batch_size),
-        sizeof(IdxT) * static_cast<size_t>(len_candidates) * static_cast<size_t>(batch_size),
-        sizeof(T) * static_cast<size_t>(len_candidates) * static_cast<size_t>(batch_size),
-        sizeof(IdxT) * static_cast<size_t>(len_candidates) * static_cast<size_t>(batch_size),
-    };
-    size_t const total_size = nv::calc_aligned_size(sizes);
-    if (!buf) {
-        buf_size = total_size;
-        return;
-    }
-
-    auto ptrs = nv::calc_aligned_pointers(buf, sizes);
-    auto* counters = static_cast<Counter*>(ptrs[0]);
-    auto* histograms = static_cast<IdxT*>(ptrs[1]);
-    T* buf1 = static_cast<T*>(ptrs[2]);
-    IdxT* idx_buf1 = static_cast<IdxT*>(ptrs[3]);
-    T* buf2 = static_cast<T*>(ptrs[4]);
-    IdxT* idx_buf2 = static_cast<IdxT*>(ptrs[5]);
-
-    if (!skip_init) {
-        // Zero counters + histograms (skip flag included → defaults to "no skip").
-        cudaMemsetAsync(buf, 0,
-                        static_cast<char*>(ptrs[2]) - static_cast<char*>(ptrs[0]), stream);
-
-        // Mark skip rows. Optional: when top_k_arr is null we keep the
-        // memset-default of "no skip" for every row (equivalent to standalone).
-        if (top_k_arr) {
-            int threads = 128;
-            int blocks = (batch_size + threads - 1) / threads;
-            launchKernel(enable_pdl, initTopKSkipKernel<T, IdxT>, dim3(blocks),
-                         dim3(threads), 0, stream, counters, batch_size, top_k_arr, max_topk);
-        }
-    }
-
-    // Radix passes. Same dispatch as standalone_stable_radix_topk_.
-    T const* in_buf = nullptr;
-    IdxT const* in_idx_buf = nullptr;
-    T* out_buf = nullptr;
-    IdxT* out_idx_buf = nullptr;
-    dim3 blocks(grid_dim, static_cast<unsigned>(batch_size));
-    // Pass 2 (the last pass) reads only the small per-row survivors buffer,
-    // so multi-block doesn't help — each row's last block ends up doing all
-    // the histogram scan + bucket select + last-filter work anyway. Drop to
-    // grid_dim=1 for pass 2 to skip the inter-block atomic and synchronization
-    // overhead in the existing radix_kernel.
-    dim3 last_pass_blocks(1U, static_cast<unsigned>(batch_size));
-    constexpr int num_passes = nv::air_topk_stable::calc_num_passes<T, BitsPerPass>();
-
-    auto kernel =
-        nv::air_topk_stable::radix_kernel<T, IdxT, BitsPerPass, BlockSize, false, true>;
-
-    for (int pass = 0; pass < num_passes; ++pass) {
-        nv::air_topk_stable::set_buf_pointers(in, static_cast<IdxT const*>(nullptr), buf1,
-                                              idx_buf1, buf2, idx_buf2, pass, in_buf,
-                                              in_idx_buf, out_buf, out_idx_buf);
-        if (fused_last_filter && pass == num_passes - 1) {
-            kernel = nv::air_topk_stable::
-                radix_kernel<T, IdxT, BitsPerPass, BlockSize, true, true>;
-        }
-        dim3 pass_blocks = (pass == num_passes - 1) ? last_pass_blocks : blocks;
-        launchKernel(enable_pdl, kernel, pass_blocks, dim3(BlockSize), 0, stream, in,
-                     static_cast<IdxT const*>(nullptr), in_buf, in_idx_buf, out_buf,
-                     out_idx_buf, out, out_idx, counters, histograms, len, k, select_min, pass);
-    }
-
-    if (!fused_last_filter) {
-        launchKernel(enable_pdl,
-                     nv::air_topk_stable::last_filter_kernel<T, IdxT, BitsPerPass, true>,
-                     blocks, dim3(BlockSize), 0, stream, in,
-                     static_cast<IdxT const*>(nullptr), out_buf, out_idx_buf, out, out_idx, len,
-                     k, counters, select_min);
-    }
-}
-
-// air_topk wrapper that always uses fused_last_filter=true and prioritizes
-// smaller indices on ties (matches baseline's deterministic top-k semantics).
-// Always goes through the multi-block path so the workspace layout is
-// predictable (the unified init kernel writes to a fixed multi-block layout
-// regardless of V). For production V=163840 multi-block is always optimal;
-// for small V (sanity check), multi-block with grid_dim=1 is correct.
-template <typename T, typename IdxT>
-static void air_topk_11bits_fused_last(void* buf, size_t& buf_size, T const* in, int batch_size,
-                                       IdxT len, IdxT k, T* out, IdxT* out_idx,
-                                       int32_t const* top_k_arr, int max_topk,
-                                       cudaStream_t stream, bool enable_pdl = true,
-                                       bool skip_init = false) {
-    constexpr int block_dim = 512;
-    constexpr int BitsPerPass = 11;
-    constexpr bool greater = true;     // largest values
-    constexpr bool fused_last_filter = true;
-
-    int sm_cnt = 0, dev = 0;
-    if (buf) {
-        cudaGetDevice(&dev);
-        cudaDeviceGetAttribute(&sm_cnt, cudaDevAttrMultiProcessorCount, dev);
-    } else {
-        // Use a representative SM count for workspace sizing query.
-        sm_cnt = 132;
-    }
-    unsigned grid_dim =
-        nv::air_topk_stable::calc_grid_dim<T, IdxT, BitsPerPass, block_dim>(batch_size, len,
-                                                                            sm_cnt);
-    if (grid_dim == 0U) grid_dim = 1U;
-    airTopKMultiBlockWithSkip<T, IdxT, BitsPerPass, block_dim>(
-        buf, buf_size, in, batch_size, len, k, out, out_idx,
-        !greater, fused_last_filter, grid_dim, top_k_arr, max_topk, stream, enable_pdl,
-        skip_init);
-}
-
 static size_t airTopKWorkspaceBytes(int batchSize, int vocabSize) {
-    size_t ws = 0;
-    air_topk_11bits_fused_last<float, int32_t>(nullptr, ws, nullptr, batchSize, vocabSize,
-                                              K_TOPK_MAX, nullptr, nullptr,
-                                              /*top_k_arr=*/nullptr,
-                                              /*max_topk=*/K_TOPK_MAX, 0);
-    return ws;
+    return size_t(batchSize) * (sizeof(Bounds) + sizeof(uint64_t) * capacity(vocabSize));
 }
 
 // Workspace layout (all 256B-aligned):
@@ -348,7 +364,7 @@ size_t getWorkspaceSize(SizeType32 batchSize, SizeType32 vocabSize) {
 //   K_eff >  MAX_K → mode 3.2: use the top-p threshold left in the
 //     air_top_p counter, scan the row, renormalize, write outProbs[row].
 //
-// outProbs is pre-zeroed by an asynchronous memset on a side stream — both
+// outProbs is pre-zeroed by the compaction grid — both
 // branches write only the kept positions.
 // ROWS_ALIGNED: the caller guarantees every row base of `probs`/`out_probs` is
 // 16B-aligned (both bases 16B-aligned and vocab_size % 4 == 0), so the top-p
@@ -401,7 +417,7 @@ __launch_bounds__(BLOCK_SIZE) __global__ void applyKernel(
 
     if (k_raw <= max_k) {
         // ── Mode 3.1 / 3.3: top-K (post-process for top-P) ──────────────────
-        const int k = max(1, min(k_raw, max_k));
+        const int k = min(vocab_size, max(1, k_raw));
 
         __shared__ float s_vals[MAX_K];
         __shared__ int32_t s_idx[MAX_K];
@@ -429,13 +445,13 @@ __launch_bounds__(BLOCK_SIZE) __global__ void applyKernel(
 
         // Build packed keys, sort ascending → descending val, ascending idx on ties.
         uint64_t t_keys[ITEMS_PER_THREAD];
-        const int row_base = b * max_k;
+        const size_t row_base = static_cast<size_t>(b) * max_k;
 #pragma unroll
         for (int i = 0; i < ITEMS_PER_THREAD; ++i) {
             const int pos = threadIdx.x * ITEMS_PER_THREAD + i;
             float val;
             int32_t idx;
-            if (pos < max_k) {
+            if (pos < k) {
                 val = top_k_vals[row_base + pos];
                 idx = top_k_idx[row_base + pos];
             } else {
@@ -570,7 +586,7 @@ __launch_bounds__(BLOCK_SIZE) __global__ void applyKernel(
             // Only write the float4 if at least one lane is non-zero -- keeps the
             // write traffic ~ kept positions x 4B in the common sharp-distribution
             // case (most float4s have all 4 lanes below threshold and stay at
-            // their memset-0 value, set on the side stream before this kernel).
+            // the zeros written by the compaction grid).
             for (int i = threadIdx.x; i < vec_count; i += BLOCK_SIZE) {
                 float4 v4 = in_row_v[i];
                 float4 o4;
@@ -686,47 +702,11 @@ void invokeFusedTopKTopP(float const* probs, SizeType32 const* topKs, float cons
     int32_t* topKIdx = static_cast<int32_t*>(ptrs[2]);
     void* toppWS = ptrs[3];
 
-    // ── Stage 0a: pull the side stream into any in-flight CUDA-graph capture
-    //              BEFORE the first side-stream op. A capture only includes
-    //              work issued on streams already joined to the capture; if we
-    //              memset outProbs on a still-unjoined side stream, the memset
-    //              runs eagerly at capture time and never replays — leaving
-    //              outProbs polluted with the previous replay's kept-positions
-    //              on every subsequent replay. The fork-event also gives the
-    //              side stream a happens-after on whatever was queued on the
-    //              main stream up to this point (the apply kernel from the
-    //              previous call, if any) so its memset doesn't race a stale
-    //              reader.
     const cudaStream_t msStream = memsetStream ? memsetStream : mainStream;
     const bool sideStreamActive = memsetStream && memsetStream != mainStream;
-    if (sideStreamActive) {
-        cudaEvent_t forkEvent;
-        cudaEventCreateWithFlags(&forkEvent, cudaEventDisableTiming);
-        cudaEventRecord(forkEvent, mainStream);
-        cudaStreamWaitEvent(msStream, forkEvent, 0);
-        cudaEventDestroy(forkEvent);
-    }
 
-    // ── Stage 0b: zero-fill outProbs on side stream (overlaps with stage 1) ─
-    if (!inPlaceSkip) {  // In place, the apply kernel writes the zeros instead.
-        cudaMemsetAsync(outProbs, 0,
-                        sizeof(float) * static_cast<size_t>(batchSize) * vocabSize, msStream);
-    }
-
-    // ── Stage 1a: unified init kernel — sets up topk skip flags, topp counter
-    //              fields, and zeros both stages' histograms in one launch.
-    constexpr int TOPK_NUM_BUCKETS = nv::air_topk_stable::calc_num_buckets<11>();  // 2048
-
-    nv::air_topk_stable::Counter<float, int32_t>* topkCounters = nullptr;
-    int32_t* topkHistograms = nullptr;
-    float* topkBuf1 = nullptr;
-    int32_t* topkIdxBuf1 = nullptr;
-    float* topkBuf2 = nullptr;
-    int32_t* topkIdxBuf2 = nullptr;
-    airTopKResolveWorkspace<float, int32_t, 11>(topkWS, vocabSize, batchSize, topkCounters,
-                                                topkHistograms, topkBuf1, topkIdxBuf1,
-                                                topkBuf2, topkIdxBuf2);
-
+    auto* bounds = static_cast<Bounds*>(topkWS);
+    auto* candidates = reinterpret_cast<uint64_t*>(bounds + batchSize);
     air_top_p::Counter<float>* toppCounters = nullptr;
     air_top_p::HisT<float>* toppHistograms = nullptr;
     air_top_p::IdxT* toppCountHistograms = nullptr;
@@ -736,14 +716,14 @@ void invokeFusedTopKTopP(float const* probs, SizeType32 const* topKs, float cons
                                        toppHistograms, toppCountHistograms, toppBuf1, toppBuf2);
 
     launchKernel(enable_pdl,
-                 unifiedInitKernel<float, int32_t, air_top_p::NUM_BUCKETS, TOPK_NUM_BUCKETS>,
-                 dim3(batchSize), dim3(256), 0, mainStream, topkCounters, topkHistograms,
+                 unifiedInitKernel<float, air_top_p::NUM_BUCKETS>,
+                 dim3(batchSize), dim3(256), 0, mainStream, bounds,
                  toppCounters, toppHistograms, toppCountHistograms, batchSize, vocabSize, probs,
                  topPs, topKs, K_TOPK_MAX, inPlaceSkip);
 
     // ── Stage 2 on side stream (parallel with stage 1 on main) ──────────────
-    // Run the topp radix on the side stream so it overlaps with the topk
-    // radix on the main stream. After both finish, the apply kernel runs on
+    // Run the Top-P radix on the side stream so it overlaps with Top-K
+    // compaction and selection. After both finish, the apply kernel runs on
     // the main stream after a stream-event sync. The side stream has to wait
     // for `unifiedInitKernel` to finish (it sets up the topp counters), so
     // we record an event on main here and gate the side stream on it.
@@ -758,19 +738,15 @@ void invokeFusedTopKTopP(float const* probs, SizeType32 const* topKs, float cons
                                       toppBuf1, toppBuf2, batchSize, vocabSize, msStream,
                                       enable_pdl);
 
-    // ── Stage 1b: deterministic radix top-K on main stream ──────────────────
-    // K is pinned to K_TOPK_MAX so the grid configuration is fixed regardless
-    // of the per-row top_k values. Per-row short-circuit: rows in mode 3.2
-    // (k_user > K_TOPK_MAX) get counter.skip=1 from the unified init, so
-    // every block of that grid column returns immediately — no HBM read, no
-    // histogram work.
-    air_topk_11bits_fused_last<float, int32_t>(topkWS, airTopkWS, probs, batchSize, vocabSize,
-                                              K_TOPK_MAX, topKVals, topKIdx,
-                                              topKs, K_TOPK_MAX, mainStream,
-                                              enable_pdl,
-                                              /*skip_init=*/true);
+    // Bound skipped CTA launches without serializing narrow batches.
+    const int tiles = capacity(vocabSize) / K_TOPK_MAX;
+    const int blocks = std::min(tiles, std::max((tiles + 7) / 8, 1 + 2047 / batchSize));
+    launchKernel(enable_pdl, compactKeys, dim3(blocks, batchSize), dim3(256), 0, mainStream,
+                 probs, bounds, candidates, vocabSize, inPlaceSkip ? nullptr : outProbs);
+    launchKernel(enable_pdl, selectKeys, dim3(batchSize), dim3(256), 0, mainStream,
+                 bounds, candidates, vocabSize, topKVals, topKIdx);
 
-    // ── Sync side stream (memset + topp radix) onto main before apply ───────
+    // ── Sync side stream (topp radix) onto main before apply ────────────────
     if (sideStreamActive) {
         cudaEvent_t evt;
         cudaEventCreateWithFlags(&evt, cudaEventDisableTiming);
