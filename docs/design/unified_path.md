@@ -1475,11 +1475,12 @@ drafter loop itself — not the sampling or metadata shape of the target.
 ### DFlash RoPE table extent
 
 DFlash draft forwards can index a full block beyond the accepted prefix,
-including when Prefill produces the initial candidates. For DeepSeek YaRN,
-`spec_rope_positions` sets the cache extent from the resolved target context and
-the verify width. The target's model config supplies the context when
-`--max-model-len` is omitted. For DeepSeek YaRN, the draft can cover up to the
-native table size (`ceil(original_max_position_embeddings * factor)`)
+including when Prefill produces the initial candidates. For YaRN and DeepSeek
+YaRN, `spec_rope_positions` sets the cache extent from the resolved target
+context and the verify width. The target's model config supplies the context
+when `--max-model-len` is omitted. For YaRN and DeepSeek YaRN, the draft can
+cover up to the native table size (`ceil(original_max_position_embeddings *
+factor)`)
 regardless of its declared `max_position_embeddings`. Startup fails if the
 resolved target context exceeds that capacity. With default RoPE, DFlash and
 DSpark keep the declared table and extend it when the target's context plus

@@ -48,9 +48,16 @@ _YARN = {"original_max_position_embeddings": 8192, "factor": 128.0}
         ({"rope_type": "deepseek_yarn", **_YARN, "factor": 120}, 1048576, 8, None),
         ({"rope_type": "deepseek_yarn", **_YARN}, 1048544, 8, None),
         ({"rope_type": "default", "type": "deepseek_yarn"}, 512000, 8, None),
+        ({"rope_type": "yarn", **_YARN}, 512000, 8, 512032),
+        ({"type": "yarn", **_YARN}, 1048576, 8, 1048608),
+        ({"rope_type": "yarn", **_YARN, "factor": 120}, 1048576, 8, None),
+        ({"rope_type": "yarn", **_YARN}, 1048544, 8, None),
+        ({"rope_type": "default", "type": "yarn"}, 512000, 8, None),
         (None, 512000, 8, None),
         ({"type": "deepseek_yarn"}, None, 8, None),
         ({"type": "deepseek_yarn"}, 512000, None, None),
+        ({"type": "yarn"}, None, 8, None),
+        ({"type": "yarn"}, 512000, None, None),
     ],
 )
 def test_draft_rope_cache_positions(monkeypatch, scaling, context, width, expected):
@@ -61,6 +68,7 @@ def test_draft_rope_cache_positions(monkeypatch, scaling, context, width, expect
     assert _draft_rope_cache_positions(scaling) == expected
 
 
+@pytest.mark.parametrize("rope_type", ["deepseek_yarn", "yarn"])
 @pytest.mark.parametrize(
     ("target_positions", "draft_positions", "flags", "factor", "expected"),
     [
@@ -75,6 +83,13 @@ def test_draft_rope_cache_positions(monkeypatch, scaling, context, width, expect
         (524288, 1048576, [], 128.0, 524320),
         (1048576, 524288, ["--max-model-len", "524288"], 128.0, 524320),
         (1048576, 1048576, [], 120.0, "covers 983040 positions.*1048576 tokens"),
+        (
+            524288,
+            983040,
+            ["--hf-overrides", '{"max_position_embeddings": 1048576}'],
+            120.0,
+            "covers 983040 positions.*1048576 tokens",
+        ),
         (1048576, 524288, [], 128.0, 1048608),
         (1048576, 524288, ["--max-model-len", "1048576"], 128.0, 1048608),
         (
@@ -92,6 +107,7 @@ def test_draft_rope_cache_positions(monkeypatch, scaling, context, width, expect
         "shorter-target",
         "service-cap",
         "short-yarn-table",
+        "hf-override-short-yarn-table",
         "short-yarn-draft-declaration",
         "explicit-length-short-yarn-draft-declaration",
         "target-override-short-yarn-draft-declaration",
@@ -99,7 +115,14 @@ def test_draft_rope_cache_positions(monkeypatch, scaling, context, width, expect
     ],
 )
 def test_yarn_table_uses_resolved_target_context(
-    tmp_path, monkeypatch, target_positions, draft_positions, flags, factor, expected
+    tmp_path,
+    monkeypatch,
+    rope_type,
+    target_positions,
+    draft_positions,
+    flags,
+    factor,
+    expected,
 ):
     import tokenspeed.runtime.layers.rotary_embedding as rotary
     from tokenspeed.runtime.engine.rank_setup import load_model_config
@@ -144,7 +167,7 @@ def test_yarn_table_uses_resolved_target_context(
                     if factor is None
                     else {
                         "rope_theta": 10000.0,
-                        "rope_type": "deepseek_yarn",
+                        "rope_type": rope_type,
                         "original_max_position_embeddings": 8192,
                         "factor": factor,
                     }
@@ -284,11 +307,12 @@ def test_dspark_default_rope_covers_speculation_at_context_limit(
     assert table.size(0) == max(native_limit, last + 1)
 
 
+@pytest.mark.parametrize("rope_type", ["deepseek_yarn", "yarn"])
 @pytest.mark.parametrize(
     ("context", "rows"), [(32, 64), (128, 160), (129, 128), (None, 128)]
 )
 def test_draft_reports_its_yarn_table_to_the_executor(
-    monkeypatch, caplog, context, rows
+    monkeypatch, caplog, rope_type, context, rows
 ):
     import tokenspeed.runtime.execution.model_executor as executor
     import tokenspeed.runtime.layers.rotary_embedding as rotary
@@ -309,7 +333,7 @@ def test_draft_reports_its_yarn_table_to_the_executor(
         layers=2,
         rope_parameters={
             "rope_theta": 10000.0,
-            "rope_type": "deepseek_yarn",
+            "rope_type": rope_type,
             "original_max_position_embeddings": 64,
             "factor": 2.0,
         },
