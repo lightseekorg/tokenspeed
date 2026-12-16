@@ -922,6 +922,59 @@ afterward.
 The kernel takes BF16 rows, int32 expert ids and FP32 route weights, and
 returns a view of the workspace that is valid until its next launch.
 
+### One-sided GenPhase variant for multi-rank MXFP4 SiTU
+
+`onesided_mxfp4_situ_mega_moe_apply` is registered under the same
+`solution="mega_moe"` at higher priority (`Priority.PORTABLE`) for multi-rank
+aligned MXFP4 W4A8 SiTU experts on SM100/SM103 (`ep_size > 1`, `hidden`
+divisible by 512 and `<= 16384`, `ispp` divisible by 128, `num_experts`
+divisible by `ep_size`, `top_k <= 32`).
+Single-rank (`ep_size == 1`), unknown `ep_size`, or unsupported shapes fall back
+to `flashinfer_mxfp4_situ_mega_moe_apply`. To force the previous FlashInfer
+MegaMoE kernel for A/B checks or rollback, set:
+
+```bash
+export TOKENSPEED_KERNEL_OVERRIDE_MOE_APPLY=flashinfer_mxfp4_situ_mega_moe_apply
+```
+
+The one-sided engine (`thirdparty/flashinfer/kimi_onesided_mega_moe.py` and
+`k3_onesided_engine/`) uses one-sided NVLink Sentinel/Counter/Pull dispatch and
+combine over canonical capacity buckets up to 8192 tokens/rank, backed by
+shared local scratch and symmetric allocations. Sentinel-combine buckets
+use disjoint slices. Only Pull dispatch with Counter combine, a tail barrier
+and no walk deduplication shares a span. The MXFP8 quantizer
+(`k3_onesided_quant.cu`) requires CUDA BF16 input and non-overlapping output
+rows with uint8 data and packed int32 scales.
+
+With attention TP1, a single FP32-output GEMM projects the packed router and
+latent-down weights. The joint kernel ranks 896 experts, writes Top-16 routes
+and quantizes the BF16-rounded latent directly into the active input buffers
+for up to 128 local rows. The usual router remains in use for placement,
+simulated routes and unsupported scoring settings. The large-batch fused front
+retains precedence.
+
+Capacities below 64 reserve 16 SMs for concurrent shared work. Capacities
+64 through 128 reserve four. The runtime joins shared AllGather before the
+routed launch and starts shared ReduceScatter after it. Pull dispatch with
+Counter combine starts at 128 rows. All ranks choose the same capacity from
+the step maximum, including idle ranks. Shared experts use TokenSpeed's
+standard BF16 GEMMs and collectives.
+
+The preprocessor rebinds the four expert parameters to
+the block-major transformed tensors so checkpoint weight storage is released
+immediately. Online updates copy each expert shard into the same block-major
+storage. Separate gate and up updates preserve the other 16-row stripes.
+
+The input-buffer factory owns the symmetric allocations. On NCCL sleep the
+runtime drops captured graphs and fences peer readers before freeing those
+allocations. After resume the same factory binds fresh peer offsets, initializes
+both protocol sets and resets local counters before graph recapture. Local
+scratch stays in the CPU-backed workspace region across weights release.
+Run the EP16 regression under `torchrun` with the
+`torch_memory_saver.configure_subprocess()` preload environment. Select
+`test_onesided_release_restore_and_replay` in
+`test/nvidia/ops/moe/test_flashinfer_mxfp4_mega_moe.py`.
+
 ## NVFP4 MegaMoE for Qwen3.5
 
 The `mega_moe` NVFP4 adapter supports gated SiLU (`silu(gate) * up`) and

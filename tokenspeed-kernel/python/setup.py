@@ -1182,6 +1182,9 @@ setup(
         # stand-alone block-scaled batched GEMM.
         "tokenspeed_kernel.thirdparty.flashinfer": [
             "allgather_quant.cu",
+            "csrc/k3_onesided_quant.cu",
+            "k3_onesided_engine/LICENSE",
+            "k3_onesided_engine/PROVENANCE.md",
             "sm90_moe.patch",
             "trtllm_block_scaled_bmm.cu",
         ],
