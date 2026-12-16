@@ -1588,6 +1588,8 @@ class TestHostMemoryShareTest:
         host_register_chunk_bytes=0,
         host_headroom_bytes=None,
         numa_node=None,
+        release_host_cache_on_sleep=False,
+        release_snapshot_on_sleep=False,
         block_alignment=1,
     ):
         """An executor at --kvstore-ratio 2, L2-only by default, and its mocked
@@ -1637,7 +1639,9 @@ class TestHostMemoryShareTest:
         tracker = Mock()
         tracker.event_sets = [object()]
         logger = Mock()
-        available = SimpleNamespace(available=int(available_gb * self.GB))
+        available = SimpleNamespace(
+            total=1 << 40, available=int(available_gb * self.GB)
+        )
         with (
             patch.object(
                 executor_module,
@@ -1679,8 +1683,8 @@ class TestHostMemoryShareTest:
                 pool,
                 host_register_chunk_bytes=host_register_chunk_bytes,
                 host_register_serialize=False,
-                release_host_cache_on_sleep=False,
-                release_snapshot_on_sleep=False,
+                release_host_cache_on_sleep=release_host_cache_on_sleep,
+                release_snapshot_on_sleep=release_snapshot_on_sleep,
                 host_headroom_bytes=host_headroom_bytes,
                 l2_tier=l2_tier,
                 host_ratio=2.0,
@@ -1735,6 +1739,50 @@ class TestHostMemoryShareTest:
         )
         assert registered_host_bytes(blocks * self.BLOCK_BYTES) <= room
         assert registered_host_bytes((blocks + 1) * self.BLOCK_BYTES) > room
+
+    @pytest.mark.parametrize(
+        "l2_sleep,snapshot_sleep,host_free_gib,ranks,expected_l2",
+        [
+            (True, False, 32, 1, 16),  # Hard cgroup leaves 20 - 4 GiB.
+            (False, True, 16, 2, 5),  # (16 - 4) / 2 minus a 1 GiB snapshot.
+            (True, True, 32, 2, 7),  # (20 - 4) / 2 minus a 1 GiB snapshot.
+            (False, False, 16, 2, 7),  # Only the configured per-rank headroom.
+        ],
+    )
+    def test_sleep_sizes_unbound_pools_before_prefault(
+        self, monkeypatch, l2_sleep, snapshot_sleep, host_free_gib, ranks, expected_l2
+    ):
+        from tokenspeed.runtime.cache import host_allocation
+
+        gib = 1 << 30
+        monkeypatch.setattr(
+            host_allocation,
+            "_cgroup_hard_memory_bytes",
+            lambda: (100 * gib, 20 * gib, "cgroup"),
+        )
+        executor, _ = self._build(
+            available_gb=host_free_gib * gib / self.GB,
+            nprocs_per_node=ranks,
+            device_lcm_blocks=16,
+            host_lcm_block_bytes=gib,
+            is_nvidia=True,
+            host_register_chunk_bytes=gib,
+            host_headroom_bytes=gib,
+            release_host_cache_on_sleep=l2_sleep,
+            release_snapshot_on_sleep=snapshot_sleep,
+            snapshot_pool=(
+                RetractionPoolRequest(
+                    host_gb=0,
+                    ratio=1 / 16,
+                    max_retracted_requests=1,
+                    tail_lcm_blocks_per_request=1,
+                )
+                if snapshot_sleep
+                else NO_POOL
+            ),
+        )
+        assert executor.num_snapshot_pages - 1 == int(snapshot_sleep)
+        assert executor.num_host_pages - 1 == expected_l2
 
     def test_chunked_snapshot_and_l2_round_to_separate_pages(self):
         page = mmap.PAGESIZE

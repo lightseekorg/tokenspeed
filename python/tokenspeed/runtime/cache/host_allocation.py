@@ -182,23 +182,37 @@ def _prefault_reserve_bytes(total_bytes: int) -> int:
     return min(_HOST_HEADROOM_CAP_BYTES, total_bytes // 20)
 
 
+def _prefault_host_memory_bytes(numa_node: int | None) -> tuple[int, int, str] | None:
+    """Read the same memory scope for sizing and the locked prefault check."""
+    if numa_node is not None:
+        info = _numa_node_memory_bytes(numa_node)
+        if info is None:
+            return None
+        return (*info, f"NUMA node {numa_node}")
+    try:
+        import psutil
+
+        vm = psutil.virtual_memory()
+        return int(vm.total), int(vm.available), "Host"
+    except Exception:
+        return None
+
+
 def host_prefault_share(
-    *, numa_node: int, ranks_on_numa_node: int, nprocs_per_node: int
+    *, numa_node: int | None, ranks_on_numa_node: int, nprocs_per_node: int
 ) -> tuple[int, str] | None:
     """Split each shared limit after setting aside its prefault reserve once."""
     shares = []
-    node = _numa_node_memory_bytes(numa_node)
-    if node is not None:
-        total, available = node
+    host_ranks = ranks_on_numa_node if numa_node is not None else nprocs_per_node
+    for limit, ranks in (
+        (_prefault_host_memory_bytes(numa_node), host_ranks),
+        (_cgroup_hard_memory_bytes(), nprocs_per_node),
+    ):
+        if limit is None:
+            continue
+        total, available, scope = limit
         room = max(0, available - _prefault_reserve_bytes(total))
-        shares.append(
-            (room // ranks_on_numa_node, f"NUMA node {numa_node} prefault budget")
-        )
-    cgroup = _cgroup_hard_memory_bytes()
-    if cgroup is not None:
-        total, available, scope = cgroup
-        room = max(0, available - _prefault_reserve_bytes(total))
-        shares.append((room // nprocs_per_node, f"{scope} prefault budget"))
+        shares.append((room // ranks, f"{scope} prefault budget"))
     return min(shares, default=None)
 
 
@@ -216,23 +230,10 @@ def check_host_memory_available(
     """
     if required_bytes <= 0:
         return
-    checks: list[tuple[int, int, str]] = []
-    if numa_node is not None:
-        info = _numa_node_memory_bytes(numa_node)
-        if info is not None:
-            checks.append((info[0], info[1], f"NUMA node {numa_node}"))
-    else:
-        try:
-            import psutil
-
-            vm = psutil.virtual_memory()
-            checks.append((int(vm.total), int(vm.available), "Host"))
-        except Exception:
-            pass
-    cgroup_info = _cgroup_hard_memory_bytes()
-    if cgroup_info is not None:
-        checks.append(cgroup_info)
-    for total_bytes, available_bytes, scope in checks:
+    for limit in (_prefault_host_memory_bytes(numa_node), _cgroup_hard_memory_bytes()):
+        if limit is None:
+            continue
+        total_bytes, available_bytes, scope = limit
         if total_bytes <= 0:
             continue
         reserve_bytes = _prefault_reserve_bytes(total_bytes)

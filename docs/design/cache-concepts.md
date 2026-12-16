@@ -338,9 +338,10 @@ On NVIDIA, a positive registration chunk size applies to both Host L2 and
 the retraction snapshot page pool. Each pool has a separate contiguous,
 OS-page-aligned mapping. The pinned budget rounds each payload up to whole
 OS pages independently. The separate slot-state arena still uses PyTorch.
-For NUMA-bound mappings, ranks account for the NUMA and cgroup prefault
-reserves before agreeing on the L2 block count. Each allocation rechecks
-the available memory under the prefault lock.
+Before agreeing on the L2 block count, ranks budget for the NUMA and hard
+cgroup prefault reserves. When Host sleep is enabled without a NUMA binding,
+they use the whole host in place of a NUMA node. Prefaulted mappings recheck
+available memory under the prefault lock at allocation and on wake.
 
 Chunks change registration calls only, never cache geometry or pointers.
 Each worker registers chunks sequentially. Workers register concurrently

@@ -490,9 +490,9 @@ class HostCacheExecutor:
             numa_ranks = _ranks_on_numa_node(
                 host_node, nprocs_per_node, world_cpu_group
             )
-            # NUMA-bound mappings check the remaining memory again under
-            # the prefault lock. Budget both pools before either is pinned.
-            if host_node is not None:
+            # Sleepable mappings also prefault under the default memory policy.
+            # Budget both pools before either is pinned.
+            if host_node is not None or sleep_enabled:
                 prefault = host_prefault_share(
                     numa_node=host_node,
                     ranks_on_numa_node=numa_ranks,
