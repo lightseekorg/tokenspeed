@@ -185,12 +185,12 @@ and does.
 
 `tokenspeed_scheduler_host_stats_benchmark` populates a real `Scheduler` Host L2
 pool across `NUM_GROUPS` cache groups outside the measured region, retains
-`PINNED_ENTRIES` references across the groups, and measures either the Host
+`PINNED_ENTRIES` references across the groups, and measures either the four Host
 capacity summary getters (`HostPoolTotalBlocks`, `HostPoolFreeBlocks`,
-`HostPoolCachedBlocks`, `HostPoolPinnedBlocks`) or a write-side mutation cycle
-(pin/unpin, `CacheHostBlock`, `Relocate`, and eviction on group 0). Build it
-like the full-cache benchmark (target `tokenspeed_scheduler_host_stats_benchmark`);
-its arguments are
+`HostPoolCachedBlocks`, `HostPoolPinnedBlocks`) inside `RunQueryStep` or a
+write-side mutation cycle (pin/unpin, `CacheHostBlock`, `Relocate`, and eviction
+on group 0) inside `RunMutationStep`. Build it like the full-cache benchmark
+(target `tokenspeed_scheduler_host_stats_benchmark`); its arguments are
 
 ```text
 ENTRIES_PER_GROUP NUM_GROUPS PINNED_ENTRIES OPS_PER_SAMPLE WARMUPS REPEATS query|mutations
@@ -199,20 +199,37 @@ ENTRIES_PER_GROUP NUM_GROUPS PINNED_ENTRIES OPS_PER_SAMPLE WARMUPS REPEATS query
 Every sample checks that all four Host summary counts match the populated state,
 so missed calls or counter drift fail the run.
 
+## Waiting queue scaling
+
+`tokenspeed_scheduler_waiting_queue_benchmark` prefills `ACTIVE_REQUESTS`
+decoding requests and queues `WAITING_REQUESTS` disjoint `Submitted` prompts
+behind them, then measures steady-state decode rounds (`NextExecutionPlan` and
+`Advance`). Build target `tokenspeed_scheduler_waiting_queue_benchmark`; its
+arguments are
+
+```text
+ACTIVE_REQUESTS WAITING_REQUESTS CONTEXT_TOKENS DECODE_TOKENS WARMUPS ROUNDS full_slots|kv_full
+```
+
+`full_slots` occupies all `max_batch_size` slots with active decodes (verifying
+queued prompts neither trigger `CacheCoordinator::Admit` nor cause superlinear
+planning cost). `kv_full` leaves open request slots while pinning all remaining
+Device pages so queued prompts hit sustained KV capacity rejection.
+
 ## CI performance guard
 
 `.github/workflows/scheduler-perf-guard.yml` runs on every change to the
-scheduler or the Rust control-plane Host summary callers (`ts-scheduler` and
-`ts-control/src/event_loop.rs`). It builds the base revision and the candidate
-in the same source directory and compares them with
-`test/ci_system/scheduler_perf_guard.py`:
+scheduler. It builds the base revision and the candidate in the same source
+directory and compares them with `test/ci_system/scheduler_perf_guard.py`:
 
 - `instructions` counts, under Callgrind, the instructions executed inside the
   scheduler's API calls (`SubmitRequests`, `NextExecutionPlan`, `Advance`) and
-  inside `CacheCoordinator::Admit` on reduced full-cache and decode workloads,
-  plus Host summary queries (`HostCache::NumHostCachedBlocks`,
-  `HostCache::NumPinnedHostCachedBlocks`) and Host write-side mutations
-  (`HostStatsWorkload::RunMutationStep`, including `HostCache::CacheHostBlock`).
+  inside `CacheCoordinator::Admit` on reduced full-cache, decode, and
+  waiting-queue workloads; inside `HostStatsWorkload::RunQueryStep` (with an
+  inclusive check on `HostCache::NumPinnedHostCachedBlocks`) and
+  `HostStatsWorkload::RunMutationStep` (including `HostCache::CacheHostBlock`)
+  for Host L2 summaries and writes; and inside `AgedCacheWorkload::RunAdmitStep`
+  (checking `CacheCoordinator::Admit`) on multi-group packed aged caches.
   Each case runs twice with different sample counts and takes the difference,
   which cancels setup. The counts are exact, so a change of more than 2% fails
   the job. Scaling checks also fail it when the candidate breaks them and the
@@ -220,8 +237,10 @@ in the same source directory and compares them with
   admission must not cost more in a 4x larger cache, a decode round's admission
   must not cost more with 8x longer contexts, Host summary queries must stay
   O(1) across 4x more Host L2 entries (and scale at most linearly with cache
-  group count), and Host write-side mutations must not regress to scanning the
-  Host index.
+  group count), Host write-side mutations must not regress to scanning the Host
+  index, queued prompts must not trigger `Admit` or superlinear planning when
+  request slots are full, and multi-group packed eviction in an aged cache must
+  stay bounded as parent count grows 4x.
 - `timing` runs the full-size workloads (full cache with and without KV events,
   256 x 128K-token decode, and 64K-entry Host summary queries) in alternating
   base and candidate processes and reports thread-CPU medians. It sees memory

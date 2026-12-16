@@ -51,6 +51,8 @@ from typing import Any
 FULL_CACHE = "tokenspeed_scheduler_full_cache_benchmark"
 DECODE_ROUNDS = "tokenspeed_scheduler_decode_rounds_benchmark"
 HOST_STATS = "tokenspeed_scheduler_host_stats_benchmark"
+WAITING_QUEUE = "tokenspeed_scheduler_waiting_queue_benchmark"
+AGED_CACHE = "tokenspeed_scheduler_aged_cache_benchmark"
 
 # The scheduler API calls a benchmark process makes inside its measured region.
 API_FUNCTIONS = (
@@ -60,17 +62,16 @@ API_FUNCTIONS = (
 )
 ADMIT_FUNCTION = "tokenspeed::CacheCoordinator::Admit("
 
-# Host summary calls made by the Rust event loop's capacity gauges, plus the
+# Host summary step wrapping all four getters (HostPoolTotalBlocks,
+# HostPoolFreeBlocks, HostPoolCachedBlocks, HostPoolPinnedBlocks), plus the
 # write-side Host mutation step that guards against moving query cost to writes.
-HOST_QUERY_FUNCTIONS = (
-    "tokenspeed::HostCache::NumHostCachedBlocks(",
-    "tokenspeed::HostCache::NumPinnedHostCachedBlocks(",
-)
+HOST_QUERY_FUNCTIONS = ("tokenspeed::benchmark::HostStatsWorkload::RunQueryStep(",)
 HOST_PINNED_FUNCTION = "tokenspeed::HostCache::NumPinnedHostCachedBlocks("
 HOST_MUTATION_FUNCTIONS = (
     "tokenspeed::benchmark::HostStatsWorkload::RunMutationStep(",
 )
 HOST_REGISTER_FUNCTION = "tokenspeed::HostCache::CacheHostBlock("
+AGED_ADMIT_FUNCTIONS = ("tokenspeed::benchmark::AgedCacheWorkload::RunAdmitStep(",)
 
 SCHEDULER_API_METRICS: tuple[tuple[str, str | None], ...] = (
     ("api", None),
@@ -84,6 +85,7 @@ HOST_MUTATION_METRICS: tuple[tuple[str, str | None], ...] = (
     ("mutate", None),
     ("register", HOST_REGISTER_FUNCTION),
 )
+AGED_ADMIT_METRICS: tuple[tuple[str, str | None], ...] = (("admit", ADMIT_FUNCTION),)
 
 # Instruction counts are exact, so the budget only absorbs incidental code
 # changes (a check, a branch) rather than measurement noise.
@@ -135,6 +137,23 @@ class InstructionCase:
                 str(samples),
                 mode,
             ]
+        if self.binary == WAITING_QUEUE:
+            # ACTIVE WAITING CONTEXT DECODE MODE; WARMUPS ROUNDS precede MODE.
+            active, waiting, context, decode_tokens, mode = self.args
+            return [
+                str(bin_dir / self.binary),
+                active,
+                waiting,
+                context,
+                decode_tokens,
+                "0",
+                str(samples),
+                mode,
+            ]
+        if self.binary == AGED_CACHE:
+            # PARENTS PACKING GRANULARITY HISTORY AGE_ROUNDS EVICT_PERCENT CHUNK,
+            # then WARMUPS REPEATS.
+            return [str(bin_dir / self.binary), *self.args, "0", str(samples)]
         raise GuardError(f"unsupported instruction benchmark {self.binary}")
 
 
@@ -232,6 +251,42 @@ INSTRUCTION_CASES = (
         HOST_MUTATION_FUNCTIONS,
         HOST_MUTATION_METRICS,
     ),
+    InstructionCase(
+        "waiting_full_slots_256",
+        WAITING_QUEUE,
+        ("8", "256", "256", "4", "full_slots"),
+        5,
+        25,
+        API_FUNCTIONS,
+        SCHEDULER_API_METRICS,
+    ),
+    InstructionCase(
+        "waiting_full_slots_1024",
+        WAITING_QUEUE,
+        ("8", "1024", "256", "4", "full_slots"),
+        5,
+        25,
+        API_FUNCTIONS,
+        SCHEDULER_API_METRICS,
+    ),
+    InstructionCase(
+        "aged_cache_128_dspark",
+        AGED_CACHE,
+        ("128", "dspark", "128", "2048", "2", "20", "1024"),
+        1,
+        4,
+        AGED_ADMIT_FUNCTIONS,
+        AGED_ADMIT_METRICS,
+    ),
+    InstructionCase(
+        "aged_cache_512_dspark",
+        AGED_CACHE,
+        ("512", "dspark", "128", "2048", "2", "20", "1024"),
+        1,
+        4,
+        AGED_ADMIT_FUNCTIONS,
+        AGED_ADMIT_METRICS,
+    ),
 )
 
 
@@ -295,6 +350,30 @@ SCALING_CHECKS = (
         "host_stats_mutations_16k",
         1.25,
         "Host pin/unpin, register, relocate, and evict do not scan the Host index",
+    ),
+    ScalingCheck(
+        "waiting_queue_full_slots_admit",
+        "admit",
+        "waiting_full_slots_256",
+        "waiting_full_slots_1024",
+        1.10,
+        "queued prompts must not trigger CacheCoordinator::Admit when request slots are full",
+    ),
+    ScalingCheck(
+        "waiting_queue_full_slots_api",
+        "api",
+        "waiting_full_slots_256",
+        "waiting_full_slots_1024",
+        4.50,
+        "steady-state decode rounds scale at most linearly with waiting queue length",
+    ),
+    ScalingCheck(
+        "aged_cache_admit_vs_parents",
+        "admit",
+        "aged_cache_128_dspark",
+        "aged_cache_512_dspark",
+        1.25,
+        "multi-group packed eviction in an aged cache stays bounded as parent count grows 4x",
     ),
 )
 

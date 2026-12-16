@@ -80,6 +80,9 @@ def _results(
     host_query_16k: float = 200.0,
     host_pinned_g1: float = 30.0,
     host_mutate_16k: float = 1050.0,
+    waiting_1024_admit: float = 100.0,
+    waiting_1024_api: float = 1200.0,
+    aged_512_admit: float = 105.0,
 ) -> dict[str, dict[str, float]]:
     results = {}
     for case in guard.INSTRUCTION_CASES:
@@ -97,6 +100,9 @@ def _results(
     results["host_stats_query_16k"]["query"] = host_query_16k
     results["host_stats_query_4k_g1"]["pinned"] = host_pinned_g1
     results["host_stats_mutations_16k"]["mutate"] = host_mutate_16k
+    results["waiting_full_slots_1024"]["admit"] = waiting_1024_admit
+    results["waiting_full_slots_1024"]["api"] = waiting_1024_api
+    results["aged_cache_512_dspark"]["admit"] = aged_512_admit
     return results
 
 
@@ -169,6 +175,37 @@ def test_host_stats_scaling_checks_block_on_bootstrap_and_catch_write_shift():
     )
     assert group_blowup["status"] == "regression"
     assert _status(group_blowup, "host_pinned_query_vs_groups") == "regression"
+
+
+def test_waiting_queue_and_aged_cache_scaling_checks_block_on_bootstrap():
+    base = _results(1.0, 100.0)
+    for case in guard.INSTRUCTION_CASES:
+        if case.binary in (guard.WAITING_QUEUE, guard.AGED_CACHE):
+            del base[case.name]
+
+    ok = guard.instruction_report(base, _results(1.0, 100.0))
+    assert ok["status"] == "bootstrap"
+    assert _status(ok, "waiting_queue_full_slots_admit") == "passed"
+    assert _status(ok, "waiting_queue_full_slots_api") == "passed"
+    assert _status(ok, "aged_cache_admit_vs_parents") == "passed"
+
+    waiting_admit_scan = guard.instruction_report(
+        base, _results(1.0, 100.0, waiting_1024_admit=390.0)
+    )
+    assert waiting_admit_scan["status"] == "regression"
+    assert _status(waiting_admit_scan, "waiting_queue_full_slots_admit") == "regression"
+
+    waiting_quadratic = guard.instruction_report(
+        base, _results(1.0, 100.0, waiting_1024_api=9000.0)
+    )
+    assert waiting_quadratic["status"] == "regression"
+    assert _status(waiting_quadratic, "waiting_queue_full_slots_api") == "regression"
+
+    aged_scan = guard.instruction_report(
+        base, _results(1.0, 100.0, aged_512_admit=350.0)
+    )
+    assert aged_scan["status"] == "regression"
+    assert _status(aged_scan, "aged_cache_admit_vs_parents") == "regression"
 
 
 def test_timing_uses_the_median_round():

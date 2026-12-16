@@ -152,13 +152,14 @@ public:
         Require(host_pool != nullptr, "Host stats benchmark requires an enabled Host pool");
 
         pinned_refs_.reserve(static_cast<std::size_t>(config_.pinned_entries));
-        // Distribute pins evenly across groups from entry 0 upward so the tail
-        // entry of group 0 stays unpinned for 1 -> 2 -> 1 pin/unpin mutations
-        // whenever pinned_entries < TotalEntries().
+        // Distribute extra pins to higher-indexed groups so group 0 stays at
+        // base_pins_per_group (< entries_per_group whenever pinned_entries <
+        // TotalEntries()), keeping its tail entry unpinned for 1 -> 2 -> 1
+        // pin/unpin mutation cycles.
         const std::int32_t base_pins_per_group = config_.pinned_entries / config_.num_groups;
         const std::int32_t extra_pin_groups = config_.pinned_entries % config_.num_groups;
         for (std::int32_t g = 0; g < config_.num_groups; ++g) {
-            const std::int32_t group_pins = base_pins_per_group + (g < extra_pin_groups ? 1 : 0);
+            const std::int32_t group_pins = base_pins_per_group + (g >= config_.num_groups - extra_pin_groups ? 1 : 0);
             for (std::int32_t i = 0; i < config_.entries_per_group; ++i) {
                 const CacheKey key{
                     .group_id = static_cast<std::uint32_t>(g),
@@ -177,11 +178,32 @@ public:
         }
         Require(static_cast<std::int32_t>(pinned_refs_.size()) == config_.pinned_entries,
                 "setup must retain the requested pinned Host entries");
+        if (config_.pinned_entries < config_.TotalEntries()) {
+            Require(base_pins_per_group < config_.entries_per_group,
+                    "group 0 must retain an unpinned probe entry when not all entries are pinned");
+        }
         Require(scheduler_.HostPoolTotalBlocks() == expected_total_blocks_, "unexpected initial Host total blocks");
         Require(scheduler_.HostPoolFreeBlocks() == expected_free_blocks_, "unexpected initial Host free blocks");
         Require(scheduler_.HostPoolCachedBlocks() == expected_cached_entries_,
                 "unexpected initial Host cached entries");
         Require(scheduler_.HostPoolPinnedBlocks() == config_.pinned_entries, "unexpected initial Host pinned entries");
+    }
+
+    // Marked noinline so Callgrind collects all four Host summary getters
+    // (including inline HostPoolTotalBlocks and HostPoolFreeBlocks) as one
+    // bounded query step, while inclusive checks still verify HostCache calls.
+    [[gnu::noinline]] std::uint64_t RunQueryStep(std::int32_t& last_total, std::int32_t& last_free,
+                                                 std::int32_t& last_cached, std::int32_t& last_pinned) const {
+        const std::int32_t total = scheduler_.HostPoolTotalBlocks();
+        const std::int32_t free_blocks = scheduler_.HostPoolFreeBlocks();
+        const std::int32_t cached = scheduler_.HostPoolCachedBlocks();
+        const std::int32_t pinned = scheduler_.HostPoolPinnedBlocks();
+        last_total = total;
+        last_free = free_blocks;
+        last_cached = cached;
+        last_pinned = pinned;
+        return static_cast<std::uint64_t>(total) + static_cast<std::uint64_t>(free_blocks) +
+               static_cast<std::uint64_t>(cached) + static_cast<std::uint64_t>(pinned);
     }
 
     HostStatsQuerySample RunQuerySample(std::int32_t queries_per_sample) {
@@ -193,16 +215,7 @@ public:
         std::uint64_t sample_checksum = 0;
         const Duration query = Measure([&] {
             for (std::int32_t q = 0; q < queries_per_sample; ++q) {
-                const std::int32_t total = scheduler_.HostPoolTotalBlocks();
-                const std::int32_t free_blocks = scheduler_.HostPoolFreeBlocks();
-                const std::int32_t cached = scheduler_.HostPoolCachedBlocks();
-                const std::int32_t pinned = scheduler_.HostPoolPinnedBlocks();
-                last_total = total;
-                last_free = free_blocks;
-                last_cached = cached;
-                last_pinned = pinned;
-                sample_checksum += static_cast<std::uint64_t>(total) + static_cast<std::uint64_t>(free_blocks) +
-                                   static_cast<std::uint64_t>(cached) + static_cast<std::uint64_t>(pinned);
+                sample_checksum += RunQueryStep(last_total, last_free, last_cached, last_pinned);
             }
         });
         Require(last_total == expected_total_blocks_, "unexpected Host total blocks");

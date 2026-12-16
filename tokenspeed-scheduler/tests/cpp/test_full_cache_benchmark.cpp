@@ -21,6 +21,7 @@
 #include "decode_round_benchmark.h"
 #include "full_cache_benchmark.h"
 #include "host_stats_benchmark.h"
+#include "waiting_queue_benchmark.h"
 
 namespace tokenspeed::benchmark {
 namespace {
@@ -179,6 +180,31 @@ TEST(HostStatsBenchmark, ValidatesCountsAcrossQueryAndMutationSamples) {
     }
     EXPECT_THROW((HostStatsConfig{0, 4, 0}.Validate()), std::runtime_error);
     EXPECT_THROW((HostStatsConfig{16, 4, 65}.Validate()), std::runtime_error);
+    // Boundary pin count: extra pins go to higher-indexed groups so group 0
+    // keeps its tail probe entry unpinned whenever pinned_entries < TotalEntries().
+    HostStatsWorkload boundary(HostStatsConfig{.entries_per_group = 4, .num_groups = 4, .pinned_entries = 13});
+    const auto boundary_mutate = boundary.RunMutationSample(2);
+    EXPECT_EQ(boundary_mutate.host_cached_entries, 16);
+    EXPECT_EQ(boundary_mutate.host_pinned_entries, 13);
+}
+
+TEST(WaitingQueueBenchmark, DecodesActiveBatchWhileWaitingPromptsStayQueued) {
+    for (const auto mode : {WaitingQueueMode::kFullSlots, WaitingQueueMode::kKvFull}) {
+        const WaitingQueueConfig config{.active_requests = 4,
+                                        .waiting_requests = 16,
+                                        .context_tokens = 64,
+                                        .decode_tokens = 2,
+                                        .num_rounds = 4,
+                                        .mode = mode};
+        WaitingQueueWorkload workload(config);
+        for (int round = 0; round < config.num_rounds; ++round) {
+            const auto sample = workload.RunRound();
+            ExpectMeasured(sample.plan, 1, "waiting_plan");
+            ExpectMeasured(sample.advance, 1, "waiting_advance");
+            EXPECT_EQ(workload.WaitingSize(), 16U);
+        }
+        EXPECT_THROW(workload.RunRound(), std::runtime_error);
+    }
 }
 
 }  // namespace

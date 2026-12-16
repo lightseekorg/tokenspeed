@@ -43,11 +43,13 @@ void Run(const HostStatsConfig& config, int ops_per_sample, int warmups, int rep
     std::cerr << "Filled in " << fill_seconds << " s; measuring " << repeats << " " << mode << " samples ("
               << ops_per_sample << " ops/sample).\n";
     if (mode == "query") {
+        for (int i = 0; i < warmups; ++i) {
+            (void)workload.RunQuerySample(ops_per_sample);
+        }
         std::vector<HostStatsQuerySample> samples;
         samples.reserve(static_cast<std::size_t>(repeats));
-        for (int i = 0; i < warmups + repeats; ++i) {
-            const auto sample = workload.RunQuerySample(ops_per_sample);
-            if (i >= warmups) samples.push_back(sample);
+        for (int i = 0; i < repeats; ++i) {
+            samples.push_back(workload.RunQuerySample(ops_per_sample));
         }
         std::cout << std::setprecision(9)
                   << "{\"benchmark\":\"host_stats_query\",\"entries_per_group\":" << config.entries_per_group
@@ -64,11 +66,13 @@ void Run(const HostStatsConfig& config, int ops_per_sample, int warmups, int rep
         return;
     }
 
+    for (int i = 0; i < warmups; ++i) {
+        (void)workload.RunMutationSample(ops_per_sample);
+    }
     std::vector<HostStatsMutationSample> samples;
     samples.reserve(static_cast<std::size_t>(repeats));
-    for (int i = 0; i < warmups + repeats; ++i) {
-        const auto sample = workload.RunMutationSample(ops_per_sample);
-        if (i >= warmups) samples.push_back(sample);
+    for (int i = 0; i < repeats; ++i) {
+        samples.push_back(workload.RunMutationSample(ops_per_sample));
     }
     std::cout << std::setprecision(9)
               << "{\"benchmark\":\"host_stats_mutations\",\"entries_per_group\":" << config.entries_per_group
