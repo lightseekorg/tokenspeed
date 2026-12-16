@@ -2015,7 +2015,7 @@ def dsa_send_owned_topm(
     kernel = select_kernel(
         "attention",
         "dsa_send_owned_topm",
-        _attention_format_signature(scores=scores),
+        attention_format_signature(scores=scores),
         traits=_owned_topm_traits(ranks=ranks, topk=topk, sent=out.shape[1]),
         solution=solution,
     )
@@ -2072,7 +2072,7 @@ def dsa_select_owned_topm(
     kernel = select_kernel(
         "attention",
         "dsa_select_owned_topm",
-        _attention_format_signature(scores=gathered),
+        attention_format_signature(scores=gathered),
         traits=_owned_topm_traits(
             ranks=gathered.shape[0], topk=topk, sent=gathered.shape[2]
         ),
