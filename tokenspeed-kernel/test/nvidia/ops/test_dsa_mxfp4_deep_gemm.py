@@ -843,6 +843,42 @@ def test_decode_caches_request_rows():
 
 
 @pytest.mark.parametrize("weights_dtype", [torch.float32, torch.bfloat16])
+def test_mxfp4_index_query_pack(weights_dtype):
+    """Query-only packers match the index-K codec for strided projections."""
+    from tokenspeed_kernel.ops.attention.dsv41.triton import pack_index_queries
+    from utils import assert_no_cute_compile
+
+    def check(tokens, padding):
+        q = torch.randn(tokens, 32 + padding, 128, device="cuda", dtype=torch.bfloat16)[
+            :, :32
+        ]
+        q[0, 0, :32] = 0
+        q[1, 0, :2] = torch.inf
+        q[0, 0, :8] = torch.tensor(
+            [-0.0, 0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 6.0], device="cuda"
+        )
+        weights = torch.randn(
+            tokens, 32 + padding, device="cuda", dtype=torch.bfloat16
+        )[:, padding:]
+        expected = pack_index_queries(q)
+        bare = dsa_ops.dsa_quantize_index_query_mxfp4(q)
+        assert torch.equal(bare[0], expected[0])
+        assert torch.equal(bare[1], expected[1])
+        folded = torch.empty((tokens, 32), device="cuda", dtype=weights_dtype)
+        codes, scales = dsa_ops.dsa_quantize_index_query_mxfp4(
+            q, query_weights=weights, weights_out=folded, softmax_scale=_SCALE
+        )
+        assert torch.equal(codes, expected[0])
+        assert torch.equal(scales, expected[1])
+        assert torch.equal(folded, (weights.float() * _SCALE).to(weights_dtype))
+
+    check(1024, 0)
+    with assert_no_cute_compile():
+        check(2, 1)
+        check(1027, 3)
+
+
+@pytest.mark.parametrize("weights_dtype", [torch.float32, torch.bfloat16])
 def test_mxfp4_pack_and_write_weights_out_no_recompile(weights_dtype):
     """The fused launch matches separate packing and scatter across row pitches."""
     from tokenspeed_kernel.ops.attention.dsv41 import triton as dsv41_triton
