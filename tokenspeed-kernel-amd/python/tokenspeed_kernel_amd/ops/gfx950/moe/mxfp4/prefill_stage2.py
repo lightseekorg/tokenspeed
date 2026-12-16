@@ -1989,8 +1989,9 @@ def invoke_gluon_mxfp4_moe_stage2_1x2(
 ):
     """Host-side launcher for Gluon MXFP4 MoE stage 2.
 
-    ``out_initialized`` says ``out`` is already zero, so the atomic epilogue
-    skips zeroing it.
+    ``out_initialized`` says ``out`` already holds its base rows (zeros or
+    rows to add onto), so the atomic epilogue skips zeroing it and accumulates
+    onto them.
 
     ``b_layout`` names the W2 bank layout (``B_LAYOUT_*`` of
     ``prefill_stage1``): the MFMA16 shuffle, which this function applies

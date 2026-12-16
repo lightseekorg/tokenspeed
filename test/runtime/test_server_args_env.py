@@ -60,6 +60,39 @@ def test_resolved_worker_role_reaches_model_initialization(roles):
         global_server_args_dict.update(original)
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_layerwise_prefill_graph_is_opt_in_on_the_layerwise_prefill_role(enabled):
+    argv = ["--model", "x", "--disaggregation-mode", "prefill"]
+    if enabled:
+        argv.append("--enable-layerwise-prefill-graph")
+    args = prepare_server_args(argv)
+    # The prefill role streams KV layerwise by default.
+    assert args.streams_kv_layerwise
+    assert args.replays_layerwise_prefill_graphs is enabled
+
+
+@pytest.mark.parametrize(
+    "role_args",
+    [
+        ["--disaggregation-mode", "null"],
+        ["--disaggregation-mode", "decode"],
+        [
+            "--disaggregation-mode",
+            "prefill",
+            "--disaggregation-layerwise-interval",
+            "0",
+        ],
+    ],
+)
+def test_layerwise_prefill_graph_is_refused_where_no_layerwise_prefill_runs(
+    role_args,
+):
+    with pytest.raises(ValueError, match="--enable-layerwise-prefill-graph requires"):
+        prepare_server_args(
+            ["--model", "x", "--enable-layerwise-prefill-graph", *role_args]
+        )
+
+
 def test_prefill_kv_limit_reaches_model_initialization_and_can_be_disabled():
     original = global_server_args_dict.copy()
     try:

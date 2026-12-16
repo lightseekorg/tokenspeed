@@ -55,6 +55,32 @@ class _GroupedMoEConfig(NamedTuple):
     wide_tiles: bool
 
 
+# Finalized package prefill (precomputed routes, E2M1 activations), same key
+# and entries; rows outside every range keep the density-based fallback.
+_GROUPED_FINALIZE_MOE_CONFIGS = {
+    # DeepSeek-V4.1 at TP4: the target MoE (384 experts, top-6) and the
+    # DSpark draft MoE (128 experts, top-3). Four stage-1 warps on 32-row
+    # tiles beat the fallback's one-warp 16- and 32-row tiles at 10-896 rows
+    # on recorded decode routes.
+    **{
+        (5120, 576, 768, experts, experts, top_k): (
+            (
+                9,
+                max_rows,
+                _GroupedMoEConfig(
+                    32,
+                    4,
+                    use_minimum_route_chunks=False,
+                    runtime_rows=False,
+                    wide_tiles=False,
+                ),
+            ),
+        )
+        for experts, top_k, max_rows in ((384, 6, 2048), (128, 3, 1024))
+    },
+}
+
+
 def _stage1_wide_tile(
     wide_tiles: bool,
     block_m: int,
@@ -534,6 +560,8 @@ def _select_grouped_moe_config(
             table = _GROUPED_MOE_CONFIGS
         elif situ_linear_beta is not None:
             table = _GROUPED_SITU_MOE_CONFIGS
+        elif do_finalize:
+            table = _GROUPED_FINALIZE_MOE_CONFIGS
     for min_rows, max_rows, config in table.get(shape, ()):
         if min_rows <= num_tokens <= max_rows:
             return config

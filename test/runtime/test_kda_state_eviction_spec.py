@@ -911,6 +911,8 @@ def test_cache_pressure_restores_retained_kda_state_and_continues_decode(
         pool,
         host_register_chunk_bytes=0,
         host_register_serialize=False,
+        release_host_cache_on_sleep=False,
+        release_snapshot_on_sleep=False,
         draft_pool=None,
         l2_tier=False,
         host_ratio=0,
