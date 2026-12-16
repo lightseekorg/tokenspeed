@@ -20,18 +20,26 @@
 
 """DSpark samples directly into final proposal views with anchor columns."""
 
+import os
+import sys
+
 import pytest
 import torch
 
-from tokenspeed.runtime.layers.vocab_parallel_embedding import (
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from ci_system.ci_register import register_cuda_ci  # noqa: E402
+
+from tokenspeed.runtime.layers.vocab_parallel_embedding import (  # noqa: E402
     ParallelLMHead,
     VocabParallelEmbedding,
 )
-from tokenspeed.runtime.models.deepseek_v41_dspark_heads import (
+from tokenspeed.runtime.models.deepseek_v41_dspark_heads import (  # noqa: E402
     DSparkVanillaMarkov,
     dspark_greedy_workspace,
     sample_dspark_block_greedy,
 )
+
+register_cuda_ci(est_time=30, suite="runtime-1gpu")
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU")
 
@@ -272,7 +280,7 @@ def test_fused_sampled_markov_matches_reference_with_filters_and_graph_replay(
             vocab,
             output,
         )
-    base_logits.normal_()
+    base_logits.normal_(generator=gen)
     start_pos += 29
     anchors.copy_((anchors + 5) % vocab)
     fused_draft_probs.fill_(-5.0)
@@ -298,8 +306,8 @@ def test_fused_sampled_markov_matches_reference_with_filters_and_graph_replay(
         captured_probs, fused_draft_probs[write_slots], atol=0, rtol=0
     )
 
-    # Replay the same captured graph with an uncut batch (greedy + temperature-only)
-    # so the conditional IF skips renorm + scatter while keeping exact parity.
+    # Replay the same captured graph with an uncut batch (greedy and
+    # temperature-only) so the conditional IF skips renorm and scatter.
     uncut_params = [
         SamplingParams(temperature=0.0, top_k=-1, top_p=1.0, seed=10),
         SamplingParams(temperature=1.0, top_k=-1, top_p=1.0, seed=21),
@@ -315,7 +323,7 @@ def test_fused_sampled_markov_matches_reference_with_filters_and_graph_replay(
         uncut_params,
         block + 1,
     )
-    base_logits.normal_()
+    base_logits.normal_(generator=gen)
     start_pos += 31
     anchors.copy_((anchors + 3) % vocab)
     fused_draft_probs.fill_(-5.0)
