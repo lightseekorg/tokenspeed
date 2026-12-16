@@ -1195,6 +1195,36 @@ impl Shared {
         Ok(())
     }
 
+    /// Write each destination's copies at once. A prefill rank with fewer
+    /// attention TP ranks than its decode node (a TP1 rank of an
+    /// attention-DP prefill node writing a TP4 decode node) writes the same
+    /// blocks to every decode rank, and one destination's write need not
+    /// wait for another's. Returns the first destination's error, once every
+    /// write returned: no write still reads the source pages then.
+    fn write_destinations(
+        &self,
+        room: u64,
+        prepared: &[(Registration, Vec<Copy>)],
+    ) -> Result<(), String> {
+        thread::scope(|scope| {
+            let writes: Vec<_> = prepared
+                .iter()
+                .map(|(registration, copies)| {
+                    scope.spawn(move || self.write_copies(room, registration, copies))
+                })
+                .collect();
+            writes
+                .into_iter()
+                .map(|write| {
+                    write
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                })
+                .collect::<Result<Vec<()>, String>>()
+                .map(|_| ())
+        })
+    }
+
     /// Tell every destination the room's KV arrived, with its bootstrap
     /// payload, and mark it done.
     fn report_success(
@@ -1361,9 +1391,7 @@ impl Shared {
                 .unwrap_or_default();
             prepared.push((registration, copies));
         }
-        for (registration, copies) in &prepared {
-            self.write_copies(room, registration, copies)?;
-        }
+        self.write_destinations(room, &prepared)?;
         let registrations: Vec<Registration> = prepared
             .into_iter()
             .map(|(registration, _)| registration)
