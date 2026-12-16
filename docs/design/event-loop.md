@@ -98,12 +98,19 @@ A frontend sharing its POSIX shared memory mount can send an image as a
 that name through the request attempt. Completion of a ZMQ send alone gives
 no guarantee the engine has opened the file.
 
-Before relaying the round, the frontend rank takes a second link for each
-such image and relays the engine names. If the sender cancelled first, the
-whole replica sees the same refusal. Other SHM handles keep their existing
-ownership. Until admission, the links belong to the message's position in
-the round, so a duplicate id cannot reclaim another Add's images. A refused
-request or a discarded admission releases all claims.
+The receiver never unlinks the producer name. The producer keeps the
+contents immutable until the end of the attempt and removes its own name
+on completion or cancellation. Before relaying a round, the frontend rank
+takes one link per distinct producer name within each Add. Repeated items
+in that Add share the link. Separate Adds own separate links, even when
+they refer to the same source or have duplicate request ids.
+
+Each reference must describe a nonempty regular file with exactly the byte
+count implied by its shape and torch dtype. The frontend rank refuses the
+individual Add if the count is invalid, the source has disappeared, or the
+engine did not advertise the protocol. It releases any partial claims and
+relays the refusal to every replica member. Handles outside the reserved
+prefix keep their existing ownership.
 
 An admitted request carries its claim through the forward queue. Once
 the attention group has opened the segments, the data plane's existing

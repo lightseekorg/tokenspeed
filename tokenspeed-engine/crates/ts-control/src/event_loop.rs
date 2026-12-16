@@ -781,6 +781,12 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         Ok(false)
     }
 
+    /// All SHM readers must be in a single attention group. Pipeline
+    /// stages attach independently and cannot share the unlink barrier.
+    pub fn supports_image_shm(&self) -> bool {
+        cfg!(target_os = "linux") && self.ranks.pp.is_none()
+    }
+
     /// The frontend, for attaching one after [`Self::warm_up`].
     pub fn frontend_mut(&mut self) -> &mut F {
         &mut self.frontend
@@ -865,7 +871,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         let stop_requested = stop_requested || self.frontend.closed();
         // Only the frontend rank has messages here. Relay the same names
         // or the same refusal to every member before any reader attaches.
-        let claims = crate::image_shm::claim_images(&mut received);
+        let claims = crate::image_shm::claim_images(&mut received, self.supports_image_shm());
         let storage_report = self
             .l3
             .as_ref()
