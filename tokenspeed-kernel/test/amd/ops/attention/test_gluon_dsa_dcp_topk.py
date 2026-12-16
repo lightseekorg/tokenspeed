@@ -235,6 +235,7 @@ def _merged_then_compacted(table, virtual_blocks, positions, scores, q_len, topk
     + [(8, 64, 4, topk, "uniform") for topk in (512, 2048)]
     + [(8, 7, 1, 2048, "uniform")]
     + [(8, 64, 4, 2048, band) for band in ("tied", "narrow", "single")]
+    + [(8, 8, 1, 2048, band) for band in ("zero", "suffix")]
     + [(8, 288, 6, 2048, "uniform")],
 )
 def test_owned_selection_is_each_ranks_share_of_the_merge(
@@ -258,12 +259,25 @@ def test_owned_selection_is_each_ranks_share_of_the_merge(
         )
     elif band == "single":
         scores = torch.where(positions < 0, scores, 2.5)
+    elif band == "zero":
+        # Both signs tie at the cutoff. Give the last rank the positive
+        # zeros to check that numerical ties still favor earlier ranks.
+        scores = torch.where(positions < 0, scores, -0.0)
+        scores[-1] = torch.where(positions[-1] < 0, scores[-1], 0.0)
+    elif band == "suffix":
+        # Alternate between a complete 24-bit prefix and a cutoff inside
+        # one. Adjacent columns differ only in the low byte.
+        column = torch.arange(topk, device=scores.device, dtype=torch.int32)
+        bits = 0x3F800000 + column % 256
+        scores = torch.where(positions < 0, scores, bits.view(torch.float32))
+        scores[0, 3::2] = torch.where(positions[0, 3::2] < 0, scores[0, 3::2], 2.0)
     expected = _merged_then_compacted(
         table, virtual_blocks, positions, scores, q_len, topk
     )
-    # Each rank's shard of a send buffer wider than the scores.
+    # An odd rank stride also exercises scalar score loads.
+    padding = 1 if band == "suffix" else 32
     gathered = torch.full(
-        (degree, rows * topk + 32), torch.nan, device="cuda", dtype=torch.float32
+        (degree, rows * topk + padding), torch.nan, device="cuda", dtype=torch.float32
     )
     gathered[:, : rows * topk] = scores.view(degree, -1)
     gathered = gathered[:, : rows * topk].view(degree, rows, topk)

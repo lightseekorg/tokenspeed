@@ -43,7 +43,7 @@ _MAX_COLUMNS = 32 * _WARP_SIZE * _NUM_WARPS
 # of a rank's candidates.
 _ROW_PER_CU_NUM_WARPS = 32
 # Past a row per CU, capping VGPRs at 128 (8 waves per SIMD) lets two rows
-# share a CU, at the cost of a few spills.
+# share a CU.
 _SHARED_CU_WAVES_PER_EU = 8
 # K3.1's KVP8 top-2048 rows (eight ranks of 2048 candidates) take the
 # warp-picked passes and 16-byte loads.
@@ -192,11 +192,6 @@ def _select_owned_from_gathered_kernel(
     gl.store(counts + row, count)
 
 
-@gluon.jit
-def _add_pair(a_low, a_high, b_low, b_high):
-    return a_low + b_low, a_high + b_high
-
-
 @gluon.jit(do_not_specialize=("rank", "rank_stride", "position_stride", "table_stride"))
 def _select_owned_warp_picks_kernel(
     scores,
@@ -258,7 +253,6 @@ def _select_owned_warp_picks_kernel(
     else:
         values = gl.amd.cdna5.buffer_load(ptr=scores, offsets=offsets)
     values = gl.where(values == values, values, -float("inf"))
-    live = values != -float("inf")
     keys = _fp32_to_topk_key(values)
     ones = gl.full([COLUMNS], 1, gl.int32, layout=all_layout)
     buckets = gl.arange(0, BUCKETS, layout=count_layout)
@@ -266,58 +260,61 @@ def _select_owned_warp_picks_kernel(
     remaining = gl.full([], WIDTH, gl.int32)
     live_count = gl.full([], 0, gl.int32)
     PASSES: gl.constexpr = 32 // RADIX_BITS
+    gl.static_assert(RADIX_BITS == 8 and WIDTH == 2048)
+    skip_last = gl.full([], False, gl.int1)
+    whole = gl.full([], False, gl.int1)
     for pass_index in gl.static_range(PASSES):
-        if pass_index % 2 == 0:
-            histogram = histogram_a
-            spare = histogram_b
+        if skip_last:
+            prefix = (prefix << RADIX_BITS) | (BUCKETS - 1)
         else:
-            histogram = histogram_b
-            spare = histogram_a
-        shift = 32 - RADIX_BITS * (pass_index + 1)
-        bucket = ((keys >> shift) & (BUCKETS - 1)).to(gl.int32)
-        counting = live
-        if pass_index > 0:
-            counting = live & ((keys >> (shift + RADIX_BITS)) == prefix)
-        histogram.atomic_scatter_add(
-            ones, bucket * REPLICAS + replica, axis=0, mask=counting
-        )
-        counted = gl.sum(
-            histogram.load(slot_layout).reshape([BUCKETS, REPLICAS]), axis=1
-        )
-        if pass_index >= 1 and pass_index + 1 < PASSES:
-            spare.store(slot_zeros)
-        bucket_counts.store(counted)
-        counted = bucket_counts.load(count_layout)
-        if pass_index == 0:
-            live_count = gl.sum(counted, axis=0)
-            remaining = gl.minimum(live_count, WIDTH)
-        cumulative = gl.cumsum(counted, 0)
-        before = cumulative - counted
-        chosen = (before < remaining) & (cumulative >= remaining)
-        picked = gl.sum(
-            gl.where(
-                chosen, buckets.to(gl.uint32) | (before.to(gl.uint32) << RADIX_BITS), 0
-            ),
-            axis=0,
-        )
-        prefix = (prefix << RADIX_BITS) | (picked & (BUCKETS - 1))
-        remaining -= (picked >> RADIX_BITS).to(gl.int32)
+            if pass_index % 2 == 0:
+                histogram = histogram_a
+                spare = histogram_b
+            else:
+                histogram = histogram_b
+                spare = histogram_a
+            shift = 32 - RADIX_BITS * (pass_index + 1)
+            bucket = ((keys >> shift) & (BUCKETS - 1)).to(gl.int32)
+            if pass_index == 0:
+                counting = values != -float("inf")
+            else:
+                # Missing scores sort last. Once the first pass caps the
+                # target at live_count, they can never displace a live key.
+                counting = (keys >> (shift + RADIX_BITS)) == prefix
+            histogram.atomic_scatter_add(
+                ones, bucket * REPLICAS + replica, axis=0, mask=counting
+            )
+            counted = gl.sum(
+                histogram.load(slot_layout).reshape([BUCKETS, REPLICAS]), axis=1
+            )
+            if pass_index >= 1 and pass_index + 1 < PASSES:
+                spare.store(slot_zeros)
+            bucket_counts.store(counted)
+            counted = bucket_counts.load(count_layout)
+            if pass_index == 0:
+                live_count = gl.sum(counted, axis=0)
+                remaining = gl.minimum(live_count, WIDTH)
+            cumulative = gl.cumsum(counted, 0)
+            before = cumulative - counted
+            chosen = (before < remaining) & (cumulative >= remaining)
+            # Only one bucket wins. Its 8-bit digit and 11-bit preceding
+            # count leave a flag for whether the whole bucket fits.
+            packed = buckets.to(gl.uint32) | (before.to(gl.uint32) << RADIX_BITS)
+            complete = cumulative == remaining
+            packed = packed | (complete.to(gl.uint32) << 24)
+            picked = gl.sum(gl.where(chosen, packed, 0), axis=0)
+            prefix = (prefix << RADIX_BITS) | (picked & (BUCKETS - 1))
+            remaining -= ((picked >> RADIX_BITS) & 0xFFFF).to(gl.int32)
+            whole = (picked >> 24) != 0
+            if pass_index == PASSES - 2:
+                # A complete prefix includes every suffix. Keep the last
+                # pass near signed zero, where FP comparisons equate two keys.
+                skip_last = whole & (prefix != 0x7FFFFF) & (prefix != 0x800000)
     threshold = gl.where(prefix < 0x80000000, prefix ^ 0x7FFFFFFF, prefix).to(
         gl.float32, bitcast=True
     )
     threshold = gl.where(live_count > 0, threshold, float("inf"))
 
-    tie = (values == threshold) & live
-    packed, own_ties = gl.reduce(
-        (
-            (values > threshold).to(gl.int32)
-            | ((tie & (source < rank)).to(gl.int32) << 16),
-            (tie & (source == rank)).to(gl.int32),
-        ),
-        0,
-        _add_pair,
-    )
-    quota = WIDTH - (packed & 0xFFFF)
     local = gl.arange(0, WIDTH, layout=rank_layout)
     if VECTOR_LOADS:
         own = gl.load(
@@ -330,11 +327,22 @@ def _select_owned_warp_picks_kernel(
     else:
         own = _rank_scores(scores + row.to(gl.int64) * WIDTH, rank, rank_stride, local)
     own_live = own != -float("inf")
-    keep = (own > threshold) & own_live
-    if own_ties != 0:
+    if whole & (threshold != 0.0):
+        keep = (own >= threshold) & own_live
+    else:
+        # Compute rank precedence in ordered-key space. Both signed
+        # zeros precede or follow together when the numerical cutoff is zero.
+        first = gl.where(threshold == 0.0, 0x7FFFFFFF, prefix).to(gl.uint32)
+        last = gl.where(threshold == 0.0, 0x80000000, prefix).to(gl.uint32)
+        # Earlier ranks win ties. The exclusive bound also works when
+        # there are no live keys and the prefix is zero.
+        limit = gl.where(source < rank, last + 1, first)
+        used = gl.sum((keys < limit).to(gl.int32), axis=0)
+        quota = WIDTH - used
         own_tie = (own == threshold) & own_live
-        tie_rank = (packed >> 16) + gl.cumsum(own_tie.to(gl.int32), 0) - 1
-        keep = keep | (own_tie & (tie_rank < quota))
+        keep = (own > threshold) & own_live
+        ordinal = gl.cumsum(own_tie.to(gl.int32), 0)
+        keep = keep | (own_tie & (ordinal <= quota))
     position = gl.load(
         positions + row.to(gl.int64) * position_stride + local, mask=keep, other=0
     )
