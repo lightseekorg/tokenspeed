@@ -1452,9 +1452,16 @@ def test_retained_commit_does_not_specialize_dynamic_metadata(contiguous_records
             )
 
 
-def _prepare_case(window, *, state_dtype=torch.float32, contiguous_records=False):
+def _prepare_case(
+    window,
+    *,
+    state_dtype=torch.float32,
+    contiguous_records=False,
+    capacity=8,
+    strided_state=False,
+):
     """Build a 3-layer, 2-group retained prepare case with strided arenas and ring seeding."""
-    heads, dim, layers, capacity, slots, pages, rows = 2, 128, 3, 8, 8, 10, 9
+    heads, dim, layers, slots, pages, rows = 2, 128, 3, 8, 10, 9
     channels, qkv_ring_rows = 3 * heads * dim, window + 3
     groups = torch.tensor([1, 0, 1], device="cuda", dtype=torch.int32)
     # [groups, rows] views of 16-row tables, like serving's padded per-batch
@@ -1501,6 +1508,11 @@ def _prepare_case(window, *, state_dtype=torch.float32, contiguous_records=False
                 torch.rand(shape, device="cuda", dtype=torch.float32) * 0.2 + 0.7,
             )
         )
+    # Exercise zero/tiny reset decay (slot 4) and unmasked all-unit decay (slot 6).
+    mid = counts[4] // 2
+    records[2][4, :, :, mid, :64] = 0.0
+    records[2][4, :, :, mid + 1, 64:] = 1e-4
+    records[2][6, :, :, :, :] = 1.0
     # Strided counts and ring states the layers share.
     replay = torch.zeros(slots, 5, device="cuda", dtype=torch.int32)[:, 1:3]
     for slot, count in counts.items():
@@ -1516,17 +1528,18 @@ def _prepare_case(window, *, state_dtype=torch.float32, contiguous_records=False
     states, descriptors, expected_states = [], [], []
     convs, rings, expected_rings = [], [], []
     for layer in range(layers):
-        state = (
+        raw_state = (
             torch.randn(
                 pages,
                 heads + 1 + layer,
                 dim,
-                dim,
+                dim * (2 if strided_state else 1),
                 device="cuda",
                 dtype=torch.float32,
             )
             * 0.05
         ).to(state_dtype)[:, :heads]
+        state = raw_state[..., ::2] if strided_state else raw_state
         expected_state = state.clone()
         conv = torch.randn(
             pages, channels + 2 * layer, 3, device="cuda", dtype=torch.bfloat16
@@ -1612,8 +1625,18 @@ def _resolve_prepare():
 def test_batched_retained_prepare_folds_private_and_overflowing_rows(
     window, state_dtype, captured, contiguous_records
 ):
+    capacity, strided_state = 8, False
+    if state_dtype == torch.float32 and contiguous_records:
+        if window == 1 and captured:
+            capacity, strided_state = 18, True
+        elif window == 4:
+            capacity = 32 if captured else 18
     args, states, expected_states, seeding = _prepare_case(
-        window, state_dtype=state_dtype, contiguous_records=contiguous_records
+        window,
+        state_dtype=state_dtype,
+        contiguous_records=contiguous_records,
+        capacity=capacity,
+        strided_state=strided_state,
     )
     rings, expected_rings, expected_snapshot, _ = seeding
     fields = ("retained_correction", "retained_key", "retained_decay")
@@ -1661,6 +1684,31 @@ def test_batched_retained_prepare_folds_private_and_overflowing_rows(
     torch.testing.assert_close(
         args["prepared_round_state"], expected_snapshot, atol=0, rtol=0
     )
+    if capacity == 32:
+        from tokenspeed_kernel.ops.attention.kda._retained import (
+            _cutedsl_fold_supported,
+        )
+
+        if _cutedsl_fold_supported():
+            from tokenspeed_kernel.ops.attention.kda._cute_dsl.retained_fold import (
+                retained_batched_prepare,
+            )
+
+            for bad_threads in (64, 256):
+                with pytest.raises(ValueError, match="threads == 128"):
+                    retained_batched_prepare(
+                        heads=2,
+                        capacity=18,
+                        window=4,
+                        state_bytes=4,
+                        conv_bytes=2,
+                        group_bytes=4,
+                        source_bytes=4,
+                        live_bytes=4,
+                        start_bytes=4,
+                        record_slot_bytes=8,
+                        threads=bad_threads,
+                    )
 
 
 @pytest.mark.parametrize("contiguous_records", [False, True])
