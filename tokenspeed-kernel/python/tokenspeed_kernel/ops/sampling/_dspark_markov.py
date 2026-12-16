@@ -52,6 +52,12 @@ class DsparkMarkovSampleWorkspace:
         rank: Markov bigram embedding rank dimension.
         block_size_v: Vocabulary columns reduced per stage-1 block.
         block_p: Power-of-two padded block count for stage-2 reduction.
+        record_uncut_rows: Whether the Top-K/Top-P renorm run between the
+            softmax and the scatter neither reads nor writes greedy rows and
+            rows that cut nothing (top-k above ``FUSED_TOPK_TOPP_MAX_K`` with
+            top-p of at least 1), as the fused renorm's in-place skip mode
+            does. The softmax then writes those rows straight into the
+            proposal table, and the scatter does not copy them again.
     """
 
     markov_embed: torch.Tensor
@@ -67,6 +73,7 @@ class DsparkMarkovSampleWorkspace:
     rank: int
     block_size_v: int
     block_p: int
+    record_uncut_rows: bool
 
 
 def dspark_markov_sample_workspace(
@@ -76,6 +83,7 @@ def dspark_markov_sample_workspace(
     rank: int,
     embed_dtype: torch.dtype,
     device: torch.device | str,
+    record_uncut_rows: bool,
 ) -> DsparkMarkovSampleWorkspace:
     """Allocate persistent CUDA-graph-safe workspace for sampled DSpark.
 
@@ -85,6 +93,7 @@ def dspark_markov_sample_workspace(
         rank: Markov bigram embedding rank dimension (must be positive).
         embed_dtype: Storage dtype of the Markov embedding rows.
         device: Target device for all workspace buffers.
+        record_uncut_rows: See ``DsparkMarkovSampleWorkspace``.
 
     Returns:
         An allocated ``DsparkMarkovSampleWorkspace`` with fixed buffer
@@ -115,4 +124,5 @@ def dspark_markov_sample_workspace(
         rank=rank,
         block_size_v=_DSPARK_MARKOV_BLOCK_V,
         block_p=block_p,
+        record_uncut_rows=record_uncut_rows,
     )

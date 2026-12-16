@@ -42,32 +42,50 @@ def _load_fused_topk_topp_module():
 # replay the kernel from a captured graph have to register them up front via
 # ``prepare_for_device`` — typically from the sampling backend's ``__init__``.
 _side_streams: dict[torch.device, torch.cuda.Stream] = {}
+# Side streams of renorms captured into CUDA-graph conditional bodies, created
+# with the ones above. A side stream that joined the enclosing capture stays in
+# that capture sequence, and each conditional body is a capture sequence of its
+# own, so the two kinds of call never share a side stream.
+_conditional_body_side_streams: dict[torch.device, torch.cuda.Stream] = {}
 
 
 def prepare_for_device(device: torch.device | str | int) -> None:
-    """Pre-create the side stream used by ``fused_topk_topp_renorm`` for the
-    given device. Idempotent. Must be called before the first invocation that
-    happens inside a CUDA graph capture region, so the stream handle is stable
-    across the captured replays.
+    """Pre-create the side streams used by ``fused_topk_topp_renorm``.
+
+    Idempotent. Must be called for the device before the first invocation that
+    happens inside a CUDA graph capture region, so the stream handles are
+    stable across the captured replays.
     """
     device = torch.device(device)
     if device.type != "cuda":
         return
-    if device not in _side_streams:
-        _side_streams[device] = torch.cuda.Stream(device=device)
+    for streams in (_side_streams, _conditional_body_side_streams):
+        if device not in streams:
+            streams[device] = torch.cuda.Stream(device=device)
 
 
-def _get_side_stream_handle(device: torch.device) -> int:
-    """Return the raw ``cudaStream_t`` (as int64) for the device's side stream,
-    creating it if we're not currently inside a capture region. Returns 0 to
-    signal "no side stream" if we'd have to create one inside capture."""
-    stream = _side_streams.get(device)
+def _get_side_stream_handle(device: torch.device, *, conditional_body: bool) -> int:
+    """Return the raw ``cudaStream_t`` of one of the device's side streams.
+
+    The streams are created on first use outside a capture region.
+
+    Args:
+        device: CUDA device the renorm runs on.
+        conditional_body: Whether to return the stream reserved for calls
+            captured into CUDA-graph conditional bodies.
+
+    Returns:
+        The stream handle as an int64, or 0 to signal "no side stream" when
+        the stream would have to be created inside a capture.
+    """
+    streams = _conditional_body_side_streams if conditional_body else _side_streams
+    stream = streams.get(device)
     if stream is not None:
         return int(stream.cuda_stream)
     if torch.cuda.is_current_stream_capturing():
         return 0
     prepare_for_device(device)
-    return int(_side_streams[device].cuda_stream)
+    return int(streams[device].cuda_stream)
 
 
 def fused_topk_topp_workspace_size(batch_size: int, vocab_size: int) -> int:
@@ -88,6 +106,7 @@ def fused_topk_topp_renorm(
     enable_pdl: bool | None = None,
     *,
     in_place_skip: bool,
+    conditional_body: bool,
 ) -> torch.Tensor:
     """Fused TopK + TopP renormalization.
 
@@ -108,6 +127,10 @@ def fused_topk_topp_renorm(
             row to ``out``: greedy rows one-hot, uncut rows renormalized.
             Uncut rows skip radix selection in both modes; False retains
             the apply stage's FP32 reduction and normalization rounding.
+        conditional_body: whether the call is captured into a CUDA-graph
+            conditional body (or runs where such a body would). Its top-p
+            radix then uses the side stream reserved for those bodies, so
+            it never joins a capture sequence other than the body's.
 
     Returns:
         ``[bs, V]`` float32. Non-kept positions are 0; kept positions are
@@ -119,7 +142,9 @@ def fused_topk_topp_renorm(
     if workspace is None:
         ws_bytes = fused_topk_topp_workspace_size(probs.size(0), probs.size(1))
         workspace = torch.empty(ws_bytes, dtype=torch.uint8, device=probs.device)
-    side_handle = _get_side_stream_handle(probs.device)
+    side_handle = _get_side_stream_handle(
+        probs.device, conditional_body=conditional_body
+    )
     _load_fused_topk_topp_module().fused_topk_topp_renorm(
         probs,
         top_ks,

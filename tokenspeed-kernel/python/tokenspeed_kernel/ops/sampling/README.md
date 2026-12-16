@@ -235,6 +235,32 @@ a point mass at the canonical argmax. Other rows draw from the distribution.
   fallback), writes `next_tokens_out[:, step]`, and prefetches the next step's
   bigram embedding into `workspace.markov_embed`.
 
+A workspace built with `record_uncut_rows` (the runtime sets it whenever the
+fused renorm runs) skips a copy of each row the renorm leaves alone: a greedy
+row, or a row whose top-k is above `FUSED_TOPK_TOPP_MAX_K` with a top-p of
+at least 1. `dspark_markov_softmax` writes such a row straight into
+`draft_probs[write_slots, step]`, and the scatter reads it back from there for
+its block masses instead of copying it from `workspace.probs`. The selection
+reads the chosen block from `draft_probs` for every row. The values, masses
+and tokens are the same in both modes; a temperature-only step saves one
+`[rows, vocab]` FP32 write. Rows sharing a write slot (graph padding) then
+share one recorded law, so only the outputs' validity holds for them.
+
+## Filter flag (`topk_topp_filters_any`)
+
+`topk_topp_filters_any(top_ks, top_ps, flag, include_greedy=...)` writes one
+bool: whether any row cuts, that is, has a top-k other than 1 that is at most
+`FUSED_TOPK_TOPP_MAX_K` or a top-p below 1. These are exactly the rows the
+fused renorm's in-place skip mode rewrites; `include_greedy` also counts
+greedy rows. One Triton program reduces every row, and the row count is a
+runtime argument. The runtime gates CUDA-graph conditional bodies on this
+flag, so a temperature-only batch launches no renorm.
+
+A fused renorm captured into such a body passes `conditional_body=True`, and
+its top-p radix then runs on a second per-device side stream. A side stream
+that joined the enclosing capture stays in that capture sequence, and each
+conditional body is a capture sequence of its own, so they cannot share one.
+
 ## Synthetic verify outputs
 
 A benchmark run with a synthetic acceptance length `L` replaces each verify
