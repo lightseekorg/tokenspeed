@@ -311,6 +311,22 @@ def test_host_cache_sleep_cli(l2, snapshot):
 
 
 @pytest.mark.usefixtures("argument_platform")
+def test_host_cache_sleep_rejects_encode_before_bootstrap():
+    from tokenspeed.runtime.utils.server_args import ServerArgs
+
+    with pytest.raises(ValueError, match="release-host-cache-on-sleep.*local Host L2"):
+        ServerArgs(
+            model="x",
+            device="cuda",
+            disaggregation_mode="encode",
+            enable_memory_saver=True,
+            weight_memory_policy="cpu_backup",
+            kvstore_host_register_chunk_size=1,
+            release_host_cache_on_sleep=True,
+        )
+
+
+@pytest.mark.usefixtures("argument_platform")
 @pytest.mark.parametrize(
     "override",
     [
@@ -322,7 +338,8 @@ def test_host_cache_sleep_cli(l2, snapshot):
         {"peer_prefix_port": 7070},
     ],
 )
-def test_host_cache_sleep_rejects_unsupported_owners(override):
+@pytest.mark.parametrize("snapshot", [False, True])
+def test_host_cache_sleep_rejects_unsupported_owners(override, snapshot):
     from tokenspeed.runtime.utils.server_args import ServerArgs
 
     args = ServerArgs(
@@ -334,11 +351,13 @@ def test_host_cache_sleep_rejects_unsupported_owners(override):
         weight_memory_policy="cpu_backup",
         kvstore_host_register_chunk_size=1,
         release_host_cache_on_sleep=True,
+        release_snapshot_on_sleep=snapshot,
     )
     for field, value in override.items():
         setattr(args, field, value)
-    with pytest.raises(ValueError, match="release-host-cache-on-sleep"):
+    with pytest.raises(ValueError, match="--release-host-cache-on-sleep") as exc:
         args.validate_cache_options()
+    assert ("--release-snapshot-on-sleep" in str(exc.value)) == snapshot
 
 
 @pytest.mark.parametrize("chunk_gib", [-1, float("inf"), float("nan"), 0.0000001])

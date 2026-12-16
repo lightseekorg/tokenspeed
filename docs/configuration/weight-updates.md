@@ -124,8 +124,9 @@ Disk, L3 and peer prefix sharing are unsupported.
 
 A KV-only pause keeps both pools. Release `kv_cache` before or with `weights`.
 All ranks must agree on the switches, drain outstanding copies and confirm
-that no suspended or restoring request needs the pages. A drain timeout
-leaves the pages mapped. Resume `weights` before or with `kv_cache` to re-pin
+that no suspended or restoring request needs the pages. The 30-second timeout
+for clearing references starts after all ranks have drained their requests.
+A timeout leaves pages mapped. Resume `weights` before or with `kv_cache` to re-pin
 empty pages for the selected pools at their original addresses. A registration
 failure prevents a successful wake.
 

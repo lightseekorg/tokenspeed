@@ -875,6 +875,30 @@ const MEMORY_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 const MIXED_PEER_MEMORY: &str =
     "remappable Peer KV must be enabled on every rank in the memory domain or on none";
 
+fn check_host_sleep_flags(
+    ranks: i64,
+    coordinated: i64,
+    l2: i64,
+    snapshot: i64,
+) -> Result<(), LoopError> {
+    for (count, flag) in [
+        (l2, "--release-host-cache-on-sleep"),
+        (snapshot, "--release-snapshot-on-sleep"),
+    ] {
+        if count != 0 && count != ranks {
+            return Err(LoopError::Control(format!(
+                "all ranks in the memory domain must agree on {flag}"
+            )));
+        }
+    }
+    if (l2 != 0 || snapshot != 0) && coordinated != ranks {
+        return Err(LoopError::Control(
+            "Host cache sleep requires coordinated transitions on every rank".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// What a round starts from, the same on every replica member.
 struct Relayed {
     /// The replica's first member is stopping.
@@ -2907,14 +2931,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 "all ranks in the memory domain must use the same memory transition protocol. Remappable Peer KV requires coordinated transitions".into(),
             ));
         }
-        if counts[2..]
-            .iter()
-            .any(|&n| n != 0 && (n != ranks || counts[0] != ranks))
-        {
-            return Err(LoopError::Control(
-                "Host cache sleep requires coordinated transitions on every rank".into(),
-            ));
-        }
+        check_host_sleep_flags(ranks, counts[0], counts[2], counts[3])?;
         self.mixed_peer_memory = Some(counts[1] != 0 && counts[1] != ranks);
         Ok(())
     }
@@ -2971,9 +2988,6 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             if peer_kv {
                 self.peer.as_mut().expect("memory peer").pause_for_memory();
                 self.peer_release_deadline = Some(Instant::now() + MEMORY_CALL_TIMEOUT);
-            }
-            if self.config.controls.sleeps_host_pages() && tags.iter().any(|tag| tag == "weights") {
-                self.host_release_deadline = Some(Instant::now() + MEMORY_CALL_TIMEOUT);
             }
             self.controls.begin_release(tags);
             return Ok(true);
@@ -3669,15 +3683,12 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         } else {
             false
         };
-        if let Some(deadline) = self.peer_release_deadline.or(self.host_release_deadline) {
+        if let Some(deadline) = self.peer_release_deadline {
             if !self.memory_all(Instant::now() < deadline)? {
                 self.cancel_memory_drain();
-                self.controls
-                    .cancel_memory_release(if self.config.controls.sleeps_host_pages() {
-                        "KV and Host cache did not drain before the timeout; Host remains mapped"
-                    } else {
-                        "KV and peer cache did not drain before the timeout; KV remains mapped"
-                    });
+                self.controls.cancel_memory_release(
+                    "KV and peer cache did not drain before the timeout; KV remains mapped",
+                );
                 return Ok(());
             }
         }
@@ -3725,6 +3736,20 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                     self.cancel_memory_drain();
                     self.controls.cancel_memory_release(&reason);
                     return Ok(());
+                }
+                // Running requests drain like a normal wait pause. Only bound
+                // the subsequent wait for cache pins to clear on every rank.
+                if checks_host {
+                    let deadline = *self
+                        .host_release_deadline
+                        .get_or_insert_with(|| Instant::now() + MEMORY_CALL_TIMEOUT);
+                    if !self.memory_all(Instant::now() < deadline)? {
+                        self.cancel_memory_drain();
+                        self.controls.cancel_memory_release(
+                            "KV and Host cache did not drain before the timeout; Host remains mapped",
+                        );
+                        return Ok(());
+                    }
                 }
                 if checks_host || clears_kv {
                     let ready = if checks_host {
@@ -5109,6 +5134,21 @@ fn prefix_hit_delta(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_sleep_reports_the_mismatched_flag_or_missing_coordination() {
+        for (l2, snapshot, expected) in [
+            (1, 0, "--release-host-cache-on-sleep"),
+            (2, 1, "--release-snapshot-on-sleep"),
+        ] {
+            let err = check_host_sleep_flags(2, 2, l2, snapshot).unwrap_err();
+            assert!(err.to_string().contains(expected), "{err}");
+        }
+        let err = check_host_sleep_flags(2, 0, 0, 2).unwrap_err();
+        assert!(err.to_string().contains("coordinated transitions"), "{err}");
+        check_host_sleep_flags(2, 0, 0, 0).unwrap();
+        check_host_sleep_flags(2, 2, 2, 2).unwrap();
+    }
 
     #[test]
     fn first_prefix_sample_includes_admissions_and_unchanged_counters_add_nothing() {

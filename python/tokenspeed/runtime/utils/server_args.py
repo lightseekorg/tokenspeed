@@ -3378,17 +3378,20 @@ class ServerArgs:
             raise ValueError(
                 "--release-snapshot-on-sleep requires a retraction snapshot pool"
             )
-        if self.release_host_cache_on_sleep or self.release_snapshot_on_sleep:
-            option = (
-                "--release-snapshot-on-sleep"
-                if self.release_snapshot_on_sleep
-                else "--release-host-cache-on-sleep"
-            )
+        sleep_options = []
+        if self.release_host_cache_on_sleep:
+            sleep_options.append("--release-host-cache-on-sleep")
+        if self.release_snapshot_on_sleep:
+            sleep_options.append("--release-snapshot-on-sleep")
+        if sleep_options:
+            options = " and ".join(sleep_options)
             if not self.enable_memory_saver or self.device != "cuda":
-                raise ValueError(f"{option} requires CUDA and --enable-memory-saver")
+                raise ValueError(
+                    f"Using {options} requires CUDA and --enable-memory-saver"
+                )
             if not self.enable_kvstore or chunk_gib <= 0:
                 raise ValueError(
-                    f"{option} requires local Host L2 and a "
+                    f"Using {options} requires local Host L2 and a "
                     "positive --kvstore-host-register-chunk-size"
                 )
             if (
@@ -3398,7 +3401,7 @@ class ServerArgs:
                 or self.peer_prefix_port is not None
             ):
                 raise ValueError(
-                    f"{option} does not support shared L2, "
+                    f"Using {options} does not support shared L2, "
                     "L3, Disk or peer prefix sharing"
                 )
         if not math.isfinite(chunk_gib) or chunk_gib < 0:
