@@ -1467,7 +1467,7 @@ def kimi_host_cache():
         host_cache_executor=executor,
         fence_l2_transfers_before_forward=False,
     )
-    handle.bind_forward_thread()
+    handle.bind_device_thread()
 
     leaf = object.__new__(Leaf)
     configure_prefill(leaf)

@@ -2288,7 +2288,7 @@ def _build_v41_replay_harness(*, declared: bool, bucket: int) -> _V41ReplayHarne
         host_cache_executor=executor,
         fence_l2_transfers_before_forward=False,
     )
-    handle.bind_forward_thread()
+    handle.bind_device_thread()
 
     groups = [group.group_id for group in executor.layout.groups]
     r1_group = groups.index(R1)

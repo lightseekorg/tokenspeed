@@ -1076,6 +1076,18 @@ impl OutputProcessor {
         self.states.get(rid)
     }
 
+    /// The most recent identity assigned by this processor, or zero before the first request.
+    pub fn last_admission_id(&self) -> u64 {
+        self.admissions
+    }
+
+    /// An aborted request can still be registered until its resources are released.
+    pub fn active_admission_id(&self, rid: &str) -> Option<u64> {
+        self.state(rid)
+            .filter(|state| !state.to_abort && !state.finished())
+            .map(|state| state.admission)
+    }
+
     pub(crate) fn bootstrapped(&mut self, rid: &str) {
         if let Some(timings) = self.states.get_mut(rid).and_then(|s| s.pd_timings.as_mut()) {
             self.pd_phase_seconds.extend(

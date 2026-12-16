@@ -180,6 +180,7 @@ class CpuDevice:
     def set_signal_poller(self, handle): pass
     def check_device_health(self): pass
     def enter_forward_thread(self): pass
+    def enter_completion_thread(self): return nullcontext()
     def exit_forward_thread(self): pass
     def admit(self, rows): pass
     def execute(self, plan, dp, ngram, grammar, logprobs, history):

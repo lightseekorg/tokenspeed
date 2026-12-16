@@ -553,9 +553,9 @@ class DeviceHandle:
             fence_l2_transfers_before_forward
         )
 
-    def bind_forward_thread(self) -> None:
-        """Make the calling thread the forward thread: give it the rank's
-        device. Called once, by that thread, before any other operation."""
+    def bind_device_thread(self) -> None:
+        """Bind the calling thread to this rank's device. Called once per
+        host worker thread before its first device or event operation."""
         device = self._forward_device
         if device.type in ("cuda", "npu"):
             torch.get_device_module(device.type).set_device(device.index)

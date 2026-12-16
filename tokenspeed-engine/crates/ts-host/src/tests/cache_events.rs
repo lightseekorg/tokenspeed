@@ -218,6 +218,7 @@ class CopyBoundary:
     def set_signal_poller(self, handle): pass
     def check_device_health(self): pass
     def enter_forward_thread(self): pass
+    def enter_completion_thread(self): return nullcontext()
     def exit_forward_thread(self): pass
     def poll_cache_events(self):
         self.polled = True

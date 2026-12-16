@@ -337,10 +337,10 @@ and a successful backend call does not override C++ pressure admission.
 Every attention-TP owner sends its newly completed records once over the
 replica's collective mesh. The control plane retains partial-owner records
 until the other owners finish.
-Each round every owner's report rides the replica's relay exchange, one CPU
-all-gather that also carries the TP leader's frontend messages: the owner's
-monotonic clock, the three pressure observations, its completions, and an
-error when its poll was invalid. The TP leader's clock becomes the tick's and
+At each feedback point one CPU all-gather carries every owner's monotonic
+clock, the three pressure observations, completions and any poll error.
+It also carries the TP leader's frontend messages unless a completion
+decision already delivered them. The TP leader's clock becomes the tick's and
 pressure is MAX-reduced; the forward/storage permissions come from the
 control state, which every owner holds alike. The report's size follows its
 completions, independently of model attention heads and the number of

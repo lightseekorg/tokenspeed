@@ -57,7 +57,7 @@ use ts_control::{
     ingress::{Admission, IngressLimits, LogprobServability},
     kv_events::{KvEventProgress, KvEventPublisher, KvEventsConfig},
     output::{ForwardResult, LogprobPlan, OutputProcessor, RequestLogConfig, Role, StreamedOutput},
-    shared_l2::{PoolClient, PoolError},
+    shared_l2::{LookupReplySender, PoolClient, PoolError},
     startup,
     transport::EngineTransport,
 };
@@ -367,6 +367,7 @@ struct FakeDevice {
     /// Every plan run, in order.
     plans: Arc<Mutex<Vec<ExecutedPlan>>>,
     forward_gate: Arc<Gate>,
+    finish_forward_on_admit: Option<&'static str>,
     /// Every prefill row's request ID and matching prefix length.
     prefill_prefixes: Arc<Mutex<Vec<(String, i32)>>>,
     /// Cache ops run and not acknowledged yet, in the order they ran, each
@@ -408,6 +409,7 @@ struct FakeDevice {
     weight_commits: Arc<Mutex<Vec<bool>>>,
     /// Inject a local loading failure while other ranks succeed.
     fail_weight_update: bool,
+    fail_completion: bool,
     /// A test-only device callback after the stand-in loader executes.
     weight_update_hook: Option<fn(&ControlRequest)>,
     /// The rank's load prerequisites refuse (weights released, KV still
@@ -585,6 +587,8 @@ struct WireRoom {
     cancel_pending: bool,
     /// Keep the cancellation acknowledgment pending, as an in-flight write does.
     hold_cancel: bool,
+    /// Delay reporting a successful KV transfer until the test opens the gate.
+    transfer_gate: Option<Arc<Gate>>,
     /// The decode engine admits the pages once the prefill engine dispatched
     /// a forward of this room's prompt.
     preallocated_once_dispatched: bool,
@@ -688,6 +692,10 @@ impl TransferPeer for FakePeer {
                         // The KV left this prefill rank, or arrived from
                         // every one.
                         let sent = room.preallocated.is_some()
+                            && room
+                                .transfer_gate
+                                .as_ref()
+                                .is_none_or(|gate| *gate.open.lock().unwrap())
                             && match role {
                                 Role::Prefill => room.sent_by.contains(&rank),
                                 _ => room.sent_by.len() == prefill_ranks,
@@ -981,6 +989,15 @@ impl EmbeddingReceiver for FakeReceiver {
     }
 }
 
+impl FakeDevice {
+    fn check_completion(&self) -> Result<(), DataPlaneError> {
+        if self.fail_completion {
+            return Err(DataPlaneError("injected completion failure".to_owned()));
+        }
+        Ok(())
+    }
+}
+
 impl DataPlane for FakeDevice {
     type Pending = ForwardResult;
 
@@ -988,6 +1005,9 @@ impl DataPlane for FakeDevice {
         for request in requests {
             assert!(request.state.admission > self.last_admission);
             assert_eq!(request.spec.admission_id, request.state.admission);
+            if self.finish_forward_on_admit == Some(request.rid.as_str()) {
+                self.forward_gate.open();
+            }
             self.last_admission = request.state.admission;
             self.generated.insert(request.rid.clone(), 0);
             if let Some(bootstrap) = &request.bootstrap {
@@ -1151,7 +1171,17 @@ impl DataPlane for FakeDevice {
         Ok(Some(result))
     }
 
+    fn wait_for_completion(
+        &self,
+        _pending: &ForwardResult,
+        timeout: Duration,
+    ) -> Result<bool, DataPlaneError> {
+        self.check_completion()?;
+        Ok(self.forward_gate.wait(timeout))
+    }
+
     fn complete(&mut self, pending: ForwardResult) -> Result<ForwardResult, DataPlaneError> {
+        self.check_completion()?;
         self.forward_gate.pass();
         *self.commits.lock().unwrap() += 1;
         Ok(pending)
@@ -1494,6 +1524,18 @@ impl Gate {
         let open = self.open.lock().unwrap();
         drop(self.opened.wait_while(open, |open| !*open).unwrap());
     }
+
+    fn wait(&self, timeout: Duration) -> bool {
+        let open = self.open.lock().unwrap();
+        if *open || timeout.is_zero() {
+            return *open;
+        }
+        let (open, _) = self
+            .opened
+            .wait_timeout_while(open, timeout, |open| !*open)
+            .unwrap();
+        *open
+    }
 }
 
 /// A remote store shared by the ranks, with observable namespace contents.
@@ -1804,6 +1846,7 @@ struct Rank {
     scheduler: Arc<Mutex<Option<SharedScheduler>>>,
     released: Arc<Mutex<Vec<(String, i32)>>>,
     plans: Arc<Mutex<Vec<ExecutedPlan>>>,
+    commits: Arc<Mutex<usize>>,
     forward_gate: Arc<Gate>,
     /// What the rank's cache acknowledgments wait on.
     ack_gate: Arc<Gate>,
@@ -2017,6 +2060,8 @@ struct Pd {
 /// What an engine runs with beyond its layout, depth and cache tiers.
 #[derive(Default, Clone)]
 struct Setup {
+    /// Complete the in-flight forward while Control is admitting this request.
+    finish_forward_on_admit: Option<&'static str>,
     /// A separate metrics directory for each rank.
     metrics_dir: Option<PathBuf>,
     /// Keep test producers alive through post-run gauge assertions.
@@ -2102,6 +2147,8 @@ struct Setup {
     replay_ack_polls: Option<fn(usize) -> usize>,
     /// A rank whose device refuses a weight load.
     weight_update_failure_rank: Option<usize>,
+    /// Fail the forward completion check on just this rank.
+    completion_failure_rank: Option<usize>,
     /// A test-only callback for real host failures after the device load.
     weight_update_hook: Option<fn(&ControlRequest)>,
     /// The ranks whose load prerequisites refuse until the test clears them.
@@ -2556,6 +2603,7 @@ fn fake_device(layout: Layout, rank: usize, setup: &Setup) -> FakeDevice {
             .map(|dir| dir.join(rank.to_string())),
         last_admission: 0,
         forward_gate: Gate::opened(),
+        finish_forward_on_admit: setup.finish_forward_on_admit,
         ack_polls: setup.cache_ack_polls.map_or(0, |polls| polls(rank)),
         replay_ack_polls: setup.replay_ack_polls.map(|polls| polls(rank)),
         ack_gate: if setup.held_cache_acks {
@@ -2567,6 +2615,7 @@ fn fake_device(layout: Layout, rank: usize, setup: &Setup) -> FakeDevice {
         wire: setup.pd.as_ref().map(|pd| pd.wire.clone()),
         ep_rank: rank,
         fail_weight_update: setup.weight_update_failure_rank == Some(rank),
+        fail_completion: setup.completion_failure_rank == Some(rank),
         weight_update_hook: setup.weight_update_hook,
         weight_load_refused: Arc::new(AtomicBool::new(
             setup
@@ -2644,6 +2693,7 @@ async fn start_ranks_with(
                 scheduler: Arc::default(),
                 released: device.released.clone(),
                 plans: device.plans.clone(),
+                commits: device.commits.clone(),
                 forward_gate: device.forward_gate.clone(),
                 ack_gate: device.ack_gate.clone(),
                 acknowledged: device.acknowledged.clone(),
@@ -3614,6 +3664,7 @@ async fn assert_pending_work_reported_before_forward_completion(
         }
     })
     .await;
+    engine.ranks[0].ack_gate.open();
     engine.ranks[0].forward_gate.open();
     assert_eq!(tokens(&collect(stream).await), [1000]);
     assert!(
@@ -3646,6 +3697,9 @@ async fn shared_l2_cached_work_reaches_frontend_before_forward_completion() {
                 held: HashMap::from([("cached-work".to_owned(), 2)]),
                 ..FakePool::default()
             }))),
+            // Let the test observe the waiting request before the cache
+            // acknowledgment triggers a report that shows it running.
+            held_cache_acks: true,
             ..Setup::default()
         },
     )
@@ -3653,9 +3707,770 @@ async fn shared_l2_cached_work_reaches_frontend_before_forward_completion() {
     assert_pending_work_reported_before_forward_completion(engine, 1).await;
 }
 
+// The enclosing test sets a deadline and opens its gates on timeout.
+async fn wait_until(ready: impl Fn() -> bool) {
+    while !ready() {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
+/// Hold the device at the first commit so new prompts arrive during the wait.
+async fn start_shared_l2_forward(
+    depth: usize,
+    mut setup: Setup,
+    first: TokenizedGenerateReqInput,
+) -> (Engine, Arc<Mutex<FakePool>>, RequestStream) {
+    let pool = setup.pool.get_or_insert_default().clone();
+    let engine = start_ranks_with(Layout::Single, depth, Tiers::SharedL2, setup).await;
+    let rank = &engine.ranks[0];
+    *rank.forward_gate.open.lock().unwrap() = false;
+    let stream = engine.client.generate(first).await.unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        wait_until(|| rank.plans.lock().unwrap().len() > depth),
+    )
+    .await
+    .expect("the device did not reach the first commit");
+    (engine, pool, stream)
+}
+
+/// Submit a prompt and wait for the pool to pin its hit and hold the reply.
+async fn submit_with_held_reply(
+    engine: &Engine,
+    pool: &Arc<Mutex<FakePool>>,
+    gate: &Arc<Gate>,
+    request: TokenizedGenerateReqInput,
+    pages: usize,
+) -> RequestStream {
+    let Some(StrOrList::One(rid)) = &request.rid else {
+        panic!("a single prompt must have an id");
+    };
+    {
+        let mut pool = pool.lock().unwrap();
+        pool.held.insert(rid.clone(), pages);
+        pool.hold_next_reply = Some(gate.clone());
+    }
+    let stream = engine.client.generate(request).await.unwrap();
+    wait_until(|| pool.lock().unwrap().hold_next_reply.is_none()).await;
+    stream
+}
+
+fn reports_waiting_load(engine: &Engine, waiting_requests: i64, uncached_tokens: i64) -> bool {
+    engine
+        .client
+        .fresh_loads(Duration::from_secs(3))
+        .iter()
+        .any(|(_, load)| {
+            load.num_waiting == waiting_requests
+                && load.num_waiting_uncached_tokens == Some(uncached_tokens)
+        })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reports_waiting_tokens_when_grammar_or_embeddings_become_ready() {
+    let mut constrained = request("grammar", 8, budget(6));
+    constrained.sampling_params.regex = Some("a(b|x)".to_owned());
+    let image = epd_request("img-0");
+    for (tiers, next, expected) in [
+        (Tiers::DeviceOnly, constrained.clone(), [0, 1, 8]),
+        (Tiers::DeviceOnly, image.clone(), [1000, 1001, 1002]),
+        (Tiers::SharedL2, constrained, [0, 1, 8]),
+        (Tiers::SharedL2, image, [1000, 1001, 1002]),
+    ] {
+        let Some(StrOrList::One(rid)) = next.rid.clone() else {
+            panic!("expected a single request")
+        };
+        let pool =
+            matches!(tiers, Tiers::SharedL2).then(|| Arc::new(Mutex::new(FakePool::default())));
+        let engine = start_ranks_with(
+            Layout::Single,
+            0,
+            tiers,
+            Setup {
+                pool: pool.clone(),
+                grammar: true,
+                epd_receive_enabled: true,
+                ..Setup::default()
+            },
+        )
+        .await;
+        let rank = &engine.ranks[0];
+        *rank.forward_gate.open.lock().unwrap() = false;
+        let mut first = request("first", 32, budget(1));
+        first.input_ids = Some(vec![77; 32]);
+        let first = engine.client.generate(first).await.unwrap();
+        let observed = tokio::time::timeout(Duration::from_secs(5), async {
+            wait_until(|| !rank.plans.lock().unwrap().is_empty()).await;
+            let next = engine.client.generate(next).await.unwrap();
+            // Measure the reporting delay from the moment the scheduler
+            // queues the request, after grammar compilation or embedding transfer.
+            let scheduler = rank.scheduler.lock().unwrap().clone().unwrap();
+            wait_until(|| scheduler.lock().sizes().waiting != 0).await;
+            let report = tokio::time::timeout(Duration::from_millis(500), async {
+                wait_until(|| reports_waiting_load(&engine, 1, 8)).await;
+                if let Some(pool) = &pool {
+                    wait_until(|| {
+                        pool.lock()
+                            .unwrap()
+                            .lookup_batches()
+                            .flatten()
+                            .any(|id| id == &rid)
+                    })
+                    .await;
+                }
+            })
+            .await;
+            (next, report)
+        })
+        .await;
+        rank.forward_gate.open();
+        let (next, report) = observed.expect("the next request never reached the scheduler");
+        report.expect("waiting tokens were missing from the load report after 500 ms");
+        assert_eq!(tokens(&collect(first).await), [1000]);
+        assert_eq!(tokens(&collect(next).await), expected);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forward_finishing_during_admission_skips_the_provisional_lookup() {
+    let setup = Setup {
+        finish_forward_on_admit: Some("next"),
+        ..Setup::default()
+    };
+    let mut first = request("first", 32, budget(1));
+    first.input_ids = Some(vec![77; 32]);
+    let (engine, pool, first) = start_shared_l2_forward(0, setup, first).await;
+    // Admitting next completes the forward before its lookup can be sent.
+    let next = engine
+        .client
+        .generate(request("next", 49, budget(1)))
+        .await
+        .unwrap();
+    assert_eq!(tokens(&collect(first).await), [1000]);
+    assert_eq!(tokens(&collect(next).await), [1000]);
+    flush_until_idle(&engine).await;
+    let lookups = pool
+        .lock()
+        .unwrap()
+        .lookup_batches()
+        .filter(|rids| *rids == ["next"])
+        .count();
+    assert_eq!(lookups, 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_provisional_hit_corrects_load_and_frees_the_slot_during_the_same_forward() {
+    // Fill both in-flight positions without sharing a Device prefix with hit.
+    let mut first = request("first", 1, budget(2));
+    first.input_ids = Some(vec![99]);
+    let (engine, pool, first) = start_shared_l2_forward(1, Setup::default(), first).await;
+    let rank = &engine.ranks[0];
+    let gate = Gate::closed();
+    let observed = tokio::time::timeout(Duration::from_secs(5), async {
+        let hit =
+            submit_with_held_reply(&engine, &pool, &gate, request("hit", 49, budget(1)), 2).await;
+        let mut cold = request("cold", 17, budget(1));
+        cold.input_ids = Some(vec![77; 17]);
+        let cold = engine.client.generate(cold).await.unwrap();
+        let asked_about_cold = || {
+            pool.lock()
+                .unwrap()
+                .lookup_batches()
+                .any(|rids| rids == ["cold"])
+        };
+        wait_until(|| reports_waiting_load(&engine, 2, 49 + 17)).await;
+        let occupied = !asked_about_cold();
+        gate.open();
+        wait_until(|| reports_waiting_load(&engine, 2, 49 - 32 + 17) && asked_about_cold()).await;
+        (
+            hit,
+            cold,
+            occupied,
+            rank.plans.lock().unwrap().len(),
+            *rank.commits.lock().unwrap(),
+        )
+    })
+    .await;
+    let log = pool.lock().unwrap().log.clone();
+    let loads = engine.client.fresh_loads(Duration::from_secs(3));
+    gate.open();
+    rank.forward_gate.open();
+    let (hit, cold, occupied, plans, commits) = observed
+        .unwrap_or_else(|_| panic!("no load correction before completion: {log:?}, {loads:?}"));
+    assert!(occupied);
+    assert_eq!((plans, commits), (2, 0));
+    assert_eq!(tokens(&collect(first).await), [1000, 1001]);
+    for stream in [hit, cold] {
+        assert_eq!(tokens(&collect(stream).await), [1000]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn retiring_a_late_provisional_reply_reports_a_device_hit_before_the_heartbeat() {
+    let (engine, pool, warm) =
+        start_shared_l2_forward(0, Setup::default(), request("warm", 32, budget(1))).await;
+    let rank = &engine.ranks[0];
+    let provisional = Gate::closed();
+    let admission = Gate::closed();
+    let observed = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut old = request("old", 17, budget(1));
+        old.input_ids = Some(vec![77; 17]);
+        let old = submit_with_held_reply(&engine, &pool, &provisional, old, 1).await;
+
+        // Let warm populate Device. Pause old at admission so we can hold
+        // its forward while its superseded lookup still occupies the slot.
+        pool.lock().unwrap().hold_next_reply = Some(admission.clone());
+        rank.forward_gate.open();
+        wait_until(|| pool.lock().unwrap().hold_next_reply.is_none()).await;
+        *rank.forward_gate.open.lock().unwrap() = false;
+        admission.open();
+        wait_until(|| rank.plans.lock().unwrap().len() >= 2).await;
+        let next = engine
+            .client
+            .generate(request("next", 33, budget(1)))
+            .await
+            .unwrap();
+        wait_until(|| reports_waiting_load(&engine, 1, 33)).await;
+        // Freeing the slot lets next discover all 32 reusable tokens on
+        // Device. No RPC or further input will trigger a load report.
+        provisional.open();
+        let corrected = tokio::time::timeout(
+            Duration::from_millis(500),
+            wait_until(|| reports_waiting_load(&engine, 1, 1)),
+        )
+        .await;
+        (old, next, corrected)
+    })
+    .await;
+    provisional.open();
+    admission.open();
+    rank.forward_gate.open();
+    let (old, next, corrected) = observed.expect("no initial load while the lookup slot was busy");
+    corrected.expect("the Device hit was not reported before the one-second heartbeat");
+    for stream in [warm, old, next] {
+        assert_eq!(tokens(&collect(stream).await), [1000]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_abort_while_waiting_for_the_lookup_slot_skips_the_cancelled_prompt() {
+    // A one-token prompt has no reusable prefix. In that case the only
+    // candidate for the next lookup is the cancelled request.
+    for next_len in [33, 1] {
+        let mut first = request("first", 1, budget(1));
+        first.input_ids = Some(vec![99]);
+        let (engine, pool, first) = start_shared_l2_forward(0, Setup::default(), first).await;
+        let rank = &engine.ranks[0];
+        let gate = Gate::closed();
+        let observed = tokio::time::timeout(Duration::from_secs(5), async {
+            let held =
+                submit_with_held_reply(&engine, &pool, &gate, request("held", 49, budget(1)), 1)
+                    .await;
+            let cancelled = engine
+                .client
+                .generate(request("cancelled", 17, budget(1)))
+                .await
+                .unwrap();
+            assert!(engine.client.abort("cancelled").await.unwrap());
+            let next = engine
+                .client
+                .generate(request("next", next_len, budget(1)))
+                .await
+                .unwrap();
+            let waiting = 49 + 17 + next_len as i64;
+            wait_until(|| reports_waiting_load(&engine, 3, waiting)).await;
+            gate.open();
+            wait_until(|| reports_waiting_load(&engine, 3, waiting - 16)).await;
+            // Once the following lookup reaches the pool, every earlier
+            // batch is observable, including an erroneous empty RPC.
+            let probe = engine
+                .client
+                .generate(request("probe", 65, budget(1)))
+                .await
+                .unwrap();
+            wait_until(|| {
+                pool.lock()
+                    .unwrap()
+                    .lookup_batches()
+                    .flatten()
+                    .any(|rid| rid == "probe")
+            })
+            .await;
+            let batches: Vec<_> = pool
+                .lock()
+                .unwrap()
+                .lookup_batches()
+                .map(<[_]>::to_vec)
+                .collect();
+            (held, cancelled, next, probe, batches)
+        })
+        .await;
+        gate.open();
+        rank.forward_gate.open();
+        let (held, cancelled, next, probe, batches) = observed.expect("no subsequent lookup");
+        if next_len == 1 {
+            assert_eq!(batches, [["held"], ["probe"]]);
+        } else {
+            assert_eq!(batches, [["held"], ["next"], ["probe"]]);
+        }
+        assert_eq!(
+            collect(cancelled)
+                .await
+                .last()
+                .unwrap()
+                .finish_reason
+                .as_deref(),
+            Some("abort")
+        );
+        for stream in [first, held, next, probe] {
+            assert_eq!(tokens(&collect(stream).await), [1000]);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_abort_releases_a_provisional_hit_before_request_removal() {
+    let mut first = request("first", 1, budget(1));
+    first.input_ids = Some(vec![99]);
+    let (engine, pool, first) = start_shared_l2_forward(0, Setup::default(), first).await;
+    let rank = &engine.ranks[0];
+    let gate = Gate::closed();
+    let observed = tokio::time::timeout(Duration::from_secs(5), async {
+        let cancelled = submit_with_held_reply(
+            &engine,
+            &pool,
+            &gate,
+            request("cancelled", 49, budget(1)),
+            1,
+        )
+        .await;
+        assert!(engine.client.abort("cancelled").await.unwrap());
+        // The following request's load report shows that Control saw the
+        // preceding abort while the cancelled request was still registered.
+        let next = engine
+            .client
+            .generate(request("next", 17, budget(1)))
+            .await
+            .unwrap();
+        wait_until(|| reports_waiting_load(&engine, 2, 49 + 17)).await;
+        gate.open();
+        wait_until(|| pool.lock().unwrap().log.contains(&PoolEvent::Released(1))).await;
+        (cancelled, next, *rank.commits.lock().unwrap())
+    })
+    .await;
+    gate.open();
+    rank.forward_gate.open();
+    let (cancelled, next, commits) = observed.expect("the cancelled lookup kept its ticket");
+    assert_eq!(commits, 0);
+    assert_eq!(
+        collect(cancelled)
+            .await
+            .last()
+            .unwrap()
+            .finish_reason
+            .as_deref(),
+        Some("abort")
+    );
+    assert_eq!(tokens(&collect(first).await), [1000]);
+    assert_eq!(tokens(&collect(next).await), [1000]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_provisional_hit_is_released_on_pd_failure_while_the_forward_still_runs() {
+    let wire = Arc::new(Mutex::new(Wire {
+        prefill_ranks: 1,
+        ..Wire::default()
+    }));
+    wire.lock()
+        .unwrap()
+        .rooms
+        .entry(7)
+        .or_default()
+        .preallocated = Some(1);
+    let setup = Setup {
+        pd: Some(Pd {
+            role: Role::Prefill,
+            wire: wire.clone(),
+        }),
+        deferred_allocation: true,
+        ..Setup::default()
+    };
+    let mut first = disaggregated("first", 7, 1, 1);
+    first.input_ids = Some(vec![99]);
+    let (engine, pool, first) = start_shared_l2_forward(0, setup, first).await;
+    let rank = &engine.ranks[0];
+    let gate = Gate::closed();
+    let progress = tokio::time::timeout(Duration::from_secs(5), async {
+        let old =
+            submit_with_held_reply(&engine, &pool, &gate, disaggregated("failed", 8, 49, 1), 1)
+                .await;
+        wire.lock().unwrap().rooms.entry(8).or_default().fails = true;
+        let aborted = collect(old).await;
+        assert_eq!(
+            aborted.last().unwrap().finish_reason.as_deref(),
+            Some("abort")
+        );
+        gate.open();
+        wait_until(|| pool.lock().unwrap().log.contains(&PoolEvent::Released(1))).await;
+        assert_eq!(*rank.commits.lock().unwrap(), 0);
+    })
+    .await;
+    gate.open();
+    rank.forward_gate.open();
+    progress.expect("a failed transfer's provisional hit must be retired");
+    assert!(!pool.lock().unwrap().log.contains(&PoolEvent::Mapped(1)));
+    let chunks = collect(first).await;
+    assert_ne!(
+        chunks.last().unwrap().finish_reason.as_deref(),
+        Some("abort")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_provisional_lookup_cannot_delay_commit_or_replace_the_admission_hit() {
+    let mut first = request("first", 32, budget(1));
+    first.input_ids = Some(vec![77; 32]);
+    let (engine, pool, first) = start_shared_l2_forward(0, Setup::default(), first).await;
+    let rank = &engine.ranks[0];
+    let gate = Gate::closed();
+    let completed = tokio::time::timeout(Duration::from_secs(5), async {
+        let next =
+            submit_with_held_reply(&engine, &pool, &gate, request("next", 49, budget(1)), 1).await;
+        // The first reply already pins one page. While it is on the wire
+        // another rank publishes a second page. Let only admission see it.
+        pool.lock().unwrap().held.insert("next".to_owned(), 2);
+        rank.forward_gate.open();
+        let outputs = (collect(first).await, collect(next).await);
+        wait_until(|| {
+            pool.lock().unwrap().log.iter().any(|event| {
+                matches!(
+                    event,
+                    PoolEvent::Wrote {
+                        blocks: 2,
+                        commits: 1,
+                        ..
+                    }
+                )
+            })
+        })
+        .await;
+        // Let local transfers drain, keeping the lookup reply on the wire.
+        // The owner still holds its ticket when the local flush succeeds.
+        flush_until_idle(&engine).await;
+        assert!(!pool.lock().unwrap().log.contains(&PoolEvent::Released(1)));
+        outputs
+    })
+    .await;
+    rank.forward_gate.open();
+    gate.open();
+    let (first, next) = completed.expect("a provisional reply blocked commit or local cache flush");
+    assert_eq!(tokens(&first), [1000]);
+    assert_eq!(tokens(&next), [1000]);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        wait_until(|| pool.lock().unwrap().log.contains(&PoolEvent::Released(1))),
+    )
+    .await
+    .expect("late hit not released while idle");
+    let pool = pool.lock().unwrap();
+    assert!(pool.log.contains(&PoolEvent::Mapped(2)), "{:?}", pool.log);
+    assert!(!pool.log.contains(&PoolEvent::Mapped(1)), "{:?}", pool.log);
+    assert_eq!(
+        pool.log
+            .iter()
+            .filter(|e| **e == PoolEvent::Released(1))
+            .count(),
+        1
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn uncached_work_reaches_frontend_before_forward_completion() {
     assert_pending_work_reported_before_forward_completion(start_engine(0).await, 33).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reports_a_new_request_during_a_forward_without_dispatching_it() {
+    // The owner keeps serving inputs even if its peers are ready.
+    for layout in [Layout::Single, Layout::Tp(2)] {
+        let engine = start_ranks(layout, 0, Tiers::DeviceOnly).await;
+        *engine.ranks[0].forward_gate.open.lock().unwrap() = false;
+        let first = engine
+            .client
+            .generate(request("in-flight", 33, budget(1)))
+            .await
+            .unwrap();
+        let reports = |running, tokens| {
+            engine
+                .client
+                .fresh_loads(Duration::from_secs(3))
+                .iter()
+                .any(|(_, load)| {
+                    load.num_running == running
+                        && load.num_waiting == 1
+                        && load.num_waiting_uncached_tokens == Some(tokens)
+                })
+        };
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            wait_until(|| {
+                reports(0, 33)
+                    && engine
+                        .ranks
+                        .iter()
+                        .all(|rank| !rank.plans.lock().unwrap().is_empty())
+            }),
+        )
+        .await
+        .expect("first forward or initial load report missing");
+        let second = engine
+            .client
+            .generate(request("arrived-mid-forward", 17, budget(1)))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), wait_until(|| reports(1, 17)))
+            .await
+            .unwrap_or_else(|_| panic!("missing load while waiting for {layout:?}"));
+        for rank in &engine.ranks {
+            assert_eq!(rank.plans.lock().unwrap().len(), 1);
+            assert_eq!(*rank.commits.lock().unwrap(), 0);
+        }
+        engine.ranks[0].forward_gate.open();
+        assert_eq!(tokens(&collect(first).await), [1000]);
+        assert_eq!(tokens(&collect(second).await), [1000]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_follower_completes_locally_in_order() {
+    for layout in [Layout::Tp(2), Layout::Pp(2)] {
+        let engine = start_ranks(layout, 0, Tiers::DeviceOnly).await;
+        *engine.ranks[1].forward_gate.open.lock().unwrap() = false;
+        let first = engine
+            .client
+            .generate(request("first", 33, budget(1)))
+            .await
+            .unwrap();
+        // In PP the first stage can complete locally but still needs the
+        // second stage's sampled tokens before publishing anything.
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            wait_until(|| {
+                *engine.ranks[0].commits.lock().unwrap() > 0
+                    && !engine.ranks[1].plans.lock().unwrap().is_empty()
+            }),
+        )
+        .await
+        .expect("owner waited on the follower before local completion");
+        assert_eq!(*engine.ranks[1].commits.lock().unwrap(), 0);
+        let second = engine
+            .client
+            .generate(request("second", 17, budget(2)))
+            .await
+            .unwrap();
+        engine.ranks[1].forward_gate.open();
+        assert_eq!(tokens(&collect(first).await), [1000]);
+        assert_eq!(tokens(&collect(second).await), [1000, 1001]);
+        engine.settle().await;
+        for rank in &engine.ranks {
+            let released: Vec<_> = rank
+                .released
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(rid, _)| rid.clone())
+                .collect();
+            assert_eq!(released, ["first", "second"]);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_sent_after_pause_during_a_forward_waits_for_resume() {
+    let engine = start_ranks(Layout::Tp(2), 0, Tiers::DeviceOnly).await;
+    *engine.ranks[0].forward_gate.open.lock().unwrap() = false;
+    let first = engine
+        .client
+        .generate(request("in-flight", 33, budget(1)))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if engine.ranks[0].plans.lock().unwrap().len() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("first forward was never dispatched");
+
+    // Send the pause first. The next request must wait behind it even
+    // if the frontend delivers the two messages in separate batches.
+    let (pause_outcome, mut second) =
+        tokio::join!(async { control(&engine, pause("keep")).await }, async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let second = engine
+                .client
+                .generate(request("after-pause", 17, budget(1)))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            // The scheduler should still see only the first request.
+            assert_eq!(engine.ranks[0].plans.lock().unwrap().len(), 1);
+            assert!(
+                engine
+                    .client
+                    .fresh_loads(Duration::from_secs(3))
+                    .into_iter()
+                    .all(|(_, load)| load.num_waiting_uncached_tokens != Some(17)),
+                "the request after pause entered the waiting queue too early"
+            );
+            engine.ranks[0].forward_gate.open();
+            second
+        });
+    assert_eq!(tokens(&collect(first).await), [1000]);
+    assert_eq!(pause_outcome, [("PauseSchedulerReqOutput", true)]);
+
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), second.next())
+            .await
+            .is_err(),
+        "request after pause must not run before resume"
+    );
+    assert_eq!(
+        control(&engine, resume()).await,
+        [("ResumeSchedulerReqOutput", true)]
+    );
+    assert_eq!(tokens(&collect(second).await), [1000]);
+}
+
+#[test]
+fn empty_batches_and_intermediate_commits_do_not_skip_rounds() {
+    for (layout, depth) in [(Layout::Tp(2), 0), (Layout::Pp(2), 2)] {
+        // The first result lands in round depth. The next round is empty
+        // and drains both remaining pipeline forwards. Only the last one
+        // may read "second". Its final token needs every remaining round.
+        let mut script = vec![Vec::new(); 2 * (depth + 2)];
+        script[0].push(add("first", 1, 33, 1));
+        script[depth + 2].push(add("second", 100, 17, 2));
+        let ranks = run_scripted(
+            layout,
+            depth,
+            Tiers::DeviceOnly,
+            Setup::default(),
+            vec![script],
+            no_reaction,
+        );
+        assert_scripted_tokens(&ranks[0], "first", 1);
+        assert_scripted_tokens(&ranks[0], "second", 2);
+        for rank in ranks {
+            assert_eq!(rank.outcome, Ok(()));
+            assert_eq!(rank.released.len(), 2);
+            assert_eq!(rank.released[0].0, "first");
+            assert_eq!(rank.released[1].0, "second");
+        }
+    }
+}
+
+#[test]
+fn a_failed_completion_surfaces_locally_and_does_not_strand_peers() {
+    for layout in [Layout::Tp(2), Layout::Pp(2)] {
+        for failed in [0, 1] {
+            let setup = Setup {
+                completion_failure_rank: Some(failed),
+                ..Setup::default()
+            };
+            let script = vec![vec![add("request", 1, 33, 2)], vec![]];
+            let ranks = run_scripted(
+                layout,
+                0,
+                Tiers::DeviceOnly,
+                setup,
+                vec![script],
+                no_reaction,
+            );
+            // run_scripted bounds every rank's exit. A peer may already
+            // have committed before the failure closes the mesh.
+            let error = ranks[failed].outcome.as_ref().unwrap_err();
+            assert!(
+                error.contains("injected completion failure"),
+                "{layout:?} rank {failed}: {error}"
+            );
+            assert!(ranks[failed].outputs.is_empty());
+            assert!(ranks[failed].released.is_empty());
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn eager_grammar_waits_for_prefill_before_reading_new_requests() {
+    let engine = start_ranks_with(
+        Layout::Single,
+        1,
+        Tiers::DeviceOnly,
+        Setup {
+            grammar: true,
+            ..Setup::default()
+        },
+    )
+    .await;
+    // Cache the grammar so compilation cannot delay the next request.
+    let mut warmup_req = request("g-warmup", 8, budget(1));
+    warmup_req.sampling_params.regex = Some("a(b|x)".to_owned());
+    let warmup = engine.client.generate(warmup_req).await.unwrap();
+    assert_eq!(tokens(&collect(warmup).await), [0]);
+    let plans_before = engine.ranks[0].plans.lock().unwrap().len();
+    let commits_before = *engine.ranks[0].commits.lock().unwrap();
+
+    // With depth 1 the loop can plan decode while prefill is running.
+    // Eager grammar needs the prefill result before decode can start.
+    *engine.ranks[0].forward_gate.open.lock().unwrap() = false;
+
+    let mut constrained_req = request("g-mid-plan", 8, budget(4));
+    constrained_req.sampling_params.regex = Some("a(b|x)".to_owned());
+    let constrained = engine.client.generate(constrained_req).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while engine.ranks[0].plans.lock().unwrap().len() == plans_before {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("constrained prefill never dispatched");
+    // Give the next round time to start waiting for the prefill result.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Reading the new request here would add 19 waiting tokens to the load
+    // report before the loop has dispatched the decode it already planned.
+    let probe = engine
+        .client
+        .generate(request("probe-mid-plan", 19, budget(3)))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let probe_in_queue = engine
+        .client
+        .fresh_loads(Duration::from_secs(3))
+        .into_iter()
+        .any(|(_, load)| load.num_waiting_uncached_tokens == Some(19) || load.num_waiting >= 1);
+    assert!(
+        !probe_in_queue,
+        "the scheduler queued a new request while waiting for the prefill result"
+    );
+    assert_eq!(
+        engine.ranks[0].plans.lock().unwrap().len(),
+        plans_before + 1,
+        "decode started before the prefill result was ready"
+    );
+    assert_eq!(
+        *engine.ranks[0].commits.lock().unwrap(),
+        commits_before,
+        "prefill committed before the gate opened"
+    );
+
+    engine.ranks[0].forward_gate.open();
+    assert_eq!(tokens(&collect(constrained).await), [0, 1, 8]);
+    assert_eq!(tokens(&collect(probe).await), [1000, 1001, 1002]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -4459,8 +5274,10 @@ async fn an_l3_get_admits_the_prefix_every_owner_landed() {
     .await;
     assert_eq!(tokens(&chunks[0]), [1000, 1001, 1002, 1003]);
     assert_eq!(chunks[0].last().unwrap().cached_tokens, 32);
-    assert_eq!(engine.storage_queries(), 1);
-    assert_eq!(engine.storage_gets(), 1);
+    for rank in &engine.ranks {
+        assert_eq!(*rank.storage_queries.lock().unwrap(), 1);
+        assert_eq!(*rank.storage_gets.lock().unwrap(), 1);
+    }
     assert!(engine.cache_ops(CacheOpKind::LoadBack) > 0);
     engine.settle().await;
     assert_eq!(engine.released_on(1), engine.released_on(0));
@@ -5569,6 +6386,115 @@ fn disaggregated(
         bootstrap_port: Some(8998),
         bootstrap_room: Some(room),
         ..request(rid, prompt_len, budget(max_new_tokens))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reports_a_completed_kv_transfer_while_the_next_prefill_runs() {
+    for layout in [Layout::Single, Layout::Tp(2)] {
+        let prefill_ranks = match layout {
+            Layout::Single => 1,
+            Layout::Tp(ranks) => ranks,
+            _ => unreachable!(),
+        };
+        let transfer_gate = Arc::new(Gate::default());
+        let wire = Arc::new(Mutex::new(Wire {
+            prefill_ranks,
+            rooms: HashMap::from([(
+                7,
+                WireRoom {
+                    transfer_gate: Some(transfer_gate.clone()),
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        }));
+        let pd = |role| {
+            Some(Pd {
+                role,
+                wire: wire.clone(),
+            })
+        };
+        let prefill = start_ranks_with(
+            layout,
+            0,
+            Tiers::DeviceOnly,
+            Setup {
+                pd: pd(Role::Prefill),
+                ..Setup::default()
+            },
+        )
+        .await;
+        let decode = start_ranks_with(
+            Layout::Single,
+            0,
+            Tiers::DeviceOnly,
+            Setup {
+                pd: pd(Role::Decode),
+                ..Setup::default()
+            },
+        )
+        .await;
+
+        let first_prefill = prefill
+            .client
+            .generate(disaggregated("pd-transfer", 7, 16, 1))
+            .await
+            .unwrap();
+        let first_decode = decode
+            .client
+            .generate(disaggregated("pd-transfer", 7, 16, 1))
+            .await
+            .unwrap();
+        wait_for_room(&wire, 7, |room| {
+            room.preallocated.is_some() && room.sent_by.len() == prefill_ranks
+        })
+        .await;
+
+        for rank in &prefill.ranks {
+            *rank.forward_gate.open.lock().unwrap() = false;
+        }
+        let second_prefill = prefill
+            .client
+            .generate(disaggregated("pd-in-flight", 8, 16, 1))
+            .await
+            .unwrap();
+        let second_decode = decode
+            .client
+            .generate(disaggregated("pd-in-flight", 8, 16, 1))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if prefill
+                    .ranks
+                    .iter()
+                    .all(|rank| rank.plans.lock().unwrap().len() == 2)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("second prefill was never dispatched");
+
+        transfer_gate.open();
+        let first_result =
+            tokio::time::timeout(Duration::from_secs(2), collect(first_prefill)).await;
+        for rank in &prefill.ranks {
+            assert_eq!(
+                *rank.commits.lock().unwrap(),
+                1,
+                "the second prefill committed before its gate opened"
+            );
+            rank.forward_gate.open();
+        }
+        let first_chunks = first_result.expect("the first transfer waited for the next prefill");
+        assert_eq!(tokens(&first_chunks), [1000]);
+        assert_eq!(tokens(&collect(first_decode).await), [1000]);
+        assert_eq!(tokens(&collect(second_prefill).await), [1000]);
+        assert_eq!(tokens(&collect(second_decode).await), [1000]);
     }
 }
 
@@ -9867,6 +10793,7 @@ fn memory_release_waits_for_the_retirement_batch_queued_by_the_last_forward() {
         })))
     };
     let mut script = vec![Vec::new(); 8];
+    script[0].push(add("early", 10, 3, 1));
     script[0].push(EngineRequest::Add(Box::new(request("r", 3, budget(2)))));
     script[0].push(EngineRequest::Add(Box::new(request("s", 3, budget(2)))));
     // A weights-only release exercises drain itself without a cache clear.
@@ -9878,8 +10805,10 @@ fn memory_release_waits_for_the_retirement_batch_queued_by_the_last_forward() {
             tags: Some(vec!["weights".to_owned()]),
         }),
     )));
-    // The last forward queues both exits at the tail of round 1. The
-    // slower rank completes retirement in round 5.
+    // Consecutive releases queue two fences. The slower rank retires
+    // "early" in round 4 and the final batch in round 5. Even though the
+    // inputs crossed both commits, each fence gets its first poll in
+    // the very next round. Delaying that poll would miss the round 6 query.
     script[2].push(sleeping());
     script[4].push(sleeping());
     script[6].push(sleeping());
@@ -9895,6 +10824,7 @@ fn memory_release_waits_for_the_retirement_batch_queued_by_the_last_forward() {
         no_reaction,
     );
     let rank = &ranks[0];
+    assert_scripted_tokens(rank, "early", 1);
     assert_scripted_tokens(rank, "r", 2);
     assert_scripted_tokens(rank, "s", 2);
     assert!(rank.cache_ops.is_empty());
@@ -10493,9 +11423,50 @@ fn a_profile_keeps_the_spans_of_rounds_that_did_something() {
     );
     assert_eq!(count("Scheduler::next_execution_plan"), rounds);
     assert!(count("EventLoop::commit") >= forwards);
+    assert_eq!(count("EventLoop::broadcast_inputs"), 0);
+    assert_eq!(count("EventLoop::gather_reports"), 0);
     // The request's admission, once.
     assert_eq!(count("ingress::admit"), 1);
     assert_eq!(count("EventLoop::register"), 1);
+}
+
+#[test]
+fn a_profile_distinguishes_input_broadcasts_from_replay_reports() {
+    let _lock = PROFILE.lock().unwrap_or_else(PoisonError::into_inner);
+    let profile = ProfileRecordingGuard::start();
+    let ranks = run_scripted(
+        Layout::Tp(2),
+        0,
+        Tiers::DeviceOnly,
+        Setup {
+            replay_ack_polls: Some(|_| 1),
+            ..Setup::default()
+        },
+        vec![vec![vec![add("r", 1, 3, 2)], vec![], vec![]]],
+        no_reaction,
+    );
+    let recording = profile.stop();
+    assert_scripted_tokens(&ranks[0], "r", 2);
+    for rank in ranks {
+        assert_eq!(rank.outcome, Ok(()));
+        let tid = recording
+            .spans
+            .iter()
+            .find(|span| span.name == rank.profile_marker)
+            .unwrap()
+            .tid;
+        let count = |name: &str| {
+            recording
+                .spans
+                .iter()
+                .filter(|span| span.tid == tid && span.name == name)
+                .count()
+        };
+        // Initial inputs and two commit decisions. Only the final release
+        // creates a replay fence for the next round to acknowledge.
+        assert_eq!(count("EventLoop::broadcast_inputs"), 3);
+        assert_eq!(count("EventLoop::gather_reports"), 1);
+    }
 }
 
 /// What [`HeldQueryFrontend`] noted of a run.
@@ -11374,9 +12345,13 @@ enum PoolEvent {
 /// one, scripted by the test.
 #[derive(Default)]
 struct FakePool {
+    /// Pause delivery after the owner has answered, leaving other RPCs free.
+    hold_next_reply: Option<Arc<Gate>>,
     /// How many of its prompt's full pages the pool holds, per request; a
     /// request not named misses.
     held: HashMap<String, usize>,
+    /// Report a prefix longer than this prompt to exercise scheduler rejection.
+    invalid_hit: Option<&'static str>,
     /// The owner answers no lookup request.
     fail_lookups: bool,
     /// Every write fails; the next poll reports it.
@@ -11396,7 +12371,17 @@ struct FakePool {
     log: Vec<PoolEvent>,
 }
 
+impl FakePool {
+    fn lookup_batches(&self) -> impl Iterator<Item = &[String]> {
+        self.log.iter().filter_map(|event| match event {
+            PoolEvent::Lookup { rids, .. } => Some(rids.as_slice()),
+            _ => None,
+        })
+    }
+}
+
 /// One rank's client of a [`FakePool`].
+#[derive(Clone)]
 struct FakePoolClient {
     pool: Arc<Mutex<FakePool>>,
     /// The rank's device: the plans it ran and the forwards committed.
@@ -11405,6 +12390,26 @@ struct FakePoolClient {
 }
 
 impl PoolClient for FakePoolClient {
+    fn submit_provisional_lookup(
+        &mut self,
+        batch: Vec<SharedL2LookupView>,
+        reply: LookupReplySender,
+    ) -> Result<(), PoolError> {
+        let mut client = self.clone();
+        std::thread::spawn(move || {
+            let result = client.lookup(&batch);
+            reply.send(result, move |ticket| {
+                client
+                    .pool
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .log
+                    .push(PoolEvent::Released(ticket));
+            });
+        });
+        Ok(())
+    }
+
     fn lookup(
         &mut self,
         lookups: &[SharedL2LookupView],
@@ -11435,7 +12440,11 @@ impl PoolClient for FakePoolClient {
             answers.push(SharedL2AnswerView {
                 request_id: lookup.request_id.clone(),
                 ticket: if hit > 0 { pool.tickets } else { 0 },
-                num_tokens: 16 * hit as i32,
+                num_tokens: if pool.invalid_hit == Some(lookup.request_id.as_str()) {
+                    lookup.max_tokens + 1
+                } else {
+                    16 * hit as i32
+                },
                 kv_tokens: 16 * hit as i32,
                 tail_tokens: 0,
                 tail_hash: String::new(),
@@ -11450,6 +12459,11 @@ impl PoolClient for FakePoolClient {
                 buckets: vec![0; hit],
                 pool_pages: (1..=hit as i32).map(|page| first_page + page).collect(),
             });
+        }
+        let hold = pool.hold_next_reply.take();
+        drop(pool);
+        if let Some(gate) = hold {
+            gate.pass();
         }
         Ok(answers)
     }
@@ -11670,6 +12684,36 @@ fn metadata_demotion_ack_precedes_the_next_forward() {
 }
 
 #[test]
+fn a_rejected_answer_stops_serving_without_releasing_the_accepted_hit() {
+    let mut script: Script = vec![Vec::new(); 3];
+    script[0] = vec![
+        add("accepted", 1, 33, 1),
+        add("bad", 101, 33, 1),
+        add("later", 201, 33, 1),
+    ];
+    let (rank, log) = run_with_pool(
+        FakePool {
+            held: HashMap::from([
+                ("accepted".into(), 1),
+                ("bad".into(), 1),
+                ("later".into(), 1),
+            ]),
+            invalid_hit: Some("bad"),
+            ..FakePool::default()
+        },
+        0,
+        script,
+        no_reaction,
+    );
+    let error = rank.outcome.unwrap_err();
+    assert!(error.contains("outside the prompt"), "{error}");
+    assert_eq!(rank.forwards, 0);
+    assert!(rank.outputs.is_empty());
+    // The scheduler took the first hit before it rejected the second answer.
+    assert!(!log.contains(&PoolEvent::Released(1)), "{log:?}");
+}
+
+#[test]
 fn a_failed_lookup_stops_the_engine_and_plans_nothing_for_its_prompt() {
     let mut script: Script = vec![Vec::new(); 20];
     script[0] = vec![add("asked", 1, 64, 2)];
@@ -11705,12 +12749,14 @@ fn a_failed_pool_write_stops_the_engine() {
         script,
         no_reaction,
     );
-    // The write of the pages the prompt published failed: the poll that
-    // reports it ends serving, and the write is not dropped.
+    // The next poll reports the first failed write, even if the request
+    // has already submitted its final partial page.
     let error = rank.outcome.unwrap_err();
-    let [.., PoolEvent::Wrote {
+    let Some(PoolEvent::Wrote {
         op_id, blocks: 4, ..
-    }] = &log[..]
+    }) = log
+        .iter()
+        .find(|event| matches!(event, PoolEvent::Wrote { .. }))
     else {
         panic!("{log:?}");
     };
@@ -11957,6 +13003,33 @@ fn a_pool_command_planned_while_paused_reaches_the_client() {
     // The frozen round's release reached the client: the engine never
     // resumed.
     assert!(log.contains(&PoolEvent::Released(1)), "{log:?}");
+}
+
+#[test]
+fn a_finished_request_writes_its_tail_before_an_unrelated_forward_commits() {
+    // At depth one, the second forward is in flight when the first commits.
+    // The writer has just one partial page and finishes with its first token.
+    let mut script: Script = vec![Vec::new(); 16];
+    script[0] = vec![add("writer", 1, 9, 1)];
+    script[1] = vec![add("unrelated", 5000, 43, 6)];
+    let (rank, log) = run_with_pool(FakePool::default(), 1, script, no_reaction);
+
+    let first_write = log
+        .iter()
+        .find(|event| matches!(event, PoolEvent::Wrote { .. }));
+    assert!(
+        matches!(
+            first_write,
+            Some(PoolEvent::Wrote {
+                blocks: 1,
+                commits: 1,
+                ..
+            })
+        ),
+        "{log:?}"
+    );
+    assert_scripted_tokens(&rank, "writer", 1);
+    assert_scripted_tokens(&rank, "unrelated", 6);
 }
 
 #[test]

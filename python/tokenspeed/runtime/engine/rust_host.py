@@ -972,16 +972,28 @@ class HostDataPlane:
 
     @staticmethod
     def control_thread_guard() -> AbstractContextManager:
-        """What the host's control thread runs under while it serves: it runs
-        the completion queries only, and device work crosses only through the
-        forward thread (``maybe_control_plane_guard``)."""
+        """What the host's control thread runs under while it serves: device
+        work crosses only through the forward thread, and completion sync runs
+        on the completion thread under ``enter_completion_thread``
+        (``maybe_control_plane_guard``)."""
         return maybe_control_plane_guard()
 
     def enter_forward_thread(self) -> None:
         """Called once by the host's forward thread, before its first
         operation."""
         threading.current_thread().name = "tokenspeed::forward"
-        self._device.bind_forward_thread()
+        self._device.bind_device_thread()
+
+    def enter_completion_thread(self) -> AbstractContextManager:
+        """Called once by the host's completion thread, before waiting on any
+        forward's copy event. Binds this rank's device first so event syncs
+        never allocate a spurious context on device 0, then enters the
+        control-plane dispatch guard."""
+        threading.current_thread().name = "tokenspeed::complete"
+        self._device.bind_device_thread()
+        guard = maybe_control_plane_guard()
+        guard.__enter__()
+        return guard
 
     def finish_startup(self) -> None:
         """End the startup requests: the forwards from here on serve."""
@@ -1219,18 +1231,18 @@ class HostDataPlane:
         )
 
     def complete(self, dispatched: _Dispatched) -> tuple:
-        """Wait for a forward's host copies to land (the control thread: the
-        event wait releases the interpreter lock), and return its sampled
-        tokens, kept lengths, logprobs, NaN flags and, on the P role, each
-        row's bootstrap payload (``next_input_ids``), as the commit reads
-        them; then, when the host exports metrics, the serving-time kernel
-        compilations and their seconds so far; where this side advanced the
-        grammar matchers, each row's index of the token that ended its
-        grammar; and, when the forward computed any, its planned prompt
-        rows' logprobs, their top-k alternatives and the prefill rows'
-        sampled-token alternatives (values and ids each), None for those it
-        did not. Numeric logprob buffers retain CPU storage while Rust copies
-        them into owned vectors; no per-element Python list is built."""
+        """Wait for a forward's host copies to land (the completion thread
+        ``tokenspeed::complete``: the event wait releases the interpreter lock),
+        and return its sampled tokens, kept lengths, logprobs, NaN flags and, on
+        the P role, each row's bootstrap payload (``next_input_ids``), as the
+        commit reads them; then, when the host exports metrics, the serving-time
+        kernel compilations and their seconds so far; where this side advanced
+        the grammar matchers, each row's index of the token that ended its
+        grammar; and, when the forward computed any, its planned prompt rows'
+        logprobs, their top-k alternatives and the prefill rows' sampled-token
+        alternatives (values and ids each), None for those it did not. Numeric
+        logprob buffers retain CPU storage while Rust copies them into owned
+        vectors; no per-element Python list is built."""
         results = dispatched.results
         results.sync()
         compiles = compile_stats() if self._report_compiles else None

@@ -446,6 +446,13 @@ impl DataPlane for HookedDevice {
         res.output_logprobs = Some(vec![-1.0; res.output_tokens.len()]);
         Ok(Some(res))
     }
+    fn wait_for_completion(
+        &self,
+        _p: &ForwardResult,
+        _timeout: Duration,
+    ) -> Result<bool, DataPlaneError> {
+        Ok(true)
+    }
     fn supports_async_complete(&self) -> bool {
         self.hooks.async_complete
     }
