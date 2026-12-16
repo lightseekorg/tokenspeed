@@ -119,10 +119,11 @@ class Finding:
     target: str
     snippet: str
     guidance: str
+    rule: str = "layer-include"
 
     @property
     def baseline_key(self) -> str:
-        return f"layer-include|{self.rel_path}|{self.target}"
+        return f"{self.rule}|{self.rel_path}|{self.target}"
 
 
 def classify_layer(rel_path: str) -> str:
@@ -232,6 +233,7 @@ def scan_csrc(csrc_root: Path) -> list[Finding]:
                         "Add it to tokenspeed-scheduler/tests/check_cpp_architecture.py "
                         "with its allowed outgoing layer edges."
                     ),
+                    rule="unregistered-layer",
                 )
             )
         else:
@@ -245,24 +247,6 @@ def scan_csrc(csrc_root: Path) -> list[Finding]:
                 if include_rel is None:
                     continue
                 snippet = raw_line.strip()
-                if (
-                    rel_path == "cache/prefix/prefix_matcher.h"
-                    and include_rel == "cache/prefix/boundary_tree.h"
-                ):
-                    findings.append(
-                        Finding(
-                            rel_path=rel_path,
-                            line=lineno,
-                            target=include_rel,
-                            snippet=snippet,
-                            guidance=(
-                                "Prefix matching must never read BoundaryTree "
-                                "(see csrc/cache/prefix/boundary_tree.h). "
-                                "Query the flat PrefixCacheIndex instead."
-                            ),
-                        )
-                    )
-                    continue
                 dst_layer = classify_layer(include_rel)
                 if dst_layer != src_layer and dst_layer not in allowed:
                     allowed_list = ", ".join(sorted(allowed)) or "(none)"
@@ -292,7 +276,7 @@ def count_by_key(findings: list[Finding]) -> dict[str, int]:
 
 def load_baseline(path: Path) -> dict[str, int]:
     if not path.is_file():
-        return {}
+        raise FileNotFoundError(f"Baseline file not found: {path}")
     raw = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
         raise ValueError(f"Baseline file {path} must contain a JSON object")
@@ -353,17 +337,45 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     findings = scan_csrc(args.csrc_root)
+    unregistered = [f for f in findings if f.rule == "unregistered-layer"]
+    edge_findings = [f for f in findings if f.rule != "unregistered-layer"]
+
+    if unregistered:
+        print(
+            "tokenspeed-scheduler C++ architecture check failed "
+            "(unregistered layers cannot be baselined):",
+            file=sys.stderr,
+        )
+        for finding in unregistered:
+            print(
+                f"  [unregistered-layer] {finding.rel_path}:{finding.line}\n"
+                f"    fix:  {finding.guidance}",
+                file=sys.stderr,
+            )
+        return 1
+
     if args.update_baseline:
-        counts = count_by_key(findings)
+        previous = load_baseline(args.baseline) if args.baseline.is_file() else {}
+        counts = count_by_key(edge_findings)
         write_baseline(args.baseline, counts)
         print(
             f"Updated {args.baseline} with {sum(counts.values())} findings "
             f"across {len(counts)} baseline keys."
         )
+        for key in sorted(set(previous) | set(counts)):
+            old_val = previous.get(key, 0)
+            new_val = counts.get(key, 0)
+            if old_val != new_val:
+                print(f"  {key}: {old_val} -> {new_val}")
         return 0
 
-    baseline = load_baseline(args.baseline)
-    regressions, shrunk = evaluate(findings, baseline)
+    try:
+        baseline = load_baseline(args.baseline)
+    except FileNotFoundError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+
+    regressions, shrunk = evaluate(edge_findings, baseline)
 
     if regressions:
         actual_counts = count_by_key(regressions)

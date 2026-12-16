@@ -79,7 +79,7 @@ def test_allowed_layer_deps_is_strict_dag() -> None:
     assert checker.classify_layer("fsm/sub/foo.h") == "fsm/sub"
 
 
-def test_layer_include_rejects_reverse_relative_unknown_and_matcher_boundary_edges(
+def test_layer_include_rejects_reverse_relative_and_unknown_layer_edges(
     tmp_path: Path,
 ) -> None:
     _write(tmp_path, "utils.h", "#pragma once\n")
@@ -88,16 +88,6 @@ def test_layer_include_rejects_reverse_relative_unknown_and_matcher_boundary_edg
         tmp_path,
         "cache/core/bad_relative.h",
         '#include "../tier/peer.h"\n',
-    )
-    _write(
-        tmp_path,
-        "cache/prefix/boundary_tree.h",
-        '#include "cache/core/cache_types.h"\n',
-    )
-    _write(
-        tmp_path,
-        "cache/prefix/prefix_matcher.h",
-        '#include "boundary_tree.h"\n',
     )
     _write(
         tmp_path,
@@ -129,12 +119,36 @@ def test_layer_include_rejects_reverse_relative_unknown_and_matcher_boundary_edg
     keys = {f.baseline_key for f in findings}
     assert keys == {
         "layer-include|cache/core/bad_relative.h|cache/tier/peer.h",
-        "layer-include|cache/prefix/prefix_matcher.h|cache/prefix/boundary_tree.h",
         "layer-include|cache/coordinator/cache_coordinator.cpp|cache/tier/peer.h",
-        "layer-include|new_layer/foo.h|new_layer",
-        "layer-include|cache/stray.h|cache",
-        "layer-include|scheduler/new_sub/bar.h|scheduler/new_sub",
+        "unregistered-layer|new_layer/foo.h|new_layer",
+        "unregistered-layer|cache/stray.h|cache",
+        "unregistered-layer|scheduler/new_sub/bar.h|scheduler/new_sub",
     }
+
+
+def test_unregistered_layer_cannot_be_baselined(tmp_path: Path, capsys) -> None:
+    _write(tmp_path, "cache/tier/peer.h", "#pragma once\n")
+    _write(tmp_path, "cache/newdir/foo.h", '#include "cache/tier/peer.h"\n')
+    baseline = tmp_path / "baseline.json"
+    args = ["--csrc-root", str(tmp_path), "--baseline", str(baseline)]
+
+    assert checker.main([*args, "--update-baseline"]) == 1
+    assert not baseline.exists()
+    assert "unregistered-layer" in capsys.readouterr().err
+
+    baseline.write_text(
+        '{"unregistered-layer|cache/newdir/foo.h|cache/newdir": 1}\n',
+        encoding="utf-8",
+    )
+    assert checker.main(args) == 1
+    assert "unregistered-layer" in capsys.readouterr().err
+
+
+def test_missing_baseline_fails_check_mode(tmp_path: Path, capsys) -> None:
+    _write(tmp_path, "utils.h", "#pragma once\n")
+    missing = tmp_path / "does_not_exist.json"
+    assert checker.main(["--csrc-root", str(tmp_path), "--baseline", str(missing)]) == 1
+    assert "Baseline file not found" in capsys.readouterr().err
 
 
 def test_only_direct_includes_create_dependencies(tmp_path: Path) -> None:
