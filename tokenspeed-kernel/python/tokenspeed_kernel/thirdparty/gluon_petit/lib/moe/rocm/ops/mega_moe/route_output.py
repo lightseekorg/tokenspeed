@@ -34,16 +34,15 @@ class MegaMoETwoStage2Epilogue(TwoStageStage2Epilogue):
 
     @device_method
     def LoadRouteWeights(self, context, wtid):
-        offset = self.Workspace.L1TokenWeightsOffset(
-            context.workspace.rank_id_, context.pool_base
+        weights = self.Workspace.L1TokenWeights(
+            context.workspace, context.workspace.rank_id_
         )
+        offset = context.pool_base * 4
         lane = wtid % 16
         packed = (
+            BufferResource.LoadU32(weights, lane * 4, offset, self.kPayloadLoadAux),
             BufferResource.LoadU32(
-                context.workspace.br_, lane * 4, offset, self.kPayloadLoadAux
-            ),
-            BufferResource.LoadU32(
-                context.workspace.br_, (lane + 16) * 4, offset, self.kPayloadLoadAux
+                weights, (lane + 16) * 4, offset, self.kPayloadLoadAux
             ),
         )
         return packed[0].to(l.float32, bitcast=True), packed[1].to(
@@ -54,25 +53,26 @@ class MegaMoETwoStage2Epilogue(TwoStageStage2Epilogue):
     def WriteBack(self, context, shm, tile_col, wid, wtid):
         output = shm.to(l.pointer_type(l.uint32))
         row_bytes: l.constexpr = self.Config.kHiddenSize * 2
+        token_metadata = self.Workspace.TokenMetadata(
+            context.workspace, context.workspace.rank_id_
+        )
         for row_group in l.static_range(self.kTileRows // self.kNumWarps):
+            # Each wave writes one row at a time, so the row's source rank is
+            # wave-uniform and the row takes its own buffer resource.
             row = wid + row_group * self.kNumWarps
             valid = row < context.work_m
             metadata = load_words(
-                context.workspace.br_,
+                token_metadata,
                 0,
-                self.Workspace.TokenMetadataOffset(
-                    context.workspace.rank_id_, context.pool_base + row
-                ),
+                (context.pool_base + row) * 8,
                 2,
                 self.kPayloadLoadAux,
                 valid,
             )
             src_rank = amdgcn_readfirstlane(metadata[1])
             token_topk_idx = amdgcn_readfirstlane(metadata[0])
-            output_row = BufferResource.WithOffset(
-                context.workspace.br_,
-                self.Workspace.RouteOutputBufferOffset(src_rank)
-                + token_topk_idx * row_bytes,
+            output_row = self.Workspace.RouteOutputRows(
+                context.workspace, src_rank, token_topk_idx, 1
             )
             output_row = BufferResource.WithRange(
                 output_row, l.where(valid, row_bytes, 0)
@@ -135,7 +135,6 @@ class SourceRouteReducer(DeviceTemplate):
             waves_per_token = l.full((), (self.kVecCols + 63) // 64, l.uint32)
             vecs_per_wave = l.full((), 64, l.uint32)
         total_wave_tasks = num_tokens * waves_per_token
-        owner = self.Workspace.RouteOutputBufferOffset(workspace.rank_id_)
         block_wave_base = sm_id * kWarpsPerBlock
         if self.kNumRanks == 1:
             block_wave_base = l.where(num_tokens == 8, sm_id, block_wave_base)
@@ -144,6 +143,14 @@ class SourceRouteReducer(DeviceTemplate):
             task_valid = wave_task < total_wave_tasks
             token = wave_task // waves_per_token
             wave_in_token = wave_task % waves_per_token
+            # A wave reads one token's routes: they take one buffer resource
+            # with a 64-bit base at the token's first route row.
+            token_routes = self.Workspace.RouteOutputRows(
+                workspace,
+                workspace.rank_id_,
+                amdgcn_readfirstlane(token * self.kTopK),
+                self.kTopK,
+            )
             for vec_base in range(0, vecs_per_wave, 64):
                 vec_in_wave = vec_base + wtid
                 valid = (
@@ -153,17 +160,13 @@ class SourceRouteReducer(DeviceTemplate):
                 )
                 vec_col = wave_in_token * vecs_per_wave + vec_in_wave
                 col_offset = vec_col * 16
-                route_row_offset = owner + token * self.kTopK * self.kHiddenSize * 2
                 route_values = ()
                 for topk in l.static_range(self.kTopK):
-                    row_offset = amdgcn_readfirstlane(
-                        route_row_offset + topk * self.kHiddenSize * 2
-                    )
                     route_values += (
                         load_words(
-                            workspace.br_,
+                            token_routes,
                             col_offset,
-                            row_offset,
+                            topk * self.kHiddenSize * 2,
                             4,
                             BufferResource.kSC1Bit | BufferResource.kNTBit,
                             valid,

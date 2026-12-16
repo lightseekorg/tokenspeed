@@ -372,7 +372,8 @@ impl State {
     }
 
     fn ended(&self, room: u64) -> bool {
-        self.cancelled.contains_key(&room)
+        self.shutting_down
+            || self.cancelled.contains_key(&room)
             || matches!(self.rooms.get(room), None | Some(TransferPoll::Failed))
     }
 
@@ -1194,6 +1195,36 @@ impl Shared {
         Ok(())
     }
 
+    /// Write each destination's copies at once. A prefill rank with fewer
+    /// attention TP ranks than its decode node (a TP1 rank of an
+    /// attention-DP prefill node writing a TP4 decode node) writes the same
+    /// blocks to every decode rank, and one destination's write need not
+    /// wait for another's. Returns the first destination's error, once every
+    /// write returned: no write still reads the source pages then.
+    fn write_destinations(
+        &self,
+        room: u64,
+        prepared: &[(Registration, Vec<Copy>)],
+    ) -> Result<(), String> {
+        thread::scope(|scope| {
+            let writes: Vec<_> = prepared
+                .iter()
+                .map(|(registration, copies)| {
+                    scope.spawn(move || self.write_copies(room, registration, copies))
+                })
+                .collect();
+            writes
+                .into_iter()
+                .map(|write| {
+                    write
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                })
+                .collect::<Result<Vec<()>, String>>()
+                .map(|_| ())
+        })
+    }
+
     /// Tell every destination the room's KV arrived, with its bootstrap
     /// payload, and mark it done.
     fn report_success(
@@ -1230,7 +1261,7 @@ impl Shared {
     fn wait_for_step(&self, address: usize, target: u64, room: u64) -> Result<(), String> {
         loop {
             let state = self.state();
-            if state.ended(room) || state.shutting_down {
+            if state.ended(room) {
                 return Err(format!(
                     "Cache-transfer layerwise wait aborted for room {room}"
                 ));
@@ -1312,9 +1343,6 @@ impl Shared {
             if let Some(metadata) = state.prefill_metadata.remove(&room) {
                 break metadata;
             }
-            if state.shutting_down {
-                return Ok(());
-            }
             let (_state, _) = self
                 .metadata_ready
                 .wait_timeout(state, Duration::from_millis(100))
@@ -1363,9 +1391,7 @@ impl Shared {
                 .unwrap_or_default();
             prepared.push((registration, copies));
         }
-        for (registration, copies) in &prepared {
-            self.write_copies(room, registration, copies)?;
-        }
+        self.write_destinations(room, &prepared)?;
         let registrations: Vec<Registration> = prepared
             .into_iter()
             .map(|(registration, _)| registration)

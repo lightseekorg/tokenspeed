@@ -33,6 +33,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -40,6 +41,7 @@
 #include "cache/prefix/flat_pointer_index.h"
 #include "cache/prefix/prefix_index.h"
 #include "cache/prefix/prefix_matcher.h"
+#include "cache/tier/peer_exports.h"
 
 namespace tokenspeed::test {
 namespace {
@@ -816,19 +818,38 @@ TEST(PrefixCacheIndexEvictionOrderTest, MovingIndexKeepsReleasedEntriesEvictable
     EXPECT_EQ(pool.NumEmptyLcmBlocks(), 2);
 }
 
-TEST(PrefixCacheIndexEvictionOrderTest, SharedIndexesRestoreTheRemainingCacheOwner) {
+TEST(PrefixCacheIndexEvictionOrderTest, ExternalObserverReleaseRestoresTheRemainingCacheOwner) {
     BlockPool pool(1, {1});
-    auto first = std::make_unique<PrefixCacheIndex>(kGroupId);
-    PrefixCacheIndex second(kGroupId);
+    PrefixCacheIndex index(kGroupId);
     auto block = pool.AcquireBlock(kGroupId);
     const auto location = block->Location();
-    first->Register(pool, block, KeyOf("shared"), 10, 0, CacheBoundaryKind::kEndpoint, nullptr, /*session=*/nullptr);
-    second.Register(pool, block, KeyOf("shared"), 20, 0, CacheBoundaryKind::kEndpoint, nullptr, /*session=*/nullptr);
+    index.Register(pool, block, KeyOf("shared"), 10, 0, CacheBoundaryKind::kEndpoint, nullptr, /*session=*/nullptr);
+    int external_notified = 0;
+    {
+        CacheBlockUniqueObserver external_observer;
+        external_observer.Observe(block, [](void* count) noexcept { ++*static_cast<int*>(count); }, &external_notified);
+        EXPECT_TRUE(DrainEvictionOrder(index, pool).empty());
+        // Dropping the external observer and reference returns ownership to the
+        // index and restores its suspended eviction-order entry.
+    }
     block.reset();
-    EXPECT_TRUE(DrainEvictionOrder(*first, pool).empty());
-    EXPECT_TRUE(DrainEvictionOrder(second, pool).empty());
-    first.reset();
-    EXPECT_EQ(DrainEvictionOrder(second, pool), (std::vector<CacheBlockLocation>{location}));
+    EXPECT_EQ(external_notified, 0);
+    EXPECT_EQ(DrainEvictionOrder(index, pool), (std::vector<CacheBlockLocation>{location}));
+}
+
+TEST(PrefixCacheIndexEvictionOrderTest, RejectsRegisteringSameBlockInSecondIndex) {
+    BlockPool pool(1, {1});
+    PrefixCacheIndex first(kGroupId);
+    PrefixCacheIndex second(kGroupId);
+    auto block = pool.AcquireBlock(kGroupId);
+    first.Register(pool, block, KeyOf("exclusive"), 10, 0, CacheBoundaryKind::kEndpoint, nullptr, /*session=*/nullptr);
+    EXPECT_THROW(second.Register(pool, block, KeyOf("exclusive"), 20, 0, CacheBoundaryKind::kEndpoint, nullptr,
+                                 /*session=*/nullptr),
+                 std::runtime_error);
+    EXPECT_EQ(second.NumEntries(pool), 0);
+    EXPECT_EQ(first.NumPinnedEntries(pool), 1);
+    block.reset();
+    EXPECT_EQ(first.NumPinnedEntries(pool), 0);
 }
 
 TEST(PrefixCacheIndexEvictionOrderTest, RepeatedOwnershipAndEpochChangesMatchFullScan) {
@@ -1721,6 +1742,99 @@ TEST(PrefixCacheIndexParentEntriesTest, MatchesAFullScanAcrossEveryEntryChange) 
     }
     pins.clear();
     private_blocks.clear();
+}
+
+TEST(PrefixCacheIndexTest, DestructionWithOutlivingRefsUnbindsPinnedCountersCleanly) {
+    BlockPool device(2, {1});
+    BlockPool host(2, {1});
+    BoundaryTree tree(BoundaryTree::Config{.prefix_granularity = 8,
+                                           .closed_blocks_per_page = 1,
+                                           .num_state_groups = 0,
+                                           .has_prefix_closed_groups = true,
+                                           .has_host_tier = true,
+                                           .has_disk_tier = false,
+                                           .queue_dead_candidates = true},
+                      /*checkpoints=*/nullptr);
+    const CacheKey key{.group_id = 0, .content_hash = ContentHash{"outlive"}, .page_offset = 0};
+    CacheBlockRef outliving_host;
+    CacheBlockRef outliving_device;
+    {
+        PrefixCacheIndex index(0);
+        index.TrackBoundaries(tree, device, &host, /*disk_pool=*/nullptr, /*state=*/false, /*closed=*/true);
+        outliving_device = device.AcquireBlock(0);
+        outliving_host = host.AcquireBlock(0);
+        index.Register(device, outliving_device, key, /*access_epoch=*/1, /*logical_block_index=*/0,
+                       CacheBoundaryKind::kChunk, /*newly_cached=*/nullptr, /*session=*/nullptr);
+        index.Register(host, outliving_host, key, /*access_epoch=*/1, /*logical_block_index=*/0,
+                       CacheBoundaryKind::kChunk, /*newly_cached=*/nullptr, /*session=*/nullptr);
+        ASSERT_EQ(index.NumPinnedEntries(device), 1);
+        ASSERT_EQ(index.NumPinnedEntries(host), 1);
+        const auto* node = tree.Find(key.content_hash);
+        ASSERT_NE(node, nullptr);
+        EXPECT_EQ(node->PinnedHostEntries(), 1);
+    }
+    EXPECT_EQ(tree.Find(key.content_hash), nullptr);
+    outliving_host.reset();
+    outliving_device.reset();
+    EXPECT_EQ(host.NumEmptyLcmBlocks(), 2);
+    EXPECT_EQ(device.NumEmptyLcmBlocks(), 2);
+}
+
+TEST(PrefixCacheIndexTest, TracksHostAndDiskPinnedEntriesAcrossPeerPinRelease) {
+    BlockPool device(2, {1});
+    BlockPool host(2, {1});
+    BlockPool disk(2, {1});
+    BoundaryTree tree(BoundaryTree::Config{.prefix_granularity = 8,
+                                           .closed_blocks_per_page = 1,
+                                           .num_state_groups = 0,
+                                           .has_prefix_closed_groups = true,
+                                           .has_host_tier = true,
+                                           .has_disk_tier = true,
+                                           .queue_dead_candidates = true},
+                      /*checkpoints=*/nullptr);
+    PrefixCacheIndex index(0);
+    index.TrackBoundaries(tree, device, &host, &disk, /*state=*/false, /*closed=*/true);
+    const CacheKey key{.group_id = 0, .content_hash = ContentHash{"peer-page"}, .page_offset = 0};
+
+    for (BlockPool* pool : {&host, &disk}) {
+        {
+            CacheBlockRef blk = pool->AcquireBlock(0);
+            index.Register(*pool, blk, key, /*access_epoch=*/1, /*logical_block_index=*/0, CacheBoundaryKind::kChunk,
+                           /*newly_cached=*/nullptr, /*session=*/nullptr);
+            EXPECT_EQ(index.NumPinnedEntries(*pool), 1);
+        }
+        EXPECT_EQ(index.NumPinnedEntries(*pool), 0);
+
+        std::vector<CacheBlockRef> peer_pins{index.Find(*pool, key)};
+        ASSERT_TRUE(peer_pins[0]);
+        const auto* node = tree.Find(key.content_hash);
+        ASSERT_NE(node, nullptr);
+        EXPECT_EQ(index.NumPinnedEntries(*pool), 1);
+        EXPECT_EQ(node->PinnedHostEntries(), pool == &host ? 1 : 0);
+
+        PeerPinRelease ticket(peer_pins);
+        std::thread peer([&] { EXPECT_TRUE(ticket.Release()); });
+        peer.join();
+        // Still tracked as pinned until Close() drains kPending on scheduler thread.
+        EXPECT_EQ(index.NumPinnedEntries(*pool), 1);
+        EXPECT_EQ(node->PinnedHostEntries(), pool == &host ? 1 : 0);
+
+        ticket.Close();
+        EXPECT_EQ(index.NumPinnedEntries(*pool), 0);
+        EXPECT_EQ(node->PinnedHostEntries(), 0);
+
+        // Evict while kPending is armed must unbind cleanly without underflow on Close().
+        peer_pins[0] = index.Find(*pool, key);
+        const CacheBlockLocation loc = peer_pins[0]->Location();
+        EXPECT_EQ(index.NumPinnedEntries(*pool), 1);
+        PeerPinRelease ticket2(peer_pins);
+        std::thread peer2([&] { EXPECT_TRUE(ticket2.Release()); });
+        peer2.join();
+        EXPECT_TRUE(index.Evict(*pool, loc).has_value());
+        EXPECT_EQ(index.NumPinnedEntries(*pool), 0);
+        ticket2.Close();
+        EXPECT_EQ(index.NumPinnedEntries(*pool), 0);
+    }
 }
 
 }  // namespace tokenspeed::test

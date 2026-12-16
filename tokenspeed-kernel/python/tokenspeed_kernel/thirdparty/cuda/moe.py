@@ -21,25 +21,16 @@
 """MoE kernels: fused finalize + shared-output residual."""
 
 import functools
-from pathlib import Path
 from typing import Optional
 
 import torch
 from tokenspeed_kernel.platform import pdl_enabled
+from tokenspeed_kernel.thirdparty.cuda._prebuilt import load_prebuilt_library
 
 
 @functools.cache
 def _load_moe_finalize_fuse_shared_module():
-    import tvm_ffi
-
-    objs_dir = Path(__file__).parent / "objs" / "moe_finalize_fuse_shared"
-    so_path = objs_dir / "moe_finalize_fuse_shared.so"
-    if not so_path.exists():
-        raise RuntimeError(
-            f"tokenspeed_kernel moe_finalize_fuse_shared library not found at {so_path}. "
-            "Run: pip install -e tokenspeed_kernel/python/"
-        )
-    return tvm_ffi.load_module(str(so_path))
+    return load_prebuilt_library("moe_finalize_fuse_shared")
 
 
 def moe_finalize_fuse_shared(
