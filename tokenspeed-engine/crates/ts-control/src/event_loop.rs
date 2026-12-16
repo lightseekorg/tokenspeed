@@ -1120,6 +1120,12 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         self.local_clear_drain_timeout = timeout;
     }
 
+    /// All SHM readers must be in a single attention group. Pipeline
+    /// stages attach independently and cannot share the unlink barrier.
+    pub fn supports_image_shm(&self) -> bool {
+        cfg!(target_os = "linux") && self.ranks.pp.is_none()
+    }
+
     /// The frontend, for attaching one after [`Self::warm_up`].
     pub fn frontend_mut(&mut self) -> &mut F {
         &mut self.frontend
@@ -4349,7 +4355,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             .as_mut()
             .map(|gate| gate.decisions())
             .unwrap_or_default();
-        RoundInputs::local(stop, messages, decisions)
+        RoundInputs::local(stop, messages, decisions, self.supports_image_shm())
     }
 
     /// Sample reports after any preceding release. Fresh frontend inputs

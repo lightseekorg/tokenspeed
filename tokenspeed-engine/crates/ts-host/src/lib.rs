@@ -1285,9 +1285,7 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
         if speaks {
             let mut ready: EngineCoreReadyResponse = ts_wire::decode_bytes(&config.ready_response)?;
             ready.declare_scheduler();
-            // The attention group must include every reader before any rank
-            // can unlink a segment. Pipeline stages have separate groups.
-            ready.image_shm_claim = cfg!(target_os = "linux") && config.pp_ranks.is_none();
+            ready.image_shm_claim = event_loop.supports_image_shm();
             *event_loop.frontend_mut() = Some(EngineTransport::connect(
                 &config.handshake_address,
                 config.engine_index,

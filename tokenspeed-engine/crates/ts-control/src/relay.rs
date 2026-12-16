@@ -61,10 +61,11 @@ impl RoundInputs {
         stop: bool,
         mut messages: Vec<EngineRequest>,
         decisions: Vec<ts_pd::readiness::Decision>,
+        image_shm_claim: bool,
     ) -> Self {
         // Relay the same names or the same refusal to all readers. Only the
         // first replica member owns the links until the group attaches.
-        let claims = crate::image_shm::claim_images(&mut messages);
+        let claims = crate::image_shm::claim_images(&mut messages, image_shm_claim);
         Self {
             stop,
             messages,
@@ -238,7 +239,7 @@ mod tests {
         let abort = EngineRequest::Abort(vec!["r0".to_owned()]);
         let messages = vec![add, abort];
         let decisions = vec![(2, 4, Ok("route".into())), (3, 5, Err("failed".into()))];
-        let inputs = RoundInputs::local(true, messages, decisions);
+        let inputs = RoundInputs::local(true, messages, decisions, false);
         assert_eq!(decode_round(&inputs.encode()).unwrap(), inputs);
         assert_eq!(
             decode_round(&encode(false, &[])).unwrap(),
