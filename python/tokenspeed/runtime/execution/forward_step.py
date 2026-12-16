@@ -362,6 +362,7 @@ def live_graph_outputs(outputs: tuple, bs: int, max_tokens_per_req: int) -> tupl
                 forward_logprobs.input_token_logprobs,
                 forward_logprobs.input_top_logprobs_val,
                 forward_logprobs.input_top_logprobs_idx,
+                forward_logprobs.input_token_ids_logprobs,
                 forward_logprobs.output_top_logprobs_val,
                 forward_logprobs.output_top_logprobs_idx,
             )

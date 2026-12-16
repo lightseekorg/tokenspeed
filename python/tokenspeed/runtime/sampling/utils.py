@@ -73,6 +73,8 @@ def nan_guard_logits(
 def gather_token_logprobs_torch(
     logits: torch.Tensor,
     tokens: torch.Tensor,
+    *,
+    logprobs: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Return the selected token's log probability for each logits row.
 
@@ -82,9 +84,14 @@ def gather_token_logprobs_torch(
     kernel (an exact widening) instead of materializing an fp32 copy of the
     ``[rows, vocab]`` tensor first. Both consumers call this function, so a
     token's prompt and output logprobs are the same number by construction.
+
+    ``logprobs`` is that log-softmax of ``logits`` when the caller already
+    computed it (the prompt chunk loop reads a chunk's logprobs, top-k and
+    requested token ids from one tensor); None computes it here.
     """
-    raw_logprobs = torch.log_softmax(logits, dim=-1, dtype=torch.float32)
-    return raw_logprobs.gather(-1, tokens.unsqueeze(-1)).squeeze(-1)
+    if logprobs is None:
+        logprobs = torch.log_softmax(logits, dim=-1, dtype=torch.float32)
+    return logprobs.gather(-1, tokens.unsqueeze(-1)).squeeze(-1)
 
 
 def gather_token_logprobs(
@@ -168,6 +175,8 @@ def gather_packed_token_logprobs(
 def top_token_logprobs(
     logits: torch.Tensor,
     top_k: int,
+    *,
+    logprobs: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return each row's ``top_k`` most likely tokens, most likely first.
 
@@ -180,11 +189,14 @@ def top_token_logprobs(
         logits: ``[rows, vocab]`` logits.
         top_k: Tokens per row; a ``top_k`` past the vocabulary returns every
             token.
+        logprobs: The rows' fp32 log-softmax when the caller already
+            computed it; None computes it here.
 
     Returns:
         ``[rows, min(top_k, vocab)]`` fp32 log probabilities and the int64
         ids of those tokens.
     """
-    logprobs = torch.log_softmax(logits, dim=-1, dtype=torch.float32)
+    if logprobs is None:
+        logprobs = torch.log_softmax(logits, dim=-1, dtype=torch.float32)
     values, ids = logprobs.topk(min(top_k, logprobs.shape[-1]), dim=-1)
     return values, ids

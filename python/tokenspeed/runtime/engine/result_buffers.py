@@ -84,6 +84,7 @@ def completed_result(
     if (
         results.input_token_logprobs is not None
         or results.input_top_logprobs_val is not None
+        or results.input_token_ids_logprobs is not None
         or results.output_top_logprobs_val is not None
         or results.full_vocab_topk is not None
     ):
@@ -101,6 +102,7 @@ def completed_result(
                 if results.full_vocab_topk is not None
                 else None
             ),
+            result_buffer(results.input_token_ids_logprobs),
         )
     next_input_ids = (
         results.next_input_ids.tolist() if results.next_input_ids is not None else None

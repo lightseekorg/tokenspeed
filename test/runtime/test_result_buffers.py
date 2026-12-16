@@ -110,6 +110,9 @@ def test_completed_result_exports_every_column_after_the_copy_lands():
         input_top_logprobs_idx=torch.tensor(
             [[70000, 1], [70001, 2]], dtype=torch.int64, device="cpu"
         ),
+        input_token_ids_logprobs=torch.tensor(
+            [-0.75, -4.0, -0.25], dtype=torch.float32, device="cpu"
+        ),
         output_top_logprobs_val=torch.tensor(
             [[-0.5, -2.0]], dtype=torch.float32, device="cpu"
         ),
@@ -133,6 +136,8 @@ def test_completed_result_exports_every_column_after_the_copy_lands():
     assert exported[7][2][0].tolist() == [[-0.5, -2.0]]
     assert exported[7][2][1].tolist() == [[7, 8]]
     assert exported[7][3] is None
+    assert exported[7][4].dtype == "float32"
+    assert exported[7][4].tolist() == [-0.75, -4.0, -0.25]
     del result
     gc.collect()
     assert exported[8].tolist() == [0.875]

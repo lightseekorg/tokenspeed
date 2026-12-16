@@ -209,7 +209,9 @@ class NanGuard:
         ingress already refused prompts that could carry one, so a hit here is
         corruption and terminates the request like a NaN. The caller clamps the
         ids afterwards so the gather cannot fault; the clamped column is never
-        returned as a value, the request is aborted.
+        returned as a value, the request is aborted. The requests' own token
+        ids (``token_ids_logprob_rows``), which the ingress checked the same
+        way, are audited here too.
         """
         self._or_per_extend_slot(
             (targets < 0) | (targets >= vocab_size), slots, num_extends

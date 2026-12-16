@@ -1163,16 +1163,25 @@ fn run(
                 plan
             };
             let plan = plan.into_python(py).map_err(python)?;
-            // `(prompt rows (row starts, counts, positions, top k) or None,
-            // sampled top k)`, None for a plan without a batch.
+            // `(prompt rows (row starts, counts, positions, top k, token id
+            // counts, token ids as little-endian i32 bytes) or None, sampled
+            // top k)`, None for a plan without a batch.
             let logprobs = logprobs.map(|plan| {
                 (
                     plan.input.map(|input| {
+                        // One bytes object, not a Python int per id.
+                        let token_ids: Vec<u8> = input
+                            .token_ids
+                            .iter()
+                            .flat_map(|id| id.to_le_bytes())
+                            .collect();
                         (
                             input.row_starts,
                             input.counts,
                             input.position_starts,
                             input.top_k,
+                            input.token_id_counts,
+                            PyBytes::new(py, &token_ids).unbind(),
                         )
                     }),
                     plan.sampled_top_k,
@@ -1460,6 +1469,7 @@ type Completed = (
         Option<TopLogprobBuffers>,
         Option<TopLogprobBuffers>,
         Option<TopLogprobBuffers>,
+        Option<Py<PyAny>>,
     )>,
     Option<Py<PyAny>>,
     Option<Vec<i32>>,
@@ -1481,8 +1491,13 @@ fn complete(plane: &Bound<'_, PyAny>, launched: &Py<PyAny>) -> PyResult<ForwardR
         request_ends,
         draft_bootstrap_rows,
     ): Completed = plane.call_method1("complete", (launched,))?.extract()?;
-    let (input_token_logprobs, input_top_logprobs, output_top_logprobs, full_vocab_topk) =
-        logprobs.unwrap_or_default();
+    let (
+        input_token_logprobs,
+        input_top_logprobs,
+        output_top_logprobs,
+        full_vocab_topk,
+        input_token_ids_logprobs,
+    ) = logprobs.unwrap_or_default();
     let py = plane.py();
     let floats = |value: Py<PyAny>| result_buffers::float_vector(value.bind(py));
     let top = |(values, ids): TopLogprobBuffers| {
@@ -1505,7 +1520,7 @@ fn complete(plane: &Bound<'_, PyAny>, launched: &Py<PyAny>) -> PyResult<ForwardR
         grammar_terminated_at,
         input_token_logprobs: input_token_logprobs.map(floats).transpose()?,
         input_top_logprobs: input_top_logprobs.map(top).transpose()?,
-        input_token_ids_logprobs: None,
+        input_token_ids_logprobs: input_token_ids_logprobs.map(floats).transpose()?,
         output_top_logprobs: output_top_logprobs.map(top).transpose()?,
         full_vocab_topk: full_vocab_topk
             .map(|(values, rows)| result_buffers::full_vocab_topk(values.bind(py), rows.bind(py)))

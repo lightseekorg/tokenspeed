@@ -579,6 +579,8 @@ class Plane:
         self.cumulative_probs = None
         self.signal_handle = None
         self.signals_forwards = False
+        self.logprob_plan = None
+        self.token_id_logprobs = None
 
     def note(self, name):
         self.calls.append((name, threading.get_ident()))
@@ -608,6 +610,7 @@ class Plane:
 
     def execute(self, plan, dp, ngram, grammar_advance, logprobs, history):
         self.note("execute")
+        self.logprob_plan = logprobs
         token = self.next_token
         self.next_token += 1
         if token == self.held and not self.unblock.wait(timeout=10):
@@ -631,7 +634,10 @@ class Plane:
             raise RuntimeError("the completion failed")
         from array import array
         cumulative = None if self.cumulative_probs is None else array('d', self.cumulative_probs)
-        return ([launched], [1], None, None, None, None, None, None, cumulative, [0], None)
+        logprobs = None
+        if self.token_id_logprobs is not None:
+            logprobs = (None, None, None, None, array('f', self.token_id_logprobs))
+        return ([launched], [1], None, None, None, None, None, logprobs, cumulative, [0], None)
 
     def note_committed(self, launched):
         self.note("note_committed")
@@ -844,6 +850,60 @@ fn completion_keeps_the_selected_tokens_cumulative_probabilities() {
     assert_eq!(result.output_token_cumulative_probs, Some(vec![0.875]));
     // The device's per-row request ends ride the same result.
     assert_eq!(result.request_ends, Some(vec![0]));
+}
+
+#[test]
+fn token_id_logprobs_cross_the_host_in_both_directions() {
+    let (plane, mut scheduler) = plane();
+    Python::attach(|py| {
+        plane
+            .setattr(py, "token_id_logprobs", vec![-0.25, -2.0, -0.25])
+            .unwrap()
+    });
+    let batch = batch();
+    // Two gathered rows: the first names one token id, the second two.
+    let logprobs = LogprobPlan {
+        input: Some(ts_control::output::InputLogprobPlan {
+            row_starts: vec![0],
+            counts: vec![2],
+            position_starts: vec![0],
+            top_k: 0,
+            token_id_counts: vec![1, 2],
+            token_ids: vec![7, 300_000, 7],
+        }),
+        sampled_top_k: 0,
+    };
+    let dispatch = Dispatch {
+        forward: Some(&batch),
+        logprobs: Some(&logprobs),
+        ..Dispatch::default()
+    };
+    let mut data_plane = start(&plane);
+    let forward = data_plane
+        .execute(scheduler.next_execution_plan(true, false), &dispatch)
+        .unwrap()
+        .unwrap();
+    let result = data_plane.complete(forward).unwrap();
+    // The forward's flat values come back in the fifth logprob slot.
+    assert_eq!(
+        result.input_token_ids_logprobs,
+        Some(vec![-0.25, -2.0, -0.25])
+    );
+    // The forward got the per-row counts and the ids as int32 bytes.
+    type Rows = (Vec<i64>, Vec<i64>, Vec<i64>, usize, Vec<i64>, Vec<u8>);
+    let (rows, _): (Rows, usize) = Python::attach(|py| {
+        plane
+            .getattr(py, "logprob_plan")
+            .unwrap()
+            .extract(py)
+            .unwrap()
+    });
+    assert_eq!(rows.4, [1, 2]);
+    let ids: Vec<u8> = [7i32, 300_000, 7]
+        .iter()
+        .flat_map(|id| id.to_le_bytes())
+        .collect();
+    assert_eq!(rows.5, ids);
 }
 
 #[test]

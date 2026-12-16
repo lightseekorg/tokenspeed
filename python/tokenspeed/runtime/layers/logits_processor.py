@@ -94,6 +94,7 @@ from tokenspeed.runtime.sampling.logits_layout import (
 )
 from tokenspeed.runtime.sampling.utils import (
     gather_token_logprobs,
+    gather_token_logprobs_torch,
     top_token_logprobs,
 )
 from tokenspeed.runtime.utils import get_colorful_logger
@@ -980,7 +981,7 @@ class LogitsProcessor(nn.Module):
         )
         if empty_selection and logits_metadata.input_logprob_rows is not None:
             raise ValueError("selected logits rows cannot provide input logprobs")
-        input_token_logprobs = input_top = None
+        input_token_logprobs = input_top = input_token_ids_logprobs = None
         if logits_metadata.needs_prompt_scoring(
             self.tp_group if self._head_spans_dp else None
         ):
@@ -988,8 +989,10 @@ class LogitsProcessor(nn.Module):
                 # The prompt exchange also supplies the sampled projection's
                 # row counts. Keep them local to this invocation.
                 logits_metadata = dataclasses.replace(logits_metadata)
-            input_token_logprobs, input_top = self.compute_input_token_logprobs(
-                hidden_states, lm_head, logits_metadata, shard
+            input_token_logprobs, input_top, input_token_ids_logprobs = (
+                self.compute_input_token_logprobs(
+                    hidden_states, lm_head, logits_metadata, shard
+                )
             )
 
         # Cache-only chunks may have no logits rows. DP heads still join
@@ -1147,6 +1150,7 @@ class LogitsProcessor(nn.Module):
             input_token_logprobs=input_token_logprobs,
             input_top_logprobs_val=None if input_top is None else input_top[0],
             input_top_logprobs_idx=None if input_top is None else input_top[1],
+            input_token_ids_logprobs_val=input_token_ids_logprobs,
         )
 
     def _query_shard(self, logits_metadata: LogitsMetadata) -> QueryShardPlan | None:
@@ -1183,7 +1187,11 @@ class LogitsProcessor(nn.Module):
         lm_head: VocabParallelEmbedding,
         logits_metadata: LogitsMetadata,
         shard: QueryShardPlan | None,
-    ) -> tuple[torch.Tensor | None, tuple[torch.Tensor, torch.Tensor] | None]:
+    ) -> tuple[
+        torch.Tensor | None,
+        tuple[torch.Tensor, torch.Tensor] | None,
+        torch.Tensor | None,
+    ]:
         """Logprob of each named prompt row's next token, position-chunked.
 
         The rows (``logits_metadata.input_logprob_rows``) are pushed through the
@@ -1228,12 +1236,22 @@ class LogitsProcessor(nn.Module):
         value equals its own top-k entry bit for bit. Top-k is taken in
         torch's logprob order only (the ingress refuses it otherwise).
 
+        With the plan's token ids (the requests' ``token_ids_logprob_rows``)
+        the loop computes each chunk's fp32 log-softmax once and reads the
+        prompt logprobs, the top-k and the requested ids from that one
+        tensor, so the value at a row's own target is that row's prompt
+        logprob bit for bit. The ids are this rank's own rows', like the
+        targets, so nothing about them is exchanged. A forward without token
+        ids runs as before. Torch's logprob order only, like top-k.
+
         Returns:
             fp32 ``[plan rows]`` logprobs in row order, the whole plan's, and
             with a ``top_k`` the ``([plan rows, top_k]`` fp32 values,
             ``[plan rows, top_k]`` int64 ids``) of each row's most likely next
-            tokens, most likely first; None without one. A peer participating
-            only in the head exchanges returns two None values.
+            tokens, most likely first; None without one. With token ids,
+            their fp32 ``[ids]`` logprobs flat in row then id order; None
+            without any. A peer participating only in the head exchanges
+            returns three None values.
 
         Raises:
             ValueError: The model narrowed its logits rows (``hidden_states``
@@ -1263,7 +1281,7 @@ class LogitsProcessor(nn.Module):
             logits_metadata.lm_head_row_counts = [n for n, _, _ in headers]
             prompt_counts = [n for _, n, _ in headers]
             if not any(prompt_counts):
-                return None, None
+                return None, None, None
             chunk_tokens = min(chunk for _, n, chunk in headers if n)
             if chunk_tokens <= 0:
                 raise ValueError("input_logprob_chunk_tokens must be positive")
@@ -1326,6 +1344,18 @@ class LogitsProcessor(nn.Module):
                 "top-k prompt logprobs need --logprob-order torch, not "
                 f"{self.logprob_order}"
             )
+        token_id_out = None
+        if plan.token_ids is not None:
+            if self.logprob_order != "torch":
+                raise ValueError(
+                    "token id prompt logprobs need --logprob-order torch, not "
+                    f"{self.logprob_order}"
+                )
+            token_id_out = torch.empty(
+                plan.token_ids.shape[0],
+                dtype=torch.float32,
+                device=hidden_states.device,
+            )
         out = torch.empty(num_rows, dtype=torch.float32, device=hidden_states.device)
         top = None
         if top_k > 0:
@@ -1361,17 +1391,31 @@ class LogitsProcessor(nn.Module):
                 require_full_vocab=True,
             )
             if begin < end:
-                out[begin:end] = gather_token_logprobs(
-                    logits,
-                    plan.targets[begin:end],
-                    logprob_order=self.logprob_order,
-                )
+                logprobs = None
+                if token_id_out is None:
+                    out[begin:end] = gather_token_logprobs(
+                        logits,
+                        plan.targets[begin:end],
+                        logprob_order=self.logprob_order,
+                    )
+                else:
+                    # One fp32 log-softmax for the chunk: its prompt logprobs,
+                    # its top-k and its requested ids are read from it.
+                    logprobs = torch.log_softmax(logits, dim=-1, dtype=torch.float32)
+                    out[begin:end] = gather_token_logprobs_torch(
+                        logits, plan.targets[begin:end], logprobs=logprobs
+                    )
+                    lo, hi = plan.token_id_offsets[begin], plan.token_id_offsets[end]
+                    token_id_out[lo:hi] = logprobs[
+                        plan.token_id_rows[lo:hi] - begin, plan.token_ids[lo:hi]
+                    ]
                 if top is not None:
                     top[0][begin:end], top[1][begin:end] = top_token_logprobs(
-                        logits, top_k
+                        logits, top_k, logprobs=logprobs
                     )
+                del logprobs
             del logits
-        return (out, top) if local_plan else (None, None)
+        return (out, top, token_id_out) if local_plan else (None, None, None)
 
     def _lm_head_tp_row_counts(
         self, hidden_states: torch.Tensor, logits_metadata: LogitsMetadata
