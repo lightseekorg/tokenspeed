@@ -212,7 +212,6 @@ pub fn limits(config: &Config) -> IngressLimits {
             blockwise_logprob_order: false,
             pipeline_parallel: false,
             disaggregated: false,
-            lm_head_tp_under_dp: false,
             computes_prompt_logprobs: true,
         },
     }

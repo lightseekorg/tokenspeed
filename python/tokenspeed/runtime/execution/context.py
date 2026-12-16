@@ -194,6 +194,7 @@ class ForwardContext:
     # Prompt rows whose next-token logprob this forward returns (SGLang
     # ``logprob_start_len``); None when no extend row asks for any.
     input_logprob_rows: InputLogprobRows | None = None
+    prompt_logprob_ranks: frozenset[int] = frozenset()
     # How many most likely tokens each prefill row's sampled token is
     # reported with (the requests' ``top_logprobs_num``); 0 for none, and in every
     # captured graph.
@@ -238,6 +239,7 @@ class ForwardContext:
         self.global_num_tokens = metadata.global_num_tokens
         self.global_bs = metadata.global_batch_size
         self.global_num_decodes = metadata.global_num_decodes
+        self.prompt_logprob_ranks = metadata.prompt_logprob_ranks
         self.all_decode_or_idle = metadata.all_decode_or_idle
         self.all_extend = metadata.all_extend
 

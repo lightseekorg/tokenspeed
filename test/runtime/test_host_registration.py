@@ -270,6 +270,94 @@ def test_cli_registration_options(chunk_gib):
     args = ServerArgs.from_cli_args(parser.parse_args(cli))
     assert args.kvstore_host_register_chunk_size == chunk_gib
     assert args.kvstore_host_register_serialize == bool(chunk_gib)
+    assert not args.release_host_cache_on_sleep
+    assert not args.release_snapshot_on_sleep
+
+
+@pytest.mark.usefixtures("argument_platform")
+@pytest.mark.parametrize("l2", [False, True])
+@pytest.mark.parametrize("snapshot", [False, True])
+def test_host_cache_sleep_cli(l2, snapshot):
+    import argparse
+
+    from tokenspeed.runtime.utils.server_args import ServerArgs
+
+    parser = argparse.ArgumentParser()
+    ServerArgs.add_cli_args(parser)
+    cli = [
+        "--model",
+        "x",
+        "--enable-prefix-caching",
+        "--kvstore-size",
+        "64",
+        "--enable-memory-saver",
+        "--weight-memory-policy",
+        "cpu_backup",
+        "--kvstore-host-register-chunk-size",
+        "1",
+    ]
+    if l2:
+        cli.append("--release-host-cache-on-sleep")
+    if snapshot:
+        cli.append("--release-snapshot-on-sleep")
+    args = ServerArgs.from_cli_args(parser.parse_args(cli))
+    assert args.release_host_cache_on_sleep == l2
+    assert args.release_snapshot_on_sleep == snapshot
+    if snapshot:
+        with pytest.raises(ValueError, match="requires a retraction snapshot pool"):
+            ServerArgs.from_cli_args(
+                parser.parse_args([*cli, "--retraction-snapshot-ratio", "0"])
+            )
+
+
+@pytest.mark.usefixtures("argument_platform")
+def test_host_cache_sleep_rejects_encode_before_bootstrap():
+    from tokenspeed.runtime.utils.server_args import ServerArgs
+
+    with pytest.raises(ValueError, match="release-host-cache-on-sleep.*local Host L2"):
+        ServerArgs(
+            model="x",
+            device="cuda",
+            disaggregation_mode="encode",
+            enable_memory_saver=True,
+            weight_memory_policy="cpu_backup",
+            kvstore_host_register_chunk_size=1,
+            release_host_cache_on_sleep=True,
+        )
+
+
+@pytest.mark.usefixtures("argument_platform")
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"enable_memory_saver": False, "weight_memory_policy": None},
+        {"kvstore_host_register_chunk_size": 0},
+        {"kvstore_storage_backend": "mooncake"},
+        {"shared_l2_config": "{}"},
+        {"disk_tier_paths": ["/tmp/cache"]},
+        {"peer_prefix_port": 7070},
+    ],
+)
+@pytest.mark.parametrize("snapshot", [False, True])
+def test_host_cache_sleep_rejects_unsupported_owners(override, snapshot):
+    from tokenspeed.runtime.utils.server_args import ServerArgs
+
+    args = ServerArgs(
+        model="x",
+        device="cuda",
+        kvstore_size=64,
+        enable_prefix_caching=True,
+        enable_memory_saver=True,
+        weight_memory_policy="cpu_backup",
+        kvstore_host_register_chunk_size=1,
+        release_host_cache_on_sleep=True,
+        release_snapshot_on_sleep=snapshot,
+    )
+    for field, value in override.items():
+        setattr(args, field, value)
+    with pytest.raises(ValueError, match="--release-host-cache-on-sleep") as exc:
+        args.validate_cache_options()
+    assert ("--release-snapshot-on-sleep" in str(exc.value)) == snapshot
 
 
 @pytest.mark.parametrize("chunk_gib", [-1, float("inf"), float("nan"), 0.0000001])

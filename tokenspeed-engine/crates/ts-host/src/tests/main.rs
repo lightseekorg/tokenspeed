@@ -525,7 +525,7 @@ fn bootstrap_selects_the_memory_protocol_for_the_rank() {
                         (
                             7,
                             "outbox".to_owned(),
-                            if capability { 3 } else { 2 },
+                            if capability { 5 } else { 2 },
                             "host spans".to_owned(),
                             "peer".to_owned(),
                             "shared L2".to_owned()

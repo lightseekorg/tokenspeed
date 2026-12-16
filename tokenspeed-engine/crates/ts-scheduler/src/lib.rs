@@ -1050,6 +1050,7 @@ mod ffi {
             allow_prefill: bool,
             apply_prefill_watermark: bool,
         ) -> UniquePtr<ExecutionPlan>;
+        fn take_early_shared_l2_writes(scheduler: Pin<&mut Scheduler>) -> Vec<SharedL2OpView>;
         fn prepare_prefetch(scheduler: Pin<&mut Scheduler>) -> UniquePtr<ExecutionPlan>;
         fn advance(scheduler: Pin<&mut Scheduler>, events: &[ForwardEvent]) -> Result<()>;
         fn advance_head(
@@ -1178,6 +1179,9 @@ mod ffi {
         fn can_clear_cache(scheduler: &Scheduler) -> bool;
         fn max_single_request_tokens(scheduler: &Scheduler) -> i32;
         fn start_shared_l2_lookups(scheduler: Pin<&mut Scheduler>) -> Vec<SharedL2LookupView>;
+        fn start_provisional_shared_l2_lookups(
+            scheduler: Pin<&mut Scheduler>,
+        ) -> Vec<SharedL2LookupView>;
         fn apply_shared_l2_answers(
             scheduler: Pin<&mut Scheduler>,
             answers: &[SharedL2AnswerView],
@@ -1449,6 +1453,11 @@ impl Scheduler {
         ))
     }
 
+    /// Take the finished requests' writes that can run without waiting for another forward.
+    pub fn take_early_shared_l2_writes(&mut self) -> Vec<SharedL2OpView> {
+        ffi::take_early_shared_l2_writes(self.pinned())
+    }
+
     /// Advance L3, Disk, and Peer Host-tier prefetching without planning a
     /// forward or device cache work (unbounded per round, matching
     /// `next_execution_plan`).
@@ -1485,19 +1494,23 @@ impl Scheduler {
         )
     }
 
-    /// With a shared L2 pool: the lookups of the waiting prompts not handed
-    /// out yet, each once. A prompt is admitted only once its lookup is
-    /// answered; one whose Device prefix covers what it may reuse asks
-    /// nothing.
+    /// Admission lookups, including refreshes of provisional lookups.
+    /// A prompt whose Device prefix covers what it may reuse asks nothing.
     pub fn start_shared_l2_lookups(&mut self) -> Vec<SharedL2LookupView> {
         let _span = profile::span("Scheduler::start_shared_l2_lookups");
         ffi::start_shared_l2_lookups(self.pinned())
     }
 
-    /// Settle the lookups with the pool's answers, in order. Returns the
-    /// proxy Host blocks created, for the pool's loader. Fails on an answer
-    /// the scheduler cannot take: one no lookup waits for, or that does not
-    /// fit its prompt; the answers after it are not applied.
+    /// Provisional lookups while a forward is in flight; refreshed at admission.
+    pub fn start_provisional_shared_l2_lookups(&mut self) -> Vec<SharedL2LookupView> {
+        let _span = profile::span("Scheduler::start_provisional_shared_l2_lookups");
+        ffi::start_provisional_shared_l2_lookups(self.pinned())
+    }
+
+    /// Apply current replies and return the proxy Host blocks for the loader.
+    /// Replies match by request ID. The caller must discard superseded
+    /// provisional replies and release their tickets when they arrive.
+    /// An invalid answer stops the batch before later answers are applied.
     pub fn apply_shared_l2_answers(
         &mut self,
         answers: &[SharedL2AnswerView],

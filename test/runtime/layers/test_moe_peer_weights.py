@@ -57,7 +57,7 @@ class _CpuStore:
         self.events: list[str] = []
 
     def publish_layer(self, layer, shards, *, layout):
-        assert layout == "cpu-test"
+        assert layout == f"cpu-test-{layer}"
         (shard,) = shards
         owned = shard.tensor.clone()
         self.owned[layer] = owned
@@ -163,12 +163,24 @@ def _manager(num_layers, *, num_logical_experts=4):
             index,
             layer,
             PreparedExpertWeights(
-                "cpu-test", (ExpertWeightShard("weight", layer.weight, False),)
+                f"cpu-test-{index}", (ExpertWeightShard("weight", layer.weight, False),)
             ),
         )
         layers.append(layer)
     manager.finalize()
     return manager, layers, store
+
+
+def test_each_layer_retains_its_published_weight_layout():
+    manager, _, _ = _manager(3)
+    try:
+        assert [manager.weight_layout(layer) for layer in range(3)] == [
+            "cpu-test-0",
+            "cpu-test-1",
+            "cpu-test-2",
+        ]
+    finally:
+        manager.close()
 
 
 def test_padding_is_invisible_to_compute_across_staging_slot_reuse():

@@ -73,6 +73,7 @@ def test_draft_sample_records_biased_rows_without_recompiling(
         draft_sample_and_record,
         draft_sample_workspace,
     )
+    from tokenspeed_kernel.ops.sampling.draft import prepare_draft_anchor
     from tokenspeed_kernel.ops.sampling.triton import DRAFT_SAMPLE_OFFSET_SALT
     from tokenspeed_kernel.ops.sampling.triton.draft import (
         _draft_sample_partials,
@@ -98,6 +99,11 @@ def test_draft_sample_records_biased_rows_without_recompiling(
     positions = torch.arange(pool, device=device, dtype=torch.int32) * 13
     q = torch.full((pool, width, vocab), -7.0, device=device)
     tokens = torch.full((rows, width), -1, dtype=torch.int32, device=device)
+    embedding = torch.randn(17, 14, dtype=dtype, device=device)[:, ::2]
+    anchors = torch.tensor([-1, 0, 1, 16, 31], dtype=torch.int32, device=device)
+    latent = prepare_draft_anchor(embedding, anchors, tokens[:, 0])
+    assert torch.equal(tokens[:, 0], anchors.clamp_min(0))
+    assert torch.equal(latent, embedding[anchors.clamp(0, 16)])
     workspace = draft_sample_workspace(
         rows, vocab, device, probability_order=probability_order, pool_rows=pool
     )
@@ -120,6 +126,7 @@ def test_draft_sample_records_biased_rows_without_recompiling(
             inverse_vocab_map=None,
             bias=bias[:count],
             out=tokens[:count, step + 1],
+            next_embedding=(embedding, latent[:count]),
         )
 
     run(rows, 0)
@@ -166,6 +173,7 @@ def test_draft_sample_records_biased_rows_without_recompiling(
     )
     assert torch.equal(tokens[[0, 4], 2], reference[[0, 4]])
     assert tokens[1, 2] == 31
+    assert torch.equal(latent, embedding[tokens[:, 2].clamp(0, 16)])
     assert ((tokens[:, 2] >= 0) & (tokens[:, 2] < vocab)).all()
     assert (q[:, 2:] == -7).all()
     assert (q[0] == -7).all()
