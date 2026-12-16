@@ -159,12 +159,15 @@ def test_cuda_install_requires_include_runtime_dependencies(monkeypatch) -> None
         "torch",
         "tokenspeed-deepgemm",
         "tokenspeed-mooncake",
+        "tokenspeed-torch-memory-saver",
     } <= requirements.keys()
-    # The ROCm Mooncake build installs the same mooncake package.
+    # Each backend must install only one provider of each Python package.
     assert {
         "tokenspeed-kernel-amd",
         "tokenspeed-iris",
         "tokenspeed-mooncake-rocm",
+        "tokenspeed-torch-memory-saver-rocm",
+        "torch-memory-saver",
     }.isdisjoint(requirements)
     assert "torch-npu-memory-saver" not in requirements
     assert "tokenspeed-triton-kernels" not in requirements
@@ -198,6 +201,7 @@ def test_rocm_install_requires_exclude_cuda_dependencies(monkeypatch) -> None:
         "tokenspeed-kernel-amd",
         "tokenspeed-iris",
         "tokenspeed-mooncake-rocm",
+        "tokenspeed-torch-memory-saver-rocm",
         "torch",
     } <= requirements.keys()
     assert {
@@ -208,6 +212,8 @@ def test_rocm_install_requires_exclude_cuda_dependencies(monkeypatch) -> None:
         "flashinfer-python",
         # Mooncake's CUDA build, which would overwrite the ROCm build's files.
         "tokenspeed-mooncake",
+        "tokenspeed-torch-memory-saver",
+        "torch-memory-saver",
         "torch-npu-memory-saver",
         "nvidia-cutlass-dsl",
         "nvidia-cutlass-dsl-libs-cu13",
