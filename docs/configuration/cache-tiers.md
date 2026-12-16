@@ -104,7 +104,7 @@ built.
 Under `write_back`:
 
 - Clearing only the GPU cache, as `POST /release_memory_occupation` does
-  when it releases `kv_cache`, loses what only the GPU holds. The Host pages
+  when it releases only `kv_cache`, loses what only the GPU holds. The Host pages
   that continue a prefix only the GPU held stay in Host L2: they serve hits
   again once a request recomputes that prefix on the GPU, and otherwise leave
   through Host pressure eviction. `/flush_cache` clears both tiers under

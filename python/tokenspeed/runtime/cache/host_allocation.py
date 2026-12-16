@@ -182,23 +182,37 @@ def _prefault_reserve_bytes(total_bytes: int) -> int:
     return min(_HOST_HEADROOM_CAP_BYTES, total_bytes // 20)
 
 
+def _prefault_host_memory_bytes(numa_node: int | None) -> tuple[int, int, str] | None:
+    """Read the same memory scope for sizing and the locked prefault check."""
+    if numa_node is not None:
+        info = _numa_node_memory_bytes(numa_node)
+        if info is None:
+            return None
+        return (*info, f"NUMA node {numa_node}")
+    try:
+        import psutil
+
+        vm = psutil.virtual_memory()
+        return int(vm.total), int(vm.available), "Host"
+    except Exception:
+        return None
+
+
 def host_prefault_share(
-    *, numa_node: int, ranks_on_numa_node: int, nprocs_per_node: int
+    *, numa_node: int | None, ranks_on_numa_node: int, nprocs_per_node: int
 ) -> tuple[int, str] | None:
     """Split each shared limit after setting aside its prefault reserve once."""
     shares = []
-    node = _numa_node_memory_bytes(numa_node)
-    if node is not None:
-        total, available = node
+    host_ranks = ranks_on_numa_node if numa_node is not None else nprocs_per_node
+    for limit, ranks in (
+        (_prefault_host_memory_bytes(numa_node), host_ranks),
+        (_cgroup_hard_memory_bytes(), nprocs_per_node),
+    ):
+        if limit is None:
+            continue
+        total, available, scope = limit
         room = max(0, available - _prefault_reserve_bytes(total))
-        shares.append(
-            (room // ranks_on_numa_node, f"NUMA node {numa_node} prefault budget")
-        )
-    cgroup = _cgroup_hard_memory_bytes()
-    if cgroup is not None:
-        total, available, scope = cgroup
-        room = max(0, available - _prefault_reserve_bytes(total))
-        shares.append((room // nprocs_per_node, f"{scope} prefault budget"))
+        shares.append((room // ranks, f"{scope} prefault budget"))
     return min(shares, default=None)
 
 
@@ -216,23 +230,10 @@ def check_host_memory_available(
     """
     if required_bytes <= 0:
         return
-    checks: list[tuple[int, int, str]] = []
-    if numa_node is not None:
-        info = _numa_node_memory_bytes(numa_node)
-        if info is not None:
-            checks.append((info[0], info[1], f"NUMA node {numa_node}"))
-    else:
-        try:
-            import psutil
-
-            vm = psutil.virtual_memory()
-            checks.append((int(vm.total), int(vm.available), "Host"))
-        except Exception:
-            pass
-    cgroup_info = _cgroup_hard_memory_bytes()
-    if cgroup_info is not None:
-        checks.append(cgroup_info)
-    for total_bytes, available_bytes, scope in checks:
+    for limit in (_prefault_host_memory_bytes(numa_node), _cgroup_hard_memory_bytes()):
+        if limit is None:
+            continue
+        total_bytes, available_bytes, scope = limit
         if total_bytes <= 0:
             continue
         reserve_bytes = _prefault_reserve_bytes(total_bytes)
@@ -296,6 +297,33 @@ def host_register_enabled() -> bool:
     ]
 
 
+class HostCacheSleep:
+    """Registered pools owned by one rank, released after its scheduler clears."""
+
+    def __init__(self, numa_node: int | None):
+        self.numa_node = numa_node
+        self._buffers: list[_RegisteredHostBuffer] = []
+
+    def track(self, backing: _RegisteredHostBuffer) -> None:
+        self._buffers.append(backing)
+
+    def release(self) -> None:
+        """The caller must fence the device and all transfers first."""
+        for backing in self._buffers:
+            backing.release(synchronized=True)
+
+    def restore(self) -> None:
+        """Re-pin empty pages at the same addresses before the rank can wake."""
+        restore_registered_host_buffers(
+            [
+                (str(i), buf)
+                for i, buf in enumerate(self._buffers)
+                if buf._state != "pinned"
+            ],
+            numa_node=self.numa_node,
+        )
+
+
 def allocate_host_buffer(
     nbytes: int,
     *,
@@ -306,6 +334,7 @@ def allocate_host_buffer(
     chunk_alignment_bytes: int = mmap.PAGESIZE,
     min_chunk_bytes: int | None = None,
     prefault: bool = False,
+    sleep_buffers: HostCacheSleep | None = None,
 ):
     """Allocate pinned uint8 storage, optionally returning a 4 KiB-aligned view.
 
@@ -317,6 +346,8 @@ def allocate_host_buffer(
     retry, respect ``chunk_alignment_bytes``; the last chunk may be shorter.
     NUMA-bound mappings are prefaulted before pinning. Set ``prefault`` to
     prefault under the current memory policy when no node is specified.
+    Mappings tracked by ``sleep_buffers`` always prefault so each wake checks
+    the current memory budget under the same lock as initial allocation.
     """
     import torch
 
@@ -336,9 +367,13 @@ def allocate_host_buffer(
             numa_node=numa_node,
             chunk_alignment_bytes=chunk_alignment_bytes,
             min_chunk_bytes=min_chunk_bytes,
-            prefault=prefault,
+            prefault=prefault or sleep_buffers is not None,
         )
+        if sleep_buffers is not None:
+            sleep_buffers.track(backing)
         return torch.frombuffer(backing, dtype=torch.uint8, count=nbytes)
+    if sleep_buffers is not None:
+        raise ValueError("Host cache sleep requires registered buffers")
     padding = HOST_BUFFER_ALIGNMENT_BYTES - 1 if align else 0
     with pages_on_node(numa_node):
         backing = torch.empty(nbytes + padding, dtype=torch.uint8, pin_memory=True)

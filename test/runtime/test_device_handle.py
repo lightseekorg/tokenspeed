@@ -2153,7 +2153,49 @@ def test_replica_kv_resume_completes_clear_before_registration_and_reply():
     ]
 
 
-def test_release_and_resume_weights_manage_moe_external_storage(monkeypatch):
+def test_host_sleep_follows_weights_and_failed_registration_blocks_wake():
+    from tokenspeed.runtime.execution.weight_memory import WeightMemoryState
+
+    trace = []
+    executor = _SleepExecutor(trace)
+    executor.model_runner = SimpleNamespace(model=torch.nn.Identity())
+    state = WeightMemoryState(policy="cpu_backup", models=[])
+
+    def fail_restore():
+        trace.append("host.restore")
+        raise RuntimeError("Host registration failed")
+
+    handle = DeviceHandle(
+        executor,
+        weight_memory=state,
+        host_cache_sleep=SimpleNamespace(
+            release=lambda: trace.append("host.release"), restore=fail_restore
+        ),
+        fence_l2_transfers_before_forward=False,
+    )
+    adapter = SimpleNamespace(
+        pause=lambda tag: trace.append(tag), resume=lambda tag: trace.append(tag)
+    )
+    handle.prepare_kv_release()
+    assert "host.release" not in trace
+    trace.clear()
+    handle.release_weights(adapter)
+    assert trace == ["device.synchronize", "host.release", "weights"]
+    trace.clear()
+    with pytest.raises(RuntimeError, match="Host registration failed"):
+        handle.resume_weights(adapter)
+    assert trace == ["weights", "host.restore"]
+    assert state.failed and not state.resident
+    with pytest.raises(RuntimeError, match="weight transition failed"):
+        state.require_usable()
+    with pytest.raises(RuntimeError, match="weight transition failed"):
+        state.before_kv_resume()
+
+
+@pytest.mark.parametrize("host_sleep", [False, True])
+def test_release_and_resume_weights_manage_moe_external_storage(
+    monkeypatch, host_sleep
+):
     from tokenspeed_kernel.ops.communication.peer_weights import PreparedExpertWeights
 
     from tokenspeed.runtime.execution.weight_memory import WeightMemoryState
@@ -2230,9 +2272,18 @@ def test_release_and_resume_weights_manage_moe_external_storage(monkeypatch):
     executor.model_runner = SimpleNamespace(model=target_model)
     executor.draft_model_runner = SimpleNamespace(model=draft_model)
     adapter = _RecordingAdapter()
+
+    class _HostPool:
+        def release(self):
+            trace.append("host.release")
+
+        def restore(self):
+            trace.append("host.restore")
+
     handle = DeviceHandle(
         executor,
         weight_memory=WeightMemoryState(policy="cpu_backup", models=[]),
+        host_cache_sleep=_HostPool() if host_sleep else None,
         fence_l2_transfers_before_forward=False,
     )
 
@@ -2241,6 +2292,7 @@ def test_release_and_resume_weights_manage_moe_external_storage(monkeypatch):
         handle.release_weights(adapter)
         assert trace == [
             "device.synchronize",
+            *(["host.release"] if host_sleep else []),
             ("target", "release", True),
             ("draft", "release", True),
             ("adapter.pause", "weights"),
@@ -2251,6 +2303,7 @@ def test_release_and_resume_weights_manage_moe_external_storage(monkeypatch):
             ("adapter.resume", "weights"),
             ("target", "resume", True),
             ("draft", "resume", True),
+            *(["host.restore"] if host_sleep else []),
         ]
 
 

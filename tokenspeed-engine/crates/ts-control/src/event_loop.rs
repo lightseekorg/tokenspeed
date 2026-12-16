@@ -837,6 +837,7 @@ pub struct EventLoop<D: DataPlane, F: Frontend> {
     /// A scheduler resume cancels memory calls at the next common gate.
     cancel_memory: bool,
     peer_release_deadline: Option<Instant>,
+    host_release_deadline: Option<Instant>,
     /// The first round checks that every rank takes the same Peer memory path.
     mixed_peer_memory: Option<bool>,
     /// Accepted cache clear waiting for native completions between rounds.
@@ -999,6 +1000,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             memory_calls: VecDeque::new(),
             cancel_memory: false,
             peer_release_deadline: None,
+            host_release_deadline: None,
             mixed_peer_memory: None,
             cache_clear_started: None,
             local_clear_drain_timeout: LOCAL_CLEAR_DRAIN_TIMEOUT,
@@ -3071,8 +3073,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             // A cache flush may yield to finish_drain below. Withdraw the
             // active drain and the entire observed queue on every rank first.
             let reason = "memory operation cancelled before device execution";
-            self.controls.cancel_memory_release(reason);
-            self.cancel_peer_memory_drain();
+            self.cancel_memory_drain(reason);
             self.refuse_queued_memory(self.memory_calls.len(), reason);
         }
         let flushed = if want_flush {
@@ -3142,10 +3143,16 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
     fn check_memory_participation(&mut self) -> Result<(), LoopError> {
         let coordinated = self.config.controls.replica_memory_transitions;
         let remappable = self.peer.as_ref().is_some_and(Peer::follows_memory);
+        let host_sleep = self.config.controls.release_host_cache_on_sleep;
         let (mesh, domain) = self.ranks.memory_domain();
         let counts = mesh.all_reduce(
             domain,
-            &[i64::from(coordinated), i64::from(remappable)],
+            &[
+                i64::from(coordinated),
+                i64::from(remappable),
+                i64::from(host_sleep),
+                i64::from(self.config.controls.release_snapshot_on_sleep),
+            ],
             Reduce::Sum,
         )?;
         let ranks = domain.size() as i64;
@@ -3154,6 +3161,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 "all ranks in the memory domain must use the same memory transition protocol. Remappable Peer KV requires coordinated transitions".into(),
             ));
         }
+        check_host_sleep_flags(ranks, counts[0], counts[2], counts[3])?;
         self.mixed_peer_memory = Some(counts[1] != 0 && counts[1] != ranks);
         Ok(())
     }
@@ -3224,13 +3232,15 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         Ok(false)
     }
 
-    fn cancel_peer_memory_drain(&mut self) {
+    fn cancel_memory_drain(&mut self, reason: &str) {
+        self.host_release_deadline = None;
         if self.peer_release_deadline.take().is_some() {
             self.peer
                 .as_mut()
                 .expect("memory peer")
                 .cancel_memory_drain();
         }
+        self.controls.cancel_memory_release(reason);
     }
 
     fn restore_peer_registration(&mut self) -> Result<(), LoopError> {
@@ -3879,6 +3889,11 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 self.controls.drain(),
                 Some(Drain::Release(tags)) if tags.iter().any(|tag| tag == "nccl")
             );
+        let checks_host = self.config.controls.sleeps_host_pages()
+            && matches!(
+                self.controls.drain(),
+                Some(Drain::Release(tags)) if tags.iter().any(|tag| tag == "weights")
+            );
         // Every rank joins, even without a local drain. An idle but unpaused
         // peer may admit work next round and still needs our idle forwards.
         let all_paused = if release_pending {
@@ -3896,7 +3911,31 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 && !self.controls.weights_busy()
                 && self.transfers_idle()
                 && self.cache_ops.open() == 0;
-            if self.config.controls.replica_memory_transitions {
+            if checks_host {
+                // Start the cache budget after the last request, even if a
+                // write-back still holds pages. Vote on all three conditions
+                // together so a timeout on one rank cancels the whole release.
+                let in_time = self
+                    .host_release_deadline
+                    .is_none_or(|t| Instant::now() < t);
+                let (mesh, domain) = self.ranks.memory_domain();
+                let votes = mesh.all_reduce(
+                    domain,
+                    &[i64::from(drained), i64::from(ready), i64::from(in_time)],
+                    Reduce::Min,
+                )?;
+                if votes[2] == 0 {
+                    self.cancel_memory_drain(
+                        "KV and Host cache did not drain before the timeout; Host remains mapped",
+                    );
+                    return Ok(());
+                }
+                if votes[0] != 0 && self.host_release_deadline.is_none() {
+                    self.host_release_deadline =
+                        Some(Instant::now() + self.local_clear_drain_timeout);
+                }
+                votes[1] != 0
+            } else if self.config.controls.replica_memory_transitions {
                 self.memory_all(ready)?
             } else {
                 self.converge(ready)?
@@ -3906,8 +3945,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         };
         if let Some(deadline) = self.peer_release_deadline {
             if !self.memory_all(Instant::now() < deadline)? {
-                self.cancel_peer_memory_drain();
-                self.controls.cancel_memory_release(
+                self.cancel_memory_drain(
                     "KV and peer cache did not drain before the timeout; KV remains mapped",
                 );
                 return Ok(());
@@ -3942,18 +3980,25 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             }
             // Backed-up pages still own their L1 prefix entries. Weight loads
             // flush those entries before the first parameter write, even if KV sleeps.
-            let clears_kv =
-                !self.config.controls.backup_device_kv && tags.iter().any(|tag| tag == "kv_cache");
+            // Both pools must be free of live snapshot references. Sleeping only
+            // the snapshot pool preserves the L2 index and its prefix hits.
+            let clears_host = checks_host && self.config.controls.release_host_cache_on_sleep;
+            let clears_kv = clears_host
+                || (!self.config.controls.backup_device_kv
+                    && tags.iter().any(|tag| tag == "kv_cache"));
             if self.config.controls.replica_memory_transitions {
                 // Weight and cache prerequisites may have changed while draining.
                 let tags = tags.clone();
                 if let Some(reason) = self.memory_transition_refusal(&tags, true)? {
-                    self.cancel_peer_memory_drain();
-                    self.controls.cancel_memory_release(&reason);
+                    self.cancel_memory_drain(&reason);
                     return Ok(());
                 }
-                if clears_kv {
-                    let ready = self.scheduler.can_clear_l1_cache();
+                if checks_host || clears_kv {
+                    let ready = if checks_host {
+                        self.scheduler.can_clear_cache()
+                    } else {
+                        self.scheduler.can_clear_l1_cache()
+                    };
                     if !self.memory_all(ready)? {
                         return Ok(());
                     }
@@ -3968,16 +4013,20 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                         let message = result
                             .err()
                             .unwrap_or_else(|| "peer unregister failed on another rank".into());
-                        self.controls.cancel_memory_release(&message);
+                        self.cancel_memory_drain(&message);
                         return Ok(());
                     }
                     self.controls.hold_dispatch_after_memory_resume();
                 }
                 if clears_kv {
-                    let cleared = self.scheduler.clear_l1_cache();
+                    let cleared = if clears_host {
+                        self.scheduler.clear_cache()
+                    } else {
+                        self.scheduler.clear_l1_cache()
+                    };
                     if !self.memory_all(cleared)? {
                         return Err(LoopError::Control(
-                            "L1 cache clear failed after the memory domain agreed it was ready"
+                            "KV cache clear failed after the memory domain agreed it was ready"
                                 .to_owned(),
                         ));
                     }
@@ -3989,6 +4038,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         match self.controls.take_drain().expect("checked above") {
             Drain::Pause => self.controls.finish_pause_drain(),
             Drain::Release(tags) => {
+                self.host_release_deadline = None;
                 self.apply_memory_transition(&tags, true)?;
                 self.collective_resume_pending |= tags.iter().any(|tag| tag == "nccl");
                 tracing::info!(?tags, "memory released");
@@ -5345,6 +5395,30 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
     }
 }
 
+fn check_host_sleep_flags(
+    ranks: i64,
+    coordinated: i64,
+    l2: i64,
+    snapshot: i64,
+) -> Result<(), LoopError> {
+    for (count, flag) in [
+        (l2, "--release-host-cache-on-sleep"),
+        (snapshot, "--release-snapshot-on-sleep"),
+    ] {
+        if count != 0 && count != ranks {
+            return Err(LoopError::Control(format!(
+                "all ranks in the memory domain must agree on {flag}"
+            )));
+        }
+    }
+    if (l2 != 0 || snapshot != 0) && coordinated != ranks {
+        return Err(LoopError::Control(
+            "Host cache sleep requires coordinated transitions on every rank".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn prefix_hit_delta(
     previous: &mut ts_scheduler::PrefixHitView,
     hits: ts_scheduler::PrefixHitView,
@@ -5368,6 +5442,21 @@ fn prefix_hit_delta(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_sleep_reports_the_mismatched_flag_or_missing_coordination() {
+        for (l2, snapshot, expected) in [
+            (1, 0, "--release-host-cache-on-sleep"),
+            (2, 1, "--release-snapshot-on-sleep"),
+        ] {
+            let err = check_host_sleep_flags(2, 2, l2, snapshot).unwrap_err();
+            assert!(err.to_string().contains(expected), "{err}");
+        }
+        let err = check_host_sleep_flags(2, 0, 0, 2).unwrap_err();
+        assert!(err.to_string().contains("coordinated transitions"), "{err}");
+        check_host_sleep_flags(2, 0, 0, 0).unwrap();
+        check_host_sleep_flags(2, 2, 2, 2).unwrap();
+    }
 
     #[test]
     fn first_prefix_sample_includes_admissions_and_unchanged_counters_add_nothing() {

@@ -724,6 +724,8 @@ class HostConfig:
         memory_saver: ``--enable-memory-saver``: memory can be released.
         memory_regions: The regions this engine can release.
         backup_device_kv: The device preserves prefix pages across KV sleep.
+        release_host_cache_on_sleep: Clear local L2 before weight sleep.
+        release_snapshot_on_sleep: Check for live snapshots before weight sleep.
         allow_reload_forward: ``--allow-reload-forward``: the reload_forward control call is served.
         metrics_prometheus_dir: ``PROMETHEUS_MULTIPROC_DIR``, where the host
             writes its Prometheus series, when the Prometheus reporter is
@@ -818,6 +820,8 @@ class HostConfig:
     memory_saver: bool
     memory_regions: tuple[str, ...]
     backup_device_kv: bool
+    release_host_cache_on_sleep: bool
+    release_snapshot_on_sleep: bool
     allow_reload_forward: bool
     metrics_prometheus_dir: str | None
     metrics_relay_endpoint: str | None
@@ -2098,6 +2102,8 @@ class HostBootstrap:
                 memory_saver=server_args.enable_memory_saver,
                 memory_regions=tuple(regions),
                 backup_device_kv=server_args.backup_device_kv,
+                release_host_cache_on_sleep=server_args.release_host_cache_on_sleep,
+                release_snapshot_on_sleep=server_args.release_snapshot_on_sleep,
                 allow_reload_forward=server_args.allow_reload_forward,
                 metrics_prometheus_dir=(
                     os.environ["PROMETHEUS_MULTIPROC_DIR"]
@@ -2364,6 +2370,12 @@ def prepare_bootstrap(
         if requires_v3
         else memory_protocol.WEIGHT_UPDATE_PROTOCOL
     )
+    if server_args.release_snapshot_on_sleep:
+        # Protocol 4 does not guard a snapshot-only release.
+        minimum_protocol = memory_protocol.SNAPSHOT_SLEEP_PROTOCOL
+    elif server_args.release_host_cache_on_sleep:
+        # Older hosts drain L1 only and cannot authorize dropping Host pages.
+        minimum_protocol = memory_protocol.HOST_CACHE_SLEEP_PROTOCOL
     return requires_v3, functools.partial(
         _build_rank, connection, launch_args, minimum_protocol, requires_v3
     )

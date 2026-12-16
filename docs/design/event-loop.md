@@ -1209,6 +1209,17 @@ Other memory regions retain their local release semantics. Readiness is
 MIN-reduced over the replica and then attention DP
 before any release runs on the forward thread.
 
+With optional Host L2 sleep (protocol 4) or independent snapshot sleep
+(protocol 5), a weight release waits for running requests as usual. Once every
+rank has stopped admissions and drained its requests, outstanding Host copies
+and cache references share a 30-second deadline. A timeout on any rank cancels
+the release across the memory domain. All ranks must agree that the cache is
+clearable before any rank releases pages. Snapshot-only sleep keeps the L2
+index and data.
+After the device fence, Host pages are released before external weight backups
+allocate CPU memory. On wake, the adapter and external controllers restore
+weights first. Dispatch stays blocked until every rank has re-pinned its pages.
+
 Sampler state, cache-arena geometry, capture placeholders and forward metadata
 use the existing CPU-backed persistent-buffer regions. Their addresses and
 contents survive the `weights` release/resume lifecycle; KV payload bytes keep
