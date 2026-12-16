@@ -356,21 +356,50 @@ class AutoBackend(CommBackend):
 
     # ---- Token-aware ops ----
 
+    def _direct_token_rsag_state(self, tensor: torch.Tensor, group: Group, rows: int):
+        if (
+            current_platform().is_nvidia
+            and tensor.dtype == torch.bfloat16
+            and tensor.size(-1) % 8 == 0
+            and self.route(Collective.TOKEN_REDUCE_SCATTER, tensor, group)
+            is Route.MULTIMEM
+        ):
+            return self._rsag.token_state(group, tensor.size(-1), rows)
+        return None
+
+    def acquire_token_reduce_scatter_input(
+        self, like: torch.Tensor, group: Group
+    ) -> torch.Tensor | None:
+        state = self._direct_token_rsag_state(like, group, like.size(0))
+        return state.comm_buff[: like.size(0)] if state is not None else None
+
+    def token_add3_all_gather(
+        self,
+        tensor: torch.Tensor,
+        group: Group,
+        scattered_num_tokens: list[int],
+        addends: tuple[torch.Tensor, torch.Tensor],
+    ) -> torch.Tensor:
+        state = self._direct_token_rsag_state(tensor, group, sum(scattered_num_tokens))
+        if state is None:
+            return super().token_add3_all_gather(
+                tensor, group, scattered_num_tokens, addends
+            )
+        from tokenspeed_kernel.ops.communication.triton import nvidia_rsag_all_gather
+
+        return nvidia_rsag_all_gather(
+            state, tensor, token_list_in_group=scattered_num_tokens, addends=addends
+        )
+
     def token_all_gather(
         self,
         tensor: torch.Tensor,
         group: Group,
         scattered_num_tokens: list[int],
-        *,
-        safe: bool = True,
     ) -> torch.Tensor:
         if self.route(Collective.TOKEN_ALL_GATHER, tensor, group) is Route.MULTIMEM:
-            return self._rsag.token_all_gather(
-                tensor, group, scattered_num_tokens, safe=safe
-            )
-        return self._nccl.token_all_gather(
-            tensor, group, scattered_num_tokens, safe=safe
-        )
+            return self._rsag.token_all_gather(tensor, group, scattered_num_tokens)
+        return self._nccl.token_all_gather(tensor, group, scattered_num_tokens)
 
     def token_reduce_scatter(
         self,
