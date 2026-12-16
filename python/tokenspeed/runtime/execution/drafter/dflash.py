@@ -490,7 +490,7 @@ class DFlash(BaseDrafter):
             (max_bs,),
             self.draft_query_width,
             dtype=torch.int32,
-            pin_memory=self.device.type == "cuda",
+            pin_memory=self.device.type in ("cuda", "npu"),
         )
         self.block_offsets = torch.arange(
             self.draft_query_width, dtype=torch.int64, device=self.device

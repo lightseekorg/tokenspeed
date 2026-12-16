@@ -391,10 +391,10 @@ def _gather_candidates(
     BLOCK: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
 ):
-    if ENABLE_PDL:
-        tl.extra.cuda.gdc_wait()
     row = tl.program_id(0).to(tl.int64)
     col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
     offset = tl.load(Offsets + row * OFFSET_STRIDE + col, mask=col < TOPK, other=-1)
     end = WIDTH
     if Lengths is not None:
@@ -423,6 +423,8 @@ def _gather_candidates(
         tl.where(valid, score, -float("inf")),
         mask=col < TOPK,
     )
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 def candidate_topk_offsets(scores: torch.Tensor, topk: int) -> torch.Tensor:

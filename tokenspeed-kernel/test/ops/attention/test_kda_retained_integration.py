@@ -707,6 +707,11 @@ def test_batched_retained_commit_folds_ended_requests(
         state_dtype=state_dtype,
         contiguous_records=contiguous_records,
     )
+    # ROCm's profiler can miss the device activity of the first window a
+    # process opens; open a throwaway one so the measured window sees it.
+    with profile(activities=[ProfilerActivity.CUDA]):
+        torch.zeros(1, device="cuda")
+        torch.cuda.synchronize()
     torch.cuda.synchronize()
     with (
         _assert_cutedsl_dispatch(

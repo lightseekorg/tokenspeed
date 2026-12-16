@@ -82,7 +82,10 @@ from tokenspeed.runtime.layers.attention.backends.paged.dsa import (
     HistoryPrefillGroup,
     HistoryPrefillPlan,
 )
-from tokenspeed.runtime.layers.attention.dcp.comm import ValueProjection
+from tokenspeed.runtime.layers.attention.dcp.comm import (
+    ValueProjection,
+    gather_group_value_weight,
+)
 from tokenspeed.runtime.layers.attention.dcp.indexer import (
     DCPIndexMetadata,
     build_dcp_index_metadata,
@@ -569,7 +572,11 @@ class GlmDsaSparseAttentionMixin:
     ``group_value_weight`` (default None) holds every KVP rank's
     ``owned_decode_value_weight`` heads (``gather_group_value_weight``), set
     before graph capture where the group's decode value tail projects before
-    it merges.
+    it merges. ``group_value_streams`` (default off) is set with it where that
+    tail serves any row count (``streams_group_value_projection``): decode
+    then hands it the value projection with or without an owned top-k, and
+    the sparse prefill projects through it. A re-derived ``w_vc`` refreshes it
+    in place (``refresh_group_value_weight``).
     """
 
     index_query_fp8: bool = False
@@ -579,6 +586,7 @@ class GlmDsaSparseAttentionMixin:
     index_k_write_quantizes_query: bool = False
     index_k_write_rotates: bool = False
     group_value_weight: torch.Tensor | None = None
+    group_value_streams: bool = False
 
     def _scorer_index_query(
         self,
@@ -2144,6 +2152,14 @@ class GlmDsaSparseAttentionMixin:
         )
         if written_index_query is not None and not should_compute_indexer:
             raise RuntimeError("a written index query needs the layer's own top-k")
+        if should_compute_indexer:
+            placement = backend.cache_placement(self.attn_mqa)
+            if written_index_query is None:
+                # Resolve on main before the fork so the latent and index-K
+                # writers can read the same slots on different streams.
+                index_slots, index_mask = resolve_write_slots(
+                    out_cache_loc, placement, shared_topk
+                )
         decode_ctx = None
         if num_decode_tokens > 0:
             decode_ctx = replace(
@@ -2220,7 +2236,6 @@ class GlmDsaSparseAttentionMixin:
                 indexer_output = replace(
                     indexer_output, query=index_query, query_proj=None
                 )
-            placement = backend.cache_placement(self.attn_mqa)
             if written_index_query is not None:
                 if num_prefill_tokens > 0:
                     raise RuntimeError("a written index query needs a decode round")
@@ -2243,9 +2258,6 @@ class GlmDsaSparseAttentionMixin:
                 and num_prefill_tokens == 0
                 and placement is None
             ):
-                index_slots, index_mask = resolve_write_slots(
-                    out_cache_loc, placement, shared_topk
-                )
                 quantized = ctx.token_to_kv_pool.set_index_k_buffer_and_quantize_query(
                     self.attn_mqa.layer_id,
                     index_slots,
@@ -2263,12 +2275,6 @@ class GlmDsaSparseAttentionMixin:
                 and indexer_output.key_norm is not None
                 and ctx.token_to_kv_pool.index_k_format == "mxfp4"
             ):
-                # A decode round packs its mxfp4 index queries (and folds head
-                # weights) in the write's launch, which also makes the MLA
-                # prologue's absorption and write when unsharded and single-stream.
-                index_slots, index_mask = resolve_write_slots(
-                    out_cache_loc, placement, shared_topk
-                )
                 # Folding the MLA prologue into the index-K write saves one
                 # launch on a single stream, but when decode_topk_fork carries
                 # an aux stream it would serialize query absorption ahead of
@@ -2310,9 +2316,6 @@ class GlmDsaSparseAttentionMixin:
                 )
             elif indexer_output.key_rope is not None:
                 # The key LayerNorm and the key and query RoPE ride the write.
-                index_slots, index_mask = resolve_write_slots(
-                    out_cache_loc, placement, shared_topk
-                )
                 if (
                     self._quantizes_fp8_index_query()
                     and num_prefill_tokens == 0
@@ -2354,9 +2357,6 @@ class GlmDsaSparseAttentionMixin:
                         key_rope=None,
                     )
             else:
-                index_slots, index_mask = resolve_write_slots(
-                    out_cache_loc, placement, shared_topk
-                )
                 ctx.token_to_kv_pool.set_index_k_buffer(
                     self.attn_mqa.layer_id,
                     index_slots,
@@ -2552,6 +2552,25 @@ class GlmDsaSparseAttentionMixin:
                 out_cache_loc,
                 cache_num_tokens=q.shape[0] - 1,
             )
+        # The KVP group's value tail projects every source before it merges.
+        if self.group_value_streams and not self.head_tp_exchanges(ctx):
+            return ctx.attn_backend.forward_sparse_prefill(
+                q=Q,
+                layer=self.attn_mqa,
+                token_to_kv_pool=ctx.token_to_kv_pool,
+                kv_seq_lens=prefill_topk.kv_seq_lens,
+                topk_slots=prefill_topk.topk_slots,
+                topk_lens=prefill_topk.topk_lens,
+                max_seq_len=prefill_topk.max_seq_len,
+                value_projection=ValueProjection(
+                    weight=self.owned_decode_value_weight(),
+                    gate=output_gate,
+                    out=output,
+                    group_weight=self.group_value_weight,
+                    fp8_out=None if output_fp8 is None else output_fp8.codes,
+                    fp8_scales_out=None if output_fp8 is None else output_fp8.scales,
+                ),
+            )
         # The host's sparse core + value projection (``mla_project_value``
         # is this bmm on NVIDIA; the gluon kernel elsewhere).
         return self.sparse_prefill_attn_v_proj(
@@ -2620,6 +2639,8 @@ class GlmDsaSparseAttentionMixin:
         value_weight = self.owned_decode_value_weight()
         if value_weight is not None and not (
             topk_owned
+            # The KVP group's value tail projects every source before it merges.
+            or self.group_value_streams
             or (
                 topk_indices is not None
                 and ctx.attn_backend.projects_decode_values(
@@ -2669,6 +2690,16 @@ class GlmDsaSparseAttentionMixin:
         values project after it.
         """
         return None
+
+    def refresh_group_value_weight(self) -> None:
+        """Re-gather ``group_value_weight`` in place, where captured graphs
+        read it, from a re-derived ``owned_decode_value_weight()``. Collective
+        over the KVP group."""
+        gather_group_value_weight(
+            self.owned_decode_value_weight(),
+            tuple(self.mapping.attn.kvp_group),
+            self.group_value_weight,
+        )
 
     def dcp_gather_projects_query(
         self, q_norm: torch.Tensor, ctx: ForwardContext

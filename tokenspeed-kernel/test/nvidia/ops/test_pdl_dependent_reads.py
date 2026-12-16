@@ -93,6 +93,7 @@ from tokenspeed_kernel.ops.kvcache.triton import (
     index_k_layernorm_scatter,
     quantize_index_k_rows,
 )
+from tokenspeed_kernel.ops.kvcache.triton_cache_placement import virtual_slots_to_local
 from tokenspeed_kernel.ops.moe._deep_gemm.mega_moe_stage import (
     stage_mxfp4_mega_moe_inputs,
 )
@@ -841,6 +842,17 @@ def _case_dsa_prefill_logits_fp8():
     return real, run
 
 
+def _case_dsa_virtual_slots():
+    slots = torch.arange(4096, device=DEVICE, dtype=torch.int32)
+
+    def run(source):
+        return virtual_slots_to_local(
+            source, rows_per_page=64, virtual_block_count=64, degree=4, rank=2
+        )
+
+    return slots, run
+
+
 def _case_dsa_compact_index_pages_bounded():
     torch.manual_seed(211)
     rows, cols, out_cols, page_size = 8, 16, 8, 64
@@ -1372,6 +1384,7 @@ _CASES = {
     "dsa_combine_topk_weights": _case_dsa_combine_topk_weights,
     "dsa_decode_topk_fp8": _case_dsa_decode_topk_fp8,
     "dsa_prefill_logits_fp8": _case_dsa_prefill_logits_fp8,
+    "dsa_virtual_slots": _case_dsa_virtual_slots,
     "dsa_compact_index_pages_bounded": _case_dsa_compact_index_pages_bounded,
     "dsa_mask_index_scores": _case_dsa_mask_index_scores,
     "dsa_gather_index_candidates": _case_dsa_gather_index_candidates,

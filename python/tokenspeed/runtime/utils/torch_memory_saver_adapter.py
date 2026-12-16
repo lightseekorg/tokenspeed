@@ -210,10 +210,15 @@ if not (
         import torch_memory_saver
 
         _primary_memory_saver = torch_memory_saver.TorchMemorySaver()
-        # A separate CUDA MemPool prevents allocator block reuse from mixing
-        # discardable weights/KV with persistent runtime buffers that must survive sleep.
+        # Separate CUDA/ROCm MemPools prevent allocator block reuse from mixing
+        # discardable weights/KV with persistent runtime buffers that must
+        # survive sleep. `kv_persistent_buffers` mirrors `persistent_buffers`
+        # on the `kv_cache` lifecycle so weights-only sleep keeps those buffers
+        # mapped while isolating them from discardable KV segments on single-pool
+        # backends (ROCm).
         _buffer_memory_savers = {
-            "persistent_buffers": torch_memory_saver.TorchMemorySaver()
+            "persistent_buffers": torch_memory_saver.TorchMemorySaver(),
+            "kv_persistent_buffers": torch_memory_saver.TorchMemorySaver(),
         }
     except ImportError:
         pass
@@ -320,6 +325,15 @@ class TorchMemorySaverAdapter(ABC):
         """
         raise NotImplementedError
 
+    def kv_persistent_region(self):
+        """Allocate CPU-backed buffers bound to the ``kv_cache`` lifecycle.
+
+        Stays mapped during weights-only sleep (keeping L2 cache copies and
+        signal tables usable) and is backed up and unmapped during ``kv_cache``
+        or full sleep, isolated from discardable KV/weight allocator pools.
+        """
+        raise NotImplementedError
+
     def cuda_graph(self, graph, *, pool, stream, tag: str):
         """Capture context for ``graph``: ``torch.cuda.graph`` whose private
         memory pool, when the saver is enabled, lands in the pausable region
@@ -382,6 +396,23 @@ class _TorchMemorySaverAdapterReal(TorchMemorySaverAdapter):
             with (
                 _non_expandable_allocation(),
                 pool.region(tag="weights", enable_cpu_backup=True),
+            ):
+                yield
+        finally:
+            _active_buffer_pool.reset(token)
+
+    @contextmanager
+    def kv_persistent_region(self):
+        """Allocate KV-lifecycle persistent buffers in an isolated saver pool."""
+        pool = _buffer_memory_savers["kv_persistent_buffers"]
+        if _active_buffer_pool.get() is pool:
+            yield
+            return
+        token = _active_buffer_pool.set(pool)
+        try:
+            with (
+                _non_expandable_allocation(),
+                pool.region(tag="kv_cache", enable_cpu_backup=True),
             ):
                 yield
         finally:
@@ -487,6 +518,10 @@ class _TorchMemorySaverAdapterNoop(TorchMemorySaverAdapter):
         """Validate the owner name while leaving its allocations unmanaged."""
         if name not in _NAMED_REGION_POOLS:
             raise KeyError(name)
+        yield
+
+    @contextmanager
+    def kv_persistent_region(self):
         yield
 
     @contextmanager

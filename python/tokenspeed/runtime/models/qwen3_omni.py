@@ -45,15 +45,7 @@ from tokenspeed.runtime.multimodal.embedder import (
     EncoderSpec,
     MultimodalEmbedder,
 )
-from tokenspeed.runtime.multimodal.encoder_cudagraph import (
-    EncoderForwardStepRunner,
-    VisionEncoderCudaGraphAdapter,
-)
-from tokenspeed.runtime.multimodal.inputs import (
-    Modality,
-    MultimodalDataItem,
-)
-from tokenspeed.runtime.utils.env import envs
+from tokenspeed.runtime.multimodal.inputs import Modality
 
 
 def _get_thinker_config(config):
@@ -169,8 +161,8 @@ class Qwen3OmniMoeForConditionalGeneration(Qwen3MoeForCausalLM):
         self.num_deepstack_embeddings = len(self.deepstack_visual_indexes)
 
         # Encoder callables can be replaced by CUDA graph wrappers at runtime.
-        self.image_encoder = self.get_image_feature
-        self.video_encoder = self.get_video_feature
+        self.image_encoder = self.visual.encode
+        self.video_encoder = self.visual.encode
         self.audio_encoder = self.audio_tower.encode
 
     def separate_deepstack_embeds(
@@ -184,43 +176,6 @@ class Qwen3OmniMoeForConditionalGeneration(Qwen3MoeForCausalLM):
             )
         split = self.config.hidden_size
         return embedding[:, :split], embedding[:, split:]
-
-    def pre_encode(
-        self, items: list[MultimodalDataItem]
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        pixel_values = torch.cat([item.feature for item in items], dim=0).type(
-            self.visual.dtype
-        )
-        grid = torch.cat(
-            [
-                (
-                    item.video_grid_thw
-                    if item.modality == Modality.VIDEO
-                    else item.image_grid_thw
-                )
-                for item in items
-            ],
-            dim=0,
-        )
-        if pixel_values.dim() != 2 or grid.dim() != 2:
-            raise ValueError("Qwen3-Omni vision features require 2-D patches and grids")
-        return self.visual.prepare_patch_embed(pixel_values, grid), grid
-
-    def post_encode(
-        self, encoder_outs: list[torch.Tensor], grid: torch.Tensor
-    ) -> torch.Tensor:
-        del grid
-        return torch.cat(encoder_outs, dim=0)
-
-    def get_image_feature(self, items: list[MultimodalDataItem]) -> torch.Tensor:
-        tokens, grid = self.pre_encode(items)
-        output = self.visual.forward_blocks(tokens, self.visual.prepare_metadata(grid))
-        return self.post_encode([output], grid)
-
-    def get_video_feature(self, items: list[MultimodalDataItem]) -> torch.Tensor:
-        tokens, grid = self.pre_encode(items)
-        output = self.visual.forward_blocks(tokens, self.visual.prepare_metadata(grid))
-        return self.post_encode([output], grid)
 
     def get_multimodal_encoder_specs(self) -> dict[Modality, EncoderSpec]:
         specs = {}
@@ -242,46 +197,8 @@ class Qwen3OmniMoeForConditionalGeneration(Qwen3MoeForCausalLM):
             )
         return specs
 
-    def _build_encoder_cudagraph_wrapper(
-        self,
-        mapping: Mapping,
-        *,
-        max_metadata_sequences_per_batch: int | None = None,
-        metadata_sequence_budget_from_encoder_output_budget: bool = False,
-    ) -> EncoderForwardStepRunner:
-        adapter = VisionEncoderCudaGraphAdapter(
-            tower=self.visual,
-            pre_encode=self.pre_encode,
-            post_encode=self.post_encode,
-            out_div=self.visual.spatial_merge_size**2,
-            merge=self.visual.spatial_merge_size,
-            input_feature_shape=(1, self.visual.hidden_size),
-            modality_name="vision",
-            capture_tp_size=mapping.vision.tp_size,
-            capture_tp_group=mapping.vision.tp_group,
-        )
-        return EncoderForwardStepRunner(
-            adapter=adapter,
-            budget_range=(64, 4096),
-            max_metadata_sequences_per_batch=max_metadata_sequences_per_batch,
-            metadata_sequence_budget_from_encoder_output_budget=(
-                metadata_sequence_budget_from_encoder_output_budget
-            ),
-        )
-
     def make_encoder_cudagraph_wrappers(self, mapping: Mapping) -> dict:
-        max_video_sequences = (
-            envs.TOKENSPEED_MM_VIDEO_ENCODER_CUDA_GRAPH_MAX_SEQUENCES_PER_BATCH.get()
-        )
-        if max_video_sequences is not None:
-            max_video_sequences = max(1, max_video_sequences)
-        shared = self._build_encoder_cudagraph_wrapper(
-            mapping,
-            max_metadata_sequences_per_batch=max_video_sequences,
-            metadata_sequence_budget_from_encoder_output_budget=(
-                max_video_sequences is None
-            ),
-        )
+        shared = self.visual.make_encoder_cudagraph_wrapper(mapping)
         return {"image_encoder": shared, "video_encoder": shared}
 
     @override

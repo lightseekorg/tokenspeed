@@ -24,27 +24,15 @@ Provides Marlin helper ops for GPTQ repacking.
 """
 
 import functools
-from pathlib import Path
 
 import torch
-
-
-def _objs_dir() -> Path:
-    return Path(__file__).resolve().parent / "objs"
+from tokenspeed_kernel.thirdparty.cuda._prebuilt import load_prebuilt_library
 
 
 @functools.cache
 def _load_marlin_module():
     """Load the pre-compiled marlin shared library via TVM FFI."""
-    import tvm_ffi
-
-    so_path = _objs_dir() / "marlin" / "marlin.so"
-    if not so_path.exists():
-        raise RuntimeError(
-            f"tokenspeed_kernel marlin library not found at {so_path}. "
-            "Run `pip install -e tokenspeed_kernel/python/` to build."
-        )
-    return tvm_ffi.load_module(str(so_path))
+    return load_prebuilt_library("marlin")
 
 
 def gptq_marlin_repack(

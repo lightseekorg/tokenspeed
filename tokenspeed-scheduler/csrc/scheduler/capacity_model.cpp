@@ -37,7 +37,7 @@ namespace {
 
 std::int64_t ceilDiv(std::int64_t value, std::int64_t divisor) {
     _assert(value >= 0 && divisor > 0, "ceilDiv requires non-negative value and positive divisor");
-    return (value + divisor - 1) / divisor;
+    return CeilDiv(value, divisor);
 }
 
 // A State group's steady-state working set: one live block per request.
