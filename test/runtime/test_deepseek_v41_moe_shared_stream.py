@@ -23,8 +23,8 @@
 Under Gluon Petit the shared expert is issued on the auxiliary stream before
 Petit in every forward, eager and captured (HIP graphs included), and main
 joins it before the routed + shared sum. Other backends fork only under
-capture, after the routed experts, and a HIP capture keeps that branch on the
-capturing stream.
+capture and issue the shared expert after the routed experts; in a ROCm capture
+their fork opens before the router.
 
 The MoE layer, its ``StreamFork``, the streams, events and graphs are real. The
 router, routed experts and shared expert stand in for kernels and weights;
@@ -190,15 +190,14 @@ def test_petit_issues_the_shared_expert_on_aux_before_petit(monkeypatch, capture
 
 
 @pytest.mark.parametrize("captured", [False, True], ids=["eager", "graph"])
-def test_other_backends_fork_after_the_routed_experts_under_cuda_capture(
+def test_other_backends_fork_after_the_routed_experts_under_capture(
     monkeypatch, captured
 ):
     trace, aux = _Trace(), torch.cuda.Stream()
     moe = _moe(monkeypatch, MoeBackend.TRITON, trace, aux)
     main, hidden_states, out = _run(moe, monkeypatch, captured)
-    forked = captured and torch.version.hip is None
     assert trace.order() == ["routed", "shared"]
-    assert trace.stream_of("shared") == (aux if forked else main)
+    assert trace.stream_of("shared") == (aux if captured else main)
     assert trace.stream_of("routed") == main
     torch.testing.assert_close(out, (hidden_states + 1) + (hidden_states + 3))
 
