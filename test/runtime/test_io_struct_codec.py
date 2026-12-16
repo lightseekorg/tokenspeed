@@ -243,6 +243,13 @@ def _mm_request(feature: "torch.Tensor") -> TokenizedGenerateReqInput:
     )
 
 
+def _wire_image_feature(raw):
+    # The request tag comes before the fields. New tail fields can move the
+    # multimodal slot relative to the end of the array.
+    index = TokenizedGenerateReqInput.__struct_fields__.index("multimodal_inputs") + 1
+    return raw[index][0][0][4]
+
+
 def test_small_tensor_is_inlined_as_raw_view_ext():
     req = _mm_request(torch.arange(4, dtype=torch.float32))
     frames = MsgpackEncoder().encode(req)
@@ -250,9 +257,7 @@ def test_small_tensor_is_inlined_as_raw_view_ext():
 
     # The tensor slot is (dtype, shape, Ext(CUSTOM_TYPE_RAW_VIEW, bytes)).
     raw = msgspec.msgpack.decode(frames[0], ext_hook=lambda code, data: (code, data))
-    mm = raw[-3]  # multimodal_inputs (then validation_error, data_parallel_rank)
-    feature_slot = mm[0][0][4]
-    dtype, shape, data = feature_slot
+    dtype, shape, data = _wire_image_feature(raw)
     assert dtype == "float32"
     assert shape == [4]
     assert data[0] == CUSTOM_TYPE_RAW_VIEW
@@ -266,7 +271,7 @@ def test_large_tensor_rides_out_of_band_aux_frame():
     assert len(frames) == 2  # primary + one aux frame for the 2 KiB tensor
 
     raw = msgspec.msgpack.decode(frames[0], ext_hook=lambda code, data: (code, data))
-    dtype, shape, data = raw[-3][0][0][4]
+    dtype, shape, data = _wire_image_feature(raw)
     assert dtype == "bfloat16"
     assert shape == [4, 256]
     assert data == 1  # one-based aux frame index (frame 0 = primary buffer)

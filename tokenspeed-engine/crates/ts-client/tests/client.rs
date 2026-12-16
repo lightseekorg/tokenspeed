@@ -100,6 +100,65 @@ fn tokens(chunks: &[OutputChunk]) -> Vec<i32> {
 }
 
 #[tokio::test]
+async fn measured_add_counts_the_actual_frames_and_skips_unsubmitted_requests() {
+    let (client, mut engines) = connect(1, Routing::Aggregated(LoadBalance::RoundRobin)).await;
+    let mut req = request("measured", None);
+    req.input_ids = Some(vec![10; 4096]);
+    let expected = EngineRequest::Add(Box::new(req.clone())).to_frames();
+    let mut observed = None;
+    let stream = client
+        .generate_observed(req.clone(), |stats| observed = Some(stats))
+        .await
+        .unwrap();
+    let stats = observed.unwrap();
+    assert_eq!(stats.outcome, ts_client::AddOutcome::Sent);
+    assert_eq!(stats.bytes, expected.iter().map(|b| b.len()).sum::<usize>());
+    assert!(matches!(engines[0].next_received().await, EngineRequest::Add(sent) if *sent == req));
+    let duplicate = client
+        .generate_observed(req, |_| panic!("duplicate did not send"))
+        .await;
+    assert!(matches!(duplicate, Err(Error::DuplicateRequestId(_))));
+    drop(stream);
+}
+
+#[tokio::test]
+async fn interrupted_and_timed_out_adds_report_distinct_outcomes_and_release_registration() {
+    use std::{
+        future::{poll_fn, Future},
+        task::Poll,
+    };
+    use ts_client::AddOutcome;
+
+    for cancel in [true, false] {
+        let address = ipc_address("blocked-add");
+        let mut cfg = config(&address, 1, Routing::Aggregated(LoadBalance::RoundRobin));
+        cfg.send_timeout = Duration::from_millis(100);
+        let listener = ClientListener::bind(cfg).await.unwrap();
+        let _engine = common::start_as(&address, 0, 0, 1, Role::BlockedScheduler);
+        let client = listener.accept().await.unwrap();
+
+        // Exceed the socket buffer so that the first poll reaches a pending send.
+        let mut req = request("blocked", None);
+        req.input_ids = Some(vec![i32::MAX; 1_000_000]);
+        let mut observed = None;
+        let mut send = Box::pin(client.generate_observed(req, |sample| observed = Some(sample)));
+        assert!(poll_fn(|cx| Poll::Ready(send.as_mut().poll(cx)))
+            .await
+            .is_pending());
+        assert_eq!(client.in_flight(), [1]);
+        let expected = if cancel {
+            drop(send);
+            AddOutcome::Cancelled
+        } else {
+            assert!(matches!(send.await, Err(Error::SendTimeout { .. })));
+            AddOutcome::Failed
+        };
+        assert_eq!(observed.unwrap().outcome, expected);
+        assert_eq!(client.in_flight(), [0]);
+    }
+}
+
+#[tokio::test]
 async fn streams_tokens_until_finished() {
     let (client, _engines) = connect(1, Routing::Aggregated(LoadBalance::RoundRobin)).await;
     assert_eq!(client.engines()[0].ready.max_model_len, 4096);

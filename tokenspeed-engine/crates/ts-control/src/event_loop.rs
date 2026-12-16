@@ -847,7 +847,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         let mut outputs: Vec<StreamedOutput> = Vec::new();
         let mut released: Vec<String> = Vec::new();
 
-        let received = if self.owns_frontend() {
+        let mut received = if self.owns_frontend() {
             let wait = (submitted.is_empty() && self.idle() && self.dp_idle).then_some(IDLE_WAIT);
             let _span = profile::span("Frontend::receive");
             let mut received = submitted;
@@ -863,6 +863,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         // Nothing reaches a rank whose frontend is gone: it stops as on a
         // stop request, so every rank stops after this round.
         let stop_requested = stop_requested || self.frontend.closed();
+        // Only the frontend rank has messages here. Relay the same names
+        // or the same refusal to every member before any reader attaches.
+        let claims = crate::image_shm::claim_images(&mut received);
         let storage_report = self
             .l3
             .as_ref()
@@ -879,7 +882,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         // First at the head: the holder's changes since the last round, as
         // its replica agreed on them, then the landings' progress.
         busy |= self.peer_round(&peer_reports)?;
-        self.admit(messages, &mut outputs, &mut released)?;
+        self.admit(messages, claims, &mut outputs, &mut released)?;
         self.apply_pause_transitions(&mut outputs, &mut released)?;
         self.drain_grammar_queue(&mut outputs, &mut released)?;
         self.drain_staged(&mut outputs, &mut released)?;
@@ -3234,13 +3237,14 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
     fn admit(
         &mut self,
         received: Vec<EngineRequest>,
+        mut claims: crate::image_shm::Claims,
         outputs: &mut Vec<StreamedOutput>,
         released: &mut Vec<String>,
     ) -> Result<(), LoopError> {
         let _span = profile::span("EventLoop::admit");
         let mut admissions = Vec::new();
         let mut seen = HashSet::new();
-        for message in received {
+        for (index, message) in received.into_iter().enumerate() {
             match message {
                 EngineRequest::Abort(rids) => {
                     for rid in rids {
@@ -3278,6 +3282,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                     }
                     match ingress::admit(*request, &self.config.limits) {
                         Some(Admitted::Run(mut admission)) => {
+                            admission.image_shm = claims.remove(&index);
                             if self.scheduler.request_token_size(&admission.rid) >= 0 {
                                 // Final output precedes scheduler retirement.
                                 // No old output state remains, so this refusal

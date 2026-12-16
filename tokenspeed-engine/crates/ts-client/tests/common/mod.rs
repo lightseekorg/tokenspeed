@@ -113,6 +113,8 @@ pub fn start(handshake_address: &str, index: u16, dp_rank: i64, dp_size: i64) ->
 pub enum Role {
     /// A scheduler, which takes add, abort and control requests.
     Scheduler,
+    /// Register as a scheduler and leave the input socket unread.
+    BlockedScheduler,
     /// An EPD encode server, which takes encode requests only.
     Encoder,
 }
@@ -183,7 +185,7 @@ async fn run(
         ..Default::default()
     };
     match role {
-        Role::Scheduler => registration.declare_scheduler(),
+        Role::Scheduler | Role::BlockedScheduler => registration.declare_scheduler(),
         Role::Encoder => registration.declare_encoder(),
     }
     input
@@ -192,6 +194,10 @@ async fn run(
         .unwrap();
     let mut output = PushSocket::new();
     output.connect(&init.addresses.outputs[0]).await.unwrap();
+
+    if role == Role::BlockedScheduler {
+        std::future::pending::<()>().await;
+    }
 
     let mut running: HashSet<String> = HashSet::new();
     loop {
