@@ -82,7 +82,10 @@ def test_row_counts_reuse_one_kernel_and_reach_the_last_row():
     """
     top_ks = torch.full((3000,), _DISABLED, dtype=torch.int32, device="cuda")
     top_ps = torch.ones(3000, device="cuda")
-    _flag(top_ks, top_ps, include_greedy=False)
+    # ``include_greedy`` is compile-time; warm both kernels so the check
+    # below measures only row-count changes.
+    for include_greedy in (False, True):
+        _flag(top_ks, top_ps, include_greedy=include_greedy)
     with assert_no_triton_compile(_topk_topp_filters_any):
         for rows in (0, 1, 17, 1024, 3000):
             assert not _flag(top_ks[:rows], top_ps[:rows], include_greedy=True)

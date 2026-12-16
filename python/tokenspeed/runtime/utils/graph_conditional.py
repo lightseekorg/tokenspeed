@@ -22,9 +22,29 @@
 
 from __future__ import annotations
 
+import functools
 from collections.abc import Callable
 
 import torch
+
+
+@functools.cache
+def conditional_capture_supported() -> bool:
+    """Return whether stream captures may hold conditional nodes.
+
+    HIP graphs have no conditional nodes in the supported PyTorch builds, and
+    PyTorch rejects them while the caching allocator reuses blocks across
+    captured streams (``graph_capture_record_stream_reuse``). The allocator
+    settings are read once, at the first call, which the eager warm-up
+    before each capture makes.
+
+    Returns:
+        Whether ``replay_if`` captures its body into a conditional node.
+    """
+    if torch.version.hip is not None:
+        return False
+    settings = torch.cuda.memory._snapshot().get("allocator_settings", {})
+    return not settings.get("graph_capture_record_stream_reuse", False)
 
 
 def replay_if(flag: torch.Tensor, body: Callable[[], object]) -> None:
@@ -32,18 +52,22 @@ def replay_if(flag: torch.Tensor, body: Callable[[], object]) -> None:
 
     During stream capture, ``body`` is captured into a conditional IF node
     gated by ``flag``, so a replay whose flag is false launches none of its
-    kernels. Outside capture ``body`` always runs. ``body`` must therefore
-    leave every tensor bitwise unchanged whenever ``flag`` is false: skipping
-    it is an optimization, never a change of result. It must not allocate
-    memory either, and a kernel library inside it that forks a side stream
-    must reserve that stream for conditional bodies.
+    kernels. Outside capture ``body`` always runs, and so does a capture that
+    cannot hold conditional nodes (see ``conditional_capture_supported``).
+    ``body`` must therefore leave every tensor bitwise unchanged whenever
+    ``flag`` is false: skipping it is an optimization, never a change of
+    result. It must not allocate memory either, and a kernel library inside
+    it that forks a side stream must reserve that stream for conditional
+    bodies.
 
     Args:
         flag: 0-dim bool CUDA tensor that the current stream writes before
             this call; graph replay reads it when it reaches the node.
         body: The skippable work. Its return value is discarded.
     """
-    if not torch.cuda.is_current_stream_capturing():
+    if not (
+        conditional_capture_supported() and torch.cuda.is_current_stream_capturing()
+    ):
         body()
         return
     graph = torch.cuda.CUDAGraph.get_currently_capturing_graph()
