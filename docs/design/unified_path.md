@@ -2205,7 +2205,17 @@ DFlash and DSpark retain the target's head shards across attention-DP ranks.
 Their shared head projection gathers the group's request rows; greedy
 proposals select across vocabulary shards, while sampled proposals return
 full logits to their owning ranks. DSpark adds its Markov walk after projection;
-DFlash selects each proposal independently. Eager idle ranks join the same collectives.
+DFlash selects each proposal independently. In the bitwise envelope, greedy
+DFlash uses the target's planned projection on each full padded shard, excludes
+padding from the local argmax and exchanges only the winners. This also applies
+to the initial candidates produced by a disaggregated prefill worker, which
+does not run speculative verification. Eager idle ranks join the same collectives.
+
+When a caller supplies `base_logits`, `_greedy_argmax_vocab_parallel` skips
+the planned projection. If the shard also contains added tokens, the helper
+projects them with a separate matrix multiply. The batch-invariance guarantee
+for greedy DFlash does not cover those added logits.
+
 The target and drafter keep the same head storage, so no additional full head
 is retained when cache capacity is profiled. Persistent head-group walk and
 gather scratch use the memory saver's workspace region.
