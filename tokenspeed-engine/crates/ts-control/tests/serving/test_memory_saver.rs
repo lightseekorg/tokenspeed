@@ -63,6 +63,67 @@ async fn host_prefixes_survive_kv_pause_but_not_opted_in_weight_sleep() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn host_sleep_times_out_a_stalled_write_back_and_can_retry() {
+    for (l2, snapshot) in [(true, false), (false, true), (true, true)] {
+        let engine = start_ranks_with(
+            Layout::Tp(2),
+            1,
+            Tiers::HostL2,
+            Setup {
+                replica_memory_transitions: true,
+                release_host_cache_on_sleep: l2,
+                release_snapshot_on_sleep: snapshot,
+                held_cache_acks: true,
+                local_clear_drain_timeout: Some(Duration::from_millis(100)),
+                ..Setup::default()
+            },
+        )
+        .await;
+        run(&engine.client, request("warm", 65, budget(2))).await;
+        // The request has retired. Only the second rank's Host store is held.
+        engine.ranks[0].ack_gate.open();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while engine.cache_ops(CacheOpKind::WriteBack) == 0
+                || engine.ranks[0].acknowledged.lock().unwrap().is_empty()
+                || engine.released_on(1).is_empty()
+            {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the Host store did not start");
+        let replies = tokio::time::timeout(
+            Duration::from_secs(3),
+            engine
+                .client
+                .control(memory_request(true, None, Some("stalled"))),
+        )
+        .await
+        .expect("missing Host acknowledgment blocked release")
+        .unwrap();
+        assert!(
+            matches!(&replies[..], [ControlOutput::ReleaseMemoryOccupation(reply)]
+            if !reply.success && reply.message.contains("Host cache did not drain"))
+        );
+        assert!(engine.ranks[1].acknowledged.lock().unwrap().is_empty());
+        for rank in &engine.ranks {
+            assert!(rank.device_ops.lock().unwrap().is_empty());
+        }
+        engine.ranks[1].ack_gate.open();
+        let probe = run(&engine.client, request("probe", 65, budget(2))).await;
+        assert_eq!(probe.last().unwrap().cached_tokens, 64);
+        assert_eq!(
+            control(&engine, memory_request(true, None, Some("retry"))).await,
+            [("ReleaseMemoryOccupationReqOutput", true)]
+        );
+        assert_eq!(
+            control(&engine, memory_request(false, None, Some("wake"))).await,
+            [("ResumeMemoryOccupationReqOutput", true)]
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn only_a_backed_up_arena_keeps_its_prefix_after_independent_kv_wake() {
     for backup_device_kv in [false, true] {
         let engine = start_ranks_with(

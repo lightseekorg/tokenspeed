@@ -2842,8 +2842,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             // A cache flush may yield to finish_drain below. Withdraw the
             // active drain and the entire observed queue on every rank first.
             let reason = "memory operation cancelled before device execution";
-            self.controls.cancel_memory_release(reason);
-            self.cancel_memory_drain();
+            self.cancel_memory_drain(reason);
             self.refuse_queued_memory(self.memory_calls.len(), reason);
         }
         let flushed = if want_flush {
@@ -3002,7 +3001,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         Ok(false)
     }
 
-    fn cancel_memory_drain(&mut self) {
+    fn cancel_memory_drain(&mut self, reason: &str) {
         self.host_release_deadline = None;
         if self.peer_release_deadline.take().is_some() {
             self.peer
@@ -3010,6 +3009,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 .expect("memory peer")
                 .cancel_memory_drain();
         }
+        self.controls.cancel_memory_release(reason);
     }
 
     fn restore_peer_registration(&mut self) -> Result<(), LoopError> {
@@ -3658,6 +3658,11 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 self.controls.drain(),
                 Some(Drain::Release(tags)) if tags.iter().any(|tag| tag == "nccl")
             );
+        let checks_host = self.config.controls.sleeps_host_pages()
+            && matches!(
+                self.controls.drain(),
+                Some(Drain::Release(tags)) if tags.iter().any(|tag| tag == "weights")
+            );
         // Every rank joins, even without a local drain. An idle but unpaused
         // peer may admit work next round and still needs our idle forwards.
         let all_paused = if release_pending {
@@ -3675,7 +3680,31 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 && !self.controls.weights_busy()
                 && self.transfers_idle()
                 && self.cache_ops.open() == 0;
-            if self.config.controls.replica_memory_transitions {
+            if checks_host {
+                // Start the cache budget after the last request, even if a
+                // write-back still holds pages. Vote on all three conditions
+                // together so a timeout on one rank cancels the whole release.
+                let in_time = self
+                    .host_release_deadline
+                    .is_none_or(|t| Instant::now() < t);
+                let (mesh, domain) = self.ranks.memory_domain();
+                let votes = mesh.all_reduce(
+                    domain,
+                    &[i64::from(drained), i64::from(ready), i64::from(in_time)],
+                    Reduce::Min,
+                )?;
+                if votes[2] == 0 {
+                    self.cancel_memory_drain(
+                        "KV and Host cache did not drain before the timeout; Host remains mapped",
+                    );
+                    return Ok(());
+                }
+                if votes[0] != 0 && self.host_release_deadline.is_none() {
+                    self.host_release_deadline =
+                        Some(Instant::now() + self.local_clear_drain_timeout);
+                }
+                votes[1] != 0
+            } else if self.config.controls.replica_memory_transitions {
                 self.memory_all(ready)?
             } else {
                 self.converge(ready)?
@@ -3685,8 +3714,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         };
         if let Some(deadline) = self.peer_release_deadline {
             if !self.memory_all(Instant::now() < deadline)? {
-                self.cancel_memory_drain();
-                self.controls.cancel_memory_release(
+                self.cancel_memory_drain(
                     "KV and peer cache did not drain before the timeout; KV remains mapped",
                 );
                 return Ok(());
@@ -3723,8 +3751,6 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             // flush those entries before the first parameter write, even if KV sleeps.
             // Both pools must be free of live snapshot references. Sleeping only
             // the snapshot pool preserves the L2 index and its prefix hits.
-            let checks_host =
-                self.config.controls.sleeps_host_pages() && tags.iter().any(|tag| tag == "weights");
             let clears_host = checks_host && self.config.controls.release_host_cache_on_sleep;
             let clears_kv = clears_host
                 || (!self.config.controls.backup_device_kv
@@ -3733,23 +3759,8 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 // Weight and cache prerequisites may have changed while draining.
                 let tags = tags.clone();
                 if let Some(reason) = self.memory_transition_refusal(&tags, true)? {
-                    self.cancel_memory_drain();
-                    self.controls.cancel_memory_release(&reason);
+                    self.cancel_memory_drain(&reason);
                     return Ok(());
-                }
-                // Running requests drain like a normal wait pause. Only bound
-                // the subsequent wait for cache pins to clear on every rank.
-                if checks_host {
-                    let deadline = *self
-                        .host_release_deadline
-                        .get_or_insert_with(|| Instant::now() + MEMORY_CALL_TIMEOUT);
-                    if !self.memory_all(Instant::now() < deadline)? {
-                        self.cancel_memory_drain();
-                        self.controls.cancel_memory_release(
-                            "KV and Host cache did not drain before the timeout; Host remains mapped",
-                        );
-                        return Ok(());
-                    }
                 }
                 if checks_host || clears_kv {
                     let ready = if checks_host {
@@ -3771,7 +3782,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                         let message = result
                             .err()
                             .unwrap_or_else(|| "peer unregister failed on another rank".into());
-                        self.controls.cancel_memory_release(&message);
+                        self.cancel_memory_drain(&message);
                         return Ok(());
                     }
                     self.controls.hold_dispatch_after_memory_resume();
