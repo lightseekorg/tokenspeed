@@ -219,26 +219,32 @@ class DeepseekV4TopK(TopK):
         return StandardTopKOutput(topk_weights, topk_ids, router_logits)
 
 
-def _takes_shared_rows(out: torch.Tensor | None, rows: torch.Tensor) -> bool:
+def _takes_shared_rows(out: torch.Tensor | None, *inputs: torch.Tensor) -> bool:
     """Whether the shared expert can write its rows into out first.
 
     The routed kernel's BF16 output and the shared expert's down projection
-    need a contiguous destination, and out must not overlap the rows both
-    experts read, since the routed rows can land before the shared expert runs.
+    need a contiguous destination, and out must overlap none of the experts'
+    inputs (the rows, and the shared expert's FP8 codes and scales), since the
+    routed rows can land before the shared expert reads them.
     """
     if out is None or out.dtype != torch.bfloat16 or not out.is_contiguous():
         return False
     out_start, out_end = _byte_span(out)
-    rows_start, rows_end = _byte_span(rows)
-    return out_end <= rows_start or rows_end <= out_start
+    for tensor in inputs:
+        start, end = _byte_span(tensor)
+        if start < out_end and out_start < end:
+            return False
+    return True
 
 
 def _byte_span(tensor: torch.Tensor) -> tuple[int, int]:
-    """The device byte range a non-empty strided tensor covers."""
+    """The device byte range a strided tensor covers; empty for no elements."""
+    start = tensor.data_ptr()
+    if tensor.numel() == 0:
+        return start, start
     last = sum(
         (size - 1) * stride for size, stride in zip(tensor.shape, tensor.stride())
     )
-    start = tensor.data_ptr()
     return start, start + (last + 1) * tensor.element_size()
 
 
@@ -928,7 +934,7 @@ class DeepseekV4MoE(nn.Module):
                     )
             if (
                 router_fork
-                and _takes_shared_rows(out, hidden_states)
+                and _takes_shared_rows(out, hidden_states, *(shared_x_quantized or ()))
                 and not split_shared
                 and not deferred_finalize
                 and self.experts.supports_out_addend
