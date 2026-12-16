@@ -377,6 +377,14 @@ into the existing clang-tidy pass.
   skipping compile-time constants proven to fit in the target range). Validate
   the value against the destination range before casting (use `CheckedInt32`
   for signed 32-bit destinations with `int64_t`-representable inputs).
+- `tokenspeed-pointer-unordered-iteration`: in `tokenspeed-scheduler/csrc/` and
+  `tokenspeed-scheduler/bindings/`, flags range-based `for` loops and explicit
+  `begin`/`cbegin` calls on `std::unordered_map`, `std::unordered_set`,
+  `std::unordered_multimap`, `std::unordered_multiset` (and `std::pmr::` /
+  type-aliased equivalents) whose key type is a pointer. Iterating in pointer
+  hash order can diverge across mirrored ranks; iterate in a deterministic order
+  or suppress with `NOLINTNEXTLINE(tokenspeed-pointer-unordered-iteration)` and
+  an order-independence reason.
 
 Use the helper script from the repository root to build/cache
 `tokenspeed-scheduler/build/scheduler_tidy.so`, run the FileCheck fixtures, or

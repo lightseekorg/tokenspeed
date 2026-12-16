@@ -1,0 +1,118 @@
+// Copyright (c) 2026 LightSeek Foundation
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
+#include "checks.h"
+#include "clang-tidy/ClangTidyCheck.h"
+#include "clang/AST/ASTContext.h"
+#include "clang/AST/DeclCXX.h"
+#include "clang/AST/DeclTemplate.h"
+#include "clang/AST/Expr.h"
+#include "clang/AST/ExprCXX.h"
+#include "clang/AST/StmtCXX.h"
+#include "clang/ASTMatchers/ASTMatchFinder.h"
+
+namespace clang::tidy::tokenspeed {
+namespace {
+
+bool isPointerKeyedUnorderedContainer(QualType type, bool unwrap_pointer) {
+    if (type.isNull()) return false;
+    type = type.getNonReferenceType();
+    if (unwrap_pointer && type->isPointerType()) {
+        type = type->getPointeeType();
+    }
+    if (type.isNull() || type->isDependentType()) return false;
+    type = type.getCanonicalType().getUnqualifiedType();
+    const auto* spec = dyn_cast_or_null<ClassTemplateSpecializationDecl>(type->getAsCXXRecordDecl());
+    if (spec == nullptr || !spec->isInStdNamespace()) return false;
+    const llvm::StringRef name = spec->getName();
+    if (name != "unordered_map" && name != "unordered_set" && name != "unordered_multimap" &&
+        name != "unordered_multiset") {
+        return false;
+    }
+    const TemplateArgumentList& args = spec->getTemplateArgs();
+    if (args.size() < 1 || args[0].getKind() != TemplateArgument::Type) return false;
+    const QualType key_type = args[0].getAsType();
+    if (key_type.isNull() || key_type->isDependentType()) return false;
+    return key_type.getCanonicalType()->isPointerType();
+}
+
+bool refersToImplicitRangeVar(const Expr* expr) {
+    if (expr == nullptr) return false;
+    const auto* ref = dyn_cast<DeclRefExpr>(expr->IgnoreParenImpCasts());
+    if (ref == nullptr) return false;
+    const auto* var = dyn_cast_or_null<VarDecl>(ref->getDecl());
+    return var != nullptr && var->isImplicit();
+}
+
+class PointerUnorderedIterationCheck final : public ClangTidyCheck {
+public:
+    using ClangTidyCheck::ClangTidyCheck;
+
+    void registerMatchers(ast_matchers::MatchFinder* finder) override {
+        using namespace ast_matchers;
+        const auto in_scheduler = isExpansionInFileMatching("(^|/)tokenspeed-scheduler/(csrc|bindings)/");
+        finder->addMatcher(cxxForRangeStmt(in_scheduler).bind("for_range"), this);
+        finder->addMatcher(
+            cxxMemberCallExpr(callee(cxxMethodDecl(hasAnyName("begin", "cbegin"))), in_scheduler).bind("member_begin"),
+            this);
+        finder->addMatcher(callExpr(callee(functionDecl(isInStdNamespace(), hasAnyName("begin", "cbegin"))),
+                                    argumentCountIs(1), in_scheduler)
+                               .bind("std_begin"),
+                           this);
+    }
+
+    void check(const ast_matchers::MatchFinder::MatchResult& result) override {
+        constexpr const char* kMessage =
+            "iterating over a pointer-keyed unordered container depends on heap address order; "
+            "iterate in a deterministic order or suppress with NOLINTNEXTLINE if order-independent";
+
+        if (const auto* stmt = result.Nodes.getNodeAs<CXXForRangeStmt>("for_range")) {
+            const Expr* range = stmt->getRangeInit();
+            if (range == nullptr || range->isTypeDependent()) return;
+            if (isPointerKeyedUnorderedContainer(range->getType(), /*unwrap_pointer=*/false)) {
+                diag(stmt->getForLoc(), kMessage);
+            }
+            return;
+        }
+        if (const auto* call = result.Nodes.getNodeAs<CXXMemberCallExpr>("member_begin")) {
+            const Expr* object = call->getImplicitObjectArgument();
+            if (object == nullptr || object->isTypeDependent() || refersToImplicitRangeVar(object)) return;
+            if (isPointerKeyedUnorderedContainer(object->getType(), /*unwrap_pointer=*/true)) {
+                diag(call->getExprLoc(), kMessage);
+            }
+            return;
+        }
+        if (const auto* call = result.Nodes.getNodeAs<CallExpr>("std_begin")) {
+            const Expr* arg = call->getArg(0);
+            if (arg == nullptr || arg->isTypeDependent() || refersToImplicitRangeVar(arg)) return;
+            if (isPointerKeyedUnorderedContainer(arg->getType(), /*unwrap_pointer=*/false)) {
+                diag(call->getExprLoc(), kMessage);
+            }
+        }
+    }
+};
+
+}  // namespace
+
+void registerPointerUnorderedIterationCheck(ClangTidyCheckFactories& factories) {
+    factories.registerCheck<PointerUnorderedIterationCheck>("tokenspeed-pointer-unordered-iteration");
+}
+
+}  // namespace clang::tidy::tokenspeed

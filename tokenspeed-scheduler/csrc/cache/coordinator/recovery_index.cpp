@@ -297,6 +297,7 @@ struct RecoveryIndex::Impl {
         std::array<std::vector<Node*>, 32> levels;
         std::vector<std::pair<Record*, bool>> dirty;
         std::unordered_map<Record*, std::size_t> dirty_pos;
+        // NOLINTNEXTLINE(tokenspeed-pointer-unordered-iteration): order-independent per-node visited mark
         for (const auto& [leaf, disk_loss] : batch) {
             if (leaf->visited != epoch) {
                 leaf->visited = epoch;
@@ -307,6 +308,7 @@ struct RecoveryIndex::Impl {
         }
         // Propagate counts bottom-up once for the whole batch.
         std::unordered_set<Node*> disk_loss_nodes;
+        // NOLINTNEXTLINE(tokenspeed-pointer-unordered-iteration): order-independent set insertion
         for (const auto& [leaf, disk_loss] : batch) {
             if (disk_loss) disk_loss_nodes.insert(leaf);
         }
@@ -409,6 +411,7 @@ void RecoveryIndex::View::Apply(std::span<const Change> changes) {
         levels[0].insert(node.get());
     }
     for (auto& level : levels) {
+        // NOLINTNEXTLINE(tokenspeed-pointer-unordered-iteration): commutative per-node count propagation
         for (const auto* node : level) {
             affected.insert(node->watchers.begin(), node->watchers.end());
             if (node->left) {
@@ -419,6 +422,7 @@ void RecoveryIndex::View::Apply(std::span<const Change> changes) {
             for (const auto* parent : node->parents) levels[parent->key.level].insert(parent);
         }
     }
+    // NOLINTNEXTLINE(tokenspeed-pointer-unordered-iteration): independent route recomputation per record hash
     for (const auto* record : affected) {
         state_->routes[record->hash] = state_->index->Resolve(
             *record, false,

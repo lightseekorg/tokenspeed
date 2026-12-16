@@ -1,0 +1,185 @@
+// Copyright (c) 2026 LightSeek Foundation
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
+namespace std {
+
+template <typename T>
+struct vector {
+    T* begin() const;
+    T* end() const;
+};
+
+template <typename T, decltype(sizeof(0)) N>
+struct array {
+    T data[N];
+    T* begin();
+    T* end();
+    const T* begin() const;
+    const T* end() const;
+};
+
+template <typename Key, typename T, typename Hash = void, typename Equal = void, typename Alloc = void>
+struct unordered_map {
+    struct value_type {
+        Key first;
+        T second;
+    };
+    using const_iterator = const value_type*;
+    value_type* begin();
+    value_type* end();
+    const value_type* begin() const;
+    const value_type* end() const;
+    const value_type* cbegin() const;
+    const value_type* cend() const;
+    value_type* find(const Key&) const;
+    bool contains(const Key&) const;
+    void erase(const Key&);
+};
+
+template <typename Key, typename Hash = void, typename Equal = void, typename Alloc = void>
+struct unordered_set {
+    using const_iterator = const Key*;
+    Key* begin();
+    Key* end();
+    const Key* begin() const;
+    const Key* end() const;
+    const Key* cbegin() const;
+    const Key* cend() const;
+    const Key* find(const Key&) const;
+    bool contains(const Key&) const;
+    void insert(const Key&);
+};
+
+namespace pmr {
+struct polymorphic_allocator {};
+template <typename Key, typename T, typename Hash = void, typename Equal = void>
+using unordered_map = ::std::unordered_map<Key, T, Hash, Equal, polymorphic_allocator>;
+template <typename Key, typename Hash = void, typename Equal = void>
+using unordered_set = ::std::unordered_set<Key, Hash, Equal, polymorphic_allocator>;
+}  // namespace pmr
+
+template <typename Container>
+typename Container::const_iterator begin(const Container& c);
+
+template <typename Container>
+typename Container::const_iterator cbegin(const Container& c);
+
+}  // namespace std
+
+struct Node {
+    int id;
+};
+
+using NestedNodeMap = std::unordered_map<const Node*, std::vector<int>>;
+
+struct Holder {
+    std::unordered_map<const Node*, int> member_map;
+};
+
+template <typename T>
+int sumPointerSet(const std::unordered_set<T*>& nodes) {
+    int total = 0;
+    // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-pointer-unordered-iteration]
+    for (T* node : nodes) {
+        total += node->id;
+    }
+    return total;
+}
+template int sumPointerSet<const Node>(const std::unordered_set<const Node*>&);
+
+std::vector<int> makeRange(const Node* const* first, const Node* const* last);
+
+void examples(std::unordered_map<const Node*, int>& ptr_map, std::unordered_set<Node*>& ptr_set,
+              std::pmr::unordered_map<const Node*, int>& pmr_map, NestedNodeMap& aliased_map,
+              std::array<std::unordered_set<const Node*>, 4>& levels, Holder& holder, const Holder* holder_ptr,
+              const std::unordered_set<const Node*>* set_ptr, std::unordered_map<int, Node*>& value_ptr_map,
+              std::unordered_set<int>& int_set, const Node* key) {
+    // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-pointer-unordered-iteration]
+    for (const auto& entry : ptr_map) {
+        (void)entry;
+    }
+
+    // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-pointer-unordered-iteration]
+    for (Node* node : ptr_set) {
+        (void)node;
+    }
+
+    // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-pointer-unordered-iteration]
+    for (const auto& entry : pmr_map) {
+        (void)entry;
+    }
+
+    // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-pointer-unordered-iteration]
+    for (const auto& entry : aliased_map) {
+        (void)entry;
+    }
+
+    for (auto& level : levels) {
+        // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-pointer-unordered-iteration]
+        for (const Node* node : level) {
+            (void)node;
+        }
+    }
+
+    // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-pointer-unordered-iteration]
+    for (const auto& entry : holder.member_map) {
+        (void)entry;
+    }
+
+    // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-pointer-unordered-iteration]
+    for (const auto& entry : holder_ptr->member_map) {
+        (void)entry;
+    }
+
+    // Explicit iterator acquisition, including inside a range-for initializer.
+    // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-pointer-unordered-iteration]
+    for (auto it = ptr_map.begin(); it != ptr_map.end(); ++it) {
+        (void)it;
+    }
+
+    // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-pointer-unordered-iteration]
+    (void)ptr_map.cbegin();
+
+    // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-pointer-unordered-iteration]
+    (void)set_ptr->begin();
+
+    // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-pointer-unordered-iteration]
+    (void)std::begin(ptr_set);
+
+    // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-pointer-unordered-iteration]
+    for (int x : makeRange(set_ptr->begin(), set_ptr->end())) {
+        (void)x;
+    }
+
+    // Safe: non-pointer keys (even when mapped values are pointers), lookups/mutations, or explicit NOLINT.
+    for (const auto& entry : value_ptr_map) {
+        (void)entry;
+    }
+    for (int v : int_set) {
+        (void)v;
+    }
+    if (ptr_map.find(key) != ptr_map.end() && ptr_map.contains(key)) {
+        ptr_map.erase(key);
+    }
+    // NOLINTNEXTLINE(tokenspeed-pointer-unordered-iteration): order-independent check
+    for (const auto& entry : ptr_map) {
+        (void)entry;
+    }
+}
