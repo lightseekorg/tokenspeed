@@ -44,6 +44,12 @@ class DsparkMarkovSampleWorkspace:
         partial_max: Per-block softmax max reductions ``(max_rows, block_p)``.
         partial_sum: Per-block softmax sum reductions ``(max_rows, block_p)``.
         partial_idx: Per-block argmax token indices ``(max_rows, block_p)``.
+        mass_sum: Per-block probability mass of each row's recorded law
+            ``(max_rows, block_p)``, which the step draw reads.
+        mass_max: Per-block largest recorded probability
+            ``(max_rows, block_p)``.
+        mass_idx: Per-block lowest index holding that probability
+            ``(max_rows, block_p)``.
         temperatures: Gathered FP32 request temperatures ``(max_rows,)``.
         top_ks: Gathered int32 request top-k limits ``(max_rows,)``.
         top_ps: Gathered FP32 request top-p limits ``(max_rows,)``.
@@ -57,7 +63,8 @@ class DsparkMarkovSampleWorkspace:
             rows that cut nothing (top-k above ``FUSED_TOPK_TOPP_MAX_K`` with
             top-p of at least 1), as the fused renorm's in-place skip mode
             does. The softmax then writes those rows straight into the
-            proposal table, and the scatter does not copy them again.
+            proposal table along with their draw statistics, and the scatter
+            skips them.
     """
 
     markov_embed: torch.Tensor
@@ -65,6 +72,9 @@ class DsparkMarkovSampleWorkspace:
     partial_max: torch.Tensor
     partial_sum: torch.Tensor
     partial_idx: torch.Tensor
+    mass_sum: torch.Tensor
+    mass_max: torch.Tensor
+    mass_idx: torch.Tensor
     temperatures: torch.Tensor
     top_ks: torch.Tensor
     top_ps: torch.Tensor
@@ -116,6 +126,9 @@ def dspark_markov_sample_workspace(
             (max_rows, block_p), dtype=torch.float32, device=device
         ),
         partial_idx=torch.empty((max_rows, block_p), dtype=torch.int32, device=device),
+        mass_sum=torch.empty((max_rows, block_p), dtype=torch.float32, device=device),
+        mass_max=torch.empty((max_rows, block_p), dtype=torch.float32, device=device),
+        mass_idx=torch.empty((max_rows, block_p), dtype=torch.int32, device=device),
         temperatures=torch.empty((max_rows,), dtype=torch.float32, device=device),
         top_ks=torch.empty((max_rows,), dtype=torch.int32, device=device),
         top_ps=torch.empty((max_rows,), dtype=torch.float32, device=device),

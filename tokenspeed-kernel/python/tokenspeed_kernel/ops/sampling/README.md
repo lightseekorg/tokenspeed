@@ -227,24 +227,32 @@ a point mass at the canonical argmax. Other rows draw from the distribution.
   with `in_place_skip=True` for vocabularies `>= 1024`) operates directly on
   `workspace.probs` using static scratch, leaving greedy and uncut rows
   untouched.
-* `dspark_probs_scatter_and_sample` scatters normalized probabilities directly
-  into `draft_probs[write_slots, step, :vocab]` (using `int64` offsets for
-  tables above `2**31` elements), scans per-block masses, draws tokens using
-  the same `Philox4x32-10` counter contract (`RNG_TAG_DRAFT`) and strict
+* `dspark_probs_scatter` scatters normalized probabilities directly into
+  `draft_probs[write_slots, step, :vocab]` (using `int64` offsets for tables
+  above `2**31` elements) and reduces each block's draw statistics (mass,
+  largest value and its lowest index) into the workspace `mass_*` arrays.
+* `dspark_probs_sample` scans those block masses, draws tokens using the same
+  `Philox4x32-10` counter contract (`RNG_TAG_DRAFT`) and strict
   `CDF > u * mass` rule as `packed_verify.py` (with lowest-index argmax
-  fallback), writes `next_tokens_out[:, step]`, and prefetches the next step's
-  bigram embedding into `workspace.markov_embed`.
+  fallback) from the recorded law, writes `next_tokens_out[:, step]`, and
+  prefetches the next step's bigram embedding into `workspace.markov_embed`.
 
 A workspace built with `record_uncut_rows` (the runtime sets it whenever the
-fused renorm runs) skips a copy of each row the renorm leaves alone: a greedy
+fused renorm runs) skips the copy of each row the renorm leaves alone: a greedy
 row, or a row whose top-k is above `FUSED_TOPK_TOPP_MAX_K` with a top-p of
 at least 1. `dspark_markov_softmax` writes such a row straight into
-`draft_probs[write_slots, step]`, and the scatter reads it back from there for
-its block masses instead of copying it from `workspace.probs`. The selection
-reads the chosen block from `draft_probs` for every row. The values, masses
-and tokens are the same in both modes; a temperature-only step saves one
-`[rows, vocab]` FP32 write. Rows sharing a write slot (graph padding) then
-share one recorded law, so only the outputs' validity holds for them.
+`draft_probs[write_slots, step]` and reduces its draw statistics with the same
+reduction the scatter uses, and the scatter skips the row. A step without
+cutting rows then needs neither the renorm nor the scatter, so the runtime
+captures both into one CUDA-graph conditional body behind the drafter's
+filter flag. The values, statistics and tokens are the same in both modes; a
+temperature-only step saves one `[rows, vocab]` FP32 write, one read and two
+launches. Rows sharing a write slot (graph padding) then share one recorded
+law, so only the outputs' validity holds for them.
+
+With PDL, every kernel of the step waits for its predecessor before its first
+global memory access and then releases its successor, so a successor launches
+early without reading or overwriting live data.
 
 ## Filter flag (`topk_topp_filters_any`)
 
