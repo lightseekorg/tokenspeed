@@ -75,7 +75,7 @@ bool isInStdRangesNamespace(const DeclContext* context) {
 
 bool isNonIteratingRangesCpo(llvm::StringRef name) {
     return name == "empty" || name == "size" || name == "ssize" || name == "end" || name == "cend" || name == "data" ||
-           name == "cdata";
+           name == "cdata" || name == "swap" || name == "distance";
 }
 
 class PointerUnorderedIterationCheck final : public ClangTidyCheck {
@@ -134,10 +134,13 @@ public:
                 isNonIteratingRangesCpo(var->getName())) {
                 return;
             }
-            const Expr* range = call->getArg(1);
-            if (range == nullptr || range->isTypeDependent() || refersToImplicitRangeVar(range)) return;
-            if (isPointerKeyedUnorderedContainer(range->getType(), /*unwrap_pointer=*/false)) {
-                diag(call->getExprLoc(), kMessage);
+            for (unsigned i = 1; i < call->getNumArgs(); ++i) {
+                const Expr* arg = call->getArg(i);
+                if (arg == nullptr || arg->isTypeDependent() || refersToImplicitRangeVar(arg)) continue;
+                if (isPointerKeyedUnorderedContainer(arg->getType(), /*unwrap_pointer=*/false)) {
+                    diag(call->getExprLoc(), kMessage);
+                    break;
+                }
             }
         }
     }

@@ -116,6 +116,24 @@ struct empty_fn {
 };
 inline constexpr empty_fn empty{};
 
+struct equal_fn {
+    template <typename Range1, typename Range2>
+    bool operator()(const Range1&, const Range2&) const;
+};
+inline constexpr equal_fn equal{};
+
+struct swap_fn {
+    template <typename Range>
+    void operator()(Range&, Range&) const;
+};
+inline constexpr swap_fn swap{};
+
+struct distance_fn {
+    template <typename Range>
+    long operator()(const Range&) const;
+};
+inline constexpr distance_fn distance{};
+
 namespace views {
 struct keys_fn {
     template <typename Range>
@@ -157,7 +175,7 @@ void examples(std::unordered_map<const Node*, int>& ptr_map, std::unordered_set<
               std::pmr::unordered_map<const Node*, int>& pmr_map, NestedNodeMap& aliased_map,
               std::array<std::unordered_set<const Node*>, 4>& levels, Holder& holder, const Holder* holder_ptr,
               const std::unordered_set<const Node*>* set_ptr, std::unordered_map<int, Node*>& value_ptr_map,
-              std::unordered_set<int>& int_set, const Node* key) {
+              std::unordered_set<int>& int_set, const std::vector<Node*>& ordered_ptrs, const Node* key) {
     // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-pointer-unordered-iteration]
     for (const auto& entry : ptr_map) {
         (void)entry;
@@ -231,6 +249,9 @@ void examples(std::unordered_map<const Node*, int>& ptr_map, std::unordered_set<
     // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-pointer-unordered-iteration]
     (void)std::views::keys(ptr_map);
 
+    // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-pointer-unordered-iteration]
+    (void)std::ranges::equal(ordered_ptrs, ptr_set);
+
     // Safe: non-pointer keys (even when mapped values are pointers), lookups/mutations,
     // non-iterating ranges CPOs, or explicit NOLINT.
     for (const auto& entry : value_ptr_map) {
@@ -240,6 +261,8 @@ void examples(std::unordered_map<const Node*, int>& ptr_map, std::unordered_set<
         (void)v;
     }
     (void)std::ranges::empty(ptr_set);
+    std::ranges::swap(ptr_set, ptr_set);
+    (void)std::ranges::distance(ptr_set);
     std::ranges::for_each(int_set, [](int) {});
     if (ptr_map.find(key) != ptr_map.end() && ptr_map.contains(key)) {
         ptr_map.erase(key);
