@@ -124,6 +124,8 @@ fn consuming_output_rows_preserves_columns_and_transfers_prompt_buffers() {
     wire.input_token_logprobs_idx[1].clear();
     wire.input_top_logprobs_val[1].clear();
     wire.input_top_logprobs_idx[1].clear();
+    wire.input_token_ids_logprobs_val =
+        vec![vec![None, Some(vec![-0.5, -7.0])], vec![], vec![None]];
     let expected: Vec<_> = wire
         .requests()
         .unwrap()
@@ -131,8 +133,13 @@ fn consuming_output_rows_preserves_columns_and_transfers_prompt_buffers() {
         .collect();
     let values = wire.input_token_logprobs_val[0].as_ptr();
     let alternatives = wire.input_top_logprobs_idx[0][1].as_ref().unwrap().as_ptr();
+    let token_ids = wire.input_token_ids_logprobs_val[0].as_ptr();
     let actual: Vec<_> = OutputChunk::from_batch(wire).unwrap().collect();
     assert_eq!(actual, expected);
+    let chunk_token_ids = |row: usize| actual[row].1.input_token_ids_logprobs.as_ref();
+    assert_eq!(chunk_token_ids(0).unwrap().as_ptr(), token_ids);
+    assert!(chunk_token_ids(1).is_none());
+    assert_eq!(chunk_token_ids(2), Some(&vec![None]));
     // Buffer ownership, rather than another deep copy, crosses this API.
     assert_eq!(
         actual[0]

@@ -76,6 +76,10 @@ pub struct IngressLimits {
 /// Most top-k alternatives a request may ask for per position.
 pub const MAX_TOP_LOGPROBS: i64 = 20;
 
+/// Most token ids a request may ask prompt logprobs for, summed over the
+/// lists of its `token_ids_logprob_rows`.
+pub const MAX_INPUT_TOKEN_IDS_LOGPROBS: usize = 4_194_304;
+
 /// Which logprobs an engine returns beyond the sampled tokens'
 /// (`LogprobServability`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,22 +158,65 @@ impl LogprobServability {
                     .to_owned(),
             );
         }
+        self.alternatives_refusal("top_logprobs_num > 0")
+    }
+
+    /// Why the engine cannot score `rows`, a request's own token ids per
+    /// scored prompt position (`token_ids_logprob_rows`), or `None`.
+    fn token_ids_logprob_rows_refusal(
+        &self,
+        rows: &[Vec<i32>],
+        start: i64,
+        input_len: i64,
+        vocab_size: i64,
+    ) -> Option<String> {
+        let scored = input_len - start - 1;
+        let shape = || {
+            format!(
+                "token_ids_logprob_rows must be {} lists (len(input_ids) - logprob_start_len \
+                 - 1, with logprob_start_len >= 0) of token ids in [0, {vocab_size}).",
+                scored.max(0)
+            )
+        };
+        if start < 0 || rows.len() as i64 != scored {
+            return Some(shape());
+        }
+        // The cap before the id scan: an oversized request costs only its
+        // list lengths.
+        let requested: usize = rows.iter().map(Vec::len).sum();
+        if requested > MAX_INPUT_TOKEN_IDS_LOGPROBS {
+            return Some(format!(
+                "token_ids_logprob_rows asks for {requested} token ids; at most \
+                 {MAX_INPUT_TOKEN_IDS_LOGPROBS} fit one request. Split the rows across \
+                 requests."
+            ));
+        }
+        let outside = |id: &i32| *id < 0 || i64::from(*id) >= vocab_size;
+        if rows.iter().flatten().any(outside) {
+            return Some(shape());
+        }
+        self.alternatives_refusal("token_ids_logprob_rows")
+    }
+
+    /// Why the engine cannot return logprobs of tokens other than the scored
+    /// one (`what`: the top-k alternatives, or a request's own token ids),
+    /// or `None`: both are read from torch's log-softmax at the prompt rows.
+    fn alternatives_refusal(&self, what: &str) -> Option<String> {
         if self.logprob_order != "torch" {
             return Some(format!(
-                "top_logprobs_num > 0 needs --logprob-order torch, not {}.",
+                "{what} needs --logprob-order torch, not {}.",
                 self.logprob_order
             ));
         }
         if self.pipeline_parallel {
-            return Some(
-                "top_logprobs_num > 0 is not supported with pipeline parallelism.".to_owned(),
-            );
+            return Some(format!(
+                "{what} is not supported with pipeline parallelism."
+            ));
         }
         if self.disaggregated {
-            return Some(
-                "top_logprobs_num > 0 is not supported with disaggregated prefill and decode."
-                    .to_owned(),
-            );
+            return Some(format!(
+                "{what} is not supported with disaggregated prefill and decode."
+            ));
         }
         None
     }
@@ -339,6 +386,7 @@ pub fn admit(mut request: TokenizedGenerateReqInput, limits: &IngressLimits) -> 
             refusal(
                 &view,
                 request.input_ids.as_deref().unwrap_or_default(),
+                request.token_ids_logprob_rows.as_deref(),
                 &params,
                 limits,
             )
@@ -391,6 +439,9 @@ pub fn admit(mut request: TokenizedGenerateReqInput, limits: &IngressLimits) -> 
         .and_then(|session| session.id.clone());
 
     if invalid.is_none() && request.return_logprob {
+        // Moved, not copied: the plan reads them until the prompt logprobs
+        // are final. Set first: the value slots follow their presence.
+        state.token_ids_logprob_rows = request.token_ids_logprob_rows.take();
         state.set_logprobs(LogprobRequest {
             start: view.logprob_start_len,
             top_logprobs_num: view.top_logprobs_num.max(0) as usize,
@@ -665,6 +716,7 @@ fn request_view(request: &TokenizedGenerateReqInput, limits: &IngressLimits) -> 
 fn refusal(
     request: &RequestView,
     input_ids: &[i32],
+    token_ids_logprob_rows: Option<&[Vec<i32>]>,
     params: &SamplingParams,
     limits: &IngressLimits,
 ) -> Option<String> {
@@ -722,6 +774,9 @@ fn refusal(
             return Some("binary full-vocabulary top-k requires the original temperature-1 model distribution without truncation, penalties, constraints or processors".to_owned());
         }
     }
+    if token_ids_logprob_rows.is_some() && !request.return_logprob {
+        return Some("token_ids_logprob_rows needs return_logprob=true.".to_owned());
+    }
     if request.return_logprob {
         if !limits.enable_output_logprobs {
             return Some(
@@ -752,6 +807,16 @@ fn refusal(
             return Some(format!(
                 "logprob_start_len ({start}) must be smaller than the prompt length ({input_len})."
             ));
+        }
+        if let Some(rows) = token_ids_logprob_rows {
+            if let Some(reason) = limits.logprobs.token_ids_logprob_rows_refusal(
+                rows,
+                start,
+                input_len,
+                limits.vocab_size,
+            ) {
+                return Some(reason);
+            }
         }
         if start >= 0 && start < input_len - 1 {
             // A scored row predicts the next token. Earlier context may use
@@ -1475,6 +1540,102 @@ mod tests {
             admit(prompt("f", vec![1, 2]), &limits).unwrap(),
             Admitted::Run(_)
         ));
+    }
+
+    #[test]
+    fn token_ids_logprob_rows_are_checked_before_admission() {
+        let limits = IngressLimits {
+            enable_output_logprobs: true,
+            ..limits()
+        };
+        // Four prompt tokens: a start at 1 scores two positions.
+        let rows = |rid: &str, start: i64, rows: Vec<Vec<i32>>| TokenizedGenerateReqInput {
+            return_logprob: true,
+            logprob_start_len: start,
+            token_ids_logprob_rows: Some(rows),
+            ..request(rid, vec![5, 6, 7, 8], SamplingParams::default())
+        };
+        let state = |request| match admit(request, &limits) {
+            Some(Admitted::Run(admission)) => admission.state,
+            _ => panic!("expected admission"),
+        };
+        // Any ids in any order, repeats and empty lists included.
+        let lists = vec![vec![7, 999, 7], vec![]];
+        let admitted = state(rows("a", 1, lists.clone()));
+        assert_eq!(admitted.token_ids_logprob_rows, Some(lists));
+        assert_eq!(
+            admitted.input_token_ids_logprob_rows,
+            Some(vec![None, None])
+        );
+        // A start at the last position scores nothing and takes no list.
+        let last = state(rows("b", 3, vec![]));
+        assert_eq!(last.input_token_ids_logprob_rows, Some(vec![]));
+        // Exactly the cap, counted with repeats.
+        state(rows("c", 2, vec![vec![7; MAX_INPUT_TOKEN_IDS_LOGPROBS]]));
+
+        let refused =
+            |request, limits: &IngressLimits| refused_message(admit(request, limits).unwrap());
+        assert_eq!(
+            refused(rows("d", 1, vec![vec![7]]), &limits),
+            "Invalid request: token_ids_logprob_rows must be 2 lists (len(input_ids) - \
+             logprob_start_len - 1, with logprob_start_len >= 0) of token ids in [0, 1000)."
+        );
+        for request in [
+            rows("e", 1, vec![vec![1000], vec![]]),
+            rows("f", 1, vec![vec![], vec![-1]]),
+            rows("g", -1, vec![]),
+        ] {
+            assert!(refused(request, &limits).contains("token_ids_logprob_rows must be"));
+        }
+        // One id over the cap, counted over the request's lists (the second
+        // alone is at the cap), is refused on the list lengths before any id
+        // is looked at.
+        let over = vec![vec![5000], vec![7; MAX_INPUT_TOKEN_IDS_LOGPROBS]];
+        assert_eq!(
+            refused(rows("h", 1, over), &limits),
+            "Invalid request: token_ids_logprob_rows asks for 4194305 token ids; at most \
+             4194304 fit one request. Split the rows across requests."
+        );
+        let silent = TokenizedGenerateReqInput {
+            return_logprob: false,
+            ..rows("i", 1, vec![vec![7], vec![]])
+        };
+        assert!(
+            refused(silent, &limits).ends_with("token_ids_logprob_rows needs return_logprob=true.")
+        );
+        // The layouts that cannot return top-k alternatives cannot return
+        // these either.
+        let base = &limits.logprobs;
+        for (logprobs, reason) in [
+            (
+                LogprobServability {
+                    logprob_order: "blockwise".to_owned(),
+                    ..base.clone()
+                },
+                "token_ids_logprob_rows needs --logprob-order torch, not blockwise.",
+            ),
+            (
+                LogprobServability {
+                    pipeline_parallel: true,
+                    ..base.clone()
+                },
+                "token_ids_logprob_rows is not supported with pipeline parallelism.",
+            ),
+            (
+                LogprobServability {
+                    disaggregated: true,
+                    ..base.clone()
+                },
+                "token_ids_logprob_rows is not supported with disaggregated prefill and \
+                 decode.",
+            ),
+        ] {
+            let limits = IngressLimits {
+                logprobs,
+                ..limits.clone()
+            };
+            assert!(refused(rows("j", 1, vec![vec![7], vec![]]), &limits).ends_with(reason));
+        }
     }
 
     #[test]

@@ -94,17 +94,20 @@ def test_no_stale_fixture_files() -> None:
 
 
 @pytest.mark.parametrize(
-    "file_name, rid",
+    "file_name, rid, token_ids_logprob_rows",
     [
-        ("generate_minimal", "r-min"),
-        ("generate_text", "r-text"),
-        ("generate_multimodal", "r-mm"),
+        ("generate_minimal", "r-min", None),
+        ("generate_text", "r-text", [[7, 300000], [], [5]]),
+        ("generate_multimodal", "r-mm", None),
     ],
 )
-def test_engine_decodes_add_fixtures(file_name: str, rid: str) -> None:
+def test_engine_decodes_add_fixtures(
+    file_name: str, rid: str, token_ids_logprob_rows: list[list[int]] | None
+) -> None:
     (request,) = zmq_wire.decode_request_frames(_frames(file_name))
     assert isinstance(request, TokenizedGenerateReqInput)
     assert request.rid == rid
+    assert request.token_ids_logprob_rows == token_ids_logprob_rows
 
 
 def test_engine_decodes_multimodal_tensors() -> None:
@@ -125,10 +128,20 @@ def test_engine_decodes_abort_fixture() -> None:
     assert [a.rid for a in aborts] == ["r1", "r2"]
 
 
-@pytest.mark.parametrize("file_name", ["output_slim", "output_slim_prefix9"])
-def test_frontend_decodes_output_fixtures(file_name: str) -> None:
+@pytest.mark.parametrize(
+    "file_name, input_token_ids_logprobs_val",
+    [
+        ("output_slim", []),
+        ("output_slim_prefix9", []),
+        ("output_slim_tail", [[None, [-1.0, -7.5], None], []]),
+    ],
+)
+def test_frontend_decodes_output_fixtures(
+    file_name: str, input_token_ids_logprobs_val: list
+) -> None:
     batch = MsgpackDecoder(BatchTokenIDOutSlim).decode(_frames(file_name))
     assert len(batch.output_ids) == len(batch.rids)
+    assert batch.input_token_ids_logprobs_val == input_token_ids_logprobs_val
 
 
 def test_admission_group_capability_is_explicit_and_legacy_defaults_to_zero() -> None:
