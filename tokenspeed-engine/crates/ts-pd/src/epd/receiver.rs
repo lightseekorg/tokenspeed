@@ -35,6 +35,7 @@
 //! through them fails: an encode node restart binds new control ports, and
 //! the next room must resolve it again from the bootstrap server.
 
+use crate::{PeerConfig, StartError, Transport};
 use std::{
     collections::{HashMap, HashSet},
     sync::{
@@ -52,7 +53,6 @@ use crate::{
     control::{EmbeddingItem, EmbeddingReceiver, LandedItem, LandedItems, Received},
     http, net,
     status::TransferPoll,
-    PeerConfig, StartError, Transport,
 };
 
 /// How long a bootstrap-server lookup may take.

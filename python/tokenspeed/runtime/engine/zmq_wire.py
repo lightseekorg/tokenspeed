@@ -42,6 +42,8 @@ from tokenspeed.runtime.engine.io_struct import (
     DemoteCacheGroupsReqOutput,
     DestroyWeightsUpdateGroupReqInput,
     DestroyWeightsUpdateGroupReqOutput,
+    DrainReqInput,
+    DrainReqOutput,
     FlushCacheReqInput,
     FlushCacheReqOutput,
     GetAdmissionReqInput,
@@ -90,12 +92,15 @@ from tokenspeed.runtime.multimodal.mrope_facts import mrope_facts
 REQ_TYPE_ADD = b"\x00"
 REQ_TYPE_ABORT = b"\x01"
 REQ_TYPE_CONTROL = b"\x02"
+# Native Ready D only; never decode this as a legacy ADD without an ACK.
+REQ_TYPE_TRY_ADD = b"\x07"
 
 # The control operations a CONTROL message carries, as tagged structs, and
 # their replies, which share the output socket with the output batches (the
 # tag tells them apart). An engine answers each kind of operation in the
 # order it received them; the replies carry no request id.
 CONTROL_REQUESTS = (
+    DrainReqInput,
     GetSharedPrefixPublicationReqInput,
     DemoteCacheGroupsReqInput,
     GetAdmissionReqInput,
@@ -119,6 +124,7 @@ CONTROL_REQUESTS = (
     ReloadForwardReqInput,
 )
 CONTROL_OUTPUTS = (
+    DrainReqOutput,
     GetSharedPrefixPublicationReqOutput,
     DemoteCacheGroupsReqOutput,
     GetAdmissionReqOutput,
@@ -197,8 +203,11 @@ class WireEngineCoreReadyResponse(msgspec.Struct):
     spatial_merge_size: int | None = None
     image_token_id: int | None = None
     video_token_id: int | None = None
-    # Effective target output vocabulary, after revision/config overrides.
     output_vocab_size: int | None = None
+    # The native host fills these after its replica-wide retirement identity agrees.
+    retirement_instance_id: str = ""
+    retirement_version: int = 0
+    retirement_ranks: list[int] = msgspec.field(default_factory=list)
 
 
 _ENC = msgspec.msgpack.Encoder()
@@ -309,6 +318,8 @@ def decode_request_frames(frames: list[bytes]) -> list:
             f"msgpack request needs >=2 frames (type, payload), got {len(frames)}"
         )
     type_byte = frames[0]
+    if type_byte == REQ_TYPE_TRY_ADD:
+        raise ValueError("TryAdd requires native atomic admission; it is not an ADD")
     if type_byte == REQ_TYPE_ADD:
         io = _DEC_ADD.decode(frames[1:])
         _finalize_generate_request(io)

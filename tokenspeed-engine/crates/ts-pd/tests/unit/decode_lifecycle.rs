@@ -40,6 +40,9 @@ fn setup_with_retirement_timeout(
     protocol: &str,
 ) -> (DecodePeer, DecodeOutbox, Mesh, Group) {
     start_decode(DecodeConfig {
+        ready_control_port: None,
+        ready_write_tasks: 0,
+        ready_control_key: None,
         peer: PeerConfig {
             library: native.path().to_path_buf(),
             local_ip: "127.0.0.1".to_owned(),
@@ -601,11 +604,76 @@ fn admit_for_retirement(
 }
 
 #[test]
+fn ready_cancel_keeps_the_landing_until_the_writer_acknowledges() {
+    let native = NativeLibrary::new();
+    let (mut peer, outbox, mut mesh, group) = start_decode(DecodeConfig {
+        ready_control_port: Some(0),
+        ready_control_key: Some(ready::ControlKey::new(&[19; 32]).unwrap()),
+        ready_write_tasks: 1,
+        peer: PeerConfig {
+            library: native.path().to_path_buf(),
+            local_ip: "127.0.0.1".to_owned(),
+            protocol: "tcp".to_owned(),
+            ib_device: String::new(),
+            regions: Vec::new(),
+            engine_rank: 0,
+            metrics: None,
+        },
+        arena_base: 0x1000,
+        layout: crate::layout::contract::tests::wire().into_bytes(),
+        tp_size: 1,
+        tp_rank: 0,
+        waiting_timeout: Duration::from_secs(60),
+        retirement_timeout: Some(Duration::from_secs(1)),
+        heartbeat_interval: Duration::from_secs(60),
+        heartbeat_max_failures: 2,
+    });
+    let (writer, received, server) = prefill_node(None);
+    admit_for_retirement(&mut peer, &outbox, &mut mesh, &group, &server);
+    peer.cancel("retiring");
+    event(
+        &mut peer,
+        &mut mesh,
+        &group,
+        PdEvent::Failed("retiring".into()),
+    );
+    until(|| received.try_iter().any(|msg| wire::is_cancellation(&msg)));
+    // Advance the same clock used by the ordinary timeout-release test.
+    peer.shared
+        .state()
+        .cancellations
+        .get_mut(&42)
+        .unwrap()
+        .first_send_at = Some(Instant::now() - Duration::from_secs(2));
+    assert!(peer.poll(&mut mesh, &group).unwrap().is_empty());
+    assert!(peer.request_retirement_pending("retiring"));
+    assert!(outbox.release_registration().is_err());
+    writer
+        .send(
+            "127.0.0.1",
+            peer.port(),
+            wire::cancellation_ack_frames(42, &peer.cache_id(), 0),
+        )
+        .unwrap();
+    event(
+        &mut peer,
+        &mut mesh,
+        &group,
+        PdEvent::Stopped("retiring".into()),
+    );
+    assert!(!peer.request_retirement_pending("retiring"));
+    outbox.release_registration().unwrap();
+}
+
+#[test]
 fn a_timeout_release_allows_the_drained_cache_to_sleep_and_wake() {
     let native = NativeLibrary::new();
     let cache = [0u8; 64];
     let budget = Duration::from_secs(2);
     let (mut peer, outbox, mut mesh, group) = start_decode(DecodeConfig {
+        ready_control_port: None,
+        ready_control_key: None,
+        ready_write_tasks: 0,
         peer: PeerConfig {
             library: native.path().to_path_buf(),
             local_ip: "127.0.0.1".to_owned(),

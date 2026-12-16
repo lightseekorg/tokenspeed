@@ -63,6 +63,17 @@ class TierTransferManager {
 public:
     explicit TierTransferManager(CacheCoordinator& coordinator);
 
+    // Attribution stays with the actual operation's pins, including after its
+    // Request is gone. Erasing the acknowledged record retires both together.
+    struct RequestOwner {
+        std::string request_id;
+        std::uint64_t admission_id;
+
+        bool Matches(const std::string& expected_request_id, std::uint64_t expected_admission_id) const {
+            return request_id == expected_request_id && admission_id == expected_admission_id;
+        }
+    };
+
     // Drains the coordinator's pending store candidates into one write-back
     // op. `guard` says how the Device sources are protected while the copy is
     // in flight (see StoreSourceGuard); every candidate drained by this call
@@ -109,7 +120,8 @@ public:
     // the entries it demoted: the members that publish a new Host entry, and
     // the Host entries.
     std::int32_t DemoteInFlightEvictions(std::span<const CacheKey> keys);
-    LoadBackOperation StartPrefixLoad(std::vector<BlockTransfer> block_transfers);
+    // An explicit null owner is for a cache-owned load with no request admission.
+    LoadBackOperation StartPrefixLoad(std::vector<BlockTransfer> block_transfers, std::optional<RequestOwner> owner);
 
     // A retraction image and the two store ops that fill it. The L2 leg is a
     // stream-ordered write-back of the published pages not yet on Host (keys
@@ -172,7 +184,7 @@ public:
                                                           std::int32_t request_pool_index,
                                                           std::shared_ptr<SnapshotSlotIndex> blob_slot,
                                                           std::span<const BlockTable> tables, std::int32_t num_tokens,
-                                                          RetractionImageSplit split);
+                                                          RetractionImageSplit split, std::uint64_t admission_id);
     // One restore op for both legs: load_pairs are the Host L2 rows (keyed),
     // snapshot_pairs the snapshot-pool rows. Both ends of every pair, the blob
     // slot (shared) and the request-pool row the blob is imported into
@@ -185,8 +197,8 @@ public:
                                                   DecodeSlotIndex decode_slot,
                                                   std::shared_ptr<SnapshotSlotIndex> blob_slot,
                                                   std::vector<BlockTransfer> load_pairs,
-                                                  std::vector<BlockTransfer> snapshot_pairs,
-                                                  std::uint64_t access_epoch);
+                                                  std::vector<BlockTransfer> snapshot_pairs, std::uint64_t access_epoch,
+                                                  std::uint64_t admission_id);
 
     // Publishes every ticket's Host entry (an eviction write-back's tickets
     // excepted: their segments publish them) and drops the op's record with
@@ -221,6 +233,8 @@ public:
     RestoredSlots CompleteSnapshotRestore(std::uint32_t op_id, bool publish);
 
     bool HasLoadBacksInFlight() const { return !load_backs_.empty(); }
+    // Invalid retirement identities conservatively remain pending.
+    bool RequestRetirementPending(const std::string& request_id, std::uint64_t admission_id) const;
     // Device block ids still being filled by prefix loads, by cache group.
     // Derived from the owning transfers; an all-rank ACK removes their rows.
     std::vector<std::unordered_set<std::int32_t>> LoadBackDestinations() const;
@@ -311,14 +325,19 @@ private:
     // exports into until the ACK (the image pins them too, for longer); a
     // restore pins both ends of every row, the blob slot it imports from and
     // the request-pool row it imports into.
+    struct InFlightLoadBack {
+        std::vector<BlockTransfer> transfers;
+        std::optional<RequestOwner> owner;
+    };
     struct InFlightSnapshotStore {
+        RequestOwner owner;
         std::vector<CacheBlockRef> destinations;
         std::shared_ptr<SnapshotSlotIndex> blob_slot;
         // The op's lifetime, as InFlightWriteBack::in_flight.
         std::shared_ptr<const StoreInFlight> in_flight{std::make_shared<StoreInFlight>()};
     };
     struct InFlightSnapshotRestore {
-        std::string request_id;
+        RequestOwner owner;
         std::vector<BlockTransfer> transfers;
         std::shared_ptr<SnapshotSlotIndex> blob_slot;
         ReqPoolIndex request_pool_index;
@@ -352,7 +371,7 @@ private:
         }
         return static_cast<std::uint32_t>(next_op_id_++);
     }
-    LoadBackOperation startLoadBack(std::vector<BlockTransfer> block_transfers);
+    LoadBackOperation startLoadBack(std::vector<BlockTransfer> block_transfers, std::optional<RequestOwner> owner);
     std::vector<CacheTransfer> resolveTransfers(std::span<const BlockTransfer> block_transfers) const;
     // The Host block an unacknowledged store already carries for each key, with
     // a wait on that store and its publishes_at_ack (InFlightWriteBack). Built
@@ -373,7 +392,7 @@ private:
     // segment whose stores have all landed settles at that ACK.
     std::vector<InFlightSegment> in_flight_segments_;
     // Each transfer pins both tiers until the runtime acknowledges the copy.
-    std::unordered_map<std::uint32_t, std::vector<BlockTransfer>> load_backs_;
+    std::unordered_map<std::uint32_t, InFlightLoadBack> load_backs_;
     std::unordered_map<std::uint32_t, InFlightSnapshotStore> snapshot_stores_;
     std::unordered_map<std::uint32_t, InFlightSnapshotRestore> snapshot_restores_;
     std::unordered_map<std::uint32_t, InFlightSharedL2Write> shared_l2_writes_;

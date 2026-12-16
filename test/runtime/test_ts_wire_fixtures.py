@@ -45,9 +45,11 @@ register_cuda_ci(est_time=10, suite="runtime-1gpu")
 from tokenspeed.runtime.engine import zmq_wire  # noqa: E402
 from tokenspeed.runtime.engine.io_struct import (  # noqa: E402
     AbortReq,
+    AdmissionReply,
     BatchTokenIDOutSlim,
     MsgpackDecoder,
     TokenizedGenerateReqInput,
+    TryAddReqInput,
 )
 
 _FIXTURE_DIR = (
@@ -123,6 +125,22 @@ def test_engine_decodes_abort_fixture() -> None:
     aborts = zmq_wire.decode_request_frames(_frames("abort"))
     assert [type(a) for a in aborts] == [AbortReq, AbortReq]
     assert [a.rid for a in aborts] == ["r1", "r2"]
+
+
+def test_atomic_admission_fixture_preserves_the_attempt_and_request() -> None:
+    attempt = MsgpackDecoder(TryAddReqInput).decode(_frames("try_add")[1:])
+    original = MsgpackDecoder(TokenizedGenerateReqInput).decode(
+        _frames("generate_minimal")[1:]
+    )
+    assert attempt.request == original
+    assert attempt.attempt_nonce == "4b6129b3-a674-4fd6-915b-9fa72861f601"
+    reply = MsgpackDecoder(AdmissionReply).decode(_frames("admission_reply"))
+    assert reply.attempt_nonce == attempt.attempt_nonce
+    assert reply.rid == attempt.request.rid
+    assert reply.engine_index == 1
+    assert reply.status == "busy"
+    with pytest.raises(ValueError, match="native atomic admission"):
+        zmq_wire.decode_request_frames(_frames("try_add"))
 
 
 @pytest.mark.parametrize("file_name", ["output_slim", "output_slim_prefix9"])

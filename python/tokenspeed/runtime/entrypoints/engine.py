@@ -54,6 +54,7 @@ from tokenspeed.runtime.engine.supervision import (
 from tokenspeed.runtime.engine.supervision import (
     supervise_schedulers as _supervise_schedulers,
 )
+from tokenspeed.runtime.entrypoints.process_shutdown import SchedulerShutdown
 from tokenspeed.runtime.metrics.config import metrics_enabled
 from tokenspeed.runtime.metrics.relay import MetricsRelay
 from tokenspeed.runtime.metrics.service import metrics_service
@@ -365,34 +366,14 @@ def launch_scheduler_headless(server_args: ServerArgs) -> None:
     kv_bootstrap_server = None
     metrics_relay = None
 
-    # SIGUSR1 reports a child's internal failure (a rank's host sends it as
-    # it fails), so record the failure here: an exit status alone may not
-    # tell the supervisor.
-    child_failed = False
-    # When the first termination was requested; schedulers still running a
-    # grace period later are killed with the rest of the tree.
-    terminate_requested_at: list[float] = []
     # The processes the schedulers started, listed before they are asked to
     # stop: one whose scheduler exits first is no longer below this node, and
     # is killed by this list at the end.
     scheduler_descendants: list[psutil.Process] = []
 
-    def _terminate_schedulers(signum=None, _frame=None):
-        """Forward a shutdown (or child-failure SIGUSR1) to every scheduler."""
-        # A signal can interrupt a buffered log write. Logging here can raise
-        # reentrantly before we record the failure or request any shutdown.
-        nonlocal child_failed
-        if signum == signal.SIGUSR1:
-            child_failed = True
-        if not terminate_requested_at:
-            terminate_requested_at.append(time.monotonic())
-        for proc in scheduler_procs:
-            if proc.is_alive():
-                with contextlib.suppress(psutil.NoSuchProcess):
-                    scheduler_descendants.extend(
-                        psutil.Process(proc.pid).children(recursive=True)
-                    )
-                proc.terminate()
+    shutdown = SchedulerShutdown(
+        scheduler_procs, scheduler_descendants, clock=time.monotonic
+    )
 
     try:
         metrics_service.prepare(server_args)
@@ -409,9 +390,9 @@ def launch_scheduler_headless(server_args: ServerArgs) -> None:
 
         # Install before spawning so a signal in the launch window is not lost;
         # an unhandled SIGUSR1 would kill this supervisor without cleanup.
-        signal.signal(signal.SIGTERM, _terminate_schedulers)
-        signal.signal(signal.SIGINT, _terminate_schedulers)
-        signal.signal(signal.SIGUSR1, _terminate_schedulers)
+        signal.signal(signal.SIGTERM, shutdown)
+        signal.signal(signal.SIGINT, shutdown)
+        signal.signal(signal.SIGUSR1, shutdown)
 
         metrics_service.start(server_args, port_args)
         kv_bootstrap_server = _start_kv_bootstrap_server(server_args)
@@ -428,6 +409,7 @@ def launch_scheduler_headless(server_args: ServerArgs) -> None:
         # The selected reporter is node-owned for every Rust host mode.
         if port_args.metrics_producer_configs:
             metrics_relay = MetricsRelay(port_args.metrics_producer_configs)
+        startup_interrupted = False
         try:
             if server_args.disaggregation_mode == "encode":
                 # The encode ranks host the node's EPD bootstrap server themselves.
@@ -436,7 +418,7 @@ def launch_scheduler_headless(server_args: ServerArgs) -> None:
                     port_args,
                     metrics_relay,
                     parent_death_signal,
-                    stop_requested=lambda: bool(terminate_requested_at),
+                    stop_requested=lambda: bool(shutdown.terminate_requested_at),
                 )
             else:
                 procs, readers = _start_ranks(
@@ -444,18 +426,19 @@ def launch_scheduler_headless(server_args: ServerArgs) -> None:
                     port_args,
                     metrics_relay,
                     parent_death_signal,
-                    stop_requested=lambda: bool(terminate_requested_at),
+                    stop_requested=lambda: bool(shutdown.terminate_requested_at),
                 )
             scheduler_procs.extend(procs)
             scheduler_pipe_readers.extend(readers)
             ready_messages = receive_ready_messages(
                 scheduler_pipe_readers,
                 scheduler_procs,
-                stop_requested=lambda: bool(terminate_requested_at),
+                stop_requested=lambda: bool(shutdown.terminate_requested_at),
             )
         except InterruptedError:
+            startup_interrupted = True
             # A request during rank creation may precede their registration.
-            _terminate_schedulers()
+            shutdown.terminate()
         else:
             for data in ready_messages:
                 if data.get("status") != "ready":
@@ -469,19 +452,25 @@ def launch_scheduler_headless(server_args: ServerArgs) -> None:
 
         failed = _supervise_schedulers(
             scheduler_procs,
-            _terminate_schedulers,
-            terminate_requested_at,
+            shutdown.terminate,
+            shutdown.terminate_requested_at,
             exit_grace_s=_SCHEDULER_EXIT_GRACE_S,
         )
-        if failed or child_failed:
+        if failed and startup_interrupted:
+            # Supervision owns the original deadline, including startup. Keep
+            # the startup-specific diagnostic when a rank outlives that grace.
+            shutdown.check_wait(exit_grace_s=_SCHEDULER_EXIT_GRACE_S)
+        if failed or shutdown.child_failed:
             sys.exit(1)
     finally:
         # Backstop: never leak GPU-holding scheduler trees, whichever path
         # (signal, dead rank, readiness failure) unwound this launcher.
-        _terminate_schedulers()
+        shutdown.terminate()
         remaining_grace = max(
             0.0,
-            terminate_requested_at[0] + _SCHEDULER_EXIT_GRACE_S - time.monotonic(),
+            shutdown.terminate_requested_at[0]
+            + _SCHEDULER_EXIT_GRACE_S
+            - time.monotonic(),
         )
         join_processes(
             scheduler_procs,

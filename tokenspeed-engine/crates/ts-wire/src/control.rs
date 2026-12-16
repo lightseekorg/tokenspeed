@@ -167,6 +167,16 @@ control_struct! {
         success: bool,
     }
 
+    /// Permanently stop admissions and finish accepted work without exiting.
+    DrainReqInput {}
+    /// All admitted requests and transfers ended; the engine stays alive.
+    DrainReqOutput {
+        /// Whether the service drained successfully.
+        success: bool,
+        /// Diagnostic text on refusal.
+        message: String,
+    }
+
     /// Stop scheduling: `abort` aborts what runs, `wait` lets it finish,
     /// `keep` freezes it in place.
     PauseSchedulerReqInput {
@@ -556,6 +566,8 @@ tagged_union! {
         FlushCache(FlushCacheReqInput),
         /// See [`PauseSchedulerReqInput`].
         PauseScheduler(PauseSchedulerReqInput),
+        /// Stop new admissions and finish every accepted request.
+        Drain(DrainReqInput),
         /// See [`ResumeSchedulerReqInput`].
         ResumeScheduler(ResumeSchedulerReqInput),
         /// See [`IsSchedulerPausedReqInput`].
@@ -607,6 +619,8 @@ tagged_union! {
         FlushCache(FlushCacheReqOutput),
         /// See [`PauseSchedulerReqOutput`].
         PauseScheduler(PauseSchedulerReqOutput),
+        /// See [`DrainReqOutput`].
+        Drain(DrainReqOutput),
         /// See [`ResumeSchedulerReqOutput`].
         ResumeScheduler(ResumeSchedulerReqOutput),
         /// See [`IsSchedulerPausedReqOutput`].
@@ -643,6 +657,22 @@ tagged_union! {
 }
 
 impl ControlRequest {
+    /// Whether broadcasts must preserve their order across attention-DP engines.
+    /// Queries may run while a mutating operation waits for its completion.
+    /// Profiler START/STOP retain broadcast ordering even when STOP is allowed
+    /// as cleanup during a pending service drain. The client releases this
+    /// send-order lock before waiting for acknowledgements.
+    pub fn mutates_serving_state(&self) -> bool {
+        !matches!(
+            self,
+            Self::IsSchedulerPaused(_)
+                | Self::IsSleeping(_)
+                | Self::GetInternalState(_)
+                | Self::GetAdmission(_)
+                | Self::GetSharedPrefixPublication(_)
+        )
+    }
+
     /// The tag of the reply this operation gets.
     pub fn reply_tag(&self) -> &'static str {
         match self {
@@ -652,6 +682,7 @@ impl ControlRequest {
             Self::GetSharedPrefixPublication(_) => "GetSharedPrefixPublicationReqOutput",
             Self::FlushCache(_) => "FlushCacheReqOutput",
             Self::PauseScheduler(_) => "PauseSchedulerReqOutput",
+            Self::Drain(_) => "DrainReqOutput",
             Self::ResumeScheduler(_) => "ResumeSchedulerReqOutput",
             Self::IsSchedulerPaused(_) => "IsSchedulerPausedReqOutput",
             Self::UpdateWeightFromDisk(_) => "UpdateWeightFromDiskReqOutput",
@@ -682,6 +713,7 @@ impl ControlOutput {
         match self {
             Self::FlushCache(output) => (output.success, None),
             Self::PauseScheduler(output) => said(output.success, &output.message),
+            Self::Drain(output) => said(output.success, &output.message),
             Self::ResumeScheduler(output) => said(output.success, &output.message),
             Self::UpdateWeightFromDisk(output) => said(output.success, &output.message),
             Self::UpdateWeightsFromDistributed(output) => said(output.success, &output.message),
@@ -714,6 +746,10 @@ mod tests {
     #[test]
     fn a_reply_tag_names_a_reply() {
         let requests = [
+            ControlRequest::Drain(DrainReqInput {
+                rid: None,
+                http_worker_ipc: None,
+            }),
             ControlRequest::FlushCache(FlushCacheReqInput {
                 rid: None,
                 http_worker_ipc: None,

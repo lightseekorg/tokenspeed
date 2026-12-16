@@ -397,9 +397,9 @@ fn accept_errors_preserve_peers_and_recover_listener() {
                 let address = listener.local_addr().unwrap();
                 let endpoint = format!("tcp://{address}");
                 let (incoming, received) = mpsc::channel();
-                let serving = tokio::spawn(super::serve(
+                let serving = tokio::spawn(super::serve_dispatch(
                     listener,
-                    incoming,
+                    std::sync::Arc::new(move |frames| incoming.send(frames).is_ok()),
                     limits(),
                     Duration::from_secs(2),
                 ));

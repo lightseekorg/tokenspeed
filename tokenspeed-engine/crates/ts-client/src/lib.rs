@@ -70,12 +70,20 @@
 
 #![forbid(unsafe_code)]
 
+mod admission_session;
+pub use admission_session::AdmissionSessionSeal;
 mod client;
 mod config;
 mod error;
 mod handshake;
+mod migration;
+mod retirement;
+pub use retirement::RequestRetirement;
 
-pub use client::{ClientListener, EngineClient, EngineLoad, OutputChunk, RequestStream};
+pub use client::{
+    AdmissionResult, ClientListener, EngineClient, EngineLoad, OutputChunk, PendingAdmission,
+    RequestStream,
+};
 pub use config::{ClientConfig, LoadBalance, Routing};
 pub use error::{Error, Result, StreamError};
 pub use handshake::EngineInfo;

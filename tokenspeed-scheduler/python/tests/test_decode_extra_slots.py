@@ -694,3 +694,254 @@ def test_long_decode_retracts_a_ready_request_when_reserved_headroom_runs_out():
     assert scheduler.active_decode_slots() == 0
     assert scheduler.available_lcm_blocks() == 192
     assert scheduler.snapshot_pool_free_blocks() == 192
+
+
+def _ready_spec(rid, admission_id, budget, *, imported=False):
+    spec = _spec(rid, [11, 12])
+    spec.admission_id = admission_id
+    spec.max_new_tokens = budget
+    spec.imported_ready = imported
+    return spec
+
+
+def _submit_specs(scheduler, *specs):
+    scheduler.submit_requests(list(specs))
+    for spec in specs:
+        _send(scheduler, ts.PD.BootstrappedEvent(spec.request_id))
+
+
+def _claim_config(batch_size, residents):
+    cfg = _config(batch_size, residents)
+    cfg.require_ready_claim = True
+    cfg.disable_retraction = True
+    return cfg
+
+
+def test_ready_claim_requires_explicit_completion_policy():
+    cfg = _claim_config(2, 3)
+    cfg.disable_retraction = False
+    cfg.num_snapshot_pages = 1
+    cfg.max_retracted_requests = 0
+    with pytest.raises(ValueError, match="require disable_retraction"):
+        ts.Scheduler(cfg)
+    cfg = _claim_config(2, 3)
+    cfg.debug_force_retraction_interval = 2
+    with pytest.raises(ValueError, match="without debug retraction"):
+        ts.Scheduler(cfg)
+    scheduler = ts.Scheduler(_claim_config(2, 3))
+    for spec, err in [
+        (_ready_spec("x", 1, 0), "finite output budget"),
+        (_ready_spec("x", 0, 4), "admission identity"),
+        (_ready_spec("x", 1, 10000), "exceeds cache capacity"),
+    ]:
+        with pytest.raises(ValueError, match=err):
+            scheduler.submit_requests([spec])
+
+
+def test_ready_claim_gates_execution_and_remote_retirement():
+    scheduler = ts.Scheduler(_claim_config(1, 3))
+    _submit_specs(scheduler, _ready_spec("a", 101, 8), _ready_spec("b", 102, 8))
+    _admit_all(scheduler, ("a", "b"))
+    _ready(scheduler, "b", "a")
+    assert [r.request_id for r in scheduler.ready_candidates()] == ["b", "a"]
+    assert not _forward_ids(scheduler.next_execution_plan())
+    local = ("b", 102, "local", "this-D", "row-b")
+    export = ("a", 101, "remote", "other-D", "other-row")
+    assert scheduler.claim_ready(*local, True)
+    assert scheduler.claim_ready(*local, True)
+    assert not scheduler.claim_ready(*local, False)
+    assert scheduler.ready_supply().preparing_local == 1
+    assert scheduler.claim_ready(*export, False)
+    assert not scheduler.accept_ready(*export)
+    assert not _forward_ids(scheduler.next_execution_plan())
+    assert scheduler.accept_ready(*local)
+    assert scheduler.ready_supply().accepted_waiting == 1
+    assert _forward_ids(scheduler.next_execution_plan()) == ["b"]
+    assert scheduler.ready_supply().free_execution == 0
+    _send(scheduler, _event("Abort", "a"))
+    _send(scheduler, ts.PD.TransferStoppedEvent("a"))
+    _send(scheduler, ts.PD.SucceededEvent("a"))
+    _ready(scheduler, "a")
+    assert scheduler.allocated_request_slots() == 2
+    assert not scheduler.retire_ready("a", 100, *export[2:])
+    assert not scheduler.retire_ready(*export[:-1], "stale-row")
+    assert scheduler.retire_ready(*export)
+    assert scheduler.allocated_request_slots() == 1
+    _advance(scheduler, "b", [43])
+    _finish(scheduler, "b")
+    assert scheduler.allocated_request_slots() == 0
+    scheduler.next_execution_plan()
+    _submit_specs(scheduler, _ready_spec("a", 103, 8))
+    _admit_all(scheduler, ("a",))
+    _ready(scheduler, "a")
+    assert not scheduler.claim_ready(*export, False)
+    assert not scheduler.retire_ready(*export)
+    assert not scheduler.claim_ready("a", 103, *export[2:], False)
+    assert scheduler.ready_supply().unclaimed == 1
+
+
+def test_ready_import_keeps_remote_quota_through_execution_and_cancellation():
+    scheduler = ts.Scheduler(_claim_config(2, 4))
+    _submit_specs(scheduler, _ready_spec("target", 201, 4, imported=True))
+    assert scheduler.ready_supply().preparing_local == 1
+    assert scheduler.ready_supply().free_resident == 3
+    assert scheduler.can_abort_before_admission("target")
+    _admit_all(scheduler, ("target",))
+    assert not scheduler.can_abort_before_admission("target")
+    _ready(scheduler, "target")
+    claim = ("target", 201, "claim", "target-D", "target-row")
+    assert not scheduler.claim_ready(*claim, True)
+    assert not scheduler.complete_ready_import("target", 200, 42)
+    assert scheduler.complete_ready_import("target", 201, 42)
+    assert not scheduler.ready_candidates()
+    assert not scheduler.claim_ready(*claim, False)
+    assert scheduler.claim_ready(*claim, True)
+    assert scheduler.accept_ready(*claim)
+    assert _forward_ids(scheduler.next_execution_plan()) == ["target"]
+    with pytest.raises(ValueError, match="remote request quota"):
+        scheduler.submit_requests([_ready_spec("new", 202, 2, imported=True)])
+    _advance(scheduler, "target", [43])
+    _finish(scheduler, "target")
+    _submit_specs(scheduler, _ready_spec("new", 202, 2, imported=True))
+    _admit_all(scheduler, ("new",))
+    _send(scheduler, _event("Abort", "new"))
+    assert scheduler.ready_supply().preparing_cancelled == 1
+    _send(scheduler, ts.PD.TransferStoppedEvent("new"))
+    assert not scheduler.complete_ready_import("new", 202, 42)
+    assert not scheduler.retire_ready_import("new", 201)
+    assert scheduler.allocated_request_slots() == 1
+    assert scheduler.retire_ready_import("new", 202)
+    assert scheduler.allocated_request_slots() == 0
+
+
+@pytest.mark.parametrize("width", [1, 3])
+def test_completion_budget_survives_competing_landings(width):
+    cfg = _claim_config(1, 2)
+    cfg.require_ready_claim = False
+    cfg.decode_input_tokens = width
+    cfg.num_snapshot_pages = 1
+    cfg.max_retracted_requests = 0
+    cfg.num_device_pages = 601
+    cfg.prefix_granularity = 16
+    cfg.cache_groups = [
+        ts.CacheGroupConfig(
+            group_id="history",
+            block_granularity=16,
+            total_pages=601,
+            attn_kind=ts.AttnKind.Full,
+            transfer_policy=ts.CacheTransferPolicy.FullSuffix,
+        ),
+        ts.CacheGroupConfig(
+            group_id="sliding",
+            block_granularity=16,
+            total_pages=601,
+            attn_kind=ts.AttnKind.SlidingWindow,
+            sliding_window_tokens=64,
+            transfer_policy=ts.CacheTransferPolicy.FullSuffix,
+        ),
+    ]
+    cfg.host_group_packing = []
+    scheduler = ts.Scheduler(cfg)
+    _submit_specs(
+        scheduler, _ready_spec("resident", 1, 4300), _ready_spec("later", 2, 4300)
+    )
+    _admit_all(scheduler, ("resident",))
+    # The input and verify/overlap reserve are materialized on BOTH groups.
+    assert scheduler.active_lcm_blocks() == 2 * ((2 + 4300 + 2 * width + 15) // 16)
+    _ready(scheduler, "resident")
+    remaining = 4299
+    while remaining:
+        plan = scheduler.next_execution_plan()
+        assert _forward_ids(plan) == ["resident"]
+        assert plan.remote_prefill is None
+        assert not plan.aborts
+        progress = min(width, remaining)
+        _advance(scheduler, "resident", [42] * progress)
+        _send(
+            scheduler,
+            _event(
+                "UpdateReserveNumTokens",
+                "resident",
+                reserve_num_tokens_in_next_schedule_event=width,
+            ),
+        )
+        remaining -= progress
+    assert not _forward_ids(scheduler.next_execution_plan())
+    _finish(scheduler, "resident")
+    _admit_all(scheduler, ("later",))
+    assert scheduler.retracted_size() == 0
+
+
+def test_exhausted_bootstrap_token_creates_no_ready_candidate():
+    scheduler = ts.Scheduler(_claim_config(1, 2))
+    _submit_specs(scheduler, _ready_spec("only", 101, 1))
+    _admit_all(scheduler, ("only",))
+    _ready(scheduler, "only")
+    assert not scheduler.ready_candidates()
+    assert not _forward_ids(scheduler.next_execution_plan())
+    _finish(scheduler, "only")
+    assert scheduler.allocated_request_slots() == 0
+
+
+def test_import_watermark_closes_before_bootstrap_and_recovers_with_hysteresis():
+    cfg = _claim_config(4, 8)
+    cfg.num_device_pages = 101
+    cfg.cache_groups[0].total_pages = 101
+    scheduler = ts.Scheduler(cfg)
+
+    # At page size two each landing pays (2 prompt + budget + 2 overlap/verify)/2.
+    _submit_specs(scheduler, _ready_spec("a", 1, 116), _ready_spec("b", 2, 46))
+    _admit_all(scheduler, ("a", "b"))
+    _ready(scheduler, "a", "b")
+    assert scheduler.active_lcm_blocks() == 85
+    assert scheduler.ready_supply().imports_paused
+    with pytest.raises(ValueError, match="capacity pressure"):
+        scheduler.submit_requests([_ready_spec("import", 3, 2, imported=True)])
+    _submit_specs(scheduler, _ready_spec("c", 4, 22), _ready_spec("d", 5, 2))
+    _admit_all(scheduler, ("c",))
+    _ready(scheduler, "c")
+    assert scheduler.active_lcm_blocks() == 98
+    assert scheduler.next_execution_plan().remote_prefill is None
+    _finish(scheduler, "c")
+    assert scheduler.next_execution_plan().remote_prefill is None
+    _finish(scheduler, "b")
+    _admit_all(scheduler, ("d",))
+    assert not scheduler.ready_supply().imports_paused
+    _submit_specs(scheduler, _ready_spec("import", 6, 2, imported=True))
+    _admit_all(scheduler, ("import",))
+
+
+def test_overbudget_step_fails_its_request_and_preserves_other_residents():
+    cfg = _claim_config(2, 3)
+    cfg.require_ready_claim = False
+    scheduler = ts.Scheduler(cfg)
+    _submit_specs(scheduler, _ready_spec("bad", 1, 4), _ready_spec("good", 2, 4))
+    _admit_all(scheduler, ("bad", "good"))
+    _ready(scheduler, "bad", "good")
+    assert _forward_ids(scheduler.next_execution_plan()) == ["bad", "good"]
+    for rid in ("bad", "good"):
+        _advance(scheduler, rid, [42])
+    _send(
+        scheduler,
+        _event(
+            "UpdateReserveNumTokens",
+            "bad",
+            reserve_num_tokens_in_next_schedule_event=99,
+        ),
+    )
+    plan = scheduler.next_execution_plan()
+    assert _forward_ids(plan) == ["good"]
+    [abort] = plan.aborts
+    assert abort.request_id == "bad"
+    assert abort.reason == ts.AbortReason.CompletionBudgetExceeded
+    assert scheduler.retracted_size() == 0
+
+
+def test_local_landing_precedes_earlier_unallocated_import():
+    scheduler = ts.Scheduler(_claim_config(2, 3))
+    _submit_specs(
+        scheduler,
+        _ready_spec("import", 101, 4, imported=True),
+        _ready_spec("local", 102, 4),
+    )
+    _admit_all(scheduler, ("local", "import"))

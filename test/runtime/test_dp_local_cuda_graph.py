@@ -74,6 +74,7 @@ def _runner(
     runner = ForwardStepRunner.__new__(ForwardStepRunner)
     runner.disable = False
     runner.dp_size = 4
+    runner.requires_forward_coordination = True
     runner.disable_padding = disable_padding
     runner.dp_local_graph = local
     runner.capture_bs = capture_bs

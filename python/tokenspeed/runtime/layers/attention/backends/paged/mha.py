@@ -42,6 +42,7 @@ from tokenspeed_kernel.ops.layernorm import weightless_rmsnorm_gated_sigmoid
 from tokenspeed_kernel.ops.quantization import quantize_mxfp8
 from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
+from tokenspeed_kernel.selection import resolve_kernel_override
 
 from tokenspeed.runtime.execution.breakable_cuda_graph import slice_to_real_tokens
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
@@ -171,6 +172,14 @@ class MHAAttnBackend(PagedAttentionBackend):
         ):
             return GLUON_MHA_DECODE_PAGE_SIZE
         return super().resolve_kernel_page_size(config, block_granularity)
+
+    def ready_decode_kernel_choices(self) -> tuple[tuple[str, str | None], ...]:
+        operation = "mha_decode_with_kvcache"
+        override = resolve_kernel_override("attention", operation, None)
+        choice = (
+            f"override:{override}" if override is not None else self.kernel_solution
+        )
+        return ((operation, choice),)
 
     def __init__(self, config: AttnConfig, spec: MHAConfig, *, kernel_page_size: int):
         super().__init__(config, spec, kernel_page_size=kernel_page_size)

@@ -36,6 +36,7 @@ from tokenspeed_kernel.signature import (
     format_signature,
     format_signatures,
 )
+from tokenspeed_kernel.workspace import prepare_torch_blas_workspace
 
 fp8_dtype = torch.float8_e4m3fn
 _FP8_BLOCK_SCALE = ScaleFormat(
@@ -137,6 +138,7 @@ def torch_mm_fp8_blockscale(
     block_size: list[int] | None = None,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    prepare_torch_blas_workspace(A.device)
     assert block_size is not None, "block_size is required for mxfp8 reference"
     if A_scales is None:
         A, A_scales = _reference_mxfp8_quantize(A, block_k=block_size[1])
@@ -202,6 +204,7 @@ def torch_mm_fp8_scaled_mnk(
     block_size: list[int] | None = None,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    prepare_torch_blas_workspace(A.device)
     assert block_size is None, "block_size is not supported for fp8 scaled reference"
     assert (
         A_scales is not None and B_scales is not None
@@ -250,6 +253,7 @@ def torch_mm_fp8_scaled_nkm(
     block_size: list[int] | None = None,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    prepare_torch_blas_workspace(A.device)
     assert block_size is None, "block_size is not supported for fp8 scaled reference"
     assert (
         A_scales is not None and B_scales is not None
@@ -295,6 +299,7 @@ def torch_mm(
     bias: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    prepare_torch_blas_workspace(A.device)
     if out_dtype == torch.float32 and A.dtype in (torch.bfloat16, torch.float16):
         # Widen the accumulator, not a rounded result; CPU mm lacks out_dtype.
         if A.is_cuda:
@@ -352,6 +357,7 @@ def torch_bmm_fp8_blockscale(
     block_size: list[int] | None = None,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    prepare_torch_blas_workspace(A.device)
     assert block_size is not None, "block_size is required for mxfp8 reference"
     if A_scales is None:
         A, A_scales = _reference_mxfp8_quantize(A, block_k=block_size[1])
@@ -432,6 +438,7 @@ def torch_bmm_fp8_scaled(
     block_size: list[int] | None = None,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    prepare_torch_blas_workspace(A.device)
     assert block_size is None, "block_size is not supported for fp8 scaled reference"
     assert A.ndim == 3 and B.ndim == 3, f"Expected 3D inputs, got {A.ndim=} {B.ndim=}"
 
@@ -475,6 +482,7 @@ def torch_bmm(
     bias: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    prepare_torch_blas_workspace(A.device)
     if A_scales is not None:
         raise ValueError("A_scales are not supported for dense reference BMM")
     if B_scales is not None:
@@ -563,6 +571,7 @@ def torch_grouped_bf16_projection(
     x: torch.Tensor, weight: torch.Tensor, out: torch.Tensor | None
 ) -> torch.Tensor:
     """Preserve the original batched projection and its BF16 rounding."""
+    prepare_torch_blas_workspace(x.device)
     if out is None:
         out = x.new_empty((x.shape[0], weight.shape[0], weight.shape[1]))
     # Token-major rows flatten as a view; out= rejects inputs that need grad.

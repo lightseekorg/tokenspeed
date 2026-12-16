@@ -226,6 +226,93 @@ pub fn gated_reply(op: &ControlRequest, success: bool, message: String) -> Contr
     }
 }
 
+/// A service drain acknowledgement follows all terminal request publications.
+pub(crate) fn service_drain_reply(success: bool, message: &str) -> ControlOutput {
+    ControlOutput::Drain(ts_wire::control::DrainReqOutput {
+        rid: None,
+        http_worker_ipc: None,
+        success,
+        message: message.to_owned(),
+    })
+}
+
+/// During service drain, accepted work keeps its scheduler and memory state.
+/// Queries, profiler cleanup and another drain keep their ordinary handlers; mutations
+/// receive their own protocol's failure reply without entering any work queue.
+pub(crate) fn service_drain_refusal(op: &ControlRequest) -> Option<ControlOutput> {
+    const WHY: &str = "service drain is still completing accepted work; retry this control after Drain acknowledges";
+    Some(match op {
+        ControlRequest::Drain(_) => return None,
+        ControlRequest::IsSchedulerPaused(_)
+        | ControlRequest::IsSleeping(_)
+        | ControlRequest::GetInternalState(_)
+        | ControlRequest::GetAdmission(_)
+        | ControlRequest::GetSharedPrefixPublication(_) => return None,
+        // Stopping a recording releases instrumentation and exports evidence;
+        // it neither admits work nor changes scheduler, memory or DMA ownership.
+        // START and unknown kinds remain refused while retirement is pending.
+        ControlRequest::Profile(request) if request.kind == ts_wire::control::PROFILE_STOP => {
+            return None;
+        }
+        ControlRequest::PauseScheduler(_) => pause_reply(false, WHY),
+        ControlRequest::ResumeScheduler(_) => resume_reply(false, WHY),
+        ControlRequest::ReleaseMemoryOccupation(_) => release_reply(false, WHY),
+        ControlRequest::ResumeMemoryOccupation(_) => resume_memory_reply(false, WHY),
+        ControlRequest::FlushCache(_) => {
+            ControlOutput::FlushCache(ts_wire::control::FlushCacheReqOutput {
+                rid: None,
+                http_worker_ipc: None,
+                success: false,
+            })
+        }
+        ControlRequest::Profile(_) => ControlOutput::Profile(ts_wire::control::ProfileReqOutput {
+            rid: None,
+            http_worker_ipc: None,
+            success: false,
+            message: WHY.to_owned(),
+        }),
+        ControlRequest::DemoteSessions(_) => {
+            ControlOutput::DemoteSessions(ts_wire::control::DemoteSessionsReqOutput {
+                rid: None,
+                http_worker_ipc: None,
+                success: false,
+                message: WHY.to_owned(),
+            })
+        }
+        ControlRequest::DemoteCacheGroups(_) => {
+            ControlOutput::DemoteCacheGroups(ts_wire::control::DemoteCacheGroupsReqOutput {
+                rid: None,
+                http_worker_ipc: None,
+                success: false,
+                message: WHY.to_owned(),
+            })
+        }
+        ControlRequest::SetInternalState(_) => {
+            ControlOutput::SetInternalState(ts_wire::control::SetInternalStateReqOutput {
+                rid: None,
+                http_worker_ipc: None,
+                updated: false,
+                server_args: ts_wire::Dict(Vec::new()),
+            })
+        }
+        ControlRequest::UpdateWeightsFromTensor(_) => ControlOutput::UpdateWeightsFromTensor(
+            ts_wire::control::UpdateWeightsFromTensorReqOutput {
+                rid: None,
+                http_worker_ipc: None,
+                success: false,
+                message: WHY.to_owned(),
+            },
+        ),
+        ControlRequest::InitWeightsUpdateGroup(_)
+        | ControlRequest::DestroyWeightsUpdateGroup(_)
+        | ControlRequest::RebalanceExperts(_)
+        | ControlRequest::UpdateWeightsFromDistributed(_)
+        | ControlRequest::UpdateWeightsFromMooncake(_)
+        | ControlRequest::UpdateWeightFromDisk(_)
+        | ControlRequest::ReloadForward(_) => gated_reply(op, false, WHY.to_owned()),
+    })
+}
+
 fn pause_reply(success: bool, message: &str) -> ControlOutput {
     ControlOutput::PauseScheduler(PauseSchedulerReqOutput {
         rid: None,
@@ -346,6 +433,8 @@ pub struct Controls {
 pub enum Effect {
     /// Poll native slot and cache capacity on the control thread.
     AdmissionSnapshot,
+    /// Stop service admissions without cancelling accepted preparation or execution.
+    ServiceDrain,
     /// Read-only query of successful shared-store object confirmations.
     SharedPrefixPublication(String, Vec<i32>, i32),
     /// Cache metadata changes, executed by the control thread on every replica rank.
@@ -532,6 +621,18 @@ impl Controls {
     /// still touch model memory.
     pub fn weights_busy(&self) -> bool {
         !self.weight_ops.is_empty() || !self.internal_ops.is_empty()
+    }
+
+    /// Accepted work that must finish before a service-shutdown acknowledgement.
+    /// Replies already queued are published before the drain reply on one FIFO.
+    pub fn has_pending_operations(&self) -> bool {
+        self.weights_busy()
+            || self.drain.is_some()
+            || self.flushes != 0
+            || self.release_pending
+            || self.reload_pending
+            || self.abort_all
+            || self.cancel_unscheduled
     }
 
     /// Queue the engine's own gated operations, at a rank-identical round.
@@ -767,6 +868,7 @@ impl Controls {
                 );
             }
             ControlRequest::FlushCache(_) => self.flushes += 1,
+            ControlRequest::Drain(_) => return Effect::ServiceDrain,
             ControlRequest::PauseScheduler(pause) => self.pause(&pause.mode),
             ControlRequest::ResumeScheduler(_) => self.resume(),
             ControlRequest::IsSchedulerPaused(_) => {

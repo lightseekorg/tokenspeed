@@ -62,6 +62,23 @@ at that deadline; an arriving terminal or connection failure can end it earlier.
 Stream drop releases admission immediately. Its cleanup waits for an
 in-progress abort and skips an already successful send; failed or interrupted
 sends retain the drop-time abort.
+
+
+Rust adapters that own native retirement observation can use
+abort_for_drain(rid) to send the same engine cancellation while retaining the
+registered output and in-flight ownership. This entry does not fabricate a
+terminal result; drain a native terminal or independently verify retirement
+before dropping the stream. Ready attempts retain their generation-scoped
+abort_ready_attempt entry. The abort and cancel contracts above are unchanged.
+For a bounded diagnostic run, enable the ts_client::native_output target at
+trace level in the embedding frontend's tracing filter. Each accepted CPU output
+row records its request ID, native engine identity, Ready claim, token IDs and
+sequence counters after identity and ordering checks. This trace is off at the
+usual info level and does not read GPU state. A record proves validation at the
+client boundary, not downstream delivery or resource retirement; those require
+the consumer result and native receipts. Token IDs can contain request content,
+so retain these logs only within the diagnostic run's evidence scope.
+
 See the
 [request lifecycle contract](../docs/design/event-loop.md#request-identity-and-submission-failures).
 
@@ -89,6 +106,13 @@ python tokenspeed-engine/crates/ts-wire/tests/fixtures/generate.py
 and update the `ts-wire` structs to match. Give every new field a distinct,
 non-default value in the generator: a field decoded into the wrong slot still
 re-encodes to the same bytes, so only the value checks catch it.
+
+Atomic Ready admission uses the try_add_v2 capability. Its TryAddReqInput
+envelope and AdmissionReply both require the same fresh attempt nonce, so a
+late reply cannot resolve a different use of the request ID. Legacy TryAdd
+payloads are rejected rather than decoded as Add; ordinary Add keeps its
+existing layout. The Python data-plane decoder also refuses TryAdd because
+only the native control plane can commit its capacity and emit the ACK.
 
 The optional `output_token_cumulative_probs_val` tail carries each selected
 token's cumulative probability diagnostic alongside its logprob. The control

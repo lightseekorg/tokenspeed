@@ -53,6 +53,7 @@ from tokenspeed_kernel.ops.tuning import (
     set_autotune_max_num_tokens,
     set_autotune_process_group,
 )
+from tokenspeed_kernel.persistent import register_persistent_buffer_region
 from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.workspace import (
     register_workspace_region as register_kernel_workspace_region,
@@ -502,6 +503,9 @@ class ModelExecutorConfig:
     # Sleep/wake (--enable-memory-saver): decode CUDA graphs are captured into
     # the memory saver's ``cuda_graph`` region so a release can free them.
     enable_memory_saver: bool
+    # Execution groups span attention-DP workers. Routing DP alone does not
+    # require gathered token counts or a shared graph/eager decision.
+    requires_forward_coordination: bool
     enable_nan_detection: bool = False
     disable_autotune: bool = False
     enable_cudagraph_gc: bool = False
@@ -636,6 +640,7 @@ class ModelExecutorConfig:
             query_shard_size=server_args.mapping.attn.qcp_size,
             query_shard_rank=server_args.mapping.attn.qcp_rank,
             enable_memory_saver=server_args.enable_memory_saver,
+            requires_forward_coordination=server_args.mapping.requires_forward_coordination,
             acl_graph_memory_policy=server_args.acl_graph_memory_policy,
             data_parallel_size=server_args.mapping.attn.dp_size,
             attention_tp_size=server_args.mapping.attn.tp_size,
@@ -695,12 +700,22 @@ class ModelExecutor:
         )
         register_kernel_workspace_region(
             partial(self.memory_saver_adapter.named_region, "workspace")
+            if config.enable_memory_saver
+            else None
         )
         register_hc_workspace_region(self.memory_saver_adapter)
         # Split-K and arrival counters (eager buffers and capture arenas) keep
         # their zeros and addresses across a release.
         set_zeroed_state_region(
             partial(self.memory_saver_adapter.named_region, "workspace")
+        )
+        register_persistent_buffer_region(
+            self.device,
+            (
+                partial(self.memory_saver_adapter.named_region, "attention_state")
+                if config.enable_memory_saver
+                else None
+            ),
         )
         self.model_runner = model_runner
         self.sampling_backend = sampling_backend
@@ -919,6 +934,7 @@ class ModelExecutor:
             vocab_size=config.vocab_size,
             max_tokens_per_req=spec_num_tokens,
             device=self.device,
+            memory_saver_adapter=self.memory_saver_adapter,
         )
 
         # A backend that defers dense state writes completes them in the
@@ -2846,6 +2862,24 @@ class ModelExecutor:
     # Slot-state image (SlotStateExporter): the retraction snapshot's blob
     # ------------------------------------------------------------------
 
+    def ready_decode_model_numerics(self) -> tuple[tuple[str, object], ...]:
+        """Pure startup facts for head steps and model-owned index selection."""
+        from tokenspeed.runtime.execution.numerical_choices import (
+            collect_model_decode_numerics,
+        )
+
+        return collect_model_decode_numerics(
+            self.model_runner.model,
+            dtype=self.model_runner.model_config.dtype,
+            cache_target=lambda layer_id: self.token_to_kv_pool.kv_write_target(
+                layer_id, self.runtime_states.valid_cache_lengths[:0], None
+            ),
+            max_bs=(
+                self.model_runner.server_args.max_num_seqs
+                // self.model_runner.server_args.mapping.attn.dp_size
+            ),
+        )
+
     def slot_state_exporters(self) -> tuple[SlotStateExporter, ...]:
         """The owners of per-slot state outside the cache groups, in blob order.
 
@@ -3428,7 +3462,7 @@ class ModelExecutor:
                 )
                 ctx.apply_dp_metadata(
                     dp_metadata,
-                    required=self.model_runner.mapping.requires_forward_coordination,
+                    required=self.config.requires_forward_coordination,
                 )
                 with nvtx_range("sampling_prep", color="yellow"):
                     sampling_start = time.perf_counter() if timing_enabled else 0.0

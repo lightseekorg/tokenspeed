@@ -30,6 +30,7 @@
 //! their send slot ([`EmbeddingSender::send`]), and learns which rooms
 //! concluded, whose slots it then reuses.
 
+use crate::{Copy, PeerConfig, StartError, Transport};
 use std::{
     collections::{HashMap, HashSet},
     net::{IpAddr, SocketAddr},
@@ -49,7 +50,6 @@ use crate::{
     control::{EmbeddingChunk, EmbeddingSender, Readiness},
     http, net,
     status::TransferPoll,
-    Copy, PeerConfig, StartError, Transport,
 };
 
 /// How often the message thread checks for shutdown and expiry.
@@ -324,7 +324,7 @@ impl State {
 enum DataTransport {
     Mooncake(Arc<Transport>),
     Http {
-        sockets: net::Sockets,
+        sockets: Box<net::Sockets>,
         client: ureq::Agent,
     },
 }
@@ -826,7 +826,7 @@ impl Sender {
         let (incoming, messages) = mpsc::channel::<Vec<Bytes>>();
         let transport = if http_rvq {
             DataTransport::Http {
-                sockets: net::Sockets::start(&config.peer.local_ip, incoming)?,
+                sockets: Box::new(net::Sockets::start(&config.peer.local_ip, incoming)?),
                 client: http_data::client(config.transfer_workers),
             }
         } else {

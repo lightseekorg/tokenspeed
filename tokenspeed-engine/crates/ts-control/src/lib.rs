@@ -25,6 +25,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod admission_session;
 pub mod batch_log;
 pub mod cache_ops;
 pub mod calls;
@@ -42,10 +43,12 @@ pub mod kv_events;
 pub mod l3;
 pub mod output;
 pub mod peer;
+pub mod ready;
 pub mod relay;
 pub mod request;
 pub mod request_stats;
 mod request_timing;
+mod retirement;
 pub mod sampling;
 pub mod shared_l2;
 pub mod startup;

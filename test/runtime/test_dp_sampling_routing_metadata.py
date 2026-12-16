@@ -38,6 +38,7 @@ def _graph_route(
     wrapper = ForwardStepRunner.__new__(ForwardStepRunner)
     wrapper.disable = disable
     wrapper.dp_size = dp_size
+    wrapper.requires_forward_coordination = dp_size > 1
     wrapper.disable_padding = disable_padding
     wrapper.max_capture_bs = max_bs
     wrapper.capture_bs = capture_bs
@@ -124,6 +125,7 @@ def test_forward_step_runner_uses_existing_route_for_padding():
     wrapper = ForwardStepRunner.__new__(ForwardStepRunner)
     wrapper.disable = False
     wrapper.dp_size = 1
+    wrapper.requires_forward_coordination = False
     wrapper.disable_padding = False
     wrapper.max_capture_bs = 32
     wrapper.capture_bs = [24, 32]

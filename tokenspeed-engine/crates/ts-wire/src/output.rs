@@ -30,6 +30,59 @@ use crate::{
 };
 
 wire_struct! {
+    /// The authoritative result of an atomic TryAdd admission attempt.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct AdmissionReply: array("AdmissionReply") {
+        /// The original request identity, unchanged by routing.
+        pub rid: String,
+        /// Producing engine, verified against the selected route by the client.
+        pub engine_index: u16,
+        /// Identity of the exact TryAdd attempt, including after request-id reuse.
+        pub attempt_nonce: String,
+        /// `accepted`, `busy` (no side effects), or `rejected` (invalid input).
+        pub status: String,
+        /// A refusal's explanation; never an alternative success signal.
+        pub message: Option<String>,
+        /// Exact installed native admission; absent only for a definitive pre-owner refusal.
+        pub native_admission_id: Option<u64> = None,
+    }
+}
+
+wire_struct! {
+    /// Native Ready occupancy, before an executor contributes its first token.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub struct ReadyLoadCounts: array("ReadyLoadCounts") {
+        /// Remotely claimed landings that still hold source resources.
+        pub landing_cleanup: u64,
+        /// Imports reserving or restoring the target before acceptance.
+        pub import_preparing: u64,
+        /// Accepted requests owned by a local or imported executor.
+        pub executor_owned: u64,
+        /// Configured native writer task limit on each replica rank.
+        pub write_tasks_limit: u64 = 0,
+        /// Maximum occupied task reservations among this replica's ranks.
+        pub write_tasks_reserved: u64 = 0,
+        /// Unretired failed transfer shards/grants; nonzero closes new admission.
+        pub unretired_transfers: u64 = 0,
+    }
+}
+
+wire_struct! {
+    /// Source observation associated with this entire scheduler load report.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ReadyLoadReport: array("ReadyLoadReport") {
+        /// Process incarnation advertised at handshake.
+        pub instance_id: String,
+        /// Strictly increasing within this incarnation, starting at one.
+        pub report_version: u64,
+        /// Unix milliseconds at observation on the producing replica.
+        pub observed_at_unix_ms: u64,
+        /// Local source and executor populations.
+        pub counts: ReadyLoadCounts,
+    }
+}
+
+wire_struct! {
     /// One step's output for a frontend that detokenizes itself.
     ///
     /// Every column is parallel to `rids`. The load fields at the tail are
@@ -109,6 +162,10 @@ wire_struct! {
         pub request_timing: Vec<Option<RequestTiming>> = Vec::new(),
         /// Packed little-endian full-vocabulary rows for each request.
         pub output_full_vocab_topk: Vec<Bytes> = Vec::new(),
+        /// Attempt and executor for each Ready row. Empty on legacy-only batches.
+        pub ready_outputs: Vec<Option<crate::ReadyOutputIdentity>> = Vec::new(),
+        /// Required for load attribution on a Ready connection.
+        pub ready_load: Option<ReadyLoadReport> = None,
     }
 }
 
@@ -134,6 +191,8 @@ pub type PromptTopLogprobRows<'a> = (&'a [Option<Vec<f64>>], &'a [Option<Vec<i32
 pub struct RequestOutput<'a> {
     /// Request id.
     pub rid: &'a str,
+    /// Ready attempt, including the executor binding once accepted.
+    pub ready_output: Option<&'a crate::ReadyOutputIdentity>,
     /// Token ids generated this step.
     pub output_ids: &'a [i32],
     /// The finish type, or `None` while the request runs.
@@ -229,6 +288,7 @@ impl BatchTokenIDOutSlim {
             ("reasoning_tokens", self.reasoning_tokens.len()),
             ("request_timing", self.request_timing.len()),
             ("output_full_vocab_topk", self.output_full_vocab_topk.len()),
+            ("ready_outputs", self.ready_outputs.len()),
         ];
         if let Some((name, found)) = optional
             .iter()
@@ -266,6 +326,7 @@ impl BatchTokenIDOutSlim {
                 .output_full_vocab_topk
                 .get(i)
                 .map_or(&[], Bytes::as_ref),
+            ready_output: self.ready_outputs.get(i).and_then(Option::as_ref),
             output_ids: &self.output_ids[i],
             finish_reason: Some(self.finished_reasons[i].as_str()).filter(|r| !r.is_empty()),
             prompt_tokens: self.prompt_tokens[i],

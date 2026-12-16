@@ -69,9 +69,21 @@ def _kv_producer_options(
     draft dtype means this stage has no draft. Storage admission knobs and
     output-only options do not change the KV produced for fixed tokens.
     """
+    from tokenspeed_kernel.selection import resolve_kernel_override
+
     mapping = args.mapping
     assert mapping is not None
+    mha_decode_kernel_override = resolve_kernel_override(
+        "attention", "mha_decode_with_kvcache", None
+    )
     return {
+        # Decode choices also affect KV written by later decode steps and
+        # Ready continuation semantics. Leave unpinned deployments unchanged.
+        **(
+            {"mha_decode_kernel_override": mha_decode_kernel_override}
+            if mha_decode_kernel_override is not None
+            else {}
+        ),
         "draft_dtype": draft_dtype,
         "numerics": args.numerics,
         # Runtime-config hooks separate plugin execution policy from HF data.

@@ -1,0 +1,84 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="818" viewBox="0 0 1000 818"
+     role="img" aria-labelledby="title desc">
+  <title id="title">How the frontend binds a remote executor</title>
+  <desc id="desc">After D2 reserves capacity, D1 grants an exclusive claim and transfers state.
+    The frontend waits for both D1's confirmation and D2's hello in either order. It matches the
+    request and registers the stream and cancellation target before accepting D2. D2 streams
+    tokens directly. Native resource retirement requires independent evidence from every rank.</desc>
+  <defs>
+    <style>
+      text { font-family: Arial, Helvetica, sans-serif; fill: #142e49; font-size: 19px; text-anchor: middle }
+      .title { font-weight: 700; font-size: 30px; letter-spacing: -.6px; text-anchor: start }
+      .name { font-size: 22px; font-weight: 700 }
+      .label { font-size: 16px; font-weight: 700; letter-spacing: 1.4px }
+      .secondary { fill: #415b70 }
+      .blue { fill: #2354a5 }
+      .green { fill: #006b5e }
+      .white { fill: #fff }
+      .control { fill: none; stroke: #2354a5; stroke-width: 2.6; stroke-dasharray: 7 5; marker-end: url(#control) }
+      .data { fill: none; stroke: #00776a; stroke-width: 3; marker-end: url(#data) }
+    </style>
+    <marker id="control" markerWidth="11" markerHeight="12" refX="10" refY="6" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0 0 11 6 0 12Z" fill="#2354a5"/>
+    </marker>
+    <marker id="data" markerWidth="12" markerHeight="12" refX="11" refY="6" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0 0 12 6 0 12Z" fill="#00776a"/>
+    </marker>
+  </defs>
+
+  <rect width="1000" height="818" fill="#fff"/>
+  <text class="title" x="32" y="48">Binding a remote executor</text>
+  <text class="label secondary" x="968" y="45" style="text-anchor: end">BEFORE THE FIRST DECODE</text>
+
+  <g id="participants">
+    <rect x="32" y="78" width="248" height="62" rx="10" fill="#edf4ff" stroke="#7ca4e0" stroke-width="1.5"/>
+    <rect x="376" y="78" width="248" height="62" rx="10" fill="#142e49"/>
+    <rect x="720" y="78" width="248" height="62" rx="10" fill="#ecf9f6" stroke="#62ad9f" stroke-width="1.5"/>
+    <text class="name" x="156" y="117">D1 · Landing</text>
+    <text class="name white" x="500" y="117">Frontend</text>
+    <text class="name" x="844" y="117">D2 · Peer</text>
+    <path d="M156 141v546M500 141v546M844 141v546" stroke="#adc0cf" stroke-width="2" stroke-dasharray="5 6"/>
+  </g>
+
+  <g id="handoff">
+    <rect x="229" y="161" width="542" height="32" fill="#fff"/>
+    <text class="blue" x="500" y="183">D2 reserves capacity and requests a claim</text>
+    <path class="control" d="M844 202H158"/>
+    <rect x="229" y="222" width="542" height="32" fill="#fff"/>
+    <text class="green" x="500" y="244">D1 grants the claim and sends KV shards and state</text>
+    <path class="data" d="M156 263H842"/>
+  </g>
+
+  <g id="independent-notices">
+    <rect x="34" y="294" width="932" height="137" rx="11" fill="#f3f7fb" stroke="#c7d7e4" stroke-width="1.5"/>
+    <path d="M156 294v137M500 294v137M844 294v137" stroke="#adc0cf" stroke-width="2" stroke-dasharray="5 6"/>
+    <rect x="283" y="306" width="434" height="29" fill="#f3f7fb"/>
+    <text class="label secondary" x="500" y="326">BOTH REQUIRED · EITHER ARRIVAL ORDER</text>
+    <text class="name blue" x="328" y="367">ClaimConfirmed</text>
+    <text class="name blue" x="672" y="367">ExecutorHello</text>
+    <path class="control" d="M156 382h341"/>
+    <path class="control" d="M844 382H503"/>
+    <text class="secondary" x="328" y="412">From the landing owner</text>
+    <text class="secondary" x="672" y="412">After all device fences</text>
+  </g>
+
+  <g id="binding">
+    <rect x="195" y="455" width="610" height="102" rx="10" fill="#142e49"/>
+    <text class="white name" x="500" y="486">Match generation, claim and executor</text>
+    <text class="white" x="500" y="515">Check cancellation and the prefill token boundary.</text>
+    <text class="white" x="500" y="540">Register the output stream and cancellation target.</text>
+    <text class="blue" x="672" y="594">ExecutorAccepted</text>
+    <path class="control" d="M500 609H842"/>
+    <text class="green" x="672" y="649">Direct decode tokens</text>
+    <path class="data" d="M844 664H502"/>
+    <text class="secondary" x="328" y="625">D1 does not relay</text>
+    <text class="secondary" x="328" y="650">the token stream.</text>
+  </g>
+
+  <g id="retirement">
+    <rect x="32" y="702" width="936" height="92" rx="10" fill="#fff6e6"/>
+    <path d="M36 716v64" stroke="#a65610" stroke-width="5" stroke-linecap="round"/>
+    <text class="name" x="500" y="739" style="fill: #81400b">Resource retirement is a separate step</text>
+    <text x="500" y="772">Even after output or cancellation, all ranks must confirm release before issuing a receipt.</text>
+  </g>
+</svg>

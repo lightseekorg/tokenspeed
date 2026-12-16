@@ -41,6 +41,7 @@ std::string NormalizePeerHolderEndpoint(std::string_view holder) {
 Request::Request(const RequestSpec& spec, std::int32_t prefix_granularity, bool awaits_bootstrap)
     : id_{spec.request_id},
       admission_id_{spec.admission_id},
+      imported_ready_{spec.imported_ready},
       session_id_{spec.session_id},
       cache_group_id_{spec.cache_group_id},
       peer_holder_{NormalizePeerHolderEndpoint(spec.peer_holder)},

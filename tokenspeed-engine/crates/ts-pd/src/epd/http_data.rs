@@ -544,17 +544,35 @@ mod tests {
     fn retries_once_after_closed_connection_but_not_on_http_status() {
         use std::io::Read;
 
+        // A single TCP read can stop in the headers. Closing with unread
+        // request bytes can reset the socket and mask the intended EOF or
+        // HTTP status. Consume the full four-byte PUT on every attempt.
+        fn receive_put(listener: &TcpListener, generation: u64) -> TcpStream {
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(REQUEST_TIMEOUT)).unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line, format!("PUT /v1/rvq/1/{generation} HTTP/1.1\r\n"));
+            loop {
+                line.clear();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let mut body = [0; 4];
+            reader.read_exact(&mut body).unwrap();
+            assert_eq!(&body, b"abcd");
+            reader.into_inner()
+        }
+
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = thread::spawn(move || {
-            // Attempt 1: immediately close socket to simulate stale keep-alive EOF.
-            let (first, _) = listener.accept().unwrap();
-            drop(first);
-
-            // Attempt 2: read request and reply 204 No Content.
-            let (mut second, _) = listener.accept().unwrap();
-            let mut buf = [0u8; 512];
-            let _ = second.read(&mut buf);
+            // Lose the first response and require the same lease on retry.
+            drop(receive_put(&listener, 1));
+            let mut second = receive_put(&listener, 1);
             second
                 .write_all(
                     b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -562,8 +580,7 @@ mod tests {
                 .unwrap();
 
             // Attempt 3: reply 409 Conflict; client must not retry HTTP status errors.
-            let (mut third, _) = listener.accept().unwrap();
-            let _ = third.read(&mut buf);
+            let mut third = receive_put(&listener, 2);
             third
                 .write_all(
                     b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",

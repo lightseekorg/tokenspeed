@@ -314,7 +314,16 @@ def test_mm_struct_field_order_is_pinned():
     ]
 
 
-def test_shm_handle_rides_typed_and_consumable():
+def test_shm_handle_rides_typed_and_consumable(monkeypatch):
+    # This codec test exercises real SHM attach/copy/unlink on CPU. Substitute
+    # only the GPU-backed pinned allocator; pinning itself is not its contract.
+    empty = torch.empty
+
+    def cpu_empty(*args, **kwargs):
+        assert kwargs.pop("pin_memory") is True
+        return empty(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", cpu_empty)
     tensor = torch.full((8,), 2.0, dtype=torch.float16)
     handle = ShmTensorHandle.publish(tensor)
     item = MultimodalDataItem(modality=Modality.IMAGE, hash=1, feature_shm=handle)
@@ -438,3 +447,23 @@ def test_encode_request_roundtrips_with_its_feature_out_of_band():
     assert item.modality == Modality.IMAGE
     assert (item.hash, item.pad_value, item.offsets) == (9, 3, [(0, 4)])
     assert torch.equal(item.feature, feature)
+
+
+def test_ordinary_prefill_session_is_preserved_by_real_msgpack_codec():
+    from tokenspeed.runtime.engine.io_struct import RequestAdmissionSession
+    from tokenspeed.runtime.sampling.sampling_params import SamplingParams
+
+    scope = RequestAdmissionSession("p-session", 73, "nonce:prefill", 1000)
+    request = TokenizedGenerateReqInput(
+        rid="p-session",
+        input_ids=[1, 2],
+        sampling_params=SamplingParams(),
+        retirement_nonce=scope.retirement_nonce,
+        admission_session=scope,
+    )
+    decoded = msgspec.msgpack.decode(
+        msgspec.msgpack.encode(request), type=TokenizedGenerateReqInput
+    )
+    assert decoded.admission_session == scope
+    assert decoded.ready_generation is None
+    assert decoded.ready_deadline_unix_ms is None

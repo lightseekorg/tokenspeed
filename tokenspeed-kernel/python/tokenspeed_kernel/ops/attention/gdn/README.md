@@ -13,6 +13,23 @@ sets both indices to `-1`. The scan skips the slot, so a full token bucket
 can be replayed with fewer active requests. The indexed checkpoint scratch
 uses the pool dtype.
 
+## Retained launch buffers
+
+The FlashInfer FP32 pretranspose decoder caches zero index and sequence-bound
+buffers by batch size and device. The Hopper prefill launcher retains its
+tensormap workspace through FlashInfer's buffer cache. These allocations enter
+the runtime's per-device persistent-buffer region on misses and growth; the
+runtime registers that context before warmup. This preserves their addresses
+and contents through weights release/resume without changing the operator,
+PDL, compile key or transient output allocation.
+
+The adapters use private host-function namespaces and leave installed
+FlashInfer modules untouched. Standalone kernel users retain the ordinary
+Torch allocation policy. Persistent-buffer observations are weak and do not
+keep evicted buffers alive. GPU lifecycle coverage must include eager batch
+growth, CUDA graph use and repeated release/resume, checking both the ordinary
+allocator's zero occupancy and these buffers' exact content and addresses.
+
 ## Triton prefill KKT
 
 Accumulate `K @ K.T` before applying the row-wise beta scaling. This avoids

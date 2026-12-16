@@ -78,6 +78,10 @@ batch runs next. A stable batch reuses its cached route and padding.
 
 ### One decode metadata path
 
+Live forwards and prefill-graph capture pass the executor's memory-saver adapter
+to the same managed cache-metadata builder. Its packed tables belong to the
+CPU-backed attention-state region and retain their storage across weights sleep.
+
 `AttentionBackend.refresh_decode_metadata(bs, actual_bs, req_pool_indices,
 seq_lens, *, forward_mode, block_tables, num_extends, for_graph_replay,
 **cache_kwargs)` is the ONLY way decode metadata is prepared:
@@ -3222,8 +3226,16 @@ After target forward, borrowed input storage and collective counts are restored.
 The context's `input_num_tokens` keeps the packed target extent until sampling and
 NaN checks consume the target outputs.
 
-By default attention DP ranks agree on one physical capacity while actual request
-counts may differ or be zero. Padding retains one physical anchor, contributes
+When execution groups span attention DP workers, ranks agree on one physical
+capacity while actual request counts may differ or be zero. The executor's
+explicit `requires_forward_coordination` capability comes from the mapping,
+separately from the DP count used for routing and per-replica capacity. Fully
+local workers select and pad decode graphs by their local batch; the host need
+not supply global token counts. A shared-storage rendezvous may still supply
+those counts, but peer prefill or graph capacity does not constrain independent
+execution. Coordinated workers continue to require the global decode-or-idle
+phase and capture bound; missing metadata never selects a local fallback.
+Padding retains one physical anchor, contributes
 no acceptance reward, writes to the dummy slot and discards outputs.
 The live-row mask must exclude padding from expert-load accounting.
 

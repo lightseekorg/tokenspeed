@@ -63,7 +63,8 @@ peer = Settings(mode='decode',
         ib_device='', regions=[(address, size)], engine_rank=0),
     role_settings=Settings(arena_base=address, layout=layout, tp_size=1, tp_rank=0,
         waiting_timeout_s=10.0, retirement_timeout_s=None, heartbeat_interval_s=1.0,
-        heartbeat_max_failures=2))
+        heartbeat_max_failures=2, ready_write_tasks=0,
+        ready_control_port=None, ready_control_key=None))
 bootstrap = Settings(transfer_peer=peer, epd_receive=None)"
             ),
             Some(&locals),
@@ -219,6 +220,7 @@ fn a_decode_peer_hears_of_a_prompt_when_the_plan_with_its_last_chunk_reaches_the
                 tokens: (0..tokens).map(|t| 1000 * room as i32 + t).collect(),
                 max_new_tokens: 4,
                 max_cached_prefix_tokens: i32::MAX,
+                imported_ready: false,
             }])
             .unwrap();
     }
@@ -354,6 +356,7 @@ class BlockingForwardPlane(Base):
             tokens: (0..16).collect(),
             max_new_tokens: 4,
             max_cached_prefix_tokens: i32::MAX,
+            imported_ready: false,
         }])
         .unwrap();
     scheduler

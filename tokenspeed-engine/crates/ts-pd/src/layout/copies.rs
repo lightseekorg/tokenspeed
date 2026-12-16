@@ -180,7 +180,7 @@ impl<'a> Transfer<'a> {
                         return Err(LayoutError::new(format!(
                             "cache group {:?} has no owner-filter decision",
                             spec.group_id
-                        )))
+                        )));
                     }
                     Some(None) => continue,
                     Some(Some(filter)) => filter.owner_rank,

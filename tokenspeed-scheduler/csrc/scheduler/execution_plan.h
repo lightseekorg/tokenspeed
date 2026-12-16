@@ -47,6 +47,8 @@ enum class AbortReason : std::uint8_t {
     // its admission (or restore) can never be funded, so it is aborted
     // instead of waiting for good (docs/design/scheduler.md §1.4).
     kNoProgress = 1,
+    // This request asked to grow beyond the physical budget granted at landing.
+    kCompletionBudgetExceeded = 2,
 };
 
 // A request the scheduler finished this round: already Finished on every

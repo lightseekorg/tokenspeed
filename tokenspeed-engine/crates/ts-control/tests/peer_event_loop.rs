@@ -476,7 +476,11 @@ impl DataPlane for HookedDevice {
     fn poll_replay_retirement(&mut self) -> Result<u64, DataPlaneError> {
         Ok(0)
     }
-    fn release(&mut self, rids: &[String], _: Option<u64>) -> Result<(), DataPlaneError> {
+    fn release(
+        &mut self,
+        rids: &[String],
+        _: Option<u64>,
+    ) -> Result<std::sync::mpsc::Receiver<Result<(), String>>, DataPlaneError> {
         if let Some(log) = &self.hooks.events {
             let mut entries = log.lock().unwrap();
             for r in rids {
@@ -486,7 +490,9 @@ impl DataPlane for HookedDevice {
         for r in rids {
             self.gen.remove(r);
         }
-        Ok(())
+        let (send, receive) = std::sync::mpsc::channel();
+        send.send(Ok(())).unwrap();
+        Ok(receive)
     }
     fn land(&mut self, _: Option<(i32, Vec<i32>)>, _: Option<i32>) -> Result<(), DataPlaneError> {
         Ok(())
@@ -656,6 +662,8 @@ fn spawn_rank(
                 ep: None,
             },
             Subsystems {
+                ready: None,
+                admission_sessions: None,
                 transfer,
                 embeddings: None,
                 metrics: None,
@@ -760,6 +768,11 @@ fn blocked_peer_read_case(remappable: bool) {
             !self.pending.is_empty()
         }
         fn has_room(&self, _: u64) -> bool {
+            false
+        }
+        fn request_retirement_pending(&self, _: &str) -> bool {
+            // This fixture supplies PD events without owning DMA or rooms.
+            // The real peer READ worker owns the blocked transfer and its fence.
             false
         }
     }
@@ -1561,6 +1574,10 @@ impl TransferPeer for InstantPrefillTransfer {
         !self.pending.is_empty()
     }
     fn has_room(&self, _: u64) -> bool {
+        false
+    }
+    fn request_retirement_pending(&self, _: &str) -> bool {
+        // Sends finish inline. Only their notifications wait for the next poll.
         false
     }
 }

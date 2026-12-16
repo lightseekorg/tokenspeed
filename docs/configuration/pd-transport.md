@@ -244,7 +244,11 @@ contacts only unacknowledged targets and stops early on full acknowledgment,
 a cache identity change, or loss of the Prefill node. Exhausting the retries
 does not prove remote writes have stopped. Use a fresh room for every request.
 
-The timeout affects only that receive. It does not stop the Decode engine or
+In a Decode Ready pool, the ACK deadline never authorizes reuse of advertised
+pages. A missing writer acknowledgment keeps the landing pinned and the
+retirement receipt outstanding. A subsequent acknowledgment permits cleanup.
+
+The ordinary timeout affects only that receive. It does not stop the Decode engine or
 replace the shared registration.
 
 Timeout retirement logs `event=ts_decode_kv_timeout_release`, with missing
