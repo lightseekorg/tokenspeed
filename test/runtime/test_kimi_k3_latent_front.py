@@ -78,6 +78,9 @@ class UnloadedExperts(nn.Module):
             self.weights[:tokens],
         )
 
+    def prepare_mega_moe_inputs(self, *args):
+        return None
+
     def forward(
         self,
         *,
@@ -88,6 +91,7 @@ class UnloadedExperts(nn.Module):
         do_finalize,
         out=None,
         defer_topk_reduce=False,
+        routing_prepared=None,
         routing_staged,
     ):
         assert out is None and not defer_topk_reduce and not routing_staged

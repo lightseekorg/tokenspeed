@@ -572,7 +572,8 @@ class CacheGroupRouter(AttentionBackend):
             self._offload_adapter.commit(accept_lengths)
 
     def prepare_kv_release(self) -> None:
-        """Drop transient per-step offload tensors before kv_cache sleep."""
+        """Drop per-step write slots and offload tensors before kv_cache sleep."""
+        self.sparse_topk.write_slots.clear()
         if self._offload_adapter is not None:
             self._offload_adapter.clear_step_state()
 
@@ -1008,7 +1009,8 @@ class CacheGroupRouter(AttentionBackend):
         block drafters hand it to their fused prep kernels).
         """
         bs = cache_start.shape[0]
-        # Window positions run cache_start .. cache_start+n-1.
+        # The device kernel rewrites the slots without bumping their Torch version.
+        self.sparse_topk.write_slots.clear()
         self.stacks.compute_window_locations(bs, cache_start, num_tokens)
         self._decode_request_offset = 0
         self._publish_decode_locations(bs, num_tokens)

@@ -321,32 +321,38 @@ NUMA balancing enabled, ROCm keeps `hipHostMalloc`: NUMA balancing migrates
 registered pages, and every migration suspends the process's GPU queues (see
 the server configuration's "Scheduler and memory" section).
 
-An L2 buffer retains a 4 KiB-aligned tensor view when the Disk tier requires
-direct I/O alignment, or on NVIDIA CUDA with the native allocator and
-`pinned_use_cuda_host_register:True`.
-Allocation and the executor's pinned reservation derive their padding from the
-same alignment constant. Other allocation policies and the snapshot pool retain
-their original allocation sizes. Ratio and explicit L2 sizes may lose whole
-LCM blocks to fit alignment padding in their original pinned reservation, when
-at least one block remains. Ratio sizing is also capped to every rank's Host
-memory share; an explicit size that exceeds the Host memory budget is refused.
-When the buffer is aligned, block alignment must divide its 4 KiB alignment;
-unsupported alignments are rejected before allocation.
-Ranks agree on the resulting block count before allocation. In the default
-path, tensor ownership and asynchronous-copy lifetime tracking remain with PyTorch.
+With the PyTorch allocator, L2 retains a 4 KiB-aligned tensor view when
+the Disk tier requires direct I/O alignment or when NVIDIA CUDA uses the
+native allocator with `pinned_use_cuda_host_register:True`. The allocation
+and its pinned reservation use the same alignment padding. The retraction
+snapshot needs no such padding. Block alignment must divide 4 KiB for
+aligned buffers. PyTorch owns the tensors and tracks asynchronous copies.
 
-NVIDIA L2 may instead use an explicitly configured registration chunk size.
-Its dedicated anonymous mapping remains continuous and OS-page aligned; chunks
-change registration calls only, never cache geometry or pointers. The pinned
-budget uses the page-rounded payload rather than PyTorch allocator buckets.
-Registration proceeds sequentially within each worker and concurrently across
-workers unless node-local serialization is requested. Tensor storage retains
-the mapping through all views; its owner waits for the allocating worker's
-CUDA device before unregistering and unmapping. A failed registration rolls
-back completed chunks. If CUDA refuses cleanup, the mapping is retained
-rather than unmapped while potentially in use. Snapshot and slot-state pools
-continue to use PyTorch. These buffers are owned and used by one worker's
-CUDA device; they must not be submitted to another device.
+Both ratio and explicit L2 sizes may lose whole LCM blocks to fit alignment
+padding in the original pinned reservation if at least one block remains.
+Ratio sizing also caps L2 to each rank's Host memory share. An explicit
+size that exceeds the Host memory budget is rejected. Ranks agree on the
+resulting block count before allocation.
+
+On NVIDIA, a positive registration chunk size applies to both Host L2 and
+the retraction snapshot page pool. Each pool has a separate contiguous,
+OS-page-aligned mapping. The pinned budget rounds each payload up to whole
+OS pages independently. The separate slot-state arena still uses PyTorch.
+For NUMA-bound mappings or when either Host sleep option is enabled, ranks
+account for prefault reserves before agreeing on the L2 block count. The
+reserves apply to the bound NUMA node (or the whole host without a binding)
+and any hard memory cgroup limit. Prefaulted mappings recheck available
+memory under the prefault lock at allocation and on wake.
+
+Chunks change registration calls only, never cache geometry or pointers.
+Each worker registers chunks sequentially. Workers register concurrently
+unless node-local serialization is requested, in which case both pools
+use the same registration lock. Tensor storage retains the mapping through
+all views. Its owner waits for the allocating worker's CUDA device before
+unregistering and unmapping. A failed registration rolls back completed
+chunks. If CUDA refuses cleanup, the mapping is retained
+to avoid unmapping memory still in use. Only the allocating worker's CUDA
+device may use these buffers.
 
 Registration chunks are rounded down to multiples of both the Host LCM block
 and the OS page size; the requested limit must fit at least one such unit on every rank. Ranks
@@ -3688,10 +3694,18 @@ admission, eviction, prefill watermarking, and victim selection track each
 L1 mapped host pool alongside the GPU LCM pool without cross-pool candidate
 scanning, and reject unsupported GDS or Host L2 combinations explicitly.
 The group's prefix location index starts at its own parent, not at the first
-shared parent. Only L1 mapped Host groups count pinned prefix entries
-incrementally so admission can read their reclaimable capacity without
-walking the index. Shared GPU and Disk groups skip this accounting. Host L2
-continues to track pins per boundary for eviction.
+shared parent. Across every tier (Device L1, L1-mapped Host, Host L2, and Disk
+L3), `PrefixCacheIndex::NumPinnedEntries` maintains its pinned-entry count in
+O(1) directly on `CacheBlockControl`'s `1 <-> 2` ownership transitions via an
+RAII binding (`CacheBlockPinnedCounterBinding`), so admission, metrics, and
+clearability checks read pinned counts without walking the index; Host L2
+entries also bind their `BoundaryTree::Node` pinned counter as the secondary
+counter on `CacheBlockControl` for eviction. Each physical `CacheBlock` can
+bind to at most one `PrefixCacheIndex` entry at a time. While a cross-thread
+peer unpin (`PeerPinRelease::Release()`) is pending completion on the scheduler
+thread (`kPending` set before `finishPeerRelease()`), the entry remains counted
+as pinned until `finishPeerRelease()` drains it, keeping clearability checks
+conservative and Debug exact-walk assertions race-free.
 The normal scheduler tables and PD transfer manifests carry the pages of
 each group, so the prefill and decode ranks may use different placements.
 Device history, hot rows and metadata fit the ordinary device budget.

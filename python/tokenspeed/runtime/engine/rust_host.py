@@ -65,6 +65,7 @@ from multiprocessing import Pipe
 from multiprocessing.connection import Connection
 from multiprocessing.reduction import ForkingPickler
 from pathlib import Path
+from typing import Any
 
 import msgspec
 import torch
@@ -687,8 +688,6 @@ class HostConfig:
         max_req_input_len: The longest prompt.
         logprob_servability: Which logprobs the engine returns; its
             ingress refuses the others.
-        lm_head_tp_under_dp: LM-head TP under attention DP, which cannot
-            compute prompt logprobs.
         stream_interval: The server's streaming interval.
         spec_num_tokens: The verify width with speculative decoding, else
             None.
@@ -725,6 +724,8 @@ class HostConfig:
         memory_saver: ``--enable-memory-saver``: memory can be released.
         memory_regions: The regions this engine can release.
         backup_device_kv: The device preserves prefix pages across KV sleep.
+        release_host_cache_on_sleep: Clear local L2 before weight sleep.
+        release_snapshot_on_sleep: Check for live snapshots before weight sleep.
         allow_reload_forward: ``--allow-reload-forward``: the reload_forward control call is served.
         metrics_prometheus_dir: ``PROMETHEUS_MULTIPROC_DIR``, where the host
             writes its Prometheus series, when the Prometheus reporter is
@@ -797,7 +798,6 @@ class HostConfig:
     max_model_len: int
     max_req_input_len: int
     logprob_servability: LogprobServability
-    lm_head_tp_under_dp: bool
     stream_interval: int
     spec_num_tokens: int | None
     ngram_context_len: int
@@ -820,6 +820,8 @@ class HostConfig:
     memory_saver: bool
     memory_regions: tuple[str, ...]
     backup_device_kv: bool
+    release_host_cache_on_sleep: bool
+    release_snapshot_on_sleep: bool
     allow_reload_forward: bool
     metrics_prometheus_dir: str | None
     metrics_relay_endpoint: str | None
@@ -911,6 +913,8 @@ class HostDataPlane:
     and touch no stream.
     """
 
+    _signal_emitter: Any = None
+
     def __init__(
         self,
         handle,
@@ -956,19 +960,44 @@ class HostDataPlane:
         # on.
         self._grammar_entries: HostGrammarEntries | None = None
         self._gc_hooks = GcHooks(full_collection_interval=FULL_COLLECTION_INTERVAL)
+        self._signal_emitter = None
+
+    def set_signal_poller(self, handle: Any) -> None:
+        """Bind Rust's zero-GIL pinned host signal poller."""
+        emitter = self._device.attach_signal_poller(handle)
+        self._signal_emitter = emitter
+        if emitter is not None and self._epd is not None:
+            self._epd.set_signal_emitter(emitter)
+
+    def check_device_health(self) -> None:
+        """Non-blocking device error check invoked on stalled signal polls."""
+        if self._signal_emitter is not None:
+            self._signal_emitter.check_device_health()
 
     @staticmethod
     def control_thread_guard() -> AbstractContextManager:
-        """What the host's control thread runs under while it serves: it runs
-        the completion queries only, and device work crosses only through the
-        forward thread (``maybe_control_plane_guard``)."""
+        """What the host's control thread runs under while it serves: device
+        work crosses only through the forward thread, and completion sync runs
+        on the completion thread under ``enter_completion_thread``
+        (``maybe_control_plane_guard``)."""
         return maybe_control_plane_guard()
 
     def enter_forward_thread(self) -> None:
         """Called once by the host's forward thread, before its first
         operation."""
         threading.current_thread().name = "tokenspeed::forward"
-        self._device.bind_forward_thread()
+        self._device.bind_device_thread()
+
+    def enter_completion_thread(self) -> AbstractContextManager:
+        """Called once by the host's completion thread, before waiting on any
+        forward's copy event. Binds this rank's device first so event syncs
+        never allocate a spurious context on device 0, then enters the
+        control-plane dispatch guard."""
+        threading.current_thread().name = "tokenspeed::complete"
+        self._device.bind_device_thread()
+        guard = maybe_control_plane_guard()
+        guard.__enter__()
+        return guard
 
     def finish_startup(self) -> None:
         """End the startup requests: the forwards from here on serve."""
@@ -1051,7 +1080,7 @@ class HostDataPlane:
     def execute(
         self,
         plan,
-        dp: tuple[list[int], list[int], list[int], bool] | None,
+        dp: tuple[list[int], list[int], list[int], list[int], bool] | None,
         ngram: tuple[list[list[int]], list[int]] | None,
         grammar_advance: list[bool] | None,
         logprobs: tuple[tuple[list[int], list[int], list[int], int] | None, int] | None,
@@ -1063,8 +1092,8 @@ class HostDataPlane:
         Args:
             plan: The round's plan.
             dp: With attention DP, every rank's batch: tokens, requests and
-                prefill rows each, and whether this rank runs an idle forward
-                in place of its batch. None without attention DP.
+                prefill rows each, ranks scoring prompts, and whether this rank
+                runs an idle forward in place of its batch. None without attention DP.
             ngram: Engram's input windows and positions for the batch, None
                 for a model without Engram.
             grammar_advance: With a grammar row in the batch, whether each
@@ -1082,11 +1111,12 @@ class HostDataPlane:
         dp_metadata = None
         idle_forward = False
         if dp is not None:
-            num_tokens, batch_sizes, num_extends, idle_forward = dp
+            num_tokens, batch_sizes, num_extends, prompt_ranks, idle_forward = dp
             dp_metadata = DpForwardMetadata.from_ranks(
                 global_num_tokens=num_tokens,
                 global_batch_size=batch_sizes,
                 global_num_extends=num_extends,
+                prompt_logprob_ranks=frozenset(prompt_ranks),
                 need_idle_forward=idle_forward,
             )
         forward_ops = plan.forward
@@ -1195,6 +1225,8 @@ class HostDataPlane:
         self._gc_hooks.note_round(forwarded=results is not None or idle_forward)
         if results is None:
             return None
+        if self._signal_emitter is not None:
+            self._signal_emitter.emit_forward_done(results.copy_event)
         return _Dispatched(
             results,
             ForwardMode.from_num_extends(
@@ -1203,18 +1235,18 @@ class HostDataPlane:
         )
 
     def complete(self, dispatched: _Dispatched) -> tuple:
-        """Wait for a forward's host copies to land (the control thread: the
-        event wait releases the interpreter lock), and return its sampled
-        tokens, kept lengths, logprobs, NaN flags and, on the P role, each
-        row's bootstrap payload (``next_input_ids``), as the commit reads
-        them; then, when the host exports metrics, the serving-time kernel
-        compilations and their seconds so far; where this side advanced the
-        grammar matchers, each row's index of the token that ended its
-        grammar; and, when the forward computed any, its planned prompt
-        rows' logprobs, their top-k alternatives and the prefill rows'
-        sampled-token alternatives (values and ids each), None for those it
-        did not. Numeric logprob buffers retain CPU storage while Rust copies
-        them into owned vectors; no per-element Python list is built."""
+        """Wait for a forward's host copies to land (the completion thread
+        ``tokenspeed::complete``: the event wait releases the interpreter lock),
+        and return its sampled tokens, kept lengths, logprobs, NaN flags and, on
+        the P role, each row's bootstrap payload (``next_input_ids``), as the
+        commit reads them; then, when the host exports metrics, the serving-time
+        kernel compilations and their seconds so far; where this side advanced
+        the grammar matchers, each row's index of the token that ended its
+        grammar; and, when the forward computed any, its planned prompt rows'
+        logprobs, their top-k alternatives and the prefill rows' sampled-token
+        alternatives (values and ids each), None for those it did not. Numeric
+        logprob buffers retain CPU storage while Rust copies them into owned
+        vectors; no per-element Python list is built."""
         results = dispatched.results
         results.sync()
         compiles = compile_stats() if self._report_compiles else None
@@ -1315,15 +1347,18 @@ class HostDataPlane:
         (``run_remote_prefill_landing``)."""
         self._device.run_remote_prefill_landing(spec_candidates, cache_slot)
 
-    def idle_forward(self, dp: tuple[list[int], list[int], list[int]]) -> None:
+    def idle_forward(
+        self, dp: tuple[list[int], list[int], list[int], list[int]]
+    ) -> None:
         """A frozen round's idle forward: every rank's tokens, requests and
-        prefill rows."""
-        num_tokens, batch_sizes, num_extends = dp
+        prefill rows, plus the ranks scoring prompts."""
+        num_tokens, batch_sizes, num_extends, prompt_ranks = dp
         self._device.run_idle_forward(
             DpForwardMetadata.from_ranks(
                 global_num_tokens=num_tokens,
                 global_batch_size=batch_sizes,
                 global_num_extends=num_extends,
+                prompt_logprob_ranks=frozenset(prompt_ranks),
                 need_idle_forward=True,
             )
         )
@@ -2011,7 +2046,6 @@ class HostBootstrap:
                     supports_prompt_logprobs=specs.supports_prompt_logprobs,
                     vocab_size=model_config.vocab_size,
                 ),
-                lm_head_tp_under_dp=mapping.attn.has_dp and mapping.lm_head.has_tp,
                 stream_interval=server_args.stream_interval,
                 spec_num_tokens=(
                     decode_input_tokens if spec_algorithm is not None else None
@@ -2068,6 +2102,8 @@ class HostBootstrap:
                 memory_saver=server_args.enable_memory_saver,
                 memory_regions=tuple(regions),
                 backup_device_kv=server_args.backup_device_kv,
+                release_host_cache_on_sleep=server_args.release_host_cache_on_sleep,
+                release_snapshot_on_sleep=server_args.release_snapshot_on_sleep,
                 allow_reload_forward=server_args.allow_reload_forward,
                 metrics_prometheus_dir=(
                     os.environ["PROMETHEUS_MULTIPROC_DIR"]
@@ -2334,6 +2370,12 @@ def prepare_bootstrap(
         if requires_v3
         else memory_protocol.WEIGHT_UPDATE_PROTOCOL
     )
+    if server_args.release_snapshot_on_sleep:
+        # Protocol 4 does not guard a snapshot-only release.
+        minimum_protocol = memory_protocol.SNAPSHOT_SLEEP_PROTOCOL
+    elif server_args.release_host_cache_on_sleep:
+        # Older hosts drain L1 only and cannot authorize dropping Host pages.
+        minimum_protocol = memory_protocol.HOST_CACHE_SLEEP_PROTOCOL
     return requires_v3, functools.partial(
         _build_rank, connection, launch_args, minimum_protocol, requires_v3
     )

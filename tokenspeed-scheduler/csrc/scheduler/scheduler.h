@@ -59,6 +59,7 @@
 #include "scheduler/prefill_policy.h"
 #include "scheduler/request.h"
 #include "scheduler/types.h"
+#include "utils.h"
 
 namespace tokenspeed {
 
@@ -152,6 +153,15 @@ public:
         bool apply_prefill_watermark;
     };
     ExecutionPlan NextExecutionPlan(PlanOptions options);
+    // Take the writes that can run immediately after feedback. The next
+    // plan includes any early writes the runtime has not taken.
+    std::vector<SharedL2WriteOperation> TakeEarlySharedL2Writes();
+
+    // Advance L3, Disk, and Peer Host-tier prefetching without planning a
+    // device forward batch or device cache operations (used while an async
+    // overlap forward queue is at capacity). Shares the exact unbounded
+    // L3 -> Disk -> Peer stage with NextExecutionPlan().
+    ExecutionPlan PreparePrefetch();
 
     // What the control plane's prefill-delay vote reads from every
     // attention-DP rank before deciding a plan. Read-only.
@@ -170,14 +180,15 @@ public:
     // Resident chunks must be able to consume their own reservations.
     static constexpr float kPrefillWatermark = 0.9F;
 
-    // With a shared L2 pool (SchedulerConfig::shared_l2_config) a waiting
-    // prompt is admitted only once its lookup is answered. Before a plan the
-    // runtime starts the lookups, asks the pool's owner about all of them in
-    // one request, waits for its reply and applies the answers.
-    //
-    // The waiting prompts' lookups not handed out yet, each once. A prompt
-    // whose Device prefix already covers what it may reuse asks nothing.
+    // Collect admission lookups before planning. This supersedes provisional
+    // lookups, including those still waiting for a reply. Full Device hits
+    // can proceed without a pool lookup.
     std::vector<SharedL2Lookup> StartSharedL2Lookups();
+    // During a forward, estimate waiting work and protect hits. A provisional
+    // reply alone cannot admit a prompt.
+    std::vector<SharedL2Lookup> StartProvisionalSharedL2Lookups();
+    // Answers match by request ID. Pass only current replies here. The runtime
+    // must discard superseded replies and release their tickets when they arrive.
     // Mirrors the pool's answers into the proxy Host tier, each for the
     // request it names; returns the proxy blocks created, each with the pool
     // page a load-back from it reads. An answer the scheduler cannot take --
@@ -436,6 +447,7 @@ public:
     }
 
 private:
+    std::vector<SharedL2Lookup> collectSharedL2Lookups(bool provisional);
     friend struct SchedulerTestAccess;
     bool clearCache(bool include_host);
     bool cacheIsClearable(bool include_host) const;
@@ -657,7 +669,15 @@ private:
     // and one whose finish overtook an overlapped decode settles with that
     // decode's result -- paused or not, plan or no plan.
     void settleFinishedRequests();
-    std::optional<WriteBackOperation> publishCompletedPages(Request& request);
+    void publishCompletedPages(Request& request);
+    struct SharedL2WriteSources {
+        std::int32_t first_store_page{0};
+        CacheCoordinator::PinnedStoreSources pinned_sources{};
+    };
+    SharedL2WriteSources prepareSharedL2Writes(const Request& request, const fsm::CacheProgress& progress,
+                                               const RequestProgress& completed) const;
+    // Queue local Host or shared L2 writes before the finished request releases its blocks.
+    void startL2WritesAtFinish(CacheCoordinator::PinnedStoreSources pinned_sources);
     // (group, kernel page id) of State blocks whose deferred decode state
     // (CacheGroupConfig::deferred_decode_state) the runtime has not committed.
     using StateCommitPages = std::set<std::pair<std::uint32_t, std::int32_t>>;
@@ -745,7 +765,7 @@ private:
     // A waiting prompt with a peer hint asks its holder, once; one past its
     // wait gives the holder up. With Host landings, a prompt the holder
     // answered starts its landing into Host here (startPeerHostLanding).
-    void preparePeer(Request& request);
+    void preparePeer(Request& request, bool planning_forward);
     // The answered prompt's landing into Host blocks before its admission:
     // it waits in Prefetching, or is admitted from its local hit when the
     // Host cannot take the whole answered prefix.
@@ -769,6 +789,19 @@ private:
     // prefix Disk extends past its local hit reads it into Host before its
     // admission (Prefetching), and holds what it read until then.
     void prepareDisk(Request& request);
+    // Transition an already-completed Disk or L3 Prefetching read into
+    // Submitted + storage_hold so StorageTick cannot falsely expire it.
+    bool settleCompletedPrefetch(Request& request);
+    // Reconcile Disk/L3 Prefetching settlement and timeout expiry after all
+    // cancellations and completions in the current Advance() batch ran.
+    void reconcileStoragePrefetches();
+    // Unified unbounded L3 -> Disk -> Peer prefetch preparation shared by
+    // NextExecutionPlan() and PreparePrefetch().
+    void preparePrefetchStage(bool planning_forward);
+    // Drain Host/I/O prefetch operations into `plan`. When
+    // `include_background_io` is true, also schedules L3 backups and Disk
+    // cleaning (NextExecutionPlan only; never on saturated rounds).
+    bool collectPrefetchOperations(ExecutionPlan& plan, bool include_background_io);
     void releaseStorage(Request& request);
     void expireStorage(Request& request);
     // Whether L3 or the Disk tier issued `lease`, whose waits the storage
@@ -855,7 +888,7 @@ private:
                 const std::int64_t end =
                     static_cast<std::int64_t>(operation.extend_prefix_len) + operation.input_length;
                 build.kv_page_budget -=
-                    static_cast<std::int32_t>((end + config_.prefix_granularity - 1) / config_.prefix_granularity);
+                    static_cast<std::int32_t>(CeilDiv(end, std::int64_t{config_.prefix_granularity}));
             }
             build.pushed_prefill = true;
             build.prefilled.insert(&request);
@@ -1044,8 +1077,10 @@ private:
     std::unique_ptr<DiskTransferManager> disk_transfers_;
     // The rank's proxy of its shared L2 pool; null without one.
     std::unique_ptr<SharedL2Proxy> shared_l2_proxy_;
-    // Pool writes started at a request's finish, for the next plan.
+    // Ordinary writes started at finish wait for the next plan's forward fence.
     std::vector<SharedL2WriteOperation> finish_shared_l2_writes_;
+    // Early writes hold the finished request's own Device blocks.
+    std::vector<SharedL2WriteOperation> early_shared_l2_writes_;
     // Peer prefix sharing, when configured: the holder's leases, the peer
     // clock, the reader's lease counter and what goes out to other replicas.
     std::unique_ptr<PeerExports> peer_exports_;

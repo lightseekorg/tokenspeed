@@ -22,7 +22,6 @@
 
 #include <algorithm>
 #include <iterator>
-#include <limits>
 #include <numeric>
 #include <unordered_set>
 #include <utility>
@@ -68,8 +67,13 @@ std::optional<WriteBackOperation> TierTransferManager::StartPendingStores(StoreS
             storing_keys.insert(ticket.key);
         }
     }
-    auto [keys, device_block_refs, group_ids, buckets] =
-        acquireStoreSources(stats, storing_keys, std::numeric_limits<std::size_t>::max());
+    StoreSources sources;
+    for (const auto& candidate : coordinator_.Host().TakePendingStores()) {
+        if (auto source = acquireStoreSource(candidate.key, stats, storing_keys, /*pinned_sources=*/nullptr)) {
+            appendStoreSource(sources, candidate.key, std::move(source));
+        }
+    }
+    auto& [keys, device_block_refs, group_ids, buckets] = sources;
     if (keys.empty()) {
         return std::nullopt;
     }
@@ -126,82 +130,114 @@ std::optional<WriteBackOperation> TierTransferManager::StartPendingStores(StoreS
     };
 }
 
-TierTransferManager::StoreSources TierTransferManager::acquireStoreSources(
-    WriteBackStats& stats, std::unordered_set<CacheKey, CacheKeyHash>& storing_keys, std::size_t max_sources) {
-    StoreSources sources;
-    while (sources.keys.size() < max_sources && coordinator_.Host().HasPendingStores()) {
-        for (auto& candidate : coordinator_.Host().TakePendingStores(max_sources - sources.keys.size())) {
-            if (coordinator_.Host().ContainsHostCachedBlock(candidate.key)) {
-                ++stats.host_cached;
-                continue;
-            }
-            if (!storing_keys.insert(candidate.key).second) {
-                ++stats.in_flight;
-                continue;
-            }
+CacheBlockRef TierTransferManager::acquireStoreSource(const CacheKey& key, WriteBackStats& stats,
+                                                      std::unordered_set<CacheKey, CacheKeyHash>& storing_keys,
+                                                      CacheCoordinator::PinnedStoreSources* pinned_sources) const {
+    if (coordinator_.Host().ContainsHostCachedBlock(key)) {
+        ++stats.host_cached;
+        return {};
+    }
+    if (!storing_keys.insert(key).second) {
+        ++stats.in_flight;
+        return {};
+    }
+    // An early write must use the finished request's block. The Device
+    // index may point to the same key in a forward that is still running.
+    CacheBlockRef source =
+        pinned_sources ? std::move(pinned_sources->at(key)) : coordinator_.AcquireDeviceCachedBlock(key);
+    if (!source) {
+        ++stats.evicted_before_drain;
+    }
+    return source;
+}
 
-            CacheBlockRef device_block_ref = coordinator_.AcquireDeviceCachedBlock(candidate.key);
-            if (!device_block_ref) {
-                ++stats.evicted_before_drain;
-                continue;
-            }
+void TierTransferManager::appendStoreSource(StoreSources& batch, const CacheKey& key, CacheBlockRef source) const {
+    batch.group_ids.push_back(key.group_id);
+    batch.buckets.push_back(
+        coordinator_.Allocator(static_cast<std::int32_t>(key.group_id)).BucketOf(source->Location()));
+    batch.keys.push_back(key);
+    batch.device_block_refs.push_back(std::move(source));
+}
 
-            sources.group_ids.push_back(candidate.key.group_id);
-            // The Host copy lives in its Device source's bucket (same owner).
-            sources.buckets.push_back(coordinator_.Allocator(static_cast<std::int32_t>(candidate.key.group_id))
-                                          .BucketOf(device_block_ref->Location()));
-            sources.keys.push_back(std::move(candidate.key));
-            sources.device_block_refs.push_back(std::move(device_block_ref));
+SharedL2WriteOperation TierTransferManager::startSharedL2Write(StoreSources sources) {
+    WriteBackStats& stats = write_back_stats_[static_cast<std::size_t>(HostStoreCause::kPublication)];
+    SharedL2WriteOperation write{.op_id = nextOpId(), .keys = sources.keys, .buckets = std::move(sources.buckets)};
+    write.device_blocks.reserve(sources.keys.size());
+    const auto write_carries_checkpoint = [&write](const ContentHash& hash) {
+        return std::ranges::any_of(write.checkpoints, [&](const CheckpointTree::Checkpoint& checkpoint) {
+            return (checkpoint.tail ? checkpoint.tail->hash : ContentHash{checkpoint.prefix_hashes.back()}) == hash;
+        });
+    };
+    for (std::size_t i = 0; i < sources.keys.size(); ++i) {
+        const CacheKey& key = sources.keys[i];
+        write.device_blocks.push_back(coordinator_.Allocator(static_cast<std::int32_t>(key.group_id))
+                                          .ResolveCacheBlockId(*sources.device_block_refs[i]));
+        ++stats.blocks[key.group_id];
+        // A checkpoint rides with its State block, once per
+        // write: the owner records it when the block is registered.
+        if (!coordinator_.GroupIsState(key.group_id) || write_carries_checkpoint(key.content_hash)) {
+            continue;
+        }
+        if (std::optional<CheckpointTree::Checkpoint> checkpoint =
+                coordinator_.Checkpoints().CheckpointOf(key.content_hash)) {
+            write.checkpoints.push_back(std::move(*checkpoint));
         }
     }
-    return sources;
+    shared_l2_writes_.emplace(write.op_id,
+                              InFlightSharedL2Write{.keys = std::move(sources.keys),
+                                                    .device_block_refs = std::move(sources.device_block_refs)});
+    ++stats.ops;
+    return write;
 }
 
 std::vector<SharedL2WriteOperation> TierTransferManager::StartSharedL2Writes(const SharedL2Config& limits) {
     ProfileSpan profile_span{"TierTransferManager::StartSharedL2Writes"};
-    if (!coordinator_.Host().HasPendingStores()) {
-        return {};
-    }
-    WriteBackStats& stats = write_back_stats_[static_cast<std::size_t>(HostStoreCause::kPublication)];
+    return startSharedL2WriteBatches(limits, /*pinned_sources=*/nullptr);
+}
+
+std::vector<SharedL2WriteOperation> TierTransferManager::StartEarlySharedL2Writes(
+    const SharedL2Config& limits, CacheCoordinator::PinnedStoreSources pinned_sources) {
+    ProfileSpan span("TierTransferManager::StartEarlySharedL2Writes");
+    if (pinned_sources.empty()) return {};
+    return startSharedL2WriteBatches(limits, &pinned_sources);
+}
+
+std::vector<SharedL2WriteOperation> TierTransferManager::startSharedL2WriteBatches(
+    const SharedL2Config& limits, CacheCoordinator::PinnedStoreSources* pinned_sources) {
+    if (!coordinator_.Host().HasPendingStores() || !HasSharedL2WriteCapacity(limits)) return {};
+    const auto max_keys = static_cast<std::size_t>(limits.max_keys_per_write);
+
     std::unordered_set<CacheKey, CacheKeyHash> storing_keys;
     for (const auto& [op_id, write] : shared_l2_writes_) {
         storing_keys.insert(write.keys.begin(), write.keys.end());
     }
+    WriteBackStats& stats = write_back_stats_[static_cast<std::size_t>(HostStoreCause::kPublication)];
     std::vector<SharedL2WriteOperation> writes;
-    while (shared_l2_writes_.size() < static_cast<std::size_t>(limits.max_writes_in_flight)) {
-        StoreSources sources =
-            acquireStoreSources(stats, storing_keys, static_cast<std::size_t>(limits.max_keys_per_write));
-        if (sources.keys.empty()) {
-            break;
+    StoreSources batch;
+    const auto append = [&](const CacheKey& key) {
+        auto source = acquireStoreSource(key, stats, storing_keys, pinned_sources);
+        if (!source) return;
+        appendStoreSource(batch, key, std::move(source));
+        if (batch.keys.size() == max_keys) {
+            writes.push_back(startSharedL2Write(std::move(batch)));
+            batch = {};
         }
-        SharedL2WriteOperation write{.op_id = nextOpId(), .keys = sources.keys, .buckets = std::move(sources.buckets)};
-        write.device_blocks.reserve(sources.keys.size());
-        const auto write_carries_checkpoint = [&write](const ContentHash& hash) {
-            return std::ranges::any_of(write.checkpoints, [&](const CheckpointTree::Checkpoint& checkpoint) {
-                return (checkpoint.tail ? checkpoint.tail->hash : ContentHash{checkpoint.prefix_hashes.back()}) == hash;
-            });
-        };
-        for (std::size_t i = 0; i < sources.keys.size(); ++i) {
-            const CacheKey& key = sources.keys[i];
-            write.device_blocks.push_back(coordinator_.Allocator(static_cast<std::int32_t>(key.group_id))
-                                              .ResolveCacheBlockId(*sources.device_block_refs[i]));
-            ++stats.blocks[key.group_id];
-            // A checkpoint rides with its State block, once per
-            // write: the owner records it when the block is registered.
-            if (!coordinator_.GroupIsState(key.group_id) || write_carries_checkpoint(key.content_hash)) {
-                continue;
-            }
-            if (std::optional<CheckpointTree::Checkpoint> checkpoint =
-                    coordinator_.Checkpoints().CheckpointOf(key.content_hash)) {
-                write.checkpoints.push_back(std::move(*checkpoint));
+    };
+    auto& host = coordinator_.Host();
+    if (pinned_sources) {
+        // The finishing request's keys can be scattered throughout the queue.
+        host.DrainPendingStoresIf(
+            [&](const CacheKey& key) { return HasSharedL2WriteCapacity(limits) && pinned_sources->contains(key); },
+            append);
+    } else {
+        // Ordinary writes only need the front of the queue.
+        while (host.HasPendingStores() && HasSharedL2WriteCapacity(limits)) {
+            for (const auto& candidate : host.TakePendingStores(max_keys - batch.keys.size())) {
+                append(candidate.key);
             }
         }
-        shared_l2_writes_.emplace(write.op_id,
-                                  InFlightSharedL2Write{.keys = std::move(sources.keys),
-                                                        .device_block_refs = std::move(sources.device_block_refs)});
-        ++stats.ops;
-        writes.push_back(std::move(write));
     }
+    if (!batch.keys.empty()) writes.push_back(startSharedL2Write(std::move(batch)));
     return writes;
 }
 

@@ -97,12 +97,13 @@ def _numa_node_memory_bytes(numa_node: int) -> tuple[int, int] | None:
 
 
 def _cgroup_hard_memory_bytes() -> tuple[int, int, str] | None:
-    """Return ``(limit_bytes, available_bytes, scope)`` for the tightest hard cgroup cap.
+    """Return ``(limit_bytes, available_bytes, scope)`` for the tightest prefault budget.
 
-    Inspects only hard limits (``memory.max`` on cgroup v2,
-    ``memory.limit_in_bytes`` on cgroup v1) and excludes dirty/writeback file
-    pages from reclaimable cache so soft ``memory.high`` thresholds do not
-    falsely reject healthy containers.
+    Compare levels after reserving headroom, but return the original counters
+    so sizing and allocation checks each deduct the reserve exactly once.
+    Only hard limits (``memory.max`` on cgroup v2, ``memory.limit_in_bytes``
+    on cgroup v1) count. Exclude dirty and writeback pages from reclaimable
+    cache and ignore soft ``memory.high`` thresholds.
     """
     from tokenspeed.runtime.cache.transfer.lanes import (
         _CGROUP_V1_UNLIMITED,
@@ -125,6 +126,7 @@ def _cgroup_hard_memory_bytes() -> tuple[int, int, str] | None:
         ),
     }
     tightest: tuple[int, int, str] | None = None
+    least_room: int | None = None
     for version, directory, mount in _memory_cgroup_dirs():
         limit_name, usage_name, file_keys, dirty_keys = hard_files[version]
         while True:
@@ -149,7 +151,9 @@ def _cgroup_hard_memory_bytes() -> tuple[int, int, str] | None:
                     - sum(stat_map.get(k, 0) for k in dirty_keys),
                 )
                 available = max(0, limit - max(0, usage - clean_file))
-                if tightest is None or available < tightest[1]:
+                room = available - _prefault_reserve_bytes(limit)
+                if least_room is None or room < least_room:
+                    least_room = room
                     tightest = (limit, available, f"cgroup {version} {directory}")
             if directory == mount or directory.parent == directory:
                 break
@@ -174,6 +178,44 @@ def host_prefault_lock(numa_node: int | None) -> Iterator[None]:
         yield
 
 
+def _prefault_reserve_bytes(total_bytes: int) -> int:
+    return min(_HOST_HEADROOM_CAP_BYTES, total_bytes // 20)
+
+
+def _prefault_host_memory_bytes(numa_node: int | None) -> tuple[int, int, str] | None:
+    """Read the same memory scope for sizing and the locked prefault check."""
+    if numa_node is not None:
+        info = _numa_node_memory_bytes(numa_node)
+        if info is None:
+            return None
+        return (*info, f"NUMA node {numa_node}")
+    try:
+        import psutil
+
+        vm = psutil.virtual_memory()
+        return int(vm.total), int(vm.available), "Host"
+    except Exception:
+        return None
+
+
+def host_prefault_share(
+    *, numa_node: int | None, ranks_on_numa_node: int, nprocs_per_node: int
+) -> tuple[int, str] | None:
+    """Split each shared limit after setting aside its prefault reserve once."""
+    shares = []
+    host_ranks = ranks_on_numa_node if numa_node is not None else nprocs_per_node
+    for limit, ranks in (
+        (_prefault_host_memory_bytes(numa_node), host_ranks),
+        (_cgroup_hard_memory_bytes(), nprocs_per_node),
+    ):
+        if limit is None:
+            continue
+        total, available, scope = limit
+        room = max(0, available - _prefault_reserve_bytes(total))
+        shares.append((room // ranks, f"{scope} prefault budget"))
+    return min(shares, default=None)
+
+
 def check_host_memory_available(
     required_bytes: int,
     *,
@@ -188,26 +230,13 @@ def check_host_memory_available(
     """
     if required_bytes <= 0:
         return
-    checks: list[tuple[int, int, str]] = []
-    if numa_node is not None:
-        info = _numa_node_memory_bytes(numa_node)
-        if info is not None:
-            checks.append((info[0], info[1], f"NUMA node {numa_node}"))
-    else:
-        try:
-            import psutil
-
-            vm = psutil.virtual_memory()
-            checks.append((int(vm.total), int(vm.available), "Host"))
-        except Exception:
-            pass
-    cgroup_info = _cgroup_hard_memory_bytes()
-    if cgroup_info is not None:
-        checks.append(cgroup_info)
-    for total_bytes, available_bytes, scope in checks:
+    for limit in (_prefault_host_memory_bytes(numa_node), _cgroup_hard_memory_bytes()):
+        if limit is None:
+            continue
+        total_bytes, available_bytes, scope = limit
         if total_bytes <= 0:
             continue
-        reserve_bytes = min(_HOST_HEADROOM_CAP_BYTES, total_bytes // 20)
+        reserve_bytes = _prefault_reserve_bytes(total_bytes)
         if required_bytes + reserve_bytes > available_bytes:
             raise MemoryError(
                 f"{scope} has {available_bytes / (1 << 30):.2f} GiB available "
@@ -268,6 +297,33 @@ def host_register_enabled() -> bool:
     ]
 
 
+class HostCacheSleep:
+    """Registered pools owned by one rank, released after its scheduler clears."""
+
+    def __init__(self, numa_node: int | None):
+        self.numa_node = numa_node
+        self._buffers: list[_RegisteredHostBuffer] = []
+
+    def track(self, backing: _RegisteredHostBuffer) -> None:
+        self._buffers.append(backing)
+
+    def release(self) -> None:
+        """The caller must fence the device and all transfers first."""
+        for backing in self._buffers:
+            backing.release(synchronized=True)
+
+    def restore(self) -> None:
+        """Re-pin empty pages at the same addresses before the rank can wake."""
+        restore_registered_host_buffers(
+            [
+                (str(i), buf)
+                for i, buf in enumerate(self._buffers)
+                if buf._state != "pinned"
+            ],
+            numa_node=self.numa_node,
+        )
+
+
 def allocate_host_buffer(
     nbytes: int,
     *,
@@ -278,6 +334,7 @@ def allocate_host_buffer(
     chunk_alignment_bytes: int = mmap.PAGESIZE,
     min_chunk_bytes: int | None = None,
     prefault: bool = False,
+    sleep_buffers: HostCacheSleep | None = None,
 ):
     """Allocate pinned uint8 storage, optionally returning a 4 KiB-aligned view.
 
@@ -289,6 +346,8 @@ def allocate_host_buffer(
     retry, respect ``chunk_alignment_bytes``; the last chunk may be shorter.
     NUMA-bound mappings are prefaulted before pinning. Set ``prefault`` to
     prefault under the current memory policy when no node is specified.
+    Mappings tracked by ``sleep_buffers`` always prefault so each wake checks
+    the current memory budget under the same lock as initial allocation.
     """
     import torch
 
@@ -308,9 +367,13 @@ def allocate_host_buffer(
             numa_node=numa_node,
             chunk_alignment_bytes=chunk_alignment_bytes,
             min_chunk_bytes=min_chunk_bytes,
-            prefault=prefault,
+            prefault=prefault or sleep_buffers is not None,
         )
+        if sleep_buffers is not None:
+            sleep_buffers.track(backing)
         return torch.frombuffer(backing, dtype=torch.uint8, count=nbytes)
+    if sleep_buffers is not None:
+        raise ValueError("Host cache sleep requires registered buffers")
     padding = HOST_BUFFER_ALIGNMENT_BYTES - 1 if align else 0
     with pages_on_node(numa_node):
         backing = torch.empty(nbytes + padding, dtype=torch.uint8, pin_memory=True)
@@ -377,6 +440,7 @@ def allocate_registered_host_buffer(
             backing.register(
                 register_chunk_bytes,
                 serialize=serialize,
+                numa_node=numa_node,
                 chunk_alignment_bytes=chunk_alignment_bytes,
                 min_chunk_bytes=min_chunk_bytes,
             )
@@ -506,6 +570,7 @@ def allocate_registered_host_buffers(
                     backing.register(
                         chunk_bytes,
                         serialize=serialize,
+                        numa_node=numa_node,
                         chunk_alignment_bytes=alignment,
                         min_chunk_bytes=min_chunk,
                     )
@@ -663,9 +728,7 @@ def pages_on_node(numa_node: int | None) -> Iterator[None]:
     if numa_node is None:
         yield
         return
-    numa = _load_libnuma()
-    if numa is None:
-        raise OSError(f"binding Host memory to NUMA node {numa_node} needs libnuma")
+    numa = _numa_library(numa_node)
     word_bits = ctypes.sizeof(ctypes.c_ulong) * 8
     # The kernel reads and writes maxnode - 1 bits of a mask.
     maxnode = _NODE_MASK_BITS + 1
@@ -673,15 +736,51 @@ def pages_on_node(numa_node: int | None) -> Iterator[None]:
     saved = (ctypes.c_ulong * (_NODE_MASK_BITS // word_bits))()
     if numa.get_mempolicy(ctypes.byref(mode), saved, maxnode, None, 0):
         raise OSError(ctypes.get_errno(), "get_mempolicy failed")
-    bound = (ctypes.c_ulong * len(saved))()
-    bound[numa_node // word_bits] = 1 << (numa_node % word_bits)
-    if numa.set_mempolicy(_MPOL_BIND, bound, maxnode):
-        raise OSError(ctypes.get_errno(), f"binding to NUMA node {numa_node} failed")
+    _bind_to_node(numa, numa_node)
     try:
         yield
     finally:
         if numa.set_mempolicy(mode.value, saved, maxnode):
             raise OSError(ctypes.get_errno(), "restoring the memory policy failed")
+
+
+def bind_pages_to_node(numa_node: int) -> None:
+    """Bind the pages this thread and the threads it starts later allocate to ``numa_node``.
+
+    A worker binds when it pins its CPUs, before it creates its CUDA context.
+    Unbound, its allocations prefer the node and fall back to the other one
+    once the node's free memory runs out, which weight reads filling the
+    page cache can do at any point of the startup or of serving when the
+    kernel does not reclaim per node (``vm.zone_reclaim_mode`` 0). Bound,
+    the node reclaims its page cache instead.
+    """
+    _bind_to_node(_numa_library(numa_node), numa_node)
+
+
+def numa_binding_available() -> bool:
+    """Whether this process may bind Host memory to a node: libnuma is present and
+    the memory-policy calls are permitted, which a container's default seccomp
+    profile denies without ``CAP_SYS_NICE``."""
+    numa = _load_libnuma()
+    if numa is None:
+        return False
+    mode = ctypes.c_int()
+    return numa.get_mempolicy(ctypes.byref(mode), None, 0, None, 0) == 0
+
+
+def _numa_library(numa_node: int) -> ctypes.CDLL:
+    numa = _load_libnuma()
+    if numa is None:
+        raise OSError(f"binding Host memory to NUMA node {numa_node} needs libnuma")
+    return numa
+
+
+def _bind_to_node(numa: ctypes.CDLL, numa_node: int) -> None:
+    word_bits = ctypes.sizeof(ctypes.c_ulong) * 8
+    bound = (ctypes.c_ulong * (_NODE_MASK_BITS // word_bits))()
+    bound[numa_node // word_bits] = 1 << (numa_node % word_bits)
+    if numa.set_mempolicy(_MPOL_BIND, bound, _NODE_MASK_BITS + 1):
+        raise OSError(ctypes.get_errno(), f"binding to NUMA node {numa_node} failed")
 
 
 def registered_host_bytes(nbytes: int) -> int:
@@ -796,6 +895,7 @@ class _RegisteredHostBuffer(mmap.mmap):
         chunk_bytes: int,
         *,
         serialize: bool,
+        numa_node: int | None = None,
         chunk_alignment_bytes: int = mmap.PAGESIZE,
         min_chunk_bytes: int | None = None,
     ) -> None:
@@ -820,10 +920,16 @@ class _RegisteredHostBuffer(mmap.mmap):
                         offset += size
                         continue
                     _clear_cuda_last_error(self._runtime)
+                    memory = (
+                        _numa_node_memory_bytes(numa_node)
+                        if numa_node is not None
+                        else None
+                    )
                     error = (
                         f"cudaHostRegister failed on device {self._device}: "
                         f"offset={offset}, bytes={size}, total={len(self)}, "
-                        f"status={status} ({result})"
+                        f"status={status} ({result}), numa_node={numa_node}, "
+                        f"numa_available_bytes={memory[1] if memory is not None else 'unknown'}"
                     )
                     if (
                         status not in _RETRYABLE_HOST_REGISTER_ERRORS
@@ -927,6 +1033,7 @@ class _RegisteredHostBuffer(mmap.mmap):
                     self.register(
                         chunk_bytes,
                         serialize=serialize,
+                        numa_node=numa_node,
                         chunk_alignment_bytes=chunk_alignment_bytes,
                         min_chunk_bytes=min_chunk_bytes,
                     )

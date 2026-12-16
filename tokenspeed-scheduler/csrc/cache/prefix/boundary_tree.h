@@ -285,8 +285,13 @@ public:
         void SetPaired(bool paired) noexcept;
         // For a Host entry: whether the Disk tier also indexes the same key.
         void SetDiskPaired(bool paired) noexcept;
-        // For a Host entry: whether an external owner currently pins its block.
-        void SetHostPinned(bool pinned) noexcept;
+        // For a Host entry: pointer to the node's pinned Host entry counter,
+        // bound to the entry's CacheBlockControl for the entry's lifetime
+        // (null when empty or not a Host entry).
+        std::int32_t* HostPinnedCounter() noexcept {
+            return (node_ != nullptr && kind_ == Kind::kEntry && tier_ == kHost) ? &node_->pinned_host_entries_
+                                                                                 : nullptr;
+        }
         // Drops the claim now and leaves the hold empty.
         void reset() noexcept;
 
@@ -308,8 +313,6 @@ public:
         bool paired_{false};
         // Counted among the node's Host entries also indexed on Disk.
         bool disk_paired_{false};
-        // Counted among the node's currently pinned Host entries.
-        bool host_pinned_{false};
     };
 
     // `checkpoints` (null: none) receives every change of a State
@@ -670,7 +673,6 @@ private:
                 node.closed_entries_[hold.tier_] += hold.closed_ ? delta : 0;
                 node.closed_pairs_ += hold.paired_ ? delta : 0;
                 node.disk_host_pairs_ += hold.disk_paired_ ? delta : 0;
-                node.pinned_host_entries_ += hold.host_pinned_ ? delta : 0;
                 if ((hold.tier_ != kDevice || (hold.state_ && config_.has_disk_tier)) && lower_tier_entries_observer_) {
                     lower_tier_entries_observer_(node.hash);
                 }
@@ -764,7 +766,6 @@ private:
         hold.node_ = nullptr;
         hold.paired_ = false;
         hold.disk_paired_ = false;
-        hold.host_pinned_ = false;
         bool is_gap = config_.has_prefix_closed_groups && !node.HasClosedEntries() && node.pending_stores_ == 0;
         Node* current = &node;
         while (unheld(*current) && current->first_child == nullptr) {
@@ -796,11 +797,6 @@ private:
     void changeDiskPairs(Node& node, std::int32_t delta) noexcept {
         node.disk_host_pairs_ += delta;
         FatalCheck(node.disk_host_pairs_ >= 0, "a boundary node lost a disk-host pair it did not have");
-    }
-
-    void changeHostPinned(Node& node, std::int32_t delta) noexcept {
-        node.pinned_host_entries_ += delta;
-        FatalCheck(node.pinned_host_entries_ >= 0, "a boundary node lost a pinned Host entry it did not have");
     }
 
     bool isLocallyDeadOrGap(const Node& node) const noexcept {
@@ -1062,8 +1058,7 @@ inline BoundaryTree::Hold::Hold(Hold&& other) noexcept
       state_{other.state_},
       closed_{other.closed_},
       paired_{std::exchange(other.paired_, false)},
-      disk_paired_{std::exchange(other.disk_paired_, false)},
-      host_pinned_{std::exchange(other.host_pinned_, false)} {}
+      disk_paired_{std::exchange(other.disk_paired_, false)} {}
 
 inline BoundaryTree::Hold& BoundaryTree::Hold::operator=(Hold&& other) noexcept {
     if (this != &other) {
@@ -1075,7 +1070,6 @@ inline BoundaryTree::Hold& BoundaryTree::Hold::operator=(Hold&& other) noexcept 
         closed_ = other.closed_;
         paired_ = std::exchange(other.paired_, false);
         disk_paired_ = std::exchange(other.disk_paired_, false);
-        host_pinned_ = std::exchange(other.host_pinned_, false);
     }
     return *this;
 }
@@ -1096,15 +1090,6 @@ inline void BoundaryTree::Hold::SetDiskPaired(bool paired) noexcept {
     FatalCheck(kind_ == Kind::kEntry && tier_ == kHost, "only a Host entry pairs with Disk");
     disk_paired_ = paired;
     node_->tree_->changeDiskPairs(*node_, paired ? 1 : -1);
-}
-
-inline void BoundaryTree::Hold::SetHostPinned(bool pinned) noexcept {
-    if (node_ == nullptr || pinned == host_pinned_) {
-        return;
-    }
-    FatalCheck(kind_ == Kind::kEntry && tier_ == kHost, "only a Host entry tracks Host pin count");
-    host_pinned_ = pinned;
-    node_->tree_->changeHostPinned(*node_, pinned ? 1 : -1);
 }
 
 inline void BoundaryTree::Hold::reset() noexcept {

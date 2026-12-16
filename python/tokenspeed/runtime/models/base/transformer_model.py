@@ -146,8 +146,11 @@ class BaseTransformerModel(nn.Module):
                 self.embed_tokens.tp_size > 1
                 and first_layer.comm_manager.should_fuse_input(input_ids.shape[0])
             )
+            # A query-sharded forward (LongCat) embeds only this rank's rows.
             hidden_states = self.embed_tokens(
-                input_ids, reduce_results=not fuse_embed_reduce
+                input_ids,
+                reduce_results=not fuse_embed_reduce,
+                query_shard=ctx.query_shard,
             )
             if fuse_embed_reduce:
                 residual = torch.zeros_like(hidden_states)

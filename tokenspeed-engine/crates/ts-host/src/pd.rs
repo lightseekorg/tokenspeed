@@ -349,6 +349,15 @@ fn seconds(value: f64) -> Duration {
     Duration::from_secs_f64(value.max(0.0))
 }
 
+fn retirement_timeout(seconds: f64) -> PyResult<Duration> {
+    Duration::try_from_secs_f64(seconds)
+        .ok()
+        .filter(|duration| !duration.is_zero())
+        .ok_or_else(|| {
+            PyValueError::new_err("--disaggregation-retirement-timeout must fit a nonzero duration")
+        })
+}
+
 fn contract(settings: &Bound<'_, PyAny>, name: &str) -> PyResult<Contract> {
     let wire = settings.getattr(name)?.cast_into::<PyBytes>()?;
     Contract::from_wire(wire.as_bytes()).map_err(|error| PyRuntimeError::new_err(error.0))
@@ -360,6 +369,10 @@ fn contract(settings: &Bound<'_, PyAny>, name: &str) -> PyResult<Contract> {
 pub struct Shutdown(Option<mpsc::Receiver<()>>);
 
 impl Shutdown {
+    pub fn track(&mut self, completion: Option<mpsc::Receiver<()>>) {
+        self.0 = completion;
+    }
+
     pub fn wait(&mut self) {
         if let Some(completion) = self.0.take() {
             let _ = completion.recv();
@@ -656,7 +669,8 @@ pub fn start(
                 retirement_timeout: role_settings
                     .getattr("retirement_timeout_s")?
                     .extract::<Option<f64>>()?
-                    .map(seconds),
+                    .map(retirement_timeout)
+                    .transpose()?,
                 heartbeat_interval: seconds(
                     role_settings.getattr("heartbeat_interval_s")?.extract()?,
                 ),
@@ -709,6 +723,22 @@ mod tests {
         fn fail(self: Box<Self>, _reason: &str) {
             self.failed.store(true, Ordering::Release);
         }
+    }
+
+    #[test]
+    fn retirement_timeout_requires_a_nonzero_representable_duration() {
+        Python::initialize();
+        Python::attach(|py| {
+            for seconds in [0.0, -1.0, 1e-12, 1e20, f64::NAN, f64::INFINITY] {
+                let err = retirement_timeout(seconds).unwrap_err();
+                assert!(err.is_instance_of::<PyValueError>(py));
+            }
+            assert_eq!(retirement_timeout(5e-10).unwrap(), Duration::from_nanos(1));
+            assert_eq!(
+                retirement_timeout(12.5).unwrap(),
+                Duration::from_millis(12500)
+            );
+        });
     }
 
     #[test]
