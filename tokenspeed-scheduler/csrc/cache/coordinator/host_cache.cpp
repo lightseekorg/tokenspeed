@@ -135,6 +135,7 @@ HostCache::HostAllocationBatch HostCache::AcquireHostBlocks(std::span<const std:
             } else {
                 // Partial placement: fall back to a fresh incremental planner
                 // so accepted rows and victims stay identical to row-by-row Fit.
+                const TierEvictionPlanner::Stats whole_stats = whole_planner.GetStats();
                 TierEvictionPlanner row_planner{store_, history_, *store_.HostPool(), CacheTier::kHost};
                 for (BlockPlacementDemand& demand : block_demands) {
                     std::ranges::fill(demand.blocks_by_bucket, 0);
@@ -149,10 +150,10 @@ HostCache::HostAllocationBatch HostCache::AcquireHostBlocks(std::span<const std:
                 }
                 row_planner.Minimize(block_demands);
                 victims = row_planner.TakeVictims();
-                const TierEvictionPlanner::Stats stats = row_planner.GetStats();
-                batch.stats.group_scans = stats.group_scans;
-                batch.stats.block_candidates = stats.block_candidates;
-                batch.stats.parent_candidates = stats.parent_candidates;
+                const TierEvictionPlanner::Stats row_stats = row_planner.GetStats();
+                batch.stats.group_scans = std::max(whole_stats.group_scans, row_stats.group_scans);
+                batch.stats.block_candidates = std::max(whole_stats.block_candidates, row_stats.block_candidates);
+                batch.stats.parent_candidates = row_stats.parent_candidates;
             }
         }
         for (const auto& set : victims) {

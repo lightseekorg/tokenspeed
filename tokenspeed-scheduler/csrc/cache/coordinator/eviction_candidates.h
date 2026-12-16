@@ -308,11 +308,13 @@ public:
     // parent of a group that tracks them (PrefixCacheIndex::ParentEntries)
     // whose occupants are all entries empties at its newest child. A parent
     // with a child the traversal never offers, in use or protected, is left
-    // out. Non-owning, like the traversal.
+    // out. Reads directly from each group's maintained eviction/parent order
+    // without scanning the pool; pinned and partially-unpublished parents are
+    // lazily suspended on discovery and restored via RAII callbacks.
+    // Non-owning, like the traversal.
     class EmptiableParents {
     public:
-        // cached marks the groups holding tracked index entries. One pass over
-        // the pool's bound parents avoids scanning every parent once per group.
+        // cached marks the groups holding tracked index entries.
         EmptiableParents(const std::vector<CacheGroup>& groups, const std::vector<bool>& cached, const BlockPool& pool,
                          const LocationSet& protected_locations)
             : groups_{groups},
@@ -320,54 +322,47 @@ public:
               protected_locations_{protected_locations},
               scanned_groups_(groups.size(), false) {
             _assert(cached.size() == groups.size(), "every group has a cached flag");
-            std::vector<std::span<const PrefixCacheIndex::ParentEntries>> entries_by_group(groups.size());
-            bool any_cached = false;
+            group_states_.reserve(groups.size());
             for (std::size_t i = 0; i < groups.size(); ++i) {
                 if (!cached[i]) {
                     continue;
                 }
-                entries_by_group[i] = groups[i].Index().EntriesByParent(pool);
-                any_cached = true;
-            }
-            if (any_cached) {
-                const std::int32_t num_parents = pool.NumLcmBlocks();
-                // A full cache makes nearly every parent emptiable. Reserving
-                // the bound up front replaces a chain of ever larger copies
-                // with one allocation whose untouched pages are never faulted in.
-                unread_.reserve(static_cast<std::size_t>(num_parents));
-                // Ids 1..NumLcmBlocks, counted so INT32_MAX ends the loop.
-                for (std::int32_t i = 0; i < num_parents; ++i) {
-                    const std::int32_t lcm_block_id = i + 1;
-                    const std::int32_t occupied = pool.OccupiedCount(lcm_block_id);
-                    if (occupied <= 0) {
-                        continue;
-                    }
-                    const std::optional<std::uint32_t> bound_group = pool.BoundGroup(lcm_block_id);
-                    _assert(bound_group.has_value(), "occupied LCM parent has a bound group");
-                    const std::uint32_t group_id = *bound_group;
-                    if (!cached[group_id]) {
-                        continue;
-                    }
-                    const auto& parent_entry = entries_by_group[group_id][static_cast<std::size_t>(lcm_block_id)];
-                    if (parent_entry.count == occupied) {
-                        unread_.push_back(Parent{.newest_access_epoch = parent_entry.newest_access_epoch,
-                                                 .lcm_block_id = lcm_block_id,
-                                                 .group_id = group_id});
-                    }
+                const auto group_id = static_cast<std::uint32_t>(i);
+                const bool is_single = pool.Packing(group_id) == 1;
+                GroupState state{.group_id = group_id, .is_single = is_single};
+                if (is_single) {
+                    state.single_cursor = groups[i].Index().MakeEvictionCursor(pool);
+                    state.exhausted = !groups[i].Index().PeekEvictionEpoch(state.single_cursor).has_value();
+                } else {
+                    state.parent_cursor = groups[i].Index().MakeParentEvictionCursor(pool);
+                    state.exhausted = !groups[i].Index().PeekParentEpoch(state.parent_cursor).has_value();
                 }
-                std::ranges::make_heap(unread_, EmptiesLater{});
+                if (!state.exhausted) {
+                    group_states_.push_back(std::move(state));
+                }
             }
         }
 
         // Lower bound on the earliest parent's newest epoch without reading
         // parent slots; nullopt once no parent remains.
         std::optional<std::uint64_t> PeekEarliestEpoch() const {
-            if (read_.empty()) {
-                return unread_.empty() ? std::nullopt
-                                       : std::optional<std::uint64_t>{unread_.front().newest_access_epoch};
+            std::optional<std::uint64_t> best;
+            const auto consider = [&](std::optional<std::uint64_t> epoch) {
+                if (epoch && (!best || *epoch < *best)) {
+                    best = epoch;
+                }
+            };
+            if (!read_.empty()) {
+                consider(read_.front().newest_access_epoch);
             }
-            const std::uint64_t read_epoch = read_.front().newest_access_epoch();
-            return unread_.empty() ? read_epoch : std::min(read_epoch, unread_.front().newest_access_epoch);
+            for (const GroupState& group : group_states_) {
+                if (group.is_single && group.next_single < group.single_candidates.size()) {
+                    consider(group.single_candidates[group.next_single].rank_epoch);
+                } else if (!group.exhausted) {
+                    consider(peekGroupCursor(group));
+                }
+            }
+            return best;
         }
 
         // The earliest parent's children in candidate order; empty once no
@@ -378,62 +373,107 @@ public:
         // later than `max_epoch`; empty when none does, leaving later parents
         // unread.
         std::span<const Candidate> EarliestUpTo(std::uint64_t max_epoch) {
-            // At one epoch an unread parent goes first, so that it is read.
-            while (!unread_.empty() && unread_.front().newest_access_epoch <= max_epoch &&
-                   (read_.empty() || unread_.front().newest_access_epoch <= read_.front().newest_access_epoch())) {
-                std::ranges::pop_heap(unread_, EmptiesLater{});
-                const Parent parent = unread_.back();
-                unread_.pop_back();
-                const CacheGroup& group = groups_[parent.group_id];
-                std::vector<Candidate> children;
-                bool offered = true;
-                for (std::int32_t slot = 0; offered && slot < pool_.Packing(parent.group_id); ++slot) {
-                    const CacheBlockLocation location{.lcm_block_id = parent.lcm_block_id, .slot_index = slot};
-                    if (!pool_.IsOccupied(location)) {
+            current_source_.reset();
+            while (true) {
+                std::optional<std::uint64_t> best_loaded_epoch;
+                if (!read_.empty() && read_.front().newest_access_epoch <= max_epoch) {
+                    best_loaded_epoch = read_.front().newest_access_epoch;
+                }
+                for (const GroupState& group : group_states_) {
+                    if (group.is_single && group.next_single < group.single_candidates.size()) {
+                        const std::uint64_t epoch = group.single_candidates[group.next_single].rank_epoch;
+                        if (epoch <= max_epoch && (!best_loaded_epoch || epoch < *best_loaded_epoch)) {
+                            best_loaded_epoch = epoch;
+                        }
+                    }
+                }
+
+                // Every unread group whose next epoch is <= load_limit must be
+                // loaded before applying tie-breaks at that epoch.
+                const std::uint64_t load_limit = best_loaded_epoch ? *best_loaded_epoch : max_epoch;
+                GroupState* next_to_load = nullptr;
+                std::optional<std::uint64_t> first_unread_epoch;
+                std::optional<std::uint64_t> second_unread_epoch;
+                for (GroupState& group : group_states_) {
+                    if (group.exhausted) {
                         continue;
                     }
-                    const auto entry = group.Index().UnpinnedCandidateAt(pool_, location);
-                    if (!entry) {
-                        discovered_pins_.emplace_back(parent.group_id, location);
-                        offered = false;
-                    } else if (protected_locations_.contains(location)) {
-                        offered = false;
-                    } else {
-                        children.push_back(MakeCandidate(group, *entry));
+                    if (group.is_single && group.next_single < group.single_candidates.size()) {
+                        continue;
+                    }
+                    const auto epoch = peekGroupCursor(group);
+                    if (!epoch) {
+                        group.exhausted = true;
+                        continue;
+                    }
+                    if (*epoch > load_limit) {
+                        continue;
+                    }
+                    if (!first_unread_epoch || *epoch < *first_unread_epoch) {
+                        second_unread_epoch = first_unread_epoch;
+                        first_unread_epoch = epoch;
+                        next_to_load = &group;
+                    } else if (!second_unread_epoch || *epoch < *second_unread_epoch) {
+                        second_unread_epoch = epoch;
                     }
                 }
-                if (!offered) {
+                if (next_to_load != nullptr) {
+                    const std::uint64_t step_limit =
+                        second_unread_epoch ? std::min(load_limit, *second_unread_epoch) : load_limit;
+                    loadGroupEpoch(*next_to_load, step_limit);
                     continue;
                 }
-                scanned_groups_[parent.group_id] = true;
-                scanned_candidates_ += children.size();
-                Sort(children);
-                _assert(children.back().rank_epoch == parent.newest_access_epoch,
-                        "a parent's newest child ranks at the parent's newest epoch");
-                read_.push_back(ReadParent{.parent = parent, .children = children_.size()});
-                children_.push_back(std::move(children));
-                std::ranges::push_heap(read_, ReadEmptiesLater{children_});
+
+                if (!best_loaded_epoch) {
+                    return {};
+                }
+                const Candidate* best_child = nullptr;
+                std::size_t best_source = group_states_.size();  // sentinel for read_
+                if (!read_.empty() && read_.front().newest_access_epoch == *best_loaded_epoch) {
+                    best_child = &children_pool_[read_.front().first + read_.front().count - 1];
+                }
+                for (std::size_t idx = 0; idx < group_states_.size(); ++idx) {
+                    const GroupState& group = group_states_[idx];
+                    if (!group.is_single || group.next_single >= group.single_candidates.size()) {
+                        continue;
+                    }
+                    const Candidate& candidate = group.single_candidates[group.next_single];
+                    if (candidate.rank_epoch == *best_loaded_epoch &&
+                        (best_child == nullptr || Before(candidate, *best_child))) {
+                        best_child = &candidate;
+                        best_source = idx;
+                    }
+                }
+                _assert(best_child != nullptr, "a loaded parent exists at best_loaded_epoch");
+                current_source_ = best_source;
+                if (best_source < group_states_.size()) {
+                    const GroupState& group = group_states_[best_source];
+                    return std::span<const Candidate>{&group.single_candidates[group.next_single], 1};
+                }
+                return std::span<const Candidate>{children_pool_.data() + read_.front().first, read_.front().count};
             }
-            // An unread parent left at or before the read top is past max_epoch, so the read top is too.
-            if (read_.empty() || read_.front().newest_access_epoch() > max_epoch) {
-                return {};
-            }
-            return children_[read_.front().children];
         }
 
         // Takes the parent Earliest returned out of the order.
         void PopEarliest() {
-            _assert(!read_.empty(), "Earliest read the parent it pops");
-            std::ranges::pop_heap(read_, ReadEmptiesLater{children_});
-            read_.pop_back();
+            _assert(current_source_.has_value(), "Earliest read the parent it pops");
+            const std::size_t source = *std::exchange(current_source_, std::nullopt);
+            if (source < group_states_.size()) {
+                ++group_states_[source].next_single;
+            } else {
+                _assert(!read_.empty(), "Earliest read the parent it pops");
+                std::ranges::pop_heap(read_, ReadEmptiesLater{children_pool_});
+                read_.pop_back();
+            }
         }
 
         std::size_t ScannedCandidates() const { return scanned_candidates_; }
         bool ScannedGroup(std::size_t group_id) const { return scanned_groups_[group_id]; }
 
-        // Suspends pinned entries discovered while scanning parents. Must be
-        // called after any live EvictionCursor over `pool_` is gone.
-        void SuspendDiscoveredPins() {
+        // Suspends pinned entries discovered while scanning packed parents from
+        // available_order. Must be called after any live EvictionCursor over
+        // `pool_` is gone.
+        void SuspendDiscoveredPins() noexcept {
             for (const auto& [group_id, location] : discovered_pins_) {
                 groups_[group_id].Index().SuspendPinnedAt(pool_, location);
             }
@@ -441,44 +481,119 @@ public:
         }
 
     private:
-        // 16 bytes: the unread heap holds about every parent of a full
-        // cache, so its size bounds the cost of building it.
-        struct Parent {
-            std::uint64_t newest_access_epoch;
-            std::int32_t lcm_block_id;
-            std::uint32_t group_id;
+        struct GroupState {
+            std::uint32_t group_id{0};
+            bool is_single{false};
+            bool exhausted{false};
+            PrefixCacheIndex::EvictionCursor single_cursor;
+            PrefixCacheIndex::ParentEvictionCursor parent_cursor;
+            std::vector<Candidate> single_candidates;
+            std::size_t next_single{0};
         };
-        static_assert(sizeof(Parent) == 16);
-        // A parent read, with its children in candidate order (children_).
+
+        // A packed parent read, with its sorted children in `children_pool_[first .. first + count)`.
         struct ReadParent {
-            Parent parent;
-            std::size_t children;
-            std::uint64_t newest_access_epoch() const { return parent.newest_access_epoch; }
+            std::uint64_t newest_access_epoch{0};
+            std::size_t first{0};
+            std::size_t count{0};
         };
-        // Both heaps keep the earliest parent on top, by newest epoch; read
-        // parents at one epoch go by newest child. Across the heaps an unread
-        // parent goes before a read one at the same epoch, so that it is read.
-        struct EmptiesLater {
-            bool operator()(const Parent& lhs, const Parent& rhs) const {
-                return lhs.newest_access_epoch > rhs.newest_access_epoch;
-            }
-        };
+
+        // Min-heap comparator over read packed parents: earliest newest_access_epoch
+        // first, ties broken by newest child in `Before` order.
         struct ReadEmptiesLater {
-            const std::vector<std::vector<Candidate>>& children;
+            const std::vector<Candidate>& pool;
             bool operator()(const ReadParent& lhs, const ReadParent& rhs) const {
-                if (lhs.newest_access_epoch() != rhs.newest_access_epoch()) {
-                    return lhs.newest_access_epoch() > rhs.newest_access_epoch();
+                if (lhs.newest_access_epoch != rhs.newest_access_epoch) {
+                    return lhs.newest_access_epoch > rhs.newest_access_epoch;
                 }
-                return Before(children[rhs.children].back(), children[lhs.children].back());
+                return Before(pool[rhs.first + rhs.count - 1], pool[lhs.first + lhs.count - 1]);
             }
         };
+
+        std::optional<std::uint64_t> peekGroupCursor(const GroupState& group) const {
+            if (group.is_single) {
+                return groups_[group.group_id].Index().PeekEvictionEpoch(group.single_cursor);
+            }
+            return groups_[group.group_id].Index().PeekParentEpoch(group.parent_cursor);
+        }
+
+        void loadGroupEpoch(GroupState& group, std::uint64_t step_limit) {
+            scanned_groups_[group.group_id] = true;
+            const CacheGroup& cache_group = groups_[group.group_id];
+            if (group.is_single) {
+                single_scratch_.clear();
+                if (!cache_group.Index().NextEvictionEpoch(pool_, group.single_cursor, step_limit, single_scratch_)) {
+                    if (!cache_group.Index().PeekEvictionEpoch(group.single_cursor)) {
+                        group.exhausted = true;
+                    }
+                    return;
+                }
+                group.single_candidates.clear();
+                group.next_single = 0;
+                group.single_candidates.reserve(single_scratch_.size());
+                const GroupRanking ranking = groupRanking(cache_group);
+                for (const auto& entry : single_scratch_) {
+                    if (protected_locations_.contains(entry.location)) {
+                        continue;
+                    }
+                    group.single_candidates.push_back(
+                        makeCandidate(group.group_id, ranking, entry.location, &entry.metadata));
+                }
+                if (!group.single_candidates.empty()) {
+                    scanned_candidates_ += group.single_candidates.size();
+                    Sort(group.single_candidates, sort_scratch_);
+                }
+                return;
+            }
+            parent_candidates_scratch_.clear();
+            parent_slices_scratch_.clear();
+            const std::optional<std::uint64_t> loaded_epoch =
+                cache_group.Index().NextParentEpoch(pool_, group.parent_cursor, step_limit, parent_candidates_scratch_,
+                                                    parent_slices_scratch_, discovered_pins_);
+            if (!loaded_epoch) {
+                if (!cache_group.Index().PeekParentEpoch(group.parent_cursor)) {
+                    group.exhausted = true;
+                }
+                return;
+            }
+            const GroupRanking ranking = groupRanking(cache_group);
+            for (const PrefixCacheIndex::ParentCandidateSlice& slice : parent_slices_scratch_) {
+                bool offered = true;
+                for (std::size_t k = 0; k < slice.count; ++k) {
+                    if (protected_locations_.contains(parent_candidates_scratch_[slice.first + k].location)) {
+                        offered = false;
+                        break;
+                    }
+                }
+                if (!offered) {
+                    continue;
+                }
+                const std::size_t first = children_pool_.size();
+                for (std::size_t k = 0; k < slice.count; ++k) {
+                    const auto& entry = parent_candidates_scratch_[slice.first + k];
+                    children_pool_.push_back(makeCandidate(group.group_id, ranking, entry.location, &entry.metadata));
+                }
+                std::ranges::sort(children_pool_.begin() + static_cast<std::ptrdiff_t>(first), children_pool_.end(),
+                                  Before);
+                _assert(children_pool_.back().rank_epoch == *loaded_epoch,
+                        "a parent's newest child ranks at the parent's newest epoch");
+                scanned_candidates_ += slice.count;
+                read_.push_back(ReadParent{.newest_access_epoch = *loaded_epoch, .first = first, .count = slice.count});
+                std::ranges::push_heap(read_, ReadEmptiesLater{children_pool_});
+            }
+        }
 
         const std::vector<CacheGroup>& groups_;
         const BlockPool& pool_;
         const LocationSet& protected_locations_;
-        std::vector<Parent> unread_;
+        std::vector<GroupState> group_states_;
         std::vector<ReadParent> read_;
-        std::vector<std::vector<Candidate>> children_;
+        std::vector<Candidate> children_pool_;
+        std::optional<std::size_t> current_source_;
+        std::vector<PrefixCacheIndex::EvictionCandidate> single_scratch_;
+        std::vector<Candidate> sort_scratch_;
+        std::vector<PrefixCacheIndex::EvictionCandidate> parent_candidates_scratch_;
+        std::vector<PrefixCacheIndex::ParentCandidateSlice> parent_slices_scratch_;
         std::vector<bool> scanned_groups_;
         std::size_t scanned_candidates_{0};
         std::vector<std::pair<std::uint32_t, CacheBlockLocation>> discovered_pins_;
