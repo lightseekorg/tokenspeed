@@ -215,8 +215,9 @@ def make_config(
             (``ServerArgs.store_hold_caps``): the most plans a write-through
             Host store may wait for a plan that carries other cache work.
             Required where write-through streams to a local Host L2 (fused
-            and prefill roles; 0 holds nothing) and None everywhere else;
-            ``SchedulerConfig::Validate`` refuses any other combination.
+            and prefill roles; 0 holds nothing). Elsewhere None or 0 (with a
+            block cap of 0): ``SchedulerConfig::Validate`` refuses positive
+            caps there.
         host_store_hold_max_blocks: With host_store_hold_max_plans, the most
             block transfers (Device pages pinned) held stores may copy before
             a plan emits them all.
@@ -401,8 +402,9 @@ def make_config(
         cfg.shared_l2_config = shared_l2_config
     cfg.disable_l2_cache = disable_l2_cache
     cfg.host_write_policy = _HOST_WRITE_POLICIES[host_write_policy]
-    # Set only where given: elsewhere Validate refuses the caps, and an older
-    # scheduler wheel without the hold keeps working there.
+    # Set only where given: an older scheduler wheel without the hold keeps
+    # working where the server passes none (Validate accepts none, or 0 and
+    # 0, off the pinned-store path, and refuses positive caps there).
     if host_store_hold_max_plans is not None:
         cfg.host_store_hold_max_plans = host_store_hold_max_plans
     if host_store_hold_max_blocks is not None:

@@ -34,17 +34,12 @@ namespace tokenspeed::test {
 // The Host store hold caps of a scenario that does not test the hold: where
 // the config streams to a local Host L2 under write-through, both 0 (every
 // pinned Host store goes out in the plan that started it) unless it set
-// either cap itself; elsewhere none, since Validate refuses caps there.
-// Reapply after changing the role, the write policy or the Host tier: only
-// the 0 and 0 this helper sets are cleared, so caps a test set on a config
-// that holds no pinned store still reach Validate and are refused.
+// either cap itself; elsewhere they stay as the test left them (Validate
+// accepts unset or 0 and 0 there and refuses positive caps). Reapply after
+// changing the role, the write policy or the Host tier: a config that comes
+// to hold pinned stores needs its caps set.
 inline SchedulerConfig WithNoStoreHold(SchedulerConfig config) {
-    if (!config.HoldsPinnedHostStores()) {
-        if (config.host_store_hold_max_plans == 0 && config.host_store_hold_max_blocks == 0) {
-            config.host_store_hold_max_plans.reset();
-            config.host_store_hold_max_blocks.reset();
-        }
-    } else if (!config.host_store_hold_max_plans && !config.host_store_hold_max_blocks) {
+    if (config.HoldsPinnedHostStores() && !config.host_store_hold_max_plans && !config.host_store_hold_max_blocks) {
         config.host_store_hold_max_plans = 0;
         config.host_store_hold_max_blocks = 0;
     }

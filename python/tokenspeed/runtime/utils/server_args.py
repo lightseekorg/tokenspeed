@@ -747,8 +747,8 @@ class ServerArgs:
     # The Host store hold (--kvstore-store-hold-max-plans/-blocks,
     # docs/design/scheduler.md section 2): how long a write-through store may
     # wait for a plan that carries other cache work. Wherever such stores
-    # exist, None means 0 (no hold; see store_hold_caps); elsewhere a value
-    # is refused.
+    # exist, None means 0 (no hold; see store_hold_caps); elsewhere only 0
+    # (no hold) is accepted.
     kvstore_store_hold_max_plans: int | None = None
     kvstore_store_hold_max_blocks: int | None = None
     kvstore_evict_tail_checkpoints_first: bool = False
@@ -1166,16 +1166,10 @@ class ServerArgs:
         return self.kvstore_store_hold_max_plans, self.kvstore_store_hold_max_blocks
 
     def validate_store_hold(self) -> None:
-        """Check the Host store hold's two caps."""
+        """Check the Host store hold's two caps: given together, both 0 (no
+        hold) or both positive, and positive only where pinned Host stores
+        exist."""
         hold = (self.kvstore_store_hold_max_plans, self.kvstore_store_hold_max_blocks)
-        if not self.holds_pinned_host_stores:
-            if hold != (None, None):
-                raise ValueError(
-                    "--kvstore-store-hold-max-plans and --kvstore-store-hold-max-blocks "
-                    "apply only to --kvstore-write-policy write_through with the local "
-                    "Host L2 on a fused or prefill server"
-                )
-            return
         if hold == (None, None):
             return
         plans, blocks = hold
@@ -1188,6 +1182,12 @@ class ServerArgs:
             raise ValueError(
                 "--kvstore-store-hold-max-plans and --kvstore-store-hold-max-blocks "
                 f"must both be 0 (no hold) or both positive; got {plans} and {blocks}"
+            )
+        if plans > 0 and not self.holds_pinned_host_stores:
+            raise ValueError(
+                "positive --kvstore-store-hold-max-plans and --kvstore-store-hold-max-blocks "
+                "apply only to --kvstore-write-policy write_through with the local "
+                "Host L2 on a fused or prefill server"
             )
 
     def validate_prefix_cache_eviction(self) -> None:
@@ -4856,8 +4856,9 @@ class ServerArgs:
             "extend, a step without a forward, or another copy), so a "
             "decode-only step launches no copy. Give it with "
             "--kvstore-store-hold-max-blocks; both 0 (the default) hold "
-            "nothing. Refused without write_through to the local Host L2 or "
-            "on a decode server; see docs/configuration/cache-tiers.md.",
+            "nothing. Positive values are refused without write_through to "
+            "the local Host L2 or on a decode server; see "
+            "docs/configuration/cache-tiers.md.",
         )
         parser.add_argument(
             "--kvstore-store-hold-max-blocks",

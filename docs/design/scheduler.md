@@ -1559,11 +1559,13 @@ step a fixed amount whatever the copy's size (+0.35 to +1.0 ms measured at
 `host_store_hold_max_blocks` (`--kvstore-store-hold-max-plans` /
 `--kvstore-store-hold-max-blocks`; `SchedulerConfig` requires them with
 write-through streaming to a local Host L2, and the server passes 0 and 0 when
-the flags are not given) a decode-only plan keeps its pinned stores in
+the flags are not given; elsewhere they are unset or both 0, never positive)
+a decode-only plan keeps its pinned stores in
 `held_write_backs_`, and the next plan that has an extend, a stream-ordered
 store, an image, a load-back, a restore or a state commit emits every held
 store in its one `WriteBackBatch`. So does a plan with no forward (an idle,
-paused or frozen round), a capacity-blocked round (below), a lone-request
+paused or frozen round, or a P-role plan that only carries
+`remote_decode`), a capacity-blocked round (below), a lone-request
 compaction a pinned store refused (§1.4), the plan at which the oldest held
 store is `max_plans` plans old, and the plan at which the held stores reach
 `max_blocks` transfers. The

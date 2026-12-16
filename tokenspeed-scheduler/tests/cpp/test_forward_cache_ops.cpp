@@ -521,9 +521,10 @@ TEST(SchedulerConfigValidateTest, HostPackingIsExplicitAndMayDifferFromDevicePac
     EXPECT_NO_THROW(config.Validate());
 }
 
-// The Host store hold caps are required exactly where pinned Host stores
-// exist -- write-through streaming to a local Host L2 on the fused or P role
-// -- both 0 or both positive, and refused anywhere else.
+// The Host store hold caps are required where pinned Host stores exist --
+// write-through streaming to a local Host L2 on the fused or P role -- both 0
+// or both positive. Anywhere else they may be unset or both 0 (no hold), and
+// positive caps are refused.
 TEST(SchedulerConfigValidateTest, HostStoreHoldCapsAreExplicitWhereStoresArePinned) {
     SchedulerConfig config = MakeValidConfig();
     config.host_allocator.total_pages = 32;
@@ -552,6 +553,11 @@ TEST(SchedulerConfigValidateTest, HostStoreHoldCapsAreExplicitWhereStoresArePinn
     SchedulerConfig write_back = config;
     write_back.host_write_policy = SchedulerConfig::HostWritePolicy::kWriteBack;
     EXPECT_THROW(write_back.Validate(), std::invalid_argument) << "write-back pins no publication store";
+    write_back.host_store_hold_max_plans = 0;
+    write_back.host_store_hold_max_blocks = 0;
+    EXPECT_NO_THROW(write_back.Validate()) << "0 and 0 (no hold) is valid under write-back";
+    write_back.host_store_hold_max_blocks = 2048;
+    EXPECT_THROW(write_back.Validate(), std::invalid_argument) << "a positive block cap under write-back";
     write_back.host_store_hold_max_plans.reset();
     write_back.host_store_hold_max_blocks.reset();
     EXPECT_NO_THROW(write_back.Validate());
@@ -559,6 +565,9 @@ TEST(SchedulerConfigValidateTest, HostStoreHoldCapsAreExplicitWhereStoresArePinn
     SchedulerConfig no_host = config;
     no_host.disable_l2_cache = true;
     EXPECT_THROW(no_host.Validate(), std::invalid_argument) << "no Host L2";
+    no_host.host_store_hold_max_plans = 0;
+    no_host.host_store_hold_max_blocks = 0;
+    EXPECT_NO_THROW(no_host.Validate()) << "0 and 0 (no hold) is valid without a Host L2";
 
     SchedulerConfig decode = config;
     decode.role = Role::kD;
@@ -566,6 +575,11 @@ TEST(SchedulerConfigValidateTest, HostStoreHoldCapsAreExplicitWhereStoresArePinn
     decode.max_retracted_requests = 0;
     decode.cache_groups.front().transfer_policy = CacheTransferPolicy::FullSuffix;
     EXPECT_THROW(decode.Validate(), std::invalid_argument) << "the D role streams nothing to Host";
+    decode.host_store_hold_max_plans = 0;
+    decode.host_store_hold_max_blocks = 0;
+    EXPECT_NO_THROW(decode.Validate()) << "0 and 0 (no hold) is valid on the D role";
+    decode.host_store_hold_max_plans = 32;
+    EXPECT_THROW(decode.Validate(), std::invalid_argument) << "a positive plan cap on the D role";
     decode.host_store_hold_max_plans.reset();
     decode.host_store_hold_max_blocks.reset();
     EXPECT_NO_THROW(decode.Validate());

@@ -1131,11 +1131,15 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
         plan.pages_to_copy[group_id];
     }
     BuiltOperations built;
+    // has_forward: the plan runs a forward of its own. builds_work also counts
+    // the PD transfers (remote_decode, remote_prefill) that ride beside it.
+    bool has_forward = false;
     bool builds_work = false;
     bool builds_extends = false;
     if (forward_allowed_) {
         built = buildForwardOperations(plan, std::move(candidates), write_back_operations, options);
-        builds_work = !built.forward.empty() || plan.remote_decode.has_value() || plan.remote_prefill.has_value();
+        has_forward = !built.forward.empty();
+        builds_work = has_forward || plan.remote_decode.has_value() || plan.remote_prefill.has_value();
         builds_extends = std::ranges::any_of(built.forward, [](const ForwardOperation& operation) {
             return std::holds_alternative<PrefillOperation>(operation);
         });
@@ -1196,7 +1200,8 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
     // holds them back, and the next plan that pays for cache work anyway --
     // an extend, a stream-ordered store, an image, a load-back, a restore or
     // a state commit -- emits them all in one batch. So does a plan with no
-    // forward (an idle, paused or frozen round), a plan whose build met a
+    // forward (an idle, paused or frozen round, or a P-role plan that only
+    // sends remote decodes), a plan whose build met a
     // capacity blocker or a lone-request compaction a pinned store refused
     // (emit_held_: either waits for their ACK), and either cap. The decision
     // reads plan counts and transfer counts only, so every mirrored rank
@@ -1211,7 +1216,7 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
         // cap should a lone request's plan ever carry a decode.
         emit_held_ |= lone_requests_.PinnedStoreRefusedInPlan();
         const bool holds = config_.HoldsPinnedHostStores() && *config_.host_store_hold_max_plans > 0;
-        const bool emit = !holds || !builds_work || builds_extends || emit_held_ || !write_back_operations.empty() ||
+        const bool emit = !holds || !has_forward || builds_extends || emit_held_ || !write_back_operations.empty() ||
                           !built.snapshot_stores.empty() || !built.load_backs.empty() ||
                           !built.snapshot_restores.empty() || !uncommitted_state_pages_.empty() ||
                           plan_calls_ - *held_since_plan_ >= *config_.host_store_hold_max_plans ||

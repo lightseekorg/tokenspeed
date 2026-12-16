@@ -1228,6 +1228,12 @@ def test_an_unknown_host_write_policy_is_refused():
 
 
 _HOLD = ["--kvstore-store-hold-max-plans", "32", "--kvstore-store-hold-max-blocks"]
+_HOLD_OFF = [
+    "--kvstore-store-hold-max-plans",
+    "0",
+    "--kvstore-store-hold-max-blocks",
+    "0",
+]
 
 
 @pytest.mark.parametrize(
@@ -1239,13 +1245,15 @@ _HOLD = ["--kvstore-store-hold-max-plans", "32", "--kvstore-store-hold-max-block
         (["--disaggregation-mode", "decode"], (None, None)),
         (["--kvstore-write-policy", "write_back"], (None, None)),
         (["--disable-kvstore"], (None, None)),
+        (["--disaggregation-mode", "decode", *_HOLD_OFF], (None, None)),
     ],
-    ids=["default", "fused", "prefill", "decode", "write_back", "no_host"],
+    ids=["default", "fused", "prefill", "decode", "write_back", "no_host", "decode_0"],
 )
 def test_the_host_store_hold_follows_its_flags(flags, caps):
     # Write-through streaming to the local Host L2 states the hold, 0 and 0
-    # (no hold) when the flags are not given; elsewhere the caps stay unset,
-    # which is what SchedulerConfig.Validate requires there.
+    # (no hold) when the flags are not given. Elsewhere the caps stay unset,
+    # even when given as 0 and 0: SchedulerConfig.Validate accepts unset or
+    # 0 and 0 there and refuses positive caps.
     args = prepare_server_args(["--model", "x", "--max-num-seqs", "8", *flags])
     cfg = _config(
         args, _specs(num_host_pages=17, num_snapshot_pages=5, max_retracted=8)
@@ -1268,8 +1276,20 @@ def test_the_host_store_hold_follows_its_flags(flags, caps):
         (["--kvstore-store-hold-max-plans", "32"], "must be given together"),
         ([*_HOLD, "0"], r"both be 0 \(no hold\) or both positive"),
         ([*_HOLD, "-1"], r"both be 0 \(no hold\) or both positive"),
+        (
+            ["--disaggregation-mode", "decode", *_HOLD, "0"],
+            r"both be 0 \(no hold\) or both positive",
+        ),
     ],
-    ids=["decode", "write_back", "no_host", "plans_alone", "one_zero", "negative"],
+    ids=[
+        "decode",
+        "write_back",
+        "no_host",
+        "plans_alone",
+        "one_zero",
+        "negative",
+        "decode_one_zero",
+    ],
 )
 def test_the_host_store_hold_is_refused_where_it_cannot_apply(flags, message):
     with pytest.raises(ValueError, match=message):
