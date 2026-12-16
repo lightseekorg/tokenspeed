@@ -441,7 +441,8 @@ TEST_F(HostStoreHoldTest, HoldingDelaysTheSameOpsAndZeroCapsHoldNothing) {
     EXPECT_TRUE(any_later) << "the trace's decode-only plans held something";
 }
 
-// A capacity-blocked round emits every held store, whatever it decides: the
+// A capacity-blocked round emits every held store, including those it starts
+// after its build, whatever it decides: the
 // held stores pin the pages the blocked admission waits for, and the gate
 // that waits for pinned stores returns early in most such rounds (here: the
 // waiting prompt v is blocked while every decode is scheduled, so no resident
@@ -492,11 +493,15 @@ TEST_F(HostStoreHoldCapacityTest, ACapacityBlockedDecodePlanEmitsTheHeldStores) 
     ASSERT_EQ(scheduler_->RetractedSize(), 1u) << "the hold does not stall the retraction";
     EXPECT_EQ(held.size(), at_once.size()) << "the retraction comes in the same plan as without the hold";
     ASSERT_GE(held.size(), 3u);
-    // Plan 1: the decodes' first plan, before anything blocks, holds the
-    // prompt stores. Plan 2: v's admission is blocked for capacity beside
-    // both decodes, and the plan emits them with its decode.
-    EXPECT_TRUE(WriteBackIds(held[1]).empty()) << "a decode-only plan with nothing blocked holds the stores";
-    const ExecutionPlan& blocked = held[2];
+    for (std::size_t index = 0; index < held.size(); ++index) {
+        EXPECT_EQ(WriteBackIds(held[index]).size(), WriteBackIds(at_once[index]).size())
+            << "plan " << index << " emits what it emits without the hold";
+    }
+    // v's admission is blocked for capacity from the first plan on. Plan 1,
+    // the decodes' first plan, starts their prompt stores after its build
+    // queue was sampled; being capacity-blocked, it emits them beside its
+    // decode all the same.
+    const ExecutionPlan& blocked = held[1];
     const ForwardBatch* decode = FindForwardBatch(blocked);
     ASSERT_NE(decode, nullptr);
     EXPECT_EQ(decode->request_ids, (std::vector<std::string>{"d1", "w"}));
@@ -563,6 +568,70 @@ TEST_F(HostStoreHoldFinishTest, APromptBlockedByAHeldFinishStoreIsAdmittedTheNex
     EXPECT_EQ(decode->request_ids, std::vector<std::string>{"b"});
     EXPECT_EQ(decode->NumExtends(), 0u) << "c is blocked: a decode-only plan";
     EXPECT_FALSE(WriteBackIds(blocked).empty()) << "the capacity-blocked plan emits the finish store";
+    EXPECT_FALSE(scheduler_->HasUnplannedWriteBacks());
+}
+
+// A retracted request whose image landed waits for Device pages like a
+// blocked prompt: when a finish store the scheduler holds pins the pages it
+// needs, the restore's plan emits the held stores beside the decode, so the
+// restore runs in the plan after, as it does when every store goes out at
+// once. No prompt waits then, so no capacity blocker emits them. r and a
+// decode on 12 usable pages; the knob retracts r in plan 5, whose pages go to
+// the waiting prompt b; r's image lands at once and waits; a finishes before
+// plan 8, its finish store pinning half of the pages r needs.
+class HostStoreHoldReadmissionTest : public HostStoreHoldTest {
+protected:
+    SchedulerConfig MakeConfig() override {
+        SchedulerConfig cfg = HostStoreHoldTest::MakeConfig();
+        cfg.device_allocator.total_pages = 13;
+        cfg.cache_groups.front().total_pages = cfg.device_allocator.total_pages;
+        cfg.debug_force_retraction_interval = 6;
+        SetTestSnapshotPool(cfg);
+        return cfg;
+    }
+
+    static constexpr std::size_t kRetractionPlan = 5;
+    static constexpr std::size_t kFinishPlan = 8;
+
+    // Plans until r's restore is scheduled (at most 11 plans, before the knob
+    // arms again), acknowledging every store and restore as soon as a plan
+    // carries it; returns the plans.
+    std::vector<ExecutionPlan> RunUntilRestored() {
+        Submit({RequestSpec{.request_id = "r", .tokens = MakeTokens(4), .max_new_tokens = 8},
+                RequestSpec{.request_id = "a", .tokens = MakeTokens(4, 301), .max_new_tokens = 8},
+                RequestSpec{.request_id = "b", .tokens = MakeTokens(4, 601), .max_new_tokens = 8}});
+        std::vector<ExecutionPlan> plans;
+        const auto restored = [&] {
+            return !plans.empty() && !ExtractCacheOpsOfKind<SnapshotRestoreBatch>(plans.back()).empty();
+        };
+        while (plans.size() < 11 && !restored()) {
+            if (plans.size() == kFinishPlan) {
+                SendFinish("a");
+            }
+            plans.push_back(Step());
+            AckImageStores(plans.back());
+            AckRestores(plans.back());
+        }
+        return plans;
+    }
+};
+
+TEST_F(HostStoreHoldReadmissionTest, ARestoreBlockedByAHeldFinishStoreRunsTheNextPlan) {
+    Rebuild(/*plans=*/0, /*blocks=*/0);
+    const std::vector<ExecutionPlan> at_once = RunUntilRestored();
+    ASSERT_FALSE(ExtractCacheOpsOfKind<SnapshotStoreBatch>(at_once[kRetractionPlan]).empty()) << "r is retracted";
+    ASSERT_EQ(at_once.size(), kFinishPlan + 2) << "without a hold, r waits one plan for the finish store's ACK";
+
+    Rebuild(/*plans=*/16, /*blocks=*/64);
+    const std::vector<ExecutionPlan> held = RunUntilRestored();
+    ASSERT_EQ(held.size(), at_once.size()) << "the hold delays r's restore by no plan";
+    const ExecutionPlan& blocked = held[kFinishPlan];
+    const ForwardBatch* decode = FindForwardBatch(blocked);
+    ASSERT_NE(decode, nullptr);
+    EXPECT_EQ(decode->request_ids, std::vector<std::string>{"b"});
+    EXPECT_EQ(decode->NumExtends(), 0u) << "a decode-only plan";
+    EXPECT_TRUE(ExtractCacheOpsOfKind<SnapshotRestoreBatch>(blocked).empty()) << "r's restore waits for pages";
+    EXPECT_FALSE(WriteBackIds(blocked).empty()) << "the plan whose restore is blocked emits the finish store";
     EXPECT_FALSE(scheduler_->HasUnplannedWriteBacks());
 }
 

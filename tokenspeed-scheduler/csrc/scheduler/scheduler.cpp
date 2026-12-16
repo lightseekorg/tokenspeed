@@ -1207,8 +1207,9 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
     // a state commit -- emits them all in one batch. So does a plan with no
     // forward (an idle, paused or frozen round, or a P-role plan that only
     // sends remote decodes), a plan whose build met a
-    // capacity blocker or a lone-request compaction a pinned store refused
-    // (emit_held_: either waits for their ACK), and either cap. The decision
+    // capacity blocker, a restore waiting for capacity or a lone-request
+    // compaction a pinned store refused
+    // (emit_held_: each waits for their ACK), and either cap. The decision
     // reads plan counts and transfer counts only, so every mirrored rank
     // agrees.
     // Their tickets were taken when they started: the Device sources stay

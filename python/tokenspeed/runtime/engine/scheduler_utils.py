@@ -76,6 +76,44 @@ _DECODE_ALLOCATION_POLICIES = {
     "deferred": SchedulerConfig.DecodeAllocationPolicy.Deferred,
 }
 
+# Whether this engine wheel's scheduler has the Host store hold. An older wheel
+# has no hold fields (and holds nothing); its nanobind SchedulerConfig refuses
+# new attributes.
+_BINDING_HOLDS_HOST_STORES = hasattr(SchedulerConfig, "host_store_hold_max_plans")
+
+
+def set_store_hold_caps(
+    cfg: Any,
+    max_plans: int | None,
+    max_blocks: int | None,
+    *,
+    binding_holds: bool,
+) -> None:
+    """Pass the Host store hold's caps (``ServerArgs.store_hold_caps``) to a
+    scheduler config.
+
+    Args:
+        cfg: the ``SchedulerConfig`` being built.
+        max_plans, max_blocks: the caps, or None for each where no pinned Host
+            store exists (Validate accepts none, or 0 and 0, there and refuses
+            positive caps).
+        binding_holds: whether ``cfg``'s binding has the hold fields. Without
+            them no cap is set, which holds nothing as 0 and 0 would; positive
+            caps raise instead of being dropped.
+    """
+    if not binding_holds:
+        if (max_plans, max_blocks) not in ((None, None), (0, 0)):
+            raise ValueError(
+                "this tokenspeed-engine build has no Host store hold; "
+                "--kvstore-store-hold-max-plans and --kvstore-store-hold-max-blocks "
+                "need a newer engine"
+            )
+        return
+    if max_plans is not None:
+        cfg.host_store_hold_max_plans = max_plans
+    if max_blocks is not None:
+        cfg.host_store_hold_max_blocks = max_blocks
+
 
 def engram_context_len(text_config) -> int:
     """Select caller-owned Engram inputs, not Qwen4's LCM-owned PLE state."""
@@ -402,13 +440,12 @@ def make_config(
         cfg.shared_l2_config = shared_l2_config
     cfg.disable_l2_cache = disable_l2_cache
     cfg.host_write_policy = _HOST_WRITE_POLICIES[host_write_policy]
-    # Set only where given: an older scheduler wheel without the hold keeps
-    # working where the server passes none (Validate accepts none, or 0 and
-    # 0, off the pinned-store path, and refuses positive caps there).
-    if host_store_hold_max_plans is not None:
-        cfg.host_store_hold_max_plans = host_store_hold_max_plans
-    if host_store_hold_max_blocks is not None:
-        cfg.host_store_hold_max_blocks = host_store_hold_max_blocks
+    set_store_hold_caps(
+        cfg,
+        host_store_hold_max_plans,
+        host_store_hold_max_blocks,
+        binding_holds=_BINDING_HOLDS_HOST_STORES,
+    )
 
     cfg.enable_mixed_prefill_decode = enable_mixed_prefill_decode
     if prefill_decode_interval:

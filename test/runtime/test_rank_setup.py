@@ -1296,6 +1296,29 @@ def test_the_host_store_hold_is_refused_where_it_cannot_apply(flags, message):
         prepare_server_args(["--model", "x", "--max-num-seqs", "8", *flags])
 
 
+class _ConfigWithoutHold:
+    """Stands in for an older engine wheel's SchedulerConfig, which has no
+    hold fields and, like a nanobind class, refuses new attributes."""
+
+    __slots__ = ()
+
+
+@pytest.mark.parametrize("caps", [(None, None), (0, 0)], ids=["unset", "off"])
+def test_a_binding_without_the_hold_runs_without_one(caps):
+    # A default write-through server passes 0 and 0; an older engine holds
+    # nothing, so it starts without setting fields it does not have.
+    scheduler_utils.set_store_hold_caps(
+        _ConfigWithoutHold(), *caps, binding_holds=False
+    )
+
+
+def test_a_binding_without_the_hold_refuses_positive_caps():
+    with pytest.raises(ValueError, match="has no Host store hold"):
+        scheduler_utils.set_store_hold_caps(
+            _ConfigWithoutHold(), 32, 2048, binding_holds=False
+        )
+
+
 def test_a_decode_server_takes_the_in_forward_state_checkpoint_flag_as_a_no_op():
     # A decode server computes no prompt, so a PD launcher may pass the flag
     # to both roles while disabling prefix caching only on decode; neither

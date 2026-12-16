@@ -1123,7 +1123,8 @@ private:
     // them. held_since_plan_ is the plan_calls_ value when the oldest was
     // started (empty when nothing is held), held_blocks_ their transfers, and
     // emit_held_ is set during this plan's build by a capacity blocker
-    // (maybeRetractForCapacity) or a compaction a pinned store refused: that
+    // (maybeRetractForCapacity), a restore waiting for capacity
+    // (scheduleReadmission) or a compaction a pinned store refused: that
     // plan emits them, so the ACK the blocked admission waits for can land.
     std::vector<WriteBackOperation> held_write_backs_;
     std::optional<std::int64_t> held_since_plan_{};

@@ -1863,6 +1863,14 @@ void Scheduler::maybeRetractForCapacity(AdmissionFeedback& feedback, PlanBuild& 
                                         std::vector<WriteBackOperation>& write_back_operations) {
     Request* blocker = std::exchange(feedback.capacity_blocker, nullptr);
     CacheCoordinator::AdmissionShortfall blocker_shortfall = std::exchange(feedback.blocker_shortfall, {});
+    // A pinned store the scheduler still holds (held_write_backs_) has no
+    // copy out yet, and it pins exactly the kind of pages the blocker waits
+    // for (a finish's decode pages, blocks a sliding window let go): a
+    // capacity-blocked round emits every held store (emit_held_), including
+    // those this plan starts after the build, whatever it decides below, so
+    // their ACK lands and the retry follows as it would had they gone out
+    // when they started.
+    emit_held_ |= blocker != nullptr;
     if (!build.NoPrefillProgress() || blocker == nullptr) {
         return;
     }
@@ -1873,15 +1881,9 @@ void Scheduler::maybeRetractForCapacity(AdmissionFeedback& feedback, PlanBuild& 
     // sacrificed. (Stream-ordered stores -- both legs of an image, and
     // eviction write-backs -- hold nothing and gate nothing; an in-flight
     // restore gates nothing because its request is Restoring, invisible to
-    // chooseVictim.) A pinned store the scheduler still holds
-    // (held_write_backs_) has no copy out yet, and it pins exactly the kind
-    // of pages the blocker waits for (a finish's decode pages, blocks a
-    // sliding window let go): every capacity-blocked round emits them all
-    // (emit_held_), whatever it decides below, so their ACK lands and the
-    // retry follows as it would had they gone out when they started. Their
-    // tickets are in flight already, so the round then defers retraction
-    // like any other pinned store's.
-    emit_held_ |= !held_write_backs_.empty();
+    // chooseVictim.) Held stores (above) have their tickets in flight
+    // already, so the round defers retraction for them like for any other
+    // pinned store.
     if (tier_transfers_.HasLoadBacksInFlight() || tier_transfers_.HasPinnedStoresInFlight()) {
         return;
     }
@@ -2196,6 +2198,10 @@ bool Scheduler::scheduleReadmission(AdmissionFeedback& feedback, PlanBuild& buil
             break;
         }
         new_prompts_sealed = true;
+        // A landed image waiting for capacity is a blocked admission too:
+        // the plan emits the held stores (emit_held_), whose ACK may free
+        // the pages it waits for (maybeRetractForCapacity).
+        emit_held_ = true;
     }
     return new_prompts_sealed;
 }

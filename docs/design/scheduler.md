@@ -1575,7 +1575,8 @@ a decode-only plan keeps its pinned stores in
 store, an image, a load-back, a restore or a state commit emits every held
 store in its one `WriteBackBatch`. So does a plan with no forward (an idle,
 paused or frozen round, or a P-role plan that only carries
-`remote_decode`), a capacity-blocked round (below), a lone-request
+`remote_decode`), a capacity-blocked round (below; a landed image that waits
+for capacity counts as one), a lone-request
 compaction a pinned store refused (§1.4), the plan at which the oldest held
 store is `max_plans` plans old, and the plan at which the held stores reach
 `max_blocks` transfers. The
@@ -1615,11 +1616,13 @@ itself, so retracting anyone for that capacity would be the thrash of §4 — th
 blocked admission retries against the released pins next round instead. A
 pinned store the scheduler still holds has no ack coming yet, and it pins the
 very pages a blocked admission waits for (a finish's decode pages, blocks a
-sliding window let go), so every capacity-blocked round with no prefill
-progress emits every held store in its plan (`emit_held_`), whether or not it
-would retract; their tickets are in flight, so the gate then defers
-retraction as for any pinned store. So no held store stays held past the
-first round a blocked admission waits in: a finish's store, started between
+sliding window let go), so every capacity-blocked round emits every held
+store in its plan (`emit_held_`), whether or not it would retract, including
+the stores the plan starts after its build; their tickets are in flight, so
+the gate then defers retraction as for any pinned store. A restore whose
+landed image waits for capacity (`scheduleReadmission`, which then seals new
+prompts) sets the same flag. So no held store stays held past the first round
+a blocked admission or restore waits in: a finish's store, started between
 plans, goes out in the same plan it would have without the hold.
 Stream-ordered stores — both legs of an image, and eviction write-backs —
 hold nothing and gate nothing, and an in-flight restore gates nothing: its
