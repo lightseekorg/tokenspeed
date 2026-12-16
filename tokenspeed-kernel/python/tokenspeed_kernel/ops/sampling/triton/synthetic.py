@@ -44,7 +44,7 @@ def _synthetic_target_partials(
     step_stride,
     col_stride,
     V: tl.constexpr,
-    TILES: tl.constexpr,
+    PAD: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
@@ -57,7 +57,7 @@ def _synthetic_target_partials(
         columns < V,
         other=0.0,
     )
-    tl.store(tile_mass + row * TILES + tile, tl.sum(p, axis=0))
+    tl.store(tile_mass + row * PAD + tile, tl.sum(p, axis=0))
 
 
 @triton.jit(
@@ -95,19 +95,16 @@ def _synthetic_target_reduce(
 
     tile = tl.arange(0, PAD)
     tile_mask = tile < TILES
-    masses = tl.load(tile_mass + row * TILES + tile, tile_mask, other=0.0)
+    masses = tl.load(tile_mass + row * PAD + tile, tile_mask, other=0.0)
     total = tl.sum(masses, axis=0)
     target = u * total
     tile_cum = tl.cumsum(masses, axis=0)
     tile_pre = tile_cum - masses
     # Pick the earliest positive-mass tile whose cumulative mass crosses target.
     tile_hit = tile_mask & (masses > 0.0) & (tile_cum > target)
-    has_tile_hit = tl.sum(tile_hit.to(tl.int32), axis=0) > 0
-    win_tile = tl.where(
-        has_tile_hit,
-        tl.min(tl.where(tile_hit, tile, TILES), axis=0),
-        tl.max(tl.where(tile_mask & (masses > 0.0), tile, 0), axis=0),
-    )
+    chosen_tile = tl.min(tl.where(tile_hit, tile, TILES), axis=0)
+    last_tile = tl.max(tl.where(tile_mask & (masses > 0.0), tile, 0), axis=0)
+    win_tile = tl.where(chosen_tile < TILES, chosen_tile, last_tile)
     prefix = tl.sum(tl.where(tile == win_tile, tile_pre, 0.0), axis=0)
     rem = tl.maximum(target - prefix, 0.0)
 
@@ -117,12 +114,9 @@ def _synthetic_target_reduce(
     p = tl.load(base + columns.to(tl.int64) * col_stride, col_mask, other=0.0)
     col_cum = tl.cumsum(p, axis=0)
     col_hit = col_mask & (p > 0.0) & (col_cum > rem)
-    has_col_hit = tl.sum(col_hit.to(tl.int32), axis=0) > 0
-    token = tl.where(
-        has_col_hit,
-        tl.min(tl.where(col_hit, columns, V), axis=0),
-        tl.max(tl.where(col_mask & (p > 0.0), columns, 0), axis=0),
-    )
+    chosen_col = tl.min(tl.where(col_hit, columns, V), axis=0)
+    last_col = tl.max(tl.where(col_mask & (p > 0.0), columns, 0), axis=0)
+    token = tl.where(chosen_col < V, chosen_col, last_col)
     tl.store(out + row, token.to(tl.int64))
 
 
@@ -139,7 +133,8 @@ def triton_synthetic_targets(probs, lengths, slots, seeds, frontiers):
     rows, _, vocab = probs.shape
     block = 2048
     tiles = triton.cdiv(vocab, block)
-    tile_mass = torch.empty((rows, tiles), device=probs.device, dtype=torch.float32)
+    pad = max(64, triton.next_power_of_2(tiles))
+    tile_mass = torch.empty((rows, pad), device=probs.device, dtype=torch.float32)
     out = torch.empty(rows, device=probs.device, dtype=torch.int64)
     if rows:
         _synthetic_target_partials[(rows, tiles)](
@@ -148,7 +143,7 @@ def triton_synthetic_targets(probs, lengths, slots, seeds, frontiers):
             tile_mass,
             *probs.stride(),
             V=vocab,
-            TILES=tiles,
+            PAD=pad,
             BLOCK=block,
             num_warps=4,
         )
@@ -164,7 +159,7 @@ def triton_synthetic_targets(probs, lengths, slots, seeds, frontiers):
             slots.stride(0),
             V=vocab,
             TILES=tiles,
-            PAD=triton.next_power_of_2(tiles),
+            PAD=pad,
             BLOCK=block,
             num_warps=4,
         )
