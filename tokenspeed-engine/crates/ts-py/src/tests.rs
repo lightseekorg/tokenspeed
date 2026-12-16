@@ -197,6 +197,8 @@ assert chunks[0]["request_timing"] == {
     "kv_output_tokens": 1, "e2e_latency_s": 0.75,
 }
 assert chunks[1]["request_timing"] is None
+assert chunks[0]["input_token_ids_logprobs"] == [None, [-1.0, -7.5], None]
+assert chunks[1]["input_token_ids_logprobs"] is None
 "#,
         )
         .unwrap();

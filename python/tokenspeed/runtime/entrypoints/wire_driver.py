@@ -102,6 +102,10 @@ class Completion:
     output_token_cumulative_probs: list[float] = dataclasses.field(default_factory=list)
     # The prompt logprobs (None for the first position) and their tokens.
     input_token_logprobs: tuple[list[float | None], list[int]] | None = None
+    # The logprobs of the request's own token ids per prompt position
+    # (``token_ids_logprob_rows``): None for the first position and for an
+    # empty list.
+    input_token_ids_logprobs: list[list[float] | None] | None = None
     # With speculative decoding: verify rounds, and accepted tokens per round.
     spec_verify_ct: int | None = None
     accept_draft_tokens: float | None = None
@@ -133,6 +137,8 @@ class Completion:
         self.cached_tokens = chunk["cached_tokens"]
         if chunk["input_token_logprobs"] is not None:
             self.input_token_logprobs = chunk["input_token_logprobs"]
+        if chunk["input_token_ids_logprobs"] is not None:
+            self.input_token_ids_logprobs = chunk["input_token_ids_logprobs"]
         self.spec_verify_ct = chunk["spec_verify_ct"]
         self.accept_draft_tokens = chunk["accept_draft_tokens"]
         timing = chunk.get("request_timing")
