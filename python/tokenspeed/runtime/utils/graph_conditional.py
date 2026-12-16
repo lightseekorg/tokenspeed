@@ -79,3 +79,43 @@ def replay_if(flag: torch.Tensor, body: Callable[[], object]) -> None:
         body()
     finally:
         graph.end_capture_to_conditional_node()
+
+
+def replay_if_else(
+    flag: torch.Tensor,
+    if_true: Callable[[], object],
+    if_false: Callable[[], object],
+) -> None:
+    """Run ``if_true`` when ``flag`` holds, or ``if_false`` under capture.
+
+    During a conditional-capable CUDA graph capture, ``if_true`` and
+    ``if_false`` are captured into mutually exclusive conditional IF nodes
+    gated by ``flag`` and ``~flag``. Outside capture, or when conditional
+    capture is unsupported, ``if_true`` runs unconditionally, so ``if_true``
+    must produce the exact result for both values of ``flag`` while
+    ``if_false`` is a specialized fast path valid only when ``flag`` is false.
+
+    Args:
+        flag: 0-dim bool CUDA tensor written before this call.
+        if_true: General path executed when ``flag`` is true (and outside
+            conditional capture).
+        if_false: Specialized path executed under conditional capture when
+            ``flag`` is false.
+    """
+    if not (
+        conditional_capture_supported() and torch.cuda.is_current_stream_capturing()
+    ):
+        if_true()
+        return
+    not_flag = torch.logical_not(flag)
+    graph = torch.cuda.CUDAGraph.get_currently_capturing_graph()
+    graph.begin_capture_to_if_node(not_flag)
+    try:
+        if_false()
+    finally:
+        graph.end_capture_to_conditional_node()
+    graph.begin_capture_to_if_node(flag)
+    try:
+        if_true()
+    finally:
+        graph.end_capture_to_conditional_node()

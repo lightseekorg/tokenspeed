@@ -228,18 +228,16 @@ def _dspark_markov_stage1_kernel(
     probs_row_stride,
     partial_stride,
     BLOCK_V: tl.constexpr,
-    bias_in_probs: tl.constexpr,
     enable_pdl: tl.constexpr,
 ):
-    """Compute block softmax statistics of one step's biased logits.
+    """Add base logits to bigram bias and compute block softmax statistics.
 
-    With ``bias_in_probs``, reads the precomputed bigram bias from
-    ``probs_ptr``, adds ``base_ptr[:, step]``, and overwrites ``probs_ptr`` in
-    place with the unnormalized FP32 logits. Otherwise ``base_ptr[:, step]``
-    already holds the biased logits and is only read. Overwrites
-    ``partial_max_ptr``, ``partial_sum_ptr``, and ``partial_idx_ptr`` in place
-    with the per-block reduction outputs: maximum logit, temperature-scaled
-    ``exp2`` sum, and lowest-index argmax.
+    Reads the precomputed bigram bias from ``probs_ptr``, adds
+    ``base_ptr[:, step]``, and overwrites ``probs_ptr`` in place with the
+    unnormalized FP32 logits. Overwrites ``partial_max_ptr``,
+    ``partial_sum_ptr``, and ``partial_idx_ptr`` in place with the per-block
+    reduction outputs: maximum logit, temperature-scaled ``exp2`` sum, and
+    lowest-index argmax.
     """
     wait_for_predecessor(enable_pdl)
     block_id = tl.program_id(0)
@@ -258,15 +256,12 @@ def _dspark_markov_stage1_kernel(
         + (zero64 + step) * (zero64 + base_step_stride)
         + row * (zero64 + base_row_stride)
     )
+    probs_row_ptr = probs_ptr + row * (zero64 + probs_row_stride)
 
     base = tl.load(base_row_ptr + offs, mask=mask, other=float("-inf")).to(tl.float32)
-    if bias_in_probs:
-        probs_row_ptr = probs_ptr + row * (zero64 + probs_row_stride)
-        bias = tl.load(probs_row_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-        logits = base + bias
-        tl.store(probs_row_ptr + offs, logits, mask=mask)
-    else:
-        logits = base
+    bias = tl.load(probs_row_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    logits = base + bias
+    tl.store(probs_row_ptr + offs, logits, mask=mask)
 
     valid_logits = tl.where(mask, logits, float("-inf"))
     blk_max = tl.max(valid_logits, axis=0)
@@ -435,8 +430,6 @@ def _dspark_markov_stage1_triton_dot_kernel(
         "step",
         "vocab_size",
         "num_blocks",
-        "logits_row_stride",
-        "logits_step_stride",
         "probs_row_stride",
         "partial_stride",
         "write_slots_stride",
@@ -444,14 +437,12 @@ def _dspark_markov_stage1_triton_dot_kernel(
         "draft_probs_step_stride",
     ],
     do_not_specialize_on_alignment=[
-        "logits_ptr",
         "probs_ptr",
         "write_slots_ptr",
         "draft_probs_ptr",
     ],
 )
 def _dspark_markov_stage2_norm_kernel(
-    logits_ptr,
     probs_ptr,
     temps_ptr,
     top_ks_ptr,
@@ -467,8 +458,6 @@ def _dspark_markov_stage2_norm_kernel(
     step,
     vocab_size,
     num_blocks,
-    logits_row_stride,
-    logits_step_stride,
     probs_row_stride,
     partial_stride,
     write_slots_stride,
@@ -482,13 +471,11 @@ def _dspark_markov_stage2_norm_kernel(
 ):
     """Normalize one block of a step's logits into probabilities.
 
-    Reads the step's biased logits at ``logits_ptr`` (the workspace
-    ``probs`` with a zero step stride, or the base logits that hold them).
-    With ``record_uncut``, a row the renorm will skip (greedy, or cutting
-    nothing) writes its probabilities straight into
-    ``draft_probs_ptr[write_slot, step]`` and its block's draw statistics
-    into the ``mass_*`` arrays; every other row writes them to
-    ``probs_ptr``.
+    Reads the logits stage 1 left in ``probs_ptr``. With ``record_uncut``, a
+    row the renorm will skip (greedy, or cutting nothing) writes its
+    probabilities straight into ``draft_probs_ptr[write_slot, step]`` and
+    its block's draw statistics into the ``mass_*`` arrays; every other row
+    overwrites its logits in place.
     """
     wait_for_predecessor(enable_pdl)
     block_id = tl.program_id(0)
@@ -504,13 +491,8 @@ def _dspark_markov_stage2_norm_kernel(
     top_k = tl.load(top_ks_ptr + row)
     offs = block_id * BLOCK_V + tl.arange(0, BLOCK_V)
     n_mask = offs < vocab_size
-    src = (
-        logits_ptr
-        + (zero64 + step) * (zero64 + logits_step_stride)
-        + row * (zero64 + logits_row_stride)
-        + offs
-    )
-    dst = probs_ptr + row * (zero64 + probs_row_stride) + offs
+    src = probs_ptr + row * (zero64 + probs_row_stride) + offs
+    dst = src
     recorded = False
     if record_uncut:
         top_p = tl.load(top_ps_ptr + row)
@@ -806,16 +788,12 @@ def triton_dspark_markov_softmax(
     prepare_step_inputs: bool,
     write_slots: torch.Tensor,
     draft_probs: torch.Tensor,
-    mutate_base_logits: bool,
 ) -> torch.Tensor:
     """Add the Markov bias to ``base_logits[:, step]`` and normalize each row.
 
     Rows land in ``workspace.probs``; with ``workspace.record_uncut_rows``, a
     row the renorm skips lands in ``draft_probs[write_slots, step]`` instead,
-    with its draw statistics in the workspace ``mass_*`` arrays. With
-    ``mutate_base_logits``, FP32 base logits on the cuBLAS path receive the
-    bias in place, so ``base_logits[:, step, :vocab_size]`` is left holding
-    the step's biased logits.
+    with its draw statistics in the workspace ``mass_*`` arrays.
     """
     if base_logits.ndim != 3 or base_logits.stride(2) != 1:
         raise ValueError("base_logits must be a 3D tensor with contiguous vocab axis")
@@ -856,9 +834,6 @@ def triton_dspark_markov_softmax(
 
     enable_pdl, launch_options = pdl_launch_options()
     num_blocks = triton.cdiv(vocab_size, workspace.block_size_v)
-    # Stage 1 leaves the step's biased logits in the workspace, unless the
-    # bias is added into the base logits (see below).
-    logits = workspace.probs
     if prepare_step_inputs:
         _dspark_markov_init_kernel[(rows,)](
             anchor_ids,
@@ -890,27 +865,12 @@ def triton_dspark_markov_softmax(
         and embedding.is_cuda
         and torch.version.hip is None
     ):
-        bias_in_probs = not (mutate_base_logits and base_logits.dtype == torch.float32)
-        if bias_in_probs:
-            torch.mm(
-                workspace.markov_embed[:rows],
-                projection[:vocab_size].T,
-                out_dtype=torch.float32,
-                out=workspace.probs[:rows],
-            )
-        else:
-            # The GEMM epilogue adds the bias to the step's FP32 base logits in
-            # place, rounding the sum once as stage 1's add would, so stage 1
-            # only reduces statistics and stage 2 reads the logits there.
-            base_step = base_logits[:, step, :vocab_size]
-            torch.addmm(
-                base_step,
-                workspace.markov_embed[:rows],
-                projection[:vocab_size].T,
-                out_dtype=torch.float32,
-                out=base_step,
-            )
-            logits = base_logits
+        torch.mm(
+            workspace.markov_embed[:rows],
+            projection[:vocab_size].T,
+            out_dtype=torch.float32,
+            out=workspace.probs[:rows],
+        )
         _dspark_markov_stage1_kernel[(num_blocks, rows)](
             base_logits,
             workspace.probs,
@@ -926,7 +886,6 @@ def triton_dspark_markov_softmax(
             workspace.probs.stride(0),
             workspace.partial_max.stride(0),
             BLOCK_V=workspace.block_size_v,
-            bias_in_probs=bias_in_probs,
             enable_pdl=enable_pdl,
             num_warps=4,
             **launch_options,
@@ -964,13 +923,7 @@ def triton_dspark_markov_softmax(
             **launch_options,
         )
 
-    logits_strides = (
-        (base_logits.stride(0), base_logits.stride(1))
-        if logits is base_logits
-        else (workspace.probs.stride(0), 0)
-    )
     _dspark_markov_stage2_norm_kernel[(num_blocks, rows)](
-        logits,
         workspace.probs,
         workspace.temperatures,
         workspace.top_ks,
@@ -986,7 +939,6 @@ def triton_dspark_markov_softmax(
         step,
         vocab_size,
         num_blocks,
-        *logits_strides,
         workspace.probs.stride(0),
         workspace.partial_max.stride(0),
         write_slots.stride(0),

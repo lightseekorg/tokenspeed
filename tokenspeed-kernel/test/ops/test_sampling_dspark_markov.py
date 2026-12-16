@@ -292,7 +292,6 @@ def test_dspark_markov_softmax_and_scatter_match_reference(
             prepare_step_inputs=(step == 0),
             write_slots=write_slots,
             draft_probs=draft_probs,
-            mutate_base_logits=True,
         )
         if not record_uncut_rows:
             torch.testing.assert_close(
@@ -359,7 +358,6 @@ def test_dspark_markov_no_triton_recompilation_and_empty_rows():
         prepare_step_inputs=True,
         write_slots=write_slots[:0],
         draft_probs=draft_probs,
-        mutate_base_logits=True,
     )
     assert empty_out.shape == (0, 2048)
 
@@ -381,7 +379,6 @@ def test_dspark_markov_no_triton_recompilation_and_empty_rows():
             prepare_step_inputs=(step == 0),
             write_slots=write_slots,
             draft_probs=draft_probs,
-            mutate_base_logits=True,
         )
         _scatter_and_sample(
             probs,
@@ -424,7 +421,6 @@ def test_dspark_markov_no_triton_recompilation_and_empty_rows():
                     prepare_step_inputs=(step == 0),
                     write_slots=write_slots[:rows],
                     draft_probs=draft_probs,
-                    mutate_base_logits=True,
                 )
                 _scatter_and_sample(
                     probs,
@@ -487,7 +483,6 @@ def test_dspark_markov_scatter_beyond_2gb_and_matches_sample_probs():
             prepare_step_inputs=True,
             write_slots=write_slots,
             draft_probs=draft_probs,
-            mutate_base_logits=True,
         )
         _scatter_and_sample(
             probs,
@@ -553,7 +548,6 @@ def test_dspark_markov_softmax_matches_matmul_across_dtypes(dtype: torch.dtype):
     slots = torch.arange(rows, device="cuda", dtype=torch.int32)
     anchors = torch.arange(rows, device="cuda", dtype=torch.int32) * 7 % vocab
     draft_probs = torch.empty((pool_rows, block, vocab), device="cuda")
-    base_step = base_logits[:, 1, :vocab].float().clone()
 
     probs = dspark_markov_softmax(
         base_logits,
@@ -571,11 +565,10 @@ def test_dspark_markov_softmax_matches_matmul_across_dtypes(dtype: torch.dtype):
         prepare_step_inputs=True,
         write_slots=slots,
         draft_probs=draft_probs,
-        mutate_base_logits=True,
     )
     emb = embedding[anchors.long()]
     bias = emb.float() @ projection[:vocab].float().T
-    logits = base_step + bias
+    logits = base_logits[:, 1, :vocab].float() + bias
     expected = torch.softmax(logits / 0.85, dim=-1, dtype=torch.float32)
     expected[3] = 0.0
     expected[3, int(torch.argmax(logits[3]).item())] = 1.0
@@ -583,17 +576,11 @@ def test_dspark_markov_softmax_matches_matmul_across_dtypes(dtype: torch.dtype):
 
 
 def _filtered_walk(
-    record_uncut_rows: bool, seed: int, *, mutate_base_logits: bool
+    record_uncut_rows: bool, seed: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Draft a block with the fused renorm between softmax and scatter.
 
     Rows mix greedy, uncut, Top-K, Top-P and both filters.
-
-    Args:
-        record_uncut_rows: The workspace's recording mode.
-        seed: Seed of the inputs.
-        mutate_base_logits: Whether the softmax may add the bias into the
-            base logits; without it, the walk also checks they stay intact.
 
     Returns:
         ``(draft_probs, tokens)``: the ``[16, block, vocab]`` proposal table
@@ -625,7 +612,6 @@ def _filtered_walk(
     renorm_ws = torch.empty(
         fused_topk_topp_workspace_size(rows, vocab), dtype=torch.uint8, device="cuda"
     )
-    original_base = base_logits.clone()
     for step in range(block):
         probs = dspark_markov_softmax(
             base_logits,
@@ -643,7 +629,6 @@ def _filtered_walk(
             prepare_step_inputs=(step == 0),
             write_slots=write_slots,
             draft_probs=draft_probs,
-            mutate_base_logits=mutate_base_logits,
         )
         fused_topk_topp_renorm(
             probs,
@@ -669,8 +654,6 @@ def _filtered_walk(
             vocab,
             gather_next_embed=(step + 1 < block),
         )
-    if not mutate_base_logits:
-        assert torch.equal(base_logits, original_base)
     return draft_probs, tokens
 
 
@@ -687,31 +670,7 @@ def test_recording_uncut_rows_keeps_laws_and_tokens_bitwise():
     all rows in the scatter.
     """
     for seed in (5, 6):
-        copied = _filtered_walk(
-            record_uncut_rows=False, seed=seed, mutate_base_logits=True
-        )
-        recorded = _filtered_walk(
-            record_uncut_rows=True, seed=seed, mutate_base_logits=True
-        )
+        copied = _filtered_walk(record_uncut_rows=False, seed=seed)
+        recorded = _filtered_walk(record_uncut_rows=True, seed=seed)
         assert torch.equal(recorded[0], copied[0])
         assert torch.equal(recorded[1], copied[1])
-
-
-@pytest.mark.skipif(
-    not fused_topk_topp_available,
-    reason="the fused Top-K/Top-P renorm requires NVIDIA CUDA",
-)
-def test_adding_the_bias_into_the_base_logits_keeps_laws_and_tokens():
-    """The in-place bias add matches the separate one, laws and tokens.
-
-    Allowed to mutate them, the softmax adds the bias into the FP32 base
-    logits in the projection GEMM's epilogue, which rounds ``base + bias``
-    once as stage 1's add does. A walk that may not mutate them leaves them
-    intact. Laws agree to FP32 rounding (cuBLAS may accumulate the bias in
-    another order when it also reads the base logits) and tokens exactly.
-    """
-    for record_uncut_rows in (False, True):
-        separate = _filtered_walk(record_uncut_rows, seed=8, mutate_base_logits=False)
-        in_place = _filtered_walk(record_uncut_rows, seed=8, mutate_base_logits=True)
-        torch.testing.assert_close(in_place[0], separate[0], atol=1e-6, rtol=1e-6)
-        assert torch.equal(in_place[1], separate[1])
