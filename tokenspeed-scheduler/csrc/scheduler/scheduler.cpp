@@ -1090,18 +1090,7 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
         return true;
     });
 
-    if (storage_transfers_) {
-        ProfileSpan profile_span{"Scheduler::prepareStorage"};
-        for (const auto& request : requests_) prepareStorage(*request);
-    }
-    if (disk_transfers_) {
-        ProfileSpan profile_span{"Scheduler::prepareDisk"};
-        for (const auto& request : requests_) prepareDisk(*request);
-    }
-    if (peer_exports_) {
-        ProfileSpan profile_span{"Scheduler::preparePeer"};
-        for (const auto& request : requests_) preparePeer(*request);
-    }
+    preparePrefetchStage(/*planning_forward=*/true);
     std::vector<Request*> candidates;
     candidates.reserve(requests_.size());
     // During this build the cache guard is exclusive. Offer an answered but
@@ -1162,29 +1151,6 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
     // plan) left dead on both tiers. Nothing is queued unless the Host
     // write-back policy evicts by segments.
     coordinator_.CollectDeadEntries();
-    std::vector<StorageOperation> storage_operations;
-    if (storage_transfers_) {
-        if (storage_allowed_)
-            storage_transfers_->StartBackups();
-        else
-            storage_transfers_->DropBackups();
-        storage_transfers_->UpdateRetainedCapacityWarning();
-        storage_operations = storage_transfers_->TakeCommands();
-    }
-    // Cleaning copies dirty Host entries to Disk ahead of need; it runs after
-    // the build, whose write-backs and evictions it then sees.
-    std::vector<DiskOperation> disk_operations;
-    if (disk_transfers_) {
-        if (storage_allowed_)
-            disk_transfers_->StartCleaning();
-        else
-            disk_transfers_->DropCleaning();
-        disk_operations = disk_transfers_->TakeCommands();
-        // StartCleaning() may evict a last Disk State checkpoint via Disk LRU,
-        // leaving checkpoint-less Host History entries dead; collect them in the
-        // same round before DrainKvEventBatch reconciles residency.
-        coordinator_.CollectDeadEntries();
-    }
 
     std::vector<SharedL2Operation> shared_l2_operations;
     if (shared_l2_proxy_) {
@@ -1236,19 +1202,10 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
     if (!built.snapshot_restores.empty()) {
         plan.With(CacheOperation{SnapshotRestoreBatch{built.snapshot_restores}});
     }
-    // Landings into Host start before admission (preparePeer), in this plan
+    // Landings into Host and L3/Disk I/O start before admission, in this plan
     // whether or not it forwards.
-    for (PeerFetchOperation& fetch : std::exchange(peer_host_fetches_, {})) {
-        plan.peer_fetches.push_back(std::move(fetch));
-    }
-    const bool has_storage_work = !storage_operations.empty() || !disk_operations.empty();
+    const bool has_storage_work = collectPrefetchOperations(plan, /*include_background_io=*/true);
     const bool has_shared_l2_work = !shared_l2_operations.empty();
-    for (auto& operation : storage_operations) {
-        plan.With(CacheOperation{std::move(operation)});
-    }
-    for (auto& operation : disk_operations) {
-        plan.With(CacheOperation{std::move(operation)});
-    }
     for (auto& operation : shared_l2_operations) {
         plan.With(CacheOperation{std::move(operation)});
     }
@@ -1306,6 +1263,85 @@ std::string Scheduler::l1MappedHostPoolSummary() const {
     return out;
 }
 
+void Scheduler::preparePrefetchStage(bool planning_forward) {
+    // Unbounded per-round prefetch stage (no per-round request budget, matching
+    // NextExecutionPlan() semantics): both NextExecutionPlan() and
+    // PreparePrefetch() run this exact L3 -> Disk -> Peer sequence.
+    if (storage_transfers_) {
+        ProfileSpan profile_span{"Scheduler::prepareStorage"};
+        for (const auto& request : requests_) prepareStorage(*request);
+    }
+    if (disk_transfers_) {
+        ProfileSpan profile_span{"Scheduler::prepareDisk"};
+        for (const auto& request : requests_) prepareDisk(*request);
+    }
+    if (peer_exports_) {
+        ProfileSpan profile_span{"Scheduler::preparePeer"};
+        for (const auto& request : requests_) preparePeer(*request, planning_forward);
+    }
+}
+
+bool Scheduler::collectPrefetchOperations(ExecutionPlan& plan, bool include_background_io) {
+    if (!peer_host_fetches_.empty()) {
+        if (!include_background_io) {
+            coordinator_.CollectDeadEntries();
+        }
+        for (PeerFetchOperation& fetch : std::exchange(peer_host_fetches_, {})) {
+            plan.peer_fetches.push_back(std::move(fetch));
+        }
+    }
+    std::vector<StorageOperation> storage_operations;
+    if (storage_transfers_) {
+        if (include_background_io) {
+            if (storage_allowed_)
+                storage_transfers_->StartBackups();
+            else
+                storage_transfers_->DropBackups();
+            storage_transfers_->UpdateRetainedCapacityWarning();
+        }
+        storage_operations = storage_transfers_->TakeCommands();
+    }
+    std::vector<DiskOperation> disk_operations;
+    if (disk_transfers_) {
+        if (include_background_io) {
+            // Cleaning copies dirty Host entries to Disk ahead of need; it runs
+            // after the build, whose write-backs and evictions it then sees.
+            if (storage_allowed_)
+                disk_transfers_->StartCleaning();
+            else
+                disk_transfers_->DropCleaning();
+        }
+        disk_operations = disk_transfers_->TakeCommands();
+        if (include_background_io) {
+            // StartCleaning() may evict a last Disk State checkpoint via Disk
+            // LRU, leaving checkpoint-less Host History entries dead; collect
+            // them in the same round before DrainKvEventBatch reconciles
+            // residency.
+            coordinator_.CollectDeadEntries();
+        }
+    }
+    const bool has_storage_work = !storage_operations.empty() || !disk_operations.empty();
+    for (auto& operation : storage_operations) {
+        plan.With(CacheOperation{std::move(operation)});
+    }
+    for (auto& operation : disk_operations) {
+        plan.With(CacheOperation{std::move(operation)});
+    }
+    return has_storage_work;
+}
+
+ExecutionPlan Scheduler::PreparePrefetch() {
+    ProfileSpan profile_span{"Scheduler::PreparePrefetch"};
+    ExecutionPlan plan;
+    if (!storage_transfers_ && !disk_transfers_ && !peer_exports_) {
+        return plan;
+    }
+    const auto gds_round_guard = coordinator_.Store().BeginGdsPlanningRound();
+    preparePrefetchStage(/*planning_forward=*/false);
+    collectPrefetchOperations(plan, /*include_background_io=*/false);
+    return plan;
+}
+
 void Scheduler::trackStalledRounds(std::size_t num_live_requests, bool plan_is_empty) {
     // Retained and terminal-unknown storage only protect their own addresses;
     // waiting for them cannot make a blocked request progress.
@@ -1336,8 +1372,15 @@ void Scheduler::trackStalledRounds(std::size_t num_live_requests, bool plan_is_e
 
 void Scheduler::Advance(const ExecutionEvent& event) {
     ProfileSpan profile_span{"Scheduler::Advance"};
+    bool reconcile_storage_prefetches = false;
     for (const auto& item : event.Events()) {
+        if (std::holds_alternative<cache::StorageTick>(item)) {
+            reconcile_storage_prefetches = true;
+        }
         std::visit([this](const auto& inner) { handleEvent(inner); }, item);
+    }
+    if (reconcile_storage_prefetches) {
+        reconcileStoragePrefetches();
     }
     // Finishing is entered and forwards land only here, so this is the one
     // place a finished request can become settleable.

@@ -105,7 +105,7 @@ def tensor_grid_sync(
             agent_fence_release()
         old = first(
             atomic_add(
-                workspace.br_,
+                workspace.local_,
                 count_offset,
                 0,
                 delta,
@@ -120,7 +120,7 @@ def tensor_grid_sync(
         pending = l.full((), True, l.int1)
         while pending:
             observed = BufferResource.LoadU32(
-                workspace.br_,
+                workspace.local_,
                 count_offset,
                 0,
                 BufferResource.kSC0Bit | BufferResource.kSC1Bit,
@@ -139,8 +139,9 @@ def tensor_grid_sync(
 
 
 @g.jit
-def wait_tensor_signal(workspace, offset, expected, mask, epoch: l.constexpr):
-    """Poll active lanes in wave zero until their signal reaches the target.
+def wait_tensor_signal(signals, offset, expected, mask, epoch: l.constexpr):
+    """Poll active lanes in wave zero until their signal in ``signals`` (a
+    buffer resource, such as the workspace's control records) reaches the target.
 
     With epoch enabled, use signed modular subtraction to accept later epochs;
     otherwise require equality. This polls coherent signals but does not acquire
@@ -153,7 +154,7 @@ def wait_tensor_signal(workspace, offset, expected, mask, epoch: l.constexpr):
     while first(amdgcn_ballot(pending)) != 0:
         compiler_memory_barrier()
         observed = load_words(
-            workspace.br_,
+            signals,
             offset,
             0,
             1,
@@ -168,8 +169,10 @@ def wait_tensor_signal(workspace, offset, expected, mask, epoch: l.constexpr):
 
 
 @g.jit
-def wait_xgpu_signal_relaxed(workspace, signal_offset, target):
-    """Wait for exact signed-int32 equality using SC0/SC1 buffer loads.
+def wait_xgpu_signal_relaxed(signals, signal_offset, target):
+    """Wait for a signal in ``signals`` (a buffer resource, such as the
+    workspace's control records) to equal ``target`` as a signed int32, using
+    SC0/SC1 buffer loads.
 
     Each poll includes a compiler memory barrier. There is no payload acquire
     or timeout; the producer must not skip the target value.
@@ -178,7 +181,7 @@ def wait_xgpu_signal_relaxed(workspace, signal_offset, target):
     while pending:
         compiler_memory_barrier()
         observed = BufferResource.LoadU32(
-            workspace.br_,
+            signals,
             signal_offset,
             0,
             BufferResource.kSC0Bit | BufferResource.kSC1Bit,
