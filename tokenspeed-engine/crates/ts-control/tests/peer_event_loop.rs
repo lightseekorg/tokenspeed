@@ -208,6 +208,7 @@ fn loop_config(in_flight_depth: usize) -> LoopConfig {
         controls: ControlConfig {
             backup_device_kv: false,
             release_host_cache_on_sleep: false,
+            release_snapshot_on_sleep: false,
             memory_saver: true,
             replica_memory_transitions: false,
             memory_regions: vec!["kv_cache".into(), "weights".into()],

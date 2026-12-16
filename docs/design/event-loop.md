@@ -1156,10 +1156,11 @@ Other memory regions retain their local release semantics. Readiness is
 MIN-reduced over the replica and then attention DP
 before any release runs on the forward thread.
 
-With optional Host L2 sleep (protocol 4), a weight release waits for running
-requests as usual. Only after the whole memory domain pauses does the 30-second
-deadline for clearing cache references start. All ranks must agree that the
-cache is clearable before any rank drops its prefix index or releases pages.
+With optional Host L2 sleep (protocol 4) or independent snapshot sleep
+(protocol 5), a weight release waits for running requests as usual. Only
+after the whole memory domain pauses does the 30-second deadline for clearing
+cache references start. All ranks must agree that the cache is clearable before
+any rank releases pages. Snapshot-only sleep keeps the L2 index and data.
 After the device fence, Host pages are released before external weight backups
 allocate CPU memory. On wake, the adapter and external controllers restore
 weights first. Dispatch stays blocked until every rank has re-pinned its pages.

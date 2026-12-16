@@ -142,6 +142,7 @@ class CpuConfig:
     memory_regions: tuple = ()
     backup_device_kv: bool = False
     release_host_cache_on_sleep: bool = False
+    release_snapshot_on_sleep: bool = False
     allow_reload_forward: bool = False
     l3: object = None
     disk: object = None

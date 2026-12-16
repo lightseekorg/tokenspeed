@@ -458,6 +458,7 @@ fn round_loop_config(shape: &RoundShape, pages: usize) -> LoopConfig {
         controls: ControlConfig {
             backup_device_kv: false,
             release_host_cache_on_sleep: false,
+            release_snapshot_on_sleep: false,
             memory_saver: false,
             replica_memory_transitions: false,
             memory_regions: Vec::new(),

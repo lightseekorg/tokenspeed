@@ -92,12 +92,20 @@ pub struct ControlConfig {
     pub backup_device_kv: bool,
     /// Drop rank-local Host L2 with weight storage.
     pub release_host_cache_on_sleep: bool,
+    /// Release idle retraction snapshot pages independently of L2.
+    pub release_snapshot_on_sleep: bool,
     /// With a cache shared beyond this engine -- the L3 storage tier or
     /// peer prefix sharing -- the checkpoint identity its pages are named
     /// under (`--weight-version`); `None` without one.
     pub shared_weight_version: Option<String>,
     /// `--allow-reload-forward`: `reload_forward` is served; refused on arrival otherwise.
     pub allow_reload_forward: bool,
+}
+
+impl ControlConfig {
+    pub(crate) fn sleeps_host_pages(&self) -> bool {
+        self.release_host_cache_on_sleep || self.release_snapshot_on_sleep
+    }
 }
 
 /// `SHARED_FLUSH_REQUIRES_WEIGHT_VERSION`.
@@ -955,7 +963,7 @@ impl Controls {
         if tags.is_empty() {
             return Err("no memory regions to release".to_owned());
         }
-        if self.config.release_host_cache_on_sleep
+        if self.config.sleeps_host_pages()
             && tags.iter().any(|tag| tag == "weights")
             && !tags.iter().any(|tag| tag == "kv_cache")
             && !self.region_released("kv_cache")
@@ -1057,7 +1065,7 @@ impl Controls {
                 .collect(),
             Some(tags) => self.normalize_tags(Some(tags), &resume_order)?,
         };
-        if self.config.release_host_cache_on_sleep
+        if self.config.sleeps_host_pages()
             && self.region_released("weights")
             && tags.iter().any(|tag| tag == "kv_cache")
             && !tags.iter().any(|tag| tag == "weights")
@@ -1204,6 +1212,7 @@ mod tests {
             replica_memory_transitions: false,
             backup_device_kv: false,
             release_host_cache_on_sleep: false,
+            release_snapshot_on_sleep: false,
             memory_regions: vec!["kv_cache".to_owned(), "weights".to_owned()],
             shared_weight_version: None,
             allow_reload_forward: true,
@@ -1345,6 +1354,7 @@ mod tests {
             replica_memory_transitions: false,
             backup_device_kv: false,
             release_host_cache_on_sleep: false,
+            release_snapshot_on_sleep: false,
             memory_regions: Vec::new(),
             shared_weight_version: None,
             allow_reload_forward: false,
@@ -1391,6 +1401,7 @@ mod tests {
             replica_memory_transitions: false,
             backup_device_kv: false,
             release_host_cache_on_sleep: false,
+            release_snapshot_on_sleep: false,
             memory_regions: Vec::new(),
             shared_weight_version: Some("v1".to_owned()),
             allow_reload_forward: false,
@@ -1430,6 +1441,7 @@ mod tests {
             replica_memory_transitions: false,
             backup_device_kv: false,
             release_host_cache_on_sleep: false,
+            release_snapshot_on_sleep: false,
             memory_regions: Vec::new(),
             shared_weight_version: Some("B".to_owned()),
             allow_reload_forward: false,
