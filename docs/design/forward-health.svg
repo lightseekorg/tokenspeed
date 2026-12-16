@@ -7,7 +7,7 @@
     <tspan x="48" dy="0">DP-scoped forward health</tspan>
   </text>
   <text x="48" y="99" font-size="21" fill="#617289" font-weight="400" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
-    <tspan x="48" dy="0">Business progress when active. Compute or device liveness when idle.</tspan>
+    <tspan x="48" dy="0">Active replicas report business progress. Idle checks depend on the serving role.</tspan>
   </text>
   <rect x="1290" y="40" width="262" height="30" rx="15" fill="#e7edfb" stroke="#e7edfb" stroke-width="1.4" />
   <text x="1421.0" y="61" font-size="14" fill="#355cbd" font-weight="650" text-anchor="middle" font-family="Helvetica, Arial, sans-serif">
@@ -69,7 +69,7 @@
   </text>
   <line x1="96" y1="459" x2="756" y2="459" stroke="#dbe3ef" stroke-width="1" />
   <text x="96" y="486" font-size="17" fill="#34435a" font-weight="400" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
-    <tspan x="96" dy="0">Control loop + ordinary scheduler + required TP / PP members</tspan>
+    <tspan x="96" dy="0">event_loop/health.rs · scheduler and TP/PP coordination</tspan>
   </text>
   <text x="96" y="507" font-size="14" fill="#67788e" font-weight="400" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
     <tspan x="96" dy="0">Same host or across hosts</tspan>
@@ -90,7 +90,7 @@
   </text>
   <line x1="844" y1="459" x2="1504" y2="459" stroke="#dbe3ef" stroke-width="1" />
   <text x="844" y="486" font-size="17" fill="#34435a" font-weight="400" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
-    <tspan x="844" dy="0">Control loop + ordinary scheduler + required TP / PP members</tspan>
+    <tspan x="844" dy="0">event_loop/health.rs · scheduler and TP/PP coordination</tspan>
   </text>
   <text x="844" y="507" font-size="14" fill="#67788e" font-weight="400" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
     <tspan x="844" dy="0">Identical policy; independent evidence</tspan>
@@ -121,11 +121,11 @@
   </text>
   <rect x="72" y="869" width="408" height="119" rx="12" fill="#fff9ed" stroke="#ecd6a2" stroke-width="1.4" />
   <text x="96" y="902" font-size="19" fill="#835b19" font-weight="650" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
-    <tspan x="96" dy="0">Recovery after a progress fault</tspan>
+    <tspan x="96" dy="0">Recovery from a progress fault</tspan>
   </text>
   <text x="96" y="932" font-size="17" fill="#7e6b47" font-weight="400" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
-    <tspan x="96" dy="0">Plain / P: business or compute probe</tspan>
-    <tspan x="96" dy="25">D: business success or process restart</tspan>
+    <tspan x="96" dy="0">Plain / P · business or compute probe</tspan>
+    <tspan x="96" dy="25">D · business success or restart</tspan>
   </text>
   <path d="M 480 745 L 514 745" fill="none" stroke="#7c91ad" stroke-width="2" stroke-linejoin="round" />
   <rect x="526" y="644" width="1002" height="344" rx="12" fill="#ffffff" stroke="#dbe3ef" stroke-width="1.4" />
@@ -134,7 +134,7 @@
     <tspan x="550" dy="0">PREREQUISITES</tspan>
   </text>
   <text x="550" y="694" font-size="18" fill="#253c60" font-weight="600" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
-    <tspan x="550" dy="0">Serving + heartbeat age &lt; T; Starting / maintenance / Fatal → unhealthy</tspan>
+    <tspan x="550" dy="0">Serving with heartbeat age &lt; T required · unresolved D fault → unhealthy</tspan>
   </text>
   <text x="550" y="742" font-size="18" fill="#34435a" font-weight="400" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
     <tspan x="550" dy="0">Busy · no-progress age &lt; T</tspan>
@@ -161,7 +161,7 @@
   </text>
   <line x1="550" y1="872" x2="1504" y2="872" stroke="#dbe3ef" stroke-width="1" />
   <text x="550" y="907" font-size="18" fill="#34435a" font-weight="400" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
-    <tspan x="550" dy="0">Idle · stale evidence (D requires no unresolved fault)</tspan>
+    <tspan x="550" dy="0">Idle · no fresh evidence or unresolved Plain / P fault</tspan>
   </text>
   <rect x="1258" y="883" width="246" height="34" rx="8" fill="#fff3d8" stroke="#fff3d8" stroke-width="1.4" />
   <text x="1381" y="906" font-size="17" fill="#8b641d" font-weight="650" text-anchor="middle" font-family="Helvetica, Arial, sans-serif">
@@ -213,7 +213,7 @@
   </text>
   <text x="94" y="1301" font-size="17" fill="#34435a" font-weight="400" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
     <tspan x="94" dy="0">Fresh rows for every query shard</tspan>
-    <tspan x="94" dy="27">Bypass prefix reuse; discard output</tspan>
+    <tspan x="94" dy="27">Disable prefix reuse and discard output</tspan>
   </text>
   <line x1="303.0" y1="1354" x2="303.0" y2="1372" stroke="#7c91ad" stroke-width="1" />
   <path d="M 789.0 1216 L 789.0 1234" fill="none" stroke="#7c91ad" stroke-width="2" stroke-linejoin="round" />
@@ -222,8 +222,8 @@
     <tspan x="580" dy="0">D · idle forward and stream sync</tspan>
   </text>
   <text x="580" y="1301" font-size="17" fill="#34435a" font-weight="400" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
-    <tspan x="580" dy="0">Padded graph or eager device all-reduce</tspan>
-    <tspan x="580" dy="27">Join collectives without a request or KV allocation</tspan>
+    <tspan x="580" dy="0">Graph or eager · no request or KV allocation</tspan>
+    <tspan x="580" dy="27">Device liveness cannot clear a D fault</tspan>
   </text>
   <line x1="789.0" y1="1354" x2="789.0" y2="1372" stroke="#7c91ad" stroke-width="1" />
   <path d="M 1286.0 1216 L 1286.0 1234" fill="none" stroke="#7c91ad" stroke-width="2" stroke-linejoin="round" />
@@ -251,7 +251,7 @@
     <tspan x="96" dy="0">Before original deadline + current health valid → true</tspan>
   </text>
   <text x="96" y="1533" font-size="16" fill="#426f5d" font-weight="400" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
-    <tspan x="96" dy="0">Probe success answers this check; it never refreshes business-success time.</tspan>
+    <tspan x="96" dy="0">Probes never refresh the business timestamp.</tspan>
   </text>
   <rect x="1006" y="1482" width="522" height="64" rx="12" fill="#fde9e8" stroke="#edc9c6" stroke-width="1.4" />
   <text x="1026" y="1508" font-size="19" fill="#a63e38" font-weight="650" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
@@ -264,7 +264,7 @@
     <tspan x="48" dy="0">Coverage includes local business progress, Plain / P model computation and D device liveness. End-to-end PD transport is outside this check.</tspan>
   </text>
   <text x="48" y="1642" font-size="16" fill="#7b899d" font-weight="400" text-anchor="start" font-family="Helvetica, Arial, sans-serif">
-    <tspan x="48" dy="0">Shared collectives may couple DP execution. Independent health evidence does not guarantee independent forward progress.</tspan>
+    <tspan x="48" dy="0">Maintenance preserves unresolved faults. Previously recovered faults stay cleared. Shared collectives may couple DP execution.</tspan>
   </text>
   <polygon points="594.00,257.00 586.00,253.00 586.00,261.00" fill="#7c91ad" />
   <polygon points="1102.00,257.00 1094.00,253.00 1094.00,261.00" fill="#7c91ad" />
