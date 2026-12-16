@@ -181,26 +181,53 @@ results (`advance`). The cost of a round's admission should not depend on the
 context length; building the forward batch copies every request's page table
 and does.
 
+## Host L2 summary queries and mutations
+
+`tokenspeed_scheduler_host_stats_benchmark` populates a real `Scheduler` Host L2
+pool across `NUM_GROUPS` cache groups outside the measured region, retains
+`PINNED_ENTRIES` references across the groups, and measures either the Host
+capacity summary getters (`HostPoolTotalBlocks`, `HostPoolFreeBlocks`,
+`HostPoolCachedBlocks`, `HostPoolPinnedBlocks`) or a write-side mutation cycle
+(pin/unpin, `CacheHostBlock`, `Relocate`, and eviction on group 0). Build it
+like the full-cache benchmark (target `tokenspeed_scheduler_host_stats_benchmark`);
+its arguments are
+
+```text
+ENTRIES_PER_GROUP NUM_GROUPS PINNED_ENTRIES OPS_PER_SAMPLE WARMUPS REPEATS query|mutations
+```
+
+Every sample checks that all four Host summary counts match the populated state,
+so missed calls or counter drift fail the run.
+
 ## CI performance guard
 
 `.github/workflows/scheduler-perf-guard.yml` runs on every change to the
-scheduler. It builds the base revision and the candidate in the same source
-directory and compares them with `test/ci_system/scheduler_perf_guard.py`:
+scheduler or the Rust control-plane Host summary callers (`ts-scheduler` and
+`ts-control/src/event_loop.rs`). It builds the base revision and the candidate
+in the same source directory and compares them with
+`test/ci_system/scheduler_perf_guard.py`:
 
 - `instructions` counts, under Callgrind, the instructions executed inside the
   scheduler's API calls (`SubmitRequests`, `NextExecutionPlan`, `Advance`) and
-  inside `CacheCoordinator::Admit`, per sample, on reduced full-cache and decode
-  workloads. Each case runs twice with different sample counts and takes the
-  difference, which cancels setup. The counts are exact, so a change of more
-  than 2% fails the job. Two scaling checks also fail it when the candidate
-  breaks them and the base did not: a full-cache admission must not cost more
-  in a 4x larger cache, and a decode round's admission must not cost more with
-  8x longer contexts.
+  inside `CacheCoordinator::Admit` on reduced full-cache and decode workloads,
+  plus Host summary queries (`HostCache::NumHostCachedBlocks`,
+  `HostCache::NumPinnedHostCachedBlocks`) and Host write-side mutations
+  (`HostStatsWorkload::RunMutationStep`, including `HostCache::CacheHostBlock`).
+  Each case runs twice with different sample counts and takes the difference,
+  which cancels setup. The counts are exact, so a change of more than 2% fails
+  the job. Scaling checks also fail it when the candidate breaks them and the
+  base did not (including on a new benchmark's first run): a full-cache
+  admission must not cost more in a 4x larger cache, a decode round's admission
+  must not cost more with 8x longer contexts, Host summary queries must stay
+  O(1) across 4x more Host L2 entries (and scale at most linearly with cache
+  group count), and Host write-side mutations must not regress to scanning the
+  Host index.
 - `timing` runs the full-size workloads (full cache with and without KV events,
-  256 x 128K-token decode) in alternating base and candidate processes and
-  reports thread-CPU medians. It sees memory effects that instruction counts
-  miss, such as cache misses and prefetching, but CI machines are shared and
-  noisy, so it only reports; confirm a reported regression locally.
+  256 x 128K-token decode, and 64K-entry Host summary queries) in alternating
+  base and candidate processes and reports thread-CPU medians. It sees memory
+  effects that instruction counts miss, such as cache misses and prefetching,
+  but CI machines are shared and noisy, so it only reports; confirm a reported
+  regression locally.
 
 Every pull request starts the workflow; one that changes no scheduler path
 skips its jobs, which then pass, so `Instruction counts` can be a required

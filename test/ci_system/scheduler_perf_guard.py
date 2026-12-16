@@ -50,6 +50,7 @@ from typing import Any
 
 FULL_CACHE = "tokenspeed_scheduler_full_cache_benchmark"
 DECODE_ROUNDS = "tokenspeed_scheduler_decode_rounds_benchmark"
+HOST_STATS = "tokenspeed_scheduler_host_stats_benchmark"
 
 # The scheduler API calls a benchmark process makes inside its measured region.
 API_FUNCTIONS = (
@@ -58,6 +59,31 @@ API_FUNCTIONS = (
     "tokenspeed::Scheduler::Advance(",
 )
 ADMIT_FUNCTION = "tokenspeed::CacheCoordinator::Admit("
+
+# Host summary calls made by the Rust event loop's capacity gauges, plus the
+# write-side Host mutation step that guards against moving query cost to writes.
+HOST_QUERY_FUNCTIONS = (
+    "tokenspeed::HostCache::NumHostCachedBlocks(",
+    "tokenspeed::HostCache::NumPinnedHostCachedBlocks(",
+)
+HOST_PINNED_FUNCTION = "tokenspeed::HostCache::NumPinnedHostCachedBlocks("
+HOST_MUTATION_FUNCTIONS = (
+    "tokenspeed::benchmark::HostStatsWorkload::RunMutationStep(",
+)
+HOST_REGISTER_FUNCTION = "tokenspeed::HostCache::CacheHostBlock("
+
+SCHEDULER_API_METRICS: tuple[tuple[str, str | None], ...] = (
+    ("api", None),
+    ("admit", ADMIT_FUNCTION),
+)
+HOST_QUERY_METRICS: tuple[tuple[str, str | None], ...] = (
+    ("query", None),
+    ("pinned", HOST_PINNED_FUNCTION),
+)
+HOST_MUTATION_METRICS: tuple[tuple[str, str | None], ...] = (
+    ("mutate", None),
+    ("register", HOST_REGISTER_FUNCTION),
+)
 
 # Instruction counts are exact, so the budget only absorbs incidental code
 # changes (a check, a branch) rather than measurement noise.
@@ -70,7 +96,7 @@ class InstructionCase:
 
     The process runs ``low`` and then ``high`` samples; the per-sample count
     is the difference divided by ``high - low``, which cancels setup work
-    (filling the cache, prefilling the prompts) that the scheduler API calls
+    (filling the cache, prefilling the prompts) that the measured calls
     also perform.
     """
 
@@ -79,6 +105,8 @@ class InstructionCase:
     args: tuple[str, ...]
     low: int
     high: int
+    toggle_functions: tuple[str, ...]
+    metrics: tuple[tuple[str, str | None], ...]
 
     def command(self, bin_dir: Path, samples: int) -> list[str]:
         if self.binary == FULL_CACHE:
@@ -90,24 +118,120 @@ class InstructionCase:
                 str(samples),
                 "lifecycle",
             ]
-        # PAGE CONTEXT REQUESTS DECODE_TOKENS, then WARMUP_ROUNDS ROUNDS.
-        return [str(bin_dir / self.binary), *self.args, "0", str(samples)]
+        if self.binary == DECODE_ROUNDS:
+            # PAGE CONTEXT REQUESTS DECODE_TOKENS, then WARMUP_ROUNDS ROUNDS.
+            return [str(bin_dir / self.binary), *self.args, "0", str(samples)]
+        if self.binary == HOST_STATS:
+            # ENTRIES_PER_GROUP NUM_GROUPS PINNED_ENTRIES OPS_PER_SAMPLE MODE;
+            # WARMUPS REPEATS precede the explicit MODE argument.
+            entries_per_group, num_groups, pinned, ops_per_sample, mode = self.args
+            return [
+                str(bin_dir / self.binary),
+                entries_per_group,
+                num_groups,
+                pinned,
+                ops_per_sample,
+                "0",
+                str(samples),
+                mode,
+            ]
+        raise GuardError(f"unsupported instruction benchmark {self.binary}")
 
 
 # Small enough for Callgrind, large enough that per-page and per-block work
-# dominates. The scaling pairs differ only in cache size or context length.
+# dominates. The scaling pairs differ only in cache size, context length,
+# Host L2 entry count, or Host cache-group count.
 INSTRUCTION_CASES = (
     InstructionCase(
-        "full_cache_256k_hit0", FULL_CACHE, ("262144", "64", "32768", "16", "0"), 1, 3
+        "full_cache_256k_hit0",
+        FULL_CACHE,
+        ("262144", "64", "32768", "16", "0"),
+        1,
+        3,
+        API_FUNCTIONS,
+        SCHEDULER_API_METRICS,
     ),
     InstructionCase(
-        "full_cache_256k_hit90", FULL_CACHE, ("262144", "64", "32768", "16", "90"), 1, 3
+        "full_cache_256k_hit90",
+        FULL_CACHE,
+        ("262144", "64", "32768", "16", "90"),
+        1,
+        3,
+        API_FUNCTIONS,
+        SCHEDULER_API_METRICS,
     ),
     InstructionCase(
-        "full_cache_1m_hit0", FULL_CACHE, ("1048576", "64", "32768", "16", "0"), 1, 3
+        "full_cache_1m_hit0",
+        FULL_CACHE,
+        ("1048576", "64", "32768", "16", "0"),
+        1,
+        3,
+        API_FUNCTIONS,
+        SCHEDULER_API_METRICS,
     ),
-    InstructionCase("decode_8k", DECODE_ROUNDS, ("16", "8192", "64", "8"), 10, 40),
-    InstructionCase("decode_64k", DECODE_ROUNDS, ("16", "65536", "64", "8"), 10, 40),
+    InstructionCase(
+        "decode_8k",
+        DECODE_ROUNDS,
+        ("16", "8192", "64", "8"),
+        10,
+        40,
+        API_FUNCTIONS,
+        SCHEDULER_API_METRICS,
+    ),
+    InstructionCase(
+        "decode_64k",
+        DECODE_ROUNDS,
+        ("16", "65536", "64", "8"),
+        10,
+        40,
+        API_FUNCTIONS,
+        SCHEDULER_API_METRICS,
+    ),
+    InstructionCase(
+        "host_stats_query_4k",
+        HOST_STATS,
+        ("1024", "4", "256", "100", "query"),
+        1,
+        11,
+        HOST_QUERY_FUNCTIONS,
+        HOST_QUERY_METRICS,
+    ),
+    InstructionCase(
+        "host_stats_query_16k",
+        HOST_STATS,
+        ("4096", "4", "256", "100", "query"),
+        1,
+        11,
+        HOST_QUERY_FUNCTIONS,
+        HOST_QUERY_METRICS,
+    ),
+    InstructionCase(
+        "host_stats_query_4k_g1",
+        HOST_STATS,
+        ("4096", "1", "256", "100", "query"),
+        1,
+        11,
+        HOST_QUERY_FUNCTIONS,
+        HOST_QUERY_METRICS,
+    ),
+    InstructionCase(
+        "host_stats_mutations_4k",
+        HOST_STATS,
+        ("1024", "4", "256", "1", "mutations"),
+        10,
+        60,
+        HOST_MUTATION_FUNCTIONS,
+        HOST_MUTATION_METRICS,
+    ),
+    InstructionCase(
+        "host_stats_mutations_16k",
+        HOST_STATS,
+        ("4096", "4", "256", "1", "mutations"),
+        10,
+        60,
+        HOST_MUTATION_FUNCTIONS,
+        HOST_MUTATION_METRICS,
+    ),
 )
 
 
@@ -139,6 +263,38 @@ SCALING_CHECKS = (
         "decode_64k",
         1.15,
         "a decode round's admission appends and publishes the same blocks whatever the context length",
+    ),
+    ScalingCheck(
+        "host_pinned_query_vs_entries",
+        "pinned",
+        "host_stats_query_4k",
+        "host_stats_query_16k",
+        1.10,
+        "Host pinned summary is O(1) per cache group whatever the Host L2 entry count",
+    ),
+    ScalingCheck(
+        "host_summary_query_vs_entries",
+        "query",
+        "host_stats_query_4k",
+        "host_stats_query_16k",
+        1.10,
+        "Host summary queries do not scale with Host L2 entry count",
+    ),
+    ScalingCheck(
+        "host_pinned_query_vs_groups",
+        "pinned",
+        "host_stats_query_4k_g1",
+        "host_stats_query_4k",
+        4.50,
+        "Host pinned summary scales at most linearly with cache group count at fixed total entries",
+    ),
+    ScalingCheck(
+        "host_mutations_vs_entries",
+        "mutate",
+        "host_stats_mutations_4k",
+        "host_stats_mutations_16k",
+        1.25,
+        "Host pin/unpin, register, relocate, and evict do not scan the Host index",
     ),
 )
 
@@ -178,6 +334,12 @@ TIMING_CASES = (
         DECODE_ROUNDS,
         ("64", "131072", "256", "6", "10", "40"),
         ("plan", "advance"),
+    ),
+    TimingCase(
+        "host_stats_query_64k",
+        HOST_STATS,
+        ("16384", "4", "256", "50000", "3", "10", "query"),
+        ("query",),
     ),
 )
 
@@ -226,6 +388,8 @@ def parse_inclusive_cost(annotate_output: str, function_prefix: str) -> int:
 def per_sample(low_count: int, high_count: int, low: int, high: int) -> float:
     if high <= low:
         raise GuardError("the larger run must have more samples")
+    if high_count <= low_count:
+        raise GuardError("measured samples recorded no additional instructions")
     return (high_count - low_count) / (high - low)
 
 
@@ -247,7 +411,7 @@ def measure_instructions(
             valgrind,
             "--tool=callgrind",
             "--collect-atstart=no",
-            *[f"--toggle-collect={function}*" for function in API_FUNCTIONS],
+            *[f"--toggle-collect={function}*" for function in case.toggle_functions],
             f"--callgrind-out-file={out}",
             *case.command(bin_dir, samples),
         ]
@@ -256,17 +420,20 @@ def measure_instructions(
             [annotate, "--inclusive=yes", "--threshold=100", str(out)],
             work / f"{case.name}-{samples}.annotate.log",
         )
+        totals_text = out.read_text(encoding="utf-8", errors="replace")
         counts[samples] = {
-            "api": parse_callgrind_totals(
-                out.read_text(encoding="utf-8", errors="replace")
-            ),
-            "admit": parse_inclusive_cost(annotated, ADMIT_FUNCTION),
+            metric: (
+                parse_callgrind_totals(totals_text)
+                if function_prefix is None
+                else parse_inclusive_cost(annotated, function_prefix)
+            )
+            for metric, function_prefix in case.metrics
         }
     return {
         metric: per_sample(
             counts[case.low][metric], counts[case.high][metric], case.low, case.high
         )
-        for metric in ("api", "admit")
+        for metric, _ in case.metrics
     }
 
 
@@ -291,7 +458,7 @@ def instruction_report(
 ) -> dict[str, Any]:
     comparisons = []
     for case in INSTRUCTION_CASES:
-        for metric in ("api", "admit"):
+        for metric, _ in case.metrics:
             entry: dict[str, Any] = {
                 "case": case.name,
                 "metric": metric,

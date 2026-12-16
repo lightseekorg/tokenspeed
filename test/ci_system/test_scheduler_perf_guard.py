@@ -56,6 +56,8 @@ def test_per_sample_cost_cancels_setup():
     assert guard.per_sample(1000 + 10 * 50, 1000 + 40 * 50, 10, 40) == 50
     with pytest.raises(guard.GuardError):
         guard.per_sample(1, 2, 3, 3)
+    with pytest.raises(guard.GuardError):
+        guard.per_sample(100, 100, 1, 11)
 
 
 @pytest.mark.parametrize(
@@ -72,13 +74,29 @@ def test_instruction_budget(candidate, expected):
 
 
 def _results(
-    scale_admit: float, decode_admit_64k: float
+    scale_admit: float,
+    decode_admit_64k: float,
+    host_pinned_16k: float = 100.0,
+    host_query_16k: float = 200.0,
+    host_pinned_g1: float = 30.0,
+    host_mutate_16k: float = 1050.0,
 ) -> dict[str, dict[str, float]]:
-    results = {
-        case.name: {"api": 1000.0, "admit": 100.0} for case in guard.INSTRUCTION_CASES
-    }
+    results = {}
+    for case in guard.INSTRUCTION_CASES:
+        results[case.name] = {
+            metric: (
+                1000.0
+                if metric in ("api", "mutate")
+                else (200.0 if metric == "query" else 100.0)
+            )
+            for metric, _ in case.metrics
+        }
     results["full_cache_1m_hit0"]["api"] = 1000.0 * scale_admit
     results["decode_64k"]["admit"] = decode_admit_64k
+    results["host_stats_query_16k"]["pinned"] = host_pinned_16k
+    results["host_stats_query_16k"]["query"] = host_query_16k
+    results["host_stats_query_4k_g1"]["pinned"] = host_pinned_g1
+    results["host_stats_mutations_16k"]["mutate"] = host_mutate_16k
     return results
 
 
@@ -116,6 +134,41 @@ def test_a_base_without_a_benchmark_bootstraps_its_cases():
     report = guard.instruction_report(base, _results(1.0, 200.0))
     assert report["status"] == "regression"
     assert "within_budget" in guard.render_instructions(report)
+
+
+def test_host_stats_scaling_checks_block_on_bootstrap_and_catch_write_shift():
+    # Even on a bootstrap run (base predates host_stats), a full-table scan or
+    # a write-side scan in the candidate must fail immediately.
+    base = _results(1.0, 100.0)
+    for case in guard.INSTRUCTION_CASES:
+        if case.binary == guard.HOST_STATS:
+            del base[case.name]
+
+    ok = guard.instruction_report(base, _results(1.0, 100.0))
+    assert ok["status"] == "bootstrap"
+    assert _status(ok, "host_pinned_query_vs_entries") == "passed"
+    assert _status(ok, "host_summary_query_vs_entries") == "passed"
+    assert _status(ok, "host_pinned_query_vs_groups") == "passed"
+    assert _status(ok, "host_mutations_vs_entries") == "passed"
+
+    query_scan = guard.instruction_report(
+        base, _results(1.0, 100.0, host_pinned_16k=390.0, host_query_16k=490.0)
+    )
+    assert query_scan["status"] == "regression"
+    assert _status(query_scan, "host_pinned_query_vs_entries") == "regression"
+    assert _status(query_scan, "host_summary_query_vs_entries") == "regression"
+
+    write_scan = guard.instruction_report(
+        base, _results(1.0, 100.0, host_mutate_16k=3800.0)
+    )
+    assert write_scan["status"] == "regression"
+    assert _status(write_scan, "host_mutations_vs_entries") == "regression"
+
+    group_blowup = guard.instruction_report(
+        base, _results(1.0, 100.0, host_pinned_g1=10.0)
+    )
+    assert group_blowup["status"] == "regression"
+    assert _status(group_blowup, "host_pinned_query_vs_groups") == "regression"
 
 
 def test_timing_uses_the_median_round():

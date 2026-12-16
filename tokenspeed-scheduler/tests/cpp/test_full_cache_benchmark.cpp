@@ -20,6 +20,7 @@
 
 #include "decode_round_benchmark.h"
 #include "full_cache_benchmark.h"
+#include "host_stats_benchmark.h"
 
 namespace tokenspeed::benchmark {
 namespace {
@@ -156,6 +157,28 @@ TEST(DecodeRoundBenchmark, StaggersPageCrossingsAcrossRequests) {
     EXPECT_EQ(config.PromptTokens(5), 69);
     EXPECT_EQ(config.PromptTokens(16), 64);
     EXPECT_THROW((DecodeRoundConfig{16, 60, 1, 1, 1}.Validate()), std::runtime_error);
+}
+
+TEST(HostStatsBenchmark, ValidatesCountsAcrossQueryAndMutationSamples) {
+    const HostStatsConfig config{.entries_per_group = 64, .num_groups = 4, .pinned_entries = 32};
+    HostStatsWorkload workload(config);
+    for (int repeat = 0; repeat < 3; ++repeat) {
+        const auto query = workload.RunQuerySample(200);
+        EXPECT_EQ(query.host_total_blocks, workload.ExpectedTotalBlocks());
+        EXPECT_EQ(query.host_free_blocks, workload.ExpectedFreeBlocks());
+        EXPECT_EQ(query.host_cached_entries, 256);
+        EXPECT_EQ(query.host_pinned_entries, 32);
+        EXPECT_GT(query.checksum, 0U);
+        ExpectConsistent(query.query, 200, "host_query");
+
+        const auto mutate = workload.RunMutationSample(4);
+        EXPECT_EQ(mutate.host_cached_entries, 256);
+        EXPECT_EQ(mutate.host_pinned_entries, 32);
+        EXPECT_GT(mutate.checksum, 0U);
+        ExpectMeasured(mutate.mutate, 4, "host_mutate");
+    }
+    EXPECT_THROW((HostStatsConfig{0, 4, 0}.Validate()), std::runtime_error);
+    EXPECT_THROW((HostStatsConfig{16, 4, 65}.Validate()), std::runtime_error);
 }
 
 }  // namespace
