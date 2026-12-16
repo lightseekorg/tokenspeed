@@ -1471,6 +1471,26 @@ class ForwardStepRunner:
         index = bisect.bisect_left(self.capture_bs, target_bs)
         return self.capture_bs[index]
 
+    def plan_decode_metadata(
+        self, planner, ctx, forward_op, *, state, padding_slot, mask_groups
+    ):
+        """Pass only the decode inputs and destinations owned by this runner."""
+        return planner(
+            forward_op,
+            padded_bs=self.padded_bs(ctx.bs, ctx),
+            width=self.max_tokens_per_req,
+            target_backend=self.attn_backend,
+            draft_backend=self.draft_attn_backend,
+            buffers=self.input_buffers,
+            state=state,
+            padding_slot=padding_slot,
+            mask_groups=mask_groups,
+            source_rows=self.moe_source_rows,
+            live_requests=self._mega_moe_live_requests,
+            global_num_tokens=ctx.global_num_tokens,
+            world_size=self.world_size,
+        )
+
     def _pad_graph_inputs(self, bs: int, padded_bs: int) -> None:
         """Refresh only the padding rows of the graph's input buffers."""
         self.input_buffers.seq_lens_buf[bs:padded_bs].fill_(1)
@@ -1503,6 +1523,7 @@ class ForwardStepRunner:
         extend_state_checkpoint_lens_cpu: torch.Tensor | None = None,
         positions: torch.Tensor | None = None,
         block_tables: dict | None = None,
+        metadata_prepared: bool,
     ):
         """
         Unified forward entry point.
@@ -1543,7 +1564,8 @@ class ForwardStepRunner:
             ctx.output_layout = ForwardOutputLayout(
                 0, 0, padded_bs, self.max_tokens_per_req
             )
-            self._pad_graph_inputs(bs, padded_bs)
+            if not metadata_prepared:
+                self._pad_graph_inputs(bs, padded_bs)
             # Execution slots take no padding pass: the fill uploads every row
             # past the batch as execution_slot_padding (max_bs + 1, never a
             # request-pool padding row) with the rows themselves, so the eager
@@ -1551,7 +1573,7 @@ class ForwardStepRunner:
         seq_lens = self.input_buffers.seq_lens_buf[:padded_bs]
         req_pool_indices = self.input_buffers.req_pool_indices_buf[:padded_bs]
 
-        if use_graph:
+        if use_graph and not metadata_prepared:
             self._prepare_request_token_history_graph_inputs(
                 active_bs=bs, padded_bs=padded_bs
             )
@@ -1576,7 +1598,11 @@ class ForwardStepRunner:
 
         # _can_use_graph already requires a decode mode, so this branches on
         # the mode alone: decode → unified refresh; extend/mixed → construct.
-        if ctx.forward_mode.is_decode():
+        if metadata_prepared:
+            if self.draft_attn_backend is not None and self.drafter is not None:
+                self.drafter.round_block_tables = block_tables
+            settle()
+        elif ctx.forward_mode.is_decode():
             self._prepare_decode_metadata(
                 padded_bs,
                 bs,
@@ -1680,7 +1706,7 @@ class ForwardStepRunner:
                             else [ctx.input_num_tokens] * self.world_size
                         ),
                     )
-            for rows in self.moe_source_rows:
+            for rows in (() if metadata_prepared else self.moe_source_rows):
                 live = ctx.global_num_tokens
                 if packed:
                     # The packed query layout may have several rows per request.
@@ -1697,7 +1723,7 @@ class ForwardStepRunner:
             live_requests = (
                 self._mega_moe_live_requests if padded_bs != bs and not packed else None
             )
-            if live_requests is not None:
+            if live_requests is not None and not metadata_prepared:
                 live_requests[0].fill_(bs)
                 live_requests[1].fill_(padded_bs)
             try:

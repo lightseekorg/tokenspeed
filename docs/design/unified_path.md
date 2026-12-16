@@ -80,7 +80,7 @@ batch runs next. A stable batch reuses its cached route and padding.
 
 `AttentionBackend.refresh_decode_metadata(bs, actual_bs, req_pool_indices,
 seq_lens, *, forward_mode, block_tables, num_extends, for_graph_replay,
-**cache_kwargs)` is the ONLY way decode metadata is prepared:
+**cache_kwargs)` owns the standard in-place decode refresh:
 
 * **capture** (`init_forward_metadata_capture_cuda_graph`) is INHERITED: the
   base default runs the idle-refresh arm (`actual_bs=0`,
@@ -91,6 +91,30 @@ seq_lens, *, forward_mode, block_tables, num_extends, for_graph_replay,
 * **replay** = refresh (`for_graph_replay=True`) + `graph.replay()`;
 * **eager decode** = refresh (`for_graph_replay=False`) + the same forward
   Python the graph recorded.
+
+For uniform graph decode a drafter can offer `plan_decode_metadata` before
+the scheduler uploads the block tables. An accepted plan packs additional
+rows with those tables and fills the same persistent input, attention and
+MoE buffers, including graph padding. Binding must leave live buffers
+untouched. The executor joins the previous draft before launching the writes.
+The provider then publishes the views for both models (using
+`CacheGroupRouter.publish_graph_decode` plus per-leaf publish and
+`set_request_slots`, and `MambaAttnBackend.publish_decode_metadata` for
+recurrent state backends so fused and ordinary decode share one state
+transition). Capture, eager and idle rounds, compact uploads, a missing or
+declined plan, and any batch with a grammar matcher retain the standard
+refresh. Both paths run grammar setup before sampling so an unconstrained row
+cannot inherit a previous mask.
+
+The provider can reserve slots for raw 32-bit copies. A sampler may use
+them for random draws. If binding declines, the executor copies the same
+draws to the captured buffers without advancing the generators again.
+
+An accepted plan may also supply `finish` for un-overlapped pure decode:
+after replay and before `copy_event`, it advances the cache frontier once
+and packs clamped output tokens, lengths, request ends and optional sliced
+NaN flags into a single async D2H copy. Returning `None` before mutating
+state falls back to the ordinary runtime-state update and D2H copies.
 
 `init_forward_metadata` serves extend/mixed (and idle warmup) ONLY; a pure
 DECODE call raises. There is deliberately no fresh-allocation decode arm

@@ -887,11 +887,56 @@ def block_tables_from_forward_op(
     ).tables
 
 
+@dataclass
+class BlockTablePrefix:
+    """Additional row vectors sharing the absolute block table transfer.
+
+    The 64-bit vectors precede the 32-bit ones. The device views keep this
+    step's allocation alive, including when a draft runs asynchronously.
+    """
+
+    rows64: tuple[Sequence[int], ...]
+    rows32: tuple[Sequence[int], ...]
+    views: tuple[torch.Tensor, ...] = ()
+    copy_capacity: int = 0
+    copies: tuple[tuple[torch.Tensor, torch.Tensor], ...] = ()
+
+    def add_copy(self, host: torch.Tensor, device: torch.Tensor) -> bool:
+        """Append an opaque 32-bit vector for a preparer with spare copy slots."""
+        if len(self.copies) >= self.copy_capacity:
+            return False
+        self.rows32 += (host.view(torch.int32).view(-1).numpy(),)
+        self.copies += ((host, device),)
+        return True
+
+    def upload(self, packable, total, device, pin_memory):
+        size64 = sum(map(len, self.rows64))
+        start = 2 * size64 + sum(map(len, self.rows32))
+        staging = torch.empty(start + total, dtype=torch.int32, pin_memory=pin_memory)
+        rows = self.rows64 + self.rows32
+        offset = 0
+        for i, values in enumerate(rows):
+            n = len(values) * (2 if i < len(self.rows64) else 1)
+            host = staging[offset : offset + n]
+            if i < len(self.rows64):
+                host = host.view(torch.int64)
+            host.numpy()[:] = values
+            offset += n
+        _fill_packed_tables(packable, staging[start:])
+        packed = staging.to(device, non_blocking=True)
+        self.views = (
+            *packed[: 2 * size64].view(torch.int64).split(list(map(len, self.rows64))),
+            *packed[2 * size64 : start].split(list(map(len, self.rows32))),
+        )
+        return packed[start:]
+
+
 def packed_block_tables_from_forward_op(
     forward_op: Any,
     device: "torch.device | str",
     *,
     host_tables: bool,
+    prefix: BlockTablePrefix | None = None,
     num_reqs: int | None = None,
     expected_group_ids: tuple[str, ...] | None = None,
     max_page_id: int | None = None,
@@ -926,6 +971,7 @@ def packed_block_tables_from_forward_op(
             absolute column counts, and row spans.
         device: Destination device for the packed tensor.
         host_tables: Also return the tables in host memory (``tables_cpu``).
+        prefix: Optional vectors sharing a decode-only absolute table upload.
         num_reqs: Optional expected row count for every group.
         expected_group_ids: Optional pack order and exact key set; the
             packed buffer and the returned views follow it.
@@ -1092,6 +1138,8 @@ def packed_block_tables_from_forward_op(
         packed = _expand_packed_windows(packable, total, device, pin_memory)
         if host_tables:
             staged = _stage_packed_tables(packable, total, pin_memory=pin_memory)
+    elif prefix is not None and not host_tables:
+        packed = prefix.upload(packable, total, device, pin_memory)
     else:
         staged = _stage_packed_tables(packable, total, pin_memory=pin_memory)
         packed = staged.to(device, non_blocking=True)
@@ -1109,6 +1157,11 @@ def packed_block_tables_from_forward_op(
 
 def _stage_packed_tables(packable, total: int, *, pin_memory: bool) -> torch.Tensor:
     staged = torch.empty(total, dtype=torch.int32, pin_memory=pin_memory)
+    _fill_packed_tables(packable, staged)
+    return staged
+
+
+def _fill_packed_tables(packable, staged: torch.Tensor) -> None:
     staged_np = staged.numpy()
     for _, arr, columns, offset, first in packable:
         rows, width = arr.shape
@@ -1130,7 +1183,6 @@ def _stage_packed_tables(packable, total: int, *, pin_memory: bool) -> torch.Ten
                 destination[:start] = 0
                 destination[start : start + width] = source
                 destination[start + width :] = -1
-    return staged
 
 
 def _expand_packed_windows(packable, total, device, pin_memory):

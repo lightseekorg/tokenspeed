@@ -124,6 +124,16 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
         self._coins_buf[:bs, :n].copy_(cpu_coins, non_blocking=True)
         self._final_coins_buf[:bs].copy_(cpu_final, non_blocking=True)
 
+    _step_upload = None
+
+    def prepare_with_upload(self, prefix, **step) -> None:
+        # Reuse prepare_step's admission, generator and row ordering exactly.
+        self._step_upload = prefix
+        try:
+            self.prepare_step(**step)
+        finally:
+            self._step_upload = None
+
     def _prepare_step_hook(
         self,
         num_tokens_per_req: int,
@@ -153,10 +163,14 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
             gen = self._prefill_state.generator_for_row(i, gen)
             cpu_packed[i, :n].uniform_(lo, 1.0, generator=gen)
             cpu_packed[i, n].uniform_(lo, 1.0, generator=gen)
-        self._coins_packed[:bs].copy_(cpu_packed, non_blocking=True)
+        target = self._coins_packed[:bs]
+        prefix = self._step_upload
+        if prefix is None or not prefix.add_copy(cpu_packed, target):
+            target.copy_(cpu_packed, non_blocking=True)
 
     def __init__(self, config: SamplingBackendConfig) -> None:
         super().__init__(config)
+        self._step_upload = None
         self._sampling_workspace = SamplingWorkspace.create(
             max_rows=self._dp_max_pad_bs,
             vocab_size=config.vocab_size,

@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import math
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -246,6 +246,9 @@ class SamplingBackend(ABC):
     # Backends that can consume zero-copy 3-D untransposed decode logits
     # ``[rows, tp_size, vocab_shard]`` directly from all-to-all exchange.
     supports_untransposed_logits: bool = False
+    # Optional hook letting a backend stage per-step random draws into a shared
+    # ``BlockTablePrefix`` upload before falling back to direct H2D copies.
+    prepare_with_upload: Callable[..., None] | None = None
 
     # Subclasses that hold per-pool-idx state (scalars like temperature /
     # top_k, plus large rows like _counts / _logit_bias) flip this to True

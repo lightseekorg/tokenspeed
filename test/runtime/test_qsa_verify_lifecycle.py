@@ -221,6 +221,7 @@ def _run(wrapper, mode, *, bs=2):
         block_tables={},
         block_tables_cpu={},
         settle=lambda: None,
+        metadata_prepared=False,
     )
     assert ctx.bs == bs
     return result

@@ -431,6 +431,11 @@ class InputBuffers:
         self._fresh_execution_slots = self._row_slots[0, :0]
         self._row_slots[1:].copy_(self._dummy_row_slots)
 
+    def fused_fresh_slots(self, count: int) -> torch.Tensor | None:
+        """Reserve the same fresh-slot output used by the regular row upload."""
+        self._fresh_execution_slots = self._row_slots[0, :count]
+        return self._fresh_execution_slots if count else None
+
     def fresh_execution_slots(self) -> torch.Tensor:
         """Device execution slots of the last filled forward's fresh rows (empty if none)."""
         return self._fresh_execution_slots

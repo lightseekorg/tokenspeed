@@ -902,8 +902,6 @@ def test_graph_padding_restores_live_output_layout(live_bs):
         _cuda_graph_key=lambda bs: (CUDA_GRAPH_VARIANT_DEFAULT, bs),
         _graph_debug=False,
         _expert_load_rows=None,
-        moe_source_rows=(),
-        runtime_states=None,
         _mega_moe_live_requests=live_requests,
         moe_source_rows=(),
         device="cuda",
@@ -957,6 +955,7 @@ def test_graph_padding_restores_live_output_layout(live_bs):
         extend_prompt_lens_cpu=empty,
         block_tables_cpu={},
         settle=lambda: None,
+        metadata_prepared=False,
     )
     # A padded replay routes only the live requests' MegaMoE rows; an unpadded
     # one routes every row. Either way the counts are (1, 1) afterwards.
