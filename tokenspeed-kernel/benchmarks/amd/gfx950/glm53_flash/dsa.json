@@ -155,6 +155,26 @@
       }
     },
     {
+      "id": "glm53_flash.attention.kpool_prefill_topk/long-prefix-bfloat16",
+      "comparison_epoch": 1,
+      "measurement_blocks": 10,
+      "definition": {
+        "family": "attention",
+        "mode": "kpool_prefill_topk",
+        "parameters": {
+          "batch": 1,
+          "prefix_tokens": [102400, 307200],
+          "query_tokens_per_sequence": [512, 2048, 8192]
+        },
+        "cold_cache": true,
+        "seed": 2206
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20
+      }
+    },
+    {
       "id": "glm53_flash.attention.dsa_prefill/cold-prefill-kv-cache",
       "comparison_epoch": 1,
       "measurement_blocks": 10,
@@ -165,7 +185,8 @@
           "kv_cache_dtype": ["bfloat16", "float8_e4m3fn"],
           "batch": 1,
           "prefix_tokens": [0, 57344, 122880],
-          "query_tokens_per_sequence": 8192
+          "query_tokens_per_sequence": 8192,
+          "selection": "strided"
         },
         "cold_cache": true,
         "seed": 2301
@@ -186,7 +207,8 @@
           "kv_cache_dtype": ["bfloat16", "float8_e4m3fn"],
           "batch": [1, 2],
           "prefix_tokens": [7936, 130816],
-          "query_tokens_per_sequence": 256
+          "query_tokens_per_sequence": 256,
+          "selection": "strided"
         },
         "cold_cache": true,
         "seed": 2302
@@ -207,7 +229,8 @@
           "kv_cache_dtype": ["bfloat16", "float8_e4m3fn"],
           "batch": [4, 8, 16],
           "prefix_tokens": [7936, 130816],
-          "query_tokens_per_sequence": 256
+          "query_tokens_per_sequence": 256,
+          "selection": "strided"
         },
         "cold_cache": true,
         "seed": 2303
@@ -228,7 +251,8 @@
           "kv_cache_dtype": ["bfloat16", "float8_e4m3fn"],
           "batch": [1, 2],
           "prefix_tokens": [8128, 131008],
-          "query_tokens_per_sequence": 64
+          "query_tokens_per_sequence": 64,
+          "selection": "strided"
         },
         "cold_cache": true,
         "seed": 2304
@@ -249,7 +273,8 @@
           "kv_cache_dtype": ["bfloat16", "float8_e4m3fn"],
           "batch": [4, 8, 16],
           "prefix_tokens": [8128, 131008],
-          "query_tokens_per_sequence": 64
+          "query_tokens_per_sequence": 64,
+          "selection": "strided"
         },
         "cold_cache": true,
         "seed": 2305
@@ -433,6 +458,27 @@
         },
         "cold_cache": true,
         "seed": 2506
+      },
+      "policy": {
+        "max_regression_relative": 0.06,
+        "max_regression_absolute_us": 3
+      }
+    },
+    {
+      "id": "glm53_flash.attention.kpool_decode_topk/mtp-verify-long-context-bfloat16",
+      "comparison_epoch": 1,
+      "measurement_blocks": 10,
+      "definition": {
+        "family": "attention",
+        "mode": "kpool_decode_topk",
+        "parameters": {
+          "batch": [1, 4, 8, 24],
+          "q_len_per_req": [4, 6],
+          "sequence_length": [153600, 307200],
+          "max_context": 1048588
+        },
+        "cold_cache": true,
+        "seed": 2507
       },
       "policy": {
         "max_regression_relative": 0.06,

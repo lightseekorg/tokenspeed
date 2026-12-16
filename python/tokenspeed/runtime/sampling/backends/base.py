@@ -32,7 +32,6 @@ from tokenspeed_kernel.ops.sampling import (
     sample_synthetic_targets,
     write_synthetic_verify_outputs,
 )
-from tokenspeed_kernel.platform import current_platform
 
 from tokenspeed.runtime.distributed.comm_backend import get_global_backend
 from tokenspeed.runtime.execution.slot_state import (
@@ -44,6 +43,7 @@ from tokenspeed.runtime.execution.slot_state import (
     write_prepared_marker,
 )
 from tokenspeed.runtime.sampling.prefill import PrefillSamplingState
+from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
 
 if TYPE_CHECKING:
     from transformers import PretrainedConfig
@@ -51,7 +51,6 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
     from tokenspeed.runtime.layers.sampled_vocab_shard import SampledVocabShard
     from tokenspeed.runtime.sampling.dp_sampling_config import DpSamplingRuntimeConfig
-    from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
     from tokenspeed.runtime.sampling.sampling_params import SamplingParams
     from tokenspeed.runtime.sampling.tree_verify import DraftTreeQ, TreeVerifyBatch
     from tokenspeed.runtime.utils.server_args import ServerArgs
@@ -61,6 +60,20 @@ from tokenspeed.runtime.sampling.registry import DEFAULT_RANDOM_SEED
 CUDA_GRAPH_VARIANT_DEFAULT = "default"
 SPECULATIVE_ACCEPT_THRESHOLD_SINGLE = 1.0
 SPECULATIVE_ACCEPT_THRESHOLD_ACC = 1.0
+
+
+def verify_outputs_words(max_rows: int, max_n: int) -> int:
+    """Return the int32 word count of the packed verify outputs.
+
+    ``broadcast_verify_outputs`` sends predict and accept_index,
+    ``max_rows * max_n`` words each, then ``max_rows`` accept lengths.
+    """
+    return 2 * max_rows * max_n + max_rows
+
+
+def padded_sampling_rows(max_bs: int, tp_size: int) -> int:
+    """Rows a sampler pads ``max_bs`` to on a TP group of ``tp_size`` ranks."""
+    return -(-max_bs // tp_size) * tp_size
 
 
 @dataclass(frozen=True)
@@ -227,6 +240,12 @@ class SamplingBackend(ABC):
     # Packed target rows use query_start_loc CSR offsets; candidates and
     # outputs retain their fixed per-request width (see verify()).
     supports_packed_verify: bool = False
+    # Backends that can consume a deferred decode NanGuard logits audit inside
+    # their fused verify-sampling kernel.
+    supports_deferred_nan_audit: bool = False
+    # Backends that can consume zero-copy 3-D untransposed decode logits
+    # ``[rows, tp_size, vocab_shard]`` directly from all-to-all exchange.
+    supports_untransposed_logits: bool = False
 
     # Subclasses that hold per-pool-idx state (scalars like temperature /
     # top_k, plus large rows like _counts / _logit_bias) flip this to True
@@ -363,7 +382,7 @@ class SamplingBackend(ABC):
         """
         self._predict_max = max_rows * max_n
         self._output_pack_buf = torch.zeros(
-            (2 * self._predict_max + max_rows,),
+            (verify_outputs_words(max_rows, max_n),),
             dtype=torch.int32,
             device=self.config.device,
         )
@@ -422,6 +441,32 @@ class SamplingBackend(ABC):
             out=self._sampling_offsets_pool,
         )
         return self._sampling_offsets_pool
+
+    def warmup_sampling_offsets(self, valid_cache_lengths: torch.Tensor) -> None:
+        """Compile the sampling-offset kernel for decode and extend batches.
+
+        Addresses only padding slot 0 (which is never written) and is a no-op
+        when this backend does not maintain a pool-indexed offset table.
+
+        Args:
+            valid_cache_lengths: Pool-indexed valid cache lengths tensor on
+                this backend's device.
+        """
+        if self._sampling_offsets_pool is None:
+            return
+        device = self._sampling_offsets_pool.device
+        sample_padding = torch.zeros((1,), dtype=torch.int64, device=device)
+        ones_i32 = torch.ones((1,), dtype=torch.int32, device=device)
+        for extend_lengths in (None, ones_i32):
+            self._prepare_sampling_offsets(
+                SamplingBatchInfo(
+                    req_pool_indices=sample_padding,
+                    valid_cache_lengths=valid_cache_lengths,
+                    extend_lengths=extend_lengths,
+                    vocab_size=self.config.vocab_size,
+                    device=device,
+                )
+            )
 
     def broadcast_verify_outputs(self) -> None:
         """Broadcast the packed verify triple from tp_group[0] in one collective.
@@ -559,8 +604,7 @@ class SamplingBackend(ABC):
             return
         for t in tensors:
             if (
-                current_platform().is_cdna4
-                and self.config.tp_group is not None
+                self.config.tp_group is not None
                 and get_global_backend().broadcast_from_first_rank(
                     t, self.config.tp_group
                 )
@@ -649,15 +693,24 @@ class SamplingBackend(ABC):
 
         Synthetic lengths and backend RNG buffers must be written before
         capture so captured operations read initialized persistent storage.
+        Capture must not advance the synthetic sequence seen by serving.
         """
-        self._prepare_synthetic_acceptance()
-        if self._prefill_state is not None:
-            self._prefill_state.prepare(capture=True)
-        self._prepare_step_hook(
-            num_tokens_per_req=num_tokens_per_req,
-            bs=bs,
-            request_pool_indices=None,
+        synthetic_generator = self._synthetic_generator
+        synthetic_state = (
+            synthetic_generator.get_state() if synthetic_generator is not None else None
         )
+        try:
+            self._prepare_synthetic_acceptance()
+            if self._prefill_state is not None:
+                self._prefill_state.prepare(capture=True)
+            self._prepare_step_hook(
+                num_tokens_per_req=num_tokens_per_req,
+                bs=bs,
+                request_pool_indices=None,
+            )
+        finally:
+            if synthetic_state is not None:
+                synthetic_generator.set_state(synthetic_state)
 
     def _prepare_synthetic_acceptance(self) -> None:
         if self._synthetic_lengths is None:

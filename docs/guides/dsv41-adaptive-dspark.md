@@ -6,6 +6,22 @@ runtime behavior. Adaptive verification selects a query budget using draft
 confidence and measured graph costs. It keeps the normal token acceptance
 checks and can use full verification when shortening is not beneficial.
 
+The controller owns completed N-2 request feedback, in-flight copies and measured
+costs keyed by graph replay variant. Slot reuse invalidates feedback; weight
+replacement invalidates costs. DP peers agree one physical query capacity using
+host metadata, including idle ranks, while each rank allocates its own prefixes.
+The CSR layout maps packed input rows to fixed-width candidates; padding earns
+no reward. Candidate and accepted-output storage retain their original widths.
+
+The DSpark drafter owns the controller, device budget buffers and verification
+allocation graphs in `_verify_budget_graphs`.
+The controller contains only host policy, costs and feedback; it retains neither
+the drafter nor allocation callbacks. The drafter uploads the selected budget
+and publishes its device layout directly. Dropping the last drafter reference
+releases these allocation graphs without waiting for cyclic garbage collection.
+Pending feedback owns only its copy storage and buffer ring, which never point
+back to the drafter or controller.
+
 ## Prerequisites
 
 Before enabling adaptive verification, configure the deployment as follows:
@@ -151,9 +167,14 @@ MegaMoE retains expert communication across ranks, including ranks with no
 local requests. An idle rank uses the smallest configured capture bucket,
 including custom capture-size lists that omit batch size 1.
 
-Fixed-width greedy verification, fixed-width Sonic verification, and
-fixed-width Sonic sampled verification (`--sampling-backend sonic
---enable-speculative-sampling`) can use the flag without adaptive verification.
+Fixed-width greedy verification, fixed-width Sonic verification, fixed-width
+Sonic sampled verification (`--sampling-backend sonic
+--enable-speculative-sampling`), and fixed-width FlashInfer block or synthetic
+verification (`--sampling-backend flashinfer --enable-speculative-sampling`
+with `--speculative-rejection-sample-method block` or
+`--synthetic-acceptance-length`) can use the flag without adaptive
+verification. For the block verification rule and its costs, see
+[Block verification](../configuration/speculative-decoding.md#block-verification-experimental).
 Sampled adaptive verification uses the existing requirements above, including
 recorded proposals and the per-request sampling stream. With adaptive DSpark
 enabled at attention TP1, DP-local graphs evaluate the budget policy directly
@@ -213,9 +234,11 @@ If `XDG_CACHE_HOME` is unset, the root is `~/.cache`. This is a disk cost
 cache, not a prefix/KV cache or a setting for all compiler caches. Compatible
 entries are reused; hardware, model, topology, graph, or software changes can
 invalidate them. Regions without enough cache capacity or valid samples are
-skipped. The cache stores an identity digest and measurements rather than raw
-runtime or environment settings. Older cache formats are misses; existing
-files aren't rewritten or deleted during loading.
+skipped. The identity includes the output-logprob mode and independent draft
+checkpoint path, revision, and local weight file metadata. The cache stores an
+identity digest and measurements rather than raw runtime or environment
+settings. Older cache formats are misses; existing files aren't rewritten or
+deleted during loading.
 
 ## Verification layout
 

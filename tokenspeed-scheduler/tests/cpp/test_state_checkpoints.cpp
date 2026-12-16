@@ -77,7 +77,7 @@ protected:
         cfg.max_batch_size = 2;
         cfg.max_resident_requests = cfg.max_batch_size;
         cfg.disable_l2_cache = true;
-        for (const std::string& id : {"full", "state0", "state1", "state2"}) {
+        for (const std::string id : {"full", "state0", "state1", "state2"}) {
             const bool is_state = id != "full";
             cfg.cache_groups.push_back(CacheGroupConfig{
                 .group_id = id,
@@ -217,7 +217,7 @@ TEST_F(AlignedStateCheckpointSuite, FullPromptAlwaysRecomputesTheLastSegmentAndN
     SendFinish("seed");
     PlanOnce();
     // Cache lookup is real: no manufactured hits or injected checkpoint keys.
-    for (const auto [length, expected] : std::vector<std::pair<int, int>>{
+    for (const auto& [length, expected] : std::vector<std::pair<int, int>>{
              {4096, 0}, {4097, 4096}, {8191, 4096}, {8192, 4096}, {8193, 8192}, {12288, 8192}}) {
         const Resume hit = Probe("probe-" + std::to_string(length), MakeTokens(length));
         EXPECT_EQ(hit.prefix_tokens, expected) << "prompt=" << length;
@@ -257,7 +257,7 @@ TEST_F(AlignedStateCheckpointSuite, OnlyTheLastSegmentEntranceIsPublishedBeforeT
         }
         SendFinish("seed");
         PlanOnce();
-        for (const auto [length, expected] : std::vector<std::pair<int, int>>{
+        for (const auto& [length, expected] : std::vector<std::pair<int, int>>{
                  {4097, 0}, {8193, 0}, {12289, 0}, {16384, 0}, {16385, 16384}, {20480, 16384}}) {
             const Resume hit = Probe("probe-" + std::to_string(length), MakeTokens(length));
             EXPECT_EQ(hit.prefix_tokens, expected) << "prompt=" << length;
@@ -659,7 +659,7 @@ protected:
                         .checkpoint_len = batch->extend_state_checkpoint_lens.at(0),
                         .zeroed_state0 = plan.pages_to_zero.at("state0"),
                         .full_row = batch->BlockTables().at("full").at(0)};
-            for (const std::string& group : {"state0", "state1", "state2"}) {
+            for (const std::string group : {"state0", "state1", "state2"}) {
                 chunk.state_rows.push_back(StateRow(*batch, group, id));
             }
             scheduled = chunk.prefix_tokens + chunk.tokens;
@@ -1578,7 +1578,7 @@ TEST_F(DropDeadCheckpointsSuite, AnEvictedCheckpointRevivesOnlyAPromptEndPublish
                     .checkpoint_len = batch->extend_state_checkpoint_lens[row],
                     .full_row = batch->BlockTables().at("full").at(row),
                 };
-                for (const std::string& group : {"state0", "state1", "state2"}) {
+                for (const std::string group : {"state0", "state1", "state2"}) {
                     chunk.state_rows.push_back(StateRow(*batch, group, "seed"));
                 }
                 scheduled = chunk.prefix_tokens + chunk.tokens;
@@ -5231,13 +5231,13 @@ TEST_F(StateCheckpointPrefillHostSuite, AFailedAndAnAbortedHandOffFreeTheirPages
     // Every State block is a parent of its own, so a page id names the
     // parent whichever State group takes it.
     std::set<std::int32_t> state_zeroed;
-    for (const std::string& group : {"state0", "state1", "state2"}) {
+    for (const std::string group : {"state0", "state1", "state2"}) {
         state_zeroed.insert(plan.pages_to_zero.at(group).begin(), plan.pages_to_zero.at(group).end());
     }
     EXPECT_EQ(state_zeroed.size(), 9u);
-    for (const std::string& id : {"a", "b"}) {
+    for (const std::string id : {"a", "b"}) {
         EXPECT_EQ(std::ranges::count(plan.pages_to_zero.at("full"), pinned[id]["full"].back()), 1) << id;
-        for (const std::string& group : {"state0", "state1", "state2"}) {
+        for (const std::string group : {"state0", "state1", "state2"}) {
             EXPECT_EQ(pinned[id][group].at(0), 0) << id << " " << group;
             EXPECT_TRUE(state_zeroed.contains(pinned[id][group].at(1))) << id << " " << group;
         }
@@ -6125,7 +6125,7 @@ TEST_F(StateFoldSuite, ADecodeRoleRetractionFoldsThePermitAndRegrantsItFresh) {
 
     Submit(RequestWithTokens("next", MakeTokens(4)));
     Submit(RequestWithTokens("victim", MakeTokens(4, 100)));
-    for (const std::string& id : {"next", "victim"}) {
+    for (const std::string id : {"next", "victim"}) {
         SendBootstrapped(id);
         ASSERT_TRUE(PlanOnce().remote_prefill.has_value());  // plans 1, 2
     }
@@ -6200,7 +6200,9 @@ TEST_F(StateFoldSuite, ARestoredVictimRetractedBeforeItsFirstResumedForwardIsNot
 class StateSingleSlotSuite : public StateCheckpointInForwardSuite {
 protected:
     SchedulerConfig MakeTightConfig(std::int32_t total_pages, Role role, std::int32_t max_batch_size, bool in_forward) {
-        SchedulerConfig cfg = StateCheckpointSuite::MakeConfig();
+        // The grandparent's config on purpose: in_forward below replaces the
+        // only setting StateCheckpointInForwardSuite::MakeConfig adds.
+        SchedulerConfig cfg = StateCheckpointSuite::MakeConfig();  // NOLINT(bugprone-parent-virtual-call)
         cfg.role = role;
         cfg.state_checkpoint_in_forward = in_forward;
         cfg.device_allocator.total_pages = total_pages;
@@ -6576,7 +6578,7 @@ TEST_F(StateSingleSlotSuite, PeerHoldsUnpinnedForRetryRestoreSurvivorsAfterFaile
     for (const std::string& rid : mb->request_ids) {
         SendForwardDone(rid, {903});
     }
-    for (const std::string& rid : {"r1", "r2", "r3"}) {
+    for (const std::string rid : {"r1", "r2", "r3"}) {
         SendFinish(rid);
     }
     AckWriteBacks(PlanOnce());
@@ -6728,7 +6730,7 @@ TEST_F(StateSingleSlotSuite, QueuedAdmissionFailurePreservesPeerRetainedInputChe
         SendForwardDone(rid, {903});
     }
     SendAbortEvent("r3");
-    for (const std::string& rid : {"r1", "r2"}) {
+    for (const std::string rid : {"r1", "r2"}) {
         SendFinish(rid);
     }
     AckWriteBacks(PlanOnce());

@@ -40,6 +40,39 @@ belongs to the plan, each invocation or its graph pool; only compiled code is
 cached. The FlashInfer adapter owns the pinned native launch ABI, avoiding the
 public wrapper's in-place state updates and persistent GPU scratch.
 
+### Segment scan
+
+The decomposed chain walks each sequence's 16-token chunks serially with one
+CTA per head and value half, so a lone long prefill fills few SMs.
+`cutedsl_kda_nvidia_segment_paged_prefill` ranks above it and splits a batch
+when one such wave has room for at least three more scans than the unsplit
+batch runs, one scan per sequence or segment walk (`kda_segment_slots`), and the
+token extent is at least 2048. The plan refresh
+splits the longest sequences at 128-token multiples into segments of at least
+512 tokens, only where that shortens the longest segment. Exact-length calls
+mirror that rule on their host boundaries (`kda_segment_scan_splits`) and run
+exactly the serial chain's kernels when nothing would split; a capacity shape
+replays other lengths, so it decides from its shape alone, and a replay that
+does not split pays three small extra launches.
+
+One chain launch scans every first segment from its real state and every later
+segment twice: from zero state with the real values (`Psi`, outputs `O_z`) and
+from identity state with zero values (the transition `Phi`, outputs `O_i`);
+identity scans sit at rows past the value tensor's extent, which TMA reads as
+zeros, and write their outputs past it in a twice-as-tall output buffer. Their
+initial states are built on a side stream beside the prep kernel. One finish
+launch chains <i>S</i><sub><i>j</i>+1</sub> = <i>S</i><sub><i>j</i></sub>
+<i>Φ</i><sub><i>j</i></sub> + <i>Ψ</i><sub><i>j</i></sub> in TF32 and adds
+<i>O</i><sub><i>i</i></sub> <i>S</i><sub><i>j</i></sub><sup>T</sup> (with
+<i>S</i><sub><i>j</i></sub> in BF16, as the chain rounds S for its outputs) to
+<i>O</i><sub><i>z</i></sub>. Its CTAs take work by
+arrival ticket, so combine items are claimed before the fixup tiles that wait
+on them whatever order CTAs start in; a fixup waits only for its own segment's
+state, and a wait past two seconds traps. The ticket and ready counts live in
+per-call scratch that the chain-input kernel zeroes, so replays need no host
+reset. Summation order differs from the serial chain, so outputs and states
+are close to it but not bitwise.
+
 ## Verify and publication
 
 `KdaRetainedRecords` supplies the layer's pre-convolution ring, the retained
@@ -72,12 +105,35 @@ Rejected candidate suffixes need no clearing.
 Commit is a single launch over the refreshed `[groups, batch]` page bank and
 UINT64 `[layers, 13]` descriptors (ring/conv pointers, page count, ring/conv
 strides, v-major recurrent pointer/strides, ring slot stride). Reading `(eff,
-head)` from `prepared_round_state` (`[requests, 2]`): the first `cdiv(batch, 256)`
-programs publish each carried slot's `(eff + take, next_head + 1)` (or `(0, 0)`
-when `request_stopped[request_slot]` is set); the remaining
-`layers x min(heads, 16)` programs visit only ended rows to fold records and
-copy the last 3 accepted ring rows into the live page's `conv_state`.
-Continuing requests write no cache pages; uncarried rows stay untouched.
+head)` from the shared read-only `prepared_round_state` snapshot (`[requests, 2]`):
+the leading publisher programs (`cdiv(batch, 128)` on the CuTe DSL fast path;
+`cdiv(batch, 256)` on the Triton and Gluon fallbacks) publish each carried slot's
+`(eff + take, next_head + 1)` (or `(0, 0)` when `request_stopped[request_slot]`
+is set), while the remaining end-processing programs run independently with no
+cross-CTA wait, visiting only ended rows to fold records and copy the last 3
+accepted ring rows into the live page's `conv_state`. Continuing requests write
+no cache pages; uncarried rows stay untouched. On SM100, SM103, and SM107 with
+`cutlass` and `quack` installed, `head_dim == 128`, `history_capacity <= 32`,
+launch grids within CUDA limits, and records with unit last-dimension stride
+plus 16-byte aligned base addresses and outer strides (including outer-strided
+views that meet alignment), `resolve_kda_batched_retained_commit` dispatches to
+a single-launch CuTe DSL fast path (`_cute_dsl/retained_fold.py`) using
+`cdiv(batch, 128)` publisher CTAs plus `layers x heads` four-warp end CTAs
+(compiled with `min_blocks_per_mp` launch-bounds hint 6 for
+`history_capacity <= 16` on BF16 or `<= 24` on FP32, and 4 otherwise). Each end
+CTA scans 128-row chunks using a hardware CTA OR reduction (`bar.red.or`) to
+skip chunks with no ended requests without stopping later chunk scans, collects
+per-warp ballots only for non-empty chunks, and folds ended rows with
+per-thread 4x4 register subtiles and explicit FP32 FMAs: BF16 state stages
+`(u, k, d)` and preserves exact chronological recurrence, while FP32 state
+stages `u` plus backward-suffix-factored `k_tilde` and cumulative decay `P` in
+`(2 * capacity + 1) * 512 B` of shared memory (`S_out = fma(S0, P, sum u *
+k_tilde)`), overlapping `S0` loads with accumulation. Other NVIDIA geometries, unaligned or
+non-unit-last-stride records, and unsupported architectures fall back to the
+Triton kernel (`layers x min(heads, 16)` end programs backed by the shared 2D
+tiled helper `retained_fold_state_tile`, also accumulating in FP32 in record
+order before the final cast); AMD uses its Gluon commit kernel with
+`layers x min(heads, 16)` end programs.
 
 ## NVIDIA verification
 
@@ -88,7 +144,7 @@ The registry keeps the same split, one-token and multi-token producer choices:
 | `vllm_triton_kda_recoverssm_verify` | FP16/BF16 activations and generic head geometry |
 | `cute_dsl_kda_recoverssm_verify` | SM100/103/107, BF16 activations, key dimensions aligned to 32 and at most 128, value dimensions aligned to 32, windows up to 16 |
 | `cute_dsl_kda_fused_paged_verify_step` | SM100/103/107, BF16, 128-wide heads/gate rank, one-token windows |
-| `cute_dsl_kda_fused_paged_verify_window` | The same fused producers for windows 2–16 when the batch has at most 16 requests or the launch uses whole-head value tiles |
+| `cute_dsl_kda_fused_paged_verify_window` | The same fused producers for windows 2–8 at any batch size, and windows 9–16 when `batch_size * num_heads <= 192` |
 
 `kda_fused_paged_verify_fuses_producers` resolves the fixed window and padded
 batch geometry before the caller prepares projections. Split verification uses
@@ -122,8 +178,8 @@ dense checkpoint.
 Verify reads convolution history from the slot's pre-convolution ring and
 recurrent base from the live page, writing neither pages nor counts nor ring
 states. Once per verify round before forward,
-`resolve_kda_batched_retained_prepare` runs one cross-layer Triton launch
-(shared by both vendors) that reads the shared count H and ring state:
+`resolve_kda_batched_retained_prepare` runs one cross-layer launch that reads
+the shared count H and ring state:
 - `0 <= H <= C - T` (`eff = H`): copies the source dense base when `live != source`, else no-op.
 - `C - T < H <= C` (`eff = 0`): folds records `[0, H)` onto the source dense base into `live`.
 - `H < 0` or `H > C` (`eff = 0`): writes the source dense base into `live` with no records applied.
@@ -131,22 +187,39 @@ A request whose ring state is 0 gets ring rows 0..2 of every layer it takes
 part in seeded from its source page's three convolution taps (its verify starts
 at ring head 3), and the launch writes each row's `prepared_round_state` `(eff, head)`.
 Records overflow and page moves leave the ring alone. Padding rows keep their
-pages and rings. Heads are split across programs when SM occupancy would
-otherwise be low, with more head parallelism on NVIDIA for sparse folding rows.
-AMD keeps its existing launch policy.
+pages and rings. Under the same SM100/103/107, `cutlass`/`quack`, geometry,
+grid-limit, and 16-byte-aligned unit-last-stride record eligibility rules
+(including outer-strided records whose base and outer strides are 16-byte
+aligned), the launch dispatches to the single-launch CuTe DSL fast path on a
+`[batch, splits, layers]` grid (4 warps per CTA, compiled with
+`min_blocks_per_mp` launch-bounds hint 8 for `history_capacity <= 16`, 7 for
+FP32 `17..24`, and 4 otherwise, tightening NVIDIA CuTe DSL head `splits` to
+drop redundant tail CTAs without raising max heads per CTA while leaving Triton
+fallback scheduling unchanged). It shares the same per-thread 4x4
+register-subtile FP32 FMA fold core (exact chronological evaluation for BF16;
+for FP32 state with KDA decays in `[0, 1]`, pure-FP32 backward-suffix factored
+evaluation with reassociated FP32 rounding order and overlapped `S0` loads on
+aligned vector state),
+performs raw-bit page moves whenever `fold_count == 0`, and skips descriptor
+page-count and query-boundary reads on seeded, in-place, non-overflowing rows
+(source and live page indices are still read). Other geometries, unaligned or
+non-unit-last-stride records, unsupported NVIDIA architectures, and AMD use the
+shared Triton kernel backed by `retained_fold_state_tile` (likewise
+accumulating in FP32 in record order before casting on store), preserving
+baseline rounding semantics and AMD's launch policy.
 
 The core CuTe window solver keeps main's chunked equations, compensated gate
 prefix sums, value tiles and clustered producer sharing. Tiles that split a
 head project the gate on CUDA cores from `f_b` rows staged in shared memory; a
-whole-head (128-row) tile projects it on BF16 tensor cores from `f_b` fragments
-held in registers, which keeps its footprint at two CTAs per SM. Bounded windows with
+non-TMA-gate whole-head (128-row) tile projects it on BF16 tensor cores from
+`f_b` fragments held in registers, which keeps non-streaming paths at two CTAs per SM. Bounded windows with
 `window * abs(lower_bound) <= 48` form pairwise products through factored rows;
 other windows sum intermediate gates directly so a large early gate cannot
 erase later decay. Runtime counts and arena strides remain runtime values in
-compiled launch interfaces. The window and split cores load
-the live page's base tile with one bulk copy. On 128-row value tiles with room
-for retained records, threads start loading the accepted records with the CTA
-and skip the L2 prefetch. On 64-row value tiles with packed records, the fused
+compiled launch interfaces. For non-`tensor_product` FP32 tiles, the window and split cores load the live
+page's base tile with one bulk copy, and non-TMEM 128-row value tiles with room
+for retained records start loading the accepted records with the CTA and skip
+the L2 prefetch. On 64-row value tiles with packed records, the fused
 window kernel instead bulk-copies each record's key, decay and its tile's U
 into shared memory when the grid holds at most one CTA per SM and the CTA's
 footprint with the copy region fits the device's opt-in shared memory per
@@ -160,6 +233,41 @@ record's key, weighted by the later decays, becomes a row that a separate pass
 multiplies by the window's decayed keys and queries while the base copy lands,
 and each value channel adds its records' U weighted by those rows' products.
 Requests without records skip all of it.
+
+For whole-head FP32 checkpoints with factored rows and windows of 4 to 8
+tokens, the fused window uses `tensor_product` when the factored and history
+rows fit in 32 lanes. Two TF32 tcgen05 MMA chains accumulate into TMEM: the
+small chain multiplies the factored and history rows by M, and the base chain
+multiplies the checkpoint by the records' decay-scaled M. Key and query norms,
+coefficients, the records' contribution and the solve stay FP32 on CUDA cores.
+TF32 rounding of the checkpoint and M can change outputs, corrections and
+committed states relative to the CUDA-core product.
+
+The fused window requires fewer than `2^31` checkpoint pages; larger pools
+use split producers.
+
+The two chains share two `[128, 32]` FP32 staging slots. Slot 0 holds the
+small rows first, then K tiles 1 and 3. Slot 1 streams K tiles 0 and 2.
+For a 16-byte aligned checkpoint base and page/head strides, `0 < pages < 2^31`
+and both outer strides below `2^38` FP32 elements, 4D 128B-swizzled TMA
+loads the four tiles with `evict_first`. Other supported layouts use four
+`cp.async` tiles in the same order. Once the small chain finishes, the history
+matrix D reuses the plain B buffer. To stay within 56 KiB of shared memory
+per CTA, the kernel stages Q and gate in `columns` when needed, before writing
+B. The low-concurrency grid bucket with a nonzero shared-memory floor retains
+`f_b` prefetching.
+
+On Blackwell (`sm_100` / `sm_103` / `sm_107`), whole-head (128-row) BF16 states with
+`window >= 4` and 16-byte aligned base addresses and page/head strides
+(`stride(0) % 8 == 0`, `stride(1) % 8 == 0`) stream the checkpoint state via
+4D 128B-swizzled TMA (`cp.async.bulk.tensor`) and compute
+`S_0 @ (diag(d_c) M)` with 3-term BF16 residual `tcgen05.mma` (FP32
+accumulation in TMEM, preserving FP32 accuracy without relaxing tolerances)
+while `FusedVerifyWindow` streams `f_b` via 3D 64B-swizzled TMA into
+`tcgen05.mma` interleaved with QKV convolution and passes raw gate outputs in
+registers. Odd-stride 8-byte aligned BF16 states (`stride % 8 == 4`), smaller
+windows (`window < 4`), and FP32 tiles outside `tensor_product` keep their
+previous staging paths.
 
 ## Output norm and prefill
 

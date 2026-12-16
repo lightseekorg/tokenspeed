@@ -70,7 +70,8 @@ class _GlooCommTransport:
     def __init__(self):
         self.gathered: list[torch.Tensor] = []
 
-    def token_all_gather(self, tensor, group, scattered_num_tokens):
+    def token_all_gather(self, tensor, group, scattered_num_tokens, *, safe=True):
+        _ = safe
         assert tuple(group) == (0, 1)
         assert tensor.device.type == "cpu"
         assert tensor.dtype == torch.bfloat16

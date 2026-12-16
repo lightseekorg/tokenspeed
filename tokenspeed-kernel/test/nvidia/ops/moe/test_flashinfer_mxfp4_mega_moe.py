@@ -174,6 +174,7 @@ def _apply(plan, w, hidden_states, topk_ids, topk_weights, capacity):
         num_tokens_global=capacity * dist.get_world_size(),
         max_num_tokens_per_gpu=capacity,
         do_finalize=True,
+        routing_staged=False,
     )
 
 
@@ -233,9 +234,7 @@ def _reference(raw, hidden_states, topk_ids, topk_weights):
     )
 
 
-@pytest.mark.parametrize(
-    ("num_tokens", "capacity"), [(17, 128), (128, 128), (200, 256)]
-)
+@pytest.mark.parametrize(("num_tokens", "capacity"), [(17, 64), (128, 128), (200, 256)])
 def test_matches_the_references(experts, num_tokens, capacity) -> None:
     plan, w, raw, non_fused = experts
     if (
@@ -263,7 +262,7 @@ def test_matches_the_references(experts, num_tokens, capacity) -> None:
 def test_cuda_graph_replay_follows_its_inputs(experts) -> None:
     plan, w, _, non_fused = experts
     cases = []
-    for capacity in (128, 256, 8192):
+    for capacity in (64, 128, 256, 8192):
         inputs = _inputs(64, 31, w)
         eager = _apply(plan, w, *inputs, capacity).clone()
         graph = torch.cuda.CUDAGraph()
@@ -274,7 +273,7 @@ def test_cuda_graph_replay_follows_its_inputs(experts) -> None:
         torch.testing.assert_close(captured, eager, atol=0, rtol=0)
         cases.append((inputs, graph, captured))
 
-    for step, index in enumerate((2, 0, 1, 2, 1, 0)):
+    for step, index in enumerate((3, 0, 1, 2, 0, 3, 1, 0)):
         inputs, graph, captured = cases[index]
         for tensor, value in zip(inputs, _inputs(64, 32 + step, w), strict=True):
             tensor.copy_(value)

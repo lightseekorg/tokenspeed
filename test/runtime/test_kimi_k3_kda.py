@@ -84,6 +84,7 @@ def test_prefill_hands_the_stored_state_to_the_op_untouched(
     backend = object.__new__(KdaAttnBackend)
     backend.kda_recurrent_layout = "v_major"
     backend.kda_backend = "auto"
+    backend._scan_stores_checkpoints = False
     backend._kda_gate = lambda g_raw, *_args: g_raw
     backend._prefill_plan_rows = {7: 0, 9: 1}
     # KDA keeps its own q/k handling; the convolution never normalizes for it.
@@ -185,7 +186,11 @@ def _backend(device: str, *, contract_pool, spec_tokens: int = 1) -> KdaAttnBack
     kda_backend = "auto" if current_platform().is_amd else "triton"
     config, spec = _backend_config(device, spec_tokens=spec_tokens)
     backend = KdaAttnBackend(
-        config, spec, enable_prefill_graph=False, kda_backend=kda_backend
+        config,
+        spec,
+        enable_prefill_graph=False,
+        kda_backend=kda_backend,
+        writes_state_checkpoints_in_forward=False,
     )
     backend.set_kv_pool(contract_pool)
     # InputBuffers.execution_slots_buf, as the executor binds it: every row
@@ -384,6 +389,7 @@ def test_execution_slots_bind_once_and_survive_a_pool_rebind() -> None:
         spec,
         enable_prefill_graph=False,
         kda_backend="auto" if current_platform().is_amd else "triton",
+        writes_state_checkpoints_in_forward=False,
     )
     backend.set_kv_pool(_make_kimi_pool("cpu"))
     with pytest.raises(ValueError, match="INT64"):

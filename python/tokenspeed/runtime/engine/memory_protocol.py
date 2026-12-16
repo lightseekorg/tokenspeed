@@ -33,6 +33,10 @@ WEIGHT_UPDATE_PROTOCOL = 2
 # v3 retains v2 and adds replica-wide release/resume request agreement,
 # preflight/drain checks and device-completion acknowledgements.
 WEIGHT_UPDATE_WITH_MEMORY_TRANSITIONS_PROTOCOL = 3
+# v4 adds a replica-wide Host cache clear before releasing weight storage.
+HOST_CACHE_SLEEP_PROTOCOL = 4
+# v5 guards the snapshot pool independently of the Host L2 prefix index.
+SNAPSHOT_SLEEP_PROTOCOL = 5
 
 
 def check_memory_protocol(

@@ -143,8 +143,8 @@ class Completion:
 class WireDriver:
     """A headless engine and the frontend connection to it.
 
-    Not thread-safe: one call at a time per driver. Drivers of the two
-    roles of a disaggregated deployment run their calls on two threads.
+    Run one call at a time per driver. Separate prefill and decode drivers
+    can run concurrently on one event loop with ``generate_async``.
     """
 
     def __init__(
@@ -250,9 +250,17 @@ class WireDriver:
         A request the engine refuses completes with an ``"abort"`` finish
         reason and the refusal in its ``finish_details``.
         """
-        return asyncio.run(self._generate(requests))
+        return asyncio.run(self.generate_async(requests))
 
-    async def _generate(self, requests):
+    async def generate_async(
+        self, requests: list[TokenizedGenerateReqInput]
+    ) -> list[Completion]:
+        """Submit requests and await their completions in request order.
+
+        A caller can bound the entire exchange with ``asyncio.wait_for``.
+        Cancellation stops waiting for outputs but does not abort requests
+        already sent to the engine. Shut down the driver after a timeout.
+        """
         completions = {request.rid: Completion() for request in requests}
         for request in requests:
             frames = [bytes(frame) for frame in self._encoder.encode(request)]
@@ -284,12 +292,19 @@ class WireDriver:
                     )
         return [completions[request.rid] for request in requests]
 
-    def control(self, operation) -> list:
+    def control(self, operation, *, timeout_s: float | None = None) -> list:
         """Run a control operation (``zmq_wire.CONTROL_REQUESTS``) on every
-        engine; each engine's reply."""
+        engine; each engine's reply.
+
+        ``timeout_s`` optionally bounds the owned operation, including queued
+        time. Expiry after dispatch closes the frontend; rebuild the engine
+        group before attaching a new one. None preserves unbounded operations.
+        """
 
         async def run():
-            replies = await self.frontend.control([zmq_wire.encode_control(operation)])
+            replies = await self.frontend.control(
+                [zmq_wire.encode_control(operation)], timeout_s=timeout_s
+            )
             return [zmq_wire.decode_control_output(frames[0]) for frames in replies]
 
         return asyncio.run(run())

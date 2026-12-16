@@ -103,14 +103,15 @@ execution retains those workspaces because captured kernels may refer to them.
 
 ## Allocator runtime requirements
 
-The allocator must recognize managed pointers when they are freed outside their
-allocation region, and must separate pools by both tag and CPU-backup policy.
-Some `0.0.9.post1` binaries lack the former fix. Validate clean process shutdown
-as well as sleep/wake; a successful graph replay alone does not establish this.
-The upstream implementation in
-[`torch_memory_saver` commit `7078bc36`](https://github.com/fzyzcjy/torch_memory_saver/commit/7078bc36ebc926ced1cd6d314b869c0a0d3d1f18)
-contains both behaviors and can be built against the deployment's CUDA toolkit.
-Record the exact source and wheel hashes when using a local build.
+`tokenspeed-kernel` installs `tokenspeed-torch-memory-saver` from PyPI for
+CUDA and `tokenspeed-torch-memory-saver-rocm` for ROCm. Both provide the
+`torch_memory_saver` module. When upgrading an existing environment, uninstall
+the upstream `torch-memory-saver` distribution before installing the matching
+backend package. Installing multiple providers can overwrite the same files.
+
+The allocator must recognize managed pointers freed outside their allocation
+region and separate pools by both tag and CPU-backup policy. Validate clean
+process shutdown as well as sleep and wake cycles.
 
 With the native CUDA or ROCm allocator, TokenSpeed temporarily disables expandable
 segments in memory-saver allocation, graph capture, pause, and resume scopes.

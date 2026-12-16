@@ -26,6 +26,7 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+from tokenspeed_kernel.ops.activation.triton import add3
 from tokenspeed_kernel.ops.communication import allreduce_residual_rmsnorm
 from tokenspeed_kernel.ops.communication import triton as triton_communication
 from tokenspeed_kernel.ops.communication.iris import (
@@ -40,7 +41,7 @@ from tokenspeed_kernel.ops.communication.triton import (
     reduce_scatter,
     row_reduce_scatter,
 )
-from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.platform import current_platform, pdl_enabled
 
 
 def get_open_port() -> int:
@@ -89,6 +90,8 @@ def token_cases(world_size: int) -> List[List[int]]:
     ]
     if world_size >= 4:
         cases.append([1, 20, 3] + [0] * (world_size - 3))
+        cases.append([64, 65, 63] + [0] * (world_size - 3))
+        cases.append([0] * world_size)
     else:
         cases.append([3] + [0] * (world_size - 1))
     return cases
@@ -130,10 +133,38 @@ def worker_main(rank: int, world_size: int, port: int, hidden_size: int) -> None
             check_all_reduce(rank, world_size, device)
             check_allreduce_residual_rmsnorm(rank, world_size, device)
         else:
+            check_rsag_add3_replay(rsag, cases[1])
             check_row_reduce_scatter(rank, world_size, device)
             check_multicast_rows(rank, world_size, device)
     finally:
         dist.destroy_process_group()
+
+
+def check_rsag_add3_replay(rsag, tokens):
+    rank = rsag.rank_in_group
+    full = torch.ones_like(rsag.comm_buff[: sum(tokens)])
+    local = full.new_full((tokens[rank], rsag.hidden_dim), rank)
+
+    def run():
+        reduced = reduce_scatter(rsag, full, token_list_in_group=tokens)
+        return all_gather(rsag, add3(local, reduced, local), token_list_in_group=tokens)
+
+    previous = pdl_enabled()
+    try:
+        for enabled in (False, True):
+            pdl_enabled(enabled)
+            run()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                result = run()
+            for value in (2, 5):
+                full.fill_(value)
+                graph.replay()
+                for peer, part in enumerate(result.split(tokens)):
+                    assert (part == value * len(tokens) + 2 * peer).all()
+            graph.reset()
+    finally:
+        pdl_enabled(previous)
 
 
 def check_all_gather(
@@ -159,6 +190,35 @@ def check_all_gather(
 
     assert result.shape == expected.shape
     torch.testing.assert_close(result, expected, atol=0, rtol=0)
+
+    # Direct-I/O safe=False returns a view of state.comm_buff without cloning.
+    result_unsafe = all_gather(rsag, local, token_list_in_group=tokens, safe=False)
+    if current_platform().is_nvidia and sum(tokens) > 0:
+        assert (
+            result_unsafe.untyped_storage().data_ptr()
+            == rsag.comm_buff.untyped_storage().data_ptr()
+        )
+    torch.testing.assert_close(result_unsafe, expected, atol=0, rtol=0)
+
+    # Reject non-contiguous and non-16B-aligned inputs explicitly (no silent copy).
+    if local_tokens > 1:
+        padded = torch.empty(
+            (local_tokens, hidden_size + 16), dtype=torch.bfloat16, device=device
+        )
+        non_contig = padded[:, :hidden_size].copy_(local)
+        assert not non_contig.is_contiguous()
+        with pytest.raises(AssertionError):
+            all_gather(rsag, non_contig, token_list_in_group=tokens)
+
+    if current_platform().is_nvidia and local_tokens > 0:
+        flat = torch.empty(
+            local_tokens * hidden_size + 1, dtype=torch.bfloat16, device=device
+        )
+        misaligned = flat[1:].view(local_tokens, hidden_size)
+        misaligned.copy_(local)
+        assert misaligned.is_contiguous() and misaligned.data_ptr() % 16 != 0
+        with pytest.raises(AssertionError):
+            all_gather(rsag, misaligned, token_list_in_group=tokens)
 
 
 def check_row_reduce_scatter(rank: int, world_size: int, device) -> None:
@@ -306,6 +366,11 @@ def check_reduce_scatter(
     )
 
     assert result.shape == expected.shape
+    if current_platform().is_nvidia and tokens[rank] > 0:
+        assert (
+            result.untyped_storage().data_ptr()
+            != rsag.comm_buff.untyped_storage().data_ptr()
+        )
     torch.testing.assert_close(result, expected, atol=0, rtol=0)
 
 

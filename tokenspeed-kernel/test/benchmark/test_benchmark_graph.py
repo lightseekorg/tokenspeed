@@ -67,8 +67,8 @@ class _FakeBackend:
         self.log.append("current_stream")
         return "default"
 
-    def new_stream(self) -> object:
-        self.log.append("new_stream")
+    def measurement_stream(self) -> object:
+        self.log.append("measurement_stream")
         return "benchmark"
 
     @contextmanager
@@ -337,6 +337,31 @@ def test_cold_cache_reuses_its_buffer_across_measurements() -> None:
 
     assert backend.log.count("new_cache_clear_buffer:cache:0") == 1
     assert backend._cache_clear_buffer_count == 1
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
+def test_measurements_share_one_device_stream() -> None:
+    # Kernel state cached per stream for the graphs captured on it must not
+    # grow with the number of measured cases, as it does not in serving.
+    config = GraphBenchmarkConfig(
+        eager_warmup_iterations=1,
+        replay_warmup_iterations=0,
+    )
+    timer = GraphTimer(config)
+    counter = torch.zeros(1, device="cuda")
+    streams: set[int] = set()
+
+    def invoke() -> None:
+        streams.add(torch.cuda.current_stream().cuda_stream)
+        counter.add_(1)
+
+    for _ in range(2):
+        timer.measure(
+            PreparedInvocation(invoke), cold_cache=False, measurement_blocks=1
+        )
+
+    assert len(streams) == 1
+    assert streams != {torch.cuda.default_stream().cuda_stream}
 
 
 @pytest.mark.parametrize(

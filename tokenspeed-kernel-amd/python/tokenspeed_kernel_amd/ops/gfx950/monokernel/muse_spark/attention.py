@@ -65,7 +65,7 @@ token at position ``L0 + t``, where ``L0`` is the request's own.
 from __future__ import annotations
 
 from tokenspeed_kernel_amd._extern import wave_uniform_i32
-from tokenspeed_kernel_amd._triton import cdna4_async_copy, gl, gluon, triton
+from tokenspeed_kernel_amd._triton import gl, gluon, triton
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import mx, schedule, trace
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark.dims import (
     GATE_ROW,
@@ -317,9 +317,9 @@ def _issue_kv(
     j = _chunk_keys(c0, hi, v_load)
     row = (page.to(gl.int64) * PAGE + j % PAGE) * KV_STRIDE + g * HEAD
     at = row[:, None] + dv[None, :]
-    cdna4_async_copy.global_load_to_shared(k_ring.index(slot), k_cache + at)
-    cdna4_async_copy.global_load_to_shared(v_ring.index(slot), v_cache + at)
-    cdna4_async_copy.commit_group()
+    gl.amd.cdna4.async_copy.global_load_to_shared(k_ring.index(slot), k_cache + at)
+    gl.amd.cdna4.async_copy.global_load_to_shared(v_ring.index(slot), v_cache + at)
+    gl.amd.cdna4.async_copy.commit_group()
 
 
 @gluon.jit
@@ -482,7 +482,7 @@ def _issue_chunk(k_ring, v_ring, slot, pa, pb, k_cache, v_cache, g, c0, hi, offs
     _issue_page(v_ring, v_cache, pa, c0, hi, g, offs, 0, slot)
     _issue_page(k_ring, k_cache, pb, c0 + PAGE, hi, g, offs, 1, slot)
     _issue_page(v_ring, v_cache, pb, c0 + PAGE, hi, g, offs, 1, slot)
-    cdna4_async_copy.commit_group()
+    gl.amd.cdna4.async_copy.commit_group()
 
 
 @gluon.jit
@@ -548,7 +548,7 @@ def _group_keys(
     # i then runs chunk i's softmax, chunk i + 1's QK and chunk i's PV, so
     # chunk i + 1's QK MFMAs overlap chunk i's softmax-to-PV chain. Every
     # running state (max, sum, output) still takes the chunks in order.
-    cdna4_async_copy.wait_group(1)
+    gl.amd.cdna4.async_copy.wait_group(1)
     gl.barrier()
     scores = _group_qk(q_w, k_ring.index(0), qk3, k3, FP8QK)
     i = 0
@@ -602,14 +602,14 @@ def _group_keys(
             # Chunk i + 1 has landed once only chunk i + 2's copies are
             # outstanding; every wave sees every wave's copies after the
             # barrier. (lo and hi are uniform: all waves take this branch.)
-            cdna4_async_copy.wait_group(1)
+            gl.amd.cdna4.async_copy.wait_group(1)
             gl.barrier()
             scores = _group_qk(q_w, k_ring.index((i + 1) % NBUF), qk3, k3, FP8QK)
         acc_w = _group_pv(
             p, alpha, v_ring.index(i % NBUF).reshape([G, KW, HEAD]), acc_w, p3
         )
         i += 1
-    cdna4_async_copy.wait_group(0)
+    gl.amd.cdna4.async_copy.wait_group(0)
     # The groups' states into one: their LSE merge, once.
     m_max = gl.max(m_w, axis=0)
     m_safe = gl.where(m_max == float("-inf"), 0.0, m_max)
@@ -674,7 +674,7 @@ def _ring_keys(
         )
         pages = pages3
         # Chunk i's group is complete once at most two are outstanding.
-        cdna4_async_copy.wait_group(2)
+        gl.amd.cdna4.async_copy.wait_group(2)
         gl.barrier()
         keys = k_ring.index(i % NBUF).permute([1, 0]).load(k_layout)
         values = v_ring.index(i % NBUF).load(v_layout)
@@ -691,7 +691,7 @@ def _ring_keys(
         )
         i += 1
     # No copy may still write LDS when the launch moves on.
-    cdna4_async_copy.wait_group(0)
+    gl.amd.cdna4.async_copy.wait_group(0)
     return m, l, acc
 
 

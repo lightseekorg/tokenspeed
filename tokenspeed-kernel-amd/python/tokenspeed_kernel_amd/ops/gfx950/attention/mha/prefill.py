@@ -126,6 +126,7 @@ class AttentionConfig:
             KV_DTYPE,
             num_warps=NUM_WARPS,
             instr_shape=[32, 32, 64] if IS_FP8 else [32, 32, 16],
+            fp8_pv_k_width=8,
         )
         self.N_HEADS = gl.constexpr(N_HEADS)
         self.N_KV_HEADS = gl.constexpr(N_KV_HEADS)

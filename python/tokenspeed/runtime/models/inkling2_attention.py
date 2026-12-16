@@ -72,6 +72,7 @@ from tokenspeed.runtime.layers.paged_attention import (
     PagedAttention,
     hf_sliding_window_to_window_left,
 )
+from tokenspeed.runtime.layers.quantization.base_config import LinearMethodBase
 from tokenspeed.runtime.models.inkling import (
     _sconv_apply,
     _sconv_stream,
@@ -171,7 +172,11 @@ class FP32AccumulationLinearMethod(UnquantizedLinearMethod):
             with _fp32_split_k_sums():
                 kernel_mm(x, layer.weight, out=out, out_dtype=x.dtype)
             return out
-        return super().apply_into(layer, x, bias, block_scale, output_dtype, out)
+        # ``apply``'s FP32-accumulated result, then stored; the unquantized
+        # parent's direct GEMM into ``out`` would round inside its own GEMM.
+        return LinearMethodBase.apply_into(
+            self, layer, x, bias, block_scale, output_dtype, out
+        )
 
 
 @dataclass(frozen=True)

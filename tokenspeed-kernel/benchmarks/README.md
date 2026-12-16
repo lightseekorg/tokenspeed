@@ -81,6 +81,10 @@ before the operation runs. Device events surround only the operation, so the
 reported time excludes cache clearing. A case can set `cold_cache` to
 `false` for hot-cache experiments.
 
+A timer runs every case on one stream, as serving captures its graphs on one
+stream, so kernel state cached per stream stays shared across cases as it is
+across a server's graphs.
+
 Each measurement block reports the device time for one captured operation
 invocation. Cases inherit the suite's `measurement_blocks` value unless they set
 an explicit override. Eager and graph-replay warmup counts remain suite-wide.

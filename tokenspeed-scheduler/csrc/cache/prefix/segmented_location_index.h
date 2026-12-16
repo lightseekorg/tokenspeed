@@ -44,11 +44,14 @@ namespace tokenspeed {
 template <typename T>
 class SegmentedLocationIndex {
 public:
-    SegmentedLocationIndex(std::int32_t packing, std::int32_t parents, T empty)
-        : packing_{packing}, parents_{parents}, empty_{empty} {}
+    SegmentedLocationIndex(std::int32_t packing, std::int32_t parents, T empty, std::int32_t first_parent)
+        : packing_{packing}, parents_{parents}, first_parent_{first_parent}, empty_{empty} {
+        _assert(packing > 0 && parents >= 0 && first_parent > 0, "invalid segmented location index bounds");
+    }
 
     // Locations per LCM parent.
     std::int32_t Packing() const noexcept { return packing_; }
+    std::size_t DirectoryCount() const noexcept { return directories_.size(); }
 
     // The entry at `location`, or the empty value.
     T Find(CacheBlockLocation location) const noexcept {
@@ -70,6 +73,31 @@ public:
         const auto& segment = directories_[outer]->segments[id / kSegmentSize % kDirectorySize];
         if (!segment) return;
         PrefetchObject(segment->values[id % kSegmentSize]);
+    }
+
+    // Visits contiguous non-null segment slices belonging to `lcm_block_id`,
+    // passing `(base_slot, slice_ptr, count)`. Stops early when `visit` returns
+    // false.
+    template <typename Visit>
+    bool ForEachParentSlice(std::int32_t lcm_block_id, const Visit& visit) const {
+        if (lcm_block_id < first_parent_ || lcm_block_id - first_parent_ >= parents_ || packing_ <= 0) return true;
+        const std::size_t base =
+            static_cast<std::size_t>(lcm_block_id - first_parent_) * static_cast<std::size_t>(packing_);
+        std::int32_t slot = 0;
+        while (slot < packing_) {
+            const std::size_t id = base + static_cast<std::size_t>(slot);
+            const std::size_t outer = id / (kSegmentSize * kDirectorySize);
+            const std::size_t seg_idx = (id / kSegmentSize) % kDirectorySize;
+            const std::size_t in_seg = id % kSegmentSize;
+            const std::int32_t chunk =
+                std::min<std::int32_t>(packing_ - slot, static_cast<std::int32_t>(kSegmentSize - in_seg));
+            if (outer < directories_.size() && directories_[outer] && directories_[outer]->segments[seg_idx]) {
+                const auto& values = directories_[outer]->segments[seg_idx]->values;
+                if (!visit(slot, values.data() + in_seg, chunk)) return false;
+            }
+            slot += chunk;
+        }
+        return true;
     }
 
     void Set(CacheBlockLocation location, T value) {
@@ -118,16 +146,17 @@ private:
         std::size_t size{0};
     };
     bool valid(CacheBlockLocation location) const noexcept {
-        return location.lcm_block_id > 0 && location.lcm_block_id <= parents_ && location.slot_index >= 0 &&
-               location.slot_index < packing_;
+        return location.lcm_block_id >= first_parent_ && location.lcm_block_id - first_parent_ < parents_ &&
+               location.slot_index >= 0 && location.slot_index < packing_;
     }
     std::size_t offset(CacheBlockLocation location) const noexcept {
-        return static_cast<std::size_t>(location.lcm_block_id - 1) * static_cast<std::size_t>(packing_) +
+        return static_cast<std::size_t>(location.lcm_block_id - first_parent_) * static_cast<std::size_t>(packing_) +
                static_cast<std::size_t>(location.slot_index);
     }
 
     std::int32_t packing_;
     std::int32_t parents_;
+    std::int32_t first_parent_;
     T empty_;
     std::vector<std::unique_ptr<Directory>> directories_;
 };

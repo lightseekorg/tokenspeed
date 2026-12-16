@@ -23,6 +23,8 @@ install:
   - python3 -m pip install --break-system-packages pytest-xdist==3.8.0
 ut:
   commands:
-    - python3 -m pytest tokenspeed-kernel/test/nvidia/ops/attention/ tokenspeed-kernel/test/nvidia/ops/moe/ -v -n 4 --dist loadfile
+    - python3 -m pytest tokenspeed-kernel/test/nvidia/ops/attention/ tokenspeed-kernel/test/nvidia/ops/moe/ -v -n 4 --dist loadfile --ignore=tokenspeed-kernel/test/nvidia/ops/attention/test_cutedsl_kda_segment_prefill.py --ignore=tokenspeed-kernel/test/nvidia/ops/attention/test_kda_prefill_native_layout.py
+    # These files compare FlashInfer's CuTe KDA chain bit for bit, so they run with the GPU to themselves (test/ci/README.md).
+    - python3 -m pytest tokenspeed-kernel/test/nvidia/ops/attention/test_cutedsl_kda_segment_prefill.py tokenspeed-kernel/test/nvidia/ops/attention/test_kda_prefill_native_layout.py -v
 report:
   github_step_summary: true

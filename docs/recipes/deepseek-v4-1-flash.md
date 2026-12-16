@@ -37,6 +37,12 @@ the model name in inference requests.
 
 ## Control masked token IDs
 
+On Ascend 950, the standard dense target head reads BF16 hidden states and
+checkpoint weights and writes FP32 logits with DeepGEMM. Each vocabulary shard
+keeps that precision through masking, so sampling can distinguish scores
+that would tie if rounded to BF16. Explicit bitwise numerics use their
+configured projection plan.
+
 The target LM head masks BOS, PAD, and the image control/placeholder token IDs
 `0, 2, 129262..129264` to `-inf`. The mask applies before ordinary sampling,
 fused argmax, and speculative verification, and to target-side logprob scoring;
@@ -135,6 +141,26 @@ retained tail. The decode node lands the tail and never re-feeds. Even on one
 machine, let Mooncake pick an RDMA transport rather than forcing the intra-node
 NVLink one.
 
+### Ascend 950 decode
+
+For three proposals per request, use `--speculative-algorithm DSPARK`,
+`--speculative-num-steps 3` and `--speculative-num-draft-tokens 4`.
+Each step evaluates three draft rows and four target verification rows. The
+trained checkpoint block is the default when the widths are omitted.
+
+With the [Ascend decode wheels](https://github.com/lightseekorg/tokenspeed/blob/main/tokenspeed-kernel-npu/README.md#deepseek-v41-on-ascend-950),
+`TOKENSPEED_DSV41_ASCEND_DECODE_MEGA_ATTN=1` selects page-planar decode
+attention. It requires MXFP8 SWA, NVFP4 compressed KV, unsharded queries,
+head TP 1 and KV parallelism 1. `TOKENSPEED_DSV41_ASCEND_DECODE_FUSED_OUTPUT=1`
+adds the native grouped output projection on a supported 32-core partition.
+Full and Reindex decode require DeepSelect with values and exclusive row ends.
+
+For accuracy runs, leave `TOKENSPEED_DSV41_DECODE_RANDOM_MEGA_GATE` unset
+to use the model's router. For balanced-routing throughput runs, set it to
+`1` and record both step time and accepted output tokens per step. Calculate
+output throughput from the accepted tokens in the timed window. Keep any
+rate extrapolated from an assumed acceptance in a separate column.
+
 ### Base logits and greedy block sampling
 
 Same-checkpoint DSpark computes its public FP32 base logits straight from the
@@ -176,28 +202,89 @@ through CUDA FABRIC handles. All workers need access to the same IMEX channel.
 This placement requires PP1 and resident weights throughout the group's
 lifetime.
 
-To share the tables, follow these steps:
+Choose one of the following rendezvous methods. Both methods use the same
+[table placement options](#table-placement-and-lifecycle) at instance launch.
 
-1. Start every instance with the same checkpoint, revision, Engram table
+### Option 1: Share via a shared file system
+
+Use this option when all participating hosts share a file system.
+
+To share through a shared file system, do the following:
+
+- Start every instance with the same checkpoint, revision, Engram table
+  layout, `--engram-group-size` (the total number of participating GPUs), and
+  `--engram-group-store` set to a fresh directory on the shared file system.
+
+  For example, two separately launched two-GPU instances both take
+  `--engram-group-size 4 --engram-group-store /shared/run-42/engram`. Replace
+  `/shared/run-42/engram` with a fresh directory on your shared file system.
+
+### Option 2: Share via a TCP store server
+
+Use this option when the participating hosts do not share a file system.
+
+To share through a TCP store server, do the following:
+
+1. For each group launch, start a fresh TCP store server on the store host
+   before starting the instances, and keep it running until all instances have
+   loaded. Because the TCP store has no authentication and exchanges raw CUDA
+   FABRIC handles at startup, bind it only to a cluster-internal address:
+
+   ```bash
+   python -m tokenspeed.runtime.models.engram_group_store --serve 10.0.0.1:29600
+   ```
+
+   Replace `10.0.0.1:29600` with a bindable cluster-internal address and free
+   port on the store host.
+2. Start every instance with the same checkpoint, revision, Engram table
    layout, `--engram-group-size` (the total number of participating GPUs), and
-   `--engram-group-store` (a fresh directory on a file system they all see).
+   `--engram-group-store tcp://`*`HOST`*`:`*`PORT`*.
+
+   Replace the following:
+
+   - *`HOST`*: the store server's address from step 1.
+   - *`PORT`*: the store server's port from step 1.
+
    For example, two separately launched two-GPU instances both take
-   `--engram-group-size 4 --engram-group-store /shared/run-42/engram`. Replace
-   `/shared/run-42/engram` with a fresh directory on your shared file system.
-2. Choose a table placement for every instance. By default, the rows occupy
-   HBM. Add `--engram-host-table` on every instance to place each slice in its
-   GPU's host NUMA memory. Both placements use the same packed-row lookup as a
-   shared host table and read the rank's local query IDs directly.
+   `--engram-group-size 4 --engram-group-store tcp://10.0.0.1:29600`. Replace
+   `10.0.0.1:29600` with the store server's address and port.
+
+### Table placement and lifecycle
+
+Choose the same table placement for every instance. By default, the rows occupy
+HBM. Add `--engram-host-table` on every instance to place each slice in its
+GPU's host NUMA memory. Both placements use the same packed-row lookup as a
+shared host table and read the rank's local query IDs directly.
 
 The workers split the table into whole rows at CUDA allocation boundaries.
 Each GPU maps one contiguous view of all rows and loads only its own range from
-the checkpoint. A small table can have owners with empty ranges.
+the checkpoint. With `--load-format runai_streamer`, each GPU range-reads only
+its own rows from a `gs://` or `s3://` checkpoint. A small table can have
+owners with empty ranges.
 
-The store exchanges raw CUDA FABRIC handles at startup. Exporters keep their
-allocations alive through a single model-wide wait for all mappings and
-checkpoint writes. Each instance then reads the rows it needs independently.
-Restart the whole group with a fresh store to replace a worker or reload
-weights.
+At startup, exporters exchange their CUDA FABRIC handles through the store and
+keep their allocations alive through a single model-wide wait for all mappings
+and checkpoint writes. Each instance then reads the rows it needs
+independently. Restart the whole group with a fresh store to replace a worker
+or reload weights: a store that has admitted a full group rejects later
+workers.
+
+### Ascend 950 sharing
+
+On Ascend 950 with DeepEP-Ascend, one engine can publish Engram row
+shards to its world HCCL group when all ranks share a scale-up domain.
+Set `--engram-group-size` to the engine world size (for example, 8 on
+one host or 64 across eight hosts in one domain). DeepEP checks the
+domain when the tables are published. Each rank loads its checkpoint
+rows and publishes their FP8 data and scales in HBM. Forward fetches
+can read rows from any rank. These weights stay mapped while peers
+serve. Restart the engine to replace them.
+
+Ascend 950 can also serve the Engram tables from host RAM. Use
+`--engram-host-table --engram-host-table-layout shared` and omit the HBM
+sharding option. The ranks on a host map one copy of each table. Choose
+`--engram-host-table-dir` on a filesystem with room for the packed tables
+when the default shared-memory filesystem is too small.
 
 ### Prepare and commit Engram history
 

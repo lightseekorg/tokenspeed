@@ -41,6 +41,10 @@ on:
           - "off"
           - test/ci/eval/deepseek-v4.1-flash-dspark-evalscope-gsm8k.yaml
           - test/ci/eval/deepseek-v4.1-flash-pd-1p1d-dspark-evalscope-gsm8k-gb300-slurm.yaml
+          - test/ci/eval/ergo-bf16-dspark-tp16-four-node-evalscope-gsm8k-slurm.yaml
+          - test/ci/eval/ergo-bf16-tp16-four-node-evalscope-gsm8k-slurm.yaml
+          - test/ci/eval/ergo-mxfp4-dspark-evalscope-gsm8k.yaml
+          - test/ci/eval/ergo-mxfp4-evalscope-gsm8k.yaml
           - test/ci/eval/glm-5.2-nvfp4-mtp-evalscope-aime26.yaml
           - test/ci/eval/glm-5.3-flash-fp8-mtp-evalscope-aime26.yaml
           - test/ci/eval/gpt-oss-120b-mxfp4-evalscope-gpqa-diamond.yaml
@@ -78,6 +82,7 @@ on:
           - test/ci/ut/deepseek-v4.1-flash-pd-1p1d.yaml
           - test/ci/ut/qwen3.5-122b-a10b-nvfp4-epd-1e1p2d.yaml
           - test/ci/ut/qwen3.5-397b-a17b-nvfp4-pd-1p1d.yaml
+          - test/ci/ut/ut-dsv41-dp-local-graphs.yaml
           - test/ci/ut/ut-bf16-tp-projection-gb300-slurm.yaml
           - test/ci/ut/ut-runtime-1gpu-part-i.yaml
           - test/ci/ut/ut-runtime-1gpu-part-ii.yaml

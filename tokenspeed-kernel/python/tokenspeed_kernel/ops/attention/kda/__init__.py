@@ -23,6 +23,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from functools import cached_property
+from typing import TYPE_CHECKING
 
 import torch
 from tokenspeed_kernel import selection as _selection
@@ -48,7 +49,14 @@ from tokenspeed_kernel.thirdparty.flashinfer.kda_plan import (
     refresh_kda_prefill_plan,
 )
 
+if TYPE_CHECKING:
+    from tokenspeed_kernel.ops.attention.gdn import GdnStateCheckpoints
+
 AttentionResult = torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]
+
+# A prefill scan that stores in-forward State checkpoints stores them at chunk
+# ends, so its intervals are multiples of this many tokens.
+KDA_STATE_CHECKPOINT_GRANULARITY = 64
 
 # One UE8M0 scale per 32 consecutive head_dim elements (MXFP8).
 MXFP8_ATTENTION_BLOCK_SCALE = MXFP8_BLOCK_SCALE
@@ -450,6 +458,7 @@ def kda_paged_prefill(
     plan: KdaPrefillPlan | None,
     plan_layer: int,
     conv: KdaPrefillConv | None = None,
+    state_checkpoints: GdnStateCheckpoints | None = None,
 ) -> KdaPrefillResult:
     """Run packed KDA prefill through capability-based kernel selection.
 
@@ -481,6 +490,11 @@ def kda_paged_prefill(
         conv: Optional causal convolution to apply to q, k and v first, which
             are then views of the packed pre-convolution rows. Only kernels
             for which ``kda_paged_prefill_fuses_conv`` holds accept it.
+        state_checkpoints: States to store from inside the scan, in the
+            caller's ``recurrent_layout``, as ``GdnStateCheckpoints``
+            describes, or None. Only kernels for which
+            ``kda_paged_prefill_stores_state_checkpoints`` holds accept it;
+            its interval is a multiple of ``KDA_STATE_CHECKPOINT_GRANULARITY``.
 
     Returns:
         Packed output and FP32 final state, in the caller's
@@ -538,9 +552,18 @@ def kda_paged_prefill(
         if spec is None or True not in spec.traits.get("prefill_conv", ()):
             raise ValueError("Selected KDA kernel does not apply a prefill conv")
         kernel_kwargs["conv"] = conv
+    stores_checkpoints = spec is not None and True in spec.traits.get(
+        "state_checkpoints", ()
+    )
+    if stores_checkpoints:
+        kernel_kwargs["state_checkpoints"] = state_checkpoints
+    elif state_checkpoints is not None:
+        raise ValueError("Selected KDA kernel does not store state checkpoints")
     supported = None if spec is None else spec.traits.get("recurrent_layout")
     # Kernels that declare no layout consume the caller's state as it is.
     relayout = supported is not None and recurrent_layout not in supported
+    if relayout and state_checkpoints is not None:
+        raise ValueError("KDA state checkpoints need the kernel's own state layout")
     if relayout:
         initial_state = initial_state.transpose(-1, -2).contiguous()
     result = kernel(
@@ -611,6 +634,62 @@ def kda_paged_prefill_fuses_conv(
         return False
     spec = KernelRegistry.get().get_by_name(kernel.name)
     return spec is not None and True in spec.traits.get("prefill_conv", ())
+
+
+def _kda_paged_prefill_has_trait(
+    dtype: torch.dtype, trait: str, *, solution: str | None
+) -> bool:
+    """Whether the kernel ``kda_paged_prefill`` selects declares ``trait``."""
+    probe = torch.empty(0, dtype=dtype, device="meta")
+    try:
+        kernel = select_kernel(
+            "attention",
+            "kda_paged_prefill",
+            _attention_format_signature(q=probe, k=probe, v=probe),
+            solution=solution,
+        )
+    except NoKernelFoundError:
+        return False
+    spec = KernelRegistry.get().get_by_name(kernel.name)
+    return spec is not None and True in spec.traits.get(trait, ())
+
+
+def kda_paged_prefill_supports_capacity(
+    dtype: torch.dtype, *, solution: str | None
+) -> bool:
+    """Whether the kernel ``kda_paged_prefill`` selects takes ``capacity``.
+
+    Such a kernel plans its launch from the capacity alone and reads the live
+    bounds on device, so a CUDA graph can capture it once per capacity.
+
+    Args:
+        dtype: Activation dtype used to resolve the registered kernel.
+        solution: As passed to ``kda_paged_prefill``.
+    """
+    return _kda_paged_prefill_has_trait(dtype, "prefill_capacity", solution=solution)
+
+
+def kda_paged_prefill_stores_state_checkpoints(
+    dtype: torch.dtype, *, solution: str | None, interval_granularity: int
+) -> bool:
+    """Whether the kernel ``kda_paged_prefill`` selects stores checkpoints at these intervals.
+
+    That is, whether it takes ``state_checkpoints`` (stores states from inside
+    its scan) at intervals that are multiples of ``interval_granularity``.
+
+    Args:
+        dtype: Activation dtype used to resolve the registered kernel.
+        solution: As passed to ``kda_paged_prefill``.
+        interval_granularity: Every interval the caller asks for is a multiple
+            of it; the scan stores only at multiples of
+            ``KDA_STATE_CHECKPOINT_GRANULARITY``.
+    """
+    if (
+        interval_granularity <= 0
+        or interval_granularity % KDA_STATE_CHECKPOINT_GRANULARITY
+    ):
+        return False
+    return _kda_paged_prefill_has_trait(dtype, "state_checkpoints", solution=solution)
 
 
 _FUSES_PRODUCERS_OP = ("attention", "kda_fused_paged_verify")
@@ -1175,6 +1254,9 @@ __all__ = [
     "kda_recurrent_layout",
     "kda_paged_prefill",
     "kda_paged_prefill_fuses_conv",
+    "kda_paged_prefill_stores_state_checkpoints",
+    "kda_paged_prefill_supports_capacity",
+    "KDA_STATE_CHECKPOINT_GRANULARITY",
     "kda_fused_paged_verify",
     "kda_fused_paged_verify_uses_split_producers",
     "kda_verify_conv_update",

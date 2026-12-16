@@ -333,6 +333,7 @@ def test_flashinfer_nvfp4_situ_routed_moe_matches_dequant_reference(
         router_logits=None,
         topk_weights=topk_weights,
         topk_ids=topk_ids,
+        routing_staged=False,
     )
     torch.testing.assert_close(quantized_result, actual, atol=0, rtol=0)
 
@@ -578,6 +579,7 @@ def test_nvfp4_silu_plan_executes_and_replays(
             router_logits=logits,
             topk_weights=weights if routing_mode == "precomputed_topk" else None,
             topk_ids=ids if routing_mode == "precomputed_topk" else None,
+            routing_staged=False,
         )
 
     stream = torch.cuda.Stream()

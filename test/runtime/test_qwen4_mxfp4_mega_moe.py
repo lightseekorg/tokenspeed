@@ -266,6 +266,7 @@ def test_distributed_qwen4_shared_expert_forward(monkeypatch):
                 num_global_tokens=rows * group.size() + 3 * (group.size() - 1),
                 max_num_tokens_per_gpu=rows + 3,
                 do_finalize=True,
+                routing_staged=False,
             ).clone()
             gate, up = F.linear(x, block.shared_expert.gate_up_proj.weight).chunk(2, -1)
             shared = F.linear(

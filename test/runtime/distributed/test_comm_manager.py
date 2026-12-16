@@ -174,12 +174,21 @@ def _worker_main(rank, world_size, port, attn_tp, dense_tp, dp_tokens, hidden_si
     hidden = hidden / attn_tp
 
     dbg("post_attn_comm")
+    # The fused all-reduce paths name the group only when the attention leg is
+    # a plain all-reduce.
+    assert (cm.post_attn_all_reduce_group(batch) is not None) == is_all_reduce
     hidden, residual = cm.post_attn_comm(hidden, residual, batch)
     dbg(f"post_attn_comm done, shape={hidden.shape}")
 
     dbg("pre_dense_comm")
+    keeps_rows = cm.pre_mlp_comm_keeps_rows(batch)
+    dense_input = hidden
     hidden = cm.pre_dense_comm(hidden, batch)
+    assert keeps_rows == (hidden is dense_input)
     dbg(f"pre_dense_comm done, shape={hidden.shape}")
+    assert (cm.post_mlp_all_reduce_group(batch) is not None) == (
+        mapping.dense.has_tp and cm.use_all_reduce(is_moe=False)
+    )
 
     hidden = hidden / dense_tp
 
@@ -277,7 +286,7 @@ class TestCommManager:
 QCP_WORLD = 4
 QCP_HIDDEN = 16
 # Three requests over 10 rows, one row per zigzag segment: shard rows
-# [3, 2, 2, 3]; the sampled rows 3, 4 and 9 land on ranks 3, 0 and 3, so rank 1
+# [2, 4, 2, 2]; the sampled rows 3, 4 and 9 land on ranks 3, 1 and 1, so rank 0
 # and rank 2 gather none.
 QCP_LENGTHS = [4, 1, 5]
 
@@ -415,7 +424,7 @@ def _qcp_main(rank: int, port: int) -> None:
         narrow[plan.local_row_ids], plan, group=mapping.attn.tp_group
     )
     torch.testing.assert_close(sampled, narrow[ctx.gather_ids], rtol=0, atol=0)
-    if rank in (1, 2):
+    if rank in (0, 2):
         assert plan.local_sampled_rows == 0
 
     # A forward without a shard (the drafter's decode steps) keeps the

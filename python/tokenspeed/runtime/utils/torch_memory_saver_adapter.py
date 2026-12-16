@@ -210,10 +210,15 @@ if not (
         import torch_memory_saver
 
         _primary_memory_saver = torch_memory_saver.TorchMemorySaver()
-        # A separate CUDA MemPool prevents allocator block reuse from mixing
-        # discardable weights/KV with persistent runtime buffers that must survive sleep.
+        # Separate CUDA/ROCm MemPools prevent allocator block reuse from mixing
+        # discardable weights/KV with persistent runtime buffers that must
+        # survive sleep. `kv_persistent_buffers` mirrors `persistent_buffers`
+        # on the `kv_cache` lifecycle so weights-only sleep keeps those buffers
+        # mapped while isolating them from discardable KV segments on single-pool
+        # backends (ROCm).
         _buffer_memory_savers = {
-            "persistent_buffers": torch_memory_saver.TorchMemorySaver()
+            "persistent_buffers": torch_memory_saver.TorchMemorySaver(),
+            "kv_persistent_buffers": torch_memory_saver.TorchMemorySaver(),
         }
     except ImportError:
         pass
@@ -258,7 +263,7 @@ def _defer_communication_initializers():
 
 class TorchMemorySaverAdapter(ABC):
     # Startup reads the selected class without constructing an allocator.
-    supports_replica_memory_transitions: ClassVar[bool] = False
+    requires_replica_memory_transitions: ClassVar[bool] = False
 
     @staticmethod
     def adapter_class(enable: bool, *, device: str) -> type["TorchMemorySaverAdapter"]:
@@ -320,6 +325,15 @@ class TorchMemorySaverAdapter(ABC):
         """
         raise NotImplementedError
 
+    def kv_persistent_region(self):
+        """Allocate CPU-backed buffers bound to the ``kv_cache`` lifecycle.
+
+        Stays mapped during weights-only sleep (keeping L2 cache copies and
+        signal tables usable) and is backed up and unmapped during ``kv_cache``
+        or full sleep, isolated from discardable KV/weight allocator pools.
+        """
+        raise NotImplementedError
+
     def cuda_graph(self, graph, *, pool, stream, tag: str):
         """Capture context for ``graph``: ``torch.cuda.graph`` whose private
         memory pool, when the saver is enabled, lands in the pausable region
@@ -327,13 +341,32 @@ class TorchMemorySaverAdapter(ABC):
         """
         raise NotImplementedError
 
-    def capture_segment(self, graph, *, pool, stream, tag: str):
+    def capture_segment(
+        self,
+        graph,
+        *,
+        pool,
+        stream,
+        tag: str,
+        capture_error_mode: str,
+    ):
         """Capture one warmed-up breakable segment on its existing stream.
 
         The real saver uses its public graph API to tag private-pool storage.
         The no-op owner needs no allocator setup or per-segment synchronization.
+
+        Args:
+            graph: CUDA graph object receiving the captured segment.
+            pool: Optional private graph memory pool handle.
+            stream: CUDA stream on which the segment is captured.
+            tag: Memory-saver region tag for private-pool storage.
+            capture_error_mode: CUDA stream capture error mode passed to the
+                capture API (for example ``"thread_local"``).
+
+        Returns:
+            A context manager bracketing segment capture.
         """
-        return self.cuda_graph(graph, pool=pool, stream=stream, tag=tag)
+        raise NotImplementedError
 
     def pause(self, tag: str | None = None):
         raise NotImplementedError
@@ -343,6 +376,9 @@ class TorchMemorySaverAdapter(ABC):
 
 
 class _TorchMemorySaverAdapterReal(TorchMemorySaverAdapter):
+    # A leader's local completion cannot certify its peers' device mappings.
+    requires_replica_memory_transitions: ClassVar[bool] = True
+
     @contextmanager
     def named_region(self, name: str):
         """Resolve the owner's pool and reuse it across nested allocation scopes."""
@@ -365,6 +401,23 @@ class _TorchMemorySaverAdapterReal(TorchMemorySaverAdapter):
         finally:
             _active_buffer_pool.reset(token)
 
+    @contextmanager
+    def kv_persistent_region(self):
+        """Allocate KV-lifecycle persistent buffers in an isolated saver pool."""
+        pool = _buffer_memory_savers["kv_persistent_buffers"]
+        if _active_buffer_pool.get() is pool:
+            yield
+            return
+        token = _active_buffer_pool.set(pool)
+        try:
+            with (
+                _non_expandable_allocation(),
+                pool.region(tag="kv_cache", enable_cpu_backup=True),
+            ):
+                yield
+        finally:
+            _active_buffer_pool.reset(token)
+
     def configure_subprocess(self):
         return torch_memory_saver.configure_subprocess()
 
@@ -380,8 +433,16 @@ class _TorchMemorySaverAdapterReal(TorchMemorySaverAdapter):
             yield
 
     @contextmanager
-    def cuda_graph(self, graph, *, pool, stream, tag: str):
-        """Back up graph RNG state before capturing discardable graph buffers."""
+    def _capture_cuda_graph(
+        self,
+        graph,
+        *,
+        pool,
+        stream,
+        tag: str,
+        capture_error_mode: str,
+    ):
+        """Back up graph RNG state before capturing discardable buffers."""
         # PyTorch creates seed/offset storage when the generator is first
         # registered, before graph capture enters its private allocator pool.
         with self.named_region("runtime_states"):
@@ -396,11 +457,45 @@ class _TorchMemorySaverAdapterReal(TorchMemorySaverAdapter):
                 cuda_graph=graph,
                 pool=pool,
                 stream=stream,
+                capture_error_mode=capture_error_mode,
                 tag=tag,
                 enable_cpu_backup=False,
             ),
         ):
             yield
+
+    def cuda_graph(self, graph, *, pool, stream, tag: str):
+        """Capture a CUDA graph in the discardable region ``tag``."""
+        # Whole-step decode and drafter captures keep "global" mode for
+        # stricter cross-thread error detection; breakable prefill segments use
+        # capture_segment() with an explicit capture_error_mode (such as
+        # "thread_local") so pinned host-allocator background threads do not
+        # invalidate an open segment.
+        return self._capture_cuda_graph(
+            graph,
+            pool=pool,
+            stream=stream,
+            tag=tag,
+            capture_error_mode="global",
+        )
+
+    def capture_segment(
+        self,
+        graph,
+        *,
+        pool,
+        stream,
+        tag: str,
+        capture_error_mode: str,
+    ):
+        """Capture one breakable segment in the discardable region ``tag``."""
+        return self._capture_cuda_graph(
+            graph,
+            pool=pool,
+            stream=stream,
+            tag=tag,
+            capture_error_mode=capture_error_mode,
+        )
 
     def pause(self, tag: str | None = None):
         _trace_memory_pools("before_pause", tag)
@@ -426,6 +521,10 @@ class _TorchMemorySaverAdapterNoop(TorchMemorySaverAdapter):
         yield
 
     @contextmanager
+    def kv_persistent_region(self):
+        yield
+
+    @contextmanager
     def configure_subprocess(self):
         yield
 
@@ -437,11 +536,20 @@ class _TorchMemorySaverAdapterNoop(TorchMemorySaverAdapter):
         return torch.cuda.graph(graph, pool=pool, stream=stream)
 
     @contextmanager
-    def capture_segment(self, graph, *, pool, stream, tag: str):
+    def capture_segment(
+        self,
+        graph,
+        *,
+        pool,
+        stream,
+        tag: str,
+        capture_error_mode: str,
+    ):
+        """Capture one warmed-up breakable segment directly on ``stream``."""
         # BreakableCapture already collected garbage and ordered this stream
         # after warmup. Do not repeat torch.cuda.graph's device sync/cache trim.
         with torch.cuda.stream(stream):
-            graph.capture_begin(pool=pool)
+            graph.capture_begin(pool=pool, capture_error_mode=capture_error_mode)
             try:
                 yield
             finally:

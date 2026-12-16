@@ -247,8 +247,17 @@ explicitly.
 On AMD GPUs, Mooncake transfers between hosts over RDMA and registers device
 memory with the NICs through dma-buf. This requires a kernel with
 `CONFIG_PCI_P2PDMA` and `CONFIG_DMABUF_MOVE_NOTIFY`. Between engines on one
-host, Mooncake uses its HIP IPC transport. Set `MC_DISABLE_HIP=1` to force
-RDMA for same-host transfers.
+host, Mooncake uses its HIP IPC transport. Set `MC_DISABLE_HIP=1` on both
+engines to force RDMA for same-host transfers. On a host with RDMA NICs this
+is much faster for TokenSpeed's page-by-page KV writes: on MI355X with eight
+RDMA NICs, a 300K-token GLM-5.3 prompt reached a TP4 decode engine on the same
+host in about 2 s over RDMA and 15 s over HIP IPC, and HIP IPC slowed further
+while the prefill engine computed.
+
+Some amdgpu drivers charge a pinned dma-buf registration against the GPU's free
+memory a second time. On such GPUs each rank allocates its cache arena from
+buffers the driver charges once, so `--gpu-memory-utilization` keeps its usual
+value; see [Device memory the NICs register](../configuration/pd-transport.md#registration-charge).
 
 ## Complete deployment examples
 

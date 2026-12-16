@@ -36,7 +36,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Generator, Iterable
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from typing import Any
 
 import filelock
@@ -62,6 +62,7 @@ from tokenspeed.runtime.layers.quantization.inkling2 import (
     read_inkling2_manifest,
 )
 from tokenspeed.runtime.layers.quantization.modelopt_mixed import normalize_quant_algo
+from tokenspeed.runtime.layers.quantization.w8a16_fp8_block import W8A16Fp8BlockConfig
 from tokenspeed.runtime.utils import get_colorful_logger
 
 logger = get_colorful_logger(__name__)
@@ -209,6 +210,19 @@ def get_quant_config(
                     hf_quant = json.load(f).get("quantization", {})
                 hf_quant_config = with_hf_quant_layers(hf_quant_config, hf_quant)
         return quant_cls.from_config(hf_quant_config)
+    if quant_cls is W8A16Fp8BlockConfig:
+        profile = model_config.model_profile
+        if profile is None or profile.create_online_w8a16_config is None:
+            raise ValueError(
+                "W8A16 requires serialized weights or a model that supports online W8A16"
+            )
+        config = profile.create_online_w8a16_config()
+        if (
+            not isinstance(config, W8A16Fp8BlockConfig)
+            or config.is_checkpoint_fp8_serialized
+        ):
+            raise ValueError("Expected an online W8A16 configuration from the model")
+        return config
     hf_folder = _json_folder(model_config, load_config)
 
     possible_config_filenames = quant_cls.get_config_filenames()
@@ -798,7 +812,7 @@ def safetensors_weights_iterator(
 
 def safetensors_filtered_weights_iterator(
     hf_weights_files: list[str],
-    accept: Callable[[str], bool],
+    accept: Callable[[str], bool] | None,
     prefetch: bool = False,
     prefetch_num_threads: int = 8,
     *,
@@ -810,6 +824,11 @@ def safetensors_filtered_weights_iterator(
     Used when a model must skip huge tables (Engram embed) that share a shard
     with ordinary weights. Rejected keys are not materialized.
     """
+    from tokenspeed.runtime.model_loader.object_store import (
+        RemoteSafetensorsFile,
+        is_object_store_uri,
+    )
+
     enable_tqdm = (
         not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
     )
@@ -833,9 +852,13 @@ def safetensors_filtered_weights_iterator(
         ):
             if prefetcher is not None:
                 prefetcher.wait_file(file_idx)
-            with safe_open(st_file, framework="pt", device="cpu") as handle:
+            with (
+                nullcontext(RemoteSafetensorsFile(st_file))
+                if is_object_store_uri(st_file)
+                else safe_open(st_file, framework="pt", device="cpu")
+            ) as handle:
                 for key in handle.keys():
-                    if not accept(key):
+                    if accept is not None and not accept(key):
                         continue
                     yield key, handle.get_tensor(key)
             if prefetcher is not None:
@@ -854,14 +877,22 @@ def safetensors_tensor_shapes(
 ) -> dict[str, tuple[int, ...]]:
     """Return each tensor's shape as the shards' headers declare it.
 
-    Reads only each shard's length-prefixed JSON header, never tensor data,
+    Reads each shard's JSON header and checks the declared data extent,
     so a caller can refuse a checkpoint before loading any of it. A shard
     whose header will not parse, or whose file is shorter than the data its
     header declares (truncated, or still being written), raises ``ValueError``.
     """
+    from tokenspeed.runtime.model_loader.object_store import (
+        RemoteSafetensorsFile,
+        is_object_store_uri,
+    )
+
     shapes: dict[str, tuple[int, ...]] = {}
     for path in hf_weights_files:
         try:
+            if is_object_store_uri(os.fspath(path)):
+                shapes.update(RemoteSafetensorsFile(path).tensor_shapes())
+                continue
             with open(path, "rb") as f:
                 (header_len,) = struct.unpack("<Q", f.read(8))
                 if header_len > _MAX_SAFETENSORS_HEADER_BYTES:

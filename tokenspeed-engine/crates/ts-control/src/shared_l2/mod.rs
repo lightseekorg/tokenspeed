@@ -28,7 +28,9 @@
 //! what to write to it; the client ([`PoolClient`]) talks to the owner. The
 //! loop only relays. Before a plan, the waiting prompts not looked up yet
 //! ask the owner in one request, which the round waits for
-//! ([`Pool::lookup`]); a plan's shared L2 ops go to the client when the
+//! ([`Pool::lookup`]). During a forward the client can also look up one
+//! batch asynchronously. Admission supersedes any unconsumed reply, whose
+//! pins still need releasing. A plan's shared L2 ops go to the client when the
 //! plan is dispatched, and the client carries them out on threads of its
 //! own. At the head of every round the loop asks the client for the writes
 //! it finished and for a failure it stored ([`Pool::poll_writes`]).
@@ -58,7 +60,7 @@ pub mod wire;
 use std::{
     collections::VecDeque,
     panic::{self, AssertUnwindSafe},
-    sync::OnceLock,
+    sync::{mpsc, OnceLock},
     thread,
 };
 
@@ -111,6 +113,84 @@ fn panic_as_failure<T>(work: impl FnOnce() -> Result<T, PoolError>) -> Result<T,
     })
 }
 
+/// A batch issued during a forward. Only the control thread decides whether
+/// its reply can still reach the scheduler.
+struct ProvisionalLookup {
+    reply: mpsc::Receiver<Result<ProvisionalAnswers, PoolError>>,
+    on_reply: ReplyAction,
+}
+
+enum ReplyAction {
+    // A request reusing an ID after dispatch has a higher admission ID.
+    ApplyToScheduler { max_admission_id: u64 },
+    ReleaseTicketsOnly,
+}
+
+/// The worker's end of one provisional lookup.
+pub struct LookupReplySender(mpsc::Sender<Result<ProvisionalAnswers, PoolError>>);
+
+/// Owns the tickets while Control can still discard a provisional reply.
+pub(crate) struct ProvisionalAnswers {
+    answers: Vec<SharedL2AnswerView>,
+    release: Box<dyn Fn(u64) + Send>,
+}
+
+impl ProvisionalAnswers {
+    fn retain_live(&mut self, is_live: impl Fn(&str) -> bool) {
+        self.answers.retain(|answer| {
+            let live = is_live(&answer.request_id);
+            if !live && answer.ticket != 0 {
+                (self.release)(answer.ticket);
+            }
+            live
+        });
+    }
+
+    /// Hand off the live batch without releasing its tickets in `Drop`.
+    pub(crate) fn into_answers(mut self) -> Vec<SharedL2AnswerView> {
+        std::mem::take(&mut self.answers)
+    }
+}
+
+impl Drop for ProvisionalAnswers {
+    fn drop(&mut self) {
+        for answer in &self.answers {
+            if answer.ticket != 0 {
+                (self.release)(answer.ticket);
+            }
+        }
+    }
+}
+
+impl ProvisionalLookup {
+    /// One channel per batch keeps late replies distinct even across rid reuse.
+    fn pair(max_admission_id: u64) -> (Self, LookupReplySender) {
+        let (send, reply) = mpsc::channel();
+        (
+            Self {
+                reply,
+                on_reply: ReplyAction::ApplyToScheduler { max_admission_id },
+            },
+            LookupReplySender(send),
+        )
+    }
+}
+
+impl LookupReplySender {
+    /// `release` queues a notice for each unclaimed ticket. It must neither
+    /// wait for the owner nor panic, including during shutdown.
+    pub fn send(
+        self,
+        result: Result<Vec<SharedL2AnswerView>, PoolError>,
+        release: impl Fn(u64) + Send + 'static,
+    ) {
+        let _ = self.0.send(result.map(|answers| ProvisionalAnswers {
+            answers,
+            release: Box::new(release),
+        }));
+    }
+}
+
 /// The rank's client of the pool's owner. Only `lookup` waits for the owner.
 pub trait PoolClient {
     /// Ask the owner about `lookups` in one request and wait for its reply:
@@ -120,6 +200,13 @@ pub trait PoolClient {
         &mut self,
         lookups: &[SharedL2LookupView],
     ) -> Result<Vec<SharedL2AnswerView>, PoolError>;
+
+    /// Hand one batch to the lookup worker without waiting for a reply.
+    fn submit_provisional_lookup(
+        &mut self,
+        batch: Vec<SharedL2LookupView>,
+        reply: LookupReplySender,
+    ) -> Result<(), PoolError>;
 
     /// The ids of the writes finished since the last poll; never waits.
     /// Fails once a load from the pool, a write or a notice to the owner (a
@@ -151,9 +238,10 @@ struct WithheldWrites {
     writes: Vec<SharedL2OpView>,
 }
 
-/// The pool on this rank: its client, and the writes in flight there.
+/// The rank's pool client, its provisional lookup and its writes in flight.
 pub struct Pool {
     client: Box<dyn PoolClient + Send>,
+    provisional_lookup: Option<ProvisionalLookup>,
     /// Writes the client has not finished.
     open_writes: Vec<u32>,
     /// Writes not handed to the client yet, in plan order.
@@ -165,6 +253,7 @@ impl Pool {
     pub fn new(client: Box<dyn PoolClient + Send>) -> Self {
         Self {
             client,
+            provisional_lookup: None,
             open_writes: Vec::new(),
             withheld_writes: VecDeque::new(),
         }
@@ -178,6 +267,62 @@ impl Pool {
         lookups: &[SharedL2LookupView],
     ) -> Result<Vec<SharedL2AnswerView>, PoolError> {
         self.client.lookup(lookups)
+    }
+
+    /// A superseded batch still occupies the slot until its reply is polled.
+    pub fn has_provisional_lookup(&self) -> bool {
+        self.provisional_lookup.is_some()
+    }
+
+    /// Submit one provisional batch without waiting for the owner.
+    /// Keep the last admission ID assigned at dispatch local to this batch.
+    ///
+    /// # Panics
+    /// Panics if the previous batch still occupies the slot.
+    pub fn submit_provisional_lookup(
+        &mut self,
+        batch: Vec<SharedL2LookupView>,
+        max_admission_id: u64,
+    ) -> Result<(), PoolError> {
+        assert!(self.provisional_lookup.is_none());
+        let (pending, reply) = ProvisionalLookup::pair(max_admission_id);
+        self.client.submit_provisional_lookup(batch, reply)?;
+        self.provisional_lookup = Some(pending);
+        Ok(())
+    }
+
+    /// Supersede even a reply already in the channel. Keep the slot until
+    /// the worker returns so slow replies cannot accumulate across rounds.
+    pub fn invalidate_provisional_lookup(&mut self) {
+        if let Some(pending) = &mut self.provisional_lookup {
+            pending.on_reply = ReplyAction::ReleaseTicketsOnly;
+        }
+    }
+
+    /// Take a ready reply without blocking. The caller supplies the current
+    /// admission ID of each live request and applies the returned answers.
+    /// Superseded batches still report RPC errors.
+    pub(crate) fn poll_provisional_lookup(
+        &mut self,
+        active_admission: impl Fn(&str) -> Option<u64>,
+    ) -> Result<Option<ProvisionalAnswers>, PoolError> {
+        let Some(pending) = &self.provisional_lookup else {
+            return Ok(None);
+        };
+        let result = match pending.reply.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return Ok(None),
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err(PoolError("the shared L2 lookup worker stopped".into()))
+            }
+        };
+        let pending = self.provisional_lookup.take().unwrap();
+        let mut reply = result?;
+        let ReplyAction::ApplyToScheduler { max_admission_id } = pending.on_reply else {
+            return Ok(None);
+        };
+        reply.retain_live(|rid| active_admission(rid).is_some_and(|id| id <= max_admission_id));
+        Ok((!reply.answers.is_empty()).then_some(reply))
     }
 
     /// The scheduler applied a round's answers: the proxy blocks they
@@ -223,7 +368,23 @@ impl Pool {
         plan: &ExecutionPlan,
         forwards_in_flight: usize,
     ) -> Result<bool, PoolError> {
-        let mut ops = plan.shared_l2_ops();
+        self.dispatch_ops(plan.shared_l2_ops(), forwards_in_flight)
+    }
+
+    /// A finishing request's writes need no wait for unrelated forwards.
+    pub(crate) fn dispatch_early_writes(
+        &mut self,
+        writes: Vec<SharedL2OpView>,
+    ) -> Result<(), PoolError> {
+        self.dispatch_ops(writes, 0)?;
+        Ok(())
+    }
+
+    fn dispatch_ops(
+        &mut self,
+        mut ops: Vec<SharedL2OpView>,
+        forwards_in_flight: usize,
+    ) -> Result<bool, PoolError> {
         if ops.is_empty() {
             return Ok(false);
         }
@@ -288,9 +449,19 @@ mod tests {
     #[derive(Default)]
     struct Recorder {
         mapped: Arc<Mutex<Vec<usize>>>,
+        reply: Arc<Mutex<Option<LookupReplySender>>>,
     }
 
     impl PoolClient for Recorder {
+        fn submit_provisional_lookup(
+            &mut self,
+            _: Vec<SharedL2LookupView>,
+            reply: LookupReplySender,
+        ) -> Result<(), PoolError> {
+            *self.reply.lock().unwrap() = Some(reply);
+            Ok(())
+        }
+
         fn lookup(
             &mut self,
             _: &[SharedL2LookupView],
@@ -313,6 +484,81 @@ mod tests {
         fn check_failure(&self) -> Result<(), PoolError> {
             Ok(())
         }
+    }
+
+    fn queued_provisional_hit() -> (Pool, mpsc::Receiver<u64>) {
+        let client = Recorder::default();
+        let reply = client.reply.clone();
+        let mut pool = Pool::new(Box::new(client));
+        pool.submit_provisional_lookup(vec![testing::lookup("old", &testing::PROMPT)], 1)
+            .unwrap();
+        let hit = SharedL2AnswerView {
+            request_id: "old".into(),
+            ticket: 17,
+            num_tokens: 5,
+            kv_tokens: 5,
+            tail_tokens: 1,
+            tail_hash: "1-2-3-4-5".into(),
+            keys: testing::prompt_keys(&testing::PROMPT).2,
+            buckets: vec![0; 3],
+            pool_pages: vec![3, 4, 8],
+        };
+        let (send, released) = mpsc::channel();
+        reply
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap()
+            .send(Ok(vec![hit]), move |ticket| {
+                let _ = send.send(ticket);
+            });
+        assert!(released.try_recv().is_err());
+        (pool, released)
+    }
+
+    #[test]
+    fn a_queued_hit_is_unpinned_once_on_takeover_or_receiver_drop() {
+        for takeover in [true, false] {
+            let (mut pool, released) = queued_provisional_hit();
+            if takeover {
+                pool.invalidate_provisional_lookup();
+                assert!(pool.poll_provisional_lookup(|_| Some(1)).unwrap().is_none());
+                assert!(!pool.has_provisional_lookup());
+            }
+            drop(pool);
+            assert_eq!(released.try_iter().collect::<Vec<_>>(), [17]);
+        }
+    }
+
+    #[test]
+    fn a_batch_without_live_requests_returns_no_answers() {
+        let (mut pool, released) = queued_provisional_hit();
+        assert!(pool.poll_provisional_lookup(|_| None).unwrap().is_none());
+        assert!(!pool.has_provisional_lookup());
+        assert_eq!(released.try_iter().collect::<Vec<_>>(), [17]);
+    }
+
+    #[test]
+    fn a_panic_while_filtering_releases_the_provisional_hit() {
+        let (mut pool, released) = queued_provisional_hit();
+        let failed = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            let _ = pool.poll_provisional_lookup(|_| panic!("failed to check the request"));
+        }));
+        assert!(failed.is_err());
+        assert_eq!(released.try_iter().collect::<Vec<_>>(), [17]);
+    }
+
+    #[test]
+    fn a_disconnected_worker_fails_the_poll_even_after_takeover() {
+        let client = Recorder::default();
+        let reply = client.reply.clone();
+        let mut pool = Pool::new(Box::new(client));
+        pool.submit_provisional_lookup(vec![testing::lookup("old", &testing::PROMPT)], 1)
+            .unwrap();
+        drop(reply.lock().unwrap().take());
+        pool.invalidate_provisional_lookup();
+        assert!(pool.poll_provisional_lookup(|_| Some(1)).is_err());
+        assert!(!pool.has_provisional_lookup());
     }
 
     #[test]

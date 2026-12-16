@@ -19,16 +19,13 @@
 # SOFTWARE.
 
 from functools import cache
-from pathlib import Path
 
-_MODULE_PATH = Path(__file__).parent / "objs" / "ple_host_gather" / "ple_host_gather.so"
+from tokenspeed_kernel.thirdparty.cuda._prebuilt import load_prebuilt_library
 
 
 @cache
 def _load_module():
-    import tvm_ffi
-
-    return tvm_ffi.load_module(str(_MODULE_PATH))
+    return load_prebuilt_library("ple_host_gather")
 
 
 def ple_staged_gather():

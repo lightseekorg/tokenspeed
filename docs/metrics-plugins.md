@@ -334,7 +334,6 @@ Every affected rank reports; this is not a count of unique failed requests.
 | Stage | Trigger |
 | --- | --- |
 | `memory_release` | Deregistration fails before cache memory release. |
-| `revocation` | Deregistration of a replaced transfer engine fails. |
 | `pd_send` | PD source pages still await transfer retirement. |
 | `pd_receive` | PD destination pages still await cancellation acknowledgments. |
 | `epd_receive` | EPD receive slots still await a matching retirement fence. |
@@ -347,7 +346,12 @@ sessions. Stalls log `event=ts_transfer_retirement_stalled` with the affected
 rooms. Reporters can treat these as error observations without parsing logs.
 
 These events do not release memory or change cancellation deadlines.
-`ascend_direct` does not support automatic write revocation through deregistration:
-missing acknowledgments generate stall events, not fictitious deregistration
-failures. Explicit memory-release deregistration can still fail and emits
-`memory_release`. Automatic PD revocation currently requires `rdma`.
+Normal memory-release failures use `memory_release`; PD request cancellation
+does not revoke or replace a shared engine.
+
+`tokenspeed:decode_kv_timeout_releases_total` records one increment on the
+replica leader when a failed receive retires after its cancellation
+acknowledgment wait expires. Its labels are `model_name`, `app_key` and
+`protocol`. The matching `ts_decode_kv_timeout_release` log includes the
+room and missing targets. Early retirement with all acknowledgments does
+not increment the counter.

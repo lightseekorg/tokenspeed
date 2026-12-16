@@ -44,7 +44,6 @@ from tokenspeed_kernel.ops.moe import moe_apply as kernel_moe_apply
 from tokenspeed_kernel.ops.moe import moe_plan as kernel_moe_plan
 from tokenspeed_kernel.ops.moe import moe_process_weights as kernel_moe_process_weights
 from tokenspeed_kernel_amd._triton import (  # noqa: E402
-    cdna4_async_copy,
     gl,
     gluon,
     triton,
@@ -796,7 +795,7 @@ def _a_tile_probe(
                 _publish_a(smem, a, 2, 8)
         else:
             _copy_a(smem, x, offsets, kt, BUFFER_SAFE)
-            cdna4_async_copy.wait_group(0)
+            gl.amd.cdna4.async_copy.wait_group(0)
         gl.barrier()
         for mi in gl.static_range(BM // 16):
             for kh in gl.static_range(2):
@@ -983,6 +982,7 @@ def test_public_prefill_strides_duplicates_empty_and_input_preservation(
         topk_ids=ids,
         topk_weights=weights,
         out=output,
+        routing_staged=False,
     )
     assert result is output
     for actual, expected in zip((x, ids, weights), saved, strict=True):
@@ -1071,6 +1071,7 @@ def test_public_prefill_reuses_compiled_handles_across_rows(
             topk_ids=ids,
             topk_weights=weights,
             out=output,
+            routing_staged=False,
         )
         assert result is output
         _assert_rms(result, _expert_math(x, raw, ids, weights, 2))
@@ -1125,6 +1126,7 @@ def test_public_prefill_graph_replay_changed_routes_and_values(m):
             topk_ids=ids,
             topk_weights=weights,
             out=routed_out,
+            routing_staged=False,
         )
 
     apply()
@@ -1411,6 +1413,7 @@ def test_public_a16_reuses_compiled_handles_across_rows(
                 topk_ids=ids,
                 topk_weights=weights,
                 out=output,
+                routing_staged=False,
             )
         called = calls["_stage2_a16w4_warp_gemv_combine"]
         assert len(called) == 1
@@ -1440,4 +1443,5 @@ def test_explicit_fp8_rejects_unclamped_and_unprepared_banks():
             torch.empty((1, 0), device="cuda"),
             topk_ids=ids,
             topk_weights=torch.ones_like(ids, dtype=torch.float32),
+            routing_staged=False,
         )

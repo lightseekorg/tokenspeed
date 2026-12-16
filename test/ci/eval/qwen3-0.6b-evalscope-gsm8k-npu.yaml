@@ -23,6 +23,14 @@ env:
 install:
   - test -r /data/weights/Qwen3-0.6B/config.json
   - bash test/ci_system/install_deps_npu.sh
+  - |
+    if [ -n "${EVALSCOPE_VENV:-}" ]; then
+      test -x "$EVALSCOPE_VENV/bin/evalscope" &&
+      PYTHONPATH= "$EVALSCOPE_VENV/bin/python" -c 'from importlib.metadata import version; assert version("evalscope") == "1.15.1"'
+    else
+      python3 -m uv venv --seed --clear /tmp/evalscope-perf &&
+      python3 -m uv pip install --python /tmp/evalscope-perf/bin/python 'evalscope[perf]==1.15.1'
+    fi
 server:
   command: >-
     PYTHONPATH="$PWD/python:$PWD/tokenspeed-kernel/python:$PWD/tokenspeed-kernel-npu/python:$PWD/tokenspeed-scheduler/python"
@@ -39,17 +47,9 @@ server:
     timeout: 600
     interval: 5
 eval:
-  install:
-    - |
-      if [ -n "${EVALSCOPE_VENV:-}" ]; then
-        test -x "$EVALSCOPE_VENV/bin/evalscope" &&
-        PYTHONPATH= "$EVALSCOPE_VENV/bin/python" -c 'from importlib.metadata import version; assert version("evalscope") == "1.15.1"'
-      else
-        python3 -m uv venv --seed --clear /tmp/evalscope-perf &&
-        python3 -m uv pip install --python /tmp/evalscope-perf/bin/python 'evalscope[perf]==1.15.1'
-      fi
   command: >-
     PYTHONPATH=
+    HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1
     HF_HOME=${RUNNER_TEMP:-/tmp}/hf-eval-cache
     ${EVALSCOPE_VENV:-/tmp/evalscope-perf}/bin/evalscope eval
     --model Qwen3-0.6B
@@ -57,7 +57,7 @@ eval:
     --api-key EMPTY_TOKEN
     --datasets gsm8k
     --dataset-hub huggingface
-    --dataset-args '{"gsm8k":{"dataset_id":"openai/gsm8k"}}'
+    --dataset-args '{"gsm8k":{"dataset_id":"openai/gsm8k","dataset_revision":"740312add88f781978c0658806c59bc2815b9866"}}'
     --limit 100
     --eval-batch-size 4
     --stream
