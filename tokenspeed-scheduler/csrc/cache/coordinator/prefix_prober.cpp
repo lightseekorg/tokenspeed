@@ -35,7 +35,6 @@
 
 #include "cache/prefix/prefix_hasher.h"
 #include "cache/prefix/prefix_matcher.h"
-#include "cache/tier/peer.h"
 #include "core/profile_span.h"
 #include "utils.h"
 

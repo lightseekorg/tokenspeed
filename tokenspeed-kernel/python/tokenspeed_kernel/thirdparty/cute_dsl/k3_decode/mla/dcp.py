@@ -18,6 +18,8 @@
 # - Without projection (dcp_merge) a call stores the merged BF16 latent: the bits of
 #   the all-to-all and that combine.
 # - A merge past the capacity runs its rounds in one launch, gated by peers' credits.
+# - Projected 128-wide values (dcp_value_merge) go through the first 128 columns of the
+#   same mailbox slots and merge into BF16 values times the optional sigmoid gate.
 # - Compiled with TVM-FFI: calls pass torch tensors and ints on the current stream.
 
 """The DCP tail of a sparse MLA decode: partials to their head owners, merged and projected.
@@ -33,6 +35,10 @@ Head ``gh`` belongs to rank ``gh // H``. One launch per rank:
          it read, merges them in FP32 as combine_dcp_attention_partials does, rounds
          to BF16, and projects them through W_UV with the optional sigmoid gate as
          MlaValue does (or, unprojected, stores the BF16 latent ``[B, H, 512]``)
+
+Rows already projected through W_UV (``[B, D * H, 128]``, in the first 128 columns of
+each mailbox slot) merge the same way into the BF16 values ``[B, H * 128]``, times
+the optional sigmoid gate.
 
 The mailbox's data marks its own arrival, so no rank waits on a barrier. A rank
 publishes into parity ``p`` again only after the use between, which every peer
@@ -96,7 +102,6 @@ PAIR_SENT = 0x80000000  # BF16 pair (+0, -0); sent pairs have no negative zero
 CANONICAL_NAN = 0x7FC00000
 THREADS = 512
 ROWS = 16  # rows per merge tile
-CHUNKS = LATENT // 8  # 16 B chunks per row
 LOG2E = 0x3FB8AA3B
 MIN_NORMAL = 0x00800000
 
@@ -207,11 +212,14 @@ class DcpValue:
     The grid holds at most one CTA per SM, so every CTA's pushes land while the
     merging CTAs poll. Unprojected, ``w_uv`` and ``gate`` are never read and the
     merged rows go straight to ``output``. A call past the capacity runs its rounds in
-    the same grid: CTAs of pusher 0 merge them, the others push them."""
+    the same grid: CTAs of pusher 0 merge them, the others push them. Rows are
+    ``width`` wide: 512 (the latent) or 128 (projected values, merged into ``output``
+    ``[B, H * 128]``); either fills its slots' first ``width`` columns."""
 
-    def __init__(self, heads: int, size: int, cap: int, gated: bool, projected: bool):
+    def __init__(self, heads: int, size: int, cap: int, gated: bool, projected: bool, width: int):  # fmt: skip
         self.heads, self.size, self.cap, self.gated = heads, size, cap, gated
-        self.projected = projected
+        self.projected, self.width = projected, width
+        self.chunks = width // 8  # 16 B chunks per row
 
     @cute.jit
     def __call__(self, rows, lse, box, lbox, peers, lpeers, w_uv, gate, output, ctrl: Int64, batch: Int32, rank: Int32, tiles: Int32, pushers: Int32, timeout: Int64, stream):  # fmt: skip
@@ -350,8 +358,8 @@ class DcpValue:
                 bits = Uint32(CANONICAL_NAN)
             slot = ((parity * D + rank) * cap + b) * H + gh % H
             store_relaxed(lpeers[gh // H] + Int64(slot) * 4, (bits,))
-        for i in range(me, batch * D * H * CHUNKS, threads):
-            r, k = i // CHUNKS, i % CHUNKS
+        for i in range(me, batch * D * H * self.chunks, threads):
+            r, k = i // self.chunks, i % self.chunks
             b, gh = r // (D * H), r % (D * H)
             words = load_words(at(rows, b, gh, 8 * k), count=4, mutable=True)
             slot = ((parity * D + rank) * cap + b) * H + gh % H
@@ -369,7 +377,7 @@ class DcpValue:
         t0 = t * ROWS
         col = head * VALUE + 32 * (warp // 4) + 8 * (warp % 4) + 2 * quarter
         gates = []
-        if cutlass.const_expr(self.gated):
+        if cutlass.const_expr(self.gated and self.projected):
             for r in cutlass.range_constexpr(2):
                 bits = Uint32(0)
                 if t0 + group + 8 * r < batch:
@@ -410,11 +418,15 @@ class DcpValue:
             if lane < D:
                 weights[warp, lane] = weight
         cute.arch.sync_threads()
-        chunk = tid % CHUNKS
-        for half in cutlass.range_constexpr(2):  # rows r and r + 8, 16 B chunk
-            r = tid // CHUNKS + 8 * half
+        chunk = tid % self.chunks
+        # Latent rows r and r + 8 of 64 chunks each; value rows r < 16 of 16 chunks.
+        for half in cutlass.range_constexpr(max(1, ROWS * self.chunks // THREADS)):
+            r = tid // self.chunks + THREADS // self.chunks * half
             merged = zeros(8, Float32)
-            if t0 + r < batch:
+            live = t0 + r < batch
+            if cutlass.const_expr(self.chunks * ROWS < THREADS):
+                live = live & (r < ROWS)
+            if live:
                 sources = [
                     at(box, parity, s, t0 + r, head, 8 * chunk) for s in range(D)
                 ]
@@ -432,6 +444,9 @@ class DcpValue:
             )
             if cutlass.const_expr(self.projected):
                 store_words(latent.iterator + r * (LATENT + 32) + 8 * chunk, pairs, shared=True)  # fmt: skip
+            elif cutlass.const_expr(self.width == VALUE):
+                if live:
+                    self.store_values(gate, output, t0 + r, head * VALUE + 8 * chunk, merged)  # fmt: skip
             elif t0 + r < batch:
                 store_words(at(output, t0 + r, head, 8 * chunk), pairs)
         cute.arch.sync_threads()
@@ -460,6 +475,19 @@ class DcpValue:
                         hi = hi * triton_sigmoid(gates[r][1])
                     store_words(at(output, row, col), (bf16x2(lo, hi),))
             cute.arch.sync_threads()  # the next tile rewrites the latent and weights
+
+    @cute.jit
+    def store_values(self, gate, output, row, col, merged):
+        """Eight merged values of ``row`` from column ``col``, rounded to BF16 and, when
+        gated, times ``sigmoid(gate)`` as MlaValue applies it."""
+        for e in cutlass.range_constexpr(4):
+            lo, hi = merged[2 * e], merged[2 * e + 1]
+            if cutlass.const_expr(self.gated):
+                bits = load_words(at(gate, row, col + 2 * e), count=1, mutable=True)[0]
+                raw = unpack_bf16(bits)
+                lo = Float32(BFloat16(lo)) * triton_sigmoid(raw[0])
+                hi = Float32(BFloat16(hi)) * triton_sigmoid(raw[1])
+            store_words(at(output, row, col + 2 * e), (bf16x2(lo, hi),))
 
     @cute.jit
     def add_source(self, source, words, weight, merged, deadline):
@@ -517,9 +545,10 @@ class DcpValueMailbox:
         # Every rank's mailbox is armed before any peer stores into it.
         dist.barrier(group=group)
 
-    def grid(self, batch: int) -> tuple[int, int]:
-        """(merge tiles, pushers) of a ``batch``-row call: at most one CTA per SM.
-        Past one round, merging CTAs take half the SMs and pushers the rest."""
+    def grid(self, batch: int, width: int) -> tuple[int, int]:
+        """(merge tiles, pushers) of a ``batch``-row call of ``width``-wide rows: at
+        most one CTA per SM. Past one round, merging CTAs take half the SMs and
+        pushers the rest."""
         if batch > self.cap:
             tiles = min(-(-self.cap // ROWS), max(1, self.sms // 2 // self.heads))
             pushers = self.sms // (self.heads * tiles)
@@ -530,14 +559,14 @@ class DcpValueMailbox:
             return tiles, pushers
         tiles = min(-(-batch // ROWS), max(1, self.sms // self.heads))
         merge = self.heads * tiles
-        chunks = batch * self.size * self.heads * CHUNKS
+        chunks = batch * self.size * self.heads * (width // 8)
         pushers = min(max(1, self.sms // merge), -(-chunks // (merge * THREADS)))
         return tiles, max(1, pushers)
 
 
 @cache
 def compile_dcp_value(
-    heads: int, size: int, cap: int, gated: bool, projected: bool, arch: str
+    heads: int, size: int, cap: int, gated: bool, projected: bool, arch: str, width: int
 ):
     """DcpValue over runtime row counts and row strides."""
 
@@ -551,7 +580,8 @@ def compile_dcp_value(
         shape = (cute.sym_int(), cute.sym_int())
         return fake(shape, (cute.sym_int(), 1), torch.float32, 4)
 
-    box = fake((2, size, cap, heads, LATENT))
+    # The first ``width`` columns of every slot.
+    box = fake((2, size, cap, heads, width), (size * cap * heads * LATENT, cap * heads * LATENT, heads * LATENT, LATENT, 1))  # fmt: skip
     lbox = fake((2, size, cap, heads), None, torch.float32, 4)
     peers = fake((size,), None, torch.int64, 8)
     # Unprojected, the latent output also fills the W_UV and gate slots.
@@ -559,11 +589,15 @@ def compile_dcp_value(
     if projected:
         w_uv = fake((heads, LATENT, VALUE), (LATENT * VALUE, 1, LATENT))
         outputs = (w_uv, rows(2, 4), rows(2, 4))
+    elif width == VALUE:
+        # Merged values: the output also fills the W_UV slot; the gate has its own rows.
+        values = rows(2, 4)
+        outputs = (values, rows(2, 4), values)
     args = (rows(3, 16), lses(), box, lbox, peers, peers, *outputs)
     args += (Int64(0), Int32(0), Int32(0), Int32(1), Int32(1), Int64(0))
     args += (make_fake_stream(use_tvm_ffi_env_stream=True),)
     return cute.compile(
-        DcpValue(heads, size, cap, gated, projected),
+        DcpValue(heads, size, cap, gated, projected, width),
         *args,
         options=f"--gpu-arch={arch} --enable-tvm-ffi",
     )
@@ -580,7 +614,7 @@ def dcp_value(rows, lse, mailbox: DcpValueMailbox, w_uv, gate, output):
     inner stride and 4-byte aligned rows. ``batch`` is at most the mailbox capacity.
     Runs on the current stream. Every rank of the group makes the same calls."""
     batch = rows.shape[0]
-    tiles, pushers = mailbox.grid(batch)
+    tiles, pushers = mailbox.grid(batch, LATENT)
     code = compile_dcp_value(
         mailbox.heads,
         mailbox.size,
@@ -588,6 +622,7 @@ def dcp_value(rows, lse, mailbox: DcpValueMailbox, w_uv, gate, output):
         gate is not None,
         True,
         mailbox.arch,
+        LATENT,
     )
     # An ungated launch passes the output for the gate, which it never reads.
     code(
@@ -618,7 +653,7 @@ def dcp_merge(rows, lse, mailbox: DcpValueMailbox, output):
     Runs on the current stream. Every rank of the group makes the same calls;
     merges and :func:`dcp_value` calls share the mailbox and its use count."""
     batch = rows.shape[0]
-    tiles, pushers = mailbox.grid(batch)
+    tiles, pushers = mailbox.grid(batch, LATENT)
     code = compile_dcp_value(
         mailbox.heads,
         mailbox.size,
@@ -626,6 +661,7 @@ def dcp_merge(rows, lse, mailbox: DcpValueMailbox, output):
         False,
         False,
         mailbox.arch,
+        LATENT,
     )
     code(
         rows,
@@ -636,6 +672,48 @@ def dcp_merge(rows, lse, mailbox: DcpValueMailbox, output):
         mailbox.lse_peers,
         output,
         output,
+        output,
+        mailbox.ctrl.data_ptr(),
+        batch,
+        mailbox.rank,
+        tiles,
+        pushers,
+        mailbox.timeout_ns,
+    )
+
+
+def dcp_value_merge(values, lse, mailbox: DcpValueMailbox, gate, output):
+    """Merge every rank's projected ``values`` / ``lse`` of this rank's heads into
+    ``output`` ``[batch, H * 128]`` BF16, times ``sigmoid(gate)`` when given.
+
+    ``values`` is ``[batch, >= D * H, 128]`` BF16 (each source's partial projected
+    through its head's W_UV) with unit inner stride and 16-byte aligned rows, ``lse``
+    as :func:`dcp_value` takes it, ``gate`` ``[batch, H * 128]`` (or None) and
+    ``output`` with unit inner stride and 4-byte aligned rows. Any ``batch``: past the
+    capacity it merges in rounds, as :func:`dcp_merge`. Runs on the current stream.
+    Every rank of the group makes the same calls; they share the mailbox and its use
+    count with :func:`dcp_value` and :func:`dcp_merge`."""
+    batch = values.shape[0]
+    tiles, pushers = mailbox.grid(batch, VALUE)
+    code = compile_dcp_value(
+        mailbox.heads,
+        mailbox.size,
+        mailbox.cap,
+        gate is not None,
+        False,
+        mailbox.arch,
+        VALUE,
+    )
+    # An ungated launch passes the output for the gate, which it never reads.
+    code(
+        values,
+        lse,
+        mailbox.partial[..., :VALUE],
+        mailbox.lse,
+        mailbox.peers,
+        mailbox.lse_peers,
+        output,
+        output if gate is None else gate,
         output,
         mailbox.ctrl.data_ptr(),
         batch,

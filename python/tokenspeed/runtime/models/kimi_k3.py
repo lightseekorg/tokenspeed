@@ -2587,9 +2587,8 @@ def _check_k3_expert_placement(
 ) -> None:
     """Refuse a placement this K3 MoE layer cannot route through.
 
-    Attention DP with EP-only MoE consumes one: each rank routes its own tokens
-    to this rank's static replica choice, and the dispatch delivers each route
-    to the rank owning that physical slot.
+    Attention TP ranks route disjoint slices of each DP replica's rows.
+    Each rank maps its own routes to physical slots before EP dispatch.
     """
     if placement.num_logical_experts != config.num_experts:
         raise ValueError(
@@ -2608,13 +2607,12 @@ def _check_k3_expert_placement(
         )
     if not (
         mapping.attn.dp_size > 1
-        and mapping.attn.tp_size == 1
         and mapping.moe.tp_size == 1
         and mapping.moe.ep_size > 1
     ):
         raise ValueError(
-            "Kimi-K3 expert placement requires attention DP with attention TP 1 "
-            "and MoE EP only (moe tp_size 1)"
+            "Kimi-K3 expert placement requires attention DP and MoE EP only "
+            "(moe tp_size 1)"
         )
     if peer_weights is not None:
         raise ValueError(

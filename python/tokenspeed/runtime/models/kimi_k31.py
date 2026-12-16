@@ -79,7 +79,6 @@ from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.layers.attention.backends.hybrid.linear import (
     HybridLinearAttnBackend,
 )
-from tokenspeed.runtime.layers.attention.dcp.comm import gather_group_value_weight
 from tokenspeed.runtime.layers.dense.fp8 import GroupFp8Rows
 from tokenspeed.runtime.layers.layernorm import LayerNorm
 from tokenspeed.runtime.layers.linear import ReplicatedLinear
@@ -1264,19 +1263,13 @@ class KimiK31ForConditionalGeneration(KimiK3ForConditionalGeneration):
 
     def _prepare_derived_weights(self) -> None:
         """Fuse the indexer projections and, after a weight update, refresh
-        the KVP group's W_UK, packed q_b and W_UV replicas in place, which
-        captured graphs read. Collective over the KVP group once bound."""
+        the KVP group's W_UK and packed q_b replicas in place, which captured
+        graphs read. Collective over the KVP group once bound."""
         for attention in self._dsa_attentions():
             attention.prepare_indexer_projections()
             if attention.query_gather is not None:
                 attention.prepare_query_gather(
                     attention.query_gather, self._query_gather_group
-                )
-            if attention.group_value_weight is not None:
-                gather_group_value_weight(
-                    attention.owned_decode_value_weight(),
-                    tuple(self.mapping.attn.kvp_group),
-                    attention.group_value_weight,
                 )
 
     def _dsa_attentions(self) -> list[KimiK31SparseMLAAttention]:

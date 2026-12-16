@@ -29,6 +29,30 @@ identity even if its transport IP and port are reused. The sender refreshes
 cached remote memory keys on address reuse without changing the public address
 used by EPD.
 
+<a id="registration-charge"></a>
+## Device memory the NICs register
+
+A Prefill or Decode rank registers its whole cache arena with its RDMA NICs.
+On amdgpu drivers without the KFD fix for pinned exports (Linux
+9131cc85d0de), a NIC that pins the dma-buf it registers, such as AMD Pollara
+`ionic`, is charged against the GPU's free memory on top of the allocation
+itself, so a rank that registered an ordinary arena could allocate nothing
+afterwards. At startup each RDMA rank asks `tokenspeed_kernel.rdma` whether
+registration on its device and `--disaggregation-ib-device` NICs is charged
+twice; AMD ranks probe it by registering a 64 MiB buffer. A charged rank
+allocates its arena's device regions from a pool of amdgpu GEM buffers
+(Mooncake's `HipGemAllocator`), which the driver charges once, so
+`--gpu-memory-utilization` keeps its usual value. This needs a Mooncake build
+that ships `HipGemAllocator` and registers its buffers through their own
+dma-buf; startup fails if the installed one does not. Each buffer is pinned at
+allocation through the first `--disaggregation-ib-device` NIC unless
+`MC_HIP_GEM_PIN_NIC` names another.
+
+The memory saver releases and resumes the arena at a fixed address through
+its own allocator, which cannot map GEM buffers: a charged rank refuses to
+start with `--enable-memory-saver`. Peer prefix sharing and EPD receive pools
+still register ordinary device memory.
+
 ## Decode receive capacity
 
 On a decode node, `--disaggregation-decode-extra-slots` adds shared resident

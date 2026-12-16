@@ -294,6 +294,11 @@ to slot 0 with a False mask, and every latent store skips them. Head caches
 are never sharded, so their pools take no mask. Without a placement the slots
 pass through and the mask is None.
 
+Index-K and latent KV writes at the same versioned slots and placement
+share one translation per forward on CUDA and ROCm. Resolve it on the main
+stream before the writers fork. Each draft window invalidates the previous
+translation, and graph replay recomputes it from the refreshed slots.
+
 Under query context parallelism a rank computes only its shard of the extend
 rows but may own pages of rows another rank computed, so the write gathers
 before it stores: `latent_prologue(..., key_rows=QueryShardGather(plan,

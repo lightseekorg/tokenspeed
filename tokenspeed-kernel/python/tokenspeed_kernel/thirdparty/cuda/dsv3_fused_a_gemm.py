@@ -21,10 +21,10 @@
 """DeepSeek V3 fused-A projection GEMM, adapted from TensorRT-LLM."""
 
 import functools
-from pathlib import Path
 
 import torch
 from tokenspeed_kernel.platform import pdl_enabled
+from tokenspeed_kernel.thirdparty.cuda._prebuilt import load_prebuilt_library
 
 FUSED_A_HIDDEN = 7168
 FUSED_A_OUT = 2112
@@ -34,20 +34,7 @@ FUSED_A_MAX_TOKENS = 16
 @functools.cache
 def _load_module():
     """Load the pre-compiled dsv3_fused_a_gemm shared library via TVM FFI."""
-    import tvm_ffi
-
-    so_path = (
-        Path(__file__).resolve().parent
-        / "objs"
-        / "dsv3_fused_a_gemm"
-        / "dsv3_fused_a_gemm.so"
-    )
-    if not so_path.exists():
-        raise RuntimeError(
-            f"tokenspeed_kernel dsv3_fused_a_gemm library not found at {so_path}. "
-            "Run `pip install -e tokenspeed_kernel/python/` to build."
-        )
-    return tvm_ffi.load_module(str(so_path))
+    return load_prebuilt_library("dsv3_fused_a_gemm")
 
 
 def dsv3_fused_a_gemm(

@@ -37,6 +37,7 @@ from tokenspeed_kernel.ops.communication.cute_dsl import (
     create_ll_exchange_state,
     cute_dsl_ll_all_gather,
     cute_dsl_ll_all_gather_floats,
+    cute_dsl_ll_all_gather_with_query,
     cute_dsl_ll_all_to_all,
 )
 from utils import assert_no_cute_compile, kernel_supported
@@ -67,6 +68,27 @@ def _bytes(count, generator, device):
     return torch.randint(0, 256, (count,), dtype=torch.uint8, device=device, generator=generator)  # fmt: skip
 
 
+def _check_score_query_gather(state, generator):
+    for rows, width, dtype in ((3, 48, torch.bfloat16), (37, 576, torch.float32)):
+        scores = torch.randn(
+            (rows, 512), dtype=dtype, device=state.device, generator=generator
+        )
+        query = (
+            torch.randn((rows, width), device=state.device, generator=generator)
+            .to(torch.float8_e4m3fn)
+            .view(torch.uint8)
+        )
+        expected = scores.new_empty((state.ranks, *scores.shape))
+        heads = query.new_empty((state.ranks, *query.shape))
+        dist.all_gather_into_tensor(expected, scores)
+        dist.all_gather_into_tensor(heads, query)
+        got = torch.empty_like(expected)
+        by_token = query.new_empty((rows, state.ranks, width))
+        cute_dsl_ll_all_gather_with_query(state, scores, query, got, by_token)
+        assert torch.equal(got, expected)
+        assert torch.equal(by_token, heads.transpose(0, 1))
+
+
 def _exchange_matches_nccl(rank, size, rendezvous):
     device, group = _init(rank, size, rendezvous)
     state = create_ll_exchange_state(
@@ -82,6 +104,7 @@ def _exchange_matches_nccl(rank, size, rendezvous):
     generator = torch.Generator(device=device).manual_seed(1000 + rank)
     # The state compiled every call: no payload size compiles another.
     with assert_no_cute_compile():
+        _check_score_query_gather(state, generator)
         for payload in SIZES:
             for _ in range(3):
                 gather_in = _bytes(payload, generator, device)
@@ -323,6 +346,7 @@ def _exchange_without_multicast(rank, size, rendezvous):
     # Unicast variants must be precompiled at init even when multicast was
     # requested and rendezvous returned a null multicast_ptr.
     with assert_no_cute_compile():
+        _check_score_query_gather(state, generator)
         for payload in (16, 4096, 65536):
             gather_in = _bytes(payload, generator, device)
             a2a_in = _bytes(size * payload, generator, device)

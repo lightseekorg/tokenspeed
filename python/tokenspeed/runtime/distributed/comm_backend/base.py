@@ -21,6 +21,7 @@
 """Abstract base class for communication backends."""
 
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 
@@ -44,6 +45,9 @@ class PeerScores:
 
     local: torch.Tensor
     peers: torch.Tensor
+
+
+ScoreGather = Callable[[], tuple[torch.Tensor, torch.Tensor | None]]
 
 
 class CommWork(Protocol):
@@ -186,6 +190,39 @@ class CommBackend(ABC):
         back with other NaN bits.
         """
         self.all_gather_single(output, input, group)
+
+    def prepare_score_gather(
+        self,
+        shape: tuple[int, int],
+        dtype: torch.dtype,
+        like: torch.Tensor,
+        group: Group,
+        query: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, ScoreGather]:
+        """Return local score storage and a gather to run once both inputs are ready.
+
+        Scores are [tokens, candidates], optional query bytes [tokens, bytes].
+        Both results have a leading rank dimension, with arbitrary rank stride.
+        """
+        rows, width = shape
+        score_bytes = rows * width * dtype.itemsize
+        send = self.acquire_exchange_input(
+            score_bytes + (0 if query is None else query.nbytes), like, group
+        )
+        local = send[:score_bytes].view(dtype).view(shape)
+
+        def gather():
+            if query is not None:
+                send[score_bytes:].view_as(query).copy_(query)
+            received = send.new_empty((len(group), send.numel()))
+            self.all_gather_float_words_single(received.flatten(), send, group)
+            scores = received[:, :score_bytes].view(dtype).view(len(group), *shape)
+            heads = None
+            if query is not None:
+                heads = received[:, score_bytes:].view(len(group), *query.shape)
+            return scores, heads
+
+        return local, gather
 
     def try_shard_exchange(
         self, tensor: torch.Tensor, group: Group, inverse: bool

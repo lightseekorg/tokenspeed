@@ -95,7 +95,7 @@ ts = "tokenspeed.cli:main"
 "Homepage" = "https://github.com/lightseekorg/tokenspeed"
 
 [project.optional-dependencies]
-ascend-memory-saver = ["torch-npu-memory-saver==0.1.7"]
+ascend-memory-saver = ["tokenspeed-torch-memory-saver-npu==0.1.7.post20261203"]
 runai = ["runai-model-streamer>=0.16.1"]
 
 [tool.setuptools]

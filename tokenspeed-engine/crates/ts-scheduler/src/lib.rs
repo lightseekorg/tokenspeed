@@ -1050,6 +1050,7 @@ mod ffi {
             allow_prefill: bool,
             apply_prefill_watermark: bool,
         ) -> UniquePtr<ExecutionPlan>;
+        fn prepare_prefetch(scheduler: Pin<&mut Scheduler>) -> UniquePtr<ExecutionPlan>;
         fn advance(scheduler: Pin<&mut Scheduler>, events: &[ForwardEvent]) -> Result<()>;
         fn advance_head(
             scheduler: Pin<&mut Scheduler>,
@@ -1446,6 +1447,14 @@ impl Scheduler {
             allow_prefill,
             apply_prefill_watermark,
         ))
+    }
+
+    /// Advance L3, Disk, and Peer Host-tier prefetching without planning a
+    /// forward or device cache work (unbounded per round, matching
+    /// `next_execution_plan`).
+    pub fn prepare_prefetch(&mut self) -> ExecutionPlan {
+        let _span = profile::span("Scheduler::prepare_prefetch");
+        ExecutionPlan(ffi::prepare_prefetch(self.pinned()))
     }
 
     /// Feed forward results back. Fails, applying none of `events`' later

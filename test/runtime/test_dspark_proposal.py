@@ -532,11 +532,15 @@ class _RecordingSampler:
         step: int,
         bias: torch.Tensor | None = None,
         out: torch.Tensor | None = None,
+        next_embedding: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         if bias is not None:
             logits = logits + bias.to(logits.dtype)
         self.steps.append((step, logits.clone()))
         result = torch.argmax(logits, dim=-1).to(torch.int32)
+        if next_embedding is not None:
+            table, dest = next_embedding
+            dest.copy_(table[result.clamp(0, table.shape[0] - 1)])
         return result if out is None else out.copy_(result)
 
 

@@ -21,11 +21,11 @@
 """Activation ops: SiLU+Mul fused with FP8 / NVFP4 block quantize."""
 
 import functools
-from pathlib import Path
 from typing import Optional, Tuple
 
 import torch
 from tokenspeed_kernel.platform import pdl_enabled
+from tokenspeed_kernel.thirdparty.cuda._prebuilt import load_prebuilt_library
 
 
 def _round_up(x: int, m: int) -> int:
@@ -34,16 +34,7 @@ def _round_up(x: int, m: int) -> int:
 
 @functools.cache
 def _load_silu_fuse_block_quant_module():
-    import tvm_ffi
-
-    objs_dir = Path(__file__).parent / "objs" / "silu_fuse_block_quant"
-    so_path = objs_dir / "silu_fuse_block_quant.so"
-    if not so_path.exists():
-        raise RuntimeError(
-            f"tokenspeed_kernel silu_fuse_block_quant library not found at {so_path}. "
-            "Run: pip install -e tokenspeed_kernel/python/"
-        )
-    return tvm_ffi.load_module(str(so_path))
+    return load_prebuilt_library("silu_fuse_block_quant")
 
 
 def silu_and_mul_fuse_block_quant(
@@ -87,16 +78,7 @@ def silu_and_mul_fuse_block_quant(
 
 @functools.cache
 def _load_silu_fuse_nvfp4_quant_module():
-    import tvm_ffi
-
-    objs_dir = Path(__file__).parent / "objs" / "silu_fuse_nvfp4_quant"
-    so_path = objs_dir / "silu_fuse_nvfp4_quant.so"
-    if not so_path.exists():
-        raise RuntimeError(
-            f"tokenspeed_kernel silu_fuse_nvfp4_quant library not found at {so_path}. "
-            "Run: pip install -e tokenspeed_kernel/python/"
-        )
-    return tvm_ffi.load_module(str(so_path))
+    return load_prebuilt_library("silu_fuse_nvfp4_quant")
 
 
 def silu_and_mul_fuse_nvfp4_quant(
