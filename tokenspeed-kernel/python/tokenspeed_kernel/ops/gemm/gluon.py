@@ -698,7 +698,7 @@ if platform.is_amd:
         priority=Priority.SPECIALIZED,
         traits={
             # Shapes with measured decode GEMM configs.
-            "n": frozenset({384}),
+            "n": frozenset({128, 384}),
             "k": frozenset({5120}),
             "has_tokens": frozenset({True}),
             "hidden_inner_stride_one": frozenset({True}),
@@ -713,11 +713,16 @@ if platform.is_amd:
     ) -> torch.Tensor:
         """FP32 hidden_states @ weight.T for the measured decode row buckets.
 
-        Fall back to hipBLASLt for other row counts.
+        Fall back to hipBLASLt for other row counts. Startup kernel warmup
+        compiles every bucket's FP32 binary on any call, as
+        :func:`warm_gluon_mm_a16w16_decode` does for BF16 outputs, so a row
+        count it did not run compiles nothing while serving.
         """
         if enable_pdl:
             raise ValueError("gfx950 DSV4 FP32 linear does not support PDL")
         m, n, k = hidden_states.shape[0], weight.shape[0], weight.shape[1]
+        if is_warming_up() and not torch.cuda.is_current_stream_capturing():
+            _compile_mm_a16w16_decode(weight.detach(), torch.float32)
         if not hidden_states.is_contiguous() or not _supports_mm_a16w16_decode(m, n, k):
             return torch.mm(hidden_states, weight.t(), out_dtype=torch.float32)
         counters = zeroed_state(
