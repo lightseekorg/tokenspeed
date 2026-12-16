@@ -32,6 +32,7 @@ from tokenspeed_kernel.ops.gemm import (
     mm,
     mm_activation_scale_layout,
     prepare_mxfp8_weight_scales,
+    prepare_shuffled_mxfp8_weight_scales,
 )
 from tokenspeed_kernel.ops.gemm.deepgemm import prepare_deepgemm_fp8_weight
 from tokenspeed_kernel.ops.quantization import (
@@ -63,6 +64,9 @@ class Fp8LinearMethod(LinearMethodBase):
         # 1x32 weight scales in the native GEMM's layout, or None for the
         # original path. see prepare_weight_scales.
         self.prepared_weight_scales: torch.Tensor | None = None
+        # The canonical 1x32 weight scales shuffled for the native gfx950
+        # GEMM, passed next to them; see prepare_weight_scales.
+        self.shuffled_weight_scales: torch.Tensor | None = None
         # DeepGEMM's E4M3 projection scales, when it serves this layer. They
         # and the prepacked scales above are exclusive: a subclass that prepares
         # both lets the activation's scale layout pick the GEMM.
@@ -277,14 +281,18 @@ class Fp8LinearMethod(LinearMethodBase):
 
     @torch.no_grad()
     def prepare_weight_scales(self, layer: torch.nn.Module) -> None:
-        """Derive this layer's prepacked 1x32 weight scales from the loaded ones.
+        """Derive prepacked and shuffled 1x32 scales from the loaded weights.
 
         The original path swizzles the weight scales inside every forward,
-        preparing them once removes that. A model opts in by calling this once
-        its loaded weights are final (``post_load_weights`` and
-        ``post_quant_warmup``), which also covers live weight updates: the first
-        call keeps the result, and later calls copy into that buffer, so
-        captured CUDA graphs keep reading the same address.
+        preparing them once removes that. The shuffled copy lets the native
+        gfx950 GEMM read the weight scales one dword per row. A model opts in
+        by calling this once its loaded weights are final
+        (``post_load_weights`` and ``post_quant_warmup``), which also covers
+        live weight updates: the first call keeps each result, and later calls
+        copy into that buffer, so captured CUDA graphs keep reading the same
+        address. The loader makes the first call inside the weights memory
+        region (weights_region around load_model), so both buffers follow the
+        weights' release and resume policy.
         """
         if (
             not self.block_quant
@@ -293,14 +301,14 @@ class Fp8LinearMethod(LinearMethodBase):
             or layer.weight_scale_inv.dtype != torch.uint8
         ):
             return
-        prepared = prepare_mxfp8_weight_scales(layer.weight, layer.weight_scale_inv)
-        cached = self.prepared_weight_scales
-        if cached is None:
-            self.prepared_weight_scales = prepared
-            return
-        if prepared is None or prepared.shape != cached.shape:
-            raise ValueError("prepacked MXFP8 weight scales changed layout")
-        cached.copy_(prepared)
+        self.prepared_weight_scales = _refresh_weight_scales(
+            self.prepared_weight_scales,
+            prepare_mxfp8_weight_scales(layer.weight, layer.weight_scale_inv),
+        )
+        self.shuffled_weight_scales = _refresh_weight_scales(
+            self.shuffled_weight_scales,
+            prepare_shuffled_mxfp8_weight_scales(layer.weight, layer.weight_scale_inv),
+        )
 
     def apply_into(self, layer, x, bias, block_scale, output_dtype, out):
         if not self.block_quant:
@@ -384,6 +392,7 @@ class Fp8LinearMethod(LinearMethodBase):
             block_size=self.quant_config.weight_block_size,
             solution=self._get_block_solution(),
             out=out_2d,
+            shuffled_B_scales=self.shuffled_weight_scales,
         )
         return (
             out
@@ -469,6 +478,30 @@ class Fp8LinearMethod(LinearMethodBase):
         # Block and dynamic activation scales are found per call, so no producer can apply them.
         return None if self.block_quant else layer.input_scale
 
+    def activation_scale_layouts(self) -> frozenset[str]:
+        """Return group-32 activation scale layouts this method reads as given.
+
+        Canonical is always among them: every path takes it, and it is the
+        only one a caller can select rows of. Prepared weight scales add the
+        prepacked GEMM's swizzled layout. A subclass whose GEMM reads another
+        layout adds it.
+        """
+        if self.prepared_weight_scales is None:
+            return frozenset({"canonical"})
+        return frozenset({"canonical", "swizzled"})
+
+
+def fp8_activation_scale_layouts(layer: torch.nn.Module) -> frozenset[str]:
+    """The group-32 activation scale layouts ``layer``'s GEMMs read as given.
+
+    A producer that quantizes ``layer``'s input picks one of them, so the
+    GEMM needs no scale repack. Layers without an FP8 method read canonical.
+    """
+    method = layer.quant_method
+    if not isinstance(method, Fp8LinearMethod):
+        return frozenset({"canonical"})
+    return method.activation_scale_layouts()
+
 
 def prepare_fp8_linear_weight_scales(model: torch.nn.Module) -> None:
     """Prepare or refresh the prepacked weight scales of a model's FP8 linears.
@@ -515,6 +548,19 @@ class GroupFp8Rows:
 # more than they save; from this many rows on, the producer rows measured
 # faster per GLM-5.3 layer.
 _PRODUCER_FP8_MIN_ROWS = 8
+
+
+def _refresh_weight_scales(
+    cached: torch.Tensor | None, prepared: torch.Tensor | None
+) -> torch.Tensor | None:
+    # The first result is kept; later ones copy into it, so captured graphs
+    # keep reading one address.
+    if cached is None:
+        return prepared
+    if prepared is None or prepared.shape != cached.shape:
+        raise ValueError("prepared MXFP8 weight scales changed layout")
+    cached.copy_(prepared)
+    return cached
 
 
 def takes_group_fp8_rows(layer: torch.nn.Module, rows: int) -> bool:

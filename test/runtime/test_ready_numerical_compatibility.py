@@ -538,6 +538,7 @@ def test_composite_prologue_tracks_only_its_active_head_steps(build_peer):
         weight_offset=0.0,
         eps=1e-6,
         round_before_rope=False,
+        batch_invariant=False,
     )
     with kernel_override("attention", "gqa_prologue", "composite"):
         with kernel_override("layernorm", "qk_rmsnorm", "triton"):
@@ -684,7 +685,12 @@ def test_default_fused_prologue_ignores_unused_composite_norm(build_peer):
     from tokenspeed_kernel.ops.attention.prologue import HeadNorm
 
     build_peer.executor.model_module[0].qk_norm = HeadNorm(
-        torch.ones(64), torch.ones(64), 0.0, 1e-6, round_before_rope=False
+        torch.ones(64),
+        torch.ones(64),
+        0.0,
+        1e-6,
+        round_before_rope=False,
+        batch_invariant=False,
     )
     first = build_peer(None)
     with kernel_override("layernorm", "qk_rmsnorm", "unused"):

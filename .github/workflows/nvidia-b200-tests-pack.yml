@@ -1,0 +1,169 @@
+name: NVIDIA B200 Tests Pack
+
+# Called by NVIDIA B200 Tests once per pack of unit tests. A pack runs on
+# GB200, borrows a spare GB300 node when GB200 has no capacity, and falls back
+# to the B200 runners (or the GB200 queue) when neither has capacity.
+
+on:
+  workflow_call:
+    inputs:
+      name:
+        type: string
+        required: true
+      tasks:
+        type: string
+        required: true
+      try_gb200:
+        type: boolean
+        required: true
+      try_gb300:
+        type: boolean
+        required: true
+      try_b200:
+        type: boolean
+        required: true
+      b200_matrix:
+        type: string
+        required: true
+      b200_runner_label:
+        type: string
+        required: true
+      install_tokenspeed_mla_from_source:
+        type: string
+        required: true
+
+    secrets:
+      HF_TOKEN:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  primary:
+    name: gb200
+    if: |
+      (inputs.try_gb200 || (!inputs.try_gb300 && !inputs.try_b200)) &&
+      (github.repository == 'lightseekorg/tokenspeed' || github.repository == vars.TOKENSPEED_CI_REPOSITORY) &&
+      (github.event_name != 'pull_request' || (github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository))
+    runs-on: slurm-dispatch
+    timeout-minutes: 720
+    outputs:
+      availability: ${{ steps.pack.outputs.availability }}
+    steps:
+      - name: Checkout dispatcher
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Run pack
+        id: pack
+        uses: ./.github/actions/run-slurm-pack
+        with:
+          name: ${{ inputs.name }}
+          tasks: ${{ inputs.tasks }}
+          mode: ${{ (inputs.try_gb300 || inputs.try_b200) && 'gb200-idle' || 'gb200-queue' }}
+          install-tokenspeed-mla-from-source: ${{ inputs.install_tokenspeed_mla_from_source }}
+
+  borrow:
+    name: gb300
+    needs: primary
+    if: |
+      !cancelled() && inputs.try_gb300 &&
+      (needs.primary.result == 'skipped' ||
+       (needs.primary.result == 'success' && needs.primary.outputs.availability == 'unavailable')) &&
+      (github.repository == 'lightseekorg/tokenspeed' || github.repository == vars.TOKENSPEED_CI_REPOSITORY) &&
+      (github.event_name != 'pull_request' || (github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository))
+    runs-on: slurm-dispatch-gb300
+    timeout-minutes: 720
+    outputs:
+      availability: ${{ steps.pack.outputs.availability }}
+    steps:
+      - name: Checkout dispatcher
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Run pack
+        id: pack
+        uses: ./.github/actions/run-slurm-pack
+        with:
+          name: ${{ inputs.name }}
+          tasks: ${{ inputs.tasks }}
+          mode: gb300-spare
+          install-tokenspeed-mla-from-source: ${{ inputs.install_tokenspeed_mla_from_source }}
+
+  b200:
+    name: b200 / ${{ matrix.name }} (${{ matrix.runner }})
+    needs: [primary, borrow]
+    if: >-
+      !cancelled() && inputs.try_b200 &&
+      (needs.primary.result == 'skipped' ||
+       (needs.primary.result == 'success' && needs.primary.outputs.availability == 'unavailable')) &&
+      (needs.borrow.result == 'skipped' ||
+       (needs.borrow.result == 'success' && needs.borrow.outputs.availability == 'unavailable'))
+    # ARC schedules each task's GPU request; Slurm pack boundaries must not
+    # hold otherwise available B200 runners behind another pack.
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(inputs.b200_matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ (matrix.name == 'ut-tokenspeed-kernel' || startsWith(matrix.name, 'ut-tokenspeed-kernel-part-')) && 90 || 60 }}
+    continue-on-error: ${{ matrix.optional }}
+    steps:
+      - name: Checkout CI actions
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/actions
+          persist-credentials: false
+
+      - name: Run task
+        uses: ./.github/actions/run-arc
+        with:
+          name: ${{ matrix.name }}
+          config: ${{ matrix.config }}
+          runner: ${{ matrix.runner }}
+          type: ${{ matrix.type }}
+          workflow-stage: ${{ matrix.workflow_stage }}
+          changed-paths: ${{ matrix.changed_paths }}
+          install-tokenspeed-mla-from-source: ${{ inputs.install_tokenspeed_mla_from_source }}
+          b200-runner-label: ${{ inputs.b200_runner_label }}
+          hf-token: ${{ secrets.HF_TOKEN }}
+
+  queued:
+    name: gb200 queue
+    needs: [primary, borrow, b200]
+    # Only explicit admission misses may fall back. Execution failures remain final.
+    if: |
+      !cancelled() && (inputs.try_gb300 || inputs.try_b200) &&
+      (needs.primary.result == 'skipped' ||
+       (needs.primary.result == 'success' && needs.primary.outputs.availability == 'unavailable')) &&
+      (needs.borrow.result == 'skipped' ||
+       (needs.borrow.result == 'success' && needs.borrow.outputs.availability == 'unavailable')) &&
+      needs.b200.result == 'skipped' &&
+      (github.repository == 'lightseekorg/tokenspeed' || github.repository == vars.TOKENSPEED_CI_REPOSITORY) &&
+      (github.event_name != 'pull_request' || (github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository))
+    runs-on: slurm-dispatch
+    timeout-minutes: 720
+    outputs:
+      availability: ${{ steps.pack.outputs.availability }}
+    steps:
+      - name: Checkout dispatcher
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Run pack
+        id: pack
+        uses: ./.github/actions/run-slurm-pack
+        with:
+          name: ${{ inputs.name }}
+          tasks: ${{ inputs.tasks }}
+          mode: gb200-queue
+          install-tokenspeed-mla-from-source: ${{ inputs.install_tokenspeed_mla_from_source }}

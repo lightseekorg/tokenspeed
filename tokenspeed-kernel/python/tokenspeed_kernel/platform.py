@@ -46,6 +46,8 @@ __all__ = [
     "current_platform",
     "max_active_ctas",
     "prepare_cuda_toolkit_env",
+    "prepare_worker_cpu_affinity",
+    "stage_host_tensor_for_copy",
 ]
 
 
@@ -413,6 +415,37 @@ class Platform:
 def current_platform() -> PlatformInfo:
     """Get current platform."""
     return Platform.get()
+
+
+def stage_host_tensor_for_copy(
+    tensor: torch.Tensor, device: torch.device
+) -> torch.Tensor:
+    """Stage a pageable host tensor in pinned memory before a copy to a GPU.
+
+    HIP pins a pageable source for each copy above 64 KiB (1 MiB in ROCm 7.2),
+    about 2 ms per copy. On AMD this copies the tensor into a pinned buffer
+    that PyTorch's caching host allocator reuses.
+
+    Args:
+        tensor: Source of the upcoming copy.
+        device: Destination device of the upcoming copy.
+
+    Returns:
+        A pinned CPU copy of `tensor` on AMD when `tensor` is a pageable CPU
+        tensor and `device` is not the CPU; otherwise `tensor` unchanged.
+    """
+    if (
+        tensor.device.type != "cpu"
+        or device.type == "cpu"
+        or tensor.is_pinned()
+        or not current_platform().is_amd
+    ):
+        return tensor
+    staged = torch.empty(
+        tensor.shape, dtype=tensor.dtype, device="cpu", pin_memory=True
+    )
+    staged.copy_(tensor)
+    return staged
 
 
 @cache
@@ -784,8 +817,10 @@ def _detect_rocm_interconnect() -> InterconnectInfo | None:
         return None
 
 
-def _detect_cuda_numa_cpu_affinity() -> tuple[tuple[int, ...], ...]:
-    """Return NUMA-local CPU IDs per visible CUDA device using NVML."""
+def _detect_cuda_numa_cpu_affinity(
+    device_ids: tuple[int, ...] | None = None,
+) -> tuple[tuple[int, ...], ...]:
+    """Return NVML CPU masks in requested visible-ordinal order (all by default)."""
     nvml_initialized = False
     try:
         import pynvml
@@ -803,23 +838,33 @@ def _detect_cuda_numa_cpu_affinity() -> tuple[tuple[int, ...], ...]:
             return ()
 
         affinities: list[tuple[int, ...]] = []
-        for device_id in range(device_count):
-            props = torch.cuda.get_device_properties(device_id)
-            pci_bus_id = (
-                f"{props.pci_domain_id:08X}:{props.pci_bus_id:02X}:"
-                f"{props.pci_device_id:02X}.0"
-            )
-            handle = pynvml.nvmlDeviceGetHandleByPciBusId(pci_bus_id)
-            masks = pynvml.nvmlDeviceGetCpuAffinity(
-                handle, math.ceil(cpu_count / c_ulong_bits)
-            )
-            affinities.append(
-                tuple(
-                    cpu
-                    for cpu in range(cpu_count)
-                    if masks[cpu // c_ulong_bits] & (1 << (cpu % c_ulong_bits))
+        visible_ids = range(device_count) if device_ids is None else device_ids
+        for device_id in visible_ids:
+            if not 0 <= device_id < device_count:
+                affinities.append(())
+                continue
+            try:
+                props = torch.cuda.get_device_properties(device_id)
+                pci_bus_id = (
+                    f"{props.pci_domain_id:08X}:{props.pci_bus_id:02X}:"
+                    f"{props.pci_device_id:02X}.0"
                 )
-            )
+                handle = pynvml.nvmlDeviceGetHandleByPciBusId(pci_bus_id)
+                masks = pynvml.nvmlDeviceGetCpuAffinity(
+                    handle, math.ceil(cpu_count / c_ulong_bits)
+                )
+                affinities.append(
+                    tuple(
+                        cpu
+                        for cpu in range(cpu_count)
+                        if masks[cpu // c_ulong_bits] & (1 << (cpu % c_ulong_bits))
+                    )
+                )
+            except Exception as exc:
+                logger.warning(
+                    f"Cannot read CPU affinity for visible GPU {device_id}: {exc}"
+                )
+                affinities.append(())
     except Exception as e:
         logger.warning(f"NVML failed to query NUMA affinity: {e!s}")
         return ()
@@ -958,10 +1003,15 @@ def _hip_host_get_device_pointer(host_ptr: int) -> int:
 
 
 def prepare_npu_worker_cpu_affinity(
-    device_ids: tuple[int, ...], reserve_percent: int
+    device_ids: tuple[int, ...],
+    reserve_percent: int,
+    *,
+    topology_path: str | None,
 ) -> Callable[[int], contextlib.AbstractContextManager[None]]:
     """Plan CPU masks for the given visible NPU IDs and reserve percentage.
 
+    Pass None for automatic placement or a path to exact CPU lists keyed by
+    visible NPU ID. A blank path also selects automatic placement.
     The returned callable takes a device ID and binds CPUs for one spawn.
 
     Import the NPU backend only for the NPU launcher; CUDA/ROCm keep their
@@ -969,4 +1019,29 @@ def prepare_npu_worker_cpu_affinity(
     """
     from tokenspeed_kernel_npu.cpu_affinity import prepare_worker_cpu_affinity
 
-    return prepare_worker_cpu_affinity(device_ids, reserve_percent)
+    return prepare_worker_cpu_affinity(
+        device_ids, reserve_percent, topology_path=topology_path
+    )
+
+
+def prepare_worker_cpu_affinity(
+    device: str,
+    device_ids: tuple[int, ...],
+    *,
+    stop_requested: Callable[[], bool] | None = None,
+) -> Callable[[int], contextlib.AbstractContextManager[None]] | None:
+    """Return a spawn context factory for the local visible device IDs, or None to inherit.
+
+    A shutdown request interrupts the NVIDIA topology probe before rank creation.
+    """
+    if device == "npu":
+        from tokenspeed_kernel_npu.cpu_affinity import prepare_worker_affinity_from_env
+
+        return prepare_worker_affinity_from_env(device_ids)
+    if device == "cuda" and torch.version.cuda and not torch.version.hip:
+        from tokenspeed_kernel._nvidia_worker_affinity import (
+            prepare_nvidia_worker_affinity,
+        )
+
+        return prepare_nvidia_worker_affinity(device_ids, stop_requested=stop_requested)
+    return None

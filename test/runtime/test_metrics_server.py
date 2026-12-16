@@ -43,7 +43,7 @@ from tokenspeed.runtime.utils.common import launch_metrics_server
 from tokenspeed.runtime.utils.network import get_free_port
 
 
-def _write_sample_counter(multiproc_dir: str) -> None:
+def _write_sample_counter(multiproc_dir: str, placement: str) -> None:
     """Write one sample into the multiproc dir from a fresh process.
 
     prometheus_client picks multiprocess (mmap-file) mode only when
@@ -51,8 +51,13 @@ def _write_sample_counter(multiproc_dir: str) -> None:
     child guarantees regardless of what this test process already imported.
     """
     import os
+    from pathlib import Path
 
-    os.environ["PROMETHEUS_MULTIPROC_DIR"] = multiproc_dir
+    directory = Path(multiproc_dir)
+    if placement == "rust":
+        directory = directory / "rust" / f"{os.getpid()}-0"
+        directory.mkdir(parents=True)
+    os.environ["PROMETHEUS_MULTIPROC_DIR"] = str(directory)
     from prometheus_client import Counter
 
     Counter("tokenspeed_metrics_server_probe", "probe counter").inc(7)
@@ -68,10 +73,13 @@ def _wait_started(server, timeout: float = 10.0) -> None:
 @pytest.fixture
 def sample_multiproc_dir(tmp_path, monkeypatch):
     ctx = mp.get_context("spawn")
-    proc = ctx.Process(target=_write_sample_counter, args=(str(tmp_path),))
-    proc.start()
-    proc.join()
-    assert proc.exitcode == 0
+    for placement in ("root", "rust"):
+        proc = ctx.Process(
+            target=_write_sample_counter, args=(str(tmp_path), placement)
+        )
+        proc.start()
+        proc.join()
+        assert proc.exitcode == 0
     monkeypatch.setenv("PROMETHEUS_MULTIPROC_DIR", str(tmp_path))
     return tmp_path
 
@@ -96,7 +104,7 @@ def test_metrics_endpoint_serves_aggregated_metrics(sample_multiproc_dir):
             ) as resp:
                 assert resp.status == 200
                 body = resp.read().decode()
-            assert "tokenspeed_metrics_server_probe_total 7.0" in body
+            assert "tokenspeed_metrics_server_probe_total 14.0" in body
     finally:
         server.should_exit = True
 

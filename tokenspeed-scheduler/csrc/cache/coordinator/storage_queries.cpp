@@ -30,7 +30,6 @@
 #include <utility>
 #include <vector>
 
-#include "cache/tier/peer.h"
 #include "utils.h"
 
 namespace tokenspeed {
@@ -159,7 +158,8 @@ StorageQuery StorageQueries::MissingStorageKeys(const PromptPrefix& prompt, std:
     std::unordered_set<CacheKey, CacheKeyHash> possible;
     for (const std::size_t i : store_.MatchOrder()) {
         const auto per_prefix = store_.BlocksPerBoundary(static_cast<std::int32_t>(i));
-        const auto end = static_cast<std::size_t>(prompt.max_tokens / store_.PrefixGranularity() * per_prefix);
+        const auto end = static_cast<std::size_t>(prompt.max_tokens / store_.PrefixGranularity()) *
+                         static_cast<std::size_t>(per_prefix);
         for (std::size_t j = 0; j < end; ++j) possible.insert((*local.group_keys)[i][j]);
         for (const auto& candidate : candidates) {
             if (candidate.tail_tokens > 0) {
@@ -383,12 +383,13 @@ PrefixProber::PrefixListing StorageQueries::ListWithDisk(const PromptPrefix& pro
         };
         for (const auto& [pool, tier] : tiers) {
             if (pool == nullptr || (device_part && tier != CacheTier::kDevice)) continue;
-            if (const auto location = group.Index().LocationOf(*pool, key)) {
+            if (const auto* block = group.Index().PeekBlock(*pool, key)) {
                 out.pages.push_back(PrefixProber::ListedPage{
                     .key = key,
                     .slot = state ? kPeerStateSlot : logical_block,
                     .tier = tier,
-                    .block_id = pool->ResolveCacheBlockId(group.Id(), *location),
+                    .block_id = pool->ResolveCacheBlockId(group.Id(), block->Location()),
+                    .slot_gen = tier == CacheTier::kDisk ? block->Generation() : 0,
                 });
                 return;
             }

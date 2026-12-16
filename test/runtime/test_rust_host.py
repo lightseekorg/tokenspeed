@@ -33,7 +33,9 @@ import stat
 import sys
 import textwrap
 import threading
+import time
 from contextlib import nullcontext
+from pathlib import Path
 
 import msgspec
 import pytest
@@ -339,6 +341,7 @@ def _patch_bootstrap(monkeypatch, *, cache_groups, scheduler_cls=None):
         draft_expert_rebalance=None,
         requires_forward_coordination=False,
         spec_num_steps=0,
+        replay_retirement_enabled=False,
         cache_state_group_ids=(),
         uses_eager_grammar=False,
         host_cache_block_bytes=0,
@@ -852,6 +855,85 @@ def test_spawned_host_inherits_start_context_environment(
         proc.join(timeout=10)
 
 
+@pytest.mark.parametrize(
+    "role,mib,global_mode,per_size,env,set_default",
+    [
+        ("decode", 512, "always [madvise] never", "[inherit]", {}, True),
+        ("prefill", 512, "[never]", "[always]", {}, True),
+        ("null", 512, "[madvise]", "[inherit]", {}, True),
+        ("encode", 512, "[always]", "[inherit]", {}, True),
+        ("decode", 1024, "[never]", "[madvise]", {}, True),
+        ("decode", 512, "[always]", None, {}, True),
+        ("decode", 512, "[always]", "always inherit madvise [never]", {}, False),
+        ("decode", 512, "[never]", "[inherit]", {}, False),
+        ("decode", 512, "[never]", None, {}, False),
+        ("decode", 2, "[always]", "[inherit]", {}, False),
+        ("decode", None, "[always]", None, {}, False),
+        ("decode", 512, None, "[inherit]", {}, False),
+        ("decode", 512, "[always]", "unreadable policy", {}, False),
+        ("decode", 512, "[always]", None, {"MIMALLOC_ALLOW_THP": "1"}, False),
+        ("prefill", 512, "[always]", None, {"mimalloc_allow_thp": "2"}, False),
+    ],
+)
+def test_host_thp_policy(
+    tmp_path, monkeypatch, role, mib, global_mode, per_size, env, set_default
+):
+    """Verify the host launcher's transparent huge page (THP) allocator default.
+
+    Covers per-size and global THP policy precedence, malformed or missing
+    sysfs data, rank roles, and explicit environment overrides.
+    """
+
+    def parent_options():
+        """Return parent THP allocator overrides, matched case-insensitively."""
+        return {
+            k: v for k, v in os.environ.items() if k.upper() == "MIMALLOC_ALLOW_THP"
+        }
+
+    for key in parent_options():
+        monkeypatch.delenv(key)
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+
+    monkeypatch.setattr("tokenspeed.runtime.engine.rust_host._THP_ROOT", tmp_path)
+    if mib is not None:
+        (tmp_path / "hpage_pmd_size").write_text(f"{mib << 20}\n")
+    if global_mode is not None:
+        (tmp_path / "enabled").write_text(global_mode)
+    if per_size is not None:
+        directory = tmp_path / f"hugepages-{mib * 1024}kB"
+        directory.mkdir()
+        (directory / "enabled").write_text(per_size)
+
+    binary = _fake_host(
+        tmp_path,
+        """
+        import os
+        connection.recv_bytes()
+        thp = {k: v for k, v in os.environ.items() if k.upper() == "MIMALLOC_ALLOW_THP"}
+        connection.send({"status": "ready", "thp": thp})
+        time.sleep(600)
+        """,
+    )
+    args = ServerArgs(
+        model="x",
+        disaggregation_mode=role,
+        disaggregation_transfer_backend="mooncake",
+    )
+    args.mapping.rank = 0
+    proc, reader = start_rust_host(
+        binary, args, PortArgs.init_new(args), nullcontext(), None, False
+    )
+    try:
+        (ready,) = receive_ready_messages([reader], [proc])
+        assert ready["thp"] == ({"MIMALLOC_ALLOW_THP": "0"} if set_default else env)
+        assert parent_options() == env
+    finally:
+        reader.close()
+        proc.terminate()
+        proc.join(timeout=10)
+
+
 def test_a_host_that_dies_before_ready_fails_the_launch(tmp_path):
     binary = _fake_host(tmp_path, "connection.recv()\nsys.exit(3)\n")
     proc, reader = start_rust_host(binary, *_rank_args(0), nullcontext(), None, False)
@@ -859,6 +941,94 @@ def test_a_host_that_dies_before_ready_fails_the_launch(tmp_path):
         receive_ready_messages([reader], [proc])
     proc.join(timeout=10)
     assert proc.exitcode == 3
+
+
+@pytest.mark.parametrize("completion", ["join", "exitcode"])
+def test_confirmed_host_exit_retires_live_gauges_and_keeps_counters(
+    tmp_path, monkeypatch, completion
+):
+    metrics = tmp_path / "metrics"
+    metrics.mkdir()
+    monkeypatch.setenv("PROMETHEUS_MULTIPROC_DIR", str(metrics))
+    binary = _fake_host(
+        tmp_path,
+        """
+        import os
+        from pathlib import Path
+        connection.recv()
+        leaf = Path(os.environ['PROMETHEUS_MULTIPROC_DIR']) / 'rust' / f'{os.getpid()}-0'
+        leaf.mkdir(parents=True)
+        os.environ['PROMETHEUS_MULTIPROC_DIR'] = str(leaf)
+        from prometheus_client import Counter, Gauge
+        Counter('host_lifetime_probe', 'Lifetime counter').inc(4)
+        Gauge('host_live_probe', 'Live gauge', multiprocess_mode='livemax').set(7)
+        connection.send({'status': 'ready', 'leaf': str(leaf)})
+        connection.recv()
+        """,
+    )
+    proc, reader = start_rust_host(binary, *_rank_args(0), nullcontext(), None, False)
+    try:
+        ready = reader.recv()
+        leaf = Path(ready["leaf"])
+        gauge = leaf / f"gauge_livemax_{proc.pid}.db"
+        counter = leaf / f"counter_{proc.pid}.db"
+        assert gauge.exists() and counter.exists()
+        proc.join(timeout=0)
+        assert proc.is_alive() and gauge.exists()
+        # Cleanup belongs to the captured child directory, not a later parent
+        # environment change or the moment terminate/kill sends a signal.
+        other = tmp_path / "another-launch"
+        other.mkdir()
+        monkeypatch.setenv("PROMETHEUS_MULTIPROC_DIR", str(other))
+        if completion == "join":
+            reader.send("exit")
+            proc.join(timeout=10)
+            assert proc.exitcode == 0
+        else:
+            proc.kill()
+            deadline = time.monotonic() + 10
+            while proc.is_alive():
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+            # is_alive is also called from a signal handler; it must not do I/O.
+            assert gauge.exists()
+            assert proc.exitcode == -signal.SIGKILL
+        assert not gauge.exists()
+        assert counter.exists()
+        proc.join(timeout=0)
+        assert counter.exists()
+    finally:
+        reader.close()
+        proc.kill()
+        proc.join(timeout=10)
+
+
+def test_a_failed_host_spawn_reaps_and_cleans_its_live_gauges(tmp_path, monkeypatch):
+    metrics = tmp_path / "metrics"
+    metrics.mkdir()
+    monkeypatch.setenv("PROMETHEUS_MULTIPROC_DIR", str(metrics))
+    binary = _fake_host(
+        tmp_path,
+        """
+        import os
+        from pathlib import Path
+        leaf = Path(os.environ['PROMETHEUS_MULTIPROC_DIR']) / 'rust' / f'{os.getpid()}-0'
+        leaf.mkdir(parents=True)
+        os.environ['PROMETHEUS_MULTIPROC_DIR'] = str(leaf)
+        from prometheus_client import Counter, Gauge
+        Counter('early_host_lifetime', 'Lifetime counter').inc(2)
+        Gauge('early_host_live', 'Live gauge', multiprocess_mode='livemax').set(3)
+        connection.close()
+        """,
+    )
+    args, ports = _rank_args(0)
+    # Exceed the pipe buffer so a host closing it before reading cannot look
+    # like a completed bootstrap send. All process and metric I/O is real.
+    args.model = "x" * (4 << 20)
+    with pytest.raises((BrokenPipeError, ConnectionResetError)):
+        start_rust_host(binary, args, ports, nullcontext(), None, False)
+    assert list((metrics / "rust").glob("*/counter_*.db"))
+    assert not list((metrics / "rust").glob("*/gauge_livemax_*.db"))
 
 
 def test_request_length_limits_reserve_the_first_decode_window():
@@ -1322,7 +1492,7 @@ def test_a_data_parallel_forward_carries_every_ranks_batch(executor):
 
     pending = plane.execute(
         _plan_with_one_request("r1"),
-        ([3, 0], [1, 0], [1, 0], False),
+        ([3, 0], [1, 0], [1, 0], [], False),
         None,
         None,
         (None, 0),
@@ -1331,6 +1501,7 @@ def test_a_data_parallel_forward_carries_every_ranks_batch(executor):
 
     assert plane.complete(pending)[0] == [100]
     (metadata,) = executor.dp_metadata
+    assert not metadata.prompt_logprob_ranks
     assert metadata.global_num_tokens == [3, 0]
     assert metadata.global_forward_mode == [
         int(ForwardMode.EXTEND),
@@ -1348,7 +1519,7 @@ def test_an_idle_data_parallel_rank_runs_an_idle_forward(executor):
     assert (
         plane.execute(
             _plan_with_one_request("r1"),
-            ([0, 6], [0, 2], [0, 0], True),
+            ([0, 6], [0, 2], [0, 0], [], True),
             None,
             None,
             None,
@@ -1362,6 +1533,13 @@ def test_an_idle_data_parallel_rank_runs_an_idle_forward(executor):
     assert metadata.need_idle_forward
     assert metadata.global_num_decodes == [0, 2]
     assert metadata.all_decode_or_idle
+
+
+def test_frozen_rank_joins_prompt_scoring_for_an_active_peer(executor):
+    plane = _data_plane(DeviceHandle(executor, fence_l2_transfers_before_forward=False))
+    plane.idle_forward(([0, 6], [0, 1], [0, 1], [1]))
+    (metadata,) = executor.idle_forwards
+    assert metadata.prompt_logprob_ranks == {1}
 
 
 def test_a_plan_without_a_batch_runs_no_forward(executor):

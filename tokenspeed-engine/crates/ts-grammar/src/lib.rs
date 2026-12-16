@@ -281,9 +281,10 @@ impl Matcher {
         row: i32,
     ) -> Result<(), Error> {
         match &mut self.0 {
-            Kind::Grammar(matcher, Some(guard)) => {
+            // SAFETY: the caller's contract.
+            Kind::Grammar(matcher, Some(guard)) => unsafe {
                 guard.fill_bitmask(matcher.pin_mut(), data, rows, width, row)
-            }
+            },
             Kind::Grammar(matcher, None) => Ok(ffi::matcher_fill_bitmask(
                 matcher.pin_mut(),
                 data,
@@ -325,7 +326,17 @@ impl Matcher {
             )?);
         }
         // xgrammar's walk cannot consult a guard or a budget.
-        json_guard::traverse_draft_tree(self, next_node, next_sibling, draft_tokens, bitmask, width)
+        // SAFETY: the caller's contract.
+        unsafe {
+            json_guard::traverse_draft_tree(
+                self,
+                next_node,
+                next_sibling,
+                draft_tokens,
+                bitmask,
+                width,
+            )
+        }
     }
 
     /// Undo the last `num_tokens` accepted tokens.

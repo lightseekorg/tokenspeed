@@ -21,9 +21,9 @@
 // The TRT-LLM-gen block-scaled batched expert GEMM on its own: NVFP4 or MXFP8
 // weights and activations, BF16 output, no fused activation. Rows arrive
 // grouped by expert and padded to the token tile, described by the
-// dynamic-batch metadata the MoE routing writes; NVFP4 rows take an FP32
-// per-row output scale. Configs that split K are never chosen, so every
-// element sums its K blocks in one order whatever the tile.
+// dynamic-batch metadata the MoE routing writes. NVFP4 uses per-expert
+// output scales and optionally per-row FP32 scales. Configs that split K are
+// never chosen, so every element sums its K blocks in one order whatever the tile.
 #include <map>
 #include <memory>
 #include <tuple>
@@ -44,11 +44,19 @@ namespace btg = batchedGemm::trtllm::gen;
 using tensorrt_llm::kernels::TrtllmGenBatchedGemmRunner;
 using tensorrt_llm::kernels::TrtllmGenBatchedGemmRunnerOptions;
 
-TrtllmGenBatchedGemmRunner& runner(bool nvfp4, int64_t tile) {
-  static std::map<std::tuple<bool, int64_t>, std::unique_ptr<TrtllmGenBatchedGemmRunner>> cache;
-  auto& slot = cache[{nvfp4, tile}];
+// Matches BlockScaleMode at the Python/TVM boundary.
+enum BlockScaleMode : int64_t { kMxfp8 = 0, kNvfp4PerToken = 1, kNvfp4PerExpert = 2 };
+
+TrtllmGenBatchedGemmRunner& runner(int64_t mode, int64_t tile) {
+  TVM_FFI_ICHECK(mode == kMxfp8 || mode == kNvfp4PerToken || mode == kNvfp4PerExpert);
+  bool const per_token = mode == kNvfp4PerToken;
+  int device;
+  TVM_FFI_ICHECK(cudaGetDevice(&device) == cudaSuccess);
+  using RunnerKey = std::tuple<int, int64_t, int64_t>;
+  static thread_local std::map<RunnerKey, std::unique_ptr<TrtllmGenBatchedGemmRunner>> cache;
+  auto& slot = cache[{device, mode, tile}];
   if (!slot) {
-    btg::Dtype const dtype = nvfp4 ? btg::Dtype::E2m1 : btg::Dtype::MxE4m3;
+    btg::Dtype const dtype = mode == kMxfp8 ? btg::Dtype::MxE4m3 : btg::Dtype::E2m1;
     // Weights are the MMA's A side (transposed output), as in the MoE GEMMs.
     TrtllmGenBatchedGemmRunnerOptions const options{
         .dtypeA = dtype,
@@ -63,8 +71,8 @@ TrtllmGenBatchedGemmRunner& runner(bool nvfp4, int64_t tile) {
         .epilogueTileM = 128,
         .useShuffledMatrix = true,
         .weightLayout = batchedGemm::gemm::MatrixLayout::MajorK,
-        .usePerTokenScaling = nvfp4,
-        .perTokenSfDtype = nvfp4 ? btg::Dtype::Fp32 : btg::Dtype::Void};
+        .usePerTokenScaling = per_token,
+        .perTokenSfDtype = per_token ? btg::Dtype::Fp32 : btg::Dtype::Void};
     slot = std::make_unique<TrtllmGenBatchedGemmRunner>(options);
   }
   return *slot;
@@ -82,60 +90,74 @@ int32_t max_ctas(int64_t tokens, int64_t top_k, int64_t experts, int64_t tile) {
 // [experts, n, k] weights that does not split K and reads the scale layouts
 // the callers write: activations in 8x4 or 128x4 tiles, weights in 128x4
 // tiles (block_scale_interleave).
-int64_t block_scaled_bmm_config(bool nvfp4, int64_t tile, int64_t n, int64_t k, int64_t experts,
-                                int64_t tokens, int64_t top_k) {
+int64_t block_scaled_bmm_config(int64_t mode, int64_t tile, int64_t n, int64_t k,
+                                int64_t experts, int64_t tokens, int64_t top_k) {
   using btg::SfLayout;
   auto const& configs = batchedGemm::batchedGemm::BatchedGemmInterface().getBatchedGemmConfigs();
   for (int64_t config :
-       runner(nvfp4, tile).getValidConfigIndices(tokens, n, k, {}, tokens, experts,
-                                                 max_ctas(tokens, top_k, experts, tile))) {
+       runner(mode, tile).getValidConfigIndices(tokens, n, k, {}, tokens, experts,
+                                                            max_ctas(tokens, top_k, experts, tile))) {
     auto const& options = configs[config].mOptions;
     if (options.mNumSlicesForSplitK == 1 && options.mSfLayoutA == SfLayout::R128c4 &&
-        (options.mSfLayoutB == SfLayout::R8c4 || options.mSfLayoutB == SfLayout::R128c4)) {
+        (options.mSfLayoutB == SfLayout::R128c4 ||
+         (options.mSfLayoutB == SfLayout::R8c4 && mode != kNvfp4PerExpert))) {
       return config;
     }
   }
-  TVM_FFI_ICHECK(false) << "no TRT-LLM-gen batched GEMM config without split-K and with "
-                           "8x4 or 128x4 activation and 128x4 weight scales";
+  TVM_FFI_ICHECK(false) << "no unsplit TRT-LLM-gen batched GEMM config for the requested scale layouts";
   return -1;
 }
 
 // The activation scale-factor layout of a config: 1 8x4, 3 128x4.
-int64_t block_scaled_bmm_sf_layout(bool nvfp4, int64_t tile, int64_t config) {
-  return static_cast<int64_t>(runner(nvfp4, tile).getSfLayoutB(static_cast<int32_t>(config)));
+int64_t block_scaled_bmm_sf_layout(int64_t mode, int64_t tile, int64_t config) {
+  return static_cast<int64_t>(runner(mode, tile).getSfLayoutB(static_cast<int32_t>(config)));
 }
 
-int64_t block_scaled_bmm_workspace(bool nvfp4, int64_t tile, int64_t n, int64_t k,
+int64_t block_scaled_bmm_workspace(int64_t mode, int64_t tile, int64_t n, int64_t k,
                                    int64_t experts, int64_t tokens, int64_t top_k,
                                    int64_t config) {
-  return static_cast<int64_t>(runner(nvfp4, tile).getWorkspaceSizeInBytes(
+  return static_cast<int64_t>(runner(mode, tile).getWorkspaceSizeInBytes(
       tokens, n, k, {}, tokens, experts, max_ctas(tokens, top_k, experts, tile),
       static_cast<int32_t>(config)));
 }
 
 void block_scaled_bmm(TensorView x, TensorView x_scale, TensorView w, TensorView w_scale,
-                      Optional<TensorView> row_scale, TensorView ones, TensorView out,
+                      Optional<TensorView> row_scale, TensorView expert_scale, TensorView out,
                       TensorView num_ctas, TensorView num_padded, TensorView cta_expert,
-                      TensorView cta_limit, TensorView workspace, bool nvfp4, int64_t tile,
+                      TensorView cta_limit, TensorView workspace, int64_t mode, int64_t tile,
                       int64_t tokens, int64_t top_k, int64_t config, bool enable_pdl) {
-  int64_t const experts = w.size(0), n = w.size(1);
-  int64_t const k = nvfp4 ? 2 * w.size(2) : w.size(2);
   TVM_FFI_ICHECK_EQ(w.ndim(), 3);
+  int64_t const experts = w.size(0), n = w.size(1);
+  int64_t const k = mode == kMxfp8 ? w.size(2) : 2 * w.size(2);
   TVM_FFI_ICHECK_EQ(out.ndim(), 2);
   TVM_FFI_ICHECK_EQ(out.size(1), n);
   TVM_FFI_ICHECK_EQ(out.dtype(), dl_bfloat16);
   TVM_FFI_ICHECK_EQ(x.size(0), out.size(0));
-  TVM_FFI_ICHECK_EQ(ones.numel(), experts);
-  TVM_FFI_ICHECK_EQ(ones.dtype(), dl_float32);
-  TVM_FFI_ICHECK_EQ(row_scale.has_value(), nvfp4) << "NVFP4 rows need, MXFP8 rows refuse, a row scale";
+  TVM_FFI_ICHECK_EQ(expert_scale.numel(), experts);
+  TVM_FFI_ICHECK_EQ(expert_scale.dtype(), dl_float32);
+  TVM_FFI_ICHECK_EQ(row_scale.has_value(), mode == kNvfp4PerToken) << "row scale does not match the selected NVFP4 mode";
   for (TensorView metadata : {num_ctas, num_padded, cta_expert, cta_limit})
     TVM_FFI_ICHECK_EQ(metadata.dtype(), dl_int32);
+  if (mode == kNvfp4PerExpert) {
+    // The CuTe FC1 writes packed E2M1 and R128c4 block scales. The caller
+    // has selected a matching config and allocated its scratch from the plan.
+    TVM_FFI_ICHECK_EQ(x.dtype(), dl_uint8);
+    TVM_FFI_ICHECK_EQ(w.dtype(), dl_uint8);
+    TVM_FFI_ICHECK(x_scale.dtype() == dl_uint8 || x_scale.dtype() == dl_float8_e4m3fn);
+    TVM_FFI_ICHECK(w_scale.dtype() == dl_uint8 || w_scale.dtype() == dl_float8_e4m3fn);
+    for (TensorView arg : {x, x_scale, w, w_scale, expert_scale, out, workspace,
+                           num_ctas, num_padded, cta_expert, cta_limit}) {
+      TVM_FFI_ICHECK(arg.IsContiguous());
+      TVM_FFI_ICHECK_EQ(arg.device().device_type, kDLCUDA);
+      TVM_FFI_ICHECK_EQ(arg.device().device_id, x.device().device_id);
+    }
+  }
   ffi::CUDADeviceGuard guard(x.device().device_id);
-  runner(nvfp4, tile).run(
+  runner(mode, tile).run(
       tokens, n, k, {}, tokens, experts, max_ctas(tokens, top_k, experts, tile), x.data_ptr(),
       x_scale.data_ptr(), w.data_ptr(), w_scale.data_ptr(),
       /* perTokensSfA */ row_scale.has_value() ? row_scale.value().data_ptr() : nullptr,
-      /* perTokensSfB */ nullptr, static_cast<float const*>(ones.data_ptr()),
+      /* perTokensSfB */ nullptr, static_cast<float const*>(expert_scale.data_ptr()),
       /* scaleGateC */ nullptr, /* bias */ nullptr, /* alpha */ nullptr, /* beta */ nullptr,
       /* clampLimit */ nullptr, out.data_ptr(), /* outSfC */ nullptr, /* routeMap */ nullptr,
       static_cast<int32_t const*>(num_padded.data_ptr()),

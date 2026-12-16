@@ -470,6 +470,9 @@ class DSATokenToKVPool(MLATokenToKVPool):
         write_mask: torch.Tensor | None,
         key_norm: LayerNorm,
         query: torch.Tensor,
+        query_weights: torch.Tensor | None = None,
+        weights_out: torch.Tensor | None = None,
+        softmax_scale: float | None = None,
         mla_rope: MLARopeSetKVBufferLaunch | None = None,
         mla_absorb: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -487,6 +490,13 @@ class DSATokenToKVPool(MLATokenToKVPool):
             write_mask: Optional bool ``[rows]`` ownership mask of the keys.
             key_norm: The LayerNorm the keys still need.
             query: ``[rows, heads, index_head_dim]`` BF16 index queries.
+            query_weights: Optional ``[rows, heads]`` head weights with unit
+                inner stride to fold with ``softmax_scale`` into
+                ``weights_out``.
+            weights_out: Optional contiguous BF16 or FP32 ``[rows, heads]``
+                output buffer for ``query_weights * softmax_scale``.
+            softmax_scale: Score scale folded into ``query_weights`` when
+                ``query_weights`` and ``weights_out`` are supplied.
             mla_rope: Optional NoPE MLA query assembly and latent write of the
                 same rows for the launch to make too
                 (``mla_rope_set_kv_buffer_args``).
@@ -516,6 +526,9 @@ class DSATokenToKVPool(MLATokenToKVPool):
             eps=key_norm.variance_epsilon,
             page_size=self.index_k_page_size,
             write_mask=write_mask,
+            query_weights=query_weights,
+            weights_out=weights_out,
+            softmax_scale=softmax_scale,
             mla_rope=mla_rope,
             mla_absorb=mla_absorb,
         )

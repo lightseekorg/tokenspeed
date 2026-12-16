@@ -59,7 +59,7 @@ mod tests_support;
 use std::{
     collections::HashMap,
     path::PathBuf,
-    sync::{Arc, Mutex, RwLock},
+    sync::{mpsc, Arc, Mutex, RwLock},
     time::Duration,
 };
 
@@ -136,6 +136,9 @@ pub enum StartError {
     /// Incomplete Decode Ready endpoint configuration.
     #[error("Decode Ready requires a control port and a pool key together")]
     ReadyConfig,
+    /// Decode cancellation needs a positive acknowledgment deadline.
+    #[error("Decode cancellation acknowledgment timeout must be positive")]
+    InvalidRetirementTimeout,
     /// The transfer engine failed.
     #[error(transparent)]
     Engine(#[from] ts_mooncake::Error),
@@ -191,12 +194,44 @@ struct Transport {
     // Registered host storage must outlive the native engines above.
     ready_nonces: Option<Arc<ready::NoncePool>>,
     ready_inbox: Option<Arc<ready::Inbox>>,
+    // Fields drop in declaration order. Wake shutdown waiters only after
+    // both engine owners and the socket runtime have finished destruction.
+    shutdown: Mutex<Vec<mpsc::Sender<()>>>,
 }
 
 struct CacheSender {
     engine: Arc<Engine>,
     /// The cache incarnation last addressed through each transport endpoint.
     sessions: HashMap<String, String>,
+}
+
+/// Stop partially started workers before a failed constructor returns.
+/// Declare this before the transport so its local owners drop before waiting.
+struct StartingPeer {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    completion: Option<mpsc::Receiver<()>>,
+}
+
+impl StartingPeer {
+    fn new(transport: &Transport) -> Self {
+        Self {
+            stop: Arc::default(),
+            completion: Some(transport.shutdown_completion()),
+        }
+    }
+
+    fn started(mut self) {
+        self.completion.take();
+    }
+}
+
+impl Drop for StartingPeer {
+    fn drop(&mut self) {
+        if let Some(completion) = self.completion.take() {
+            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let _ = completion.recv();
+        }
+    }
 }
 
 impl Transport {
@@ -268,7 +303,17 @@ impl Transport {
             sockets,
             ready_nonces,
             ready_inbox,
+            shutdown: Mutex::default(),
         }))
+    }
+
+    fn shutdown_completion(&self) -> mpsc::Receiver<()> {
+        let (done, completion) = mpsc::channel();
+        self.shutdown
+            .lock()
+            .expect("PD shutdown lock poisoned")
+            .push(done);
+        completion
     }
 
     /// The engine transfers run on.
@@ -345,63 +390,6 @@ impl Transport {
         Ok(())
     }
 
-    /// Whether deregistering the cache from an engine stops every peer
-    /// write through that engine's keys. An RDMA NIC checks each incoming
-    /// write against the destination's registration, and deregistration
-    /// returns only once the NIC no longer uses it (the kernel may unpin and
-    /// reuse the pages right after). Other transports are not known to fence
-    /// a remote writer this way. This relies on `ts_mooncake_unregister`
-    /// returning success only after it deregistered the range on every
-    /// device.
-    fn deregistration_fences_writes(&self) -> bool {
-        self.protocol == "rdma"
-    }
-
-    /// A new engine with the cache registered, not yet addressed by peers.
-    fn fresh_engine(&self) -> Result<Arc<Engine>, String> {
-        let engine = Engine::start(
-            self.library.clone(),
-            &self.local_ip,
-            &self.protocol,
-            &self.ib_device,
-        )
-        .map_err(|error| error.to_string())?;
-        for &(addr, length) in &self.regions {
-            engine
-                .register(addr, length)
-                .map_err(|error| error.to_string())?;
-        }
-        Ok(Arc::new(engine))
-    }
-
-    /// Run transfers on `engine` and tell peers its session from now on.
-    /// Returns the engines it replaced.
-    fn install_engine(&self, engine: Arc<Engine>) -> Vec<Arc<Engine>> {
-        let mut sender = self
-            .cache_sender
-            .lock()
-            .expect("the cache sender lock is poisoned");
-        tracing::info!(session = engine.session_id(), "a fresh transfer session");
-        let public = std::mem::replace(
-            &mut *self.engine.write().expect("the engine lock is poisoned"),
-            engine.clone(),
-        );
-        let private = std::mem::replace(&mut sender.engine, engine);
-        sender.sessions.clear();
-        if Arc::ptr_eq(&public, &private) {
-            vec![public]
-        } else {
-            vec![public, private]
-        }
-    }
-
-    /// Deregister the cache from `engines`, which [`Transport::install_engine`]
-    /// replaced. On success no peer write through their keys lands any more
-    /// where [`Transport::deregistration_fences_writes`].
-    fn deregister(&self, engines: &[Arc<Engine>]) -> Result<(), String> {
-        self.unregister_regions(engines, "revocation")
-    }
-
     fn unregister_regions(&self, engines: &[Arc<Engine>], stage: &str) -> Result<(), String> {
         let mut failed = 0;
         let mut errors = Vec::new();
@@ -452,7 +440,7 @@ impl Transport {
     /// Run one transfer's copies to `session`.
     fn write(&self, session: &str, copies: &[Copy]) -> Result<(), ts_mooncake::Error> {
         let engine = self.engine();
-        Self::write_on_engine(&engine, session, copies)
+        Self::write_on_engine(&engine, session, copies, || true)
     }
 
     /// Address one cache incarnation without retaining the native keys of
@@ -463,9 +451,10 @@ impl Transport {
         session: &str,
         cache_id: &str,
         copies: &[Copy],
+        may_submit: impl Fn() -> bool,
     ) -> Result<(), ts_mooncake::Error> {
         let engine = self.cache_engine(session, cache_id)?;
-        Self::write_on_engine(&engine, session, copies)
+        Self::write_on_engine(&engine, session, copies, may_submit)
     }
 
     fn cache_engine(
@@ -504,23 +493,32 @@ impl Transport {
         engine: &Engine,
         session: &str,
         copies: &[Copy],
+        may_submit: impl Fn() -> bool,
     ) -> Result<(), ts_mooncake::Error> {
         for copy in copies {
             match copy {
-                Copy::Pages(grid) => engine.write_pages(session, grid, DESCRIPTOR_BATCH)?,
+                Copy::Pages(grid) => {
+                    engine.write_pages_while(session, grid, DESCRIPTOR_BATCH, &may_submit)?
+                }
                 Copy::Spans {
                     sources,
                     destinations,
                     lengths,
                 } => {
-                    for start in (0..sources.len()).step_by(DESCRIPTOR_BATCH) {
-                        let end = (start + DESCRIPTOR_BATCH).min(sources.len());
-                        engine.write(
-                            session,
-                            &sources[start..end],
-                            &destinations[start..end],
-                            &lengths[start..end],
-                        )?;
+                    if sources.len() != destinations.len() || sources.len() != lengths.len() {
+                        return Err(ts_mooncake::Error::Shape(
+                            "sources, destinations and lengths",
+                        ));
+                    }
+                    for ((sources, destinations), lengths) in sources
+                        .chunks(DESCRIPTOR_BATCH)
+                        .zip(destinations.chunks(DESCRIPTOR_BATCH))
+                        .zip(lengths.chunks(DESCRIPTOR_BATCH))
+                    {
+                        if !may_submit() {
+                            return Err(ts_mooncake::Error::WriteCancelled);
+                        }
+                        engine.write(session, sources, destinations, lengths)?;
                     }
                 }
             }

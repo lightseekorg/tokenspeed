@@ -68,8 +68,13 @@ logical-ID boundary retain their synchronization contracts.
 * Four-query requests prefer streaming from 384 rows at capacity 32768.
 
 Other shapes retain the existing row/logits-budget policy. Smaller grids
-keep logits where producer/selector overhead outweighs reuse. Explicit path
-and backend arguments retain their normal selection semantics.
+keep logits where producer/selector overhead outweighs reuse. Complete
+four-query SM107 target verification may also use live host compressed-page
+counts to prefer logits for short or sparsely occupied long tables; padded
+requests never affect this policy. Ordinary auto checks support on the actual
+tensors, so FP16 and other unsupported stream layouts retain logits. Explicit
+paths bypass that budget and host policy without reading page spans. Backend
+arguments retain their normal selection semantics.
 
 Shared storage is allocated once outside request-group branches. Full
 single-owner groups bypass the ownership loop; mixed-owner groups and tails

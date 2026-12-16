@@ -115,6 +115,7 @@ def trtllm_nvfp4_mega_moe_apply(
     max_num_tokens_per_gpu: int,
     do_finalize: bool,
     enable_pdl: bool,
+    routing_prepared: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Dispatch NVFP4 tokens, run gated SiLU or SiTU experts, and combine on the source ranks.
 
@@ -138,6 +139,8 @@ def trtllm_nvfp4_mega_moe_apply(
         max_num_tokens_per_gpu: Rank-identical local token bound for this call.
         do_finalize: Must be true; this operation owns the complete routed result.
         enable_pdl: Reserved; the vendored kernel controls its own launch ordering.
+        routing_prepared: Packed activations and scales in the workspace whose
+            routes have already been staged and padded.
 
     Returns:
         Local BF16 routed output, valid until the next use of the shared workspace.
@@ -147,6 +150,8 @@ def trtllm_nvfp4_mega_moe_apply(
     del router_logits, num_tokens_global, enable_pdl
     if not do_finalize:
         raise ValueError("MegaMoE requires complete finalization")
+    if routing_prepared is not None:
+        x = routing_prepared
     prequantized = isinstance(x, tuple)
     if not prequantized and x.dtype != torch.bfloat16:
         raise ValueError("MegaMoE requires BF16 or prequantized NVFP4 inputs")
@@ -162,7 +167,21 @@ def trtllm_nvfp4_mega_moe_apply(
     )
     routed_input = x if prequantized else (x, w.w13_input_scale_quant)
     return runner.run(
-        routed_input, topk_ids, topk_weights, weights, max_num_tokens_per_gpu
+        routed_input,
+        topk_ids,
+        topk_weights,
+        weights,
+        max_num_tokens_per_gpu,
+        inputs_staged=routing_prepared is not None,
+    )
+
+
+def _prepare_mega_moe_inputs(plan, w, x, topk_ids, topk_weights, max_tokens):
+    from tokenspeed_kernel.thirdparty.cute_dsl.mega_moe.runner import get_runner
+
+    runner = get_runner(plan, w, prequantized=True)
+    return runner.prepare_inputs(
+        x, w.w13_input_scale_quant, topk_ids, topk_weights, max_tokens
     )
 
 
@@ -177,3 +196,82 @@ def _prepare_mega_moe_input_buffers(plan: dict, w: torch.nn.Module):
 trtllm_nvfp4_mega_moe_apply._tokenspeed_prepare_input_buffers = (  # type: ignore[attr-defined]
     _prepare_mega_moe_input_buffers
 )
+trtllm_nvfp4_mega_moe_apply._tokenspeed_prepare_mega_moe_inputs = (  # type: ignore[attr-defined]
+    _prepare_mega_moe_inputs
+)
+
+
+@register_kernel(
+    "moe",
+    "mxfp4_down",
+    name="cute_dsl_mxfp4_down",
+    solution="cute_dsl",
+    capability=CapabilityRequirement(
+        vendors=frozenset({"nvidia"}),
+        min_arch_version=ArchVersion(10, 0),
+        max_arch_version=ArchVersion(10, 7),
+    ),
+    signatures=format_signatures("x", "dense", {torch.float8_e4m3fn}),
+    traits={
+        # The trtllm-gen route tiles of up to 64 rows, whose FC1 writes R8c4 scales.
+        "route_tile": frozenset({8, 16, 32, 64}),
+        "block_scale_layout": frozenset({"8x4"}),
+        # One CTA accumulates all of K in order, as the native FC2 must for bit identity.
+        "mma_k": frozenset({32, 64}),
+        "k_slices": frozenset({1}),
+        # 128-row hidden tiles and 128-wide K stages.
+        "hidden_alignment": frozenset({128}),
+        "ispp_alignment": frozenset({128}),
+    },
+    priority=Priority.SPECIALIZED,
+)
+def cute_dsl_mxfp4_down(
+    x: torch.Tensor,
+    x_scale: torch.Tensor,
+    w: torch.Tensor,
+    w_scale: torch.Tensor,
+    tile_expert: torch.Tensor,
+    tile_limit: torch.Tensor,
+    num_tiles: torch.Tensor,
+    out: torch.Tensor,
+    *,
+    tile_n: int,
+    mma_k: int,
+    enable_pdl: bool,
+) -> None:
+    """Persistent MXFP8 x MXFP4 down projection on trtllm-gen route tiles.
+
+    Args:
+        x: [rows, k] MXFP8 FC1 output in permuted route order; k is a
+            multiple of 128.
+        x_scale: Its R8c4 E8M0 group-32 scales.
+        w: [experts, hidden, k / 2] shuffled E2M1 down weights; hidden is a
+            multiple of 128.
+        w_scale: Their R128c4 E8M0 scales.
+        tile_expert: torch.int32 local expert of each route tile.
+        tile_limit: torch.int32 exclusive row limit of each route tile.
+        num_tiles: torch.int32 [1] count of route tiles.
+        out: BF16 FC2 rows in permuted route order, with hidden columns and at
+            least the routing slot's padded row capacity. Only the rows covered
+            by the route tiles are written; their values are bitwise identical
+            to the trtllm-gen FC2 output.
+        tile_n: Rows per route tile: a multiple of 8 in [8, 128], of which this
+            registration serves 8, 16, 32 and 64.
+        mma_k: K of each block-scaled MMA the trtllm-gen FC2 issues (32 or 64).
+        enable_pdl: Launch as a programmatic dependent of the FC1 kernel.
+    """
+    from tokenspeed_kernel.ops.moe._cute_dsl.mxfp4_down import mxfp4_down
+
+    mxfp4_down(
+        x,
+        x_scale,
+        w,
+        w_scale,
+        tile_expert,
+        tile_limit,
+        num_tiles,
+        out,
+        tile_n=tile_n,
+        mma_k=mma_k,
+        enable_pdl=enable_pdl,
+    )

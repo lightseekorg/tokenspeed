@@ -84,6 +84,7 @@ pub struct FakeEngine {
 
 enum Command {
     Shutdown,
+    RawOutput(Vec<Bytes>, oneshot::Sender<()>),
     Output {
         rid: String,
         k: i64,
@@ -244,6 +245,15 @@ impl FakeEngine {
             .unwrap();
     }
 
+    /// Inject an output frame through the real engine socket.
+    pub async fn raw_output(&self, frames: Vec<Bytes>) {
+        let (done, wait) = oneshot::channel();
+        self.commands
+            .send(Command::RawOutput(frames, done))
+            .unwrap();
+        wait.await.unwrap();
+    }
+
     /// Send another step, including a delayed output for an aborted request.
     pub async fn output(&self, rid: &str, k: i64, finish: Option<&str>) {
         let (sent, wait) = oneshot::channel();
@@ -338,6 +348,8 @@ pub enum Role {
     SilentScheduler,
     /// A scheduler whose control replies wait for explicit permits.
     GatedScheduler,
+    /// Receives controls without sending any replies.
+    UnansweredScheduler,
     /// An EPD encode server, which takes encode requests only.
     Encoder,
     /// A Decode worker whose Ready stages and output are driven by the test.
@@ -460,7 +472,10 @@ async fn run(
         ..Default::default()
     };
     match role {
-        Role::Scheduler | Role::SilentScheduler | Role::GatedScheduler => {
+        Role::Scheduler
+        | Role::SilentScheduler
+        | Role::GatedScheduler
+        | Role::UnansweredScheduler => {
             registration.declare_scheduler();
             registration
                 .request_types
@@ -570,6 +585,10 @@ async fn run(
             } => message.unwrap().into_vec(),
             Some(command) = commands.recv() => {
                 match command {
+                    Command::RawOutput(frames, done) => {
+                        output.send(single(frames)).await.unwrap();
+                        let _ = done.send(());
+                    }
                     Command::Shutdown => {
                         output.send(single(EngineOutput::Dead.to_frames())).await.unwrap();
                         return;
@@ -669,6 +688,9 @@ async fn run(
             }
             // A flush succeeds on engine 0 only; nothing else is paused.
             EngineRequest::Control(request) => {
+                if role == Role::UnansweredScheduler {
+                    continue;
+                }
                 if role == Role::GatedScheduler {
                     control_replies.acquire().await.unwrap().forget();
                 }
@@ -781,7 +803,7 @@ fn step(
 
 /// One idle heartbeat: an empty batch carrying only the load snapshot, the
 /// shape `ts-control`'s `output_batch(Vec::new(), ..)` produces.
-fn load_batch(index: u16, running: &HashSet<String>) -> Vec<Bytes> {
+pub fn load_batch(index: u16, running: &HashSet<String>) -> Vec<Bytes> {
     EngineOutput::Batch(Box::new(BatchTokenIDOutSlim {
         ready_outputs: Vec::new(),
         ready_load: None,

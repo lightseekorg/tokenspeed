@@ -154,6 +154,87 @@ def _dspark_markov_init_kernel(
         "rows",
         "step",
         "vocab_size",
+        "base_row_stride",
+        "base_step_stride",
+        "probs_row_stride",
+        "partial_stride",
+    ],
+    do_not_specialize_on_alignment=[
+        "base_ptr",
+        "probs_ptr",
+    ],
+)
+def _dspark_markov_stage1_kernel(
+    base_ptr,
+    probs_ptr,
+    temps_ptr,
+    partial_max_ptr,
+    partial_sum_ptr,
+    partial_idx_ptr,
+    rows,
+    step,
+    vocab_size,
+    base_row_stride,
+    base_step_stride,
+    probs_row_stride,
+    partial_stride,
+    BLOCK_V: tl.constexpr,
+):
+    """Add base logits to bigram bias and compute block softmax statistics.
+
+    Reads the precomputed bigram bias from ``probs_ptr``, adds
+    ``base_ptr[:, step]``, and overwrites ``probs_ptr`` in place with the
+    unnormalized FP32 logits. Overwrites ``partial_max_ptr``,
+    ``partial_sum_ptr``, and ``partial_idx_ptr`` in place with the per-block
+    reduction outputs: maximum logit, temperature-scaled ``exp2`` sum, and
+    lowest-index argmax.
+    """
+    block_id = tl.program_id(0)
+    row = tl.program_id(1).to(tl.int64)
+    if row >= rows:
+        return
+    zero64 = tl.zeros((), dtype=tl.int64)
+
+    temp = tl.maximum(tl.load(temps_ptr + row).to(tl.float32), 1.0e-20)
+    inv_temp_log2e = _LOG2E / temp
+
+    offs = block_id * BLOCK_V + tl.arange(0, BLOCK_V)
+    mask = offs < vocab_size
+    base_row_ptr = (
+        base_ptr
+        + (zero64 + step) * (zero64 + base_step_stride)
+        + row * (zero64 + base_row_stride)
+    )
+    probs_row_ptr = probs_ptr + row * (zero64 + probs_row_stride)
+
+    base = tl.load(base_row_ptr + offs, mask=mask, other=float("-inf")).to(tl.float32)
+    bias = tl.load(probs_row_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    logits = base + bias
+    tl.store(probs_row_ptr + offs, logits, mask=mask)
+
+    valid_logits = tl.where(mask, logits, float("-inf"))
+    blk_max = tl.max(valid_logits, axis=0)
+    blk_exp = tl.where(
+        mask & (valid_logits != float("-inf")) & (blk_max != float("-inf")),
+        tl.exp2((valid_logits - blk_max) * inv_temp_log2e),
+        0.0,
+    )
+    blk_sum = tl.sum(blk_exp, axis=0)
+    blk_idx = tl.min(
+        tl.where(mask & (valid_logits == blk_max), offs, vocab_size), axis=0
+    )
+
+    out_off = row * (zero64 + partial_stride) + block_id
+    tl.store(partial_max_ptr + out_off, blk_max)
+    tl.store(partial_sum_ptr + out_off, blk_sum)
+    tl.store(partial_idx_ptr + out_off, blk_idx)
+
+
+@triton.jit(
+    do_not_specialize=[
+        "rows",
+        "step",
+        "vocab_size",
         "rank",
         "base_row_stride",
         "base_step_stride",
@@ -169,7 +250,7 @@ def _dspark_markov_init_kernel(
         "probs_ptr",
     ],
 )
-def _dspark_markov_stage1_kernel(
+def _dspark_markov_stage1_triton_dot_kernel(
     base_ptr,
     embed_ptr,
     proj_ptr,
@@ -623,33 +704,64 @@ def triton_dspark_markov_softmax(
             COPY_K=_COPY_K,
         )
 
-    use_ieee_dot = embedding.dtype == torch.float32
-    _dspark_markov_stage1_kernel[(num_blocks, triton.cdiv(rows, _BLOCK_M))](
-        base_logits,
-        workspace.markov_embed,
-        projection,
-        workspace.temperatures,
-        workspace.probs,
-        workspace.partial_max,
-        workspace.partial_sum,
-        workspace.partial_idx,
-        rows,
-        step,
-        vocab_size,
-        rank,
-        base_logits.stride(0),
-        base_logits.stride(1),
-        workspace.markov_embed.stride(0),
-        projection.stride(0),
-        workspace.probs.stride(0),
-        workspace.partial_max.stride(0),
-        ROWS=_BLOCK_M,
-        BLOCK_V=workspace.block_size_v,
-        SUB_V=_SUB_V,
-        BLOCK_K=_BLOCK_K,
-        USE_IEEE_DOT=use_ieee_dot,
-        num_warps=4,
-    )
+    if (
+        embedding.dtype in (torch.bfloat16, torch.float16)
+        and embedding.is_cuda
+        and torch.version.hip is None
+    ):
+        torch.mm(
+            workspace.markov_embed[:rows],
+            projection[:vocab_size].T,
+            out_dtype=torch.float32,
+            out=workspace.probs[:rows],
+        )
+        _dspark_markov_stage1_kernel[(num_blocks, rows)](
+            base_logits,
+            workspace.probs,
+            workspace.temperatures,
+            workspace.partial_max,
+            workspace.partial_sum,
+            workspace.partial_idx,
+            rows,
+            step,
+            vocab_size,
+            base_logits.stride(0),
+            base_logits.stride(1),
+            workspace.probs.stride(0),
+            workspace.partial_max.stride(0),
+            BLOCK_V=workspace.block_size_v,
+            num_warps=4,
+        )
+    else:
+        use_ieee_dot = embedding.dtype == torch.float32
+        _dspark_markov_stage1_triton_dot_kernel[
+            (num_blocks, triton.cdiv(rows, _BLOCK_M))
+        ](
+            base_logits,
+            workspace.markov_embed,
+            projection,
+            workspace.temperatures,
+            workspace.probs,
+            workspace.partial_max,
+            workspace.partial_sum,
+            workspace.partial_idx,
+            rows,
+            step,
+            vocab_size,
+            rank,
+            base_logits.stride(0),
+            base_logits.stride(1),
+            workspace.markov_embed.stride(0),
+            projection.stride(0),
+            workspace.probs.stride(0),
+            workspace.partial_max.stride(0),
+            ROWS=_BLOCK_M,
+            BLOCK_V=workspace.block_size_v,
+            SUB_V=_SUB_V,
+            BLOCK_K=_BLOCK_K,
+            USE_IEEE_DOT=use_ieee_dot,
+            num_warps=4,
+        )
 
     _dspark_markov_stage2_norm_kernel[(num_blocks, rows)](
         workspace.probs,

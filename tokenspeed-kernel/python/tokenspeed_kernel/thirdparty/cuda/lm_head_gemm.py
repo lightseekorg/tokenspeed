@@ -32,16 +32,10 @@ update this table when the kernel or HW changes.
 from __future__ import annotations
 
 import functools
-from pathlib import Path
 
 import torch
-import tvm_ffi
 from tokenspeed_kernel.platform import pdl_enabled
-
-
-def _objs_dir() -> Path:
-    return Path(__file__).resolve().parent / "objs"
-
+from tokenspeed_kernel.thirdparty.cuda._prebuilt import load_prebuilt_library
 
 # (hidden_dim, vocab_shard) pairs that have explicit template instantiations
 # compiled into the shared library. Keep in sync with INSTANTIATE_TILE_N in
@@ -84,13 +78,7 @@ _FUSED_MAX_TOKENS: dict[tuple[int, int], int] = {
 
 @functools.cache
 def _load_module():
-    so_path = _objs_dir() / "lm_head_gemm" / "lm_head_gemm.so"
-    if not so_path.exists():
-        raise RuntimeError(
-            f"tokenspeed_kernel lm_head_gemm library not found at {so_path}. "
-            "Run `pip install -e tokenspeed-kernel/python/` to build."
-        )
-    return tvm_ffi.load_module(str(so_path))
+    return load_prebuilt_library("lm_head_gemm")
 
 
 def is_supported(

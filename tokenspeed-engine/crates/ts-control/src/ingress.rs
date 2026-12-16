@@ -93,9 +93,6 @@ pub struct LogprobServability {
     pub pipeline_parallel: bool,
     /// The engine is one role of a disaggregated deployment.
     pub disaggregated: bool,
-    /// LM-head TP under attention DP: the prompt-logprob chunk loop would
-    /// run the logits exchange a per-rank number of times.
-    pub lm_head_tp_under_dp: bool,
     /// This engine runs the prompt rows (not the PD decode role).
     pub computes_prompt_logprobs: bool,
 }
@@ -420,13 +417,6 @@ pub fn admit(mut request: TokenizedGenerateReqInput, limits: &IngressLimits) -> 
                 .as_ref()
                 .and_then(|session| session.id.as_ref())
                 .map(|id| format!("Invalid request: session id {id} does not exist"))
-        })
-        .or_else(|| {
-            (state.wants_input_logprobs() && limits.logprobs.lm_head_tp_under_dp).then(|| {
-                "Invalid request: prompt logprobs (logprob_start_len) are not available \
-                 with --lm-head-tp-size > 1 under attention DP"
-                    .to_owned()
-            })
         })
         .or_else(|| too_many_stop_token_ids(&state, &params))
         .or_else(|| {
@@ -809,6 +799,19 @@ fn refusal(
                 .to_owned(),
         );
     }
+    // The sampler's stop table holds 32-bit ids: refuse an id outside the
+    // vocabulary here, before admission narrows it.
+    if let Some(id) = params
+        .stop_token_ids
+        .iter()
+        .flatten()
+        .find(|&&id| !(0..limits.vocab_size).contains(&id))
+    {
+        return Some(format!(
+            "stop_token_ids must be in [0, {}], got {id}.",
+            limits.vocab_size - 1
+        ));
+    }
     sampling::verify_with_top_k_limit(params, limits.vocab_size, limits.top_k_exclusive_max).err()
 }
 
@@ -859,7 +862,6 @@ mod tests {
                 blockwise_logprob_order: false,
                 pipeline_parallel: false,
                 disaggregated: false,
-                lm_head_tp_under_dp: false,
                 computes_prompt_logprobs: true,
             },
         }
@@ -1499,17 +1501,11 @@ mod tests {
             refused_message(admit(prompt("e", vec![1, 2]), &narrowing).unwrap())
                 .contains("narrows its prefill rows")
         );
-        let lm_head_tp = IngressLimits {
-            logprobs: LogprobServability {
-                lm_head_tp_under_dp: true,
-                ..limits.logprobs.clone()
-            },
-            ..limits.clone()
-        };
-        assert!(
-            refused_message(admit(prompt("f", vec![1, 2]), &lm_head_tp).unwrap())
-                .contains("--lm-head-tp-size")
-        );
+        // Layout-specific prompt chunk coordination belongs to the data plane.
+        assert!(matches!(
+            admit(prompt("f", vec![1, 2]), &limits).unwrap(),
+            Admitted::Run(_)
+        ));
     }
 
     #[test]
@@ -1552,6 +1548,24 @@ mod tests {
             ["type", "message", "err_type", "status_code"]
         );
         assert_eq!(details.0[3].1, Value::from(400));
+    }
+
+    #[test]
+    fn a_stop_token_outside_the_vocabulary_is_a_client_error() {
+        // 2^32 + 2 would otherwise narrow to token 2 and stop there.
+        for id in [-1, 1000, (1 << 32) + 2] {
+            let stop = SamplingParams {
+                stop_token_ids: Some(vec![id]),
+                ..Default::default()
+            };
+            let Some(Admitted::Refused { state, .. }) =
+                admit(request("a", vec![1], stop), &limits())
+            else {
+                panic!("expected a refusal for {id}");
+            };
+            let details = state.finished_reason.expect("finished").details();
+            assert_eq!(details.0[3].1, Value::from(400), "{id}");
+        }
     }
 
     #[test]

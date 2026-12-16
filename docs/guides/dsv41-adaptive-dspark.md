@@ -13,6 +13,15 @@ host metadata, including idle ranks, while each rank allocates its own prefixes.
 The CSR layout maps packed input rows to fixed-width candidates; padding earns
 no reward. Candidate and accepted-output storage retain their original widths.
 
+The DSpark drafter owns the controller, device budget buffers and verification
+allocation graphs in `_verify_budget_graphs`.
+The controller contains only host policy, costs and feedback; it retains neither
+the drafter nor allocation callbacks. The drafter uploads the selected budget
+and publishes its device layout directly. Dropping the last drafter reference
+releases these allocation graphs without waiting for cyclic garbage collection.
+Pending feedback owns only its copy storage and buffer ring, which never point
+back to the drafter or controller.
+
 ## Prerequisites
 
 Before enabling adaptive verification, configure the deployment as follows:
@@ -158,9 +167,14 @@ MegaMoE retains expert communication across ranks, including ranks with no
 local requests. An idle rank uses the smallest configured capture bucket,
 including custom capture-size lists that omit batch size 1.
 
-Fixed-width greedy verification, fixed-width Sonic verification, and
-fixed-width Sonic sampled verification (`--sampling-backend sonic
---enable-speculative-sampling`) can use the flag without adaptive verification.
+Fixed-width greedy verification, fixed-width Sonic verification, fixed-width
+Sonic sampled verification (`--sampling-backend sonic
+--enable-speculative-sampling`), and fixed-width FlashInfer block or synthetic
+verification (`--sampling-backend flashinfer --enable-speculative-sampling`
+with `--speculative-rejection-sample-method block` or
+`--synthetic-acceptance-length`) can use the flag without adaptive
+verification. For the block verification rule and its costs, see
+[Block verification](../configuration/speculative-decoding.md#block-verification-experimental).
 Sampled adaptive verification uses the existing requirements above, including
 recorded proposals and the per-request sampling stream. With adaptive DSpark
 enabled at attention TP1, DP-local graphs evaluate the budget policy directly

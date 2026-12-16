@@ -47,6 +47,7 @@
 // writes memory by address.
 #![allow(unsafe_code)]
 
+mod bounce;
 mod dispatch;
 pub mod executor;
 pub mod file;
@@ -56,7 +57,7 @@ mod uring;
 
 pub use executor::{
     Backend, CloseError, Direction, Executor, ExecutorConfig, Io, IoError, Job, JobId, JobReport,
-    Pressure, RowOutcome, StartError, Stats, SubmitError, CLOSE_TIMEOUT,
+    Pressure, RegistrationMode, RowOutcome, StartError, Stats, SubmitError, CLOSE_TIMEOUT,
 };
 pub use file::{DiskFile, FileError, ALIGNMENT};
 pub use memory::Memory;

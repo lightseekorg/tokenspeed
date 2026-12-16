@@ -151,7 +151,7 @@ def test_split_select_live_widths_end_mid_chunk():
     visible = torch.tensor(
         [width, 70001, 3000, 0, 139999, 65537], dtype=torch.int32, device=DEVICE
     )
-    assert gfx950_indexer._select_chunks(queries, width, topk) > 1
+    assert gfx950_indexer.select_parts_gfx950(queries, width, topk, logits.device) > 1
     rows, lens = _select(launch_select, logits, None, topk, live_widths=visible)
     columns = torch.arange(width, device=DEVICE)
     live = logits.masked_fill(columns[None] >= visible[:, None].long(), -torch.inf)
@@ -173,9 +173,9 @@ def test_split_select_keeps_the_whole_row_ties_and_order(monkeypatch, candidates
         if candidates is None
         else _candidates(queries, width, candidates == "ordered", generator)
     )
-    assert gfx950_indexer._select_chunks(queries, width, topk) > 1
+    assert gfx950_indexer.select_parts_gfx950(queries, width, topk, logits.device) > 1
     rows, lens = _select(launch_select, logits, blocks, topk)
-    monkeypatch.setattr(gfx950_indexer, "_select_chunks", lambda *args: 1)
+    monkeypatch.setattr(gfx950_indexer, "select_parts_gfx950", lambda *args: 1)
     whole_rows, whole_lens = _select(launch_select, logits, blocks, topk)
     assert torch.equal(lens, whole_lens)
     assert torch.equal(rows, whole_rows)
@@ -220,9 +220,19 @@ def test_select_batch_shapes_share_one_binary():
     def limits(queries, width):
         return torch.full((queries,), width // 2, dtype=torch.int32, device=DEVICE)
 
-    # The one-program and the split selects (rows past 64K columns split over
-    # many programs), each with a row stride of each divisibility class.
-    for queries, width in ((3, 1000), (3, 1024), (3, 70000), (3, 70008)):
+    # The one-program selects of each register width class (4, 8 and 16 warps)
+    # and the split selects (rows past 16K columns split over many programs),
+    # each with a row stride of each divisibility class.
+    for queries, width in (
+        (3, 1000),
+        (3, 1024),
+        (3, 8000),
+        (3, 8192),
+        (3, 16000),
+        (3, 16384),
+        (3, 70000),
+        (3, 70008),
+    ):
         _select(select, _logits(queries, width, generator), None, 512)
         _select(
             select,

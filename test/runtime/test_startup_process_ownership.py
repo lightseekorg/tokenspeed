@@ -211,9 +211,11 @@ def _run_launcher(
     launcher_ready = mp.Event()
     log_output = _SignalOnWrite(logging_signal) if logging_signal is not None else None
     supervise_schedulers = engine_module._supervise_schedulers
-    receive_ready_messages_checked = engine_module.receive_ready_messages_checked
+    receive_ready_messages = engine_module.receive_ready_messages
 
-    def start_without_model(server_args, port_args, metrics_relay, parent_death_signal):
+    def start_without_model(
+        server_args, port_args, metrics_relay, parent_death_signal, *, stop_requested
+    ):
         # Replace GPU/model loading only: the launcher's supervision, signal
         # handlers and process-tree shutdown are the real implementation.
         for target, args in workers:
@@ -238,7 +240,7 @@ def _run_launcher(
     def receive_starting_workers(*args, **kwargs):
         if during_startup:
             launcher_ready.set()
-        return receive_ready_messages_checked(*args, **kwargs)
+        return receive_ready_messages(*args, **kwargs)
 
     try:
         with contextlib.ExitStack() as resources, pytest.MonkeyPatch.context() as patch:
@@ -257,7 +259,7 @@ def _run_launcher(
             )
             patch.setattr(
                 engine_module,
-                "receive_ready_messages_checked",
+                "receive_ready_messages",
                 receive_starting_workers,
             )
             if exit_grace_s is not None:

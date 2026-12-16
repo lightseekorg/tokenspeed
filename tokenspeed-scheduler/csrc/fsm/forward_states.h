@@ -36,7 +36,7 @@
 #include "core/token_container.h"
 #include "resource/allocator/req_pool_allocator.h"
 #include "cache/tier/peer.h"
-#include "scheduler/request_spec.h"
+#include "core/request_spec.h"
 #include "utils.h"
 
 namespace tokenspeed {
@@ -156,6 +156,16 @@ struct PeerHit {
     std::vector<std::uint8_t> checkpoint;  // Original holder answer, for an exact re-PIN.
 };
 
+// Tracks a completed peer Host landing until first admission so any loss of the
+// landed prefix (full or partial reuse failure) can be attributed accurately.
+struct PeerLandingOutcome {
+    std::int32_t begin_tokens{0};
+    std::int32_t end_tokens{0};
+    bool has_tail{false};
+    bool ready_hold_expired{false};
+    bool cache_cleared{false};
+};
+
 // How far a waiting prompt's lookup at a shared L2 pool has come: not handed
 // out yet; handed out, its answer not applied yet; settled, that is answered
 // or never needed.
@@ -170,7 +180,8 @@ struct AdmissionResources {
     std::unique_ptr<PreparedAdmission> prepared_admission;
     TokenContainer* token_container;
     std::int32_t prefix_granularity;
-    // Last admission probe's hit, for load reporting only; never reused by admission.
+    // Last usable hit observed by a lookup or probe, for load reporting only;
+    // admission always probes again.
     std::int32_t cached_prefix_tokens{0};
     bool storage_prepared{false};
     std::optional<StorageReadyHold> storage_hold;
@@ -180,13 +191,18 @@ struct AdmissionResources {
     // The request has asked its peer holder once (or has none to ask), and
     // what the holder answered.
     bool peer_prepared{false};
-    std::int32_t disk_wait_plans{0};
+    // Deadline on `peer_now_us_` until which `preparePeer` defers querying the
+    // peer holder while local Disk read credits are transiently busy.
+    std::optional<std::int64_t> peer_disk_wait_deadline_us{std::nullopt};
     // Backoff gate when a partial Host-credit reservation retries in prepareDisk:
     // skip re-probing until held Host blocks drop below this watermark, with
     // `disk_read_retries` capping total retry attempts.
     std::optional<std::size_t> disk_retry_below_held_blocks;
     std::uint8_t disk_read_retries{0};
     std::optional<PeerHit> peer_hit;
+    // Set when a peer Host landing publishes for this request; consumed at
+    // first admission to classify reuse loss when hit_tokens < end_tokens.
+    std::optional<PeerLandingOutcome> peer_landing;
     // Oldest prompt's bypass count, or eligible prefill rounds spent waiting,
     // according to the scheduler's short-prefill aging policy.
     std::int64_t short_prefill_age{0};

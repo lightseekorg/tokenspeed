@@ -65,6 +65,7 @@ def emit(**fields):
 
 
 if __name__ == "__main__":
+    from tokenspeed.runtime.distributed.mapping import Mapping
     from tokenspeed.runtime.entrypoints import engine
 
     engine.configure_logger = engine._set_envs_and_config = lambda args: None
@@ -88,13 +89,7 @@ if __name__ == "__main__":
         return supervise(*args, **kwargs)
 
     engine._supervise_schedulers = supervise_and_report
-    mapping = NS(
-        attn=NS(has_dp=False, tp_rank=0, has_kvp=False),
-        moe=NS(has_ep=False),
-        nprocs_per_node=2,
-        nnodes=2,
-        has_pp=False,
-    )
+    mapping = Mapping(world_size=4, nprocs_per_node=2)
     args = NS(
         mapping=mapping,
         device="cuda",
@@ -104,6 +99,7 @@ if __name__ == "__main__":
         log_level="info",
         disaggregation_mode="null",
         kv_events_config=None,
+        bootstrap_send_timeout_seconds=300,
         dist_init_addr="127.0.0.1:25000",
         # The ranks get the args pickled: a builtin's partial survives that.
         zmq_handshake_endpoint=functools.partial(str, "tcp://127.0.0.1:25001"),

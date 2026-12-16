@@ -24,6 +24,7 @@ import dataclasses
 import json
 import os
 import sys
+from contextlib import nullcontext
 
 import pytest
 import torch
@@ -47,10 +48,23 @@ from tokenspeed.runtime.layers.attention.configs.linear_attn import (  # noqa: E
     LinearAttnConfig,
 )
 from tokenspeed.runtime.layers.attention.configs.mha import MHAConfig  # noqa: E402
+from tokenspeed.runtime.layers.attention.kv_cache.recipes.mamba2 import (  # noqa: E402
+    Mamba2Recipe,
+)
+from tokenspeed.runtime.layers.attention.kv_cache.recipes.qwen35 import (  # noqa: E402
+    QwenGDNRecipe,
+)
+from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (  # noqa: E402
+    FULL_ATTENTION,
+    LINEAR_ATTENTION,
+)
 from tokenspeed.runtime.layers.attention.registry import (  # noqa: E402
     _create_attn_config,
 )
-from tokenspeed.runtime.utils.server_args import ServerArgs  # noqa: E402
+from tokenspeed.runtime.utils.server_args import (  # noqa: E402
+    ServerArgs,
+    prepare_server_args,
+)
 
 
 def _profile(factory, *, linear_attention):
@@ -135,6 +149,229 @@ def _custom_attention(args, model, is_draft):
             kv_cache_mxfp8=True,
         ),
     )
+
+
+def test_history_capacity_help_lists_the_shared_option(capsys):
+    with pytest.raises(SystemExit) as exc:
+        prepare_server_args(["--help"])
+
+    assert exc.value.code == 0
+    help_text = capsys.readouterr().out
+    assert "--linear-attn-history-capacity" in help_text
+    assert "--gdn-history-capacity" not in help_text
+
+
+@pytest.mark.parametrize(
+    ("backend", "legacy"), [("gdn", False), ("kda", False), ("kda", True)]
+)
+def test_history_capacity_reaches_the_target_linear_attention(
+    model_and_args, backend, legacy
+):
+    model, base = model_and_args
+    model.model_profile = _profile(_custom_attention, linear_attention=backend)
+    option = "--kda-history-capacity" if legacy else "--linear-attn-history-capacity"
+    args = [base.model, option, "8"]
+    if backend == "gdn":
+        args += [
+            "--speculative-algorithm",
+            "MTP",
+            "--speculative-num-steps",
+            "3",
+            "--speculative-num-draft-tokens",
+            "4",
+        ]
+    server_args = prepare_server_args(args)
+    server_args.mapping.rank = 0
+    deprecation = (
+        pytest.warns(FutureWarning, match=f"{option} is deprecated")
+        if legacy
+        else nullcontext()
+    )
+    with deprecation:
+        target = _create_attn_config(server_args, model).component(LinearAttnConfig)
+    draft = _create_attn_config(server_args, model, is_draft=True).component(
+        LinearAttnConfig
+    )
+    assert target.history_capacity == 8
+    assert draft.history_capacity is None
+    default = _create_attn_config(base, model).component(LinearAttnConfig)
+    assert default.history_capacity is None
+
+
+@pytest.mark.parametrize("backend", ["gdn", "kda"])
+def test_history_capacity_prefill_worker_skips_retained_history(
+    model_and_args, backend
+):
+    model, base = model_and_args
+    model.model_profile = _profile(_custom_attention, linear_attention=backend)
+    argv = [
+        base.model,
+        "--disaggregation-mode",
+        "prefill",
+        "--linear-attn-history-capacity",
+    ]
+    args = prepare_server_args([*argv, "8"])
+    args.mapping.rank = 0
+    target = _create_attn_config(args, model).component(LinearAttnConfig)
+    assert target.history_capacity is None
+
+    args = prepare_server_args([*argv, "0"])
+    args.mapping.rank = 0
+    with pytest.raises(ValueError, match="must be an integer"):
+        _create_attn_config(args, model)
+
+
+def test_history_capacity_below_gdn_verify_window_is_refused(model_and_args):
+    model, base = model_and_args
+    model.model_profile = _profile(_custom_attention, linear_attention="gdn")
+    with pytest.raises(
+        ValueError,
+        match=r"Linear-attention history capacity must be an integer.*4 tokens \(got 3\)",
+    ):
+        args = prepare_server_args(
+            [
+                base.model,
+                "--linear-attn-history-capacity",
+                "3",
+                "--speculative-algorithm",
+                "MTP",
+                "--speculative-num-steps",
+                "3",
+                "--speculative-num-draft-tokens",
+                "4",
+            ]
+        )
+        args.mapping.rank = 0
+        _create_attn_config(args, model)
+
+
+def _history_recipe(model_and_args, recipe_type, *, width, capacity, layer_types):
+    model, base = model_and_args
+    model.model_profile = _profile(_custom_attention, linear_attention="gdn")
+    args = dataclasses.replace(
+        base,
+        device="cuda",
+        mamba_ssm_dtype="bfloat16",
+        linear_attn_history_capacity=capacity,
+        speculative_algorithm="MTP" if width > 1 else None,
+        speculative_num_steps=width - 1,
+        speculative_num_draft_tokens=width,
+    )
+    args.mapping.rank = 0
+    config = _create_attn_config(args, model)
+    config = dataclasses.replace(
+        config,
+        kv_cache_dtype=torch.bfloat16,
+        kv_cache_mxfp8=False,
+        components=(
+            dataclasses.replace(
+                config.component(MHAConfig), cache_layer_types=layer_types
+            ),
+            config.component(LinearAttnConfig),
+        ),
+    )
+    return recipe_type(
+        server_args=args,
+        model_config=model,
+        attn_config=config,
+        draft_model_config=model if width > 1 else None,
+        draft_attn_config=(
+            _create_attn_config(args, model, is_draft=True) if width > 1 else None
+        ),
+        cache_budget_bytes=1 << 20,
+        probe_batch_rows=None,
+        decode_input_tokens=width,
+        overlap_schedule_depth=1,
+    )
+
+
+@pytest.mark.parametrize("capacity", [None, 24])
+def test_wide_gdn_verify_uses_retained_history_only_with_explicit_capacity(
+    model_and_args, monkeypatch, capacity
+):
+    from tokenspeed_kernel.ops.attention import gdn
+
+    width = 20
+    # Exercise the gfx950 capability on test hosts without that accelerator.
+    if not gdn.gdn_retained_replay_supported(
+        torch.bfloat16, state_dtype=torch.bfloat16, verify_width=width
+    ):
+
+        def supports_wide_bf16(dtype, *, state_dtype, verify_width):
+            return dtype == state_dtype == torch.bfloat16 and verify_width == width
+
+        monkeypatch.setattr(gdn, "gdn_retained_replay_supported", supports_wide_bf16)
+    recipe = _history_recipe(
+        model_and_args,
+        QwenGDNRecipe,
+        width=width,
+        capacity=capacity,
+        layer_types=(FULL_ATTENTION, LINEAR_ATTENTION),
+    )
+    assert recipe.attn_config.component(LinearAttnConfig).history_capacity == capacity
+
+
+@pytest.mark.parametrize(
+    ("recipe_type", "layer_types"),
+    [
+        (Mamba2Recipe, (FULL_ATTENTION, LINEAR_ATTENTION)),
+        (QwenGDNRecipe, (FULL_ATTENTION, FULL_ATTENTION)),
+    ],
+)
+def test_cache_recipe_rejects_explicit_unsupported_history(
+    model_and_args, recipe_type, layer_types
+):
+    with pytest.raises(ValueError, match="does not support retained GDN verification"):
+        _history_recipe(
+            model_and_args, recipe_type, width=1, capacity=8, layer_types=layer_types
+        )
+
+
+@pytest.mark.parametrize(
+    ("backend", "options", "error"),
+    [
+        ("kda", ["--kda-history-capacity", "4"], "conflicts with"),
+        (
+            "gdn",
+            [
+                "--kda-history-capacity",
+                "8",
+                "--speculative-algorithm",
+                "MTP",
+                "--speculative-num-steps",
+                "3",
+                "--speculative-num-draft-tokens",
+                "4",
+            ],
+            "requires a KDA target",
+        ),
+        (
+            "gdn",
+            [
+                "--disable-replay-ssm",
+                "--speculative-algorithm",
+                "MTP",
+                "--speculative-num-steps",
+                "3",
+                "--speculative-num-draft-tokens",
+                "4",
+            ],
+            "requires ReplaySSM",
+        ),
+        (None, [], "requires a GDN or KDA target"),
+    ],
+)
+def test_history_capacity_rejects_incompatible_target_options(
+    model_and_args, backend, options, error
+):
+    model, base = model_and_args
+    model.model_profile = _profile(_custom_attention, linear_attention=backend)
+    args = prepare_server_args(
+        [base.model, "--linear-attn-history-capacity", "8", *options]
+    )
+    args.mapping.rank = 0
+    with pytest.raises(ValueError, match=error):
+        _create_attn_config(args, model)
 
 
 @pytest.mark.parametrize("is_draft", [False, True])

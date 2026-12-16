@@ -142,7 +142,7 @@ def test_generate_request_is_tagged_positional_tuple():
     raw = msgspec.msgpack.decode(_encode_payload(req))
     assert isinstance(raw, list)
     assert raw[0] == "TokenizedGenerateReqInput"
-    assert len(raw) == 35  # tag plus all fields through admission_session
+    assert len(raw) == 36  # tag plus all fields through admission_session
     assert raw[1] == "x"  # rid
     assert raw[2] is None  # http_worker_ipc
     assert raw[3] is None  # input_text
@@ -150,8 +150,8 @@ def test_generate_request_is_tagged_positional_tuple():
     assert isinstance(raw[5], list) and len(raw[5]) == 29  # SamplingParams
     assert raw[6] is False  # return_logprob
     assert raw[10] is True  # stream
-    assert raw[33] is None  # optional native retirement receipt
-    assert raw[34] is None  # optional ordinary Add session identity
+    assert raw[34] is None  # optional native retirement receipt
+    assert raw[35] is None  # optional ordinary Add session identity
 
 
 def test_ready_ingress_extends_the_existing_positional_wire():
@@ -159,24 +159,29 @@ def test_ready_ingress_extends_the_existing_positional_wire():
     req.data_parallel_rank = 3
     raw = msgspec.msgpack.decode(_encode_payload(req))
     assert raw[24] == 3
-    assert raw[25:] == [None, None, [], None, None, None, None, None, None, None]
+    assert raw[25:31] == [None, None, [], None, None, False]
+    assert raw[31:] == [None, None, None, None, None]
+    req.return_full_vocab_topk = True
     req.ready_generation = 2
     req.ready_deadline_unix_ms = 9000
     req.ready_reply_route = "results/attempt-2"
     req.retirement_nonce = "attempt-2:decode"
     assert msgspec.msgpack.decode(_encode_payload(req))[30:] == [
+        True,
         2,
         9000,
         "results/attempt-2",
         "attempt-2:decode",
         None,  # ordinary Add session is independent of D Ready metadata
     ]
-    previous = msgspec.msgpack.encode(raw[:30])
-    [decoded] = zmq_wire.decode_request_frames([zmq_wire.REQ_TYPE_ADD, previous])
-    assert decoded.data_parallel_rank == 3
-    assert decoded.ready_generation is None
-    assert decoded.retirement_nonce is None
-    assert decoded.admission_session is None
+    for prefix in (raw[:30], [*raw[:30], True]):
+        previous = msgspec.msgpack.encode(prefix)
+        [decoded] = zmq_wire.decode_request_frames([zmq_wire.REQ_TYPE_ADD, previous])
+        assert decoded.data_parallel_rank == 3
+        assert decoded.return_full_vocab_topk is (len(prefix) == 31)
+        assert decoded.ready_generation is None
+        assert decoded.retirement_nonce is None
+        assert decoded.admission_session is None
 
 
 def test_sampling_params_wire_order():
@@ -296,6 +301,8 @@ def test_a_decode_engines_window_counts_its_extra_slots(
         max_num_seqs=2,
         data_parallel_size=dp_size,
         disaggregation_decode_extra_slots=extra_slots,
+        # Rank setup resolves this before constructing the wire response.
+        chunked_prefill_size=256,
     )
     mapping = server_args.mapping
     ready = zmq_wire.engine_ready_response(
@@ -321,7 +328,9 @@ def test_a_decode_engines_window_counts_its_extra_slots(
         kv_cache_size_tokens=1024,
         bootstrap=None,
     )
-    assert msgspec.msgpack.decode(zmq_wire.encode(ready))["max_num_seqs"] == window
+    response = msgspec.msgpack.decode(zmq_wire.encode(ready))
+    assert response["max_num_seqs"] == window
+    assert response["max_num_batched_tokens"] == 256
 
 
 def test_an_encode_server_registers_its_role_bootstrap_and_model_facts():

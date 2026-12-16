@@ -193,6 +193,13 @@ Shared CuTe adaptation lives in `thirdparty/flashinfer/gdn_pdl.py`; vendor
 adapters do not import the op registration package. This keeps direct adapter
 imports independent of the registry's initialization order.
 
+Because the adapters inline upstream device bodies, they accept only the audited
+FlashInfer sources: `thirdparty/flashinfer/gdn_compat.py` pins the SHA-256 of
+each module they adapt or copy a function from (`source_error`), and a PDL
+adapter raises on any other source or a module without a pin.
+On SM107 the Rubin prefill and decode fall back to the portable kernels when
+their own pins do not match, with one warning naming the reason.
+
 The MTP registration declares K=V=128, the geometry supported by both its BF16
 and FP32 state paths. Other value widths use portable verification. Direct
 BF16-state calls outside that geometry are rejected before the FP32-only
@@ -218,7 +225,7 @@ for decode, MTP, BF16 state, and prefill.
 
 ## Rubin FlashInfer
 
-The audited FlashInfer Python/cubin release for these adapters is `0.7.6`.
+The audited FlashInfer Python/cubin release for these adapters is `0.7.7`.
 Registrations live in `flashinfer.py`; the explicit `flashinfer_rubin` decode
 solution requires the audited release.
 
@@ -397,11 +404,11 @@ page pitches. With a prepared prefix and one resident wave, each replay
 warp keeps its four packed key fragments in registers across the value tiles.
 
 The banked chain convolution waits for the previous payload and state
-snapshot before releasing its successor. The replay descriptor carries
-that ordering to a captured WY kernel, which can read the previous inputs
-early while still waiting before accessing the current convolution output.
-A single resident wave uses a completion dependency on convolution.
-Startup warms the packed and unpacked layouts and the small-batch path.
+snapshot before releasing its successor. WY uses a completion dependency
+on that convolution, including for eager warmup and multi-wave graphs.
+Other pending callers retain PDL when enabled. Startup warms the small-batch,
+unpacked and packed layouts. A prepared prefix also warms the packed layout
+that retains replay keys across value tiles.
 Batch sizes, page strides, accepted lengths and bank indices are runtime
 values. State rows are dense K-last and 16-byte aligned, with room for
 padding between rows.
@@ -490,10 +497,17 @@ launch tiers apply the weighted corrections directly in FP32. Multi-tile
 histories use the general causal solve.
 
 `gdn_retained_commit` uses the same replay arithmetic when the runtime
-folds a prefix. It compacts the selected requests and writes the final
-state directly to their destination pages, rounding to the pool dtype.
+folds a prefix. It writes the final state directly to the selected destination
+pages, rounding to the pool dtype. The same operation copies a dense base
+on a page move with no records to fold.
 Each CTA works on one layer and reuses its state address and stride. When
 the history capacity fits in one tile, each CTA prepares the rank-one
 updates before loading the dense checkpoint and folds them without a
 history loop.
 The NVIDIA BF16 dot path uses a wider value tile in this case.
+
+Retained verify convolution shares the pre-convolution ring update with
+KDA. GDN seeds an empty execution slot from the dense input page, then
+writes candidate inputs to the ring. Acceptance advances the head by the
+committed prefix length. State writeback copies the accepted ring's trailing
+taps to the destination convolution page.

@@ -147,7 +147,7 @@ def test_swa_and_global_thresholds(tokens, minimum, swa_minimum, has_global, exp
     )
 
 
-@pytest.mark.parametrize("tokens", [8, 13, 1031])
+@pytest.mark.parametrize("tokens", [2, 8, 13, 1031])
 @pytest.mark.parametrize("dim", [64, 6])
 @pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.bfloat16])
 def test_row_exchange_pads_every_rank_heads_and_hands_them_back(
@@ -155,7 +155,8 @@ def test_row_exchange_pads_every_rank_heads_and_hands_them_back(
 ):
     # Four ranks with three heads each; the core pads to 16 heads. The query
     # exchange lands rank i's heads of my rows at heads 3i.., zeros after; the
-    # inverse hands each rank its heads of every row back, bit for bit.
+    # inverse hands each rank its heads of every row back, bit for bit. Two
+    # rows leave two ranks without rows, which still join both exchanges.
     world, heads, padded = 4, 3, 16
     # Global ranks other than the group indices: the exchange takes the index.
     group = tuple(range(4, 4 + world))

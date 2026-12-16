@@ -101,7 +101,9 @@ preceding goals (still evolving; subject to change):
 - **Auto-selection** — `select_kernel` filters by capability and traits,
   ranks the survivors with an optional per-family `SelectionOracle` and
   priority, and returns a callable. Selection supports per-call `solution=`
-  and `override=` plus config-file overrides for development.
+  and `override=` plus config-file overrides for development. Results are
+  cached per query, misses included, so a call site that falls back when no
+  kernel serves it avoids re-ranking on every call.
 
 For call sites requiring batch invariance, `KernelPlan.select()` selects from declared
 capabilities at initialization using static geometry. Execution reuses that
@@ -239,8 +241,10 @@ stream. A graph captured inside `capture_session` gets buffers of its own,
 zeroed once after capture outside the graph and kept alive as long as the
 graph, so replays carry no zeroing node. The runtime opens a session around
 every graph it captures.
-Prepared plans can use `retain_for_capture` in that session to keep their
-allocations alive until the graph owner is released.
+Inside a session, `current_capture_owner()` returns the innermost graph owner
+on the calling thread. Prepared plans can use `retain_for_capture` to keep
+allocations alive until that owner is released, including on devices without
+a CUDA/HIP workspace arena.
 
 Operators can prepare compilation variants during ordinary execution with
 `ops.tuning.kernel_warmup(enabled=True)` and `is_warming_up()`. FlashInfer

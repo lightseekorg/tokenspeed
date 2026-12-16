@@ -62,7 +62,13 @@ use ts_pd::LandedItems;
 use ts_scheduler::{profile, CacheEvent, CacheEventKind, ExecutionPlan};
 use ts_wire::{control::ProfileReq, ControlRequest, Wire};
 
-use crate::{cache_events::CacheEvents, pd::Streams, shared_l2, LAUNCHER_FAILURE};
+use crate::{
+    cache_events::CacheEvents,
+    pd::Streams,
+    shared_l2,
+    signal_poller::{self, SignalPoller},
+    LAUNCHER_FAILURE,
+};
 
 mod result_buffers;
 
@@ -281,6 +287,11 @@ impl Shared {
         self.changed.notify_all();
     }
 
+    fn has_launched(&self, forward: ForwardId) -> bool {
+        let state = self.state();
+        state.failure.is_some() || state.launched.contains_key(&forward)
+    }
+
     /// The launched forward `forward`, once the forward thread launched it.
     fn take_launched(&self, forward: ForwardId) -> Result<Py<PyAny>, String> {
         let mut state = self.state();
@@ -322,6 +333,7 @@ pub struct PythonDataPlane {
     guard: Option<Py<PyAny>>,
     ops: Option<mpsc::Sender<Op>>,
     shared: Arc<Shared>,
+    signal_poller: Arc<SignalPoller>,
     next_forward: ForwardId,
     cache_events: Option<CacheEvents>,
     replay_retirement: bool,
@@ -336,12 +348,20 @@ impl PythonDataPlane {
     /// `shared_l2_handle` is the rank's, whether or not it joined a pool.
     pub(crate) fn start(
         plane: Py<PyAny>,
-        streams: Option<Streams>,
+        streams: Option<Arc<Streams>>,
         cache_events: Option<CacheEvents>,
         replay_retirement: bool,
         shared_l2_handle: Py<shared_l2::Handle>,
     ) -> Result<Self, String> {
+        // With cache event logging the cache ACKs keep the Python completion
+        // queues, whose polls also collect the copies' observations.
+        let signal_poller = Arc::new(SignalPoller::new(cache_events.is_none()));
         let guard = Python::attach(|py| {
+            let handle = Py::new(py, signal_poller::Handle::new(signal_poller.clone()))
+                .map_err(|error| describe(py, &error))?;
+            plane
+                .call_method1(py, "set_signal_poller", (handle,))
+                .map_err(|error| describe(py, &error))?;
             plane
                 .call_method0(py, "control_thread_guard")
                 .and_then(|guard| guard.call_method0(py, "__enter__").map(|_| guard))
@@ -355,6 +375,7 @@ impl PythonDataPlane {
             guard: Some(guard),
             ops: Some(ops),
             shared: shared.clone(),
+            signal_poller: signal_poller.clone(),
             next_forward: 0,
             cache_events,
             replay_retirement,
@@ -370,7 +391,14 @@ impl PythonDataPlane {
                         shared.fail(describe(py, &error));
                         return;
                     }
-                    forward_loop(py, plane, queue, &shared, streams.as_ref());
+                    forward_loop(
+                        py,
+                        plane,
+                        queue,
+                        &shared,
+                        streams.as_deref(),
+                        &signal_poller,
+                    );
                 })
             })
             .map_err(|error| format!("starting the forward thread: {error}"))?;
@@ -430,6 +458,16 @@ impl PythonDataPlane {
     fn fail(&self, failure: String) -> DataPlaneError {
         self.shared.fail(failure.clone());
         DataPlaneError(failure)
+    }
+
+    fn probe_device_health_if_stalled(&self, due: bool) -> Result<(), DataPlaneError> {
+        if !due {
+            return Ok(());
+        }
+        self.query(|plane| {
+            plane.call_method0("check_device_health")?;
+            Ok(())
+        })
     }
 }
 
@@ -507,9 +545,34 @@ impl DataPlane for PythonDataPlane {
         Ok(forward)
     }
 
+    fn supports_async_complete(&self) -> bool {
+        self.signal_poller.is_active()
+    }
+
+    fn is_complete_ready(&self, pending: &ForwardId) -> Result<bool, DataPlaneError> {
+        self.failed()?;
+        if !self.shared.has_launched(*pending) {
+            return Ok(false);
+        }
+        // A forward launched without a recorded sequence commits through the
+        // blocking `complete`, on every replica member alike (the loop agrees
+        // on readiness before committing).
+        let ready = self
+            .signal_poller
+            .is_forward_ready(*pending)
+            .unwrap_or(true);
+        if !ready {
+            self.probe_device_health_if_stalled(
+                self.signal_poller.take_forward_health_probe_due(),
+            )?;
+        }
+        Ok(ready)
+    }
+
     fn complete(&mut self, forward: ForwardId) -> Result<ForwardResult, DataPlaneError> {
         let _span = profile::span("DataPlane::complete");
         let launched = self.shared.take_launched(forward).map_err(DataPlaneError)?;
+        self.signal_poller.remove_forward(forward);
         let result = self.query(|plane| complete(plane, &launched))?;
         // The profiler counts committed forwards, on the thread it traces.
         self.queue(Op::Committed(launched))?;
@@ -531,6 +594,13 @@ impl DataPlane for PythonDataPlane {
                     op_id,
                 })
                 .collect());
+        }
+        // The cache lanes: the ACKs' host signal words, read without the GIL.
+        if self.signal_poller.cache_lanes_active() {
+            self.failed()?;
+            let events = self.signal_poller.poll_cache_events();
+            self.probe_device_health_if_stalled(self.signal_poller.take_cache_health_probe_due())?;
+            return Ok(events);
         }
         let polled: Vec<(String, u32)> = self.query(|plane| {
             let events = plane.call_method0("poll_cache_events")?.extract()?;
@@ -560,6 +630,12 @@ impl DataPlane for PythonDataPlane {
     }
 
     fn poll_replay_retirement(&mut self) -> Result<u64, DataPlaneError> {
+        if self.signal_poller.is_active() {
+            self.failed()?;
+            let completed = self.signal_poller.poll_replay_retirement();
+            self.probe_device_health_if_stalled(self.signal_poller.take_replay_health_probe_due())?;
+            return Ok(completed);
+        }
         self.query(|plane| plane.call_method0("poll_replay_retirement")?.extract())
     }
 
@@ -697,6 +773,12 @@ impl DataPlane for PythonDataPlane {
 
     /// A completion query: the copies' events, read on this thread.
     fn epd_released(&mut self) -> Result<Vec<usize>, DataPlaneError> {
+        if self.signal_poller.is_active() {
+            self.failed()?;
+            let slots = self.signal_poller.poll_epd_released();
+            self.probe_device_health_if_stalled(self.signal_poller.take_epd_health_probe_due())?;
+            return Ok(slots);
+        }
         self.query(|plane| {
             plane
                 .call_method0("epd_released")
@@ -780,6 +862,7 @@ fn forward_loop(
     mut queue: mpsc::Receiver<Op>,
     shared: &Shared,
     streams: Option<&Streams>,
+    signal_poller: &SignalPoller,
 ) {
     loop {
         // Wait without the GIL: the control thread and the transfer peer's
@@ -848,7 +931,7 @@ fn forward_loop(
             continue;
         }
         let _span = profile::span(op.span_name());
-        if let Err(error) = run(py, plane, op, shared, streams) {
+        if let Err(error) = run(py, plane, op, shared, streams, signal_poller) {
             shared.fail(error);
         }
     }
@@ -861,6 +944,7 @@ fn run(
     op: Op,
     shared: &Shared,
     streams: Option<&Streams>,
+    signal_poller: &SignalPoller,
 ) -> Result<(), String> {
     let python = |error: PyErr| describe(py, &error);
     match op {
@@ -916,12 +1000,18 @@ fn run(
                     "event=ts_data_plane_execute_started"
                 );
             }
-            // Stage the plan's device-ordered PD work (Decode receive, or
-            // Prefill layerwise chunks / deferred page-hold notices) before
-            // the Python data plane runs it.
-            if let Some(streams) = streams {
-                streams.before_execute(&plan, forward.is_some())?;
-            }
+            // Stage the plan's device-ordered PD work without holding the GIL.
+            let plan = if let Some(streams) = streams {
+                let has_forward = forward.is_some();
+                let (plan, result) = py.detach(move || {
+                    let result = streams.before_execute(&plan, has_forward);
+                    (plan, result)
+                });
+                result?;
+                plan
+            } else {
+                plan
+            };
             let plan = plan.into_python(py).map_err(python)?;
             // `(prompt rows (row starts, counts, positions, top k) or None,
             // sampled top k)`, None for a plan without a batch.
@@ -944,6 +1034,7 @@ fn run(
                     dp.num_tokens,
                     dp.batch_sizes,
                     dp.num_extends,
+                    dp.prompt_logprob_ranks,
                     dp.idle_forward,
                 )
             });
@@ -969,10 +1060,13 @@ fn run(
             }
             .map_err(python)?;
             if let Some(streams) = streams {
-                streams.after_execute()?;
+                py.detach(|| streams.after_execute())?;
             }
             match (forward, launched.is_none()) {
-                (Some(forward), false) => shared.launch(forward, launched.unbind()),
+                (Some(forward), false) => {
+                    signal_poller.bind_forward(forward);
+                    shared.launch(forward, launched.unbind());
+                }
                 (None, true) => {}
                 (Some(_), true) => {
                     return Err("the plan's batch ran no forward".to_owned());
@@ -1013,7 +1107,12 @@ fn run(
             let ran = plane
                 .call_method1(
                     "idle_forward",
-                    ((dp.num_tokens, dp.batch_sizes, dp.num_extends),),
+                    ((
+                        dp.num_tokens,
+                        dp.batch_sizes,
+                        dp.num_extends,
+                        dp.prompt_logprob_ranks,
+                    ),),
                 )
                 .map(drop)
                 .map_err(python);
@@ -1099,6 +1198,24 @@ fn run(
                 .map_err(python)?;
         }
         Op::EpdPublish(landed) => {
+            let py = plane.py();
+            let payloads = landed
+                .iter()
+                .any(|request| request.items.iter().any(|item| item.rvq_bytes.is_some()))
+                .then(|| {
+                    landed
+                        .iter()
+                        .map(|request| {
+                            request
+                                .items
+                                .iter()
+                                .map(|item| {
+                                    item.rvq_bytes.as_ref().map(|bytes| PyBytes::new(py, bytes))
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                        .collect::<Vec<_>>()
+                });
             let landed: Vec<(String, Vec<PyLandedItem>)> = landed
                 .into_iter()
                 .map(|request| {
@@ -1118,9 +1235,11 @@ fn run(
                     (request.rid, items)
                 })
                 .collect();
-            plane
-                .call_method1("epd_publish", (landed,))
-                .map_err(python)?;
+            match payloads {
+                Some(payloads) => plane.call_method1("epd_publish", (landed, payloads)),
+                None => plane.call_method1("epd_publish", (landed,)),
+            }
+            .map_err(python)?;
         }
         Op::SetExpertRecording(enabled) => {
             plane

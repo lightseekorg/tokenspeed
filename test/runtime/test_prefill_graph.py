@@ -1069,6 +1069,7 @@ class TestDummyGroupTablesTest:
         config = SimpleNamespace(
             enforce_eager=False,
             disable_prefill_graph=False,
+            enable_eager_prefill_padding=False,
             data_parallel_size=1,
         )
         pool = _fake_pool(runtime_contract=object())
@@ -1300,6 +1301,7 @@ class TestNarrowingPrefillGraphTest:
             config = SimpleNamespace(
                 enforce_eager=False,
                 disable_prefill_graph=False,
+                enable_eager_prefill_padding=False,
                 data_parallel_size=1,
                 max_num_seqs=3,
                 context_len=512,
@@ -1347,6 +1349,7 @@ class TestNarrowingPrefillGraphTest:
             config = SimpleNamespace(
                 enforce_eager=False,
                 disable_prefill_graph=False,
+                enable_eager_prefill_padding=False,
                 data_parallel_size=2,
                 max_num_seqs=8,
             )

@@ -427,6 +427,8 @@ if platform.is_amd:
             "top_k": frozenset({6}),
             "routing_kind": frozenset({"plain", "bias", "hash"}),
             "score_function": frozenset({"sqrt_softplus"}),
+            "supports_image_bias": frozenset({False}),
+            "supports_out": frozenset({False}),
         },
         priority=Priority.SPECIALIZED,
     )
@@ -545,6 +547,8 @@ if platform.is_amd:
             "top_k": frozenset({6}),
             "routing_kind": frozenset({"plain", "bias", "hash"}),
             "score_function": frozenset({"sqrt_softplus"}),
+            "supports_image_bias": frozenset({False}),
+            "supports_out": frozenset({False}),
         },
         priority=Priority.SPECIALIZED,
     )
@@ -587,6 +591,9 @@ if platform.is_amd:
     from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.routing import (
         invoke_sigmoid_bias_topk_route_gluon,
         invoke_sigmoid_bias_topk_route_prefill_gluon,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.moe.router_sigmoid_topk import (
+        ROUTER_TOPK_MAX_EXPERTS as _GFX950_SIGMOID_ROUTER_MAX_EXPERTS,
     )
     from tokenspeed_kernel_amd.ops.gfx950.moe.router_sigmoid_topk import (
         ROUTER_TOPK_MAX_TOKENS as _GFX950_SIGMOID_ROUTER_MAX_TOKENS,
@@ -668,14 +675,16 @@ if platform.is_amd:
         traits={
             # Beats the router GEMM (two hipBLASLt kernels) plus the top-k
             # kernel up to 32 rows; its token tiles re-read the weight too
-            # often beyond that. Each lane owns E / 64 experts (at most 8)
-            # and a program 16 experts per wave.
+            # often beyond that. A routing lane scans ceil(E / 64) keys per
+            # round; past 512 experts the separate kernels win.
             "tokens": frozenset(range(1, _GFX950_SIGMOID_ROUTER_MAX_TOKENS + 1)),
-            "experts": frozenset({128, 256, 512}),
+            "experts": frozenset(range(1, _GFX950_SIGMOID_ROUTER_MAX_EXPERTS + 1)),
             "hidden_alignment": frozenset({512}),
             "top_k": frozenset(range(1, 17)),
             "routing_kind": frozenset({"bias"}),
             "score_function": frozenset({"sigmoid"}),
+            "supports_image_bias": frozenset({False}),
+            "supports_out": frozenset({False}),
         },
         priority=Priority.SPECIALIZED,
     )
@@ -3163,6 +3172,7 @@ if platform.is_amd:
             "internal_activation_dtype": frozenset({"mxfp4"}),
             "supports_bias": frozenset({False}),
             "combine_order": frozenset({"rank"}),
+            "supports_out": frozenset({True}),
         },
         # Beats the portable Triton dynamic-MXFP4 path on gfx950.
         priority=Priority.SPECIALIZED,
@@ -3180,6 +3190,7 @@ if platform.is_amd:
         enable_pdl: bool = False,
         *,
         routing_prepared: object | None = None,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Apply SiLU experts with dynamic MXFP4 activations and MXFP4 weights.
 
@@ -3205,12 +3216,15 @@ if platform.is_amd:
                 these routes, already filled (MXFP4 tokens and the expert
                 grouping, by the fused gfx950 router); the prep launch is
                 then skipped. None runs it.
+            out: Contiguous BF16 ``[tokens, hidden]`` destination of the
+                finalized output, or None for a new tensor.
 
         Returns:
-            BF16 output ``[tokens, hidden]``, or with ``do_finalize=False``
-            ``(route_outputs [tokens * top_k, hidden], FP32 route weights,
-            None)``; a shared expert fused by ``fuse_shared_expert`` adds its
-            ``[tokens, hidden]`` rows after the routed ones.
+            BF16 output ``[tokens, hidden]`` (``out`` when given), or with
+            ``do_finalize=False`` ``(route_outputs [tokens * top_k, hidden],
+            FP32 route weights, None)``; a shared expert fused by
+            ``fuse_shared_expert`` adds its ``[tokens, hidden]`` rows after
+            the routed ones.
         """
         del plan, router_logits, num_tokens_global, max_num_tokens_per_gpu
         del enable_pdl
@@ -3237,6 +3251,7 @@ if platform.is_amd:
             swiglu_limit=swiglu_limit,
             shared=_a4w4_shared_expert(w),
             prepared=_a4w4_prepared(routing_prepared),
+            out=out,
         )
 
     def _a4w4_prepared(routing_prepared: object | None) -> A4W4PreparedRouting | None:
@@ -3736,6 +3751,8 @@ class _Workspace:
     config: Any
     heap: Any
     inputs: Any
+    # Whether every kernel variant this rank can launch has been compiled.
+    variants_compiled: bool = False
 
 
 _workspace_cache: dict[tuple[int, _Profile], _Workspace] = {}
@@ -3779,6 +3796,31 @@ def _build_workspace(
 
 def _get_workspace(device: torch.device, profile: _Profile) -> _Workspace:
     return _workspace_cache[_workspace_key(device, profile)]
+
+
+def _compile_variants(state: _GluonPetitState, workspace: _Workspace) -> None:
+    """Compile every Petit kernel variant one rank can launch, once per workspace.
+
+    A launch compiles a kernel per producer geometry, stage-1 tile and Triton
+    class of the rank's row count. Only the counts startup forwards reach were
+    compiled before, so a later count in a new class (e.g. an 848-row prefill
+    tail at EP4, the m64/w4 tile) compiled for 14-28 s inside a serving step
+    while the peers spun in the collective. Compiling launches nothing, so the
+    ranks need not call it together.
+    """
+    if workspace.variants_compiled:
+        return
+    workspace.config.compile_variants(
+        workspace.heap,
+        state.w13_weight,
+        state.w2_weight,
+        state.w13_scale,
+        state.w2_scale,
+        w13_bias=state.w13_bias,
+        w2_bias=state.w2_bias,
+        inputs=workspace.inputs,
+    )
+    workspace.variants_compiled = True
 
 
 def _slice_inputs(inputs: Any, num_tokens: int) -> Any:
@@ -3905,6 +3947,7 @@ def gluon_petit_mxfp4_megamoe_weights(plan: dict, w: torch.nn.Module) -> None:
         "a2a_backend": frozenset({"gluon_petit"}),
         "ep_size": GLUON_PETIT_WORLD_SIZES,
         "persistent_workspace": frozenset({True}),
+        "overlaps_shared_experts": frozenset({True}),
         "ispp_alignment": frozenset({1}),
         "internal_activation_dtype": frozenset({"mxfp4"}),
         "supports_bias": frozenset({True}),
@@ -3967,6 +4010,8 @@ def gluon_petit_mxfp4_megamoe_apply(
             f"Gluon Petit MegaMoE received {num_tokens} tokens on one rank; its "
             f"workspace holds {workspace.config.max_tokens_per_rank}"
         )
+    if is_warming_up() and not torch.cuda.is_current_stream_capturing():
+        _compile_variants(state, workspace)
     inputs = _slice_inputs(workspace.inputs, num_tokens)
     if num_tokens:
         workspace.config.quantize(x.contiguous(), out=inputs)

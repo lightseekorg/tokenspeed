@@ -78,6 +78,14 @@ pub enum Error {
         /// Explicit caller budget used while waiting for the receipt.
         timeout: Duration,
     },
+    /// A control request expired before acquiring its operation turn; it was not sent.
+    #[error("control {operation} timed out in its queue after {timeout:?}")]
+    ControlQueueTimeout {
+        /// The expected control reply kind.
+        operation: &'static str,
+        /// The caller's total operation budget.
+        timeout: Duration,
+    },
     /// The engines are gone; see [`StreamError`] for why.
     #[error("engines unavailable: {0}")]
     Unavailable(StreamError),
@@ -104,6 +112,9 @@ pub enum StreamError {
     /// A matching executor skipped or overlapped the frontend token boundary.
     #[error("Decode Ready output sequence does not follow the acknowledged prefix")]
     ReadyOutputSequence,
+    /// An engine output could not be decoded; pending replies cannot be trusted.
+    #[error("invalid engine output: {0}")]
+    Protocol(String),
     /// This client explicitly cancelled the stream. Engine resource
     /// retirement may still be in progress.
     #[error("the request was cancelled by this client")]
@@ -119,6 +130,14 @@ pub enum StreamError {
     /// Native admission refused before installing this optional retirement owner.
     #[error("native retirement admission refused: {0}")]
     RetirementRefused(String),
+    /// A dispatched control operation did not finish within its total budget.
+    #[error("control {operation} timed out after {timeout:?}")]
+    ControlTimeout {
+        /// The expected control reply kind.
+        operation: &'static str,
+        /// The caller's total operation budget.
+        timeout: Duration,
+    },
     /// The client was dropped.
     #[error("the client was dropped")]
     ClientClosed,

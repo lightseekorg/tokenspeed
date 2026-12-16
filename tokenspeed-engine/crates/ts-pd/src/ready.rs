@@ -980,15 +980,6 @@ impl Residencies {
         !self.records.is_empty()
     }
 
-    pub(super) fn pins_revocation(&self) -> bool {
-        self.records.values().any(|row| match row.role {
-            // A landing still waiting for P may itself need the existing
-            // transport revocation to retire a failed producer.
-            Role::Landing => row.available,
-            Role::Import => row.shard.is_some(),
-        })
-    }
-
     pub(super) fn landed(&mut self, rid: &str) {
         if let Some(row) = self.records.get_mut(rid) {
             row.available = true;
@@ -1063,9 +1054,6 @@ impl Shared {
         index: usize,
     ) -> Result<bool, String> {
         let mut state = self.state();
-        if state.revoking && state.ready.records.contains_key(rid) {
-            return Err("the Decode cache is being replaced during admission".into());
-        }
         let cache_id = state.cache_id.clone();
         let Some(entry) = state.ready.records.get_mut(rid) else {
             return Ok(false);
@@ -1157,11 +1145,7 @@ impl DecodePeer {
             .ok_or("Decode Ready is disabled")?;
         check_layout(&self.shared.layout)?;
         let mut state = self.shared.state();
-        if rid.is_empty()
-            || state.revoking
-            || state.revocation_unfenced
-            || state.ready.admission_blocked()
-        {
+        if rid.is_empty() || state.ready.admission_blocked() {
             return Err("invalid request id or unavailable Decode cache".into());
         }
         if state.ready.records.contains_key(rid) {
@@ -1302,7 +1286,7 @@ impl ReadyTransport for DecodePeer {
 
     fn reserve_write(&mut self, operation: &HandoffId) -> Result<WritePermit, String> {
         let state = self.shared.state();
-        if state.revoking || state.revocation_unfenced || state.ready.admission_blocked() {
+        if state.ready.admission_blocked() {
             return Err("Decode Ready transport retirement is unconfirmed".into());
         }
         self.shared
@@ -1350,7 +1334,7 @@ impl ReadyTransport for DecodePeer {
             return Err("Decode Ready write byte limit".into());
         }
         let mut state = self.shared.state();
-        if state.revoking || source.cache_id != state.cache_id {
+        if source.cache_id != state.cache_id {
             return Err("stale Decode Ready source cache".into());
         }
         let row = state
@@ -1399,7 +1383,7 @@ impl ReadyTransport for DecodePeer {
                         .as_ref()
                         .expect("configured nonce pool")
                         .verify(&engine, &target, scratch_index)?;
-                    crate::Transport::write_on_engine(&engine, &target.session_id, &copies)
+                    crate::Transport::write_on_engine(&engine, &target.session_id, &copies, || true)
                         .map_err(|e| NativeFailure::Unfenced(e.to_string()))
                 })();
                 let (result, retired) = match attempted {

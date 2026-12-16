@@ -294,8 +294,11 @@ impl Replica {
                 None,
             )
             .unwrap();
-            let (executor, disk_layout, ring, slot_bytes) = tier.push_source().unwrap();
+            let (executor, disk_layout, ring, slot_bytes, pack_slots) = tier.push_source().unwrap();
             push.serve(PushSource {
+                pack_slots,
+                read_ahead: 24,
+                verifier: None,
                 executor,
                 disk_layout,
                 writer: Arc::new(ArenaWriter {

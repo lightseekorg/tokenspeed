@@ -327,6 +327,9 @@ struct Pending {
     delivered_sequence: i64,
     engine: usize,
     tx: mpsc::UnboundedSender<StreamItem>,
+    // Explicit sends and stream drop share this admission's send ownership,
+    // even after its request-map entry has been removed.
+    abort_sent: Arc<tokio::sync::Mutex<bool>>,
     // Counts from the latest output, used when the client ends the stream.
     prompt_tokens: i64,
     completion_tokens: i64,
@@ -365,6 +368,14 @@ impl Pending {
 }
 
 impl Pending {
+    fn abort_target(&self, rid: &str) -> AbortTarget {
+        AbortTarget {
+            engine: self.engine,
+            request: self.cancellation(rid),
+            sent: self.abort_sent.clone(),
+        }
+    }
+
     fn cancellation(&self, rid: &str) -> EngineRequest {
         match self.generation {
             Some(request_generation) => {
@@ -376,6 +387,25 @@ impl Pending {
             }
             None => EngineRequest::Abort(vec![rid.to_owned()]),
         }
+    }
+}
+
+// Each stage snapshots its route under the request lock. An explicit abort
+// and a later stream drop share the send result for that exact registration.
+struct AbortTarget {
+    engine: usize,
+    request: EngineRequest,
+    sent: Arc<tokio::sync::Mutex<bool>>,
+}
+
+impl AbortTarget {
+    async fn send(self, shared: &Shared) -> Result<()> {
+        let mut sent = self.sent.lock().await;
+        if !*sent {
+            shared.send(self.engine, self.request.to_frames()).await?;
+            *sent = true;
+        }
+        Ok(())
     }
 }
 
@@ -615,7 +645,7 @@ impl Shared {
         stage: Stage,
         removed: &Pending,
     ) {
-        let mut targets = vec![(removed.engine, removed.cancellation(rid))];
+        let mut targets = vec![removed.abort_target(rid)];
         if stage == Stage::Imported {
             let source = requests
                 .get_mut(rid)
@@ -623,14 +653,14 @@ impl Shared {
                 .filter(|p| p.handed_off && p.claim == removed.claim);
             if let Some(source) = source {
                 source.cancelled = true;
-                targets.push((source.engine, source.cancellation(rid)));
+                targets.push(source.abort_target(rid));
             }
         }
         let shared = self.clone();
         let rid = rid.to_owned();
         self.runtime.spawn(async move {
-            for (engine, cancel) in targets {
-                if let Err(error) = shared.send(engine, cancel.to_frames()).await {
+            for target in targets {
+                if let Err(error) = target.send(&shared).await {
                     warn!(rid,%error,"failed to cancel a retired request stream");
                 }
             }
@@ -716,7 +746,10 @@ impl Shared {
         }
     }
 
-    fn dispatch(self: &Arc<Self>, batch: BatchTokenIDOutSlim) {
+    fn dispatch(
+        self: &Arc<Self>,
+        batch: BatchTokenIDOutSlim,
+    ) -> std::result::Result<(), ts_wire::Error> {
         let output_engine_index = batch.engine_index;
         let slot = batch
             .engine_index
@@ -731,13 +764,7 @@ impl Shared {
             ),
         }
 
-        let mut rows = match OutputChunk::from_batch(batch) {
-            Ok(rows) => rows,
-            Err(error) => {
-                warn!(%error, "dropping a malformed output batch");
-                return;
-            }
-        };
+        let mut rows = OutputChunk::from_batch(batch)?;
         // Keep discarded and unconsumed rows outside the map guard's
         // lifetime, including on unwind. Cancelled rows can own large arrays.
         let mut discarded = Vec::new();
@@ -841,6 +868,7 @@ impl Shared {
             }
         }
         drop(requests);
+        Ok(())
     }
 
     fn dispatch_admission(&self, reply: ts_wire::AdmissionReply) {
@@ -1492,6 +1520,7 @@ impl EngineClient {
                 rid.clone(),
                 Stages {
                     submitted: Some(Pending {
+                        abort_sent: Arc::new(tokio::sync::Mutex::new(false)),
                         prompt_tokens: request.input_ids.as_ref().map_or(0, Vec::len) as i64,
                         completion_tokens: 0,
                         cached_tokens: 0,
@@ -1563,6 +1592,39 @@ impl EngineClient {
     /// connection closes. A send failure closes the connection because a partial
     /// broadcast cannot be safely correlated with subsequent operations.
     pub async fn control(&self, request: ControlRequest) -> Result<Vec<ControlOutput>> {
+        self.control_owned(request, None).await
+    }
+
+    /// Bound queueing, sends and replies by one total budget. Before dispatch,
+    /// expiry leaves the connection usable. Once dispatched, expiry closes it
+    /// before releasing the operation turn: late replies have no request id.
+    /// The deadline belongs to the operation and survives caller cancellation.
+    pub async fn control_with_timeout(
+        &self,
+        request: ControlRequest,
+        timeout: Duration,
+    ) -> Result<Vec<ControlOutput>> {
+        if timeout.is_zero() {
+            return Err(Error::InvalidRequest(
+                "control timeout must be positive".into(),
+            ));
+        }
+        self.control_owned(request, Some(timeout)).await
+    }
+
+    async fn control_owned(
+        &self,
+        request: ControlRequest,
+        operation_timeout: Option<Duration>,
+    ) -> Result<Vec<ControlOutput>> {
+        let deadline = operation_timeout
+            .map(|budget| {
+                tokio::time::Instant::now()
+                    .checked_add(budget)
+                    .map(|deadline| (deadline, budget))
+                    .ok_or_else(|| Error::InvalidRequest("control timeout is too large".into()))
+            })
+            .transpose()?;
         if matches!(&request, ControlRequest::Drain(_)) {
             for engine in &self.shared.engines {
                 if !engine
@@ -1592,7 +1654,15 @@ impl EngineClient {
             .entry(tag)
             .or_default()
             .clone();
-        let turn = turn.lock_owned().await;
+        let turn = match deadline {
+            Some((deadline, budget)) => tokio::time::timeout_at(deadline, turn.lock_owned())
+                .await
+                .map_err(|_| Error::ControlQueueTimeout {
+                    operation: tag,
+                    timeout: budget,
+                })?,
+            None => turn.lock_owned().await,
+        };
         if let Some(reason) = self.shared.closed() {
             return Err(Error::Unavailable(reason));
         }
@@ -1602,47 +1672,62 @@ impl EngineClient {
         // Keep it on the client's runtime even if a caller uses another one.
         let operation = self.shared.runtime.spawn(async move {
             let _turn = turn;
-            let (done, replies) = oneshot::channel();
-            {
-                let mut controls = lock(&shared.controls);
-                // The client can close after the caller yields to this task.
-                // Serialize registration with close() clearing the waiters.
-                if let Some(reason) = shared.closed() {
-                    return Err(Error::Unavailable(reason));
+            let run = async {
+                let (done, replies) = oneshot::channel();
+                {
+                    let mut controls = lock(&shared.controls);
+                    // The client can close after the caller yields to this task.
+                    // Serialize registration with close() clearing the waiters.
+                    if let Some(reason) = shared.closed() {
+                        return Err(Error::Unavailable(reason));
+                    }
+                    controls.insert(
+                        tag,
+                        ControlWaiter {
+                            replies: Vec::new(),
+                            done,
+                        },
+                    );
                 }
-                controls.insert(
-                    tag,
-                    ControlWaiter {
-                        replies: Vec::new(),
-                        done,
-                    },
-                );
-            }
-            let broadcast = if request.mutates_serving_state() {
-                Some(ControlBroadcast {
-                    shared: &shared,
-                    _turn: shared.control_broadcast.lock().await,
-                    completed: false,
+                let broadcast = if request.mutates_serving_state() {
+                    Some(ControlBroadcast {
+                        shared: &shared,
+                        _turn: shared.control_broadcast.lock().await,
+                        completed: false,
+                    })
+                } else {
+                    None
+                };
+                let frames = EngineRequest::Control(Box::new(request)).to_frames();
+                for engine in 0..shared.engines.len() {
+                    if let Err(error) = shared.send(engine, frames.clone()).await {
+                        // Close on every send failure, including the first engine:
+                        // a timed-out send may still deliver frames, so we cannot
+                        // safely attribute late replies to another operation.
+                        shared.close(StreamError::Transport(error.to_string()));
+                        return Err(error);
+                    }
+                }
+                if let Some(broadcast) = broadcast {
+                    broadcast.complete();
+                }
+                replies.await.map_err(|_| {
+                    Error::Unavailable(shared.closed().unwrap_or(StreamError::ClientClosed))
                 })
-            } else {
-                None
             };
-            let frames = EngineRequest::Control(Box::new(request)).to_frames();
-            for engine in 0..shared.engines.len() {
-                if let Err(error) = shared.send(engine, frames.clone()).await {
-                    // Close on every send failure, including the first engine:
-                    // a timed-out send may still deliver frames, so we cannot
-                    // safely attribute late replies to another operation.
-                    shared.close(StreamError::Transport(error.to_string()));
-                    return Err(error);
-                }
+            match deadline {
+                Some((deadline, budget)) => match tokio::time::timeout_at(deadline, run).await {
+                    Ok(result) => result,
+                    Err(_) => {
+                        shared.close(StreamError::ControlTimeout {
+                            operation: tag,
+                            timeout: budget,
+                        });
+                        Err(Error::Unavailable(shared.closed().expect("just closed")))
+                    }
+                },
+                None => run.await,
             }
-            if let Some(broadcast) = broadcast {
-                broadcast.complete();
-            }
-            replies.await.map_err(|_| {
-                Error::Unavailable(shared.closed().unwrap_or(StreamError::ClientClosed))
-            })
         });
         operation.await.unwrap_or_else(|error| {
             let reason = StreamError::Transport(format!("control operation failed: {error}"));
@@ -1821,6 +1906,7 @@ impl EngineClient {
                 let (tx, rx) = mpsc::unbounded_channel();
                 let queued = Arc::new(AtomicUsize::new(0));
                 stages.imported = Some(Pending {
+                    abort_sent: Arc::new(tokio::sync::Mutex::new(false)),
                     prompt_tokens: 0,
                     completion_tokens: 0,
                     cached_tokens: 0,
@@ -1898,14 +1984,14 @@ impl EngineClient {
                 .flatten()
                 .map(|pending| {
                     pending.cancelled = true;
-                    (pending.engine, pending.cancellation(rid).to_frames())
+                    pending.abort_target(rid)
                 })
                 .collect::<Vec<_>>();
             (stage, queued, targets)
         };
         let mut failure = None;
-        for (engine, frames) in targets {
-            if let Err(error) = self.shared.send(engine, frames).await {
+        for target in targets {
+            if let Err(error) = target.send(&self.shared).await {
                 failure = Some(error);
             }
         }
@@ -1926,6 +2012,26 @@ impl EngineClient {
         }
     }
 
+    /// Send the wire abort and keep this client's stream attached to drain
+    /// output already in transit.
+    ///
+    /// Unlike [`abort`](Self::abort), this does not synthesize a local
+    /// `"abort"` chunk or forget the request. The native engine normally retires
+    /// a client abort silently: a terminal frame and final usage may never
+    /// arrive. The caller must enforce a drain deadline and drop the stream
+    /// at that deadline to release this client's in-flight count. A terminal
+    /// frame already in transit or a connection failure can end it earlier.
+    /// Stream drop releases admission immediately; its asynchronous cleanup
+    /// waits for any pending abort send and retries only if that send fails
+    /// or is interrupted.
+    ///
+    /// Returns `true` if the abort was sent and `false` if no request was in
+    /// flight. A failed or interrupted send leaves the stream attached for
+    /// retry. Use a fresh id for each submission.
+    pub async fn abort_engine(&self, rid: &str) -> Result<bool> {
+        self.abort_matching(rid, None).await
+    }
+
     /// Cancel the source and any bound executor for this frontend attempt.
     /// A late cancellation cannot affect a newer attempt using the same rid.
     pub async fn abort_ready_attempt(&self, rid: &str, generation: u64) -> Result<bool> {
@@ -1944,7 +2050,7 @@ impl EngineClient {
                 .filter(|p| generation.is_none_or(|wanted| p.generation == Some(wanted)))
                 .map(|p| {
                     p.cancelled = true;
-                    (p.engine, p.cancellation(rid).to_frames())
+                    p.abort_target(rid)
                 })
                 .collect::<Vec<_>>()
         };
@@ -1952,8 +2058,8 @@ impl EngineClient {
             return Ok(false);
         }
         let mut failure = None;
-        for (engine, frames) in targets {
-            if let Err(error) = self.shared.send(engine, frames).await {
+        for target in targets {
+            if let Err(error) = target.send(&self.shared).await {
                 failure = Some(error);
             }
         }
@@ -2132,7 +2238,13 @@ async fn receive_outputs(
                 }
             }
             Ok(EngineOutput::Admission(reply)) => shared.dispatch_admission(reply),
-            Ok(EngineOutput::Batch(batch)) => shared.dispatch(*batch),
+            Ok(EngineOutput::Batch(batch)) => {
+                if let Err(error) = shared.dispatch(*batch) {
+                    warn!(%error, "invalid output batch closes the client");
+                    shared.close(StreamError::Protocol(error.to_string()));
+                    return;
+                }
+            }
             Ok(EngineOutput::Control(output)) => shared.dispatch_control(*output),
             // This client sends no control calls.
             Ok(EngineOutput::ControlReply(reply)) => {
@@ -2146,7 +2258,11 @@ async fn receive_outputs(
                 shared.close(StreamError::EngineDead);
                 return;
             }
-            Err(error) => warn!(%error, "dropping a malformed output message"),
+            Err(error) => {
+                warn!(%error, "invalid engine output; closing the client");
+                shared.close(StreamError::Protocol(error.to_string()));
+                return;
+            }
         }
     }
 }
@@ -2256,6 +2372,7 @@ mod tests {
             "racing".to_owned(),
             Stages {
                 submitted: Some(Pending {
+                    abort_sent: Arc::new(tokio::sync::Mutex::new(false)),
                     handed_off: false,
                     cancelled: false,
                     queued: Arc::new(AtomicUsize::new(0)),

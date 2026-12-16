@@ -56,7 +56,7 @@ use ts_control::{
     grammar::{GrammarConfig, GrammarKey, Grammars, ReasoningGrammar},
     ingress::{Admission, IngressLimits, LogprobServability},
     kv_events::{KvEventProgress, KvEventPublisher, KvEventsConfig},
-    output::{FinishLog, ForwardResult, LogprobPlan, OutputProcessor, Role, StreamedOutput},
+    output::{ForwardResult, LogprobPlan, OutputProcessor, RequestLogConfig, Role, StreamedOutput},
     shared_l2::{PoolClient, PoolError},
     startup,
     transport::EngineTransport,
@@ -416,6 +416,7 @@ struct FakeDevice {
     released: Arc<Mutex<Vec<(String, i32)>>>,
     /// Every plan run, in order.
     plans: Arc<Mutex<Vec<ExecutedPlan>>>,
+    forward_gate: Arc<Gate>,
     /// Every prefill row's request ID and matching prefix length.
     prefill_prefixes: Arc<Mutex<Vec<(String, i32)>>>,
     /// Cache ops run and not acknowledged yet, in the order they ran, each
@@ -629,6 +630,8 @@ struct WireRoom {
     sent_by: Vec<usize>,
     /// The transfer breaks.
     fails: bool,
+    /// Decode rejected a room still awaiting cancellation acknowledgments.
+    retiring: bool,
     /// The transfer breaks on this prefill rank alone.
     fails_on_prefill_rank: Option<usize>,
     /// Cancellation was requested; the peer must still acknowledge retirement.
@@ -774,6 +777,14 @@ impl TransferPeer for FakePeer {
             .retain_mut(|(rid, room, bootstrapped, failed)| {
                 let state = agreed.next().expect("one state per tracked request");
                 let (poll, retired) = (state[0], state[1]);
+                if wire.rooms.get(room).is_some_and(|room| room.retiring) {
+                    events.push(PdEvent::BootstrapFailed {
+                        rid: rid.clone(),
+                        room: *room,
+                    });
+                    events.push(PdEvent::Stopped(rid.clone()));
+                    return false;
+                }
                 let room = wire.rooms.entry(*room).or_default();
                 match TransferPoll::from_wire(poll).unwrap_or(TransferPoll::Failed) {
                     TransferPoll::Failed => {
@@ -984,6 +995,7 @@ impl EmbeddingReceiver for FakeReceiver {
                     row_start: 0,
                     row_count: item.rows,
                     rows: item.rows,
+                    rvq_bytes: None,
                 });
             }
             if !newly.is_empty() {
@@ -1122,6 +1134,13 @@ impl DataPlane for FakeDevice {
                     .zip(seeds.tokens.iter().cloned()),
             );
         }
+        if let Some(dp) = dispatch.dp {
+            assert_eq!(
+                dp.prompt_logprob_ranks.contains(&self.ep_rank),
+                dispatch.logprobs.is_some_and(|plan| plan.input.is_some()),
+                "the DP agreement must reflect this rank's current prompt chunk"
+            );
+        }
         if dispatch.dp.is_some_and(|dp| dp.idle_forward) {
             assert!(forward.is_none(), "an idle forward replaces the batch");
             *self.idle_forwards.lock().unwrap() += 1;
@@ -1227,6 +1246,7 @@ impl DataPlane for FakeDevice {
     }
 
     fn complete(&mut self, pending: ForwardResult) -> Result<ForwardResult, DataPlaneError> {
+        self.forward_gate.pass();
         *self.commits.lock().unwrap() += 1;
         Ok(pending)
     }
@@ -1965,6 +1985,7 @@ struct Rank {
     scheduler: Arc<Mutex<Option<SharedScheduler>>>,
     released: Arc<Mutex<Vec<(String, i32)>>>,
     plans: Arc<Mutex<Vec<ExecutedPlan>>>,
+    forward_gate: Arc<Gate>,
     /// What the rank's cache acknowledgments wait on.
     ack_gate: Arc<Gate>,
     /// The rank's cache acknowledgments: poll, kind, op id.
@@ -2130,6 +2151,7 @@ impl Drop for Engine {
         // A store query still waiting would hold its executor's close.
         for rank in &self.ranks {
             rank.storage_gate.open();
+            rank.forward_gate.open();
         }
         for rank in &mut self.ranks {
             if let Some(thread) = rank.thread.take() {
@@ -2200,6 +2222,8 @@ struct Setup {
     release_witness: Option<Arc<AtomicUsize>>,
     /// A separate metrics directory for each rank.
     metrics_dir: Option<PathBuf>,
+    /// Keep test producers alive through post-run gauge assertions.
+    metrics_exporters: Arc<Mutex<Vec<Arc<Exporter>>>>,
     /// Resident slots; decode can hold more requests than it forwards.
     resident_requests: Option<usize>,
     /// The fake device exposes the collective NCCL sleep region.
@@ -2363,7 +2387,6 @@ fn loop_config(in_flight_depth: usize, pipeline: bool, setup: &Setup) -> LoopCon
                 blockwise_logprob_order: false,
                 pipeline_parallel: pipeline,
                 disaggregated: pd.is_some(),
-                lm_head_tp_under_dp: false,
                 computes_prompt_logprobs: pd.is_none_or(|pd| pd.role != Role::Decode),
             },
         },
@@ -2596,9 +2619,9 @@ fn run_rank<F: Frontend>(
         None,
         role,
         false,
-        FinishLog {
-            enabled: true,
-            request_stats: true,
+        RequestLogConfig {
+            is_reporting_rank: true,
+            include_finish_stats: true,
         },
         metrics_dir.is_some(),
         None,
@@ -2672,6 +2695,11 @@ fn run_rank<F: Frontend>(
                     relay_endpoint: None,
                 })
                 .unwrap();
+                setup
+                    .metrics_exporters
+                    .lock()
+                    .unwrap()
+                    .push(exporter.clone());
                 EngineMetrics::new(
                     &exporter,
                     &EngineLabels {
@@ -2747,6 +2775,7 @@ fn fake_device(layout: Layout, rank: usize, setup: &Setup) -> FakeDevice {
         release_completed: setup.release_completed.clone(),
         execution_started: setup.execution_started.clone(),
         release_witness: setup.release_witness.clone(),
+        forward_gate: Gate::opened(),
         ack_polls: setup.cache_ack_polls.map_or(0, |polls| polls(rank)),
         replay_ack_polls: setup.replay_ack_polls.map(|polls| polls(rank)),
         controlled_replay: setup.controlled_replays.get(rank).cloned(),
@@ -2836,6 +2865,7 @@ async fn start_ranks_with(
                 scheduler: Arc::default(),
                 released: device.released.clone(),
                 plans: device.plans.clone(),
+                forward_gate: device.forward_gate.clone(),
                 ack_gate: device.ack_gate.clone(),
                 acknowledged: device.acknowledged.clone(),
                 idle_forwards: device.idle_forwards.clone(),
@@ -3011,6 +3041,7 @@ impl Frontend for ScriptedFrontend {
 struct ScriptedRank {
     retired: Vec<ts_wire::RequestRetired>,
     outcome: Result<(), String>,
+    _metrics_exporters: Arc<Mutex<Vec<Arc<Exporter>>>>,
     /// Its engine's control replies, on the engine's first rank.
     replies: Vec<ControlOutput>,
     finished: Vec<(String, String)>,
@@ -3236,6 +3267,7 @@ fn run_scripted_live(
                 ScriptedRank {
                     retired: retired.lock().unwrap().clone(),
                     outcome,
+                    _metrics_exporters: setup.metrics_exporters.clone(),
                     replies: replies.lock().unwrap().clone(),
                     finished: finished.lock().unwrap().clone(),
                     outputs: outputs.lock().unwrap().clone(),
@@ -3816,6 +3848,87 @@ async fn idle_load_reports_preserve_resident_cache_capacity() {
     assert_eq!(load.kv_total_pages, 512);
 }
 
+async fn assert_pending_work_reported_before_forward_completion(
+    engine: Engine,
+    expected_pending_tokens: i64,
+) {
+    *engine.ranks[0].forward_gate.open.lock().unwrap() = false;
+    let stream = engine
+        .client
+        .generate(request("cached-work", 33, budget(1)))
+        .await
+        .unwrap();
+    let mut observed = Vec::new();
+    let reported = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let snapshots = engine.client.fresh_loads(Duration::from_secs(3));
+            let values: Vec<_> = snapshots
+                .iter()
+                .map(|(_, load)| {
+                    (
+                        load.num_running,
+                        load.num_waiting,
+                        load.num_waiting_uncached_tokens,
+                    )
+                })
+                .collect();
+            if observed.last() != Some(&values) {
+                observed.push(values);
+            }
+            if let Some((_, load)) = snapshots
+                .into_iter()
+                .find(|(_, load)| load.num_waiting_uncached_tokens == Some(expected_pending_tokens))
+            {
+                break load;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    engine.ranks[0].forward_gate.open();
+    assert_eq!(tokens(&collect(stream).await), [1000]);
+    assert!(
+        reported.is_ok(),
+        "cached work was hidden until forward completion: {observed:?}"
+    );
+    let load = reported.unwrap();
+    assert_eq!(
+        (load.num_running, load.num_waiting),
+        (0, 1),
+        "running and waiting requests must be disjoint"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn device_cached_work_reaches_frontend_before_forward_completion() {
+    let engine = start_engine(0).await;
+    run(&engine.client, request("warm", 32, budget(1))).await;
+    assert_pending_work_reported_before_forward_completion(engine, 1).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_l2_cached_work_reaches_frontend_before_forward_completion() {
+    let engine = start_ranks_with(
+        Layout::Single,
+        0,
+        Tiers::SharedL2,
+        Setup {
+            pool: Some(Arc::new(Mutex::new(FakePool {
+                held: HashMap::from([("cached-work".to_owned(), 2)]),
+                ..FakePool::default()
+            }))),
+            ..Setup::default()
+        },
+    )
+    .await;
+    assert_pending_work_reported_before_forward_completion(engine, 1).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn uncached_work_reaches_frontend_before_forward_completion() {
+    assert_pending_work_reported_before_forward_completion(start_engine(0).await, 33).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_generates_its_budget() {
     for depth in [0, 1] {
@@ -3984,7 +4097,12 @@ async fn run_all(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn prompt_logprobs_and_alternatives_reach_the_frontend() {
-    for (layout, depth) in [(Layout::Single, 0), (Layout::Single, 1), (Layout::Tp(2), 1)] {
+    for (layout, depth) in [
+        (Layout::Single, 0),
+        (Layout::Single, 1),
+        (Layout::Tp(2), 1),
+        (Layout::Dp(2), 1),
+    ] {
         let engine = start_ranks_with(
             layout,
             depth,
@@ -10802,13 +10920,25 @@ fn a_profile_keeps_the_rounds_that_only_advance_storage() {
 }
 
 /// Read the real Prometheus files without involving a server or GPU.
-fn exported_gauges(directory: &Path) -> HashMap<String, f64> {
+fn exported_metric_values(
+    directory: &Path,
+    kind: &str,
+    suffix: Option<&str>,
+) -> HashMap<String, f64> {
     Python::attach(|py| {
         let globals = PyDict::new(py);
         globals
             .set_item("directory", directory.to_str().unwrap())
             .unwrap();
-        py.run(c"import glob, json\nfrom prometheus_client.mmap_dict import MmapedDict\nvalues = {json.loads(key)[1]: value for path in glob.glob(directory + '/gauge_*.db') for key, value, *_ in MmapedDict.read_all_values_from_file(path)}", Some(&globals), None).unwrap();
+        globals
+            .set_item(
+                "helper_path",
+                concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/prometheus.py"),
+            )
+            .unwrap();
+        globals.set_item("kind", kind).unwrap();
+        globals.set_item("suffix", suffix).unwrap();
+        py.run(c"import importlib.util\nspec = importlib.util.spec_from_file_location('ts_test_metrics', helper_path)\nmodule = importlib.util.module_from_spec(spec)\nspec.loader.exec_module(module)\nvalues = {sample['name']: sample['value'] for sample in module.collect_samples(directory) if sample['kind'] == kind and (suffix is None or sample['name'].endswith(suffix))}", Some(&globals), None).unwrap();
         globals
             .get_item("values")
             .unwrap()
@@ -10818,21 +10948,12 @@ fn exported_gauges(directory: &Path) -> HashMap<String, f64> {
     })
 }
 
-/// Histogram sample counts after the metrics adapter's real multiprocess export.
+fn exported_gauges(directory: &Path) -> HashMap<String, f64> {
+    exported_metric_values(directory, "gauge", None)
+}
+
 fn exported_histogram_counts(directory: &Path) -> HashMap<String, f64> {
-    Python::attach(|py| {
-        let globals = PyDict::new(py);
-        globals
-            .set_item("directory", directory.to_str().unwrap())
-            .unwrap();
-        py.run(c"from prometheus_client import CollectorRegistry, multiprocess\nregistry = CollectorRegistry()\nmultiprocess.MultiProcessCollector(registry, path=directory)\nvalues = {sample.name: sample.value for metric in registry.collect() for sample in metric.samples if sample.name.endswith('_count')}", Some(&globals), None).unwrap();
-        globals
-            .get_item("values")
-            .unwrap()
-            .unwrap()
-            .extract()
-            .unwrap()
-    })
+    exported_metric_values(directory, "histogram", Some("_count"))
 }
 
 #[test]
@@ -11145,6 +11266,56 @@ async fn wait_for_room(wire: &Arc<Mutex<Wire>>, room: u64, ready: impl Fn(&WireR
     })
     .await
     .unwrap_or_else(|_| panic!("room {room} never became ready"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn retiring_room_fails_bootstrap_and_decode_serves_the_next_request() {
+    let wire = Arc::new(Mutex::new(Wire {
+        prefill_ranks: 1,
+        ..Wire::default()
+    }));
+    wire.lock().unwrap().rooms.entry(42).or_default().retiring = true;
+    let engine = start_ranks_with(
+        Layout::Tp(2),
+        1,
+        Tiers::DeviceOnly,
+        Setup {
+            pd: Some(Pd {
+                role: Role::Decode,
+                wire: wire.clone(),
+            }),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let chunks = run(&engine.client, disaggregated("reuse", 42, 16, 3)).await;
+    assert!(tokens(&chunks).is_empty());
+    let last = chunks.last().unwrap();
+    assert_eq!(last.finish_reason.as_deref(), Some("abort"));
+    let details = &last.finish_details.as_ref().unwrap().0;
+    assert!(details.iter().any(|(k, v)| {
+        k == "message" && *v == Value::from(
+        "PD bootstrap failed because room 42 is still retiring. Retry with a new bootstrap_room."
+    )
+    }));
+    assert!(details
+        .iter()
+        .any(|(k, v)| k == "status_code" && *v == Value::from(409i64)));
+    assert!(wire.lock().unwrap().rooms[&42].preallocated.is_none());
+    wire.lock().unwrap().rooms.insert(
+        43,
+        WireRoom {
+            sent: Some(1000),
+            sent_by: vec![0],
+            ..WireRoom::default()
+        },
+    );
+    let next = run(&engine.client, disaggregated("next", 43, 16, 3)).await;
+    assert_eq!(tokens(&next), [1000, 1001, 1002]);
+    engine.settle().await;
+    for rank in 0..2 {
+        assert_eq!(engine.released_on(rank).len(), 2);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -13783,9 +13954,9 @@ fn event_loop_rejects_kv_event_publisher_when_draining_is_disabled() {
             None,
             Role::Plain,
             false,
-            FinishLog {
-                enabled: false,
-                request_stats: false,
+            RequestLogConfig {
+                is_reporting_rank: false,
+                include_finish_stats: false,
             },
             false,
             None,

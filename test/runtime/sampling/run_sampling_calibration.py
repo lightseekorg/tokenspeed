@@ -40,6 +40,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import msgspec
+
 if TYPE_CHECKING:
     from tokenspeed.runtime.entrypoints.wire_driver import Completion, WireDriver
 
@@ -361,7 +363,11 @@ def write_json(path: Path, value: Any) -> None:
 
 
 def json_snapshot(value: Any) -> Any:
-    """Keep invalid native float diagnostics readable in strict raw JSON records."""
+    """Preserve timing fields, bytes, and non-finite floats in raw JSON."""
+    if isinstance(value, msgspec.Struct):
+        value = msgspec.structs.asdict(value)
+    if isinstance(value, bytes):
+        return {"encoding": "hex", "data": value.hex()}
     if isinstance(value, float) and not math.isfinite(value):
         return repr(value)
     if isinstance(value, dict):

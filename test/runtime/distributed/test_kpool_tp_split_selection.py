@@ -50,6 +50,8 @@ register_cuda_ci(est_time=150, suite="runtime-4gpu", exclusive_group="process-gr
 _POOL, _PAGE, _KV_PAGE, _HEADS, _DIM, _TOPK_POOLS = 4, 16, 64, 32, 128, 512
 _FP8_MAX = 448.0
 _SCALE = _DIM**-0.5 * _HEADS**-0.5
+# The splits select what the whole selection does at any size; when the
+# runtime takes them is the gates' concern (test_kpool_prefill_plan.py).
 # A long prefix (two 8192-pool scoring windows), a short one, a cold prompt.
 _PREFIXES = [33_000, 3_000, 0]
 _EXTENDS = [700, 300, 100]
@@ -167,7 +169,6 @@ def _check_prefill(device: torch.device, group: tuple[int, ...], rank: int) -> N
         build_kpool_prefill_plan,
         build_kpool_row_share,
         select_kpool_prefill_pools,
-        splits_prefill_rows,
     )
 
     batch = _batch(
@@ -184,12 +185,6 @@ def _check_prefill(device: torch.device, group: tuple[int, ...], rank: int) -> N
         kpool=_POOL,
         index_rows_per_page=_PAGE,
         token_capacity=batch["q"].shape[0],
-    )
-    assert splits_prefill_rows(
-        num_rows=plan.num_prefill_tokens,
-        max_num_pools=plan.max_num_pools,
-        topk_pools=_TOPK_POOLS,
-        tp_size=len(group),
     )
 
     def select(share):

@@ -144,6 +144,50 @@ def test_reservation_covers_every_new_group(v41, backend, monkeypatch):
     assert reserved == [8192 * (_ENGRAM_WIDTH + _HIDDEN) + 2 * producer]
 
 
+class _State:
+    """An Iris all-reduce state stand-in whose two-shot records its capacity."""
+
+    def __init__(self, two_shot=None):
+        self.lamport_two_shot = two_shot
+
+    @staticmethod
+    def lamport_two_shot_supported(world_size, dtype):
+        return world_size == 4 and dtype == torch.bfloat16
+
+    def enable_lamport_two_shot(self, max_numel):
+        if self.lamport_two_shot is None:
+            self.lamport_two_shot = max_numel
+        elif self.lamport_two_shot < max_numel:
+            raise RuntimeError("Lamport two-shot was prepared below this capacity")
+
+
+def test_two_shot_is_enabled_only_where_its_heap_is_reserved(v41, backend, monkeypatch):
+    from tokenspeed_kernel.ops.communication import iris
+
+    monkeypatch.setattr(iris, "create_iris_heap", lambda: None)
+    group = (0, 1, 2, 3)
+    producer = 32 * 6 * _HIDDEN
+    states = {}
+    backend.iris.state = lambda group, dtype: states.get(group)
+
+    def prepare(group, **kwargs):
+        states.setdefault(group, _State())
+        return True
+
+    backend.prepare_all_reduce_buffers.side_effect = prepare
+    # A state this call creates was reserved with the two-shot's mailboxes.
+    v41.prepare_v41_all_reduce_buffers(_mapping(group), _HIDDEN, 0, 8192)
+    assert states[group].lamport_two_shot == producer
+    # The DSpark draft's call keeps it.
+    v41.prepare_v41_all_reduce_buffers(_mapping(group), _HIDDEN, 0, 8192)
+    assert states[group].lamport_two_shot == producer
+    # A state from before the reservation goes without one: its live heap
+    # cannot grow.
+    states[group] = _State()
+    v41.prepare_v41_all_reduce_buffers(_mapping(group), _HIDDEN, 0, 8192)
+    assert states[group].lamport_two_shot is None
+
+
 def test_capacity_is_bounded(v41, backend, monkeypatch):
     from tokenspeed.runtime.utils.env import global_server_args_dict
 
@@ -248,8 +292,6 @@ def _tp4_worker(rank, world_size, port, error_dict):
         rows = 32 * 6
         like = torch.empty((1, _HIDDEN), dtype=torch.bfloat16, device=device)
         shape = (rows, _HIDDEN)
-        # The 1 MiB default holds 102 rows: this step took RCCL.
-        assert not can_acquire_all_reduce_outputs((shape,), like, group)
         reserve_v41_all_reduce_heap(_mapping(group), _HIDDEN, 0, 8192)
         assert prepare_v41_all_reduce_buffers(_mapping(group), _HIDDEN, 0, 8192)
         # The draft prepares the same group again; the state already fits.

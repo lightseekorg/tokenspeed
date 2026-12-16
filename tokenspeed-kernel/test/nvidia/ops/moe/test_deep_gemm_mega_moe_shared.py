@@ -117,7 +117,7 @@ def process_group():
 
 def _apply(plan, w, x, weights, ids):
     return mega_moe.deep_gemm_mxfp4_mega_moe_apply(
-        plan, x, w, None, weights, ids, None, None, True, False
+        plan, x, w, None, weights, ids, None, None, True, False, routing_staged=False
     )
 
 
@@ -263,3 +263,174 @@ def test_filler_rows_get_no_routed_output(fused):
         assert torch.equal(got[rows:], unrouted[rows:])
         if not fused:
             assert not got[rows:].any()
+
+
+@pytest.mark.usefixtures("process_group")
+def test_direct_staging_skips_the_staging_kernel(monkeypatch):
+    """Verify direct activation and routing staging skips full staging.
+
+    MegaMHC and the fused router write the launch's inputs into the symmetric
+    buffer; MegaMoE then stages only what they did not write.
+    """
+    from tokenspeed_kernel.ops.moe import (
+        EplbDispatch,
+        moe_prepare_mega_moe_staging_buffers,
+        moe_topk,
+    )
+    from tokenspeed_kernel.ops.moe._deep_gemm import mega_moe_stage
+    from tokenspeed_kernel.ops.residual import (
+        try_mhc_shifted_post_pre_norm,
+        try_mhc_shifted_post_pre_norm_quantize_fp8,
+    )
+    from tokenspeed_kernel.thirdparty.cuda.mega_gate import (
+        is_bf16_mega_gate_available,
+    )
+    from tokenspeed_kernel.thirdparty.cuda.mega_mhc import (
+        is_mega_mhc_direct_staging_available,
+    )
+    from utils import assert_no_triton_compile
+
+    if not (is_bf16_mega_gate_available() and is_mega_mhc_direct_staging_available()):
+        pytest.skip("requires DeepGEMM bf16_mega_gate and mega_mhc staging targets")
+    plan = {
+        "persistent_max_num_tokens_per_gpu": 256,
+        "process_group": None,
+        "fast_math": True,
+        "prepare_mega_moe_staging_buffers": (
+            mega_moe.deep_gemm_mxfp4_mega_moe_apply._tokenspeed_prepare_mega_moe_staging_buffers
+        ),
+    }
+    w = _Experts()
+    mega_moe.deep_gemm_mxfp4_mega_moe_process_weights(plan, w)
+    # Direct staging writes the shared expert's scales, so it needs that expert.
+    assert moe_prepare_mega_moe_staging_buffers(plan, w, 8) is None
+    assert mega_moe.fuse_deep_gemm_mxfp4_mega_moe_shared_expert(
+        plan, w, *_shared_weights(8)
+    )
+    assert moe_prepare_mega_moe_staging_buffers(plan, w, 257) is None
+
+    g = torch.Generator(device="cuda").manual_seed(9)
+    tokens = 48
+    mhc = dict(
+        x=torch.randn(tokens, HIDDEN, device="cuda", dtype=torch.bfloat16, generator=g),
+        residual=torch.randn(
+            tokens, 4, HIDDEN, device="cuda", dtype=torch.bfloat16, generator=g
+        ),
+        pre=torch.rand(tokens, 4, device="cuda", generator=g),
+        post=torch.rand(tokens, 4, device="cuda", generator=g) * 2,
+        comb=torch.rand(tokens, 4, 4, device="cuda", generator=g).softmax(-2),
+        weight=torch.randn(24, 4 * HIDDEN, device="cuda", generator=g) * 0.03,
+        scale=torch.tensor([0.7, 1.1, 0.5], device="cuda"),
+        base=torch.randn(24, device="cuda", generator=g) * 0.1,
+        rms_eps=1e-20,
+        hc_eps=1e-6,
+        sinkhorn_iters=20,
+        norm_weight=(
+            torch.randn(HIDDEN, device="cuda", dtype=torch.bfloat16, generator=g) * 0.1
+            + 1
+        ),
+        norm_eps=1e-5,
+    )
+    gate_weight = (
+        torch.randn(EXPERTS, HIDDEN, device="cuda", generator=g) * 0.05
+    ).bfloat16()
+    bias = torch.randn(EXPERTS, device="cuda", generator=g) * 0.02
+
+    def route(x, **kwargs):
+        return moe_topk(
+            None,
+            TOP_K,
+            "sqrt_softplus",
+            "topk",
+            True,
+            1.0,
+            correction_bias=bias,
+            hidden_states=x,
+            gate_weight=gate_weight,
+            topk_weights_dtype=torch.float32,
+            override="deep_gemm_bf16_mega_gate",
+            **kwargs,
+        )
+
+    ref_res, ref_x, *_ = try_mhc_shifted_post_pre_norm(**mhc)
+    ref_weights, ref_ids = route(ref_x)
+    ref_out = _apply(plan, w, ref_x, ref_weights, ref_ids)
+
+    def stage_activations(rows):
+        buffers = moe_prepare_mega_moe_staging_buffers(plan, w, rows)
+        per_row = ("x", "residual", "pre", "post", "comb")
+        res, x, *_, codes, scales = try_mhc_shifted_post_pre_norm_quantize_fp8(
+            **{k: v[:rows] if k in per_row else v for k, v in mhc.items()},
+            y_fp8_out=buffers.x,
+            y_routed_sf_out=buffers.x_sf,
+            y_shared_sf_out=buffers.shared_x_sf,
+            shared_sf_block_m=buffers.shared_block_m,
+        )
+        assert codes.data_ptr() == buffers.x.data_ptr()
+        assert scales.data_ptr() == buffers.x_sf.data_ptr()
+        return buffers, res, x
+
+    def apply(buffers, x, topk_weights, topk_ids, *, routing_staged: bool, **kwargs):
+        return mega_moe.deep_gemm_mxfp4_mega_moe_apply(
+            plan,
+            x,
+            w,
+            None,
+            topk_weights,
+            topk_ids,
+            None,
+            None,
+            True,
+            False,
+            x_quantized=buffers.x_quantized,
+            routing_staged=routing_staged,
+            **kwargs,
+        )
+
+    # Compile the routing-only staging of this tile size first.
+    warm_buffers, _, warm_x = stage_activations(17)
+    apply(warm_buffers, warm_x, *route(warm_x), routing_staged=False)
+
+    stage_calls = {"full": 0, "routing": 0}
+    for name, key in (
+        ("stage_mxfp4_mega_moe_inputs", "full"),
+        ("stage_mega_moe_routing_inputs", "routing"),
+    ):
+        original = getattr(mega_moe, name)
+
+        def tracked(*args, original=original, key=key, **kwargs):
+            stage_calls[key] += 1
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(mega_moe, name, tracked)
+
+    buffers, res, x = stage_activations(tokens)
+    torch.testing.assert_close(res, ref_res, atol=1e-3, rtol=1e-3)
+    weights, ids = route(x, out=buffers.routing_out, topk_indices_dtype=torch.int64)
+    assert weights is buffers.topk_weights and ids is buffers.topk_idx
+    direct = apply(buffers, x, weights, ids, routing_staged=True)
+    assert stage_calls == {"full": 0, "routing": 0}
+    assert (direct.float() - ref_out.float()).norm() / ref_out.float().norm() < 0.02
+
+    # Staged routing must be the buffer's views, and EPLB maps its ids while
+    # staging, so it cannot take staged routing.
+    with pytest.raises(ValueError, match="symmetric buffer"):
+        apply(buffers, x, weights.clone(), ids, routing_staged=True)
+    eplb = EplbDispatch(
+        torch.arange(EXPERTS, device="cuda", dtype=torch.int32)[:, None],
+        torch.ones(EXPERTS, device="cuda", dtype=torch.int32),
+        torch.zeros(EXPERTS, device="cuda", dtype=torch.int64),
+        None,
+    )
+    live = torch.ones(tokens, device="cuda", dtype=torch.bool)
+    with pytest.raises(ValueError, match="EPLB"):
+        apply(
+            buffers, x, weights, ids, routing_staged=True, routing_prepared=(eplb, live)
+        )
+
+    # Without staged routing only the routes are staged, and a new row count
+    # of a warmed tile size compiles nothing.
+    with assert_no_triton_compile(mega_moe_stage._stage_mxfp4_mega_moe_inputs_kernel):
+        routed = apply(buffers, x, weights.clone(), ids.int(), routing_staged=False)
+    assert stage_calls == {"full": 0, "routing": 1}
+    torch.testing.assert_close(routed, direct, atol=0, rtol=0)

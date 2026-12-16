@@ -43,6 +43,7 @@ pub mod handshake;
 pub mod msgpack;
 pub mod multimodal;
 pub mod output;
+pub mod peer;
 pub mod ready;
 pub mod request;
 pub mod request_timing;

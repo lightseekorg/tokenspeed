@@ -27,7 +27,7 @@
 
 #include "fsm/forward_events.h"
 #include "scheduler/execution_plan.h"
-#include "scheduler/request_spec.h"
+#include "core/request_spec.h"
 
 namespace tokenspeed {
 

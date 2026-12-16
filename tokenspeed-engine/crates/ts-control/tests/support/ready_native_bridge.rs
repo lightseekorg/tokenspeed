@@ -112,9 +112,9 @@ fn prefill_worker_with_native_preparation(
             None,
             Role::Prefill,
             false,
-            FinishLog {
-                enabled: false,
-                request_stats: false,
+            RequestLogConfig {
+                is_reporting_rank: false,
+                include_finish_stats: false,
             },
             false,
             None,

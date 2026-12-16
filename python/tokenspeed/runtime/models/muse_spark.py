@@ -26,7 +26,7 @@ import re
 from collections.abc import Iterable
 from functools import partial
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol, cast
 
 import torch
 import torch.distributed as dist
@@ -51,7 +51,6 @@ from tokenspeed_kernel.ops.layernorm import (
 )
 from tokenspeed_kernel.ops.moe import (
     FUSED_ROUTING_MAX_TOKENS,
-    PreparedNvfp4Routing,
     gather_moe_routes,
     moe_sigmoid_bias_topk_routing,
     moe_sorted_gate_up,
@@ -1754,6 +1753,13 @@ class MuseSparkRouter(PreparedFP32RouterGEMV):
         )
 
 
+class _PreparedExpertRouting(Protocol):
+    """A selected expert kernel's buffers for Muse's fused top-k router."""
+
+    @property
+    def routing(self) -> object: ...
+
+
 class MuseSparkMoE(nn.Module):
     """Sharded SwiGLU experts with per-route post normalization.
 
@@ -1929,8 +1935,8 @@ class MuseSparkMoE(nn.Module):
         self.uses_petit = self.experts.plan["a2a_backend"] == "gluon_petit"
         if self.uses_petit and not self.exchanges_rank_local_rows:
             raise ValueError("Muse Spark runs Gluon Petit only under attention DP")
-        # Decode-sized batches route in the top-k kernel; each token count keeps its own GEMM workspace.
-        self.prepared_routing: dict[int, PreparedNvfp4Routing] = {}
+        # The fused decode router reuses the selected backend's per-layer metadata.
+        self.prepared_routing: dict[int, _PreparedExpertRouting | None] = {}
         self.iris_state: MuseIrisState | None = None
         self.owned_projections: _OwnedRowProjections | None = (
             _OwnedRowProjections(mapping.attn.tp_group)
@@ -2162,7 +2168,7 @@ class MuseSparkMoE(nn.Module):
         router_logits: torch.Tensor | None,
         num_global_tokens: int,
         max_num_tokens_per_gpu: int,
-        prepared: PreparedNvfp4Routing | None,
+        prepared: _PreparedExpertRouting | None,
         owned_rows: bool,
         *,
         payload: str,
@@ -2202,6 +2208,7 @@ class MuseSparkMoE(nn.Module):
             x_quantized=compressed_quantized,
             routing_prepared=prepared,
             deferred_out=deferred_out,
+            routing_staged=False,
         )
         if deferred_out is not None:
             assert gemm2_out.data_ptr() == deferred_out.data_ptr()
@@ -2436,17 +2443,22 @@ class MuseSparkMoE(nn.Module):
             or torch.cuda.is_current_stream_capturing()
         ):
             return
-        self.prepared_routing[tokens] = prepare_nvfp4_routing(
-            self.experts,
-            compressed_quantized,
-            topk_ids,
-            topk_weights,
-            None,
-            pdl_enabled(),
-        )
+        if self.experts.plan.get("prepare_routing") is None:
+            self.prepared_routing[tokens] = prepare_nvfp4_routing(
+                self.experts,
+                compressed_quantized,
+                topk_ids,
+                topk_weights,
+                None,
+                pdl_enabled(),
+            )
+        else:
+            self.prepared_routing[tokens] = cast(
+                _PreparedExpertRouting | None, self.experts.prepare_routing(tokens)
+            )
 
     def _select_experts(
-        self, router_logits: torch.Tensor, prepared: PreparedNvfp4Routing | None
+        self, router_logits: torch.Tensor, prepared: _PreparedExpertRouting | None
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Top-k route weights and ids; with prepared GEMMs the same launch fills their routing."""
         if prepared is not None:
@@ -2715,6 +2727,7 @@ class MuseSparkMoE(nn.Module):
             num_global_tokens=rows,
             max_num_tokens_per_gpu=rows,
             do_finalize=False,
+            routing_staged=False,
         )
         if route_map is None:
             # Map-less routes are in token order with every row defined.
@@ -2777,6 +2790,7 @@ class MuseSparkMoE(nn.Module):
                 num_global_tokens=sum(counts),
                 max_num_tokens_per_gpu=max(counts),
                 do_finalize=False,
+                routing_staged=False,
             )
             if not rows:
                 return hidden_states.new_empty((0, output_size))
@@ -3301,12 +3315,6 @@ class MuseSparkModel(BaseTransformerModel):
             quant_config=quant_config,
             prefix=prefix,
         )
-        self.norm = MuseSparkRMSNorm(
-            hidden_size=config.hidden_size,
-            eps=config.rms_norm_eps,
-            has_weight=True,
-            weight_offset=OUTPUT_GAIN_OFFSET,
-        )
         self.iris_state: MuseIrisState | None = None
         self.owned_projections: _OwnedRowProjections | None = (
             _OwnedRowProjections(mapping.attn.tp_group)
@@ -3317,6 +3325,14 @@ class MuseSparkModel(BaseTransformerModel):
         # set by prepare_monokernel_state once the Iris collectives exist.
         # None with the regular layers.
         self.monokernel_state: MuseSparkMonokernelState | None = None
+
+    def resolve_norm(self, config: MuseSparkConfig) -> nn.Module:
+        return MuseSparkRMSNorm(
+            hidden_size=config.hidden_size,
+            eps=config.rms_norm_eps,
+            has_weight=True,
+            weight_offset=OUTPUT_GAIN_OFFSET,
+        )
 
     def resolve_layers(
         self,
@@ -3554,16 +3570,20 @@ class MuseSparkModel(BaseTransformerModel):
         across a capture.
         """
         if owned_global_rows is None:
-            # The final capture (index num_layers + 1) gathers like the last layer's.
-            layer = self.layers[min(layer_index, len(self.layers) - 1)]
+            if layer_index < len(self.layers):
+                comm = self.layers[layer_index].comm_manager
+                scattered = comm.needs_pre_attn_all_gather()
+                gather = comm.gather_residual
+            else:
+                # The final capture (num_layers + 1) is in the last layer's MLP layout.
+                comm = self.layers[-1].comm_manager
+                scattered = comm.needs_final_all_gather()
+                gather = comm.gather_final_residual
             tap = hidden_states
             # Scattered rows are rounded before the gather, so it moves BF16.
-            if (
-                ctx.target_capture_sink is None
-                or layer.comm_manager.needs_pre_attn_all_gather()
-            ):
+            if ctx.target_capture_sink is None or scattered:
                 tap = tap.to(self.embed_tokens.weight.dtype)
-            tap = layer.comm_manager.gather_residual(tap, ctx)
+            tap = gather(tap, ctx)
         elif self.iris_state is None:
             tap = self.owned_projections.gather_rows(
                 hidden_states.to(self.embed_tokens.weight.dtype), owned_global_rows

@@ -19,6 +19,15 @@ a sequence-parallel layer: reduce a rank's share of the rows (plus the few
 rows every rank needs), work on that share, and store the result to every
 rank. Each uses channel 0 of its own buffer's signal pad for its barrier.
 
+## Token all-gather and reduce-scatter
+
+The NVIDIA Triton token all-gather launches eight CTAs per rank, including
+ranks with zero rows. Reduce-scatter scales from four to 32 CTAs using the
+largest rank's row count. Both collectives need matching grids across ranks
+because each CTA synchronizes with its peers by block index.
+With PDL enabled, both wait for the producer and trigger dependents before
+the entry barrier. Consumers must wait before reading the collective's output.
+
 ## Plain all-reduce through FlashInfer BT
 
 `flashinfer_all_reduce` (`allreduce_fusion.py`, SM100 and newer) runs
@@ -289,6 +298,8 @@ matches; CUDA graph replays need no host state.
 reserves `4 * ranks * cap_bytes` of symmetric memory before the KV cache is
 sized. Calls on a group run in the same order on every rank and never
 overlap one another; every wait is bounded by the state's timeout and traps.
+With PDL, each call waits before reading the shared counter and signals
+dependents after writing the output, before updating the counter.
 The runtime prepares one per KVP group (`prepare_small_exchange`), and
 `AutoBackend` routes fitting `all_gather_single`, equal-split
 `all_to_all_single` and `all_gather` calls to it (on a multicast group, an
@@ -306,9 +317,11 @@ words is armed, then re-arms it. Its own call count and parity slots order its
 calls as described earlier, and its workspace holds
 `2 * ranks * float_cap_bytes`; a `float_cap_bytes` of 0 allocates none. A
 gather of 256 KiB per rank or more runs on every SM, a smaller one on 64 CTAs.
-`AutoBackend.all_gather_float_words_single` takes it where it serves the size;
-the owned decode top-k gathers its scores and query rider through it, so the
-KVP decode prepares it only for DSA models. That owned selection
+`AutoBackend.all_gather_float_words_single` uses it for fitting payloads.
+For DSA decode, `cute_dsl_ll_all_gather_with_query` reads separate scores
+and query heads in the same push. It receives scores in rank order and
+query heads in token order, so attention can use them directly. Both
+variants share the float workspace, prepared only for DSA. The owned selection
 (`dsa_select_owned_candidates`) runs on SM100 and SM103 only, so on SM107 a
 DSA model under KVP reserves this workspace without using it: 128 MiB per rank
 at KVP 8 (`2 * 8 * 8 MiB`), beside the 32 MiB byte workspace
@@ -316,6 +329,27 @@ at KVP 8 (`2 * 8 * 8 MiB`), beside the 32 MiB byte workspace
 per-rank gather of 120 KiB takes 6.7 us (NCCL 23.6 us), 944 KiB 18.1 us
 (46.3 us), 1.84 MiB 31.5 us (47.7 us), 3.69 MiB 59.4 us (72.2 us), and
 7.38 MiB 124 us (137 us).
+
+`cute_dsl_ll_broadcast` overwrites a tensor of whole 32-bit words on every
+rank with one root rank's, in place, through the same LL units: the root stores
+each unit into every peer's slot of the call's parity (one store through the
+multicast address where it maps), and each peer polls its own slot. A final
+unit of fewer than four words carries zeros past them. Since only the root
+stores, nothing a peer sends tells the root it finished reading: each peer
+acks the call (its count, released at system scope) into the root's workspace
+once all its CTAs have read, and the root's call `n` waits for every peer's
+ack of call `n - 1` after its stores, so call `n + 1` never overwrites a slot
+a peer still reads, while the wait stays off the peers' critical path. The
+state (`create_ll_broadcast_state`, collective, voted as above) holds its call
+count, peer addresses and acks in the head of its own symmetric workspace of
+`4 * cap_bytes` plus 128 bytes or more, and no other device memory.
+`AutoBackend` prepares one for the attention TP group (`prepare_broadcast`),
+sized for the sampler's packed verify outputs, and routes
+`broadcast_from_first_rank` calls that fit it there; larger calls and partial
+words keep the generic broadcast, as does the NCCL-only switch. On 8 GPUs over
+two nodes (212-SM GPUs), a captured 4352-byte broadcast behind a 1 us
+kernel takes about 4.2 us through multicast and 5.3 us with per-peer stores,
+where NCCL's takes 14 to 17 us.
 
 
 ## BF16 TP projections

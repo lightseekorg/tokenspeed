@@ -233,3 +233,51 @@ fn engine_metadata_preserves_optional_output_vocabulary_size() {
         }
     });
 }
+
+#[test]
+fn control_timeout_errors_preserve_python_recovery_semantics() {
+    use std::time::Duration;
+    use ts_client::{Error, StreamError};
+    Python::initialize();
+    Python::attach(|py| {
+        let queue = crate::control_error(Error::ControlQueueTimeout {
+            operation: "flush_cache",
+            timeout: Duration::from_secs(1),
+        });
+        let fatal = crate::control_error(Error::Unavailable(StreamError::ControlTimeout {
+            operation: "flush_cache",
+            timeout: Duration::from_secs(2),
+        }));
+        let other = crate::control_error(Error::Unavailable(StreamError::EngineDead));
+        let native = PyModule::new(py, "tokenspeed_engine._native").unwrap();
+        super::_native(&native).unwrap();
+        let locals = PyDict::new(py);
+        locals.set_item("native", native).unwrap();
+        locals.set_item("queue", queue.value(py)).unwrap();
+        locals.set_item("fatal", fatal.value(py)).unwrap();
+        locals.set_item("other", other.value(py)).unwrap();
+        py.run(
+            &CString::new(
+                r#"
+def classify(error):
+    try:
+        raise error
+    except native.ControlQueueTimeout:
+        return "retry"
+    except native.ControlTimeout:
+        return "recover"
+    except native.EngineError:
+        return "other"
+assert classify(queue) == "retry"
+assert classify(fatal) == "recover"
+assert classify(other) == "other"
+assert "flush_cache" in str(queue) and "flush_cache" in str(fatal)
+"#,
+            )
+            .unwrap(),
+            Some(&locals),
+            None,
+        )
+        .unwrap();
+    });
+}

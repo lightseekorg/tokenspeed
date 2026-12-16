@@ -32,9 +32,13 @@ import pytest
 import torch
 from tokenspeed_kernel.ops.sampling import blockwise_logprobs
 from tokenspeed_kernel.ops.sampling.torch import torch_block_sumexp
-from tokenspeed_kernel.registry import KernelRegistry
+from tokenspeed_kernel.registry import KernelRegistry, register_kernel
 from tokenspeed_kernel.selection import select_kernel
-from tokenspeed_kernel.signature import dense_tensor_format, format_signature
+from tokenspeed_kernel.signature import (
+    dense_tensor_format,
+    format_signature,
+    format_signatures,
+)
 
 BLOCK = 32768
 VOCAB = 4 * BLOCK
@@ -43,6 +47,12 @@ VOCAB = 4 * BLOCK
 def _logits(rows: int, seed: int) -> torch.Tensor:
     gen = torch.Generator().manual_seed(seed)
     return torch.randn(rows, VOCAB, generator=gen) * 4
+
+
+def _bits(values: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    # A NaN's payload depends on the CPU kernels (aarch64 gives a half-precision
+    # row's NaN as 0x7fffffff), so every NaN compares as the default NaN.
+    return torch.where(values.isnan(), float("nan"), values).view(dtype)
 
 
 def test_leaf_is_registered_as_the_batch_invariant_torch_solution():
@@ -137,6 +147,42 @@ def test_logprobs_match_log_softmax_up_to_tree_rounding():
     )
 
 
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize(
+    "dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64]
+)
+@pytest.mark.parametrize("form", ["negative-cross-entropy", "direct"])
+def test_logprobs_match_explicit_fp32_promotion(device, dtype, form):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA is unavailable")
+    torch.manual_seed(761)
+    storage = torch.randn(8, 2 * BLOCK + 7, device=device, dtype=dtype)
+    logits = storage[:, : 2 * BLOCK]
+    logits[1].fill_(-0.0)
+    logits[1, 7] = 0.0
+    logits[2].fill_(0.0)
+    logits[2, 7] = -0.0
+    logits[3, 7] = float("inf")
+    logits[4].fill_(float("-inf"))
+    logits[5, 7] = float("nan")
+    logits[6, 7] = logits[6, BLOCK + 7] = 100
+    # Float64 must round before selection, including a negative value that
+    # becomes -0.0 before a later +0.0 in the original FP32 maximum.
+    logits[7].fill_(-1.0)
+    logits[7, 0] = -1e-50
+    logits[7, 1] = 0.0
+    targets = torch.arange(8, device=device)
+    before = logits.clone()
+    expected = blockwise_logprobs(
+        logits.float(), targets, vocab_block=BLOCK, form=form, override="torch"
+    )
+    actual = blockwise_logprobs(
+        logits, targets, vocab_block=BLOCK, form=form, override="torch"
+    )
+    assert torch.equal(_bits(actual, torch.uint8), _bits(expected, torch.uint8))
+    assert torch.equal(logits.contiguous().view(torch.uint8), before.view(torch.uint8))
+
+
 def test_logprobs_refuse_misshaped_inputs():
     logits = _logits(2, 7)
     targets = torch.zeros(2, dtype=torch.int64)
@@ -172,3 +218,118 @@ def test_logprob_form_controls_zero_sign(dtype, form):
     assert torch.equal(actual[2:].view(torch.int32), direct[2:].view(torch.int32))
     with pytest.raises(ValueError, match="logprob form"):
         blockwise_logprobs(logits, targets, vocab_block=BLOCK, form="invalid")
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("rows", [0, 1, 33])
+@pytest.mark.parametrize("blocks", [1, 5, 17])
+@pytest.mark.parametrize("form", ["negative-cross-entropy", "direct"])
+def test_logprobs_preserve_the_original_block_fold(device, rows, blocks, form):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA is unavailable")
+    block = 1024
+    torch.manual_seed(507)
+    storage = torch.randn(rows, blocks * block + 7, device=device)
+    logits = storage[:, : blocks * block]
+    targets = torch.arange(rows, device=device) % (blocks * block)
+    if rows:
+        logits[0].fill_(-20.0)
+        logits[0, :block] = 0.0
+    if rows > 4:
+        logits[1, 0] = float("nan")
+        logits[2].fill_(-float("inf"))
+        logits[3, 0] = float("inf")
+        logits[4].fill_(-0.0)
+    shifted = logits - logits.max(dim=-1).values[:, None]
+    partials = torch_block_sumexp(shifted, block_size=block)
+    # The reference keeps each FP32 addition as a separate Torch operation.
+    total = partials[:, 0]
+    for column in range(1, blocks):
+        total = total + partials[:, column]
+    target = shifted.gather(1, targets[:, None]).squeeze(1)
+    normalizer = torch.log(total)
+    expected = target - normalizer if form == "direct" else -(normalizer - target)
+    actual = blockwise_logprobs(
+        logits, targets, vocab_block=block, form=form, override="torch"
+    )
+    assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("form", ["direct", "negative-cross-entropy"])
+@pytest.mark.parametrize(
+    "raw_feature,raw_signature", [(True, True), (False, True), (True, False)]
+)
+def test_raw_logit_capability_uses_selected_leaf(
+    dtype, form, raw_feature, raw_signature
+):
+    registry = KernelRegistry.get()
+    snapshot = registry.snapshot()
+    signatures = format_signatures("shifted", "dense", {torch.float32})
+    if raw_signature:
+        signatures |= {
+            format_signature(
+                logits=dense_tensor_format(dtype),
+                row_max=dense_tensor_format(torch.float32),
+            )
+        }
+    features = {"batch_invariant"} | ({"row_max"} if raw_feature else set())
+    try:
+
+        @register_kernel(
+            "sampling",
+            "block_sumexp",
+            name="test_raw_block_sumexp",
+            solution="test_raw",
+            features=features,
+            signatures=signatures,
+        )
+        def raw_sumexp(logits, *, block_size, row_max=None):
+            # The leaf's input contract must agree with its advertised capability.
+            assert (row_max is not None) == (raw_feature and raw_signature)
+            if row_max is not None:
+                assert logits.dtype == dtype
+                logits = logits.float() - row_max[:, None]
+            return torch_block_sumexp(logits, block_size=block_size)
+
+        torch.manual_seed(761)
+        logits = torch.randn(4, 2 * 128 + 3, dtype=dtype)[:, :256]
+        logits[1].fill_(-0.0)
+        logits[1, 0] = 0.0
+        logits[2].fill_(-torch.inf)
+        logits[3, 9] = torch.nan
+        ids = torch.tensor([1, 0, 7, 9])
+        expected = blockwise_logprobs(
+            logits, ids, vocab_block=128, form=form, override="torch"
+        )
+        for selection in (
+            {"solution": "test_raw"},
+            {"override": "test_raw_block_sumexp"},
+        ):
+            actual = blockwise_logprobs(
+                logits, ids, vocab_block=128, form=form, **selection
+            )
+            assert torch.equal(_bits(actual, torch.int32), _bits(expected, torch.int32))
+    finally:
+        registry.restore(snapshot)
+
+
+@pytest.mark.parametrize("block", [16384, 32768])
+def test_blockwise_fold_warms_once_for_runtime_rows(device, block):
+    from tokenspeed_kernel.ops.sampling.triton.full_vocab import _full_vocab_sum
+    from utils import assert_no_triton_compile
+
+    logits = torch.randn(9, VOCAB, device=device)
+    ids = torch.zeros(9, dtype=torch.int64, device=device)
+    blockwise_logprobs(
+        logits[:1], ids[:1], vocab_block=block, form="direct", override="torch"
+    )
+    with assert_no_triton_compile(_full_vocab_sum):
+        for rows in (2, 3, 9):
+            blockwise_logprobs(
+                logits[:rows],
+                ids[:rows],
+                vocab_block=block,
+                form="direct",
+                override="torch",
+            )

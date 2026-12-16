@@ -45,6 +45,9 @@ from typing import TYPE_CHECKING
 
 import torch
 from tokenspeed_kernel.ops.attention import dsv41
+from tokenspeed_kernel.ops.sampling.triton import (
+    dspark_block_greedy_ascend_prefers_step_major,
+)
 
 from tokenspeed.runtime.distributed.process_group_manager import (
     process_group_manager as pg_manager,
@@ -215,27 +218,21 @@ class _PendingVerifyFeedback:
         return result
 
 
-class DSparkVerifyProvider:
-    """Keep device allocation and graph storage with the DSpark drafter."""
+class _ScratchWindows:
+    """One scratch page standing in for every stage's window during warmup.
 
-    def __init__(self, drafter: DeepseekV41DSpark):
-        self.drafter = drafter
+    The real windows live in the target's SWA pool, which the drafter does
+    not hold. Warmup writes only negative slots, which store nothing; the
+    page supplies the BF16 [pages, 64, 512] geometry the row kernel compiles
+    for.
+    """
 
-    def allocate(self, packet, *, graph_bs, query_capacity):
-        d = self.drafter
-        buffers = d._verify_budget_buffers[graph_bs]
-        buffers.packet.copy_(packet, non_blocking=True)
-        for slot, host in enumerate(buffers.packet_hosts):
-            if host is packet:
-                # The ring slot stays busy until its upload has completed.
-                event = torch.cuda.Event()
-                event.record()
-                buffers.packet_events[slot] = event
-        d.prepare_verify_budget_layout(
-            buffers.packet[3:].view(graph_bs, d.block_size),
-            batch_size=graph_bs,
-            query_capacity=query_capacity,
-        )
+    def __init__(self, window: torch.Tensor) -> None:
+        self.window = window
+
+    def dspark_kv(self, stage: int) -> torch.Tensor:
+        del stage
+        return self.window
 
 
 class DeepseekV41DSpark(BaseDrafter):
@@ -273,10 +270,14 @@ class DeepseekV41DSpark(BaseDrafter):
         self.target_model: torch.nn.Module | None = None
         self.lm_head: torch.nn.Module | None = None
         self.tp_group: tuple[int, ...] | None = None
-        self.block_size = int(self.model.block_size)
         validate_block_widths(
-            "DSPARK", self.block_size, spec_num_steps, spec_num_tokens
+            "DSPARK",
+            self.model.block_size,
+            spec_num_steps,
+            spec_num_tokens,
+            allow_shorter=True,
         )
+        self.block_size = spec_num_steps
         self.target_layer_ids = list(self.model.target_layer_ids)
         self.hidden_width = len(self.target_layer_ids) * int(self.model.hidden_size)
         max_bs = int(self.input_buffers.max_bs)
@@ -359,7 +360,22 @@ class DeepseekV41DSpark(BaseDrafter):
             policy=policy,
             feedback=VerifyFeedback(draft_width=self.block_size),
             costs=VerifyCostTable(),
-            provider=DSparkVerifyProvider(self),
+        )
+
+    def _allocate_verify_budget(self, packet, *, graph_bs, query_capacity):
+        """Upload the host decision and publish the drafter-owned device layout."""
+        buffers = self._verify_budget_buffers[graph_bs]
+        buffers.packet.copy_(packet, non_blocking=True)
+        for slot, host in enumerate(buffers.packet_hosts):
+            if host is packet:
+                # The ring slot stays busy until its upload has completed.
+                event = torch.cuda.Event()
+                event.record()
+                buffers.packet_events[slot] = event
+        self.prepare_verify_budget_layout(
+            buffers.packet[3:].view(graph_bs, self.block_size),
+            batch_size=graph_bs,
+            query_capacity=query_capacity,
         )
 
     def slot_state_rows(self, slot: int) -> list[torch.Tensor]:
@@ -400,9 +416,17 @@ class DeepseekV41DSpark(BaseDrafter):
         if self.draft_model.mapping.attn.tp_size != 1:
             raise ValueError("sampled V4.1 DSpark requires attention TP1")
         if isinstance(sampling_backend, FlashInferSamplingBackend):
-            if self.adaptive_verify is None:
+            # flashinfer verifies these drafts adaptively (the packed
+            # token-wise rule) or at fixed width by block or synthetic
+            # verification.
+            if (
+                self.adaptive_verify is None
+                and not sampling_backend.block_verify
+                and sampling_backend.config.synthetic_acceptance_length is None
+            ):
                 raise ValueError(
-                    "flashinfer sampled V4.1 DSpark requires adaptive verification"
+                    "flashinfer sampled V4.1 DSpark requires adaptive, block, "
+                    "or synthetic verification"
                 )
         elif isinstance(sampling_backend, SonicSamplingBackend):
             if self.adaptive_verify is not None:
@@ -415,8 +439,8 @@ class DeepseekV41DSpark(BaseDrafter):
                 )
         else:
             raise ValueError(
-                "sampled V4.1 DSpark requires adaptive flashinfer or "
-                "fixed-width sonic verification"
+                "sampled V4.1 DSpark requires adaptive, block, or synthetic "
+                "flashinfer, or fixed-width sonic verification"
             )
         vocab_size = int(self.vocab_size)
         self._sampled_workspace = dspark_sampled_workspace(
@@ -931,7 +955,7 @@ class DeepseekV41DSpark(BaseDrafter):
                 packet[3 : 3 + actual_bs * self.block_size].copy_(
                     torch.tensor(scores, dtype=torch.float32).flatten()
                 )
-            self.adaptive_verify.provider.allocate(
+            self._allocate_verify_budget(
                 packet, graph_bs=batch_size, query_capacity=selected
             )
         self._record_verify_budget(
@@ -1042,7 +1066,7 @@ class DeepseekV41DSpark(BaseDrafter):
             )
             selected = int(packet[0].item())
         if selected != full:
-            self.adaptive_verify.provider.allocate(
+            self._allocate_verify_budget(
                 packet,
                 graph_bs=padded_bs,
                 query_capacity=selected,
@@ -1185,30 +1209,45 @@ class DeepseekV41DSpark(BaseDrafter):
         if self.dp_local_graph and int(self.draft_model.mapping.attn.tp_size) == 1:
             # Warm the serving-time device budget kernel for this bucket so
             # finish_round never triggers Triton JIT compilation while serving.
-            # Size dummy candidates to the real bucket count so CAP_BLOCK
+            # Reuse InputBuffers slices and device_decision so pointer dtypes
+            # (req_pool_indices_buf is int64) and alignment match finish_round.
+            # Size dummy candidates to the real bucket count so cap_block
             # matches serving when graph_bs >= 416 (>128 candidates).
-            n_cap = max(len(self.decode_graph_query_capacities(graph_bs)) - 1, 1)
+            stream.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(stream):
-                dsv41.select_verify_budget(
-                    self.confidence_scores,
-                    request_slots=torch.zeros(1, dtype=torch.int32, device=self.device),
-                    seq_lens=torch.ones(1, dtype=torch.int32, device=self.device),
-                    profile_ranges=torch.tensor(
+                if buffers.device_cal is not None:
+                    profile_ranges = buffers.device_cal.ranges
+                    profile_native_ms = buffers.device_cal.native_ms
+                    profile_capacities = buffers.device_cal.capacities
+                    profile_step_ms = buffers.device_cal.step_ms
+                else:
+                    n_cap = max(
+                        len(self.decode_graph_query_capacities(graph_bs)) - 1, 1
+                    )
+                    profile_ranges = torch.tensor(
                         [[1, 1024]], dtype=torch.int32, device=self.device
-                    ),
-                    profile_native_ms=torch.ones(
+                    )
+                    profile_native_ms = torch.ones(
                         1, dtype=torch.float32, device=self.device
-                    ),
-                    profile_capacities=torch.full(
+                    )
+                    profile_capacities = torch.full(
                         (n_cap,),
                         max(graph_bs, 1),
                         dtype=torch.int32,
                         device=self.device,
-                    ),
-                    profile_step_ms=torch.ones(
+                    )
+                    profile_step_ms = torch.ones(
                         (1, n_cap), dtype=torch.float32, device=self.device
-                    ),
-                    selected_out=torch.empty(3, dtype=torch.int32, device=self.device),
+                    )
+                dsv41.select_verify_budget(
+                    self.confidence_scores,
+                    request_slots=self.input_buffers.req_pool_indices_buf[:1],
+                    seq_lens=self.input_buffers.seq_lens_buf[:1],
+                    profile_ranges=profile_ranges,
+                    profile_native_ms=profile_native_ms,
+                    profile_capacities=profile_capacities,
+                    profile_step_ms=profile_step_ms,
+                    selected_out=buffers.device_decision,
                     padded_bs=graph_bs,
                     context_advance=2 * self.spec_num_tokens,
                     min_batch_size=self.adaptive_min_batch_size,
@@ -1602,10 +1641,29 @@ class DeepseekV41DSpark(BaseDrafter):
             draft_ctx,
             confidence_hidden_out=capture,
         )
-        local_logits = self.model.local_base_logits(draft_hidden, self.lm_head.weight)
+        markov_vocab = int(self.model.markov_projection.num_embeddings_per_partition)
+        step_major = (
+            self._sampled_workspace is None
+            and self.candidates is not None
+            and dspark_block_greedy_ascend_prefers_step_major(
+                draft_hidden.device,
+                self.model.markov_head.embedding.weight,
+                self.model.markov_head.projection.weight,
+                markov_vocab,
+                self.model.markov_projection.shard_indices.num_org_elements,
+                int(self.candidates.shape[1]),
+            )
+        )
+        logits_input = (
+            draft_hidden.transpose(0, 1).contiguous() if step_major else draft_hidden
+        )
+        local_logits = self.model.local_base_logits(logits_input, self.lm_head.weight)
+        if step_major:
+            # Keep [batch, block, vocab] shape while each [:, step, :] slice is
+            # contiguous [batch, vocab] for zero-copy DeepGEMM + argmax.
+            local_logits = local_logits.transpose(0, 1)
         # The greedy step's shard offsets come from the Markov projection, so
         # the target head's logits must span its local vocabulary.
-        markov_vocab = int(self.model.markov_projection.num_embeddings_per_partition)
         if local_logits.shape[-1] != markov_vocab:
             raise ValueError(
                 "DSpark base logits do not span the Markov projection's local "
@@ -1623,6 +1681,7 @@ class DeepseekV41DSpark(BaseDrafter):
                 self.candidates,
                 self.partials,
                 next_tokens[num_extends:, 1:],
+                mutate_logits=True,
             )
         else:
             slots = self.input_buffers.req_pool_indices_buf[num_extends : base_ctx.bs]
@@ -1731,6 +1790,54 @@ class DeepseekV41DSpark(BaseDrafter):
         next_tokens[:num_prefill_outputs].clamp_(0, int(self.vocab_size) - 1)
         next_tokens[num_extends:].clamp_(0, int(self.vocab_size) - 1)
         return next_tokens
+
+    @torch.inference_mode()
+    def warmup_extend(self, num_tokens: int) -> None:
+        """Compile the anchor and context-window kernels ``run`` launches.
+
+        A prefill-only role skips the decode warmup that reaches ``run``, so
+        its first served prefill would compile them. Warms both anchor layouts
+        (dense rows, and packed verify rows with the int64 boundaries
+        ``prepare_verify_layout`` writes) and the window write at the target's
+        int64 SWA slots, together with the projections ahead of it.
+        """
+        del num_tokens
+        device, width = self.device, self.spec_num_tokens
+        accept_lengths = torch.ones((1,), dtype=torch.int32, device=device)
+        next_tokens = torch.empty((1, width), dtype=torch.int32, device=device)
+        dsv41.dspark_anchors(
+            torch.zeros((1,), dtype=torch.int32, device=device),
+            accept_lengths,
+            torch.zeros((0,), dtype=torch.int64, device=device),
+            1,
+            width,
+            next_tokens,
+            torch.zeros((0,), dtype=torch.int64, device=device),
+            num_prefill_outputs=1,
+            decode_query_indptr=None,
+        )
+        dsv41.dspark_anchors(
+            torch.zeros((width,), dtype=torch.int32, device=device),
+            accept_lengths,
+            torch.zeros((1,), dtype=torch.int64, device=device),
+            0,
+            width,
+            next_tokens,
+            torch.zeros((1,), dtype=torch.int64, device=device),
+            num_prefill_outputs=0,
+            decode_query_indptr=torch.tensor([0, 1], dtype=torch.int64, device=device),
+        )
+        window = torch.zeros(
+            (1, 64, int(self.model.attention_params["head_dim"])),
+            dtype=torch.bfloat16,
+            device=device,
+        )
+        self.model.write_context_kv(
+            torch.zeros((1, self.hidden_width), dtype=torch.bfloat16, device=device),
+            torch.zeros((1,), dtype=torch.int64, device=device),
+            torch.full((1,), -1, dtype=torch.int64, device=device),
+            _ScratchWindows(window),
+        )
 
     def draft(self, *args, **kwargs) -> torch.Tensor | None:
         raise RuntimeError("DSPARK drafts through run() with target captures.")

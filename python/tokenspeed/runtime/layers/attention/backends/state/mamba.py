@@ -25,7 +25,6 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping, Sequence
-from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -77,6 +76,7 @@ from tokenspeed_kernel.ops.kvcache.triton import (
     store_state_rows,
 )
 from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.workspace import persistent_workspace_region
 
 from tokenspeed.runtime.execution.breakable_cuda_graph import (
     scrub_padding_tail,
@@ -92,7 +92,7 @@ from tokenspeed.runtime.layers.attention.backends.base import (
 from tokenspeed.runtime.layers.attention.backends.state.checkpoint import (
     STATE_TABLE_SLOTS,
     InForwardStateCheckpoints,
-    compute_state_block_indices,
+    compute_group_state_block_indices,
     in_forward_state_checkpoints,
     scan_checkpoint_plan,
 )
@@ -103,6 +103,7 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.cache_runtime import (
     cache_debug_enabled,
 )
 from tokenspeed.runtime.layers.attention.linear.gdn import fused_gdn_gating
+from tokenspeed.runtime.utils.host_sync import host_to_device
 from tokenspeed.runtime.utils.tensor import upload_packed
 
 logger = logging.getLogger(__name__)
@@ -524,6 +525,27 @@ class MambaAttnBackend(AttentionBackend):
         """Whether target decode publishes state after acceptance."""
         return not self.is_draft and self.spec_num_tokens > 1
 
+    def warmup_decode_kernels(self) -> None:
+        """Compile the target verify's state paging (``_verify_state_blocks``):
+        one live request whose table holds no block resolves into the
+        batch-of-one page rows, which every refresh rewrites."""
+        super().warmup_decode_kernels()
+        if not (self.state_paging_active and self.deferred_state_commit):
+            return
+        groups = self._state_groups()
+        table = torch.zeros((1, 2), dtype=torch.int32, device=self.device)
+        self._verify_state_blocks(
+            1,
+            1,
+            {group_id: table for group_id in groups},
+            pages_out={
+                group_id: self.state_in_by_group[group_id][0] for group_id in groups
+            },
+            live_pages_out={
+                group_id: self.state_out_by_group[group_id][0] for group_id in groups
+            },
+        )
+
     def _verify_state_blocks(
         self,
         bs: int,
@@ -732,9 +754,11 @@ class MambaAttnBackend(AttentionBackend):
         return tables
 
     def _verify_workspace_region(self):
+        # Follow the bound pool even without a process-wide workspace factory;
+        # before binding, shape-only grids use the executor's workspace region.
         pool = self.cache_pool
         if pool is None:
-            return nullcontext()
+            return persistent_workspace_region()
         return pool.arena.memory_saver_adapter.named_region("attention_state")
 
     def _verify_seed_dst_rows(self, bs: int, draft_token_num: int) -> torch.Tensor:
@@ -994,18 +1018,14 @@ class MambaAttnBackend(AttentionBackend):
         """
         if validate is None:
             validate = cache_debug_enabled()
-        state_in_blocks: dict[str, torch.Tensor] = {}
-        state_out_blocks: dict[str, torch.Tensor] = {}
-        for group_id in self._state_group_ids:
-            state_in, state_out = compute_state_block_indices(
-                self._state_rows(block_tables, group_id),
-                tokens_before,
-                validate=validate,
-                group_id=group_id,
-            )
-            state_in_blocks[group_id] = state_in
-            state_out_blocks[group_id] = state_out
-        return state_in_blocks, state_out_blocks
+        return compute_group_state_block_indices(
+            {
+                group_id: self._state_rows(block_tables, group_id)
+                for group_id in self._state_group_ids
+            },
+            tokens_before,
+            validate=validate,
+        )
 
     def init_forward_metadata(
         self,
@@ -1030,7 +1050,7 @@ class MambaAttnBackend(AttentionBackend):
         reject_query_shard(query_shard, "MambaStateBackend")
         del extend_with_prefix
         self._mixed_forward_metadata = None
-        del extend_prompt_lens_cpu, kwargs
+        del extend_seq_lens, extend_prompt_lens_cpu, kwargs
         reject_bounded_replay(extend_replay_lens_cpu, "MambaStateBackend")
         if not (forward_mode.is_extend_or_mixed() or forward_mode.is_idle()):
             raise RuntimeError(
@@ -1070,12 +1090,6 @@ class MambaAttnBackend(AttentionBackend):
 
         # The extend rows lead with their new-token counts; a MIXED round's
         # decode rows each carry spec_num_tokens verify tokens.
-        query_lens = torch.full(
-            (bs,), self.spec_num_tokens, dtype=torch.int32, device=self.device
-        )
-        query_lens[:num_extends] = extend_seq_lens[:num_extends]
-        query_start_loc = torch.zeros(bs + 1, dtype=torch.int32, device=self.device)
-        torch.cumsum(query_lens, dim=0, out=query_start_loc[1:])
         extend_seq_lens_cpu = torch.cat(
             (
                 extend_seq_lens_cpu[:num_extends],
@@ -1084,10 +1098,13 @@ class MambaAttnBackend(AttentionBackend):
                 ),
             )
         )
-        set_total_chunks_hint(extend_seq_lens_cpu, query_start_loc)
         cu_extend_seq_lens_cpu = _build_cu_extend_seq_lens_cpu(
-            extend_seq_lens_cpu, query_start_loc.numel()
+            extend_seq_lens_cpu, bs + 1
         )
+        query_start_loc = host_to_device(
+            cu_extend_seq_lens_cpu, dtype=torch.int32, device=self.device
+        )
+        set_total_chunks_hint(extend_seq_lens_cpu, query_start_loc)
 
         # A MIXED forward whose decode rows defer their state commit runs them
         # apart from its leading extend rows (_prepare_mixed_verify_metadata).
@@ -2026,6 +2043,26 @@ class MambaAttnBackend(AttentionBackend):
             output = torch.cat((output, output.new_zeros((padding, *output.shape[1:]))))
         return output
 
+    def _verify_conv_from_ring(
+        self,
+        mixed_qkv: torch.Tensor,
+        conv_weights: torch.Tensor,
+        conv_state: torch.Tensor,
+        read_indices: torch.Tensor,
+        write_indices: torch.Tensor,
+        *,
+        layer_id: int,
+        batch_size: int,
+        verify_width: int,
+        activation: str | None,
+        bias: torch.Tensor | None,
+    ) -> torch.Tensor | None:
+        """Return mixed QKV from the retained convolution ring.
+
+        Return None to use the ordinary verify scratch.
+        """
+        return None
+
     def forward_extend(
         self,
         q: torch.Tensor,
@@ -2083,7 +2120,9 @@ class MambaAttnBackend(AttentionBackend):
         if is_target_verify:
             draft_token_num = self.speculative_num_draft_tokens
             batch_size = seq_len // draft_token_num
-            state_in_blocks, _, conv_comp, ssm_comp = self.layer_state(layer_id)
+            state_in_blocks, state_out_blocks, conv_comp, ssm_comp = self.layer_state(
+                layer_id
+            )
             fused_out = self._verify(
                 mixed_qkv,
                 conv_weights,
@@ -2109,44 +2148,62 @@ class MambaAttnBackend(AttentionBackend):
             if fused_out is not None:
                 return fused_out
             output_indices = self.forward_metadata.mamba_output_indices
-            conv_scratch, ssm_scratch = self._verify_scratch[layer_id]
-            if self.tree_verify is None and self._verify_conv_writes_rows:
-                # A chain's conv update reads the projection view and writes dense
-                # q/k/v rows and the ReplaySSM payload: no pack and no split. The
-                # verify kernels read the gates as projection views.
-                if self.replay_ssm:
-                    conv_replay = self._replay_inputs(
-                        layer_id, seq_len, a, b, A_log=A_log, dt_bias=dt_bias
-                    )
-                conv_rows = mixed_qkv.new_empty(mixed_qkv.shape).view(
-                    batch_size, draft_token_num, -1
-                )
-            # Read the committed window and write per-position states into the
-            # verify scratch. The accepted position is committed afterward.
-            if layer_id == self._state_layer_ids()[0]:
-                self._seed_verify_scratch_batched(batch_size, draft_token_num)
-            conv_states = conv_scratch
-            conv_read = self._verify_scratch_base_rows(batch_size, draft_token_num)
-            conv_out = output_indices[:batch_size]
-            # shouldn't use contiguous here, because causal_conv1d_update
-            # support input non-contiguous
-            mixed_qkv_reshaped = mixed_qkv.view(
-                batch_size, draft_token_num, -1
-            ).transpose(1, 2)
-            mixed_qkv_processed = causal_conv1d_update(
-                mixed_qkv_reshaped,
-                conv_states,
+            ring_output = self._verify_conv_from_ring(
+                mixed_qkv,
                 conv_weights,
-                bias,
-                activation,
-                conv_state_indices=conv_read,
-                output_state_indices=conv_out,
-                parent_indices=self._tree_parents(batch_size),
-                out=None if conv_rows is None else conv_rows.transpose(1, 2),
-                replay_payload=conv_replay,
+                conv_comp,
+                state_in_blocks,
+                state_out_blocks,
+                layer_id=layer_id,
+                batch_size=batch_size,
+                verify_width=draft_token_num,
+                activation=activation,
+                bias=bias,
             )
-            # needn't contiguous here.
-            mixed_qkv = mixed_qkv_processed.transpose(1, 2).view(seq_len, -1)
+            if ring_output is not None:
+                mixed_qkv = ring_output
+                conv_rows = ring_output.view(batch_size, draft_token_num, -1)
+                ssm_scratch = None
+                state_in_blocks = state_out_blocks
+            else:
+                conv_scratch, ssm_scratch = self._verify_scratch[layer_id]
+                if self.tree_verify is None and self._verify_conv_writes_rows:
+                    # A chain's conv update reads the projection view and writes dense
+                    # q/k/v rows and the ReplaySSM payload: no pack and no split. The
+                    # verify kernels read the gates as projection views.
+                    if self.replay_ssm:
+                        conv_replay = self._replay_inputs(
+                            layer_id, seq_len, a, b, A_log=A_log, dt_bias=dt_bias
+                        )
+                    conv_rows = mixed_qkv.new_empty(mixed_qkv.shape).view(
+                        batch_size, draft_token_num, -1
+                    )
+                # Read the committed window and write per-position states into the
+                # verify scratch. The accepted position is committed afterward.
+                if layer_id == self._state_layer_ids()[0]:
+                    self._seed_verify_scratch_batched(batch_size, draft_token_num)
+                conv_states = conv_scratch
+                conv_read = self._verify_scratch_base_rows(batch_size, draft_token_num)
+                conv_out = output_indices[:batch_size]
+                # shouldn't use contiguous here, because causal_conv1d_update
+                # support input non-contiguous
+                mixed_qkv_reshaped = mixed_qkv.view(
+                    batch_size, draft_token_num, -1
+                ).transpose(1, 2)
+                mixed_qkv_processed = causal_conv1d_update(
+                    mixed_qkv_reshaped,
+                    conv_states,
+                    conv_weights,
+                    bias,
+                    activation,
+                    conv_state_indices=conv_read,
+                    output_state_indices=conv_out,
+                    parent_indices=self._tree_parents(batch_size),
+                    out=None if conv_rows is None else conv_rows.transpose(1, 2),
+                    replay_payload=conv_replay,
+                )
+                # needn't contiguous here.
+                mixed_qkv = mixed_qkv_processed.transpose(1, 2).view(seq_len, -1)
         else:
             state_in_blocks, state_out_blocks, conv_states, ssm_states = (
                 self.layer_state(layer_id)

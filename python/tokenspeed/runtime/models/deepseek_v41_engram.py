@@ -45,7 +45,11 @@ Integration contract:
   pages, and the ranks of a host map one copy (EngramHostAlloc). Otherwise
   they stay in a registered shared file or anonymous memory, whose GPU
   registrations are released before the memory is freed. When a rank holds
-  every row it looks up, the gather emits wkv's MXFP8 input directly.
+  every row it looks up, the gather emits wkv's MXFP8 input directly, its
+  scales in the layout wkv's GEMM reads (DeepGEMM's packed words when its
+  projection serves wkv). Those rows depend only on the hash IDs, so the
+  decoder layer before an Engram layer gathers them beside its FFN
+  (EngramPrefetch) and hands them over complete.
   ``shared`` keeps one full copy per node and skips the lookup all-reduce.
   ``sharded`` keeps a host shard per attention-TP rank and retains the all-reduce.
   ``auto`` selects sharded when attention TP > 1. Output matches the GPU path.
@@ -77,7 +81,6 @@ import time
 import weakref
 from dataclasses import dataclass
 from datetime import timedelta
-from pathlib import Path
 from typing import TypeAlias
 
 import numpy as np
@@ -110,11 +113,15 @@ from tokenspeed.runtime.distributed.comm_ops import (
     token_reduce_scatter,
 )
 from tokenspeed.runtime.execution.query_shard import QueryShardPlan
-from tokenspeed.runtime.layers.dense.fp8 import Fp8LinearMethod
+from tokenspeed.runtime.layers.dense.fp8 import (
+    Fp8LinearMethod,
+    fp8_activation_scale_layouts,
+)
 from tokenspeed.runtime.layers.linear import ReplicatedLinear
 from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
 from tokenspeed.runtime.layers.quantization.fp8 import Mxfp8Config
 from tokenspeed.runtime.model_loader.weight_utils import default_weight_loader
+from tokenspeed.runtime.models.engram_group_store import join_engram_group
 from tokenspeed.runtime.utils import get_colorful_logger
 from tokenspeed.runtime.utils.env import global_server_args_dict
 
@@ -717,7 +724,10 @@ class EngramGroup:
 
     Args:
         size: Total GPU processes in all participating engines.
-        store_path: A fresh directory visible to every process in this deployment.
+        store: Startup store, fresh for each launch: ``tcp://HOST:PORT`` of a
+            server started with ``python -m
+            tokenspeed.runtime.models.engram_group_store --serve HOST:PORT``,
+            or a directory visible to every process.
         device: Local CUDA device that reads the mapped rows.
         host: Allocate each shard in its local host NUMA node when true, HBM otherwise.
         timeout: Maximum wait for peers at one startup stage.
@@ -726,7 +736,7 @@ class EngramGroup:
     def __init__(
         self,
         size: int,
-        store_path: str,
+        store: str,
         device: torch.device,
         *,
         host: bool,
@@ -745,26 +755,7 @@ class EngramGroup:
         self.timeout = timeout
         # Retain the exporting tables until every peer has finished mapping and loading.
         self._loading_tables: list[torch.Tensor] = []
-        directory = Path(store_path)
-        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        store_file = directory / "store"
-        if any(entry != store_file for entry in directory.iterdir()):
-            raise ValueError("Use a fresh, empty directory for each Engram group")
-        self.store = torch.distributed.FileStore(str(store_file), -1)
-        spec = json.dumps([size, host]).encode()
-        registered = self.store.compare_set("spec", b"", spec)
-        if registered != spec:
-            message = "Engram settings differ between peers (size or placement)"
-            # Wake members still waiting for a slot. An extra caller arriving
-            # after the group filled must not abort that group's weight load.
-            if self.store.add("next_rank", 0) < json.loads(registered)[0]:
-                self.store.compare_set("failure", b"", message.encode())
-            raise ValueError(message)
-        self.rank = self.store.add("next_rank", 1) - 1
-        if self.rank >= size:
-            raise RuntimeError(
-                "Engram group is full or stale. Use a fresh store path for each launch"
-            )
+        self.store, self.rank = join_engram_group(store, size, host, timeout)
         try:
             if not fabric_allocation_supported(self.device.index):
                 raise RuntimeError(
@@ -1272,13 +1263,24 @@ class RowShardedEngramEmbedding(nn.Module):
         self._mxfp8_canonical = True
         return True
 
-    def mxfp8_rows(self, indices: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def mxfp8_rows(
+        self, indices: torch.Tensor, *, scale_layout: str
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """Gather CUDA [T, hash columns] IDs as the MXFP8 input of wkv.
 
-        Returns E4M3 codes [T, columns * head_dim] and canonical UE8M0 scales
-        [T, columns * head_dim / 32]: forward()'s BF16 rows quantized with the
-        reference 1x32 rule, without materializing them. Only tables with
-        ``has_full_packed_table`` can read every global row directly.
+        Quantizes forward()'s BF16 rows with the reference 1x32 rule without
+        materializing them. Only tables with ``has_full_packed_table`` can read
+        every global row directly.
+
+        Args:
+            indices: CUDA int32/int64 ``[T, hash columns]`` row IDs.
+            scale_layout: ``"canonical"`` uint8 ``[T, columns * head_dim / 32]``
+                or ``"packed"`` MN-major int32 words (see
+                ``host_gather.mxfp8_row_gather``).
+
+        Returns:
+            ``(codes, scales)`` holding E4M3 codes ``[T, columns * head_dim]``
+            and UE8M0 scales in ``scale_layout``.
         """
         if not self.has_full_packed_table:
             raise RuntimeError(
@@ -1288,9 +1290,11 @@ class RowShardedEngramEmbedding(nn.Module):
             raise RuntimeError("Engram group weights are not ready")
         if self._mxfp8_canonical:
             return host_gather.canonical_mxfp8_row_gather(
-                self.packed, indices, None, None
+                self.packed, indices, None, None, scale_layout=scale_layout
             )
-        return host_gather.mxfp8_row_gather(self.packed, indices, None, None)
+        return host_gather.mxfp8_row_gather(
+            self.packed, indices, None, None, scale_layout=scale_layout
+        )
 
     def _gather_bf16_rows(self, indices: torch.Tensor) -> torch.Tensor:
         """Read codes and scales together so each packed row needs one gather."""
@@ -1523,6 +1527,49 @@ class DeepseekV41Engram(nn.Module):
             )
         return False
 
+    def serves_mxfp8_rows(self, hash_ids: torch.Tensor) -> bool:
+        """Whether forward() hands wkv the table's MXFP8 rows for ``hash_ids``.
+
+        Those rows depend only on the IDs and the table, so a caller may
+        gather them ahead with mxfp8_rows() and pass them to forward() as
+        ``prefetched``. No collective runs on this path.
+        """
+        return (
+            hash_ids.is_cuda
+            and hash_ids.ndim == 2
+            and self.embed.has_full_packed_table
+            and isinstance(self.wkv.quant_method, Fp8LinearMethod)
+            and self.wkv.weight.dtype == torch.float8_e4m3fn
+        )
+
+    def wkv_scale_layout(self) -> str:
+        """The group-32 scale layout of the MXFP8 rows wkv reads.
+
+        DeepGEMM's packed words when its projection serves wkv: the gather
+        writes them directly, so the GEMM needs no scale repack. Packed words
+        cover whole 128-element spans of K.
+        """
+        if (
+            "packed" in fp8_activation_scale_layouts(self.wkv)
+            and self.wkv.weight.shape[1] % 128 == 0
+        ):
+            return "packed"
+        return "canonical"
+
+    def mxfp8_rows(self, hash_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Gather CUDA [T, n_hash_cols] IDs as wkv's MXFP8 input.
+
+        Requires ``serves_mxfp8_rows(hash_ids)``.
+
+        Args:
+            hash_ids: CUDA ``[T, n_hash_cols]`` Engram hash IDs.
+
+        Returns:
+            ``(codes, scales)`` holding E4M3 codes and UE8M0 scales in
+            ``wkv_scale_layout()``, on the current stream.
+        """
+        return self.embed.mxfp8_rows(hash_ids, scale_layout=self.wkv_scale_layout())
+
     def checkpoint_weight_aliases(self) -> dict[str, str]:
         """Return raw layers.<id>.engram checkpoint names to runtime param paths.
 
@@ -1550,12 +1597,22 @@ class DeepseekV41Engram(nn.Module):
         token_mask: torch.Tensor,
         *,
         query_shard: QueryShardPlan | None,
+        prefetched: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
-        """Inject Engram into [..., 4, hidden_size], returning the same shape/dtype.
+        """Inject Engram into [..., 4, hidden_size] with the same shape/dtype.
 
-        hash_ids contains this layer's [..., n_hash_cols] IDs; token_mask is bool
-        [...]. False positions pass through unchanged, including image/pad rows.
-        Norms and gates accumulate in FP32, independently for each HC copy.
+        Args:
+            hidden_states: Input HC tensor ``[..., 4, hidden_size]``.
+            hash_ids: This layer's ``[..., n_hash_cols]`` hash IDs.
+            token_mask: Bool mask ``[...]``; False positions pass through
+                unchanged, including image/pad rows.
+            query_shard: Optional attention-TP query shard plan.
+            prefetched: Pre-gathered ``mxfp8_rows(hash_ids)`` when
+                ``serves_mxfp8_rows(hash_ids)`` holds, or None to gather here.
+
+        Returns:
+            Updated hidden states with the same shape and dtype as
+            ``hidden_states``. Norms and gates accumulate in FP32 per HC copy.
         """
         shape = hidden_states.shape[:-2]
         if (
@@ -1568,19 +1625,17 @@ class DeepseekV41Engram(nn.Module):
             raise TypeError("Engram token mask must be bool")
         if hidden_states.numel() == 0 and query_shard is None:
             return hidden_states
-        if (
-            hash_ids.is_cuda
-            and hash_ids.ndim == 2
-            and self.embed.has_full_packed_table
-            and isinstance(self.wkv.quant_method, Fp8LinearMethod)
-            and self.wkv.weight.dtype == torch.float8_e4m3fn
-        ):
+        if self.serves_mxfp8_rows(hash_ids):
             # The table rows are MXFP8 already: hand wkv its quantized input
             # without the BF16 round trip. No collective runs on this path.
             if hidden_states.numel() == 0:
                 return hidden_states
-            codes, scales = self.embed.mxfp8_rows(hash_ids)
+            codes, scales = (
+                self.mxfp8_rows(hash_ids) if prefetched is None else prefetched
+            )
             kv, _ = self.wkv(codes, block_scale=scales, output_dtype=torch.bfloat16)
+        elif prefetched is not None:
+            raise ValueError("Prefetched Engram rows need the MXFP8 lookup")
         elif (
             self.embed.peer_fetch is not None
             and isinstance(self.wkv.quant_method, Fp8LinearMethod)
@@ -1618,3 +1673,25 @@ class DeepseekV41Engram(nn.Module):
         return (h + gate.unsqueeze(-1) * value.float().unsqueeze(-2)).to(
             hidden_states.dtype
         )
+
+
+@dataclass(frozen=True)
+class EngramPrefetch:
+    """Next layer's Engram lookup gathered beside the current layer's FFN.
+
+    Its MXFP8 rows read only ``hash_ids`` and the table, so the decoder layer
+    before ``engram`` gathers them on a side stream beside its FFN and returns
+    them complete for ``engram``'s forward (``prefetched``). Built only when
+    ``engram.serves_mxfp8_rows(hash_ids)``.
+
+    Attributes:
+        engram: Target Engram module whose MXFP8 rows will be gathered.
+        hash_ids: CUDA ``[T, n_hash_cols]`` hash IDs for ``engram``.
+    """
+
+    engram: DeepseekV41Engram
+    hash_ids: torch.Tensor
+
+    def gather(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """wkv's MXFP8 input for ``hash_ids``, on the current stream."""
+        return self.engram.mxfp8_rows(self.hash_ids)

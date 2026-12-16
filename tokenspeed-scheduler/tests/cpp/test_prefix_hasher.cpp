@@ -658,7 +658,7 @@ TEST(ComputePrefixHashesTest, ExtendingInPlaceEqualsOneShotAcrossReallocation) {
     EXPECT_EQ(chain.size(), 1u);
     // Each extension seeds from the chain's own last element, also when
     // growing the vector moves that element.
-    for (const auto [begin, end] : {std::pair{1, 2}, std::pair{2, 5}, std::pair{5, 7}}) {
+    for (const auto& [begin, end] : {std::pair{1, 2}, std::pair{2, 5}, std::pair{5, 7}}) {
         chain.shrink_to_fit();
         ExtendPrefixHashes(chain, std::span(pages).subspan(begin, end - begin));
         EXPECT_EQ(chain, std::vector<std::string>(one_shot.begin(), one_shot.begin() + end));
