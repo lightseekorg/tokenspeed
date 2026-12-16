@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 from tokenspeed.runtime.engine.scheduler_utils import (
+    BlockTablePrefix,
     packed_block_tables_from_forward_op,
 )
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.cache_runtime import (
@@ -73,6 +74,7 @@ def build_managed_cache_metadata(
     num_requests: int,
     validate_page_ids: bool,
     host_tables: bool,
+    prefix: BlockTablePrefix | None = None,
 ) -> CacheBatchMetadata:
     """Build forward tables in the pool that preserves them across weights sleep."""
     with memory_saver_adapter.named_region("attention_state"):
@@ -83,6 +85,7 @@ def build_managed_cache_metadata(
             num_requests=num_requests,
             validate_page_ids=validate_page_ids,
             host_tables=host_tables,
+            prefix=prefix,
         )
 
 
@@ -115,6 +118,7 @@ class CacheBatchMetadata:
         num_requests: int,
         validate_page_ids: bool,
         host_tables: bool,
+        prefix: BlockTablePrefix | None = None,
     ) -> CacheBatchMetadata:
         """Check the tables against the contract, pack once, and retain
         operation provenance.
@@ -153,6 +157,7 @@ class CacheBatchMetadata:
             forward_op,
             device,
             host_tables=host_tables,
+            prefix=prefix,
             num_reqs=num_requests,
             # State groups pack last and end to end, so their rows pad in one launch.
             expected_group_ids=tuple(

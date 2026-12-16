@@ -99,6 +99,15 @@ class NanGuard:
             logits_output._deferred_nan_audit = None
         return pending
 
+    def begin_fused_reset(self, bs: int) -> torch.Tensor:
+        """Return the flags that the decode preparation kernel must zero."""
+        self._bs = bs
+        return self.flags
+
+    def device_flags(self, bs: int) -> torch.Tensor | None:
+        """Return the active ``[:bs]`` device flags slice for fused finish."""
+        return self.flags[:bs]
+
     def reset(self, bs: int) -> None:
         """Zero the flags and pin this step's batch size; call outside the graph."""
         self._bs = bs
@@ -273,6 +282,12 @@ class _DisabledNanGuard(NanGuard):
 
     def enable_deferred_logits_audit(self, enabled: bool = True) -> None:
         pass
+
+    def begin_fused_reset(self, bs: int) -> None:
+        return None
+
+    def device_flags(self, bs: int) -> None:
+        return None
 
     def reset(self, bs: int) -> None:
         pass

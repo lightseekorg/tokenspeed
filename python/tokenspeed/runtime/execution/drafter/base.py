@@ -138,6 +138,13 @@ class BaseDrafter:
     # shard (``keep_draft_logits_vocab_sharded``).
     drafts_from_vocab_shard = False
 
+    # Optional uniform graph-decode metadata planner hook. When set by a
+    # drafter subclass, called before block-table H2D as
+    # ``plan_decode_metadata(forward_op, *, padded_bs, width, target_backend,
+    # draft_backend, buffers, state, padding_slot, mask_groups, source_rows,
+    # live_requests, global_num_tokens, world_size) -> DecodeMetadataPlan | None``.
+    plan_decode_metadata: Callable[..., Any] | None = None
+
     def __init__(
         self,
         spec_num_tokens: int,

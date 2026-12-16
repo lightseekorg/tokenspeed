@@ -392,6 +392,7 @@ def test_input_allocation_covers_decode(
     config = SimpleNamespace(
         device="cpu",
         max_num_seqs=160,
+        full_vocab_top_k=0,
         enable_memory_saver=False,
         data_parallel_size=dp_size,
         chunked_prefill_size=prefill_tokens,
@@ -438,7 +439,9 @@ def test_rebound_slots_invalidate_cache_residency_on_execution_stream(monkeypatc
     executor.default_stream = object()
     executor.execution_stream = _ExecutionStream()
     executor.log_step = 0
-    executor.forward_step = SimpleNamespace(draft_overlap=None)
+    executor.drafter = None
+    executor.config = SimpleNamespace(grammar_backend="none")
+    executor.forward_step = SimpleNamespace(draft_overlap=None, max_tokens_per_req=1)
     executor.nan_guard = SimpleNamespace(reset=lambda _bs: None)
     executor.attn_backend = _Backend()
     executor.runtime_states = SimpleNamespace(

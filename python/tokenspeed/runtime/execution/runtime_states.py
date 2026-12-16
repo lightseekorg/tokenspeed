@@ -665,6 +665,15 @@ class RuntimeStates:
             table.masked_fill_(stopped_rows, -1)
         return tables
 
+    def stacked_state_tables_view(
+        self,
+        block_tables: Mapping[str, torch.Tensor],
+        state_group_ids: Sequence[str],
+    ) -> torch.Tensor | None:
+        if not state_group_ids or self.stopped is None:
+            return None
+        return _stacked_view([block_tables[group_id] for group_id in state_group_ids])
+
     def mark_spec_candidates_drafted(self, req_pool_indices: torch.Tensor) -> None:
         """The drafter wrote these slots' next-step rows: their candidates are real.
 

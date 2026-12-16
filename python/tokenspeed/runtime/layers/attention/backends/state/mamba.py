@@ -1460,6 +1460,72 @@ class MambaAttnBackend(AttentionBackend):
             state_out_blocks_by_group=state_out_blocks_by_group,
         )
 
+    def needs_qsl_refresh(
+        self, bs: int, actual_bs: int, forward_mode: ForwardMode
+    ) -> bool:
+        """Whether ``query_start_loc_list[bs - 1]`` must be rewritten for this step."""
+        mode_key = (forward_mode, self.spec_num_tokens > 1)
+        return (
+            bs != actual_bs
+            or self._qsl_dirty[bs - 1]
+            or self._qsl_last_mode[bs - 1] != mode_key
+        )
+
+    def publish_decode_metadata(
+        self,
+        bs: int,
+        actual_bs: int,
+        *,
+        forward_mode: ForwardMode,
+        num_extends: int,
+        state_in_blocks_by_group,
+        state_out_blocks_by_group,
+        verify_tables: Mapping[str, torch.Tensor] | None,
+    ) -> None:
+        """Publish decode metadata after QSL and state-block buffers are filled.
+
+        Shared by ``refresh_decode_metadata`` and external fused decode
+        preparers so mixed fused/ordinary replay maintains one state transition.
+        """
+        is_target_verify = (
+            forward_mode.is_decode_or_idle() and self.deferred_state_commit
+        )
+        if (
+            self.state_paging_active
+            and is_target_verify
+            and actual_bs > 0
+            and verify_tables is None
+        ):
+            raise ValueError(
+                "verify_tables is required when publishing live paged target verification"
+            )
+        if num_extends == 0:
+            self._prefill_request_layout = None
+        self._mixed_forward_metadata = None
+        self._qsl_dirty[bs - 1] = bs != actual_bs
+        self._qsl_last_mode[bs - 1] = (forward_mode, self.spec_num_tokens > 1)
+
+        mamba_output_indices = None
+        if self.state_paging_active and is_target_verify:
+            draft_token_num = int(self.speculative_num_draft_tokens)
+            self._ensure_verify_scratch(bs, draft_token_num)
+            mamba_output_indices = self._verify_scratch_grid(bs, draft_token_num)
+            self._verify_commit_ctx = (
+                (verify_tables, draft_token_num, state_in_blocks_by_group)
+                if actual_bs > 0
+                else None
+            )
+        else:
+            self._verify_commit_ctx = None
+
+        self.forward_metadata = MambaForwardMetadata(
+            query_start_loc=self.query_start_loc_list[bs - 1],
+            scan_query_start_loc=self.query_start_loc_list[bs - 1],
+            mamba_output_indices=mamba_output_indices,
+            state_in_blocks_by_group=state_in_blocks_by_group,
+            state_out_blocks_by_group=state_out_blocks_by_group,
+        )
+
     def refresh_decode_metadata(
         self,
         bs: int,
@@ -1473,10 +1539,7 @@ class MambaAttnBackend(AttentionBackend):
         for_graph_replay: bool = False,
         **kwargs,
     ) -> None:
-        if num_extends == 0:
-            self._prefill_request_layout = None
         del kwargs
-        self._mixed_forward_metadata = None
         real_bs = actual_bs
         num_padding = bs - actual_bs
 
@@ -1489,14 +1552,8 @@ class MambaAttnBackend(AttentionBackend):
             and self.spec_num_tokens > 1
         )
 
-        mamba_output_indices = None
-
         if num_padding == 0:
-            need_copy = self._qsl_dirty[bs - 1] or self._qsl_last_mode[bs - 1] != (
-                forward_mode,
-                self.spec_num_tokens > 1,
-            )
-            if need_copy:
+            if self.needs_qsl_refresh(bs, actual_bs, forward_mode):
                 if forward_mode.is_decode_or_idle() and self.spec_num_tokens == 1:
                     self.query_start_loc_list[bs - 1].copy_(
                         self.cached_cuda_graph_decode_query_start_loc[: bs + 1]
@@ -1505,8 +1562,6 @@ class MambaAttnBackend(AttentionBackend):
                     self.query_start_loc_list[bs - 1].copy_(
                         self.cached_cuda_graph_verify_query_start_loc[: bs + 1]
                     )
-                self._qsl_dirty[bs - 1] = False
-                self._qsl_last_mode[bs - 1] = (forward_mode, self.spec_num_tokens > 1)
         else:
             if forward_mode.is_decode_or_idle() and self.spec_num_tokens == 1:
                 self.query_start_loc_list[bs - 1][:real_bs].copy_(
@@ -1522,17 +1577,13 @@ class MambaAttnBackend(AttentionBackend):
                 )
             else:
                 raise ValueError(f"Invalid forward mode: {forward_mode=}")
-            self._qsl_dirty[bs - 1] = True
-            self._qsl_last_mode[bs - 1] = (forward_mode, self.spec_num_tokens > 1)
 
         state_in_blocks_by_group = None
         state_out_blocks_by_group = None
+        verify_tables = None
         if self.state_paging_active and is_target_verify:
             # Target-verify replay: refresh the captured state_in buffers,
             # re-arm the post-round commit, and keep the recorded scratch grid.
-            draft_token_num = int(self.speculative_num_draft_tokens)
-            self._ensure_verify_scratch(bs, draft_token_num)
-            mamba_output_indices = self._verify_scratch_grid(bs, draft_token_num)
             state_in_blocks_by_group = {
                 group_id: self.state_in_by_group[group_id][bs - 1]
                 for group_id in self._state_groups()
@@ -1550,13 +1601,7 @@ class MambaAttnBackend(AttentionBackend):
                     pages_out=state_in_blocks_by_group,
                     live_pages_out=state_out_blocks_by_group,
                 )
-                self._verify_commit_ctx = (
-                    verify_tables,
-                    draft_token_num,
-                    state_in_blocks_by_group,
-                )
             else:
-                self._verify_commit_ctx = None
                 for group_id in self._state_groups():
                     state_in_blocks_by_group[group_id].fill_(self.pad_slot_id)
                     state_out_blocks_by_group[group_id].fill_(self.pad_slot_id)
@@ -1571,12 +1616,14 @@ class MambaAttnBackend(AttentionBackend):
                 self._replay_contract_state_blocks(bs, real_bs, seq_lens, block_tables)
             )
 
-        self.forward_metadata = MambaForwardMetadata(
-            query_start_loc=self.query_start_loc_list[bs - 1],
-            scan_query_start_loc=self.query_start_loc_list[bs - 1],
-            mamba_output_indices=mamba_output_indices,
+        self.publish_decode_metadata(
+            bs,
+            actual_bs,
+            forward_mode=forward_mode,
+            num_extends=num_extends,
             state_in_blocks_by_group=state_in_blocks_by_group,
             state_out_blocks_by_group=state_out_blocks_by_group,
+            verify_tables=verify_tables,
         )
 
     def _replay_contract_state_blocks(

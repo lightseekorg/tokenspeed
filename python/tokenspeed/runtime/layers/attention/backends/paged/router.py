@@ -851,6 +851,32 @@ class CacheGroupRouter(AttentionBackend):
                 leaf.publish_decode_metadata(bs, seq_lens, num_extends=num_extends)
             leaf.set_request_slots(req_pool_indices[:bs])
 
+    def graph_decode_targets(self, bs: int, actual_bs: int, block_tables):
+        """Offer persistent buffers only when a preparer can own all writes."""
+        if self._offload_adapter is not None or self._stacks is None:
+            return None
+        stacks = self.stacks
+        if not (
+            0 < actual_bs <= bs <= stacks.max_bs
+            and 0 < self.spec_num_tokens <= stacks.max_tokens_per_req
+        ):
+            return None
+        self._check_live_delivery(actual_bs, block_tables)
+        return stacks, tuple(stacks._specs.values())
+
+    def publish_graph_decode(self, bs: int) -> None:
+        """Publish router-level views after a fused preparer filled the stacks.
+
+        Publishes only the router's own write-location views and clears prefill/
+        sparse state. The preparer must also publish each leaf's decode views
+        and call ``leaf.set_request_slots(req_pool_indices[:bs])`` so retraction
+        snapshots observe current slots.
+        """
+        self._prefill_request_layout = None
+        self.sparse_topk.clear()
+        self._decode_request_offset = 0
+        self._publish_decode_locations(bs, self._decode_tokens_per_req)
+
     def _fill_decode_stacks(
         self,
         bs: int,
