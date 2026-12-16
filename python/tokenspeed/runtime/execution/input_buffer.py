@@ -792,7 +792,8 @@ class InputBuffers:
 
         Stages one prompt token for the padding slot, with the arguments a
         served extend passes, then restores the padding row slots. The slot's
-        reset leaves its state at the values it starts with.
+        reset leaves its state at the values it starts with. With Engram,
+        prepares an empty batch's n-gram inputs the way a packed prefill does.
         """
         device = torch.device(self.device)
         raw_ids = None
@@ -814,6 +815,30 @@ class InputBuffers:
             raw_ids,
         )
         self.reset_row_slots()
+        if raw_ids is not None:
+            # A packed Engram prefill's hash also writes the bounded model ids;
+            # its registered variants cover every tile size a prefill picks.
+            empty = self.ngram_seed_buf[:0]
+            prepare_ngram_inputs(
+                empty.view(0, self.ngram_previous_tokens_buf.shape[1] + 1),
+                empty,
+                empty,
+                self.req_pool_indices_buf[:0],
+                runtime_states.valid_cache_lengths,
+                empty,
+                runtime_states.ngram_accepted_tokens,
+                runtime_states.ngram_needs_seed,
+                raw_ids,
+                self.ngram_previous_tokens_buf[:1],
+                self.ngram_token_mask_buf[:1],
+                self.ngram_prefix_buf[:0],
+                self.ngram_hash_ids_buf[:1],
+                0,
+                runtime_states.input_vocab_size,
+                0,
+                self.ngram_hash_params,
+                bounded_ids=self.input_ids_buf[:0],
+            )
 
     def warmup_kernels(self, valid_cache_lengths: torch.Tensor) -> None:
         """Compile input-preparation kernels before serving.
