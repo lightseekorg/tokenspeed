@@ -34,6 +34,7 @@ from tokenspeed.runtime.configs.model_config import (
     is_qwen4_exp,
 )
 from tokenspeed.runtime.configs.model_profile import ModelProfile
+from tokenspeed.runtime.configs.qwen3_5_config import QWEN3_5_ARCHITECTURES
 from tokenspeed.runtime.configs.qwen4_exp_config import QWEN4_ARCHITECTURES
 from tokenspeed.runtime.layers.attention.configs.base import (
     AttnConfig,
@@ -67,6 +68,9 @@ from tokenspeed.runtime.layers.attention.kv_cache.factory import (
     create_cache_arena,
     create_cache_pool,
 )
+from tokenspeed.runtime.layers.attention.kv_cache.recipes.ordinary import (
+    OrdinaryRecipe,
+)
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.ownership import (
     CacheLayerOwnership,
     cache_field_placement,
@@ -98,6 +102,7 @@ from tokenspeed.runtime.layers.attention.utils import (
     profile_available_cache_memory_bytes,
     reserve_cache_budget,
 )
+from tokenspeed.runtime.pd.host_peer import cache_arena_pool
 
 logger = logging.getLogger(__name__)
 
@@ -143,6 +148,7 @@ class AttentionBuild:
     producer_fields_by_step: tuple[tuple[str, ...], ...]
     logical_plan: CacheMemoryPlan | None
     peer_state_abi: dict | None = None
+    ordinary_target_only: bool = False
 
 
 def _ordinary_cache_family(config: AttnConfig | None) -> CacheModelFamily | None:
@@ -294,15 +300,7 @@ def _resolve_backend(name: str):
     return entry
 
 
-_HYBRID_GDN_ARCHITECTURES = {
-    "Qwen3_5MoeForConditionalGeneration",
-    "Qwen3_5MoeForConditionalGenerationNextN",
-    "Qwen3_5ForConditionalGeneration",
-    "Qwen3_5ForConditionalGenerationNextN",
-    "Qwen3_5MoeForCausalLM",
-    "Qwen3_5MoeForCausalLMNextN",
-    *QWEN4_ARCHITECTURES,
-}
+_HYBRID_GDN_ARCHITECTURES = QWEN3_5_ARCHITECTURES | QWEN4_ARCHITECTURES
 # Hybrid models whose linear layers are Mamba2 (SSD) and full-attention layers MHA.
 _HYBRID_MAMBA2_ARCHITECTURES = {
     "NemotronHForCausalLM",
@@ -540,8 +538,9 @@ def _cache_backend_name(
 ) -> str:
     """Identify the cache producer, including MSA's dense sub-backend.
 
-    This is startup compatibility metadata only. MSA still constructs its
-    dense/sparse routers from the original config, on the common path.
+    This is startup compatibility metadata only. MSA builds its dense router
+    from an MHA compute view of the config (see ``MSAHybridAttnBackend``) and
+    its sparse router from the original config. Both share the same cache pool.
     """
     name = full_attn_backend_name or _get_default_backend_name(arch)
     if isinstance(softmax_attn, MSAConfig):
@@ -806,10 +805,26 @@ def _create_attn_config(
     # composed into config.components (consumers look them up by class via
     # ``component()``).
     linear_attn = _linear_attn_component(server_args, model_config, is_draft)
+    if not is_draft:
+        history_capacity = server_args.resolve_linear_attn_history_capacity(
+            resolve_model_linear_attention(model_config)
+            if linear_attn is not None
+            else None
+        )
+        if history_capacity is not None:
+            assert linear_attn is not None
+            linear_attn = dataclasses.replace(
+                linear_attn, history_capacity=history_capacity
+            )
     if linear_attn is not None:
         config = dataclasses.replace(
             config, components=config.components + (linear_attn,)
         )
+    if _resolve_attn_side(model_config, requested_backend=None).is_qsa:
+        from tokenspeed.runtime.layers.attention.configs.qsa import QSAConfig
+
+        qsa = QSAConfig.generate(server_args, model_config, is_draft)
+        config = dataclasses.replace(config, components=config.components + (qsa,))
     return config
 
 
@@ -1186,7 +1201,7 @@ def _create_draft_components(
 
 def _prepare_fixed_workspaces(
     *,
-    server_args,
+    verify_width: int,
     config,
     backend,
     draft_backend,
@@ -1198,7 +1213,8 @@ def _prepare_fixed_workspaces(
     draft_pool_options: object | None = None,
 ) -> None:
     """Allocate the fixed workspaces the recipe reserved from the cache budget
-    (``CacheRecipe.workspace_bytes``) and check the bytes agree.
+    (``CacheRecipe.workspace_bytes``) and check the bytes agree. The verify
+    width is the target backend's resolved width, including one for ordinary decode.
 
     The verify workspaces of the paged-state families, Qwen4-Exp's QSA BF16
     prefill scratch (``qsa_bf16_scratch``, the target's) and the history
@@ -1217,7 +1233,6 @@ def _prepare_fixed_workspaces(
         qwen4_exp_backend,
     )
 
-    width = int(server_args.speculative_num_draft_tokens or 1)
     prefill_bytes = backend.preallocate_prefill_workspace(pool_options)
     if draft_backend is not None:
         prefill_bytes += draft_backend.preallocate_prefill_workspace(draft_pool_options)
@@ -1229,7 +1244,9 @@ def _prepare_fixed_workspaces(
     if isinstance(backend, Qwen4ExpBackend) or (
         uses_paged_state_verify and expected_bytes > actual_bytes
     ):
-        actual_bytes += backend.preallocate_verify_workspace(config.max_bs, width)
+        actual_bytes += backend.preallocate_verify_workspace(
+            config.max_bs, verify_width
+        )
         allocated = True
     elif is_inkling:
         actual_bytes += backend.fixed_workspace_bytes()
@@ -1623,7 +1640,7 @@ def create_attn_components(
         logging.DEBUG if probe_batch_rows is not None else logging.INFO,
         f"Cache resident: pp_rank={server_args.mapping.pp_rank}, "
         f"window={layer_ownership.resident_cache_window}, "
-        f"parent_bytes={spec.memory_plan.arena_bytes // (spec.memory_plan.num_lcm_blocks + 1)}, "
+        f"parent_bytes={sum(plane.bytes_per_lcm_block for plane in spec.memory_plan.planes)}, "
         f"parents={spec.memory_plan.num_lcm_blocks}, "
         f"local_limit={cache_setup.local_parent_limit}, "
         f"agreed_limit={cache_setup.agreed_parent_limit}, "
@@ -1645,6 +1662,12 @@ def create_attn_components(
         device=config.device,
         enable_memory_saver=enable_memory_saver,
         backup_device_kv=server_args.backup_device_kv,
+        device_pool=cache_arena_pool(
+            disaggregation_mode=server_args.disaggregation_mode,
+            ib_device=server_args.disaggregation_ib_device,
+            enable_memory_saver=enable_memory_saver,
+            device=config.device,
+        ),
     )
     backend, pool = _create_target_components(
         backend=reuse_target_backend,
@@ -1690,7 +1713,7 @@ def create_attn_components(
             side_backend.set_cache_pool(side_pool)
 
         _prepare_fixed_workspaces(
-            server_args=server_args,
+            verify_width=int(config.speculative_num_draft_tokens or 1),
             config=config,
             backend=backend,
             draft_backend=draft_attn_backend,
@@ -1733,6 +1756,8 @@ def create_attn_components(
         cache_fields_by_stage=cache_fields_by_stage,
         producer_fields_by_step=stage_schedules[server_args.mapping.pp_rank],
         logical_plan=logical_plan,
+        ordinary_target_only=draft_model_config is None
+        and type(recipe) is OrdinaryRecipe,
         peer_state_abi=(
             recipe.peer_state_abi if server_args.peer_prefix_port else None
         ),

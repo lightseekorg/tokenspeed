@@ -12,10 +12,14 @@ checkpoint with FP32 128 × 128 block scales. Checkpoint metadata can use
 `quant_method: fp8` or `quant_method: w8a16_fp8_block`; ordinary `fp8` execution
 continues to use its existing activation policy.
 
-If checkpoint quantization metadata is absent or `null`, TokenSpeed leaves the
-model unquantized. Configuration normalization and wrapped text-config
-extraction preserve that meaning. A model provider can explicitly declare the
-optional field as `None`.
+Without an explicit quantization request, absent or `null` quantization metadata
+leaves the model unquantized. For an explicit `w8a16_fp8_block` request on such
+a checkpoint, the model must register `ModelProfile.create_online_w8a16_config`.
+The factory returns a `W8A16Fp8BlockConfig` subclass with `serialized_source = False`.
+The model owns source precision validation, layer selection, encoding and updates.
+Only the model-provided `ignored_layers` apply. Online FP8 exclusions do not carry over.
+The built-in linear method only consumes serialized weights. Existing checkpoint
+metadata always takes precedence and must pass the serialized format checks.
 
 ## Checkpoint tensor layout
 
@@ -52,6 +56,22 @@ The following constraints apply to kernel planning and selection:
   When none is registered for the device and shape, layer construction fails.
 - Mixture-of-experts (MoE) execution requires a registered kernel advertising
   `w8a16_fp8_block`. Unsupported backends fail selection.
+
+## Dummy startup
+
+`--load-format dummy` uses the checkpoint configuration without reading its
+weight tensors. Dense and expert weights receive finite random E4M3 codes in
+`[-1, 1]` and FP32 block scales of `0.001`, keeping decoded weights small.
+Initialization uses bounded CPU scratch and writes into the existing owners;
+the loader's later generic fill preserves both tensors. Real checkpoint loads
+and online updates replace these values normally and retain scale validation.
+Expert checkpoint loaders restore zero codes and unit scales in padding left
+unwritten by the checkpoint, including TP tail and entirely empty shards, so
+dummy values cannot contribute to inference after a real-weight update.
+The same padding restoration applies to ordinary FP8 experts with FP32 block
+scales, both for serialized FP8 checkpoints and for BF16 checkpoints quantized
+during loading. Online quantization restores unit scales in whole padding
+blocks without changing the scales of blocks containing real weights.
 
 ## Online updates and validation
 

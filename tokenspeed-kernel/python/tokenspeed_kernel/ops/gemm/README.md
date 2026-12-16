@@ -119,8 +119,10 @@ hooks cost `mm` one `is_warming_up()` check. The gfx950 pipelined GEMM,
 ranges per weight shape, alignment traits, `warm_gluon_mm_a16w16_pipelined`);
 it ranks ahead of the decode GEMM and behind the GEMVs.
 `warm_gluon_mm_a16w16_decode`
-does the same for the gfx950 decode GEMM: it compiles every config measured
-for the weight, whose row buckets a startup may not all reach. Both hooks
+does the same for the gfx950 decode GEMM: it compiles every config the weight
+has, measured or derived from its shape, whose row buckets a startup may not
+all reach, and `warm_gluon_gemv_a16w16` for the gfx950 GEMV: every row count
+its selection filter admits for the weight. These hooks
 fire on `mm`'s plain BF16 path only: a startup that reaches the weight no
 other way than through a direct `mv`, a `plan`, `solution`, or `override`, or
 a GEMM outside `mm` compiles the missed binaries at their first launch,
@@ -261,6 +263,51 @@ from cuBLASLt's, so its results are not bitwise identical to cuBLASLt's: a
 decode batch replayed from a captured graph and an eager call of the same
 shape after serving starts can differ in the last bits. Repeated TGV calls on
 the same inputs, eager or replayed, agree bit for bit.
+
+## Startup tuning of cuBLASLt projections (NVIDIA)
+
+Set `TOKENSPEED_CUBLASLT_TUNED=1` to tune a merged, unquantized BF16 GDN
+input projection on SM107 during startup. The normal warmup forward supplies
+the layer and its layout. A rank searches only 160 and 192 rows present in its
+decode graph plan. These rows were measured at K=2560 and N=16480. At 128
+rows the default remains in use.
+`--enforce-eager` and `--disable-autotune` both skip this warmup.
+
+Each key requests up to eight cuBLASLt heuristics, with at most six iterations
+and 30 ms per candidate. After warmup, Torch only looks up exact GEMM keys.
+Other shapes keep the default implementation. The tuner stores its choices in
+CPU memory. They apply to matching GEMMs in this rank regardless of caller.
+There is no tuning file. An externally configured PyTorch TunableOp takes
+precedence, including disabled tuning and an existing default results file.
+
+### Read-only 288-row GDN projection profile (SM107)
+
+For single-GPU serving on CUDA device 0, the kernel package includes an
+opt-in PyTorch TunableOp profile for the merged BF16 projection with 288
+rows, 2560 input features and 16480 output features. For example, a verify
+graph with 72 request slots and four query rows per slot has this shape.
+The profile selects a 192 × 160 cuBLASLt tile for the measured contiguous
+input and transposed weight layout.
+
+Set these variables in the worker environment before launching the service:
+
+```bash
+kernel_dir=$(python -c 'from importlib.util import find_spec; print(next(iter(find_spec("tokenspeed_kernel").submodule_search_locations)))')
+export PYTORCH_TUNABLEOP_FILENAME="$kernel_dir/ops/gemm/_cublaslt/configs/sm107-gdn%d.csv"
+export PYTORCH_TUNABLEOP_ENABLED=1
+export PYTORCH_TUNABLEOP_TUNING=0
+```
+
+PyTorch substitutes the device ordinal for `%d` and validates the device,
+PyTorch version (2.14.0) and cuBLASLt version (13.8.1) in the file. This
+profile contains one GEMM key. With tuning disabled, other GEMMs use the
+PyTorch default. Selecting this external profile also skips TokenSpeed's
+160/192-row startup search. If the worker already uses a TunableOp file,
+keep that configuration and add the GEMM row only when all validators match.
+
+To qualify another PyTorch release, use the validators from that build and
+check the 288-row BF16 output, the kernel dispatched during graph replay,
+and the timing against its default before publishing a profile for it.
 
 ## Offline-tuned BLAS solutions with TunableOp (ROCm)
 
@@ -408,18 +455,29 @@ BF16-rounded result with packed scales in that same layout, which
 `fp8_projection` (a dense E4M3 GEMM, `prepare_fp8_projection` for its weight
 scales) reads directly, so no quantization kernel runs between the two.
 
-On Ascend 950, DeepGEMM-Ascend reads the grouped and dense weight scales as
-int16 views of the canonical UE8M0 bytes. After inverse RoPE, CANN quantizes
+On Ascend 950, preparation exposes the canonical UE8M0 bytes as int16
+pairs. V4.1 stores MN-major copies for its grouped and dense output GEMMs
+at weight load and refreshes them in place after weight updates. After
+inverse RoPE, CANN quantizes
 32-channel activation blocks. The grouped FP8 einsum writes E4M3 output and
 int16 scales directly to the dense FP8 GEMM. The dense projection returns
-BF16. The two projections share the scale layout through
+BF16. For V4.1 Flash decode, a full 32-core Ascend partition can execute
+both projections and the intermediate cast in one DeepGEMM launch. The native
+ABI supports eight 4096-wide groups, rank 1024, and hidden size 5120. It uses
+the same MN-major weight scales and the packed activation scales returned
+by MegaAttn. The two projections share the scale layout through
 `prepare_fp8_projection(..., upstream_scales=...)`. This path exercises the
 one-token and maximum-token shapes at warmup. Standalone V4.1 dense
 projections use the same registered operation. A BF16 input is quantized
 in 32-channel groups, while a prequantized input passes its existing scale
 bytes. Main and index Q can share one GEMM when both consume the same
-normalized query rows. The combined operand stores the two canonical
-checkpoint weights and scales in adjacent rows.
+normalized query rows. The main Q linear prepares its own MN-major scale
+buffer under head TP 1, including on layers without an indexer. Its weight
+update copies the new exponents into the same buffer. Once both linears are
+ready, the combined projection keeps their checkpoint weights in adjacent
+rows and refreshes a separate MN-major scale buffer at its original address.
+A reload that changes a prepared joint projection's scale format requires a
+new model instance.
 
 On SM100/SM103, DeepGEMM picks a tile configuration from the token count (one per 16 tokens)
 and JIT-compiles each on first use. `warmup_fp8_projections` launches every
@@ -478,9 +536,17 @@ latent serves 65 to 192 rows: there cuBLASLt runs a split-K GEMM plus a
 the two projections started together on one GPU took 12.0 us against 15.3 us
 at 192 rows. At 256 rows the latent alone was faster in situ (10.6 us against
 7.0 + 5.9 us) but started the routed experts 5.3 us later beside cuBLASLt's
-whole-K shared gate/up, so it keeps cuBLASLt there. The shared gate/up serves 65 to 128
-rows, 7.5 + 3.1 us against 9.5 us at 128 rows; at 256 rows cuBLASLt already
-runs it whole-K.
+whole-K shared gate/up, so it keeps cuBLASLt there. Rechecked beside the
+split-K shared gate/up, cuBLASLt's latent GEMM and reduce (8.4 us from their
+start) still end before the split-K latent would (at least 9.5 us). The shared
+gate/up serves 65 to 512 rows. To 128 rows it is faster: 7.5 + 3.1 us against
+9.5 us at 128 rows. Past 128 rows it is slower alone (10.0 against 8.8 us at
+256 rows, 15.9 against 9.9 us at 512) but holds half the SMs. It runs on the
+fork's branch beside the latent's reduce, Lamport gather and MXFP8
+quantize/route. cuBLASLt's pick there puts one 255-register, 256-thread CTA on
+each of 192 SMs, so those main-stream kernels get the other 20 SMs; the
+split-K's 96 CTAs leave them 116. Where cuBLASLt runs whole-K (256, 448 and 512
+rows), the two outputs are bitwise equal.
 
 Other rows keep cuBLASLt, and weights wider than 1536 rows were not measured.
 

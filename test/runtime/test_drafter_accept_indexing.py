@@ -191,6 +191,7 @@ def _run_idle_round(drafter) -> list[ForwardMode]:
 
     executor.execute_idle_forward(
         DpForwardMetadata(
+            prompt_logprob_ranks=frozenset(),
             global_num_tokens=[0, 8],
             global_batch_size=[0, 2],
             global_num_decodes=[0, 2],

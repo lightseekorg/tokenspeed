@@ -22,6 +22,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Iterable
+from collections.abc import Set as AbstractSet
 from typing import TYPE_CHECKING, ClassVar
 
 import torch
@@ -32,6 +33,8 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (
     cache_field_layer_id,
     cache_field_plane,
     is_flat_kv_plane,
+    is_mxfp8_scale_field,
+    uses_atom_pages,
 )
 from tokenspeed.runtime.layers.paged_attention import PagedAttention
 from tokenspeed.runtime.utils import get_colorful_logger
@@ -271,8 +274,8 @@ class CachePool(ABC):
     ) -> int:
         """Return atom pages per scheduler block for a kernel page table.
 
-        Full-history fields on the shared plane fold their physical stride
-        into atom IDs. State and sliding-window groups retain scheduler IDs.
+        FlatKV history and MHA window fields fold their stride into atom IDs.
+        State and QSA recent windows retain scheduler IDs.
         The plan checks flattened rows against ``write_slot_dtype``. The
         router stores int64 slots; a narrow reader can use the same geometry
         to validate its own address limit.
@@ -287,8 +290,7 @@ class CachePool(ABC):
             )
         ratio = granularity // kernel_page_size
         multipliers = set()
-        fields = self.arena.plan.fields if spec.attn_kind == "full_history" else ()
-        for field in fields:
+        for field in self.arena.plan.fields:
             if (
                 field.group_id != group_id
                 or _layer_plane(
@@ -297,21 +299,25 @@ class CachePool(ABC):
                 is None
             ):
                 continue
-            if not is_flat_kv_plane(field.plane_id):
+            if not is_flat_kv_plane(field.plane_id) or not uses_atom_pages(
+                spec, field.field_id
+            ):
                 multipliers.add(ratio)
                 continue
-            if field.shape[0] != spec.rows_per_page or field.shape[0] % ratio:
+            if not is_mxfp8_scale_field(field) and (
+                field.shape[0] != spec.rows_per_page or field.shape[0] % ratio
+            ):
                 raise ValueError(
                     f"cache field {field.field_id!r} has incompatible atom rows"
                 )
-            atom_bytes = field.payload_bytes // ratio
-            if field.page_stride_bytes % atom_bytes:
+            atom_count, remainder = divmod(field.page_stride_bytes, field.payload_bytes)
+            if remainder:
                 raise ValueError(
                     f"cache field {field.field_id!r}: page stride "
-                    f"{field.page_stride_bytes} is not divisible by atom-page "
-                    f"payload {atom_bytes}"
+                    f"{field.page_stride_bytes} is not divisible by page "
+                    f"payload {field.payload_bytes}"
                 )
-            multipliers.add(field.page_stride_bytes // atom_bytes)
+            multipliers.add(atom_count * ratio)
         if not multipliers:
             multipliers.add(ratio)
         if len(multipliers) != 1:
@@ -463,11 +469,20 @@ class CachePool(ABC):
         )
 
     @torch.no_grad()
-    def clear_kv_buffers(self) -> None:
+    def clear_kv_buffers(
+        self,
+        *,
+        freshly_restored_host_regions: AbstractSet[str] = frozenset(),
+    ) -> None:
         """Zero the shared cache arena after sleep/wake remaps its storage."""
         # The event loop visits both target and draft pools; both name the
         # same arena, and zeroing it twice is harmless.
-        self.arena.clear()
+        if freshly_restored_host_regions:
+            self.arena.clear(
+                freshly_restored_host_regions=freshly_restored_host_regions
+            )
+        else:
+            self.arena.clear()
 
     # ------------------------------------------------------------------
     # What every cache view owes its kernels. Abstract, so a subclass that

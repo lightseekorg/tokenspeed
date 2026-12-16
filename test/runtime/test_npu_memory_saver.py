@@ -306,7 +306,10 @@ def test_v41_joined_query_weights_release_and_resume():
     pytest.importorskip("torch_npu_memory_saver")
     from tokenspeed_kernel.ops.gemm import dsv4_linear_fp32, fp8_projection
 
-    from tokenspeed.runtime.models.deepseek_v41 import _join_projection_rows
+    from tokenspeed.runtime.models.deepseek_v41 import (
+        _join_projection_rows,
+        _pack_query_weight_scales,
+    )
     from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
         TorchMemorySaverAdapter,
     )
@@ -332,7 +335,7 @@ def test_v41_joined_query_weights_release_and_resume():
                 )
             )
         weight = _join_projection_rows(*weights, None)
-        scale = _join_projection_rows(*scales, None).view(torch.int16)
+        scale = _pack_query_weight_scales(scales, None)
         bf16_params = [
             torch.nn.Parameter(
                 (sign * torch.eye(width)).bfloat16().npu(), requires_grad=False
@@ -379,3 +382,122 @@ def test_v41_joined_query_weights_release_and_resume():
             rtol=0,
             atol=0,
         )
+
+
+@pytest.mark.skipif(
+    os.environ.get("RUN_NPU_MEMORY_SAVER_TESTS") != "1",
+    reason="requires RUN_NPU_MEMORY_SAVER_TESTS=1 and an exclusively assigned NPU",
+)
+def test_v41_prefill_rope_table_survives_weight_release(monkeypatch):
+    import torch
+
+    pytest.importorskip("torch_npu")
+    pytest.importorskip("torch_npu_memory_saver")
+    from tokenspeed.runtime.configs.deepseek_v41_config import DeepseekV41TextConfig
+    from tokenspeed.runtime.models.deepseek_v41 import DeepseekV41RotaryEmbedding
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+    from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+        TorchMemorySaverAdapter,
+    )
+
+    device = torch.device("npu", 0)
+    torch.npu.set_device(device)
+    monkeypatch.setitem(global_server_args_dict, "enable_memory_saver", True)
+    saver = TorchMemorySaverAdapter.create(enable=True, device=device.type)
+    config = DeepseekV41TextConfig(
+        max_position_embeddings=129, qk_rope_head_dim=64, rope_theta=10000.0
+    )
+    rope = DeepseekV41RotaryEmbedding(config, compress_ratio=0)
+    table = rope.prepare_prefill_table(device)
+    second = DeepseekV41RotaryEmbedding(config, compress_ratio=0)
+    address = table.data_ptr()
+    assert second.prepare_prefill_table(device).data_ptr() == address
+    expected = table.cpu()
+    try:
+        for _ in range(2):
+            saver.pause("weights")
+            (block,) = (
+                block
+                for block in saver.stats()["blocks"]
+                if 0 <= address - int(block["ptr"], 16) < block["aligned_bytes"]
+            )
+            assert block["backup_valid"] and not block["physical_live"]
+            saver.resume("weights")
+            assert table.data_ptr() == address
+            torch.testing.assert_close(table.cpu(), expected, rtol=0, atol=0)
+    finally:
+        saver.resume()
+
+
+@pytest.mark.skipif(
+    os.environ.get("RUN_NPU_MEMORY_SAVER_TESTS") != "1",
+    reason="requires RUN_NPU_MEMORY_SAVER_TESTS=1 and an exclusively assigned NPU",
+)
+@pytest.mark.parametrize("groups", [1, 2])
+def test_output_projection_scales_refresh_and_resume(monkeypatch, groups):
+    import torch
+    from tokenspeed_kernel.ops.gemm import (
+        fp8_projection,
+        grouped_fp8_projection,
+        prepare_fp8_projection,
+        prepare_grouped_fp8_projection,
+        quantize_grouped_fp8_projection_input,
+    )
+
+    pytest.importorskip("torch_npu_memory_saver")
+    from tokenspeed.runtime.models.deepseek_v41 import (
+        _refresh_output_projection_scales,
+        global_server_args_dict,
+    )
+    from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+        TorchMemorySaverAdapter,
+    )
+
+    monkeypatch.setitem(global_server_args_dict, "enable_memory_saver", True)
+    torch.npu.set_device(0)
+    saver = TorchMemorySaverAdapter.create(enable=True, device="npu")
+    width = 256
+    weight = torch.eye(width).repeat(groups, 1).to(torch.float8_e4m3fn).npu()
+    raw = torch.empty((groups * width, width // 32), dtype=torch.uint8, device="npu")
+    codes, scales = quantize_grouped_fp8_projection_input(
+        torch.ones((3, groups, width), dtype=torch.bfloat16, device="npu")
+    )
+    if groups == 1:
+        view = prepare_fp8_projection(weight, raw)
+
+        def project(sf):
+            return fp8_projection(codes[:, 0], scales[:, 0], weight, sf, None)
+
+    else:
+        view = prepare_grouped_fp8_projection(weight, raw, groups)
+
+        def project(sf):
+            return grouped_fp8_projection(
+                codes, scales, weight.view(groups, width, width), sf, None
+            )
+
+    rows = torch.arange(raw.size(0))[:, None]
+    cols = torch.arange(raw.size(1))[None, :]
+    cached = None
+    ptr = None
+    for update in range(2):
+        raw.copy_((125 + (rows + 2 * cols + update) % 5).to(torch.uint8))
+        cached = _refresh_output_projection_scales(view, cached)
+        if ptr is not None:
+            assert cached.data_ptr() == ptr
+        ptr = cached.data_ptr()
+        expected = project(view).cpu()
+        saver.pause("weights")
+        try:
+            entry = next(
+                b
+                for b in saver.stats()["blocks"]
+                if 0 <= ptr - int(b["ptr"], 16) < b["aligned_bytes"]
+            )
+            assert entry["tag"] == "weights" and entry["backup_valid"]
+            assert not entry["mapped"] and not entry["physical_live"]
+        finally:
+            saver.resume("weights")
+        assert cached.data_ptr() == ptr
+        torch.testing.assert_close(cached.cpu(), view.cpu(), rtol=0, atol=0)
+        torch.testing.assert_close(project(cached).cpu(), expected, rtol=0, atol=0)

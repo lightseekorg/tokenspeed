@@ -657,6 +657,8 @@ class DFlash2DraftModel(DFlashDraftModel):
         Returns:
             Whether the draft prepared anything.
         """
+        # DFlash2 projection layouts are outside the stacked DFlashAttention
+        # contract; non-MLA contexts only reuse the fused RoPE/cache write.
         prepared = self._prepare_fused_reduce_norm(max_num_tokens)
         if self.monokernel_state is None:
             return prepared

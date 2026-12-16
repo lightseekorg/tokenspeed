@@ -82,6 +82,12 @@ the end of the hyper-connection mix to the start of FC1:
 
 A 16k-token prefill chunk is unchanged.
 
+### Tune the 288-row GDN verify projection on SM107
+
+Single-GPU workers that capture a 72-request verify graph with four rows per
+request can use the read-only BF16 projection profile shipped in the kernel package.
+It applies to the merged projection with the matching Torch and cuBLASLt versions.
+
 ### GSM8K CI validation
 
 The GSM8K CI task serves the NVFP4 checkpoint on two B200 GPUs with MTP3 and
@@ -227,8 +233,7 @@ packs pages according to its payload and alignment. Full-history K/V and
 compressed QSA use translated atom-page IDs; state and recent windows retain
 explicit strides. No KV gather is introduced.
 
-This layout requires `PP=1`, uniform K/V heads within each compute view, and
-non-MXFP8 KV. It reduces padding for partially filled groups; a full-attention
-parent that was already full keeps the same useful KV bytes per token. Use
-`--no-qwen4-exp-flat-kv` for the plane-based layout. L3 compatibility follows
-the resulting cache layout.
+This layout requires uniform K/V heads within each compute view. QSA supports
+BF16, FP8 and NVFP4 KV formats. Under pipeline parallelism, each prefill stage
+owns its local FlatKV plane. Set `TOKENSPEED_QWEN_FLAT_KV=0` before startup
+to select the plane-based layout. L3 compatibility follows the selected layout.

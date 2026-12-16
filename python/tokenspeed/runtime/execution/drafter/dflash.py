@@ -38,6 +38,7 @@ from tokenspeed_kernel.ops.sampling.cute_dsl import (
 )
 from typing_extensions import override
 
+from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
 from tokenspeed.runtime.distributed.comm_backend.registry import get_global_backend
 from tokenspeed.runtime.distributed.comm_manager import dp_group_row_counts
 from tokenspeed.runtime.distributed.comm_ops import (
@@ -102,6 +103,8 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
     from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
     from tokenspeed.runtime.sampling.backends.base import SamplingBackend
+
+from tokenspeed_kernel.ops.dflash import ascend as _npu_dflash_ops
 
 logger = get_colorful_logger(__name__)
 
@@ -179,7 +182,13 @@ def _gqa_fused_kv_rows(layers) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
     attns = [layer.self_attn for layer in layers]
     return (
         [
-            attn.qkv_proj.weight[attn.q_size : attn.q_size + 2 * attn.kv_size]
+            # Non-DFlashAttention layers (e.g. lightweight test stubs in
+            # test_dflash2._GqaAttention) do not define kv_proj_weight().
+            (
+                attn.kv_proj_weight()
+                if hasattr(attn, "kv_proj_weight")
+                else attn.qkv_proj.weight[attn.q_size : attn.q_size + 2 * attn.kv_size]
+            )
             for attn in attns
         ],
         [attn.k_norm.weight for attn in attns],
@@ -482,7 +491,7 @@ class DFlash(BaseDrafter):
             (max_bs,),
             self.draft_query_width,
             dtype=torch.int32,
-            pin_memory=self.device.type == "cuda",
+            pin_memory=self.device.type in ("cuda", "npu"),
         )
         self.block_offsets = torch.arange(
             self.draft_query_width, dtype=torch.int64, device=self.device
@@ -845,6 +854,18 @@ class DFlash(BaseDrafter):
 
         chunk_len = int(hidden_states.shape[0])
         dist_state = self._dist_argmax_state
+        # The target's batch-invariant plan covers the entire padded shard.
+        # Project it once, then exclude padding from both argmax ranges.
+        shard_logits = None
+        if (
+            base_logits is None
+            and self._shares_dp_head
+            and global_server_args_dict["numerics"] in BITWISE_ENVELOPES
+        ):
+            shard_logits = self.logits_processor._project_logits(
+                hidden_states, self.lm_head, None
+            )
+            base_logits = shard_logits[:, :num_org]
         if num_org > 0:
             if base_logits is None:
                 base_logits = torch.matmul(hidden_states, weight[:num_org].T)
@@ -874,8 +895,11 @@ class DFlash(BaseDrafter):
         if num_added > 0:
             added_start = num_org_padded
             added_end = num_org_padded + num_added
-            added_weight = weight[added_start:added_end]
-            added_logits = torch.matmul(hidden_states, added_weight.T)
+            added_logits = (
+                shard_logits[:, added_start:added_end]
+                if shard_logits is not None
+                else torch.matmul(hidden_states, weight[added_start:added_end].T)
+            )
             if bias_fn is not None:
                 added_logits = added_logits + bias_fn(added_vocab_start, num_added).to(
                     added_logits.dtype
@@ -1169,6 +1193,10 @@ class DFlash(BaseDrafter):
         super().on_target_weights_updated()
         self._restack_fused_kv_weights()
 
+    def _prepare_fused_kv_weight(self, weight: torch.Tensor) -> torch.Tensor:
+        """Prepare the stacked GQA K|V projection weight (hook for packed layouts)."""
+        return weight.contiguous()
+
     def _restack_fused_kv_weights(self) -> None:
         """Rewrite the stacked K|V projection rows and norm weights from the
         draft's current weights, in place: captured graphs read them."""
@@ -1185,7 +1213,8 @@ class DFlash(BaseDrafter):
         else:
             weight_rows, norm_rows = _gqa_fused_kv_rows(layers)
             self._fused_kv_flat_weight = bind_or_copy(
-                self._fused_kv_flat_weight, torch.cat(weight_rows, dim=0)
+                self._fused_kv_flat_weight,
+                self._prepare_fused_kv_weight(torch.cat(weight_rows, dim=0)),
             )
         self._fused_kv_k_norm_weight = bind_or_copy(
             self._fused_kv_k_norm_weight, torch.stack(norm_rows, dim=0)
@@ -1275,12 +1304,37 @@ class DFlash(BaseDrafter):
             self._fused_kv_n_layers = n_layers
             self._fused_kv_layer_out_dim = 2 * kv_size
 
+            k_buffers = [
+                self.token_to_kv_pool.get_key_buffer(layer.self_attn.attn.layer_id)
+                for layer in layers
+            ]
+            v_buffers = [
+                self.token_to_kv_pool.get_value_buffer(layer.self_attn.attn.layer_id)
+                for layer in layers
+            ]
+            if self.device.type == "npu":
+                ws_dtype = self.draft_model_runner.model.fc.weight.dtype
+                if not _npu_dflash_ops.supports_dflash_kv_scatter_npu(
+                    kv_dtype=ws_dtype,
+                    cache_dtype=k_buffers[0].dtype,
+                    head_dim=head_dim,
+                    rotary_dim=rotary_dim,
+                    require_op=True,
+                ):
+                    logger.info(
+                        "DFLASH fused KV materialization disabled: AscendC KV scatter "
+                        "op is unavailable or does not support this geometry."
+                    )
+                    return
+
             kv_weight_rows, k_norm_rows = _gqa_fused_kv_rows(layers)
             eps_values = [
                 float(layer.self_attn.k_norm.variance_epsilon) for layer in layers
             ]
 
-            self._fused_kv_flat_weight = torch.cat(kv_weight_rows, dim=0).contiguous()
+            self._fused_kv_flat_weight = self._prepare_fused_kv_weight(
+                torch.cat(kv_weight_rows, dim=0)
+            )
             self._fused_kv_k_norm_weight = torch.stack(k_norm_rows, dim=0).contiguous()
             self._fused_kv_eps = torch.tensor(
                 eps_values, dtype=torch.float32, device=self.device
@@ -1291,14 +1345,8 @@ class DFlash(BaseDrafter):
                 cos_sin_cache = cos_sin_cache.to(self.device)
             self._fused_kv_cos_sin_cache = cos_sin_cache
 
-            self._fused_kv_k_buffers = [
-                self.token_to_kv_pool.get_key_buffer(layer.self_attn.attn.layer_id)
-                for layer in layers
-            ]
-            self._fused_kv_v_buffers = [
-                self.token_to_kv_pool.get_value_buffer(layer.self_attn.attn.layer_id)
-                for layer in layers
-            ]
+            self._fused_kv_k_buffers = k_buffers
+            self._fused_kv_v_buffers = v_buffers
 
             _get_kv_buffer_ptrs(self._fused_kv_k_buffers, self._fused_kv_v_buffers)
 
@@ -1656,6 +1704,19 @@ class DFlash(BaseDrafter):
     ) -> torch.Tensor:
         return self._draft_native(current_tokens, base_ctx=base_ctx)
 
+    def _prepare_first_layer_inputs(
+        self, block_ids: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Build first-layer embeddings and optional pre-zeroed residual."""
+        bs = int(block_ids.shape[0])
+        input_embeds = self._first_layer_embeds(block_ids.reshape(-1))
+        if self.mask_embedding_partial is not None:
+            # Row 0 is the anchor; every later row is the mask token.
+            input_embeds.view(bs, self.draft_query_width, -1)[:, 1:].copy_(
+                self.mask_embedding_partial
+            )
+        return input_embeds, None
+
     @nvtx_range("dflash_native_draft", color="purple")
     def _draft_native(
         self,
@@ -1711,21 +1772,20 @@ class DFlash(BaseDrafter):
         ctx = self._block_context(bs, metadata_num_extends)
 
         flat_ids = block_ids.reshape(-1)
-        input_embeds = self._first_layer_embeds(flat_ids)
-        if self.mask_embedding_partial is not None:
-            # Row 0 is the anchor; every later row is the mask token.
-            input_embeds.view(bs, self.draft_query_width, -1)[:, 1:].copy_(
-                self.mask_embedding_partial
-            )
+        input_embeds, residual = self._prepare_first_layer_inputs(block_ids)
+
+        forward_kwargs: dict[str, Any] = {
+            "ctx": ctx,
+            "input_ids": flat_ids,
+            "positions": block_positions.reshape(-1),
+            "captured_hidden_states": None,
+            "input_embeds": input_embeds,
+        }
+        if residual is not None:
+            forward_kwargs["residual"] = residual
 
         with torch.inference_mode():
-            logits_output = self.draft_model_runner.forward(
-                ctx=ctx,
-                input_ids=flat_ids,
-                positions=block_positions.reshape(-1),
-                captured_hidden_states=None,
-                input_embeds=input_embeds,
-            )
+            logits_output = self.draft_model_runner.forward(**forward_kwargs)
 
         draft_hidden = logits_output.hidden_states
         if draft_hidden is None:
@@ -1884,15 +1944,15 @@ class DFlash(BaseDrafter):
         all. Row ``k`` is verify column ``k``, which ``propose`` calls step
         ``k - 1`` (each step draws its own noise).
 
-        The rows go through the processor rather than a bare matmul, unlike the
-        greedy block: these logits ARE the target head's (``wire_target`` binds
-        the target's head and processor; a DFLASH draft has neither of its
-        own), so the scale and the softcap that standardize them are the
-        target's. The greedy block can skip both because a positive scale and
-        the monotone softcap leave the argmax where it is, but they move a
-        softmax, and a Muse Spark target's scale is 0.18. (DFlash2 instead
-        takes the scale and softcap of its candidate selector's own
-        projection, which the head monokernel bakes in.)
+        DFlash shares the target's head and logits processor. Sampling needs
+        the target's scale and softcap before softmax (Muse Spark scales by
+        0.18). Sharded greedy drafting takes argmax on raw logits. Scaling
+        or softcapping in finite precision can introduce ties and change the
+        winning token. In bitwise mode, greedy DFlash also uses the processor's
+        planned projection for shared heads.
+
+        DFlash2 uses its candidate selector's own scale and softcap, which
+        the head monokernel applies during projection.
         """
         bs = draft_hidden.shape[0]
         num_steps = self.spec_num_tokens - 1
@@ -1909,10 +1969,7 @@ class DFlash(BaseDrafter):
                 require_full_vocab=True,
             )
             block_logits = logits.view(num_steps, bs, logits.shape[-1])
-        for step in range(num_steps):
-            next_tokens[:, step + 1].copy_(
-                sampler.propose(block_logits[step], step=step)
-            )
+        sampler.propose(block_logits, step=0, out=next_tokens[:, 1:])
 
     # ------------------------------------------------------------------
     # Prefill-round block graphs

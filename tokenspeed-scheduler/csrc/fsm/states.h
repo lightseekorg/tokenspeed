@@ -41,7 +41,8 @@ inline State ToState(State state) {
 
 template <typename... StateTs>
 State ToState(std::variant<StateTs...>&& state) {
-    return std::visit([](auto&& inner) -> State { return State{std::move(inner)}; }, std::move(state));
+    return std::visit([](auto&& inner) -> State { return State{std::forward<decltype(inner)>(inner)}; },
+                      std::move(state));
 }
 
 }  // namespace tokenspeed::fsm

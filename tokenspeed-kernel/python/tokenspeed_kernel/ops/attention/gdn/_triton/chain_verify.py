@@ -27,7 +27,7 @@ from collections.abc import Iterable
 import torch
 from tokenspeed_kernel._triton import TensorDescriptor, tl, triton
 from tokenspeed_kernel.ops.attention.gdn import (
-    GDN_TREE_VERIFY_CHUNKED_MAX_NODES,
+    GDN_CHAIN_VERIFY_MAX_TOKENS,
     GdnRetainedReplay,
     gdn_chain_verify_supported,
 )
@@ -598,10 +598,10 @@ def launch_gdn_chain_verify(
         raise ValueError("q, k, v need dense heads and a, b a unit head stride")
     if B > 1 and any(t.stride(0) != T * t.stride(1) for t in (q, k, v, a, b)):
         raise ValueError("q, k, v, a and b need request-major rows (T rows apart)")
-    if not 1 <= T <= GDN_TREE_VERIFY_CHUNKED_MAX_NODES:
+    if not 1 <= T <= GDN_CHAIN_VERIFY_MAX_TOKENS:
         raise ValueError(
             "the chunked chain verify holds 1 to "
-            f"{GDN_TREE_VERIFY_CHUNKED_MAX_NODES} rows, got {T}"
+            f"{GDN_CHAIN_VERIFY_MAX_TOKENS} rows, got {T}"
         )
     if (
         HV % H

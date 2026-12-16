@@ -38,6 +38,7 @@ import json
 import logging
 import os
 import re
+import secrets
 from collections.abc import Callable, Sequence
 from typing import Any
 
@@ -199,6 +200,29 @@ def l3_checkpoint_id(
     model_loader_extra_config: dict,
     ext_yaml: str,
 ) -> str:
+    """Resolve the L3 checkpoint identity, reusing process-local fingerprints."""
+    return checkpoint_id(
+        model_path,
+        hf_config=hf_config,
+        revision=revision,
+        load_format=load_format,
+        model_loader_extra_config=model_loader_extra_config,
+        ext_yaml=ext_yaml,
+        fresh_fingerprint=False,
+    )
+
+
+def checkpoint_id(
+    model_path: str,
+    *,
+    hf_config: Any,
+    revision: str,
+    load_format: str,
+    model_loader_extra_config: dict,
+    ext_yaml: str,
+    fresh_fingerprint: bool,
+    weight_names: tuple[str, ...] | None = None,
+) -> str:
     """Return an immutable identity for the loaded checkpoint bytes.
 
     ``--revision`` may be a moving branch or omitted. Two instances that
@@ -255,17 +279,30 @@ def l3_checkpoint_id(
         fmt = raw_fmt
     extra_json = json.dumps(extra_for_id, sort_keys=True, separators=(",", ":"))
     ext_digest = _extensible_fingerprint(ext_yaml, load_format=fmt)
+    # A live reload can replace files under the same path. Its caller retains
+    # the result with the loaded weights for the lifetime of that registration.
+    local_fingerprint = (
+        _fresh_local_checkpoint_fingerprint
+        if fresh_fingerprint
+        else _local_checkpoint_fingerprint
+    )
     if _is_object_store_uri(model_path):
+        object_fingerprint = (
+            _hash_object_store_checkpoint
+            if fresh_fingerprint
+            else _object_store_checkpoint_fingerprint
+        )
         normalized_uri = model_path.rstrip("/")
         return _checkpoint_id_with_load_format(
             "objstore-"
-            + _object_store_checkpoint_fingerprint(normalized_uri, fmt, extra_json),
+            + object_fingerprint(normalized_uri, fmt, extra_json, weight_names),
             load_format=fmt,
             extra_config=extra_for_id,
             ext_digest=ext_digest,
         )
     if os.path.isdir(model_path):
-        snapshot = _snapshot_commit_hash(model_path)
+        # An explicit local snapshot can be edited between completed peer loads.
+        snapshot = None if fresh_fingerprint else _snapshot_commit_hash(model_path)
         if snapshot is not None:
             return _checkpoint_id_with_load_format(
                 snapshot,
@@ -274,7 +311,7 @@ def l3_checkpoint_id(
                 ext_digest=ext_digest,
             )
         return _checkpoint_id_with_load_format(
-            "local-" + _local_checkpoint_fingerprint(model_path, fmt, extra_json),
+            "local-" + local_fingerprint(model_path, fmt, extra_json, weight_names),
             load_format=fmt,
             extra_config=extra_for_id,
             ext_digest=ext_digest,
@@ -298,7 +335,7 @@ def l3_checkpoint_id(
                 ext_digest=ext_digest,
             )
         return _checkpoint_id_with_load_format(
-            "local-" + _local_checkpoint_fingerprint(model_dir, fmt, extra_json),
+            "local-" + local_fingerprint(model_dir, fmt, extra_json),
             load_format=fmt,
             extra_config=extra_for_id,
             ext_digest=ext_digest,
@@ -747,7 +784,9 @@ def _is_local_checkpoint_code(name: str) -> bool:
     return name.endswith(".py")
 
 
-def _local_checkpoint_code_files(model_dir: str) -> tuple[tuple[str, str], ...]:
+def _local_checkpoint_code_files(
+    model_dir: str, onerror: Callable[[OSError], None] | None
+) -> tuple[tuple[str, str], ...]:
     """Return ``(relative posix path, absolute path)`` for local custom code.
 
     Walks package subdirectories so an imported helper such as
@@ -764,7 +803,7 @@ def _local_checkpoint_code_files(model_dir: str) -> tuple[tuple[str, str], ...]:
     seen_real_dirs: set[str] = set()
     filesystem_root = os.path.abspath(os.sep)
     for dirpath, dirnames, filenames in os.walk(
-        model_dir, topdown=True, onerror=None, followlinks=True
+        model_dir, topdown=True, onerror=onerror, followlinks=True
     ):
         real_dir = os.path.realpath(dirpath)
         if real_dir == filesystem_root or real_dir in seen_real_dirs:
@@ -854,9 +893,11 @@ def _list_object_store_versions(uri: str) -> tuple[tuple[str, str], ...]:
     return tuple(entries)
 
 
-@functools.cache
-def _object_store_checkpoint_fingerprint(
-    normalized_uri: str, load_format: str, extra_config_json: str
+def _hash_object_store_checkpoint(
+    normalized_uri: str,
+    load_format: str,
+    extra_config_json: str,
+    remote_weight_names: tuple[str, ...] | None = None,
 ) -> str:
     """Hash remote version tokens for metadata, custom code, and selected weights."""
     extra_config = json.loads(extra_config_json)
@@ -868,13 +909,20 @@ def _object_store_checkpoint_fingerprint(
             raise ValueError(
                 f"Remote object {rel!r} under {normalized_uri!r} has no version token"
             )
-    top_level_names = tuple(rel for rel, _ in entries if "/" not in rel)
-    if load_format == "sharded_state":
+    if remote_weight_names is not None:
+        selected_weights = frozenset(remote_weight_names)
+        missing = selected_weights.difference(rel for rel, _ in entries)
+        if missing:
+            raise ValueError(
+                f"Missing loaded weight objects under {normalized_uri!r}: {sorted(missing)}"
+            )
+    elif load_format == "sharded_state":
         match_glob = _sharded_state_match_glob(_sharded_state_pattern(extra_config))
         selected_weights = frozenset(
             rel for rel, _ in entries if fnmatch.fnmatch(rel, match_glob)
         )
     else:
+        top_level_names = tuple(rel for rel, _ in entries if "/" not in rel)
         selected_weights = _selected_weight_names(
             top_level_names, load_format=load_format
         )
@@ -900,15 +948,19 @@ def _object_store_checkpoint_fingerprint(
     return hashlib.sha256(payload.encode()).hexdigest()
 
 
-@functools.cache
-def _local_checkpoint_fingerprint(
-    model_dir: str, load_format: str, extra_config_json: str
+_object_store_checkpoint_fingerprint = functools.cache(_hash_object_store_checkpoint)
+
+
+def _hash_local_checkpoint(
+    model_dir: str,
+    load_format: str,
+    extra_config_json: str,
+    weight_names: tuple[str, ...] | None = None,
+    *,
+    onerror: Callable[[OSError], None] | None = None,
 ) -> str:
     """Hash config/index/quant-config bytes and the selected weight files.
 
-    Cached by directory path, load format, and loader extra-config so a
-    process that resolves the same local checkpoint more than once (target
-    plus draft, or a repeated prefix rebuild) does not re-read every shard.
     ``hf_quant_config.json`` is hashed with ``config.json``: ModelOpt
     mixed-precision maps, group sizes, and KV quantization live there,
     not in the weight tensors. ``consolidated.safetensors.index.json`` is
@@ -928,15 +980,25 @@ def _local_checkpoint_fingerprint(
     hasher = hashlib.sha256()
     try:
         names = tuple(sorted(os.listdir(model_dir)))
-    except OSError:
+    except OSError as exc:
+        if onerror is not None:
+            onerror(exc)
         return hasher.hexdigest()
     extra_config = json.loads(extra_config_json)
     if not isinstance(extra_config, dict):
         raise TypeError("model_loader_extra_config must be a dict")
-    selected_weights, extra_weight_files = _selected_weight_targets(
-        model_dir, names=names, load_format=load_format, extra_config=extra_config
-    )
-    for rel, path in _local_checkpoint_code_files(model_dir):
+    if weight_names is None:
+        selected_weights, extra_weight_files = _selected_weight_targets(
+            model_dir, names=names, load_format=load_format, extra_config=extra_config
+        )
+    else:
+        # Rank-specific filenames can hold identical state on independent replicas.
+        # Frame each part by its content digest in the order used by the loader.
+        hasher.update(b"rank-shards-v1")
+        for name in weight_names:
+            hasher.update(_file_digest(os.path.join(model_dir, name)).encode())
+        selected_weights, extra_weight_files = (), ()
+    for rel, path in _local_checkpoint_code_files(model_dir, onerror):
         hasher.update(rel.encode())
         _update_file_digest(hasher, path)
     for name in names:
@@ -954,6 +1016,35 @@ def _local_checkpoint_fingerprint(
         hasher.update(rel.encode())
         _update_file_digest(hasher, path)
     return hasher.hexdigest()
+
+
+_local_checkpoint_fingerprint = functools.cache(_hash_local_checkpoint)
+
+
+def _fresh_local_checkpoint_fingerprint(
+    model_dir: str,
+    load_format: str,
+    extra_config_json: str,
+    weight_names: tuple[str, ...] | None = None,
+) -> str:
+    # A loader may read explicit shard names in a search-only directory.
+    # Keep those weights usable without publishing a partial digest to peers.
+    def require_listing(error: OSError) -> None:
+        raise error
+
+    try:
+        return _hash_local_checkpoint(
+            model_dir,
+            load_format,
+            extra_config_json,
+            weight_names,
+            onerror=require_listing,
+        )
+    except OSError as exc:
+        logging.getLogger(__name__).warning(
+            "Using a private peer identity for %s: %s", model_dir, exc
+        )
+        return "private-" + secrets.token_hex(32)
 
 
 def _sharded_state_pattern(extra_config: dict) -> str:
@@ -1054,8 +1145,8 @@ def _file_digest(path: str) -> str:
 # value so they still share L3. This is not a git SHA or package version:
 # those would split the store on every non-cache commit while staying
 # 0.1.0 across cache-affecting edits.
-# Isolates this Host-storage contract from earlier producer implementations.
-L3_RUNTIME_COMPAT = "2"
+# Qwen3 now resolves checkpoint names independently of the startup directory.
+L3_RUNTIME_COMPAT = "3"
 
 
 def storage_deployment_id(

@@ -1027,7 +1027,9 @@ def test_autotune_passes_engram_views_and_resets_dummy_inputs(
     executor.drafter = None
     executor.full_vocab_topk = None
     executor._samples_from_vocab_shard = False
-    executor.attn_backend = SimpleNamespace(warmup_prefill_kernels=lambda: None)
+    executor.attn_backend = SimpleNamespace(
+        warmup_prefill_kernels=lambda: None, warmup_decode_kernels=lambda: None
+    )
     executor.draft_attn_backend = None
     pg = PrefillGraph.__new__(PrefillGraph)
     pg.memory_saver_adapter = TorchMemorySaverAdapter.create(enable=False, device="cpu")
@@ -1044,6 +1046,7 @@ def test_autotune_passes_engram_views_and_resets_dummy_inputs(
         warmup_sampling_offsets=lambda valid_cache_lengths: None
     )
     executor.prefill_graph = pg
+    executor.forward_step = SimpleNamespace(capture_query_sizes=lambda: ())
     monkeypatch.setattr(model_executor, "autotune", tuner)
     monkeypatch.setattr(
         model_executor,
@@ -1187,6 +1190,7 @@ def test_execute_idle_forward_passes_empty_engram_views(buffers, staged, monkeyp
         executor.forward_step.placeholder_block_tables = lambda bs: {}
     executor.execute_idle_forward(
         DpForwardMetadata(
+            prompt_logprob_ranks=frozenset(),
             global_num_tokens=[0, 4],
             global_batch_size=[0, 1],
             global_num_decodes=[0, int(not staged)],
@@ -1338,6 +1342,7 @@ def test_weight_loader_initializes_engram_once_in_weight_region(
         revision="revision",
         weight_memory_policy=None,
         model_update_draft_weights=None,
+        enable_memory_saver=False,
     )
     config = SimpleNamespace(
         dtype=torch.bfloat16,

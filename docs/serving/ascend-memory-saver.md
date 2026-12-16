@@ -68,7 +68,11 @@ used `torch==2.9.0+cpu`, `torch-npu==2.9.0+gitee1742b`, and
    The file at `$PIP_CONSTRAINT` contains one exact `==` version constraint for
    each of the three packages.
 
-3. From the root of one TokenSpeed checkout, build the runtime, kernels, and
+3. If you previously installed `torch-npu-memory-saver`, run
+   `python -m pip uninstall torch-npu-memory-saver` before installing the NPU
+   kernel. Both distributions provide the same `torch_npu_memory_saver` module.
+
+4. From the root of one TokenSpeed checkout, build the runtime, kernels, and
    native host. Use the matching SMG gateway to supply HTTP control. These
    commands target the older primary stack separately from the prepared
    model-CI environment. If your CANN `9.0.0` toolkit uses a different
@@ -95,12 +99,10 @@ used `torch==2.9.0+cpu`, `torch-npu==2.9.0+gitee1742b`, and
    Confirm that `verify_triton_ascend.py` exits successfully before you start
    the server.
 
-4. Install `torch-npu-memory-saver==0.1.7` (allocator ABI 5). The NPU
-   installation builds the PyPI source package against the active CANN toolkit.
-   CPython 3.12 and Linux AArch64 workers on the tested A2 CANN `9.0.0` stack
-   can instead install the
-   [prebuilt `torch-npu-memory-saver` wheel](https://github.com/yanlonghu/torch_npu_memory_saver/releases/tag/v0.1.7)
-   first.
+   The NPU kernel installs `tokenspeed-torch-memory-saver-npu==0.1.7.post20261203`
+   (allocator ABI 5) from PyPI and builds it against the active CANN toolkit.
+   To install Memory Saver separately, run
+   `python -m pip install tokenspeed-torch-memory-saver-npu`.
 
 5. Optional: To use expandable segments during ordinary prefill, set
    `PYTORCH_NPU_ALLOC_CONF=expandable_segments:True` before startup.
@@ -291,17 +293,28 @@ The native host and Python runtime negotiate the following control guarantees:
 | `WEIGHT_UPDATE_PROTOCOL` (v2) | Weight-load preflight, result agreement, and commit. Memory operations use the usual drain and synchronization. |
 | `WEIGHT_UPDATE_WITH_MEMORY_TRANSITIONS_PROTOCOL` (v3) | Adds agreement on release and resume direction, tags, and transition ID; readiness and drain checks; and device-completion acknowledgements from all participating ranks. |
 
-The Ascend saver selects v3. CUDA, ROCm, and disabled savers use v2. Within an
-Ascend serving instance, ranks agree on the selected version over Gloo before
-saver-specific HCCL setup. Both versions exchange ordinary address strings when
-the native mesh starts.
+Enabled memory savers on Ascend, CUDA, and ROCm require v3, with or without
+Peer KV. Update the native host and Python runtime together; a v2 host is
+rejected before the device is built. Disabled savers and encode-only workers
+retain v2. Within an Ascend serving instance, ranks agree on the selected
+version over Gloo before saver-specific HCCL setup. Both versions exchange
+ordinary address strings when the native mesh starts.
 
 Send each participating ingress the same direction, canonical tags, and optional
 single-string `transition_id`. Direct-wire clients use the same field and can
 assign `rid` independently for each request. Use a fresh ID for each operation,
 or omit it for ordered calls. Success waits for every TP rank's device
-completion. A pre-device refusal changes no mappings. HCCL stays resident, and
-the server rejects communication release tags before any memory is released.
+completion. A pre-device refusal changes no mappings. A device failure on any
+participant prevents a success reply for the whole memory domain; the failed
+domain must be rebuilt by deployment supervision.
+
+On Ascend, HCCL stays resident and communication release tags are rejected
+before any memory is released. CUDA and ROCm keep their supported region order:
+NCCL, when suspendable, is released last and resumed first. Completion agreement
+uses the host's CPU collective mesh, which stays available while NCCL is
+suspended. Partial wake operations confirm only the requested regions; forwards
+remain blocked until every required region is resident and deferred workspace
+and graph restoration finishes.
 
 ### Partial disk update limits
 

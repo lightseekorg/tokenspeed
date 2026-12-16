@@ -4,6 +4,18 @@ Use this reference to size scheduler work, prefix and graph execution, and snaps
 
 ## Host memory allocation
 
+### Host transparent huge pages
+
+On Linux, the launcher defaults `MIMALLOC_ALLOW_THP=0` for all engine ranks
+when the page middle directory (PMD) page size is at least 512 MiB and its
+effective transparent huge page (THP) policy is `always` or `madvise`. This can
+disable THP for the entire rank process and its children. The launcher and
+system policy are unchanged.
+
+The per-size policy takes precedence over the global policy. If only smaller
+THPs are enabled or the policy is unknown, the launcher keeps the allocator
+defaults. Set `MIMALLOC_ALLOW_THP=1` before launch to opt out.
+
 ### Pinned-memory registration
 
 By default, Host L2 allocation honors PyTorch's original allocator environment variables;
@@ -42,8 +54,9 @@ The parallel task count is not the thread-pool size: PyTorch 2.14 creates a
 persistent 128-thread pool on the first sufficiently large parallel registration.
 Choosing 2 or 4 tasks still creates that pool. Leave registration disabled or
 use one task in environments with tight thread or virtual-memory limits.
-These options affect all PyTorch pinned allocations, including the snapshot
-pool. They do not bind CPUs or memory to NUMA nodes.
+These options affect PyTorch pinned allocations, including the snapshot
+pool when chunked registration is disabled. They do not bind CPUs or memory
+to NUMA nodes.
 
 ### NUMA binding and buffer alignment
 
@@ -87,13 +100,13 @@ The following table describes the parameters that control scheduling, prefix reu
 | `--enable-prefix-caching` / `--disable-prefix-caching` | Enable or disable prefix cache reuse. |
 | `--enforce-eager` | Disable device-graph execution (CUDA Graph on CUDA, ACL Graph on NPU). |
 | `--disable-prefill-graph` | Keep prefill eager while leaving decode device graphs enabled. |
-| `--decode-monokernel` | Run each decoder layer's small decode steps as one persistent monokernel launch on gfx950 ([decode monokernel design](../design/monokernel.md)). Off by default. Models: Qwen3.8-Flash-Next (`Qwen4ExpForCausalLM`, `Qwen4ExpForConditionalGeneration`), Muse Spark (`MuseSparkForConditionalGeneration`, with its DFlash2 draft), and Inkling 2 (`Inkling2ForConditionalGeneration`, and `Inkling2LoopForConditionalGeneration` for looped checkpoints). Startup fails when a layer cannot be packed; larger steps keep the regular path. |
+| `--decode-monokernel` | Run each decoder layer's small decode steps as one persistent monokernel launch on gfx950 ([decode monokernel design](../design/monokernel.md)). Off by default. Models: Qwen3.8-Flash-Next (`Qwen4ExpForCausalLM`, `Qwen4ExpForConditionalGeneration`), Muse Spark (`MuseSparkForConditionalGeneration`, with its DFlash2 draft), Inkling 2 (`Inkling2ForConditionalGeneration`, and `Inkling2LoopForConditionalGeneration` for looped checkpoints), and DeepSeek V4.1 (`DeepseekV41ForCausalLM`, TP 2, 4, or 8 with attention TP equal to MoE TP and MoE EP 1, steps of up to 48 token rows, 32 at TP 2). Startup fails when a layer cannot be packed; larger steps keep the regular path. |
 | `--dense-fp8-small-m {none,qkv}` | Muse Spark on gfx950: `qkv` runs decode and verify forwards' QKV projection at 33-128 rows as an FP8 GEMM (per-row FP8 activations, a per-channel FP8 weight copy made while the weights load; its memory is logged at startup, and releasing `weights` releases it (contents restored on resume)). Prefill and extend forwards stay BF16, so prompt K / V stays BF16. Startup refuses what it cannot serve (for example TP8, other GPUs, `--weight-memory-policy discard`, `--model-update-config`). A numerics change: refused under `--numerics rl-bitwise` and `--batch-invariant-collectives`. `none` (default) keeps BF16. |
 | `--monokernel-stuck-record-dir` | With `--decode-monokernel`: a directory on tmpfs (for example `/dev/shm`) where each rank keeps its stuck-poll record file; the file is GPU-registered host memory, and a disk filesystem's periodic writeback of it stalls decode. A launch poll that gives up writes what it waited for there before the launch traps, so the record outlives the process. Without it the records stay in pinned memory and are logged when the failure reaches Python. |
 | `--inkling2-loop-num-passes` | Looped Inkling 2 checkpoints with `loop_config.is_varloop=true`: run the looped core this many times (at least 1) instead of the checkpoint's `num_passes`. Each pass is 12 more layer visits, each with its own KV cache and convolution state unless `--inkling2-loop-share-cache` is set. DSpark drafts read hidden states at fixed visits, so with a draft model only the checkpoint's count is accepted; model-free `DUMMY` drafting serves any count. With `--decode-monokernel` each visit takes one of a step's 64 launch tags, so the 24-layer checkpoint serves at most 4 passes there. Unset by default; other checkpoints refuse it. |
 | `--inkling2-loop-share-cache` | Looped Inkling 2 checkpoints with `loop_config.is_varloop=true`: every pass of a core layer reads and writes that layer's one KV cache, so the KV pool holds one cache layer per decoder layer regardless of the pass count; each visit keeps its own convolution state. Off by default; other checkpoints refuse it. |
 | `--disable-kda-prefill-graph` | Disable KDA prefill CUDA graphs while retaining ordinary prefill and decode graph settings. Enabled by default when prefill graphs are enabled and the KDA prefill kernel plans from capacity (`cutedsl_kda`, `cudnn`, AMD gfx950). |
-| `--kda-history-capacity` | KDA models: how many accepted decode records each request keeps per KDA layer, counting the verify window, before they are folded into the dense recurrent state. Defaults to 16; it must be at least the verify width (`--speculative-num-draft-tokens`), so a window wider than 16 requires setting it. A smaller capacity shrinks the per-request workspace taken from the KV cache budget but folds more often (at the verify width, every round that accepts a token). Cache checkpoints are the same either way. |
+| `--linear-attn-history-capacity` | FP32 decode records per execution slot and GDN or KDA layer, including a full verify window. See [retained linear-attention history](#retained-linear-attention-history). |
 | `--disable-cudagraph-memory-reserve` | Size the KV cache from free memory instead of reserving what the device graphs will cost and, on CUDA, what startup keeps resident. |
 | `--max-cudagraph-capture-size` | Largest decode batch size to capture as a device graph. |
 | `--cudagraph-capture-sizes` | Explicit decode batch sizes to capture as device graphs. |
@@ -104,6 +117,27 @@ The following table describes the parameters that control scheduling, prefix reu
 | `--retraction-snapshot-ratio` | Size of the retraction snapshot pool as a multiple of this rank's Device KV capacity (the base `--kvstore-ratio` scales too), used when `--retraction-snapshot-host-gb` is not set. Unset (the default) derives the pool at device build: 0.1 of the Device KV without the Host KVStore (whole images, kept cheap to pin; `1` uses the Device KV pool's usable LCM-block count, with request rows limited separately), else the image tails of `--retraction-snapshot-max-requests` requests (see the [snapshot sizing table](runtime.md#retraction-snapshot-pool)). An explicit `0` is the one way to run **without a pool**: nothing can be imaged, so every capacity block aborts its victim (the newest resident). |
 | `--retraction-snapshot-max-requests` | Slot-state image rows of the retraction snapshot pool, that is, the most requests suspended at once, and the request count the derived pool size is multiplied by. `0` (the default) derives to the rank-local resident capacity C: B+E on decode and B on fused, where B is max-num-seqs divided by attention-DP size. An explicit positive cap is preserved. Refused with `--retraction-snapshot-ratio 0`, which has no rows to size. When no row is free the scheduler aborts a resident rather than waiting. |
 | `--debug-force-retraction-interval` | **Test only.** Every `N` scheduler plans retract the oldest quiescent decoding request (`N > 0`), or with `-N` the one prefilling request between its chunks, without capacity pressure, so a test run exercises the suspend/restore path on every request (the bitwise continuation oracle of [Numerics](../design/numerics.md)). Refused with `--retraction-snapshot-ratio 0` (no pool to image into). `0` (the default) is off; never set it in serving. |
+
+## Retained linear-attention history
+
+Capacity must cover the effective verify width, with a width of 1 for
+ordinary GDN and KDA decode. For example, capacity 16 leaves room for 12 saved
+records when the verify width is 4. A larger capacity reserves more
+workspace from the KV cache budget and reduces dense-state folds. Each
+execution slot also holds a convolution ring sized by the verify width and
+convolution window. Prefill-only workers skip the decode workspace.
+
+Supported GDN and KDA configurations default to capacity 16. GDN keeps its
+usual verify path when the default capacity cannot hold the full window.
+Retaining history for a wider window requires an explicit capacity.
+GDN supports ordinary decode and ReplaySSM chain verification with one
+pipeline stage and a disabled decode monokernel. The
+`--enable-deferred-gdn-state` flag selects single-round GDN replay when the
+capacity option is omitted. See
+[retained GDN history](../design/unified_path.md#retained-gdn-history).
+
+The deprecated `--kda-history-capacity` alias applies to KDA targets. If
+both the common option and the alias are supplied, their values must agree.
 
 ## Prefill graph capacity and compatibility
 
@@ -128,13 +162,14 @@ issue budget, while `--max-total-tokens` controls the global token pool.
 
 ## Host L2 registration chunks
 
-For NVIDIA L2 buffers, `--kvstore-host-register-chunk-size 1` opts into a
-continuous, OS-page-aligned mapping registered in sequential chunks of at most
-1 GiB. Fractional GiB values are accepted if they specify whole OS pages.
+On NVIDIA with Host L2 enabled, `--kvstore-host-register-chunk-size 1`
+registers both Host L2 and the retraction snapshot page pool in sequential
+chunks of at most 1 GiB. Each pool has its own contiguous, OS-page-aligned
+mapping. Fractional GiB values are accepted if they specify whole OS pages.
 The default `0` retains the PyTorch allocator. This controls registration
-chunk size, not KV cache pages or OS page size. Different ranks register
-concurrently; add `--kvstore-host-register-serialize` to serialize their
-registrations with a node-local, per-user lock. Serialization requires a
+chunk size and preserves KV cache and OS page sizes. Different ranks register
+concurrently. Add `--kvstore-host-register-serialize` to serialize both
+pools' registrations with the same node-local, per-user lock. This requires a
 positive chunk size. Workers must share the same `XDG_RUNTIME_DIR`, or the
 same `/tmp` when it is unset. The lock directory must belong to the current
 user with mode `0700`; without `XDG_RUNTIME_DIR`, TokenSpeed creates
@@ -145,12 +180,25 @@ Use an umask that preserves owner access, such as `0077`. Permission validation
 errors also identify the process umask as a possible cause.
 
 This path bypasses the PyTorch pinned allocator, including its registration
-thread setting and power-of-two reservation buckets. It pins the L2 payload
-rounded up to OS pages. Snapshot and slot-state pools keep the original
-PyTorch allocation policy. Failed registration releases completed chunks;
+thread setting and power-of-two reservation buckets. Each pool's reservation
+is rounded up to OS pages independently. The separate slot-state arena keeps
+the PyTorch allocation policy. Failed registration releases completed chunks.
 Tensor views retain the mapping. Final release waits for the allocating
 worker's CUDA device, unregisters every chunk, then unmaps it. Chunking reduces
-individual registration size, not total pinned memory or host budget checks.
+the size of each registration. The full mappings still count against the
+pinned memory budget.
+
+For NUMA-bound mappings or when either Host sleep option is enabled, ratio
+sizing limits the combined pools to the tighter of the configured per-rank
+budget and the available prefault budget. Each NUMA node and hard memory
+cgroup reserves 5% of its capacity (up to 4 GiB) before the remaining free
+memory is divided among its ranks. Without a NUMA binding, the Host reserve
+applies to the whole machine and is shared across all local ranks. For
+nested cgroups, the smallest budget after this deduction applies, even
+when a parent has more free memory than its child. The snapshot keeps
+its requested size and Host L2 shrinks to fit. An explicit L2 size that
+exceeds the budget is rejected. Each allocation checks free memory again
+before touching the pages.
 
 Registration chunks are rounded down to multiples of both the Host LCM block
 and the OS page size; the requested limit must fit at least one such unit.

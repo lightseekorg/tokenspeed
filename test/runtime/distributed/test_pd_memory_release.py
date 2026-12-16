@@ -251,7 +251,7 @@ def _projection_sleep_worker(rank, rendezvous, row_parallel):
         epd_publisher=None,
         starting=False,
         defer_recurrent_state=False,
-        replica_memory_transitions=False,
+        replica_memory_transitions=saver.requires_replica_memory_transitions,
     )
     executor.capture_graphs(entries=None, observer=None)
     torch.testing.assert_close(executor.replay(), expected, rtol=0, atol=0)

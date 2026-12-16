@@ -194,7 +194,11 @@ rust::Vec<PeerPageView> ToView(const std::vector<tokenspeed::PeerPage>& pages) {
     out.reserve(pages.size());
     for (const tokenspeed::PeerPage& page : pages) {
         out.push_back(PeerPageView{
-            .group_id = page.group_id, .slot = page.slot, .tier = ToView(page.tier), .block_id = page.block_id});
+            .group_id = page.group_id,
+            .slot = page.slot,
+            .tier = ToView(page.tier),
+            .block_id = page.block_id,
+            .slot_gen = page.slot_gen});
     }
     return out;
 }
@@ -214,7 +218,11 @@ std::vector<tokenspeed::PeerPage> FromView(rust::Slice<const PeerPageView> pages
     out.reserve(pages.size());
     for (const PeerPageView& page : pages) {
         out.push_back(tokenspeed::PeerPage{
-            .group_id = page.group_id, .slot = page.slot, .tier = FromView(page.tier), .block_id = page.block_id});
+            .group_id = page.group_id,
+            .slot = page.slot,
+            .tier = FromView(page.tier),
+            .block_id = page.block_id,
+            .slot_gen = page.slot_gen});
     }
     return out;
 }
@@ -378,6 +386,10 @@ std::unique_ptr<tokenspeed::ExecutionPlan> next_execution_plan(tokenspeed::Sched
     return std::make_unique<tokenspeed::ExecutionPlan>(
         scheduler.NextExecutionPlan(tokenspeed::Scheduler::PlanOptions{
             .allow_prefill = allow_prefill, .apply_prefill_watermark = apply_prefill_watermark}));
+}
+
+std::unique_ptr<tokenspeed::ExecutionPlan> prepare_prefetch(tokenspeed::Scheduler& scheduler) {
+    return std::make_unique<tokenspeed::ExecutionPlan>(scheduler.PreparePrefetch());
 }
 
 void advance(tokenspeed::Scheduler& scheduler, rust::Slice<const ForwardEvent> events) {
@@ -544,7 +556,7 @@ AdmissionSnapshot admission_snapshot(const tokenspeed::Scheduler& scheduler, std
     AdmissionSnapshot snapshot;
     snapshot.free_slots = scheduler.FreeRequestSlots();
     snapshot.total_slots = scheduler.TotalRequestSlots();
-    snapshot.available_blocks = scheduler.AvailableLcmBlocks();
+    snapshot.available_blocks = scheduler.EffectiveAvailableLcmBlocks();
     snapshot.total_blocks = scheduler.TotalLcmBlocks();
     snapshot.host_free_blocks = scheduler.HostPoolFreeBlocks();
     snapshot.host_total_blocks = scheduler.HostPoolTotalBlocks();
@@ -571,7 +583,7 @@ SchedulerSizes sizes(const tokenspeed::Scheduler& scheduler) {
         .remote_prefilling = scheduler.RemotePrefillSize(),
         .pd_transfer = scheduler.PdTransferSize(),
         .prefill_inflight = scheduler.PrefillInflightSize(),
-        .empty_lcm_blocks = scheduler.EmptyLcmBlocks(),
+        .empty_lcm_blocks = scheduler.EffectiveEmptyLcmBlocks(),
         .host_total_blocks = scheduler.HostPoolTotalBlocks(),
         .host_free_blocks = scheduler.HostPoolFreeBlocks(),
         .host_cached_entries = scheduler.HostPoolCachedBlocks(),
@@ -580,7 +592,7 @@ SchedulerSizes sizes(const tokenspeed::Scheduler& scheduler) {
 
 std::int32_t host_pinned_entries(const tokenspeed::Scheduler& scheduler) { return scheduler.HostPoolPinnedBlocks(); }
 
-std::int32_t active_lcm_blocks(const tokenspeed::Scheduler& scheduler) { return scheduler.ActiveLcmBlocks(); }
+std::int32_t active_lcm_blocks(const tokenspeed::Scheduler& scheduler) { return scheduler.EffectiveActiveLcmBlocks(); }
 
 PrefillGateProbe probe_prefill_gate(const tokenspeed::Scheduler& scheduler) {
     const tokenspeed::Scheduler::PrefillGateProbe probe = scheduler.ProbePrefillGate();
@@ -869,17 +881,46 @@ std::optional<tokenspeed::TailPublication> to_tail(std::int32_t tail_tokens, con
                                        .hash = tokenspeed::ContentHash{std::string(tail_hash)}};
 }
 
-}  // namespace
+SharedL2OpView to_rust(const tokenspeed::SharedL2WriteOperation& op) {
+    SharedL2OpView view{};
+    view.kind = SharedL2OpKind::Write;
+    view.op_id = op.op_id;
+    view.keys = to_rust(op.keys);
+    view.buckets = to_rust(op.buckets);
+    view.device_blocks = to_rust(op.device_blocks);
+    view.checkpoints.reserve(op.checkpoints.size());
+    for (const tokenspeed::CheckpointTree::Checkpoint& checkpoint : op.checkpoints) {
+        view.checkpoints.push_back(SharedL2CheckpointView{
+            .tokens = to_rust(checkpoint.tokens),
+            .prefix_hashes = ToRustStrings(checkpoint.prefix_hashes),
+            .tail_tokens = checkpoint.tail ? checkpoint.tail->tail_tokens : 0,
+            .tail_hash = rust::String(checkpoint.tail ? checkpoint.tail->hash.ToString() : std::string{}),
+            .access_epoch = checkpoint.access_epoch,
+        });
+    }
+    return view;
+}
 
-rust::Vec<SharedL2LookupView> start_shared_l2_lookups(tokenspeed::Scheduler& scheduler) {
+rust::Vec<SharedL2LookupView> to_rust(const std::vector<tokenspeed::SharedL2Lookup>& lookups) {
     rust::Vec<SharedL2LookupView> out;
-    for (const tokenspeed::SharedL2Lookup& lookup : scheduler.StartSharedL2Lookups()) {
+    out.reserve(lookups.size());
+    for (const tokenspeed::SharedL2Lookup& lookup : lookups) {
         out.push_back(SharedL2LookupView{.request_id = rust::String(lookup.request_id),
                                          .prefix_hashes = ToRustStrings(lookup.prefix_hashes),
                                          .tokens = to_rust(lookup.tokens),
                                          .max_tokens = lookup.max_tokens});
     }
     return out;
+}
+
+}  // namespace
+
+rust::Vec<SharedL2LookupView> start_shared_l2_lookups(tokenspeed::Scheduler& scheduler) {
+    return to_rust(scheduler.StartSharedL2Lookups());
+}
+
+rust::Vec<SharedL2LookupView> start_provisional_shared_l2_lookups(tokenspeed::Scheduler& scheduler) {
+    return to_rust(scheduler.StartProvisionalSharedL2Lookups());
 }
 
 rust::Vec<SharedL2ProxyBlockView> apply_shared_l2_answers(tokenspeed::Scheduler& scheduler,
@@ -1206,6 +1247,14 @@ rust::Vec<DiskOpView> plan_disk_ops(const tokenspeed::ExecutionPlan& plan) {
     return out;
 }
 
+rust::Vec<SharedL2OpView> take_early_shared_l2_writes(tokenspeed::Scheduler& scheduler) {
+    const auto writes = scheduler.TakeEarlySharedL2Writes();
+    rust::Vec<SharedL2OpView> out;
+    out.reserve(writes.size());
+    for (const auto& write : writes) out.push_back(to_rust(write));
+    return out;
+}
+
 rust::Vec<SharedL2OpView> plan_shared_l2_ops(const tokenspeed::ExecutionPlan& plan) {
     rust::Vec<SharedL2OpView> out;
     for (const tokenspeed::Operation& operation : plan.Operations()) {
@@ -1222,22 +1271,7 @@ rust::Vec<SharedL2OpView> plan_shared_l2_ops(const tokenspeed::ExecutionPlan& pl
                 using Op = std::decay_t<decltype(op)>;
                 SharedL2OpView view{};
                 if constexpr (std::is_same_v<Op, tokenspeed::SharedL2WriteOperation>) {
-                    view.kind = SharedL2OpKind::Write;
-                    view.op_id = op.op_id;
-                    view.keys = to_rust(op.keys);
-                    view.buckets = to_rust(op.buckets);
-                    view.device_blocks = to_rust(op.device_blocks);
-                    view.checkpoints.reserve(op.checkpoints.size());
-                    for (const tokenspeed::CheckpointTree::Checkpoint& checkpoint : op.checkpoints) {
-                        view.checkpoints.push_back(SharedL2CheckpointView{
-                            .tokens = to_rust(checkpoint.tokens),
-                            .prefix_hashes = ToRustStrings(checkpoint.prefix_hashes),
-                            .tail_tokens = checkpoint.tail ? checkpoint.tail->tail_tokens : 0,
-                            .tail_hash =
-                                rust::String(checkpoint.tail ? checkpoint.tail->hash.ToString() : std::string{}),
-                            .access_epoch = checkpoint.access_epoch,
-                        });
-                    }
+                    view = to_rust(op);
                 } else if constexpr (std::is_same_v<Op, tokenspeed::SharedL2ReleaseOperation>) {
                     view.kind = SharedL2OpKind::Release;
                     view.ticket = op.ticket;

@@ -39,6 +39,7 @@ import cutlass
 import cutlass.cute as cute
 import torch
 from cutlass import Int32, Uint32
+from tokenspeed_kernel.platform import pdl_enabled
 from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.common.primitives import (
     float_bits,
 )
@@ -63,11 +64,12 @@ NEG_INF_BITS = 0xFF800000
 
 
 @cute.jit
-def _live_key(bits: Uint32) -> Uint32:
-    """Return the order key of FP32 ``bits``, or 0 for NaN and -inf.
+def _live_key(score) -> Uint32:
+    """Return the FP32 order key of a score, or 0 for NaN and -inf.
 
     Every live key is above 0, and -0 shares +0's key.
     """
+    bits = Uint32(float_bits(cutlass.Float32(score)))
     key = order_key(bits)
     if (bits & Uint32(0x7FFFFFFF)) > Uint32(NAN_BITS):
         key = Uint32(0)
@@ -79,14 +81,15 @@ def _live_key(bits: Uint32) -> Uint32:
 class OwnedSelect:
     """Select one rank's share of the merged top-k, one CTA per row.
 
-    Reads ``degree`` ranks' gathered FP32 ``[degree, rows, width]`` scores and
+    Reads gathered BF16 or FP32 ``[degree, rows, width]`` scores and
     writes rank ``rank``'s local slots ``[rows, width]`` and counts ``[rows]``.
     """
 
-    def __init__(self, degree: int, width: int, page: int):
+    def __init__(self, degree: int, width: int, page: int, enable_pdl: bool):
         self.degree, self.width, self.page = degree, width, page
         self.keys = degree * width // THREADS
         self.own = max(1, width // THREADS)
+        self.enable_pdl = enable_pdl
 
     @cute.jit
     def __call__(
@@ -101,7 +104,10 @@ class OwnedSelect:
         stream,
     ):
         self.kernel(scores, positions, table, requests, out, lens, rank).launch(
-            grid=(out.shape[0], 1, 1), block=(THREADS, 1, 1), stream=stream
+            grid=(out.shape[0], 1, 1),
+            block=(THREADS, 1, 1),
+            stream=stream,
+            use_pdl=self.enable_pdl,
         )
 
     @cute.jit
@@ -190,6 +196,9 @@ class OwnedSelect:
         scan = smem.allocate_tensor(Uint32, cute.make_layout(SELECT_WARPS), 16)
         info = smem.allocate_tensor(Int32, cute.make_layout(8), 16)
 
+        if cutlass.const_expr(self.enable_pdl):
+            cute.arch.griddepcontrol_wait()
+
         # Column c = tid + THREADS * i of the row: rank c // W, candidate c % W.
         raw = []
         for i in cutlass.range_constexpr(self.keys):
@@ -198,7 +207,7 @@ class OwnedSelect:
         keys = []
         live = Uint32(0)
         for i in cutlass.range_constexpr(self.keys):
-            key = _live_key(Uint32(float_bits(raw[i])))
+            key = _live_key(raw[i])
             if key != Uint32(0):
                 live += Uint32(1)
             keys.append(key)
@@ -212,7 +221,7 @@ class OwnedSelect:
             key = Uint32(0)
             slot = Int32(-1)
             if first + e < W:
-                key = _live_key(Uint32(float_bits(scores[rank, row, first + e])))
+                key = _live_key(scores[rank, row, first + e])
             if key != Uint32(0):
                 position = positions[row, first + e]
                 if position >= Int32(0):
@@ -274,16 +283,22 @@ def _fake(dtype, shape, stride, align):
 
 
 @functools.cache
-def compile_owned_select(degree: int, width: int, page: int):
-    """Compile the owned selection for a rank count, width, and page size.
+def compile_owned_select(
+    degree: int, width: int, page: int, score_dtype: torch.dtype, enable_pdl: bool
+):
+    """Compile the owned selection for a rank count, width, page size and score dtype.
 
     Selects among ``degree`` ranks' ``width`` candidates per row over
     ``page``-token pages. Rows, the rank stride, the table, and the rank are
     runtime values: one compile serves every batch.
     """
     sym = cute.sym_int
+    dtype = {
+        torch.float32: cutlass.Float32,
+        torch.bfloat16: cutlass.BFloat16,
+    }[score_dtype]
     scores = _fake(
-        cutlass.Float32, (degree, sym(), width), (cute.sym_int64(), width, 1), 4
+        dtype, (degree, sym(), width), (cute.sym_int64(), width, 1), dtype.width // 8
     )
     positions = _fake(Int32, (sym(), width), (cute.sym_int64(), 1), 4)
     table = _fake(Int32, (sym(), sym()), (cute.sym_int64(), 1), 4)
@@ -292,7 +307,7 @@ def compile_owned_select(degree: int, width: int, page: int):
     lens = _fake(Int32, (sym(),), (1,), 4)
     stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
     return cute.compile(
-        OwnedSelect(degree, width, page),
+        OwnedSelect(degree, width, page, enable_pdl=enable_pdl),
         scores,
         positions,
         table,
@@ -341,14 +356,14 @@ def cute_dsl_select_owned_from_gathered(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Select rank ``rank``'s share of the merged top-k in one launch.
 
-    Reads every rank's gathered FP32 ``[ranks, rows, topk]`` scores (rows
-    contiguous) and writes int32 ``out`` ``[rows, topk]``, the kept local slots
+    Reads every rank's gathered BF16 or FP32 ``[ranks, rows, topk]`` scores
+    (contiguous rows) and writes int32 ``out`` ``[rows, topk]``, the kept local slots
     first in candidate order and ``-1`` after, and ``lens_out`` ``[rows]``
     counts.
     """
     degree, rows, width = scores.shape
     if rows:
-        compile_owned_select(degree, width, page_size)(
+        compile_owned_select(degree, width, page_size, scores.dtype, pdl_enabled())(
             scores,
             positions,
             local_page_table,

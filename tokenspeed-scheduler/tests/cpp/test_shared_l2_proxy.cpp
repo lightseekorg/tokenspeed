@@ -408,5 +408,28 @@ TEST(SharedL2Proxy, PoolWritesSkipWhatTheProxyHoldsAndWhatAWriteCarries) {
     rank.transfers.CompleteSharedL2Write(cache::SharedL2WriteDone{.op_id = writes[0].op_id});
 }
 
+TEST(SharedL2Proxy, EmptyAnswerReleasesPreviousProvisionalHold) {
+    Rank rank(16, 16);
+    const Prompt prompt{Sequence(10)};
+    std::vector<CacheBlockRef> hold;
+    SharedL2Answer hit{.ticket = 1,
+                       .num_tokens = kPage,
+                       .kv_tokens = kPage,
+                       .keys = {prompt.Keys().front()},
+                       .buckets = {0},
+                       .pool_pages = {50}};
+    rank.proxy.MirrorAnswer(hit, ContentHash{}, hold);
+    ASSERT_EQ(hold.size(), 1u);
+    EXPECT_TRUE(rank.proxy.NextOperations({}).empty());
+
+    SharedL2Answer miss{.ticket = 0, .num_tokens = 0, .kv_tokens = 0};
+    rank.proxy.MirrorAnswer(miss, ContentHash{}, hold);
+    EXPECT_TRUE(hold.empty());
+    const std::vector<SharedL2Operation> ops = rank.proxy.NextOperations({});
+    ASSERT_EQ(ops.size(), 1u);
+    ASSERT_TRUE(std::holds_alternative<SharedL2ReleaseOperation>(ops[0]));
+    EXPECT_EQ(std::get<SharedL2ReleaseOperation>(ops[0]).ticket, 1u);
+}
+
 }  // namespace
 }  // namespace tokenspeed::test

@@ -4,6 +4,7 @@ import inspect
 import math
 from collections.abc import Iterator
 
+import pytest
 import torch
 
 from tokenspeed.runtime.layers.attention.kv_cache.arena import CacheArena
@@ -26,6 +27,16 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (
     pack,
     scatter_stored_dtype_name,
 )
+from tokenspeed.runtime.layers.attention.kv_cache.recipes.qwen4_exp import (
+    Qwen4ExpRecipe,
+)
+
+
+def make_qwen4_exp_recipe(*, flat_kv: bool, **kwargs) -> Qwen4ExpRecipe:
+    """Select the layout for recipe construction and restore the environment."""
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setenv("TOKENSPEED_QWEN_FLAT_KV", "1" if flat_kv else "0")
+        return Qwen4ExpRecipe(**kwargs)
 
 
 def specs_for_layers(

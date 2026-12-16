@@ -32,8 +32,8 @@ from tokenspeed.runtime.distributed.process_group_manager import (
 from tokenspeed.runtime.utils import (
     get_available_gpu_memory,
     get_colorful_logger,
+    maybe_bind_worker_memory,
 )
-from tokenspeed.runtime.utils.common import maybe_set_numa_aware_cpu_affinity
 from tokenspeed.runtime.utils.server_args import PortArgs, ServerArgs
 
 logger = get_colorful_logger(__name__)
@@ -183,13 +183,13 @@ class DistributedInitializer:
         *,
         before_memory_profile: Callable[[], None] | None = None,
     ) -> float:
+        # Bind memory first: the context set_device creates keeps its driver memory where it was made.
+        maybe_bind_worker_memory(config.gpu_id)
         torch.get_device_module(config.device).set_device(config.gpu_id)
         logger.info(
             "Init torch distributed begin. Avail mem="
             f"{get_available_gpu_memory(config.device, config.gpu_id):.4f} GB",
         )
-        if config.device == "cuda":
-            maybe_set_numa_aware_cpu_affinity(config.gpu_id)
 
         # Determine backend
         if config.device == "cuda":
