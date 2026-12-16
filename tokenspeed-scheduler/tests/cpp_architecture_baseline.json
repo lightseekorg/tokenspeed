@@ -1,6 +1,4 @@
 {
   "layer-include|cache/prefix/checkpoint_tree.h|cache/coordinator/gds_rank_worker.h": 1,
-  "layer-include|cache/prefix/checkpoint_tree.h|cache/coordinator/recovery_index.h": 1,
-  "layer-include|fsm/forward_states.h|scheduler/request_spec.h": 1,
-  "layer-include|fsm/pd_states.h|scheduler/request_spec.h": 1
+  "layer-include|cache/prefix/checkpoint_tree.h|cache/coordinator/recovery_index.h": 1
 }

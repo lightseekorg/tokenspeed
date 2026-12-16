@@ -20,23 +20,68 @@
 
 #include "scheduler/scheduler.h"
 
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
+#include "utils.h"
+
 namespace tokenspeed {
+
+Scheduler::SharedL2WriteSources Scheduler::prepareSharedL2Writes(const Request& request,
+                                                                 const fsm::CacheProgress& progress,
+                                                                 const RequestProgress& completed) const {
+    if (!shared_l2_proxy_) return {};
+
+    // Skip prefix pages confirmed by the pool lookup or already queued by earlier chunks.
+    const std::int32_t first_store_page = progress.shared_l2_covered_prefix_pages;
+    SharedL2WriteSources sources{.first_store_page = first_store_page};
+    if (completed.completed_pages && tier_transfers_.HasSharedL2WriteCapacity(*config_.shared_l2_config)) {
+        // Pin the finished request's own blocks before cache deduplication.
+        sources.pinned_sources =
+            coordinator_.PinCompletedBlocksForStore(request.BlockTablesRef(), completed, first_store_page);
+    } else {
+        // Publication still queues keys from this page even without an early write.
+        _assert(first_store_page >= 0 && static_cast<std::size_t>(first_store_page) <= progress.prefix_hashes.size(),
+                "shared L2 covered prefix pages out of range for published prefix hashes");
+    }
+    return sources;
+}
 
 void Scheduler::handleEvent(const cache::SharedL2WriteDone& event) {
     tier_transfers_.CompleteSharedL2Write(event);
 }
 
+std::vector<SharedL2WriteOperation> Scheduler::TakeEarlySharedL2Writes() {
+    return std::exchange(early_shared_l2_writes_, {});
+}
+
 std::vector<SharedL2Lookup> Scheduler::StartSharedL2Lookups() {
+    return collectSharedL2Lookups(/*provisional=*/false);
+}
+
+std::vector<SharedL2Lookup> Scheduler::StartProvisionalSharedL2Lookups() {
+    return collectSharedL2Lookups(/*provisional=*/true);
+}
+
+std::vector<SharedL2Lookup> Scheduler::collectSharedL2Lookups(bool provisional) {
     std::vector<SharedL2Lookup> lookups;
     if (!shared_l2_proxy_) {
         return lookups;
     }
     for (const auto& request : requests_) {
         auto* admission = request->AdmissionResourcesPtr();
-        if (admission == nullptr || admission->shared_l2_lookup_state != fsm::SharedL2LookupState::kNotAsked) {
+        if (admission == nullptr) {
+            continue;
+        }
+        const auto state = admission->shared_l2_lookup_state;
+        // Admission can refresh a provisional lookup without waiting for its reply.
+        using State = fsm::SharedL2LookupState;
+        const bool refresh = !provisional && (state == State::kProvisional || state == State::kAskedProvisional);
+        if (state != State::kNotAsked && !refresh) {
             continue;
         }
         const std::int32_t max_tokens = cacheablePrefixTokens(*request);
@@ -51,11 +96,17 @@ std::vector<SharedL2Lookup> Scheduler::StartSharedL2Lookups() {
                                             : coordinator_.Prober().ProbePromptPrefix(prompt).device_only_hit_tokens;
         admission->cached_prefix_tokens = device_hit;
         if (max_tokens == 0 || device_hit >= max_tokens) {
-            // Nothing the pool could add.
-            admission->shared_l2_lookup_state = fsm::SharedL2LookupState::kSettled;
+            // Drop this prompt's provisional hold. The next plan releases
+            // the pool ticket once no other request or load needs it.
+            admission->shared_l2_hit_blocks.clear();
+            admission->shared_l2_kv_tokens = 0;
+            admission->shared_l2_hit_prefix_pages = 0;
+            // The probe holds no Device pages. Recheck a positive hit at
+            // admission in case the current forward displaced it.
+            admission->shared_l2_lookup_state = provisional && max_tokens > 0 ? State::kProvisional : State::kSettled;
             continue;
         }
-        admission->shared_l2_lookup_state = fsm::SharedL2LookupState::kAsked;
+        admission->shared_l2_lookup_state = provisional ? State::kAskedProvisional : State::kAsked;
         lookups.push_back(SharedL2Lookup{.request_id = request->Id(),
                                          .prefix_hashes = {hashes.begin(), hashes.end()},
                                          .tokens = {prompt.tokens.begin(), prompt.tokens.end()},
@@ -73,7 +124,9 @@ std::vector<SharedL2ProxyBlock> Scheduler::ApplySharedL2Answers(const std::vecto
         // A lookup waits in its request's pre-admission state.
         Request* request = findRequest(answer.request_id);
         auto* admission = request != nullptr ? request->AdmissionResourcesPtr() : nullptr;
-        if (admission == nullptr || admission->shared_l2_lookup_state != fsm::SharedL2LookupState::kAsked) {
+        if (admission == nullptr ||
+            (admission->shared_l2_lookup_state != fsm::SharedL2LookupState::kAsked &&
+             admission->shared_l2_lookup_state != fsm::SharedL2LookupState::kAskedProvisional)) {
             throw std::invalid_argument("a shared L2 answer names no lookup that waits for it");
         }
         const std::int32_t tail_tokens = answer.tail ? answer.tail->tail_tokens : 0;
@@ -98,7 +151,10 @@ std::vector<SharedL2ProxyBlock> Scheduler::ApplySharedL2Answers(const std::vecto
         }
         admission->shared_l2_kv_tokens = answer.kv_tokens;
         admission->shared_l2_hit_prefix_pages = full_pages;
-        admission->shared_l2_lookup_state = fsm::SharedL2LookupState::kSettled;
+        admission->shared_l2_lookup_state =
+            admission->shared_l2_lookup_state == fsm::SharedL2LookupState::kAskedProvisional
+                ? fsm::SharedL2LookupState::kProvisional
+                : fsm::SharedL2LookupState::kSettled;
         proxy_blocks.insert(proxy_blocks.end(), created.begin(), created.end());
     }
     return proxy_blocks;

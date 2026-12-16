@@ -262,6 +262,14 @@ impl DataPlane for InstantDevice {
         }))
     }
 
+    fn wait_for_completion(
+        &self,
+        _pending: &ForwardResult,
+        _timeout: Duration,
+    ) -> Result<bool, DataPlaneError> {
+        Ok(true)
+    }
+
     fn complete(&mut self, pending: ForwardResult) -> Result<ForwardResult, DataPlaneError> {
         Ok(pending)
     }
@@ -447,7 +455,6 @@ fn round_loop_config(shape: &RoundShape, pages: usize) -> LoopConfig {
                 blockwise_logprob_order: false,
                 pipeline_parallel: false,
                 disaggregated: false,
-                lm_head_tp_under_dp: false,
                 computes_prompt_logprobs: true,
             },
         },
@@ -458,6 +465,8 @@ fn round_loop_config(shape: &RoundShape, pages: usize) -> LoopConfig {
         request_token_history_lookback: None,
         controls: ControlConfig {
             backup_device_kv: false,
+            release_host_cache_on_sleep: false,
+            release_snapshot_on_sleep: false,
             memory_saver: false,
             replica_memory_transitions: false,
             memory_regions: Vec::new(),

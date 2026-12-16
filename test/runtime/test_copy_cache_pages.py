@@ -467,6 +467,8 @@ class TestWriteBackOfPagesThePlanReusesCudaTest:
             pool,
             host_register_chunk_bytes=0,
             host_register_serialize=False,
+            release_host_cache_on_sleep=False,
+            release_snapshot_on_sleep=False,
             draft_pool=None,
             l2_tier=True,
             host_ratio=1.0,
@@ -504,7 +506,7 @@ class TestWriteBackOfPagesThePlanReusesCudaTest:
             fence_l2_transfers_before_forward=False,
         )
         # This thread is the forward thread: the handle's work runs here.
-        handle.bind_forward_thread()
+        handle.bind_device_thread()
         try:
             scheduler_config = make_config(
                 prefix_cache_evict_policy="lru",
@@ -804,6 +806,8 @@ class TestWriteBackOfPagesThePlanReusesCudaTest:
             pool,
             host_register_chunk_bytes=0,
             host_register_serialize=False,
+            release_host_cache_on_sleep=False,
+            release_snapshot_on_sleep=False,
             draft_pool=None,
             l2_tier=True,
             host_ratio=1.0,
@@ -840,7 +844,7 @@ class TestWriteBackOfPagesThePlanReusesCudaTest:
             host_cache_executor=executor,
             fence_l2_transfers_before_forward=False,
         )
-        handle.bind_forward_thread()
+        handle.bind_device_thread()
 
         x, y, z = 1, 2, 3
         x_segments, y_segments, z_segments = (
@@ -1027,6 +1031,8 @@ class TestWriteBackOfPagesThePlanReusesCudaTest:
             pool,
             host_register_chunk_bytes=0,
             host_register_serialize=False,
+            release_host_cache_on_sleep=False,
+            release_snapshot_on_sleep=False,
             draft_pool=None,
             l2_tier=True,
             host_ratio=1.0,
@@ -1062,7 +1068,7 @@ class TestWriteBackOfPagesThePlanReusesCudaTest:
             host_cache_executor=executor,
             fence_l2_transfers_before_forward=False,
         )
-        handle.bind_forward_thread()
+        handle.bind_device_thread()
 
         x, y, z = 1, 2, 3
         x_segments, y_segments, z_segments = (
