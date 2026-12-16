@@ -19,6 +19,7 @@
 // SOFTWARE.
 
 using Wide = long long;
+using Size = decltype(sizeof(0));
 struct Geometry {
     int page_size;
     int BlockGranularity() const noexcept { return page_size; }
@@ -51,8 +52,8 @@ template <int N>
 
 #define ROUND_UP(n, d) (((n) + (d) - 1) / (d))
 
-void examples(int n, int d, int k, int shift, int a, int b, unsigned u, Geometry* cfg, Geometry* other, Store& store,
-              volatile int& vol) {
+void examples(int n, int d, int k, int shift, int a, int b, unsigned u, Size sn, Size sd, Geometry* cfg,
+              Geometry* other, Store& store, volatile int& vol) {
     // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-ceil-div]
     (void)((n + d - 1) / d);
     // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-ceil-div]
@@ -92,8 +93,15 @@ void examples(int n, int d, int k, int shift, int a, int b, unsigned u, Geometry
     (void)((static_cast<Wide>(n) + cfg->BlockGranularity() - 1) / cfg->BlockGranularity());
     // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-ceil-div]
     (void)((n + freeDivisor(k) - 1) / freeDivisor(k));
+    // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-ceil-div]
+    (void)((sn + sd - Size{1}) / sd);
+    // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-ceil-div]
+    (void)((sn + sd - static_cast<Size>(1)) / sd);
+    // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-ceil-div]
+    (void)((sn + (sd - Size{1})) / sd);
 
     constexpr int kConst = 4;
+    (void)((sn + sd - Size{2}) / sd);
     (void)((n + k - 1) / d);
     (void)((Wide(n) + static_cast<int>(u) - 1) / u);
     (void)((Wide(n) + static_cast<unsigned>(d) - 1) / d);

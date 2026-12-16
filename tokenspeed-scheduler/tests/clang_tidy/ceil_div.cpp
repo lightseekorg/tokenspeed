@@ -18,11 +18,14 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
+#include <optional>
+
 #include "clang-tidy/ClangTidyCheck.h"
 #include "clang-tidy/ClangTidyModuleRegistry.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Expr.h"
 #include "clang/ASTMatchers/ASTMatchFinder.h"
+#include "llvm/ADT/APSInt.h"
 #include "llvm/ADT/FoldingSet.h"
 
 namespace clang::tidy {
@@ -83,8 +86,10 @@ bool hasVolatileRead(const Stmt* stmt) {
 const Expr* beforeMinusOne(const Expr* expr, const ASTContext& context) {
     const auto* sub = dyn_cast<BinaryOperator>(operand(expr, context));
     if (!sub || sub->getOpcode() != BO_Sub) return nullptr;
-    const auto* literal = dyn_cast<IntegerLiteral>(operand(sub->getRHS(), context));
-    return literal && literal->getValue().isOne() ? sub->getLHS() : nullptr;
+    const Expr* rhs = sub->getRHS();
+    if (rhs->isTypeDependent() || rhs->isValueDependent() || rhs->getType()->isBooleanType()) return nullptr;
+    const std::optional<llvm::APSInt> value = rhs->getIntegerConstantExpr(context);
+    return value && *value == 1 ? sub->getLHS() : nullptr;
 }
 
 class CeilDivCheck final : public ClangTidyCheck {
