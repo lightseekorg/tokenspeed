@@ -53,7 +53,7 @@ public:
         using namespace ast_matchers;
         const auto in_scheduler = isExpansionInFileMatching("(^|/)tokenspeed-scheduler/(csrc|bindings)/");
         finder->addMatcher(implicitCastExpr(in_scheduler).bind("cast"), this);
-        finder->addMatcher(compoundAssignOperator(in_scheduler).bind("compound"), this);
+        finder->addMatcher(binaryOperator(in_scheduler).bind("binop"), this);
     }
 
     void check(const ast_matchers::MatchFinder::MatchResult& result) override {
@@ -72,7 +72,8 @@ public:
             return;
         }
 
-        if (const auto* op = result.Nodes.getNodeAs<CompoundAssignOperator>("compound")) {
+        if (const auto* op =
+                dyn_cast_or_null<CompoundAssignOperator>(result.Nodes.getNodeAs<BinaryOperator>("binop"))) {
             if (op->getOpcode() == BO_AndAssign || op->getOpcode() == BO_RemAssign) return;
             const QualType lhs_type = op->getType();
             const QualType compute_type = op->getComputationResultType();
