@@ -491,7 +491,7 @@ TEST_F(HostStoreHoldCapacityTest, ACapacityBlockedDecodePlanEmitsTheHeldStores) 
     Rebuild(/*plans=*/16, /*blocks=*/64);
     const std::vector<ExecutionPlan> held = RunUntilRetraction();
     ASSERT_EQ(scheduler_->RetractedSize(), 1u) << "the hold does not stall the retraction";
-    EXPECT_EQ(held.size(), at_once.size()) << "the retraction comes in the same plan as without the hold";
+    ASSERT_EQ(held.size(), at_once.size()) << "the retraction comes in the same plan as without the hold";
     ASSERT_GE(held.size(), 3u);
     for (std::size_t index = 0; index < held.size(); ++index) {
         EXPECT_EQ(WriteBackIds(held[index]).size(), WriteBackIds(at_once[index]).size())
