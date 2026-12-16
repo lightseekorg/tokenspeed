@@ -421,6 +421,12 @@ class YaRNScalingRotaryEmbedding(RotaryEmbedding):
         cache_position_limit: int | None = None,
         cache_position_count: int | None = None,
     ) -> None:
+        """
+        Args:
+            cache_position_limit: Maximum number of table rows to materialize.
+                The checkpoint context still determines the YaRN frequencies.
+            cache_position_count: Exact number of rows, resolved by get_rope.
+        """
         self.cache_position_count = (
             cache_position_count
             if cache_position_count is not None

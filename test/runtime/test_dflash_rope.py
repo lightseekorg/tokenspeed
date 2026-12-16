@@ -369,3 +369,130 @@ def test_draft_reports_addressable_longrope_positions(monkeypatch):
         },
     )
     assert model.rope_positions == model.config.max_position_embeddings
+
+
+def test_dflash2_mla_yarn_table_covers_speculative_tail(tmp_path, monkeypatch):
+    import tokenspeed.runtime.layers.rotary_embedding as rotary
+    from tokenspeed.runtime.engine.rank_setup import load_model_config
+    from tokenspeed.runtime.models.dflash2 import DFlash2DraftModel
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+    from tokenspeed.runtime.utils.server_args import (
+        prepare_server_args,
+        spec_rope_positions,
+    )
+
+    target_positions = 1_048_576
+    target_path = tmp_path / "target"
+    target_path.mkdir()
+    (target_path / "config.json").write_text(
+        json.dumps(
+            dict(
+                model_type="llama",
+                architectures=["LlamaForCausalLM"],
+                hidden_size=32,
+                num_hidden_layers=1,
+                num_attention_heads=2,
+                num_key_value_heads=2,
+                head_dim=16,
+                intermediate_size=64,
+                vocab_size=128,
+                max_position_embeddings=target_positions,
+            )
+        )
+    )
+    draft_path = tmp_path / "draft"
+    draft_path.mkdir()
+    (draft_path / "config.json").write_text(
+        json.dumps(
+            dict(
+                model_type="qwen3",
+                architectures=["DFlash2DraftModel"],
+                hidden_size=32,
+                intermediate_size=64,
+                num_hidden_layers=1,
+                num_attention_heads=2,
+                q_lora_rank=16,
+                kv_lora_rank=16,
+                qk_nope_head_dim=8,
+                qk_rope_head_dim=8,
+                v_head_dim=8,
+                vocab_size=128,
+                rms_norm_eps=1e-6,
+                max_position_embeddings=524_288,
+                layer_types=["full_attention"],
+                rope_parameters={
+                    "rope_type": "yarn",
+                    "rope_theta": 50_000.0,
+                    "original_max_position_embeddings": 32_768,
+                    "factor": 32.0,
+                    "beta_fast": 32,
+                    "beta_slow": 1,
+                    "mscale": 1.0,
+                    "mscale_all_dim": 1.0,
+                },
+                dflash_config={
+                    "attention_mode": "mla",
+                    "block_size": 8,
+                    "conv_group_size": 8,
+                    "conv_kernel_size": 2,
+                    "selector_rank": 4,
+                    "selector_top_k": 2,
+                    "target_layer_ids": [0],
+                },
+            )
+        )
+    )
+
+    args = prepare_server_args(
+        [
+            "--model",
+            str(target_path),
+            "--speculative-algorithm",
+            "DFLASH",
+            "--speculative-draft-model-path",
+            str(draft_path),
+        ]
+    )
+    args.mapping.rank = 0
+    target = load_model_config(args, args.model, draft_of=None)
+    draft = load_model_config(args, args.speculative_draft_model_path, draft_of=target)
+
+    monkeypatch.setattr(rotary, "_ROPE_DICT", {})
+    if not torch.cuda.is_available():
+        monkeypatch.setattr(
+            rotary,
+            "DeepseekScalingRotaryEmbedding",
+            functools.partial(rotary.DeepseekScalingRotaryEmbedding, device="cpu"),
+        )
+    monkeypatch.setitem(global_server_args_dict, "yarn_ramp_mask_device", "cpu")
+    monkeypatch.setitem(global_server_args_dict, "yarn_frequency_device", "cpu")
+    monkeypatch.setitem(global_server_args_dict, "max_model_len", args.max_model_len)
+    monkeypatch.setitem(
+        global_server_args_dict,
+        "speculative_num_draft_tokens",
+        args.speculative_num_draft_tokens,
+    )
+
+    model = DFlash2DraftModel(draft.hf_config, args.mapping)
+    expected_rows = spec_rope_positions(
+        target_positions, args.speculative_num_draft_tokens
+    )
+    rotary_emb = model.layers[0].self_attn.rotary_emb
+    assert model.rope_positions == expected_rows
+    assert rotary_emb.cos_sin_cache.shape[0] == expected_rows
+    assert rotary_emb.max_position_embeddings == 32_768
+    assert rotary_emb.scaling_factor == 32.0
+
+    # Preserves original YaRN frequencies and extends cleanly through the last
+    # speculative position (e.g. a width-8 block starting at 1,048,575).
+    check_positions = torch.tensor(
+        [0, 32_767, target_positions - 1, expected_rows - 1], dtype=torch.float32
+    )
+    inv_freq = rotary_emb._compute_inv_freq(32.0).cpu()
+    freqs = torch.einsum("i,j->ij", check_positions, inv_freq)
+    expected = torch.cat(
+        [freqs.cos() * rotary_emb.mscale, freqs.sin() * rotary_emb.mscale], dim=-1
+    ).to(rotary_emb.cos_sin_cache.dtype)
+    torch.testing.assert_close(
+        rotary_emb.cos_sin_cache.cpu()[check_positions.long()], expected
+    )
