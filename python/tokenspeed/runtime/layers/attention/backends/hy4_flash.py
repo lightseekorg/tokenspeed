@@ -189,6 +189,21 @@ class Hy4FlashDSABackend(DSABackend):
             return self.cache_pool.kpool_tail_slot_rows(slot)
         return super().slot_state_rows(slot)
 
+    def _sparse_leaf_probes(self) -> list[tuple]:
+        # Hy4-flash recalls at most ``group_topk - 1`` closed pools plus the
+        # query's own group, capping the FlatKV selection width at ``index_topk``.
+        return [
+            (
+                label,
+                mode,
+                signature,
+                {**traits, "topk": self.index_topk} if "topk" in traits else traits,
+                solution,
+                plan,
+            )
+            for label, mode, signature, traits, solution, plan in super()._sparse_leaf_probes()
+        ]
+
 
 @dataclass(kw_only=True)
 class Hy4FlashSWAPrefillMetadata(MLAPrefillMetadata):

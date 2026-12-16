@@ -35,13 +35,11 @@ from tokenspeed_kernel.ops.attention import (
     apply_attention_sink,
     attn_merge_state,
 )
-from tokenspeed_kernel.ops.attention.kpool import (
-    kpool_decode_topk,
-    kpool_prefill_topk,
-)
 from tokenspeed_kernel.ops.attention.kpool.hy4_compress import (
     apply_interleaved_rope_last_dim,
     compute_hy4_mrope_cos_sin,
+    hy4_kpool_decode_topk,
+    hy4_kpool_prefill_topk,
     hy4_pool_group_keys,
     hy4_quantize_and_store_index_k,
 )
@@ -662,12 +660,10 @@ class HYV4FlashCompressedIndexer(nn.Module):
         pool = ctx.token_to_kv_pool
         index_cache = pool.get_index_k_buffer(self.layer_id)
 
-        selected_slots, selected_lens = kpool_prefill_topk(
+        selected_slots, selected_lens = hy4_kpool_prefill_topk(
             query.to(torch.bfloat16).contiguous(),
             index_cache,
             weights.contiguous(),
-            shared_plan.positions,
-            shared_plan.query_start_loc,
             history_table,
             history_table,
             pool_size=self.index_kpool,
@@ -675,14 +671,12 @@ class HYV4FlashCompressedIndexer(nn.Module):
             kv_page_size=pool.arena.kv_page_size,
             topk_pools=self.group_topk,
             softmax_scale=1.0,
-            apply_relu=True,
-            append_tail=True,
             req_ids=shared_plan.req_ids,
             causal_lens=shared_plan.causal_lens,
             pool_workspace_slots=shared_plan.pool_workspace_slots,
             row_starts=shared_plan.row_starts,
-            row_ends=shared_plan.row_ends,
-            max_num_pools=shared_plan.max_num_pools,
+            max_seq_len=max_seq_len,
+            apply_relu=True,
         )
         return (
             selected_slots,
@@ -723,14 +717,14 @@ class HYV4FlashCompressedIndexer(nn.Module):
         index_cache = pool.get_index_k_buffer(self.layer_id)
 
         num_tokens = hidden_states.shape[0]
-        out_width = self.index_topk + self.index_kpool - 1
+        out_width = self.index_topk
         out_slots, out_lens = self._get_decode_workspaces(
             num_tokens,
             out_width,
             hidden_states.device,
             memory_saver_adapter=pool.arena.memory_saver_adapter,
         )
-        kpool_decode_topk(
+        hy4_kpool_decode_topk(
             query.to(torch.bfloat16).contiguous(),
             index_cache,
             weights.contiguous(),
@@ -744,7 +738,6 @@ class HYV4FlashCompressedIndexer(nn.Module):
             softmax_scale=1.0,
             q_len_per_req=q_len_per_req,
             apply_relu=True,
-            append_tail=True,
             max_seq_len=dsa_leaf.max_context_len,
             out=out_slots,
             lens_out=out_lens,

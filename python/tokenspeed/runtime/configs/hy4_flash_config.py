@@ -35,6 +35,7 @@ DEEPSEEK_SPARSE_ATTENTION = "deepseek_sparse_attention"
 INDEXED_ATTENTION = DEEPSEEK_SPARSE_ATTENTION
 SLIDING_ATTENTION = "sliding_attention"
 
+_LAYER_TYPE_ALIASES = {"indexed_attention": DEEPSEEK_SPARSE_ATTENTION}
 _VALID_LAYER_TYPES = frozenset({DEEPSEEK_SPARSE_ATTENTION, SLIDING_ATTENTION})
 
 _DEFAULT_MROPE_SECTION = [12, 10, 10]
@@ -74,8 +75,11 @@ def _normalize_rope_parameters(
         },
     }
     if isinstance(raw_rope_parameters, dict):
-        if any(key in raw_rope_parameters for key in _VALID_LAYER_TYPES):
-            for key, value in raw_rope_parameters.items():
+        aliased_rope = {
+            _LAYER_TYPE_ALIASES.get(k, k): v for k, v in raw_rope_parameters.items()
+        }
+        if any(key in aliased_rope for key in _VALID_LAYER_TYPES):
+            for key, value in aliased_rope.items():
                 if key not in _VALID_LAYER_TYPES:
                     raise ValueError(
                         f"Unsupported HYV4Flash rope layer_type={key!r}; "
@@ -318,15 +322,18 @@ class HYV4FlashTextConfig(PretrainedConfig):
         )
 
         if layer_types is None:
-            self.layer_types = _default_layer_types(num_hidden_layers)
+            canonical_layer_types = _default_layer_types(num_hidden_layers)
         else:
-            invalid = set(layer_types) - _VALID_LAYER_TYPES
+            canonical_layer_types = [
+                _LAYER_TYPE_ALIASES.get(lt, lt) for lt in layer_types
+            ]
+            invalid = set(canonical_layer_types) - _VALID_LAYER_TYPES
             if invalid:
                 raise ValueError(
                     f"Unsupported HYV4Flash layer_types {sorted(invalid)}; "
                     f"expected {sorted(_VALID_LAYER_TYPES)}"
                 )
-            self.layer_types = list(layer_types)
+        self.layer_types = list(canonical_layer_types)
         if len(self.layer_types) != num_hidden_layers:
             raise ValueError(
                 f"layer_types length ({len(self.layer_types)}) != "
@@ -382,6 +389,8 @@ class HYV4FlashTextConfig(PretrainedConfig):
             tie_word_embeddings=tie_word_embeddings,
             **kwargs,
         )
+        # Keep canonical TokenSpeed layer_types if Transformers rewrites aliases in super().__init__.
+        self.layer_types = [_LAYER_TYPE_ALIASES.get(lt, lt) for lt in self.layer_types]
 
         # Assign per-layer-type RoPE dict after super().__init__ so Transformers'
         # flat rope_parameters normalizer does not inject top-level keys into it.
