@@ -415,6 +415,7 @@ def test_sonic_dspark_markov_proposals_and_cuda_graph_zero_jit(vocab: int):
     kernels = (
         dspark_markov._dspark_markov_init_kernel,
         dspark_markov._dspark_markov_stage1_kernel,
+        dspark_markov._dspark_markov_reduce_kernel,
         dspark_markov._dspark_markov_stage2_norm_kernel,
         dspark_markov._dspark_scatter_and_mass_kernel,
         dspark_markov._dspark_select_and_embed_kernel,
