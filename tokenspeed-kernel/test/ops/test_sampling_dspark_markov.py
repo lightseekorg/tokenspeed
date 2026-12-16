@@ -431,7 +431,7 @@ def test_dspark_markov_scatter_beyond_2gb_and_matches_sample_probs():
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
 def test_dspark_markov_softmax_matches_matmul_across_dtypes(dtype: torch.dtype):
     """Verify BF16, FP16, and FP32 stage-1 paths match reference softmax."""
-    rows, block, vocab, local_vocab, rank, pool_rows = 11, 3, 2100, 2176, 256, 16
+    rows, block, vocab, local_vocab, rank, pool_rows = 11, 3, 4150, 4224, 256, 16
     (
         base_logits,
         embedding,

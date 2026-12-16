@@ -26,7 +26,7 @@ from dataclasses import dataclass
 
 import torch
 
-_DSPARK_MARKOV_BLOCK_V: int = 2048
+_DSPARK_MARKOV_BLOCK_V: int = 4096
 
 __all__ = [
     "DsparkMarkovSampleWorkspace",
@@ -44,6 +44,9 @@ class DsparkMarkovSampleWorkspace:
         partial_max: Per-block softmax max reductions ``(max_rows, block_p)``.
         partial_sum: Per-block softmax sum reductions ``(max_rows, block_p)``.
         partial_idx: Per-block argmax token indices ``(max_rows, block_p)``.
+        row_max: Per-row global softmax maximum ``(max_rows,)``.
+        row_inv_sum: Per-row reciprocal softmax denominator ``(max_rows,)``.
+        row_win_idx: Per-row global greedy argmax token index ``(max_rows,)``.
         temperatures: Gathered FP32 request temperatures ``(max_rows,)``.
         top_ks: Gathered int32 request top-k limits ``(max_rows,)``.
         top_ps: Gathered FP32 request top-p limits ``(max_rows,)``.
@@ -59,6 +62,9 @@ class DsparkMarkovSampleWorkspace:
     partial_max: torch.Tensor
     partial_sum: torch.Tensor
     partial_idx: torch.Tensor
+    row_max: torch.Tensor
+    row_inv_sum: torch.Tensor
+    row_win_idx: torch.Tensor
     temperatures: torch.Tensor
     top_ks: torch.Tensor
     top_ps: torch.Tensor
@@ -107,6 +113,9 @@ def dspark_markov_sample_workspace(
             (max_rows, block_p), dtype=torch.float32, device=device
         ),
         partial_idx=torch.empty((max_rows, block_p), dtype=torch.int32, device=device),
+        row_max=torch.empty((max_rows,), dtype=torch.float32, device=device),
+        row_inv_sum=torch.empty((max_rows,), dtype=torch.float32, device=device),
+        row_win_idx=torch.empty((max_rows,), dtype=torch.int32, device=device),
         temperatures=torch.empty((max_rows,), dtype=torch.float32, device=device),
         top_ks=torch.empty((max_rows,), dtype=torch.int32, device=device),
         top_ps=torch.empty((max_rows,), dtype=torch.float32, device=device),
