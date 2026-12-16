@@ -35,6 +35,11 @@ namespace tokenspeed {
 
 namespace {
 
+std::int64_t ceilDiv(std::int64_t value, std::int64_t divisor) {
+    _assert(value >= 0 && divisor > 0, "ceilDiv requires non-negative value and positive divisor");
+    return CeilDiv(value, divisor);
+}
+
 // A State group's steady-state working set: one live block per request.
 // A transient input slot is used only when resuming a prefix hit or rotating
 // to publish a checkpoint, and degrades to in-place evolution when no spare
@@ -104,7 +109,7 @@ std::int64_t CapacityModel::tailHandoverBlocks(std::size_t group_index) const {
     const Group& group = groups_[group_index];
     const std::int64_t tail_tokens = static_cast<std::int64_t>(config_.prefix_granularity) - 1;
     const std::int64_t blocks = config_.role == Role::kD ? tail_tokens / group.block_granularity
-                                                         : CeilDiv(tail_tokens, group.block_granularity);
+                                                         : ceilDiv(tail_tokens, group.block_granularity);
     return group.prefix_closed ? blocks : std::min(blocks, group.lookback_pages);
 }
 
@@ -145,27 +150,27 @@ std::vector<std::int64_t> CapacityModel::singleRequestGroupPages(std::int32_t to
         }
         const std::int64_t block_granularity = groups_[i].block_granularity;
         const std::int64_t lookback = groups_[i].lookback_pages;
-        const std::int64_t sink_pages = CeilDiv(static_cast<std::int64_t>(group.sink_tokens), block_granularity);
+        const std::int64_t sink_pages = ceilDiv(group.sink_tokens, block_granularity);
         const auto local_prefill_peak = [&] {
             // Across every prompt up to max_prompt_tokens, retain the largest
             // resident window seen by either the first chunk or a later chunk.
             const std::int64_t first_prompt = std::min(max_prompt_tokens, chunk_tokens);
-            std::int64_t pages = CeilDiv(first_prompt + decode_width + protected_tokens, block_granularity);
+            std::int64_t pages = ceilDiv(first_prompt + decode_width + protected_tokens, block_granularity);
             if (max_prompt_tokens > chunk_tokens) {
                 const std::int64_t later_prompt = std::min(max_prompt_tokens - chunk_tokens, chunk_tokens);
-                pages = std::max(pages, sink_pages + lookback + CeilDiv(chunk_tokens, block_granularity));
+                pages = std::max(pages, sink_pages + lookback + ceilDiv(chunk_tokens, block_granularity));
                 pages = std::max(pages, sink_pages + lookback +
-                                            CeilDiv(later_prompt + decode_width + protected_tokens, block_granularity));
+                                            ceilDiv(later_prompt + decode_width + protected_tokens, block_granularity));
             }
             return pages;
         };
         std::int64_t child_pages = token_limit == 0 ? 0 : tailHandoverBlocks(i) + copyInReserveBlocks(i);
         if (groups_[i].prefix_closed) {
-            child_pages += CeilDiv(static_cast<std::int64_t>(token_limit) + protected_tokens, block_granularity);
+            child_pages += ceilDiv(static_cast<std::int64_t>(token_limit) + protected_tokens, block_granularity);
         } else if (config_.role == Role::kD) {
             const std::int64_t dense_pages =
-                CeilDiv(static_cast<std::int64_t>(token_limit) + protected_tokens, block_granularity);
-            const std::int64_t window_pages = CeilDiv(static_cast<std::int64_t>(*group.sliding_window_tokens - 1) +
+                ceilDiv(static_cast<std::int64_t>(token_limit) + protected_tokens, block_granularity);
+            const std::int64_t window_pages = ceilDiv(static_cast<std::int64_t>(*group.sliding_window_tokens - 1) +
                                                           decode_width + protected_tokens + block_granularity - 1,
                                                       block_granularity);
             // A sliding prefix probe can retain one older lookback island
@@ -204,7 +209,7 @@ std::vector<std::int64_t> CapacityModel::ConcurrentGroupPages(std::int64_t max_t
         }
         const std::int64_t block_granularity = groups_[i].block_granularity;
         const std::int64_t lookback = groups_[i].lookback_pages;
-        const std::int64_t sink_pages = CeilDiv(static_cast<std::int64_t>(group.sink_tokens), block_granularity);
+        const std::int64_t sink_pages = ceilDiv(group.sink_tokens, block_granularity);
         // Dense history for every token, plus per request the page its
         // unaligned tail occupies and the protected tokens that may spill
         // past it: ceil((h + protected) / g) <= floor(h / g) + ceil((g - 1 +
@@ -212,8 +217,8 @@ std::vector<std::int64_t> CapacityModel::ConcurrentGroupPages(std::int64_t max_t
         // plus per request the blocks a tail handover holds for one
         // admission and the copy-in blocks it may hold beside them.
         const std::int64_t dense_pages =
-            CeilDiv(max_total_tokens, block_granularity) +
-            live_requests * CeilDiv(block_granularity - 1 + protected_tokens, block_granularity);
+            ceilDiv(max_total_tokens, block_granularity) +
+            live_requests * ceilDiv(block_granularity - 1 + protected_tokens, block_granularity);
         const std::int64_t handover_pages = live_requests * (tailHandoverBlocks(i) + copyInReserveBlocks(i));
         if (groups_[i].prefix_closed) {
             group_pages[i] = dense_pages + handover_pages;
@@ -224,7 +229,7 @@ std::vector<std::int64_t> CapacityModel::ConcurrentGroupPages(std::int64_t max_t
             const std::int64_t resident_tokens =
                 std::min<std::int64_t>(static_cast<std::int64_t>(*group.sliding_window_tokens) - 1, max_context_len);
             const std::int64_t window_pages =
-                CeilDiv(resident_tokens + decode_width + protected_tokens + block_granularity - 1, block_granularity);
+                ceilDiv(resident_tokens + decode_width + protected_tokens + block_granularity - 1, block_granularity);
             if (config_.role == Role::kD) {
                 // The single-request landing bound, once per live request.
                 group_pages[i] =
@@ -233,7 +238,7 @@ std::vector<std::int64_t> CapacityModel::ConcurrentGroupPages(std::int64_t max_t
                 // Every live request's resident window, plus one in-flight
                 // prefill chunk behind its lookback before those rows slide.
                 group_pages[i] = live_requests * (sink_pages + window_pages) + lookback +
-                                 CeilDiv(std::min(chunk_tokens, max_total_tokens), block_granularity) + handover_pages;
+                                 ceilDiv(std::min(chunk_tokens, max_total_tokens), block_granularity) + handover_pages;
             }
         }
     }
@@ -246,7 +251,7 @@ std::int64_t CapacityModel::LcmBlocksNeededFor(std::span<const std::int64_t> gro
     for (std::size_t i = 0; i < groups_.size(); ++i) {
         _assert(group_pages[i] >= 0, "group page demand must be non-negative");
         if (!config_.cache_groups[i].l1_mapped_host_pool) {
-            lcm_blocks += CeilDiv(group_pages[i], groups_[i].cache_blocks_per_lcm_block);
+            lcm_blocks += ceilDiv(group_pages[i], groups_[i].cache_blocks_per_lcm_block);
         }
     }
     return lcm_blocks;

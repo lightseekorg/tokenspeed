@@ -27,7 +27,6 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -179,24 +178,15 @@ constexpr void AnalyzerUse(const Args&... /*args*/) noexcept {}
 // ceil(value / divisor) for value >= 0 and divisor > 0, written as
 // value / divisor + (value % divisor != 0) so the numerator never overflows
 // even at INT32_MAX, INT64_MAX, or SIZE_MAX.
-constexpr std::int32_t CeilDiv(std::int32_t value, std::int32_t divisor) {
-    if (!std::is_constant_evaluated()) {
-        _assert(value >= 0 && divisor > 0, "CeilDiv requires non-negative value and positive divisor");
-    }
+constexpr std::int32_t CeilDiv(std::int32_t value, std::int32_t divisor) noexcept {
     return value / divisor + (value % divisor != 0 ? 1 : 0);
 }
 
-constexpr std::int64_t CeilDiv(std::int64_t value, std::int64_t divisor) {
-    if (!std::is_constant_evaluated()) {
-        _assert(value >= 0 && divisor > 0, "CeilDiv requires non-negative value and positive divisor");
-    }
+constexpr std::int64_t CeilDiv(std::int64_t value, std::int64_t divisor) noexcept {
     return value / divisor + (value % divisor != 0 ? 1 : 0);
 }
 
-constexpr std::size_t CeilDiv(std::size_t value, std::size_t divisor) {
-    if (!std::is_constant_evaluated()) {
-        _assert(divisor > 0, "CeilDiv requires a positive divisor");
-    }
+constexpr std::size_t CeilDiv(std::size_t value, std::size_t divisor) noexcept {
     return value / divisor + (value % divisor != 0 ? 1 : 0);
 }
 
