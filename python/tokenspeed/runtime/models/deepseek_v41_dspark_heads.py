@@ -48,7 +48,7 @@ from tokenspeed.runtime.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from tokenspeed.runtime.sampling.backends.base import SpeculativeSamplingPools
-from tokenspeed.runtime.utils.graph_conditional import replay_if_else
+from tokenspeed.runtime.utils.graph_conditional import replay_if
 
 
 class DSparkVanillaMarkov(nn.Module):
@@ -311,42 +311,54 @@ def sample_dspark_block_sampled(
     pools = workspace.pools
     kernel_ws = workspace.kernel_ws
     base_positions = start_pos.to(torch.int64)
-
-    def _run_step(step: int, probs: torch.Tensor | None, *, apply_filter: bool) -> None:
-        if probs is None:
-            probs = dspark_markov_softmax(
-                local_base_logits,
-                step,
-                bonus_token_ids,
-                embedding_weight,
-                projection_weight,
-                slots,
-                pools.temperature,
-                pools.top_k,
-                pools.top_p,
-                pools.seed,
-                kernel_ws,
-                vocab_size,
-                prepare_step_inputs=(step == 0),
-                write_slots=write_slots,
-                draft_probs=draft_probs,
-            )
-        if apply_filter:
-            renorm = partial(
-                workspace.renorm_probs,
-                probs,
-                kernel_ws.top_ks[:rows],
-                kernel_ws.top_ps[:rows],
-                workspace=workspace.topk_topp_ws,
-            )
-            record = partial(
-                dspark_probs_scatter,
-                write_slots=write_slots,
-                draft_probs=draft_probs,
-                step=step,
-                workspace=kernel_ws,
-                vocab_size=vocab_size,
-            )
+    renorm_active: torch.Tensor | None = None
+    for step in range(block):
+        probs = dspark_markov_softmax(
+            local_base_logits,
+            step,
+            bonus_token_ids,
+            embedding_weight,
+            projection_weight,
+            slots,
+            pools.temperature,
+            pools.top_k,
+            pools.top_p,
+            pools.seed,
+            kernel_ws,
+            vocab_size,
+            prepare_step_inputs=(step == 0),
+            write_slots=write_slots,
+            draft_probs=draft_probs,
+        )
+        renorm = partial(
+            workspace.renorm_probs,
+            probs,
+            kernel_ws.top_ks[:rows],
+            kernel_ws.top_ps[:rows],
+            workspace=workspace.topk_topp_ws,
+        )
+        record = partial(
+            dspark_probs_scatter,
+            write_slots=write_slots,
+            draft_probs=draft_probs,
+            step=step,
+            workspace=kernel_ws,
+            vocab_size=vocab_size,
+        )
+        if kernel_ws.record_uncut_rows:
+            if renorm_active is None:
+                # Step 0 gathered the rows' filters; they hold for the block.
+                renorm_active = torch.empty((), dtype=torch.bool, device=probs.device)
+                topk_topp_filters_any(
+                    kernel_ws.top_ks[:rows],
+                    kernel_ws.top_ps[:rows],
+                    renorm_active,
+                    include_greedy=False,
+                )
+            # The softmax recorded every other row with its draw statistics,
+            # so a CUDA graph skips both launches for a batch without cuts.
+            replay_if(renorm_active, partial(_record_renormalized, renorm, record))
+        else:
             _record_renormalized(renorm, record)
         dspark_probs_sample(
             write_slots,
@@ -362,48 +374,4 @@ def sample_dspark_block_sampled(
             vocab_size,
             gather_next_embed=(step + 1 < block),
         )
-
-    if not kernel_ws.record_uncut_rows:
-        for step in range(block):
-            _run_step(step, None, apply_filter=True)
-        return output
-
-    # Step 0 gathers the rows' filters and writes uncut/greedy rows directly;
-    # the filter predicate then holds for every remaining step of the block, so
-    # hoisting replay_if_else avoids a per-step conditional node bubble.
-    step0_probs = dspark_markov_softmax(
-        local_base_logits,
-        0,
-        bonus_token_ids,
-        embedding_weight,
-        projection_weight,
-        slots,
-        pools.temperature,
-        pools.top_k,
-        pools.top_p,
-        pools.seed,
-        kernel_ws,
-        vocab_size,
-        prepare_step_inputs=True,
-        write_slots=write_slots,
-        draft_probs=draft_probs,
-    )
-    renorm_active = torch.empty((), dtype=torch.bool, device=step0_probs.device)
-    topk_topp_filters_any(
-        kernel_ws.top_ks[:rows],
-        kernel_ws.top_ps[:rows],
-        renorm_active,
-        include_greedy=False,
-    )
-
-    def _run_rest(*, apply_filter: bool) -> None:
-        _run_step(0, step0_probs, apply_filter=apply_filter)
-        for step in range(1, block):
-            _run_step(step, None, apply_filter=apply_filter)
-
-    replay_if_else(
-        renorm_active,
-        partial(_run_rest, apply_filter=True),
-        partial(_run_rest, apply_filter=False),
-    )
     return output
