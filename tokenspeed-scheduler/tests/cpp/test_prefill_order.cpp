@@ -461,7 +461,7 @@ TEST_P(ShortPrefillYieldOrderTest, CarriedFirstAdmissionsProtectTheOldestWaiting
 }
 
 TEST_P(ShortPrefillYieldOrderTest, BypassAgingHandlesPreAgedBehindNewlyBootstrappedOldestAndMidBatchAging) {
-    auto config = ShortPrefillOrderTest::MakeConfig();
+    auto config = MakeConfig();
     config.prefill_chunk_yield_tokens = 0;
     config.max_scheduled_tokens = 64;
     config.max_batch_size = 32;
@@ -520,7 +520,7 @@ TEST_P(ShortPrefillYieldOrderTest, FillSkipsTooLongAgedPromptsAndRanksFittingPro
     for (const ShortPrefillAging aging :
          {ShortPrefillAging::kDisabled, ShortPrefillAging::kWaitRounds, ShortPrefillAging::kBypass}) {
         SCOPED_TRACE(static_cast<int>(aging));
-        auto config = ShortPrefillOrderTest::MakeConfig();
+        auto config = MakeConfig();
         config.prefix_granularity = 16;
         config.cache_groups.front().block_granularity = 16;
         config.max_scheduled_tokens = 64;
@@ -529,13 +529,36 @@ TEST_P(ShortPrefillYieldOrderTest, FillSkipsTooLongAgedPromptsAndRanksFittingPro
         config_ = WithHostPackingFromDevice(config);
         scheduler_ = std::make_unique<Scheduler>(config_);
 
-        // Resident runs 3 full chunks (192 of 320 tokens) so `aged_long`
-        // crosses kPrefillAgeRounds under kWaitRounds before the fill round.
+        // Resident runs 3 full chunks plus 1 carried-yield round (224 of 320
+        // tokens): `aged-long` waits 3 rounds and suffers 7 carried bypasses
+        // before the target fill round, where round 4 crosses `kPrefillAgeRounds`
+        // under `kWaitRounds` and `carry` supplies the 8th bypass crossing
+        // `kMaxPrefillBypasses` under `kBypass` before `Fill()` builds its heap.
         Start({RequestSpec{.request_id = "resident", .tokens = MakeTokens(320, 100), .max_new_tokens = 1}});
         Land(PlanOnce());
         Start({RequestSpec{.request_id = "aged-long", .tokens = MakeTokens(80, 1000), .max_new_tokens = 1}});
         Land(PlanOnce());
         Land(PlanOnce());
+
+        std::vector<RequestSpec> bypass_prompts;
+        std::vector<std::string> expected_bypass_ids;
+        std::vector<std::int32_t> expected_bypass_lengths;
+        for (int i = 0; i < 7; ++i) {
+            const std::string id = "bypass-" + std::to_string(i);
+            bypass_prompts.push_back(
+                RequestSpec{.request_id = id, .tokens = MakeTokens(4, 1500 + i * 32), .max_new_tokens = 1});
+            expected_bypass_ids.push_back(id);
+            expected_bypass_lengths.push_back(4);
+        }
+        Start(bypass_prompts);
+        const auto bypass_plan = PlanOnce();
+        const auto* bypass_batch = FindForwardBatch(bypass_plan);
+        ASSERT_NE(bypass_batch, nullptr);
+        expected_bypass_ids.push_back("resident");
+        expected_bypass_lengths.push_back(32);
+        EXPECT_EQ(bypass_batch->request_ids, expected_bypass_ids);
+        EXPECT_EQ(bypass_batch->input_lengths, expected_bypass_lengths);
+        Land(bypass_plan);
 
         // `carry` (17 tokens) triggers a yield on `resident` (64 - 17 = 47,
         // rounded down to page granularity 16 -> 32 tokens), leaving 15 tokens

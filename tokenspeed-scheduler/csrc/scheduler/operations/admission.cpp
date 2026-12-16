@@ -89,7 +89,7 @@ StepCopyIns StepCopyInsOf(Request& request, const RequestProgress& progress, std
     return StepCopyIns{.held = held, .spent = copies_in ? held : std::span<std::vector<CacheBlockRef>>{}};
 }
 
-bool OthersHoldPages(const LiveRegistry<Request>& page_holders, const Request& request) {
+bool OthersHoldPages(const LiveCounter& page_holders, const Request& request) {
     return page_holders.Size() > (request.HoldsPages() ? std::size_t{1} : std::size_t{0});
 }
 

@@ -134,6 +134,7 @@ TEST(LiveRegistryTest, RegistersMovesDetachesAndSnapshotsInConstantTime) {
 
     // Move construction rebinds the owner pointer in the registry.
     LiveHandle ha_moved{std::move(ha)};
+    // NOLINTNEXTLINE(bugprone-use-after-move): checks the moved-from state
     EXPECT_FALSE(ha);
     EXPECT_TRUE(ha_moved);
     EXPECT_EQ(registry.Size(), 2u);
@@ -142,6 +143,7 @@ TEST(LiveRegistryTest, RegistersMovesDetachesAndSnapshotsInConstantTime) {
     // sits at the last slot: detaching `ha_moved` swaps `hc` into slot 0
     // before `ha_moved` adopts `hc`'s updated slot.
     ha_moved = std::move(hc);
+    // NOLINTNEXTLINE(bugprone-use-after-move): checks the moved-from state
     EXPECT_FALSE(hc);
     EXPECT_TRUE(ha_moved);
     EXPECT_EQ(registry.Size(), 1u);
@@ -157,6 +159,7 @@ TEST(LiveRegistryTest, RegistersMovesDetachesAndSnapshotsInConstantTime) {
     LiveHandle hb2 = registry.Register(&b);
     ASSERT_EQ(registry.Size(), 2u);
     hb2 = std::move(ha_moved);
+    // NOLINTNEXTLINE(bugprone-use-after-move): checks the moved-from state
     EXPECT_FALSE(ha_moved);
     EXPECT_TRUE(hb2);
     EXPECT_EQ(registry.Size(), 1u);
@@ -190,6 +193,54 @@ TEST(LiveRegistryDeathTest, DestroyingRegistryWithActiveHandleAborts) {
             }
         },
         "Fatal check failed: LiveRegistry destroyed while handles are still active");
+}
+
+TEST(LiveCounterTest, TracksAcquireMoveResetAndDestruction) {
+    LiveCounter counter;
+    EXPECT_TRUE(counter.Empty());
+    EXPECT_EQ(counter.Size(), 0u);
+
+    LiveCountGuard g1 = counter.Acquire();
+    LiveCountGuard g2 = counter.Acquire();
+    EXPECT_TRUE(g1);
+    EXPECT_TRUE(g2);
+    EXPECT_EQ(counter.Size(), 2u);
+
+    LiveCountGuard g1_moved{std::move(g1)};
+    // NOLINTNEXTLINE(bugprone-use-after-move): checks the moved-from state
+    EXPECT_FALSE(g1);
+    EXPECT_TRUE(g1_moved);
+    EXPECT_EQ(counter.Size(), 2u);
+
+    // Move assignment drops the overwritten guard before adopting the source.
+    g1_moved = std::move(g2);
+    // NOLINTNEXTLINE(bugprone-use-after-move): checks the moved-from state
+    EXPECT_FALSE(g2);
+    EXPECT_TRUE(g1_moved);
+    EXPECT_EQ(counter.Size(), 1u);
+
+    // Self-move keeps the guard intact.
+    LiveCountGuard& self_ref = g1_moved;
+    g1_moved = std::move(self_ref);
+    EXPECT_TRUE(g1_moved);
+    EXPECT_EQ(counter.Size(), 1u);
+
+    g1_moved.reset();
+    EXPECT_FALSE(g1_moved);
+    EXPECT_TRUE(counter.Empty());
+}
+
+TEST(LiveCounterDeathTest, DestroyingCounterWithActiveGuardAborts) {
+    EXPECT_DEATH(
+        {
+            spdlog::set_default_logger(spdlog::stderr_logger_mt("live-counter-death-test"));
+            LiveCountGuard leaked;
+            {
+                LiveCounter counter;
+                leaked = counter.Acquire();
+            }
+        },
+        "Fatal check failed: LiveCounter destroyed while guards are still active");
 }
 
 }  // namespace

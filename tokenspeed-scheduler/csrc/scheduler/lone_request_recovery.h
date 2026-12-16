@@ -65,7 +65,7 @@ class StagedCacheProgress;
 class LoneRequestRecovery {
 public:
     LoneRequestRecovery(CacheCoordinator& coordinator, const TierTransferManager& tier_transfers,
-                        const LiveRegistry<Request>& page_holders, const SchedulerConfig& config,
+                        const LiveCounter& page_holders, const SchedulerConfig& config,
                         const std::vector<std::string>& cache_group_ids)
         : coordinator_{coordinator},
           tier_transfers_{tier_transfers},
@@ -130,7 +130,7 @@ private:
 
     CacheCoordinator& coordinator_;
     const TierTransferManager& tier_transfers_;
-    const LiveRegistry<Request>& page_holders_;
+    const LiveCounter& page_holders_;
     const SchedulerConfig& config_;
     const std::vector<std::string>& cache_group_ids_;
     // The coordinator's side of it.

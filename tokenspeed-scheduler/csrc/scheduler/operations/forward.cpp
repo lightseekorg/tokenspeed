@@ -1087,7 +1087,7 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
                                  // The P role holds a completed prompt until its result lands: the
                                  // remote decode that hands it off carries the bootstrap token.
                                  config_.role == Role::kP,
-                                 page_holders_.Register(request),
+                                 page_holders_.Acquire(),
                              }};
 }
 
@@ -2299,7 +2299,7 @@ bool Scheduler::scheduleRestore(AdmissionFeedback& feedback, PlanBuild& build, R
     op.telemetry.prompt_tokens = request->PrefillSize();
     const std::uint32_t restore_op = op.op_id;
     request->Apply(fsm::ScheduleRestoreEvent{&coordinator_, std::move(tables), std::move(result->copy_in_blocks),
-                                             restore_op, page_holders_.Register(request)});
+                                             restore_op, page_holders_.Acquire()});
     if (cache_event_sink_) {
         cache_event_sink_->OnRestoreScheduled(op);
     }

@@ -59,7 +59,8 @@ struct SchedulePrefillFirstChunkEvent : InvalidTransitionHandler<SchedulePrefill
                                    CacheCoordinator* coordinator, std::vector<BlockTable> block_tables,
                                    std::int32_t hit_tokens, CacheProgress cache_progress,
                                    std::vector<std::vector<CacheBlockRef>> copy_in_blocks,
-                                   std::vector<BlockTransfer> load_pairs, bool awaits_result, LiveHandle page_holder)
+                                   std::vector<BlockTransfer> load_pairs, bool awaits_result,
+                                   LiveCountGuard page_holder)
         : tokens_this_round_{tokens_this_round},
           reserve_num_tokens_in_next_schedule_event_{reserve_num_tokens_in_next_schedule_event},
           req_pool_allocator_{req_pool_allocator},
@@ -88,7 +89,7 @@ private:
     std::vector<std::vector<CacheBlockRef>> copy_in_blocks_;
     std::vector<BlockTransfer> load_pairs_;
     bool awaits_result_{false};
-    LiveHandle page_holder_;
+    LiveCountGuard page_holder_;
 };
 
 struct SchedulePrefillEvent : InvalidTransitionHandler<SchedulePrefillEvent> {
@@ -269,7 +270,7 @@ struct ScheduleRestoreEvent : InvalidTransitionHandler<ScheduleRestoreEvent> {
 
     ScheduleRestoreEvent(CacheCoordinator* coordinator, std::vector<BlockTable> block_tables,
                          std::vector<std::vector<CacheBlockRef>> copy_in_blocks, std::uint32_t restore_op,
-                         LiveHandle page_holder)
+                         LiveCountGuard page_holder)
         : coordinator_{coordinator},
           block_tables_{std::move(block_tables)},
           copy_in_blocks_{std::move(copy_in_blocks)},
@@ -283,7 +284,7 @@ private:
     std::vector<BlockTable> block_tables_;
     std::vector<std::vector<CacheBlockRef>> copy_in_blocks_;
     std::uint32_t restore_op_{0};
-    LiveHandle page_holder_;
+    LiveCountGuard page_holder_;
 };
 
 // The restore's copies landed: the request continues in the state it left,

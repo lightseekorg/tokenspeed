@@ -1138,9 +1138,9 @@ private:
     // no-progress abort resets it itself, its plan judged stalled before).
     std::int64_t stalled_rounds_{0};
 
-    // Live request registries outlive `requests_` so RAII handles held inside
+    // Live request trackers outlive `requests_` so RAII handles held inside
     // ForwardResources and RetainedInputHold unregister before destruction.
-    LiveRegistry<Request> page_holders_;
+    LiveCounter page_holders_;
     LiveRegistry<Request> device_retained_input_holders_;
 
     // Submission order -- the FIFO every scheduling phase walks, identical

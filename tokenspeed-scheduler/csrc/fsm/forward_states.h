@@ -292,7 +292,7 @@ struct ForwardResources {
     std::int32_t prefix_granularity{};
     ReqPoolIndex req_pool_index;
     DecodeSlotIndex decode_slot;
-    LiveHandle page_holder;
+    LiveCountGuard page_holder;
     std::vector<BlockTable> block_tables;
     // Per cache group, the copy-in blocks the request holds for its prompt
     // end, which its first decode publishes and keeps writing past: aligned

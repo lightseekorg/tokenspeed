@@ -54,7 +54,7 @@ struct StepCopyIns {
 StepCopyIns StepCopyInsOf(Request& request, const RequestProgress& progress, std::optional<CopyInPoint> copy_in_point);
 
 // Whether a request other than `request` holds pages.
-bool OthersHoldPages(const LiveRegistry<Request>& page_holders, const Request& request);
+bool OthersHoldPages(const LiveCounter& page_holders, const Request& request);
 
 // Whether a PD transfer is out against the request's pages on this role.
 bool PdTransferInFlight(Role role, const Request& request);

@@ -28,6 +28,70 @@
 
 namespace tokenspeed {
 
+class LiveCountGuard;
+
+// O(1) RAII live-instance counter without per-move rebinding. Use this when
+// callers only query Size()/Empty() and handles move frequently on hot paths.
+// The counter must outlive every LiveCountGuard it issues.
+class LiveCounter {
+public:
+    LiveCounter() = default;
+    LiveCounter(const LiveCounter&) = delete;
+    LiveCounter& operator=(const LiveCounter&) = delete;
+    LiveCounter(LiveCounter&&) = delete;
+    LiveCounter& operator=(LiveCounter&&) = delete;
+    ~LiveCounter() { FatalCheck(count_ == 0, "LiveCounter destroyed while guards are still active"); }
+
+    std::size_t Size() const noexcept { return count_; }
+    bool Empty() const noexcept { return count_ == 0; }
+
+    [[nodiscard]] LiveCountGuard Acquire() noexcept;
+
+private:
+    friend class LiveCountGuard;
+
+    std::size_t count_{0};
+};
+
+// Move-only RAII guard issued by LiveCounter. Moving transfers the pointer
+// without touching the counter; destruction or reset() decrements in O(1).
+class LiveCountGuard {
+public:
+    LiveCountGuard() noexcept = default;
+    LiveCountGuard(const LiveCountGuard&) = delete;
+    LiveCountGuard& operator=(const LiveCountGuard&) = delete;
+    LiveCountGuard(LiveCountGuard&& other) noexcept : counter_{std::exchange(other.counter_, nullptr)} {}
+    LiveCountGuard& operator=(LiveCountGuard&& other) noexcept {
+        if (this != &other) {
+            reset();
+            counter_ = std::exchange(other.counter_, nullptr);
+        }
+        return *this;
+    }
+    ~LiveCountGuard() { reset(); }
+
+    explicit operator bool() const noexcept { return counter_ != nullptr; }
+
+    void reset() noexcept {
+        if (counter_ != nullptr) {
+            FatalCheck(counter_->count_ > 0, "LiveCounter underflow");
+            --counter_->count_;
+            counter_ = nullptr;
+        }
+    }
+
+private:
+    friend class LiveCounter;
+
+    explicit LiveCountGuard(LiveCounter& counter) noexcept : counter_{&counter} { ++counter_->count_; }
+
+    LiveCounter* counter_{nullptr};
+};
+
+inline LiveCountGuard LiveCounter::Acquire() noexcept {
+    return LiveCountGuard{*this};
+}
+
 class LiveHandle;
 
 // Type-erased storage backing LiveRegistry<T>. Keeps registered pointers in a
