@@ -755,7 +755,7 @@ class Mapping(MappingBase):
         )
 
     def reads_peer_experts(self, *, all_decode_or_idle: bool) -> bool:
-        """Choose the expert view for a globally coordinated forward."""
+        """Let external model adapters select expert views for a coordinated step."""
         return self.moe_weight_sharing_size is not None and not (
             all_decode_or_idle and self.uses_shared_expert_decode_ep
         )

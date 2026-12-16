@@ -101,7 +101,7 @@ class MoEPeerWeights:
         self._layers[layer] = _LayerWeights(module, tuple(owned), prepared.layout, None)
 
     def weight_layout(self, layer: int) -> str:
-        """Return the published byte layout shared by the full and owned views."""
+        """Expose the common full and owned view layout to external model adapters."""
         return self._layers[layer].layout
 
     def finalize(self) -> None:

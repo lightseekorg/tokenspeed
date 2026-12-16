@@ -49,6 +49,9 @@ class AscendMemorySaverDeviceHandle(DeviceHandle):
     def _restore_kv_contents(
         self, *, freshly_restored_host_regions: AbstractSet[str] = frozenset()
     ) -> None:
+        # A valid cpu_backup already restored the device KV. The arena
+        # rejects Host KV offload with memory saver on non-CUDA accelerators,
+        # so no released host pages can back a preserved Ascend prefix.
         if self._weight_memory.policy == "discard" or self._stale_kv_backup:
             super()._restore_kv_contents(
                 freshly_restored_host_regions=freshly_restored_host_regions

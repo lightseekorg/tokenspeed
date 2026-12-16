@@ -2016,8 +2016,10 @@ class _SleepPool:
     def __init__(self, trace) -> None:
         self._trace = trace
         self.arena = _SleepArena(trace)
+        self.skipped_regions = []
 
-    def clear_kv_buffers(self) -> None:
+    def clear_kv_buffers(self, *, freshly_restored_host_regions=frozenset()) -> None:
+        self.skipped_regions.append(freshly_restored_host_regions)
         self._trace.append("clear_kv_buffers")
 
 
@@ -2344,7 +2346,6 @@ def test_ascend_kv_resume_keeps_fresh_host_regions(policy, stale, clear):
     )
 
     executor = _SleepExecutor([])
-    executor.token_to_kv_pool = mock.Mock()
     handle = AscendMemorySaverDeviceHandle(
         executor,
         weight_memory=SimpleNamespace(policy=policy),
@@ -2353,12 +2354,7 @@ def test_ascend_kv_resume_keeps_fresh_host_regions(policy, stale, clear):
     handle._stale_kv_backup = stale
     restored = frozenset({"host-kv"})
     handle._restore_kv_contents(freshly_restored_host_regions=restored)
-    if clear:
-        executor.token_to_kv_pool.clear_kv_buffers.assert_called_once_with(
-            freshly_restored_host_regions=restored
-        )
-    else:
-        executor.token_to_kv_pool.clear_kv_buffers.assert_not_called()
+    assert executor.token_to_kv_pool.skipped_regions == ([restored] if clear else [])
     assert not handle._stale_kv_backup
 
 

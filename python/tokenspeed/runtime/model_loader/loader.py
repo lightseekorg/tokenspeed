@@ -195,8 +195,10 @@ def _initialize_model(
             raise ValueError(
                 "This model does not implement peer expert-weight ownership"
             )
-        if mapping.uses_shared_expert_decode_ep and not getattr(
-            model_class, "supports_owner_aligned_ep_decode", False
+        # PeerWeightOwner is a method-only protocol used with issubclass.
+        # Its optional class flag must be a literal opt-in, not a descriptor.
+        if mapping.uses_shared_expert_decode_ep and (
+            getattr(model_class, "supports_owner_aligned_ep_decode", False) is not True
         ):
             raise ValueError(
                 "DWDP prefill with EP decode requires a model that reads resident "

@@ -134,12 +134,18 @@ def test_dwdp_prefill_and_ep_decode_share_the_owner_group(world, ep):
         assert mapping.attn.tp_group == (rank,)
 
 
-@pytest.mark.parametrize("all_decode", [False, True])
-def test_shared_decode_groups_use_the_coordinated_phase_and_their_own_rows(all_decode):
-    counts = [0, 2, 1, 0, 3, 0, 0, 1]
-    # A single extend on rank 6 switches every rank, including idle ranks.
-    if not all_decode:
-        counts[6] = 17
+@pytest.mark.parametrize(
+    "remote_batch,remote_extends,remote_mode",
+    [(0, 0, ForwardMode.IDLE), (1, 1, ForwardMode.EXTEND), (2, 1, ForwardMode.MIXED)],
+)
+def test_shared_decode_groups_use_the_coordinated_phase_and_their_own_rows(
+    remote_batch, remote_extends, remote_mode
+):
+    sizes = [0, 2, 1, 0, 3, 0, remote_batch, 1]
+    extends = [0] * 8
+    extends[6] = remote_extends
+    counts = sizes.copy()
+    counts[6] += 16 * remote_extends
     for rank, local in enumerate(counts):
         mapping = Mapping(
             rank=rank,
@@ -151,31 +157,26 @@ def test_shared_decode_groups_use_the_coordinated_phase_and_their_own_rows(all_d
             moe_ep_size=4,
             moe_weight_sharing_size=4,
         )
-        modes = [ForwardMode.DECODE if rows else ForwardMode.IDLE for rows in counts]
-        if not all_decode:
-            modes[6] = ForwardMode.EXTEND
+        metadata = DpForwardMetadata.from_ranks(
+            global_num_tokens=counts,
+            global_batch_size=sizes,
+            global_num_extends=extends,
+            need_idle_forward=local == 0 and any(counts),
+        )
+        assert metadata.global_forward_mode[6] == remote_mode
         ctx = ForwardContext(
             None,
             None,
-            int(local > 0),
-            int(modes[rank] == ForwardMode.EXTEND),
+            sizes[rank],
+            extends[rank],
             local,
-            modes[rank],
+            ForwardMode(metadata.global_forward_mode[rank]),
             None,
-        )
-        metadata = DpForwardMetadata(
-            global_num_tokens=counts,
-            global_batch_size=[int(n > 0) for n in counts],
-            global_num_decodes=[int(mode == ForwardMode.DECODE) for mode in modes],
-            global_forward_mode=[mode.value for mode in modes],
-            all_decode_or_idle=all_decode,
-            all_extend=False,
-            need_idle_forward=True,
         )
         ctx.apply_dp_metadata(metadata, required=mapping.requires_forward_coordination)
         assert mapping.reads_peer_experts(
             all_decode_or_idle=ctx.all_decode_or_idle
-        ) == (not all_decode)
+        ) == bool(remote_extends)
         manager = CommManager(mapping, 0, True, False, False, query_sharded=False)
         assert manager.moe_tp_ep_group_scattered_num_tokens(ctx) == [
             counts[peer] for peer in mapping.moe.ep_group
@@ -491,11 +492,22 @@ def test_owner_aligned_ep_requires_model_decode_support(monkeypatch):
         model_profile=None,
         hf_config=None,
     )
-    monkeypatch.setattr(
-        loader, "get_model_architecture", lambda _: (PrefillOnly, "prefill")
-    )
-    with pytest.raises(ValueError, match="resident expert shards"):
-        loader._initialize_model(config, None)
+
+    class MethodFlag(PrefillOnly):
+        def supports_owner_aligned_ep_decode(self):
+            return False
+
+    class PropertyFlag(PrefillOnly):
+        @property
+        def supports_owner_aligned_ep_decode(self):
+            return False
+
+    for adapter in (PrefillOnly, MethodFlag, PropertyFlag):
+        monkeypatch.setattr(
+            loader, "get_model_architecture", lambda _, cls=adapter: (cls, "prefill")
+        )
+        with pytest.raises(ValueError, match="resident expert shards"):
+            loader._initialize_model(config, None)
     monkeypatch.setattr(loader, "get_model_architecture", lambda _: (DualView, "dual"))
     assert loader._initialize_model(config, None).mapping is mapping
 
