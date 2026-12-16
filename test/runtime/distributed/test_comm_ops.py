@@ -1063,8 +1063,16 @@ def _test_decode_rsag(rank, world_size, device, group, ref_group):
     global_server_args_dict.update(
         force_deterministic_rsag=False, max_num_seqs=2, chunked_prefill_size=8
     )
+    # Hidden-dimension gather and token RS can first select RSAG while serving.
+    previous = torch.cuda.get_sync_debug_mode()
+    try:
+        torch.cuda.set_sync_debug_mode("error")
+        gathered = backend.all_gather(prefix, group, dim=-1)
+        token_reduce_scatter(prefix, group, counts, backend)
+    finally:
+        torch.cuda.set_sync_debug_mode(previous)
+    assert torch.equal(gathered, torch.cat([prefix] * world_size, dim=1))
     # An ordinary RS stages its input in the same buffer the projection borrows.
-    token_reduce_scatter(prefix, group, counts, backend)
     rs_input = acquire_token_reduce_scatter_input(prefix, group, backend)
     assert torch.equal(rs_input, prefix)
     larger = prefix[:1].expand(9, -1)

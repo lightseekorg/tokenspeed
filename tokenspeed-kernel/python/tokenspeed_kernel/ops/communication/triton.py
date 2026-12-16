@@ -1220,7 +1220,6 @@ def nvidia_create_rsag_state(
         mailbox = storage[rs_elements:].view(torch.int64)
         mailbox[:-control_words].fill_(-1)
         mailbox[-control_words:].zero_()
-        torch.cuda.current_stream().synchronize()
     free_gpu_memory_after = _get_available_gpu_memory(torch.cuda.current_device())
     logger.info(
         f"Custom Triton RSAG symmetric-memory buffer allocated: {free_gpu_memory_begin - free_gpu_memory_after} GB"
@@ -1235,6 +1234,8 @@ def nvidia_create_rsag_state(
             f"RSAG requires {min_pad_bytes} signal-pad bytes, "
             f"but Torch allocated {handle.signal_pad_size}"
         )
+    # A peer's first multicast must follow every rank's mailbox initialization.
+    handle.barrier(channel=0)
     return TritonRSAGState(
         group=group,
         rank_in_group=rank_in_group,
