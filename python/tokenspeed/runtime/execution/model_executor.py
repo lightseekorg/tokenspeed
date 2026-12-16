@@ -3145,7 +3145,6 @@ class ModelExecutor:
             self.execution_stream.wait_stream(self.default_stream)
         with self.device_module.stream(self.execution_stream):
             bs = len(forward_op.request_ids)
-            state_group_ids: tuple[str, ...] | None = None
             upload = None
             planner = (
                 decode_planner(
@@ -3160,11 +3159,9 @@ class ModelExecutor:
             )
             if (
                 planner is not None
-                and bs > 0
-                and total_tokens > 0
                 and ngram_inputs is None
                 and self.input_buffers.ngram_previous_tokens_buf is None
-                and self.input_buffers.mrope_positions_buf is None
+                and not self.config.model_is_mrope
                 and request_history_seeds is None
                 and input_logprob_plan is None
                 and self.tree_spec is None
@@ -3191,7 +3188,6 @@ class ModelExecutor:
                     required=self.model_runner.mapping.requires_forward_coordination,
                 )
                 if self.forward_step.can_run(bs, ctx):
-                    state_group_ids = self._state_group_ids()
                     upload = self.forward_step.plan_decode_metadata(
                         planner,
                         ctx,
@@ -3199,7 +3195,7 @@ class ModelExecutor:
                         state=self.runtime_states,
                         padding_slot=self.config.max_req_pool_size,
                         mask_groups=(
-                            state_group_ids
+                            self._state_group_ids()
                             if self.config.overlap_schedule_depth > 0
                             else ()
                         ),
@@ -3274,11 +3270,6 @@ class ModelExecutor:
                 bs=bs,
             )
             if not metadata_prepared:
-                if prepare_upload is not None:
-                    # A compact upload or late bind refusal must reuse these
-                    # exact draws, including on the first step of a new slot.
-                    for host, dst in upload.prefix.copies:
-                        dst.copy_(host, non_blocking=True)
                 self.nan_guard.reset(bs)
             # What the batch fixes on its own is staged while a pending round still drafts.
             # The packed descriptor already contains every exclusive token end.
@@ -3332,14 +3323,13 @@ class ModelExecutor:
                 self.attn_backend.reset_execution_workspace(
                     fresh_execution_slots, stream=self.execution_stream
                 )
-            if not metadata_prepared:
-                if state_group_ids is None:
-                    state_group_ids = self._state_group_ids()
-                if (
-                    self.config.overlap_schedule_depth > 0
-                    and bs > num_extends
-                    and state_group_ids
-                ):
+            if (
+                not metadata_prepared
+                and self.config.overlap_schedule_depth > 0
+                and bs > num_extends
+            ):
+                state_group_ids = self._state_group_ids()
+                if state_group_ids:
                     # A decode dispatched before the round that ended its request
                     # landed runs as a padding row for the recurrent state.
                     block_tables = self.runtime_states.masked_state_tables(
@@ -3624,8 +3614,6 @@ class ModelExecutor:
                 # Update runtime state on execution_stream (NOT in the CUDA graph).
                 if (
                     metadata_prepared
-                    and num_extends == 0
-                    and upload is not None
                     and upload.finish is not None
                     and self.forward_step.draft_overlap is None
                 ):
@@ -3670,19 +3658,8 @@ class ModelExecutor:
                         output_nan_flags,
                     ) = completed
                 else:
-                    # Defensive clamp into the valid vocab range (kept from the
-                    # pre-pack path). An out-of-range token id -- e.g. a stale/corrupt
-                    # value surfaced by the intermittent spec-decode decode-state race
-                    # -- would otherwise reach the frontend's detokenizer as a
-                    # token outside the vocabulary.
-                    # It must run on-GPU *before* the non_blocking D2H: clamping the
-                    # CPU result afterwards would race the in-flight copy. In-place
-                    # (clamp_) so output_tokens keeps aliasing _output_pack_buf and
-                    # the get_packed_output_d2h data_ptr fast-path still fires -- and
-                    # in-place on the forward's inference tensors is only legal inside
-                    # inference mode, so re-enter it (maybe_inference_mode mirrors the
-                    # forward and reduces to no_grad when inference mode is disabled,
-                    # where output_tokens isn't an inference tensor anyway).
+                    # Clamp before async D2H. Keep the inference tensor aliased
+                    # to the packed sampling buffer for its single-copy path.
                     vocab_size = self.runtime_states.vocab_size
                     with maybe_inference_mode():
                         output_tokens.clamp_(0, vocab_size - 1)
@@ -3695,6 +3672,10 @@ class ModelExecutor:
                     else:
                         output_tokens = output_tokens.to("cpu", non_blocking=True)
                         output_lengths = output_lengths.to("cpu", non_blocking=True)
+                    output_nan_flags = self.nan_guard.flags_cpu
+                    output_request_ends = self.request_ends[:bs].to(
+                        "cpu", non_blocking=True
+                    )
 
                 if output_logprobs is not None:
                     output_logprobs = output_logprobs.to("cpu", non_blocking=True)
@@ -3706,13 +3687,6 @@ class ModelExecutor:
                     forward_logprobs = forward_logprobs.to_host()
                 else:
                     forward_logprobs = ForwardLogprobs()
-
-                if completed is None:
-                    output_nan_flags = self.nan_guard.flags_cpu
-                    # Every row as the stop conditions and the commit left it.
-                    output_request_ends = self.request_ends[:bs].to(
-                        "cpu", non_blocking=True
-                    )
 
                 copy_event = self.device_module.Event()
                 copy_event.record()

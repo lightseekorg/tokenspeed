@@ -124,8 +124,6 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
         self._coins_buf[:bs, :n].copy_(cpu_coins, non_blocking=True)
         self._final_coins_buf[:bs].copy_(cpu_final, non_blocking=True)
 
-    _step_upload = None
-
     def prepare_with_upload(self, prefix, **step) -> None:
         # Reuse prepare_step's admission, generator and row ordering exactly.
         self._step_upload = prefix

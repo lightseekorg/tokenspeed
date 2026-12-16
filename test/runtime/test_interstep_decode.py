@@ -188,7 +188,7 @@ def test_block_table_prefix_add_copy_respects_capacity(monkeypatch):
     )
     prefix = BlockTablePrefix(([1, 2],), (), copy_capacity=1)
     src = torch.tensor([0.25, 0.75, 0.5], dtype=torch.float32)
-    dst = torch.empty_like(src)
+    dst = torch.zeros_like(src)
     assert prefix.add_copy(src, dst)
     assert not prefix.add_copy(src, dst)
     packed_block_tables_from_forward_op(
@@ -201,6 +201,9 @@ def test_block_table_prefix_add_copy_respects_capacity(monkeypatch):
     )
     assert len(prefix.views) == 2
     assert torch.equal(prefix.views[1].view(torch.float32), src)
+    plan = DecodeMetadataPlan(prefix, None, lambda _: None)
+    assert not plan.prepare({}, join=None, nan_guard=None, bs=2)
+    assert torch.equal(dst, src)
 
 
 @pytest.mark.parametrize("is_spec_decode", [False, True])
@@ -400,32 +403,6 @@ def test_nan_guard_device_flags_slice_and_disabled():
     assert disabled.device_flags(3) is None
 
 
-def test_decode_metadata_plan_finish_optional_and_explicit():
-    """DecodeMetadataPlan carries an optional finish callback without breaking prep."""
-    prefix = BlockTablePrefix(([1, 2],), ())
-    seen = []
-
-    def _finish(tokens, lengths, ends, flags):
-        seen.append((tokens.shape, lengths.shape, ends.shape, flags))
-        return (tokens, lengths, ends, flags)
-
-    plan = DecodeMetadataPlan(
-        prefix=prefix,
-        decode_ids=None,
-        bind=lambda _tables: lambda _flags: None,
-        finish=_finish,
-    )
-    assert plan.finish is _finish
-    out = plan.finish(
-        torch.zeros(16, dtype=torch.int32),
-        torch.ones(2, dtype=torch.int32),
-        torch.zeros(2, dtype=torch.int32),
-        None,
-    )
-    assert out is not None
-    assert seen == [((16,), (2,), (2,), None)]
-
-
 @pytest.mark.parametrize("finish_succeeds", [True, False])
 def test_executor_clears_stale_fresh_slots_and_routes_upload_finish(
     monkeypatch, finish_succeeds
@@ -435,6 +412,7 @@ def test_executor_clears_stale_fresh_slots_and_routes_upload_finish(
     from types import SimpleNamespace
 
     import tokenspeed.runtime.execution.model_executor as module
+    from tokenspeed.runtime.execution.input_buffer import InputBuffers
     from tokenspeed.runtime.execution.model_executor import ModelExecutor
     from tokenspeed.runtime.layers.attention.backends.base import CachePoolBinding
 
@@ -449,43 +427,6 @@ def test_executor_clears_stale_fresh_slots_and_routes_upload_finish(
     class _FakeEvent:
         def record(self):
             events_recorded.append(True)
-
-    class _InputBuffers:
-        def __init__(self):
-            self.ngram_previous_tokens_buf = None
-            self.mrope_positions_buf = None
-            self.all_extends_mid_chunk = True
-            self._fresh = stale_fresh
-            self.state_write_req_pool_indices_buf = torch.tensor([1, 2, 3])
-            self.input_lengths_buf = torch.tensor([8, 8, 0], dtype=torch.int32)
-            self.extend_prefix_lens_buf = torch.zeros(0, dtype=torch.int32)
-            self.extend_prefix_lens_cpu = torch.zeros(0, dtype=torch.int32)
-            self.extend_seq_lens_buf = torch.zeros(0, dtype=torch.int32)
-            self.extend_seq_lens_cpu = torch.zeros(0, dtype=torch.int32)
-            self.extend_replay_lens_cpu = torch.zeros(0, dtype=torch.int32)
-            self.extend_prompt_lens_cpu = torch.zeros(0, dtype=torch.int32)
-            self.extend_state_checkpoint_lens_cpu = torch.zeros(0, dtype=torch.int32)
-            self.input_ids_buf = torch.zeros(bs * width, dtype=torch.int32)
-
-        def fused_fresh_slots(self, count: int):
-            self._fresh = torch.zeros(count, dtype=torch.int64)
-            return self._fresh
-
-        def fresh_execution_slots(self):
-            return self._fresh
-
-    class _Drafter(BaseDrafter):
-        def plan_decode_metadata(self, *args, **kwargs):
-            return None
-
-        def prepare_request_state(self, *args, **kwargs):
-            return None
-
-        def prepare_round_sampling(self, *args, **kwargs):
-            return None
-
-        def finish_round(self, *args, **kwargs):
-            return None
 
     class _Backend(CachePoolBinding):
         skips_incomplete_prefill_outputs = False
@@ -538,7 +479,7 @@ def test_executor_clears_stale_fresh_slots_and_routes_upload_finish(
     executor.default_stream = object()
     executor.execution_stream = SimpleNamespace(wait_stream=lambda _s: None)
     executor.log_step = 0
-    executor.drafter = _Drafter.__new__(_Drafter)
+    executor.drafter = _Drafter()
     executor.attn_backend = _Backend()
     executor.token_to_kv_pool = object()
     executor.dspark_context_producer = None
@@ -548,13 +489,17 @@ def test_executor_clears_stale_fresh_slots_and_routes_upload_finish(
     executor._validate_page_ids = False
     executor.grammar_runtime = None
     executor.request_ends = torch.tensor([0, 1, 0, 0], dtype=torch.int32)
-    executor.input_buffers = _InputBuffers()
+    # All models own a three-plane buffer. Only M-RoPE models need it refreshed.
+    executor.input_buffers = InputBuffers(3, 3 * width, 16, device="cpu")
+    executor.input_buffers.fused_fresh_slots(2).copy_(stale_fresh)
+    executor.input_buffers.all_extends_mid_chunk = True
     executor.forward_step = _ForwardStep()
     executor.model_runner = SimpleNamespace(
         mapping=SimpleNamespace(requires_forward_coordination=False)
     )
     executor.config = SimpleNamespace(
         grammar_backend="none",
+        model_is_mrope=False,
         max_req_pool_size=16,
         overlap_schedule_depth=0,
         query_shard_size=1,
@@ -602,9 +547,7 @@ def test_executor_clears_stale_fresh_slots_and_routes_upload_finish(
         input_lengths=[width, width],
         num_extends=lambda: 0,
     )
-    result = executor.execute_forward_op(
-        forward_op,
-        [],
+    options = dict(
         ngram_inputs=None,
         request_history_seeds=None,
         input_logprob_plan=None,
@@ -612,6 +555,7 @@ def test_executor_clears_stale_fresh_slots_and_routes_upload_finish(
         stop_criteria=(),
         admission_ids=(1, 2),
     )
+    result = executor.execute_forward_op(forward_op, [], **options)
 
     # Stale fresh slots from prior step were cleared before prepare -> no spurious reset.
     assert reset_exec_calls == []
@@ -631,3 +575,16 @@ def test_executor_clears_stale_fresh_slots_and_routes_upload_finish(
         assert d2h_pack_calls == [True]
         assert raw_tokens[0].item() == 49  # ordinary clamp_ ran
         assert result.output_nan_flags.tolist() == [1, 0]
+
+    # A text-only M-RoPE batch must reach the ordinary input fill, even
+    # with the same unconstrained grammar and graph shape.
+    class OrdinaryFill(Exception):
+        pass
+
+    def ordinary_fill(*args):
+        raise OrdinaryFill
+
+    executor.config.model_is_mrope = True
+    monkeypatch.setattr(executor.input_buffers, "fill_input_buffers", ordinary_fill)
+    with pytest.raises(OrdinaryFill):
+        executor.execute_forward_op(forward_op, [], **options)

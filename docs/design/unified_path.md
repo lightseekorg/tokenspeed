@@ -101,9 +101,10 @@ The provider then publishes the views for both models (using
 `CacheGroupRouter.publish_graph_decode` plus per-leaf publish and
 `set_request_slots`, and `MambaAttnBackend.publish_decode_metadata` for
 recurrent state backends so fused and ordinary decode share one state
-transition). Capture, eager and idle rounds, compact uploads, a missing or
-declined plan, and any batch with a grammar matcher retain the standard
-refresh. Both paths run grammar setup before sampling so an unconstrained row
+transition). The runner hands this round's tables to the drafter before replay.
+Capture, eager and idle rounds, M-RoPE models, compact uploads, a missing or
+declined plan, and batches with a grammar matcher retain the standard refresh.
+Both paths run grammar setup before sampling so an unconstrained row
 cannot inherit a previous mask.
 
 The provider can reserve slots for raw 32-bit copies. A sampler may use

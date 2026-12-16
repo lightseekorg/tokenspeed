@@ -192,7 +192,7 @@ def _runner(
     return wrapper, events, commits
 
 
-def _run(wrapper, mode, *, bs=2):
+def _run(wrapper, mode, *, bs=2, prepared_tables=None):
     ctx = SimpleNamespace(
         attn_backend=wrapper.attn_backend,
         bs=bs,
@@ -218,13 +218,25 @@ def _run(wrapper, mode, *, bs=2):
         extend_seq_lens=empty,
         extend_seq_lens_cpu=empty,
         positions=None,
-        block_tables={},
+        block_tables={} if prepared_tables is None else prepared_tables,
         block_tables_cpu={},
         settle=lambda: None,
-        metadata_prepared=False,
+        metadata_prepared=prepared_tables is not None,
     )
     assert ctx.bs == bs
     return result
+
+
+def test_prepared_replay_replaces_draft_tables_every_round():
+    runner, events, _ = _runner(
+        use_graph=True, has_drafter=True, consumers=(), fail_forward=False
+    )
+    runner.draft_attn_backend = runner.drafter.attn_backend
+    for page in (9, 17):
+        tables = {"draft": torch.tensor([[page], [page + 1]], dtype=torch.int32)}
+        _run(runner, ForwardMode.DECODE, prepared_tables=tables)
+        assert runner.drafter.round_block_tables is tables
+    assert events == ["execute", "execute"]
 
 
 def test_npu_host_length_updates_follow_the_captured_bucket():

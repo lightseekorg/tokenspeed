@@ -91,10 +91,12 @@ class DecodeMetadataPlan:
 
     def prepare(self, tables, *, join, nan_guard, bs: int) -> bool:
         # Compact table uploads keep their own representation and skip the prefix.
-        if not self.prefix.views:
-            return False
-        launch = self.bind(tables)
+        launch = self.bind(tables) if self.prefix.views else None
         if launch is None:
+            # Reuse staged draws on compact uploads and late refusals. Calling
+            # the sampler a second time would advance its per-slot generators.
+            for host, dst in self.prefix.copies:
+                dst.copy_(host, non_blocking=True)
             return False
         join()
         launch(nan_guard.begin_fused_reset(bs))
