@@ -10,7 +10,7 @@ import yaml
 REPO_ROOT = Path(__file__).resolve().parents[2]
 EVAL_CONFIG_DIR = REPO_ROOT / "test" / "ci" / "eval"
 PERF_CONFIG_DIR = REPO_ROOT / "test" / "ci" / "perf"
-STAGE_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "ci-run-arc.yml"
+RUN_ARC_ACTION_PATH = REPO_ROOT / ".github" / "actions" / "run-arc" / "action.yml"
 HF_HOME_ASSIGNMENT = "HF_HOME=${RUNNER_TEMP:-/tmp}/hf-eval-cache"
 FORK_PR_EXPRESSION = (
     "${{ github.event_name == 'pull_request' && "
@@ -56,7 +56,7 @@ DATASETS = {
         "dataset_args": json.loads(GPQA_HUGGINGFACE_DATASET_ARGS)["gpqa_diamond"],
     },
     "gsm8k": {
-        "count": 10,
+        "count": 14,
         "dataset_args": {"dataset_id": "openai/gsm8k"},
     },
     "mmlu": {
@@ -110,10 +110,12 @@ def test_model_configs_reuse_shared_downloads(path):
 
 
 def test_fork_pr_context_is_exposed_to_ci_tasks():
-    workflow = yaml.safe_load(STAGE_WORKFLOW_PATH.read_text(encoding="utf-8"))
-    assert (
-        workflow["jobs"]["test"]["env"]["TOKENSPEED_CI_FORK_PR"] == FORK_PR_EXPRESSION
+    action = yaml.safe_load(RUN_ARC_ACTION_PATH.read_text(encoding="utf-8"))
+    setup = next(
+        step for step in action["runs"]["steps"] if step["name"] == "Set work directory"
     )
+    assert setup["env"]["FORK_PR"] == FORK_PR_EXPRESSION
+    assert 'echo "TOKENSPEED_CI_FORK_PR=$FORK_PR"' in setup["run"]
 
 
 def test_evalscope_configs_use_expected_dataset_sources():
@@ -171,6 +173,11 @@ def test_evalscope_configs_use_expected_dataset_sources():
             ] = "740312add88f781978c0658806c59bc2815b9866"
             assert "HF_HUB_OFFLINE=1" in tokens, path
             assert "HF_DATASETS_OFFLINE=1" in tokens, path
+        if path.name.startswith("ergo-"):
+            expected_dataset_args[dataset].update(
+                dataset_revision="740312add88f781978c0658806c59bc2815b9866",
+                few_shot_num=4,
+            )
         assert dataset_args == expected_dataset_args, path
 
     expected_counts = Counter(

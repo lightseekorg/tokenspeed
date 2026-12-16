@@ -22,22 +22,14 @@
 from __future__ import annotations
 
 import functools
-from pathlib import Path
 
 import torch
+from tokenspeed_kernel.thirdparty.cuda._prebuilt import load_prebuilt_library
 
 
 @functools.cache
 def _load_mhc_module():
-    import tvm_ffi
-
-    so_path = Path(__file__).parent / "objs" / "mhc_big_fuse" / "mhc_big_fuse.so"
-    if not so_path.exists():
-        raise RuntimeError(
-            f"tokenspeed_kernel mHC library not found at {so_path}. "
-            "Run: pip install -e tokenspeed_kernel/python/"
-        )
-    return tvm_ffi.load_module(str(so_path))
+    return load_prebuilt_library("mhc_big_fuse")
 
 
 def mhc_big_fuse(

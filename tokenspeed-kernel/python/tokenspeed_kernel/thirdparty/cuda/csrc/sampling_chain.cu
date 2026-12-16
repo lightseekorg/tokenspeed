@@ -74,7 +74,8 @@ void chain_speculative_sampling_target_only(
     bool deterministic,
     bool use_draft_prob,
     double reject_draft_prob_threshold,
-    bool enable_pdl
+    bool enable_pdl,
+    Optional<TensorView> draft_pool_indices
 ) {
   CHECK_INPUT(candidates);
   CHECK_INPUT(uniform_samples);
@@ -108,11 +109,26 @@ void chain_speculative_sampling_target_only(
   TVM_FFI_ICHECK(!use_draft_prob || draft_probs.has_value())
       << "use_draft_prob requires the recorded draft_probs";
 
+  const int32_t* draft_pool_indices_ptr = nullptr;
+  if (draft_pool_indices.has_value()) {
+    TVM_FFI_ICHECK(use_draft_prob && draft_probs.has_value())
+        << "draft_pool_indices requires recorded draft-probability verification";
+    CHECK_INPUT(draft_pool_indices.value());
+    CHECK_DIM(1, draft_pool_indices.value());
+    CHECK_DEVICE(draft_pool_indices.value(), target_probs);
+    TVM_FFI_ICHECK_EQ(draft_pool_indices.value().dtype(), dl_int32);
+    TVM_FFI_ICHECK_EQ(draft_pool_indices.value().size(0), batch_size);
+    draft_pool_indices_ptr = static_cast<const int32_t*>(draft_pool_indices.value().data_ptr());
+  }
   float* draft_probs_ptr = nullptr;
   if (draft_probs.has_value()) {
     CHECK_INPUT(draft_probs.value());
     CHECK_DIM(3, draft_probs.value());
-    TVM_FFI_ICHECK_EQ(batch_size, draft_probs.value().size(0));
+    CHECK_DEVICE(draft_probs.value(), target_probs);
+    TVM_FFI_ICHECK_EQ(draft_probs.value().dtype(), dl_float32);
+    if (!draft_pool_indices.has_value()) {
+      TVM_FFI_ICHECK_EQ(batch_size, draft_probs.value().size(0));
+    }
     TVM_FFI_ICHECK_EQ(num_draft_tokens, draft_probs.value().size(1));
     TVM_FFI_ICHECK_EQ(vocab_size, draft_probs.value().size(2));
     draft_probs_ptr = static_cast<float*>(draft_probs.value().data_ptr());
@@ -128,6 +144,7 @@ void chain_speculative_sampling_target_only(
       static_cast<float*>(uniform_samples_for_final_sampling.data_ptr()),
       static_cast<float*>(target_probs.data_ptr()),
       draft_probs_ptr,
+      draft_pool_indices_ptr,
       static_cast<uint32_t>(batch_size),
       static_cast<uint32_t>(num_draft_tokens),
       static_cast<uint32_t>(vocab_size),

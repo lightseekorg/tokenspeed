@@ -1,27 +1,38 @@
-# Kimi K3 AgentX: DWDP16 prefill + DEP16 decode
+# Kimi K3 AgentX benchmarks
 
-Serves Kimi K3 disaggregated on 32 GB300 GPUs, eight four-GPU nodes in one
-NVLink domain, and replays the full AgentX trace against it.
+Replays the full AgentX trace with one shared client and sweep runner. Choose
+one of these server deployments on four-GPU GB300 nodes in one NVLink domain:
 
-| Role | GPUs | Configuration |
-| --- | --- | --- |
-| Prefill | all four GPUs of nodes 1–4 | DWDP16: 16 attention-DP ranks; each rank stores 1/16 of the routed experts and fetches the rest from peers; CuTe DSL NVFP4 MoE; 24K-token chunks; shared L2 host pool |
-| Decode | all four GPUs of nodes 5–8 | DEP16: 16 attention-DP ranks, MegaMoE EP16, TP4 QKV/O projections and shared experts, CUDA graphs for batch 1–64 |
-| Gateway | node 1 | SMG; prefill rank by least load, decode rank by power-of-two over resident tokens |
+| Deployment | Server launcher | GPUs / nodes | Default concurrency |
+| --- | --- | --- | --- |
+| DWDP16 prefill + DEP16 decode | `serve_dwdp16_dep16.sh` | 32 / first eight nodes | 512 |
+| Standalone DCP8 | `serve_dcp8.sh` | 8 / first two nodes | 64 |
 
-Both roles use EAGLE3 with three speculative steps. Decode fixes the
-acceptance length at 3.0 (`--synthetic-acceptance-length`), so generated text is
-synthetic and only valid for performance measurement. Settings live in
-`configs/`.
+The PD server uses 16 attention-DP prefill ranks with routed-expert weight
+sharing and a shared Host L2 pool, plus 16 attention-DP / MoE EP16 decode
+ranks with TP4 projections and shared experts. The gateway exposes each DP
+rank as a worker: 16 prefill and 16 decode workers.
 
-The gateway treats each attention-DP rank as a worker of its own
-(`--dp-aware --zmq-engine-count 16`), so its policies compare ranks and
-requests carry rank pins. `curl http://<head node>:8002/workers` lists 16
-prefill and 16 decode workers.
+The standalone server uses TP8 / KVP8 / DCP8 with MoE TP8 / EP1 and DP1. It
+has one logical worker across two physical nodes and uses local Host L2.
+DCP8 allows 128 sequences and captures every decode batch size from 1–128.
+DEP16 captures 1–64 per attention-DP rank. Graph padding is disabled in both.
+
+| Deployment | EAGLE3 steps / top-k / slots | Forced AL | Request temperature | Maximum grace period |
+| --- | --- | --- | --- | --- |
+| DWDP16 + DEP16 | 3 / 1 / 4 | 3.0 | 0.0 | 900 seconds |
+| DCP8 | 3 / 1 / 4 | 3.0 | 0.0 | 900 seconds |
+
+Both deployments use greedy server sampling and the same forced AL of 3.0.
+Cached KDA state is BF16, decode history capacity is 4, and checkpoint retention
+leaf distance is 1. Servers use random startup seeds; the separate AgentX trace
+seed remains fixed at 42.
+Synthetic acceptance makes generated text suitable only for performance
+measurement. Configurations live in `configs/`.
 
 ## Results
 
-Concurrency 512. Output throughput is InferenceX's
+Recorded DWDP16 + DEP16 result at concurrency 512. Output throughput is InferenceX's
 `request_metrics.throughput.per_gpu.output_tput_tps` over 32 GPUs; in-window
 counts the output of requests that finished within the scored hour;
 interactivity is InferenceX's per-user output speed (1/ITL).
@@ -30,6 +41,8 @@ interactivity is InferenceX's per-user output speed (1/ITL).
 | ---: | ---: | --- | ---: |
 | 338.57 | 353.85 | 53.9 / 39.3 | 12.75 |
 
+The recorded results predate the client upgrade to `agentx-harness==1.0.14`.
+
 ## Pinned revisions
 
 | Component | Revision |
@@ -37,23 +50,21 @@ interactivity is InferenceX's per-user output speed (1/ITL).
 | TokenSpeed | measured at `bb58198f6` with #3854 |
 | Base image | `lightseekorg/tokenspeed-runner:cu130-torch-2.14.0-flashinfer-0.6.18` |
 | FlashInfer, SMG gateway, Mooncake, MLA | as pinned by TokenSpeed at that commit |
-| InferenceX | [SemiAnalysisAI/InferenceX](https://github.com/SemiAnalysisAI/InferenceX) `1f60c15b5aefe948b7fdc60898b439831413d299` |
-| AIPerf | [SemiAnalysisAI/aiperf](https://github.com/SemiAnalysisAI/aiperf) `89b21867872a5bbc4b0676bf5005c404da5e9f94` + `aiperf-smg-routing-key-source.patch` |
+| InferenceX | [SemiAnalysisAI/InferenceX](https://github.com/SemiAnalysisAI/InferenceX) `8a4399800362674881c466f5e3cd32218d3c9181` |
+| AgentX client | `agentx-harness==1.0.14` |
 | Model | `nvidia/Kimi-K3-NVFP4` `b2428a0b83a8b712ff2e1a8448a103d4175341f1` |
 | Draft model | `lightseekorg/kimi-k3-eagle3-mla` `4c48d2bb72134094340067e3012ebe0e822fac37` |
 | Trace | `semianalysisai/cc-traces-weka-062126` `23f152f6f0f9399a85901b89a6458def0ef16729` |
 
 ## Prepare
 
-Prepare and Run use one held allocation of at least eight four-GPU nodes.
-Request the GPUs explicitly, for example `salloc --nodes=8 --gpus-per-node=4
---exclusive`: job steps get GPUs only from the allocation's GPU request. Use
-shared, absolute paths without spaces, mounted at the same paths on every
-node.
+Use a held allocation with at least two four-GPU nodes for DCP8 or eight for
+PD. Run preparation in a compute container. Use shared, absolute paths without
+spaces for the repository, models, client and cache, mounted identically on
+all selected nodes.
 
-Run every Prepare step in one shell, in a container started from the
-TokenSpeed runner image on one node. Exiting the shell saves the container as
-the image every node runs:
+Run the preparation steps in one shell, then save the prepared container as
+the image used on every node:
 
 ```bash
 SHARED=/path/to/shared
@@ -90,37 +101,26 @@ the recipe runs as `python3 -m smg`.
 
 ### Client
 
-The client gets its own Python 3.11 environment, because its pinned packages
-conflict with the server's. The image has no uv; install it, and keep uv's
-Python under `CLIENT_ROOT` so the environment also works in later containers:
+Install the released harness in the container's existing Python environment.
+The pinned InferenceX checkout supplies native TokenSpeed reporting; no client
+venv or source patches are needed.
 
 ```bash
 CLIENT_ROOT=/path/to/shared/agentx-client
 mkdir -p "$CLIENT_ROOT"
 git clone https://github.com/SemiAnalysisAI/InferenceX.git "$CLIENT_ROOT/inferencex"
-git -C "$CLIENT_ROOT/inferencex" checkout 1f60c15b5aefe948b7fdc60898b439831413d299
-git clone https://github.com/SemiAnalysisAI/aiperf.git "$CLIENT_ROOT/aiperf"
-git -C "$CLIENT_ROOT/aiperf" checkout 89b21867872a5bbc4b0676bf5005c404da5e9f94
-git -C "$CLIENT_ROOT/aiperf" apply \
-  "$SOURCE_ROOT/test/agentic_benchmark/kimi_k3/tokenspeed_agentx/aiperf-smg-routing-key-source.patch"
-python3 -m pip install uv
-export UV_PYTHON_INSTALL_DIR="$CLIENT_ROOT/python" UV_CACHE_DIR="$CLIENT_ROOT/uv-cache"
-uv venv --python 3.11 --seed "$CLIENT_ROOT/venv"
-source "$CLIENT_ROOT/venv/bin/activate"
-python -m pip install -e "$CLIENT_ROOT/aiperf" \
-  'transformers==4.57.1' 'numpy>=1.24' 'pandas>=2.0' 'aiohttp>=3.10' \
-  'xlsxwriter>=3.2.1' 'tqdm>=4.66' 'datasets>=4.7' tiktoken matplotlib \
-  'huggingface_hub[cli]>=0.25' urllib3 requests
-python -m pip check
+git -C "$CLIENT_ROOT/inferencex" checkout 8a4399800362674881c466f5e3cd32218d3c9181
+python3 -m pip install 'agentx-harness==1.0.14'
+python3 -m pip install 'prometheus-client==0.26.0'
 ```
 
-The AIPerf patch adds `AIPERF_HTTP_X_SMG_ROUTING_KEY_SOURCE`, which selects
-the identity sent in the `X-SMG-Routing-Key` header; `agentx_client.sh` sends
-each request's branch correlation ID.
+AgentX 1.0.14 declares `prometheus-client~=0.23.1`, while current TokenSpeed
+requires `>=0.26,<0.27`. Retain 0.26.0 for TokenSpeed; `pip check` will report
+the AgentX metadata mismatch.
 
 ### Models and trace
 
-With the client environment active, which provides `hf`:
+In the same container, using the installed `hf` command:
 
 ```bash
 MODEL_CACHE=/path/to/shared/hf-cache/hub
@@ -148,54 +148,74 @@ Then exit the shell; pyxis saves the image to
 
 ## Run
 
-The first eight nodes of the allocation are used: prefill on the first four,
-decode on the last four. The first node is the head node; it also runs the
-gateway, the shared L2 owner and the client. Start the server from this
-directory and keep it in the foreground:
+From this directory, start one server deployment and keep it in the foreground:
 
 ```bash
+SERVER_SCRIPT=serve_dwdp16_dep16.sh # or serve_dcp8.sh
 SLURM_JOB_ID=YOUR_HELD_JOB_ID \
 CONTAINER_IMAGE=/path/to/shared/tokenspeed-agentx.sqsh CONTAINER_NAME=ts \
 CONTAINER_MOUNTS="/path/to/shared:/path/to/shared" \
 MODEL_PATH="$MODEL_PATH" TOKENIZER_PATH="$TOKENIZER_PATH" DRAFT_MODEL_PATH="$DRAFT_MODEL_PATH" \
-bash serve_dwdp16_dep16.sh
+bash "$SERVER_SCRIPT"
 ```
 
-It starts the shared L2 owner and its 16 providers, then the gateway, then
-decode and prefill, and prints the run directory once both roles serve. The
-first start compiles and autotunes kernels and takes much longer than later
-starts. `DISAGGREGATION_IB_DEVICE` overrides the KV-transfer NICs (default
-`mlx5_0,mlx5_1,mlx5_2,mlx5_3`). `DECODE_GPU_MEMORY_UTILIZATION` overrides the
-decode servers' 0.95. The shared L2 providers assume 144 cores and NIC pairs
-`mlx5_0,mlx5_1` and `mlx5_2,mlx5_3` per node; edit
-`configs/shared_l2_services.sh` for other nodes. Interrupting the script stops
-all of its steps. `CONTAINER_NAME` names a container kept on each node; pyxis
-reuses an existing container of that name as is and ignores
-`CONTAINER_IMAGE`, so use a new name after rebuilding the image.
+The launcher selects the required nodes from the held allocation, waits for
+readiness and a short chat request, then prints a run directory containing
+`endpoints.env`. That file supplies the deployment type, model, URL, topology
+selection and Host-cache capacity to the shared benchmark runner. Interrupting
+the server launcher stops only its own Slurm steps.
 
-From another shell, run the benchmark against it:
+The PD launcher also starts the shared L2 owner and 16 providers. Its
+`DISAGGREGATION_IB_DEVICE` override defaults to `mlx5_0,mlx5_1,mlx5_2,mlx5_3`;
+`DECODE_GPU_MEMORY_UTILIZATION` overrides the decode servers' 0.95. Provider
+byte budgets are set in `serve_dwdp16_dep16.sh`; provider CPU/NIC placement
+assumes 144 cores and two NIC pairs per node, in `configs/shared_l2_services.sh`.
+DCP8 does not launch shared-L2 services.
+
+`CONTAINER_NAME` identifies a persistent container. Pyxis reuses an existing
+container of that name and ignores `CONTAINER_IMAGE`, so use a new name after
+rebuilding the saved image.
+
+From another shell, run the same benchmark command for either deployment:
 
 ```bash
 SLURM_JOB_ID=YOUR_HELD_JOB_ID \
 CONTAINER_IMAGE=/path/to/shared/tokenspeed-agentx.sqsh CONTAINER_NAME=ts \
 CONTAINER_MOUNTS="/path/to/shared:/path/to/shared" \
-SERVE_DIR=outputs/serve_YYYYMMDD_HHMMSS CLIENT_ROOT="$CLIENT_ROOT" CLIENT_CACHE="$CLIENT_CACHE" \
+SERVE_DIR=/path/printed/by/server CLIENT_ROOT="$CLIENT_ROOT" CLIENT_CACHE="$CLIENT_CACHE" \
 bash bench_agentx.sh
 ```
 
-Edit `CONCURRENCIES` near the top of `bench_agentx.sh` to run other points;
-the default is 512. Before each point the engines must be idle; their GPU
-caches are flushed through the gateway and the shared L2 pool is emptied. Each
-point replays the full trace: ten warmup requests per lane (1800-second warmup
-grace period), a 3600-second scored window, then up to 900 seconds of drain.
+Edit the deployment's `CONCURRENCIES` list in `bench_agentx.sh` to change the
+sweep. `DURATION` and `WARMUP_REQUESTS_PER_LANE` are shared: defaults are a
+3,600-second scored window and ten warmup requests per lane. Both use the full
+trace, random seed 42, a 300-second inter-turn idle cap and a 1,800-second
+warmup grace period. A duration below 900 seconds enables the harness's unsafe
+smoke mode and is not a submission result.
+
+Before each point, the runner requires idle engines and flushes their Device
+and local Host caches. PD additionally empties the shared L2 pool. The same
+client then replays the workload and generates the native InferenceX report.
+The runner waits up to 1,800 seconds for engines to drain after each point;
+the client step has an 8,400-second outer timeout and eight CPU cores. These
+limits are configurable in `bench_agentx.sh`. The launcher installs no packages,
+and power collection is disabled.
 
 ## Outputs
 
-- `outputs/serve_<timestamp>/`: per-node engine and shared L2 logs,
-  `gateway.log` and `endpoints.env`.
-- `outputs/agentx_<timestamp>/c<N>/inferencex_result.json`: InferenceX report
-  for concurrency `N`; `aiperf_artifacts/` holds the native AIPerf exports and
-  `client-command.txt` the exact replay command.
+- `outputs/serve_*/`: server logs, readiness result and `endpoints.env`;
+  PD directories additionally contain gateway and shared-L2 logs.
+- `outputs/agentx_<timestamp>/c<N>/inferencex_result.json`: native InferenceX
+  report; `aiperf_artifacts/` contains the harness exports and
+  `client-command.txt` records the exact replay command.
 
-Normalize throughput by 32 GPUs. Reported output throughput includes requests
-still draining after the scored window.
+Throughput is normalized by the deployment's actual allocation: 32 GPUs for
+PD, eight for DCP8. Official output throughput includes response drain after
+the scored hour. P90 user TPS is `1000 / P90(full-response ITL in ms)`.
+
+Both deployments collect server metrics and report Device/Host cache hits through
+InferenceX's native TokenSpeed adapter. PD scrapes all four prefill nodes on port
+19090 and all four decode nodes on port 19091, with endpoint role labels for
+reporting. DCP8 scrapes its head node on port 8010. To compute request cache hits
+over scoring only, filter `profile_export.jsonl` to `metadata.benchmark_phase == "profiling"`
+and divide summed cache-read prompt tokens by summed prompt tokens.

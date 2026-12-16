@@ -65,7 +65,7 @@ Static expert placement requires attention TP 1.
 On this path (any transport but `deepep`, or MegaMoE), an EP size that does
 not divide the 896 routed experts takes redundant slots
 ([static expert placement](expert-placement.md#static-expert-placement-with-redundant-experts)),
-for example `--ep-num-redundant-experts 4 --ep-dispatch-algorithm static` at EP20.
+for example `--ep-num-redundant-experts 4` at EP20.
 
 Select the transport with `--all2all-backend`:
 

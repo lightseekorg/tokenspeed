@@ -2,7 +2,7 @@ tokenspeed-deepep==2.1.0.post20260810
 tokenspeed-deepgemm==2.9.4.post20261126
 tokenspeed-flashmla==1.0.0.post20260924
 tokenspeed-deepselect==1.0.0.post20260910
-tokenspeed-mla==2.0.13
+tokenspeed-mla==2.0.14
 tokenspeed-fast-hadamard-transform==1.1.0.post20260920
 tokenspeed-fa3==3.0.0.post20260810
 tokenspeed-fa4==4.0.0.post20260923
@@ -13,4 +13,4 @@ tokenspeed-mooncake==0.3.13.post20261119
 # resume). Bundles cu12/cu13 binaries; import-guarded so it's a no-op unless
 # --enable-memory-saver is set. See runtime/utils/torch_memory_saver_adapter.py.
 # 0.0.10 releases managed allocations when a CUDA MemPool dies outside its region.
-torch_memory_saver==0.0.10
+tokenspeed-torch-memory-saver==0.0.10.post20261122

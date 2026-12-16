@@ -6,8 +6,11 @@ fragment holds the -0.0 sentinel, then re-arms."""
 import cutlass
 import cutlass.cute as cute
 from cutlass import Uint32
-
-from .primitives import load_words, published, store_relaxed
+from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.common.primitives import (
+    load_words,
+    published,
+    store_relaxed,
+)
 
 SENTINEL = 0x80000000
 

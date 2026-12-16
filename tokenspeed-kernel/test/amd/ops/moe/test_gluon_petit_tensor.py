@@ -35,7 +35,6 @@ from lib.gemm.rocm.intrinsics import (
     lds_load_masked,
     lds_store_masked,
 )
-from lib.moe.rocm.mem.input_mxfp4_packed import PackedInputState
 from lib.moe.rocm.memory_ops import MakeBufferResource
 from lib.tal.tensor_ops import (
     atomic_add,
@@ -227,7 +226,7 @@ def _scale_load(source, out, Input: l.constexpr):
         lds_store_masked(shm + index, 0xDEADBEEF, index < Input.kShmStageWords * 2)
     l.barrier()
     resource = MakeBufferResource(source, Input.kGroupM * Input.kRowStride)
-    state = PackedInputState(resource, 0, Input.kGroupM, 0, 0)
+    state = Input.Initialize(resource, Input.kGroupM)
     Input.LoadScalesAsync(state, shm, tid // 64, tid % 64)
     amdgcn_s_waitcnt_barrier(0)
     for start in l.static_range(0, WORDS, THREADS):

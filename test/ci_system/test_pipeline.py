@@ -1381,6 +1381,42 @@ def test_scan_drops_tasks_whose_ignored_paths_cover_every_change(
 
 
 @pytest.mark.parametrize(
+    ("changed", "expected"),
+    [
+        ("python/tokenspeed/runtime/a.py\n", ["kernel", "other"]),
+        (
+            "python/tokenspeed/runtime/a.py\ntokenspeed-kernel/python/a.py\n",
+            ["bench", "kernel", "other"],
+        ),
+    ],
+)
+def test_post_submit_scan_drops_kernel_benchmarks_whose_ignored_paths_cover_every_change(
+    changed, expected, tmp_path, capsys, monkeypatch
+):
+    monkeypatch.delenv(pipeline.EXCLUDED_RUNNER_LABELS_ENV, raising=False)
+    monkeypatch.delenv(pipeline.B200_RUNNER_LABEL_ENV, raising=False)
+    root = tmp_path / "test/ci"
+    root.mkdir(parents=True)
+    ignored = "ignore_changes:\n  - python/tokenspeed\n  - test/runtime\n"
+    bench = _default_body("bench", ["b200-1gpu"], ignored)
+    bench = bench.replace("type: ut", "type: perf").replace(
+        "workflow_stage: unit-test", "workflow_stage: kernel-benchmark"
+    )
+    _write_task_yaml(root, "bench.yaml", bench + "perf:\n  command: true\n")
+    _write_task_yaml(
+        root, "kernel.yaml", _default_body("kernel", ["b200-1gpu"], ignored)
+    )
+    _write_task_yaml(root, "other.yaml", _default_body("other", ["b200-1gpu"]))
+    changed_file = tmp_path / "changed.txt"
+    changed_file.write_text(changed)
+    argv = ["scan", "--repo-root", str(tmp_path), "--trigger", "post-submit"]
+    argv += ["--changed-files", str(changed_file)]
+    assert pipeline.main(argv) == 0
+    matrix = json.loads(capsys.readouterr().out)
+    assert [entry["name"] for entry in matrix["include"]] == expected
+
+
+@pytest.mark.parametrize(
     ("trigger", "changed", "expected"),
     [
         (

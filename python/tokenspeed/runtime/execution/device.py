@@ -155,6 +155,7 @@ import json
 import os
 from collections import deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
@@ -214,6 +215,7 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.cache.peer import PeerGeometry
     from tokenspeed.runtime.cache.shared_l2.client import SharedL2ClientConfig
     from tokenspeed.runtime.configs.model_config import ModelConfig
+    from tokenspeed.runtime.engine.host_signal_emitter import HostSignalEmitter
     from tokenspeed.runtime.engine.scheduler_utils import SchedulerCacheGeometry
     from tokenspeed.runtime.execution.forward_reload import ForwardReloader
     from tokenspeed.runtime.execution.model_executor import ModelExecutor
@@ -326,6 +328,8 @@ class DeviceSpecs:
         multimodal_encoder_dtype: The vision tower's dtype, or None.
         spec_num_steps: Draft steps per verify, 0 without speculation.
         spec_num_tokens: Verify width, 0 without speculation.
+        replay_retirement_enabled: The backend can leave pending recurrent
+            replay that must be written back when the request exits.
         uses_eager_grammar: Grammar masks are filled inline by the forward
             (rather than by the capturable side-stream executor), which is
             what makes a grammar batch depend on the pending commit.
@@ -370,6 +374,7 @@ class DeviceSpecs:
     multimodal_encoder_dtype: Any
     spec_num_steps: int
     spec_num_tokens: int
+    replay_retirement_enabled: bool
     uses_eager_grammar: bool
     supports_disaggregation: bool
     requires_forward_coordination: bool
@@ -476,6 +481,7 @@ class DeviceHandle:
     """
 
     _additional_discard_reload_types: tuple[type, ...] = ()
+    _signal_emitter: HostSignalEmitter | None = None
 
     def __init__(
         self,
@@ -509,6 +515,7 @@ class DeviceHandle:
         self._rebuild_peer_geometry = rebuild_peer_geometry
         # Private by convention AND by absence: nothing below returns it.
         self._executor = executor
+        self._signal_emitter: HostSignalEmitter | None = None
         # State commit fences (``ExecutionPlan.state_commit_fence``): each
         # one's ACK waits on an event behind its plan's retraction commits.
         # Its own queue, as the fence needs no Host cache.
@@ -570,6 +577,30 @@ class DeviceHandle:
         event.record(self._executor.execution_stream)
         return event
 
+    def attach_signal_poller(self, handle: Any) -> HostSignalEmitter | None:
+        """Create and bind a ``HostSignalEmitter`` on CUDA/NPU devices.
+
+        Binds the device sequence table via ``kv_persistent_region()`` so
+        weights-only sleep keeps L2 cache signals mapped while full sleep backs
+        it up and unmaps it without mixing with discardable KV/weight pools or
+        pinning an ordinary allocator segment.
+        """
+        if self._forward_device.type not in ("cuda", "npu"):
+            return None
+        from tokenspeed.runtime.cache.l2.executor import HostCacheExecutor
+        from tokenspeed.runtime.engine.host_signal_emitter import HostSignalEmitter
+
+        emitter = HostSignalEmitter(
+            handle,
+            self._forward_device,
+            memory_saver_adapter=self._executor.memory_saver_adapter,
+            probe_streams=(self._executor.execution_stream,),
+        )
+        self._signal_emitter = emitter
+        if isinstance(self._l2, HostCacheExecutor):
+            self._l2.set_signal_emitter(emitter)
+        return emitter
+
     def retire_replay(self, retirement_id: int, slots: Sequence[int]) -> None:
         """Materialize old slots after settling drafting, ahead of their reuse."""
         event = None
@@ -584,6 +615,17 @@ class DeviceHandle:
                 event = executor.device_module.Event()
                 event.record(executor.execution_stream)
             executor.default_stream.wait_event(event)
+        if self._signal_emitter is not None:
+            completed = self._signal_emitter.completed_replay_retirement()
+            while (
+                self._replay_retirements and self._replay_retirements[0][1] <= completed
+            ):
+                self._replay_retirements.popleft()
+            self._signal_emitter.emit_replay_retirement(
+                retirement_id,
+                stream=self._executor.execution_stream if slots else None,
+                immediate=not bool(slots),
+            )
         self._replay_retirements.append((event, retirement_id, staged_slots))
 
     def execute(
@@ -728,11 +770,23 @@ class DeviceHandle:
             # A peer reads from outside the streams: the scheduler lets it pin
             # the endpoints these retractions published once every replica
             # member acknowledges the commit enqueued above.
-            committed = executor.device_module.Event()
-            committed.record(executor.execution_stream)
-            done = Cache.StateCommitDoneEvent()
-            done.op_id = fence
-            self._state_commits.push(committed, done)
+            if self._signal_emitter is not None and self._signal_emitter.cache_lanes:
+                from tokenspeed.runtime.engine.host_signal_emitter import (
+                    LANE_STATE_COMMIT,
+                )
+
+                self._signal_emitter.emit_cache_op(
+                    LANE_STATE_COMMIT,
+                    "StateCommitDoneEvent",
+                    [int(fence)],
+                    stream=executor.execution_stream,
+                )
+            else:
+                committed = executor.device_module.Event()
+                committed.record(executor.execution_stream)
+                done = Cache.StateCommitDoneEvent()
+                done.op_id = fence
+                self._state_commits.push(committed, done)
         if l2 is not None and cache_ops:
             # Ahead of the zeroing: a stream-ordered store's sources may be
             # this very plan's pages_to_zero, and its fence lands on the
@@ -1050,14 +1104,29 @@ class DeviceHandle:
         """Quiesce everything that can touch the KV arena before it is unmapped.
 
         The arena's own copy streams (sparse KV offload) and the device are
-        synchronized, then the arena is deregistered from the PD transfer
-        engine: a registration pins the physical pages the release frees.
+        synchronized, transient offload step tensors are dropped, then the
+        arena is deregistered from the PD transfer engine: a registration pins
+        the physical pages the release frees.
         """
         self.settle()
-        self._executor.token_to_kv_pool.arena.synchronize()
+        arena = self._executor.token_to_kv_pool.arena
+        prepare_release = getattr(arena, "prepare_release", None)
+        if prepare_release is not None:
+            prepare_release()
+        else:
+            arena.synchronize()
+            offload = getattr(arena, "offload", None)
+            if offload is not None:
+                offload.clear_step_state()
+        attn_backend = getattr(self._executor, "attn_backend", None)
+        if attn_backend is not None and hasattr(attn_backend, "prepare_kv_release"):
+            attn_backend.prepare_kv_release()
         self._executor.device_module.synchronize()
         if self._kv_transfer is not None:
             self._kv_transfer.release_cache_registration()
+        release_host = getattr(arena, "release_host_storage", None)
+        if release_host is not None:
+            release_host(synchronized=True)
         if self._weight_memory is not None:
             self._weight_memory.mark_kv_released()
 
@@ -1068,31 +1137,58 @@ class DeviceHandle:
         self.synchronize()
         return self._rebuild_peer_geometry(weight_version)
 
-    def before_kv_resume(self) -> None:
-        """Keep KV unmapped while discarded or partially updated weights are invalid."""
+    def before_kv_resume(self) -> set[str]:
+        """Validate weight state and restore released Host KV before GPU remap."""
         if self._weight_memory is not None:
             self._weight_memory.before_kv_resume()
+        pool = getattr(self._executor, "token_to_kv_pool", None)
+        arena = getattr(pool, "arena", None) if pool is not None else None
+        restore_host = getattr(arena, "restore_host_storage", None)
+        if restore_host is not None:
+            return set(restore_host() or ())
+        return set()
+
+    def rollback_kv_resume_host(self) -> None:
+        """Release Host KV restored in before_kv_resume if GPU remap fails."""
+        pool = getattr(self._executor, "token_to_kv_pool", None)
+        arena = getattr(pool, "arena", None) if pool is not None else None
+        release_host = getattr(arena, "release_host_storage", None)
+        if release_host is not None:
+            release_host(synchronized=True)
+
+    def _weight_models(self) -> list:
+        models = [self._executor.model_runner.model]
+        draft_runner = self._executor.draft_model_runner
+        if draft_runner is not None:
+            models.append(draft_runner.model)
+        return models
 
     def _peer_weight_controllers(self) -> list:
         from tokenspeed.runtime.layers.moe.peer_weights import (
             peer_weights_controller_for,
         )
 
-        models = [self._executor.model_runner.model]
-        draft_runner = self._executor.draft_model_runner
-        if draft_runner is not None:
-            models.append(draft_runner.model)
         controllers = []
-        for model in models:
+        for model in self._weight_models():
             controller = peer_weights_controller_for(model)
             if controller is not None:
                 controllers.append(controller)
         return controllers
 
+    def _external_weight_controllers(self) -> list:
+        from tokenspeed.runtime.layers.moe.expert import MoELayer
+
+        controllers = self._peer_weight_controllers()
+        for model in self._weight_models():
+            for layer in model.modules():
+                if isinstance(layer, MoELayer) and layer.weight_storage is not None:
+                    controllers.append(layer.weight_storage)
+        return controllers
+
     def release_weights(self, adapter) -> None:
         """Discard or back up weights only after device and KV work drained."""
         self.synchronize()
-        controllers = self._peer_weight_controllers()
+        controllers = self._external_weight_controllers()
         backup = (
             self._weight_memory is None or self._weight_memory.policy == "cpu_backup"
         )
@@ -1109,7 +1205,7 @@ class DeviceHandle:
 
     def resume_weights(self, adapter) -> None:
         """Remap storage and restore constants; discarded parameters stay invalid."""
-        controllers = self._peer_weight_controllers()
+        controllers = self._external_weight_controllers()
         backup = (
             self._weight_memory is None or self._weight_memory.policy == "cpu_backup"
         )
@@ -1124,17 +1220,33 @@ class DeviceHandle:
         else:
             self._weight_memory.resume(operation)
 
-    def _restore_kv_contents(self) -> None:
-        self._executor.token_to_kv_pool.clear_kv_buffers()
+    def _restore_kv_contents(
+        self,
+        *,
+        freshly_restored_host_regions: AbstractSet[str] = frozenset(),
+    ) -> None:
+        if freshly_restored_host_regions:
+            self._executor.token_to_kv_pool.clear_kv_buffers(
+                freshly_restored_host_regions=freshly_restored_host_regions
+            )
+        else:
+            self._executor.token_to_kv_pool.clear_kv_buffers()
 
-    def finish_kv_resume(self, *, synchronize_before_registration: bool) -> None:
+    def finish_kv_resume(
+        self,
+        *,
+        synchronize_before_registration: bool,
+        freshly_restored_host_regions: AbstractSet[str] = frozenset(),
+    ) -> None:
         """Repair the KV arena after a memory-saver wake re-maps its storage.
 
         The target and draft share an arena. Restore its contents before
         registering the new physical pages with the PD transfer engine.
         """
         self.settle()
-        self._restore_kv_contents()
+        self._restore_kv_contents(
+            freshly_restored_host_regions=freshly_restored_host_regions
+        )
         if self._kv_transfer is not None:
             if synchronize_before_registration:
                 # NPU transfer registration can expose pages without ordering
@@ -1391,6 +1503,11 @@ class DeviceHandle:
             UpdateWeightsFromDistributedReqInput,
             UpdateWeightsFromMooncakeReqInput,
         )
+        from tokenspeed.runtime.execution.model_update import MODEL_UPDATER_REQUIRED
+        from tokenspeed.runtime.models.base.weight_update import (
+            complete_weight_update_names,
+            weight_update_causal_lms,
+        )
 
         if type(req) not in (
             UpdateWeightFromDiskReqInput,
@@ -1413,9 +1530,35 @@ class DeviceHandle:
                     "Peer expert weights are immutable for this model; "
                     "restart to change the checkpoint",
                 )
+        if (
+            type(req) is UpdateWeightsFromMooncakeReqInput
+            and self._executor.model_runner.model_update is None
+        ):
+            return False, MODEL_UPDATER_REQUIRED
+        models = (
+            self._mooncake_update_models()
+            if type(req) is UpdateWeightsFromMooncakeReqInput
+            else [self._executor.model_runner.model]
+        )
+        for model in models:
+            for causal_lm in weight_update_causal_lms(model):
+                reason = causal_lm.weight_update_rejection(
+                    distributed=type(req) is UpdateWeightsFromDistributedReqInput
+                )
+                if reason is not None:
+                    return False, reason
         state = self._weight_memory
         if state is None:
             return True, "ready for weight update"
+        if (
+            type(req) is UpdateWeightFromDiskReqInput
+            and self._rebuild_peer_geometry is not None
+            and self._executor.model_runner.server_args.model_update_config is not None
+        ):
+            return (
+                False,
+                "Remappable peers configured with Model Updater require a WeightStore load",
+            )
         if (
             state.policy == "discard"
             and type(req) is not UpdateWeightsFromMooncakeReqInput
@@ -1424,7 +1567,18 @@ class DeviceHandle:
             return False, "Discard policy requires a complete Model Updater SDK update"
         try:
             state.check_update()
-        except RuntimeError as exc:
+            if type(req) is UpdateWeightFromDiskReqInput:
+                self._executor.model_runner.check_disk_reloadable(req.model_path)
+            if (
+                state.policy == "cpu_backup"
+                and self._rebuild_peer_geometry is not None
+                and type(req) is not UpdateWeightsFromDistributedReqInput
+            ):
+                # Peer identity can advance only after a complete replacement.
+                # Refuse an unsupported model while the old weights and KV are valid.
+                for model in models:
+                    complete_weight_update_names(model)
+        except Exception as exc:
             return False, str(exc)
         return True, "ready for weight update"
 
@@ -1542,6 +1696,13 @@ class DeviceHandle:
         """Apply the replica-wide result before KV wake or another forward."""
         if self._weight_memory is not None:
             self._weight_memory.commit_update(success)
+        if success and self._rebuild_peer_geometry is not None:
+            runner = self._executor.model_runner
+            if runner.server_args.model_update_config is not None:
+                runner.peer_checkpoint_id = None
+            else:
+                # Enter the forward group only after the Host agreed the load succeeded.
+                runner.agree_peer_checkpoint_id()
 
     def _mooncake_update_models(self) -> list:
         """The modules a Mooncake update streams into, target first.
@@ -2030,6 +2191,7 @@ def build_device_side(
         prepare_word_max,
         reserve_quantized_allreduce,
     )
+    from tokenspeed.runtime.distributed.utils import in_kernel_wait_timeout_ns
     from tokenspeed.runtime.engine.scheduler_utils import log_gpu_memory_summary
     from tokenspeed.runtime.execution.distributed_initializer import (
         DistributedConfig,
@@ -2054,11 +2216,14 @@ def build_device_side(
     from tokenspeed.runtime.layers.attention.dcp.comm import (
         gather_group_value_weight,
         prepare_decode_exchange,
+        reserve_decode_exchange,
+        streams_group_value_projection,
         takes_group_value_weight,
     )
     from tokenspeed.runtime.layers.attention.registry import (
         create_attn_components,
     )
+    from tokenspeed.runtime.layers.logits_processor import prepare_logits_exchanges
     from tokenspeed.runtime.models.deepseek_v41_engram import RowShardedEngramEmbedding
     from tokenspeed.runtime.models.glm5 import GlmDsaSparseAttentionMixin
     from tokenspeed.runtime.sampling.backends.base import (
@@ -2095,18 +2260,47 @@ def build_device_side(
         quantized_allreduce_widths.add(model_config.hidden_size)
         if draft_model_config is not None:
             quantized_allreduce_widths.add(draft_model_config.hidden_size)
+    # The KVP decode's DSA attentions (target and draft), and the most bytes
+    # one of their exchanges lends per rank.
+    kvp_group = tuple(server_args.mapping.attn.kvp_group)
+    dsa_attentions = (
+        [
+            module
+            for runner in (target, draft)
+            if runner is not None
+            for module in runner.model.modules()
+            if isinstance(module, GlmDsaSparseAttentionMixin)
+        ]
+        if server_args.mapping.attn.has_kvp
+        else []
+    )
+    kvp_pull_bytes = max(
+        (
+            attention.kvp_decode_exchange_bytes(max_batch_size * decode_input_tokens)
+            for attention in dsa_attentions
+        ),
+        default=0,
+    )
     with startup_phase("communication.prepare"):
-        # The quantized fused all-reduce's mailboxes join the Iris heap,
-        # which the preparations below create.
+        # The quantized fused all-reduce's mailboxes and the KVP decode's
+        # lent exchange join the Iris heap, which the preparations below create.
         for hidden_size in sorted(quantized_allreduce_widths):
             reserve_quantized_allreduce(
                 server_args.mapping.attn.tp_group,
                 hidden_size,
                 max_forward_tokens,
             )
+        if server_args.mapping.attn.has_kvp:
+            reserve_decode_exchange(kvp_group, pull_bytes=kvp_pull_bytes)
         target.prepare_communication_runtime(max_forward_tokens)
         if draft is not None:
             draft.prepare_communication_runtime(max_forward_tokens)
+        # Persistent head exchange buffers must reduce the KV allocation budget.
+        for runner in (target, draft):
+            if runner is not None:
+                prepare_logits_exchanges(
+                    runner.model, max_tokens=max_batch_size * decode_input_tokens
+                )
         prepare_prefix_history_transport(
             server_args,
             model_config,
@@ -2114,13 +2308,6 @@ def build_device_side(
             torch.device(server_args.device, gpu_id),
         )
         if server_args.mapping.attn.has_kvp:
-            dsa_attentions = [
-                module
-                for runner in (target, draft)
-                if runner is not None
-                for module in runner.model.modules()
-                if isinstance(module, GlmDsaSparseAttentionMixin)
-            ]
             value_attentions = []
             for attention in dsa_attentions:
                 weight = attention.owned_decode_value_weight()
@@ -2129,7 +2316,6 @@ def build_device_side(
             value_heads = {
                 attention.num_local_heads for attention, _ in value_attentions
             }
-            kvp_group = tuple(server_args.mapping.attn.kvp_group)
             prepare_decode_exchange(
                 kvp_group,
                 (
@@ -2141,12 +2327,24 @@ def build_device_side(
                 decode_rows=max_batch_size * decode_input_tokens,
                 # The DSA attentions' owned decode top-k gathers float words.
                 float_words=bool(dsa_attentions),
+                pull_bytes=kvp_pull_bytes,
+                score_pull_bytes=max(
+                    (
+                        attention.kvp_score_pull_bytes(
+                            max_batch_size * decode_input_tokens
+                        )
+                        for attention in dsa_attentions
+                    ),
+                    default=0,
+                ),
             )
             if takes_group_value_weight(kvp_group):
+                streams = streams_group_value_projection(kvp_group)
                 for attention, weight in value_attentions:
                     attention.group_value_weight = gather_group_value_weight(
                         weight, kvp_group, None
                     )
+                    attention.group_value_streams = streams
         # Large startup batches can select RCCL while a later prefix hit selects
         # Iris. Prepare that small-batch route before the serving sync guard.
         groups = server_args.mapping.all_reduce_groups
@@ -2184,19 +2382,13 @@ def build_device_side(
                 ),
                 decode_input_tokens,
             )
-            timeout_s = (
-                server_args.distributed_timeout_seconds
-                if server_args.distributed_timeout_seconds is not None
-                else DistributedConfig.distributed_timeout_seconds
-            )
             pack_bytes = 4 * words
             # The capacity is a whole number of 16-byte LL units.
             cap_bytes = -(-pack_bytes // 16) * 16
             one_hop = prepare_broadcast(
                 server_args.mapping.attn.tp_group,
                 cap_bytes,
-                # In-kernel waits end before the process groups' timeout.
-                int((timeout_s - 30 if timeout_s >= 90 else timeout_s / 2) * 1e9),
+                in_kernel_wait_timeout_ns(server_args.distributed_timeout_seconds),
                 backend=None,
             )
             if global_rank == server_args.mapping.attn.tp_group[0]:
@@ -2596,21 +2788,33 @@ def build_device_side(
         from tokenspeed.runtime.pd.cache_protocol import CacheTransferContract
 
         state_abi = attention.peer_state_abi
+        model_namespace = server_args.served_model_name
         if server_args.enable_memory_saver:
-            if not state_abi:
-                raise ValueError(
-                    "Peer memory saver requires a versioned cache state ABI"
-                )
-            # Dynamic peers require positive retirement evidence from both
-            # ends. Static peers can release early or use an expiry bound.
-            state_abi = {**state_abi, "requires_explicit_peer_read_retirement": True}
+            from tokenspeed.runtime.cache.peer import remappable_peer_state_abi
+
+            model_namespace = model_namespace or server_args.model
+            state_abi = remappable_peer_state_abi(
+                state_abi,
+                ordinary_layout=(
+                    peer_deployment_id if attention.ordinary_target_only else None
+                ),
+                target_config=model_config.hf_config,
+                draft_config=(
+                    draft_model_config.hf_config
+                    if draft_model_config is not None
+                    else None
+                ),
+            )
 
         def identity_for_version(version: str) -> bytes:
+            abi = state_abi
+            if target.peer_checkpoint_id is not None:
+                abi = {**abi, "target_checkpoint": target.peer_checkpoint_id}
             return peer_semantic_id(
-                server_args.served_model_name,
+                model_namespace,
                 model_config.revision,
                 version,
-                state_abi,
+                abi,
                 paired_weights=draft_model_config is not None,
             )
 
@@ -2637,8 +2841,23 @@ def build_device_side(
             ]
             semantic_id = hashlib.sha256(json.dumps(identity).encode()).digest()
             schema = CacheTransferSchema()
+        peer_specs = tuple(arena.cache_group_specs)
+        if (
+            server_args.enable_memory_saver
+            and server_args.disaggregation_mode == "null"
+        ):
+            from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
+                apply_pd_transfer_policies,
+            )
+
+            peer_specs = tuple(
+                default if spec.transfer_policy is None else spec
+                for spec, default in zip(
+                    peer_specs, apply_pd_transfer_policies(peer_specs)
+                )
+            )
         transfer_contract = CacheTransferContract(
-            arena.plan, tuple(arena.cache_group_specs), schema
+            arena.plan, peer_specs, schema
         ).to_wire_bytes()
 
         def describe_peer_geometry(digest: bytes) -> PeerGeometry:
@@ -2700,6 +2919,7 @@ def build_device_side(
         multimodal_encoder_dtype=target.multimodal_encoder_dtype,
         spec_num_steps=spec_num_steps,
         spec_num_tokens=spec_num_tokens,
+        replay_retirement_enabled=executor.attn_backend.replay_retirement_enabled(),
         uses_eager_grammar=executor.eager_grammar_buffers is not None,
         supports_disaggregation=views.token_to_kv_pool.arena.supports_disaggregation,
         requires_forward_coordination=server_args.mapping.requires_forward_coordination,

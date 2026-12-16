@@ -69,7 +69,7 @@ import math
 import os
 import tempfile
 import time
-from typing import Iterator
+from typing import Callable, Iterable, Iterator, Sequence
 
 import torch
 
@@ -80,12 +80,78 @@ __all__ = [
     "hipblaslt_file_sections",
     "hipblaslt_online_tuning",
     "load_hipblaslt_tuned_solutions",
+    "on_hipblaslt_replay_change",
+    "replays_hipblaslt_tuned_solution",
     "tune_hipblaslt_solutions",
 ]
 
 logger = logging.getLogger(__name__)
 
 TUNED_CONFIG_DIR = os.path.join(os.path.dirname(os.path.realpath(__file__)), "configs")
+
+# (op, params) of each GEMM whose tuned solution this process replays: the
+# loaded section's rows and the online-tuned GEMMs, except those whose
+# solution is TunableOp's "Default".
+_replayed: frozenset[tuple[str, str]] = frozenset()
+_replay_listeners: list[Callable[[], None]] = []
+
+
+def replays_hipblaslt_tuned_solution(op: str, params: str) -> bool:
+    """Whether this process replays a tuned solution for a GEMM.
+
+    Args:
+        op: TunableOp signature of the GEMM, such as
+            ``GemmTunableOp_BFloat16_TN``.
+        params: Its shape and layout, such as
+            ``tn_34816_12_5120_ld_5120_5120_34816``.
+
+    Returns:
+        True when ``load_hipblaslt_tuned_solutions`` loaded a section that
+        lists the GEMM, or ``hipblaslt_online_tuning`` tuned it, with a
+        solution other than ``Default`` (the untuned default solution).
+    """
+    return (op, params) in _replayed
+
+
+def on_hipblaslt_replay_change(callback: Callable[[], None]) -> None:
+    """Call ``callback`` whenever the set of replayed GEMMs changes.
+
+    For caches of choices made with ``replays_hipblaslt_tuned_solution``,
+    such as a kernel selection cache to clear.
+
+    Args:
+        callback: Called with no arguments after each change.
+    """
+    _replay_listeners.append(callback)
+
+
+def _set_replayed(gemms: frozenset[tuple[str, str]]) -> None:
+    global _replayed
+    if gemms == _replayed:
+        return
+    _replayed = gemms
+    for callback in _replay_listeners:
+        callback()
+
+
+def _add_replayed(results: Iterable[Sequence[str]]) -> None:
+    # (op, params, solution, ...) TunableOp results or file rows. TunableOp
+    # records "Default" when no candidate beat the default solution; the GEMM
+    # then runs it, untuned, so it is not counted as replayed.
+    _set_replayed(
+        _replayed
+        | frozenset(
+            (op, params)
+            for op, params, solution, *_ in results
+            if solution != "Default"
+        )
+    )
+
+
+def _disable_tunable() -> None:
+    # Off, TunableOp replays nothing: every GEMM takes the default solution.
+    torch.cuda.tunable.enable(False)
+    _set_replayed(frozenset())
 
 
 def hipblaslt_file_sections(path: str) -> list[tuple[dict[str, str], list[str]]]:
@@ -268,7 +334,7 @@ def load_hipblaslt_tuned_solutions(path: str | None = None) -> bool:
         sections = hipblaslt_file_sections(path)
     except OSError as e:
         logger.warning(f"Ignoring tuned BLAS solutions {path}: {e}")
-        tunable.enable(False)
+        _disable_tunable()
         return False
     rows = next((rows for stamp, rows in sections if stamp == current), None)
     if rows is None:
@@ -278,15 +344,16 @@ def load_hipblaslt_tuned_solutions(path: str | None = None) -> bool:
             f"the running stack (per section, file vs running: {mismatches}); "
             "GEMMs use default solutions"
         )
-        tunable.enable(False)
+        _disable_tunable()
         return False
     if not _read_section(current, rows):
         logger.warning(
             f"Could not load tuned BLAS solutions {path}; GEMMs use default "
             "solutions"
         )
-        tunable.enable(False)
+        _disable_tunable()
         return False
+    _add_replayed(row.split(",") for row in rows)
     logger.info(
         f"Loaded {len(tunable.get_results())} tuned BLAS solutions (TunableOp) "
         f"from {path}"
@@ -336,6 +403,7 @@ def hipblaslt_online_tuning(cold_bytes: int = 512 * 2**20) -> Iterator[None]:
         torch.cuda.synchronize()
         tunable.tuning_enable(False)
         tunable.set_rotating_buffer_size(rotating_mb)
+        _add_replayed(tunable.get_results())
         logger.info(
             f"Tuned {len(tunable.get_results()) - loaded} BLAS solutions "
             f"(TunableOp) online in {time.perf_counter() - tic:.1f}s"
@@ -395,17 +463,17 @@ def tune_hipblaslt_solutions(
         try:
             sections = hipblaslt_file_sections(path)
         except OSError as e:
-            tunable.enable(False)
+            _disable_tunable()
             raise ValueError(f"Could not read tuned BLAS solutions {path}") from e
     for stamp, section_rows in sections:
         if stamp.get("GCN_ARCH_NAME") != current["GCN_ARCH_NAME"]:
-            tunable.enable(False)
+            _disable_tunable()
             raise ValueError(
                 f"{path} has a section for another architecture (file "
                 f"{stamp}, running {current}); pass another path"
             )
         if stamp == current and not _read_section(stamp, section_rows):
-            tunable.enable(False)
+            _disable_tunable()
             raise ValueError(f"Could not read tuned BLAS solutions {path}")
     tunable.tuning_enable(True)
     for n, k in shapes:
@@ -414,7 +482,7 @@ def tune_hipblaslt_solutions(
             x = torch.randn(m, k, device="cuda", dtype=dtype)
             torch.mm(x, weight.t())
     torch.cuda.synchronize()
-    tunable.enable(False)
+    _disable_tunable()
     results = [
         f"{op},{params},{solution},{ms}"
         for op, params, solution, ms in tunable.get_results()

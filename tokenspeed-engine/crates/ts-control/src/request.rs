@@ -373,6 +373,10 @@ pub struct RequestState {
     pub(crate) request_timing: crate::request_timing::RequestTimingState,
     /// First PD lifecycle timestamps, retained until request release on every PD rank.
     pub(crate) pd_timings: Option<Box<crate::request_stats::PdTimings>>,
+    /// One-shot pure prefill execution timing: stamped on first prefill
+    /// dispatch, recorded once on final prompt chunk commit, and never
+    /// re-armed on later decode or retraction-replay batches.
+    pub(crate) prefill_execution: PrefillExecutionTiming,
     /// The matcher of its grammar, once compiled.
     pub grammar: Option<RequestGrammar>,
 
@@ -383,6 +387,15 @@ pub struct RequestState {
     pub send_token_offset: usize,
     /// The final output was sent.
     pub finished_output: bool,
+}
+
+/// One-shot timing state for a request's pure prefill execution latency.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) enum PrefillExecutionTiming {
+    #[default]
+    Pending,
+    Started(std::time::Instant),
+    Recorded,
 }
 
 /// A request's grammar matcher, shared with the data plane by `handle`.
@@ -459,6 +472,7 @@ impl RequestState {
             timings: None,
             request_timing: crate::request_timing::RequestTimingState::default(),
             pd_timings: None,
+            prefill_execution: PrefillExecutionTiming::Pending,
             grammar: None,
             admission: 0,
             send_token_offset: 0,
@@ -665,23 +679,28 @@ impl RequestState {
         }
     }
 
+    /// The token interval for a streaming request, including the server default.
+    pub(crate) fn streaming_interval(&self, default_stream_interval: i64) -> Option<i64> {
+        self.stream.then(|| {
+            self.stream_interval
+                .unwrap_or(default_stream_interval)
+                .max(1)
+        })
+    }
+
     /// Whether this step's output is due to the frontend.
     pub fn output_due(&self, default_stream_interval: i64) -> bool {
         if self.finished() {
             return !self.finished_output;
         }
-        if self.stream {
-            // An interval below one means every step.
-            let interval = self
-                .stream_interval
-                .unwrap_or(default_stream_interval)
-                .max(1) as usize;
+        if let Some(interval) = self.streaming_interval(default_stream_interval) {
             // Send the first step's tokens at once, then whenever at least
             // `interval` tokens are unsent. A speculative step appends several
             // tokens, so the output length can step over any given value;
             // counting unsent tokens doesn't depend on hitting an exact length.
             let unsent = self.output_ids.len().saturating_sub(self.send_token_offset);
-            interval == 1 || (unsent > 0 && (self.send_token_offset == 0 || unsent >= interval))
+            interval == 1
+                || (unsent > 0 && (self.send_token_offset == 0 || unsent >= interval as usize))
         } else {
             let generated = self.output_ids.len() as i64;
             generated == 1 || generated % FORCED_STREAM_INTERVAL == 0

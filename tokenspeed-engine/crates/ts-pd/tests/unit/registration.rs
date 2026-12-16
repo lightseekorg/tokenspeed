@@ -69,13 +69,11 @@ fn shared(native: &NativeLibrary) -> Shared {
         },
         state: Mutex::new(State::default()),
         status_rank: 0,
-        failed_session_ttl: Duration::from_secs(30),
         metrics: None,
         layerwise: None,
         deferred: false,
         interval_fields: vec![],
         metadata_ready: Condvar::new(),
-        unsafe_retirement_timeout: None,
     }
 }
 
@@ -120,6 +118,46 @@ fn identical_registration_remains_idempotent() {
     register(&peer, "cache-a", "127.0.0.1:41001", 42001);
     register(&peer, "cache-a", "127.0.0.1:41001", 42001);
     assert_eq!(preallocate(&peer, "cache-a", 1), Ok(()));
+}
+
+#[test]
+fn local_sender_replacement_errors_leave_the_decode_route_available() {
+    let native = NativeLibrary::new();
+    let mut peer = shared(&native);
+    let session = "127.0.0.1:41001";
+    register(&peer, "old", session, 42001);
+    preallocate(&peer, "old", 7).unwrap();
+    let old = peer.state().registrations["old"].clone();
+    peer.write_copies(7, &old, &[]).unwrap();
+    register(&peer, "new", session, 42002);
+    preallocate(&peer, "new", 8).unwrap();
+    let new = peer.state().registrations["new"].clone();
+    let destinations = peer.state().destinations[&8].clone();
+
+    let mut engines = Vec::new();
+    while let Ok(engine) =
+        ts_mooncake::Engine::start(peer.transport.library.clone(), "local", "rdma", "")
+    {
+        engines.push(engine);
+    }
+    assert!(peer
+        .write_copies(8, &new, &[])
+        .unwrap_err()
+        .contains("did not start"));
+    assert!(peer.live_registrations(&destinations).is_ok());
+    drop(engines);
+
+    // The fixture supports eight regions per engine. A local failure to
+    // register the replacement sender's source must also leave D available.
+    Arc::get_mut(&mut peer.transport).unwrap().regions =
+        (0..9).map(|i| (0x1000 + i * 8, 8)).collect();
+    assert!(peer
+        .write_copies(8, &new, &[])
+        .unwrap_err()
+        .contains("registering"));
+    assert!(peer.live_registrations(&destinations).is_ok());
+    Arc::get_mut(&mut peer.transport).unwrap().regions.clear();
+    peer.write_copies(8, &new, &[]).unwrap();
 }
 
 #[test]
@@ -792,4 +830,58 @@ fn an_identical_registration_is_acknowledged_while_its_cache_is_written() {
     native.release_writes();
     writer.join().unwrap().unwrap();
     assert_eq!(*destination, *source);
+}
+
+#[test]
+fn a_room_writes_every_destination_at_once() {
+    let native = NativeLibrary::new();
+    let peer = Arc::new(shared(&native));
+    let source = Arc::new(vec![73u8; 32]);
+    peer.transport
+        .engine()
+        .register(source.as_ptr() as usize, source.len())
+        .unwrap();
+    // Two decode ranks of one room, as a TP1 prefill rank writes a TP2
+    // decode node: the same blocks to each.
+    let mut destinations = Vec::new();
+    let mut receivers = Vec::new();
+    for (cache, port) in [("cache-a", 42001), ("cache-b", 42002)] {
+        let destination = Arc::new(vec![0u8; 32]);
+        let receiver =
+            ts_mooncake::Engine::start(peer.transport.library.clone(), "127.0.0.1", "rdma", "")
+                .unwrap();
+        receiver
+            .register(destination.as_ptr() as usize, destination.len())
+            .unwrap();
+        let session = receiver.session_id();
+        register(&peer, cache, session, port);
+        let registration = peer
+            .plan_registration(&registration(cache, session, port))
+            .unwrap();
+        let copies = vec![Copy::Spans {
+            sources: vec![source.as_ptr() as u64],
+            destinations: vec![destination.as_ptr() as u64],
+            lengths: vec![32],
+        }];
+        destinations.push(destination);
+        receivers.push((receiver, (registration, copies)));
+    }
+    // The room is live: its first destination pre-allocated.
+    preallocate(&peer, "cache-a", 1).unwrap();
+    let prepared: Vec<_> = receivers
+        .iter()
+        .map(|(_, prepared)| prepared.clone())
+        .collect();
+    // The first write does not return: the second is under way meanwhile.
+    native.block_writes();
+    let writer = {
+        let peer = peer.clone();
+        thread::spawn(move || peer.write_destinations(1, &prepared))
+    };
+    assert!(native.wait_writes_entered(2, Duration::from_secs(2)));
+    native.release_writes();
+    writer.join().unwrap().unwrap();
+    for destination in &destinations {
+        assert_eq!(**destination, *source);
+    }
 }

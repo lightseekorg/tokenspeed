@@ -25,7 +25,10 @@ from contextlib import nullcontext
 from dataclasses import replace
 
 import torch
-from tokenspeed_kernel.ops.communication.peer_weights import PreparedExpertWeights
+from tokenspeed_kernel.ops.communication.peer_weights import (
+    ExpertWeightStorage,
+    PreparedExpertWeights,
+)
 from tokenspeed_kernel.ops.moe import (
     MegaMoEStagingBuffers,
 )
@@ -145,6 +148,7 @@ class MoELayer(torch.nn.Module):
     ):
         super().__init__()
         self.layer_index = layer_index
+        self.weight_storage: ExpertWeightStorage | None = None
         self.peer_weights = peer_weights
         # Deployment-level override for the activation precision (e.g. a K3
         # w4a8 flag), forcing the value the quant_config would otherwise derive.
@@ -642,7 +646,7 @@ class MoELayer(torch.nn.Module):
             if (
                 self.tp_size != 1
                 or self.ep_size != 1
-                or num_experts != partition.num_experts
+                or num_experts != peer_weights.num_logical_experts
             ):
                 raise ValueError(
                     "Peer weights require local full-expert TP1/EP1 compute"
@@ -666,11 +670,15 @@ class MoELayer(torch.nn.Module):
                 )
             self._storage_spec = replace(
                 self._spec,
+                num_experts=partition.num_experts,
                 ep_rank=partition.rank,
                 ep_size=partition.size,
                 num_local_experts=partition.count,
             )
 
+        # Declared for every layer; the bias-capable weight formats replace them.
+        self.register_parameter("w13_weight_bias", None)
+        self.register_parameter("w2_weight_bias", None)
         create_layer_weights(
             self._storage_spec,
             self,
@@ -744,6 +752,13 @@ class MoELayer(torch.nn.Module):
 
             validate_w8a16_weights(module.w13_weight, module.w13_weight_scale_inv)
             validate_w8a16_weights(module.w2_weight, module.w2_weight_scale_inv)
+        if self.peer_weights is not None and self._quant_kind == "nvfp4":
+            partition = self.peer_weights.partition
+            valid = max(0, self.peer_weights.num_logical_experts - partition.first)
+            if valid < partition.count:
+                # No checkpoint initializes the per-tensor scales of padding rows.
+                module.w13_weight_scale_2.data[valid:].fill_(1)
+                module.w2_weight_scale_2.data[valid:].fill_(1)
         prepared = kernel_moe_process_weights(
             self.plan, module, communication_initializer=initialize_communication
         )
@@ -753,6 +768,8 @@ class MoELayer(torch.nn.Module):
                     "Selected MoE kernel cannot publish processed expert weights"
                 )
             self.peer_weights.publish(self.layer_index, module, prepared)
+        if isinstance(prepared, PreparedExpertWeights):
+            self.weight_storage = prepared.storage
         self._weights_processed = True
 
     def input_buffers(
@@ -836,6 +853,12 @@ class MoELayer(torch.nn.Module):
     def supports_defer_topk_reduce(self) -> bool:
         """Whether ``forward`` can leave the top-k slot rows to the caller."""
         return self.plan["supports_defer_topk_reduce"]
+
+    @property
+    def overlaps_shared_experts(self) -> bool:
+        """Whether a shared expert issued on an auxiliary stream before
+        ``forward`` runs hidden behind it, in every forward and graph."""
+        return self.plan["overlaps_shared_experts"]
 
     @property
     def supports_deferred_cuda_finalize(self) -> bool:

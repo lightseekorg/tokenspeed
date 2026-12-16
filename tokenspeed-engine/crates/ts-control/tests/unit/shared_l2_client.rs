@@ -364,7 +364,7 @@ fn admission_uses_its_own_connection_and_a_late_lookup_only_releases_its_hit() {
 #[test]
 fn provisional_answers_only_apply_to_the_original_live_requests() {
     use crate::{
-        output::{FinishLog, OutputProcessor, Role},
+        output::{OutputProcessor, RequestLogConfig, Role},
         request::RequestState,
     };
 
@@ -386,9 +386,9 @@ fn provisional_answers_only_apply_to_the_original_live_requests() {
         Some(4096),
         Role::Plain,
         false,
-        FinishLog {
-            enabled: false,
-            request_stats: false,
+        RequestLogConfig {
+            is_reporting_rank: false,
+            include_finish_stats: false,
         },
         false,
         None,
@@ -397,7 +397,7 @@ fn provisional_answers_only_apply_to_the_original_live_requests() {
         let mut state =
             RequestState::new(PROMPT.to_vec(), 1, Default::default(), true, None, false);
         outputs.assign_admission(&mut state);
-        outputs.register(rid.to_owned(), state);
+        outputs.register(rid.to_owned(), state, &ts_wire::SamplingParams::default());
     };
     let batch = ["cancelled", "removed", "miss", "reused", "live"]
         .into_iter()

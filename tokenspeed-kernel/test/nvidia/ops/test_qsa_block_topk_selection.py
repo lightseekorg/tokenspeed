@@ -36,6 +36,34 @@ pytestmark = pytest.mark.skipif(
 
 
 @pytest.mark.parametrize(
+    ("page_counts", "expected", "changes"),
+    [
+        (None, "stream", {}),
+        ((32,) * 96, "logits", {"sm_count": 192}),
+        ((32, 32), "logits", {"sm_count": 192}),
+        ((60,) * 95 + (512,), "logits", {"sm_count": 192}),
+        ((512,) * 96, "stream", {}),
+        ((32,) * 96, "stream", {"fits_logits": False}),
+        ((32,) * 96, "stream", {"is_sm107": False}),
+        ((128,) * 96, "logits", {"sm_count": 192}),
+        ((129,) * 96, "stream", {"sm_count": 192}),
+    ],
+)
+def test_auto_block_topk_live_page_policy(page_counts, expected, changes) -> None:
+    plan = qsa.QSATopKAutoPlan(
+        rows=384,
+        num_blocks=32768,
+        page_size=64,
+        queries_per_request=4,
+        supported_layout=True,
+        fits_logits=True,
+        sm_count=78,
+        is_sm107=True,
+    )
+    assert replace(plan, **changes).path(page_counts) == expected
+
+
+@pytest.mark.parametrize(
     ("rows", "pages", "width", "path", "budget"),
     [
         (256, 256, 256, "auto", 256 << 20),
@@ -107,6 +135,61 @@ def test_block_topk_policy_matches_fp32_reference(
     )
     torch.testing.assert_close((actual >= 0).sum(1), complete.clamp_max(512).long())
     ordered = actual.sort(1).values
+    assert ((ordered[:, 1:] != ordered[:, :-1]) | (ordered[:, 1:] == -1)).all()
+
+
+def test_auto_block_topk_supports_fp16(device) -> None:
+    rows, pages, page_size, topk = 512, 512, 64, 512
+    capacity = pages * page_size
+    query = torch.zeros(rows, 4, 128, device=device, dtype=torch.float16)
+    query[..., 0] = 1
+    keys = torch.zeros(
+        (pages + 1) * page_size, 1, 128, device=device, dtype=query.dtype
+    )
+    keys[page_size:, 0, 0] = torch.arange(capacity, device=device, dtype=query.dtype)
+    table = torch.arange(1, pages + 1, device=device, dtype=torch.int32).repeat(
+        rows // 4, 1
+    )
+    requests = torch.arange(rows // 4, device=device, dtype=torch.int32)
+    requests = requests.repeat_interleave(4)
+    complete = torch.full_like(requests, capacity)
+
+    selected = qsa.qwen4_exp_qsa_block_topk(
+        query,
+        keys,
+        table,
+        requests,
+        complete,
+        page_size=page_size,
+        block_topk=topk,
+        queries_per_request=4,
+        max_partial_bytes=32 << 20,
+        max_logits_bytes=256 << 20,
+        path="auto",
+        enable_pdl=False,
+        solution=None,
+        override=None,
+    )
+
+    # Boundary tie ids are unspecified; compare selected scores and uniqueness.
+    sample = torch.arange(8, device=device) * (rows // 8)
+    scores = torch.einsum(
+        "rhd,nd->rhn", query[sample].float(), keys[page_size:, 0].float()
+    )
+    scores = scores.clamp_min(0).sum(1)
+    ids = selected[sample]
+    selected_scores = scores.gather(1, ids.clamp_min(0).long())
+    selected_scores.masked_fill_(ids < 0, -float("inf"))
+    torch.testing.assert_close(
+        selected_scores.sort(1, descending=True).values,
+        scores.topk(topk, dim=1).values,
+        atol=0,
+        rtol=0,
+    )
+    torch.testing.assert_close(
+        (selected >= 0).sum(1), torch.full_like(complete, topk).long()
+    )
+    ordered = selected.sort(1).values
     assert ((ordered[:, 1:] != ordered[:, :-1]) | (ordered[:, 1:] == -1)).all()
 
 
@@ -209,6 +292,43 @@ def test_auto_block_topk_graph_refreshes_frontiers(device, rows) -> None:
     table = torch.arange(pages, device=device, dtype=torch.int32)[None]
     requests = torch.zeros(rows, device=device, dtype=torch.int32)
     complete = torch.full_like(requests, capacity)
+    plan = qsa.qwen4_exp_qsa_block_topk_auto_plan(
+        rows=rows,
+        num_q_heads=4,
+        head_dim=128,
+        key_slots=capacity,
+        num_blocks=capacity,
+        page_size=page_size,
+        block_topk=topk,
+        queries_per_request=rows,
+        max_partial_bytes=32 << 20,
+        max_logits_bytes=256 << 20,
+    )
+    qsa.qwen4_exp_qsa_block_topk_check_plan(
+        plan,
+        query,
+        keys,
+        table,
+        requests,
+        complete,
+        page_size=page_size,
+        block_topk=topk,
+        queries_per_request=rows,
+        max_partial_bytes=32 << 20,
+    )
+    with pytest.raises(RuntimeError, match="layout differs"):
+        qsa.qwen4_exp_qsa_block_topk_check_plan(
+            plan,
+            query.transpose(1, 2),
+            keys,
+            table,
+            requests,
+            complete,
+            page_size=page_size,
+            block_topk=topk,
+            queries_per_request=rows,
+            max_partial_bytes=32 << 20,
+        )
 
     def invoke():
         return qsa.qwen4_exp_qsa_block_topk(

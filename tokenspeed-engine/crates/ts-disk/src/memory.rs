@@ -28,11 +28,13 @@ use std::{
     ptr::NonNull,
 };
 
-/// Whether Linux VMAs cover the entire range, regardless of access permissions.
-pub(crate) fn is_range_mapped(address: usize, len: usize) -> bool {
-    if len == 0 {
-        return false;
-    }
+/// The system page size, a power of two.
+///
+/// # Panics
+///
+/// If `sysconf(_SC_PAGESIZE)` fails or reports a size that is not a power of
+/// two.
+pub(crate) fn page_size() -> usize {
     // SAFETY: sysconf takes a constant and does not dereference a pointer.
     let page_size = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
         .expect("sysconf(_SC_PAGESIZE)");
@@ -40,6 +42,15 @@ pub(crate) fn is_range_mapped(address: usize, len: usize) -> bool {
         page_size.is_power_of_two(),
         "page size must be a power of two"
     );
+    page_size
+}
+
+/// Whether Linux VMAs cover the entire range, regardless of access permissions.
+pub(crate) fn is_range_mapped(address: usize, len: usize) -> bool {
+    if len == 0 {
+        return false;
+    }
+    let page_size = page_size();
     let page_mask = page_size - 1;
     let page_start = address & !page_mask;
     let Some(end) = address.checked_add(len) else {
@@ -66,13 +77,7 @@ pub(crate) fn is_range_accessible(address: usize, len: usize, writable: bool) ->
     if len == 0 {
         return false;
     }
-    // SAFETY: sysconf takes a constant and does not dereference a pointer.
-    let page_size = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
-        .expect("sysconf(_SC_PAGESIZE)");
-    assert!(
-        page_size.is_power_of_two(),
-        "page size must be a power of two"
-    );
+    let page_size = page_size();
     let page_mask = page_size - 1;
     let page_start = address & !page_mask;
     let Some(end) = address.checked_add(len) else {
@@ -172,8 +177,8 @@ impl BounceMemory {
         };
         // Check RLIMIT_FSIZE before ftruncate so an oversized bounce mapping
         // returns EFBIG instead of raising default-fatal SIGXFSZ.
-        // SAFETY: `fsize_limit` is a valid out-pointer for `RLIMIT_FSIZE`.
         assert_eq!(
+            // SAFETY: `fsize_limit` is a valid out-pointer for `RLIMIT_FSIZE`.
             unsafe { libc::getrlimit(libc::RLIMIT_FSIZE, &mut fsize_limit) },
             0,
             "getrlimit(RLIMIT_FSIZE)"
@@ -247,12 +252,14 @@ impl BounceMemory {
     }
 
     /// Fault-safe copy from caller memory into this bounce pool at `offset`.
+    /// Returns `(bytes_copied, outcome)` so partial transfers before a fault
+    /// (e.g., `EFAULT` on a later page) are still accounted.
     pub(crate) fn copy_from_caller(
         &self,
         offset: usize,
         caller_address: usize,
         len: usize,
-    ) -> Result<(), i32> {
+    ) -> (usize, Result<(), i32>) {
         assert!(
             offset.checked_add(len).is_some_and(|end| end <= self.size),
             "bounce write past the mapping"
@@ -278,23 +285,25 @@ impl BounceMemory {
                 if errno == libc::EINTR {
                     continue;
                 }
-                return Err(errno);
+                return (copied, Err(errno));
             }
             if written == 0 {
-                return Err(libc::EFAULT);
+                return (copied, Err(libc::EFAULT));
             }
             copied += written as usize;
         }
-        Ok(())
+        (copied, Ok(()))
     }
 
     /// Fault-safe copy from this bounce pool at `offset` into caller memory.
+    /// Returns `(bytes_copied, outcome)` so partial transfers before a fault
+    /// (e.g., `EFAULT` on a later page) are still accounted.
     pub(crate) fn copy_to_caller(
         &self,
         offset: usize,
         caller_address: usize,
         len: usize,
-    ) -> Result<(), i32> {
+    ) -> (usize, Result<(), i32>) {
         assert!(
             offset.checked_add(len).is_some_and(|end| end <= self.size),
             "bounce read past the mapping"
@@ -321,14 +330,14 @@ impl BounceMemory {
                 if errno == libc::EINTR {
                     continue;
                 }
-                return Err(errno);
+                return (copied, Err(errno));
             }
             if read == 0 {
-                return Err(libc::EFAULT);
+                return (copied, Err(libc::EFAULT));
             }
             copied += read as usize;
         }
-        Ok(())
+        (copied, Ok(()))
     }
 }
 
@@ -593,21 +602,54 @@ mod tests {
 
     #[test]
     fn bounce_memory_copies_roundtrip_and_returns_efault_on_invalid_address() {
-        let bounce = super::BounceMemory::map(8192).unwrap();
-        let mut src = Memory::map(8192).unwrap();
-        let dst = Memory::map(8192).unwrap();
-        let pattern: Vec<u8> = (0..8192).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
+        let page_size = crate::memory::page_size().max(4096);
+        let total = 2 * page_size;
+        let bounce = super::BounceMemory::map(total).unwrap();
+        let mut src = Memory::map(total).unwrap();
+        let dst = Memory::map(total).unwrap();
+        let pattern: Vec<u8> = (0..total).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
         src.write_at(0, &pattern);
-        bounce
-            .copy_from_caller(0, src.address(), pattern.len())
-            .unwrap();
-        bounce
-            .copy_to_caller(0, dst.address(), pattern.len())
-            .unwrap();
+        assert_eq!(
+            bounce.copy_from_caller(0, src.address(), pattern.len()),
+            (pattern.len(), Ok(()))
+        );
+        assert_eq!(
+            bounce.copy_to_caller(0, dst.address(), pattern.len()),
+            (pattern.len(), Ok(()))
+        );
         let mut out = vec![0u8; pattern.len()];
         dst.read_at(0, &mut out);
         assert_eq!(out, pattern);
-        assert_eq!(bounce.copy_from_caller(0, 4096, 4096), Err(libc::EFAULT));
-        assert_eq!(bounce.copy_to_caller(0, 4096, 4096), Err(libc::EFAULT));
+        assert_eq!(
+            bounce.copy_from_caller(0, page_size, page_size),
+            (0, Err(libc::EFAULT))
+        );
+        assert_eq!(
+            bounce.copy_to_caller(0, page_size, page_size),
+            (0, Err(libc::EFAULT))
+        );
+
+        // Partial copy before EFAULT on the second page reports bytes copied.
+        let mut partial = Memory::map(total).unwrap();
+        partial.write_at(0, &pattern);
+        assert_eq!(
+            // SAFETY: protecting the second page of our owned anonymous mapping.
+            unsafe {
+                libc::mprotect(
+                    (partial.address() + page_size) as *mut libc::c_void,
+                    page_size,
+                    libc::PROT_NONE,
+                )
+            },
+            0
+        );
+        assert_eq!(
+            bounce.copy_from_caller(0, partial.address(), total),
+            (page_size, Err(libc::EFAULT))
+        );
+        assert_eq!(
+            bounce.copy_to_caller(0, partial.address(), total),
+            (page_size, Err(libc::EFAULT))
+        );
     }
 }

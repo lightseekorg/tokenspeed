@@ -53,6 +53,13 @@ concurrently with unit tests. Matrix entries within
 each stage run in parallel. The workflow treats a stage with no matching tasks
 as satisfied.
 
+Pull requests and manual runs start each hardware workflow on its own. Pushes
+to `main` start the `Main Tests` workflow instead, which calls AMD MI350 Tests,
+AMD MI450 Tests, AMD Kernel Benchmark, NVIDIA B200 Tests, NVIDIA GB200 Tests,
+NVIDIA GB300 Tests, and Ascend NPU Tests on the same commit. The next `main`
+commit waits until all of them finish, and only the newest waiting commit is
+kept, so every tested `main` commit has results from every hardware group.
+
 NVIDIA kernel unit tests are split by path to keep individual jobs around
 30 minutes including setup; compilation caches and hardware affect actual time:
 
@@ -68,6 +75,14 @@ Parts ii–v run their test files in four pytest-xdist workers that share the
 GPU (`-n 4`). The `--dist loadfile` option keeps each file's tests in one
 worker.
 Numerics, TRT-LLM communication, and CUDA suites keep separate processes.
+
+Part iii runs the CuTe KDA prefill files that compare FlashInfer's chain bit
+for bit (`test_cutedsl_kda_segment_prefill.py`,
+`test_kda_prefill_native_layout.py`) after the shared run, with the GPU to
+themselves. On SM100 and SM103 that chain occasionally writes a wrong 16-token
+output chunk when other GPU work runs at the same time. The other xdist workers
+make this incorrect output far more likely.
+
 `ut-tokenspeed-kernel-post-submit` retains the non-FP8 GEMM autotune capacity
 test on pushes to `main` only. The five partitions plus post-submit cover the
 kernel suite once. New files enter the corresponding remainder partition.
@@ -108,6 +123,15 @@ environment sets it. PyTorch otherwise starts an intra-op thread per host core,
 and the small CPU tensor ops that runtime tests build fixtures and checkpoints
 from spend most of their time waking those threads, more so when files run side
 by side on a busy host.
+
+The Ergo accuracy tasks evaluate all 1,319 questions in the GSM8K test split
+using four examples, greedy non-thinking generation, and a 1,024-token output
+limit. Both MXFP4 tasks run by manual dispatch on eight B200s. For BF16, Slurm
+Dispatch runs the target with or without DSpark on four nodes with four GB200
+GPUs each. Select the
+`slurm` trigger and the `slurm-gb200-4node-4gpu` runner. Each task saves the
+predictions, per-question reviews, and score under
+`.ci-artifacts/published/evalscope-results`.
 
 The Qwen3.5 FP8 DeepEP correctness task runs GSM8K on four GB200 GPUs with
 attention TP2, attention DP2, and MoE EP4. DeepEP `auto` mode exercises its
@@ -234,7 +258,9 @@ optional:
 
 `ignore_changes` lists directories whose changes cannot affect a task. On
 pull requests the scan drops the task when every changed file is Markdown or
-lies under one of them. Pushes to `main` and manual runs keep every task. The
+lies under one of them. Pushes to `main` apply the same rule to
+`kernel-benchmark` tasks only, since such a push leaves the compared kernels
+unchanged, and keep every other task. Manual runs keep every task. The
 per-commit kernel unit-test tasks list the runtime sources and runtime tests,
 so a pull request that changes only the runtime skips them. That holds because
 the kernel tests never import the runtime: the `kernel-tests-without-runtime`
@@ -338,6 +364,12 @@ for more work. A required failure fails the pack after the other tasks
 finish. Missing results fail the task. The workflow retains changed-path
 selection and waits for both unit-test routes before model tests.
 
+The pack action uses `exec` so the Slurm dispatcher receives cancellation
+signals sent to the step PID. During admission or polling, the dispatcher
+requests cancellation of the pack's allocation. A separate step reports
+availability only after a successful dispatch step. Only `unavailable`
+allows the workflow to try another route.
+
 Tests using four or more GPUs, model tests, and other vendors retain their existing routes.
 Fork pull requests retain the B200 route. The GB200 route uses the existing
 Slurm dispatcher, independently of exclusions for legacy GB200 GitHub runners.
@@ -376,7 +408,7 @@ executable and only refreshes apt metadata and installs `ninja-build` when it is
 missing. This keeps source checkouts independently installable without making
 every ephemeral GPU runner wait on package mirrors before installation.
 
-For model evaluation and performance jobs, the reusable PR task workflow puts
+For model evaluation and performance jobs, the `run-arc` and `run-npu` actions put
 uv's cache in `.uv-cache` under the job's work directory, overriding an inherited
 shared uv cache. The existing always-run work-directory cleanup removes this
 general task cache on success or failure. EvalScope downloads use the dedicated
@@ -455,17 +487,21 @@ not enter default CI matrices.
 
 Each vendor PR workflow starts with a job that classifies the changed files
 with `test/ci_system/ci_path_filter.py` for its runner group and skips its GPU
-matrix jobs when nothing requires that runner group. The per-commit test
-workflows, except the disabled `NVIDIA ARM Tests` and the scheduled
-`NVIDIA GB300 Nightly Tests`, call the shared
-`.github/workflows/ci-pipeline.yml`, whose `plan` job runs
-`test/ci_system/plan.py --runner-group <group>`; those two have their own
-`scan` job. The pipeline's stage jobs run the tasks
-on ARC runner pods (`ci-run-arc.yml`), Ascend NPU runners
-(`ci-run-npu.yml`), or the GB200 and GB300 Slurm clusters (`ci-run-slurm.yml`).
-The Ascend workflows select with their own NPU manifest instead of the rules
-below. The first matching rule decides (`ci_path_filter.py` holds the full
-lists):
+matrix jobs when nothing requires that runner group. Each per-commit test
+workflow, except the disabled `NVIDIA ARM Tests` and the scheduled
+`NVIDIA GB300 Nightly Tests` (which have their own `scan` job), defines its
+own jobs: a `plan` job that runs
+`test/ci_system/plan.py --runner-group <group>`, one job per stage (such as
+`unit-test` and `model-test`), and a `finish` job. A `model-test` job waits for
+the workflow's unit tests. Each stage job runs one task per matrix entry with
+an action from `.github/actions/`: `run-arc` on ARC runner pods, `run-npu` on
+Ascend NPU runners, or `run-slurm` on the GB200 and GB300 Slurm clusters.
+Among the CI test workflows, only `nvidia-b200-tests-pack.yml` is called by
+another workflow instead of an event or a person: NVIDIA B200 Tests calls it
+for each pack of unit tests. `Ascend NPU Tests` selects its operator tests with the NPU
+manifest and its model tests with the NPU model paths in `plan.py` instead of the
+rules below. The first matching rule decides (`ci_path_filter.py` holds the
+full lists):
 
 - Markdown files require no runner group.
 - AMD sources under `tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/gfx950/`
@@ -562,7 +598,7 @@ smoke test. For a meaningful manual comparison, use `K8s Dispatch`: selecting a
 pull request uses its target and head revisions, while selecting a commit
 compares it with the latest `main`. Both revisions always execute serially in one task allocation.
 
-The task requests the ci-infra-managed `amd-mi355-1gpu` runner pool and
+The task requests the `amd-mi355-1gpu` runner pool and
 exposes logical device 0. Each allocation must provide one `gfx950` GPU,
 working ROCm device permissions, Git, Bash, Python virtual-environment support,
 sufficient temporary storage, and access to the configured package indexes. The normal AMD
@@ -574,9 +610,9 @@ uses isolated compilation caches. The automated task explicitly disables
 profiling so regression measurements match production execution as closely as
 possible. Direct manual worker runs on AMD retain Proton as their default.
 A benchmark fails only when it exceeds both its merge-base relative and absolute
-regression limits in the median of three measurement rounds. Only cases that the
+regression limits in each of three measurement rounds. Only cases that the
 first round finds outside their budgets are re-measured, so a passing run costs
-no extra time. Rounds that disagree on the direction of the change, and successful
+no extra time. Rounds that do not all exceed the budgets, and successful
 added, changed, or missing cases, remain informational. Correctness, execution, environment, and
 infrastructure failures fail the task.
 
@@ -795,8 +831,8 @@ never-started job continues through the fallback routes. A started or failed
 test is never rerun on another cluster. Reports retain the exact source SHA
 and effective GPU runner.
 
-B200 overflow expands each Slurm pack into independent tasks through
-`ci-run-arc.yml`, using the ordinary B200 1-GPU and 2-GPU runner labels.
+B200 overflow expands each Slurm pack into independent tasks through the
+`run-arc` action, using the ordinary B200 1-GPU and 2-GPU runner labels.
 Tasks keep their original selection, device count, source checkout and
 artifacts. ARC and Kubernetes schedule each task's GPU request. There is no
 pack-level concurrency queue or separate 16-GPU borrowing limit; the runner
@@ -852,9 +888,10 @@ thresholds.
 
 It runs automatically for relevant pushes to `main` and non-draft,
 same-repository pull requests. Manual dispatch selects the `manual` trigger.
-The ordinary NVIDIA ARM workflow excludes `slurm-*` tasks. The shared
-pipeline does not apply `TOKENSPEED_CI_EXCLUDED_RUNNER_LABELS` to its Slurm
-executor, so the Kubernetes `gb200` exclusion does not disable these tasks. Closing a PR cancels its run.
+The ordinary NVIDIA ARM workflow excludes `slurm-*` tasks. The GB200 and
+GB300 workflows do not apply `TOKENSPEED_CI_EXCLUDED_RUNNER_LABELS`, so the
+Kubernetes `gb200` exclusion does not disable these tasks. Their model tests
+wait for their unit tests. Closing a PR cancels its run.
 The approved-PR and latest-main retry workflows also cover this workflow.
 
 `Slurm Dispatch` includes `slurm-gb200-4gpu` in its default bulk runners.
@@ -869,8 +906,8 @@ Pull-request runs execute the merge commit's dispatcher, so
 the run covers dispatcher changes before merge. The workflow skips fork pull
 requests until the coordinator pool uses ephemeral runners with a protected
 approval environment. Use the manual `Slurm Dispatch` workflow after review.
-New commits cancel the older run for the same pull request. A push to `main`
-does not cancel a running run; only the newest waiting run is kept.
+New commits cancel the older run for the same pull request. On `main`, the
+workflow runs inside `Main Tests`.
 
 Submission is fail-closed and requires the repository variable
 `TOKENSPEED_CI_GB300_SLURM_PER_COMMIT_ENABLED` to equal `true`. The dedicated
@@ -880,9 +917,9 @@ cannot filter the matrix here. During this workflow's
 bootstrap only, leave the switch unset. After dispatcher support reaches
 `main`, set it to `true` and re-run the merge commit's workflow.
 
-`Retry Failed Latest Main CI` also covers `NVIDIA GB300 Tests`. Its hourly
-or manual scan retries failed jobs from completed, failed push runs on the
-latest `main` commit, using the original run and commit. The retry workflow
+`Retry Failed Latest Main CI` also covers `NVIDIA GB300 Tests` through
+`Main Tests`. Its hourly or manual scan retries failed jobs from completed,
+failed `Main Tests` runs on the latest `main` commit, using the original run and commit. The retry workflow
 stops after three total attempts (the original plus two retries). The scan
 skips older commits.
 
@@ -952,8 +989,8 @@ They also set `TRITON_CACHE_DIR` to `triton` in the shared cache, since Triton
 otherwise caches under the container's discarded home directory and every task
 would compile its kernels cold.
 
-The default Slurm image pins Torch 2.14.0 and FlashInfer 0.7.5 by image digest.
-CUDA job setup installs FlashInfer 0.7.6 and cuDNN Frontend 1.33.0 from
+The default Slurm image pins Torch 2.14.0 and FlashInfer 0.7.7 by image digest.
+CUDA job setup installs FlashInfer 0.7.7 and cuDNN Frontend 1.33.0 from
 the checkout's CUDA requirements. Keep the FlashInfer Python pin, release
 cubin checksum, and JIT-cache version aligned. Blackwell job setup resolves
 the JIT-cache providers from the matching FlashInfer CUDA index and verifies
@@ -985,7 +1022,9 @@ generated Slurm commands and scripts.
 `--wait` keeps the dispatcher process alive until every submitted Slurm job
 reaches a terminal state. `--report-dir PATH` then collects a `manifest.json`,
 Markdown summary, per-job logs, and available `result.json` files under
-`PATH`. The command succeeds only when every job reaches `COMPLETED`. SIGINT or
+`PATH`. The command succeeds only when every job reaches `COMPLETED` and every
+required packed task has a passing result. Completed allocations allow up to
+60 seconds for required task result files to become readable. SIGINT or
 SIGTERM while waiting calls `scancel` for the jobs submitted by that command.
 
 Packed tasks show their own results rather than the allocation's combined exit

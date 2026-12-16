@@ -22,13 +22,17 @@
 use super::{
     push::PagePusher,
     registered::Replica,
-    v1::{put_pages, Closure, Digest, Disposition, Generation, Key, Message, Offer},
+    v1::{
+        put_pages, Closure, Digest, Disposition, Generation, Key, Message, Offer, MAX_MANIFEST_ROWS,
+    },
 };
 use crate::codec::Writer;
 use sha2::{Digest as _, Sha256};
 use std::collections::HashMap;
 use std::sync::Arc;
-use ts_scheduler::{PeerEventView, PeerLeaseView, PeerPageView, PeerTier, Scheduler};
+use ts_scheduler::{
+    PeerAnswerView, PeerEventView, PeerLeaseView, PeerPageView, PeerTier, Scheduler,
+};
 
 /// One vote from a member; the reporting rank comes from the collective.
 #[derive(Clone)]
@@ -226,6 +230,36 @@ impl Offers {
         pusher: &dyn PagePusher,
         now: i64,
     ) -> Message {
+        let can_push_disk =
+            layout.can_push_disk() && replica_can_serve_disk && pusher.can_serve_disk();
+        self.lookup_with(
+            key,
+            local,
+            layout,
+            can_push_disk,
+            msg,
+            now,
+            |candidate, include_disk| {
+                if include_disk {
+                    scheduler.answer_peer_lookup_bounded(candidate, 0)
+                } else {
+                    scheduler.answer_peer_lookup_without_disk(candidate, 0)
+                }
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lookup_with(
+        &mut self,
+        key: &Key,
+        local: &Generation,
+        layout: &Replica,
+        can_push_disk: bool,
+        msg: &Message,
+        now: i64,
+        mut query_answer: impl FnMut(&PeerEventView, bool) -> PeerAnswerView,
+    ) -> Message {
         let Message::Lookup(_, s, _, l, p) = msg else {
             unreachable!()
         };
@@ -233,8 +267,6 @@ impl Offers {
         if key.holder != *local || *s != layout.semantic || *l != layout.digest {
             return miss();
         }
-        let can_push_disk =
-            layout.can_push_disk() && replica_can_serve_disk && pusher.can_serve_disk();
         let hash: Digest = Sha256::digest(msg.encode()).into();
         // Expiration may run after this round's messages. Replace only unpinned
         // metadata; a new lookup always gets a fresh holder-issued capability.
@@ -270,16 +302,61 @@ impl Offers {
         // If this holder cannot serve Disk pushes (no staging ring / disk bounds /
         // quarantined push endpoint on any replica member), truncate cleanly to
         // its Device/Host prefix instead of returning a full miss.
-        let answer = if can_push_disk {
-            scheduler.answer_peer_lookup_bounded(&event, 0)
-        } else {
-            scheduler.answer_peer_lookup_without_disk(&event, 0)
-        };
+        let mut answer = query_answer(&event, can_push_disk);
+        let grain = layout.contract.plan.prefix_granularity as i32;
+        if answer.pages.len() > MAX_MANIFEST_ROWS && grain > 0 && answer.num_tokens >= grain {
+            // Cap the offered checkpoint to the longest valid prefix whose
+            // manifest fits within MAX_MANIFEST_ROWS so the encoded Offer and
+            // replica proposal report always round-trip cleanly through
+            // v1::Message::decode without halting the control loop.
+            let mut best = None;
+            let mut lo = 1i32;
+            let mut hi = if answer.num_tokens % grain != 0 {
+                answer.num_tokens / grain
+            } else {
+                (answer.num_tokens / grain).saturating_sub(1)
+            };
+            while lo <= hi {
+                let mid = lo + (hi - lo) / 2;
+                let bound = mid.saturating_mul(grain);
+                let hashes = bound as usize / grain as usize;
+                if hashes > event.prefix_hashes.len() || bound as usize > event.tokens.len() {
+                    hi = mid - 1;
+                    continue;
+                }
+                let probe = PeerEventView {
+                    kind: event.kind,
+                    lease: event.lease.clone(),
+                    request_id: event.request_id.clone(),
+                    prefix_hashes: event.prefix_hashes[..hashes].to_vec(),
+                    tokens: event.tokens[..bound as usize].to_vec(),
+                    max_tokens: bound,
+                    num_tokens: 0,
+                    pages: Vec::new(),
+                    demote: false,
+                    checkpoint: event.checkpoint.clone(),
+                };
+                let candidate = query_answer(&probe, can_push_disk);
+                if candidate.pages.len() <= MAX_MANIFEST_ROWS {
+                    if candidate.num_tokens > 0 && !candidate.pages.is_empty() {
+                        best = Some(candidate);
+                    }
+                    lo = mid + 1;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            match best {
+                Some(capped) => answer = capped,
+                None => return miss(),
+            }
+        }
         let end = answer.num_tokens;
         if end <= 0
             || end > p.max_tokens
             || end as usize > p.tokens.len()
             || answer.pages.is_empty()
+            || answer.pages.len() > MAX_MANIFEST_ROWS
             || answer.pages.iter().any(|page| match page.tier {
                 PeerTier::Device | PeerTier::Host => false,
                 PeerTier::Disk => {
@@ -304,6 +381,18 @@ impl Offers {
         event.num_tokens = end;
         event.max_tokens = end;
         event.pages = answer.pages;
+        let pages = event.pages.clone();
+        // Use precomputed total bytes per (group, tier) across all source members
+        // as a conservative upper bound without re-scanning field geometry.
+        // Validate before consuming `self.next` so miss paths never leave a gap
+        // in the issued offer sequence.
+        let Some(bytes) = pages.iter().try_fold(0u64, |total, page| {
+            let page_bytes = layout.page_bytes(page.group_id, page.tier)?;
+            Some(total.saturating_add(page_bytes))
+        }) else {
+            tracing::warn!("peer offer referenced out-of-range group_id; answering as miss");
+            return miss();
+        };
         // Only the leader issues, with no skipped sequence numbers. The local
         // collective distributes this same record before any PIN can acquire it.
         let id = self.next;
@@ -311,11 +400,11 @@ impl Offers {
             return miss();
         };
         self.next = next;
-        let pages = event.pages.clone();
         let offer = Offer {
             id,
             end,
             manifest: manifest(&pages),
+            submit_ms: Offer::window_ms(bytes),
         };
         let identity = prefix(&event.tokens);
         self.records.insert(
@@ -429,7 +518,13 @@ impl Offers {
                     // Authorize this offer on the holder's push endpoint before
                     // voting PINNED so every member is ready before Grant leaves
                     // rank 0. Refused or closed offers revoke it before unpinning.
-                    pusher.activate_offer(k.holder.incarnation, r.offer.id);
+                    pusher.activate_offer_for(
+                        k.holder.incarnation,
+                        k.holder.epoch,
+                        r.offer.id,
+                        &r.checkpoint.pages,
+                        r.offer.submit_window(),
+                    );
                 }
                 (
                     None,
@@ -489,7 +584,7 @@ impl Offers {
         // BEFORE releasing scheduler pins. Do NOT call `close_peer_offer` here:
         // on mirrored TP/KVP schedulers, all members must unpin in lockstep on
         // the exact same round once every member votes `CLOSED = 1` (drained).
-        let drained = pusher.cancel_offer(k.holder.incarnation, id);
+        let drained = pusher.cancel_offer(k.holder.incarnation, k.holder.epoch, id);
         r.until = now.saturating_add(1_000_000);
         (
             None,
@@ -552,7 +647,7 @@ impl Offers {
                     r.phase = Phase::Granted;
                     // Every reader starts its submit window before its READY
                     // vote, hence before this grant even if delivery is delayed.
-                    r.until = now.saturating_add(super::v1::SUBMIT_WINDOW.as_micros() as i64);
+                    r.until = now.saturating_add(r.offer.submit_window().as_micros() as i64);
                 }
                 Some(Message::Grant(v.key.clone(), r.offer.clone(), ok))
             }
@@ -592,7 +687,7 @@ mod verification {
     impl PagePusher for DummyPusher {
         fn push(
             &self,
-            _: (u64, u64),
+            _: (u64, u64, u64),
             _: &str,
             _: &str,
             _: Duration,
@@ -647,6 +742,7 @@ mod verification {
                     id: 7,
                     end: 4,
                     manifest: [0; 32],
+                    submit_ms: Offer::window_ms(0),
                 },
                 query: [0; 32],
                 checkpoint: empty_event(),
@@ -728,11 +824,13 @@ mod verification {
             slot: 0,
             tier: PeerTier::Disk,
             block_id: 1,
+            slot_gen: 1,
         });
         let offer = Offer {
             id: 11,
             end: 16,
             manifest: [0; 32],
+            submit_ms: Offer::window_ms(0),
         };
         offers.records.insert(
             key.clone(),
@@ -772,11 +870,13 @@ mod verification {
             slot: 0,
             tier: PeerTier::Host,
             block_id: 1,
+            slot_gen: 0,
         });
         let host_offer = Offer {
             id: 12,
             end: 16,
             manifest: [0; 32],
+            submit_ms: Offer::window_ms(0),
         };
         offers.records.insert(
             host_key.clone(),
@@ -804,5 +904,288 @@ mod verification {
             Some(Message::Grant(host_key.clone(), host_offer, true))
         );
         assert_eq!(offers.records[&host_key].phase, Phase::Granted);
+    }
+
+    #[test]
+    fn lookup_caps_offers_at_manifest_row_limit_so_reports_always_decode() {
+        use crate::peer::{
+            geometry::{DeviceField, HostGroup, HostPool, RankGeometry},
+            registered::Member,
+            wire::Prompt,
+        };
+
+        let contract = serde_json::json!({
+            "plan": {
+                "prefix_granularity": 16,
+                "lcm_block_bytes": 64,
+                "num_lcm_blocks": 16,
+                "groups": [
+                    { "group_id": "g0", "cache_blocks_per_lcm_block": 1, "page_count": 17 },
+                    { "group_id": "g1", "cache_blocks_per_lcm_block": 1, "page_count": 17 }
+                ],
+                "planes": [
+                    { "plane_id": "p0", "bytes_per_lcm_block": 64, "arena_offset_bytes": 0 },
+                    { "plane_id": "p1", "bytes_per_lcm_block": 64, "arena_offset_bytes": 1024 }
+                ],
+                "fields": [
+                    {
+                        "group_id": "g0",
+                        "field_id": "layer.0.kv",
+                        "plane_id": "p0",
+                        "shape": [16, 4],
+                        "dtype": "uint8",
+                        "field_offset_bytes": 0,
+                        "page_stride_bytes": 64
+                    },
+                    {
+                        "group_id": "g1",
+                        "field_id": "layer.1.kv",
+                        "plane_id": "p1",
+                        "shape": [16, 4],
+                        "dtype": "uint8",
+                        "field_offset_bytes": 0,
+                        "page_stride_bytes": 64
+                    }
+                ]
+            },
+            "group_specs": [
+                {
+                    "group_id": "g0",
+                    "attn_kind": "full_history",
+                    "rows_per_page": 16,
+                    "entry_stride_tokens": 1,
+                    "replayable": false,
+                    "transfer_policy": "full_suffix",
+                    "shard_count": 1
+                },
+                {
+                    "group_id": "g1",
+                    "attn_kind": "full_history",
+                    "rows_per_page": 16,
+                    "entry_stride_tokens": 1,
+                    "replayable": false,
+                    "transfer_policy": "full_suffix",
+                    "shard_count": 1
+                }
+            ],
+            "transfer_schema": {
+                "fields": []
+            }
+        })
+        .to_string()
+        .into_bytes();
+        let member = Member {
+            geometry: RankGeometry {
+                session: "holder:5000".into(),
+                device: vec![
+                    DeviceField {
+                        group_id: 0,
+                        field_id: "layer.0.kv".into(),
+                        address: 0x10000,
+                        page_stride: 64,
+                        bytes: 64,
+                    },
+                    DeviceField {
+                        group_id: 1,
+                        field_id: "layer.1.kv".into(),
+                        address: 0x20000,
+                        page_stride: 64,
+                        bytes: 64,
+                    },
+                ],
+                host: Some(HostPool {
+                    address: 0x30000,
+                    groups: vec![
+                        HostGroup {
+                            parent_bytes: 64,
+                            packing: 1,
+                            block_bytes: 64,
+                            field_offsets: vec![("layer.0.kv".into(), 0)],
+                        },
+                        HostGroup {
+                            parent_bytes: 64,
+                            packing: 1,
+                            block_bytes: 64,
+                            field_offsets: vec![("layer.1.kv".into(), 0)],
+                        },
+                    ],
+                }),
+                push: Some("holder:5001".into()),
+            },
+            bounds: vec![1_000_000, 1_000_000],
+            disk_bounds: Vec::new(),
+            regions: vec![(0x10000, 0x100000)],
+        };
+        let layout = Replica::register([5; 32], &contract, &[member.encode(0)], true).unwrap();
+        assert_eq!(layout.page_bytes(0, PeerTier::Device), Some(64));
+        assert_eq!(layout.page_bytes(1, PeerTier::Host), Some(64));
+        assert_eq!(layout.page_bytes(99, PeerTier::Host), None);
+
+        let gen = |name: &str| Generation {
+            name: name.into(),
+            incarnation: 1,
+            epoch: 1,
+        };
+        let local = gen("holder:1");
+        let make_lookup = |lease: u64, blocks: usize| {
+            let max_tokens = (blocks * 16) as i32;
+            let key = Key {
+                reader: gen("reader:1"),
+                holder: local.clone(),
+                lease,
+            };
+            let msg = Message::Lookup(
+                key.clone(),
+                layout.semantic,
+                layout.digest,
+                layout.digest,
+                Prompt {
+                    prefix_hashes: (0..blocks).map(|i| format!("h{i}")).collect(),
+                    tokens: vec![1; max_tokens as usize],
+                    max_tokens,
+                },
+            );
+            (key, msg)
+        };
+        // Simulate 2 full-history groups (2 rows per 16-token block):
+        // - 32_768 blocks = 65_536 rows (exact MAX_MANIFEST_ROWS)
+        // - 32_769 blocks = 65_538 rows (exceeds MAX_MANIFEST_ROWS by 2; capped to 32_768 blocks)
+        let synth_answer = |candidate: &PeerEventView, extra_row_on_max: bool| {
+            let blocks = (candidate.max_tokens as usize) / 16;
+            let mut pages = Vec::with_capacity(blocks * 2 + usize::from(extra_row_on_max));
+            for slot in 0..blocks {
+                pages.push(PeerPageView {
+                    group_id: 0,
+                    slot: slot as i32,
+                    tier: PeerTier::Host,
+                    block_id: (slot + 1) as i32,
+                    slot_gen: 0,
+                });
+                pages.push(PeerPageView {
+                    group_id: 1,
+                    slot: slot as i32,
+                    tier: PeerTier::Host,
+                    block_id: (slot + 1) as i32,
+                    slot_gen: 0,
+                });
+            }
+            if extra_row_on_max {
+                pages.push(PeerPageView {
+                    group_id: 0,
+                    slot: blocks as i32,
+                    tier: PeerTier::Host,
+                    block_id: (blocks + 1) as i32,
+                    slot_gen: 0,
+                });
+            }
+            PeerAnswerView {
+                lease: candidate.lease.clone(),
+                kind: ts_scheduler::PeerAnswerKind::Lookup,
+                num_tokens: candidate.max_tokens,
+                held: false,
+                pages,
+            }
+        };
+
+        let mut offers = Offers::new(Arc::new(DevicePinGate::default()));
+
+        // Case 0: Out-of-range group_id answers as a miss without consuming an
+        // offer id, so close() still classifies id=1 as Unknown (not Gone) and
+        // the next valid offer receives id=1.
+        let (key_bad, lookup_bad) = make_lookup(0, 1);
+        let reply_bad = offers.lookup_with(
+            &key_bad,
+            &local,
+            &layout,
+            false,
+            &lookup_bad,
+            1_000_000,
+            |candidate, _| PeerAnswerView {
+                lease: candidate.lease.clone(),
+                kind: ts_scheduler::PeerAnswerKind::Lookup,
+                num_tokens: candidate.max_tokens,
+                held: false,
+                pages: vec![PeerPageView {
+                    group_id: 99,
+                    slot: 0,
+                    tier: PeerTier::Host,
+                    block_id: 1,
+                    slot_gen: 0,
+                }],
+            },
+        );
+        assert!(matches!(reply_bad, Message::Offered(_, None)));
+        let (ack_bad, vote_bad) =
+            offers.close(&key_bad, 1, Disposition::Abort, &DummyPusher, 1_000_000);
+        assert!(vote_bad.is_none());
+        assert_eq!(
+            ack_bad,
+            Some(Message::Ack(
+                key_bad,
+                1,
+                Disposition::Abort,
+                Closure::Unknown
+            ))
+        );
+
+        // Case 1: Exactly 65,536 rows -> offered in full with id=1 and round-trips cleanly.
+        let (key_exact, lookup_exact) = make_lookup(1, MAX_MANIFEST_ROWS / 2);
+        let reply_exact = offers.lookup_with(
+            &key_exact,
+            &local,
+            &layout,
+            false,
+            &lookup_exact,
+            1_000_000,
+            |candidate, _| synth_answer(candidate, false),
+        );
+        let decoded_exact = Message::decode(&reply_exact.encode(), true).unwrap();
+        assert_eq!(decoded_exact, reply_exact);
+        match decoded_exact {
+            Message::Offered(_, Some((offer, _, pages))) => {
+                assert_eq!(offer.id, 1);
+                assert_eq!(pages.len(), MAX_MANIFEST_ROWS);
+                assert_eq!(offer.end, (MAX_MANIFEST_ROWS / 2 * 16) as i32);
+            }
+            other => panic!("expected full offer at 65,536 rows, got {other:?}"),
+        }
+
+        // Case 2: 65,537 rows on full lookup -> capped cleanly to <= 65,536 rows at a
+        // valid checkpoint boundary so Message::decode succeeds without PeerError::Report.
+        let (key_over, lookup_over) = make_lookup(2, MAX_MANIFEST_ROWS / 2 + 1);
+        let full_tokens = (MAX_MANIFEST_ROWS / 2 + 1) as i32 * 16;
+        let reply_over = offers.lookup_with(
+            &key_over,
+            &local,
+            &layout,
+            false,
+            &lookup_over,
+            1_000_000,
+            |candidate, _| {
+                if candidate.max_tokens == full_tokens {
+                    // Produce exactly 65,537 rows on the uncapped lookup.
+                    let mut ans = synth_answer(
+                        &PeerEventView {
+                            max_tokens: (MAX_MANIFEST_ROWS / 2 * 16) as i32,
+                            ..candidate.clone()
+                        },
+                        true,
+                    );
+                    ans.num_tokens = full_tokens;
+                    ans
+                } else {
+                    synth_answer(candidate, false)
+                }
+            },
+        );
+        let decoded_over = Message::decode(&reply_over.encode(), true).unwrap();
+        assert_eq!(decoded_over, reply_over);
+        match decoded_over {
+            Message::Offered(_, Some((offer, _, pages))) => {
+                assert_eq!(pages.len(), MAX_MANIFEST_ROWS);
+                assert_eq!(offer.end, (MAX_MANIFEST_ROWS / 2 * 16) as i32);
+            }
+            other => panic!("expected capped offer for 65,537 rows, got {other:?}"),
+        }
     }
 }

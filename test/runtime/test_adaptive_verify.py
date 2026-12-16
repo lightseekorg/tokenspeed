@@ -78,7 +78,6 @@ def controller():
         policy=VerifyBudgetPolicy(True, 1, 4, 0.02),
         feedback=VerifyFeedback(draft_width=3),
         costs=VerifyCostTable(),
-        provider=CPUProvider(),
     )
     c.costs.install(
         "default",
@@ -344,7 +343,8 @@ def test_local_padded_budget_uses_current_policy(dspark_class):
         (VerifyCalibration(4, 1, 16384, 6, 100.0, ((12, 1.0),), 8),),
         policy_ms=0.0,
     )
-    d.adaptive_verify.provider = CPUProvider()
+    allocation = CPUProvider()
+    d._allocate_verify_budget = allocation.allocate
     d._record_verify_budget = lambda **kw: None
     ctx = SimpleNamespace(global_bs=[4, 3], global_num_decodes=[4, 3])
     ids = list(range(3))
@@ -359,7 +359,7 @@ def test_local_padded_budget_uses_current_policy(dspark_class):
     for _ in range(2):
         d.adaptive_verify.feedback.prepare(ids, ids, num_extends=0)
     assert d.prepare_decode_graph_token_layout(ctx, actual_bs=3, padded_bs=4) == 12
-    assert d.adaptive_verify.provider.capacity == 12
+    assert allocation.capacity == 12
     # The next decision reads the current controller policy.
     d.adaptive_verify.policy = VerifyBudgetPolicy(True, 4, 6, 0.02)
     assert d.prepare_decode_graph_token_layout(ctx, actual_bs=3, padded_bs=4) == 24
@@ -468,3 +468,81 @@ def test_dspark_cache_identity_tracks_output_and_draft_weights(tmp_path, suffix)
     replacement.write_bytes(b"other")
     replacement.replace(weights)
     assert cache().load() is None
+
+
+@dataclass
+class CPUCapturedGraph:
+    """A graph handle stand-in: CPU tests cannot capture CUDA graphs."""
+
+    replays: int = 0
+
+    def replay(self):
+        self.replays += 1
+
+
+@pytest.mark.parametrize("pending", [False, True])
+@pytest.mark.parametrize("release", [False, True])
+def test_dspark_refcount_teardown_without_gc(dspark_class, pending, release):
+    import gc
+    import weakref
+
+    from tokenspeed.runtime.execution.drafter.deepseek_v41_dspark import (
+        _PendingVerifyFeedback,
+        _VerifyBudgetBuffers,
+    )
+
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        d = host_drafter(dspark_class)
+        d.block_size = 3
+        d.adaptive_verify = d._new_adaptive_verify(VerifyBudgetPolicy(True, 1, 4, 0.02))
+        d._verify_budget_buffers = {
+            2: _VerifyBudgetBuffers(
+                scores=torch.empty(2, 3),
+                counts=torch.empty(2, dtype=torch.int32),
+                valid=torch.empty(1, dtype=torch.bool),
+                packet=torch.empty(9),
+                device_decision=torch.empty(3, dtype=torch.int32),
+                free_device_slots=deque(),
+            )
+        }
+        d._verify_budget_graphs = {(2, 4): CPUCapturedGraph()}
+        # Exercise the real upload and replay path, substituting only the GPU handle.
+        d.prepare_verify_budget_layout(
+            torch.arange(3, 9, dtype=torch.float32).view(2, 3),
+            batch_size=2,
+            query_capacity=4,
+        )
+        assert d._verify_budget_graphs[(2, 4)].replays == 1
+        assert d._verify_budget_buffers[2].scores.tolist() == [[3, 4, 5], [6, 7, 8]]
+        if pending:
+            d.adaptive_verify.enqueue(
+                (),
+                _PendingVerifyFeedback(
+                    ready=None,
+                    scores=torch.zeros(2, 3),
+                    contexts=torch.ones(2),
+                    owner_buffers=d._verify_budget_buffers[2],
+                    feedback_slot=(torch.zeros(2, 3), torch.ones(2)),
+                ),
+            )
+        refs = [
+            weakref.ref(obj)
+            for obj in (
+                d,
+                d.adaptive_verify,
+                d._verify_budget_buffers[2],
+                d._verify_budget_graphs[(2, 4)],
+            )
+        ]
+        if pending:
+            refs.append(weakref.ref(d.adaptive_verify.pending[0][1]))
+        if release:
+            d.release_round_graphs()
+            assert refs[3]() is None
+        del d
+        assert all(ref() is None for ref in refs)
+    finally:
+        if enabled:
+            gc.enable()

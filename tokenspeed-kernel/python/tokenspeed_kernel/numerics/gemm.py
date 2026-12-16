@@ -67,6 +67,7 @@ def tolerance(
     *,
     K: int | None = None,
     inputs: dict[str, Any] | None = None,
+    expected: torch.Tensor | None = None,
     acc_dtype: torch.dtype = torch.float32,
     **_: Any,
 ) -> Tolerance:
@@ -77,7 +78,12 @@ def tolerance(
       dtype's rounding floor, so error is dominated by the final cast.
     - fp8: K-independent for the same reason. The reference dequantizes the
       FP8 operands exactly, so any error that grows with K is a kernel
-      accumulation bug, not quantization noise.
+      accumulation bug, not quantization noise. FP8 matrix instructions (the
+      gfx950 scaled MFMA) sum their products at reduced internal precision,
+      so a near-zero output of cancelling terms errs by a small fraction of
+      the output scale: given the reference output, the absolute floor is at
+      least 2^-14 of its largest magnitude, far below that element's own
+      output rounding.
     """
     if dtype not in _ATOL:
         raise KeyError(f"No GEMM tolerance baseline for dtype={dtype}")
@@ -94,7 +100,10 @@ def tolerance(
         scale = math.sqrt(max(K, 1) / 128.0)
     if acc_dtype != torch.float32:
         scale *= 8.0
-    return Tolerance(atol=base * scale, rtol=base * scale)
+    atol = base * scale
+    if expected is not None and dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz):
+        atol = max(atol, 2.0**-14 * float(expected.float().abs().max()))
+    return Tolerance(atol=atol, rtol=base * scale)
 
 
 set_family_tolerance("gemm", tolerance)

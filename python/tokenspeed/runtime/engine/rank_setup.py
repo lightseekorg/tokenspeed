@@ -22,6 +22,7 @@
 model config, the process groups, the request length limits and the C++
 scheduler's config. The native host runs these steps during rank startup."""
 
+import json
 from collections.abc import Callable
 
 import torch
@@ -46,6 +47,7 @@ from tokenspeed.runtime.layers.moe.utils import (
 from tokenspeed.runtime.layers.rotary_embedding import deepseek_yarn_native_positions
 from tokenspeed.runtime.utils import get_colorful_logger
 from tokenspeed.runtime.utils.env import envs, global_server_args_dict_update
+from tokenspeed.runtime.utils.hf_transformers_utils import normalize_ergo_dspark_mask
 from tokenspeed.runtime.utils.server_args import (
     PortArgs,
     ServerArgs,
@@ -121,6 +123,7 @@ def load_model_config(
     quantization = server_args.quantization
     dtype = server_args.dtype
     revision = server_args.revision
+    model_override_args = server_args.hf_overrides
     context_length = server_args.max_model_len
     dflash = draft_of is not None and server_args.speculative_algorithm == "DFLASH"
     if dflash:
@@ -132,6 +135,12 @@ def load_model_config(
         # draft inside the target checkpoint can use the target's.
         if not server_args.draft_model_path_use_base:
             revision = server_args.speculative_draft_model_revision
+            # An independent draft owns its checkpoint's quantization metadata.
+            # Target overrides must not replace it or quantize a BF16 draft.
+            draft_overrides = json.loads(model_override_args)
+            if draft_overrides is not None:
+                draft_overrides.pop("quantization_config", None)
+                model_override_args = json.dumps(draft_overrides)
         if dtype == "auto":
             # A draft is fed the target's hidden states and borrows its
             # embedding and LM head, so the two dtypes have to agree.
@@ -141,7 +150,7 @@ def load_model_config(
         trust_remote_code=server_args.trust_remote_code,
         revision=revision,
         context_length=context_length,
-        model_override_args=server_args.hf_overrides,
+        model_override_args=model_override_args,
         dtype=dtype,
         quantization=quantization,
         server_args=server_args,
@@ -160,8 +169,11 @@ def load_model_config(
                 f"context is {draft_of.context_len} tokens."
             )
         config.context_len = draft_of.context_len
-        hf_config.dflash_target_context_len = draft_of.context_len
     if draft_of is not None:
+        if server_args.speculative_algorithm == "DSPARK":
+            normalize_ergo_dspark_mask(draft_of.hf_config, config.hf_config)
+        if server_args.speculative_algorithm in ("DFLASH", "DSPARK"):
+            config.hf_config.dflash_target_context_len = draft_of.context_len
         # Declared on every draft's config (a draft has no config class that
         # declares it). Only a draft with decode monokernels of a target they
         # serve takes them (DRAFT_MONOKERNEL_TARGETS), and packs every piece

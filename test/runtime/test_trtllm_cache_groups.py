@@ -48,33 +48,43 @@ class TestTRTLLMLeafMetadataTest:
     def _leaf(
         self,
         *,
+        draft_causal: bool | None,
         page_size=64,
         max_num_pages=8,
         spec_num_tokens=1,
-        is_draft=False,
-        draft_block_decode=False,
         max_bs=4,
     ):
-        # __new__ + attribute shell (workspace pool and kernels stay out);
-        # init_cuda_graph_state is the real allocator, so the buffers and
-        # per-bs view caches are exactly production's.
-        b = self.Backend.__new__(self.Backend)
-        b.kernel_page_size = page_size
-        b.max_num_pages = max_num_pages
-        b.max_context_len = page_size * max_num_pages
-        b.device = "cpu"
-        b.spec_num_tokens = spec_num_tokens
-        b.is_draft = is_draft
-        b.draft_block_decode = draft_block_decode
-        b.forward_prefill_metadata = None
-        b.forward_decode_metadata = None
-        b.tree_verify = None
+        from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
+        from tokenspeed.runtime.layers.attention.configs.mha import MHAConfig
+
+        spec = MHAConfig(
+            backend_name="trtllm",
+            num_attention_heads=8,
+            num_kv_heads=8,
+            head_dim=128,
+            attn_tp_size=1,
+        )
+        config = AttnConfig(
+            device="cpu",
+            dtype=self.torch.bfloat16,
+            kv_cache_dtype=self.torch.bfloat16,
+            kv_cache_quant_method="none",
+            context_len=page_size * max_num_pages,
+            max_bs=max_bs,
+            max_resident_requests=max_bs,
+            speculative_num_draft_tokens=spec_num_tokens,
+            is_draft=draft_causal is not None,
+            draft_block_decode=draft_causal is not None,
+            draft_block_causal=draft_causal is True,
+            components=(spec,),
+        )
+        b = self.Backend(config, spec, kernel_page_size=page_size)
         b.init_cuda_graph_state(max_bs)
         return b
 
     def test_plain_decode_publishes_the_single_token_slot(self):
         torch = self.torch
-        b = self._leaf()
+        b = self._leaf(draft_causal=None)
         seq_lens = torch.tensor([65, 3], dtype=torch.int32)
         page_table = torch.tensor(
             [[11, 12, 0, 0, 0, 0, 0, 0], [13, 0, 0, 0, 0, 0, 0, 0]],
@@ -93,7 +103,7 @@ class TestTRTLLMLeafMetadataTest:
 
     def test_verify_slot_clamps_padded_rows_to_spec_floor(self):
         torch = self.torch
-        b = self._leaf(spec_num_tokens=4)
+        b = self._leaf(draft_causal=None, spec_num_tokens=4)
         seq_lens = torch.tensor([65, 1], dtype=torch.int32)  # row 1 is padding
         page_table = torch.zeros((2, 8), dtype=torch.int32)
         b.refresh_decode_metadata(2, 1, seq_lens, page_table, for_graph_replay=True)
@@ -112,7 +122,7 @@ class TestTRTLLMLeafMetadataTest:
 
     def test_per_bs_views_are_pointer_stable_across_refreshes(self):
         torch = self.torch
-        b = self._leaf(spec_num_tokens=4)
+        b = self._leaf(draft_causal=None, spec_num_tokens=4)
         seq_lens = torch.tensor([65, 3], dtype=torch.int32)
         page_table = torch.zeros((2, 8), dtype=torch.int32)
         b.refresh_decode_metadata(2, 2, seq_lens, page_table)
@@ -136,15 +146,15 @@ class TestTRTLLMLeafMetadataTest:
         )
         assert (b.forward_decode_metadata) is (decode_first)
 
-    def test_block_decode_expands_rows_and_broadcasts_block_seq_lens(self):
+    @pytest.mark.parametrize("causal", [False, True])
+    def test_block_decode_packs_queries_with_the_declared_mask(self, causal):
         torch = self.torch
         spec = 4
-        b = self._leaf(
-            spec_num_tokens=spec, is_draft=True, draft_block_decode=True, max_bs=2
-        )
+        b = self._leaf(spec_num_tokens=spec, draft_causal=causal, max_bs=2)
         assert b.block_decode_active
-        # init_cuda_graph_state sized the buffers for max_bs * spec rows.
-        assert (b.page_table_buf.shape[0]) == (2 * spec)
+        entries = 1 if causal else spec
+        width = spec if causal else 1
+        assert b.page_table_buf.shape[0] == 2 * entries
         page_table = torch.tensor(
             [[11, 12, 0, 0, 0, 0, 0, 0], [13, 0, 0, 0, 0, 0, 0, 0]],
             dtype=torch.int32,
@@ -152,22 +162,21 @@ class TestTRTLLMLeafMetadataTest:
         block_ends = torch.tensor([66, 2], dtype=torch.int32)
         b.refresh_decode_metadata(2, 2, block_ends, page_table)
         meta = b.forward_decode_metadata
-        # Each request's table replicates to its spec rows...
-        assert (meta.page_table.shape[0]) == (2 * spec)
-        assert (meta.page_table[:spec] == page_table[0]).all()
-        assert (meta.page_table[spec:] == page_table[1]).all()
-        # ...sharing the block-end seq_len (clamped to >= spec), one query
-        # row each (the non-causal block trick).
-        assert (meta.cache_seqlens_int32.tolist()) == ([66] * spec + [4] * spec)
-        assert (meta.max_seq_len_q) == (1)
-        assert (meta.cu_seqlens_q.tolist()) == (list(range(2 * spec + 1)))
+        torch.testing.assert_close(
+            meta.page_table, page_table.repeat_interleave(entries, dim=0)
+        )
+        # Causal queries share one entry. A bidirectional block puts each query
+        # in its own entry at the same block-end length (clamped to >= spec).
+        assert meta.cache_seqlens_int32.tolist() == [66] * entries + [4] * entries
+        assert meta.max_seq_len_q == width
+        assert meta.cu_seqlens_q.tolist() == list(range(0, 2 * spec + 1, width))
         # The drafter's in-graph rewrite lands in the same buffer.
         b.fill_block_decode_seq_lens(2, torch.tensor([70, 8], dtype=torch.int32))
-        assert (meta.cache_seqlens_int32.tolist()) == ([70] * spec + [8] * spec)
+        assert meta.cache_seqlens_int32.tolist() == [70] * entries + [8] * entries
 
     def test_extend_metadata_reads_the_router_expanded_table(self):
         torch = self.torch
-        b = self._leaf()
+        b = self._leaf(draft_causal=None)
         seq_lens = torch.tensor([66], dtype=torch.int32)
         page_table = torch.tensor([[5, 6, 0, 0, 0, 0, 0, 0]], dtype=torch.int32)
         b.init_forward_metadata(
@@ -193,7 +202,7 @@ class TestTRTLLMLeafMetadataTest:
 
     def test_decode_mode_init_is_a_contract_violation(self):
         torch = self.torch
-        b = self._leaf()
+        b = self._leaf(draft_causal=None)
         no_extends = torch.zeros(0, dtype=torch.int32)
         with pytest.raises((RuntimeError), match=("refresh_decode_metadata")):
             b.init_forward_metadata(

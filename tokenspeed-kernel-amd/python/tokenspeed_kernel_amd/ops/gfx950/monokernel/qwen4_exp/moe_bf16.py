@@ -37,12 +37,12 @@ Routing (M3 and :func:`moe.routing`) and the block output are as in
 ``w13`` (gate rows, then up rows) and ``w2``, and the shared expert's fused
 ``gate_up_proj`` and ``down_proj``, all row-major.
 
-* expert up (M4), :data:`UP_BLOCKS` tasks: rank ``r`` (0-10, 10 the shared
-  expert) x 16 intermediate columns; at one row, 220 tasks of two such
-  blocks each, loaded together. A routed task streams one unit per row
+* expert up (M4), ``RANKS INTER / 16`` tasks (in rounds past the grid):
+  rank ``r`` (``TOP_K``: the shared expert) x 16 intermediate columns; at
+  one row, half as many tasks of two such blocks each, loaded together. A routed task streams one unit per row
   (the row's expert), two in flight; a shared task reads its weights once
   for every row. M4 publishes the intermediates as BF16 pairs (``dnb``).
-* expert down (M5), 160 tasks of 16 hidden columns. A task's chains are the
+* expert down (M5), ``HIDDEN / 16`` tasks of 16 hidden columns. A task's chains are the
   (row, rank) down projections, 16 per rank-3 BF16 MFMA, as in ``moe.py``.
   The epilogue is ``moe.down_epilogue``.
 """
@@ -53,52 +53,77 @@ from tokenspeed_kernel_amd._extern import wave_uniform_i32
 from tokenspeed_kernel_amd._triton import aggregate, gl, gluon
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import bf16, mx, schedule, trace
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Stage, placement
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp import dims as _dims
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp import moe
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp.dims import HIDDEN
 
-INTER = moe.INTER
-TOP_K = moe.TOP_K
-RANKS = moe.RANKS
 COLUMNS = gl.constexpr(16)  # intermediate columns of an M4 task
-BLOCKS = gl.constexpr(40)  # INTER / COLUMNS
-UP_BLOCKS = gl.constexpr(440)  # RANKS * BLOCKS
 # Blocks an M4 task streams at one row: two, in flight together (a row's
 # one unit alone left most of a task's load latency exposed, in two rounds).
 ROW_BLOCKS = gl.constexpr(2)
+# M5 holds a chain's intermediate in LDS as its first LO_PAIRS BF16 pairs
+# and the rest, each a power of two.
+LO_PAIRS = gl.constexpr(256)
 
 
-def up_tasks(rows: int) -> int:
+def _hi_pairs(inter: int) -> int:
+    return max(0, inter // 2 - int(LO_PAIRS))
+
+
+def unsupported(dims: _dims.Dims) -> list[str]:
+    """The preconditions of the BF16 expert stages that ``dims`` breaks."""
+    pairs, hi = dims.inter // 2, _hi_pairs(dims.inter)
+    if pairs < int(LO_PAIRS) or (hi and hi & (hi - 1)) or (pairs // 64) * 64 != pairs:
+        # M5's LDS rows: 256 pairs, then a power of two, in parts of 64.
+        return [
+            f"BF16 experts: inter is {dims.inter}, and it must be 512 or 512 "
+            "plus a power of two that is at least 128"
+        ]
+    return []
+
+
+def up_blocks(dims: _dims.Dims) -> int:
+    """16-column blocks of every rank's intermediate."""
+    return dims.ranks * (dims.inter // int(COLUMNS))
+
+
+def up_tasks(rows: int, dims: _dims.Dims) -> int:
     """M4's tasks at ``rows`` rows: one per block, or past one row one per
     ``ROW_BLOCKS`` blocks of a rank."""
-    return int(UP_BLOCKS) // (int(ROW_BLOCKS) if rows == 1 else 1)
+    return up_blocks(dims) // (int(ROW_BLOCKS) if rows == 1 else 1)
 
 
-ROW_PAIRS = gl.constexpr(3520)  # RANKS * INTER / 2: a row's intermediates
-
-REGIONS = (
-    ("lg", 256),  # router logits, BF16 pairs
-    ("sg", 1),  # shared expert gate logit (f32)
-    ("dnb", int(ROW_PAIRS)),  # each rank's intermediate, BF16 pairs
-)
+def regions(dims: _dims.Dims) -> tuple[tuple[str, int], ...]:
+    """The mailbox regions of M3 to M5."""
+    return (
+        ("lg", dims.experts // 2),  # router logits, BF16 pairs
+        ("sg", 1),  # shared expert gate logit (f32)
+        # each rank's intermediate, BF16 pairs (RANKS * INTER / 2)
+        ("dnb", dims.ranks * dims.inter // 2),
+    )
 
 
 def stages(
-    bases: dict[str, int], rows: int, X: str, W: str, OUT: tuple[str, ...]
+    bases: dict[str, int],
+    rows: int,
+    X: str,
+    W: str,
+    OUT: tuple[str, ...],
+    dims: _dims.Dims,
 ) -> tuple[Stage, ...]:
     """M3-M5 for ``rows`` rows (arguments as ``moe.stages``)."""
     m3, m4, m5 = placement(bases, ("m3", "m4", "m5"))
     return (
         Stage(
             "m3",
-            int(moe.ROUTER_TASKS) * -(-rows // moe.router_rows(rows)),
+            dims.router_tasks * -(-rows // moe.router_rows(rows)),
             m3,
             reads=(X + "xbf",),
             writes=("lg", "sg"),
         ),
-        Stage("m4", up_tasks(rows), m4, reads=("lg", X + "xbf"), writes=("dnb",)),
+        Stage("m4", up_tasks(rows, dims), m4, reads=("lg", X + "xbf"), writes=("dnb",)),
         Stage(
             "m5",
-            int(moe.DOWN_TASKS),
+            dims.column_tasks,
             m5,
             reads=("lg", "dnb", W, X + "inj", "sg"),
             writes=OUT,
@@ -120,10 +145,12 @@ class Weights:
 
 
 @gluon.jit
-def _up_tiles(w):
+def _up_tiles(w, PLAN: gl.constexpr):
     """Issue the loads of one M4 unit: the gate rows of the task's 16
     columns (16-row block ``q`` of ``w``) and their up rows (block
     ``BLOCKS + q``). ``w`` points at block ``q`` of an expert's gate / up."""
+    HIDDEN: gl.constexpr = schedule.dims(PLAN).hidden
+    BLOCKS: gl.constexpr = schedule.dims(PLAN).inter // COLUMNS
     return bf16.load_row_major_tiles(
         w,
         nb0=0,
@@ -156,8 +183,9 @@ def _swiglu(out, ROUND: gl.constexpr):
 
 @gluon.jit
 def up_stage(mb, task, weights, X: gl.constexpr):
-    """M4 task ``task``: rank ``task // 40``, intermediate columns
-    ``16 (task % 40) ..`` of every row, published as BF16 pairs of ``dnb``.
+    """M4 task ``task``: rank ``task // BLOCKS``, intermediate columns
+    ``16 (task % BLOCKS) ..`` of every row (``BLOCKS = INTER / 16``),
+    published as BF16 pairs of ``dnb``.
     At one row, a task streams ``ROW_BLOCKS`` blocks of a rank
     (:func:`_row_up_stage`).
 
@@ -181,6 +209,11 @@ def _row_up_stage(mb, task, weights, X: gl.constexpr):
     ROW_BLOCKS ..`` of rank ``task // (BLOCKS / ROW_BLOCKS)``, their loads in
     flight together. Each block's GEMV and epilogue are those of a block
     task (:func:`_rows_up_stage`), so the bits are the same."""
+    D: gl.constexpr = schedule.dims(mb.plan)
+    HIDDEN: gl.constexpr = D.hidden
+    INTER: gl.constexpr = D.inter
+    TOP_K: gl.constexpr = D.top_k
+    BLOCKS: gl.constexpr = INTER // COLUMNS
     gl.static_assert(BLOCKS % ROW_BLOCKS == 0)
     PER: gl.constexpr = BLOCKS // ROW_BLOCKS
     rank = task // PER
@@ -189,12 +222,12 @@ def _row_up_stage(mb, task, weights, X: gl.constexpr):
     routes = moe.routing(mb)
     mb.stamp("m4", trace.READY)
     if rank < TOP_K:
-        w = _expert_rows(weights, routes, rank, 0, q)
+        w = _expert_rows(weights, routes, rank, 0, q, mb.plan)
     else:
         w = weights.shared_gu + q * (COLUMNS * HIDDEN)
     loaded = ()
     for j in gl.static_range(ROW_BLOCKS):
-        loaded += (_up_tiles(w + j * (PER * COLUMNS * HIDDEN)),)
+        loaded += (_up_tiles(w + j * (PER * COLUMNS * HIDDEN), mb.plan),)
     gl.amd.hint.sched_barrier()
     for j in gl.static_range(ROW_BLOCKS):
         out = bf16.gemv(x_smem, loaded[j], FIRST=0, ROWS=1)
@@ -211,6 +244,11 @@ def _row_up_stage(mb, task, weights, X: gl.constexpr):
 def _rows_up_stage(mb, task, weights, X: gl.constexpr):
     """M4 task ``task`` past one row: rank ``task // BLOCKS``, block ``task %
     BLOCKS`` (see :func:`up_stage`)."""
+    D: gl.constexpr = schedule.dims(mb.plan)
+    HIDDEN: gl.constexpr = D.hidden
+    INTER: gl.constexpr = D.inter
+    TOP_K: gl.constexpr = D.top_k
+    BLOCKS: gl.constexpr = INTER // COLUMNS
     R: gl.constexpr = schedule.rows(mb.plan)
     rank = task // BLOCKS
     q = task % BLOCKS
@@ -225,22 +263,30 @@ def _rows_up_stage(mb, task, weights, X: gl.constexpr):
         # issues once unit u's registers are free.
         loaded = ()
         for u in gl.static_range(min(R, 2)):
-            loaded += (_up_tiles(_expert_rows(weights, routes, rank, u, q)),)
+            loaded += (
+                _up_tiles(_expert_rows(weights, routes, rank, u, q, mb.plan), mb.plan),
+            )
         for u in gl.static_range(R):
             out = bf16.gemv(x_smem, loaded[u], FIRST=u, ROWS=1)
             gl.amd.hint.sched_barrier()
             if u + 2 < R:
-                loaded += (_up_tiles(_expert_rows(weights, routes, rank, u + 2, q)),)
+                loaded += (
+                    _up_tiles(
+                        _expert_rows(weights, routes, rank, u + 2, q, mb.plan), mb.plan
+                    ),
+                )
             mx.put_bf16(mb.row(u), "dnb", pair, gl.reshape(_swiglu(out, False), [16]))
     else:
-        tiles = _up_tiles(weights.shared_gu + q * (COLUMNS * HIDDEN))
+        tiles = _up_tiles(weights.shared_gu + q * (COLUMNS * HIDDEN), mb.plan)
         rows = bf16.gemv(x_smem, tiles, FIRST=0, ROWS=R)
         mx.put_bf16_rows(mb, "dnb", pair, _swiglu(rows, True))
 
 
 @gluon.jit
-def _expert_rows(weights, routes, rank, r: gl.constexpr, q):
+def _expert_rows(weights, routes, rank, r: gl.constexpr, q, PLAN: gl.constexpr):
     """The gate rows of block ``q`` of row ``r``'s rank-``rank`` expert."""
+    HIDDEN: gl.constexpr = schedule.dims(PLAN).hidden
+    INTER: gl.constexpr = schedule.dims(PLAN).inter
     # Wave-uniform, so the loads take a scalar base.
     expert = wave_uniform_i32(moe._pick(moe._route_row(routes, r)[0], rank))
     return weights.w13 + (expert.to(gl.int64) * (2 * INTER) + q * COLUMNS) * HIDDEN
@@ -257,16 +303,23 @@ def _batch_layouts(num_warps):
 
 
 @gluon.jit
-def _down_tiles(task, group: gl.constexpr, experts, weights, R: gl.constexpr):
+def _down_tiles(
+    task, group: gl.constexpr, experts, weights, R: gl.constexpr, PLAN: gl.constexpr
+):
     """Issue the weight loads of chains ``16 group ..`` of M5 task ``task``:
     each chain's ``[16 hidden columns, INTER]`` rows, one ``[16, 32, 16]``
     B tile per k-iteration. Chains past the last row load nothing."""
+    D: gl.constexpr = schedule.dims(PLAN)
+    HIDDEN: gl.constexpr = D.hidden
+    INTER: gl.constexpr = D.inter
+    TOP_K: gl.constexpr = D.top_k
+    RANKS: gl.constexpr = D.ranks
     bl: gl.constexpr = _batch_layouts(gl.num_warps())[2]
     cb = group * 16 + gl.arange(0, 16, gl.SliceLayout(1, gl.SliceLayout(2, bl)))
     kb = gl.arange(0, 32, gl.SliceLayout(0, gl.SliceLayout(2, bl)))
     nb = gl.arange(0, 16, gl.SliceLayout(0, gl.SliceLayout(1, bl)))
-    eb = moe._chain_values(experts, cb, R)
-    used, _, rank = moe._chain_rows(cb, R)
+    eb = moe._chain_values(experts, cb, R, RANKS)
+    used, _, rank = moe._chain_rows(cb, R, RANKS)
     routed = used & (rank < TOP_K)
     rows = (task * 16 + nb)[None, None, :] * INTER + kb[None, :, None]
     base = gl.where(
@@ -286,46 +339,58 @@ def _down_inputs(mb, task, M: gl.constexpr, W: gl.constexpr):
     then each chain's intermediate into LDS.
 
     Returns:
-        ``(x_lo, x_hi, block)``: BF16 ``[S, 512]`` and ``[S, 128]`` in LDS,
-        values ``0 .. 511`` and ``512 .. 639`` of each chain (chain ``c`` in
-        row ``c``, ``S = moe._chain_slots(rows)``; rows past the chains hold
-        0; LDS shapes are powers of 2), and ``moe.block_inputs``.
+        ``(x_lo, x_hi, block)``: BF16 ``[S, 512]`` and ``[S, INTER - 512]``
+        (``x_lo`` again when INTER is 512) in LDS, values ``0 .. 511`` and ``512 ..``
+        of each chain (chain ``c`` in row ``c``, ``S =
+        moe._chain_slots(rows)``; rows past the chains hold 0; LDS shapes
+        are powers of 2), and ``moe.block_inputs``.
     """
+    D: gl.constexpr = schedule.dims(mb.plan)
+    INTER: gl.constexpr = D.inter
+    RANKS: gl.constexpr = D.ranks
+    PAIRS: gl.constexpr = INTER // 2  # a chain's pairs
+    PARTS: gl.constexpr = PAIRS // 64
+    HI: gl.constexpr = PAIRS - LO_PAIRS
     R: gl.constexpr = schedule.rows(mb.plan)
-    S: gl.constexpr = moe._chain_slots(R)
+    S: gl.constexpr = moe._chain_slots(R, RANKS)
     NW: gl.constexpr = gl.num_warps()
     block = moe.block_inputs(mb, task, M, W)
     flat: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [1, 0])
-    lo = gl.allocate_shared_memory(gl.int32, [S, 256], flat)
-    hi = gl.allocate_shared_memory(gl.int32, [S, 64], flat)
-    # A chain's 320 pairs in 5 parts of 64, a part's chains across the
-    # waves. Throttle: wave 0 first waits for M4's tasks.
+    lo = gl.allocate_shared_memory(gl.int32, [S, LO_PAIRS], flat)
+    hi = None
+    if HI > 0:
+        hi = gl.allocate_shared_memory(gl.int32, [S, HI], flat)
+    # A chain's pairs in parts of 64, a part's chains across the waves.
+    # Throttle: wave 0 first waits for M4's tasks.
     wl: gl.constexpr = gl.BlockedLayout([1, 1], [1, 64], [NW, 1], [1, 0])
-    ok, row, rank = moe._chain_rows(gl.arange(0, S, gl.SliceLayout(1, wl)), R)
+    ok, row, rank = moe._chain_rows(gl.arange(0, S, gl.SliceLayout(1, wl)), R, RANKS)
     p = gl.arange(0, 64, gl.SliceLayout(0, wl))[None, :]
-    first = mb.row_offset(row)[:, None] + gl.where(ok[:, None], rank[:, None] * 320, 0)
-    mb.row(R - 1).pre_poll_spread("dnb", ROW_PAIRS)
-    for part in gl.static_range(0, 5, 4):
+    first = mb.row_offset(row)[:, None] + gl.where(
+        ok[:, None], rank[:, None] * PAIRS, 0
+    )
+    mb.row(R - 1).pre_poll_spread("dnb", RANKS * PAIRS)
+    for part in gl.static_range(0, PARTS, 4):
         offsets = ()
-        for j in gl.static_range(part, min(part + 4, 5)):
+        for j in gl.static_range(part, min(part + 4, PARTS)):
             offsets += (mb.pairs("dnb", first + j * 64 + p),)
         got = mb.poll_pairs(offsets)
         for j in gl.static_range(len(got)):
             value = gl.where(ok[:, None], got[j], 0)
-            if part + j < 4:
+            if part + j < LO_PAIRS // 64:
                 lo.slice((part + j) * 64, 64, 1).store(value)
             else:
-                hi.store(value)
+                hi.slice((part + j) * 64 - LO_PAIRS, 64, 1).store(value)
     gl.barrier()
-    return (
-        lo.reinterpret(gl.bfloat16, [S, 512], flat),
-        hi.reinterpret(gl.bfloat16, [S, 128], flat),
-        block,
-    )
+    x_lo = lo.reinterpret(gl.bfloat16, [S, 2 * LO_PAIRS], flat)
+    # Without values past 511 nothing reads x_hi (:func:`_down_chain_group`).
+    x_hi = x_lo
+    if HI > 0:
+        x_hi = hi.reinterpret(gl.bfloat16, [S, 2 * HI], flat)
+    return x_lo, x_hi, block
 
 
 @gluon.jit
-def _down_chain_group(x_lo, x_hi, tiles, group: gl.constexpr):
+def _down_chain_group(x_lo, x_hi, tiles, group: gl.constexpr, INTER: gl.constexpr):
     """The rank-batched MFMA chain of chains ``16 group ..``: each chain's
     intermediate (LDS rows of :func:`_down_inputs`, broadcast to every MFMA
     row) times its tiles."""
@@ -358,6 +423,7 @@ def down_stage(
     160 registers).
     """
     mb.stamp("m5", trace.START)
+    HIDDEN: gl.constexpr = schedule.dims(mb.plan).hidden
     routes = moe.routing(mb)
     # The rows run in passes, as moe.py's down stage does.
     for p in gl.static_range(moe.down_passes(mb.plan)):
@@ -380,24 +446,26 @@ def _down_pass(
 ):
     """:func:`down_stage` for the rows of ``mb``, a pass's mailbox."""
     R: gl.constexpr = schedule.rows(mb.plan)
-    G: gl.constexpr = moe._chain_groups(R)
-    tiles = _down_tiles(task, 0, routes[0], weights, R)
+    D: gl.constexpr = schedule.dims(mb.plan)
+    G: gl.constexpr = moe._chain_groups(R, D.ranks)
+    tiles = _down_tiles(task, 0, routes[0], weights, R, mb.plan)
     x_lo, x_hi, block = _down_inputs(mb, task, M, W)
     mb.stamp("m5", trace.READY)
     accs = ()
     for g in gl.static_range(G):
-        accs += (_down_chain_group(x_lo, x_hi, tiles, g),)
+        accs += (_down_chain_group(x_lo, x_hi, tiles, g, D.inter),)
         gl.amd.hint.sched_barrier()
         if g + 1 < G:
-            tiles = _down_tiles(task, g + 1, routes[0], weights, R)
+            tiles = _down_tiles(task, g + 1, routes[0], weights, R, mb.plan)
     mb.stamp("m5", trace.COMPUTED)
     moe.down_epilogue(mb, task, accs, routes, block, out, OUT, False)
 
 
 __all__ = [
-    "REGIONS",
     "ROW_BLOCKS",
-    "UP_BLOCKS",
+    "regions",
+    "unsupported",
+    "up_blocks",
     "up_tasks",
     "Weights",
     "down_stage",

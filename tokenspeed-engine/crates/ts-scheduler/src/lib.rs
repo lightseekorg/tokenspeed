@@ -713,6 +713,8 @@ mod ffi {
         tier: PeerTier,
         /// The scheduler block id on its tier.
         block_id: i32,
+        /// Disk allocation generation, zero for other tiers.
+        slot_gen: u64,
     }
 
     /// Where a peer page is (`tokenspeed::CacheTier`): a holder lists a page
@@ -1049,6 +1051,7 @@ mod ffi {
             apply_prefill_watermark: bool,
         ) -> UniquePtr<ExecutionPlan>;
         fn take_early_shared_l2_writes(scheduler: Pin<&mut Scheduler>) -> Vec<SharedL2OpView>;
+        fn prepare_prefetch(scheduler: Pin<&mut Scheduler>) -> UniquePtr<ExecutionPlan>;
         fn advance(scheduler: Pin<&mut Scheduler>, events: &[ForwardEvent]) -> Result<()>;
         fn advance_head(
             scheduler: Pin<&mut Scheduler>,
@@ -1375,7 +1378,6 @@ pub struct Scheduler {
 // `&mut self`.
 unsafe impl Send for Scheduler {}
 
-// Unpin and owner-side revocation synchronize inside the ticket.
 /// A revocable handle to one native lease's existing strong references.
 pub struct PeerReleaseHandle(cxx::SharedPtr<ffi::PeerPinRelease>);
 impl PeerReleaseHandle {
@@ -1385,7 +1387,9 @@ impl PeerReleaseHandle {
     }
 }
 use ffi::PeerPinRelease;
+// SAFETY: unpin and owner-side revocation synchronize inside the ticket.
 unsafe impl Send for PeerPinRelease {}
+// SAFETY: as for `Send` above.
 unsafe impl Sync for PeerPinRelease {}
 
 impl Scheduler {
@@ -1452,6 +1456,14 @@ impl Scheduler {
     /// Take the finished requests' writes that can run without waiting for another forward.
     pub fn take_early_shared_l2_writes(&mut self) -> Vec<SharedL2OpView> {
         ffi::take_early_shared_l2_writes(self.pinned())
+    }
+
+    /// Advance L3, Disk, and Peer Host-tier prefetching without planning a
+    /// forward or device cache work (unbounded per round, matching
+    /// `next_execution_plan`).
+    pub fn prepare_prefetch(&mut self) -> ExecutionPlan {
+        let _span = profile::span("Scheduler::prepare_prefetch");
+        ExecutionPlan(ffi::prepare_prefetch(self.pinned()))
     }
 
     /// Feed forward results back. Fails, applying none of `events`' later
@@ -1666,7 +1678,8 @@ impl Scheduler {
         ffi::sizes(self.get())
     }
 
-    /// Pinned Host entries. Walks the cache index; use only for low-cadence sampling.
+    /// Pinned Host entries across all cache groups, summed in O(1) per group
+    /// from `CacheBlockControl`-maintained counters.
     pub fn host_pinned_entries(&self) -> i32 {
         ffi::host_pinned_entries(self.get())
     }
@@ -1983,6 +1996,75 @@ pub enum KvEventMedium {
     /// The Disk tier (`docs/rfcs/0006-disk-tier.md`).
     Disk,
 }
+/// Direct zero-copy view over a [`KvEventBatch`]'s contiguous SoA columns.
+pub struct KvEventColumns<'a> {
+    stored: &'a [u8],
+    parents: &'a [u64],
+    has_parent: &'a [u8],
+    block_sizes: &'a [i32],
+    hash_offsets: &'a [usize],
+    token_offsets: &'a [usize],
+    hashes: &'a [u64],
+    tokens: &'a [i32],
+    media: &'a [u8],
+}
+
+impl<'a> KvEventColumns<'a> {
+    /// Number of events in the batch.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.stored.len()
+    }
+
+    /// Whether the batch has no events.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.stored.is_empty()
+    }
+
+    /// Total block hashes across all events in the batch.
+    #[inline]
+    pub fn total_hashes(&self) -> usize {
+        self.hashes.len()
+    }
+
+    /// Total token IDs across all events in the batch.
+    #[inline]
+    pub fn total_tokens(&self) -> usize {
+        self.tokens.len()
+    }
+
+    /// Whether event `i` is a `BlockStored` event (as opposed to `BlockRemoved`).
+    #[inline]
+    pub fn is_stored(&self, i: usize) -> bool {
+        self.stored[i] != 0
+    }
+
+    /// Medium of event `i`.
+    #[inline]
+    pub fn medium(&self, i: usize) -> KvEventMedium {
+        match self.media[i] {
+            0 => KvEventMedium::Device,
+            1 => KvEventMedium::Host,
+            _ => KvEventMedium::Disk,
+        }
+    }
+
+    /// Borrowed view of event `i`.
+    #[inline]
+    pub fn get(&self, i: usize) -> KvEvent<'a> {
+        KvEvent {
+            stored: self.stored[i] != 0,
+            block_hashes: &self.hashes[self.hash_offsets[i]..self.hash_offsets[i + 1]],
+            has_parent: self.has_parent[i] != 0,
+            parent_block_hash: self.parents[i],
+            token_ids: &self.tokens[self.token_offsets[i]..self.token_offsets[i + 1]],
+            block_size: self.block_sizes[i],
+            medium: self.medium(i),
+        }
+    }
+}
+
 impl KvEventBatch {
     /// Copy independent event rows into an owned batch, preserving wire fields.
     /// Serving receives the already-flat native snapshot from `drain_kv_events`.
@@ -2015,31 +2097,26 @@ impl KvEventBatch {
     pub fn byte_size(&self) -> usize {
         self.0.as_ref().map_or(0, ffi::kv_event_batch_bytes)
     }
+    /// Borrow the batch's contiguous SoA columns for O(1) indexed access without
+    /// collecting per-event views.
+    pub fn columns(&self) -> KvEventColumns<'_> {
+        let columns = self.0.as_ref();
+        KvEventColumns {
+            stored: columns.map_or(&[][..], ffi::kv_event_stored),
+            parents: columns.map_or(&[][..], ffi::kv_event_parents),
+            has_parent: columns.map_or(&[][..], ffi::kv_event_has_parent),
+            block_sizes: columns.map_or(&[][..], ffi::kv_event_block_sizes),
+            hash_offsets: columns.map_or(&[][..], ffi::kv_event_hash_offsets),
+            token_offsets: columns.map_or(&[][..], ffi::kv_event_token_offsets),
+            hashes: columns.map_or(&[][..], ffi::kv_event_hashes),
+            tokens: columns.map_or(&[][..], ffi::kv_event_tokens),
+            media: columns.map_or(&[][..], ffi::kv_event_media),
+        }
+    }
     /// Iterate without allocating per-row vectors or copying token/hash data.
     pub fn iter(&self) -> impl ExactSizeIterator<Item = KvEvent<'_>> {
-        let columns = self.0.as_ref();
-        let stored = columns.map_or(&[][..], ffi::kv_event_stored);
-        let parents = columns.map_or(&[][..], ffi::kv_event_parents);
-        let has_parent = columns.map_or(&[][..], ffi::kv_event_has_parent);
-        let block_sizes = columns.map_or(&[][..], ffi::kv_event_block_sizes);
-        let hash_offsets = columns.map_or(&[][..], ffi::kv_event_hash_offsets);
-        let token_offsets = columns.map_or(&[][..], ffi::kv_event_token_offsets);
-        let hashes = columns.map_or(&[][..], ffi::kv_event_hashes);
-        let tokens = columns.map_or(&[][..], ffi::kv_event_tokens);
-        let media = columns.map_or(&[][..], ffi::kv_event_media);
-        (0..stored.len()).map(move |i| KvEvent {
-            stored: stored[i] != 0,
-            block_hashes: &hashes[hash_offsets[i]..hash_offsets[i + 1]],
-            has_parent: has_parent[i] != 0,
-            parent_block_hash: parents[i],
-            token_ids: &tokens[token_offsets[i]..token_offsets[i + 1]],
-            block_size: block_sizes[i],
-            medium: match media[i] {
-                0 => KvEventMedium::Device,
-                1 => KvEventMedium::Host,
-                _ => KvEventMedium::Disk,
-            },
-        })
+        let cols = self.columns();
+        (0..cols.len()).map(move |i| cols.get(i))
     }
 }
 impl std::fmt::Debug for KvEventBatch {

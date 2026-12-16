@@ -15,8 +15,7 @@ the same producer for B>8."""
 import cutlass
 import cutlass.cute as cute
 from cutlass import Constexpr, Float32, Int64, Uint8, Uint32, Uint64
-
-from ..common.primitives import (
+from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.common.primitives import (
     add_rn,
     alloc,
     at,
@@ -41,7 +40,7 @@ from ..common.primitives import (
     view,
     wait,
 )
-from ..common.twoshot import push
+from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.common.twoshot import push
 
 
 def pack8(values, policy="plain"):
@@ -57,6 +56,11 @@ def tree_reduce(values, op):
         for block in range(0, len(tree) - stride, 2 * stride):
             tree[block] = op(tree[block], tree[block + stride])
     return tree[0]
+
+
+def producer_ctas(n: int) -> int:
+    """CTAs of a producer launch over ``n`` output rows: one per 64 rows."""
+    return n // 64
 
 
 class OprojProducer:
@@ -295,7 +299,7 @@ class OprojProducer:
 
     @cute.jit
     def __call__(self, *args):
-        launch(self.kernel, args, self.n // 64, 512, min_blocks_per_mp=1)
+        launch(self.kernel, args, producer_ctas(self.n), 512, min_blocks_per_mp=1)
 
     @cute.kernel
     def kernel(self, args):

@@ -29,6 +29,9 @@ import torch
 
 WeightPair = tuple[torch.Tensor, torch.Tensor]
 
+# Low-latency metadata can describe 16 blocks of 256 source rows per expert.
+_MAX_LOW_LATENCY_ROWS = 4096
+
 
 @dataclass
 class _Weights:
@@ -126,6 +129,39 @@ def _reserve_buffer(plan, w):
     return state.buffer
 
 
+def _prepare_input_buffers(plan, w):
+    state = w._moe_backend_state
+
+    def views(rows, max_rows):
+        buffer = state.buffer
+        if buffer is None:
+            raise RuntimeError(
+                "Warm up Ascend MegaMoE before requesting its input buffers"
+            )
+        if not 0 <= rows <= max_rows <= buffer.x.shape[0]:
+            raise ValueError(
+                "Requested rows exceed the Ascend MegaMoE communication buffer"
+            )
+        return (
+            buffer.x[:rows],
+            buffer.x_sf[:rows],
+            buffer.topk_idx[:rows],
+            buffer.topk_weights[:rows],
+        )
+
+    return views
+
+
+def _same_view(source, target):
+    return (
+        source.device == target.device
+        and source.dtype == target.dtype
+        and source.shape == target.shape
+        and source.stride() == target.stride()
+        and source.data_ptr() == target.data_ptr()
+    )
+
+
 def _stage_activations(x, buffer):
     # Each group of 32 values shares the smallest power-of-two scale whose
     # E4M3 range covers the group. The communication ABI packs two scales per word.
@@ -160,10 +196,26 @@ def ascend_deep_gemm_mxfp4_mega_moe_apply(
     max_num_tokens_per_gpu,
     do_finalize,
     enable_pdl,
+    x_quantized=None,
+    *,
+    low_latency,
+    routing_staged=False,
 ):
     """Combine the precomputed routes and optional shared expert into BF16 token rows."""
     if not do_finalize or enable_pdl:
         raise ValueError("Ascend MegaMoE requires finalized output and disabled PDL")
+    # When the caller omits the batch maximum, the symmetric buffer capacity
+    # gives every EP rank the same safe upper bound, including idle ranks.
+    source_rows = (
+        plan["persistent_max_num_tokens_per_gpu"]
+        if max_num_tokens_per_gpu is None
+        else max_num_tokens_per_gpu
+    )
+    if low_latency and source_rows > _MAX_LOW_LATENCY_ROWS:
+        raise ValueError(
+            f"Ascend low-latency MegaMoE supports at most {_MAX_LOW_LATENCY_ROWS} "
+            f"source rows per rank, got {source_rows}"
+        )
     n = x.size(0)
     if x.shape != (n, w.hidden_size) or x.dtype != torch.bfloat16:
         raise ValueError("Expected BF16 token rows of the model hidden size")
@@ -176,9 +228,26 @@ def ascend_deep_gemm_mxfp4_mega_moe_apply(
     state = w._moe_backend_state
     buffer = _reserve_buffer(plan, w)
     if n:
-        _stage_activations(x, buffer)
-        buffer.topk_idx[:n].copy_(topk_ids)
-        buffer.topk_weights[:n].copy_(topk_weights)
+        if x_quantized is None:
+            _stage_activations(x, buffer)
+        else:
+            for produced, target in zip(
+                x_quantized, (buffer.x[:n], buffer.x_sf[:n]), strict=True
+            ):
+                if not _same_view(produced, target):
+                    raise ValueError(
+                        "Ascend MegaMoE expects FP8 activations and scales in its own input buffers"
+                    )
+        for source, target in (
+            (topk_ids, buffer.topk_idx[:n]),
+            (topk_weights, buffer.topk_weights[:n]),
+        ):
+            if not _same_view(source, target):
+                if routing_staged:
+                    raise ValueError(
+                        "Staged routing must use the MegaMoE routing buffers"
+                    )
+                target.copy_(source)
     y = torch.empty_like(x)
     deep_gemm.fp8_fp4_mega_moe(
         y,
@@ -188,13 +257,20 @@ def ascend_deep_gemm_mxfp4_mega_moe_apply(
         shared_l1_weights=state.shared_gate_up,
         shared_l2_weights=state.shared_down,
         activation_clamp=None if w.swiglu_arg is None else w.swiglu_arg.limit,
+        low_latency=low_latency if source_rows <= _MAX_LOW_LATENCY_ROWS else False,
         fast_math=plan["fast_math"],
     )
     return y
 
 
+ascend_deep_gemm_mxfp4_mega_moe_apply._tokenspeed_decode_low_latency_rows = (
+    _MAX_LOW_LATENCY_ROWS
+)
 ascend_deep_gemm_mxfp4_mega_moe_apply._tokenspeed_fuse_shared_expert = _fuse_shared
 ascend_deep_gemm_mxfp4_mega_moe_apply._tokenspeed_warmup = _reserve_buffer
+ascend_deep_gemm_mxfp4_mega_moe_apply._tokenspeed_prepare_input_buffers = (
+    _prepare_input_buffers
+)
 
 
 def ascend_bf16_mega_gate(
@@ -206,11 +282,29 @@ def ascend_bf16_mega_gate(
     hash_indices_table,
     input_ids,
     scaling_factor,
+    *,
+    out=None,
+    random_routing=None,
+    prepared_routing=None,
 ):
     if not renormalize or hash_indices_table is not None or input_ids is not None:
         raise ValueError("MegaGate requires normalized score-based routing")
-    # With logical IDs, no shared-as-routed experts and no physical remap,
-    # ep_rank is unused by DeepGEMM.
+    # Philox keys each rank separately. The learned logical-ID path ignores ep_rank.
+    valid_rows, ep_rank = (None, 0) if random_routing is None else random_routing
+    force_random = valid_rows
+    replica_map = replica_counts = None
+    if prepared_routing is not None:
+        valid_rows = prepared_routing.valid_rows
+        rank = prepared_routing.random_rank
+        ep_rank = 0 if rank is None else rank
+        force_random = None if rank is None else valid_rows
+        if prepared_routing.dispatch is not None:
+            replica_map = prepared_routing.dispatch.replicas
+            replica_counts = prepared_routing.dispatch.num_replicas
+    # When to_physical_map and logical_count are provided, DeepGEMM's
+    # bf16_mega_gate random path (kHasPhysicalMap in simd/mega_gate.hpp,
+    # deep_gemm >= 0.1.6) sums logical_count and samples uniform physical
+    # expert IDs directly without a logical-to-physical post-remap.
     ids, weights = deep_gemm.bf16_mega_gate(
         x.contiguous(),
         weight.contiguous(),
@@ -218,7 +312,12 @@ def ascend_bf16_mega_gate(
         use_shared_as_routed=False,
         num_shared_experts=0,
         routed_scaling_factor=scaling_factor,
-        ep_rank=0,
+        ep_rank=ep_rank,
+        mask=valid_rows,
+        force_random=force_random,
+        to_physical_map=replica_map,
+        logical_count=replica_counts,
+        out=(out[1], out[0]) if out is not None else None,
         scoring_func="sqrtsoftplus",
         bias=correction_bias.contiguous() if correction_bias is not None else None,
     )

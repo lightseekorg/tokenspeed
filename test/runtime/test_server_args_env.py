@@ -291,7 +291,7 @@ def test_dp_local_cuda_graph_accepts_sonic(spec_sampling):
         (["--enforce-eager"], "require CUDA graphs"),
         (["--disaggregation-mode", "prefill"], "decode-capable worker"),
         (["--disaggregation-mode", "encode"], "decode-capable worker"),
-        (["--sampling-backend", "flashinfer"], "greedy, sonic, or adaptive"),
+        (["--sampling-backend", "flashinfer"], "sonic sampling, adaptive DSpark"),
         (["--tensor-parallel-size", "2"], "attention/dense/MoE/LM-head TP1"),
         (
             ["--world-size", "2", "--data-parallel-size", "2"],
@@ -532,3 +532,28 @@ def test_full_vocab_output_uses_registry_selection(k):
 def test_full_vocab_output_rejects_removed_solution_argument():
     with pytest.raises(SystemExit):
         prepare_server_args(["--model", "x", "--full-vocab-top-k-solution", "torch"])
+
+
+@pytest.mark.parametrize("seconds", [None, 12.5])
+def test_cpu_collective_budget_reaches_runtime_arguments(seconds):
+    argv = ["--model", "x"]
+    if seconds is not None:
+        argv += ["--cpu-collective-timeout-seconds", str(seconds)]
+    args = prepare_server_args(argv)
+    assert args.cpu_collective_timeout_seconds == seconds
+    assert (
+        ServerArgs(
+            model="x", cpu_collective_timeout_seconds=seconds
+        ).cpu_collective_timeout_seconds
+        == seconds
+    )
+
+
+@pytest.mark.parametrize("seconds", [0, -1, float("inf"), float("nan")])
+def test_invalid_cpu_collective_budget_is_rejected_before_loading(seconds):
+    with pytest.raises(ValueError, match="cpu-collective-timeout-seconds"):
+        ServerArgs(model="x", cpu_collective_timeout_seconds=seconds)
+    with pytest.raises(ValueError, match="cpu-collective-timeout-seconds"):
+        prepare_server_args(
+            ["--model", "x", f"--cpu-collective-timeout-seconds={seconds}"]
+        )
