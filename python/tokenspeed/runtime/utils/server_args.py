@@ -1897,25 +1897,42 @@ class ServerArgs:
         if self.dense_weight_sharing_size is not None:
             if self.device != "cuda":
                 raise ValueError("Dense weight sharing requires CUDA peer storage")
-            if not self.enforce_eager or not self.disable_prefill_graph:
+            if (
+                self.disaggregation_mode != "prefill"
+                or self.mapping.requires_forward_coordination
+                or not self.enforce_eager
+                or not self.disable_prefill_graph
+            ):
                 raise ValueError(
-                    "Dense weight sharing currently requires eager prefill"
+                    "Dense weight sharing currently requires eager prefill with local execution groups"
                 )
         if self.moe_weight_sharing_size is not None:
             if self.load_format not in ("auto", "safetensors", "dummy"):
                 raise ValueError(
                     "Peer expert weights require auto, safetensors, or dummy checkpoint loading"
                 )
-            if self.device == "npu":
-                if self.disaggregation_mode not in ("prefill", "decode", "null"):
+            if self.mapping.uses_shared_expert_decode_ep:
+                if self.disaggregation_mode != "null":
                     raise ValueError(
-                        "Peer expert weights require prefill, decode, or aggregated serving"
+                        "DWDP prefill with owner-aligned EP decode uses an aggregated worker"
                     )
-            elif self.disaggregation_mode != "prefill":
+                if self.device != "npu":
+                    raise ValueError(
+                        "DWDP prefill with EP decode currently requires Ascend NPU"
+                    )
+                if not self.mapping.requires_forward_coordination:
+                    raise ValueError(
+                        "DWDP prefill with EP decode requires forward coordination"
+                    )
+            elif self.device != "npu" and self.disaggregation_mode != "prefill":
                 raise ValueError(
                     "Peer expert weights currently require a prefill instance"
                 )
-            if self.mapping.requires_forward_coordination:
+            elif self.disaggregation_mode not in ("prefill", "decode", "null"):
+                raise ValueError(
+                    "Peer expert weights require prefill, decode, or aggregated serving"
+                )
+            elif self.mapping.requires_forward_coordination:
                 raise ValueError(
                     "Peer expert weights require fully local execution groups"
                 )
@@ -2765,6 +2782,14 @@ class ServerArgs:
 
         validate_sampling_backend_name(self.sampling_backend)
         _require_choice("--numerics", self.numerics, NUMERICS_ENVELOPES)
+        if (
+            self.mapping.uses_shared_expert_decode_ep
+            and self.numerics not in BITWISE_ENVELOPES
+        ):
+            raise ValueError(
+                "DWDP prefill with EP decode requires batch-invariant numerics "
+                "(for example --numerics rl-bitwise)"
+            )
         _require_choice(
             "--owned-attention-output",
             self.owned_attention_output,
@@ -4101,6 +4126,7 @@ class ServerArgs:
         if (
             self.moe_weight_sharing_size is not None
             and self.disaggregation_mode != "prefill"
+            and not self.mapping.uses_shared_expert_decode_ep
             and not self.enforce_eager
         ):
             raise ValueError(
@@ -6569,9 +6595,13 @@ class ServerArgs:
             "--moe-weight-sharing-size",
             type=int,
             default=ServerArgs.moe_weight_sharing_size,
-            help="Share immutable expert weights across this many workers while executing "
-            "each batch locally (DWDP). Omission keeps resident weights. Requires "
-            "prefill, TP1/EP1 compute, and disabled model CUDA graphs.",
+            help="Share immutable expert weights across this many workers (DWDP). "
+            "Omission keeps resident weights. Local DWDP prefill uses TP1/EP1. "
+            "On CUDA, expert-only sharing supports eager execution or breakable "
+            "prefill graphs. On Ascend, supported adapters can combine DWDP "
+            "prefill and EP decode with "
+            "--disaggregation-mode null, MoE TP1, and --ep-size equal to the "
+            "sharing size.",
         )
         parser.add_argument(
             "--dense-weight-sharing-size",

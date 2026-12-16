@@ -96,7 +96,8 @@ def test_collective_compute_still_requires_coordination():
         moe_ep_size=16,
     )
     assert mapping.requires_forward_coordination
-    with pytest.raises(ValueError, match="local TP1/EP1"):
+    assert not mapping.uses_shared_expert_decode_ep
+    with pytest.raises(ValueError, match="owner-aligned EP"):
         Mapping(
             rank=7,
             world_size=16,
@@ -105,8 +106,81 @@ def test_collective_compute_still_requires_coordination():
             dense_tp_size=1,
             moe_tp_size=1,
             moe_ep_size=16,
-            moe_weight_sharing_size=16,
+            moe_weight_sharing_size=8,
         )
+
+
+@pytest.mark.parametrize("world,ep", [(4, 2), (4, 4), (8, 4), (8, 8), (16, 8)])
+def test_dwdp_prefill_and_ep_decode_share_the_owner_group(world, ep):
+    for rank in range(world):
+        mapping = Mapping(
+            rank=rank,
+            world_size=world,
+            attn_tp_size=1,
+            attn_dp_size=world,
+            dense_tp_size=1,
+            moe_tp_size=1,
+            moe_ep_size=ep,
+            moe_weight_sharing_size=ep,
+        )
+        assert mapping.uses_shared_expert_decode_ep
+        assert mapping.requires_forward_coordination
+        assert (
+            mapping.moe.ep_group
+            == mapping.moe_weight_group
+            == tuple(range(rank // ep * ep, (rank // ep + 1) * ep))
+        )
+        assert mapping.moe.ep_rank == rank % ep
+        assert mapping.attn.tp_group == (rank,)
+
+
+@pytest.mark.parametrize(
+    "remote_batch,remote_extends,remote_mode",
+    [(0, 0, ForwardMode.IDLE), (1, 1, ForwardMode.EXTEND), (2, 1, ForwardMode.MIXED)],
+)
+def test_shared_decode_groups_use_the_coordinated_phase_and_their_own_rows(
+    remote_batch, remote_extends, remote_mode
+):
+    sizes = [0, 2, 1, 0, 3, 0, remote_batch, 1]
+    extends = [0] * 8
+    extends[6] = remote_extends
+    counts = sizes.copy()
+    counts[6] += 16 * remote_extends
+    for rank, local in enumerate(counts):
+        mapping = Mapping(
+            rank=rank,
+            world_size=8,
+            attn_tp_size=1,
+            attn_dp_size=8,
+            dense_tp_size=1,
+            moe_tp_size=1,
+            moe_ep_size=4,
+            moe_weight_sharing_size=4,
+        )
+        metadata = DpForwardMetadata.from_ranks(
+            global_num_tokens=counts,
+            global_batch_size=sizes,
+            global_num_extends=extends,
+            need_idle_forward=local == 0 and any(counts),
+        )
+        assert metadata.global_forward_mode[6] == remote_mode
+        ctx = ForwardContext(
+            None,
+            None,
+            sizes[rank],
+            extends[rank],
+            local,
+            ForwardMode(metadata.global_forward_mode[rank]),
+            None,
+        )
+        ctx.apply_dp_metadata(metadata, required=mapping.requires_forward_coordination)
+        assert mapping.reads_peer_experts(
+            all_decode_or_idle=ctx.all_decode_or_idle
+        ) == bool(remote_extends)
+        manager = CommManager(mapping, 0, True, False, False, query_sharded=False)
+        assert manager.moe_tp_ep_group_scattered_num_tokens(ctx) == [
+            counts[peer] for peer in mapping.moe.ep_group
+        ]
 
 
 BASE = [
@@ -278,6 +352,224 @@ def test_peer_weights_accept_cuda_memory_saver(policy, extra):
     )
     assert args.enable_memory_saver
     assert args.weight_memory_policy == policy
+
+
+@pytest.mark.parametrize("world,ep", [(4, 4), (8, 4), (8, 8)])
+def test_owner_aligned_ep_accepts_aggregated_decode(tmp_path, world, ep):
+    (tmp_path / "config.json").write_text(
+        '{"model_type":"llama","architectures":["LlamaForCausalLM"]}'
+    )
+    args = prepare_server_args(
+        BASE
+        + [
+            "--model",
+            str(tmp_path),
+            "--device",
+            "npu",
+            "--sampling-backend",
+            "greedy",
+            "--numerics",
+            "rl-bitwise",
+            "--nnodes",
+            "1",
+            "--world-size",
+            str(world),
+            "--nprocs-per-node",
+            str(world),
+            "--data-parallel-size",
+            str(world),
+            "--ep-size",
+            str(ep),
+            "--moe-weight-sharing-size",
+            str(ep),
+            "--disaggregation-mode",
+            "null",
+            "--disable-prefill-graph",
+            "--disable-pdl",
+        ]
+    )
+    assert args.mapping.uses_shared_expert_decode_ep
+    args.mapping.rank = world - 1
+    assert args.mapping.requires_forward_coordination
+    assert dp_coordination_ranks(
+        args.mapping,
+        requires_forward_coordination=args.mapping.requires_forward_coordination,
+        shared_l3=False,
+    ) == tuple(range(world))
+    assert not args.enforce_eager
+
+
+def test_owner_aligned_ep_requires_batch_invariant_numerics():
+    with pytest.raises(ValueError, match="batch-invariant numerics"):
+        prepare_server_args(
+            BASE
+            + [
+                "--device",
+                "npu",
+                "--disable-pdl",
+                "--ep-size",
+                "16",
+                "--disaggregation-mode",
+                "null",
+            ]
+        )
+
+
+def test_owner_aligned_ep_accepts_plugin_envelope_on_direct_construction(monkeypatch):
+    from tokenspeed.runtime import plugins
+    from tokenspeed.runtime.configs.numerics import NUMERICS_ENVELOPES
+    from tokenspeed.runtime.plugins.registry import (
+        recording,
+        register_numerics_envelope,
+    )
+    from tokenspeed.runtime.utils.server_args import ServerArgs
+
+    envelope = "test-owner-aligned-bitwise"
+    plugins.ensure_loaded()
+
+    def discover():
+        if envelope not in NUMERICS_ENVELOPES:
+            register_numerics_envelope(
+                envelope,
+                bitwise=True,
+                resolve=lambda args: None,
+                validate=lambda **kwargs: None,
+            )
+
+    class Rollback(Exception):
+        pass
+
+    with pytest.raises(Rollback), recording():
+        monkeypatch.setattr(plugins, "ensure_loaded", discover)
+        args = ServerArgs(
+            model="x",
+            device="npu",
+            numerics=envelope,
+            sampling_backend="greedy",
+            world_size=4,
+            nprocs_per_node=4,
+            data_parallel_size=4,
+            attn_tp_size=1,
+            dense_tp_size=1,
+            moe_tp_size=1,
+            ep_size=4,
+            moe_weight_sharing_size=4,
+            disable_prefill_graph=True,
+            disable_pdl=True,
+        )
+        assert args.mapping.uses_shared_expert_decode_ep
+        raise Rollback
+
+
+def test_owner_aligned_ep_requires_model_decode_support(monkeypatch):
+    from types import SimpleNamespace
+
+    from tokenspeed.runtime.model_loader import loader
+
+    class PrefillOnly:
+        def close_peer_weights(self):
+            pass
+
+        def peer_weights_controller(self):
+            return None
+
+    class DualView(PrefillOnly):
+        supports_owner_aligned_ep_decode = True
+
+        def __init__(self, config, mapping, quant_config):
+            self.mapping = mapping
+
+    mapping = Mapping(
+        rank=0,
+        world_size=4,
+        attn_tp_size=1,
+        attn_dp_size=4,
+        dense_tp_size=1,
+        moe_tp_size=1,
+        moe_ep_size=4,
+        moe_weight_sharing_size=4,
+    )
+    config = SimpleNamespace(
+        mapping=mapping,
+        quantization=None,
+        is_draft_worker=False,
+        runtime_config=None,
+        is_multimodal=False,
+        model_profile=None,
+        hf_config=None,
+    )
+
+    class MethodFlag(PrefillOnly):
+        def supports_owner_aligned_ep_decode(self):
+            return False
+
+    class PropertyFlag(PrefillOnly):
+        @property
+        def supports_owner_aligned_ep_decode(self):
+            return False
+
+    for adapter in (PrefillOnly, MethodFlag, PropertyFlag):
+        monkeypatch.setattr(
+            loader, "get_model_architecture", lambda _, cls=adapter: (cls, "prefill")
+        )
+        with pytest.raises(ValueError, match="resident expert shards"):
+            loader._initialize_model(config, None)
+    monkeypatch.setattr(loader, "get_model_architecture", lambda _: (DualView, "dual"))
+    assert loader._initialize_model(config, None).mapping is mapping
+
+
+def test_owner_aligned_ep_rejects_cuda():
+    with pytest.raises(ValueError, match="Ascend NPU"):
+        prepare_server_args(
+            BASE
+            + ["--device", "cuda", "--ep-size", "16", "--disaggregation-mode", "null"]
+        )
+
+
+def test_owner_aligned_ep_rejects_kvp_with_nonlocal_attention_tp():
+    with pytest.raises(ValueError, match="Peer expert weights require PP1, TP1"):
+        prepare_server_args(
+            BASE
+            + [
+                "--device",
+                "npu",
+                "--ep-size",
+                "16",
+                "--disaggregation-mode",
+                "null",
+                "--data-parallel-size",
+                "1",
+                "--attn-tp-size",
+                "16",
+                "--kv-parallel-size",
+                "16",
+            ]
+        )
+
+
+def test_dense_sharing_remains_prefill_only_with_owner_aligned_ep():
+    with pytest.raises(ValueError, match="eager prefill"):
+        prepare_server_args(
+            BASE
+            + [
+                "--device",
+                "cuda",
+                "--ep-size",
+                "16",
+                "--disaggregation-mode",
+                "null",
+                "--dense-weight-sharing-size",
+                "16",
+                "--enforce-eager",
+                "--disable-prefill-graph",
+            ]
+        )
+
+
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+def test_owner_aligned_ep_requires_aggregated_worker(role):
+    with pytest.raises(ValueError, match="aggregated worker"):
+        prepare_server_args(BASE + ["--ep-size", "16", "--disaggregation-mode", role])
 
 
 @pytest.mark.parametrize("role", ["decode", "null"])
