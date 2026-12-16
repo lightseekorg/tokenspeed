@@ -98,7 +98,8 @@ def _hy4_think_markers(tokenizer: Any | None) -> tuple[str, str]:
     Public HY4 / Hy4-flash checkpoints suffix structural tokens (such as
     ``<think:opensource>`` / ``</think:opensource>``), while unsuffixed
     checkpoints use ``<think>`` / ``</think>``. When both appear in the
-    vocabulary, prefer suffixed pairs deterministically.
+    vocabulary, prefer the pair referenced by ``chat_template``, falling back
+    to suffixed pairs deterministically.
     """
     if hasattr(tokenizer, "get_vocab"):
         vocab = tokenizer.get_vocab()
@@ -123,6 +124,8 @@ def _hy4_think_markers(tokenizer: Any | None) -> tuple[str, str]:
                 ]
                 if template_matches:
                     return min(template_matches)
+                if has_bare and "<think>" in template and "</think>" in template:
+                    return ("<think>", "</think>")
             return min(suffixed)
         if has_bare:
             return ("<think>", "</think>")

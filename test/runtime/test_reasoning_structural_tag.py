@@ -348,6 +348,10 @@ def test_hy4_reasoning_parser_prefers_suffixed_markers_deterministically():
     assert grammar.bounded is not None
     assert tok.vocab_calls == 1
 
+    # When chat_template explicitly uses only bare <think> / </think>, honor it.
+    tok.chat_template = "{% if thinking %}<think>{{ content }}</think>{% endif %}"
+    assert reasoning_block_markers("hy_v4", tok) == ("<think>", "</think>")
+
     # When multiple suffixed pairs exist in the vocab, prefer the pair used by chat_template.
     tok._entries.extend([("<think:aaa>", 20), ("</think:aaa>", 21)])
     tok._lookup.update({"<think:aaa>": 20, "</think:aaa>": 21})

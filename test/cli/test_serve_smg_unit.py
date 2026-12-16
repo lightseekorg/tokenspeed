@@ -602,6 +602,25 @@ def test_kimi_k3_parser_defaults_fill_missing_parser_only():
         KIMI_K3_TOOL_CALL_PARSER,
     ]
 
+    engine_args, gateway_args = _args_with_default_model_parsers(
+        ["--model", model],
+        ["--model", model, "--tool-call-parser", "json"],
+    )
+    assert engine_args == [
+        "--model",
+        model,
+        "--reasoning-parser",
+        KIMI_K3_REASONING_PARSER,
+    ]
+    assert gateway_args == [
+        "--model",
+        model,
+        "--tool-call-parser",
+        "json",
+        "--reasoning-parser",
+        KIMI_K3_REASONING_PARSER,
+    ]
+
 
 def test_hy4_model_detection_ignores_parent_directory_and_preserves_one_sided_overrides(
     tmp_path,
@@ -614,7 +633,7 @@ def test_hy4_model_detection_ignores_parent_directory_and_preserves_one_sided_ov
     assert not _is_hy4_model(str(unrelated))
 
     model = "tencent/Hy4-flash-FP8"
-    for explicit in ("passthrough", "hf"):
+    for explicit in ("passthrough", "hf", "HF"):
         engine_args, gateway_args = _args_with_default_model_parsers(
             ["--model", model, "--reasoning-parser", explicit],
             ["--model", model, "--reasoning-parser", explicit],
@@ -637,7 +656,9 @@ def test_hy4_model_detection_ignores_parent_directory_and_preserves_one_sided_ov
         "--model",
         model,
         "--reasoning-parser",
-        KIMI_K3_REASONING_PARSER,
+        HY4_REASONING_PARSER,
+        "--grammar-backend",
+        "xgrammar",
     ]
     assert gateway_args == [
         "--model",
@@ -645,7 +666,7 @@ def test_hy4_model_detection_ignores_parent_directory_and_preserves_one_sided_ov
         "--tool-call-parser",
         "json",
         "--reasoning-parser",
-        KIMI_K3_REASONING_PARSER,
+        HY4_REASONING_PARSER,
     ]
 
 

@@ -772,9 +772,11 @@ def _args_with_default_model_parsers(
             gateway_result.extend(["--tool-call-parser", KIMI_K3_TOOL_CALL_PARSER])
 
     elif _is_hy4_model(model_id):
-        explicit_reasoning = _get_from_args(
-            gateway_result, "--reasoning-parser"
-        ) or _get_from_args(engine_result, "--reasoning-parser")
+        explicit_reasoning = (
+            _get_from_args(gateway_result, "--reasoning-parser")
+            or _get_from_args(engine_result, "--reasoning-parser")
+            or ""
+        ).lower()
         if (
             "--reasoning-parser" not in engine_result
             and "--reasoning-parser" not in gateway_result
