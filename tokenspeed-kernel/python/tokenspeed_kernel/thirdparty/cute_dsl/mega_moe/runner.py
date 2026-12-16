@@ -339,6 +339,18 @@ class MegaMoEWorkspace:
         tokens = x[0].shape[0]
         if not 0 <= tokens <= capacity <= self.capacity:
             raise ValueError("MegaMoE token count exceeds workspace capacity")
+        if not self.prequantized:
+            self.input_stage.run(
+                x[0],
+                x[1],
+                topk_ids,
+                topk_weights,
+                self.x[:capacity],
+                self.scales[:capacity],
+                self.topk_ids[:capacity],
+                self.topk_weights[:capacity],
+            )
+            return
         for target, source in (
             (self.x[:tokens], x[0]),
             (
@@ -357,32 +369,15 @@ class MegaMoEWorkspace:
                 target.copy_(source)
         self.topk_ids[tokens:capacity].fill_(-1)
 
-    def run(
+    def compute(
         self,
-        x: tuple[torch.Tensor, torch.Tensor],
-        topk_ids: torch.Tensor,
-        topk_weights: torch.Tensor,
+        tokens: int,
         weights: tuple[torch.Tensor, ...],
         output: torch.Tensor,
         tactic: tuple,
     ) -> torch.Tensor:
-        tokens, capacity = x[0].shape[0], output.shape[0]
-        if not tokens <= capacity <= self.capacity:
-            raise ValueError("MegaMoE token count exceeds workspace capacity")
+        capacity = output.shape[0]
         kernel = self._kernel(capacity, tactic)
-        if self.prequantized:
-            self.stage_inputs(x, topk_ids, topk_weights, capacity)
-        else:
-            self.input_stage.run(
-                x[0],
-                x[1],
-                topk_ids,
-                topk_weights,
-                self.x[:capacity],
-                self.scales[:capacity],
-                self.topk_ids[:capacity],
-                self.topk_weights[:capacity],
-            )
         profiling = is_in_profile_measurement()
         key = (capacity, tactic, *[t.data_ptr() for t in weights], output.data_ptr())
         # Do not retain temporary profiling clones through cached DLPack views.
@@ -535,6 +530,12 @@ class MegaMoERunner(TunableRunner):
         return list(self.TACTICS)
 
     def forward(self, inputs, tactic):
+        self.workspace.stage_inputs(
+            (inputs[0], inputs[1]), inputs[2], inputs[3], inputs[11].shape[0]
+        )
+        return self._compute(inputs, tactic)
+
+    def _compute(self, inputs, tactic):
         capacity = inputs[11].shape[0]
         if tactic is None or tactic == -1:
             if capacity <= 1024:
@@ -559,13 +560,8 @@ class MegaMoERunner(TunableRunner):
                 )
         else:
             tactic = tuple(tactic)
-        return self.workspace.run(
-            (inputs[0], inputs[1]),
-            inputs[2],
-            inputs[3],
-            tuple(inputs[4:11]),
-            inputs[11],
-            tactic,
+        return self.workspace.compute(
+            inputs[0].shape[0], tuple(inputs[4:11]), inputs[11], tactic
         )
 
     def _ensure_workspace(self) -> MegaMoEWorkspace:
@@ -598,7 +594,34 @@ class MegaMoERunner(TunableRunner):
         workspace = self._ensure_workspace()
         return workspace.input_buffers(tokens, capacity)
 
-    def run(self, x, topk_ids, topk_weights, weights, max_tokens: int):
+    def prepare_inputs(self, x, input_scale, topk_ids, topk_weights, max_tokens):
+        """Quantize into the prequantized runner's buffers and clear unused routes."""
+        from tokenspeed_kernel.ops.quantization.flashinfer import fp4_quantize
+        from tokenspeed_kernel.platform import pdl_enabled
+
+        values, scales, _, _ = self.input_buffers(x.shape[0], max_tokens)
+        packed = fp4_quantize(
+            x,
+            input_scale,
+            is_sf_swizzled_layout=False,
+            enable_pdl=pdl_enabled(),
+            out=(values, scales),
+        )
+        self.workspace.stage_inputs(
+            packed, topk_ids, topk_weights, _token_capacity(max_tokens)
+        )
+        return packed
+
+    def run(
+        self,
+        x,
+        topk_ids,
+        topk_weights,
+        weights,
+        max_tokens: int,
+        *,
+        inputs_staged: bool,
+    ):
         capacity = _token_capacity(max_tokens)
         if capacity > self.max_capacity:
             raise ValueError("MegaMoE token count exceeds the configured maximum")
@@ -613,11 +636,13 @@ class MegaMoERunner(TunableRunner):
             workspace.output[:capacity],
         ]
         if not self.tactic_autotune:
-            return self.forward(inputs, tactic=-1)
+            launch = self._compute if inputs_staged else self.forward
+            return launch(inputs, tactic=-1)
         tuner = AutoTuner.get()
         if tuner.is_tuning_mode and not torch.cuda.is_current_stream_capturing():
             # Profiling stages synthetic inputs into this same workspace.
             # Preserve caller data that producers wrote directly into it.
+            inputs_staged = False
             staged_storage = {
                 workspace.storage.untyped_storage().data_ptr(),
                 workspace.topk_ids.untyped_storage().data_ptr(),
@@ -636,7 +661,8 @@ class MegaMoERunner(TunableRunner):
             tuning_config=self.tuning_config,
             inputs=inputs,
         )
-        return chosen(inputs=inputs, tactic=tactic)
+        launch = chosen._compute if inputs_staged else chosen.forward
+        return launch(inputs, tactic=tactic)
 
 
 def get_runner(plan: dict, w: torch.nn.Module, *, prequantized: bool) -> MegaMoERunner:

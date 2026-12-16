@@ -348,6 +348,7 @@ def test_attn_dp_exchanges_latents_and_returns_reduced_local_rows(
         max_num_tokens_per_gpu,
         do_finalize,
         defer_topk_reduce,
+        routing_prepared,
     ):
         events.append("experts")
         assert num_global_tokens == 2 * capacity
@@ -673,6 +674,7 @@ def test_attn_tp_ranks_route_each_row_once_and_return_replica_outputs(
             expert_dispatch_info=None,
             experts=SimpleNamespace(
                 plan={"weight_dtype": "unquant"},
+                prepare_mega_moe_inputs=lambda *args: None,
                 input_buffers=lambda rows, max_rows: (
                     torch.empty(rows, 2),
                     torch.empty(rows, 0),
@@ -822,12 +824,6 @@ def test_attn_dp_fused_moe_keeps_inputs_local_and_owns_combine(
     latent = hidden[:, :4].contiguous()
     ids = torch.zeros(rows, 2, dtype=torch.int32)
     weights = torch.full((rows, 2), 0.5, dtype=torch.bfloat16)
-    payload = (
-        torch.ones(rows, 2, dtype=torch.uint8),
-        torch.ones(rows, 1, dtype=torch.uint8),
-    )
-    quantize = mock.Mock(return_value=payload)
-    monkeypatch.setattr(kimi_k3, "fp4_quantize", quantize)
     for name in ("all_gather", "reduce_scatter", "all_reduce"):
         monkeypatch.setattr(kimi_k3, name, mock.Mock(side_effect=AssertionError(name)))
 
@@ -861,8 +857,8 @@ def test_attn_dp_fused_moe_keeps_inputs_local_and_owns_combine(
         routed_expert_down_proj=mock.Mock(return_value=(latent, None)),
         experts=SimpleNamespace(
             plan={"weight_dtype": weight_dtype},
-            w13_input_scale_quant=torch.ones(1),
-            input_buffers=lambda num_tokens, max_tokens: (*payload, ids, weights),
+            input_buffers=lambda num_tokens, max_tokens: (None, None, ids, weights),
+            prepare_mega_moe_inputs=lambda *args: None,
         ),
         moe_alltoall=None,
         _routed_experts=routed,
@@ -902,15 +898,12 @@ def test_attn_dp_fused_moe_keeps_inputs_local_and_owns_combine(
         assert events == ["join", "experts"]
     routed.assert_called_once()
     call = routed.call_args
-    expert_input = call.args[0][0] if weight_dtype == "nvfp4" else call.args[0]
-    assert expert_input.shape[0] == rows
+    assert call.args[0].shape[0] == rows
     assert call.args[1].topk_ids.shape == (rows, 2)
     assert call.kwargs["max_num_tokens_per_gpu"] == 3
     assert call.kwargs["num_global_tokens"] == 6
-    if weight_dtype == "mxfp4":
-        quantize.assert_not_called()
     if rows:
-        assert call.args[0] is (payload if weight_dtype == "nvfp4" else latent)
+        assert call.args[0] is latent
         torch.testing.assert_close(result, up.forward_add3(latent, prefix, hidden))
     else:
         assert result is prefix
