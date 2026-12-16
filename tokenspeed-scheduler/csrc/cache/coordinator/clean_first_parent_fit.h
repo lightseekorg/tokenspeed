@@ -206,13 +206,14 @@ private:
 };
 
 // Lazy per-group epoch-ordered cursors over Disk-clean hole candidates for
-// packing > 1 non-State groups. Tracks which parents lost clean slots so
-// EmptiableParents::EnterSecondPhase only recomputes those parents.
+// packing > 1 non-State groups. Kept alive across Phase 1 and Phase 2 so that
+// if Phase 2 empties a donor parent and re-opens a hole shortfall for a packed
+// group, any remaining Disk-clean holes are drained before dirty holes.
 class CleanHoleCursors {
 public:
     CleanHoleCursors(const std::vector<CacheGroup>& groups, const BlockPool& pool,
                      const std::vector<bool>& hole_eligible,
-                     const CacheEvictionCandidates::LocationSet& protected_locations, std::pmr::memory_resource* arena)
+                     const CacheEvictionCandidates::LocationSet& protected_locations)
         : groups_{groups},
           pool_{pool},
           protected_locations_{protected_locations},
@@ -220,7 +221,6 @@ public:
           buf_(groups.size()),
           pos_(groups.size(), 0),
           exhausted_(groups.size(), true),
-          touched_parents_{arena},
           group_scanned_(groups.size(), false) {
         for (std::uint32_t g = 0; g < groups_.size(); ++g) {
             if (hole_eligible[g] && groups_[g].Index().NumDiskCommonEntries(pool_) > 0) {
@@ -263,13 +263,48 @@ public:
         return nullptr;
     }
 
-    CacheEvictionCandidates::Candidate PopFront(std::uint32_t g) {
-        const CacheEvictionCandidates::Candidate candidate = buf_[g][pos_[g]++];
-        touched_parents_.insert(ParentLocationKey(candidate.location.lcm_block_id));
-        return candidate;
+    CacheEvictionCandidates::Candidate PopFront(std::uint32_t g) { return buf_[g][pos_[g]++]; }
+
+    // Pops the earliest remaining Disk-clean hole across all groups currently
+    // marked short in `is_short`, in exact CacheEvictionCandidates::Before
+    // order. Returns nullopt once every short group's Disk-clean holes are
+    // exhausted.
+    std::optional<CacheEvictionCandidates::Candidate> TakeEarliestForShortGroups(
+        const std::vector<bool>& is_short, const CacheEvictionCandidates::LocationSet& emptied_parents,
+        const CacheEvictionCandidates::LocationSet& selected_locations, std::vector<std::uint32_t>& active_groups) {
+        while (true) {
+            std::optional<std::uint64_t> min_epoch;
+            active_groups.clear();
+            for (std::uint32_t g = 0; g < groups_.size(); ++g) {
+                if (!is_short[g] || exhausted_[g]) {
+                    continue;
+                }
+                if (const std::optional<std::uint64_t> ep = PeekEpoch(g, emptied_parents, selected_locations)) {
+                    active_groups.push_back(g);
+                    if (!min_epoch || *ep < *min_epoch) {
+                        min_epoch = ep;
+                    }
+                }
+            }
+            if (!min_epoch) {
+                return std::nullopt;
+            }
+            const CacheEvictionCandidates::Candidate* best = nullptr;
+            std::uint32_t best_group = 0;
+            for (const std::uint32_t g : active_groups) {
+                if (const CacheEvictionCandidates::Candidate* cand =
+                        FrontAt(g, *min_epoch, emptied_parents, selected_locations);
+                    cand != nullptr && (best == nullptr || CacheEvictionCandidates::Before(*cand, *best))) {
+                    best = cand;
+                    best_group = g;
+                }
+            }
+            if (best != nullptr) {
+                return PopFront(best_group);
+            }
+        }
     }
 
-    const CacheEvictionCandidates::LocationSet& TouchedParents() const { return touched_parents_; }
     std::size_t ScannedCandidates() const { return scanned_candidates_; }
     bool GroupScanned(std::uint32_t g) const { return group_scanned_[g]; }
 
@@ -315,7 +350,6 @@ private:
     std::vector<std::vector<CacheEvictionCandidates::Candidate>> buf_;
     std::vector<std::size_t> pos_;
     std::vector<bool> exhausted_;
-    CacheEvictionCandidates::LocationSet touched_parents_;
     std::vector<PrefixCacheIndex::DiskCommonEntry> raw_entries_;
     std::vector<CacheEvictionCandidates::Candidate> sort_scratch_;
     std::vector<bool> group_scanned_;
@@ -340,6 +374,7 @@ struct CleanFirstPhaseContext {
     // Mutable state shared with the general LRU phase on fallthrough.
     ShadowOccupancy& shadow;
     CacheEvictionCandidates::EmptiableParents& parents;
+    CleanHoleCursors& hole_cursors;
     CacheEvictionCandidates::LocationSet& selected_locations;
     CacheEvictionCandidates::LocationSet& emptied_parents;
     std::vector<bool>& is_short;
@@ -352,17 +387,17 @@ struct CleanFirstPhaseContext {
 //   1. Full Disk-clean EmptiableParents;
 //   2. Lazy Disk-clean State checkpoints (CleanStateCursor);
 //   3. Lazy per-group Disk-clean holes for packing > 1 groups needing holes
-//      (CleanHoleCursors).
+//      (ctx.hole_cursors, owned by caller so Phase 2 can resume it).
 // If clean capacity is exhausted before `block_demands` fit, transitions
-// `parents` into Phase 2 (deferred dirty/mixed parents) and refreshes
-// `is_short` so the caller can fall through seamlessly to general LRU.
+// `parents` into Phase 2 (re-ranking deferred mixed parents by newest dirty
+// child) and refreshes `is_short` so the caller can fall through seamlessly.
 template <typename ShortOfHolesFn, typename EmitEntryFn>
 inline CleanFirstPhaseStats RunCleanFirstParentFitPhase(CleanFirstPhaseContext& ctx, ShortOfHolesFn&& short_of_holes,
                                                         EmitEntryFn&& emit_entry) {
     const std::vector<CacheGroup>& groups = ctx.store.Groups();
     CleanStateCursor state_cursor{
         ctx.store, ctx.pool, ctx.state_groups, ctx.protected_locations, ctx.expand_state_siblings, ctx.arena};
-    CleanHoleCursors hole_cursors{groups, ctx.pool, ctx.hole_eligible, ctx.protected_locations, ctx.arena};
+    CleanHoleCursors& hole_cursors = ctx.hole_cursors;
     std::vector<std::pair<std::uint32_t, CacheBlockLocation>> state_members_scratch;
 
     while (ctx.shared_short) {
@@ -476,7 +511,7 @@ inline CleanFirstPhaseStats RunCleanFirstParentFitPhase(CleanFirstPhaseContext& 
     }
 
     if (ctx.shared_short) {
-        ctx.parents.EnterSecondPhase(ctx.selected_locations, hole_cursors.TouchedParents());
+        ctx.parents.EnterSecondPhase(ctx.selected_locations);
         for (std::uint32_t g = 0; g < groups.size(); ++g) {
             if (ctx.hole_eligible[g]) {
                 ctx.is_short[g] = short_of_holes(g);
@@ -484,11 +519,13 @@ inline CleanFirstPhaseStats RunCleanFirstParentFitPhase(CleanFirstPhaseContext& 
         }
     }
 
+    // Only report state_cursor stats here; caller aggregates hole_cursors
+    // stats after Phase 2 completes since hole_cursors stays live across phases.
     CleanFirstPhaseStats stats;
-    stats.scanned_candidates = state_cursor.ScannedCandidates() + hole_cursors.ScannedCandidates();
+    stats.scanned_candidates = state_cursor.ScannedCandidates();
     stats.group_scanned.resize(groups.size(), false);
     for (std::uint32_t g = 0; g < groups.size(); ++g) {
-        stats.group_scanned[g] = state_cursor.GroupScanned(g) || hole_cursors.GroupScanned(g);
+        stats.group_scanned[g] = state_cursor.GroupScanned(g);
     }
     return stats;
 }

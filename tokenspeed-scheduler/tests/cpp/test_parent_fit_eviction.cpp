@@ -572,7 +572,8 @@ public:
     using TierEvictionPlanner::TierEvictionPlanner;
 
 protected:
-    ParentFitOutcome planParentFit(std::span<const BlockPlacementDemand>) const override {
+    ParentFitOutcome planParentFit(std::span<const BlockPlacementDemand>,
+                                   const CacheEvictionCandidates::LocationSet&) const override {
         return {.status = ParentFitStatus::kIneligible};
     }
 };
@@ -583,8 +584,9 @@ public:
     static inline std::size_t shortcuts = 0;
 
 protected:
-    ParentFitOutcome planParentFit(std::span<const BlockPlacementDemand> block_demands) const override {
-        ParentFitOutcome outcome = TierEvictionPlanner::planParentFit(block_demands);
+    ParentFitOutcome planParentFit(std::span<const BlockPlacementDemand> block_demands,
+                                   const CacheEvictionCandidates::LocationSet& protected_locations) const override {
+        ParentFitOutcome outcome = TierEvictionPlanner::planParentFit(block_demands, protected_locations);
         if (outcome.status == ParentFitStatus::kFit) {
             ++shortcuts;
         }
@@ -1042,11 +1044,11 @@ TEST_P(HostDiskParentFitEvictionTest, CleanFirstHostAndDiskTierParentFit) {
             walk_host.Minimize(full_demand);
             const std::size_t fast_dirty = count_dirty_host_victims(fast_host.Victims());
             const std::size_t walk_dirty = count_dirty_host_victims(walk_host.Victims());
+            EXPECT_EQ(TierVictimsOf(fast_host.Victims()), TierVictimsOf(walk_host.Victims()))
+                << "clean-first fast path and fallback must select identical victims at step " << step;
             if (walk_dirty == 0) {
                 EXPECT_EQ(fast_dirty, 0u) << "clean-first parent-fit must not evict dirty entries when clean suffices"
                                           << " at step " << step;
-                EXPECT_EQ(TierVictimsOf(fast_host.Victims()), TierVictimsOf(walk_host.Victims()))
-                    << "clean-only fast path and fallback must select identical victims at step " << step;
                 if (!fast_host.Victims().empty()) {
                     ++clean_only_steps;
                 }
@@ -1169,6 +1171,289 @@ TEST_P(HostDiskParentFitEvictionTest, FallbackCleanOrderMatchesFastPathOnTiedEpo
     EXPECT_EQ(fallback_victims, fast_victims);
     // Must not evict root page (logical_index = 0) before deeper/higher-tier pages.
     EXPECT_NE(fallback.Victims()[0].members[0].location, kv_locations[0]);
+}
+
+TEST_P(HostDiskParentFitEvictionTest, Phase2ReopenedHoleDrainsRemainingCleanHolesBeforeDirty) {
+    // Reproduces: Phase 1 pauses Group 1's CleanHoleCursors after taking a
+    // clean hole from P1; Phase 2 empties P1 for another group, reopening Group
+    // 1's hole shortfall. Phase 2 must resume CleanHoleCursors and take the
+    // remaining clean slot in P2 instead of evicting P2's older dirty slot.
+    CacheCoordinator& coordinator = Coordinator();
+    CacheStore& store = CacheCoordinatorTestAccess::Store(coordinator);
+    BlockPool& host_pool = HostPool();
+
+    constexpr std::uint32_t kPackedGroup = 1;  // packing = 4
+    constexpr std::uint32_t kStateGroup = 3;   // packing = 1
+    std::int32_t seed = 20000;
+    const auto make_hash = [&]() {
+        std::vector<std::int32_t> tokens(kPage, seed++);
+        const TokenContainer tc(tokens);
+        return ComputePrefixHashes(tc.FullPrefixPages(kPage, false), "")[0];
+    };
+    const std::int32_t shards = GetParam();
+    const auto put_entry = [&](std::uint32_t g, std::int32_t bucket, std::uint64_t ep, bool copy_disk, bool pin_host,
+                               std::vector<CacheBlockRef>& pins) -> CacheBlockLocation {
+        CacheBlockRef hblk = coordinator.Host().AcquireHostBlock(g, bucket);
+        FatalCheck(static_cast<bool>(hblk), "failed to acquire Host block in setup");
+        const CacheKey key{.group_id = g, .content_hash = ContentHash{make_hash()}};
+        coordinator.GroupPrefixIndex(static_cast<std::int32_t>(g))
+            .Register(host_pool, hblk, key, ep, store.GroupIsState(g) ? -1 : 0, CacheBoundaryKind::kEndpoint, nullptr,
+                      nullptr);
+        const auto snap = coordinator.GroupPrefixIndex(static_cast<std::int32_t>(g)).Inspect(host_pool, key);
+        FatalCheck(snap.has_value(), "registered Host entry missing");
+        if (copy_disk) {
+            const std::array<std::uint32_t, 1> dg{g};
+            const std::array<std::int32_t, 1> db{bucket};
+            auto dalloc = coordinator.Disk().AcquireDiskBlocks(dg, db);
+            FatalCheck(dalloc.allocated == 1u, "failed to acquire Disk block in setup");
+            coordinator.Disk().CacheDiskBlock(dalloc.blocks[0], key, snap->metadata);
+        }
+        if (pin_host) {
+            pins.push_back(std::move(hblk));
+        }
+        return snap->location;
+    };
+
+    std::vector<CacheBlockRef> pins;
+    // P1 (kPackedGroup, 4 slots across shards): [clean@3 (b0), dirty@7 (b1%s), dirty@11 (b0), dirty@12 (b1%s)]
+    const auto p1_clean = put_entry(kPackedGroup, 0, 3, /*copy_disk=*/true, /*pin_host=*/false, pins);
+    const auto p1_d1 = put_entry(kPackedGroup, 1 % shards, 7, /*copy_disk=*/false, /*pin_host=*/false, pins);
+    const auto p1_d2 = put_entry(kPackedGroup, 0, 11, /*copy_disk=*/false, /*pin_host=*/false, pins);
+    const auto p1_d3 = put_entry(kPackedGroup, 1 % shards, 12, /*copy_disk=*/false, /*pin_host=*/false, pins);
+    ASSERT_EQ(p1_clean.lcm_block_id, p1_d1.lcm_block_id);
+    ASSERT_EQ(p1_clean.lcm_block_id, p1_d2.lcm_block_id);
+    ASSERT_EQ(p1_clean.lcm_block_id, p1_d3.lcm_block_id);
+
+    // P2 (kPackedGroup, 4 slots across shards): [dirty@15 (b0), clean@19 (b0), pinned@23 (b1%s), pinned@24 (b1%s)]
+    const auto p2_dirty = put_entry(kPackedGroup, 0, 15, /*copy_disk=*/false, /*pin_host=*/false, pins);
+    const auto p2_clean = put_entry(kPackedGroup, 0, 19, /*copy_disk=*/true, /*pin_host=*/false, pins);
+    const auto p2_pin1 = put_entry(kPackedGroup, 1 % shards, 23, /*copy_disk=*/false, /*pin_host=*/true, pins);
+    const auto p2_pin2 = put_entry(kPackedGroup, 1 % shards, 24, /*copy_disk=*/false, /*pin_host=*/true, pins);
+    ASSERT_EQ(p2_dirty.lcm_block_id, p2_clean.lcm_block_id);
+    ASSERT_EQ(p2_dirty.lcm_block_id, p2_pin1.lcm_block_id);
+    ASSERT_EQ(p2_dirty.lcm_block_id, p2_pin2.lcm_block_id);
+    ASSERT_NE(p1_clean.lcm_block_id, p2_dirty.lcm_block_id);
+
+    // Fill all remaining Host parents with pinned State blocks so P1 is the
+    // only emptiable parent in the pool.
+    std::uint64_t fill_ep = 30;
+    while (host_pool.NumEmptyLcmBlocks() > 0) {
+        (void)put_entry(kStateGroup, 0, fill_ep++, /*copy_disk=*/false, /*pin_host=*/true, pins);
+    }
+
+    // Demand: 1 block in kPackedGroup + 1 block in kStateGroup.
+    std::vector<BlockPlacementDemand> demand = EmptyBlockDemands(store);
+    demand[kPackedGroup].blocks_by_bucket[0] = 1;
+    demand[kStateGroup].blocks_by_bucket[0] = 1;
+
+    CountingTierPlanner fast{store, coordinator.History(), host_pool, CacheTier::kHost};
+    WalkTierPlanner walk{store, coordinator.History(), host_pool, CacheTier::kHost};
+    ASSERT_TRUE(fast.FitWhole(demand));
+    ASSERT_TRUE(walk.Fit(demand));
+    fast.Minimize(demand);
+    walk.Minimize(demand);
+
+    EXPECT_EQ(TierVictimsOf(fast.Victims()), TierVictimsOf(walk.Victims()));
+    bool took_p2_clean = false;
+    bool took_p2_dirty = false;
+    for (const auto& set : fast.Victims()) {
+        for (const auto& m : set.members) {
+            if (m.location == p2_clean) took_p2_clean = true;
+            if (m.location == p2_dirty) took_p2_dirty = true;
+        }
+    }
+    EXPECT_TRUE(took_p2_clean) << "Phase 2 must take P2's remaining clean hole";
+    EXPECT_FALSE(took_p2_dirty) << "P2's older dirty entry must survive";
+}
+
+TEST_P(HostDiskParentFitEvictionTest, Phase2MixedDonorParentRanksByNewestDirtyChild) {
+    // Reproduces: an untouched mixed donor parent P1=[dirty@3, clean@17, ...]
+    // must rank ahead of an all-dirty parent P2=[dirty@11, dirty@15, ...] in
+    // Phase 2 so only the older dirty entries + Disk-backed clean entries are
+    // evicted, preserving P2's newer dirty entries.
+    CacheCoordinator& coordinator = Coordinator();
+    CacheStore& store = CacheCoordinatorTestAccess::Store(coordinator);
+    BlockPool& host_pool = HostPool();
+
+    constexpr std::uint32_t kPackedGroup = 1;  // packing = 4
+    constexpr std::uint32_t kStateGroup = 3;   // packing = 1
+    std::int32_t seed = 30000;
+    const auto make_hash = [&]() {
+        std::vector<std::int32_t> tokens(kPage, seed++);
+        const TokenContainer tc(tokens);
+        return ComputePrefixHashes(tc.FullPrefixPages(kPage, false), "")[0];
+    };
+    const std::int32_t shards = GetParam();
+    const auto put_entry = [&](std::uint32_t g, std::int32_t bucket, std::uint64_t ep, bool copy_disk, bool pin_host,
+                               std::vector<CacheBlockRef>& pins) -> CacheBlockLocation {
+        CacheBlockRef hblk = coordinator.Host().AcquireHostBlock(g, bucket);
+        FatalCheck(static_cast<bool>(hblk), "failed to acquire Host block in setup");
+        const CacheKey key{.group_id = g, .content_hash = ContentHash{make_hash()}};
+        coordinator.GroupPrefixIndex(static_cast<std::int32_t>(g))
+            .Register(host_pool, hblk, key, ep, store.GroupIsState(g) ? -1 : 0, CacheBoundaryKind::kEndpoint, nullptr,
+                      nullptr);
+        const auto snap = coordinator.GroupPrefixIndex(static_cast<std::int32_t>(g)).Inspect(host_pool, key);
+        FatalCheck(snap.has_value(), "registered Host entry missing");
+        if (copy_disk) {
+            const std::array<std::uint32_t, 1> dg{g};
+            const std::array<std::int32_t, 1> db{bucket};
+            auto dalloc = coordinator.Disk().AcquireDiskBlocks(dg, db);
+            FatalCheck(dalloc.allocated == 1u, "failed to acquire Disk block in setup");
+            coordinator.Disk().CacheDiskBlock(dalloc.blocks[0], key, snap->metadata);
+        }
+        if (pin_host) {
+            pins.push_back(std::move(hblk));
+        }
+        return snap->location;
+    };
+
+    std::vector<CacheBlockRef> pins;
+    // P1 (mixed): [dirty@3, clean@17, clean@18, clean@19] -> newest dirty = 3
+    const auto p1_dirty = put_entry(kPackedGroup, 0, 3, /*copy_disk=*/false, /*pin_host=*/false, pins);
+    const auto p1_c1 = put_entry(kPackedGroup, 1 % shards, 17, /*copy_disk=*/true, /*pin_host=*/false, pins);
+    const auto p1_c2 = put_entry(kPackedGroup, 0, 18, /*copy_disk=*/true, /*pin_host=*/false, pins);
+    const auto p1_c3 = put_entry(kPackedGroup, 1 % shards, 19, /*copy_disk=*/true, /*pin_host=*/false, pins);
+    ASSERT_EQ(p1_dirty.lcm_block_id, p1_c1.lcm_block_id);
+    ASSERT_EQ(p1_dirty.lcm_block_id, p1_c2.lcm_block_id);
+    ASSERT_EQ(p1_dirty.lcm_block_id, p1_c3.lcm_block_id);
+
+    // P2 (all dirty): [dirty@11, dirty@12, dirty@14, dirty@15] -> newest dirty = 15
+    const auto p2_d1 = put_entry(kPackedGroup, 0, 11, /*copy_disk=*/false, /*pin_host=*/false, pins);
+    const auto p2_d2 = put_entry(kPackedGroup, 1 % shards, 12, /*copy_disk=*/false, /*pin_host=*/false, pins);
+    const auto p2_d3 = put_entry(kPackedGroup, 0, 14, /*copy_disk=*/false, /*pin_host=*/false, pins);
+    const auto p2_d4 = put_entry(kPackedGroup, 1 % shards, 15, /*copy_disk=*/false, /*pin_host=*/false, pins);
+    ASSERT_EQ(p2_d1.lcm_block_id, p2_d2.lcm_block_id);
+    ASSERT_EQ(p2_d1.lcm_block_id, p2_d3.lcm_block_id);
+    ASSERT_EQ(p2_d1.lcm_block_id, p2_d4.lcm_block_id);
+    ASSERT_NE(p1_dirty.lcm_block_id, p2_d1.lcm_block_id);
+
+    // Fill remaining Host parents with pinned State blocks.
+    std::uint64_t fill_ep = 30;
+    while (host_pool.NumEmptyLcmBlocks() > 0) {
+        (void)put_entry(kStateGroup, 0, fill_ep++, /*copy_disk=*/false, /*pin_host=*/true, pins);
+    }
+
+    // Demand: 1 State block (Group 1 has zero demand of its own).
+    std::vector<BlockPlacementDemand> demand = EmptyBlockDemands(store);
+    demand[kStateGroup].blocks_by_bucket[0] = 1;
+
+    CountingTierPlanner fast{store, coordinator.History(), host_pool, CacheTier::kHost};
+    WalkTierPlanner walk{store, coordinator.History(), host_pool, CacheTier::kHost};
+    ASSERT_TRUE(fast.FitWhole(demand));
+    ASSERT_TRUE(walk.Fit(demand));
+    fast.Minimize(demand);
+    walk.Minimize(demand);
+
+    EXPECT_EQ(TierVictimsOf(fast.Victims()), TierVictimsOf(walk.Victims()));
+    for (const auto& set : fast.Victims()) {
+        for (const auto& m : set.members) {
+            EXPECT_EQ(m.location.lcm_block_id, p1_dirty.lcm_block_id)
+                << "P1 (newest dirty @ 3) must empty before P2 (all dirty @ 15)";
+        }
+    }
+}
+
+TEST(DiskParentFitEscalationTest, SmallUnfragmentedSkipsParentPassAndProtectedFragmentedEscalates) {
+    // Pool >= 256 parents with packed non-State group (packing = 4):
+    // 1) Small unfragmented 1-page demand finishes in budgeted Fit() without
+    //    invoking PlanParentFitEviction().
+    // 2) Fragmented demand with protected_locations exceeds budget, escalates
+    //    to PlanParentFitEviction(), matches walk, and never evicts protected
+    //    locations.
+    Scheduler scheduler{HybridFiveGroupDiskConfig(/*parents=*/32, /*host_parents=*/32, /*disk_parents=*/512,
+                                                  /*shards=*/1, /*checkpoint_retention_requests=*/0)};
+    CacheCoordinator& coordinator = SchedulerTestAccess::Coordinator(scheduler);
+    CacheStore& store = CacheCoordinatorTestAccess::Store(coordinator);
+    BlockPool& disk_pool = *store.DiskPool();
+
+    constexpr std::uint32_t kPackedGroup = 1;  // packing = 4
+    constexpr std::uint32_t kStateGroup = 3;   // packing = 1
+    std::int32_t seed = 40000;
+    const auto make_hash = [&]() {
+        std::vector<std::int32_t> tokens(kPage, seed++);
+        const TokenContainer tc(tokens);
+        return ComputePrefixHashes(tc.FullPrefixPages(kPage, false), "")[0];
+    };
+
+    // Populate 400 packed KV parents (1,600 entries) on Disk at epochs 1..400.
+    std::vector<CacheBlockLocation> kv_slot0_locs;
+    for (int p = 0; p < 400; ++p) {
+        const std::uint64_t ep = static_cast<std::uint64_t>(p + 1);
+        for (int s = 0; s < 4; ++s) {
+            const std::array<std::uint32_t, 1> g{kPackedGroup};
+            const std::array<std::int32_t, 1> b{0};
+            auto alloc = coordinator.Disk().AcquireDiskBlocks(g, b);
+            ASSERT_EQ(alloc.allocated, 1u);
+            const CacheKey key{.group_id = kPackedGroup, .content_hash = ContentHash{make_hash()}};
+            PrefixCacheIndex::CachedBlockMetadata meta;
+            meta.eviction.last_access_epoch = ep;
+            meta.eviction.logical_block_index = s;
+            meta.eviction.boundary_kind = CacheBoundaryKind::kEndpoint;
+            coordinator.Disk().CacheDiskBlock(alloc.blocks[0], key, meta);
+            if (s == 0) {
+                const auto loc = store.LocationOf(disk_pool, kPackedGroup, key);
+                ASSERT_TRUE(loc.has_value());
+                kv_slot0_locs.push_back(*loc);
+            }
+        }
+    }
+    // Fill remaining 112 Disk parents with newer State entries (epoch 1000+).
+    std::uint64_t state_ep = 1000;
+    while (disk_pool.NumEmptyLcmBlocks() > 0) {
+        const std::array<std::uint32_t, 1> g{kStateGroup};
+        const std::array<std::int32_t, 1> b{0};
+        auto alloc = coordinator.Disk().AcquireDiskBlocks(g, b);
+        ASSERT_EQ(alloc.allocated, 1u);
+        const CacheKey key{.group_id = kStateGroup, .content_hash = ContentHash{make_hash()}};
+        PrefixCacheIndex::CachedBlockMetadata meta;
+        meta.eviction.last_access_epoch = state_ep++;
+        meta.eviction.logical_block_index = -1;
+        meta.eviction.boundary_kind = CacheBoundaryKind::kEndpoint;
+        coordinator.Disk().CacheDiskBlock(alloc.blocks[0], key, meta);
+    }
+
+    // 1) Small 1-block KV demand on unfragmented 512-parent Disk: budgeted Fit()
+    //    must satisfy it in 1 step WITHOUT triggering PlanParentFitEviction().
+    CountingTierPlanner::shortcuts = 0;
+    {
+        std::vector<BlockPlacementDemand> one_kv = EmptyBlockDemands(store);
+        one_kv[kPackedGroup].blocks_by_bucket[0] = 1;
+        CountingTierPlanner planner{store, coordinator.History(), disk_pool, CacheTier::kDisk};
+        ASSERT_TRUE(planner.FitWhole(one_kv));
+        EXPECT_EQ(CountingTierPlanner::shortcuts, 0u) << "small unfragmented allocation must not pay O(P) parent pass";
+    }
+
+    // 2) Fragment the oldest 100 KV parents (touch slot 0 to epoch 5000) and
+    //    protect the next unfragmented parent (#100): a 1-block State demand
+    //    exceeds the budgeted probe (~32 candidates), escalates to
+    //    PlanParentFitEviction(), protects parent #100, and empties parent #101.
+    for (int p = 0; p < 100; ++p) {
+        const auto key = store.Groups()[kPackedGroup].Index().KeyOf(disk_pool, kv_slot0_locs[p]);
+        ASSERT_TRUE(key.has_value());
+        auto blk = store.Groups()[kPackedGroup].Index().Find(disk_pool, *key);
+        ASSERT_TRUE(blk);
+        store.Groups()[kPackedGroup].Index().TouchExisting(disk_pool, std::span{&*key, 1}, std::span{&blk, 1}, 5000,
+                                                           nullptr);
+    }
+    const std::array<CacheBlockLocation, 1> protected_locs{kv_slot0_locs[100]};
+    std::vector<BlockPlacementDemand> one_state = EmptyBlockDemands(store);
+    one_state[kStateGroup].blocks_by_bucket[0] = 1;
+
+    CountingTierPlanner::shortcuts = 0;
+    bool skipped = false;
+    CountingTierPlanner fast{store, coordinator.History(), disk_pool, CacheTier::kDisk};
+    ASSERT_TRUE(fast.FitWhole(one_state, protected_locs, &skipped));
+    fast.Minimize(one_state);
+    EXPECT_EQ(CountingTierPlanner::shortcuts, 1u) << "fragmented demand must escalate to PlanParentFitEviction";
+    ASSERT_FALSE(fast.Victims().empty());
+    for (const auto& set : fast.Victims()) {
+        for (const auto& m : set.members) {
+            EXPECT_NE(m.location.lcm_block_id, kv_slot0_locs[100].lcm_block_id)
+                << "protected Disk parent must not be evicted";
+            EXPECT_EQ(m.location.lcm_block_id, kv_slot0_locs[101].lcm_block_id)
+                << "earliest unprotected unfragmented parent must be emptied";
+        }
+    }
 }
 
 INSTANTIATE_TEST_SUITE_P(HostDiskShards, HostDiskParentFitEvictionTest, ::testing::Values(1, 2));

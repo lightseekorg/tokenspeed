@@ -92,11 +92,11 @@ struct ParentFitOutcome {
 // first using full Disk-clean EmptiableParents plus lazy `disk_common_order`
 // State and hole cursors, falling through seamlessly to the general LRU phase
 // only if clean capacity cannot satisfy `block_demands`. On fallthrough,
-// deferred mixed parents (holding both clean and dirty slots) remain ranked by
-// their newest child across all slots, recomputed on EnterSecondPhase() only
-// for parents that lost clean holes in Phase 1; this parent-granularity
-// approximation keeps Index metadata overhead zero while keeping Phase 1
-// entries ahead of Phase 2 so Minimize() restores excess dirty victims first.
+// `CleanHoleCursors` stays alive so any reopened hole shortfall drains
+// remaining Disk-clean holes before dirty ones, deferred mixed parents are
+// ranked by their newest remaining dirty child, and all clean victims (from
+// Phase 1, Phase 2 clean holes, and mixed-parent clean slots) stay ahead of
+// dirty victims so Minimize() restores excess dirty victims first.
 inline ParentFitOutcome PlanParentFitEviction(
     const CacheStore& store, const BlockPool& pool, std::span<const BlockPlacementDemand> block_demands,
     CheckpointAging aging, const CacheEvictionCandidates::LocationSet& protected_locations,
@@ -284,10 +284,12 @@ inline ParentFitOutcome PlanParentFitEviction(
     std::vector<std::uint32_t> active_hole_groups;
     active_hole_groups.reserve(groups.size());
 
-    detail::CleanFirstPhaseStats clean_stats;
-    std::size_t phase1_entries_end = 0;
+    detail::CleanFirstPhaseStats clean_state_stats;
+    std::optional<detail::CleanHoleCursors> clean_holes;
+    std::vector<ParentFitEviction::Entry> clean_entries;
 
     if (clean_first && shared_short) {
+        clean_holes.emplace(groups, pool, hole_eligible, protected_locations);
         detail::CleanFirstPhaseContext clean_ctx{.store = store,
                                                  .pool = pool,
                                                  .block_demands = block_demands,
@@ -298,27 +300,42 @@ inline ParentFitOutcome PlanParentFitEviction(
                                                  .arena = &arena,
                                                  .shadow = shadow,
                                                  .parents = parents,
+                                                 .hole_cursors = *clean_holes,
                                                  .selected_locations = selected_locations,
                                                  .emptied_parents = emptied_parents,
                                                  .is_short = is_short,
                                                  .active_hole_groups = active_hole_groups,
                                                  .shared_short = shared_short};
-        clean_stats = detail::RunCleanFirstParentFitPhase(
+        clean_state_stats = detail::RunCleanFirstParentFitPhase(
             clean_ctx, short_of_holes,
             [&](const CacheEvictionCandidates::Candidate& trigger,
                 std::span<const std::pair<std::uint32_t, CacheBlockLocation>> members) {
                 const std::size_t first_member = result.members.size();
                 result.members.insert(result.members.end(), members.begin(), members.end());
-                result.entries.push_back(
+                clean_entries.push_back(
                     {.trigger = trigger, .first_member = first_member, .num_members = members.size()});
             });
-        std::ranges::sort(result.entries, [](const ParentFitEviction::Entry& lhs, const ParentFitEviction::Entry& rhs) {
-            return CacheEvictionCandidates::Before(lhs.trigger, rhs.trigger);
-        });
-        phase1_entries_end = result.entries.size();
     }
 
     while (shared_short || l1_mapped_host_short_groups > 0) {
+        // Under clean-first, if Phase 2 emptied a donor parent and reopened a
+        // hole shortfall for a packed group, drain any remaining Disk-clean
+        // holes for short groups before selecting any dirty victim.
+        if (clean_holes && shared_short) {
+            if (const std::optional<CacheEvictionCandidates::Candidate> clean_hole =
+                    clean_holes->TakeEarliestForShortGroups(is_short, emptied_parents, selected_locations,
+                                                            active_hole_groups)) {
+                const bool inserted = selected_locations.insert(clean_hole->location);
+                _assert(inserted, "phase 2 clean hole candidate was not already selected");
+                shadow.Remove(clean_hole->group_id, clean_hole->location);
+                const std::size_t first_member = result.members.size();
+                result.members.emplace_back(clean_hole->group_id, clean_hole->location);
+                clean_entries.push_back({.trigger = *clean_hole, .first_member = first_member, .num_members = 1});
+                is_short[clean_hole->group_id] = short_of_holes(clean_hole->group_id);
+                shared_short = shadow.SharedParentShortfall(block_demands) > 0;
+                continue;
+            }
+        }
         std::optional<std::uint64_t> min_epoch;
         const auto consider_epoch = [&](std::optional<std::uint64_t> epoch) {
             if (epoch && (!min_epoch || *epoch < *min_epoch)) {
@@ -410,12 +427,15 @@ inline ParentFitOutcome PlanParentFitEviction(
                 if (next_hole[parent_group] && next_hole[parent_group]->location.lcm_block_id == parent_id) {
                     next_hole[parent_group].reset();
                 }
-                for (const CacheEvictionCandidates::Candidate& child : best_parent_children) {
+                const std::size_t num_clean = parents.EarliestCleanPrefixSize();
+                for (std::size_t ci = 0; ci < best_parent_children.size(); ++ci) {
+                    const CacheEvictionCandidates::Candidate& child = best_parent_children[ci];
                     if (selected_locations.insert(child.location)) {
                         shadow.Remove(child.group_id, child.location);
                         const std::size_t first_member = result.members.size();
                         result.members.emplace_back(child.group_id, child.location);
-                        result.entries.push_back({.trigger = child, .first_member = first_member, .num_members = 1});
+                        auto& target_entries = (ci < num_clean) ? clean_entries : result.entries;
+                        target_entries.push_back({.trigger = child, .first_member = first_member, .num_members = 1});
                     }
                 }
                 parents.PopEarliest();
@@ -479,16 +499,23 @@ inline ParentFitOutcome PlanParentFitEviction(
     }
     _assert(shadow.Fits(block_demands), "parent-fit selection must satisfy the demand");
 
-    std::ranges::sort(std::span{result.entries}.subspan(phase1_entries_end),
-                      [](const ParentFitEviction::Entry& lhs, const ParentFitEviction::Entry& rhs) {
-                          return CacheEvictionCandidates::Before(lhs.trigger, rhs.trigger);
-                      });
+    const auto entry_before = [](const ParentFitEviction::Entry& lhs, const ParentFitEviction::Entry& rhs) {
+        return CacheEvictionCandidates::Before(lhs.trigger, rhs.trigger);
+    };
+    std::ranges::sort(result.entries, entry_before);
+    if (!clean_entries.empty()) {
+        std::ranges::sort(clean_entries, entry_before);
+        clean_entries.insert(clean_entries.end(), result.entries.begin(), result.entries.end());
+        result.entries = std::move(clean_entries);
+    }
 
-    result.block_candidates =
-        parents.ScannedCandidates() + state_and_reclaim.ScannedCandidates() + clean_stats.scanned_candidates;
+    result.block_candidates = parents.ScannedCandidates() + state_and_reclaim.ScannedCandidates() +
+                              clean_state_stats.scanned_candidates +
+                              (clean_holes ? clean_holes->ScannedCandidates() : 0);
     for (std::uint32_t g = 0; g < groups.size(); ++g) {
         const bool hole_scanned = hole_cursors[g] && hole_cursors[g]->GroupScanned(g);
-        const bool clean_scanned = g < clean_stats.group_scanned.size() && clean_stats.group_scanned[g];
+        const bool clean_scanned = (g < clean_state_stats.group_scanned.size() && clean_state_stats.group_scanned[g]) ||
+                                   (clean_holes && clean_holes->GroupScanned(g));
         if (hole_cursors[g]) {
             result.block_candidates += hole_cursors[g]->ScannedCandidates();
         }

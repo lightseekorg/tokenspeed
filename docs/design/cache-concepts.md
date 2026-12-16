@@ -392,9 +392,11 @@ LCM parent, its entry count and newest access epoch
 (`AdmissionPlanner::candidatesThroughParentFit`), single-shot Host placement
 (`TierEvictionPlanner::FitWhole`, using a Disk-clean-first phase when Disk is
 enabled), and single-shot Disk placement (`AcquireDiskBlocks` /
-`AcquireDiskBlocksPrefix`, when a cached non-State Disk group has
-`packing > 1`) build the selection through the demand's first fit via
-`PlanParentFitEviction`: merging non-State `EmptiableParents`, a State-only
+`AcquireDiskBlocksPrefix`, protecting counted clean-reserve Disk locations)
+build the selection through the demand's first fit via `PlanParentFitEviction`
+when a cached non-State group has `packing > 1` (after a small bounded
+incremental `Fit()` pre-probe on large pools so small unfragmented allocations
+finish in `O(k log N)`): merging non-State `EmptiableParents`, a State-only
 checkpoint-aging traversal (preserving `StaysAged` and Host boundary sibling
 expansion) with request reclaims, and lazy per-group hole cursors only for
 non-State groups that still need holes, leaving out non-emptying entries of
@@ -403,12 +405,13 @@ Host+Disk clean-only steps, this is not a second policy: it selects and keeps
 exactly what the walk would, in the same order, and falls back to the walk where
 its prerequisites do not hold (segment eviction, a reclaim in a cached non-State
 group, or seeded Host plans). When Host+Disk clean capacity runs out and Phase 1
-falls through to Phase 2 dirty LRU, deferred mixed parents remain ranked by
-their all-slot newest epoch (recomputed only for parents touched by Phase 1
-clean hole cursors) while Phase 1 entries stay ahead of Phase 2 so `Minimize`
-restores excess dirty victims first. `test_parent_fit_eviction.cpp` holds the
-shortcut and the walk to exact parity on Device, Host, Disk, and Host+Disk
-clean-only plans, and bounds mixed-phase dirty victims on Host+Disk.
+falls through to Phase 2 dirty LRU, `CleanHoleCursors` stays alive to drain any
+reopened clean hole shortfalls before dirty holes, deferred mixed parents rank
+by their newest remaining dirty child, and all clean victims (from Phase 1,
+Phase 2 clean holes, and mixed-parent clean slots) stay ahead of dirty victims
+so `Minimize` restores excess dirty victims first.
+`test_parent_fit_eviction.cpp` holds the shortcut and the walk to exact parity
+on Device, Host, Disk, and Host+Disk plans.
 
 Replicated groups have one ownership bucket: every Host hit needs a Device
 destination in that bucket, without looking up or temporarily owning the Host

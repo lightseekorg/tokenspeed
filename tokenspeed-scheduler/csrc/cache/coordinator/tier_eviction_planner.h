@@ -54,6 +54,21 @@
 
 namespace tokenspeed {
 
+// Parent-fit eviction pays an O(P) parent pass to skip mixed-epoch fragmented
+// packed parents. When every cached non-State group on `pool` has packing == 1
+// (or no packed non-State group holds entries; replayable groups never publish
+// entries), every eviction already frees a whole parent, so incremental
+// O(k log N) Fit() avoids scanning all P parents on small allocations.
+inline bool HasPackedNonStateGroup(const CacheStore& store, const BlockPool& pool) {
+    for (std::size_t i = 0; i < store.Groups().size(); ++i) {
+        if (!store.GroupIsState(i) && !store.GroupIsReplayable(static_cast<std::int32_t>(i)) &&
+            pool.Packing(static_cast<std::uint32_t>(i)) > 1 && store.Groups()[i].Index().NumEntries(pool) > 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 class TierEvictionPlanner {
 public:
     struct Member {
@@ -79,8 +94,7 @@ public:
           pool_{pool},
           plan_{pool, store.Groups()},
           tier_{tier},
-          aging_{history.CheckpointAgingFor(tier)},
-          candidates_{store.Groups(), pool, aging_} {}
+          aging_{history.CheckpointAgingFor(tier)} {}
     virtual ~TierEvictionPlanner() = default;
     TierEvictionPlanner(const TierEvictionPlanner&) = delete;
     TierEvictionPlanner& operator=(const TierEvictionPlanner&) = delete;
@@ -95,51 +109,135 @@ public:
 
     using VictimSkipPredicate = std::function<bool(std::uint32_t group_id, CacheBlockLocation location)>;
 
-    // Single-shot whole-demand placement. Uses the parent-fit fast path when no
-    // prior Seed/victims exist on the planner (clean-first on Host with Disk);
-    // falls back to Fit() when ineligible. Must not be followed by another Fit
-    // call on the same planner.
+    enum class FitStatus { kFit, kImpossible, kBudgetExceeded };
+
+    // Single-shot whole-demand placement. On pools with no packed non-State
+    // cached group (packing == 1), delegates directly to O(k log N) Fit().
+    // On large packed pools with small demands, tries incremental Fit() up to
+    // a small candidate-scan budget first so unfragmented small allocations
+    // finish in O(k log N), escalating to PlanParentFitEviction() (with
+    // `protected_locations` excluded) once fragmentation exceeds the budget.
+    // Must not be followed by another Fit call on the same planner.
     bool FitWhole(std::span<const BlockPlacementDemand> block_demands) {
+        return FitWhole(block_demands, std::span<const CacheBlockLocation>{}, nullptr);
+    }
+
+    bool FitWhole(std::span<const BlockPlacementDemand> block_demands,
+                  std::span<const CacheBlockLocation> protected_locations, bool* skipped_protected) {
         _assert(!used_parent_fit_, "FitWhole cannot follow a parent-fit selection on the same planner");
         if (plan_.Fits(block_demands)) {
             return true;
         }
-        if (taken_.empty() && victims_.empty()) {
-            ParentFitOutcome outcome = planParentFit(block_demands);
-            if (outcome.status == ParentFitStatus::kFit) {
-                used_parent_fit_ = true;
-                parent_fit_group_scans_ = outcome.eviction.group_scans;
-                parent_fit_block_candidates_ = outcome.eviction.block_candidates;
-                victims_.reserve(outcome.eviction.entries.size());
-                for (const ParentFitEviction::Entry& entry : outcome.eviction.entries) {
-                    VictimSet set;
-                    set.members.reserve(entry.num_members);
-                    for (std::size_t i = 0; i < entry.num_members; ++i) {
-                        const auto& [group_id, location] = outcome.eviction.members[entry.first_member + i];
-                        Seed(group_id, location);
-                        set.members.push_back({group_id, location});
-                    }
-                    victims_.push_back(std::move(set));
-                }
-                _assert(plan_.Fits(block_demands), "parent-fit selection must satisfy the demand");
-                return true;
+        CacheEvictionCandidates::LocationSet protected_set{&scratch_};
+        VictimSkipPredicate skip_victim;
+        if (!protected_locations.empty()) {
+            for (const CacheBlockLocation loc : protected_locations) {
+                protected_set.insert(loc);
             }
-            if (outcome.status == ParentFitStatus::kImpossible) {
+            skip_victim = [&](std::uint32_t, CacheBlockLocation loc) {
+                if (protected_set.contains(loc)) {
+                    if (skipped_protected != nullptr) {
+                        *skipped_protected = true;
+                    }
+                    return true;
+                }
                 return false;
+            };
+        }
+
+        if (!taken_.empty() || !victims_.empty() || !HasPackedNonStateGroup(store_, pool_)) {
+            return Fit(block_demands, skip_victim);
+        }
+
+        // On large packed pools, try a bounded incremental Fit() first when
+        // the requested block count fits within the scan budget so small
+        // unfragmented allocations (e.g. per-branch Disk cleaning) avoid the
+        // O(P) parent pass.
+        constexpr std::int32_t kMinParentsForBudgetedProbe = 256;
+        constexpr std::size_t kMaxProbeBudget = 256;
+        if (pool_.NumLcmBlocks() >= kMinParentsForBudgetedProbe) {
+            const std::size_t budget =
+                std::min<std::size_t>(kMaxProbeBudget, static_cast<std::size_t>(pool_.NumLcmBlocks()) / 16);
+            std::size_t demand_blocks = 0;
+            for (const BlockPlacementDemand& demand : block_demands) {
+                for (const std::int64_t n : demand.blocks_by_bucket) {
+                    if (n > 0) demand_blocks += static_cast<std::size_t>(n);
+                }
+                if (demand.any_bucket_blocks > 0) demand_blocks += static_cast<std::size_t>(demand.any_bucket_blocks);
+                if (demand.same_bucket_pairs > 0) {
+                    demand_blocks += static_cast<std::size_t>(demand.same_bucket_pairs) * 2;
+                }
+            }
+            if (demand_blocks <= budget) {
+                const FitStatus probe = FitUpToBudget(block_demands, budget, skip_victim);
+                if (probe == FitStatus::kFit) {
+                    return true;
+                }
+                if (probe == FitStatus::kImpossible) {
+                    return false;
+                }
+                // Budget exceeded: roll back tentative victims and release all
+                // live index cursors before escalating to PlanParentFitEviction.
+                for (auto it = victims_.rbegin(); it != victims_.rend(); ++it) {
+                    for (const Member& m : it->members) {
+                        plan_.Restore(m.group_id, m.location);
+                    }
+                }
+                taken_.clear();
+                victims_.clear();
+                candidates_.reset();
+                copy_cursor_.reset();
+                copies_initialized_ = false;
             }
         }
-        return Fit(block_demands);
+
+        ParentFitOutcome outcome = planParentFit(block_demands, protected_set);
+        if (outcome.status == ParentFitStatus::kFit) {
+            used_parent_fit_ = true;
+            parent_fit_group_scans_ = outcome.eviction.group_scans;
+            parent_fit_block_candidates_ = outcome.eviction.block_candidates;
+            victims_.reserve(outcome.eviction.entries.size());
+            for (const ParentFitEviction::Entry& entry : outcome.eviction.entries) {
+                VictimSet set;
+                set.members.reserve(entry.num_members);
+                for (std::size_t i = 0; i < entry.num_members; ++i) {
+                    const auto& [group_id, location] = outcome.eviction.members[entry.first_member + i];
+                    Seed(group_id, location);
+                    set.members.push_back({group_id, location});
+                }
+                victims_.push_back(std::move(set));
+            }
+            _assert(plan_.Fits(block_demands), "parent-fit selection must satisfy the demand");
+            return true;
+        }
+        if (outcome.status == ParentFitStatus::kImpossible) {
+            return false;
+        }
+        return Fit(block_demands, skip_victim);
     }
 
     // Takes victims until the demand fits; false when the tier cannot fund it.
     bool Fit(std::span<const BlockPlacementDemand> block_demands, const VictimSkipPredicate& skip_victim = {}) {
+        return FitUpToBudget(block_demands, std::numeric_limits<std::size_t>::max(), skip_victim) == FitStatus::kFit;
+    }
+
+    FitStatus FitUpToBudget(std::span<const BlockPlacementDemand> block_demands, std::size_t max_candidates,
+                            const VictimSkipPredicate& skip_victim = {}) {
         _assert(!used_parent_fit_, "incremental Fit cannot follow a parent-fit FitWhole");
         const CacheEvictionCandidates::LocationSet no_request_reclaims{&scratch_};
-        return plan_.SelectUntilFits(block_demands, [&] {
+        std::size_t scanned = 0;
+        bool budget_exceeded = false;
+        const bool fitted = plan_.SelectUntilFits(block_demands, [&] {
             while (const auto copy = nextCopy()) {
+                if (scanned >= max_candidates) {
+                    budget_exceeded = true;
+                    return false;
+                }
+                ++scanned;
                 VictimSet set;
                 for (const auto& [group, location] : copy->members) {
                     if (taken_.contains(location)) continue;
+                    if (skip_victim && skip_victim(group, location)) continue;
                     Seed(group, location);
                     set.members.push_back({group, location});
                 }
@@ -147,9 +245,14 @@ public:
                 victims_.push_back(std::move(set));
                 return true;
             }
-            while (const auto candidate =
-                       candidates_.Next({}, taken_, no_request_reclaims,
-                                        [&](CacheBlockLocation location) { return taken_.contains(location); })) {
+            while (const auto candidate = ensureCandidates().Next(
+                       {}, taken_, no_request_reclaims,
+                       [&](CacheBlockLocation location) { return taken_.contains(location); })) {
+                if (scanned >= max_candidates) {
+                    budget_exceeded = true;
+                    return false;
+                }
+                ++scanned;
                 if (taken_.contains(candidate->location)) continue;
                 if (skip_victim && skip_victim(candidate->group_id, candidate->location)) continue;
                 VictimSet set;
@@ -175,6 +278,10 @@ public:
             }
             return false;
         });
+        if (fitted) {
+            return FitStatus::kFit;
+        }
+        return budget_exceeded ? FitStatus::kBudgetExceeded : FitStatus::kImpossible;
     }
 
     void Minimize(std::span<const BlockPlacementDemand> block_demands) {
@@ -188,26 +295,34 @@ public:
                     .block_candidates = parent_fit_block_candidates_,
                     .parent_candidates = plan_.TouchedParents()};
         }
-        return {.group_scans = candidates_.GroupScans(),
-                .block_candidates = candidates_.ScannedCandidates(),
+        return {.group_scans = candidates_ ? candidates_->GroupScans() : 0,
+                .block_candidates = candidates_ ? candidates_->ScannedCandidates() : 0,
                 .parent_candidates = plan_.TouchedParents()};
     }
 
 protected:
     // Virtual so that tests can compare the parent-fit shortcut against the
     // full candidate walk on identical tier state.
-    virtual ParentFitOutcome planParentFit(std::span<const BlockPlacementDemand> block_demands) const {
+    virtual ParentFitOutcome planParentFit(std::span<const BlockPlacementDemand> block_demands,
+                                           const CacheEvictionCandidates::LocationSet& protected_locations) const {
         std::array<std::byte, 64> empty_buf;
         std::pmr::monotonic_buffer_resource empty_arena{empty_buf.data(), empty_buf.size()};
         const CacheEvictionCandidates::LocationSet empty_locations{&empty_arena};
         const bool clean_first =
             tier_ == CacheTier::kHost && store_.DiskPool() != nullptr && store_.HostPool() != nullptr;
-        return PlanParentFitEviction(store_, pool_, block_demands, aging_, empty_locations,
+        return PlanParentFitEviction(store_, pool_, block_demands, aging_, protected_locations,
                                      std::span<const CacheEvictionCandidates::Candidate>{}, empty_locations,
                                      /*expand_state_siblings=*/true, clean_first);
     }
 
 private:
+    CacheEvictionCandidates& ensureCandidates() {
+        if (!candidates_) {
+            candidates_.emplace(groups_, pool_, aging_);
+        }
+        return *candidates_;
+    }
+
     void ensureCopyCursor() {
         if (copies_initialized_) return;
         copies_initialized_ = true;
@@ -233,7 +348,7 @@ private:
     std::size_t parent_fit_group_scans_{0};
     std::size_t parent_fit_block_candidates_{0};
     std::unique_ptr<HostCopyCursor> copy_cursor_;
-    CacheEvictionCandidates candidates_;
+    std::optional<CacheEvictionCandidates> candidates_;
     // Holds taken_'s slots until the planner dies, first in the planner's own
     // raw buffer (left uninitialized: only the arena writes it), so a small
     // placement calls no allocator for it.

@@ -276,6 +276,7 @@ public:
     struct EvictionCandidate {
         CacheBlockLocation location;
         EvictionMetadata metadata;
+        bool has_disk_peer{false};
     };
 
     // The entries of one LCM parent on a tier that tracks them
@@ -1165,7 +1166,9 @@ public:
         if (entry_it == cache_index->entries.end() || !entry_it->block_ref.unique()) {
             return std::nullopt;
         }
-        return EvictionCandidate{.location = location, .metadata = evictionMetadataOf(*entry_it)};
+        return EvictionCandidate{.location = location,
+                                 .metadata = evictionMetadataOf(*entry_it),
+                                 .has_disk_peer = entry_it->disk_peer != nullptr};
     }
 
     // Suspends a pinned entry from available_order (mirroring
