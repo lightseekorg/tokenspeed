@@ -20,9 +20,14 @@
 
 """In-tree CuTe DSL high-bandwidth retained-history fold kernels.
 
-Preserves exact per-(v, k) chronological FP32 recurrence
-``running = fma.rn.f32(uv, kv, running * dv)`` and exact cast to STATE while
-keeping vectorized global loads/stores and shared-memory reuse of ``(u, k, d)``.
+Preserves exact per-(v, k) chronological FP32 recurrence for BF16 state and
+uses a pure-FP32 backward-suffix factored recurrence for FP32 state (for KDA
+decays ``d in [0, 1]``, algebraically equivalent to chronological evaluation
+with reassociated FP32 rounding order):
+``P[k] = prod_t d[t, k]``, ``k_tilde[t, k] = k[t, k] * prod_{j>t} d[j, k]``,
+``S_out[v, k] = fma.rn.f32(S0[v, k], P[k], sum_t u[t, v] * k_tilde[t, k])``,
+overlapping ``S0`` loads with ``(u, k_tilde)`` accumulation on aligned vector
+state while reducing FP32 shared-memory data by nearly a third.
 """
 
 from __future__ import annotations
@@ -402,6 +407,19 @@ def _stg_b32_cs(byte_addr: Int64, val: Int32, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def _sts_f32(byte_addr: Int32, val: Float32, *, loc=None, ip=None):
+    _asm(
+        None,
+        [Int32(byte_addr), Float32(val)],
+        "st.shared.f32 [$0], $1;",
+        "r,f,~{memory}",
+        True,
+        loc,
+        ip,
+    )
+
+
+@dsl_user_op
 def _sts_f32x4(byte_addr: Int32, vals, *, loc=None, ip=None):
     _asm(
         None,
@@ -598,9 +616,7 @@ def _ring_row(row: Int32, ring_rows: cutlass.Constexpr[int]) -> Int32:
 @cute.jit
 def _fold_head_dim128(
     tid: Int32,
-    su_base: Int32,
-    sk_base: Int32,
-    sd_base: Int32,
+    sbuf_base: Int32,
     src_head_byte: Int64,
     dst_head_byte: Int64,
     val_stride: Int64,
@@ -616,8 +632,18 @@ def _fold_head_dim128(
     state_bytes: cutlass.Constexpr[int],
     threads: cutlass.Constexpr[int] = _THREADS,
     allow_zero_copy: cutlass.Constexpr[bool] = True,
+    prefetch_rows: cutlass.Constexpr[int] = _RPT,
 ):
     """Fold ``count`` retained records into one 128x128 head."""
+    if const_expr(state_bytes == 4 and threads != _DIM):
+        raise ValueError(
+            f"FP32 factored fold requires threads == {_DIM}, got {threads}"
+        )
+    if const_expr(state_bytes == 4 and (prefetch_rows < 0 or prefetch_rows > _RPT)):
+        raise ValueError(f"prefetch_rows must be in [0, {_RPT}], got {prefetch_rows}")
+    su_base = sbuf_base
+    sk_base = sbuf_base + Int32(capacity * _DIM * 4)
+    sd_base = sbuf_base + Int32(2 * capacity * _DIM * 4)
     k_group = tid % Int32(32)
     v_lane = tid // Int32(32)
     v_lanes = const_expr(threads // 32)
@@ -697,119 +723,339 @@ def _fold_head_dim128(
         col_bytes = Int64(col_vec * Int32(16))
         col_sbytes = col_vec * Int32(16)
 
-        t = row_lane
-        while t < count:
-            t64 = Int64(t)
-            s_off = t * Int32(_DIM * 4) + col_sbytes
-            _sts_f32x4(
-                su_base + s_off,
-                _ldg_f32x4_cs(u_h_byte + t64 * u_t_bytes + col_bytes),
-            )
-            _sts_f32x4(
-                sk_base + s_off,
-                _ldg_f32x4_cs(k_h_byte + t64 * k_t_bytes + col_bytes),
-            )
-            _sts_f32x4(
-                sd_base + s_off,
-                _ldg_f32x4_cs(d_h_byte + t64 * d_t_bytes + col_bytes),
-            )
-            t = t + Int32(rows_per_step)
-
-        if fast_vec:
-            k_byte_off = Int64(k_group * Int32(4 * state_bytes))
-            vr_base0 = v_lane * Int32(_RPT)
-            acc = []
-            for r in cutlass.range_constexpr(_RPT):
-                acc.append(
-                    _load_state_vec4(
-                        src_head_byte
-                        + Int64(vr_base0 + Int32(r)) * row_bytes
-                        + k_byte_off,
-                        state_bytes,
-                    )
+        if const_expr(state_bytes == 4):
+            t = row_lane
+            while t < count:
+                t64 = Int64(t)
+                s_off = t * Int32(_DIM * 4) + col_sbytes
+                _sts_f32x4(
+                    su_base + s_off,
+                    _ldg_f32x4_cs(u_h_byte + t64 * u_t_bytes + col_bytes),
                 )
-            cute.arch.sync_threads()
+                t = t + Int32(rows_per_step)
 
-            v0 = Int32(0)
-            while v0 < Int32(_DIM):
-                vr_base = v0 + v_lane * Int32(_RPT)
-                v_smem_base = vr_base * Int32(4)
-                if v0 > Int32(0):
+            # Pure-FP32 backward suffix pass: each of the 128 threads owns one key
+            # channel k=tid, computing k_tilde[t, k] = k[t, k] * prod_{j>t} d[j, k]
+            # and P[k] = prod_t d[t, k]. High-occupancy launches (prefetch_rows < _RPT)
+            # use 2-way suffix unrolling to stay within the tighter register budget.
+            tid_b = Int64(tid * Int32(4))
+            tid_sb = tid * Int32(4)
+            suffix = Float32(1.0)
+            tb = count - Int32(1)
+            if const_expr(prefetch_rows == _RPT):
+                while tb >= Int32(3):
+                    t0 = Int64(tb)
+                    k0v = _ldg_f32_cs(k_h_byte + t0 * k_t_bytes + tid_b)
+                    d0v = _ldg_f32_cs(d_h_byte + t0 * d_t_bytes + tid_b)
+                    k1v = _ldg_f32_cs(k_h_byte + (t0 - Int64(1)) * k_t_bytes + tid_b)
+                    d1v = _ldg_f32_cs(d_h_byte + (t0 - Int64(1)) * d_t_bytes + tid_b)
+                    k2v = _ldg_f32_cs(k_h_byte + (t0 - Int64(2)) * k_t_bytes + tid_b)
+                    d2v = _ldg_f32_cs(d_h_byte + (t0 - Int64(2)) * d_t_bytes + tid_b)
+                    k3v = _ldg_f32_cs(k_h_byte + (t0 - Int64(3)) * k_t_bytes + tid_b)
+                    d3v = _ldg_f32_cs(d_h_byte + (t0 - Int64(3)) * d_t_bytes + tid_b)
+                    _sts_f32(sk_base + tb * Int32(_DIM * 4) + tid_sb, k0v * suffix)
+                    suffix = suffix * d0v
+                    _sts_f32(
+                        sk_base + (tb - Int32(1)) * Int32(_DIM * 4) + tid_sb,
+                        k1v * suffix,
+                    )
+                    suffix = suffix * d1v
+                    _sts_f32(
+                        sk_base + (tb - Int32(2)) * Int32(_DIM * 4) + tid_sb,
+                        k2v * suffix,
+                    )
+                    suffix = suffix * d2v
+                    _sts_f32(
+                        sk_base + (tb - Int32(3)) * Int32(_DIM * 4) + tid_sb,
+                        k3v * suffix,
+                    )
+                    suffix = suffix * d3v
+                    tb = tb - Int32(4)
+                if tb == Int32(2):
+                    k2v = _ldg_f32_cs(k_h_byte + Int64(2) * k_t_bytes + tid_b)
+                    d2v = _ldg_f32_cs(d_h_byte + Int64(2) * d_t_bytes + tid_b)
+                    k1v = _ldg_f32_cs(k_h_byte + k_t_bytes + tid_b)
+                    d1v = _ldg_f32_cs(d_h_byte + d_t_bytes + tid_b)
+                    k0v = _ldg_f32_cs(k_h_byte + tid_b)
+                    d0v = _ldg_f32_cs(d_h_byte + tid_b)
+                    _sts_f32(sk_base + Int32(2 * _DIM * 4) + tid_sb, k2v * suffix)
+                    suffix = suffix * d2v
+                    _sts_f32(sk_base + Int32(_DIM * 4) + tid_sb, k1v * suffix)
+                    suffix = suffix * d1v
+                    _sts_f32(sk_base + tid_sb, k0v * suffix)
+                    suffix = suffix * d0v
+                elif tb == Int32(1):
+                    k1v = _ldg_f32_cs(k_h_byte + k_t_bytes + tid_b)
+                    d1v = _ldg_f32_cs(d_h_byte + d_t_bytes + tid_b)
+                    k0v = _ldg_f32_cs(k_h_byte + tid_b)
+                    d0v = _ldg_f32_cs(d_h_byte + tid_b)
+                    _sts_f32(sk_base + Int32(_DIM * 4) + tid_sb, k1v * suffix)
+                    suffix = suffix * d1v
+                    _sts_f32(sk_base + tid_sb, k0v * suffix)
+                    suffix = suffix * d0v
+                elif tb == Int32(0):
+                    k0v = _ldg_f32_cs(k_h_byte + tid_b)
+                    d0v = _ldg_f32_cs(d_h_byte + tid_b)
+                    _sts_f32(sk_base + tid_sb, k0v * suffix)
+                    suffix = suffix * d0v
+            else:
+                while tb >= Int32(1):
+                    t0 = Int64(tb)
+                    k0v = _ldg_f32_cs(k_h_byte + t0 * k_t_bytes + tid_b)
+                    d0v = _ldg_f32_cs(d_h_byte + t0 * d_t_bytes + tid_b)
+                    k1v = _ldg_f32_cs(k_h_byte + (t0 - Int64(1)) * k_t_bytes + tid_b)
+                    d1v = _ldg_f32_cs(d_h_byte + (t0 - Int64(1)) * d_t_bytes + tid_b)
+                    _sts_f32(sk_base + tb * Int32(_DIM * 4) + tid_sb, k0v * suffix)
+                    suffix = suffix * d0v
+                    _sts_f32(
+                        sk_base + (tb - Int32(1)) * Int32(_DIM * 4) + tid_sb,
+                        k1v * suffix,
+                    )
+                    suffix = suffix * d1v
+                    tb = tb - Int32(2)
+                if tb == Int32(0):
+                    k0v = _ldg_f32_cs(k_h_byte + tid_b)
+                    d0v = _ldg_f32_cs(d_h_byte + tid_b)
+                    _sts_f32(sk_base + tid_sb, k0v * suffix)
+                    suffix = suffix * d0v
+            _sts_f32(sd_base + tid_sb, suffix)
+
+            if fast_vec:
+                k_byte_off = Int64(k_group * Int32(4 * state_bytes))
+                vr_base0 = v_lane * Int32(_RPT)
+                s0_pre = []
+                for r in cutlass.range_constexpr(prefetch_rows):
+                    s0_pre.append(
+                        _ldg_f32x4_cs(
+                            src_head_byte
+                            + Int64(vr_base0 + Int32(r)) * row_bytes
+                            + k_byte_off
+                        )
+                    )
+                cute.arch.sync_threads()
+
+                v0 = Int32(0)
+                while v0 < Int32(_DIM):
+                    vr_base = v0 + v_lane * Int32(_RPT)
+                    v_smem_base = vr_base * Int32(4)
+                    if v0 > Int32(0):
+                        s0_pre = []
+                        for r in cutlass.range_constexpr(prefetch_rows):
+                            s0_pre.append(
+                                _ldg_f32x4_cs(
+                                    src_head_byte
+                                    + Int64(vr_base + Int32(r)) * row_bytes
+                                    + k_byte_off
+                                )
+                            )
                     acc = []
                     for r in cutlass.range_constexpr(_RPT):
                         acc.append(
-                            _load_state_vec4(
+                            [Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)]
+                        )
+                    for t in range(count):
+                        tk_base = t * Int32(_DIM * 4) + k_smem_off
+                        tu_base = su_base + t * Int32(_DIM * 4) + v_smem_base
+                        k0 = _lds_f32x4(sk_base + tk_base)
+                        u4 = _lds_f32x4(tu_base)
+                        for r in cutlass.range_constexpr(_RPT):
+                            uv = u4[r]
+                            rv = acc[r]
+                            acc[r] = [
+                                _fma(uv, k0[0], rv[0]),
+                                _fma(uv, k0[1], rv[1]),
+                                _fma(uv, k0[2], rv[2]),
+                                _fma(uv, k0[3], rv[3]),
+                            ]
+                    s0_rem = []
+                    for r in cutlass.range_constexpr(_RPT - prefetch_rows):
+                        s0_rem.append(
+                            _ldg_f32x4_cs(
                                 src_head_byte
-                                + Int64(vr_base + Int32(r)) * row_bytes
-                                + k_byte_off,
-                                state_bytes,
+                                + Int64(vr_base + Int32(r + prefetch_rows)) * row_bytes
+                                + k_byte_off
                             )
                         )
-                for t in range(count):
-                    tk_base = t * Int32(_DIM * 4) + k_smem_off
-                    tu_base = su_base + t * Int32(_DIM * 4) + v_smem_base
-                    k0 = _lds_f32x4(sk_base + tk_base)
-                    d0 = _lds_f32x4(sd_base + tk_base)
-                    u4 = _lds_f32x4(tu_base)
+                    p0 = _lds_f32x4(sd_base + k_smem_off)
+                    s0_all = [*s0_pre, *s0_rem]
                     for r in cutlass.range_constexpr(_RPT):
-                        uv = u4[r]
+                        sv = s0_all[r]
                         rv = acc[r]
-                        acc[r] = [
-                            _fma(uv, k0[0], rv[0] * d0[0]),
-                            _fma(uv, k0[1], rv[1] * d0[1]),
-                            _fma(uv, k0[2], rv[2] * d0[2]),
-                            _fma(uv, k0[3], rv[3] * d0[3]),
-                        ]
-                for r in cutlass.range_constexpr(_RPT):
-                    _store_state_vec4(
-                        dst_head_byte
-                        + Int64(vr_base + Int32(r)) * row_bytes
-                        + k_byte_off,
-                        acc[r],
-                        state_bytes,
-                    )
-                v0 = v0 + Int32(v_step)
-        else:
-            cute.arch.sync_threads()
-            k_start = Int64(k_group * Int32(4))
-            v0 = Int32(0)
-            while v0 < Int32(_DIM):
-                vr_base = v0 + v_lane * Int32(_RPT)
-                v_smem_base = vr_base * Int32(4)
-                acc = []
-                for r in cutlass.range_constexpr(_RPT):
-                    acc.append(
-                        _load_state_scalar4(
+                        _store_state_vec4(
+                            dst_head_byte
+                            + Int64(vr_base + Int32(r)) * row_bytes
+                            + k_byte_off,
+                            [
+                                _fma(sv[0], p0[0], rv[0]),
+                                _fma(sv[1], p0[1], rv[1]),
+                                _fma(sv[2], p0[2], rv[2]),
+                                _fma(sv[3], p0[3], rv[3]),
+                            ],
+                            state_bytes,
+                        )
+                    v0 = v0 + Int32(v_step)
+            else:
+                cute.arch.sync_threads()
+                k_start = Int64(k_group * Int32(4))
+                v0 = Int32(0)
+                while v0 < Int32(_DIM):
+                    vr_base = v0 + v_lane * Int32(_RPT)
+                    v_smem_base = vr_base * Int32(4)
+                    acc = []
+                    for r in cutlass.range_constexpr(_RPT):
+                        acc.append(
+                            [Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)]
+                        )
+                    for t in range(count):
+                        tk_base = t * Int32(_DIM * 4) + k_smem_off
+                        tu_base = su_base + t * Int32(_DIM * 4) + v_smem_base
+                        k0 = _lds_f32x4(sk_base + tk_base)
+                        u4 = _lds_f32x4(tu_base)
+                        for r in cutlass.range_constexpr(_RPT):
+                            uv = u4[r]
+                            rv = acc[r]
+                            acc[r] = [
+                                _fma(uv, k0[0], rv[0]),
+                                _fma(uv, k0[1], rv[1]),
+                                _fma(uv, k0[2], rv[2]),
+                                _fma(uv, k0[3], rv[3]),
+                            ]
+                    p0 = _lds_f32x4(sd_base + k_smem_off)
+                    for r in cutlass.range_constexpr(_RPT):
+                        sv = _load_state_scalar4(
                             src_head_byte + Int64(vr_base + Int32(r)) * row_bytes,
                             k_start,
                             key_stride_b,
                             state_bytes,
                         )
-                    )
-                for t in range(count):
-                    tk_base = t * Int32(_DIM * 4) + k_smem_off
-                    tu_base = su_base + t * Int32(_DIM * 4) + v_smem_base
-                    k0 = _lds_f32x4(sk_base + tk_base)
-                    d0 = _lds_f32x4(sd_base + tk_base)
-                    u4 = _lds_f32x4(tu_base)
-                    for r in cutlass.range_constexpr(_RPT):
-                        uv = u4[r]
                         rv = acc[r]
-                        acc[r] = [
-                            _fma(uv, k0[0], rv[0] * d0[0]),
-                            _fma(uv, k0[1], rv[1] * d0[1]),
-                            _fma(uv, k0[2], rv[2] * d0[2]),
-                            _fma(uv, k0[3], rv[3] * d0[3]),
-                        ]
+                        _store_state_scalar4(
+                            dst_head_byte + Int64(vr_base + Int32(r)) * row_bytes,
+                            k_start,
+                            key_stride_b,
+                            [
+                                _fma(sv[0], p0[0], rv[0]),
+                                _fma(sv[1], p0[1], rv[1]),
+                                _fma(sv[2], p0[2], rv[2]),
+                                _fma(sv[3], p0[3], rv[3]),
+                            ],
+                            state_bytes,
+                        )
+                    v0 = v0 + Int32(v_step)
+        else:
+            t = row_lane
+            while t < count:
+                t64 = Int64(t)
+                s_off = t * Int32(_DIM * 4) + col_sbytes
+                _sts_f32x4(
+                    su_base + s_off,
+                    _ldg_f32x4_cs(u_h_byte + t64 * u_t_bytes + col_bytes),
+                )
+                _sts_f32x4(
+                    sk_base + s_off,
+                    _ldg_f32x4_cs(k_h_byte + t64 * k_t_bytes + col_bytes),
+                )
+                _sts_f32x4(
+                    sd_base + s_off,
+                    _ldg_f32x4_cs(d_h_byte + t64 * d_t_bytes + col_bytes),
+                )
+                t = t + Int32(rows_per_step)
+
+            if fast_vec:
+                k_byte_off = Int64(k_group * Int32(4 * state_bytes))
+                vr_base0 = v_lane * Int32(_RPT)
+                acc = []
                 for r in cutlass.range_constexpr(_RPT):
-                    _store_state_scalar4(
-                        dst_head_byte + Int64(vr_base + Int32(r)) * row_bytes,
-                        k_start,
-                        key_stride_b,
-                        acc[r],
-                        state_bytes,
+                    acc.append(
+                        _load_state_vec4(
+                            src_head_byte
+                            + Int64(vr_base0 + Int32(r)) * row_bytes
+                            + k_byte_off,
+                            state_bytes,
+                        )
                     )
-                v0 = v0 + Int32(v_step)
+                cute.arch.sync_threads()
+
+                v0 = Int32(0)
+                while v0 < Int32(_DIM):
+                    vr_base = v0 + v_lane * Int32(_RPT)
+                    v_smem_base = vr_base * Int32(4)
+                    if v0 > Int32(0):
+                        acc = []
+                        for r in cutlass.range_constexpr(_RPT):
+                            acc.append(
+                                _load_state_vec4(
+                                    src_head_byte
+                                    + Int64(vr_base + Int32(r)) * row_bytes
+                                    + k_byte_off,
+                                    state_bytes,
+                                )
+                            )
+                    for t in range(count):
+                        tk_base = t * Int32(_DIM * 4) + k_smem_off
+                        tu_base = su_base + t * Int32(_DIM * 4) + v_smem_base
+                        k0 = _lds_f32x4(sk_base + tk_base)
+                        d0 = _lds_f32x4(sd_base + tk_base)
+                        u4 = _lds_f32x4(tu_base)
+                        for r in cutlass.range_constexpr(_RPT):
+                            uv = u4[r]
+                            rv = acc[r]
+                            acc[r] = [
+                                _fma(uv, k0[0], rv[0] * d0[0]),
+                                _fma(uv, k0[1], rv[1] * d0[1]),
+                                _fma(uv, k0[2], rv[2] * d0[2]),
+                                _fma(uv, k0[3], rv[3] * d0[3]),
+                            ]
+                    for r in cutlass.range_constexpr(_RPT):
+                        _store_state_vec4(
+                            dst_head_byte
+                            + Int64(vr_base + Int32(r)) * row_bytes
+                            + k_byte_off,
+                            acc[r],
+                            state_bytes,
+                        )
+                    v0 = v0 + Int32(v_step)
+            else:
+                cute.arch.sync_threads()
+                k_start = Int64(k_group * Int32(4))
+                v0 = Int32(0)
+                while v0 < Int32(_DIM):
+                    vr_base = v0 + v_lane * Int32(_RPT)
+                    v_smem_base = vr_base * Int32(4)
+                    acc = []
+                    for r in cutlass.range_constexpr(_RPT):
+                        acc.append(
+                            _load_state_scalar4(
+                                src_head_byte + Int64(vr_base + Int32(r)) * row_bytes,
+                                k_start,
+                                key_stride_b,
+                                state_bytes,
+                            )
+                        )
+                    for t in range(count):
+                        tk_base = t * Int32(_DIM * 4) + k_smem_off
+                        tu_base = su_base + t * Int32(_DIM * 4) + v_smem_base
+                        k0 = _lds_f32x4(sk_base + tk_base)
+                        d0 = _lds_f32x4(sd_base + tk_base)
+                        u4 = _lds_f32x4(tu_base)
+                        for r in cutlass.range_constexpr(_RPT):
+                            uv = u4[r]
+                            rv = acc[r]
+                            acc[r] = [
+                                _fma(uv, k0[0], rv[0] * d0[0]),
+                                _fma(uv, k0[1], rv[1] * d0[1]),
+                                _fma(uv, k0[2], rv[2] * d0[2]),
+                                _fma(uv, k0[3], rv[3] * d0[3]),
+                            ]
+                    for r in cutlass.range_constexpr(_RPT):
+                        _store_state_scalar4(
+                            dst_head_byte + Int64(vr_base + Int32(r)) * row_bytes,
+                            k_start,
+                            key_stride_b,
+                            acc[r],
+                            state_bytes,
+                        )
+                    v0 = v0 + Int32(v_step)
 
 
 class retained_batched_commit:
@@ -844,11 +1090,16 @@ class retained_batched_commit:
         self.record_slot_bytes = record_slot_bytes
         self.request_slot_bytes = request_slot_bytes
         self.threads = _THREADS
-        # 6 CTAs/SM * 128 threads allows up to 80 regs/thread (eliminating local-memory spills)
-        # while keeping 6 * 148 = 888 CTAs/wave (single wave for 69x12 and 34x16) and 6 * 24.4 KiB <= 228 KiB SMEM.
-        self.min_blocks = 6 if capacity <= 16 else _MIN_BLOCKS
-        # 3 * capacity * 128 * 4B + 16B warp ballot scratch + alignment slack.
-        self.smem_bytes = 3 * capacity * _DIM * 4 + 384
+        # 6 CTAs/SM * 128 threads allows up to 80 regs/thread (0 local-memory spills).
+        # FP32 uses factored SMEM ((2*C+1)*512B + 384B), fitting 6 CTAs/SM up to C=24.
+        self.min_blocks = (
+            6 if capacity <= (24 if state_bytes == 4 else 16) else _MIN_BLOCKS
+        )
+        self.smem_elems = (
+            2 * capacity + 1 if state_bytes == 4 else 3 * capacity
+        ) * _DIM
+        # smem_elems * 4B + 16B warp ballot scratch + alignment slack.
+        self.smem_bytes = self.smem_elems * 4 + 384
 
     @cute.jit
     def __call__(
@@ -983,20 +1234,12 @@ class retained_batched_commit:
         ring_rows = const_expr(self.window + _QKV_RING_HISTORY)
 
         smem = cutlass.memory.SmemAllocator()
-        su = smem.allocate_tensor(
-            Float32, cute.make_layout((self.capacity * _DIM,)), byte_alignment=128
-        )
-        sk = smem.allocate_tensor(
-            Float32, cute.make_layout((self.capacity * _DIM,)), byte_alignment=128
-        )
-        sd = smem.allocate_tensor(
-            Float32, cute.make_layout((self.capacity * _DIM,)), byte_alignment=128
+        sbuf = smem.allocate_tensor(
+            Float32, cute.make_layout((self.smem_elems,)), byte_alignment=128
         )
         warps = const_expr(self.threads // 32)
         sw = smem.allocate_tensor(Int32, cute.make_layout((warps,)), byte_alignment=16)
-        su_base = _smem_addr(su)
-        sk_base = _smem_addr(sk)
-        sd_base = _smem_addr(sd)
+        sbuf_base = _smem_addr(sbuf)
         sw_base = _smem_addr(sw)
 
         if program64 < publishers:
@@ -1466,9 +1709,7 @@ class retained_batched_commit:
                                     ) * Int64(self.state_bytes)
                                     _fold_head_dim128(
                                         tid,
-                                        su_base,
-                                        sk_base,
-                                        sd_base,
+                                        sbuf_base,
                                         head_byte,
                                         head_byte,
                                         state_val_stride,
@@ -1502,6 +1743,7 @@ class retained_batched_commit:
                                         self.state_bytes,
                                         self.threads,
                                         allow_zero_copy=False,
+                                        prefetch_rows=2,
                                     )
                                     cute.arch.sync_threads()
                         w = w + Int32(1)
@@ -1733,11 +1975,24 @@ class retained_batched_prepare:
         self.live_bytes = live_bytes
         self.start_bytes = start_bytes
         self.record_slot_bytes = record_slot_bytes
+        if state_bytes == 4 and threads != _DIM:
+            raise ValueError(
+                f"FP32 retained_batched_prepare requires threads == {_DIM}, got {threads}"
+            )
         self.threads = threads
-        # 8 CTAs/SM * 128 threads caps regs at <=64/thread (50% occupancy) and 8 * 24.4 KiB <= 228 KiB SMEM.
-        self.min_blocks = 8 if (threads == 128 and capacity <= 16) else min_blocks
-        # 3 * capacity * 128 * 4B + alignment slack.
-        self.smem_bytes = 3 * capacity * _DIM * 4 + 384
+        # 8 CTAs/SM (64 regs/thread) keeps zero-overflow drain waves minimal for C<=16.
+        # For FP32 17<=C<=24, factored SMEM ((2*C+1)*512B + 384B) fits 7 CTAs/SM (72 regs/thread,
+        # 0 local spills, full 4-row S0 prefetch) well inside 228 KiB SMEM.
+        if threads == 128 and capacity <= 16:
+            self.min_blocks = 8
+        elif threads == 128 and state_bytes == 4 and capacity <= 24:
+            self.min_blocks = 7
+        else:
+            self.min_blocks = min_blocks
+        self.smem_elems = (
+            2 * capacity + 1 if state_bytes == 4 else 3 * capacity
+        ) * _DIM
+        self.smem_bytes = self.smem_elems * 4 + 384
 
     @cute.jit
     def __call__(
@@ -1969,30 +2224,16 @@ class retained_batched_prepare:
             )
             if (fold_count > Int32(0)) | (source != live):
                 smem = cutlass.memory.SmemAllocator()
-                su = smem.allocate_tensor(
+                sbuf = smem.allocate_tensor(
                     Float32,
-                    cute.make_layout((self.capacity * _DIM,)),
+                    cute.make_layout((self.smem_elems,)),
                     byte_alignment=128,
                 )
-                sk = smem.allocate_tensor(
-                    Float32,
-                    cute.make_layout((self.capacity * _DIM,)),
-                    byte_alignment=128,
-                )
-                sd = smem.allocate_tensor(
-                    Float32,
-                    cute.make_layout((self.capacity * _DIM,)),
-                    byte_alignment=128,
-                )
-                su_base = _smem_addr(su)
-                sk_base = _smem_addr(sk)
-                sd_base = _smem_addr(sd)
+                sbuf_base = _smem_addr(sbuf)
 
                 state_ptr = _ldg_u64(layer_desc + Int64(_STATE * 8))
                 state_page_stride = _ldg_u64(layer_desc + Int64(_STATE_PAGE_STRIDE * 8))
                 state_head_stride = _ldg_u64(layer_desc + Int64(_STATE_HEAD_STRIDE * 8))
-                state_val_stride = _ldg_u64(layer_desc + Int64(_STATE_VALUE_STRIDE * 8))
-                state_key_stride = _ldg_u64(layer_desc + Int64(_STATE_KEY_STRIDE * 8))
                 src_page_b = state_ptr + source * state_page_stride * Int64(
                     self.state_bytes
                 )
@@ -2000,47 +2241,96 @@ class retained_batched_prepare:
                     self.state_bytes
                 )
                 head_stride_b = state_head_stride * Int64(self.state_bytes)
-                u_base = _ptr_to_i64(correction) + (
-                    slot * u_s0 + layer64 * u_s1
-                ) * Int64(4)
-                k_base = _ptr_to_i64(retained_key) + (
-                    slot * k_s0 + layer64 * k_s1
-                ) * Int64(4)
-                d_base = _ptr_to_i64(retained_decay) + (
-                    slot * d_s0 + layer64 * d_s1
-                ) * Int64(4)
-                u_h_stride_b = u_s2 * Int64(4)
-                k_h_stride_b = k_s2 * Int64(4)
-                d_h_stride_b = d_s2 * Int64(4)
-                u_t_bytes = u_s3 * Int64(4)
-                k_t_bytes = k_s3 * Int64(4)
-                d_t_bytes = d_s3 * Int64(4)
 
-                head64 = split64
-                while head64 < Int64(self.heads):
-                    _fold_head_dim128(
-                        tid,
-                        su_base,
-                        sk_base,
-                        sd_base,
-                        src_page_b + head64 * head_stride_b,
-                        dst_page_b + head64 * head_stride_b,
-                        state_val_stride,
-                        state_key_stride,
-                        u_base + head64 * u_h_stride_b,
-                        k_base + head64 * k_h_stride_b,
-                        d_base + head64 * d_h_stride_b,
-                        u_t_bytes,
-                        k_t_bytes,
-                        d_t_bytes,
-                        fold_count,
-                        self.capacity,
-                        self.state_bytes,
-                        self.threads,
+                if const_expr(self.state_bytes == 4):
+                    # Recompute record pointers from kernel args and reload val/key
+                    # strides from L1-cached layer_desc per head so 64-reg (C<=16)
+                    # and 72-reg (17<=C<=24) FP32 launches stay spill-free.
+                    prefetch = const_expr(2 if self.min_blocks >= 8 else _RPT)
+                    slot32 = Int32(slot)
+                    head32 = Int32(split)
+                    while head32 < Int32(self.heads):
+                        h64 = Int64(head32)
+                        slot_h = Int64(slot32)
+                        layer_h = Int64(cute.arch.block_idx()[2])
+                        state_val_stride = _ldg_u64(
+                            layer_desc + Int64(_STATE_VALUE_STRIDE * 8)
+                        )
+                        state_key_stride = _ldg_u64(
+                            layer_desc + Int64(_STATE_KEY_STRIDE * 8)
+                        )
+                        _fold_head_dim128(
+                            tid,
+                            sbuf_base,
+                            src_page_b + h64 * head_stride_b,
+                            dst_page_b + h64 * head_stride_b,
+                            state_val_stride,
+                            state_key_stride,
+                            _ptr_to_i64(correction)
+                            + (slot_h * u_s0 + layer_h * u_s1 + h64 * u_s2) * Int64(4),
+                            _ptr_to_i64(retained_key)
+                            + (slot_h * k_s0 + layer_h * k_s1 + h64 * k_s2) * Int64(4),
+                            _ptr_to_i64(retained_decay)
+                            + (slot_h * d_s0 + layer_h * d_s1 + h64 * d_s2) * Int64(4),
+                            u_s3 * Int64(4),
+                            k_s3 * Int64(4),
+                            d_s3 * Int64(4),
+                            fold_count,
+                            self.capacity,
+                            self.state_bytes,
+                            self.threads,
+                            True,
+                            prefetch,
+                        )
+                        head32 = head32 + Int32(splits)
+                        if (fold_count > Int32(0)) & (head32 < Int32(self.heads)):
+                            cute.arch.sync_threads()
+                else:
+                    state_val_stride = _ldg_u64(
+                        layer_desc + Int64(_STATE_VALUE_STRIDE * 8)
                     )
-                    head64 = head64 + splits64
-                    if (fold_count > Int32(0)) & (head64 < Int64(self.heads)):
-                        cute.arch.sync_threads()
+                    state_key_stride = _ldg_u64(
+                        layer_desc + Int64(_STATE_KEY_STRIDE * 8)
+                    )
+                    u_base = _ptr_to_i64(correction) + (
+                        slot * u_s0 + layer64 * u_s1
+                    ) * Int64(4)
+                    k_base = _ptr_to_i64(retained_key) + (
+                        slot * k_s0 + layer64 * k_s1
+                    ) * Int64(4)
+                    d_base = _ptr_to_i64(retained_decay) + (
+                        slot * d_s0 + layer64 * d_s1
+                    ) * Int64(4)
+                    u_h_stride_b = u_s2 * Int64(4)
+                    k_h_stride_b = k_s2 * Int64(4)
+                    d_h_stride_b = d_s2 * Int64(4)
+                    u_t_bytes = u_s3 * Int64(4)
+                    k_t_bytes = k_s3 * Int64(4)
+                    d_t_bytes = d_s3 * Int64(4)
+
+                    head64 = split64
+                    while head64 < Int64(self.heads):
+                        _fold_head_dim128(
+                            tid,
+                            sbuf_base,
+                            src_page_b + head64 * head_stride_b,
+                            dst_page_b + head64 * head_stride_b,
+                            state_val_stride,
+                            state_key_stride,
+                            u_base + head64 * u_h_stride_b,
+                            k_base + head64 * k_h_stride_b,
+                            d_base + head64 * d_h_stride_b,
+                            u_t_bytes,
+                            k_t_bytes,
+                            d_t_bytes,
+                            fold_count,
+                            self.capacity,
+                            self.state_bytes,
+                            self.threads,
+                        )
+                        head64 = head64 + splits64
+                        if (fold_count > Int32(0)) & (head64 < Int64(self.heads)):
+                            cute.arch.sync_threads()
 
 
 @lru_cache(maxsize=64)
@@ -2154,6 +2444,11 @@ def cutedsl_batched_prepare_eligible(
     if head_dim != _DIM or history_capacity > 32:
         return False
     if batch > _MAX_GRID_X or num_heads > _MAX_GRID_YZ or layers > _MAX_GRID_YZ:
+        return False
+    # The FP32 fold loop narrows the record slot index to Int32 (slot32) to
+    # save a register pair; `resident` bounds slot by record_slot_count ==
+    # records[0].shape[0], so reject pools whose slot ids would not fit.
+    if records[0].shape[0] > 0x7FFF_FFFF:
         return False
     for rec in records:
         if rec.stride(4) != 1 or (rec.data_ptr() & 15) != 0:

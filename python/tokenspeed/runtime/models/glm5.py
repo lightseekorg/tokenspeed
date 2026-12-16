@@ -2667,6 +2667,14 @@ class GlmDsaSparseAttentionMixin:
         )
         if written_index_query is not None and not should_compute_indexer:
             raise RuntimeError("a written index query needs the layer's own top-k")
+        if should_compute_indexer:
+            placement = backend.cache_placement(self.attn_mqa)
+            if written_index_query is None:
+                # Resolve on main before the fork so the latent and index-K
+                # writers can read the same slots on different streams.
+                index_slots, index_mask = resolve_write_slots(
+                    out_cache_loc, placement, shared_topk
+                )
         decode_ctx = None
         if num_decode_tokens > 0:
             decode_ctx = replace(
@@ -2789,7 +2797,6 @@ class GlmDsaSparseAttentionMixin:
                 indexer_output = replace(
                     indexer_output, query=index_query, query_proj=None
                 )
-            placement = backend.cache_placement(self.attn_mqa)
             if written_index_query is not None:
                 if num_prefill_tokens > 0:
                     raise RuntimeError("a written index query needs a decode round")
@@ -2812,9 +2819,6 @@ class GlmDsaSparseAttentionMixin:
                 and num_prefill_tokens == 0
                 and placement is None
             ):
-                index_slots, index_mask = resolve_write_slots(
-                    out_cache_loc, placement, shared_topk
-                )
                 quantized = ctx.token_to_kv_pool.set_index_k_buffer_and_quantize_query(
                     self.attn_mqa.layer_id,
                     index_slots,
@@ -2837,9 +2841,6 @@ class GlmDsaSparseAttentionMixin:
                 # prologue's absorption and write when unsharded and
                 # single-stream, or for an owned top-k's round that folds it
                 # (its query's prologue, the keys written owner-masked).
-                index_slots, index_mask = resolve_write_slots(
-                    out_cache_loc, placement, shared_topk
-                )
                 # Folding the MLA prologue into the index-K write saves one
                 # launch on a single stream, but when decode_topk_fork carries
                 # an aux stream it would serialize query absorption ahead of
@@ -2904,9 +2905,6 @@ class GlmDsaSparseAttentionMixin:
                     )
             elif indexer_output.key_rope is not None:
                 # The key LayerNorm and the key and query RoPE ride the write.
-                index_slots, index_mask = resolve_write_slots(
-                    out_cache_loc, placement, shared_topk
-                )
                 if (
                     self._quantizes_fp8_index_query()
                     and num_prefill_tokens == 0
@@ -2948,9 +2946,6 @@ class GlmDsaSparseAttentionMixin:
                         key_rope=None,
                     )
             else:
-                index_slots, index_mask = resolve_write_slots(
-                    out_cache_loc, placement, shared_topk
-                )
                 ctx.token_to_kv_pool.set_index_k_buffer(
                     self.attn_mqa.layer_id,
                     index_slots,

@@ -294,8 +294,10 @@ candidates on Hopper) and `indexer_topk_prefill` (prefill). The FP8 fused
 prefill scorer, which never materializes logits, is unchanged.
 
 Decode, prefill, KVP candidate selection and the decode fallback use the
-process PDL setting. With PDL enabled, each CTA waits before reading scores
+process PDL setting. With PDL enabled, each GVR CTA waits before reading scores
 or row bounds and signals the next grid, including on empty and short rows.
+KVP slot translation, MXFP4 index packing, candidate gathering and top-m
+score selection signal dependents after their final stores.
 Warmup caches plans for the selected setting, which CUDA graphs retain on replay.
 
 GVR samples each row to place a threshold bracket, counts the whole row into
@@ -379,6 +381,11 @@ scoring launch and selection, features included; the candidates leaf serves
 KVP decode and prefill. The prefill leaf gathers its workspace rows from the
 plane and takes no rows (`index_k_workspace_rows`), so query-context-parallel
 prefill refuses an mxfp4 plane at construction.
+
+On Blackwell, `dsa_index_pack` uses CuTe DSL for 16-byte aligned BF16
+query rows with contiguous channels. One launch writes the normalized
+index keys and packs eight query heads per CTA into separate code and
+scale buffers. Triton handles other layouts and the combined MLA prologue.
 
 `--indexer-logits-dtype bfloat16` selects BF16 head-weight reduction and
 logits for DeepGEMM's Blackwell FP8 and MXFP4 indexers, in prefill and decode.

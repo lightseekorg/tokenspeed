@@ -6204,7 +6204,7 @@ TEST(SwaWindowBoundary, DecodeStepKeepsOldestInWindowPageAtPageBoundary) {
     for (const CacheBlockRef& block : tables[0].Blocks()) {
         EXPECT_TRUE(block);
     }
-    FreeRequest(coordinator, tables);
+    coordinator.Free(tables);
 }
 
 // ---------------------------------------------------------------------------

@@ -70,6 +70,7 @@ cute_dsl_gemm_reduce_scatter = error_fn
 cute_dsl_paged_row_all_gather = error_fn
 cute_dsl_ll_all_gather = error_fn
 cute_dsl_ll_all_gather_floats = error_fn
+cute_dsl_ll_all_gather_with_query = error_fn
 cute_dsl_ll_all_to_all = error_fn
 cute_dsl_ll_broadcast = error_fn
 
@@ -1099,6 +1100,62 @@ if current_platform().is_nvidia:
         _check_ll_tensors(state, input, out, gather=True, floats=True)
         state.launch(input, out, gather=True, floats=True)
         return out
+
+    @register_kernel(
+        "communication",
+        "ll_all_gather_with_query",
+        name="cute_dsl_ll_all_gather_with_query",
+        solution="cute_dsl",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(10, 0),
+            max_arch_version=ArchVersion(10, 7),
+            vendors=frozenset({"nvidia"}),
+        ),
+        signatures=frozenset(
+            format_signature(
+                scores=dense_tensor_format(dtype),
+                query=dense_tensor_format(torch.uint8),
+            )
+            for dtype in (torch.float32, torch.bfloat16)
+        ),
+        priority=Priority.SPECIALIZED,
+    )
+    def cute_dsl_ll_all_gather_with_query(
+        state: "LLExchangeState",
+        scores: torch.Tensor,
+        query: torch.Tensor,
+        gathered_scores: torch.Tensor,
+        gathered_query: torch.Tensor,
+    ) -> None:
+        """Gather scores in rank order and query heads in token order in one launch.
+
+        Args:
+            state: Prepared float-word exchange for the combined payload.
+            scores: Local FP32 or BF16 scores, [tokens, candidates].
+            query: E4M3 or BF16 heads viewed as uint8 [tokens, bytes_per_token].
+                As in the float-word gather, NaN payload bits may change.
+            gathered_scores: Contiguous [ranks, tokens, candidates] output.
+            gathered_query: Contiguous uint8 [tokens, ranks, bytes_per_token] output.
+        """
+        _check_ll_tensors(state, scores, gathered_scores, gather=True, floats=True)
+        _check_ll_tensors(state, query, gathered_query, gather=True, floats=True)
+        if (
+            query.dtype != torch.uint8
+            or query.ndim != 2
+            or query.shape[0] != scores.shape[0]
+            or query.shape[1] % 16
+            or not state.serves(scores.nbytes + query.nbytes, floats=True)
+        ):
+            raise ValueError(
+                "LL exchange needs aligned query rows and enough float capacity"
+            )
+        state.launch(
+            scores,
+            gathered_scores,
+            gather=True,
+            floats=True,
+            query=(query, gathered_query),
+        )
 
     @register_kernel(
         "communication",

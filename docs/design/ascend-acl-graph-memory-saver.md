@@ -10,7 +10,7 @@ and control requests, see the
 
 ## Ownership and retention
 
-The standalone `torch-npu-memory-saver` package installs PTA pluggable allocators only inside explicit `MemPool`
+The `tokenspeed-torch-memory-saver-npu` package installs PTA pluggable allocators only inside explicit `MemPool`
 scopes and passes the owned pool to ACL Graph capture. Ordinary allocations
 continue to use PTA's allocator. The [native backend](https://github.com/yanlonghu/torch_npu_memory_saver/blob/0d3a5977a5d354ef9821b41f4fba64151d578499/native/README.md)
 reserves virtual addresses and maps physical pages with ACL VMM. Pause unmaps
