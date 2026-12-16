@@ -92,7 +92,7 @@ def _advance(scheduler, event):
     scheduler.advance(batch)
 
 
-def _exercise(*, compressed_prefix: bool, chunk_blocks: int | None):
+def _exercise(*, compressed_prefix: bool, chunk_blocks: int | None, host_parents: int):
     from tempfile import TemporaryDirectory
 
     import numpy as np
@@ -130,8 +130,9 @@ def _exercise(*, compressed_prefix: bool, chunk_blocks: int | None):
         arena = torch.cat((source.flatten(), state.flatten())).cuda()
     kv = arena[: source.numel()].view_as(source)
     aux = arena[source.numel() :].view_as(state)
+    layout_parents = 4
     target = CacheTransferLayout(
-        4,
+        layout_parents,
         (
             CacheGroupLayout(
                 "kv",
@@ -149,7 +150,7 @@ def _exercise(*, compressed_prefix: bool, chunk_blocks: int | None):
         (("a.k", "a.v", "a.state"), ()),
     )
     draft = CacheTransferLayout(
-        4,
+        layout_parents,
         (
             CacheGroupLayout(
                 "kv",
@@ -175,8 +176,8 @@ def _exercise(*, compressed_prefix: bool, chunk_blocks: int | None):
     ]
     contract = CacheRuntimeContract(
         _BLOCK_TOKENS,
-        4,
-        4 * _BLOCK_TOKENS,
+        layout_parents,
+        layout_parents * _BLOCK_TOKENS,
         tuple(specs),
         {"kv": 9, "aux": 5},
         {"kv": 2, "aux": 1},
@@ -209,7 +210,7 @@ def _exercise(*, compressed_prefix: bool, chunk_blocks: int | None):
             path = Path(folder) / "table.npz"
             calibrate(pages, groups_per_kind=1).save(path)
             settings = HuffmanSettings(
-                packing=3, tail_count=4, table_path=str(path), chunk_blocks=chunk_blocks
+                packing=3, table_path=str(path), chunk_blocks=chunk_blocks
             )
             config = settings.resolve(
                 combine_cache_transfer_layouts(target, draft, group_ids=("kv", "aux")),
@@ -220,9 +221,7 @@ def _exercise(*, compressed_prefix: bool, chunk_blocks: int | None):
         pool,
         draft_pool=draft_pool,
         l2_tier=True,
-        # Two raw parents impose the same image split as four Huffman tails:
-        # two KV blocks in L2, the remaining KV and two state blocks in snapshots.
-        host_ratio=1.25 if compressed_prefix else 0.5,
+        host_ratio=host_parents / layout_parents,
         host_size_gb=0,
         host_register_chunk_bytes=0,
         host_register_serialize=False,
@@ -249,18 +248,31 @@ def _exercise(*, compressed_prefix: bool, chunk_blocks: int | None):
         fence_l2_transfers_before_forward=False,
     )
     assert handle.supports_cache_signals() is (not compressed_prefix)
-    assert executor.num_host_pages == (5 if compressed_prefix else 3)
+    assert executor.num_host_pages == host_parents + 1
     assert executor.host_group_packing == ((3, 1) if compressed_prefix else (2, 1))
     assert executor.snapshot_storage.group_packing == (2, 1)
     scheduler, plan = _mixed_store(executor)
     [store] = [op for op in plan.cache if isinstance(op, ts.Cache.WriteBackOp)]
     [snapshot] = [op for op in plan.cache if isinstance(op, ts.Cache.SnapshotOp)]
-    assert list(store.group_ids[0]) == [0, 0]
-    assert sorted(snapshot.group_ids[0]) == [0, 1, 1]
-    first, second = store.src_pages[0]
+    if host_parents == 2:
+        # One KV block must be restored from the raw snapshot alongside L2 KV.
+        assert list(store.group_ids[0]) == [0, 0]
+        assert sorted(snapshot.group_ids[0]) == [0, 1, 1]
+        kv_hosts = store.dst_pages[0]
+        state_parent = None
+        expected_state = torch.full_like(state[0], 99)
+    else:
+        assert list(store.group_ids[0]) == [0, 0, 0, 1]
+        assert list(snapshot.group_ids[0]) == [1]
+        kv_hosts = store.dst_pages[0][:3]
+        state_parent = store.dst_pages[0][3]
+        expected_state = state[store.src_pages[0][3]]
+    first, second = store.src_pages[0][:2]
     source.fill_(42)
     source[first, :4096].fill_(8)
     source[first, 4096:].fill_(17)
+    if len(kv_hosts) == 3:
+        source[store.src_pages[0][2]].copy_(source[first])
     source[second] = torch.arange(256, dtype=torch.uint8).repeat(32)
     kv.copy_(source)
     expected = {
@@ -296,39 +308,22 @@ def _exercise(*, compressed_prefix: bool, chunk_blocks: int | None):
     assert len(acks) == 2
     if compressed_prefix:
         tails = scheduler.host_tails
-        assert tails.available == 0
+        assert tails.occupied == len(kv_hosts) * tails.parts
         with pytest.raises(RuntimeError, match="not ready"):
-            tails.read_ids(store.dst_pages[0])
+            tails.read_ids(kv_hosts)
     for event in acks:
         _advance(scheduler, event)
     if compressed_prefix:
-        assert tails.available == 2
+        assert tails.occupied == 2
     assert not executor.poll_results()
-
-    # Store one ordinary state block in a spare parent. Load it together
-    # with the two pinned KV blocks through the first consumer's fence.
-    state_parent = executor.num_host_pages - 1
-    assert (
-        max(store.dst_pages[0]) <= (state_parent - 1) * executor.host_group_packing[0]
-    )
-    aux[1].copy_(state[1])
-    executor._start_writing(
-        [99],
-        [(1, 1, state_parent)],
-        lane=executor._pinned_write_lane,
-        prerequisite_stream=main,
-    )
-    executor.write_stream.synchronize()
-    [state_ack] = executor.poll_results()
-    assert state_ack.op_id == 99
 
     def prefix_hit(op_id, dst_parent):
         first_kv = (dst_parent - 1) * 2 + 1
         transfers = tuple(
-            CacheTransfer(0, h, i, "", 0)
-            for i, h in enumerate(store.dst_pages[0], first_kv)
+            CacheTransfer(0, h, i, "", 0) for i, h in enumerate(kv_hosts[:2], first_kv)
         )
-        transfers += (CacheTransfer(1, state_parent, dst_parent, "", 0),)
+        if state_parent is not None:
+            transfers += (CacheTransfer(1, state_parent, dst_parent, "", 0),)
         return PrefixLoadOp(op_id, "hit", PrefixLoadTelemetry(2, 0, 1, 1), transfers)
 
     def load_prefix(op_id):
@@ -336,7 +331,7 @@ def _exercise(*, compressed_prefix: bool, chunk_blocks: int | None):
         kv.fill_(99)
         executor.submit_load_backs([prefix_hit(op_id, 1)], prerequisite_stream=main)
         pool.tracker.wait_for_layer(0)
-        assert torch.equal(aux[1].cpu(), state[1])
+        assert torch.equal(aux[1].cpu(), expected_state)
         assert torch.equal(kv[1, :4096].cpu(), source[first, :4096])
         draft_pool.tracker.wait_for_layer(0)
         assert torch.equal(kv[1].cpu(), source[first])
@@ -365,7 +360,7 @@ def _exercise(*, compressed_prefix: bool, chunk_blocks: int | None):
             saver.resume(tag="weights")
         load_prefix(101 + i)
 
-    # Reuse the tracker slots with two mixed loads in flight. Each upload
+    # Reuse the tracker slots with two loads in flight. Each upload
     # must keep its own destinations until the load stream consumes them.
     kv.fill_(99)
     aux[1:3].fill_(99)
@@ -374,14 +369,24 @@ def _exercise(*, compressed_prefix: bool, chunk_blocks: int | None):
     executor.load_stream.synchronize()
     assert sorted(ack.op_id for ack in executor.poll_results()) == [103, 104]
     for i in (1, 2):
-        assert torch.equal(aux[i].cpu(), state[1])
+        assert torch.equal(aux[i].cpu(), expected_state)
         assert torch.equal(kv[2 * i - 1].cpu(), source[first])
         assert torch.equal(kv[2 * i].cpu(), source[second])
 
     restore_plan = scheduler.next_execution_plan()
     [restore] = restore_plan.cache
     assert set(restore.source_tiers[0]) == {0, 1}
+    if host_parents == 2:
+        kv_tiers = {
+            tier
+            for tier, group in zip(
+                restore.source_tiers[0], restore.group_ids[0], strict=True
+            )
+            if group == 0
+        }
+        assert kv_tiers == {0, 1}
     kv.fill_(93)
+    aux.fill_(99)
     executor.submit_load_backs(ops(restore_plan), prerequisite_stream=main)
     assert not pool.tracker.consumer_indices and not draft_pool.tracker.consumer_indices
     executor.load_stream.synchronize()
@@ -401,7 +406,7 @@ def _exercise(*, compressed_prefix: bool, chunk_blocks: int | None):
     _advance(scheduler, done)
     assert scheduler.clear_cache()
     if compressed_prefix:
-        assert tails.available == 4
+        assert tails.occupied == 0
     events, _ = executor.poll_cache_observations()
     hits = [row for row in events if row["kind"] == "prefix_load"]
     assert len(hits) == 5
@@ -414,13 +419,17 @@ def _exercise(*, compressed_prefix: bool, chunk_blocks: int | None):
     not torch.cuda.is_available() or torch.version.hip is not None,
     reason="memory saver subprocess requires CUDA preload hooks",
 )
-@pytest.mark.parametrize("storage", ["raw", "huffman", "huffman_chunked"])
-def test_mixed_prefix_release_and_resume(storage):
+@pytest.mark.parametrize(
+    "storage,host_parents",
+    [("raw", 3), ("huffman", 3), ("huffman_chunked", 3), ("huffman", 2)],
+)
+def test_mixed_prefix_release_and_resume(storage, host_parents):
     import torch_memory_saver
 
     with torch_memory_saver.configure_subprocess():
         subprocess.run(
-            [sys.executable, str(Path(__file__).resolve()), storage], check=True
+            [sys.executable, str(Path(__file__).resolve()), storage, str(host_parents)],
+            check=True,
         )
 
 
@@ -428,5 +437,6 @@ if __name__ == "__main__":
     # With one block of scratch the two-block copy must reuse it on both streams.
     _exercise(
         compressed_prefix=sys.argv[1] != "raw",
+        host_parents=int(sys.argv[2]),
         chunk_blocks=1 if sys.argv[1] == "huffman_chunked" else None,
     )

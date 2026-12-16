@@ -98,13 +98,8 @@ inline ParentFitOutcome PlanParentFitEviction(
     _assert(request_reclaim_locations.size() == request_reclaim_candidates.size(),
             "every request reclaim location has its candidate");
 
-    // Parent and hole ranks cannot express a shortage of overflow slots.
-    // Let the ordinary candidate walk fit that demand in the same shadow.
-    if (const auto& tails = pool.Tails()) {
-        const auto& config = tails->Config();
-        if (block_demands[config.group].TotalBlocks() > static_cast<std::int64_t>(tails->Available()) / config.parts)
-            return {.status = ParentFitStatus::kIneligible};
-    }
+    // Spill slots have no prefix keys to enumerate by parent.
+    if (pool.HostTails()) return {.status = ParentFitStatus::kIneligible};
 
     ShadowOccupancy shadow{pool, groups};
     ParentFitEviction result;

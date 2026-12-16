@@ -417,16 +417,16 @@ def test_raw_snapshot_capacity_is_independent_of_prefix_packing(prompt_tokens):
     assert scheduler.host_pool_pinned_blocks() == 0
 
 
-def _tail_scheduler(capacity):
+def _tail_scheduler(tail_slots_per_parent):
     cfg = _make_config()
     cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteBack
-    cfg.num_host_pages = 2
+    cfg.num_host_pages = 3
     cfg.host_group_packing = [4]
     cfg.num_snapshot_pages = 4
     cfg.snapshot_group_packing = [1]
     cfg.debug_force_retraction_interval = 1
     cfg.debug_force_retraction_max_per_request = 1
-    cfg.set_host_tails(group=0, parts=2, capacity=capacity)
+    cfg.set_host_tails(group=0, parts=2, tail_slots_per_parent=tail_slots_per_parent)
     return ts.Scheduler(cfg)
 
 
@@ -441,7 +441,12 @@ def _tail_plan(scheduler, rid):
 def test_tail_reservations_follow_image_and_last_host_reference():
     scheduler = _tail_scheduler(5)
     tails = scheduler.host_tails
-    assert (tails.parents, tails.packing, tails.parts, tails.capacity) == (1, [4], 2, 5)
+    assert (tails.parents, tails.packing, tails.parts, tails.tail_slots_per_parent) == (
+        2,
+        [4],
+        2,
+        5,
+    )
     for rid in ("a", "b"):
         plan = _tail_plan(scheduler, rid)
         [store] = _ops(plan, ts.Cache.WriteBackOp)
@@ -449,7 +454,7 @@ def test_tail_reservations_follow_image_and_last_host_reference():
         # Four free Host blocks, but only two can spill both parts.
         blocks = list(store.dst_pages[0])
         assert len(blocks) == 2 and len(snapshot.dst_pages[0]) == 3
-        assert tails.available == 1
+        assert tails.occupied == 4
         with pytest.raises(RuntimeError, match="unique"):
             tails.begin_write([blocks[0], blocks[0]])
         write = tails.begin_write(blocks)
@@ -461,9 +466,9 @@ def test_tail_reservations_follow_image_and_last_host_reference():
             tails.report(write, [0] * 4)
         with pytest.raises(RuntimeError, match="not ready"):
             tails.read_ids(blocks)
-        assert tails.available == 1
+        assert tails.occupied == 4
         _ack_write_backs(scheduler, plan, {})
-        assert tails.available == 3
+        assert tails.occupied == 2
         assert tails.read_ids(blocks[::-1]) == [write.ids[2], -1, -1, write.ids[1]]
         done = ts.Cache.SnapshotDoneEvent()
         done.op_id = int(snapshot.op_ids[0])
@@ -473,9 +478,9 @@ def test_tail_reservations_follow_image_and_last_host_reference():
         restored.op_id = int(restore.op_ids[0])
         _ack(scheduler, restored)
         _finish(scheduler, rid)
-        assert tails.available == 3
+        assert tails.occupied == 2
         assert scheduler.clear_cache()
-        assert tails.available == 5
+        assert tails.occupied == 0
         with pytest.raises(RuntimeError, match="not ready"):
             tails.read_ids(blocks)
 
@@ -485,7 +490,7 @@ def test_tail_shortage_refuses_image_before_reserving_any_block():
     plan = _tail_plan(scheduler, "a")
     assert not plan.cache
     assert scheduler.retracted_size() == 0
-    assert scheduler.host_tails.available == 3
+    assert scheduler.host_tails.occupied == 0
     assert tuple(_find_forward_op(plan).request_ids) == ("a",)
 
 
@@ -494,17 +499,18 @@ def test_write_ack_requires_worker_tail_report():
     plan = _tail_plan(scheduler, "a")
     with pytest.raises(RuntimeError, match="missing tail feedback"):
         _ack_write_backs(scheduler, plan, {})
-    assert scheduler.host_tails.available == 0
+    assert scheduler.host_tails.occupied == 4
     assert scheduler.host_pool_cached_blocks() == 0
 
 
-@pytest.mark.parametrize("capacity", [21, 22])
-def test_eviction_reserves_a_whole_segment_before_device_reuse(capacity):
+@pytest.mark.parametrize("tail_slots_per_parent", [21, 22])
+def test_eviction_reserves_a_whole_segment_before_device_reuse(tail_slots_per_parent):
     cfg = _make_config()
     cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteBack
     cfg.host_group_packing = [4]
     cfg.snapshot_group_packing = [1]
-    cfg.set_host_tails(0, 2, capacity)
+    cfg.num_host_pages = 5
+    cfg.set_host_tails(0, 2, tail_slots_per_parent)
     scheduler = ts.Scheduler(cfg)
     tails = scheduler.host_tails
     for rid, first in (("a", 0), ("b", 500)):
@@ -514,22 +520,22 @@ def test_eviction_reserves_a_whole_segment_before_device_reuse(capacity):
         _advance(scheduler, rid, [1220])
         _finish(scheduler, rid)
     stores = _ops(plan, ts.Cache.WriteBackOp)
-    if capacity == 21:
-        assert not stores and tails.available == 21
+    if tail_slots_per_parent == 21:
+        assert not stores and tails.occupied == 0
     else:
         [store] = stores
         blocks = list(store.dst_pages[0])
-        assert len(blocks) == 11 and tails.available == 0
+        assert len(blocks) == 11 and tails.occupied == 22
         write = tails.begin_write(blocks)
         tails.report(write, [1] * 22)
         _ack_write_backs(scheduler, plan, {})
         assert tails.read_ids(blocks) == write.ids
-        assert tails.available == 0
+        assert tails.occupied == 22
     assert scheduler.clear_cache()
-    assert tails.available == capacity
+    assert tails.occupied == 0
 
 
-def test_write_back_reclaims_raw_tails_when_host_parents_are_still_free():
+def test_write_back_borrows_free_parents_without_evicting_raw_tails():
     cfg = _make_config()
     cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteBack
     cfg.host_group_packing = [4]
@@ -547,20 +553,24 @@ def test_write_back_reclaims_raw_tails_when_host_parents_are_still_free():
         _finish(scheduler, rid)
         return plan
 
-    # Independent five-page prefixes. The first write fills every tail during
-    # calibration. The next request cannot reuse them until the write ACK.
+    # The first batch uses one entire spill parent during calibration.
     for i in range(3):
         assert not _ops(run_request(i), ts.Cache.WriteBackOp)
     first = run_request(3)
     [store] = _ops(first, ts.Cache.WriteBackOp)
     write = tails.begin_write(list(store.dst_pages[0]))
     tails.report(write, [1] * 10)
-    assert not _ops(run_request(4), ts.Cache.WriteBackOp)
+    second = run_request(4)
+    [extra] = _ops(second, ts.Cache.WriteBackOp)
+    extra_write = tails.begin_write(list(extra.dst_pages[0]))
+    assert set(extra_write.ids).isdisjoint(write.ids)
+    tails.report(extra_write, [0] * 10)
+    _ack_write_backs(scheduler, second, {})
     _ack_write_backs(scheduler, first, {})
-    assert tails.available == 0
+    assert tails.occupied == 10
     assert scheduler.host_pool_free_blocks() > 0
 
-    # Reclaim only the raw prefix. The next two compressed writes can coexist.
+    # Compressed writes release their temporary slots while the raw prefix stays cached.
     for i in (5, 6):
         plan = run_request(i)
         [store] = _ops(plan, ts.Cache.WriteBackOp)
@@ -568,8 +578,10 @@ def test_write_back_reclaims_raw_tails_when_host_parents_are_still_free():
         assert len(set(write.ids)) == 10
         tails.report(write, [0] * 10)
         _ack_write_backs(scheduler, plan, {})
-        assert tails.available == 10
-    assert scheduler.host_pool_cached_blocks() == 10
+        assert tails.occupied == 10
+    assert scheduler.host_pool_cached_blocks() == 20
+    assert scheduler.clear_cache()
+    assert tails.occupied == 0
 
 
 def test_tail_config_requires_local_write_back_and_raw_snapshot_geometry():
@@ -581,6 +593,6 @@ def test_tail_config_requires_local_write_back_and_raw_snapshot_geometry():
     with pytest.raises(ValueError, match="raw snapshot"):
         ts.Scheduler(cfg)
     cfg.snapshot_group_packing = [1]
-    cfg.set_host_tails(0, 2, 1)
-    with pytest.raises(ValueError, match="tail group or capacity"):
+    cfg.set_host_tails(0, 2, 0)
+    with pytest.raises(ValueError, match="tail group or packing"):
         ts.Scheduler(cfg)

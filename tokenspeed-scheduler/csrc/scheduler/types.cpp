@@ -89,8 +89,8 @@ void SchedulerConfig::Validate() const {
     const auto eviction = ResolveEvictionConfig();
     if (host_tails) {
         const auto& tails = *host_tails;
-        if (tails.group >= cache_groups.size() || tails.parts <= 0 || tails.capacity < tails.parts)
-            throw std::invalid_argument("Scheduler: invalid Host tail group or capacity");
+        if (tails.group >= cache_groups.size() || tails.parts <= 0 || tails.tail_slots_per_parent <= 0)
+            throw std::invalid_argument("Scheduler: invalid Host tail group or packing");
         // Remote writers and joint GDS placements do not carry tail reservations.
         if (host_write_policy != HostWritePolicy::kWriteBack || HasDiskCache() || peer_config || shared_l2_config ||
             eviction.policy == PrefixCacheEvictionConfig::Policy::kGds || cache_groups[tails.group].shard_count != 1 ||

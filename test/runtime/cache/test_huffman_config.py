@@ -39,7 +39,6 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import CacheGroup
 
 _ONLINE = {
     "packing": 3,
-    "tail_count": 8,
     "online": {"groups_per_kind": 4, "target_pages": 7},
 }
 
@@ -94,12 +93,42 @@ def test_online_uses_compact_parent_and_charges_overflow_against_host_budget():
         block_bytes=16384,
         parts=config.parts,
         slot_bytes=config.slot_bytes,
-        tail_count=config.tail_count,
         alignment=config.alignment,
     )
-    assert (plan.parents, plan.packing, plan.blocks) == (11, 3, 33)
+    assert (plan.parents, plan.packing, plan.blocks) == (12, 3, 36)
     assert plan.tail_bytes == 2820 and plan.tail_stride == 2944
-    assert plan.parents * size + plan.tail_stride * plan.tail_count <= 12 * size
+    assert plan.tail_slots_per_parent == 10
+
+
+@pytest.mark.parametrize(
+    "size, block, parts, slot, alignment",
+    [
+        (32768, 16384, 2, 5376, 128),
+        (58834944, 3407872, 4, 700416, 128),
+        (8192, 6144, 1, 1536, 128),
+        (16384, 8192, 2, 2048, 128),
+    ],
+)
+def test_tail_rows_stay_within_their_assigned_parent(
+    size, block, parts, slot, alignment
+):
+    plan = HuffmanLayout.plan(
+        total_parents=511,
+        parent_bytes=size,
+        block_bytes=block,
+        parts=parts,
+        slot_bytes=slot,
+        alignment=alignment,
+    )
+    ids = np.arange(plan.parents * plan.tail_slots_per_parent, dtype=np.int32)
+    rows = plan.tail_row_ids(ids)
+    starts = rows.astype(np.int64) * plan.tail_stride
+    ends = starts + plan.tail_bytes
+    assert np.array_equal(starts // size, ids // plan.tail_slots_per_parent)
+    assert np.array_equal((ends - 1) // size, ids // plan.tail_slots_per_parent)
+    assert np.all(ends[:-1] <= starts[1:])
+    assert rows[-1] < plan.tail_rows
+    assert plan.tail_row_ids(np.array([-1], dtype=np.int32)).item() == -1
 
 
 def test_chunk_blocks_only_changes_transfer_batch_size():
@@ -120,7 +149,7 @@ def test_offline_table_uses_participating_layers_and_byte_channels(tmp_path):
     layout, specs = _layout()
     path = tmp_path / "codebook.npz"
     settings = HuffmanSettings.from_json(
-        json.dumps(dict(packing=3, tail_count=8, table_path=str(path)))
+        json.dumps(dict(packing=3, table_path=str(path)))
     )
     with pytest.raises(FileNotFoundError):
         settings.resolve(layout, specs, parent_bytes=32768)
@@ -138,7 +167,7 @@ def test_offline_table_uses_participating_layers_and_byte_channels(tmp_path):
         {"chunk_blocks": 2**31},
         {"chunk_blocks": True},
         {"packing": 0},
-        {"tail_count": 2**31},
+        {"tail_count": 8},
         {"unexpected": 1},
         {"table_path": "table.npz"},
         {"online": None},
@@ -157,7 +186,6 @@ def test_invalid_options_rejected_at_parse(override):
         {"chunk_blocks": 9},
         {"packing": 9999},
         {"group_id": "state"},
-        {"tail_count": 7},
         {"online": {"groups_per_kind": 65, "target_pages": 1}},
     ],
 )
@@ -176,6 +204,5 @@ def test_tail_reservation_requires_addressable_prefix_blocks(parents, error):
             block_bytes=4096,
             parts=2,
             slot_bytes=1280,
-            tail_count=6,
             alignment=128,
         )

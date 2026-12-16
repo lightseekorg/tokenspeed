@@ -403,7 +403,7 @@ public:
     std::int32_t HostPoolCachedBlocks() const { return coordinator_.Host().NumHostCachedBlocks(); }
     std::int32_t HostPoolFreeBlocks() const { return coordinator_.Host().NumFreeLcmBlocks(); }
     // Host pool parents, empty or not (0 without a Host pool).
-    std::shared_ptr<HostTailPool> HostTails() const { return host_pool_.Tails(); }
+    std::shared_ptr<HostTailPool> HostTails() const { return host_pool_.HostTails(); }
     std::int32_t HostPoolTotalBlocks() const { return host_pool_.NumLcmBlocks(); }
     std::int32_t HostPoolPinnedBlocks() const { return coordinator_.Host().NumPinnedHostCachedBlocks(); }
     HostCacheStats GetHostCacheStats() const;

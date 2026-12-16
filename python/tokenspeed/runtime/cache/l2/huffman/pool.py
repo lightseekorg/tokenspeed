@@ -312,11 +312,16 @@ class HuffmanPool:
             layer_count=len(self.consumers),
         )
 
-    def warmup(self) -> None:
+    def warmup(self, *, first_tail_row: int) -> None:
         """Round-trip an unassigned block without sampling it for calibration."""
         device = self.arena.device
         blocks = torch.ones((1, 2), dtype=torch.int64, device=device)
-        ids = torch.arange(self.parts, dtype=torch.int32, device=device)
+        ids = torch.arange(
+            first_tail_row,
+            first_tail_row + self.parts,
+            dtype=torch.int32,
+            device=device,
+        )
         buf = self.writer.prefix(self.parts)
         self._gather(blocks, buf)
         if self.counts is not None:

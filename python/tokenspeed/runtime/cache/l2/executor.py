@@ -651,7 +651,7 @@ class HostCacheExecutor:
         self.block_owners: BlockOwnerTranslation | None = None
         self._transfer_geometry = None
         if huffman_config is not None:
-            # Reject an impossible split before allocating either pinned pool.
+            # Validate the shared packing before allocating either pinned pool.
             capacity = huffman_config.capacity(host_plan, total_parents=host_lcm_blocks)
         if l2_tier:
             with trace_pinned_host_allocation("prefix_l2", l2_bytes):
@@ -683,17 +683,14 @@ class HostCacheExecutor:
                     backend=self.transfer_backend,
                     memory_saver=self._memory_saver_adapter,
                 )
-                # The original allocation includes the tail region. The scheduler
-                # and owner translation address only the remaining parents.
                 self.host_tails = huffman.binding
-                host_lcm_blocks = huffman.capacity.parents
                 prefix_packing = self.host_group_packing = huffman.group_packing
                 logger.info(
                     f"Host Huffman L2 group={huffman_config.group_id} "
-                    f"parents={host_lcm_blocks}/{self.host_storage.num_host_lcm_blocks} "
+                    f"parents={host_lcm_blocks} "
                     f"packing={prefix_packing[huffman.group_index]} "
                     f"parts={huffman_config.parts} slot_bytes={huffman_config.slot_bytes} "
-                    f"tails={huffman_config.tail_count} "
+                    f"tail_slots_per_parent={huffman.capacity.tail_slots_per_parent} "
                     f"chunk_blocks={huffman_config.chunk_blocks} "
                     f"calibration={type(huffman_config.calibration).__name__}"
                 )

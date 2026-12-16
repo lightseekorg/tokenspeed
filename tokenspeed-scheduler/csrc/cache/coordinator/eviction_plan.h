@@ -57,7 +57,6 @@ public:
         return shadow_.HolesByBucket(group_index);
     }
 
-    // Check again once enough removals could cover both parents and tails.
     template <typename SelectNext>
     bool SelectUntilFits(std::span<const BlockPlacementDemand> block_demands, SelectNext&& select_next) const {
         std::int64_t shortfall = shadow_.RemovalShortfall(block_demands);

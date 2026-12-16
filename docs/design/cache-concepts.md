@@ -1095,10 +1095,18 @@ prefixes. Both formats share the same streams, consumer tracking and ACK
 queue. Ordinary fields in a mixed batch use the same transfer backend policy
 as raw prefixes. The codec itself requires mapped Host access.
 
-`HuffmanPrefix` reserves whole Host parents for overflow tails before
-advertising capacity. Only the selected full-history group uses denser
-slots in the remaining parents. Other groups and retraction snapshots
-keep raw packing. The [scheduler](scheduler.md) owns the tail reservations.
+`HuffmanPrefix` exposes two views of the same Host allocation. The scheduler
+binds each LCM parent to one group at a time, including a Host-only group
+for overflow slots. This group has no prefix keys and no Device counterpart.
+Allocation and eviction use the same calculation of required parents, with
+live or simulated holes respectively. Placement updates the indexes for the
+primary blocks before placing the reserved slots in the same pool. Only the
+transfer layer interprets codec headers. The allocator sees slot references
+and the subset retained by each block.
+Flat overflow rows that straddle a parent boundary are left unused.
+The selected full-history group uses denser slots. Other groups and
+retraction snapshots keep raw packing. The [scheduler](scheduler.md)
+owns the spill slots through the references to each KV block.
 The executor reports actual spills after the write fence and before the
 first ACK in that batch. The rank keeps cache acknowledgments on the Python
 completion queue so the report runs before the scheduler receives the ACK.

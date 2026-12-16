@@ -59,7 +59,6 @@ class HuffmanConfig:
     group_id: str
     parts: int
     slot_bytes: int
-    tail_count: int
     alignment: int
     channels: int
     tokens_per_page: int
@@ -68,7 +67,7 @@ class HuffmanConfig:
     layers_per_chunk: int
 
     def capacity(self, plan: HostCachePlan, *, total_parents: int) -> HuffmanLayout:
-        """Reserve overflow space inside the agreed Host budget before allocation."""
+        """Validate the shared Host geometry before allocation."""
         from tokenspeed_kernel.ops.kvcache.huffman import validate_huffman_slot
 
         group = next(g for g in plan.layout.groups if g.group_id == self.group_id)
@@ -84,16 +83,14 @@ class HuffmanConfig:
             block_bytes=sum(f.payload_bytes for f in group.fields),
             parts=self.parts,
             slot_bytes=self.slot_bytes,
-            tail_count=self.tail_count,
             alignment=self.alignment,
         )
 
 
 class HuffmanSettings(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
-    """User-selected density, overflow capacity and one source for the codebook."""
+    """User-selected density and one source for the codebook."""
 
     packing: int
-    tail_count: int
     group_id: str | None = None
     online: OnlineCalibration | None = None
     table_path: str | None = None
@@ -108,8 +105,8 @@ class HuffmanSettings(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
             raise ValueError(f"--kvstore-huffman-config: {exc}") from exc
 
     def __post_init__(self) -> None:
-        if not 1 <= self.tail_count < 2**31 or not 1 <= self.packing < 2**31:
-            raise ValueError("packing and tail_count must be positive int32 values")
+        if not 1 <= self.packing < 2**31:
+            raise ValueError("packing must be a positive int32 value")
         if self.chunk_blocks is not None and not 1 <= self.chunk_blocks < 2**31:
             raise ValueError("chunk_blocks must be a positive int32 value")
         if (self.online is None) == (self.table_path is None):
@@ -167,8 +164,6 @@ class HuffmanSettings(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
             raise ValueError(
                 "packing must increase raw KV density and fit aligned slots"
             )
-        if self.tail_count < parts:
-            raise ValueError("tail_count must cover at least one whole KV block")
         device_blocks = layout.num_lcm_blocks * group.cache_blocks_per_lcm_block
         chunk_blocks = self.chunk_blocks
         if chunk_blocks is None:
@@ -180,29 +175,20 @@ class HuffmanSettings(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
             group_id=group.group_id,
             parts=parts,
             slot_bytes=slot,
-            tail_count=self.tail_count,
             alignment=alignment,
             channels=channels,
             tokens_per_page=tokens,
-            calibration=self._resolve_calibration(
-                layers=layers, channels=channels, parts=parts
-            ),
+            calibration=self._resolve_calibration(layers=layers, channels=channels),
             chunk_blocks=chunk_blocks,
             layers_per_chunk=min(4, layers),
         )
 
     def _resolve_calibration(
-        self, *, layers: int, channels: int, parts: int
+        self, *, layers: int, channels: int
     ) -> OnlineCalibration | HuffmanTables:
         if self.online is not None:
             if self.online.groups_per_kind > layers * channels:
                 raise ValueError("more Huffman groups than layer-channel pairs")
-            # Before calibration every page uses a tail. A partly reserved block
-            # cannot be submitted to complete the sample.
-            if self.online.target_pages > self.tail_count // parts * parts:
-                raise ValueError(
-                    "tail_count cannot cover the online calibration sample"
-                )
             return self.online
         assert self.table_path is not None
         return HuffmanTables.load(

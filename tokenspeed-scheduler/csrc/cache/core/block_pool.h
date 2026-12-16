@@ -35,10 +35,10 @@
 #include <utility>
 #include <vector>
 
-#include "cache/core/host_tail_pool.h"
 #include "cache/core/block_placement_demand.h"
 #include "cache/core/cache_block_ref.h"
 #include "cache/core/fixed_slot_resource.h"
+#include "cache/core/host_tail_pool.h"
 #include "cache/core/prefetch.h"
 #include "utils.h"
 
@@ -116,23 +116,24 @@ inline std::vector<std::int32_t> AssignPairBuckets(const BlockPlacementDemand& b
     return buckets;
 }
 
-// ParentsNeededForBuckets once the demand's pairs join its fixed-bucket blocks
-// in the buckets NextPairBucket gives them. Scratch holds one count per bucket,
-// so checking each tentative eviction allocates nothing.
-inline std::int64_t ParentsNeededForBucketsAndPairs(const BlockPlacementDemand& block_demand,
-                                                    std::span<const std::int64_t> holes_by_bucket, std::int64_t packing,
-                                                    std::span<std::int64_t> scratch) {
-    if (block_demand.same_bucket_pairs == 0) {
-        return ParentsNeededForBuckets(block_demand.blocks_by_bucket, holes_by_bucket, block_demand.any_bucket_blocks,
-                                       packing);
-    }
+inline std::span<const std::int64_t> BlocksByBucketWithPairs(const BlockPlacementDemand& block_demand,
+                                                             std::span<const std::int64_t> holes_by_bucket,
+                                                             std::span<std::int64_t> scratch) {
+    if (block_demand.same_bucket_pairs == 0) return block_demand.blocks_by_bucket;
     _assert(block_demand.same_bucket_pairs > 0 && scratch.size() == block_demand.blocks_by_bucket.size(),
             "pairs need one scratch entry per bucket");
     std::ranges::copy(block_demand.blocks_by_bucket, scratch.begin());
     for (std::int64_t pair = 0; pair < block_demand.same_bucket_pairs; ++pair) {
         scratch[NextPairBucket(scratch, holes_by_bucket)] += 2;
     }
-    return ParentsNeededForBuckets(scratch, holes_by_bucket, block_demand.any_bucket_blocks, packing);
+    return scratch;
+}
+
+inline std::int64_t ParentsNeededForBucketsAndPairs(const BlockPlacementDemand& block_demand,
+                                                    std::span<const std::int64_t> holes_by_bucket, std::int64_t packing,
+                                                    std::span<std::int64_t> scratch) {
+    const auto blocks = BlocksByBucketWithPairs(block_demand, holes_by_bucket, scratch);
+    return ParentsNeededForBuckets(blocks, holes_by_bucket, block_demand.any_bucket_blocks, packing);
 }
 
 // Physical LCM placement only. It deliberately has no cache key, LRU node,
@@ -152,7 +153,8 @@ public:
                           std::pmr::new_delete_resource()},
           num_lcm_blocks_{num_lcm_blocks},
           lcm_blocks_(checkedLcmBlockCount(num_lcm_blocks)),
-          group_availability_(slots_per_group.size()) {
+          group_availability_(slots_per_group.size() + (tails_ ? 1 : 0)) {
+        if (tails_) slots_per_group.push_back(tails_->Config().tail_slots_per_parent);
         for (std::size_t group_id = 0; group_id < slots_per_group.size(); ++group_id) {
             const auto packing = slots_per_group[group_id];
             _assert(packing > 0, "slots_per_parent must be > 0");
@@ -165,6 +167,7 @@ public:
                 wide_occupancy_words_ = std::max(wide_occupancy_words_, static_cast<std::size_t>(words));
             }
         }
+        if (tails_) RegisterGroup(tails_->SpillGroupId(), tails_->Config().tail_slots_per_parent, 1);
         // Ids 1..num_lcm_blocks, counted so that INT32_MAX ends the loop.
         for (std::int32_t i = 0; i < num_lcm_blocks; ++i) {
             free_parent_ids_.push_back(i + 1);
@@ -175,12 +178,20 @@ public:
     BlockPool& operator=(const BlockPool&) = delete;
     ~BlockPool() noexcept { FatalCheck(NumOccupiedSlots() == 0, "BlockPool destroyed with live block references"); }
 
-    const std::shared_ptr<HostTailPool>& Tails() const { return tails_; }
+    const std::shared_ptr<HostTailPool>& HostTails() const { return tails_; }
 
     struct LocationParentRange {
         std::int32_t first{1};
         std::int32_t count{0};
     };
+
+    template <class Visit>
+    void VisitBlockSlots(std::uint32_t group_id, CacheBlockLocation location, Visit visit) const {
+        visit(group_id, location);
+        if (!tails_ || !tails_->Owns(group_id)) return;
+        tails_->VisitSpills(ResolveCacheBlockId(group_id, location),
+                            [&](CacheBlockLocation spill) { visit(tails_->SpillGroupId(), spill); });
+    }
 
     // Only the shared parents count toward GPU capacity.
     std::int32_t NumLcmBlocks() const noexcept { return num_lcm_blocks_; }
@@ -225,6 +236,17 @@ public:
                 "available slot count exceeds int32 range");
         return static_cast<std::int32_t>(available);
     }
+    std::int64_t ParentsNeeded(std::uint32_t group_id, std::span<const std::int64_t> blocks_by_bucket,
+                               std::span<const std::int64_t> holes_by_bucket, std::int64_t any_bucket_blocks,
+                               std::int64_t spill_holes) const {
+        const auto parents =
+            ParentsNeededForBuckets(blocks_by_bucket, holes_by_bucket, any_bucket_blocks, Packing(group_id));
+        if (!tails_ || !tails_->Owns(group_id)) return parents;
+        auto blocks = any_bucket_blocks;
+        for (auto count : blocks_by_bucket) blocks += count;
+        return parents + tails_->Config().ParentsNeeded(blocks, spill_holes);
+    }
+
     std::int32_t NumEmptyLcmBlocks() const noexcept { return static_cast<std::int32_t>(free_parent_ids_.size()); }
 
     // Unoccupied child slots in parents already bound to this group.
@@ -363,18 +385,8 @@ public:
         return acquireAvailableBlocks(group_id, cache_blocks_per_lcm_block, num, bucket_loads);
     }
 
-    // One block per entry of `buckets`, each in the named bucket (slot %
-    // shard_count), returned in the same order. Rebuilds a recorded table
-    // shape (a retraction snapshot or its restore) whose blocks must keep
-    // their owner under page-cyclic sharding. All or nothing: the exact
-    // capacity check (ParentsNeededForBuckets) precedes every mutation, so a
-    // failed call leaves the indices, occupancy and FIFO untouched. Each block
-    // takes the head of its bucket's partial-parent index -- the most
-    // occupied parent, lowest id, lowest free slot, as ordinary placement
-    // does -- or, when that bucket has no hole, the FIFO's next empty parent
-    // at the bucket's own slot; the opened parent's other slots then serve
-    // the remaining buckets. Deterministic on every mirrored rank. With one
-    // bucket this is ordinary placement with the shard count as a parameter.
+    // Retraction and restore must preserve each block's shard (slot % shard_count)
+    // in input order on every rank. Insufficient capacity leaves placement unchanged.
     std::vector<CacheBlockRef> AcquireBlocksInBuckets(std::uint32_t group_id, std::span<const std::int32_t> buckets) {
         if (buckets.empty()) {
             return {};
@@ -395,27 +407,14 @@ public:
                     "requested bucket is outside the registered shard count");
             ++blocks_by_bucket[static_cast<std::size_t>(bucket)];
         }
-        if (tails_ && tails_->Config().group == group_id &&
-            buckets.size() > tails_->Available() / tails_->Config().parts)
+        const auto spill_holes = tails_ ? NumFreeSlots(tails_->SpillGroupId()) : 0;
+        if (ParentsNeeded(group_id, blocks_by_bucket, group.free_slots_by_bucket, 0, spill_holes) > NumEmptyLcmBlocks())
             return {};
-        if (ParentsNeededForBuckets(blocks_by_bucket, group.free_slots_by_bucket, /*any_bucket_blocks=*/0, packing) >
-            static_cast<std::int64_t>(free_parent_ids_.size())) {
-            return {};
-        }
-        std::vector<CacheBlockRef> out;
-        out.reserve(buckets.size());
-        if (buckets.size() == 1) {
-            out.push_back(
-                createBlockRef(group_id, packing, nextLocationInBucket(group, static_cast<std::size_t>(buckets[0]))));
-            return out;
-        }
-        AvailabilityBatch batch{group, lcm_blocks_};
-        for (const std::int32_t bucket : buckets) {
-            out.push_back(createBlockRef(group_id, packing,
-                                         nextLocationInBucket(group, static_cast<std::size_t>(bucket), batch.Pending()),
-                                         &batch));
-        }
-        return out;
+        std::vector<CacheBlockRef> blocks(buckets.size());
+        acquirePlacedBlocks(group_id, blocks, [&](std::size_t i, std::int32_t pending) {
+            return nextLocationInBucket(group, static_cast<std::size_t>(buckets[i]), pending);
+        });
+        return blocks;
     }
 
     // One block at a given free child slot of a parent already bound to this
@@ -431,7 +430,10 @@ public:
         _assert(parent.bound_group == group_id && location.slot_index >= 0 && location.slot_index < parent.slots &&
                     !parent.SlotOccupied(static_cast<std::size_t>(location.slot_index)),
                 "a placed block takes a free slot of a parent bound to its group");
-        return createBlockRef(group_id, placement(group_id).packing, location);
+        if (tails_ && tails_->Owns(group_id) && NumAvailableSlots(group_id) == 0) return {};
+        CacheBlockRef block;
+        acquirePlacedBlocks(group_id, std::span{&block, 1}, [location](std::size_t, std::int32_t) { return location; });
+        return block;
     }
 
     std::vector<CacheBlockRef> AcquireUpToBlocks(std::uint32_t group_id, std::int32_t max_num) {
@@ -480,6 +482,10 @@ public:
             count += static_cast<std::int64_t>(placement(group_id).l1_mapped_host->occupied_count);
         }
         return count;
+    }
+    // Only primary blocks have independent references in the prefix or storage index.
+    std::int64_t NumOccupiedBlocks() const {
+        return NumOccupiedSlots() - (tails_ ? static_cast<std::int64_t>(tails_->Occupied()) : 0);
     }
     std::vector<CacheBlockLocation> OccupiedLocations(std::int32_t lcm_block_id) const {
         _assert(!IsL1MappedHostParent(lcm_block_id), "L1 mapped host pools do not expose shared parent occupancy");
@@ -634,9 +640,19 @@ private:
         _assert(!group.l1_mapped_host, "L1 mapped host groups do not share LCM blocks");
         _assert(group.packing == packing, "cache group packing changed after construction");
         const auto slots = group.FreeSlots() + free_parent_ids_.size() * static_cast<std::size_t>(packing);
-        if (tails_ && tails_->Config().group == group_id)
-            return std::min(slots, tails_->Available() / tails_->Config().parts);
-        return slots;
+        if (!tails_ || !tails_->Owns(group_id)) return slots;
+        const std::int64_t holes[] = {NumFreeSlots(group_id)};
+        const auto spill_holes = NumFreeSlots(tails_->SpillGroupId());
+        constexpr std::int64_t no_fixed_blocks[] = {0};
+        std::int64_t low = 0, high = static_cast<std::int64_t>(slots);
+        while (low < high) {
+            const auto count = low + (high - low + 1) / 2;
+            if (ParentsNeeded(group_id, no_fixed_blocks, holes, count, spill_holes) <= NumEmptyLcmBlocks())
+                low = count;
+            else
+                high = count - 1;
+        }
+        return static_cast<std::size_t>(low);
     }
 
     static void removeAvailability(GroupAvailability& group, const LcmBlock& parent, std::int32_t id) {
@@ -721,7 +737,7 @@ private:
     }
 
     CacheBlockLocation nextLocation(const GroupAvailability& group, std::span<const std::int64_t> loads,
-                                    std::int32_t pending_parent_id = 0) const {
+                                    std::int32_t pending_parent_id) const {
         // Ordinary allocation orders by parent occupancy, parent ID, then slot.
         // Balanced allocation puts request load and bucket ID before that order.
         // Holes first, so a request's blocks can land one per parent beside
@@ -761,7 +777,7 @@ private:
     // Placement confined to one bucket: the bucket's own partial-parent
     // index head, else the FIFO's next empty parent at the bucket's slot.
     CacheBlockLocation nextLocationInBucket(const GroupAvailability& group, std::size_t bucket,
-                                            std::int32_t pending_parent_id = 0) const {
+                                            std::int32_t pending_parent_id) const {
         const std::set<ParentOrder>& parents = group.parents_by_bucket[bucket];
         std::optional<ParentOrder> best;
         std::int32_t slot = 0;
@@ -792,24 +808,30 @@ private:
         if (balanced) {
             loads.assign(bucket_loads.begin(), bucket_loads.end());
         }
-        // Capacity-first selection can consume every compatible hole, then
-        // every empty parent. The exact capacity check precedes all mutations,
-        // so a second, pool-sized shadow allocator is unnecessary.
-        std::vector<CacheBlockRef> out;
-        out.reserve(static_cast<std::size_t>(count));
-        if (count == 1) {
-            out.push_back(createBlockRef(group_id, packing, nextLocation(group, loads)));
-            return out;
-        }
+        std::vector<CacheBlockRef> blocks(static_cast<std::size_t>(count));
+        acquirePlacedBlocks(group_id, blocks, [&](std::size_t, std::int32_t pending) {
+            const auto location = nextLocation(group, loads, pending);
+            if (balanced) ++loads[static_cast<std::size_t>(location.slot_index) % loads.size()];
+            return location;
+        });
+        return blocks;
+    }
+
+    // Flush this group's indexes before another group can take the remaining parents.
+    template <class NextLocation>
+    void placeBlocks(std::uint32_t group_id, std::span<CacheBlockRef> blocks, NextLocation next_location) {
+        auto& group = placement(group_id);
         AvailabilityBatch batch{group, lcm_blocks_};
-        for (std::int32_t i = 0; i < count; ++i) {
-            const CacheBlockLocation location = nextLocation(group, loads, batch.Pending());
-            out.push_back(createBlockRef(group_id, packing, location, &batch));
-            if (balanced) {
-                ++loads[static_cast<std::size_t>(location.slot_index) % loads.size()];
-            }
+        for (std::size_t i = 0; i < blocks.size(); ++i) {
+            const auto location = next_location(i, batch.Pending());
+            blocks[i] = createBlockRef(group_id, group.packing, location, batch);
         }
-        return out;
+    }
+
+    template <class NextLocation>
+    void acquirePlacedBlocks(std::uint32_t group_id, std::span<CacheBlockRef> blocks, NextLocation next_location) {
+        placeBlocks(group_id, blocks, next_location);
+        if (tails_ && tails_->Owns(group_id)) reserveSpills(group_id, blocks);
     }
 
     std::vector<CacheBlockRef> acquireL1MappedHostBlocks(std::uint32_t group_id, std::int32_t count) {
@@ -822,7 +844,7 @@ private:
             const std::int32_t slot = recycled ? slots.recycled.back() : slots.next_fresh;
             FatalCheck(slot >= 0 && slot < slots.usable_blocks && !slots.SlotOccupied(static_cast<std::size_t>(slot)),
                        "L1 mapped host slot must be free");
-            auto* control = allocateBlockControl(group_id, CacheBlockLocation{slots.location_parent, slot});
+            auto* control = allocateBlockControl(CacheBlockLocation{slots.location_parent, slot});
             if (recycled) {
                 slots.recycled.pop_back();
             } else {
@@ -908,22 +930,17 @@ private:
     }
 
     CacheBlockRef createBlockRef(std::uint32_t group_id, std::int32_t slots_per_parent, CacheBlockLocation location,
-                                 AvailabilityBatch* batch = nullptr) {
+                                 AvailabilityBatch& batch) {
         if (slots_per_parent > kInlineOccupancySlots) [[unlikely]] {
             LcmBlock& parent = lcm_blocks_[static_cast<std::size_t>(location.lcm_block_id - 1)];
             if (parent.wide_occupancy == nullptr) {
                 allocateWideOccupancy(parent, wide_occupancy_words_);
             }
         }
-        auto* control = allocateBlockControl(group_id, location);
-        // Allocate a wide parent's occupancy words and the control before
-        // mutating the pool, then commit the location before publishing its
-        // RAII owner: CacheBlock destruction releases this location and
-        // therefore requires it to be occupied.
-        if (batch != nullptr) {
-            batch->PrepareForOccupy(location.lcm_block_id);
-        }
-        occupy(group_id, slots_per_parent, location, /*update_index=*/batch == nullptr);
+        auto* control = allocateBlockControl(location);
+        // A CacheBlockRef releases its slot on destruction, so occupy it before constructing the ref.
+        batch.PrepareForOccupy(location.lcm_block_id);
+        occupy(group_id, slots_per_parent, location);
         return CacheBlockRef{*control};
     }
 
@@ -932,8 +949,7 @@ private:
         parent.wide_occupancy = std::make_unique<std::uint64_t[]>(words);
     }
 
-    void occupy(std::uint32_t group_id, std::int32_t slots_per_parent, CacheBlockLocation location,
-                bool update_index) noexcept {
+    void occupy(std::uint32_t group_id, std::int32_t slots_per_parent, CacheBlockLocation location) noexcept {
         LcmBlock& parent = lcm_blocks_[static_cast<std::size_t>(location.lcm_block_id - 1)];
         GroupAvailability& group = placement(group_id);
         const std::size_t buckets = group.parents_by_bucket.size();
@@ -958,8 +974,6 @@ private:
             for (std::int64_t& holes : group.free_slots_by_bucket) {
                 holes += per_bucket;
             }
-        } else if (update_index) {
-            removeAvailability(group, parent, location.lcm_block_id);
         }
         FatalCheck(parent.bound_group == group_id && parent.slots == slots_per_parent,
                    "LCM parent binding changed while occupied");
@@ -984,31 +998,39 @@ private:
                 }
             }
         }
-        if (update_index) {
-            addAvailability(group, parent, location.lcm_block_id);
-        }
     }
 
     using Control = internal_cache_block_ref::CacheBlockControl;
-    // Slot shape is fixed per pool. Only a Host pool with overflow slots
-    // needs room for a lease. Its other groups hold an empty reservation.
+    // Keep ordinary pools' control blocks the same size.
     struct TailControl final : Control {
-        TailControl(BlockPool& pool, CacheBlockLocation location, std::uint64_t generation,
-                    HostTailPool::Reservation reservation) noexcept
-            : Control(pool, location, generation), tails(std::move(reservation)) {}
-        HostTailPool::Reservation tails;
+        using Control::Control;
+        std::optional<HostTailPool::Reservation> tails;
     };
 
-    Control* allocateBlockControl(std::uint32_t group_id, CacheBlockLocation location) {
+    void reserveSpills(std::uint32_t group_id, std::span<const CacheBlockRef> blocks) {
+        const auto parts = tails_->Config().parts;
+        const auto count = static_cast<std::int64_t>(blocks.size()) * parts;
+        _assert(count <= std::numeric_limits<std::int32_t>::max(), "Host reservation exceeds slot range");
+        const auto spill_group = tails_->SpillGroupId();
+        auto& group = placement(spill_group);
+        std::vector<CacheBlockRef> slots(static_cast<std::size_t>(count));
+        placeBlocks(spill_group, slots,
+                    [&](std::size_t, std::int32_t pending) { return nextLocationInBucket(group, 0, pending); });
+        std::span remaining{slots};
+        for (const auto& block : blocks) {
+            const auto id = ResolveCacheBlockId(group_id, block->Location());
+            static_cast<TailControl*>(block.control_)->tails.emplace(tails_->Reserve(id, remaining.first(parts)));
+            remaining = remaining.subspan(parts);
+        }
+    }
+
+    Control* allocateBlockControl(CacheBlockLocation location) {
         if (allocation_generation_ == std::numeric_limits<std::uint64_t>::max()) {
             throw std::overflow_error("cache allocation generation exhausted");
         }
         if (tails_) {
-            auto reservation = group_id == tails_->Config().group
-                                   ? tails_->Reserve(ResolveCacheBlockId(group_id, location))
-                                   : HostTailPool::Reservation{};
             void* storage = control_memory_.allocate(sizeof(TailControl), alignof(TailControl));
-            return new (storage) TailControl(*this, location, ++allocation_generation_, std::move(reservation));
+            return new (storage) TailControl(*this, location, ++allocation_generation_);
         }
         void* storage = control_memory_.allocate(sizeof(Control), alignof(Control));
         return new (storage) Control(*this, location, ++allocation_generation_);

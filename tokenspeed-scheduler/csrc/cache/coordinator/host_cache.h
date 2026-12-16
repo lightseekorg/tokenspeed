@@ -259,8 +259,6 @@ private:
         std::vector<Victim> victims;
         std::shared_ptr<const TieredGdsPlan> tiered;
     };
-    void limitByTailCapacity(std::span<const std::uint32_t>& group_ids, std::span<const std::int32_t>& buckets,
-                             std::span<const HostSegmentRows>& segments) const;
     // The plan AcquireHostSegments carries out and planHostBoundaries'
     // segment step reuses.
     HostPlacementPlan planHostSegments(std::span<const std::uint32_t> group_ids, std::span<const std::int32_t> buckets,

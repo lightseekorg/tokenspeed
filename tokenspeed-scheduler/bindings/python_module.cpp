@@ -192,10 +192,10 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
     nb::class_<HostTailPool>(m, "HostTailPool")
         .def_prop_ro("group", [](const HostTailPool& p) { return p.Config().group; })
         .def_prop_ro("parts", [](const HostTailPool& p) { return p.Config().parts; })
-        .def_prop_ro("capacity", [](const HostTailPool& p) { return p.Config().capacity; })
+        .def_prop_ro("tail_slots_per_parent", [](const HostTailPool& p) { return p.Config().tail_slots_per_parent; })
         .def_prop_ro("parents", &HostTailPool::Parents)
         .def_prop_ro("packing", &HostTailPool::Packing)
-        .def_prop_ro("available", &HostTailPool::Available)
+        .def_prop_ro("occupied", &HostTailPool::Occupied)
         .def("begin_write", &HostTailPool::BeginWrite)
         .def("report", &HostTailPool::Report)
         .def("read_ids", &HostTailPool::ReadIds);
@@ -318,10 +318,11 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
         .def_rw("cache_groups", &tokenspeed::SchedulerConfig::cache_groups)
         .def(
             "set_host_tails",
-            [](tokenspeed::SchedulerConfig& config, std::uint32_t group, std::int32_t parts, std::int32_t capacity) {
-                config.host_tails = tokenspeed::HostTailConfig{group, parts, capacity};
+            [](tokenspeed::SchedulerConfig& config, std::uint32_t group, std::int32_t parts,
+               std::int32_t tail_slots_per_parent) {
+                config.host_tails = tokenspeed::HostTailConfig{group, parts, tail_slots_per_parent};
             },
-            nb::arg("group"), nb::arg("parts"), nb::arg("capacity"))
+            nb::arg("group"), nb::arg("parts"), nb::arg("tail_slots_per_parent"))
         .def_rw("host_group_packing", &tokenspeed::SchedulerConfig::host_group_packing)
         .def_rw("snapshot_group_packing", &tokenspeed::SchedulerConfig::snapshot_group_packing)
         .def_rw("disable_l2_cache", &tokenspeed::SchedulerConfig::disable_l2_cache)

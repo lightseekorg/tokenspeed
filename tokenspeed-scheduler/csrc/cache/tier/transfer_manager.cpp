@@ -251,8 +251,8 @@ std::vector<HostPublication> TierTransferManager::CompleteWriteBack(std::uint32_
     if (it == write_backs_.end()) {
         return {};
     }
-    if (const auto* host = coordinator_.Store().HostPool(); host && host->Tails()) {
-        const auto& tails = host->Tails();
+    if (const auto* host = coordinator_.Store().HostPool(); host && host->HostTails()) {
+        const auto& tails = host->HostTails();
         std::vector<std::int32_t> blocks;
         for (const StoreTicket& ticket : it->second.tickets) {
             if (ticket.key.group_id == tails->Config().group)

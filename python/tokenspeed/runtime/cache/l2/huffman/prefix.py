@@ -120,15 +120,16 @@ class HuffmanPrefix:
     def warmup(self) -> None:
         """Warm the codec on the current stream while Host blocks are unassigned."""
         with self._saver.named_region("cache_transfer"):
-            self._pool.warmup()
+            # No blocks have been allocated yet. Keep warmup tails
+            # beyond the first parent containing the dummy KV block.
+            start = -(-self.capacity.parent_bytes // self.capacity.tail_stride)
+            self._pool.warmup(first_tail_row=start)
         device_module.current_stream().synchronize()
 
     def shutdown(self) -> None:
         self._pool.finish_calibration()
 
     def _ordinary_batch(self, batch: BlockTransferBatch) -> BlockTransferBatch:
-        # Check all local coordinates against the reduced prefix capacity
-        # before touching the shared allocation, including ordinary groups.
         for host, dev, packing, group in zip(
             batch.host_groups,
             batch.device_groups,
@@ -163,7 +164,11 @@ class HuffmanPrefix:
                 host_to_device(
                     torch.from_numpy(pairs), dtype=torch.int64, device=device
                 ),
-                host_to_device(torch.from_numpy(ids), dtype=torch.int32, device=device),
+                host_to_device(
+                    torch.from_numpy(self.capacity.tail_row_ids(ids)),
+                    dtype=torch.int32,
+                    device=device,
+                ),
             )
 
     def _transfer_ordinary(self, ordinary: BlockTransferBatch, stream, submit) -> None:

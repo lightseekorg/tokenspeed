@@ -919,12 +919,12 @@ TEST(ShadowOccupancy, OnlyRetainedTailsFundNewBlocksAndRestoringVictimsUndoesThe
     const CacheGroupSpec history{.cache_blocks_per_lcm_block = 1, .block_granularity = 4};
     std::vector<CacheGroup> groups;
     groups.emplace_back(history, std::make_unique<GroupAllocator>(1, 0, 1, 0), MakePrefixMatcher(history));
-    BlockPool host{2, {4}, HostTailConfig{.group = 0, .parts = 2, .capacity = 6}};
+    BlockPool host{2, {4}, HostTailConfig{.group = 0, .parts = 2, .tail_slots_per_parent = 6}};
     const auto blocks = host.AcquireBlocks(0, 3);
     ASSERT_EQ(blocks.size(), 3);
     std::vector<std::int32_t> ids;
     for (const auto& block : blocks) ids.push_back(host.ResolveCacheBlockId(0, block->Location()));
-    const auto& tails = host.Tails();
+    const auto& tails = host.HostTails();
     tails->Report(tails->BeginWrite(ids), {0, 0, 1, 0, 0, 1});
     tails->Commit(ids);
     const std::vector<BlockPlacementDemand> demand{{.blocks_by_bucket = {3}}};
@@ -941,7 +941,81 @@ TEST(ShadowOccupancy, OnlyRetainedTailsFundNewBlocksAndRestoringVictimsUndoesThe
     EXPECT_TRUE(plan.Fits(demand));
     plan.Restore(0, blocks[1]->Location());
     EXPECT_FALSE(plan.Fits(demand));
-    EXPECT_EQ(tails->Available(), 4);
+    EXPECT_EQ(tails->Occupied(), 2);
+}
+
+TEST(ShadowOccupancy, HostPlacementAndTrialAgreeAcrossSpillReuseAndRollback) {
+    const CacheGroupSpec spec{.cache_blocks_per_lcm_block = 1, .block_granularity = 4};
+    std::vector<CacheGroup> groups;
+    for (std::uint32_t group = 0; group < 2; ++group)
+        groups.emplace_back(spec, std::make_unique<GroupAllocator>(1, group, 1, 0), MakePrefixMatcher(spec));
+    BlockPool pool{4, {3, 1}, HostTailConfig{.group = 0, .parts = 2, .tail_slots_per_parent = 4}};
+    auto kv = pool.AcquireBlocks(0, 3);
+    ASSERT_EQ(kv.size(), 3u);
+    auto other = pool.AcquireBlock(1);
+    ASSERT_TRUE(other);
+    std::vector<std::int32_t> ids;
+    for (const auto& ref : kv) ids.push_back(pool.ResolveCacheBlockId(0, ref->Location()));
+    const auto& tails = pool.HostTails();
+    tails->Report(tails->BeginWrite(ids), {1, 1, 1, 1, 1, 0});
+    tails->Commit(ids);
+    ASSERT_EQ(pool.NumOccupiedBlocks(), 4);
+    ASSERT_EQ(pool.NumOccupiedSlots(), 9);
+
+    // The last KV owns the only spill in the second overflow parent.
+    const std::vector<BlockPlacementDemand> demand{{.blocks_by_bucket = {1}}, {.blocks_by_bucket = {0}}};
+    const auto victim = kv.back()->Location();
+    ShadowOccupancy shadow{pool, groups};
+    EXPECT_FALSE(shadow.Fits(demand));
+    shadow.Remove(0, victim);
+    EXPECT_TRUE(shadow.Fits(demand));
+    shadow.Restore(0, victim);
+    EXPECT_FALSE(shadow.Fits(demand));
+    const std::array<std::int32_t, 1> bucket{0};
+    EXPECT_TRUE(pool.AcquireBlocksInBuckets(0, bucket).empty());
+    shadow.Remove(0, victim);
+    ASSERT_TRUE(shadow.Fits(demand));
+    kv.pop_back();
+    EXPECT_EQ(pool.NumAvailableSlots(0), 1);
+    auto next = pool.AcquireBlocksInBuckets(0, bucket);
+    ASSERT_EQ(next.size(), 1u);
+    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 0);
+    EXPECT_EQ(pool.NumOccupiedBlocks(), 4);
+    EXPECT_EQ(tails->Occupied(), 6u);
+}
+
+TEST(ShadowOccupancy, RemovingOneKvCanReleaseSeveralParentsAndUndoAllOfThem) {
+    const CacheGroupSpec history{.cache_blocks_per_lcm_block = 1, .block_granularity = 4};
+    std::vector<CacheGroup> groups;
+    groups.emplace_back(history, std::make_unique<GroupAllocator>(1, 0, 1, 0), MakePrefixMatcher(history));
+    BlockPool host{60, {1}, HostTailConfig{.group = 0, .parts = 2, .tail_slots_per_parent = 1}};
+    auto live = host.AcquireBlocks(0, 20);
+    ASSERT_EQ(live.size(), 20);
+    std::vector<std::int32_t> ids;
+    for (const auto& ref : live) ids.push_back(host.ResolveCacheBlockId(0, ref->Location()));
+    const auto& tails = host.HostTails();
+    tails->Report(tails->BeginWrite(ids), std::vector<std::uint8_t>(40, 1));
+    tails->Commit(ids);
+    CacheEvictionPlan plan{host, groups};
+    std::vector<BlockPlacementDemand> demand{{.blocks_by_bucket = {1}}};
+    std::size_t next = 0;
+    ASSERT_TRUE(plan.SelectUntilFits(demand, [&] {
+        if (next == live.size()) return false;
+        plan.Remove(0, live[next++]->Location());
+        return true;
+    }));
+    EXPECT_EQ(next, 1);
+    for (std::size_t i = next; i < live.size(); ++i) plan.Remove(0, live[i]->Location());
+    demand[0].blocks_by_bucket[0] = 20;
+    EXPECT_TRUE(plan.Fits(demand));
+    for (const auto& ref : live) {
+        plan.Restore(0, ref->Location());
+        EXPECT_FALSE(plan.Fits(demand));
+        --demand[0].blocks_by_bucket[0];
+        EXPECT_TRUE(plan.Fits(demand));
+    }
+    EXPECT_EQ(host.NumEmptyLcmBlocks(), 0);
+    EXPECT_EQ(tails->Occupied(), 40);
 }
 
 TEST(ShadowOccupancy, AReleasedHostParentCannotAlsoLeaveHistorySlotsBehind) {

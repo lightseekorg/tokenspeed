@@ -203,7 +203,7 @@ configuration is
 
 ```sh
 --kvstore-write-policy write_back \
---kvstore-huffman-config '{"packing":3,"tail_count":512,"online":{"target_pages":96,"groups_per_kind":16}}'
+--kvstore-huffman-config '{"packing":3,"online":{"target_pages":96,"groups_per_kind":16}}'
 ```
 
 - `packing` is the requested number of KV blocks per parent. Choose a value
@@ -211,14 +211,13 @@ configuration is
   merged target and draft layout. If multiple full-history groups exist,
   specify `group_id`. Each participating layer needs equal-size K and V fields
   in a common byte arena.
-- `tail_count` is the number of overflow slots in the existing Host budget.
-  Each KV block is split into equal pages of up to 64 tokens. The scheduler
-  must be able to reserve one tail per page of a write before compression.
-  Unused slots are returned on completion. Slot pressure can evict cached
-  raw pages even with free Host parents. A whole segment can still be
-  refused if it exceeds capacity or the required slots are pinned.
-  Check the worker's `Host Huffman L2` log for usable parents, packing and
-  pages per block. State and retraction snapshots retain their raw layout.
+- The scheduler reserves one overflow slot per codec page of up to 64
+  tokens before write-back. Slots share the Host L2 pool with KV and state
+  blocks. The write acknowledgment frees unused slots. A raw page retains
+  its slot until the last reference to the KV block is released. Empty
+  parents return to the shared pool. A write must fit as a whole, including
+  its temporary reservations. The `Host Huffman L2` startup log reports
+  `tail_slots_per_parent`, the number of slots per overflow parent.
 - `chunk_blocks` optionally sets the maximum KV blocks processed together on
   the GPU, up to the Device group's block count. By default the raw buffer
   in each direction fits 32 MiB or one larger block, capped by that count.
@@ -227,9 +226,8 @@ configuration is
   adds about 715 MiB across both directions, including slots and tails.
   This does not reduce the tails reserved for the whole write.
 - Choose exactly one codebook source. `online` learns from the first
-  `target_pages` codec pages on each start. Allow enough tails for the
-  full calibration sample rounded up to whole blocks and for writes
-  during background table construction. These first writes use raw pages.
+  `target_pages` codec pages on each start. All pages written during calibration and
+  background table construction use raw storage and retain their tails.
   A later write installs the finished table for subsequent encoding.
   For reuse, replace
   `"online":{...}` with `"table_path":"/path/to/table.npz"` on the worker.

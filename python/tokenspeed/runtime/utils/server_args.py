@@ -4785,7 +4785,7 @@ class ServerArgs:
             type=str,
             default=ServerArgs.kvstore_huffman_config,
             help="Lossless Host KV compression for local single-rank write_back. "
-            "JSON with packing, tail_count, optional group_id, and either table_path "
+            "JSON with packing, optional group_id, and either table_path "
             "or online (groups_per_kind and target_pages).",
         )
         parser.add_argument(

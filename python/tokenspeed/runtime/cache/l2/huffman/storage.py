@@ -34,7 +34,7 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True, slots=True)
 class HuffmanLayout:
-    """One prefix pool split into mixed parents and a fixed byte range for tails."""
+    """Packing for prefix blocks and overflow slots in one shared Host allocation."""
 
     parent_bytes: int
     parents: int
@@ -42,7 +42,7 @@ class HuffmanLayout:
     slot_bytes: int
     tail_bytes: int
     tail_stride: int
-    tail_count: int
+    tail_slots_per_parent: int
 
     @classmethod
     def plan(
@@ -53,10 +53,9 @@ class HuffmanLayout:
         block_bytes: int,
         parts: int,
         slot_bytes: int,
-        tail_count: int,
         alignment: int,
     ) -> HuffmanLayout:
-        """Charge all tail storage against the supplied Host budget, including padding."""
+        """Derive both packing factors from the shared Host parent size."""
         if (
             min(
                 total_parents,
@@ -64,7 +63,6 @@ class HuffmanLayout:
                 block_bytes,
                 parts,
                 slot_bytes,
-                tail_count,
                 alignment,
             )
             <= 0
@@ -74,17 +72,29 @@ class HuffmanLayout:
         if parent_bytes % alignment or slot_bytes % alignment or alignment % 4:
             raise ValueError("Host rows require word-aligned slots and parents")
         tail_bytes = block_bytes // parts - slot_bytes + 4
-        if tail_bytes < 4 or slot_bytes * parts > parent_bytes or tail_count < parts:
+        if tail_bytes < 4 or slot_bytes * parts > parent_bytes:
             raise ValueError("invalid Host head or tail capacity")
         stride = (tail_bytes + alignment - 1) // alignment * alignment
-        tail_parents = (stride * tail_count + parent_bytes - 1) // parent_bytes
-        parents = total_parents - tail_parents
-        if parents < 1:
-            raise ValueError("tail reservation leaves no prefix parents")
+        # A flat kernel row may straddle a parent boundary. Skip it, so
+        # every assigned tail fits wholly inside its own LCM parent.
+        if stride > parent_bytes:
+            raise ValueError("a Host tail must fit in one parent")
+        if stride * 2 > parent_bytes:
+            stride = parent_bytes
+        slots, remainder = divmod(parent_bytes, stride)
+        tail_slots_per_parent = slots - int(remainder != 0)
+        if (total_parents - 1) * tail_slots_per_parent < parts:
+            raise ValueError("Host L2 cannot place one KV block and its tails")
         layout = cls(
-            parent_bytes, parents, parts, slot_bytes, tail_bytes, stride, tail_count
+            parent_bytes,
+            total_parents,
+            parts,
+            slot_bytes,
+            tail_bytes,
+            stride,
+            tail_slots_per_parent,
         )
-        if max(layout.blocks, tail_count) > np.iinfo(np.int32).max:
+        if max(layout.blocks, layout.tail_rows) > np.iinfo(np.int32).max:
             raise OverflowError("Host block and tail IDs must fit int32")
         return layout
 
@@ -96,12 +106,23 @@ class HuffmanLayout:
     def blocks(self) -> int:
         return self.parents * self.packing
 
+    @property
+    def tail_rows(self) -> int:
+        return self.parents * self.parent_bytes // self.tail_stride
+
+    def tail_row_ids(self, ids: np.ndarray) -> np.ndarray:
+        """Map zero-based scheduler IDs to complete rows in the flat transfer view."""
+        if self.parent_bytes % self.tail_stride == 0:
+            return ids
+        parents, slots = np.divmod(ids.astype(np.int64), self.tail_slots_per_parent)
+        first = -((-parents * self.parent_bytes) // self.tail_stride)
+        return np.where(ids < 0, -1, first + slots).astype(np.int32)
+
     def views(self, buffer):
-        """Return disjoint mapped slot and tail views of the original allocation."""
+        """Return two views whose active parents are disjoint by scheduler ownership."""
         import torch
 
-        start = self.parents * self.parent_bytes
-        end = start + self.tail_count * self.tail_stride
+        end = self.parents * self.parent_bytes
         if (
             buffer.dtype != torch.uint8
             or not buffer.is_contiguous()
@@ -110,9 +131,11 @@ class HuffmanLayout:
             or buffer.numel() < end
         ):
             raise ValueError("expected a sufficiently large pinned byte buffer")
-        heads = buffer[:start].view(self.parents, self.parent_bytes)
+        heads = buffer[:end].view(self.parents, self.parent_bytes)
         heads = heads[:, : self.packing * self.parts * self.slot_bytes]
-        tails = buffer[start:end].view(self.tail_count, self.tail_stride)
+        tails = buffer[: self.tail_rows * self.tail_stride].view(
+            self.tail_rows, self.tail_stride
+        )
         return (
             heads.view(torch.int32).view(self.parents, self.packing, self.parts, -1),
             tails[:, : self.tail_bytes],
@@ -131,7 +154,7 @@ class HostTailBinding:
     _tails: native.HostTailPool | None = field(init=False, default=None)
 
     def configure_scheduler(self, config: SchedulerConfig) -> None:
-        """Advertise only usable L2 parents and preserve the raw snapshot layout."""
+        """Advertise shared L2 parents and preserve the raw snapshot layout."""
         if tuple(group.group_id for group in config.cache_groups) != self.group_ids:
             raise ValueError("scheduler and Host prefix group order disagree")
         if (
@@ -142,7 +165,9 @@ class HostTailBinding:
         if config.num_snapshot_pages > 1:
             config.snapshot_group_packing = list(self.snapshot_packing)
         config.set_host_tails(
-            self.group_index, self.capacity.parts, self.capacity.tail_count
+            group=self.group_index,
+            parts=self.capacity.parts,
+            tail_slots_per_parent=self.capacity.tail_slots_per_parent,
         )
 
     def bind(self, host_tails: native.HostTailPool) -> None:
@@ -152,7 +177,7 @@ class HostTailBinding:
         if host_tails is None or (
             host_tails.group != self.group_index
             or host_tails.parts != self.capacity.parts
-            or host_tails.capacity != self.capacity.tail_count
+            or host_tails.tail_slots_per_parent != self.capacity.tail_slots_per_parent
             or host_tails.parents != self.capacity.parents
             or tuple(host_tails.packing) != self.group_packing
         ):
