@@ -81,7 +81,9 @@ std::uint64_t HashKvBlock(std::span<const std::int32_t> token_ids, std::optional
     return hash;
 }
 
-KvEventPrefixView::KvEventPrefixView(KvEventPrefixView&& other) noexcept
+// Moving std::deque<Node> allocates a replacement map in libstdc++ 13.
+// NOLINTNEXTLINE(performance-noexcept-move-constructor)
+KvEventPrefixView::KvEventPrefixView(KvEventPrefixView&& other) noexcept(false)
     : node_storage_{std::move(other.node_storage_)},
       free_nodes_{std::exchange(other.free_nodes_, nullptr)},
       nodes_{std::move(other.nodes_)},
