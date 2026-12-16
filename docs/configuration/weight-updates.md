@@ -109,18 +109,25 @@ up with the `weights` tag, retaining their addresses and contents. Other device
 memory, including communication workspaces such as symmetric memory or DeepEP
 buffers and prefill CUDA graph capture pools, stays resident.
 
-Use `--release-host-cache-on-sleep` to return the rank-local Host L2 pages
-to the OS while weights sleep. The option defaults to off. It requires
-NVIDIA CUDA, memory saver, local KVStore and a positive
-`--kvstore-host-register-chunk-size`. Shared L2, Disk, L3 and peer prefix
-sharing are unsupported. Use a matching `ts-host` build (protocol 4 or later).
+Two independent switches return rank-local Host pages to the OS during
+weight sleep. Both default to off. Enable either or both.
 
-A KV-only pause keeps Host L2. Release `kv_cache` before or with `weights`.
-Every rank must drain outstanding copies and confirm it can clear the cache,
-including references held by suspended requests. A drain timeout leaves Host
-pages mapped. The private retraction snapshot pool stays allocated. Resume
-`weights` before or with `kv_cache` to re-pin empty L2 pages at their original
-addresses. A registration failure prevents a successful wake.
+| Switch | Pages released | Minimum `ts-host` protocol |
+| --- | --- | --- |
+| `--release-host-cache-on-sleep` | Host L2 prefix KV, including its index entries | 4 |
+| `--release-snapshot-on-sleep` | Idle retraction snapshot KV, excluding the slot-state arena | 5 |
+
+Snapshot-only sleep keeps the Host L2 prefix index and data. It requires a
+retraction snapshot pool. Both switches require NVIDIA CUDA, memory saver,
+local KVStore and a positive `--kvstore-host-register-chunk-size`. Shared L2,
+Disk, L3 and peer prefix sharing are unsupported.
+
+A KV-only pause keeps both pools. Release `kv_cache` before or with `weights`.
+All ranks must agree on the switches, drain outstanding copies and confirm
+that no suspended or restoring request needs the pages. A drain timeout
+leaves the pages mapped. Resume `weights` before or with `kv_cache` to re-pin
+empty pages for the selected pools at their original addresses. A registration
+failure prevents a successful wake.
 
 With attention DP, every rank must stop admissions and drain before any rank
 releases memory. Send the release to every DP engine concurrently; a release

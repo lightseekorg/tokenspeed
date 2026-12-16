@@ -2114,6 +2114,7 @@ struct Setup {
     ascend_graph: bool,
     backup_device_kv: bool,
     release_host_cache_on_sleep: bool,
+    release_snapshot_on_sleep: bool,
     /// A rank that fails after memory release begins.
     memory_release_failure_rank: Option<usize>,
     /// A rank that fails after memory resume begins.
@@ -2195,6 +2196,7 @@ fn loop_config(in_flight_depth: usize, pipeline: bool, setup: &Setup) -> LoopCon
         controls: ControlConfig {
             backup_device_kv: setup.backup_device_kv,
             release_host_cache_on_sleep: setup.release_host_cache_on_sleep,
+            release_snapshot_on_sleep: setup.release_snapshot_on_sleep,
             memory_saver: true,
             replica_memory_transitions: setup.replica_memory_transitions,
             memory_regions,

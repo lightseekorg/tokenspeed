@@ -331,6 +331,7 @@ class HostCacheExecutor:
         host_register_chunk_bytes: int,
         host_register_serialize: bool,
         release_host_cache_on_sleep: bool = False,
+        release_snapshot_on_sleep: bool = False,
         host_headroom_bytes: int | None = None,
         snapshot_pool: RetractionPoolRequest,
         slot_state_exporters: Sequence[SlotStateExporter] | None,
@@ -361,6 +362,7 @@ class HostCacheExecutor:
                 Zero uses PyTorch.
             host_register_serialize: Serialize both pools' registrations across workers.
             release_host_cache_on_sleep: Return local L2 pages on weight sleep.
+            release_snapshot_on_sleep: Return idle snapshot pages on weight sleep.
             snapshot_pool: The retraction snapshot pool's knobs as
                 ``ServerArgs`` resolved them, sized here against this
                 rank's layout (``resolve_retraction_pool``); a disabled
@@ -471,7 +473,10 @@ class HostCacheExecutor:
             raise ValueError("Host registration chunk size must be nonnegative")
         if chunked_registration and (not l2_tier or not current_platform().is_nvidia):
             raise ValueError("Chunked Host registration requires NVIDIA CUDA L2")
-        if release_host_cache_on_sleep and not chunked_registration:
+        if release_snapshot_on_sleep and not snapshot_lcm_blocks:
+            raise ValueError("Snapshot sleep requires a retraction snapshot pool")
+        sleep_enabled = release_host_cache_on_sleep or release_snapshot_on_sleep
+        if sleep_enabled and not chunked_registration:
             raise ValueError("Host cache sleep requires chunked Host registration")
         if host_register_serialize and not chunked_registration:
             raise ValueError("Serialized registration requires a positive chunk size")
@@ -505,9 +510,7 @@ class HostCacheExecutor:
             if align_host_buffer and not chunked_registration
             else 0
         )
-        self.sleep_buffers = (
-            HostCacheSleep(host_node) if release_host_cache_on_sleep else None
-        )
+        self.sleep_buffers = HostCacheSleep(host_node) if sleep_enabled else None
         # Only the page pools use registered mappings. The slot-state arena
         # stays allocated on the PyTorch pinned allocator across sleep.
         page_pool_reservation = (
@@ -659,7 +662,9 @@ class HostCacheExecutor:
                     register_chunk_bytes=host_register_chunk_bytes,
                     register_serialize=host_register_serialize,
                     numa_node=host_node,
-                    sleep_buffers=self.sleep_buffers,
+                    sleep_buffers=(
+                        self.sleep_buffers if release_host_cache_on_sleep else None
+                    ),
                 )
             # Scheduler block ids on both ends of every L2 copy to this rank's
             # local ids.
@@ -690,6 +695,9 @@ class HostCacheExecutor:
                     register_chunk_bytes=host_register_chunk_bytes,
                     register_serialize=host_register_serialize,
                     numa_node=host_node,
+                    sleep_buffers=(
+                        self.sleep_buffers if release_snapshot_on_sleep else None
+                    ),
                 )
             self.snapshot_block_owners = BlockOwnerTranslation.for_host_pool(
                 self.layout,

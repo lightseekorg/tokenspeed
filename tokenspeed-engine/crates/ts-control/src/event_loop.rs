@@ -2897,6 +2897,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 i64::from(coordinated),
                 i64::from(remappable),
                 i64::from(host_sleep),
+                i64::from(self.config.controls.release_snapshot_on_sleep),
             ],
             Reduce::Sum,
         )?;
@@ -2906,7 +2907,10 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 "all ranks in the memory domain must use the same memory transition protocol. Remappable Peer KV requires coordinated transitions".into(),
             ));
         }
-        if counts[2] != 0 && (counts[2] != ranks || counts[0] != ranks) {
+        if counts[2..]
+            .iter()
+            .any(|&n| n != 0 && (n != ranks || counts[0] != ranks))
+        {
             return Err(LoopError::Control(
                 "Host cache sleep requires coordinated transitions on every rank".into(),
             ));
@@ -2968,9 +2972,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 self.peer.as_mut().expect("memory peer").pause_for_memory();
                 self.peer_release_deadline = Some(Instant::now() + MEMORY_CALL_TIMEOUT);
             }
-            if self.config.controls.release_host_cache_on_sleep
-                && tags.iter().any(|tag| tag == "weights")
-            {
+            if self.config.controls.sleeps_host_pages() && tags.iter().any(|tag| tag == "weights") {
                 self.host_release_deadline = Some(Instant::now() + MEMORY_CALL_TIMEOUT);
             }
             self.controls.begin_release(tags);
@@ -3670,13 +3672,12 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         if let Some(deadline) = self.peer_release_deadline.or(self.host_release_deadline) {
             if !self.memory_all(Instant::now() < deadline)? {
                 self.cancel_memory_drain();
-                self.controls.cancel_memory_release(
-                    if self.config.controls.release_host_cache_on_sleep {
+                self.controls
+                    .cancel_memory_release(if self.config.controls.sleeps_host_pages() {
                         "KV and Host cache did not drain before the timeout; Host remains mapped"
                     } else {
                         "KV and peer cache did not drain before the timeout; KV remains mapped"
-                    },
-                );
+                    });
                 return Ok(());
             }
         }
@@ -3709,10 +3710,11 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             }
             // Backed-up pages still own their L1 prefix entries. Weight loads
             // flush those entries before the first parameter write, even if KV sleeps.
-            // A KV-only pause preserves Host hits. Before weight sleep, also
-            // check suspended requests: their images can reference Host L2.
-            let clears_host = self.config.controls.release_host_cache_on_sleep
-                && tags.iter().any(|tag| tag == "weights");
+            // Both pools must be free of live snapshot references. Sleeping only
+            // the snapshot pool preserves the L2 index and its prefix hits.
+            let checks_host =
+                self.config.controls.sleeps_host_pages() && tags.iter().any(|tag| tag == "weights");
+            let clears_host = checks_host && self.config.controls.release_host_cache_on_sleep;
             let clears_kv = clears_host
                 || (!self.config.controls.backup_device_kv
                     && tags.iter().any(|tag| tag == "kv_cache"));
@@ -3724,8 +3726,8 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                     self.controls.cancel_memory_release(&reason);
                     return Ok(());
                 }
-                if clears_kv {
-                    let ready = if clears_host {
+                if checks_host || clears_kv {
+                    let ready = if checks_host {
                         self.scheduler.can_clear_cache()
                     } else {
                         self.scheduler.can_clear_l1_cache()

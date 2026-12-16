@@ -2669,6 +2669,7 @@ class TestCompactLayoutRoundTripTest:
         slot_state_exporters=None,
         register_chunk_bytes=0,
         release_host_cache_on_sleep=False,
+        release_snapshot_on_sleep=False,
     ):
         """Build one rank's HostCacheExecutor over ``layout``.
 
@@ -2687,6 +2688,7 @@ class TestCompactLayoutRoundTripTest:
                 host_register_chunk_bytes=register_chunk_bytes,
                 host_register_serialize=register_chunk_bytes > 0,
                 release_host_cache_on_sleep=release_host_cache_on_sleep,
+                release_snapshot_on_sleep=release_snapshot_on_sleep,
                 draft_pool=draft_pool,
                 l2_tier=True,
                 host_ratio=1.0,
@@ -2713,8 +2715,9 @@ class TestCompactLayoutRoundTripTest:
 
     @pytest.mark.parametrize("io_backend", ["direct", "kernel"])
     @pytest.mark.parametrize("sleep", [False, True])
+    @pytest.mark.parametrize("snapshot_sleep", [False, True])
     def test_chunked_snapshot_round_trip(
-        self, io_backend, sleep, tmp_path, monkeypatch
+        self, io_backend, sleep, snapshot_sleep, tmp_path, monkeypatch
     ):
         from tokenspeed.runtime.cache.transfer.ops import (
             CacheTransfer,
@@ -2740,6 +2743,7 @@ class TestCompactLayoutRoundTripTest:
             kvp_rank=0,
             register_chunk_bytes=4 * mmap.PAGESIZE,
             release_host_cache_on_sleep=sleep,
+            release_snapshot_on_sleep=snapshot_sleep,
             snapshot_pool=RetractionPoolRequest(
                 host_gb=0,
                 ratio=1.0,
@@ -2751,21 +2755,23 @@ class TestCompactLayoutRoundTripTest:
         for storage in (executor.host_storage, executor.snapshot_storage):
             assert storage.register_chunk_bytes == 3 * mmap.PAGESIZE
             assert storage.host_buffer_bytes == 6 * mmap.PAGESIZE
-        if sleep:
-            l2 = executor.host_storage.host_buffer
-            snapshot = executor.snapshot_storage.host_buffer
-            address = l2.data_ptr()
+        if sleep or snapshot_sleep:
+            pools = [
+                (executor.host_storage.host_buffer, sleep, 37),
+                (executor.snapshot_storage.host_buffer, snapshot_sleep, 19),
+            ]
+            addresses = [pool.data_ptr() for pool, _, _ in pools]
             for _ in range(2):
-                l2.fill_(37)
-                snapshot.fill_(19)
+                for pool, _, value in pools:
+                    pool.fill_(value)
                 torch.cuda.synchronize()
                 executor.sleep_buffers.release()
-                assert not l2.is_pinned()
-                assert snapshot.is_pinned()
+                for pool, selected, _ in pools:
+                    assert pool.is_pinned() == (not selected)
                 executor.sleep_buffers.restore()
-                assert l2.data_ptr() == address and l2.is_pinned()
-                assert not l2.any()
-                assert (snapshot == 19).all()
+                for (pool, selected, value), address in zip(pools, addresses):
+                    assert pool.data_ptr() == address and pool.is_pinned()
+                    assert (pool == (0 if selected else value)).all()
         else:
             assert executor.sleep_buffers is None
         stream = torch.cuda.current_stream()

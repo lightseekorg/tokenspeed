@@ -2710,6 +2710,7 @@ def build_device_side(
             ),
             host_register_serialize=server_args.kvstore_host_register_serialize,
             release_host_cache_on_sleep=server_args.release_host_cache_on_sleep,
+            release_snapshot_on_sleep=server_args.release_snapshot_on_sleep,
             host_headroom_bytes=server_args.kvstore_host_headroom_gib * 1024**3,
             snapshot_pool=snapshot_pool,
             slot_state_exporters=executor.slot_state_exporters(),
@@ -3016,6 +3017,7 @@ def build_device_side(
             host_cache_sleep=(
                 host_cache_executor.sleep_buffers
                 if server_args.release_host_cache_on_sleep
+                or server_args.release_snapshot_on_sleep
                 else None
             ),
             kv_transfer=kv_transfer,

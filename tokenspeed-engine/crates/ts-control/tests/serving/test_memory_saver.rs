@@ -22,7 +22,7 @@ use super::*;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn host_prefixes_survive_kv_pause_but_not_opted_in_weight_sleep() {
-    for enabled in [false, true] {
+    for (enabled, snapshot) in [(false, false), (true, false), (false, true), (true, true)] {
         let engine = start_ranks_with(
             Layout::Tp(2),
             1,
@@ -30,6 +30,7 @@ async fn host_prefixes_survive_kv_pause_but_not_opted_in_weight_sleep() {
             Setup {
                 replica_memory_transitions: true,
                 release_host_cache_on_sleep: enabled,
+                release_snapshot_on_sleep: snapshot,
                 cache_ack_polls: Some(|rank| 3 * rank),
                 ..Setup::default()
             },
@@ -55,7 +56,7 @@ async fn host_prefixes_survive_kv_pause_but_not_opted_in_weight_sleep() {
             assert_eq!(
                 next.last().unwrap().cached_tokens,
                 expected,
-                "{rid} {enabled}"
+                "{rid} l2={enabled} snapshot={snapshot}"
             );
         }
     }
@@ -287,12 +288,15 @@ async fn the_client_releases_and_resumes_all_memory_sharing_replicas() {
 
 #[test]
 fn cancelling_memory_release_preserves_prefixes_when_one_rank_cannot_clear_l1() {
-    check_cancelled_release(false);
-    check_cancelled_release(true);
+    for l2 in [false, true] {
+        for snapshot in [false, true] {
+            check_cancelled_release(l2, snapshot);
+        }
+    }
 }
 
-fn check_cancelled_release(host_sleep: bool) {
-    let tags = if host_sleep {
+fn check_cancelled_release(l2: bool, snapshot: bool) {
+    let tags = if l2 || snapshot {
         None
     } else {
         Some(&["kv_cache"][..])
@@ -302,7 +306,8 @@ fn check_cancelled_release(host_sleep: bool) {
         true,
         Setup {
             host_l2_rank: Some(1),
-            release_host_cache_on_sleep: host_sleep,
+            release_host_cache_on_sleep: l2,
+            release_snapshot_on_sleep: snapshot,
             ..Setup::default()
         },
         vec![vec![

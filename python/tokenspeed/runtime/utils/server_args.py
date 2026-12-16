@@ -740,6 +740,7 @@ class ServerArgs:
     kvstore_host_register_chunk_size: float = 0.0
     kvstore_host_register_serialize: bool = False
     release_host_cache_on_sleep: bool = False
+    release_snapshot_on_sleep: bool = False
     kvstore_host_headroom_gib: int = 10
     kvstore_release_checkpoint_cache: bool = False
     kvstore_io_backend: str = "kernel"
@@ -3369,14 +3370,25 @@ class ServerArgs:
         import mmap
 
         chunk_gib = self.kvstore_host_register_chunk_size
-        if self.release_host_cache_on_sleep:
+        if self.release_snapshot_on_sleep and (
+            not self.retracting_role
+            or self.retraction_snapshot_pool_disabled
+            or self.kv_offload_config is not None
+        ):
+            raise ValueError(
+                "--release-snapshot-on-sleep requires a retraction snapshot pool"
+            )
+        if self.release_host_cache_on_sleep or self.release_snapshot_on_sleep:
+            option = (
+                "--release-snapshot-on-sleep"
+                if self.release_snapshot_on_sleep
+                else "--release-host-cache-on-sleep"
+            )
             if not self.enable_memory_saver or self.device != "cuda":
-                raise ValueError(
-                    "--release-host-cache-on-sleep requires CUDA and --enable-memory-saver"
-                )
+                raise ValueError(f"{option} requires CUDA and --enable-memory-saver")
             if not self.enable_kvstore or chunk_gib <= 0:
                 raise ValueError(
-                    "--release-host-cache-on-sleep requires local Host L2 and a "
+                    f"{option} requires local Host L2 and a "
                     "positive --kvstore-host-register-chunk-size"
                 )
             if (
@@ -3386,7 +3398,7 @@ class ServerArgs:
                 or self.peer_prefix_port is not None
             ):
                 raise ValueError(
-                    "--release-host-cache-on-sleep does not support shared L2, "
+                    f"{option} does not support shared L2, "
                     "L3, Disk or peer prefix sharing"
                 )
         if not math.isfinite(chunk_gib) or chunk_gib < 0:
@@ -4800,6 +4812,13 @@ class ServerArgs:
             help="Return local Host L2 pages on weight "
             "sleep, then wake empty. KV-only pauses keep L2. Requires "
             "NVIDIA CUDA, memory saver and chunked Host registration.",
+        )
+        parser.add_argument(
+            "--release-snapshot-on-sleep",
+            action="store_true",
+            help="Return idle retraction snapshot pages on weight sleep independently "
+            "of Host L2. Requires a snapshot pool, NVIDIA CUDA, memory saver "
+            "and chunked Host registration.",
         )
         parser.add_argument(
             "--kvstore-size",

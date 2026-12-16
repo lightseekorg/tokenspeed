@@ -649,6 +649,36 @@ def test_numa_memory_guard_rejects_over_budget_before_prefault(
     assert not memset_called
 
 
+def test_host_cache_sleep_rolls_back_both_pools_on_partial_restore(cuda_registration):
+    from tokenspeed.runtime.cache.host_allocation import HostCacheSleep
+
+    pools = HostCacheSleep(numa_node=None)
+    l2, snapshot = [
+        allocate_host_buffer(
+            mmap.PAGESIZE,
+            align=align,
+            register_chunk_bytes=mmap.PAGESIZE,
+            serialize=False,
+            numa_node=None,
+            sleep_buffers=pools,
+        )
+        for align in (True, False)
+    ]
+    addresses = [l2.data_ptr(), snapshot.data_ptr()]
+    pools.release()
+    assert cuda_registration.releases == addresses
+    cuda_registration.register_status = lambda addr, size: (
+        1 if addr == addresses[1] else 0
+    )
+    with pytest.raises(RuntimeError, match="cudaHostRegister"):
+        pools.restore()
+    assert cuda_registration.releases == [*addresses, addresses[0]]
+    cuda_registration.register_status = lambda addr, size: 0
+    pools.restore()
+    assert [addr for addr, _ in cuda_registration.registrations[-2:]] == addresses
+    pools.release()
+
+
 def test_registered_host_buffer_release_and_restore_preserves_va_and_idempotency(
     cuda_registration,
 ):
