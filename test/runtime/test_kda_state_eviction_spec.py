@@ -920,6 +920,7 @@ def test_cache_pressure_restores_retained_kda_state_and_continues_decode(
         ),
         slot_state_exporters=(actual.backend,),
         io_backend=io_backend,
+        huffman_config=None,
         attn_tp_rank=0,
         kvp_rank=0,
         nprocs_per_node=1,

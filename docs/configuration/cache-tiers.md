@@ -191,6 +191,60 @@ they usually do on pipeline stages, which store different layers, so with
 `--pipeline-parallel-size > 1` size Host L2 with `--kvstore-ratio` rather
 than `--kvstore-size`.
 
+### Lossless Host KV compression
+
+Use `--kvstore-huffman-config` to pack more full-history KV blocks into each
+Host L2 parent. It is off by default. This requires a single rank, local L2
+with kernel IO, prefix caching, LRU and `write_back`. Shared L2, L3, Disk and
+peer prefix sharing cannot participate in local overflow reservations.
+
+For a layout that normally fits two KV blocks per parent, one possible
+configuration is
+
+```sh
+--kvstore-write-policy write_back \
+--kvstore-huffman-config '{"packing":3,"online":{"target_pages":96,"groups_per_kind":16}}'
+```
+
+- `packing` is the requested number of KV blocks per parent. Choose a value
+  above the raw packing. The worker derives the aligned slot size from its
+  merged target and draft layout. If multiple full-history groups exist,
+  specify `group_id`. Each participating layer needs equal-size K and V fields
+  in a common byte arena.
+- The scheduler reserves one overflow slot per codec page of up to 64
+  tokens before write-back. Slots share the Host L2 pool with KV and state
+  blocks. The write acknowledgment frees unused slots. A raw page retains
+  its slot until the last reference to the KV block is released. Empty
+  parents return to the shared pool. A write must fit as a whole, including
+  its temporary reservations. The `Host Huffman L2` startup log reports
+  `tail_slots_per_parent`, the number of slots per overflow parent.
+- `chunk_blocks` optionally sets the maximum KV blocks processed together on
+  the GPU, up to the Device group's block count. By default the raw buffer
+  in each direction fits 32 MiB or one larger block, capped by that count.
+  Larger chunks reduce launches but increase GPU memory use. For example,
+  with 3.25 MiB blocks, setting `"chunk_blocks":64` instead of the default 9
+  adds about 715 MiB across both directions, including slots and tails.
+  This does not reduce the tails reserved for the whole write.
+- Choose exactly one codebook source. `online` learns from the first
+  `target_pages` codec pages on each start. All pages written during calibration and
+  background table construction use raw storage and retain their tails.
+  A later write installs the finished table for subsequent encoding.
+  For reuse, replace
+  `"online":{...}` with `"table_path":"/path/to/table.npz"` on the worker.
+
+For offline calibration, save a representative sample as a `uint8` NumPy
+array with axes `[page, K/V, layer, token, byte channel]`, keys first.
+Use the serving model's consumer order and omit padding and unused rows.
+
+```sh
+python -m tokenspeed.runtime.cache.l2.calibrate_kv pages.npy tables.npz --groups-per-kind 16
+```
+
+Choose at most one group per layer-channel pair and at most 128 per kind.
+The saved table covers all 256 byte values, including unseen ones. Reuse it
+across starts with the same model and layout. A shape check cannot detect
+a change in field order.
+
 ### Requirements and deployment
 
 L3 requires Host L2 (omit `--disable-kvstore`) and currently supports PP=1.

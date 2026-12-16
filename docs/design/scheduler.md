@@ -259,6 +259,22 @@ them; cold absent pages are deferred until their publication, while Host-warm
 extension pages and any resident, undescribed lower-tier full pages (for
 example, after an L3 read into Host) are registered at admission.
 
+For local, single-rank write-back with a compressed full-history group,
+each new Host block owns a reservation for one overflow slot per part.
+A write ticket identifies that reservation without extending its lifetime.
+Both eviction segments and retraction boundaries must fit whole, even
+when every part spills. The placement shadow counts KV blocks and overflow
+slots against the same empty parents. A tentative victim releases its
+retained slots in the shadow, including any parents they empty. Restoring
+the victim reverses both changes. Both operations visit the same physical
+slots with the same per-bucket accounting. A single victim may therefore
+return several parents. Retraction can place the remainder in the raw snapshot pool.
+After the copy fence the worker reports which parts spilled.
+The write ACK returns unused slots before publication. Each raw part keeps
+its slot until the last Host block reference drops, including image and
+load pins. This requires a single writer's feedback. Shared, sharded and
+joint GDS placement would need coordinated reservations.
+
 An eviction write-back releases its Device entries before its Host segment
 becomes visible. If recorded or in-flight segment keys would extend a submitted
 prompt's hit under the ordinary matching rules, first admission waits for

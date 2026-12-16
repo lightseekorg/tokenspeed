@@ -177,6 +177,7 @@ class CpuDevice:
     def __init__(self):
         self.stopped = False
     def control_thread_guard(self): return nullcontext()
+    def supports_cache_signals(self): return True
     def set_signal_poller(self, handle): pass
     def check_device_health(self): pass
     def enter_forward_thread(self): pass

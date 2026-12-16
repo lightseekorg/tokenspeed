@@ -742,6 +742,7 @@ class ServerArgs:
     kvstore_host_headroom_gib: int = 10
     kvstore_release_checkpoint_cache: bool = False
     kvstore_io_backend: str = "kernel"
+    kvstore_huffman_config: str | None = None
     # When Device prefix-cache pages are copied to Host L2 (--kvstore-write-policy).
     kvstore_write_policy: str = "write_through"
     kvstore_evict_tail_checkpoints_first: bool = False
@@ -3491,6 +3492,23 @@ class ServerArgs:
                     "--kvstore-write-policy write_back does not support "
                     f"{', '.join(unsupported)}"
                 )
+        if self.kvstore_huffman_config is not None:
+            from tokenspeed.runtime.cache.l2.huffman.config import HuffmanSettings
+
+            HuffmanSettings.from_json(self.kvstore_huffman_config)
+            if (
+                self.mapping.world_size != 1
+                or self.kvstore_io_backend != "kernel"
+                or self.kvstore_write_policy != "write_back"
+                or self.prefix_cache_evict_policy != "lru"
+                or not self.enable_prefix_caching
+                or self.disk_tier_paths is not None
+                or self.peer_prefix_port is not None
+            ):
+                raise ValueError(
+                    "--kvstore-huffman-config requires single-rank local L2 with prefix caching, "
+                    "kernel IO, LRU and write_back, without Disk or peer sharing"
+                )
         # The yield belongs to the prefill scheduler, which never retracts; a
         # decode server takes the flag as a no-op, so a PD launcher may pass
         # it to both roles.
@@ -4787,6 +4805,14 @@ class ServerArgs:
             choices=["direct", "kernel"],
             default=ServerArgs.kvstore_io_backend,
             help="The IO backend for KVStore transfer between CPU and GPU.",
+        )
+        parser.add_argument(
+            "--kvstore-huffman-config",
+            type=str,
+            default=ServerArgs.kvstore_huffman_config,
+            help="Lossless Host KV compression for local single-rank write_back. "
+            "JSON with packing, optional group_id, and either table_path "
+            "or online (groups_per_kind and target_pages).",
         )
         parser.add_argument(
             "--kvstore-release-checkpoint-cache",

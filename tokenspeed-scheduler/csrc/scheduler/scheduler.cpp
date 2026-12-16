@@ -104,8 +104,8 @@ Scheduler::Scheduler(SchedulerConfig config, std::unique_ptr<PrefillPolicy> pref
       decode_slots_{config_.role == Role::kD ? config_.max_batch_size : 0},
       snapshot_slots_{config_.max_retracted_requests},
       block_pool_{config_.device_allocator.NumUsableBlocks(), slotsPerParentByGroup(config_)},
-      host_pool_{hostPoolBlocks(config_), config_.host_group_packing},
-      snapshot_pool_{snapshotPoolBlocks(config_), config_.host_group_packing},
+      host_pool_{hostPoolBlocks(config_), config_.host_group_packing, config_.host_tails},
+      snapshot_pool_{snapshotPoolBlocks(config_), config_.SnapshotGroupPacking()},
       disk_pool_{diskPoolBlocks(config_), config_.host_group_packing},
       coordinator_{MakeCoordinator(
           MakeSpecsFromConfig(config_), config_.prefix_granularity, block_pool_, config_.enable_l3_storage,

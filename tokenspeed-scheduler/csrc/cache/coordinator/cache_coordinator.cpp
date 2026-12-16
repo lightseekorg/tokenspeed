@@ -214,7 +214,7 @@ bool CacheCoordinator::CacheIsClearableRetainingStorage(std::span<const CacheBlo
     }
     // This catches unindexed, non-storage Host owners as well as pins on an
     // indexed block shared by storage and an active request or tier transfer.
-    return locations.size() == static_cast<std::size_t>(pool->NumOccupiedSlots());
+    return locations.size() == static_cast<std::size_t>(pool->NumOccupiedBlocks());
 }
 
 void CacheCoordinator::ClearCacheRetainingStorage() {
