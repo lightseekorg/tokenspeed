@@ -162,6 +162,7 @@ def test_shared_decode_groups_use_the_coordinated_phase_and_their_own_rows(
             global_batch_size=sizes,
             global_num_extends=extends,
             need_idle_forward=local == 0 and any(counts),
+            prompt_logprob_ranks=frozenset(),
         )
         assert metadata.global_forward_mode[6] == remote_mode
         ctx = ForwardContext(
@@ -240,6 +241,7 @@ def test_unsupported_layouts_fail_before_loading(replacement):
 def test_forward_context_preserves_supplied_dp_metadata(required):
     ctx = ForwardContext(None, None, 1, 1, 17, ForwardMode.EXTEND, None)
     metadata = DpForwardMetadata(
+        prompt_logprob_ranks=frozenset(),
         global_num_tokens=[17, 29],
         global_batch_size=[1, 2],
         global_num_decodes=[0, 0],

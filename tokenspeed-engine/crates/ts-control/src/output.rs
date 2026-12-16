@@ -4178,6 +4178,8 @@ mod tests {
     fn prompt_logprobs_accumulate_over_chunks_and_ship_once() {
         let mut p = processor(None);
         register_scored(&mut p, "r", vec![5, 6, 7, 8, 9, 10], 1, 0, true);
+        // A shorter chunk ending at logprob_start_len needs no DP scoring.
+        assert!(p.logprob_plan(&batch(&[("r", 1, 0, 6)], 1)).input.is_none());
         // Two chunks, [0, 3) then [3, 6); positions 1..5 are scored.
         let first = batch(&[("r", 3, 0, 6)], 1);
         let plan = p.logprob_plan(&first).input.unwrap();
