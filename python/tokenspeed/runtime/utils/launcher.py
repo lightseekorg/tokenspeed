@@ -464,6 +464,8 @@ def prepare_worker_start_context(
     # CPU affinity is a launch policy, so it uses the platform API directly.
     from tokenspeed_kernel.platform import prepare_worker_cpu_affinity
 
+    from tokenspeed.runtime.utils.common import numa_bound_worker_start
+
     device_ids = tuple(
         mapping.base_gpu_id + i * mapping.gpu_id_step for i in range(worker_count)
     )
@@ -475,8 +477,13 @@ def prepare_worker_start_context(
 
     @contextlib.contextmanager
     def start_context(rank_mapping: Mapping):
-        # The native host and its new threads inherit the spawning thread's mask.
-        with bind_cpu(rank_mapping.gpu_id), configure_subprocess():
+        # The native host and its new threads inherit the spawning thread's mask
+        # and memory policy.
+        with (
+            bind_cpu(rank_mapping.gpu_id) as numa_node,
+            numa_bound_worker_start(rank_mapping.gpu_id, numa_node),
+            configure_subprocess(),
+        ):
             yield
 
     return start_context
