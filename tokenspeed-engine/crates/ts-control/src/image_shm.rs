@@ -158,7 +158,11 @@ pub(crate) fn claim_images(messages: &mut [EngineRequest], enabled: bool) -> Cla
                 break;
             }
             if let Err(error) = claim.take(handle) {
-                request.validation_error = Some(format!("cannot claim shared image: {error}"));
+                // Ingress logs the refusal with the request id on each rank.
+                request.validation_error = Some(format!(
+                    "cannot claim shared image ({:?}): {error}",
+                    error.kind()
+                ));
                 break;
             }
         }
