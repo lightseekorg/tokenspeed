@@ -59,6 +59,7 @@
 #include "scheduler/prefill_policy.h"
 #include "scheduler/request.h"
 #include "scheduler/types.h"
+#include "utils.h"
 
 namespace tokenspeed {
 
@@ -119,6 +120,9 @@ class Scheduler {
 public:
     explicit Scheduler(SchedulerConfig config);
     Scheduler(SchedulerConfig config, std::unique_ptr<PrefillPolicy> prefill_policy);
+    // Detaches the KV event sink first: members destroyed after the KV event
+    // index (in-flight transfers, pending Host stores) still release holds.
+    ~Scheduler();
 
     // The stall diagnostic (docs/design/scheduler.md §2): consecutive plans
     // built empty with nothing in flight before the first warning, which
@@ -149,6 +153,12 @@ public:
         bool apply_prefill_watermark;
     };
     ExecutionPlan NextExecutionPlan(PlanOptions options);
+
+    // Advance L3, Disk, and Peer Host-tier prefetching without planning a
+    // device forward batch or device cache operations (used while an async
+    // overlap forward queue is at capacity). Shares the exact unbounded
+    // L3 -> Disk -> Peer stage with NextExecutionPlan().
+    ExecutionPlan PreparePrefetch();
 
     // What the control plane's prefill-delay vote reads from every
     // attention-DP rank before deciding a plan. Read-only.
@@ -354,6 +364,14 @@ public:
     // TotalLcmBlocks - EmptyLcmBlocks - ActiveLcmBlocks.
     std::int32_t EmptyLcmBlocks() const { return coordinator_.NumEmptyLcmBlocks(); }
     std::int32_t ActiveLcmBlocks() const;
+    // Bottleneck occupancy across the shared GPU LCM pool and any L1 mapped
+    // host pools, projected onto [0, TotalLcmBlocks()] for control-plane Load,
+    // GetAdmission snapshots, router MinimumCacheUsage balancing, and Prometheus
+    // occupancy gauges. Equal to Available/Active/EmptyLcmBlocks() without L1
+    // mapped host pools.
+    std::int32_t EffectiveAvailableLcmBlocks() const;
+    std::int32_t EffectiveActiveLcmBlocks() const;
+    std::int32_t EffectiveEmptyLcmBlocks() const;
     // RemotePrefilling only: a subset of PrefillSize(), never an extra total.
     std::size_t RemotePrefillSize() const;
     // Requests whose pages PD still pins. This resource count overlaps FSM states.
@@ -431,6 +449,7 @@ private:
     bool canPrepareStorageClear(bool allow_quarantined_disk) const;
     struct AdmissionMatch {
         PrefixProbe probe;
+        std::int32_t max_cacheable_tokens{0};
         bool waits_for_eviction_store{false};
         std::string prefix_diagnostic;
         // Views of the request's immutable prompt hashes. Only an admitted
@@ -446,21 +465,28 @@ private:
     // plan-building pass: batch composition lives in PlanBuild, which the
     // grammars alone hold, so nothing below them can bypass pushOperation.
     struct AdmissionFeedback {
+        struct BlockedRequest {
+            Request* request{nullptr};
+            CacheCoordinator::AdmissionShortfall shortfall{};
+        };
         // Set by the admission paths (recordAdmission, admitStep, the first
         // chunk's and a restore's) when the last admission failed for capacity (as
         // opposed to a chunk that aligned to zero tokens). The phases clear
         // it before each attempt.
         bool admission_failed{false};
+        // Pool shortfall recorded for the last failed admission attempt.
+        CacheCoordinator::AdmissionShortfall last_shortfall{};
         // The first candidate whose admission failed for capacity, in phase
         // order -- the request a retraction would serve. A readmission is
         // never recorded here: when it needs a victim, the two simply do not
         // fit together, and swapping them is pure thrash.
         Request* capacity_blocker{nullptr};
+        CacheCoordinator::AdmissionShortfall blocker_shortfall{};
         // Every candidate whose admission failed for capacity this round, in
         // phase order (the blocker first). When the victim turns out to be
         // the blocker itself, the next of these, if any, is who its pages
         // serve first (maybeRetractForCapacity lists the rest).
-        std::vector<Request*> capacity_blocked;
+        std::vector<BlockedRequest> capacity_blocked;
         // Set by a local prefill admission whose chunk the yield
         // (prefill_chunk_yield_tokens) cut shorter than the budget allowed;
         // the phases clear it before each attempt.
@@ -469,8 +495,9 @@ private:
         void NoteCapacityBlocked(Request* request) {
             if (capacity_blocker == nullptr) {
                 capacity_blocker = request;
+                blocker_shortfall = last_shortfall;
             }
-            capacity_blocked.push_back(request);
+            capacity_blocked.push_back(BlockedRequest{.request = request, .shortfall = last_shortfall});
         }
     };
 
@@ -725,7 +752,7 @@ private:
     // A waiting prompt with a peer hint asks its holder, once; one past its
     // wait gives the holder up. With Host landings, a prompt the holder
     // answered starts its landing into Host here (startPeerHostLanding).
-    void preparePeer(Request& request);
+    void preparePeer(Request& request, bool planning_forward);
     // The answered prompt's landing into Host blocks before its admission:
     // it waits in Prefetching, or is admitted from its local hit when the
     // Host cannot take the whole answered prefix.
@@ -749,6 +776,19 @@ private:
     // prefix Disk extends past its local hit reads it into Host before its
     // admission (Prefetching), and holds what it read until then.
     void prepareDisk(Request& request);
+    // Transition an already-completed Disk or L3 Prefetching read into
+    // Submitted + storage_hold so StorageTick cannot falsely expire it.
+    bool settleCompletedPrefetch(Request& request);
+    // Reconcile Disk/L3 Prefetching settlement and timeout expiry after all
+    // cancellations and completions in the current Advance() batch ran.
+    void reconcileStoragePrefetches();
+    // Unified unbounded L3 -> Disk -> Peer prefetch preparation shared by
+    // NextExecutionPlan() and PreparePrefetch().
+    void preparePrefetchStage(bool planning_forward);
+    // Drain Host/I/O prefetch operations into `plan`. When
+    // `include_background_io` is true, also schedules L3 backups and Disk
+    // cleaning (NextExecutionPlan only; never on saturated rounds).
+    bool collectPrefetchOperations(ExecutionPlan& plan, bool include_background_io);
     void releaseStorage(Request& request);
     void expireStorage(Request& request);
     // Whether L3 or the Disk tier issued `lease`, whose waits the storage
@@ -835,7 +875,7 @@ private:
                 const std::int64_t end =
                     static_cast<std::int64_t>(operation.extend_prefix_len) + operation.input_length;
                 build.kv_page_budget -=
-                    static_cast<std::int32_t>((end + config_.prefix_granularity - 1) / config_.prefix_granularity);
+                    static_cast<std::int32_t>(CeilDiv(end, std::int64_t{config_.prefix_granularity}));
             }
             build.pushed_prefill = true;
             build.prefilled.insert(&request);
@@ -924,7 +964,8 @@ private:
         std::optional<ImageShortfall> shortfall;
     };
     // `ignore_exemption`: the empty-round retraction (docs/design/scheduler.md §2).
-    VictimChoice chooseVictim(std::span<Request* const> candidates, bool ignore_exemption) const;
+    VictimChoice chooseVictim(std::span<Request* const> candidates, bool ignore_exemption,
+                              CacheCoordinator::AdmissionShortfall shortfall = {}) const;
     // The first half of a retraction: publishes the pages the victim completed
     // since its last admission (see forward.cpp). `live_state` is the
     // victim's liveDeferredStatePages, taken before the publication.
@@ -956,6 +997,7 @@ private:
     // The stall diagnostic (docs/design/scheduler.md §2), called once per
     // NextExecutionPlan. It never changes a plan.
     void trackStalledRounds(std::size_t num_live_requests, bool plan_is_empty);
+    std::string l1MappedHostPoolSummary() const;
 
     // One plan-building grammar per engine role: the roles share the
     // scheduling mechanism (schedulePrefill / scheduleDecode / admission)

@@ -163,7 +163,8 @@ retry path until `TargetRetired` and `RELEASE(Abort)` are emitted.
 
 A reader with frozen versioned Device targets pauses new peer reads across
 holders. The scheduler suppresses new lookups and discards answered but
-unreserved peer hits before admission, recording `reader_retirement_pending`.
+unreserved peer hits before admission, recording `local_blocked` (which
+consolidates reader-side capacity and retirement blocks).
 Requests continue through local cache matching and prefill with the remaining
 capacity. In-flight reads and holder serving keep their existing lifetimes.
 Only retirement of the last frozen target enables peer reads for new requests
@@ -320,32 +321,36 @@ NUMA balancing enabled, ROCm keeps `hipHostMalloc`: NUMA balancing migrates
 registered pages, and every migration suspends the process's GPU queues (see
 the server configuration's "Scheduler and memory" section).
 
-An L2 buffer retains a 4 KiB-aligned tensor view when the Disk tier requires
-direct I/O alignment, or on NVIDIA CUDA with the native allocator and
-`pinned_use_cuda_host_register:True`.
-Allocation and the executor's pinned reservation derive their padding from the
-same alignment constant. Other allocation policies and the snapshot pool retain
-their original allocation sizes. Ratio and explicit L2 sizes may lose whole
-LCM blocks to fit alignment padding in their original pinned reservation, when
-at least one block remains. Ratio sizing is also capped to every rank's Host
-memory share; an explicit size that exceeds the Host memory budget is refused.
-When the buffer is aligned, block alignment must divide its 4 KiB alignment;
-unsupported alignments are rejected before allocation.
-Ranks agree on the resulting block count before allocation. In the default
-path, tensor ownership and asynchronous-copy lifetime tracking remain with PyTorch.
+With the PyTorch allocator, L2 retains a 4 KiB-aligned tensor view when
+the Disk tier requires direct I/O alignment or when NVIDIA CUDA uses the
+native allocator with `pinned_use_cuda_host_register:True`. The allocation
+and its pinned reservation use the same alignment padding. The retraction
+snapshot needs no such padding. Block alignment must divide 4 KiB for
+aligned buffers. PyTorch owns the tensors and tracks asynchronous copies.
 
-NVIDIA L2 may instead use an explicitly configured registration chunk size.
-Its dedicated anonymous mapping remains continuous and OS-page aligned; chunks
-change registration calls only, never cache geometry or pointers. The pinned
-budget uses the page-rounded payload rather than PyTorch allocator buckets.
-Registration proceeds sequentially within each worker and concurrently across
-workers unless node-local serialization is requested. Tensor storage retains
-the mapping through all views; its owner waits for the allocating worker's
-CUDA device before unregistering and unmapping. A failed registration rolls
-back completed chunks. If CUDA refuses cleanup, the mapping is retained
-rather than unmapped while potentially in use. Snapshot and slot-state pools
-continue to use PyTorch. These buffers are owned and used by one worker's
-CUDA device; they must not be submitted to another device.
+Both ratio and explicit L2 sizes may lose whole LCM blocks to fit alignment
+padding in the original pinned reservation if at least one block remains.
+Ratio sizing also caps L2 to each rank's Host memory share. An explicit
+size that exceeds the Host memory budget is rejected. Ranks agree on the
+resulting block count before allocation.
+
+On NVIDIA, a positive registration chunk size applies to both Host L2 and
+the retraction snapshot page pool. Each pool has a separate contiguous,
+OS-page-aligned mapping. The pinned budget rounds each payload up to whole
+OS pages independently. The separate slot-state arena still uses PyTorch.
+For NUMA-bound mappings, ranks account for the NUMA and cgroup prefault
+reserves before agreeing on the L2 block count. Each allocation rechecks
+the available memory under the prefault lock.
+
+Chunks change registration calls only, never cache geometry or pointers.
+Each worker registers chunks sequentially. Workers register concurrently
+unless node-local serialization is requested, in which case both pools
+use the same registration lock. Tensor storage retains the mapping through
+all views. Its owner waits for the allocating worker's CUDA device before
+unregistering and unmapping. A failed registration rolls back completed
+chunks. If CUDA refuses cleanup, the mapping is retained
+to avoid unmapping memory still in use. Only the allocating worker's CUDA
+device may use these buffers.
 
 Registration chunks are rounded down to multiples of both the Host LCM block
 and the OS page size; the requested limit must fit at least one such unit on every rank. Ranks
@@ -2526,6 +2531,12 @@ draft backends/pools, cache storage, field placement, readiness, and optional
 physical arena. The builder passes these values explicitly to PD; none are
 attached to the event loop or added to the allocation owner after construction.
 
+MSA's dense and sparse routers bind the same cache pool. The model's MSA
+component owns that cache description; the dense router receives an MHA
+compute configuration with the shared head geometry and its dense options.
+Changing that compute view never allocates a second cache or changes the
+model's storage family.
+
 `CacheRecipe` (`recipes/base.py`) is a template method: `setup_for_layers()` is
 the one place the four stages appear in order. `setup()` delegates to it with
 the complete layer window and a standalone capacity validator. A family fills in uniformly named
@@ -3671,6 +3682,44 @@ hot partition throughout PD landing and execution, so request-slot allocation
 and history-page admission provide the admission checks. Null and padding
 requests are masked before installing tags or writing KV.
 
+**Independent Host history.** With `independent_host_groups: true` in the
+Lite offload config, a completely offloaded `full_attention` group has a
+contiguous Host-only page ID space (tracked in the C++ scheduler as an
+`l1_mapped_host_pool` separate from shared GPU LCM parents). Its budget covers
+page zero and OS-page rounding of each field's mapping; startup CUDA-graph
+probes validate the full budget and bind only the probe's working pages. C++
+admission, eviction, prefill watermarking, and victim selection track each
+L1 mapped host pool alongside the GPU LCM pool without cross-pool candidate
+scanning, and reject unsupported GDS or Host L2 combinations explicitly.
+The group's prefix location index starts at its own parent, not at the first
+shared parent. Across every tier (Device L1, L1-mapped Host, Host L2, and Disk
+L3), `PrefixCacheIndex::NumPinnedEntries` maintains its pinned-entry count in
+O(1) directly on `CacheBlockControl`'s `1 <-> 2` ownership transitions via an
+RAII binding (`CacheBlockPinnedCounterBinding`), so admission, metrics, and
+clearability checks read pinned counts without walking the index; Host L2
+entries also bind their `BoundaryTree::Node` pinned counter as the secondary
+counter on `CacheBlockControl` for eviction. Each physical `CacheBlock` can
+bind to at most one `PrefixCacheIndex` entry at a time. While a cross-thread
+peer unpin (`PeerPinRelease::Release()`) is pending completion on the scheduler
+thread (`kPending` set before `finishPeerRelease()`), the entry remains counted
+as pinned until `finishPeerRelease()` drains it, keeping clearability checks
+conservative and Debug exact-walk assertions race-free.
+The normal scheduler tables and PD transfer manifests carry the pages of
+each group, so the prefill and decode ranks may use different placements.
+Device history, hot rows and metadata fit the ordinary device budget.
+
+The arena uses explicit registration for independent groups on NVIDIA CUDA.
+Non-NVIDIA platforms use the PyTorch pinned allocator. Coupled
+capacity uses logical Host bytes, including the null parent. Coupled arenas
+use explicit registration when the power-of-two allocations exceed the
+budget and the OS-page-rounded mappings fit. Otherwise they keep the cached
+pinned allocator and its allocation rounding. Workers prefault
+pages under the GPU's NUMA policy, with one worker faulting pages per node.
+Workers release the per-node lock before waiting for serialized CUDA
+registration, while keeping the NUMA policy active. Every interior
+registration boundary, including after a retry, aligns to both an OS page
+and a KV page so a DMA operation never spans two registrations.
+
 **Router access.** `KVOffloadAdapter` in `paged/offload_adapter.py` binds
 router layers to offloaded fields and groups. It selects the group's kernel
 page table and uses `seed_locations` to produce physical history/hot row
@@ -4193,3 +4242,26 @@ row counts and payload bytes. Unsupported timing devices report no duration.
 These observations do not alter admission or retention. Full planning-attempt,
 cleaning and dependency-mutation profile spans include failed attempts; the
 committed-plan time counter alone is not total cache or scheduler CPU time.
+
+### V4.1 prefill Indexer packed-history scratch
+
+KVP Indexer history materialization may retain its packed result within one
+model forward. This is disposable execution scratch, not a prefix-cache entry
+or request state: LCM pages remain authoritative and no scratch survives a
+forward boundary or retraction. The backend clears it on pool publication,
+metadata replacement, global writes, and forward begin/end. Standalone stages
+clear it before use as well.
+
+Reuse keys are canonical owner, request index and history row count. Query
+counts and scoring-window counts are deliberately absent: ranks with no local
+queries still visit the request and participate in its first gather. Repeated
+local scoring windows reuse the same packed bytes, including page-local scales
+and the zero null page. Reindex can reuse K but still computes its own scores.
+Decode keeps its existing fixed-shape materialization and local-index paths.
+
+Retention is bounded by the packed size of one maximum-context ratio-1 history,
+charged separately to prefill KVP workspace. Eviction uses the common sequence
+of canonical request keys, with consecutive duplicate visits permitted across
+ranks. Requests larger than the reservation fail rather than silently taking
+rank-dependent fallback collectives. This requires identical owner/request
+traversal and cache invalidation on all members of the KVP group.

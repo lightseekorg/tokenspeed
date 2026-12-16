@@ -412,14 +412,20 @@ attention DP leader offsets its port from the configured `endpoint` (and
 whenever `data_parallel_size > 1`.
 
 By default, the publisher coalesces single-round `BlockStored` linear
-`parent -> child` chains and contiguous same-medium `BlockRemoved` runs into
-multi-block wire events without adding cross-round batching delay, preserving
-phase boundaries and cross-medium parent-first / leaf-first ordering.
+`parent -> child` chains and per-medium `BlockRemoved` batches within each
+contiguous removal phase into multi-block wire events without adding
+cross-round batching delay. Within each removal phase, non-empty removals are
+bucketed by medium and emitted in fixed `Disk -> Host -> Device` order,
+preserving phase boundaries, cross-medium parent-first `BlockStored` ordering,
+and per-medium leaf-first `BlockRemoved` ordering. Cross-medium depth-primary
+ordering for `BlockRemoved` is no longer guaranteed; subscribers should apply
+removals independently per `(medium, hash)`.
 `TOKENSPEED_KV_EVENT_COALESCE_MAX_BLOCKS` sets the maximum blocks per merged
 wire event (default `128`, valid range `0..=1024`). Subscribers that assume
-one block per event can roll back to byte-identical single-block payloads by
-setting `TOKENSPEED_KV_EVENT_COALESCE_MAX_BLOCKS=1` (or `0`). Malformed or
-out-of-range values fail startup.
+one block per event or cross-medium depth-primary `BlockRemoved` ordering can
+roll back to byte-identical single-block payloads by setting
+`TOKENSPEED_KV_EVENT_COALESCE_MAX_BLOCKS=1` (or `0`). Malformed or out-of-range
+values fail startup.
 
 ## PD KV transfer metrics
 

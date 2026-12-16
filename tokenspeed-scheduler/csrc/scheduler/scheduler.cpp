@@ -68,7 +68,9 @@ std::vector<std::int32_t> slotsPerParentByGroup(const SchedulerConfig& config) {
     std::vector<std::int32_t> slots_per_group;
     slots_per_group.reserve(config.cache_groups.size());
     for (const CacheGroupConfig& group : config.cache_groups) {
-        slots_per_group.push_back(group.cache_blocks_per_lcm_block);
+        // Placeholder packing for L1 mapped host groups; CacheStore registers
+        // their actual block capacity via RegisterL1MappedHostGroup.
+        slots_per_group.push_back(group.l1_mapped_host_pool ? 1 : group.cache_blocks_per_lcm_block);
     }
     return slots_per_group;
 }
@@ -180,6 +182,13 @@ Scheduler::Scheduler(SchedulerConfig config, std::unique_ptr<PrefillPolicy> pref
     }
 }
 
+Scheduler::~Scheduler() {
+    // The sink reads kv_event_boundaries_, which is destroyed before the
+    // coordinator and the transfer managers whose in-flight segments release
+    // boundary holds (and so report mutations) on their way out.
+    coordinator_.SetCacheMutationSink(nullptr);
+}
+
 Request* Scheduler::findRequest(const std::string& request_id) {
     const auto it = requests_by_id_.find(request_id);
     return it == requests_by_id_.end() ? nullptr : it->second;
@@ -274,11 +283,15 @@ void Scheduler::CancelStorageForClear() {
             if (const auto* prefetch = request->GetIf<fsm::Prefetching>();
                 prefetch != nullptr && prefetch->lease.IssuedBy(*peer_host_landings_)) {
                 request->Apply(fsm::FinishPrefetchEvent{std::nullopt});
+                request->peer_local_reason = "landing_cache_cleared";
             }
             if (auto* admission = request->AdmissionResourcesPtr();
                 admission != nullptr && admission->storage_hold &&
                 admission->storage_hold->lease.IssuedBy(*peer_host_landings_)) {
                 admission->storage_hold.reset();
+                if (admission->peer_landing) {
+                    admission->peer_landing->cache_cleared = true;
+                }
             }
         }
     }
@@ -348,6 +361,11 @@ bool Scheduler::ClearCacheRetainingStorage() {
     CancelStorageForClear();
     if (storage_transfers_) storage_transfers_->RetainForClear();
     coordinator_.ClearCacheRetainingStorage();
+    for (auto& request : requests_) {
+        if (auto* admission = request->AdmissionResourcesPtr(); admission != nullptr && admission->peer_landing) {
+            admission->peer_landing->cache_cleared = true;
+        }
+    }
     kv_event_undescribed_lower_tier_.clear();
     ++plan_calls_;
     spdlog::info("[Scheduler] flush completed with old storage references retained; remaining L3 capacity available");
@@ -391,6 +409,11 @@ bool Scheduler::clearCache(bool include_host) {
     }
     ++plan_calls_;
     if (include_host) {
+        for (auto& request : requests_) {
+            if (auto* admission = request->AdmissionResourcesPtr(); admission != nullptr && admission->peer_landing) {
+                admission->peer_landing->cache_cleared = true;
+            }
+        }
         kv_event_undescribed_lower_tier_.clear();
         if (storage_transfers_) storage_transfers_->ClearMetadata();
     }
@@ -417,7 +440,7 @@ void Scheduler::registerKvEventPrefixPages(Request& request, std::span<const std
     bool have_prev_hash = (begin == 0);
     if (begin > 0) {
         if (auto cached = request.CachedKvEventBlockHash(begin - 1)) {
-            prev_hash = *cached;
+            prev_hash = cached;
             have_prev_hash = true;
         } else if (const KvEventBoundary* prev_boundary =
                        kv_event_boundaries_.Find(ContentHash{prefix_hashes[begin - 1]})) {
@@ -559,7 +582,7 @@ void Scheduler::registerKvEventTail(Request& request, std::span<const std::strin
     if (full_pages > 0) {
         const auto parent_page = static_cast<std::size_t>(full_pages - 1);
         if (auto cached = request.CachedKvEventBlockHash(parent_page)) {
-            parent_hash = *cached;
+            parent_hash = cached;
             have_parent_hash = true;
         } else if (const KvEventBoundary* prev_boundary =
                        kv_event_boundaries_.Find(ContentHash{prefix_hashes[parent_page]})) {
@@ -656,9 +679,8 @@ void Scheduler::SubmitRequests(const std::vector<RequestSpec>& request_specs) {
             throw std::invalid_argument("Scheduler: request tokens must be non-empty");
         }
         if (config_.role != Role::kD && config_.max_kv_page_num > 0 &&
-            (static_cast<std::int64_t>(spec.tokens.size()) + config_.prefix_granularity - 1) /
-                    config_.prefix_granularity >
-                config_.max_kv_page_num) {
+            CeilDiv(spec.tokens.size(), static_cast<std::size_t>(config_.prefix_granularity)) >
+                static_cast<std::size_t>(config_.max_kv_page_num)) {
             throw std::invalid_argument("Scheduler: prompt exceeds max_kv_page_num");
         }
         if (requests_by_id_.contains(spec.request_id) || !request_ids.insert(spec.request_id).second) {
@@ -844,6 +866,70 @@ std::int32_t Scheduler::ActiveLcmBlocks() const {
     return active;
 }
 
+std::int32_t Scheduler::EffectiveAvailableLcmBlocks() const {
+    const std::int32_t available = AvailableLcmBlocks();
+    const BlockPool& pool = coordinator_.Store().DevicePool();
+    const std::int32_t total = coordinator_.TotalLcmBlocks();
+    if (!pool.HasL1MappedHostGroups() || total <= 0) {
+        return available;
+    }
+    std::int32_t effective = available;
+    for (const std::uint32_t group_id : pool.L1MappedHostGroups()) {
+        const std::int64_t group_total = pool.L1MappedHostBlockCount(group_id);
+        if (group_total <= 0) {
+            continue;
+        }
+        const auto& index = coordinator_.Store().Groups()[group_id].Index();
+        const std::int64_t evictable =
+            std::max<std::int64_t>(0, static_cast<std::int64_t>(index.NumEntries(pool)) -
+                                          static_cast<std::int64_t>(index.NumPinnedEntries(pool)));
+        const std::int64_t group_available = std::min<std::int64_t>(
+            group_total, static_cast<std::int64_t>(pool.NumAvailableSlots(group_id)) + evictable);
+        const std::int64_t scaled = (group_available * total) / group_total;
+        effective = std::min(effective, static_cast<std::int32_t>(std::clamp<std::int64_t>(scaled, 0, total)));
+    }
+    return effective;
+}
+
+std::int32_t Scheduler::EffectiveActiveLcmBlocks() const {
+    const std::int32_t active = ActiveLcmBlocks();
+    const BlockPool& pool = coordinator_.Store().DevicePool();
+    const std::int32_t total = coordinator_.TotalLcmBlocks();
+    if (!pool.HasL1MappedHostGroups() || total <= 0) {
+        return active;
+    }
+    std::int32_t effective = active;
+    for (const std::uint32_t group_id : pool.L1MappedHostGroups()) {
+        const std::int64_t group_total = pool.L1MappedHostBlockCount(group_id);
+        const std::int64_t group_active = coordinator_.ActiveL1MappedHostBlocks(group_id);
+        if (group_total > 0 && group_active > 0) {
+            const std::int64_t scaled = CeilDiv(group_active * total, group_total);
+            effective = std::max(effective, static_cast<std::int32_t>(std::min<std::int64_t>(scaled, total)));
+        }
+    }
+    return effective;
+}
+
+std::int32_t Scheduler::EffectiveEmptyLcmBlocks() const {
+    const std::int32_t empty = EmptyLcmBlocks();
+    const BlockPool& pool = coordinator_.Store().DevicePool();
+    const std::int32_t total = coordinator_.TotalLcmBlocks();
+    if (!pool.HasL1MappedHostGroups() || total <= 0) {
+        return empty;
+    }
+    std::int32_t effective_used = total - empty;
+    for (const std::uint32_t group_id : pool.L1MappedHostGroups()) {
+        const std::int64_t group_total = pool.L1MappedHostBlockCount(group_id);
+        const std::int64_t group_available = pool.NumAvailableSlots(group_id);
+        const std::int64_t group_used = std::max<std::int64_t>(0, group_total - group_available);
+        if (group_total > 0 && group_used > 0) {
+            const std::int64_t scaled = CeilDiv(group_used * total, group_total);
+            effective_used = std::max(effective_used, static_cast<std::int32_t>(std::min<std::int64_t>(scaled, total)));
+        }
+    }
+    return total - effective_used;
+}
+
 HostCacheStats Scheduler::GetHostCacheStats() const {
     auto policy_stats = coordinator_.GdsStats();
     policy_stats.checkpoint_planned = checkpoint_stats_->planned;
@@ -911,11 +997,24 @@ bool Scheduler::CanAbortBeforeAdmission(const std::string& id) const {
 std::vector<std::int64_t> Scheduler::AdmissionCapacityCurve(std::int32_t token_step) const {
     _assert(token_step > 0, "capacity curve step must be positive");
     CapacityModel model(config_);
+    const BlockPool& pool = coordinator_.Store().DevicePool();
+    const std::int64_t total = coordinator_.TotalLcmBlocks();
     std::vector<std::int64_t> curve;
     for (std::int64_t tokens = 0; tokens < MaxSingleRequestTokens(); tokens += token_step) {
         const auto upper =
             static_cast<std::int32_t>(std::min<std::int64_t>(tokens + token_step, MaxSingleRequestTokens()));
-        curve.push_back(model.LcmBlocksNeededFor(model.SingleRequestGroupPages(upper)));
+        const std::vector<std::int64_t> pages = model.SingleRequestGroupPages(upper);
+        std::int64_t needed = model.LcmBlocksNeededFor(pages);
+        if (pool.HasL1MappedHostGroups() && total > 0) {
+            for (const std::uint32_t group_id : pool.L1MappedHostGroups()) {
+                const std::int64_t group_total = pool.L1MappedHostBlockCount(group_id);
+                if (group_total > 0 && group_id < pages.size() && pages[group_id] > 0) {
+                    const std::int64_t scaled = CeilDiv(pages[group_id] * total, group_total);
+                    needed = std::max(needed, std::min<std::int64_t>(scaled, total));
+                }
+            }
+        }
+        curve.push_back(needed);
     }
     return curve;
 }
@@ -945,10 +1044,35 @@ Scheduler::PrefillGateProbe Scheduler::ProbePrefillGate() const {
 }
 
 bool Scheduler::belowPrefillWatermark() const {
-    const std::int32_t total_pages = coordinator_.TotalLcmBlocks();
-    const float used_ratio =
-        total_pages > 0 ? static_cast<float>(ActiveLcmBlocks()) / static_cast<float>(total_pages) : 0.0F;
-    return used_ratio <= kPrefillWatermark;
+    const std::int64_t total_pages = coordinator_.TotalLcmBlocks();
+    if (total_pages > 0 && static_cast<std::int64_t>(ActiveLcmBlocks()) * 10 > total_pages * 9) {
+        return false;
+    }
+    const BlockPool& pool = coordinator_.Store().DevicePool();
+    if (!pool.HasL1MappedHostGroups()) {
+        return true;
+    }
+#ifndef NDEBUG
+    std::vector<std::span<const BlockTable>> request_tables;
+    request_tables.reserve(requests_.size());
+    for (const auto& request : requests_) {
+        if (request->HoldsPages()) {
+            request_tables.emplace_back(request->BlockTablesRef());
+        }
+    }
+#endif
+    for (const std::uint32_t group_id : pool.L1MappedHostGroups()) {
+        const std::int64_t group_total = pool.L1MappedHostBlockCount(group_id);
+        const std::int64_t active = coordinator_.ActiveL1MappedHostBlocks(group_id);
+#ifndef NDEBUG
+        _assert(active == coordinator_.CountActiveL1MappedHostBlocks(group_id, request_tables),
+                "the tables' active L1 mapped host block count drifted from their contents");
+#endif
+        if (group_total > 0 && active * 10 > group_total * 9) {
+            return false;
+        }
+    }
+    return true;
 }
 
 ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
@@ -965,18 +1089,7 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
         return true;
     });
 
-    if (storage_transfers_) {
-        ProfileSpan profile_span{"Scheduler::prepareStorage"};
-        for (const auto& request : requests_) prepareStorage(*request);
-    }
-    if (disk_transfers_) {
-        ProfileSpan profile_span{"Scheduler::prepareDisk"};
-        for (const auto& request : requests_) prepareDisk(*request);
-    }
-    if (peer_exports_) {
-        ProfileSpan profile_span{"Scheduler::preparePeer"};
-        for (const auto& request : requests_) preparePeer(*request);
-    }
+    preparePrefetchStage(/*planning_forward=*/true);
     std::vector<Request*> candidates;
     candidates.reserve(requests_.size());
     // During this build the cache guard is exclusive. Offer an answered but
@@ -1022,7 +1135,7 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
             request->Apply(fsm::StartPeerLookupEvent{grant->lookup.lease, grant->lookup.deadline_us});
             request->GetIf<fsm::PeerLooking>()->host_grant = std::move(grant);
         } else if (request->IsAnyOf<fsm::Prefilling, fsm::PrefillDone>()) {
-            plan.peer_local_choices.emplace_back(request->Id(), "host_wait_local");
+            plan.peer_local_choices.emplace_back(request->Id(), "local_sufficient");
         }
     }
     // What the build's admissions and restores evicted under the write-back
@@ -1037,29 +1150,6 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
     // plan) left dead on both tiers. Nothing is queued unless the Host
     // write-back policy evicts by segments.
     coordinator_.CollectDeadEntries();
-    std::vector<StorageOperation> storage_operations;
-    if (storage_transfers_) {
-        if (storage_allowed_)
-            storage_transfers_->StartBackups();
-        else
-            storage_transfers_->DropBackups();
-        storage_transfers_->UpdateRetainedCapacityWarning();
-        storage_operations = storage_transfers_->TakeCommands();
-    }
-    // Cleaning copies dirty Host entries to Disk ahead of need; it runs after
-    // the build, whose write-backs and evictions it then sees.
-    std::vector<DiskOperation> disk_operations;
-    if (disk_transfers_) {
-        if (storage_allowed_)
-            disk_transfers_->StartCleaning();
-        else
-            disk_transfers_->DropCleaning();
-        disk_operations = disk_transfers_->TakeCommands();
-        // StartCleaning() may evict a last Disk State checkpoint via Disk LRU,
-        // leaving checkpoint-less Host History entries dead; collect them in the
-        // same round before DrainKvEventBatch reconciles residency.
-        coordinator_.CollectDeadEntries();
-    }
 
     std::vector<SharedL2Operation> shared_l2_operations;
     if (shared_l2_proxy_) {
@@ -1111,19 +1201,10 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
     if (!built.snapshot_restores.empty()) {
         plan.With(CacheOperation{SnapshotRestoreBatch{built.snapshot_restores}});
     }
-    // Landings into Host start before admission (preparePeer), in this plan
+    // Landings into Host and L3/Disk I/O start before admission, in this plan
     // whether or not it forwards.
-    for (PeerFetchOperation& fetch : std::exchange(peer_host_fetches_, {})) {
-        plan.peer_fetches.push_back(std::move(fetch));
-    }
-    const bool has_storage_work = !storage_operations.empty() || !disk_operations.empty();
+    const bool has_storage_work = collectPrefetchOperations(plan, /*include_background_io=*/true);
     const bool has_shared_l2_work = !shared_l2_operations.empty();
-    for (auto& operation : storage_operations) {
-        plan.With(CacheOperation{std::move(operation)});
-    }
-    for (auto& operation : disk_operations) {
-        plan.With(CacheOperation{std::move(operation)});
-    }
     for (auto& operation : shared_l2_operations) {
         plan.With(CacheOperation{std::move(operation)});
     }
@@ -1150,11 +1231,11 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
         const bool restore = stuck.Is<fsm::Retracted>();
         const std::string detail = fmt::format(
             "no progress for {} consecutive plans with no other request holding pages: its {} needs Device pages "
-            "that {} (device LCM blocks active={}, empty={}, total={})",
+            "that {} (device LCM blocks active={}, empty={}, total={}{})",
             stalled_rounds_, restore ? "restore" : "admission",
             restore ? "eviction cannot free even when it claims no cached page"
                     : "neither eviction nor lone-request compaction can free",
-            ActiveLcmBlocks(), EmptyLcmBlocks(), coordinator_.TotalLcmBlocks());
+            ActiveLcmBlocks(), EmptyLcmBlocks(), coordinator_.TotalLcmBlocks(), l1MappedHostPoolSummary());
         spdlog::warn("[Scheduler] no-progress abort: request {} ({} tokens) -- {}; aborting it", stuck.Id(),
                      stuck.TokenSize(), detail);
         plan.aborts.push_back(SchedulerAbort{
@@ -1165,6 +1246,98 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
         stuck.Apply(fsm::AbortEvent{&coordinator_});
         stalled_rounds_ = 0;
     }
+    return plan;
+}
+
+std::string Scheduler::l1MappedHostPoolSummary() const {
+    const BlockPool& pool = coordinator_.Store().DevicePool();
+    if (!pool.HasL1MappedHostGroups()) {
+        return {};
+    }
+    std::string out;
+    for (const std::uint32_t group_id : pool.L1MappedHostGroups()) {
+        out += fmt::format(", l1_mapped_host {}={}/{}", cache_group_ids_[group_id], pool.NumAvailableSlots(group_id),
+                           pool.L1MappedHostBlockCount(group_id));
+    }
+    return out;
+}
+
+void Scheduler::preparePrefetchStage(bool planning_forward) {
+    // Unbounded per-round prefetch stage (no per-round request budget, matching
+    // NextExecutionPlan() semantics): both NextExecutionPlan() and
+    // PreparePrefetch() run this exact L3 -> Disk -> Peer sequence.
+    if (storage_transfers_) {
+        ProfileSpan profile_span{"Scheduler::prepareStorage"};
+        for (const auto& request : requests_) prepareStorage(*request);
+    }
+    if (disk_transfers_) {
+        ProfileSpan profile_span{"Scheduler::prepareDisk"};
+        for (const auto& request : requests_) prepareDisk(*request);
+    }
+    if (peer_exports_) {
+        ProfileSpan profile_span{"Scheduler::preparePeer"};
+        for (const auto& request : requests_) preparePeer(*request, planning_forward);
+    }
+}
+
+bool Scheduler::collectPrefetchOperations(ExecutionPlan& plan, bool include_background_io) {
+    if (!peer_host_fetches_.empty()) {
+        if (!include_background_io) {
+            coordinator_.CollectDeadEntries();
+        }
+        for (PeerFetchOperation& fetch : std::exchange(peer_host_fetches_, {})) {
+            plan.peer_fetches.push_back(std::move(fetch));
+        }
+    }
+    std::vector<StorageOperation> storage_operations;
+    if (storage_transfers_) {
+        if (include_background_io) {
+            if (storage_allowed_)
+                storage_transfers_->StartBackups();
+            else
+                storage_transfers_->DropBackups();
+            storage_transfers_->UpdateRetainedCapacityWarning();
+        }
+        storage_operations = storage_transfers_->TakeCommands();
+    }
+    std::vector<DiskOperation> disk_operations;
+    if (disk_transfers_) {
+        if (include_background_io) {
+            // Cleaning copies dirty Host entries to Disk ahead of need; it runs
+            // after the build, whose write-backs and evictions it then sees.
+            if (storage_allowed_)
+                disk_transfers_->StartCleaning();
+            else
+                disk_transfers_->DropCleaning();
+        }
+        disk_operations = disk_transfers_->TakeCommands();
+        if (include_background_io) {
+            // StartCleaning() may evict a last Disk State checkpoint via Disk
+            // LRU, leaving checkpoint-less Host History entries dead; collect
+            // them in the same round before DrainKvEventBatch reconciles
+            // residency.
+            coordinator_.CollectDeadEntries();
+        }
+    }
+    const bool has_storage_work = !storage_operations.empty() || !disk_operations.empty();
+    for (auto& operation : storage_operations) {
+        plan.With(CacheOperation{std::move(operation)});
+    }
+    for (auto& operation : disk_operations) {
+        plan.With(CacheOperation{std::move(operation)});
+    }
+    return has_storage_work;
+}
+
+ExecutionPlan Scheduler::PreparePrefetch() {
+    ProfileSpan profile_span{"Scheduler::PreparePrefetch"};
+    ExecutionPlan plan;
+    if (!storage_transfers_ && !disk_transfers_ && !peer_exports_) {
+        return plan;
+    }
+    const auto gds_round_guard = coordinator_.Store().BeginGdsPlanningRound();
+    preparePrefetchStage(/*planning_forward=*/false);
+    collectPrefetchOperations(plan, /*include_background_io=*/false);
     return plan;
 }
 
@@ -1188,18 +1361,25 @@ void Scheduler::trackStalledRounds(std::size_t num_live_requests, bool plan_is_e
         std::has_single_bit(static_cast<std::uint64_t>(stalled_rounds_))) {
         spdlog::warn(
             "[Scheduler] no work scheduled for {} consecutive rounds with {} live requests and nothing in flight "
-            "(waiting={}, prefilling={}, decoding={}; device LCM blocks active={}, empty={}, total={}); "
+            "(waiting={}, prefilling={}, decoding={}; device LCM blocks active={}, empty={}, total={}{}); "
             "they cannot progress until a request is aborted (on the fused role a lone request is aborted after {} "
             "such plans)",
             stalled_rounds_, num_live_requests, WaitingSize(), PrefillSize(), DecodingSize(), ActiveLcmBlocks(),
-            EmptyLcmBlocks(), coordinator_.TotalLcmBlocks(), kNoProgressAbortPlans);
+            EmptyLcmBlocks(), coordinator_.TotalLcmBlocks(), l1MappedHostPoolSummary(), kNoProgressAbortPlans);
     }
 }
 
 void Scheduler::Advance(const ExecutionEvent& event) {
     ProfileSpan profile_span{"Scheduler::Advance"};
+    bool reconcile_storage_prefetches = false;
     for (const auto& item : event.Events()) {
+        if (std::holds_alternative<cache::StorageTick>(item)) {
+            reconcile_storage_prefetches = true;
+        }
         std::visit([this](const auto& inner) { handleEvent(inner); }, item);
+    }
+    if (reconcile_storage_prefetches) {
+        reconcileStoragePrefetches();
     }
     // Finishing is entered and forwards land only here, so this is the one
     // place a finished request can become settleable.

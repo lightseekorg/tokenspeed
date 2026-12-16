@@ -555,11 +555,8 @@ class TestLongcatRowLayout:
         layer._init_comm()
         return layer
 
-    def _run(self, *, mapping, local_tokens: int):
-        from tokenspeed.runtime.distributed import comm_manager as comm_module
-
-        rows_seen: dict = {}
-        layer = self._layer(mapping, rows_seen)
+    def _inputs(self, mapping, layer, local_tokens: int):
+        """The forward context, and the layer input in the previous layer's layout."""
         scattered = layer.moe_comm.attn_tp_group_scattered_num_tokens(
             SimpleNamespace(
                 collective_global_num_tokens=None,
@@ -576,6 +573,7 @@ class TestLongcatRowLayout:
             collective_num_tokens=None,
             collective_global_num_tokens=None,
             query_shard=None,
+            target_capture_sink=None,
         )
         # The layer input arrives in the dense layout of the previous layer.
         input_rows = (
@@ -583,11 +581,104 @@ class TestLongcatRowLayout:
             if layer.branch_comm[0].use_all_reduce(is_moe=False)
             else scattered[mapping.attn.tp_rank]
         )
-        hidden = torch.randn(input_rows, self.HIDDEN)
-        positions = torch.arange(local_tokens)
+        return ctx, torch.randn(input_rows, self.HIDDEN), torch.arange(local_tokens)
+
+    def _run(self, *, mapping, local_tokens: int):
+        from tokenspeed.runtime.distributed import comm_manager as comm_module
+
+        rows_seen: dict = {}
+        layer = self._layer(mapping, rows_seen)
+        ctx, hidden, positions = self._inputs(mapping, layer, local_tokens)
         with mock.patch.multiple(comm_module, **_fake_comm_ops(mapping.rank)):
             out, residual = layer.forward(positions, hidden, ctx, None)
         return layer, rows_seen, out, residual
+
+    def test_final_tap_gathers_the_scattered_last_layer_rows(self):
+        from tokenspeed.runtime.distributed import comm_manager as comm_module
+        from tokenspeed.runtime.distributed.mapping import Mapping
+        from tokenspeed.runtime.models.longcat_flash import _RuntimeLongcatModel
+
+        # attention TP 2 x DP 2, dense TP 4 and MoE EP 4: the layer output is scattered.
+        mapping = Mapping(
+            rank=1,
+            world_size=4,
+            attn_tp_size=2,
+            attn_dp_size=2,
+            dense_tp_size=4,
+            moe_ep_size=4,
+        )
+        layer = self._layer(mapping, {})
+        ctx, hidden, positions = self._inputs(mapping, layer, local_tokens=4)
+        final_residuals = []
+
+        def norm(hidden, residual):
+            final_residuals.append(residual)
+            return hidden, residual
+
+        # Capture index num_layers + 1 is the last layer's output, at the final norm.
+        model = SimpleNamespace(
+            layers=[layer], layers_to_capture=[2], _dflash_capture_idx_map={}, norm=norm
+        )
+        with mock.patch.multiple(comm_module, **_fake_comm_ops(mapping.rank)):
+            _, aux = _RuntimeLongcatModel.forward(
+                model, None, positions, ctx, input_embeds=hidden
+            )
+
+        # This rank's two rows land in its slot of the attention-TP group's four.
+        (residual,) = final_residuals
+        expected = torch.zeros(4, self.HIDDEN)
+        expected[2:] = residual
+        torch.testing.assert_close(aux[0], expected, rtol=0, atol=0)
+
+    def test_a_query_sharded_forward_embeds_only_its_rows(self, monkeypatch):
+        from tokenspeed.runtime.execution.query_shard import QueryShardPlan
+        from tokenspeed.runtime.layers import vocab_parallel_embedding as vocab_module
+        from tokenspeed.runtime.models.longcat_flash import _RuntimeLongcatModel
+
+        plan = QueryShardPlan.from_forward(
+            total_tokens=6, input_lengths=[6], size=2, rank=0, device="cpu"
+        )
+        embedding = vocab_module.VocabParallelEmbedding(
+            16, self.HIDDEN, tp_rank=0, tp_size=2, tp_group=(0, 1)
+        )
+        embedding.weight.data.copy_(
+            torch.arange(embedding.weight.numel()).reshape(embedding.weight.shape)
+        )
+        local_ids = torch.arange(plan.total_rows)[plan.local_row_ids]
+        # One process: the peer's ids and partial sums are left out.
+        monkeypatch.setattr(
+            vocab_module, "token_all_gather_rows", lambda rows, group, counts: rows
+        )
+        monkeypatch.setattr(
+            vocab_module, "token_reduce_scatter", lambda rows, group, counts: rows
+        )
+        seen = []
+
+        def layer(positions, hidden_states, ctx, residual, aux_hidden_states):
+            seen.append(hidden_states)
+            return hidden_states, hidden_states
+
+        layer.comm_manager = SimpleNamespace(
+            should_fuse_input=lambda num_tokens: False,
+            final_norm=lambda hidden, residual, ctx, norm: (hidden, None),
+        )
+        model = SimpleNamespace(
+            embed_tokens=embedding,
+            layers=[layer],
+            layers_to_capture=[],
+            _dflash_capture_idx_map={},
+            norm=None,
+        )
+        ctx = SimpleNamespace(
+            query_shard=plan,
+            target_capture_sink=None,
+            forward_mode=SimpleNamespace(is_idle=lambda: False),
+        )
+
+        _RuntimeLongcatModel.forward(model, local_ids, None, ctx)
+
+        # Rank 0's vocab shard holds every id of the span.
+        torch.testing.assert_close(seen[0], embedding.weight[local_ids], rtol=0, atol=0)
 
     def test_attention_dp_with_ep_bridges_the_moe_into_full_rows(self):
         from tokenspeed.runtime.distributed.mapping import Mapping

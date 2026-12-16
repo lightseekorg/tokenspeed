@@ -24,30 +24,18 @@ Loads the pre-compiled ``cublaslt_fp4_gemm.so`` via TVM FFI.
 """
 
 import functools
-from pathlib import Path
 
 import torch
+from tokenspeed_kernel.thirdparty.cuda._prebuilt import load_prebuilt_library
 
 # TensorRT-LLM's CUBLAS_WORKSPACE_SIZE.
 _WORKSPACE_BYTES = 33554432
 
 
-def _objs_dir() -> Path:
-    return Path(__file__).resolve().parent / "objs"
-
-
 @functools.cache
 def _load_cublaslt_fp4_gemm_module():
     """Load the pre-compiled cublaslt_fp4_gemm shared library via TVM FFI."""
-    import tvm_ffi
-
-    so_path = _objs_dir() / "cublaslt_fp4_gemm" / "cublaslt_fp4_gemm.so"
-    if not so_path.exists():
-        raise RuntimeError(
-            f"tokenspeed_kernel cublaslt_fp4_gemm library not found at {so_path}. "
-            "Run `pip install -e tokenspeed_kernel/python/` to build."
-        )
-    return tvm_ffi.load_module(str(so_path))
+    return load_prebuilt_library("cublaslt_fp4_gemm")
 
 
 @functools.cache

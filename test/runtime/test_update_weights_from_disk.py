@@ -60,6 +60,7 @@ from tokenspeed.runtime.distributed.process_group_manager import (  # noqa: E402
 )
 from tokenspeed.runtime.engine.io_struct import (  # noqa: E402
     UpdateWeightFromDiskReqInput,
+    UpdateWeightsFromDistributedReqInput,
     UpdateWeightsFromMooncakeReqInput,
 )
 from tokenspeed.runtime.execution.ascend_memory_saver_device import (  # noqa: E402
@@ -205,6 +206,25 @@ def _device_handle(runner, drafter=None) -> DeviceHandle:
     handle._weight_memory = None
     handle._rebuild_peer_geometry = None
     return handle
+
+
+@pytest.mark.parametrize("wrapped", [False, True], ids=["direct", "wrapped"])
+def test_model_can_refuse_weight_load_before_cache_flush(tmp_path, wrapped):
+    class FixedModel(Qwen3ForCausalLM):
+        def weight_update_rejection(self, *, distributed):
+            return "no broadcast" if distributed else "fixed weights"
+
+    model = FixedModel(make_qwen3_config(tied=True), Mapping(rank=0))
+    if wrapped:
+        model = torch.nn.ModuleDict({"language_model": model})
+    handle = _device_handle(_runner(model, tmp_path))
+    disk = UpdateWeightFromDiskReqInput(model_path=str(tmp_path))
+    broadcast = UpdateWeightsFromDistributedReqInput(
+        names=["w"], dtype_names=["float32"], shapes=[[1]], weight_version=None
+    )
+    assert handle.check_weight_update(disk) == (False, "fixed weights")
+    assert handle.check_weight_update(broadcast) == (False, "no broadcast")
+    assert handle.update_weights(disk) == (False, "fixed weights")
 
 
 _Q_PROJ = "model.layers.0.self_attn.q_proj.weight"

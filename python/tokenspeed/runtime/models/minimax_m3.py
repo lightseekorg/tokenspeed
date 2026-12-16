@@ -361,9 +361,7 @@ class MinimaxM3QKVParallelLinearWithIndexer(QKVParallelLinear):
         loaded_weight: torch.Tensor,
         loaded_shard_id: str | None = None,
     ):
-        # Unquantized (bf16) path; MXFP8 checkpoints use weight_loader_v2. Handles
-        # the plain output_dim layout only (no bitsandbytes/marlin packing, which
-        # MiniMax-M3 does not use).
+        # Unquantized (bf16) path; MXFP8 checkpoints use weight_loader_v2.
         assert loaded_shard_id in ("q", "k", "v", "index_q", "index_k")
         output_dim = getattr(param, "output_dim", None)
         assert output_dim is not None
@@ -673,15 +671,8 @@ class MiniMaxM3Model(BaseTransformerModel):
             prefix=add_prefix("layers", prefix),
         )
 
-    def __init__(
-        self,
-        config: MiniMaxM3VLTextConfig,
-        mapping: Mapping,
-        quant_config: QuantizationConfig | None = None,
-        prefix: str = "",
-    ) -> None:
-        super().__init__(config, mapping, quant_config, prefix)
-        self.norm = GemmaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+    def resolve_norm(self, config: MiniMaxM3VLTextConfig) -> nn.Module:
+        return GemmaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
 
 class MiniMaxM3SparseForCausalLM(BaseCausalLM):

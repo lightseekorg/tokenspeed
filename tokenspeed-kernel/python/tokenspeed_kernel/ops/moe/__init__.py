@@ -2743,6 +2743,7 @@ def moe_plan(
         combine_order=combine_order,
     )
     traits["persistent_workspace"] = persistent_max_num_tokens_per_gpu is not None
+    traits["locality_domain_weights"] = solution == "flashinfer_dual_domain"
 
     kernel, apply_spec = _select_moe_apply(input_dtype, traits, solution, features)
     # A kernel that routes from logits keeps an FP32 correction bias only if
@@ -2810,6 +2811,12 @@ def moe_plan(
     supports_out = True in apply_spec.traits.get("supports_out", frozenset({False}))
     supports_defer_topk_reduce = True in apply_spec.traits.get(
         "supports_defer_topk_reduce", frozenset({False})
+    )
+    # The apply call keeps the rank waiting for its EP peers long enough that a
+    # shared expert issued before it on another stream runs hidden, in captured
+    # HIP graphs too.
+    overlaps_shared_experts = True in apply_spec.traits.get(
+        "overlaps_shared_experts", frozenset({False})
     )
     topk_weights_dtypes = apply_spec.traits.get(
         "topk_weights_dtype", frozenset({torch.float32})
@@ -2899,6 +2906,7 @@ def moe_plan(
         "supports_deferred_out": supports_deferred_out,
         "supports_out": supports_out,
         "supports_defer_topk_reduce": supports_defer_topk_reduce,
+        "overlaps_shared_experts": overlaps_shared_experts,
         "topk_weights_dtype": topk_weights_dtype,
         "supports_prequantized_input": supports_prequantized_input,
         # The fused router quantizes logical rows. A provider that pads hidden

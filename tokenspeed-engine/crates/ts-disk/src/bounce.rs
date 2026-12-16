@@ -347,6 +347,7 @@ impl Drop for CopyPool {
 fn local_affinity() -> Option<libc::cpu_set_t> {
     // SAFETY: zero is a valid empty `cpu_set_t`, filled by `sched_getaffinity`.
     let mut inherited: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    // SAFETY: `inherited` is a valid out-pointer of the size passed.
     if unsafe { libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut inherited) }
         != 0
     {
@@ -421,13 +422,15 @@ mod tests {
 
     #[test]
     fn numa_cpulist_intersects_with_inherited_mask() {
-        // SAFETY: zero is a valid empty mask and indices 2, 5 are within CPU_SETSIZE.
+        // SAFETY: zero is a valid empty mask.
         let mut inherited: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        // SAFETY: indices 2 and 5 are within CPU_SETSIZE.
         unsafe {
             libc::CPU_SET(2, &mut inherited);
             libc::CPU_SET(5, &mut inherited);
         }
         let local = parse_numa_cpulist("0-3,8-11", &inherited).expect("non-empty intersection");
+        // SAFETY: every index checked is within CPU_SETSIZE.
         unsafe {
             assert!(libc::CPU_ISSET(2, &local));
             assert!(!libc::CPU_ISSET(5, &local));
@@ -578,15 +581,13 @@ mod tests {
 
     #[test]
     fn copy_pool_accounts_partial_faults_and_stranded_completions() {
-        let page_size = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
-            .expect("positive page size")
-            .max(ALIGNMENT);
+        let page_size = crate::memory::page_size().max(ALIGNMENT);
         let slot_bytes = 2 * page_size;
         let bounce = Arc::new(BounceMemory::map(2 * slot_bytes).unwrap());
         let mut partial = Memory::map(slot_bytes).unwrap();
         partial.write_at(0, &vec![0x5a; slot_bytes]);
-        // SAFETY: protecting the second page of our owned anonymous mapping.
         assert_eq!(
+            // SAFETY: protecting the second page of our owned anonymous mapping.
             unsafe {
                 libc::mprotect(
                     (partial.address() + page_size) as *mut libc::c_void,

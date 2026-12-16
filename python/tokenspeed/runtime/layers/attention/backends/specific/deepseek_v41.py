@@ -89,8 +89,10 @@ from tokenspeed.runtime.layers.attention.deepseek_v41_geometry import (
     v41_table_widths,
 )
 from tokenspeed.runtime.layers.attention.deepseek_v41_kvp import (
+    PrefillIndexHistoryCache,
     gather_decode_history,
     gather_paged_history,
+    index_history_reuse_bytes,
 )
 from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
 from tokenspeed.runtime.layers.attention.kv_cache.deepseek_v41 import (
@@ -547,6 +549,9 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         self.swa_format = rows.swa_kernel_format
         self.global_format = rows.global_kernel_format
         self.index_format = rows.index_kernel_format
+        self._index_history = PrefillIndexHistoryCache(
+            index_history_reuse_bytes(config.context_len, rows.index_row_bytes)
+        )
         self.context_len = config.context_len
         self.forward_metadata: V41Metadata | None = None
         self.forward_prefill_metadata: V41Metadata | None = None
@@ -554,7 +559,10 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         self._decode_views_by_shape: dict[tuple[int, int], V41Metadata] = {}
         self._decode_buffers: V41Metadata | None = None
         self._max_decode_bs = 0
+        self._block_table_dirty_cols: dict[str, int] = {}
+        self._block_table_dirty_rows: dict[str, int] = {}
         self._swa_plans: dict[tuple[ForwardMode, int], V41SWAQueryPlan] = {}
+        self._sharded_swa_plans: dict[tuple[int, int], tuple] = {}
         self._prefill_spans: tuple[V41PrefillSpan, ...] = ()
         self._decoder_view: V41DecoderView | None = None
         self._prefill_query_shard: V41PrefillQueryShard | None = None
@@ -646,6 +654,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
     def _publish_cache_pool(self, cache_pool: CachePool) -> None:
         self.prefill_stage = self._prefill_storage = None
         super()._publish_cache_pool(cache_pool)
+        self._index_history.clear()
         self._kvp_tables_cpu = {}
         # Allocated once with the pool (the recipe reserves it); every layer
         # and forward rewrites its rows instead of allocating workspaces.
@@ -661,7 +670,10 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         self._decode_views_by_shape.clear()
         self._decode_buffers = None
         self._max_decode_bs = 0
+        self._block_table_dirty_cols.clear()
+        self._block_table_dirty_rows.clear()
         self._swa_plans.clear()
+        self._sharded_swa_plans.clear()
         self._prefill_layouts.clear()
         self._prefill_kv_batch = None
         self._prefill_spans = ()
@@ -730,6 +742,12 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             global_write_floor=None,
             rope_positions=rope_positions,
         )
+        self._block_table_dirty_cols = {
+            gid: 0 for gid in self._decode_buffers.block_tables
+        }
+        self._block_table_dirty_rows = {
+            gid: 0 for gid in self._decode_buffers.block_tables
+        }
 
     def _decode_view(self, bs: int, num_tokens: int | None = None) -> V41Metadata:
         if self._decode_buffers is None or not 0 <= bs <= self._max_decode_bs:
@@ -778,6 +796,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         **kwargs,
     ) -> None:
         self.prefill_stage = None
+        self._index_history.clear()
         if self.kvp_size > 1 and kwargs.get("num_extends", 0):
             raise NotImplementedError("V4.1 KVP does not support mixed decode batches")
         # The target runner omits num_extends on pure decode; mixed/draft
@@ -813,6 +832,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                 del self._swa_plans[key]
         else:
             self._swa_plans.clear()
+            self._sharded_swa_plans.clear()
             self._prefill_layouts.clear()
             self._prefill_kv_batch = None
         meta = self._decode_view(bs, num_tokens)
@@ -822,11 +842,22 @@ class DeepseekV41AttentionBackend(AttentionBackend):
 
         for gid, dest in meta.block_tables.items():
             src = block_tables[gid]
-            if src.shape[1] > dest.shape[1]:
+            src_cols = src.shape[1]
+            if src_cols > dest.shape[1]:
                 raise ValueError(
                     f"V4.1 {gid} table exceeds initialized context capacity"
                 )
-            copy_page_table(src, dest, actual_bs)
+            prev_cols = self._block_table_dirty_cols.get(gid, dest.shape[1])
+            prev_rows = self._block_table_dirty_rows.get(gid, self._max_decode_bs)
+            copy_cols = min(dest.shape[1], max(prev_cols, src_cols))
+            if copy_cols > 0:
+                copy_page_table(src, dest[:, :copy_cols], actual_bs)
+            if bs >= prev_rows:
+                self._block_table_dirty_cols[gid] = src_cols if actual_bs > 0 else 0
+                self._block_table_dirty_rows[gid] = actual_bs
+            else:
+                self._block_table_dirty_cols[gid] = copy_cols
+                self._block_table_dirty_rows[gid] = max(prev_rows, actual_bs)
         meta.num_extends = num_extends
         self.forward_metadata = self.forward_decode_metadata = meta
         self._prefill_query_shard = None
@@ -979,6 +1010,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         **kwargs,
     ) -> None:
         self.prefill_stage = None
+        self._index_history.clear()
         if query_shard is not None:
             if (
                 not forward_mode.is_extend()
@@ -1012,6 +1044,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             raise ValueError("V4.1 decode metadata must use refresh_decode_metadata")
         self._check_tables(block_tables, bs)
         self._swa_plans.clear()
+        self._sharded_swa_plans.clear()
         self._prefill_layouts.clear()
         self._prefill_kv_batch = None
         self._prepared_selections.clear()
@@ -1831,6 +1864,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
 
         gid = self._owner_group(owner)
         ratio = self.spec.compress_ratios[owner]
+        self._index_history.clear()
         # New global rows make any history held by the prefill workspace stale.
         self._prefill_kv_batch = None
         index_values = (
@@ -2322,12 +2356,15 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                 )
             elif self.kvp_size > 1 and not local_index:
                 # All owners gather, including ranks with no queries in this request.
-                scoring_cache = self._gather_kvp_history(
+                gid = self._owner_group(owner)
+                scoring_cache = self._index_history.gather(
                     index_cache,
-                    owner,
-                    span.request,
-                    (span.prefix + span.count) // ratio,
-                    forward_mode,
+                    self.query_metadata(forward_mode).block_tables[gid][span.request],
+                    self._kvp_tables_cpu[gid][span.request],
+                    owner=owner,
+                    request=span.request,
+                    rows=(span.prefix + span.count) // ratio,
+                    placement=self._kvp_placement(gid),
                 )
             if start == stop:
                 del scoring_cache
@@ -2881,6 +2918,101 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         self._prepared_swa_writes[key] = (positions, request_indices, swa_kv)
         return padded
 
+    def write_decode_swa_with_q_norm(
+        self,
+        layer_id: int,
+        swa_kv: torch.Tensor,
+        q_latent: torch.Tensor,
+        q_norm_weight: torch.Tensor,
+        q_norm_eps: float,
+        scale_layout: str,
+        return_normalized: bool,
+        positions: torch.Tensor,
+        request_indices: torch.Tensor,
+        forward_mode: ForwardMode,
+        *,
+        swa_rope_cache: torch.Tensor,
+        swa_norm_weight: torch.Tensor,
+        swa_norm_eps: float,
+    ) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor] | None:
+        """:meth:`write_decode_swa` (with the deferred norm) and the q latent's
+        ``rmsnorm_quantize_fp8_group32`` in one launch (see
+        ``dsv41.rmsnorm_quantize_fp8_group32_swa_scatter``).
+
+        Args:
+            layer_id: The layer whose SWA cache gets the rows.
+            swa_kv: [N, 512] BF16 SWA rows of the decode tokens, not yet
+                normalized or rotated; forward_v41 must receive the same tensor.
+            q_latent: [N, K] BF16 q latent rows, K a multiple of 32.
+            q_norm_weight: [K] BF16 q norm weight.
+            q_norm_eps: Positive q norm epsilon.
+            scale_layout: Scale layout of the q latent's group-32 scales:
+                "canonical", "swizzled", "packed" or "packed_int16", as
+                rmsnorm_quantize_fp8_group32 takes it.
+            return_normalized: Whether to also return the BF16 normalized q
+                latent rows; when False, the first element is None.
+            positions: [N] token positions of the decode rows.
+            request_indices: [N] request index of each row.
+            forward_mode: The decode forward mode.
+            swa_rope_cache: SWA RoPE cos/sin cache, indexed by position.
+            swa_norm_weight: SWA (kv) norm weight, applied before the RoPE.
+            swa_norm_eps: SWA (kv) norm epsilon.
+
+        Returns:
+            A tuple (normalized, codes, scales) as rmsnorm_quantize_fp8_group32
+            returns it, where normalized is the BF16 normalized rows or None
+            when return_normalized is False.
+
+            The whole result is None when no kernel fuses the write here
+            (one is registered for gfx950, for 512-wide rows with 64-wide
+            RoPE) or the rows are not the refreshed decode window. Then nothing was
+            written: the caller normalizes the latent, and forward_v41 writes
+            the rows as before.
+        """
+        from tokenspeed_kernel.ops.attention import dsv41
+
+        if not forward_mode.is_decode():
+            raise ValueError("write_decode_swa_with_q_norm takes decode rows only")
+        if not (
+            swa_kv.shape[-1] == 512
+            and swa_rope_cache.shape[-1] == 64
+            and dsv41.has_rmsnorm_quantize_fp8_group32_swa_scatter(q_latent)
+        ):
+            return None
+        n = positions.numel()
+        if (
+            not 0 <= layer_id < len(self.spec.kv_owners)
+            or request_indices.shape != positions.shape
+            or swa_kv.ndim != 2
+            or swa_kv.shape[0] != n
+            or q_latent.shape[0] != n
+        ):
+            raise ValueError("V4.1 SWA rows disagree with the decode window")
+        window = self._window(positions, request_indices, forward_mode)
+        if window is None or n == 0:
+            return None
+        key = (layer_id, forward_mode, id(positions), id(request_indices))
+        if key in self._prepared_swa_writes:
+            raise RuntimeError(f"V4.1 layer {layer_id} already wrote its SWA rows")
+        result = dsv41.rmsnorm_quantize_fp8_group32_swa_scatter(
+            q_latent,
+            q_norm_weight,
+            q_norm_eps,
+            scale_layout,
+            return_normalized,
+            swa_kv,
+            positions,
+            swa_rope_cache,
+            self.cache_pool.swa(layer_id),
+            window[0].swa_write_slots,
+            self.swa_format,
+            swa_norm_weight,
+            swa_norm_eps,
+            None,
+        )
+        self._prepared_swa_writes[key] = (positions, request_indices, swa_kv)
+        return result
+
     def decode_swa_slots(
         self,
         positions: torch.Tensor,
@@ -3007,6 +3139,11 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             source = self._swa_query_plan(
                 positions, requests, forward_mode, query_shard=None
             )
+            # Retain both identities: equal row counts do not imply equal ownership.
+            key = (id(source), id(query_shard))
+            cached = self._sharded_swa_plans.get(key)
+            if cached is not None and cached[0] is source and cached[1] is query_shard:
+                return cached[2]
             from tokenspeed_kernel.ops.attention.dsv41 import prefill_swa_indices
 
             local = query_shard.local_row_ids
@@ -3017,6 +3154,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                 "attention_state"
             ):
                 local_positions, local_requests = positions[local], requests[local]
+                local_clamped_positions = source.clamped_positions_i32[local]
                 indices = prefill_swa_indices(
                     local_positions,
                     local_requests,
@@ -3041,14 +3179,16 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                         current_rows=rows,
                     )
                 )
-            return V41SWAQueryPlan(
+            result = V41SWAQueryPlan(
                 local_positions,
                 local_requests,
                 tuple(plans),
                 source.prefix_slots,
-                source.clamped_positions_i32[query_shard.local_row_ids],
+                local_clamped_positions,
                 None,
             )
+            self._sharded_swa_plans[key] = (source, query_shard, result)
+            return result
         key = (forward_mode, id(positions))
         plan = self._swa_plans.get(key)
         if (
@@ -3688,6 +3828,12 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             len(self.spec.attention_query_group) == 1
         )
 
+    @property
+    def pads_decode_query_heads(self) -> bool:
+        # Decode kernels take the 64-head padded query when local heads differ
+        # from the kernel heads.
+        return True
+
     def forward_v41(
         self,
         q,
@@ -3717,9 +3863,9 @@ class DeepseekV41AttentionBackend(AttentionBackend):
 
         The output is BEFORE inverse RoPE unless out_rope_cache (the inverse
         FP32 [positions,64] table) is given; then it is rotated with it.
-        With query_rope_cache (pure prefill without a model query shard), q is
-        not yet rotated: its RoPE tail is rotated with that table, inside the
-        attention kernel where one serves it and otherwise in place.
+        With query_rope_cache (pure prefill or decode without a model query
+        shard), q is not yet rotated: its RoPE tail is rotated with that table,
+        inside the attention kernel where one serves it and otherwise in place.
 
         With fused_decode_groups, q instead uses the prepared weight's unrotated
         layout. Local decode, prefill and mixed batches return grouped FP8
@@ -3750,14 +3896,14 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         from tokenspeed_kernel.ops.attention import dsv41
 
         if query_rope_cache is not None and (
-            not forward_mode.is_extend()
+            not (forward_mode.is_extend() or forward_mode.is_decode())
             or forward_mode.is_mixed()
             or key_rows is not None
             or fused_decode_groups is not None
         ):
             raise ValueError(
-                "A deferred query RoPE requires pure prefill without a query "
-                "shard or fused output"
+                "A deferred query RoPE requires pure prefill or decode without a "
+                "query shard or fused output"
             )
         if prefill_query_rope_cache is not None and (
             not forward_mode.is_extend() or fused_decode_groups is None
@@ -3997,6 +4143,12 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                 if canonical
                 else self.window_slots(V41_SWA_GROUP_ID, positions, request_indices)
             )
+            if query_rope_cache is not None and (
+                out_rope_cache is None or (self.kvp_size > 1 and owner >= 0)
+            ):
+                # Only selected_attention_rope rotates a deferred query.
+                dsv41.rope_inplace(q, positions, query_rope_cache, None)
+                query_rope_cache = None
             if fused_decode_groups is not None:
                 return dsv41.selected_attention_fp8(
                     q,
@@ -4078,6 +4230,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                     self._decode_schedule(swa_lens, global_lens),
                     positions,
                     out_rope_cache,
+                    query_rope_cache,
                 )
             return dsv41.selected_attention(
                 q,
@@ -4541,6 +4694,8 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         """
         self._index_geometry.clear()
         self._prefill_indices.clear()
+        self._index_history.clear()
+        self._sharded_swa_plans.clear()
         self._in_model_forward = True
 
     def end_indexer_forward(self) -> None:
@@ -4548,12 +4703,16 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         self._in_model_forward = False
         self._index_geometry.clear()
         self._prefill_indices.clear()
+        self._index_history.clear()
+        self._sharded_swa_plans.clear()
 
     def begin_indexer_stage(self) -> None:
         """Clear scratch only when the stage runs outside a full model forward."""
         if not self._in_model_forward:
             self._index_geometry.clear()
             self._prefill_indices.clear()
+            self._index_history.clear()
+            self._sharded_swa_plans.clear()
 
     @staticmethod
     def _index_columns(span, ratio):
@@ -4729,7 +4888,11 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                 history_rows = (stop - start,) if stop > start else None
             else:
                 tile_table, visible = dsv41.selection_table(
-                    positions[start:stop], requests[start:stop], table, ratio
+                    positions[start:stop],
+                    requests[start:stop],
+                    table,
+                    ratio,
+                    active_only=mode.is_decode(),
                 )
             # Arbitrary prefill windows may cover a whole prompt. Retaining
             # every replicated table would defeat query tiling's memory bound.

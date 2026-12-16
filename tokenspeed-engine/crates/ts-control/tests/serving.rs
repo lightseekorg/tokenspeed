@@ -577,6 +577,8 @@ struct WireRoom {
     sent_by: Vec<usize>,
     /// The transfer breaks.
     fails: bool,
+    /// Decode rejected a room still awaiting cancellation acknowledgments.
+    retiring: bool,
     /// The transfer breaks on this prefill rank alone.
     fails_on_prefill_rank: Option<usize>,
     /// Cancellation was requested; the peer must still acknowledge retirement.
@@ -716,6 +718,14 @@ impl TransferPeer for FakePeer {
             .retain_mut(|(rid, room, bootstrapped, failed)| {
                 let state = agreed.next().expect("one state per tracked request");
                 let (poll, retired) = (state[0], state[1]);
+                if wire.rooms.get(room).is_some_and(|room| room.retiring) {
+                    events.push(PdEvent::BootstrapFailed {
+                        rid: rid.clone(),
+                        room: *room,
+                    });
+                    events.push(PdEvent::Stopped(rid.clone()));
+                    return false;
+                }
                 let room = wire.rooms.entry(*room).or_default();
                 match TransferPoll::from_wire(poll).unwrap_or(TransferPoll::Failed) {
                     TransferPoll::Failed => {
@@ -10967,6 +10977,56 @@ async fn wait_for_room(wire: &Arc<Mutex<Wire>>, room: u64, ready: impl Fn(&WireR
     })
     .await
     .unwrap_or_else(|_| panic!("room {room} never became ready"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn retiring_room_fails_bootstrap_and_decode_serves_the_next_request() {
+    let wire = Arc::new(Mutex::new(Wire {
+        prefill_ranks: 1,
+        ..Wire::default()
+    }));
+    wire.lock().unwrap().rooms.entry(42).or_default().retiring = true;
+    let engine = start_ranks_with(
+        Layout::Tp(2),
+        1,
+        Tiers::DeviceOnly,
+        Setup {
+            pd: Some(Pd {
+                role: Role::Decode,
+                wire: wire.clone(),
+            }),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let chunks = run(&engine.client, disaggregated("reuse", 42, 16, 3)).await;
+    assert!(tokens(&chunks).is_empty());
+    let last = chunks.last().unwrap();
+    assert_eq!(last.finish_reason.as_deref(), Some("abort"));
+    let details = &last.finish_details.as_ref().unwrap().0;
+    assert!(details.iter().any(|(k, v)| {
+        k == "message" && *v == Value::from(
+        "PD bootstrap failed because room 42 is still retiring. Retry with a new bootstrap_room."
+    )
+    }));
+    assert!(details
+        .iter()
+        .any(|(k, v)| k == "status_code" && *v == Value::from(409i64)));
+    assert!(wire.lock().unwrap().rooms[&42].preallocated.is_none());
+    wire.lock().unwrap().rooms.insert(
+        43,
+        WireRoom {
+            sent: Some(1000),
+            sent_by: vec![0],
+            ..WireRoom::default()
+        },
+    );
+    let next = run(&engine.client, disaggregated("next", 43, 16, 3)).await;
+    assert_eq!(tokens(&next), [1000, 1001, 1002]);
+    engine.settle().await;
+    for rank in 0..2 {
+        assert_eq!(engine.released_on(rank).len(), 2);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

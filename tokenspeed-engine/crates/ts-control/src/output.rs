@@ -545,8 +545,10 @@ impl RequestLogConfig {
 /// Per-request latency samples and token totals since the last drain.
 #[derive(Debug, Default)]
 pub struct RequestMetrics {
-    /// Detail for admission/no-attempt terminal samples.
+    /// Detail for admission/no-attempt/post-landing reuse-miss terminal samples.
     pub peer_local_reasons: Vec<String>,
+    /// Landed remote tokens not reused at first prefill commit, keyed by reason.
+    pub peer_unreused_tokens: Vec<(String, u64)>,
     /// Completed PD phases and their durations, once per request and phase.
     pub pd_phase_seconds: Vec<(PdPhase, f64)>,
     /// Expected and actually consumed remote tokens per finished hinted request.
@@ -607,6 +609,7 @@ pub struct OutputProcessor {
     /// Metric deltas since the event loop last drained them.
     peer_stops: Vec<(String, Option<Instant>, Option<Instant>, bool)>,
     peer_local_reasons: Vec<String>,
+    peer_unreused_tokens: Vec<(String, u64)>,
     peer_samples: Vec<(Option<u64>, u64, &'static str)>,
     generated_tokens: u64,
     prompt_tokens: u64,
@@ -658,6 +661,7 @@ impl OutputProcessor {
             trace,
             peer_stops: Vec::new(),
             peer_local_reasons: Vec::new(),
+            peer_unreused_tokens: Vec::new(),
             peer_samples: Vec::new(),
             generated_tokens: 0,
             prompt_tokens: 0,
@@ -687,6 +691,7 @@ impl OutputProcessor {
             pd_phase_seconds: std::mem::take(&mut self.pd_phase_seconds),
             peer_stops: std::mem::take(&mut self.peer_stops),
             peer_local_reasons: std::mem::take(&mut self.peer_local_reasons),
+            peer_unreused_tokens: std::mem::take(&mut self.peer_unreused_tokens),
             peer_usage: std::mem::take(&mut self.peer_samples),
             ttft_seconds: std::mem::take(&mut self.ttft_seconds),
             prefill_execution_samples: std::mem::take(&mut self.prefill_execution_samples),
@@ -782,6 +787,9 @@ impl OutputProcessor {
                     ));
                 }
                 let actual = usage.actual.unwrap_or(0);
+                let landed = usage
+                    .window
+                    .map_or(0, |(begin, end)| end.saturating_sub(begin).max(0) as u64);
                 let outcome = if actual > 0 {
                     "used"
                 } else if state.to_abort {
@@ -789,15 +797,35 @@ impl OutputProcessor {
                 } else {
                     usage.disposition
                 };
-                if matches!(outcome, "admission" | "not_attempted") {
-                    self.peer_local_reasons.push(
-                        usage
-                            .local_reason
-                            .clone()
-                            .unwrap_or_else(|| format!("{outcome}_unknown")),
-                    );
+                if matches!(
+                    outcome,
+                    "admission" | "not_attempted" | "unused_after_landing"
+                ) {
+                    let default_reason = if outcome == "unused_after_landing" {
+                        "landing_unknown"
+                    } else {
+                        "unknown"
+                    };
+                    let reason = usage
+                        .local_reason
+                        .clone()
+                        .unwrap_or_else(|| default_reason.to_owned());
+                    if outcome == "unused_after_landing" && landed > 0 {
+                        self.peer_unreused_tokens.push((reason.clone(), landed));
+                    }
+                    self.peer_local_reasons.push(reason);
+                } else if outcome == "used" && landed > actual {
+                    let reason = usage
+                        .local_reason
+                        .clone()
+                        .unwrap_or_else(|| "landing_unknown".to_owned());
+                    self.peer_unreused_tokens
+                        .push((reason.clone(), landed - actual));
+                    self.peer_local_reasons.push(reason);
                 }
-                self.peer_samples.push((usage.expected, actual, outcome));
+                let estimation_outcome = if actual > 0 { "used" } else { "missed" };
+                self.peer_samples
+                    .push((usage.expected, actual, estimation_outcome));
             }
             // Cache and prompt totals feed the derived cache metrics.
             self.prompt_tokens += state.prompt_len.max(0) as u64;
@@ -1322,12 +1350,24 @@ impl OutputProcessor {
     /// final output; only a client abort or an already-sent final stays silent.
     /// The scheduler keeps its pages until the transfer and local forwards retire.
     pub fn fail_transfer(&mut self, rid: &str) -> Committed {
+        self.fail_pd(rid, "PD/EPD remote transfer failed or timed out", None)
+    }
+
+    pub(crate) fn fail_bootstrap(&mut self, rid: &str, room: u64) -> Committed {
+        self.fail_pd(
+            rid,
+            &format!("PD bootstrap failed because room {room} is still retiring. Retry with a new bootstrap_room."),
+            Some(409),
+        )
+    }
+
+    fn fail_pd(&mut self, rid: &str, message: &str, status_code: Option<u16>) -> Committed {
         let mut committed = Committed::default();
         let Some(mut state) = self.states.remove(rid) else {
             return committed;
         };
         if !state.to_abort && !state.finished_output {
-            state.abort("PD/EPD remote transfer failed or timed out", true, None);
+            state.abort(message, true, status_code);
         }
         if state.abort_notify_client {
             committed.outputs = Self::stream_state(
@@ -3852,7 +3892,13 @@ mod tests {
         let mut p = processor(None);
         for (outcome, reason, expected) in [
             ("admission", Some("lookup_miss"), Some("lookup_miss")),
-            ("not_attempted", None, Some("not_attempted_unknown")),
+            ("not_attempted", None, Some("unknown")),
+            (
+                "unused_after_landing",
+                Some("landing_ready_hold_expired"),
+                Some("landing_ready_hold_expired"),
+            ),
+            ("unused_after_landing", None, Some("landing_unknown")),
             ("pin", Some("lookup_miss"), None),
         ] {
             register(&mut p, "r", 12, 1, &[]);
@@ -3860,15 +3906,64 @@ mod tests {
             state.peer_usage = Some(crate::request::PeerUsage {
                 disposition: outcome,
                 local_reason: reason.map(str::to_owned),
+                window: (outcome == "unused_after_landing").then_some((4, 10)),
                 ..Default::default()
             });
             p.complete_request("r", &state, &mut []);
+            let drained = p.take_request_metrics();
             assert_eq!(
-                p.take_request_metrics().peer_local_reasons,
+                drained.peer_local_reasons,
                 expected.into_iter().collect::<Vec<_>>()
             );
+            if outcome == "unused_after_landing" {
+                assert_eq!(
+                    drained.peer_unreused_tokens,
+                    vec![(expected.unwrap().to_owned(), 6)]
+                );
+            } else {
+                assert!(drained.peer_unreused_tokens.is_empty());
+            }
+            assert_eq!(drained.peer_usage, vec![(None, 0, "missed")]);
             assert!(p.take_request_metrics().peer_local_reasons.is_empty());
         }
+    }
+
+    #[test]
+    fn partial_peer_reuse_reports_reason_and_unreused_tokens() {
+        let mut p = processor(None);
+        // Partial reuse with an attributed scheduler reason.
+        register(&mut p, "r1", 12, 1, &[]);
+        let mut s1 = p.states.remove("r1").unwrap();
+        s1.peer_usage = Some(crate::request::PeerUsage {
+            expected: Some(6),
+            window: Some((4, 10)),
+            actual: Some(4),
+            disposition: "unused_after_landing",
+            local_reason: Some("landing_evicted".to_owned()),
+            ..Default::default()
+        });
+        p.complete_request("r1", &s1, &mut []);
+        let drained = p.take_request_metrics();
+        assert_eq!(drained.peer_local_reasons, vec!["landing_evicted"]);
+        assert_eq!(
+            drained.peer_unreused_tokens,
+            vec![("landing_evicted".to_owned(), 2)]
+        );
+
+        // Full reuse reports neither reuse-miss reason nor unreused tokens.
+        register(&mut p, "r2", 12, 1, &[]);
+        let mut s2 = p.states.remove("r2").unwrap();
+        s2.peer_usage = Some(crate::request::PeerUsage {
+            expected: Some(6),
+            window: Some((4, 10)),
+            actual: Some(6),
+            disposition: "unused_after_landing",
+            ..Default::default()
+        });
+        p.complete_request("r2", &s2, &mut []);
+        let drained = p.take_request_metrics();
+        assert!(drained.peer_local_reasons.is_empty());
+        assert!(drained.peer_unreused_tokens.is_empty());
     }
 
     #[test]

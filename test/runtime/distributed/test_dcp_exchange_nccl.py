@@ -853,18 +853,24 @@ def _decode_records_case(rank):
     with patched, context:
         # Every launch reaches the records core. It rounds the FP8
         # probabilities as the token-major decode does only where its dense
-        # core fills the grid in one split (128 requests' rows); rows split
-        # by their live keys (4 requests') or served by the row kernel (8
-        # ranks' 96 heads, from 64 rows) are held to FP32 attention.
+        # core fills the grid in one split; rows split by their live keys,
+        # or served by the decode core (from 8 rows) or the row kernel (8
+        # ranks' 96 heads, from 64 rows), are held to FP32 attention.
         for requests in (4, 128):
             tokens = requests * 4
-            exact = requests == 128 and not gfx950_attention._use_row_records(
+            sizes = dict(
                 tokens=tokens,
-                heads=degree * _RECORDS_HEADS,
                 q_dtype=torch.float8_e4m3fn,
                 kv_dtype=torch.float8_e4m3fn,
                 kv_lora_rank=512,
                 qk_rope_head_dim=64,
+            )
+            exact = (
+                requests == 128
+                and not gfx950_attention._use_row_records(
+                    heads=degree * _RECORDS_HEADS, **sizes
+                )
+                and not gfx950_attention._use_decode_core_records(**sizes)
             )
             slots, lengths = _records_selection(degree, tokens, device)
             generator = torch.Generator().manual_seed(900 + rank)
@@ -1137,3 +1143,167 @@ def test_rank_major_decode_core_matches_packed_partials(ranks, degree):
     if not platform.is_amd or platform.arch_version != ArchVersion(9, 5):
         pytest.skip("the DSA decode records core registers on AMD gfx950 GPUs")
     ranks.run(degree, _decode_records_case)
+
+
+def _collective_library_kernels(fn):
+    """The RCCL/NCCL kernels ``fn`` launches."""
+    from torch.profiler import ProfilerActivity, profile
+
+    torch.cuda.synchronize()
+    with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as prof:
+        fn()
+        torch.cuda.synchronize()
+    return {
+        event.name
+        for event in prof.events()
+        if event.device_type == torch.autograd.DeviceType.CUDA
+        and ("nccl" in event.name.lower() or "rccl" in event.name.lower())
+    }
+
+
+def _decode_pull_exchange_case(rank):
+    """Check, on every rank, that a KVP decode's exchanges move through the
+    group's prepared pull exchange.
+
+    The rank-major query gather, the index candidates' gather and the records
+    decode's partials exchange give what the group's collectives give, bit
+    for bit, eagerly and replayed from a CUDA graph, and launch no RCCL
+    kernel. Preparing again keeps the installed exchange; a larger request
+    is reported unserved and leaves the lent capacity as it was.
+    """
+    from types import SimpleNamespace
+
+    from tokenspeed_kernel.ops.attention.dsa import (
+        dsa_decode_dcp_records_workspace_bytes,
+    )
+
+    from tokenspeed.runtime.distributed.comm_backend.auto import AutoBackend
+    from tokenspeed.runtime.distributed.comm_backend.registry import set_global_backend
+    from tokenspeed.runtime.distributed.process_group_manager import (
+        process_group_manager,
+    )
+    from tokenspeed.runtime.layers.attention.backends.paged import dsa
+    from tokenspeed.runtime.layers.attention.dcp.comm import (
+        gather_query_heads_rank_major,
+    )
+    from tokenspeed.runtime.layers.attention.dcp.indexer import merge_index_candidates
+
+    degree = dist.get_world_size()
+    device = torch.device("cuda", rank)
+    group = tuple(range(degree))
+    coordination = process_group_manager.get_process_group("gloo", group)
+    backend = AutoBackend()
+    backend.configure(use_pynccl=False)
+    set_global_backend(backend)
+    # A verify round of 4 requests, 4 rows each, as GLM-5.3's K3 MTP sends.
+    requests = 4
+    tokens = requests * 4
+    generator = torch.Generator().manual_seed(2900 + rank)
+    q = torch.randn((tokens, _RECORDS_HEADS, 576), generator=generator)
+    q = q.to(device=device, dtype=torch.bfloat16)
+    q_fp8 = q.to(torch.float8_e4m3fn)
+    offsets, scores = (
+        part.to(device) for part in _candidate_inputs(rank, tokens, 2048, "initial")
+    )
+    slots, lengths = _records_selection(degree, tokens, device)
+    cache = _records_cache(degree, rank, device)
+    pool = SimpleNamespace(quant_method=None, get_key_buffer=lambda layer_id: cache)
+    layer = SimpleNamespace(
+        layer_id=0,
+        tp_q_head_num=_RECORDS_HEADS,
+        head_dim=576,
+        v_head_dim=512,
+        scaling=192**-0.5,
+        logit_cap=0.0,
+    )
+    leaf = _decode_records_leaf(dsa, group, rank, requests, records_core=True)
+
+    def run():
+        return (
+            gather_query_heads_rank_major(q_fp8, group),
+            *merge_index_candidates(offsets, scores, topk=2048, group=group),
+            leaf.forward_sparse_decode(
+                q=q,
+                layer=layer,
+                token_to_kv_pool=pool,
+                bs=requests,
+                topk_indices=slots,
+                topk_lens=lengths,
+            ),
+        )
+
+    # References through the group's collectives, before the exchange exists.
+    expected = run()
+    nbytes = max(
+        q_fp8.nbytes,
+        tokens * 2048 * 8,
+        dsa_decode_dcp_records_workspace_bytes(
+            tokens=tokens,
+            heads=degree * _RECORDS_HEADS,
+            topk=_RECORDS_TOPK,
+            q_dtype=torch.float8_e4m3fn,
+            kv_dtype=torch.float8_e4m3fn,
+            kv_lora_rank=512,
+            qk_rope_head_dim=64,
+        ),
+    )
+    assert not backend.lends_exchange_input(nbytes, group)
+    assert backend.prepare_pull_exchange(group, nbytes)
+    exchange = backend.iris.pull_exchange(group)
+    assert backend.lends_exchange_input(nbytes, group)
+    assert not backend.lends_exchange_input(exchange.max_bytes + 1, group)
+    # Kept, never grown: captured graphs may hold its storage.
+    assert backend.prepare_pull_exchange(group, nbytes // 2)
+    assert not backend.prepare_pull_exchange(group, 2 * exchange.max_bytes)
+    assert backend.iris.pull_exchange(group) is exchange
+
+    def check(actual):
+        query, selected, counts, output = actual
+        reference_query, reference_selected, reference_counts, reference_output = (
+            expected
+        )
+        assert torch.equal(query.view(torch.uint8), reference_query.view(torch.uint8))
+        assert torch.equal(selected, reference_selected)
+        assert torch.equal(counts, reference_counts)
+        # Bit for bit, signed zeros included.
+        assert torch.equal(output.view(torch.int16), reference_output.view(torch.int16))
+
+    epoch = int(exchange.state[0])
+    actual = []
+    assert not _collective_library_kernels(lambda: actual.append(run()))
+    check(actual[0])
+    # Pulled through the exchange (no RCCL kernel ran above).
+    assert int(exchange.state[0]) > epoch
+    torch.cuda.synchronize()
+    dist.barrier(group=coordination)
+    graph = torch.cuda.CUDAGraph()
+    try:
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            run()
+        torch.cuda.current_stream().wait_stream(stream)
+        with torch.cuda.graph(graph):
+            captured = run()
+        for _ in range(2):
+            for tensor in captured:
+                tensor.fill_(-1)
+            graph.replay()
+            torch.cuda.synchronize()
+            check(captured)
+    finally:
+        graph.reset()
+    torch.cuda.synchronize()
+    dist.barrier(group=coordination)
+
+
+@pytest.mark.parametrize("degree", [2, 4])
+def test_decode_exchanges_pull_through_the_prepared_exchange(ranks, degree):
+    if not torch.cuda.is_available() or torch.cuda.device_count() < degree:
+        pytest.skip(f"requires {degree} GPUs")
+    from tokenspeed_kernel.platform import ArchVersion, current_platform
+
+    platform = current_platform()
+    if not platform.is_amd or platform.arch_version != ArchVersion(9, 5):
+        pytest.skip("the Iris pull exchange and the records core run on gfx950")
+    ranks.run(degree, _decode_pull_exchange_case)

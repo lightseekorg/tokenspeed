@@ -28,11 +28,13 @@ use std::{
     ptr::NonNull,
 };
 
-/// Whether Linux VMAs cover the entire range, regardless of access permissions.
-pub(crate) fn is_range_mapped(address: usize, len: usize) -> bool {
-    if len == 0 {
-        return false;
-    }
+/// The system page size, a power of two.
+///
+/// # Panics
+///
+/// If `sysconf(_SC_PAGESIZE)` fails or reports a size that is not a power of
+/// two.
+pub(crate) fn page_size() -> usize {
     // SAFETY: sysconf takes a constant and does not dereference a pointer.
     let page_size = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
         .expect("sysconf(_SC_PAGESIZE)");
@@ -40,6 +42,15 @@ pub(crate) fn is_range_mapped(address: usize, len: usize) -> bool {
         page_size.is_power_of_two(),
         "page size must be a power of two"
     );
+    page_size
+}
+
+/// Whether Linux VMAs cover the entire range, regardless of access permissions.
+pub(crate) fn is_range_mapped(address: usize, len: usize) -> bool {
+    if len == 0 {
+        return false;
+    }
+    let page_size = page_size();
     let page_mask = page_size - 1;
     let page_start = address & !page_mask;
     let Some(end) = address.checked_add(len) else {
@@ -66,13 +77,7 @@ pub(crate) fn is_range_accessible(address: usize, len: usize, writable: bool) ->
     if len == 0 {
         return false;
     }
-    // SAFETY: sysconf takes a constant and does not dereference a pointer.
-    let page_size = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
-        .expect("sysconf(_SC_PAGESIZE)");
-    assert!(
-        page_size.is_power_of_two(),
-        "page size must be a power of two"
-    );
+    let page_size = page_size();
     let page_mask = page_size - 1;
     let page_start = address & !page_mask;
     let Some(end) = address.checked_add(len) else {
@@ -172,8 +177,8 @@ impl BounceMemory {
         };
         // Check RLIMIT_FSIZE before ftruncate so an oversized bounce mapping
         // returns EFBIG instead of raising default-fatal SIGXFSZ.
-        // SAFETY: `fsize_limit` is a valid out-pointer for `RLIMIT_FSIZE`.
         assert_eq!(
+            // SAFETY: `fsize_limit` is a valid out-pointer for `RLIMIT_FSIZE`.
             unsafe { libc::getrlimit(libc::RLIMIT_FSIZE, &mut fsize_limit) },
             0,
             "getrlimit(RLIMIT_FSIZE)"
@@ -597,9 +602,7 @@ mod tests {
 
     #[test]
     fn bounce_memory_copies_roundtrip_and_returns_efault_on_invalid_address() {
-        let page_size = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
-            .expect("positive page size")
-            .max(4096);
+        let page_size = crate::memory::page_size().max(4096);
         let total = 2 * page_size;
         let bounce = super::BounceMemory::map(total).unwrap();
         let mut src = Memory::map(total).unwrap();
@@ -629,8 +632,8 @@ mod tests {
         // Partial copy before EFAULT on the second page reports bytes copied.
         let mut partial = Memory::map(total).unwrap();
         partial.write_at(0, &pattern);
-        // SAFETY: protecting the second page of our owned anonymous mapping.
         assert_eq!(
+            // SAFETY: protecting the second page of our owned anonymous mapping.
             unsafe {
                 libc::mprotect(
                     (partial.address() + page_size) as *mut libc::c_void,

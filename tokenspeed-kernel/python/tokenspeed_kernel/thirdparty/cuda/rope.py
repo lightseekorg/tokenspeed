@@ -25,28 +25,16 @@ output_k_rope (out-of-place mode) and fused KV-buffer scatter.
 """
 
 import functools
-from pathlib import Path
 from typing import Any, Optional
 
 import torch
-
-
-def _objs_dir() -> Path:
-    return Path(__file__).resolve().parent / "objs"
+from tokenspeed_kernel.thirdparty.cuda._prebuilt import load_prebuilt_library
 
 
 @functools.cache
 def _load_rope_module():
     """Load the pre-compiled rope shared library via TVM FFI."""
-    import tvm_ffi
-
-    so_path = _objs_dir() / "rope" / "rope.so"
-    if not so_path.exists():
-        raise RuntimeError(
-            f"tokenspeed_kernel rope library not found at {so_path}. "
-            "Run `pip install -e tokenspeed_kernel/python/` to build."
-        )
-    return tvm_ffi.load_module(str(so_path))
+    return load_prebuilt_library("rope")
 
 
 def apply_rope_with_cos_sin_cache_inplace(

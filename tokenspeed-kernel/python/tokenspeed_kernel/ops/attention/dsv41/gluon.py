@@ -24,13 +24,16 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel import workspace
+from tokenspeed_kernel.ops.attention.dsv41 import triton as dsv41_triton
 from tokenspeed_kernel.ops.attention.dsv41._gluon.indexer import (
+    block_maxima_gfx950,
     launch_gfx950_logits,
     launch_gfx1250_logits,
     run_dsv41_csa2_index_topk,
     select_blocks_gfx950,
     select_rows_gfx950,
     select_rows_gfx1250,
+    split_rows_gfx950,
 )
 from tokenspeed_kernel.ops.attention.dsv41.triton import index_block_select
 from tokenspeed_kernel.platform import (
@@ -72,14 +75,16 @@ if current_platform().is_amd:
         "index_shards": frozenset({1}),
         "native_indexer": frozenset({False}),
     }
-    # The gfx950 wrapper resolves the selected rows' slots into slots.out,
-    # takes queries packed ahead (the decode monokernel's front), and applies
-    # an IndexQueryInput's RoPE and weight scale in its query pack.
+    # The gfx950 wrapper resolves the selected rows' slots into slots.out.
+    # Its query pack applies an IndexQueryInput's RoPE and weight scale after
+    # the head gather, so it takes such queries at every head count. Queries
+    # packed ahead (the decode monokernel's front) skip the gather and must
+    # fill its [tokens, 32, 64] planes: 32 local heads only.
     _GFX950_INDEX_TRAITS = {
         **_INDEX_TRAITS,
         "supports_selection_slots": frozenset({True}),
-        "supports_prepared_index_query": frozenset({True}),
-        "supports_index_query_input": frozenset({True}),
+        "index_query_input_heads": frozenset(range(1, 33)),
+        "prepared_index_query_heads": frozenset({32}),
     }
 
     @register_kernel(
@@ -103,7 +108,8 @@ if current_platform().is_amd:
         priority=Priority.SPECIALIZED,
         traits={
             "head_dim": frozenset({512}),
-            "selected_width": _GFX950_PREFILL_WIDTHS,
+            # 133: DSpark draft attention, a 128-row window plus the 5-row block.
+            "selected_width": _GFX950_PREFILL_WIDTHS | {133},
             "cache_layout": frozenset({"dense_workspace"}),
             "metadata_dtypes": frozenset({torch.int32}),
             "sinks": frozenset({True}),
@@ -185,7 +191,10 @@ if current_platform().is_amd:
         schedule,
         positions,
         cos_sin_cache,
+        query_cos_sin,
     ):
+        # The kernel rotates the query's tail in its prologue and the output's
+        # tail in its epilogue.
         return _dsv41_selected_gfx950(
             q,
             swa_cache,
@@ -203,6 +212,7 @@ if current_platform().is_amd:
             None,
             positions,
             cos_sin_cache,
+            query_cos_sin,
         )
 
     @register_kernel(
@@ -322,6 +332,10 @@ if current_platform().is_amd:
             legacy_tiles=False,
             rows_within_blocks=True,
             group_requests=True,
+            packed_logits=True,
+            split_rows=split_rows_gfx950,
+            block_maxima=block_maxima_gfx950,
+            gather_blocks=True,
         )
 
     @register_kernel(
@@ -366,7 +380,12 @@ if current_platform().is_amd:
         schedule,
         positions,
         cos_sin_cache,
+        query_cos_sin,
     ):
+        # This kernel rotates only the output, so an unrotated q is rotated
+        # in place first.
+        if query_cos_sin is not None:
+            dsv41_triton.rope_inplace(q, positions, query_cos_sin)
         return _dsv41_selected_gfx1250(
             q,
             swa_cache,
@@ -410,4 +429,5 @@ if current_platform().is_amd:
             legacy_tiles=True,
             rows_within_blocks=False,
             group_requests=False,
+            packed_logits=False,
         )
