@@ -1285,6 +1285,7 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
         if speaks {
             let mut ready: EngineCoreReadyResponse = ts_wire::decode_bytes(&config.ready_response)?;
             ready.declare_scheduler();
+            ready.image_shm_claim = event_loop.supports_image_shm();
             *event_loop.frontend_mut() = Some(EngineTransport::connect(
                 &config.handshake_address,
                 config.engine_index,
