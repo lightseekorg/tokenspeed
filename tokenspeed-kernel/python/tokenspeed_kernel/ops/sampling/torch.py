@@ -41,22 +41,53 @@ def torch_synthetic_targets(probs, lengths, slots, seeds, frontiers):
     rows, _, vocab = probs.shape
     if rows == 0:
         return torch.empty(0, device=probs.device, dtype=torch.int64)
+    block = 2048
+    tiles = (vocab + block - 1) // block
+    padded_vocab = tiles * block
     row_ids = torch.arange(rows, device=probs.device)
     selected = probs[row_ids, lengths.long() - 1]
+    if padded_vocab > vocab:
+        padded = torch.zeros(
+            (rows, padded_vocab), device=probs.device, dtype=selected.dtype
+        )
+        padded[:, :vocab] = selected
+    else:
+        padded = selected
+    tiled = padded.view(rows, tiles, block)
+    tile_mass = tiled.sum(dim=-1)
+
     u = uniform32_torch(
         seeds[slots],
         frontiers[slots].long() + lengths,
         torch.zeros(rows, device=probs.device, dtype=torch.int64),
     )
-    total = selected.sum(dim=-1)
+    total = tile_mass.sum(dim=-1)
     target = u * total
-    cum = selected.cumsum(dim=-1)
-    cols = torch.arange(vocab, device=probs.device)[None, :]
-    hit = (selected > 0) & (cum > target[:, None])
-    has_hit = hit.any(dim=-1)
-    first_hit = torch.where(hit, cols, vocab).amin(dim=-1)
-    last_pos = torch.where(selected > 0, cols, 0).amax(dim=-1)
-    return torch.where(has_hit, first_hit, last_pos).to(torch.int64)
+    tile_cum = tile_mass.cumsum(dim=-1)
+    tile_pre = tile_cum - tile_mass
+    tile_ids = torch.arange(tiles, device=probs.device)[None, :]
+    tile_hit = (tile_mass > 0.0) & (tile_cum > target[:, None])
+    has_tile_hit = tile_hit.any(dim=-1)
+    win_tile = torch.where(
+        has_tile_hit,
+        torch.where(tile_hit, tile_ids, tiles).amin(dim=-1),
+        torch.where(tile_mass > 0.0, tile_ids, 0).amax(dim=-1),
+    )
+    prefix = tile_pre[row_ids, win_tile]
+    rem = (target - prefix).clamp(min=0.0)
+
+    win_probs = tiled[row_ids, win_tile]
+    cols = win_tile[:, None] * block + torch.arange(block, device=probs.device)[None, :]
+    col_mask = cols < vocab
+    col_cum = win_probs.cumsum(dim=-1)
+    col_hit = col_mask & (win_probs > 0.0) & (col_cum > rem[:, None])
+    has_col_hit = col_hit.any(dim=-1)
+    token = torch.where(
+        has_col_hit,
+        torch.where(col_hit, cols, vocab).amin(dim=-1),
+        torch.where(col_mask & (win_probs > 0.0), cols, 0).amax(dim=-1),
+    )
+    return token.to(torch.int64)
 
 
 @register_kernel(

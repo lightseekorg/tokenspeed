@@ -85,21 +85,24 @@ def softmax(
 
     output = torch.empty_like(logits, dtype=torch.float32) if out is None else out
     if logits.shape[1] >= _LARGE_VOCAB_TRITON_THRESHOLD:
-        assert (
-            output.is_contiguous()
-            and output.dtype == torch.float32
-            and output.shape == logits.shape
-            and output.device == logits.device
-        ), (
-            f"softmax output must be contiguous fp32 matching {tuple(logits.shape)} "
-            f"on {logits.device}"
-        )
-        if skip_greedy_top_ks is not None:
-            assert (
-                skip_greedy_top_ks.is_contiguous()
-                and skip_greedy_top_ks.dtype == torch.int32
-                and skip_greedy_top_ks.device == logits.device
-            ), "skip_greedy_top_ks must be contiguous int32 on the logits device"
+        if (
+            not output.is_contiguous()
+            or output.dtype != torch.float32
+            or output.shape != logits.shape
+            or output.device != logits.device
+        ):
+            raise ValueError(
+                f"softmax output must be contiguous fp32 matching "
+                f"{tuple(logits.shape)} on {logits.device}"
+            )
+        if skip_greedy_top_ks is not None and (
+            not skip_greedy_top_ks.is_contiguous()
+            or skip_greedy_top_ks.dtype != torch.int32
+            or skip_greedy_top_ks.device != logits.device
+        ):
+            raise ValueError(
+                "skip_greedy_top_ks must be contiguous int32 on the logits device"
+            )
         return triton_large_vocab_softmax(
             logits,
             output,

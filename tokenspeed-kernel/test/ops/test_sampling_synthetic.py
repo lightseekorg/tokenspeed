@@ -267,3 +267,19 @@ def test_synthetic_target_draw_matches_torch_leaf():
     actual = sample_synthetic_targets(probs, lengths, slots, seeds, frontiers)
     expected = torch_synthetic_targets(probs, lengths, slots, seeds, frontiers)
     assert torch.equal(actual, expected)
+
+    # Boundary case where flat vs tiled FP32 prefix reconstruction diverges.
+    boundary = torch.zeros(1, 1, 2050, device="cuda")
+    boundary[0, 0, [0, 2048, 2049]] = torch.tensor(
+        [4194307, 11249847, 18110278], device="cuda", dtype=torch.float32
+    ) / (1 << 25)
+    b_args = (
+        boundary,
+        torch.ones(1, device="cuda", dtype=torch.int32),
+        torch.zeros(1, device="cuda", dtype=torch.int64),
+        torch.tensor([16], device="cuda", dtype=torch.int64),
+        torch.zeros(1, device="cuda", dtype=torch.int32),
+    )
+    assert torch.equal(
+        sample_synthetic_targets(*b_args), torch_synthetic_targets(*b_args)
+    )

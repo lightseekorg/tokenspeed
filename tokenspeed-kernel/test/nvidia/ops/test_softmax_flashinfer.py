@@ -255,17 +255,17 @@ def test_large_vocab_softmax_uses_int64_row_offsets(device: str) -> None:
 def test_large_vocab_softmax_rejects_mismatched_output(device: str) -> None:
     """Large-vocab dispatch validates output shape, contiguity, and dtype."""
     logits = torch.randn(4, 32768, dtype=torch.bfloat16, device=device)
-    with pytest.raises(AssertionError):
+    with pytest.raises(ValueError):
         softmax(
             logits,
             out=torch.empty(4, 16384, dtype=torch.float32, device=device),
         )
-    with pytest.raises(AssertionError):
+    with pytest.raises(ValueError):
         softmax(
             logits,
             out=torch.empty(4, 65536, dtype=torch.float32, device=device)[:, ::2],
         )
-    with pytest.raises(AssertionError):
+    with pytest.raises(ValueError):
         softmax(
             logits,
             out=torch.empty(4, 32768, dtype=torch.bfloat16, device=device),
