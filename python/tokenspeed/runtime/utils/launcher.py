@@ -478,10 +478,10 @@ def prepare_worker_start_context(
     @contextlib.contextmanager
     def start_context(rank_mapping: Mapping):
         # The native host and its new threads inherit the spawning thread's mask
-        # and memory policy; the memory node is resolved before the mask narrows.
+        # and memory policy.
         with (
-            numa_bound_worker_start(rank_mapping.gpu_id),
-            bind_cpu(rank_mapping.gpu_id),
+            bind_cpu(rank_mapping.gpu_id) as numa_node,
+            numa_bound_worker_start(rank_mapping.gpu_id, numa_node),
             configure_subprocess(),
         ):
             yield

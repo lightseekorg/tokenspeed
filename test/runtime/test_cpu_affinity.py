@@ -58,11 +58,17 @@ def nvidia_cpus(monkeypatch):
 
 @pytest.fixture
 def nvidia_launcher(monkeypatch, nvidia_cpus):
-    masks = {0: (0, 1, 4, 5), 1: (2, 3, 6, 7)}
+    # Device d sits on host node d.
+    placements = {
+        0: nvidia_affinity.WorkerPlacement((0, 1, 4, 5), 0),
+        1: nvidia_affinity.WorkerPlacement((2, 3, 6, 7), 1),
+    }
     monkeypatch.setattr(
         nvidia_affinity,
-        "_read_masks",
-        lambda ids, *, stop_requested: {i: masks[i] for i in ids if i in masks},
+        "_read_placements",
+        lambda ids, *, stop_requested: {
+            i: placements[i] for i in ids if i in placements
+        },
     )
     return nvidia_cpus
 
@@ -249,8 +255,8 @@ def test_legacy_opt_out_preserves_pta_binding(monkeypatch, shared):
 
 @pytest.fixture
 def memory_nodes(monkeypatch, nvidia_launcher):
-    """Device d sits on host node d of an NVIDIA host; the memory binds are
-    recorded instead of changing this process's policy."""
+    """An NVIDIA host whose memory binds are recorded instead of changing this
+    process's policy; in the worker, device d sits on host node d."""
     platform = kernel_platform.PlatformInfo(
         vendor="nvidia",
         arch_version=kernel_platform.ArchVersion(9, 1),
@@ -277,24 +283,34 @@ def memory_nodes(monkeypatch, nvidia_launcher):
             nodes.pop()
 
     monkeypatch.setattr(common, "pages_on_node", pages_on_node)
-    return nodes, platform
+    return nodes
 
 
-@pytest.mark.parametrize("mode", ["bound", "off", "restricted", "amd", "libnuma"])
-def test_a_cuda_worker_starts_with_its_memory_on_its_node(
+def _no_driver_query(device_id):
+    raise AssertionError("the launcher queried the CUDA driver")
+
+
+@pytest.mark.parametrize("mode", ["bound", "reordered", "off", "restricted", "libnuma"])
+def test_a_cuda_worker_starts_with_its_memory_on_its_probed_node(
     monkeypatch, nvidia_launcher, memory_nodes, mode
 ):
     """The launcher creates each CUDA worker while this thread holds the
-    device's host-node memory policy beside its CPUs, so the child inherits
-    both; the thread gets its own back afterwards."""
-    nodes, platform = memory_nodes
+    memory policy of the node the placement probe found under the worker's
+    device order, beside its CPUs; it queries no CUDA driver itself."""
+    nodes = memory_nodes
+    monkeypatch.setattr(common, "host_numa_node", _no_driver_query)
+    if mode == "reordered":
+        # The worker's device 1 is the launcher's device 0, on node 0.
+        reordered = {1: nvidia_affinity.WorkerPlacement((0, 1, 4, 5), 0)}
+        monkeypatch.setattr(
+            nvidia_affinity,
+            "_read_placements",
+            lambda ids, *, stop_requested: reordered,
+        )
     if mode == "off":
         monkeypatch.setenv("TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY", "false")
     if mode == "restricted":
         nvidia_launcher.difference_update({7})
-    if mode == "amd":
-        amd = kernel_platform.PlatformInfo(**{**vars(platform), "vendor": "amd"})
-        monkeypatch.setattr(common, "current_platform", lambda: amd)
     if mode == "libnuma":
         monkeypatch.setattr(common, "numa_binding_available", lambda: False)
     start = prepare_worker_start_context("cuda", Mapping(world_size=2), 2, nullcontext)
@@ -302,18 +318,22 @@ def test_a_cuda_worker_starts_with_its_memory_on_its_node(
         bound = list(nodes)
     assert not nodes
     # Without a CPU placement the launcher starts the worker with no start context.
-    expected = {"bound": [1], "off": [], "restricted": [], "amd": [None]}
+    expected = {"bound": [1], "reordered": [0], "off": [], "restricted": []}
     assert bound == expected.get(mode, [None])
 
 
-@pytest.mark.parametrize("started_bound", [True, False])
-def test_a_worker_binds_its_memory_unless_its_launcher_did(
-    nvidia_launcher, memory_nodes, started_bound
+@pytest.mark.parametrize("launcher", ["placed", "unplaced", "musl_taskset"])
+def test_a_worker_binds_its_memory_unless_its_launcher_placed_it(
+    monkeypatch, nvidia_launcher, memory_nodes, launcher
 ):
-    """A worker whose launcher pinned its CPUs keeps the memory policy it
-    inherited; one started unpinned binds its memory itself."""
-    nodes, _ = memory_nodes
-    if started_bound:
+    """A worker whose launcher placed its CPUs keeps the memory policy it
+    inherited; one started unplaced binds its memory itself. musl can report
+    a taskset's CPUs as the online count, so 0-1 must not look unplaced."""
+    nodes = memory_nodes
+    if launcher == "placed":
         nvidia_launcher.intersection_update({2, 3, 6, 7})
+    if launcher == "musl_taskset":
+        nvidia_launcher.intersection_update({0, 1})
+        monkeypatch.setattr(os, "cpu_count", lambda: 2)
     common.maybe_bind_worker_memory(1)
-    assert nodes == ([] if started_bound else [1])
+    assert nodes == ([1] if launcher == "unplaced" else [])

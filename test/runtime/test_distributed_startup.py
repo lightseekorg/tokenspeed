@@ -308,7 +308,7 @@ def test_a_worker_child_starts_bound(monkeypatch) -> None:
         and numa_binding_available()
     ):
         pytest.skip("needs an unconstrained process, a GPU host node and libnuma")
-    with numa_bound_worker_start(0):
+    with numa_bound_worker_start(0, node):
         child = subprocess.run(
             [sys.executable, "-S", "-c", _CHILD_PLACEMENT],
             capture_output=True,

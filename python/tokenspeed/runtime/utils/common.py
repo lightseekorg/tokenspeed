@@ -53,7 +53,7 @@ import torch.distributed
 import torch.distributed as dist
 from starlette.routing import Mount
 from tokenspeed_kernel.host_memory import host_numa_node
-from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.platform import current_platform, worker_cpus_unrestricted
 
 from tokenspeed.runtime.cache.host_allocation import (
     bind_pages_to_node,
@@ -114,18 +114,9 @@ def maybe_inference_mode():
         return torch.no_grad()
 
 
-def _worker_memory_node(device_id: int) -> int | None:
-    """``device_id``'s host NUMA node when its worker binds memory to it: the
-    worker affinity switch is on, the platform is NVIDIA and the launcher's
-    CPUs are unconstrained (e.g., no taskset). Warns when the GPU reports a
-    node this process may not bind to."""
-    from tokenspeed_kernel.worker_affinity import AFFINITY_SWITCH, affinity_enabled
-
-    if not affinity_enabled(AFFINITY_SWITCH) or not current_platform().is_nvidia:
-        return None
-    if os.sched_getaffinity(0) != set(range(os.cpu_count())):
-        return None
-    numa_node = host_numa_node(device_id)
+def _bindable_node(device_id: int, numa_node: int | None) -> int | None:
+    """``numa_node`` if this process may bind memory to it; warns when the
+    device reports a node it may not bind to."""
     if numa_node is None or numa_binding_available():
         return numa_node
     logger.warning(
@@ -136,18 +127,17 @@ def _worker_memory_node(device_id: int) -> int | None:
 
 
 @contextlib.contextmanager
-def numa_bound_worker_start(device_id: int) -> Iterator[None]:
-    """Start ``device_id``'s worker process with its memory already bound.
+def numa_bound_worker_start(device_id: int, numa_node: int | None) -> Iterator[None]:
+    """Start ``device_id``'s worker process with its memory already bound to
+    ``numa_node``, its host node as the launcher's placement probe found it in
+    the worker's own device order (``prepare_worker_cpu_affinity``).
 
-    While the child is created, this thread takes the device's host-node
-    memory policy, and the child inherits it before its first allocation.
-    Bound only in the worker, its imports would place its heap and its
-    libraries' private pages on the launcher's node. The policy is restored
-    afterwards. The launcher pins the child's CPUs alongside
-    (``prepare_worker_cpu_affinity``); enter this first, while its own CPUs
-    are still unconstrained.
+    While the child is created, this thread takes the node's memory policy,
+    and the child inherits it before its first allocation. Bound only in the
+    worker, its imports would place its heap and its libraries' private pages
+    on the launcher's node. The policy is restored afterwards.
     """
-    numa_node = _worker_memory_node(device_id)
+    numa_node = _bindable_node(device_id, numa_node)
     with pages_on_node(numa_node):
         yield
     if numa_node is not None:
@@ -162,11 +152,18 @@ def maybe_bind_worker_memory(device_id: int) -> None:
     to ``device_id``'s host NUMA node (:func:`bind_pages_to_node`), for a
     worker its launcher did not start bound.
 
-    A worker started through :func:`numa_bound_worker_start` already has its
-    CPUs pinned, so this is a no-op there. Also a no-op where
-    :func:`_worker_memory_node` finds no node to bind to.
+    No-op, keeping the inherited policy, unless the worker affinity switch is
+    on, the platform is NVIDIA and this thread may run on every online CPU
+    (``worker_cpus_unrestricted``): a worker its launcher placed already has
+    its CPUs constrained.
     """
-    numa_node = _worker_memory_node(device_id)
+    from tokenspeed_kernel.worker_affinity import AFFINITY_SWITCH, affinity_enabled
+
+    if not affinity_enabled(AFFINITY_SWITCH) or not current_platform().is_nvidia:
+        return
+    if not worker_cpus_unrestricted():
+        return
+    numa_node = _bindable_node(device_id, host_numa_node(device_id))
     if numa_node is None:
         return
     bind_pages_to_node(numa_node)

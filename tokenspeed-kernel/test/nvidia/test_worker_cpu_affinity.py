@@ -44,8 +44,11 @@ def test_worker_exec_inherits_each_mask_and_launcher_restores(monkeypatch):
     first, second = sorted(original)[:2]
     monkeypatch.setattr(
         affinity,
-        "_read_masks",
-        lambda ids, *, stop_requested: {2: (first,), 4: (second,)},
+        "_read_placements",
+        lambda ids, *, stop_requested: {
+            2: affinity.WorkerPlacement((first,), 0),
+            4: affinity.WorkerPlacement((second,), 1),
+        },
     )
     bind = affinity.prepare_nvidia_worker_affinity((2, 4))
     code = """
@@ -56,10 +59,11 @@ thread.start()
 thread.join()
 print(json.dumps(cpus))
 """
-    for device, cpu in ((4, second), (2, first)):
-        with bind(device):
+    for device, cpu, node in ((4, second, 1), (2, first, 0)):
+        with bind(device) as numa_node:
             observed = subprocess.check_output([sys.executable, "-c", code], text=True)
         assert json.loads(observed) == [[cpu], [cpu]]
+        assert numa_node == node
         assert os.sched_getaffinity(0) == original
     with pytest.raises(FileNotFoundError):
         with bind(2):
@@ -120,9 +124,9 @@ def test_nvml_masks_follow_cuda_pci_identity(monkeypatch):
 def test_empty_visibility_does_not_initialize_launcher_cuda():
     code = """
 import torch
-from tokenspeed_kernel._nvidia_worker_affinity import _read_masks
+from tokenspeed_kernel._nvidia_worker_affinity import _read_placements
 assert not torch.cuda.is_initialized()
-assert _read_masks((0,)) == {}
+assert _read_placements((0,)) == {}
 assert not torch.cuda.is_initialized()
 """
     subprocess.run(
@@ -131,3 +135,26 @@ assert not torch.cuda.is_initialized()
         timeout=90,
         env={**os.environ, "CUDA_VISIBLE_DEVICES": ""},
     )
+
+
+def test_the_probe_reports_each_device_node_in_the_worker_device_order(tmp_path):
+    """The probe enumerates devices under the worker's visibility, so a
+    reordered CUDA_VISIBLE_DEVICES reorders the nodes with the CPU masks."""
+    import torch
+
+    if torch.cuda.device_count() < 2:
+        pytest.skip("Requires two visible GPUs")
+
+    def probe(visible):
+        out = tmp_path / f"{visible}.json"
+        subprocess.run(
+            [sys.executable, "-m", affinity.__name__, str(out), "0", "1"],
+            check=True,
+            timeout=90,
+            env={**os.environ, "CUDA_VISIBLE_DEVICES": visible},
+        )
+        return json.loads(out.read_text())
+
+    forward, reverse = probe("0,1"), probe("1,0")
+    assert reverse["nodes"] == forward["nodes"][::-1]
+    assert reverse["cpus"] == forward["cpus"][::-1]
