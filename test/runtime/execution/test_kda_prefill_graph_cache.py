@@ -1522,6 +1522,7 @@ def kimi_host_cache():
         max_num_seqs=1,
         data_parallel_size=1,
         prefill_graph_capture_batch_sizes=None,
+        prefill_graph_ordinary_only=False,
     )
     owner.input_buffers = SimpleNamespace(
         input_ids_buf=torch.ones(_BUCKET, dtype=torch.int64)
