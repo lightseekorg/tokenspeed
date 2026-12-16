@@ -171,6 +171,28 @@ misaligned output; older peers can omit the frame only for ordinary requests.
 
 ## Request identity and submission failures
 
+### Local image payloads
+
+A Linux scheduler without pipeline parallelism advertises `image_shm_claim`.
+A frontend sharing its POSIX shared memory mount can send an image as a
+`feature_shm` handle under the reserved `tsimg_v1_` prefix. The sender owns
+that name through the request attempt. Completion of a ZMQ send alone gives
+no guarantee the engine has opened the file.
+
+Before relaying the round, the frontend rank takes a second link for each
+such image and relays the engine names. If the sender cancelled first, the
+whole replica sees the same refusal. Other SHM handles keep their existing
+ownership. Until admission, the links belong to the message's position in
+the round, so a duplicate id cannot reclaim another Add's images. A refused
+request or a discarded admission releases all claims.
+
+An admitted request carries its claim through the forward queue. Once
+the attention group has opened the segments, the data plane's existing
+multimodal consume and release operations own cleanup. Separate pipeline
+groups lack this common attachment point. They keep the ordinary wire payload.
+
+### Request ids
+
 The wire identifies a request and its output stream by `rid` alone. A new
 request, including a retry after abort, should use a fresh id. Before ingress
 can publish a refusal or register data-plane state, the loop discards repeated

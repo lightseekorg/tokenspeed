@@ -1283,17 +1283,13 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         let mut released: Vec<String> = Vec::new();
 
         let (inputs, reports) = self.relay(source)?;
-        let RoundInputs {
-            mut stop,
-            messages,
-            decisions,
-        } = inputs;
+        let mut stop = inputs.stop;
         let mut relayed_next_inputs = None;
         let mut busy = self.agree_replay_retirements(reports.replay_completed);
         // First at the head: the holder's changes since the last round, as
         // its replica agreed on them, then the landings' progress.
         busy |= self.peer_round(&reports.peer_reports)?;
-        busy |= self.process_inputs(messages, decisions, &mut outputs, &mut released)?;
+        busy |= self.process_inputs(inputs, &mut outputs, &mut released)?;
         // A reload past its timeout expires on every replica member in the same round.
         if self.controls.reload_pending() {
             let timed_out = self.controls.reload_timed_out(Instant::now());
@@ -1450,15 +1446,14 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
 
     fn process_inputs(
         &mut self,
-        messages: Vec<EngineRequest>,
-        decisions: Vec<ts_pd::readiness::Decision>,
+        inputs: RoundInputs,
         outputs: &mut Vec<StreamedOutput>,
         released: &mut Vec<String>,
     ) -> Result<bool, LoopError> {
-        let mut busy = !messages.is_empty() || !decisions.is_empty();
-        self.admit(messages, outputs, released)?;
+        let mut busy = !inputs.messages.is_empty() || !inputs.decisions.is_empty();
+        self.admit(inputs.messages, inputs.claims, outputs, released)?;
         self.apply_pause_transitions(outputs, released)?;
-        busy |= self.promote_embeddings(decisions, outputs, released)?;
+        busy |= self.promote_embeddings(inputs.decisions, outputs, released)?;
         // A grammar or embedding can become ready without new input.
         // Report the resulting load change before the next heartbeat.
         busy |= self.drain_grammar_queue(outputs, released)?;
@@ -1561,8 +1556,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         let (inputs, reports) = self.relay(InputSource::Relayed(inputs))?;
         let mut busy = self.agree_replay_retirements(reports.replay_completed);
         busy |= self.peer_round(&reports.peer_reports)?;
-        let inputs_changed =
-            self.process_inputs(inputs.messages, inputs.decisions, outputs, released)?;
+        let inputs_changed = self.process_inputs(inputs, outputs, released)?;
         busy |= self.advance_head_feedback(&reports.storage_reports, true)?;
         let mut progress = self.prepare_provisional_lookups(inputs_changed)?;
         progress.busy |= busy || inputs_changed;
@@ -4355,11 +4349,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             .as_mut()
             .map(|gate| gate.decisions())
             .unwrap_or_default();
-        RoundInputs {
-            stop,
-            messages,
-            decisions,
-        }
+        RoundInputs::local(stop, messages, decisions)
     }
 
     /// Sample reports after any preceding release. Fresh frontend inputs
@@ -5100,6 +5090,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
     fn admit(
         &mut self,
         received: Vec<EngineRequest>,
+        mut claims: crate::image_shm::Claims,
         outputs: &mut Vec<StreamedOutput>,
         released: &mut Vec<String>,
     ) -> Result<(), LoopError> {
@@ -5108,7 +5099,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         let mut room_leases = Vec::new();
         let mut seen = HashSet::new();
         let mut staged_this_round = 0;
-        for message in received {
+        for (index, message) in received.into_iter().enumerate() {
             let staged_bytes = match &message {
                 EngineRequest::Add(request)
                     if self.epd_gate.is_some()
@@ -5183,6 +5174,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                     }
                     match ingress::admit(*request, &self.config.limits) {
                         Some(Admitted::Run(mut admission)) => {
+                            admission.image_shm = claims.remove(&index);
                             if self.scheduler.request_token_size(&admission.rid) >= 0 {
                                 // Final output precedes scheduler retirement.
                                 // No old output state remains, so this refusal
