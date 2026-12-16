@@ -389,7 +389,13 @@ def test_owner_aligned_ep_accepts_aggregated_decode(tmp_path, world, ep):
         ]
     )
     assert args.mapping.uses_shared_expert_decode_ep
+    args.mapping.rank = world - 1
     assert args.mapping.requires_forward_coordination
+    assert dp_coordination_ranks(
+        args.mapping,
+        requires_forward_coordination=args.mapping.requires_forward_coordination,
+        shared_l3=False,
+    ) == tuple(range(world))
     assert not args.enforce_eager
 
 

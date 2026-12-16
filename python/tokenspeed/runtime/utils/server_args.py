@@ -6588,9 +6588,10 @@ class ServerArgs:
             type=int,
             default=ServerArgs.moe_weight_sharing_size,
             help="Share immutable expert weights across this many workers (DWDP). "
-            "Omission keeps resident weights. Local execution requires prefill, "
-            "TP1/EP1 compute, and disabled model CUDA graphs. On Ascend, supported "
-            "adapters can combine DWDP prefill and EP decode with "
+            "Omission keeps resident weights. Local DWDP prefill uses TP1/EP1. "
+            "On CUDA, expert-only sharing supports eager execution or breakable "
+            "prefill graphs. On Ascend, supported adapters can combine DWDP "
+            "prefill and EP decode with "
             "--disaggregation-mode null, MoE TP1, and --ep-size equal to the "
             "sharing size.",
         )
