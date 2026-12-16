@@ -44,7 +44,8 @@ the activations' dtype after the LDS layout change, and scaled once on the
 FP32 sums. Its ``BLOCK_M`` covers up to 128 rows (the K step shrinks to keep
 the activation tile in registers); it measured faster than the 16-bit GEMVs
 at 8-32 rows on the draft's MLP and LM-head shapes, so selection takes it
-there only.
+there, and through 128 rows on shapes with wide tiles, where it beats 32-row
+chunks and several programs can split the rows of one weight slice.
 
 ``gluon_gated_norm_gemv_a16w16_gfx950`` runs the 16-bit MFMA tile on
 ``rmsnorm_gated_sigmoid``'s output computed in its prologue: with heads as
@@ -82,6 +83,7 @@ __all__ = [
     "gluon_gemv_a16w16_gfx950",
     "gluon_gemv_a16w8_gfx950",
     "gluon_rmsnorm_gemv_a16w16_gfx950",
+    "has_wide_gemv_a16w8_gfx950",
     "launch_gluon_gated_norm_gemv_a16w16_gfx950",
     "launch_gluon_gemv_a16w16_gfx950",
     "launch_gluon_gemv_a16w8_gfx950",
@@ -182,10 +184,17 @@ _A16W8_WIDE_BLOCK_N = 64
 _A16W8_TILE_BYTES_PER_LANE = 128
 # (N, K) -> {row bucket (_a16w8_row_bucket): (output columns a program,
 # BLOCK_K)} measured faster than the rule of _a16w8_config in cold-weight
-# graph-replay sweeps on MI355X (rows 8-64, BLOCK_K 64-512, 4 or 8 waves).
+# graph-replay sweeps on MI355X (rows 8-64, BLOCK_K 64-512, 4 or 8 waves;
+# the Qwen3.8-27B entries on MI350X).
 # A 128-wide K step keeps two iterations in flight with registers to spare,
-# and 16-64 columns a program spread the weight over 2-4 programs a CU.
+# and 16-64 columns a program spread the weight over 1-4 programs a CU.
 _A16W8_TILES: dict[tuple[int, int], dict[int, tuple[int, int]]] = {
+    # Qwen3.8-27B DFlash2 TP1 gate/up, down and attention output: 6-14%
+    # faster than the rule at 5-16 rows on MI350X, gate/up also 7-21% at
+    # 17-32.
+    (16384, 5120): {8: (32, 128), 16: (64, 128), 32: (64, 128)},
+    (5120, 8192): {8: (20, 128), 16: (20, 128)},
+    (5120, 5120): {8: (20, 128), 16: (20, 128)},
     # Qwen3.8-Flash-Next TP1 GDN in_proj (q, k, v, z, b, a); faster than the
     # rule at decode rows.
     (16480, 2560): {
@@ -222,6 +231,20 @@ _A16W8_TILES: dict[tuple[int, int], dict[int, tuple[int, int]]] = {
 }
 # Rows the measured tiles cover (the largest bucket of _A16W8_TILES).
 _A16W8_TILES_MAX_M = 32
+
+# For 33-64 / 65-128 rows these (BLOCK_M, BLOCK_N, BLOCK_K) tiles beat
+# separate 32-row launches in cold-weight graph replay on MI350X, though some
+# take twice the activation bytes a lane of the rule above. At 5120 outputs a
+# full 128-row tile leaves too few programs to fill the device. Every entry
+# covers both buckets with a power-of-2 BLOCK_N of at least 16, and BLOCK_M is
+# the bucket or at most half of it, so all row counts of a bucket share one
+# binary.
+_A16W8_WIDE_TILES: dict[tuple[int, int], dict[int, tuple[int, int, int]]] = {
+    (16384, 5120): {64: (64, 64, 128), 128: (128, 64, 64)},
+    (5120, 8192): {64: (64, 32, 128), 128: (32, 32, 128)},
+    (5120, 5120): {64: (64, 32, 128), 128: (32, 32, 128)},
+}
+
 # (N, K) -> most rows at which this GEMV (16-bit activations) measured faster
 # than the per-token FP8 W8A8 GEMM it stands in for under ``mm(quant="fp8")``
 # (the token quantizer plus the skinny FP8 GEMM where it has a config, else
@@ -652,13 +675,25 @@ def gluon_gemv_a16w8_gfx950(
     BLOCK_M: gl.constexpr,
     BLOCK_N: gl.constexpr,
     BLOCK_K: gl.constexpr,
+    TILED_M: gl.constexpr,
 ):
-    """Output columns ``[pid * rows, (pid + 1) * rows)`` of every row of
-    ``y = (x @ w.T) * s``: the MFMA tile with E4M3 weights ``w`` ``[N, K]``
-    and one FP32 scale per output column in ``s``. ``BLOCK_M`` (16 to 128)
-    covers every row of ``x``, so each weight byte is read once."""
+    """An MFMA tile of ``y = (x @ w.T) * s`` with E4M3 weights ``w`` ``[N, K]``
+    and one FP32 scale per output column in ``s``. Program ``j`` computes
+    output columns ``[j * rows, (j + 1) * rows)`` of every row of ``x``.
+    With ``TILED_M`` the grid is (row tiles, column tiles): program
+    ``(i, j)`` computes rows ``[i * BLOCK_M, (i + 1) * BLOCK_M)`` of column
+    tile ``j``."""
+    tile = gl.program_id(0)
+    if TILED_M:
+        # Adjacent programs consume the same weight columns. Advance the
+        # row bases, leaving the last tile's mask to the common MFMA loop.
+        first = tile * BLOCK_M
+        x_ptr = x_ptr + first.to(gl.int64) * stride_xm
+        y_ptr = y_ptr + first.to(gl.int64) * stride_ym
+        M = M - first
+        tile = gl.program_id(1)
     _mfma_tile(
-        gl.program_id(0),
+        tile,
         x_ptr,
         w_ptr,
         s_ptr,
@@ -1068,6 +1103,9 @@ def _a16w8_config(m: int, n: int, k: int, cus: int) -> tuple[int, int, int, int,
     """``(rows, BLOCK_M, BLOCK_N, BLOCK_K, num_warps)`` of the FP8-weight
     GEMV with ``m`` rows and ``n`` outputs on ``cus`` CUs."""
     block_m = max(triton.next_power_of_2(m), _MFMA_BLOCK_M)
+    if m > _A16W8_TILES_MAX_M and (n, k) in _A16W8_WIDE_TILES:
+        block_m, block_n, block_k = _A16W8_WIDE_TILES[n, k][block_m]
+        return block_n, block_m, block_n, block_k, NUM_WARPS
     num_warps = _MFMA_LONG_K_WARPS if k >= _MFMA_LONG_K else NUM_WARPS
     tile = (
         _A16W8_TILES.get((n, k), {}).get(_a16w8_row_bucket(m))
@@ -1089,6 +1127,11 @@ def _a16w8_config(m: int, n: int, k: int, cus: int) -> tuple[int, int, int, int,
     lane_bytes = _A16W8_TILE_BYTES_PER_LANE * _WAVE
     block_k = min(lane_bytes // (2 * block_m), lane_bytes // block_n)
     return rows, block_m, block_n, block_k, num_warps
+
+
+def has_wide_gemv_a16w8_gfx950(n: int, k: int) -> bool:
+    """Whether an ``[n, k]`` FP8 weight has measured tiles beyond 32 rows."""
+    return (n, k) in _A16W8_WIDE_TILES
 
 
 def prefers_gluon_gemv_a16w8_gfx950(m: int, n: int, k: int) -> bool:
@@ -1340,7 +1383,10 @@ def launch_gluon_gemv_a16w8_gfx950(
         raise ValueError(f"FP8-weight GEMV does not support M={m}, N={n}, K={k}")
     cus = torch.cuda.get_device_properties(x.device).multi_processor_count
     rows, block_m, block_n, block_k, num_warps = _a16w8_config(m, n, k, cus)
-    gluon_gemv_a16w8_gfx950[(triton.cdiv(n, rows),)](
+    grid = (triton.cdiv(n, rows),)
+    if m > block_m:
+        grid = (triton.cdiv(m, block_m), *grid)
+    gluon_gemv_a16w8_gfx950[grid](
         x,
         weight,
         weight_scale,
@@ -1354,6 +1400,7 @@ def launch_gluon_gemv_a16w8_gfx950(
         BLOCK_M=block_m,
         BLOCK_N=block_n,
         BLOCK_K=block_k,
+        TILED_M=m > block_m,
         num_warps=num_warps,
     )
     return out
@@ -1424,7 +1471,7 @@ def warm_gluon_gemv_a16w8_gfx950(
     """Compile the FP8-weight GEMV for every row bucket up to ``max_m`` rows of
     an ``[n, k]`` weight, once per shape, so no row count compiles in a graph
     capture or while serving. Each bucket's tile is a different binary when
-    the shape has measured tiles (``_A16W8_TILES``).
+    the shape has measured tiles (``_A16W8_TILES``, ``_A16W8_WIDE_TILES``).
 
     Args:
         n: Output columns of the weight.
@@ -1463,6 +1510,7 @@ def warm_gluon_gemv_a16w8_gfx950(
             BLOCK_M=block_m,
             BLOCK_N=block_n,
             BLOCK_K=block_k,
+            TILED_M=m > block_m,
             num_warps=num_warps,
         )
         if m == max_m:
