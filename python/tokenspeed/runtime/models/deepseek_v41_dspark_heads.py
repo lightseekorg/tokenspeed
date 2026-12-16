@@ -285,8 +285,12 @@ def sample_dspark_block_sampled(
     workspace: DsparkSampledWorkspace,
     vocab_size: int,
     output: torch.Tensor,
+    *,
+    mutate_base_logits: bool,
 ) -> torch.Tensor:
-    """Sample a block of DSpark proposals and record normalized draft laws in ``draft_probs``.
+    """Sample a block of DSpark proposals and record their draft laws.
+
+    The normalized law of every step lands in ``draft_probs``.
 
     Args:
         local_base_logits: ``[rows, block, local_vocab]`` FP32 base logits on rank.
@@ -299,6 +303,9 @@ def sample_dspark_block_sampled(
         workspace: Static sampled workspace from :func:`dspark_sampled_workspace`.
         vocab_size: Real vocabulary width clipped from ``local_base_logits``.
         output: ``[rows, block]`` int32 destination filled in place.
+        mutate_base_logits: Whether each step may overwrite its columns of
+            ``local_base_logits`` with the biased logits, which saves a full
+            pass per step (see ``dspark_markov_softmax``).
 
     Returns:
         ``output``, filled in place.
@@ -329,6 +336,7 @@ def sample_dspark_block_sampled(
             prepare_step_inputs=(step == 0),
             write_slots=write_slots,
             draft_probs=draft_probs,
+            mutate_base_logits=mutate_base_logits,
         )
         renorm = partial(
             workspace.renorm_probs,

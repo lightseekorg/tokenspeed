@@ -874,6 +874,7 @@ def dspark_markov_softmax(
     prepare_step_inputs: bool,
     write_slots: _torch.Tensor,
     draft_probs: _torch.Tensor,
+    mutate_base_logits: bool,
 ) -> _torch.Tensor:
     """Compute normalized probabilities for one sampled DSpark Markov step.
 
@@ -896,6 +897,11 @@ def dspark_markov_softmax(
         write_slots: ``[rows]`` rows of ``draft_probs`` this step records.
         draft_probs: ``[pool_rows, width, >= vocab_size]`` verifier proposal
             table; written here only under ``workspace.record_uncut_rows``.
+        mutate_base_logits: Whether ``base_logits[:, step, :vocab_size]`` may
+            be overwritten with the step's biased logits. FP32 base logits
+            with BF16/FP16 Markov weights on CUDA then take the bias in the
+            projection GEMM's epilogue, which saves a full read and write of
+            the step's logits; other inputs leave ``base_logits`` unchanged.
 
     Returns:
         Normalized ``[rows, vocab_size]`` FP32 probabilities inside
@@ -926,6 +932,7 @@ def dspark_markov_softmax(
         prepare_step_inputs=prepare_step_inputs,
         write_slots=write_slots,
         draft_probs=draft_probs,
+        mutate_base_logits=mutate_base_logits,
     )
 
 
