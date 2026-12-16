@@ -22,6 +22,10 @@
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel.ops.sampling.triton._pdl import (
+    pdl_launch_options,
+    wait_for_predecessor,
+)
 from tokenspeed_kernel.platform import CapabilityRequirement
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
@@ -49,7 +53,9 @@ def _greedy_one_hot(
     out_stride,
     vocab_size: tl.constexpr,
     block_size: tl.constexpr,
+    enable_pdl: tl.constexpr,
 ):
+    wait_for_predecessor(enable_pdl)
     row = tl.program_id(0)
     if tl.load(top_ks + row) != 1:
         return
@@ -107,6 +113,7 @@ def triton_greedy_one_hot(
     rows, vocab = logits.shape
     if rows == 0:
         return
+    enable_pdl, launch_options = pdl_launch_options()
     _greedy_one_hot[(rows,)](
         logits,
         top_ks,
@@ -115,4 +122,6 @@ def triton_greedy_one_hot(
         out.stride(0),
         vocab_size=vocab,
         block_size=min(_MAX_BLOCK_SIZE, triton.next_power_of_2(vocab)),
+        enable_pdl=enable_pdl,
+        **launch_options,
     )
