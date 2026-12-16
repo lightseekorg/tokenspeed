@@ -87,6 +87,10 @@ std::optional<std::int32_t> Scheduler::PrefillContext::WholePromptTokens(Request
     return scheduler_.wholePromptTokens(request, resident_holder, has_state_group);
 }
 
+bool Scheduler::PrefillContext::HasFirstChunkCapacity() const {
+    return scheduler_.hasDeviceCapacityForAnyFirstChunk();
+}
+
 PrefillAdmission Scheduler::PrefillContext::Admit(const PrefillAllocation& allocation) {
     if (!containsCandidate(allocation.candidate)) {
         throw std::invalid_argument("prefill allocation must name a round candidate");

@@ -195,20 +195,34 @@ std::vector<GroupDemand> makeFirstChunkDemands(const CacheCoordinator& coordinat
 // retry planner pass.
 class ScopedPeerRetainedInputRelease {
 public:
-    ScopedPeerRetainedInputRelease(const CacheCoordinator& coordinator,
-                                   std::span<const std::unique_ptr<Request>> requests, const Request* exclude)
-        : coordinator_{coordinator} {
-        for (const std::unique_ptr<Request>& candidate : requests) {
-            if (candidate.get() == exclude || !candidate->HoldsPages()) {
+    ScopedPeerRetainedInputRelease(const CacheCoordinator& coordinator, LiveRegistry<Request>& holders,
+                                   const Request* exclude)
+        : coordinator_{coordinator}, holders_{holders} {
+        const std::size_t excluded_count =
+            exclude != nullptr && exclude->HoldsPages() &&
+                    exclude->CacheProgress().retained_input_checkpoint.HasDeviceRegistration()
+                ? std::size_t{1}
+                : std::size_t{0};
+        if (holders_.Size() <= excluded_count) {
+            return;
+        }
+        const std::vector<Request*> snapshot = holders_.Snapshot();
+        // Reserve full restoration capacity before releasing peer holds so
+        // ~ScopedPeerRetainedInputRelease re-registers without allocating.
+        holders_.Reserve(snapshot.size());
+        entries_.reserve(snapshot.size());
+        for (Request* candidate : snapshot) {
+            if (candidate == exclude) {
                 continue;
             }
-            std::vector<CacheBlockRef>& hold = candidate->CacheProgressRef().retained_input_checkpoint;
+            _assert(candidate->HoldsPages(), "a registered retained input-checkpoint holder must hold pages");
+            fsm::RetainedInputHold& hold = candidate->CacheProgressRef().retained_input_checkpoint;
             if (hold.empty()) {
                 continue;
             }
             std::vector<CacheKey> device_keys;
             std::size_t host_count = 0;
-            for (const CacheBlockRef& block : hold) {
+            for (const CacheBlockRef& block : hold.Blocks()) {
                 if (!coordinator_.IsDeviceBlock(block)) {
                     if (block) {
                         ++host_count;
@@ -226,15 +240,16 @@ public:
             // ~ScopedPeerRetainedInputRelease restores without allocating.
             std::vector<CacheBlockRef> blocks;
             blocks.reserve(device_keys.size() + host_count);
-            for (CacheBlockRef& block : hold) {
+            std::vector<CacheBlockRef> taken = hold.TakeBlocks();
+            for (CacheBlockRef& block : taken) {
                 if (block && !coordinator_.IsDeviceBlock(block)) {
                     blocks.push_back(std::move(block));
                 }
             }
-            hold.clear();
+            taken.clear();
             any_released_ = true;
             entries_.push_back(Entry{
-                .request = candidate.get(),
+                .request = candidate,
                 .device_keys = std::move(device_keys),
                 .blocks = std::move(blocks),
             });
@@ -259,7 +274,8 @@ public:
                 entry.blocks.push_back(std::move(ref));
             }
             if (all_survived) {
-                entry.request->CacheProgressRef().retained_input_checkpoint = std::move(entry.blocks);
+                entry.request->CacheProgressRef().retained_input_checkpoint =
+                    fsm::RetainedInputHold{std::move(entry.blocks), holders_.RegisterReservedNoExcept(entry.request)};
             } else {
                 entry.blocks.clear();
             }
@@ -278,6 +294,7 @@ private:
     };
 
     const CacheCoordinator& coordinator_;
+    LiveRegistry<Request>& holders_;
     std::vector<Entry> entries_;
     bool any_released_{false};
 };
@@ -594,7 +611,7 @@ std::optional<AdmissionResult> Scheduler::admitWithKvEventTracking(ExecutionPlan
     if (!admission && !cache_progress.retained_input_checkpoint.empty()) {
         // Keeping an input for a later turn is optional. It must not stop
         // this request from obtaining the blocks its next forward needs.
-        cache_progress.retained_input_checkpoint.clear();
+        cache_progress.retained_input_checkpoint.Clear();
         feedback.admission_failed = false;
         admission = attempt();
     }
@@ -610,7 +627,7 @@ std::optional<AdmissionResult> Scheduler::admitOptionalRotation(ExecutionPlan& p
             admitWithKvEventTracking(plan, ignored_feedback, request, demands, progress, copy_in_point)) {
         return admission;
     }
-    ScopedPeerRetainedInputRelease peer_holds{coordinator_, requests_, &request};
+    ScopedPeerRetainedInputRelease peer_holds{coordinator_, device_retained_input_holders_, &request};
     if (!peer_holds.AnyReleased()) {
         return std::nullopt;
     }
@@ -629,7 +646,7 @@ std::optional<AdmissionResult> Scheduler::admitStep(ExecutionPlan& plan, Admissi
     // admission failure or a retraction; holds not evicted by the retry are
     // restored on scope exit.
     {
-        ScopedPeerRetainedInputRelease peer_holds{coordinator_, requests_, &request};
+        ScopedPeerRetainedInputRelease peer_holds{coordinator_, device_retained_input_holders_, &request};
         if (peer_holds.AnyReleased()) {
             feedback.admission_failed = false;
             if (std::optional<AdmissionResult> admission =
@@ -837,7 +854,7 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
     std::vector<BlockTable> tables(static_cast<std::size_t>(coordinator_.NumGroups()));
     // Whether another request holds pages. Alone, the request asks for what
     // max_single_request_tokens counts and waits for no release (below).
-    const bool others_hold_pages = OthersHoldPages(requests_, *request);
+    const bool others_hold_pages = OthersHoldPages(page_holders_, *request);
     // The in-forward State checkpoint, when this chunk spans its boundary.
     const std::int32_t state_checkpoint =
         source == fsm::PrefillSource::kLocal
@@ -908,7 +925,8 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
         };
         admission = admit_with_probe();
         if (!admission) {
-            ScopedPeerRetainedInputRelease peer_holds{coordinator_, requests_, /*exclude=*/nullptr};
+            ScopedPeerRetainedInputRelease peer_holds{coordinator_, device_retained_input_holders_,
+                                                      /*exclude=*/nullptr};
             if (peer_holds.AnyReleased()) {
                 admission = admit_with_probe();
             }
@@ -1051,8 +1069,8 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
         cache_progress.state_checkpoint_blocks = std::move(admission->state_checkpoint_blocks);
     }
     if (state_checkpoint > 0 && hit_tokens >= state_checkpoint) {
-        cache_progress.retained_input_checkpoint =
-            coordinator_.RetainInputCheckpoint(cache_progress.prefix_hashes, state_checkpoint);
+        cache_progress.retained_input_checkpoint = makeRetainedInputHold(
+            *request, coordinator_.RetainInputCheckpoint(cache_progress.prefix_hashes, state_checkpoint));
     }
     return FirstChunkOutcome{.state_prefix_cached = admission->state_prefix_cached,
                              .event = fsm::SchedulePrefillFirstChunkEvent{
@@ -1069,6 +1087,7 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
                                  // The P role holds a completed prompt until its result lands: the
                                  // remote decode that hands it off carries the bootstrap token.
                                  config_.role == Role::kP,
+                                 page_holders_.Register(request),
                              }};
 }
 
@@ -1227,8 +1246,8 @@ std::optional<fsm::SchedulePrefillEvent> Scheduler::schedulePrefill(
         cache_progress.state_checkpoint_blocks = std::move(admission->state_checkpoint_blocks);
     }
     if (state_checkpoint > 0 && published_state_checkpoint) {
-        cache_progress.retained_input_checkpoint =
-            coordinator_.RetainInputCheckpoint(cache_progress.prefix_hashes, state_checkpoint);
+        cache_progress.retained_input_checkpoint = makeRetainedInputHold(
+            *request, coordinator_.RetainInputCheckpoint(cache_progress.prefix_hashes, state_checkpoint));
     }
     return fsm::SchedulePrefillEvent{prefill_tokens, decode_reserve, config_.role == Role::kP};
 }
@@ -1390,8 +1409,8 @@ std::optional<fsm::ScheduleDecodeEvent> Scheduler::scheduleDecode(ExecutionPlan&
         const std::int32_t checkpoint =
             inForwardStateCheckpoint(checkpoints_.production, config_, coordinator_, request->PrefillSize());
         if (checkpoint > 0) {
-            cache_progress.retained_input_checkpoint =
-                coordinator_.RetainInputCheckpoint(cache_progress.prefix_hashes, checkpoint);
+            cache_progress.retained_input_checkpoint = makeRetainedInputHold(
+                *request, coordinator_.RetainInputCheckpoint(cache_progress.prefix_hashes, checkpoint));
         }
     }
     return fsm::ScheduleDecodeEvent{config_.decode_input_tokens, std::move(decode_slot)};
@@ -1588,7 +1607,7 @@ Scheduler::VictimChoice Scheduler::chooseVictim(std::span<Request* const> candid
 // would publish pages that were never computed). Device-only: the pages reach
 // Host through the image's L2 leg.
 void Scheduler::publishCompletedPrefix(Request& victim, const StateCommitPages& live_state) {
-    fsm::CacheProgress cache_progress = victim.CacheProgress();
+    fsm::CacheProgress& cache_progress = victim.CacheProgressRef();
     const std::int32_t num_computed_tokens = victim.NumComputedTokens();
     // Even without SchedulerConfig::PublishesCompletedPages: with a Host cache
     // the image's L2 leg is built from this publication. A request that
@@ -1617,8 +1636,7 @@ void Scheduler::publishCompletedPrefix(Request& victim, const StateCommitPages& 
     // A suspended request holds no Device block: the index keeps the
     // in-forward State checkpoint this publication may have just published.
     cache_progress.published_state_checkpoint_blocks.clear();
-    cache_progress.retained_input_checkpoint.clear();
-    victim.CacheProgressRef() = std::move(cache_progress);
+    cache_progress.retained_input_checkpoint.Clear();
 }
 
 namespace {
@@ -1695,7 +1713,7 @@ std::optional<ImageShortfall> Scheduler::imageShortfall(const Request& request) 
     // publication can then refuse the image.
     // Nothing is mutated: a candidate that does not fit is left as it was,
     // and so is the Host.
-    fsm::CacheProgress cache_progress = request.CacheProgress();
+    fsm::CacheProgress cache_progress = request.CacheProgress().CloneForProjection();
     const std::int32_t num_computed_tokens = request.NumComputedTokens();
     const RequestProgress progress =
         AdvanceRequestProgress(request, cache_progress, num_computed_tokens, coordinator_.PrefixGranularity(),
@@ -2246,7 +2264,7 @@ bool Scheduler::scheduleRestore(AdmissionFeedback& feedback, PlanBuild& build, R
     std::optional<AdmissionResult> result =
         coordinator_.Restore(retracted->image, demands, copy_in_point, retracted->cache_progress.access_epoch);
     if (!result) {
-        ScopedPeerRetainedInputRelease peer_holds{coordinator_, requests_, /*exclude=*/nullptr};
+        ScopedPeerRetainedInputRelease peer_holds{coordinator_, device_retained_input_holders_, /*exclude=*/nullptr};
         if (peer_holds.AnyReleased()) {
             result =
                 coordinator_.Restore(retracted->image, demands, copy_in_point, retracted->cache_progress.access_epoch);
@@ -2280,8 +2298,8 @@ bool Scheduler::scheduleRestore(AdmissionFeedback& feedback, PlanBuild& build, R
     op.telemetry.computed_tokens = retracted->computed_tokens;
     op.telemetry.prompt_tokens = request->PrefillSize();
     const std::uint32_t restore_op = op.op_id;
-    request->Apply(
-        fsm::ScheduleRestoreEvent{&coordinator_, std::move(tables), std::move(result->copy_in_blocks), restore_op});
+    request->Apply(fsm::ScheduleRestoreEvent{&coordinator_, std::move(tables), std::move(result->copy_in_blocks),
+                                             restore_op, page_holders_.Register(request)});
     if (cache_event_sink_) {
         cache_event_sink_->OnRestoreScheduled(op);
     }
@@ -2343,6 +2361,20 @@ bool Scheduler::prefillAllowed(const Request& request, const PlanBuild& build) c
     return config_.role != Role::kFused ||
            (build.options.allow_prefill &&
             (request.Is<fsm::Prefilling>() || !build.options.apply_prefill_watermark || belowPrefillWatermark()));
+}
+
+bool Scheduler::hasDeviceCapacityForAnyFirstChunk() const {
+    if (page_holders_.Empty() || !device_retained_input_holders_.Empty()) {
+        return true;
+    }
+    return coordinator_.HasDeviceCapacityForAnyFirstChunk();
+}
+
+fsm::RetainedInputHold Scheduler::makeRetainedInputHold(Request& request, std::vector<CacheBlockRef> blocks) {
+    const bool has_device_block =
+        std::ranges::any_of(blocks, [this](const CacheBlockRef& block) { return coordinator_.IsDeviceBlock(block); });
+    LiveHandle registration = has_device_block ? device_retained_input_holders_.Register(&request) : LiveHandle{};
+    return fsm::RetainedInputHold{std::move(blocks), std::move(registration)};
 }
 
 // Count a prefill formation before the resident takes its chunk, even when
@@ -2506,6 +2538,9 @@ void Scheduler::buildDecodeWorkerPlan(AdmissionFeedback& feedback, PlanBuild& bu
                 spdlog::debug("[Scheduler] decode preallocation blocked: rid={} prompt_tokens={}", request->Id(),
                               request->PrefillSize());
                 feedback.NoteCapacityBlocked(request);
+                if (!hasDeviceCapacityForAnyFirstChunk()) {
+                    break;
+                }
             }
         }
     }
@@ -2714,7 +2749,7 @@ Scheduler::BuiltOperations Scheduler::buildForwardOperations(ExecutionPlan& plan
     Request* const stuck = blocked != feedback.capacity_blocked.end() ? blocked->request
                            : !landed.empty()                          ? landed.front()
                                                                       : nullptr;
-    const bool alone = stuck != nullptr && !OthersHoldPages(requests_, *stuck);
+    const bool alone = stuck != nullptr && !OthersHoldPages(page_holders_, *stuck);
 
     if (!build.remote_decode.empty()) {
         plan.remote_decode.emplace(std::move(build.remote_decode));

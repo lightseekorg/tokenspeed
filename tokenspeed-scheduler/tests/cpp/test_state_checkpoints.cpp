@@ -6791,4 +6791,70 @@ TEST_F(StateSingleSlotSuite, OptionalFirstDecodeRotationReleasesPeerRetainedHold
     EXPECT_EQ(scheduler_->AvailableLcmBlocks(), config_.device_allocator.NumUsableBlocks());
 }
 
+TEST_F(StateSingleSlotSuite, WaitingPromptBehindBlockedHeadStillAdmitsByReleasingPeerRetainedHold) {
+    // r1 and r2 hold optional Device retained_input_checkpoint blocks (6 blocks
+    // total) while leaving 0 empty LCM blocks and 0 unpinned evictable blocks.
+    // A queued large prompt `big` exceeds the peer holds, fails admission, and
+    // leaves them intact; a smaller queued prompt `small` behind `big` must
+    // still be tried and admitted in the same round by releasing peer holds.
+    config_ = MakeTightConfig(/*total_pages=*/27, Role::kFused, /*max_batch_size=*/4, /*in_forward=*/true);
+    config_.enable_mixed_prefill_decode = true;
+    scheduler_ = std::make_unique<Scheduler>(WithHostPackingFromDevice(config_));
+
+    const std::vector<std::int32_t> p1 = MakeTokens(22, 100);
+    const std::vector<std::int32_t> p2 = MakeTokens(22, 500);
+    for (const auto& [id, tokens] : {std::pair{"r1", p1}, std::pair{"r2", p2}}) {
+        Submit(RequestSpec{.request_id = id, .tokens = tokens, .max_new_tokens = 4});
+        std::int32_t computed = 0;
+        for (int round = 0; round < 8 && computed < 22; ++round) {
+            const ExecutionPlan plan = PlanOnce();
+            const ForwardBatch* batch = FindForwardBatch(plan);
+            ASSERT_NE(batch, nullptr);
+            AckWriteBacks(plan);
+            for (std::size_t row = 0; row < batch->request_ids.size(); ++row) {
+                const std::string& rid = batch->request_ids[row];
+                if (rid == id) {
+                    computed = batch->extend_prefix_lens[row] + batch->input_lengths[row];
+                    SendForwardDone(rid, computed == 22 ? std::vector<std::int32_t>{900} : std::vector<std::int32_t>{});
+                } else {
+                    SendForwardDone(rid, {901});
+                }
+            }
+        }
+        const ExecutionPlan decode = PlanOnce();
+        const ForwardBatch* db = FindForwardBatch(decode);
+        ASSERT_NE(db, nullptr);
+        AckWriteBacks(decode);
+        for (const std::string& rid : db->request_ids) {
+            SendForwardDone(rid, {902});
+        }
+    }
+    ASSERT_EQ(scheduler_->EmptyLcmBlocks(), 0);
+    ASSERT_EQ(HeldOutsideTables(), 6);
+
+    // `big` needs more than 6 blocks; `small` (4 tokens + 1 decode -> 2 KV + 1
+    // State = 3 blocks, plus 1 copy-in if unaligned; 4 tokens is aligned) fits
+    // within the 6 blocks held by peers' optional retained checkpoints.
+    Submit(RequestSpec{.request_id = "big", .tokens = MakeTokens(32, 900), .max_new_tokens = 1});
+    Submit(RequestSpec{.request_id = "small", .tokens = MakeTokens(4, 1500), .max_new_tokens = 1});
+    const ExecutionPlan plan = PlanOnce();
+    EXPECT_EQ(FindSnapshotStore(plan), nullptr) << "peer holds fund small without retracting residents";
+    const ForwardBatch* batch = FindForwardBatch(plan);
+    ASSERT_NE(batch, nullptr);
+    EXPECT_EQ(std::ranges::find(batch->request_ids, "big"), batch->request_ids.end()) << "big stays queued";
+    EXPECT_NE(std::ranges::find(batch->request_ids, "small"), batch->request_ids.end())
+        << "small bypasses big using capacity freed from peer retained holds";
+    EXPECT_LT(HeldOutsideTables(), 6) << "at least one peer retained hold was released to fund small";
+    AckWriteBacks(plan);
+    for (const std::string& rid : batch->request_ids) {
+        SendForwardDone(rid, {903});
+    }
+    SendAbortEvent("big");
+    for (const std::string rid : {"r1", "r2", "small"}) {
+        SendFinish(rid);
+    }
+    AckWriteBacks(PlanOnce());
+    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), config_.device_allocator.NumUsableBlocks());
+}
+
 }  // namespace tokenspeed::test

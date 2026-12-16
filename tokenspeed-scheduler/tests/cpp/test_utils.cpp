@@ -21,12 +21,16 @@
 #include <gtest/gtest.h>
 #include <spdlog/sinks/stdout_sinks.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <utility>
+#include <vector>
 
+#include "core/live_registry.h"
 #include "utils.h"
 
 namespace tokenspeed::test {
@@ -99,6 +103,93 @@ TEST(CheckedInt32Test, NarrowsInRangeAndThrowsPastIt) {
               std::numeric_limits<std::int32_t>::min());
     EXPECT_THROW((void)CheckedInt32(std::int64_t{1} << 31), std::runtime_error);
     EXPECT_THROW((void)CheckedInt32(-(std::int64_t{1} << 31) - 1), std::runtime_error);
+}
+
+TEST(LiveRegistryTest, RegistersMovesDetachesAndSnapshotsInConstantTime) {
+    int a = 1;
+    int b = 2;
+    int c = 3;
+    LiveRegistry<int> registry;
+    EXPECT_TRUE(registry.Empty());
+    EXPECT_EQ(registry.Size(), 0u);
+    EXPECT_THROW((void)registry.Register(nullptr), std::runtime_error);
+
+    LiveHandle ha = registry.Register(&a);
+    LiveHandle hb = registry.Register(&b);
+    LiveHandle hc = registry.Register(&c);
+    EXPECT_TRUE(ha);
+    EXPECT_TRUE(hb);
+    EXPECT_TRUE(hc);
+    EXPECT_EQ(registry.Size(), 3u);
+
+    // Detaching a middle entry swaps the last entry (`c`) into its slot and
+    // updates `hc` so subsequent resets and moves remain valid.
+    hb.reset();
+    EXPECT_FALSE(hb);
+    EXPECT_EQ(registry.Size(), 2u);
+    auto snap = registry.Snapshot();
+    ASSERT_EQ(snap.size(), 2u);
+    EXPECT_NE(std::ranges::find(snap, &a), snap.end());
+    EXPECT_NE(std::ranges::find(snap, &c), snap.end());
+
+    // Move construction rebinds the owner pointer in the registry.
+    LiveHandle ha_moved{std::move(ha)};
+    EXPECT_FALSE(ha);
+    EXPECT_TRUE(ha_moved);
+    EXPECT_EQ(registry.Size(), 2u);
+
+    // Same-registry move assignment where `ha_moved` sits at slot 0 and `hc`
+    // sits at the last slot: detaching `ha_moved` swaps `hc` into slot 0
+    // before `ha_moved` adopts `hc`'s updated slot.
+    ha_moved = std::move(hc);
+    EXPECT_FALSE(hc);
+    EXPECT_TRUE(ha_moved);
+    EXPECT_EQ(registry.Size(), 1u);
+    EXPECT_EQ(registry.Snapshot(), (std::vector<int*>{&c}));
+
+    // Self-move leaves registration intact.
+    LiveHandle& self_ref = ha_moved;
+    ha_moved = std::move(self_ref);
+    EXPECT_TRUE(ha_moved);
+    EXPECT_EQ(registry.Size(), 1u);
+
+    // Reverse same-registry move assignment (last slot overwritten by slot 0).
+    LiveHandle hb2 = registry.Register(&b);
+    ASSERT_EQ(registry.Size(), 2u);
+    hb2 = std::move(ha_moved);
+    EXPECT_FALSE(ha_moved);
+    EXPECT_TRUE(hb2);
+    EXPECT_EQ(registry.Size(), 1u);
+    EXPECT_EQ(registry.Snapshot(), (std::vector<int*>{&c}));
+
+    hb2.reset();
+    EXPECT_TRUE(registry.Empty());
+
+    // Pre-reserved noexcept registration succeeds without growing capacity.
+    registry.Reserve(2);
+    const std::size_t reserved_capacity = registry.Capacity();
+    ASSERT_GE(reserved_capacity, 2u);
+    LiveHandle ra = registry.RegisterReservedNoExcept(&a);
+    LiveHandle rb = registry.RegisterReservedNoExcept(&b);
+    EXPECT_EQ(registry.Size(), 2u);
+    EXPECT_EQ(registry.Capacity(), reserved_capacity);
+    ra.reset();
+    rb.reset();
+    EXPECT_TRUE(registry.Empty());
+}
+
+TEST(LiveRegistryDeathTest, DestroyingRegistryWithActiveHandleAborts) {
+    EXPECT_DEATH(
+        {
+            spdlog::set_default_logger(spdlog::stderr_logger_mt("live-registry-death-test"));
+            int value = 0;
+            LiveHandle leaked;
+            {
+                LiveRegistry<int> registry;
+                leaked = registry.Register(&value);
+            }
+        },
+        "Fatal check failed: LiveRegistry destroyed while handles are still active");
 }
 
 }  // namespace

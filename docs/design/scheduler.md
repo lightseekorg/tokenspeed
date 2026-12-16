@@ -409,7 +409,12 @@ prefill that is still incomplete. Nothing behind it is scheduled that round
 (on the P role, whole prompts complete beside it in the budget its chunk
 leaves; see the end of this section). A resident chunk that fails
 admission ends the prefill phases too: admitting anything behind it would
-strand it.
+strand it. A new prompt that fails admission on capacity still lets a smaller
+or prefix-hit prompt behind it try while Device KV has free, evictable, or
+releasable peer capacity; once Device KV cannot fund even a minimal first
+chunk, both local prefill policies and D-role remote landing stop scanning
+further `Submitted` prompts for that round while keeping the failed candidate
+as the capacity blocker for retraction.
 
 The reason is that per-chunk admission gives an in-progress prefill **no claim
 on the capacity it still needs**. Let a newcomer take pages while a prompt is

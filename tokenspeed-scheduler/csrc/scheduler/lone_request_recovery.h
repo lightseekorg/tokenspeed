@@ -43,6 +43,7 @@
 #include "cache/coordinator/cache_coordinator.h"
 #include "cache/coordinator/lone_request_admission.h"
 #include "cache/tier/transfer_manager.h"
+#include "core/live_registry.h"
 #include "scheduler/execution_plan.h"
 #include "scheduler/request.h"
 #include "scheduler/types.h"
@@ -64,11 +65,11 @@ class StagedCacheProgress;
 class LoneRequestRecovery {
 public:
     LoneRequestRecovery(CacheCoordinator& coordinator, const TierTransferManager& tier_transfers,
-                        const std::vector<std::unique_ptr<Request>>& requests, const SchedulerConfig& config,
+                        const LiveRegistry<Request>& page_holders, const SchedulerConfig& config,
                         const std::vector<std::string>& cache_group_ids)
         : coordinator_{coordinator},
           tier_transfers_{tier_transfers},
-          requests_{requests},
+          page_holders_{page_holders},
           config_{config},
           cache_group_ids_{cache_group_ids},
           admission_{coordinator} {}
@@ -129,7 +130,7 @@ private:
 
     CacheCoordinator& coordinator_;
     const TierTransferManager& tier_transfers_;
-    const std::vector<std::unique_ptr<Request>>& requests_;
+    const LiveRegistry<Request>& page_holders_;
     const SchedulerConfig& config_;
     const std::vector<std::string>& cache_group_ids_;
     // The coordinator's side of it.

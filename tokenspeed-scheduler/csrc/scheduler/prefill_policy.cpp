@@ -143,45 +143,13 @@ public:
     std::optional<PrefillCandidate> Next(PrefillSchedulingContext& context) {
         Load(context);
         // Ordinary admission changes only the popped request's state. Fill
-        // removes prompts admitted by carry before reusing the ranking.
-        if (pending_.empty()) return std::nullopt;
-        // Stable ties and protected requests retain submission order. Age is
-        // read after every successful first admission, including within a batch.
-        auto selected = pending_.begin();
-        if (context.Config().short_prefill_aging == ShortPrefillAging::kDisabled) {
-            selected = std::ranges::min_element(pending_, {}, &Candidate::remaining_tokens);
-        } else if (context.Config().short_prefill_aging == ShortPrefillAging::kWaitRounds) {
-            selected = std::ranges::min_element(
-                pending_, {}, [chunk = context.Config().max_scheduled_tokens](const Candidate& prompt) {
-                    const auto age = prompt.request->GetIf<fsm::Submitted>()->admission.short_prefill_age;
-                    const bool aged =
-                        age >= kPrefillAgeRounds && prompt.remaining_tokens != std::numeric_limits<std::int32_t>::max();
-                    const auto work = aged ? std::min(prompt.remaining_tokens, chunk) : prompt.remaining_tokens;
-                    return std::pair{work, aged ? -age : std::int64_t{0}};
-                });
-        } else {
-            // Bypasses can accrue between admissions in the same batch.
-            selected = std::ranges::min_element(pending_, {}, [](const Candidate& prompt) {
-                const bool aged =
-                    prompt.request->GetIf<fsm::Submitted>()->admission.short_prefill_age >= kMaxPrefillBypasses;
-                return std::pair{!aged, aged ? 0 : prompt.remaining_tokens};
-            });
-        }
-        const PrefillCandidate candidate{selected->index, selected->request};
-        pending_.erase(selected);
-        return candidate;
+        // skips prompts admitted by carry or exceeding the remaining budget.
+        return popNext(context, std::numeric_limits<std::int32_t>::max(), /*check_eligible=*/false);
     }
     void Fill(PrefillSchedulingContext& context, std::optional<std::vector<WholePrompt>>&, std::size_t) {
         Load(context);  // A resident's admission has now published its progress.
         while (!context.Budget().stopped && context.Budget().request_slots > 0) {
-            // The carry may have admitted a ranked prompt. Remove it before
-            // the rank comparison reads its waiting-state bypass count.
-            const auto budget = context.Budget();
-            std::erase_if(pending_, [&context, budget](const auto& prompt) {
-                return !prompt.request->template Is<fsm::Submitted>() || !context.Eligible(*prompt.request) ||
-                       prompt.remaining_tokens > budget.tokens;
-            });
-            const auto candidate = Next(context);
+            const auto candidate = popNext(context, context.Budget().tokens, /*check_eligible=*/true);
             if (!candidate) return;
             ProfileSpan profile_span{"Scheduler::carryWholePrompts"};
             const auto result =
@@ -198,19 +166,116 @@ private:
         std::size_t index;
         std::int32_t remaining_tokens;
     };
+    struct HeapEntry {
+        std::int32_t primary;
+        std::int64_t secondary;
+        std::size_t pos;
+    };
+    // Max-heap comparator so rank_heap_.front() holds the minimum
+    // (primary, secondary, pos) rank; `pos` preserves submission order.
+    static bool worseRank(const HeapEntry& a, const HeapEntry& b) noexcept {
+        if (a.primary != b.primary) return a.primary > b.primary;
+        if (a.secondary != b.secondary) return a.secondary > b.secondary;
+        return a.pos > b.pos;
+    }
+    static bool isFillEligible(const Candidate& candidate, const PrefillSchedulingContext& context,
+                               std::int32_t max_remaining_tokens) {
+        return candidate.request->Is<fsm::Submitted>() && context.Eligible(*candidate.request) &&
+               candidate.remaining_tokens <= max_remaining_tokens;
+    }
+    std::optional<PrefillCandidate> popNext(PrefillSchedulingContext& context, std::int32_t max_remaining_tokens,
+                                            bool check_eligible) {
+        // Under bypass aging, FirstAdmissionSucceeded increments only the
+        // oldest still-Submitted prompt in FIFO order, so only the front live
+        // candidate in candidates_ can cross kMaxPrefillBypasses after Load().
+        // Any prompt already aged at Load() sits at the top of rank_heap_ in
+        // submission order.
+        if (aging_ == ShortPrefillAging::kBypass) {
+            while (fifo_head_ < candidates_.size()) {
+                if (!active_[fifo_head_]) {
+                    ++fifo_head_;
+                    continue;
+                }
+                const Candidate& front = candidates_[fifo_head_];
+                const auto* submitted = front.request->GetIf<fsm::Submitted>();
+                if (submitted == nullptr || (check_eligible && !isFillEligible(front, context, max_remaining_tokens))) {
+                    active_[fifo_head_] = 0;
+                    ++fifo_head_;
+                    continue;
+                }
+                if (submitted->admission.short_prefill_age >= kMaxPrefillBypasses) {
+                    active_[fifo_head_] = 0;
+                    ++fifo_head_;
+                    return PrefillCandidate{front.index, front.request};
+                }
+                break;
+            }
+        }
+        while (!rank_heap_.empty()) {
+            if (check_eligible) {
+                const HeapEntry& top = rank_heap_.front();
+                const bool exceeds_budget = aging_ == ShortPrefillAging::kBypass
+                                                ? (top.primary != 0 && top.secondary > max_remaining_tokens)
+                                                : (top.primary > max_remaining_tokens);
+                if (exceeds_budget) {
+                    return std::nullopt;
+                }
+            }
+            std::pop_heap(rank_heap_.begin(), rank_heap_.end(), worseRank);
+            const HeapEntry entry = rank_heap_.back();
+            rank_heap_.pop_back();
+            if (!active_[entry.pos]) continue;
+            const Candidate& candidate = candidates_[entry.pos];
+            if (check_eligible && !isFillEligible(candidate, context, max_remaining_tokens)) {
+                active_[entry.pos] = 0;
+                continue;
+            }
+            active_[entry.pos] = 0;
+            return PrefillCandidate{candidate.index, candidate.request};
+        }
+        return std::nullopt;
+    }
     void Load(PrefillSchedulingContext& context) {
         if (loaded_) return;
         loaded_ = true;
+        const auto& config = context.Config();
+        aging_ = config.short_prefill_aging;
+        const std::int32_t chunk = config.max_scheduled_tokens;
         const auto candidates = context.Candidates();
+        candidates_.reserve(candidates.size());
+        rank_heap_.reserve(candidates.size());
         for (std::size_t index = 0; index < candidates.size(); ++index) {
             Request* request = candidates[index];
-            if (request->Is<fsm::Submitted>() && context.Eligible(*request)) {
-                pending_.push_back({request, index, context.EstimateRemaining(*request)});
+            if (!request->Is<fsm::Submitted>() || !context.Eligible(*request)) continue;
+            const std::size_t pos = candidates_.size();
+            const std::int32_t remaining = context.EstimateRemaining(*request);
+            candidates_.push_back(Candidate{.request = request, .index = index, .remaining_tokens = remaining});
+            if (aging_ == ShortPrefillAging::kDisabled) {
+                rank_heap_.push_back(HeapEntry{.primary = remaining, .secondary = 0, .pos = pos});
+            } else if (aging_ == ShortPrefillAging::kWaitRounds) {
+                const std::int64_t age = request->GetIf<fsm::Submitted>()->admission.short_prefill_age;
+                const bool aged = age >= kPrefillAgeRounds && remaining != std::numeric_limits<std::int32_t>::max();
+                const std::int32_t work = aged ? std::min(remaining, chunk) : remaining;
+                rank_heap_.push_back(
+                    HeapEntry{.primary = work, .secondary = aged ? -age : std::int64_t{0}, .pos = pos});
+            } else {
+                const bool aged = request->GetIf<fsm::Submitted>()->admission.short_prefill_age >= kMaxPrefillBypasses;
+                rank_heap_.push_back(HeapEntry{
+                    .primary = aged ? 0 : 1,
+                    .secondary = aged ? std::int64_t{0} : std::int64_t{remaining},
+                    .pos = pos,
+                });
             }
         }
+        active_.assign(candidates_.size(), 1);
+        std::make_heap(rank_heap_.begin(), rank_heap_.end(), worseRank);
     }
     bool loaded_{false};
-    std::vector<Candidate> pending_;
+    ShortPrefillAging aging_{ShortPrefillAging::kBypass};
+    std::size_t fifo_head_{0};
+    std::vector<Candidate> candidates_;
+    std::vector<std::uint8_t> active_;
+    std::vector<HeapEntry> rank_heap_;
 };
 
 // Shared serial policy: residents first; a partial keeps the line and only
@@ -247,7 +312,8 @@ bool scheduleTier(PrefillSchedulingContext& context, Selection& selection, NewPr
         }
         const auto result = context.Admit({*candidate, budget.tokens, yield_tokens, PrefillCompletion::kAllowPartial});
         if (result.status == PrefillAdmissionStatus::kStopped) return false;
-        if (result.status == PrefillAdmissionStatus::kCapacityBlocked && resident) return false;
+        if (result.status == PrefillAdmissionStatus::kCapacityBlocked && (resident || !context.HasFirstChunkCapacity()))
+            return false;
         if (result.status != PrefillAdmissionStatus::kScheduled || !result.incomplete) continue;
         const auto carry = carryWholePrompts(context, carried);
         if (carry.admitted > 0 || result.chunk_gave_way) request->NotePrefillGaveWay();

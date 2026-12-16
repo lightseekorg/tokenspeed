@@ -204,7 +204,7 @@ std::optional<WriteBackOperation> Scheduler::publishCompletedPages(Request& requ
         demoteSupersededCheckpoint(progress);
         recordCheckpointPublication(progress);
     }
-    coordinator_.RefreshRetainedCheckpoint(progress.retained_input_checkpoint, progress.access_epoch);
+    coordinator_.RefreshRetainedCheckpoint(progress.retained_input_checkpoint.Blocks(), progress.access_epoch);
     if (!config_.StreamsDeviceCacheToHost()) {
         return std::nullopt;
     }

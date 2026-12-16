@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "cache/coordinator/cache_coordinator.h"
+#include "core/live_registry.h"
 #include "scheduler/execution_plan.h"
 #include "scheduler/request.h"
 #include "scheduler/types.h"
@@ -53,7 +54,7 @@ struct StepCopyIns {
 StepCopyIns StepCopyInsOf(Request& request, const RequestProgress& progress, std::optional<CopyInPoint> copy_in_point);
 
 // Whether a request other than `request` holds pages.
-bool OthersHoldPages(std::span<const std::unique_ptr<Request>> requests, const Request& request);
+bool OthersHoldPages(const LiveRegistry<Request>& page_holders, const Request& request);
 
 // Whether a PD transfer is out against the request's pages on this role.
 bool PdTransferInFlight(Role role, const Request& request);
