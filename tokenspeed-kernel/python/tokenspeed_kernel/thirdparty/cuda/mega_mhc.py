@@ -22,10 +22,51 @@
 
 import inspect
 import re
+import threading
+from collections.abc import Callable
 from functools import lru_cache
 
 import torch
 from tokenspeed_kernel.platform import pdl_enabled, prepare_cuda_toolkit_env
+from tokenspeed_kernel.workspace import persistent_workspace_region
+
+# Process-wide DeepGEMM stream-barrier registry: DeepGEMM caches one split
+# barrier per (device, cuda_stream) in its C++ state, so each stream's first
+# launch runs inside persistent_workspace_region.
+_stream_lock = threading.Lock()
+_initialized_streams: set[tuple[int, int]] = set()
+
+
+def _launch_in_stream_workspace(
+    device: torch.device, launch: Callable[[], None]
+) -> None:
+    """Run ``launch`` inside the workspace region on a stream's first call.
+
+    DeepGEMM caches one split barrier per CUDA stream on that stream's first
+    ``mega_mhc`` launch. Running that launch inside
+    ``persistent_workspace_region`` keeps the barrier's address and contents
+    across memory releases instead of pinning an ordinary allocator segment.
+    """
+    device_index = (
+        device.index if device.index is not None else torch.cuda.current_device()
+    )
+    stream_key = (device_index, int(torch.cuda.current_stream(device).cuda_stream))
+    if stream_key in _initialized_streams:
+        launch()
+        return
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError(
+            "mega_mhc needs an uncaptured launch on this CUDA stream before "
+            "graph capture, so its per-stream barrier is allocated in the "
+            "workspace region"
+        )
+    with _stream_lock:
+        if stream_key in _initialized_streams:
+            launch()
+            return
+        with persistent_workspace_region():
+            launch()
+        _initialized_streams.add(stream_key)
 
 
 @lru_cache(maxsize=1)
@@ -122,33 +163,38 @@ def _launch(
         y_sf = torch.empty(
             hidden // 128, (tokens + 3) // 4 * 4, dtype=torch.int32, device=x.device
         ).mT[:tokens]
-    api.mega_mhc(
-        x=x,
-        residual=residual,
-        shifted_prev_mix=pre.unsqueeze(-1),
-        post_mix=post.unsqueeze(-1),
-        comb_res_mix=comb,
-        fn=weight,
-        mix_scales=scale,
-        mix_bases=base,
-        hc_mult=4,
-        hc_norm_eps=rms_eps,
-        hc_pre_eps=hc_eps,
-        hc_post_scale=2.0,
-        sinkhorn_eps=hc_eps,
-        num_sinkhorn_iters=sinkhorn_iters,
-        rmsnorm_weight=norm_weight,
-        rmsnorm_eps=norm_eps,
-        rmsnorm_scale=1.0,
-        new_residual=new_residual,
-        new_prev_mix=new_pre.unsqueeze(-1),
-        new_post_mix=new_post.unsqueeze(-1),
-        new_comb_res_mix=new_comb,
-        y_bf16=y,
-        y_fp8=y_fp8,
-        y_gemm_sf=y_sf,
-        **direct_kwargs,
-    )
+
+    def call_mega_mhc() -> None:
+        """Invoke DeepGEMM ``mega_mhc`` with caller-owned output tensors."""
+        api.mega_mhc(
+            x=x,
+            residual=residual,
+            shifted_prev_mix=pre.unsqueeze(-1),
+            post_mix=post.unsqueeze(-1),
+            comb_res_mix=comb,
+            fn=weight,
+            mix_scales=scale,
+            mix_bases=base,
+            hc_mult=4,
+            hc_norm_eps=rms_eps,
+            hc_pre_eps=hc_eps,
+            hc_post_scale=2.0,
+            sinkhorn_eps=hc_eps,
+            num_sinkhorn_iters=sinkhorn_iters,
+            rmsnorm_weight=norm_weight,
+            rmsnorm_eps=norm_eps,
+            rmsnorm_scale=1.0,
+            new_residual=new_residual,
+            new_prev_mix=new_pre.unsqueeze(-1),
+            new_post_mix=new_post.unsqueeze(-1),
+            new_comb_res_mix=new_comb,
+            y_bf16=y,
+            y_fp8=y_fp8,
+            y_gemm_sf=y_sf,
+            **direct_kwargs,
+        )
+
+    _launch_in_stream_workspace(x.device, call_mega_mhc)
     if direct_targets is not None:
         y_sf = direct_targets[1]
     return new_residual, y, new_pre, new_post, new_comb, y_fp8, y_sf
