@@ -264,7 +264,15 @@ def test_partial_scale_load_preserves_lds(num_tokens):
         policy.kGroupM * policy.kRowStride // 4, dtype=torch.int32, device="cuda"
     )
     out = torch.empty(policy.kShmStageWords * 2, dtype=torch.int32, device="cuda")
-    _scale_load[(1,)](source, out, policy, num_warps=policy.kNumWarps)
+    # The kernel addresses its LDS through raw addresses; reserve the storage.
+    words = policy.kShmStageWords * 2
+    _scale_load[(1,)](
+        source,
+        out,
+        policy,
+        num_warps=policy.kNumWarps,
+        llvm_fn_attrs=(("amdgpu-lds-size", str((words + 3) // 4 * 16)),),
+    )
     expected = torch.full_like(out, -559038737)
     scales = source.reshape(policy.kGroupM, policy.kRowStride // 4)[
         :, policy.kValueBytes // 4 :
@@ -373,6 +381,7 @@ def test_token_counts_do_not_recompile(reduce_routes: bool) -> None:
             grid=(stage1.kNumSMs,),
             num_warps=stage1.kNumWarps,
             enable_fp_fusion=False,
+            llvm_fn_attrs=mega_moe.raw_lds_attrs(stage1),
         )
         mega_moe.MegaMoECombine.warmup(
             bfloat16,
