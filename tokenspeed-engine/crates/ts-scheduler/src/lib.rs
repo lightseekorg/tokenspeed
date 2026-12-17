@@ -1154,6 +1154,7 @@ mod ffi {
         fn kv_event_tokens(batch: &KvEventBatch) -> &[i32];
         fn kv_event_media(batch: &KvEventBatch) -> &[u8];
         fn request_token_size(scheduler: &Scheduler, request_id: &str) -> i32;
+        fn live_decode_state_pages(scheduler: &Scheduler, request_id: &str) -> Vec<i32>;
         fn can_abort_before_admission(scheduler: &Scheduler, request_id: &str) -> bool;
         fn defers_decode_state(scheduler: &Scheduler) -> bool;
         fn disk_has_quarantined(scheduler: &Scheduler) -> bool;
@@ -1706,6 +1707,15 @@ impl Scheduler {
     /// scheduler does not hold.
     pub fn request_token_size(&self, request_id: &str) -> i32 {
         ffi::request_token_size(self.get(), request_id)
+    }
+
+    /// Device State pages the request can still update in place, by group.
+    /// Query before advancing the batch that finishes the request.
+    pub fn live_decode_state_pages(&self, request_id: &str) -> impl Iterator<Item = (u32, i32)> {
+        ffi::live_decode_state_pages(self.get(), request_id)
+            .into_iter()
+            .enumerate()
+            .filter_map(|(group, page)| (page != 0).then_some((group as u32, page)))
     }
 
     /// Whether the request holds no pages yet, so an abort can finish it

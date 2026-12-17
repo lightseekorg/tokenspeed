@@ -115,6 +115,44 @@ Prompt logprobs come from the prefill node, and the gateway joins them with
 the decode node's output. For the response fields and limitations, see
 [Logprobs](../configuration/api.md#logprobs).
 
+<a id="gateway-settings-for-long-prompts"></a>
+
+### Gateway settings for long prompts and busy engines
+
+A TokenSpeed prefill engine answers a request's prefill side once the
+request's KV reached its decode engine: after the prompt's queue and
+computation, the decode allocation, and the transfer. The engines bound these
+waits themselves with `TOKENSPEED_DISAGGREGATION_BOOTSTRAP_TIMEOUT` and
+`TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT` (see
+[Admission timeouts](../configuration/pd-transport.md#admission-timeouts));
+raise both for long prompts behind deep queues. Two SMG defaults fail requests
+that the engines are still serving:
+
+- **Prefill silence bound.** SMG gives up on a prefill side that has not
+  answered within `--worker-wedge-secs` (3 s by default), or within twice the
+  prefill time it estimates for the prompt, capped at 120 s, unless the same
+  worker answered another request meanwhile. A burst on an idle engine, a
+  prompt queued behind a long one, and a prompt whose prefill takes longer
+  than two minutes then end with HTTP 504 `prefill_worker_silent`. An
+  attention-DP prefill engine meets this first: each rank is a separate
+  worker, and a long prompt keeps its rank silent. Pass
+  `--worker-wedge-secs 0` to turn the bound off.
+- **PD admission.** SMG holds a request while its decode engine's running
+  window (`--max-num-seqs` plus the extra decode slots) is full, and answers
+  HTTP 503 `worker_overload_protection_shed` after `--pd-admission-wait-secs`
+  (30 s by default). A TokenSpeed decode engine queues PD requests itself,
+  and under `deferred` allocation a queued request holds no decode pages.
+  Pass `--disable-pd-admission` to let the engine admit them.
+
+With an attention-DP prefill engine, SMG routes each request to one rank.
+`--prefill-policy cache_aware` keeps a conversation on the rank that holds
+its prefix, and leaves it only when that rank's in-flight requests exceed the
+fleet mean by `--balance-abs-threshold` (64 by default) and by
+`--balance-rel-threshold`. Lower the absolute threshold to the rank count's
+scale, price deep prefixes with `--balance-prefix-margin-tokens`, and let
+`--overlap-decay` weigh each rank's reported prefill backlog, so a long
+conversation stays on its rank while new conversations spread.
+
 <a id="encodeprefilldecode"></a>
 <a id="encode-prefill-decode"></a>
 
