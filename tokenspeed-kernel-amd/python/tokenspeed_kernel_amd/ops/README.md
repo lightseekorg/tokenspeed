@@ -2956,6 +2956,13 @@ and key tail run masked and unpipelined. Its FP8 path uses eight wave64s over
 tile into two 32-column halves, and overlaps a tile's QK MFMA with the previous
 tile's softmax and PV MFMA.
 
+K, RoPE K and V tiles use the full padded LDS layouts of
+`compute_efficient_padded_shared_layout`, row order included, and their
+asynchronous copies follow that row order so each wave still writes one
+contiguous run. Padding alone leaves the key rows that one LDS read serves
+together in the same banks (4-way for 16-bit K). The 8-wave kernel's 16-bit
+32-key tiles have no such layout and keep padding alone.
+
 `gluon_mla_prefill_8wave_gfx950` follows the 8-wave warp-pipeline design:
 each of eight wave64s owns 32 query rows of a 256-row block. Key tiles are 32
 rows for 16-bit inputs and 64 for FP8, which keeps the working set within 256
