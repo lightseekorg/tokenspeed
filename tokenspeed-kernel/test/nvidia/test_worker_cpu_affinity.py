@@ -44,8 +44,11 @@ def test_worker_exec_inherits_each_mask_and_launcher_restores(monkeypatch):
     first, second = sorted(original)[:2]
     monkeypatch.setattr(
         affinity,
-        "_read_masks",
-        lambda ids, *, stop_requested: {2: (first,), 4: (second,)},
+        "_read_placements",
+        lambda ids, *, stop_requested: {
+            2: affinity.WorkerPlacement((first,), 0),
+            4: affinity.WorkerPlacement((second,), 1),
+        },
     )
     bind = affinity.prepare_nvidia_worker_affinity((2, 4))
     code = """
@@ -56,10 +59,11 @@ thread.start()
 thread.join()
 print(json.dumps(cpus))
 """
-    for device, cpu in ((4, second), (2, first)):
-        with bind(device):
+    for device, cpu, node in ((4, second, 1), (2, first, 0)):
+        with bind(device) as numa_node:
             observed = subprocess.check_output([sys.executable, "-c", code], text=True)
         assert json.loads(observed) == [[cpu], [cpu]]
+        assert numa_node == node
         assert os.sched_getaffinity(0) == original
     with pytest.raises(FileNotFoundError):
         with bind(2):
@@ -120,9 +124,9 @@ def test_nvml_masks_follow_cuda_pci_identity(monkeypatch):
 def test_empty_visibility_does_not_initialize_launcher_cuda():
     code = """
 import torch
-from tokenspeed_kernel._nvidia_worker_affinity import _read_masks
+from tokenspeed_kernel._nvidia_worker_affinity import _read_placements
 assert not torch.cuda.is_initialized()
-assert _read_masks((0,)) == {}
+assert _read_placements((0,)) == {}
 assert not torch.cuda.is_initialized()
 """
     subprocess.run(
@@ -131,3 +135,77 @@ assert not torch.cuda.is_initialized()
         timeout=90,
         env={**os.environ, "CUDA_VISIBLE_DEVICES": ""},
     )
+
+
+def test_the_probe_reports_each_device_node_in_the_worker_device_order(tmp_path):
+    """The probe enumerates devices under the worker's visibility, so a
+    reordered CUDA_VISIBLE_DEVICES reorders the nodes with the CPU masks."""
+    import torch
+
+    # Two of this process's own GPUs, so a shared host's other GPUs stay untouched.
+    visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if visible is None:
+        ids = [
+            f"GPU-{torch.cuda.get_device_properties(i).uuid}"
+            for i in range(torch.cuda.device_count())
+        ]
+    else:
+        ids = [i.strip() for i in visible.split(",") if i.strip()]
+    if len(ids) < 2:
+        pytest.skip("Requires two visible GPUs")
+    first, second = ids[:2]
+
+    def probe(visible):
+        out = tmp_path / f"{visible}.json"
+        subprocess.run(
+            [sys.executable, "-m", affinity.__name__, str(out), "0", "1"],
+            check=True,
+            timeout=90,
+            env={**os.environ, "CUDA_VISIBLE_DEVICES": visible},
+        )
+        return json.loads(out.read_text())
+
+    forward, reverse = probe(f"{first},{second}"), probe(f"{second},{first}")
+    assert reverse["nodes"] == forward["nodes"][::-1]
+    assert reverse["cpus"] == forward["cpus"][::-1]
+
+
+@pytest.mark.parametrize(
+    "driver", ["supported", "no_enum", "not_supported", "invalid_value", "other_error"]
+)
+def test_a_driver_without_the_host_node_attribute_reports_no_node(driver):
+    """Bindings or drivers before r535 lack CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID:
+    the GPU reports no node and the placement keeps its CPUs. Any other
+    driver error still raises."""
+    import enum
+
+    from tokenspeed_kernel.host_memory import _CudaDriver
+
+    class CUresult(enum.Enum):
+        CUDA_SUCCESS = 0
+        CUDA_ERROR_INVALID_VALUE = 1
+        CUDA_ERROR_NOT_SUPPORTED = 801
+        CUDA_ERROR_UNKNOWN = 999
+
+    result = {
+        "supported": CUresult.CUDA_SUCCESS,
+        "not_supported": CUresult.CUDA_ERROR_NOT_SUPPORTED,
+        "invalid_value": CUresult.CUDA_ERROR_INVALID_VALUE,
+        "other_error": CUresult.CUDA_ERROR_UNKNOWN,
+    }.get(driver)
+    attributes = (
+        SimpleNamespace()
+        if driver == "no_enum"
+        else SimpleNamespace(CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID=7)
+    )
+    cuda = _CudaDriver.__new__(_CudaDriver)
+    cuda._cu = SimpleNamespace(
+        CUresult=CUresult,
+        CUdevice_attribute=attributes,
+        cuDeviceGetAttribute=lambda attribute, device: (result, 1),
+    )
+    if driver == "other_error":
+        with pytest.raises(RuntimeError, match="CUDA_ERROR_UNKNOWN"):
+            cuda.host_numa_node(0)
+        return
+    assert cuda.host_numa_node(0) == (1 if driver == "supported" else None)

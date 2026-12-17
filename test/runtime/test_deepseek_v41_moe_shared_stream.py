@@ -32,6 +32,7 @@ each logs the stream it runs on. The shared expert sleeps on the device before
 it writes, so a sum that does not wait for it reads unwritten rows.
 """
 
+import contextlib
 import os
 import sys
 from dataclasses import dataclass, field
@@ -77,9 +78,17 @@ class _Trace:
 
 
 def _moe(
-    monkeypatch, backend: MoeBackend, trace: _Trace, aux: torch.cuda.Stream
+    monkeypatch,
+    backend: MoeBackend,
+    trace: _Trace,
+    aux: torch.cuda.Stream,
+    out_addend: bool = False,
 ) -> DeepseekV4MoE:
-    """A DeepSeek V4 MoE layer (EP4, rank 1) whose auxiliary stream is aux."""
+    """A DeepSeek V4 MoE layer (EP4, rank 1) whose auxiliary stream is aux.
+
+    With out_addend, the routed experts take the shared expert's rows as
+    ``out_addend`` between their two GEMMs, as the gfx950 MXFP4 kernel does.
+    """
 
     class Gate(nn.Module):
         def __init__(self, config, layer_index, hash_indices_dtype):
@@ -106,15 +115,23 @@ def _moe(
         topk_weights_dtype = torch.float32
         supports_deferred_cuda_finalize = False
         overlaps_shared_experts = backend is MoeBackend.GLUON_PETIT
+        supports_out_addend = out_addend
 
         def __init__(self, **kwargs):
             pass
 
-        def __call__(self, *, hidden_states, **kwargs):
-            trace.log("routed")
-            return hidden_states + 1
+        def __call__(self, *, hidden_states, out=None, out_addend=None, **kwargs):
+            if out_addend is None:
+                trace.log("routed")
+                return hidden_states + 1
+            trace.log("gate_up")
+            out_addend(out)
+            trace.log("down")
+            return out.add_(hidden_states + 1)
 
     class SharedExpert(nn.Module):
+        act_fn = None
+
         def forward(self, hidden_states):
             trace.log("shared")
             torch.cuda._sleep(_SHARED_SLEEP_CYCLES)
@@ -200,6 +217,60 @@ def test_other_backends_fork_after_the_routed_experts_under_capture(
     assert trace.stream_of("shared") == (aux if captured else main)
     assert trace.stream_of("routed") == main
     torch.testing.assert_close(out, (hidden_states + 1) + (hidden_states + 3))
+
+
+@pytest.mark.parametrize("captured", [False, True], ids=["eager", "graph"])
+def test_rocm_routed_experts_add_onto_the_shared_rows(monkeypatch, captured):
+    trace, aux = _Trace(), torch.cuda.Stream()
+    moe = _moe(monkeypatch, MoeBackend.TRITON, trace, aux, out_addend=True)
+    monkeypatch.setattr(deepseek_v41_moe, "get_is_capture_mode", lambda: captured)
+    rows = 4096
+    hidden_states = torch.randn(rows, 64, device="cuda", dtype=torch.bfloat16)
+    input_ids = torch.arange(rows, device="cuda")
+    out = torch.empty_like(hidden_states)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph) if captured else contextlib.nullcontext():
+        main = torch.cuda.current_stream()
+        result = moe.forward(hidden_states, input_ids, 4 * rows, rows, out=out)
+    if captured:
+        hidden_states.copy_(torch.randn_like(hidden_states))
+        graph.replay()
+    torch.cuda.synchronize()
+    assert result is out
+    if torch.version.hip is None:
+        # CUDA graph branches overlap already; the shared expert keeps its fork
+        # after the routed experts and the final add.
+        assert trace.order() == ["routed", "shared"]
+    else:
+        # The shared expert writes out between the routed GEMMs, on the
+        # auxiliary stream under capture, and main joins it before the second.
+        assert trace.order() == ["gate_up", "shared", "down"]
+        assert trace.stream_of("shared") == (aux if captured else main)
+        assert trace.stream_of("down") == main
+    torch.testing.assert_close(
+        out, (hidden_states + 1) + (hidden_states + 3), rtol=1e-2, atol=1e-1
+    )
+
+
+def test_shared_rows_need_a_bf16_contiguous_out_overlapping_no_input():
+    buffer = torch.zeros(64, 32, dtype=torch.bfloat16)
+    rows, out = buffer[:16], buffer[16:32]
+    codes = buffer[32:48].view(torch.uint8)[:, :32]
+    scales = buffer[48:52].view(torch.uint8)
+    takes = deepseek_v41_moe._takes_shared_rows
+    assert takes(out, rows, codes, scales)
+    assert not takes(None, rows)
+    assert not takes(buffer[8:24], rows)
+    # Rows 44-45 hold only codes and row 49 only scales: each input on its own
+    # rejects out.
+    assert takes(buffer[44:46], rows, scales)
+    assert not takes(buffer[44:46], rows, codes, scales)
+    assert takes(buffer[49:50], rows, codes)
+    assert not takes(buffer[49:50], rows, codes, scales)
+    assert takes(buffer[52:64], rows, codes, scales)
+    assert takes(buffer[16:16], rows) and takes(out, rows, codes[:0])
+    assert not takes(buffer[16:32, ::2], rows)
+    assert not takes(out.half(), rows)
 
 
 if __name__ == "__main__":

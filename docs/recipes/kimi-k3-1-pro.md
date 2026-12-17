@@ -145,6 +145,13 @@ The following defaults, limits, and tuning options apply to the AMD launch:
   instead of the default ladder's 44, which reserves about 10 GB per GPU at
   startup and leaves too few KV cache blocks with KV parallelism at a
   1M-token context.
+- A PD prefill server with layerwise KV transfer (the default
+  `--disaggregation-layerwise-interval 1`) replays these graphs only with
+  `--enable-layerwise-prefill-graph`. On MI355X with TP8 and KVP8, it cut
+  prefill steps of 800 to 2,048 new tokens by 23% to 48%. The graphs reserve
+  about 2.8 GB per GPU out of the KV cache, which was about 9% of a prefill
+  server's KV cache at `--gpu-memory-utilization 0.88`. See
+  [Review DSA and MoE behavior](#review-dsa-and-moe-behavior).
 - `GPU_MAX_HW_QUEUES=2` gives each stream priority one hardware queue per
   compute pipe. With ROCm's default of 4, two queues share a pipe, so
   prefill's high-priority side kernels can wait behind the forward's GEMMs.
@@ -178,6 +185,14 @@ The following constraints apply across deployment topologies:
   up to 6 on gfx950.
 - The DSA layers run attention TP only; TokenSpeed refuses the Kimi-K3 QKV
   and output projection TP subgroups at startup.
+- A PD prefill server that streams KV layer by layer (the default
+  `--disaggregation-layerwise-interval 1`) runs prefill eager unless you pass
+  `--enable-layerwise-prefill-graph`. With it, prefill graphs replay with the
+  DSA and KDA attention at eager breaks, which still mark each layer's KV
+  ready for transfer, and the draft's prefill-round graphs replay as well.
+  The graphs take their memory out of the KV cache. A replay of 1,024 or more
+  rows keeps the residual stream replicated where eager prefill may shard it
+  by rows, so its outputs can round differently from eager.
 
 ## Choose a DSpark draft
 

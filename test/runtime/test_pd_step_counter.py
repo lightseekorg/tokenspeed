@@ -53,3 +53,29 @@ def test_counter_publishes_progress_on_selected_device(device):
     counter.record_cache()
     module.synchronize()
     assert counter.h_ready_cache_step.item() == 0
+
+
+class _HostStepCounter(StepCounter):
+    # Substitute only the device and pinned allocations, which need an
+    # accelerator; record_cache's arithmetic and host publication are retained.
+    def __init__(self):
+        self.d_ready_cache_step = torch.tensor(0, dtype=torch.int64)
+        self.h_ready_cache_step = torch.tensor(0, dtype=torch.int64)
+
+
+@pytest.mark.parametrize("start", [0, StepCounter.COUNT_NUM_MAX - 3])
+def test_counter_ticks_in_place_through_the_same_sequence(start):
+    """Each tick publishes ``(step + 1) % COUNT_NUM_MAX``, wrapping as the
+    host's ``ts-pd`` step arithmetic expects, and updates the device step in
+    place rather than rebinding it to a fresh tensor."""
+    counter = _HostStepCounter()
+    counter.d_ready_cache_step.fill_(start)
+    device_step = counter.d_ready_cache_step
+    published = []
+    for _ in range(6):
+        counter.record_cache()
+        published.append(int(counter.h_ready_cache_step))
+    expected = [(start + tick) % StepCounter.COUNT_NUM_MAX for tick in range(1, 7)]
+    assert published == expected
+    assert counter.d_ready_cache_step is device_step
+    assert int(device_step) == expected[-1]
