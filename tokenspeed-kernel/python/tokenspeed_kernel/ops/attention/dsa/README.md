@@ -132,7 +132,9 @@ length. Selectors are tried in this order:
 - On SM 10.0, 10.3 and 10.7, `gvr_prefill_topk` selects every row's
   `[0, length)` range in place (see "GVR top-k") for FP32 or BF16 matrices
   with unit column stride, a 16-byte aligned base and rows padded to four
-  (FP32) or eight (BF16) elements; DeepGEMM's padded rows are widened.
+  (FP32) or eight (BF16) elements. DeepGEMM's padded rows are widened.
+  GVR reuses zero row starts across layers and skips masking when no
+  window is forced, assuming finite visible logits as in non-DCP decode.
 - On Hopper, the in-tree CuTe DSL DeepSelect selector serves `topk <= 2048`
   on CUDA FP32 matrices with unit column stride, a 16-byte aligned base, and
   rows padded to four elements. The first eager call compiles every cluster
@@ -292,8 +294,10 @@ candidates on Hopper) and `indexer_topk_prefill` (prefill). The FP8 fused
 prefill scorer, which never materializes logits, is unchanged.
 
 Decode, prefill, KVP candidate selection and the decode fallback use the
-process PDL setting. With PDL enabled, each CTA waits before reading scores
+process PDL setting. With PDL enabled, each GVR CTA waits before reading scores
 or row bounds and signals the next grid, including on empty and short rows.
+KVP slot translation, MXFP4 index packing, candidate gathering and top-m
+score selection signal dependents after their final stores.
 Warmup caches plans for the selected setting, which CUDA graphs retain on replay.
 
 GVR samples each row to place a threshold bracket, counts the whole row into
@@ -378,6 +382,17 @@ KVP decode and prefill. The prefill leaf gathers its workspace rows from the
 plane and takes no rows (`index_k_workspace_rows`), so query-context-parallel
 prefill refuses an mxfp4 plane at construction.
 
+On Blackwell, `dsa_index_pack` uses CuTe DSL for 16-byte aligned BF16
+query rows with contiguous channels. One launch writes the normalized
+index keys and packs eight query heads per CTA into separate code and
+scale buffers. Triton handles other layouts and the combined MLA prologue.
+
+Standalone `dsa_quantize_index_query_mxfp4` packs just the scored rows and
+optionally folds the softmax scale into BF16 or FP32 head weights. On
+Blackwell one CuTe DSL warp packs 16 heads. Each lane computes the scales
+of two 32-channel groups. The 32-byte loads require aligned BF16 rows with
+contiguous channels. Triton serves other layouts and platforms.
+
 `--indexer-logits-dtype bfloat16` selects BF16 head-weight reduction and
 logits for DeepGEMM's Blackwell FP8 and MXFP4 indexers, in prefill and decode.
 The default is `float32`. Top-k reads BF16 directly, and tiling counts two
@@ -428,6 +443,13 @@ DeepGEMM planning takes context lengths shaped `[requests, query_rows]`.
 On SM100 it flattens these lengths for the vendor API but repeats each
 request ID across its query rows in both planning and scoring, allowing KV
 reuse across a speculative window. Top-k still applies each row's causal bound.
+
+The SM100 paged scorer reads the page table only at each request’s first
+query. For verify width `k`, the runtime aligns the row stride to a multiple
+of `k` and reserves one extra row. A read-only view with stride `row_stride / k`
+then maps query `r * k` to request `r` without copying the table. Intermediate
+rows overlap and cannot be used independently. Slot mapping uses the original
+table. Other schedulers and incompatible layouts use repeated rows.
 
 A `dsa_decode_topk` leaf bounds every query row itself: row `j` of a request
 scored with `q_len_per_req` rows (spec verify, a multi-depth draft's k-row

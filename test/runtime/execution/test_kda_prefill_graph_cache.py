@@ -723,6 +723,7 @@ def test_outer_graph_replays_lengths_pages_and_states(
         max_num_seqs=4,
         data_parallel_size=1,
         prefill_graph_capture_batch_sizes=[batch_size],
+        prefill_graph_ordinary_only=False,
     )
     owner.disable = False
     owner.coordinated_dp_size, owner.num_warmup, owner._pool = 1, 1, None
@@ -1305,6 +1306,7 @@ def test_outer_capture_records_one_variant_per_configured_request_count():
         max_num_seqs=4,
         data_parallel_size=1,
         prefill_graph_capture_batch_sizes=[1, 2],
+        prefill_graph_ordinary_only=False,
     )
     owner.disable = False
     owner.coordinated_dp_size = 1
@@ -1469,6 +1471,8 @@ def kimi_host_cache():
         pool,
         host_register_chunk_bytes=0,
         host_register_serialize=False,
+        release_host_cache_on_sleep=False,
+        release_snapshot_on_sleep=False,
         draft_pool=None,
         l2_tier=True,
         host_ratio=1.0,
@@ -1503,7 +1507,7 @@ def kimi_host_cache():
         host_cache_executor=executor,
         fence_l2_transfers_before_forward=False,
     )
-    handle.bind_forward_thread()
+    handle.bind_device_thread()
 
     leaf = object.__new__(Leaf)
     configure_prefill(leaf)
@@ -1554,6 +1558,7 @@ def kimi_host_cache():
         max_num_seqs=1,
         data_parallel_size=1,
         prefill_graph_capture_batch_sizes=None,
+        prefill_graph_ordinary_only=False,
     )
     owner.input_buffers = SimpleNamespace(
         input_ids_buf=torch.ones(_BUCKET, dtype=torch.int64)

@@ -115,6 +115,10 @@ class BaseDrafter:
     # publish one final readiness event for the complete speculative chain.
     supports_pd_layerwise_finalization = False
 
+    # Opt in only if run() is independent of the target's recurrent state
+    # and the scratch used to publish it.
+    supports_concurrent_state_commit = False
+
     # Whether this drafter threads a request-token-history view into every
     # draft forward. A draft model whose config requires the history must be
     # served by a drafter that declares this, or fail at startup instead of

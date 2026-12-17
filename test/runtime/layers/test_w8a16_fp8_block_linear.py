@@ -98,6 +98,70 @@ def test_linear_preserves_storage_across_updates(monkeypatch, numerics):
         layer.quant_method.process_weights_after_loading(layer)
 
 
+def test_online_w8a16_requires_model_support_and_preserves_checkpoint_metadata():
+    from dataclasses import replace
+
+    from transformers import PretrainedConfig
+
+    from tokenspeed.runtime.configs.load_config import LoadConfig
+    from tokenspeed.runtime.configs.model_config import ModelConfig
+    from tokenspeed.runtime.configs.model_profile import ModelProfile
+    from tokenspeed.runtime.model_loader.weight_utils import get_quant_config
+
+    class OnlineConfig(W8A16Fp8BlockConfig):
+        serialized_source = False
+
+    # Exercise the loader without initializing attention or distributed workers.
+    model = ModelConfig.__new__(ModelConfig)
+    model.quantization = "w8a16_fp8_block"
+    model.hf_config = PretrainedConfig()
+    model.model_profile = None
+    with pytest.raises(ValueError, match="supports online W8A16"):
+        get_quant_config(model, LoadConfig())
+
+    profile = ModelProfile(
+        configure_attention=lambda config, args: None,
+        cache_family=None,
+        linear_attention=None,
+        default_attention_backend=None,
+        request_token_history=False,
+        is_multimodal=False,
+        tokenizer_kwargs={},
+        attention_instances_per_layer=1,
+        numerics_envelopes=frozenset({"auto"}),
+        create_attention_config=None,
+    )
+    model.model_profile = profile
+    with pytest.raises(ValueError, match="supports online W8A16"):
+        get_quant_config(model, LoadConfig())
+    model.model_profile = replace(
+        profile,
+        create_online_w8a16_config=lambda: W8A16Fp8BlockConfig(ignored_layers=[]),
+    )
+    with pytest.raises(ValueError, match="Expected an online W8A16"):
+        get_quant_config(model, LoadConfig())
+
+    model.model_profile = replace(
+        profile,
+        create_online_w8a16_config=lambda: OnlineConfig(ignored_layers=["lm_head"]),
+    )
+    config = get_quant_config(model, LoadConfig())
+    assert not config.is_checkpoint_fp8_serialized
+    assert config.ignored_layers == ["lm_head"]
+    assert config.weight_block_size == [128, 128]
+    with pytest.raises(ValueError, match="model-provided linear method"):
+        config.get_quant_method(torch.nn.Identity(), "proj")
+
+    model.hf_config.quantization_config = {
+        "quant_method": "fp8",
+        "weight_block_size": [128, 128],
+    }
+    assert get_quant_config(model, LoadConfig()).is_checkpoint_fp8_serialized
+    model.hf_config.quantization_config["weight_block_size"] = [64, 128]
+    with pytest.raises(ValueError, match="128x128"):
+        get_quant_config(model, LoadConfig())
+
+
 def test_checkpoint_interpretation_requires_explicit_weight_only_mode():
     config = {
         "quant_method": "fp8",

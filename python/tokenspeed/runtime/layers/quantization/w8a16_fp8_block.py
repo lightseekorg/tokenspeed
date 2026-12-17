@@ -66,11 +66,15 @@ class W8A16Fp8BlockConfig(Fp8Config):
     never quantizes activations or regenerates checkpoint weight scales.
     """
 
+    # Online W8A16 models own layer selection, including all exclusions.
+    ONLINE_IGNORED_LAYERS: list[str] = []
     supports_weight_discard = True
+    # Model-owned online methods encode their own weights during loading.
+    serialized_source = True
 
     def __init__(self, *, ignored_layers):
         super().__init__(
-            is_checkpoint_fp8_serialized=True,
+            is_checkpoint_fp8_serialized=self.serialized_source,
             activation_scheme="dynamic",
             weight_block_size=[128, 128],
             scale_fmt="float32",
@@ -113,6 +117,8 @@ class W8A16Fp8BlockConfig(Fp8Config):
         return None
 
     def get_quant_method(self, layer, prefix):
+        if not self.is_checkpoint_fp8_serialized:
+            raise ValueError("Online W8A16 requires a model-provided linear method")
         from tokenspeed.runtime.layers.dense.w8a16_fp8_block import (
             W8A16Fp8BlockLinearMethod,
         )
