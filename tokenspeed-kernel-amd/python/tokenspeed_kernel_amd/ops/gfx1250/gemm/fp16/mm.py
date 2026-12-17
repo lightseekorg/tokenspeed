@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from functools import lru_cache
 
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
@@ -4068,18 +4069,34 @@ def _launch_small_wave(A: torch.Tensor, B: torch.Tensor, out: torch.Tensor) -> N
     )
 
 
+def _largem_row_plan(
+    m: int, n: int, k: int
+) -> tuple[bool, tuple[int, int] | None, int]:
+    """Select a small wave or a cluster and leading rows for contiguous BF16."""
+    if _largem_small_wave(m, n, k):
+        return True, None, m
+    cluster = _largem_warp_pipeline_cluster(m, n)
+    lead = _warp_pipeline_lead(m, n, k, cluster) if cluster is not None else m
+    return False, cluster, lead
+
+
+# Projections repeat their shapes across layers. Keep only integer dimensions,
+# never operands or symbolic shapes, and bound the number of prompt lengths.
+_cached_largem_row_plan = lru_cache(maxsize=128)(_largem_row_plan)
+
+
 def _launch_largem(A: torch.Tensor, B: torch.Tensor, out: torch.Tensor) -> None:
     """Store ``A @ B.T`` in ``out``'s dtype with the large-M kernels."""
     m, k = A.shape
     n = B.shape[0]
-    if _largem_small_wave(m, n, k) and _small_wave_takes(A, out):
-        _launch_small_wave(A, B, out)
-        return
-    # The warp pipeline kernel writes its tile with one TDM store, so it needs a
-    # contiguous output.
-    cluster = _largem_warp_pipeline_cluster(m, n) if out.is_contiguous() else None
-    if cluster is not None and A.is_contiguous() and out.dtype == torch.bfloat16:
-        lead = _warp_pipeline_lead(m, n, k, cluster)
+    if _small_wave_takes(A, out):
+        if type(m) is int and type(n) is int and type(k) is int:
+            small, cluster, lead = _cached_largem_row_plan(m, n, k)
+        else:
+            small, cluster, lead = _largem_row_plan(m, n, k)
+        if small:
+            _launch_small_wave(A, B, out)
+            return
         if lead < m:
             _launch_largem(A[:lead], B, out[:lead])
             if m - lead < _LARGEM_MIN_M:
@@ -4092,6 +4109,9 @@ def _launch_largem(A: torch.Tensor, B: torch.Tensor, out: torch.Tensor) -> None:
             else:
                 _launch_largem_tiles(A[lead:], B, out[lead:])
             return
+    else:
+        # The warp pipeline's TDM store needs a contiguous output.
+        cluster = _largem_warp_pipeline_cluster(m, n) if out.is_contiguous() else None
     if cluster is not None:
         cta_m, cta_n = cluster
         bulk_n = _largem_warp_pipeline_bulk_n(m, n, k, cluster)

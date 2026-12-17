@@ -31,6 +31,7 @@ from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
     _DENSE_ROLLED_K_WEIGHTS,
     _K31_C48_TILES,
     _WARP_BASES_8,
+    _cached_largem_row_plan,
     _dense_m16_launch,
     _dense_m16_tiles,
     _dense_m64_tiles,
@@ -528,3 +529,18 @@ def test_dense_streamed_weights_match_cached(monkeypatch, m, n, k):
     cached = gluon_wmma_tdm_dense_gfx1250(a, b, split_k=None)
     assert torch.equal(streamed, cached)
     torch.testing.assert_close(streamed, a @ b.T, atol=1e-2, rtol=1e-2)
+
+
+def test_largem_repeated_row_plans():
+    # The same M and N can need different leading rows as K changes.
+    cases = (
+        ((2466, 7168, 3584), (False, (2, 2), 2304)),
+        ((2466, 7168, 512), (False, (2, 2), 2466)),
+        ((2466, 2304, 7168), (True, None, 2466)),
+        ((1327, 1536, 7168), (False, None, 1327)),
+        ((4910, 6288, 7168), (False, (2, 2), 4608)),
+        ((8192, 7168, 768), (False, (2, 2), 8192)),
+    )
+    for group in (cases, reversed(cases)):
+        for shape, expected in group:
+            assert _cached_largem_row_plan(*shape) == expected
