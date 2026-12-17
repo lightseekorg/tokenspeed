@@ -736,7 +736,7 @@ def test_gfx1250_fp8_route_casts_in_the_routing_launch(
         assert torch.equal(actual, reference)
 
 
-@pytest.mark.parametrize("center", [8, 288])
+@pytest.mark.parametrize("center", [8, 252, 258, 264, 270, 276, 282, 288])
 def test_kimi_k3_tp_situ_reuse_down_tiles_gfx1250(
     monkeypatch: pytest.MonkeyPatch,
     center: int,

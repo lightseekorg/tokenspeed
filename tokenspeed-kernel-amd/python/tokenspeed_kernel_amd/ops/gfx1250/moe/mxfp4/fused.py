@@ -1669,10 +1669,11 @@ def matmul(
             {
                 "N_TILES": n_tiles,
                 # Four full N tiles reuse one three-slot activation ring
-                # for the grouped down projection at 288 rows of 16 routes.
+                # for 42 to 48 groups of six rows with 16 routes each.
                 "REUSE_X": (
                     n_tiles == 4
-                    and M == 288 * 16
+                    and 42 * 6 * 16 <= M <= 48 * 6 * 16
+                    and M % (6 * 16) == 0
                     and K == 384
                     and N == 3584
                     and kplane_rows == N
