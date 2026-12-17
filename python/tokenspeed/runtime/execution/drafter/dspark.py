@@ -26,6 +26,7 @@ No confidence head / SPS-STS / ragged verify.
 from __future__ import annotations
 
 from collections.abc import Callable
+from functools import partial
 
 import torch
 
@@ -37,6 +38,7 @@ from tokenspeed_kernel.ops.sampling.cute_dsl import (
     markov_argmax_step,
     supports_markov_argmax_shape,
 )
+from tokenspeed_kernel.ops.sampling.draft import prepare_draft_anchor
 
 # Bypasses the registry: tokenspeed-kernel has no family-level Markov logits op.
 from tokenspeed_kernel.ops.sampling.triton import dspark_markov_shard_logits
@@ -138,19 +140,22 @@ class DSpark(DFlash):
         block_logits: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Semi-autoregressive proposal using the configured shared draft sampler."""
-        next_tokens[:, 0] = block_ids[:, 0]
         sampled = self.draft_sampler is not None
         # Only the bias follows the previous token; the projection does not.
         full_vocab = sampled and not self._samples_vocab_shard
         if block_logits is None:
             block_logits = self._block_base_logits(draft_hidden, full_vocab=full_vocab)
-        if sampled and self._samples_vocab_shard:
+        if full_vocab:
+            self._sampled_walk(block_logits, block_ids[:, 0], next_tokens)
+            return next_tokens
+        next_tokens[:, 0] = block_ids[:, 0]
+        if sampled:
             self._sampled_shard_walk(block_logits, next_tokens)
             return next_tokens
-        if not sampled and self._fused_walk_fits(block_logits):
+        if self._fused_walk_fits(block_logits):
             self._fused_greedy_walk(block_logits, next_tokens)
             return next_tokens
-        workspace = None if sampled else self._resolve_markov_argmax(block_logits)
+        workspace = self._resolve_markov_argmax(block_logits)
         for k in range(1, self.spec_num_tokens):
             if workspace is not None:
                 # One launch: bias, add, and cross-rank argmax after token k - 1.
@@ -172,24 +177,34 @@ class DSpark(DFlash):
             # target's last output (garbage during warmup) and each proposal
             # from a vocab-parallel argmax that can lose every shard. An
             # out-of-range id here indexes past the embedding table.
-            bias_fn = self._make_step_bias_fn(next_tokens[:, k - 1])
-            if sampled:
-                logits = block_logits[k - 1]
-                self.draft_sampler.propose(
-                    logits,
-                    step=k - 1,
-                    bias=bias_fn(0, logits.shape[-1]),
-                    out=next_tokens[:, k],
-                )
-            else:
-                self._greedy_argmax_vocab_parallel(
-                    draft_hidden[:, k - 1, :],
-                    out=next_tokens[:, k],
-                    bias_fn=bias_fn,
-                    base_logits=block_logits[k - 1],
-                )
+            self._greedy_argmax_vocab_parallel(
+                draft_hidden[:, k - 1, :],
+                out=next_tokens[:, k],
+                bias_fn=self._make_step_bias_fn(next_tokens[:, k - 1]),
+                base_logits=block_logits[k - 1],
+            )
         next_tokens.clamp_(min=0)
         return next_tokens
+
+    def _sampled_walk(
+        self,
+        block_logits: torch.Tensor,
+        anchors: torch.Tensor,
+        next_tokens: torch.Tensor,
+    ) -> None:
+        """Gather the anchor once, then reuse the latent after each bias GEMM."""
+        table = self.markov_head.markov_w1.weight
+        latent = prepare_draft_anchor(table, anchors, next_tokens[:, 0])
+        for k in range(1, self.spec_num_tokens):
+            logits = block_logits[k - 1]
+            last = k == self.spec_num_tokens - 1
+            self.draft_sampler.propose(
+                logits,
+                step=k - 1,
+                bias=self._project_step_bias(latent, 0, logits.shape[-1]),
+                out=next_tokens[:, k],
+                next_embedding=None if last else (table, latent),
+            )
 
     def _sampled_shard_walk(
         self, block_logits: torch.Tensor, next_tokens: torch.Tensor
@@ -401,26 +416,21 @@ class DSpark(DFlash):
         zero bias, so added tokens keep their plain base logit and only compete
         unbiased.
         """
-        w2_weight = self.markov_head.markov_w2.weight
-        vocab_size = int(w2_weight.shape[0])
+        vocab_size = self.markov_head.markov_w2.weight.shape[0]
         latent = self.markov_head.get_prev_latent(prev_tokens.clamp(0, vocab_size - 1))
-        rows = int(latent.shape[0])
+        return partial(self._project_step_bias, latent)
 
-        def bias_fn(vocab_start: int, count: int) -> torch.Tensor:
-            end = vocab_start + count
-            # Fast path: slice fully inside the Markov (org) vocab.
-            if vocab_start >= 0 and end <= vocab_size:
-                w2_slice = w2_weight[vocab_start:end]
-                return torch.matmul(latent.to(w2_slice.dtype), w2_slice.T)
-            # Partial / added-vocab slice: bias only the org intersection,
-            # zero elsewhere.
-            bias = latent.new_zeros((rows, count))
-            lo = max(vocab_start, 0)
-            hi = min(end, vocab_size)
-            if hi > lo:
-                w2_slice = w2_weight[lo:hi]
-                real = torch.matmul(latent.to(w2_slice.dtype), w2_slice.T)
-                bias[:, lo - vocab_start : hi - vocab_start] = real.to(bias.dtype)
-            return bias
-
-        return bias_fn
+    def _project_step_bias(
+        self, latent: torch.Tensor, vocab_start: int, count: int
+    ) -> torch.Tensor:
+        weight = self.markov_head.markov_w2.weight
+        end = vocab_start + count
+        if vocab_start >= 0 and end <= weight.shape[0]:
+            return torch.matmul(latent.to(weight.dtype), weight[vocab_start:end].T)
+        # Added vocabulary columns have no Markov correction.
+        bias = latent.new_zeros((latent.shape[0], count))
+        lo, hi = max(vocab_start, 0), min(end, weight.shape[0])
+        if hi > lo:
+            real = torch.matmul(latent.to(weight.dtype), weight[lo:hi].T)
+            bias[:, lo - vocab_start : hi - vocab_start] = real.to(bias.dtype)
+        return bias

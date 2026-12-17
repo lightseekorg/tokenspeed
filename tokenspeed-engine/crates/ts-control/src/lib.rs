@@ -36,6 +36,7 @@ mod epd_admission;
 pub mod eplb;
 pub mod event_loop;
 pub mod grammar;
+pub mod image_shm;
 pub mod ingress;
 pub mod json_framing;
 pub mod kv_events;

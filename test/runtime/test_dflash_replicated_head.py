@@ -18,14 +18,13 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""DFlash2's candidate selector retains a replicated target head.
+"""DFlash shares the target head. DFlash2's selector retains a replica.
 
 The selector consumes rank-local full-vocabulary rows. Its head setup gathers
 the target's vocabulary shards once, before cache capacity is profiled.
 
-Only the process group is missing here, so the gather is substituted by
-concatenating the shards a real ``ParallelLMHead`` built; the heads, processor
-and geometry are the real classes.
+The CPU tests use real heads, processor and shard geometry, substituting the
+process group and, for bitwise drafting, the GPU GEMM.
 """
 
 from __future__ import annotations
@@ -112,6 +111,43 @@ def _processor(
         attn_tp_size=1,
         dp_lm_head_tp=dp_lm_head_tp,
     )
+
+
+def test_greedy_dflash_uses_planned_logits_and_excludes_padding(monkeypatch):
+    head, _ = _target_head(0, 2, vocab_size=22, added_vocab=4)
+    processor = _processor(2, dp_lm_head_tp=True, vocab_size=22)
+    monkeypatch.setitem(
+        dflash_drafter.global_server_args_dict, "numerics", "rl-bitwise"
+    )
+
+    # The GPU plan produces the padded shard. Make padding the largest
+    # value and put one real winner in each of the two vocabulary ranges.
+    def project(layer, hidden, bias):
+        logits = hidden.new_zeros((2, layer.weight.shape[0]))
+        logits[:, 18:32] = 100
+        logits[:, 36:] = 100
+        logits[0, 3] = 2
+        logits[1, 33] = 2
+        return logits
+
+    def gather(output, local, group):
+        output.view(2, -1)[0].copy_(local)
+        output.view(2, -1)[1].zero_()
+
+    monkeypatch.setattr(head.quant_method, "apply", project)
+    monkeypatch.setattr(dflash_drafter, "all_gather_single", gather)
+    drafter = dflash_drafter.DFlash.__new__(dflash_drafter.DFlash)
+    drafter.lm_head = head
+    drafter.logits_processor = processor
+    drafter._shares_dp_head = True
+    drafter._dist_argmax_state = None
+    drafter._head_max_bs = 2
+    drafter.spec_num_tokens = 2
+    drafter._greedy_gather_cap = 4
+    drafter._greedy_gathered_max = torch.empty(4)
+    drafter._greedy_gathered_ids = torch.empty(4, dtype=torch.int64)
+    ids = drafter._greedy_sample_from_vocab_parallel_head(torch.zeros(2, _HIDDEN))
+    assert ids.tolist() == [3, 19]
 
 
 class _DraftModel(torch.nn.Module):

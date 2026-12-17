@@ -1174,6 +1174,8 @@ class TestGroupAwareWireTest:
                 target_pool,
                 host_register_chunk_bytes=0,
                 host_register_serialize=False,
+                release_host_cache_on_sleep=False,
+                release_snapshot_on_sleep=False,
                 draft_pool=draft_pool,
                 l2_tier=True,
                 host_ratio=1.0,
@@ -1308,6 +1310,8 @@ class TestGroupAwareWireTest:
                         pool,
                         host_register_chunk_bytes=0,
                         host_register_serialize=False,
+                        release_host_cache_on_sleep=False,
+                        release_snapshot_on_sleep=False,
                         l2_tier=True,
                         host_ratio=1.0,
                         host_size_gb=0,
@@ -1584,6 +1588,8 @@ class TestHostMemoryShareTest:
         host_register_chunk_bytes=0,
         host_headroom_bytes=None,
         numa_node=None,
+        release_host_cache_on_sleep=False,
+        release_snapshot_on_sleep=False,
         block_alignment=1,
     ):
         """An executor at --kvstore-ratio 2, L2-only by default, and its mocked
@@ -1633,7 +1639,9 @@ class TestHostMemoryShareTest:
         tracker = Mock()
         tracker.event_sets = [object()]
         logger = Mock()
-        available = SimpleNamespace(available=int(available_gb * self.GB))
+        available = SimpleNamespace(
+            total=1 << 40, available=int(available_gb * self.GB)
+        )
         with (
             patch.object(
                 executor_module,
@@ -1675,6 +1683,8 @@ class TestHostMemoryShareTest:
                 pool,
                 host_register_chunk_bytes=host_register_chunk_bytes,
                 host_register_serialize=False,
+                release_host_cache_on_sleep=release_host_cache_on_sleep,
+                release_snapshot_on_sleep=release_snapshot_on_sleep,
                 host_headroom_bytes=host_headroom_bytes,
                 l2_tier=l2_tier,
                 host_ratio=2.0,
@@ -1729,6 +1739,50 @@ class TestHostMemoryShareTest:
         )
         assert registered_host_bytes(blocks * self.BLOCK_BYTES) <= room
         assert registered_host_bytes((blocks + 1) * self.BLOCK_BYTES) > room
+
+    @pytest.mark.parametrize(
+        "l2_sleep,snapshot_sleep,host_free_gib,ranks,expected_l2",
+        [
+            (True, False, 32, 1, 16),  # Hard cgroup leaves 20 - 4 GiB.
+            (False, True, 16, 2, 5),  # (16 - 4) / 2 minus a 1 GiB snapshot.
+            (True, True, 32, 2, 7),  # (20 - 4) / 2 minus a 1 GiB snapshot.
+            (False, False, 16, 2, 7),  # Only the configured per-rank headroom.
+        ],
+    )
+    def test_sleep_sizes_unbound_pools_before_prefault(
+        self, monkeypatch, l2_sleep, snapshot_sleep, host_free_gib, ranks, expected_l2
+    ):
+        from tokenspeed.runtime.cache import host_allocation
+
+        gib = 1 << 30
+        monkeypatch.setattr(
+            host_allocation,
+            "_cgroup_hard_memory_bytes",
+            lambda: (100 * gib, 20 * gib, "cgroup"),
+        )
+        executor, _ = self._build(
+            available_gb=host_free_gib * gib / self.GB,
+            nprocs_per_node=ranks,
+            device_lcm_blocks=16,
+            host_lcm_block_bytes=gib,
+            is_nvidia=True,
+            host_register_chunk_bytes=gib,
+            host_headroom_bytes=gib,
+            release_host_cache_on_sleep=l2_sleep,
+            release_snapshot_on_sleep=snapshot_sleep,
+            snapshot_pool=(
+                RetractionPoolRequest(
+                    host_gb=0,
+                    ratio=1 / 16,
+                    max_retracted_requests=1,
+                    tail_lcm_blocks_per_request=1,
+                )
+                if snapshot_sleep
+                else NO_POOL
+            ),
+        )
+        assert executor.num_snapshot_pages - 1 == int(snapshot_sleep)
+        assert executor.num_host_pages - 1 == expected_l2
 
     def test_chunked_snapshot_and_l2_round_to_separate_pages(self):
         page = mmap.PAGESIZE
@@ -2480,6 +2534,8 @@ class TestCompactHostParentTest:
                 pool,
                 host_register_chunk_bytes=0,
                 host_register_serialize=False,
+                release_host_cache_on_sleep=False,
+                release_snapshot_on_sleep=False,
                 l2_tier=True,
                 host_ratio=2.0,
                 # Byte budgets count whole parents: 0.245 GB holds 7 and 0.06 GB
@@ -2668,6 +2724,8 @@ class TestCompactLayoutRoundTripTest:
         snapshot_pool=NO_POOL,
         slot_state_exporters=None,
         register_chunk_bytes=0,
+        release_host_cache_on_sleep=False,
+        release_snapshot_on_sleep=False,
     ):
         """Build one rank's HostCacheExecutor over ``layout``.
 
@@ -2685,6 +2743,8 @@ class TestCompactLayoutRoundTripTest:
                 pool,
                 host_register_chunk_bytes=register_chunk_bytes,
                 host_register_serialize=register_chunk_bytes > 0,
+                release_host_cache_on_sleep=release_host_cache_on_sleep,
+                release_snapshot_on_sleep=release_snapshot_on_sleep,
                 draft_pool=draft_pool,
                 l2_tier=True,
                 host_ratio=1.0,
@@ -2710,7 +2770,11 @@ class TestCompactLayoutRoundTripTest:
         )
 
     @pytest.mark.parametrize("io_backend", ["direct", "kernel"])
-    def test_chunked_snapshot_round_trip(self, io_backend, tmp_path, monkeypatch):
+    @pytest.mark.parametrize("sleep", [False, True])
+    @pytest.mark.parametrize("snapshot_sleep", [False, True])
+    def test_chunked_snapshot_round_trip(
+        self, io_backend, sleep, snapshot_sleep, tmp_path, monkeypatch
+    ):
         from tokenspeed.runtime.cache.transfer.ops import (
             CacheTransfer,
             HostTier,
@@ -2734,6 +2798,8 @@ class TestCompactLayoutRoundTripTest:
             io_backend=io_backend,
             kvp_rank=0,
             register_chunk_bytes=4 * mmap.PAGESIZE,
+            release_host_cache_on_sleep=sleep,
+            release_snapshot_on_sleep=snapshot_sleep,
             snapshot_pool=RetractionPoolRequest(
                 host_gb=0,
                 ratio=1.0,
@@ -2745,6 +2811,25 @@ class TestCompactLayoutRoundTripTest:
         for storage in (executor.host_storage, executor.snapshot_storage):
             assert storage.register_chunk_bytes == 3 * mmap.PAGESIZE
             assert storage.host_buffer_bytes == 6 * mmap.PAGESIZE
+        if sleep or snapshot_sleep:
+            pools = [
+                (executor.host_storage.host_buffer, sleep, 37),
+                (executor.snapshot_storage.host_buffer, snapshot_sleep, 19),
+            ]
+            addresses = [pool.data_ptr() for pool, _, _ in pools]
+            for _ in range(2):
+                for pool, _, value in pools:
+                    pool.fill_(value)
+                torch.cuda.synchronize()
+                executor.sleep_buffers.release()
+                for pool, selected, _ in pools:
+                    assert pool.is_pinned() == (not selected)
+                executor.sleep_buffers.restore()
+                for (pool, selected, value), address in zip(pools, addresses):
+                    assert pool.data_ptr() == address and pool.is_pinned()
+                    assert (pool == (0 if selected else value)).all()
+        else:
+            assert executor.sleep_buffers is None
         stream = torch.cuda.current_stream()
         transfers = tuple(CacheTransfer(0, i, i, "", 0) for i in range(1, 5))
         original = device[block:].clone()
