@@ -136,7 +136,7 @@ def test_hopper_small_m_fp8_row_counts_do_not_recompile() -> None:
         for m in (2, 6, 16, 20, 32):
             a = (torch.randn(m, k, device=device) * 0.5).to(torch.float8_e4m3fn)
             sa = torch.rand(k // 128, m, device=device).T
-            strided_out = torch.empty((m, n + 64), dtype=torch.bfloat16, device=device)[
+            strided_out = torch.empty((m, n + 1), dtype=torch.bfloat16, device=device)[
                 :, :n
             ]
             hopper_small_m_fp8_mm(a, b, sa, sb, out=strided_out, enable_pdl=False)
