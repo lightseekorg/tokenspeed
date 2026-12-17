@@ -61,12 +61,14 @@ A round, on one stream (every launch graph-capturable, sizes on the device):
 ``go_host`` mirrors ``go`` in mapped pinned memory, tagged with the round's
 ``begin_round`` count (``next_round``'s on the host), for polling without a
 CUDA synchronization (``go_ready``). Cost data EAGLE-4's decisions would
-reject in some round is refused when the tables are built instead.
+reject in some round is refused when the tables are built instead, except a
+model cost ratio above 100 (``_tree_interval_rows``).
 MeasurePolicy (exec mode 2) decides on the host.
 """
 
 from __future__ import annotations
 
+import math
 import os
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -276,13 +278,18 @@ def _tree_interval_rows(
 ) -> tuple[list[int], list[float]]:
     """One (cost data, interval)'s int32 row (measured widths) and float64 row
     (draft_cost[-1], model cost ratio, stop thresholds per cost variant and
-    depth, cost deltas); refuses a model cost ratio or draft cost
-    EAGLE-4's decisions reject."""
+    depth, cost deltas); refuses a model cost ratio below 5 or not finite, or
+    a draft cost EAGLE-4's decisions reject."""
     target, draft = cost.intervals[interval]
     model_cost_ratio = cost.model_ratio[interval]
-    if model_cost_ratio < 5 or model_cost_ratio > 100:
+    # No upper bound: EAGLE-4's 100 is a sanity bound without a derivation,
+    # and a fast draft exceeds it at large batch sizes (gfx950 cost tables
+    # reach about 120). The decisions are continuous in the ratio:
+    # _adjust_cost_ratio is constant from 64, and the stop thresholds and the
+    # gain scale with it.
+    if not (math.isfinite(model_cost_ratio) and model_cost_ratio >= 5):
         raise ValueError(
-            f"{where}: model cost ratio {model_cost_ratio:.2f} outside [5, 100] "
+            f"{where}: model cost ratio {model_cost_ratio} below 5 or not finite "
             "(a draft too costly for speculation, or a broken measurement)"
         )
     if not draft.ratio or draft.ratio[-1] == 0:
