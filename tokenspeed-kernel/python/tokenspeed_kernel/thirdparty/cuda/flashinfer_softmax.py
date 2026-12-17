@@ -26,15 +26,11 @@ import functools
 from typing import Optional, Union
 
 import torch
-from tokenspeed_kernel.ops.sampling.triton.large_vocab_softmax import (
-    triton_large_vocab_softmax,
-)
 from tokenspeed_kernel.platform import pdl_enabled
 from tokenspeed_kernel.thirdparty.cuda._prebuilt import load_prebuilt_library
 from tokenspeed_kernel.workspace import persistent_workspace_region
 
 _WORKSPACE_BYTES = 1 * 1024 * 1024
-_LARGE_VOCAB_TRITON_THRESHOLD = 24576
 
 
 @functools.cache
@@ -84,33 +80,6 @@ def softmax(
         temp_val = 1.0 if temperature is None else float(temperature)
 
     output = torch.empty_like(logits, dtype=torch.float32) if out is None else out
-    if logits.shape[1] >= _LARGE_VOCAB_TRITON_THRESHOLD:
-        if (
-            not output.is_contiguous()
-            or output.dtype != torch.float32
-            or output.shape != logits.shape
-            or output.device != logits.device
-        ):
-            raise ValueError(
-                f"softmax output must be contiguous fp32 matching "
-                f"{tuple(logits.shape)} on {logits.device}"
-            )
-        if skip_greedy_top_ks is not None and (
-            not skip_greedy_top_ks.is_contiguous()
-            or skip_greedy_top_ks.dtype != torch.int32
-            or skip_greedy_top_ks.device != logits.device
-        ):
-            raise ValueError(
-                "skip_greedy_top_ks must be contiguous int32 on the logits device"
-            )
-        return triton_large_vocab_softmax(
-            logits,
-            output,
-            temp_arr=temp_arr,
-            temp_val=float(temp_val),
-            skip_greedy_top_ks=skip_greedy_top_ks,
-            enable_pdl=enable_pdl,
-        )
     workspace = _get_workspace(logits.device)
     _load_module().softmax(
         workspace,
@@ -130,7 +99,7 @@ def softmax_batch_invariant(
     temperature: torch.Tensor,
     enable_pdl: bool | None = None,
 ) -> torch.Tensor:
-    """Normalize rows using the same reduction as a single request.
+    """Normalize rows using the same CUDA reduction as a single request.
 
     ``logits`` is a contiguous CUDA tensor of shape ``[rows, vocab]`` with
     dtype BF16, FP16, or FP32. ``temperature`` is a contiguous FP32 tensor
@@ -140,7 +109,17 @@ def softmax_batch_invariant(
 
     Return FP32 probabilities of shape ``[rows, vocab]`` on the logits device.
     """
-    # Both the large-vocab two-pass Triton path (>= 24,576 tokens) and the
-    # small-vocab SMEM-cached CUDA kernel reduce each row independently of
-    # batch size.
-    return softmax(logits, temperature=temperature, enable_pdl=enable_pdl)
+    # Match the dispatch thresholds in flashinfer_softmax.cu.
+    rows, vocab = logits.shape
+    if rows <= 128 or vocab < 24576:
+        return softmax(logits, temperature=temperature, enable_pdl=enable_pdl)
+    output = torch.empty_like(logits, dtype=torch.float32)
+    for start in range(0, rows, 128):
+        tile = slice(start, start + 128)
+        softmax(
+            logits[tile],
+            temperature=temperature[tile],
+            enable_pdl=enable_pdl,
+            out=output[tile],
+        )
+    return output

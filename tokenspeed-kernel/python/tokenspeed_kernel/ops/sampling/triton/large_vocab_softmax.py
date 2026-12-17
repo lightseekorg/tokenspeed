@@ -24,6 +24,8 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel.registry import Priority, register_kernel
+from tokenspeed_kernel.signature import format_signatures
 
 _LOG2E = tl.constexpr(1.4426950408889634)
 _SOFTMAX_BLOCK = 2048
@@ -147,7 +149,8 @@ def _triton_softmax_pass2(
         ),
         axis=0,
     )
-    inv_sum = tl.where(gsum > 0.0, 1.0 / gsum, 0.0)
+    has_mass = (gmax != -float("inf")) & (gsum > 0.0)
+    inv_sum = tl.where(has_mass, 1.0 / gsum, float("nan"))
 
     cols = tile * block_size + tl.arange(0, block_size)
     mask = cols < vocab_size
@@ -157,15 +160,29 @@ def _triton_softmax_pass2(
         other=-float("inf"),
     ).to(tl.float32)
     probs = tl.where(
-        mask & (x != -float("inf")) & (gmax != -float("inf")),
-        tl.exp2((x - gmax) * inv_t) * inv_sum,
-        0.0,
+        has_mass,
+        tl.where(
+            mask & (x != -float("inf")),
+            tl.exp2((x - gmax) * inv_t) * inv_sum,
+            0.0,
+        ),
+        float("nan"),
     )
     tl.store(out_ptr + row * out_row_stride + cols.to(tl.int64), probs, mask=mask)
     if enable_pdl:
         tl.extra.cuda.gdc_launch_dependents()
 
 
+@register_kernel(
+    "sampling",
+    "large_vocab_softmax",
+    name="triton_large_vocab_softmax",
+    solution="triton",
+    signatures=format_signatures(
+        "logits", "dense", {torch.float16, torch.bfloat16, torch.float32}
+    ),
+    priority=Priority.PORTABLE,
+)
 def triton_large_vocab_softmax(
     logits: torch.Tensor,
     output: torch.Tensor,
@@ -200,50 +217,50 @@ def triton_large_vocab_softmax(
         return output
     tiles = triton.cdiv(vocab_size, _SOFTMAX_BLOCK)
     pad_tiles = triton.next_power_of_2(tiles)
-    pmax = torch.empty((rows, tiles), dtype=torch.float32, device=logits.device)
-    psum = torch.empty((rows, tiles), dtype=torch.float32, device=logits.device)
-
     has_temp_arr = temp_arr is not None
     has_skip = skip_greedy_top_ks is not None
     temp_ptr = temp_arr if has_temp_arr else output
     skip_ptr = skip_greedy_top_ks if has_skip else output
     launch_options = {"launch_pdl": True} if enable_pdl else {}
 
-    _triton_softmax_pass1[(rows, tiles)](
-        logits,
-        temp_ptr,
-        temp_val,
-        skip_ptr,
-        pmax,
-        psum,
-        vocab_size,
-        tiles,
-        logits.stride(0),
-        has_temp_arr=has_temp_arr,
-        has_skip=has_skip,
-        block_size=_SOFTMAX_BLOCK,
-        enable_pdl=enable_pdl,
-        num_warps=4,
-        **launch_options,
-    )
-    _triton_softmax_pass2[(rows, tiles)](
-        logits,
-        temp_ptr,
-        temp_val,
-        skip_ptr,
-        pmax,
-        psum,
-        output,
-        vocab_size,
-        tiles,
-        logits.stride(0),
-        output.stride(0),
-        has_temp_arr=has_temp_arr,
-        has_skip=has_skip,
-        pad_tiles=pad_tiles,
-        block_size=_SOFTMAX_BLOCK,
-        enable_pdl=enable_pdl,
-        num_warps=4,
-        **launch_options,
-    )
+    with torch.cuda.device(logits.device):
+        pmax = torch.empty((rows, tiles), dtype=torch.float32, device=logits.device)
+        psum = torch.empty((rows, tiles), dtype=torch.float32, device=logits.device)
+        _triton_softmax_pass1[(rows, tiles)](
+            logits,
+            temp_ptr,
+            temp_val,
+            skip_ptr,
+            pmax,
+            psum,
+            vocab_size,
+            tiles,
+            logits.stride(0),
+            has_temp_arr=has_temp_arr,
+            has_skip=has_skip,
+            block_size=_SOFTMAX_BLOCK,
+            enable_pdl=enable_pdl,
+            num_warps=4,
+            **launch_options,
+        )
+        _triton_softmax_pass2[(rows, tiles)](
+            logits,
+            temp_ptr,
+            temp_val,
+            skip_ptr,
+            pmax,
+            psum,
+            output,
+            vocab_size,
+            tiles,
+            logits.stride(0),
+            output.stride(0),
+            has_temp_arr=has_temp_arr,
+            has_skip=has_skip,
+            pad_tiles=pad_tiles,
+            block_size=_SOFTMAX_BLOCK,
+            enable_pdl=enable_pdl,
+            num_warps=4,
+            **launch_options,
+        )
     return output

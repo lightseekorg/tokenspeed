@@ -27,16 +27,18 @@ from test.utils import assert_no_triton_compile
 import pytest
 import torch
 from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel.ops.sampling.flashinfer import (
+    softmax,
+    softmax_batch_invariant,
+)
 from tokenspeed_kernel.ops.sampling.triton.large_vocab_softmax import (
     _triton_softmax_pass1,
     _triton_softmax_pass2,
     triton_large_vocab_softmax,
 )
 from tokenspeed_kernel.platform import current_platform
-from tokenspeed_kernel.thirdparty.cuda.flashinfer_softmax import (
-    softmax,
-    softmax_batch_invariant,
-)
+from tokenspeed_kernel.selection import select_kernel
+from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
 pytestmark = pytest.mark.skipif(
     not current_platform().is_hopper_plus, reason="PDL requires NVIDIA SM90+"
@@ -210,14 +212,23 @@ def test_large_vocab_softmax_reuses_compilation_across_row_counts(
 def test_large_vocab_softmax_scalar_temperature_and_all_masked_rows(
     device: str,
 ) -> None:
-    """Scalar, zero, and all-masked rows match Torch and CUDA fallback."""
+    """Scalar, zero, and nonfinite rows match Torch and register selection."""
+    selected = select_kernel(
+        "sampling",
+        "large_vocab_softmax",
+        format_signature(logits=dense_tensor_format(torch.bfloat16)),
+    )
+    assert selected is triton_large_vocab_softmax
+
     vocab = 32768
     logits = torch.randn(4, vocab, dtype=torch.bfloat16, device=device)
     logits[2].fill_(float("-inf"))
+    logits[3, 5] = float("inf")
     actual = softmax(logits, temperature=0.8, enable_pdl=False)
     expected = torch.softmax(logits.float() / 0.8, dim=-1)
-    expected[2].zero_()
-    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
+    assert torch.isnan(actual[2]).all()
+    assert torch.isnan(actual[3]).all()
+    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6, equal_nan=True)
 
     # Zero temperature matches CUDA's inv_temp = 0.0 uniform fallback.
     zero_temp = softmax(logits[:2], temperature=0.0, enable_pdl=False)
@@ -253,8 +264,10 @@ def test_large_vocab_softmax_uses_int64_row_offsets(device: str) -> None:
 
 
 def test_large_vocab_softmax_rejects_mismatched_output(device: str) -> None:
-    """Large-vocab dispatch validates output shape, contiguity, and dtype."""
+    """Large-vocab dispatch validates logits and output shape, layout, dtype."""
     logits = torch.randn(4, 32768, dtype=torch.bfloat16, device=device)
+    with pytest.raises(ValueError):
+        softmax(logits[:, :1].expand(4, 32768))
     with pytest.raises(ValueError):
         softmax(
             logits,
