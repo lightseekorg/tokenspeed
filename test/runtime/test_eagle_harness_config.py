@@ -22,6 +22,7 @@
 settings it refuses."""
 
 import os
+import subprocess
 import sys
 import tempfile
 
@@ -311,6 +312,28 @@ def test_cost_data_tp_size(tmp_path):
     check_cost_tp_size(str(tmp_path), 2)
     with pytest.raises(ValueError, match="measured at TP 2, but this server runs TP 1"):
         check_cost_tp_size(str(tmp_path), 1)
+
+
+def test_server_args_and_cost_import_without_a_device():
+    """ServerArgs and the cost processing import on a host without a device:
+    they import the kernel sampling package, which needs one, only where they
+    use it."""
+    probe = (
+        "import torch\n"
+        "assert not torch.cuda.is_available()\n"
+        "from tokenspeed.runtime.utils.server_args import ServerArgs\n"
+        "from tokenspeed.runtime.execution.drafter.eagle_harness.cost import (\n"
+        "    max_batch_size,\n"
+        ")\n"
+        "assert max_batch_size('chain_intensity') == 512\n"
+    )
+    env = dict(
+        os.environ,
+        CUDA_VISIBLE_DEVICES="",
+        HIP_VISIBLE_DEVICES="",
+        ROCR_VISIBLE_DEVICES="",
+    )
+    subprocess.run([sys.executable, "-c", probe], env=env, check=True, timeout=300)
 
 
 if __name__ == "__main__":

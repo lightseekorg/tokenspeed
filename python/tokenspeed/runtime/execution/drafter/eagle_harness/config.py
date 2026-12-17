@@ -29,9 +29,6 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, TypeVar
 
 import torch.distributed as dist
-from tokenspeed_kernel.ops.sampling.eagle_harness import (
-    eagle_harness_sampled_max_rows,
-)
 
 from tokenspeed.runtime.execution.drafter.eagle_harness.cost import (
     CHAIN_RULE_MAX_BATCH_SIZE,
@@ -412,6 +409,11 @@ def validate_server_args(server_args: ServerArgs) -> None:
             f"--max-num-seqs {server_args.max_num_seqs}"
         )
     if server_args.enable_speculative_sampling:
+        # Imported here: the kernel package needs a device at import; ServerArgs does not.
+        from tokenspeed_kernel.ops.sampling.eagle_harness import (
+            eagle_harness_sampled_max_rows,
+        )
+
         # A sampled round draws children for requests * topk rows per depth.
         sampled_rows = eagle_harness_sampled_max_rows()
         if server_args.max_num_seqs * topk > sampled_rows:
