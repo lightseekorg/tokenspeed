@@ -36,7 +36,7 @@ PublicationPreview::PublicationPreview(const CacheStore& store, std::span<const 
     const auto add = [&](const CacheKey& key, const CacheBlockRef& block) {
         if (!block) return;  // A sliding window can already contain holes.
         produced.emplace(key, block->Location());
-        publications_.push_back({key, CacheTier::kDevice, true});
+        produced_device_keys_.push_back(key);
         protected_.emplace_back(CacheTier::kDevice, block->Location());
         // Publication deduplicates onto this canonical copy during commit.
         if (auto canonical = store.LocationOf(store.DevicePool(), key.group_id, key))
@@ -77,7 +77,6 @@ PublicationPreview::PublicationPreview(const CacheStore& store, std::span<const 
                                             : point.hash,
                         .page_offset = block % per_page};
     };
-    std::unordered_set<CacheKey, CacheKeyHash> known;
     for (const auto& point : points_) {
         const auto route =
             ResolveRecoveryRanges(store, point.tokens, store.HostPool() != nullptr, true,
@@ -86,33 +85,17 @@ PublicationPreview::PublicationPreview(const CacheStore& store, std::span<const 
                                       return first;
                                   });
         if (!route) continue;  // Incomplete output never becomes a usable fallback.
-        RecoveryIndex::Entry entry{.ready = true, .device_ready = route->device_only};
         for (const auto& range : route->dependencies) {
-            auto& paths = range.tier == CacheTier::kDevice ? entry.device_paths : entry.host_paths;
-            paths.push_back({key_at(point, range.group, range.first), key_at(point, range.group, range.past_end - 1)});
             for (auto b = range.first; b < range.past_end; ++b) {
                 const auto key = key_at(point, range.group, b);
-                if (known.insert(key).second)
-                    leaves_.push_back({key, !store.GroupIsState(range.group) && b > 0
-                                                ? std::optional{key_at(point, range.group, b - 1)}
-                                                : std::nullopt});
                 const auto& pool = range.tier == CacheTier::kDevice ? store.DevicePool() : *store.HostPool();
                 if (auto location = store.LocationOf(pool, range.group, key))
                     protected_.emplace_back(range.tier, *location);
             }
         }
-        routes_.emplace(point.hash, std::move(entry));
+        ready_hashes_.insert(point.hash);
     }
-    std::erase_if(points_, [&](const auto& point) { return !routes_.contains(point.hash); });
-}
-
-std::vector<RecoveryIndex::Leaf> PublicationPreview::Leaves(const CacheStore& store) const {
-    auto result = store.RecoveryDependencies().Leaves();
-    std::unordered_set<CacheKey, CacheKeyHash> known;
-    for (const auto& leaf : result) known.insert(leaf.key);
-    for (const auto& leaf : leaves_)
-        if (known.insert(leaf.key).second) result.push_back(leaf);
-    return result;
+    std::erase_if(points_, [&](const auto& point) { return !ready_hashes_.contains(point.hash); });
 }
 
 std::vector<CheckpointTree::RecoveryPoint> PublicationPreview::Points(const CacheStore& store) const {
@@ -156,16 +139,5 @@ std::vector<CheckpointTree::RecoveryPoint> PublicationPreview::Points(const Cach
         result.push_back(std::move(added));
     }
     return result;
-}
-
-const RecoveryIndex::Entry& PublicationPreview::At(const ContentHash& hash, const RecoveryIndex::View& view) const {
-    const auto found = routes_.find(hash);
-    return found == routes_.end() ? view.At(hash) : found->second;
-}
-
-RecoveryIndex::Entry PublicationPreview::Resolve(const ContentHash& hash, const RecoveryIndex::View& view,
-                                                 bool allow_device_copy) const {
-    if (auto found = routes_.find(hash); found != routes_.end()) return found->second;
-    return view.Resolve(hash, allow_device_copy);
 }
 }  // namespace tokenspeed

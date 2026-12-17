@@ -413,7 +413,7 @@ public:
     // Host pool parents, empty or not (0 without a Host pool).
     std::int32_t HostPoolTotalBlocks() const { return host_pool_.NumLcmBlocks(); }
     std::int32_t HostPoolPinnedBlocks() const { return coordinator_.Host().NumPinnedHostCachedBlocks(); }
-    HostCacheStats GetHostCacheStats() const;
+    HostCacheStats GetHostCacheStats(bool sync_gds_ranker = true) const;
     std::vector<CacheReleaseStats> GetCacheReleaseStats() const { return coordinator_.ReleaseStats(); }
     std::size_t DemoteSession(const std::string& id, bool ended) { return coordinator_.DemoteSession(id, ended); }
     std::size_t DemoteCacheGroups(const std::vector<std::string>& ids, bool ended) {

@@ -65,6 +65,7 @@ struct GdsMutationEvent {
     std::int32_t tokens{0};
     std::int32_t tail_tokens{0};
     std::uint64_t sequence{0};
+    std::uint64_t touch_seq{0};
     double value1{0.0};  // stamp / device_watermark
     double value2{0.0};  // host_stamp / host_watermark
 };
@@ -76,6 +77,7 @@ enum class GdsActionKind : std::uint8_t {
     kUnbacked,
     kHostOrphan,
     kHostClean,
+    kHostDiskBacked,
     kHostLogical,
 };
 
@@ -87,9 +89,12 @@ struct GdsRankedUnit {
     bool fresh{false};
     bool device_ready{false};
     bool mixed_tier{false};
+    bool is_host_leaf{
+        true};  // false = interior superseded checkpoint (evicted before frontier leaves on clean Host offload)
     std::int32_t tokens{0};
     std::int32_t fallback_tokens{0};
     std::uint64_t sequence{0};
+    std::uint64_t touch_seq{0};
     double stamp{0.0};
     double host_stamp{0.0};
     double benefit{0.0};
@@ -112,6 +117,7 @@ struct GdsCleaningUnit {
     ContentHash hash{};
     double score{0.0};
     std::uint64_t sequence{0};
+    std::uint64_t touch_seq{0};
     std::int32_t tokens{0};
     double disk_read_cost{0.0};
 };
@@ -125,6 +131,12 @@ struct GdsRankSnapshot {
     std::uint64_t bnode_table_size{0};
     std::uint64_t device_indexed_blocks{0};
     std::uint64_t host_indexed_blocks{0};
+    std::uint64_t ready_units{0};
+    std::uint64_t device_ready_units{0};
+    std::uint64_t pending_units{0};
+    std::uint64_t disk_recoverable_units{0};
+    std::uint64_t broken_units{0};
+    std::uint64_t disk_route_losses{0};
 
     // Device-tier orphans (boundary nodes with Device blocks and 0 checkpoints in subtree),
     // sorted demoted-first, deepest-first.
@@ -145,9 +157,12 @@ struct GdsRankSnapshot {
         bool dead_orphan{false};  // true = dead (0 ckpts), false = Device duplicate
     };
     std::vector<HostUnusedEntry> host_unused;
-    // Disk-backed clean Host keys sorted by lowest Disk read penalty first.
+    // Disk-backed clean Host keys sorted by lowest Disk read penalty, deepest-first (shared ancestor fallback).
     std::vector<GdsHostCleanCandidate> host_clean;
-    // Host-tier logical eviction units sorted by (ordinary, score, fresh, sequence).
+    // Host-tier Disk-backed exclusive leaf suffixes sorted by (ordinary, score, fresh, sequence).
+    // Consumed strictly before host_ranked (kHostUnbacked) so lossless offload never loses to logical eviction.
+    std::vector<GdsRankedUnit> host_backed_ranked;
+    // Host-tier unbacked logical eviction units sorted by (ordinary, score, fresh, sequence).
     std::vector<GdsRankedUnit> host_ranked;
 
     // Host -> Disk cleaning candidates sorted by (score, sequence).
@@ -165,6 +180,7 @@ struct GdsRankSnapshot {
         double benefit{0.0};
         double disk_read_cost{0.0};
         std::uint64_t sequence{0};
+        std::uint64_t touch_seq{0};
         bool fresh{false};
         bool available{false};
         bool device_ready{false};

@@ -20,7 +20,7 @@
 
 #pragma once
 
-#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "cache/coordinator/cache_store.h"
@@ -34,14 +34,10 @@ class PublicationPreview {
 public:
     PublicationPreview(const CacheStore& store, std::span<const GroupDemand> demands,
                        const CheckpointPublication& publication);
-    std::vector<RecoveryIndex::Leaf> Leaves(const CacheStore& store) const;
     std::vector<CheckpointTree::RecoveryPoint> Points(const CacheStore& store) const;
-    void Apply(RecoveryIndex::View& view) const { view.Apply(publications_); }
-    const RecoveryIndex::Entry& At(const ContentHash& hash, const RecoveryIndex::View& view) const;
-    RecoveryIndex::Entry Resolve(const ContentHash& hash, const RecoveryIndex::View& view,
-                                 bool allow_device_copy) const;
-    bool Holds(const ContentHash& hash) const { return routes_.contains(hash); }
+    bool Holds(const ContentHash& hash) const { return ready_hashes_.contains(hash); }
     const auto& Protected() const { return protected_; }
+    const auto& ProducedDeviceKeys() const { return produced_device_keys_; }
 
 private:
     struct Point {
@@ -49,10 +45,9 @@ private:
         std::int32_t tokens;
     };
     std::vector<Point> points_;
-    std::vector<RecoveryIndex::Leaf> leaves_;
-    std::vector<RecoveryIndex::View::Change> publications_;
+    std::vector<CacheKey> produced_device_keys_;
     std::vector<std::pair<CacheTier, CacheBlockLocation>> protected_;
-    std::unordered_map<ContentHash, RecoveryIndex::Entry> routes_;
+    std::unordered_set<ContentHash> ready_hashes_;
     std::vector<std::int32_t> tokens_;
     std::vector<ContentHash> hashes_;
 };

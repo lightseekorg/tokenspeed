@@ -116,23 +116,26 @@ public:
                 "GDS requires at least one State cache group");
         eviction_config_ = std::move(config);
         checkpoints_.SetGdsEnabled(UsesGds());
-        checkpoints_.SetRecoveryIndex(UsesGds() ? &recovery_index_ : nullptr);
         initGdsRanker();
     }
-    GdsEvictionStats GdsStats() const {
+    GdsEvictionStats GdsStats(bool sync = true) const {
         auto stats = gds_stats_;
         stats.watermark = checkpoints_.Watermark();
         stats.host_watermark = checkpoints_.HostWatermark();
-        const auto dependencies = recovery_index_.GetStats();
-        stats.ready_units = dependencies.ready;
-        stats.device_ready_units = dependencies.device_ready;
-        stats.pending_units = dependencies.pending;
-        stats.disk_recoverable_units = dependencies.disk_recoverable;
-        stats.disk_route_losses = dependencies.disk_route_losses;
-        stats.broken_units = dependencies.broken;
-        stats.dependency_points = dependencies.points;
-        stats.dependency_ranges = dependencies.ranges;
-        stats.dependency_leaves = dependencies.leaves;
+        if (gds_ranker_) {
+            const auto snap = sync ? gds_ranker_->CurrentSnapshot() : gds_ranker_->LatestSnapshot();
+            if (snap) {
+                stats.ready_units = snap->ready_units;
+                stats.device_ready_units = snap->device_ready_units;
+                stats.pending_units = snap->pending_units;
+                stats.disk_recoverable_units = snap->disk_recoverable_units;
+                stats.disk_route_losses = snap->disk_route_losses;
+                stats.broken_units = snap->broken_units;
+                stats.dependency_points = snap->total_checkpoints;
+                stats.dependency_ranges = snap->total_boundary_nodes;
+                stats.dependency_leaves = snap->total_boundary_nodes;
+            }
+        }
         return stats;
     }
     void CommitGdsStats(const GdsEvictionStats& stats) { gds_stats_.Add(stats); }
@@ -152,25 +155,28 @@ public:
     const PrefixCacheEvictionConfig& EvictionConfig() const { return eviction_config_; }
     bool WritesBackEvictions() const { return write_back_evictions_; }
     bool UsesGds() const { return eviction_config_.policy == PrefixCacheEvictionConfig::Policy::kGds; }
-    const RecoveryIndex& RecoveryDependencies() const { return recovery_index_; }
     GdsRankWorker* GdsRanker() const noexcept { return gds_ranker_.get(); }
 
     class GdsPlanningRoundGuard {
     public:
-        explicit GdsPlanningRoundGuard(GdsRankWorker* ranker) noexcept : ranker_{ranker} {
+        explicit GdsPlanningRoundGuard(GdsRankWorker* ranker, bool flush_on_end = true) noexcept
+            : ranker_{ranker}, flush_on_end_{flush_on_end} {
             if (ranker_) ranker_->BeginRound();
         }
         ~GdsPlanningRoundGuard() {
-            if (ranker_) ranker_->EndRound();
+            if (ranker_) ranker_->EndRound(flush_on_end_);
         }
         GdsPlanningRoundGuard(const GdsPlanningRoundGuard&) = delete;
         GdsPlanningRoundGuard& operator=(const GdsPlanningRoundGuard&) = delete;
 
     private:
         GdsRankWorker* ranker_{nullptr};
+        bool flush_on_end_{true};
     };
 
-    GdsPlanningRoundGuard BeginGdsPlanningRound() const noexcept { return GdsPlanningRoundGuard{gds_ranker_.get()}; }
+    GdsPlanningRoundGuard BeginGdsPlanningRound(bool flush_on_end = true) const noexcept {
+        return GdsPlanningRoundGuard{gds_ranker_.get(), flush_on_end};
+    }
 
     std::vector<CacheGroup>& Groups() { return groups_; }
     const std::vector<CacheGroup>& Groups() const { return groups_; }
@@ -463,7 +469,6 @@ private:
     const std::int32_t prefix_granularity_;
     // Built before the groups and dropped after them: their index entries
     // hold the trees' nodes.
-    RecoveryIndex recovery_index_;
     CheckpointTree checkpoints_;
     BoundaryTree boundary_tree_;
     std::vector<CacheGroup> groups_;

@@ -86,9 +86,10 @@ public:
     // Scheduler planning round lifecycle (deterministic TP8 1-round pipeline):
     // BeginRound() pins the target epoch to the batch already submitted at the end of the
     // previous round (so NPU forward execution overlaps background ranking).
-    // EndRound() submits all mutations accumulated during the round asynchronously.
+    // EndRound(flush_on_end) submits accumulated mutations asynchronously when flush_on_end is
+    // true and a structural cache mutation (or periodic refresh stride) occurred.
     void BeginRound() noexcept;
-    void EndRound() noexcept;
+    void EndRound(bool flush_on_end = true) noexcept;
 
     // Submits pending events asynchronously and returns their assigned commit_epoch.
     std::uint64_t FlushAsync() noexcept;
@@ -102,6 +103,11 @@ public:
     // - Outside a Scheduler planning round (e.g., direct CacheCoordinator unit tests):
     //   flushes pending events and returns the up-to-date snapshot.
     std::shared_ptr<const GdsRankSnapshot> CurrentSnapshot();
+
+    // Non-blocking read of the most recently completed background snapshot.
+    // Never flushes pending events and never waits for the worker thread; used for
+    // telemetry/metrics export so periodic stat scrapes do not stall the event loop.
+    std::shared_ptr<const GdsRankSnapshot> LatestSnapshot() const;
 
     // Deterministic wait for an exact epoch (from the ring buffer or latest if already >= epoch).
     std::shared_ptr<const GdsRankSnapshot> SnapshotAt(std::uint64_t target_epoch);
@@ -130,12 +136,14 @@ private:
     std::size_t round_depth_{0};
 
     // Shared between main thread and worker thread.
-    std::mutex mutex_;
+    mutable std::mutex mutex_;
     std::condition_variable worker_cv_;
     std::condition_variable ready_cv_;
     std::deque<PendingBatch> queue_;
     bool stop_{false};
     std::uint64_t completed_epoch_{0};
+    std::optional<std::uint64_t> pinned_epoch_;
+    std::optional<std::uint64_t> waiting_epoch_;
     std::shared_ptr<const GdsRankSnapshot> latest_snapshot_;
     static constexpr std::size_t kRingSize = 8;
     std::deque<std::shared_ptr<const GdsRankSnapshot>> snapshot_ring_;

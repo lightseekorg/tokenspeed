@@ -760,7 +760,7 @@ rust::Vec<CacheReleaseView> cache_release_stats(const tokenspeed::Scheduler& sch
 }
 
 GdsStatsView gds_stats(const tokenspeed::Scheduler& scheduler) {
-    const auto stats = scheduler.GetHostCacheStats().gds_evictions;
+    const auto stats = scheduler.GetHostCacheStats(/*sync_gds_ranker=*/false).gds_evictions;
     return GdsStatsView{
         .evicted_units = stats.evicted_units,
         .retention_rejections = stats.retention_rejections,
@@ -802,7 +802,7 @@ GdsStatsView gds_stats(const tokenspeed::Scheduler& scheduler) {
 }
 
 PrefixHitView prefix_hit_stats(const tokenspeed::Scheduler& scheduler) {
-    const tokenspeed::HostCacheStats stats = scheduler.GetHostCacheStats();
+    const tokenspeed::HostCacheStats stats = scheduler.GetHostCacheStats(/*sync_gds_ranker=*/false);
     return PrefixHitView{
         .prompt_tokens = stats.prefix_hits.prompt_tokens,
         .device_hit_tokens = stats.prefix_hits.device_hit_tokens,

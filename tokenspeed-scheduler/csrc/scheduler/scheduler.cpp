@@ -936,8 +936,8 @@ std::int32_t Scheduler::EffectiveEmptyLcmBlocks() const {
     return total - effective_used;
 }
 
-HostCacheStats Scheduler::GetHostCacheStats() const {
-    auto policy_stats = coordinator_.GdsStats();
+HostCacheStats Scheduler::GetHostCacheStats(bool sync_gds_ranker) const {
+    auto policy_stats = coordinator_.GdsStats(sync_gds_ranker);
     policy_stats.checkpoint_planned = checkpoint_stats_->planned;
     policy_stats.checkpoint_allocated = checkpoint_stats_->allocated;
     policy_stats.checkpoint_materialized = checkpoint_stats_->materialized;
@@ -1352,7 +1352,7 @@ ExecutionPlan Scheduler::PreparePrefetch() {
     if (!storage_transfers_ && !disk_transfers_ && !peer_exports_) {
         return plan;
     }
-    const auto gds_round_guard = coordinator_.Store().BeginGdsPlanningRound();
+    const auto gds_round_guard = coordinator_.Store().BeginGdsPlanningRound(/*flush_on_end=*/false);
     preparePrefetchStage(/*planning_forward=*/false);
     collectPrefetchOperations(plan, /*include_background_io=*/false);
     return plan;

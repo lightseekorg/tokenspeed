@@ -39,6 +39,7 @@
 #include "cache/coordinator/admission_types.h"
 #include "cache/coordinator/cache_evictor.h"
 #include "cache/coordinator/cache_store.h"
+#include "cache/coordinator/gds_disk_eviction.h"
 #include "cache/coordinator/prefix_prober.h"
 #include "cache/core/cache_block_ref.h"
 #include "cache/core/cache_types.h"
@@ -109,6 +110,7 @@ private:
     CacheEvictor& evictor_;
     AdmissionHistory& history_;
     const PrefixProber& prober_;
+    GdsDiskEvictionIndex gds_eviction_{store_};
 };
 
 }  // namespace tokenspeed

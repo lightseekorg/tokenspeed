@@ -51,14 +51,20 @@ void CacheBlockControl::retain() noexcept {
         if (secondary_pinned_counter_ != nullptr) {
             ++(*secondary_pinned_counter_);
         }
+        if (tertiary_pinned_counter_ != nullptr) {
+            ++(*tertiary_pinned_counter_);
+        }
     }
 }
 
-void CacheBlockControl::bindPinnedCounters(std::int32_t* primary, std::int32_t* secondary) noexcept {
-    FatalCheck(pinned_counter_ == nullptr && secondary_pinned_counter_ == nullptr,
-               "a CacheBlockControl binds pinned counters at most once");
+void CacheBlockControl::bindPinnedCounters(std::int32_t* primary, std::int32_t* secondary,
+                                           std::int32_t* tertiary) noexcept {
+    FatalCheck(
+        pinned_counter_ == nullptr && secondary_pinned_counter_ == nullptr && tertiary_pinned_counter_ == nullptr,
+        "a CacheBlockControl binds pinned counters at most once");
     pinned_counter_ = primary;
     secondary_pinned_counter_ = secondary;
+    tertiary_pinned_counter_ = tertiary;
     if (isSharedOrPending()) {
         if (primary != nullptr) {
             ++(*primary);
@@ -66,13 +72,17 @@ void CacheBlockControl::bindPinnedCounters(std::int32_t* primary, std::int32_t* 
         if (secondary != nullptr) {
             ++(*secondary);
         }
+        if (tertiary != nullptr) {
+            ++(*tertiary);
+        }
     }
 }
 
 void CacheBlockControl::unbindPinnedCounters() noexcept {
     std::int32_t* primary = std::exchange(pinned_counter_, nullptr);
     std::int32_t* secondary = std::exchange(secondary_pinned_counter_, nullptr);
-    if ((primary != nullptr || secondary != nullptr) && isSharedOrPending()) {
+    std::int32_t* tertiary = std::exchange(tertiary_pinned_counter_, nullptr);
+    if ((primary != nullptr || secondary != nullptr || tertiary != nullptr) && isSharedOrPending()) {
         if (primary != nullptr) {
             FatalCheck(*primary > 0, "pinned entry count underflowed");
             --(*primary);
@@ -80,6 +90,10 @@ void CacheBlockControl::unbindPinnedCounters() noexcept {
         if (secondary != nullptr) {
             FatalCheck(*secondary > 0, "secondary pinned entry count underflowed");
             --(*secondary);
+        }
+        if (tertiary != nullptr) {
+            FatalCheck(*tertiary > 0, "tertiary pinned entry count underflowed");
+            --(*tertiary);
         }
     }
 }
@@ -95,8 +109,9 @@ void CacheBlockControl::finishRelease(std::uint32_t state) noexcept {
         while (unique_observers_ != nullptr) {
             unique_observers_->Reset();
         }
-        FatalCheck(pinned_counter_ == nullptr && secondary_pinned_counter_ == nullptr,
-                   "a bound pinned counter must unbind before final block destruction");
+        FatalCheck(
+            pinned_counter_ == nullptr && secondary_pinned_counter_ == nullptr && tertiary_pinned_counter_ == nullptr,
+            "a bound pinned counter must unbind before final block destruction");
         object_.OwnerPool().destroyBlockControl(this);
         return;
     }
@@ -108,6 +123,10 @@ void CacheBlockControl::finishRelease(std::uint32_t state) noexcept {
         if (secondary_pinned_counter_ != nullptr) {
             FatalCheck(*secondary_pinned_counter_ > 0, "secondary pinned entry count underflowed");
             --(*secondary_pinned_counter_);
+        }
+        if (tertiary_pinned_counter_ != nullptr) {
+            FatalCheck(*tertiary_pinned_counter_ > 0, "tertiary pinned entry count underflowed");
+            --(*tertiary_pinned_counter_);
         }
         if (unique_observers_ != nullptr) {
             // Detach before callbacks: a callback can cancel another observer or
@@ -235,14 +254,14 @@ void CacheBlockUniqueObserver::unlink() noexcept {
     context_ = nullptr;
 }
 
-void CacheBlockPinnedCounterBinding::Bind(const CacheBlockRef& block, std::int32_t* primary,
-                                          std::int32_t* secondary) noexcept {
+void CacheBlockPinnedCounterBinding::Bind(const CacheBlockRef& block, std::int32_t* primary, std::int32_t* secondary,
+                                          std::int32_t* tertiary) noexcept {
     Reset();
-    if (!block || (primary == nullptr && secondary == nullptr)) {
+    if (!block || (primary == nullptr && secondary == nullptr && tertiary == nullptr)) {
         return;
     }
     control_ = block.control_;
-    control_->bindPinnedCounters(primary, secondary);
+    control_->bindPinnedCounters(primary, secondary, tertiary);
 }
 
 void CacheBlockPinnedCounterBinding::Reset() noexcept {

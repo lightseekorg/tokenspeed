@@ -64,8 +64,10 @@ class DiskTierTuning:
         host_blocks_fraction: The share of Host L2 blocks Disk operations
             may hold at once, counted in the densest group's blocks.
         write_host_blocks_fraction: Of those, the share cleaning writes may
-            hold; also sets the Host clean-reserve watermark (in whole Host
-            LCM parents) below which background cleaning runs.
+            hold concurrently.
+        clean_reserve_fraction: The share of Host L2 blocks to maintain as
+            clean (Disk-backed or empty) reserve; background cleaning runs
+            whenever clean + empty Host parents fall below this watermark.
         max_queued_cleanings: Retained for configuration compatibility;
             cleaning discovers dirty Host entries directly from residency
             under both GDS and LRU.
@@ -89,6 +91,7 @@ class DiskTierTuning:
     max_blocks_per_operation: int = 4096
     host_blocks_fraction: float = 0.25
     write_host_blocks_fraction: float = 0.5
+    clean_reserve_fraction: float = 0.5
     max_queued_cleanings: int = 1 << 16
     min_prefetch_tokens: int = 256
     wait_timeout_ms: int = 10000
@@ -118,6 +121,7 @@ class DiskTierTuning:
         for name, value in (
             ("host_blocks_fraction", self.host_blocks_fraction),
             ("write_host_blocks_fraction", self.write_host_blocks_fraction),
+            ("clean_reserve_fraction", self.clean_reserve_fraction),
         ):
             if (
                 isinstance(value, bool)
@@ -172,6 +176,9 @@ def disk_scheduler_config(tuning: DiskTierTuning, *, num_host_blocks: int):
     from tokenspeed_engine.scheduler import DiskConfig
 
     max_host_blocks = max(1, int(num_host_blocks * tuning.host_blocks_fraction))
+    clean_reserve_host_blocks = max(
+        1, int(num_host_blocks * tuning.clean_reserve_fraction)
+    )
     return DiskConfig(
         max_operations=tuning.max_operations,
         max_blocks_per_operation=tuning.max_blocks_per_operation,
@@ -185,6 +192,7 @@ def disk_scheduler_config(tuning: DiskTierTuning, *, num_host_blocks: int):
         ready_timeout_us=tuning.ready_timeout_ms * 1000,
         min_clean_tokens=tuning.min_clean_tokens,
         require_reuse_for_cleaning=tuning.require_reuse_for_cleaning,
+        clean_reserve_host_blocks=clean_reserve_host_blocks,
     )
 
 
