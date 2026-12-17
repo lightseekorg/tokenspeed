@@ -630,7 +630,7 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
 
         if tree is not None:
             raise ValueError("Packed Ascend verify requires a chain")
-        if getattr(logits_output, "logits_layout_plan", None) is not None:
+        if logits_output.logits_layout_plan is not None:
             raise NotImplementedError(
                 "Packed Ascend logits DP exchange is not yet implemented"
             )

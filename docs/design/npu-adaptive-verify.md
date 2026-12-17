@@ -6,6 +6,13 @@ the eight-token candidate window, the target may execute fewer physical
 rows. The draft, accepted outputs and recurrent state keep their original
 coordinates. Every DP participant must use the same graph ladder.
 
+Enabling `--enable-adaptive-verify` on Ascend also requires a target model
+and target attention backend (in-tree or registered through
+`tokenspeed.runtime.plugins`) that declare `supports_packed_verify = True`.
+Current in-tree Ascend attention backends keep `supports_packed_verify = False`
+and fail fast in `DFlash.bind_sampling_backend` until a packed-capable target
+attention backend is selected.
+
 | Global graph batch per rank | Physical target capacities |
 | --- | --- |
 | 1 | 8 |

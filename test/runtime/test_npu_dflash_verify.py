@@ -18,15 +18,14 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Host contracts of the Ascend adaptive DFlash graph ladder."""
+"""Host contracts and Ascend sampling checks for adaptive DFlash verification."""
 
-import ast
 import inspect
 from dataclasses import dataclass
-from pathlib import Path
 
 import pytest
 import torch
+
 from tokenspeed.runtime.execution.adaptive_verify_layout import (
     AdaptiveVerifyLayout,
     accepted_verify_rows,
@@ -42,6 +41,8 @@ from tokenspeed.runtime.execution.drafter.verify_online import (
 )
 from tokenspeed.runtime.execution.drafter.verify_sync import global_graph_batch
 from tokenspeed.runtime.sampling.ascend_packed_verify import packed_acceptance
+
+_HAS_NPU = hasattr(torch, "npu") and torch.npu.is_available()
 
 
 @pytest.fixture
@@ -176,35 +177,13 @@ def test_gpu_prefix_lengths_keeps_argsort_and_matches_ascend_without_force():
 
 
 def test_off_sample_block_preserves_legacy_subclass_greedy_head_signature():
-    dflash_path = (
-        Path(__file__).resolve().parents[2]
-        / "python/tokenspeed/runtime/execution/drafter/dflash.py"
-    )
-    tree = ast.parse(dflash_path.read_text(encoding="utf-8"))
-    sample_block_fn = next(
-        m
-        for c in tree.body
-        if isinstance(c, ast.ClassDef) and c.name == "DFlash"
-        for m in c.body
-        if isinstance(m, ast.FunctionDef) and m.name == "_sample_block"
-    )
-    ns: dict[str, object] = {"torch": torch}
-    exec(
-        compile(
-            ast.Module(body=[sample_block_fn], type_ignores=[]),
-            str(dflash_path),
-            "exec",
-        ),
-        ns,
-    )
-    sample_block = ns["_sample_block"]
+    from tokenspeed.runtime.execution.drafter.dflash import DFlash
 
-    class LegacySubclass:
-        draft_sampler = None
-        hidden_size = 4
-        _pending_confidence_out = None
-
+    class LegacySubclass(DFlash):
         def __init__(self):
+            self.draft_sampler = None
+            self.hidden_size = 4
+            self._pending_confidence_out = None
             self.calls = []
 
         # Mirrors downstream subclasses that do not accept confidence_out.
@@ -220,17 +199,16 @@ def test_off_sample_block_preserves_legacy_subclass_greedy_head_signature():
     draft_hidden = torch.zeros((2, 8, 4))
     block_ids = torch.full((2, 8), 3, dtype=torch.int32)
     next_tokens = torch.zeros((2, 8), dtype=torch.int32)
-    result = sample_block(sub, draft_hidden, block_ids, next_tokens)
+    result = sub._sample_block(draft_hidden, block_ids, next_tokens)
     assert sub.calls == [((14, 4), None)]
     assert result[:, 0].tolist() == [3, 3]
     assert (result[:, 1:] == 5).all()
 
-    class ConfidenceAwareSubclass:
-        draft_sampler = None
-        hidden_size = 4
-
-        def __init__(self, conf):
-            self._pending_confidence_out = conf
+    class ConfidenceAwareSubclass(DFlash):
+        def __init__(self):
+            self.draft_sampler = None
+            self.hidden_size = 4
+            self._pending_confidence_out = None
             self.seen_conf = None
 
         def _greedy_sample_from_vocab_parallel_head(
@@ -242,9 +220,32 @@ def test_off_sample_block_preserves_legacy_subclass_greedy_head_signature():
             return out
 
     conf = torch.zeros((2, 7, 3))
-    aware = ConfidenceAwareSubclass(conf)
-    sample_block(aware, draft_hidden, block_ids, next_tokens)
+    aware = ConfidenceAwareSubclass()
+    aware._sample_block_with_confidence(
+        draft_hidden, block_ids, next_tokens, confidence_out=conf
+    )
     assert aware.seen_conf is conf
+    assert aware._pending_confidence_out is None
+
+
+def test_bind_sampling_backend_rejects_unpacked_target_attention():
+    from tokenspeed.runtime.execution.drafter.dflash import DFlash
+    from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
+    from tokenspeed.runtime.sampling.backends.ascend_full import (
+        AscendFullSamplingBackend,
+    )
+
+    drafter = DFlash.__new__(DFlash)
+    drafter._adaptive_enabled = True
+    drafter._adaptive_target_backend = AttentionBackend.__new__(AttentionBackend)
+    assert drafter._adaptive_target_backend.supports_packed_verify is False
+
+    sampler = AscendFullSamplingBackend.__new__(AscendFullSamplingBackend)
+    assert sampler.supports_packed_verify is True
+    with pytest.raises(
+        ValueError, match="target attention does not support packed verification"
+    ):
+        drafter.bind_sampling_backend(sampler)
 
 
 def test_feedback_graph_env_uses_neutral_name():
@@ -259,145 +260,149 @@ def test_feedback_graph_env_uses_neutral_name():
     assert all(k.startswith("TOKENSPEED_VERIFY_") for k in env_keys), env_keys
 
 
-def _load_ascend_full_method(method_name: str, extra_ns: dict[str, object]):
-    ascend_full_path = (
-        Path(__file__).resolve().parents[2]
-        / "python/tokenspeed/runtime/sampling/backends/ascend_full.py"
-    )
-    tree = ast.parse(ascend_full_path.read_text(encoding="utf-8"))
-    fn = next(
-        m
-        for c in tree.body
-        if isinstance(c, ast.ClassDef) and c.name == "AscendFullSamplingBackend"
-        for m in c.body
-        if isinstance(m, ast.FunctionDef) and m.name == method_name
-    )
-    ns: dict[str, object] = dict(extra_ns)
-    exec(
-        compile(
-            ast.Module(body=[fn], type_ignores=[]),
-            str(ascend_full_path),
-            "exec",
-        ),
-        ns,
-    )
-    return ns[method_name]
-
-
+@pytest.mark.skipif(not _HAS_NPU, reason="requires Ascend NPU")
 def test_ascend_full_capture_variants_gate_packed_full_behind_diag_env(monkeypatch):
-    import os
-
+    from tokenspeed.runtime.sampling.backends.ascend_full import (
+        AscendFullSamplingBackend,
+    )
+    from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
     from tokenspeed.runtime.utils import env as env_mod
 
-    cuda_graph_capture_variants = _load_ascend_full_method(
-        "cuda_graph_capture_variants", {"os": os}
+    backend = AscendFullSamplingBackend(
+        SamplingBackendConfig(
+            synthetic_acceptance_length=None,
+            enable_speculative_sampling=False,
+            sampling_stream="batch",
+            logprob_order="torch",
+            max_bs=2,
+            max_draft_tokens_per_req=8,
+            max_req_pool_size=2,
+            vocab_size=64,
+            device="npu",
+            enable_tp_sync=False,
+            enable_packed_verify=False,
+        )
     )
     monkeypatch.delenv("TOKENSPEED_VERIFY_DIAG_PACKED_FULL", raising=False)
     monkeypatch.setitem(
         env_mod.global_server_args_dict, "enable_adaptive_verify", False
     )
-    assert cuda_graph_capture_variants(object(), 8) == ("default",)
+    assert backend.cuda_graph_capture_variants(8) == ("default",)
 
     # Adaptive verify ON without diagnostic env still captures only "default".
     monkeypatch.setitem(env_mod.global_server_args_dict, "enable_adaptive_verify", True)
-    assert cuda_graph_capture_variants(object(), 8) == ("default",)
+    assert backend.cuda_graph_capture_variants(8) == ("default",)
 
     # Diagnostic env only adds "packed_full" when adaptive verify is also ON.
     monkeypatch.setenv("TOKENSPEED_VERIFY_DIAG_PACKED_FULL", "1")
-    assert cuda_graph_capture_variants(object(), 8) == ("default", "packed_full")
+    assert backend.cuda_graph_capture_variants(8) == ("default", "packed_full")
+    assert backend.packed_profile_variants(8) == ("default",)
 
     monkeypatch.setitem(
         env_mod.global_server_args_dict, "enable_adaptive_verify", False
     )
-    assert cuda_graph_capture_variants(object(), 8) == ("default",)
+    assert backend.cuda_graph_capture_variants(8) == ("default",)
 
 
-def test_ascend_full_verify_packed_broadcasts_before_accumulate(monkeypatch):
-    from types import SimpleNamespace
+@pytest.mark.skipif(not _HAS_NPU, reason="requires Ascend NPU")
+def test_ascend_full_verify_packed_broadcasts_output_pack_and_accumulates_prefix(
+    monkeypatch,
+):
+    from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
+    from tokenspeed.runtime.sampling.backends.ascend_full import (
+        AscendFullSamplingBackend,
+    )
+    from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
+    from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
+    from tokenspeed.runtime.sampling.sampling_params import SamplingParams
 
-    from tokenspeed.runtime.sampling import ascend_packed_verify
+    batch, width, vocab = 2, 4, 64
+    broadcast_calls: list[tuple[list[int], list[int]]] = []
 
-    events: list[tuple] = []
-
-    def fake_verify_packed_chain(*args, **kwargs):
-        return (
-            torch.full((16,), 11, dtype=torch.int32),
-            torch.tensor([2, 1], dtype=torch.int32),
+    def agree_on_another_rank(self, *tensors):
+        assert len(tensors) == 1
+        assert tensors[0] is self._output_pack_buf
+        # Broadcast must happen before prefix counts are accumulated.
+        assert self._counts.sum().item() == 0
+        pack = tensors[0]
+        local_predict = pack[: batch * width].cpu().tolist()
+        local_lengths = (
+            pack[self._predict_max : self._predict_max + batch].cpu().tolist()
         )
+        broadcast_calls.append((local_predict, local_lengths))
+        # Simulate rank-0 authoritative overwrite inside _output_pack_buf.
+        rank0_predict = torch.tensor(
+            [20, 21, 22, 23, 30, 31, 32, 33], dtype=torch.int32, device=pack.device
+        )
+        rank0_lengths = torch.tensor([2, 3], dtype=torch.int32, device=pack.device)
+        pack[: batch * width].copy_(rank0_predict)
+        pack[self._predict_max : self._predict_max + batch].copy_(rank0_lengths)
 
     monkeypatch.setattr(
-        ascend_packed_verify, "verify_packed_chain", fake_verify_packed_chain
+        AscendFullSamplingBackend, "maybe_broadcast", agree_on_another_rank
     )
-
-    class FakeNanGuard:
-        @staticmethod
-        def consume_deferred_logits_audit(logits_output):
-            return None
-
-    verify_packed = _load_ascend_full_method(
-        "_verify_packed",
-        {
-            "torch": torch,
-            "NanGuard": FakeNanGuard,
-            "SPECULATIVE_ACCEPT_THRESHOLD_SINGLE": 1.0,
-            "SPECULATIVE_ACCEPT_THRESHOLD_ACC": 1.0,
-        },
+    backend = AscendFullSamplingBackend(
+        SamplingBackendConfig(
+            synthetic_acceptance_length=None,
+            enable_speculative_sampling=False,
+            sampling_stream="batch",
+            logprob_order="torch",
+            max_bs=batch,
+            max_draft_tokens_per_req=width,
+            max_req_pool_size=batch,
+            vocab_size=vocab,
+            device="npu",
+            enable_tp_sync=False,
+            enable_packed_verify=False,
+        )
     )
+    params = [
+        SamplingParams(temperature=1.0, top_k=1, top_p=1.0, seed=1),
+        SamplingParams(temperature=1.0, top_k=1, top_p=1.0, seed=2),
+    ]
+    backend.prepare_step([11, 12], [1, 2], params, num_tokens_per_req=width)
 
-    class FakeBackend:
-        def __init__(self):
-            self._coins_buf = torch.full((4, 8), 0.5)
-            self._final_coins_buf = torch.full((4,), 0.5)
-            self._sampling_workspace = object()
-            self._predict_buf = torch.zeros(32, dtype=torch.int32)
-            self._accept_length_buf = torch.zeros(4, dtype=torch.int32)
-
-        def _prepare_fallback_logits(self, logits_output, info, pending, mask):
-            return logits_output.next_token_logits
-
-        def _gather_sampling_scalars(self, slots):
-            ones = torch.ones(slots.numel())
-            return ones, torch.full((slots.numel(),), -1), ones, torch.zeros_like(ones)
-
-        def _sampling_probs(self, logits, temp, top_k, top_p, min_p):
-            return torch.softmax(logits, dim=-1)
-
-        def broadcast_verify_outputs(self):
-            events.append(("broadcast", self._accept_length_buf[:2].tolist()))
-            # Simulate rank-0 authoritative overwrite visible to all TP ranks.
-            self._predict_buf[:16].fill_(42)
-            self._accept_length_buf[:2].copy_(torch.tensor([3, 2], dtype=torch.int32))
-
-        def _accumulate_accepted_prefix(self, slots, predict, lengths, width):
-            events.append(
-                (
-                    "accumulate",
-                    int(predict[0]),
-                    lengths.tolist(),
-                    width,
-                )
-            )
-
-    backend = FakeBackend()
-    logits_output = SimpleNamespace(
-        next_token_logits=torch.zeros((4, 8)), logits_layout_plan=None
+    logits = torch.full((5, vocab), -20.0, dtype=torch.float32, device="npu")
+    logits[0, 5] = 20.0
+    logits[1, 6] = 20.0
+    logits[2, 7] = 20.0
+    logits[3, 10] = 20.0
+    logits[4, 11] = 20.0
+    logits_output = LogitsProcessorOutput(next_token_logits=logits)
+    sampling_info = SamplingBatchInfo(
+        req_pool_indices=torch.tensor([1, 2], dtype=torch.int64, device="npu")
     )
-    sampling_info = SimpleNamespace(
-        req_pool_indices=torch.tensor([0, 1], dtype=torch.int64),
-        vocab_mask=None,
-        batch_row_offset=0,
-        draft_probs=None,
+    candidates = torch.tensor(
+        [[0, 5, 6, 7], [0, 12, 13, 14]], dtype=torch.int32, device="npu"
     )
-    candidates = torch.zeros((2, 8), dtype=torch.int32)
-    indptr = torch.tensor([0, 2, 4], dtype=torch.int32)
+    query_start_loc = torch.tensor([0, 3, 5], dtype=torch.int64, device="npu")
 
-    pred, lengths = verify_packed(
-        backend,
+    pred, lengths = backend.verify(
         logits_output,
         sampling_info,
         candidates,
         tree=None,
-        query_start_loc=indptr,
+        query_start_loc=query_start_loc,
     )
-    assert events == [("broadcast", [2, 1]), ("accumulate", 42, [3, 2], 8)]
-    assert int(pred[0]) == 42 and lengths.tolist() == [3, 2]
+
+    assert broadcast_calls == [([5, 6, 7, 0, 10, 0, 0, 0], [3, 1])]
+    pack_buf = backend._output_pack_buf
+    pack_start = pack_buf.data_ptr()
+    pack_end = pack_start + pack_buf.numel() * pack_buf.element_size()
+    for tensor in (pred, lengths):
+        assert (
+            tensor.untyped_storage().data_ptr() == pack_buf.untyped_storage().data_ptr()
+        )
+        assert pack_start <= tensor.data_ptr()
+        assert tensor.data_ptr() + tensor.numel() * tensor.element_size() <= pack_end
+
+    assert pred.view(batch, width).cpu().tolist() == [
+        [20, 21, 22, 23],
+        [30, 31, 32, 33],
+    ]
+    assert lengths.cpu().tolist() == [2, 3]
+
+    expected_counts = torch.zeros((batch + 1, vocab), dtype=torch.int32)
+    expected_counts[1, [20, 21]] = 1
+    expected_counts[2, [30, 31, 32]] = 1
+    assert torch.equal(backend._counts.cpu(), expected_counts)
