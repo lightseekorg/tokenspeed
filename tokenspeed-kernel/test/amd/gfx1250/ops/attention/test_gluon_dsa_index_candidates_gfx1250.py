@@ -566,6 +566,72 @@ def test_row_bounded_candidates_match_the_gathered_selection(topk, rows_per_cu, 
     assert torch.equal(scores, expected_scores)
 
 
+@pytest.mark.parametrize("pages", [2048, 2052, 4096, 4097])
+@pytest.mark.parametrize("tied", [True, False])
+def test_row_bounded_candidates_at_tile_boundaries(pages, tied):
+    # A partial last page leaves its unused scores and all later pages unset.
+    topk = 2048
+    ends = [
+        0,
+        1,
+        2047,
+        2048,
+        2049,
+        4095,
+        4096,
+        4097,
+        6331,
+        7168,
+        8191,
+        8192,
+        8193,
+        8360,
+        12287,
+        12288,
+        12289,
+        16383,
+        16384,
+        16385,
+        20480,
+        24577,
+    ]
+    lengths = torch.tensor(ends, device="cuda", dtype=torch.int32)
+    rows = len(ends)
+    generator = torch.Generator(device="cuda").manual_seed(2026)
+    logits = torch.randn((rows, pages * _PAGE_SIZE), device="cuda", generator=generator)
+    if tied:
+        logits.round_()
+        logits[10].fill_(1.0)
+        logits[11].fill_(-float("inf"))
+        logits[12, :8200:3] = -float("inf")
+    columns = torch.arange(logits.shape[1], device="cuda")
+    logits.masked_fill_(columns[None, :] >= lengths[:, None], float("nan"))
+    positions = torch.randint(
+        0, 1 << 20, (rows, pages), device="cuda", generator=generator
+    ).int()
+    starts = torch.arange(pages, device="cuda") * _PAGE_SIZE
+    positions.masked_fill_(starts[None, :] >= lengths[:, None], -1)
+    offsets, _ = gluon_dsa_row_bounded_logical_topk_gfx1250(
+        logits, None, lengths, topk=topk
+    )
+    expected_positions, expected_scores = gather_index_candidates(
+        offsets,
+        logits,
+        positions,
+        _PAGE_SIZE,
+        lengths=lengths,
+        scores_out=torch.full((rows, topk + 2), 7.0, device="cuda"),
+    )
+    dst = torch.full_like(expected_scores, 7.0)
+    selected, scores = gluon_dsa_row_bounded_candidates_gfx1250(
+        logits, lengths, positions, page_size=_PAGE_SIZE, topk=topk, scores_out=dst
+    )
+    assert scores is dst
+    assert torch.equal(selected, expected_positions)
+    assert torch.equal(scores.view(torch.int32), expected_scores.view(torch.int32))
+    assert torch.all(dst[:, topk:] == 7.0)
+
+
 # Past the 16384 page positions staged in LDS, a row's pages map through
 # global memory (a KVP8 decode table spans --max-model-len: 16386 pages at
 # 1048560 tokens): selections that reach into the tail pages or lie only

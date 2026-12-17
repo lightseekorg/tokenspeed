@@ -1236,6 +1236,60 @@ def _finish_from_candidates(
 
 
 @gluon.jit
+def _emit_owned_single_tile(
+    candidate_logits,
+    keys,
+    offsets,
+    valid,
+    prefix,
+    remaining,
+    shared_histogram,
+    shared_positions,
+    row,
+    out,
+    scores_out,
+    out_stride: gl.constexpr,
+    scores_stride,
+    layout: gl.constexpr,
+    SHIFT: gl.constexpr,
+    TOPK: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    PAGE: gl.constexpr,
+):
+    """Scatter the ordered winners of one tile, with lower offsets winning ties."""
+    gl.barrier()
+    compared = keys if SHIFT == 0 else keys >> SHIFT
+    above = valid & (compared < prefix)
+    equal = valid & (compared == prefix)
+    # Both exclusive ranks fit in one word. No running counts are needed.
+    flags = above.to(gl.int32) | (equal.to(gl.int32) << 16)
+    ranks = gl.cumsum(flags, 0) - flags
+    greater_rank = ranks & 0xFFFF
+    equal_rank = ranks >> 16
+    count = TOPK - remaining
+    write = (above & (greater_rank < count)) | (equal & (equal_rank < remaining))
+    place = gl.where(above, greater_rank, count + equal_rank)
+    # Reserve the second half of the scratch space for non-winners.
+    lane = offsets.to(gl.int32) // (BLOCK_N // (32 * gl.num_warps()))
+    slot = gl.where(write, place, TOPK + (lane & (TOPK - 1)))
+    shared_histogram.slice(0, 2 * TOPK).scatter(offsets.to(gl.int32), slot, axis=0)
+    gl.barrier()
+    selected = shared_histogram.slice(0, TOPK).load(layout)
+    # Every output names a valid column of this single tile.
+    page = shared_positions.gather(selected // PAGE, axis=0)
+    selected, scores = _candidate_positions(
+        page,
+        selected,
+        gl.amd.cdna5.buffer_load(candidate_logits, selected),
+        selected >= 0,
+        PAGE,
+    )
+    dst = gl.arange(0, TOPK, layout=layout)
+    gl.store(scores_out + row.to(gl.int64) * scores_stride + dst, scores)
+    gl.store(out + row.to(gl.int64) * out_stride + dst, selected)
+
+
+@gluon.jit
 def _dsa_wave32_radix_topk_kernel(
     logits,
     block_table,
@@ -1412,6 +1466,130 @@ def _dsa_wave32_radix_topk_kernel(
             gl.zeros([2], gl.int32, layout=_vector_layout(gl.num_warps(), 1))
         )
 
+    # With 16 KiB of staged pages and 32 waves, an owned row often fits
+    # in eight scores per lane. Keep those scores across the radix passes.
+    # A separate single-tile path avoids carrying them around the streaming
+    # loop. The second pass can end the search, just as in the streamed path.
+    reuse_owned_tile: gl.constexpr = (
+        scores_out is not None
+        and topk == 2048
+        and BLOCK_N == 8192
+        and gl.num_warps() == 32
+        and POSITION_PAGE == 64
+        and POSITION_SLOTS == 4096
+    )
+    if reuse_owned_tile:
+        if candidate_len <= BLOCK_N:
+            offsets, values, valid = _load_topk_tile(
+                candidate_logits, 0, candidate_len, value_layout, BLOCK_N, True
+            )
+            keys = _fp32_to_topk_key(values)
+            for pass_index in gl.static_range(3):
+                radix_bits = RADIX0_BITS
+                shift = 32 - RADIX0_BITS
+                histogram = shared_histogram
+                if pass_index == 0:
+                    histogram.store(slot_zeros)
+                else:
+                    histogram = shared_histogram.slice(0, _MAX_BUCKETS)
+                    histogram.store(histogram_zeros)
+                if pass_index == 1:
+                    radix_bits = _RADIX1_BITS
+                    shift = 32 - RADIX0_BITS - _RADIX1_BITS
+                elif pass_index == 2:
+                    radix_bits = 32 - RADIX0_BITS - _RADIX1_BITS
+                    shift = 0
+                _add_histogram_tile(
+                    values,
+                    valid,
+                    prefix,
+                    histogram,
+                    shift,
+                    radix_bits,
+                    value_layout,
+                    BLOCK_N,
+                    LOAD_ELEMS,
+                    HIST_REPLICAS,
+                    pass_index == 0,
+                )
+                if pass_index == 0:
+                    if HIST_REPLICAS > 1:
+                        counts = histogram.load(slot_layout)
+                        counts = gl.sum(
+                            counts.reshape([first_buckets, HIST_REPLICAS]), axis=1
+                        )
+                        counts = gl.convert_layout(counts, first_layout)
+                    else:
+                        counts = histogram.load(first_layout)
+                    bucket, greater, bucket_count = _select_bucket(
+                        counts,
+                        remaining,
+                        gl.arange(0, first_buckets, layout=first_layout),
+                        first_group_layout,
+                    )
+                else:
+                    counts = histogram.load(histogram_layout)
+                    bucket, greater, bucket_count = _select_bucket(
+                        counts, remaining, bucket_offsets, group_layout
+                    )
+                prefix = (prefix << radix_bits) | bucket
+                remaining -= greater
+                if pass_index == 1:
+                    if bucket_count == remaining:
+                        _emit_owned_single_tile(
+                            candidate_logits,
+                            keys,
+                            offsets,
+                            valid,
+                            prefix,
+                            remaining,
+                            shared_histogram,
+                            shared_positions,
+                            row,
+                            out,
+                            scores_out,
+                            out_stride,
+                            scores_stride,
+                            output_layout,
+                            shift,
+                            topk,
+                            BLOCK_N,
+                            POSITION_PAGE,
+                        )
+                        return
+            _emit_owned_single_tile(
+                candidate_logits,
+                keys,
+                offsets,
+                valid,
+                prefix,
+                remaining,
+                shared_histogram,
+                shared_positions,
+                row,
+                out,
+                scores_out,
+                out_stride,
+                scores_stride,
+                output_layout,
+                0,
+                topk,
+                BLOCK_N,
+                POSITION_PAGE,
+            )
+            return
+
+        # Longer rows always have a full, aligned first tile. Only stream
+        # subsequent tiles, leaving the original ordered emit intact.
+        _, cached_values, cached_valid = _load_topk_tile(
+            candidate_logits, 0, candidate_len, value_layout, BLOCK_N, False
+        )
+        stream_logits = candidate_logits + BLOCK_N
+        stream_len = candidate_len - BLOCK_N
+    else:
+        stream_logits = candidate_logits
+        stream_len = candidate_len
+
     # The three-pass schedule resolves the full ordered FP32 key. Only the first
     # pass replicates the histogram: its buckets are the exponent bits, where
     # nearby scores collide; later passes bucket mantissa bits.
@@ -1432,9 +1610,23 @@ def _dsa_wave32_radix_topk_kernel(
             shift = 0
         if not (pass_index == 0 and SAMPLED_FIRST_PASS):
             full_end = candidate_len & -BLOCK_N
+            if reuse_owned_tile:
+                _add_histogram_tile(
+                    cached_values,
+                    cached_valid,
+                    prefix,
+                    histogram,
+                    shift,
+                    radix_bits,
+                    value_layout,
+                    BLOCK_N,
+                    LOAD_ELEMS,
+                    HIST_REPLICAS,
+                    pass_index == 0,
+                )
             _stream_histogram_tiles(
-                candidate_logits,
-                candidate_len,
+                stream_logits,
+                stream_len,
                 prefix,
                 histogram,
                 shift,
@@ -1446,21 +1638,38 @@ def _dsa_wave32_radix_topk_kernel(
                 pass_index == 0,
             )
             if full_end < candidate_len:
-                _accumulate_histogram_tile(
-                    candidate_logits,
-                    full_end,
-                    candidate_len,
-                    prefix,
-                    histogram,
-                    shift,
-                    radix_bits,
-                    value_layout,
-                    BLOCK_N,
-                    LOAD_ELEMS,
-                    HIST_REPLICAS,
-                    pass_index == 0,
-                    True,
-                )
+                if reuse_owned_tile and candidate_len - full_end <= 4096:
+                    _accumulate_histogram_tile(
+                        candidate_logits,
+                        full_end,
+                        candidate_len,
+                        prefix,
+                        histogram,
+                        shift,
+                        radix_bits,
+                        _vector_layout(32, 4),
+                        4096,
+                        4,
+                        HIST_REPLICAS,
+                        pass_index == 0,
+                        True,
+                    )
+                else:
+                    _accumulate_histogram_tile(
+                        candidate_logits,
+                        full_end,
+                        candidate_len,
+                        prefix,
+                        histogram,
+                        shift,
+                        radix_bits,
+                        value_layout,
+                        BLOCK_N,
+                        LOAD_ELEMS,
+                        HIST_REPLICAS,
+                        pass_index == 0,
+                        True,
+                    )
 
         if pass_index == 0 and SAMPLED_FIRST_PASS:
             bucket, greater, bucket_count = _sampled_first_pass(
