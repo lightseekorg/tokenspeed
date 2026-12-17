@@ -397,8 +397,9 @@ class DFlash2DecoderLayer(DFlashDecoderLayer):
             kv_lora_rank=int(config.kv_lora_rank),
             rope_theta=rope_theta,
             rope_scaling=rope_scaling,
-            # Match training: grow the YaRN cache on demand instead of
-            # materializing K3's one-million-token limit in every layer.
+            # For YaRN drafts, rope_cache_position_count bounds the table
+            # (native extent, shrunk or padded to the speculative tail);
+            # max_position_embeddings caps only non-YaRN tables.
             max_position_embeddings=min(
                 int(getattr(config, "max_position_embeddings", 32768)), 32768
             ),
