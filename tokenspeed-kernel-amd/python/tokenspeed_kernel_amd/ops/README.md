@@ -3187,9 +3187,9 @@ With 16-bit K/V the running maximum moves only when a page raises it by more
 than 8 (base 2), so most pages skip the accumulator rescale. With FP8 K/V the
 maximum moves on every page that raises it, as in the 4-wave loop, because FP8
 P is quantized against it. Either way a wave whose 32 rows all kept their
-maximum skips the rescale with one scalar branch. A wave uses about 196 VGPRs,
-so one 8-wave workgroup runs per CU and the split count counts each as two
-4-wave workgroups. With FP8 K/V under full attention, a one-request launch
+maximum skips the rescale with one scalar branch. Left to the compiler a wave
+uses 130-170 VGPRs, so one 8-wave workgroup runs per CU and the split count
+counts each as two 4-wave workgroups. With FP8 K/V, a one-request launch
 compiles at four waves per SIMD (128 VGPRs), so two workgroups share a CU.
 The FP8 split count starts from the 4-wave grid's, since split boundaries
 change FP8 bits; where the 8-wave grid would leave a partial round of the CUs

@@ -196,32 +196,24 @@ def _use_warp_pipeline(
     return prefix >= window_left and 1 <= rounds <= _WARP_PIPELINE_MAX_WINDOW_ROUNDS
 
 
-def _launch_options(
-    num_warps: int, *, element_size: int, window_left: int, share_cus: bool
-) -> dict:
+def _launch_options(num_warps: int, *, element_size: int, share_cus: bool) -> dict:
     """Compile options of an extend launch.
 
-    The launch has num_warps waves a work-group, K/V elements of
-    element_size bytes and window_left (-1: full attention). With share_cus
-    (_shares_cus), the 8-wave tile under full attention with FP8 K/V also
-    takes four waves a SIMD. The warm-up compiles both values of share_cus,
-    so no launch compiles.
+    The launch has num_warps waves a work-group and K/V elements of
+    element_size bytes. With share_cus (_shares_cus), the 8-wave tile with
+    FP8 K/V also takes four waves a SIMD. The warm-up compiles both values of
+    share_cus, so no launch compiles.
     """
     options = dict(num_warps=num_warps, **extern_compile_options())
-    if (
-        num_warps == _WARP_PIPELINE_NUM_WARPS
-        and element_size == 1
-        and window_left < 0
-        and share_cus
-    ):
-        # Left to the compiler, the tile's registers fit one work-group (two
-        # waves a SIMD) on a CU, and little hides its LDS reads and pipeline
-        # waits. Four waves a SIMD cap it at 128 VGPRs, so two work-groups
-        # share a CU (their K/V rings fit in LDS together). The math and its
-        # order are unchanged, so outputs stay bit-identical. The
-        # sliding-window and 16-bit K/V variants keep the compiler's
-        # occupancy: at 128 VGPRs they spill hundreds of bytes a wave.
-        # Which launches take it: see _shares_cus.
+    if num_warps == _WARP_PIPELINE_NUM_WARPS and element_size == 1 and share_cus:
+        # Left to the compiler, the tile's registers (132 VGPRs with a
+        # sliding window) fit one work-group (two waves a SIMD) on a CU, and
+        # little hides its LDS reads and pipeline waits. Four waves a SIMD cap
+        # it at 128 VGPRs, so two work-groups share a CU (their K/V rings fit
+        # in LDS together); the sliding-window variant spills one VGPR outside
+        # its loop. The math and its order are unchanged, so outputs stay
+        # bit-identical. 16-bit K/V keeps the compiler's occupancy: at 128
+        # VGPRs it spills 48 of them. Which launches take it: see _shares_cus.
         options["waves_per_eu"] = 4
     return options
 
@@ -2117,7 +2109,6 @@ def _extend(
                     **_launch_options(
                         tile[3],
                         element_size=k_cache.element_size(),
-                        window_left=window_left,
                         share_cus=share_cus,
                     ),
                 )
@@ -2150,7 +2141,6 @@ def _extend(
     launch_options = _launch_options(
         num_warps,
         element_size=k_cache.element_size(),
-        window_left=window_left,
         share_cus=_shares_cus(batch, grid_num_q_blocks * n_kv_heads * num_kv_splits),
     )
     if num_kv_splits > 1:
