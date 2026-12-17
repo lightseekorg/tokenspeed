@@ -37,9 +37,10 @@ _MAX_EXPERTS = 512
 _MAX_TOPK = 32
 _HIDDEN_ALIGNMENT = 256
 _EXPERT_ALIGNMENT = 4
-# Tiny batches below MEGA_GATE_MIN_TOKENS run faster via dsv4_linear_fp32 +
-# cuda_sqrt_softplus_topk in CUDA-graph decode on SM103; larger batches up to
-# MEGA_GATE_MAX_TOKENS warm and dispatch deep_gemm.bf16_mega_gate.
+# Crossover measured on SM103 and applied across the SM100-family capability
+# gate (10.0..10.9): tiny batches below MEGA_GATE_MIN_TOKENS run faster via
+# dsv4_linear_fp32 + cuda_sqrt_softplus_topk in CUDA-graph decode, while larger
+# batches up to MEGA_GATE_MAX_TOKENS warm and dispatch deep_gemm.bf16_mega_gate.
 MEGA_GATE_MIN_TOKENS = 48
 MEGA_GATE_MAX_TOKENS = 65536
 # Constants of DeepGEMM's sm100_bf16_mega_gate configuration heuristic.
