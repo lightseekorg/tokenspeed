@@ -431,6 +431,8 @@ impl Pool {
 
     // A finished request can publish early or in a later plan if the pool
     // was full. Both paths must order RDMA after replay materializes State.
+    // A write has one op ID and one ACK for all its source pins. A retiring
+    // State block holds the entire write, including any ready KV blocks.
     fn submit_ready(&mut self, mut ops: Vec<SharedL2OpView>) -> Result<(), PoolError> {
         if !self.retiring_pages.is_empty() {
             let (held, ready): (Vec<_>, Vec<_>) = ops.into_iter().partition(|op| {

@@ -1643,8 +1643,10 @@ The special cases, one sentence each, with where the code is:
   Before advancing Finish, Control records the live State block in each
   cache group against the release fence. Early and planned writes that
   read those sources wait for the agreed retirement, even if the pool
-  accepts the write in a later round. Other writes proceed independently.
-  The scheduler keeps the sources pinned through the pool ACK.
+  accepts the write in a later round. Each write has one operation ID and
+  one pool ACK. If a write contains both ready KV and retiring State, the
+  whole write waits and the scheduler keeps all its sources pinned through
+  the ACK. KV in a separate write can proceed independently.
 * *A write names blocks a forward in flight may still be filling.* The
   scheduler starts a publication's write in the plan after its chunk's,
   whether or not the chunk's forward landed, and the client reads the

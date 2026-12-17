@@ -150,8 +150,10 @@ enum Tiers {
     L3,
     /// A Host tier that is the proxy of a shared L2 pool.
     SharedL2,
-    /// A shared L2 pool with separate writes for KV and recurrent State.
-    SharedL2State,
+    /// A shared L2 pool with KV and recurrent State in separate or mixed writes.
+    SharedL2State {
+        max_keys_per_write: usize,
+    },
 }
 
 /// The scheduler over `tiers` for `role`, its KV cache split over
@@ -226,14 +228,14 @@ fn new_scheduler(tiers: Tiers, role: Role, kv_shard_count: usize, setup: &Setup)
              cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteThrough\n\
              cfg.shared_l2_config = ts.SharedL2Config(max_writes_in_flight=2, max_keys_per_write=64)"
         }
-        Tiers::SharedL2State => {
+        Tiers::SharedL2State { max_keys_per_write } => &format!(
             "cfg.disable_l2_cache = False\n\
              cfg.num_host_pages = 1025\n\
              cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteThrough\n\
-             cfg.shared_l2_config = ts.SharedL2Config(max_writes_in_flight=4, max_keys_per_write=1)\n\
+             cfg.shared_l2_config = ts.SharedL2Config(max_writes_in_flight=4, max_keys_per_write={max_keys_per_write})\n\
              state = ts.CacheGroupConfig('state', 0, cfg.num_device_pages, ts.AttnKind.State)\n\
              cfg.cache_groups = [*cfg.cache_groups, state]"
-        }
+        ),
     };
     let l3_default_pressure = if setup.l3_default_pressure {
         "True"
@@ -12454,7 +12456,7 @@ enum PoolEvent {
         op_id: u32,
         blocks: usize,
         commits: usize,
-        has_state: bool,
+        state_blocks: usize,
     },
     /// A write was reported finished.
     WriteDone,
@@ -12631,7 +12633,7 @@ impl PoolClient for FakePoolClient {
                         op_id: op.op_id,
                         blocks: op.keys.len(),
                         commits,
-                        has_state: op.keys.iter().any(|key| key.group_id == 1),
+                        state_blocks: op.keys.iter().filter(|key| key.group_id == 1).count(),
                     });
                 }
                 SharedL2OpKind::Release => pool.log.push(PoolEvent::Released(op.ticket)),
@@ -13131,6 +13133,21 @@ fn a_pool_command_planned_while_paused_reaches_the_client() {
 
 #[test]
 fn aborted_decode_holds_only_the_state_write_until_replay_retires() {
+    assert_aborted_decode_writes(1, &[(1, 0)], &[(1, 0), (0, 1)]);
+}
+
+#[test]
+fn aborted_decode_holds_a_mixed_kv_state_write_until_replay_retires() {
+    // Both keys share an op ID and a single ACK, even though KV is ready.
+    assert_aborted_decode_writes(2, &[], &[(1, 1)]);
+}
+
+/// Each pair counts the (KV, State) blocks submitted in one tail write.
+fn assert_aborted_decode_writes(
+    max_keys_per_write: usize,
+    before_retirement: &[(usize, usize)],
+    after_retirement: &[(usize, usize)],
+) {
     // Stop the same script just before retirement, at the fence and after the
     // pool ACK. Inspect the scheduler directly: a pending replay fence alone
     // would also make a frontend cache flush fail.
@@ -13156,7 +13173,7 @@ fn aborted_decode_holds_only_the_state_write_until_replay_retires() {
         let rank = run_scripted(
             Layout::Single,
             0,
-            Tiers::SharedL2State,
+            Tiers::SharedL2State { max_keys_per_write },
             setup,
             vec![script],
             no_reaction,
@@ -13165,8 +13182,8 @@ fn aborted_decode_holds_only_the_state_write_until_replay_retires() {
         assert_eq!(rank.outcome, Ok(()));
         assert_eq!(rank.released, [("writer".to_owned(), 4)]);
 
-        // Ignore the earlier prompt checkpoint. At the fourth commit the
-        // tail's KV can go straight to the pool, its State must wait.
+        // Ignore the earlier prompt checkpoint. The tail is published at
+        // the fourth commit, but its State is still being updated in place.
         let pool = pool.lock().unwrap();
         let tail: Vec<_> = pool
             .log
@@ -13174,16 +13191,21 @@ fn aborted_decode_holds_only_the_state_write_until_replay_retires() {
             .filter_map(|event| match event {
                 PoolEvent::Wrote {
                     commits: 4,
-                    has_state,
+                    blocks,
+                    state_blocks,
                     ..
-                } => Some(*has_state),
+                } => Some((blocks - state_blocks, *state_blocks)),
                 _ => None,
             })
             .collect();
-        let expected: &[bool] = if retired { &[false, true] } else { &[false] };
+        let expected = if retired {
+            after_retirement
+        } else {
+            before_retirement
+        };
         assert_eq!(tail, expected, "rounds={rounds}: {:?}", pool.log);
-        // All other writes have finished. Only the State source can still
-        // pin the cache, including while its write waits inside Control.
+        // The op containing State pins all its sources while held in
+        // Control and after submission, until the pool acknowledges it.
         assert_eq!(pool.writes.len(), usize::from(retired && !acknowledged));
         let scheduler = scheduler.lock().unwrap().take().unwrap();
         assert_eq!(scheduler.lock().can_clear_cache(), acknowledged);
