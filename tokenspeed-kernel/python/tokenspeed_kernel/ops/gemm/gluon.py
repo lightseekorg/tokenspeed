@@ -226,6 +226,9 @@ if platform.is_amd:
         transpose_fp32_router_weight_gfx950 as _transpose_fp32_router_weight,
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import (
+        compile_gluon_grouped_mm_mxfp8_decode_quant_gfx950 as _compile_grouped_mxfp8_quant,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import (
         gluon_grouped_mm_mxfp8_decode_quant_num_counters_gfx950 as _grouped_mxfp8_quant_counters,
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import (
@@ -881,9 +884,14 @@ if platform.is_amd:
 
         Returns:
             E4M3 codes ``[M, G * N]`` and uint8 UE8M0 scales ``[M, G * N / 32]``.
+
+        Startup kernel warmup compiles every row bucket's binary on any call,
+        so a row count it did not run compiles nothing while serving.
         """
         m, g, k = x.shape
         n = weight.shape[0] // g
+        if is_warming_up() and not torch.cuda.is_current_stream_capturing():
+            _compile_grouped_mxfp8_quant(weight, weight_scales, g)
         counters = zeroed_state(
             max(1, _grouped_mxfp8_quant_counters(m, g, n, k)),
             dtype=torch.int32,

@@ -1880,20 +1880,24 @@ def prepare_grouped_mxfp8_projection(
     groups, rows, width = weight.shape
     if not has_grouped_mxfp8_projection(1, groups, rows, width):
         return None
-    flat = weight.reshape(groups * rows, width)
-    codes, scales = quantize_fp8(
-        flat,
-        granularity="token_group",
-        group_size=32,
-        scale_encoding="ue8m0",
-    )
-    exponents = scales.to(torch.int32) - 127
-    restored = codes.float().unflatten(-1, (-1, 32)) * torch.exp2(
-        exponents.float()
-    ).unsqueeze(-1)
-    if not torch.equal(restored.flatten(-2), flat.float()):
+    values = weight.reshape(groups * rows, width // 32, 32).float()
+    # The smallest power-of-two scale that keeps each group within E4M3's
+    # 448, without an activation quantizer's amax floor, so the tiny block
+    # scales of a valid checkpoint stay exact. All-zero groups get scale 1.
+    amax = values.abs().amax(-1)
+    bits = (amax / 448).view(torch.int32)
+    biased = (bits >> 23) + ((bits & 0x7FFFFF) != 0).to(torch.int32)
+    biased = torch.where(amax > 0, biased, 127)
+    if int(biased.max()) > 254:
         return None
-    return preshuffle_mxfp8_decode_weight(codes), scales
+    scale = torch.exp2(biased.float() - 127).unsqueeze(-1)
+    codes = (values / scale).to(torch.float8_e4m3fn)
+    if not torch.equal(codes.float() * scale, values):
+        return None
+    return (
+        preshuffle_mxfp8_decode_weight(codes.flatten(-2)),
+        biased.to(torch.uint8),
+    )
 
 
 def _fp8_projection_signature():
