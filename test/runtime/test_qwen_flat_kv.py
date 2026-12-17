@@ -69,12 +69,12 @@ def build_qwen_cache(
     speculative_algorithm,
     enable_memory_saver,
     draft_config=None,
+    disaggregation_mode="null",
 ):
     """Save test configs to disk and build their runtime attention components.
 
-    Save an explicit ``draft_config`` in a subdirectory when supplied. For
-    speculation, build the draft from the path resolved by the server args
-    and include its attention components in the result.
+    Save an explicit ``draft_config`` in a subdirectory when supplied. Build
+    a draft only when the server arguments resolve a draft model path.
     """
     config.save_pretrained(model_dir)
     draft_model_path = None
@@ -93,6 +93,7 @@ def build_qwen_cache(
         max_model_len=512,
         chunked_prefill_size=128,
         disable_kvstore=True,
+        disaggregation_mode=disaggregation_mode,
         speculative_algorithm=speculative_algorithm,
         speculative_draft_model_path=draft_model_path,
         enable_memory_saver=enable_memory_saver,
@@ -101,7 +102,7 @@ def build_qwen_cache(
     args.mapping.rank = 0
     model = ModelConfig(args.model, server_args=args, model_override_args="{}")
     draft = None
-    if speculative_algorithm is not None:
+    if args.speculative_draft_model_path is not None:
         draft = ModelConfig(
             args.speculative_draft_model_path,
             server_args=args,
@@ -311,6 +312,32 @@ def test_qwen_mtp_keeps_distinct_fields_in_selected_layout(
         assert torch.all(
             pool.get_key_buffer(local_layer)[slots].view(torch.uint8) == layer_id + 1
         )
+
+
+@pytest.mark.parametrize("role", ["null", "prefill", "decode"])
+def test_qwen_dummy_budget_matches_gdn_allocation_by_role(
+    tmp_path, monkeypatch, flat_kv, role
+):
+    # A CPU arena has no RDMA registration or device pool.
+    monkeypatch.setattr(
+        "tokenspeed.runtime.layers.attention.registry.cache_arena_pool",
+        lambda **kwargs: None,
+    )
+    built = build_qwen_cache(
+        tmp_path,
+        qwen_gdn_config(full_attention_interval=4),
+        device="cpu",
+        kv_dtype="bfloat16",
+        speculative_algorithm="DUMMY",
+        enable_memory_saver=False,
+        disaggregation_mode=role,
+    )
+    assert built.draft_token_to_kv_pool is None
+    allocated = built.attn_backend.preallocate_verify_workspace(
+        2, built.attn_backend.spec_num_tokens
+    )
+    assert built.cache_storage["geometry"]["fixed_workspace_bytes"] == allocated
+    assert (allocated > 0) is (role != "prefill")
 
 
 def test_qwen_gdn_flat_kv_keeps_pd_checkpoint_groups_across_tp(tmp_path, monkeypatch):
