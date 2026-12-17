@@ -43,6 +43,7 @@ pub mod kv_events;
 pub mod l3;
 pub mod output;
 pub mod peer;
+pub mod prefill_work;
 pub mod relay;
 pub mod request;
 pub mod request_stats;
