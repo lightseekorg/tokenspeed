@@ -441,6 +441,54 @@ def kda_recurrent_layout() -> str:
     return "v_major" if v_major else "k_major"
 
 
+def try_zero_kda_prefill_rows(
+    tensors: tuple[torch.Tensor | None, ...], live_total: torch.Tensor
+) -> bool:
+    """Zero the padding of three KDA inputs in one launch when supported.
+
+    Args:
+        tensors: Independent token matrices, possibly column slices of one
+            projection. Missing entries are ignored.
+        live_total: Device scalar giving the first padding row.
+
+    Returns:
+        True if the three tails were cleared. False leaves every input
+        unchanged so the caller can use its general padding path.
+    """
+    if not current_platform().is_cdna5 or not live_total.is_cuda:
+        return False
+    inputs = tuple(x for x in tensors if x is not None)
+    if (
+        len(inputs) != 3
+        or live_total.numel() != 1
+        or live_total.dtype not in (torch.int32, torch.int64)
+    ):
+        return False
+    if any(
+        x.device != live_total.device
+        or x.dtype != torch.bfloat16
+        or x.ndim != 2
+        or x.stride(1) != 1
+        or x.stride(0) < x.shape[1]
+        or x.shape[0] != inputs[0].shape[0]
+        or x.shape[0] == 0
+        or not 0 < x.shape[1] <= 8192
+        for x in inputs
+    ):
+        return False
+    a, b, c = inputs
+    try:
+        kernel = select_kernel(
+            "attention",
+            "kda_prefill_zero_rows",
+            _attention_format_signature(a=a, b=b, c=c),
+        )
+    except NoKernelFoundError:
+        return False
+    kernel(a=a, b=b, c=c, live_total=live_total)
+    return True
+
+
 def kda_paged_prefill(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -1253,6 +1301,7 @@ __all__ = [
     "kda_retained_supported",
     "build_kda_prefill_plan",
     "share_kda_prefill_plans",
+    "try_zero_kda_prefill_rows",
     "kda_prefill_takes_plan",
     "refresh_kda_prefill_plan",
     "kda_recurrent_layout",

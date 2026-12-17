@@ -34,6 +34,7 @@ from tokenspeed_kernel.ops.attention.gdn.triton import (
     build_causal_conv1d_capacity_metadata,
     refresh_causal_conv1d_capacity_metadata,
 )
+from tokenspeed_kernel.ops.attention.kda import try_zero_kda_prefill_rows
 
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.layers.attention.backends.state.checkpoint import (
@@ -139,6 +140,10 @@ class CapacityPrefillMetadata(MambaForwardMetadata):
         Python int the capture would freeze.
         """
         live_total = self.query_start_loc[-1:]
+        if self.live_sequences is not None and try_zero_kda_prefill_rows(
+            tensors, live_total
+        ):
+            return
         for tensor in tensors:
             if tensor is not None:
                 _zero_rows_from(tensor, live_total)

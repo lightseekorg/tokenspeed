@@ -14,6 +14,7 @@ from __future__ import annotations
 from collections.abc import Callable
 
 import torch
+from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.ops.attention.kda import (
     KdaOutputNorm,
     KdaPrefillResult,
@@ -22,13 +23,75 @@ from tokenspeed_kernel.ops.attention.kda import (
     _split_verify_beta,
     apply_kda_output_norm,
 )
-from tokenspeed_kernel.platform import CapabilityRequirement
+from tokenspeed_kernel.platform import ArchVersion, CapabilityRequirement
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
 
 _DENSE_HALF_SIGNATURES = format_signatures(
     ("q", "k", "v"), "dense", {torch.float16, torch.bfloat16}
 )
+
+
+@triton.jit
+def _clear_prefill_row(ptr, row, stride, WIDTH: tl.constexpr, BLOCK: tl.constexpr):
+    for start in tl.static_range(0, WIDTH, BLOCK):
+        cols = start + tl.arange(0, BLOCK)
+        tl.store(ptr + row * stride + cols, 0, mask=cols < WIDTH)
+
+
+@triton.jit(do_not_specialize_on_alignment=["live_total"])
+def _zero_prefill_triplet(
+    a,
+    b,
+    c,
+    live_total,
+    stride_a,
+    stride_b,
+    stride_c,
+    WIDTH_A: tl.constexpr,
+    WIDTH_B: tl.constexpr,
+    WIDTH_C: tl.constexpr,
+):
+    # The row count and boundary change across replays. Only the model
+    # widths are static. Keep any columns between projection slices intact.
+    row = tl.program_id(0)
+    if row >= tl.load(live_total):
+        index = row.to(tl.int64)
+        _clear_prefill_row(a, index, stride_a, WIDTH_A, 512)
+        _clear_prefill_row(b, index, stride_b, WIDTH_B, 128 if WIDTH_B <= 128 else 512)
+        _clear_prefill_row(c, index, stride_c, WIDTH_C, 16 if WIDTH_C <= 16 else 512)
+
+
+@register_kernel(
+    "attention",
+    "kda_prefill_zero_rows",
+    name="triton_kda_prefill_zero_rows",
+    solution="triton",
+    capability=CapabilityRequirement(
+        min_arch_version=ArchVersion(12, 5),
+        max_arch_version=ArchVersion(12, 5),
+        vendors=frozenset({"amd"}),
+    ),
+    signatures=format_signatures(("a", "b", "c"), "dense", {torch.bfloat16}),
+    priority=Priority.SPECIALIZED,
+)
+def triton_kda_prefill_zero_rows(
+    a: torch.Tensor, b: torch.Tensor, c: torch.Tensor, live_total: torch.Tensor
+) -> None:
+    """Clear the projection inputs or the convolution outputs of one layer."""
+    _zero_prefill_triplet[(a.shape[0],)](
+        a,
+        b,
+        c,
+        live_total,
+        a.stride(0),
+        b.stride(0),
+        c.stride(0),
+        a.shape[1],
+        b.shape[1],
+        c.shape[1],
+        num_warps=4,
+    )
 
 
 @register_kernel(

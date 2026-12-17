@@ -240,6 +240,58 @@ def test_capacity_scrub_writes_only_the_padding_rows_of_strided_inputs():
     assert transposed[:5].eq(1).all() and transposed[5:].eq(0).all()
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_capacity_scrub_replays_projection_slices_and_convolution_rows():
+    """Replaying the same graph must follow a new live total without clearing the gate."""
+    retained = prepare_capacity_prefill_metadata(
+        _live_metadata([32] * 4, "cuda"),
+        128,
+        None,
+        checkpoints=None,
+        allow_empty_slots=False,
+        count_live=True,
+    )
+    projection = torch.empty(128, 6400, dtype=torch.bfloat16, device="cuda")
+    conv = [
+        torch.empty(128, 1536, dtype=torch.bfloat16, device="cuda") for _ in range(3)
+    ]
+
+    def clear():
+        retained.scrub_padding(
+            projection[:, :4608],
+            None,
+            None,
+            None,
+            projection[:, 6144:6272],
+            projection[:, 6272:6284],
+        )
+        retained.scrub_padding(*conv)
+
+    clear()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        clear()
+    for lengths in ([9, 24], [32] * 4, [125]):
+        prepare_capacity_prefill_metadata(
+            _live_metadata(lengths, "cuda"),
+            128,
+            retained,
+            checkpoints=None,
+            allow_empty_slots=False,
+        )
+        projection.fill_(7)
+        for tensor in conv:
+            tensor.fill_(-2)
+        graph.replay()
+        live = sum(lengths)
+        expected = torch.full_like(projection, 7)
+        expected[live:, :4608] = 0
+        expected[live:, 6144:6284] = 0
+        assert torch.equal(projection, expected)
+        for tensor in conv:
+            assert tensor[:live].eq(-2).all() and tensor[live:].eq(0).all()
+
+
 def _kernel_test_utils():
     """tokenspeed-kernel's test helpers, for ``assert_no_triton_compile``."""
     import importlib.util
