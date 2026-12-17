@@ -295,16 +295,18 @@ def gluon_dsv41_dense_prefill_gfx950(
     effective_len = gl.minimum(gl.maximum(valid_len, 0), SELECTED_WIDTH)
     num_tiles = gl.cdiv(effective_len, TILE_K)
 
-    # Stage the token's selected indices in LDS.
+    # Stage the token's selected indices in LDS, from the 64-bit base of its
+    # row: indices may exceed 2 GiB.
     index_groups = gl.allocate_shared_memory(
         gl.int32, [INDEX_GROUPS_POW2, INDEX_GROUP], layout=flat_layout
     )
     group_offsets = gl.arange(0, INDEX_GROUP, layout=index_load_layout)
+    token_indices = indices + token_idx.to(tl.int64) * SELECTED_WIDTH
     for group in gl.static_range((SELECTED_WIDTH + INDEX_GROUP - 1) // INDEX_GROUP):
         gl.amd.cdna4.async_copy.buffer_load_to_shared(
             dest=index_groups.index(group),
-            ptr=indices,
-            offsets=token_idx * SELECTED_WIDTH + group * INDEX_GROUP + group_offsets,
+            ptr=token_indices,
+            offsets=group * INDEX_GROUP + group_offsets,
             mask=group * INDEX_GROUP + group_offsets < SELECTED_WIDTH,
         )
     gl.amd.cdna4.async_copy.commit_group()
@@ -642,6 +644,11 @@ def launch_gluon_dsv41_dense_prefill_gfx950(
                     f"RoPE tables must be FP32 [positions, {_ROPE_DIM}] with an "
                     "inner stride of 1, on the same device as q"
                 )
+    kv_rows = kv.reshape(-1, 512)
+    # Both kernels read kv with 32-bit buffer byte offsets, and the generic
+    # kernel's _OOB_ROW must lie past it.
+    if kv_rows.shape[0] >= _OOB_ROW.value:
+        raise ValueError("kv must be smaller than 2 GiB")
     if _use_sparse_prefill(q, indices):
         return gluon_dsv41_dense_prefill_sparse_gfx950(
             q=q,
@@ -653,11 +660,7 @@ def launch_gluon_dsv41_dense_prefill_gfx950(
             out=output,
         )
 
-    kv_rows = kv.reshape(-1, 512)
     width = indices.shape[1]
-    # Buffer offsets are 32-bit byte offsets, and _OOB_ROW must lie past kv.
-    if kv_rows.shape[0] >= _OOB_ROW.value:
-        raise ValueError("kv must be smaller than 2 GiB")
     grid = (q.shape[0], triton.cdiv(q.shape[1], _BLOCK_H))
     gluon_dsv41_dense_prefill_gfx950[grid](
         q,

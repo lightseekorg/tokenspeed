@@ -191,7 +191,7 @@ def gluon_dsv41_dense_prefill_sparse_k64_gfx950(
     k_pos_mfma = gl.arange(0, BLOCK_K, layout=sl_k_mma)
     slot_off = gl.arange(0, BLOCK_K, layout=slot_load_layout)
     dim_kv = gl.arange(0, BLOCK_D, layout=sl_d_kv)
-    topk_base = topk_idxs + query_idx * stride_topk_m
+    topk_base = topk_idxs + query_idx.to(tl.int64) * stride_topk_m
 
     index_smem = gl.allocate_shared_memory(
         topk_idxs.dtype.element_ty, [2, BLOCK_K], slot_smem_layout
@@ -585,7 +585,7 @@ def gluon_dsv41_dense_prefill_sparse_k32_gfx950(
     k_pos = gl.arange(0, BLOCK_K, layout=sl_k_kv)
     k_pos_mfma = gl.arange(0, BLOCK_K, layout=sl_k_mma)
     dim_kv = gl.arange(0, BLOCK_D, layout=sl_d_kv)
-    topk_base = topk_idxs + query_idx * stride_topk_m
+    topk_base = topk_idxs + query_idx.to(tl.int64) * stride_topk_m
 
     gl.amd.cdna4.async_copy.wait_group(0)
     q_dot = gl.amd.cdna4.async_copy.load_shared_relaxed(q_smem, qk_a)

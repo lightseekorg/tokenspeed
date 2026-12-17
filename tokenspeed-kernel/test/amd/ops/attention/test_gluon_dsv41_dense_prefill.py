@@ -210,12 +210,20 @@ def test_gluon_dsv41_dense_prefill_registered_widths(width: int) -> None:
 @pytest.mark.skipif(not is_cdna4(), reason="gfx950 dsv41_dense_prefill gluon")
 # A 32,768-token step with every head on the rank: q is 2 GiB, then more than
 # 2 GiB. 128 heads with width 640 take the sparse kernel, whose last token row
-# starts 2**31 elements into q and out.
+# starts 2**31 elements into q and out. The launcher picks its 32-row tile at
+# this size, so the 64-row tile is called directly.
 @pytest.mark.parametrize(
-    "tokens, heads, width",
-    [(32768, 64, 128), (33024, 64, 128), (32769, 128, 640)],
+    "tokens, heads, width, block_k",
+    [
+        (32768, 64, 128, None),
+        (33024, 64, 128, None),
+        (32769, 128, 640, None),
+        (32769, 128, 640, 64),
+    ],
 )
-def test_gluon_dsv41_dense_prefill_large_q(tokens: int, heads: int, width: int) -> None:
+def test_gluon_dsv41_dense_prefill_large_q(
+    tokens: int, heads: int, width: int, block_k: int | None
+) -> None:
     device = torch.device("cuda:0")
     generator = torch.Generator(device=device).manual_seed(29)
     kv_rows = 4096
@@ -238,18 +246,34 @@ def test_gluon_dsv41_dense_prefill_large_q(tokens: int, heads: int, width: int) 
     sink = torch.randn(heads, dtype=torch.float32, device=device, generator=generator)
     scale = 512**-0.5
     out = torch.full_like(q, float("nan"))
-    dsv41.dense_prefill(
-        q,
-        kv,
-        indices,
-        lens,
-        sink,
-        scale,
-        out=out,
-        lse=None,
-        override="gluon_dsv41_dense_prefill_gfx950",
-        solution=None,
-    )
+    if block_k is None:
+        dsv41.dense_prefill(
+            q,
+            kv,
+            indices,
+            lens,
+            sink,
+            scale,
+            out=out,
+            lse=None,
+            override="gluon_dsv41_dense_prefill_gfx950",
+            solution=None,
+        )
+    else:
+        from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.dense_prefill_sparse import (
+            gluon_dsv41_dense_prefill_sparse_gfx950,
+        )
+
+        gluon_dsv41_dense_prefill_sparse_gfx950(
+            q=q,
+            kv=kv,
+            indices=indices,
+            lens=lens,
+            attn_sink=sink,
+            softmax_scale=scale,
+            out=out,
+            block_k=block_k,
+        )
     # Every element is written exactly where it belongs: rows across the whole
     # of q, including those on both sides of the 2 GiB byte and 2**31 element
     # offsets, match the reference.
@@ -261,6 +285,36 @@ def test_gluon_dsv41_dense_prefill_large_q(tokens: int, heads: int, width: int) 
     rows = torch.tensor(sorted(r for r in spread if r < tokens), device=device)
     expected = _reference(q[rows], kv, indices[rows], lens[rows], sink, scale)
     torch.testing.assert_close(out[rows], expected, atol=8e-3, rtol=8e-3)
+
+
+@pytest.mark.skipif(not is_cdna4(), reason="gfx950 dsv41_dense_prefill gluon")
+# Both kernels read kv with 32-bit buffer byte offsets, so a workspace of 2**21
+# rows (2 GiB) is refused before either launches: 16 heads take the generic
+# kernel, 64 heads at width 640 the sparse one.
+@pytest.mark.parametrize(
+    "heads, width", [(16, 128), (64, 640)], ids=["generic", "sparse"]
+)
+def test_gluon_dsv41_dense_prefill_refuses_kv_of_2gib(heads: int, width: int) -> None:
+    device = torch.device("cuda:0")
+    tokens = 4
+    q = torch.zeros((tokens, heads, 512), dtype=torch.bfloat16, device=device)
+    kv = torch.empty((2**21, 512), dtype=torch.bfloat16, device=device)
+    indices = torch.zeros((tokens, width), dtype=torch.int32, device=device)
+    lens = torch.full((tokens,), width, dtype=torch.int32, device=device)
+    sink = torch.zeros(heads, dtype=torch.float32, device=device)
+    with pytest.raises(ValueError, match="kv must be smaller than 2 GiB"):
+        dsv41.dense_prefill(
+            q,
+            kv,
+            indices,
+            lens,
+            sink,
+            512**-0.5,
+            out=None,
+            lse=None,
+            override="gluon_dsv41_dense_prefill_gfx950",
+            solution=None,
+        )
 
 
 @pytest.mark.skipif(not is_cdna5(), reason="gfx1250 dsv41_dense_prefill gluon")
