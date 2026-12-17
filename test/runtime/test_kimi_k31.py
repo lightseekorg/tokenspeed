@@ -1942,6 +1942,7 @@ def test_a_later_layer_reuses_an_every_candidate_selection(
     monkeypatch.setattr(attention, "_compute_prefill_topk_indices_portable", score)
     if placed:
         backend.cache_placement = lambda layer: object()
+        backend.history_prefill_plan = lambda: None
     second = attention._compute_prefill_topk_indices(
         _indexer_output(u, extend_len), ctx, extend_len
     )

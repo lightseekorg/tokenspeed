@@ -20,10 +20,20 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import Any
 
 import torch
+
+
+@dataclass(frozen=True)
+class DsaPrefillTopK:
+    """Selected KV slots and causal lengths consumed by sparse prefill."""
+
+    topk_slots: torch.Tensor
+    topk_lens: torch.Tensor
+    kv_seq_lens: torch.Tensor
+    max_seq_len: int
 
 
 def _prepare_dsa_topk_for_mtp_decode(

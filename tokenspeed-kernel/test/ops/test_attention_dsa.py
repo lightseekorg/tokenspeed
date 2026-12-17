@@ -382,26 +382,30 @@ def test_dsa_prefill_conversion_reads_the_page_table(device: str, topk: int) -> 
     expected = kv_workspace_slots.cpu()[rows].to(torch.int32)
     expected.masked_fill_(indices < 0, -1)
 
-    def convert(dtype, size=page_size):
+    row_starts = seq_starts[row_requests].to(device=device, dtype=torch.int32)
+    row_requests = row_requests.to(device=device, dtype=torch.int32)
+
+    def convert(dtype, first, size=page_size):
         return dsa_prefill_topk_to_global_slots(
-            positions=indices.to(device=device, dtype=dtype),
+            positions=indices[first:].to(device=device, dtype=dtype),
             kv_workspace_slots=kv_workspace_slots,
             page_table=page_table,
             page_size=size,
-            row_starts=seq_starts[row_requests].to(device=device, dtype=torch.int32),
-            row_requests=row_requests.to(device=device, dtype=torch.int32),
+            row_starts=row_starts[first:],
+            row_requests=row_requests[first:],
         )
 
     with kernel_warmup(enabled=True):
-        torch.testing.assert_close(convert(torch.int32).cpu(), expected)
+        torch.testing.assert_close(convert(torch.int32, first=0).cpu(), expected)
     with assert_no_triton_compile(
         kernels._prefill_topk_to_paged_slots_kernel,
         kernels._prefill_topk_to_global_slots_kernel,
     ):
-        torch.testing.assert_close(convert(torch.int16).cpu(), expected)
+        for dtype in (torch.int16, torch.int32):
+            torch.testing.assert_close(convert(dtype, first=1).cpu(), expected[1:])
     if topk == 2048:
         with pytest.raises(ValueError, match="positive page_size"):
-            convert(torch.int32, 0)
+            convert(torch.int32, first=0, size=0)
 
 
 @pytest.mark.parametrize("total", [1, 255, 256, 257, 513])

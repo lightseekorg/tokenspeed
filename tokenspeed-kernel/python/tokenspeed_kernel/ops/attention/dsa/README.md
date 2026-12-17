@@ -136,8 +136,9 @@ length. Selectors are tried in this order:
   `[0, length)` range in place (see "GVR top-k") for FP32 or BF16 matrices
   with unit column stride, a 16-byte aligned base and rows padded to four
   (FP32) or eight (BF16) elements. DeepGEMM's padded rows are widened.
-  GVR reuses zero row starts across layers and skips masking when no
-  window is forced, assuming finite visible logits as in non-DCP decode.
+  DCP and unfused DeepGEMM prefill share a cached buffer of zero row starts.
+  GVR skips masking when no window is forced, assuming finite visible logits
+  as in non-DCP decode.
 - On Hopper, the in-tree CuTe DSL DeepSelect selector serves `topk <= 2048`
   on CUDA FP32 matrices with unit column stride, a 16-byte aligned base, and
   rows padded to four elements. The first eager call compiles every cluster

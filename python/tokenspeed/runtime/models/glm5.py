@@ -98,6 +98,7 @@ from tokenspeed.runtime.layers.attention.dcp.placement import (
     CachePlacement,
     resolve_write_slots,
 )
+from tokenspeed.runtime.layers.attention.dsa.utils import DsaPrefillTopK
 from tokenspeed.runtime.layers.attention.page_table import (
     build_prefill_kv_workspace_slots,
 )
@@ -175,18 +176,6 @@ def _select_every_candidate(
     offsets = torch.arange(topk, dtype=row_starts.dtype, device=row_starts.device)
     selected = torch.where(offsets < lens.unsqueeze(1), offsets, -1)
     return selected, lens
-
-
-def _prefill_query_requests(
-    seq_lens: torch.Tensor, row_starts: torch.Tensor
-) -> torch.Tensor:
-    """The request of every prefill query row, as int32: the request whose
-    span of the request-major history holds the row's start."""
-    return torch.searchsorted(
-        torch.cumsum(seq_lens.to(device=row_starts.device, dtype=torch.int64), 0),
-        row_starts.long(),
-        right=True,
-    ).to(torch.int32)
 
 
 @functools.cache
@@ -274,22 +263,17 @@ class GlmDsaIndexerOutput:
         return rows if self.query_proj is None else self.query_proj(rows)
 
 
-@dataclass
-class GlmDsaPrefillTopK:
-    topk_lens: torch.Tensor
+@dataclass(frozen=True)
+class GlmDsaPrefillTopK(DsaPrefillTopK):
+    """Prefill selection plus the scoring metadata reused by later layers."""
+
     page_table: torch.Tensor
-    seq_lens: torch.Tensor
-    kv_seq_lens: torch.Tensor
-    max_seq_len: int
-    kv_workspace_slots: torch.Tensor | None
-    # Slots in the cache or gathered history read by the sparse core.
-    topk_slots: torch.Tensor
-    row_starts: torch.Tensor | None = None
-    row_ends: torch.Tensor | None = None
-    candidate_lens_cpu: torch.Tensor | None = None
-    # DCP index metadata for owned-width tiles, reused by later indexer layers.
-    dcp_index: DCPIndexMetadata | None = None
-    row_requests: torch.Tensor | None = None
+    kv_workspace_slots: torch.Tensor
+    row_starts: torch.Tensor
+    row_ends: torch.Tensor
+    row_requests: torch.Tensor
+    candidate_lens_cpu: torch.Tensor
+    dcp_index: DCPIndexMetadata | None
 
 
 @dataclass
@@ -1184,18 +1168,16 @@ class GlmDsaSparseAttentionMixin:
         indexer_output: GlmDsaIndexerOutput,
         ctx: ForwardContext,
         num_prefill_tokens: int,
-    ) -> GlmDsaPrefillTopK | None:
+    ) -> DsaPrefillTopK | None:
+        placement = ctx.attn_backend.cache_placement(self.attn_mqa)
+        history = None if placement is None else ctx.attn_backend.history_prefill_plan()
         cached = ctx.attn_backend.sparse_topk.prefill
         if (
             isinstance(cached, GlmDsaPrefillTopK)
-            and cached.kv_workspace_slots is not None
-            and cached.row_starts is not None
-            and cached.row_ends is not None
-            and cached.candidate_lens_cpu is not None
             and cached.row_starts.numel() == num_prefill_tokens
         ):
             # Every candidate is the selection whatever the layer: the last layer's stands.
-            if ctx.attn_backend.cache_placement(self.attn_mqa) is None and (
+            if placement is None and (
                 num_prefill_tokens == 0
                 or int(cached.candidate_lens_cpu.max()) <= self.index_topk
             ):
@@ -1203,7 +1185,8 @@ class GlmDsaSparseAttentionMixin:
             return self._compute_prefill_topk_indices_portable(
                 indexer_output=indexer_output,
                 ctx=ctx,
-                seq_lens=cached.seq_lens,
+                placement=placement,
+                history=history,
                 page_table=cached.page_table,
                 kv_workspace_slots=cached.kv_workspace_slots,
                 row_starts=cached.row_starts,
@@ -1278,19 +1261,23 @@ class GlmDsaSparseAttentionMixin:
             device=device,
             dtype=torch.int32,
         )
-        kv_workspace_slots = build_prefill_kv_workspace_slots(
-            page_table=page_table,
-            seq_lens=seq_lens,
-            max_seq_len=max_seq_len,
-            page_size=page_size,
-            device=device,
-            num_tokens=int(seq_lens_cpu.sum().item()),
-        )
+        if history is not None:
+            kv_workspace_slots = history.slots
+        else:
+            kv_workspace_slots = build_prefill_kv_workspace_slots(
+                page_table=page_table,
+                seq_lens=seq_lens,
+                max_seq_len=max_seq_len,
+                page_size=page_size,
+                device=device,
+                num_tokens=int(seq_lens_cpu.sum().item()),
+            )
 
         return self._compute_prefill_topk_indices_portable(
             indexer_output=indexer_output,
             ctx=ctx,
-            seq_lens=seq_lens,
+            placement=placement,
+            history=history,
             page_table=page_table,
             kv_workspace_slots=kv_workspace_slots,
             row_starts=row_starts,
@@ -1458,7 +1445,8 @@ class GlmDsaSparseAttentionMixin:
         *,
         indexer_output: GlmDsaIndexerOutput,
         ctx: ForwardContext,
-        seq_lens: torch.Tensor,
+        placement: CachePlacement | None,
+        history: HistoryPrefillPlan | None,
         page_table: torch.Tensor,
         kv_workspace_slots: torch.Tensor,
         row_starts: torch.Tensor,
@@ -1469,11 +1457,10 @@ class GlmDsaSparseAttentionMixin:
         num_prefill_tokens: int,
         topk: int,
         dcp_index: DCPIndexMetadata | None,
-        row_requests: torch.Tensor | None,
+        row_requests: torch.Tensor,
     ) -> GlmDsaPrefillTopK:
         """Prefill top-k of the round's rows. ``dcp_index`` is this forward's
-        previous indexer layer's DCP index metadata, or ``None``;
-        ``row_requests`` each row's request, if known."""
+        previous indexer layer's DCP index metadata, or ``None``."""
         q = indexer_output.query[:num_prefill_tokens].contiguous()
         # Raw BF16 weights view (may be column-split and noncompact); the top-k
         # scorer consumes the row/head strides and upcasts weights in-kernel.
@@ -1485,11 +1472,8 @@ class GlmDsaSparseAttentionMixin:
 
         max_logits_mb = int(global_server_args_dict[_INDEXER_PREFILL_MAX_LOGITS_MB_ARG])
         max_logits_bytes = max(1, max_logits_mb) * 1024 * 1024
-        placement = ctx.attn_backend.cache_placement(self.attn_mqa)
-        history = None if placement is None else ctx.attn_backend.history_prefill_plan()
         owned_index = None
         if history is not None:
-            kv_workspace_slots = history.slots
             topk_slots, topk_lens = self._select_history_prefill_topk_slots(
                 ctx,
                 history,
@@ -1518,9 +1502,8 @@ class GlmDsaSparseAttentionMixin:
                 weights,
                 index_k_cache,
                 page_table,
-                seq_lens,
-                row_starts,
-                row_ends,
+                row_requests,
+                kv_seq_lens,
                 placement=placement,
             )
             positions, topk_lens = select_dsa_topk(
@@ -1528,16 +1511,8 @@ class GlmDsaSparseAttentionMixin:
                 weights,
                 index_k_cache,
                 page_table,
-                (
-                    _prefill_query_requests(seq_lens, row_starts)
-                    if owned_index is None
-                    else owned_index.query_requests
-                ),
-                (
-                    row_ends - row_starts
-                    if owned_index is None
-                    else owned_index.causal_lens
-                ),
+                row_requests,
+                kv_seq_lens,
                 placement=placement,
                 page_size=ctx.token_to_kv_pool.index_k_page_size,
                 topk=topk,
@@ -1571,14 +1546,13 @@ class GlmDsaSparseAttentionMixin:
                 positions=positions,
                 kv_workspace_slots=kv_workspace_slots,
                 row_starts=row_starts,
-                page_table=page_table if row_requests is not None else None,
+                page_table=page_table,
                 page_size=ctx.token_to_kv_pool.index_k_page_size,
                 row_requests=row_requests,
             )
         return GlmDsaPrefillTopK(
             topk_lens=topk_lens,
             page_table=page_table,
-            seq_lens=seq_lens.to(device=q.device, dtype=torch.int32),
             kv_seq_lens=kv_seq_lens,
             max_seq_len=max_seq_len,
             kv_workspace_slots=kv_workspace_slots,
@@ -1599,7 +1573,7 @@ class GlmDsaSparseAttentionMixin:
         weights: torch.Tensor,
         row_starts: torch.Tensor,
         row_ends: torch.Tensor,
-        row_requests: torch.Tensor | None,
+        row_requests: torch.Tensor,
         candidate_lens_cpu: torch.Tensor,
         max_logits_bytes: int,
         topk: int,
@@ -1661,9 +1635,9 @@ class GlmDsaSparseAttentionMixin:
                 positions=selected,
                 kv_workspace_slots=plan.slots,
                 row_starts=row_starts[rows],
-                page_table=plan.page_table if row_requests is not None else None,
+                page_table=plan.page_table,
                 page_size=plan.page_size,
-                row_requests=None if row_requests is None else row_requests[rows],
+                row_requests=row_requests[rows],
                 out=slots[offset:end],
             )
             offset = end
@@ -1730,9 +1704,8 @@ class GlmDsaSparseAttentionMixin:
         weights: torch.Tensor,
         index_k_cache: torch.Tensor,
         page_table: torch.Tensor,
-        seq_lens: torch.Tensor,
-        row_starts: torch.Tensor,
-        row_ends: torch.Tensor,
+        row_requests: torch.Tensor,
+        kv_seq_lens: torch.Tensor,
         *,
         placement: CachePlacement,
     ) -> DCPIndexMetadata | None:
@@ -1761,8 +1734,8 @@ class GlmDsaSparseAttentionMixin:
             weights,
             index_k_cache,
             page_table,
-            _prefill_query_requests(seq_lens, row_starts),
-            row_ends - row_starts,
+            row_requests,
+            kv_seq_lens,
             placement=placement,
             page_size=ctx.token_to_kv_pool.index_k_page_size,
             query_group_size=None,
@@ -2508,7 +2481,7 @@ class GlmDsaSparseAttentionMixin:
         out_cache_loc: torch.Tensor,
         output: torch.Tensor,
         *,
-        prefill_topk: GlmDsaPrefillTopK,
+        prefill_topk: DsaPrefillTopK,
         cache_num_tokens: int | None = None,
         output_gate: torch.Tensor | None = None,
         output_fp8: GroupFp8Rows | None = None,

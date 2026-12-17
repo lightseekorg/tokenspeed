@@ -338,13 +338,13 @@ class Dots3NoteAttention(nn.Module):
             prefix[requests] + torch.arange(query.shape[0]) - query_starts[requests] + 1
         )
         starts = seq_starts[requests].to(device=query.device, dtype=torch.int32)
-        ends = starts + candidates.to(device=query.device, dtype=torch.int32)
+        kv_seq_lens = candidates.to(device=query.device, dtype=torch.int32)
         positions, counts = dsa_prefill_topk(
             index_q.contiguous(),
             weights,
             slots,
             starts,
-            ends,
+            starts + kv_seq_lens,
             topk=self.index_topk,
             softmax_scale=self.indexer.scaling,
             batch_invariant=False,
@@ -363,7 +363,7 @@ class Dots3NoteAttention(nn.Module):
             q=query,
             layer=self.attn_mqa,
             token_to_kv_pool=ctx.token_to_kv_pool,
-            kv_seq_lens=ends - starts,
+            kv_seq_lens=kv_seq_lens,
             topk_slots=prefill_topk_to_global_slots(
                 positions=positions, kv_workspace_slots=slots, row_starts=starts
             ),

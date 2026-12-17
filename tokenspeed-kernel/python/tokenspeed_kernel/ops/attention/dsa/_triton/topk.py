@@ -335,7 +335,10 @@ def _unpack_prefill_positions(position):
     return position, position >= 0
 
 
-@triton.jit(do_not_specialize=["topk"])
+# A history group's row metadata can start at any offset.
+@triton.jit(
+    do_not_specialize=["topk"], do_not_specialize_on_alignment=["row_starts_ptr"]
+)
 def _prefill_topk_to_global_slots_kernel(
     out_ptr,
     positions_ptr,
@@ -358,7 +361,10 @@ def _prefill_topk_to_global_slots_kernel(
     tl.store(out_ptr + offsets, slots, mask=col < topk)
 
 
-@triton.jit(do_not_specialize=["page_table_stride"])
+@triton.jit(
+    do_not_specialize=["page_table_stride"],
+    do_not_specialize_on_alignment=["row_requests_ptr"],
+)
 def _prefill_topk_to_paged_slots_kernel(
     out_ptr,
     positions_ptr,

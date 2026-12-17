@@ -389,7 +389,8 @@ def _first_prefill_layer(ctx, page_table, rows):
     record = layer._compute_prefill_topk_indices_portable(
         indexer_output=output,
         ctx=ctx,
-        seq_lens=torch.tensor([seq_len], dtype=torch.int32),
+        placement=_PLACEMENT,
+        history=None,
         page_table=page_table,
         kv_workspace_slots=torch.arange(seq_len),
         row_starts=row_starts,
@@ -400,7 +401,7 @@ def _first_prefill_layer(ctx, page_table, rows):
         num_prefill_tokens=rows,
         topk=_TOPK,
         dcp_index=None,
-        row_requests=None,
+        row_requests=torch.zeros(rows, dtype=torch.int32),
     )
     ctx.attn_backend.sparse_topk.prefill = record
     return layer, output, record
@@ -649,9 +650,10 @@ def test_a_history_prefill_selects_each_group_over_its_gathered_pages(monkeypatc
     record = layer._compute_prefill_topk_indices_portable(
         indexer_output=output,
         ctx=ctx,
-        seq_lens=torch.tensor([6, 5, 5], dtype=torch.int32),
+        placement=_PLACEMENT,
+        history=plan,
         page_table=torch.zeros((3, 4), dtype=torch.int32),
-        kv_workspace_slots=torch.arange(16),
+        kv_workspace_slots=plan.slots,
         row_starts=row_starts,
         row_ends=row_ends,
         candidate_lens_cpu=(row_ends - row_starts).long(),
@@ -742,9 +744,10 @@ def test_a_row_sharded_history_plan_projects_the_widest_share_on_every_rank(
     record = layer._compute_prefill_topk_indices_portable(
         indexer_output=output,
         ctx=ctx,
-        seq_lens=torch.tensor([20], dtype=torch.int32),
+        placement=_PLACEMENT,
+        history=plan,
         page_table=torch.zeros((1, 4), dtype=torch.int32),
-        kv_workspace_slots=torch.arange(20),
+        kv_workspace_slots=plan.slots,
         row_starts=torch.zeros(7, dtype=torch.int32),
         row_ends=row_ends,
         candidate_lens_cpu=row_ends.long(),
