@@ -37,7 +37,6 @@ from typing import Protocol
 import torch
 import torch.nn.functional as F
 from tokenspeed_kernel.ops.activation.triton import rmsnorm_gated_sigmoid
-from tokenspeed_kernel.ops.attention.dsa.triton import workspace_topk_to_global_slots
 from tokenspeed_kernel.ops.residual import (
     mhc_post,
     mhc_pre,
@@ -1282,17 +1281,13 @@ class Glm53FlashAttention(GlmMoeDsaAttention):
         if selected is None:
             return None
         return GlmDsaPrefillTopK(
-            workspace_indices=selected.workspace_indices,
+            topk_slots=selected.topk_slots,
             topk_lens=selected.topk_lens,
             page_table=selected.page_table,
             seq_lens=selected.seq_lens,
             kv_seq_lens=selected.kv_seq_lens,
             max_seq_len=selected.max_seq_len,
-            kv_workspace_slots=selected.kv_workspace_slots,
-            topk_slots=workspace_topk_to_global_slots(
-                workspace_indices=selected.workspace_indices,
-                kv_workspace_slots=selected.kv_workspace_slots,
-            ),
+            kv_workspace_slots=None,
         )
 
 

@@ -1263,8 +1263,6 @@ if _HAS_DEEP_GEMM:
                     out[start:end],
                     int(topk),
                 )
-        valid = out >= 0
-        out.copy_(torch.where(valid, out + row_starts.unsqueeze(1), out))
         return out, lens_out
 
 

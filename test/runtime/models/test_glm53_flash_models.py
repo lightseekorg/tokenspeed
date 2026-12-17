@@ -669,17 +669,12 @@ def test_quark_block_fp8_overrides_build_block_fp8_attention() -> None:
 
 def test_nextn_keeps_flat_kv_prefill_slots_when_compacting_topk() -> None:
     prefill = GlmDsaPrefillTopK(
-        workspace_indices=torch.tensor(
-            [[0, 1, -1], [3, 4, 5], [6, 7, 8]], dtype=torch.int32
-        ),
         topk_lens=torch.tensor([2, 3, 3], dtype=torch.int32),
         page_table=torch.empty((0, 0), dtype=torch.int32),
         seq_lens=torch.empty(0, dtype=torch.int32),
         kv_seq_lens=torch.tensor([1, 2, 3], dtype=torch.int32),
         max_seq_len=0,
-        kv_workspace_slots=torch.tensor(
-            [10, 11, -1, 20, 21, 22, 30, 31, 32], dtype=torch.int32
-        ),
+        kv_workspace_slots=None,
         topk_slots=torch.tensor(
             [[10, 11, -1], [20, 21, 22], [30, 31, 32]], dtype=torch.int32
         ),

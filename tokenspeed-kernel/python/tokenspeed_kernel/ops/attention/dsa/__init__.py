@@ -2457,8 +2457,9 @@ def dsa_prefill_topk(
     kv_workspace_slots must be int64; row_starts and row_ends must be int32.
 
     Returns:
-        Tuple of workspace row ids and valid counts. Returned indices are
-        absolute row ids into kv_workspace_slots; invalid entries are -1.
+        Request-relative positions and valid counts. Position ``p`` in row
+        ``i`` selects ``kv_workspace_slots[row_starts[i] + p]``. Invalid
+        entries are -1.
     """
     if candidate_lens_cpu is not None and (
         candidate_lens_cpu.device.type != "cpu"

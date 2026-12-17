@@ -1398,9 +1398,9 @@ KPool launchers return the scores for the caller's selection.
   with FP32 per-head `q_scales`; weights are BF16 or FP32 `[tokens, heads]`;
   `page_size` is 64; `topk` is 512, 1024, or 2048. Prefill scores the
   workspace rows `[row_starts, row_ends)` of `kv_workspace_slots` and returns
-  workspace row ids. Decode scores each request's block table up to its
-  sequence length, minus the later tokens of a `q_len_per_req` group (1 to
-  6), and returns global slots. Both pad with -1 and return the valid count.
+  positions relative to `row_starts`. Decode scores each request's block table
+  up to its sequence length, minus the later tokens of a `q_len_per_req` group
+  (1 to 6), and returns global slots. Both pad with -1 and return the valid count.
 - KPool: queries are BF16 `[tokens, 32, 128]`, weights BF16 or FP32,
   `pool_size` 4 and `page_size` 16. The page-table form sees
   `causal_lens // pool_size` pools of each token's request; the planned form
@@ -1503,7 +1503,7 @@ radix top-k as the FP8 standard-cache scorers.
 - The plane is a contiguous bf16 `[slots, 128]` matrix with no scales; slot
   `page * 64 + row` is its row. Queries are BF16 `[tokens, 32 | 64, 128]`
   without `q_scales`; weights are BF16 or FP32 with a contiguous head axis.
-- The score, workspace-row (prefill) and global-slot (decode) outputs, the
+- The score, request-relative positions (prefill) and global slots (decode), the
   `q_len_per_req` bounds, and the `topk` and `page_size` limits are those of
   the FP8 standard-cache scorers. Each row writes only its own candidate
   span of the logits.
@@ -2123,7 +2123,7 @@ Recovery, each in its own function:
 ### gfx950 DSA prefill top-k
 
 `launch_gluon_dsa_prefill_topk_fp8_rows_gfx950` scores FP8 or MXFP4 index-K
-rows into FP32 logits, then selects each row's top-k workspace rows with
+rows into FP32 logits, then selects request-relative top-k positions with
 `_dsa_topk_indices`. The MXFP4-query scorer takes the first tile, most work
 per program first, whose grid still gives every CU two programs: 16 query
 rows against 2048-key chunks on four stages, then 1024-key chunks, then 8 rows
@@ -2324,7 +2324,7 @@ the selection kernels has run (see the prefill top-k above):
 `gluon_dsa_prefill_topk_mxfp4_rows_gfx950`) declare `slot_order`
 `{"selection", "sorted"}`. Under `"sorted"` each row's selection is emitted in
 ascending token position order (decode: global slots ordered by position;
-prefill: workspace rows ascending), the same set as `"selection"`.
+prefill: request-relative positions ascending), the same set as `"selection"`.
 
 - The trivial top-k (rows of at most `topk` candidates) already emits
   positions in order. Otherwise the selection kernels (multi-CTA, one-block,

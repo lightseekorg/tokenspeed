@@ -306,15 +306,14 @@ def select_kpool_prefill_pools(
 
 @dataclass(frozen=True)
 class KPoolPrefillTopK:
-    """KPool selection output consumed by the generic DSA prefill path."""
+    """KPool selection in global FlatKV slots for the DSA prefill path."""
 
-    workspace_indices: torch.Tensor
+    topk_slots: torch.Tensor
     topk_lens: torch.Tensor
     page_table: torch.Tensor
     seq_lens: torch.Tensor
     kv_seq_lens: torch.Tensor
     max_seq_len: int
-    kv_workspace_slots: torch.Tensor
 
 
 def dsa_prefill_host_lengths(metadata: Any, num_extends: int) -> tuple[int, int]:
@@ -939,7 +938,7 @@ class KPoolRuntime:
             * 1024
             * 1024,
         )
-        selected_indices, selected_lens = kpool_expand_pools(
+        topk_slots, topk_lens = kpool_expand_pools(
             pool_ids,
             shared_plan.causal_lens,
             shared_plan.req_ids,
@@ -950,19 +949,11 @@ class KPoolRuntime:
             out=None,
             lens_out=None,
         )
-        workspace_indices = torch.arange(
-            selected_indices.numel(),
-            dtype=torch.int32,
-            device=selected_indices.device,
-        ).view_as(selected_indices)
-        workspace_indices.masked_fill_(selected_indices < 0, -1)
-
         return KPoolPrefillTopK(
-            workspace_indices=workspace_indices,
-            topk_lens=selected_lens,
+            topk_slots=topk_slots,
+            topk_lens=topk_lens,
             page_table=history_table,
             seq_lens=seq_lens,
             kv_seq_lens=shared_plan.causal_lens,
             max_seq_len=max_seq_len,
-            kv_workspace_slots=selected_indices.reshape(-1).contiguous(),
         )

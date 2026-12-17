@@ -2,8 +2,11 @@
 
 The DSA operators separate sparse-history selection from attention:
 
-- `dsa_prefill_topk` and `dsa_decode_topk` score the index cache and produce
-  padded global KV slots plus a live length for every query.
+- `dsa_prefill_topk` scores each query's `[row_start, row_end)` range and
+  returns zero-based positions within that request, padded with `-1`, plus
+  a live length. `prefill_topk_to_global_slots` looks up each position in
+  the request's page table or at `row_start + position` in the flat slot map.
+- `dsa_decode_topk` produces padded global KV slots and a live length.
 - `dsa_prefill` and `dsa_decode` consume those selected slots and read the
   latent KV cache.
 - `dsa_plan` owns optional decode planning state.
