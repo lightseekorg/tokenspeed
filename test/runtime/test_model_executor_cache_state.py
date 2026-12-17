@@ -29,6 +29,7 @@ from tokenspeed.runtime.execution.drafter.base import BaseDrafter
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.model_executor import ModelExecutor
 from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
+from tokenspeed.runtime.execution.runtime_states import RuntimeStates
 from tokenspeed.runtime.layers.logits_processor_output import LogitsProcessorOutput
 
 
@@ -213,9 +214,9 @@ def _draft_executor(events):
             pass
 
         def run(self, *, accept_lengths, **_kwargs):
-            self.lengths = accept_lengths
             events.extend(("draft-write-0", "draft-write-1", "draft-return"))
-            return torch.full_like(accept_lengths, 7)
+            # Echo the index lengths into the next round's candidate rows.
+            return accept_lengths[:, None].expand(-1, self.spec_num_tokens)
 
     class _FutureInputMap:
         def __setitem__(self, _key, _value):
@@ -233,7 +234,6 @@ def _draft_executor(events):
     )
     executor.grammar_runtime = None
     executor.drafter = _Drafter(spec_num_tokens=4)
-    executor.forward_step = SimpleNamespace(draft_overlap=None)
     executor.tree_spec = None
     executor.dspark_context_producer = None
     executor.config = SimpleNamespace(
@@ -297,15 +297,20 @@ def test_graph_commit_uses_stopped_lengths_and_joins_before_publication():
         req_pool_indices_buf=torch.arange(2),
         state_write_req_pool_indices_buf=torch.arange(2),
     )
-    executor.runtime_states.valid_cache_lengths = torch.zeros(2, dtype=torch.int32)
+    states = executor.runtime_states = RuntimeStates(2, 32, 32, 4, device="cpu")
+    states.future_input_map.fill_(-1)
     executor._run_sampling = lambda *_: (torch.arange(8), stopped)
+    commits = []
 
     @contextmanager
     def commit(lengths):
         assert lengths is stopped
-        events.append("start")
+        commits.append(lengths.tolist())
+        assert "draft-write-0" not in events
         yield
-        events.append("join")
+        assert "draft-return" in events
+        assert (states.future_input_map == -1).all()
+        assert not states.spec_candidates_ready.any()
 
     ctx = ForwardContext(
         attn_backend=None,
@@ -319,18 +324,10 @@ def test_graph_commit_uses_stopped_lengths_and_joins_before_publication():
     )
     result = executor._forward_step(bs=2, ctx=ctx, sampling_info=object())
 
+    assert commits == [[0, 2]]
     assert result[1].tolist() == [0, 2]
-    assert executor.drafter.lengths.tolist() == [1, 2]
-    assert events == [
-        "prepare-target",
-        "start",
-        "draft-write-0",
-        "draft-write-1",
-        "draft-return",
-        "join",
-        "future-input",
-        "candidates-real",
-    ]
+    assert states.future_input_map.tolist() == [[1] * 4, [2] * 4, [-1] * 4]
+    assert states.spec_candidates_ready.tolist() == [True, True, False]
 
 
 def test_non_spec_decode_routes_through_verify():
