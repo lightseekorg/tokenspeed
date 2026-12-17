@@ -21,6 +21,6 @@ install:
   - bash test/ci_system/install_deps.sh
 ut:
   commands:
-    - python3 -m pytest tokenspeed-kernel/test/ops/ -v
+    - python3 -m pytest tokenspeed-kernel/test/ops/ -v --durations=25
 report:
   github_step_summary: true
