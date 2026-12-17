@@ -108,7 +108,10 @@ def _store_index_k_kernel(
         tl.extra.cuda.gdc_launch_dependents()
 
 
-@triton.jit(do_not_specialize_on_alignment=["seq_lens", "prefix_lens"])
+@triton.jit(
+    do_not_specialize=["max_blocks"],
+    do_not_specialize_on_alignment=["seq_lens", "prefix_lens"],
+)
 def _prefill_block_score_kernel(
     index_q,
     index_k_cache,
