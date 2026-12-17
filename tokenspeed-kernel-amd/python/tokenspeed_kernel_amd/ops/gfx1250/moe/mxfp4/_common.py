@@ -553,7 +553,18 @@ class MoEConfig:
                 )
             )
 
-        if self.USE_WMMA_SCALED and WITH_X_MX_SCALE:
+        if (
+            self.USE_WMMA_SCALED
+            and WITH_X_MX_SCALE
+            and USE_GATHER
+            and BLOCK_K_SCALE < 8
+        ):
+            # A gather pads within one row, and TDM pads at intervals of at
+            # least two dwords, so a shorter E8M0 scale row stays unpadded.
+            self.shared_layout_x_scale = gl.constexpr(
+                gl.SwizzledSharedLayout(1, 1, 1, [1, 0])
+            )
+        elif self.USE_WMMA_SCALED and WITH_X_MX_SCALE:
             PAD_INTERVAL_X_SCALE = BLOCK_K_SCALE if USE_GATHER else 256
             self.shared_layout_x_scale = gl.constexpr(
                 gl.PaddedSharedLayout.with_identity_for(
