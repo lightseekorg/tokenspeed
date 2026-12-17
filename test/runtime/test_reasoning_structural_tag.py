@@ -396,17 +396,40 @@ def test_hy4_reasoning_parser_prefers_suffixed_markers_deterministically(tmp_pat
             "hy4", tok, chat_template=str(tmp_path / "missing_on_replica.jinja")
         )
 
-    # Explicit overrides naming markers absent from the checkpoint vocabulary still
-    # resolve to those template markers so engine and gateway stay aligned.
-    suffixed_only_tok = _BlockTokenizer("<think:opensource>", "</think:opensource>")
-    assert reasoning_block_markers(
-        "hy_v4", suffixed_only_tok, chat_template=str(override_file)
+    # Explicit overrides whose resolved markers cannot round-trip to single token IDs
+    # in the checkpoint vocabulary fail explicitly instead of losing prompt boundary
+    # tracking and thinking-budget enforcement.
+    from tokenspeed.runtime.grammar.reasoning_structural_tag import (
+        hy4_think_markers_from_vocab,
+    )
+
+    assert hy4_think_markers_from_vocab(
+        {"<think:opensource>", "</think:opensource>"},
+        default_template="{{ '<|assistant|><think>\\n' }}",
     ) == ("<think>", "</think>")
-    assert reasoning_block_markers(
-        "hy_v4",
-        suffixed_only_tok,
-        chat_template="{{ '<|assistant|><think:6124c78e>\\n' }}",
-    ) == ("<think:6124c78e>", "</think:6124c78e>")
+    assert hy4_think_markers_from_vocab(
+        {"<think>", "</think>"},
+        default_template="{{ '<|assistant|><think:opensource>\\n' }}",
+    ) == ("<think:opensource>", "</think:opensource>")
+
+    suffixed_only_tok = _BlockTokenizer("<think:opensource>", "</think:opensource>")
+    with pytest.raises(ValueError, match="single token IDs"):
+        reasoning_block_markers(
+            "hy_v4", suffixed_only_tok, chat_template=str(override_file)
+        )
+    with pytest.raises(ValueError, match="single token IDs"):
+        reasoning_block_markers(
+            "hy_v4",
+            suffixed_only_tok,
+            chat_template="{{ '<|assistant|><think:6124c78e>\\n' }}",
+        )
+    bare_only_tok = _BlockTokenizer("<think>", "</think>")
+    with pytest.raises(ValueError, match="single token IDs"):
+        reasoning_block_markers(
+            "hy_v4",
+            bare_only_tok,
+            chat_template="{{ '<|assistant|><think:opensource>\\n' }}",
+        )
 
     # JSON overrides extract only the string or ``chat_template`` field as SMG does,
     # ignoring unrelated keys such as ``added_tokens_decoder`` bare markers.

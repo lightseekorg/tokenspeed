@@ -195,6 +195,18 @@ def hy4_template_think_markers(template: str) -> tuple[str, str] | None:
     return None
 
 
+def _resolve_template_against_vocab(
+    template: str,
+    suffixed: list[tuple[str, str]],
+    has_bare: bool,
+) -> tuple[str, str] | None:
+    if suffixed or has_bare:
+        matched = _match_hy4_template_markers(template, suffixed, has_bare)
+        if matched is not None:
+            return matched
+    return hy4_template_think_markers(template)
+
+
 def hy4_think_markers_from_vocab(
     vocab: Iterable[str],
     *,
@@ -215,22 +227,53 @@ def hy4_think_markers_from_vocab(
                 else:
                     has_bare = True
     if override_template is not None:
-        if suffixed or has_bare:
-            matched = _match_hy4_template_markers(override_template, suffixed, has_bare)
-            if matched is not None:
-                return matched
-        unambiguous_override = hy4_template_think_markers(override_template)
-        if unambiguous_override is not None:
-            return unambiguous_override
+        matched = _resolve_template_against_vocab(override_template, suffixed, has_bare)
+        if matched is not None:
+            return matched
+    if default_template is not None:
+        matched = _resolve_template_against_vocab(default_template, suffixed, has_bare)
+        if matched is not None:
+            return matched
     if suffixed:
-        if default_template is not None:
-            matched = _match_hy4_template_markers(default_template, suffixed, has_bare)
-            if matched is not None:
-                return matched
         return min(suffixed)
     if has_bare:
         return ("<think>", "</think>")
     return ("<think>", "</think>")
+
+
+def _single_token_ids(tokenizer, markers: tuple[str, ...]) -> tuple[int, ...] | None:
+    ids = [tokenizer.convert_tokens_to_ids(marker) for marker in markers]
+    if not all(isinstance(i, int) for i in ids):
+        return None
+    if list(tokenizer.convert_ids_to_tokens(ids)) != list(markers):
+        return None
+    return tuple(ids)
+
+
+def _extract_tokenizer_default_template(tok_template: Any) -> str | None:
+    if isinstance(tok_template, str) and tok_template:
+        return tok_template
+    if isinstance(tok_template, dict):
+        default = tok_template.get("default")
+        if isinstance(default, str) and default:
+            return default
+        return next(
+            (v for v in tok_template.values() if isinstance(v, str) and v), None
+        )
+    if isinstance(tok_template, list):
+        first: str | None = None
+        for entry in tok_template:
+            if (
+                isinstance(entry, dict)
+                and isinstance(entry.get("template"), str)
+                and entry["template"]
+            ):
+                if entry.get("name") == "default":
+                    return entry["template"]
+                if first is None:
+                    first = entry["template"]
+        return first
+    return None
 
 
 def _hy4_think_markers(
@@ -247,13 +290,42 @@ def _hy4_think_markers(
     """
     override_text = resolve_chat_template_text(chat_template)
     if hasattr(tokenizer, "get_vocab"):
-        tok_template = getattr(tokenizer, "chat_template", None)
-        return hy4_think_markers_from_vocab(
-            tokenizer.get_vocab(),
-            override_template=override_text,
-            default_template=tok_template if isinstance(tok_template, str) else None,
+        vocab = tokenizer.get_vocab()
+        default_tpl = _extract_tokenizer_default_template(
+            getattr(tokenizer, "chat_template", None)
         )
+        markers = hy4_think_markers_from_vocab(
+            vocab,
+            override_template=override_text,
+            default_template=default_tpl,
+        )
+        if override_text is not None:
+            if hasattr(tokenizer, "convert_tokens_to_ids") and hasattr(
+                tokenizer, "convert_ids_to_tokens"
+            ):
+                ok = _single_token_ids(tokenizer, markers) is not None
+            else:
+                ok = markers[0] in vocab and markers[1] in vocab
+            if not ok:
+                raise ValueError(
+                    f"HY4 chat_template override resolved reasoning markers {markers!r} "
+                    "that do not round-trip to single token IDs in the tokenizer vocabulary"
+                )
+        return markers
     if override_text is not None:
+        if hasattr(tokenizer, "convert_tokens_to_ids") and hasattr(
+            tokenizer, "convert_ids_to_tokens"
+        ):
+            markers = hy4_template_think_markers(override_text) or (
+                "<think>",
+                "</think>",
+            )
+            if _single_token_ids(tokenizer, markers) is None:
+                raise ValueError(
+                    f"HY4 chat_template override resolved reasoning markers {markers!r} "
+                    "that do not round-trip to single token IDs in the tokenizer vocabulary"
+                )
+            return markers
         matched = hy4_template_think_markers(override_text)
         if matched is not None:
             return matched
@@ -579,15 +651,6 @@ class ReasoningGrammar:
     markers: tuple[int, int] | None
     implicit_closer: tuple[int, ...]
     boundary: MessageBoundary | None
-
-
-def _single_token_ids(tokenizer, markers: tuple[str, ...]) -> tuple[int, ...] | None:
-    ids = [tokenizer.convert_tokens_to_ids(marker) for marker in markers]
-    if not all(isinstance(i, int) for i in ids):
-        return None
-    if list(tokenizer.convert_ids_to_tokens(ids)) != list(markers):
-        return None
-    return tuple(ids)
 
 
 def _reasoning_marker_ids(

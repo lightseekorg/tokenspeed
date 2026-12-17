@@ -833,8 +833,8 @@ def test_hy4_gateway_format_aligns_with_resolved_markers_or_rejects_mismatch(tmp
         "qwen3",
     ]
 
-    # Suffixed-only checkpoint vocabulary still honors explicit bare or custom-suffix
-    # template overrides consistently across gateway validation and engine grammar.
+    # Overrides whose markers do not round-trip to single token IDs in the checkpoint
+    # vocabulary are rejected on both suffixed-only and bare-only vocabularies.
     suffixed_only_dir = tmp_path / "Hy4-flash-suffixed-only"
     suffixed_only_dir.mkdir()
     (suffixed_only_dir / "config.json").write_text(
@@ -864,16 +864,38 @@ def test_hy4_gateway_format_aligns_with_resolved_markers_or_rejects_mismatch(tmp
             "qwen3",
         ],
     )
-    assert _smg_parser_args(gw_suffixed_bare_qwen3) == [
-        "--model",
-        str(suffixed_only_dir),
-        "--chat-template",
-        str(bare_override),
-        "--tool-call-parser",
-        "qwen3",
-        "--reasoning-parser",
-        "qwen3",
-    ]
+    with pytest.raises(ServeConfigError, match="single token IDs"):
+        _smg_parser_args(gw_suffixed_bare_qwen3)
+
+    bare_only_dir = tmp_path / "Hy4-flash-bare-only"
+    bare_only_dir.mkdir()
+    (bare_only_dir / "config.json").write_text(
+        (model_dir / "config.json").read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    (bare_only_dir / "tokenizer.json").write_text(
+        json.dumps(
+            {
+                "added_tokens": [
+                    {"content": "<think>"},
+                    {"content": "</think>"},
+                    {"content": "<tool_calls:opensource>"},
+                    {"content": "</tool_calls:opensource>"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    _, gw_bare_vocab_opensource_override = _args_with_default_model_parsers(
+        ["--model", str(bare_only_dir)],
+        [
+            "--model",
+            str(bare_only_dir),
+            "--chat-template",
+            str(json_override),
+        ],
+    )
+    with pytest.raises(ServeConfigError, match="single token IDs"):
+        _smg_parser_args(gw_bare_vocab_opensource_override)
 
     custom_suffix_override = tmp_path / "custom_suffix.jinja"
     custom_suffix_override.write_text(
@@ -888,8 +910,90 @@ def test_hy4_gateway_format_aligns_with_resolved_markers_or_rejects_mismatch(tmp
             str(custom_suffix_override),
         ],
     )
-    with pytest.raises(ServeConfigError, match="think:6124c78e"):
+    with pytest.raises(ServeConfigError, match="single token IDs"):
         _smg_parser_args(gw_custom_suffix)
+
+    # processor_config.json chat_template is ignored (SMG only discovers
+    # chat_template.json for the legacy processor role, and drops uncompilable or
+    # thinking-preparation-mismatched legacy templates).
+    proc_ignored_dir = tmp_path / "Hy4-proc-ignored"
+    proc_ignored_dir.mkdir()
+    (proc_ignored_dir / "config.json").write_text(
+        (model_dir / "config.json").read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    (proc_ignored_dir / "tokenizer.json").write_text(
+        (model_dir / "tokenizer.json").read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    (proc_ignored_dir / "chat_template.jinja").write_text(
+        "{% if enable_thinking is defined and not enable_thinking %}"
+        "<think:opensource></think:opensource>{% else %}<think:opensource>{% endif %}",
+        encoding="utf-8",
+    )
+    (proc_ignored_dir / "processor_config.json").write_text(
+        json.dumps({"chat_template": "{{ '<think>' }}"}), encoding="utf-8"
+    )
+    _, gw_proc_ignored = _args_with_default_model_parsers(
+        ["--model", str(proc_ignored_dir)], ["--model", str(proc_ignored_dir)]
+    )
+    assert _smg_parser_args(gw_proc_ignored)[-4:] == [
+        "--reasoning-parser",
+        "hy4",
+        "--tool-call-parser",
+        "hy4",
+    ]
+    # A chat_template.json that disagrees with chat_template.jinja on enable_thinking
+    # preparation (or fails Jinja compilation) is dropped by SMG and does not block.
+    (proc_ignored_dir / "chat_template.json").write_text(
+        json.dumps({"chat_template": "{{ '<think>' }}"}), encoding="utf-8"
+    )
+    assert _smg_parser_args(gw_proc_ignored)[-4:] == [
+        "--reasoning-parser",
+        "hy4",
+        "--tool-call-parser",
+        "hy4",
+    ]
+
+    # Named tool_use entry in tokenizer_config.json is used for tool-marker validation
+    # when SMG renders tool requests through tool_use and tool-free requests through
+    # a compatible legacy chat_template.json.
+    named_tool_dir = tmp_path / "Hy4-named-tool-use"
+    named_tool_dir.mkdir()
+    (named_tool_dir / "config.json").write_text(
+        (model_dir / "config.json").read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    (named_tool_dir / "tokenizer.json").write_text(
+        (model_dir / "tokenizer.json").read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    (named_tool_dir / "tokenizer_config.json").write_text(
+        json.dumps(
+            {
+                "chat_template": [
+                    {
+                        "name": "default",
+                        "template": "{{ '<think:opensource><tool_calls>' }}",
+                    },
+                    {
+                        "name": "tool_use",
+                        "template": "{{ '<think:opensource><tool_calls:opensource>' }}",
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    (named_tool_dir / "chat_template.json").write_text(
+        json.dumps({"chat_template": "{{ '<think:opensource>' }}"}),
+        encoding="utf-8",
+    )
+    _, gw_named_tool = _args_with_default_model_parsers(
+        ["--model", str(named_tool_dir)], ["--model", str(named_tool_dir)]
+    )
+    assert _smg_parser_args(gw_named_tool)[-4:] == [
+        "--reasoning-parser",
+        "hy4",
+        "--tool-call-parser",
+        "hy4",
+    ]
 
     # Conflicting tokenizer_config.json vs legacy processor chat_template.json
     # templates are rejected in either direction unless an explicit --chat-template
