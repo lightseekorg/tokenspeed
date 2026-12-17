@@ -1668,6 +1668,30 @@ def matmul(
         **(
             {
                 "N_TILES": n_tiles,
+                # Four full N tiles reuse one three-slot activation ring
+                # for the grouped down projection at 288 rows of 16 routes.
+                "REUSE_X": (
+                    n_tiles == 4
+                    and M == 288 * 16
+                    and K == 384
+                    and N == 3584
+                    and kplane_rows == N
+                    and n_valid_slices == 896
+                    and block_m == 16
+                    and block_k == block_n == 128
+                    and num_buffers == 3
+                    and num_warps == 4
+                    and not partial_tdm
+                    and gather_indx is None
+                    and has_scatter
+                    and y_rows == M
+                    and activation_reduction_n == 1
+                    and bias is None
+                    and a_scale is None
+                    and b_scale is not None
+                    and a_torch.dtype == torch.float8_e4m3fn
+                    and out_dtype == torch.bfloat16
+                ),
                 "W_CACHE_MODIFIER": _decode_w_cache_modifier(
                     int(b_torch.shape[0]) if b_torch.ndim == 3 else 1, K, N, M
                 ),

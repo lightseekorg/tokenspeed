@@ -736,8 +736,10 @@ def test_gfx1250_fp8_route_casts_in_the_routing_launch(
         assert torch.equal(actual, reference)
 
 
+@pytest.mark.parametrize("center", [8, 288])
 def test_kimi_k3_tp_situ_reuse_down_tiles_gfx1250(
     monkeypatch: pytest.MonkeyPatch,
+    center: int,
 ) -> None:
     generator = torch.Generator(device="cuda").manual_seed(5409)
     module, raw = _make_mxfp4_module(
@@ -750,14 +752,22 @@ def test_kimi_k3_tp_situ_reuse_down_tiles_gfx1250(
     del raw
     plan = _make_plan()
     kernel_moe_process_weights(plan, module)
-    # One N tile per program always loads its own activation rows.
-    key = (896, 3584, 384, 16, True, True)
-    single = tuple(
-        (lo, hi, block_k, depth, 1, in_place)
-        for lo, hi, block_k, depth, _, in_place in fused._ROUTE_FREE_DECODE[key]
-    )
 
-    for rows in (7, 8, 9):
+    # One N tile per program always loads its own activation rows.
+    def single_tile(patch: pytest.MonkeyPatch) -> None:
+        if center == 8:
+            key = (896, 3584, 384, 16, True, True)
+            single = tuple(
+                (lo, hi, block_k, depth, 1, in_place)
+                for lo, hi, block_k, depth, _, in_place in fused._ROUTE_FREE_DECODE[key]
+            )
+            patch.setitem(fused._ROUTE_FREE_DECODE, key, single)
+        else:
+            patch.setitem(
+                fused._DECODE_DOWN_N_TILES, (896, 3584, 384, 16), ((1, 289, 1),)
+            )
+
+    for rows in (center - 1, center, center + 1):
         x = torch.randn(
             rows, 3584, dtype=torch.bfloat16, device="cuda", generator=generator
         )
@@ -784,7 +794,7 @@ def test_kimi_k3_tp_situ_reuse_down_tiles_gfx1250(
         )
 
         with monkeypatch.context() as patch:
-            patch.setitem(fused._ROUTE_FREE_DECODE, key, single)
+            single_tile(patch)
             ref = apply().clone()
         assert torch.isfinite(ref).all() and torch.count_nonzero(ref) > 0
         apply()
@@ -798,12 +808,12 @@ def test_kimi_k3_tp_situ_reuse_down_tiles_gfx1250(
         torch.cuda.synchronize()
         assert torch.equal(result.view(torch.uint8), ref.view(torch.uint8))
         assert torch.all(lane[:, 3584:] == 7)
-        if rows == 8:
+        if rows == center:
             for _ in range(8):
                 ids.random_(0, 896, generator=generator)
                 x.normal_(generator=generator)
                 with monkeypatch.context() as patch:
-                    patch.setitem(fused._ROUTE_FREE_DECODE, key, single)
+                    single_tile(patch)
                     ref = apply().clone()
                 routed.fill_(7)
                 graph.replay()

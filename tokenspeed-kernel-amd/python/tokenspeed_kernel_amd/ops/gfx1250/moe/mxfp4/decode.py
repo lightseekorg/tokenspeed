@@ -545,6 +545,47 @@ def _store_decode_tile(
     )
 
 
+@gluon.jit
+def _reuse_x_step(
+    pgm: MoEPipelinedProgram,
+    acc,
+    i: gl.constexpr,
+    steps: gl.constexpr,
+    W_CACHE_MODIFIER: gl.constexpr,
+):
+    # Three K steps fit the entire activation in the three ring slots.
+    # The prologue and peeled step issued W0 W1 X0 X1 X2 W2. Each W is a
+    # weight and a scale transfer. Rotate only W for subsequent N tiles.
+    cfg = pgm.cfg
+    gl.static_assert(cfg.NUM_BUFFERS == 3)
+    gl.static_assert(not cfg.FUSE_X_W and not cfg.FUSE_W_W_SCALE)
+    gl.static_assert(not cfg.WITH_X_MX_SCALE and cfg.WITH_W_MX_SCALE)
+    if i + 2 < steps:
+        _issue_w_loads(
+            cfg,
+            pgm.w_desc,
+            pgm.w_scale_desc,
+            pgm.w_buffer,
+            pgm.w_scale_buffer,
+            i + 2,
+            1,
+            3,
+            cache_modifier=W_CACHE_MODIFIER,
+        )
+    # X2, W2 and W3 follow X1. After that two W pairs follow the
+    # required pair until the final two steps drain the ring.
+    if i == 1:
+        gl.amd.cdna5.tdm.async_wait(5)
+    elif i + 2 < steps:
+        gl.amd.cdna5.tdm.async_wait(4)
+    elif i + 1 < steps:
+        gl.amd.cdna5.tdm.async_wait(2)
+    else:
+        gl.amd.cdna5.tdm.async_wait(0)
+    x, w, scale_x, scale_w = pgm.issue_local_loads(i)
+    return pgm.wmma(x, scale_x, w, scale_w, acc)
+
+
 @gluon.jit(launch_metadata=_decode_launch_metadata)
 def _matmul_decode(
     Y,
@@ -617,6 +658,7 @@ def _matmul_decode(
     XCD_SWIZZLE: gl.constexpr,
     SWIZZLE_MX_SCALE: gl.constexpr,
     EVEN_K: gl.constexpr,
+    REUSE_X: gl.constexpr,
     INDEX_TYPE: gl.constexpr,
     UPCAST_INDICES: gl.constexpr = False,
     NUM_BUFFERS: gl.constexpr = 2,
@@ -917,6 +959,44 @@ def _matmul_decode(
                     acc = gl.zeros(
                         (BLOCK_M, BLOCK_N), dtype=gl.float32, layout=cfg.acc_layout
                     )
+        if REUSE_X:
+            gl.static_assert(N_TILES == 4 and BLOCK_K == 128)
+            gl.static_assert(BLOCK_N == 128 and W_KPLANE_ROWS == 3584)
+            for i in gl.static_range(1, 12):
+                acc = _reuse_x_step(pgm, acc, i, 12, W_CACHE_MODIFIER)
+                if i % 3 == 2:
+                    _store_decode_tile(
+                        acc,
+                        cfg,
+                        n_tile0 + i // 3,
+                        Y,
+                        stride_y_m,
+                        stride_y_n,
+                        YGlobalScale,
+                        XGlobalScale,
+                        B,
+                        stride_b_e,
+                        expt_id,
+                        N,
+                        yN,
+                        dst_rows,
+                        writeback_size,
+                        start_m + off_m,
+                        eM - off_m,
+                        DO_SWIGLU,
+                        SWIGLU_ALPHA,
+                        SWIGLU_LIMIT,
+                        SWIGLU_BETA,
+                        DO_SITU,
+                        SITU_BETA,
+                        SITU_LINEAR_BETA,
+                        ACTIVATION_REDUCTION_N,
+                        Y_CACHE_MODIFIER,
+                    )
+                    acc = gl.zeros(
+                        (BLOCK_M, BLOCK_N), dtype=gl.float32, layout=cfg.acc_layout
+                    )
+            return
         LOOP_START: gl.constexpr = NB - 2 if NB > 2 else 0
         for i in range(LOOP_START, num_loads):
             pred = (i + NB - 1 < num_loads).to(gl.int32)
@@ -1332,37 +1412,8 @@ def _matmul_decode_routes(
         if REUSE_X:
             gl.static_assert(NUM_BUFFERS == 3 and K == 3 * BLOCK_K)
             gl.static_assert(N_TILES == 2 and N % (2 * BLOCK_N) == 0)
-            gl.static_assert(not cfg.FUSE_X_W and not cfg.FUSE_W_W_SCALE)
-            gl.static_assert(not cfg.WITH_X_MX_SCALE and cfg.WITH_W_MX_SCALE)
-            # Each ring slot holds one K tile for the entire pair of N tiles.
-            # The prologue and peeled step issued W0 W1 X0 X1 X2 W2.
-            # Each W is two transfers, weights and scales. Only W rotates
-            # for the second N tile, so the three X slots are read twice.
             for i in gl.static_range(1, 6):
-                if i < 4:
-                    _issue_w_loads(
-                        cfg,
-                        w_desc,
-                        w_scale_desc,
-                        w_buffer,
-                        w_scale_buffer,
-                        i + 2,
-                        1,
-                        ksteps,
-                        cache_modifier=W_CACHE_MODIFIER,
-                    )
-                # X2, W2 and W3 follow X1. Two W pairs follow W2 or W3.
-                # No new issues after W5. Drain W4 and finally W5.
-                if i == 1:
-                    gl.amd.cdna5.tdm.async_wait(5)
-                elif i <= 3:
-                    gl.amd.cdna5.tdm.async_wait(4)
-                elif i == 4:
-                    gl.amd.cdna5.tdm.async_wait(2)
-                else:
-                    gl.amd.cdna5.tdm.async_wait(0)
-                x, w, scale_x, scale_w = pgm.issue_local_loads(i)
-                acc = pgm.wmma(x, scale_x, w, scale_w, acc)
+                acc = _reuse_x_step(pgm, acc, i, 6, W_CACHE_MODIFIER)
                 if i % ksteps == ksteps - 1:
                     acc = _store_route_tile(
                         acc,
