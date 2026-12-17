@@ -2321,6 +2321,14 @@ always rechecks cache residency.
 Both optional wire fields are declared in the handshake and retain `None`
 when decoding reports from older engines. New engines report zero when idle.
 
+Each prefill replica's frontend owner estimates remaining work in dispatched
+forwards separately from waiting tokens. It learns from completed forwards
+that started with an empty queue, using input length and context length.
+The transport samples `estimated_running_prefill_tokens` and
+`estimated_prefill_token_rate` when encoding an existing report. The gateway
+can then account for progress between reports. Both fields are zero when
+idle and absent during calibration or on other roles.
+
 A client's connection ends for good on the first of these events: the Dead
 sentinel an engine sends as it shuts down, a failure of the client's own
 output socket, an undecodable engine output, a control send failure, or the
