@@ -23,7 +23,7 @@ from __future__ import annotations
 import pytest
 import torch
 from tokenspeed_kernel.numerics.torch.gemm import torch_mm_fp8_blockscale
-from utils import assert_no_triton_compile, is_cdna4
+from utils import assert_no_triton_compile, assert_warmup_covers, is_cdna4
 
 if not is_cdna4():
     pytest.skip(
@@ -34,6 +34,7 @@ if not is_cdna4():
 from tokenspeed_kernel.ops.gemm import (  # noqa: E402
     mm_mxfp8_swiglu_quantize_fp8,
     prepare_grouped_mxfp8_projection,
+    warmup_grouped_mxfp8_projection,
 )
 from tokenspeed_kernel.ops.quantization import (  # noqa: E402
     quantize_fp8,
@@ -42,7 +43,6 @@ from tokenspeed_kernel.ops.quantization import (  # noqa: E402
 from tokenspeed_kernel.workspace import capture_session, zeroed_state  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import decode, mm  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import (  # noqa: E402
-    compile_gluon_grouped_mm_mxfp8_decode_quant_gfx950,
     gluon_grouped_mm_mxfp8_decode_quant_num_counters_gfx950,
     gluon_mm_mxfp8_decode_gfx950,
     gluon_mm_mxfp8_decode_num_counters_gfx950,
@@ -313,12 +313,15 @@ def test_preshuffled_swiglu_matches_the_canonical_launch(
         assert torch.equal(codes.view(torch.uint8), want_codes.view(torch.uint8))
         assert torch.equal(scales, want_scales)
         return
-    # Another K split only reorders FP32 sums: at most one E4M3 step apart.
+    # Another K split only reorders FP32 sums: each output lands at most one
+    # E4M3 step (or a group amax one power of two) from the canonical one.
     assert (scales.int() - want_scales.int()).abs().max() <= 1
-    if torch.equal(scales, want_scales):
-        torch.testing.assert_close(
-            codes.float(), want_codes.float(), rtol=2**-3, atol=2**-9
-        )
+    got_scale = torch.exp2(scales.float() - 127).repeat_interleave(32, dim=1)
+    want_scale = torch.exp2(want_scales.float() - 127).repeat_interleave(32, dim=1)
+    step = torch.maximum(got_scale, want_scale)
+    error = (codes.float() * got_scale - want_codes.float() * want_scale).abs()
+    bound = (want_codes.float() * want_scale).abs() * 2**-3 + step * 2**-8
+    assert bool((error <= bound).all())
 
 
 def _grouped_operands(m: int):
@@ -387,14 +390,16 @@ def test_grouped_quant_matches_dequantized_reference(m: int) -> None:
     )
 
 
-def test_grouped_quant_row_count_does_not_recompile() -> None:
+def test_grouped_quant_warmup_covers_every_row_count() -> None:
     torch.manual_seed(0)
     a, b, a_scales, b_scales = _grouped_operands(512)
     b_preshuffled = preshuffle_mxfp8_decode_weight(b)
-    compile_gluon_grouped_mm_mxfp8_decode_quant_gfx950(b_preshuffled, b_scales, 2)
-    with assert_no_triton_compile(gluon_mm_mxfp8_decode_gfx950):
-        for rows in (1, 2, 12, 17, 33, 54, 96, 130, 288, 500):
-            _run_grouped(a[:rows], b_preshuffled, a_scales[:rows], b_scales)
+    assert_warmup_covers(
+        (gluon_mm_mxfp8_decode_gfx950,),
+        lambda: warmup_grouped_mxfp8_projection(b_preshuffled, b_scales, 2, 512),
+        lambda rows: _run_grouped(a[:rows], b_preshuffled, a_scales[:rows], b_scales),
+        (1, 2, 12, 17, 33, 54, 96, 130, 288, 500, 512),
+    )
 
 
 def test_grouped_weight_prepare_keeps_only_exact_fp8_weights() -> None:

@@ -106,6 +106,7 @@ from tokenspeed_kernel.ops.gemm import (
     quantize_grouped_fp8_projection_input,
     warmup_fp8_projection,
     warmup_fp8_projections,
+    warmup_grouped_mxfp8_projection,
 )
 from tokenspeed_kernel.ops.moe import (
     MEGA_GATE_MIN_TOKENS,
@@ -6993,6 +6994,18 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
         ]
         if attentions:
             _warmup_query_projections(attentions, _max_forward_tokens())
+        # Decode reaches the MXFP8 wo_a copy at row counts startup need not run.
+        warmed = set()
+        for module in attentions:
+            weight = module.wo_a_decode_weight
+            if weight is not None and (weight.device, weight.shape) not in warmed:
+                warmup_grouped_mxfp8_projection(
+                    weight,
+                    module.wo_a_decode_scales,
+                    module.n_local_groups,
+                    _max_forward_tokens(),
+                )
+                warmed.add((weight.device, weight.shape))
         # Engram's gathered rows reach wkv through DeepGEMM's projection when
         # they carry its packed scales; compile its tile configurations too.
         engram_projections = {

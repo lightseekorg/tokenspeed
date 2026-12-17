@@ -1790,6 +1790,7 @@ def launch_gluon_grouped_mm_mxfp8_decode_quant_gfx950(
     if (
         (M - 1) * A.stride(0) + K >= 2**31
         or (M - 1) * A_scales.stride(0) + K // MXFP8_SCALE_GROUP >= 2**31
+        or (G * N - 1) * B_scales.stride(0) + K // MXFP8_SCALE_GROUP >= 2**31
         or G * N * K >= 2**31
     ):
         raise ValueError("grouped MXFP8 decode GEMM offsets exceed 32 bits")
@@ -1818,52 +1819,7 @@ def launch_gluon_grouped_mm_mxfp8_decode_quant_gfx950(
     return codes, scales
 
 
-def compile_gluon_grouped_mm_mxfp8_decode_quant_gfx950(
-    B_preshuffled: torch.Tensor, B_scales: torch.Tensor, G: int
-) -> None:
-    """Compile every grouped quantizing decode binary for a weight.
-
-    Runs one launch per distinct config of the weight's ``(G, N, K)`` on
-    contiguous zero activations, so a decode row count that startup did not
-    run compiles nothing while serving. ``M`` is not specialized.
-
-    Args:
-        B_preshuffled: Preshuffled E4M3 ``[G * N, K]`` weight.
-        B_scales: uint8 UE8M0 ``[G * N, K / 32]`` scales.
-        G: Number of groups.
-    """
-    N, K = B_preshuffled.shape[0] // G, B_preshuffled.shape[1]
-    warmed = set()
-    for bucket in DECODE_M_BUCKETS:
-        config = _choose_grouped_quant_config(bucket, G, N, K)
-        if config is None or config in warmed:
-            continue
-        warmed.add(config)
-        A = torch.zeros(
-            (bucket, G, K), dtype=torch.float8_e4m3fn, device=B_preshuffled.device
-        )
-        A_scales = torch.zeros(
-            (bucket, G * K // MXFP8_SCALE_GROUP),
-            dtype=torch.uint8,
-            device=B_preshuffled.device,
-        )
-        counters = torch.zeros(
-            max(
-                1,
-                gluon_grouped_mm_mxfp8_decode_quant_num_counters_gfx950(
-                    bucket, G, N, K
-                ),
-            ),
-            dtype=torch.int32,
-            device=B_preshuffled.device,
-        )
-        launch_gluon_grouped_mm_mxfp8_decode_quant_gfx950(
-            A, A_scales, B_preshuffled, B_scales, counters
-        )
-
-
 __all__ = [
-    "compile_gluon_grouped_mm_mxfp8_decode_quant_gfx950",
     "gluon_grouped_mm_mxfp8_decode_quant_num_counters_gfx950",
     "launch_gluon_grouped_mm_mxfp8_decode_quant_gfx950",
     "supports_gluon_grouped_mm_mxfp8_decode_quant_gfx950",

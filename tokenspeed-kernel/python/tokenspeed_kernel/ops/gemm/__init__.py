@@ -107,6 +107,7 @@ __all__ = [
     "grouped_mxfp8_projection_quantize_fp8",
     "has_grouped_mxfp8_projection",
     "prepare_grouped_mxfp8_projection",
+    "warmup_grouped_mxfp8_projection",
     "mm_mxfp8_swiglu_quantize_fp8",
     "plan_fp8_projection",
     "plan_grouped_fp8_output_projection",
@@ -1855,6 +1856,35 @@ def grouped_mxfp8_projection_quantize_fp8(
         x.shape[0], groups, weight.shape[0] // groups, weight.shape[1]
     )
     return kernel(x, x_scales, weight, weight_scales)
+
+
+def warmup_grouped_mxfp8_projection(
+    weight: torch.Tensor, weight_scales: torch.Tensor, groups: int, max_tokens: int
+) -> None:
+    """Launch ``grouped_mxfp8_projection_quantize_fp8`` at every power-of-two row count.
+
+    Kernels pick their tile configuration by power-of-two row bucket and
+    JIT-compile it on its first launch; running each served bucket up to
+    max_tokens at startup keeps compilation out of serving.
+
+    Args:
+        weight, weight_scales: From ``prepare_grouped_mxfp8_projection``.
+        groups: Number of groups.
+        max_tokens: Largest token count a forward can carry.
+    """
+    output_dim, input_dim = weight.shape[0] // groups, weight.shape[1]
+    rows = 1
+    while rows <= max_tokens and has_grouped_mxfp8_projection(
+        rows, groups, output_dim, input_dim
+    ):
+        x = torch.zeros(
+            (rows, groups, input_dim), dtype=torch.float8_e4m3fn, device=weight.device
+        )
+        x_scales = torch.zeros(
+            (rows, groups * input_dim // 32), dtype=torch.uint8, device=weight.device
+        )
+        grouped_mxfp8_projection_quantize_fp8(x, x_scales, weight, weight_scales)
+        rows *= 2
 
 
 def prepare_grouped_mxfp8_projection(
