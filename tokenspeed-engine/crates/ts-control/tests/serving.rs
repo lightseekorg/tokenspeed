@@ -2724,8 +2724,8 @@ fn run_rank<F: Frontend>(
         thread::sleep(setup.owner_handshake_delay);
     }
     *event_loop.frontend_mut() = Some(frontend());
-    if health.is_some() {
-        event_loop.start_serving_health()?;
+    if health.is_some() && !event_loop.start_serving_health(stop)? {
+        return Ok(());
     }
     event_loop.run(stop)
 }

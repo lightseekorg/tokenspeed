@@ -101,9 +101,19 @@ transport handles these asynchronously on its independent I/O runtime.
 
 The serving heartbeat starts after the participating owners finish registration.
 The frontend handshake retains its own timeout. Waiting peers do not start
-another handshake deadline while the owner registers. SIGTERM and SIGINT
-interrupt the startup rendezvous. Once serving, ranks finish their current
-round together before stopping.
+another handshake deadline while the owner registers. Once all ranks are
+ready, each votes to enter serving or cancel startup. A cancellation keeps
+the entire group out of serving. After a rank votes to enter, it honors the
+group decision even if SIGTERM or SIGINT arrives. Serving ranks finish
+their current round together before stopping.
+
+The CPU collective timeout, when configured, covers the final vote from
+the first send through the decision. By default, startup writes have a
+five-second limit and voting has no deadline until shutdown.
+If shutdown arrives after a yes vote,
+the rank waits at most five more seconds for agreement, subject to any
+earlier deadline. An unresolved vote fails startup and invalidates the
+mesh. Only an explicit cancellation permits a clean exit before serving.
 
 A serving DP needs a recent control heartbeat. When local business work
 arrives, the DP has one timeout interval to complete a valid forward. Each

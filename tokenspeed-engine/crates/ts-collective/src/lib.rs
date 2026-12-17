@@ -38,7 +38,10 @@ use std::{
     collections::HashMap,
     io::{self, Read, Write},
     net::{Shutdown, TcpListener, TcpStream, ToSocketAddrs},
-    sync::mpsc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -108,6 +111,10 @@ pub struct Tag {
 
 const BROADCAST: u8 = 1;
 const ALL_GATHER: u8 = 2;
+const STARTUP_READY: u8 = 3;
+const STARTUP_VOTE: u8 = 4;
+/// Leave the launcher time to clean up before its 30 s shutdown limit.
+const STARTUP_STOP_GRACE: Duration = Duration::from_secs(5);
 
 /// An element-wise reduction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -501,6 +508,14 @@ impl Mesh {
                 })?,
             None => frames.recv().map_err(|_| Error::PeerClosed(rank))?,
         };
+        Self::decode_frame(rank, expected, frame)
+    }
+
+    fn decode_frame(
+        rank: usize,
+        expected: Tag,
+        frame: io::Result<Frame>,
+    ) -> Result<Vec<u8>, Error> {
         let (received, payload) = frame.map_err(|error| match error.kind() {
             io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset => {
                 Error::PeerClosed(rank)
@@ -515,6 +530,132 @@ impl Mesh {
             });
         }
         Ok(payload)
+    }
+
+    /// Wait for registration, then vote on entering the first serving round.
+    /// Cancellation is terminal. Only an explicit negative vote permits a
+    /// clean stop; losing a peer without a vote is a collective error.
+    pub fn startup_barrier(&mut self, group: &Group, stop: &AtomicBool) -> Result<bool, Error> {
+        if self.unusable {
+            return Err(Error::Unusable);
+        }
+        let result = self.startup_inner(group, stop);
+        self.finish_operation(result)
+    }
+
+    fn startup_inner(&mut self, group: &Group, stop: &AtomicBool) -> Result<bool, Error> {
+        if group.size() == 1 {
+            self.unusable = stop.load(Ordering::Relaxed);
+            return Ok(!self.unusable);
+        }
+        let ready = self.next_tag(STARTUP_READY, group);
+        let vote = self.next_tag(STARTUP_VOTE, group);
+        let mut pending: Vec<_> = group
+            .ranks()
+            .iter()
+            .copied()
+            .filter(|&rank| rank != self.rank)
+            .map(|rank| (rank, ready))
+            .collect();
+        let mut closed = self.announce_startup(
+            group,
+            ready,
+            &[],
+            operation_deadline(self.operation_timeout)?,
+        )?;
+        let mut voted = false;
+        let mut deadline = None;
+        let mut cancelled = false;
+        loop {
+            // Once we vote yes, shutdown belongs to the normal serving relay.
+            // Never abandon the first round after a peer can have seen yes.
+            if !voted {
+                cancelled |= stop.load(Ordering::Relaxed);
+                if cancelled || pending.iter().all(|&(_, tag)| tag == vote) {
+                    let payload = [u8::from(!cancelled)];
+                    deadline = operation_deadline(self.operation_timeout)?;
+                    closed = self
+                        .announce_startup(group, vote, &payload, deadline)?
+                        .or(closed);
+                    voted = true;
+                }
+            }
+            if cancelled {
+                self.unusable = true;
+                return Ok(false);
+            }
+            // A stop after a yes vote must wait for the group, but only
+            // within the remaining budget or a shorter shutdown grace.
+            if voted && stop.load(Ordering::Relaxed) {
+                let grace = Instant::now() + STARTUP_STOP_GRACE;
+                if deadline.is_none_or(|(end, _)| end > grace) {
+                    deadline = Some((grace, STARTUP_STOP_GRACE));
+                }
+            }
+            // Check even with queued frames and before returning success.
+            // A descheduled worker can wake up with a late yes already queued.
+            if let Some(limit) = deadline {
+                operation_remaining(limit)?;
+            }
+            if pending.is_empty() {
+                return closed.map_or(Ok(true), |rank| Err(Error::PeerClosed(rank)));
+            }
+            // Check every queue so a missing owner cannot hide another
+            // member's cancellation. No registration deadline runs here.
+            let mut progressed = false;
+            for i in (0..pending.len()).rev() {
+                let (rank, tag) = pending[i];
+                let frame = match self.peer(rank).frames.try_recv() {
+                    Ok(frame) => frame,
+                    Err(mpsc::TryRecvError::Empty) => continue,
+                    Err(mpsc::TryRecvError::Disconnected) => return Err(Error::PeerClosed(rank)),
+                };
+                let payload = Self::decode_frame(rank, tag, frame)?;
+                progressed = true;
+                if tag == ready {
+                    pending[i].1 = vote;
+                } else {
+                    match payload.as_slice() {
+                        [0] => cancelled = true,
+                        [1] => {}
+                        _ => {
+                            return Err(Error::Handshake(format!(
+                                "invalid startup vote from rank {rank}"
+                            )))
+                        }
+                    }
+                    pending.swap_remove(i);
+                }
+            }
+            if !progressed {
+                let pause = Duration::from_millis(2);
+                let remaining = deadline.map(operation_remaining).transpose()?;
+                thread::sleep(remaining.unwrap_or(pause).min(pause));
+            }
+        }
+    }
+
+    fn announce_startup(
+        &mut self,
+        group: &Group,
+        tag: Tag,
+        payload: &[u8],
+        deadline: Deadline,
+    ) -> Result<Option<usize>, Error> {
+        // A stalled write cannot observe a signal while inside the kernel.
+        let deadline = deadline.or(operation_deadline(Some(STARTUP_STOP_GRACE))?);
+        let mut closed = None;
+        for &rank in group.ranks() {
+            if rank != self.rank {
+                // A cancelling member can send both frames and leave before
+                // our write. Drain its queued vote before reporting closure.
+                match self.send(rank, tag, payload, deadline) {
+                    Err(Error::PeerClosed(_)) => closed = Some(rank),
+                    result => result?,
+                }
+            }
+        }
+        Ok(closed)
     }
 
     /// The payload of the member at `root` (an index into the group), on
@@ -673,6 +814,90 @@ impl Drop for Mesh {
             if let Some(reader) = peer.reader.take() {
                 let _ = reader.join();
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+
+    fn pair() -> (Mesh, Mesh) {
+        let a = Listener::bind("127.0.0.1").unwrap();
+        let b = Listener::bind("127.0.0.1").unwrap();
+        let addresses = [&a, &b].map(|l| format!("127.0.0.1:{}", l.port().unwrap()));
+        let endpoints = addresses.clone();
+        let timeout = Duration::from_secs(5);
+        let worker = thread::spawn(move || Mesh::connect(0, a, &endpoints, timeout).unwrap());
+        let peer = Mesh::connect(1, b, &addresses, timeout).unwrap();
+        (worker.join().unwrap(), peer)
+    }
+
+    fn receive_yes(peer: &mut Mesh) -> (Group, Tag, Deadline) {
+        let group = Group::new(1, vec![0, 1], 1).unwrap();
+        let ready = peer.next_tag(STARTUP_READY, &group);
+        let vote = peer.next_tag(STARTUP_VOTE, &group);
+        let deadline = operation_deadline(Some(Duration::from_secs(5))).unwrap();
+        peer.send(0, ready, &[], deadline).unwrap();
+        peer.receive(0, ready, deadline).unwrap();
+        assert_eq!(peer.receive(0, vote, deadline).unwrap(), [1]);
+        (group, vote, deadline)
+    }
+
+    #[test]
+    fn shutdown_between_readiness_and_first_round() {
+        for cancel_peer in [true, false] {
+            let (mut mesh, mut peer) = pair();
+            let timeout = Duration::from_secs(5);
+            let stop = std::sync::Arc::new(AtomicBool::new(false));
+            let flag = stop.clone();
+            let worker = thread::spawn(move || {
+                mesh.set_operation_timeout(Some(timeout)).unwrap();
+                let group = Group::new(1, vec![0, 1], 0).unwrap();
+                let entered = mesh.startup_barrier(&group, &flag).unwrap();
+                if entered {
+                    assert!(flag.load(Ordering::Relaxed));
+                    mesh.all_gather(&group, &[1]).unwrap();
+                }
+                entered
+            });
+            peer.set_operation_timeout(Some(timeout)).unwrap();
+            let (group, vote, deadline) = receive_yes(&mut peer);
+            stop.store(true, Ordering::Relaxed);
+            peer.send(0, vote, &[u8::from(!cancel_peer)], deadline)
+                .unwrap();
+            if !cancel_peer {
+                peer.all_gather(&group, &[1]).unwrap();
+            }
+            drop(peer);
+            assert_eq!(worker.join().unwrap(), !cancel_peer);
+        }
+    }
+
+    #[test]
+    fn stopped_voter_cannot_wait_forever_or_reuse_a_timed_out_mesh() {
+        for timeout in [Some(Duration::from_millis(200)), None] {
+            let (mut mesh, mut peer) = pair();
+            let limit = Duration::from_secs(15);
+            let stop = std::sync::Arc::new(AtomicBool::new(false));
+            let flag = stop.clone();
+            let (tx, rx) = mpsc::channel();
+            let worker = thread::spawn(move || {
+                mesh.set_operation_timeout(timeout).unwrap();
+                let group = Group::new(1, vec![0, 1], 0).unwrap();
+                let result = mesh.startup_barrier(&group, &flag);
+                tx.send(result).unwrap();
+                assert!(matches!(mesh.all_gather(&group, &[]), Err(Error::Unusable)));
+            });
+            receive_yes(&mut peer);
+            stop.store(true, Ordering::Relaxed);
+            // Keep the peer connected without voting. A timeout is a real
+            // failure: local shutdown cannot retract the yes seen by a peer.
+            let result = rx.recv_timeout(limit).unwrap();
+            assert!(
+                matches!(result, Err(Error::OperationTimeout(t)) if t == timeout.unwrap_or(Duration::from_secs(5)))
+            );
+            worker.join().unwrap();
         }
     }
 }
