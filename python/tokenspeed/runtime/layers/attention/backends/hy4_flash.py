@@ -27,6 +27,7 @@ from dataclasses import dataclass, replace
 
 import torch
 from tokenspeed_kernel.ops.attention import apply_attention_sink
+from tokenspeed_kernel.ops.attention.kpool import kpool_decode_uses_gvr_topk
 from tokenspeed_kernel.ops.attention.mla import mla_prefill
 from tokenspeed_kernel.platform import ArchVersion, current_platform
 
@@ -168,6 +169,9 @@ class Hy4FlashDSABackend(DSABackend):
         super().__init__(config, spec, kernel_page_size=kernel_page_size)
         # Keep decode CUDA graphs enabled while running dynamic 4:1 prefill pooling eagerly.
         self.cuda_graph_support = CudaGraphSupport(prefill_graph=False)
+        self._decode_uses_live_seq_bound = not kpool_decode_uses_gvr_topk(
+            spec.index_topk // spec.index_kpool
+        )
         self.decode_live_max_seq_len: int | None = None
 
     def init_forward_metadata(
@@ -187,10 +191,12 @@ class Hy4FlashDSABackend(DSABackend):
             forward_mode,
             **kwargs,
         )
-        if not forward_mode.is_mixed() or num_extends >= bs:
-            self.decode_live_max_seq_len = 0
-        elif seq_lens.is_cuda and torch.cuda.is_current_stream_capturing():
+        if not self._decode_uses_live_seq_bound or (
+            seq_lens.is_cuda and torch.cuda.is_current_stream_capturing()
+        ):
             self.decode_live_max_seq_len = None
+        elif not forward_mode.is_mixed() or num_extends >= bs:
+            self.decode_live_max_seq_len = 0
         else:
             self.decode_live_max_seq_len = int(seq_lens[num_extends:bs].max().item())
 
@@ -212,8 +218,10 @@ class Hy4FlashDSABackend(DSABackend):
             num_extends=num_extends,
             for_graph_replay=for_graph_replay,
         )
-        if for_graph_replay or (
-            seq_lens.is_cuda and torch.cuda.is_current_stream_capturing()
+        if (
+            not self._decode_uses_live_seq_bound
+            or for_graph_replay
+            or (seq_lens.is_cuda and torch.cuda.is_current_stream_capturing())
         ):
             self.decode_live_max_seq_len = None
         else:

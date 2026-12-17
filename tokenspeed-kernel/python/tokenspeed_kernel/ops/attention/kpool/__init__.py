@@ -965,11 +965,19 @@ import tokenspeed_kernel.ops.attention.kpool.deep_gemm  # noqa: E402,F401
 # isort: on
 
 
+def kpool_decode_uses_gvr_topk(topk_pools: int) -> bool:
+    """Return whether decode KPool selection uses the static-bound GVR top-k path."""
+    return bool(
+        tokenspeed_kernel.ops.attention.kpool.triton._use_gvr_topk(int(topk_pools))
+    )
+
+
 __all__ = [
     "kpool_prefill_write",
     "kpool_prefill_tail_write",
     "kpool_decode_append",
     "kpool_decode_topk",
+    "kpool_decode_uses_gvr_topk",
     "kpool_prefill_topk",
     "kpool_prefill_select_pools",
     "kpool_expand_pools",

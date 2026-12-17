@@ -43,6 +43,7 @@ from tokenspeed.runtime.execution.drafter.dfly import (  # noqa: E402
 )
 from tokenspeed.runtime.layers.attention.backends.hy4_flash import (  # noqa: E402
     Hy4FlashCacheGroupRouter,
+    Hy4FlashDSABackend,
 )
 from tokenspeed.runtime.layers.attention.configs.hy4_flash import (  # noqa: E402
     Hy4FlashAttentionConfig,
@@ -740,3 +741,101 @@ def test_hy4_kpool_sparse_selection_reserves_current_group_and_caps_at_index_top
         capture_stream.synchronize()
         assert int(lens_cuda[0].item()) == 2048
         assert set(out_cuda[0].tolist()) == set(range(12, 2060))
+
+
+def test_hy4_dsa_backend_skips_live_seq_len_sync_when_gvr_active(monkeypatch):
+    from types import SimpleNamespace
+
+    from tokenspeed_kernel.ops.attention import kpool as kpool_ops
+    from tokenspeed_kernel.ops.attention.kpool import triton as kpool_triton
+
+    from tokenspeed.runtime.layers.attention import backends as attn_backends
+    from tokenspeed.runtime.layers.attention.backends.paged.dsa import DSABackend
+
+    monkeypatch.setattr(
+        kpool_triton,
+        "_load_gvr_topk",
+        lambda: SimpleNamespace(has_gvr_topk=lambda: True),
+    )
+    assert kpool_ops.kpool_decode_uses_gvr_topk(512) is True
+    assert kpool_ops.kpool_decode_uses_gvr_topk(510) is False
+
+    monkeypatch.setattr(DSABackend, "__init__", lambda self, *a, **kw: None)
+    monkeypatch.setattr(
+        DSABackend, "init_forward_metadata", lambda self, *a, **kw: None
+    )
+    monkeypatch.setattr(
+        DSABackend, "refresh_decode_metadata", lambda self, *a, **kw: None
+    )
+
+    class _NoSyncSeqLens:
+        is_cuda = False
+
+        def __getitem__(self, item):
+            raise AssertionError(
+                "seq_lens must not be sliced or synced when GVR is active"
+            )
+
+    spec = SimpleNamespace(index_topk=2048, index_kpool=4)
+    monkeypatch.setattr(
+        attn_backends.hy4_flash, "kpool_decode_uses_gvr_topk", lambda pools: True
+    )
+    gvr_leaf = Hy4FlashDSABackend(config=None, spec=spec, kernel_page_size=64)
+    assert gvr_leaf._decode_uses_live_seq_bound is False
+
+    mixed_mode = SimpleNamespace(is_mixed=lambda: True)
+    gvr_leaf.decode_live_max_seq_len = 123
+    gvr_leaf.init_forward_metadata(
+        bs=3,
+        num_extends=1,
+        seq_lens=_NoSyncSeqLens(),
+        page_table=torch.zeros((3, 1), dtype=torch.int32),
+        forward_mode=mixed_mode,
+    )
+    assert gvr_leaf.decode_live_max_seq_len is None
+
+    gvr_leaf.decode_live_max_seq_len = 123
+    gvr_leaf.refresh_decode_metadata(
+        bs=2,
+        actual_bs=2,
+        seq_lens=_NoSyncSeqLens(),
+        page_table=torch.zeros((2, 1), dtype=torch.int32),
+        for_graph_replay=False,
+    )
+    assert gvr_leaf.decode_live_max_seq_len is None
+
+    monkeypatch.setattr(
+        attn_backends.hy4_flash, "kpool_decode_uses_gvr_topk", lambda pools: False
+    )
+    eager_leaf = Hy4FlashDSABackend(config=None, spec=spec, kernel_page_size=64)
+    assert eager_leaf._decode_uses_live_seq_bound is True
+
+    seq_lens = torch.tensor([16, 4096, 8192], dtype=torch.int32)
+    eager_leaf.init_forward_metadata(
+        bs=3,
+        num_extends=1,
+        seq_lens=seq_lens,
+        page_table=torch.zeros((3, 1), dtype=torch.int32),
+        forward_mode=mixed_mode,
+    )
+    assert eager_leaf.decode_live_max_seq_len == 8192
+
+    eager_leaf.refresh_decode_metadata(
+        bs=3,
+        actual_bs=2,
+        seq_lens=seq_lens,
+        page_table=torch.zeros((3, 1), dtype=torch.int32),
+        num_extends=1,
+        for_graph_replay=False,
+    )
+    assert eager_leaf.decode_live_max_seq_len == 4096
+
+    eager_leaf.refresh_decode_metadata(
+        bs=3,
+        actual_bs=2,
+        seq_lens=seq_lens,
+        page_table=torch.zeros((3, 1), dtype=torch.int32),
+        num_extends=1,
+        for_graph_replay=True,
+    )
+    assert eager_leaf.decode_live_max_seq_len is None

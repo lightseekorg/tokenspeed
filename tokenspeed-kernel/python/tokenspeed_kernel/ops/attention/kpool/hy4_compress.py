@@ -921,10 +921,10 @@ def hy4_kpool_decode_topk(
             lens_out=lens_out,
         )
 
+    from tokenspeed_kernel.ops.attention.kpool import kpool_decode_uses_gvr_topk
     from tokenspeed_kernel.ops.attention.kpool.triton import (
         _prepare_kpool_decode_metadata,
         _select_pools_dense,
-        _use_gvr_topk,
     )
 
     device = q.device
@@ -933,7 +933,7 @@ def hy4_kpool_decode_topk(
         seq_lens_dev, num_tokens, q_len_per_req
     )
     hist_causal_lens = (causal_lens - 1).clamp_min(0)
-    use_gvr = _use_gvr_topk(topk_pools)
+    use_gvr = kpool_decode_uses_gvr_topk(topk_pools)
     table_capacity_pools = max(index_block_table.shape[1] * int(page_size), 1)
     if use_gvr or torch.cuda.is_current_stream_capturing():
         max_num_pools = table_capacity_pools
