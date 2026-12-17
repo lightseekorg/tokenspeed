@@ -234,6 +234,10 @@ def test_multimodal_fp8_checkpoint_loading_and_prefix_rewriting():
         l1.self_attn.q_b_proj.weight_scale_inv,
         torch.full_like(l1.self_attn.q_b_proj.weight_scale_inv, 0.25),
     )
+    assert l1.self_attn.group_value_weight is None
+    l1.self_attn.prepare_absorbed_mla_weights()
+    assert l1.self_attn.w_kc is not None
+    assert l1.self_attn.w_vc is not None
     assert l1.mlp.experts.w13_weight_scale_inv.dtype == torch.float32
     assert torch.allclose(
         l1.mlp.experts.w13_weight_scale_inv,
@@ -481,6 +485,10 @@ def test_dfly2_117_tensor_fp8_checkpoint_loading():
         l0.self_attn.q_b_proj.weight_scale_inv,
         torch.full((4, 1), 0.25, dtype=torch.float32),
     )
+    assert l0.self_attn.group_value_weight is None
+    l0.self_attn.prepare_absorbed_mla_weights()
+    assert l0.self_attn.w_kc is not None
+    assert l0.self_attn.w_vc is not None
     assert l0.mlp.gate_up_proj.weight_scale_inv.dtype == torch.float32
     assert torch.allclose(
         l0.mlp.gate_up_proj.weight_scale_inv[:2],

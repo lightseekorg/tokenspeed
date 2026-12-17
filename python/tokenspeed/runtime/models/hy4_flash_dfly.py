@@ -420,6 +420,7 @@ class HYV4FlashDFlyAttention(nn.Module):
         # Absorbed MLA weight slices populated by prepare_absorbed_mla_weights().
         self.w_kc: torch.Tensor | None = None
         self.w_vc: torch.Tensor | None = None
+        self.group_value_weight: torch.Tensor | None = None
 
     def prepare_absorbed_mla_weights(self) -> None:
         """Materialize absorbed ``w_kc`` and ``w_vc`` from ``kv_b_proj``."""
