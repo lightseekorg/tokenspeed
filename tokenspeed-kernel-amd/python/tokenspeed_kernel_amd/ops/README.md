@@ -4291,7 +4291,10 @@ performance choice by batch size and expert width.
   serves the weight and activation re-reads. The down GEMM keeps W2 in
   registers and streams chunks of an expert's route rows through it; with
   many routes per expert, a persistent down GEMM walks consecutive blocks and
-  keeps an expert's W2 resident across them.
+  keeps an expert's W2 resident across them. Its activation rows of 256 bytes
+  or more (`I >= 512`) sit in LDS in the conflict-free row order of
+  `compute_efficient_padded_shared_layout`; 128-byte rows keep their order
+  (2-way conflicts, measured faster than reordered).
 - **Large prefills.** When the per-route rows would outgrow the Infinity
   Cache, the down GEMM and the combine run over column slices of the output so
   each slice's rows stay cached; the result is unchanged.
