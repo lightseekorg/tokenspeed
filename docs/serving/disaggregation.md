@@ -151,11 +151,7 @@ fleet mean by `--balance-abs-threshold` (64 by default) and by
 `--balance-rel-threshold`. Lower the absolute threshold to the rank count's
 scale, price deep prefixes with `--balance-prefix-margin-tokens`, and let
 `--overlap-decay` weigh each rank's reported prefill backlog, so a long
-conversation stays on its rank while new conversations spread. For example,
-`--balance-abs-threshold 8 --balance-rel-threshold 1.25
---balance-prefix-margin-tokens 32768 --overlap-decay 1.0` kept the four
-ranks of an attention-DP GLM-5.3 prefill engine within 6% of each other's
-computed tokens at a 0.96 prefix hit rate under the AgentX workload.
+conversation stays on its rank while new conversations spread.
 
 <a id="encodeprefilldecode"></a>
 <a id="encode-prefill-decode"></a>
