@@ -38,7 +38,7 @@ import pytest
 import torch
 
 # CPU tests scheduled in runtime-1gpu because they import the full runtime;
-# the copy-event test needs the GPU.
+# the copy and rebuild stream tests need the GPU.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
@@ -346,6 +346,51 @@ def test_a_slot_returns_only_once_its_copy_finished():
     torch.cuda.synchronize()
     assert publisher.released() == [0]
     assert torch.equal(item.encoded.cpu(), rows)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_epd_rebuild_waits_for_an_in_flight_forward(monkeypatch):
+    from test.runtime.test_rust_host import _admit_epd_request, _data_plane
+
+    from tokenspeed.runtime.execution.device import DeviceHandle
+
+    class Executor:
+        def __init__(self) -> None:
+            self.device = "cuda"
+            self.default_stream = torch.cuda.default_stream()
+            self.execution_stream = torch.cuda.Stream()
+
+        def complete_pending_drafting(self) -> None:
+            pass  # No drafter.
+
+    # Mark where NCCL would start on the current stream without a second rank.
+    forward_done = torch.cuda.Event(enable_timing=True)
+    broadcast_started = torch.cuda.Event(enable_timing=True)
+
+    def broadcast(tensor, src, group):
+        broadcast_started.record()
+
+    monkeypatch.setattr(prefill_receive.dist, "broadcast", broadcast)
+    executor = Executor()
+    shards = ShardGroup(nccl_group=None, group_ranks=(0, 1))
+    plane = _data_plane(
+        DeviceHandle(executor, fence_l2_transfers_before_forward=False),
+        epd_publisher=_publisher(None, shards=shards, device="cuda"),
+    )
+    _admit_epd_request(plane)
+    # This rank owns no rows of a one-row image but joins the broadcast.
+    plane.epd_publish([("r1", [(0, None, 1, 0, 1)])])
+
+    # A forward can start after the local publish and still be running at rebuild.
+    with torch.cuda.stream(executor.execution_stream):
+        torch.cuda._sleep(1 << 28)
+        forward_done.record()
+    with torch.cuda.stream(executor.default_stream):
+        plane.epd_rebuild([("r1", [0])])
+
+    forward_done.synchronize()
+    broadcast_started.synchronize()
+    assert forward_done.elapsed_time(broadcast_started) >= 0
 
 
 # --- building the receive ---
