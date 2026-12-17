@@ -2879,6 +2879,17 @@ def _precomputed_topk_route_large_place_gfx1250_kernel(
         # contribute to the rank of an earlier valid row. Do not use
         # those IDs for metadata or allow stores outside the live prefix.
         if live_rows is not None:
+            # A partial final expert tile can gather past its last live
+            # gate up to the padded allocation. Initialize those indices
+            # on every replay, including the implicit gather via scatter.
+            if start + SEG > valid_gates:
+                for step in gl.static_range(STEPS):
+                    row = start + step * PCH + local_row
+                    tail = (row >= valid_gates) & (row < G)
+                    if gather_indices_ptr is not None:
+                        gl.store(gather_indices_ptr + row, 0, mask=tail)
+                    else:
+                        gl.store(scatter_indices_ptr + row, 0, mask=tail)
             if start >= valid_gates:
                 return
         # Each expert's first row for this program: its slice start, the rows

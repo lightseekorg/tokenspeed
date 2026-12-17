@@ -878,6 +878,7 @@ def test_gfx1250_situ_prefill_live_rows_replay(tokens: int) -> None:
         tokens,
         tokens - 1,
         tokens // 2 + 1,
+        1298,
         65,
         64,
         63,
@@ -902,6 +903,39 @@ def test_gfx1250_situ_prefill_live_rows_replay(tokens: int) -> None:
         )
         assert not torch.count_nonzero(result[live:].view(torch.uint8))
         assert torch.all(lane[:, 3584:] == 7)
+
+
+@pytest.mark.parametrize("gather", [True, False])
+def test_gfx1250_situ_live_rows_initialize_gather_tail(gather: bool) -> None:
+    tokens = 1536
+    ids = torch.arange(tokens * 16, dtype=torch.int32, device="cuda").view(tokens, 16)
+    ids = ids % 896
+    weights = torch.zeros_like(ids, dtype=torch.float32)
+    count = torch.full((1,), tokens, device="cuda", dtype=torch.int32)
+
+    def route():
+        return fused._precomputed_topk_route_large_m_gfx1250(
+            weights, ids, 896, gate_scale=False, gather=gather, live_rows=count
+        )
+
+    for _ in range(3):
+        route()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        _, indices, scatter, _ = route()
+
+    # Only inspect metadata. A stale row must never reach a gather.
+    source = indices if gather else scatter
+    for rows in (tokens, 1298, 1, 0, tokens - 1):
+        source.fill_(torch.iinfo(torch.int32).max)
+        count.fill_(rows)
+        graph.replay()
+        gates = rows * 16
+        expected = ids[:rows].flatten().argsort(stable=True).int()
+        assert torch.equal(scatter[:gates], expected)
+        if gather:
+            assert torch.equal(indices[:gates], expected // 16)
+        assert torch.count_nonzero(source[gates:]) == 0
 
 
 def test_gfx1250_situ_live_reduction_span() -> None:
