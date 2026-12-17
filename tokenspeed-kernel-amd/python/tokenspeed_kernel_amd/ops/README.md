@@ -211,7 +211,12 @@ weights of at most 1024 rows under 64-row tiles), `SPLIT_K` doubled while
 the programs still fit one per CU and each split keeps at least 256 of K,
 and each split's range issued as at most eight K tiles up front (one LDS
 buffer each, within three quarters of the LDS) or streamed through three
-buffers when deeper. When a program's K range has at
+buffers when deeper. Both operand tiles sit in LDS in the row order of
+`compute_efficient_padded_shared_layout` (rows in order where it has no
+layout for the tile), and the direct-to-LDS copies follow that order so each
+wave still writes one contiguous 1 KiB run. With rows in order, the 16 rows
+that one `ds_read_b128` of an operand serves together share banks, 2- to
+4-way for these tile shapes. When a program's K range has at
 most eight tiles, it can instead give each tile its own LDS buffer and issue
 every copy up front, waiting on one memory round trip rather than one per
 refilled buffer; longer ranges run those buffers as a ring that keeps all but
