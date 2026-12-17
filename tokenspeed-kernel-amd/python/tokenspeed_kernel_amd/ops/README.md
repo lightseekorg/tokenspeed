@@ -4556,7 +4556,8 @@ can contain:
 - Other requests flatten the query and head dimensions into 64-row tiles,
   each of which loads a 64-token KV tile once for all its rows. This path
   also handles the page sizes and head counts unsupported by the existing
-  single-query scan.
+  single-query scan. Its KV and RoPE tiles are swizzled so that key reads hit
+  every LDS bank once.
 
 The existing FP8 MLA occupancy policy sets each tile's split count.
 The single-query cutoffs are 12,288, 8,193, 5,377, 10,241, 4,609, 4,096,
