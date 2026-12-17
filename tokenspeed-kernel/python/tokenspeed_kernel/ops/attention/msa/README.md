@@ -17,6 +17,12 @@ registers and multiply against BF16 queries. They never expand the entire
 cache in GPU memory. This reduces stored bytes; performance must be measured
 because unpacking adds instructions. It is not an FP4 matrix-multiply path.
 
+Packed-cache prefill divides key blocks among 64 independent programs per
+query tile and head. Each program writes distinct block scores, so no partial
+score reduction or extra scratch is needed. The causal and forced-block masks
+stay local to each block. This avoids serial unpacking of a long cached prefix
+when only a few new queries arrive.
+
 The runtime recipe owns the packed rows, so prefix reuse, page movement and
 memory release use the existing cache machinery. The option does not change
 main K/V storage, expert weights, or draft-cache precision. It is experimental

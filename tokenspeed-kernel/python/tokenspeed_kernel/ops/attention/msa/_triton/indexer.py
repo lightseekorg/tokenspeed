@@ -168,7 +168,11 @@ def _prefill_block_score_kernel(
         prefix_len + (query_tile + 1) * BLOCK_Q,
     )
 
-    for key_start in tl.range(0, visible_end, BLOCK_K):
+    # Blocks produce independent scores, so split long cached prefixes across
+    # CTAs without a reduction or additional scratch storage.
+    first_key = tl.program_id(2).to(tl.int64) * BLOCK_K
+    key_step = tl.num_programs(2) * BLOCK_K
+    for key_start in tl.range(first_key, visible_end, key_step):
         block = key_start // BLOCK_K
         page = tl.load(block_table_row + block).to(tl.int64)
         key_positions = key_start + key_offsets
@@ -590,7 +594,11 @@ def minimax_indexer(
         )
         block_q = 64
         _prefill_block_score_kernel[
-            (triton.cdiv(int(max_query_len), block_q), batch * num_heads)
+            (
+                triton.cdiv(int(max_query_len), block_q),
+                batch * num_heads,
+                64 if fp4 else 1,
+            )
         ](
             index_q,
             cache_pages,

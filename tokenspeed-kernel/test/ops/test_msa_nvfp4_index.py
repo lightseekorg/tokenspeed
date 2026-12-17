@@ -24,11 +24,75 @@ import pytest
 import torch
 from tokenspeed_kernel.numerics.torch.attention.msa import torch_msa_select_blocks
 from tokenspeed_kernel.ops.attention.msa._triton.indexer import (
+    _prefill_block_score_kernel,
     _store_index_k_kernel,
     minimax_indexer,
 )
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU")
+
+
+@pytest.mark.parametrize("length", [129, 8195, 131071])
+def test_prefill_key_partitions_preserve_ragged_scores(length):
+    torch.manual_seed(198)
+    heads, dim, query_len = 2, 128, 67
+    pages = (length + 127) // 128
+    keys = torch.randn(pages * 128, dim, device="cuda", dtype=torch.bfloat16)
+    cache = _reference(keys)[0].view(pages, 128, 72)
+    queries = torch.randn(
+        2 * query_len, heads, dim, device="cuda", dtype=torch.bfloat16
+    )
+    table = torch.stack(
+        [
+            torch.randperm(pages, device="cuda", dtype=torch.int32),
+            torch.randperm(pages, device="cuda", dtype=torch.int32),
+        ]
+    )
+    cu = torch.tensor([0, query_len, 2 * query_len], device="cuda", dtype=torch.int32)
+    seq = torch.tensor([query_len, length], device="cuda", dtype=torch.int32)
+    prefix = seq - query_len
+
+    def score(chunks):
+        scores = torch.full((2 * query_len, heads, pages), -float("inf"), device="cuda")
+        _prefill_block_score_kernel[(2, 2 * heads, chunks)](
+            queries,
+            cache,
+            scores,
+            table,
+            cu,
+            seq,
+            prefix,
+            heads,
+            dim**-0.5,
+            init_blocks=1,
+            local_blocks=2,
+            stride_q_n=queries.stride(0),
+            stride_q_h=queries.stride(1),
+            stride_q_d=queries.stride(2),
+            stride_k_page=cache.stride(0),
+            stride_k_pos=cache.stride(1),
+            stride_k_d=cache.stride(2),
+            stride_s_n=scores.stride(0),
+            stride_s_h=scores.stride(1),
+            stride_s_b=scores.stride(2),
+            stride_bt_b=table.stride(0),
+            head_dim=dim,
+            FP4=True,
+            BLOCK_Q=64,
+            BLOCK_K=128,
+            num_warps=8,
+            num_stages=2,
+        )
+        return scores
+
+    expected = score(1)
+    torch.testing.assert_close(score(64), expected, rtol=0, atol=0)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        replayed = score(64)
+    queries.mul_(0.5)
+    graph.replay()
+    torch.testing.assert_close(replayed, score(1), rtol=0, atol=0)
 
 
 def _reference(x):
