@@ -607,6 +607,7 @@ def hy4_expand_511_plus_current(
     group_topk: int,
     softmax_scale: float = 1.0,
     apply_relu: bool = True,
+    max_hist_pools: int | None = None,
     out: torch.Tensor | None = None,
     lens_out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -669,6 +670,46 @@ def hy4_expand_511_plus_current(
         device=q.device, dtype=torch.int32
     ).contiguous()
     kv_table_i32 = kv_block_table.to(device=q.device, dtype=torch.int32).contiguous()
+
+    # If a direct caller omits candidate pool_indices on CUDA when rows exceed
+    # ``group_topk`` closed pools, preselect top-``group_topk`` across the full
+    # history so CUDA matches CPU without silent truncation.
+    max_table_pools = idx_table_i32.shape[1] * int(page_size)
+    if pool_indices is None:
+        hist_causal_lens = (causal_i32 - 1).clamp_min(0)
+        if max_hist_pools is not None:
+            hist_bound = min(int(max_hist_pools), max_table_pools)
+        elif torch.cuda.is_current_stream_capturing():
+            hist_bound = max_table_pools
+        else:
+            hist_bound = min(
+                int(hist_causal_lens.max().item()) // int(pool_size),
+                max_table_pools,
+            )
+        if hist_bound > int(group_topk):
+            from tokenspeed_kernel.ops.attention.kpool.triton import (
+                _select_pools_dense,
+                _use_gvr_topk,
+            )
+
+            use_gvr = _use_gvr_topk(int(group_topk))
+            max_num_pools = -(-hist_bound // 4) * 4 if use_gvr else hist_bound
+            pool_indices = _select_pools_dense(
+                q_contig,
+                pooled_k_cache,
+                w_contig,
+                hist_causal_lens,
+                req_i32,
+                idx_table_i32,
+                pool_size=int(pool_size),
+                page_size=int(page_size),
+                topk_pools=int(group_topk),
+                softmax_scale=float(softmax_scale),
+                apply_relu=bool(apply_relu),
+                max_num_pools=max_num_pools,
+                use_gvr_topk=use_gvr,
+            )
+
     has_pool_indices = pool_indices is not None
     pool_idx_arg = (
         pool_indices.to(device=q.device, dtype=torch.int32).contiguous()
@@ -735,15 +776,16 @@ def hy4_kpool_prefill_topk(
     row_starts: torch.Tensor,
     max_seq_len: int,
     apply_relu: bool = True,
+    max_logits_bytes: int | None = None,
     out: torch.Tensor | None = None,
     lens_out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Select up to ``topk_pools - 1`` closed history pools plus the current group in prefill."""
     pool_size = int(pool_size)
     topk_pools = int(topk_pools)
+    hist_max_num_pools = max((int(max_seq_len) - 1) // pool_size, 0)
     pool_indices: torch.Tensor | None = None
     if q.is_cuda and q.shape[0] > 0:
-        hist_max_num_pools = max((int(max_seq_len) - 1) // pool_size, 0)
         if hist_max_num_pools > topk_pools:
             from tokenspeed_kernel.ops.attention.kpool import kpool_prefill_select_pools
 
@@ -769,7 +811,7 @@ def hy4_kpool_prefill_topk(
                 topk_pools=topk_pools,
                 softmax_scale=softmax_scale,
                 apply_relu=apply_relu,
-                max_logits_bytes=None,
+                max_logits_bytes=max_logits_bytes,
             )
 
     return hy4_expand_511_plus_current(
@@ -787,6 +829,7 @@ def hy4_kpool_prefill_topk(
         group_topk=topk_pools,
         softmax_scale=softmax_scale,
         apply_relu=apply_relu,
+        max_hist_pools=hist_max_num_pools,
         out=out,
         lens_out=lens_out,
     )
@@ -931,6 +974,7 @@ def hy4_kpool_decode_topk(
         group_topk=topk_pools,
         softmax_scale=softmax_scale,
         apply_relu=apply_relu,
+        max_hist_pools=max_num_pools,
         out=out,
         lens_out=lens_out,
     )
