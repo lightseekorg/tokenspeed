@@ -839,3 +839,133 @@ def test_hy4_dsa_backend_skips_live_seq_len_sync_when_gvr_active(monkeypatch):
         for_graph_replay=True,
     )
     assert eager_leaf.decode_live_max_seq_len is None
+    assert eager_leaf.kernel_solution == "triton"
+
+
+def test_strided_two_page_cpu_mla_kv_buffer_roundtrip_and_pool_indices_validation():
+    from types import SimpleNamespace
+
+    from tokenspeed_kernel.ops.attention.kpool.hy4_compress import (
+        hy4_expand_511_plus_current,
+    )
+
+    # 1) Multi-page strided CPU arena with non-contiguous page gap preserves writes.
+    pool = HybridHy4FlashTokenToKVPool.__new__(HybridHy4FlashTokenToKVPool)
+    pool.kv_lora_rank = 6
+    pool.qk_rope_head_dim = 2
+    pool.dtype = torch.bfloat16
+    pool.store_dtype = torch.bfloat16
+    pool.quant_method = "none"
+    pool.layerwise_load_tracker = None
+
+    # 2 pages, page_size=4, dim=8 (4*8=32 elements/page), embedded in 128-element pages.
+    backing = torch.full((2, 128), -5.0, dtype=torch.bfloat16)
+    strided_layer = backing[:, :32].as_strided((2, 4, 1, 8), (128, 8, 8, 1))
+    assert not strided_layer.is_contiguous()
+    pool.kv_buffer = [strided_layer]
+
+    layer = SimpleNamespace(layer_id=0)
+    # Slot 1 -> (page 0, off 1); slot 5 -> (page 1, off 1) [masked out]; slot 7 -> (page 1, off 3).
+    loc = torch.tensor([1, 5, 7], dtype=torch.int32)
+    k_nope = torch.tensor(
+        [
+            [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+            [9.0, 9.0, 9.0, 9.0, 9.0, 9.0],
+            [10.0, 20.0, 30.0, 40.0, 50.0, 60.0],
+        ],
+        dtype=torch.bfloat16,
+    ).unsqueeze(1)
+    k_rope = torch.tensor(
+        [[0.5, 1.5], [8.5, 8.5], [2.5, 3.5]], dtype=torch.bfloat16
+    ).unsqueeze(1)
+    mask = torch.tensor([True, False, True])
+
+    pool.set_mla_kv_buffer(layer, loc, k_nope, k_rope, write_mask=mask)
+
+    # Masked-out slot 5 and inter-page padding [:, 32:] remain untouched (-5.0).
+    assert torch.all(strided_layer[1, 1, 0] == -5.0)
+    assert torch.all(backing[:, 32:] == -5.0)
+
+    read_nope, read_rope = pool.get_mla_kv_buffer(
+        layer, torch.tensor([1, 7], dtype=torch.int32)
+    )
+    assert torch.equal(read_nope, k_nope[[0, 2]])
+    assert torch.equal(read_rope, k_rope[[0, 2]])
+
+    # 2) hy4_expand_511_plus_current rejects malformed caller-supplied pool_indices.
+    q = torch.zeros((2, 4, 128), dtype=torch.bfloat16)
+    cache = torch.zeros((2, 16, 132), dtype=torch.uint8)
+    weights = torch.ones((2, 4), dtype=torch.float32)
+    causal = torch.tensor([2060, 2060], dtype=torch.int32)
+    reqs = torch.tensor([0, 0], dtype=torch.int32)
+    table = torch.tensor([[0, 1]], dtype=torch.int32)
+
+    for bad_candidates in (
+        torch.zeros((512,), dtype=torch.int32),  # 1D
+        torch.zeros((1, 512), dtype=torch.int32),  # wrong row count
+        torch.zeros((2, 511), dtype=torch.int32),  # fewer than group_topk=512 cols
+    ):
+        with pytest.raises(ValueError, match="pool_indices"):
+            hy4_expand_511_plus_current(
+                q,
+                cache,
+                weights,
+                bad_candidates,
+                causal,
+                reqs,
+                table,
+                table,
+                pool_size=4,
+                page_size=16,
+                kv_page_size=64,
+                group_topk=512,
+            )
+
+
+def test_dfly_prepare_absorbed_mla_weights_uses_quant_method_block_size():
+    from types import SimpleNamespace
+
+    from tokenspeed.runtime.layers.dense.fp8 import Fp8LinearMethod
+    from tokenspeed.runtime.models.hy4_flash_dfly import HYV4FlashDFlyAttention
+
+    attn = HYV4FlashDFlyAttention.__new__(HYV4FlashDFlyAttention)
+    torch.nn.Module.__init__(attn)
+    attn.num_local_heads = 2
+    attn.qk_nope_head_dim = 32
+    attn.v_head_dim = 32
+    attn.kv_lora_rank = 128
+    attn.w_kc = None
+    attn.w_vc = None
+
+    # 2 * (32 + 32) = 128 rows, 128 cols; use 64x128 block scales so rows 0..63 and
+    # rows 64..127 get distinct scale factors (2.0 vs 4.0).
+    raw_fp8 = torch.ones((128, 128), dtype=torch.float32).to(torch.float8_e4m3fn)
+    scale_inv = torch.tensor([[2.0], [4.0]], dtype=torch.float32)
+
+    fp8_method = Fp8LinearMethod.__new__(Fp8LinearMethod)
+    fp8_method.block_quant = True
+    fp8_method.quant_config = SimpleNamespace(weight_block_size=[64, 128])
+
+    attn.kv_b_proj = SimpleNamespace(
+        weight=raw_fp8,
+        weight_scale_inv=scale_inv,
+        quant_method=fp8_method,
+        orig_dtype=torch.bfloat16,
+    )
+    attn.prepare_absorbed_mla_weights()
+    assert attn.w_kc is not None and attn.w_vc is not None
+    # Head 0 occupies rows 0..63 (scale 2.0), head 1 occupies rows 64..127 (scale 4.0).
+    assert torch.allclose(attn.w_kc[0].float(), torch.full((32, 128), 2.0), atol=1e-2)
+    assert torch.allclose(attn.w_kc[1].float(), torch.full((32, 128), 4.0), atol=1e-2)
+    assert torch.allclose(attn.w_vc[1].float(), torch.full((32, 128), 4.0), atol=1e-2)
+
+    # Unscaled or non-block FP8 kv_b_proj must raise NotImplementedError instead of
+    # silently casting raw FP8 values.
+    attn.kv_b_proj = SimpleNamespace(
+        weight=raw_fp8,
+        weight_scale_inv=None,
+        quant_method=None,
+        orig_dtype=torch.bfloat16,
+    )
+    with pytest.raises(NotImplementedError, match="block-FP8 kv_b_proj"):
+        attn.prepare_absorbed_mla_weights()

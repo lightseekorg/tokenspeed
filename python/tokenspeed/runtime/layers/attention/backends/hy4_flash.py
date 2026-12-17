@@ -167,6 +167,11 @@ class Hy4FlashDSABackend(DSABackend):
         kernel_page_size: int,
     ) -> None:
         super().__init__(config, spec, kernel_page_size=kernel_page_size)
+        # Hy4FlashRecipe packs latent KV and index-K into one strided plane; use
+        # Triton sparse DSA on both Hopper and Blackwell while keeping dense
+        # prefill leaf selection separate in ``_make_dense_leaf``.
+        if getattr(self, "kernel_solution", None) is None:
+            self.kernel_solution = "triton"
         # Keep decode CUDA graphs enabled while running dynamic 4:1 prefill pooling eagerly.
         self.cuda_graph_support = CudaGraphSupport(prefill_graph=False)
         self._decode_uses_live_seq_bound = not kpool_decode_uses_gvr_topk(
@@ -458,7 +463,6 @@ def create_hy4_flash_router(config: AttnConfig) -> Hy4FlashCacheGroupRouter:
     spec = config.component(Hy4FlashAttentionConfig)
     if spec is None:
         raise TypeError("create_hy4_flash_router requires Hy4FlashAttentionConfig")
-    platform = current_platform()
 
     def leaf_factory(group_id: str, block_granularity: int):
         if group_id == "dsa":
@@ -482,12 +486,8 @@ def create_hy4_flash_router(config: AttnConfig) -> Hy4FlashCacheGroupRouter:
             leaf_spec,
             kernel_page_size=HY4_FLASH_LOGICAL_BLOCK_TOKENS,
         )
-        if (
-            isinstance(leaf, DSABackend)
-            and leaf.kernel_solution is None
-            and (not platform.is_nvidia or platform.arch_version < ArchVersion(10, 0))
-        ):
-            # Strided flatkv planes on Hopper use the Triton sparse MLA kernel.
+        if isinstance(leaf, DSABackend) and leaf.kernel_solution is None:
+            # Strided flatkv planes use Triton sparse DSA across architectures.
             leaf.kernel_solution = "triton"
         return leaf
 

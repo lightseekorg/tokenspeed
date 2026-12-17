@@ -617,11 +617,25 @@ def hy4_expand_511_plus_current(
     strictly before its own group (``pool_id < (causal_len - 1) // pool_size``) and
     unconditionally recalls the visible tokens of its own group, capping total
     recalled tokens at ``group_topk * pool_size`` (2048).
+
+    When ``pool_indices`` is supplied, it must be a 2D tensor with one row per query
+    token and at least ``group_topk`` candidate columns; when closed history exceeds
+    ``group_topk - 1`` pools, the kernel drops the lowest-scoring candidate among the
+    first ``group_topk`` columns to reserve one slot for the query's current group.
     """
     num_tokens, num_heads, head_dim = q.shape
     if head_dim != 128:
         raise ValueError(
             f"hy4_expand_511_plus_current expects head_dim=128, got {head_dim}"
+        )
+    if pool_indices is not None and (
+        pool_indices.ndim != 2
+        or pool_indices.shape[0] != num_tokens
+        or pool_indices.shape[1] < int(group_topk)
+    ):
+        raise ValueError(
+            "pool_indices must be a 2D tensor with shape "
+            f"[{num_tokens}, >= {int(group_topk)}], got {tuple(pool_indices.shape)}"
         )
     out_cols = int(group_topk) * int(pool_size)
     if out is None:

@@ -168,6 +168,12 @@ class HybridHy4FlashTokenToKVPool(MLATokenToKVPool):
             write_mask=None,
         )
 
+    @staticmethod
+    def _paged_cpu_latent_view(rows: torch.Tensor) -> torch.Tensor:
+        if rows.ndim == 4 and rows.shape[2] == 1:
+            return rows.squeeze(2)
+        return rows
+
     @override
     def set_mla_kv_buffer(
         self,
@@ -181,20 +187,26 @@ class HybridHy4FlashTokenToKVPool(MLATokenToKVPool):
     ) -> None:
         cache = self.get_key_buffer(layer.layer_id)
         if not cache.is_cuda:
-            flat = cache.reshape(-1, cache.shape[-1])
             combined = torch.cat(
                 (
                     cache_k_nope.reshape(loc.numel(), -1),
                     cache_k_rope.reshape(loc.numel(), -1),
                 ),
                 dim=-1,
-            ).to(flat.dtype)
-            slots = loc.to(torch.int64)
+            ).to(cache.dtype)
+            slots = loc.to(torch.int64).reshape(-1)
             if write_mask is not None:
                 mask = write_mask.to(torch.bool).reshape(-1)
                 slots = slots[mask]
                 combined = combined[mask]
-            flat[slots] = combined
+            paged = self._paged_cpu_latent_view(cache)
+            if paged.ndim == 2:
+                paged[slots] = combined
+            else:
+                page_size = paged.shape[1]
+                pages = torch.div(slots, page_size, rounding_mode="floor")
+                offsets = slots % page_size
+                paged[pages, offsets] = combined
             return
         super().set_mla_kv_buffer(
             layer,
@@ -212,8 +224,15 @@ class HybridHy4FlashTokenToKVPool(MLATokenToKVPool):
         latent_dim = self.kv_lora_rank
         rope_dim = rows.shape[-1] - latent_dim
         if not rows.is_cuda:
-            flat = rows.reshape(-1, rows.shape[-1])
-            gathered = flat[loc.to(torch.int64)]
+            slots = loc.to(torch.int64).reshape(-1)
+            paged = self._paged_cpu_latent_view(rows)
+            if paged.ndim == 2:
+                gathered = paged[slots]
+            else:
+                page_size = paged.shape[1]
+                pages = torch.div(slots, page_size, rounding_mode="floor")
+                offsets = slots % page_size
+                gathered = paged[pages, offsets]
             if gathered.dtype != dst_dtype:
                 gathered = gathered.to(dst_dtype)
             nope, rope = gathered.unsqueeze(1).split((latent_dim, rope_dim), dim=-1)
