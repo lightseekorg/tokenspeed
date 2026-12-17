@@ -22,6 +22,7 @@
 
 from __future__ import annotations
 
+import functools
 from typing import Optional, Union
 
 import torch
@@ -66,6 +67,14 @@ if current_platform().is_nvidia:
         pass
     else:
         del _large_vocab_softmax_module
+
+        @functools.cache
+        def _select_large_vocab_softmax(dtype: torch.dtype):
+            return select_kernel(
+                "sampling",
+                "large_vocab_softmax",
+                format_signature(logits=dense_tensor_format(dtype)),
+            )
 
         def softmax(
             logits: torch.Tensor,
@@ -126,11 +135,7 @@ if current_platform().is_nvidia:
                         "skip_greedy_top_ks must be contiguous int32 on the "
                         "logits device"
                     )
-                kernel = select_kernel(
-                    "sampling",
-                    "large_vocab_softmax",
-                    format_signature(logits=dense_tensor_format(logits.dtype)),
-                )
+                kernel = _select_large_vocab_softmax(logits.dtype)
                 return kernel(
                     logits,
                     output,

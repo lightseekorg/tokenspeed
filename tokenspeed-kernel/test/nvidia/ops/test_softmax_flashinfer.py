@@ -218,7 +218,8 @@ def test_large_vocab_softmax_scalar_temperature_and_all_masked_rows(
         "large_vocab_softmax",
         format_signature(logits=dense_tensor_format(torch.bfloat16)),
     )
-    assert selected is triton_large_vocab_softmax
+    assert selected.name == "triton_large_vocab_softmax"
+    assert selected.impl is triton_large_vocab_softmax
 
     vocab = 32768
     logits = torch.randn(4, vocab, dtype=torch.bfloat16, device=device)
