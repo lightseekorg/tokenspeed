@@ -47,7 +47,6 @@ from tokenspeed.runtime.utils import (
     get_colorful_logger,
     set_cuda_arch,
 )
-from tokenspeed.runtime.utils.env import envs
 from tokenspeed.runtime.utils.hf_transformers_utils import get_tokenizer
 from tokenspeed.runtime.utils.server_args import ServerArgs
 from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
@@ -232,7 +231,6 @@ class WeightLoader:
             ext_yaml=server_args.ext_yaml,
             weight_loader_prefetch_checkpoints=server_args.weight_loader_prefetch_checkpoints,
             weight_loader_prefetch_num_threads=server_args.weight_loader_prefetch_num_threads,
-            weight_loader_prefetch_run_dir=envs.TOKENSPEED_PREFETCH_RUN_DIR.get(),
             checkpoint_load_group=checkpoint_load_group,
         )
 

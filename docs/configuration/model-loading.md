@@ -70,7 +70,10 @@ with rank-dependent weight-name filters prefetch independently. Use
 When several engines on the same host load the same immutable checkpoint,
 set `TOKENSPEED_PREFETCH_RUN_DIR` to a fresh, private local directory shared
 by those engines. Create it before launching the processes. Leave it unset
-to keep independent prefetch across engines.
+to keep independent prefetch across engines. Both the server and direct
+`get_model` callers read the directory when constructing `LoadConfig`.
+Pass `weight_loader_prefetch_run_dir` explicitly to override the directory
+or set it to `None` to opt out.
 
 Each eligible local rank tries to claim a canonical shard path by exclusive
 file creation when its own window admits the shard. For example, with a

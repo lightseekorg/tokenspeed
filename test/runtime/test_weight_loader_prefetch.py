@@ -70,6 +70,20 @@ class TestWeightLoaderPrefetch:
         assert load_config.weight_loader_prefetch_checkpoints
         assert (load_config.weight_loader_prefetch_num_threads) == (8)
 
+    def test_prefetch_run_dir_is_captured_by_each_load_config(self, monkeypatch):
+        name = "TOKENSPEED_PREFETCH_RUN_DIR"
+        monkeypatch.delenv(name, raising=False)
+        assert LoadConfig().weight_loader_prefetch_run_dir is None
+
+        monkeypatch.setenv(name, "/first")
+        first = LoadConfig()
+        monkeypatch.setenv(name, "/second")
+        assert first.weight_loader_prefetch_run_dir == "/first"
+        assert LoadConfig().weight_loader_prefetch_run_dir == "/second"
+        for override in (None, "/override"):
+            config = LoadConfig(weight_loader_prefetch_run_dir=override)
+            assert config.weight_loader_prefetch_run_dir == override
+
     def _make_files(self, tmpdir, count, size):
         files = []
         for idx in range(count):
