@@ -129,6 +129,7 @@ from tokenspeed.runtime.distributed.comm_manager import CommManager
 from tokenspeed.runtime.distributed.comm_ops import (
     COMM_ONESHOT_MAX_BYTES,
     acquire_all_reduce_outputs,
+    acquire_token_reduce_scatter_input,
     all_gather,
     all_reduce,
     can_acquire_all_reduce_outputs,
@@ -3926,6 +3927,13 @@ class KimiLinearMoE(nn.Module):
             and self.stream_fork.aux_stream is not None
             and graph_branches_overlap()
         )
+        split_projection = splits_up_proj_in_graphs and graph_phase
+        tp_group = self.mapping.attn.tp_group
+        shared_out = (
+            acquire_token_reduce_scatter_input(hidden_states, tp_group)
+            if self.mapping.attn.tp_size > 1
+            else None
+        )
         with self.stream_fork.scope(
             enable=graph_phase,
             overlap=get_is_capture_mode(),
@@ -4045,8 +4053,10 @@ class KimiLinearMoE(nn.Module):
             if shared_communication is None and replica_tokens > 0:
                 with fork.branch():
                     if shared_activated is None:
+                        # The TP partial stays live until RS on this same stream.
+                        # Intervening routed communication uses the separate EP group.
                         shared_output = self.shared_experts(
-                            hidden_states, down_out=None
+                            hidden_states, down_out=shared_out
                         )
                     else:
                         shared_output = kimi3_shared_down_projection(
@@ -4099,7 +4109,7 @@ class KimiLinearMoE(nn.Module):
             if self.mapping.attn.tp_size > 1:
                 with fork.branch_after_main():
                     shared_output = token_reduce_scatter(
-                        shared_output, self.mapping.attn.tp_group, replica_slices
+                        shared_output, tp_group, replica_slices
                     )
 
             if num_tokens > 0 and self.routed_expert_norm is not None:
@@ -4107,7 +4117,7 @@ class KimiLinearMoE(nn.Module):
 
             projected = None
             if num_tokens > 0 and (
-                (splits_up_proj_in_graphs and graph_phase)
+                split_projection
                 or (
                     shared_communication is not None
                     and self.execution_plan.owns_ep_communication
@@ -4116,7 +4126,12 @@ class KimiLinearMoE(nn.Module):
             ):
                 projected, _ = self.routed_expert_up_proj(routed_output)
 
-        if num_tokens == 0:
+        addends = None
+        if split_projection:
+            # Empty owners must join the same fused gather as their peers.
+            output = local_prefix
+            addends = (projected if num_tokens else local_prefix, shared_output)
+        elif num_tokens == 0:
             output = local_prefix
         elif projected is not None:
             output = add3(local_prefix, projected, shared_output)
@@ -4137,11 +4152,7 @@ class KimiLinearMoE(nn.Module):
                 eps=None,
             )
         if self.mapping.attn.tp_size > 1:
-            # The next layer can retain this residual through in-place AttnRes;
-            # its shared-expert reduce-scatter overwrites the same comm buffer.
-            output = token_all_gather(
-                output, self.mapping.attn.tp_group, replica_slices, safe=True
-            )
+            output = token_all_gather(output, tp_group, replica_slices, addends=addends)
         return output
 
     def forward(

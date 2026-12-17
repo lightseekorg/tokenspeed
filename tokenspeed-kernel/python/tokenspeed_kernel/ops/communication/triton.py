@@ -128,6 +128,8 @@ class TritonRSAGState:
     hidden_dim: int
     comm_buff: torch.Tensor | None
     symm_mem_hdl: object | None
+    ag_mailbox: torch.Tensor | None = None
+    ag_slot_vecs: int = 0
 
 
 @dataclass
@@ -228,7 +230,7 @@ def local_ld_128(in_ptr, mask):
         "=r,=r,=r,=r,l,r",
         args=[in_ptr, mask.to(tl.int32)],
         dtype=(tl.uint32, tl.uint32, tl.uint32, tl.uint32),
-        is_pure=True,
+        is_pure=False,
         pack=1,
     )
 
@@ -922,19 +924,15 @@ def rsag_restore_hidden(
 # NVIDIA Triton RS/AG
 # ------------------------------------------------------------------------------
 
-# multimem reduce-scatter / all-gather launch geometry. A CTA runs
-# _RSAG_BLOCK_THREADS threads; each thread moves _RSAG_NUMEL_PER_THREAD bf16
-# elements with one 128-bit multimem op (16 bytes / 2 bytes per bf16). So a CTA
-# sweeps _RSAG_BLOCK_THREADS * _RSAG_NUMEL_PER_THREAD elements per grid-stride
-# step. get_launch_config and the reduce-scatter block-count heuristic share
-# these constants so the two can never drift apart.
+# One 16-byte vector per thread. Reduce-scatter sizes its grid to the
+# busiest rank. Gather CTAs also copy the full result on every rank.
 _RSAG_BLOCK_THREADS = 1024
 _RSAG_NUMEL_PER_THREAD = 8
-# Reduce-scatter scales with the payload. The maximum grid also determines
-# how many barrier slots nvidia_create_rsag_state reserves for both collectives.
 _RSAG_MIN_BLOCKS = 4
 _RSAG_MAX_BLOCKS = 32
-_RSAG_TOKEN_ALL_GATHER_BLOCKS = 8
+_RSAG_TOKEN_ALL_GATHER_BLOCKS = 96
+# Larger gathers stream through the same slots without tripling prefill capacity.
+_AG_SLOT_BYTES = 2 << 20
 
 
 def nvidia_rsag_get_launch_config(
@@ -1028,45 +1026,162 @@ def nvidia_rsag_reduce_scatter_kernel(
 
 
 @triton.jit
+def _add3_bf16x2(a, b, c):
+    # Accumulate in the same FP32 order as add3 and round only the final sum.
+    lo = (
+        (a << 16).to(tl.float32, bitcast=True)
+        + (b << 16).to(tl.float32, bitcast=True)
+        + (c << 16).to(tl.float32, bitcast=True)
+    )
+    hi = (
+        (a & 0xFFFF0000).to(tl.float32, bitcast=True)
+        + (b & 0xFFFF0000).to(tl.float32, bitcast=True)
+        + (c & 0xFFFF0000).to(tl.float32, bitcast=True)
+    )
+    return tl.inline_asm_elementwise(
+        "cvt.rn.bf16x2.f32 $0, $2, $1;",
+        constraints="=r,f,f",
+        args=[lo, hi],
+        dtype=tl.uint32,
+        is_pure=True,
+        pack=1,
+    )
+
+
+@triton.jit
+def _lamport_copy(src, dst, mask):
+    # Add3 rounds NaNs to canonical BF16, so two negative NaNs (0xffffffff)
+    # mark a word still in flight. Reset it for the next use of this slot.
+    tl.inline_asm_elementwise(
+        """
+        {
+            .reg .pred p;
+            .reg .b32 a, b, c, d;
+            .reg .u64 now, deadline;
+            setp.eq.s32 p, $3, 0;
+            @p bra SKIP;
+            mov.u64 deadline, %globaltimer;
+            add.u64 deadline, deadline, 60000000000;
+        POLL:
+            ld.relaxed.sys.global.v4.b32 {a,b,c,d}, [$1];
+            setp.eq.u32 p, a, 0xffffffff;
+            setp.eq.or.u32 p, b, 0xffffffff, p;
+            setp.eq.or.u32 p, c, 0xffffffff, p;
+            setp.eq.or.u32 p, d, 0xffffffff, p;
+            @!p bra READY;
+            mov.u64 now, %globaltimer;
+            setp.lt.u64 p, now, deadline;
+            @p bra POLL;
+            trap;
+        READY:
+            st.global.v4.b32 [$2], {a,b,c,d};
+            mov.b32 a, 0xffffffff;
+            st.global.v4.b32 [$1], {a,a,a,a};
+        SKIP:
+            mov.u32 $0, 0;
+        }
+        """,
+        constraints="=r,l,l,r,~{memory}",
+        args=[src, dst, mask.to(tl.int32)],
+        dtype=tl.int32,
+        is_pure=False,
+        pack=1,
+    )
+
+
+@triton.jit(do_not_specialize=["local_vecs", "offset_vecs", "total_vecs"])
 def nvidia_rsag_all_gather_kernel(
     input_ptr,
+    addends,
+    output_ptr,
     multicast_ptr,
+    mailbox,
     signal_pad_ptr,
-    numel,
-    offset,
+    local_vecs,
+    offset_vecs,
+    total_vecs,
+    slot_vecs,
     BLOCK_SIZE: tl.constexpr,
-    NUMEL_PER_THREAD: tl.constexpr,
     RANK: tl.constexpr,
     WORLD_SIZE: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
-) -> None:
-    numel_vec = numel // NUMEL_PER_THREAD
-    offset_vec = tl.cast(offset // NUMEL_PER_THREAD, tl.int64)
-    pid = tl.program_id(axis=0)
+):
+    pid = tl.program_id(0)
+    grid = tl.num_programs(0)
     tid = get_flat_tid()
-    block_start = pid * BLOCK_SIZE
-
+    stride = grid * BLOCK_SIZE
+    first = offset_vecs.to(tl.int64)
+    last = first + local_vecs
+    remote = multicast_ptr.to(tl.pointer_type(tl.uint64))
+    output = output_ptr.to(tl.pointer_type(tl.uint64))
     if ENABLE_PDL:
         tl.extra.cuda.gdc_wait()
         tl.extra.cuda.gdc_launch_dependents()
-    blockwise_barrier(signal_pad_ptr, None, RANK, WORLD_SIZE, sem="relaxed")
-    sync_threads()
 
-    while block_start < numel_vec:
-        thread_offset = block_start + tid
-        mask = thread_offset < numel_vec
-        thread_offset64 = tl.cast(thread_offset, tl.int64)
-        in_ptr = input_ptr.to(tl.pointer_type(tl.uint64)) + thread_offset64 * 2
-        out_ptr = (
-            multicast_ptr.to(tl.int64).to(tl.pointer_type(tl.uint64))
-            + (offset_vec + thread_offset64) * 2
-        )
-        x, y, z, w = local_ld_128(in_ptr, mask)
-        multimem_st_128(out_ptr, x, y, z, w, mask)
-        block_start += tl.num_programs(axis=0) * BLOCK_SIZE
+    # Each CTA owns the same stripe on every rank, including across graph replays.
+    counter = mailbox + 3 * slot_vecs * 2 + pid
+    slot = tl.load(counter)
+    chunk = tl.full((), 0, tl.int64)
+    while chunk < total_vecs:
+        size = tl.minimum(total_vecs - chunk, slot_vecs)
+        data = slot * slot_vecs * 2
 
-    sync_threads()
-    blockwise_barrier(signal_pad_ptr, None, RANK, WORLD_SIZE, sem="acq_rel")
+        # Intersect the rank's slice with this stripe, including partial tiles.
+        start = tl.maximum(first - chunk, 0)
+        stop = tl.minimum(last - chunk, size)
+        block = start // stride * stride + pid * BLOCK_SIZE
+        while block < stop:
+            i = block + tid
+            mask = (i >= start) & (i < stop)
+            src = (chunk + i - first) * 2
+            x, y, z, w = local_ld_128(
+                input_ptr.to(tl.pointer_type(tl.uint64)) + src, mask
+            )
+            if addends is not None:
+                b = local_ld_128(addends[0].to(tl.pointer_type(tl.uint64)) + src, mask)
+                c = local_ld_128(addends[1].to(tl.pointer_type(tl.uint64)) + src, mask)
+                x = _add3_bf16x2(x, b[0], c[0])
+                y = _add3_bf16x2(y, b[1], c[1])
+                z = _add3_bf16x2(z, b[2], c[2])
+                w = _add3_bf16x2(w, b[3], c[3])
+            multimem_st_128(remote + data + i * 2, x, y, z, w, mask)
+            block += stride
+
+        # Plain gathers preserve arbitrary bits, including the Lamport sentinel.
+        # Add3 can poll data directly. Only the signaling lanes wait for empty peers.
+        if addends is None:
+            sync_threads()
+        blockwise_barrier(signal_pad_ptr, None, RANK, WORLD_SIZE, sem="acq_rel")
+        if addends is None:
+            if tid < WORLD_SIZE:
+                tl.inline_asm_elementwise(
+                    "fence.proxy.alias;",
+                    "=r,~{memory}",
+                    [],
+                    dtype=tl.int32,
+                    is_pure=False,
+                    pack=1,
+                )
+            sync_threads()
+
+        block = pid * BLOCK_SIZE
+        while block < size:
+            i = block + tid
+            mask = i < size
+            src = mailbox + data + i * 2
+            dst = output + (chunk + i) * 2
+            if addends is None:
+                x, y, z, w = local_ld_128(src, mask)
+                local_st_128(dst, x, y, z, w, mask)
+                local_st_128(src, -1, -1, -1, -1, mask)
+            else:
+                _lamport_copy(src, dst, mask)
+            block += stride
+        sync_threads()
+        chunk += slot_vecs
+        # The next publication acknowledges consumption of the current slot.
+        slot = tl.where(slot == 2, 0, slot + 1)
+    tl.store(counter, slot)
 
 
 def nvidia_create_rsag_state(
@@ -1076,19 +1191,14 @@ def nvidia_create_rsag_state(
     hidden_size: int,
     device: torch.device = None,
 ) -> TritonRSAGState:
+    from tokenspeed_kernel.workspace import persistent_workspace_region
+
     assert (
         type(group) == dist.ProcessGroup
     ), f"Expected dist.ProcessGroup, got {type(group)}"
     device = device or torch.device(f"cuda:{torch.cuda.current_device()}")
-    # Reserve the symmetric-memory signal pad for the largest grid the
-    # reduce-scatter launcher can pick. blockwise_barrier indexes the pad at
-    # block_id * world_size + rank, so an _RSAG_MAX_BLOCKS-CTA grid needs
-    # _RSAG_MAX_BLOCKS * world_size uint32 (4-byte) slots. Otherwise this path
-    # silently relies on PyTorch's default pad size, which a smaller-payload
-    # module could have set below what 32 CTAs need. max() only grows the pad, so
-    # we never shrink one another module enlarged. Must precede symm_mem.empty()
-    # below, which bakes the pad size into the allocation.
-    pad_bytes = _RSAG_MAX_BLOCKS * group.size() * 4
+    # One 32-bit signal per sender per CTA. RS and AG share the signal pad.
+    pad_bytes = max(_RSAG_MAX_BLOCKS, _RSAG_TOKEN_ALL_GATHER_BLOCKS) * group.size() * 4
     if hasattr(symm_mem, "set_signal_pad_size"):
         symm_mem.set_signal_pad_size(max(symm_mem.get_signal_pad_size(), pad_bytes))
     free_gpu_memory_begin = _get_available_gpu_memory(torch.cuda.current_device())
@@ -1096,22 +1206,36 @@ def nvidia_create_rsag_state(
     # an inference tensor; this class is often lazily constructed during
     # forward (which runs under @maybe_inference_mode). Pair with no_grad
     # so we don't accidentally re-enable autograd just to escape inference.
+    elements = max_tokens * hidden_size
+    rs_elements = (elements + 7) // 8 * 8
+    slot_vecs = min(rs_elements // 8, _AG_SLOT_BYTES // 16)
+    control_words = _RSAG_TOKEN_ALL_GATHER_BLOCKS
     with torch.inference_mode(False), torch.no_grad():
-        comm_buff = symm_mem.empty(
-            (max_tokens, hidden_size), dtype=torch.bfloat16, device=device
+        storage = symm_mem.empty(
+            (rs_elements + control_words * 4 + 3 * slot_vecs * 8,),
+            dtype=torch.bfloat16,
+            device=device,
         )
+        comm_buff = storage[:elements].view(max_tokens, hidden_size)
+        mailbox = storage[rs_elements:].view(torch.int64)
+        mailbox[:-control_words].fill_(-1)
+        mailbox[-control_words:].zero_()
     free_gpu_memory_after = _get_available_gpu_memory(torch.cuda.current_device())
     logger.info(
         f"Custom Triton RSAG symmetric-memory buffer allocated: {free_gpu_memory_begin - free_gpu_memory_after} GB"
     )
-    handle = symm_mem.rendezvous(comm_buff, group=group)
-    # Torch 2.9 has a fixed signal pad. Verify its actual capacity before
-    # launching the same kernels; never silently run past the allocation.
-    if handle.signal_pad_size < pad_bytes:
+    # Rendezvous retains peer pointer tables in the Torch allocator.
+    with persistent_workspace_region():
+        handle = symm_mem.rendezvous(comm_buff, group=group)
+    # On Torch 2.9 the fixed signal pad must at least fit the RS grid.
+    min_pad_bytes = _RSAG_MAX_BLOCKS * group.size() * 4
+    if handle.signal_pad_size < min_pad_bytes:
         raise RuntimeError(
-            f"RSAG requires {pad_bytes} signal-pad bytes, "
+            f"RSAG requires {min_pad_bytes} signal-pad bytes, "
             f"but Torch allocated {handle.signal_pad_size}"
         )
+    # A peer's first multicast must follow every rank's mailbox initialization.
+    handle.barrier(channel=0)
     return TritonRSAGState(
         group=group,
         rank_in_group=rank_in_group,
@@ -1121,6 +1245,8 @@ def nvidia_create_rsag_state(
         hidden_dim=hidden_size,
         comm_buff=comm_buff,
         symm_mem_hdl=None,
+        ag_mailbox=mailbox,
+        ag_slot_vecs=slot_vecs,
     )
 
 
@@ -1167,38 +1293,48 @@ def nvidia_rsag_multimem_reduce_scatter(
 def nvidia_rsag_multimem_all_gather(
     state: TritonRSAGState,
     input_tensor: torch.Tensor,
+    output: torch.Tensor,
     local_num_tokens: int,
     local_token_offset: int,
+    addends: tuple[torch.Tensor, torch.Tensor] | None,
 ) -> None:
-    num_elts = local_num_tokens * state.hidden_dim
+    hidden_dim = input_tensor.shape[-1]
+    num_elts = local_num_tokens * hidden_dim
     if local_num_tokens > 0:
-        assert (
-            input_tensor.is_contiguous()
-            and input_tensor.data_ptr() % 16 == 0
-            and input_tensor.numel() >= num_elts
-        ), (
-            f"input_tensor must be contiguous, 16B-aligned, and hold at least "
-            f"{num_elts} elements, got ptr={input_tensor.data_ptr()}, numel={input_tensor.numel()}"
-        )
-    num_blocks, block_size, num_warps, numel_per_thread = nvidia_rsag_get_launch_config(
-        num_elts, num_blocks=_RSAG_TOKEN_ALL_GATHER_BLOCKS
-    )
+        for tensor in (input_tensor, *(addends or ())):
+            assert (
+                tensor.dtype == torch.bfloat16
+                and tensor.is_contiguous()
+                and tensor.data_ptr() % 16 == 0
+                and tensor.numel() == num_elts
+            ), f"all-gather requires {num_elts} contiguous, 16B-aligned BF16 elements"
+    block_size = _RSAG_BLOCK_THREADS
+    numel_per_thread = _RSAG_NUMEL_PER_THREAD
+    assert num_elts % numel_per_thread == 0, "all-gather requires 16B vectors"
     symm_mem_hdl = symm_mem.rendezvous(state.comm_buff, group=state.group)
     assert state.rank_in_group == symm_mem_hdl.rank, "Mismatched rank id"
-    grid = (num_blocks, 1, 1)
-    enable_pdl = pdl_enabled()
+    max_blocks = symm_mem_hdl.signal_pad_size // (4 * state.world_size)
+    grid = (min(_RSAG_TOKEN_ALL_GATHER_BLOCKS, max_blocks), 1, 1)
+    # Ordinary AG can feed a consumer that preloads before its PDL wait.
+    enable_pdl = addends is not None and pdl_enabled()
+    mailbox = state.ag_mailbox
+    mailbox_offset = mailbox.data_ptr() - state.comm_buff.data_ptr()
     nvidia_rsag_all_gather_kernel[grid](
         input_ptr=input_tensor,
-        multicast_ptr=symm_mem_hdl.multicast_ptr,
+        addends=addends,
+        output_ptr=output,
+        multicast_ptr=symm_mem_hdl.multicast_ptr + mailbox_offset,
+        mailbox=mailbox,
         signal_pad_ptr=symm_mem_hdl.signal_pad_ptrs_dev,
-        numel=local_num_tokens * state.hidden_dim,
-        offset=local_token_offset * state.hidden_dim,
+        local_vecs=num_elts // numel_per_thread,
+        offset_vecs=local_token_offset * hidden_dim // numel_per_thread,
+        total_vecs=output.numel() // numel_per_thread,
+        slot_vecs=state.ag_slot_vecs,
         BLOCK_SIZE=block_size,
-        NUMEL_PER_THREAD=numel_per_thread,
         RANK=symm_mem_hdl.rank,
         WORLD_SIZE=symm_mem_hdl.world_size,
         ENABLE_PDL=enable_pdl,
-        num_warps=num_warps,
+        num_warps=block_size // 32,
         **({"launch_pdl": True} if enable_pdl else {}),
     )
 
@@ -1288,7 +1424,6 @@ def nvidia_rsag_reduce_scatter(
     hidden_states: torch.Tensor,
     tp_num_tokens: int = None,
     token_list_in_group: List[int] = None,
-    safe=True,
 ) -> torch.Tensor:
     assert (
         tp_num_tokens is not None or token_list_in_group is not None
@@ -1302,13 +1437,14 @@ def nvidia_rsag_reduce_scatter(
     assert (hidden_states.shape[0] == total_num_tokens) and (
         hidden_states.shape[-1] == state.hidden_dim
     ), f"Mismatched shape, {hidden_states.shape[0]=} != {total_num_tokens=} or {hidden_states.shape[-1]=} != {state.hidden_dim=} {hidden_states.shape=}"
-    state.comm_buff[:total_num_tokens, :].copy_(hidden_states)
+    if (
+        hidden_states.data_ptr() != state.comm_buff.data_ptr()
+        or not hidden_states.is_contiguous()
+    ):
+        state.comm_buff[:total_num_tokens, :].copy_(hidden_states)
     num_blocks = nvidia_rsag_reduce_scatter_num_blocks(
         token_list_in_group, state.hidden_dim
     )
-    # Always write directly into a fresh output tensor so the caller never
-    # aliases state.comm_buff (satisfies safe=True without an extra clone).
-    _ = safe
     output = torch.empty(
         (local_num_tokens, state.hidden_dim),
         dtype=hidden_states.dtype,
@@ -1325,7 +1461,8 @@ def nvidia_rsag_all_gather(
     hidden_states: torch.Tensor,
     tp_num_tokens: int = None,
     token_list_in_group: List[int] = None,
-    safe=True,
+    *,
+    addends: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     assert (
         tp_num_tokens is not None or token_list_in_group is not None
@@ -1339,17 +1476,11 @@ def nvidia_rsag_all_gather(
     assert (hidden_states.shape[0] == local_num_tokens) and (
         hidden_states.shape[-1] <= state.hidden_dim
     ), f"{hidden_states.shape=}|{local_num_tokens=}|{hidden_states.device=} Mismatched shape"
-    hidden_size_bak, comm_buff_bak = rsag_resize_hidden_if_needed(
-        state, hidden_states.shape[-1]
+    output = hidden_states.new_empty((total_num_tokens, hidden_states.shape[-1]))
+    nvidia_rsag_multimem_all_gather(
+        state, hidden_states, output, local_num_tokens, local_token_offset, addends
     )
-    try:
-        nvidia_rsag_multimem_all_gather(
-            state, hidden_states, local_num_tokens, local_token_offset
-        )
-        output = state.comm_buff[:total_num_tokens, :]
-        return output.clone() if safe else output
-    finally:
-        rsag_restore_hidden(state, hidden_size_bak, comm_buff_bak)
+    return output
 
 
 # ------------------------------------------------------------------------------
@@ -1845,7 +1976,6 @@ def amd_rsag_reduce_scatter(
     hidden_states: torch.Tensor,
     tp_num_tokens: int = None,
     token_list_in_group: List[int] = None,
-    safe=True,
 ) -> torch.Tensor:
     assert (
         tp_num_tokens is not None or token_list_in_group is not None
@@ -1889,7 +2019,6 @@ def amd_rsag_all_gather(
     hidden_states: torch.Tensor,
     tp_num_tokens: int = None,
     token_list_in_group: List[int] = None,
-    safe=True,
 ) -> torch.Tensor:
     assert (
         tp_num_tokens is not None or token_list_in_group is not None
@@ -1928,7 +2057,7 @@ def amd_rsag_all_gather(
             num_warps=1,
         )
         output = state.comm_buff[:total_num_tokens, :]
-        return output.clone() if safe else output
+        return output.clone()
     finally:
         rsag_restore_hidden(state, hidden_size_bak, comm_buff_bak)
 
@@ -2192,7 +2321,6 @@ def reduce_scatter(
     hidden_states: torch.Tensor,
     tp_num_tokens: int = None,
     token_list_in_group: List[int] = None,
-    safe=True,
 ) -> torch.Tensor:
     platform = current_platform()
     if platform.is_amd:
@@ -2201,7 +2329,6 @@ def reduce_scatter(
             hidden_states,
             tp_num_tokens=tp_num_tokens,
             token_list_in_group=token_list_in_group,
-            safe=safe,
         )
     else:
         assert platform.is_nvidia, f"Unsupported platform: {platform}"
@@ -2210,7 +2337,6 @@ def reduce_scatter(
             hidden_states,
             tp_num_tokens=tp_num_tokens,
             token_list_in_group=token_list_in_group,
-            safe=safe,
         )
 
 
@@ -2219,7 +2345,6 @@ def all_gather(
     hidden_states: torch.Tensor,
     tp_num_tokens: int = None,
     token_list_in_group: List[int] = None,
-    safe=True,
 ) -> torch.Tensor:
     platform = current_platform()
     if platform.is_amd:
@@ -2228,7 +2353,6 @@ def all_gather(
             hidden_states,
             tp_num_tokens=tp_num_tokens,
             token_list_in_group=token_list_in_group,
-            safe=safe,
         )
     else:
         assert platform.is_nvidia, f"Unsupported platform: {platform}"
@@ -2237,7 +2361,6 @@ def all_gather(
             hidden_states,
             tp_num_tokens=tp_num_tokens,
             token_list_in_group=token_list_in_group,
-            safe=safe,
         )
 
 
