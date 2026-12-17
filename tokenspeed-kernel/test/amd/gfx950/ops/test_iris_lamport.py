@@ -243,10 +243,16 @@ def test_lamport_two_shot_polling_codegen(world_size, fused, tmp_path):
         },
         attrs=attrs,
     )
+    options = {"num_warps": 1}
+    if fused is not None:
+        # The launcher's options for the fused kernel.
+        options["llvm_cl_opts"] = iris_arch_policy(
+            ArchVersion(9, 5)
+        ).twoshot_fused_llvm_cl_opts
     kernel = triton.compile(
         source,
         target=triton.backends.compiler.GPUTarget("hip", "gfx950", 64),
-        options={"num_warps": 1},
+        options=options,
     )
     assembly = kernel.asm["amdgcn"]
     (tmp_path / f"two-shot-{world_size}.amdgcn").write_text(assembly)
