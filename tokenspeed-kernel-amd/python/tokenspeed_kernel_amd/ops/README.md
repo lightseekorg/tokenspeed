@@ -3179,7 +3179,10 @@ each wave owns 32 rows, and an iteration finishes one page in four clusters
 V and copy K; PV MFMAs with the next page's row maxima). The two waves on a
 SIMD run one cluster apart, and the copy clusters raise their priority with
 `s_setprio`, so one wave's MFMAs and softmax overlap the other's LDS reads and
-copies. K and V pass through 4-slot LDS rings, K four pages ahead and V two.
+copies. The MFMA clusters take no `schedule_hint="mfma-valu"`: the next
+cluster's `s_setprio` ends their scheduling region ahead of the hint's
+declaration, and with the priorities dropped the hinted loop measured slower.
+K and V pass through 4-slot LDS rings, K four pages ahead and V two.
 With 16-bit K/V the running maximum moves only when a page raises it by more
 than 8 (base 2), so most pages skip the accumulator rescale. With FP8 K/V the
 maximum moves on every page that raises it, as in the 4-wave loop, because FP8

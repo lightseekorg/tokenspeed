@@ -913,9 +913,14 @@ def _softmax_max(program, scores, m_run, start_n, kv_end, MASKED: gl.constexpr):
         shifted = scores * cfg.SM_SCALE - m_new[:, None]
     first_half, second_half = _split_columns(shifted)
     first, second = _split_columns(first_half)
-    p_first = _keep_in_cluster(gl.exp2(first))
-    second = _keep_in_cluster(second)
-    second_half = _keep_in_cluster(second_half)
+    p_first = gl.exp2(first)
+    if cfg.IS_FP8:
+        # Only FP8 pins the values here: unpinned, its 128-VGPR loop measured
+        # 2-6% slower. 16-bit K/V keeps them in this cluster unpinned, where
+        # the pins' tied registers would cost about 20 v_mov_b32 a page.
+        p_first = _keep_in_cluster(p_first)
+        second = _keep_in_cluster(second)
+        second_half = _keep_in_cluster(second_half)
     return m_new, p_first, second, second_half
 
 
@@ -930,13 +935,10 @@ def _softmax_sum(program, p_first, second, second_half, l_i, alpha):
         l_i = l_i + gl.sum(p, axis=1)
     # With 16-bit P (k_width 4) the PV operand matches the score layout
     # register for register, so the conversion moves no data; FP8 (k_width 8)
-    # exchanges columns with the lane-32 partner.
+    # exchanges columns with the lane-32 partner. Either way the conversion
+    # stays in this cluster unpinned.
     p = gl.convert_layout(p.to(program.q_ptr.dtype.element_ty), cfg.p_layout)
-    if cfg.IS_FP8:
-        # Pinning packs four FP8 values per asm operand; the lane exchange that
-        # forms p already keeps it in this cluster (as the MLA 8-wave prefill).
-        return p, l_i
-    return _keep_in_cluster(p), l_i
+    return p, l_i
 
 
 @gluon.jit
