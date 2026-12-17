@@ -169,7 +169,7 @@ python3 -m smg launch \
   --model-path "$MODEL_PATH" \
   --tokenizer-path "$MODEL_PATH" \
   "${ALIAS_ARGS[@]}" \
-  --reasoning-parser passthrough \
+  --reasoning-parser plain \
   --encode-policy "$ENCODE_ROUTING_POLICY" \
   --prefill-policy round_robin \
   --decode-policy round_robin \
