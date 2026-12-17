@@ -41,7 +41,6 @@ from tokenspeed.runtime.execution.drafter.verify_online import (
     write_prefix_layout,
 )
 from tokenspeed.runtime.execution.drafter.verify_sync import global_graph_batch
-from tokenspeed.runtime.execution.packed_verify_bridge import PackedVerifyBridge
 from tokenspeed.runtime.sampling.ascend_packed_verify import packed_acceptance
 
 
@@ -99,18 +98,20 @@ def test_no_local_shortcut_for_imbalanced_dp():
 @pytest.mark.parametrize(
     "bs,capacity", [(4, 12), (4, 16), (4, 20), (4, 24), (8, 20), (8, 24)]
 )
-def test_bridge_with_tail(provider, bs, capacity):
+def test_layout_scatter_rows_and_accepted_verify_rows(provider, bs, capacity):
     layout = provider.capture_layout(batch_size=bs, query_capacity=capacity)
     assert int(layout.query_start_loc[-1]) == capacity
     lengths = torch.tensor([5, 3, 1] + [0] * (bs - 3))
     write_prefix_layout(lengths, layout)
-    bridge = PackedVerifyBridge(bs, 8, 3, device="cpu", dtype=torch.float32)
-    x = torch.arange(capacity * 3, dtype=torch.float32).reshape(capacity, 3)
-    padded = bridge.scatter(x, layout)
-    assert padded.shape == (bs * 8, 3)
-    recovered = bridge.gather(padded, layout)
-    assert torch.equal(recovered[:9], x[:9])
-    assert torch.count_nonzero(recovered[9:]) == 0
+    assert layout.scatter_rows is not None
+    assert layout.scatter_rows.shape == (bs * 8,)
+    assert int(layout.scatter_rows.min()) >= 0
+    assert int(layout.scatter_rows.max()) < capacity
+    # Each live request prefix maps its columns monotonically into CSR rows.
+    starts = layout.query_start_loc[:-1]
+    for r, n in enumerate(lengths.tolist()):
+        for c in range(n):
+            assert int(layout.scatter_rows[r * 8 + c]) == int(starts[r]) + c
     commits = accepted_verify_rows(layout, torch.full((bs,), 8))
     assert torch.equal(commits.counts, lengths)
     assert commits.last_rows.tolist() == [4, 7, 8] + [-1] * (bs - 3)
@@ -256,3 +257,147 @@ def test_feedback_graph_env_uses_neutral_name():
     assert "TOKENSPEED_VERIFY_FEEDBACK_GRAPH" in env_keys
     assert "TOKENSPEED_VERIFY_DENSE_BUCKETS" in env_keys
     assert all(k.startswith("TOKENSPEED_VERIFY_") for k in env_keys), env_keys
+
+
+def _load_ascend_full_method(method_name: str, extra_ns: dict[str, object]):
+    ascend_full_path = (
+        Path(__file__).resolve().parents[2]
+        / "python/tokenspeed/runtime/sampling/backends/ascend_full.py"
+    )
+    tree = ast.parse(ascend_full_path.read_text(encoding="utf-8"))
+    fn = next(
+        m
+        for c in tree.body
+        if isinstance(c, ast.ClassDef) and c.name == "AscendFullSamplingBackend"
+        for m in c.body
+        if isinstance(m, ast.FunctionDef) and m.name == method_name
+    )
+    ns: dict[str, object] = dict(extra_ns)
+    exec(
+        compile(
+            ast.Module(body=[fn], type_ignores=[]),
+            str(ascend_full_path),
+            "exec",
+        ),
+        ns,
+    )
+    return ns[method_name]
+
+
+def test_ascend_full_capture_variants_gate_packed_full_behind_diag_env(monkeypatch):
+    import os
+
+    from tokenspeed.runtime.utils import env as env_mod
+
+    cuda_graph_capture_variants = _load_ascend_full_method(
+        "cuda_graph_capture_variants", {"os": os}
+    )
+    monkeypatch.delenv("TOKENSPEED_VERIFY_DIAG_PACKED_FULL", raising=False)
+    monkeypatch.setitem(
+        env_mod.global_server_args_dict, "enable_adaptive_verify", False
+    )
+    assert cuda_graph_capture_variants(object(), 8) == ("default",)
+
+    # Adaptive verify ON without diagnostic env still captures only "default".
+    monkeypatch.setitem(env_mod.global_server_args_dict, "enable_adaptive_verify", True)
+    assert cuda_graph_capture_variants(object(), 8) == ("default",)
+
+    # Diagnostic env only adds "packed_full" when adaptive verify is also ON.
+    monkeypatch.setenv("TOKENSPEED_VERIFY_DIAG_PACKED_FULL", "1")
+    assert cuda_graph_capture_variants(object(), 8) == ("default", "packed_full")
+
+    monkeypatch.setitem(
+        env_mod.global_server_args_dict, "enable_adaptive_verify", False
+    )
+    assert cuda_graph_capture_variants(object(), 8) == ("default",)
+
+
+def test_ascend_full_verify_packed_broadcasts_before_accumulate(monkeypatch):
+    from types import SimpleNamespace
+
+    from tokenspeed.runtime.sampling import ascend_packed_verify
+
+    events: list[tuple] = []
+
+    def fake_verify_packed_chain(*args, **kwargs):
+        return (
+            torch.full((16,), 11, dtype=torch.int32),
+            torch.tensor([2, 1], dtype=torch.int32),
+        )
+
+    monkeypatch.setattr(
+        ascend_packed_verify, "verify_packed_chain", fake_verify_packed_chain
+    )
+
+    class FakeNanGuard:
+        @staticmethod
+        def consume_deferred_logits_audit(logits_output):
+            return None
+
+    verify_packed = _load_ascend_full_method(
+        "_verify_packed",
+        {
+            "torch": torch,
+            "NanGuard": FakeNanGuard,
+            "SPECULATIVE_ACCEPT_THRESHOLD_SINGLE": 1.0,
+            "SPECULATIVE_ACCEPT_THRESHOLD_ACC": 1.0,
+        },
+    )
+
+    class FakeBackend:
+        def __init__(self):
+            self._coins_buf = torch.full((4, 8), 0.5)
+            self._final_coins_buf = torch.full((4,), 0.5)
+            self._sampling_workspace = object()
+            self._predict_buf = torch.zeros(32, dtype=torch.int32)
+            self._accept_length_buf = torch.zeros(4, dtype=torch.int32)
+
+        def _prepare_fallback_logits(self, logits_output, info, pending, mask):
+            return logits_output.next_token_logits
+
+        def _gather_sampling_scalars(self, slots):
+            ones = torch.ones(slots.numel())
+            return ones, torch.full((slots.numel(),), -1), ones, torch.zeros_like(ones)
+
+        def _sampling_probs(self, logits, temp, top_k, top_p, min_p):
+            return torch.softmax(logits, dim=-1)
+
+        def broadcast_verify_outputs(self):
+            events.append(("broadcast", self._accept_length_buf[:2].tolist()))
+            # Simulate rank-0 authoritative overwrite visible to all TP ranks.
+            self._predict_buf[:16].fill_(42)
+            self._accept_length_buf[:2].copy_(torch.tensor([3, 2], dtype=torch.int32))
+
+        def _accumulate_accepted_prefix(self, slots, predict, lengths, width):
+            events.append(
+                (
+                    "accumulate",
+                    int(predict[0]),
+                    lengths.tolist(),
+                    width,
+                )
+            )
+
+    backend = FakeBackend()
+    logits_output = SimpleNamespace(
+        next_token_logits=torch.zeros((4, 8)), logits_layout_plan=None
+    )
+    sampling_info = SimpleNamespace(
+        req_pool_indices=torch.tensor([0, 1], dtype=torch.int64),
+        vocab_mask=None,
+        batch_row_offset=0,
+        draft_probs=None,
+    )
+    candidates = torch.zeros((2, 8), dtype=torch.int32)
+    indptr = torch.tensor([0, 2, 4], dtype=torch.int32)
+
+    pred, lengths = verify_packed(
+        backend,
+        logits_output,
+        sampling_info,
+        candidates,
+        tree=None,
+        query_start_loc=indptr,
+    )
+    assert events == [("broadcast", [2, 1]), ("accumulate", 42, [3, 2], 8)]
+    assert int(pred[0]) == 42 and lengths.tolist() == [3, 2]

@@ -22,6 +22,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING
 
 import msgspec
@@ -73,11 +74,12 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
     def cuda_graph_capture_variants(self, num_tokens_per_req):
         from tokenspeed.runtime.utils.env import global_server_args_dict
 
-        return (
-            ("default", "packed_full")
-            if global_server_args_dict.get("enable_adaptive_verify", False)
-            else ("default",)
-        )
+        if (
+            global_server_args_dict.get("enable_adaptive_verify", False)
+            and os.environ.get("TOKENSPEED_VERIFY_DIAG_PACKED_FULL") == "1"
+        ):
+            return ("default", "packed_full")
+        return ("default",)
 
     def prepare_capture_variant(self, bs, num_tokens_per_req, variant):
         return super().prepare_capture_variant(
@@ -665,7 +667,10 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
             threshold_single=SPECULATIVE_ACCEPT_THRESHOLD_SINGLE,
             threshold_acc=SPECULATIVE_ACCEPT_THRESHOLD_ACC,
         )
-        self._predict_buf[: batch * width].copy_(predict)
-        self._accept_length_buf[:batch].copy_(lengths)
-        self._accumulate_accepted_prefix(slots, predict, lengths, width)
-        return self._predict_buf[: batch * width], self._accept_length_buf[:batch]
+        predict_out = self._predict_buf[: batch * width]
+        lengths_out = self._accept_length_buf[:batch]
+        predict_out.copy_(predict)
+        lengths_out.copy_(lengths)
+        self.broadcast_verify_outputs()
+        self._accumulate_accepted_prefix(slots, predict_out, lengths_out, width)
+        return predict_out, lengths_out

@@ -16,12 +16,14 @@ coordinates. Every DP participant must use the same graph ladder.
 BS1 bypasses agreement only after the global graph shape has been proven.
 `TOKENSPEED_VERIFY_DIAG_T4=1` restores the BS1 T4 candidate for diagnosis.
 `TOKENSPEED_VERIFY_DIAG_T12_T20=1` adds diagnostic capacities at BS4/8.
+`TOKENSPEED_VERIFY_DIAG_PACKED_FULL=1` adds the full-width `packed_full` diagnostic capture variant.
 `TOKENSPEED_VERIFY_DENSE_BUCKETS=1` enables the dense step-`bs` capacity ladder at BS4/8.
 `TOKENSPEED_VERIFY_FEEDBACK_GRAPH=1` captures the NPU online calibration feedback step in an ACLGraph.
-Set these before capture, identically across ranks. The compact KDA companion
-is specific to BS8/T32. Other packed graphs scatter to the W8 KDA window
-and gather the live rows. Tail entries may alias row zero in the input map.
-Cache writers must always mask those entries before committing.
+Set these before capture, identically across ranks. `AdaptiveVerifyLayout.scatter_rows`
+publishes the inverse packed-to-fixed-width row map once inside the graph so
+downstream Ascend operators can share it without recomputation. Tail entries may
+alias row zero in the input map; cache writers must always mask those entries
+before committing.
 
 The NPU policy uses completed feedback, reserves eight positions for each
 unknown request and selects a common capacity with measured replay costs.
