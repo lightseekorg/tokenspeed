@@ -288,6 +288,51 @@ def test_gluon_dsv41_dense_prefill_large_q(
 
 
 @pytest.mark.skipif(not is_cdna4(), reason="gfx950 dsv41_dense_prefill gluon")
+def test_gluon_dsv41_dense_prefill_indices_past_2gib() -> None:
+    # Tokens whose rows of indices start on both sides of 2 GiB read their own
+    # selection. One head keeps q at 512 MiB, and empty selections everywhere
+    # but the checked rows keep the launch cheap.
+    device = torch.device("cuda:0")
+    generator = torch.Generator(device=device).manual_seed(31)
+    width, kv_rows = 1024, 4096
+    first_past_2gib = 2**31 // (width * 4)
+    tokens = first_past_2gib + 1
+    q = torch.randn(
+        (tokens, 1, 512), dtype=torch.bfloat16, device=device, generator=generator
+    )
+    kv = torch.randn(
+        (kv_rows, 512), dtype=torch.bfloat16, device=device, generator=generator
+    )
+    indices = torch.randint(
+        0,
+        kv_rows,
+        (tokens, width),
+        dtype=torch.int32,
+        device=device,
+        generator=generator,
+    )
+    rows = torch.tensor([0, first_past_2gib - 1, first_past_2gib], device=device)
+    lens = torch.zeros(tokens, dtype=torch.int32, device=device)
+    lens[rows] = width
+    sink = torch.zeros(1, dtype=torch.float32, device=device)
+    scale = 512**-0.5
+    out = dsv41.dense_prefill(
+        q,
+        kv,
+        indices,
+        lens,
+        sink,
+        scale,
+        out=None,
+        lse=None,
+        override="gluon_dsv41_dense_prefill_gfx950",
+        solution=None,
+    )
+    expected = _reference(q[rows], kv, indices[rows], lens[rows], sink, scale)
+    torch.testing.assert_close(out[rows], expected, atol=8e-3, rtol=8e-3)
+
+
+@pytest.mark.skipif(not is_cdna4(), reason="gfx950 dsv41_dense_prefill gluon")
 # Both kernels read kv with 32-bit buffer byte offsets, so a workspace of 2**21
 # rows (2 GiB) is refused before either launches: 16 heads take the generic
 # kernel, 64 heads at width 640 the sparse one.
