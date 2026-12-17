@@ -185,15 +185,18 @@ Greedy requests on a mixed sampling backend retain that backend's q storage.
 | `sonic` | Chain rejection against Sonic's top-128 target candidates, including supported vocabulary shards. The tree interface lacks conditional probabilities. |
 | `ascend_full` | Single-step sampling. Its current chain operator cannot consume `q`. |
 
-Each step records its sampled target-vocabulary ID independently of publishing
-the window. The executor checks the slot, candidate range, ID and selected
-probability in `(0, 1]` before verification. A vocabulary shard checks the
-columns it owns. A failure on any rank terminates the affected request.
-A consumed or reset slot requires fresh proposals. Retraction restores the
-window, producer records and distributions together. The per-step checks do
-not inspect every vocabulary entry. To verify the transfer itself, compare
-all FP32 bytes and the candidate window at generation, export, landing and
-first verification.
+Each chain step records its sampled target-vocabulary ID alongside the
+proposal distribution. After a remote prefill or snapshot restore, the
+scheduler supplies an explicit anchor. Before verification, Decode checks
+that anchor, the slot's readiness, the candidate IDs and their selected
+probabilities in `(0, 1]`. Each vocabulary shard checks its own columns.
+A failure on any rank terminates the affected request.
+
+Ordinary local steps use the window and distribution the drafter published
+together. They skip the separate handoff check and its error reporting. In
+a mixed batch, only rows with explicit anchors need that check. Context-only
+prefill is an exception. Its first local draw can start without an explicit
+anchor, so the executor checks those chains on every round.
 
 ### Migrating existing launches
 

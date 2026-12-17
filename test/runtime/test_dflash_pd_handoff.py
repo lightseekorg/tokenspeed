@@ -70,7 +70,7 @@ def test_slot_reuse_changes_the_residual_and_isolates_missing_draws(backend_cls,
     slots = ib.req_pool_indices_buf[:2]
     slots.copy_(torch.tensor([2, 1], device="cuda"))
     records = {rid: _state([1, 2], [5]) for rid in ("reuse", "healthy")}
-    op = _op(records, list(records), [2, 1], [2, 2], [], [], None)
+    op = _op(records, list(records), [2, 1], [2, 2], [], [], [5, 5])
     backend = backend_cls(
         SamplingBackendConfig(
             synthetic_acceptance_length=None,
@@ -103,7 +103,9 @@ def test_slot_reuse_changes_the_residual_and_isolates_missing_draws(backend_cls,
         states.write_remote_spec_candidate_ids(1, [5, 0], frames[0])
         if row is not None:
             states.write_remote_spec_candidate_ids(2, [5, 0], frames[row])
-        invalid = ib.load_round_inputs(op, states, 4, None, ngram_inputs=None)
+        invalid = ib.load_round_inputs(
+            op, states, 4, op.decode_input_ids, ngram_inputs=None
+        )
         ib.isolate_invalid_drafts(invalid, 0)
         return invalid
 
@@ -142,6 +144,29 @@ def test_slot_reuse_changes_the_residual_and_isolates_missing_draws(backend_cls,
         if row is not None:
             assert int(tokens[0]) == 2 - row
         assert slots.tolist() == [2, 1]
+
+    # Replay the same bucket immediately after a missing handoff. A new
+    # local window must use both real slots, with no host failure report.
+    load(None)
+    if graph:
+        capture.replay()
+    else:
+        verify()
+    local = _op(records, list(records), [2, 1], [2, 2], [], [], [-1, -1])
+    window = torch.tensor([[5, 0], [5, 0]], dtype=torch.int32, device="cuda")
+    states.draft_probs[slots, 0] = q.to("cuda")
+    states.record_draft_samples(slots, window[:, 1:], step=0)
+    states.publish_draft_window(slots, window, proposed=True)
+    assert ib.load_round_inputs(local, states, 4, None, ngram_inputs=None) is None
+    if graph:
+        capture.replay()
+    else:
+        outputs = verify()
+    mapped, tokens, lengths = outputs
+    assert mapped.tolist() == [2, 1]
+    assert lengths.tolist() == [1, 1]
+    assert tokens[::2].tolist() == [2, 1]
+    assert not ib.force_single_token_verify_buf.any()
 
 
 def handoff_drafter(states, buffers, backend):

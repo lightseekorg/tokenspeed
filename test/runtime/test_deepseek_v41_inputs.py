@@ -535,6 +535,74 @@ def _spec_runtime(ib, width):
     return runtime
 
 
+@pytest.mark.parametrize("point", [False, True])
+def test_local_decode_skips_handoff_and_clears_previous_masks(buffers, point):
+    ib, _ = buffers
+    runtime = _spec_runtime(ib, 3)
+    if point:
+        runtime.init_point_proposals(3)
+    else:
+        runtime.init_draft_probs(spec_num_tokens=3, reject_threshold=2.0)
+        runtime.draft_probs[:, :-1] = 1.0 / VOCAB_SIZE
+    runtime.valid_cache_lengths.fill_(3)
+    records = {rid: _state([10, 11, 12], [5]) for rid in ("a", "b", "c")}
+    slots = torch.tensor([4, 1, 3], device=ib.device)
+    window = torch.tensor([[5, 6, 7], [5, 8, 9], [5, 7, 6]], device=ib.device)
+
+    def load(overrides):
+        count = len(overrides)
+        op = _op(
+            records,
+            list(records)[:count],
+            [4, 1, 3][:count],
+            [3] * count,
+            [],
+            [],
+            overrides,
+        )
+        ids = ib.fill_input_buffers(op, runtime, 3 * count)
+        return ib.load_round_inputs(
+            op, runtime, 3 * count, ids, ngram_inputs=_ngram_inputs(op, records, 3)
+        )
+
+    runtime.record_draft_samples(slots, window[:, 1:], step=0)
+    runtime.publish_draft_window(slots, window, proposed=True)
+    bad = load([4, 5, 4])
+    assert bad.tolist() == [True, False, True]
+    ib.isolate_invalid_drafts(bad, 0)
+    assert ib.verify_slots(slots).tolist() == [0, 1, 0]
+    for size in (1, 3):
+        runtime.record_draft_samples(slots, window[:, 1:], step=0)
+        runtime.publish_draft_window(slots, window, proposed=True)
+        assert load([-1] * size) is None
+        assert torch.equal(ib.verify_slots(slots), slots)
+        assert not ib.force_single_token_verify_buf.any()
+        assert torch.equal(runtime.draft_sample_ids[slots], window[:, 1:])
+        assert torch.equal(ib.input_ids_buf[: 3 * size], window[:size].flatten())
+
+
+def test_mixed_decode_consumes_only_explicit_proposals(buffers):
+    ib, _ = buffers
+    runtime = _spec_runtime(ib, 3)
+    runtime.init_draft_probs(spec_num_tokens=3, reject_threshold=2.0)
+    runtime.valid_cache_lengths.fill_(3)
+    records = {rid: _state([10, 11, 12], [5]) for rid in ("local", "ok", "bad")}
+    op = _op(records, list(records), [3, 1, 4], [3, 3, 3], [], [], [-1, 5, 5])
+    slots = torch.tensor([3, 1, 4], device=ib.device)
+    runtime.future_input_map.fill_(5)
+    runtime.draft_probs[slots, :-1] = 1.0 / VOCAB_SIZE
+    runtime.record_draft_samples(slots, runtime.future_input_map[slots, 1:], step=0)
+    runtime.mark_spec_candidates_drafted(slots)
+    runtime.draft_probs[4, 1, 5] = 0
+    ids = ib.fill_input_buffers(op, runtime, 9)
+    bad = ib.load_round_inputs(
+        op, runtime, 9, ids, ngram_inputs=_ngram_inputs(op, records, 3)
+    )
+    assert bad.tolist() == [False, False, True]
+    assert runtime.draft_sample_ids[3].tolist() == [5, 5]
+    assert runtime.spec_candidates_ready[slots].tolist() == [True, False, False]
+
+
 @pytest.mark.parametrize("nan_detection", [False, True])
 @pytest.mark.parametrize(
     "fault",

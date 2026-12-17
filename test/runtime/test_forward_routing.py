@@ -411,11 +411,12 @@ def test_prefill_bootstrap_captures_next_input_ids_after_completing_drafter_roun
         virtual_block_counts={"kv": 8},
     )
     executor._validate_page_ids = False
-    executor.attn_backend = SimpleNamespace(
-        skips_incomplete_prefill_outputs=False,
-        reset_request_workspace=lambda *a, **k: None,
-        reset_execution_workspace=lambda *a, **k: None,
-    )
+    from tokenspeed.runtime.layers.attention.backends.base import CachePoolBinding
+
+    class _Backend(CachePoolBinding):
+        skips_incomplete_prefill_outputs = False
+
+    executor.attn_backend = _Backend()
     executor.model_runner = SimpleNamespace(
         mapping=SimpleNamespace(requires_forward_coordination=False)
     )
