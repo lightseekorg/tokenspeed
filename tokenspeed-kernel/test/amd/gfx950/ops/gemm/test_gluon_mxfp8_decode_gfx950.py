@@ -390,15 +390,17 @@ def test_grouped_quant_matches_dequantized_reference(m: int) -> None:
     )
 
 
-def test_grouped_quant_warmup_covers_every_row_count() -> None:
+@pytest.mark.parametrize("max_tokens", [96, 512])
+def test_grouped_quant_warmup_covers_every_row_count(max_tokens: int) -> None:
     torch.manual_seed(0)
     a, b, a_scales, b_scales = _grouped_operands(512)
     b_preshuffled = preshuffle_mxfp8_decode_weight(b)
+    rows = (1, 2, 12, 17, 33, 54, 65, 96, 130, 288, 500, 512)
     assert_warmup_covers(
         (gluon_mm_mxfp8_decode_gfx950,),
-        lambda: warmup_grouped_mxfp8_projection(b_preshuffled, b_scales, 2, 512),
-        lambda rows: _run_grouped(a[:rows], b_preshuffled, a_scales[:rows], b_scales),
-        (1, 2, 12, 17, 33, 54, 96, 130, 288, 500, 512),
+        lambda: warmup_grouped_mxfp8_projection(b_preshuffled, b_scales, 2, max_tokens),
+        lambda m: _run_grouped(a[:m], b_preshuffled, a_scales[:m], b_scales),
+        [m for m in rows if m <= max_tokens],
     )
 
 
