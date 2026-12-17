@@ -1370,9 +1370,9 @@ def test_a_narrow_decode_graph_forwards_the_full_graphs_rows_of_the_tree(
     monkeypatch.setattr(runner, "_capture_barrier", lambda: None)
     monkeypatch.setattr(forward_step_module, "global_graph_memory_pool", None)
     for plan in runner._cuda_graph_capture_plans(1):
-        graph, outputs = runner._capture_one(plan, observer=nullcontext())
-        runner.graphs[plan.graph_key] = graph
-        runner.output_buffers[plan.graph_key] = outputs
+        runner.graphs[plan.graph_key] = runner._capture_one(
+            plan, observer=nullcontext()
+        )
     assert set(runner.graphs) == {
         ("default", 1),
         ("default:query16", 1),
@@ -1410,8 +1410,9 @@ def test_a_narrow_decode_graph_forwards_the_full_graphs_rows_of_the_tree(
         assert width == next(w for w in (8, 16, NODES) if w >= verify_num)
         widths.add(width)
         logits, hidden = target.logits.clone(), target.hidden.clone()
-        runner.graphs[("default", 1)].replay()
-        full_tokens = runner.output_buffers[("default", 1)][0]
+        full = runner.graphs[("default", 1)]
+        full.graph.replay()
+        full_tokens = full.outputs[0]
         assert torch.equal(logits[:width], target.logits[:width])
         assert torch.equal(hidden[:width], target.hidden[:width])
         assert torch.equal(tokens[:width], full_tokens[:width])
