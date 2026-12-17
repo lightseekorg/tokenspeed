@@ -70,6 +70,16 @@ build_vendor() {
                 export FLASH_MLA_BUILD_TARGET_PLATFORM=ASCEND
                 ;;
             DeepGEMM-Ascend)
+                # Keep the default kernel intact. Apply the two scheduling policies
+                # as deltas against the same pinned kernel and scheduler sources.
+                inc=deep_gemm/include/deep_gemm
+                for policy in small bulk; do
+                    for dir in "$inc" "$inc/scheduler"; do
+                        cp "$dir/mega_moe.hpp" "$dir/mega_moe_urma_$policy.hpp"
+                    done
+                done
+                git apply --check "$patch_dir/deepgemm-urma.patch"
+                git apply "$patch_dir/deepgemm-urma.patch"
                 if [[ "$syrk_abi" = syrk-with-output-dtype ]]; then
                     git apply --check "$patch_dir/deepgemm-syrk-output-dtype.patch"
                     git apply "$patch_dir/deepgemm-syrk-output-dtype.patch"

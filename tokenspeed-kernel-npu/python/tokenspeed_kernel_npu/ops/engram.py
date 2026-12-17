@@ -172,6 +172,17 @@ def _store_fetch_output(ids, rows, codes, scales, out, out_sf):
     )
 
 
+@triton.jit(do_not_specialize=["N", "R0", "R1", "S0", "S1"])
+def _engram_pair_ids(Ids, Out, N, R0, R1, S0, S1, COLS: tl.constexpr):
+    # Two independent table domains. Never reinterpret a layer ID as a
+    # pointer offset into the other layer, even for invalid padding rows.
+    t = tl.program_id(0).to(tl.int64)
+    i = tl.program_id(1).to(tl.int64) * 256 + tl.arange(0, 256)
+    x = tl.load(Ids + (i // COLS) * S0 + t * S1 + i % COLS, i < N, 0)
+    rows = tl.where(t == 0, R0, R1)
+    tl.store(Out + t * N + i, tl.where((x >= 0) & (x < rows), x, 0).to(tl.int32), i < N)
+
+
 class _EngramShard:
     def __init__(self, buffer, rows, columns, width, capacity):
         self.buffer = buffer
@@ -215,3 +226,116 @@ class _EngramShard:
             .flatten(-2)
             .bfloat16()
         )
+
+
+class _PairView(_EngramShard):
+    """Read just one layer when the caller does not own the full hash batch."""
+
+    def __init__(self, pair, index):
+        super().__init__(
+            pair.buffer, pair.rows[index], pair.columns, pair.width, pair.capacity
+        )
+        self.index = index
+
+    def fp8_rows(self, indices):
+        if (
+            indices.dtype not in (torch.int32, torch.int64)
+            or indices.shape[-1] != self.columns
+        ):
+            raise ValueError("Expected integer Engram IDs with one row per token")
+        flat = indices.reshape(-1, self.columns)
+        codes = flat.new_empty((*flat.shape, self.width), dtype=torch.float8_e4m3fn)
+        scales = flat.new_empty((*flat.shape, self.width // 64), dtype=torch.int16)
+        for begin in range(0, flat.shape[0], self.capacity):
+            part = slice(begin, begin + self.capacity)
+            ids = flat[part]
+            native = ids.new_zeros((2, *ids.shape), dtype=torch.int32)
+            native[self.index].copy_(_prepare_fetch_ids(ids, self.rows)[0])
+            hooks = self.buffer.fetch(native, use_tma_aligned_col_major_sf=False)
+            data, sf = hooks[self.index]()
+            _store_fetch_output(ids, self.rows, data, sf, codes[part], scales[part])
+        return codes.view(*indices.shape, self.width), scales.view(
+            *indices.shape, self.width // 64
+        )
+
+
+class AscendEngramPair:
+    """Publish two sharded Engram embeddings to a common DeepEP buffer."""
+
+    def __init__(self, group, device, tables, *, columns, capacity):
+        if len(tables) != 2:
+            raise ValueError("Expected two Engram tables")
+        self.rows = [t.num_embeddings for t in tables]
+        self.width = width = tables[0].weight.shape[1]
+        self.capacity = capacity
+        self.columns = columns
+        if width % 64 != 0 or min(self.rows) <= 0 or max(self.rows) > 2147483647:
+            raise ValueError("Expected two integer-addressable packed Engram tables")
+        sizes = [t.weight.shape[0] for t in tables]
+        for t, count in zip(tables, sizes, strict=True):
+            if (
+                t.weight.dtype != torch.float8_e4m3fn
+                or t.weight.shape != (count, width)
+                or t.scale.dtype != torch.uint8
+                or t.scale.shape != (count, width // 32)
+            ):
+                raise ValueError("Engram requires E4M3 rows with group-32 UE8M0 scales")
+        shape = (sizes, width, capacity, columns, tables[0].weight.dtype, width // 64)
+        recv, storage = EngramBuffer.get_storage_size_hint(group, *shape)
+        qps, depth, restrict = EngramBuffer.get_theoretical_config(
+            group, 2, capacity, columns
+        )
+        buffer = EngramBuffer(
+            group,
+            num_gpu_bytes=recv,
+            num_rdma_storage_bytes=storage,
+            num_allocated_qps=qps,
+            qp_depth=depth,
+            restrict_rd_atomic=restrict,
+            use_cpu_rdma_storage=False,
+            allow_hybrid_mode=False,
+        )
+        if buffer.num_scaleup_ranks != group.size():
+            raise ValueError("Engram pair must share one scale-up domain")
+        buffer.set_config(*shape)
+        all_scales = []
+        for t, count in zip(tables, sizes, strict=True):
+            packed = t.scale.contiguous().view(torch.int16).to(device)
+            scales = packed.new_empty((group.size() * count, width // 64))
+            dist.all_gather_into_tensor(scales, packed, group=group)
+            all_scales.append(scales)
+        buffer.write([t.weight.contiguous().to(device) for t in tables], sfs=all_scales)
+        self.buffer = buffer
+        self.views = [_PairView(self, i) for i in range(2)]
+
+    def fetch_rows(self, hashes):
+        """Return two (FP8 rows, packed scales) tuples for [tokens,2,columns] IDs."""
+        n = hashes.shape[0]
+        if (
+            hashes.shape != (n, 2, self.columns)
+            or hashes.stride(-1) != 1
+            or hashes.dtype not in (torch.int64, torch.int32)
+            or not 0 < n <= self.capacity
+        ):
+            raise ValueError("Invalid Engram fetch batch")
+        native = hashes.new_empty((2, n, self.columns), dtype=torch.int32)
+        _engram_pair_ids[(2, triton.cdiv(n * self.columns, 256))](
+            hashes,
+            native,
+            n * self.columns,
+            *self.rows,
+            *hashes.stride()[:2],
+            self.columns,
+        )
+        hooks = self.buffer.fetch(native, use_tma_aligned_col_major_sf=False)
+        # Hooks expose storage reused by the next fetch. Materialize both
+        # outputs on the calling stream before a later batch can overwrite it.
+        result = []
+        for i, hook in enumerate(hooks):
+            data, sf = hook()
+            ids = hashes[:, i]
+            out = ids.new_empty((*ids.shape, self.width), dtype=torch.float8_e4m3fn)
+            scales = ids.new_empty((*ids.shape, self.width // 64), dtype=torch.int16)
+            _store_fetch_output(ids, self.rows[i], data, sf, out, scales)
+            result.append((out, scales))
+        return result

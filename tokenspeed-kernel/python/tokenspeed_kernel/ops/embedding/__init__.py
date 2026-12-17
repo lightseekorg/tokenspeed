@@ -541,6 +541,25 @@ class PublishedEngramShard(Protocol):
         ...
 
 
+def publish_engram_pair(group, device, tables, *, columns, capacity):
+    """Publish two immutable row shards with one communication buffer.
+
+    Tables follow model order. The returned handle exposes single-table
+    views and fetch_rows for a [tokens, 2, columns] tensor of global IDs.
+    """
+    publish = select_kernel(
+        "embedding",
+        "publish_engram_pair",
+        format_signature(x=dense_tensor_format(tables[0].weight.dtype)),
+        features=None,
+        platform=None,
+        traits=None,
+        solution=None,
+        override=None,
+    )
+    return publish(group, device, tables, columns=columns, capacity=capacity)
+
+
 def publish_engram_shard(
     group, device, weight, scale, *, rows, columns, capacity
 ) -> PublishedEngramShard:

@@ -21,6 +21,7 @@
 
 """MXFP4 expert-parallel MoE using the Ascend DeepGEMM ABI."""
 
+import os
 from dataclasses import dataclass
 from weakref import WeakValueDictionary
 
@@ -124,6 +125,23 @@ def _reserve_buffer(plan, w):
         buffer = _buffers.get(key)
         if buffer is None:
             buffer = deep_gemm.SymmBuffer(*key)
+            if (
+                os.getenv("TOKENSPEED_DSV41_ASCEND_DECODE_URMA") == "1"
+                and w.num_experts == 448
+            ):
+                # One communication lease is shared by all target layers. The
+                # draft has a different expert layout and keeps its own lease.
+                if key[0].size() != 64 or key[2:] != (32768, 6, 5120, 2304, 1):
+                    raise ValueError(
+                        "Ascend URMA requires EP64 V4.1 Flash with 32768 reserved rows and one shared expert"
+                    )
+                if not callable(getattr(buffer.handle, "enable_urma", None)):
+                    raise RuntimeError(
+                        "Rebuild the pinned DeepGEMM-Ascend wheel with the TokenSpeed URMA patch"
+                    )
+                buffer.handle.enable_urma()
+                torch.npu.synchronize()
+                torch.distributed.barrier(group=key[0])
             _buffers[key] = buffer
         state.buffer = buffer
     return state.buffer

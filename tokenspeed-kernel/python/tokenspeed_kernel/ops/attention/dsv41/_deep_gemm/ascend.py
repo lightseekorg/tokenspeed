@@ -20,6 +20,8 @@
 
 """Ascend FP4 MQA scoring over TokenSpeed's page-planar index cache."""
 
+import os
+
 import deep_gemm
 import torch
 from tokenspeed_kernel._triton import tl, triton
@@ -46,6 +48,7 @@ from tokenspeed_kernel.thirdparty.deep_select import (
 
 # Ascend DeepSelect takes strictly fewer than 2M columns per score row.
 _DEEPSELECT_COLUMN_LIMIT = 2 * 1024 * 1024
+_FUSE_INDEX = os.getenv("TOKENSPEED_DSV41_ASCEND_DECODE_FUSION") == "1"
 
 
 def _select(scores, ids, dest, lengths):
@@ -62,10 +65,24 @@ def _select(scores, ids, dest, lengths):
     lengths.copy_(live.sum(dim=1))
 
 
-def _pack_queries(q, weights):
+def _pack_queries(q, weights, *, decode=False):
     if isinstance(q, IndexQueryInput):
         from tokenspeed_kernel.ops.attention.dsv41 import index_query_rope_quant
 
+        if decode and _FUSE_INDEX:
+            from tokenspeed_kernel.thirdparty.ascend.index_query import (
+                can_fuse_index_query,
+                fused_index_query,
+            )
+
+            if can_fuse_index_query(q, weights):
+                (codes, scales), scaled = fused_index_query(
+                    q.values, weights, q.positions, q.cos_sin_cache, q.weight_scale
+                )
+                return (
+                    codes.view(torch.int8),
+                    scales.view(torch.int16).view(-1, 2),
+                ), scaled
         (data, scales), weights = index_query_rope_quant(
             q.values,
             weights,
@@ -630,6 +647,8 @@ def _deepselect_sparse(
     capacity,
     paged_mqa,
     index_metadata,
+    *,
+    decode,
     ordered_request_ids=None,
     slots=None,
     empty_block_counts=None,
@@ -682,7 +701,7 @@ def _deepselect_sparse(
     else:
         _, geometry = saved
     logical, pages, indices, ends, live_rows, meta = geometry
-    q, w = _pack_queries(index_q, weights)
+    q, w = _pack_queries(index_q, weights, decode=decode and paged_mqa)
     if paged_mqa:
         scores = deep_gemm.fp8_fp4_paged_sparse_mqa_logits(
             (q[0].unsqueeze(1), q[1]), cache.unsqueeze(2), w, meta, capacity, 8
@@ -699,6 +718,7 @@ def _deepselect_sparse(
         slots=slots,
         candidate_blocks=logical,
         candidate_counts=live_rows,
+        decode=decode and paged_mqa,
         empty_block_counts=empty_block_counts,
     )
 
@@ -757,6 +777,7 @@ def _reindex(
                 capacity,
                 direct,
                 index_metadata,
+                decode=not prefill,
                 ordered_request_ids=(
                     None
                     if ordered_request_ids is None
@@ -902,6 +923,137 @@ def _write_sorted_picks(
             tl.store(SlotOut + dst + slot, physical, mask)
 
 
+@triton.jit(
+    do_not_specialize=[
+        "N",
+        "K",
+        "PICK_COUNT",
+        "VALUE_STRIDE",
+        "INDEX_STRIDE",
+        "CAP",
+        "TR",
+        "TC",
+        "T0",
+        "T1",
+        "PS",
+        "RS",
+        "NP",
+    ]
+)
+def _write_sorted_picks_1d(
+    Values,
+    Picks,
+    Dest,
+    Counts,
+    N,
+    K,
+    PICK_COUNT,
+    VALUE_STRIDE,
+    INDEX_STRIDE,
+    COLS: tl.constexpr,
+    CandidateBlocks,
+    CandidateCounts,
+    CAP,
+    SlotOut,
+    Pos,
+    Req,
+    Table,
+    TR,
+    TC,
+    T0,
+    T1,
+    PS,
+    RS,
+    NP,
+    EmptyBlockCounts,
+    RATIO: tl.constexpr,
+    HAS_CAND: tl.constexpr,
+    HAS_SLOTS: tl.constexpr,
+    UNIT_T1: tl.constexpr,
+    HAS_EMPTY_BC: tl.constexpr,
+    FULL_WIDTH: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    col = tl.arange(0, COLS)
+    mask = col < K
+    read = mask & (col < PICK_COUNT)
+    if FULL_WIDTH:
+        # The allocation has K columns. Individual rows can still be short.
+        value = tl.load(Values + row * VALUE_STRIDE + col)
+        pick = tl.load(Picks + row * INDEX_STRIDE + col)
+    else:
+        value = tl.load(Values + row * VALUE_STRIDE + col, read, other=-float("inf"))
+        pick = tl.load(Picks + row * INDEX_STRIDE + col, read, other=-1)
+    live = (pick >= 0) & (value > -float("inf"))
+    if HAS_CAND:
+        cc = tl.load(CandidateCounts + row)
+        short = cc <= K
+        pick = tl.where(short, col, pick)
+        live = tl.where(short, mask & (col < cc), live)
+        cb_base = CandidateBlocks + row * CAP
+        if FULL_WIDTH:
+            ix = tl.where(live, pick >> 3, 0)
+            # Decode has at most 2048 candidate blocks. Read the row in
+            # contiguous bursts, then resolve selected blocks on chip.
+            j = tl.arange(0, 2048)
+            cand = tl.load(cb_base + j, j < CAP, other=0)
+            block = tl.gather(cand, ix, axis=0)
+        else:
+            block = tl.load(cb_base + (pick >> 3), mask & live, other=0)
+        pick = (block << 3) | (pick & 7)
+    count = tl.sum(live.to(tl.int32), 0)
+    tl.store(Counts + row, count)
+    if HAS_EMPTY_BC:
+        tl.store(EmptyBlockCounts + row, 0)
+    if HAS_SLOTS:
+        pos = tl.load(Pos + row * PS).to(tl.int64)
+        req = tl.load(Req + row * RS).to(tl.int64)
+        causal_lim = tl.maximum((pos + 1) // RATIO, 0)
+        req_ok = (req >= 0) & (req < TR)
+        t_col = pick >> 6
+        if FULL_WIDTH:
+            # Do the wide division once per row, then compare vector IDs in int32.
+            limit = tl.minimum(causal_lim, 2147483647).to(tl.int32)
+            causal = (pick < limit) | (causal_lim > 2147483647)
+        else:
+            causal = pick.to(tl.int64) < causal_lim
+        valid = live & req_ok & causal & (t_col >= 0) & (t_col < TC)
+        t_base = Table + tl.where(req_ok, req, 0) * T0
+        if FULL_WIDTH:
+            # Redirect invalid lanes to a safe address and keep the valid mask
+            # on the result. Neither the row count nor padding semantics change.
+            ix_page = tl.where(valid, t_col, 0)
+            if causal_lim <= 131072:
+                # Up to 2048 pages of 64 compressed positions per row.
+                j_page = tl.arange(0, 2048)
+                pages = tl.load(t_base + j_page, j_page < TC, other=0)
+                page = tl.gather(pages, ix_page, axis=0)
+            else:
+                page = tl.load(t_base + ix_page)
+        elif UNIT_T1:
+            page = tl.load(t_base + t_col, valid, other=-1)
+        else:
+            page = tl.load(t_base + t_col.to(tl.int64) * T1, valid, other=-1)
+        valid &= (page >= 1) & (page < NP)
+        physical = tl.where(valid, (page << 6) | (pick & 63), -1)
+    dst = Dest + row * K
+    if count == K:
+        if FULL_WIDTH:
+            tl.store(dst + col, pick)
+            if HAS_SLOTS:
+                tl.store(SlotOut + row * K + col, physical)
+        else:
+            tl.store(dst + col, pick, mask)
+            if HAS_SLOTS:
+                tl.store(SlotOut + row * K + col, physical, mask)
+    else:
+        prefix = tl.cumsum(live.to(tl.int32), 0)
+        slot = tl.where(live, prefix - 1, count + col - prefix)
+        tl.store(dst + slot, tl.where(live, pick, -1), mask)
+        if HAS_SLOTS:
+            tl.store(SlotOut + row * K + slot, physical, mask)
+
+
 def _deepselect(
     scores,
     ends,
@@ -915,6 +1067,7 @@ def _deepselect(
     candidate_blocks=None,
     candidate_counts=None,
     empty_block_counts=None,
+    decode=False,
 ):
     # A prefill window can contain fewer keys or blocks than the model's
     # output capacity. Select only available columns and pad the same output.
@@ -933,6 +1086,55 @@ def _deepselect(
     # The scan and scatter share the vector core's on-chip buffer. Cap a tile
     # at 4096 entries. index_topk validates row and block capacities (512/2048).
     cols = triton.next_power_of_2(k)
+    if (
+        decode
+        and _FUSE_INDEX
+        and logical_pages is None
+        and len(scores)
+        and cols <= 2048
+    ):
+        has_cand = candidate_blocks is not None
+        has_slots = slots is not None
+        _write_sorted_picks_1d[(len(scores),)](
+            values,
+            picks,
+            dest,
+            counts,
+            len(scores),
+            k,
+            pick_count,
+            values.stride(0),
+            picks.stride(0),
+            cols,
+            candidate_blocks if has_cand else dest,
+            candidate_counts if has_cand else counts,
+            candidate_blocks.size(1) if has_cand else 0,
+            slots.out if has_slots else dest,
+            slots.positions if has_slots else counts,
+            slots.requests if has_slots else counts,
+            slots.table if has_slots else dest,
+            slots.table.size(0) if has_slots else 0,
+            slots.table.size(1) if has_slots else 0,
+            slots.table.stride(0) if has_slots else 0,
+            slots.table.stride(1) if has_slots else 0,
+            slots.positions.stride(0) if has_slots else 0,
+            slots.requests.stride(0) if has_slots else 0,
+            slots.pages if has_slots else 0,
+            empty_block_counts if empty_block_counts is not None else counts,
+            RATIO=slots.ratio if has_slots else 1,
+            HAS_CAND=has_cand,
+            HAS_SLOTS=has_slots,
+            UNIT_T1=(slots.table.stride(1) == 1) if has_slots else True,
+            HAS_EMPTY_BC=empty_block_counts is not None,
+            FULL_WIDTH=(
+                has_slots
+                and k == pick_count == cols
+                and slots.table.stride(1) == 1
+                and slots.table.numel() > 0
+                and (not has_cand or 0 < candidate_blocks.size(1) <= 2048)
+            ),
+        )
+        return
     # Each decode row resolves its own physical page table. A small verify
     # batch has enough independent rows to give each one a vector core.
     rows = (
@@ -1031,6 +1233,7 @@ def _select_visible_logits(
     index_metadata=None,
     visible=None,
     row_has_hole=None,
+    decode=False,
 ):
     rows, counts, blocks, block_counts = out
     if candidate_topk:
@@ -1076,6 +1279,7 @@ def _select_visible_logits(
         counts,
         slots=slots,
         empty_block_counts=block_counts if not candidate_topk else None,
+        decode=decode,
     )
 
 
@@ -1245,7 +1449,9 @@ def ascend_deep_gemm_dsv41_index_topk(
             keys = data.view(torch.int8), scales.view(torch.int16).view(-1, 2)
         for start in range(base, base + count, tile):
             stop = min(start + tile, base + count)
-            q, w = _pack_queries(index_q[start:stop], weights[start:stop])
+            q, w = _pack_queries(
+                index_q[start:stop], weights[start:stop], decode=paged_full
+            )
             if native_dense:
                 chunk = slice(start - base, stop - base)
                 scores = deep_gemm.fp8_fp4_mqa_logits(
@@ -1324,6 +1530,7 @@ def ascend_deep_gemm_dsv41_index_topk(
                     index_metadata=index_metadata,
                     visible=visible_lens[start:stop],
                     row_has_hole=row_has_hole,
+                    decode=paged_full,
                 )
                 del scores
                 continue

@@ -1735,6 +1735,7 @@ class DeepseekV41Attention(nn.Module):
     ):
         super().__init__()
         self.stream_fork = StreamFork(aux_stream)
+        self.decode_swa_stream = None
         self.layer_id = layer_id
         self.ced_decoder_start = ced_decoder_start
         self.mapping = mapping
@@ -2960,6 +2961,35 @@ class DeepseekV41Attention(nn.Module):
         fused_output = fused_decode or canonical_attention
         qkv = self._project_qkv(hidden_states, hidden_codes, hidden_scales)
         qr, swa = qkv.split((self.q_norm.weight.numel(), self.head_dim), dim=-1)
+        # Q and SWA are disjoint views of QKV. Launch SWA as soon as QKV
+        # is ready so it can overlap both Q normalization and Q-B projection.
+        swa_stream = self.decode_swa_stream
+        overlap_swa = (
+            swa_stream is not None
+            and canonical_attention
+            and mode.is_decode()
+            and rows.keep_rows is None
+            and source_gather is None
+            and query_gather is None
+            and 0 < swa.shape[0] <= 1024
+        )
+        if overlap_swa:
+            # Prepare shared constants on the producer stream before forking.
+            table = self.rotary_emb.prepare_prefill_table(swa.device)
+            device_module = torch.get_device_module(swa.device)
+            main_stream = device_module.current_stream(swa.device)
+            swa_stream.wait_stream(main_stream)
+            with device_module.stream(swa_stream):
+                backend.write_decode_swa(
+                    self.layer_id,
+                    swa,
+                    positions,
+                    requests,
+                    mode,
+                    swa_rope_cache=table,
+                    swa_norm_weight=self.kv_norm.weight,
+                    swa_norm_eps=self.kv_norm.variance_epsilon,
+                )
         index_q, index_weights, index_group, prepared = None, None, None, None
         needs_scores = False
         partition = None
@@ -3392,6 +3422,7 @@ class DeepseekV41Attention(nn.Module):
                 and rows.keep_rows is None
                 and query_gather is None
                 and not swa_written
+                and not overlap_swa
             ):
                 # Publish this step's SWA rows on the main stream while the
                 # index branch still runs; forward_v41 then skips its write.
@@ -3444,6 +3475,10 @@ class DeepseekV41Attention(nn.Module):
             live = q.shape[0]
             scrub_padding_tail(live, handoff_codes, handoff_scales)
             fp8_out = handoff_codes[:live], handoff_scales[:live]
+        if overlap_swa:
+            # Keep SWA (and thus QKV) live through the join. This layer's
+            # cache is first read below. A missing window keeps the serial store.
+            main_stream.wait_stream(swa_stream)
         out = backend.forward_v41(
             q,
             swa,
@@ -4727,8 +4762,24 @@ class DeepseekV41DecoderLayer(nn.Module):
         consumer = torch.cuda.current_stream() if can_overlap else None
         _share_hc_residual(residual, self.hc_stream_fork, overlap)
         with self.hc_stream_fork.scope(enable=overlap, overlap=True) as fork:
-            # Submit independent coefficients before the sublayer, also in eager.
-            with fork.branch():
+            # At materialized boundaries the current mixes only depend on
+            # the residual. The input normalization uses the previous pre.
+            mix_stream = self.attn.decode_swa_stream
+            npu_fork = (
+                mix_stream is not None
+                and attn_mixes is None
+                and decode_hc
+                and residual.device.type == "npu"
+                # Limit this path to small verify batches. The two largest
+                # buckets showed little or no benefit from sharing the stream.
+                and 0 < residual.shape[0] <= 256
+            )
+            if npu_fork:
+                device_module = torch.get_device_module(residual.device)
+                main_stream = device_module.current_stream(residual.device)
+                mix_stream.wait_stream(main_stream)
+            branch = device_module.stream(mix_stream) if npu_fork else fork.branch()
+            with branch:
                 if attn_mixes is None:
                     attn_mixes = v41_hc_mixes(
                         residual,
@@ -4775,6 +4826,11 @@ class DeepseekV41DecoderLayer(nn.Module):
                     )
                 else:
                     x = _v41_hc_input(residual, pre_mix, self.attn_norm)
+            if npu_fork:
+                # Join here so later SWA writes can reuse the auxiliary stream.
+                main_stream.wait_stream(mix_stream)
+                for tensor in attn_mixes:
+                    tensor.record_stream(main_stream)
             # wo_b returns contiguous BF16 with these rows and hidden width;
             # CED narrows, while graph handoffs keep padding. HC mixes have
             # fixed contiguous FP32 layouts, sliced with residual below.
@@ -5227,6 +5283,18 @@ class DeepseekV41Model(nn.Module):
                 for layer_id in range(config.num_hidden_layers)
             ]
         )
+        if (
+            device.type == "npu"
+            and envs.TOKENSPEED_DSV41_ASCEND_DECODE_FUSION.get()
+            # DSpark inherits this model with no index sources and BF16 windows.
+            and config.index_source_layer_ids
+            and self.layers[0].attn.canonical_decode
+        ):
+            # Index selection uses its own cache. The only reader of these
+            # SWA rows is downstream of the same join as on plain layers.
+            swa_stream = torch.get_device_module(device).Stream(device=device)
+            for layer in self.layers:
+                layer.attn.decode_swa_stream = swa_stream
         first_ffn = self.layers[0].ffn
         self.masked_decode_gate = first_ffn.routed_fp8_input_buffers and (
             self.random_decode_gate
@@ -5677,7 +5745,38 @@ class DeepseekV41Model(nn.Module):
         join = self._joins_stages(ctx, input_ids.numel(), image_mask)
         engram_rows = None
         gate_rows = self._gate_rows(ctx, positions, image_mask)
+        # Both Engram layers consume the same token batch. Keep the fetched
+        # tensors local to this forward so replays cannot see stale hash IDs.
+        fetched = {}
+        if (
+            ctx.forward_mode.is_decode()
+            and isinstance(self.engram_group, PeerEngramGroup)
+            and self.engram_group.pair is not None
+            and hashes is not None
+            and 0 < hashes.shape[0] <= self.engram_group.capacity
+            and hashes.stride(-1) == 1
+            and self.monokernel is None
+            and ctx.query_shard is None
+            and max(self.config.engram_layer_ids) < self.ced_decoder_start
+        ):
+            order = sorted(self.config.engram_layer_ids)
+            if list(self.config.engram_layer_ids) != order:
+                hashes_ordered = torch.stack(
+                    [hashes[:, self.layers[i].engram.layer_hash_index] for i in order],
+                    dim=1,
+                )
+            else:
+                hashes_ordered = hashes
+            fetched = dict(
+                zip(
+                    order,
+                    self.engram_group.pair.fetch_rows(hashes_ordered),
+                    strict=True,
+                )
+            )
         for layer in self.layers[: self.ced_decoder_start]:
+            if layer.layer_id in fetched:
+                engram_rows = fetched.pop(layer.layer_id)
             h, pre_mix, pending_post, engram_rows = self._run_layer(
                 layer,
                 h,
@@ -6060,6 +6159,8 @@ class _DeepseekV41LogitsProcessor(LogitsProcessor):
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
+        self.register_buffer("_nn_head", None, persistent=False)
+        self._nn_source = None
         self._blocked_token_ids = (
             ()
             if global_server_args_dict["disable_deepseek_v41_token_blacklist"]
@@ -6069,6 +6170,35 @@ class _DeepseekV41LogitsProcessor(LogitsProcessor):
             tuple[torch.device, int, int], torch.Tensor | None
         ] = {}
 
+    @torch.no_grad()
+    def prepare_nn_head(self, weight: torch.Tensor) -> None:
+        """Share one transposed BF16 vocabulary matrix with the greedy drafter."""
+        from weakref import ref
+
+        if self._nn_head is None:
+            self._nn_head = weight.t().contiguous()
+        else:
+            # Refill in place on reload. Graphs hold the original device pointer.
+            self._nn_head.copy_(weight.t())
+        self._nn_source = ref(weight)
+
+    def try_nn_head(self, hidden: torch.Tensor, weight: torch.Tensor):
+        if (
+            self._nn_head is None
+            or self._nn_source() is not weight
+            or hidden.dtype != torch.bfloat16
+            or hidden.device != self._nn_head.device
+            or hidden.shape[-1] != 5120
+            # NN overtook NT for the large target and draft projections.
+            or not 768 <= hidden.numel() // 5120 <= 1024
+            or hidden.numel() // 5120 % 16 != 0
+            or not _use_ascend_fp32_vocab_projection(weight)
+        ):
+            return None
+        x = hidden.reshape(-1, 5120)
+        out = dsv4_linear_fp32(x, self._nn_head.t(), override=None, solution=None)
+        return out.view(*hidden.shape[:-1], weight.shape[0])
+
     def sampled_shard_dtype(self, lm_head):
         if _use_ascend_fp32_vocab_projection(lm_head.weight):
             return torch.float32
@@ -6076,6 +6206,10 @@ class _DeepseekV41LogitsProcessor(LogitsProcessor):
 
     def _dense_logits_matmul(self, hidden_states: torch.Tensor, weight: torch.Tensor):
         if _use_ascend_fp32_vocab_projection(weight):
+            if hidden_states.ndim == 2 and hidden_states.shape[0] >= 768:
+                logits = self.try_nn_head(hidden_states, weight)
+                if logits is not None:
+                    return logits
             # The V4.1 Ascend head produces FP32 logits, including a local
             # vocabulary shard. Keep the usual vendor-specific GEMM selection.
             return dsv4_linear_fp32(hidden_states, weight, override=None, solution=None)
@@ -6857,6 +6991,16 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
             torch.distributed.barrier()
 
     def post_load_weights(self) -> None:
+        if (
+            envs.TOKENSPEED_DSV41_ASCEND_DECODE_FUSION.get()
+            and self.model is not None
+            and self.model.config.index_source_layer_ids
+            and isinstance(self.logits_processor, _DeepseekV41LogitsProcessor)
+            and isinstance(self.lm_head, ReplicatedLinear)
+            and self.lm_head.weight.shape == (129280, 5120)
+            and _use_ascend_fp32_vocab_projection(self.lm_head.weight)
+        ):
+            self.logits_processor.prepare_nn_head(self.lm_head.weight)
         for module in self.modules():
             if isinstance(module, MoELayer):
                 module.process_weights_after_loading(module)

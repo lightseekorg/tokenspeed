@@ -41,6 +41,8 @@ logits' dtype, then its sum with the base logits.
 
 from __future__ import annotations
 
+import os
+
 import torch
 from tokenspeed_kernel._optional import has_optional_package
 from tokenspeed_kernel._triton import tl, triton
@@ -493,6 +495,34 @@ def dspark_block_greedy_ascend_supported(
     )
 
 
+@triton.jit
+def _ascend_markov_gather(
+    ids,
+    embedding,
+    bigram,
+    out,
+    stride,
+    out_stride,
+    vocab: tl.constexpr,
+    write_winner: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    previous = tl.load(ids + row * stride).to(tl.int32)
+    if write_winner:
+        tl.store(out + row * out_stride, previous)
+    pos = tl.minimum(tl.maximum(previous, 0), vocab - 1)
+    cols = tl.arange(0, 256)
+    x = tl.load(embedding + pos * 256 + cols)
+    tl.store(bigram + row * 256 + cols, x)
+
+
+@triton.jit(do_not_specialize=["rows", "stride"])
+def _ascend_markov_last(ids, out, stride, rows, BLOCK: tl.constexpr):
+    i = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    v = tl.load(ids + i, i < rows, 0)
+    tl.store(out + i * stride, v.to(tl.int32), i < rows)
+
+
 def dspark_block_greedy_ascend(
     base_logits: torch.Tensor,
     anchor_ids: torch.Tensor,
@@ -513,9 +543,36 @@ def dspark_block_greedy_ascend(
         return
     vocab_size = embedding.shape[0]
     proj_slice = projection[:num_valid]
-    previous_idx = anchor_ids.clamp(0, vocab_size - 1).to(torch.int64)
+    fused = (
+        os.getenv("TOKENSPEED_DSV41_ASCEND_DECODE_FUSION") == "1"
+        and vocab_start == 0
+        and num_valid <= vocab_size <= 129280
+        and embedding.shape[1] == 256
+        and anchor_ids.shape == (rows,)
+        and anchor_ids.dtype == torch.int32
+        and block == 3
+        and 0 < rows <= 256
+        and embedding.is_contiguous()
+    )
+    if fused:
+        bigram = embedding.new_empty((rows, 256))
+        previous_idx = anchor_ids
+    else:
+        previous_idx = anchor_ids.clamp(0, vocab_size - 1).to(torch.int64)
     for step in range(block):
-        bigram = embedding.index_select(0, previous_idx)
+        if fused:
+            _ascend_markov_gather[(rows,)](
+                previous_idx,
+                embedding,
+                bigram,
+                output[:, max(0, step - 1)],
+                previous_idx.stride(0),
+                output.stride(0),
+                vocab_size,
+                step > 0,
+            )
+        else:
+            bigram = embedding.index_select(0, previous_idx)
         step_logits = base_logits[:, step, :num_valid]
         if not mutate_logits:
             step_logits = step_logits.clone()
@@ -523,7 +580,17 @@ def dspark_block_greedy_ascend(
         winner = torch.argmax(step_logits, dim=-1)
         if vocab_start:
             winner = winner + vocab_start
-        output[:, step].copy_(winner)
+        if fused:
+            if step + 1 == block:
+                _ascend_markov_last[(triton.cdiv(rows, 64),)](
+                    winner,
+                    output[:, step],
+                    output.stride(0),
+                    rows,
+                    64,
+                )
+        else:
+            output[:, step].copy_(winner)
         if step + 1 < block:
             previous_idx = (
                 winner

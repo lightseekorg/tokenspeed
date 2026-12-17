@@ -103,3 +103,12 @@ if current_platform().is_npu:
             signatures=format_signatures("x", "dense", {torch.float8_e4m3fn}),
             priority=Priority.SPECIALIZED,
         )(ImportRef("tokenspeed_kernel_npu.ops.engram", "deep_ep_publish_engram_shard"))
+        register_kernel(
+            "embedding",
+            "publish_engram_pair",
+            name="deep_ep_publish_engram_pair",
+            solution="deep_ep",
+            capability=CapabilityRequirement(vendors=frozenset({"ascend"})),
+            signatures=format_signatures("x", "dense", {torch.float8_e4m3fn}),
+            priority=Priority.SPECIALIZED,
+        )(ImportRef("tokenspeed_kernel_npu.ops.engram", "AscendEngramPair"))

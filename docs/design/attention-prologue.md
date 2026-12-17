@@ -703,6 +703,15 @@ at their source positions. Both use the regular path. Prepared copies are
 nonpersistent buffers, refreshed in place from the canonical checkpoint after
 weight updates so captured graphs retain their addresses.
 
+On Ascend 950 the optional V4.1 decode fusion path forks after QKV and
+rotary table preparation. The auxiliary stream normalizes, rotates and stores
+the SWA slice while the main stream prepares Q. The main stream waits before
+attention reads the cache. The QKV allocation remains live across the join.
+Gathered or filtered rows keep the ordered store. At materialized mHC
+boundaries with at most 256 rows the same stream can compute the residual
+mix coefficients while the main stream processes the previous input.
+That work joins before the next SWA fork.
+
 In a breakable prefill graph, eager attention fills a bucket-sized FP8 buffer
 and clears its padding, or the entire buffer on an idle rank. The next segment
 replays `wo_a` and `wo_b`. For the candidate source's row layout, see

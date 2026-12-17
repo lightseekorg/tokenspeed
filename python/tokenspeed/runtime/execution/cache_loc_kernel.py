@@ -315,3 +315,54 @@ def compute_out_cache_loc_uniform(
         max_pages=max_pages,
         BLOCK_SIZE=BLOCK_SIZE,
     )
+
+
+@triton.jit(do_not_specialize=["total", "bs", "padding"])
+def _reset_decode_tail(
+    ids,
+    pos,
+    mrope,
+    req,
+    state,
+    seq,
+    lengths,
+    total,
+    bs,
+    padding,
+    TOKENS: tl.constexpr,
+    SLOTS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    token_tail = (row >= total) & (row < TOKENS)
+    slot_tail = (row >= bs) & (row < SLOTS)
+    tl.store(ids + row, 1, token_tail)
+    tl.store(pos + row, 0, token_tail)
+    for j in tl.static_range(3):
+        tl.store(mrope + j * TOKENS + row, 0, token_tail)
+    tl.store(req + row, 0, slot_tail)
+    tl.store(state + row, padding, slot_tail)
+    tl.store(seq + row, 1, slot_tail)
+    # Input lengths have token capacity but a request-count prefix.
+    tl.store(lengths + row, 0, (row >= bs) & (row < TOKENS))
+
+
+def reset_decode_tail(ids, pos, mrope, req, state, seq, lengths, total, bs, padding):
+    """Restore all padding after a decode batch, including stale mRoPE positions."""
+    tokens, slots = ids.numel(), req.numel()
+    block = 512
+    _reset_decode_tail[(triton.cdiv(max(tokens, slots), block),)](
+        ids,
+        pos,
+        mrope,
+        req,
+        state,
+        seq,
+        lengths,
+        total,
+        bs,
+        padding,
+        TOKENS=tokens,
+        SLOTS=slots,
+        BLOCK=block,
+    )

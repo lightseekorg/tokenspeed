@@ -240,6 +240,32 @@ A stock FlashMLA wheel with the same version lacks `decode_page_planar`. Paged
 Full decode requires DeepSelect's per-row `end` and `return_value` API and
 supports fewer than 2,097,152 score columns per row.
 
+The script also builds the [EP64 URMA extension](third_party/dsv41/deepgemm-urma.patch)
+against the pinned DeepGEMM source. It registers the queues once per target
+communication buffer. The original entry point is still used by default.
+Set `TOKENSPEED_DSV41_ASCEND_DECODE_URMA=1` on all ranks for the Ascend 950
+eight-node layout with contiguous groups of eight local ranks. The target
+uses 448 experts, top-6 routing, 5120 hidden channels, 2304 intermediate
+channels, a single shared expert and a 32768-row symmetric buffer.
+A missing extension or incompatible target buffer fails at setup.
+
+The device schedules use MTE for local traffic. Up to 128 rows, dispatch
+uses MTE and remote combine uses URMA. Through 256 rows the first M block
+still uses MTE. Larger verify batches use URMA for both remote directions.
+The schedules are bounded at 128, 256, 512 and 1024 rows. Larger inputs
+use the original kernel. To test the wheel, run this on all eight nodes
+with the same rendezvous address and a distinct node rank from 0 to 7.
+
+```bash
+torchrun --nnodes=8 --nproc-per-node=8 --node-rank="$NODE_RANK" \
+  --master-addr="$MASTER_ADDR" --master-port="$MASTER_PORT" \
+  tokenspeed-kernel-npu/test/ep64_urma.py
+```
+
+The check compares BF16 results and expert counts against the original
+kernel for identical weights, input rows and routes, including masked and
+concentrated traffic. It also checks reuse after changing the batch size.
+
 For MXFP4 routed experts use `--moe-backend mega_moe` with MoE TP 1 and
 an EP process group. The expert intermediate size must be at least 512 and a
 multiple of 256. The kernel takes precomputed top-k IDs and weights.

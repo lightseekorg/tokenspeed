@@ -155,6 +155,26 @@ head TP 1 and KV parallelism 1. `TOKENSPEED_DSV41_ASCEND_DECODE_FUSED_OUTPUT=1`
 adds the native grouped output projection on a supported 32-core partition.
 Full and Reindex decode require DeepSelect with values and exclusive row ends.
 
+Two additional options are disabled by default. Set the same values on
+every worker before starting the engine.
+
+- `TOKENSPEED_DSV41_ASCEND_DECODE_FUSION=1` overlaps the SWA store with
+  query normalization and projection. It also selects fused indexer and
+  verification metadata kernels, paired peer Engram lookups, and the
+  three-proposal greedy walk where supported. The shared transposed vocabulary
+  weight costs about 1.23 GiB per eligible rank. Account for it when sizing KV.
+- `TOKENSPEED_DSV41_ASCEND_DECODE_URMA=1` enables inter-node MegaMoE
+  transfers with the patched DeepGEMM wheel. Use eight Ascend 950 nodes with
+  eight consecutive EP ranks each, EP64, MoE TP 1, 64 redundant experts,
+  static dispatch, one shared expert and `--max-prefill-tokens 32768`.
+  Each target rank owns seven of the 448 physical experts. The 128-expert
+  draft continues to use its own communication buffer.
+
+Enable either option independently. To compare them, keep the checkpoint,
+routing, prefix length, worker placement and graph sizes fixed. Warm all
+requested graph sizes before timing. For three proposals the number of
+target rows per rank is four times the per-rank request count.
+
 For accuracy runs, leave `TOKENSPEED_DSV41_DECODE_RANDOM_MEGA_GATE` unset
 to use the model's router. For balanced-routing throughput runs, set it to
 `1` and record both step time and accepted output tokens per step. Calculate
