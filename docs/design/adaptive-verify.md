@@ -29,8 +29,12 @@ ordinary non-speculative startup where it is false.
 
 For each sampled proposal position, read its peak probability, sampled-token
 probability and mass excluding one peak lane (sparse laws). Dense laws use a
-vocabulary reduction without gathering a `[B,W,V]` copy. Invalid and greedy
-one-hot laws use peak-odds feature 0.62 and surprise zero. Valid peak odds are
+vocabulary reduction without gathering a `[B,W,V]` copy. Allocation features and
+fallback priorities depend only on causal prefix validity through each position
+(`~greedy & cumprod(valid)`), so a later conditional proposal collapsing to a
+one-hot distribution never changes earlier positions' features or survival
+probabilities. Invalid and greedy positions use peak-odds feature 0.62 and
+surprise zero. Valid peak odds are
 `clip(log(max(q_max,1e-4)/max(excluded,1-q_max,1e-4)),-7,7)`. Surprise is
 `clip(log(max(q_max/max(q_sel,1e-12),1)),0,20)`; position k reads only the
 surprise at k-1, with zero at position zero.
@@ -64,17 +68,19 @@ scalars. Parameters, statistics, prediction scratch and CSR buffers belong to
 the CPU-backed runtime_states memory-saver region.
 
 Asynchronous N-2 feedback copies the GPU model's pre-update calibrated logits
-for rows with a valid proposal law (`has_q == True`) and writes `NaN` for rows
-without one (such as greedy rows or runs with `--enable-speculative-sampling`
-disabled). Host feedback publication skips non-finite rows, so any batch
-containing an active row whose completed N-2 round lacked a valid proposal law
-(including persistent greedy rows, runs with `--enable-speculative-sampling`
-disabled, and steady mixed batches) retains native full-width verification
-rather than shrinking on an uncalibrated fixed prior. If a previously
-calibrated request loses a valid proposal law on the current round while a
-packed graph replays, its prefix prediction defaults to `1.0` so prefix
-allocation does not starve it, and its `NaN` feedback triggers native fallback
-once that round reaches the N-2 host window. Startup seeds legal nondegenerate
+for rows with a request-wide valid proposal law (`has_q == True`, i.e.,
+`~greedy & valid.all(1)`) and writes `NaN` for rows without one (such as greedy
+rows or runs with `--enable-speculative-sampling` disabled). Host feedback
+publication skips non-finite rows, so any batch containing an active row whose
+completed N-2 round lacked a valid proposal law (including persistent greedy
+rows, runs with `--enable-speculative-sampling` disabled, and steady mixed
+batches) retains native full-width verification rather than shrinking on an
+uncalibrated fixed prior. If a later conditional proposal loses validity on the
+current round while a packed graph replays, earlier valid positions keep their
+exact causal features and calibrated survival probabilities (only positions at
+or after the invalid step use the `1.0` fallback priority), while the row's
+`NaN` feedback excludes it from calibration and triggers native fallback once
+that round reaches the N-2 host window. Startup seeds legal nondegenerate
 synthetic laws before every replay and times allocation, CSR publication, verify
 and sampling together; it never calls the observation hook and therefore leaves
 regression weights unchanged.

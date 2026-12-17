@@ -345,13 +345,13 @@ class DFlashVerifyState:
         maxima, selected, excluded, valid = proposal_statistics(
             states, slots, tokens, width=self.width
         )
-        has_q = ~greedy & valid.all(1)
-        feature, surprise = proposal_features(maxima, selected, excluded, has_q)
+        pos_valid = ~greedy[:, None] & valid.to(torch.int32).cumprod(1).bool()
+        feature, surprise = proposal_features(maxima, selected, excluded, pos_valid)
         # Replicated TP observations and features must fit the same model.
         self.broadcast(feature)
         self.broadcast(surprise)
-        self.broadcast(has_q)
-        pred = self.online.predict(feature, surprise, has_q)
+        self.broadcast(pos_valid)
+        pred = self.online.predict(feature, surprise, pos_valid)
         if layout is not None:
             qlens = prefix_lengths(pred, self.active[:bs], layout.query_capacity)
             self.broadcast(qlens)

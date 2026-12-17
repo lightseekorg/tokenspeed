@@ -742,3 +742,62 @@ def test_external_confidence_source_with_has_q_true_still_packs():
         controller.poll()
     assert selected is not None and selected.query_capacity == cap0
     assert controller.feedback.scores() is not None
+
+
+@pytest.mark.parametrize("sparse", [False, True])
+def test_later_one_hot_proposal_does_not_affect_first_proposal_verification(sparse):
+    """Changing a later conditional proposal (k > 0) to one-hot must not bias k = 0."""
+    width = 4
+    state = DFlashVerifyState(width=width, max_bs=2, device="cpu", single_rank=True)
+    state.prepare_requests(2)
+    packed = state.allocate(graph_bs=2, query_capacity=4)
+    buffers = _StepBuffers(
+        req_pool_indices_buf=torch.tensor([0, 1], dtype=torch.int64),
+        input_ids_buf=torch.zeros(2 * width, dtype=torch.int64),
+        seq_lens_buf=torch.tensor([64, 64], dtype=torch.int32),
+    )
+    pools = _StepPools(
+        top_k=torch.tensor([20, 20], dtype=torch.int32),
+        temperature=torch.tensor([1.0, 1.0], dtype=torch.float32),
+    )
+
+    def make_states(*, req0_k1_one_hot: bool):
+        # Request 0 has a lower-confidence first proposal than request 1, so at
+        # capacity=4 (2 draft slots) request 1 wins both slots and request 0's
+        # first proposal is not verified. Turning request 0's k=1 conditional
+        # proposal into a one-hot must not boost k=0 or flip verification of k=0.
+        q = torch.zeros((2, width, 2), dtype=torch.float32)
+        q[0, :-1] = torch.tensor([[0.60, 0.40], [0.60, 0.40], [0.60, 0.40]])
+        q[1, :-1] = torch.tensor([[0.95, 0.05], [0.95, 0.05], [0.95, 0.05]])
+        if req0_k1_one_hot:
+            q[0, 1] = torch.tensor([1.0, 0.0])
+        if sparse:
+            slot = torch.arange(width, dtype=torch.int32).repeat(2, 1) - 1
+            pos = torch.zeros((2, width), dtype=torch.int32)
+            return States(
+                future_draft_q=_SparseProposal(q=q[:, :-1].clone(), slot=slot, pos=pos)
+            )
+        return States(draft_probs=q)
+
+    state.prepare_step(
+        make_states(req0_k1_one_hot=False), buffers, pools, bs=2, layout=packed
+    )
+    pred0_before = state.online.pred_a[0, 0].item()
+    qlens_before = packed.query_start_loc.diff().tolist()
+    assert qlens_before == [1, 3]
+    assert state.online.has_q[:2].tolist() == [True, True]
+    assert torch.isfinite(state.online.feedback_logits(2)).all()
+
+    state.prepare_step(
+        make_states(req0_k1_one_hot=True), buffers, pools, bs=2, layout=packed
+    )
+    pred0_after = state.online.pred_a[0, 0].item()
+    qlens_after = packed.query_start_loc.diff().tolist()
+    # Position 0 prediction and verification decision are strictly unchanged.
+    assert pred0_after == pred0_before
+    assert qlens_after == qlens_before
+    assert (qlens_after[0] >= 2) == (qlens_before[0] >= 2)
+    # Request-wide validity still excludes request 0 from host feedback & calibration.
+    assert state.online.has_q[:2].tolist() == [False, True]
+    assert torch.isnan(state.online.feedback_logits(2)[0]).all()
+    assert torch.isfinite(state.online.feedback_logits(2)[1]).all()

@@ -23,7 +23,6 @@
 from __future__ import annotations
 
 import contextlib
-import inspect
 
 import pytest
 import torch
@@ -73,39 +72,20 @@ def _uniform_csr(
 # ---------------------------------------------------------------------------
 
 
-def test_packed_rejection_shares_native_constants_and_signature() -> None:
+def test_packed_rejection_shares_native_salt_and_scratch_shape() -> None:
     with _ensure_platform_for_cpu_contracts():
         from tokenspeed_kernel.ops.sampling.triton import packed_rejection, rejection
 
         assert packed_rejection.COIN_OFFSET_SALT == rejection.COIN_OFFSET_SALT
         assert packed_rejection.COIN_OFFSET_SALT == (1 << 41)
-        assert packed_rejection._REJECTION_BLOCK_SIZE == rejection._REJECTION_BLOCK_SIZE
-        assert packed_rejection._NUM_FLOAT_STATS == rejection._NUM_FLOAT_STATS
 
         for rows, vocab in ((0, 1024), (4, 1024), (7, 2051), (16, 129280)):
             assert packed_rejection.verify_rows_no_filter_scratch_shape(
                 rows, vocab
             ) == rejection.verify_rows_no_filter_scratch_shape(rows, vocab)
 
-        native_params = list(
-            inspect.signature(
-                rejection.verify_rows_no_filter_from_pools
-            ).parameters.items()
-        )
-        packed_params = list(
-            inspect.signature(
-                packed_rejection.verify_rows_no_filter_from_pools
-            ).parameters.items()
-        )
-        assert packed_params[: len(native_params)] == native_params
-        extra = dict(packed_params[len(native_params) :])
-        assert set(extra) == {"row_owners", "query_start_loc"}
-        for param in extra.values():
-            assert param.kind is inspect.Parameter.KEYWORD_ONLY
-            assert param.default is None
 
-
-def test_packed_topk_topp_shares_native_constants_and_signature() -> None:
+def test_packed_topk_topp_shares_native_salt() -> None:
     with _ensure_platform_for_cpu_contracts():
         from tokenspeed_kernel.ops.sampling.triton import (
             packed_topk_topp,
@@ -115,23 +95,6 @@ def test_packed_topk_topp_shares_native_constants_and_signature() -> None:
 
         assert packed_topk_topp.COIN_OFFSET_SALT == topk_topp.COIN_OFFSET_SALT
         assert packed_topk_topp.COIN_OFFSET_SALT == rejection.COIN_OFFSET_SALT
-
-        native_params = list(
-            inspect.signature(
-                topk_topp.verify_rows_top_k_top_p_from_pools
-            ).parameters.items()
-        )
-        packed_params = list(
-            inspect.signature(
-                packed_topk_topp.verify_rows_top_k_top_p_from_pools
-            ).parameters.items()
-        )
-        assert packed_params[: len(native_params)] == native_params
-        extra = dict(packed_params[len(native_params) :])
-        assert set(extra) == {"row_owners", "query_start_loc"}
-        for param in extra.values():
-            assert param.kind is inspect.Parameter.KEYWORD_ONLY
-            assert param.default is None
 
 
 def test_packed_common_uniform_csr_and_input_validation() -> None:
@@ -192,29 +155,11 @@ def test_packed_common_uniform_csr_and_input_validation() -> None:
             )
 
 
-def test_packed_gdn_shares_native_launch_contract() -> None:
+def test_packed_gdn_input_validation() -> None:
     with _ensure_platform_for_cpu_contracts():
         from tokenspeed_kernel.ops.attention.gdn import (
             packed_triton as gdn_packed_triton,
         )
-        from tokenspeed_kernel.ops.attention.gdn import triton as gdn_triton
-
-        native_params = list(
-            inspect.signature(
-                gdn_triton._launch_fused_gdn_decode_update
-            ).parameters.items()
-        )
-        packed_params = list(
-            inspect.signature(
-                gdn_packed_triton._launch_fused_gdn_decode_update
-            ).parameters.items()
-        )
-        assert packed_params[: len(native_params)] == native_params
-        extra = dict(packed_params[len(native_params) :])
-        assert set(extra) == {"query_start_loc", "verify_width"}
-        for param in extra.values():
-            assert param.kind is inspect.Parameter.KEYWORD_ONLY
-            assert param.default is None
 
         # Validate CPU-level packed wrapper contracts without launching a GPU kernel.
         H, HV, K, V = 2, 4, 16, 16

@@ -25,12 +25,11 @@ import torch
 
 def proposal_features(q_max, q_sel, excl_mass, has_q):
     """Peak odds and strictly previous-position surprise; no acceptance draws."""
+    mask = has_q[:, None] if has_q.ndim == 1 else has_q
     comp = torch.maximum(excl_mass, (1 - q_max).clamp_min(0)).clamp_min(1e-4)
-    feature = torch.where(
-        has_q[:, None], (q_max.clamp_min(1e-4) / comp).log().clamp(-7, 7), 0.62
-    )
+    feature = torch.where(mask, (q_max.clamp_min(1e-4) / comp).log().clamp(-7, 7), 0.62)
     raw = torch.where(
-        has_q[:, None] & (q_sel > 0),
+        mask & (q_sel > 0),
         (q_max / q_sel.clamp_min(1e-12)).clamp_min(1).log().clamp(0, 20),
         0.0,
     )
@@ -108,14 +107,20 @@ class OnlineVerifyCalibration:
         logits = (
             self.params[0] * feature + self.params[1] * surprise + self.params[None, 2:]
         )
-        # Rows without a valid proposal law are never calibrated; keep a
-        # conservative full-survival allocation if a packed graph is replayed.
-        pred_a = logits.sigmoid().masked_fill(~has_q[:, None], 1.0)
+        if has_q.ndim == 1:
+            pos_valid = has_q[:, None]
+            row_has_q = has_q
+        else:
+            pos_valid = has_q
+            row_has_q = has_q.all(1)
+        # Only positions without a valid proposal law through that step use the
+        # conservative 1.0 fallback; earlier valid positions stay strictly causal.
+        pred_a = logits.sigmoid().masked_fill(~pos_valid, 1.0)
         self.features[:bs].copy_(feature)
         self.surprise[:bs].copy_(surprise)
         self.logits[:bs].copy_(logits)
         self.pred_a[:bs].copy_(pred_a)
-        self.has_q[:bs].copy_(has_q)
+        self.has_q[:bs].copy_(row_has_q)
         return self.pred_a[:bs]
 
     def feedback_logits(self, bs: int) -> torch.Tensor:

@@ -471,3 +471,25 @@ def test_missing_proposal_law_emits_nan_feedback_and_preserves_prefix_priority()
         )
     assert model.steps_since_refit == 0
     torch.testing.assert_close(model.params, before)
+
+
+def test_per_position_causal_validity_keeps_earlier_features_and_scores_unchanged():
+    maximum = torch.tensor([[0.6, 1.0, 0.7], [0.9, 0.9, 0.9]])
+    selected = torch.tensor([[0.4, 1.0, 0.7], [0.9, 0.9, 0.9]])
+    excluded = torch.tensor([[0.4, 0.0, 0.3], [0.1, 0.1, 0.1]])
+    pos_valid = torch.tensor([[True, False, False], [True, True, True]])
+    f, e = proposal_features(maximum, selected, excluded, pos_valid)
+    assert f[0, 0].item() == pytest.approx(math.log(0.6 / 0.4))
+    assert f[0, 1:].tolist() == pytest.approx([0.62, 0.62])
+    assert e[0, 0].item() == 0.0
+    assert e[0, 1].item() == pytest.approx(math.log(0.6 / 0.4))
+    assert e[0, 2].item() == 0.0
+
+    model = OnlineVerifyCalibration(2, 4, "cpu")
+    pred = model.predict(f, e, pos_valid)
+    torch.testing.assert_close(pred[0, 0], model.logits[0, 0].sigmoid())
+    assert pred[0, 1:].tolist() == pytest.approx([1.0, 1.0])
+    torch.testing.assert_close(pred[1], model.logits[1].sigmoid())
+    assert model.has_q[:2].tolist() == [False, True]
+    assert torch.isnan(model.feedback_logits(2)[0]).all()
+    torch.testing.assert_close(model.feedback_logits(2)[1], model.logits[1])
