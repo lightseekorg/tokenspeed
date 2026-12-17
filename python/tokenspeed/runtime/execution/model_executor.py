@@ -553,6 +553,10 @@ class ModelExecutorConfig:
     # Opt-in: eager pure extends pad to the inner model's row tile
     # (PrefillGraph.eager_padded_rows).
     enable_eager_prefill_padding: bool = False
+    # --enable-layerwise-prefill-graph on a role streaming KV layerwise: the
+    # transfer's step counter keeps every replay on the ordinary route, so no
+    # inline variant is captured (PrefillGraph.capture_plan).
+    prefill_graph_ordinary_only: bool = False
     # The scheduler may give extend rows in-forward State checkpoints
     # (--enable-state-checkpoint-in-forward).
     state_checkpoint_in_forward: bool = False
@@ -627,6 +631,7 @@ class ModelExecutorConfig:
             prefill_graph_decoder_capture_token_sizes=decoder_sizes,
             prefill_graph_capture_batch_sizes=server_args.prefill_graph_capture_batch_sizes,
             enable_eager_prefill_padding=server_args.enable_eager_prefill_padding,
+            prefill_graph_ordinary_only=server_args.replays_layerwise_prefill_graphs,
             state_checkpoint_in_forward=server_args.writes_state_checkpoints_in_forward,
             model_is_mrope=model_is_mrope,
             prefill_only=server_args.disaggregation_mode == "prefill",

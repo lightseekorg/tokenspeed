@@ -556,12 +556,11 @@ class CommManager:
             # For first layer, the input residual has attn_tp_num_tokens.
             # Otherwise, if this layer experiences a RSAG -> AR switch, residual needs allgather.
             if self.layer_id > 0 and not self.use_all_reduce(self.prev_is_moe):
-                # The safe copy orders the residual before combine-norm's pre-wait load.
+                # The gather must finish before combine-norm preloads the residual.
                 residual = token_all_gather(
                     residual,
                     group=self.mapping.attn.tp_group,
                     scattered_num_tokens=self.attn_tp_group_scattered_num_tokens(ctx),
-                    safe=True,
                 )
         else:
             token_list = self.attn_tp_group_scattered_num_tokens(ctx)
