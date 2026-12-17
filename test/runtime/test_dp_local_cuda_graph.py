@@ -35,6 +35,7 @@ from tokenspeed.runtime.execution.context import ForwardContext
 from tokenspeed.runtime.execution.drafter.base import BaseDrafter
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.forward_step import (
+    CapturedDecodeGraph,
     DecodeLadderArgs,
     ForwardStepRunner,
     get_batch_sizes_to_capture,
@@ -345,9 +346,12 @@ def test_all_idle_liveness_replay_uses_only_dummy_rows_and_pages():
     # All logical rows of the nonzero TP rank must be masked during replay.
     masks = []
     replay.replay.side_effect = lambda: masks.append(load_rows.rows(4).tolist())
-    runner.graphs = {("default", 4): replay}
-    runner.output_buffers = {
-        ("default", 4): (torch.zeros(4), torch.zeros(4), None, None, None)
+    runner.graphs = {
+        ("default", 4): CapturedDecodeGraph(
+            graph=replay,
+            outputs=(torch.zeros(4), torch.zeros(4), None, None, None),
+            state_commit=None,
+        )
     }
     tables = {"kv": torch.zeros((4, 1), dtype=torch.int32)}
     runner.placeholder_block_tables = Mock(return_value=tables)
