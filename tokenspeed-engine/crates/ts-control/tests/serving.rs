@@ -3953,6 +3953,34 @@ fn health_setup() -> Setup {
     }
 }
 
+#[test]
+fn read_ahead_stop_never_reopens_serving_on_the_owner() {
+    let health: Vec<_> = (0..2)
+        .map(|_| Arc::new(Health::new(Duration::from_secs(5), Instant::now())))
+        .collect();
+    // At depth zero the first commit reads the second (closing) input.
+    // Both ranks must finish that round and agree to stop in the next.
+    let ranks = run_scripted(
+        Layout::Tp(2),
+        0,
+        Tiers::DeviceOnly,
+        Setup {
+            health: health.clone(),
+            ..Setup::default()
+        },
+        vec![vec![vec![add("closing", 1, 32, 4)], vec![]]],
+        no_reaction,
+    );
+    for (rank, member) in ranks.iter().zip(&health) {
+        assert!(rank.outcome.is_ok(), "{:?}", rank.outcome);
+        assert!(rank.forwards > 0);
+        let state = member.snapshot();
+        assert_eq!(state.lifecycle, HealthLifecycle::Maintenance);
+        // A transient return to Serving would advance the epoch twice more.
+        assert_eq!(state.epoch, 2, "expected one start and one shutdown");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn forward_health_probes_each_role_without_pd_rooms_or_transfers() {
     for role in [Role::Plain, Role::Prefill, Role::Decode] {
@@ -5270,28 +5298,25 @@ async fn idle_frontend_wakes_before_a_short_health_deadline() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn remote_transfer_waits_do_not_require_a_local_business_commit() {
+    check_remote_waits(Layout::Single).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_transfer_waits_use_owner_load_and_follower_local_counts() {
+    check_remote_waits(Layout::Tp(2)).await;
+}
+
+async fn check_remote_waits(layout: Layout) {
     for role in [Role::Prefill, Role::Decode] {
         let timeout = Duration::from_millis(100);
-        let health = Arc::new(Health::new(timeout, Instant::now()));
-        let wire = Arc::new(Mutex::new(Wire {
-            prefill_ranks: 1,
-            ..Default::default()
-        }));
-        let engine = start_ranks_with(
-            Layout::Single,
-            1,
-            Tiers::DeviceOnly,
-            Setup {
-                health: vec![health.clone()],
-                pd: Some(Pd {
-                    role,
-                    wire: wire.clone(),
-                }),
-                deferred_allocation: role == Role::Prefill,
-                ..Default::default()
-            },
-        )
-        .await;
+        let (mut setup, wire) = remote_wait_setup(role, timeout);
+        wire.lock().unwrap().prefill_ranks = layout.sizes().1;
+        setup.health = (0..layout.sizes().0)
+            .map(|_| Arc::new(Health::new(timeout, Instant::now())))
+            .collect();
+        let members = setup.health.clone();
+        let health = &members[0];
+        let engine = start_ranks_with(layout, 1, Tiers::DeviceOnly, setup).await;
         let stream = engine
             .client
             .generate(disaggregated("waiting-for-peer", 1, 6, 4))
@@ -5319,7 +5344,9 @@ async fn remote_transfer_waits_do_not_require_a_local_business_commit() {
         .unwrap();
         tokio::time::sleep(timeout).await;
         admission_on_every_rank(&engine).await;
-        assert!(health.snapshot().no_progress_since.is_none());
+        for member in &members {
+            assert!(member.snapshot().no_progress_since.is_none());
+        }
         let before = health.snapshot().last_business_success;
         let plans = engine.ranks[0].plans.lock().unwrap().len();
         assert_eq!(check_health(&engine).await, [true]);

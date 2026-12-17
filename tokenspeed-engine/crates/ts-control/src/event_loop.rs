@@ -1530,10 +1530,11 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             events.push(pd_event(ForwardEventKind::Abort, &rid, -1));
         }
         busy |= self.advance_tail_feedback(&events)?;
-        busy |= self.publish_progress(&mut outputs, &mut released)?;
+        let (changed, reported_sizes) = self.publish_progress(&mut outputs, &mut released)?;
+        busy |= changed;
         // A deferred pause or release resolves once the scheduler drained.
         self.finish_drain(release_pending, nccl_release_pending)?;
-        self.finish_health_round(stop, memory_resident, None, &events);
+        self.finish_health_round(stop, memory_resident, reported_sizes.as_ref(), &events);
         let replies = self.controls.take_replies();
         busy |= !replies.is_empty();
         for reply in replies {
@@ -1637,7 +1638,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         &mut self,
         outputs: &mut Vec<StreamedOutput>,
         released: &mut Vec<String>,
-    ) -> Result<bool, LoopError> {
+    ) -> Result<(bool, Option<SchedulerSizes>), LoopError> {
         let changed = !outputs.is_empty() || !released.is_empty();
         // One drain per publication boundary, after the last scheduler mutation.
         if self.config.kv_events {
@@ -1650,8 +1651,8 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             self.release_requests(released)?;
             released.clear();
         }
-        self.send_outputs_and_load(std::mem::take(outputs));
-        Ok(changed)
+        let sizes = self.send_outputs_and_load(std::mem::take(outputs));
+        Ok((changed, sizes))
     }
 
     /// Process requests, cache acknowledgments and PD transfers without
@@ -1675,7 +1676,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         progress.busy |= self.advance_tail_feedback(events)?;
         events.clear();
         if progress.busy || !outputs.is_empty() || !released.is_empty() {
-            progress.busy |= self.publish_progress(outputs, released)?;
+            progress.busy |= self.publish_progress(outputs, released)?.0;
         } else if self
             .last_load_report
             .is_none_or(|last| last.elapsed() >= Duration::from_secs(1))

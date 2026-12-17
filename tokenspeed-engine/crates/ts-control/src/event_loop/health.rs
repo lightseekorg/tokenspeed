@@ -486,8 +486,11 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
     ) {
         if let Some(health) = &self.health {
             let now = Instant::now();
+            // The owner already sampled these counts while publishing load.
+            debug_assert_eq!(reported_sizes.is_some(), self.owns_frontend());
             let committed = self.committed_business_success.take();
-            if stop || !memory_resident || self.health_maintenance() {
+            // Read-ahead can observe shutdown before this round agrees to exit.
+            if stop || self.stopping || !memory_resident || self.health_maintenance() {
                 self.begin_health_maintenance();
             } else {
                 if health.snapshot().lifecycle == HealthLifecycle::Maintenance {
