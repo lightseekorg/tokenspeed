@@ -85,8 +85,12 @@ _UPDATE_BLOCK_CHANNELS = 128
 # Channels per program of the varlen prefill.
 _PREFILL_BLOCK_CHANNELS = 256
 PREFILL_QKV_CHANNEL_MULTIPLE = _PREFILL_BLOCK_CHANNELS
-# Channels per program of the gfx950 q/k/v prefill: two per lane of one wave.
-_ROWS_BLOCK_CHANNELS = 128
+
+
+@functools.cache
+def _rows_block_channels() -> int:
+    """The row-load program processes two channels per lane of one wave."""
+    return 2 * triton.runtime.driver.active.get_current_target().warp_size
 
 
 @functools.cache
@@ -392,6 +396,36 @@ def triton_causal_conv1d_prefill_qkv(
     return q, k, v
 
 
+_ROWS_TRAITS = {
+    "width": frozenset({4}),
+    "state_layout": frozenset({"channel_major"}),
+    "channel_contiguous": frozenset({True}),
+    "weight_dtype": frozenset({torch.bfloat16}),
+    "bias_dtype": frozenset({None, torch.bfloat16}),
+    "state_dtype": frozenset({torch.bfloat16}),
+    "indexed_state": frozenset({True}),
+    "pad_slot_id": frozenset({-1}),
+    "block_m": frozenset({8}),
+    "l2norm_head_dim": frozenset({None}),
+}
+
+
+# On gfx1250 the smaller wave issues more programs. Keep the portable
+# schedule for batched and capacity prefill, where that cost can dominate.
+@register_kernel(
+    "conv",
+    "causal_conv1d_prefill_qkv",
+    name="triton_causal_conv1d_prefill_qkv_rows_gfx1250",
+    solution="triton",
+    capability=CapabilityRequirement(
+        min_arch_version=ArchVersion(12, 5),
+        max_arch_version=ArchVersion(12, 5),
+        vendors=frozenset({"amd"}),
+    ),
+    signatures=format_signatures("x", "dense", {torch.bfloat16}),
+    traits={**_ROWS_TRAITS, "single_request": frozenset({True})},
+    priority=Priority.SPECIALIZED,
+)
 @register_kernel(
     "conv",
     "causal_conv1d_prefill_qkv",
@@ -403,18 +437,7 @@ def triton_causal_conv1d_prefill_qkv(
         vendors=frozenset({"amd"}),
     ),
     signatures=format_signatures("x", "dense", {torch.bfloat16}),
-    traits={
-        "width": frozenset({4}),
-        "state_layout": frozenset({"channel_major"}),
-        "channel_contiguous": frozenset({True}),
-        "weight_dtype": frozenset({torch.bfloat16}),
-        "bias_dtype": frozenset({None, torch.bfloat16}),
-        "state_dtype": frozenset({torch.bfloat16}),
-        "indexed_state": frozenset({True}),
-        "pad_slot_id": frozenset({-1}),
-        "block_m": frozenset({8}),
-        "l2norm_head_dim": frozenset({None}),
-    },
+    traits=_ROWS_TRAITS,
     priority=Priority.SPECIALIZED,
 )
 def triton_causal_conv1d_prefill_qkv_rows(
@@ -470,9 +493,8 @@ def triton_causal_conv1d_prefill_qkv_rows(
         _causal_conv1d_fwd_rows_kernel,
     )
 
-    _causal_conv1d_fwd_rows_kernel[
-        (batch_indices.numel(), dim // _ROWS_BLOCK_CHANNELS)
-    ](
+    block_channels = _rows_block_channels()
+    _causal_conv1d_fwd_rows_kernel[(batch_indices.numel(), dim // block_channels)](
         x,
         weight,
         bias,
@@ -499,7 +521,7 @@ def triton_causal_conv1d_prefill_qkv_rows(
         SILU_ACTIVATION=activation in ("silu", "swish"),
         NP2_STATELEN=triton.next_power_of_2(width - 1),
         BLOCK_M=prefill_metadata.block_m,
-        BLOCK_N=_ROWS_BLOCK_CHANNELS,
+        BLOCK_N=block_channels,
         num_warps=1,
     )
     return q, k, v

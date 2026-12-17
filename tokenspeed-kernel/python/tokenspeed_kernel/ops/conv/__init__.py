@@ -725,7 +725,7 @@ def _prefill_qkv_traits(
     *,
     indexed_state: bool,
     pad_slot_id: int,
-    block_m: int,
+    prefill_metadata: CausalConv1dPrefillMetadata,
     l2norm_head_dim: int | None,
 ) -> dict[str, object]:
     return {
@@ -738,7 +738,10 @@ def _prefill_qkv_traits(
         "state_dtype": conv_states.dtype,
         "indexed_state": indexed_state,
         "pad_slot_id": pad_slot_id,
-        "block_m": block_m,
+        "block_m": prefill_metadata.block_m,
+        # Capacity maps can serve a different batch on every replay.
+        "single_request": prefill_metadata.cu_seqlens_cpu is not None
+        and prefill_metadata.cu_seqlens_cpu.numel() == 2,
         "l2norm_head_dim": l2norm_head_dim,
     }
 
@@ -782,7 +785,7 @@ def causal_conv1d_qkv_l2norm_supported(
             conv_states,
             indexed_state=True,
             pad_slot_id=PAD_SLOT_ID,
-            block_m=prefill_metadata.block_m,
+            prefill_metadata=prefill_metadata,
             l2norm_head_dim=None,
         ),
     )
@@ -828,7 +831,7 @@ def causal_conv1d_qkv_fn(
             conv_states,
             indexed_state=cache_indices is not None and has_initial_state is not None,
             pad_slot_id=pad_slot_id,
-            block_m=prefill_metadata.block_m,
+            prefill_metadata=prefill_metadata,
             l2norm_head_dim=l2norm_head_dim,
         ),
     )
