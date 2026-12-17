@@ -285,6 +285,8 @@ def host_cache(request, io_backend):
         pool,
         host_register_chunk_bytes=0,
         host_register_serialize=False,
+        release_host_cache_on_sleep=False,
+        release_snapshot_on_sleep=False,
         draft_pool=draft_pool,
         l2_tier=True,
         host_ratio=1.0,
