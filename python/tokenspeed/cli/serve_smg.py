@@ -561,6 +561,7 @@ _THINK_LITERAL_RE = re.compile(r"</?think>")
 
 
 def _jinja_code(env, tpl: str) -> str:
+    """Blank non-code Jinja tokens to equal UTF-8 byte widths of ASCII spaces."""
     try:
         parts: list[str] = []
         for _lineno, token_type, value in env.lex(tpl):
