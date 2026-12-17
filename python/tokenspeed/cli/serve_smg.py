@@ -77,6 +77,11 @@ from tokenspeed.cli._proc import (
     zmq_handshake_port,
     zmq_socket_dir,
 )
+from tokenspeed.runtime.grammar.reasoning_structural_tag import (
+    hy4_template_think_markers,
+    hy4_think_markers_from_vocab,
+    resolve_chat_template_text,
+)
 from tokenspeed.runtime.utils.launcher import _ephemeral_port_range, detect_topology
 from tokenspeed.runtime.utils.network import get_free_port, join_host_port
 from tokenspeed.runtime.utils.process import kill_process_tree
@@ -242,6 +247,7 @@ _SMG_PARSER_NAMES = {
 
 def _smg_parser_args(gateway_args: list[str]) -> list[str]:
     """Convert split_argv's canonical flag/value pairs to SMG launch arguments."""
+    hy4_reasoning_format = _resolve_hy4_gateway_reasoning_format(gateway_args)
     result = []
     args = iter(gateway_args)
     for arg in args:
@@ -255,7 +261,13 @@ def _smg_parser_args(gateway_args: list[str]) -> list[str]:
         if arg in ("--reasoning-parser", "--tool-call-parser"):
             name = next(args, None)
             if name is not None:
-                result.append(_SMG_PARSER_NAMES.get(name, name))
+                lowered = name.lower()
+                if arg == "--reasoning-parser" and lowered in {"hy_v4", "hy4"}:
+                    result.append(hy4_reasoning_format)
+                elif lowered == "hy4":
+                    result.append("hy4")
+                else:
+                    result.append(_SMG_PARSER_NAMES.get(lowered, name))
     return result
 
 
@@ -483,6 +495,27 @@ def _gateway_args_with_engine_identity(
     return result
 
 
+_HY4_TOOL_OPEN_RE = re.compile(r"<tool_calls(:[^\s>]+)?>")
+_HY4_HYTK_RE = re.compile(r"\{%-?\s*set\s+HYTK\s*=\s*(['\"])([^'\"]*)\1\s*-?%\}")
+
+
+def _resolve_tokenizer_dir(tokenizer: str | None) -> str | None:
+    if not tokenizer:
+        return None
+    if os.path.isdir(tokenizer):
+        return tokenizer
+    try:
+        from huggingface_hub import try_to_load_from_cache
+
+        for filename in ("tokenizer_config.json", "tokenizer.json"):
+            cached = try_to_load_from_cache(tokenizer, filename)
+            if isinstance(cached, str):
+                return os.path.dirname(cached)
+    except Exception:  # noqa: BLE001 - missing package, invalid repo id
+        return None
+    return None
+
+
 def _declares_response_template(tokenizer: str | None) -> bool:
     """Whether ``tokenizer``'s ``tokenizer_config.json`` sets ``response_template``.
 
@@ -493,23 +526,168 @@ def _declares_response_template(tokenizer: str | None) -> bool:
     (``run_smg_from_args`` prewarms the cache first); any miss counts as no
     template.
     """
-    if not tokenizer:
-        return False
-    tokenizer_dir = tokenizer
-    if not os.path.isdir(tokenizer_dir):
-        try:
-            from huggingface_hub import try_to_load_from_cache
-
-            cached = try_to_load_from_cache(tokenizer, "tokenizer_config.json")
-        except Exception:  # noqa: BLE001 - missing package, invalid repo id
-            return False
-        if not isinstance(cached, str):
-            return False
-        tokenizer_dir = os.path.dirname(cached)
-    if not os.path.isfile(os.path.join(tokenizer_dir, "tokenizer.json")):
+    tokenizer_dir = _resolve_tokenizer_dir(tokenizer)
+    if tokenizer_dir is None or not os.path.isfile(
+        os.path.join(tokenizer_dir, "tokenizer.json")
+    ):
         return False
     config = _load_model_config(tokenizer_dir, "tokenizer_config.json")
     return isinstance(config.get("response_template"), dict)
+
+
+def _hy4_template_tool_suffix(template: str) -> str | None:
+    suffixes = {m.group(1) or "" for m in _HY4_TOOL_OPEN_RE.finditer(template)}
+    if len(suffixes) == 1:
+        return next(iter(suffixes))
+    hytk_values = {m.group(2) for m in _HY4_HYTK_RE.finditer(template)}
+    if len(hytk_values) == 1:
+        return next(iter(hytk_values))
+    return None
+
+
+def _load_checkpoint_vocab_and_template(
+    tokenizer_dir: str,
+) -> tuple[set[str], str | None]:
+    vocab: set[str] = set()
+    tok_json_path = Path(tokenizer_dir) / "tokenizer.json"
+    if tok_json_path.is_file():
+        try:
+            tok_json = json.loads(tok_json_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            tok_json = None
+        if isinstance(tok_json, dict):
+            for item in tok_json.get("added_tokens") or ():
+                if isinstance(item, dict) and isinstance(item.get("content"), str):
+                    vocab.add(item["content"])
+            model_vocab = (tok_json.get("model") or {}).get("vocab")
+            if isinstance(model_vocab, dict):
+                vocab.update(k for k in model_vocab if isinstance(k, str))
+            elif isinstance(model_vocab, list):
+                for entry in model_vocab:
+                    if isinstance(entry, list) and entry and isinstance(entry[0], str):
+                        vocab.add(entry[0])
+
+    tok_cfg = _load_model_config(tokenizer_dir, "tokenizer_config.json")
+    added_decoder = tok_cfg.get("added_tokens_decoder")
+    if isinstance(added_decoder, dict):
+        for item in added_decoder.values():
+            if isinstance(item, dict) and isinstance(item.get("content"), str):
+                vocab.add(item["content"])
+
+    default_template: str | None = None
+    jinja_path = Path(tokenizer_dir) / "chat_template.jinja"
+    json_tpl_path = Path(tokenizer_dir) / "chat_template.json"
+    if jinja_path.is_file():
+        with contextlib.suppress(OSError):
+            default_template = jinja_path.read_text(encoding="utf-8")
+    elif json_tpl_path.is_file():
+        with contextlib.suppress(OSError, ValueError):
+            default_template = resolve_chat_template_text(str(json_tpl_path))
+    if not default_template:
+        cfg_tpl = tok_cfg.get("chat_template")
+        if isinstance(cfg_tpl, str) and cfg_tpl:
+            default_template = cfg_tpl
+        elif isinstance(cfg_tpl, list):
+            for entry in cfg_tpl:
+                if isinstance(entry, dict) and isinstance(entry.get("template"), str):
+                    default_template = entry["template"]
+                    if entry.get("name") == "default":
+                        break
+
+    return vocab, default_template
+
+
+def _resolve_hy4_gateway_markers(
+    gateway_args: list[str],
+) -> tuple[tuple[str, str] | None, str | None]:
+    chat_template = _get_from_args(gateway_args, "--chat-template")
+    override_text: str | None = None
+    if chat_template is not None:
+        try:
+            override_text = resolve_chat_template_text(chat_template)
+        except (OSError, ValueError) as exc:
+            raise ServeConfigError(str(exc)) from exc
+
+    tokenizer_dir = _resolve_tokenizer_dir(_template_tokenizer(gateway_args))
+    vocab: set[str] = set()
+    default_template: str | None = None
+    if tokenizer_dir is not None:
+        vocab, default_template = _load_checkpoint_vocab_and_template(tokenizer_dir)
+
+    think_markers: tuple[str, str] | None = None
+    if override_text is not None:
+        tpl_markers = hy4_template_think_markers(override_text)
+        if vocab:
+            think_markers = hy4_think_markers_from_vocab(
+                vocab,
+                override_template=override_text,
+                default_template=default_template,
+            )
+            if tpl_markers == ("<think>", "</think>"):
+                think_markers = tpl_markers
+        else:
+            think_markers = tpl_markers
+    elif vocab:
+        think_markers = hy4_think_markers_from_vocab(
+            vocab, default_template=default_template
+        )
+    elif default_template is not None:
+        think_markers = hy4_template_think_markers(default_template)
+
+    active_template = override_text if override_text is not None else default_template
+    tool_suffix = (
+        _hy4_template_tool_suffix(active_template)
+        if active_template is not None
+        else None
+    )
+    if tool_suffix is None and vocab:
+        if "<tool_calls:opensource>" in vocab or "<tool_call:opensource>" in vocab:
+            tool_suffix = ":opensource"
+        elif "<tool_calls>" in vocab:
+            tool_suffix = ""
+
+    return think_markers, tool_suffix
+
+
+def _resolve_hy4_gateway_reasoning_format(gateway_args: list[str]) -> str:
+    raw_reasoning = (_get_from_args(gateway_args, "--reasoning-parser") or "").lower()
+    raw_tool = (_get_from_args(gateway_args, "--tool-call-parser") or "").lower()
+    uses_hy4_reasoning = raw_reasoning in {"hy_v4", "hy4"}
+    uses_hy4_tool = raw_tool in {"hy_v4", "hy4"}
+    if not uses_hy4_reasoning and not uses_hy4_tool:
+        return "hy4"
+
+    think_markers, tool_suffix = _resolve_hy4_gateway_markers(gateway_args)
+    opensource_think = ("<think:opensource>", "</think:opensource>")
+
+    if uses_hy4_tool:
+        if (
+            uses_hy4_reasoning
+            and think_markers is not None
+            and think_markers != opensource_think
+        ) or (tool_suffix is not None and tool_suffix != ":opensource"):
+            raise ServeConfigError(
+                "bundled SMG 'hy4' format recognizes only '<think:opensource>' / "
+                "'</think:opensource>' and ':opensource' tool markers, which does "
+                f"not match resolved markers (reasoning={think_markers!r}, "
+                f"tool_suffix={tool_suffix!r}); pass '--tool-call-parser plain' "
+                "for bare <think> reasoning without HY4 tool calls"
+            )
+        return "hy4"
+
+    if think_markers is None or think_markers == opensource_think:
+        return "hy4"
+    if think_markers == ("<think>", "</think>"):
+        mapped_tool = _SMG_PARSER_NAMES.get(raw_tool, raw_tool) if raw_tool else ""
+        if mapped_tool in {"", "plain", "qwen3"}:
+            return "qwen3"
+        raise ServeConfigError(
+            "resolved bare '<think>' / '</think>' reasoning markers cannot be "
+            f"paired with --tool-call-parser {raw_tool!r} on the bundled gateway"
+        )
+    raise ServeConfigError(
+        f"bundled SMG gateway has no format matching HY4 reasoning markers {think_markers!r}"
+    )
 
 
 def _is_deepseek_v41_model(model_id: str | None) -> bool:

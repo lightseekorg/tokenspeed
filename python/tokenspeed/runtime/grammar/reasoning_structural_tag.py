@@ -56,8 +56,8 @@ from __future__ import annotations
 
 import dataclasses
 import json
-import os
 import re
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -92,23 +92,58 @@ _DELIMITED_REASONING = {
 
 
 _HY4_THINK_OPEN_RE = re.compile(r"<think(:[^\s>]+)?>")
+_HY4_HYTK_RE = re.compile(r"\{%-?\s*set\s+HYTK\s*=\s*(['\"])([^'\"]*)\1\s*-?%\}")
 _HY4_PARSER_NAMES = frozenset({"hy_v4", "hy4"})
 
 
-def _resolve_chat_template_text(chat_template: str | None) -> str | None:
+def _is_inline_chat_template(chat_template: str) -> bool:
+    return (
+        "\n" in chat_template
+        or "{{" in chat_template
+        or "{%" in chat_template
+        or "{#" in chat_template
+    )
+
+
+def _decode_json_chat_template(raw: str, source: str) -> str:
+    try:
+        parsed = json.loads(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"Failed to parse JSON chat template {source!r}: {exc}"
+        ) from exc
+    if isinstance(parsed, str) and parsed:
+        return parsed
+    if isinstance(parsed, dict):
+        template = parsed.get("chat_template")
+        if isinstance(template, str) and template:
+            return template
+    raise ValueError(
+        f"JSON chat template {source!r} must be a non-empty string or an object "
+        "with a non-empty string 'chat_template' field"
+    )
+
+
+def resolve_chat_template_text(chat_template: str | None) -> str | None:
+    """Resolve an inline Jinja template or file override to template text.
+
+    Explicit file paths are distinguished from inline templates so missing or
+    unreadable files fail startup instead of falling back to the filename
+    string. ``.json`` files follow SMG's string or ``{"chat_template": str}``
+    decoding rules so unrelated JSON keys (such as ``added_tokens_decoder``)
+    do not pollute marker matching.
+    """
     if not chat_template:
         return None
-    if (
-        "\n" not in chat_template
-        and "{{" not in chat_template
-        and "{%" not in chat_template
-    ):
-        try:
-            if os.path.isfile(chat_template):
-                return Path(chat_template).read_text(encoding="utf-8")
-        except OSError:
-            pass
-    return chat_template
+    path = Path(chat_template)
+    if path.exists():
+        raw = path.read_text(encoding="utf-8")
+        if path.suffix.lower() == ".json":
+            return _decode_json_chat_template(raw, chat_template)
+        return raw
+    if _is_inline_chat_template(chat_template):
+        return chat_template
+    raise FileNotFoundError(f"Chat template file not found: {chat_template}")
 
 
 def _match_hy4_template_markers(
@@ -129,7 +164,69 @@ def _match_hy4_template_markers(
     opener_matches = [pair for pair in all_pairs if pair[0] in template]
     if len(opener_matches) == 1:
         return opener_matches[0]
+
+    hytk_values = {m.group(2) for m in _HY4_HYTK_RE.finditer(template)}
+    if len(hytk_values) == 1:
+        suffix = next(iter(hytk_values))
+        if not suffix and has_bare:
+            return ("<think>", "</think>")
+        candidate = (f"<think{suffix}>", f"</think{suffix}>")
+        if candidate in suffixed:
+            return candidate
     return None
+
+
+def hy4_template_think_markers(template: str) -> tuple[str, str] | None:
+    """Extract unambiguous HY4 ``<think...>`` / ``</think...>`` markers from template text."""
+    openers = {m.group(0) for m in _HY4_THINK_OPEN_RE.finditer(template)}
+    suffixed = [
+        (tok, f"</think{tok[len('<think') : -1]}>")
+        for tok in openers
+        if tok != "<think>"
+    ]
+    has_bare = "<think>" in openers or "</think>" in template
+    matched = _match_hy4_template_markers(template, suffixed, has_bare)
+    if matched is not None:
+        return matched
+    hytk_values = {m.group(2) for m in _HY4_HYTK_RE.finditer(template)}
+    if len(hytk_values) == 1:
+        suffix = next(iter(hytk_values))
+        return (f"<think{suffix}>", f"</think{suffix}>")
+    return None
+
+
+def hy4_think_markers_from_vocab(
+    vocab: Iterable[str],
+    *,
+    override_template: str | None = None,
+    default_template: str | None = None,
+) -> tuple[str, str]:
+    """Resolve HY4 think markers from vocabulary tokens and optional templates."""
+    vocab_set = vocab if isinstance(vocab, (set, frozenset, dict)) else set(vocab)
+    suffixed: list[tuple[str, str]] = []
+    has_bare = False
+    for token in vocab_set:
+        if match := _HY4_THINK_OPEN_RE.fullmatch(token):
+            suffix = match.group(1) or ""
+            closer = f"</think{suffix}>"
+            if closer in vocab_set:
+                if suffix:
+                    suffixed.append((token, closer))
+                else:
+                    has_bare = True
+    if suffixed:
+        if override_template is not None:
+            matched = _match_hy4_template_markers(override_template, suffixed, has_bare)
+            if matched is not None:
+                return matched
+        if default_template is not None:
+            matched = _match_hy4_template_markers(default_template, suffixed, has_bare)
+            if matched is not None:
+                return matched
+        return min(suffixed)
+    if has_bare:
+        return ("<think>", "</think>")
+    return ("<think>", "</think>")
 
 
 def _hy4_think_markers(
@@ -144,33 +241,18 @@ def _hy4_think_markers(
     ``tokenizer.chat_template`` (matching complete pairs first, then a unique
     opener), falling back to suffixed pairs deterministically.
     """
+    override_text = resolve_chat_template_text(chat_template)
     if hasattr(tokenizer, "get_vocab"):
-        vocab = tokenizer.get_vocab()
-        suffixed: list[tuple[str, str]] = []
-        has_bare = False
-        for token in vocab:
-            if match := _HY4_THINK_OPEN_RE.fullmatch(token):
-                suffix = match.group(1) or ""
-                closer = f"</think{suffix}>"
-                if closer in vocab:
-                    if suffix:
-                        suffixed.append((token, closer))
-                    else:
-                        has_bare = True
-        if suffixed:
-            override_text = _resolve_chat_template_text(chat_template)
-            if override_text is not None:
-                matched = _match_hy4_template_markers(override_text, suffixed, has_bare)
-                if matched is not None:
-                    return matched
-            tok_template = getattr(tokenizer, "chat_template", None)
-            if isinstance(tok_template, str):
-                matched = _match_hy4_template_markers(tok_template, suffixed, has_bare)
-                if matched is not None:
-                    return matched
-            return min(suffixed)
-        if has_bare:
-            return ("<think>", "</think>")
+        tok_template = getattr(tokenizer, "chat_template", None)
+        return hy4_think_markers_from_vocab(
+            tokenizer.get_vocab(),
+            override_template=override_text,
+            default_template=tok_template if isinstance(tok_template, str) else None,
+        )
+    if override_text is not None:
+        matched = hy4_template_think_markers(override_text)
+        if matched is not None:
+            return matched
     return ("<think>", "</think>")
 
 

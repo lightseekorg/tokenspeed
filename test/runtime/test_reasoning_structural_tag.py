@@ -383,6 +383,52 @@ def test_hy4_reasoning_parser_prefers_suffixed_markers_deterministically(tmp_pat
         "</think>",
     )
 
+    # Inline Jinja templates work directly, while missing file paths fail explicitly
+    # instead of silently falling back to checkpoint markers.
+    assert reasoning_block_markers(
+        "hy4", tok, chat_template="{{ '<|assistant|><think>\\n' }}"
+    ) == ("<think>", "</think>")
+    with pytest.raises(FileNotFoundError, match="Chat template file not found"):
+        reasoning_block_markers(
+            "hy4", tok, chat_template=str(tmp_path / "missing_on_replica.jinja")
+        )
+
+    # JSON overrides extract only the string or ``chat_template`` field as SMG does,
+    # ignoring unrelated keys such as ``added_tokens_decoder`` bare markers.
+    tok.chat_template = "{{ '<|assistant|><think>\\n' }}"
+    json_cfg = tmp_path / "tokenizer_config.json"
+    json_cfg.write_text(
+        json.dumps(
+            {
+                "chat_template": "{{ '<|assistant|><think:opensource>\\n' }}",
+                "added_tokens_decoder": {
+                    "1": {"content": "<think>"},
+                    "2": {"content": "</think>"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert reasoning_block_markers("hy_v4", tok, chat_template=str(json_cfg)) == (
+        "<think:opensource>",
+        "</think:opensource>",
+    )
+
+    json_str = tmp_path / "chat_template.json"
+    json_str.write_text(
+        json.dumps("{{ '<|assistant|><think:opensource>\\n' }}"),
+        encoding="utf-8",
+    )
+    assert reasoning_block_markers("hy_v4", tok, chat_template=str(json_str)) == (
+        "<think:opensource>",
+        "</think:opensource>",
+    )
+
+    bad_json = tmp_path / "bad_template.json"
+    bad_json.write_text(json.dumps({"other": "value"}), encoding="utf-8")
+    with pytest.raises(ValueError, match="chat_template"):
+        reasoning_block_markers("hy_v4", tok, chat_template=str(bad_json))
+
 
 def test_a_parser_without_a_template_defers_nothing():
     assert reasoning_grammar("passthrough", _NoTokenizer()) is None

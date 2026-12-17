@@ -698,6 +698,130 @@ def test_hy4_model_detection_ignores_parent_directory_and_preserves_one_sided_ov
     ]
 
 
+def test_hy4_gateway_format_aligns_with_resolved_markers_or_rejects_mismatch(tmp_path):
+    model_dir = tmp_path / "Hy4-flash-mixed"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "hy_v4_flash",
+                "architectures": ["HYV4FlashForConditionalGeneration"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (model_dir / "tokenizer.json").write_text(
+        json.dumps(
+            {
+                "added_tokens": [
+                    {"content": "<think>"},
+                    {"content": "</think>"},
+                    {"content": "<think:opensource>"},
+                    {"content": "</think:opensource>"},
+                    {"content": "<tool_calls:opensource>"},
+                    {"content": "</tool_calls:opensource>"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    (model_dir / "chat_template.jinja").write_text(
+        "{%- set HYTK = ':opensource' %}\n{%- set t = '<think{}>'.format(HYTK) %}",
+        encoding="utf-8",
+    )
+
+    # Default :opensource checkpoint uses SMG's hy4 table for both channels.
+    _, gw_default = _args_with_default_model_parsers(
+        ["--model", str(model_dir)], ["--model", str(model_dir)]
+    )
+    assert _smg_parser_args(gw_default) == [
+        "--model",
+        str(model_dir),
+        "--reasoning-parser",
+        "hy4",
+        "--tool-call-parser",
+        "hy4",
+    ]
+
+    # A .json override whose chat_template opens <think:opensource> keeps hy4 even when
+    # added_tokens_decoder lists bare <think> / </think>.
+    json_override = tmp_path / "override_cfg.json"
+    json_override.write_text(
+        json.dumps(
+            {
+                "chat_template": "{{ '<|assistant|><think:opensource>\\n' }}",
+                "added_tokens_decoder": {
+                    "1": {"content": "<think>"},
+                    "2": {"content": "</think>"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    _, gw_json = _args_with_default_model_parsers(
+        ["--model", str(model_dir)],
+        ["--model", str(model_dir), "--chat-template", str(json_override)],
+    )
+    assert _smg_parser_args(gw_json) == [
+        "--model",
+        str(model_dir),
+        "--chat-template",
+        str(json_override),
+        "--reasoning-parser",
+        "hy4",
+        "--tool-call-parser",
+        "hy4",
+    ]
+
+    # Bare <think> override paired with HY4 tool-call parser cannot be parsed by SMG's
+    # bundled hy4 table and fails at startup with ServeConfigError.
+    bare_override = tmp_path / "bare.jinja"
+    bare_override.write_text("{{ '<|assistant|><think>\\n' }}", encoding="utf-8")
+    _, gw_bare_hy4_tools = _args_with_default_model_parsers(
+        ["--model", str(model_dir)],
+        ["--model", str(model_dir), "--chat-template", str(bare_override)],
+    )
+    with pytest.raises(ServeConfigError, match="think:opensource"):
+        _smg_parser_args(gw_bare_hy4_tools)
+
+    # When HY4 tool-call parsing is disabled (--tool-call-parser plain), bare <think>
+    # reasoning selects SMG's qwen3 format so gateway and engine markers match.
+    _, gw_bare_plain_tools = _args_with_default_model_parsers(
+        ["--model", str(model_dir)],
+        [
+            "--model",
+            str(model_dir),
+            "--chat-template",
+            str(bare_override),
+            "--tool-call-parser",
+            "plain",
+        ],
+    )
+    assert _smg_parser_args(gw_bare_plain_tools) == [
+        "--model",
+        str(model_dir),
+        "--chat-template",
+        str(bare_override),
+        "--tool-call-parser",
+        "plain",
+        "--reasoning-parser",
+        "qwen3",
+    ]
+
+    # Missing explicit --chat-template files fail at startup with ServeConfigError.
+    _, gw_missing_tpl = _args_with_default_model_parsers(
+        ["--model", str(model_dir)],
+        [
+            "--model",
+            str(model_dir),
+            "--chat-template",
+            str(tmp_path / "no_such_template.jinja"),
+        ],
+    )
+    with pytest.raises(ServeConfigError, match="Chat template file not found"):
+        _smg_parser_args(gw_missing_tpl)
+
+
 def test_ergo_bf16_selects_the_named_table_over_the_checkpoint_template(tmp_path):
     model = "Amazon-FMR/Ergo-bf16"
     (tmp_path / "tokenizer.json").write_text("{}")
