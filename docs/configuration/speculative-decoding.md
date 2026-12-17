@@ -15,7 +15,7 @@ Use this reference to configure draft models, draft trees, rejection sampling, a
 | `--speculative-num-draft-tokens` | Number of draft tokens. Defaults to `--speculative-num-steps + 1`; required for draft trees. |
 | `--synthetic-acceptance-length` | Benchmark-only mean emitted tokens per speculative verification, including the guaranteed target token. Unset disables it. |
 | `--speculative-eagle-topk` | Children each draft node expands to per step. Defaults to `1` (a chain); above 1 the draft is a tree. |
-| `--enable-draft-forward-batch-invariant` | Make a `DFLASH` draft's rows independent of the batch they run in: its decode attention folds a row's keys in index order and its context K\|V write uses a batch-invariant GEMM plan and takes the per-layer path in every round (the stacked fused write is off). Needs `--numerics rl-bitwise` (refused under `auto`, where the draft's other GEMMs are not batch-invariant) and a batch-invariant `gemm.mm` leaf with BF16 output, which the kernel tree does not provide (its gfx950 leaf writes FP32), so a provider from outside the tree is required on every platform; without one the launch stops when the draft is built. Supported and verified only for a DFLASH GQA draft whose layers all use a sliding window, unquantized, with a drafter attention backend of `mha` or `triton` (the only decode kernel declaring batch invariance is Triton's, so a pin to `fa3`, `fa4`, or `flashinfer` fails); any other draft or backend (for example `trtllm`) fails at startup. Off by default, also under `--numerics rl-bitwise`. See [Draft forward batch invariance](../design/numerics.md#draft-forward-batch-invariance---enable-draft-forward-batch-invariant). |
+| `--numerics` | With `DFLASH`, `rl-bitwise` automatically selects [batch-invariant draft attention and KV projection](../design/numerics.md#draft-forward-batch-invariance). The default `auto` keeps adaptive attention. Both modes use recorded proposals. |
 | `--speculative-rejection-sample-method` | Verify rule, named as vLLM's `rejection_sample_method`: `standard` (default, token-wise), `block` (block verification; see [Block verification](#block-verification-experimental)), or `synthetic` (set by `--synthetic-acceptance-length`). |
 | `--eagle3-layers-to-capture` | Target layers whose hidden states feed an `EAGLE3` or `EAGLE4` draft. A target whose forward returns no layer taps (for example Qwen3, Qwen3-MoE, or DeepSeek V4.1) refuses these drafts and `DFLASH` at startup. |
 | `--speculative-exec-mode` | `EAGLE4` drafting (see [EAGLE-4](#eagle-4)): `-1` (default) static trees, `0` EAGLE-Harness dynamic chains and trees, `1` the same for evaluation runs, `2` measures the EAGLE-Harness cost data. |
@@ -200,13 +200,18 @@ first verification.
 | Old setting | Migration |
 | --- | --- |
 | `--enable-speculative-sampling` or `enable_speculative_sampling` | Remove it on every role. Select the algorithm, checkpoint and width as before. |
+| `--enable-draft-forward-batch-invariant` or `enable_draft_forward_batch_invariant` | Remove it from CLI, YAML and Python settings. Use `--numerics rl-bitwise` on every DFLASH worker for batch-invariant drafting. |
 | `draft_sample_method` in `--speculative-config` | Remove both `greedy` and `probabilistic` settings. Use request-level `temperature=0` or `top_k=1` for deterministic output. |
 | `--spec-reject-draft-prob-threshold` or `spec_reject_draft_prob_threshold` | Remove it. The runtime owns the unwritten-row sentinel. |
 | `rejection_sample_method` | Keep `standard` for token-wise verification. The experimental `block` rule and benchmark-only `synthetic` mode have separate requirements. |
 
-Upgrade Prefill and Decode together. Keep `--enable-draft-forward-batch-invariant`
-only where the DFlash numerical contract requires it. Compare bitwise outputs
-only for a model and deployment with a qualified deterministic configuration.
+Upgrade Prefill and Decode together and use the same numerical mode on both.
+For `DFLASH`, `rl-bitwise` requires an unquantized GQA draft with sliding
+windows in every layer, a compatible `mha` or `triton` drafter backend and a
+batch-invariant BF16 GEMM provider. Unsupported combinations fail at startup.
+If a previous `rl-bitwise` deployment used adaptive DFlash attention, recheck
+fixed-seed outputs after upgrading. Other draft algorithms keep their own
+numerical requirements.
 
 For rank-local resident capacity `C`, the dense proposal pool occupies
 `(C + 2) × num_draft_tokens × V × 4` bytes. `V` counts output columns stored
@@ -232,8 +237,8 @@ verifier reads the recorded dense distribution for every position.
 
 ### Dense proposals across PD
 
-Match the model, draft, output vocabulary, sampling parameters and backend
-on both roles. Dense chains include base DFlash, Eagle, multi-depth MTP and
+Match the model, draft, output vocabulary, numerical mode, sampling parameters
+and backend on both roles. Dense chains include base DFlash, Eagle, multi-depth MTP and
 Markov DSpark. DFlash2 expands its sparse representation at the wire boundary.
 DeepSeek V4.1 DSpark only writes context during prefill. Its first decode
 uses one target draw before proposing locally. A later missing proposal
@@ -256,6 +261,11 @@ replica. Deploy matching versions on both roles. Hidden-state payloads
 are unsupported.
 
 ### DFLASH with a DFlash2 draft
+
+DFlash2 and DFlash2 Domino use the `DFLASH` algorithm name. Both support
+recorded proposals under `auto`. Model construction rejects them under
+`rl-bitwise` because their decoder layers do not meet the
+[batch-invariant draft contract](../design/numerics.md#draft-forward-batch-invariance).
 
 Each step samples one of the selector's distinct `K` global token IDs.
 The distribution is the softmax of the outgoing edge scores at the request's

@@ -1242,7 +1242,7 @@ class CacheGroupRouter(AttentionBackend):
 
     @property
     def supports_draft_forward_batch_invariance(self) -> bool:
-        # A leaf that never reads the flag leaves its groups batch-dependent.
+        # Bitwise DFLASH requires invariant decode in every cache group.
         return bool(self.leaves) and all(
             leaf.supports_draft_forward_batch_invariance
             for leaf in self.leaves.values()

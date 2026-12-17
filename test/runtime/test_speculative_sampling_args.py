@@ -415,7 +415,11 @@ def test_removed_options_report_json_migration(key, value):
 
 @pytest.mark.parametrize(
     "options",
-    [["--enable-speculative-sampling"], ["--spec-reject-draft-prob-threshold", "2.0"]],
+    [
+        ["--enable-speculative-sampling"],
+        ["--spec-reject-draft-prob-threshold", "2.0"],
+        ["--enable-draft-forward-batch-invariant"],
+    ],
 )
 def test_removed_cli_options_are_refused(options):
     import argparse

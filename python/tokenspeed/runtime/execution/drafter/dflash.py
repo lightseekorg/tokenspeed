@@ -83,7 +83,7 @@ from tokenspeed.runtime.model_loader.weight_utils import bind_or_copy
 from tokenspeed.runtime.utils import get_colorful_logger
 from tokenspeed.runtime.utils.common import maybe_inference_mode
 from tokenspeed.runtime.utils.device_stream import is_current_stream_capturing
-from tokenspeed.runtime.utils.env import global_server_args_dict
+from tokenspeed.runtime.utils.env import dflash_batch_invariant
 from tokenspeed.runtime.utils.nvtx import nvtx_range
 from tokenspeed.runtime.utils.spec_block_geometry import (
     read_checkpoint_block_size,
@@ -390,18 +390,8 @@ class DFlash(BaseDrafter):
         )
 
     def _validate_draft_forward_batch_invariance(self) -> None:
-        """Reject a drafter backend that never reads the batch-invariance flag.
-
-        ``--enable-draft-forward-batch-invariant`` is read by the MHA leaf, which
-        then selects the batch-invariant decode kernel. A backend that does not
-        read it (for example ``trtllm``) launches without error and keeps a
-        batch-dependent decode, while the K|V GEMM plan and the per-layer write
-        already follow the flag, so the launch would look right.
-
-        Raises:
-            ValueError: The flag is on and the backend cannot honour it.
-        """
-        if not global_server_args_dict["enable_draft_forward_batch_invariant"]:
+        """Bitwise DFLASH needs invariant attention as well as the KV projection."""
+        if not dflash_batch_invariant():
             return
         if self.attn_backend.supports_draft_forward_batch_invariance:
             return
@@ -410,13 +400,10 @@ class DFlash(BaseDrafter):
             or type(self.attn_backend).__name__
         )
         raise ValueError(
-            "--enable-draft-forward-batch-invariant needs a drafter attention "
-            f"backend that decodes batch-invariantly, but the {backend_name!r} "
-            "backend cannot: it either does not read the flag or is pinned to a "
-            "kernel solution with no batch-invariant decode leaf (only Triton "
-            "has one). Launch with --drafter-attention-backend mha or triton; "
-            "the target's --attention-backend sets the drafter's only when the "
-            "drafter's is unset."
+            f"The {backend_name!r} backend cannot provide batch-invariant "
+            "DFLASH draft decode under bitwise numerics. Select "
+            "--drafter-attention-backend mha or triton. If unset, the drafter "
+            "inherits --attention-backend."
         )
 
     def _init_native_buffers(self) -> None:
@@ -1176,7 +1163,7 @@ class DFlash(BaseDrafter):
         self._fused_kv_v_buffers = []
         if not self.uses_shared_context_projection:
             return
-        if global_server_args_dict["enable_draft_forward_batch_invariant"]:
+        if dflash_batch_invariant():
             # A round takes the stacked write only when no prefill shares it
             # (decode_only), and that write rounds K once where the per-layer write
             # rounds it after the norm and again after the rotation. Left on, a
@@ -1184,9 +1171,8 @@ class DFlash(BaseDrafter):
             # its round. Every round takes the per-layer write instead, whose K|V
             # projection DFlashAttention planned at construction.
             logger.info(
-                "DFLASH fused KV materialization disabled: "
-                "--enable-draft-forward-batch-invariant writes every round's context "
-                "through the per-layer path."
+                "Bitwise DFLASH disables fused KV materialization to keep "
+                "context writes consistent across rounds."
             )
             return
         if self._draft_cache_page_sharded():
