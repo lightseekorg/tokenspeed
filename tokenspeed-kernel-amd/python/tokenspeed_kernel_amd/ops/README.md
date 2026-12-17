@@ -5229,3 +5229,17 @@ Token counts remain runtime values. Expert and route offsets are widened
 before multiplication. Invalid routes produce zero, and duplicate experts
 keep independent slots. The caller owns all intermediates; these kernels
 retain no persistent allocation or external-library state.
+
+### MiniMax packed index scoring
+
+`gluon_msa_nvfp4_decode_scores_gfx950` scores paged NVFP4 index keys against
+BF16 queries. A row holds E2M1 pairs followed by one E4M3 scale per 16 channels.
+The kernel converts pairs with the native gfx950 instruction, rounds each
+scaled key once to BF16, and computes FP32 block maxima with MFMA. It reads
+128-token pages through the supplied table and masks each speculative query
+by its own causal length. Forced leading and recent blocks retain +inf.
+
+The caller initializes FP32 score storage to -inf before each step. Runtime
+sequence lengths determine work inside a fixed partition grid; the kernel
+allocates no cache or workspace and retains no device tensors. Page, request,
+and score offsets use 64-bit arithmetic before multiplication.

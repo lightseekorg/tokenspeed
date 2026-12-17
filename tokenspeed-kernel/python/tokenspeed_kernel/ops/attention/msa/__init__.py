@@ -99,6 +99,76 @@ LSE_LN = math.log2(math.e)
 # ===-----------------------------------------------------------------------===#
 
 
+def msa_decode_scores(
+    index_q: torch.Tensor,
+    index_k_cache: torch.Tensor,
+    scores: torch.Tensor,
+    block_table: torch.Tensor,
+    seq_lens: torch.Tensor,
+    *,
+    decode_query_len: int,
+    scale: float,
+    init_blocks: int,
+    local_blocks: int,
+    solution: str | None = None,
+    override: str | None = None,
+) -> None:
+    """Score packed MSA index pages into caller-owned FP32 storage.
+
+    ``index_q`` contains BF16 [requests * query_width, heads, 128] rows.
+    ``index_k_cache`` contains uint8 [pages, 128, 72] NVFP4 rows, with
+    payload bytes followed by inline E4M3 scales. ``block_table`` maps
+    each request's logical blocks to physical pages; ``seq_lens`` holds
+    the visible token counts including this step's queries.
+
+    ``scores`` is [query_rows, heads, block_columns], initialized to -inf
+    by the caller before each step. Visible causal blocks receive their
+    maximum scaled query/key dot product; the first ``init_blocks`` and
+    most recent ``local_blocks`` receive +inf. Other entries retain -inf.
+    ``decode_query_len`` is the uniform query width, including speculative
+    tokens. ``scale`` multiplies each dot product. No storage is allocated.
+    ``solution`` and ``override`` optionally select a registered provider.
+    """
+    signature = _attention_format_signature(
+        index_q=index_q, index_k_cache=index_k_cache
+    )
+    kernel = select_kernel(
+        "attention",
+        "msa_decode_scores",
+        signature,
+        traits={"index_head_dim": index_q.shape[-1]},
+        solution=solution,
+        override=override,
+    )
+    shape = dict(
+        batch_size=seq_lens.numel(),
+        num_q_heads=index_q.shape[1],
+        max_seqlen_q=decode_query_len,
+        max_pages_per_seq=block_table.shape[1],
+    )
+    ShapeCapture.get().record(
+        "attention", "msa_decode_scores", kernel.name, index_q.dtype, shape
+    )
+    with kernel_scope(
+        "attention",
+        "msa_decode_scores",
+        index_q.dtype,
+        kernel_name=kernel.name,
+        **shape,
+    ):
+        kernel(
+            index_q,
+            index_k_cache,
+            scores,
+            block_table,
+            seq_lens,
+            decode_query_len=decode_query_len,
+            scale=scale,
+            init_blocks=init_blocks,
+            local_blocks=local_blocks,
+        )
+
+
 def msa_decode_with_kvcache(
     q: torch.Tensor,
     index_q: torch.Tensor,
@@ -396,10 +466,12 @@ def msa_extend_with_kvcache(
 import tokenspeed_kernel.ops.attention.msa.cute_dsl  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.msa.cuda  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.msa.triton  # noqa: E402,F401
+import tokenspeed_kernel.ops.attention.msa.gluon  # noqa: E402,F401
 
 # isort: on
 
 __all__ = [
+    "msa_decode_scores",
     "msa_decode_with_kvcache",
     "msa_extend_with_kvcache",
 ]

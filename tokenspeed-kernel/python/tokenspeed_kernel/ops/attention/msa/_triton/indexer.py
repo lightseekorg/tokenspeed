@@ -489,7 +489,21 @@ def minimax_indexer(
             assert score_out.size() == (tokens, num_heads, max_blocks)
             scores = score_out
 
-        if _cutedsl_decode_score is not None and _cutedsl_decode_score_supported(
+        if fp4:
+            from tokenspeed_kernel.ops.attention.msa import msa_decode_scores
+
+            msa_decode_scores(
+                index_q,
+                cache_pages,
+                scores,
+                block_table[:, :max_blocks],
+                seq_lens,
+                decode_query_len=decode_query_len,
+                scale=float(scale),
+                init_blocks=int(init_blocks),
+                local_blocks=int(local_blocks),
+            )
+        elif _cutedsl_decode_score is not None and _cutedsl_decode_score_supported(
             index_q, cache_pages, decode_query_len, max_blocks
         ):
             _cutedsl_decode_score(

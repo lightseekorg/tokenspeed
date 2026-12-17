@@ -17,6 +17,7 @@ import torch
 from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.ops.attention.msa._triton.indexer import (
     SPARSE_BLOCK_SIZE,
+    _decode_block_score_kernel,
     minimax_indexer,
 )
 from tokenspeed_kernel.platform import CapabilityRequirement, current_platform
@@ -819,4 +820,73 @@ def triton_minimax_msa_extend_with_kvcache(
         max_query_len=max_seqlen_q,
         k_scale=k_scale,
         v_scale=v_scale,
+    )
+
+
+@register_kernel(
+    "attention",
+    "msa_decode_scores",
+    name="triton_msa_nvfp4_decode_scores",
+    solution="triton",
+    capability=CapabilityRequirement(vendors=frozenset({"amd", "nvidia"})),
+    signatures=frozenset(
+        {
+            format_signature(
+                index_q=dense_tensor_format(torch.bfloat16),
+                index_k_cache=tensor_format(
+                    "nvfp4", torch.uint8, scale=NVFP4_BLOCK_SCALE
+                ),
+            )
+        }
+    ),
+    traits={"index_head_dim": frozenset({128})},
+    priority=Priority.PORTABLE,
+)
+def triton_msa_nvfp4_decode_scores(
+    index_q: torch.Tensor,
+    index_k_cache: torch.Tensor,
+    scores: torch.Tensor,
+    block_table: torch.Tensor,
+    seq_lens: torch.Tensor,
+    *,
+    decode_query_len: int,
+    scale: float,
+    init_blocks: int,
+    local_blocks: int,
+) -> None:
+    """Portable packed-key scorer with BF16 dot products."""
+    _, num_heads, head_dim = index_q.shape
+    cache_pages = index_k_cache
+    max_blocks = scores.shape[-1]
+    num_chunks = 64
+    block_q = triton.next_power_of_2(decode_query_len)
+    _decode_block_score_kernel[(seq_lens.numel(), num_chunks)](
+        index_q,
+        cache_pages,
+        scores,
+        block_table,
+        seq_lens,
+        num_index_heads=num_heads,
+        scale=float(scale),
+        init_blocks=int(init_blocks),
+        local_blocks=int(local_blocks),
+        decode_query_len=decode_query_len,
+        max_blocks=max_blocks,
+        num_chunks=num_chunks,
+        stride_q_n=index_q.stride(0),
+        stride_q_h=index_q.stride(1),
+        stride_q_d=index_q.stride(2),
+        stride_k_page=cache_pages.stride(0),
+        stride_k_pos=cache_pages.stride(1),
+        stride_k_d=cache_pages.stride(2),
+        stride_s_n=scores.stride(0),
+        stride_s_h=scores.stride(1),
+        stride_s_b=scores.stride(2),
+        stride_bt_b=block_table.stride(0),
+        head_dim=head_dim,
+        FP4=True,
+        BLOCK_Q=block_q,
+        BLOCK_K=SPARSE_BLOCK_SIZE,
+        num_warps=4,
+        num_stages=2,
     )

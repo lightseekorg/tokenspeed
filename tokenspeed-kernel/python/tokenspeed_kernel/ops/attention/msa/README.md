@@ -26,3 +26,18 @@ and the existing NVIDIA leaves remain available.
 Kernel tests cover byte-exact BF16/FP8 conversion, offsets beyond 2 GiB,
 prefill selection, decode widths one and four, multiple index heads, graph
 replay, and changing batch sizes without compilation.
+
+## AMD decode scoring
+
+The packed-cache decode path selects `msa_decode_scores` through the kernel
+registry. On gfx950 the Gluon provider loads packed E2M1 pairs and inline
+E4M3 scales, converts pairs with the native FP4 conversion instruction, and
+rounds the scaled keys once to BF16 before MFMA. It preserves the portable
+scorer's FP32 scores, causal masking, and forced leading/recent blocks.
+This uses BF16 matrix arithmetic; packed index storage does not imply FP4
+expert computation or FP4 matrix multiplication.
+
+The fixed grid partitions each request's visible blocks across 256 programs.
+Live sequence lengths stay on the GPU, and all scratch/output storage remains
+caller-owned. Prefill retains the portable scorer. The kernel registry also
+provides the portable decode scorer for explicit comparisons.
