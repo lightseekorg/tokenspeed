@@ -703,7 +703,9 @@ def test_gfx1250_small_route_fp8_quantize_matches_standalone(
 
 
 @pytest.mark.parametrize("scaled", [False, True], ids=["unscaled", "scaled"])
-@pytest.mark.parametrize("num_tokens", [64, 288, 3072])
+@pytest.mark.parametrize(
+    "num_tokens", [64, 95, 96, 129, 192, 257, 288, 289, 1536, 2048, 3072]
+)
 def test_gfx1250_fp8_route_casts_in_the_routing_launch(
     monkeypatch: pytest.MonkeyPatch, num_tokens: int, scaled: bool
 ) -> None:
@@ -820,3 +822,99 @@ def test_kimi_k3_tp_situ_reuse_down_tiles_gfx1250(
                 torch.cuda.synchronize()
                 assert torch.equal(result.view(torch.uint8), ref.view(torch.uint8))
                 assert torch.all(lane[:, 3584:] == 7)
+
+
+@pytest.mark.parametrize("tokens", [1536, 2048, 3072])
+def test_gfx1250_situ_prefill_live_rows_replay(tokens: int) -> None:
+    generator = torch.Generator(device="cuda").manual_seed(617 + tokens)
+    module, raw = _make_mxfp4_module(
+        num_experts=896,
+        hidden_size=3584,
+        intermediate_size=384,
+        top_k=16,
+        generator=generator,
+    )
+    del raw
+    plan = _make_plan()
+    kernel_moe_process_weights(plan, module)
+    assert plan["supports_live_prefix"]
+    full = 0.1 * torch.randn(
+        tokens, 3584, dtype=torch.bfloat16, device="cuda", generator=generator
+    )
+    x = full.clone()
+    logits = torch.rand(tokens, 896, device="cuda", generator=generator)
+    scores, indices = logits.topk(16, dim=1)
+    ids = indices.int()
+    weights = scores.softmax(dim=1)
+    sentinel = torch.iinfo(torch.int32).max
+    count = torch.full((1,), sentinel, device="cuda", dtype=torch.int32)
+    # The routed result shares a row with the shared expert's output.
+    lane = torch.full((tokens, 10752), 7, device="cuda", dtype=torch.bfloat16)
+    routed = lane[:, :3584]
+
+    def apply(live_rows=None, out=None):
+        return kernel_moe_apply(
+            plan,
+            x,
+            module,
+            logits,
+            topk_weights=weights,
+            topk_ids=ids,
+            live_rows=live_rows,
+            out=out,
+            routing_staged=False,
+        )
+
+    dense = apply().clone()
+    assert torch.isfinite(dense).all() and torch.count_nonzero(dense) > 0
+    for _ in range(3):
+        apply(count, routed)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        result = apply(count, routed)
+    assert result.data_ptr() == routed.data_ptr()
+    for rows in (
+        tokens,
+        tokens - 1,
+        tokens // 2 + 1,
+        65,
+        64,
+        63,
+        9,
+        8,
+        7,
+        1,
+        0,
+        sentinel,
+    ):
+        live = min(tokens, rows)
+        x.copy_(full)
+        x[live:].zero_()
+        expected = apply().clone()
+        routed.fill_(7)
+        count.fill_(rows)
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(result.view(torch.uint8), expected.view(torch.uint8))
+        assert torch.equal(
+            result[:live].view(torch.uint8), dense[:live].view(torch.uint8)
+        )
+        assert not torch.count_nonzero(result[live:].view(torch.uint8))
+        assert torch.all(lane[:, 3584:] == 7)
+
+
+def test_gfx1250_situ_live_reduction_span() -> None:
+    # Exercise a large row stride without allocating the backing storage.
+    def check(stride: int) -> None:
+        view = torch.empty_strided(
+            (2, 3584), (stride, 1), dtype=torch.bfloat16, device="meta"
+        )
+        fused._check_live_reduction_span(view)
+
+    check(10752)
+    check(2**30 - 3584)
+    with pytest.raises(ValueError, match="32-bit buffer offsets"):
+        check(2**30 - 3584 + 1)
+    with pytest.raises(ValueError, match="32-bit buffer offsets"):
+        check(2**31)

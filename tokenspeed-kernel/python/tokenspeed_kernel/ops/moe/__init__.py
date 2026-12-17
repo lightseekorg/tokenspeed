@@ -2870,6 +2870,7 @@ def moe_plan(
         "input_dtype": input_dtype,
         "features": features,
         "supports_valid_token_mask": "valid_token_mask" in apply_spec.features,
+        "supports_live_prefix": "live_prefix" in apply_spec.features,
         "decode_low_latency_rows": (
             kernel.impl._tokenspeed_decode_low_latency_rows
             if "decode_low_latency" in apply_spec.features
@@ -3142,6 +3143,7 @@ def moe_apply(
     defer_topk_reduce: bool = False,
     *,
     routing_staged: bool,
+    live_rows: torch.Tensor | None = None,
 ):
     """Apply a planned MoE kernel.
 
@@ -3182,6 +3184,9 @@ def moe_apply(
         shared_out: Optional destination for the shared-expert down projection
             with shape [tokens, output_size]. Must be provided together with
             ``shared_input`` and ``shared_weight``.
+        live_rows: Optional int32 device count for zero-padded prefill tokens.
+            Rows past the count must have zero outputs. A count at or above
+            the batch size denotes a full replay.
         valid_token_mask: Optional boolean live-row mask. The selected kernel
             must declare this feature; shape/device mismatches are rejected.
         x_quantized: Optional ``x`` already quantized in the kernel's
@@ -3263,6 +3268,20 @@ def moe_apply(
     output_kwargs = {"deferred_out": deferred_out} if deferred_out is not None else {}
     if valid_token_mask is not None:
         output_kwargs["valid_token_mask"] = valid_token_mask
+    if live_rows is not None:
+        if not plan.get("supports_live_prefix") or valid_token_mask is not None:
+            raise ValueError("MoE live prefix requires a compatible unmasked plan")
+        if (
+            live_rows.dtype != torch.int32
+            or live_rows.numel() != 1
+            or live_rows.device != data.device
+            or not do_finalize
+            or defer_topk_reduce
+        ):
+            raise ValueError(
+                "MoE live prefix requires a device int32 and finalized rows"
+            )
+        output_kwargs["live_rows"] = live_rows
     if out is not None:
         output_kwargs["out"] = out
     if defer_topk_reduce:

@@ -2663,6 +2663,7 @@ def _precomputed_topk_route_large_count_gfx1250_kernel(
     QUANT_BLOCK_K: gl.constexpr = 512,
     QUANT_FP8: gl.constexpr = False,
     fp8_scale_ptr=None,
+    live_rows=None,
 ):
     """Count each ``CH``-gate chunk's routes per expert into one table row.
 
@@ -2720,6 +2721,9 @@ def _precomputed_topk_route_large_count_gfx1250_kernel(
     gate = pid * CH + gl.arange(0, CH, layout=gate_layout)
     gate_mask = gate < G
     ids = gl.load(topk_ids_ptr + gate, mask=gate_mask, other=E)
+    if live_rows is not None:
+        # Start reading the IDs without waiting for the device count.
+        gate_mask = gate_mask & ((gate // 16) < gl.load(live_rows))
     key = gl.where((ids >= 0) & (ids < E), ids, E)
     counts_smem = gl.allocate_shared_memory(
         gl.int32,
@@ -2800,6 +2804,7 @@ def _precomputed_topk_route_large_place_gfx1250_kernel(
     OUTPUT_DTYPE: gl.constexpr,
     NUM_WARPS: gl.constexpr,
     stride_bo: gl.constexpr,
+    live_rows=None,
 ):
     """Place every gate at its expert-sorted row and write the slice metadata.
 
@@ -2840,6 +2845,11 @@ def _precomputed_topk_route_large_place_gfx1250_kernel(
         # Consecutive segments on one XCD write neighbouring rows of each
         # expert, so the scattered stores fill whole lines of one L2.
         start = _xcd_swizzle(pid, n_place, XCD_SWIZZLE) * SEG
+        valid_gates = G
+        if live_rows is not None:
+            valid_gates = TOPK * gl.maximum(
+                0, gl.minimum(G // TOPK, gl.load(live_rows))
+            )
         chunk = start // CH
         chunk_offset = gl.load(
             chunk_counts_ptr + chunk * (E + 1) + expert, mask=expert <= E, other=0
@@ -2865,6 +2875,12 @@ def _precomputed_topk_route_large_place_gfx1250_kernel(
                     gl.load(topk_weights_ptr + row, mask=row < G, other=0.0)
                 )
 
+        # Each program's rows are ordered. Trailing filler IDs cannot
+        # contribute to the rank of an earlier valid row. Do not use
+        # those IDs for metadata or allow stores outside the live prefix.
+        if live_rows is not None:
+            if start >= valid_gates:
+                return
         # Each expert's first row for this program: its slice start, the rows
         # of earlier chunks, then those of earlier gates in this chunk.
         base_smem = gl.allocate_shared_memory(
@@ -2894,11 +2910,11 @@ def _precomputed_topk_route_large_place_gfx1250_kernel(
                 gl.full([PCH], 1, gl.int32, layout=row_layout),
                 row_key,
                 axis=0,
-                mask=start + step * PCH + local_row < G,
+                mask=start + step * PCH + local_row < valid_gates,
             )
         for step in range(STEPS):
             row = start + step * PCH + local_row
-            row_mask = row < G
+            row_mask = row < valid_gates
             row_key = key_smem.index(step).load(row_layout)
             position = position_smem.index(step).load(row_layout)
             valid = row_key < E
@@ -2980,6 +2996,7 @@ def _precomputed_topk_route_large_m_gfx1250(
     ) = None,
     gate_scale: bool = True,
     gather: bool = True,
+    live_rows: torch.Tensor | None = None,
 ) -> tuple[
     RaggedTensorMetadata,
     torch.Tensor | None,
@@ -3086,6 +3103,7 @@ def _precomputed_topk_route_large_m_gfx1250(
         E=num_experts,
         EP=expert_pad,
         CH=_LARGE_ROUTE_CHUNK,
+        live_rows=live_rows,
         NUM_WARPS=_LARGE_ROUTE_NUM_WARPS,
         M=tokens,
         num_warps=_LARGE_ROUTE_NUM_WARPS,
@@ -3122,6 +3140,7 @@ def _precomputed_topk_route_large_m_gfx1250(
         gate_scale,
         G=gates,
         MAX_BLOCKS=max_blocks,
+        live_rows=live_rows,
         stride_bs=block_schedule.stride(0),
         E=num_experts,
         TOPK=topk,
@@ -3186,6 +3205,7 @@ def _weighted_topk_reduce_gfx1250_kernel(
     HAS_TOPK_IDS: gl.constexpr,
     TOPK: gl.constexpr,
     BLOCK_N: gl.constexpr,
+    live_rows=None,
 ):
     pid = gl.program_id(0)
     num_pid_n = gl.cdiv(N, BLOCK_N)
@@ -3195,6 +3215,18 @@ def _weighted_topk_reduce_gfx1250_kernel(
     offsets_n = pid_n * BLOCK_N + gl.arange(0, BLOCK_N, layout=layout)
     mask = (pid_m < M) & (offsets_n < N)
     accumulator = gl.zeros([BLOCK_N], gl.float32, layout=layout)
+    if live_rows is not None:
+        if pid_m >= gl.load(live_rows):
+            # No expert produced slot rows for this token.
+            gl.amd.cdna5.buffer_store(
+                accumulator.to(output_ptr.dtype.element_ty),
+                output_ptr,
+                (
+                    pid_m.to(gl.int64) * stride_om + offsets_n.to(gl.int64) * stride_on
+                ).to(gl.int32),
+                mask=mask,
+            )
+            return
     for slot in gl.static_range(TOPK):
         route_valid = _topk_route_is_valid_gfx1250(
             topk_ids_ptr,
@@ -3237,16 +3269,26 @@ def _weighted_topk_reduce_gfx1250(
     num_experts: int | None = None,
     out: torch.Tensor | None,
     out_dtype: torch.dtype,
+    live_rows: torch.Tensor | None = None,
 ) -> torch.Tensor:
     return _launch_weighted_topk_reduce_gfx1250(
         flat,
         topk_weights,
-        block_n=256,
+        block_n=128 if live_rows is not None else 256,
         topk_ids=topk_ids,
         num_experts=num_experts,
         out=out,
         out_dtype=out_dtype,
+        live_rows=live_rows,
     )
+
+
+def _check_live_reduction_span(matrix: torch.Tensor) -> None:
+    # The reduction narrows element offsets for buffer loads and stores.
+    # Bound the byte span as well, including any gaps in the caller's output.
+    span = (matrix.shape[0] - 1) * matrix.stride(0) + matrix.shape[1]
+    if span * matrix.element_size() > 2**31:
+        raise ValueError("live-row reduction exceeds 32-bit buffer offsets")
 
 
 def _launch_weighted_topk_reduce_gfx1250(
@@ -3258,6 +3300,7 @@ def _launch_weighted_topk_reduce_gfx1250(
     num_experts: int | None = None,
     out: torch.Tensor | None,
     out_dtype: torch.dtype,
+    live_rows: torch.Tensor | None = None,
 ) -> torch.Tensor:
     if flat.ndim != 2 or topk_weights.ndim != 2:
         raise ValueError("weighted top-k reduction requires rank-2 inputs")
@@ -3302,6 +3345,9 @@ def _launch_weighted_topk_reduce_gfx1250(
             "requested shape, dtype, and device"
         )
 
+    if live_rows is not None:
+        _check_live_reduction_span(flat)
+        _check_live_reduction_span(out)
     grid = tokens * triton.cdiv(flat.shape[1], block_n)
     _weighted_topk_reduce_gfx1250_kernel[(grid,)](
         flat,
@@ -3322,6 +3368,7 @@ def _launch_weighted_topk_reduce_gfx1250(
         HAS_TOPK_IDS=topk_ids is not None,
         TOPK=topk,
         BLOCK_N=block_n,
+        live_rows=live_rows,
         num_warps=1,
     )
     return out
@@ -3429,6 +3476,7 @@ def _precomputed_topk_route_fp8(
     act_scale: torch.Tensor | None,
     gate_scale: bool = True,
     gather: bool = True,
+    live_rows: torch.Tensor | None = None,
 ):
     """Route and cast the MoE input to FP8 E4M3 divided by ``act_scale``.
 
@@ -3454,12 +3502,15 @@ def _precomputed_topk_route_fp8(
             )
         if (
             _uses_small_route(topk_ids, num_experts)
+            and live_rows is None
             and topk_ids.numel() <= max_small_gates
         ):
             route_fn = _precomputed_topk_route_small_m_gfx1250
         elif _uses_staged_route(topk_ids, num_experts):
             route_fn = _precomputed_topk_route_large_m_gfx1250
             route_kwargs = dict(gate_scale=gate_scale, gather=gather)
+            if live_rows is not None:
+                route_kwargs["live_rows"] = live_rows
         else:
             route_fn = None
         if route_fn is not None:
@@ -3873,6 +3924,7 @@ def gluon_mxfp_precomputed_mxfp4_fused_moe(
     block_m: int | None = None,
     out: torch.Tensor | None = None,
     partial_tdm: bool = False,
+    live_rows: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Dispatch + combine for gfx1250 MXFP4-weight MoE with precomputed top-k.
 
@@ -3907,6 +3959,8 @@ def gluon_mxfp_precomputed_mxfp4_fused_moe(
         out: Optional destination tensor for the finalized expert output.
         partial_tdm: Fuse each projection's operand loads into one TDM
             operation issued by half the warps.
+        live_rows: Optional device count of the prefix to route in a padded
+            FP8 prefill. The caller guarantees zero outputs for the suffix.
 
     Returns:
         Tensor shaped ``(n_tokens, hidden_size)``.
@@ -3930,6 +3984,30 @@ def gluon_mxfp_precomputed_mxfp4_fused_moe(
     num_experts = int(w13_raw.shape[0])
     if num_experts <= 0:
         raise ValueError(f"num_experts must be positive, got {num_experts}")
+    if live_rows is not None and (
+        decode
+        or activation_dtype != "fp8"
+        or activation != "situ"
+        or num_experts != 896
+        or topk_ids.shape != (hidden_states.shape[0], 16)
+        or hidden_states.shape[0] not in (1536, 2048, 3072)
+        or hidden_states.shape[1] != 3584
+        or hidden_states.dtype != torch.bfloat16
+        or hidden_states.stride(1) != 1
+        or w13_bias is not None
+        or w2_bias is not None
+        or live_rows.device != hidden_states.device
+        or live_rows.dtype != torch.int32
+        or live_rows.numel() != 1
+        or not _uses_staged_route(topk_ids, num_experts)
+        or not (
+            getattr(w13_weight, "act_scale", None) is None
+            or isinstance(w13_weight.act_scale, torch.Tensor)
+        )
+    ):
+        raise ValueError(
+            "live rows require a device int32 count and staged SiTU prefill"
+        )
     # Set by kplane_mxfp4_weight_gfx1250 on gate/up weights stored in K planes.
     w13_plane_bytes = int(getattr(w13_raw, "kplane_bytes", 0))
 
@@ -4104,6 +4182,7 @@ def gluon_mxfp_precomputed_mxfp4_fused_moe(
                 getattr(w13_weight, "act_scale", None),
                 gate_scale=False,
                 gather=not gather_shift,
+                live_rows=live_rows,
             )
         )
     if activation_dtype == "mxfp4":
@@ -4230,6 +4309,7 @@ def gluon_mxfp_precomputed_mxfp4_fused_moe(
         # C1/C16 prefill substantially slower than the last accepted gate.
         out=out,
         out_dtype=out_dtype,
+        live_rows=live_rows,
     )
 
 

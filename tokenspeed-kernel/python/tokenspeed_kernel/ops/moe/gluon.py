@@ -2817,6 +2817,7 @@ if platform.is_amd:
         "moe",
         "apply",
         name="gluon_mxfp4_a8w4_situ_gfx1250_precomputed_moe_apply",
+        features={"live_prefix"},
         solution="gluon",
         weight_preprocessor=gluon_mxfp4_gfx1250_situ_moe_weights,
         capability=CapabilityRequirement(
@@ -2855,6 +2856,7 @@ if platform.is_amd:
         shared_weight: torch.Tensor | None = None,
         shared_out: torch.Tensor | None = None,
         out: torch.Tensor | None = None,
+        live_rows: torch.Tensor | None = None,
     ):
         del plan, router_logits, num_tokens_global, max_num_tokens_per_gpu
         del enable_pdl
@@ -2915,6 +2917,7 @@ if platform.is_amd:
             situ_linear_beta=float(situ_linear_beta),
             decode=decode,
             out=out,
+            live_rows=live_rows,
         )
 
     @register_kernel(

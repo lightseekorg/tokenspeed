@@ -3447,6 +3447,7 @@ class KimiLinearMoE(nn.Module):
         out: torch.Tensor | None = None,
         *,
         defer_topk_reduce: bool,
+        live_rows: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Run the selected SiTU MoE (kernel-routing or precomputed-TopK)."""
         plan = self.execution_plan
@@ -3472,6 +3473,7 @@ class KimiLinearMoE(nn.Module):
             out=out,
             defer_topk_reduce=defer_topk_reduce,
             routing_staged=False,
+            **({"live_rows": live_rows} if live_rows is not None else {}),
         )
         # The kernel returns this rank's partial; the caller owns its reduction.
         return routed
@@ -3916,6 +3918,21 @@ class KimiLinearMoE(nn.Module):
             and self.mapping.moe.ep_size == 1
             and self.mapping.attn.tp_group == self.mapping.moe.tp_ep_group
         )
+        # Only the replicated TP path keeps the graph's original live prefix.
+        live_rows = None
+        if (
+            rows_replicated
+            and precompute_topk
+            and not defer_topk_reduce
+            and self.mapping.world_size == 8
+            and self.mapping.attn.dp_size == 1
+            and self.num_physical_experts == self.num_experts == 896
+            and self.top_k == 16
+            and self.routed_hidden == 3584
+            and hidden_states.shape[0] in (1536, 2048, 3072)
+            and self.experts.plan.get("supports_live_prefix", False)
+        ):
+            live_rows = capture_live_rows()
         routed_inputs = (
             self._routed_latent_inputs(hidden_states, shared_out, precompute_topk)
             if rows_replicated
@@ -3931,6 +3948,7 @@ class KimiLinearMoE(nn.Module):
                 do_finalize=True,
                 out=experts_out,
                 defer_topk_reduce=defer_topk_reduce,
+                live_rows=live_rows,
             )
             return routed, shared_partial
         fused_inputs = self._latent_input_projections(
@@ -4057,6 +4075,7 @@ class KimiLinearMoE(nn.Module):
                 do_finalize=True,
                 out=experts_out,
                 defer_topk_reduce=defer_topk_reduce,
+                live_rows=live_rows,
             )
         return routed, shared_partial
 

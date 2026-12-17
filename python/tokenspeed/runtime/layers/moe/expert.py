@@ -961,6 +961,7 @@ class MoELayer(torch.nn.Module):
         defer_topk_reduce: bool = False,
         *,
         routing_staged: bool,
+        live_rows: torch.Tensor | None = None,
     ):
         """Run the planned MoE kernel over this layer's weights.
 
@@ -998,6 +999,7 @@ class MoELayer(torch.nn.Module):
                 such as MegaMoE's EPLB tables and live-row mask.
             deferred_out: Optional caller-owned route destination for
                 ``do_finalize=False``; requires ``supports_deferred_out``.
+            live_rows: Device count of the real prefix of a padded graph replay.
             valid_token_mask: Optional live-row mask for a kernel that declares
                 ``valid_token_mask`` support. It is never silently discarded.
             out: Optional caller-owned destination for the finalized rows;
@@ -1065,6 +1067,7 @@ class MoELayer(torch.nn.Module):
                 routing_prepared=routing_prepared,
                 deferred_out=deferred_out,
                 valid_token_mask=valid_token_mask,
+                **({"live_rows": live_rows} if live_rows is not None else {}),
                 out=out,
                 defer_topk_reduce=defer_topk_reduce,
                 routing_staged=routing_staged,
@@ -1094,6 +1097,7 @@ class MoELayer(torch.nn.Module):
             routing_prepared=routing_prepared,
             deferred_out=deferred_out,
             valid_token_mask=valid_token_mask,
+            **({"live_rows": live_rows} if live_rows is not None else {}),
             out=out,
             defer_topk_reduce=defer_topk_reduce,
             routing_staged=routing_staged,
