@@ -1154,6 +1154,119 @@ def test_hy4_gateway_format_aligns_with_resolved_markers_or_rejects_mismatch(tmp
         with pytest.raises(ServeConfigError, match="conflicting HY4 reasoning markers"):
             _smg_parser_args(gw_rc_conflict)
 
+    # A mixed-vocab checkpoint with ONLY a bare-<think> chat_template.json (no
+    # chat_template.jinja or tokenizer_config.json) rejects --tool-call-parser qwen3
+    # without an explicit --chat-template because AutoTokenizer on the engine never
+    # reads chat_template.json and would fall back to <think:opensource>.
+    only_legacy_bare_dir = tmp_path / "Hy4-only-legacy-bare"
+    only_legacy_bare_dir.mkdir()
+    (only_legacy_bare_dir / "config.json").write_text(
+        (model_dir / "config.json").read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    (only_legacy_bare_dir / "tokenizer.json").write_text(
+        (model_dir / "tokenizer.json").read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    (only_legacy_bare_dir / "chat_template.json").write_text(
+        json.dumps({"chat_template": "{{ '<think>' }}"}), encoding="utf-8"
+    )
+    _, gw_only_legacy_bare = _args_with_default_model_parsers(
+        ["--model", str(only_legacy_bare_dir)],
+        ["--model", str(only_legacy_bare_dir), "--tool-call-parser", "qwen3"],
+    )
+    with pytest.raises(ServeConfigError, match="engine"):
+        _smg_parser_args(gw_only_legacy_bare)
+
+    # SMG's ReasoningEffort toggle (think_begin_token + no_think + reasoning_effort)
+    # drops a toggle-free legacy template, while retaining a matching toggle.
+    re_toggle_dir = tmp_path / "Hy4-re-toggle"
+    re_toggle_dir.mkdir()
+    (re_toggle_dir / "config.json").write_text(
+        (model_dir / "config.json").read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    (re_toggle_dir / "tokenizer.json").write_text(
+        (model_dir / "tokenizer.json").read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    hy4_re_primary = (
+        "{% set think_begin_token = '<think:opensource>' %}"
+        "{% if reasoning_effort == 'no_think' %}<think:opensource></think:opensource>"
+        "{% else %}{{ think_begin_token }}{% endif %}"
+    )
+    (re_toggle_dir / "tokenizer_config.json").write_text(
+        json.dumps({"chat_template": hy4_re_primary}), encoding="utf-8"
+    )
+    (re_toggle_dir / "chat_template.json").write_text(
+        json.dumps({"chat_template": "{{ '<think>' }}"}), encoding="utf-8"
+    )
+    _, gw_re_toggle = _args_with_default_model_parsers(
+        ["--model", str(re_toggle_dir)], ["--model", str(re_toggle_dir)]
+    )
+    assert _smg_parser_args(gw_re_toggle)[-4:] == [
+        "--reasoning-parser",
+        "hy4",
+        "--tool-call-parser",
+        "hy4",
+    ]
+
+    # {% generation %} tags, interpolated HYTK under add_generation_prompt, inline
+    # conditional expressions, and tri-state thinking_mode variants that SMG retains
+    # are all caught by the conflict check, and tool_use's raw_tool_call_arguments
+    # governs retention when both default and tool_use exist.
+    for tok_cfg_val, retained_bare_legacy in (
+        (
+            "{% set HYTK = ':opensource' %}{% if add_generation_prompt %}<think{{ HYTK }}>{% endif %}",
+            "{% set HYTK = '' %}{% if add_generation_prompt %}<think{{ HYTK }}>{% endif %}",
+        ),
+        (
+            "{{ '<think:opensource>' }}",
+            "{% generation %}{{ '<think>' if add_generation_prompt else '' }}{% endgeneration %}",
+        ),
+        (
+            "{% if thinking_mode == 'enabled' %}<think:opensource>{% endif %}",
+            "{% if thinking_mode == 'enabled' or thinking_mode == 'thinking' %}<think>{% endif %}",
+        ),
+        (
+            [
+                {"name": "default", "template": "{{ '<think:opensource>' }}"},
+                {
+                    "name": "tool_use",
+                    "template": "{% for m in messages %}{% if m.tool_calls %}{{ 'A=' + m.tool_calls[0].function.arguments }}{% endif %}{% endfor %}{{ '<think:opensource><tool_calls:opensource>' }}",
+                },
+            ],
+            "{% for m in messages %}{% if m.tool_calls %}{{ 'A=' + m.tool_calls[0].function.arguments }}{% endif %}{% endfor %}{{ '<think>' }}",
+        ),
+    ):
+        retained_dir = (
+            tmp_path
+            / f"retained-{abs(hash((json.dumps(tok_cfg_val), retained_bare_legacy)))}"
+        )
+        retained_dir.mkdir()
+        (retained_dir / "config.json").write_text(
+            (model_dir / "config.json").read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        (retained_dir / "tokenizer.json").write_text(
+            (model_dir / "tokenizer.json").read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        (retained_dir / "tokenizer_config.json").write_text(
+            json.dumps({"chat_template": tok_cfg_val}), encoding="utf-8"
+        )
+        (retained_dir / "chat_template.json").write_text(
+            json.dumps({"chat_template": retained_bare_legacy}), encoding="utf-8"
+        )
+        _, gw_retained = _args_with_default_model_parsers(
+            ["--model", str(retained_dir)], ["--model", str(retained_dir)]
+        )
+        with pytest.raises(ServeConfigError, match="conflicting HY4 reasoning markers"):
+            _smg_parser_args(gw_retained)
+
+    # Probe rendering uses ImmutableSandboxedEnvironment so dunder attribute traversal
+    # cannot execute arbitrary Python objects during compatibility checks.
+    from tokenspeed.cli.serve_smg import _smg_retains_legacy_processor_template
+
+    assert not _smg_retains_legacy_processor_template(
+        "{% if enable_thinking %}<think:opensource>{% endif %}",
+        "{{ ''.__class__.__mro__[1].__subclasses__() }}<think>",
+    )
+
     # Conflicting tokenizer_config.json vs legacy processor chat_template.json
     # templates are rejected in either direction unless an explicit --chat-template
     # override unifies them.

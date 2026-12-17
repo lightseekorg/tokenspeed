@@ -553,6 +553,19 @@ _DEFAULT_THINKING_OFF_RE = re.compile(
     r"set\s+(?:enable_)?thinking\s*=\s*(?:false|(?:enable_)?thinking\s*\|\s*default\(\s*false\s*\))",
     re.IGNORECASE,
 )
+_GENERATION_TAG_RE = re.compile(r"\{%[+-]?\s*(?:end)?generation\s*[+-]?%\}")
+_THINK_LITERAL_RE = re.compile(r"</?think>")
+_THINKING_MODE_ON_PROBES = ("thinking", "enabled", "on", "think", "auto")
+_THINKING_MODE_OFF_PROBES = (
+    "no_thinking",
+    "disabled",
+    "off",
+    "no_think",
+    "fast",
+    "chat",
+    "instant",
+    "non-thinking",
+)
 
 
 def _extract_config_chat_templates(config: dict) -> tuple[str | None, str | None]:
@@ -587,39 +600,172 @@ def _raise_jinja_template_exception(message: str = "") -> str:
     raise RuntimeError(message)
 
 
-def _extract_thinking_mode_words(ast) -> frozenset[str]:
-    import jinja2.nodes
-
-    words: set[str] = set()
-    for node in ast.find_all(jinja2.nodes.Compare):
-        exprs = [node.expr, *(op.expr for op in node.ops)]
-        touches_mode = any(
-            isinstance(e, jinja2.nodes.Name) and e.name == "thinking_mode"
-            for e in exprs
-        )
-        if not touches_mode:
-            continue
-        for e in exprs:
-            if isinstance(e, jinja2.nodes.Const) and isinstance(e.value, str):
-                words.add(e.value)
-            elif isinstance(e, (jinja2.nodes.List, jinja2.nodes.Tuple)):
-                for item in e.items:
-                    if isinstance(item, jinja2.nodes.Const) and isinstance(
-                        item.value, str
-                    ):
-                        words.add(item.value)
-    return frozenset(words)
-
-
 def _passthrough_jinja_filter(value, *_args, **_kwargs):
     return value
 
 
-def _smg_template_prep_state(env, tpl: str) -> tuple:
+def _add_gen_prompt_mode(node) -> str | None:
+    import jinja2.nodes
+
+    if isinstance(node, jinja2.nodes.Name) and node.name == "add_generation_prompt":
+        return "true"
+    if isinstance(node, jinja2.nodes.Not):
+        inner = _add_gen_prompt_mode(node.node)
+        if inner == "true":
+            return "false"
+        if inner == "false":
+            return "true"
+        return None
+    if isinstance(node, jinja2.nodes.Test):
+        inner = _add_gen_prompt_mode(node.node)
+        if inner in ("true", "false"):
+            if node.name in ("true", "defined"):
+                return inner
+            if node.name in ("false", "undefined"):
+                return "false" if inner == "true" else "true"
+    if isinstance(node, jinja2.nodes.Compare) and len(node.ops) == 1:
+        op = node.ops[0]
+        left = _add_gen_prompt_mode(node.expr)
+        if (
+            left in ("true", "false")
+            and isinstance(op.expr, jinja2.nodes.Const)
+            and isinstance(op.expr.value, bool)
+        ):
+            same = (op.op == "eq" and op.expr.value) or (
+                op.op == "ne" and not op.expr.value
+            )
+            if op.op in ("eq", "ne"):
+                return left if same else ("false" if left == "true" else "true")
+    if isinstance(node, jinja2.nodes.And):
+        left = _add_gen_prompt_mode(node.left)
+        right = _add_gen_prompt_mode(node.right)
+        if "false" in (left, right):
+            return None
+        if left in ("true", "maybe") or right in ("true", "maybe"):
+            return "maybe"
+    if isinstance(node, jinja2.nodes.Or):
+        left = _add_gen_prompt_mode(node.left)
+        right = _add_gen_prompt_mode(node.right)
+        if left == "true" or right == "true":
+            return "true"
+        if left == "maybe" or right == "maybe":
+            return "maybe"
+    return None
+
+
+def _detect_ast_prefill_think(ast) -> tuple[bool, bool]:
+    """Match SMG's AST ``ThinkDetector`` for literal ``<think>`` / ``</think>``."""
+    import jinja2.nodes
+
+    saw_think = False
+
+    def _apply_text(text: str, states: set[bool]) -> set[bool]:
+        nonlocal saw_think
+        matches = [m.group(0) for m in _THINK_LITERAL_RE.finditer(text)]
+        if not matches:
+            return states
+        cur = set(states)
+        for tok in matches:
+            if tok == "<think>":
+                saw_think = True
+                cur = {True}
+            else:
+                cur = {False}
+        return cur
+
+    def _walk_output_expr(expr, states: set[bool]) -> set[bool]:
+        if isinstance(expr, jinja2.nodes.TemplateData):
+            return _apply_text(expr.data, states)
+        if isinstance(expr, jinja2.nodes.Const) and isinstance(expr.value, str):
+            return _apply_text(expr.value, states)
+        if isinstance(expr, jinja2.nodes.CondExpr):
+            s1 = _walk_output_expr(expr.expr1, set(states))
+            s2 = (
+                _walk_output_expr(expr.expr2, set(states))
+                if expr.expr2 is not None
+                else set(states)
+            )
+            return s1 | s2
+        if isinstance(expr, (jinja2.nodes.Add, jinja2.nodes.Concat)):
+            cur = states
+            for child in expr.iter_child_nodes():
+                cur = _walk_output_expr(child, cur)
+            return cur
+        if isinstance(expr, jinja2.nodes.Filter):
+            return _walk_output_expr(expr.node, states)
+        return states
+
+    def _walk_in_gen_prompt(stmts, states: set[bool]) -> set[bool]:
+        cur = set(states)
+        for stmt in stmts:
+            if isinstance(stmt, jinja2.nodes.TemplateData):
+                cur = _apply_text(stmt.data, cur)
+            elif isinstance(stmt, jinja2.nodes.Output):
+                for expr in stmt.nodes:
+                    cur = _walk_output_expr(expr, cur)
+            elif isinstance(stmt, jinja2.nodes.If):
+                mode = _add_gen_prompt_mode(stmt.test)
+                if mode == "true":
+                    cur = _walk_in_gen_prompt(stmt.body, cur)
+                elif mode == "false":
+                    cur = _walk_in_gen_prompt(stmt.else_, cur)
+                else:
+                    branch_states = _walk_in_gen_prompt(stmt.body, set(cur))
+                    for elif_node in stmt.elif_:
+                        branch_states |= _walk_in_gen_prompt(elif_node.body, set(cur))
+                    if stmt.else_:
+                        branch_states |= _walk_in_gen_prompt(stmt.else_, set(cur))
+                    else:
+                        branch_states |= set(cur)
+                    cur = branch_states
+            else:
+                for child_list_name in ("body", "else_"):
+                    child_stmts = getattr(stmt, child_list_name, None)
+                    if isinstance(child_stmts, list) and child_stmts:
+                        cur |= _walk_in_gen_prompt(child_stmts, set(cur))
+        return cur
+
+    def _find_gen_prompt_ifs(stmts, states: set[bool]) -> set[bool]:
+        cur = set(states)
+        for stmt in stmts:
+            if isinstance(stmt, jinja2.nodes.If):
+                mode = _add_gen_prompt_mode(stmt.test)
+                if mode == "true":
+                    cur = _walk_in_gen_prompt(stmt.body, cur)
+                    continue
+                if mode == "maybe":
+                    taken = _walk_in_gen_prompt(stmt.body, set(cur))
+                    not_taken = _find_gen_prompt_ifs(stmt.elif_, set(cur))
+                    not_taken = _find_gen_prompt_ifs(stmt.else_, not_taken)
+                    cur = taken | not_taken
+                    continue
+                if mode == "false":
+                    cur = _walk_in_gen_prompt(stmt.else_, cur) if stmt.else_ else cur
+                    continue
+                b_states = _find_gen_prompt_ifs(stmt.body, set(cur))
+                b_states |= _find_gen_prompt_ifs(stmt.elif_, set(cur))
+                if stmt.else_:
+                    b_states |= _find_gen_prompt_ifs(stmt.else_, set(cur))
+                else:
+                    b_states |= set(cur)
+                cur = b_states
+            else:
+                for child_list_name in ("body", "else_"):
+                    child_stmts = getattr(stmt, child_list_name, None)
+                    if isinstance(child_stmts, list) and child_stmts:
+                        cur |= _find_gen_prompt_ifs(child_stmts, set(cur))
+        return cur
+
+    end_states = _find_gen_prompt_ifs(ast.body, {False})
+    return saw_think, (True in end_states)
+
+
+def _smg_template_prep_state(env, tpl: str) -> tuple[tuple, bool]:
     import jinja2.meta
     import jinja2.nodes
 
-    ast = env.parse(tpl)
+    cleaned_tpl = _GENERATION_TAG_RE.sub("", tpl)
+    ast = env.parse(cleaned_tpl)
     for filter_node in ast.find_all(jinja2.nodes.Filter):
         if filter_node.name not in env.filters:
             env.filters[filter_node.name] = _passthrough_jinja_filter
@@ -629,11 +775,29 @@ def _smg_template_prep_state(env, tpl: str) -> tuple:
     uses_enable_thinking = "enable_thinking" in vars_used
     uses_thinking = "thinking" in vars_used
     uses_thinking_mode = "thinking_mode" in vars_used and bool(
-        _SMG_THINKING_MODE_RE.search(tpl)
+        _SMG_THINKING_MODE_RE.search(cleaned_tpl)
     )
-    thinking_mode_words = (
-        _extract_thinking_mode_words(ast) if uses_thinking_mode else frozenset()
+    uses_reasoning_effort = (
+        "reasoning_effort" in vars_used
+        and "think_begin_token" in cleaned_tpl
+        and "no_think" in cleaned_tpl
     )
+
+    thinking_key: str | None = None
+    enable_thinking_alias = False
+    thinking_mode_words = False
+    if uses_thinking:
+        thinking_key = "thinking"
+        enable_thinking_alias = uses_enable_thinking
+        thinking_mode_words = uses_thinking_mode
+    elif uses_enable_thinking:
+        thinking_key = "enable_thinking"
+        thinking_mode_words = uses_thinking_mode
+    elif uses_thinking_mode:
+        thinking_key = "thinking_mode"
+        thinking_mode_words = True
+    elif uses_reasoning_effort:
+        thinking_key = "reasoning_effort"
 
     probe_msgs = [{"role": "user", "content": "Hello"}]
     base_ctx = {"bos_token": "", "eos_token": ""}
@@ -645,7 +809,7 @@ def _smg_template_prep_state(env, tpl: str) -> tuple:
             return None
 
     toggle_default: bool | None = None
-    if uses_enable_thinking or uses_thinking:
+    if thinking_key in ("thinking", "enable_thinking"):
         out_def = _render_probe(add_generation_prompt=True)
         out_on = _render_probe(
             add_generation_prompt=True, enable_thinking=True, thinking=True
@@ -664,33 +828,44 @@ def _smg_template_prep_state(env, tpl: str) -> tuple:
             elif out_def == out_on:
                 toggle_default = True
         if toggle_default is None:
-            toggle_default = not bool(_DEFAULT_THINKING_OFF_RE.search(tpl))
+            toggle_default = not bool(_DEFAULT_THINKING_OFF_RE.search(cleaned_tpl))
+    elif thinking_key == "thinking_mode":
+        out_def = _render_probe(add_generation_prompt=True)
+        if out_def is not None:
+            if any(
+                (out_w := _render_probe(add_generation_prompt=True, thinking_mode=w))
+                is not None
+                and out_w != out_def
+                for w in _THINKING_MODE_OFF_PROBES
+            ):
+                toggle_default = True
+            elif any(
+                (out_w := _render_probe(add_generation_prompt=True, thinking_mode=w))
+                is not None
+                and out_w != out_def
+                for w in _THINKING_MODE_ON_PROBES
+            ):
+                toggle_default = False
+        if toggle_default is None:
+            toggle_default = True
+    elif thinking_key == "reasoning_effort":
+        out_def = _render_probe(add_generation_prompt=True)
+        out_on = _render_probe(add_generation_prompt=True, reasoning_effort="high")
+        out_off = _render_probe(add_generation_prompt=True, reasoning_effort="no_think")
+        if (
+            out_def is not None
+            and out_on is not None
+            and out_off is not None
+            and out_on != out_off
+        ):
+            if out_def == out_off:
+                toggle_default = False
+            elif out_def == out_on:
+                toggle_default = True
+        if toggle_default is None:
+            toggle_default = True
 
-    probe_kwarg_sets: list[dict[str, bool]] = [{}]
-    if uses_enable_thinking or uses_thinking:
-        probe_kwarg_sets.extend(
-            [
-                {"enable_thinking": True, "thinking": True},
-                {"enable_thinking": False, "thinking": False},
-            ]
-        )
-
-    think_in_prefill = False
-    prefill_opens_think_block = False
-    for kw in probe_kwarg_sets:
-        with_gen = _render_probe(add_generation_prompt=True, **kw)
-        without_gen = _render_probe(add_generation_prompt=False, **kw)
-        if with_gen is None or without_gen is None:
-            continue
-        gen_suffix = (
-            with_gen[len(without_gen) :]
-            if with_gen.startswith(without_gen)
-            else with_gen
-        )
-        if "<think>" in gen_suffix:
-            think_in_prefill = True
-            if gen_suffix.rfind("<think>") > gen_suffix.rfind("</think>"):
-                prefill_opens_think_block = True
+    think_in_prefill, prefill_opens_think_block = _detect_ast_prefill_think(ast)
 
     def _history_tool_messages(args_val) -> list[dict]:
         return [
@@ -731,42 +906,57 @@ def _smg_template_prep_state(env, tpl: str) -> tuple:
             )
             raw_tool_call_arguments = True
 
-    return (
-        uses_enable_thinking,
-        uses_thinking,
-        uses_thinking_mode,
-        toggle_default,
+    thinking_state = (
+        thinking_key,
+        enable_thinking_alias,
         thinking_mode_words,
+        toggle_default,
         think_in_prefill,
         prefill_opens_think_block,
-        raw_tool_call_arguments,
     )
+    return thinking_state, raw_tool_call_arguments
 
 
 def _smg_retains_legacy_processor_template(
     tokenizer_template: str,
     legacy_json_template: str,
+    *,
+    tool_use_template: str | None = None,
 ) -> bool:
     """Return whether SMG retains ``chat_template.json`` for tool-free requests."""
     try:
-        import jinja2
+        import jinja2.sandbox
     except ImportError:
         return True
 
-    env = jinja2.Environment(extensions=["jinja2.ext.loopcontrols"])
-    env.globals["raise_exception"] = _raise_jinja_template_exception
+    def _new_env():
+        env = jinja2.sandbox.ImmutableSandboxedEnvironment(
+            extensions=["jinja2.ext.loopcontrols"]
+        )
+        env.globals["raise_exception"] = _raise_jinja_template_exception
+        return env
 
     try:
-        legacy_state = _smg_template_prep_state(env, legacy_json_template)
+        legacy_thinking, legacy_raw_args = _smg_template_prep_state(
+            _new_env(), legacy_json_template
+        )
     except Exception:  # noqa: BLE001 - SMG drops uncompilable legacy templates
         return False
 
     try:
-        tok_state = _smg_template_prep_state(env, tokenizer_template)
+        tok_thinking, tok_raw_args = _smg_template_prep_state(
+            _new_env(), tokenizer_template
+        )
+        if tool_use_template is not None and tool_use_template != tokenizer_template:
+            _, expected_raw_args = _smg_template_prep_state(
+                _new_env(), tool_use_template
+            )
+        else:
+            expected_raw_args = tok_raw_args
     except Exception:  # noqa: BLE001 - keep conflict check if primary analysis fails
         return True
 
-    return legacy_state == tok_state
+    return legacy_thinking == tok_thinking and legacy_raw_args == expected_raw_args
 
 
 @dataclasses.dataclass(frozen=True)
@@ -906,25 +1096,28 @@ def _load_checkpoint_vocab_and_templates(
 
     # Track the template AutoTokenizer loads on the engine when no explicit
     # --chat-template is passed: chat_template.jinja, else tokenizer_config.json's
-    # chat_template (if present at all), else chat_template.json.
+    # chat_template (if present at all). AutoTokenizer never reads chat_template.json.
     raw_cfg_tpl = tok_cfg.get("chat_template")
     if jinja_content is not None:
         engine_template = jinja_content
     elif raw_cfg_tpl:
         engine_template = extract_tokenizer_default_template(raw_cfg_tpl)
     else:
-        engine_template = legacy_json_template
+        engine_template = None
 
     # SMG only discovers chat_template.json as a legacy processor template for
     # tool-free requests, and drops it if it fails to compile or disagrees with
-    # the primary tokenizer template (default or tool_use) on thinking preparation.
+    # the primary tokenizer template on thinking preparation (or with tool_use on
+    # raw tool-call argument formatting when tool_use is configured).
     processor_template: str | None = None
     if (
         legacy_json_template
         and primary_template
         and legacy_json_template != primary_template
         and _smg_retains_legacy_processor_template(
-            primary_template, legacy_json_template
+            primary_template,
+            legacy_json_template,
+            tool_use_template=tool_use_template,
         )
     ):
         processor_template = legacy_json_template
