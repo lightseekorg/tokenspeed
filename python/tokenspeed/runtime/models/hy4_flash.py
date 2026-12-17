@@ -668,8 +668,7 @@ class HYV4FlashCompressedIndexer(nn.Module):
         index_cache = pool.get_index_k_buffer(self.layer_id)
 
         max_logits_mb = int(
-            global_server_args_dict.get("deepseek_v4_indexer_prefill_max_logits_mb")
-            or 512
+            global_server_args_dict["deepseek_v4_indexer_prefill_max_logits_mb"]
         )
         selected_slots, selected_lens = hy4_kpool_prefill_topk(
             query.to(torch.bfloat16).contiguous(),

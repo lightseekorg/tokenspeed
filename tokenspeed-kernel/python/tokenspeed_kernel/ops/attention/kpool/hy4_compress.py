@@ -671,21 +671,21 @@ def hy4_expand_511_plus_current(
     ).contiguous()
     kv_table_i32 = kv_block_table.to(device=q.device, dtype=torch.int32).contiguous()
 
-    # If a direct caller omits candidate pool_indices on CUDA when rows exceed
-    # ``group_topk`` closed pools, preselect top-``group_topk`` across the full
-    # history so CUDA matches CPU without silent truncation.
+    # If a direct caller omits candidate pool_indices on CUDA when the table capacity
+    # (or explicit ``max_hist_pools``) exceeds ``group_topk`` pools, preselect
+    # top-``group_topk`` across closed history pools so CUDA matches CPU without
+    # silent truncation and keeps eager warmup / CUDA graph capture shapes identical.
     max_table_pools = idx_table_i32.shape[1] * int(page_size)
     if pool_indices is None:
         hist_causal_lens = (causal_i32 - 1).clamp_min(0)
         if max_hist_pools is not None:
+            if int(max_hist_pools) < 0:
+                raise ValueError(
+                    f"max_hist_pools must be non-negative, got {max_hist_pools}"
+                )
             hist_bound = min(int(max_hist_pools), max_table_pools)
-        elif torch.cuda.is_current_stream_capturing():
-            hist_bound = max_table_pools
         else:
-            hist_bound = min(
-                int(hist_causal_lens.max().item()) // int(pool_size),
-                max_table_pools,
-            )
+            hist_bound = max_table_pools
         if hist_bound > int(group_topk):
             from tokenspeed_kernel.ops.attention.kpool.triton import (
                 _select_pools_dense,
