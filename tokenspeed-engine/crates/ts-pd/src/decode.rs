@@ -179,6 +179,9 @@ struct State {
     /// manifest names that cache, and so the transfer engine of that time.
     attached_caches: HashMap<u64, String>,
     waiting_since: HashMap<u64, Instant>,
+    /// When this rank last published a room's manifest: its admission queue
+    /// moved. A room waiting for admission waits on while it does.
+    admitted_at: Option<Instant>,
     cancellations: HashMap<u64, Cancellation>,
     retiring: HashMap<u64, Retiring>,
     /// Bootstrap address -> the rooms reading from it.
@@ -1259,7 +1262,9 @@ fn receive_manifest(
         return;
     };
     state.admissions.insert(room, request_pool_index);
-    state.waiting_since.entry(room).or_insert_with(Instant::now);
+    let now = Instant::now();
+    state.admitted_at = Some(now);
+    state.waiting_since.entry(room).or_insert(now);
     state.rooms.update(room, TransferPoll::WaitingForInput);
     for target in targets.iter() {
         if let Err(error) = shared.transport.sockets.send(
@@ -1631,6 +1636,17 @@ impl TransferPeer for DecodePeer {
                 if !awaiting_notice && state.announced.contains(&receiver.room) {
                     receiver.noticed.get_or_insert(now);
                 }
+                // Once its notices arrived, and from registration under early
+                // allocation, a room waits for this node's own admission,
+                // restarted whenever this rank admits another room.
+                let admission_since = {
+                    let since = receiver.noticed.unwrap_or(receiver.started);
+                    if awaiting_notice {
+                        since
+                    } else {
+                        state.admitted_at.map_or(since, |at| at.max(since))
+                    }
+                };
                 let poll = match receiver.concluded {
                     Some(TransferPoll::Success)
                         if state.rooms.get(receiver.room) == Some(TransferPoll::Failed) =>
@@ -1648,8 +1664,7 @@ impl TransferPeer for DecodePeer {
                             status
                         }
                         TransferPoll::Bootstrapping | TransferPoll::Bootstrapped
-                            if now - receiver.noticed.unwrap_or(receiver.started)
-                                >= self.waiting_timeout =>
+                            if now - admission_since >= self.waiting_timeout =>
                         {
                             state.rooms.record_failure(
                                 receiver.room,

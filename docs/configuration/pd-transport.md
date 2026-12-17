@@ -196,7 +196,10 @@ whether or not Decode has announced it. The request fails if the destination
 is not allocated within that timeout. On the Decode server
 `TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT` bounds the wait for the prefill
 server's notice, which covers the prefill server's queue and computation, and
-then again the wait for the allocation.
+then again the wait for the allocation. The wait for the allocation restarts
+whenever the same Decode rank admits another request: a full Decode server
+whose requests keep finishing delays the request, and one that admits nothing
+for the timeout fails it.
 
 ### Deferred allocation limits
 

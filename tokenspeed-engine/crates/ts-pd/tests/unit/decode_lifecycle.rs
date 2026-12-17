@@ -1127,3 +1127,70 @@ fn losing_a_node_discards_only_its_slotless_cancellations() {
         .lose_node(&format!("127.0.0.1:{}", server.port()));
     assert!(peer.shared.state().retiring.is_empty());
 }
+
+/// Poll `peer` for `span`, every few milliseconds, running `beat` before
+/// each poll; returns every event seen.
+fn poll_for(
+    peer: &mut DecodePeer,
+    mesh: &mut Mesh,
+    group: &Group,
+    span: Duration,
+    mut beat: impl FnMut(),
+) -> Vec<PdEvent> {
+    let deadline = Instant::now() + span;
+    let mut events = Vec::new();
+    while Instant::now() < deadline {
+        beat();
+        events.extend(peer.poll(mesh, group).unwrap());
+        thread::sleep(Duration::from_millis(5));
+    }
+    events
+}
+
+#[test]
+fn a_room_waits_for_admission_while_this_rank_keeps_admitting_others() {
+    let native = NativeLibrary::new();
+    let (mut peer, _outbox, mut mesh, group) =
+        setup(&native, Duration::from_secs(60), Duration::from_millis(600));
+    let (_prefill, _received, server) = prefill_node(None);
+    // A full node: room 20 waits for its pages while the queue moves, one
+    // other room admitted every 200 ms.
+    let rooms: Vec<u64> = (20..28).collect();
+    for &room in &rooms {
+        let rid = format!("r{room}");
+        peer.register(&rid, &bootstrap(server.port(), room))
+            .unwrap();
+        event(&mut peer, &mut mesh, &group, PdEvent::Bootstrapped(rid));
+    }
+    let shared = peer.shared.clone();
+    let mut admitted = rooms[1..].iter();
+    let mut next_at = Instant::now();
+    let events = poll_for(
+        &mut peer,
+        &mut mesh,
+        &group,
+        Duration::from_millis(1400),
+        || {
+            if Instant::now() >= next_at {
+                next_at += Duration::from_millis(200);
+                if let Some(&room) = admitted.next() {
+                    receive_manifest(&shared, &format!("r{room}"), room, 1, b"{}");
+                }
+            }
+        },
+    );
+    assert!(
+        !events.contains(&PdEvent::Failed("r20".to_owned())),
+        "{events:?}"
+    );
+    // The queue stops moving: the room fails one timeout after the last
+    // admission.
+    let stopped = Instant::now();
+    event(
+        &mut peer,
+        &mut mesh,
+        &group,
+        PdEvent::Failed("r20".to_owned()),
+    );
+    assert!(stopped.elapsed() >= Duration::from_millis(300));
+}
