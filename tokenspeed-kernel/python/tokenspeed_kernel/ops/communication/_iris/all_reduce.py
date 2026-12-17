@@ -936,11 +936,9 @@ def _iris_lamport_push(
 ):
     """Store values[delta - 1] at offset in peer (RANK + delta)'s region.
 
-    Each ``program`` (a sender index, uniform per program) starts at a
-    different peer so that concurrent stores spread across all links instead
-    of all targeting RANK + 1 first. One uniform branch selects the order, so
-    peer bases stay scalar constants. Every caller, the Kimi-K3 gather senders
-    included, passes its own program index (``gl.program_id(0)`` today).
+    The sender index ``program`` rotates the first peer to spread concurrent
+    stores across links. A constant index gives every sender the same cyclic
+    order relative to its rank and folds away the uniform branch.
     """
     rotation = program % (WORLD_SIZE - 1)
     for first in gl.static_range(WORLD_SIZE - 1):
@@ -2933,6 +2931,7 @@ def _iris_lamport_twoshot_tile(
     MAX_SHARD_ELEMENTS: gl.constexpr,
     NUM_STAGES: gl.constexpr,
     PEER_SIGNAL_STORE_CACHE: gl.constexpr,
+    FIXED_ORDER: gl.constexpr = False,
 ):
     """The two-shot exchange of one program's tiles once ``chunks[delta]``
     holds this rank's tile of shard ``(RANK + delta) % WORLD_SIZE``,
@@ -2943,7 +2942,7 @@ def _iris_lamport_twoshot_tile(
         stage,
         offsets,
         None,
-        gl.program_id(0),
+        0 if FIXED_ORDER else gl.program_id(0),
         RANK,
         WORLD_SIZE,
         MAX_SHARD_ELEMENTS,
@@ -2967,7 +2966,7 @@ def _iris_lamport_twoshot_tile(
         stage,
         offsets,
         None,
-        gl.program_id(0),
+        0 if FIXED_ORDER else gl.program_id(0),
         RANK,
         WORLD_SIZE,
         MAX_SHARD_ELEMENTS,
@@ -3067,6 +3066,9 @@ def iris_lamport_twoshot_bf16_allreduce(
         MAX_SHARD_ELEMENTS,
         NUM_STAGES,
         PEER_SIGNAL_STORE_CACHE,
+        # Each wave32 TP8 push has seven destinations. A fixed cyclic order
+        # pairs ranks one to one at each step without seven code paths.
+        FIXED_ORDER=WORLD_SIZE == 8 and SUBGROUP_SIZE == 32,
     )
 
 

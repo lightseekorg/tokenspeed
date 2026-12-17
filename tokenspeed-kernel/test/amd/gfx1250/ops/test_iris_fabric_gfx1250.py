@@ -65,10 +65,11 @@ def test_iris_all_reduce_across_two_hosts():
     dist.init_process_group(backend="gloo")
     try:
         assert discover_iris_world(), "one Iris heap cannot map the trays"
+        max_rows = 288 if world_size == 8 else 16
         state = create_iris_state(
             group=dist.group.WORLD,
             rank_in_group=rank,
-            staged_max_numel=16 * 7168,
+            staged_max_numel=max_rows * 7168,
             producer_direct_max_numel=16 * 7168,
             dtype=torch.bfloat16,
             heap_size=None,
@@ -84,6 +85,17 @@ def test_iris_all_reduce_across_two_hosts():
             torch.testing.assert_close(
                 result, torch.full_like(local, expected), atol=0, rtol=0
             )
+        if world_size == 8:
+            # Give every shard a distinct result and reuse the three mailbox
+            # stages across different lengths, including the smallest whole
+            # row above the default 512 KiB two-shot threshold.
+            shards = torch.arange(1, world_size + 1, device=device)
+            for step, rows in enumerate((288, 37, 192, 288, 37)):
+                ids = shards.repeat_interleave(rows * 7168 // world_size)
+                local = (ids * (rank + 1) + step).to(torch.bfloat16)
+                reference = (ids * expected + step * world_size).to(torch.bfloat16)
+                result = iris_all_reduce(state, local)
+                torch.testing.assert_close(result, reference, atol=0, rtol=0)
         dist.barrier()
     finally:
         dist.destroy_process_group()
