@@ -1043,6 +1043,23 @@ def _matmul(
                     off_k_x // cfg.DIV_FACTOR_X,
                 )
 
+            if WriteBackIndx is not None:
+                # Fetch the scatter rows while the K loop can hide their latency.
+                IDX_BASE_LAYOUT: gl.constexpr = get_tdm_gather_scatter_idx_layout(
+                    tile_m, cfg.NUM_WARPS
+                )
+                IDX_LAYOUT: gl.constexpr = gl.SliceLayout(0, IDX_BASE_LAYOUT)
+
+                idx_offs = gl.arange(0, tile_m, IDX_LAYOUT)
+                idx_mask = (off_m + idx_offs < eM) & (
+                    start_m + off_m + idx_offs < writeback_size
+                )
+                dst_row_indices = gl.load(
+                    WriteBackIndx + start_m + off_m + idx_offs,
+                    mask=idx_mask,
+                    other=writeback_size,
+                ).to(cfg.index_type)
+
             loop_k = K - off_k_x
             if PINGPONG:
                 acc = pgm.warp_pipeline(loop_k)
@@ -1116,13 +1133,16 @@ def _matmul(
                 )
                 return
 
-            BLOCKED_LAYOUT_Y: gl.constexpr = get_blocked_layout(
-                [tile_m, OUT_BLOCK_N], Y.dtype, cfg.NUM_WARPS
-            )
             if YGlobalScale is not None:
                 out = out * (1.0 / gl.load(YGlobalScale).to(gl.float32))
             out = out.to(Y.dtype.element_ty)
-            out = gl.convert_layout(out, BLOCKED_LAYOUT_Y)
+            # K-plane tiles can stage the result directly from the accumulator layout.
+            # Converting to a blocked layout adds an LDS round trip and barriers.
+            if not W_KPLANE_ROWS:
+                BLOCKED_LAYOUT_Y: gl.constexpr = get_blocked_layout(
+                    [tile_m, OUT_BLOCK_N], Y.dtype, cfg.NUM_WARPS
+                )
+                out = gl.convert_layout(out, BLOCKED_LAYOUT_Y)
 
             OUTPUT_SHARED_LAYOUT: gl.constexpr = (
                 gl.PaddedSharedLayout.with_identity_for(
@@ -1135,24 +1155,6 @@ def _matmul(
             out_smem.store(out)
 
             if WriteBackIndx is not None:
-                WriteBackIndx += start_m
-
-                IDX_BASE_LAYOUT: gl.constexpr = get_tdm_gather_scatter_idx_layout(
-                    tile_m, cfg.NUM_WARPS
-                )
-                IDX_LAYOUT: gl.constexpr = gl.SliceLayout(0, IDX_BASE_LAYOUT)
-
-                idx_offs = gl.arange(0, tile_m, IDX_LAYOUT)
-                idx_mask = (off_m + idx_offs < eM) & (
-                    start_m + off_m + idx_offs < writeback_size
-                )
-                dst_row_indices = gl.load(
-                    WriteBackIndx + off_m + idx_offs,
-                    mask=idx_mask,
-                    other=writeback_size,
-                )
-                dst_row_indices = dst_row_indices.to(cfg.index_type)
-
                 y_desc = gl.amd.cdna5.tdm.make_tensor_descriptor(
                     base=Y_ptr,
                     shape=(writeback_size, yN),

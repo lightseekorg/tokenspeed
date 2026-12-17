@@ -354,6 +354,42 @@ def test_kimi_k3_tp_situ_is_cuda_graph_capturable_gfx1250() -> None:
     torch.testing.assert_close(captured, expected, atol=0.0, rtol=0.0)
 
 
+@pytest.mark.parametrize("block_m", [32, 64])
+def test_prefill_down_scatter_matches_permuted_rows_gfx1250(block_m: int) -> None:
+    """Exercise empty experts and partially filled first and last row tiles."""
+    module, _, _, _, _, _ = _make_case(37)
+    kernel_moe_process_weights(_make_plan(), module)
+    generator = torch.Generator(device="cuda").manual_seed(42)
+    sizes = [37, 0, 1, 65] + [0] * (module.num_experts - 4)
+    rows = sum(sizes)
+    metadata = fused.make_ragged_tensor_metadata(
+        torch.tensor(sizes, device="cuda", dtype=torch.int32), rows
+    )
+    x = torch.randn(rows, 384, generator=generator, device="cuda").to(
+        torch.float8_e4m3fn
+    )
+    dst = torch.randperm(rows, generator=generator, device="cuda", dtype=torch.int32)
+
+    def down(scatter: torch.Tensor | None) -> torch.Tensor:
+        return fused._launch_prefill_matmul(
+            x,
+            module.w2_weight_triton_tensor,
+            module.w2_precision_config.b_mx_scale,
+            metadata,
+            scatter_indx=scatter,
+            x_global_scale=None,
+            out_dtype=torch.bfloat16,
+            block_m=block_m,
+            group_m=1,
+            **fused._PREFILL_DOWN_TILES,
+        )
+
+    expected = down(None)
+    actual = down(dst)
+    assert torch.count_nonzero(expected).item() > 0
+    torch.testing.assert_close(actual[dst], expected, atol=0, rtol=0)
+
+
 def test_kimi_k3_tp_situ_stores_down_weight_in_k_planes_gfx1250() -> None:
     from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4.weight_preprocess import (
         preprocess_gluon_mxfp4_gfx1250_moe_weights,
