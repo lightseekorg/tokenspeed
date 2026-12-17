@@ -51,3 +51,8 @@ The fixed grid partitions each request's visible blocks across 256 programs.
 Live sequence lengths stay on the GPU, and all scratch/output storage remains
 caller-owned. Prefill retains the portable scorer. The kernel registry also
 provides the portable decode scorer for explicit comparisons.
+
+Score providers validate output dimensions against the active query rows and
+page-table width before dispatch. Kernels clip work to that width and skip
+empty partitions before loading queries; padded table rows are sliced to the
+active request count by the indexer.

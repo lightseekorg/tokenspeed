@@ -132,8 +132,43 @@ def msa_decode_scores(
 
     Packed cache bytes and page-table columns must have unit stride, and
     ``seq_lens`` must be a contiguous vector. Page and table-row padding is
-    supported.
+    supported. Visible blocks are clipped to the supplied table width.
     """
+    if index_q.ndim != 3 or index_q.shape[1] <= 0 or decode_query_len <= 0:
+        raise ValueError(
+            "Queries must be [rows, heads, dim] with positive heads and width"
+        )
+    if (
+        seq_lens.ndim != 1
+        or not seq_lens.is_contiguous()
+        or seq_lens.dtype not in (torch.int32, torch.int64)
+    ):
+        raise ValueError("Sequence lengths must be a contiguous integer vector")
+    if index_q.shape[0] != seq_lens.numel() * decode_query_len:
+        raise ValueError("Query rows must match request count times decode_query_len")
+    if (
+        block_table.ndim != 2
+        or block_table.shape[0] != seq_lens.numel()
+        or block_table.shape[1] <= 0
+        or block_table.stride(-1) != 1
+        or block_table.dtype not in (torch.int32, torch.int64)
+    ):
+        raise ValueError("Block table must have one contiguous integer row per request")
+    if (
+        scores.shape != (*index_q.shape[:2], block_table.shape[1])
+        or scores.dtype != torch.float32
+        or scores.stride(-1) != 1
+    ):
+        raise ValueError(
+            "Scores must be FP32 and match query rows, heads and table width"
+        )
+    if init_blocks < 0 or local_blocks < 0:
+        raise ValueError("Forced block counts must be nonnegative")
+    if any(
+        t.device != index_q.device
+        for t in (index_k_cache, scores, block_table, seq_lens)
+    ):
+        raise ValueError("All scoring tensors must be on the same device")
     signature = _attention_format_signature(
         index_q=index_q, index_k_cache=index_k_cache
     )

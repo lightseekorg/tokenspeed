@@ -120,6 +120,7 @@ def test_forced_leading_blocks_remain_causal(mode, query_len, local_blocks):
             stride_s_b=scores.stride(2),
             stride_bt_b=table.stride(0),
             head_dim=dim,
+            max_blocks=scores.shape[-1],
             FP4=True,
             BLOCK_Q=64,
             BLOCK_K=128,
@@ -176,6 +177,7 @@ def test_prefill_key_partitions_preserve_ragged_scores(length):
             stride_s_b=scores.stride(2),
             stride_bt_b=table.stride(0),
             head_dim=dim,
+            max_blocks=scores.shape[-1],
             FP4=True,
             BLOCK_Q=64,
             BLOCK_K=128,
@@ -325,7 +327,7 @@ def test_nvfp4_index_prefill_and_decode_graph(heads, query_len):
             keys[-query_len:],
             cache,
             slots[-query_len:],
-            table,
+            torch.cat((table, table), dim=0),
             seq,
             decode_query_len=query_len,
             **kw
@@ -351,3 +353,33 @@ def test_nvfp4_index_prefill_and_decode_graph(heads, query_len):
                 assert set(output[row, h, : expected.numel()].tolist()) == set(
                     expected.tolist()
                 )
+
+
+@pytest.mark.parametrize("heads,width", [(1, 1), (3, 4)])
+def test_decode_score_window_bounds(heads, width):
+    # Backing storage contains guard columns so an out-of-window access is
+    # detected without reading or writing beyond the physical allocation.
+    query = torch.ones((width, heads, 128), dtype=torch.bfloat16, device="cuda")
+    cache = torch.full((4, 128, 72), 0x22, dtype=torch.uint8, device="cuda")
+    cache[..., 64:] = 0x38  # E4M3 scale 1, E2M1 key 1.
+    table = torch.arange(4, dtype=torch.int32, device="cuda")[None, :]
+    lengths = torch.tensor([4 * 128], dtype=torch.int32, device="cuda")
+    storage = torch.full((width, heads, 4), -12345.0, device="cuda")
+    scores = storage[..., :2]
+    scores.fill_(-torch.inf)
+    msa_decode_scores(
+        query,
+        cache,
+        scores,
+        table[:, :2],
+        lengths,
+        decode_query_len=width,
+        scale=1.0,
+        init_blocks=0,
+        local_blocks=0,
+        solution="triton",
+    )
+    torch.testing.assert_close(scores, torch.full_like(scores, 128.0), rtol=0, atol=0)
+    torch.testing.assert_close(
+        storage[..., 2:], torch.full_like(storage[..., 2:], -12345.0), rtol=0, atol=0
+    )
