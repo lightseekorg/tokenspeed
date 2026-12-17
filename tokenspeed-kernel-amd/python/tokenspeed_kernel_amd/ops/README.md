@@ -3023,9 +3023,12 @@ count follows the window: at least two pages per split, so a window of 3
 pages or fewer runs unsplit, and past 4 requests the splits are divided among
 the request's row blocks.
 
-K/V pages are copied into LDS with `buffer_load_dwordx4 ... lds`. When the grid
-holds enough waves to hide load latency, the loop is single-buffered: copy a
-page, wait for it, consume it.
+K/V pages are copied into LDS with `buffer_load_dwordx4 ... lds`. K and V
+tiles each take the full layout of `compute_efficient_padded_shared_layout`,
+row order included, and each copy follows its own tile's order
+(`async_copy_layout`), so neither the K reads nor the transposed V reads
+conflict on LDS banks. When the grid holds enough waves to hide load latency,
+the loop is single-buffered: copy a page, wait for it, consume it.
 
 When `select_kv_splits` returns its 64-split maximum, even that leaves the grid
 below its occupancy target, so each workgroup streams a long split through a
