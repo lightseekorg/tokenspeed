@@ -750,6 +750,7 @@ class HYV4FlashCompressedIndexer(nn.Module):
             q_len_per_req=q_len_per_req,
             apply_relu=True,
             max_seq_len=dsa_leaf.max_context_len,
+            live_max_seq_len=dsa_leaf.decode_live_max_seq_len,
             out=out_slots,
             lens_out=out_lens,
         )
@@ -950,6 +951,7 @@ class HYV4FlashAttention(nn.Module):
 
         self.w_kc: torch.Tensor | None = None
         self.w_vc: torch.Tensor | None = None
+        self.group_value_weight: torch.Tensor | None = None
 
     def prepare_absorbed_mla_weights(self) -> None:
         """Derive ``w_kc`` and ``w_vc`` from ``kv_b_proj`` for absorbed MLA decode/DSA."""
@@ -1639,6 +1641,7 @@ class HYV4FlashLatentMoE(nn.Module):
             topk_output=topk_output,
             num_global_tokens=num_global_tokens,
             max_num_tokens_per_gpu=local_tokens,
+            routing_staged=False,
         )
         if self.mapping.moe.tp_ep_size > 1 and not self.experts.supports_all_to_all_ep:
             routed_latent = all_reduce(

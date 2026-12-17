@@ -645,6 +645,42 @@ def test_hy4_kpool_sparse_selection_reserves_current_group_and_caps_at_index_top
     # current group 514 (raw slots 2056..2059) are all recalled -> 12..2059.
     assert set(slots_inc[0].tolist()) == set(range(12, 2060))
 
+    # Non-unit column stride on out or non-unit stride on lens_out must be rejected.
+    strided_out = torch.empty((1, index_topk * 2), dtype=torch.int32)[:, ::2]
+    with pytest.raises(ValueError, match="row-contiguous"):
+        hy4_expand_511_plus_current(
+            q,
+            pooled_k_cache,
+            weights,
+            None,
+            torch.tensor([2060], dtype=torch.int32),
+            torch.tensor([0], dtype=torch.int32),
+            index_table,
+            kv_table,
+            pool_size=pool_size,
+            page_size=index_page_size,
+            kv_page_size=kv_page_size,
+            group_topk=group_topk,
+            out=strided_out,
+        )
+    strided_lens = torch.empty((2,), dtype=torch.int32)[::2]
+    with pytest.raises(ValueError, match="contiguous"):
+        hy4_expand_511_plus_current(
+            q,
+            pooled_k_cache,
+            weights,
+            None,
+            torch.tensor([2060], dtype=torch.int32),
+            torch.tensor([0], dtype=torch.int32),
+            index_table,
+            kv_table,
+            pool_size=pool_size,
+            page_size=index_page_size,
+            kv_page_size=kv_page_size,
+            group_topk=group_topk,
+            lens_out=strided_lens,
+        )
+
     if torch.cuda.is_available():
         q_cuda = q.cuda()
         cache_cuda = pooled_k_cache.cuda()

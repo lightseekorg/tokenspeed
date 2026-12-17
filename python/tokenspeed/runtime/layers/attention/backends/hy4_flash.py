@@ -168,6 +168,61 @@ class Hy4FlashDSABackend(DSABackend):
         super().__init__(config, spec, kernel_page_size=kernel_page_size)
         # Keep decode CUDA graphs enabled while running dynamic 4:1 prefill pooling eagerly.
         self.cuda_graph_support = CudaGraphSupport(prefill_graph=False)
+        self.decode_live_max_seq_len: int | None = None
+
+    def init_forward_metadata(
+        self,
+        bs: int,
+        num_extends: int,
+        seq_lens: torch.Tensor,
+        page_table: torch.Tensor,
+        forward_mode,
+        **kwargs,
+    ) -> None:
+        super().init_forward_metadata(
+            bs,
+            num_extends,
+            seq_lens,
+            page_table,
+            forward_mode,
+            **kwargs,
+        )
+        if not forward_mode.is_mixed() or num_extends >= bs:
+            self.decode_live_max_seq_len = 0
+        elif seq_lens.is_cuda and torch.cuda.is_current_stream_capturing():
+            self.decode_live_max_seq_len = None
+        else:
+            self.decode_live_max_seq_len = int(seq_lens[num_extends:bs].max().item())
+
+    def refresh_decode_metadata(
+        self,
+        bs: int,
+        actual_bs: int,
+        seq_lens: torch.Tensor,
+        page_table: torch.Tensor,
+        *,
+        num_extends: int = 0,
+        for_graph_replay: bool = False,
+    ) -> None:
+        super().refresh_decode_metadata(
+            bs,
+            actual_bs,
+            seq_lens,
+            page_table,
+            num_extends=num_extends,
+            for_graph_replay=for_graph_replay,
+        )
+        if for_graph_replay or (
+            seq_lens.is_cuda and torch.cuda.is_current_stream_capturing()
+        ):
+            self.decode_live_max_seq_len = None
+        else:
+            decode_end = min(actual_bs, bs)
+            self.decode_live_max_seq_len = (
+                int(seq_lens[num_extends:decode_end].max().item())
+                if decode_end > num_extends
+                else 0
+            )
 
     @staticmethod
     def _make_dense_leaf(config, spec, platform, kernel_page_size):

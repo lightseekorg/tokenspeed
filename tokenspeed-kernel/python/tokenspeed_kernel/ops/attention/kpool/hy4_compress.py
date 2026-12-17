@@ -630,16 +630,22 @@ def hy4_expand_511_plus_current(
         tuple(out.shape) != (num_tokens, out_cols)
         or out.dtype != torch.int32
         or out.device != q.device
+        or out.stride(1) != 1
     ):
-        raise ValueError(f"out must be int32 {(num_tokens, out_cols)} on {q.device}")
+        raise ValueError(
+            f"out must be row-contiguous int32 {(num_tokens, out_cols)} on {q.device}"
+        )
     if lens_out is None:
         lens_out = torch.empty((num_tokens,), dtype=torch.int32, device=q.device)
     elif (
         tuple(lens_out.shape) != (num_tokens,)
         or lens_out.dtype != torch.int32
         or lens_out.device != q.device
+        or lens_out.stride(0) != 1
     ):
-        raise ValueError(f"lens_out must be int32 {(num_tokens,)} on {q.device}")
+        raise ValueError(
+            f"lens_out must be contiguous int32 {(num_tokens,)} on {q.device}"
+        )
     if num_tokens == 0:
         return out, lens_out
     if not q.is_cuda:
@@ -851,6 +857,7 @@ def hy4_kpool_decode_topk(
     q_len_per_req: int = 1,
     apply_relu: bool = True,
     max_seq_len: int | None = None,
+    live_max_seq_len: int | None = None,
     out: torch.Tensor | None = None,
     lens_out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -927,8 +934,9 @@ def hy4_kpool_decode_topk(
     )
     hist_causal_lens = (causal_lens - 1).clamp_min(0)
     use_gvr = _use_gvr_topk(topk_pools)
+    table_capacity_pools = max(index_block_table.shape[1] * int(page_size), 1)
     if use_gvr or torch.cuda.is_current_stream_capturing():
-        max_num_pools = max(index_block_table.shape[1] * int(page_size), 1)
+        max_num_pools = table_capacity_pools
         if max_seq_len is not None:
             if int(max_seq_len) < 0:
                 raise ValueError(f"max_seq_len must be non-negative, got {max_seq_len}")
@@ -938,8 +946,20 @@ def hy4_kpool_decode_topk(
             )
         if use_gvr:
             max_num_pools = -(-max_num_pools // 4) * 4
+    elif live_max_seq_len is not None:
+        if int(live_max_seq_len) < 0:
+            raise ValueError(
+                f"live_max_seq_len must be non-negative, got {live_max_seq_len}"
+            )
+        max_num_pools = min(
+            table_capacity_pools,
+            max((int(live_max_seq_len) - 1) // pool_size, 1),
+        )
     else:
-        max_num_pools = max(int(hist_causal_lens.max().item()) // pool_size, 1)
+        max_num_pools = min(
+            table_capacity_pools,
+            max(int(hist_causal_lens.max().item()) // pool_size, 1),
+        )
 
     pool_indices: torch.Tensor | None = None
     if max_num_pools > topk_pools:
