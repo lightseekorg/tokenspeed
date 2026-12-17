@@ -2,6 +2,11 @@
 
 Use this reference to choose model and tokenizer sources, control checkpoint loading, and configure remote code. It also describes checkpoint prefetch and rank-sharded loading behavior.
 
+The Python package `tokenspeed.runtime.configs` loads each model configuration
+on first access. Importing shared checkpoint or numerics settings leaves unrelated
+model families unloaded. Import a configuration class directly from the package
+when you need it. A wildcard import requests every exported class.
+
 ## Command-line parameters
 
 The following table lists the parameters for selecting model and tokenizer sources and controlling checkpoint loading:
