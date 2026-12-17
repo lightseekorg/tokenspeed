@@ -116,7 +116,6 @@ if current_platform().is_amd:
             ``[rows, q_heads, value_head_dim]``. Rows without a valid slot
             are zero.
         """
-        del sparse_metadata
         return launch_gluon_qsa_sparse_attention_gfx950(
             q,
             k_cache,
