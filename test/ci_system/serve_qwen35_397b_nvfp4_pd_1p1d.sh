@@ -159,7 +159,7 @@ python3 -m smg launch \
   --model-path "$MODEL_PATH" \
   --tokenizer-path "$MODEL_PATH" \
   "${ALIAS_ARGS[@]}" \
-  --reasoning-parser passthrough \
+  --reasoning-parser plain \
   --prefill-policy round_robin \
   --decode-policy round_robin \
   --max-concurrent-requests "$MAX_CONCURRENT_REQUESTS" \
