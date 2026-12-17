@@ -20,6 +20,8 @@
 
 from __future__ import annotations
 
+from functools import partial
+
 import pytest
 import torch
 from tokenspeed_kernel.numerics.torch.moe import mxfp4_situ_moe_experts
@@ -732,3 +734,79 @@ def test_gfx1250_fp8_route_casts_in_the_routing_launch(
     assert torch.equal(routed.view(torch.uint8), expected.view(torch.uint8))
     for actual, reference in zip(route[1:], plain[1:]):
         assert torch.equal(actual, reference)
+
+
+def test_kimi_k3_tp_situ_reuse_down_tiles_gfx1250(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    generator = torch.Generator(device="cuda").manual_seed(5409)
+    module, raw = _make_mxfp4_module(
+        num_experts=896,
+        hidden_size=3584,
+        intermediate_size=384,
+        top_k=16,
+        generator=generator,
+    )
+    del raw
+    plan = _make_plan()
+    kernel_moe_process_weights(plan, module)
+    # One N tile per program always loads its own activation rows.
+    key = (896, 3584, 384, 16, True, True)
+    single = tuple(
+        (lo, hi, block_k, depth, 1, in_place)
+        for lo, hi, block_k, depth, _, in_place in fused._ROUTE_FREE_DECODE[key]
+    )
+
+    for rows in (7, 8, 9):
+        x = torch.randn(
+            rows, 3584, dtype=torch.bfloat16, device="cuda", generator=generator
+        )
+        logits = torch.randn(rows, 896, device="cuda", generator=generator)
+        scores, indices = logits.topk(16, dim=1)
+        ids = indices.int()
+        # Every token shares one expert, including repeated slots.
+        ids[:, 0] = 0
+        ids[::2, 1] = 0
+        weights = scores.softmax(dim=1)
+        lane = torch.full((rows, 10752), 7, dtype=x.dtype, device=x.device)
+        routed = lane[:, :3584]
+
+        apply = partial(
+            kernel_moe_apply,
+            plan,
+            x,
+            module,
+            logits,
+            topk_ids=ids,
+            topk_weights=weights,
+            routing_staged=False,
+            out=routed,
+        )
+
+        with monkeypatch.context() as patch:
+            patch.setitem(fused._ROUTE_FREE_DECODE, key, single)
+            ref = apply().clone()
+        assert torch.isfinite(ref).all() and torch.count_nonzero(ref) > 0
+        apply()
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            result = apply()
+        assert result.data_ptr() == routed.data_ptr()
+        routed.fill_(7)
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(result.view(torch.uint8), ref.view(torch.uint8))
+        assert torch.all(lane[:, 3584:] == 7)
+        if rows == 8:
+            for _ in range(8):
+                ids.random_(0, 896, generator=generator)
+                x.normal_(generator=generator)
+                with monkeypatch.context() as patch:
+                    patch.setitem(fused._ROUTE_FREE_DECODE, key, single)
+                    ref = apply().clone()
+                routed.fill_(7)
+                graph.replay()
+                torch.cuda.synchronize()
+                assert torch.equal(result.view(torch.uint8), ref.view(torch.uint8))
+                assert torch.all(lane[:, 3584:] == 7)

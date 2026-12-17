@@ -3166,7 +3166,7 @@ def _weighted_topk_reduce_gfx1250_kernel(
     num_pid_n = gl.cdiv(N, BLOCK_N)
     pid_m = pid // num_pid_n
     pid_n = pid % num_pid_n
-    layout: gl.constexpr = gl.BlockedLayout([8], [32], [1], [0])
+    layout: gl.constexpr = gl.BlockedLayout([BLOCK_N // 32], [32], [1], [0])
     offsets_n = pid_n * BLOCK_N + gl.arange(0, BLOCK_N, layout=layout)
     mask = (pid_m < M) & (offsets_n < N)
     accumulator = gl.zeros([BLOCK_N], gl.float32, layout=layout)
@@ -3208,6 +3208,27 @@ def _weighted_topk_reduce_gfx1250(
     flat: torch.Tensor,
     topk_weights: torch.Tensor,
     *,
+    topk_ids: torch.Tensor | None = None,
+    num_experts: int | None = None,
+    out: torch.Tensor | None,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    return _launch_weighted_topk_reduce_gfx1250(
+        flat,
+        topk_weights,
+        block_n=256,
+        topk_ids=topk_ids,
+        num_experts=num_experts,
+        out=out,
+        out_dtype=out_dtype,
+    )
+
+
+def _launch_weighted_topk_reduce_gfx1250(
+    flat: torch.Tensor,
+    topk_weights: torch.Tensor,
+    *,
+    block_n: int,
     topk_ids: torch.Tensor | None = None,
     num_experts: int | None = None,
     out: torch.Tensor | None,
@@ -3256,7 +3277,6 @@ def _weighted_topk_reduce_gfx1250(
             "requested shape, dtype, and device"
         )
 
-    block_n = 256
     grid = tokens * triton.cdiv(flat.shape[1], block_n)
     _weighted_topk_reduce_gfx1250_kernel[(grid,)](
         flat,
@@ -3651,6 +3671,17 @@ def _launch_decode_routes_down(
         INDEX_TYPE=gl.int16 if rows <= _UINT16_MAX else gl.int32,
         NUM_WARPS=tiles["num_warps"],
         W_CACHE_MODIFIER=_decode_w_cache_modifier(int(w.shape[0]), k, n, rows),
+        REUSE_X=(
+            tokens == 8
+            and n_tiles == 2
+            and kplane_rows == n
+            and bias is None
+            and top_k == 16
+            and k == 384
+            and n == 3584
+            and int(w.shape[0]) == 896
+            and out_dtype == torch.bfloat16
+        ),
         num_warps=tiles["num_warps"],
     )
     return y
@@ -3771,8 +3802,15 @@ def _route_free_decode_moe(
         out_dtype=out_dtype,
         n_tiles=n_tiles,
     )
-    return _weighted_topk_reduce_gfx1250(
-        flat, topk_weights, out=out, out_dtype=out_dtype
+    # Paired down tiles at eight rows populate 224 waves in the final
+    # reduction with 128 columns per wave, up from 112 with 256 columns.
+    narrow = tokens == 8 and n_tiles == 2 and out_dtype == torch.bfloat16
+    return _launch_weighted_topk_reduce_gfx1250(
+        flat,
+        topk_weights,
+        block_n=128 if narrow else 256,
+        out=out,
+        out_dtype=out_dtype,
     )
 
 

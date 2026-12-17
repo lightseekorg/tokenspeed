@@ -1120,6 +1120,7 @@ def _matmul_decode_routes(
     N_TILES: gl.constexpr,
     W_KPLANE_ROWS: gl.constexpr,
     INDEX_TYPE: gl.constexpr,
+    REUSE_X: gl.constexpr,
     NUM_WARPS: gl.constexpr = 4,
     W_CACHE_MODIFIER: gl.constexpr = "",
 ):
@@ -1328,6 +1329,60 @@ def _matmul_decode_routes(
                         slots,
                         TOPK,
                     )
+        if REUSE_X:
+            gl.static_assert(NUM_BUFFERS == 3 and K == 3 * BLOCK_K)
+            gl.static_assert(N_TILES == 2 and N % (2 * BLOCK_N) == 0)
+            gl.static_assert(not cfg.FUSE_X_W and not cfg.FUSE_W_W_SCALE)
+            gl.static_assert(not cfg.WITH_X_MX_SCALE and cfg.WITH_W_MX_SCALE)
+            # Each ring slot holds one K tile for the entire pair of N tiles.
+            # The prologue and peeled step issued W0 W1 X0 X1 X2 W2.
+            # Each W is two transfers, weights and scales. Only W rotates
+            # for the second N tile, so the three X slots are read twice.
+            for i in gl.static_range(1, 6):
+                if i < 4:
+                    _issue_w_loads(
+                        cfg,
+                        w_desc,
+                        w_scale_desc,
+                        w_buffer,
+                        w_scale_buffer,
+                        i + 2,
+                        1,
+                        ksteps,
+                        cache_modifier=W_CACHE_MODIFIER,
+                    )
+                # X2, W2 and W3 follow X1. Two W pairs follow W2 or W3.
+                # No new issues after W5. Drain W4 and finally W5.
+                if i == 1:
+                    gl.amd.cdna5.tdm.async_wait(5)
+                elif i <= 3:
+                    gl.amd.cdna5.tdm.async_wait(4)
+                elif i == 4:
+                    gl.amd.cdna5.tdm.async_wait(2)
+                else:
+                    gl.amd.cdna5.tdm.async_wait(0)
+                x, w, scale_x, scale_w = pgm.issue_local_loads(i)
+                acc = pgm.wmma(x, scale_x, w, scale_w, acc)
+                if i % ksteps == ksteps - 1:
+                    acc = _store_route_tile(
+                        acc,
+                        cfg,
+                        n_tile0 + i // ksteps,
+                        Y,
+                        stride_y_m,
+                        XGlobalScale,
+                        B,
+                        stride_b_e,
+                        expt_id,
+                        N,
+                        dst_rows,
+                        rows_total,
+                        repeats,
+                        match,
+                        slots,
+                        TOPK,
+                    )
+            return
         LOOP_START: gl.constexpr = NB - 2 if NB > 2 else 0
         for i in range(LOOP_START, num_loads):
             pred = (i + NB - 1 < num_loads).to(gl.int32)
