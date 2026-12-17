@@ -24,51 +24,87 @@ from importlib import import_module
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from tokenspeed.runtime.configs.beam_config import BeamConfig
+    from tokenspeed.runtime.configs.beam_config import BeamConfig as BeamConfig
     from tokenspeed.runtime.configs.deepseek_v41_config import (
-        DeepseekV41Config,
-        DeepseekV41TextConfig,
+        DeepseekV41Config as DeepseekV41Config,
+    )
+    from tokenspeed.runtime.configs.deepseek_v41_config import (
+        DeepseekV41TextConfig as DeepseekV41TextConfig,
     )
     from tokenspeed.runtime.configs.inkling2 import (
-        Inkling2LoopMMConfig,
-        Inkling2MMConfig,
-        Inkling2ModelConfig,
-        Inkling2MTPConfig,
-        Inkling2VisionConfig,
+        Inkling2LoopMMConfig as Inkling2LoopMMConfig,
+    )
+    from tokenspeed.runtime.configs.inkling2 import Inkling2MMConfig as Inkling2MMConfig
+    from tokenspeed.runtime.configs.inkling2 import (
+        Inkling2ModelConfig as Inkling2ModelConfig,
+    )
+    from tokenspeed.runtime.configs.inkling2 import (
+        Inkling2MTPConfig as Inkling2MTPConfig,
+    )
+    from tokenspeed.runtime.configs.inkling2 import (
+        Inkling2VisionConfig as Inkling2VisionConfig,
     )
     from tokenspeed.runtime.configs.inkling_config import (
-        InklingAudioConfig,
-        InklingMMConfig,
-        InklingModelConfig,
-        InklingVisionConfig,
+        InklingAudioConfig as InklingAudioConfig,
     )
-    from tokenspeed.runtime.configs.kimi_k2_config import KimiK2Config
+    from tokenspeed.runtime.configs.inkling_config import (
+        InklingMMConfig as InklingMMConfig,
+    )
+    from tokenspeed.runtime.configs.inkling_config import (
+        InklingModelConfig as InklingModelConfig,
+    )
+    from tokenspeed.runtime.configs.inkling_config import (
+        InklingVisionConfig as InklingVisionConfig,
+    )
+    from tokenspeed.runtime.configs.kimi_k2_config import KimiK2Config as KimiK2Config
+    from tokenspeed.runtime.configs.kimi_k3_config import KimiK3Config as KimiK3Config
     from tokenspeed.runtime.configs.kimi_k3_config import (
-        KimiK3Config,
-        KimiK3VisionConfig,
-        KimiK31Config,
-        KimiLinearConfig,
+        KimiK3VisionConfig as KimiK3VisionConfig,
     )
-    from tokenspeed.runtime.configs.kimi_k3_dspark_config import KimiK3DSparkConfig
-    from tokenspeed.runtime.configs.kimi_k25_config import KimiK25Config
-    from tokenspeed.runtime.configs.minimax_m3_config import MiniMaxM3Config
-    from tokenspeed.runtime.configs.muse_spark_config import MuseSparkConfig
+    from tokenspeed.runtime.configs.kimi_k3_config import KimiK31Config as KimiK31Config
+    from tokenspeed.runtime.configs.kimi_k3_config import (
+        KimiLinearConfig as KimiLinearConfig,
+    )
+    from tokenspeed.runtime.configs.kimi_k3_dspark_config import (
+        KimiK3DSparkConfig as KimiK3DSparkConfig,
+    )
+    from tokenspeed.runtime.configs.kimi_k25_config import (
+        KimiK25Config as KimiK25Config,
+    )
+    from tokenspeed.runtime.configs.minimax_m3_config import (
+        MiniMaxM3Config as MiniMaxM3Config,
+    )
+    from tokenspeed.runtime.configs.muse_spark_config import (
+        MuseSparkConfig as MuseSparkConfig,
+    )
+    from tokenspeed.runtime.configs.qwen3_5_config import Qwen3_5Config as Qwen3_5Config
     from tokenspeed.runtime.configs.qwen3_5_config import (
-        Qwen3_5Config,
-        Qwen3_5MoeConfig,
-        Qwen3_5MoeTextConfig,
+        Qwen3_5MoeConfig as Qwen3_5MoeConfig,
+    )
+    from tokenspeed.runtime.configs.qwen3_5_config import (
+        Qwen3_5MoeTextConfig as Qwen3_5MoeTextConfig,
     )
     from tokenspeed.runtime.configs.qwen3_asr_config import (
-        Qwen3ASRAudioEncoderConfig,
-        Qwen3ASRConfig,
-        Qwen3ASRThinkerConfig,
+        Qwen3ASRAudioEncoderConfig as Qwen3ASRAudioEncoderConfig,
     )
-    from tokenspeed.runtime.configs.qwen3_config import Qwen3Config
-    from tokenspeed.runtime.configs.qwen3_moe_config import Qwen3MoeConfig
+    from tokenspeed.runtime.configs.qwen3_asr_config import (
+        Qwen3ASRConfig as Qwen3ASRConfig,
+    )
+    from tokenspeed.runtime.configs.qwen3_asr_config import (
+        Qwen3ASRThinkerConfig as Qwen3ASRThinkerConfig,
+    )
+    from tokenspeed.runtime.configs.qwen3_config import Qwen3Config as Qwen3Config
+    from tokenspeed.runtime.configs.qwen3_moe_config import (
+        Qwen3MoeConfig as Qwen3MoeConfig,
+    )
     from tokenspeed.runtime.configs.qwen4_exp_config import (
-        Qwen4ExpConfig,
-        Qwen4ExpTextConfig,
-        Qwen4ExpVisionConfig,
+        Qwen4ExpConfig as Qwen4ExpConfig,
+    )
+    from tokenspeed.runtime.configs.qwen4_exp_config import (
+        Qwen4ExpTextConfig as Qwen4ExpTextConfig,
+    )
+    from tokenspeed.runtime.configs.qwen4_exp_config import (
+        Qwen4ExpVisionConfig as Qwen4ExpVisionConfig,
     )
 
 # Importing a shared submodule such as checkpoints should not initialize
