@@ -557,33 +557,48 @@ _DEFAULT_THINKING_OFF_COMPACT = (
     "setthinking=thinking|default(false)",
 )
 _GENERATION_TAG_RE = re.compile(r"\{%[+-]?\s*(?:end)?generation\s*[+-]?%\}")
-_JINJA_CODE_BLOCK_RE = re.compile(r"\{%.*?%\}|\{\{.*?\}\}", re.DOTALL)
-_STANDALONE_THINKING_RE = re.compile(
-    r"(?<![A-Za-z0-9_])(?:"
-    r"thinking\s+is\s"
-    r"|thinking\s*=="
-    r"|(?:el)?if\s+thinking(?![A-Za-z0-9_])"
-    r"|set\s+thinking(?![A-Za-z0-9_])"
-    r")"
-)
 _THINK_LITERAL_RE = re.compile(r"</?think>")
 
 
-def _has_default_thinking_off_literal(tpl: str) -> bool:
-    lowered = tpl.lower()
-    if any(s in lowered for s in _DEFAULT_THINKING_OFF_STRINGS):
+def _jinja_code(env, tpl: str) -> str:
+    try:
+        parts: list[str] = []
+        for _lineno, token_type, value in env.lex(tpl):
+            if (
+                token_type in ("data", "string", "whitespace")
+                or token_type.startswith("comment")
+                or token_type.startswith("raw")
+            ):
+                if not parts or parts[-1] != " ":
+                    parts.append(" ")
+            else:
+                parts.append(value)
+        return "".join(parts)
+    except Exception:  # noqa: BLE001 - fall back to raw template on lex error
+        return tpl
+
+
+def _has_default_thinking_off_literal(code: str) -> bool:
+    if any(s in code for s in _DEFAULT_THINKING_OFF_STRINGS):
         return True
-    compact = re.sub(r"\s+", "", lowered)
+    compact = re.sub(r"\s+", "", code)
     return any(s in compact for s in _DEFAULT_THINKING_OFF_COMPACT)
 
 
-_QUOTED_LITERAL_RE = re.compile(r"'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\"")
-
-
-def _mentions_thinking_variable(tpl: str) -> bool:
-    for m in _JINJA_CODE_BLOCK_RE.finditer(tpl):
-        stripped = _QUOTED_LITERAL_RE.sub("''", m.group(0))
-        if _STANDALONE_THINKING_RE.search(stripped) is not None:
+def _mentions_thinking_variable(code: str) -> bool:
+    needle = "thinking"
+    start = 0
+    while (idx := code.find(needle, start)) != -1:
+        start = idx + len(needle)
+        before = code[:idx]
+        if before and (before[-1].isalnum() or before[-1] == "_"):
+            continue
+        after = code[start:]
+        if (
+            after.startswith(" is ")
+            or after.startswith(" ==")
+            or (before.endswith(("if ", "set ")) and after.startswith(" "))
+        ):
             return True
     return False
 
@@ -636,6 +651,8 @@ def _expr_references_add_gen_prompt(node) -> bool:
         return _expr_references_add_gen_prompt(
             node.left
         ) or _expr_references_add_gen_prompt(node.right)
+    if isinstance(node, jinja2.nodes.Concat):
+        return any(_expr_references_add_gen_prompt(child) for child in node.nodes)
     if isinstance(node, jinja2.nodes.Compare):
         return _expr_references_add_gen_prompt(node.expr) or any(
             _expr_references_add_gen_prompt(op.expr) for op in node.ops
@@ -748,10 +765,7 @@ def _detect_ast_prefill_think(ast) -> tuple[bool, bool]:
             for text in _stmt_literals(stmt):
                 if "<think>" in text:
                     return True
-            if isinstance(stmt, jinja2.nodes.For):
-                if _subtree_has_think(stmt.body):
-                    return True
-            elif isinstance(stmt, jinja2.nodes.If):
+            if isinstance(stmt, jinja2.nodes.If):
                 _, true_body, false_body = _if_branches(stmt)
                 if _subtree_has_think(true_body) or _subtree_has_think(false_body):
                     return True
@@ -763,43 +777,26 @@ def _detect_ast_prefill_think(ast) -> tuple[bool, bool]:
             for text in _stmt_literals(stmt):
                 for match in _THINK_LITERAL_RE.finditer(text):
                     cur = match.group(0) == "<think>"
-            if isinstance(stmt, jinja2.nodes.For):
-                cur = _think_block_open_after(stmt.body, cur)
-            elif isinstance(stmt, jinja2.nodes.If):
+            if isinstance(stmt, jinja2.nodes.If):
                 _, true_body, false_body = _if_branches(stmt)
                 cur = _think_block_open_after(
                     true_body, cur
                 ) or _think_block_open_after(false_body, cur)
         return cur
 
-    def _has_gen_prompt_true_body_think(stmts) -> bool:
-        for stmt in stmts:
-            if isinstance(stmt, jinja2.nodes.For) and _has_gen_prompt_true_body_think(
-                stmt.body
-            ):
-                return True
-            if isinstance(stmt, jinja2.nodes.If):
-                test, true_body, false_body = _if_branches(stmt)
-                if _expr_references_add_gen_prompt(test) and _subtree_has_think(
-                    true_body
-                ):
-                    return True
-                if _has_gen_prompt_true_body_think(
-                    true_body
-                ) or _has_gen_prompt_true_body_think(false_body):
-                    return True
-        return False
-
+    think_in_prefill = False
     prefill_opens_think_block = False
 
     def _walk_stmts(stmts) -> None:
-        nonlocal prefill_opens_think_block
+        nonlocal think_in_prefill, prefill_opens_think_block
         for stmt in stmts:
             if isinstance(stmt, jinja2.nodes.For):
                 _walk_stmts(stmt.body)
             elif isinstance(stmt, jinja2.nodes.If):
                 test, true_body, false_body = _if_branches(stmt)
                 if _expr_references_add_gen_prompt(test):
+                    if _subtree_has_think(true_body):
+                        think_in_prefill = True
                     truth = _generation_prompt_truth(test)
                     if truth is True:
                         prefill_opens_think_block = _think_block_open_after(
@@ -815,11 +812,9 @@ def _detect_ast_prefill_think(ast) -> tuple[bool, bool]:
                         ) or _think_block_open_after(
                             false_body, prefill_opens_think_block
                         )
-                else:
-                    _walk_stmts(true_body)
-                    _walk_stmts(false_body)
+                _walk_stmts(true_body)
+                _walk_stmts(false_body)
 
-    think_in_prefill = _has_gen_prompt_true_body_think(ast.body)
     _walk_stmts(ast.body)
     return think_in_prefill, prefill_opens_think_block
 
@@ -845,6 +840,14 @@ def _smg_template_prep_state(env, tpl: str) -> tuple[tuple, bool]:
         except Exception:  # noqa: BLE001 - probe fallback
             return None
 
+    code_tpl = _jinja_code(env, cleaned_tpl)
+    has_boolean_switch = "enable_thinking" in code_tpl or _mentions_thinking_variable(
+        code_tpl
+    )
+    boolean_text_default = (
+        not _has_default_thinking_off_literal(code_tpl) if has_boolean_switch else True
+    )
+
     text_key: str | None = None
     text_default: bool = True
     if (
@@ -855,18 +858,18 @@ def _smg_template_prep_state(env, tpl: str) -> tuple[tuple, bool]:
         text_key = "reasoning_effort"
         text_default = True
     elif (
-        "thinking_mode ==" in cleaned_tpl
-        or "if thinking_mode" in cleaned_tpl
-        or "thinking_mode is defined" in cleaned_tpl
+        "thinking_mode ==" in code_tpl
+        or "if thinking_mode" in code_tpl
+        or "thinking_mode is defined" in code_tpl
     ):
         text_key = "thinking_mode"
         text_default = False
-    elif "enable_thinking" in cleaned_tpl:
+    elif "enable_thinking" in code_tpl:
         text_key = "enable_thinking"
-        text_default = not _has_default_thinking_off_literal(cleaned_tpl)
-    elif _mentions_thinking_variable(cleaned_tpl):
+        text_default = boolean_text_default
+    elif _mentions_thinking_variable(code_tpl):
         text_key = "thinking"
-        text_default = not _has_default_thinking_off_literal(cleaned_tpl)
+        text_default = boolean_text_default
 
     thinking_key: str | None = None
     enable_thinking_alias = False
@@ -974,7 +977,7 @@ def _smg_template_prep_state(env, tpl: str) -> tuple[tuple, bool]:
                     elif out_def == k_on:
                         toggle_default = True
                 if toggle_default is None:
-                    toggle_default = text_default
+                    toggle_default = boolean_text_default
             else:
                 thinking_mode_words = False
                 toggle_default = False
