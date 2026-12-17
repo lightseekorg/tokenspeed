@@ -59,9 +59,7 @@ __device__ __forceinline__ uint32_t find_bin_n(const uint32_t* hist,
 }
 
 // Requires count >= topk (callers recover rows with fewer candidates).
-// Return false when the FP24 boundary contains more keys than fit. The
-// caller then resolves the original FP32 scores with the exact rescan.
-__device__ inline bool select_row(uint32_t* codes, uint32_t count,
+__device__ inline void select_row(uint32_t* codes, uint32_t count,
                                   const uint16_t* values, const int32_t* packed,
                                   int32_t* out, uint32_t topk, uint32_t* hist) {
   const uint32_t lane = threadIdx.x & 31;
@@ -131,7 +129,7 @@ __device__ inline bool select_row(uint32_t* codes, uint32_t count,
   uint32_t pos = 0;
 #pragma unroll 1
   for (uint32_t tie = 0; tie < 2; ++tie) {
-    for (uint32_t j0 = 0; j0 < count && pos <= topk; j0 += 32 * kUnroll) {
+    for (uint32_t j0 = 0; j0 < count && pos < topk; j0 += 32 * kUnroll) {
       bool pass[kUnroll];
       int32_t p[kUnroll];
 #pragma unroll
@@ -150,7 +148,6 @@ __device__ inline bool select_row(uint32_t* codes, uint32_t count,
       }
     }
   }
-  return pos == topk;
 }
 
 // Register samples per lane for the sampled bracket of select_staged_row.
@@ -448,9 +445,8 @@ __device__ __noinline__ inline bool select_staged_row(
         pt += __popc(mt);
       }
     }
-    // A code spanning both sides of K can hide distinct FP32 scores.
-    return pt == topk;
   }
+  return true;
 }
 
 }  // namespace fused_mqa_topk::selection

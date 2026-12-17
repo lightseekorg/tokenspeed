@@ -282,8 +282,8 @@ void check_aligned(const TensorView& t, const char* name) {
 // relative to the row's start (key - start, the top_k_per_row_prefill
 // convention), unordered; -1 padded when fewer than K keys are visible. Rows
 // that see at most K keys get them all, in order. Exact up to ties: the gated
-// path ranks fp24 score codes. If a code straddles the cutoff, an exact
-// rescan ranks the block using fp32 scores.
+// path ranks fp24 score codes (the low 8 mantissa bits dropped), the exact
+// rescan ranks fp32 scores.
 //
 // All tensors are contiguous; q, k, scales, weights and out are 16-byte aligned
 // (TMA / vector stores).

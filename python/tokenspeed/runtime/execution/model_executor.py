@@ -3475,16 +3475,18 @@ class ModelExecutor:
                             time.perf_counter() - sampling_start
                         ) * 1000.0
 
+                use_throwaway = (
+                    num_extends > 0
+                    and global_server_args_dict["enable_prefill_throwaway"]
+                )
                 with nvtx_range(
                     f"forward_step ext={num_extends} dec={bs - num_extends}",
                     color="blue",
                 ), dsa_prefill_workspaces(
-                    enabled=num_extends > 0
-                    and global_server_args_dict["enable_throwaway_topk"],
+                    enabled=use_throwaway,
                     scratch=(
                         (workspace_pool(self.device), self.execution_stream)
-                        if num_extends > 0
-                        and global_server_args_dict["enable_throwaway_topk"]
+                        if use_throwaway
                         else None
                     ),
                 ):

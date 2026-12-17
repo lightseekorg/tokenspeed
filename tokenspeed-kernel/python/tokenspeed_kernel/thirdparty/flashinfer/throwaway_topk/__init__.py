@@ -22,8 +22,6 @@
 
 import os
 from functools import cache
-from importlib.util import module_from_spec, spec_from_file_location
-from inspect import signature
 
 import torch
 from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._tiles import (
@@ -33,8 +31,7 @@ from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._tiles import (
     query_rows_per_tile,
 )
 
-_PRIMSTS = os.environ.get("TOKENSPEED_THROWAWAY_PRIMSTS") == "1"
-
+MIN_KEY_ROWS = 1 << 16
 MAX_KEY_ROWS = 1 << 20
 CANDIDATE_MAX_FACTOR = 18
 
@@ -90,7 +87,7 @@ def warmup_kimi_prefill(
     weights = torch.empty((max_tile, 32), device=device, dtype=logits_dtype)
     bounds = torch.zeros(max_tile, device=device, dtype=torch.int32)
     out = torch.empty((max_tile, 2048), device=device, dtype=torch.int32)
-    for key_exp in range(12, max_keys.bit_length()):
+    for key_exp in range(MIN_KEY_ROWS.bit_length() - 1, max_keys.bit_length()):
         capacity = 1 << key_exp
         limit = min(max_tile, query_tile_limit(capacity, logits_dtype, index_k_format))
         for tile_exp in range(3, limit.bit_length()):
@@ -110,27 +107,6 @@ def warmup_kimi_prefill(
                 ),
                 query_scales=None if query_scales is None else query_scales[:tile],
             )
-
-
-@cache
-def _mxfp4_bf16_prefill():
-    # Isolate the MXFP4 sampler from concurrent FlashInfer plan constructors.
-    from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill import api
-
-    spec = spec_from_file_location(f"{api.__package__}._kimi_mxfp4_bf16", api.__file__)
-    if spec is None or spec.loader is None:
-        raise ImportError("Cannot load FlashInfer's selective prefill implementation")
-    private = module_from_spec(spec)
-    spec.loader.exec_module(private)
-    original_policy = private._row_sampling_policy
-
-    def sampling_policy(*args, **kwargs):
-        return dict(
-            original_policy(*args, **kwargs), count_override=2048, rank_sigma=5.0
-        )
-
-    private._row_sampling_policy = sampling_policy
-    return private.ThrowawayTopK
 
 
 def select_prefill_backend(
@@ -154,10 +130,19 @@ def select_prefill_backend(
     return "cutedsl"
 
 
-@cache
-def _supports_backend(constructor) -> bool:
-    # CuTeDSL-only builds have no backend keyword.
-    return "backend" in signature(constructor).parameters
+def _primsts_enabled() -> bool:
+    value = os.environ.get("TOKENSPEED_THROWAWAY_PRIMSTS", "0")
+    if value not in ("0", "1"):
+        raise ValueError("TOKENSPEED_THROWAWAY_PRIMSTS must be 0 or 1")
+    return value == "1"
+
+
+def validate_prefill_throwaway_backend() -> None:
+    """Validate backend selection and load the prefill dependencies at startup."""
+    _primsts_enabled()
+    from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.api import (  # noqa: F401
+        ThrowawayTopK,
+    )
 
 
 def prepare_kimi_prefill(
@@ -186,7 +171,7 @@ def prepare_kimi_prefill(
     An optional candidate_workspace(words, device) lends frozen stream-local
     scratch. The caller must reacquire it before each reuse of the plan.
     """
-    from flashinfer.experimental.attn_scores.kernels.selective_topk.api import (
+    from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.api import (
         ThrowawayTopK,
     )
 
@@ -202,18 +187,11 @@ def prepare_kimi_prefill(
         len(keys),
         mxfp4=mxfp4,
         logits_dtype=logits_dtype,
-        enable_primsts=_PRIMSTS,
+        enable_primsts=_primsts_enabled(),
     )
-    # The plan owns its input bindings. Only candidate storage is shared.
-    if len(q) >= 1024 and candidate_workspace is not None:
+    if candidate_workspace is not None:
         policy["candidate_workspace"] = candidate_workspace
-    constructor = _mxfp4_bf16_prefill() if native_mxfp4 else ThrowawayTopK
-    model = {} if native_mxfp4 else {"model_config": "Kimi-K3.1-Pro"}
-    if _supports_backend(constructor):
-        model["backend"] = backend
-    elif backend == "primsts":
-        raise RuntimeError("PrimsTS requires a backend-aware FlashInfer prefill build")
-    plan = constructor(
+    plan = ThrowawayTopK(
         q,
         keys,
         weights,
@@ -223,14 +201,14 @@ def prepare_kimi_prefill(
         q_scale=query_scales,
         out=out,
         top_k=2048,
-        **model,
+        backend=backend,
         compression_ratio=1,
         logits_dtype=logits_dtype,
         math_mode="native_bf16" if logits_dtype == torch.bfloat16 else "relu_strict",
         pdl=enable_pdl,
         _filter_config=policy,
     )
-    if "backend" in model and plan.resolved_backend != backend:
+    if plan.resolved_backend != backend:
         raise RuntimeError(f"Requested {backend} prefill, got {plan.resolved_backend}")
     if backend == "primsts" and native_mxfp4:
         if not plan.prims_mxfp4:
@@ -241,8 +219,7 @@ def prepare_kimi_prefill(
                 "FlashInfer did not bind the requested PrimsTS candidate filter"
             )
         # The bound stages no longer need closures that retain device tensors.
-        for engine in (plan, plan._backend):
-            engine._candidate_choices = ()
-            engine._candidate_build = None
-            engine._candidate_sample = None
+        plan._candidate_choices = ()
+        plan._candidate_build = None
+        plan._candidate_sample = None
     return plan

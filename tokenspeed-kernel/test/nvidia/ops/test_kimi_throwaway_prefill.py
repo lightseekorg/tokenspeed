@@ -40,6 +40,14 @@ from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk import (
 from utils import assert_no_cute_compile, assert_no_triton_compile
 
 
+def test_invalid_prefill_backend_setting(monkeypatch):
+    from tokenspeed_kernel.ops.attention.dsa import validate_prefill_throwaway_backend
+
+    monkeypatch.setenv("TOKENSPEED_THROWAWAY_PRIMSTS", "maybe")
+    with pytest.raises(ValueError, match="TOKENSPEED_THROWAWAY_PRIMSTS"):
+        validate_prefill_throwaway_backend()
+
+
 @pytest.mark.parametrize(
     "mxfp4,dtype,rows,keys,enabled",
     [
@@ -103,7 +111,7 @@ def test_kimi_prefill_packed_ranges(rows, tmp_path):
     torch.manual_seed(43)
     device = torch.device("cuda")
     page_size = 64
-    keys = 65537 if rows == 24576 else 8193
+    keys = 65537 if rows in (131, 24576) else 8193
     pages = (keys + page_size - 1) // page_size
     payload = torch.randn(pages, page_size, 128, device=device).to(torch.float8_e4m3fn)
     exponents = torch.randint(
@@ -144,7 +152,7 @@ def test_kimi_prefill_packed_ranges(rows, tmp_path):
             index_k_cache=plane,
             page_size=page_size,
             slot_order="selection",
-            indexer_model="Kimi-K3.1-Pro",
+            solution="flashinfer_throwaway",
         )
 
     trace = tmp_path / "shapes.json"
@@ -154,7 +162,7 @@ def test_kimi_prefill_packed_ranges(rows, tmp_path):
             # The first scoring call after startup crosses both a query and a
             # key-capacity bucket that were only prepared, never executed.
             warmup_kimi_prefill(
-                q.device, 256, 16384, torch.float32, pdl_enabled(), "fp8_scaled"
+                q.device, 256, 131072, torch.float32, pdl_enabled(), "fp8_scaled"
             )
             with assert_no_cute_compile():
                 selected, counts = select(rows)
@@ -267,7 +275,6 @@ def test_dispatch_bypass_only_records_metadata(tmp_path):
     record_prefill_dispatch(
         str(tmp_path),
         "deep_gemm_dsa_prefill_topk",
-        "Kimi-K3.1-Pro",
         torch.tensor([MAX_KEY_ROWS + 1]),
         1,
         MAX_KEY_ROWS + 1,
@@ -307,7 +314,7 @@ def _exercise_request_recovery(rank, folder):
                     k,
                     k,
                     q,
-                    q,
+                    q if layer == 0 else None,
                     torch.tensor([0, 8]),
                     torch.tensor([8, 16]),
                     counts,
@@ -341,11 +348,16 @@ def test_severe_recovery_is_per_request_and_call_across_tp(tmp_path):
     assert not any(e["samples"] for e in events if not e["severe"])
     files = [name for e in sealed for name in e["samples"]]
     assert len(files) == len(set(files)) == len(list(tmp_path.glob("*.pt"))) == 8
+    fp8_files = set(sealed[1]["samples"])
     for name in files:
         saved = torch.load(tmp_path / name, weights_only=True)
         assert saved["case_fallback_rows"] == 4 and saved["request_id"] == "severe"
         value = 11 + saved["original_tile_index"]
-        assert saved["q"].tolist() == saved["q_scale"].tolist() == [[value]]
+        assert saved["q"].tolist() == [[value]]
+        if name in fp8_files:
+            assert saved["q_scale"] is None
+        else:
+            assert saved["q_scale"].tolist() == [[value]]
         assert saved["k"].tolist() == [11] * 8
         assert saved["original_tile_starts"].tolist() == [0, 8]
         assert saved["original_tile_ends"].tolist() == [8, 16]
@@ -362,7 +374,6 @@ def test_severe_recovery_is_per_request_and_call_across_tp(tmp_path):
 )
 @pytest.mark.parametrize("empty_padding", [False, True])
 def test_kimi_throwaway_recovery_captures_real_rows(tmp_path, empty_padding):
-    from tokenspeed_kernel.ops.attention.dsa.flashinfer_throwaway import _pad_row_bounds
     from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk import (
         prepare_kimi_prefill,
     )
@@ -380,9 +391,7 @@ def test_kimi_throwaway_recovery_captures_real_rows(tmp_path, empty_padding):
     ends = torch.full_like(starts, keys)
     indices = torch.empty(rows, 2048, device="cuda", dtype=torch.int32)
     if empty_padding:
-        starts, ends = _pad_row_bounds(
-            starts[:live_rows], ends[:live_rows], rows - live_rows
-        )
+        starts[live_rows:] = keys
     args = query, key, scale, weights, starts, ends
     plan = prepare_kimi_prefill(
         *args,
@@ -468,7 +477,6 @@ def test_mxfp4_selective_prefill_matches_native_bf16_scores(
         import sys
 
         from tokenspeed_kernel.ops.attention.dsa import (
-            dsa_prefill_query_ranges,
             dsa_prefill_workspaces,
         )
         from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk import (
@@ -486,7 +494,7 @@ def test_mxfp4_selective_prefill_matches_native_bf16_scores(
                 q_scales=qs[span],
                 logits_dtype=torch.bfloat16,
                 index_k_format="mxfp4",
-                indexer_model="Kimi-K3.1-Pro",
+                solution="flashinfer_throwaway",
                 batch_invariant=False,
                 slot_order="selection",
                 index_k_cache=plane.reshape(-1, 68),
@@ -503,17 +511,30 @@ def test_mxfp4_selective_prefill_matches_native_bf16_scores(
                 plans += 1
 
         profiler = sys.getprofile()
-        with dsa_prefill_workspaces(enabled=True), dsa_prefill_query_ranges(rows):
+        with dsa_prefill_workspaces(enabled=True):
             try:
                 sys.setprofile(count_preparations)
-                weights.neg_()
-                previous, _ = select_live_weights(slice(0, 9))
-                weights.neg_()
+                if rows == 1024:
+                    original = qs
+                    qs = qs.t().contiguous().t()
+                    with pytest.raises(
+                        ValueError, match="query scales must be contiguous"
+                    ):
+                        select_live_weights(slice(None))
+                    qs = original
+                previous, _ = select_live_weights(slice(None))
+                saved = previous.clone()
+                q, qs = dsa_quantize_index_query_mxfp4(
+                    torch.randn(rows, 32, 128, device=device, dtype=torch.bfloat16)
+                )
+                weights = -weights
+                starts, ends = starts.clone(), ends.clone()
                 selected, lengths = select_live_weights(slice(None))
+                assert torch.equal(previous, saved)
             finally:
                 sys.setprofile(profiler)
         assert plans == 1
-        assert not torch.equal(previous.sort(1).values, selected[:9].sort(1).values)
+        assert not torch.equal(previous.sort(1).values, selected.sort(1).values)
     finally:
         stop_shape_capture(tmp_path / "trace.json")
     assert (
@@ -644,7 +665,6 @@ def test_kimi_fp8_prefill_reuses_scratch_across_packed_ranges(rows):
                 index_k_cache=pages.view(-1, 132),
                 page_size=64,
                 slot_order="selection",
-                indexer_model="Kimi-K3.1-Pro",
                 solution="flashinfer_throwaway",
             )
             assert torch.all(lens == 2048)

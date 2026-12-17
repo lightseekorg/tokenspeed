@@ -232,19 +232,22 @@ table:
 
 ## Review DSA and MoE behavior
 
-On SM100 and SM103, `--enable-throwaway-topk` enables selective prefill
-for Kimi queries with at least 65,536 visible KV tokens. Each query in a
-packed batch is checked independently. The selector requires selection-order
-slots and leaves decode unchanged. It supports FP8 index Q/K and MXFP4
-with `--dsa-index-k-format mxfp4 --indexer-logits-dtype bfloat16`.
+On NVIDIA SM100 and SM103, `--enable-prefill-throwaway` enables selective
+top-k for Kimi-K3.1-Pro prefill. The selector runs on the whole scoring
+batch when any query sees at least 65,536 keys and the packed workspace
+holds at most 1,048,576 keys. Short batches keep the ordinary scorer.
+Decode is unchanged.
 
-CuTeDSL is the default backend when the flag is enabled. To use PrimsTS
-on eligible tiles, follow the [DSA kernel guide](../../tokenspeed-kernel/python/tokenspeed_kernel/ops/attention/dsa/README.md)
-and set `TOKENSPEED_THROWAWAY_PRIMSTS=1` before starting the server.
+The feature is off by default. It requires selection-order slots and
+non-bitwise numerics. Use FP8 index Q/K with FP32 logits or set
+`--dsa-index-k-format mxfp4 --indexer-logits-dtype bfloat16`. With KV
+parallelism, the selector runs on gathered histories. For DWDP16 prefill
+with DEP16 decode, add the flag only to the prefill command and use the
+same index-K cache format on both workers.
 
-A severe fallback sample contains the request’s Q/K tensors and the KV start
-and end offsets for every query in its tile. Replaying a mixed-request tile
-requires those offsets because neighboring rows affect the kernel’s traversal.
+CuTeDSL is the default backend. Set `TOKENSPEED_THROWAWAY_PRIMSTS=1`
+before starting the server to use PrimsTS on
+[eligible tiles](https://github.com/lightseekorg/tokenspeed/blob/main/tokenspeed-kernel/python/tokenspeed_kernel/ops/attention/dsa/README.md).
 
 The following constraints apply across deployment topologies:
 

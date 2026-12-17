@@ -3558,7 +3558,7 @@ def _check_kimi_throwaway_format_on_cuda(index_format):
                 batch_invariant=False,
                 index_k_cache=plane.view(-1, width + 4),
                 page_size=64,
-                indexer_model="Kimi-K3.1-Pro",
+                solution="flashinfer_throwaway",
                 slot_order="selection",
                 override=(
                     "flashinfer_throwaway_dsa_prefill_topk_mxfp4"
@@ -3579,26 +3579,27 @@ def _check_kimi_throwaway_format_on_cuda(index_format):
                 score(rows)
                 pool.allocate(((1 << 20,), torch.int32))[0].fill_(17)
                 score(rows)
-                if (
+                stream = torch.cuda.current_stream()
+                owner = current_dsa_prefill_workspaces()[(q.device, stream.cuda_stream)]
+                assert (owner.padding is None) == (rows != 257)
+                assert owner.candidate_workspace.pool is pool
+                assert (
+                    owner.plan._candidate_arena.data_ptr()
+                    == owner.candidate_workspace.pointer
+                )
+                use_prims = (
                     os.environ.get("TOKENSPEED_THROWAWAY_PRIMSTS") == "1"
                     and rows >= 1024
-                ):
-                    stream = torch.cuda.current_stream()
-                    owner = current_dsa_prefill_workspaces()[
-                        (q.device, stream.cuda_stream)
-                    ]
-                    assert owner.candidate_workspace.pool is pool
-                    assert (
-                        owner.plan._candidate_arena.data_ptr()
-                        == owner.candidate_workspace.pointer
+                    and (
+                        keys == 131072 or keys > 262144
+                        if mxfp4
+                        else 65536 <= keys <= 262144
                     )
-                    use_prims = (
-                        keys == 131072 or keys > 262144 if mxfp4 else keys <= 262144
-                    )
-                    assert owner.plan.resolved_backend == (
-                        "primsts" if use_prims else "cutedsl"
-                    )
-                    del owner
+                )
+                assert owner.plan.resolved_backend == (
+                    "primsts" if use_prims else "cutedsl"
+                )
+                del owner
         saved = [(t, t.data_ptr(), t.cpu()) for t in (q, weights, plane, out, lens)]
         if qs is not None:
             saved.append((qs, qs.data_ptr(), qs.cpu()))

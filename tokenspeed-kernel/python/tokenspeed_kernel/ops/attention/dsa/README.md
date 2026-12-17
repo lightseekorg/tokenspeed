@@ -35,11 +35,12 @@ without a matching native registration.
 
 ## Kimi-K3.1-Pro selective prefill
 
-On SM100/103, `--enable-throwaway-topk` selects the Kimi H32 prefill
-scorer for each query with at least 65,536 visible keys. Shorter ranges
-keep the ordinary scorer. Each rank prepares one plan per forward and
-rebinds the current layer’s queries, keys, scales and causal bounds.
-The result contains workspace indices with `-1` padding.
+On SM100/103, `--enable-prefill-throwaway` selects the Kimi H32 prefill
+scorer when any query in the scoring batch sees at least 65,536 keys.
+The decision precedes TP row splitting and applies to the whole batch
+or gathered KVP history group. Short batches and packed workspaces over
+1,048,576 keys keep the ordinary scorer. Each rank reuses a plan across
+layers for a given tile shape. It returns workspace indices with `-1` padding.
 
 CuTeDSL is the default. Set `TOKENSPEED_THROWAWAY_PRIMSTS=1` to use
 PrimsTS on the following 1,024-row tiles. All other tiles use CuTeDSL.
@@ -49,26 +50,24 @@ PrimsTS on the following 1,024-row tiles. All other tiles use CuTeDSL.
 | FP8 | FP32 | 64K through 256K |
 | MXFP4 | BF16 | 128K or above 256K |
 
-For both backends, apply [the backend patch](../../../thirdparty/flashinfer/throwaway_topk/prefill_backends.patch)
-with `git apply /path/to/prefill_backends.patch` from the FlashInfer
-source root at `2a3fd555c377f25c1050ff5a2e892710546d0858`. The patch
-uses Git copy records to derive the two MXFP4 filters from their upstream
-kernels. The CuTeDSL-only FlashInfer 0.7.7 build can instead use the
-[workspace patch](../../../thirdparty/flashinfer/throwaway_topk/candidate_workspace.patch)
-with `patch -p1` from the package parent.
+The [vendored prefill kernels](../../../thirdparty/flashinfer/throwaway_topk/_vendor/NOTICE)
+use the pinned FlashInfer package without local patches. Aligned full
+tiles bind live queries, scales, weights, causal bounds and output at launch.
+Only partial tiles and unaligned bounds need staging. Gathered K and its
+scales keep the same addresses across layers.
 
 Both MXFP4 backends use 2,048 samples and rank sigma 5. The candidate cap
 is 15 times top-k for 1,024 rows and 24 otherwise. FP8 with FP32 logits
 uses a factor of 8 for long tiles. The plan borrows frozen stream-local
-scratch for at least 1,024 rows when the entire candidate arena fits.
+scratch for any tile whose entire candidate arena fits.
 Capture, a different stream, or insufficient capacity requires a private
 arena. The plan reacquires the same address before each reuse. It never
-grows the shared pool. Inputs and output bindings stay private.
+grows the shared pool.
 
 FlashInfer accepts up to 1,048,576 contiguous keys. For 64K or more keys,
 FP8 with FP32 logits uses up to 1,024 queries per tile. MXFP4 with BF16
 logits uses up to 2,048 queries at 64K keys and 1,024 above 64K.
-FP8 with BF16 logits uses up to 8,192. Empty intervals pad partial tiles.
+Empty intervals pad partial tiles.
 Only live rows with too few candidates or an overflow require exact recovery.
 
 For diagnostics, set `TOKENSPEED_THROWAWAY_TOPK_CAPTURE_DIR` and create

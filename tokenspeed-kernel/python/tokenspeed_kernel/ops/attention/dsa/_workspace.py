@@ -28,7 +28,11 @@ _prefill_workspaces: ContextVar[dict | None] = ContextVar(
 
 @contextmanager
 def dsa_prefill_workspaces(*, enabled: bool, scratch=None):
-    """Share scratch between indexer layers for one forward, then release all references."""
+    """Scope stream-local indexer plans to one forward.
+
+    When enabled, scratch may supply a frozen pool and its execution stream.
+    Exiting the context releases the plans and restores the previous scope.
+    """
     token = _prefill_workspaces.set({"scratch": scratch} if enabled else None)
     try:
         yield
@@ -39,22 +43,3 @@ def dsa_prefill_workspaces(*, enabled: bool, scratch=None):
 def current_dsa_prefill_workspaces():
     """Return this forward's stream-local workspace owners, if enabled."""
     return _prefill_workspaces.get()
-
-
-_query_range_rows: ContextVar[int] = ContextVar(
-    "dsa_prefill_query_range_rows", default=0
-)
-
-
-@contextmanager
-def dsa_prefill_query_ranges(max_rows: int):
-    """Size the shared query tile for the largest eligible range on this rank."""
-    token = _query_range_rows.set(max_rows)
-    try:
-        yield
-    finally:
-        _query_range_rows.reset(token)
-
-
-def current_dsa_prefill_query_rows() -> int:
-    return _query_range_rows.get()

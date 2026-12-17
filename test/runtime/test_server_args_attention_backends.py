@@ -53,9 +53,9 @@ class TestAttentionBackendChoices:
         return parser
 
     @pytest.mark.parametrize(
-        ("flags", "enabled"), [([], False), (["--enable-throwaway-topk"], True)]
+        ("flags", "enabled"), [([], False), (["--enable-prefill-throwaway"], True)]
     )
-    def test_throwaway_topk_worker_setting(self, flags, enabled):
+    def test_prefill_throwaway_worker_setting(self, flags, enabled):
         from tokenspeed.runtime.utils.env import (
             global_server_args_dict,
             global_server_args_dict_update,
@@ -66,7 +66,7 @@ class TestAttentionBackendChoices:
             global_server_args_dict_update(
                 prepare_server_args(["--model", "x", *flags])
             )
-            assert global_server_args_dict["enable_throwaway_topk"] is enabled
+            assert global_server_args_dict["enable_prefill_throwaway"] is enabled
         finally:
             global_server_args_dict.update(previous)
 

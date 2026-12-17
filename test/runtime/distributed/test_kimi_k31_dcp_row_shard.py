@@ -154,11 +154,7 @@ def _row_shard_case(
         _assert_close_to_reference(got, reference.float(), fraction)
 
 
-def _extend_requests(attention, comm, router, pool, hidden, *, slots, spans, tables):
-    """One EXTEND forward of request ``r``'s rows ``spans[r] = (prefix, end)``
-    of ``hidden[r]`` in request slot ``slots[r]`` with block table
-    ``tables[r]``, the rows before each prefix being cached; their outputs,
-    request-major."""
+def _extend_context(router, pool, slots, spans, tables):
     from test.runtime.test_kimi_k31 import FULL_ATTENTION
 
     from tokenspeed.runtime.execution.context import ForwardContext
@@ -190,7 +186,7 @@ def _extend_requests(attention, comm, router, pool, hidden, *, slots, spans, tab
         query_shard=None,
         block_tables_cpu={FULL_ATTENTION: table},
     )
-    ctx = ForwardContext(
+    return ForwardContext(
         attn_backend=router,
         token_to_kv_pool=pool,
         bs=count,
@@ -199,6 +195,14 @@ def _extend_requests(attention, comm, router, pool, hidden, *, slots, spans, tab
         forward_mode=ForwardMode.EXTEND,
         output_layout=ForwardOutputLayout(count, count, 0, 1),
     )
+
+
+def _extend_requests(attention, comm, router, pool, hidden, *, slots, spans, tables):
+    """One EXTEND forward of request ``r``'s rows ``spans[r] = (prefix, end)``
+    of ``hidden[r]`` in request slot ``slots[r]`` with block table
+    ``tables[r]``, the rows before each prefix being cached; their outputs,
+    request-major."""
+    ctx = _extend_context(router, pool, slots, spans, tables)
     positions = torch.cat([torch.arange(p, e, device="cuda") for p, e in spans])
     with torch.no_grad():
         return attention(
@@ -378,3 +382,100 @@ def test_kvp2_row_sharded_prefill_projects_values_like_one_rank(ranks):
     ranks.run(2, _row_shard_case, torch.float8_e4m3fn, 4, 8e-2, 48, 2048, None, True)
     # The group keeps its decode exchange and value tail for its lifetime.
     ranks.close()
+
+
+def _throwaway_history_case(rank: int):
+    import json
+    from dataclasses import replace
+    from tempfile import TemporaryDirectory
+    from test.runtime.test_kimi_k31 import _k31_attention_stack
+
+    from tokenspeed_kernel.ops.attention.dsa import dsa_prefill_workspaces
+    from tokenspeed_kernel.profiling import start_shape_capture, stop_shape_capture
+
+    from tokenspeed.runtime.layers.attention.backends.paged.dsa import DSABackend
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+
+    world = dist.get_world_size()
+    rows, keys, topk = 8192, 65536, 2048
+    with pytest.MonkeyPatch.context() as patch, TemporaryDirectory() as folder:
+        for key, value in dict(
+            enable_prefill_throwaway=True,
+            dsa_index_k_format="mxfp4",
+            indexer_logits_dtype="bfloat16",
+        ).items():
+            patch.setitem(global_server_args_dict, key, value)
+        attention, _, router, pool = _k31_attention_stack(
+            kv_cache_dtype=torch.float8_e4m3fn,
+            spec_width=1,
+            heads=96 // world,
+            index_topk=topk,
+            kvp_size=world,
+            kvp_rank=rank,
+            full_blocks=keys // _BLOCK + world,
+            context_len=keys + world * _BLOCK,
+            dsa_index_k_format="mxfp4",
+            dsa_kernel_solution=None,
+        )
+        # The stack constructs local projection heads. Selection uses the real TP group.
+        attention.mapping = global_server_args_dict["mapping"]
+        (leaf,) = [x for x in router.leaves.values() if isinstance(x, DSABackend)]
+        tables = [list(range(1, keys // _BLOCK + 1))]
+        _extend_context(router, pool, [0], [(keys - rows - 1, keys - 1)], tables)
+        if not leaf._history_rows_sharded:
+            assert leaf.history_prefill_plan() is None
+        ctx = _extend_context(router, pool, [0], [(keys - rows, keys)], tables)
+        plan = leaf.history_prefill_plan()
+        assert plan is not None
+        (group,) = plan.groups
+        page = pool.index_k_page_size
+        plane = pool.get_index_k_buffer(3).view(-1, page * 68)
+        # All keys are -1 except the first topk logical keys, which are +1.
+        plane[:, : page * 64].fill_(0xAA)
+        plane[:, page * 64 :].fill_(127)
+        pages = plan.page_table[0, : topk // page].long() - rank * group.send_pages
+        owned = pages[(pages >= 0) & (pages < group.send_pages)]
+        plane[group.fetch_pages[owned], : page * 64] = 0x22
+        ends = torch.arange(keys - rows + 1, keys + 1, dtype=torch.int32)
+        trace = Path(folder) / "kernels.json"
+        start_shape_capture()
+        try:
+            with dsa_prefill_workspaces(enabled=True):
+                ids, lengths = attention._select_history_prefill_topk_rows(
+                    replace(ctx, attn_backend=leaf),
+                    plan,
+                    q=torch.ones(rows, 32, 128, device="cuda", dtype=torch.bfloat16),
+                    weights=torch.ones(rows, 32, device="cuda", dtype=torch.bfloat16),
+                    row_starts=torch.zeros_like(ends, device="cuda"),
+                    row_ends=ends.cuda(),
+                    candidate_lens_cpu=ends,
+                    max_logits_bytes=512 << 20,
+                    topk=topk,
+                    query_proj=None,
+                )
+        finally:
+            stop_shape_capture(trace)
+        selected = [
+            x for x in json.loads(trace.read_text()) if x["mode"] == "dsa_prefill_topk"
+        ]
+        assert [x["kernel_name"] for x in selected] == [
+            "flashinfer_throwaway_dsa_prefill_topk_mxfp4"
+        ]
+        expected_rows = rows // world if plan.rows_sharded else rows
+        assert ids.shape == (expected_rows, topk)
+        assert torch.all(lengths == topk)
+        assert torch.equal(
+            ids.sort(1).values, torch.arange(topk, device="cuda").expand(len(ids), -1)
+        )
+
+
+@pytest.mark.parametrize("world_size", [2, 8])
+def test_kvp_throwaway_at_batch_boundary(ranks, world_size):
+    from tokenspeed_kernel.ops.attention.dsa import supports_prefill_throwaway
+    from tokenspeed_kernel.platform import current_platform
+
+    if torch.cuda.device_count() < world_size or not supports_prefill_throwaway(
+        current_platform()
+    ):
+        pytest.skip(f"requires {world_size} SM100/103 GPUs")
+    ranks.run(world_size, _throwaway_history_case)

@@ -131,7 +131,7 @@ class RequestRecovery:
             query, weights, query_scales = (
                 query.clone(),
                 weights.clone(),
-                query_scales.clone(),
+                None if query_scales is None else query_scales.clone(),
             )
             if binding not in self.bound_keys:
                 self.bound_keys[binding] = keys.clone(), scales.clone()
@@ -240,9 +240,7 @@ def observe_requests(directory, requests, layer, *, rank, size, group, split):
         _current.reset(token)
 
 
-def record_prefill_dispatch(
-    directory, kernel, indexer_model, lengths, rows, workspace_keys
-):
+def record_prefill_dispatch(directory, kernel, lengths, rows, workspace_keys):
     """Record dispatch counts. Only a severe selective call can write tensor inputs."""
     root = Path(directory)
     if not (root / "collect").is_file():
@@ -252,10 +250,8 @@ def record_prefill_dispatch(
         "flashinfer_throwaway_dsa_prefill_topk_mxfp4",
     }:
         route = "throwaway"
-    elif indexer_model == "Kimi-K3.1-Pro":
-        route = (
-            "workspace_capacity" if workspace_keys > MAX_KEY_ROWS else "other_kernel"
-        )
+    elif workspace_keys > MAX_KEY_ROWS:
+        route = "workspace_capacity"
     else:
         route = (
             "below_64k"
@@ -287,22 +283,24 @@ def run_with_diagnostics(
     directory,
     query_scales=None,
     binding=None,
+    inputs=None,
 ):
     """Run one instrumented tile and report real recompute rows to the request-level observer."""
     root = Path(directory)
     # Skip startup traffic until collection is explicitly enabled.
     if not (root / "collect").is_file():
-        plan.run()
+        plan.run() if inputs is None else plan.run(inputs)
         return
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError("Throwaway recovery diagnostics require eager prefill")
+    topk = plan.output.shape[1] if inputs is None else inputs[-1].shape[1]
     for name, stage in plan.stages:
         if name == "K4":
             # K2 subtracts 2**24 from the count for each overflowing candidate
             # bank. Other nonnegative short counts missed the sampled cutoff.
             counts = plan.counts.cpu()
             spans = (ends - starts).cpu()
-            needs = (spans > plan.output.shape[1]) & (counts < plan.output.shape[1])
+            needs = (spans > topk) & (counts < topk)
             queue = plan.recovery_queue.cpu()
             queued = queue[1 : 1 + int(queue[0])].tolist()
             expected = (
@@ -350,4 +348,4 @@ def run_with_diagnostics(
             worker = f"{socket.gethostname()}-{os.getpid()}"
             with (root / f"{worker}.jsonl").open("a") as stream:
                 stream.write(json.dumps(record) + "\n")
-        stage.run()
+        stage.run() if inputs is None else stage.run(inputs)

@@ -19,8 +19,9 @@
 # SOFTWARE.
 """The fused index scoring + top-k kernel against separate scoring and top-k.
 
-A 24-bit candidate code that straddles the cutoff requires FP32 rescoring.
-Compare selected scores so equal scores can have different key indices.
+The fused kernel ranks 24-bit score codes, so it may swap keys whose scores
+tie at the k-th place to that precision; every other selected key must be in
+the exact top-k of the DeepGEMM scores.
 """
 
 from __future__ import annotations
@@ -257,22 +258,3 @@ def test_beats_dense_follows_the_measured_thresholds() -> None:
         device, topk=2048, **{**quarter, "dense_rows": quarter["rows"]}
     )
     assert fused_mqa_topk.beats_dense(device, topk=2048, **quarter)
-
-
-def test_fused_topk_resolves_fp24_boundary_in_fp32() -> None:
-    """Truncating scores must not break a near tie across the top-k cutoff."""
-    rows = 1024
-    q, k, scale_words, weights, starts, ends = _inputs(rows)
-    starts.zero_()
-    ends.fill_(_SECOND_KEYS)
-    out = torch.empty(rows, _TOPK, dtype=torch.int32, device="cuda")
-    fused_mqa_topk.fused_mqa_topk_prefill(
-        q, k, fused_mqa_topk.key_scales(scale_words), weights, starts, ends, out
-    )
-    unit = torch.full((rows, _HEADS), 0x7F7F7F7F, dtype=torch.int32, device="cuda")
-    scores = deep_gemm.fp8_fp4_mqa_logits(
-        (q, unit), (k, scale_words), weights, starts, ends, max_seqlen_k=_SECOND_KEYS
-    )[:, :_SECOND_KEYS]
-    actual = scores.gather(1, out.long()).sort(descending=True).values
-    expected = scores.topk(_TOPK).values
-    torch.testing.assert_close(actual, expected, rtol=2e-6, atol=2e-5)

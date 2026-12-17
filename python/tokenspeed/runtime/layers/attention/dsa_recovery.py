@@ -71,7 +71,7 @@ def observe_prefill_requests(split_rows):
         @wraps(select)
         def observed(self, *, q, **kwargs):
             requests = _requests.get()
-            if requests is None or self.prefill_indexer_model is None:
+            if requests is None or not self.enable_prefill_throwaway:
                 return select(self, q=q, **kwargs)
             mapping = self.mapping.attn
             group = (

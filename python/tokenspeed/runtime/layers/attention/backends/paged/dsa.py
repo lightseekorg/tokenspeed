@@ -30,6 +30,8 @@ from typing import TYPE_CHECKING
 import torch
 from tokenspeed_kernel.ops.attention.dsa import (
     MXFP4_INDEX_QUERY_FORMAT,
+    PREFILL_THROWAWAY_MAX_KEYS,
+    PREFILL_THROWAWAY_MIN_KEYS,
     dsa_decode,
     dsa_decode_dcp_records,
     dsa_decode_dcp_records_supported,
@@ -616,6 +618,15 @@ class DSABackend(PagedAttentionBackend):
         # inside the break and narrows the captured segments to live rows.
         self._history_prefill: bool = dsa_kvp_history_prefill(config)
         self._history_rows_sharded: bool = dsa_kvp_history_rows_sharded(config)
+        if (
+            global_server_args_dict["enable_prefill_throwaway"]
+            and not config.is_draft
+            and config.kvp_size > 1
+            and not self._history_prefill
+        ):
+            raise ValueError(
+                "--enable-prefill-throwaway with KVP requires gathered-history prefill"
+            )
         if self._history_rows_sharded:
             # NCCL connects the exchange's peers on its first all-to-all.
             connect_row_exchange(self.kvp_group, self.device)
@@ -1541,12 +1552,8 @@ class DSABackend(PagedAttentionBackend):
             and page_table_cpu is not None
         ):
             extend = extend_seq_lens_cpu[:num_extends]
-            # The host sums decide first: a short extend on a long prefix costs what the sharded arm always did.
-            if not self._history_rows_sharded or self._row_shards_kvp_extend(
-                rows=int(extend.sum()),
-                history_tokens=int(
-                    (extend_prefix_lens_cpu[:num_extends] + extend).sum()
-                ),
+            if self._gather_prefill_history(
+                extend, extend_prefix_lens_cpu[:num_extends]
             ):
                 histories = self._history_page_owners(
                     num_extends=num_extends,
@@ -1635,6 +1642,23 @@ class DSABackend(PagedAttentionBackend):
         selects over gathered history pages with the plan's slot map; None
         when the forward is not one."""
         return self.history_prefill
+
+    def _gather_prefill_history(
+        self, extend: torch.Tensor, prefix: torch.Tensor
+    ) -> bool:
+        """Use the same host lengths on every rank before starting collectives."""
+        if self._history_rows_sharded:
+            return self._row_shards_kvp_extend(
+                rows=int(extend.sum()), history_tokens=int((prefix + extend).sum())
+            )
+        if global_server_args_dict["enable_prefill_throwaway"]:
+            # With local heads on NVIDIA, gather only for a selective batch.
+            lengths = prefix + extend
+            return (
+                int(lengths.max()) >= PREFILL_THROWAWAY_MIN_KEYS
+                and int(lengths.sum()) <= PREFILL_THROWAWAY_MAX_KEYS
+            )
+        return True
 
     def _row_shards_kvp_extend(self, *, rows: int, history_tokens: int) -> bool:
         """Whether a pure KVP extend of ``rows`` rows over ``history_tokens``
