@@ -2352,6 +2352,11 @@ def invoke_gluon_mxfp4_moe_stage2_1x2(
             A_FORMAT=a_format,
             NUM_XCDS=_NUM_XCDS if _use_reduce else 1,
             num_warps=NUM_WARPS,
+            # The default scheduler grows the Kimi K3 prefill variant past
+            # 168 VGPRs, to two waves per SIMD; iterative-ilp keeps it as
+            # fast as before without forcing an occupancy that would make the
+            # larger variants spill.
+            llvm_fn_attrs="amdgpu-sched-strategy=iterative-ilp",
         )
 
     if _use_reduce and do_finalize:
