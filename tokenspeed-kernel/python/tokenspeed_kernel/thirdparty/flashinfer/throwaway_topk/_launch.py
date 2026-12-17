@@ -64,6 +64,12 @@ class _Arguments:
                 continue
             self.fixed[i] = None
 
+    def bound_slots(self):
+        for _, view in self.views:
+            yield view.slot
+        for _, child in self.nested:
+            yield from child.bound_slots()
+
     def bind(self, inputs):
         args = self.fixed.copy()
         for i, view in self.views:
@@ -93,6 +99,12 @@ class PrefillPlan:
     def __init__(self, prepared, inputs):
         slots = {v.data_ptr(): i for i, v in enumerate(inputs) if v is not None}
         self.stages = [(name, _Stage(stage, slots)) for name, stage in prepared.stages]
+        # Preparation must not substitute padded copies that would pin the first layer's data.
+        bound = {slot for _, stage in self.stages for slot in stage.args.bound_slots()}
+        names = ("query", "query scales", "weights", "starts", "ends", "output")
+        for i, (name, tensor) in enumerate(zip(names, inputs, strict=True)):
+            if tensor is not None and i not in bound:
+                raise ValueError(f"Prefill plan did not bind the live {name} tensor")
         self.resolved_backend = prepared.resolved_backend
         self._candidate_arena = prepared._candidate_arena
         self.recovery_queue = prepared.recovery_queue

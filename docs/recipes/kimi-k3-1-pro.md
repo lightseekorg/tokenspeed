@@ -233,10 +233,18 @@ table:
 ## Review DSA and MoE behavior
 
 On NVIDIA SM100 and SM103, `--enable-prefill-throwaway` enables selective
-top-k for Kimi-K3.1-Pro prefill. The selector runs on the whole scoring
-batch when any query sees at least 65,536 keys and the packed workspace
-holds at most 1,048,576 keys. Short batches keep the ordinary scorer.
-Decode is unchanged.
+top-k for Kimi-K3.1-Pro prefill. For an ordinary scoring batch or a gathered
+KV-parallel history group, Throwaway runs when any query sees at least
+65,536 keys and the packed group holds at most 1,048,576 keys. Other
+batches keep the ordinary scorer. Decode is unchanged.
+
+With row-sharded KV parallelism, the server first decides whether to gather
+history. It keeps the ordinary distributed scorer if total history exceeds
+48 tokens per new query row across the batch, or if any request’s history
+after padding for uneven page ownership exceeds the gather workspace.
+The workspace covers up to the smaller of the model context length and
+128K tokens. For example, an 8K extend with 256K of history exceeds this
+workspace even though it meets both scoring thresholds.
 
 The feature is off by default. It requires selection-order slots and
 non-bitwise numerics. Use FP8 index Q/K with FP32 logits or set

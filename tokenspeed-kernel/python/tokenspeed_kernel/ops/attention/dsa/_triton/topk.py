@@ -509,7 +509,8 @@ def prefill_topk_to_global_slots(
         "page_stride",
         "code_stride",
         "scale_stride",
-    ]
+    ],
+    do_not_specialize_on_alignment=["slots_ptr"],
 )
 def _gather_index_k_workspace_kernel(
     pages_ptr,
@@ -620,9 +621,8 @@ def gather_mxfp4_index_k_workspace_into(pages, slots, *, page_size, codes, scale
         "whead",
         "astride",
         "bstride",
-        "lstride",
     ],
-    do_not_specialize_on_alignment=["starts", "ends", "lens"],
+    do_not_specialize_on_alignment=["starts", "ends"],
 )
 def _bind_mxfp4_index_queries(
     q,
@@ -635,7 +635,6 @@ def _bind_mxfp4_index_queries(
     ow,
     oa,
     ob,
-    lens,
     live,
     qrow,
     qhead,
@@ -646,10 +645,8 @@ def _bind_mxfp4_index_queries(
     whead,
     astride,
     bstride,
-    lstride,
     HEADS: tl.constexpr,
     WIDTH: tl.constexpr,
-    TOPK: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
 ):
     if ENABLE_PDL:
@@ -675,19 +672,12 @@ def _bind_mxfp4_index_queries(
     tl.store(ow + row * HEADS + h, weight)
     tl.store(oa + row, start)
     tl.store(ob + row, end)
-    tl.store(
-        lens + row * lstride,
-        tl.minimum(TOPK, tl.maximum(0, end - start)),
-        mask=row < live,
-    )
     if ENABLE_PDL:
         tl.extra.cuda.gdc_launch_dependents()
 
 
-def bind_mxfp4_index_queries(
-    q, sf, weights, starts, ends, lens, *, outputs, topk, enable_pdl
-):
-    """Fill all prepared query rows and compute lengths, giving padded rows empty KV ranges."""
+def bind_mxfp4_index_queries(q, sf, weights, starts, ends, *, outputs, enable_pdl):
+    """Fill prepared query rows, giving padded rows empty KV ranges."""
     oq, osf, ow, oa, ob = outputs
     _bind_mxfp4_index_queries[(len(oq),)](
         q,
@@ -700,19 +690,47 @@ def bind_mxfp4_index_queries(
         ow,
         oa,
         ob,
-        lens,
         len(q),
         *q.stride(),
         *sf.stride(),
         *weights.stride(),
         starts.stride(0),
         ends.stride(0),
-        lens.stride(0),
         HEADS=q.shape[1],
         WIDTH=q.shape[2],
-        TOPK=topk,
         ENABLE_PDL=enable_pdl,
         num_warps=4,
+        **({"launch_pdl": True} if enable_pdl else {}),
+    )
+
+
+@triton.jit(do_not_specialize_on_alignment=["lens"])
+def _store_throwaway_positions(
+    ids, starts, ends, out, lens, TOPK: tl.constexpr, ENABLE_PDL: tl.constexpr
+):
+    row = tl.program_id(0).to(tl.int64)
+    offsets = row * TOPK + tl.arange(0, TOPK)
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
+    start = tl.load(starts + row)
+    end = tl.load(ends + row)
+    keys = tl.load(ids + offsets)
+    tl.store(out + offsets, tl.where(keys >= 0, keys - start, -1))
+    tl.store(lens + row, tl.minimum(TOPK, tl.maximum(0, end - start)))
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
+
+
+def store_throwaway_positions(ids, starts, ends, out, lens, *, enable_pdl):
+    """Convert packed indices to request positions while copying only live rows."""
+    _store_throwaway_positions[(len(out),)](
+        ids,
+        starts,
+        ends,
+        out,
+        lens,
+        TOPK=out.shape[1],
+        ENABLE_PDL=enable_pdl,
         **({"launch_pdl": True} if enable_pdl else {}),
     )
 

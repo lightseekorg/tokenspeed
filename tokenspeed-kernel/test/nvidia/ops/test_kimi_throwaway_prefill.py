@@ -22,20 +22,23 @@ import json
 
 import pytest
 import torch
-from tokenspeed_kernel.ops.attention.dsa import dsa_prefill_topk
+from tokenspeed_kernel.ops.attention.dsa import (
+    dsa_prefill_topk,
+    warmup_dsa_prefill_topk,
+)
 from tokenspeed_kernel.ops.attention.dsa._triton.topk import (
     _gather_index_k_workspace_kernel,
+    _store_throwaway_positions,
     gather_fp8_index_k_workspace,
     gather_index_k_workspace,
     gather_mxfp4_index_k_workspace,
 )
-from tokenspeed_kernel.platform import pdl_enabled
+from tokenspeed_kernel.ops.tuning import kernel_warmup
 from tokenspeed_kernel.profiling import start_shape_capture, stop_shape_capture
 from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk import (
     query_tile_limit,
     select_prefill_backend,
     serving_candidate_factor,
-    warmup_kimi_prefill,
 )
 from utils import assert_no_cute_compile, assert_no_triton_compile
 
@@ -161,10 +164,13 @@ def test_kimi_prefill_packed_ranges(rows, tmp_path):
         if rows == 131:
             # The first scoring call after startup crosses both a query and a
             # key-capacity bucket that were only prepared, never executed.
-            warmup_kimi_prefill(
-                q.device, 256, 131072, torch.float32, pdl_enabled(), "fp8_scaled"
-            )
-            with assert_no_cute_compile():
+            with kernel_warmup(enabled=True):
+                warmup_dsa_prefill_topk(
+                    q.device, torch.float32, "fp8_scaled", page_size=page_size
+                )
+            with assert_no_cute_compile(), assert_no_triton_compile(
+                _gather_index_k_workspace_kernel, _store_throwaway_positions
+            ):
                 selected, counts = select(rows)
         else:
             selected, counts = select(rows)
@@ -179,9 +185,8 @@ def test_kimi_prefill_packed_ranges(rows, tmp_path):
     cols = torch.arange(2048, device=device)
     valid = cols < counts[:, None]
     assert torch.equal(selected >= 0, valid)
-    assert (
-        (~valid) | ((selected >= starts[:, None]) & (selected < ends[:, None]))
-    ).all()
+    assert (selected[~valid] == -1).all()
+    assert ((~valid) | (selected < (ends - starts)[:, None])).all()
     ordered = selected.sort(dim=1).values
     assert ((ordered[:, 1:] < 0) | (ordered[:, 1:] != ordered[:, :-1])).all()
     logits_keys = payload.view(-1, 128).float()[slots]
@@ -200,7 +205,7 @@ def test_kimi_prefill_packed_ranges(rows, tmp_path):
         scores = (dots * (weights[row] * factors * 0.25)[:, None]).sum(0) * scales
         begin, end = starts[row].item(), ends[row].item()
         expected = scores[begin:end].topk(2048).values
-        actual = scores[selected[row].long()].sort(descending=True).values
+        actual = scores[begin:end][selected[row].long()].sort(descending=True).values
         torch.testing.assert_close(actual, expected, atol=2e-5, rtol=2e-6)
 
 
@@ -238,6 +243,8 @@ def test_kimi_gather_decodes_scales_and_zeroes_padding():
     with assert_no_triton_compile(_gather_index_k_workspace_kernel):
         check(127, 128)
         check(127, 129)
+        slots = slots[1:]
+        check(125, 128)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -377,7 +384,11 @@ def test_kimi_throwaway_recovery_captures_real_rows(tmp_path, empty_padding):
     from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk import (
         prepare_kimi_prefill,
     )
+    from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._launch import (
+        PrefillPlan,
+    )
     from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk.diagnostics import (
+        observe_requests,
         run_with_diagnostics,
     )
 
@@ -400,9 +411,10 @@ def test_kimi_throwaway_recovery_captures_real_rows(tmp_path, empty_padding):
         enable_pdl=False,
         candidate_max_factor=4
     )
-    from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk.diagnostics import (
-        observe_requests,
-    )
+
+    # A copied query during preparation would leave the caller's tensor unbound.
+    with pytest.raises(ValueError, match="did not bind the live query tensor"):
+        PrefillPlan(plan, (query.clone(), None, weights, starts, ends, indices))
 
     with observe_requests(
         tmp_path, {0: "req"}, 0, rank=0, size=1, group=None, split=False
@@ -553,7 +565,7 @@ def test_mxfp4_selective_prefill_matches_native_bf16_scores(
         max_seqlen_k=span,
     )
     assert logits.dtype == torch.bfloat16
-    offsets = (selected - starts[:, None]).long()
+    offsets = selected.long()
     assert (lengths == 2048).all() and (offsets >= 0).all() and (offsets < span).all()
     assert (offsets.sort(1).values.diff(dim=1) != 0).all()
     torch.testing.assert_close(
@@ -588,17 +600,13 @@ def test_bind_mxfp4_query_workspace_refreshes_padding_and_large_strides():
         w = sf.to(torch.bfloat16)
         ends = torch.arange(rows, device=device, dtype=torch.int32) + 2020
         starts = torch.arange(2 * rows, device=device, dtype=torch.int32)[1::2] // 8
-        lens = torch.empty(rows, device=device, dtype=torch.int32)
-        bind_mxfp4_index_queries(
-            q, sf, w, starts, ends, lens, outputs=outputs, topk=2048, enable_pdl=False
-        )
+        bind_mxfp4_index_queries(q, sf, w, starts, ends, outputs=outputs, enable_pdl=False)
         for live, padded in ((q, qbuf), (sf, sfbuf), (w, wbuf)):
             assert torch.equal(live, padded[:rows]) and not torch.count_nonzero(
                 padded[rows:]
             )
         assert torch.equal(abuf[:rows], starts) and torch.equal(bbuf[:rows], ends)
         assert (abuf[rows:] == ends[-1]).all() and (bbuf[rows:] == ends[-1]).all()
-        assert torch.equal(lens, (ends - starts).clamp(0, 2048))
 
     q = (
         torch.arange(tile * heads * width, device=device, dtype=torch.int32)
@@ -668,13 +676,13 @@ def test_kimi_fp8_prefill_reuses_scratch_across_packed_ranges(rows):
                 solution="flashinfer_throwaway",
             )
             assert torch.all(lens == 2048)
-            assert torch.all((ids >= starts[:live, None]) & (ids < ends[:live, None]))
+            assert torch.all((ids >= 0) & (ids < (ends - starts)[:live, None]))
             assert torch.all(ids.sort(1).values.diff(dim=1) > 0)
             for row in (0, rows // 2, live - 1):
                 lo, hi = int(starts[row]), int(ends[row])
                 dots = (values[row].float() @ codes[lo:hi].float().T).relu()
                 scores = (dots * (weights[row] * scales[row])[:, None]).sum(0)
-                observed = scores[ids[row].long() - lo].sort(descending=True).values
+                observed = scores[ids[row].long()].sort(descending=True).values
                 torch.testing.assert_close(
                     observed, scores.topk(2048).values, atol=2e-5, rtol=2e-6
                 )

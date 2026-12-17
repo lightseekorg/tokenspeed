@@ -31,9 +31,12 @@ from tokenspeed_kernel.ops.attention.dsa import (
 from tokenspeed_kernel.ops.attention.dsa._triton.topk import (
     bind_mxfp4_index_queries,
     combine_topk_weights,
+    gather_fp8_index_k_workspace,
     gather_fp8_index_k_workspace_into,
+    gather_mxfp4_index_k_workspace,
     gather_mxfp4_index_k_workspace_into,
     quantize_index_query_weights,
+    store_throwaway_positions,
 )
 from tokenspeed_kernel.ops.attention.dsa.deep_gemm import (
     _check_out,
@@ -120,7 +123,7 @@ class _PrefillWorkspace:
         self.candidate_workspace = _CandidateWorkspace()
         self.plan = None
 
-    def _padded_tile(self, q, scales, weights, starts, ends, lengths, pdl):
+    def _padded_tile(self, q, scales, weights, starts, ends, pdl):
         tile, _, topk, dtype, heads, width = self.shape
         if self.padding is None:
 
@@ -142,9 +145,7 @@ class _PrefillWorkspace:
                 weights,
                 starts,
                 ends,
-                lengths,
                 outputs=self.padding[:5],
-                topk=topk,
                 enable_pdl=pdl,
             )
         else:
@@ -158,13 +159,12 @@ class _PrefillWorkspace:
             factors[rows:].zero_()
             lo[rows:].copy_(ends[-1:])
             hi[rows:].copy_(ends[-1:])
-            torch.clamp(ends - starts, min=0, max=topk, out=lengths)
         return self.padding
 
     def select(
         self, q, q_scales, weights, starts, ends, pages, slots, page_size, out, lengths
     ):
-        tile, _, topk, dtype, _, _ = self.shape
+        tile, _, _, dtype, _, _ = self.shape
         pdl = pdl_enabled()
         gather = (
             gather_mxfp4_index_k_workspace_into
@@ -183,11 +183,8 @@ class _PrefillWorkspace:
             padded = rows != tile or lo.data_ptr() % 16 or hi.data_ptr() % 16
             if padded:
                 values, scales, factors, lo, hi, ids = self._padded_tile(
-                    values, scales, factors, lo, hi, lengths[span], pdl
+                    values, scales, factors, lo, hi, pdl
                 )
-            else:
-                torch.sub(hi, lo, out=lengths[span])
-                lengths[span].clamp_(min=0, max=topk)
             inputs = values, scales, factors, lo, hi, ids
             if self.plan is None:
                 key_format = "mxfp4" if self.mxfp4 else "fp8_scaled"
@@ -233,8 +230,9 @@ class _PrefillWorkspace:
                     binding=binding,
                     inputs=inputs,
                 )
-            if padded:
-                out[span].copy_(ids[:rows])
+            store_throwaway_positions(
+                ids, lo, hi, out[span], lengths[span], enable_pdl=pdl
+            )
 
 
 def _forward_workspace(q, capacity, topk, logits_dtype):
@@ -295,7 +293,6 @@ def _warmup_query_binding(device, enable_pdl):
         weights,
         bounds,
         bounds,
-        torch.empty_like(bounds),
         outputs=(
             torch.empty_like(q),
             torch.empty_like(scales),
@@ -303,8 +300,24 @@ def _warmup_query_binding(device, enable_pdl):
             torch.empty_like(bounds),
             torch.empty_like(bounds),
         ),
-        topk=2048,
         enable_pdl=enable_pdl,
+    )
+
+
+@cache
+def _warmup_index_gather(device, page_size, index_k_format, enable_pdl):
+    # The gather reads the PDL mode internally. Cache each specialization separately.
+    mxfp4 = index_k_format == "mxfp4"
+    gather = gather_mxfp4_index_k_workspace if mxfp4 else gather_fp8_index_k_workspace
+    pages = torch.zeros(
+        (1, page_size * (68 if mxfp4 else 132)), dtype=torch.uint8, device=device
+    )
+    slots = torch.arange(page_size, device=device, dtype=torch.int64)
+    gather(pages, slots, page_size=page_size, capacity=page_size)
+    ids = torch.full((1, 2048), -1, dtype=torch.int32, device=device)
+    bounds = torch.zeros(1, dtype=torch.int32, device=device)
+    store_throwaway_positions(
+        ids, bounds, bounds, ids, torch.empty_like(bounds), enable_pdl=enable_pdl
     )
 
 
@@ -312,6 +325,8 @@ def warmup_dsa_prefill_topk(
     device: torch.device,
     logits_dtype: torch.dtype,
     index_k_format: str,
+    *,
+    page_size: int,
 ) -> None:
     """Prepare the opted-in model's long-context kernels during startup.
 
@@ -321,6 +336,7 @@ def warmup_dsa_prefill_topk(
     if not is_warming_up():
         return
     if supports_prefill_throwaway(current_platform()):
+        _warmup_index_gather(device, page_size, index_k_format, pdl_enabled())
         max_tile = min(
             MAX_QUERY_TILE,
             max(8, 1 << (get_autotune_max_num_tokens() - 1).bit_length()),
@@ -403,7 +419,7 @@ if supports_prefill_throwaway(current_platform()):
         index_k_format,
         q_scales=None,
     ):
-        """Select workspace positions and lengths from packed E2M1 queries and keys."""
+        """Select request-relative positions and lengths from packed E2M1 queries and keys."""
         if (
             index_k_format != "mxfp4"
             or q_scales is None
@@ -471,7 +487,7 @@ if supports_prefill_throwaway(current_platform()):
         lens_out,
         q_scales=None,
     ):
-        """Select workspace positions and lengths from BF16 or scaled FP8 queries."""
+        """Select request-relative positions and lengths from BF16 or scaled FP8 queries."""
         combined = torch.empty(weights.shape, dtype=logits_dtype, device=q.device)
         if q.dtype == torch.bfloat16:
             if q_scales is not None:

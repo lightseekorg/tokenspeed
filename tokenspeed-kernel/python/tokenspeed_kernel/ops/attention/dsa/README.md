@@ -38,9 +38,13 @@ without a matching native registration.
 On SM100/103, `--enable-prefill-throwaway` selects the Kimi H32 prefill
 scorer when any query in the scoring batch sees at least 65,536 keys.
 The decision precedes TP row splitting and applies to the whole batch
-or gathered KVP history group. Short batches and packed workspaces over
+or gathered KVP history group. Each group gathers only its own slots.
+Row-sharded KVP retains the ordinary distributed scorer when gathering
+would exceed the history budget or the per-request workspace.
+Short batches and packed workspaces over
 1,048,576 keys keep the ordinary scorer. Each rank reuses a plan across
-layers for a given tile shape. It returns workspace indices with `-1` padding.
+layers for a given tile shape. The scorer returns request-relative positions
+with `-1` padding.
 
 CuTeDSL is the default. Set `TOKENSPEED_THROWAWAY_PRIMSTS=1` to use
 PrimsTS on the following 1,024-row tiles. All other tiles use CuTeDSL.
@@ -72,7 +76,7 @@ Only live rows with too few candidates or an overflow require exact recovery.
 
 For diagnostics, set `TOKENSPEED_THROWAWAY_TOPK_CAPTURE_DIR` and create
 an empty `collect` file there after startup. Each layer counts recovery
-rows per request across tiles and TP shards. Four or more rows trigger
+rows per request across tiles and TP or KVP row shards. Four or more rows trigger
 a dump of that request’s Q/K, scales, weights and causal bounds. Keep
 diagnostics disabled for performance measurements.
 
@@ -483,9 +487,9 @@ a last wave of 8-row blocks on at least half the SMs unless the separate path
 needs several scoring launches. It ranks every candidate by score (no forced
 initial or local tokens) and breaks ties at the k-th score in launch order, so
 `batch_invariant` selections and forced selections stay on the separate
-scoring and top-k. The gated scan stores 24-bit candidate codes. If the boundary
-code includes both selected and excluded keys, the kernel queues that
-eight-row block for its existing FP32 rescan before returning indices.
+scoring and top-k. The gated scan is exact up to ties in the 24-bit
+ranking code. Distinct FP32 scores can share the cutoff code. A tie alone
+does not trigger the FP32 rescan used for invalid counts or scratch overflow.
 
 DeepGEMM planning takes context lengths shaped `[requests, query_rows]`.
 On SM100 it flattens these lengths for the vendor API but repeats each

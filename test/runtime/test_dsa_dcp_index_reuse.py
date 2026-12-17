@@ -595,10 +595,24 @@ def test_a_history_prefill_selects_each_group_over_its_gathered_pages(monkeypatc
     monkeypatch.setattr(glm5, "prefill_topk_to_global_slots", _prefill_slots_on_host)
     # Requests of histories [6, 5, 5] continuing [2, 4, 0] cached rows with
     # chunks of [4, 1, 5]: the first two share a group.
-    plan = SimpleNamespace(
+    plan = dsa.HistoryPrefillPlan(
         groups=(
-            SimpleNamespace(query=slice(0, 5), rows=slice(0, 5), row_width=5),
-            SimpleNamespace(query=slice(5, 10), rows=slice(5, 10), row_width=5),
+            dsa.HistoryPrefillGroup(
+                requests=slice(0, 2),
+                keys=slice(0, 11),
+                query=slice(0, 5),
+                rows=slice(0, 5),
+                row_width=5,
+                fetch_pages=torch.arange(6),
+            ),
+            dsa.HistoryPrefillGroup(
+                requests=slice(2, 3),
+                keys=slice(11, 16),
+                query=slice(5, 10),
+                rows=slice(5, 10),
+                row_width=5,
+                fetch_pages=torch.arange(3),
+            ),
         ),
         rows_sharded=False,
         rows=torch.arange(10),
@@ -613,7 +627,7 @@ def test_a_history_prefill_selects_each_group_over_its_gathered_pages(monkeypatc
 
     def gather_pages(layer_id, pool, group):
         planes.append((layer_id, group))
-        return torch.full((12, 132), len(planes), dtype=torch.uint8)
+        return torch.full((2 * group.send_pages, 132), len(planes), dtype=torch.uint8)
 
     backend = SimpleNamespace(
         cache_placement=lambda layer: _PLACEMENT,
@@ -669,8 +683,9 @@ def test_a_history_prefill_selects_each_group_over_its_gathered_pages(monkeypatc
     assert [call["q"].shape[0] for call in calls] == [5, 5]
     for call, group, plane_id in zip(calls, plan.groups, (1, 2)):
         rows = group.query
-        assert torch.equal(call["row_starts"], row_starts[rows])
-        assert torch.equal(call["row_ends"], row_ends[rows])
+        assert torch.equal(call["kv_workspace_slots"], plan.slots[group.keys])
+        assert torch.equal(call["row_starts"], row_starts[rows] - group.keys.start)
+        assert torch.equal(call["row_ends"], row_ends[rows] - group.keys.start)
         assert torch.equal(
             call["candidate_lens_cpu"], (row_ends - row_starts).long()[rows]
         )
@@ -691,8 +706,17 @@ def test_a_row_sharded_history_plan_projects_the_widest_share_on_every_rank(
     its own, with no TP row split or gather. A group no row of which has more
     than top-k candidates skips the projection on every rank."""
     monkeypatch.setattr(glm5, "prefill_topk_to_global_slots", _prefill_slots_on_host)
-    plan = SimpleNamespace(
-        groups=(SimpleNamespace(query=slice(0, 7), rows=share, row_width=4),),
+    plan = dsa.HistoryPrefillPlan(
+        groups=(
+            dsa.HistoryPrefillGroup(
+                requests=slice(0, 1),
+                keys=slice(0, 20),
+                query=slice(0, 7),
+                rows=share,
+                row_width=4,
+                fetch_pages=torch.arange(10),
+            ),
+        ),
         rows_sharded=True,
         rows=torch.arange(share.start, share.stop),
         slots=torch.arange(19, -1, -1),

@@ -21,6 +21,7 @@
 """Diagnostic hooks for request-scoped sparse prefill recovery."""
 
 import os
+from contextlib import nullcontext
 from contextvars import ContextVar
 from functools import wraps
 
@@ -61,35 +62,30 @@ def observe_forward_requests(run):
     return observed
 
 
-def observe_prefill_requests(split_rows):
-    """Join diagnostic counts after a logical layer call, including ranks with no rows."""
+def observe_prefill_requests(attention, *, keys: slice, rows_sharded: bool, rows: int):
+    """Join recovery counts on the group that owns the scoring rows, including idle ranks."""
+    requests = _requests.get()
+    if requests is None or not attention.enable_prefill_throwaway:
+        return nullcontext()
 
-    def decorate(select):
-        if not _directory:
-            return select
-
-        @wraps(select)
-        def observed(self, *, q, **kwargs):
-            requests = _requests.get()
-            if requests is None or not self.enable_prefill_throwaway:
-                return select(self, q=q, **kwargs)
-            mapping = self.mapping.attn
-            group = (
-                pg_manager.get_process_group("gloo", mapping.tp_group)
-                if mapping.tp_size > 1
-                else None
-            )
-            with observe_dsa_request_recovery(
-                _directory,
-                requests,
-                self.attn_mqa.layer_id,
-                rank=mapping.tp_rank,
-                size=mapping.tp_size,
-                group=group,
-                split=split_rows(self.prefill_topk_tp_split, mapping.tp_size, len(q)),
-            ):
-                return select(self, q=q, **kwargs)
-
-        return observed
-
-    return decorate
+    mapping = attention.mapping.attn
+    if rows_sharded:
+        ranks, rank = mapping.kvp_group, mapping.kvp_rank
+        split = True
+    else:
+        ranks, rank = mapping.tp_group, mapping.tp_rank
+        split = attention._split_prefill_index_queries(rows)
+    local = {
+        start - keys.start: rid
+        for start, rid in requests.items()
+        if keys.start <= start < keys.stop
+    }
+    return observe_dsa_request_recovery(
+        _directory,
+        local,
+        attention.attn_mqa.layer_id,
+        rank=rank,
+        size=len(ranks),
+        group=pg_manager.get_process_group("gloo", ranks) if len(ranks) > 1 else None,
+        split=split,
+    )

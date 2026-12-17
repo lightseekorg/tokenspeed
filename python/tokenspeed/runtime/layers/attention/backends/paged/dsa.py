@@ -301,6 +301,7 @@ class HistoryPrefillGroup:
 
     Attributes:
         requests: The extend requests in the group (a contiguous range).
+        keys: The group's range in the request-major packed history slots.
         query: The group's extend rows of the forward.
         rows: The rows of ``query`` this rank scores and attends: an even
             share in rank order when the arm splits rows
@@ -311,6 +312,7 @@ class HistoryPrefillGroup:
     """
 
     requests: slice
+    keys: slice
     query: slice
     rows: slice
     row_width: int
@@ -1753,7 +1755,7 @@ class DSABackend(PagedAttentionBackend):
         capacity = self._history_workspace.rows // page
         table = torch.zeros((num_extends, max(map(len, pages))), dtype=torch.int32)
         groups: list[HistoryPrefillGroup] = []
-        first = query_start = 0
+        first = query_start = key_start = 0
         while first < num_extends:
             last, owned = first, counts[first].clone()
             while (
@@ -1780,6 +1782,7 @@ class DSABackend(PagedAttentionBackend):
             local, _ = resolve_cache_slots(mine * page, placement)
             fetch = torch.zeros(send, dtype=torch.int64)
             fetch[: mine.numel()] = local // page
+            keys = slice(key_start, key_start + sum(history_lens[requests]))
             query = slice(query_start, query_start + sum(extend_lens[requests]))
             own, width = query, query.stop - query.start
             if self._history_rows_sharded:
@@ -1789,6 +1792,7 @@ class DSABackend(PagedAttentionBackend):
             groups.append(
                 HistoryPrefillGroup(
                     requests=requests,
+                    keys=keys,
                     query=query,
                     rows=own,
                     row_width=width,
@@ -1796,6 +1800,7 @@ class DSABackend(PagedAttentionBackend):
                 )
             )
             query_start = query.stop
+            key_start = keys.stop
             first = last + 1
         page_table = self._upload_history_plan(table)
         slots = build_prefill_kv_workspace_slots(

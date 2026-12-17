@@ -3569,7 +3569,7 @@ def _check_kimi_throwaway_format_on_cuda(index_format):
                 lens_out=lens[:count],
             )
 
-        expected = torch.arange(2048, dtype=torch.int32) + starts.cpu()[:, None]
+        expected = torch.arange(2048, dtype=torch.int32).expand(rows, -1)
         set_autotune_max_num_tokens(rows)
         # Grow from the warmed small tile into the long-context arena at runtime.
         with kernel_warmup(enabled=rows <= 257):
