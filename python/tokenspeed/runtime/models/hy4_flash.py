@@ -129,22 +129,6 @@ def _normalize_positions_3d(positions: torch.Tensor) -> torch.Tensor:
     )
 
 
-def _dequantize_fp8_blockwise(
-    weight: torch.Tensor,
-    scale_inv: torch.Tensor,
-    block_size: tuple[int, int] = (128, 128),
-) -> torch.Tensor:
-    """Block-wise FP8 E4M3 dequantization for MLA weight absorption."""
-    bn, bk = block_size
-    n, k = weight.shape
-    expanded = (
-        scale_inv.float()
-        .repeat_interleave(bn, dim=0)
-        .repeat_interleave(bk, dim=1)[:n, :k]
-    )
-    return weight.float() * expanded
-
-
 # ===----------------------------------------------------------------------=== #
 # Independent Hyper-Connections (iHC)
 # ===----------------------------------------------------------------------=== #

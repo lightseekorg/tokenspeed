@@ -44,6 +44,7 @@ from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.layers.attention.kv_cache.hybrid_hy4_flash import (
     HybridHy4FlashTokenToKVPool,
 )
+from tokenspeed.runtime.layers.dense.fp8 import Fp8LinearMethod
 from tokenspeed.runtime.layers.layernorm import RMSNorm
 from tokenspeed.runtime.layers.linear import (
     ColumnParallelLinear,
@@ -53,6 +54,7 @@ from tokenspeed.runtime.layers.linear import (
 )
 from tokenspeed.runtime.layers.mlp import gated_activation
 from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
+from tokenspeed.runtime.layers.quantization.utils import block_dequant
 from tokenspeed.runtime.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
@@ -61,10 +63,7 @@ from tokenspeed.runtime.model_loader.weight_utils import (
     sharded_weight_loader,
 )
 from tokenspeed.runtime.models.base import BaseCausalLM
-from tokenspeed.runtime.models.hy4_flash import (
-    _dequantize_fp8_blockwise,
-    build_hy4_lm_head,
-)
+from tokenspeed.runtime.models.hy4_flash import build_hy4_lm_head
 from tokenspeed.runtime.utils import add_prefix
 
 logger = logging.getLogger(__name__)
@@ -424,13 +423,25 @@ class HYV4FlashDFlyAttention(nn.Module):
 
     def prepare_absorbed_mla_weights(self) -> None:
         """Materialize absorbed ``w_kc`` and ``w_vc`` from ``kv_b_proj``."""
-        weight = self.kv_b_proj.weight
-        if weight.dtype == torch.float8_e4m3fn:
-            scale_inv = getattr(self.kv_b_proj, "weight_scale_inv", None)
-            if scale_inv is not None:
-                weight = _dequantize_fp8_blockwise(weight, scale_inv).to(torch.bfloat16)
-            else:
-                weight = weight.to(torch.bfloat16)
+        kv_b_proj = self.kv_b_proj
+        weight = kv_b_proj.weight
+        if weight.dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz):
+            method = getattr(kv_b_proj, "quant_method", None)
+            scale_inv = getattr(kv_b_proj, "weight_scale_inv", None)
+            if not (
+                isinstance(method, Fp8LinearMethod)
+                and method.block_quant
+                and isinstance(scale_inv, torch.Tensor)
+                and scale_inv.is_floating_point()
+            ):
+                raise NotImplementedError(
+                    "MLA weight absorption needs a block-FP8 kv_b_proj with float "
+                    f"scales, got {type(method).__name__}"
+                )
+            target_dtype = getattr(kv_b_proj, "orig_dtype", torch.bfloat16)
+            weight = block_dequant(
+                weight, scale_inv, method.quant_config.weight_block_size
+            ).to(target_dtype)
         from tokenspeed.runtime.model_loader.weight_utils import bind_or_copy
 
         w_full = weight.view(
