@@ -88,7 +88,7 @@ def _prefetch_weight_rows_fp8(
     )
 
 
-@triton.jit(do_not_specialize=["M", "stride_xsm", "stride_xsk"])
+@triton.jit(do_not_specialize=["M", "stride_xsm", "stride_xsk", "stride_ym"])
 def _hopper_small_m_fp8_kernel(
     Xq,
     Xs,
@@ -184,14 +184,15 @@ def _hopper_small_m_fp8_kernel(
             )
 
 
-def hopper_small_m_fp8_supported(
+def _hopper_small_m_fp8_operands_valid(
     a: torch.Tensor,
     b: torch.Tensor,
     a_scales: torch.Tensor,
     b_scales: torch.Tensor,
     out_dtype: torch.dtype,
+    *,
+    allow_empty_m: bool = False,
 ) -> bool:
-    """Return True when operands match Hopper small-M block-FP8 GEMM."""
     if not Platform.get().is_hopper or out_dtype != torch.bfloat16:
         return False
     if a.ndim != 2 or b.ndim != 2:
@@ -201,8 +202,9 @@ def hopper_small_m_fp8_supported(
     # Rotating-weight SM90 measurements show M in (16, 32] stays faster than
     # DeepGEMM only for larger weights (>= 9M elements); smaller shapes cross over at M=16.
     max_m = HOPPER_SMALL_M_FP8_MAX_ROWS if n * k >= 3072 * 3072 else 16
+    m_ok = (0 <= m <= max_m) if allow_empty_m else (0 < m <= max_m)
     return (
-        0 < m <= max_m
+        m_ok
         and k == kb
         and n >= _BLOCK_N
         and n % _BLOCK_N == 0
@@ -225,6 +227,17 @@ def hopper_small_m_fp8_supported(
     )
 
 
+def hopper_small_m_fp8_supported(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    a_scales: torch.Tensor,
+    b_scales: torch.Tensor,
+    out_dtype: torch.dtype,
+) -> bool:
+    """Return True when operands match Hopper small-M block-FP8 GEMM."""
+    return _hopper_small_m_fp8_operands_valid(a, b, a_scales, b_scales, out_dtype)
+
+
 def hopper_small_m_fp8_mm(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -241,28 +254,30 @@ def hopper_small_m_fp8_mm(
         )
     m, k = a.shape
     n = b.shape[0]
-    if out is None:
-        out = torch.empty((m, n), dtype=torch.bfloat16, device=a.device)
-    else:
-        if (
-            tuple(out.shape) != (m, n)
-            or out.dtype != torch.bfloat16
-            or out.device != a.device
-            or out.stride(1) != 1
-        ):
-            raise ValueError(
-                f"out must be row-contiguous BF16 {(m, n)} on {a.device}, "
-                f"got shape={tuple(out.shape)} dtype={out.dtype} stride={out.stride()}"
-            )
-    if m == 0:
-        return out
-    if not hopper_small_m_fp8_supported(a, b, a_scales, b_scales, out.dtype):
+    out_dtype = torch.bfloat16 if out is None else out.dtype
+    if not _hopper_small_m_fp8_operands_valid(
+        a, b, a_scales, b_scales, out_dtype, allow_empty_m=True
+    ):
         raise ValueError(
             "Unsupported operands for hopper_small_m_fp8_mm: "
             f"a={tuple(a.shape)} ({a.dtype}), b={tuple(b.shape)} ({b.dtype}), "
             f"a_scales={tuple(a_scales.shape)} ({a_scales.dtype}), "
             f"b_scales={tuple(b_scales.shape)} ({b_scales.dtype})"
         )
+    if out is None:
+        out = torch.empty((m, n), dtype=torch.bfloat16, device=a.device)
+    elif (
+        tuple(out.shape) != (m, n)
+        or out.dtype != torch.bfloat16
+        or out.device != a.device
+        or out.stride(1) != 1
+    ):
+        raise ValueError(
+            f"out must be row-contiguous BF16 {(m, n)} on {a.device}, "
+            f"got shape={tuple(out.shape)} dtype={out.dtype} stride={out.stride()}"
+        )
+    if m == 0:
+        return out
 
     bm = 16 if m <= 16 else 32
     tiles = n // _BLOCK_N
@@ -353,7 +368,6 @@ def warm_hopper_small_m_fp8(
     key = (a.device.index, n, k, mn_major, enable_pdl)
     if key in _warmed_hopper_small_m_shapes:
         return
-    _warmed_hopper_small_m_shapes.add(key)
 
     buckets = (1, 17) if n * k >= 3072 * 3072 else (1,)
     max_m = buckets[-1]
@@ -385,6 +399,7 @@ def warm_hopper_small_m_fp8(
                 out=out_warm[:mw],
                 enable_pdl=enable_pdl,
             )
+    _warmed_hopper_small_m_shapes.add(key)
 
 
 __all__ = [

@@ -152,9 +152,12 @@ def test_hopper_small_m_fp8_validates_operands_and_preserves_empty_rows() -> Non
     empty_out = hopper_small_m_fp8_mm(empty_a, b_valid, empty_sa, sb_valid)
     assert empty_out.shape == (0, 128)
 
+    b_bad_n = torch.zeros((65, 128), dtype=torch.float8_e4m3fn, device=device)
+    with pytest.raises(ValueError, match="Unsupported operands"):
+        hopper_small_m_fp8_mm(empty_a, b_bad_n, empty_sa, sb_valid)
+
     a = torch.zeros((1, 128), dtype=torch.float8_e4m3fn, device=device)
     sa = torch.ones((1, 1), dtype=torch.float32, device=device)
-    b_bad_n = torch.zeros((65, 128), dtype=torch.float8_e4m3fn, device=device)
     with pytest.raises(ValueError, match="Unsupported operands"):
         hopper_small_m_fp8_mm(a, b_bad_n, sa, sb_valid)
 
@@ -189,7 +192,7 @@ def test_deepgemm_warmup_above_32_rows_precompiles_both_bm_buckets() -> None:
         )
 
     with assert_no_triton_compile(_hopper_small_m_fp8_kernel):
-        for m in (1, 17):
+        for m in (1, 16, 17, 32):
             aligned_m = ((m + 3) // 4) * 4
             a_live = (torch.randn(m, k, device=device) * 0.5).to(torch.float8_e4m3fn)
             sa_live = torch.rand(k // 128, aligned_m, device=device).T[:m]
@@ -198,6 +201,47 @@ def test_deepgemm_warmup_above_32_rows_precompiles_both_bm_buckets() -> None:
                 b,
                 sa_live,
                 sb,
+                torch.bfloat16,
+                block_size=[128, 128],
+            )
+
+    # Sub-9M projections (< 3072*3072) only run Hopper small-M up to M=16 (BM=16).
+    n_small, k_small = 1152, 1024
+    _warmed_hopper_small_m_shapes.discard(
+        (device.index, n_small, k_small, True, pdl_enabled())
+    )
+    b_small = (torch.randn(n_small, k_small, device=device) * 0.5).to(
+        torch.float8_e4m3fn
+    )
+    sb_small = (
+        torch.rand((n_small + 127) // 128, k_small // 128, device=device) * 0.03 + 0.01
+    )
+    a_prefill_s = (torch.randn(64, k_small, device=device) * 0.5).to(
+        torch.float8_e4m3fn
+    )
+    sa_prefill_s = torch.rand(k_small // 128, 64, device=device).T
+    with kernel_warmup(enabled=True):
+        deepgemm_mm_fp8_blockscale(
+            a_prefill_s,
+            b_small,
+            sa_prefill_s,
+            sb_small,
+            torch.bfloat16,
+            block_size=[128, 128],
+        )
+
+    with assert_no_triton_compile(_hopper_small_m_fp8_kernel):
+        for m in (1, 16):
+            aligned_m = ((m + 3) // 4) * 4
+            a_live = (torch.randn(m, k_small, device=device) * 0.5).to(
+                torch.float8_e4m3fn
+            )
+            sa_live = torch.rand(k_small // 128, aligned_m, device=device).T[:m]
+            deepgemm_mm_fp8_blockscale(
+                a_live,
+                b_small,
+                sa_live,
+                sb_small,
                 torch.bfloat16,
                 block_size=[128, 128],
             )
