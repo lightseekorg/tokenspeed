@@ -463,6 +463,52 @@ def test_dense_k31_c48_rolled_k_keeps_the_bits(monkeypatch, m, n, k):
     torch.testing.assert_close(rolled, a @ b.T, atol=1e-2, rtol=1e-2)
 
 
+@pytest.mark.parametrize(
+    "m,n,expected",
+    [
+        (320, 6288, False),
+        (321, 6288, True),
+        (511, 6288, True),
+        (512, 3808, False),
+        (513, 3808, True),
+        (718, 3808, True),
+        (1024, 3808, True),
+    ],
+)
+def test_k31_input_projection_k_loop(monkeypatch, m, n, expected):
+    from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16 import mm
+
+    torch.manual_seed(m + n)
+    k = 7168
+    a = torch.randn(m, k, device="cuda", dtype=torch.bfloat16) / k**0.5
+    b = torch.randn(n, k, device="cuda", dtype=torch.bfloat16)
+    launch = mm._launch_wmma_tdm_dense_tiles
+    calls = []
+
+    def capture(*args, **kwargs):
+        calls.append(bool(kwargs.get("rolled_k")))
+        return launch(*args, **kwargs)
+
+    monkeypatch.setattr(mm, "_launch_wmma_tdm_dense_tiles", capture)
+
+    def project():
+        if n == 3808:
+            return mm.gluon_mm_a16w16_gfx1250(a, b, torch.bfloat16)
+        return mm.gluon_wmma_tdm_dense_gfx1250(a, b, split_k=None)
+
+    actual = project()
+    assert calls == [expected]
+    if expected:
+
+        def unrolled(*args, **kwargs):
+            kwargs["rolled_k"] = False
+            return launch(*args, **kwargs)
+
+        monkeypatch.setattr(mm, "_launch_wmma_tdm_dense_tiles", unrolled)
+        assert torch.equal(actual, project())
+    torch.testing.assert_close(actual, a @ b.T, atol=1e-2, rtol=1e-2)
+
+
 # Past the 16-row tiles the K3.1 TP8 decode projections stream their weights
 # past the cache (".cs") and write the bits of cached weight loads.
 @pytest.mark.parametrize("n,k", [(6288, 7168), (7168, 1536)])

@@ -1777,7 +1777,12 @@ def _launch_dense_mid_m(
         # A column strip's row tiles then share its B reads in one L2.
         num_xcds=_LARGEM_NUM_XCDS,
         partitioned=partitioned,
-        rolled_k=_dense_rolled_k(m, k, n),
+        # These KDA tiles share the packed input's 128 x 128 projection.
+        # Loop over the 56 K tiles to keep the instruction footprint small.
+        rolled_k=_dense_rolled_k(m, k, n)
+        or (
+            321 <= m < _LARGEM_MIN_M and (n, k) == (6288, 7168) and split_k in (None, 1)
+        ),
         tile_launch=tile_launch,
     )
 
@@ -3902,6 +3907,9 @@ def _launch_packed_projection(
             num_buffers=4,
             num_xcds=_LARGEM_NUM_XCDS,
             partitioned=k >= _DENSE_MID_M_PARTITIONED_MIN_K,
+            # Keep the 56-tile input projection loop compact. The K order
+            # and the four-stage TDM pipeline stay the same.
+            rolled_k=True if (k, n) == _K31_INPUT_PACKED_SHAPE else None,
         )
     else:
         _launch_wmma_tdm_dense_tiles(
