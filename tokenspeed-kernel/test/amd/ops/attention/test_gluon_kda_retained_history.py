@@ -716,6 +716,17 @@ def test_retained_gfx1250_wide_panels(batch):
             dict(
                 capacity=16,
                 width=8,
+                initial_length=0,
+                accepted_rounds=(1, 1),
+                lengths=[1],
+                strided=False,
+            ),
+            id="one_panel_single_live_token",
+        ),
+        pytest.param(
+            dict(
+                capacity=16,
+                width=8,
                 initial_length=8,
                 accepted_rounds=(2, 8),
                 lengths=[8, 3, 0, 8],

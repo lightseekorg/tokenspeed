@@ -767,20 +767,35 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx1250(
     )
     normalized_q.reinterpret(gl.float32, [TOKEN_WIDTH, D], rows_shared).store(q_rows)
     normalized_k.reinterpret(gl.float32, [TOKEN_WIDTH, D], rows_shared).store(k_rows)
-    # Each token's beta and K.Q, broadcast along a row so every panel reads
-    # them in its value layout.
+    # With eight value splits the verify loop would be emitted eight times,
+    # even though each program only executes one copy. For the eight-token
+    # window with a separate norm, index that split's panel directly in LDS.
+    DIRECT: gl.constexpr = (
+        VALUE_SPLITS == 8
+        and NUM_PANELS == VALUE_SPLITS
+        and TOKENS_PER_SEQUENCE == 8
+        and STAGED_RECORDS == CAPACITY
+        and not OUTPUT_NORM
+    )
+    # Broadcast beta and K.Q only across the columns the verify loop
+    # reads. A directly indexed split always reads the first panel.
+    scalar_width: gl.constexpr = PANEL if DIRECT else D
+    scalar_layout: gl.constexpr = (
+        gl.BlockedLayout([1, 1], [2, 16], [8, 1], [1, 0]) if DIRECT else rows_layout
+    )
+    lanes: gl.constexpr = gl.SliceLayout(1, scalar_layout)
     token_scalars = gl.allocate_shared_memory(
-        gl.float32, [2 * TOKEN_WIDTH, D], shared_layout
+        gl.float32, [2 * TOKEN_WIDTH, scalar_width], shared_layout
     )
     scalar_rows = token_scalars.reinterpret(
-        gl.float32, [2 * TOKEN_WIDTH, D], rows_shared
+        gl.float32, [2 * TOKEN_WIDTH, scalar_width], rows_shared
     )
-    broadcast = gl.zeros([TOKEN_WIDTH, D], gl.float32, rows_layout)
+    broadcast = gl.zeros([TOKEN_WIDTH, scalar_width], gl.float32, scalar_layout)
     scalar_rows.slice(0, TOKEN_WIDTH, dim=0).store(
-        broadcast + (1.0 / (1.0 + gl.exp(-beta_rows)))[:, None]
+        broadcast + gl.convert_layout(1.0 / (1.0 + gl.exp(-beta_rows)), lanes)[:, None]
     )
     scalar_rows.slice(TOKEN_WIDTH, TOKEN_WIDTH, dim=0).store(
-        broadcast + gl.sum(k_rows * q_rows, axis=1)[:, None]
+        broadcast + gl.convert_layout(gl.sum(k_rows * q_rows, axis=1), lanes)[:, None]
     )
 
     if raw_g is None:
@@ -863,16 +878,6 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx1250(
     # Assign each panel to one value split. With one split, the same program
     # owns every panel and the pipeline window carries loads between iterations.
     panels_per_split: gl.constexpr = NUM_PANELS // VALUE_SPLITS
-    # With eight value splits the verify loop would be emitted eight times,
-    # even though each program only executes one copy. For the eight-token
-    # window with a separate norm, index that split's panel directly in LDS.
-    DIRECT: gl.constexpr = (
-        VALUE_SPLITS == 8
-        and NUM_PANELS == VALUE_SPLITS
-        and TOKENS_PER_SEQUENCE == 8
-        and STAGED_RECORDS == CAPACITY
-        and not OUTPUT_NORM
-    )
     if DIRECT:
         split = value_split_idx
         vectors = shared_vectors.reinterpret(
