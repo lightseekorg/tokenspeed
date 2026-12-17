@@ -334,14 +334,17 @@ class StagedPullTwoShot:
 
     def run(self, tensor: torch.Tensor, out: torch.Tensor) -> None:
         self.input[: tensor.numel()].copy_(tensor.view(-1))
-        # Packed stores require an aligned destination; ranks keep the same
-        # collective when a caller supplies an element-aligned tensor view.
+        # The gfx950 TP4 BF16 benchmark used GLM-5.3 Flash's hidden width of
+        # 4096. It tested seven row counts from 4 to 64. At C16, four verify
+        # positions per request give 64 rows.
         ordered_tp4 = (
             self.peers.world_size == 4
             and tensor.dtype == torch.bfloat16
             and tensor.ndim == 2
             and tensor.shape[-1] == 4096
         )
+        # Packed stores require an aligned destination; ranks keep the same
+        # collective when a caller supplies an element-aligned tensor view.
         aligned_output = (
             torch.empty_like(out) if out.data_ptr() % _PACKED_WORD_BYTES else out
         )
