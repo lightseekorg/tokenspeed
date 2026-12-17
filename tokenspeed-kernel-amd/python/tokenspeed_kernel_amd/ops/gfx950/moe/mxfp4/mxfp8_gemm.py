@@ -601,7 +601,9 @@ def _mxfp8_stage2(
     weight = gl.load(weights + m_base + row, mask=valid, other=0.0).to(gl.float32)
     offset_type: gl.constexpr = gl.int32 if BUFFER_OUT_SAFE else gl.int64
     row_bytes = gl.where(valid, token, 0).to(offset_type) * (OUT_STRIDE * 2)
-    row_bytes = gl.where(valid, row_bytes, -1)
+    # -4 marks a masked row and keeps its element offset even, like every
+    # valid row's, for the paired BF16 atomics of the epilogue.
+    row_bytes = gl.where(valid, row_bytes, -4)
     tid = gl.allocate_shared_memory(
         offset_type, [BM], gl.SwizzledSharedLayout(1, 1, 1, [0]), row_bytes
     )
@@ -686,11 +688,26 @@ def _mxfp8_stage2(
     c = c_shared.load(store_layout)
     row_bytes = tid.load(gl.SliceLayout(1, store_layout))
     n = n_base + gl.arange(0, 128, layout=gl.SliceLayout(0, store_layout))
-    offset = (row_bytes[:, None] >> 1) + n[None, :]
+    # Buffer BF16 atomics add element pairs and must see that each pair is
+    # aligned. The row offsets are even, as the launcher requires an even row
+    # stride when M > 1 (with M == 1 every valid row is token 0), but they come
+    # from shared memory.
+    row_offset = gl.multiple_of(row_bytes >> 1, [2])
+    offset = row_offset[:, None] + n[None, :]
     valid = row_bytes[:, None] >= 0
     if BUFFER_OUT_SAFE:
+        # The launcher accepts any dword-aligned output, which Triton sees as
+        # unaligned unless it starts a 16-byte block: address the buffer from
+        # that block and move the even element lead into the offsets.
+        # Shifts, unlike masks, carry the alignment through Triton's analysis.
+        out_address = out.to(gl.int64)
+        lead = ((out_address >> 2) & 3) << 1
         gl.amd.cdna4.buffer_atomic_add(
-            out, offset.to(gl.int32), c, mask=valid, sem="relaxed"
+            ((out_address >> 4) << 4).to(gl.pointer_type(gl.bfloat16)),
+            (offset + lead).to(gl.int32),
+            c,
+            mask=valid,
+            sem="relaxed",
         )
     else:
         gl.atomic_add(out + offset, c, mask=valid, sem="relaxed")

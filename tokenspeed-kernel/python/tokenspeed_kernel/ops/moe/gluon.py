@@ -180,6 +180,7 @@ def gluon_fp8_channel_bf16_precomputed_moe_apply(
 if platform.is_amd:
     from tokenspeed_kernel.ops.moe._triton.block_scaled import _block_scaled_moe_routes
     from tokenspeed_kernel_amd.ops.gfx950.moe.block_scaled import (
+        GLUON_BLOCK_SCALED_ROUTES_MM_OPTIONS,
         gluon_block_scaled_moe_routes_mm_gfx950,
     )
 
@@ -257,6 +258,7 @@ if platform.is_amd:
             # for every output tile, and streams
             # whole tiles of either format through its LDS ring.
             bf16_activations=True,
+            matmul_options=GLUON_BLOCK_SCALED_ROUTES_MM_OPTIONS,
         )
 
 

@@ -3819,6 +3819,9 @@ def _run_stage2(
             A_STAGES=cfg.s2_a_stages,
             W2_CACHE=cfg.s2_weight_cache,
             num_warps=cfg.s2_warps_m * cfg.s2_warps_n,
+            # The default scheduler exceeds 256 registers, halving occupancy;
+            # iterative-ilp stays within them.
+            llvm_fn_attrs="amdgpu-sched-strategy=iterative-ilp",
             **common,
         )
         return
