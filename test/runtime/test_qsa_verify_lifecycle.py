@@ -574,6 +574,7 @@ def test_only_the_recorded_independent_chain_owns_the_state_commit(monkeypatch, 
     runner._capture_barrier = lambda: None
     runner.deepep_adapter = forward_step.DeepEPCudaGraphRunnerAdapter()
     runner.dp_size = 1
+    runner.coordinated_dp = False
     runner.vocab_size = 32
     runner.grammar_backend = "none"
     runner.capturable_grammar = runner.eager_grammar_buffers = None
