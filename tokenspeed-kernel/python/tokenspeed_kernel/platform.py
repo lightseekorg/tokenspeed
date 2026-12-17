@@ -1024,15 +1024,25 @@ def prepare_npu_worker_cpu_affinity(
     )
 
 
+def worker_cpus_unrestricted() -> bool:
+    """Whether this thread may run on every online CPU, the condition under
+    which an NVIDIA launcher places its workers (no taskset or cpuset)."""
+    from tokenspeed_kernel._nvidia_worker_affinity import launcher_cpus_unrestricted
+
+    return launcher_cpus_unrestricted()
+
+
 def prepare_worker_cpu_affinity(
     device: str,
     device_ids: tuple[int, ...],
     *,
     stop_requested: Callable[[], bool] | None = None,
-) -> Callable[[int], contextlib.AbstractContextManager[None]] | None:
+) -> Callable[[int], contextlib.AbstractContextManager[int | None]] | None:
     """Return a spawn context factory for the local visible device IDs, or None to inherit.
 
     A shutdown request interrupts the NVIDIA topology probe before rank creation.
+    The context yields the device's host NUMA node as the worker's device order
+    sees it, or None where the platform reports none.
     """
     if device == "npu":
         from tokenspeed_kernel_npu.cpu_affinity import prepare_worker_affinity_from_env

@@ -50,14 +50,14 @@ std::vector<HostCache::StoreCandidate> HostCache::TakePendingStores(std::size_t 
     std::vector<StoreCandidate> pending(std::make_move_iterator(pending_stores_.begin()),
                                         std::make_move_iterator(past_end));
     pending_stores_.erase(pending_stores_.begin(), past_end);
-    std::erase_if(pending, [this](const StoreCandidate& candidate) {
-        const auto& index = store_.Groups()[candidate.key.group_id].Index();
-        auto location = store_.LocationOf(store_.DevicePool(), candidate.key.group_id, candidate.key);
-        if (!location) return false;
-        auto metadata = index.MetadataFor(store_.DevicePool(), *location);
-        return metadata && metadata->session && metadata->session->ended;
-    });
+    std::erase_if(pending, [this](const StoreCandidate& candidate) { return belongsToEndedSession(candidate); });
     return pending;
+}
+
+bool HostCache::belongsToEndedSession(const StoreCandidate& candidate) const {
+    const auto& index = store_.Groups()[candidate.key.group_id].Index();
+    const auto entry = index.Inspect(store_.DevicePool(), candidate.key);
+    return entry && entry->metadata.session && entry->metadata.session->ended;
 }
 
 void HostCache::QueueCachedBlocksForStore(std::span<const std::string> content_hashes) {

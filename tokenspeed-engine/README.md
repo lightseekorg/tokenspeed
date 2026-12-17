@@ -40,6 +40,13 @@ aligned block reads through the serving Disk executor for offline cost fitting.
 
 ## Wire conformance
 
+`EngineClient::generate_observed` reports the serialization time, socket send
+time and total Add frame bytes for each attempted send. The byte count excludes
+the ROUTER identity, protocol headers and image data passed in shared memory.
+Only `AddOutcome::Sent` confirms that the socket accepted all frames. See
+[local image payloads](../docs/design/event-loop.md#local-image-payloads)
+for receiver ownership and cancellation.
+
 PD/EPD control sockets use the project-owned
 [`net/zmtp.rs`](crates/ts-pd/src/net/zmtp.rs) transport: ZMTP 3.0 NULL over TCP
 with PUSH/PULL multipart framing, compatible with ZeroMQ peers. It validates

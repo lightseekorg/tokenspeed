@@ -48,6 +48,10 @@ _EXPERT_GLOBAL_SCALE_NAMES = {
 class Mxfp8Nvfp4Config(Mxfp8Config):
     """MXFP8 config whose routed experts resolve to NVFP4.
 
+    Inherit MXFP8's common loader baseline. The selected expert kernel owns
+    hardware eligibility and NVFP4 weight preparation; checkpoint storage
+    alone does not require native NVFP4 arithmetic.
+
     Args:
         activation_scheme: MXFP8 activation quantization scheme.
         ignored_layers: Checkpoint module names left unquantized.
@@ -76,10 +80,6 @@ class Mxfp8Nvfp4Config(Mxfp8Config):
     @classmethod
     def get_name(cls) -> str:
         return "mxfp8_nvfp4"
-
-    @classmethod
-    def get_min_capability(cls) -> int:
-        return 100  # NVFP4 experts require Blackwell
 
     @classmethod
     def from_config(cls, config: dict[str, Any]) -> Mxfp8Nvfp4Config:

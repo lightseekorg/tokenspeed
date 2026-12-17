@@ -28,8 +28,9 @@
 //! plan. The ranks of a replica mirror one scheduler, so each round they
 //! share their executors' reports and agree on the storage clock and the
 //! worst pressure, and on each operation's outcome once every owner
-//! reported it. The reports ride the round's relay ([`crate::relay::join`]):
-//! one collective a round for both. The permissions to run forwards and
+//! reported it. The report all-gather also carries frontend inputs when
+//! the owner has yet to broadcast them ([`crate::relay::join`]).
+//! The permissions to run forwards and
 //! start storage work come from the control state, which every member holds
 //! alike. A fault on one rank, even in its own poll, fails every rank in the
 //! same round instead of stranding peers in the next collective.
