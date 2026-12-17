@@ -644,3 +644,63 @@ def test_hy4_kpool_sparse_selection_reserves_current_group_and_caps_at_index_top
     # Pools 0..2 drop (lowest 3 of 0..513); pools 3..513 (raw slots 12..2055) plus
     # current group 514 (raw slots 2056..2059) are all recalled -> 12..2059.
     assert set(slots_inc[0].tolist()) == set(range(12, 2060))
+
+    if torch.cuda.is_available():
+        q_cuda = q.cuda()
+        cache_cuda = pooled_k_cache.cuda()
+        weights_cuda = weights.cuda()
+        causal_cuda = torch.tensor([2060], dtype=torch.int32, device="cuda")
+        req_cuda = torch.tensor([0], dtype=torch.int32, device="cuda")
+        index_table_cuda = index_table.cuda()
+        kv_table_cuda = kv_table.cuda()
+        out_cuda = torch.empty((1, index_topk), dtype=torch.int32, device="cuda")
+        lens_cuda = torch.empty((1,), dtype=torch.int32, device="cuda")
+
+        capture_stream = torch.cuda.Stream()
+        capture_stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(capture_stream):
+            hy4_expand_511_plus_current(
+                q_cuda,
+                cache_cuda,
+                weights_cuda,
+                None,
+                causal_cuda,
+                req_cuda,
+                index_table_cuda,
+                kv_table_cuda,
+                pool_size=pool_size,
+                page_size=index_page_size,
+                kv_page_size=kv_page_size,
+                group_topk=group_topk,
+                out=out_cuda,
+                lens_out=lens_cuda,
+            )
+        capture_stream.synchronize()
+        assert int(lens_cuda[0].item()) == 2048
+        assert set(out_cuda[0].tolist()) == set(range(12, 2060))
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=capture_stream):
+            hy4_expand_511_plus_current(
+                q_cuda,
+                cache_cuda,
+                weights_cuda,
+                None,
+                causal_cuda,
+                req_cuda,
+                index_table_cuda,
+                kv_table_cuda,
+                pool_size=pool_size,
+                page_size=index_page_size,
+                kv_page_size=kv_page_size,
+                group_topk=group_topk,
+                out=out_cuda,
+                lens_out=lens_cuda,
+            )
+        with torch.cuda.stream(capture_stream):
+            out_cuda.fill_(-1)
+            lens_cuda.zero_()
+            graph.replay()
+        capture_stream.synchronize()
+        assert int(lens_cuda[0].item()) == 2048
+        assert set(out_cuda[0].tolist()) == set(range(12, 2060))
