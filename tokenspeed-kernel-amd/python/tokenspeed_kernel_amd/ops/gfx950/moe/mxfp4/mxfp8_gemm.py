@@ -578,8 +578,6 @@ def _mxfp8_stage2(
     BM: gl.constexpr,
 ):
     gl.static_assert(BM == 32 or BM == 128)
-    # The epilogue adds aligned BF16 pairs atomically.
-    gl.static_assert(OUT_STRIDE % 2 == 0)
     m_base = gl.program_id(1) * BM
     if m_base >= gl.load(valid_ids):
         return
@@ -691,13 +689,25 @@ def _mxfp8_stage2(
     row_bytes = tid.load(gl.SliceLayout(1, store_layout))
     n = n_base + gl.arange(0, 128, layout=gl.SliceLayout(0, store_layout))
     # Buffer BF16 atomics add element pairs and must see that each pair is
-    # aligned; the row offsets are even, but they come from shared memory.
+    # aligned. The row offsets are even, as the launcher requires an even row
+    # stride when M > 1 (with M == 1 every valid row is token 0), but they come
+    # from shared memory.
     row_offset = gl.multiple_of(row_bytes >> 1, [2])
     offset = row_offset[:, None] + n[None, :]
     valid = row_bytes[:, None] >= 0
     if BUFFER_OUT_SAFE:
+        # The launcher accepts any dword-aligned output, which Triton sees as
+        # unaligned unless it starts a 16-byte block: address the buffer from
+        # that block and move the even element lead into the offsets.
+        # Shifts, unlike masks, carry the alignment through Triton's analysis.
+        out_address = out.to(gl.int64)
+        lead = ((out_address >> 2) & 3) << 1
         gl.amd.cdna4.buffer_atomic_add(
-            out, offset.to(gl.int32), c, mask=valid, sem="relaxed"
+            ((out_address >> 4) << 4).to(gl.pointer_type(gl.bfloat16)),
+            (offset + lead).to(gl.int32),
+            c,
+            mask=valid,
+            sem="relaxed",
         )
     else:
         gl.atomic_add(out + offset, c, mask=valid, sem="relaxed")
