@@ -228,6 +228,16 @@ class TestFilterByTraits:
 
 
 class TestSpecMatchesTraits:
+    def test_range_trait_checks_each_requested_value(self):
+        spec = KernelSpec(
+            name="k", family="f", mode="m", traits={"tokens": range(2, 18, 2)}
+        )
+        assert not spec_matches_traits(spec, {"tokens": 1})
+        assert spec_matches_traits(spec, {"tokens": 2})
+        assert not spec_matches_traits(spec, {"tokens": 3})
+        assert spec_matches_traits(spec, {"tokens": {2, 16}})
+        assert not spec_matches_traits(spec, {"tokens": frozenset({2, 18})})
+
     def test_scalar_requested_value_matches_if_in_spec_set(self):
         spec = KernelSpec(
             name="k",

@@ -416,9 +416,13 @@ def _rank(
     return scored
 
 
-def _trait_value_matches(spec_values: frozenset[Any], trait_value: Any) -> bool:
+def _trait_value_matches(spec_values: frozenset[Any] | range, trait_value: Any) -> bool:
     if not isinstance(trait_value, (set, frozenset)):
         trait_value = frozenset({trait_value})
+    if isinstance(spec_values, range):
+        # issubset can iterate over the entire range on a miss. Token
+        # ranges may cover billions of integers, even for a single request.
+        return all(value in spec_values for value in trait_value)
     return trait_value.issubset(spec_values)
 
 
