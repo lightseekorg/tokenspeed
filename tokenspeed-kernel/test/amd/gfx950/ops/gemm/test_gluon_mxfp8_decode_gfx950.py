@@ -69,7 +69,7 @@ def _reference(a, b, a_scales, b_scales) -> torch.Tensor:
 def _run(a, b, a_scales, b_scales, out=None) -> torch.Tensor:
     counters = zeroed_state(
         gluon_mm_mxfp8_decode_num_counters_gfx950(
-            a.shape[0], b.shape[0], a.shape[1], fp32_scales=False
+            a.shape[0], b.shape[0], a.shape[1], fp32_scales=False, preshuffled=False
         ),
         dtype=torch.int32,
         device=a.device,
@@ -84,6 +84,7 @@ def _run(a, b, a_scales, b_scales, out=None) -> torch.Tensor:
         block_size=[1, 32],
         counters=counters,
         out=out,
+        B_preshuffled=None,
     )
 
 
@@ -250,7 +251,7 @@ def test_swiglu_epilogue_is_the_tile_gemm_then_silu_and_mul_quantize(
         device=a.device,
     )
     gate_up = torch.empty((m, n), device="cuda", dtype=torch.bfloat16)
-    decode._launch(a, b, a_scales, b_scales, gate_up, config, counters, None)
+    decode._launch(a, b, a_scales, b_scales, gate_up, config, counters, None, None)
     want_codes, want_scales = silu_and_mul_quantize_fp8_group32(gate_up, limit)
     assert torch.equal(codes.view(torch.uint8), want_codes.view(torch.uint8))
     assert torch.equal(scales, want_scales)

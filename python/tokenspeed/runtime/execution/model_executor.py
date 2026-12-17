@@ -553,6 +553,10 @@ class ModelExecutorConfig:
     # Opt-in: eager pure extends pad to the inner model's row tile
     # (PrefillGraph.eager_padded_rows).
     enable_eager_prefill_padding: bool = False
+    # --enable-layerwise-prefill-graph on a role streaming KV layerwise: the
+    # transfer's step counter keeps every replay on the ordinary route, so no
+    # inline variant is captured (PrefillGraph.capture_plan).
+    prefill_graph_ordinary_only: bool = False
     # The scheduler may give extend rows in-forward State checkpoints
     # (--enable-state-checkpoint-in-forward).
     state_checkpoint_in_forward: bool = False
@@ -627,6 +631,7 @@ class ModelExecutorConfig:
             prefill_graph_decoder_capture_token_sizes=decoder_sizes,
             prefill_graph_capture_batch_sizes=server_args.prefill_graph_capture_batch_sizes,
             enable_eager_prefill_padding=server_args.enable_eager_prefill_padding,
+            prefill_graph_ordinary_only=server_args.replays_layerwise_prefill_graphs,
             state_checkpoint_in_forward=server_args.writes_state_checkpoints_in_forward,
             model_is_mrope=model_is_mrope,
             prefill_only=server_args.disaggregation_mode == "prefill",
@@ -1295,7 +1300,7 @@ class ModelExecutor:
             self.model_runner.memory_saver_adapter.validate_startup(
                 models=models,
                 kv_regions=self.token_to_kv_pool.arena.regions,
-                graphs=self.forward_step.graphs.values(),
+                graphs=[entry.graph for entry in self.forward_step.graphs.values()],
                 peer_storages=frozenset(peer_storages),
             )
 
@@ -2467,12 +2472,19 @@ class ModelExecutor:
                 draft_accept_lengths = drafter_accept_lengths(
                     accept_lengths, ctx.output_layout.decode_request_slice
                 )
-            next_round_input_ids = self.drafter.run(
-                base_ctx=ctx,
-                logits_output=logits_output,
-                output_tokens=output_tokens,
-                accept_lengths=draft_accept_lengths,
-            )
+            # Publication consumes the stopped counts. Only draft indexing
+            # needs a valid row when a request accepted zero tokens.
+            with (
+                ctx.graph_state_commit.during_draft(accept_lengths)
+                if ctx.graph_state_commit is not None
+                else contextlib.nullcontext()
+            ):
+                next_round_input_ids = self.drafter.run(
+                    base_ctx=ctx,
+                    logits_output=logits_output,
+                    output_tokens=output_tokens,
+                    accept_lengths=draft_accept_lengths,
+                )
             # _update_runtime_state skips future_input_map when drafter is
             # active — drafter writes the next-round inputs directly, and the
             # row's candidate columns are real from here on.

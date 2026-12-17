@@ -64,9 +64,9 @@ from tokenspeed.runtime.grammar.inkling2_json import (
     inkling2_structural_tag,
 )
 
-# smg reasoning_parser name → xgrammar builtin model template. Keys
-# must match ``smg::get_available_reasoning_parsers()`` exactly. Unmapped
-# parsers fall through to the unwrapped json_schema constraint.
+# Engine reasoning_parser name → xgrammar builtin model template. ts serve
+# translates these names only for the gateway. Unmapped parsers fall through
+# to the unwrapped json_schema constraint.
 # gpt-oss / harmony is intentionally absent: smg's Harmony Responses path
 # wraps the schema in a structural tag itself, so the engine never sees
 # json_schema for that family.

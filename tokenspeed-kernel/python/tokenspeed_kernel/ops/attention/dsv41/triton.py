@@ -4111,6 +4111,14 @@ def _validate_fold_weights(
     return query_weights.stride(0), float(softmax_scale)
 
 
+@register_kernel(
+    "attention",
+    "dsa_quantize_index_query_mxfp4",
+    name="triton_dsa_quantize_index_query_mxfp4",
+    solution="triton",
+    signatures=_QUERY_SIGNATURES,
+    priority=Priority.PORTABLE,
+)
 def pack_index_queries(
     values,
     *,

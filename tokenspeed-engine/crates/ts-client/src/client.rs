@@ -52,6 +52,52 @@ use crate::{
     handshake::{self, EngineInfo},
 };
 
+/// Outcome of handing an Add message to the engine socket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddOutcome {
+    /// The socket accepted the whole message.
+    Sent,
+    /// The socket returned an error or timed out.
+    Failed,
+    /// The caller dropped the pending send. Delivery is unknown.
+    Cancelled,
+}
+
+/// Actual Add frame preparation and transport costs. No engine reply is awaited.
+#[derive(Debug, Clone, Copy)]
+pub struct AddStats {
+    /// Time spent encoding the request into frames.
+    pub serialization: Duration,
+    /// Time in the socket send, including backpressure.
+    pub send: Duration,
+    /// Sum of the Add frames, excluding routing identity and ZMTP headers.
+    /// On failure or cancellation this is the attempted payload.
+    pub bytes: usize,
+    /// Whether the send completed.
+    pub outcome: AddOutcome,
+}
+
+struct AddObservation<F: FnOnce(AddStats)> {
+    observe: Option<F>,
+    serialization: Duration,
+    bytes: usize,
+    started: Instant,
+    outcome: AddOutcome,
+}
+
+impl<F: FnOnce(AddStats)> Drop for AddObservation<F> {
+    fn drop(&mut self) {
+        if let Some(observe) = self.observe.take() {
+            observe(AddStats {
+                serialization: self.serialization,
+                send: self.started.elapsed(),
+                bytes: self.bytes,
+                outcome: self.outcome,
+            });
+        }
+    }
+}
+
 /// One step of a request's output.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OutputChunk {
@@ -410,18 +456,48 @@ impl Shared {
     }
 
     async fn send(&self, engine: usize, frames: Vec<Bytes>) -> Result<()> {
+        self.send_observed(engine, frames, None::<(Duration, fn(AddStats))>)
+            .await
+    }
+
+    async fn send_observed(
+        &self,
+        engine: usize,
+        frames: Vec<Bytes>,
+        stats: Option<(Duration, impl FnOnce(AddStats))>,
+    ) -> Result<()> {
+        let bytes = if stats.is_some() {
+            frames.iter().map(Bytes::len).sum()
+        } else {
+            0
+        };
         let mut message = ZmqMessage::from(self.engines[engine].identity.clone());
         for frame in frames {
             message.push_back(frame);
         }
         let mut input = self.input.clone();
-        match timeout(self.send_timeout, input.send(message)).await {
-            Ok(sent) => Ok(sent?),
+        let mut observation = stats.map(|(serialization, observe)| AddObservation {
+            observe: Some(observe),
+            serialization,
+            bytes,
+            started: Instant::now(),
+            outcome: AddOutcome::Cancelled,
+        });
+        let result = match timeout(self.send_timeout, input.send(message)).await {
+            Ok(sent) => sent.map_err(Error::from),
             Err(_) => Err(Error::SendTimeout {
                 engine_index: self.engines[engine].info.index,
                 timeout: self.send_timeout,
             }),
+        };
+        if let Some(observation) = &mut observation {
+            observation.outcome = if result.is_ok() {
+                AddOutcome::Sent
+            } else {
+                AddOutcome::Failed
+            };
         }
+        result
     }
 
     /// Remove only this admission. A finished stream can outlive its map
@@ -778,6 +854,25 @@ impl EngineClient {
     /// a reused id. Dropping the stream before its last chunk sends a
     /// best-effort abort to the engine.
     pub async fn generate(&self, request: TokenizedGenerateReqInput) -> Result<RequestStream> {
+        self.generate_inner(request, None::<fn(AddStats)>).await
+    }
+
+    /// Submit as in [`Self::generate`], observing one sample per attempted socket
+    /// send, including a dropped future. Validation failures produce no sample.
+    /// The callback must be nonblocking and must not panic.
+    pub async fn generate_observed(
+        &self,
+        request: TokenizedGenerateReqInput,
+        observe: impl FnOnce(AddStats),
+    ) -> Result<RequestStream> {
+        self.generate_inner(request, Some(observe)).await
+    }
+
+    async fn generate_inner(
+        &self,
+        request: TokenizedGenerateReqInput,
+        observe: Option<impl FnOnce(AddStats)>,
+    ) -> Result<RequestStream> {
         let rid = match &request.rid {
             Some(StrOrList::One(rid)) => rid.clone(),
             _ => {
@@ -825,10 +920,16 @@ impl EngineClient {
                 .in_flight
                 .fetch_add(1, Ordering::Relaxed);
         }
-        let frames = EngineRequest::Add(Box::new(request)).to_frames();
+        let add = EngineRequest::Add(Box::new(request));
+        let started = observe.as_ref().map(|_| Instant::now());
+        let frames = add.to_frames();
+        let serialization = started.map(|start| start.elapsed());
+        drop(add);
         // The stream owns the registration across this await, including a
         // failed send or a caller dropping the submission future.
-        self.shared.send(engine, frames).await?;
+        self.shared
+            .send_observed(engine, frames, serialization.zip(observe))
+            .await?;
         Ok(stream)
     }
 

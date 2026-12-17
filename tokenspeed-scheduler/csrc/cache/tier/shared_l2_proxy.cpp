@@ -55,6 +55,7 @@ std::vector<SharedL2ProxyBlock> SharedL2Proxy::MirrorAnswer(const SharedL2Answer
     // coordinator calls below would refuse.
     std::vector<SharedL2ProxyBlock> created;
     if (answer.keys.empty()) {
+        hit_blocks.clear();
         return created;
     }
     // A key a proxy entry stands for already is pinned at the owner by the

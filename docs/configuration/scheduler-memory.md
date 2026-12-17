@@ -188,10 +188,12 @@ worker's CUDA device, unregisters every chunk, then unmaps it. Chunking reduces
 the size of each registration. The full mappings still count against the
 pinned memory budget.
 
-For NUMA-bound mappings, ratio sizing limits the combined pools to the
-tighter of the configured per-rank budget and the available prefault budget.
-Each NUMA node and hard memory cgroup reserves 5% of its capacity (up to
-4 GiB) before the remaining free memory is divided among its ranks. For
+For NUMA-bound mappings or when either Host sleep option is enabled, ratio
+sizing limits the combined pools to the tighter of the configured per-rank
+budget and the available prefault budget. Each NUMA node and hard memory
+cgroup reserves 5% of its capacity (up to 4 GiB) before the remaining free
+memory is divided among its ranks. Without a NUMA binding, the Host reserve
+applies to the whole machine and is shared across all local ranks. For
 nested cgroups, the smallest budget after this deduction applies, even
 when a parent has more free memory than its child. The snapshot keeps
 its requested size and Host L2 shrinks to fit. An explicit L2 size that

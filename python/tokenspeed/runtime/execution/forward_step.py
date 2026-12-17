@@ -79,7 +79,10 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.execution.input_buffer import InputBuffers
     from tokenspeed.runtime.execution.model_executor import ModelExecutorConfig
     from tokenspeed.runtime.execution.runtime_states import RuntimeStates
-    from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
+    from tokenspeed.runtime.layers.attention.backends.base import (
+        AttentionBackend,
+        GraphStateCommit,
+    )
     from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
     from tokenspeed.runtime.moe.source_rows import MoESourceRows
     from tokenspeed.runtime.sampling.backends.base import SamplingBackend
@@ -418,6 +421,15 @@ def _update_npu_graph_lengths(graph: object, seq_lens: torch.Tensor) -> None:
         graph.update(cpu_update_input=[{"actual_seq_lengths_kv": lengths}])
 
 
+@dataclasses.dataclass(frozen=True)
+class CapturedDecodeGraph:
+    """The executable, its output views and its state writer share a lifetime."""
+
+    graph: object
+    outputs: tuple
+    state_commit: GraphStateCommit | None
+
+
 class ForwardStepRunner:
     """Owns one forward step end to end: metadata prep, then execution.
 
@@ -571,8 +583,7 @@ class ForwardStepRunner:
                 for spec in token_to_kv_pool.arena.cache_group_specs
             }
 
-        self.graphs: dict[tuple[str, int], object] = {}
-        self.output_buffers: dict[tuple[str, int], tuple] = {}
+        self.graphs: dict[tuple[str, int], CapturedDecodeGraph] = {}
         # The padded batch the last call replayed a decode graph at (None: eager).
         self.last_graph_bs: int | None = None
         self._reported_query_graphs: set[tuple[str, int, int | None]] = set()
@@ -702,11 +713,9 @@ class ForwardStepRunner:
                 capture_range.set_description(
                     f"Capturing batches ({bs=}{variant_desc} {avail_mem=:.2f} GB)"
                 )
-            graph, output_buffers = self._capture_one(
+            self.graphs[plan.graph_key] = self._capture_one(
                 plan, observer=observer.measure(f"decode:{variant}")
             )
-            self.graphs[plan.graph_key] = graph
-            self.output_buffers[plan.graph_key] = output_buffers
 
     def _capture_plans_by_variant(self) -> dict[str, list[DecodeGraphCapturePlan]]:
         if self.disable:
@@ -756,7 +765,6 @@ class ForwardStepRunner:
         if self.draft_overlap is not None:
             self.draft_overlap.release()
         self.graphs.clear()
-        self.output_buffers.clear()
         self._metadata_snapshots.clear()
         self._reported_query_graphs.clear()
         # The tables name no arena; only the graphs and their pool go.
@@ -930,7 +938,22 @@ class ForwardStepRunner:
         plan: DecodeGraphCapturePlan,
         *,
         observer: AbstractContextManager[None],
-    ):
+    ) -> CapturedDecodeGraph:
+        global _is_capture_mode, _is_cuda_graph_phase
+        try:
+            return self._record_decode_graph(plan, observer)
+        finally:
+            _is_capture_mode = False
+            _is_cuda_graph_phase = False
+            if self.drafter is not None:
+                self.drafter.set_decode_graph_query_extent(None)
+            if self.capturable_grammar is not None:
+                # Drop any unconsumed capture batch, including on failure.
+                self.capturable_grammar.reset_state()
+
+    def _record_decode_graph(
+        self, plan: DecodeGraphCapturePlan, observer: AbstractContextManager[None]
+    ) -> CapturedDecodeGraph:
         bs = plan.bs
         variant = plan.graph_variant
         graph_cls = (
@@ -1083,6 +1106,17 @@ class ForwardStepRunner:
         if self._graph_debug and self.device == "npu":
             self._snapshot_graph_metadata(plan.graph_key)
 
+        # Only the recorded forward owns publication. Eager warmups above
+        # use dummy rows and never establish a replay contract.
+        if (
+            self.drafter is not None
+            and self.drafter.supports_concurrent_state_commit
+            and not adaptive_layout
+            and not self.config.spec_draft_tree
+            and self.draft_overlap is None
+        ):
+            ctx.graph_state_commit = self.attn_backend.prepare_graph_state_commit(bs)
+
         self.deepep_adapter.capture()
 
         global _is_capture_mode
@@ -1137,21 +1171,12 @@ class ForwardStepRunner:
 
         self.device_module.synchronize()
         self._capture_barrier()
-        _is_capture_mode = False
-        _is_cuda_graph_phase = False
-
-        # Drop the capture's unconsumed batch; the first replay would pop it.
-        if self.capturable_grammar is not None:
-            self.capturable_grammar.reset_state()
-
         global_graph_memory_pool = graph.pool()
 
         if self._graph_debug and self.device != "npu":
             self._snapshot_graph_metadata(plan.graph_key)
 
-        if self.drafter is not None:
-            self.drafter.set_decode_graph_query_extent(None)
-        return graph, out
+        return CapturedDecodeGraph(graph, out, state_commit=ctx.graph_state_commit)
 
     def warmup_decode_path(
         self,
@@ -1265,10 +1290,13 @@ class ForwardStepRunner:
     ) -> torch.cuda.CUDAGraph | None:
         """Look up a captured startup tier by its logical request/query extents.
 
-        None means the tier was not captured and must not be measured. Graph
-        keys and their native full-width encoding stay owned by the runner.
+        Startup measurement replays the raw graph without preparing a state
+        writer. Only lend it tiers that can run without that preparation.
         """
-        return self.graphs.get((self._query_variant(variant, query_tokens, bs), bs))
+        captured = self.graphs.get((self._query_variant(variant, query_tokens, bs), bs))
+        if captured is None or captured.state_commit is not None:
+            return None
+        return captured.graph
 
     @contextmanager
     def decode_profile_metadata(
@@ -1535,6 +1563,7 @@ class ForwardStepRunner:
         share the tokens' rows on both paths.
         """
         use_graph = self._can_use_graph(bs, ctx)
+        captured = None
         padded_bs = self._padded_bs(bs, ctx) if use_graph else bs
 
         live_output_layout = ctx.output_layout
@@ -1628,7 +1657,8 @@ class ForwardStepRunner:
             self.deepep_adapter.replay()
 
             graph_key = self._cuda_graph_key(padded_bs)
-            graph = self.graphs[graph_key]
+            captured = self.graphs[graph_key]
+            graph = captured.graph
             report_key = (*graph_key, self._decode_query_tokens)
             if (
                 self.drafter is not None
@@ -1701,6 +1731,8 @@ class ForwardStepRunner:
                 live_requests[0].fill_(bs)
                 live_requests[1].fill_(padded_bs)
             try:
+                if captured.state_commit is not None:
+                    captured.state_commit.prepare_replay()
                 with (
                     torch.inference_mode() if self.device == "npu" else nullcontext(),
                     nvtx_range("graph_replay", color="red"),
@@ -1718,18 +1750,19 @@ class ForwardStepRunner:
                     live_requests.fill_(1)
                 if self._expert_load_rows is not None:
                     self._expert_load_rows.clear()
+                if padded_bs != bs:
+                    ctx.bs = bs
+                    ctx.output_layout = live_output_layout
 
-            result = live_graph_outputs(
-                self.output_buffers[graph_key], bs, self.max_tokens_per_req
-            )
+            result = live_graph_outputs(captured.outputs, bs, self.max_tokens_per_req)
         else:
             result = self._forward_func(bs=bs, ctx=ctx, sampling_info=sampling_info)
 
-        if use_graph and padded_bs != bs:
-            ctx.bs = bs
-            ctx.output_layout = live_output_layout
-
-        if ctx.forward_mode.is_decode() or ctx.forward_mode.is_mixed():
+        # A graph that recorded its own commit has already joined it. A
+        # failed replay propagates above and must never retry a state write.
+        if (captured is None or captured.state_commit is None) and (
+            ctx.forward_mode.is_decode() or ctx.forward_mode.is_mixed()
+        ):
             if self.runtime_states is not None:
                 self.attn_backend.prepare_recurrent_state_acceptance(
                     self.runtime_states.stopped,
