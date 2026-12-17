@@ -5917,7 +5917,10 @@ class ServerArgs:
             "--enable-adaptive-verify",
             action="store_true",
             default=ServerArgs.enable_adaptive_verify,
-            help="Reduce target query rows using adaptive verification.",
+            help="Reduce target query rows using adaptive verification. "
+            "For DFlash, initial packed MHA admission is restricted to SM90 "
+            "(Hopper) GPUs; SM100 (Blackwell) and other architectures will be "
+            "admitted after hardware verification.",
         )
         parser.add_argument(
             "--enable-dsv41-adaptive-dspark",

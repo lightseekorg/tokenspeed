@@ -441,3 +441,33 @@ def test_host_controller_and_device_state_have_independent_lifetimes():
     finally:
         if enabled:
             gc.enable()
+
+
+def test_missing_proposal_law_emits_nan_feedback_and_preserves_prefix_priority():
+    model = OnlineVerifyCalibration(2, 4, "cpu")
+    # Row 0 has a valid low-confidence proposal; row 1 lacks a proposal law.
+    feature = torch.tensor([[-4.0, -4.0, -4.0], [0.62, 0.62, 0.62]])
+    surprise = torch.zeros_like(feature)
+    has_q = torch.tensor([True, False])
+    pred = model.predict(feature, surprise, has_q)
+    torch.testing.assert_close(pred[0], model.logits[0].sigmoid())
+    assert pred[1].tolist() == pytest.approx([1.0, 1.0, 1.0])
+    fb = model.feedback_logits(2)
+    torch.testing.assert_close(fb[0], model.logits[0])
+    assert torch.isnan(fb[1]).all()
+    # If a packed graph replays after a row loses its proposal law mid-round,
+    # prefix allocation must not starve that row behind a low-confidence peer.
+    qlens = prefix_lengths(pred, torch.tensor([True, True]), 5)
+    assert qlens.tolist() == [1, 4]
+    # Observations ignore has_q=False rows; all-False never updates parameters.
+    before = model.params.clone()
+    model.predict(feature, surprise, torch.tensor([False, False]))
+    assert torch.isnan(model.feedback_logits(2)).all()
+    for _ in range(40):
+        model.observe_step(
+            torch.tensor([4, 4]),
+            torch.tensor([False, False]),
+            torch.tensor([4, 4]),
+        )
+    assert model.steps_since_refit == 0
+    torch.testing.assert_close(model.params, before)

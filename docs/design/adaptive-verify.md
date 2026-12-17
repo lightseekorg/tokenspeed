@@ -63,11 +63,21 @@ singular refit) to bound accumulated information. All gates remain device
 scalars. Parameters, statistics, prediction scratch and CSR buffers belong to
 the CPU-backed runtime_states memory-saver region.
 
-Asynchronous N-2 feedback copies the GPU model's pre-update calibrated logits,
-so CPU reward prediction uses the same probabilities as the current allocator.
-Startup seeds legal nondegenerate synthetic laws before every replay and times
-allocation, CSR publication, verify and sampling together; it never calls the
-observation hook and therefore leaves regression weights unchanged.
+Asynchronous N-2 feedback copies the GPU model's pre-update calibrated logits
+for rows with a valid proposal law (`has_q == True`) and writes `NaN` for rows
+without one (such as greedy rows or runs with `--enable-speculative-sampling`
+disabled). Host feedback publication skips non-finite rows, so any batch
+containing an active row whose completed N-2 round lacked a valid proposal law
+(including persistent greedy rows, runs with `--enable-speculative-sampling`
+disabled, and steady mixed batches) retains native full-width verification
+rather than shrinking on an uncalibrated fixed prior. If a previously
+calibrated request loses a valid proposal law on the current round while a
+packed graph replays, its prefix prediction defaults to `1.0` so prefix
+allocation does not starve it, and its `NaN` feedback triggers native fallback
+once that round reaches the N-2 host window. Startup seeds legal nondegenerate
+synthetic laws before every replay and times allocation, CSR publication, verify
+and sampling together; it never calls the observation hook and therefore leaves
+regression weights unchanged.
 
 Opt in with `--enable-adaptive-verify` on a supported chain model. Startup profiling calibrates captured tiers before admission. Each batch's context
 ladder is clipped to the largest synthetic working set that fits disjoint cache
@@ -97,10 +107,14 @@ serving owns no packed scratch.
 FlashInfer supports dense packed rejection sampling and target-only sampling.
 Its compact rows use the same native temperature, top-k and deterministic top-p
 renormalization as uniform verify, gathering filters from the original request
-slots. Both paths use generic filters for vocabularies smaller than 1024.
-Greedy and stochastic requests can share one graph. Startup profiles the
-representative nucleus path; the fast FlashInfer backend does not support
-min-p, and the penalty-bearing full backend has no packed path. The Triton
+slots. Both paths use generic filters for vocabularies smaller than 1024. The packed
+FlashInfer sampler kernel handles both greedy and stochastic parameters, while
+DFlash's adaptive controller retains native full-width verification whenever an
+active row has no completed N-2 feedback from a valid proposal law (including
+greedy requests, runs without `--enable-speculative-sampling`, and steady mixed
+batches). Startup profiles the representative nucleus path; the fast FlashInfer
+backend does not support min-p, and the penalty-bearing full backend has no
+packed path. The Triton
 chain also supports sparse q and target-only sampling. Sparse rejection
 sampling uses the native finite-top-k or no-filter per-row kernels with CSR
 coordinates. The boundary row is a bonus draw; it never tests the unverified
@@ -137,9 +151,26 @@ normalization is bounded by `1 - exp(-5e-5)` (less than `5e-5`). Normalization
 can amplify that difference when the residual mass is small, so this is not
 an exact `max(p-q, 0)` law.
 
-Packed MHA admission excludes E5M2, MXFP8, Triton FP8, per-tensor scaled FP8
-and retained window sinks. Layer-level scales and sinks are checked before
-adaptive DFlash is admitted. Restoring a slot invalidates completed host
-feedback even when the slot and admission identifier are reused. Startup
-metadata resolves layout views by both batch size and query capacity; capture
-initializes the active mask before its first device allocation.
+Initial DFlash packed MHA admission is restricted to SM90 (Hopper) GPUs
+(`current_platform().is_hopper`); SM100 (Blackwell) and other GPU architectures
+are intentionally excluded until their packed MHA kernels are verified on
+hardware. Packed MHA admission also excludes E5M2, MXFP8, Triton FP8,
+per-tensor scaled FP8 and retained window sinks. Layer-level scales and sinks
+are checked before adaptive DFlash is admitted. Restoring a slot invalidates
+completed host feedback even when the slot and admission identifier are reused.
+Startup metadata resolves layout views by both batch size and query capacity;
+capture initializes the active mask before its first device allocation.
+
+## Packed Triton kernel isolation
+
+The packed Triton modules `ops/sampling/triton/packed_rejection.py`,
+`ops/sampling/triton/packed_topk_topp.py`, and
+`ops/attention/gdn/packed_triton.py` are intentionally kept separate from the
+native `rejection.py`, `topk_topp.py`, and `gdn/triton.py` modules. Isolating
+CSR-packed variants prevents changes to Triton JIT specialization, register
+pressure, and dispatch latency on native hot paths when
+`--enable-adaptive-verify` is disabled. Shared Philox constants such as
+`COIN_OFFSET_SALT` are imported directly from `rejection.py` to avoid silent
+stream drift, and uniform-layout equivalence against the native kernels is
+enforced by parity tests in
+`tokenspeed-kernel/test/ops/test_packed_triton_parity.py`.

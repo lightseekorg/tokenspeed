@@ -484,7 +484,9 @@ class DFlashVerifyState:
         scores, lengths, event = self.feedback_ring[self.feedback_cursor]
         if any(copy.event is event for _, copy in controller.pending):
             return
-        scores[:actual_bs].copy_(self.online.logits[:actual_bs], non_blocking=True)
+        scores[:actual_bs].copy_(
+            self.online.feedback_logits(actual_bs), non_blocking=True
+        )
         lengths[:actual_bs].copy_(buffers.seq_lens_buf[:actual_bs], non_blocking=True)
         event.record()
         controller.enqueue(

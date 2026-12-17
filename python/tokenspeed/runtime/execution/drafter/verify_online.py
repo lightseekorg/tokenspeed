@@ -108,12 +108,19 @@ class OnlineVerifyCalibration:
         logits = (
             self.params[0] * feature + self.params[1] * surprise + self.params[None, 2:]
         )
+        # Rows without a valid proposal law are never calibrated; keep a
+        # conservative full-survival allocation if a packed graph is replayed.
+        pred_a = logits.sigmoid().masked_fill(~has_q[:, None], 1.0)
         self.features[:bs].copy_(feature)
         self.surprise[:bs].copy_(surprise)
         self.logits[:bs].copy_(logits)
-        self.pred_a[:bs].copy_(logits.sigmoid())
+        self.pred_a[:bs].copy_(pred_a)
         self.has_q[:bs].copy_(has_q)
         return self.pred_a[:bs]
+
+    def feedback_logits(self, bs: int) -> torch.Tensor:
+        """Return calibrated logits for rows with a valid proposal law, NaN otherwise."""
+        return self.logits[:bs].masked_fill(~self.has_q[:bs, None], float("nan"))
 
     def observe_step(self, accepted, ended, qlens):
         bs = accepted.numel()
