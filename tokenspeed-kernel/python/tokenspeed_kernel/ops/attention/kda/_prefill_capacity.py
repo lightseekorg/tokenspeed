@@ -20,9 +20,39 @@
 
 """Explicit planning bounds for capacity-based KDA prefill."""
 
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 
 import torch
+
+_chunk_plans: ContextVar[dict | None] = ContextVar("kda_chunk_plans", default=None)
+
+
+@contextmanager
+def share_kda_prefill_plans() -> Iterator[None]:
+    """Share chunk planning across layers of one captured prefill.
+
+    Enter inside graph capture. Every layer that reads the same boundary
+    and live-count tensors must see the same values for the whole forward.
+    Only the recorded launches and graph-pool addresses survive this scope.
+    """
+    plans = {}
+    token = _chunk_plans.set(plans)
+    try:
+        yield
+    finally:
+        _chunk_plans.reset(token)
+        plans.clear()
+
+
+def captured_chunk_plans() -> dict | None:
+    """Return the scratch map for a captured segment, excluding eager breaks."""
+    plans = _chunk_plans.get()
+    if plans is None or not torch.cuda.is_current_stream_capturing():
+        return None
+    return plans
 
 
 @dataclass(frozen=True)

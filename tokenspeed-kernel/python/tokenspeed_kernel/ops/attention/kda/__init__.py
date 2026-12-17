@@ -29,7 +29,10 @@ import torch
 from tokenspeed_kernel import selection as _selection
 from tokenspeed_kernel._optional import has_optional_package
 from tokenspeed_kernel.ops.activation.triton import rmsnorm_gated_sigmoid
-from tokenspeed_kernel.ops.attention.kda._prefill_capacity import KdaPrefillCapacity
+from tokenspeed_kernel.ops.attention.kda._prefill_capacity import (
+    KdaPrefillCapacity,
+    share_kda_prefill_plans,
+)
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
 from tokenspeed_kernel.registry import KernelRegistry
 from tokenspeed_kernel.selection import (
@@ -1249,6 +1252,7 @@ __all__ = [
     "resolve_kda_batched_retained_prepare",
     "kda_retained_supported",
     "build_kda_prefill_plan",
+    "share_kda_prefill_plans",
     "kda_prefill_takes_plan",
     "refresh_kda_prefill_plan",
     "kda_recurrent_layout",

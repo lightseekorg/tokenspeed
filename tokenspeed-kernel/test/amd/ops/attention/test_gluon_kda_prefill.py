@@ -455,6 +455,75 @@ def test_kda_prefill_capacity_matches_the_eager_launch(
     assert torch.equal(state[: len(lengths)], expected_state)
 
 
+@pytest.mark.skipif(not is_cdna5(), reason="gfx1250 shares prefill chunk plans")
+def test_kda_prefill_shared_plan_replays_new_boundaries() -> None:
+    """Two layers per request layout share a plan. Other layouts stay independent."""
+    from tokenspeed_kernel.ops.attention.kda import (
+        KdaPrefillCapacity,
+        share_kda_prefill_plans,
+    )
+
+    torch.manual_seed(53)
+    tokens, heads, slots = 256, 2, 2
+    bounds = [
+        torch.tensor([0, 64, 256], dtype=torch.int64, device="cuda"),
+        torch.tensor([0, 200, 201], dtype=torch.int64, device="cuda"),
+    ]
+    live = [torch.tensor([n], dtype=torch.int32, device="cuda") for n in (2, 1)]
+    host = [loc.cpu() for loc in bounds]
+    layers = [
+        (
+            *[
+                torch.randn(1, tokens, heads, 128, dtype=torch.bfloat16, device="cuda")
+                for _ in range(4)
+            ],
+            torch.randn(1, tokens, heads, dtype=torch.bfloat16, device="cuda"),
+            torch.full((heads,), 0.5, device="cuda"),
+            torch.randn(heads, 128, device="cuda") * 2 - 7,
+        )
+        for _ in range(2)
+    ]
+    state = torch.randn(slots, heads, 128, 128, device="cuda")
+
+    def forward():
+        return [
+            kda_paged_prefill(
+                *args,
+                initial_state=state,
+                cu_seqlens=loc,
+                cu_seqlens_cpu=mirror,
+                capacity=KdaPrefillCapacity(tokens, slots, count),
+                lower_bound=-5.0,
+                plan=None,
+                plan_layer=0,
+            )
+            for args in layers
+            for loc, count, mirror in zip(bounds, live, host, strict=True)
+        ]
+
+    forward()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph), share_kda_prefill_plans():
+        recorded = forward()
+    for first, second in (([155], [25, 180]), ([67, 131], [128])):
+        batches = (first, second)
+        for loc, count, lengths, mirror in zip(
+            bounds, live, batches, host, strict=True
+        ):
+            padded = lengths + [1] * (slots - len(lengths))
+            mirror.copy_(torch.tensor([0, *accumulate(padded)], dtype=torch.int64))
+            loc.copy_(mirror)
+            count.fill_(len(lengths))
+        graph.replay()
+        for i, (got, wanted) in enumerate(zip(recorded, forward(), strict=True)):
+            lengths = batches[i % len(batches)]
+            rows, requests = sum(lengths), len(lengths)
+            assert torch.equal(got.out[:, :rows], wanted.out[:, :rows])
+            assert torch.equal(
+                got.final_state[:requests], wanted.final_state[:requests]
+            )
+
+
 @pytest.mark.skipif(not is_cdna4(), reason="gfx950 warms its walk configurations")
 def test_kda_prefill_warmup_compiles_every_walk_configuration() -> None:
     torch.manual_seed(43)

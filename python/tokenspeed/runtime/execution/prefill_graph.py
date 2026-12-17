@@ -75,6 +75,7 @@ from typing import TYPE_CHECKING, NamedTuple, Protocol, runtime_checkable
 import numpy as np
 import torch
 import tqdm
+from tokenspeed_kernel.ops.attention.kda import share_kda_prefill_plans
 
 from tokenspeed.runtime.distributed.process_group_manager import (
     process_group_manager as pg_manager,
@@ -1072,7 +1073,9 @@ class PrefillGraph:
                 spec = _output_spec(CapturedForward(*self._run_inner(bucket)))
             self._reserve_outputs(spec)
         torch.cuda.synchronize()
-        with observer, cap:
+        # Inline scans read one set of fixed bounds throughout this forward.
+        # Close the planning scope before leaving the shared graph pool.
+        with observer, cap, share_kda_prefill_plans():
             output = self._land_output(CapturedForward(*self._run_inner(bucket)))
         if self._pool is None:
             self._pool = cap.pool  # share the pool across all subsequent buckets

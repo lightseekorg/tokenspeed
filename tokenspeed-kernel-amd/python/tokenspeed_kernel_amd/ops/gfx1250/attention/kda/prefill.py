@@ -1048,6 +1048,7 @@ def launch_gluon_kda_paged_prefill_gfx1250(
     lower_bound: float | None,
     cu_seqlens_cpu: torch.Tensor | None = None,
     capacity=None,
+    chunk_plans: dict | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run chunk-parallel KDA prefill on packed GFX1250 inputs.
 
@@ -1074,6 +1075,9 @@ def launch_gluon_kda_paged_prefill_gfx1250(
             padding, which this launch neither walks nor stores), so the
             launch can be captured; its launches are sized for the bucket's
             largest schedule and programs past the live one exit.
+        chunk_plans: Scratch shared only within one captured forward.
+            Each distinct set of boundaries and live count must stay
+            unchanged across its layers. Omit for a standalone launch.
 
     Returns:
         The packed output ``[1,T,H,V]`` and final state ``[N,H,V,K]``.
@@ -1121,15 +1125,27 @@ def launch_gluon_kda_paged_prefill_gfx1250(
             num_sequences,
         ):
             raise ValueError("the capacity must describe the packed rows and sequences")
-        plan, chunk_indices = _plan_capacity_launch(
-            cu_seqlens,
-            getattr(capacity, "live_sequences", None),
-            num_sequences,
-            total_tokens,
-            heads,
-            key_dim,
-            value_dim,
-        )
+        live = getattr(capacity, "live_sequences", None)
+        if chunk_plans is None:
+            plan, chunk_indices = _plan_capacity_launch(
+                cu_seqlens, live, num_sequences, total_tokens, heads, key_dim, value_dim
+            )
+        else:
+            # Keep the boundary tensors themselves as identity keys. The
+            # first layer records the planner, so each replay computes the
+            # map again from the new lengths in the input buffers.
+            key = (cu_seqlens, live, total_tokens, heads, torch.cuda.current_stream())
+            if key not in chunk_plans:
+                chunk_plans[key] = _plan_capacity_launch(
+                    cu_seqlens,
+                    live,
+                    num_sequences,
+                    total_tokens,
+                    heads,
+                    key_dim,
+                    value_dim,
+                )
+            plan, chunk_indices = chunk_plans[key]
     else:
         if cu_seqlens_cpu is None:
             cu_seqlens_cpu = cu_seqlens.cpu()

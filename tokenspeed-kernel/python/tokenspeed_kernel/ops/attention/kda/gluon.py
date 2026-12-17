@@ -35,6 +35,7 @@ from tokenspeed_kernel.ops.attention.kda import (
     apply_kda_output_norm,
     check_kda_output_norm,
 )
+from tokenspeed_kernel.ops.attention.kda._prefill_capacity import captured_chunk_plans
 from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.platform import (
     ArchVersion,
@@ -149,7 +150,9 @@ if current_platform().is_amd:
     )
     def gluon_kda_paged_prefill_gfx1250(**kwargs) -> KdaPrefillResult:
         """Run specialized gfx1250 KDA prefill with V-major state."""
-        output, final_state = _kda_prefill_gfx1250_impl(**kwargs)
+        output, final_state = _kda_prefill_gfx1250_impl(
+            **kwargs, chunk_plans=captured_chunk_plans()
+        )
         return KdaPrefillResult(out=output, final_state=final_state)
 
     @register_kernel(
