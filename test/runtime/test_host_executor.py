@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import mmap
 import os
 import sys
 import threading
@@ -121,8 +122,6 @@ def _ratio_alignment_rank(rank, rendezvous):
 
 
 def _registration_limit_rank(rank, rendezvous):
-    import mmap
-
     torch = import_module("torch")
     # Import the executor before the group exists (see _ratio_alignment_rank).
     tests = TestHostMemoryShareTest()
@@ -147,6 +146,54 @@ def _registration_limit_rank(rank, rendezvous):
                 host_register_chunk_bytes=2 * mmap.PAGESIZE,
                 world_cpu_group=torch.distributed.group.WORLD,
             )
+        from tokenspeed.runtime.cache import host_allocation
+
+        gib = 1 << 30
+        # After the 1 GiB reserve, rank 0 can fit the full 1.25 GiB request
+        # in the last case. Only rank 1's zero budget should stop rank 0.
+        budget_error = (
+            "Not enough Host memory on every rank"
+            if rank == 0
+            else "Not enough Host memory for the compact Host cache"
+        )
+        for node, free, expected in (
+            (0, 2, 1),  # Both ranks split a single NUMA node's spare GiB.
+            (rank, 2, 3),  # Each rank has its own spare GiB.
+            (rank, 4 if rank == 0 else 1, 0),
+        ):
+            with (
+                patch.object(
+                    host_allocation,
+                    "_numa_node_memory_bytes",
+                    return_value=(20 * gib, free * gib),
+                ),
+                patch.object(
+                    host_allocation, "_cgroup_hard_memory_bytes", return_value=None
+                ),
+                (
+                    nullcontext()
+                    if expected
+                    else pytest.raises(ValueError, match=budget_error)
+                ),
+            ):
+                executor, _ = tests._build(
+                    available_gb=64,
+                    nprocs_per_node=2,
+                    numa_node=node,
+                    device_lcm_blocks=2,
+                    host_lcm_block_bytes=gib // 4,
+                    snapshot_pool=RetractionPoolRequest(
+                        host_gb=0,
+                        ratio=0.5,
+                        max_retracted_requests=1,
+                        tail_lcm_blocks_per_request=1,
+                    ),
+                    is_nvidia=True,
+                    host_register_chunk_bytes=gib,
+                    world_cpu_group=torch.distributed.group.WORLD,
+                )
+            if expected:
+                assert executor.num_host_pages - 1 == expected
     finally:
         torch.distributed.destroy_process_group()
 
@@ -333,6 +380,7 @@ class TestGroupAwareWireTest:
         executor = executor_module.HostCacheExecutor.__new__(
             executor_module.HostCacheExecutor
         )
+        executor._signal_emitter = None
         executor._cache_observations = executor_module.CompletedObservations(0)
         executor._ack_lock = threading.Lock()
         executor.attn_tp_rank = 0
@@ -458,6 +506,7 @@ class TestGroupAwareWireTest:
 
         tracker = Mock()
         executor = HostCacheExecutor.__new__(HostCacheExecutor)
+        executor._signal_emitter = None
         executor._ack_lock = threading.Lock()
         executor._load_trackers = [(tracker, 1)]
         executor._load_poisoned = False
@@ -474,6 +523,7 @@ class TestGroupAwareWireTest:
         executor = executor_module.HostCacheExecutor.__new__(
             executor_module.HostCacheExecutor
         )
+        executor._signal_emitter = None
         executor.block_owners = _identity_owners(num_groups)
         executor.snapshot_block_owners = _identity_owners(num_groups)
         return executor_module, executor
@@ -512,6 +562,7 @@ class TestGroupAwareWireTest:
                 executor = executor_module.HostCacheExecutor.__new__(
                     executor_module.HostCacheExecutor
                 )
+                executor._signal_emitter = None
                 executor.block_owners = BlockOwnerTranslation(
                     shard_counts=[2],
                     device_virtual_counts=[9],
@@ -548,6 +599,7 @@ class TestGroupAwareWireTest:
         HostCacheExecutor = executor_module.HostCacheExecutor
         lanes_module = _lanes_module()
         executor = HostCacheExecutor.__new__(HostCacheExecutor)
+        executor._signal_emitter = None
         executor._cache_observations = executor_module.CompletedObservations(0)
         executor._ack_lock = threading.Lock()
         executor._ready_load_acks = []
@@ -1122,6 +1174,8 @@ class TestGroupAwareWireTest:
                 target_pool,
                 host_register_chunk_bytes=0,
                 host_register_serialize=False,
+                release_host_cache_on_sleep=False,
+                release_snapshot_on_sleep=False,
                 draft_pool=draft_pool,
                 l2_tier=True,
                 host_ratio=1.0,
@@ -1256,6 +1310,8 @@ class TestGroupAwareWireTest:
                         pool,
                         host_register_chunk_bytes=0,
                         host_register_serialize=False,
+                        release_host_cache_on_sleep=False,
+                        release_snapshot_on_sleep=False,
                         l2_tier=True,
                         host_ratio=1.0,
                         host_size_gb=0,
@@ -1495,8 +1551,8 @@ class TestGroupAwareWireTest:
 
 class TestHostMemoryShareTest:
     """The ranks of a node pin their Host tiers at once: each sizes them
-    against an equal share of the Host memory the node has available, every
-    buffer at the power of two its pinned allocation rounds up to."""
+    against an equal share of the Host memory the node has available,
+    accounting for each buffer's allocation policy."""
 
     GB = 10**9
     BLOCK_BYTES = 10**6  # one Host LCM block
@@ -1530,6 +1586,10 @@ class TestHostMemoryShareTest:
         world_cpu_group=None,
         is_nvidia=False,
         host_register_chunk_bytes=0,
+        host_headroom_bytes=None,
+        numa_node=None,
+        release_host_cache_on_sleep=False,
+        release_snapshot_on_sleep=False,
         block_alignment=1,
     ):
         """An executor at --kvstore-ratio 2, L2-only by default, and its mocked
@@ -1579,7 +1639,9 @@ class TestHostMemoryShareTest:
         tracker = Mock()
         tracker.event_sets = [object()]
         logger = Mock()
-        available = SimpleNamespace(available=int(available_gb * self.GB))
+        available = SimpleNamespace(
+            total=1 << 40, available=int(available_gb * self.GB)
+        )
         with (
             patch.object(
                 executor_module,
@@ -1592,6 +1654,11 @@ class TestHostMemoryShareTest:
                 return_value=host_lcm_block_bytes,
             ),
             patch.object(executor_module, "HostCacheStorage", return_value=storage),
+            # The slot-state arena also uses the simulated NUMA node.
+            patch.object(executor_module, "pages_on_node", return_value=nullcontext()),
+            patch.object(
+                executor_module.host_memory, "host_numa_node", return_value=numa_node
+            ),
             patch.object(lanes_module.psutil, "virtual_memory", return_value=available),
             patch.object(lanes_module, "cgroup_memory_headroom", return_value=None),
             patch.object(executor_module, "LayerwiseLoadTracker", return_value=tracker),
@@ -1616,6 +1683,9 @@ class TestHostMemoryShareTest:
                 pool,
                 host_register_chunk_bytes=host_register_chunk_bytes,
                 host_register_serialize=False,
+                release_host_cache_on_sleep=release_host_cache_on_sleep,
+                release_snapshot_on_sleep=release_snapshot_on_sleep,
+                host_headroom_bytes=host_headroom_bytes,
                 l2_tier=l2_tier,
                 host_ratio=2.0,
                 host_size_gb=host_size_gb,
@@ -1641,20 +1711,198 @@ class TestHostMemoryShareTest:
         )
         assert executor.num_host_pages - 1 == 80_000
 
-    def test_chunked_ratio_still_caps_to_the_actual_host_budget(self):
+    @pytest.mark.parametrize("snapshot_gb", [0, 10])
+    def test_chunked_ratio_still_caps_to_the_actual_host_budget(self, snapshot_gb):
+        pool = (
+            RetractionPoolRequest(
+                host_gb=snapshot_gb,
+                ratio=None,
+                max_retracted_requests=2,
+                tail_lcm_blocks_per_request=1,
+            )
+            if snapshot_gb
+            else NO_POOL
+        )
         executor, _ = self._build(
             available_gb=110,
             nprocs_per_node=1,
             device_lcm_blocks=200_000,
+            snapshot_pool=pool,
             is_nvidia=True,
             host_register_chunk_bytes=1 << 30,
         )
         from tokenspeed.runtime.cache.host_allocation import registered_host_bytes
 
         blocks = executor.num_host_pages - 1
-        room = 110 * self.GB - self.headroom
+        room = (
+            110 * self.GB - self.headroom - registered_host_bytes(snapshot_gb * self.GB)
+        )
         assert registered_host_bytes(blocks * self.BLOCK_BYTES) <= room
         assert registered_host_bytes((blocks + 1) * self.BLOCK_BYTES) > room
+
+    @pytest.mark.parametrize(
+        "l2_sleep,snapshot_sleep,host_free_gib,ranks,expected_l2",
+        [
+            (True, False, 32, 1, 16),  # Hard cgroup leaves 20 - 4 GiB.
+            (False, True, 16, 2, 5),  # (16 - 4) / 2 minus a 1 GiB snapshot.
+            (True, True, 32, 2, 7),  # (20 - 4) / 2 minus a 1 GiB snapshot.
+            (False, False, 16, 2, 7),  # Only the configured per-rank headroom.
+        ],
+    )
+    def test_sleep_sizes_unbound_pools_before_prefault(
+        self, monkeypatch, l2_sleep, snapshot_sleep, host_free_gib, ranks, expected_l2
+    ):
+        from tokenspeed.runtime.cache import host_allocation
+
+        gib = 1 << 30
+        monkeypatch.setattr(
+            host_allocation,
+            "_cgroup_hard_memory_bytes",
+            lambda: (100 * gib, 20 * gib, "cgroup"),
+        )
+        executor, _ = self._build(
+            available_gb=host_free_gib * gib / self.GB,
+            nprocs_per_node=ranks,
+            device_lcm_blocks=16,
+            host_lcm_block_bytes=gib,
+            is_nvidia=True,
+            host_register_chunk_bytes=gib,
+            host_headroom_bytes=gib,
+            release_host_cache_on_sleep=l2_sleep,
+            release_snapshot_on_sleep=snapshot_sleep,
+            snapshot_pool=(
+                RetractionPoolRequest(
+                    host_gb=0,
+                    ratio=1 / 16,
+                    max_retracted_requests=1,
+                    tail_lcm_blocks_per_request=1,
+                )
+                if snapshot_sleep
+                else NO_POOL
+            ),
+        )
+        assert executor.num_snapshot_pages - 1 == int(snapshot_sleep)
+        assert executor.num_host_pages - 1 == expected_l2
+
+    def test_chunked_snapshot_and_l2_round_to_separate_pages(self):
+        page = mmap.PAGESIZE
+        executor, _ = self._build(
+            available_gb=(self.headroom + 13 * page // 2) / self.GB,
+            nprocs_per_node=1,
+            device_lcm_blocks=2,
+            host_lcm_block_bytes=3 * page // 2,
+            snapshot_pool=RetractionPoolRequest(
+                host_gb=0,
+                ratio=0.5,
+                max_retracted_requests=1,
+                tail_lcm_blocks_per_request=1,
+            ),
+            is_nvidia=True,
+            host_register_chunk_bytes=3 * page,
+        )
+        # The snapshot takes two pages. A third L2 block needs five L2
+        # pages, so the two mappings would exceed the 6.5-page budget.
+        assert executor.num_snapshot_pages - 1 == 1
+        assert executor.num_host_pages - 1 == 2
+
+    def test_chunked_ratio_preserves_cgroup_reserve_for_snapshot(
+        self, tmp_path, monkeypatch
+    ):
+        from tokenspeed.runtime.cache import host_allocation
+
+        lanes = _lanes_module()
+        gib = 1 << 30
+        (tmp_path / "memory.max").write_text(str(25 * gib))
+        (tmp_path / "memory.current").write_text(str(23 * gib))
+        monkeypatch.setattr(
+            lanes, "_memory_cgroup_dirs", lambda: [("v2", tmp_path, tmp_path)]
+        )
+        monkeypatch.setattr(
+            host_allocation, "_numa_node_memory_bytes", lambda node: None
+        )
+        executor, _ = self._build(
+            available_gb=2 * gib / self.GB,
+            nprocs_per_node=1,
+            numa_node=0,
+            device_lcm_blocks=2,
+            host_lcm_block_bytes=gib // 4,
+            snapshot_pool=RetractionPoolRequest(
+                host_gb=0,
+                ratio=1.0,
+                max_retracted_requests=1,
+                tail_lcm_blocks_per_request=1,
+            ),
+            is_nvidia=True,
+            host_register_chunk_bytes=gib,
+            host_headroom_bytes=gib,
+        )
+        # Of 2 GiB free, keep 1.25 GiB for the cgroup guard and 0.5 GiB
+        # for the snapshot. Only one 256 MiB L2 block fits.
+        assert executor.num_snapshot_pages - 1 == 2
+        assert executor.num_host_pages - 1 == 1
+
+    @pytest.mark.parametrize(
+        "version,limit_file,usage_file",
+        [
+            ("v1", "memory.limit_in_bytes", "memory.usage_in_bytes"),
+            ("v2", "memory.max", "memory.current"),
+        ],
+    )
+    def test_chunked_snapshot_respects_parent_cgroup_reserve(
+        self, tmp_path, monkeypatch, version, limit_file, usage_file
+    ):
+        from tokenspeed.runtime.cache import host_allocation
+
+        gib = 1 << 30
+        parent = tmp_path
+        child = parent / "worker"
+        child.mkdir()
+        # The child has 2 GiB free and can spend 1 GiB. The parent has
+        # 4.5 GiB free but must keep 4 GiB, so both pools share 512 MiB.
+        (child / limit_file).write_text(str(20 * gib))
+        (child / usage_file).write_text(str(18 * gib))
+        (parent / limit_file).write_text(str(80 * gib))
+        parent_usage = 80 * gib - 9 * gib // 2
+        (parent / usage_file).write_text(str(parent_usage))
+        monkeypatch.setattr(
+            _lanes_module(), "_memory_cgroup_dirs", lambda: [(version, child, parent)]
+        )
+        monkeypatch.setattr(
+            host_allocation, "_numa_node_memory_bytes", lambda node: None
+        )
+        executor, _ = self._build(
+            available_gb=2 * gib / self.GB,
+            nprocs_per_node=1,
+            numa_node=0,
+            device_lcm_blocks=2,
+            host_lcm_block_bytes=gib // 4,
+            snapshot_pool=RetractionPoolRequest(
+                host_gb=0,
+                ratio=0.5,
+                max_retracted_requests=1,
+                tail_lcm_blocks_per_request=1,
+            ),
+            is_nvidia=True,
+            host_register_chunk_bytes=gib,
+            host_headroom_bytes=gib,
+        )
+        assert executor.num_snapshot_pages - 1 == 1
+        assert executor.num_host_pages - 1 == 1
+
+        # The guard must re-read the parent if another worker consumes
+        # one page between sizing and prefaulting.
+        host_allocation.check_host_memory_available(gib // 2, numa_node=0)
+        (parent / usage_file).write_text(str(parent_usage + mmap.PAGESIZE))
+        with pytest.raises(MemoryError, match=f"cgroup {version}"):
+            host_allocation.check_host_memory_available(gib // 2, numa_node=0)
+
+        # Once the parent frees space, the child's 1 GiB budget binds.
+        (parent / usage_file).write_text(str(parent_usage - gib))
+        host_allocation.check_host_memory_available(gib, numa_node=0)
+        with pytest.raises(MemoryError, match=f"cgroup {version}.*worker"):
+            host_allocation.check_host_memory_available(
+                gib + mmap.PAGESIZE, numa_node=0
+            )
 
     def test_ratio_alignment_agrees_across_unequal_pp_stages(
         self, tmp_path, monkeypatch
@@ -1675,7 +1923,9 @@ class TestHostMemoryShareTest:
             join=True,
         )
 
-    def test_chunk_limit_rejected_on_all_pp_stages(self, tmp_path, monkeypatch):
+    def test_chunk_limits_and_prefault_budgets_across_ranks(
+        self, tmp_path, monkeypatch
+    ):
         torch = import_module("torch")
         if (
             not torch.distributed.is_available()
@@ -2284,6 +2534,8 @@ class TestCompactHostParentTest:
                 pool,
                 host_register_chunk_bytes=0,
                 host_register_serialize=False,
+                release_host_cache_on_sleep=False,
+                release_snapshot_on_sleep=False,
                 l2_tier=True,
                 host_ratio=2.0,
                 # Byte budgets count whole parents: 0.245 GB holds 7 and 0.06 GB
@@ -2375,6 +2627,7 @@ class TestL3FlatKvExecutorTest:
         # layer fence and still acknowledges the op (the hooks' replica
         # intersection waits for the owners).
         executor = HostCacheExecutor.__new__(HostCacheExecutor)
+        executor._signal_emitter = None
         executor._cache_observations = CompletedObservations(0)
         executor._ack_lock = threading.Lock()
         executor._ready_load_acks = []
@@ -2387,6 +2640,51 @@ class TestL3FlatKvExecutorTest:
         assert ([(type(e).__name__, int(e.op_id)) for e in events]) == (
             [("LoadBackDoneEvent", 9)]
         )
+
+    def test_signal_emitter_ack_routing_for_empty_load(self):
+        try:
+            from tokenspeed.runtime.cache.l2.executor import (
+                CompletedObservations,
+                HostCacheExecutor,
+            )
+            from tokenspeed.runtime.cache.transfer.lanes import CompletionQueue
+            from tokenspeed.runtime.engine.host_signal_emitter import LANE_L2_LOAD
+        except (ImportError, ModuleNotFoundError) as exc:
+            pytest.skip(f"needs runtime dependencies: {exc}")
+
+        emitted: list[tuple[int, str, list[int], object, bool]] = []
+
+        class _FakeEmitter:
+            def __init__(self, cache_lanes: bool) -> None:
+                self.cache_lanes = cache_lanes
+
+            def emit_cache_op(
+                self, lane, kind, op_ids, *, stream=None, immediate=False
+            ):
+                emitted.append((lane, kind, list(op_ids), stream, immediate))
+
+        # With cache_lanes=True, empty load ACKs route through the signal emitter.
+        executor = HostCacheExecutor.__new__(HostCacheExecutor)
+        executor._signal_emitter = _FakeEmitter(cache_lanes=True)
+        executor._cache_observations = CompletedObservations(0)
+        executor._ack_lock = threading.Lock()
+        executor._ready_load_acks = []
+        executor._load_poisoned = False
+        executor._completions = CompletionQueue()
+        executor._load_trackers = [(Mock(), 1)]
+        assert executor._start_loading([11], [], prerequisite_stream=object()) is None
+        assert emitted == [(LANE_L2_LOAD, "LoadBackDoneEvent", [11], None, True)]
+        assert executor.poll_results() == []
+
+        # With cache_lanes=False, ACKs fall back to Python's CompletionQueue.
+        emitted.clear()
+        executor._signal_emitter = _FakeEmitter(cache_lanes=False)
+        assert executor._start_loading([12], [], prerequisite_stream=object()) is None
+        assert emitted == []
+        events = executor.poll_results()
+        assert [(type(e).__name__, int(e.op_id)) for e in events] == [
+            ("LoadBackDoneEvent", 12)
+        ]
 
 
 class TestCompactLayoutRoundTripTest:
@@ -2425,6 +2723,9 @@ class TestCompactLayoutRoundTripTest:
         arena=None,
         snapshot_pool=NO_POOL,
         slot_state_exporters=None,
+        register_chunk_bytes=0,
+        release_host_cache_on_sleep=False,
+        release_snapshot_on_sleep=False,
     ):
         """Build one rank's HostCacheExecutor over ``layout``.
 
@@ -2440,8 +2741,10 @@ class TestCompactLayoutRoundTripTest:
         with patch.object(self.executor_module, "_HOST_MEM_HEADROOM_BYTES", 0):
             executor = self.executor_module.HostCacheExecutor(
                 pool,
-                host_register_chunk_bytes=0,
-                host_register_serialize=False,
+                host_register_chunk_bytes=register_chunk_bytes,
+                host_register_serialize=register_chunk_bytes > 0,
+                release_host_cache_on_sleep=release_host_cache_on_sleep,
+                release_snapshot_on_sleep=release_snapshot_on_sleep,
                 draft_pool=draft_pool,
                 l2_tier=True,
                 host_ratio=1.0,
@@ -2465,6 +2768,98 @@ class TestCompactLayoutRoundTripTest:
             (buffer,),
             tuple((field.field_id,) for field in fields),
         )
+
+    @pytest.mark.parametrize("io_backend", ["direct", "kernel"])
+    @pytest.mark.parametrize("sleep", [False, True])
+    @pytest.mark.parametrize("snapshot_sleep", [False, True])
+    def test_chunked_snapshot_round_trip(
+        self, io_backend, sleep, snapshot_sleep, tmp_path, monkeypatch
+    ):
+        from tokenspeed.runtime.cache.transfer.ops import (
+            CacheTransfer,
+            HostTier,
+            RestoreOp,
+            SnapshotOp,
+        )
+
+        torch = self.torch
+        if torch.version.cuda is None:
+            pytest.skip("chunked registration requires NVIDIA CUDA")
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+        # Two blocks fit each registration. Store and restore both sides of
+        # the boundary after rounding the four-page limit down to three.
+        block = 3 * mmap.PAGESIZE // 2
+        device = torch.arange(5 * block, device="cuda").remainder(251).to(torch.uint8)
+        layout = self._single_group_layout(
+            device, self.CacheField("layer.0.k", 0, 0, block, block)
+        )
+        executor, _, _ = self._make_executor(
+            layout,
+            io_backend=io_backend,
+            kvp_rank=0,
+            register_chunk_bytes=4 * mmap.PAGESIZE,
+            release_host_cache_on_sleep=sleep,
+            release_snapshot_on_sleep=snapshot_sleep,
+            snapshot_pool=RetractionPoolRequest(
+                host_gb=0,
+                ratio=1.0,
+                max_retracted_requests=1,
+                tail_lcm_blocks_per_request=1,
+            ),
+            slot_state_exporters=(),
+        )
+        for storage in (executor.host_storage, executor.snapshot_storage):
+            assert storage.register_chunk_bytes == 3 * mmap.PAGESIZE
+            assert storage.host_buffer_bytes == 6 * mmap.PAGESIZE
+        if sleep or snapshot_sleep:
+            pools = [
+                (executor.host_storage.host_buffer, sleep, 37),
+                (executor.snapshot_storage.host_buffer, snapshot_sleep, 19),
+            ]
+            addresses = [pool.data_ptr() for pool, _, _ in pools]
+            for _ in range(2):
+                for pool, _, value in pools:
+                    pool.fill_(value)
+                torch.cuda.synchronize()
+                executor.sleep_buffers.release()
+                for pool, selected, _ in pools:
+                    assert pool.is_pinned() == (not selected)
+                executor.sleep_buffers.restore()
+                for (pool, selected, value), address in zip(pools, addresses):
+                    assert pool.data_ptr() == address and pool.is_pinned()
+                    assert (pool == (0 if selected else value)).all()
+        else:
+            assert executor.sleep_buffers is None
+        stream = torch.cuda.current_stream()
+        transfers = tuple(CacheTransfer(0, i, i, "", 0) for i in range(1, 5))
+        original = device[block:].clone()
+        snap = SnapshotOp(
+            op_id=1,
+            request_id="r",
+            admission_id=1,
+            request_pool_index=1,
+            snapshot_slot=1,
+            transfers=transfers,
+        )
+        executor.submit_write_backs(
+            [snap], prerequisite_stream=stream, fence_stream=stream
+        )
+        torch.cuda.synchronize()
+        assert [event.op_id for event in executor.poll_results()] == [1]
+        device.zero_()
+        restore = RestoreOp(
+            op_id=2,
+            request_id="r",
+            admission_id=1,
+            request_pool_index=1,
+            snapshot_slot=1,
+            transfers=transfers,
+            source_tier=(HostTier.SNAPSHOT_POOL,) * len(transfers),
+        )
+        executor.submit_load_backs([restore], prerequisite_stream=stream)
+        torch.cuda.synchronize()
+        assert [event.op_id for event in executor.poll_results()] == [2]
+        assert torch.equal(device[block:], original)
 
     def test_kernel_executor_round_trip_restores_compact_layout_byte_exactly(self):
         torch = self.torch

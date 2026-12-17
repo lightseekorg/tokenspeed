@@ -1076,6 +1076,18 @@ impl OutputProcessor {
         self.states.get(rid)
     }
 
+    /// The most recent identity assigned by this processor, or zero before the first request.
+    pub fn last_admission_id(&self) -> u64 {
+        self.admissions
+    }
+
+    /// An aborted request can still be registered until its resources are released.
+    pub fn active_admission_id(&self, rid: &str) -> Option<u64> {
+        self.state(rid)
+            .filter(|state| !state.to_abort && !state.finished())
+            .map(|state| state.admission)
+    }
+
     pub(crate) fn bootstrapped(&mut self, rid: &str) {
         if let Some(timings) = self.states.get_mut(rid).and_then(|s| s.pd_timings.as_mut()) {
             self.pd_phase_seconds.extend(
@@ -1350,12 +1362,24 @@ impl OutputProcessor {
     /// final output; only a client abort or an already-sent final stays silent.
     /// The scheduler keeps its pages until the transfer and local forwards retire.
     pub fn fail_transfer(&mut self, rid: &str) -> Committed {
+        self.fail_pd(rid, "PD/EPD remote transfer failed or timed out", None)
+    }
+
+    pub(crate) fn fail_bootstrap(&mut self, rid: &str, room: u64) -> Committed {
+        self.fail_pd(
+            rid,
+            &format!("PD bootstrap failed because room {room} is still retiring. Retry with a new bootstrap_room."),
+            Some(409),
+        )
+    }
+
+    fn fail_pd(&mut self, rid: &str, message: &str, status_code: Option<u16>) -> Committed {
         let mut committed = Committed::default();
         let Some(mut state) = self.states.remove(rid) else {
             return committed;
         };
         if !state.to_abort && !state.finished_output {
-            state.abort("PD/EPD remote transfer failed or timed out", true, None);
+            state.abort(message, true, status_code);
         }
         if state.abort_notify_client {
             committed.outputs = Self::stream_state(
@@ -4166,6 +4190,8 @@ mod tests {
     fn prompt_logprobs_accumulate_over_chunks_and_ship_once() {
         let mut p = processor(None);
         register_scored(&mut p, "r", vec![5, 6, 7, 8, 9, 10], 1, 0, true);
+        // A shorter chunk ending at logprob_start_len needs no DP scoring.
+        assert!(p.logprob_plan(&batch(&[("r", 1, 0, 6)], 1)).input.is_none());
         // Two chunks, [0, 3) then [3, 6); positions 1..5 are scored.
         let first = batch(&[("r", 3, 0, 6)], 1);
         let plan = p.logprob_plan(&first).input.unwrap();

@@ -1190,6 +1190,7 @@ def test_execute_idle_forward_passes_empty_engram_views(buffers, staged, monkeyp
         executor.forward_step.placeholder_block_tables = lambda bs: {}
     executor.execute_idle_forward(
         DpForwardMetadata(
+            prompt_logprob_ranks=frozenset(),
             global_num_tokens=[0, 4],
             global_batch_size=[0, 1],
             global_num_decodes=[0, int(not staged)],

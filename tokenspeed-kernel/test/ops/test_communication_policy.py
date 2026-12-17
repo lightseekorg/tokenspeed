@@ -153,6 +153,7 @@ def test_unicast_comm_factories_gate_on_symm_mem_reachability(
                 device,
                 cap_bytes=64,
                 float_cap_bytes=64,
+                score_cap_bytes=0,
                 timeout_ns=1_000_000_000,
                 eligible=True,
             )

@@ -688,7 +688,11 @@ its dependency depth is small, and a fork in every MoE layer is far deeper. The
 cross-queue synchronization then costs more host and device time per launch
 than the branch overlap saves, so under a HIP graph capture `StreamFork` keeps
 its branches on the capturing stream; eager forwards and CUDA graphs keep the
-overlap.
+overlap. A scope that passes `fork_in_hip_graph=True` keeps its branch on the
+auxiliary stream under a HIP capture too. The DeepSeek V4 MoE's shared expert
+under Gluon Petit passes it: it is issued before Petit in every forward,
+eager and captured, runs while the rank waits for its peers inside Petit's
+collective, and is joined once, after Petit and before the routed + shared sum.
 
 `fused_gate_sigmoid_mul_add`, `sigmoid_mul`, `silu_and_mul`, `swiglu_oai`,
 `situ_and_mul`, `add3`, and split AttnRes launchers read `pdl_enabled()`
@@ -702,10 +706,10 @@ its predecessor; it waits before loading the prefix and the partial scratch
 stores, and a later wait cannot repair values already loaded into registers.
 
 Gated RMSNorm preloads weights only with `weights_independent`; a contiguous
-copy disables this preload. At RSAG-to-AR boundaries the next combine-norm
-preloads the all-gathered residual before its wait, so that collective must
-not trigger early. FlashInfer adapters preserve the upstream CuTe body and
-keep PDL compilation caches separate.
+copy disables this preload. At RSAG-to-AR boundaries, combine-norm can
+preload the gathered residual before its wait because the token all-gather
+finishes writing its owned output before combine-norm runs. FlashInfer adapters
+preserve the upstream CuTe body and keep PDL compilation caches separate.
 
 The Rubin GDN decode adapter skips a CTA when either state index is negative,
 before entering the upstream body that would otherwise redirect padding to
@@ -1911,9 +1915,28 @@ recurrent consumers, but neither uses Mamba metadata nor depends on Mamba's
 verify context or auxiliary-state hooks. GDN claims only the recurrent
 groups that back its own state fields.
 
-The runner calls `commit_state_after_acceptance` once on the target
-after decode/mixed execution or graph replay, with live acceptance and
-`num_extends`. KDA uses the same replay lifecycle for standard target decode:
+The target has one state writer per round. By default the runner calls
+`commit_state_after_acceptance` after successful decode, mixed execution or
+replay, with live acceptance and `num_extends`. For fixed-width chain graphs
+whose drafter is independent of target state, the target backend can return
+a `GraphStateCommit` at capture. After sampling and stop processing, the
+recorded forward passes final counts to the commit and a separate copy
+clamped for indexing to the drafter. The commit ignores zero counts and
+padding and joins before the next candidates are published. Warmups do
+not install it. The captured graph owns the binding alongside its outputs.
+Replay validates the selected binding after metadata refresh and skips the
+external write for that graph only. A failed replay never retries the write.
+
+A binding replaces both `prepare_recurrent_state_acceptance` and
+`commit_state_after_acceptance` for the whole target. The next round can
+choose a different graph or run eagerly. It must see the same state and
+pending replay records as after serial publication. Backends that cannot
+preserve those effects for every child leave publication to the runner.
+The backend prepares its resources before capture. Startup profiling
+only replays graphs without a binding because it bypasses the runner's
+per-replay preparation.
+
+KDA uses the same replay lifecycle for standard target decode:
 its verify width and accepted count are one when there are no draft tokens.
 Its cache recipe reserves the record workspace for this case before sizing
 the arena. Replay capability determines this reservation even without a drafter;
@@ -2201,7 +2224,17 @@ DFlash and DSpark retain the target's head shards across attention-DP ranks.
 Their shared head projection gathers the group's request rows; greedy
 proposals select across vocabulary shards, while sampled proposals return
 full logits to their owning ranks. DSpark adds its Markov walk after projection;
-DFlash selects each proposal independently. Eager idle ranks join the same collectives.
+DFlash selects each proposal independently. In the bitwise envelope, greedy
+DFlash uses the target's planned projection on each full padded shard, excludes
+padding from the local argmax and exchanges only the winners. This also applies
+to the initial candidates produced by a disaggregated prefill worker, which
+does not run speculative verification. Eager idle ranks join the same collectives.
+
+When a caller supplies `base_logits`, `_greedy_argmax_vocab_parallel` skips
+the planned projection. If the shard also contains added tokens, the helper
+projects them with a separate matrix multiply. The batch-invariance guarantee
+for greedy DFlash does not cover those added logits.
+
 The target and drafter keep the same head storage, so no additional full head
 is retained when cache capacity is profiled. Persistent head-group walk and
 gather scratch use the memory saver's workspace region.
@@ -2226,7 +2259,10 @@ first call so later eager batches and graph replay reuse the prepared plans.
 Whole-row sampled proposals use tiled statistics, a row reduction, and a
 direct FP32 `q` write to the request pool. DSpark's Markov bias is added
 inside these kernels, preserving activation rounding and the existing RNG
-stream. The verifier keeps its recorded-probability contract; scratch is
+stream. K3 DSpark gathers the anchor's Markov embedding once. Each tiled
+sampling reduction except the last writes the next embedding into the same
+buffer after the bias projection consumes it.
+The verifier keeps its recorded-probability contract; scratch is
 allocated with sampled-drafting state before serving.
 
 Checkpoint tap labels remain zero-based completed-layer IDs. Prefix tap L is
@@ -2862,6 +2898,18 @@ The contract a model (in tree or a plugin) implements:
   that trades the `[rows, vocab]` all-gather for per-row partials is the
   deferred `logprob.topology-invariant` item of [Numerics
   envelopes](numerics.md).)
+* The existing DP batch exchange identifies ranks whose current chunk has
+  prompt rows to score. Only LM-head groups spanning attention DP replicas
+  with at least one such rank exchange prompt counts and chunk limits
+  alongside sampled row counts. All ranks derive each chunk's split sizes
+  from that exchange using the smallest active limit. With attention TP1,
+  the all-to-all returns only each owner's rows, so the limit applies per
+  owner. With replicated rows, each rank gathers the full vocabulary for
+  all owners. The limit then applies to the combined distinct rows in DP
+  order, counting each attention TP group once. Idle, decode-only and
+  exhausted peers participate with zero prompt rows. Scores
+  stay with the request owner. Pure decode and unscored prefill chunks skip
+  this agreement, including chunks before the requested logprob start.
 * Pipeline parallelism: the last stage scores the prompt logprobs (on its
   shard, under QCP) and the control plane's share of its result
   (`adopt_last_stage`) carries `output_logprobs`, `input_token_logprobs`,
@@ -3178,8 +3226,9 @@ prefill; cumulative output probabilities remain rejected at startup. With
 verify (`query_start_loc`) for chain sampling (`candidates`, `predicts`,
 `vocab_mask`, `output_logprobs`) while sampled speculative DSpark
 (`--enable-speculative-sampling`) remains restricted to FlashInfer;
-`--enable-dp-local-cuda-graph` supports both `greedy` and `sonic` without
-requiring adaptive DSpark. Chain
+`--enable-dp-local-cuda-graph` supports `greedy`, `sonic`, and fixed-width
+FlashInfer block or synthetic verification without requiring adaptive DSpark.
+Chain
 `accept_index` entries stay flat `request * width + column` values. Output
 logprob scoring subtracts the request base before adding the packed CSR start.
 A `-1` tail entry uses the request anchor and remains excluded by the accepted
@@ -3207,6 +3256,12 @@ initial supported combination. Its captured model contexts carry local row
 counts rather than fabricated peer extents; MegaMoE's fixed-capacity symmetric
 buffer supplies the common communication geometry. Scheduler write reservations
 are unchanged.
+
+A DP-local graph's sampler communicates only within the attention TP group,
+which is a single rank under these graphs. Each rank therefore verifies at its
+own request capacity, including an idle rank's padding-only replay, and no
+sampling collective crosses attention-DP ranks. A verifier that needs such a
+collective (DP sampling, for example) is refused with DP-local graphs.
 
 Serving and startup profiling use the same budget policy. Local DP graphs at TP1
 select budgets on GPU in `finish_round` (`dsv41.select_verify_budget`) from live
@@ -3243,12 +3298,18 @@ missing calibration without adding device reads or collectives. Startup clears
 these counters before serving.
 
 Sampled V4.1 DSpark uses the same packed-query boundary for full-width and
-shortened verification. The sampler returns ordinary fixed-width outputs
-and an accepted length including the residual or bonus token, so runtime
-frontier and Engram commit remain shared. Proposal distributions belong to
-`RuntimeStates`, are invalidated at PD landing and slot reuse, and are exported
-with retraction state. Query capacity does not shorten the scheduler's
-reserved write extent. The sampled path currently requires attention TP1.
+shortened verification. That adaptive verifier applies the token-wise rule
+only. Fixed-width sampled drafts verify on Sonic by the token-wise rule or on
+FlashInfer by block or synthetic verification
+(`--speculative-rejection-sample-method block` or `synthetic`), under shared or
+DP-local graphs.
+
+The sampler returns ordinary fixed-width outputs and an accepted length
+including the residual or bonus token, so runtime frontier and Engram commit
+remain shared. Proposal distributions belong to `RuntimeStates`, are
+invalidated at PD landing and slot reuse, and are exported with retraction
+state. Query capacity does not shorten the scheduler's reserved write extent.
+The sampled path currently requires attention TP1.
 
 ## Deferred GDN accepted state
 

@@ -457,29 +457,33 @@ def prepare_worker_start_context(
     mapping: Mapping,
     worker_count: int,
     configure_subprocess: Callable[[], contextlib.AbstractContextManager],
+    *,
+    stop_requested: Callable[[], bool] | None = None,
 ) -> Callable[[Mapping], contextlib.AbstractContextManager]:
     """Return the subprocess context for a worker's rank mapping."""
-    from tokenspeed.runtime.utils.env import envs
-
-    if device != "npu" or not envs.npu_worker_affinity_enabled():
-        return lambda _: configure_subprocess()
-
     # CPU affinity is a launch policy, so it uses the platform API directly.
-    from tokenspeed_kernel.platform import prepare_npu_worker_cpu_affinity
+    from tokenspeed_kernel.platform import prepare_worker_cpu_affinity
+
+    from tokenspeed.runtime.utils.common import numa_bound_worker_start
 
     device_ids = tuple(
         mapping.base_gpu_id + i * mapping.gpu_id_step for i in range(worker_count)
     )
-    bind_cpu = prepare_npu_worker_cpu_affinity(
-        device_ids,
-        envs.TOKENSPEED_NPU_CPU_RESERVE_PERCENT.get(),
-        topology_path=envs.TOKENSPEED_NPU_CPU_TOPOLOGY_PATH.get(),
+    bind_cpu = prepare_worker_cpu_affinity(
+        device, device_ids, stop_requested=stop_requested
     )
+    if bind_cpu is None:
+        return lambda _: configure_subprocess()
 
     @contextlib.contextmanager
     def start_context(rank_mapping: Mapping):
-        # The native host and its new threads inherit the spawning thread's mask.
-        with bind_cpu(rank_mapping.gpu_id), configure_subprocess():
+        # The native host and its new threads inherit the spawning thread's mask
+        # and memory policy.
+        with (
+            bind_cpu(rank_mapping.gpu_id) as numa_node,
+            numa_bound_worker_start(rank_mapping.gpu_id, numa_node),
+            configure_subprocess(),
+        ):
             yield
 
     return start_context

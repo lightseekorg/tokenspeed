@@ -28,6 +28,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import warnings
 from collections import Counter
 from collections.abc import Callable
 from contextlib import AbstractContextManager, contextmanager, nullcontext
@@ -35,6 +36,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
+
+_DEFAULT_CPU_RESERVE_PERCENT = 10
 
 # DCMI's TOPO_INFO_MAX_LENTH; length is an output, not a buffer-size input.
 _TOPO_INFO_MAX_LENGTH = 32
@@ -752,3 +755,48 @@ def prepare_worker_cpu_affinity(
         return affinity_for_spawn(cpus_by_device[device_id])
 
     return bind_cpu
+
+
+def prepare_worker_affinity_from_env(
+    device_ids: tuple[int, ...],
+) -> Callable[[int], AbstractContextManager[None]] | None:
+    """Resolve Ascend launch settings and return a binder for the visible NPU IDs."""
+    shared = "TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY"
+    legacy = "TOKENSPEED_NPU_NUMA_AWARE_WORKER_AFFINITY"
+    shared_set = bool(os.getenv(shared, "").strip())
+    switch = shared
+    if legacy in os.environ:
+        action = (
+            f"Ignoring it because {shared} is set."
+            if shared_set
+            else f"Using it until you set {shared}."
+        )
+        warnings.warn(f"{legacy} is deprecated. {action}", FutureWarning, stacklevel=2)
+        if not shared_set:
+            switch = legacy
+    if shared_set or switch == legacy:
+        raw = os.environ[switch].lower()
+        if raw in ("false", "0", "no", "n"):
+            return None
+        if raw not in ("true", "1", "yes", "y"):
+            warnings.warn(
+                f'Invalid value for {switch}: "{raw}" is not a valid boolean value, using default "True"',
+                stacklevel=2,
+            )
+
+    name = "TOKENSPEED_NPU_CPU_RESERVE_PERCENT"
+    raw = os.getenv(name, str(_DEFAULT_CPU_RESERVE_PERCENT))
+    try:
+        reserve_percent = int(raw)
+    except ValueError:
+        warnings.warn(
+            f'Invalid value for {name}: "{raw}" is not a valid integer value, '
+            f'using default "{_DEFAULT_CPU_RESERVE_PERCENT}"',
+            stacklevel=2,
+        )
+        reserve_percent = _DEFAULT_CPU_RESERVE_PERCENT
+    return prepare_worker_cpu_affinity(
+        device_ids,
+        reserve_percent,
+        topology_path=os.getenv("TOKENSPEED_NPU_CPU_TOPOLOGY_PATH"),
+    )

@@ -211,6 +211,82 @@ def stage_reduce(
     S: gl.constexpr,
     FLAGS_OFFSET: gl.constexpr,
 ):
+    if S > 8:
+        _stage_reduce_wide(
+            base, delta_lds, task, epoch, own, peers, rank, S, FLAGS_OFFSET
+        )
+    else:
+        _stage_reduce_rows(
+            base, delta_lds, task, epoch, own, peers, rank, S, FLAGS_OFFSET
+        )
+
+
+@gluon.jit
+def _stage_reduce_wide(
+    base,
+    delta_lds,
+    task,
+    epoch,
+    own,
+    peers,
+    rank,
+    S: gl.constexpr,
+    FLAGS_OFFSET: gl.constexpr,
+):
+    """:func:`_stage_reduce_rows` past 8 rows: the S * 64 items take more
+    than one item a lane, so the lanes run them in rounds of 512. Every wave
+    runs every round: the compiler orders the rounds' LDS stores with a
+    workgroup barrier, which a wave guard would leave some waves short of. A
+    dead lane (in a last round of fewer than 512 items) waits for nothing
+    and stores into rows of its own past the S * 64 live rows."""
+    tid = thread_ids()
+    paired = delta_lds.reinterpret(
+        gl.float32,
+        [delta_lds.shape[0] // 2, 2],
+        gl.SwizzledSharedLayout(1, 1, 1, [1, 0]),
+    )
+    gl.static_assert(delta_lds.shape[0] >= S * 128 + 1024)
+    PAIRS: gl.constexpr = gl.BlockedLayout([1, 2], [64, 1], [8, 1], [0, 1])
+    for part in gl.static_range(gl.cdiv(S * 64, 512)):
+        item = tid + 512 * part
+        live = item < S * 64
+        token, pair = sent_item(gl.minimum(item, S * 64 - 1), S)
+        lo, hi = sent_sum(
+            base,
+            task * 128 + pair * 2,
+            token,
+            live,
+            epoch,
+            own,
+            peers,
+            rank,
+            S,
+            7168,
+            FLAGS_OFFSET,
+            1,
+            False,
+        )
+        at = gl.where(live, token * 128 + pair * 2, S * 128 + tid * 2)
+        values = gl.convert_layout(
+            gl.join(bf16_round(lo), bf16_round(hi)), PAIRS, assert_trivial=True
+        )
+        rows = gl.convert_layout(at // 2, gl.SliceLayout(1, PAIRS), assert_trivial=True)
+        paired.scatter(values, rows[:, None], 0)
+    gl.barrier()
+
+
+@gluon.jit
+def _stage_reduce_rows(
+    base,
+    delta_lds,
+    task,
+    epoch,
+    own,
+    peers,
+    rank,
+    S: gl.constexpr,
+    FLAGS_OFFSET: gl.constexpr,
+):
     tid = thread_ids()
     live = tid < S * 64
     # Only the waves with live rows run this; the guard is per wave, so it
@@ -257,8 +333,18 @@ def stage_reduce(
 @gluon.jit
 def rearm_ar(base, task, S: gl.constexpr):
     tid = thread_ids()
-    token, pair = sent_item(gl.minimum(tid, S * 64 - 1), S)
-    indices = ()
-    for src in gl.static_range(8):
-        indices += (sent_ix(src, task * 128 + pair * 2, token, S, 7168),)
-    rearm_sent(base, indices, tid < S * 64)
+    if S > 8:
+        # Past 8 rows, in the rounds of _stage_reduce_wide.
+        for part in gl.static_range(gl.cdiv(S * 64, 512)):
+            item = tid + 512 * part
+            token, pair = sent_item(gl.minimum(item, S * 64 - 1), S)
+            indices = ()
+            for src in gl.static_range(8):
+                indices += (sent_ix(src, task * 128 + pair * 2, token, S, 7168),)
+            rearm_sent(base, indices, item < S * 64)
+    else:
+        token, pair = sent_item(gl.minimum(tid, S * 64 - 1), S)
+        indices = ()
+        for src in gl.static_range(8):
+            indices += (sent_ix(src, task * 128 + pair * 2, token, S, 7168),)
+        rearm_sent(base, indices, tid < S * 64)

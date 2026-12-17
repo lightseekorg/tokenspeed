@@ -14,11 +14,17 @@ from tokenspeed_kernel._triton import gluon as g
 
 
 class MegaMoEWorkspaceTooLarge(ValueError):
-    """The workspace for a token capacity does not fit 32-bit buffer offsets."""
+    """An area the kernels address through one buffer resource reaches 2^32 bytes."""
 
 
 class WorkspaceState(NamedTuple):
-    br_: object
+    # 64-bit address of the heap in this process's mapping; each rank slot's
+    # base is computed from it, never through a 32-bit offset.
+    base_: object
+    # Every rank's control record (signals, counters, plan bases).
+    control_: object
+    # This rank's private area.
+    local_: object
     rank_id_: object
 
 
@@ -88,26 +94,41 @@ class MegaMoEWorkspace(DeviceTemplate):
             + self.kDirectEpochGateBytes
             + self.kDirectLaunchReadyBytes
         )
-        self.kTokenMetadataBytes = self.kMaxPoolTokens * 8
+        # A rank slot holds the areas below in this order; k<Area>SlotOffset is
+        # where each starts within the slot.
+        self.kRecvCounterBytes = self.kNumRanks * self.kNumExpertsPerRank * 8
+        self.kRouteOutputBytes = self.kMaxTokensPerRank * Layout.kRouteOutputBufferBytes
         self.kRouteOutputReadyBytes = 2 * self.kMaxTokensPerRank * 4
         self.kL1PayloadArrivalMaskBytes = self.kMaxPoolBlocks * 4
+        self.kTokenMetadataBytes = self.kMaxPoolTokens * 8
         self.kL1TokenBufferBytes = self.kMaxPoolTokens * Layout.kInputTokenBytes
         self.kL1TokenWeightBytes = self.kMaxPoolTokens * 4
+        self.kRecvCounterSlotOffset = 0
+        self.kRouteOutputSlotOffset = self.kRecvCounterBytes
+        self.kRouteOutputReadySlotOffset = (
+            self.kRouteOutputSlotOffset + self.kRouteOutputBytes
+        )
+        self.kL1PayloadArrivalMaskSlotOffset = (
+            self.kRouteOutputReadySlotOffset + self.kRouteOutputReadyBytes
+        )
+        self.kTokenMetadataSlotOffset = (
+            self.kL1PayloadArrivalMaskSlotOffset + self.kL1PayloadArrivalMaskBytes
+        )
+        self.kL1TokenBufferSlotOffset = (
+            self.kTokenMetadataSlotOffset + self.kTokenMetadataBytes
+        )
+        self.kL1TokenWeightSlotOffset = (
+            self.kL1TokenBufferSlotOffset + self.kL1TokenBufferBytes
+        )
         self.kRankSlotRawBytes = (
-            self.kNumRanks * self.kNumExpertsPerRank * 8
-            + self.kMaxTokensPerRank * Layout.kRouteOutputBufferBytes
-            + self.kRouteOutputReadyBytes
-            + self.kL1PayloadArrivalMaskBytes
-            + self.kTokenMetadataBytes
-            + self.kL1TokenBufferBytes
-            + self.kL1TokenWeightBytes
+            self.kL1TokenWeightSlotOffset + self.kL1TokenWeightBytes
         )
         self.kSlotStride = AlignUp(self.kRankSlotRawBytes, self.kRankSymBufferBase)
         self.kLocalOffsetBase = AlignUp(
             self.kRankSymBufferBase + self.kNumRanks * self.kSlotStride,
             self.kLargePageBytes,
         )
-        self.kLocalDataBytes64 = (
+        self.kLocalBytes = (
             self.kCacheLineBytes
             + self.kDirectWorkHeadBytes
             + self.kMaxTokensPerRank * self.kTopK * 4
@@ -120,27 +141,33 @@ class MegaMoEWorkspace(DeviceTemplate):
             + self.kL2TokenBufferBytes
             + self.kL2ScaleBufferBytes
         )
-        self.kLocalBytes64 = self.kLocalDataBytes64
-        self.kLocalBytes = self.kLocalBytes64
-        self.kWorkspaceBytes64 = self.kLocalOffsetBase + self.kLocalBytes64
-        self.kWorkspaceBytes = self.kWorkspaceBytes64
+        self.kWorkspaceBytes = self.kLocalOffsetBase + self.kLocalBytes
         assert self.kMaxGridSyncSlots * 4 + 4 < self.kCacheLineBytes
         assert (
             self.kDirectControlOffset + self.kDirectControlBytes
             <= self.kXGpuBarrierRecordBytes
         )
         assert self.kNumExperts % self.kNumRanks == 0 and self.kNumRanks < 256
-        # One buffer resource addresses the whole heap, as VmmSymmetricHeap
-        # reserves it: every rank slot plus the page-aligned local region.
-        reservation = self.kLocalOffsetBase + AlignUp(
-            self.kLocalBytes64, self.kPageBytes
-        )
-        if reservation >= 1 << 32:
-            raise MegaMoEWorkspaceTooLarge(
-                f"MegaMoE workspace for {self.kMaxTokensPerRank} tokens per rank "
-                f"at {self.kNumRanks} ranks and {self.kNumExperts} experts needs "
-                f"{reservation} bytes, exceeding 32-bit offsets"
-            )
+        # No buffer resource spans the heap: a rank slot's base is a 64-bit
+        # address (RankSlotResource), and the L1 token rows and route-output
+        # rows, whose areas pass 2^32 bytes first, each take a resource based
+        # at the row. Every other area is addressed through one resource with
+        # unsigned 32-bit offsets, so it must stay below 2^32 bytes.
+        for area, size in (
+            ("control records", self.kRankSymBufferBase),
+            ("receive counters", self.kRecvCounterBytes),
+            ("L1 payload arrival masks", self.kL1PayloadArrivalMaskBytes),
+            ("token metadata", self.kTokenMetadataBytes),
+            ("L1 token weights", self.kL1TokenWeightBytes),
+            ("local area", self.kLocalBytes),
+        ):
+            if size >= 1 << 32:
+                raise MegaMoEWorkspaceTooLarge(
+                    f"MegaMoE workspace for {self.kMaxTokensPerRank} tokens per rank "
+                    f"at {self.kNumRanks} ranks and {self.kNumExperts} experts: its "
+                    f"{area} take {size} bytes, past the 2^32-byte range of the one "
+                    "buffer resource that addresses them"
+                )
 
     @property
     def cache_key(self):
@@ -157,7 +184,9 @@ class MegaMoEWorkspace(DeviceTemplate):
     @device_method
     def Initialize(self, buf_base, rank_id):
         return WorkspaceState(
-            MakeBufferResource(buf_base, self.kWorkspaceBytes),
+            buf_base,
+            MakeBufferResource(buf_base, self.kRankSymBufferBase),
+            MakeBufferResource(buf_base + self.kLocalOffsetBase, self.kLocalBytes),
             (l.full((), 0, l.uint32) + rank_id).to(l.uint32),
         )
 
@@ -165,9 +194,80 @@ class MegaMoEWorkspace(DeviceTemplate):
     def Rank(self, state):
         return state.rank_id_
 
-    @host_device
-    def WorkspaceBytes(self):
-        return self.kWorkspaceBytes
+    @device_method
+    def RankSlotResource(self, state, rank, slot_offset, byte_range):
+        """A buffer resource at ``slot_offset`` bytes into ``rank``'s slot.
+
+        Its base is a 64-bit address computed in scalar registers. Each process
+        maps rank r's slot at kRankSymBufferBase + r * kSlotStride from its heap
+        base, so the base per destination rank is arithmetic, not a table in
+        memory. ``rank`` and ``slot_offset`` must be wave-uniform; lanes then
+        address the ``byte_range`` bytes with 32-bit offsets.
+        """
+        offset = (
+            self.kRankSymBufferBase
+            + (l.full((), 0, l.int64) + rank).to(l.int64) * self.kSlotStride
+            + slot_offset
+        )
+        return MakeBufferResource(state.base_ + offset, byte_range)
+
+    @device_method
+    def RecvCounters(self, state, rank):
+        """``rank``'s receive counters; offsets from RecvCounterOffset."""
+        return self.RankSlotResource(
+            state, rank, self.kRecvCounterSlotOffset, self.kRecvCounterBytes
+        )
+
+    @device_method
+    def RouteOutputRows(self, state, rank, first_route, routes):
+        """``routes`` route-output rows of ``rank``'s slot from ``first_route``.
+
+        A route is one token's top-k slot: ``token * kTopK + k``.
+        """
+        route_bytes: l.constexpr = self.Layout.kRouteOutputBufferBytes // self.kTopK
+        return self.RankSlotResource(
+            state,
+            rank,
+            self.kRouteOutputSlotOffset
+            + (l.full((), 0, l.int64) + first_route).to(l.int64) * route_bytes,
+            routes * route_bytes,
+        )
+
+    @device_method
+    def L1PayloadArrivalMasks(self, state, rank):
+        """``rank``'s L1 payload arrival masks; offsets ``pool_block * 4``."""
+        return self.RankSlotResource(
+            state,
+            rank,
+            self.kL1PayloadArrivalMaskSlotOffset,
+            self.kL1PayloadArrivalMaskBytes,
+        )
+
+    @device_method
+    def TokenMetadata(self, state, rank):
+        """``rank``'s pool-row metadata; offsets ``pool_token_index * 8``."""
+        return self.RankSlotResource(
+            state, rank, self.kTokenMetadataSlotOffset, self.kTokenMetadataBytes
+        )
+
+    @device_method
+    def L1TokenRows(self, state, rank, first_pool_row, rows):
+        """``rows`` L1 token rows of ``rank``'s pool from ``first_pool_row``."""
+        return self.RankSlotResource(
+            state,
+            rank,
+            self.kL1TokenBufferSlotOffset
+            + (l.full((), 0, l.int64) + first_pool_row).to(l.int64)
+            * self.Layout.kInputTokenBytes,
+            rows * self.Layout.kInputTokenBytes,
+        )
+
+    @device_method
+    def L1TokenWeights(self, state, rank):
+        """``rank``'s pool-row route weights; offsets ``pool_token_index * 4``."""
+        return self.RankSlotResource(
+            state, rank, self.kL1TokenWeightSlotOffset, self.kL1TokenWeightBytes
+        )
 
     @host_device
     def XGpuBarrierRecordBytes(self):
@@ -176,14 +276,6 @@ class MegaMoEWorkspace(DeviceTemplate):
     @host_device
     def RankSymBufferBase(self):
         return self.kRankSymBufferBase
-
-    @host_device
-    def RankSymBufferSlotBytes(self):
-        return self.kSlotStride
-
-    @host_device
-    def LocalOffsetBase(self):
-        return self.kLocalOffsetBase
 
     @host_device
     def XGpuBarrierCounterOffset(self, rank):
@@ -206,60 +298,8 @@ class MegaMoEWorkspace(DeviceTemplate):
         )
 
     @host_device
-    def RecvCounterOffset(self, rank, src_rank, local_expert_idx):
-        return (
-            self.RankOffsetBase(rank)
-            + (src_rank * self.kNumExpertsPerRank + local_expert_idx) * 8
-        )
-
-    @host_device
-    def RouteOutputBufferOffset(self, rank):
-        return (
-            self.RecvCounterOffset(
-                rank, self.kNumRanks - 1, self.kNumExpertsPerRank - 1
-            )
-            + 8
-        )
-
-    @host_device
-    def RouteOutputReadyOffset(self, rank, parity, token):
-        return (
-            self.RouteOutputBufferOffset(rank)
-            + self.kMaxTokensPerRank * self.Layout.kRouteOutputBufferBytes
-            + (parity * self.kMaxTokensPerRank + token) * 4
-        )
-
-    @host_device
-    def L1PayloadArrivalMaskOffset(self, rank, pool_block_index):
-        return (
-            self.RouteOutputReadyOffset(rank, 1, self.kMaxTokensPerRank - 1)
-            + 4
-            + pool_block_index * 4
-        )
-
-    @host_device
-    def TokenMetadataOffset(self, rank, pool_token_index):
-        return (
-            self.L1PayloadArrivalMaskOffset(rank, self.kMaxPoolBlocks - 1)
-            + 4
-            + pool_token_index * 8
-        )
-
-    @host_device
-    def L1TokenBufferOffset(self, rank, pool_token_index):
-        return (
-            self.TokenMetadataOffset(rank, self.kMaxPoolTokens - 1)
-            + 8
-            + pool_token_index * self.Layout.kInputTokenBytes
-        )
-
-    @host_device
-    def L1TokenWeightsOffset(self, rank, pool_token_index):
-        return (
-            self.L1TokenBufferOffset(rank, self.kMaxPoolTokens - 1)
-            + self.Layout.kInputTokenBytes
-            + pool_token_index * 4
-        )
+    def RecvCounterOffset(self, src_rank, local_expert_idx):
+        return (src_rank * self.kNumExpertsPerRank + local_expert_idx) * 8
 
     @host_device
     def DirectPushEntryCountOffset(self, rank, block):
@@ -314,7 +354,8 @@ class MegaMoEWorkspace(DeviceTemplate):
 
     @host_device
     def GridSyncBarrierOffset(self):
-        return self.kLocalOffsetBase
+        # Local-area offsets start at this rank's private area (WorkspaceState.local_).
+        return 0
 
     @host_device
     def DirectPushWorkHeadOffset(self, shard, head_set=0):
@@ -397,7 +438,3 @@ class MegaMoEWorkspace(DeviceTemplate):
             self.L2TokenBufferOffset(self.kMaxPoolTokens - 1)
             + self.Layout.kInterDim // 2
         )
-
-    @host_device
-    def RankOffsetBase(self, rank):
-        return self.kRankSymBufferBase + rank * self.kSlotStride

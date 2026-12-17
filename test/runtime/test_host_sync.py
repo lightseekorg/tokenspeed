@@ -168,6 +168,25 @@ def test_host_to_device_refuses_graph_capture():
                 host_to_device([1, 2], dtype=torch.int32, device="cuda")
 
 
+def test_host_to_device_refuses_npu_graph_capture(monkeypatch):
+    from types import SimpleNamespace
+
+    from tokenspeed.runtime.utils import host_sync
+
+    fake_device = SimpleNamespace(type="npu")
+    seen_devices = []
+
+    def fake_get_device_module(dev):
+        seen_devices.append(dev)
+        return SimpleNamespace(is_current_stream_capturing=lambda: True)
+
+    monkeypatch.setattr(host_sync.torch, "device", lambda _: fake_device)
+    monkeypatch.setattr(torch, "get_device_module", fake_get_device_module)
+    with pytest.raises(RuntimeError, match="NPU graph capture"):
+        host_to_device([1, 2], dtype=torch.int32, device="npu")
+    assert seen_devices == [fake_device]
+
+
 @requires_cuda
 def test_host_data_plane_memory_transitions_allow_host_sync_without_replica_transitions(
     monkeypatch, sync_debug_off

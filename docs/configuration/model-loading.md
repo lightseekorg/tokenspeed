@@ -2,6 +2,11 @@
 
 Use this reference to choose model and tokenizer sources, control checkpoint loading, and configure remote code. It also describes checkpoint prefetch and rank-sharded loading behavior.
 
+The Python package `tokenspeed.runtime.configs` loads each model configuration
+on first access. Importing shared checkpoint or numerics settings leaves unrelated
+model families unloaded. Import a configuration class directly from the package
+when you need it. A wildcard import requests every exported class.
+
 ## Command-line parameters
 
 The following table lists the parameters for selecting model and tokenizer sources and controlling checkpoint loading:
@@ -66,6 +71,26 @@ wait for another rank and can demand-page an unfinished peer shard. Models
 with rank-dependent weight-name filters prefetch independently. Use
 `--disable-weight-loader-prefetch-checkpoints` to disable prefetch or
 `--weight-loader-prefetch-num-threads` to set reader concurrency per rank.
+
+When several engines on the same host load the same immutable checkpoint,
+set `TOKENSPEED_PREFETCH_RUN_DIR` to a fresh, private local directory shared
+by those engines. Create it before launching the processes. Leave it unset
+to keep independent prefetch across engines. Both the server and direct
+`get_model` callers read the directory when constructing `LoadConfig`.
+Pass `weight_loader_prefetch_run_dir` explicitly to override the directory
+or set it to `None` to opt out.
+
+Each eligible local rank tries to claim a canonical shard path by exclusive
+file creation when its own window admits the shard. For example, with a
+one-shard window, engines reading `[x, y]` and `[y, x]` can prefetch their
+first shards concurrently. Each engine charges even a peer's shard to its
+window, opens its own weights and can demand-page them if a reader exits.
+
+Use a separate directory per host and launch. Remove it after all engines
+finish startup. If it becomes unavailable earlier, the affected reader
+warns and continues with ordinary local rank assignment. In-process disk
+reloads always use ordinary prefetch, even for identical paths and even
+if the startup directory still exists.
 
 ## Rank-sharded state loading
 

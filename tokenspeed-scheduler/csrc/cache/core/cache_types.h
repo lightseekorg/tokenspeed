@@ -52,6 +52,10 @@ enum class CacheBoundaryKind { kChunk, kEndpoint };
 enum class CacheTier { kDevice, kHost, kDisk };
 inline constexpr std::size_t kNumCacheTiers = 3;
 
+// Peer prefix sharing pairs holder pages and reader destinations by
+// (group_id, slot). A State group's checkpoint fills the reader's live slot, 1.
+inline constexpr std::int32_t kPeerStateSlot = 1;
+
 // Physical releases since pool construction, independent of cache identity.
 // Dropping one reference does not release a slot until its last owner leaves.
 struct CacheReleaseStats {

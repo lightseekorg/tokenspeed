@@ -683,6 +683,14 @@ class BaseCausalLM(nn.Module):
                 f"{type(self).__name__}: missing checkpoint weights: {sorted(missing)}"
             )
 
+    def weight_update_rejection(self, *, distributed: bool) -> str | None:
+        """Return a refusal before cache flush, or None to continue admission.
+
+        This local check must not mutate state or perform collectives.
+        Only trainer broadcasts set distributed, regardless of model topology.
+        """
+        return None
+
     def begin_weight_update(self) -> None:
         """Enter a live weight-update session.
 

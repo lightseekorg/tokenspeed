@@ -3021,7 +3021,9 @@ def launch_gluon_mm_fp8_blockscale_gfx950(
         )
     if is_fp32_blockscale_decode_problem(m, n, k):
         counters = allocate_zeroed(
-            gluon_mm_mxfp8_decode_num_counters_gfx950(m, n, k, fp32_scales=True),
+            gluon_mm_mxfp8_decode_num_counters_gfx950(
+                m, n, k, fp32_scales=True, preshuffled=False
+            ),
             dtype=torch.int32,
             device=A.device,
         )
@@ -3035,6 +3037,7 @@ def launch_gluon_mm_fp8_blockscale_gfx950(
             block_size=block_size,
             counters=counters,
             out=out,
+            B_preshuffled=None,
         )
     rows = _fp32_full_wave_rows(m, n, k)
     if rows:

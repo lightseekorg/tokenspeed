@@ -38,6 +38,7 @@ from tokenspeed_kernel_amd.ops.gfx950.kimi_k3.moe_tail._stages.common import (
     bf16_round,
     descriptor,
     thread_ids,
+    tok_stride,
     wave_pending,
 )
 from tokenspeed_kernel_amd.ops.gfx950.kimi_k3.moe_tail._stages.expert_weights import (
@@ -101,6 +102,12 @@ def load_inter(inter, workspace, tag, S: gl.constexpr, guard):
     gl.barrier()
 
 
+# Experts a wave's down projection keeps in flight: one, with the next one's
+# loads issued before its matrix products. Deeper batches (up to five) hold
+# more registers and measured slower at every row count.
+DOWN_BATCH = gl.constexpr(1)
+
+
 @gluon.jit
 def down_loads(w2, w2s, experts, group, nu, b0):
     ML: gl.constexpr = matrix_layout()
@@ -118,7 +125,7 @@ def down_loads(w2, w2s, experts, group, nu, b0):
     sd = descriptor(w2s.to(gl.pointer_type(gl.uint32)))
     base = gl.convert_layout(b0, wave.type.layout, assert_trivial=True)
     operands, scales = (), ()
-    for j in gl.static_range(5):
+    for j in gl.static_range(DOWN_BATCH):
         slot = gl.minimum(
             base + 8 * j + gl.zeros([8], gl.int32, wave.type.layout), nu - 1
         )
@@ -193,12 +200,14 @@ def stage_down(
     # barrier-free helpers: a Gluon LDS op would add a barrier not all waves
     # reach.
     while wave_pending(b0 < nu):
-        nb = b0 + 40
+        nb = b0 + 8 * DOWN_BATCH
         next_ops = down_loads(w2, w2s, experts, group, nu, gl.minimum(nb, nu - 1))
-        for j in gl.static_range(5):
+        for j in gl.static_range(DOWN_BATCH):
             slot = gl.minimum(b0 + 8 * j, nu - 1)
             k = load_i32(
-                kof, slot[:, None, None] * 8 + gl.minimum(token[None, None, :], S - 1)
+                kof,
+                slot[:, None, None] * tok_stride(S)
+                + gl.minimum(token[None, None, :], S - 1),
             )
             picked = (k >= 0) & (token[None, None, :] < S)
             pick = gl.minimum(token[None, None, :], S - 1) * 16 + gl.maximum(k, 0)
@@ -222,7 +231,7 @@ def stage_down(
                     assert_trivial=True,
                 )
                 acc = gl.amd.cdna4.mfma_scaled(
-                    a, ops[15 + j * 3 + st], "e2m1", b, sb, "e2m1", acc
+                    a, ops[3 * DOWN_BATCH + j * 3 + st], "e2m1", b, sb, "e2m1", acc
                 )
             ck = gl.convert_layout(k, ML, assert_trivial=True)
             wt = load_f32(
