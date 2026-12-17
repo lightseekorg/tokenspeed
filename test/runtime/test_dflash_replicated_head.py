@@ -113,41 +113,61 @@ def _processor(
     )
 
 
-def test_greedy_dflash_uses_planned_logits_and_excludes_padding(monkeypatch):
-    head, _ = _target_head(0, 2, vocab_size=22, added_vocab=4)
-    processor = _processor(2, dp_lm_head_tp=True, vocab_size=22)
-    monkeypatch.setitem(
-        dflash_drafter.global_server_args_dict, "numerics", "rl-bitwise"
-    )
+@pytest.mark.parametrize("added_vocab,winner", [(4, 19), (36, 51)])
+def test_greedy_dflash_uses_planned_logits_and_excludes_padding(
+    monkeypatch, added_vocab, winner
+):
+    from tokenspeed.runtime.layers import logits_processor
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+
+    vocab = 18 + added_vocab
+    head, _ = _target_head(0, 2, vocab_size=vocab, added_vocab=added_vocab)
+    processor = _processor(2, dp_lm_head_tp=True, vocab_size=vocab)
+    monkeypatch.setitem(global_server_args_dict, "numerics", "rl-bitwise")
 
     # The GPU plan produces the padded shard. Make padding the largest
     # value and put one real winner in each of the two vocabulary ranges.
     def project(layer, hidden, bias):
         logits = hidden.new_zeros((2, layer.weight.shape[0]))
         logits[:, 18:32] = 100
-        logits[:, 36:] = 100
+        logits[:, 32 + min(32, added_vocab) :] = 100
         logits[0, 3] = 2
-        logits[1, 33] = 2
+        if added_vocab == 4:
+            logits[1, 33] = 2
         return logits
 
-    def gather(output, local, group):
-        output.view(2, -1)[0].copy_(local)
-        output.view(2, -1)[1].zero_()
+    def exchange(local, group, *, input_split_sizes):
+        peer = torch.full_like(local, 100)
+        if added_vocab == 36:
+            peer[:, 32:36] = 0
+            peer[1, 33] = 2
+        return torch.cat((local, peer), dim=1)
+
+    class _GreedySampler:
+        def propose(self, logits, *, step, out):
+            assert logits.shape == (1, 2, vocab)
+            assert logits.max().item() == 2
+            return out.copy_(logits.argmax(dim=-1).T)
 
     monkeypatch.setattr(head.quant_method, "apply", project)
-    monkeypatch.setattr(dflash_drafter, "all_gather_single", gather)
+    monkeypatch.setattr(
+        logits_processor, "token_all_gather", lambda x, group, counts: x
+    )
+    monkeypatch.setattr(logits_processor, "all_to_all_transpose", exchange)
     drafter = dflash_drafter.DFlash.__new__(dflash_drafter.DFlash)
     drafter.lm_head = head
     drafter.logits_processor = processor
-    drafter._shares_dp_head = True
-    drafter._dist_argmax_state = None
-    drafter._head_max_bs = 2
+    drafter._configure_target_head()
     drafter.spec_num_tokens = 2
-    drafter._greedy_gather_cap = 4
-    drafter._greedy_gathered_max = torch.empty(4)
-    drafter._greedy_gathered_ids = torch.empty(4, dtype=torch.int64)
-    ids = drafter._greedy_sample_from_vocab_parallel_head(torch.zeros(2, _HIDDEN))
-    assert ids.tolist() == [3, 19]
+    drafter.draft_sampler = _GreedySampler()
+    ids = torch.zeros((2, 2), dtype=torch.int32)
+    tokens = drafter._sample_native_block(
+        torch.zeros(2, 2, _HIDDEN),
+        ids,
+        torch.empty_like(ids),
+        base_ctx=SimpleNamespace(global_bs=[2, 0]),
+    )
+    assert tokens[:, 1].tolist() == [3, winner]
 
 
 class _DraftModel(torch.nn.Module):

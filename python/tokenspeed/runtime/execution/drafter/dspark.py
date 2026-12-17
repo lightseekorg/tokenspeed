@@ -28,7 +28,6 @@ from collections.abc import Callable
 from functools import partial
 
 import torch
-
 from tokenspeed_kernel.ops.sampling.draft import prepare_draft_anchor
 
 # Bypasses the registry: tokenspeed-kernel has no family-level Markov logits op.

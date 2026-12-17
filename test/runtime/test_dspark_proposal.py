@@ -527,7 +527,7 @@ def test_the_sampled_step_reads_the_hoisted_projection() -> None:
 
 
 # --------------------------------------------------------------------------
-# The fused step
+# Greedy Markov proposals
 # --------------------------------------------------------------------------
 
 
@@ -568,3 +568,41 @@ def test_greedy_proposals_match_the_markov_step_on_a_vocab_slice() -> None:
     assert actual[:, 0].tolist() == [5, 31, 0]
     assert ((actual[:, 1:] >= start) & (actual[:, 1:] < start + width)).all()
     assert torch.equal(actual, expected)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU draft sampling")
+@pytest.mark.parametrize("rows", [3, 33, 80, 160])
+@torch.inference_mode()
+def test_greedy_markov_chain_records_the_full_vocab_winners(rows):
+    from test.runtime.block_draft_test_utils import make_greedy_block
+
+    width, vocab = 8, 4096
+    torch.manual_seed(42)
+    drafter, states, slots = make_greedy_block("dspark", rows, width, vocab, "cuda")
+    head = drafter.markov_head
+    logits = torch.zeros(width - 1, rows, vocab, device="cuda", dtype=torch.bfloat16)
+    # Flat rows depend entirely on the preceding draw. Include padding and
+    # an anchor beyond the Markov vocabulary to exercise both lookup bounds.
+    anchors = torch.arange(rows, dtype=torch.int32, device="cuda")
+    anchors[0], anchors[1] = -1, vocab + 40
+    hidden = logits.new_empty(rows, width - 1, HIDDEN)
+    actual = anchors.new_empty(rows, width)
+    expected = torch.empty_like(actual)
+    expected[:, 0] = anchors.clamp_min(0)
+    for step in range(width - 1):
+        prev = expected[:, step].long().clamp_max(vocab - 1)
+        bias = head.markov_w1.weight[prev] @ head.markov_w2.weight.T
+        expected[:, step + 1] = (logits[step] + bias).argmax(-1)
+    drafter._sample_block(hidden, anchors[:, None], actual, block_logits=logits)
+    assert torch.equal(actual, expected)
+    assert torch.equal(states.draft_sample_ids[slots], expected[:, 1:])
+    q = torch.nn.functional.one_hot(expected[:, 1:].long(), vocab).float()
+    assert torch.equal(states.draft_probs[slots, :-1], q)
+
+    # Keep every score negative and put equal winners in distinct tiles.
+    head.markov_w2.weight.zero_()
+    logits.fill_(-2.0)
+    logits[:, :, 300] = logits[:, :, 3900] = -0.5
+    drafter._sample_block(hidden, anchors[:, None], actual, block_logits=logits)
+    assert (actual[:, 1:] == 300).all()
+    assert not states.invalid_draft_rows(slots, actual[:, 1:]).any()

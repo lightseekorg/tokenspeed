@@ -31,6 +31,7 @@ import torch
 from tokenspeed.runtime.sampling.backends import base
 from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
 from tokenspeed.runtime.sampling.backends.greedy import GreedySamplingBackend
+from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
 
 MAX_BS, MAX_N = 4, 6
 
@@ -118,7 +119,7 @@ def test_verify_lands_all_three_outputs_in_the_pack(monkeypatch) -> None:
     slots = torch.arange(bs, device="cuda")
     predict, lengths = backend.verify(
         SimpleNamespace(next_token_logits=logits, next_token_ids=None),
-        SimpleNamespace(
+        SamplingBatchInfo(
             vocab_mask=None,
             req_pool_indices=slots,
             draft_probs=point_proposals(slots, candidates, 8, 64),
