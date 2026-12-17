@@ -64,6 +64,8 @@ class LoadConfig:
         checkpoints.
     decryption_key_file: If set, decrypts the output files with a password read
         from this file (after PBKDF2).
+    weight_loader_prefetch_run_dir: Node-local directory for sharing advisory
+        reads between engines during startup only. Reloads ignore startup claims.
     checkpoint_load_group: Global ranks loading the same checkpoint when the
         model declares no ``checkpoint_load_group`` of its own; None means
         every rank. Safetensors prefetch shares reads among participating
@@ -82,6 +84,7 @@ class LoadConfig:
     checkpoint_load_group: tuple[int, ...] | None = None
 
     ext_yaml: str | None = None
+    weight_loader_prefetch_run_dir: str | None = None
 
     def __post_init__(self) -> None:
         model_loader_extra_config = self.model_loader_extra_config
