@@ -232,18 +232,15 @@ table:
 
 ## Review DSA and MoE behavior
 
-On supported Blackwell GPUs, pass `--enable-throwaway-topk` to opt into the
-Kimi prefill selector. MXFP4 index Q/K use `--dsa-index-k-format mxfp4` and
-`--indexer-logits-dtype bfloat16`. FP8 index Q/K are also supported. It is disabled by default. Each query becomes
-eligible at 65,536 visible KV tokens, including in packed batches. It
-uses the configured indexer logits dtype and requires selection slot order.
+On SM100 and SM103, `--enable-throwaway-topk` enables selective prefill
+for Kimi queries with at least 65,536 visible KV tokens. Each query in a
+packed batch is checked independently. The selector requires selection-order
+slots and leaves decode unchanged. It supports FP8 index Q/K and MXFP4
+with `--dsa-index-k-format mxfp4 --indexer-logits-dtype bfloat16`.
 
-To try PrimsTS for FP8 with FP32 logits, install the FlashInfer revision in
-the [DSA kernel guide](../../tokenspeed-kernel/python/tokenspeed_kernel/ops/attention/dsa/README.md)
+CuTeDSL is the default backend when the flag is enabled. To use PrimsTS
+on eligible tiles, follow the [DSA kernel guide](../../tokenspeed-kernel/python/tokenspeed_kernel/ops/attention/dsa/README.md)
 and set `TOKENSPEED_THROWAWAY_PRIMSTS=1` before starting the server.
-Only 1,024-row tiles per rank with 64K to 256K key capacity use this backend.
-The same guide covers optional scratch reuse for both formats. Decode
-continues to use the existing selector.
 
 A severe fallback sample contains the request’s Q/K tensors and the KV start
 and end offsets for every query in its tile. Replaying a mixed-request tile

@@ -290,7 +290,7 @@ def run_with_diagnostics(
 ):
     """Run one instrumented tile and report real recompute rows to the request-level observer."""
     root = Path(directory)
-    # The AgentX driver creates this marker after readiness, excluding startup traffic.
+    # Skip startup traffic until collection is explicitly enabled.
     if not (root / "collect").is_file():
         plan.run()
         return

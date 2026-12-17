@@ -33,10 +33,35 @@ from tokenspeed_kernel.platform import pdl_enabled
 from tokenspeed_kernel.profiling import start_shape_capture, stop_shape_capture
 from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk import (
     query_tile_limit,
+    select_prefill_backend,
     serving_candidate_factor,
     warmup_kimi_prefill,
 )
 from utils import assert_no_cute_compile, assert_no_triton_compile
+
+
+@pytest.mark.parametrize(
+    "mxfp4,dtype,rows,keys,enabled",
+    [
+        (True, torch.bfloat16, 1024, 131072, "primsts"),
+        (True, torch.bfloat16, 1024, 262144, "cutedsl"),
+        (True, torch.bfloat16, 1024, 524288, "primsts"),
+        (True, torch.bfloat16, 2048, 65536, "cutedsl"),
+        (True, torch.bfloat16, 512, 524288, "cutedsl"),
+        (False, torch.float32, 1024, 65536, "primsts"),
+        (False, torch.float32, 1024, 262144, "primsts"),
+        (False, torch.float32, 1024, 524288, "cutedsl"),
+        (False, torch.bfloat16, 1024, 131072, "cutedsl"),
+    ],
+)
+def test_prefill_backend_policy(mxfp4, dtype, rows, keys, enabled):
+    for opt_in, expected in ((False, "cutedsl"), (True, enabled)):
+        assert (
+            select_prefill_backend(
+                rows, keys, mxfp4=mxfp4, logits_dtype=dtype, enable_primsts=opt_in
+            )
+            == expected
+        )
 
 
 @pytest.mark.parametrize("rows", [16384, 24576])
@@ -89,8 +114,7 @@ def test_kimi_prefill_packed_ranges(rows, tmp_path):
         (payload.view(torch.uint8).flatten(1), scale_words.view(torch.uint8)), 1
     ).view(-1, 132)
     slots = torch.randperm(pages * page_size, device=device)[:keys]
-    # Kimi's projected query on GB300 is BF16. Also exercise the public FP8
-    # query input with independent per-head scales on both long chunks.
+    # Exercise both projected BF16 queries and FP8 input with per-head scales.
     dtype = torch.bfloat16 if rows == 131 else torch.float8_e4m3fn
     q = torch.randn(rows, 32, 128, device=device).to(dtype)
     q_scales = torch.rand(rows, 32, device=device)
