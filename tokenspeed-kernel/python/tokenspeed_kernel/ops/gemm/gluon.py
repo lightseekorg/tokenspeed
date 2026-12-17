@@ -918,6 +918,7 @@ if platform.is_amd:
         weight: torch.Tensor,
         weight_scales: torch.Tensor,
         swiglu_limit: float | None,
+        decode_weight: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
         """Decode MXFP8 gate/up GEMM with the SwiGLU + group-32 FP8 epilogue.
 
@@ -927,6 +928,8 @@ if platform.is_amd:
             weight: E4M3 ``[gate | up]`` weight ``[2 I, K]``.
             weight_scales: uint8 UE8M0 weight scales ``[2 I, K / 32]``.
             swiglu_limit: Optional SwiGLU limit (gate at most it, up within it).
+            decode_weight: Optional ``prepare_mxfp8_decode_weight`` of
+                ``weight``, read where a preshuffled config serves the rows.
 
         Returns:
             E4M3 codes ``[M, I]`` and uint8 UE8M0 scales ``[M, I / 32]`` of
@@ -941,7 +944,7 @@ if platform.is_amd:
             max(1, _mxfp8_swiglu_counters(m, n, k)), dtype=torch.int32, device=x.device
         )
         return _mxfp8_swiglu_impl(
-            x, weight, x_scales, weight_scales, swiglu_limit, counters
+            x, weight, x_scales, weight_scales, swiglu_limit, counters, decode_weight
         )
 
     def _gemv_a16w16_filter(m: int, n: int, k: int) -> bool:

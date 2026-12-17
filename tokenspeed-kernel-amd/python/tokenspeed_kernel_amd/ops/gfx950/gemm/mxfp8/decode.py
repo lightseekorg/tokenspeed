@@ -588,9 +588,14 @@ def gluon_mm_mxfp8_decode_gfx950(
     # 16 rows x 64 K, a lane's 16 K values contiguous, the 64 lanes of one
     # load reading one contiguous run.
     bd_k = k_begin + gl.arange(0, BLOCK_K, gl.SliceLayout(1, dot_b))
-    bd_n = gl.minimum(
-        pid_n * BLOCK_N + gl.arange(0, BLOCK_N, gl.SliceLayout(0, dot_b)), N - 1
-    )
+    if SWIGLU:
+        bd_n = _swiglu_weight_rows(
+            pid_n, gl.arange(0, BLOCK_N, gl.SliceLayout(0, dot_b)), BLOCK_N, INTER
+        )
+    else:
+        bd_n = gl.minimum(
+            pid_n * BLOCK_N + gl.arange(0, BLOCK_N, gl.SliceLayout(0, dot_b)), N - 1
+        )
     b_reg_offsets = ((bd_n // 16) * (K // 64) * 1024 + (bd_n % 16) * 16)[None, :] + (
         (bd_k // 64) * 1024 + ((bd_k % 64) // 16) * 256 + bd_k % 16
     )[:, None]
@@ -685,9 +690,14 @@ def gluon_mm_mxfp8_decode_gfx950(
         sr_a = gl.minimum(
             pid_m * BLOCK_M + gl.arange(0, BLOCK_M, gl.SliceLayout(1, sl2)), M - 1
         )
-        sr_b = gl.minimum(
-            pid_n * BLOCK_N + gl.arange(0, BLOCK_N, gl.SliceLayout(1, sl2)), N - 1
-        )
+        if SWIGLU:
+            sr_b = _swiglu_weight_rows(
+                pid_n, gl.arange(0, BLOCK_N, gl.SliceLayout(1, sl2)), BLOCK_N, INTER
+            )
+        else:
+            sr_b = gl.minimum(
+                pid_n * BLOCK_N + gl.arange(0, BLOCK_N, gl.SliceLayout(1, sl2)), N - 1
+            )
         # The launcher checks every scale row starts GPT-byte aligned, so each
         # lane loads its row's tile bytes at once.
         sa_base = sr_a[:, None] * stride_asm + (k_begin // SCALE_GROUP + sg)[None, :]
@@ -1334,7 +1344,10 @@ def _choose_preshuffled_config(M: int, N: int, K: int) -> _Config | None:
 
 def supports_preshuffled_mxfp8_decode_gfx950(n: int, k: int) -> bool:
     """Whether some decode row count reads ``preshuffle_mxfp8_decode_weight``."""
-    return (n, k) in _PRESHUFFLED_DECODE_CONFIGS
+    return (n, k) in _PRESHUFFLED_DECODE_CONFIGS or (
+        n,
+        k,
+    ) in _PRESHUFFLED_SWIGLU_DECODE_CONFIGS
 
 
 def _choose_config(M: int, N: int, K: int, fp32_scales: bool) -> _Config:
@@ -1543,11 +1556,36 @@ _SWIGLU_DECODE_CONFIGS: dict[tuple[int, int], dict[int, _Config]] = {
 }
 
 
+# Preshuffled-weight SwiGLU-epilogue configs, keyed like
+# _PRESHUFFLED_DECODE_CONFIGS (96 is a row count inside the 128 bucket).
+# Swept on MI355X under graph replay with cold weights at M = 6-384.
+_PRESHUFFLED_SWIGLU_DECODE_CONFIGS: dict[tuple[int, int], dict[int, _Config]] = {
+    (1152, 5120): {
+        16: (16, 64, 256, 1, 1, 4, 5, 8),
+        32: (16, 64, 256, 1, 1, 4, 4, 8),
+        64: (32, 64, 512, 1, 4, 3, 5, 8),
+        96: (32, 64, 256, 1, 4, 4, 4, 8),
+        128: (32, 64, 512, 1, 4, 3, 2, 8),
+        256: (32, 64, 512, 1, 4, 3, 2, 8),
+        512: (32, 64, 512, 1, 4, 3, 2, 8),
+    },
+}
+
+
 def _choose_swiglu_config(M: int, N: int, K: int) -> _Config | None:
     if not 1 <= M <= MAX_M:
         return None
     bucket = next(bound for bound in DECODE_M_BUCKETS if M <= bound)
     return _SWIGLU_DECODE_CONFIGS.get((N, K), {}).get(bucket)
+
+
+def _choose_preshuffled_swiglu_config(M: int, N: int, K: int) -> _Config | None:
+    if not 1 <= M <= MAX_M:
+        return None
+    bucket = next(bound for bound in DECODE_M_BUCKETS if M <= bound)
+    table = _PRESHUFFLED_SWIGLU_DECODE_CONFIGS.get((N, K), {})
+    finer = [rows for rows in table if M <= rows < bucket]
+    return table[min(finer)] if finer else table.get(bucket)
 
 
 def supports_gluon_mm_mxfp8_decode_swiglu_gfx950(m: int, n: int, k: int) -> bool:
@@ -1557,11 +1595,18 @@ def supports_gluon_mm_mxfp8_decode_swiglu_gfx950(m: int, n: int, k: int) -> bool
 
 
 def gluon_mm_mxfp8_decode_swiglu_num_counters_gfx950(m: int, n: int, k: int) -> int:
-    """Split-K arrival counters a SwiGLU-epilogue launch needs; 0 without split-K."""
-    block_m, block_n, *_, split_k, _ = _choose_swiglu_config(m, n, k)
-    if split_k == 1:
-        return 0
-    return triton.cdiv(m, block_m) * triton.cdiv(n, block_n)
+    """Split-K arrival counters a SwiGLU-epilogue launch needs; 0 without split-K.
+
+    Covers both the canonical and the preshuffled-weight config.
+    """
+    configs = (
+        _choose_swiglu_config(m, n, k),
+        _choose_preshuffled_swiglu_config(m, n, k),
+    )
+    return max(
+        triton.cdiv(m, block_m) * triton.cdiv(n, block_n) if split_k > 1 else 0
+        for block_m, block_n, *_, split_k, _ in filter(None, configs)
+    )
 
 
 def launch_gluon_mm_mxfp8_decode_swiglu_gfx950(
@@ -1571,6 +1616,7 @@ def launch_gluon_mm_mxfp8_decode_swiglu_gfx950(
     B_scales: torch.Tensor,
     limit: float | None,
     counters: torch.Tensor,
+    B_preshuffled: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Group-32 FP8 ``silu(gate) * up`` of a decode-sized MXFP8 gate/up GEMM.
 
@@ -1586,6 +1632,8 @@ def launch_gluon_mm_mxfp8_decode_swiglu_gfx950(
         counters: Zeroed int32 split-K counters, at least
             ``gluon_mm_mxfp8_decode_swiglu_num_counters_gfx950`` of them; the
             launch leaves them zeroed.
+        B_preshuffled: Optional ``preshuffle_mxfp8_decode_weight(B)``. Row
+            counts with a preshuffled config load it straight into registers.
 
     Returns:
         E4M3 codes ``[M, I]`` and uint8 UE8M0 scales ``[M, I / 32]``.
@@ -1617,16 +1665,30 @@ def launch_gluon_mm_mxfp8_decode_swiglu_gfx950(
     scales = torch.empty(
         (M, N // 2 // MXFP8_SCALE_GROUP), dtype=torch.uint8, device=A.device
     )
+    config = None
+    if B_preshuffled is not None:
+        if B_preshuffled.shape != B.shape or not B_preshuffled.is_contiguous():
+            raise ValueError("preshuffled MXFP8 weight must be a contiguous [N, K]")
+        config = _choose_preshuffled_swiglu_config(M, N, K)
+        groups = 0 if config is None else config[2] // MXFP8_SCALE_GROUP
+        if groups and any(
+            s.stride(0) % groups or s.data_ptr() % groups for s in (A_scales, B_scales)
+        ):
+            # The scale preload reads each row's tile bytes as one vector.
+            config = None
+    if config is None:
+        B_preshuffled = None
+        config = _choose_swiglu_config(M, N, K)
     _launch(
         A,
         B,
         A_scales,
         B_scales,
         codes,
-        _choose_swiglu_config(M, N, K),
+        config,
         counters,
         (codes, scales, limit),
-        None,
+        B_preshuffled,
     )
     return codes, scales
 

@@ -1769,6 +1769,7 @@ def mm_mxfp8_swiglu_quantize_fp8(
     weight: torch.Tensor,
     weight_scales: torch.Tensor,
     swiglu_limit: float | None,
+    decode_weight: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     """A gate/up MXFP8 GEMM followed by SwiGLU and group-32 FP8 quantization.
 
@@ -1778,6 +1779,8 @@ def mm_mxfp8_swiglu_quantize_fp8(
         weight: E4M3 ``[gate | up]`` weight ``[2 I, K]``.
         weight_scales: uint8 UE8M0 ``[2 I, K / 32]`` scales.
         swiglu_limit: Optional SwiGLU limit (gate at most it, up within it).
+        decode_weight: Optional ``prepare_mxfp8_decode_weight(weight, ...)``,
+            read where a kernel serves the rows from it.
 
     Returns:
         E4M3 codes ``[M, I]`` and uint8 UE8M0 scales ``[M, I / 32]``, bit for
@@ -1793,7 +1796,7 @@ def mm_mxfp8_swiglu_quantize_fp8(
         )
     except NoKernelFoundError:
         return None
-    return kernel(x, x_scales, weight, weight_scales, swiglu_limit)
+    return kernel(x, x_scales, weight, weight_scales, swiglu_limit, decode_weight)
 
 
 def _grouped_mxfp8_projection_kernel(
