@@ -546,12 +546,46 @@ def _hy4_template_tool_suffix(template: str) -> str | None:
     return None
 
 
-_DEFAULT_THINKING_OFF_RE = re.compile(
-    r"set\s+(?:enable_)?thinking\s*=\s*(?:false|(?:enable_)?thinking\s*\|\s*default\(\s*false\s*\))",
-    re.IGNORECASE,
+_DEFAULT_THINKING_OFF_STRINGS = (
+    "set thinking = false",
+    "set thinking=false",
+    "set enable_thinking = false",
+    "set enable_thinking=false",
+)
+_DEFAULT_THINKING_OFF_COMPACT = (
+    "setenable_thinking=enable_thinking|default(false)",
+    "setthinking=thinking|default(false)",
 )
 _GENERATION_TAG_RE = re.compile(r"\{%[+-]?\s*(?:end)?generation\s*[+-]?%\}")
+_JINJA_CODE_BLOCK_RE = re.compile(r"\{%.*?%\}|\{\{.*?\}\}", re.DOTALL)
+_STANDALONE_THINKING_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:"
+    r"thinking\s+is\s"
+    r"|thinking\s*=="
+    r"|(?:el)?if\s+thinking(?![A-Za-z0-9_])"
+    r"|set\s+thinking(?![A-Za-z0-9_])"
+    r")"
+)
 _THINK_LITERAL_RE = re.compile(r"</?think>")
+
+
+def _has_default_thinking_off_literal(tpl: str) -> bool:
+    lowered = tpl.lower()
+    if any(s in lowered for s in _DEFAULT_THINKING_OFF_STRINGS):
+        return True
+    compact = re.sub(r"\s+", "", lowered)
+    return any(s in compact for s in _DEFAULT_THINKING_OFF_COMPACT)
+
+
+_QUOTED_LITERAL_RE = re.compile(r"'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\"")
+
+
+def _mentions_thinking_variable(tpl: str) -> bool:
+    for m in _JINJA_CODE_BLOCK_RE.finditer(tpl):
+        stripped = _QUOTED_LITERAL_RE.sub("''", m.group(0))
+        if _STANDALONE_THINKING_RE.search(stripped) is not None:
+            return True
+    return False
 
 
 def _extract_config_chat_templates(config: dict) -> tuple[str | None, str | None]:
@@ -590,42 +624,48 @@ def _passthrough_jinja_filter(value, *_args, **_kwargs):
     return value
 
 
-def _references_add_gen_prompt(node) -> bool:
+def _expr_references_add_gen_prompt(node) -> bool:
+    """Match SMG 1.18's ``expr_references_var(expr, 'add_generation_prompt')``."""
+    import jinja2.nodes
+
+    if isinstance(node, jinja2.nodes.Name):
+        return node.name == "add_generation_prompt"
+    if isinstance(node, jinja2.nodes.UnaryExpr):
+        return _expr_references_add_gen_prompt(node.node)
+    if isinstance(node, jinja2.nodes.BinExpr):
+        return _expr_references_add_gen_prompt(
+            node.left
+        ) or _expr_references_add_gen_prompt(node.right)
+    if isinstance(node, jinja2.nodes.Compare):
+        return _expr_references_add_gen_prompt(node.expr) or any(
+            _expr_references_add_gen_prompt(op.expr) for op in node.ops
+        )
+    if isinstance(node, jinja2.nodes.Test):
+        return _expr_references_add_gen_prompt(node.node)
+    return False
+
+
+def _generation_prompt_truth(node) -> bool | None:
+    """Match SMG 1.18's ``generation_prompt_truth(expr)``."""
     import jinja2.nodes
 
     if isinstance(node, jinja2.nodes.Name) and node.name == "add_generation_prompt":
         return True
-    return any(_references_add_gen_prompt(c) for c in node.iter_child_nodes())
-
-
-def _add_gen_prompt_mode(node) -> str | None:
-    import jinja2.nodes
-
-    if isinstance(node, jinja2.nodes.Name) and node.name == "add_generation_prompt":
-        return "true"
     if isinstance(node, jinja2.nodes.Not):
-        inner = _add_gen_prompt_mode(node.node)
-        if inner == "true":
-            return "false"
-        if inner == "false":
-            return "true"
-        if inner == "maybe":
-            return "maybe"
-        return None
+        inner = _generation_prompt_truth(node.node)
+        return (not inner) if inner is not None else None
     if isinstance(node, jinja2.nodes.Test):
-        inner = _add_gen_prompt_mode(node.node)
-        if inner in ("true", "false"):
-            if node.name in ("true", "defined"):
+        inner = _generation_prompt_truth(node.node)
+        if inner is not None:
+            if node.name == "defined":
+                return True
+            if node.name in ("undefined", "none"):
+                return False
+            if node.name == "true":
                 return inner
-            if node.name in ("false", "undefined"):
-                return "false" if inner == "true" else "true"
-        elif inner == "maybe" and node.name in (
-            "true",
-            "false",
-            "defined",
-            "undefined",
-        ):
-            return "maybe"
+            if node.name == "false":
+                return not inner
+        return None
     if isinstance(node, jinja2.nodes.Compare) and len(node.ops) == 1:
         op = node.ops[0]
         if op.op in ("eq", "ne"):
@@ -642,32 +682,29 @@ def _add_gen_prompt_mode(node) -> str | None:
                 sub_expr = op.expr
                 bool_val = node.expr.value
             if sub_expr is not None and bool_val is not None:
-                inner = _add_gen_prompt_mode(sub_expr)
-                if inner in ("true", "false"):
+                inner = _generation_prompt_truth(sub_expr)
+                if inner is not None:
                     same = (op.op == "eq" and bool_val) or (
                         op.op == "ne" and not bool_val
                     )
-                    return inner if same else ("false" if inner == "true" else "true")
-                if inner == "maybe":
-                    return "maybe"
+                    return inner if same else (not inner)
+        return None
     if isinstance(node, jinja2.nodes.And):
-        left = _add_gen_prompt_mode(node.left)
-        right = _add_gen_prompt_mode(node.right)
-        if left == "false" or right == "false":
-            return "false"
-        if left == "true" and right == "true":
-            return "true"
-        if left in ("true", "maybe") or right in ("true", "maybe"):
-            return "maybe"
+        left = _generation_prompt_truth(node.left)
+        right = _generation_prompt_truth(node.right)
+        if left is False or right is False:
+            return False
+        if left is True and right is True:
+            return True
+        return None
     if isinstance(node, jinja2.nodes.Or):
-        left = _add_gen_prompt_mode(node.left)
-        right = _add_gen_prompt_mode(node.right)
-        if left == "true" or right == "true":
-            return "true"
-        if left == "false" and right == "false":
-            return "false"
-        if left in ("false", "maybe") or right in ("false", "maybe"):
-            return "maybe"
+        left = _generation_prompt_truth(node.left)
+        right = _generation_prompt_truth(node.right)
+        if left is True or right is True:
+            return True
+        if left is False and right is False:
+            return False
+        return None
     return None
 
 
@@ -688,7 +725,7 @@ def _if_branches(stmt):
 
 
 def _detect_ast_prefill_think(ast) -> tuple[bool, bool]:
-    """Match SMG 1.18's AST ``ThinkDetector`` for literal ``<think>`` / ``</think>``."""
+    """Match SMG 1.18's ``ThinkDetector::walk_stmt`` for literal ``<think>`` / ``</think>``."""
     import jinja2.nodes
 
     def _stmt_literals(stmt) -> list[str]:
@@ -711,74 +748,80 @@ def _detect_ast_prefill_think(ast) -> tuple[bool, bool]:
             for text in _stmt_literals(stmt):
                 if "<think>" in text:
                     return True
-            if isinstance(stmt, jinja2.nodes.If):
+            if isinstance(stmt, jinja2.nodes.For):
+                if _subtree_has_think(stmt.body):
+                    return True
+            elif isinstance(stmt, jinja2.nodes.If):
                 _, true_body, false_body = _if_branches(stmt)
                 if _subtree_has_think(true_body) or _subtree_has_think(false_body):
                     return True
         return False
 
-    def _detect_think_in_prefill(stmts) -> bool:
+    def _think_block_open_after(stmts, is_open: bool) -> bool:
+        cur = is_open
         for stmt in stmts:
+            for text in _stmt_literals(stmt):
+                for match in _THINK_LITERAL_RE.finditer(text):
+                    cur = match.group(0) == "<think>"
+            if isinstance(stmt, jinja2.nodes.For):
+                cur = _think_block_open_after(stmt.body, cur)
+            elif isinstance(stmt, jinja2.nodes.If):
+                _, true_body, false_body = _if_branches(stmt)
+                cur = _think_block_open_after(
+                    true_body, cur
+                ) or _think_block_open_after(false_body, cur)
+        return cur
+
+    def _has_gen_prompt_true_body_think(stmts) -> bool:
+        for stmt in stmts:
+            if isinstance(stmt, jinja2.nodes.For) and _has_gen_prompt_true_body_think(
+                stmt.body
+            ):
+                return True
             if isinstance(stmt, jinja2.nodes.If):
                 test, true_body, false_body = _if_branches(stmt)
-                if _references_add_gen_prompt(test):
-                    if _subtree_has_think(true_body) or _detect_think_in_prefill(
-                        false_body
-                    ):
-                        return True
-                elif _detect_think_in_prefill(true_body) or _detect_think_in_prefill(
-                    false_body
+                if _expr_references_add_gen_prompt(test) and _subtree_has_think(
+                    true_body
                 ):
+                    return True
+                if _has_gen_prompt_true_body_think(
+                    true_body
+                ) or _has_gen_prompt_true_body_think(false_body):
                     return True
         return False
 
-    def _apply_literals(stmt, states: set[bool]) -> set[bool]:
-        cur = set(states)
-        for text in _stmt_literals(stmt):
-            for match in _THINK_LITERAL_RE.finditer(text):
-                cur = {True} if match.group(0) == "<think>" else {False}
-        return cur
+    prefill_opens_think_block = False
 
-    def _think_block_open_after(
-        stmts, states: set[bool], *, inside_gen_prompt: bool
-    ) -> set[bool]:
-        cur = set(states)
+    def _walk_stmts(stmts) -> None:
+        nonlocal prefill_opens_think_block
         for stmt in stmts:
-            if isinstance(stmt, (jinja2.nodes.TemplateData, jinja2.nodes.Output)):
-                if inside_gen_prompt:
-                    cur = _apply_literals(stmt, cur)
+            if isinstance(stmt, jinja2.nodes.For):
+                _walk_stmts(stmt.body)
             elif isinstance(stmt, jinja2.nodes.If):
                 test, true_body, false_body = _if_branches(stmt)
-                mode = _add_gen_prompt_mode(test)
-                if mode == "true":
-                    cur = _think_block_open_after(
-                        true_body, cur, inside_gen_prompt=True
-                    )
-                elif mode == "false":
-                    cur = _think_block_open_after(
-                        false_body, cur, inside_gen_prompt=True
-                    )
-                elif mode == "maybe":
-                    t_states = _think_block_open_after(
-                        true_body, set(cur), inside_gen_prompt=True
-                    )
-                    f_states = _think_block_open_after(
-                        false_body, set(cur), inside_gen_prompt=True
-                    )
-                    cur = t_states | f_states
+                if _expr_references_add_gen_prompt(test):
+                    truth = _generation_prompt_truth(test)
+                    if truth is True:
+                        prefill_opens_think_block = _think_block_open_after(
+                            true_body, prefill_opens_think_block
+                        )
+                    elif truth is False:
+                        prefill_opens_think_block = _think_block_open_after(
+                            false_body, prefill_opens_think_block
+                        )
+                    else:
+                        prefill_opens_think_block = _think_block_open_after(
+                            true_body, prefill_opens_think_block
+                        ) or _think_block_open_after(
+                            false_body, prefill_opens_think_block
+                        )
                 else:
-                    t_states = _think_block_open_after(
-                        true_body, set(cur), inside_gen_prompt=inside_gen_prompt
-                    )
-                    f_states = _think_block_open_after(
-                        false_body, set(cur), inside_gen_prompt=inside_gen_prompt
-                    )
-                    cur = t_states | f_states
-        return cur
+                    _walk_stmts(true_body)
+                    _walk_stmts(false_body)
 
-    think_in_prefill = _detect_think_in_prefill(ast.body)
-    end_states = _think_block_open_after(ast.body, {False}, inside_gen_prompt=False)
-    return think_in_prefill, (True in end_states)
+    think_in_prefill = _has_gen_prompt_true_body_think(ast.body)
+    _walk_stmts(ast.body)
+    return think_in_prefill, prefill_opens_think_block
 
 
 def _smg_template_prep_state(env, tpl: str) -> tuple[tuple, bool]:
@@ -790,7 +833,7 @@ def _smg_template_prep_state(env, tpl: str) -> tuple[tuple, bool]:
     for filter_node in ast.find_all(jinja2.nodes.Filter):
         if filter_node.name not in env.filters:
             env.filters[filter_node.name] = _passthrough_jinja_filter
-    vars_used = frozenset(jinja2.meta.find_undeclared_variables(ast))
+    _ = jinja2.meta.find_undeclared_variables(ast)
     compiled = env.from_string(ast)
 
     probe_msgs = [{"role": "user", "content": "Hello"}]
@@ -802,25 +845,35 @@ def _smg_template_prep_state(env, tpl: str) -> tuple[tuple, bool]:
         except Exception:  # noqa: BLE001 - probe fallback
             return None
 
+    text_key: str | None = None
+    text_default: bool = True
+    if (
+        "think_begin_token" in cleaned_tpl
+        and "no_think" in cleaned_tpl
+        and "reasoning_effort" in cleaned_tpl
+    ):
+        text_key = "reasoning_effort"
+        text_default = True
+    elif (
+        "thinking_mode ==" in cleaned_tpl
+        or "if thinking_mode" in cleaned_tpl
+        or "thinking_mode is defined" in cleaned_tpl
+    ):
+        text_key = "thinking_mode"
+        text_default = False
+    elif "enable_thinking" in cleaned_tpl:
+        text_key = "enable_thinking"
+        text_default = not _has_default_thinking_off_literal(cleaned_tpl)
+    elif _mentions_thinking_variable(cleaned_tpl):
+        text_key = "thinking"
+        text_default = not _has_default_thinking_off_literal(cleaned_tpl)
+
     thinking_key: str | None = None
     enable_thinking_alias = False
     thinking_mode_words = False
     toggle_default: bool | None = None
 
-    has_reasoning_effort = (
-        "think_begin_token" in cleaned_tpl
-        and "no_think" in cleaned_tpl
-        and "reasoning_effort" in cleaned_tpl
-    )
-    has_thinking_mode = (
-        "thinking_mode ==" in cleaned_tpl
-        or "if thinking_mode" in cleaned_tpl
-        or "thinking_mode is defined" in cleaned_tpl
-    )
-    uses_enable_thinking = "enable_thinking" in vars_used
-    uses_thinking = "thinking" in vars_used
-
-    if has_reasoning_effort:
+    if text_key == "reasoning_effort":
         thinking_key = "reasoning_effort"
         out_def = _render_probe(add_generation_prompt=True)
         out_on = _render_probe(add_generation_prompt=True, reasoning_effort="high")
@@ -836,111 +889,107 @@ def _smg_template_prep_state(env, tpl: str) -> tuple[tuple, bool]:
             elif out_def == out_on:
                 toggle_default = True
         if toggle_default is None:
-            toggle_default = True
-    elif has_thinking_mode:
-        thinking_key = "thinking_mode"
-        out_def = _render_probe(add_generation_prompt=True)
-        out_on = _render_probe(add_generation_prompt=True, thinking_mode="enabled")
-        out_off = _render_probe(add_generation_prompt=True, thinking_mode="disabled")
-        if (
-            out_def is not None
-            and out_on is not None
-            and out_off is not None
-            and out_on != out_off
-        ):
-            toggle_default = out_def == out_on
-        else:
-            toggle_default = False
-        thinking_mode_words = False
-    elif uses_enable_thinking or uses_thinking:
-        et_on = (
-            _render_probe(add_generation_prompt=True, enable_thinking=True)
-            if uses_enable_thinking
-            else None
-        )
-        et_off = (
-            _render_probe(add_generation_prompt=True, enable_thinking=False)
-            if uses_enable_thinking
-            else None
-        )
-        et_works = et_on is not None and et_off is not None and et_on != et_off
+            toggle_default = text_default
+    elif text_key is not None:
+        kept_thinking_mode = False
+        if text_key == "thinking_mode":
+            tm_on = _render_probe(add_generation_prompt=True, thinking_mode="enabled")
+            tm_off = _render_probe(add_generation_prompt=True, thinking_mode="disabled")
+            if tm_on is not None and tm_off is not None and tm_on != tm_off:
+                kept_thinking_mode = True
+                thinking_key = "thinking_mode"
+                thinking_mode_words = False
+                out_def = _render_probe(add_generation_prompt=True)
+                toggle_default = (out_def == tm_on) if out_def is not None else False
 
-        th_on = (
-            _render_probe(add_generation_prompt=True, thinking=True)
-            if uses_thinking
-            else None
-        )
-        th_off = (
-            _render_probe(add_generation_prompt=True, thinking=False)
-            if uses_thinking
-            else None
-        )
-        th_works = th_on is not None and th_off is not None and th_on != th_off
+        if not kept_thinking_mode:
+            et_on = _render_probe(add_generation_prompt=True, enable_thinking=True)
+            et_off = _render_probe(add_generation_prompt=True, enable_thinking=False)
+            et_works = et_on is not None and et_off is not None and et_on != et_off
 
-        if et_works and th_works:
-            th_true_et_false = _render_probe(
-                add_generation_prompt=True, thinking=True, enable_thinking=False
-            )
-            th_false_et_true = _render_probe(
-                add_generation_prompt=True, thinking=False, enable_thinking=True
-            )
-            if th_true_et_false == th_on and th_false_et_true == th_off:
-                thinking_key = "thinking"
-                enable_thinking_alias = True
-            else:
+            th_on = _render_probe(add_generation_prompt=True, thinking=True)
+            th_off = _render_probe(add_generation_prompt=True, thinking=False)
+            th_works = th_on is not None and th_off is not None and th_on != th_off
+
+            check_mode_words = False
+            if et_works and th_works:
+                th_true_et_false = _render_probe(
+                    add_generation_prompt=True, thinking=True, enable_thinking=False
+                )
+                th_false_et_true = _render_probe(
+                    add_generation_prompt=True, thinking=False, enable_thinking=True
+                )
+                if th_true_et_false == th_on and th_false_et_true == th_off:
+                    thinking_key = "thinking"
+                    enable_thinking_alias = True
+                    check_mode_words = True
+                elif th_true_et_false == et_off and th_false_et_true == et_on:
+                    thinking_key = "enable_thinking"
+                    enable_thinking_alias = False
+                    check_mode_words = True
+                else:
+                    thinking_key = text_key
+                    enable_thinking_alias = False
+                    check_mode_words = False
+            elif et_works:
                 thinking_key = "enable_thinking"
-                enable_thinking_alias = False
-        elif et_works:
-            thinking_key = "enable_thinking"
-        elif th_works:
-            thinking_key = "thinking"
-        else:
-            thinking_key = "enable_thinking" if uses_enable_thinking else "thinking"
+                check_mode_words = True
+            elif th_works:
+                thinking_key = "thinking"
+                check_mode_words = True
+            else:
+                thinking_key = text_key
 
-        k_on, k_off = (
-            (et_on, et_off) if thinking_key == "enable_thinking" else (th_on, th_off)
-        )
-        out_def = _render_probe(add_generation_prompt=True)
-        if (
-            out_def is not None
-            and k_on is not None
-            and k_off is not None
-            and k_on != k_off
-        ):
-            if out_def == k_off:
+            if thinking_key in ("enable_thinking", "thinking"):
+                k_on, k_off = (
+                    (et_on, et_off)
+                    if thinking_key == "enable_thinking"
+                    else (th_on, th_off)
+                )
+                if (
+                    check_mode_words
+                    and k_on is not None
+                    and k_off is not None
+                    and k_on != k_off
+                ):
+                    ov_off = _render_probe(
+                        add_generation_prompt=True,
+                        **{thinking_key: True, "thinking_mode": "chat"},
+                    )
+                    ov_on = _render_probe(
+                        add_generation_prompt=True,
+                        **{thinking_key: False, "thinking_mode": "thinking"},
+                    )
+                    thinking_mode_words = (ov_off == k_off) and (ov_on == k_on)
+
+                out_def = _render_probe(add_generation_prompt=True)
+                if (
+                    out_def is not None
+                    and k_on is not None
+                    and k_off is not None
+                    and k_on != k_off
+                ):
+                    if out_def == k_off:
+                        toggle_default = False
+                    elif out_def == k_on:
+                        toggle_default = True
+                if toggle_default is None:
+                    toggle_default = text_default
+            else:
+                thinking_mode_words = False
                 toggle_default = False
-            elif out_def == k_on:
-                toggle_default = True
-        if toggle_default is None:
-            toggle_default = not bool(_DEFAULT_THINKING_OFF_RE.search(cleaned_tpl))
-
-        if (
-            "thinking_mode" in vars_used
-            and k_on is not None
-            and k_off is not None
-            and k_on != k_off
-        ):
-            ov_off = _render_probe(
-                add_generation_prompt=True,
-                **{thinking_key: True, "thinking_mode": "chat"},
-            )
-            ov_on = _render_probe(
-                add_generation_prompt=True,
-                **{thinking_key: False, "thinking_mode": "thinking"},
-            )
-            thinking_mode_words = (ov_off == k_off) and (ov_on == k_on)
 
     think_in_prefill, prefill_opens_think_block = _detect_ast_prefill_think(ast)
 
     def _history_tool_messages(args_val) -> list[dict]:
         return [
-            {"role": "user", "content": "Hello"},
+            {"role": "user", "content": "probe"},
             {
                 "role": "assistant",
                 "content": "",
                 "tool_calls": [
                     {
-                        "id": "call_1",
+                        "id": "call_0",
                         "type": "function",
                         "function": {"name": "probe", "arguments": args_val},
                     }
@@ -948,23 +997,22 @@ def _smg_template_prep_state(env, tpl: str) -> tuple[tuple, bool]:
             },
             {
                 "role": "tool",
-                "tool_call_id": "call_1",
-                "name": "probe",
-                "content": "ok",
+                "tool_call_id": "call_0",
+                "content": "probe",
             },
         ]
 
     raw_tool_call_arguments = False
     try:
         compiled.render(
-            messages=_history_tool_messages({"a": "b"}),
+            messages=_history_tool_messages({"probe": 1}),
             add_generation_prompt=False,
             **base_ctx,
         )
     except Exception:  # noqa: BLE001 - check whether raw JSON string is required
         with contextlib.suppress(Exception):
             compiled.render(
-                messages=_history_tool_messages('{"a": "b"}'),
+                messages=_history_tool_messages('{"probe": 1}'),
                 add_generation_prompt=False,
                 **base_ctx,
             )

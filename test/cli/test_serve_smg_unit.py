@@ -1302,14 +1302,61 @@ def test_hy4_gateway_format_aligns_with_resolved_markers_or_rejects_mismatch(tmp
         "{% elif thinking_mode == 'disabled' %}<think:opensource></think:opensource>{% endif %}",
         "{% if thinking_mode == 'enabled' %}<think>{% endif %}",
     )
-    # History tool-call argument probe runs with add_generation_prompt=False ending at tool result.
+    # History tool-call argument probe runs with add_generation_prompt=False ending at tool result
+    # without an extra `name` field on the tool message.
     assert _smg_retains_legacy_processor_template(
         "{{ '<think:opensource>' }}",
         "{{ '<think>' }}",
         tool_use_template=(
-            "{% if add_generation_prompt %}{{ 'X=' + messages[1].tool_calls[0].function.arguments }}{% endif %}"
+            "{% if add_generation_prompt or messages[-1].name is defined %}"
+            "{{ 'X=' + messages[1].tool_calls[0].function.arguments }}{% endif %}"
             "{{ '<think:opensource><tool_calls:opensource>' }}"
         ),
+    )
+    # Review 1600 AST / toggle edge cases: For.body traversal, sequential outer If branches,
+    # Filter exclusion on add_generation_prompt, `is none` test, `not thinking` exclusion,
+    # `set thinking = false` local variable detection, and thinking_mode + enable_thinking fallthrough.
+    assert not _smg_retains_legacy_processor_template(
+        "{{ '<think:opensource>' }}",
+        "{% for m in messages %}{% if loop.last and add_generation_prompt %}<think>{% endif %}{% endfor %}",
+    )
+    assert _smg_retains_legacy_processor_template(
+        "{% if enable_thinking %}{% if add_generation_prompt %}<think></think>{% endif %}{% endif %}",
+        "{% if enable_thinking %}{% if add_generation_prompt %}<think>{% endif %}"
+        "{% else %}{% if add_generation_prompt %}<think></think>{% endif %}{% endif %}",
+    )
+    assert _smg_retains_legacy_processor_template(
+        "{{ '<think:opensource>' }}",
+        "{% if add_generation_prompt | default(false) %}<think>{% endif %}",
+    )
+    assert not _smg_retains_legacy_processor_template(
+        "{{ '<think:opensource>' }}",
+        "{% if add_generation_prompt is none %}X{% else %}<think>{% endif %}",
+    )
+    assert _smg_retains_legacy_processor_template(
+        "{{ '<think:opensource>' }}",
+        "{% if not thinking %}<think></think>{% else %}<think>{% endif %}",
+    )
+    assert not _smg_retains_legacy_processor_template(
+        "{{ '<think:opensource>' }}",
+        "{% set thinking = false %}{% if thinking %}<think>{% endif %}",
+    )
+    assert not _smg_retains_legacy_processor_template(
+        "{% if thinking_mode is defined and thinking_mode == 'chat' %}OFF"
+        "{% elif thinking_mode is defined and thinking_mode == 'thinking' %}ON"
+        "{% elif enable_thinking is defined %}{% if enable_thinking %}ON{% else %}OFF{% endif %}"
+        "{% else %}OFF{% endif %}",
+        "{% if thinking_mode == 'enabled' %}ON{% elif thinking_mode == 'disabled' %}OFF{% else %}OFF{% endif %}",
+    )
+    assert _smg_retains_legacy_processor_template(
+        "{% if thinking_mode is defined and thinking_mode == 'chat' %}OFF"
+        "{% elif thinking_mode is defined and thinking_mode == 'thinking' %}ON"
+        "{% elif enable_thinking is defined %}{% if enable_thinking %}ON{% else %}OFF{% endif %}"
+        "{% else %}OFF{% endif %}",
+        "{% set tm = thinking_mode | default('') %}"
+        "{% if tm == 'chat' %}OFF{% elif tm == 'thinking' %}ON"
+        "{% elif enable_thinking is defined %}{% if enable_thinking %}ON{% else %}OFF{% endif %}"
+        "{% else %}OFF{% endif %}",
     )
 
     # Conflicting tokenizer_config.json vs legacy processor chat_template.json
