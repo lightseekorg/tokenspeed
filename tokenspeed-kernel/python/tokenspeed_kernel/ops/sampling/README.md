@@ -187,10 +187,12 @@ records normalized FP32 probabilities in `RuntimeStates.draft_probs`.
   from pool scalars on step 0. The projection uses
   `torch.mm(..., out_dtype=torch.float32)` for BF16/FP16 CUDA inputs and an
   FP32-accumulating Triton fallback otherwise, with IEEE dot products for FP32
-  inputs. Stage 1 reduces 4096-column tiles into per-block statistics, a
-  per-row reduce kernel (`_dspark_markov_reduce_kernel`) computes each row's
-  global max, reciprocal denominator, and greedy argmax once, and stage 2
-  normalizes `workspace.probs` in place without repeating the block reduction.
+  inputs. Stage 1 reduces 4096-column tiles on NVIDIA CUDA BF16/FP16
+  (`torch.mm` path) and 2048-column tiles on the Triton-dot path (ROCm or
+  FP32) into per-block statistics, a per-row reduce kernel
+  (`_dspark_markov_reduce_kernel`) computes each row's global max, reciprocal
+  denominator, and greedy argmax once, and stage 2 normalizes
+  `workspace.probs` in place without repeating the block reduction.
 * Optional in-place Top-K / Top-P renormalization (`fused_topk_topp_renorm`
   with `in_place_skip=True` for vocabularies `>= 1024`) operates directly on
   `workspace.probs` using static scratch, leaving greedy and uncut rows

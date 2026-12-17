@@ -26,7 +26,8 @@ from dataclasses import dataclass
 
 import torch
 
-_DSPARK_MARKOV_BLOCK_V: int = 4096
+_DSPARK_MARKOV_BLOCK_V: int = 2048
+_DSPARK_MARKOV_CUDA_MM_BLOCK_V: int = 4096
 
 __all__ = [
     "DsparkMarkovSampleWorkspace",
@@ -54,7 +55,8 @@ class DsparkMarkovSampleWorkspace:
         vocab_size: Active vocabulary width covered by the workspace.
         rank: Markov bigram embedding rank dimension.
         block_size_v: Vocabulary columns reduced per stage-1 block.
-        block_p: Power-of-two padded block count for stage-2 reduction.
+        block_p: Power-of-two padded block count for per-row reduction and
+            sampling.
     """
 
     markov_embed: torch.Tensor
@@ -101,7 +103,16 @@ def dspark_markov_sample_workspace(
             "dspark_markov_sample_workspace requires max_rows >= 0, vocab_size > 0, "
             f"rank > 0; got {max_rows=} {vocab_size=} {rank=}"
         )
-    num_blocks = (vocab_size + _DSPARK_MARKOV_BLOCK_V - 1) // _DSPARK_MARKOV_BLOCK_V
+    torch_device = torch.device(device)
+    use_cuda_mm = (
+        torch_device.type == "cuda"
+        and torch.version.hip is None
+        and embed_dtype in (torch.bfloat16, torch.float16)
+    )
+    block_size_v = (
+        _DSPARK_MARKOV_CUDA_MM_BLOCK_V if use_cuda_mm else _DSPARK_MARKOV_BLOCK_V
+    )
+    num_blocks = (vocab_size + block_size_v - 1) // block_size_v
     block_p = 1 << (num_blocks - 1).bit_length()
     return DsparkMarkovSampleWorkspace(
         markov_embed=torch.empty((max_rows, rank), dtype=embed_dtype, device=device),
@@ -122,6 +133,6 @@ def dspark_markov_sample_workspace(
         seeds=torch.empty((max_rows,), dtype=torch.int64, device=device),
         vocab_size=vocab_size,
         rank=rank,
-        block_size_v=_DSPARK_MARKOV_BLOCK_V,
+        block_size_v=block_size_v,
         block_p=block_p,
     )
