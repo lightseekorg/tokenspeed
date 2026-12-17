@@ -119,10 +119,14 @@ def test_point_landing_requires_full_one_hot_rows():
     assert torch.equal(
         states.bootstrap_draft_probs(torch.tensor([2], device="cuda"))[0].cpu(), rows
     )
-    for token, value in ((7, 0.5), (9, 0.5), (7, float("nan"))):
+    # Include a normalized stochastic row alongside malformed distributions.
+    for selected, extra in ((0.5, 0), (1, 0.5), (float("nan"), 0), (0.5, 0.5)):
         bad = rows.clone()
-        bad[0, token] = value
+        bad[0, 7], bad[0, 9] = selected, extra
+        states.future_input_map[2].fill_(1234)
         states.write_remote_spec_candidate_ids(2, ids, bad.numpy().tobytes())
+        assert states.future_input_map[1:3].tolist() == [ids, [0, 0, 0]]
+        assert states.draft_sample_ids[1:3].tolist() == [ids[1:], [-2, -2]]
         assert states.spec_candidates_ready[1:3].tolist() == [True, False]
         slots = torch.tensor([1, 2], device="cuda")
         assert states.invalid_draft_rows(

@@ -838,6 +838,9 @@ class RuntimeStates:
                     or np.count_nonzero(row) != 1
                     for row, token in zip(rows, candidate_ids[1:], strict=True)
                 ):
+                    # N-gram preparation reads the window before the invalid
+                    # request is isolated. Never expose the previous occupant.
+                    self.future_input_map[req_pool_idx].zero_()
                     self.draft_sample_ids[req_pool_idx].fill_(-2)
                     self.spec_candidates_ready[req_pool_idx].fill_(False)
                     return

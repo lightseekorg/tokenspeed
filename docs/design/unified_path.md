@@ -194,6 +194,8 @@ same saved request indices. It must never reread indices that the next
 target round can overwrite. Loading the next window checks each candidate
 against its slot and step and consumes the record. A failed row runs on
 the reserved slot and contributes no verification or acceptance statistics.
+If greedy Decode rejects a remote proposal, it clears the entire window
+before n-gram preparation can read tokens left by a previous slot owner.
 
 The result fence covers both the graph tail and output copies, retaining the
 graph and its events until result retirement. The control plane cannot reclaim
@@ -1532,6 +1534,9 @@ For a sampled MTP proposal, the drafter keys Gumbel noise by the committed
 frontier after the round and the draft step. This frontier includes the
 prefill input length or the accepted decode inputs. A prompt completed from
 a cached prefix therefore supplies the same position as a cold prefill.
+The sparse DFlash2 walk rebuilds this position after a slot restore. Its
+proposal table and sampling scalars travel with their respective owners,
+`RuntimeStates` and the sampling backend. The walk's own top-p stays at one.
 Sampled adaptive V4.1 DSpark uses its own CuTe verifier, which keys each draw
 by request, position, and its draft, acceptance, rejection, or bonus namespace.
 Triton uses separate random streams for drafting, acceptance and residual

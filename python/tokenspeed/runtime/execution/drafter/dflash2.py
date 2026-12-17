@@ -60,6 +60,8 @@ class DFlash2(DFlash):
     supports_sparse_draft_q = True
     # Recomputed from each live batch before the walk, including after a restore.
     token_derived_slot_state = ("_walk_positions",)
+    # The selector always uses the full support of its candidate set.
+    constant_slot_state = ("_walk_pools.top_p",)
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
