@@ -30,6 +30,7 @@ import time
 from collections.abc import Callable
 from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
+from typing import NamedTuple
 
 from tokenspeed_kernel.worker_affinity import (
     AFFINITY_SWITCH,
@@ -38,6 +39,14 @@ from tokenspeed_kernel.worker_affinity import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+class WorkerPlacement(NamedTuple):
+    """A device's NUMA-local CPUs and host NUMA node (None when it reports
+    none), as the worker's own device order sees them."""
+
+    cpus: tuple[int, ...]
+    numa_node: int | None
 
 
 def _wait_for_probe(
@@ -59,9 +68,9 @@ def _wait_for_probe(
             continue
 
 
-def _read_masks(
+def _read_placements(
     device_ids: tuple[int, ...], *, stop_requested: Callable[[], bool] | None = None
-) -> dict[int, tuple[int, ...]]:
+) -> dict[int, WorkerPlacement]:
     # A new interpreter sees the same device order as the upcoming exec, even
     # if an embedding launcher initialized CUDA under a different environment.
     try:
@@ -82,15 +91,21 @@ def _read_masks(
                     raise  # Popen.__exit__ reaps the child before propagating.
                 if status:
                     raise subprocess.CalledProcessError(status, command)
-            masks = json.loads(result.read_text())
+            probed = json.loads(result.read_text())
     except InterruptedError:
         raise
     except (OSError, subprocess.SubprocessError) as exc:
         logger.warning(f"CUDA worker affinity probe unavailable: {exc}")
         return {}
-    if not masks:
+    if not probed["cpus"]:
         return {}
-    return {i: tuple(cpus) for i, cpus in zip(device_ids, masks, strict=True) if cpus}
+    return {
+        i: WorkerPlacement(tuple(cpus), node)
+        for i, cpus, node in zip(
+            device_ids, probed["cpus"], probed["nodes"], strict=True
+        )
+        if cpus
+    }
 
 
 def _online_cpus() -> set[int]:
@@ -107,42 +122,64 @@ def _online_cpus() -> set[int]:
         return set()
 
 
-def prepare_nvidia_worker_affinity(
-    device_ids: tuple[int, ...], *, stop_requested: Callable[[], bool] | None = None
-) -> Callable[[int], AbstractContextManager[None]] | None:
-    if not affinity_enabled(AFFINITY_SWITCH):
-        return None
-    # Keep the historical NVIDIA opt-out for a taskset or cpuset restriction.
+def launcher_cpus_unrestricted() -> bool:
+    """Whether this thread may run on every online CPU: no taskset or cpuset
+    restricts the launcher."""
     count = os.cpu_count()
     if count is None or not hasattr(os, "sched_getaffinity"):
-        return None
+        return False
     all_cpus = set(range(count))
     # musl can report the thread's allowed CPU count for _SC_NPROCESSORS_ONLN.
     # A taskset such as 0-1 must not look like an unrestricted two-CPU host.
-    if os.sched_getaffinity(0) != all_cpus or all_cpus != _online_cpus():
+    return os.sched_getaffinity(0) == all_cpus and all_cpus == _online_cpus()
+
+
+def prepare_nvidia_worker_affinity(
+    device_ids: tuple[int, ...], *, stop_requested: Callable[[], bool] | None = None
+) -> Callable[[int], AbstractContextManager[int | None]] | None:
+    if not affinity_enabled(AFFINITY_SWITCH):
         return None
-    masks = _read_masks(device_ids, stop_requested=stop_requested)
-    if not masks:
+    # Keep the historical NVIDIA opt-out for a taskset or cpuset restriction.
+    if not launcher_cpus_unrestricted():
         return None
+    all_cpus = set(range(os.cpu_count()))
+    placements = _read_placements(device_ids, stop_requested=stop_requested)
+    if not placements:
+        return None
+    unknown = [i for i, placement in placements.items() if placement.numa_node is None]
+    if unknown:
+        logger.info(
+            f"GPUs {unknown} report no host NUMA node: their workers start on "
+            "NUMA-local CPUs without a memory bind"
+        )
 
     @contextmanager
     def bind(device_id: int):
-        cpus = masks.get(device_id)
+        # Yields the device's host NUMA node for the spawn's memory policy, or None.
+        placement = placements.get(device_id)
         previous = os.sched_getaffinity(0)
-        if not cpus or previous != all_cpus or not previous.issuperset(cpus):
-            yield
+        if (
+            placement is None
+            or previous != all_cpus
+            or not previous.issuperset(placement.cpus)
+        ):
+            yield None
             return
-        with affinity_for_spawn(cpus):
+        with affinity_for_spawn(placement.cpus):
             logger.info(
-                f"Launching worker for GPU {device_id} on NUMA-local CPUs {cpus}"
+                f"Launching worker for GPU {device_id} on NUMA-local CPUs {placement.cpus}"
             )
-            yield
+            yield placement.numa_node
 
     return bind
 
 
 if __name__ == "__main__":
+    from tokenspeed_kernel.host_memory import host_numa_node
     from tokenspeed_kernel.platform import _detect_cuda_numa_cpu_affinity
 
     device_ids = tuple(map(int, sys.argv[2:]))
-    Path(sys.argv[1]).write_text(json.dumps(_detect_cuda_numa_cpu_affinity(device_ids)))
+    cpus = _detect_cuda_numa_cpu_affinity(device_ids)
+    # One enumeration under the worker's device order: CPUs and node agree.
+    nodes = [host_numa_node(i) if mask else None for i, mask in zip(device_ids, cpus)]
+    Path(sys.argv[1]).write_text(json.dumps({"cpus": cpus, "nodes": nodes}))
