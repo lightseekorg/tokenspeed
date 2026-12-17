@@ -104,7 +104,25 @@ public:
         std::int32_t num_tokens{0};
         std::vector<ListedPage> pages;
     };
+    struct ResolvedPage {
+        std::uint32_t group_id{0};
+        std::int32_t slot{0};
+        CacheTier tier{CacheTier::kDevice};
+        std::int32_t block_id{0};
+        std::uint64_t slot_gen{0};
+    };
+    struct ResolvedListing {
+        std::int32_t num_tokens{0};
+        std::vector<ResolvedPage> pages;
+    };
+    // Both listing helpers trust resolved `locations` hints directly without
+    // re-probing the live index. Precondition: `probe` must come from the
+    // current, unmodified cache state (no intervening eviction, compaction, or
+    // relocation since ProbePromptPrefix).
     PrefixListing ListPrefix(const PrefixProbe& probe) const;
+    // Key-free listing for peer AnswerLookup / Matches when Disk does not extend
+    // the hit: avoids copying thousands of CacheKey values only to discard them.
+    ResolvedListing ListResolvedPages(const PrefixProbe& probe) const;
 
     // The probing steps the L3 storage queries build on (StorageQueries).
     PreparedPrefixKeys ResolvePreparedPrefixKeys(const PromptPrefix& prompt) const;
@@ -129,7 +147,7 @@ public:
     HostSuffixProbe ProbeHostSuffix(const PromptPrefix& prompt, std::span<const std::vector<CacheKey>> group_keys,
                                     std::span<const std::size_t> match_order, std::int32_t above_tokens,
                                     const std::unordered_set<CacheKey, CacheKeyHash>* extra_hits,
-                                    PrefixProbe::Tier device) const;
+                                    PrefixProbe::Tier device, bool assume_remote_hits = false) const;
     // The boundaries a tier may resume at, longest first: the tails published
     // inside each page under its prior that the prompt's own tokens reach and the
     // page boundaries themselves, from the page containing `from_tokens` down to
@@ -167,10 +185,12 @@ private:
                                           std::int32_t floor_tokens, std::int32_t full_tokens, std::int32_t tail_tokens,
                                           std::span<const CacheKey> tail_keys, bool include_page_hits,
                                           GroupBoundaryHits hits,
-                                          const std::unordered_set<CacheKey, CacheKeyHash>* extra_hits) const;
+                                          const std::unordered_set<CacheKey, CacheKeyHash>* extra_hits,
+                                          bool assume_remote_hits = false) const;
     bool stateGroupsAcceptBoundary(std::span<const std::size_t> match_order, std::span<const std::string> prefix_hashes,
                                    std::int32_t full_tokens, std::int32_t tail_tokens, const ContentHash& tail_hash,
-                                   bool allow_host, const std::unordered_set<CacheKey, CacheKeyHash>* extra_hits) const;
+                                   bool allow_host, const std::unordered_set<CacheKey, CacheKeyHash>* extra_hits,
+                                   bool assume_remote_hits = false) const;
     PrefixProbe probePrefixWithOrder(const PromptPrefix& prompt, std::span<const std::size_t> match_order,
                                      bool claim_partial) const;
     // ProbeDecodePrefix's Device history and whole-page Host suffix.
@@ -184,58 +204,87 @@ private:
 template <typename Visit>
 void PrefixProber::ForEachCandidateBoundary(const PromptPrefix& prompt, std::int32_t floor_tokens,
                                             std::int32_t from_tokens, const Visit& visit) const {
+    // When prepared_keys is supplied, pick one non-replayable group once so
+    // page-boundary ContentHashes are read directly without re-parsing hex.
+    const std::vector<CacheKey>* parsed_key_source = nullptr;
+    std::int32_t parsed_key_stride = 1;
+    if (prompt.prepared_keys) {
+        const auto& all_keys = *prompt.prepared_keys;
+        for (std::size_t i = 0; i < all_keys.size(); ++i) {
+            if (!all_keys[i].empty()) {
+                parsed_key_source = &all_keys[i];
+                parsed_key_stride = store_.BlocksPerBoundary(static_cast<std::int32_t>(i));
+                break;
+            }
+        }
+    }
+    const auto page_hash = [&](std::size_t page_idx) -> ContentHash {
+        if (parsed_key_source != nullptr) {
+            const std::size_t key_idx = page_idx * static_cast<std::size_t>(parsed_key_stride);
+            if (key_idx < parsed_key_source->size()) {
+                return (*parsed_key_source)[key_idx].content_hash;
+            }
+        }
+        return ContentHash{prompt.prefix_hashes[page_idx]};
+    };
+    const std::int32_t prompt_tail_page = prompt.tail ? prompt.max_tokens / store_.PrefixGranularity() : -1;
+    std::vector<TailTable::Tail> candidates;
     // The end of the page containing from_tokens can pass INT32_MAX.
     for (std::int32_t page = from_tokens / store_.PrefixGranularity();
          (std::int64_t{page} + 1) * store_.PrefixGranularity() > floor_tokens; --page) {
         const std::int32_t page_tokens = page * store_.PrefixGranularity();
         if (static_cast<std::size_t>(page) <= prompt.prefix_hashes.size() && !prompt.tokens.empty()) {
-            const ContentHash prior =
-                page == 0 ? ContentHash{} : ContentHash{prompt.prefix_hashes[static_cast<std::size_t>(page) - 1]};
+            const ContentHash prior = page == 0 ? ContentHash{} : page_hash(static_cast<std::size_t>(page) - 1);
             const std::span<const TailTable::Tail> published = store_.Boundaries().Tails().Tails(prior);
-            std::vector<TailTable::Tail> candidates(published.begin(), published.end());
-            if (prompt.tail && page == prompt.max_tokens / store_.PrefixGranularity()) {
-                const auto& tail = *prompt.tail;
-                if (std::ranges::none_of(candidates, [&](const auto& candidate) {
-                        return candidate.tail_tokens == tail.tail_tokens && candidate.hash == tail.hash;
-                    })) {
-                    candidates.push_back({.tail_tokens = tail.tail_tokens, .hash = tail.hash});
+            const bool has_prompt_tail = prompt.tail && page == prompt_tail_page;
+            if (!published.empty() || has_prompt_tail || !prompt.shared_prefix_tokens.empty()) {
+                candidates.assign(published.begin(), published.end());
+                if (has_prompt_tail) {
+                    const auto& tail = *prompt.tail;
+                    if (std::ranges::none_of(candidates, [&](const auto& candidate) {
+                            return candidate.tail_tokens == tail.tail_tokens && candidate.hash == tail.hash;
+                        })) {
+                        candidates.push_back({.tail_tokens = tail.tail_tokens, .hash = tail.hash});
+                    }
                 }
-            }
-            for (const auto boundary : prompt.shared_prefix_tokens) {
-                const auto count = boundary - page_tokens;
-                if (count <= 0 || count >= store_.PrefixGranularity() || boundary > from_tokens ||
-                    boundary > prompt.max_tokens || boundary <= floor_tokens ||
-                    static_cast<std::size_t>(boundary) > prompt.tokens.size())
-                    continue;
-                const auto hash = HashPrefixPage(prompt.tokens.subspan(page_tokens, count), prior);
-                if (std::ranges::none_of(candidates, [&](const auto& candidate) {
-                        return candidate.tail_tokens == count && candidate.hash == hash;
-                    }))
-                    candidates.push_back({.tail_tokens = count, .hash = hash});
-            }
-            std::ranges::stable_sort(candidates, std::greater<>{}, &TailTable::Tail::tail_tokens);
-            // The prompt's own hash at a tail length, reused while the
-            // candidates (sorted by length) keep that length.
-            ContentHash hash;
-            std::int32_t hashed_tail_tokens = 0;
-            for (const TailTable::Tail& tail : candidates) {
-                const std::int32_t boundary = page_tokens + tail.tail_tokens;
-                if (boundary % store_.CheckpointGranularity() != 0 || boundary > from_tokens ||
-                    boundary > prompt.max_tokens || boundary <= floor_tokens ||
-                    static_cast<std::size_t>(boundary) > prompt.tokens.size()) {
-                    continue;
+                for (const auto boundary : prompt.shared_prefix_tokens) {
+                    const auto count = boundary - page_tokens;
+                    if (count <= 0 || count >= store_.PrefixGranularity() || boundary > from_tokens ||
+                        boundary > prompt.max_tokens || boundary <= floor_tokens ||
+                        static_cast<std::size_t>(boundary) > prompt.tokens.size())
+                        continue;
+                    const auto hash = HashPrefixPage(prompt.tokens.subspan(page_tokens, count), prior);
+                    if (std::ranges::none_of(candidates, [&](const auto& candidate) {
+                            return candidate.tail_tokens == count && candidate.hash == hash;
+                        }))
+                        candidates.push_back({.tail_tokens = count, .hash = hash});
                 }
-                if (tail.tail_tokens != hashed_tail_tokens) {
-                    hash = HashPrefixPage(prompt.tokens.subspan(static_cast<std::size_t>(page_tokens),
-                                                                static_cast<std::size_t>(tail.tail_tokens)),
-                                          prior);
-                    hashed_tail_tokens = tail.tail_tokens;
+                if (candidates.size() > 1) {
+                    std::ranges::stable_sort(candidates, std::greater<>{}, &TailTable::Tail::tail_tokens);
                 }
-                if (hash != tail.hash) {
-                    continue;  // published by a prompt whose tokens diverge inside the page
-                }
-                if (!visit(page_tokens, tail.tail_tokens, tail.hash)) {
-                    return;
+                // The prompt's own hash at a tail length, reused while the
+                // candidates (sorted by length) keep that length.
+                ContentHash hash;
+                std::int32_t hashed_tail_tokens = 0;
+                for (const TailTable::Tail& tail : candidates) {
+                    const std::int32_t boundary = page_tokens + tail.tail_tokens;
+                    if (boundary % store_.CheckpointGranularity() != 0 || boundary > from_tokens ||
+                        boundary > prompt.max_tokens || boundary <= floor_tokens ||
+                        static_cast<std::size_t>(boundary) > prompt.tokens.size()) {
+                        continue;
+                    }
+                    if (tail.tail_tokens != hashed_tail_tokens) {
+                        hash = HashPrefixPage(prompt.tokens.subspan(static_cast<std::size_t>(page_tokens),
+                                                                    static_cast<std::size_t>(tail.tail_tokens)),
+                                              prior);
+                        hashed_tail_tokens = tail.tail_tokens;
+                    }
+                    if (hash != tail.hash) {
+                        continue;  // published by a prompt whose tokens diverge inside the page
+                    }
+                    if (!visit(page_tokens, tail.tail_tokens, tail.hash)) {
+                        return;
+                    }
                 }
             }
         }

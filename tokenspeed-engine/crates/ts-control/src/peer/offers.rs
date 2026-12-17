@@ -26,8 +26,7 @@ use super::{
         put_pages, Closure, Digest, Disposition, Generation, Key, Message, Offer, MAX_MANIFEST_ROWS,
     },
 };
-use crate::codec::Writer;
-use sha2::{Digest as _, Sha256};
+use crate::codec::Sha256Writer;
 use std::collections::HashMap;
 use std::sync::Arc;
 use ts_scheduler::{
@@ -49,18 +48,28 @@ pub(super) const DONE: u8 = 4;
 pub(super) const FREEZE: u8 = 5;
 
 pub(super) fn manifest(pages: &[PeerPageView]) -> Digest {
-    let mut sorted = pages.to_vec();
-    sorted.sort_by_key(|p| (p.group_id, p.slot));
-    let mut w = Writer::new();
+    let sorted_buf;
+    let ordered: &[PeerPageView] = if pages
+        .windows(2)
+        .all(|w| (w[0].group_id, w[0].slot) <= (w[1].group_id, w[1].slot))
+    {
+        pages
+    } else {
+        let mut v = pages.to_vec();
+        v.sort_by_key(|p| (p.group_id, p.slot));
+        sorted_buf = v;
+        &sorted_buf
+    };
+    let mut w = Sha256Writer::new_sha256();
     w.u8(1);
-    put_pages(&mut w, &sorted);
-    Sha256::digest(w.finish()).into()
+    put_pages(&mut w, ordered);
+    w.finish_sha256()
 }
 pub(super) fn prefix(tokens: &[i32]) -> Digest {
-    let mut w = Writer::new();
+    let mut w = Sha256Writer::new_sha256();
     w.u8(1);
     w.i32s(tokens);
-    Sha256::digest(w.finish()).into()
+    w.finish_sha256()
 }
 
 #[derive(Debug, Copy, Clone, PartialEq)]
@@ -267,7 +276,7 @@ impl Offers {
         if key.holder != *local || *s != layout.semantic || *l != layout.digest {
             return miss();
         }
-        let hash: Digest = Sha256::digest(msg.encode()).into();
+        let hash: Digest = msg.sha256();
         // Expiration may run after this round's messages. Replace only unpinned
         // metadata; a new lookup always gets a fresh holder-issued capability.
         if self
@@ -463,7 +472,7 @@ impl Offers {
             k.clone(),
             Record {
                 offer: o.clone(),
-                query: Sha256::digest(lookup.encode()).into(),
+                query: lookup.sha256(),
                 checkpoint,
                 prefix: *digest,
                 phase: Phase::Soft,
@@ -1187,5 +1196,82 @@ mod verification {
             }
             other => panic!("expected capped offer for 65,537 rows, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn streaming_digests_match_canonical_writer_digests() {
+        use crate::codec::Writer;
+        use sha2::{Digest as _, Sha256};
+        use ts_scheduler::PeerTier;
+
+        // Multi-chunk (>1024 tokens) and odd-length token arrays.
+        for len in [0usize, 1, 7, 1024, 1025, 2503] {
+            let tokens: Vec<i32> = (0..len as i32).map(|i| i * 31 - 17).collect();
+            let mut w = Writer::new();
+            w.u8(1);
+            w.i32s(&tokens);
+            let expected: Digest = Sha256::digest(w.finish()).into();
+            assert_eq!(
+                prefix(&tokens),
+                expected,
+                "prefix digest mismatch for len={len}"
+            );
+        }
+
+        // Sorted and unsorted manifests (>128 rows to cross chunk boundary).
+        let mut sorted = Vec::new();
+        for g in 0..3u32 {
+            for s in 0..60i32 {
+                sorted.push(PeerPageView {
+                    group_id: g,
+                    slot: s,
+                    tier: if s % 3 == 0 {
+                        PeerTier::Device
+                    } else if s % 3 == 1 {
+                        PeerTier::Host
+                    } else {
+                        PeerTier::Disk
+                    },
+                    block_id: s + 10,
+                    slot_gen: if s % 3 == 2 { (s + 1) as u64 } else { 0 },
+                });
+            }
+        }
+        let mut w = Writer::new();
+        w.u8(1);
+        put_pages(&mut w, &sorted);
+        let expected_manifest: Digest = Sha256::digest(w.finish()).into();
+        assert_eq!(manifest(&sorted), expected_manifest);
+
+        let mut shuffled = sorted.clone();
+        shuffled.reverse();
+        assert_eq!(manifest(&shuffled), expected_manifest);
+
+        // Streaming Message::sha256() matches Sha256::digest(msg.encode()) bit-for-bit.
+        let msg = Message::Lookup(
+            Key {
+                reader: Generation {
+                    name: "reader:1".into(),
+                    incarnation: 1,
+                    epoch: 1,
+                },
+                holder: Generation {
+                    name: "holder:2".into(),
+                    incarnation: 2,
+                    epoch: 3,
+                },
+                lease: 9,
+            },
+            [1; 32],
+            [2; 32],
+            [3; 32],
+            super::super::wire::Prompt {
+                prefix_hashes: vec!["a".repeat(64), "b".repeat(64)],
+                tokens: (0..2500).collect(),
+                max_tokens: 2500,
+            },
+        );
+        let expected_lookup: Digest = Sha256::digest(msg.encode()).into();
+        assert_eq!(msg.sha256(), expected_lookup);
     }
 }

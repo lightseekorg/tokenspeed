@@ -39,6 +39,24 @@
 #include "scheduler/scheduler.h"
 
 namespace tokenspeed {
+namespace {
+
+PreparedPrefixKeys ReusablePreparedKeys(const CacheStore& store, const PreparedPrefixKeys& cached,
+                                        std::size_t required_pages) {
+    if (!cached || cached->size() != store.Groups().size()) {
+        return {};
+    }
+    for (const auto i : store.MatchOrder()) {
+        const auto blocks_per_boundary =
+            static_cast<std::size_t>(store.BlocksPerBoundary(static_cast<std::int32_t>(i)));
+        if ((*cached)[i].size() / blocks_per_boundary < required_pages) {
+            return {};
+        }
+    }
+    return cached;
+}
+
+}  // namespace
 
 bool Scheduler::PeerPagesMatch(const cache::PeerLookup& lookup, std::int32_t num_tokens,
                                std::span<const PeerPage> pages) const {
@@ -334,14 +352,22 @@ std::optional<PeerFetchOperation> Scheduler::ReservePeerHost(const PeerLeaseId& 
         const ContentHash prior = hashes.empty() ? ContentHash{} : ContentHash{hashes.back()};
         tail = TailPublication{.tail_tokens = count, .hash = HashPrefixPage(tokens.last(count), prior)};
     }
-    const PromptPrefix prompt{.prefix_hashes = hashes,
-                              .tokens = tokens,
-                              .max_tokens = num_tokens,
-                              .tail = tail,
-                              .shared_prefix_tokens = grant->shared_prefix};
+    PreparedPrefixKeys prepared_keys;
+    if (Request* request = findRequest(grant->lookup.request_id)) {
+        if (const auto* admission = request->AdmissionResourcesPtr(); admission != nullptr) {
+            prepared_keys = ReusablePreparedKeys(coordinator_.Store(), admission->prefix_keys, hashes.size());
+        }
+    }
+    PromptPrefix prompt{.prefix_hashes = hashes,
+                        .tokens = tokens,
+                        .max_tokens = num_tokens,
+                        .tail = tail,
+                        .prepared_keys = prepared_keys,
+                        .shared_prefix_tokens = grant->shared_prefix};
     const auto probe = coordinator_.Prober().ProbePromptPrefix(prompt);
     const auto local = std::max(probe.device.num_common_tokens, probe.host.num_common_tokens);
     if (local >= num_tokens) return std::nullopt;
+    prompt.prepared_keys = probe.group_keys;
     auto started =
         peer_host_landings_->Start(prompt, grant->lookup.request_id, lease, grant->lookup.holder, local, &retry);
     if (!started) return std::nullopt;
@@ -366,17 +392,23 @@ std::optional<PeerHostLandings::Started> Scheduler::reservePeerHost(Request& req
             .tail_tokens = tail_tokens,
             .hash = HashPrefixPage(request.TokenSlice(hit.num_tokens - tail_tokens, tail_tokens), prior)};
     }
-    const PromptPrefix prompt{.prefix_hashes = hashes,
-                              .tokens = request.TokenSlice(0, hit.num_tokens),
-                              .max_tokens = hit.num_tokens,
-                              .tail = tail,
-                              .shared_prefix_tokens = request.SharedPrefixTokens()};
+    PreparedPrefixKeys prepared_keys;
+    if (auto* admission = request.AdmissionResourcesPtr(); admission != nullptr) {
+        prepared_keys = ReusablePreparedKeys(coordinator_.Store(), admission->prefix_keys, hashes.size());
+    }
+    PromptPrefix prompt{.prefix_hashes = hashes,
+                        .tokens = request.TokenSlice(0, hit.num_tokens),
+                        .max_tokens = hit.num_tokens,
+                        .tail = tail,
+                        .prepared_keys = prepared_keys,
+                        .shared_prefix_tokens = request.SharedPrefixTokens()};
     const PrefixProbe probe = coordinator_.Prober().ProbePromptPrefix(prompt);
     const std::int32_t local = std::max(probe.device.num_common_tokens, probe.host.num_common_tokens);
     if (local >= hit.num_tokens) {
         request.peer_local_reason = "local_sufficient";
         return std::nullopt;
     }
+    prompt.prepared_keys = probe.group_keys;
     auto landing = peer_host_landings_->Start(prompt, request.Id(), hit.lease, request.PeerHolder(), local);
     if (!landing) request.peer_local_reason = "local_blocked";
     return landing;
@@ -474,11 +506,18 @@ void Scheduler::preparePeer(Request& request, bool planning_forward) {
     const std::int32_t max_tokens = cacheablePrefixTokens(request);
     const std::span<const std::string> hashes = request.PromptPrefixHashes(max_tokens / grain);
     const std::span<const std::int32_t> tokens = request.TokenSlice(0, max_tokens);
+    auto& cached_keys = submitted->admission.prefix_keys;
+    const PreparedPrefixKeys prepared_keys = ReusablePreparedKeys(coordinator_.Store(), cached_keys, hashes.size());
     const PrefixProbe probe =
         coordinator_.Prober().ProbePromptPrefix({.prefix_hashes = hashes,
                                                  .tokens = tokens,
                                                  .max_tokens = max_tokens,
+                                                 .prepared_keys = prepared_keys,
                                                  .shared_prefix_tokens = request.SharedPrefixTokens()});
+    const auto candidate_prefix_pages = static_cast<std::size_t>(std::max((request.PrefillSize() - 1) / grain, 0));
+    if (!prepared_keys && hashes.size() >= candidate_prefix_pages) {
+        cached_keys = probe.group_keys;
+    }
     const std::int32_t local = std::max(probe.device.num_common_tokens, probe.host.num_common_tokens);
     if (max_tokens - local < limits.min_fetch_tokens) {
         request.peer_local_reason = "local_sufficient";

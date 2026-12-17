@@ -63,16 +63,13 @@ std::optional<PeerHostLandings::Started> PeerHostLandings::Start(const PromptPre
     // The holder answered the boundary whole, so every key it needs stands in
     // as a Host hit: the reservation then gives the keys the Host lacks above
     // the Device's hit blocks, under the same Host-suffix rule as admission.
-    const StorageQuery boundary =
-        coordinator_.Storage().SharedPrefixKeys(prompt, std::numeric_limits<std::size_t>::max());
-    if (boundary.max_tokens != prompt.max_tokens) return std::nullopt;
     const std::vector<std::int64_t> zero(config_.host_rank_count, 0);
     HostLandingBudget budget{config_.max_host_landing_bytes, config_.host_block_bytes, zero, zero, zero};
     for (const auto& [id, landing] : landings_) {
         for (std::size_t rank = 0; rank < landing.bytes_by_rank.size(); ++rank)
             budget.held[rank] += landing.bytes_by_rank[rank];
     }
-    StorageReservation reservation = coordinator_.Storage().ReserveExactStoragePrefix(prompt, boundary.keys, budget);
+    StorageReservation reservation = coordinator_.Storage().ReserveExactRemotePrefix(prompt, budget);
     if (reservation.keys.empty()) {
         if (retry) *retry = budget.retry;
         return std::nullopt;

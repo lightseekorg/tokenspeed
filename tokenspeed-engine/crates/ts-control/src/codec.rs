@@ -25,37 +25,143 @@
 //! it: fixed-width little-endian values, flags as one byte, and sequences
 //! after their length as a `u64`.
 
-/// Builds a payload.
+use sha2::{Digest as _, Sha256};
+
+/// Streaming byte sink backing [`SinkWriter`].
+pub(crate) trait ByteSink {
+    fn push_byte(&mut self, byte: u8);
+    fn push_bytes(&mut self, bytes: &[u8]);
+    fn reserve_bytes(&mut self, _additional: usize) {}
+}
+
+impl ByteSink for Vec<u8> {
+    fn push_byte(&mut self, byte: u8) {
+        self.push(byte);
+    }
+
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        self.extend_from_slice(bytes);
+    }
+
+    fn reserve_bytes(&mut self, additional: usize) {
+        self.reserve(additional);
+    }
+}
+
+/// Zero-heap-allocation buffered SHA-256 sink so digest computation shares the
+/// exact same canonical serialization code as [`Writer`].
+pub(crate) struct Sha256Sink {
+    hasher: Sha256,
+    buf: [u8; 4096],
+    len: usize,
+}
+
+impl Default for Sha256Sink {
+    fn default() -> Self {
+        Self {
+            hasher: Sha256::new(),
+            buf: [0u8; 4096],
+            len: 0,
+        }
+    }
+}
+
+impl Sha256Sink {
+    fn flush(&mut self) {
+        if self.len > 0 {
+            self.hasher.update(&self.buf[..self.len]);
+            self.len = 0;
+        }
+    }
+
+    fn finish(mut self) -> [u8; 32] {
+        self.flush();
+        self.hasher.finalize().into()
+    }
+}
+
+impl ByteSink for Sha256Sink {
+    fn push_byte(&mut self, byte: u8) {
+        if self.len == self.buf.len() {
+            self.flush();
+        }
+        self.buf[self.len] = byte;
+        self.len += 1;
+    }
+
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        if bytes.len() <= self.buf.len() - self.len {
+            self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+            self.len += bytes.len();
+            return;
+        }
+        self.flush();
+        if bytes.len() >= self.buf.len() {
+            self.hasher.update(bytes);
+        } else {
+            self.buf[..bytes.len()].copy_from_slice(bytes);
+            self.len = bytes.len();
+        }
+    }
+}
+
+/// Builds a payload into any [`ByteSink`].
 #[derive(Debug, Default)]
-pub(crate) struct Writer(Vec<u8>);
+pub(crate) struct SinkWriter<S>(S);
+
+/// Builds an in-memory payload.
+pub(crate) type Writer = SinkWriter<Vec<u8>>;
+
+/// Computes the canonical SHA-256 digest without allocating a frame buffer.
+pub(crate) type Sha256Writer = SinkWriter<Sha256Sink>;
 
 impl Writer {
     pub(crate) fn new() -> Self {
         Self::default()
     }
 
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
+        Self(Vec::with_capacity(capacity))
+    }
+
+    pub(crate) fn finish(self) -> Vec<u8> {
+        self.0
+    }
+}
+
+impl Sha256Writer {
+    pub(crate) fn new_sha256() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn finish_sha256(self) -> [u8; 32] {
+        self.0.finish()
+    }
+}
+
+impl<S: ByteSink> SinkWriter<S> {
     pub(crate) fn u8(&mut self, value: u8) {
-        self.0.push(value);
+        self.0.push_byte(value);
     }
 
     pub(crate) fn fixed(&mut self, value: &[u8]) {
-        self.0.extend_from_slice(value);
+        self.0.push_bytes(value);
     }
 
     pub(crate) fn flag(&mut self, value: bool) {
-        self.0.push(u8::from(value));
+        self.0.push_byte(u8::from(value));
     }
 
     pub(crate) fn u32(&mut self, value: u32) {
-        self.0.extend_from_slice(&value.to_le_bytes());
+        self.0.push_bytes(&value.to_le_bytes());
     }
 
     pub(crate) fn u64(&mut self, value: u64) {
-        self.0.extend_from_slice(&value.to_le_bytes());
+        self.0.push_bytes(&value.to_le_bytes());
     }
 
     pub(crate) fn i64(&mut self, value: i64) {
-        self.0.extend_from_slice(&value.to_le_bytes());
+        self.0.push_bytes(&value.to_le_bytes());
     }
 
     /// A sequence's length.
@@ -66,26 +172,31 @@ impl Writer {
     /// Bytes, after their length.
     pub(crate) fn bytes(&mut self, bytes: &[u8]) {
         self.count(bytes.len());
-        self.0.extend_from_slice(bytes);
+        self.0.push_bytes(bytes);
     }
 
     pub(crate) fn i32s(&mut self, values: &[i32]) {
         self.count(values.len());
+        self.0.reserve_bytes(values.len().saturating_mul(4));
         for value in values {
-            self.0.extend_from_slice(&value.to_le_bytes());
+            self.0.push_bytes(&value.to_le_bytes());
         }
     }
 
     pub(crate) fn f64s(&mut self, values: &[f64]) {
         self.count(values.len());
+        self.0.reserve_bytes(values.len().saturating_mul(8));
         for value in values {
-            self.0.extend_from_slice(&value.to_le_bytes());
+            self.0.push_bytes(&value.to_le_bytes());
         }
     }
 
     pub(crate) fn flags(&mut self, values: &[bool]) {
         self.count(values.len());
-        self.0.extend(values.iter().map(|&value| u8::from(value)));
+        self.0.reserve_bytes(values.len());
+        for &value in values {
+            self.0.push_byte(u8::from(value));
+        }
     }
 
     /// `value` behind a presence flag.
@@ -94,10 +205,6 @@ impl Writer {
         if let Some(value) = value {
             write(self, value);
         }
-    }
-
-    pub(crate) fn finish(self) -> Vec<u8> {
-        self.0
     }
 }
 
@@ -202,6 +309,10 @@ impl<'a> Reader<'a> {
         self.0.is_empty()
     }
 
+    pub(crate) fn remaining(&self) -> usize {
+        self.0.len()
+    }
+
     /// `value`, if nothing is left to read.
     pub(crate) fn finish<T>(self, value: T) -> Option<T> {
         self.0.is_empty().then_some(value)
@@ -278,5 +389,35 @@ mod tests {
         out.count(1);
         out.u8(2);
         assert_eq!(Reader::new(&out.finish()).flags(), None);
+    }
+
+    #[test]
+    fn sha256_sink_matches_writer_across_buffer_boundaries() {
+        let cases: &[&[&[u8]]] = &[
+            // Exact 4096-byte fill followed by single byte push_byte flush.
+            &[&[0x11; 4096], &[0x22]],
+            // Partial fill + exact complement to 4096 + single byte.
+            &[&[0x33; 100], &[0x44; 3996], &[0x55]],
+            // Direct passthrough of >= 4096 chunk on empty and non-empty buffer.
+            &[&[0x66; 4096]],
+            &[&[0x77; 17], &[0x88; 4096], &[0x99; 5000], &[0xAA; 13]],
+            // Exact fill then another >= 4096 chunk.
+            &[&[0xAB; 4095], &[0xCD], &[0xEF; 4097]],
+        ];
+        for chunks in cases {
+            let mut w = Writer::new();
+            let mut s = Sha256Writer::new_sha256();
+            for chunk in *chunks {
+                if chunk.len() == 1 {
+                    w.u8(chunk[0]);
+                    s.u8(chunk[0]);
+                } else {
+                    w.fixed(chunk);
+                    s.fixed(chunk);
+                }
+            }
+            let expected: [u8; 32] = Sha256::digest(w.finish()).into();
+            assert_eq!(s.finish_sha256(), expected);
+        }
     }
 }

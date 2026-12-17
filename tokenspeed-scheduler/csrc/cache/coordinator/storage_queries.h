@@ -106,6 +106,10 @@ public:
     // an illegal boundary or a suffix exceeding the absolute limit does not.
     StorageReservation ReserveExactStoragePrefix(const PromptPrefix& prompt, std::span<const CacheKey> hits,
                                                  HostLandingBudget& budget);
+    // Reserve a complete peer landing assuming the remote holder serves every
+    // key of `prompt` up to `prompt.max_tokens` (avoids building SharedPrefixKeys
+    // and inserting them into an intermediate hash set).
+    StorageReservation ReserveExactRemotePrefix(const PromptPrefix& prompt, HostLandingBudget& budget);
     StorageReservation ReserveDiskPrefix(const PromptPrefix& prompt, std::span<const CacheKey> hits,
                                          std::size_t max_blocks);
     // Peer sharing with a Disk tier (docs/rfcs/0006-disk-tier.md): what a
@@ -119,7 +123,7 @@ public:
 private:
     StorageReservation reserveStoragePrefix(const PromptPrefix& prompt, std::span<const CacheKey> hits,
                                             std::size_t max_blocks, HostLandingBudget* budget,
-                                            const BlockPool* source_pool);
+                                            const BlockPool* source_pool, bool assume_remote_hits = false);
     // The complete dependency set selected by a matcher, with each key's
     // absolute logical block index (including holes before an SWA window);
     // floor_tokens is the tier's floor, where a token-spanned group's hits
