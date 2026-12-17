@@ -46,7 +46,11 @@ def _attention_format_signature(**roles: torch.Tensor):
     return format_signature(
         **{
             role: (
-                tensor_format("nvfp4", torch.uint8, scale=NVFP4_BLOCK_SCALE)
+                (
+                    tensor_format("mxfp4", torch.uint8, scale=MXFP8_BLOCK_SCALE)
+                    if tensor.shape[-1] == 68
+                    else tensor_format("nvfp4", torch.uint8, scale=NVFP4_BLOCK_SCALE)
+                )
                 if role == "index_k_cache" and tensor.dtype == torch.uint8
                 else dense_tensor_format(tensor.dtype)
             )
@@ -99,6 +103,29 @@ LSE_LN = math.log2(math.e)
 # ===-----------------------------------------------------------------------===#
 
 
+def msa_store_mxfp4_index(
+    index_k: torch.Tensor, index_k_cache: torch.Tensor, slot_mapping: torch.Tensor
+) -> None:
+    """Write BF16 [tokens,128] keys into packed uint8 [slots,68] MXFP4 cache rows.
+
+    The integer slot vector maps each token to an existing cache row. Each row
+    holds 64 E2M1 payload bytes and four per-32 E8M0 scales. No storage is allocated.
+    """
+    signature = format_signature(
+        index_k=dense_tensor_format(index_k.dtype),
+        index_k_cache=tensor_format(
+            "mxfp4", index_k_cache.dtype, scale=MXFP8_BLOCK_SCALE
+        ),
+    )
+    kernel = select_kernel(
+        "attention",
+        "msa_store_mxfp4_index",
+        signature,
+        traits={"index_head_dim": index_k.shape[-1]},
+    )
+    kernel(index_k, index_k_cache, slot_mapping)
+
+
 def msa_decode_scores(
     index_q: torch.Tensor,
     index_k_cache: torch.Tensor,
@@ -116,8 +143,9 @@ def msa_decode_scores(
     """Score packed MSA index pages into caller-owned FP32 storage.
 
     ``index_q`` contains BF16 [requests * query_width, heads, 128] rows.
-    ``index_k_cache`` contains uint8 [pages, 128, 72] NVFP4 rows, with
-    payload bytes followed by inline E4M3 scales. ``block_table`` maps
+    ``index_k_cache`` contains uint8 [pages, 128, 72] NVFP4 rows or
+    [pages, 128, 68] MXFP4 rows. Payload bytes precede per-16 E4M3 scales
+    for NVFP4 or per-32 E8M0 scales for MXFP4. ``block_table`` maps
     each request's logical blocks to physical pages; ``seq_lens`` holds
     the visible token counts including this step's queries.
 
@@ -211,7 +239,8 @@ def msa_decode_with_kvcache(
         v_cache: Paged value cache with the same shape as ``k_cache``.
         index_k_cache: Per-layer index-key cache shaped ``[slots, index_dim]``
             for dense keys or uint8 ``[slots, index_dim * 9 // 16]`` for
-            packed NVFP4 keys and their inline E4M3 scales.
+            packed NVFP4 keys and their inline E4M3 scales, or uint8
+            ``[slots, index_dim * 17 // 32]`` MXFP4 with inline E8M0 scales.
         slot_mapping: Cache slot for each current token.
         page_table: Logical-to-physical page table.
         cache_seqlens: Visible sequence lengths after the current tokens.
@@ -357,7 +386,8 @@ def msa_extend_with_kvcache(
         v_cache: Paged value cache with the same shape as ``k_cache``.
         index_k_cache: Per-layer index-key cache shaped ``[slots, index_dim]``
             for dense keys or uint8 ``[slots, index_dim * 9 // 16]`` for
-            packed NVFP4 keys and their inline E4M3 scales.
+            packed NVFP4 keys and their inline E4M3 scales, or uint8
+            ``[slots, index_dim * 17 // 32]`` MXFP4 with inline E8M0 scales.
         slot_mapping: Cache slot for each current token.
         page_table: Logical-to-physical page table.
         cache_seqlens: Visible sequence lengths after the current tokens.

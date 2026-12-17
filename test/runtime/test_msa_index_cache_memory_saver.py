@@ -36,10 +36,11 @@ register_cuda_ci(
 )
 
 
-def _check_release_resume():
+def _check_release_resume(cache_format):
     from test.runtime.models.test_minimax_m3 import _msa_model_config, _msa_server_args
 
     from tokenspeed_kernel.numerics.torch.kvcache import torch_quantize_fp4_kv
+    from tokenspeed_kernel.ops.attention.msa import msa_store_mxfp4_index
     from tokenspeed_kernel.ops.attention.msa._triton.indexer import (
         _store_index_k_kernel,
     )
@@ -56,7 +57,7 @@ def _check_release_resume():
     model = _msa_model_config()
     args = _msa_server_args(
         attention_backend="triton",
-        msa_index_cache_dtype="nvfp4",
+        msa_index_cache_dtype=cache_format,
         kv_cache_dtype="bfloat16",
         kv_offload_config=None,
         max_total_tokens=256,
@@ -89,25 +90,28 @@ def _check_release_resume():
     address = cache.data_ptr()
     for rows in (1, 17, 65):
         keys.normal_()
-        _store_index_k_kernel[(rows,)](
-            keys,
-            cache,
-            slots,
-            keys.stride(0),
-            keys.stride(1),
-            cache.stride(0),
-            cache.stride(1),
-            head_dim=128,
-            BLOCK_D=128,
-            ENABLE_PDL=False,
-            FP4=True,
-            num_warps=4,
-        )
-        packed, scales = torch_quantize_fp4_kv(keys[:rows].cpu())
-        expected = torch.cat((packed, scales), dim=-1)
-        torch.testing.assert_close(
-            cache[128 : 128 + rows].cpu(), expected, rtol=0, atol=0
-        )
+        if cache_format == "mxfp4":
+            msa_store_mxfp4_index(keys[:rows], cache, slots[:rows])
+        else:
+            _store_index_k_kernel[(rows,)](
+                keys,
+                cache,
+                slots,
+                keys.stride(0),
+                keys.stride(1),
+                cache.stride(0),
+                cache.stride(1),
+                head_dim=128,
+                BLOCK_D=128,
+                ENABLE_PDL=False,
+                FP4=True,
+                num_warps=4,
+            )
+            packed, scales = torch_quantize_fp4_kv(keys[:rows].cpu())
+            expected = torch.cat((packed, scales), dim=-1)
+            torch.testing.assert_close(
+                cache[128 : 128 + rows].cpu(), expected, rtol=0, atol=0
+            )
         snapshot = cache.cpu()
         torch.cuda.synchronize()
         gc.collect()
@@ -126,16 +130,24 @@ def _check_release_resume():
         torch.testing.assert_close(cache.cpu(), snapshot, rtol=0, atol=0)
 
 
-def test_msa_index_cache_release_resume():
+@pytest.mark.parametrize("cache_format", ["nvfp4", "mxfp4"])
+def test_msa_index_cache_release_resume(cache_format):
     if not torch.cuda.is_available():
         pytest.skip("requires a GPU and memory-saver hooks")
+    if cache_format == "mxfp4":
+        from tokenspeed_kernel.platform import current_platform
+
+        if not current_platform().is_amd or not torch.cuda.get_device_properties(
+            0
+        ).gcnArchName.startswith("gfx950"):
+            pytest.skip("MXFP4 MSA index storage currently requires gfx950")
     memory_saver = pytest.importorskip("torch_memory_saver")
     with memory_saver.configure_subprocess():
         subprocess.run(
             [
                 sys.executable,
                 "-c",
-                "from test.runtime.test_msa_index_cache_memory_saver import _check_release_resume; _check_release_resume()",
+                f"from test.runtime.test_msa_index_cache_memory_saver import _check_release_resume; _check_release_resume({cache_format!r})",
             ],
             cwd=Path(__file__).resolve().parents[2],
             check=True,

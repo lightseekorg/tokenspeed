@@ -5243,3 +5243,19 @@ The caller initializes FP32 score storage to -inf before each step. Runtime
 sequence lengths determine work inside a fixed partition grid; the kernel
 allocates no cache or workspace and retains no device tensors. Page, request,
 and score offsets use 64-bit arithmetic before multiplication.
+
+### Native MiniMax MXFP4 index scoring
+
+`msa/mxfp4.py` implements registered gfx950 providers for slot-scatter
+storage and FP8-query/FP4-key decode scoring. Each 128-channel index row
+contains 64 E2M1 payload bytes and four E8M0 scales, one per 32 channels.
+Keys are quantized once when written. Queries are quantized to MXFP8 in
+registers and reused across the key blocks assigned to each program.
+Native scaled MFMA accumulates FP32 scores while preserving per-query
+causality and forced-block semantics.
+
+All cache and score storage is caller owned. Runtime lengths stay on the
+GPU; there is no new persistent workspace. Prefill reads the same E8M0
+scale bytes through the portable BF16 scorer. Full serving accuracy and
+throughput remain to be qualified; kernel timings do not establish model
+accuracy or end-to-end speedup.

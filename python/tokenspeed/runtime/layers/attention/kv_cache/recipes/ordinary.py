@@ -511,11 +511,16 @@ def index_k_field(config, rows: int, layer_id: int) -> CacheFieldSpec:
     from tokenspeed.runtime.layers.attention.configs.msa import MSAConfig
 
     spec = config.component(SoftmaxAttnConfig)
-    if isinstance(spec, MSAConfig) and spec.index_cache_dtype == "nvfp4":
+    if isinstance(spec, MSAConfig) and spec.index_cache_dtype in ("nvfp4", "mxfp4"):
         return CacheFieldSpec(
             f"layer.{layer_id}.index_k",
             f"layer.{layer_id}.index_k",
-            (rows, spec.index_head_dim // 2 + spec.index_head_dim // 16),
+            (
+                rows,
+                spec.index_head_dim // 2
+                + spec.index_head_dim
+                // (16 if spec.index_cache_dtype == "nvfp4" else 32),
+            ),
             "uint8",
         )
     if isinstance(spec, DSAConfig):

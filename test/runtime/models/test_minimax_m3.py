@@ -735,7 +735,7 @@ def test_minimax_m3_dspark_draft_layout_and_checkpoint_names() -> None:
     torch.testing.assert_close(model.norm.weight, final_norm, atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("index_cache_dtype", [None, "bfloat16", "nvfp4"])
+@pytest.mark.parametrize("index_cache_dtype", [None, "bfloat16", "nvfp4", "mxfp4"])
 def test_msa_index_cache_config_and_byte_budget(index_cache_dtype):
     from tokenspeed.runtime.layers.attention.configs.msa import MSAConfig
     from tokenspeed.runtime.layers.attention.kv_cache.recipes.ordinary import (
@@ -750,12 +750,15 @@ def test_msa_index_cache_config_and_byte_budget(index_cache_dtype):
     field = index_k_field(config, 128, min(spec.sparse_layer_ids))
     baseline = MSAConfig.generate(_msa_server_args(), model)
     baseline_spec = baseline.component(MSAConfig)
-    if index_cache_dtype == "nvfp4":
+    if index_cache_dtype in ("nvfp4", "mxfp4"):
+        row_bytes = 72 if index_cache_dtype == "nvfp4" else 68
         assert field.dtype == "uint8"
-        assert field.shape == (128, 72)
+        assert field.shape == (128, row_bytes)
         layers = len(spec.compute_layer_types)
         dense_index_bytes = (256 * len(spec.sparse_layer_ids) + layers - 1) // layers
-        packed_index_bytes = (72 * len(spec.sparse_layer_ids) + layers - 1) // layers
+        packed_index_bytes = (
+            row_bytes * len(spec.sparse_layer_ids) + layers - 1
+        ) // layers
         assert (
             spec.cache_cell_size(config)
             == baseline_spec.cache_cell_size(baseline)
@@ -768,7 +771,8 @@ def test_msa_index_cache_config_and_byte_budget(index_cache_dtype):
         assert spec.cache_cell_size(config) == baseline_spec.cache_cell_size(baseline)
 
 
-def test_msa_index_cache_rejects_invalid_or_bitwise_precision():
+@pytest.mark.parametrize("cache_format", ["nvfp4", "mxfp4"])
+def test_msa_index_cache_rejects_invalid_or_bitwise_precision(cache_format):
     from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
     from tokenspeed.runtime.layers.attention.configs.msa import MSAConfig
 
@@ -778,7 +782,7 @@ def test_msa_index_cache_rejects_invalid_or_bitwise_precision():
     for numerics in BITWISE_ENVELOPES:
         with pytest.raises(ValueError, match="bitwise"):
             MSAConfig.generate(
-                _msa_server_args(msa_index_cache_dtype="nvfp4", numerics=numerics),
+                _msa_server_args(msa_index_cache_dtype=cache_format, numerics=numerics),
                 model,
             )
 

@@ -51,3 +51,25 @@ The fixed grid partitions each request's visible blocks across 256 programs.
 Live sequence lengths stay on the GPU, and all scratch/output storage remains
 caller-owned. Prefill retains the portable scorer. The kernel registry also
 provides the portable decode scorer for explicit comparisons.
+
+## Experimental MXFP4 index cache
+
+`--msa-index-cache-dtype mxfp4` allocates 68-byte rows: 64 E2M1 payload
+bytes and four E8M0 scales, one scale per 32 channels. The cache recipe owns
+these rows, including prefix reuse and release/resume; no private page pool or
+persistent workspace is added. The 128-channel format is explicit and differs
+from NVFP4's per-16 E4M3 scaling. Bitwise numerics reject both packed formats.
+
+On gfx950, a registered Gluon slot-scatter kernel quantizes the normalized,
+rotated BF16 index keys. Each per-32 maximum chooses a power-of-two scale
+using the rounded exponent of that maximum; E2M1 conversion uses round to
+nearest with ties to even. The registered decoder converts each query to
+per-32 MXFP8 in registers, then uses native FP4-key/FP8-query scaled MFMA
+with FP32 accumulation. The portable prefill scorer reads the same E8M0
+cache rows and retains BF16 query/key arithmetic. Page/block ownership,
+causality, forced blocks and Top-K stay in the existing indexer path.
+
+Kernel experiments show a speed benefit, but this format is experimental:
+full-model accuracy and serving throughput must be qualified before making
+model-level performance claims. Serving selects FP8 queries; FP4-query
+experiments are outside this implementation.

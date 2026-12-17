@@ -6909,10 +6909,11 @@ class ServerArgs:
         )
         parser.add_argument(
             "--msa-index-cache-dtype",
-            choices=["bfloat16", "nvfp4"],
+            choices=["bfloat16", "nvfp4", "mxfp4"],
             default=ServerArgs.msa_index_cache_dtype,
             help="MiniMax index-key cache storage. NVFP4 uses packed E2M1 values "
-            "and one E4M3 scale per 16 channels; index queries stay BF16.",
+            "and one E4M3 scale per 16 channels. MXFP4 uses one E8M0 scale "
+            "per 32 channels with FP8 query scoring on gfx950.",
         )
         parser.add_argument(
             "--indexer-logits-dtype",

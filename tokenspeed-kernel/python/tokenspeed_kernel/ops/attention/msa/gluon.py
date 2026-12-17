@@ -24,6 +24,7 @@ import torch
 from tokenspeed_kernel.platform import ArchVersion, CapabilityRequirement
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import (
+    MXFP8_BLOCK_SCALE,
     NVFP4_BLOCK_SCALE,
     dense_tensor_format,
     format_signature,
@@ -74,6 +75,90 @@ def gluon_msa_nvfp4_decode_scores_gfx950(
     # A fixed grid keeps graph capture independent of live context lengths.
     # 256 splits is the measured setting for the long-context verify workload.
     launch_gluon_msa_nvfp4_decode_scores_gfx950(
+        index_q,
+        index_k_cache,
+        scores,
+        block_table,
+        seq_lens,
+        decode_query_len=decode_query_len,
+        scale=scale,
+        init_blocks=init_blocks,
+        local_blocks=local_blocks,
+        chunks=256,
+    )
+
+
+@register_kernel(
+    "attention",
+    "msa_store_mxfp4_index",
+    name="gluon_msa_mxfp4_store_gfx950",
+    solution="gluon",
+    capability=CapabilityRequirement(
+        vendors=frozenset({"amd"}),
+        min_arch_version=ArchVersion(9, 5),
+        max_arch_version=ArchVersion(9, 5),
+    ),
+    signatures=frozenset(
+        {
+            format_signature(
+                index_k=dense_tensor_format(torch.bfloat16),
+                index_k_cache=tensor_format(
+                    "mxfp4", torch.uint8, scale=MXFP8_BLOCK_SCALE
+                ),
+            )
+        }
+    ),
+    traits={"index_head_dim": frozenset({128})},
+    priority=Priority.SPECIALIZED,
+)
+def gluon_msa_mxfp4_store_gfx950(index_k, index_k_cache, slot_mapping):
+    from tokenspeed_kernel_amd.ops.gfx950.attention.msa.mxfp4 import (
+        launch_gluon_msa_mxfp4_store_gfx950,
+    )
+
+    launch_gluon_msa_mxfp4_store_gfx950(index_k, index_k_cache, slot_mapping)
+
+
+@register_kernel(
+    "attention",
+    "msa_decode_scores",
+    name="gluon_msa_mxfp4_decode_scores_gfx950",
+    solution="gluon",
+    capability=CapabilityRequirement(
+        vendors=frozenset({"amd"}),
+        min_arch_version=ArchVersion(9, 5),
+        max_arch_version=ArchVersion(9, 5),
+    ),
+    signatures=frozenset(
+        {
+            format_signature(
+                index_q=dense_tensor_format(torch.bfloat16),
+                index_k_cache=tensor_format(
+                    "mxfp4", torch.uint8, scale=MXFP8_BLOCK_SCALE
+                ),
+            )
+        }
+    ),
+    traits={"index_head_dim": frozenset({128})},
+    priority=Priority.SPECIALIZED,
+)
+def gluon_msa_mxfp4_decode_scores_gfx950(
+    index_q,
+    index_k_cache,
+    scores,
+    block_table,
+    seq_lens,
+    *,
+    decode_query_len,
+    scale,
+    init_blocks,
+    local_blocks,
+):
+    from tokenspeed_kernel_amd.ops.gfx950.attention.msa.mxfp4 import (
+        launch_gluon_msa_mxfp4_decode_scores_gfx950,
+    )
+
+    launch_gluon_msa_mxfp4_decode_scores_gfx950(
         index_q,
         index_k_cache,
         scores,

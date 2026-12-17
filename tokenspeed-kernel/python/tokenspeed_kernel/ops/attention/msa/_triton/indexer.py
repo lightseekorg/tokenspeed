@@ -53,14 +53,23 @@ else:
 
 @triton.jit
 def _load_index_key(
-    base, channels, stride_d, HEAD_DIM: tl.constexpr, FP4: tl.constexpr
+    base,
+    channels,
+    stride_d,
+    HEAD_DIM: tl.constexpr,
+    FP4: tl.constexpr,
+    MXFP4: tl.constexpr,
 ):
     if FP4:
         packed = tl.load(base + channels // 2)
         code = (packed >> ((channels % 2) * 4)) & 15
-        sf = tl.load(base + HEAD_DIM // 2 + channels // 16).to(
-            tl.float8e4nv, bitcast=True
-        )
+        if MXFP4:
+            exponent = tl.load(base + HEAD_DIM // 2 + channels // 32).to(tl.int32)
+            sf = tl.exp2((exponent - 127).to(tl.float32))
+        else:
+            sf = tl.load(base + HEAD_DIM // 2 + channels // 16).to(
+                tl.float8e4nv, bitcast=True
+            )
         return _e2m1_decode(code) * sf.to(tl.float32)
     else:
         return tl.load(base + channels * stride_d)
@@ -133,6 +142,7 @@ def _prefill_block_score_kernel(
     stride_bt_b,
     head_dim: tl.constexpr,
     FP4: tl.constexpr,
+    MXFP4: tl.constexpr,
     BLOCK_Q: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ):
@@ -182,6 +192,7 @@ def _prefill_block_score_kernel(
             stride_k_d,
             head_dim,
             FP4,
+            MXFP4,
         ).to(query.dtype)
         logits = tl.dot(query, key, out_dtype=tl.float32) * scale
         logits = tl.where(
@@ -279,6 +290,7 @@ def _decode_block_score_kernel(
             stride_k_d,
             head_dim,
             FP4,
+            False,
         ).to(query.dtype)
         logits = tl.dot(key, query, out_dtype=tl.float32) * scale
         logits = tl.where(
@@ -321,14 +333,14 @@ def _validate_inputs(
             "index_k must be [tokens, dim] matching index_q, got "
             f"index_q={tuple(index_q.shape)}, index_k={tuple(index_k.shape)}"
         )
-    row_width = (
-        index_q.shape[2] // 2 + index_q.shape[2] // 16
+    row_widths = (
+        (index_q.shape[2] * 9 // 16, index_q.shape[2] * 17 // 32)
         if index_k_cache.dtype == torch.uint8
-        else index_q.shape[2]
+        else (index_q.shape[2],)
     )
-    if index_k_cache.dim() != 2 or index_k_cache.shape[1] != row_width:
+    if index_k_cache.dim() != 2 or index_k_cache.shape[1] not in row_widths:
         raise ValueError(
-            "index_k_cache must contain dense keys or packed NVFP4 keys and scales, got "
+            "index_k_cache must contain dense keys or packed NVFP4/MXFP4 keys and scales, got "
             f"{tuple(index_k_cache.shape)}"
         )
     if slot_mapping.numel() != index_q.shape[0]:
@@ -376,7 +388,8 @@ def minimax_indexer(
         index_k: Normalized and rotary-embedded shared index keys shaped
             ``[tokens, 128]``.
         index_k_cache: Dense side cache ``[slots, 128]`` or uint8 NVFP4 rows
-            ``[slots, 72]`` (64 E2M1 payload bytes followed by 8 E4M3 scales).
+            ``[slots, 72]`` (64 E2M1 payload bytes followed by 8 E4M3 scales),
+            or MXFP4 ``[slots, 68]`` with four per-32 E8M0 scales.
         slot_mapping: Cache slot for every input token.
         block_table: Logical-to-physical page table shaped ``[requests, pages]``.
         seq_lens: Total sequence length for each request after this step.
@@ -426,7 +439,7 @@ def minimax_indexer(
         raise TypeError("MiniMax Triton indexer requires BF16 or FP8 E4M3 index keys")
     if index_k_cache.dtype not in (torch.bfloat16, torch.float8_e4m3fn, torch.uint8):
         raise TypeError(
-            "MiniMax Triton indexer requires a BF16, FP8 E4M3 or packed NVFP4 index cache"
+            "MiniMax Triton indexer requires a BF16, FP8 E4M3 or packed FP4 index cache"
         )
     if index_k_cache.shape[0] % SPARSE_BLOCK_SIZE:
         raise ValueError("index_k_cache slot count must be divisible by 128")
@@ -441,27 +454,31 @@ def minimax_indexer(
 
     fp4 = index_k_cache.dtype == torch.uint8
     if fp4 and index_k_cache.stride(1) != 1:
-        raise ValueError(
-            "Packed NVFP4 index rows require contiguous payload and scales"
-        )
+        raise ValueError("Packed FP4 index rows require contiguous payload and scales")
+    mxfp4 = fp4 and index_k_cache.shape[1] == head_dim * 17 // 32
     block_d = triton.next_power_of_2(head_dim)
     use_pdl = bool(enable_pdl and _is_nvidia)
     pdl_kwargs = {"launch_pdl": True} if use_pdl else {}
-    _store_index_k_kernel[(tokens,)](
-        index_k,
-        index_k_cache,
-        slot_mapping,
-        index_k.stride(0),
-        index_k.stride(1),
-        index_k_cache.stride(0),
-        index_k_cache.stride(1),
-        head_dim=head_dim,
-        BLOCK_D=block_d,
-        ENABLE_PDL=use_pdl,
-        FP4=fp4,
-        num_warps=4,
-        **pdl_kwargs,
-    )
+    if mxfp4:
+        from tokenspeed_kernel.ops.attention.msa import msa_store_mxfp4_index
+
+        msa_store_mxfp4_index(index_k, index_k_cache, slot_mapping)
+    else:
+        _store_index_k_kernel[(tokens,)](
+            index_k,
+            index_k_cache,
+            slot_mapping,
+            index_k.stride(0),
+            index_k.stride(1),
+            index_k_cache.stride(0),
+            index_k_cache.stride(1),
+            head_dim=head_dim,
+            BLOCK_D=block_d,
+            ENABLE_PDL=use_pdl,
+            FP4=fp4,
+            num_warps=4,
+            **pdl_kwargs,
+        )
 
     max_blocks = block_table.shape[1] if max_blocks is None else int(max_blocks)
     if not 0 < max_blocks <= block_table.shape[1]:
@@ -623,6 +640,7 @@ def minimax_indexer(
             stride_bt_b=block_table.stride(0),
             head_dim=head_dim,
             FP4=fp4,
+            MXFP4=mxfp4,
             BLOCK_Q=block_q,
             BLOCK_K=SPARSE_BLOCK_SIZE,
             num_warps=8,
