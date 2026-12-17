@@ -1497,7 +1497,7 @@ class HostDataPlane:
         indices)`` with the other ranks' row shards, the requests in
         admission order and their items in index order, before any forward of
         theirs."""
-        self._device.settle()
+        self._device.settle_for_epd_rebuild()
         self._epd.rebuild(
             [(self._epd_items(rid, "rebuild"), indices) for rid, indices in requests]
         )
