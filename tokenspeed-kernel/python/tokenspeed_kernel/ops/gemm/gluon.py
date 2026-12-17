@@ -1021,10 +1021,10 @@ if platform.is_amd:
         weight_scale: torch.Tensor,
         out: torch.Tensor,
     ) -> torch.Tensor:
-        """``out = (x @ weight.T) * weight_scale`` with an E4M3 weight read once
-        and one FP32 scale per weight row; 8-32 rows measured 1.1-1.5x faster
-        than the BF16 GEMVs on 8192-hidden decode shapes (MI355X). Shapes with
-        wide tiles also take 33-128 rows in one launch."""
+        """``out = (x @ weight.T) * weight_scale`` with an E4M3 weight and one
+        FP32 scale per weight row; 8-32 rows measured 1.1-1.5x faster than the
+        BF16 GEMVs on 8192-hidden decode shapes (MI355X). Wide tiles also
+        serve 33-128 rows in one launch when each tile fits the buffer offsets."""
         if is_warming_up() and _has_wide_gemv_a16w8(*weight.shape):
             # Every row bucket through 128 rows, so no row count compiles in a
             # graph capture or while serving. Warming allocates a dummy weight

@@ -574,6 +574,10 @@ output's MFMA chain is fixed by the constexprs alone.
   shards (MI355X, cold weights); larger calls run as 32-row chunks, except
   that the shapes in `_A16W8_WIDE_TILES` take one launch through 128 rows
   (kernel warmup compiles each of their row buckets).
+- A row tile's input and output must each span less than 2 GiB from the
+  program's base for the raw-buffer instructions. If a row stride takes
+  even one tile past that limit, the launcher splits the rows across
+  launches with fresh base pointers and keeps the same MFMA tile.
 - `gemm.mm` also selects it, as `gluon_mm_fp8_channel_gemv_gfx950`, for the
   16-bit rows of an online-quantized per-channel FP8 call
   (`mm(x, w.t(), B_scales=s, quant="fp8")`, a W8A8 linear's decode rows) at

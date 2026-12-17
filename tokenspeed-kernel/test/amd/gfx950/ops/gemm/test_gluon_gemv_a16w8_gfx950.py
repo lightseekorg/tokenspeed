@@ -134,6 +134,36 @@ def test_gemv_honors_activation_and_output_row_strides(m, n, k):
     assert torch.count_nonzero(out_rows[:, n:]) == 0
 
 
+@pytest.mark.parametrize(
+    "m,n,stride,launches",
+    [
+        (65, 16384, 2**25, 3),  # Row 64 is 4 GiB from row zero.
+        (65, 5120, 2**25, 1),  # Each 32-row tile fits from its own base.
+        (17, 16384, 2**27, 3),  # Even a 32-row chunk would wrap.
+        (2, 16384, 2**30 - 16384, 2),  # The last column reaches the 2 GiB bound.
+        (2, 16384, 2**31, 2),  # The stride itself does not fit in int32.
+    ],
+)
+def test_fp8_weight_gemv_rebases_far_rows(m, n, stride, launches):
+    # Only the live columns of these large views are touched.
+    k = 5120
+    x = torch.zeros(m, k, device="cuda", dtype=torch.bfloat16)
+    x[:, 0] = torch.arange(1, m + 1, device="cuda")
+    q = torch.ones(n, k, device="cuda", dtype=torch.float8_e4m3fn)
+    scale = torch.ones(n, device="cuda", dtype=torch.float32)
+    expected = x[:, :1].expand(m, n)
+    far = torch.empty_strided((m, n), (stride, 1), device=x.device, dtype=x.dtype)
+    far.fill_(float("nan"))
+    assert _gemv_launches(lambda: mv_fp8_weight(x, q, scale, out=far)) == launches
+    assert torch.equal(far, expected)
+
+    # The direct launcher also accepts strided activations.
+    far[:, :k].copy_(x)
+    out = x.new_empty(m, n)
+    launch_gluon_gemv_a16w8_gfx950(far[:, :k], q, scale, out)
+    assert torch.equal(out, expected)
+
+
 def test_gemv_rows_are_independent_within_a_row_bucket():
     # The summation order depends only on the row bucket's constexprs, so a
     # row's bits do not depend on how many other rows share the launch.

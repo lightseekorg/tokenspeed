@@ -567,7 +567,10 @@ def _mfma_tile(
     a_m = gl.arange(0, BLOCK_M, gl.SliceLayout(0, gl.SliceLayout(2, a_l)))
     a_k = gl.arange(0, BLOCK_K, gl.SliceLayout(0, gl.SliceLayout(1, a_l)))
     ak = a_s[:, None, None] * BLOCK_K + a_k[None, None, :]
-    a_offs = a_m[None, :, None] * stride_xm + ak
+    # A rebased FP8 launch bounds only live rows. Masked lanes still
+    # compute their offsets, so keep their stride products in range too.
+    a_row = gl.where(a_m < M, a_m, 0) if W_FP8 else a_m
+    a_offs = a_row[None, :, None] * stride_xm + ak
     a_mask = (a_m < M)[None, :, None] & (ak < K)
     a = cdna4.buffer_load(x_ptr, a_offs, mask=a_mask)
     acc = gl.zeros((KS, BLOCK_M, BLOCK_N), gl.float32, mfma)
@@ -598,10 +601,11 @@ def _mfma_tile(
     if W_FP8:
         scale = cdna4.buffer_load(s_ptr, col, mask=col_ok, other=0.0)
         out = out * scale[None, :]
+    o_row = gl.where(o_m < M, o_m, 0) if W_FP8 else o_m
     cdna4.buffer_store(
         out.to(y_ptr.dtype.element_ty),
         y_ptr,
-        o_m[:, None] * stride_ym + col[None, :],
+        o_row[:, None] * stride_ym + col[None, :],
         mask=(o_m < M)[:, None] & col_ok[None, :],
     )
 
@@ -1383,26 +1387,45 @@ def launch_gluon_gemv_a16w8_gfx950(
         raise ValueError(f"FP8-weight GEMV does not support M={m}, N={n}, K={k}")
     cus = torch.cuda.get_device_properties(x.device).multi_processor_count
     rows, block_m, block_n, block_k, num_warps = _a16w8_config(m, n, k, cus)
+    # Raw-buffer accesses must span less than 2 GiB from each program's
+    # base. Row tiles already rebase in the kernel. If even one tile spans
+    # too far, rebase between launches without changing its reduction order.
+    limit = (2**31 - 1) // x.element_size()
+    if max(k, n) > limit:
+        raise ValueError("FP8-weight GEMV needs input and output rows below 2 GiB")
+    stride_xm, stride_ym = x.stride(0), out.stride(0)
+    buffer_rows = 1 + min(
+        (limit - k) // max(stride_xm, 1), (limit - n) // max(stride_ym, 1)
+    )
+    launch_rows = m if buffer_rows >= block_m else min(m, buffer_rows)
+    # A stride beyond the buffer permits only one live row. Its unused
+    # stride may not even fit the kernel's int32 offset arithmetic.
+    if stride_xm > limit:
+        stride_xm = k
+    if stride_ym > limit:
+        stride_ym = n
     grid = (triton.cdiv(n, rows),)
     if m > block_m:
-        grid = (triton.cdiv(m, block_m), *grid)
-    gluon_gemv_a16w8_gfx950[grid](
-        x,
-        weight,
-        weight_scale,
-        out,
-        m,
-        n,
-        rows,
-        x.stride(0),
-        out.stride(0),
-        K=k,
-        BLOCK_M=block_m,
-        BLOCK_N=block_n,
-        BLOCK_K=block_k,
-        TILED_M=m > block_m,
-        num_warps=num_warps,
-    )
+        grid = (triton.cdiv(launch_rows, block_m), *grid)
+    for start in range(0, m, launch_rows):
+        count = min(m - start, launch_rows)
+        gluon_gemv_a16w8_gfx950[grid](
+            x[start:] if start else x,
+            weight,
+            weight_scale,
+            out[start:] if start else out,
+            count,
+            n,
+            rows,
+            stride_xm,
+            stride_ym,
+            K=k,
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            BLOCK_K=block_k,
+            TILED_M=m > block_m,
+            num_warps=num_warps,
+        )
     return out
 
 

@@ -2703,8 +2703,7 @@ def mv_weight_split(weight: torch.Tensor) -> torch.Tensor | None:
     return split_fp32_weight_bf16x3(weight)
 
 
-# Rows one weight-only FP8 GEMV launch takes; larger calls run in chunks
-# unless a kernel with the wide_rows feature admits them in its shape filter.
+# Default chunk size for kernels without the wide_rows feature.
 MV_FP8_WEIGHT_MAX_M = 32
 
 
@@ -2717,10 +2716,10 @@ def mv_fp8_weight(
     """``(x @ weight.T) * weight_scale`` with a weight-only FP8 weight.
 
     The weight is E4M3 with one FP32 scale per row (output channel), as a
-    16-bit weight quantizes once at load. Up to ``MV_FP8_WEIGHT_MAX_M`` rows
-    take a registered GEMV that reads the weight once, or the Torch
-    reference, which upcasts the weight in chunks; more rows run as chunks of
-    that many, unless a ``wide_rows`` kernel's shape filter admits the call.
+    16-bit weight quantizes once at load. Calls use chunks of up to
+    ``MV_FP8_WEIGHT_MAX_M`` rows unless a ``wide_rows`` kernel's shape
+    filter admits the whole call. A large row stride may require smaller
+    launches to keep offsets in range.
 
     Args:
         x: ``[M, K]`` 16-bit activations.
