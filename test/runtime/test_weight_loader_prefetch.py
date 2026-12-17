@@ -352,5 +352,59 @@ class TestWeightLoaderPrefetch:
                 prefetcher.wait_file(0)
 
 
+class TestReplicaPrefetch:
+    @staticmethod
+    def _consume(files):
+        reads = []
+
+        class Reader(CheckpointPrefetcher):
+            @classmethod
+            def _read_range(cls, file_path, start, end):
+                reads.append(os.path.realpath(file_path))
+                return super()._read_range(file_path, start, end)
+
+        reader = Reader(files, local_rank=0, local_world_size=1)
+        reader.start()
+        try:
+            for i, path in enumerate(files):
+                reader.wait_file(i)
+                assert path.read_bytes() == b"weights"
+                reader.advance(i)
+        finally:
+            reader.close()
+        return reads
+
+    def test_overlap_by_file_across_local_engines(self, tmp_path, monkeypatch):
+        from concurrent.futures import ThreadPoolExecutor
+
+        a, b, c = (tmp_path / name for name in ("a", "b", "c"))
+        for path in (a, b, c):
+            path.write_bytes(b"weights")
+        alias = tmp_path / "alias"
+        alias.symlink_to(b)
+        for run in ("one", "two"):
+            folder = tmp_path / run
+            folder.mkdir()
+            monkeypatch.setenv("TOKENSPEED_PREFETCH_RUN_DIR", str(folder))
+            with ThreadPoolExecutor(3) as pool:
+                reads = list(pool.map(self._consume, [[a, b], [alias, c], [a, b]]))
+            assert sorted(path for batch in reads for path in batch) == [
+                str(a.resolve()),
+                str(b.resolve()),
+                str(c.resolve()),
+            ]
+
+    def test_abandoned_claim_does_not_block_consumption(self, tmp_path, monkeypatch):
+        path = tmp_path / "shard"
+        path.write_bytes(b"weights")
+        folder = tmp_path / "run"
+        folder.mkdir()
+        monkeypatch.setenv("TOKENSPEED_PREFETCH_RUN_DIR", str(folder))
+        CheckpointPrefetcher([path], local_rank=0, local_world_size=1)
+        assert self._consume([path]) == []
+        monkeypatch.delenv("TOKENSPEED_PREFETCH_RUN_DIR")
+        assert self._consume([path]) == [str(path.resolve())]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, *sys.argv[1:]]))

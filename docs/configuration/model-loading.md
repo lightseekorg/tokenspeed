@@ -67,6 +67,17 @@ with rank-dependent weight-name filters prefetch independently. Use
 `--disable-weight-loader-prefetch-checkpoints` to disable prefetch or
 `--weight-loader-prefetch-num-threads` to set reader concurrency per rank.
 
+When several engines on the same host load the same immutable checkpoint,
+set `TOKENSPEED_PREFETCH_RUN_DIR` to a fresh, private local directory shared
+by those engines. Create it before launching the processes. After the usual
+rank assignment, only one local reader claims each canonical shard path
+using exclusive file creation. Overlapping shard lists can have different orders.
+
+The claim only avoids duplicate background reads. Consumers still open their
+own weights and can demand-page a shard even if its reader exits early.
+Use a separate directory per host and launch, and remove it after all loaders
+exit. Leave the variable unset to keep independent prefetch across engines.
+
 ## Rank-sharded state loading
 
 The programmatic `LoadConfig(load_format="sharded_state")` loader reads only

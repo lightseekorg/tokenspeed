@@ -573,6 +573,17 @@ class CheckpointPrefetcher:
     _WINDOW_MAX_BYTES = 40 * 1024**3
     _WINDOW_MEM_FRACTION = 0.25
 
+    @staticmethod
+    def _claim_shard(directory: str, path: str) -> bool:
+        # The claim assigns advisory I/O only. A peer can immediately consume
+        # the shard through demand paging, even if the owner exits.
+        key = hashlib.sha256(os.fsencode(os.path.realpath(path))).hexdigest()
+        try:
+            with open(os.path.join(directory, key), "xb"):
+                return True
+        except FileExistsError:
+            return False
+
     @classmethod
     def _read_range(cls, file_path: str, start: int, end: int) -> int:
         remaining = end - start
@@ -601,8 +612,18 @@ class CheckpointPrefetcher:
         self._files = list(files)
         self._local_rank = local_rank
         self._local_world_size = local_world_size
-        self._owned_files = len(self._files[local_rank::local_world_size])
         self._sizes = [os.path.getsize(path) for path in self._files]
+        owned = range(local_rank, len(self._files), local_world_size)
+        run_dir = os.environ.get("TOKENSPEED_PREFETCH_RUN_DIR")
+        if run_dir:
+            # Separate engines on one node may have overlapping shard lists
+            # and independent rank numbering. Coordinate by file, not index.
+            self._owned_indices: range | set[int] = {
+                i for i in owned if self._claim_shard(run_dir, self._files[i])
+            }
+        else:
+            self._owned_indices = owned
+        self._owned_files = len(self._owned_indices)
         self._num_threads = max(1, num_threads)
         self._range_sizes = []
         self._ranges_remaining = []
@@ -663,7 +684,7 @@ class CheckpointPrefetcher:
                             self._cond.wait()
                             continue
                         self._inflight_bytes += size
-                        if idx % self._local_world_size != self._local_rank:
+                        if idx not in self._owned_indices:
                             # Keep the full consumer-order window even when a
                             # peer owns the read; shortening it multiplies read-ahead.
                             self._next_to_read += 1
