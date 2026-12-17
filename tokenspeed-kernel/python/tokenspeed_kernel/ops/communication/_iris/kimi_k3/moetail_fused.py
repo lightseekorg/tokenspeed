@@ -249,7 +249,7 @@ def _k3moe_fused_reduce_tile(
             generation * stride + RANK * MAX_ELEMENTS,
             offsets,
             offsets >= 0,
-            tile,
+            0 if WORLD_SIZE == 8 and M == 8 else tile,
             RANK,
             WORLD_SIZE,
             PEER_SIGNAL_STORE_CACHE,
