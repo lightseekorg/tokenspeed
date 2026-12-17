@@ -4028,6 +4028,16 @@ Scale storage keeps its 32-row CDNA4 layout even for 16-row expert tiles.
 Each such tile reads and writes its own half of the scale panel; expert
 boundaries need not coincide with panel boundaries.
 
+E2M1 activation tiles of 32 or more rows (64 or more in stage 2) sit in LDS
+in the row order of `compute_efficient_padded_shared_layout`, and the
+direct-to-LDS copies follow that order, so each wave still writes one
+contiguous 1 KB run. With rows in order, the 16 rows that one
+`ds_read_b128` of the MFMA operand serves together share banks: 4-way for
+128-byte rows (stage 1, both wide tiles), 2-way for 64-byte rows (stage 2).
+A 16-row tile is one or two 1 KB copies, too few to spread its rows over
+the banks, and keeps its row order. So do 32-row stage-2 tiles: they read
+with 2-way conflicts only, and reordered they measured 1% slower.
+
 For TP E2M1 inputs through 2048 tokens, stage 2 combines routed outputs directly
 with BF16 atomics. Two adjacent columns per lane match packed atomic stores;
 column-first workgroup order distributes concurrent updates across the output.
