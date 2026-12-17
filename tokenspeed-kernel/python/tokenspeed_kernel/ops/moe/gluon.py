@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any, NamedTuple
 
+import tokenspeed_kernel.ops.moe._gluon.mxfp8  # noqa: F401
 import torch
 import torch.distributed as dist
 from tokenspeed_kernel.ops.communication.mailbox import MailboxTarget

@@ -5205,3 +5205,27 @@ Each CTA walks the stages in plan order and runs its tasks of each stage. A
 stage reads only regions that earlier stages write, so the launch cannot
 deadlock. A task issues its weight loads before it polls its
 inputs. Thus weights stream while earlier stages compute.
+
+## gfx950 MXFP8 experts with generalized SwiGLU
+
+`gfx950/moe/mxfp8.py` consumes row-major E4M3 weights and activations with
+per-32 UE8M0 scales. The existing device aligner groups packed token/slot IDs
+by expert. Gate/up and down share the registered
+`gluon_mxfp8_precomputed_moe_apply_gfx950` projection kernel, using native
+scaled MFMAs with FP32 accumulation. Gate/up applies
+`min(gate, limit) * sigmoid(alpha * min(gate, limit)) *
+(clamp(up, -limit, limit) + beta)`, then rounds to BF16. The caller quantizes
+that intermediate to MXFP8 for down projection. The combine companion sums
+FP32 down outputs in route-slot order and rounds once to BF16.
+
+The provider uses a fixed 16-row, 64-column, 512-reduction tile for both
+projections. The aligner pads each expert to the same 16-row granularity.
+This configuration improves all measured TP4/TP8 projection shapes without
+specializing on live batch counts. The launcher accepts explicit tile
+dimensions for kernel tuning; they are static throughout serving.
+
+Dimensions are multiples of 32; column/reduction tile tails are masked.
+Token counts remain runtime values. Expert and route offsets are widened
+before multiplication. Invalid routes produce zero, and duplicate experts
+keep independent slots. The caller owns all intermediates; these kernels
+retain no persistent allocation or external-library state.
