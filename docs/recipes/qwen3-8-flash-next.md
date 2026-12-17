@@ -201,7 +201,8 @@ object:
   in FP8, and other checkpoints store it in the model's compute dtype.
 - `ple_offload_embedding`: keep the PLE table in pinned host memory when `true`
   or GPU memory when `false`. When omitted, TokenSpeed enables offloading on
-  NVIDIA CUDA and disables it on other platforms.
+  NVIDIA CUDA and disables it on other platforms. Set it to `true` on a GPU
+  that cannot hold the table.
 - `index_share_for_mtp_iteration: true`: reuse the QSA top-k selection across
   MTP steps. Checkpoints that already set
   `text_config.index_share_for_mtp_iteration=true` do not need this flag.

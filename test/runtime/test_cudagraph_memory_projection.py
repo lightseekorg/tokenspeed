@@ -768,7 +768,10 @@ def test_the_drafter_extend_graphs_are_declared_captured_and_labelled() -> None:
     assert dummies == [(48, 2, "draft backend")]
 
 
-def test_the_boot_step_measures_releases_rebuilds_then_publishes(monkeypatch) -> None:
+@pytest.mark.parametrize("prefill_disabled", [False, True])
+def test_the_boot_step_measures_releases_rebuilds_then_publishes(
+    monkeypatch, prefill_disabled
+) -> None:
     group = CacheGroupSpec(
         group_id="full_attention",
         attn_kind="full_history",
@@ -791,6 +794,7 @@ def test_the_boot_step_measures_releases_rebuilds_then_publishes(monkeypatch) ->
     executor = SimpleNamespace(
         attn_backend="target backend",
         draft_attn_backend="draft backend",
+        prefill_graph=SimpleNamespace(disable=prefill_disabled),
         token_to_kv_pool=probe_pool,
         release_graphs=release_graphs,
         set_cache_pool=lambda target, draft: order.append(("adopt", target, draft)),
@@ -808,7 +812,8 @@ def test_the_boot_step_measures_releases_rebuilds_then_publishes(monkeypatch) ->
             draft_token_to_kv_pool="draft",
         )
 
-    server_args = SimpleNamespace(device="cpu")
+    # The executor may have disabled prefill capture despite the CLI flag.
+    server_args = SimpleNamespace(device="cpu", disable_prefill_graph=False)
     monkeypatch.setattr(
         torch,
         "get_device_module",
@@ -840,6 +845,7 @@ def test_the_boot_step_measures_releases_rebuilds_then_publishes(monkeypatch) ->
             "build",
             dict(
                 graph_reserve_bytes=4096,
+                prefill_graphs=not prefill_disabled,
                 probe_batch_rows=None,
                 profiled_cache_bytes=9000,
                 reuse_target_backend="target backend",
@@ -873,6 +879,18 @@ def test_the_reserve_comes_out_of_the_profiled_budget(profiled, reserve, expecte
     assert attn_utils.reserve_cache_budget(profiled, reserve) == expected
 
 
+@pytest.mark.parametrize("prefill_graphs", [True, False])
+def test_a_spent_budget_names_prefill_graphs_only_where_they_are_captured(
+    prefill_graphs,
+):
+    with pytest.raises(ValueError) as refusal:
+        attn_utils.reserve_cache_budget(1 * GIB, 4 * GIB, prefill_graphs=prefill_graphs)
+    message = str(refusal.value)
+    assert ("--disable-prefill-graph" in message) is prefill_graphs
+    assert ("--prefill-graph-max-tokens" in message) is prefill_graphs
+    assert "--disable-cudagraph-memory-reserve" in message
+
+
 @pytest.mark.parametrize(
     "probe, profiled, fits",
     [
@@ -889,6 +907,22 @@ def test_a_probe_arena_the_profile_cannot_hold_is_refused(probe, profiled, fits)
         return
     with pytest.raises(ValueError, match=r"needs \d+\.\d+ GiB .* left -?\d+\.\d+ GiB"):
         attn_utils.check_probe_cache_fits(probe, profiled)
+
+
+@pytest.mark.parametrize("profiled", [8 * GIB, 0, -2 * GIB])
+def test_a_refused_arena_names_the_limits_that_can_reduce_it(profiled):
+    with pytest.raises(ValueError) as refusal:
+        attn_utils.check_probe_cache_fits(9 * GIB, profiled)
+    message = str(refusal.value)
+    for flag in ("--max-num-seqs", "--chunked-prefill-size", "--max-prefill-tokens"):
+        assert (flag in message) is (profiled > 0)
+    if profiled > 0:
+        assert "--max-model-len only if" in message
+        assert "--prefill-graph-max-tokens" in message
+    else:
+        assert "--max-model-len" not in message
+        assert "--prefill-graph-max-tokens" not in message
+    assert "--gpu-memory-utilization" in message
 
 
 if __name__ == "__main__":
