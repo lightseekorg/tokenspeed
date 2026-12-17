@@ -1376,13 +1376,7 @@ class _RecordingEpd:
         self.rebuilt.extend(requests)
 
 
-def test_epd_publish_and_rebuild_forward_each_requests_items():
-    executor = _CpuExecutor(output_token_cumulative_probs=None)
-    epd = _RecordingEpd()
-    plane = _data_plane(
-        DeviceHandle(executor, fence_l2_transfers_before_forward=False),
-        epd_publisher=epd,
-    )
+def _admit_epd_request(plane: HostDataPlane) -> None:
     items = [
         MultimodalDataItem(modality=Modality.IMAGE, offsets=[(0, 1)]),
         MultimodalDataItem(modality=Modality.IMAGE, offsets=[(2, 3)]),
@@ -1401,6 +1395,16 @@ def test_epd_publish_and_rebuild_forward_each_requests_items():
         ),
     ]
     plane.admit([("r1", 1, msgspec.msgpack.encode(params), [], 8, frames)])
+
+
+def test_epd_publish_and_rebuild_forward_each_requests_items():
+    executor = _CpuExecutor(output_token_cumulative_probs=None)
+    epd = _RecordingEpd()
+    plane = _data_plane(
+        DeviceHandle(executor, fence_l2_transfers_before_forward=False),
+        epd_publisher=epd,
+    )
+    _admit_epd_request(plane)
 
     landed = [(0, 3, 0, 2, 4), (1, None, 0, 0, 2)]
     plane.epd_publish([("r1", landed)])

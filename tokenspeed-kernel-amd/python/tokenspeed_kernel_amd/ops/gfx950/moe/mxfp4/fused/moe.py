@@ -2332,6 +2332,7 @@ def _maybe_gluon_package_mxfp4_prefill(
     deferred_out: torch.Tensor | None = None,
     force_reduce: bool | None = None,
     activation_format: str = "e2m1",
+    out_addend: Callable[[torch.Tensor | None], torch.Tensor] | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, None, torch.Tensor] | None:
     """Dispatch into the dedicated gfx950 block-ragged prefill package.
 
@@ -2345,6 +2346,11 @@ def _maybe_gluon_package_mxfp4_prefill(
     (``M >= _PACKAGE_PREFILL_MIN_M``) and the weights are a gdot128 bank (the
     preprocessor attaches zero-copy aliases of its storage) or an N16 bank
     (viewed here, also without copying). N16 banks take E2M1 activations only.
+
+    ``out_addend`` is ``gluon_mxfp_precomputed_mxfp4_fused_moe``'s: the
+    atomic down GEMM adds onto the rows ``out_addend(out)`` leaves in the
+    caller's ``out``; a reducing down GEMM, or an ``out`` the sort does not
+    take, gets ``out_addend(None)`` added afterwards.
     """
     n_tokens, hidden_dim, device, _ = _mxfp4_input_metadata(hidden_states)
     if n_tokens < _PACKAGE_PREFILL_MIN_M:
@@ -2486,8 +2492,13 @@ def _maybe_gluon_package_mxfp4_prefill(
     fuse_scale = _package_fuses_activation_scale(
         hidden_states, x_quantized, activation_format, n_tokens * top_k
     )
-    # The atomic stage 2 accumulates into out; the fused quantize zeroes it.
-    zero_out = fuse_scale and do_finalize and not force_reduce
+    # The atomic stage 2 accumulates into out; the fused quantize zeroes it,
+    # unless the addend is to fill it.
+    accumulate = (
+        out_addend is not None and out is not None and do_finalize and not force_reduce
+    )
+    zero_out = fuse_scale and do_finalize and not force_reduce and not accumulate
+    destination = out
     routes, q_inter, stage2_scale, out = _package_prefill_gate_up(
         hidden_states,
         x_quantized,
@@ -2513,6 +2524,9 @@ def _maybe_gluon_package_mxfp4_prefill(
     )
     if _BETWEEN_PACKAGE_PREFILL_STAGES:
         _BETWEEN_PACKAGE_PREFILL_STAGES.pop()()
+    accumulate = accumulate and out is destination
+    if accumulate:
+        out_addend(out)
     stage2_out = _package_prefill_down(
         q_inter,
         stage2_scale,
@@ -2528,8 +2542,10 @@ def _maybe_gluon_package_mxfp4_prefill(
         initialize_unowned_routes=do_finalize or activation_format != "e2m1",
         activation_format=activation_format,
         logical_k=inter_dim,
-        out_initialized=zero_out,
+        out_initialized=zero_out or accumulate,
     )
+    if out_addend is not None and not accumulate:
+        out.add_(out_addend(None))
     if not do_finalize:
         from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.routing import (
             gluon_local_route_map,
@@ -2777,7 +2793,8 @@ def _package_prefill_down(
     """Run the down GEMM over sorted block-scaled rows.
 
     ``b_layout`` names the W2 bank layout (``B_LAYOUT_*``). ``out_initialized``
-    says an atomic stage 2's ``out`` is already zero.
+    says an atomic stage 2's ``out`` already holds its base rows, zeros or an
+    ``out_addend``'s rows, which the atomic adds accumulate onto.
     """
     from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.prefill_stage2 import (
         invoke_gluon_mxfp4_moe_stage2_1x2,
@@ -3258,6 +3275,7 @@ def gluon_mxfp_precomputed_mxfp4_fused_moe(
     swiglu_beta: float = 1.0,
     out: torch.Tensor | None = None,
     deferred_out: torch.Tensor | None = None,
+    out_addend: Callable[[torch.Tensor | None], torch.Tensor] | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, None, torch.Tensor]:
     """Dispatch precomputed routes through dynamic A4W4 gfx950 experts.
 
@@ -3269,9 +3287,15 @@ def gluon_mxfp_precomputed_mxfp4_fused_moe(
     ``out`` is the finalized ``[tokens, hidden]`` destination; with
     ``do_finalize=False``, ``deferred_out`` may be a contiguous BF16
     ``[tokens * top_k, hidden]`` route destination that overlaps no input.
+    ``out_addend`` produces rows added to the finalized output: the package
+    path's atomic down GEMM calls ``out_addend(out)`` after the gate/up GEMM
+    and adds onto the rows it leaves there; other paths add the tensor
+    ``out_addend(None)`` returns to their output.
     """
     if do_finalize and deferred_out is not None:
         raise ValueError("deferred_out requires do_finalize=False")
+    if out_addend is not None and not do_finalize:
+        raise ValueError("out_addend requires do_finalize=True")
     if not do_finalize and out is not None:
         raise ValueError("deferred routes take deferred_out, not out")
     rows, hidden_dim, device, _ = _mxfp4_input_metadata(hidden_states)
@@ -3366,6 +3390,8 @@ def gluon_mxfp_precomputed_mxfp4_fused_moe(
         out=out if do_finalize else deferred_out,
     )
     if direct_out is not None:
+        if out_addend is not None:
+            direct_out.add_(out_addend(None))
         return direct_out
 
     package_out = _maybe_gluon_package_mxfp4_prefill(
@@ -3394,6 +3420,7 @@ def gluon_mxfp_precomputed_mxfp4_fused_moe(
         global_num_experts=global_num_experts,
         out=out,
         deferred_out=deferred_out,
+        out_addend=out_addend,
     )
     if package_out is not None:
         return package_out
@@ -3413,7 +3440,7 @@ def gluon_mxfp_precomputed_mxfp4_fused_moe(
         dtype=topk_weights.dtype,
     )
 
-    return _gluon_mxfp_dynamic_mxfp4_fused_moe_from_route(
+    routed = _gluon_mxfp_dynamic_mxfp4_fused_moe_from_route(
         hidden_states,
         w13_weight,
         w2_weight,
@@ -3432,6 +3459,9 @@ def gluon_mxfp_precomputed_mxfp4_fused_moe(
         swiglu_beta=swiglu_beta,
         out=out,
     )
+    if out_addend is not None:
+        routed.add_(out_addend(None))
+    return routed
 
 
 def _gluon_mxfp_dynamic_mxfp4_fused_moe_from_route(

@@ -387,6 +387,12 @@ query rows with contiguous channels. One launch writes the normalized
 index keys and packs eight query heads per CTA into separate code and
 scale buffers. Triton handles other layouts and the combined MLA prologue.
 
+Standalone `dsa_quantize_index_query_mxfp4` packs just the scored rows and
+optionally folds the softmax scale into BF16 or FP32 head weights. On
+Blackwell one CuTe DSL warp packs 16 heads. Each lane computes the scales
+of two 32-channel groups. The 32-byte loads require aligned BF16 rows with
+contiguous channels. Triton serves other layouts and platforms.
+
 `--indexer-logits-dtype bfloat16` selects BF16 head-weight reduction and
 logits for DeepGEMM's Blackwell FP8 and MXFP4 indexers, in prefill and decode.
 The default is `float32`. Top-k reads BF16 directly, and tiling counts two
