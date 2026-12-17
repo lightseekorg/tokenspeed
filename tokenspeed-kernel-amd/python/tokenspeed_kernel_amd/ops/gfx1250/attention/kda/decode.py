@@ -131,6 +131,7 @@ def _kda_step_inputs(
     vectors,
     scalars,
     DECAY_COLUMN: gl.constexpr,
+    split,
     ROW: gl.constexpr,
     PANEL: gl.constexpr,
     D: gl.constexpr,
@@ -139,11 +140,20 @@ def _kda_step_inputs(
     VALUE_LAYOUT: gl.constexpr,
 ):
     """Load one step's key vectors and its value, beta and K.Q panel rows."""
+    query = normalized_q.index(token).load(KEY_LAYOUT)
+    key = normalized_k.index(token).load(KEY_LAYOUT)
+    decay = decays.index(token).slice(DECAY_COLUMN, D, dim=0).load(KEY_LAYOUT)
+    if split is None:
+        value = vectors.index(token).slice(2 * D + ROW, PANEL, dim=0).load(VALUE_LAYOUT)
+    else:
+        # The third of the four vectors is V. Beta and K.Q are broadcast,
+        # so every split can take their first panel (ROW is zero).
+        value = vectors.index((4 * token + 2) * (D // PANEL) + split).load(VALUE_LAYOUT)
     return (
-        normalized_q.index(token).load(KEY_LAYOUT),
-        normalized_k.index(token).load(KEY_LAYOUT),
-        decays.index(token).slice(DECAY_COLUMN, D, dim=0).load(KEY_LAYOUT),
-        vectors.index(token).slice(2 * D + ROW, PANEL, dim=0).load(VALUE_LAYOUT),
+        query,
+        key,
+        decay,
+        value,
         scalars.index(token).slice(ROW, PANEL, dim=0).load(VALUE_LAYOUT),
         scalars.index(TOKEN_WIDTH + token).slice(ROW, PANEL, dim=0).load(VALUE_LAYOUT),
     )
@@ -182,6 +192,8 @@ def _kda_staged_replay(
     staged_k,
     staged_d,
     count,
+    split,
+    PANELS: gl.constexpr,
     ROW: gl.constexpr,
     PANEL: gl.constexpr,
     VALUE_LAYOUT: gl.constexpr,
@@ -194,7 +206,10 @@ def _kda_staged_replay(
     for first in range(0, count, 4):
         for offset in gl.static_range(4):
             position = first + offset
-            u = staged_u.index(position).slice(ROW, PANEL, dim=0).load(VALUE_LAYOUT)
+            if split is None:
+                u = staged_u.index(position).slice(ROW, PANEL, dim=0).load(VALUE_LAYOUT)
+            else:
+                u = staged_u.index(position * PANELS + split).load(VALUE_LAYOUT)
             k = staged_k.index(position).load(KEY_LAYOUT)
             d = staged_d.index(position).load(KEY_LAYOUT)
             running = running * d[None, :] + u[:, None] * k[None, :]
@@ -848,8 +863,32 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx1250(
     # Assign each panel to one value split. With one split, the same program
     # owns every panel and the pipeline window carries loads between iterations.
     panels_per_split: gl.constexpr = NUM_PANELS // VALUE_SPLITS
-    for panel_idx in gl.static_range(NUM_PANELS):
-        if value_split_idx == panel_idx // panels_per_split:
+    # With eight value splits the verify loop would be emitted eight times,
+    # even though each program only executes one copy. For the eight-token
+    # window with a separate norm, index that split's panel directly in LDS.
+    DIRECT: gl.constexpr = (
+        VALUE_SPLITS == 8
+        and NUM_PANELS == VALUE_SPLITS
+        and TOKENS_PER_SEQUENCE == 8
+        and STAGED_RECORDS == CAPACITY
+        and not OUTPUT_NORM
+    )
+    if DIRECT:
+        split = value_split_idx
+        vectors = shared_vectors.reinterpret(
+            gl.float32, [TOKEN_WIDTH * 4 * NUM_PANELS, PANEL], shared_layout
+        )
+        corrections = retained_u.reinterpret(
+            gl.float32, [STAGED_RECORDS * NUM_PANELS, PANEL], shared_layout
+        )
+    else:
+        split = None
+        vectors = shared_vectors
+        if STAGED_RECORDS > 0:
+            corrections = retained_u
+    for panel_idx in gl.static_range(1 if DIRECT else NUM_PANELS):
+        if DIRECT or value_split_idx == panel_idx // panels_per_split:
+            value_row = value_split_idx * PANEL if DIRECT else panel_idx * PANEL
             norm_panel: gl.constexpr = (
                 OUTPUT_NORM and panel_idx % panels_per_split == panels_per_split - 1
             )
@@ -886,10 +925,12 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx1250(
             if STAGED_RECORDS > 0:
                 running = _kda_staged_replay(
                     running,
-                    retained_u,
+                    corrections,
                     retained_k,
                     retained_d,
                     gl.minimum(start, STAGED_RECORDS).to(gl.int32),
+                    split,
+                    NUM_PANELS,
                     panel_idx * PANEL,
                     PANEL,
                     value_layout,
@@ -930,9 +971,10 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx1250(
                     normalized_q,
                     normalized_k,
                     decays,
-                    shared_vectors,
+                    vectors,
                     token_scalars,
                     decay_column,
+                    split,
                     panel_idx * PANEL,
                     PANEL,
                     D,
@@ -950,9 +992,10 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx1250(
                         normalized_q,
                         normalized_k,
                         decays,
-                        shared_vectors,
+                        vectors,
                         token_scalars,
                         decay_column,
+                        split,
                         panel_idx * PANEL,
                         PANEL,
                         D,
@@ -1000,7 +1043,7 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx1250(
             else:
                 cdna5.buffer_store(
                     output_tile.to(output.dtype.element_ty),
-                    output + output_base + panel_idx * PANEL,
+                    output + output_base + value_row,
                     step_columns * (H * D) + step_rows,
                     mask=step_live,
                 )
@@ -1008,7 +1051,7 @@ def gluon_kda_fused_paged_verify_nostore_vmajor_gfx1250(
                 delta_tile,
                 correction_base,
                 step_columns * u_pos_stride
-                + (panel_idx * PANEL + step_rows) * u_channel_stride,
+                + (value_row + step_rows) * u_channel_stride,
                 mask=step_live,
             )
             if norm_panel:

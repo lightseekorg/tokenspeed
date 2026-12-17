@@ -306,7 +306,13 @@ def _case(
                 verify(**kwargs)
             return history
         if guard or graph:
+            # Warmup can fold a full history into its page and reuse its
+            # records. Replay must start from the original page and records.
+            records_before_warmup = [x.clone() for x in (u, key, decay)]
             verify(**kwargs)
+            state.copy_(before)
+            for tensor, saved in zip((u, key, decay), records_before_warmup):
+                tensor.copy_(saved)
         if guard:
             with assert_no_triton_compile(*VERIFY_KERNELS):
                 out = verify(**kwargs)
@@ -684,6 +690,27 @@ def test_retained_gfx1250_wide_panels(batch):
         pytest.param(
             dict(capacity=32, width=6, initial_length=24, accepted_rounds=(3, 2)),
             id="replay_past_staged",
+        ),
+        pytest.param(
+            dict(
+                capacity=16,
+                width=8,
+                initial_length=8,
+                accepted_rounds=(4, 5, 4),
+                graph=True,
+            ),
+            id="one_panel_per_split",
+        ),
+        pytest.param(
+            dict(
+                capacity=16,
+                width=8,
+                initial_length=5,
+                accepted_rounds=(2, 3),
+                lengths=[5],
+                projected=False,
+            ),
+            id="one_panel_partial_window",
         ),
         pytest.param(
             dict(
@@ -1140,8 +1167,6 @@ def test_retained_gfx950_verify_waves(width, batch, warps, monkeypatch):
             ),
             id="seven_tokens",
         ),
-        # The eager warmup and the replay each prepare, so an overflowed
-        # count would fold its records into the page twice.
         pytest.param(
             dict(
                 capacity=16,
