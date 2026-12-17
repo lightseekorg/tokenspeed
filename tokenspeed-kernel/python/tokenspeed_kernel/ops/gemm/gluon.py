@@ -226,13 +226,22 @@ if platform.is_amd:
         transpose_fp32_router_weight_gfx950 as _transpose_fp32_router_weight,
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import (
+        gluon_grouped_mm_mxfp8_decode_quant_num_counters_gfx950 as _grouped_mxfp8_quant_counters,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import (
         gluon_mm_mxfp8_decode_swiglu_num_counters_gfx950 as _mxfp8_swiglu_counters,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import (
+        launch_gluon_grouped_mm_mxfp8_decode_quant_gfx950 as _grouped_mxfp8_quant_impl,
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import (
         launch_gluon_mm_mxfp8_decode_gfx950 as _mm_mxfp8_decode_impl,
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import (
         launch_gluon_mm_mxfp8_decode_swiglu_gfx950 as _mxfp8_swiglu_impl,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import (
+        supports_gluon_grouped_mm_mxfp8_decode_quant_gfx950 as _supports_grouped_mxfp8_quant,
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import (
         supports_gluon_mm_mxfp8_decode_swiglu_gfx950 as _supports_mxfp8_swiglu,
@@ -823,6 +832,64 @@ if platform.is_amd:
             _grouped_decode_counters(m, g, n, k), dtype=torch.int32, device=x.device
         )
         return _grouped_decode_impl(x, weight, counters=counters, quantize=True)
+
+    def _supports_grouped_mxfp8_quant_problem(m: int, batch: int, n: int, k: int):
+        return _supports_grouped_mxfp8_quant(m, batch, n, k)
+
+    @register_kernel(
+        "gemm",
+        "grouped_mxfp8_projection_fp8",
+        name="gluon_grouped_mxfp8_projection_fp8_gfx950",
+        solution="gluon",
+        capability=_GFX950_CAPABILITY,
+        signatures=frozenset(
+            {
+                format_signature(
+                    x=dense_tensor_format(torch.float8_e4m3fn),
+                    weight=dense_tensor_format(torch.float8_e4m3fn),
+                )
+            }
+        ),
+        priority=Priority.SPECIALIZED,
+        traits={
+            # Shapes with measured configs (V4.1 wo_a TP4).
+            "batch": frozenset({2}),
+            "n": frozenset({1024}),
+            "k": frozenset({4096}),
+            "problem_filter": frozenset(
+                {
+                    traits_problem_filter(
+                        _supports_grouped_mxfp8_quant_problem, "m", "batch", "n", "k"
+                    )
+                }
+            ),
+        },
+    )
+    def gluon_grouped_mxfp8_projection_fp8_gfx950(
+        x: torch.Tensor,
+        x_scales: torch.Tensor,
+        weight: torch.Tensor,
+        weight_scales: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Grouped decode MXFP8 GEMM with a group-32 FP8 quantizing epilogue.
+
+        Args:
+            x: E4M3 ``[M, G, K]`` activation codes.
+            x_scales: uint8 UE8M0 ``[M, G * K / 32]`` scales.
+            weight: Preshuffled E4M3 ``[G * N, K]`` weight.
+            weight_scales: uint8 UE8M0 ``[G * N, K / 32]`` scales.
+
+        Returns:
+            E4M3 codes ``[M, G * N]`` and uint8 UE8M0 scales ``[M, G * N / 32]``.
+        """
+        m, g, k = x.shape
+        n = weight.shape[0] // g
+        counters = zeroed_state(
+            max(1, _grouped_mxfp8_quant_counters(m, g, n, k)),
+            dtype=torch.int32,
+            device=x.device,
+        )
+        return _grouped_mxfp8_quant_impl(x, x_scales, weight, weight_scales, counters)
 
     @register_kernel(
         "gemm",

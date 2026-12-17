@@ -492,6 +492,10 @@ def gluon_mm_mxfp8_decode_gfx950(
     LIMIT: gl.constexpr,
     B_PRESHUFFLED: gl.constexpr,
     SCALE_TILES: gl.constexpr,
+    GROUP_N: gl.constexpr,
+    stride_ag,
+    stride_asg,
+    QUANT: gl.constexpr,
 ):
     """Multi-buffered FP8 GEMM for decode-sized ``M``.
 
@@ -514,6 +518,13 @@ def gluon_mm_mxfp8_decode_gfx950(
     ``LIMIT``, up within it), rounds to BF16, and stores the group-32 E4M3
     codes ``[M, INTER]`` and UE8M0 exponents ``[M, INTER / 32]`` instead of C,
     as ``silu_and_mul_quantize_fp8_group32`` would.
+
+    With ``GROUP_N > 0`` the weight stacks groups of ``GROUP_N`` rows and the
+    tiles of group ``g`` read the activation and its scales ``g * stride_ag``
+    and ``g * stride_asg`` further on (a grouped projection in one launch).
+
+    With ``QUANT`` the epilogue rounds C to BF16 and stores its group-32 E4M3
+    codes ``[M, N]`` and UE8M0 exponents ``[M, N / 32]`` instead of C.
     """
     gl.static_assert(NUM_BUFFERS >= 2)
     gl.static_assert(BLOCK_K % 128 == 0)
@@ -535,6 +546,11 @@ def gluon_mm_mxfp8_decode_gfx950(
     pid_m = tile % num_pid_m
     pid_n = tile // num_pid_m
     k_begin = split * (TILES_PER_SPLIT * BLOCK_K)
+    if GROUP_N > 0:
+        gl.static_assert(GROUP_N % BLOCK_N == 0)
+        group = (pid_n * BLOCK_N) // GROUP_N
+        a_ptr = a_ptr + group * stride_ag
+        a_scales_ptr = a_scales_ptr + group * stride_asg
 
     GROUPS_PER_TILE: gl.constexpr = BLOCK_K // (128 if FP32_SCALES else SCALE_GROUP)
     mfma: gl.constexpr = gl.amd.AMDMFMALayout(
@@ -974,6 +990,42 @@ def gluon_mm_mxfp8_decode_gfx950(
                 exponent.to(gl.uint8),
                 mask=valid_rows,
             )
+    elif QUANT:
+        gl.static_assert(BLOCK_N % 32 == 0)
+        lanes_n: gl.constexpr = BLOCK_N // 8 if BLOCK_N // 8 < 64 else 64
+        quant_layout: gl.constexpr = gl.BlockedLayout(
+            [1, 8], [64 // lanes_n, lanes_n], [NUM_WARPS, 1], [1, 0]
+        )
+        values = gl.convert_layout(
+            acc.to(gl.bfloat16).to(gl.float32), layout=quant_layout
+        )
+        qgroups = gl.reshape(values, [BLOCK_M, BLOCK_N // 32, 32])
+        amax = gl.maximum(gl.max(gl.abs(qgroups), 2), 1.0e-4)
+        bits = (amax * (1.0 / 448.0)).to(gl.int32, bitcast=True)
+        exponent = ((bits >> 23) & 255) + ((bits & 0x7FFFFF) != 0).to(gl.int32)
+        inverse = 1.0 / (exponent << 23).to(gl.float32, bitcast=True)
+        codes = gl.reshape(
+            (qgroups * gl.expand_dims(inverse, 2)).to(gl.float8e4nv),
+            [BLOCK_M, BLOCK_N],
+        )
+        codes = gl.convert_layout(codes, layout=quant_layout)
+        qm = pid_m * BLOCK_M + gl.arange(0, BLOCK_M, gl.SliceLayout(1, quant_layout))
+        qn = pid_n * BLOCK_N + gl.arange(0, BLOCK_N, gl.SliceLayout(0, quant_layout))
+        gl.store(
+            q_ptr + qm[:, None] * stride_qm + qn[None, :],
+            codes,
+            mask=(qm[:, None] < M) & (qn[None, :] < N),
+        )
+        scale_layout: gl.constexpr = gl.SliceLayout(2, qgroups.type.layout)
+        sm = pid_m * BLOCK_M + gl.arange(0, BLOCK_M, gl.SliceLayout(1, scale_layout))
+        sg = pid_n * (BLOCK_N // 32) + gl.arange(
+            0, BLOCK_N // 32, gl.SliceLayout(0, scale_layout)
+        )
+        gl.store(
+            qs_ptr + sm[:, None] * stride_qsm + sg[None, :],
+            exponent.to(gl.uint8),
+            mask=(sm[:, None] < M) & (sg[None, :] < N // 32),
+        )
     else:
         c_offsets = cm[:, None] * stride_cm + cn[None, :]
         c_mask = (cm[:, None] < M) & (cn[None, :] < N)
@@ -1012,15 +1064,30 @@ def preshuffle_mxfp8_decode_weight(weight: torch.Tensor) -> torch.Tensor:
     )
 
 
-def _launch(A, B, A_scales, B_scales, C, config, counters, swiglu, B_preshuffled):
+def _launch(
+    A,
+    B,
+    A_scales,
+    B_scales,
+    C,
+    config,
+    counters,
+    swiglu,
+    B_preshuffled,
+    group_n=0,
+    quant=None,
+):
     """``swiglu`` is ``(codes, scales, limit)`` for the SwiGLU epilogue, else None.
 
     ``B_preshuffled`` is ``preshuffle_mxfp8_decode_weight(B)``, or None to read
-    ``B`` through LDS.
+    ``B`` through LDS. ``group_n > 0``: ``A`` is ``[M, G, K]``, ``A_scales``
+    ``[M, G * K / 32]`` and ``B`` stacks ``G`` groups of ``group_n`` rows.
+    ``quant`` is ``(codes, scales)`` for the group-32 FP8 epilogue, else None.
     """
     block_m, block_n, block_k, warps_m, warps_n, num_buffers, split_k, num_xcds = config
-    M, K = A.shape
+    M, K = A.shape[0], A.shape[-1]
     N = B.shape[0]
+    epilogue = swiglu if quant is None else quant
     num_tiles = triton.cdiv(M, block_m) * triton.cdiv(N, block_n)
     if split_k > 1:
         check_splitk_counters(counters, num_tiles, A.device, "gfx950 MXFP8 decode GEMM")
@@ -1065,10 +1132,10 @@ def _launch(A, B, A_scales, B_scales, C, config, counters, swiglu, B_preshuffled
         ALIGNED_VALUES=all(
             value.stride(0) % 16 == 0 and value.data_ptr() % 16 == 0 for value in (A, B)
         ),
-        q_ptr=C if swiglu is None else swiglu[0],
-        qs_ptr=C if swiglu is None else swiglu[1],
-        stride_qm=0 if swiglu is None else swiglu[0].stride(0),
-        stride_qsm=0 if swiglu is None else swiglu[1].stride(0),
+        q_ptr=C if epilogue is None else epilogue[0],
+        qs_ptr=C if epilogue is None else epilogue[1],
+        stride_qm=0 if epilogue is None else epilogue[0].stride(0),
+        stride_qsm=0 if epilogue is None else epilogue[1].stride(0),
         SWIGLU=swiglu is not None,
         # Only the SwiGLU epilogue reads INTER; 0 keeps one plain binary per N.
         INTER=0 if swiglu is None else N // 2,
@@ -1081,6 +1148,10 @@ def _launch(A, B, A_scales, B_scales, C, config, counters, swiglu, B_preshuffled
             if B_preshuffled is None
             else triton.next_power_of_2(K // block_k // split_k)
         ),
+        GROUP_N=group_n,
+        stride_ag=A.stride(1) if group_n else 0,
+        stride_asg=K // MXFP8_SCALE_GROUP if group_n else 0,
+        QUANT=quant is not None,
         num_warps=warps_m * warps_n,
         **extern_compile_options(),
     )
@@ -1552,7 +1623,127 @@ def launch_gluon_mm_mxfp8_decode_swiglu_gfx950(
     return codes, scales
 
 
+# Grouped quantizing-epilogue configs keyed by (groups, N, K), then M bucket;
+# the weight is read preshuffled. Swept on MI355X under graph replay with cold
+# weights (DeepSeek V4.1 wo_a at TP4: two 1024 x 4096 groups).
+_GROUPED_QUANT_DECODE_CONFIGS: dict[tuple[int, int, int], dict[int, _Config]] = {
+    (2, 1024, 4096): {
+        16: (16, 32, 256, 1, 1, 4, 2, 8),
+        32: (16, 32, 256, 1, 1, 4, 2, 8),
+        64: (16, 32, 512, 1, 2, 4, 1, 8),
+        128: (64, 32, 256, 1, 2, 3, 2, 8),
+        256: (32, 64, 512, 1, 2, 4, 1, 8),
+        512: (32, 64, 512, 1, 2, 4, 1, 8),
+    },
+}
+
+
+def _choose_grouped_quant_config(M: int, G: int, N: int, K: int) -> _Config | None:
+    if not 1 <= M <= MAX_M:
+        return None
+    bucket = next(bound for bound in DECODE_M_BUCKETS if M <= bound)
+    return _GROUPED_QUANT_DECODE_CONFIGS.get((G, N, K), {}).get(bucket)
+
+
+def supports_gluon_grouped_mm_mxfp8_decode_quant_gfx950(
+    m: int, g: int, n: int, k: int
+) -> bool:
+    """Whether the grouped quantizing decode GEMM covers ``[m, g, k] x [g, n, k]``."""
+    return _choose_grouped_quant_config(m, g, n, k) is not None
+
+
+def gluon_grouped_mm_mxfp8_decode_quant_num_counters_gfx950(
+    m: int, g: int, n: int, k: int
+) -> int:
+    """Split-K arrival counters a grouped quantizing launch needs; 0 without split-K."""
+    config = _choose_grouped_quant_config(m, g, n, k)
+    if config is None or config[6] == 1:
+        return 0
+    return triton.cdiv(m, config[0]) * triton.cdiv(g * n, config[1])
+
+
+def launch_gluon_grouped_mm_mxfp8_decode_quant_gfx950(
+    A: torch.Tensor,
+    A_scales: torch.Tensor,
+    B_preshuffled: torch.Tensor,
+    B_scales: torch.Tensor,
+    counters: torch.Tensor,
+    config: _Config | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Group-32 FP8 codes of a grouped decode-sized MXFP8 projection.
+
+    Computes ``out[:, g] = A[:, g] @ B[g].T`` for every group in one launch,
+    rounds it to BF16 and quantizes every 32 output columns to E4M3 with a
+    UE8M0 exponent, as ``grouped_bf16_projection_quantize_fp8`` does for BF16
+    operands.
+
+    Args:
+        A: E4M3 ``[M, G, K]`` codes with unit inner stride and 16-byte rows.
+        A_scales: uint8 UE8M0 ``[M, G * K / 32]`` with unit inner stride.
+        B_preshuffled: ``preshuffle_mxfp8_decode_weight`` of the E4M3
+            ``[G * N, K]`` weight (group ``g`` owns rows ``g * N`` on).
+        B_scales: uint8 UE8M0 ``[G * N, K / 32]`` with unit inner stride.
+        counters: Zeroed int32 split-K counters, at least
+            ``gluon_grouped_mm_mxfp8_decode_quant_num_counters_gfx950`` of
+            them; the launch leaves them zeroed.
+        config: Optional tile config overriding the table (sweeps).
+
+    Returns:
+        E4M3 codes ``[M, G * N]`` and uint8 UE8M0 scales ``[M, G * N / 32]``.
+    """
+    if A.ndim != 3 or B_preshuffled.ndim != 2:
+        raise ValueError("grouped MXFP8 decode GEMM expects [M, G, K] and [G * N, K]")
+    M, G, K = A.shape
+    if B_preshuffled.shape[0] % G or B_preshuffled.shape[1] != K:
+        raise ValueError("grouped MXFP8 decode GEMM group/K mismatch")
+    N = B_preshuffled.shape[0] // G
+    if config is None:
+        config = _choose_grouped_quant_config(M, G, N, K)
+    if config is None:
+        raise ValueError(
+            f"grouped MXFP8 decode GEMM has no config for M={M} G={G} N={N} K={K}"
+        )
+    if A.dtype != torch.float8_e4m3fn or B_preshuffled.dtype != torch.float8_e4m3fn:
+        raise TypeError("grouped MXFP8 decode GEMM requires E4M3 operands")
+    if (
+        A.stride(2) != 1
+        or A.stride(1) % 16
+        or A.stride(0) % 16
+        or A.data_ptr() % 16
+        or not B_preshuffled.is_contiguous()
+    ):
+        raise ValueError("grouped MXFP8 decode GEMM needs 16-byte aligned rows")
+    _validate_scale("A_scales", A_scales, M, G * K)
+    _validate_scale("B_scales", B_scales, G * N, K)
+    gpt = config[2] // MXFP8_SCALE_GROUP
+    if N % config[1] or config[1] % 32 or K % config[2]:
+        raise ValueError("grouped MXFP8 decode config needs whole tiles")
+    if any(s.stride(0) % gpt or s.data_ptr() % gpt for s in (A_scales, B_scales)):
+        raise ValueError("grouped MXFP8 decode scales need tile-aligned rows")
+    codes = torch.empty((M, G * N), dtype=torch.float8_e4m3fn, device=A.device)
+    scales = torch.empty(
+        (M, G * N // MXFP8_SCALE_GROUP), dtype=torch.uint8, device=A.device
+    )
+    _launch(
+        A,
+        B_preshuffled,
+        A_scales,
+        B_scales,
+        codes,
+        config,
+        counters,
+        None,
+        B_preshuffled,
+        group_n=N,
+        quant=(codes, scales),
+    )
+    return codes, scales
+
+
 __all__ = [
+    "gluon_grouped_mm_mxfp8_decode_quant_num_counters_gfx950",
+    "launch_gluon_grouped_mm_mxfp8_decode_quant_gfx950",
+    "supports_gluon_grouped_mm_mxfp8_decode_quant_gfx950",
     "preshuffle_mxfp8_decode_weight",
     "supports_preshuffled_mxfp8_decode_gfx950",
     "gluon_mm_mxfp8_decode_num_counters_gfx950",
