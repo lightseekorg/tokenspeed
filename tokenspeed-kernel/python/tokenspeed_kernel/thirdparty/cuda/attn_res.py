@@ -22,24 +22,16 @@
 # compiled ``.so`` exports ``attn_res_fwd`` via tvm_ffi.
 import functools
 from dataclasses import dataclass
-from pathlib import Path
 
 import torch
 import torch.distributed as dist
 from tokenspeed_kernel.platform import pdl_enabled
+from tokenspeed_kernel.thirdparty.cuda._prebuilt import load_prebuilt_library
 
 
 @functools.cache
 def _load_attn_res_module():
-    import tvm_ffi
-
-    so_path = Path(__file__).resolve().parent / "objs" / "attn_res" / "attn_res.so"
-    if not so_path.exists():
-        raise RuntimeError(
-            f"tokenspeed_kernel attn_res library not found at {so_path}. "
-            "Run: pip install -e tokenspeed_kernel/python/"
-        )
-    return tvm_ffi.load_module(str(so_path))
+    return load_prebuilt_library("attn_res")
 
 
 def has_attn_res_fwd() -> bool:

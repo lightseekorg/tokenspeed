@@ -28,9 +28,12 @@ scales is numerically valid only on the bf16 path.
 from __future__ import annotations
 
 import functools
-from pathlib import Path
 
 import torch
+from tokenspeed_kernel.thirdparty.cuda._prebuilt import (
+    load_prebuilt_library,
+    prebuilt_library_path,
+)
 
 # ScalarType id for float4_e2m1f, matching the C++ ScalarType bit encoding
 # (exponent=2:8b | mantissa=1:8b | signed=1:1b | bias=0:32b |
@@ -43,27 +46,15 @@ FLOAT4_E2M1F_ID = (2) | (1 << 8) | (1 << 16) | (0 << 17) | (1 << 49) | (0 << 50)
 _MAX_THREAD_N = 256
 
 
-def _objs_dir() -> Path:
-    return Path(__file__).resolve().parent / "objs"
-
-
 @functools.cache
 def _load_marlin_moe_module():
     """Load the pre-compiled marlin_moe shared library via TVM FFI."""
-    import tvm_ffi
-
-    so_path = _objs_dir() / "marlin_moe" / "marlin_moe.so"
-    if not so_path.exists():
-        raise RuntimeError(
-            f"tokenspeed_kernel marlin_moe library not found at {so_path}. "
-            "Run `pip install -e tokenspeed_kernel/python/` to build."
-        )
-    return tvm_ffi.load_module(str(so_path))
+    return load_prebuilt_library("marlin_moe")
 
 
 def is_marlin_moe_available() -> bool:
     """Report whether the pre-compiled marlin_moe library is present."""
-    return (_objs_dir() / "marlin_moe" / "marlin_moe.so").exists()
+    return prebuilt_library_path("marlin_moe").exists()
 
 
 def _empty(device: torch.device, dtype: torch.dtype) -> torch.Tensor:

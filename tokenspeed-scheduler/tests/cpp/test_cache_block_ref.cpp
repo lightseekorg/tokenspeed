@@ -373,5 +373,180 @@ TEST(CacheBlockRefTest, LiveControlsStayStableWhileOtherControlsGrowAndRecycle) 
     EXPECT_EQ(pool.NumEmptyLcmBlocks(), 2000);
 }
 
+TEST(CacheBlockRefTest, PinnedCounterBindingTracksPrimaryAndSecondaryAcrossTransitions) {
+    BlockPool pool(2, {1});
+    std::int32_t primary = 0;
+    std::int32_t secondary = 0;
+
+    CacheBlockRef external;
+    {
+        CacheBlockRef owner = pool.AcquireBlock(0);
+        CacheBlockPinnedCounterBinding binding;
+        binding.Bind(owner, &primary, &secondary);
+        EXPECT_EQ(primary, 0);
+        EXPECT_EQ(secondary, 0);
+        EXPECT_FALSE(owner.IsSharedOrPending());
+
+        {
+            CacheBlockRef pin1 = owner;
+            EXPECT_EQ(primary, 1);
+            EXPECT_EQ(secondary, 1);
+            EXPECT_TRUE(owner.IsSharedOrPending());
+
+            CacheBlockRef pin2 = pin1;
+            EXPECT_EQ(primary, 1);
+            EXPECT_EQ(secondary, 1);
+
+            pin1.reset();
+            EXPECT_EQ(primary, 1);
+            EXPECT_EQ(secondary, 1);
+        }
+        EXPECT_EQ(primary, 0);
+        EXPECT_EQ(secondary, 0);
+        EXPECT_FALSE(owner.IsSharedOrPending());
+
+        // Binding an already-shared block immediately counts it; leaving scope
+        // unbinds before the external reference dies.
+        external = owner;
+        EXPECT_EQ(primary, 1);
+        EXPECT_EQ(secondary, 1);
+    }
+    EXPECT_EQ(primary, 0);
+    EXPECT_EQ(secondary, 0);
+    external.reset();
+    EXPECT_EQ(primary, 0);
+    EXPECT_EQ(secondary, 0);
+    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 2);
+}
+
+TEST(CacheBlockRefTest, PinnedCounterBindingStaysConsistentAcrossPeerReleaseAndClose) {
+    BlockPool pool(2, {1});
+    std::int32_t primary = 0;
+    std::int32_t secondary = 0;
+    CacheBlockRef owner = pool.AcquireBlock(0);
+    std::vector<CacheBlockRef> held{owner};
+    CacheBlockPinnedCounterBinding binding;
+    binding.Bind(owner, &primary, &secondary);
+    EXPECT_EQ(primary, 1);
+    EXPECT_EQ(secondary, 1);
+
+    PeerPinRelease ticket(held);
+    std::thread peer([&] { EXPECT_TRUE(ticket.Release()); });
+    peer.join();
+    EXPECT_EQ(owner.use_count(), 1u);
+    EXPECT_TRUE(owner.IsSharedOrPending());
+    EXPECT_EQ(primary, 1);
+    EXPECT_EQ(secondary, 1);
+
+    // Retaining while kPending is set must not double-count.
+    {
+        CacheBlockRef local = owner;
+        EXPECT_EQ(primary, 1);
+        EXPECT_EQ(secondary, 1);
+        ticket.Close();
+        EXPECT_EQ(primary, 1);
+        EXPECT_EQ(secondary, 1);
+    }
+    EXPECT_EQ(primary, 0);
+    EXPECT_EQ(secondary, 0);
+    EXPECT_FALSE(owner.IsSharedOrPending());
+    binding.Reset();
+    owner.reset();
+    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 2);
+}
+
+TEST(CacheBlockRefTest, PinnedCounterBindingUnbindsCleanlyBeforeDeferredPeerClose) {
+    BlockPool pool(2, {1});
+    std::int32_t primary = 0;
+    std::int32_t secondary = 0;
+    CacheBlockRef owner = pool.AcquireBlock(0);
+    std::vector<CacheBlockRef> held{owner};
+    CacheBlockPinnedCounterBinding binding;
+    binding.Bind(owner, &primary, &secondary);
+    ASSERT_EQ(primary, 1);
+
+    PeerPinRelease ticket(held);
+    std::thread peer([&] { EXPECT_TRUE(ticket.Release()); });
+    peer.join();
+    EXPECT_TRUE(owner.IsSharedOrPending());
+
+    // Simulate eviction while kPending is still armed: unbind and drop owner
+    // before Close() runs on the scheduler thread.
+    binding.Reset();
+    EXPECT_EQ(primary, 0);
+    EXPECT_EQ(secondary, 0);
+    owner.reset();
+    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 1);
+
+    ticket.Close();
+    EXPECT_EQ(primary, 0);
+    EXPECT_EQ(secondary, 0);
+    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 2);
+}
+
+TEST(CacheBlockRefTest, PinnedCounterBindingHandlesConcurrentRetainAndReleaseWithPeerUnpin) {
+    BlockPool pool(2, {1});
+    std::int32_t primary = 0;
+    std::int32_t secondary = 0;
+    for (int iter = 0; iter < 200; ++iter) {
+        CacheBlockRef owner = pool.AcquireBlock(0);
+        std::vector<CacheBlockRef> held{owner};
+        CacheBlockPinnedCounterBinding binding;
+        binding.Bind(owner, &primary, &secondary);
+        ASSERT_EQ(primary, 1);
+        ASSERT_EQ(secondary, 1);
+
+        PeerPinRelease ticket(held);
+        std::thread peer([&] { EXPECT_TRUE(ticket.Release()); });
+        {
+            CacheBlockRef local = owner;
+            EXPECT_EQ(primary, 1);
+            EXPECT_EQ(secondary, 1);
+        }
+        peer.join();
+        ticket.Close();
+        EXPECT_EQ(primary, 0);
+        EXPECT_EQ(secondary, 0);
+        binding.Reset();
+        owner.reset();
+    }
+    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 2);
+}
+
+TEST(CacheBlockRefTest, PinnedCounterBindingCompactLayoutAndRebind) {
+    static_assert(sizeof(internal_cache_block_ref::CacheBlockControl) <= 64);
+    static_assert(sizeof(CacheBlockPinnedCounterBinding) == sizeof(void*));
+    BlockPool pool(2, {1});
+    std::int32_t c1 = 0;
+    std::int32_t c2 = 0;
+    CacheBlockRef first = pool.AcquireBlock(0);
+    CacheBlockRef second = pool.AcquireBlock(0);
+    CacheBlockPinnedCounterBinding binding;
+    binding.Bind(first, &c1, &c2);
+    EXPECT_TRUE(first.HasPinnedCounterBinding());
+    EXPECT_FALSE(second.HasPinnedCounterBinding());
+    {
+        CacheBlockRef first_pin = first;
+        EXPECT_EQ(c1, 1);
+        EXPECT_EQ(c2, 1);
+        // Rebinding to another block unbinds the previous block cleanly.
+        binding.Bind(second, &c1, &c2);
+        EXPECT_FALSE(first.HasPinnedCounterBinding());
+        EXPECT_TRUE(second.HasPinnedCounterBinding());
+        EXPECT_EQ(c1, 0);
+        EXPECT_EQ(c2, 0);
+        CacheBlockRef second_pin = second;
+        EXPECT_EQ(c1, 1);
+        EXPECT_EQ(c2, 1);
+    }
+    EXPECT_EQ(c1, 0);
+    EXPECT_EQ(c2, 0);
+    binding.Reset();
+    EXPECT_FALSE(second.HasPinnedCounterBinding());
+    first.reset();
+    second.reset();
+    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 2);
+}
+
 }  // namespace
 }  // namespace tokenspeed::test

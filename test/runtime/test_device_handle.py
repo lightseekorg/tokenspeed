@@ -1645,7 +1645,7 @@ def test_the_forward_thread_takes_the_device_the_handle_was_built_on():
 
     def forward_thread(handle):
         seen.append(torch.cuda.current_device())
-        handle.bind_forward_thread()
+        handle.bind_device_thread()
         seen.append(torch.cuda.current_device())
 
     previous = torch.cuda.current_device()
@@ -2016,8 +2016,10 @@ class _SleepPool:
     def __init__(self, trace) -> None:
         self._trace = trace
         self.arena = _SleepArena(trace)
+        self.skipped_regions = []
 
-    def clear_kv_buffers(self) -> None:
+    def clear_kv_buffers(self, *, freshly_restored_host_regions=frozenset()) -> None:
+        self.skipped_regions.append(freshly_restored_host_regions)
         self._trace.append("clear_kv_buffers")
 
 
@@ -2090,6 +2092,30 @@ def test_kv_release_quiesces_copies_and_deregisters_the_peer():
     assert trace == ["clear_kv_buffers", "peer.register"]
 
 
+def test_kv_release_frees_host_storage_after_peer_deregister():
+    trace = []
+    executor = _SleepExecutor(trace)
+    executor.token_to_kv_pool.arena.release_host_storage = (
+        lambda *, synchronized=False: trace.append(
+            ("arena.release_host_storage", synchronized)
+        )
+    )
+    handle = DeviceHandle(
+        executor,
+        kv_transfer=_RegisteringDecodePeer(trace),
+        fence_l2_transfers_before_forward=False,
+    )
+
+    handle.prepare_kv_release()
+    # Host physical pages must only be unpinned/released after RDMA MRs are gone.
+    assert trace == [
+        "arena.synchronize",
+        "device.synchronize",
+        "peer.deregister",
+        ("arena.release_host_storage", True),
+    ]
+
+
 def test_kv_release_without_a_peer_only_quiesces_and_repairs():
     trace = []
     handle = DeviceHandle(
@@ -2127,7 +2153,49 @@ def test_replica_kv_resume_completes_clear_before_registration_and_reply():
     ]
 
 
-def test_release_and_resume_weights_manage_moe_external_storage(monkeypatch):
+def test_host_sleep_follows_weights_and_failed_registration_blocks_wake():
+    from tokenspeed.runtime.execution.weight_memory import WeightMemoryState
+
+    trace = []
+    executor = _SleepExecutor(trace)
+    executor.model_runner = SimpleNamespace(model=torch.nn.Identity())
+    state = WeightMemoryState(policy="cpu_backup", models=[])
+
+    def fail_restore():
+        trace.append("host.restore")
+        raise RuntimeError("Host registration failed")
+
+    handle = DeviceHandle(
+        executor,
+        weight_memory=state,
+        host_cache_sleep=SimpleNamespace(
+            release=lambda: trace.append("host.release"), restore=fail_restore
+        ),
+        fence_l2_transfers_before_forward=False,
+    )
+    adapter = SimpleNamespace(
+        pause=lambda tag: trace.append(tag), resume=lambda tag: trace.append(tag)
+    )
+    handle.prepare_kv_release()
+    assert "host.release" not in trace
+    trace.clear()
+    handle.release_weights(adapter)
+    assert trace == ["device.synchronize", "host.release", "weights"]
+    trace.clear()
+    with pytest.raises(RuntimeError, match="Host registration failed"):
+        handle.resume_weights(adapter)
+    assert trace == ["weights", "host.restore"]
+    assert state.failed and not state.resident
+    with pytest.raises(RuntimeError, match="weight transition failed"):
+        state.require_usable()
+    with pytest.raises(RuntimeError, match="weight transition failed"):
+        state.before_kv_resume()
+
+
+@pytest.mark.parametrize("host_sleep", [False, True])
+def test_release_and_resume_weights_manage_moe_external_storage(
+    monkeypatch, host_sleep
+):
     from tokenspeed_kernel.ops.communication.peer_weights import PreparedExpertWeights
 
     from tokenspeed.runtime.execution.weight_memory import WeightMemoryState
@@ -2204,9 +2272,18 @@ def test_release_and_resume_weights_manage_moe_external_storage(monkeypatch):
     executor.model_runner = SimpleNamespace(model=target_model)
     executor.draft_model_runner = SimpleNamespace(model=draft_model)
     adapter = _RecordingAdapter()
+
+    class _HostPool:
+        def release(self):
+            trace.append("host.release")
+
+        def restore(self):
+            trace.append("host.restore")
+
     handle = DeviceHandle(
         executor,
         weight_memory=WeightMemoryState(policy="cpu_backup", models=[]),
+        host_cache_sleep=_HostPool() if host_sleep else None,
         fence_l2_transfers_before_forward=False,
     )
 
@@ -2215,6 +2292,7 @@ def test_release_and_resume_weights_manage_moe_external_storage(monkeypatch):
         handle.release_weights(adapter)
         assert trace == [
             "device.synchronize",
+            *(["host.release"] if host_sleep else []),
             ("target", "release", True),
             ("draft", "release", True),
             ("adapter.pause", "weights"),
@@ -2225,6 +2303,7 @@ def test_release_and_resume_weights_manage_moe_external_storage(monkeypatch):
             ("adapter.resume", "weights"),
             ("target", "resume", True),
             ("draft", "resume", True),
+            *(["host.restore"] if host_sleep else []),
         ]
 
 
@@ -2304,6 +2383,32 @@ def test_ascend_weights_only_sleep_keeps_cache_pages_usable():
     finally:
         saver.resume()
     torch.testing.assert_close(weight.cpu(), torch.full((16,), 17))
+
+
+@pytest.mark.parametrize(
+    ("policy", "stale", "clear"),
+    [
+        ("cpu_backup", False, False),
+        ("cpu_backup", True, True),
+        ("discard", False, True),
+    ],
+)
+def test_ascend_kv_resume_keeps_fresh_host_regions(policy, stale, clear):
+    from tokenspeed.runtime.execution.ascend_memory_saver_device import (
+        AscendMemorySaverDeviceHandle,
+    )
+
+    executor = _SleepExecutor([])
+    handle = AscendMemorySaverDeviceHandle(
+        executor,
+        weight_memory=SimpleNamespace(policy=policy),
+        fence_l2_transfers_before_forward=False,
+    )
+    handle._stale_kv_backup = stale
+    restored = frozenset({"host-kv"})
+    handle._restore_kv_contents(freshly_restored_host_regions=restored)
+    assert executor.token_to_kv_pool.skipped_regions == ([restored] if clear else [])
+    assert not handle._stale_kv_backup
 
 
 def test_ascend_saver_forwards_replay_retirement():

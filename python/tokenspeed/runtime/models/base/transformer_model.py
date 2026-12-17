@@ -146,8 +146,11 @@ class BaseTransformerModel(nn.Module):
                 self.embed_tokens.tp_size > 1
                 and first_layer.comm_manager.should_fuse_input(input_ids.shape[0])
             )
+            # A query-sharded forward (LongCat) embeds only this rank's rows.
             hidden_states = self.embed_tokens(
-                input_ids, reduce_results=not fuse_embed_reduce
+                input_ids,
+                reduce_results=not fuse_embed_reduce,
+                query_shard=ctx.query_shard,
             )
             if fuse_embed_reduce:
                 residual = torch.zeros_like(hidden_states)
@@ -192,9 +195,9 @@ class BaseTransformerModel(nn.Module):
                 hidden_states, residual, ctx, self.norm
             )
 
-            # Capture index num_layers + 1 (EAGLE3's id num_layers, DFLASH's
-            # last layer id) selects the final norm's output residual as an
-            # aux state, gathered across attn-TP as the in-loop captures are.
+            # Capture index num_layers + 1 (the last layer's output) selects the
+            # final norm's output residual as an aux state, gathered across
+            # attn-TP as the in-loop captures are.
             if (
                 aux_hidden_states is not None
                 and final_residual is not None

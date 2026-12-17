@@ -27,13 +27,14 @@ from tokenspeed_kernel.ops.communication._cuda.peer_copy import (
     CopyEngineWorker,
     SequenceFlags,
     build_copy_schedule,
+    load_peer_copy_module,
 )
 from tokenspeed_kernel.platform import ArchVersion, current_platform
 from utils import is_nvidia
 
 needs_gpu = pytest.mark.skipif(
-    not is_nvidia() or current_platform().arch_version < ArchVersion(10, 0),
-    reason="DWDP copy-engine worker needs a Blackwell GPU with CUDA 13",
+    not is_nvidia() or current_platform().arch_version < ArchVersion(9, 0),
+    reason="The CUDA peer weight store requires Hopper or newer",
 )
 
 
@@ -89,17 +90,48 @@ def test_schedule_order_is_fixed_per_rank_and_differs_across_ranks():
     assert len({tuple(order(rank)) for rank in range(16)}) > 1
 
 
+@pytest.fixture(params=["auto", "mapped_host"])
+def flags(request):
+    device = torch.device("cuda", torch.cuda.current_device())
+    if request.param == "auto":
+        return SequenceFlags.for_device(4, device)
+    counters = SequenceFlags(4, device, host_mapped=True)
+    assert counters.values.is_pinned()
+    return counters
+
+
+@needs_gpu
+def test_sequence_flags_preserve_64_bit_values_across_resets(flags):
+    device = torch.device("cuda", torch.cuda.current_device())
+    writer, reader = (torch.cuda.Stream(device=device) for _ in range(2))
+    assert flags.values.tolist() == [0] * 4
+    for cycle in range(2):
+        # A resumed store reuses its counters after quiescing both streams.
+        flags.values.zero_()
+        torch.cuda.synchronize()
+        value = (1 << 40) + cycle
+        flags.write(3, value, writer)
+        flags.wait(3, value, reader)
+        flags.write(1, value + 1, reader)
+        reader.synchronize()
+        assert flags.values.tolist() == [0, value + 1, 0, value]
+
+
 @needs_gpu
 @pytest.mark.parametrize("batch_copies", [1, 5, 4096])
-def test_worker_copies_after_release_and_before_ready_readers(batch_copies):
+@pytest.mark.parametrize("batch_copy", [False, True])
+def test_worker_copies_after_release_and_before_ready_readers(
+    flags, batch_copies, batch_copy
+):
+    if batch_copy and not load_peer_copy_module().supports_batch_copy():
+        pytest.skip("Batched copies require driver API 12.8")
     device = torch.device("cuda", torch.cuda.current_device())
     copy_stream, writer, reader = (torch.cuda.Stream(device=device) for _ in range(3))
     src = torch.zeros(3 << 20, dtype=torch.uint8, device=device)
     dst = torch.zeros_like(src)
     seen = torch.empty_like(src)
     pattern = (torch.arange(src.numel(), device=device) % 251).to(torch.uint8)
-    flags = SequenceFlags(2, device)
-    worker = CopyEngineWorker(device, copy_stream, batch_copies)
+    worker = CopyEngineWorker(device, copy_stream, batch_copies, batch_copy=batch_copy)
     try:
         schedule = build_copy_schedule(
             {1: [(dst.data_ptr(), src.data_ptr(), src.numel())]}, ranks=64, rank=0
@@ -139,9 +171,12 @@ def test_shared_stream_endpoints_order_jobs_and_keep_separate_layers(
     middle = torch.zeros_like(source)
     output = torch.zeros_like(source)
     seen = torch.empty_like(source)
-    flags_a, flags_b = SequenceFlags(2, device), SequenceFlags(2, device)
-    parent = CopyEngineWorker(device, stream, 1)
-    child = CopyEngineWorker(device, stream, 5)
+    flags_a = SequenceFlags.for_device(2, device)
+    flags_b = SequenceFlags(2, device, host_mapped=True)
+    parent = CopyEngineWorker(
+        device, stream, 1, batch_copy=load_peer_copy_module().supports_batch_copy()
+    )
+    child = CopyEngineWorker(device, stream, 5, batch_copy=False)
     parent.set_layer(
         7,
         build_copy_schedule(

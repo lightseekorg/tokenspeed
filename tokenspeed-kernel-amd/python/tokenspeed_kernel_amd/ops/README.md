@@ -3044,6 +3044,10 @@ single-buffered loop's bit for bit.
 Every split stores its partial and LSE (-inf for rows without keys in it), so
 the reduce does not read cache lengths.
 
+The sliding-window split kernel merges in the same launch with the dense BF16
+decode protocol above: write-through partials, a relaxed arrival counter, and a
+merge in split order by the last arrival with cache-bypassing loads.
+
 #### Balanced split schedule
 
 Under a captured graph the split count above follows the padded batch, so a
@@ -3056,9 +3060,9 @@ to `mha_decode_with_kvcache`, which then selects
 `gluon_mha_decode_balanced_reduce_gfx950`.
 
 - Full attention only. Every split covers the same number of pages, the
-  fewest whose work items fit 512 (two per CU), at least 2 and at most 128
+  fewest whose work items fit 1024 (four per CU), at least 2 and at most 128
   splits per request; a padding request takes one. The grid holds at most
-  max(512, one per row block) items; positions past the last item exit.
+  max(1024, one per row block) items; positions past the last item exit.
 - A workgroup finds its request by comparing its slot with 64 requests' first
   slots per round of vector loads, and items run in XCD-contiguous order
   (`_remap_xcd`), so the row blocks of a slot, which read the same pages, share
@@ -3071,12 +3075,14 @@ to `mha_decode_with_kvcache`, which then selects
   count, stored next to each other, and loads them 16 bytes per lane in one
   tile of 16 or 64 splits. A row without keys merges to its sink alone.
 - The choice is by shape only: calls whose rows of one KV head take a multi-wave
-  workgroup (for example, speculative verify) take the schedule. There it
-  matched or beat the split grid at every batch (1-64 requests) and length
-  (8k-190k, uniform and mixed) measured on MI355X, counting the 4-7 us schedule
-  once per step; one-wave workgroups (plain decode) lost up to ~20% on uniform
-  batches of 4 or more requests and keep the split grid. Batch sizes and lengths
-  are runtime values: the kernels compile once per layer shape.
+  workgroup (for example, speculative verify) take the schedule. There, at two
+  workgroups per CU, it matched or beat the split grid at every batch (1-64
+  requests) and length (8k-190k, uniform and mixed) measured on MI355X,
+  counting the 4-7 us schedule once per step; four per CU was measured faster
+  than two at 20-32 requests and ~190k mean context. One-wave workgroups
+  (plain decode) lost up to ~20% on uniform batches of 4 or more requests and
+  keep the split grid. Batch sizes and lengths are runtime values: the kernels
+  compile once per layer shape.
 
 ### gfx950 MHA prefill
 
@@ -3682,7 +3688,19 @@ tile widths are capped to limit register pressure. A bounded CPU cache reuses
 configuration choices across calls. Split counts need not be powers of two;
 the final reduction masks unused partial-result slots.
 
-The gfx950 implementation uses CDNA4 buffer loads and 64-lane waves. The gfx1250
+On gfx950 each logit is read once, so the loads are non-temporal. For
+vocabularies with at least 180,000 columns and batches of 33 rows through 128
+rows, each row splits into 32,768-element tiles. Smaller batches split each
+row into narrower tiles, and larger batches use one program per row.
+The row count selects the kernel and its tile: during warmup
+(`is_warming_up()`) the operator compiles every kernel and tile that any row
+count and either output dtype select, so a new batch size compiles nothing
+while serving. The output stride is a compile-time value. Warmup compiles the
+stride of the warmed buffer and the unit stride.
+
+The gfx950 implementation uses CDNA4 buffer loads and 64-lane waves. Each
+program advances the logits pointer to its row in int64, so the 32-bit
+buffer-load offsets stay within one row at any row count. The gfx1250
 port uses 32-lane waves and buffer loads for split reductions and single tiles.
 Larger rows use double-buffered TDM loads, overlapping the next tile's transfer
 with per-lane candidate updates and reducing across lanes once per row. The
@@ -3709,27 +3727,38 @@ CUDA kernels serve SM90 onward. Both solutions return the same results.
   order. It writes FP32 logits, their ids, and with `top_k > 0` the draft
   top-k probabilities and ids. The probabilities equal `torch.softmax` bit for
   bit; tied probabilities go in slot order.
-- The tail covers NC in 32, 64, 128 and 256, `R * NC <= 1024` and
-  `top_k <= 32`. Row counts and strides are runtime arguments; `k`, `NC`, `R`,
-  `top_k` and the split sizes, which `N` fixes, are compile-time.
+- The shard top-k keeps up to 256 ids a row. The tail covers NC in 32, 64,
+  128 and 256, `R * NC <= 1024` and `top_k <= 32`. Row counts and strides
+  are runtime arguments; `k`, `NC`, `R`, `top_k` and the split count, which
+  `N` fixes, are compile-time.
+- The shard top-k allocates a scratch pool of `ceil(N / 4096) * k * 8` bytes
+  a row: 61 KiB at `N = 248320` and `k = 128`, 19 MiB at 320 draft rows (80
+  requests at a tree top-k of 4).
 
 #### Algorithm
 
-The shard top-k is a radix select on the order-preserving 16-bit key of each
-BF16 score. Each row splits into up to 16 column ranges, and each workgroup
-loops over register tiles of up to 2048 columns in its range. Two histogram
-passes find the k-th largest key, one byte at a time, using `gl.histogram`.
-Each split writes its own histogram, so no atomics are needed. A per-row
-kernel sums the split histograms, finds the k-th key, and takes prefix sums
-of each split's counts above it and tied with it. Those prefix sums are the
-split's output bases. The emit pass rereads the scores and places each key
-with a tile prefix sum. It skips the scans of tiles that hold none of the k
-keys.
+The shard top-k selects on the order-preserving 16-bit key of each BF16 score,
+in two launches. The first, `gluon_eagle4_shard_topk_local_gfx950`, splits
+each row into 4096-column ranges, one workgroup each, and reads its range into
+registers once. A binary search over the key range, one count reduction a
+step, finds the range's k-th largest key; one packed prefix sum ranks the keys
+above it and its ties, and the workgroup writes its k largest to a per-row
+pool: keys above the k-th largest by column, then its first ties by column,
+padded with -1; a last range of fewer than k columns writes them all by
+column. The row's k largest are among the ranges' k largest, and the row's
+k-th largest is at least each full range's, so the pool's keys above the row's
+k-th largest, and its ties, are each already in column order. The second,
+`gluon_eagle4_shard_topk_gfx950`, runs the same select over the pool in
+registers, one workgroup per row, and writes the ids. No pass rereads the
+scores, and no atomics are needed. The search replaces byte-wise
+`gl.histogram` passes, which cost several count reductions per element on
+gfx950.
 
 The tail runs one workgroup per row, with one element per gathered candidate.
-For `R > 1` it runs the same two-byte select in registers and scatters the NC
-kept candidates into the output. A barrier orders those writes before the
-softmax reads them back in slot order. The softmax repeats torch's
+For `R > 1` it runs a two-byte select in registers with `gl.histogram` and
+scatters the NC kept candidates into the output. At `R * NC <= 1024` that is
+cheaper than the shard top-k's 16-step search. A barrier orders those writes
+before the softmax reads them back in slot order. The softmax repeats torch's
 64-lane-wave reduction. Lane `l` of a `min(NC, 64)`-wide warp adds
 `exp(x - max)` over slots `l`, `l + warp`, and so on. The lanes then combine
 by xor butterfly, written as repeated half folds of a reshaped vector, with
@@ -4615,8 +4644,9 @@ monokernel, it does not keep the regular path's activation quantization
 Every registration of the `kimi_k3` MoE-tail API keeps this contract.
 
 - Scope: one Kimi-K3-family decoder layer's work after the attention core,
-  for the rows of one request's decode or speculative verify step, with one
-  tensor-parallel group for attention and MoE. A registration declares the
+  for the rows of one request's decode or speculative verify step, or of
+  several requests' steps in one launch, with one tensor-parallel group for
+  attention and MoE. A registration declares the
   shapes (`KimiK3MoeTailShape`), expert weight formats and platforms it
   serves as traits. For any other shape, `kimi_k3_moe_tail_expert_layout`
   returns `None`, and the model keeps the regular path.
@@ -4624,7 +4654,9 @@ Every registration of the `kimi_k3` MoE-tail API keeps this contract.
   registration reads. The MoE layers store their banks in that layout, and
   `pack_kimi_k3_moe_tail_layer` refuses weights of any other dtype, shape or
   layout.
-- A tail's row count (`shape.rows`) is fixed. A layer's launch options (its
+- A tail's row count (`shape.rows`) is one request's. A packed layer also
+  takes the row counts that `kimi_k3_moe_tail_rows` returns for it, several
+  requests' rows in one launch. A layer's launch options (its
   index, whether it starts a step, its residual-block state, its norm
   epsilons and whether it writes the next layer's input) are fixed when it
   is packed.
@@ -4644,7 +4676,8 @@ Every registration of the `kimi_k3` MoE-tail API keeps this contract.
 #### Algorithm
 
 This kernel serves Kimi-K3 and K3.1 at TP8 (hidden size 7168, latent size
-3584, 896 routed experts) at up to eight rows, on gfx950 with 256 to 1024
+3584, 896 routed experts) at up to sixteen rows (one request's verify rows,
+or two requests'), on gfx950 with 256 to 1024
 compute units: all 256 workgroups are resident at once. Its routed experts
 read N16 banks and run A4W4: the normalized latent rows and the SiTU outputs
 are quantized to MXFP4, with one E8M0 scale per 32 values rounded up from
@@ -4658,16 +4691,18 @@ Workgroups hand off through eight-byte tagged pairs, a payload and the
 step's tag read by one atomic load. Across ranks, the reductions use
 four-byte exchange words that each consumer re-arms after reading, and the
 router logits' partials and the quantized latent rows travel as tagged pairs
-in every rank's peer buffer. A reduction across ranks adds the eight ranks'
-words in rank order, so every rank computes the same sums. One group of
-workgroups projects the attention output while another reduces it slice by
-slice, mixes the residual blocks and normalizes. The router, latent and
-shared-expert projections then read the tagged rows. Every workgroup takes
-routed gate/up tasks over the sorted union of the rows' experts, then down
-tasks, and the shared-expert and latent up projections add into the
-exchanged layer output. Each task issues its weight loads before it waits
-on its inputs. The kernel is modified from sgl-amd-mono (Apache License
-2.0); see `THIRDPARTYNOTICES`.
+in every rank's peer buffer. A launch of up to eight rows uses the
+one-request buffer regions; a wider launch uses its own regions past them,
+so one-request launches keep their layout. A reduction across ranks adds the
+eight ranks' words in rank order, so every rank computes the same sums. One
+group of workgroups projects the attention output while another reduces it
+slice by slice, mixes the residual blocks and normalizes. The router, latent
+and shared-expert projections then read the tagged rows. Every workgroup
+takes routed gate/up tasks over the sorted union of the rows' experts, then
+down tasks, and the shared-expert and latent up projections add into the
+exchanged layer output. Each task issues its weight loads before it waits on
+its inputs. The kernel is modified from sgl-amd-mono (Apache License 2.0);
+see `THIRDPARTYNOTICES`.
 
 ## Residual
 
@@ -5203,3 +5238,27 @@ Each CTA walks the stages in plan order and runs its tasks of each stage. A
 stage reads only regions that earlier stages write, so the launch cannot
 deadlock. A task issues its weight loads before it polls its
 inputs. Thus weights stream while earlier stages compute.
+
+## gfx950 MXFP8 experts with generalized SwiGLU
+
+`gfx950/moe/mxfp8.py` consumes row-major E4M3 weights and activations with
+per-32 UE8M0 scales. The existing device aligner groups packed token/slot IDs
+by expert. Gate/up and down share the registered
+`gluon_mxfp8_precomputed_moe_apply_gfx950` projection kernel, using native
+scaled MFMAs with FP32 accumulation. Gate/up applies
+`min(gate, limit) * sigmoid(alpha * min(gate, limit)) *
+(clamp(up, -limit, limit) + beta)`, then rounds to BF16. The caller quantizes
+that intermediate to MXFP8 for down projection. The combine companion sums
+FP32 down outputs in route-slot order and rounds once to BF16.
+
+The provider uses a fixed 16-row, 64-column, 512-reduction tile for both
+projections. The aligner pads each expert to the same 16-row granularity.
+This configuration improves all measured TP4/TP8 projection shapes without
+specializing on live batch counts. The launcher accepts explicit tile
+dimensions for kernel tuning; they are static throughout serving.
+
+Dimensions are multiples of 32; column/reduction tile tails are masked.
+Token counts remain runtime values. Expert and route offsets are widened
+before multiplication. Invalid routes produce zero, and duplicate experts
+keep independent slots. The caller owns all intermediates; these kernels
+retain no persistent allocation or external-library state.

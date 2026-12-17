@@ -119,7 +119,7 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         shard = sm_id & (self.kWorkShards - 1)
         leader = is_first_thread(tid)
         local_work = atomic_add(
-            workspace.br_,
+            workspace.local_,
             self.Workspace.DirectPushWorkHeadOffset(shard, set),
             0,
             1,
@@ -136,6 +136,9 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
 
     @device_method
     def WaitForPayloadBlocks(self, workspace, work, tid):
+        arrival_masks = self.Workspace.L1PayloadArrivalMasks(
+            workspace, workspace.rank_id_
+        )
         subblocks = (work.work_m + self.kSortedTokenBlock - 1) // self.kSortedTokenBlock
         for subblock in range(subblocks):
             rows = l.minimum(
@@ -147,10 +150,8 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
             pending = l.full((), True, l.int1)
             while pending:
                 observed = BufferResource.LoadU32(
-                    workspace.br_,
-                    self.Workspace.L1PayloadArrivalMaskOffset(
-                        workspace.rank_id_, work.pool_block + subblock
-                    ),
+                    arrival_masks,
+                    (work.pool_block + subblock) * 4,
                     0,
                     BufferResource.kSC0Bit | BufferResource.kSC1Bit,
                 )
@@ -179,7 +180,10 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         self.WaitForPayloadBlocks(workspace, work, tid)
         pool_base = work.pool_row
         input_state = self.Input.Initialize(
-            workspace.br_, workspace.rank_id_, pool_base, work.work_m, self.Workspace
+            self.Workspace.L1TokenRows(
+                workspace, workspace.rank_id_, pool_base, self.Input.kGroupM
+            ),
+            work.work_m,
         )
         self.Input.PrepareScales(input_state, shm, wid, wtid, self.Stage1Op.kStage)
         weights = self.W13Weights.Initialize(
@@ -216,7 +220,7 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
                     quant_shm, l.minimum(route, self.Config.kGroupM - 1), quant_col
                 )
                 self.ActivationQuantizer.Store(
-                    workspace.br_,
+                    workspace.local_,
                     self.Workspace.L2TokenBufferOffset(0),
                     self.Workspace.L2ScaleBufferOffset(),
                     pool_base + route,
@@ -234,7 +238,7 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         for subblock in tl.range((work.work_m + 31) // 32, loop_unroll_factor=1):
             prevent_loop_unroll()
             atomic_or(
-                workspace.br_,
+                workspace.local_,
                 self.Workspace.L2ArrivalMaskOffset(work.pool_block + subblock),
                 0,
                 1 << work.tile,
@@ -250,7 +254,7 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         pending = l.full((), True, l.int1)
         while pending:
             observed = BufferResource.LoadU32(
-                workspace.br_,
+                workspace.local_,
                 self.Workspace.L2ArrivalMaskOffset(pool_block),
                 0,
                 BufferResource.kSC0Bit | BufferResource.kSC1Bit,
@@ -299,7 +303,7 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
             stage: l.constexpr
             stage = tile_k & 1
             prefetched = self.Stage2Input.LoadTile(
-                workspace.br_,
+                workspace.local_,
                 value_voffset,
                 value_soffset,
                 scale_voffset,
@@ -512,7 +516,7 @@ class MegaMoECombineKernel(DeviceTemplate):
         wid, wtid = tid // 64, tid % 64
         workspace = self.Workspace.Initialize(base, rank)
         dispatch_epoch = BufferResource.LoadU32(
-            workspace.br_,
+            workspace.control_,
             self.Workspace.DirectPushEpochGateOffset(workspace.rank_id_),
             0,
             BufferResource.kSC0Bit | BufferResource.kSC1Bit,
@@ -531,7 +535,7 @@ class MegaMoECombineKernel(DeviceTemplate):
                 system_fence_acquire()
                 system_fence_release()
                 store_words(
-                    workspace.br_,
+                    workspace.control_,
                     self.Workspace.XGpuEpochSignalOffset(tid, workspace.rank_id_),
                     0,
                     dispatch_epoch,
@@ -546,7 +550,7 @@ class MegaMoECombineKernel(DeviceTemplate):
                 0, 64, layout=l.BlockedLayout([1], [64], [l.num_warps()], [0])
             ).to(l.uint32)
             wait_tensor_signal(
-                workspace,
+                workspace.control_,
                 self.Workspace.XGpuEpochSignalOffset(workspace.rank_id_, peer),
                 dispatch_epoch,
                 peer < self.Config.kNumRanks,
