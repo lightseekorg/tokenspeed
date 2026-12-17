@@ -569,8 +569,7 @@ def _jinja_code(env, tpl: str) -> str:
                 or token_type.startswith("comment")
                 or token_type.startswith("raw")
             ):
-                if not parts or parts[-1] != " ":
-                    parts.append(" ")
+                parts.append(" " * len(value.encode("utf-8")))
             else:
                 parts.append(value)
         return "".join(parts)
@@ -841,11 +840,13 @@ def _smg_template_prep_state(env, tpl: str) -> tuple[tuple, bool]:
             return None
 
     code_tpl = _jinja_code(env, cleaned_tpl)
-    has_boolean_switch = "enable_thinking" in code_tpl or _mentions_thinking_variable(
-        code_tpl
+    has_boolean_switch = (
+        "enable_thinking" in cleaned_tpl or _mentions_thinking_variable(code_tpl)
     )
     boolean_text_default = (
-        not _has_default_thinking_off_literal(code_tpl) if has_boolean_switch else True
+        not _has_default_thinking_off_literal(cleaned_tpl)
+        if has_boolean_switch
+        else True
     )
 
     text_key: str | None = None
@@ -858,13 +859,13 @@ def _smg_template_prep_state(env, tpl: str) -> tuple[tuple, bool]:
         text_key = "reasoning_effort"
         text_default = True
     elif (
-        "thinking_mode ==" in code_tpl
-        or "if thinking_mode" in code_tpl
-        or "thinking_mode is defined" in code_tpl
+        "thinking_mode ==" in cleaned_tpl
+        or "if thinking_mode" in cleaned_tpl
+        or "thinking_mode is defined" in cleaned_tpl
     ):
         text_key = "thinking_mode"
         text_default = False
-    elif "enable_thinking" in code_tpl:
+    elif "enable_thinking" in cleaned_tpl:
         text_key = "enable_thinking"
         text_default = boolean_text_default
     elif _mentions_thinking_variable(code_tpl):

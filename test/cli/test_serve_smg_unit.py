@@ -1393,6 +1393,16 @@ def test_hy4_gateway_format_aligns_with_resolved_markers_or_rejects_mismatch(tmp
         "{{ '<think:opensource>' }}",
         "{{ {'a': {'b': 1}} if thinking == true else '' }}<think>",
     )
+    # Multi-space / multi-line whitespace widths are preserved in _jinja_code() and
+    # raw template substrings govern enable_thinking / thinking_mode detection.
+    assert _smg_retains_legacy_processor_template(
+        "{{ '<think:opensource>' }}",
+        "{% if\n    thinking %}<think>{% endif %}",
+    )
+    assert not _smg_retains_legacy_processor_template(
+        "{{ '<think:opensource>' }}",
+        "{# TODO: enable_thinking #}<think>",
+    )
 
     # Conflicting tokenizer_config.json vs legacy processor chat_template.json
     # templates are rejected in either direction unless an explicit --chat-template
