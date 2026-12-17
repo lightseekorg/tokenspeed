@@ -891,6 +891,12 @@ def test_strided_two_page_cpu_mla_kv_buffer_roundtrip_and_pool_indices_validatio
     )
     assert torch.equal(read_nope, k_nope[[0, 2]])
     assert torch.equal(read_rope, k_rope[[0, 2]])
+    read_nope_f32, read_rope_f32 = pool.read_latent_rows(
+        strided_layer, torch.tensor([1, 7], dtype=torch.int32), torch.float32
+    )
+    assert read_nope_f32.dtype == torch.float32
+    assert torch.equal(read_nope_f32, k_nope[[0, 2]].float())
+    assert torch.equal(read_rope_f32, k_rope[[0, 2]].float())
 
     # 2) hy4_expand_511_plus_current rejects malformed caller-supplied pool_indices.
     q = torch.zeros((2, 4, 128), dtype=torch.bfloat16)
