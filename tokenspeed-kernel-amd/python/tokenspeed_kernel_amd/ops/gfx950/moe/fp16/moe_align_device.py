@@ -382,11 +382,12 @@ def _scatter_kernel(
     # buffer_atomic_add returns the pre-add value (the rank). CDNA3/4 only
     # supports float atomic add, so the counter is fp32 (ranks exact in fp32).
     ones = gl.full([BLOCK], 1.0, gl.float32, layout=L)
-    rank_f = gl.amd.cdna4.buffer_atomic_add(
-        fill_ctr_ptr,
+    rank_f = gl.amd.cdna4.buffer.atomic_add(
+        gl.amd.cdna4.buffer.make_buffer_descriptor(fill_ctr_ptr, 0x7FFFFFFE),
         safe_e,
         ones,
         mask=valid,
+        sem="acq_rel",
     )
     rank = rank_f.to(gl.int32)
     ro = gl.load(row_off_ptr + safe_e, mask=valid, other=0)
