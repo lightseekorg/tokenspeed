@@ -149,8 +149,9 @@ def gluon_msa_nvfp4_decode_scores_gfx950(
             -float("inf"),
         )
         block_scores = gl.max(dots, axis=0)
-        forced = (block < INIT_BLOCKS) | (
-            (block >= gl.maximum(0, row_blocks - LOCAL_BLOCKS)) & (block < row_blocks)
+        # Forced blocks must still be visible to each speculative query.
+        forced = (block < row_blocks) & (
+            (block < INIT_BLOCKS) | (block >= gl.maximum(0, row_blocks - LOCAL_BLOCKS))
         )
         block_scores = gl.where(forced, float("inf"), block_scores)
         gl.store(

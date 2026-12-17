@@ -135,9 +135,10 @@ def reference(query, cache, table, lens, width, scale, initial, local):
 
 
 @pytest.mark.parametrize(
-    "width,heads,dim", [(1, 1, 128), (3, 2, 64), (4, 1, 128), (8, 1, 128), (8, 2, 256)]
+    "width,heads,dim",
+    [(1, 1, 128), (2, 1, 128), (3, 2, 64), (4, 1, 128), (8, 1, 128), (8, 2, 256)],
 )
-@pytest.mark.parametrize("initial,local", [(0, 0), (1, 2)])
+@pytest.mark.parametrize("initial,local", [(0, 0), (1, 2), (2, 0)])
 def test_scores_match_reference_and_changed_length_graph(
     width, heads, dim, initial, local
 ):
@@ -169,7 +170,7 @@ def test_scores_match_reference_and_changed_length_graph(
     with assert_no_triton_compile(gluon_msa_nvfp4_decode_scores_gfx950):
         with torch.cuda.graph(graph):
             launch()
-    for lengths in ([893, 772], [width, 258], [0, 641], [893, 772]):
+    for lengths in ([893, 772], [129, 1], [width, 258], [0, 641], [893, 772]):
         lens.copy_(torch.tensor(lengths, device="cuda", dtype=torch.int32))
         query.normal_()
         table.copy_(table.flip(1))

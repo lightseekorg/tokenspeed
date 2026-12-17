@@ -856,6 +856,20 @@ def triton_msa_nvfp4_decode_scores(
 ) -> None:
     """Portable packed-key scorer with BF16 dot products."""
     _, num_heads, head_dim = index_q.shape
+    if (
+        index_k_cache.ndim != 3
+        or index_k_cache.shape[1:] != (SPARSE_BLOCK_SIZE, head_dim * 9 // 16)
+        or index_k_cache.stride(-1) != 1
+    ):
+        raise ValueError("Cache must contain 128-token packed NVFP4 pages")
+    if (
+        block_table.ndim != 2
+        or block_table.shape[0] != seq_lens.numel()
+        or block_table.stride(-1) != 1
+    ):
+        raise ValueError("Block table must have one contiguous row per request")
+    if seq_lens.ndim != 1 or not seq_lens.is_contiguous():
+        raise ValueError("Sequence lengths must be a contiguous vector")
     cache_pages = index_k_cache
     max_blocks = scores.shape[-1]
     num_chunks = 64

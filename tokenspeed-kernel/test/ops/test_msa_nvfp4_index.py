@@ -23,6 +23,7 @@
 import pytest
 import torch
 from tokenspeed_kernel.numerics.torch.attention.msa import torch_msa_select_blocks
+from tokenspeed_kernel.ops.attention.msa import msa_decode_scores
 from tokenspeed_kernel.ops.attention.msa._triton.indexer import (
     _prefill_block_score_kernel,
     _store_index_k_kernel,
@@ -30,6 +31,104 @@ from tokenspeed_kernel.ops.attention.msa._triton.indexer import (
 )
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU")
+
+
+@pytest.mark.parametrize(
+    "layout,error",
+    [
+        ("table", "Block table"),
+        ("cache", "Cache must contain"),
+        ("lengths", "Sequence lengths"),
+    ],
+)
+def test_portable_decode_rejects_nonunit_inner_strides(layout, error):
+    query = torch.ones((2, 1, 128), dtype=torch.bfloat16, device="cuda")
+    cache = torch.zeros((4, 128, 72), dtype=torch.uint8, device="cuda")
+    table = torch.arange(4, dtype=torch.int32, device="cuda").view(2, 2)
+    lengths = torch.full((2,), 129, dtype=torch.int32, device="cuda")
+    scores = torch.full((2, 1, 2), -torch.inf, device="cuda")
+    if layout == "table":
+        table = table.repeat_interleave(2, dim=-1)[:, ::2]
+    elif layout == "cache":
+        cache = cache.repeat_interleave(2, dim=-1)[..., ::2]
+    else:
+        lengths = lengths.repeat_interleave(2)[::2]
+
+    with pytest.raises(ValueError, match=error):
+        msa_decode_scores(
+            query,
+            cache,
+            scores,
+            table,
+            lengths,
+            decode_query_len=1,
+            scale=1.0,
+            init_blocks=0,
+            local_blocks=0,
+            solution="triton",
+        )
+
+
+@pytest.mark.parametrize("mode", ["prefill", "decode"])
+@pytest.mark.parametrize("query_len", [2, 4])
+@pytest.mark.parametrize("local_blocks", [0, 1])
+def test_forced_leading_blocks_remain_causal(mode, query_len, local_blocks):
+    # The last query sees token 128; all earlier queries must keep block 1
+    # masked, even though both blocks are inside the forced leading range.
+    heads, dim, length = 2, 128, 129
+    query = torch.ones((query_len, heads, dim), dtype=torch.bfloat16, device="cuda")
+    cache = torch.zeros((2, 128, 72), dtype=torch.uint8, device="cuda")
+    table = torch.tensor([[1, 0]], dtype=torch.int32, device="cuda")
+    lengths = torch.tensor([length], dtype=torch.int32, device="cuda")
+    scores = torch.full((query_len, heads, 2), -torch.inf, device="cuda")
+    if mode == "decode":
+        msa_decode_scores(
+            query,
+            cache,
+            scores,
+            table,
+            lengths,
+            decode_query_len=query_len,
+            scale=dim**-0.5,
+            init_blocks=2,
+            local_blocks=local_blocks,
+            solution="triton",
+        )
+    else:
+        cu = torch.tensor([0, query_len], dtype=torch.int32, device="cuda")
+        prefix = lengths - query_len
+        _prefill_block_score_kernel[(1, heads, 64)](
+            query,
+            cache,
+            scores,
+            table,
+            cu,
+            lengths,
+            prefix,
+            heads,
+            dim**-0.5,
+            init_blocks=2,
+            local_blocks=local_blocks,
+            stride_q_n=query.stride(0),
+            stride_q_h=query.stride(1),
+            stride_q_d=query.stride(2),
+            stride_k_page=cache.stride(0),
+            stride_k_pos=cache.stride(1),
+            stride_k_d=cache.stride(2),
+            stride_s_n=scores.stride(0),
+            stride_s_h=scores.stride(1),
+            stride_s_b=scores.stride(2),
+            stride_bt_b=table.stride(0),
+            head_dim=dim,
+            FP4=True,
+            BLOCK_Q=64,
+            BLOCK_K=128,
+            num_warps=8,
+            num_stages=2,
+        )
+    expected = torch.full_like(scores, torch.inf)
+    expected[:-1, :, 1] = -torch.inf
+    torch.testing.assert_close(scores, expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("length", [129, 8195, 131071])

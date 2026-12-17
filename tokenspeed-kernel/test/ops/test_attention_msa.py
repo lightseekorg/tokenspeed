@@ -814,6 +814,7 @@ def test_cutedsl_decode_score_matches_triton(
         stride_s_b=scores_triton.stride(2),
         stride_bt_b=block_table.stride(0),
         head_dim=head_dim,
+        FP4=False,
         BLOCK_Q=triton.next_power_of_2(decode_query_len),
         BLOCK_K=block_k,
         num_warps=4,

@@ -40,6 +40,10 @@ registry. On gfx950 the Gluon provider loads packed E2M1 pairs and inline
 E4M3 scales, converts pairs with the native FP4 conversion instruction, and
 rounds the scaled keys once to BF16 before MFMA. It preserves the portable
 scorer's FP32 scores, causal masking, and forced leading/recent blocks.
+Forced blocks must be visible to the individual query, including speculative
+steps spanning a page boundary. Both providers require contiguous packed
+bytes, unit-stride page-table columns, and a contiguous sequence-length vector;
+page strides and table-row strides may include padding.
 This uses BF16 matrix arithmetic; packed index storage does not imply FP4
 expert computation or FP4 matrix multiplication.
 

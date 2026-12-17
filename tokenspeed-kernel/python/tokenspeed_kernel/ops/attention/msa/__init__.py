@@ -123,11 +123,16 @@ def msa_decode_scores(
 
     ``scores`` is [query_rows, heads, block_columns], initialized to -inf
     by the caller before each step. Visible causal blocks receive their
-    maximum scaled query/key dot product; the first ``init_blocks`` and
-    most recent ``local_blocks`` receive +inf. Other entries retain -inf.
+    maximum scaled query/key dot product; among those visible blocks, the
+    first ``init_blocks`` and most recent ``local_blocks`` receive +inf.
+    Other entries retain -inf, including future blocks for speculative rows.
     ``decode_query_len`` is the uniform query width, including speculative
     tokens. ``scale`` multiplies each dot product. No storage is allocated.
     ``solution`` and ``override`` optionally select a registered provider.
+
+    Packed cache bytes and page-table columns must have unit stride, and
+    ``seq_lens`` must be a contiguous vector. Page and table-row padding is
+    supported.
     """
     signature = _attention_format_signature(
         index_q=index_q, index_k_cache=index_k_cache

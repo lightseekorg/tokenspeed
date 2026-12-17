@@ -191,7 +191,7 @@ def _prefill_block_score_kernel(
         )
         block_scores = tl.max(logits, axis=1)
         query_blocks = query_positions // BLOCK_K
-        forced_init = block < init_blocks
+        forced_init = (block < init_blocks) & (block <= query_blocks)
         forced_local = (block <= query_blocks) & (block > query_blocks - local_blocks)
         block_scores = tl.where(
             forced_init | forced_local,
@@ -287,7 +287,7 @@ def _decode_block_score_kernel(
             -float("inf"),
         )
         block_scores = tl.max(logits, axis=0)
-        forced_init = block < init_blocks
+        forced_init = (block < init_blocks) & (block < visible_blocks_per_query)
         local_start = tl.maximum(0, visible_blocks_per_query - local_blocks)
         forced_local = (block >= local_start) & (block < visible_blocks_per_query)
         block_scores = tl.where(
