@@ -1735,9 +1735,9 @@ def test_standalone_mi450_setup_loads_shared_stack(tmp_path):
 def test_mi450_sim_pins_one_rocm_nightly():
     env = read_mi450_sim_env(REPO_ROOT / "test/ci_system/mi450_sim_env.sh")
 
-    assert env["ROCM_SDK_VERSION"] == "10.3.0a20261107"
-    assert env["TORCH_VERSION"] == "2.14.0+rocm10.3.0a20261107"
-    assert env["TORCHVISION_VERSION"] == "0.29.0+rocm10.3.0a20261107"
+    assert env["ROCM_SDK_VERSION"] == "10.4.0a20261216"
+    assert env["TORCH_VERSION"] == "2.14.0+rocm10.4.0a20261216"
+    assert env["TORCHVISION_VERSION"] == "0.29.0+rocm10.4.0a20261216"
 
     # PyTorch requires the exact ROCm SDK build it was built against.
     rocm_build = f"+rocm{env['ROCM_SDK_VERSION']}"
