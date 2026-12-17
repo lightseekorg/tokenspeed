@@ -29,13 +29,20 @@ from __future__ import annotations
 import ast
 import dataclasses
 from pathlib import Path
+from test.ci_system.ci_register import register_cuda_ci
 from types import SimpleNamespace
 
 import pytest
 import torch
 
+from tokenspeed.runtime.execution.forward_batch_info import (
+    CaptureHiddenMode,
+    ForwardMode,
+)
 from tokenspeed.runtime.execution.nan_guard import NanGuard
 from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
+from tokenspeed.runtime.execution.types import DpForwardMetadata
+from tokenspeed.runtime.layers.logits_processor import LogitsMetadata, LogitsProcessor
 from tokenspeed.runtime.layers.logits_processor_output import (
     LogitsProcessorOutput as Output,
 )
@@ -44,6 +51,8 @@ from tokenspeed.runtime.sampling.sampling_batch_info import (
     SamplingBatchInfo,
     request_vocab_mask,
 )
+
+register_cuda_ci(est_time=10, suite="runtime-1gpu")
 
 ROOT = Path(__file__).resolve().parents[2]
 RUNTIME = "python/tokenspeed/runtime/"
@@ -310,27 +319,21 @@ def test_cache_progress_is_independent_of_generated_tokens(width):
 
 
 def test_zero_rows_return_before_lm_head_and_retain_empty_taps():
-    forward = load_symbol(
-        RUNTIME + "layers/logits_processor.py",
-        "forward",
-        owner="LogitsProcessor",
-        LogitsProcessorOutput=Output,
-    )
-    metadata = SimpleNamespace(
+    metadata = LogitsMetadata(
+        forward_mode=ForwardMode.EXTEND,
+        query_shard=None,
         logits_rows_selected=True,
-        input_logprob_rows=None,
-        needs_prompt_scoring=lambda dp_head_group: False,
-        capture_hidden_mode=SimpleNamespace(need_capture=lambda: True),
+        capture_hidden_mode=CaptureHiddenMode.FULL,
     )
     # No LM-head method exists on this object; reaching it fails the test.
     # (A replicated head: LM-head TP peers under attention DP would still
     # join the row exchange with no rows.)
-    output = forward(
+    output = LogitsProcessor.forward(
         SimpleNamespace(
             config=SimpleNamespace(vocab_size=32),
+            _head_spans_dp=False,
             attn_tp_size=1,
             dp_lm_head_tp=False,
-            _head_spans_dp=False,
             _query_shard=lambda metadata: None,
         ),
         torch.arange(4),
@@ -344,18 +347,11 @@ def test_zero_rows_return_before_lm_head_and_retain_empty_taps():
 
 
 def test_selected_logits_do_not_gather_original_input_indices():
-    forward = load_symbol(
-        RUNTIME + "layers/logits_processor.py",
-        "forward",
-        owner="LogitsProcessor",
-        LogitsProcessorOutput=Output,
-    )
-    metadata = SimpleNamespace(
+    metadata = LogitsMetadata(
+        forward_mode=ForwardMode.EXTEND,
+        query_shard=None,
         logits_rows_selected=True,
-        input_logprob_rows=None,
-        needs_prompt_scoring=lambda dp_head_group: False,
         gather_ids=torch.tensor([127, 255, 256]),
-        capture_hidden_mode=SimpleNamespace(need_capture=lambda: False),
     )
     hidden = torch.arange(16).view(2, 8).float()
     processor = SimpleNamespace(
@@ -366,7 +362,9 @@ def test_selected_logits_do_not_gather_original_input_indices():
         _get_logits=lambda h, *args, **kwargs: h,
         do_argmax=False,
     )
-    output = forward(processor, torch.arange(257), hidden, None, metadata)
+    output = LogitsProcessor.forward(
+        processor, torch.arange(257), hidden, None, metadata
+    )
     assert output.next_token_logits is hidden
 
 
@@ -550,12 +548,12 @@ def test_idle_graph_grammar_adds_an_identity_batch():
     )
     idle(
         executor,
-        SimpleNamespace(
+        DpForwardMetadata.from_ranks(
             global_num_tokens=[0, 1],
             global_batch_size=[0, 1],
-            global_num_decodes=[0, 1],
+            global_num_extends=[0, 0],
+            need_idle_forward=True,
             prompt_logprob_ranks=frozenset(),
-            all_decode_or_idle=True,
         ),
     )
     assert step.called
@@ -571,9 +569,8 @@ def test_idle_graph_grammar_adds_an_identity_batch():
 
 
 def test_drafter_future_inputs_keep_original_request_rows():
-    from contextlib import nullcontext
+    import contextlib
 
-    from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
     from tokenspeed.runtime.execution.types import ForwardLogprobs
     from tokenspeed.runtime.layers.attention.backends.base import CachePoolBinding
 
@@ -581,6 +578,7 @@ def test_drafter_future_inputs_keep_original_request_rows():
         RUNTIME + "execution/model_executor.py",
         "_forward_step",
         owner="ModelExecutor",
+        contextlib=contextlib,
         ForwardLogprobs=ForwardLogprobs,
         drafter_accept_lengths=load_symbol(
             RUNTIME + "execution/model_executor.py", "drafter_accept_lengths"
@@ -602,7 +600,7 @@ def test_drafter_future_inputs_keep_original_request_rows():
         device_module=SimpleNamespace(current_stream=lambda: None),
         drafter=SimpleNamespace(
             prepare_target_forward=lambda ctx: None,
-            target_forward_context=lambda ctx: nullcontext(),
+            target_forward_context=lambda ctx: contextlib.nullcontext(),
             target_forward_outputs=lambda ctx, logits_output: logits_output,
             rewrite_verify_outputs=lambda ctx, output_tokens, accept_lengths: None,
             run=lambda **kwargs: draft_tokens,
@@ -632,6 +630,7 @@ def test_drafter_future_inputs_keep_original_request_rows():
         num_extends=2,
         output_layout=ForwardOutputLayout(2, 1, 2, 3),
         decode_query_indptr=None,
+        graph_state_commit=None,
     )
     forward(executor, 4, ctx, None)
     assert future_inputs.tolist() == [
@@ -866,6 +865,9 @@ def test_decoder_swa_excludes_history_before_its_retained_window(
 def test_graph_padding_restores_live_output_layout(live_bs):
     from contextlib import nullcontext
 
+    captured_graph = load_symbol(
+        RUNTIME + "execution/forward_step.py", "CapturedDecodeGraph"
+    )
     run = load_symbol(
         RUNTIME + "execution/forward_step.py",
         "__call__",
@@ -909,12 +911,12 @@ def test_graph_padding_restores_live_output_layout(live_bs):
         _graph_debug=False,
         _expert_load_rows=None,
         moe_source_rows=(),
-        runtime_states=None,
         _mega_moe_live_requests=live_requests,
         device="cuda",
         config=SimpleNamespace(
             spec_algo="DFLASH", max_req_pool_size=21, spec_draft_tree=False
         ),
+        runtime_states=None,
         attn_backend=SimpleNamespace(
             commit_state_after_acceptance=lambda lengths, **kwargs: accepted_lengths.append(
                 lengths.clone()
@@ -929,19 +931,20 @@ def test_graph_padding_restores_live_output_layout(live_bs):
             seq_lens_buf=seq_lens,
         ),
         graphs={
-            (CUDA_GRAPH_VARIANT_DEFAULT, padded_bs): SimpleNamespace(
-                replay=lambda: observed.append(
-                    (ctx.bs, ctx.output_layout, live_requests.tolist())
-                )
-            )
-        },
-        output_buffers={
-            (CUDA_GRAPH_VARIANT_DEFAULT, padded_bs): (
-                torch.arange(padded_bs * width),
-                torch.ones(padded_bs),
-                None,
-                None,
-                None,
+            (CUDA_GRAPH_VARIANT_DEFAULT, padded_bs): captured_graph(
+                graph=SimpleNamespace(
+                    replay=lambda: observed.append(
+                        (ctx.bs, ctx.output_layout, live_requests.tolist())
+                    )
+                ),
+                outputs=(
+                    torch.arange(padded_bs * width),
+                    torch.ones(padded_bs),
+                    None,
+                    None,
+                    None,
+                ),
+                state_commit=None,
             )
         },
     )

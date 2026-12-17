@@ -1470,15 +1470,23 @@ if platform.is_amd:
         alpha: torch.Tensor | None,
         block_size: list[int] | None,
         out: torch.Tensor | None = None,
+        B_preshuffled: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Dispatch decode-sized true-MXFP8 GEMMs to the gfx950 kernel."""
+        """Dispatch decode-sized true-MXFP8 GEMMs to the gfx950 kernel.
+
+        ``B_preshuffled`` is ``prepare_mxfp8_decode_weight``'s copy of ``B``.
+        """
         if A_scales is None or B_scales is None:
             raise ValueError("gfx950 MXFP8 decode GEMM requires both scale tensors")
         if block_size is None:
             raise ValueError("gfx950 MXFP8 decode GEMM requires block_size")
         counters = zeroed_state(
             _mm_mxfp8_decode_counters(
-                A.shape[0], B.shape[0], A.shape[1], fp32_scales=False
+                A.shape[0],
+                B.shape[0],
+                A.shape[1],
+                fp32_scales=False,
+                preshuffled=B_preshuffled is not None,
             ),
             dtype=torch.int32,
             device=A.device,
@@ -1493,6 +1501,7 @@ if platform.is_amd:
             block_size=block_size,
             counters=counters,
             out=out,
+            B_preshuffled=B_preshuffled,
         )
 
 else:

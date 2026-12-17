@@ -162,6 +162,7 @@ __all__ = [
     "mm_has_kernel_with_features",
     "prepare_mxfp8_weight_scales",
     "prepare_shuffled_mxfp8_weight_scales",
+    "prepare_mxfp8_decode_weight",
     "prepare_nvfp4_a16_weights",
 ]
 
@@ -523,6 +524,35 @@ def prepare_shuffled_mxfp8_weight_scales(
     ):
         return None
     return shuffle_mxfp8_weight_scales(weight_scales)
+
+
+def prepare_mxfp8_decode_weight(
+    weight: torch.Tensor, weight_scales: torch.Tensor
+) -> torch.Tensor | None:
+    """Preshuffle a 1x32 MXFP8 weight once for ``mm(decode_B=...)``.
+
+    The gfx950 decode MXFP8 GEMM loads the preshuffled copy straight into
+    registers at the row counts it has preshuffled configs for; every other
+    kernel and row count keeps reading the canonical weight, which callers
+    still pass as B. The copy costs the weight's size again.
+
+    Args:
+        weight: E4M3 weight ``[N, K]``; left unchanged.
+        weight_scales: Canonical uint8 UE8M0 scales ``[N, K // 32]``.
+
+    Returns:
+        New E4M3 ``[N, K]`` weight in the preshuffled layout, or None when no
+        kernel reads it (not CDNA4, or no preshuffled config for the shape).
+    """
+    _check_mxfp8_weight_scales(weight, weight_scales)
+    if not (
+        _platform.is_cdna4
+        and weight.is_cuda
+        and weight.is_contiguous()
+        and supports_preshuffled_mxfp8_decode_gfx950(*weight.shape)
+    ):
+        return None
+    return preshuffle_mxfp8_decode_weight(weight)
 
 
 def _mm_mxfp8_prepacked(
@@ -934,6 +964,7 @@ def mm(
     solution: str | None = None,
     prepacked_scales: bool = False,
     shuffled_B_scales: torch.Tensor | None = None,
+    decode_B: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Dense matrix multiply with automatic kernel selection.
 
@@ -983,6 +1014,9 @@ def mm(
         shuffled_B_scales: Optional ``prepare_shuffled_mxfp8_weight_scales``
             copy of the canonical ``B_scales``. The native gfx950 MXFP8 GEMM
             reads it instead; other kernels ignore it.
+        decode_B: Optional ``prepare_mxfp8_decode_weight`` copy of ``B``. The
+            gfx950 decode MXFP8 GEMM reads it at the row counts it has
+            preshuffled configs for; other kernels ignore it.
     """
     if plan is not None and prepacked_scales:
         raise ValueError("A GEMM plan cannot use prepacked online quantization")
@@ -1259,6 +1293,8 @@ def mm(
         kernel_kwargs["enable_pdl"] = enable_pdl
     if shuffled_B_scales is not None and kernel.name == "gluon_mm_mxfp8_gfx950":
         kernel_kwargs["shuffled_B_scales"] = shuffled_B_scales
+    if decode_B is not None and kernel.name == "gluon_mm_mxfp8_decode_gfx950":
+        kernel_kwargs["B_preshuffled"] = decode_B
 
     shape_params = {"M": M, "N": N, "K": K}
     ShapeCapture.get().record(
@@ -3479,6 +3515,10 @@ if _platform.is_amd:
     from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.mm import (
         supports_gluon_mm_a16w16_decode_add3_gfx950,
         supports_gluon_mm_a16w16_decode_gfx950,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import (
+        preshuffle_mxfp8_decode_weight,
+        supports_preshuffled_mxfp8_decode_gfx950,
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.mm import (
         shuffle_mxfp8_weight_scales,
