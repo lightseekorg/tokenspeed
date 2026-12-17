@@ -1927,6 +1927,12 @@ not install it. The captured graph owns the binding alongside its outputs.
 Replay validates the selected binding after metadata refresh and skips the
 external write for that graph only. A failed replay never retries the write.
 
+A binding replaces both `prepare_recurrent_state_acceptance` and
+`commit_state_after_acceptance` for the whole target. The next round can
+choose a different graph or run eagerly. It must see the same state and
+pending replay records as after serial publication. Backends that cannot
+preserve those effects for every child leave publication to the runner.
+
 KDA uses the same replay lifecycle for standard target decode:
 its verify width and accepted count are one when there are no draft tokens.
 Its cache recipe reserves the record workspace for this case before sizing

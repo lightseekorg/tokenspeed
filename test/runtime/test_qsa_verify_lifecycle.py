@@ -51,6 +51,8 @@ from tokenspeed.runtime.execution.forward_step import (
     ForwardStepRunner,
     mega_moe_stages_whole_batches,
 )
+from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
+from tokenspeed.runtime.execution.runtime_states import RuntimeStates
 from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
 from tokenspeed.runtime.layers.attention.backends.hybrid.linear import (
     HybridLinearAttnBackend,
@@ -78,7 +80,7 @@ def _runner(
     wrapper.dp_local_graph = False
     wrapper.runtime_states = None
     wrapper.config = SimpleNamespace(
-        spec_algo="MTP", max_req_pool_size=8, spec_draft_tree=False
+        spec_algo="MTP", max_req_pool_size=8, spec_draft_tree=False, spec_num_tokens=4
     )
     wrapper.device = "cpu"
     full_backend = object.__new__(AttentionBackend)
@@ -207,7 +209,11 @@ def _run(wrapper, mode, *, bs=2):
         all_decode_or_idle=mode.is_decode(),
         capture_hidden_mode=None,
         input_num_tokens=bs * wrapper.max_tokens_per_req,
-        output_layout=None,
+        output_layout=(
+            ForwardOutputLayout(0, 0, bs, wrapper.max_tokens_per_req)
+            if mode.is_decode()
+            else None
+        ),
         query_shard=None,
     )
     empty = torch.empty(0, dtype=torch.int32)
@@ -628,11 +634,41 @@ def _runner_with_graph_commit():
 
 def test_state_commit_belongs_to_the_selected_graph():
     runner, _, writes = _runner_with_graph_commit()
+    states = runner.runtime_states = RuntimeStates(8, 32, 32, 4, device="cpu")
+    slots = runner.input_buffers.req_pool_indices_buf[:2]
+
+    # Serial publication consumes the frontier prepared for this round.
+    # A graph-owned round must not leave a pending acceptance behind.
+    class SerialState:
+        def __init__(self):
+            self.pending = None
+            self.published = []
+
+        def prepare_recurrent_state_acceptance(self, stopped, frontier, *, allow_defer):
+            assert self.pending is None
+            self.pending = frontier[slots]
+
+        def commit_state_after_acceptance(
+            self, accepted, *, num_extends, accepted_path
+        ):
+            assert self.pending is not None
+            self.published.append((self.pending + accepted).tolist())
+            writes.append(accepted.tolist())
+            self.pending = None
+
+    serial = runner.attn_backend.linear_attn_backend = SerialState()
     capacities = iter((16, 6, 16))
     runner.drafter.prepare_decode_graph_token_layout = lambda *a, **kw: next(capacities)
-    for expected in ([0, 2], [3, 1], [0, 2]):
-        assert _run(runner, ForwardMode.DECODE)[1].tolist() == expected
-    assert writes == [[0, 2], [3, 1], [0, 2]]
+    expected = [[0, 2], [3, 1], [0, 2], [3, 1]]
+    for step, counts in enumerate(expected):
+        if step == len(expected) - 1:
+            runner._can_use_graph = lambda bs, ctx: False
+        accepted = _run(runner, ForwardMode.DECODE)[1]
+        assert accepted.tolist() == counts
+        assert serial.pending is None
+        states.valid_cache_lengths[slots] += accepted
+    assert writes == expected
+    assert serial.published == [[3, 3], [6, 6]]
 
 
 @pytest.mark.parametrize("stale", [True, False])

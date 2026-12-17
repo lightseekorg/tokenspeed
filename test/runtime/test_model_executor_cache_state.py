@@ -19,6 +19,7 @@
 # SOFTWARE.
 
 from contextlib import contextmanager, nullcontext
+from test.ci_system.ci_register import register_cuda_ci
 from types import SimpleNamespace
 
 import pytest
@@ -31,6 +32,8 @@ from tokenspeed.runtime.execution.model_executor import ModelExecutor
 from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
 from tokenspeed.runtime.execution.runtime_states import RuntimeStates
 from tokenspeed.runtime.layers.logits_processor_output import LogitsProcessorOutput
+
+register_cuda_ci(est_time=10, suite="runtime-1gpu")
 
 
 class _RuntimeStates:
@@ -252,10 +255,6 @@ def _draft_executor(events):
     executor._run_target_forward = lambda *_args: LogitsProcessorOutput(
         next_token_logits=torch.zeros((1, 32)),
     )
-    executor._run_sampling = lambda *_args: (
-        torch.tensor([3], dtype=torch.int32),
-        torch.tensor([1], dtype=torch.int32),
-    )
     executor._draft_final_step_counter = SimpleNamespace(
         record_cache=lambda: events.append("draft-final")
     )
@@ -265,6 +264,10 @@ def _draft_executor(events):
 def test_draft_final_step_follows_the_complete_drafter_run():
     events = []
     executor = _draft_executor(events)
+    executor._run_sampling = lambda *_args: (
+        torch.tensor([3], dtype=torch.int32),
+        torch.tensor([1], dtype=torch.int32),
+    )
     ctx = ForwardContext(
         attn_backend=None,
         token_to_kv_pool=None,
@@ -291,20 +294,35 @@ def test_draft_final_step_follows_the_complete_drafter_run():
 def test_graph_commit_uses_stopped_lengths_and_joins_before_publication():
     events = []
     executor = _draft_executor(events)
-    stopped = torch.tensor([0, 2], dtype=torch.int32)
     executor.input_buffers = SimpleNamespace(
         input_ids_buf=torch.arange(8),
+        input_lengths_buf=torch.full((2,), 4, dtype=torch.int32),
+        extend_prompt_lens_buf=torch.empty(0, dtype=torch.int32),
         req_pool_indices_buf=torch.arange(2),
         state_write_req_pool_indices_buf=torch.arange(2),
+        state_write_padding_pool_index=2,
     )
     states = executor.runtime_states = RuntimeStates(2, 32, 32, 4, device="cpu")
     states.future_input_map.fill_(-1)
-    executor._run_sampling = lambda *_: (torch.arange(8), stopped)
+    # Both rows verify four tokens. The first already ended, and the second
+    # ends at token 5 in [4, 5, 6, 7]. Let the real sampling epilogue cut them.
+    states.stopped[0] = True
+    states.stop_token_ids[1, 0] = 5
+    executor.request_ends = torch.empty(2, dtype=torch.int32)
+    executor.full_vocab_topk = None
+    executor.sampling_backend = SimpleNamespace(
+        config=SimpleNamespace(enable_output_cumulative_probs=False)
+    )
+    verified = torch.full((2,), 4, dtype=torch.int32)
+    executor._sample_and_verify = lambda *_: (
+        torch.arange(8, dtype=torch.int32),
+        verified,
+    )
     commits = []
 
     @contextmanager
     def commit(lengths):
-        assert lengths is stopped
+        assert lengths is verified
         commits.append(lengths.tolist())
         assert "draft-write-0" not in events
         yield
@@ -326,6 +344,7 @@ def test_graph_commit_uses_stopped_lengths_and_joins_before_publication():
 
     assert commits == [[0, 2]]
     assert result[1].tolist() == [0, 2]
+    assert states.stopped.tolist() == [True, True, False]
     assert states.future_input_map.tolist() == [[1] * 4, [2] * 4, [-1] * 4]
     assert states.spec_candidates_ready.tolist() == [True, True, False]
 

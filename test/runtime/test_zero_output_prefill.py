@@ -29,6 +29,7 @@ from __future__ import annotations
 import ast
 import dataclasses
 from pathlib import Path
+from test.ci_system.ci_register import register_cuda_ci
 from types import SimpleNamespace
 
 import pytest
@@ -50,6 +51,8 @@ from tokenspeed.runtime.sampling.sampling_batch_info import (
     SamplingBatchInfo,
     request_vocab_mask,
 )
+
+register_cuda_ci(est_time=10, suite="runtime-1gpu")
 
 ROOT = Path(__file__).resolve().parents[2]
 RUNTIME = "python/tokenspeed/runtime/"

@@ -1084,7 +1084,9 @@ class AttentionBackend(CachePoolBinding, ABC):
         """Optionally take over the entire post-acceptance step for this graph.
 
         Called for fixed-width chain verification with an independent drafter.
-        The default leaves publication to the runner after successful execution.
+        A binding replaces both ``prepare_recurrent_state_acceptance`` and
+        ``commit_state_after_acceptance`` for the whole target. Return ``None``
+        if any child still needs either call, including for deferred state.
         """
         return None
 
