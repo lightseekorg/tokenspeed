@@ -1291,23 +1291,29 @@ def _heuristic_config(M: int, N: int, K: int, bucket: int) -> _Config:
 # Configs of the preshuffled-weight kernel (B_PRESHUFFLED: the weight loads
 # straight into registers, the split's scales sit in LDS), keyed like
 # _DECODE_CONFIGS. Swept on MI355X under graph replay with cold weights at
-# M = 96, 192, 384 (DeepSeek V4.1 TP4). Buckets without an entry read the
-# canonical weight.
+# M = 54-384 (DeepSeek V4.1 TP4, 6 rows a request). A table may also key a
+# row count inside a bucket (96, 192): rows up to it take that entry. Buckets
+# without an entry read the canonical weight.
 _PRESHUFFLED_DECODE_CONFIGS: dict[tuple[int, int], dict[int, _Config]] = {
     (1792, 5120): {
-        128: (64, 32, 256, 2, 1, 3, 2, 8),
+        64: (64, 32, 256, 2, 1, 3, 4, 8),
+        128: (32, 64, 256, 1, 4, 6, 2, 8),
         256: (64, 64, 512, 1, 4, 2, 2, 8),
         512: (64, 64, 256, 1, 4, 4, 1, 8),
     },
     (5120, 2048): {
-        128: (32, 64, 256, 1, 4, 4, 1, 8),
-        256: (64, 64, 256, 1, 2, 3, 1, 8),
+        64: (32, 64, 256, 1, 4, 4, 1, 8),
+        96: (32, 64, 256, 1, 4, 4, 1, 8),
+        128: (32, 32, 256, 1, 1, 3, 1, 8),
+        192: (64, 64, 256, 1, 2, 3, 1, 8),
+        256: (64, 128, 256, 1, 4, 2, 1, 8),
         512: (64, 128, 256, 1, 4, 2, 1, 8),
     },
     (8192, 1280): {
+        64: (32, 64, 256, 1, 2, 4, 1, 8),
         128: (64, 64, 256, 1, 4, 3, 1, 8),
         256: (64, 128, 256, 1, 4, 2, 1, 8),
-        512: (128, 128, 128, 1, 4, 3, 1, 8),
+        512: (64, 128, 256, 1, 4, 2, 1, 8),
     },
     (4096, 1280): {
         128: (64, 32, 256, 1, 2, 3, 1, 8),
@@ -1321,7 +1327,9 @@ def _choose_preshuffled_config(M: int, N: int, K: int) -> _Config | None:
     if not 1 <= M <= MAX_M:
         return None
     bucket = next(bound for bound in DECODE_M_BUCKETS if M <= bound)
-    return _PRESHUFFLED_DECODE_CONFIGS.get((N, K), {}).get(bucket)
+    table = _PRESHUFFLED_DECODE_CONFIGS.get((N, K), {})
+    finer = [rows for rows in table if M <= rows < bucket]
+    return table[min(finer)] if finer else table.get(bucket)
 
 
 def supports_preshuffled_mxfp8_decode_gfx950(n: int, k: int) -> bool:
