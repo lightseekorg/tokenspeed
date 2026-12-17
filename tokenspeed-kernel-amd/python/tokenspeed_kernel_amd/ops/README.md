@@ -3205,6 +3205,13 @@ The FP8 split count starts from the 4-wave grid's, since split boundaries
 change FP8 bits; where the 8-wave grid would leave a partial round of the CUs
 it takes the count, up to twice that, that finishes soonest.
 
+With FP8 K/V the K and V LDS layouts keep both reads free of bank conflicts.
+On the 8-wave tile each wave copies four 64-byte rows with 32-bit loads, and
+each such group is padded by 16 bytes for K and 32 for V. Where FP8 P enters
+the PV MFMA at `k_width` 4 (the unsplit 4-wave tile at head dim 64 and group
+8), K and V take K's row order from `compute_efficient_padded_shared_layout`,
+with V padded for its transposed reads.
+
 The unsplit kernel places its workgroups by KV head when the head count
 divides the eight XCDs: workgroup `i` lands on XCD `i % 8`, each head gets its own
 `8 / heads` XCDs, and a head's blocks alternate over them, so the workgroups
