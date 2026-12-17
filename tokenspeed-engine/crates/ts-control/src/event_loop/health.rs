@@ -29,18 +29,17 @@ pub(super) enum LivenessVote {
     Probe,
 }
 
+#[derive(Default)]
 pub(super) struct HealthRelay {
-    pub(super) command: Option<HealthCommand>,
     pub(super) all_retired: bool,
     pub(super) any_failed: bool,
     enabled: bool,
 }
 
 impl HealthRelay {
-    pub(super) fn new(command: Option<HealthCommand>, status: Option<(bool, bool)>) -> Self {
+    pub(super) fn new(status: Option<(bool, bool)>) -> Self {
         let (all_retired, any_failed) = status.unwrap_or((true, false));
         Self {
-            command,
             all_retired,
             any_failed,
             enabled: status.is_some(),
@@ -509,7 +508,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         events: &mut Vec<ForwardEvent>,
         outputs: &mut Vec<StreamedOutput>,
         released: &mut Vec<String>,
-    ) -> Result<bool, LoopError> {
+    ) -> Result<(bool, usize), LoopError> {
         // No plan has been built, so there is no scheduled row to roll back.
         // Reap queued work through the ordinary tail, after older real rows.
         self.commit_down_to(0, events, outputs, released)?;
@@ -527,7 +526,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         }
         self.note_forward(forwarded)?;
 
-        Ok(true)
+        Ok((true, 0))
     }
 
     pub(super) fn liveness_vote(&self, may_request: bool) -> LivenessVote {
@@ -662,7 +661,7 @@ mod tests {
     }
     #[test]
     fn replica_retirement_requires_all_members_and_preserves_any_failure() {
-        let mut relay = HealthRelay::new(None, Some((true, false)));
+        let mut relay = HealthRelay::new(Some((true, false)));
         for row in [[1, 1], [0, 0], [1, 0]] {
             relay.merge(&mut std::iter::once(row.as_slice())).unwrap();
         }

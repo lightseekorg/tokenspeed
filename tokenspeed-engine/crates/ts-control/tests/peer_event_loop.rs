@@ -208,6 +208,8 @@ fn loop_config(in_flight_depth: usize) -> LoopConfig {
         request_token_history_lookback: None,
         controls: ControlConfig {
             backup_device_kv: false,
+            release_host_cache_on_sleep: false,
+            release_snapshot_on_sleep: false,
             memory_saver: true,
             replica_memory_transitions: false,
             memory_regions: vec!["kv_cache".into(), "weights".into()],
@@ -446,6 +448,13 @@ impl DataPlane for HookedDevice {
         }
         res.output_logprobs = Some(vec![-1.0; res.output_tokens.len()]);
         Ok(Some(res))
+    }
+    fn wait_for_completion(
+        &self,
+        _p: &ForwardResult,
+        _timeout: Duration,
+    ) -> Result<bool, DataPlaneError> {
+        Ok(true)
     }
     fn supports_async_complete(&self) -> bool {
         self.hooks.async_complete

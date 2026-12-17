@@ -18,11 +18,11 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-//! One round's frontend messages as the attention-TP group's first member
-//! relays them to the others: the messages' own wire frames, and whether
-//! the first member is stopping. Every member's reports (the L3 tier's, peer
-//! sharing's) ride the same exchange ([`join`]), so a round agrees on all of
-//! them in one collective.
+//! The first replica member relays frontend messages, EPD decisions and
+//! its stop flag. A completion decision can carry inputs for immediate
+//! service or for the next round. Members gather fresh storage, peer and
+//! replay reports when consuming the inputs. [`join`] carries both in one
+//! exchange when inputs have yet to be relayed.
 
 use bytes::Bytes;
 use ts_wire::EngineRequest;
@@ -42,15 +42,101 @@ pub enum RelayError {
 
 /// The relay payload.
 pub fn encode(stop: bool, messages: &[EngineRequest]) -> Vec<u8> {
-    encode_round(stop, messages, &[])
+    encode_round(Writer::new(), stop, messages, &[], None)
 }
 
-pub(crate) fn encode_round(
+/// Frontend input from the first replica member. Even an empty batch
+/// belongs to exactly one feedback point.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct RoundInputs {
+    pub stop: bool,
+    pub health: Option<crate::forward_health::Command>,
+    pub messages: Vec<EngineRequest>,
+    pub decisions: Vec<ts_pd::readiness::Decision>,
+    /// Local to the frontend owner, including across a read-ahead commit.
+    pub claims: crate::image_shm::Claims,
+}
+
+impl RoundInputs {
+    pub fn local(
+        stop: bool,
+        mut messages: Vec<EngineRequest>,
+        decisions: Vec<ts_pd::readiness::Decision>,
+        image_shm_claim: bool,
+    ) -> Self {
+        // Relay the same names or the same refusal to all readers. Only the
+        // first replica member owns the links until the group attaches.
+        let claims = crate::image_shm::claim_images(&mut messages, image_shm_claim);
+        Self {
+            stop,
+            messages,
+            decisions,
+            claims,
+            health: None,
+        }
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        encode_round(
+            Writer::new(),
+            self.stop,
+            &self.messages,
+            &self.decisions,
+            self.health,
+        )
+    }
+}
+
+/// The commit decision is consumed immediately. Only the inputs can
+/// cross a round boundary. Intermediate commits carry no inputs.
+#[derive(Debug, PartialEq)]
+pub(crate) enum ForwardWaitAction {
+    ServiceInputs(RoundInputs),
+    Commit,
+    CommitWithNextInputs(RoundInputs),
+}
+
+impl ForwardWaitAction {
+    const SERVICE_INPUTS: u8 = 0;
+    const COMMIT: u8 = 1;
+    const COMMIT_WITH_NEXT_INPUTS: u8 = 2;
+
+    pub fn encode(&self) -> Vec<u8> {
+        let (tag, inputs) = match self {
+            Self::ServiceInputs(inputs) => (Self::SERVICE_INPUTS, inputs),
+            Self::Commit => return vec![Self::COMMIT],
+            Self::CommitWithNextInputs(inputs) => (Self::COMMIT_WITH_NEXT_INPUTS, inputs),
+        };
+        let mut out = Writer::new();
+        out.u8(tag);
+        encode_round(
+            out,
+            inputs.stop,
+            &inputs.messages,
+            &inputs.decisions,
+            inputs.health,
+        )
+    }
+
+    pub fn decode(payload: &[u8]) -> Result<Self, RelayError> {
+        match payload {
+            [Self::SERVICE_INPUTS, rest @ ..] => Ok(Self::ServiceInputs(decode_round(rest)?)),
+            [Self::COMMIT] => Ok(Self::Commit),
+            [Self::COMMIT_WITH_NEXT_INPUTS, rest @ ..] => {
+                Ok(Self::CommitWithNextInputs(decode_round(rest)?))
+            }
+            _ => Err(RelayError::Truncated),
+        }
+    }
+}
+
+fn encode_round(
+    mut out: Writer,
     stop: bool,
     messages: &[EngineRequest],
     decisions: &[ts_pd::readiness::Decision],
+    health: Option<crate::forward_health::Command>,
 ) -> Vec<u8> {
-    let mut out = Writer::new();
     out.flag(stop);
     out.count(messages.len());
     for message in messages {
@@ -60,7 +146,7 @@ pub(crate) fn encode_round(
             out.bytes(frame);
         }
     }
-    if decisions.is_empty() {
+    if decisions.is_empty() && health.is_none() {
         return out.finish();
     }
     out.count(decisions.len());
@@ -72,20 +158,22 @@ pub(crate) fn encode_round(
             Ok(s) | Err(s) => s.as_bytes(),
         });
     }
+    if health.is_some() {
+        out.bytes(&crate::forward_health::encode(health));
+    }
     out.finish()
 }
 
 /// The first member's stop request and messages.
 pub fn decode(payload: &[u8]) -> Result<(bool, Vec<EngineRequest>), RelayError> {
-    let (stop, messages, decisions) = decode_round(payload)?;
-    if !decisions.is_empty() {
+    let inputs = decode_round(payload)?;
+    if !inputs.decisions.is_empty() {
         return Err(RelayError::Truncated);
     }
-    Ok((stop, messages))
+    Ok((inputs.stop, inputs.messages))
 }
 
-type RoundPayload = (bool, Vec<EngineRequest>, Vec<ts_pd::readiness::Decision>);
-pub(crate) fn decode_round(payload: &[u8]) -> Result<RoundPayload, RelayError> {
+pub(crate) fn decode_round(payload: &[u8]) -> Result<RoundInputs, RelayError> {
     let mut reader = Reader::new(payload);
     let stop = reader.flag().ok_or(RelayError::Truncated)?;
     let count = reader.count().ok_or(RelayError::Truncated)?;
@@ -113,44 +201,23 @@ pub(crate) fn decode_round(payload: &[u8]) -> Result<RoundPayload, RelayError> {
             .to_owned();
         decisions.push((id, room, if ready { Ok(text) } else { Err(text) }));
     }
-    reader.finish(()).ok_or(RelayError::Truncated)?;
-    Ok((stop, messages, decisions))
-}
-
-/// Engine-private probe commands accompany the ordinary frontend/EPD relay.
-pub(crate) fn encode_internal_round(
-    stop: bool,
-    messages: &[EngineRequest],
-    decisions: &[ts_pd::readiness::Decision],
-    internal: &[u8],
-) -> Vec<u8> {
-    join(
-        &encode_round(stop, messages, decisions),
-        &[internal.to_vec()],
-    )
-}
-
-type InternalRoundPayload<'a> = (
-    bool,
-    Vec<EngineRequest>,
-    Vec<ts_pd::readiness::Decision>,
-    &'a [u8],
-);
-
-pub(crate) fn decode_internal_round(
-    payload: &[u8],
-) -> Result<InternalRoundPayload<'_>, RelayError> {
-    let (payload, parts) = split(payload)?;
-    let [internal] = parts.as_slice() else {
-        return Err(RelayError::Truncated);
+    let health = if reader.is_empty() {
+        None
+    } else {
+        crate::forward_health::decode(reader.bytes().ok_or(RelayError::Truncated)?)?
     };
-    let (stop, messages, decisions) = decode_round(payload)?;
-    Ok((stop, messages, decisions, internal))
+    reader.finish(()).ok_or(RelayError::Truncated)?;
+    Ok(RoundInputs {
+        health,
+        stop,
+        messages,
+        decisions,
+        claims: Default::default(),
+    })
 }
 
-/// One member's part of a round's exchange: the relay payload (the first
-/// member's; the others send none) and its reports, in an order every member
-/// shares.
+/// One member's reports in common order, with the first member's relay
+/// payload when the inputs have yet to be broadcast.
 pub fn join(relay: &[u8], reports: &[Vec<u8>]) -> Vec<u8> {
     let mut out = Writer::new();
     out.bytes(relay);
@@ -196,15 +263,54 @@ mod tests {
         let abort = EngineRequest::Abort(vec!["r0".to_owned()]);
         let messages = vec![add, abort];
         let decisions = vec![(2, 4, Ok("route".into())), (3, 5, Err("failed".into()))];
-        let (stop, relayed, results) =
-            decode_round(&encode_round(true, &messages, &decisions)).unwrap();
-        assert_eq!(decisions, results);
-        assert!(stop);
-        assert_eq!(relayed, messages);
+        let inputs = RoundInputs::local(true, messages, decisions, false);
+        assert_eq!(decode_round(&inputs.encode()).unwrap(), inputs);
         assert_eq!(
-            decode_round(&encode_round(false, &[], &[])).unwrap(),
-            (false, Vec::new(), Vec::new())
+            decode_round(&encode(false, &[])).unwrap(),
+            RoundInputs::default()
         );
+        let action = ForwardWaitAction::CommitWithNextInputs(inputs);
+        let encoded = action.encode();
+        assert_eq!(ForwardWaitAction::decode(&encoded).unwrap(), action);
+        // Losing the inputs must not turn this into a standalone commit.
+        assert!(ForwardWaitAction::decode(&encoded[..1]).is_err());
+    }
+
+    #[test]
+    fn a_commit_with_an_empty_batch_is_distinct_from_a_commit_without_inputs() {
+        for action in [
+            ForwardWaitAction::Commit,
+            ForwardWaitAction::CommitWithNextInputs(RoundInputs::default()),
+            ForwardWaitAction::ServiceInputs(RoundInputs::default()),
+        ] {
+            assert_eq!(ForwardWaitAction::decode(&action.encode()).unwrap(), action);
+        }
+        for malformed in [&[][..], &[0], &[3], &[1, 0]] {
+            assert!(matches!(
+                ForwardWaitAction::decode(malformed),
+                Err(RelayError::Truncated)
+            ));
+        }
+    }
+
+    #[test]
+    fn probe_commands_survive_normal_and_read_ahead_relays() {
+        use crate::forward_health::Command;
+        for command in [
+            Command::Start { id: 3, epoch: 4 },
+            Command::Liveness { id: 5, epoch: 6 },
+            Command::Cancel { id: 7 },
+        ] {
+            let inputs = RoundInputs {
+                health: Some(command),
+                ..Default::default()
+            };
+            assert_eq!(decode_round(&inputs.encode()).unwrap(), inputs);
+            let action = ForwardWaitAction::CommitWithNextInputs(inputs);
+            let encoded = action.encode();
+            assert_eq!(ForwardWaitAction::decode(&encoded).unwrap(), action);
+            assert!(ForwardWaitAction::decode(&encoded[..encoded.len() - 1]).is_err());
+        }
     }
 
     #[test]

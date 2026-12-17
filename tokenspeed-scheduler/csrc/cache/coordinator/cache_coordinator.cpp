@@ -1144,6 +1144,50 @@ void CacheCoordinator::validateCopyInBlocks(const RequestProgress& progress,
     }
 }
 
+std::optional<CacheKey> CacheCoordinator::inForwardCheckpointKey(std::size_t group_index,
+                                                                 const CompletedPages& completed) const {
+    if (!GroupIsState(group_index) || completed.state_checkpoint_pages <= 0 ||
+        group_index >= completed.state_checkpoint_blocks.size() || !completed.state_checkpoint_blocks[group_index]) {
+        return std::nullopt;
+    }
+    const auto page = static_cast<std::size_t>(completed.state_checkpoint_pages - 1);
+    _assert(page < completed.prefix_hashes.size(), "an in-forward State checkpoint lies inside the hashed prefix");
+    return CacheKey{.group_id = store_.Groups()[group_index].Id(),
+                    .content_hash = ContentHash{completed.prefix_hashes[page]},
+                    .page_offset = 0};
+}
+
+CacheCoordinator::PinnedStoreSources CacheCoordinator::PinCompletedBlocksForStore(std::span<const BlockTable> tables,
+                                                                                  const RequestProgress& progress,
+                                                                                  std::int32_t first_store_page) const {
+    _assert(tables.size() == store_.Groups().size(), "tables/groups size mismatch");
+    _assert(progress.completed_pages.has_value(), "completed sources require published pages");
+    store_.ValidateProgress(progress);
+    CompletedPages snapshot = *progress.completed_pages;
+    _assert(first_store_page >= 0 && static_cast<std::size_t>(first_store_page) <= snapshot.prefix_hashes.size(),
+            "first store page out of range for published prefix hashes");
+    snapshot.first_new_prefix_page = std::min(snapshot.first_new_prefix_page, first_store_page);
+    PinnedStoreSources sources;
+    for (std::size_t i = 0; i < store_.Groups().size(); ++i) {
+        if (store_.GroupIsReplayable(static_cast<std::int32_t>(i))) continue;
+        const std::span<const CacheBlockRef> blocks = tables[i].Blocks();
+        for (const CacheStore::PublishedRange& range : store_.CompletedBlockRanges(i, snapshot)) {
+            _assert(range.first_cache_block >= 0, "published range starts at a negative block");
+            const auto first = static_cast<std::size_t>(range.first_cache_block);
+            for (std::size_t j = 0; j < range.keys.size(); ++j) {
+                const std::size_t slot = first + j;
+                if (slot < blocks.size() && blocks[slot]) {
+                    sources.try_emplace(range.keys[j], blocks[slot]);
+                }
+            }
+        }
+        if (auto key = inForwardCheckpointKey(i, snapshot)) {
+            sources.try_emplace(*key, snapshot.state_checkpoint_blocks[i]);
+        }
+    }
+    return sources;
+}
+
 void CacheCoordinator::CacheCompletedBlocks(std::span<BlockTable> tables, const RequestProgress& progress,
                                             std::uint64_t access_epoch) {
     _assert(tables.size() == store_.Groups().size(), "tables/groups size mismatch");
@@ -1569,18 +1613,9 @@ void CacheCoordinator::cacheCompletedBlocksForGroup(std::size_t group_index, Blo
     // An in-forward State checkpoint sits outside the table: its block is
     // published like a natural checkpoint's slot 1, under its page's hash.
     if constexpr (Tier == CacheTier::kDevice) {
-        if (GroupIsState(group_index) && completed.state_checkpoint_pages > 0 &&
-            group_index < completed.state_checkpoint_blocks.size() && completed.state_checkpoint_blocks[group_index]) {
-            _assert(completed.state_checkpoint_pages <= static_cast<std::int32_t>(completed.prefix_hashes.size()),
-                    "an in-forward State checkpoint lies inside the hashed prefix");
-            const CacheKey key{
-                .group_id = store_.Groups()[group_index].Id(),
-                .content_hash =
-                    ContentHash{
-                        completed.prefix_hashes[static_cast<std::size_t>(completed.state_checkpoint_pages - 1)]},
-                .page_offset = 0};
+        if (auto key = inForwardCheckpointKey(group_index, completed)) {
             cacheBlocksForGroup<Tier>(group_index, completed.state_checkpoint_blocks.subspan(group_index, 1),
-                                      std::span<const CacheKey>(&key, 1), /*first_logical_block=*/1, access_epoch,
+                                      std::span<const CacheKey>(&*key, 1), /*first_logical_block=*/1, access_epoch,
                                       CacheBoundaryKind::kEndpoint, completed.stream_completed_to_host);
         }
     }

@@ -728,6 +728,8 @@ class HostConfig:
         memory_saver: ``--enable-memory-saver``: memory can be released.
         memory_regions: The regions this engine can release.
         backup_device_kv: The device preserves prefix pages across KV sleep.
+        release_host_cache_on_sleep: Clear local L2 before weight sleep.
+        release_snapshot_on_sleep: Check for live snapshots before weight sleep.
         allow_reload_forward: ``--allow-reload-forward``: the reload_forward control call is served.
         metrics_prometheus_dir: ``PROMETHEUS_MULTIPROC_DIR``, where the host
             writes its Prometheus series, when the Prometheus reporter is
@@ -823,6 +825,8 @@ class HostConfig:
     memory_saver: bool
     memory_regions: tuple[str, ...]
     backup_device_kv: bool
+    release_host_cache_on_sleep: bool
+    release_snapshot_on_sleep: bool
     allow_reload_forward: bool
     metrics_prometheus_dir: str | None
     metrics_relay_endpoint: str | None
@@ -979,16 +983,28 @@ class HostDataPlane:
 
     @staticmethod
     def control_thread_guard() -> AbstractContextManager:
-        """What the host's control thread runs under while it serves: it runs
-        the completion queries only, and device work crosses only through the
-        forward thread (``maybe_control_plane_guard``)."""
+        """What the host's control thread runs under while it serves: device
+        work crosses only through the forward thread, and completion sync runs
+        on the completion thread under ``enter_completion_thread``
+        (``maybe_control_plane_guard``)."""
         return maybe_control_plane_guard()
 
     def enter_forward_thread(self) -> None:
         """Called once by the host's forward thread, before its first
         operation."""
         threading.current_thread().name = "tokenspeed::forward"
-        self._device.bind_forward_thread()
+        self._device.bind_device_thread()
+
+    def enter_completion_thread(self) -> AbstractContextManager:
+        """Called once by the host's completion thread, before waiting on any
+        forward's copy event. Binds this rank's device first so event syncs
+        never allocate a spurious context on device 0, then enters the
+        control-plane dispatch guard."""
+        threading.current_thread().name = "tokenspeed::complete"
+        self._device.bind_device_thread()
+        guard = maybe_control_plane_guard()
+        guard.__enter__()
+        return guard
 
     def finish_startup(self) -> None:
         """End the startup requests: the forwards from here on serve."""
@@ -1242,20 +1258,19 @@ class HostDataPlane:
         )
 
     def complete(self, dispatched: _Dispatched) -> tuple:
-        """Wait for a forward's host copies to land (the control thread: the
-        event wait releases the interpreter lock), and return its sampled
-        tokens, kept lengths, logprobs, NaN flags and, on the P role, each
-        row's bootstrap payload (``next_input_ids``), as the commit reads
-        them; then, when the host exports metrics, the serving-time kernel
-        compilations and their seconds so far; where this side advanced the
-        grammar matchers, each row's index of the token that ended its
-        grammar; and, when the forward computed any, its planned prompt
-        rows' logprobs, their top-k alternatives and the prefill rows'
-        sampled-token alternatives (values and ids each), None for those it
-        did not. The native completion stamp precedes this result payload
-        so post-sync processing cannot renew its compute time. Numeric logprob
-        buffers retain CPU storage while Rust copies them into owned vectors;
-        no per-element Python list is built."""
+        """Wait for a forward's host copies to land (the completion thread
+        ``tokenspeed::complete``: the event wait releases the interpreter lock),
+        and return its sampled tokens, kept lengths, logprobs, NaN flags and, on
+        the P role, each row's bootstrap payload (``next_input_ids``), as the
+        commit reads them; then, when the host exports metrics, the serving-time
+        kernel compilations and their seconds so far; where this side advanced
+        the grammar matchers, each row's index of the token that ended its
+        grammar; and, when the forward computed any, its planned prompt rows'
+        logprobs, their top-k alternatives and the prefill rows' sampled-token
+        alternatives (values and ids each), None for those it did not. The native
+        completion stamp preserves the sync time across postprocessing.
+        Numeric logprob buffers retain CPU storage while Rust copies them into owned
+        vectors; no per-element Python list is built."""
         results = dispatched.results
         stamp = synchronize_forward_result(results)
         compiles = compile_stats() if self._report_compiles else None
@@ -1512,7 +1527,7 @@ class HostDataPlane:
         indices)`` with the other ranks' row shards, the requests in
         admission order and their items in index order, before any forward of
         theirs."""
-        self._device.settle()
+        self._device.settle_for_epd_rebuild()
         self._epd.rebuild(
             [(self._epd_items(rid, "rebuild"), indices) for rid, indices in requests]
         )
@@ -2118,6 +2133,8 @@ class HostBootstrap:
                 memory_saver=server_args.enable_memory_saver,
                 memory_regions=tuple(regions),
                 backup_device_kv=server_args.backup_device_kv,
+                release_host_cache_on_sleep=server_args.release_host_cache_on_sleep,
+                release_snapshot_on_sleep=server_args.release_snapshot_on_sleep,
                 allow_reload_forward=server_args.allow_reload_forward,
                 metrics_prometheus_dir=(
                     os.environ["PROMETHEUS_MULTIPROC_DIR"]
@@ -2387,6 +2404,12 @@ def prepare_bootstrap(
         if requires_v3
         else memory_protocol.WEIGHT_UPDATE_PROTOCOL
     )
+    if server_args.release_snapshot_on_sleep:
+        # Protocol 4 does not guard a snapshot-only release.
+        minimum_protocol = memory_protocol.SNAPSHOT_SLEEP_PROTOCOL
+    elif server_args.release_host_cache_on_sleep:
+        # Older hosts drain L1 only and cannot authorize dropping Host pages.
+        minimum_protocol = memory_protocol.HOST_CACHE_SLEEP_PROTOCOL
     return requires_v3, functools.partial(
         _build_rank, connection, launch_args, minimum_protocol, requires_v3
     )

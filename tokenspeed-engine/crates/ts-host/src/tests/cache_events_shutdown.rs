@@ -142,6 +142,8 @@ class CpuConfig:
     memory_saver: bool = False
     memory_regions: tuple = ()
     backup_device_kv: bool = False
+    release_host_cache_on_sleep: bool = False
+    release_snapshot_on_sleep: bool = False
     allow_reload_forward: bool = False
     l3: object = None
     disk: object = None
@@ -181,6 +183,7 @@ class CpuDevice:
     def set_signal_poller(self, handle): pass
     def check_device_health(self): pass
     def enter_forward_thread(self): pass
+    def enter_completion_thread(self): return nullcontext()
     def exit_forward_thread(self): pass
     def admit(self, rows): pass
     def execute(self, plan, dp, ngram, grammar, logprobs, history):

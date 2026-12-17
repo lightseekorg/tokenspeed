@@ -38,6 +38,7 @@ pub mod event_loop;
 mod forward_health;
 pub mod grammar;
 pub mod health;
+pub mod image_shm;
 pub mod ingress;
 pub mod json_framing;
 pub mod kv_events;
