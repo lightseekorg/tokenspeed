@@ -56,7 +56,7 @@ The gateway loads the checkpoint's `chat_template.jinja`; pass
 `ts serve` selects the `muse` reasoning and tool parsers: the `self` channel
 becomes `reasoning_content`, `user` and `commentary` stay visible, `<|eom|>`
 closes a channel, and `<|eot|>` closes the turn. The bundled gateway reads them
-with its Symphony parser, which `ts serve` selects with `--parser symphony`.
+with the `muse_spark` Symphony format selected by `ts serve`.
 Forced tool calls and JSON answers run through the engine's xgrammar backend,
 which `ts serve` turns on for this model (`--grammar-backend xgrammar`).
 

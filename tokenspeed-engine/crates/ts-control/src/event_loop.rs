@@ -95,6 +95,7 @@ use crate::{
         LogprobPlan, NgramWindows, OutputProcessor, StreamedOutput,
     },
     peer::{Peer, PeerError},
+    prefill_work::{Estimator, Features, Projection},
     relay::{self, ForwardWaitAction, RelayError, RoundInputs},
     request::{RequestGrammar, RequestOrigin},
     request_stats::PdTimings,
@@ -570,7 +571,7 @@ impl Ranks {
 }
 
 /// The scheduler's load as reported with each output batch.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Load {
     /// Registered requests outside the scheduler's waiting queue.
     pub num_running: i64,
@@ -586,6 +587,8 @@ pub struct Load {
     pub num_resident_tokens: i64,
     /// Waiting prompts less observed cache hits, plus unscheduled prefill tokens.
     pub num_waiting_uncached_tokens: i64,
+    /// Remaining work in dispatched prefill forwards, once calibrated.
+    pub prefill_work: Option<Projection>,
 }
 
 /// The frontend: requests in, outputs out.
@@ -798,11 +801,18 @@ struct ReplayRetirements {
     completed: u64,
 }
 
+struct PrefillTiming {
+    features: Features,
+    started_at: Option<Instant>,
+    uncontended: bool,
+}
+
 struct InFlight<P> {
     batch: ForwardBatchView,
     input_logprobs: Option<InputLogprobPlan>,
     pending: P,
     evidence: ForwardEvidence,
+    prefill: Option<PrefillTiming>,
 }
 
 /// One rank's scheduling loop.
@@ -857,6 +867,7 @@ pub struct EventLoop<D: DataPlane, F: Frontend> {
     health: Option<Arc<Health>>,
     /// Evidence from a commit awaiting this round's scheduler feedback.
     committed_business_success: Option<(u64, Instant)>,
+    prefill_estimator: Option<Estimator>,
     /// Forwards queued on the device and forwards whose results came back.
     forwards_dispatched: u64,
     forwards_completed: u64,
@@ -1020,6 +1031,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             replay_retirements,
             frontend,
             next_round_inputs: Vec::new(),
+            prefill_estimator: (ranks.replica.index() == 0
+                && outputs.role() == crate::output::Role::Prefill)
+                .then(|| Estimator::new(64, 8)),
             outputs,
             config,
             ranks,
@@ -1829,6 +1843,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             kv_used_pages: self.config.kv_total_pages - i64::from(sizes.empty_lcm_blocks),
             num_resident_tokens: self.outputs.num_resident_tokens(),
             num_waiting_uncached_tokens: sizes.pending_prefill_tokens,
+            prefill_work: self.prefill_work_projection(),
         };
         if !outputs.is_empty()
             || self.reported_load != Some(load)
@@ -1842,6 +1857,24 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             self.last_load_report = Some(Instant::now());
         }
         Some(sizes)
+    }
+
+    fn prefill_work_projection(&self) -> Option<Projection> {
+        let estimator = self.prefill_estimator.as_ref()?;
+        let Some(front) = self.in_flight.front() else {
+            return Some(Projection::Idle);
+        };
+        let timing = front.prefill.as_ref()?;
+        let started_at = timing.started_at?;
+        let (mut seconds, token_rate) = estimator.predict(timing.features)?;
+        for queued in self.in_flight.iter().skip(1) {
+            seconds += estimator.predict(queued.prefill.as_ref()?.features)?.0;
+        }
+        Some(Projection::Active {
+            started_at,
+            seconds,
+            token_rate,
+        })
     }
 
     /// Dispatch the round's plan. Return whether any work was dispatched
@@ -2004,6 +2037,18 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         let mut queued = false;
         let device_work = plan.needs_device() || idle_forward || retirement_id.is_some();
         if device_work {
+            let prefill = if self.prefill_estimator.is_some() {
+                forward.as_ref().and_then(Features::of).map(|features| {
+                    let uncontended = self.in_flight.is_empty();
+                    PrefillTiming {
+                        features,
+                        started_at: uncontended.then(Instant::now),
+                        uncontended,
+                    }
+                })
+            } else {
+                None
+            };
             let copies_clear = !has_device_copies && self.copies_confirmed_at.is_none();
             if forward.is_some() {
                 evidence.epoch = self.health.as_ref().map(|health| health.epoch());
@@ -2033,6 +2078,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                     input_logprobs,
                     pending,
                     evidence,
+                    prefill,
                 });
                 self.forwards_dispatched += 1;
                 forwarded = true;
@@ -5083,8 +5129,8 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         let mut committed = false;
         let mut committed_events = Vec::new();
         let mut committed_released = Vec::new();
-        while let Some(InFlight { pending, .. }) = self.in_flight.front() {
-            let local_ready = self.data_plane.is_complete_ready(pending)?;
+        while let Some(front) = self.in_flight.front() {
+            let local_ready = self.data_plane.is_complete_ready(&front.pending)?;
             if self.replica_any(!local_ready)? {
                 break;
             }
@@ -5149,6 +5195,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 input_logprobs,
                 pending,
                 evidence,
+                prefill,
             } = self.in_flight.pop_front().expect("non-empty");
             let data_plane = &mut self.data_plane;
             let CompletedForward {
@@ -5167,6 +5214,20 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                     data_plane.complete(pending)
                 })?
             };
+            if let Some(estimator) = &mut self.prefill_estimator {
+                let completed_at = Instant::now();
+                if let Some(timing) = prefill.filter(|timing| timing.uncontended) {
+                    estimator.observe(
+                        timing.features,
+                        completed_at.duration_since(
+                            timing.started_at.expect("uncontended forward started"),
+                        ),
+                    );
+                }
+                if let Some(next) = self.in_flight.front_mut().and_then(|f| f.prefill.as_mut()) {
+                    next.started_at = Some(completed_at);
+                }
+            }
             if let Some(metrics) = &self.metrics {
                 let prefill_requests = batch.num_extends;
                 let prefill_tokens = batch.input_lengths[..prefill_requests]
