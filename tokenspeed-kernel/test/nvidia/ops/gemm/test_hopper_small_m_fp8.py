@@ -22,13 +22,16 @@
 
 import pytest
 import torch
+from tokenspeed_kernel.ops.gemm.deepgemm import deepgemm_mm_fp8_blockscale
 from tokenspeed_kernel.ops.gemm.hopper_small_m_fp8 import (
     _hopper_small_m_fp8_kernel,
+    _warmed_hopper_small_m_shapes,
     hopper_small_m_fp8_mm,
     hopper_small_m_fp8_supported,
 )
 from tokenspeed_kernel.ops.quantization import quantize_fp8
-from tokenspeed_kernel.platform import Platform
+from tokenspeed_kernel.ops.tuning import kernel_warmup
+from tokenspeed_kernel.platform import Platform, pdl_enabled
 from utils import assert_no_triton_compile, is_nvidia
 
 pytestmark = pytest.mark.skipif(
@@ -134,3 +137,67 @@ def test_hopper_small_m_fp8_row_counts_do_not_recompile() -> None:
             a = (torch.randn(m, k, device=device) * 0.5).to(torch.float8_e4m3fn)
             sa = torch.rand(k // 128, m, device=device).T
             hopper_small_m_fp8_mm(a, b, sa, sb, enable_pdl=False)
+
+
+def test_hopper_small_m_fp8_validates_operands_and_preserves_empty_rows() -> None:
+    """Direct launcher calls reject unsupported shapes while returning empty M=0 buffers."""
+    if not Platform.get().is_hopper:
+        pytest.skip("Hopper SM90 only")
+
+    device = torch.device("cuda")
+    b_valid = torch.zeros((128, 128), dtype=torch.float8_e4m3fn, device=device)
+    sb_valid = torch.ones((1, 1), dtype=torch.float32, device=device)
+    empty_a = torch.zeros((0, 128), dtype=torch.float8_e4m3fn, device=device)
+    empty_sa = torch.ones((0, 1), dtype=torch.float32, device=device)
+    empty_out = hopper_small_m_fp8_mm(empty_a, b_valid, empty_sa, sb_valid)
+    assert empty_out.shape == (0, 128)
+
+    a = torch.zeros((1, 128), dtype=torch.float8_e4m3fn, device=device)
+    sa = torch.ones((1, 1), dtype=torch.float32, device=device)
+    b_bad_n = torch.zeros((65, 128), dtype=torch.float8_e4m3fn, device=device)
+    with pytest.raises(ValueError, match="Unsupported operands"):
+        hopper_small_m_fp8_mm(a, b_bad_n, sa, sb_valid)
+
+    a_bad_k = torch.zeros((1, 192), dtype=torch.float8_e4m3fn, device=device)
+    b_bad_k = torch.zeros((128, 192), dtype=torch.float8_e4m3fn, device=device)
+    with pytest.raises(ValueError, match="Unsupported operands"):
+        hopper_small_m_fp8_mm(a_bad_k, b_bad_k, sa, sb_valid)
+
+
+def test_deepgemm_warmup_above_32_rows_precompiles_both_bm_buckets() -> None:
+    """Normal eager warmup at M > 32 precompiles both BM=16 and BM=32 Hopper buckets."""
+    if not Platform.get().is_hopper:
+        pytest.skip("Hopper SM90 only")
+
+    device = torch.device("cuda")
+    # Use a distinct >= 9M-element shape (3200 x 3072) so prior tests have not cached it.
+    n, k = 3200, 3072
+    _warmed_hopper_small_m_shapes.discard((device.index, n, k, True, pdl_enabled()))
+    b = (torch.randn(n, k, device=device) * 0.5).to(torch.float8_e4m3fn)
+    sb = torch.rand((n + 127) // 128, k // 128, device=device) * 0.03 + 0.01
+
+    a_prefill = (torch.randn(64, k, device=device) * 0.5).to(torch.float8_e4m3fn)
+    sa_prefill = torch.rand(k // 128, 64, device=device).T
+    with kernel_warmup(enabled=True):
+        deepgemm_mm_fp8_blockscale(
+            a_prefill,
+            b,
+            sa_prefill,
+            sb,
+            torch.bfloat16,
+            block_size=[128, 128],
+        )
+
+    with assert_no_triton_compile(_hopper_small_m_fp8_kernel):
+        for m in (1, 17):
+            aligned_m = ((m + 3) // 4) * 4
+            a_live = (torch.randn(m, k, device=device) * 0.5).to(torch.float8_e4m3fn)
+            sa_live = torch.rand(k // 128, aligned_m, device=device).T[:m]
+            deepgemm_mm_fp8_blockscale(
+                a_live,
+                b,
+                sa_live,
+                sb,
+                torch.bfloat16,
+                block_size=[128, 128],
+            )

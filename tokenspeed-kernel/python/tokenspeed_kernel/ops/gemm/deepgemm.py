@@ -29,6 +29,7 @@ from tokenspeed_kernel.ops.gemm.hopper_small_m_fp8 import (
     HOPPER_SMALL_M_FP8_MAX_ROWS,
     hopper_small_m_fp8_mm,
     hopper_small_m_fp8_supported,
+    warm_hopper_small_m_fp8,
 )
 from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.platform import (
@@ -418,6 +419,10 @@ def deepgemm_mm_fp8_blockscale(
     if not m:
         return out
     enable_pdl = pdl_enabled()
+    if not packed:
+        warm_hopper_small_m_fp8(
+            A, B, A_scales, B_scales, out_dtype, enable_pdl=enable_pdl
+        )
     if (
         not packed
         and m <= HOPPER_SMALL_M_FP8_MAX_ROWS

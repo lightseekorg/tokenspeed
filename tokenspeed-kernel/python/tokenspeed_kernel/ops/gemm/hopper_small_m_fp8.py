@@ -26,12 +26,14 @@ from functools import cache
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.platform import Platform
 from tokenspeed_kernel.workspace import zeroed_state
 
 HOPPER_SMALL_M_FP8_MAX_ROWS = 32
 _BLOCK_N = 64
 _BLOCK_K = 128
+_warmed_hopper_small_m_shapes: set[tuple[int | None, int, int, bool, bool]] = set()
 
 
 @cache
@@ -233,6 +235,10 @@ def hopper_small_m_fp8_mm(
     enable_pdl: bool = False,
 ) -> torch.Tensor:
     """Hopper SM90 small-M (M <= 32) W8A8 block-128x128 FP8 GEMM -> BF16."""
+    if a.ndim != 2 or b.ndim != 2:
+        raise ValueError(
+            f"hopper_small_m_fp8_mm expects 2D operands, got a.ndim={a.ndim}, b.ndim={b.ndim}"
+        )
     m, k = a.shape
     n = b.shape[0]
     if out is None:
@@ -250,6 +256,13 @@ def hopper_small_m_fp8_mm(
             )
     if m == 0:
         return out
+    if not hopper_small_m_fp8_supported(a, b, a_scales, b_scales, out.dtype):
+        raise ValueError(
+            "Unsupported operands for hopper_small_m_fp8_mm: "
+            f"a={tuple(a.shape)} ({a.dtype}), b={tuple(b.shape)} ({b.dtype}), "
+            f"a_scales={tuple(a_scales.shape)} ({a_scales.dtype}), "
+            f"b_scales={tuple(b_scales.shape)} ({b_scales.dtype})"
+        )
 
     bm = 16 if m <= 16 else 32
     tiles = n // _BLOCK_N
@@ -295,8 +308,88 @@ def hopper_small_m_fp8_mm(
     return out
 
 
+def warm_hopper_small_m_fp8(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    a_scales: torch.Tensor,
+    b_scales: torch.Tensor,
+    out_dtype: torch.dtype,
+    *,
+    enable_pdl: bool,
+) -> None:
+    """Precompile eligible BM=16 and BM=32 Hopper small-M specializations at warmup."""
+    if (
+        not is_warming_up()
+        or not Platform.get().is_hopper
+        or out_dtype != torch.bfloat16
+        or not a.is_cuda
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return
+    if a.ndim != 2 or b.ndim != 2:
+        return
+    _, k = a.shape
+    n, kb = b.shape
+    if (
+        k != kb
+        or n < _BLOCK_N
+        or n % _BLOCK_N != 0
+        or k < _BLOCK_K
+        or k % _BLOCK_K != 0
+        or b.device != a.device
+        or a.dtype != torch.float8_e4m3fn
+        or b.dtype != torch.float8_e4m3fn
+        or a_scales.dtype != torch.float32
+        or b_scales.dtype != torch.float32
+        or b_scales.device != a.device
+        or tuple(b_scales.shape) != (triton.cdiv(n, _BLOCK_K), k // _BLOCK_K)
+        or not b.is_contiguous()
+        or not b_scales.is_contiguous()
+        or b.data_ptr() % 16 != 0
+    ):
+        return
+
+    mn_major = a_scales.ndim == 2 and a_scales.stride(0) == 1
+    key = (a.device.index, n, k, mn_major, enable_pdl)
+    if key in _warmed_hopper_small_m_shapes:
+        return
+    _warmed_hopper_small_m_shapes.add(key)
+
+    buckets = (1, 17) if n * k >= 3072 * 3072 else (1,)
+    max_m = buckets[-1]
+    k_blks = k // _BLOCK_K
+    a_warm = torch.zeros((max_m, k), dtype=a.dtype, device=a.device)
+    out_warm = torch.empty((max_m, n), dtype=out_dtype, device=a.device)
+    if mn_major:
+        aligned_m = max(((max_m + 3) // 4) * 4, 4)
+        sa_storage = torch.ones(
+            (k_blks, aligned_m), dtype=torch.float32, device=a.device
+        )
+        for mw in buckets:
+            hopper_small_m_fp8_mm(
+                a_warm[:mw],
+                b,
+                sa_storage.t()[:mw],
+                b_scales,
+                out=out_warm[:mw],
+                enable_pdl=enable_pdl,
+            )
+    else:
+        sa_storage = torch.ones((max_m, k_blks), dtype=torch.float32, device=a.device)
+        for mw in buckets:
+            hopper_small_m_fp8_mm(
+                a_warm[:mw],
+                b,
+                sa_storage[:mw],
+                b_scales,
+                out=out_warm[:mw],
+                enable_pdl=enable_pdl,
+            )
+
+
 __all__ = [
     "HOPPER_SMALL_M_FP8_MAX_ROWS",
     "hopper_small_m_fp8_mm",
     "hopper_small_m_fp8_supported",
+    "warm_hopper_small_m_fp8",
 ]
