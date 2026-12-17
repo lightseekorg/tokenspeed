@@ -1259,12 +1259,57 @@ def test_hy4_gateway_format_aligns_with_resolved_markers_or_rejects_mismatch(tmp
             _smg_parser_args(gw_retained)
 
     # Probe rendering uses ImmutableSandboxedEnvironment so dunder attribute traversal
-    # cannot execute arbitrary Python objects during compatibility checks.
+    # cannot execute arbitrary Python objects during compatibility checks, and all
+    # Review 1597 AST / probe edge cases match SMG 1.18.
     from tokenspeed.cli.serve_smg import _smg_retains_legacy_processor_template
 
     assert not _smg_retains_legacy_processor_template(
         "{% if enable_thinking %}<think:opensource>{% endif %}",
-        "{{ ''.__class__.__mro__[1].__subclasses__() }}<think>",
+        "{% if enable_thinking %}{{ ''.__class__.__name__ }}<think>{% endif %}",
+    )
+    # Reversed boolean comparison `true == add_generation_prompt` and `not add_generation_prompt`
+    # elif/else branches are detected as prefill-<think> openers and dropped against :opensource.
+    assert not _smg_retains_legacy_processor_template(
+        "{{ '<think:opensource>' }}",
+        "{% if true == add_generation_prompt %}<think>{% endif %}",
+    )
+    assert not _smg_retains_legacy_processor_template(
+        "{{ '<think:opensource>' }}",
+        "{% if not add_generation_prompt %}X{% elif enable_thinking %}<think>{% endif %}",
+    )
+    assert not _smg_retains_legacy_processor_template(
+        "{{ '<think:opensource>' }}",
+        "{% if not add_generation_prompt and cond %}X{% else %}<think>{% endif %}",
+    )
+    # Concatenation / inline conditional inside add_generation_prompt is ignored by SMG's
+    # literal-only ThinkDetector, so legacy template is retained.
+    assert _smg_retains_legacy_processor_template(
+        "{{ '<think:opensource>' }}",
+        "{% if add_generation_prompt %}{{ 'assistant\\n' ~ '<think>' }}{% endif %}",
+    )
+    # Locally assigned `set reasoning_effort = ...` and ReasoningEffort + enable_thinking
+    # both resolve to ReasoningEffort; tri-state thinking_mode defaults to DefaultOff.
+    assert _smg_retains_legacy_processor_template(
+        "{% set think_begin_token = '<think:opensource>' %}"
+        "{% if reasoning_effort == 'no_think' or (enable_thinking is defined and not enable_thinking) %}"
+        "OFF{% else %}{{ think_begin_token }}{% endif %}",
+        "{% set think_begin_token = '<think>' %}"
+        "{% set reasoning_effort = messages[-1].reasoning_effort | default('high') %}"
+        "{% if reasoning_effort == 'no_think' %}OFF{% else %}{{ think_begin_token }}{% endif %}",
+    )
+    assert _smg_retains_legacy_processor_template(
+        "{% if thinking_mode == 'enabled' %}<think:opensource>"
+        "{% elif thinking_mode == 'disabled' %}<think:opensource></think:opensource>{% endif %}",
+        "{% if thinking_mode == 'enabled' %}<think>{% endif %}",
+    )
+    # History tool-call argument probe runs with add_generation_prompt=False ending at tool result.
+    assert _smg_retains_legacy_processor_template(
+        "{{ '<think:opensource>' }}",
+        "{{ '<think>' }}",
+        tool_use_template=(
+            "{% if add_generation_prompt %}{{ 'X=' + messages[1].tool_calls[0].function.arguments }}{% endif %}"
+            "{{ '<think:opensource><tool_calls:opensource>' }}"
+        ),
     )
 
     # Conflicting tokenizer_config.json vs legacy processor chat_template.json
