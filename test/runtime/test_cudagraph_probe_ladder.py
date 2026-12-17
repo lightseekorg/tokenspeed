@@ -44,7 +44,10 @@ from tokenspeed.runtime.execution.cudagraph_memory import (  # noqa: E402
     CapturedLadder,
     probe_positions,
 )
-from tokenspeed.runtime.execution.forward_step import ForwardStepRunner  # noqa: E402
+from tokenspeed.runtime.execution.forward_step import (  # noqa: E402
+    CapturedDecodeGraph,
+    ForwardStepRunner,
+)
 from tokenspeed.runtime.execution.memory_delta import (  # noqa: E402
     NULL_MEMORY_DELTA_OBSERVER,
 )
@@ -93,13 +96,13 @@ def _decode_runner(capture_bs, variants=None):
     runner.attn_backend = object.__new__(AttentionBackend)
     runner._reported_query_graphs = set()
     runner.graphs = {}
-    runner.output_buffers = {}
     runner._placeholder_tables = {}
     runner.sampling_backend = variants and SimpleNamespace(
         cuda_graph_capture_variants=lambda _n: tuple(variants)
     )
     runner._capture_one = lambda plan, *, observer: _enter(
-        observer, (plan.graph_key, f"out{plan.bs}")
+        observer,
+        CapturedDecodeGraph(plan.graph_key, (f"out{plan.bs}",), state_commit=None),
     )
     return runner
 
@@ -313,11 +316,8 @@ def test_releasing_drops_the_graphs_and_pools_but_keeps_the_tables(monkeypatch) 
     runner.release_graphs()
 
     assert forward_step.global_graph_memory_pool is None
-    assert (runner.graphs, runner.output_buffers, runner._metadata_snapshots) == (
-        {},
-        {},
-        {},
-    )
+    assert not runner.graphs
+    assert not runner._metadata_snapshots
     # The tables name no arena, so they stay charged to the coming profile.
     assert runner._placeholder_tables
 

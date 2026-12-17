@@ -515,6 +515,8 @@ class DefaultModelLoader(BaseModelLoader):
         weight_name_filter: Callable[[str], bool] | None,
         checkpoint_load_group: tuple[int, ...] | None,
         mapping: Mapping,
+        *,
+        prefetch_run_dir: str | None = None,
     ) -> _PreparedWeights:
         """Prepare the weight stream and its selected metadata files based on the load format.
 
@@ -573,6 +575,7 @@ class DefaultModelLoader(BaseModelLoader):
                 lambda name: weight_name_filter(source.prefix + name),
                 prefetch=self.load_config.weight_loader_prefetch_checkpoints,
                 prefetch_num_threads=self.load_config.weight_loader_prefetch_num_threads,
+                prefetch_run_dir=prefetch_run_dir,
                 local_rank=local_rank,
                 local_world_size=local_world_size,
             )
@@ -581,6 +584,7 @@ class DefaultModelLoader(BaseModelLoader):
                 hf_weights_files,
                 prefetch=self.load_config.weight_loader_prefetch_checkpoints,
                 prefetch_num_threads=self.load_config.weight_loader_prefetch_num_threads,
+                prefetch_run_dir=prefetch_run_dir,
                 local_rank=local_rank,
                 local_world_size=local_world_size,
             )
@@ -606,7 +610,8 @@ class DefaultModelLoader(BaseModelLoader):
 
         The in-place reload (``ModelRunner.update_weights_from_disk``) reads
         through here too, so a reloaded model binds the new checkpoint
-        directory and picks its load group exactly as at startup.
+        directory and picks its load group exactly as at startup. Reloads
+        always prefetch without consulting the startup claim directory.
         """
         for prepared in self._get_checkpoint_sources(
             model_path, revision, model, mapping
@@ -619,6 +624,8 @@ class DefaultModelLoader(BaseModelLoader):
         revision: str | None,
         model: nn.Module,
         mapping: Mapping,
+        *,
+        prefetch_run_dir: str | None = None,
     ) -> Generator[_PreparedWeights, None, None]:
         self.checkpoint_sources.clear()
         # Draft (NextN/MTP) models embedded in the target checkpoint expose
@@ -663,6 +670,7 @@ class DefaultModelLoader(BaseModelLoader):
             weight_name_filter,
             checkpoint_load_group,
             mapping,
+            prefetch_run_dir=prefetch_run_dir,
         )
 
         secondary_weights = cast(
@@ -670,7 +678,11 @@ class DefaultModelLoader(BaseModelLoader):
         )
         for source in secondary_weights:
             yield self._get_weights_iterator(
-                source, weight_name_filter, checkpoint_load_group, mapping
+                source,
+                weight_name_filter,
+                checkpoint_load_group,
+                mapping,
+                prefetch_run_dir=prefetch_run_dir,
             )
 
     def download_model(self, model_config: ModelConfig) -> None:
@@ -707,6 +719,7 @@ class DefaultModelLoader(BaseModelLoader):
                         model_config.revision,
                         model,
                         model_config.mapping,
+                        prefetch_run_dir=self.load_config.weight_loader_prefetch_run_dir,
                     ):
                         checkpoint_shapes.update(prepared.read_shapes())
                         yield from prepared.weights
@@ -1176,8 +1189,10 @@ class RunaiModelStreamerLoader(DefaultModelLoader):
         weight_name_filter: Callable[[str], bool] | None,
         checkpoint_load_group: tuple[int, ...] | None,
         mapping: Mapping,
+        *,
+        prefetch_run_dir: str | None = None,
     ) -> _PreparedWeights:
-        del mapping
+        del mapping, prefetch_run_dir
         hf_folder, hf_weights_files, use_safetensors = self._prepare_weights(
             source.model_or_path,
             source.revision,

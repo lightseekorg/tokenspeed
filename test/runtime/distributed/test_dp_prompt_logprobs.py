@@ -22,6 +22,7 @@
 
 import sys
 from datetime import timedelta
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -103,7 +104,7 @@ def _nccl_worker(rank: int, rendezvous: str):
         dist.destroy_process_group()
 
 
-def _gloo_worker(rank: int, rendezvous: str):
+def _gloo_worker(rank: int, rendezvous: str, check):
     torch.set_num_threads(1)
     dist.init_process_group(
         "gloo",
@@ -113,7 +114,7 @@ def _gloo_worker(rank: int, rendezvous: str):
         timeout=timedelta(seconds=90),
     )
     try:
-        _check_prompt_chunks(rank, torch.device("cpu"), attn_tp_size=2)
+        check(rank)
     finally:
         dist.destroy_process_group()
 
@@ -256,4 +257,119 @@ def test_dp_prompt_chunks_nccl(tmp_path):
 
 
 def test_replicated_dp_prompt_chunks_gloo(tmp_path):
-    mp.spawn(_gloo_worker, args=((tmp_path / "rv").as_uri(),), nprocs=GLOO_WORLD_SIZE)
+    check = partial(_check_prompt_chunks, device=torch.device("cpu"), attn_tp_size=2)
+    mp.spawn(
+        _gloo_worker, args=((tmp_path / "rv").as_uri(), check), nprocs=GLOO_WORLD_SIZE
+    )
+
+
+def _check_attention_tp_head(rank: int):
+    """Attention DP 2 x attention TP 2 with the head sharded over each
+    attention TP group: every row is read over the whole vocabulary."""
+    from transformers import PretrainedConfig
+
+    from tokenspeed.runtime.distributed.comm_backend.nccl import NcclBackend
+    from tokenspeed.runtime.distributed.comm_backend.registry import set_global_backend
+    from tokenspeed.runtime.distributed.mapping import Mapping
+    from tokenspeed.runtime.distributed.process_group_manager import (
+        process_group_manager,
+    )
+    from tokenspeed.runtime.execution.context import InputLogprobRows
+    from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+    from tokenspeed.runtime.layers.logits_processor import LogitsMetadata
+    from tokenspeed.runtime.layers.vocab_parallel_embedding import ParallelLMHead
+    from tokenspeed.runtime.models.beam import BeamLogitsProcessor
+    from tokenspeed.runtime.sampling.utils import (
+        gather_token_logprobs,
+        top_token_logprobs,
+    )
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+
+    global_server_args_dict.update(force_deterministic_rsag=True, logprob_order="torch")
+    mapping = Mapping(
+        rank=rank, world_size=GLOO_WORLD_SIZE, attn_tp_size=2, attn_dp_size=2
+    )
+    tp = mapping.attn
+    # Every rank creates both attention TP groups, in the same order.
+    groups = {
+        ranks: dist.new_group(list(ranks), timeout=timedelta(seconds=90))
+        for ranks in ((0, 1), (2, 3))
+    }
+    process_group_manager.register_process_group(
+        "nccl", tp.tp_group, groups[tp.tp_group]
+    )
+    set_global_backend(NcclBackend())
+    vocab, hidden_size = 64, 8
+    # Dyadic products: the shards' logits are the dense head's bit for bit.
+    # No two token ids share weights and no row ties in its top scores, so
+    # the top-k ids are exact too.
+    weight = (
+        torch.arange(vocab * hidden_size).reshape(vocab, hidden_size) % 65 - 32
+    ).float() / 16
+    head = ParallelLMHead(
+        vocab,
+        hidden_size,
+        params_dtype=torch.float32,
+        padding_size=1,
+        tp_rank=tp.tp_rank,
+        tp_size=tp.tp_size,
+        tp_group=tp.tp_group,
+    ).requires_grad_(False)
+    with torch.no_grad():
+        head.weight.copy_(weight.chunk(tp.tp_size)[tp.tp_rank])
+    # Built the way a model with such a head builds its processor.
+    processor = BeamLogitsProcessor(
+        PretrainedConfig(vocab_size=vocab, final_logit_softcapping=None), mapping
+    )
+    processor.prepare_communication(head)
+    # The DP groups hold different rows, the peers of a group the same; in
+    # the second round the second group is idle.
+    for counts in ((5, 6), (4, 0)):
+        count = counts[tp.dp_rank]
+        hidden = (
+            torch.arange(count * hidden_size).reshape(count, hidden_size) % 13
+            - 6
+            + tp.dp_rank
+        ).float() / 8
+        if not count:
+            idle = LogitsMetadata(forward_mode=ForwardMode.DECODE, query_shard=None)
+            logits = processor(None, hidden, head, idle).next_token_logits
+            assert logits.shape == (0, vocab)
+            continue
+        # Targets in both shards; row 1 targets the last token id.
+        targets = (torch.arange(count) * 13 + tp.dp_rank) % vocab
+        targets[1] = vocab - 1
+        plan = InputLogprobRows(
+            rows=torch.arange(count),
+            targets=targets,
+            slots=torch.zeros(count, dtype=torch.int64),
+            num_input_rows=count,
+            chunk_tokens=2,
+            rows_per_rank=None,
+            gathered_to_rows=None,
+            top_k=3,
+        )
+        metadata = LogitsMetadata(
+            forward_mode=ForwardMode.EXTEND,
+            query_shard=None,
+            input_logprob_rows=plan,
+            gather_ids=torch.tensor([count - 1]),
+        )
+        output = processor(None, hidden, head, metadata)
+        expected = hidden @ weight.T
+        assert torch.equal(output.next_token_logits, expected[-1:])
+        assert torch.equal(
+            output.input_token_logprobs,
+            gather_token_logprobs(expected, targets, logprob_order="torch"),
+        )
+        values, top_ids = top_token_logprobs(expected, plan.top_k)
+        assert torch.equal(output.input_top_logprobs_val, values)
+        assert torch.equal(output.input_top_logprobs_idx, top_ids)
+
+
+def test_attention_tp_head_prompt_chunks_gloo(tmp_path):
+    mp.spawn(
+        _gloo_worker,
+        args=((tmp_path / "rv").as_uri(), _check_attention_tp_head),
+        nprocs=GLOO_WORLD_SIZE,
+    )
