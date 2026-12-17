@@ -464,6 +464,7 @@ def l3_settings(
                 library=mooncake_store_library(),
                 tp_size=server_args.mapping.attn.tp_size,
                 pp_size=pp_size,
+                gpu_id=server_args.mapping.gpu_id,
             )
             if backend == "mooncake"
             else None
