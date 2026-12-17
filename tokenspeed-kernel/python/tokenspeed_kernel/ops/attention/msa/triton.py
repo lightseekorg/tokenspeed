@@ -20,7 +20,11 @@ from tokenspeed_kernel.ops.attention.msa._triton.indexer import (
     _decode_block_score_kernel,
     minimax_indexer,
 )
-from tokenspeed_kernel.platform import CapabilityRequirement, current_platform
+from tokenspeed_kernel.platform import (
+    ArchVersion,
+    CapabilityRequirement,
+    current_platform,
+)
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import (
     MXFP8_BLOCK_SCALE,
@@ -664,23 +668,40 @@ _MINIMAX_MSA_SIGNATURES = format_signatures(
     }
 )
 
-_MINIMAX_MSA_SIGNATURES |= frozenset(
-    format_signature(
-        q=dense_tensor_format(torch.bfloat16),
-        index_q=dense_tensor_format(torch.bfloat16),
-        index_k=dense_tensor_format(torch.bfloat16),
-        k_cache=dense_tensor_format(kv_dtype),
-        v_cache=dense_tensor_format(kv_dtype),
-        index_k_cache=tensor_format(cache_format, torch.uint8, scale=block_scale),
+
+def _minimax_packed_signatures(cache_format, block_scale):
+    return frozenset(
+        format_signature(
+            q=dense_tensor_format(torch.bfloat16),
+            index_q=dense_tensor_format(torch.bfloat16),
+            index_k=dense_tensor_format(torch.bfloat16),
+            k_cache=dense_tensor_format(kv_dtype),
+            v_cache=dense_tensor_format(kv_dtype),
+            index_k_cache=tensor_format(cache_format, torch.uint8, scale=block_scale),
+        )
+        for kv_dtype in (torch.bfloat16, torch.float8_e4m3fn)
     )
-    for kv_dtype in (torch.bfloat16, torch.float8_e4m3fn)
-    for cache_format, block_scale in (
-        ("nvfp4", NVFP4_BLOCK_SCALE),
-        ("mxfp4", MXFP8_BLOCK_SCALE),
-    )
+
+
+_MINIMAX_MSA_SIGNATURES |= _minimax_packed_signatures("nvfp4", NVFP4_BLOCK_SCALE)
+_MINIMAX_MSA_MXFP4_SIGNATURES = _minimax_packed_signatures("mxfp4", MXFP8_BLOCK_SCALE)
+
+
+# Share the compound serving path; MXFP4's nested providers require gfx950.
+@register_kernel(
+    "attention",
+    "msa_decode_with_kvcache",
+    name="triton_minimax_mxfp4_msa_decode_with_kvcache_gfx950",
+    solution="triton",
+    capability=CapabilityRequirement(
+        vendors=frozenset({"amd"}),
+        min_arch_version=ArchVersion(9, 5),
+        max_arch_version=ArchVersion(9, 5),
+    ),
+    signatures=_MINIMAX_MSA_MXFP4_SIGNATURES,
+    traits=_MINIMAX_MSA_TRAITS,
+    priority=Priority.PORTABLE,
 )
-
-
 @register_kernel(
     "attention",
     "msa_decode_with_kvcache",
@@ -752,6 +773,21 @@ def triton_minimax_msa_decode_with_kvcache(
     )
 
 
+# Share the compound serving path; MXFP4's nested providers require gfx950.
+@register_kernel(
+    "attention",
+    "msa_extend_with_kvcache",
+    name="triton_minimax_mxfp4_msa_extend_with_kvcache_gfx950",
+    solution="triton",
+    capability=CapabilityRequirement(
+        vendors=frozenset({"amd"}),
+        min_arch_version=ArchVersion(9, 5),
+        max_arch_version=ArchVersion(9, 5),
+    ),
+    signatures=_MINIMAX_MSA_MXFP4_SIGNATURES,
+    traits=_MINIMAX_MSA_TRAITS,
+    priority=Priority.PORTABLE,
+)
 @register_kernel(
     "attention",
     "msa_extend_with_kvcache",

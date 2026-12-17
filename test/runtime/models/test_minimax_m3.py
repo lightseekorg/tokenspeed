@@ -743,9 +743,15 @@ def test_msa_index_cache_config_and_byte_budget(index_cache_dtype):
     )
 
     model = _msa_model_config()
-    config = MSAConfig.generate(
-        _msa_server_args(msa_index_cache_dtype=index_cache_dtype), model
-    )
+    args = _msa_server_args(msa_index_cache_dtype=index_cache_dtype)
+    if index_cache_dtype == "mxfp4":
+        from tokenspeed_kernel.platform import current_platform
+
+        if not current_platform().is_cdna4:
+            with pytest.raises(ValueError, match="registered store and decode kernels"):
+                MSAConfig.generate(args, model)
+            return
+    config = MSAConfig.generate(args, model)
     spec = config.component(MSAConfig)
     field = index_k_field(config, 128, min(spec.sparse_layer_ids))
     baseline = MSAConfig.generate(_msa_server_args(), model)

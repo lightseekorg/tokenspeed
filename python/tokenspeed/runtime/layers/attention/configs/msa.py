@@ -101,6 +101,12 @@ class MSAConfig(SoftmaxAttnConfig):
                 )
         if index_cache_dtype == "mxfp4" and int(text_config.index_head_dim) != 128:
             raise ValueError("MXFP4 MSA index cache requires 128-channel heads")
+        if index_cache_dtype == "mxfp4":
+            from tokenspeed_kernel.ops.attention.msa import (
+                validate_msa_mxfp4_index_cache,
+            )
+
+            validate_msa_mxfp4_index_cache(int(text_config.index_head_dim))
         draft_block_decode = is_block_drafter(
             server_args.speculative_algorithm, is_draft
         )

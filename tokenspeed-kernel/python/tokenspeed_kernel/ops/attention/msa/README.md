@@ -52,12 +52,19 @@ Live sequence lengths stay on the GPU, and all scratch/output storage remains
 caller-owned. Prefill retains the portable scorer. The kernel registry also
 provides the portable decode scorer for explicit comparisons.
 
+Score providers validate output dimensions against the active query rows and
+page-table width before dispatch. Kernels clip work to that width and skip
+empty partitions before loading queries; padded table rows are sliced to the
+active request count by the indexer.
+
 ## Experimental MXFP4 index cache
 
 `--msa-index-cache-dtype mxfp4` allocates 68-byte rows: 64 E2M1 payload
 bytes and four E8M0 scales, one scale per 32 channels. The cache recipe owns
 these rows, including prefix reuse and release/resume; no private page pool or
-persistent workspace is added. The 128-channel format is explicit and differs
+persistent workspace is added. Configuration checks registered store/scoring
+providers before allocating the cache, and compound MXFP4 attention registration
+is restricted to gfx950. The 128-channel format is explicit and differs
 from NVFP4's per-16 E4M3 scaling. Bitwise numerics reject both packed formats.
 
 On gfx950, a registered Gluon slot-scatter kernel quantizes the normalized,

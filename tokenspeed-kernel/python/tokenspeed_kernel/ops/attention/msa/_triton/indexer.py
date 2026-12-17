@@ -128,6 +128,7 @@ def _prefill_block_score_kernel(
     prefix_lens,
     num_index_heads,
     scale,
+    max_blocks,
     init_blocks: tl.constexpr,
     local_blocks: tl.constexpr,
     stride_q_n,
@@ -164,6 +165,18 @@ def _prefill_block_score_kernel(
     dims = tl.arange(0, head_dim)
     key_offsets = tl.arange(0, BLOCK_K)
 
+    block_table_row = block_table + request * stride_bt_b
+    visible_end = tl.minimum(
+        tl.minimum(seq_len, max_blocks.to(tl.int64) * BLOCK_K),
+        prefix_len + (query_tile + 1) * BLOCK_Q,
+    )
+
+    # Blocks produce independent scores, so split long cached prefixes across
+    # CTAs without a reduction or additional scratch storage.
+    first_key = tl.program_id(2).to(tl.int64) * BLOCK_K
+    if first_key >= visible_end:
+        return
+    key_step = tl.num_programs(2) * BLOCK_K
     query = tl.load(
         index_q
         + (query_start + query_offsets[:, None]) * stride_q_n
@@ -172,16 +185,6 @@ def _prefill_block_score_kernel(
         mask=query_mask[:, None],
         other=0.0,
     )
-    block_table_row = block_table + request * stride_bt_b
-    visible_end = tl.minimum(
-        seq_len,
-        prefix_len + (query_tile + 1) * BLOCK_Q,
-    )
-
-    # Blocks produce independent scores, so split long cached prefixes across
-    # CTAs without a reduction or additional scratch storage.
-    first_key = tl.program_id(2).to(tl.int64) * BLOCK_K
-    key_step = tl.num_programs(2) * BLOCK_K
     for key_start in tl.range(first_key, visible_end, key_step):
         block = key_start // BLOCK_K
         page = tl.load(block_table_row + block).to(tl.int64)
@@ -250,11 +253,11 @@ def _decode_block_score_kernel(
 ):
     request = tl.program_id(0).to(tl.int64)
     chunk = tl.program_id(1).to(tl.int64)
-    head_query_width: tl.constexpr = num_index_heads * BLOCK_Q
+    head_query_width: tl.constexpr = triton.next_power_of_2(num_index_heads * BLOCK_Q)
     packed_offsets = tl.arange(0, head_query_width)
     head_offsets = packed_offsets // BLOCK_Q
     query_offsets = packed_offsets % BLOCK_Q
-    query_mask = query_offsets < decode_query_len
+    query_mask = (query_offsets < decode_query_len) & (head_offsets < num_index_heads)
     query_ids = request * decode_query_len + query_offsets
 
     seq_len = tl.load(seq_lens + request).to(tl.int64)
@@ -265,7 +268,9 @@ def _decode_block_score_kernel(
 
     blocks_per_chunk = (max_blocks + num_chunks - 1) // num_chunks
     chunk_start = chunk * blocks_per_chunk
-    chunk_end = tl.minimum(chunk_start + blocks_per_chunk, visible_blocks)
+    chunk_end = tl.minimum(
+        chunk_start + blocks_per_chunk, tl.minimum(visible_blocks, max_blocks)
+    )
     if chunk_start >= chunk_end:
         return
 
@@ -517,7 +522,7 @@ def minimax_indexer(
                 index_q,
                 cache_pages,
                 scores,
-                block_table[:, :max_blocks],
+                block_table[: seq_lens.numel(), :max_blocks],
                 seq_lens,
                 decode_query_len=decode_query_len,
                 scale=float(scale),
@@ -614,7 +619,7 @@ def minimax_indexer(
             (
                 triton.cdiv(int(max_query_len), block_q),
                 batch * num_heads,
-                64 if fp4 else 1,
+                min(64, max_blocks) if fp4 else 1,
             )
         ](
             index_q,
@@ -626,6 +631,7 @@ def minimax_indexer(
             prefix_lens,
             num_heads,
             float(scale),
+            max_blocks,
             init_blocks=int(init_blocks),
             local_blocks=int(local_blocks),
             stride_q_n=index_q.stride(0),

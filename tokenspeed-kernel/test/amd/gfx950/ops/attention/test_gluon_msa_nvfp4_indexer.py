@@ -24,7 +24,6 @@ import pytest
 import torch
 from utils import assert_no_triton_compile, is_cdna4
 
-pytest.importorskip("torch_memory_saver")
 if not is_cdna4():
     pytest.skip("gfx950 is required", allow_module_level=True)
 
@@ -125,7 +124,7 @@ def reference(query, cache, table, lens, width, scale, initial, local):
         for q in range(width):
             visible = max(length - width + q + 1, 0)
             blocks = (visible + 127) // 128
-            for block in range(blocks):
+            for block in range(min(blocks, table.shape[1])):
                 end = min(128, visible - block * 128)
                 logits = keys[table[b, block], :end] @ query[b * width + q].float().T
                 want[b * width + q, :, block] = (logits * scale).amax(0)
@@ -170,7 +169,14 @@ def test_scores_match_reference_and_changed_length_graph(
     with assert_no_triton_compile(gluon_msa_nvfp4_decode_scores_gfx950):
         with torch.cuda.graph(graph):
             launch()
-    for lengths in ([893, 772], [129, 1], [width, 258], [0, 641], [893, 772]):
+    for lengths in (
+        [893, 772],
+        [129, 1],
+        [width, 258],
+        [0, 641],
+        [1200, 1025],
+        [893, 772],
+    ):
         lens.copy_(torch.tensor(lengths, device="cuda", dtype=torch.int32))
         query.normal_()
         table.copy_(table.flip(1))
@@ -205,7 +211,7 @@ def test_cache_page_offset_exceeds_two_gibibytes():
     torch.testing.assert_close(scores, torch.full_like(scores, 128.0), rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("width,heads", [(1, 2), (4, 1), (8, 1)])
+@pytest.mark.parametrize("width,heads", [(1, 2), (4, 1), (4, 3), (8, 1)])
 def test_registry_selects_gluon_and_matches_portable_scores(width, heads):
     from tokenspeed_kernel.ops.attention.msa import msa_decode_scores
     from tokenspeed_kernel.selection import select_kernel

@@ -128,6 +128,13 @@ def gluon_msa_mxfp4_decode_scores_gfx950(
 ):
     request = gl.program_id(0).to(gl.int64)
     chunk = gl.program_id(1).to(gl.int64)
+    seq_len = gl.load(seq_lens + request).to(gl.int64)
+    visible_blocks = gl.minimum(gl.cdiv(gl.maximum(seq_len, 0), 128), max_blocks)
+    per_chunk = gl.cdiv(visible_blocks, CHUNKS)
+    first = chunk * per_chunk
+    last = gl.minimum(first + per_chunk, visible_blocks)
+    if first >= last:
+        return
     mma: gl.constexpr = gl.amd.AMDMFMALayout(
         version=4, instr_shape=[16, 16, 128], transposed=True, warps_per_cta=[4, 1]
     )
@@ -158,11 +165,6 @@ def gluon_msa_mxfp4_decode_scores_gfx950(
     kp = gl.arange(0, DIM // 2, layout=gl.SliceLayout(0, operand_a))
     sr = gl.arange(0, 128, layout=gl.SliceLayout(1, ks_layout)).to(gl.int64)
     sc = gl.arange(0, DIM // 32, layout=gl.SliceLayout(0, ks_layout))
-    seq_len = gl.load(seq_lens + request).to(gl.int64)
-    visible_blocks = gl.cdiv(gl.maximum(seq_len, 0), 128)
-    per_chunk = gl.cdiv(visible_blocks, CHUNKS)
-    first = chunk * per_chunk
-    last = gl.minimum(first + per_chunk, visible_blocks)
     # Runtime lengths determine work within a fixed graph-compatible grid.
     out_cols = gl.arange(0, PACKED_Q, layout=gl.SliceLayout(0, mma))
     out_heads, out_queries = out_cols // QPAD, out_cols % QPAD

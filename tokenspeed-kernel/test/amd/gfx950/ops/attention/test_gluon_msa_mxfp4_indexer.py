@@ -24,7 +24,6 @@ import pytest
 import torch
 from utils import assert_no_triton_compile, is_cdna4
 
-pytest.importorskip("torch_memory_saver")
 if not is_cdna4():
     pytest.skip("gfx950 is required", allow_module_level=True)
 
@@ -123,7 +122,7 @@ def test_registered_decode_scores_graph_replay(width):
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         call()
-    for live in ([1021, 897], [129, 127]):
+    for live in ([1021, 897], [129, 127], [1281, 1537], [0, 0]):
         lengths.copy_(torch.tensor(live, device="cuda", dtype=torch.int32))
         graph.replay()
         visible = (
@@ -213,6 +212,8 @@ def test_store_and_decode_use_64_bit_cache_offsets():
     keys = torch.randn(128, 128, device="cuda", dtype=torch.bfloat16)
     slots = torch.arange(128, device="cuda", dtype=torch.int64)
     msa_store_mxfp4_index(keys, cache[2], slots)
+    # Clear the far row so a missing or misaddressed store cannot pass.
+    cache[2, 0].zero_()
     # Also cross the 2 GiB boundary through the store kernel's slot arithmetic.
     msa_store_mxfp4_index(
         keys[:1], cache[:, 0, :], torch.tensor([2], device="cuda", dtype=torch.int64)
