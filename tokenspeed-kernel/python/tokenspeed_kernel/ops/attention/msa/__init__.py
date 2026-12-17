@@ -29,6 +29,7 @@ from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
 from tokenspeed_kernel.selection import select_kernel
 from tokenspeed_kernel.signature import (
     MXFP8_BLOCK_SCALE,
+    NVFP4_BLOCK_SCALE,
     dense_tensor_format,
     format_signature,
     tensor_format,
@@ -43,7 +44,14 @@ MXFP8_ATTENTION_BLOCK_SCALE = MXFP8_BLOCK_SCALE
 
 def _attention_format_signature(**roles: torch.Tensor):
     return format_signature(
-        **{role: dense_tensor_format(tensor.dtype) for role, tensor in roles.items()}
+        **{
+            role: (
+                tensor_format("nvfp4", torch.uint8, scale=NVFP4_BLOCK_SCALE)
+                if role == "index_k_cache" and tensor.dtype == torch.uint8
+                else dense_tensor_format(tensor.dtype)
+            )
+            for role, tensor in roles.items()
+        }
     )
 
 
@@ -126,8 +134,9 @@ def msa_decode_with_kvcache(
         k_cache: Paged key cache shaped
             ``[pages, local_kv_heads, page_size, head_dim]``.
         v_cache: Paged value cache with the same shape as ``k_cache``.
-        index_k_cache: Per-layer index-key cache shaped
-            ``[slots, index_dim]``.
+        index_k_cache: Per-layer index-key cache shaped ``[slots, index_dim]``
+            for dense keys or uint8 ``[slots, index_dim * 9 // 16]`` for
+            packed NVFP4 keys and their inline E4M3 scales.
         slot_mapping: Cache slot for each current token.
         page_table: Logical-to-physical page table.
         cache_seqlens: Visible sequence lengths after the current tokens.
@@ -271,8 +280,9 @@ def msa_extend_with_kvcache(
         k_cache: Paged key cache shaped
             ``[pages, local_kv_heads, page_size, head_dim]``.
         v_cache: Paged value cache with the same shape as ``k_cache``.
-        index_k_cache: Per-layer index-key cache shaped
-            ``[slots, index_dim]``.
+        index_k_cache: Per-layer index-key cache shaped ``[slots, index_dim]``
+            for dense keys or uint8 ``[slots, index_dim * 9 // 16]`` for
+            packed NVFP4 keys and their inline E4M3 scales.
         slot_mapping: Cache slot for each current token.
         page_table: Logical-to-physical page table.
         cache_seqlens: Visible sequence lengths after the current tokens.

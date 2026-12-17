@@ -22,9 +22,11 @@ from tokenspeed_kernel.ops.attention.msa._triton.indexer import (
 from tokenspeed_kernel.platform import CapabilityRequirement, current_platform
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import (
+    NVFP4_BLOCK_SCALE,
     dense_tensor_format,
     format_signature,
     format_signatures,
+    tensor_format,
 )
 
 _is_nvidia = current_platform().is_nvidia
@@ -658,6 +660,18 @@ _MINIMAX_MSA_SIGNATURES = format_signatures(
             index_k_cache=dense_tensor_format(torch.bfloat16),
         )
     }
+)
+
+_MINIMAX_MSA_SIGNATURES |= frozenset(
+    format_signature(
+        q=dense_tensor_format(torch.bfloat16),
+        index_q=dense_tensor_format(torch.bfloat16),
+        index_k=dense_tensor_format(torch.bfloat16),
+        k_cache=dense_tensor_format(kv_dtype),
+        v_cache=dense_tensor_format(kv_dtype),
+        index_k_cache=tensor_format("nvfp4", torch.uint8, scale=NVFP4_BLOCK_SCALE),
+    )
+    for kv_dtype in (torch.bfloat16, torch.float8_e4m3fn)
 )
 
 

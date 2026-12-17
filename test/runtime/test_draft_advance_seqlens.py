@@ -277,6 +277,7 @@ def test_advance_does_not_mutate_caller_tensor():
 
 def _msa_backend() -> MSAAttnBackend:
     spec = MSAConfig(
+        index_cache_dtype="bfloat16",
         backend_name="msa",
         num_attention_heads=8,
         num_kv_heads=8,

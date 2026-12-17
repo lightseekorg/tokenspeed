@@ -424,6 +424,7 @@ class TestAttentionBackendChoices:
         mha_model = SimpleNamespace(attention_arch=AttentionArch.MHA)
         assert registry._pin_fixed_kernel_page(config, mha_model, "mha") is config
         msa = MSAConfig(
+            index_cache_dtype="bfloat16",
             backend_name="msa",
             num_attention_heads=1,
             num_kv_heads=1,
@@ -505,6 +506,7 @@ class TestCacheBackendIdentity:
 
         def msa_config(dense_name):
             return MSAConfig(
+                index_cache_dtype="bfloat16",
                 num_attention_heads=1,
                 num_kv_heads=1,
                 head_dim=1,
