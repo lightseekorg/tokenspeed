@@ -108,9 +108,15 @@ def check_probe_cache_fits(probe_cache_bytes: int, profiled_cache_bytes: int) ->
         "add GPUs (a larger --tensor-parallel-size) or raise --gpu-memory-utilization"
     )
     if profiled_cache_bytes > 0:
-        # Fewer requests or a shorter context shrink the arena; neither helps
-        # once the weights alone exceed the headroom.
-        remedies = f"lower --max-num-seqs or --max-model-len, {remedies}"
+        # The probe needs at least ceil(tokens / context length) rows.
+        # A shorter context can therefore increase the arena size.
+        remedies = (
+            "try lowering --max-num-seqs; if the forward token budget exceeds "
+            "the context length, reduce --chunked-prefill-size (or "
+            "--max-prefill-tokens without chunking) and any higher explicit "
+            "--prefill-graph-max-tokens; lower --max-model-len only if the "
+            f"model's workspace grows with context length; otherwise {remedies}"
+        )
     raise ValueError(
         f"the KV cache does not fit: its smallest arena needs "
         f"{probe_cache_bytes / (1 << 30):.2f} GiB but the memory profile left "

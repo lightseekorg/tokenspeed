@@ -328,6 +328,10 @@ def test_the_floor_is_the_widest_row_count_the_probe_fabricates(
         # Unset capture batch sizes fabricate the default 4 requests, up to max_num_seqs.
         (None, None, 4096, None, 80, None, 4),
         (None, None, 40960, None, 3, None, 3),
+        # At a fixed 8192-token budget, shortening the context can raise
+        # the probe above the default four requests.
+        (None, None, 2048, None, 80, None, 4),
+        (None, None, 1024, None, 80, None, 8),
         # A graph ladder wider than the per-forward token budget.
         (65536, None, 4096, None, 80, None, 16),
         (None, [1, 8, 32], 40960, None, 80, None, 32),
@@ -714,6 +718,7 @@ def test_the_boot_probes_rebuilds_and_captures_in_order() -> None:
     forwarder = _function("execution/device.py", "build_components")
     for keyword in (
         "graph_reserve_bytes",
+        "prefill_graphs",
         "profiled_cache_bytes",
         "reuse_target_backend",
         "reuse_draft_backend",
@@ -735,8 +740,7 @@ def test_the_boot_probes_rebuilds_and_captures_in_order() -> None:
     lines = [line.strip() for line in ast.unparse(factory).splitlines()]
     assert (
         "cache_memory = reserve_cache_budget(profiled_cache_bytes, "
-        "graph_reserve_bytes, prefill_graphs=not server_args.disable_prefill_graph)"
-        in lines
+        "graph_reserve_bytes, prefill_graphs=prefill_graphs)" in lines
     )
 
 

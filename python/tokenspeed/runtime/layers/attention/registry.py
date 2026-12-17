@@ -1403,8 +1403,13 @@ def create_attn_components(
     profiled_cache_bytes: int | None,
     reuse_target_backend: AttentionBackend | None,
     reuse_draft_backend: AttentionBackend | None,
+    prefill_graphs: bool = False,
 ) -> AttentionBuild:
-    """Build attention resources and return their explicit cache placement."""
+    """Build attention resources and return their explicit cache placement.
+
+    ``prefill_graphs`` names prefill capture in the reserve error only when
+    the probe actually included it. An initial build has no captures.
+    """
     if probe_batch_rows is not None and graph_reserve_bytes:
         # An arena sized by block count ignores the budget, so it cannot honour one.
         raise ValueError(
@@ -1514,7 +1519,7 @@ def create_attn_components(
     cache_memory = reserve_cache_budget(
         profiled_cache_bytes,
         graph_reserve_bytes,
-        prefill_graphs=not server_args.disable_prefill_graph,
+        prefill_graphs=prefill_graphs,
     )
     if cache_family in _ORDINARY_CACHE_FAMILIES:
         config = _pin_fixed_kernel_page(
