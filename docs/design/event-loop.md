@@ -1595,7 +1595,7 @@ The loop's part:
   10 ms (its wait for a request), so it reads a failed ping within about
   that time.
 * *Ops.* After `advance_tail_feedback` applies forward and PD results,
-  it dispatches early writes from finished requests. The scheduler pinned
+  it queues request releases before dispatching early writes. The scheduler pinned
   those requests' own completed Device blocks before deduplication, so
   unrelated forwards can keep running. The next plan carries any early
   writes the runtime did not take, along with ordinary writes, releases
@@ -1638,6 +1638,15 @@ The special cases, one sentence each, with where the code is:
 * *Writes at request finish.* After tail feedback, Control takes the
   finished requests' early writes directly as a batch. They use the same
   in-flight accounting and acknowledgement path as planned writes.
+* *A live State update is still in replay.* A client abort can finish a
+  decode before the device has materialized its last in-place update.
+  Before advancing Finish, Control records the live State block in each
+  cache group against the release fence. Early and planned writes that
+  read those sources wait for the agreed retirement, even if the pool
+  accepts the write in a later round. Each write has one operation ID and
+  one pool ACK. If a write contains both ready KV and retiring State, the
+  whole write waits and the scheduler keeps all its sources pinned through
+  the ACK. KV in a separate write can proceed independently.
 * *A write names blocks a forward in flight may still be filling.* The
   scheduler starts a publication's write in the plan after its chunk's,
   whether or not the chunk's forward landed, and the client reads the
@@ -2161,9 +2170,9 @@ For orientation, one `EventLoop::round`:
    forwarded, and so does the data plane's garbage-collection hook. Then commit
    from the queue head down to the effective depth (a pipeline's stages
    adopting the last stage's results first) and poll the PD transfers.
-5. **Advance the scheduler (tail)** with the remaining `events`. Publish KV
-   changes since the previous drain, release ended requests and send outputs
-   and load. The same feedback and publication steps can also run while
+5. **Advance the scheduler (tail)** with the remaining `events`. Release
+   ended requests, publish KV changes since the previous drain and send
+   outputs and load. The same feedback and publication steps can also run while
    waiting to commit. Resolve any pending pause or release drain and send
    the control replies at the end of the round.
 

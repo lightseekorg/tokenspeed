@@ -1300,7 +1300,7 @@ class ModelExecutor:
             self.model_runner.memory_saver_adapter.validate_startup(
                 models=models,
                 kv_regions=self.token_to_kv_pool.arena.regions,
-                graphs=self.forward_step.graphs.values(),
+                graphs=[entry.graph for entry in self.forward_step.graphs.values()],
                 peer_storages=frozenset(peer_storages),
             )
 
@@ -2472,12 +2472,19 @@ class ModelExecutor:
                 draft_accept_lengths = drafter_accept_lengths(
                     accept_lengths, ctx.output_layout.decode_request_slice
                 )
-            next_round_input_ids = self.drafter.run(
-                base_ctx=ctx,
-                logits_output=logits_output,
-                output_tokens=output_tokens,
-                accept_lengths=draft_accept_lengths,
-            )
+            # Publication consumes the stopped counts. Only draft indexing
+            # needs a valid row when a request accepted zero tokens.
+            with (
+                ctx.graph_state_commit.during_draft(accept_lengths)
+                if ctx.graph_state_commit is not None
+                else contextlib.nullcontext()
+            ):
+                next_round_input_ids = self.drafter.run(
+                    base_ctx=ctx,
+                    logits_output=logits_output,
+                    output_tokens=output_tokens,
+                    accept_lengths=draft_accept_lengths,
+                )
             # _update_runtime_state skips future_input_map when drafter is
             # active — drafter writes the next-round inputs directly, and the
             # row's candidate columns are real from here on.

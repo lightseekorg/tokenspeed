@@ -384,6 +384,9 @@ public:
     // Excludes local prefill compute and aborted-transfer cleanup.
     std::size_t PrefillInflightSize() const;
     std::int32_t RequestTokenSize(const std::string& id) const;
+    // Before Finish releases the request's tables, identify the in-place
+    // decode State sources by cache group. Zero denotes an absent page.
+    std::vector<std::int32_t> LiveDecodeStatePages(const std::string& id) const;
     // Only fused, page-less requests can finish without the normal forward/PD
     // completion fence. This is a read-only check for the head event channel.
     bool CanAbortBeforeAdmission(const std::string& id) const;

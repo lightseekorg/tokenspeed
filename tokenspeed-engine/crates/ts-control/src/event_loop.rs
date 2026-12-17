@@ -1262,20 +1262,23 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         Ok(Some(local))
     }
 
-    fn agree_replay_retirements(&mut self, completed: Option<u64>) -> bool {
+    fn agree_replay_retirements(&mut self, completed: Option<u64>) -> Result<bool, LoopError> {
         let Some((fences, completed)) = self.replay_retirements.as_mut().zip(completed) else {
-            return false;
+            return Ok(false);
         };
         if completed == fences.completed {
-            return false;
+            return Ok(false);
         }
         fences.completed = completed;
+        if let Some(pool) = &mut self.shared_l2 {
+            pool.replay_retired(completed)?;
+        }
         if completed == fences.issued {
             if let Some(peer) = self.peer.as_ref() {
                 peer.block_device_pins(false);
             }
         }
-        true
+        Ok(true)
     }
 
     /// One round, with this rank's stop request. Returns whether the ranks
@@ -1311,7 +1314,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         let (inputs, reports) = self.relay(source)?;
         let mut stop = inputs.stop;
         let mut relayed_next_inputs = None;
-        let mut busy = self.agree_replay_retirements(reports.replay_completed);
+        let mut busy = self.agree_replay_retirements(reports.replay_completed)?;
         // First at the head: the holder's changes since the last round, as
         // its replica agreed on them, then the landings' progress.
         busy |= self.peer_round(&reports.peer_reports)?;
@@ -1447,8 +1450,8 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 self.commit_down_to(0, &mut events, &mut outputs, &mut released)?;
             }
         }
-        busy |= self.advance_tail_feedback(&mut events)?;
-        busy |= self.publish_progress(&mut outputs, &mut released)?;
+        busy |= self.advance_tail_feedback(&mut events, &mut released)?;
+        busy |= self.publish_progress(&mut outputs);
         // A deferred pause or release resolves once the scheduler drained.
         self.finish_drain(release_pending, nccl_release_pending)?;
         let replies = self.controls.take_replies();
@@ -1523,8 +1526,12 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         Ok(!ready.is_empty() || !storage.done.is_empty() || !storage.disk_done.is_empty())
     }
 
-    fn advance_tail_feedback(&mut self, events: &mut Vec<ForwardEvent>) -> Result<bool, LoopError> {
-        if events.is_empty() {
+    fn advance_tail_feedback(
+        &mut self,
+        events: &mut Vec<ForwardEvent>,
+        released: &mut Vec<String>,
+    ) -> Result<bool, LoopError> {
+        if events.is_empty() && released.is_empty() {
             return Ok(false);
         }
         // An ended request's transfer stops; its pages wait for that
@@ -1536,10 +1543,29 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 }
             }
         }
-        self.scheduler
-            .advance(events)
-            .map_err(|error| LoopError::Scheduler(error.what().to_owned()))?;
-        events.clear();
+        // A host-side finish can race an in-place update still in the replay
+        // bank. Identify its sources while the request owns its live tables.
+        let retirement_id = if released.is_empty() {
+            None
+        } else {
+            self.issue_replay_retirement()
+        };
+        if let (Some(pool), Some(fence)) = (&mut self.shared_l2, retirement_id) {
+            for rid in released.iter() {
+                pool.retire_state_pages(self.scheduler.live_decode_state_pages(rid), fence);
+            }
+        }
+        if !events.is_empty() {
+            self.scheduler
+                .advance(events)
+                .map_err(|error| LoopError::Scheduler(error.what().to_owned()))?;
+            events.clear();
+        }
+        // Enqueue release before handing off early writes or reusing a slot.
+        if !released.is_empty() {
+            self.data_plane.release(released, retirement_id)?;
+            released.clear();
+        }
         if let Some(pool) = &mut self.shared_l2 {
             // These writes pin the finished request's own blocks before deduplication.
             pool.dispatch_early_writes(self.scheduler.take_early_shared_l2_writes())?;
@@ -1547,12 +1573,8 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         Ok(true)
     }
 
-    fn publish_progress(
-        &mut self,
-        outputs: &mut Vec<StreamedOutput>,
-        released: &mut Vec<String>,
-    ) -> Result<bool, LoopError> {
-        let changed = !outputs.is_empty() || !released.is_empty();
+    fn publish_progress(&mut self, outputs: &mut Vec<StreamedOutput>) -> bool {
+        let changed = !outputs.is_empty();
         // One drain per publication boundary, after the last scheduler mutation.
         if self.config.kv_events {
             let drained = self.scheduler.drain_kv_events();
@@ -1560,13 +1582,8 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 publisher.publish(drained);
             }
         }
-        if !released.is_empty() {
-            let retirement_id = self.issue_replay_retirement();
-            self.data_plane.release(released, retirement_id)?;
-            released.clear();
-        }
         self.send_outputs_and_load(std::mem::take(outputs));
-        Ok(changed)
+        changed
     }
 
     /// Process requests, cache acknowledgments and PD transfers without
@@ -1580,16 +1597,16 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
     ) -> Result<ControlProgress, LoopError> {
         debug_assert!(self.forward_allowed(!self.controls.memory_released()));
         let (inputs, reports) = self.relay(InputSource::Relayed(inputs))?;
-        let mut busy = self.agree_replay_retirements(reports.replay_completed);
+        let mut busy = self.agree_replay_retirements(reports.replay_completed)?;
         busy |= self.peer_round(&reports.peer_reports)?;
         let inputs_changed = self.process_inputs(inputs, outputs, released)?;
         busy |= self.advance_head_feedback(&reports.storage_reports, true)?;
         let mut progress = self.prepare_provisional_lookups(inputs_changed)?;
         progress.busy |= busy || inputs_changed;
         self.poll_transfers(events, outputs, released)?;
-        progress.busy |= self.advance_tail_feedback(events)?;
-        if progress.busy || !outputs.is_empty() || !released.is_empty() {
-            progress.busy |= self.publish_progress(outputs, released)?;
+        progress.busy |= self.advance_tail_feedback(events, released)?;
+        if progress.busy || !outputs.is_empty() {
+            progress.busy |= self.publish_progress(outputs);
         } else if self
             .last_load_report
             .is_none_or(|last| last.elapsed() >= Duration::from_secs(1))
@@ -4950,15 +4967,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         // under `async_complete`, head forwards commit at round head instead
         // of the previous round's tail, so the scheduler must see their
         // completion events before `plan_and_dispatch` plans this round.
-        self.advance_tail_feedback(&mut committed_events)?;
-        if !committed_released.is_empty() {
-            // Release finished requests (and issue their replay retirement
-            // fence) before `plan_and_dispatch` can unlock `self.scheduler` or
-            // reuse slots freed by the `advance` above.
-            let retirement_id = self.issue_replay_retirement();
-            self.data_plane
-                .release(&committed_released, retirement_id)?;
-        }
+        self.advance_tail_feedback(&mut committed_events, &mut committed_released)?;
         Ok(committed)
     }
 
