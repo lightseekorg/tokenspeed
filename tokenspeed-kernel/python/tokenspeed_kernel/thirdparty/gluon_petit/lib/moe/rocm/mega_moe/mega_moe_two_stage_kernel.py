@@ -614,6 +614,18 @@ def _combine(
     Kernel.Run(out, num_tokens, output_row_stride, base, rank, sm_id, tid)
 
 
+def raw_lds_attrs(Kernel):
+    """LLVM function attributes reserving a stage's LDS from address 0.
+
+    The stages address their LDS through raw byte addresses, which never
+    reference Triton's shared-memory global. The AMD backend allocates LDS
+    statically from that global, and LLVM drops the global when nothing
+    references it, so a stage would launch without LDS. Request the storage's
+    bytes as the kernel's minimum LDS size instead.
+    """
+    return (("amdgpu-lds-size", str((Kernel.kShmWords + 3) // 4 * 16)),)
+
+
 @g.jit
 def MegaMoEStage1(
     w13,
