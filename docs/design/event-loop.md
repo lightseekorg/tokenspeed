@@ -336,7 +336,11 @@ two seconds triggers a nonblocking stream health check. The same check
 covers forward polling, Peer Prefill readiness and a rank waiting for its
 local result during a blocking commit. A healthy long forward keeps running.
 Once the device signals completion, waiting for host result extraction
-does not trigger a device probe.
+does not trigger a device probe. Only an engine that may commit forwards
+through async completion (`async_complete_eligible`) emits that per-forward
+signal. On every other engine its stream wait and copy slow short decode
+steps, so no forward signals completion and the forward stall check does not
+run; a device error still fails the copy-event wait on `ts-complete`.
 
 With a shared L2 pool the control thread also calls the pool's client
 (`RankClient`, `ts-control/src/shared_l2/client.rs`), which is Rust like the
