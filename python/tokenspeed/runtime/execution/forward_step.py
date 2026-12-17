@@ -427,7 +427,7 @@ class CapturedDecodeGraph:
 
     graph: object
     outputs: tuple
-    state_commit: GraphStateCommit | None = None
+    state_commit: GraphStateCommit | None
 
 
 class ForwardStepRunner:
@@ -1176,7 +1176,7 @@ class ForwardStepRunner:
         if self._graph_debug and self.device != "npu":
             self._snapshot_graph_metadata(plan.graph_key)
 
-        return CapturedDecodeGraph(graph, out, ctx.graph_state_commit)
+        return CapturedDecodeGraph(graph, out, state_commit=ctx.graph_state_commit)
 
     def warmup_decode_path(
         self,
@@ -1290,11 +1290,13 @@ class ForwardStepRunner:
     ) -> torch.cuda.CUDAGraph | None:
         """Look up a captured startup tier by its logical request/query extents.
 
-        None means the tier was not captured and must not be measured. Graph
-        keys and their native full-width encoding stay owned by the runner.
+        Startup measurement replays the raw graph without preparing a state
+        writer. Only lend it tiers that can run without that preparation.
         """
         captured = self.graphs.get((self._query_variant(variant, query_tokens, bs), bs))
-        return captured.graph if captured is not None else None
+        if captured is None or captured.state_commit is not None:
+            return None
+        return captured.graph
 
     @contextmanager
     def decode_profile_metadata(

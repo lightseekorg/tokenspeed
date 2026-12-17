@@ -194,7 +194,9 @@ def _runner(
     wrapper._forward_func = lambda **kwargs: execute()
     graph_key = (CUDA_GRAPH_VARIANT_DEFAULT, 4)
     wrapper.graphs = {
-        graph_key: CapturedDecodeGraph(SimpleNamespace(replay=execute), result)
+        graph_key: CapturedDecodeGraph(
+            SimpleNamespace(replay=execute), result, state_commit=None
+        )
     }
     return wrapper, events, commits
 
@@ -262,7 +264,7 @@ def test_npu_host_length_updates_follow_the_captured_bucket():
     outputs = runner.graphs[(CUDA_GRAPH_VARIANT_DEFAULT, 4)].outputs
     for bs, graph in captures.items():
         key = (CUDA_GRAPH_VARIANT_DEFAULT, bs)
-        runner.graphs[key] = CapturedDecodeGraph(graph, outputs)
+        runner.graphs[key] = CapturedDecodeGraph(graph, outputs, state_commit=None)
         for offset in (10, 20):
             lengths = torch.arange(bs) + offset
             if bs == 1:
@@ -622,7 +624,9 @@ def _runner_with_graph_commit():
                 raise RuntimeError("failed after publication")
 
     recorded = CapturedDecodeGraph(
-        Graph(), (serial.outputs[0], lengths, *serial.outputs[2:]), Binding()
+        Graph(),
+        (serial.outputs[0], lengths, *serial.outputs[2:]),
+        state_commit=Binding(),
     )
     runner.graphs[key] = recorded
     runner.graphs[(f"{CUDA_GRAPH_VARIANT_DEFAULT}:query6", 4)] = serial
@@ -630,6 +634,21 @@ def _runner_with_graph_commit():
     del runner._cuda_graph_key
     runner.sampling_backend = None
     return runner, recorded, writes
+
+
+def test_startup_profile_cannot_bypass_state_commit_preparation():
+    runner, _, writes = _runner_with_graph_commit()
+
+    def profile(query_tokens):
+        return runner.decode_graph_for_profile(
+            bs=4, query_tokens=query_tokens, variant=CUDA_GRAPH_VARIANT_DEFAULT
+        )
+
+    assert profile(16) is None
+    serial = profile(6)
+    assert serial is not None
+    serial.replay()
+    assert writes == []
 
 
 def test_state_commit_belongs_to_the_selected_graph():

@@ -943,6 +943,7 @@ def test_graph_padding_restores_live_output_layout(live_bs):
                     None,
                     None,
                 ),
+                state_commit=None,
             )
         },
     )

@@ -408,7 +408,9 @@ def test_startup_profile_replays_the_requested_graph_capacity():
             if capacity == 8
             else f"{CUDA_GRAPH_VARIANT_DEFAULT}:query6"
         )
-        runner.graphs[(variant, 2)] = CapturedDecodeGraph(graph, (result,))
+        runner.graphs[(variant, 2)] = CapturedDecodeGraph(
+            graph, (result,), state_commit=None
+        )
     for capacity in [6, 8, 6]:
         graph = runner.decode_graph_for_profile(
             bs=2, query_tokens=capacity, variant=CUDA_GRAPH_VARIANT_DEFAULT

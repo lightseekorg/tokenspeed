@@ -1932,6 +1932,9 @@ A binding replaces both `prepare_recurrent_state_acceptance` and
 choose a different graph or run eagerly. It must see the same state and
 pending replay records as after serial publication. Backends that cannot
 preserve those effects for every child leave publication to the runner.
+The backend prepares its resources before capture. Startup profiling
+only replays graphs without a binding because it bypasses the runner's
+per-replay preparation.
 
 KDA uses the same replay lifecycle for standard target decode:
 its verify width and accepted count are one when there are no draft tokens.

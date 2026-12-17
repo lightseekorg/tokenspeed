@@ -101,7 +101,8 @@ def _decode_runner(capture_bs, variants=None):
         cuda_graph_capture_variants=lambda _n: tuple(variants)
     )
     runner._capture_one = lambda plan, *, observer: _enter(
-        observer, CapturedDecodeGraph(plan.graph_key, (f"out{plan.bs}",))
+        observer,
+        CapturedDecodeGraph(plan.graph_key, (f"out{plan.bs}",), state_commit=None),
     )
     return runner
 
