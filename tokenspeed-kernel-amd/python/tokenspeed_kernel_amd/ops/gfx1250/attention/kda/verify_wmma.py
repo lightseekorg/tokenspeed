@@ -283,7 +283,11 @@ def gluon_kda_fused_paged_verify_wmma_gfx1250(
     norm_layout: gl.constexpr = gl.BlockedLayout(
         [1, 8], [2, 16], [gl.num_warps(), 1], [1, 0]
     )
-    norm_tokens = gl.arange(0, 16, layout=gl.SliceLayout(1, norm_layout))
+    # Each wave normalizes two rows. One tile covers the full window
+    # even at four waves, independently of the 16-row K/Q product.
+    NORM_ROWS: gl.constexpr = 2 * WARPS
+    gl.static_assert(TOKENS_PER_SEQUENCE <= NORM_ROWS)
+    norm_tokens = gl.arange(0, NORM_ROWS, layout=gl.SliceLayout(1, norm_layout))
     norm_channels = gl.arange(0, D, layout=gl.SliceLayout(0, norm_layout))
     norm_offsets = norm_tokens[:, None] * (H * D) + norm_channels[None, :]
     norm_live = (norm_tokens[:, None] < token_count) & (norm_channels[None, :] < D)
@@ -381,7 +385,7 @@ def gluon_kda_fused_paged_verify_wmma_gfx1250(
         if apply_norm:
             cdna5.buffer_store(
                 _kda_gated_norm(
-                    gl.zeros([16, D], gl.float32, norm_layout),
+                    gl.zeros([NORM_ROWS, D], gl.float32, norm_layout),
                     gl.load(norm_gate + norm_gate_offsets).to(gl.float32),
                     gl.load(norm_weight + norm_channels).to(gl.float32),
                     norm_eps,
@@ -729,7 +733,7 @@ def gluon_kda_fused_paged_verify_wmma_gfx1250(
     )
     # Rows past the window norm whatever they hold; their stores are masked.
     norm_rows = gl.allocate_shared_memory(
-        output.dtype.element_ty, [16, D], shared_layout
+        output.dtype.element_ty, [NORM_ROWS, D], shared_layout
     )
     # The product rows load ahead of the solve's dependent chain.
     predictions = ()
@@ -776,7 +780,9 @@ def gluon_kda_fused_paged_verify_wmma_gfx1250(
     if apply_norm:
         cdna5.buffer_store(
             _kda_gated_norm(
-                norm_rows.reinterpret(output.dtype.element_ty, [16, D], rows_shared)
+                norm_rows.reinterpret(
+                    output.dtype.element_ty, [NORM_ROWS, D], rows_shared
+                )
                 .load(norm_layout)
                 .to(gl.float32),
                 norm_gate_tile.to(gl.float32),

@@ -901,6 +901,10 @@ def test_public_retained_verify_preserves_output_norm(width, state_dtype):
     [
         pytest.param(1, 8, False, id="eight-splits"),
         pytest.param(3, 8, True, id="four-splits-null-row"),
+        pytest.param(21, 6, False, id="whole-head-eight-warps"),
+        pytest.param(22, 6, True, id="whole-head-four-warps-null-row"),
+        pytest.param(24, 4, False, id="whole-head-short-window"),
+        pytest.param(24, 8, True, id="whole-head-eight-rows"),
         pytest.param(48, 6, False, id="whole-head"),
     ],
 )
