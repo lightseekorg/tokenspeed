@@ -302,7 +302,7 @@ def test_hy4_reasoning_parser_detects_suffixed_think_markers():
     assert not _accepts(closed_tag, _WRONG_ANSWER)
 
 
-def test_hy4_reasoning_parser_prefers_suffixed_markers_deterministically():
+def test_hy4_reasoning_parser_prefers_suffixed_markers_deterministically(tmp_path):
     class _MixedVocabTokenizer:
         def __init__(self):
             self.vocab_calls = 0
@@ -360,6 +360,27 @@ def test_hy4_reasoning_parser_prefers_suffixed_markers_deterministically():
     assert reasoning_block_markers("hy_v4", tok) == (
         "<think:opensource>",
         "</think:opensource>",
+    )
+    assert reasoning_block_markers("hy4", tok) == (
+        "<think:opensource>",
+        "</think:opensource>",
+    )
+
+    # Generation template that only appends a unique opener (<think>) selects bare markers.
+    tok.chat_template = "{{ '<|assistant|><think>\\n' }}"
+    assert reasoning_block_markers("hy_v4", tok) == ("<think>", "</think>")
+
+    # Ambiguous openers without closers fall back deterministically to min(suffixed).
+    tok.chat_template = "{{ '<think>' if bare else '<think:opensource>' }}"
+    assert reasoning_block_markers("hy_v4", tok) == ("<think:aaa>", "</think:aaa>")
+
+    # An explicit --chat-template override file takes precedence over tokenizer.chat_template.
+    tok.chat_template = "{{ '<think:opensource>' }}{{ '</think:opensource>' }}"
+    override_file = tmp_path / "override_bare.jinja"
+    override_file.write_text("{{ '<|assistant|><think>\\n' }}", encoding="utf-8")
+    assert reasoning_block_markers("hy4", tok, chat_template=str(override_file)) == (
+        "<think>",
+        "</think>",
     )
 
 

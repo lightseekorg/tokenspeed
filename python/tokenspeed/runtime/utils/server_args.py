@@ -882,6 +882,7 @@ class ServerArgs:
     # Lets the host defer json_schema grammars past the model's reasoning
     # channel (``reasoning_structural_tag.reasoning_grammar``).
     reasoning_parser: str | None = None
+    chat_template: str | None = None
     grammar_compile_timeout_secs: float = 30.0
     grammar_compile_max_retries: int = 2
     disable_any_whitespace: bool = False
@@ -5953,6 +5954,15 @@ class ServerArgs:
                 "Reasoning parser name (e.g. 'minimax', 'kimi_k25'). "
                 "Used to defer json_schema grammars past the model's "
                 "reasoning channel."
+            ),
+        )
+        parser.add_argument(
+            "--chat-template",
+            type=str,
+            default=ServerArgs.chat_template,
+            help=(
+                "Optional chat template path or Jinja string used to resolve "
+                "template-dependent reasoning markers on the engine."
             ),
         )
         parser.add_argument(

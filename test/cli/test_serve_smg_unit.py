@@ -73,6 +73,7 @@ from tokenspeed.cli.serve_smg import (
     _is_kimi_k3_model,
     _is_muse_spark_model,
     _prewarm_hf_tokenizer,
+    _smg_parser_args,
     _template_tokenizer,
     _zmq_worker_url,
     run_smg,
@@ -633,13 +634,40 @@ def test_hy4_model_detection_ignores_parent_directory_and_preserves_one_sided_ov
     assert not _is_hy4_model(str(unrelated))
 
     model = "tencent/Hy4-flash-FP8"
-    for explicit in ("passthrough", "hf", "HF"):
+    assert _smg_parser_args(
+        [
+            "--reasoning-parser",
+            HY4_REASONING_PARSER,
+            "--tool-call-parser",
+            HY4_TOOL_CALL_PARSER,
+        ]
+    ) == ["--reasoning-parser", "hy4", "--tool-call-parser", "hy4"]
+
+    for explicit in ("passthrough", "plain", "PLAIN", "hf", "HF"):
         engine_args, gateway_args = _args_with_default_model_parsers(
             ["--model", model, "--reasoning-parser", explicit],
             ["--model", model, "--reasoning-parser", explicit],
         )
         assert "--tool-call-parser" not in gateway_args
         assert "--grammar-backend" in engine_args
+
+    # Standalone ``--tool-call-parser hf`` must not receive HY4 reasoning defaults.
+    for tool_hf in ("hf", "HF"):
+        engine_args, gateway_args = _args_with_default_model_parsers(
+            ["--model", model],
+            ["--model", model, "--tool-call-parser", tool_hf],
+        )
+        assert "--reasoning-parser" not in engine_args
+        assert "--reasoning-parser" not in gateway_args
+
+    # ``--chat-template`` forwards to the engine for HY4 marker resolution.
+    custom_tpl = str(tmp_path / "bare.jinja")
+    engine_args, gateway_args = _args_with_default_model_parsers(
+        ["--model", model],
+        ["--model", model, "--chat-template", custom_tpl],
+    )
+    assert _get_from_args(engine_args, "--chat-template") == custom_tpl
+    assert _get_from_args(gateway_args, "--chat-template") == custom_tpl
 
     # Tree drafting steps aside from the xgrammar default.
     engine_args, _ = _args_with_default_model_parsers(

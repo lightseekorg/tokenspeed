@@ -226,6 +226,7 @@ _SMG_PARSER_NAMES = {
     "glm45": "glm",
     "glm45_moe": "glm4",
     "glm47_moe": "glm",
+    "hy_v4": "hy4",
     "kimi_k25": "kimi_k2",
     "kimik2": "kimi_k2",
     "longcat_xml": "longcat",
@@ -777,16 +778,21 @@ def _args_with_default_model_parsers(
             or _get_from_args(engine_result, "--reasoning-parser")
             or ""
         ).lower()
+        explicit_tool = (
+            _get_from_args(gateway_result, "--tool-call-parser") or ""
+        ).lower()
         if (
             "--reasoning-parser" not in engine_result
             and "--reasoning-parser" not in gateway_result
+            and explicit_tool != "hf"
         ):
             engine_result.extend(["--reasoning-parser", HY4_REASONING_PARSER])
             gateway_result.extend(["--reasoning-parser", HY4_REASONING_PARSER])
         # Preserve one-sided Symphony overrides: injecting a HY4 tool parser
-        # would override ``--reasoning-parser passthrough`` or break ``hf``.
+        # would override ``--reasoning-parser passthrough``/``plain`` or break ``hf``.
         if "--tool-call-parser" not in gateway_result and explicit_reasoning not in {
             "passthrough",
+            "plain",
             "hf",
         }:
             gateway_result.extend(["--tool-call-parser", HY4_TOOL_CALL_PARSER])
@@ -794,6 +800,17 @@ def _args_with_default_model_parsers(
             engine_result
         ):
             engine_result.extend(["--grammar-backend", "xgrammar"])
+
+    effective_reasoning = (
+        _get_from_args(engine_result, "--reasoning-parser") or ""
+    ).lower()
+    chat_template = _get_from_args(gateway_result, "--chat-template")
+    if (
+        chat_template is not None
+        and effective_reasoning in {"hy_v4", "hy4"}
+        and "--chat-template" not in engine_result
+    ):
+        engine_result.extend(["--chat-template", chat_template])
 
     return engine_result, gateway_result
 

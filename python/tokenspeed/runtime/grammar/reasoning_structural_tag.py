@@ -56,7 +56,9 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
 import re
+from pathlib import Path
 from typing import Any
 
 from tokenspeed.runtime.grammar.inkling2_json import (
@@ -90,16 +92,57 @@ _DELIMITED_REASONING = {
 
 
 _HY4_THINK_OPEN_RE = re.compile(r"<think(:[^\s>]+)?>")
+_HY4_PARSER_NAMES = frozenset({"hy_v4", "hy4"})
 
 
-def _hy4_think_markers(tokenizer: Any | None) -> tuple[str, str]:
+def _resolve_chat_template_text(chat_template: str | None) -> str | None:
+    if not chat_template:
+        return None
+    if (
+        "\n" not in chat_template
+        and "{{" not in chat_template
+        and "{%" not in chat_template
+    ):
+        try:
+            if os.path.isfile(chat_template):
+                return Path(chat_template).read_text(encoding="utf-8")
+        except OSError:
+            pass
+    return chat_template
+
+
+def _match_hy4_template_markers(
+    template: str,
+    suffixed: list[tuple[str, str]],
+    has_bare: bool,
+) -> tuple[str, str] | None:
+    suffixed_complete = [
+        pair for pair in suffixed if pair[0] in template and pair[1] in template
+    ]
+    bare_complete = has_bare and "<think>" in template and "</think>" in template
+    if suffixed_complete:
+        return min(suffixed_complete)
+    if bare_complete:
+        return ("<think>", "</think>")
+
+    all_pairs = [*suffixed, *([("<think>", "</think>")] if has_bare else [])]
+    opener_matches = [pair for pair in all_pairs if pair[0] in template]
+    if len(opener_matches) == 1:
+        return opener_matches[0]
+    return None
+
+
+def _hy4_think_markers(
+    tokenizer: Any | None, *, chat_template: str | None = None
+) -> tuple[str, str]:
     """Return HY4's ``<think...>`` / ``</think...>`` markers from ``tokenizer``.
 
     Public HY4 / Hy4-flash checkpoints suffix structural tokens (such as
     ``<think:opensource>`` / ``</think:opensource>``), while unsuffixed
     checkpoints use ``<think>`` / ``</think>``. When both appear in the
-    vocabulary, prefer the pair referenced by ``chat_template``, falling back
-    to suffixed pairs deterministically.
+    vocabulary, prefer an explicit ``chat_template`` override, then
+    ``tokenizer.chat_template`` (matching complete pairs first, then a unique
+    opener), falling back to suffixed pairs deterministically.
     """
     if hasattr(tokenizer, "get_vocab"):
         vocab = tokenizer.get_vocab()
@@ -115,17 +158,16 @@ def _hy4_think_markers(tokenizer: Any | None) -> tuple[str, str]:
                     else:
                         has_bare = True
         if suffixed:
-            template = getattr(tokenizer, "chat_template", None)
-            if isinstance(template, str):
-                template_matches = [
-                    pair
-                    for pair in suffixed
-                    if pair[0] in template and pair[1] in template
-                ]
-                if template_matches:
-                    return min(template_matches)
-                if has_bare and "<think>" in template and "</think>" in template:
-                    return ("<think>", "</think>")
+            override_text = _resolve_chat_template_text(chat_template)
+            if override_text is not None:
+                matched = _match_hy4_template_markers(override_text, suffixed, has_bare)
+                if matched is not None:
+                    return matched
+            tok_template = getattr(tokenizer, "chat_template", None)
+            if isinstance(tok_template, str):
+                matched = _match_hy4_template_markers(tok_template, suffixed, has_bare)
+                if matched is not None:
+                    return matched
             return min(suffixed)
         if has_bare:
             return ("<think>", "</think>")
@@ -201,7 +243,10 @@ def _structural_tag_for_delimited_reasoning(
 
 
 def reasoning_block_markers(
-    reasoning_parser: str, tokenizer: Any | None = None
+    reasoning_parser: str,
+    tokenizer: Any | None = None,
+    *,
+    chat_template: str | None = None,
 ) -> tuple[str, str] | None:
     """Return the strings that open and close the reasoning block.
 
@@ -211,8 +256,8 @@ def reasoning_block_markers(
     """
     if reasoning_parser in _DELIMITED_REASONING:
         return _DELIMITED_REASONING[reasoning_parser]
-    if reasoning_parser == "hy_v4":
-        return _hy4_think_markers(tokenizer)
+    if reasoning_parser in _HY4_PARSER_NAMES:
+        return _hy4_think_markers(tokenizer, chat_template=chat_template)
     model = _REASONING_PARSER_TO_XGRAMMAR_MODEL.get(reasoning_parser)
     if model is None:
         return None
@@ -241,6 +286,7 @@ def structural_tag_for_reasoning_response(
     prompt_opens_reasoning: bool,
     tokenizer: Any | None = None,
     block_markers: tuple[str, str] | None = None,
+    chat_template: str | None = None,
 ) -> str | None:
     """Build a JSON-serialized xgrammar tag for reasoning and response content.
 
@@ -268,8 +314,10 @@ def structural_tag_for_reasoning_response(
             _DELIMITED_REASONING[reasoning_parser],
             prompt_opens_reasoning=prompt_opens_reasoning,
         )
-    if reasoning_parser == "hy_v4":
-        markers = block_markers or _hy4_think_markers(tokenizer)
+    if reasoning_parser in _HY4_PARSER_NAMES:
+        markers = block_markers or _hy4_think_markers(
+            tokenizer, chat_template=chat_template
+        )
         return _structural_tag_for_delimited_reasoning(
             content_format,
             markers,
@@ -508,7 +556,12 @@ def _reasoning_implicit_closer(reasoning_parser: str, tokenizer) -> tuple[int, .
     return ids
 
 
-def reasoning_grammar(reasoning_parser: str, tokenizer) -> ReasoningGrammar | None:
+def reasoning_grammar(
+    reasoning_parser: str,
+    tokenizer,
+    *,
+    chat_template: str | None = None,
+) -> ReasoningGrammar | None:
     """The engine's ``ReasoningGrammar`` for ``reasoning_parser``, or None
     when xgrammar has no template for it: a JSON schema then constrains the
     whole reply.
@@ -522,7 +575,9 @@ def reasoning_grammar(reasoning_parser: str, tokenizer) -> ReasoningGrammar | No
     """
     from xgrammar.structural_tag import JSONSchemaFormat
 
-    block_markers = reasoning_block_markers(reasoning_parser, tokenizer)
+    block_markers = reasoning_block_markers(
+        reasoning_parser, tokenizer, chat_template=chat_template
+    )
     tags = [
         structural_tag_for_reasoning_response(
             reasoning_parser,
@@ -530,6 +585,7 @@ def reasoning_grammar(reasoning_parser: str, tokenizer) -> ReasoningGrammar | No
             prompt_opens_reasoning=opens,
             tokenizer=tokenizer,
             block_markers=block_markers,
+            chat_template=chat_template,
         )
         for opens in (True, False)
     ]
