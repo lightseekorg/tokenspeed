@@ -298,6 +298,7 @@ def is_bf16_mega_gate_available() -> bool:
 
 
 _stream_workspace = DeepGemmStreamWorkspace("bf16_mega_gate")
+_initialized_streams = _stream_workspace._initialized_streams
 
 
 def bf16_mega_gate(
