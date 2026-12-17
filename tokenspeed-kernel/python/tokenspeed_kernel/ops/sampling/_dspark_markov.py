@@ -32,7 +32,28 @@ _DSPARK_MARKOV_CUDA_MM_BLOCK_V: int = 4096
 __all__ = [
     "DsparkMarkovSampleWorkspace",
     "dspark_markov_sample_workspace",
+    "dspark_markov_uses_cuda_mm",
 ]
+
+
+def dspark_markov_uses_cuda_mm(
+    device: torch.device | str, embed_dtype: torch.dtype
+) -> bool:
+    """Return whether stage-1 DSpark Markov uses CUDA ``torch.mm``.
+
+    Args:
+        device: Target execution device for the DSpark Markov kernels.
+        embed_dtype: Storage dtype of the Markov bigram embeddings.
+
+    Returns:
+        ``True`` for NVIDIA CUDA with BF16/FP16 embeddings, ``False`` for
+        ROCm, FP32, or non-CUDA devices using the Triton-dot fallback.
+    """
+    return (
+        torch.device(device).type == "cuda"
+        and torch.version.hip is None
+        and embed_dtype in (torch.bfloat16, torch.float16)
+    )
 
 
 @dataclass(frozen=True)
@@ -103,14 +124,10 @@ def dspark_markov_sample_workspace(
             "dspark_markov_sample_workspace requires max_rows >= 0, vocab_size > 0, "
             f"rank > 0; got {max_rows=} {vocab_size=} {rank=}"
         )
-    torch_device = torch.device(device)
-    use_cuda_mm = (
-        torch_device.type == "cuda"
-        and torch.version.hip is None
-        and embed_dtype in (torch.bfloat16, torch.float16)
-    )
     block_size_v = (
-        _DSPARK_MARKOV_CUDA_MM_BLOCK_V if use_cuda_mm else _DSPARK_MARKOV_BLOCK_V
+        _DSPARK_MARKOV_CUDA_MM_BLOCK_V
+        if dspark_markov_uses_cuda_mm(device, embed_dtype)
+        else _DSPARK_MARKOV_BLOCK_V
     )
     num_blocks = (vocab_size + block_size_v - 1) // block_size_v
     block_p = 1 << (num_blocks - 1).bit_length()
