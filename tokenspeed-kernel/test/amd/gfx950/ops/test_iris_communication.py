@@ -1250,6 +1250,87 @@ def test_iris_all_reduce_epoch_rollover(world_size, path, rows):
     )
 
 
+def _staged_reuse_worker(rank, world_size, port, error_dict):
+    try:
+        _check_staged_reuse(rank, world_size, port)
+    except Exception:
+        error_dict[rank] = traceback.format_exc()
+
+
+def _check_staged_reuse(rank, world_size, port):
+    from tokenspeed_kernel.ops.communication.iris import create_iris_state
+
+    device = torch.device(f"cuda:{rank}")
+    torch.cuda.set_device(device)
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"tcp://localhost:{port}",
+        rank=rank,
+        world_size=world_size,
+    )
+    try:
+        state = create_iris_state(
+            group=dist.group.WORLD,
+            rank_in_group=rank,
+            staged_max_numel=64 * 4096,
+            producer_direct_max_numel=0,
+            dtype=torch.bfloat16,
+            heap_size=None,
+            device=device,
+        )
+        staged = state.staged_two_shot
+        assert staged is not None
+        # The two widths exercise both wait protocols on the same state.
+        shapes = ((64, 4096), (31, 2048), (8, 4096), (63, 4096))
+        values = [
+            torch.empty(shape, device=device, dtype=torch.bfloat16) for shape in shapes
+        ]
+        inputs = [torch.full_like(value, rank + 1) for value in values]
+
+        def reduce_batch():
+            for value, source in zip(values, inputs):
+                value.copy_(source)
+                state.all_reduce(value, safe=False)
+                # Reuse local staging immediately. Peer reads must have finished.
+                staged.input.fill_(-143)
+
+        reduce_batch()
+        torch.cuda.synchronize(device)
+        dist.barrier()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            reduce_batch()
+
+        for epoch in (2**31 - 2, -2):
+            torch.cuda.synchronize(device)
+            dist.barrier()
+            staged.ready_flags.fill_(epoch)
+            torch.cuda.synchronize(device)
+            dist.barrier()
+            for replay in range(4):
+                for index, source in enumerate(inputs):
+                    source.fill_(rank + index + replay)
+                if rank == replay:
+                    time.sleep(0.002)
+                graph.replay()
+                torch.cuda.synchronize(device)
+                for index, value in enumerate(values):
+                    expected = world_size * (world_size - 1) // 2 + world_size * (
+                        index + replay
+                    )
+                    assert torch.all(value == expected), (epoch, replay, index)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_iris_staged_two_shot_reuses_buffers_across_graph_calls():
+    world_size = 4
+    skip_if_unsupported(world_size, "Iris staged two-shot graph reuse test")
+    if not current_platform().is_cdna4:
+        pytest.skip("Staged two-shot Iris requires CDNA4")
+    spawn_and_collect(_staged_reuse_worker, (world_size, get_open_port()), world_size)
+
+
 def _ar_subgroup_worker_fn(rank, world_size, port, error_dict):
     try:
         device = torch.device(f"cuda:{rank}")

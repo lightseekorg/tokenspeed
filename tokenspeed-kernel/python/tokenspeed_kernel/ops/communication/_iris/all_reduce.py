@@ -248,6 +248,7 @@ def _launch_pull_twoshot(
     *,
     arch: IrisArchPolicy,
     exit_barrier: bool,
+    derive_partition_epoch: bool,
     hc_post: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
 ) -> None:
     elements_per_word = _PACKED_WORD_BYTES // inputs.element_size()
@@ -279,6 +280,7 @@ def _launch_pull_twoshot(
         ELEMENT_DTYPE=_PRODUCER_DIRECT_GL_DTYPES[inputs.dtype],
         ELEMENTS_PER_WORD=elements_per_word,
         EXIT_BARRIER=exit_barrier,
+        DERIVE_PARTITION_EPOCH=derive_partition_epoch,
         PEER_PAYLOAD_LOAD_CACHE=arch.peer_payload_load,
         PEER_SIGNAL_STORE_CACHE=arch.peer_signal_store,
         WAIT_STORES=arch.wait_stores,
@@ -340,12 +342,23 @@ class StagedPullTwoShot:
 
     def run(self, tensor: torch.Tensor, out: torch.Tensor) -> None:
         self.input[: tensor.numel()].copy_(tensor.view(-1))
+        # The gfx950 TP4 BF16 benchmark used GLM-5.3 Flash's hidden width of
+        # 4096. It tested seven row counts from 4 to 64. At C16, four verify
+        # positions per request give 64 rows.
+        ordered_tp4 = (
+            self.peers.world_size == 4
+            and tensor.dtype == torch.bfloat16
+            and tensor.ndim == 2
+            and tensor.shape[-1] == 4096
+        )
         # Packed stores require an aligned destination; ranks keep the same
         # collective when a caller supplies an element-aligned tensor view.
         aligned_output = (
             torch.empty_like(out) if out.data_ptr() % _PACKED_WORD_BYTES else out
         )
-        # Graph replay reuses this staging address; peers must finish reading it.
+        # Each locally completed workgroup has waited for every peer's input
+        # reads. The next launch's entry wait orders reuse of partition scratch.
+        # This relies on identical collective order and serialized state use.
         _launch_pull_twoshot(
             self.peers,
             self.input,
@@ -353,7 +366,8 @@ class StagedPullTwoShot:
             self.ready_flags,
             aligned_output,
             arch=self._arch,
-            exit_barrier=True,
+            exit_barrier=not ordered_tp4,
+            derive_partition_epoch=ordered_tp4,
         )
         if aligned_output is not out:
             out.copy_(aligned_output)
@@ -419,6 +433,7 @@ class ProducerPull:
                 out,
                 arch=self._arch,
                 exit_barrier=False,
+                derive_partition_epoch=False,
                 hc_post=hc_post,
             )
             return
@@ -1585,6 +1600,7 @@ def iris_pull_twoshot(
     ELEMENT_DTYPE: gl.constexpr,
     ELEMENTS_PER_WORD: gl.constexpr,
     EXIT_BARRIER: gl.constexpr,
+    DERIVE_PARTITION_EPOCH: gl.constexpr,
     PEER_PAYLOAD_LOAD_CACHE: gl.constexpr,
     PEER_SIGNAL_STORE_CACHE: gl.constexpr,
     WAIT_STORES: gl.constexpr,
@@ -1725,7 +1741,14 @@ def iris_pull_twoshot(
     # subgroup's stores. So each subgroup first waits until its stores reach
     # L2 (s_waitcnt vmcnt(0) on gfx950).
     WAIT_STORES()
-    partitions_ready = gl.atomic_add(epoch_ptr, 1, sem="release", scope="sys") + 1
+    if DERIVE_PARTITION_EPOCH:
+        gl.barrier()
+        gl.atomic_add(epoch_ptr, 1, sem="release", scope="sys")
+        partitions_ready = (epoch.to(gl.uint32, bitcast=True) + 1).to(
+            gl.int32, bitcast=True
+        )
+    else:
+        partitions_ready = gl.atomic_add(epoch_ptr, 1, sem="release", scope="sys") + 1
     _iris_sync_rank_epoch(
         ready_flags,
         block_id,
