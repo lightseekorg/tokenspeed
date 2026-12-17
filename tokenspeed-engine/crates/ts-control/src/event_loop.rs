@@ -656,6 +656,23 @@ pub enum LoopError {
     Scheduler(String),
 }
 
+/// Whether an engine may commit forwards through async completion
+/// (`EventLoop::async_complete`, which explains the policy): a peer-sharing
+/// prefill engine without attention DP that keeps forwards in flight. The
+/// host also asks this before the loop exists, to decide whether its data
+/// plane signals each forward's completion for the forward stall check.
+pub fn async_complete_eligible(
+    peer_sharing: bool,
+    role: crate::output::Role,
+    attention_dp: bool,
+    in_flight_depth: usize,
+) -> bool {
+    // Keep gated on peer prefix sharing for now: while non-peer prefill paths
+    // (e.g. PD transfer, disk/L3, shared L2) could also benefit from
+    // non-blocking completion, those scenarios have not been tested yet.
+    peer_sharing && role == crate::output::Role::Prefill && !attention_dp && in_flight_depth > 0
+}
+
 /// Fixed settings of the loop.
 #[derive(Debug, Clone)]
 pub struct LoopConfig {
@@ -4929,16 +4946,12 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
     /// per-step polling latency in `wait_for_head_forward()` and instead wake
     /// immediately on the blocking `commit_down_to` event wait.
     fn async_complete(&self) -> bool {
-        // Keep gated on peer prefix sharing for now: while non-peer prefill
-        // paths (e.g. PD transfer, disk/L3, shared L2) could also benefit from
-        // non-blocking completion, those scenarios have not been tested yet.
-        self.peer.is_some()
-            // Only P-role prefill enables async_complete; exclude Decode/Fused
-            // to avoid adding up to 500 us per-step polling overhead to decode.
-            && self.outputs.role() == crate::output::Role::Prefill
-            && self.ranks.dp.is_none()
-            && self.config.in_flight_depth > 0
-            && self.data_plane.supports_async_complete()
+        async_complete_eligible(
+            self.peer.is_some(),
+            self.outputs.role(),
+            self.ranks.dp.is_some(),
+            self.config.in_flight_depth,
+        ) && self.data_plane.supports_async_complete()
     }
 
     /// Commit every head-of-queue forward that all replica ranks report ready,

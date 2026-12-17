@@ -70,6 +70,9 @@ class IrisArchPolicy:
         wait_vmem: Subgroup completion of vector loads and stores; does not
             cover async or tensor copies to LDS.
         wait_stores: Subgroup completion of vector stores.
+        twoshot_fused_llvm_cl_opts: LLVM options for the fused Lamport
+            two-shot all-reduce, which keeps the most operands live across
+            its mailbox polls.
 
     States select this policy once at construction and pass its wait functions
     as Gluon constexpr arguments, alongside the cache modifiers. Keep full waits
@@ -82,6 +85,7 @@ class IrisArchPolicy:
     peer_signal_store: str
     wait_vmem: Callable
     wait_stores: Callable
+    twoshot_fused_llvm_cl_opts: str
 
 
 _IRIS_ARCH_POLICIES = {
@@ -90,6 +94,9 @@ _IRIS_ARCH_POLICIES = {
         peer_signal_store=".wt",
         wait_vmem=wait_vmem,
         wait_stores=wait_vmem,
+        # With SLP vectorization, the eight-rank mHC variants reload spilled
+        # SGPRs inside the first exchange's poll loop, delaying every retry.
+        twoshot_fused_llvm_cl_opts="vectorize-slp=false",
     ),
     # On gfx1250 a ".cg" load lowers to a non-temporal load that refetches every
     # partially read sector over the fabric, and ".wt" peer stores are an order
@@ -99,6 +106,7 @@ _IRIS_ARCH_POLICIES = {
         peer_signal_store="",
         wait_vmem=wait_loads_stores,
         wait_stores=wait_stores,
+        twoshot_fused_llvm_cl_opts="",
     ),
 }
 
@@ -3299,6 +3307,7 @@ class ProducerLamportTwoShot:
             HAS_ADDEND=addend is not None,
             MHC_POST=mhc is not None,
             HIDDEN=residual.shape[-1] if mhc is not None else self.TILE,
+            llvm_cl_opts=self._arch.twoshot_fused_llvm_cl_opts,
             **common,
         )
 

@@ -184,6 +184,15 @@ _BF16_DECODE_BLOCK_N = 64
 # Short chunks keep enough programs in flight for one or a few requests.
 _BF16_DECODE_CHUNK_N = 256
 _BF16_DECODE_NUM_STAGES = 3
+# LLVM's AMDGPU control-flow lowering folds the exec restore of a divergent
+# loop that ends a divergent branch into the branch's own restore
+# (amdgpu-remove-redundant-endcf). Register allocation may then place spill
+# reloads between the two, where exec is zero, so they write no lane. The
+# multi-row index-K scorers end each run's branch with the key-tile loop and
+# spill there with tokenspeed-triton 3.9.10.post20261216: their loop-invariant
+# registers keep stale scores, and the next run's page loads fault. Keep the
+# loop's own restore for every scorer on that body.
+_MULTI_ROW_SCORES_LLVM_CL_OPTS = "amdgpu-remove-redundant-endcf=false"
 _BF16_DECODE_NUM_WARPS = 4
 # Standard-cache decode scorer: LDS stages of one 64-key page each, and the
 # pages a program's ids buffer holds (longer runs reload it).
@@ -6461,6 +6470,9 @@ def gluon_dsa_kpool_prefill_plan_logits_gfx950(
         < 2**31,
         num_warps=_KPOOL_PLAN_NUM_WARPS,
         waves_per_eu=_KPOOL_PLAN_WAVES_PER_EU,
+        # Within two waves' 256 VGPRs, the default scheduler spills;
+        # iterative-ilp does not.
+        llvm_fn_attrs="amdgpu-sched-strategy=iterative-ilp",
     )
     return out, row_ends_out
 
@@ -7217,6 +7229,7 @@ def launch_gluon_dsa_decode_topk_bf16_gfx950(
         num_warps=_BF16_DECODE_NUM_WARPS,
         # Eight rows of 64 heads need the registers of a single wave per SIMD.
         waves_per_eu=1 if rows * q.shape[1] > 256 else 2,
+        llvm_cl_opts=_MULTI_ROW_SCORES_LLVM_CL_OPTS,
     )
     return _dsa_topk_indices(
         logits,
@@ -7332,6 +7345,7 @@ def launch_gluon_dsa_prefill_topk_bf16_gfx950(
             USE_BUFFER_STORE=logits.nbytes < 2**31,
             num_warps=_BF16_PREFILL_NUM_WARPS,
             waves_per_eu=_BF16_PREFILL_WAVES_PER_EU,
+            llvm_cl_opts=_MULTI_ROW_SCORES_LLVM_CL_OPTS,
         )
         _dsa_topk_indices(
             logits,
@@ -7585,6 +7599,7 @@ def launch_gluon_dsa_decode_topk_fp8_rows_gfx950(
         RUN_NUM_STAGES=_FP8_ROWS_DECODE_RUN_NUM_STAGES,
         num_warps=_BF16_DECODE_NUM_WARPS,
         waves_per_eu=waves_per_eu,
+        llvm_cl_opts=_MULTI_ROW_SCORES_LLVM_CL_OPTS,
     )
     return _dsa_topk_indices(
         logits,
@@ -7768,6 +7783,7 @@ def launch_gluon_dsa_prefill_topk_fp8_rows_gfx950(
                 ROW_RELATIVE=relative,
                 num_warps=_BF16_PREFILL_NUM_WARPS,
                 waves_per_eu=_BF16_PREFILL_WAVES_PER_EU,
+                llvm_cl_opts=_MULTI_ROW_SCORES_LLVM_CL_OPTS,
             )
         _dsa_topk_indices(
             logits,
