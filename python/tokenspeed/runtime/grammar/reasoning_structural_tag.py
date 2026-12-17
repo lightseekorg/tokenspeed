@@ -250,30 +250,54 @@ def _single_token_ids(tokenizer, markers: tuple[str, ...]) -> tuple[int, ...] | 
     return tuple(ids)
 
 
-def _extract_tokenizer_default_template(tok_template: Any) -> str | None:
+def extract_tokenizer_default_template(tok_template: Any) -> str | None:
+    """Extract the recognized ``default`` (or ``tool_use``) template from ``tokenizer.chat_template``."""
     if isinstance(tok_template, str) and tok_template:
         return tok_template
     if isinstance(tok_template, dict):
-        default = tok_template.get("default")
-        if isinstance(default, str) and default:
-            return default
-        return next(
-            (v for v in tok_template.values() if isinstance(v, str) and v), None
-        )
+        for key in ("default", "tool_use"):
+            val = tok_template.get(key)
+            if isinstance(val, str) and val:
+                return val
+        return None
     if isinstance(tok_template, list):
-        first: str | None = None
+        tool_use: str | None = None
         for entry in tok_template:
             if (
                 isinstance(entry, dict)
                 and isinstance(entry.get("template"), str)
                 and entry["template"]
             ):
-                if entry.get("name") == "default":
+                name = entry.get("name")
+                if name == "default":
                     return entry["template"]
-                if first is None:
-                    first = entry["template"]
-        return first
+                if name == "tool_use" and tool_use is None:
+                    tool_use = entry["template"]
+        return tool_use
     return None
+
+
+def _validate_hy4_single_token_markers(
+    tokenizer: Any | None,
+    markers: tuple[str, str],
+    *,
+    vocab: Any | None = None,
+) -> None:
+    if tokenizer is None:
+        return
+    if hasattr(tokenizer, "convert_tokens_to_ids") and hasattr(
+        tokenizer, "convert_ids_to_tokens"
+    ):
+        ok = _single_token_ids(tokenizer, markers) is not None
+    elif vocab is not None:
+        ok = markers[0] in vocab and markers[1] in vocab
+    else:
+        return
+    if not ok:
+        raise ValueError(
+            f"HY4 reasoning markers {markers!r} do not round-trip to single "
+            "token IDs in the tokenizer vocabulary"
+        )
 
 
 def _hy4_think_markers(
@@ -289,47 +313,28 @@ def _hy4_think_markers(
     opener), falling back to suffixed pairs deterministically.
     """
     override_text = resolve_chat_template_text(chat_template)
-    if hasattr(tokenizer, "get_vocab"):
-        vocab = tokenizer.get_vocab()
-        default_tpl = _extract_tokenizer_default_template(
+    default_tpl = (
+        None
+        if override_text is not None
+        else extract_tokenizer_default_template(
             getattr(tokenizer, "chat_template", None)
         )
+    )
+    if hasattr(tokenizer, "get_vocab"):
+        vocab = tokenizer.get_vocab()
         markers = hy4_think_markers_from_vocab(
             vocab,
             override_template=override_text,
             default_template=default_tpl,
         )
-        if override_text is not None:
-            if hasattr(tokenizer, "convert_tokens_to_ids") and hasattr(
-                tokenizer, "convert_ids_to_tokens"
-            ):
-                ok = _single_token_ids(tokenizer, markers) is not None
-            else:
-                ok = markers[0] in vocab and markers[1] in vocab
-            if not ok:
-                raise ValueError(
-                    f"HY4 chat_template override resolved reasoning markers {markers!r} "
-                    "that do not round-trip to single token IDs in the tokenizer vocabulary"
-                )
+        _validate_hy4_single_token_markers(tokenizer, markers, vocab=vocab)
         return markers
-    if override_text is not None:
-        if hasattr(tokenizer, "convert_tokens_to_ids") and hasattr(
-            tokenizer, "convert_ids_to_tokens"
-        ):
-            markers = hy4_template_think_markers(override_text) or (
-                "<think>",
-                "</think>",
-            )
-            if _single_token_ids(tokenizer, markers) is None:
-                raise ValueError(
-                    f"HY4 chat_template override resolved reasoning markers {markers!r} "
-                    "that do not round-trip to single token IDs in the tokenizer vocabulary"
-                )
-            return markers
-        matched = hy4_template_think_markers(override_text)
-        if matched is not None:
-            return matched
-    return ("<think>", "</think>")
+
+    active_tpl = override_text if override_text is not None else default_tpl
+    matched = hy4_template_think_markers(active_tpl) if active_tpl is not None else None
+    markers = matched or ("<think>", "</think>")
+    _validate_hy4_single_token_markers(tokenizer, markers)
+    return markers
 
 
 def _structural_tag_for_inkling(content_format: Any) -> str:

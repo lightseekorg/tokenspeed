@@ -942,11 +942,35 @@ def test_hy4_gateway_format_aligns_with_resolved_markers_or_rejects_mismatch(tmp
         "hy4",
     ]
     # A chat_template.json that disagrees with chat_template.jinja on enable_thinking
-    # preparation (or fails Jinja compilation) is dropped by SMG and does not block.
-    (proc_ignored_dir / "chat_template.json").write_text(
-        json.dumps({"chat_template": "{{ '<think>' }}"}), encoding="utf-8"
+    # preparation, generation-prompt <think> prefill, or Jinja filter compilation is
+    # dropped by SMG and does not block.
+    for dropped_legacy_tpl in (
+        "{{ '<think>' }}",
+        "{% if enable_thinking is defined and not enable_thinking %}"
+        "<think></think>{% elif add_generation_prompt %}<think>{% endif %}",
+        "{{ messages | unknown_smg_filter }}<think>",
+        "{{ unclosed_jinja",
+    ):
+        (proc_ignored_dir / "chat_template.json").write_text(
+            json.dumps({"chat_template": dropped_legacy_tpl}), encoding="utf-8"
+        )
+        assert _smg_parser_args(gw_proc_ignored)[-4:] == [
+            "--reasoning-parser",
+            "hy4",
+            "--tool-call-parser",
+            "hy4",
+        ]
+    # Explicit --chat-template skips unused legacy template inspection altogether.
+    _, gw_override_skips_bad_legacy = _args_with_default_model_parsers(
+        ["--model", str(proc_ignored_dir)],
+        [
+            "--model",
+            str(proc_ignored_dir),
+            "--chat-template",
+            str(json_override),
+        ],
     )
-    assert _smg_parser_args(gw_proc_ignored)[-4:] == [
+    assert _smg_parser_args(gw_override_skips_bad_legacy)[-4:] == [
         "--reasoning-parser",
         "hy4",
         "--tool-call-parser",
@@ -994,6 +1018,141 @@ def test_hy4_gateway_format_aligns_with_resolved_markers_or_rejects_mismatch(tmp
         "--tool-call-parser",
         "hy4",
     ]
+
+    # If default resolves bare <think> while tool_use and retained chat_template.json
+    # both resolve <think:opensource>, reject startup because AutoTokenizer on the
+    # engine reads default rather than tool_use / chat_template.json.
+    (named_tool_dir / "tokenizer_config.json").write_text(
+        json.dumps(
+            {
+                "chat_template": [
+                    {
+                        "name": "default",
+                        "template": "{{ '<think><tool_calls>' }}",
+                    },
+                    {
+                        "name": "tool_use",
+                        "template": "{{ '<think:opensource><tool_calls:opensource>' }}",
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ServeConfigError, match="engine"):
+        _smg_parser_args(gw_named_tool)
+
+    # Unrelated list names before tool_use are ignored by both SMG and the engine;
+    # tool_use alone compares against chat_template.json cleanly.
+    (named_tool_dir / "tokenizer_config.json").write_text(
+        json.dumps(
+            {
+                "chat_template": [
+                    {
+                        "name": "custom_rag",
+                        "template": "{{ '<think>' }}",
+                    },
+                    {
+                        "name": "tool_use",
+                        "template": "{{ '<think:opensource><tool_calls:opensource>' }}",
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert _smg_parser_args(gw_named_tool)[-4:] == [
+        "--reasoning-parser",
+        "hy4",
+        "--tool-call-parser",
+        "hy4",
+    ]
+
+    # SMG's ConfigChatTemplates::read ignores dict chat_template values and
+    # custom-only list entries in tokenizer_config.json, falling back to
+    # chat_template.json as the primary template.
+    dict_cfg_dir = tmp_path / "Hy4-dict-cfg"
+    dict_cfg_dir.mkdir()
+    (dict_cfg_dir / "config.json").write_text(
+        (model_dir / "config.json").read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    (dict_cfg_dir / "tokenizer.json").write_text(
+        (model_dir / "tokenizer.json").read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    (dict_cfg_dir / "tokenizer_config.json").write_text(
+        json.dumps({"chat_template": {"default": "{{ '<think:opensource>' }}"}}),
+        encoding="utf-8",
+    )
+    (dict_cfg_dir / "chat_template.json").write_text(
+        json.dumps(
+            {
+                "chat_template": "{% if enable_thinking is defined and not enable_thinking %}"
+                "<think></think>{% else %}<think>{% endif %}"
+            }
+        ),
+        encoding="utf-8",
+    )
+    _, gw_dict_cfg = _args_with_default_model_parsers(
+        ["--model", str(dict_cfg_dir)], ["--model", str(dict_cfg_dir)]
+    )
+    with pytest.raises(ServeConfigError, match="think:opensource"):
+        _smg_parser_args(gw_dict_cfg)
+
+    (dict_cfg_dir / "tokenizer_config.json").write_text(
+        json.dumps(
+            {
+                "chat_template": [
+                    {"name": "custom_only", "template": "{{ '<think:opensource>' }}"}
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    (dict_cfg_dir / "chat_template.json").write_text(
+        json.dumps({"chat_template": "{{ '<think:opensource>' }}"}),
+        encoding="utf-8",
+    )
+    # Engine ignores custom_only and falls back to suffixed vocab markers, matching
+    # SMG's fallback to chat_template.json.
+    assert _smg_parser_args(gw_dict_cfg)[-4:] == [
+        "--reasoning-parser",
+        "hy4",
+        "--tool-call-parser",
+        "hy4",
+    ]
+
+    # Templates differing only in reasoning_content / non-SMG variables (such as
+    # clear_thinking or reasoning_effort) are still retained by SMG when their
+    # thinking preparation matches, so conflicting unconditional markers fail startup.
+    for tok_tpl, proc_tpl in (
+        (
+            "{% if clear_thinking or reasoning_effort %}{% endif %}{{ '<think:opensource>' }}",
+            "{% for m in messages %}{{ m.reasoning_content }}{% endfor %}{{ '<think>' }}",
+        ),
+        (
+            "{{ '<think:opensource>' }}",
+            "{% for m in messages %}{{ m.reasoning_content }}{% endfor %}{{ '<think>' }}",
+        ),
+    ):
+        rc_conflict_dir = tmp_path / f"rc-conflict-{abs(hash((tok_tpl, proc_tpl)))}"
+        rc_conflict_dir.mkdir()
+        (rc_conflict_dir / "config.json").write_text(
+            (model_dir / "config.json").read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        (rc_conflict_dir / "tokenizer.json").write_text(
+            (model_dir / "tokenizer.json").read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        (rc_conflict_dir / "tokenizer_config.json").write_text(
+            json.dumps({"chat_template": tok_tpl}), encoding="utf-8"
+        )
+        (rc_conflict_dir / "chat_template.json").write_text(
+            json.dumps({"chat_template": proc_tpl}), encoding="utf-8"
+        )
+        _, gw_rc_conflict = _args_with_default_model_parsers(
+            ["--model", str(rc_conflict_dir)], ["--model", str(rc_conflict_dir)]
+        )
+        with pytest.raises(ServeConfigError, match="conflicting HY4 reasoning markers"):
+            _smg_parser_args(gw_rc_conflict)
 
     # Conflicting tokenizer_config.json vs legacy processor chat_template.json
     # templates are rejected in either direction unless an explicit --chat-template

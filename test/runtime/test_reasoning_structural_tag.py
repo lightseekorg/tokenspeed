@@ -467,6 +467,36 @@ def test_hy4_reasoning_parser_prefers_suffixed_markers_deterministically(tmp_pat
     with pytest.raises(ValueError, match="chat_template"):
         reasoning_block_markers("hy_v4", tok, chat_template=str(bad_json))
 
+    # Checkpoint default chat_template without an explicit override must also
+    # round-trip to single token IDs on the engine tokenizer.
+    bare_only_with_bad_default = _BlockTokenizer("<think>", "</think>")
+    bare_only_with_bad_default.chat_template = (
+        "{{ '<|assistant|><think:opensource>\\n' }}"
+    )
+    with pytest.raises(ValueError, match="single token IDs"):
+        reasoning_block_markers("hy_v4", bare_only_with_bad_default)
+    with pytest.raises(ValueError, match="single token IDs"):
+        reasoning_grammar("hy_v4", bare_only_with_bad_default)
+
+    # Named template lists and dicts ignore unrelated custom entries and fall back
+    # to tool_use only when default is absent.
+    tok.chat_template = [
+        {"name": "custom_rag", "template": "{{ '<think>' }}"},
+        {"name": "tool_use", "template": "{{ '<think:opensource>' }}"},
+    ]
+    assert reasoning_block_markers("hy_v4", tok) == (
+        "<think:opensource>",
+        "</think:opensource>",
+    )
+    tok.chat_template = {
+        "custom_rag": "{{ '<think>' }}",
+        "tool_use": "{{ '<think:opensource>' }}",
+    }
+    assert reasoning_block_markers("hy_v4", tok) == (
+        "<think:opensource>",
+        "</think:opensource>",
+    )
+
 
 def test_a_parser_without_a_template_defers_nothing():
     assert reasoning_grammar("passthrough", _NoTokenizer()) is None
