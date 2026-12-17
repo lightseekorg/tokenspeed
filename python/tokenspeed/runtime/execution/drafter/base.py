@@ -348,6 +348,15 @@ class BaseDrafter:
             ctx: The target forward's context.
         """
 
+    def publish_draft_confidence(self, indices: torch.Tensor, requests: slice) -> None:
+        """Publish optional head statistics beside this round's saved token slots."""
+
+    def reset_verify_step_inputs(self, input_buffers) -> None:
+        """Clear optional per-step verification flags before loading round inputs."""
+
+    def prepare_verify_context_bounds(self, stop_criteria) -> None:
+        """Record safe host context bounds when partial-feedback verify is enabled."""
+
     def prepare_request_state(
         self,
         admission_ids: Sequence[int],
@@ -392,6 +401,12 @@ class BaseDrafter:
     def decode_graph_query_variant_supported(self, variant: str) -> bool:
         """Whether reduced query capacities support this sampler replay variant."""
         return True
+
+    def overlap_decode_graph_token_layout(
+        self, ctx: ForwardContext, *, actual_bs: int, padded_bs: int
+    ) -> AbstractContextManager:
+        """Optionally overlap CPU capacity selection with input staging."""
+        return nullcontext(None)
 
     def prepare_decode_graph_token_layout(
         self, ctx: ForwardContext, *, actual_bs: int, padded_bs: int

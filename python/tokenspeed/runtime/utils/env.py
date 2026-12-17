@@ -130,6 +130,7 @@ def global_server_args_dict_update(server_args: ServerArgs):
             "disaggregation_layerwise_interval": server_args.disaggregation_layerwise_interval,
             "attention_backend": server_args.attention_backend,
             "sampling_backend": server_args.sampling_backend,
+            "enable_adaptive_verify": server_args.enable_adaptive_verify,
             "enable_dsv41_adaptive_dspark": server_args.enable_dsv41_adaptive_dspark,
             "enable_dp_local_cuda_graph": server_args.enable_dp_local_cuda_graph,
             "dsv41_dspark_min_batch_size": server_args.dsv41_dspark_min_batch_size,

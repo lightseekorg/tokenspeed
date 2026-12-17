@@ -55,7 +55,18 @@ def seed_profile_sparse_proposals(sparse, slots, *, width):
 
 def proposal_statistics(states, slots, tokens, *, width):
     """Reduce sparse laws or dense rows without gathering dense vocabulary data."""
-    if states.future_draft_q is not None:
+    compact = getattr(states, "draft_confidence", None)
+    if compact is not None:
+        stats = compact.index_select(0, slots)[:, : width - 1]
+        maxima, selected, excluded = stats.unbind(-1)
+        valid = (
+            torch.isfinite(stats).all(-1)
+            & (selected > 0)
+            & (selected <= maxima)
+            & (excluded >= 0)
+            & (excluded <= 1)
+        )
+    elif states.future_draft_q is not None:
         sparse = states.future_draft_q
         records = sparse.slot.index_select(0, slots)[:, 1:width].long()
         q = sparse.q.index_select(0, slots)
@@ -73,11 +84,13 @@ def proposal_statistics(states, slots, tokens, *, width):
         valid = records_ok & (positions >= 0) & (positions < q.shape[-1])
     elif states.draft_probs is not None:
         q = states.draft_probs
-        if q.device.type == "cpu":
+        if q.device.type in ("cpu", "npu"):
             # Reference path; GPU reduction never materializes [B,W,V].
             maxima = q[:, :-1].amax(-1).index_select(0, slots)
             selected = q[
-                slots[:, None], torch.arange(width - 1)[None, :], tokens.long()
+                slots[:, None],
+                torch.arange(width - 1, device=slots.device)[None, :],
+                tokens.long(),
             ]
         else:
             from tokenspeed_kernel.ops.sampling.packed_verify import proposal_row_maxima
@@ -94,7 +107,7 @@ def proposal_statistics(states, slots, tokens, *, width):
         & torch.isfinite(maxima)
         & (maxima > 0)
         & (maxima <= 1)
-        & ((maxima < 1) | (excluded > 0))
+        & (((maxima < 1) | (excluded > 0)) if compact is None else True)
     )
     return maxima, selected, excluded, valid
 
@@ -153,11 +166,11 @@ def measure_dflash_profile(
         )
         flags = nan_guard.flags_cpu
         # flags_cpu initiates a fresh asynchronous copy after the timed replays.
-        torch.cuda.synchronize(device)
+        torch.get_device_module(device).synchronize(device)
         return timings, flags is None or not bool(flags.any())
     finally:
         if grammar is not None:
-            torch.cuda.synchronize(device)
+            torch.get_device_module(device).synchronize(device)
             grammar.reset_state()
 
 

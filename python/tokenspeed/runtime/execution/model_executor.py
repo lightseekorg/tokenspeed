@@ -2477,6 +2477,7 @@ class ModelExecutor:
                 self.runtime_states.future_input_map[indices[requests]] = (
                     next_round_input_ids[requests].to(torch.int32)
                 )
+                self.drafter.publish_draft_confidence(indices[requests], requests)
                 self.runtime_states.mark_spec_candidates_drafted(indices[requests])
                 if self.tree_spec is not None:
                     self.runtime_states.future_parent_map[indices[requests]] = (
@@ -3241,6 +3242,8 @@ class ModelExecutor:
                 nonlocal grammar_completion, mrope_ms
                 # The previous round's drafts are this forward's inputs.
                 self.complete_pending_drafting()
+                if self.drafter is not None:
+                    self.drafter.reset_verify_step_inputs(self.input_buffers)
                 self.input_buffers.load_round_inputs(
                     forward_op,
                     self.runtime_states,
@@ -3298,6 +3301,7 @@ class ModelExecutor:
                     forward_op.request_pool_indices,
                     num_extends,
                 )
+                self.drafter.prepare_verify_context_bounds(stop_criteria)
             if timing_enabled:
                 input_fill_done = time.perf_counter()
                 input_fill_ms = (input_fill_done - timing_start) * 1000.0
@@ -3412,7 +3416,11 @@ class ModelExecutor:
                     output_layout=output_layout,
                     query_shard=query_shard,
                     adaptive_verify_native_required=(
-                        grammar_inputs is not None and grammar_inputs.has_matchers
+                        (grammar_inputs is not None and grammar_inputs.has_matchers)
+                        or (
+                            self.sampling_backend.config.enable_output_logprobs
+                            and not self.sampling_backend.supports_packed_verify_output_logprobs
+                        )
                     ),
                 )
                 ctx.apply_dp_metadata(

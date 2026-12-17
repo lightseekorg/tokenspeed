@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
@@ -43,6 +44,7 @@ from tokenspeed.runtime.distributed.comm_manager import dp_group_row_counts
 from tokenspeed.runtime.distributed.comm_ops import (
     all_gather,
     all_gather_single,
+    all_reduce,
     token_all_gather_rows,
 )
 from tokenspeed.runtime.execution.adaptive_verify_layout import accepted_verify_rows
@@ -62,6 +64,10 @@ from tokenspeed.runtime.execution.drafter._dflash_fused_kv import (
 )
 from tokenspeed.runtime.execution.drafter.adaptive_verify import (
     AdaptiveVerifyController,
+)
+from tokenspeed.runtime.execution.drafter.ascend_dflash_verify import (
+    DefaultDFlashVerifyProvider,
+    DFlashAdaptiveVerify,
 )
 from tokenspeed.runtime.execution.drafter.base import (
     EXTEND_DECODE_MAX_REQUESTS,
@@ -260,6 +266,7 @@ class DFlash(BaseDrafter):
             raise ValueError("DFLASH requires --speculative-draft-model-path.")
 
         self._adaptive_verify: AdaptiveVerifyController | None = None
+        self._adaptive_npu: DFlashAdaptiveVerify | None = None
         self._adaptive_layout = None
         self._adaptive_target_backend = None
         self._adaptive_sampling_supported = True
@@ -269,6 +276,17 @@ class DFlash(BaseDrafter):
         self._adaptive_query_extent: int | None = None
         self._adaptive_enabled = server_args.enable_adaptive_verify
         self.device = torch.device(draft_model_runner.device)
+        self._native_bs1 = (
+            self._adaptive_enabled
+            and self.device.type == "npu"
+            and spec_num_tokens == 8
+            and os.environ.get("TOKENSPEED_VERIFY_DIAG_T4") != "1"
+        )
+        self._adaptive_partial_feedback = (
+            self._adaptive_enabled
+            and self.device.type == "npu"
+            and os.environ.get("TOKENSPEED_VERIFY_PARTIAL_FEEDBACK", "0") == "1"
+        )
         self.model = draft_model_runner.model
         # Bound by wire_target.
         self.target_model: torch.nn.Module | None = None
@@ -312,6 +330,10 @@ class DFlash(BaseDrafter):
         self._greedy_gather_cap = 0
         self._shares_dp_head = False
         self._head_max_bs = int(self.input_buffers.max_bs)
+        self._confidence_recorder = None
+        self._next_draft_confidence = None
+        self._group_draft_confidence = None
+        self._pending_confidence_out = None
         self._init_fused_kv_helper()
         self._init_context_taps()
         # Prefill rounds' block drafts, one graph per request count.
@@ -355,28 +377,47 @@ class DFlash(BaseDrafter):
                 raise ValueError(
                     "adaptive verification does not support scaled FP8 KV or window sinks"
                 )
-            if self._adaptive_verify is None:
-                self._adaptive_verify, self._adaptive_state = DFlashVerifyState.create(
-                    width=self.spec_num_tokens,
-                    max_bs=self.input_buffers.max_bs,
-                    device=self.device,
-                    mapping=self.target_model.mapping,
-                    variants=sampling_backend.cuda_graph_capture_variants(
-                        self.spec_num_tokens
+            if self.device.type == "npu":
+                if self._adaptive_npu is None:
+                    self._adaptive_npu = DefaultDFlashVerifyProvider.create(self)
+                    self._adaptive_verify = self._adaptive_npu.controller
+                provider = self._adaptive_npu.provider
+                self._adaptive_npu.validate(
+                    participants=(
+                        self._adaptive_target_backend.supports_packed_verify,
+                        self.target_model.supports_packed_verify,
+                        provider.supports_packed_verify,
+                        sampling_backend.supports_packed_verify,
                     ),
+                    speculative=sampling_backend.config.enable_speculative_sampling,
+                    sampler_kinds=sampling_backend.packed_verify_kinds(),
+                    proposal_kind="sparse" if self.records_sparse_draft_q else "dense",
                 )
-            state = self._adaptive_state
-            self._adaptive_state.validate(
-                participants=(
-                    self._adaptive_target_backend.supports_packed_verify,
-                    self.target_model.supports_packed_verify,
-                    state.supports_packed_verify,
-                    sampling_backend.supports_packed_verify,
-                ),
-                speculative=sampling_backend.config.enable_speculative_sampling,
-                sampler_kinds=sampling_backend.packed_verify_kinds(),
-                proposal_kind="sparse" if self.records_sparse_draft_q else "dense",
-            )
+            else:
+                if self._adaptive_verify is None:
+                    self._adaptive_verify, self._adaptive_state = (
+                        DFlashVerifyState.create(
+                            width=self.spec_num_tokens,
+                            max_bs=self.input_buffers.max_bs,
+                            device=self.device,
+                            mapping=self.target_model.mapping,
+                            variants=sampling_backend.cuda_graph_capture_variants(
+                                self.spec_num_tokens
+                            ),
+                        )
+                    )
+                state = self._adaptive_state
+                self._adaptive_state.validate(
+                    participants=(
+                        self._adaptive_target_backend.supports_packed_verify,
+                        self.target_model.supports_packed_verify,
+                        state.supports_packed_verify,
+                        sampling_backend.supports_packed_verify,
+                    ),
+                    speculative=sampling_backend.config.enable_speculative_sampling,
+                    sampler_kinds=sampling_backend.packed_verify_kinds(),
+                    proposal_kind="sparse" if self.records_sparse_draft_q else "dense",
+                )
         if sampling_backend.config.enable_speculative_sampling:
             if not self.supports_speculative_sampling:
                 raise ValueError(
@@ -404,17 +445,90 @@ class DFlash(BaseDrafter):
                 )
         # A no-op unless the executor allocated draft_probs (base DFLASH, DSpark).
         super().bind_sampling_backend(sampling_backend)
+        if (
+            self.device.type == "npu"
+            and self._adaptive_enabled
+            and self.draft_sampler is None
+            and self.spec_algorithm == "DFLASH"
+            and not self.records_sparse_draft_q
+            and not self.sample_from_anchor
+        ):
+            from tokenspeed.runtime.execution.drafter._npu_draft_confidence import (
+                NpuDraftConfidence,
+            )
+
+            shard = self.lm_head.shard_indices
+            if int(shard.num_added_elements) or int(shard.num_org_elements) <= 0:
+                raise ValueError(
+                    "Compact draft confidence requires an original-vocab head"
+                )
+            if self._dist_argmax_state is not None:
+                raise ValueError(
+                    "Compact draft confidence requires the Ascend greedy head"
+                )
+            steps = self.spec_num_tokens - 1
+            self.runtime_states.init_draft_confidence(self.spec_num_tokens)
+            self._confidence_recorder = NpuDraftConfidence(
+                self._head_max_bs * steps,
+                int(shard.num_org_elements),
+                self.device,
+                scale=self.logits_processor.logit_scale,
+                softcap=self.logits_processor.final_logit_softcapping,
+            )
+            self._next_draft_confidence = torch.empty(
+                (self.input_buffers.max_bs, steps, 3),
+                device=self.device,
+                dtype=torch.float32,
+            )
+            self._group_draft_confidence = torch.empty(
+                (self._head_max_bs, steps, 3),
+                device=self.device,
+                dtype=torch.float32,
+            )
+
+    @override
+    def publish_draft_confidence(self, indices, requests):
+        if self._next_draft_confidence is not None:
+            if (
+                self._native_bs1
+                and self._adaptive_query_extent == self.spec_num_tokens
+                and indices.numel() == 1
+            ):
+                self.runtime_states.draft_confidence.index_fill_(0, indices, 0.0)
+                return
+            self.runtime_states.draft_confidence[indices] = self._next_draft_confidence[
+                requests
+            ]
+
+    def reset_verify_step_inputs(self, input_buffers) -> None:
+        if self._adaptive_npu is not None:
+            input_buffers.force_single_token_verify_buf.zero_()
+
+    def prepare_verify_context_bounds(self, stop_criteria) -> None:
+        if not self._adaptive_partial_feedback or self._adaptive_npu is None:
+            return
+        # Immutable host admission limits include prompt + max_new_tokens.
+        # A final full-width speculative block may run W positions past that
+        # limit before device stop censoring. This is a safe CURRENT upper
+        # bound, not a claim to know the exact device cache length.
+        self._adaptive_npu.controller.safe_context_uppers = tuple(
+            c.token_limit + self.spec_num_tokens for c in stop_criteria
+        )
 
     def bind_target_verify_backend(self, backend) -> None:
         self._adaptive_target_backend = backend
 
     def observe_round_outcomes(self, ctx, *, output_lengths, request_ends):
-        if self._adaptive_verify is not None and ctx.num_extends == 0:
-            self._adaptive_state.finish_round(
-                self._adaptive_verify,
+        if self._adaptive_verify is None or ctx.num_extends != 0:
+            return
+        if self._adaptive_npu is not None:
+            if self._native_bs1 and ctx.bs == 1:
+                return
+            self._adaptive_npu.provider.finish_round(
+                self._adaptive_npu.controller,
                 self.runtime_states,
                 self.input_buffers,
-                actual_bs=len(self._adaptive_verify.feedback.active),
+                actual_bs=len(self._adaptive_npu.controller.feedback.active),
                 outcomes=(output_lengths, request_ends),
                 qlens=(
                     ctx.adaptive_verify_layout.query_start_loc.diff()
@@ -422,12 +536,31 @@ class DFlash(BaseDrafter):
                     else torch.full_like(output_lengths, self.spec_num_tokens)
                 ),
             )
+            return
+        self._adaptive_state.finish_round(
+            self._adaptive_verify,
+            self.runtime_states,
+            self.input_buffers,
+            actual_bs=len(self._adaptive_verify.feedback.active),
+            outcomes=(output_lengths, request_ends),
+            qlens=(
+                ctx.adaptive_verify_layout.query_start_loc.diff()
+                if ctx.adaptive_verify_layout is not None
+                else torch.full_like(output_lengths, self.spec_num_tokens)
+            ),
+        )
 
     def profile_startup(self, executor):
-        if self._adaptive_verify is not None:
+        if self._adaptive_npu is not None:
+            self._adaptive_npu.provider.profile_startup(self, executor)
+        elif self._adaptive_verify is not None:
             self._adaptive_state.profile_startup(self._adaptive_verify, executor)
 
     def _invalidate_verify_calibration(self):
+        if self._adaptive_npu is not None:
+            provider = self._adaptive_npu.provider
+            if provider.cache_force_mask:
+                provider.reset_force_mask()
         if self._adaptive_verify is not None:
             self._adaptive_verify.invalidate()
             self._adaptive_verify.costs.clear()
@@ -446,17 +579,30 @@ class DFlash(BaseDrafter):
 
     def prepare_request_state(self, admission_ids, request_pool_indices, num_extends):
         if self._adaptive_verify is not None:
-            self._adaptive_state.prepare_requests(len(request_pool_indices))
+            if self._adaptive_state is not None:
+                self._adaptive_state.prepare_requests(len(request_pool_indices))
             self._adaptive_verify.prepare_requests(
                 admission_ids, request_pool_indices, num_extends=num_extends
             )
 
     def import_slot_state(self, slot, src, stream, *, admission_id: int) -> None:
         super().import_slot_state(slot, src, stream, admission_id=admission_id)
+        if (
+            self._adaptive_npu is not None
+            and self._adaptive_npu.provider.cache_force_mask
+        ):
+            self._adaptive_npu.provider.reset_force_mask()
         if self._adaptive_verify is not None:
             self._adaptive_verify.invalidate()
 
     def decode_verify_layout(self, *, batch_size, query_capacity):
+        if self._adaptive_npu is not None:
+            if query_capacity == batch_size * self.spec_num_tokens and (
+                self._adaptive_layout is None
+                or self._adaptive_layout.replay_variant != "packed_full"
+            ):
+                return None
+            return self._adaptive_layout
         if query_capacity == batch_size * self.spec_num_tokens:
             return None
         layout = self._adaptive_layout
@@ -471,6 +617,8 @@ class DFlash(BaseDrafter):
         return layout
 
     def decode_graph_query_capacities(self, bs):
+        if self._adaptive_npu is not None:
+            return self._adaptive_npu.provider.query_capacities(bs)
         if self._adaptive_verify is None:
             return super().decode_graph_query_capacities(bs)
         return self._adaptive_state.query_capacities(bs)
@@ -480,7 +628,24 @@ class DFlash(BaseDrafter):
             self.spec_num_tokens
         )
 
-    def prepare_decode_graph_token_capture_layout(self, *, bs, query_tokens):
+    def prepare_decode_graph_token_capture_layout(
+        self, *, bs, query_tokens, replay_variant="default"
+    ):
+        if self._adaptive_npu is not None:
+            if (
+                query_tokens == bs * self.spec_num_tokens
+                and replay_variant != "packed_full"
+            ):
+                self._adaptive_layout = None
+                return super().prepare_decode_graph_token_capture_layout(
+                    bs=bs, query_tokens=query_tokens
+                )
+            self._adaptive_layout = self._adaptive_npu.provider.capture_layout(
+                batch_size=bs,
+                query_capacity=query_tokens,
+                replay_variant=replay_variant,
+            )
+            return
         if self._adaptive_verify is None or query_tokens == bs * self.spec_num_tokens:
             self._adaptive_layout = None
             return super().prepare_decode_graph_token_capture_layout(
@@ -498,32 +663,88 @@ class DFlash(BaseDrafter):
             for sp in sampling_params_list
         )
 
+    @contextmanager
+    def overlap_decode_graph_token_layout(self, ctx, *, actual_bs, padded_bs):
+        adaptive = self._adaptive_npu
+        if (
+            adaptive is None
+            or ctx.num_extends
+            or not isinstance(adaptive.provider, DefaultDFlashVerifyProvider)
+            or adaptive.provider.selection_executor is None
+        ):
+            yield None
+            return
+        self._adaptive_layout = None
+        replay_variant = self._adaptive_sampler.cuda_graph_replay_variant(
+            self.spec_num_tokens
+        )
+        native_required = ctx.adaptive_verify_native_required or (
+            actual_bs > 0
+            and (
+                not self.decode_graph_query_variant_supported(replay_variant)
+                or not self._adaptive_sampling_supported
+            )
+        )
+        adaptive.controller.poll()
+        with adaptive.provider.overlap_selection(
+            adaptive.controller,
+            actual_bs=actual_bs,
+            graph_bs=padded_bs,
+            native_required=native_required,
+            replay_variant=replay_variant,
+            graph_bs_is_global=adaptive.global_graph_batch(ctx, padded_bs),
+        ) as finish:
+            if finish is None:
+                yield None
+                return
+
+            def install():
+                self._adaptive_layout = finish()
+                if native_required and self._adaptive_layout is not None:
+                    raise ValueError(
+                        "topology provider must agree native sampling for this round"
+                    )
+                if self._adaptive_layout is not None:
+                    return self._adaptive_layout.query_capacity
+                return padded_bs * self.spec_num_tokens
+
+            yield install
+
     def prepare_decode_graph_token_layout(self, ctx, *, actual_bs, padded_bs):
         self._adaptive_layout = None
         if self._adaptive_verify is None or ctx.num_extends:
             return padded_bs * self.spec_num_tokens
-        self._adaptive_state.prepare_requests(actual_bs)
-        # All replicas agree on the physical capacity before replay.
         replay_variant = self._adaptive_sampler.cuda_graph_replay_variant(
             self.spec_num_tokens
         )
-        self._adaptive_layout = self._adaptive_state.select(
-            self._adaptive_verify,
-            actual_bs=actual_bs,
-            graph_bs=padded_bs,
-            # An idle DP peer also needs a captured graph at the agreed tier.
-            native_required=(
-                ctx.adaptive_verify_native_required
-                or (
-                    actual_bs > 0
-                    and (
-                        not self.decode_graph_query_variant_supported(replay_variant)
-                        or not self._adaptive_sampling_supported
-                    )
-                )
-            ),
-            replay_variant=replay_variant,
+        native_required = ctx.adaptive_verify_native_required or (
+            actual_bs > 0
+            and (
+                not self.decode_graph_query_variant_supported(replay_variant)
+                or not self._adaptive_sampling_supported
+            )
         )
+        if self._adaptive_npu is not None:
+            self._adaptive_layout = self._adaptive_npu.select_layout(
+                actual_bs=actual_bs,
+                graph_bs=padded_bs,
+                graph_bs_is_global=self._adaptive_npu.global_graph_batch(
+                    ctx, padded_bs
+                ),
+                native_required=native_required,
+                replay_variant=replay_variant,
+            )
+        else:
+            self._adaptive_state.prepare_requests(actual_bs)
+            # All replicas agree on the physical capacity before replay.
+            self._adaptive_layout = self._adaptive_state.select(
+                self._adaptive_verify,
+                actual_bs=actual_bs,
+                graph_bs=padded_bs,
+                # An idle DP peer also needs a captured graph at the agreed tier.
+                native_required=native_required,
+                replay_variant=replay_variant,
+            )
         return (
             padded_bs * self.spec_num_tokens
             if self._adaptive_layout is None
@@ -540,8 +761,19 @@ class DFlash(BaseDrafter):
 
     @contextmanager
     def target_forward_context(self, ctx):
+        if self._adaptive_npu is not None and ctx.bs == 1 and self._native_bs1:
+            yield
+            return
         ctx.adaptive_verify_layout = None
-        if self._adaptive_verify is not None and ctx.num_extends == 0:
+        if self._adaptive_npu is not None and ctx.num_extends == 0:
+            self._adaptive_npu.provider.prepare_step(
+                self.runtime_states,
+                self.input_buffers,
+                self._adaptive_sampler.speculative_sampling_pools(),
+                bs=ctx.bs,
+                layout=self._adaptive_layout,
+            )
+        elif self._adaptive_verify is not None and ctx.num_extends == 0:
             self._adaptive_state.prepare_step(
                 self.runtime_states,
                 self.input_buffers,
@@ -555,7 +787,15 @@ class DFlash(BaseDrafter):
                 ),
             )
         extent = self._adaptive_query_extent
-        if extent is None or extent == ctx.bs * self.spec_num_tokens or ctx.num_extends:
+        packed_full = (
+            self._adaptive_layout is not None
+            and self._adaptive_layout.replay_variant == "packed_full"
+        )
+        if (
+            extent is None
+            or (extent == ctx.bs * self.spec_num_tokens and not packed_full)
+            or ctx.num_extends
+        ):
             yield
             return
         layout = self._adaptive_layout
@@ -1055,9 +1295,19 @@ class DFlash(BaseDrafter):
         out: torch.Tensor | None = None,
         *,
         base_logits: torch.Tensor | None = None,
+        confidence_out: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if confidence_out is None:
+            return self._greedy_argmax_vocab_parallel(
+                hidden_states,
+                out=out,
+                base_logits=base_logits,
+            )
         return self._greedy_argmax_vocab_parallel(
-            hidden_states, out=out, base_logits=base_logits
+            hidden_states,
+            out=out,
+            base_logits=base_logits,
+            confidence_out=confidence_out,
         )
 
     def _greedy_argmax_vocab_parallel(
@@ -1066,6 +1316,7 @@ class DFlash(BaseDrafter):
         out: torch.Tensor | None = None,
         bias_fn: "Callable[[int, int], torch.Tensor] | None" = None,
         base_logits: torch.Tensor | None = None,
+        confidence_out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Shared vocab-parallel greedy argmax primitive.
 
@@ -1163,6 +1414,11 @@ class DFlash(BaseDrafter):
 
         tp_size = int(self.logits_processor.tp_size)
         if tp_size == 1:
+            if confidence_out is not None:
+                mass = self._confidence_recorder.local_excluded(
+                    base_logits, local_max, global_ids, org_vocab_start
+                )
+                self._confidence_recorder.normalize(mass, confidence_out)
             if out is not None:
                 out.copy_(global_ids.view_as(out))
                 return out
@@ -1189,6 +1445,13 @@ class DFlash(BaseDrafter):
         gathered_ids = gathered_ids.view(tp_size, chunk_len)
         best_rank = torch.argmax(gathered_max, dim=0).unsqueeze(0)
         result = torch.gather(gathered_ids, 0, best_rank).view(-1)
+        if confidence_out is not None:
+            peak = torch.gather(gathered_max, 0, best_rank).view(-1)
+            mass = self._confidence_recorder.local_excluded(
+                base_logits, peak, result, org_vocab_start
+            )
+            mass = all_reduce(mass, self.logits_processor.tp_group)
+            self._confidence_recorder.normalize(mass, confidence_out)
         if out is not None:
             out.copy_(result.view_as(out))
             return out
@@ -2072,8 +2335,20 @@ class DFlash(BaseDrafter):
         *,
         base_ctx: ForwardContext | None,
     ) -> torch.Tensor:
+        capture_confidence = self._next_draft_confidence is not None and not (
+            self._native_bs1
+            and self._adaptive_query_extent == self.spec_num_tokens
+            and draft_hidden.shape[0] == 1
+        )
         if not self._shares_dp_head:
-            return self._sample_block(draft_hidden, block_ids, next_tokens)
+            if not capture_confidence:
+                return self._sample_block(draft_hidden, block_ids, next_tokens)
+            return self._sample_block_with_confidence(
+                draft_hidden,
+                block_ids,
+                next_tokens,
+                confidence_out=self._next_draft_confidence[: draft_hidden.shape[0]],
+            )
         if base_ctx is None:
             raise ValueError(
                 "Shared drafting requires the target forward's batch counts"
@@ -2124,13 +2399,25 @@ class DFlash(BaseDrafter):
         )
         gathered_ids = token_all_gather_rows(block_ids, group, counts, backend=backend)
         gathered_tokens = next_tokens.new_empty((total, self.spec_num_tokens))
-        self._sample_block(
-            gathered_hidden.view(total, positions, hidden),
-            gathered_ids,
-            gathered_tokens,
-        )
+        if capture_confidence:
+            self._sample_block_with_confidence(
+                gathered_hidden.view(total, positions, hidden),
+                gathered_ids,
+                gathered_tokens,
+                confidence_out=self._group_draft_confidence[:total],
+            )
+        else:
+            self._sample_block(
+                gathered_hidden.view(total, positions, hidden),
+                gathered_ids,
+                gathered_tokens,
+            )
         start = sum(counts[: processor.tp_rank])
         next_tokens.copy_(gathered_tokens[start : start + rows])
+        if capture_confidence:
+            self._next_draft_confidence[:rows].copy_(
+                self._group_draft_confidence[start : start + rows]
+            )
         return next_tokens
 
     @override
@@ -2167,6 +2454,16 @@ class DFlash(BaseDrafter):
             capture_hidden_mode=CaptureHiddenMode.FULL,
         )
 
+    def _sample_block_with_confidence(self, *args, confidence_out, **kwargs):
+        # Keep the existing virtual _sample_block signature: platform subclasses
+        # may join async state commits before forwarding to the base sampler.
+        previous = self._pending_confidence_out
+        self._pending_confidence_out = confidence_out
+        try:
+            return self._sample_block(*args, **kwargs)
+        finally:
+            self._pending_confidence_out = previous
+
     def _sample_block(
         self,
         draft_hidden: torch.Tensor,
@@ -2183,11 +2480,19 @@ class DFlash(BaseDrafter):
                 if block_logits is None
                 else block_logits.transpose(0, 1).reshape(-1, block_logits.shape[-1])
             )
-            self._greedy_sample_from_vocab_parallel_head(
-                draft_hidden[:, 1:, :].reshape(-1, self.hidden_size),
-                out=next_tokens[:, 1:],
-                base_logits=projected,
-            )
+            if self._pending_confidence_out is None:
+                self._greedy_sample_from_vocab_parallel_head(
+                    draft_hidden[:, 1:, :].reshape(-1, self.hidden_size),
+                    out=next_tokens[:, 1:],
+                    base_logits=projected,
+                )
+            else:
+                self._greedy_sample_from_vocab_parallel_head(
+                    draft_hidden[:, 1:, :].reshape(-1, self.hidden_size),
+                    out=next_tokens[:, 1:],
+                    base_logits=projected,
+                    confidence_out=self._pending_confidence_out,
+                )
         else:
             self._sample_block_from_q(
                 draft_hidden, self.draft_sampler, next_tokens, block_logits=block_logits

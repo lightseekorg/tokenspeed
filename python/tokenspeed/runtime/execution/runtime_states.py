@@ -128,6 +128,8 @@ class RuntimeStates:
         # The drafter's recorded proposal distributions
         # (--enable-speculative-sampling), see init_draft_probs.
         self.draft_probs: torch.Tensor | None = None
+        # Greedy draft head confidence, not a verifier proposal distribution.
+        self.draft_confidence: torch.Tensor | None = None
         self.draft_probs_sentinel: float = 0.0
         # Token id of draft_probs column 0: this rank's shard start when it holds its columns only.
         self.draft_probs_vocab_start: int = 0
@@ -157,6 +159,13 @@ class RuntimeStates:
         # (masked_state_tables) and it keeps no tokens, so the finish
         # publishes the state and KV of the request's last kept token.
         self.stopped = torch.zeros(req_pool_size + 1, dtype=torch.bool, device=device)
+
+    def init_draft_confidence(self, width: int) -> None:
+        self.draft_confidence = torch.zeros(
+            (self.future_input_map.shape[0], width - 1, 3),
+            dtype=torch.float32,
+            device=self.device,
+        )
 
     def init_draft_probs(
         self,
@@ -210,6 +219,8 @@ class RuntimeStates:
         Tensor-only (index_fill_), so it is stream-ordered without a host
         wait and legal inside a captured graph. Returns None.
         """
+        if self.draft_confidence is not None:
+            self.draft_confidence.index_fill_(0, pool_indices, 0.0)
         if self.draft_probs is None:
             return
         self.draft_probs[:, :-1].index_fill_(0, pool_indices, self.draft_probs_sentinel)
@@ -429,6 +440,8 @@ class RuntimeStates:
         ]
         if self.draft_probs is not None:
             rows.append(self.draft_probs[slot])
+        if self.draft_confidence is not None:
+            rows.append(self.draft_confidence[slot])
         if self.future_parent_map is not None:
             rows.append(self.future_parent_map[slot])
         if self.future_draft_q is not None:
