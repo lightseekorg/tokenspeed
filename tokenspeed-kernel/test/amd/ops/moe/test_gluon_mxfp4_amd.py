@@ -1301,7 +1301,17 @@ def _dynamic_mxfp4_swiglu_moe_reference(
     ).to(torch.bfloat16)
 
 
-@pytest.mark.parametrize("decode,num_tokens", [(False, 4), (True, 1)])
+@pytest.mark.parametrize(
+    "decode,num_tokens",
+    [
+        (False, 4),
+        (True, 1),
+        # Four rows per expert: the decode gate/up gathers rows whose
+        # 128-wide K step has a 4-byte scale row, and every row after the
+        # first must sit where the MMA reads it.
+        (True, 8),
+    ],
+)
 def test_dynamic_mxfp4_activation_moe_gfx1250(decode: bool, num_tokens: int) -> None:
     if not is_cdna5():
         pytest.skip("gfx1250 is required for the CDNA5 MXFP4 MoE kernel")
