@@ -221,14 +221,37 @@ def test_hy4_decode_workspace_retires_and_uses_memory_saver_region():
     assert lens2.data_ptr() == lens4.data_ptr()
     assert entered == ["workspace"]
 
-    # Growing must retire the prior buffers and allocate in the workspace region.
-    slots8, lens8 = indexer._get_decode_workspaces(
-        8, 16, torch.device("cpu"), memory_saver_adapter=adapter
+    # Eager growth rounds up to powers of two (5 -> capacity 8) without retaining
+    # uncaptured prior buffers; 6, 7, 8 reuse that single allocation.
+    slots5, lens5 = indexer._get_decode_workspaces(
+        5, 16, torch.device("cpu"), memory_saver_adapter=adapter
     )
-    assert slots8.shape == (8, 16)
-    assert lens8.shape == (8,)
+    assert slots5.shape == (5, 16)
+    assert lens5.shape == (5,)
     assert entered == ["workspace", "workspace"]
+    assert indexer._retired_decode_workspaces == []
+
+    for req_tokens in (6, 7, 8):
+        slots_n, lens_n = indexer._get_decode_workspaces(
+            req_tokens, 16, torch.device("cpu"), memory_saver_adapter=adapter
+        )
+        assert slots_n.shape == (req_tokens, 16)
+        assert slots_n.data_ptr() == slots5.data_ptr()
+        assert lens_n.data_ptr() == lens5.data_ptr()
+    assert entered == ["workspace", "workspace"]
+
+    # Once a buffer has been referenced by a captured CUDA graph, growing must
+    # retire it so graph replay pointers stay alive.
+    indexer._decode_workspace_captured = True
+    slots16, lens16 = indexer._get_decode_workspaces(
+        9, 16, torch.device("cpu"), memory_saver_adapter=adapter
+    )
+    assert slots16.shape == (9, 16)
+    assert lens16.shape == (9,)
+    assert indexer._decode_topk_workspace.shape == (16, 16)
+    assert entered == ["workspace", "workspace", "workspace"]
     assert len(indexer._retired_decode_workspaces) == 2
+    assert not indexer._decode_workspace_captured
 
 
 def test_dsa_validate_dense_context_uses_host_max_seq_len():
@@ -592,3 +615,32 @@ def test_hy4_kpool_sparse_selection_reserves_current_group_and_caps_at_index_top
     )
     assert int(lens_2056[0].item()) == 2048
     assert set(slots_2056[0].tolist()) == set(range(2044)) | set(range(2052, 2056))
+
+    # Increasing scores where the highest-scoring closed pools lie beyond pool 511
+    # (pools 512 and 513 at ctx=2060 -> hist_pools=514; pool 0 ranks lowest and drops).
+    inc_keys = torch.zeros((num_pools, 128), dtype=torch.float32)
+    inc_keys[:, 0] = torch.linspace(0.1, 10.0, steps=num_pools)
+    hy4_quantize_and_store_index_k(
+        inc_keys,
+        torch.arange(num_pools, dtype=torch.int64),
+        values_view,
+        scales_view,
+    )
+    slots_inc, lens_inc = hy4_expand_511_plus_current(
+        q,
+        pooled_k_cache,
+        weights,
+        None,
+        torch.tensor([2060], dtype=torch.int32),
+        torch.tensor([0], dtype=torch.int32),
+        index_table,
+        kv_table,
+        pool_size=pool_size,
+        page_size=index_page_size,
+        kv_page_size=kv_page_size,
+        group_topk=group_topk,
+    )
+    assert int(lens_inc[0].item()) == 2048
+    # Pools 0..2 drop (lowest 3 of 0..513); pools 3..513 (raw slots 12..2055) plus
+    # current group 514 (raw slots 2056..2059) are all recalled -> 12..2059.
+    assert set(slots_inc[0].tolist()) == set(range(12, 2060))

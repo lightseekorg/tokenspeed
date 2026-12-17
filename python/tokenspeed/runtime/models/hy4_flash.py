@@ -111,6 +111,7 @@ from tokenspeed.runtime.models.hy4_flash_vision import HYV4FlashVisionTower
 from tokenspeed.runtime.multimodal.embedder import EncoderSpec, VisionEmbedder
 from tokenspeed.runtime.multimodal.inputs import Modality
 from tokenspeed.runtime.utils import add_prefix
+from tokenspeed.runtime.utils.env import global_server_args_dict
 
 logger = logging.getLogger(__name__)
 
@@ -325,6 +326,7 @@ class HYV4FlashCompressedIndexer(nn.Module):
         # Reusable decode top-k workspaces for CUDA Graph capture stability.
         self._decode_topk_workspace: torch.Tensor | None = None
         self._decode_topk_lens_workspace: torch.Tensor | None = None
+        self._decode_workspace_captured: bool = False
         self._retired_decode_workspaces: list[torch.Tensor] = []
 
     def _rotate_trailing(
@@ -395,27 +397,32 @@ class HYV4FlashCompressedIndexer(nn.Module):
             or slots_buf.shape[0] < num_tokens
             or slots_buf.shape[1] != width
         ):
-            # A captured CUDA graph may still reference the old buffer; keep it
-            # alive so growing never frees memory a captured graph replays into.
-            if slots_buf is not None:
-                self._retired_decode_workspaces.append(slots_buf)
-            if lens_buf is not None:
-                self._retired_decode_workspaces.append(lens_buf)
+            # Retain replaced buffers only when a captured CUDA graph recorded
+            # their device pointers; pure eager growth releases prior buffers.
+            if getattr(self, "_decode_workspace_captured", False):
+                if slots_buf is not None:
+                    self._retired_decode_workspaces.append(slots_buf)
+                if lens_buf is not None:
+                    self._retired_decode_workspaces.append(lens_buf)
+            capacity = 1 << max(num_tokens - 1, 0).bit_length()
             if memory_saver_adapter is not None:
                 with memory_saver_adapter.named_region("workspace"):
                     slots_buf = torch.full(
-                        (num_tokens, width), -1, dtype=torch.int32, device=device
+                        (capacity, width), -1, dtype=torch.int32, device=device
                     )
                     lens_buf = torch.zeros(
-                        (num_tokens,), dtype=torch.int32, device=device
+                        (capacity,), dtype=torch.int32, device=device
                     )
             else:
                 slots_buf = torch.full(
-                    (num_tokens, width), -1, dtype=torch.int32, device=device
+                    (capacity, width), -1, dtype=torch.int32, device=device
                 )
-                lens_buf = torch.zeros((num_tokens,), dtype=torch.int32, device=device)
+                lens_buf = torch.zeros((capacity,), dtype=torch.int32, device=device)
             self._decode_topk_workspace = slots_buf
             self._decode_topk_lens_workspace = lens_buf
+            self._decode_workspace_captured = False
+        if slots_buf.is_cuda and torch.cuda.is_current_stream_capturing():
+            self._decode_workspace_captured = True
         return slots_buf[:num_tokens], lens_buf[:num_tokens]
 
     def write_prefill_cache(
@@ -660,6 +667,10 @@ class HYV4FlashCompressedIndexer(nn.Module):
         pool = ctx.token_to_kv_pool
         index_cache = pool.get_index_k_buffer(self.layer_id)
 
+        max_logits_mb = int(
+            global_server_args_dict.get("deepseek_v4_indexer_prefill_max_logits_mb")
+            or 512
+        )
         selected_slots, selected_lens = hy4_kpool_prefill_topk(
             query.to(torch.bfloat16).contiguous(),
             index_cache,
@@ -677,6 +688,7 @@ class HYV4FlashCompressedIndexer(nn.Module):
             row_starts=shared_plan.row_starts,
             max_seq_len=max_seq_len,
             apply_relu=True,
+            max_logits_bytes=max(1, max_logits_mb) * 1024 * 1024,
         )
         return (
             selected_slots,
