@@ -3955,29 +3955,61 @@ fn health_setup() -> Setup {
 
 #[test]
 fn read_ahead_stop_never_reopens_serving_on_the_owner() {
-    let health: Vec<_> = (0..2)
-        .map(|_| Arc::new(Health::new(Duration::from_secs(5), Instant::now())))
-        .collect();
-    // At depth zero the first commit reads the second (closing) input.
-    // Both ranks must finish that round and agree to stop in the next.
-    let ranks = run_scripted(
-        Layout::Tp(2),
-        0,
-        Tiers::DeviceOnly,
-        Setup {
-            health: health.clone(),
-            ..Setup::default()
-        },
-        vec![vec![vec![add("closing", 1, 32, 4)], vec![]]],
-        no_reaction,
-    );
-    for (rank, member) in ranks.iter().zip(&health) {
-        assert!(rank.outcome.is_ok(), "{:?}", rank.outcome);
-        assert!(rank.forwards > 0);
-        let state = member.snapshot();
-        assert_eq!(state.lifecycle, HealthLifecycle::Maintenance);
-        // A transient return to Serving would advance the epoch twice more.
-        assert_eq!(state.epoch, 2, "expected one start and one shutdown");
+    for depth in 0..=2 {
+        let health: Vec<_> = (0..2)
+            .map(|_| Arc::new(Health::new(Duration::from_secs(5), Instant::now())))
+            .collect();
+        // Fill the pipeline with distinct prompts. The first commit reads the
+        // closing input while another `depth` forwards remain in flight.
+        let mut script: Script = (0..=depth)
+            .map(|i| vec![add(&format!("closing-{i}"), 1 + 100 * i as i32, 32, 5)])
+            .collect();
+        script.push(Vec::new());
+        let completion = Gate::closed();
+        let mut closing_epoch = None;
+        let ranks = run_scripted_live(
+            Layout::Tp(2),
+            depth,
+            Tiers::DeviceOnly,
+            Setup {
+                health: health.clone(),
+                completion_gate: Some(completion.clone()),
+                ..Setup::default()
+            },
+            vec![script],
+            no_reaction,
+            LiveRun {
+                inputs: Vec::new(),
+                drive: |_: &[LiveObservation], _: &AtomicBool| {
+                    let _release = ReleaseStoreGate(completion.clone());
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while !completion.entered.load(Ordering::Acquire) {
+                        assert!(Instant::now() < deadline, "no commit at depth {depth}");
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    let owner = health[0].snapshot();
+                    assert_eq!(
+                        owner.lifecycle,
+                        HealthLifecycle::Maintenance,
+                        "depth {depth}"
+                    );
+                    closing_epoch = Some(owner.epoch);
+                },
+            },
+        );
+        for (rank, member) in ranks.iter().zip(&health) {
+            assert!(rank.outcome.is_ok(), "depth {depth}: {:?}", rank.outcome);
+            assert!(rank.forwards > depth, "depth {depth}");
+            let state = member.snapshot();
+            assert_eq!(
+                state.lifecycle,
+                HealthLifecycle::Maintenance,
+                "depth {depth}"
+            );
+            // Reopening and stopping again would leave the same lifecycle
+            // but advance the epoch twice more.
+            assert_eq!(Some(state.epoch), closing_epoch, "depth {depth}");
+        }
     }
 }
 
