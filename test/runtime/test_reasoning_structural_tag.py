@@ -383,15 +383,30 @@ def test_hy4_reasoning_parser_prefers_suffixed_markers_deterministically(tmp_pat
         "</think>",
     )
 
-    # Inline Jinja templates work directly, while missing file paths fail explicitly
-    # instead of silently falling back to checkpoint markers.
-    assert reasoning_block_markers(
-        "hy4", tok, chat_template="{{ '<|assistant|><think>\\n' }}"
-    ) == ("<think>", "</think>")
+    # Inline Jinja templates (including >4096-byte strings that exceed Linux PATH_MAX
+    # / NAME_MAX if passed to stat()) work directly without OSError(ENAMETOOLONG),
+    # while missing file paths fail explicitly instead of silently falling back.
+    long_inline = "{# " + ("x" * 5000) + " #}{{ '<|assistant|><think>\\n' }}"
+    assert reasoning_block_markers("hy4", tok, chat_template=long_inline) == (
+        "<think>",
+        "</think>",
+    )
     with pytest.raises(FileNotFoundError, match="Chat template file not found"):
         reasoning_block_markers(
             "hy4", tok, chat_template=str(tmp_path / "missing_on_replica.jinja")
         )
+
+    # Explicit overrides naming markers absent from the checkpoint vocabulary still
+    # resolve to those template markers so engine and gateway stay aligned.
+    suffixed_only_tok = _BlockTokenizer("<think:opensource>", "</think:opensource>")
+    assert reasoning_block_markers(
+        "hy_v4", suffixed_only_tok, chat_template=str(override_file)
+    ) == ("<think>", "</think>")
+    assert reasoning_block_markers(
+        "hy_v4",
+        suffixed_only_tok,
+        chat_template="{{ '<|assistant|><think:6124c78e>\\n' }}",
+    ) == ("<think:6124c78e>", "</think:6124c78e>")
 
     # JSON overrides extract only the string or ``chat_template`` field as SMG does,
     # ignoring unrelated keys such as ``added_tokens_decoder`` bare markers.

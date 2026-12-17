@@ -135,15 +135,15 @@ def resolve_chat_template_text(chat_template: str | None) -> str | None:
     """
     if not chat_template:
         return None
-    path = Path(chat_template)
-    if path.exists():
-        raw = path.read_text(encoding="utf-8")
-        if path.suffix.lower() == ".json":
-            return _decode_json_chat_template(raw, chat_template)
-        return raw
     if _is_inline_chat_template(chat_template):
         return chat_template
-    raise FileNotFoundError(f"Chat template file not found: {chat_template}")
+    path = Path(chat_template)
+    if not path.exists():
+        raise FileNotFoundError(f"Chat template file not found: {chat_template}")
+    raw = path.read_text(encoding="utf-8")
+    if path.suffix.lower() == ".json":
+        return _decode_json_chat_template(raw, chat_template)
+    return raw
 
 
 def _match_hy4_template_markers(
@@ -214,11 +214,15 @@ def hy4_think_markers_from_vocab(
                     suffixed.append((token, closer))
                 else:
                     has_bare = True
-    if suffixed:
-        if override_template is not None:
+    if override_template is not None:
+        if suffixed or has_bare:
             matched = _match_hy4_template_markers(override_template, suffixed, has_bare)
             if matched is not None:
                 return matched
+        unambiguous_override = hy4_template_think_markers(override_template)
+        if unambiguous_override is not None:
+            return unambiguous_override
+    if suffixed:
         if default_template is not None:
             matched = _match_hy4_template_markers(default_template, suffixed, has_bare)
             if matched is not None:

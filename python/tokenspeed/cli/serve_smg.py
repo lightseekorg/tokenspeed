@@ -545,9 +545,28 @@ def _hy4_template_tool_suffix(template: str) -> str | None:
     return None
 
 
-def _load_checkpoint_vocab_and_template(
+def _extract_config_chat_template(config: dict) -> str | None:
+    cfg_tpl = config.get("chat_template")
+    if isinstance(cfg_tpl, str) and cfg_tpl:
+        return cfg_tpl
+    if isinstance(cfg_tpl, list):
+        selected: str | None = None
+        for entry in cfg_tpl:
+            if (
+                isinstance(entry, dict)
+                and isinstance(entry.get("template"), str)
+                and entry["template"]
+            ):
+                selected = entry["template"]
+                if entry.get("name") == "default":
+                    return selected
+        return selected
+    return None
+
+
+def _load_checkpoint_vocab_and_templates(
     tokenizer_dir: str,
-) -> tuple[set[str], str | None]:
+) -> tuple[set[str], str | None, str | None]:
     vocab: set[str] = set()
     tok_json_path = Path(tokenizer_dir) / "tokenizer.json"
     if tok_json_path.is_file():
@@ -574,92 +593,84 @@ def _load_checkpoint_vocab_and_template(
             if isinstance(item, dict) and isinstance(item.get("content"), str):
                 vocab.add(item["content"])
 
-    default_template: str | None = None
+    # Match SMG's tokenizer template precedence:
+    # 1. chat_template.jinja
+    # 2. tokenizer_config.json["chat_template"]
+    # 3. chat_template.json (legacy processor template fallback)
+    tokenizer_template: str | None = None
+    primary_from_json = False
     jinja_path = Path(tokenizer_dir) / "chat_template.jinja"
     json_tpl_path = Path(tokenizer_dir) / "chat_template.json"
     if jinja_path.is_file():
         with contextlib.suppress(OSError):
-            default_template = jinja_path.read_text(encoding="utf-8")
-    elif json_tpl_path.is_file():
+            content = jinja_path.read_text(encoding="utf-8")
+            if content:
+                tokenizer_template = content
+    if not tokenizer_template:
+        tokenizer_template = _extract_config_chat_template(tok_cfg)
+
+    legacy_json_template: str | None = None
+    if json_tpl_path.is_file():
         with contextlib.suppress(OSError, ValueError):
-            default_template = resolve_chat_template_text(str(json_tpl_path))
-    if not default_template:
-        cfg_tpl = tok_cfg.get("chat_template")
-        if isinstance(cfg_tpl, str) and cfg_tpl:
-            default_template = cfg_tpl
-        elif isinstance(cfg_tpl, list):
-            for entry in cfg_tpl:
-                if isinstance(entry, dict) and isinstance(entry.get("template"), str):
-                    default_template = entry["template"]
-                    if entry.get("name") == "default":
-                        break
+            legacy_json_template = resolve_chat_template_text(str(json_tpl_path))
+    if not tokenizer_template and legacy_json_template:
+        tokenizer_template = legacy_json_template
+        primary_from_json = True
 
-    return vocab, default_template
+    # SMG can render tool-free requests through the legacy processor template
+    # when both a tokenizer template and a processor template exist.
+    processor_template: str | None = None
+    if not primary_from_json and legacy_json_template:
+        processor_template = legacy_json_template
+    else:
+        proc_cfg = _load_model_config(tokenizer_dir, "processor_config.json")
+        processor_template = _extract_config_chat_template(proc_cfg)
+    if processor_template == tokenizer_template:
+        processor_template = None
+
+    return vocab, tokenizer_template, processor_template
 
 
-def _resolve_hy4_gateway_markers(
-    gateway_args: list[str],
+def _markers_for_hy4_template(
+    vocab: set[str],
+    template: str | None,
+    *,
+    is_override: bool = False,
+    default_template: str | None = None,
 ) -> tuple[tuple[str, str] | None, str | None]:
-    chat_template = _get_from_args(gateway_args, "--chat-template")
-    override_text: str | None = None
-    if chat_template is not None:
-        try:
-            override_text = resolve_chat_template_text(chat_template)
-        except (OSError, ValueError) as exc:
-            raise ServeConfigError(str(exc)) from exc
-
-    tokenizer_dir = _resolve_tokenizer_dir(_template_tokenizer(gateway_args))
-    vocab: set[str] = set()
-    default_template: str | None = None
-    if tokenizer_dir is not None:
-        vocab, default_template = _load_checkpoint_vocab_and_template(tokenizer_dir)
-
     think_markers: tuple[str, str] | None = None
-    if override_text is not None:
-        tpl_markers = hy4_template_think_markers(override_text)
+    if is_override:
         if vocab:
             think_markers = hy4_think_markers_from_vocab(
                 vocab,
-                override_template=override_text,
+                override_template=template,
                 default_template=default_template,
             )
-            if tpl_markers == ("<think>", "</think>"):
-                think_markers = tpl_markers
-        else:
-            think_markers = tpl_markers
+        elif template is not None:
+            think_markers = hy4_template_think_markers(template)
     elif vocab:
-        think_markers = hy4_think_markers_from_vocab(
-            vocab, default_template=default_template
-        )
-    elif default_template is not None:
-        think_markers = hy4_template_think_markers(default_template)
+        think_markers = hy4_think_markers_from_vocab(vocab, default_template=template)
+    elif template is not None:
+        think_markers = hy4_template_think_markers(template)
 
-    active_template = override_text if override_text is not None else default_template
-    tool_suffix = (
-        _hy4_template_tool_suffix(active_template)
-        if active_template is not None
-        else None
-    )
+    tool_suffix = _hy4_template_tool_suffix(template) if template is not None else None
     if tool_suffix is None and vocab:
         if "<tool_calls:opensource>" in vocab or "<tool_call:opensource>" in vocab:
             tool_suffix = ":opensource"
         elif "<tool_calls>" in vocab:
             tool_suffix = ""
-
     return think_markers, tool_suffix
 
 
-def _resolve_hy4_gateway_reasoning_format(gateway_args: list[str]) -> str:
-    raw_reasoning = (_get_from_args(gateway_args, "--reasoning-parser") or "").lower()
-    raw_tool = (_get_from_args(gateway_args, "--tool-call-parser") or "").lower()
-    uses_hy4_reasoning = raw_reasoning in {"hy_v4", "hy4"}
-    uses_hy4_tool = raw_tool in {"hy_v4", "hy4"}
-    if not uses_hy4_reasoning and not uses_hy4_tool:
-        return "hy4"
-
-    think_markers, tool_suffix = _resolve_hy4_gateway_markers(gateway_args)
+def _hy4_format_for_markers(
+    think_markers: tuple[str, str] | None,
+    tool_suffix: str | None,
+    *,
+    uses_hy4_reasoning: bool,
+    uses_hy4_tool: bool,
+    raw_tool: str,
+) -> str:
     opensource_think = ("<think:opensource>", "</think:opensource>")
-
     if uses_hy4_tool:
         if (
             uses_hy4_reasoning
@@ -670,8 +681,9 @@ def _resolve_hy4_gateway_reasoning_format(gateway_args: list[str]) -> str:
                 "bundled SMG 'hy4' format recognizes only '<think:opensource>' / "
                 "'</think:opensource>' and ':opensource' tool markers, which does "
                 f"not match resolved markers (reasoning={think_markers!r}, "
-                f"tool_suffix={tool_suffix!r}); pass '--tool-call-parser plain' "
-                "for bare <think> reasoning without HY4 tool calls"
+                f"tool_suffix={tool_suffix!r}); use a ':opensource' chat template, "
+                "or pass '--tool-call-parser qwen3' when serving bare <think> "
+                "output without HY4 tool markers"
             )
         return "hy4"
 
@@ -679,14 +691,75 @@ def _resolve_hy4_gateway_reasoning_format(gateway_args: list[str]) -> str:
         return "hy4"
     if think_markers == ("<think>", "</think>"):
         mapped_tool = _SMG_PARSER_NAMES.get(raw_tool, raw_tool) if raw_tool else ""
-        if mapped_tool in {"", "plain", "qwen3"}:
+        if mapped_tool == "qwen3":
             return "qwen3"
         raise ServeConfigError(
-            "resolved bare '<think>' / '</think>' reasoning markers cannot be "
-            f"paired with --tool-call-parser {raw_tool!r} on the bundled gateway"
+            "resolved bare '<think>' / '</think>' HY4 reasoning markers require "
+            "'--tool-call-parser qwen3' so the bundled SMG gateway selects the "
+            f"qwen3 format table (got --tool-call-parser={raw_tool or None!r})"
         )
     raise ServeConfigError(
         f"bundled SMG gateway has no format matching HY4 reasoning markers {think_markers!r}"
+    )
+
+
+def _resolve_hy4_gateway_reasoning_format(gateway_args: list[str]) -> str:
+    raw_reasoning = (_get_from_args(gateway_args, "--reasoning-parser") or "").lower()
+    raw_tool = (_get_from_args(gateway_args, "--tool-call-parser") or "").lower()
+    uses_hy4_reasoning = raw_reasoning in {"hy_v4", "hy4"}
+    uses_hy4_tool = raw_tool in {"hy_v4", "hy4"}
+    if not uses_hy4_reasoning and not uses_hy4_tool:
+        return "hy4"
+
+    chat_template = _get_from_args(gateway_args, "--chat-template")
+    override_text: str | None = None
+    if chat_template is not None:
+        try:
+            override_text = resolve_chat_template_text(chat_template)
+        except (OSError, ValueError) as exc:
+            raise ServeConfigError(str(exc)) from exc
+
+    tokenizer_dir = _resolve_tokenizer_dir(_template_tokenizer(gateway_args))
+    vocab: set[str] = set()
+    tokenizer_template: str | None = None
+    processor_template: str | None = None
+    if tokenizer_dir is not None:
+        vocab, tokenizer_template, processor_template = (
+            _load_checkpoint_vocab_and_templates(tokenizer_dir)
+        )
+
+    if override_text is not None:
+        think_markers, tool_suffix = _markers_for_hy4_template(
+            vocab,
+            override_text,
+            is_override=True,
+            default_template=tokenizer_template,
+        )
+        return _hy4_format_for_markers(
+            think_markers,
+            tool_suffix,
+            uses_hy4_reasoning=uses_hy4_reasoning,
+            uses_hy4_tool=uses_hy4_tool,
+            raw_tool=raw_tool,
+        )
+
+    primary_think, primary_tool = _markers_for_hy4_template(vocab, tokenizer_template)
+    if processor_template is not None:
+        proc_think, _ = _markers_for_hy4_template(vocab, processor_template)
+        if uses_hy4_reasoning and proc_think != primary_think:
+            raise ServeConfigError(
+                "checkpoint tokenizer chat template and processor chat template "
+                f"resolve conflicting HY4 reasoning markers ({primary_think!r} vs "
+                f"{proc_think!r}); pass an explicit compatible '--chat-template' "
+                "override to select a single format"
+            )
+
+    return _hy4_format_for_markers(
+        primary_think,
+        primary_tool,
+        uses_hy4_reasoning=uses_hy4_reasoning,
+        uses_hy4_tool=uses_hy4_tool,
+        raw_tool=raw_tool,
     )
 
 

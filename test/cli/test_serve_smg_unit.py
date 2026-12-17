@@ -773,8 +773,10 @@ def test_hy4_gateway_format_aligns_with_resolved_markers_or_rejects_mismatch(tmp
         "hy4",
     ]
 
-    # Bare <think> override paired with HY4 tool-call parser cannot be parsed by SMG's
-    # bundled hy4 table and fails at startup with ServeConfigError.
+    # Bare <think> override paired with HY4 tool-call parser, plain tool-call parser,
+    # or omitted tool-call parser is rejected because SMG 1.18 selects a single
+    # Symphony table (names.tool overrides names.reasoning, and omitted tool falls
+    # back to Table::Hy4 for registered HY4 models).
     bare_override = tmp_path / "bare.jinja"
     bare_override.write_text("{{ '<|assistant|><think>\\n' }}", encoding="utf-8")
     _, gw_bare_hy4_tools = _args_with_default_model_parsers(
@@ -784,9 +786,32 @@ def test_hy4_gateway_format_aligns_with_resolved_markers_or_rejects_mismatch(tmp
     with pytest.raises(ServeConfigError, match="think:opensource"):
         _smg_parser_args(gw_bare_hy4_tools)
 
-    # When HY4 tool-call parsing is disabled (--tool-call-parser plain), bare <think>
-    # reasoning selects SMG's qwen3 format so gateway and engine markers match.
-    _, gw_bare_plain_tools = _args_with_default_model_parsers(
+    for incompatible_gw in (
+        [
+            "--model",
+            str(model_dir),
+            "--chat-template",
+            str(bare_override),
+            "--reasoning-parser",
+            "hy_v4",
+            "--tool-call-parser",
+            "plain",
+        ],
+        [
+            "--model",
+            str(model_dir),
+            "--chat-template",
+            str(bare_override),
+            "--reasoning-parser",
+            "hy_v4",
+        ],
+    ):
+        with pytest.raises(ServeConfigError, match="--tool-call-parser qwen3"):
+            _smg_parser_args(incompatible_gw)
+
+    # Explicit --tool-call-parser qwen3 selects Table::Qwen3 for both channels on the
+    # gateway while the engine uses bare <think> / </think> markers.
+    _, gw_bare_qwen3 = _args_with_default_model_parsers(
         ["--model", str(model_dir)],
         [
             "--model",
@@ -794,19 +819,120 @@ def test_hy4_gateway_format_aligns_with_resolved_markers_or_rejects_mismatch(tmp
             "--chat-template",
             str(bare_override),
             "--tool-call-parser",
-            "plain",
+            "qwen3",
         ],
     )
-    assert _smg_parser_args(gw_bare_plain_tools) == [
+    assert _smg_parser_args(gw_bare_qwen3) == [
         "--model",
         str(model_dir),
         "--chat-template",
         str(bare_override),
         "--tool-call-parser",
-        "plain",
+        "qwen3",
         "--reasoning-parser",
         "qwen3",
     ]
+
+    # Suffixed-only checkpoint vocabulary still honors explicit bare or custom-suffix
+    # template overrides consistently across gateway validation and engine grammar.
+    suffixed_only_dir = tmp_path / "Hy4-flash-suffixed-only"
+    suffixed_only_dir.mkdir()
+    (suffixed_only_dir / "config.json").write_text(
+        (model_dir / "config.json").read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    (suffixed_only_dir / "tokenizer.json").write_text(
+        json.dumps(
+            {
+                "added_tokens": [
+                    {"content": "<think:opensource>"},
+                    {"content": "</think:opensource>"},
+                    {"content": "<tool_calls:opensource>"},
+                    {"content": "</tool_calls:opensource>"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    _, gw_suffixed_bare_qwen3 = _args_with_default_model_parsers(
+        ["--model", str(suffixed_only_dir)],
+        [
+            "--model",
+            str(suffixed_only_dir),
+            "--chat-template",
+            str(bare_override),
+            "--tool-call-parser",
+            "qwen3",
+        ],
+    )
+    assert _smg_parser_args(gw_suffixed_bare_qwen3) == [
+        "--model",
+        str(suffixed_only_dir),
+        "--chat-template",
+        str(bare_override),
+        "--tool-call-parser",
+        "qwen3",
+        "--reasoning-parser",
+        "qwen3",
+    ]
+
+    custom_suffix_override = tmp_path / "custom_suffix.jinja"
+    custom_suffix_override.write_text(
+        "{{ '<|assistant|><think:6124c78e>\\n' }}", encoding="utf-8"
+    )
+    _, gw_custom_suffix = _args_with_default_model_parsers(
+        ["--model", str(suffixed_only_dir)],
+        [
+            "--model",
+            str(suffixed_only_dir),
+            "--chat-template",
+            str(custom_suffix_override),
+        ],
+    )
+    with pytest.raises(ServeConfigError, match="think:6124c78e"):
+        _smg_parser_args(gw_custom_suffix)
+
+    # Conflicting tokenizer_config.json vs legacy processor chat_template.json
+    # templates are rejected in either direction unless an explicit --chat-template
+    # override unifies them.
+    for tok_tpl, proc_tpl in (
+        ("{{ '<think:opensource>' }}", "{{ '<think>' }}"),
+        ("{{ '<think>' }}", "{{ '<think:opensource>' }}"),
+    ):
+        conflict_dir = tmp_path / f"conflict-{abs(hash((tok_tpl, proc_tpl)))}"
+        conflict_dir.mkdir()
+        (conflict_dir / "config.json").write_text(
+            (model_dir / "config.json").read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        (conflict_dir / "tokenizer.json").write_text(
+            (model_dir / "tokenizer.json").read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        (conflict_dir / "tokenizer_config.json").write_text(
+            json.dumps({"chat_template": tok_tpl}), encoding="utf-8"
+        )
+        (conflict_dir / "chat_template.json").write_text(
+            json.dumps({"chat_template": proc_tpl}), encoding="utf-8"
+        )
+        _, gw_conflict = _args_with_default_model_parsers(
+            ["--model", str(conflict_dir)], ["--model", str(conflict_dir)]
+        )
+        with pytest.raises(ServeConfigError, match="conflicting HY4 reasoning markers"):
+            _smg_parser_args(gw_conflict)
+
+        _, gw_unified = _args_with_default_model_parsers(
+            ["--model", str(conflict_dir)],
+            [
+                "--model",
+                str(conflict_dir),
+                "--chat-template",
+                str(json_override),
+            ],
+        )
+        assert _smg_parser_args(gw_unified)[-4:] == [
+            "--reasoning-parser",
+            "hy4",
+            "--tool-call-parser",
+            "hy4",
+        ]
 
     # Missing explicit --chat-template files fail at startup with ServeConfigError.
     _, gw_missing_tpl = _args_with_default_model_parsers(
