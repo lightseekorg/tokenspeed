@@ -1689,6 +1689,16 @@ softmax, and split reduction are shared across these inputs. Ordinary
 shared-memory stores and loads use compiler-inferred synchronization, including
 the selected-index and single-buffer KV handoffs.
 
+The shared layouts avoid bank conflicts in the 16x16 MFMA operand reads.
+Each probability row carries a 16-byte pad. Native FP8 copies pair query heads
+`h` and `h + 8`, and keys `c` and `c + 16` (the 128-key tile's order), in one
+1 KB copy chunk with a 32-byte pad after it, so a score read of 16 bytes of
+16 heads or keys hits distinct banks. The value product's transposed key
+reads stay two-way conflicted: a 16-byte pad would clear them but conflict
+the score reads. An XOR swizzle clears both but measured no faster, and its
+copies need either lane shuffles or a linear layout that the 64-bit-pointer
+copies of pools past 4 GB cannot take.
+
 ### gfx950 union-tile sparse MLA prefill
 
 `gluon_dsa_prefill_union_gfx950` (`dsa/union_prefill.py`) serves
