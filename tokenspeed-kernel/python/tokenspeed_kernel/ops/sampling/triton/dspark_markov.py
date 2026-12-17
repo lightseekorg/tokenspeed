@@ -35,6 +35,7 @@ from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.ops.sampling._dspark_markov import (
     DsparkMarkovSampleWorkspace,
     dspark_markov_sample_workspace,
+    dspark_markov_uses_cuda_mm,
 )
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import (
@@ -741,11 +742,7 @@ def triton_dspark_markov_softmax(
             COPY_K=_COPY_K,
         )
 
-    if (
-        embedding.dtype in (torch.bfloat16, torch.float16)
-        and embedding.is_cuda
-        and torch.version.hip is None
-    ):
+    if dspark_markov_uses_cuda_mm(embedding.device, embedding.dtype):
         torch.mm(
             workspace.markov_embed[:rows],
             projection[:vocab_size].T,
