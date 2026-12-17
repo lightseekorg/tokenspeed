@@ -466,7 +466,10 @@ def test_dense_k31_c48_rolled_k_keeps_the_bits(monkeypatch, m, n, k):
 @pytest.mark.parametrize(
     "m,n,expected",
     [
-        (320, 6288, False),
+        (288, 6288, True),
+        (289, 6288, True),
+        (308, 6288, True),
+        (320, 6288, True),
         (321, 6288, True),
         (511, 6288, True),
         (512, 3808, False),

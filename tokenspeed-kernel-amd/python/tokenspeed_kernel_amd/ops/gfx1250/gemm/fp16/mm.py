@@ -1777,11 +1777,11 @@ def _launch_dense_mid_m(
         # A column strip's row tiles then share its B reads in one L2.
         num_xcds=_LARGEM_NUM_XCDS,
         partitioned=partitioned,
-        # These KDA tiles share the packed input's 128 x 128 projection.
-        # Loop over the 56 K tiles to keep the instruction footprint small.
+        # Reuse the 64 x 128 loop from the C48 verification batch before
+        # switching to the packed input's 128 x 128 loop at 321 rows.
         rolled_k=_dense_rolled_k(m, k, n)
         or (
-            321 <= m < _LARGEM_MIN_M and (n, k) == (6288, 7168) and split_k in (None, 1)
+            289 <= m < _LARGEM_MIN_M and (n, k) == (6288, 7168) and split_k in (None, 1)
         ),
         tile_launch=tile_launch,
     )
