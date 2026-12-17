@@ -202,6 +202,7 @@ def test_hy4_decode_workspace_retires_and_uses_memory_saver_region():
     indexer = HYV4FlashCompressedIndexer.__new__(HYV4FlashCompressedIndexer)
     indexer._decode_topk_workspace = None
     indexer._decode_topk_lens_workspace = None
+    indexer._decode_workspace_captured = False
     indexer._retired_decode_workspaces = []
 
     adapter = _RecorderAdapter()
@@ -760,7 +761,11 @@ def test_hy4_dsa_backend_skips_live_seq_len_sync_when_gvr_active(monkeypatch):
     assert kpool_ops.kpool_decode_uses_gvr_topk(512) is True
     assert kpool_ops.kpool_decode_uses_gvr_topk(510) is False
 
-    monkeypatch.setattr(DSABackend, "__init__", lambda self, *a, **kw: None)
+    monkeypatch.setattr(
+        DSABackend,
+        "__init__",
+        lambda self, *a, **kw: setattr(self, "kernel_solution", None),
+    )
     monkeypatch.setattr(
         DSABackend, "init_forward_metadata", lambda self, *a, **kw: None
     )

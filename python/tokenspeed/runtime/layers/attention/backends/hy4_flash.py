@@ -170,7 +170,7 @@ class Hy4FlashDSABackend(DSABackend):
         # Hy4FlashRecipe packs latent KV and index-K into one strided plane; use
         # Triton sparse DSA on both Hopper and Blackwell while keeping dense
         # prefill leaf selection separate in ``_make_dense_leaf``.
-        if getattr(self, "kernel_solution", None) is None:
+        if self.kernel_solution is None:
             self.kernel_solution = "triton"
         # Keep decode CUDA graphs enabled while running dynamic 4:1 prefill pooling eagerly.
         self.cuda_graph_support = CudaGraphSupport(prefill_graph=False)

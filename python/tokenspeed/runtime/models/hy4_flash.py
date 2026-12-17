@@ -383,7 +383,7 @@ class HYV4FlashCompressedIndexer(nn.Module):
         ):
             # Retain replaced buffers only when a captured CUDA graph recorded
             # their device pointers; pure eager growth releases prior buffers.
-            if getattr(self, "_decode_workspace_captured", False):
+            if self._decode_workspace_captured:
                 if slots_buf is not None:
                     self._retired_decode_workspaces.append(slots_buf)
                 if lens_buf is not None:
