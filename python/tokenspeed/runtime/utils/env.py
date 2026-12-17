@@ -330,7 +330,8 @@ class Envs:
     # PLE embedding lookup
     TOKENSPEED_PLE_HOST_CACHE_SLOTS = EnvInt(524288)
 
-    # Model download
+    # Model loading
+    TOKENSPEED_PREFETCH_RUN_DIR = EnvStr(None)
     TOKENSPEED_USE_MODELSCOPE = EnvBool(False)
 
     # Test and debug
