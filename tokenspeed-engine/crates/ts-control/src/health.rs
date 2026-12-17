@@ -360,16 +360,23 @@ impl Health {
         healthy
     }
 
-    /// Avoid scanning scheduler and output queues on rounds with no caller.
-    pub(crate) fn has_pending_probe(&self) -> bool {
-        self.state()
-            .check
-            .as_ref()
-            .is_some_and(|check| !check.claimed)
+    /// A proposal rides the input relay without reserving scheduler resources.
+    pub(crate) fn pending_probe(&self) -> Option<ProbeIntent> {
+        let state = self.state();
+        let check = state.check.as_ref()?;
+        (!check.claimed && state.snapshot.no_progress_since.is_none()).then_some(check.intent)
     }
 
     /// Claims resources only while the replica is serving and locally idle.
     pub fn claim_probe(&self) -> Option<ProbeIntent> {
+        self.claim_probe_if(None)
+    }
+
+    /// A delayed relay must never claim a replacement check.
+    pub(crate) fn claim_probe_if(
+        &self,
+        expected: Option<(u64, HealthEpoch)>,
+    ) -> Option<ProbeIntent> {
         let mut state = self.state();
         let now = Instant::now();
         self.observe_deadlines(&mut state, now);
@@ -380,7 +387,10 @@ impl Health {
             return None;
         }
         let check = state.check.as_mut()?;
-        if check.claimed || check.result.borrow().is_some() {
+        if check.claimed
+            || check.result.borrow().is_some()
+            || expected.is_some_and(|key| key != (check.intent.id, check.intent.epoch))
+        {
             return None;
         }
         check.claimed = true;
@@ -1362,6 +1372,26 @@ mod tests {
             std::task::Poll::Ready(())
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn a_delayed_proposal_cannot_claim_a_replacement_probe() {
+        let health = active_health(Duration::from_secs(1));
+        let mut first = Box::pin(health.check_forward());
+        poll_pending(first.as_mut()).await;
+        let old = health.pending_probe().unwrap();
+        health.begin_maintenance();
+        assert!(!first.await);
+        health.mark_serving(Instant::now());
+        let mut second = Box::pin(health.check_forward());
+        poll_pending(second.as_mut()).await;
+        let new = health.pending_probe().unwrap();
+        assert!(health.claim_probe_if(Some((old.id, old.epoch))).is_none());
+        assert!(health.claim_probe_if(Some((old.id, new.epoch))).is_none());
+        assert!(health.claim_probe_if(Some((new.id, old.epoch))).is_none());
+        assert_eq!(health.claim_probe_if(Some((new.id, new.epoch))), Some(new));
+        health.retire_probe(new, true);
+        assert!(second.await);
     }
 
     #[tokio::test(flavor = "current_thread")]

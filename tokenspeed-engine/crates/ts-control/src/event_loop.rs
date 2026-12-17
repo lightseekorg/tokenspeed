@@ -1578,7 +1578,6 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         released: &mut Vec<String>,
     ) -> Result<bool, LoopError> {
         let mut busy = !inputs.messages.is_empty() || !inputs.decisions.is_empty();
-        self.observe_health_admissions(&inputs.messages);
         self.admit(inputs.messages, inputs.claims, outputs, released)?;
         self.apply_pause_transitions(outputs, released)?;
         busy |= self.promote_embeddings(inputs.decisions, outputs, released)?;
@@ -3002,6 +3001,11 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 released.extend(failed.released);
             }
             return Ok(());
+        }
+        // Plain work becomes runnable on successful submission. PD may
+        // still be waiting for its peer, so use the plan and round feedback.
+        if self.outputs.role() == crate::output::Role::Plain && !self.startup_origin {
+            self.observe_business_work();
         }
         // EPD: a received request's rows are rebuilt from the replica's
         // shards on the forward thread, in item order, before its first
@@ -4550,9 +4554,11 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             self.stopping = true;
             self.begin_health_maintenance();
         }
-        let arrivals = self.observe_health_admissions(&messages);
         let mut inputs = self.local_inputs(stop, messages);
-        inputs.health = self.prepare_health_command(arrivals);
+        inputs.health = self
+            .forward_health
+            .as_mut()
+            .and_then(ForwardHealth::command);
         inputs
     }
 
@@ -5216,7 +5222,10 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             };
             if let Some(estimator) = &mut self.prefill_estimator {
                 let completed_at = Instant::now();
-                if let Some(timing) = prefill.filter(|timing| timing.uncontended) {
+                // Repeated idle probes must not train the gateway's workload estimate.
+                if let Some(timing) =
+                    prefill.filter(|timing| timing.uncontended && !evidence.has_probe_rows())
+                {
                     estimator.observe(
                         timing.features,
                         completed_at.duration_since(
@@ -5657,7 +5666,6 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             admission.spec.admission_id = admission.state.admission;
         }
         // The data plane learns a request before the scheduler can plan it.
-        self.observe_business_work();
         self.data_plane.admit(&admissions)?;
         let mut submissions = Vec::with_capacity(admissions.len());
         for (admission, room_lease) in admissions.into_iter().zip(room_leases) {

@@ -21,6 +21,7 @@
 //! Health integration at the existing round, dispatch and commit boundaries.
 //! Keep device work and replica collectives on the scheduling thread.
 use super::*;
+use crate::forward_health::Probe;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum LivenessVote {
@@ -82,6 +83,10 @@ impl ForwardEvidence {
             self.probes.push((self.admissions.len(), origin));
         }
         self.admissions.push(admission);
+    }
+
+    pub(super) fn has_probe_rows(&self) -> bool {
+        !self.probes.is_empty()
     }
 
     pub(super) fn mark_planned(
@@ -242,6 +247,10 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         let Some(command) = command else {
             return Ok(None);
         };
+        let owner = self.owns_frontend();
+        let busy = owner
+            && matches!(command, HealthCommand::Start { .. })
+            && self.business_work(None, &[]);
         let Some(health) = self.forward_health.as_mut() else {
             return Err(LoopError::Control(
                 "replica health configuration differs across ranks".to_owned(),
@@ -275,9 +284,11 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 Ok(Some(rid))
             }
             HealthCommand::Start { id, epoch } => {
-                health.begin(id, epoch);
+                let mut proceed = !owner || (!busy && health.claim(id, epoch));
+                let probe = Probe::new(id, epoch);
                 let snapshot = health.health.snapshot();
-                let available = snapshot.lifecycle == HealthLifecycle::Serving
+                let available = proceed
+                    && snapshot.lifecycle == HealthLifecycle::Serving
                     && snapshot.epoch == epoch
                     && !self.startup_origin
                     && !self.stopping
@@ -286,7 +297,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                     && !self.controls.releasing_or_released()
                     && !self.collective_resume_pending;
                 let admission = available
-                    .then(|| health.admission(&self.config.limits, self.outputs.role()))
+                    .then(|| {
+                        ForwardHealth::admission(&probe, &self.config.limits, self.outputs.role())
+                    })
                     .flatten();
                 // Agree before any member acquires a row. Otherwise a rejecting
                 // follower would skip the next start-permission collective.
@@ -295,13 +308,22 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                         && self.scheduler.request_token_size(&a.rid) < 0
                 });
                 let replica = &self.ranks.replica;
-                let accepted = replica.size() == 1
-                    || self.ranks.mesh.all_reduce(
+                // A busy owner or stale proposal defers the check everywhere.
+                // A rejected admission instead fails the claimed check everywhere.
+                let mut accepted = admission.is_some();
+                if replica.size() > 1 {
+                    let votes = self.ranks.mesh.all_reduce(
                         replica,
-                        &[i64::from(admission.is_some())],
+                        &[i64::from(proceed), i64::from(accepted)],
                         Reduce::Min,
-                    )?[0]
-                        != 0;
+                    )?;
+                    proceed = votes[0] != 0;
+                    accepted = votes[1] != 0;
+                }
+                if !proceed {
+                    return Ok(None);
+                }
+                health.begin(probe);
                 let Some(mut admission) = admission.filter(|_| accepted) else {
                     health.reject_admission();
                     return Ok(None);
@@ -445,36 +467,6 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             crate::output::Role::Decode => unreachable!("D liveness has no request rows"),
         };
         Some((ready, probe.failed || !completed))
-    }
-
-    pub(super) fn observe_health_admissions(&self, requests: &[EngineRequest]) -> bool {
-        let arrivals = requests
-            .iter()
-            .any(|request| matches!(request, EngineRequest::Add(_)));
-        // A D arrival can still be waiting on remote KV. Register starts the
-        // business clock before device admission, and a local batch always
-        // wins over the zero-row vote when the scheduler plans this round.
-        if arrivals && self.outputs.role() != crate::output::Role::Decode {
-            self.observe_business_work();
-            return true;
-        }
-        false
-    }
-
-    pub(super) fn prepare_health_command(&mut self, arrivals: bool) -> Option<HealthCommand> {
-        if !self.owns_frontend() {
-            return None;
-        }
-        let health = self.forward_health.as_ref()?;
-        if health.is_idle() && !health.health.has_pending_probe() {
-            return None;
-        }
-        // For D, claim_probe already checks the last round's local work
-        // clock. Rescanning here would include newly bootstrapped rows.
-        let busy = health.is_idle()
-            && self.outputs.role() != crate::output::Role::Decode
-            && (arrivals || self.business_work(None, &[]));
-        self.forward_health.as_mut()?.command(busy)
     }
 
     pub(super) fn finish_health_round(
@@ -655,10 +647,12 @@ mod tests {
         let mut evidence = ForwardEvidence::default();
         let probe = RequestOrigin::Probe { id: 7, epoch: 3 };
         evidence.push(4, RequestOrigin::Startup);
+        assert!(!evidence.has_probe_rows());
         evidence.push(5, probe);
         assert!(!evidence.has_business);
         evidence.push(6, RequestOrigin::Business);
         assert!(evidence.has_business);
+        assert!(evidence.has_probe_rows());
         assert_eq!(evidence.admissions, [4, 5, 6]);
         assert_eq!(evidence.probes, [(1, probe)]);
     }

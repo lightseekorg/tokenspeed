@@ -2281,9 +2281,16 @@ The frontend I/O runtime handles check_health and typed CheckHealth
 asynchronously, so a blocked scheduling loop cannot block the deadline or
 business input reception. Concurrent callers share one probe and the first
 caller's original deadline. Timeout answers failure but retains ownership
-of claimed work. Start and cancel commands ride the replica relay; only
-the owner reads its monotonic deadline. Every member participates in the
-normal DP/TP/PP planning sequence. Before an unstarted probe is planned,
+of claimed work. The replica relay carries probe proposals and cancellations.
+Only the owner reads its monotonic deadline. For P and combined engines,
+the owner checks for runnable work after admitting that round's inputs.
+If business wins, the check stays pending under its original deadline.
+Otherwise the owner claims the same check ID and serving generation.
+The existing admission vote distributes this decision to every rank.
+Rejected and duplicate requests cannot postpone the probe.
+
+Every member participates in the normal DP/TP/PP planning sequence.
+Before an unstarted probe is planned,
 all replica members reach a readiness barrier and the owner authorizes
 that round against its original deadline.
 
@@ -2463,6 +2470,7 @@ when decoding reports from older engines. New engines report zero when idle.
 Each prefill replica's frontend owner estimates remaining work in dispatched
 forwards separately from waiting tokens. It learns from completed forwards
 that started with an empty queue, using input length and context length.
+Batches containing internal health probes are excluded from calibration.
 The transport samples `estimated_running_prefill_tokens` and
 `estimated_prefill_token_rate` when encoding an existing report. The gateway
 can then account for progress between reports. Both fields are zero when

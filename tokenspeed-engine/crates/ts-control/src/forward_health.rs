@@ -39,9 +39,18 @@ use crate::{
 /// Private replica control metadata; never decoded from frontend frames.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Command {
-    Start { id: u64, epoch: HealthEpoch },
-    Cancel { id: u64 },
-    Liveness { id: u64, epoch: HealthEpoch },
+    /// Compute candidate. The owner claims it only after processing these inputs.
+    Start {
+        id: u64,
+        epoch: HealthEpoch,
+    },
+    Cancel {
+        id: u64,
+    },
+    Liveness {
+        id: u64,
+        epoch: HealthEpoch,
+    },
 }
 
 pub(crate) fn encode(command: Option<Command>) -> Vec<u8> {
@@ -119,6 +128,26 @@ pub(crate) struct ForwardHealth {
     role: Role,
 }
 
+impl Probe {
+    pub fn new(id: u64, epoch: HealthEpoch) -> Self {
+        Self {
+            id,
+            epoch,
+            // This is a routing key only. Provenance is the explicit admission field.
+            rid: format!("__ts_local_health_{}_{}", epoch, id),
+            admission: 0,
+            failed: false,
+            cancelled: false,
+            started: false,
+            prefill_completed: false,
+            decode_completed: false,
+            retirement: None,
+            released: false,
+            compute_observed: false,
+        }
+    }
+}
+
 impl ForwardHealth {
     pub fn is_idle(&self) -> bool {
         self.active.is_none() && self.liveness.is_none()
@@ -175,7 +204,7 @@ impl ForwardHealth {
     }
 
     /// Called only by the frontend owner, before the replica's normal relay.
-    pub fn command(&mut self, business_in_flight: bool) -> Option<Command> {
+    pub fn command(&mut self) -> Option<Command> {
         if let Some((id, cancelled)) = self
             .active
             .as_ref()
@@ -195,17 +224,22 @@ impl ForwardHealth {
             }
             return None;
         }
-        if business_in_flight {
-            return None;
-        }
-        let intent = self.health.claim_probe()?;
-        self.intent = Some(intent);
-        let ProbeIntent { id, epoch, .. } = intent;
-        Some(if self.role == Role::Decode {
-            Command::Liveness { id, epoch }
+        let ProbeIntent { id, epoch, .. } = self.health.pending_probe()?;
+        if self.role == Role::Decode {
+            // D needs no scheduler row. Its idle vote already yields to local work.
+            self.claim(id, epoch)
+                .then_some(Command::Liveness { id, epoch })
         } else {
-            Command::Start { id, epoch }
-        })
+            // The relay precedes input validation. Only propose a compute
+            // probe until this round's local work is known.
+            Some(Command::Start { id, epoch })
+        }
+    }
+
+    pub fn claim(&mut self, id: u64, epoch: HealthEpoch) -> bool {
+        debug_assert!(self.is_idle() && self.intent.is_none());
+        self.intent = self.health.claim_probe_if(Some((id, epoch)));
+        self.intent.is_some()
     }
 
     pub fn begin_liveness(&mut self, id: u64, epoch: HealthEpoch) {
@@ -236,26 +270,13 @@ impl ForwardHealth {
         }
     }
 
-    pub fn begin(&mut self, id: u64, epoch: HealthEpoch) {
+    pub fn begin(&mut self, probe: Probe) {
         assert!(
             self.active.is_none(),
             "a replica already owns a health probe"
         );
-        self.active = Some(Probe {
-            id,
-            epoch,
-            // This is a routing key only. Provenance is the explicit admission field.
-            rid: format!("__ts_local_health_{}_{}", epoch, id),
-            admission: 0,
-            failed: false,
-            cancelled: false,
-            started: false,
-            prefill_completed: false,
-            decode_completed: false,
-            retirement: None,
-            released: false,
-            compute_observed: false,
-        });
+        let (id, epoch) = (probe.id, probe.epoch);
+        self.active = Some(probe);
         tracing::info!(rank = self.rank, role = ?self.role, probe_id = id,
             epoch,
             stage = "created_replica", "forward health probe");
@@ -335,8 +356,7 @@ impl ForwardHealth {
     }
 
     /// Role-specific preparation; all actual compute uses ordinary forward plans.
-    pub fn admission(&self, limits: &IngressLimits, role: Role) -> Option<Admission> {
-        let probe = self.active.as_ref()?;
+    pub fn admission(probe: &Probe, limits: &IngressLimits, role: Role) -> Option<Admission> {
         if limits.vocab_size <= 0 {
             return None;
         }
@@ -497,7 +517,7 @@ mod tests {
         let mut coordinator = ForwardHealth::new(health.clone(), 0, Role::Prefill);
         let command = tokio::time::timeout(Duration::from_millis(200), async {
             loop {
-                if let Some(command) = coordinator.command(false) {
+                if let Some(command) = coordinator.command() {
                     break command;
                 }
                 tokio::time::sleep(Duration::from_millis(1)).await;
@@ -508,7 +528,8 @@ mod tests {
         let Command::Start { id, epoch } = command else {
             panic!("expected a probe start");
         };
-        coordinator.begin(id, epoch);
+        assert!(coordinator.claim(id, epoch));
+        coordinator.begin(Probe::new(id, epoch));
         let completed_at = Instant::now();
         assert!(completed_at < started + timeout);
         tokio::time::sleep(Duration::from_millis(650)).await;

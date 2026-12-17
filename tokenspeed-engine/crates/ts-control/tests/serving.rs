@@ -4584,23 +4584,24 @@ struct FirstCheckFrontend {
     on_receive: Box<dyn FnMut() + Send>,
 }
 
+/// Submit the native check on this exact round, without yielding the loop
+/// to another thread or waiting for a timer to establish ordering.
+async fn start_idle_check(health: Arc<Health>) -> impl std::future::Future<Output = bool> {
+    let mut check = Box::pin(async move { health.check_forward().await });
+    tokio::select! {
+        biased;
+        result = &mut check => panic!("idle check bypassed its probe: {result}"),
+        () = std::future::ready(()) => check,
+    }
+}
+
 fn first_check(
     mut first: Option<(Arc<Health>, tokio::runtime::Handle)>,
 ) -> Box<dyn FnMut() + Send> {
     Box::new(move || {
         if let Some((health, runtime)) = first.take() {
-            // run_rank entered Serving before the first receive. Poll the
-            // native entry once so this exact round owns its probe, then
-            // cancel only the caller, leaving the original timer alive.
-            runtime.block_on(async {
-                let check = health.check_forward();
-                tokio::pin!(check);
-                tokio::select! {
-                    biased;
-                    result = &mut check => panic!("idle check bypassed its probe: {result}"),
-                    () = std::future::ready(()) => {}
-                }
-            });
+            // Cancel only the caller, leaving the original timer alive.
+            drop(runtime.block_on(start_idle_check(health)));
         }
     })
 }
@@ -16320,6 +16321,155 @@ fn remote_wait_setup(role: Role, timeout: Duration) -> (Setup, Arc<Mutex<Wire>>)
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn remote_prefill_and_duplicate_arrivals_cannot_bypass_or_starve_a_probe() {
+    let timeout = Duration::from_secs(3);
+    let (mut setup, wire) = remote_wait_setup(Role::Prefill, timeout);
+    setup.deferred_allocation = false;
+    let health = Arc::new(Health::new(timeout, Instant::now()));
+    setup.health = vec![health.clone()];
+    // Polling occurs after admission and before the round's idle observation.
+    // The request cannot run locally until its peer grants the destination.
+    let runtime = tokio::runtime::Handle::current();
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    wire.lock().unwrap().rooms.entry(1).or_default().on_poll = Some(Box::new(move || {
+        let _ = tx.send(runtime.block_on(start_idle_check(health)));
+    }));
+    // Keep both duplicate and new remote-only requests arriving.
+    let script = (0..12)
+        .map(|i| vec![remote_request(1), remote_request(i + 2)])
+        .collect();
+    let ranks = run_scripted(
+        Layout::Single,
+        0,
+        Tiers::DeviceOnly,
+        setup,
+        vec![script],
+        no_reaction,
+    );
+    assert_eq!(ranks[0].outcome, Ok(()));
+    assert!(rx.try_recv().unwrap().await);
+    assert_eq!(ranks[0].forwards, 1, "only the local probe can run");
+    assert_eq!(ranks[0].released.len(), 1);
+    assert_ne!(ranks[0].released[0].0, "remote-1");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_of_compiling_requests_cannot_starve_a_compute_probe() {
+    for role in [Role::Plain, Role::Prefill] {
+        let timeout = Duration::from_secs(3);
+        let health = Arc::new(Health::new(timeout, Instant::now()));
+        let compiling = Gate::closed();
+        let _release = ReleaseStoreGate(compiling.clone());
+        let mut setup = if role == Role::Prefill {
+            remote_wait_setup(role, timeout).0
+        } else {
+            Setup::default()
+        };
+        setup.health = vec![health.clone()];
+        setup.grammar = true;
+        setup.grammar_compiler = Some(Arc::new(HeldGrammarCompiler::new(compiling.clone())));
+        let device = fake_device(Layout::Single, 0, &setup);
+        let plans = device.plans.clone();
+        let script = (0..12)
+            .map(|i| {
+                let rid = format!("compiling-{i}");
+                let mut input = if role == Role::Plain {
+                    request(&rid, 4, budget(6))
+                } else {
+                    disaggregated(&rid, i, 4, 6)
+                };
+                input.sampling_params.regex = Some("a(b|x)".to_owned());
+                vec![EngineRequest::Add(Box::new(input))]
+            })
+            .collect();
+        let mut check = first_check(Some((health.clone(), tokio::runtime::Handle::current())));
+        let mut round = 0;
+        let on_receive = Box::new(move || {
+            check();
+            round += 1;
+            if round == 10 {
+                assert!(health.snapshot().no_progress_since.is_none());
+                assert!(health.snapshot().last_business_success.is_none());
+                let rows = plans
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|(_, rids, _)| rids.len())
+                    .sum::<usize>();
+                assert_eq!(rows, if role == Role::Plain { 2 } else { 1 }, "{role:?}");
+                compiling.open();
+            }
+        });
+        run_check_script(setup, device, script, 0, on_receive);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn compute_probe_yields_to_admitted_work_but_not_rejected_arrivals() {
+    for role in [Role::Plain, Role::Prefill] {
+        for valid in [false, true] {
+            let timeout = Duration::from_secs(3);
+            let health = Arc::new(Health::new(timeout, Instant::now()));
+            let mut setup = if role == Role::Prefill {
+                remote_wait_setup(role, timeout).0
+            } else {
+                Setup::default()
+            };
+            setup.health = vec![health.clone()];
+            let device = fake_device(Layout::Single, 0, &setup);
+            let plans = device.plans.clone();
+            // An invalid Add arrives on every poll. Only the valid variant
+            // also submits runnable work in the round that gets the check.
+            let mut script: Script = (0..12)
+                .map(|i| {
+                    let rid = format!("invalid-{i}");
+                    // Missing IDs fail ingress. An empty list reaches the
+                    // scheduler and rejects the whole submission, so exercise
+                    // that path separately from the valid business batch.
+                    let mut invalid = if role == Role::Plain {
+                        request(&rid, 1, budget(1))
+                    } else {
+                        disaggregated(&rid, 100 + i, 1, 1)
+                    };
+                    invalid.input_ids = (!valid && i % 2 == 0).then(Vec::new);
+                    vec![EngineRequest::Add(Box::new(invalid))]
+                })
+                .collect();
+            if valid {
+                script[0].push(if role == Role::Plain {
+                    add("business", 1, 8, 3)
+                } else {
+                    remote_request(1)
+                });
+            }
+            let runtime = tokio::runtime::Handle::current();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let mut first = Some((tx, health));
+            let on_receive = Box::new(move || {
+                if let Some((tx, health)) = first.take() {
+                    let _ = tx.send(runtime.block_on(start_idle_check(health)));
+                }
+            });
+            run_check_script(setup, device, script, 0, on_receive);
+            assert!(rx.await.unwrap().await, "{role:?}, valid={valid}");
+            let plans = plans.lock().unwrap();
+            let rows: Vec<_> = plans.iter().flat_map(|(_, rids, _)| rids).collect();
+            assert!(!rows.is_empty(), "no forward for {role:?}, valid={valid}");
+            if valid {
+                assert!(
+                    rows.iter()
+                        .all(|rid| matches!(rid.as_str(), "business" | "remote-1")),
+                    "{role:?}: {rows:?}"
+                );
+            } else {
+                assert_eq!(rows.len(), if role == Role::Plain { 2 } else { 1 });
+                assert!(rows.iter().all(|rid| !rid.starts_with("invalid-")));
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn decode_remote_arrivals_cannot_starve_an_idle_probe() {
     // Query both at the first arrival and mid-stream, after preceding
     // bootstrap events have had a chance to affect the business clock.
@@ -16411,9 +16561,20 @@ fn run_decode_check(
 ) {
     let (mut setup, _) = remote_wait_setup(Role::Decode, timeout);
     setup.health = vec![health];
-    let (mut listeners, addresses) = mesh_listeners(1);
     let device = fake_device(Layout::Single, 0, &setup);
     let idle = device.idle_forwards.clone();
+    run_check_script(setup, device, script, skip_receives, on_receive);
+    assert_eq!(*idle.lock().unwrap(), 1);
+}
+
+fn run_check_script(
+    setup: Setup,
+    device: FakeDevice,
+    script: Script,
+    skip_receives: usize,
+    on_receive: Box<dyn FnMut() + Send>,
+) {
+    let (mut listeners, addresses) = mesh_listeners(1);
     let frontend = FirstCheckFrontend {
         inner: ScriptedFrontend {
             input: None,
@@ -16443,7 +16604,6 @@ fn run_decode_check(
     })
     .join()
     .unwrap();
-    assert_eq!(*idle.lock().unwrap(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]

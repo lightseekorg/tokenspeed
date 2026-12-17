@@ -115,10 +115,11 @@ the rank waits at most five more seconds for agreement, subject to any
 earlier deadline. An unresolved vote fails startup and invalidates the
 mesh. Only an explicit cancellation permits a clean exit before serving.
 
-A serving DP needs a recent control heartbeat. When local business work
-arrives, the DP has one timeout interval to complete a valid forward. Each
-valid business completion starts the next interval. New arrivals and health
-queries leave the deadline in place. Timing uses the native timestamp taken
+A serving DP needs a recent control heartbeat. Once business work becomes
+locally runnable, the DP has one timeout interval to complete a valid forward.
+Rejected and duplicate requests neither start this timer nor delay an idle
+check. Each valid business completion starts the next interval. New arrivals
+and health queries leave the deadline in place. Timing uses the native timestamp taken
 immediately after result synchronization. Work waiting solely for remote PD
 transfer or asynchronous grammar compilation leaves the DP eligible for an
 idle check. On P, an internal probe queued behind completed prompts waiting
