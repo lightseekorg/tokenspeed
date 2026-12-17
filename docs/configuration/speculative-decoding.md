@@ -230,10 +230,10 @@ verifier reads the recorded dense distribution for every position.
   The block projection also materializes logits for all proposal positions.
   For a 16-bit head these take `(num_draft_tokens - 1) × batch × vocab_size × 2`
   bytes during drafting.
-- The draft head: sampling needs the whole row, so the head's logits are
-  gathered to full vocabulary rather than reduced to an argmax. Under
-  `--lm-head-tp-size` with attention DP the draft already holds a rank-local
-  copy of the head, so this adds no collective.
+- Base DFlash uses the target's LM head. When `--lm-head-tp-size` spans
+  attention DP ranks, the ranks exchange proposal rows and return full
+  vocabulary logits to the request owners. Idle ranks participate in the
+  exchange whenever another rank in the group has rows.
 
 ### Dense proposals across PD
 
@@ -272,9 +272,9 @@ The distribution is the softmax of the outgoing edge scores at the request's
 temperature, conditional on the previous pick. A greedy row records one-hot
 mass. A top-p-only request still samples the proposal.
 
-With standard rejection, Triton stores `K` FP32 probabilities and `K` token
-IDs per step. It expands
-only the active batch for filters requiring a dense target. Dense verifiers
+For the DFlash2 selector with standard rejection, Triton stores `K` FP32
+probabilities and `K` token IDs per step. It expands only the active batch
+for filters requiring a dense target. Dense verifiers
 and block verification use the shared proposal sampler with scores of
 negative infinity outside the candidate set. Across PD, omitted vocabulary
 columns are zero. Decode reconstructs all nonzero entries or invalidates a
@@ -288,6 +288,12 @@ length on Decode. Changing the final chunk's starting offset preserves that
 position. The batch stream keeps its pre-round offset.
 
 ## Block drafters
+
+Base DFlash, static Markov DSpark, Inkling2 and DFlash2 Domino use the
+shared proposal sampler for both greedy and stochastic requests. A greedy
+draw records unit mass at the selected token. Each drafter requires a bound
+sampler before it can write a candidate block. The sparse DFlash2 selector
+records its own conditional probabilities and token IDs.
 
 `DFLASH` and `DSPARK` are block drafters: one draft forward proposes a whole
 block instead of one token per step, so their two token counts are coupled.
@@ -325,8 +331,9 @@ flag. See [selector sampling](#dflash-with-a-dflash2-draft).
 `DFlash2BeamDraftModel`, Beam's drafter, is a DFlash2 drafter as well.
 `DFlash2DominoDraftModel`, the v2 drafts' Domino corrector, is one too: a small
 transformer replaces the candidate selector and picks the block's tokens one
-at a time from a shared candidate pool. Greedy requests take each slot's best
-candidate. Stochastic picks record a dense `q` with zero mass outside the pool.
+at a time from a shared candidate pool. Domino records a dense `q` with zero
+mass outside the pool. For greedy requests the row is one-hot at the best
+corrected candidate.
 
 ### Pipeline-parallel prefill
 

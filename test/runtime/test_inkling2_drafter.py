@@ -313,12 +313,27 @@ def test_sample_recurrent_proposals_from_corrected_logits(tmp_path):
     )
 
 
+def test_inkling2_refuses_unrecorded_proposals(tmp_path):
+    drafter, _, _, _, _ = build_native_drafter(tmp_path, 3, "cpu", {}, 40)
+    drafter._proposal_features_buf.zero_()
+    hidden = torch.zeros(2, 4, 32, dtype=torch.bfloat16)
+    block = torch.zeros(2, 4, dtype=torch.int32)
+    out = torch.full_like(block, -1)
+    with pytest.raises(RuntimeError, match="bound proposal sampler"):
+        drafter._sample_block(hidden, block, out)
+    assert (out == -1).all()
+
+
 # A count of 0 takes the batch's first row, as the packed-row clamp does.
 @pytest.mark.parametrize("accepted", [0, 1, 2, 3, 4])
 def test_recurrent_feature_uses_last_accepted_row_and_proposals_reset(
     tmp_path, accepted
 ):
     drafter, _, _, _, _ = build_native_drafter(tmp_path, 3, "cpu", {}, 40)
+    # The CPU model uses a torch reference at the GPU sampler boundary.
+    from test.runtime.test_dspark_proposal import _RecordingSampler
+
+    drafter.draft_sampler = _RecordingSampler()
     torch.manual_seed(17)
     features = torch.randn(8, 96).bfloat16()
     ctx = _context(2, 0, 8)
@@ -335,6 +350,8 @@ def test_recurrent_feature_uses_last_accepted_row_and_proposals_reset(
     oracle = _head_oracle(
         drafter.model.markov_head, base, previous, rows, expected_features
     )
+    for step, logits in drafter.draft_sampler.steps:
+        torch.testing.assert_close(logits, oracle[:, step, :60])
     assert torch.equal(actual[:, 1:].long(), oracle.argmax(-1))
     assert torch.equal(actual[:, 0], blocks[:, 0])
     assert 0 <= actual.min() and actual.max() < 60

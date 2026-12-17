@@ -814,7 +814,6 @@ def test_dspark_keeps_the_dense_q_and_the_shared_sampler():
 
     drafter = DSpark.__new__(DSpark)
     drafter._shares_dp_head = False
-    drafter._head_max_bs = MAX_BS
     BaseDrafter.__init__(
         drafter,
         spec_num_tokens=N,

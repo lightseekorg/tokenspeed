@@ -221,7 +221,7 @@ def test_a_vocab_sharded_head_without_attention_dp_is_left_alone(
 ) -> None:
     """A head sharded over ranks that hold the SAME rows needs no replication:
     the target's forward and the drafter enter that group alike, so the
-    drafter's own all-gather argmax completes."""
+    draft can gather the logits in the same group."""
     head, _ = _target_head(0, _TP)
     processor = _processor(_TP, dp_lm_head_tp=False)
     drafter = _drafter(head, processor)
@@ -250,9 +250,7 @@ def test_the_draft_head_holds_the_whole_vocabulary(gather_shards) -> None:
 
 
 def test_the_draft_processor_needs_no_collective(gather_shards) -> None:
-    """One rank: ``tp_size == 1`` is what makes the draft's argmax local --
-    it takes the early return in ``_greedy_argmax_vocab_parallel`` and
-    disables the sharded argmax probe (``not 2 <= 1``)."""
+    """The replicated head provides all candidate scores on one rank."""
     heads = [_target_head(rank, _TP) for rank in range(_TP)]
     gather_shards["shards"] = [head.weight.detach() for head, _ in heads]
     target_processor = _processor(_TP, dp_lm_head_tp=True)

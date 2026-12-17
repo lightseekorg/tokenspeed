@@ -17,7 +17,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -29,21 +29,10 @@ from tokenspeed_kernel.ops.kvcache.triton import (
     check_mla_latent_geometry,
     mla_latent_norm_rope_scatter,
 )
-from tokenspeed_kernel.ops.sampling.cute_dsl import (
-    DistArgmaxState,
-)
-from tokenspeed_kernel.ops.sampling.cute_dsl import distributed_argmax as _dist_argmax
-from tokenspeed_kernel.ops.sampling.cute_dsl import (
-    supports_dist_argmax_shape as _supports_dist_argmax_shape,
-)
 from typing_extensions import override
 
-from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
 from tokenspeed.runtime.distributed.comm_manager import dp_group_row_counts
-from tokenspeed.runtime.distributed.comm_ops import (
-    all_gather,
-    all_gather_single,
-)
+from tokenspeed.runtime.distributed.comm_ops import all_gather
 from tokenspeed.runtime.execution.breakable_cuda_graph import (
     BreakableCapture,
     HandoffSlot,
@@ -72,7 +61,6 @@ from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
 from tokenspeed.runtime.layers.logits_processor import (
     LogitsMetadata,
     LogitsProcessor,
-    _dist_argmax_vetoed,
 )
 from tokenspeed.runtime.layers.paged_attention import PagedAttention
 from tokenspeed.runtime.layers.vocab_parallel_embedding import (
@@ -282,13 +270,9 @@ class DFlash(BaseDrafter):
         self._validate_draft_attention_window()
         self._validate_draft_window_sink()
         self._validate_draft_forward_batch_invariance()
-        self._greedy_gathered_max: torch.Tensor | None = None
         # Set by wire_target, which binds the embedding.
         self._first_layer_input = "full"
-        self._greedy_gathered_ids: torch.Tensor | None = None
-        self._greedy_gather_cap = 0
         self._shares_dp_head = False
-        self._head_max_bs = int(self.input_buffers.max_bs)
         self._init_fused_kv_helper()
         self._init_context_taps()
         # Prefill rounds' block drafts, one graph per request count.
@@ -420,8 +404,6 @@ class DFlash(BaseDrafter):
         self.draft_block_end_lens_buf = torch.zeros(
             (max_bs,), dtype=torch.int32, device=self.device
         )
-        # Set by prepare_communication; None gathers the shard maxima.
-        self._dist_argmax_state: DistArgmaxState | None = None
         self.draft_input_lengths_buf = torch.full(
             (max_bs,),
             self.draft_query_width,
@@ -554,7 +536,7 @@ class DFlash(BaseDrafter):
         return "partial"
 
     def _configure_target_head(self) -> None:
-        """Keep the target's head layout and size the draft's collective rows."""
+        """Validate the shared vocabulary projection before drafting."""
         processor = self.logits_processor
         self._shares_dp_head = processor.dp_lm_head_tp
         if not self._shares_dp_head:
@@ -565,7 +547,6 @@ class DFlash(BaseDrafter):
             )
         if self.lm_head.weight.dtype not in _REPLICABLE_HEAD_DTYPES:
             raise ValueError("Shared drafting requires an unquantized target head")
-        self._head_max_bs = int(self.input_buffers.max_bs) * processor.tp_size
         logger.info(
             f"Block draft shares the target's {processor.tp_size}-way LM-head shards"
         )
@@ -630,10 +611,8 @@ class DFlash(BaseDrafter):
         with torch.no_grad():
             replicated.weight.copy_(gathered)
         self.lm_head = replicated
-        # One rank, so no vocabulary gather or row exchange; do_argmax stays
-        # off (the draft takes a local argmax over full-vocabulary logits). The
-        # config is the replaced processor's: the head is the TARGET's, and the
-        # processor slices logits to config.vocab_size.
+        # The selector needs full logits, sliced to the target vocabulary.
+        # Replication removes both the vocabulary gather and the row exchange.
         self.logits_processor = LogitsProcessor(
             processor.config,
             skip_all_gather=processor.skip_all_gather,
@@ -646,247 +625,6 @@ class DFlash(BaseDrafter):
             f"{processor.tp_size}-way vocab shard spans attention-DP ranks, "
             "whose collectives a single drafting rank cannot complete"
         )
-
-    @override
-    def prepare_communication(self) -> None:
-        """Prepare the greedy head's distributed argmax; sampling never runs it."""
-        if self.draft_sampler is None:
-            self._dist_argmax_state = self._probe_dist_argmax_state()
-
-    def _probe_dist_argmax_state(self) -> DistArgmaxState | None:
-        """Ask for a drafting state, once the head's shard is a fit for one."""
-        head = self.lm_head
-        if not isinstance(head, VocabParallelEmbedding):
-            return None  # no vocab shard to reduce over
-        dtype = head.weight.dtype
-        shard = int(head.shard_indices.num_org_elements)
-        tp_size = int(self.logits_processor.tp_size)
-        if (
-            _dist_argmax_vetoed()
-            or not 2 <= tp_size <= 32
-            or int(head.num_embeddings) != int(head.org_vocab_size)
-            or shard * tp_size != int(head.org_vocab_size)
-            or not _supports_dist_argmax_shape(shard, dtype, tp_size)
-        ):
-            return None
-        return self.logits_processor.acquire_dist_argmax_state(
-            head,
-            max_M=self._head_max_bs * max(self.spec_num_tokens - 1, 1),
-            # Back-to-back walk rounds carry no cross-rank sync between them,
-            # which skip_ping_pong would require.
-            skip_ping_pong=False,
-            dtype=dtype,
-        )
-
-    def _greedy_gather_capacity(self) -> int:
-        """Max element count for the greedy head's tensor-parallel all-gather
-        scratch: a full ``max_bs`` decode block.
-
-        The greedy head samples the last ``spec_num_tokens - 1`` block
-        positions per request and all-gathers them across the TP group, so the
-        worst case is ``tp_size * max_bs * (spec_num_tokens - 1)``.
-        """
-        tp_size = int(self.logits_processor.tp_size)
-        return tp_size * self._head_max_bs * max(self.spec_num_tokens - 1, 1)
-
-    def _ensure_greedy_gather_buffers(
-        self,
-        max_dtype: torch.dtype,
-        ids_dtype: torch.dtype,
-        device: torch.device,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Lazily create the greedy all-gather scratch ONCE at its maximum
-        capacity, then reuse it in place for every batch size.
-
-        Sizing to the max ``max_bs`` block (rather than growing per batch size)
-        is required for CUDA-graph correctness. Graphs are captured for
-        increasing batch sizes (``[1, 2, ..., max_bs]``); a buffer grown lazily
-        would be freed and reallocated when a larger bs needs more room, leaving
-        every smaller-bs graph captured earlier with an
-        ``all_gather_single`` recorded against freed memory. On replay
-        those small-bs decode steps read garbage (out-of-vocab) draft token ids,
-        which flow into the next verify forward's embedding lookup and trigger a
-        CUDA illegal memory access. A fixed max-capacity buffer is allocated
-        during warmup (before capture) and shared by every captured graph.
-
-        Returns the (max, id) scratch tensors; callers slice ``[:needed]``.
-        """
-        cap = self._greedy_gather_capacity()
-        if (
-            self._greedy_gathered_max is None
-            or self._greedy_gathered_ids is None
-            or self._greedy_gather_cap < cap
-            or self._greedy_gathered_max.dtype != max_dtype
-            or self._greedy_gathered_max.device != device
-            or self._greedy_gathered_ids.dtype != ids_dtype
-        ):
-            self._greedy_gathered_max, self._greedy_gathered_ids = (
-                self._allocate_greedy_gather_buffers(cap, max_dtype, ids_dtype, device)
-            )
-            self._greedy_gather_cap = cap
-        return self._greedy_gathered_max, self._greedy_gathered_ids
-
-    def _allocate_greedy_gather_buffers(
-        self,
-        capacity: int,
-        max_dtype: torch.dtype,
-        ids_dtype: torch.dtype,
-        device: torch.device,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        with self.draft_model_runner.memory_saver_adapter.named_region("workspace"):
-            return (
-                torch.empty(capacity, dtype=max_dtype, device=device),
-                torch.empty(capacity, dtype=ids_dtype, device=device),
-            )
-
-    def _greedy_argmax_vocab_parallel(
-        self,
-        hidden_states: torch.Tensor,
-        out: torch.Tensor | None = None,
-        bias_fn: "Callable[[int, int], torch.Tensor] | None" = None,
-        base_logits: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """Shared vocab-parallel greedy argmax primitive.
-
-        ``base_logits`` lets a caller that walks several positions supply the
-        org-vocab projection it already computed for all of them at once; only
-        the bias and the argmax have to follow the previous token.
-        """
-        if not hasattr(self.lm_head, "weight") or not hasattr(
-            self.lm_head, "shard_indices"
-        ):
-            # Replicated draft rows: no query shard.
-            if base_logits is None:
-                metadata = LogitsMetadata(
-                    forward_mode=ForwardMode.DECODE, query_shard=None
-                )
-                base_logits = self.logits_processor._get_logits(
-                    hidden_states, self.lm_head, metadata, require_full_vocab=False
-                )
-            logits = base_logits
-            if bias_fn is not None:
-                logits = logits + bias_fn(0, int(logits.shape[-1])).to(logits.dtype)
-            argmax = torch.argmax(logits, dim=-1)
-            if out is not None:
-                out.copy_(argmax.view_as(out))
-                return out
-            return argmax.to(torch.int32)
-
-        shard = self.lm_head.shard_indices
-        weight = self.lm_head.weight
-        hidden_states = hidden_states.to(weight.dtype)
-
-        num_org = int(shard.num_org_elements)
-        num_org_padded = int(shard.num_org_elements_padded)
-        num_added = int(shard.num_added_elements)
-        org_vocab_start = int(shard.org_vocab_start_index)
-        added_vocab_start = int(shard.added_vocab_start_index)
-
-        chunk_len = int(hidden_states.shape[0])
-        dist_state = self._dist_argmax_state
-        # The target's batch-invariant plan covers the entire padded shard.
-        # Project it once, then exclude padding from both argmax ranges.
-        shard_logits = None
-        if (
-            base_logits is None
-            and self._shares_dp_head
-            and global_server_args_dict["numerics"] in BITWISE_ENVELOPES
-        ):
-            shard_logits = self.logits_processor._project_logits(
-                hidden_states, self.lm_head, None
-            )
-            base_logits = shard_logits[:, :num_org]
-        if num_org > 0:
-            if base_logits is None:
-                base_logits = torch.matmul(hidden_states, weight[:num_org].T)
-            if bias_fn is not None:
-                base_logits = base_logits + bias_fn(org_vocab_start, num_org).to(
-                    base_logits.dtype
-                )
-            if dist_state is not None:
-                # Without padding the rank-major index IS the global id.
-                _, idx = _dist_argmax(dist_state, base_logits)
-                if out is not None:
-                    out.copy_(idx.view_as(out))
-                    return out
-                return idx.to(torch.int32)
-            local_max, local_arg = torch.max(base_logits, dim=-1)
-        else:
-            local_max = torch.full(
-                (chunk_len,),
-                torch.finfo(weight.dtype).min,
-                dtype=weight.dtype,
-                device=hidden_states.device,
-            )
-            local_arg = torch.zeros(
-                (chunk_len,), dtype=torch.int64, device=hidden_states.device
-            )
-
-        if num_added > 0:
-            added_start = num_org_padded
-            added_end = num_org_padded + num_added
-            added_logits = (
-                shard_logits[:, added_start:added_end]
-                if shard_logits is not None
-                else torch.matmul(hidden_states, weight[added_start:added_end].T)
-            )
-            if bias_fn is not None:
-                added_logits = added_logits + bias_fn(added_vocab_start, num_added).to(
-                    added_logits.dtype
-                )
-            added_max, added_arg = torch.max(added_logits, dim=-1)
-            use_added = added_max > local_max
-            local_max = torch.where(use_added, added_max, local_max)
-            local_arg = torch.where(
-                use_added,
-                added_arg.to(local_arg.dtype) + num_org_padded,
-                local_arg,
-            )
-
-        if num_added == 0:
-            global_ids = local_arg + org_vocab_start
-        else:
-            global_ids = torch.empty(
-                (chunk_len,), dtype=torch.int64, device=hidden_states.device
-            )
-            is_base = local_arg < num_org
-            global_ids[is_base] = org_vocab_start + local_arg[is_base]
-            global_ids[~is_base] = added_vocab_start + (
-                local_arg[~is_base] - num_org_padded
-            )
-
-        tp_size = int(self.logits_processor.tp_size)
-        if tp_size == 1:
-            if out is not None:
-                out.copy_(global_ids.view_as(out))
-                return out
-            return global_ids.to(torch.int32)
-
-        needed = tp_size * chunk_len
-        gathered_max, gathered_ids = self._ensure_greedy_gather_buffers(
-            local_max.dtype, global_ids.dtype, hidden_states.device
-        )
-        gathered_max = gathered_max[:needed]
-        gathered_ids = gathered_ids[:needed]
-        all_gather_single(
-            gathered_max,
-            local_max.contiguous(),
-            self.logits_processor.tp_group,
-        )
-        all_gather_single(
-            gathered_ids,
-            global_ids.contiguous(),
-            self.logits_processor.tp_group,
-        )
-
-        gathered_max = gathered_max.view(tp_size, chunk_len)
-        gathered_ids = gathered_ids.view(tp_size, chunk_len)
-        best_rank = torch.argmax(gathered_max, dim=0).unsqueeze(0)
-        result = torch.gather(gathered_ids, 0, best_rank).view(-1)
-        if out is not None:
-            out.copy_(result.view_as(out))
-            return out
-        return result.to(torch.int32)
 
     @nvtx_range("dflash_update_native_cache", color="purple")
     def _update_native_cache_from_target(
@@ -1751,8 +1489,7 @@ class DFlash(BaseDrafter):
         total = sum(counts)
         if total == 0:
             return next_tokens
-        if self.draft_sampler is None:
-            raise RuntimeError("Shared drafting requires a bound proposal sampler")
+        self._require_draft_sampler()
         first_query = 0 if self.sample_from_anchor else 1
         proposal_hidden = draft_hidden[:, first_query:, :]
         proposal_positions = proposal_hidden.shape[1]
@@ -1813,6 +1550,14 @@ class DFlash(BaseDrafter):
             capture_hidden_mode=CaptureHiddenMode.FULL,
         )
 
+    def _require_draft_sampler(self) -> DraftProposalSampler:
+        """Dense blocks record q for every candidate, including greedy draws."""
+        if self.draft_sampler is None:
+            raise RuntimeError(
+                f"{type(self).__name__} requires a bound proposal sampler"
+            )
+        return self.draft_sampler
+
     def _sample_block(
         self,
         draft_hidden: torch.Tensor,
@@ -1822,11 +1567,10 @@ class DFlash(BaseDrafter):
         block_logits: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Sample the block draft tokens from the draft hidden states."""
+        sampler = self._require_draft_sampler()
         next_tokens[:, 0] = block_ids[:, 0]
-        if self.draft_sampler is None:
-            raise RuntimeError("DFLASH requires a bound proposal sampler")
         self._sample_block_from_q(
-            draft_hidden, self.draft_sampler, next_tokens, block_logits=block_logits
+            draft_hidden, sampler, next_tokens, block_logits=block_logits
         )
         next_tokens.clamp_(min=0)
         return next_tokens
@@ -1845,15 +1589,8 @@ class DFlash(BaseDrafter):
         all. Row ``k`` is verify column ``k``, which ``propose`` calls step
         ``k - 1`` (each step draws its own noise).
 
-        DFlash shares the target's head and logits processor. Sampling needs
-        the target's scale and softcap before softmax (Muse Spark scales by
-        0.18). Sharded greedy drafting takes argmax on raw logits. Scaling
-        or softcapping in finite precision can introduce ties and change the
-        winning token. In bitwise mode, greedy DFlash also uses the processor's
-        planned projection for shared heads.
-
-        DFlash2 uses its candidate selector's own scale and softcap, which
-        the head monokernel applies during projection.
+        The target head's processor applies its logit scale and softcap before
+        the sampler records q. DFlash2 uses its own candidate projection.
         """
         bs = draft_hidden.shape[0]
         num_steps = self.spec_num_tokens - 1

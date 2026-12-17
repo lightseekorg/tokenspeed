@@ -175,14 +175,9 @@ class DFlash2(DFlash):
             positions.index_copy_(0, write[num_extends:], frontier)
 
     @override
-    def prepare_communication(self) -> None:
-        """The walk exchanges its own candidates; no distributed argmax runs."""
-
-    @override
     def _configure_target_head(self) -> None:
         """The candidate selector consumes local full-vocabulary rows."""
         self._shares_dp_head = False
-        self._head_max_bs = int(self.input_buffers.max_bs)
         self._replicate_head_over_attention_dp()
 
     @override
