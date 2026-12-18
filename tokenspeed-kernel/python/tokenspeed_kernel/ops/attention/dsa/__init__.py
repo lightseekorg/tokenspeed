@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import math
+import os
 from dataclasses import dataclass
 from functools import cached_property
 from typing import Callable
@@ -31,6 +32,10 @@ from tokenspeed_kernel.ops.attention.dsa._triton.candidate_exchange import (
 )
 from tokenspeed_kernel.ops.attention.dsa._triton.index_candidates import (
     compact_index_pages,
+)
+from tokenspeed_kernel.ops.attention.dsa._workspace import (
+    current_dsa_prefill_workspaces,
+    dsa_prefill_workspaces,
 )
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
 from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
@@ -51,6 +56,9 @@ from tokenspeed_kernel.traits import (
 )
 
 AttentionResult = torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]
+
+
+_THROWAWAY_CAPTURE_DIR = os.environ.get("TOKENSPEED_THROWAWAY_TOPK_CAPTURE_DIR")
 
 
 # One UE8M0 scale per 32 consecutive head_dim elements (MXFP8).
@@ -2495,6 +2503,12 @@ def dsa_prefill_topk(
         "page_size": None if page_size is None else int(page_size),
         "topk": int(topk),
     }
+    if solution == "flashinfer_throwaway" and q.shape[0] and slot_order == "selection":
+        # Use the padded key capacity in the selection cache key, so nearby
+        # request lengths reuse the model-specific choice.
+        traits.update(
+            workspace_capacity=1 << max(0, kv_workspace_slots.numel() - 1).bit_length(),
+        )
     if (index_k_fp8 is None) != (index_k_scale is None):
         raise ValueError(
             "index_k_fp8 and index_k_scale must be provided together for "
@@ -2591,6 +2605,18 @@ def dsa_prefill_topk(
     ShapeCapture.get().record(
         "attention", "dsa_prefill_topk", kernel.name, q.dtype, shape_params
     )
+    if _THROWAWAY_CAPTURE_DIR:
+        from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk.diagnostics import (
+            record_prefill_dispatch,
+        )
+
+        record_prefill_dispatch(
+            _THROWAWAY_CAPTURE_DIR,
+            kernel.name,
+            candidate_lens_cpu,
+            len(q),
+            kv_workspace_slots.numel(),
+        )
     with kernel_scope(
         "attention",
         "dsa_prefill_topk",
@@ -3003,6 +3029,13 @@ import tokenspeed_kernel.ops.attention.dsa.cuda  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.dsa.cute_dsl  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.dsa.deep_gemm  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.dsa.flashinfer  # noqa: E402,F401
+from tokenspeed_kernel.ops.attention.dsa.flashinfer_throwaway import (  # noqa: E402
+    PREFILL_THROWAWAY_MAX_KEYS,
+    PREFILL_THROWAWAY_MIN_KEYS,
+    supports_prefill_throwaway,
+    validate_prefill_throwaway_backend,
+    warmup_dsa_prefill_topk,
+)
 import tokenspeed_kernel.ops.attention.dsa.flashinfer_prims  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.dsa.triton  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.dsa.gluon  # noqa: E402,F401
@@ -3013,6 +3046,13 @@ if current_platform().is_npu:
 # isort: on
 
 __all__ = [
+    "PREFILL_THROWAWAY_MAX_KEYS",
+    "PREFILL_THROWAWAY_MIN_KEYS",
+    "current_dsa_prefill_workspaces",
+    "dsa_prefill_workspaces",
+    "observe_dsa_request_recovery",
+    "supports_prefill_throwaway",
+    "validate_prefill_throwaway_backend",
     "CANDIDATE_LENS_CPU_FEATURE",
     "INDEX_CANDIDATE_PAGES_FEATURE",
     "INDEX_CANDIDATE_SCORES_OUT_FEATURE",
@@ -3038,6 +3078,7 @@ __all__ = [
     "dsa_prefill_dcp_records",
     "dsa_prefill_dcp_records_supported",
     "dsa_prefill_topk",
+    "warmup_dsa_prefill_topk",
     "dsa_decode_topk",
     "dsa_plan",
     "dsa_quantize_index_query_mxfp4",
@@ -3045,3 +3086,20 @@ __all__ = [
     "plan_dsa_topk",
     "select_dsa_prefill_topk_for_rows",
 ]
+
+
+def observe_dsa_request_recovery(
+    directory, requests, layer, *, rank, size, group, split
+):
+    """Return a context for recording one layer's per-request recovery counts.
+
+    requests maps packed KV offsets to request IDs. The TP rank, size and
+    group determine how to aggregate split rows before writing to directory.
+    """
+    from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk.diagnostics import (
+        observe_requests,
+    )
+
+    return observe_requests(
+        directory, requests, layer, rank=rank, size=size, group=group, split=split
+    )

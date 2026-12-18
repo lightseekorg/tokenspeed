@@ -4690,3 +4690,83 @@ def test_two_k31_dsa_breaks_in_one_padded_capture_match_eager(
     with torch.no_grad():
         eager = composite(positions, rows, live)
     _assert_close_to_reference(replayed, eager.float(), fraction)
+
+
+@requires_gpu
+@pytest.mark.parametrize(
+    "last_key,enabled,selective",
+    [
+        (65535, True, False),
+        (65536, True, True),
+        (73725, True, True),
+        (73725, False, False),
+    ],
+)
+def test_prefill_throwaway_tp1_crosses_threshold(
+    monkeypatch, tmp_path, last_key, enabled, selective
+):
+    from tokenspeed_kernel.ops.attention.dsa import (
+        dsa_prefill_workspaces,
+        dsa_quantize_index_query_mxfp4,
+        supports_prefill_throwaway,
+    )
+    from tokenspeed_kernel.platform import current_platform
+    from tokenspeed_kernel.profiling import start_shape_capture, stop_shape_capture
+
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+
+    if not supports_prefill_throwaway(current_platform()):
+        pytest.skip("Kimi selective prefill requires SM100/103")
+    for key, value in {
+        "enable_prefill_throwaway": enabled,
+        "dsa_index_k_format": "mxfp4",
+        "indexer_logits_dtype": "bfloat16",
+    }.items():
+        monkeypatch.setitem(global_server_args_dict, key, value)
+    attention = _indexer_attention(index_topk=2048)
+    rows, page, topk = 8192, 64, 2048
+    ends = torch.arange(last_key - rows + 1, last_key + 1, dtype=torch.int32)
+    pages = (int(ends[-1]) + page - 1) // page
+    keys = torch.full((pages * page, 1, 128), -1.0, device="cuda", dtype=torch.bfloat16)
+    keys[:topk].fill_(1)
+    codes, scales = dsa_quantize_index_query_mxfp4(keys)
+    cache = torch.cat(
+        (codes.reshape(pages, -1), scales.view(torch.uint8).reshape(pages, -1)), 1
+    )
+    trace = tmp_path / "selection.json"
+    start_shape_capture()
+    try:
+        with dsa_prefill_workspaces(enabled=True):
+            selected, lengths = attention._select_prefill_topk_rows(
+                q=torch.ones(rows, 32, 128, device="cuda", dtype=torch.bfloat16),
+                weights=torch.ones(rows, 32, device="cuda", dtype=torch.bfloat16),
+                kv_workspace_slots=torch.arange(
+                    int(ends[-1]), device="cuda", dtype=torch.int64
+                ),
+                row_starts=torch.zeros_like(ends, device="cuda"),
+                row_ends=ends.cuda(),
+                candidate_lens_cpu=ends,
+                index_k_cache=cache.view(-1, 68),
+                page_size=page,
+                max_logits_bytes=2048 << 20,
+                topk=topk,
+                index_k_format="mxfp4",
+            )
+    finally:
+        stop_shape_capture(trace)
+    scorers = [
+        r["kernel_name"]
+        for r in json.loads(trace.read_text())
+        if r["mode"] == "dsa_prefill_topk"
+    ]
+    assert scorers == [
+        (
+            "flashinfer_throwaway_dsa_prefill_topk_mxfp4"
+            if selective
+            else "deep_gemm_dsa_prefill_topk_mxfp4"
+        )
+    ]
+    assert torch.all(lengths == topk)
+    assert torch.equal(
+        selected.sort(1).values, torch.arange(topk, device="cuda").expand(rows, -1)
+    )

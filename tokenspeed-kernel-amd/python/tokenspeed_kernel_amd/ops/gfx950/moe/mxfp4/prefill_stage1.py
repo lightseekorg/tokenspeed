@@ -132,6 +132,59 @@ def _b_preshuffle_3d(b: torch.Tensor) -> torch.Tensor:
     return b_6d.permute(0, 1, 3, 4, 2, 5).contiguous().view(E, N, K_pk)
 
 
+@gluon.constexpr_function
+def a_operand_lds_layout(dot_a_layout, block_m, row_bytes):
+    """Padded LDS layout of a byte A tile ``[block_m, row_bytes]`` read as an
+    MFMA operand.
+
+    This is the CDNA4 built-in layout with its row order. With rows stored in
+    order, the 16 rows that one ``ds_read_b128`` serves together fall into the
+    same banks (4-way for 128-byte rows, 2-way for 64-byte rows). Fill it with
+    ``lds_copy_layout`` copies.
+    """
+    layout = gl.amd.cdna4.compute_efficient_padded_shared_layout(
+        dot_a_layout, [block_m, row_bytes], gl.uint8, is_k_contig=True
+    )
+    assert layout is not None, "no CDNA4 padded LDS layout for this A tile"
+    return layout
+
+
+@gluon.constexpr_function
+def _row_major_lds_layout(interval_padding_pairs, rows, row_bytes):
+    return gl.PaddedSharedLayout.with_identity_for(
+        interval_padding_pairs, [rows, row_bytes], [1, 0]
+    )
+
+
+@gluon.constexpr_function
+def lds_copy_layout(smem_layout, num_warps):
+    """Layout of 16-byte-per-lane direct-to-LDS copies that fill a byte tile
+    in the padded ``smem_layout``.
+
+    Lanes and then waves follow the layout's offset order, so every wave
+    writes one contiguous 1 KB run, as ``buffer_load_to_shared`` requires;
+    the remaining offset bits become registers. Waves beyond the tile repeat
+    the first waves' copies.
+    """
+    bases = [list(b) for b in smem_layout.offset_bases]
+    warp_bits = num_warps.bit_length() - 1
+    assert num_warps == 1 << warp_bits
+    # 16 bytes per lane (4 bits), 64 lanes (6 bits).
+    lane_end = 10
+    assert len(bases) >= lane_end, "tile smaller than one wave's copy"
+    interval = min(i for i, _ in smem_layout.interval_padding_pairs)
+    assert interval >= 1024, "padding inside one wave's copy"
+    warp_end = min(lane_end + warp_bits, len(bases))
+    broadcast = [[0] * len(bases[0])] * (lane_end + warp_bits - warp_end)
+    return gl.DistributedLinearLayout(
+        reg_bases=bases[:4] + bases[warp_end:],
+        lane_bases=bases[4:lane_end],
+        warp_bases=bases[lane_end:warp_end] + broadcast,
+        block_bases=[],
+        shape=list(smem_layout.shape),
+    )
+
+
 # ---------------------------------------------------------------------------
 # Module-private @gluon.jit helpers used by the K-loop pipeline.
 # ``_prefetch_a_data_lds`` accepts a ``mask`` kwarg so the per-token
@@ -1170,142 +1223,29 @@ def gluon_mxfp4_moe_stage1_kernel(
         dot_b_layout, [BLOCK_N, BLOCK_K_SCALE]
     )
 
-    # A HBM->LDS gather and LDS storage layouts. The ``shared_a`` padding
-    # rule ``[[4096, 128]]`` (insert padding every 32 rows, at M-quarter
-    # boundaries) lets each per-quarter ``ds_read`` share a base VGPR with
-    # immediate offsets. A-scale bypasses LDS and is loaded direct-to-VGPR
-    # in the native MFMA scale layout below.
-    gload_a_layout: gl.constexpr = gl.BlockedLayout(
-        [1, 16],
-        [8, 8],
-        [NUM_WARPS, 1],
-        [1, 0],
-    )
-    if BLOCK_M == 16:
-        shared_a_bases: gl.constexpr = [
-            [0, 1],
-            [0, 2],
-            [0, 4],
-            [0, 8],
-            [0, 16],
-            [0, 32],
-            [0, 64],
-            [1, 0],
-            [2, 0],
-            [4, 0],
-            [8, 0],
-        ]
-    elif BLOCK_M == 32:
-        if A_FORMAT == "e4m3":
-            shared_a_bases: gl.constexpr = [
-                [0, 1],
-                [0, 2],
-                [0, 4],
-                [0, 8],
-                [0, 16],
-                [0, 32],
-                [0, 64],
-                [0, 128],
-                [1, 0],
-                [2, 0],
-                [4, 0],
-                [8, 0],
-                [16, 0],
-            ]
-        else:
-            shared_a_bases: gl.constexpr = [
-                [0, 1],
-                [0, 2],
-                [0, 4],
-                [0, 8],
-                [0, 16],
-                [0, 32],
-                [0, 64],
-                [1, 0],
-                [2, 0],
-                [4, 0],
-                [8, 0],
-                [16, 0],
-            ]
-    elif BLOCK_M == 64:
-        if A_FORMAT == "e4m3":
-            shared_a_bases: gl.constexpr = [
-                [0, 1],
-                [0, 2],
-                [0, 4],
-                [0, 8],
-                [0, 16],
-                [0, 32],
-                [0, 64],
-                [0, 128],
-                [1, 0],
-                [2, 0],
-                [4, 0],
-                [8, 0],
-                [16, 0],
-                [32, 0],
-            ]
-        else:
-            shared_a_bases: gl.constexpr = [
-                [0, 1],
-                [0, 2],
-                [0, 4],
-                [0, 8],
-                [0, 16],
-                [0, 32],
-                [0, 64],
-                [1, 0],
-                [2, 0],
-                [4, 0],
-                [8, 0],
-                [16, 0],
-                [32, 0],
-            ]
+    # A HBM->LDS gather and LDS storage layouts. A-scale bypasses LDS and is
+    # loaded direct-to-VGPR in the native MFMA scale layout below.
+    if A_FORMAT == "e2m1" and BLOCK_M >= 32:
+        # Direct-to-LDS copies into the conflict-free operand layout. Each
+        # 32-row quarter starts at a fixed offset, so its ds_reads share a
+        # base VGPR with immediate offsets.
+        shared_a: gl.constexpr = a_operand_lds_layout(dot_a_layout, BLOCK_M, BLOCK_K_A)
+        gload_a_layout: gl.constexpr = lds_copy_layout(shared_a, NUM_WARPS)
     else:
-        if A_FORMAT == "e4m3":
-            shared_a_bases: gl.constexpr = [
-                [0, 1],
-                [0, 2],
-                [0, 4],
-                [0, 8],
-                [0, 16],
-                [0, 32],
-                [0, 64],
-                [0, 128],
-                [1, 0],
-                [2, 0],
-                [4, 0],
-                [8, 0],
-                [16, 0],
-                [32, 0],
-                [64, 0],
-            ]
-        else:
-            shared_a_bases: gl.constexpr = [
-                [0, 1],
-                [0, 2],
-                [0, 4],
-                [0, 8],
-                [0, 16],
-                [0, 32],
-                [0, 64],
-                [1, 0],
-                [2, 0],
-                [4, 0],
-                [8, 0],
-                [16, 0],
-                [32, 0],
-                [64, 0],
-            ]
-    shared_a_padding: gl.constexpr = (
-        [[1024, 32]] if A_FORMAT == "e4m3" else [[4096, 128]]
-    )
-    shared_a: gl.constexpr = gl.PaddedSharedLayout(
-        shared_a_padding,
-        shared_a_bases,
-        [],
-        [BLOCK_M, BLOCK_K_A],
-    )
+        # Rows in order. A 16-row E2M1 tile is two 1 KB copies, too few to
+        # spread its rows over the banks by reordering them; E4M3 rows are
+        # stored from registers (``USE_ASYNC=False`` below).
+        gload_a_layout: gl.constexpr = gl.BlockedLayout(
+            [1, 16],
+            [8, 8],
+            [NUM_WARPS, 1],
+            [1, 0],
+        )
+        shared_a: gl.constexpr = _row_major_lds_layout(
+            [[1024, 32]] if A_FORMAT == "e4m3" else [[4096, 128]],
+            BLOCK_M,
+            BLOCK_K_A,
+        )
 
     # ---- per-token A row gather -----------------------------------------
     # ``sorted_token_ids`` packs ``(topk_id << 24) | token_id`` per
@@ -2953,29 +2893,11 @@ def _wide_tile_gemm(
     )
 
     # ---- activation rows: gather layout and the three-slot LDS ring -------
-    # Same padded layout as the 64-row E2M1 tile of the general kernel: a
-    # 128-byte pad every 32 rows lets each group's ds_reads share a base.
-    gload_a_layout: gl.constexpr = gl.BlockedLayout([1, 16], [8, 8], [4, 1], [1, 0])
-    shared_a: gl.constexpr = gl.PaddedSharedLayout(
-        [[4096, 128]],
-        [
-            [0, 1],
-            [0, 2],
-            [0, 4],
-            [0, 8],
-            [0, 16],
-            [0, 32],
-            [0, 64],
-            [1, 0],
-            [2, 0],
-            [4, 0],
-            [8, 0],
-            [16, 0],
-            [32, 0],
-        ],
-        [],
-        [BLOCK_M, BLOCK_K_PACKED],
-    )
+    # The conflict-free operand layout of the general kernel's 64-row E2M1
+    # tile: each 32-row group starts at a fixed offset, so its ds_reads
+    # share a base.
+    shared_a: gl.constexpr = a_operand_lds_layout(dot_a_layout, BLOCK_M, BLOCK_K_PACKED)
+    gload_a_layout: gl.constexpr = lds_copy_layout(shared_a, 4)
     smem_a = gl.allocate_shared_memory(
         a_ptr.type.element_ty, [3, BLOCK_M, BLOCK_K_PACKED], shared_a
     )

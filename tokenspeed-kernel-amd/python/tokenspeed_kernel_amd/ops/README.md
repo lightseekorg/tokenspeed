@@ -211,7 +211,12 @@ weights of at most 1024 rows under 64-row tiles), `SPLIT_K` doubled while
 the programs still fit one per CU and each split keeps at least 256 of K,
 and each split's range issued as at most eight K tiles up front (one LDS
 buffer each, within three quarters of the LDS) or streamed through three
-buffers when deeper. When a program's K range has at
+buffers when deeper. Both operand tiles sit in LDS in the row order of
+`compute_efficient_padded_shared_layout` (rows in order where it has no
+layout for the tile), and the direct-to-LDS copies follow that order so each
+wave still writes one contiguous 1 KiB run. With rows in order, the 16 rows
+that one `ds_read_b128` of an operand serves together share banks, 2- to
+4-way for these tile shapes. When a program's K range has at
 most eight tiles, it can instead give each tile its own LDS buffer and issue
 every copy up front, waiting on one memory round trip rather than one per
 refilled buffer; longer ranges run those buffers as a ring that keeps all but
@@ -751,6 +756,20 @@ wave need at most half a wave of tiles and the single launch would need that
 extra wave, the launcher runs the whole-wave rows as one 256x256 launch and
 dispatches the remaining rows separately through the same selection (often a
 moderate-M or split-K launch); see `_fp32_full_wave_rows`.
+
+With 16-byte aligned value rows, the 256x256 tile warp-pipelines its K loop:
+while one wave of a SIMD runs a quadrant's MFMAs and scale FMAs, the other
+reads its next operand from LDS and issues the next copy. Both waves must fit
+in 256 VGPRs, so each K tile visits its quadrants in the snake order tl, tr,
+br, bl, where consecutive quadrants share an operand, and reads B-left from
+LDS a second time for bl instead of keeping it through tr and br. That leaves
+48 operand VGPRs live between stages instead of 64. In the plain tl, tr, bl,
+br order the loop spills; without warp pipelining every stage waits on its
+own LDS reads. Smaller tiles, and unaligned rows (copied through registers,
+which spill either way), keep the plain order without warp pipelining, which
+measured faster for them. The 128x128 tile fences instruction scheduling
+between stages, which keeps each stage's MFMAs between its own barriers; the
+64x64 tile measured fastest without the fences.
 
 At full waves the 256x256 tiles are bound by the eight-wave schedule rather
 than by one unit: the MFMA pipe is far from saturated, LDS bank conflicts
@@ -1688,6 +1707,16 @@ shared buffer after each tile. Tile partitioning, selection masks, online
 softmax, and split reduction are shared across these inputs. Ordinary
 shared-memory stores and loads use compiler-inferred synchronization, including
 the selected-index and single-buffer KV handoffs.
+
+The shared layouts avoid bank conflicts in the 16x16 MFMA operand reads.
+Each probability row carries a 16-byte pad. Native FP8 copies pair query heads
+`h` and `h + 8`, and keys `c` and `c + 16` (the 128-key tile's order), in one
+1 KB copy chunk with a 32-byte pad after it, so a score read of 16 bytes of
+16 heads or keys hits distinct banks. The value product's transposed key
+reads stay two-way conflicted: a 16-byte pad would clear them but conflict
+the score reads. An XOR swizzle clears both but measured no faster, and its
+copies need either lane shuffles or a linear layout that the 64-bit-pointer
+copies of pools past 4 GB cannot take.
 
 ### gfx950 union-tile sparse MLA prefill
 
@@ -3023,9 +3052,12 @@ count follows the window: at least two pages per split, so a window of 3
 pages or fewer runs unsplit, and past 4 requests the splits are divided among
 the request's row blocks.
 
-K/V pages are copied into LDS with `buffer_load_dwordx4 ... lds`. When the grid
-holds enough waves to hide load latency, the loop is single-buffered: copy a
-page, wait for it, consume it.
+K/V pages are copied into LDS with `buffer_load_dwordx4 ... lds`. K and V
+tiles each take the full layout of `compute_efficient_padded_shared_layout`,
+row order included, and each copy follows its own tile's order
+(`async_copy_layout`), so neither the K reads nor the transposed V reads
+conflict on LDS banks. When the grid holds enough waves to hide load latency,
+the loop is single-buffered: copy a page, wait for it, consume it.
 
 When `select_kv_splits` returns its 64-split maximum, even that leaves the grid
 below its occupancy target, so each workgroup streams a long split through a
@@ -3201,6 +3233,13 @@ compiles at four waves per SIMD (128 VGPRs), so two workgroups share a CU.
 The FP8 split count starts from the 4-wave grid's, since split boundaries
 change FP8 bits; where the 8-wave grid would leave a partial round of the CUs
 it takes the count, up to twice that, that finishes soonest.
+
+With FP8 K/V the K and V LDS layouts keep both reads free of bank conflicts.
+On the 8-wave tile each wave copies four 64-byte rows with 32-bit loads, and
+each such group is padded by 16 bytes for K and 32 for V. Where FP8 P enters
+the PV MFMA at `k_width` 4 (the unsplit 4-wave tile at head dim 64 and group
+8), K and V take K's row order from `compute_efficient_padded_shared_layout`,
+with V padded for its transposed reads.
 
 The unsplit kernel places its workgroups by KV head when the head count
 divides the eight XCDs: workgroup `i` lands on XCD `i % 8`, each head gets its own
@@ -4035,6 +4074,16 @@ Scale storage keeps its 32-row CDNA4 layout even for 16-row expert tiles.
 Each such tile reads and writes its own half of the scale panel; expert
 boundaries need not coincide with panel boundaries.
 
+E2M1 activation tiles of 32 or more rows (64 or more in stage 2) sit in LDS
+in the row order of `compute_efficient_padded_shared_layout`, and the
+direct-to-LDS copies follow that order, so each wave still writes one
+contiguous 1 KB run. With rows in order, the 16 rows that one
+`ds_read_b128` of the MFMA operand serves together share banks: 4-way for
+128-byte rows (stage 1, both wide tiles), 2-way for 64-byte rows (stage 2).
+A 16-row tile is one or two 1 KB copies, too few to spread its rows over
+the banks, and keeps its row order. So do 32-row stage-2 tiles: they read
+with 2-way conflicts only, and reordered they measured 1% slower.
+
 For TP E2M1 inputs through 2048 tokens, stage 2 combines routed outputs directly
 with BF16 atomics. Two adjacent columns per lane match packed atomic stores;
 column-first workgroup order distributes concurrent updates across the output.
@@ -4291,7 +4340,10 @@ performance choice by batch size and expert width.
   serves the weight and activation re-reads. The down GEMM keeps W2 in
   registers and streams chunks of an expert's route rows through it; with
   many routes per expert, a persistent down GEMM walks consecutive blocks and
-  keeps an expert's W2 resident across them.
+  keeps an expert's W2 resident across them. Its activation rows of 256 bytes
+  or more (`I >= 512`) sit in LDS in the conflict-free row order of
+  `compute_efficient_padded_shared_layout`; 128-byte rows keep their order
+  (2-way conflicts, measured faster than reordered).
 - **Large prefills.** When the per-route rows would outgrow the Infinity
   Cache, the down GEMM and the combine run over column slices of the output so
   each slice's rows stay cached; the result is unchanged.
@@ -4549,7 +4601,8 @@ can contain:
 - Other requests flatten the query and head dimensions into 64-row tiles,
   each of which loads a 64-token KV tile once for all its rows. This path
   also handles the page sizes and head counts unsupported by the existing
-  single-query scan.
+  single-query scan. Its KV and RoPE tiles are swizzled so that key reads hit
+  every LDS bank once.
 
 The existing FP8 MLA occupancy policy sets each tile's split count.
 The single-query cutoffs are 12,288, 8,193, 5,377, 10,241, 4,609, 4,096,
