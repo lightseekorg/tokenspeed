@@ -95,12 +95,7 @@ def test_producer_matches_quantized_reference(
     actual_q = torch.zeros((rows * 8, width), device="cuda", dtype=torch.float8_e4m3fn)
     actual_s = torch.zeros((rows * 8, width // 128), device="cuda")
     options = (
-        {
-            "SPLIT_COUNT": 1,
-            "compute_units": torch.cuda.get_device_properties(
-                x.device
-            ).multi_processor_count,
-        }
+        {"SPLIT_COUNT": 1}
         if schedule == "small"
         else {"USE_NT": use_nt, "num_stages": 1}
     )
