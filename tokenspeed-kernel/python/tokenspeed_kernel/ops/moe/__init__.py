@@ -2733,9 +2733,9 @@ def moe_plan(
     the selected apply kernel, then pinned by callable in the returned plan so load
     time does not rerun selection or conflict resolution. The plan carries
     ``combine_order`` and ``process_group`` for the apply kernel to read.
-    Unquantized CUTLASS plans use fused expert reduction by default.
-    Set ``plan["cutlass_fused_finalize"] = False`` before warmup to use
-    a separate reduction instead of floating-point atomics.
+    Unquantized CUTLASS and CuTe DSL MXFP4 ClampedRelu2 plans use fused expert
+    reduction by default. Set ``plan["cutlass_fused_finalize"] = False`` before
+    warmup to use a separate reduction instead of floating-point atomics.
     """
     weight_dtype = _normalize_weight_dtype(weight_dtype)
     _validate_a2a_backend(a2a_backend)
