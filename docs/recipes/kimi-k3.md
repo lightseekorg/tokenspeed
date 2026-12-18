@@ -16,7 +16,7 @@ For other deployments, see the following pages:
 ## Before you begin
 
 - Install TokenSpeed. For instructions, see
-  [Getting started](../guides/getting-started.md).
+  [Get started with TokenSpeed](../guides/getting-started.md).
 - Get access to `moonshotai/Kimi-K3`. The SMG packages pinned by TokenSpeed
   resolve this checkpoint directly.
 - Use eight B300 GPUs on NVIDIA, or one node with eight MI350X or MI355X
@@ -208,7 +208,7 @@ engine launcher; they are not complete launcher commands.
 
 1. On each GPU host, install this checkout with the standard dependency
    recipe. For installation details, see
-   [Getting started](../guides/getting-started.md).
+   [Get started with TokenSpeed](../guides/getting-started.md).
 
    ```bash
    bash test/ci_system/install_deps.sh

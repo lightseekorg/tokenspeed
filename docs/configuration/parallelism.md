@@ -1,4 +1,4 @@
-# Parallelism
+# Parallelism parameters
 
 Use this reference to select attention, dense-layer, MoE, pipeline, and data parallelism, including distributed launch geometry and expert placement.
 
@@ -31,7 +31,7 @@ Use `--tensor-parallel-size` for simple launches. When attention, dense, and MoE
 | `--nnodes` | Number of nodes. |
 | `--node-rank` | Rank of the current node. |
 | `--dist-init-addr` | Distributed initialization address. |
-| `--emulate-rank-zero` | Run only global rank 0 of the configured layout on one GPU, with local stand-ins for its collectives. For single-GPU performance work; outputs are not meaningful. See [Emulating rank 0 on one GPU](../serving/parallelism.md#emulating-rank-0-on-one-gpu). |
+| `--emulate-rank-zero` | Run only global rank 0 of the configured layout on one GPU, with local stand-ins for its collectives. For single-GPU performance work; outputs are not meaningful. See [Emulating rank 0 on one GPU](../serving/parallelism/emulation.md). |
 
 ## Expert placement
 

@@ -3324,7 +3324,7 @@ not require a GDN component. Recurrent shapes and replay settings are read
 only when that component exists; a recurrent layer label without matching
 linear-attention geometry still fails during recipe construction.
 
-### Splitting a KPool selection over attention-TP ranks
+### KPool selection split over attention-TP ranks
 
 Attention TP shards the attention heads, not the indexer: every rank of the
 attention-TP group projects the same index queries over the whole index

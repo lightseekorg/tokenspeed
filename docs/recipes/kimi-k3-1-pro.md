@@ -10,7 +10,7 @@ vision encoder, the parsers, and the cache layout are Kimi K3's, so the
 ## Before you begin
 
 - Install TokenSpeed. For instructions, see
-  [Getting started](../guides/getting-started.md).
+  [Get started with TokenSpeed](../guides/getting-started.md).
 - Get access to the `moonshotai/Kimi-K3.1-Pro` target and the
   `Inferact/Kimi-K3.1-Pro-DSpark` draft. The AMD DFlash2 configuration uses
   the `RadixArk/Kimi-K3.1-Dflash2-Preview-v2` draft instead.

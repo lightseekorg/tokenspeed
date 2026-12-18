@@ -13,7 +13,7 @@ checkpoints share the same launch command.
 ## Before you begin
 
 - Install TokenSpeed. For instructions, see
-  [Getting started](../guides/getting-started.md).
+  [Get started with TokenSpeed](../guides/getting-started.md).
 - Use one of the following hardware and checkpoint configurations:
   - GB200, B200, or Vera Rubin: four GPUs and access to
     `Qwen/Qwen3.8-Flash-Next-FP8`.

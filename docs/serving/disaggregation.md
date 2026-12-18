@@ -15,7 +15,7 @@ Before you start, prepare the following resources:
 
 - Install TokenSpeed and SMG, and make `ts` and `smg` available in the
   environments where you run their commands. For TokenSpeed installation
-  instructions, see [Getting started](../guides/getting-started.md).
+  instructions, see [Get started with TokenSpeed](../guides/getting-started.md).
 - Install a Mooncake build that supports your platform's transport and the
   TokenSpeed transfer entry points on every engine host. For the transfer
   requirements, see [PD transport](../configuration/pd-transport.md).
