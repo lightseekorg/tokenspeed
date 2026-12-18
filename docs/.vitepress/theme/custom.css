@@ -1,7 +1,8 @@
 /*
- * Primer-aligned theme. Values follow primer.style/product: Primer
- * primitives for color, the Mona Sans brand type for navigation and
- * headings, and the system stack for body copy.
+ * Primer-aligned theme. Colors, layout, and components follow
+ * primer.style/product. Mona Sans is used only for titles and headings;
+ * everything else uses the system stack. Navigation uses 14px so long
+ * page names wrap less.
  */
 
 @font-face {
@@ -27,7 +28,6 @@
   --ts-border: #d1d9e0;
   --ts-border-muted: #d1d9e0b3;
   --ts-link: #0969da;
-  --ts-link-hover: #0969da;
   --ts-accent-emphasis: #0969da;
   --ts-accent-muted: #ddf4ff;
   --ts-focus: #0969da;
@@ -40,7 +40,6 @@
   --ts-control-shadow: 0 1px 0 0 #1f23280a;
   --ts-danger: #d1242f;
   --ts-danger-emphasis: #cf222e;
-  --ts-surface-hover: var(--ts-control-bg-hover);
 
   --vp-c-brand: var(--ts-link);
   --vp-c-brand-1: var(--ts-link);
@@ -101,7 +100,6 @@
   --ts-border: #3d444d;
   --ts-border-muted: #3d444db3;
   --ts-link: #4493f8;
-  --ts-link-hover: #4493f8;
   --ts-accent-emphasis: #1f6feb;
   --ts-accent-muted: #388bfd1a;
   --ts-focus: #1f6feb;
@@ -154,7 +152,6 @@ body {
 
 .VPNav {
   border-bottom: 1px solid var(--ts-border);
-  font-family: var(--ts-font-brand);
 }
 
 .VPNavBar,
@@ -172,6 +169,7 @@ body {
 
 .VPNavBar .title {
   color: var(--ts-text);
+  font-family: var(--ts-font-brand);
   font-size: 16px;
   font-weight: 600;
 }
@@ -214,7 +212,7 @@ body {
   padding: 0 12px;
   border-radius: 6px;
   color: var(--ts-secondary);
-  font-size: 16px;
+  font-size: 14px;
   font-weight: 400;
   line-height: 32px;
 }
@@ -354,15 +352,10 @@ body {
 @media (min-width: 960px) and (max-width: 1279px) {
   .VPNavBar .VPNavBarMenuLink {
     padding: 0 8px;
-    font-size: 14px;
   }
 }
 
 /* Sidebar: Primer NavList */
-
-.VPSidebar {
-  font-family: var(--ts-font-brand);
-}
 
 .Layout aside.VPSidebar {
   border-right: 1px solid var(--ts-border);
@@ -393,7 +386,8 @@ body {
 .ts-sidebar-title {
   margin: 0 0 16px;
   color: var(--ts-text);
-  font-size: 22px;
+  font-family: var(--ts-font-brand);
+  font-size: 20px;
   font-weight: 600;
   line-height: 1.4;
 }
@@ -454,10 +448,11 @@ body {
   padding: 6px 16px;
 }
 
-.VPSidebar .VPSidebarItem.level-0 > .item .text {
+.VPSidebar .VPSidebarItem.level-0 > .item .text,
+.VPSidebar .VPSidebarItem.level-0.has-active > .item > .text {
   padding: 0;
   color: var(--ts-secondary);
-  font-size: 14px;
+  font-size: 12px;
   font-weight: 600;
   line-height: 18px;
 }
@@ -471,7 +466,7 @@ body {
 /* Items */
 .VPSidebar .VPSidebarItem:not(.level-0) > .item {
   width: auto;
-  min-height: 36px;
+  min-height: 32px;
   padding: 0 8px;
   margin: 0 8px;
   border-radius: 6px;
@@ -486,17 +481,11 @@ body {
 }
 
 .VPSidebar .VPSidebarItem:not(.level-0) > .item .text {
-  padding: 8px 0;
+  padding: 6px 0;
   color: var(--ts-text);
-  font-size: 16px;
+  font-size: 14px;
   font-weight: 400;
   line-height: 20px;
-}
-
-.VPSidebar .VPSidebarItem.level-2 > .item .text,
-.VPSidebar .VPSidebarItem.level-3 > .item .text,
-.VPSidebar .VPSidebarItem.level-4 > .item .text {
-  font-size: 14px;
 }
 
 .VPSidebar .VPSidebarItem:not(.level-0).is-link > .item > .link:hover .text {
@@ -541,6 +530,11 @@ body {
 .VPSidebar .VPSidebarItem .caret-icon {
   font-size: 16px;
   transform: rotate(-90deg);
+}
+
+.VPSidebar .VPSidebarItem:not(.level-0) > .item .caret {
+  width: 20px;
+  height: 32px;
 }
 
 .VPSidebar .VPSidebarItem.collapsed .caret-icon {
@@ -640,10 +634,6 @@ body {
 
 /* "On this page" */
 
-.VPDocAsideOutline {
-  font-family: var(--ts-font-brand);
-}
-
 .VPDocAsideOutline .content {
   padding-left: 0;
   border-left: 0;
@@ -658,9 +648,9 @@ body {
   padding-left: 8px;
   margin-bottom: 8px;
   color: var(--ts-secondary);
-  font-size: 14px;
+  font-size: 12px;
   font-weight: 400;
-  line-height: 1.5;
+  line-height: 18px;
   text-transform: uppercase;
 }
 
@@ -675,8 +665,8 @@ body {
   margin-bottom: 1px;
   border-radius: 6px;
   color: var(--ts-text);
-  font-size: 16px;
-  line-height: 1.5;
+  font-size: 14px;
+  line-height: 20px;
   white-space: normal;
   overflow: visible;
 }
@@ -695,7 +685,6 @@ body {
 
 .ts-breadcrumbs {
   padding-bottom: 16px;
-  font-family: var(--ts-font-brand);
 }
 
 .ts-breadcrumbs ol {
@@ -771,13 +760,11 @@ body {
   padding-bottom: 0.3em;
   border-bottom: 1px solid var(--ts-border);
   font-size: 22px;
-  font-weight: 480;
   line-height: 1.35;
 }
 
 .vp-doc h3 {
   font-size: 20px;
-  font-weight: 480;
   line-height: 1.4;
 }
 
@@ -807,9 +794,7 @@ body {
   max-width: 90ch;
   margin: 0 0 24px;
   color: var(--ts-secondary);
-  font-family: var(--ts-font-brand);
   font-size: 18px;
-  letter-spacing: 0.18px;
   line-height: 1.5;
 }
 
@@ -973,7 +958,6 @@ body {
   top: 6px;
   right: 12px;
   color: var(--ts-secondary);
-  font-family: var(--ts-font-brand);
   font-size: 12px;
   font-weight: 400;
 }
@@ -1147,7 +1131,6 @@ body {
   border: 1px solid var(--ts-border);
   border-radius: 6px;
   background: var(--ts-bg);
-  font-family: var(--ts-font-brand);
 }
 
 .VPDocFooter .pager-link:hover {
@@ -1187,7 +1170,6 @@ body {
 
 .VPLocalNav {
   border-bottom: 1px solid var(--ts-border);
-  font-family: var(--ts-font-brand);
 }
 
 .VPLocalNav .menu,
@@ -1198,12 +1180,13 @@ body {
 
 /* Home */
 
-.ts-home {
-  font-family: var(--ts-font-brand);
-}
-
 .ts-hero {
   padding: 24px 0 48px;
+}
+
+.ts-home .ts-hero-title,
+.ts-home .ts-task-card h3 {
+  font-family: var(--ts-font-brand);
 }
 
 .ts-home .ts-hero-title {
@@ -1221,9 +1204,7 @@ body {
   max-width: 90ch;
   margin: 0;
   color: var(--ts-secondary);
-  font-family: var(--ts-font-brand);
   font-size: 18px;
-  letter-spacing: 0.18px;
   line-height: 1.5;
 }
 
@@ -1276,9 +1257,7 @@ body {
 .ts-home .ts-task-card p {
   margin: 0 0 24px;
   color: var(--ts-secondary);
-  font-family: var(--ts-font-brand);
   font-size: 16px;
-  letter-spacing: 0.24px;
   line-height: 1.5;
 }
 

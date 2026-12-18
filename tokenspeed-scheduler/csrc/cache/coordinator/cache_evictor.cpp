@@ -24,6 +24,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <memory_resource>
 #include <numeric>
 #include <optional>
 #include <span>
@@ -32,6 +33,7 @@
 #include <utility>
 #include <vector>
 
+#include "cache/coordinator/flat_hash_map.h"
 #include "utils.h"
 #include "cache/coordinator/gds_tiered.h"
 
@@ -199,6 +201,9 @@ std::optional<CacheEvictor::EvictedEntry> CacheEvictor::EvictCachedBlockAlone(
     BoundaryTree::Node* const node = entry.boundary_node();
     _assert(node != nullptr, "an indexed entry has a tree node");
     const PrefixCacheIndex::CachedBlockMetadata metadata = entry.metadata();
+    const BlockPool* host_pool = store_.HostPool();
+    const bool paired_host = host_pool != nullptr && entry.TracksCommonEntries(*host_pool);
+    const bool host_copy_at_removal = paired_host && entry.HasCommonCopy(*host_pool);
     // The node still counts this entry among its Device entries.
     const bool device_companions_left = node->Entries(BoundaryTree::kDevice) > 1;
     // A demoted entry never rides an eviction write-back, whatever evicts it
@@ -207,14 +212,13 @@ std::optional<CacheEvictor::EvictedEntry> CacheEvictor::EvictCachedBlockAlone(
     // demoted session's entry or a superseded input shares its epoch without
     // being demoted: the rule below takes it.
     const bool demoted = IsDemotedEntry(metadata);
-    // A superseded input an admission, rotation, restore or compaction evicts leaves as the
-    // reclaim of the request that superseded it, under either write policy,
-    // and is never written back. It is never a stranded suffix: a tail at
-    // epoch 0 is a candidate of its own before any page above it.
-    const bool superseded =
-        !demoted && metadata.eviction.last_access_epoch == CacheStore::kSupersededAccessEpoch &&
-        (reason == &DeviceEvictionStats::admission || reason == &DeviceEvictionStats::restore ||
-         reason == &DeviceEvictionStats::compaction || reason == &DeviceEvictionStats::request_reclaim);
+    // Superseded inputs count as request reclaims even under proactive
+    // eviction and are never written back. An epoch-zero tail is a candidate
+    // of its own before any page above it, so it is never a stranded suffix.
+    const bool superseded = !demoted && metadata.eviction.last_access_epoch == CacheStore::kSupersededAccessEpoch &&
+                            (reason == &DeviceEvictionStats::admission || reason == &DeviceEvictionStats::watermark ||
+                             reason == &DeviceEvictionStats::restore || reason == &DeviceEvictionStats::compaction ||
+                             reason == &DeviceEvictionStats::request_reclaim);
     DeviceEvictionCounts& evicted = device_evictions_.*(superseded ? &DeviceEvictionStats::request_reclaim : reason);
     if (demoted && write_back_segment != nullptr) {
         ++demoted_entries_not_written_back_;
@@ -241,24 +245,26 @@ std::optional<CacheEvictor::EvictedEntry> CacheEvictor::EvictCachedBlockAlone(
         if (dead) {
             ++dead_entries_not_written_back_;
         } else {
-            write_back_segment->members.push_back(
-                EvictedBlock{.key = key,
-                             .device_location = location,
-                             .metadata = metadata,
-                             .host_block = store_.AcquireHostCachedBlock(key),
-                             .written_back_before = (node->written_back_group_bits >> key.group_id & 1U) != 0,
-                             .pending = PendingHostStore{*this, *node, key, store_.GroupIsState(group_id), false}});
+            write_back_segment->members.push_back(EvictedBlock{
+                .key = key,
+                .device_location = location,
+                .metadata = metadata,
+                .host_block = paired_host ? entry.AcquireCommonCopy(*host_pool) : store_.AcquireHostCachedBlock(key),
+                .written_back_before = (node->written_back_group_bits >> key.group_id & 1U) != 0,
+                .pending = PendingHostStore{*this, *node, key, store_.GroupIsState(group_id), false}});
             write_back_segment->newest_access_epoch =
                 std::max(write_back_segment->newest_access_epoch, metadata.eviction.last_access_epoch);
         }
     }
     CacheKey removed = index.Evict(std::move(entry));
-    if (store_.MutationSink()) {
+    const bool run_hook = static_cast<bool>(store_.MutationSink());
+    if (run_hook) {
         store_.MutationSink()(removed, CacheMutation::kRemoved);
     }
     ++evicted.blocks;
-    // Contains takes no reference, so it pins nothing on the Host tier.
-    if (store_.HostPool() != nullptr && index.Contains(*store_.HostPool(), removed)) {
+    // A hook can change the Host index, so its result needs a fresh lookup.
+    const bool count_cached_host = paired_host && !run_hook;
+    if (host_pool != nullptr && (count_cached_host ? host_copy_at_removal : index.Contains(*host_pool, removed))) {
         ++evicted.host_resident;
     }
     return EvictedEntry{.key = std::move(removed), .device_companions_left = device_companions_left};
@@ -281,7 +287,7 @@ bool CacheEvictor::EvictCachedBlock(std::uint32_t group_id, CacheBlockLocation l
     if (const std::optional<std::int32_t> tail_tokens =
             store_.Boundaries().Tails().TailTokensOf(removed.content_hash)) {
         EvictTailEntries(removed.content_hash, *tail_tokens, reason, write_back_segment);
-    } else {
+    } else if (store_.NumStateGroups() > 0) {
         // A state checkpoint is matched only with the KV below it and with
         // the checkpoints every other State group holds at its hash: a KV
         // block of its page gone, or one of those checkpoints, it is dead
@@ -305,6 +311,7 @@ std::vector<CacheEvictor::UnevictedVictim> CacheEvictor::EvictPlanned(std::span<
     VictimPrefetch prefetch{victims, store_.Groups(), store_.DevicePool()};
     for (const VictimSet& set : victims) {
         EvictedSegment* segment = write_back ? &evicted_segments_.emplace_back() : nullptr;
+        if (segment != nullptr) segment->members.reserve(set.members.size());
         for (const auto& [group_id, location, in_stranded_suffix, is_request_reclaim] : set.members) {
             prefetch.Advance();
             DeviceEvictionCounts DeviceEvictionStats::*reason = is_request_reclaim   ? reasons.request_reclaim
@@ -359,6 +366,10 @@ void CacheEvictor::EvictTailEntries(const ContentHash& hash, std::int32_t tail_t
 
 std::vector<CacheEvictor::EvictedSegment> CacheEvictor::TakeSegments() {
     std::deque<EvictedSegment> recorded = std::exchange(evicted_segments_, {});
+    if (recorded.empty()) {
+        return {};
+    }
+    std::pmr::monotonic_buffer_resource scratch;
     // Union-find over the recording order: merged_into[s] leads to the
     // segment s was merged with.
     std::vector<std::size_t> merged_into(recorded.size());
@@ -371,22 +382,21 @@ std::vector<CacheEvictor::EvictedSegment> CacheEvictor::TakeSegments() {
     };
     // The segment that carries each tree node's KV page. A deeper checkpoint
     // boundary depends on the KV above it, never on a checkpoint above it.
-    std::unordered_map<const BoundaryTree::Node*, std::size_t> segment_with_kv_page;
+    FlatHashMap<const BoundaryTree::Node*, std::size_t> segment_with_kv_page{&scratch};
     // The first segment recording each key. A key evicted again after it was
     // published again is copied once, for both records, so their segments are
     // merged.
-    std::unordered_map<CacheKey, std::size_t, CacheKeyHash> segment_with_key;
+    FlatHashMap<const CacheKey*, std::size_t> segment_with_key{&scratch};
     std::vector<const BoundaryTree::Node*> segment_top_of(recorded.size(), nullptr);
     for (std::size_t s = 0; s < recorded.size(); ++s) {
         for (const EvictedBlock& member : recorded[s].members) {
-            // The record holds the node.
-            const BoundaryTree::Node* node = store_.Boundaries().Find(member.key.content_hash);
+            const BoundaryTree::Node* node = &member.pending.node();
             if (!store_.GroupIsState(member.key.group_id)) {
-                segment_with_kv_page.emplace(node, s);
+                segment_with_kv_page.TryEmplace(node, s);
             }
-            if (const auto [it, inserted] = segment_with_key.try_emplace(member.key, s); !inserted) {
-                if (recorded[it->second].reserved == recorded[s].reserved)
-                    merged_into[root_of(it->second)] = root_of(s);
+            // Pending records for the same key hold the same interned key.
+            if (const auto [first, inserted] = segment_with_key.TryEmplace(&member.pending.key(), s); !inserted) {
+                if (recorded[*first].reserved == recorded[s].reserved) merged_into[root_of(*first)] = root_of(s);
             }
             if (segment_top_of[s] == nullptr || node->boundary_tokens < segment_top_of[s]->boundary_tokens) {
                 segment_top_of[s] = node;
@@ -397,9 +407,8 @@ std::vector<CacheEvictor::EvictedSegment> CacheEvictor::TakeSegments() {
     // shallowest boundary; every boundary it holds is under that one.
     for (std::size_t s = 0; s < recorded.size(); ++s) {
         for (const BoundaryTree::Node* ancestor = segment_top_of[s]; ancestor != nullptr; ancestor = ancestor->parent) {
-            if (const auto it = segment_with_kv_page.find(ancestor); it != segment_with_kv_page.end()) {
-                if (recorded[it->second].reserved == recorded[s].reserved)
-                    merged_into[root_of(it->second)] = root_of(s);
+            if (const auto* first = segment_with_kv_page.Find(ancestor)) {
+                if (recorded[*first].reserved == recorded[s].reserved) merged_into[root_of(*first)] = root_of(s);
             }
         }
     }
@@ -418,20 +427,27 @@ std::vector<CacheEvictor::EvictedSegment> CacheEvictor::TakeSegments() {
         EvictedSegment& segment = segments[output_index];
         segment.reserved = recorded[s].reserved;
         segment.newest_access_epoch = std::max(segment.newest_access_epoch, recorded[s].newest_access_epoch);
-        segment.members.insert(segment.members.end(), std::make_move_iterator(recorded[s].members.begin()),
-                               std::make_move_iterator(recorded[s].members.end()));
+        if (segment.members.empty()) {
+            segment.members = std::move(recorded[s].members);
+        } else {
+            segment.members.insert(segment.members.end(), std::make_move_iterator(recorded[s].members.begin()),
+                                   std::make_move_iterator(recorded[s].members.end()));
+        }
     }
     return segments;
 }
 
 std::optional<CacheKey> CacheEvictor::evictHostEntry(std::uint32_t group_id, CacheBlockLocation location,
                                                      HostEvictionCounts HostEvictionStats::*reason) {
-    auto removed = store_.Groups()[group_id].Index().Evict(*store_.HostPool(), location);
-    if (removed) {
-        auto& stats = host_evictions_.*reason;
-        ++stats.blocks;
-        if (store_.Groups()[group_id].Index().Contains(store_.DevicePool(), *removed)) ++stats.device_resident;
-    }
+    auto& index = store_.Groups()[group_id].Index();
+    auto entry = index.FindEvictable(*store_.HostPool(), location);
+    if (!entry) return std::nullopt;
+    const bool paired = !store_.MutationSink() && entry.TracksCommonEntries(store_.DevicePool());
+    const bool on_device = paired && entry.HasCommonCopy(store_.DevicePool());
+    CacheKey removed = index.Evict(std::move(entry));
+    auto& stats = host_evictions_.*reason;
+    ++stats.blocks;
+    if (paired ? on_device : index.Contains(store_.DevicePool(), removed)) ++stats.device_resident;
     return removed;
 }
 

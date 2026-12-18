@@ -614,6 +614,8 @@ class ServerArgs:
     # is the scheduler's default, 16 times the per-rank batch size.
     checkpoint_retention_requests: int | None = None
     prefix_cache_evict_policy: str = "lru"
+    kv_cache_proactive_eviction_watermark: float | None = None
+    kv_cache_proactive_eviction_fraction: float | None = None
     prefix_cache_gds_prefill_cost: list[float] | None = None
     prefix_cache_gds_disk_read_cost: list[float] | None = None
     # Checkpoints within this many later requests of the newest on their
@@ -1156,6 +1158,21 @@ class ServerArgs:
         return _SPEC_OVERSHOOT_SPANS * int(self.speculative_num_draft_tokens)
 
     def validate_prefix_cache_eviction(self) -> None:
+        watermark = self.kv_cache_proactive_eviction_watermark
+        fraction = self.kv_cache_proactive_eviction_fraction
+        if (watermark is None) != (fraction is None):
+            raise ValueError(
+                "--kv-cache-proactive-eviction-watermark and "
+                "--kv-cache-proactive-eviction-fraction must be set together"
+            )
+        if watermark is not None and not 0 < watermark < 1:
+            raise ValueError(
+                "--kv-cache-proactive-eviction-watermark must be in (0, 1)"
+            )
+        if fraction is not None and not 0 < fraction <= 1:
+            raise ValueError("--kv-cache-proactive-eviction-fraction must be in (0, 1]")
+        if watermark is not None and not self.enable_prefix_caching:
+            raise ValueError("proactive eviction requires prefix caching")
         if self.prefix_cache_evict_policy not in ("lru", "gds"):
             raise ValueError("prefix-cache-evict-policy must be lru or gds")
         if self.kvstore_evict_tail_checkpoints_first and (
@@ -1703,6 +1720,20 @@ class ServerArgs:
                 self.max_cudagraph_capture_size = 80
             else:
                 self.max_cudagraph_capture_size = 160
+            # A derived cap must not drop explicitly requested sizes.
+            if self.cudagraph_capture_sizes:
+                self.max_cudagraph_capture_size = max(
+                    self.max_cudagraph_capture_size, max(self.cudagraph_capture_sizes)
+                )
+        elif (
+            self.cudagraph_capture_sizes
+            and max(self.cudagraph_capture_sizes) > self.max_cudagraph_capture_size
+        ):
+            raise ValueError(
+                f"--cudagraph-capture-sizes includes {max(self.cudagraph_capture_sizes)}, "
+                f"above --max-cudagraph-capture-size {self.max_cudagraph_capture_size}; "
+                "raise the max or drop the larger sizes."
+            )
 
         # Set max number of sequences.
         if self.max_num_seqs is None:
@@ -4750,6 +4781,21 @@ class ServerArgs:
             "docs/design/scheduler.md section 1.2.",
         )
         parser.add_argument(
+            "--kv-cache-proactive-eviction-watermark",
+            type=float,
+            default=ServerArgs.kv_cache_proactive_eviction_watermark,
+            help="Target Device KV occupancy in (0, 1) for proactive eviction. "
+            "Set together with --kv-cache-proactive-eviction-fraction. "
+            "Omit both to disable proactive eviction.",
+        )
+        parser.add_argument(
+            "--kv-cache-proactive-eviction-fraction",
+            type=float,
+            default=ServerArgs.kv_cache_proactive_eviction_fraction,
+            help="Fraction of the missing KV headroom to reclaim per round in (0, 1]. "
+            "Set together with --kv-cache-proactive-eviction-watermark.",
+        )
+        parser.add_argument(
             "--prefix-cache-evict-policy",
             choices=("lru", "gds"),
             default=ServerArgs.prefix_cache_evict_policy,
@@ -6343,7 +6389,9 @@ class ServerArgs:
             metavar="MAX_CUDAGRAPH_CAPTURE_SIZE",
             type=int,
             default=ServerArgs.max_cudagraph_capture_size,
-            help="Set the maximum batch size for CUDA graph capture.",
+            help="Set the maximum batch size for CUDA graph capture. The default "
+            "covers --cudagraph-capture-sizes; an explicit max below one of them "
+            "is an error.",
         )
         parser.add_argument(
             "--cudagraph-capture-sizes",

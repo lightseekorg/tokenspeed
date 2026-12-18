@@ -11,7 +11,7 @@ details, see
 
 - Install TokenSpeed, or install Docker with GPU support to use the published
   container image. For installation instructions, see
-  [Getting started](../guides/getting-started.md).
+  [Get started with TokenSpeed](../guides/getting-started.md).
 - Use four GPUs and get access to the checkpoint for your vendor:
 
   | Vendor | Checkpoint | Hardware |
