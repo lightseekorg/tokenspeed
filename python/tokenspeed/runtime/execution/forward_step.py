@@ -894,7 +894,9 @@ class ForwardStepRunner:
     def mark_packed_expert_rows(self, layout):
         """Refresh load counters after the graph's device CSR allocator."""
         if self._expert_load_rows is not None:
-            self._expert_load_rows.mark_packed(layout.live_rows)
+            self._expert_load_rows.mark_packed(
+                layout.live_rows[: layout.query_capacity]
+            )
 
     def _verify_graph_metadata(self, graph_key: tuple[str, int]) -> None:
         """Assert the refresh rebound the tensors the captured graph reads."""
@@ -927,6 +929,18 @@ class ForwardStepRunner:
             padded_bs=padded_bs,
             decode_width=self.max_tokens_per_req,
         )
+
+    @contextmanager
+    def graph_capture_scope(self, graph, capture):
+        """Enter capture mode and bind TP kernel workspace lifetimes for a custom graph."""
+        global _is_capture_mode, _is_cuda_graph_phase
+        previous = _is_capture_mode, _is_cuda_graph_phase
+        _is_capture_mode = _is_cuda_graph_phase = True
+        try:
+            with capture_session(graph), capture:
+                yield
+        finally:
+            _is_capture_mode, _is_cuda_graph_phase = previous
 
     def _capture_forward(
         self, bs: int, ctx: ForwardContext, sampling_info: SamplingBatchInfo
@@ -1406,6 +1420,7 @@ class ForwardStepRunner:
         settle: Callable[[], None],
         block_tables: dict | None = None,
         verify_layout=None,
+        resolve_verify_layout: Callable[[], object] | None = None,
     ):
         """The single decode metadata path — graph replay AND eager decode.
 
@@ -1416,6 +1431,38 @@ class ForwardStepRunner:
         """
         if actual_bs == 0 and use_graph and not block_tables:
             block_tables = self.placeholder_block_tables(padded_bs)
+
+        def _refresh_draft() -> None:
+            settle()
+            if self.draft_attn_backend is not None:
+                # Seed the drafter-owned buffer for the round: the DFLASH drafter
+                # reads it directly, and the refresh below snapshots it into the
+                # backend's own seq_lens buffer. Drafters republish their in-loop
+                # edits each step through the same refresh (block drafters) or
+                # advance_draft_forward_metadata.
+                draft_seq_lens = self.drafter.draft_seq_lens_buf[:padded_bs]
+                draft_seq_lens.copy_(seq_lens[:padded_bs])
+                self.draft_attn_backend.refresh_decode_metadata(
+                    padded_bs,
+                    actual_bs,
+                    req_pool_indices,
+                    draft_seq_lens,
+                    forward_mode=ForwardMode.DECODE,
+                    block_tables=block_tables,
+                    for_graph_replay=use_graph,
+                    num_tokens=padded_bs * self.max_tokens_per_req,
+                )
+                # Block drafters re-run the same refresh inside their step loop;
+                # hand them this round's tables (dies with the drafter-side
+                # refresh once the router owns the draft write locations).
+                self.drafter.round_block_tables = block_tables
+
+        if resolve_verify_layout is not None:
+            # Overlap draft metadata + page-table prep with background verify
+            # budget agreement before joining verify_layout for target refresh.
+            _refresh_draft()
+            verify_layout = resolve_verify_layout()
+
         self.attn_backend.refresh_decode_metadata(
             padded_bs,
             actual_bs,
@@ -1438,30 +1485,9 @@ class ForwardStepRunner:
                 else {}
             ),
         )
-        # A pending draft round drafts over the draft backend's metadata.
-        settle()
-        if self.draft_attn_backend is not None:
-            # Seed the drafter-owned buffer for the round: the DFLASH drafter
-            # reads it directly, and the refresh below snapshots it into the
-            # backend's own seq_lens buffer. Drafters republish their in-loop
-            # edits each step through the same refresh (block drafters) or
-            # advance_draft_forward_metadata.
-            draft_seq_lens = self.drafter.draft_seq_lens_buf[:padded_bs]
-            draft_seq_lens.copy_(seq_lens[:padded_bs])
-            self.draft_attn_backend.refresh_decode_metadata(
-                padded_bs,
-                actual_bs,
-                req_pool_indices,
-                draft_seq_lens,
-                forward_mode=ForwardMode.DECODE,
-                block_tables=block_tables,
-                for_graph_replay=use_graph,
-                num_tokens=padded_bs * self.max_tokens_per_req,
-            )
-            # Block drafters re-run the same refresh inside their step loop;
-            # hand them this round's tables (dies with the drafter-side
-            # refresh once the router owns the draft write locations).
-            self.drafter.round_block_tables = block_tables
+        if resolve_verify_layout is None:
+            # A pending draft round drafts over the draft backend's metadata.
+            _refresh_draft()
 
     @nvtx_range("attn_meta_prep", color="orange")
     def _init_forward_metadata(
@@ -1669,24 +1695,45 @@ class ForwardStepRunner:
 
             verify_layout = None
             metadata_settle = settle
+            resolve_verify_layout = None
             if preselect_layout:
-                settle()
-                self._decode_query_tokens = None
-                self._decode_query_tokens = (
-                    finish_selection()
-                    if finish_selection is not None
-                    else self.drafter.prepare_decode_graph_token_layout(
-                        ctx, actual_bs=bs, padded_bs=padded_bs
+                if finish_selection is not None and ctx.forward_mode.is_decode():
+
+                    def _resolve_overlapped_layout():
+                        nonlocal verify_layout
+                        self._decode_query_tokens = finish_selection()
+                        verify_layout = self.drafter.decode_verify_layout(
+                            batch_size=padded_bs,
+                            query_capacity=self._decode_query_tokens,
+                        )
+                        ctx.adaptive_verify_layout = verify_layout
+                        ctx.decode_query_indptr = (
+                            None
+                            if verify_layout is None
+                            else verify_layout.query_start_loc
+                        )
+                        return verify_layout
+
+                    self._decode_query_tokens = None
+                    resolve_verify_layout = _resolve_overlapped_layout
+                else:
+                    settle()
+                    self._decode_query_tokens = None
+                    self._decode_query_tokens = (
+                        finish_selection()
+                        if finish_selection is not None
+                        else self.drafter.prepare_decode_graph_token_layout(
+                            ctx, actual_bs=bs, padded_bs=padded_bs
+                        )
                     )
-                )
-                verify_layout = self.drafter.decode_verify_layout(
-                    batch_size=padded_bs, query_capacity=self._decode_query_tokens
-                )
-                ctx.adaptive_verify_layout = verify_layout
-                ctx.decode_query_indptr = (
-                    None if verify_layout is None else verify_layout.query_start_loc
-                )
-                metadata_settle = lambda: None
+                    verify_layout = self.drafter.decode_verify_layout(
+                        batch_size=padded_bs, query_capacity=self._decode_query_tokens
+                    )
+                    ctx.adaptive_verify_layout = verify_layout
+                    ctx.decode_query_indptr = (
+                        None if verify_layout is None else verify_layout.query_start_loc
+                    )
+                    metadata_settle = lambda: None
 
         # _can_use_graph already requires a decode mode, so this branches on
         # the mode alone: decode → unified refresh; extend/mixed → construct.
@@ -1701,6 +1748,7 @@ class ForwardStepRunner:
                 settle=metadata_settle,
                 block_tables=block_tables,
                 verify_layout=verify_layout,
+                resolve_verify_layout=resolve_verify_layout,
             )
         else:
             settle()

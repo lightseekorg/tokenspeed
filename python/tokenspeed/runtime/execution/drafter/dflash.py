@@ -237,6 +237,7 @@ class DFlash(BaseDrafter):
     publishes_verify_rows_in_graph = True
     spec_algorithm = "DFLASH"
     supports_speculative_sampling = True
+    _full_verify_qlens: torch.Tensor | None = None
 
     def __init__(
         self,
@@ -282,6 +283,7 @@ class DFlash(BaseDrafter):
             and spec_num_tokens == 8
             and os.environ.get("TOKENSPEED_VERIFY_DIAG_T4") != "1"
         )
+        self._full_verify_qlens: torch.Tensor | None = None
         self._adaptive_partial_feedback = (
             self._adaptive_enabled
             and self.device.type == "npu"
@@ -379,7 +381,7 @@ class DFlash(BaseDrafter):
                 )
             if self.device.type == "npu":
                 if self._adaptive_npu is None:
-                    self._adaptive_npu = DefaultDFlashVerifyProvider.create(self)
+                    self._adaptive_npu = self._create_ascend_adaptive_verify()
                     self._adaptive_verify = self._adaptive_npu.controller
                 provider = self._adaptive_npu.provider
                 self._adaptive_npu.validate(
@@ -486,13 +488,33 @@ class DFlash(BaseDrafter):
                 dtype=torch.float32,
             )
 
+    def _is_native_full_batch(self, bs: int) -> bool:
+        """Return True when ``bs`` is a native full-width short-circuit bucket on NPU."""
+        if bs <= 0:
+            return False
+        if bs == 1 and self._native_bs1:
+            return True
+        if self._adaptive_npu is not None:
+            return self._adaptive_npu.provider.is_native_full_batch(bs)
+        return False
+
+    def _full_verify_qlens_slice(self, n: int, device: torch.device) -> torch.Tensor:
+        buf = self._full_verify_qlens
+        if buf is None or buf.numel() < n or buf.device != device:
+            cap = max(n, self.input_buffers.max_bs)
+            buf = torch.full(
+                (cap,), self.spec_num_tokens, dtype=torch.int64, device=device
+            )
+            self._full_verify_qlens = buf
+        return buf[:n]
+
     @override
     def publish_draft_confidence(self, indices, requests):
         if self._next_draft_confidence is not None:
+            bs = indices.numel()
             if (
-                self._native_bs1
-                and self._adaptive_query_extent == self.spec_num_tokens
-                and indices.numel() == 1
+                self._adaptive_query_extent == bs * self.spec_num_tokens
+                and self._is_native_full_batch(bs)
             ):
                 self.runtime_states.draft_confidence.index_fill_(0, indices, 0.0)
                 return
@@ -522,19 +544,28 @@ class DFlash(BaseDrafter):
         if self._adaptive_verify is None or ctx.num_extends != 0:
             return
         if self._adaptive_npu is not None:
-            if self._native_bs1 and ctx.bs == 1:
+            # Gate on the GLOBAL graph batch size so a rank with live_bs==1 inside
+            # a global B4/B8 step still reports feedback and never triggers
+            # cluster-wide feedback_unavailable.
+            global_bs = max(ctx.global_bs) if ctx.global_bs else ctx.bs
+            if self._is_native_full_batch(global_bs):
                 return
+            full_width = ctx.adaptive_verify_layout is None
+            qlens = (
+                self._full_verify_qlens_slice(
+                    output_lengths.numel(), output_lengths.device
+                )
+                if full_width
+                else ctx.adaptive_verify_layout.query_start_loc.diff()
+            )
             self._adaptive_npu.provider.finish_round(
                 self._adaptive_npu.controller,
                 self.runtime_states,
                 self.input_buffers,
                 actual_bs=len(self._adaptive_npu.controller.feedback.active),
                 outcomes=(output_lengths, request_ends),
-                qlens=(
-                    ctx.adaptive_verify_layout.query_start_loc.diff()
-                    if ctx.adaptive_verify_layout is not None
-                    else torch.full_like(output_lengths, self.spec_num_tokens)
-                ),
+                qlens=qlens,
+                full_width=full_width,
             )
             return
         self._adaptive_state.finish_round(
@@ -549,6 +580,9 @@ class DFlash(BaseDrafter):
                 else torch.full_like(output_lengths, self.spec_num_tokens)
             ),
         )
+
+    def _create_ascend_adaptive_verify(self) -> DFlashAdaptiveVerify:
+        return DefaultDFlashVerifyProvider.create(self, protect_first_draft=False)
 
     def profile_startup(self, executor):
         if self._adaptive_npu is not None:
@@ -761,7 +795,12 @@ class DFlash(BaseDrafter):
 
     @contextmanager
     def target_forward_context(self, ctx):
-        if self._adaptive_npu is not None and ctx.bs == 1 and self._native_bs1:
+        if (
+            self._adaptive_npu is not None
+            and ctx.num_extends == 0
+            and self._is_native_full_batch(ctx.bs)
+            and self._adaptive_query_extent in (None, ctx.bs * self.spec_num_tokens)
+        ):
             yield
             return
         ctx.adaptive_verify_layout = None
@@ -1501,7 +1540,10 @@ class DFlash(BaseDrafter):
         )
 
     def _target_positions(self, ctx):
-        if ctx.adaptive_verify_layout is not None:
+        if (
+            ctx.adaptive_verify_layout is not None
+            and ctx.adaptive_verify_positions is not None
+        ):
             return ctx.adaptive_verify_positions
         return self.input_buffers.positions_buf[: ctx.input_num_tokens]
 
@@ -2093,7 +2135,7 @@ class DFlash(BaseDrafter):
             return
         num_tokens = ctx.input_num_tokens
         self._sink_tokens = num_tokens
-        self._sink_positions = self.input_buffers.positions_buf[:num_tokens]
+        self._sink_positions = self._target_positions(ctx)
         self._sink_cache_locs = self._context_cache_locations(ctx)
         ctx.target_capture_sink = self
 
@@ -2335,10 +2377,10 @@ class DFlash(BaseDrafter):
         *,
         base_ctx: ForwardContext | None,
     ) -> torch.Tensor:
+        draft_bs = draft_hidden.shape[0]
         capture_confidence = self._next_draft_confidence is not None and not (
-            self._native_bs1
-            and self._adaptive_query_extent == self.spec_num_tokens
-            and draft_hidden.shape[0] == 1
+            self._adaptive_query_extent == draft_bs * self.spec_num_tokens
+            and self._is_native_full_batch(draft_bs)
         )
         if not self._shares_dp_head:
             if not capture_confidence:

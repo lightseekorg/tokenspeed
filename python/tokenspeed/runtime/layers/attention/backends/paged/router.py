@@ -52,6 +52,7 @@ from typing import TYPE_CHECKING
 import torch
 from tokenspeed_kernel.ops.kvcache.triton import compact_window_rows
 
+from tokenspeed.runtime.execution.adaptive_verify_layout import AdaptiveVerifyLayout
 from tokenspeed.runtime.execution.breakable_cuda_graph import break_point
 from tokenspeed.runtime.layers.attention.backends.base import (
     AttentionBackend,
@@ -635,6 +636,10 @@ class CacheGroupRouter(AttentionBackend):
                 locs = locs[self._decode_request_offset * published.tokens_per_req :]
             if self._verify_layout is not None:
                 layout = self._verify_layout
+                if isinstance(layout, AdaptiveVerifyLayout):
+                    override = layout.decode_write_locations()
+                    if override is not None:
+                        return override
                 locs = torch.where(
                     layout.live_rows, locs.index_select(0, layout.source_rows), 0
                 )

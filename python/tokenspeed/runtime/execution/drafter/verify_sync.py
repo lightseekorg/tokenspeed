@@ -254,7 +254,9 @@ def native_short_circuit_batches(controller, variants):
         for profile in controller.costs.profiles(variant):
             full = profile.batch_size * controller.policy.verify_width
             if any(
-                q < full and step + overhead < profile.native_step_ms
+                q < full
+                and (step + overhead) * (1 + controller.policy.min_gain)
+                < profile.native_step_ms
                 for q, step in profile.adaptive_step_ms
             ):
                 result.discard(profile.batch_size)
@@ -286,6 +288,12 @@ def configure_early_native(provider, controller, runner):
     if not enabled:
         batches = batches & {1}
     capture = tuple(runner.capture_bs)
+    if scope_ok:
+        for small_bs in capture:
+            if small_bs <= 2 and provider.query_capacities(small_bs) == (
+                small_bs * runner.max_tokens_per_req,
+            ):
+                batches = batches | {small_bs}
     if (
         scope_ok
         and 1 in capture

@@ -38,3 +38,40 @@ Use `TOKENSPEED_VERIFY_PARTIAL_FEEDBACK=1` for that reservation on DP32/TP1.
 The opt-in two-node transport requires contiguous local ranks, matching
 session, addresses, port and a single Gloo interface on each node.
 The existing DSpark controller and native sampling graph remain separate.
+
+## Host extension hooks
+
+Runtime plugins can integrate specialized decode-graph execution without adding
+model-specific logic to the host through five generic extension points. When no
+plugin registers or overrides them, every hook is a no-op and preserves the
+in-tree path verbatim.
+
+- `register_post_profile_reserve_hook(name, hook)` (`tokenspeed.runtime.plugins.registry`):
+  synchronous callback `hook(server_args, max_batch_size) -> int` invoked once
+  per engine rank in deterministic name order inside `build_device_side` after
+  post-model-init hooks and before `kv.build`. Return values are nonnegative
+  byte counts subtracted from the KV-cache budget alongside the EPD receive
+  pool; negative values raise `ValueError`. Names must be unique (duplicate
+  registration raises `ValueError`) and registrations roll back on failed
+  plugin activation. Default without plugins: 0 bytes reserved.
+- `BaseDrafter.decode_step_runner_type(base_cls)` (`ModelExecutor._build_graph_owners`):
+  called whenever decode graph owners are constructed or rebuilt on
+  `set_cache_pool` / `recapture_graphs` (skipped on prefill-only ranks).
+  Default returns `base_cls` (`ForwardStepRunner`).
+- `ForwardStepRunner.graph_capture_scope(graph, capture)` and
+  `ModelExecutor.run_target_forward(ctx)`: enter host capture mode
+  (`_is_capture_mode` / `_is_cuda_graph_phase` and `capture_session(graph)`)
+  for custom decode graphs and restore prior flags on normal or exceptional
+  exit, while keeping target execution behind an explicit host entry point.
+- `AdaptiveVerifyLayout.decode_write_locations()` and
+  `owns_recurrent_state_commit` / `layout_owns_recurrent_state_commit(layout)`:
+  a custom layout may return device-resolved decode write locations (bypassing
+  `CacheGroupRouter`'s host `source_rows` gather) and declare ownership of
+  recurrent-state commits so drafter/head paths do not duplicate commits or
+  scatter steps. Default `AdaptiveVerifyLayout` returns `None` and sets
+  `owns_recurrent_state_commit = False`.
+- `DFlash._create_ascend_adaptive_verify()` and `protect_first_draft`:
+  `DefaultDFlashVerifyProvider.create(drafter, *, protect_first_draft)` and
+  `ascend_prefix_lengths(..., *, protect_first_draft)` require the first-draft
+  protection policy (`q >= 2` when budget permits) to be passed explicitly.
+  The in-tree `DFlash` factory passes `protect_first_draft=False`.

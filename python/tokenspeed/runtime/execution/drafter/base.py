@@ -368,6 +368,10 @@ class BaseDrafter:
     def profile_startup(self, executor: ModelExecutor) -> None:
         """Calibrate final decode graphs before live requests are admitted."""
 
+    def decode_step_runner_type(self, base_cls: type) -> type:
+        """Return the decode graph runner class for this drafter; base_cls by default."""
+        return base_cls
+
     def configure_decode_graph_scope(self, *, local: bool) -> None:
         """Select local DP graph shapes only for a drafter declaring support."""
         if local and not self.supports_dp_local_graph:

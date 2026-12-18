@@ -31,16 +31,36 @@ from dataclasses import dataclass
 import numpy as np
 
 
+def _order_gains_protect_first_draft(
+    cum: np.ndarray, valid_mask: np.ndarray
+) -> np.ndarray:
+    """Rank live position-0 first-draft gains ahead of deeper drafts, padded last."""
+    ranks = cum.shape[0]
+    is_first = np.arange(cum.shape[2])[None, None, :] == 0
+    prio = np.where(
+        valid_mask[:, :, None] & is_first,
+        cum + 2.0,
+        np.where(valid_mask[:, :, None], cum, -1.0),
+    )
+    order = np.argsort(-prio.reshape(ranks, -1), axis=1, kind="stable")
+    return np.take_along_axis(cum.reshape(ranks, -1), order, axis=1)
+
+
 @dataclass(frozen=True)
 class VerifyBudgetPolicy:
     enabled: bool
     min_batch_size: int
     verify_width: int
     min_gain: float
+    # Kept optional solely so unmodified GPU/DSpark 4-arg callers retain
+    # unconstrained top-M ranking; Ascend factory callers pass it explicitly.
+    protect_first_draft: bool = False
 
     def __post_init__(self) -> None:
         if type(self.enabled) is not bool:
             raise ValueError("enabled must be a boolean")
+        if type(self.protect_first_draft) is not bool:
+            raise ValueError("protect_first_draft must be a boolean")
         if type(self.min_batch_size) is not int or self.min_batch_size < 1:
             raise ValueError("min_batch_size must be a positive integer")
         if type(self.verify_width) is not int or self.verify_width < 2:
@@ -154,9 +174,11 @@ class VerifyBudgetPolicy:
                 values[i, : len(scores)] = scores
         exp = np.exp(-np.abs(values))
         probabilities = np.where(values >= 0, 1 / (1 + exp), exp / (1 + exp))
-        gains = np.sort(
-            np.cumprod(probabilities, axis=2).reshape(len(rank_scores), -1), axis=1
-        )[:, ::-1]
+        cum = np.cumprod(probabilities, axis=2)
+        if self.protect_first_draft:
+            gains = _order_gains_protect_first_draft(cum, np.isfinite(values[:, :, 0]))
+        else:
+            gains = np.sort(cum.reshape(len(rank_scores), -1), axis=1)[:, ::-1]
         prefix = np.concatenate(
             (np.zeros((len(rank_scores), 1)), np.cumsum(gains, axis=1)), axis=1
         )
@@ -249,7 +271,10 @@ class VerifyBudgetPolicy:
         probabilities = np.where(values >= 0, 1 / (1 + exp), exp / (1 + exp))
         gains = np.cumprod(probabilities, axis=2)
         gains[~known] = 0.0
-        ordered = np.sort(gains.reshape(len(sizes), -1), axis=1)[:, ::-1]
+        if self.protect_first_draft:
+            ordered = _order_gains_protect_first_draft(gains, known)
+        else:
+            ordered = np.sort(gains.reshape(len(sizes), -1), axis=1)[:, ::-1]
         prefix = np.concatenate(
             (np.zeros((len(sizes), 1)), np.cumsum(ordered, axis=1)), axis=1
         )
@@ -283,9 +308,11 @@ class VerifyBudgetPolicy:
         rewards = np.full(len(budgets), live_rows, dtype=np.float64)
         exp = np.exp(-np.abs(values))
         probabilities = np.where(values >= 0, 1 / (1 + exp), exp / (1 + exp))
-        gains = np.sort(
-            np.cumprod(probabilities, axis=2).reshape(len(values), -1), axis=1
-        )[:, ::-1]
+        cum = np.cumprod(probabilities, axis=2)
+        if self.protect_first_draft:
+            gains = _order_gains_protect_first_draft(cum, np.isfinite(values[:, :, 0]))
+        else:
+            gains = np.sort(cum.reshape(len(values), -1), axis=1)[:, ::-1]
         prefix = np.concatenate(
             (np.zeros((len(values), 1)), np.cumsum(gains, axis=1)), axis=1
         )

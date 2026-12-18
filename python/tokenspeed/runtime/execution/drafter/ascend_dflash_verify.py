@@ -59,28 +59,61 @@ from tokenspeed.runtime.execution.drafter.verify_online import (
 logger = logging.getLogger(__name__)
 
 
-def ascend_prefix_lengths(pred_a, active, capacity, force_full_width=None):
+def ascend_prefix_lengths(
+    pred_a, active, capacity, force_full_width=None, *, protect_first_draft: bool
+):
     """Ascend-specific exact top-M survival with optional full-width reservation.
 
     Uses a deterministic pairwise tie-break over the small Ascend decode
     frontier (avoiding backend-specific stable-sort behavior) while leaving
     #4351's GPU ``verify_online.prefix_lengths`` argsort path untouched.
+
+    Caller precondition: on device tensors (CUDA/NPU), ``capacity`` must be at
+    least ``active.sum()`` (every captured decode bucket enforces this; checking
+    it inside a captured graph would force a host sync). On CPU tensors,
+    ``capacity < active.sum()`` raises ``ValueError``.
+
+    When ``force_full_width`` makes ``active + width * forced > capacity``
+    infeasible, falls back cleanly by dropping the forced full-width reservation
+    (graph-safe, zero device sync) so ``sum(qlens) <= capacity`` holds whenever
+    the ``capacity >= active.sum()`` precondition holds.
     """
+    if type(protect_first_draft) is not bool:
+        raise ValueError("protect_first_draft must be a boolean")
+    if capacity < 0:
+        raise ValueError(f"capacity must be nonnegative, got {capacity}")
     bs, width = pred_a.shape
     survival = pred_a.clamp(1e-5, 1 - 1e-4).cumprod(1)
+    active_count = active.sum()
+    if active.device.type == "cpu" and int(active_count.item()) > capacity:
+        raise ValueError(
+            f"capacity {capacity} cannot cover {int(active_count.item())} active anchors"
+        )
     forced = None if force_full_width is None else force_full_width & active
+    if forced is not None:
+        min_required = active_count + forced.sum() * width
+        feasible = min_required <= capacity
+        forced = forced & feasible
     eligible = active if forced is None else active & ~forced
     values = survival.masked_fill(~eligible[:, None], -1).T.flatten()
+    if protect_first_draft:
+        # Unconditional symmetric first-draft protection (q >= 2 when budget allows).
+        # Add +2.0 to live survival so tie-breaking under tight budgets matches CPU
+        # VerifyBudgetPolicy (higher survival wins first, then smaller position/request).
+        first = values[:bs]
+        order = torch.cat((torch.where(first >= 0, first + 2.0, first), values[bs:]))
+    else:
+        order = values
     # Flattening is position-major, so equal scores prefer smaller position then request.
     ids = torch.arange(values.numel(), device=values.device)
     ranks = (
-        (values[None, :] > values[:, None])
-        | ((values[None, :] == values[:, None]) & (ids[None, :] < ids[:, None]))
+        (order[None, :] > order[:, None])
+        | ((order[None, :] == order[:, None]) & (ids[None, :] < ids[:, None]))
     ).sum(1)
     budget = (
-        (capacity - active.sum()).clamp(0, bs * width)
+        (capacity - active_count).clamp(0, bs * width)
         if forced is None
-        else (capacity - active.sum() - forced.sum() * width).clamp(0, bs * width)
+        else (capacity - active_count - forced.sum() * width).clamp(0, bs * width)
     )
     chosen = (ranks.view(width, bs).T < budget) & eligible[:, None]
     if forced is None:
@@ -177,8 +210,12 @@ class DefaultDFlashVerifyProvider:
         rank=0,
         variants=("default",),
         transport_type=GlooVerifyBudgetTransport,
+        protect_first_draft: bool = False,
     ):
+        if type(protect_first_draft) is not bool:
+            raise ValueError("protect_first_draft must be a boolean")
         self.width = width
+        self.protect_first_draft = protect_first_draft
         self.partial_feedback = (
             os.environ.get("TOKENSPEED_VERIFY_PARTIAL_FEEDBACK", "0") == "1"
         )
@@ -291,7 +328,9 @@ class DefaultDFlashVerifyProvider:
         )
 
     @classmethod
-    def create(cls, drafter):
+    def create(cls, drafter, *, protect_first_draft: bool):
+        if type(protect_first_draft) is not bool:
+            raise ValueError("protect_first_draft must be a boolean")
         from tokenspeed.runtime.execution.drafter.verify_budget import (
             VerifyBudgetPolicy,
         )
@@ -342,6 +381,7 @@ class DefaultDFlashVerifyProvider:
             rank=mapping.rank,
             variants=drafter._adaptive_sampler.packed_profile_variants(width),
             transport_type=select_verify_transport(mapping),
+            protect_first_draft=protect_first_draft,
         )
         if mapping.attn.tp_size > 1:
             from tokenspeed.runtime.distributed.process_group_manager import (
@@ -354,7 +394,9 @@ class DefaultDFlashVerifyProvider:
             provider.tp_leader = mapping.attn.tp_group[0]
             provider.broadcast(provider.starts)
         controller = AdaptiveVerifyController(
-            policy=VerifyBudgetPolicy(True, 1, width, 0.02),
+            policy=VerifyBudgetPolicy(
+                True, 1, width, 0.02, protect_first_draft=provider.protect_first_draft
+            ),
             feedback=VerifyFeedback(draft_width=width - 1),
             costs=VerifyCostTable(),
             provider=provider,
@@ -365,6 +407,14 @@ class DefaultDFlashVerifyProvider:
         from tokenspeed.runtime.execution.drafter.verify_sync import global_graph_batch
 
         return global_graph_batch(self._global_graph_scope, ctx, graph_bs)
+
+    def is_native_full_batch(self, batch_size: int) -> bool:
+        """Return True when ``batch_size`` only ever executes full-width native decode."""
+        if batch_size <= 0:
+            return False
+        if batch_size in self._early_native_batches:
+            return True
+        return self.query_capacities(batch_size) == (batch_size * self.width,)
 
     def query_capacities(self, batch_size):
         if self.width == 8:
@@ -449,6 +499,7 @@ class DefaultDFlashVerifyProvider:
                     if self.force_full_width is None
                     else self.force_full_width[:bs]
                 ),
+                protect_first_draft=self.protect_first_draft,
             )
             self.broadcast(qlens)
             write_prefix_layout(qlens, layout)
@@ -805,14 +856,29 @@ class DefaultDFlashVerifyProvider:
             self.stats.clear()
         return result
 
-    def finish_round(self, controller, states, buffers, *, actual_bs, outcomes, qlens):
+    def finish_round(
+        self,
+        controller,
+        states,
+        buffers,
+        *,
+        actual_bs,
+        outcomes,
+        qlens,
+        full_width: bool = False,
+    ):
         accepted, ended = (t[:actual_bs] for t in outcomes)
         self.broadcast(accepted)
         self.broadcast(ended)
-        if self._feedback_graph is None:
-            self.online.observe_step(accepted, ended, qlens[:actual_bs])
-        else:
-            self._feedback_graph.observe(accepted, ended, qlens[:actual_bs])
+        if actual_bs > 0:
+            if self._feedback_graph is None:
+                self.online.observe_step(accepted, ended, qlens[:actual_bs])
+            else:
+                self._feedback_graph.observe(
+                    accepted,
+                    ended,
+                    None if full_width else qlens[:actual_bs],
+                )
         controller.poll()
         if self.rank % self.tp_size:
             return

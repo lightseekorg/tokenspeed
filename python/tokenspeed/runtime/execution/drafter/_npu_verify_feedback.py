@@ -28,9 +28,11 @@ class NpuVerifyFeedback:
         with torch.inference_mode(False), torch.no_grad():
             self.accepted = torch.ones(max_bs, dtype=torch.int32, device=device)
             self.ended = torch.ones(max_bs, dtype=torch.bool, device=device)
+            self.width = int(width)
             self.lengths = torch.full(
                 (max_bs,), width, dtype=torch.int64, device=device
             )
+            self._lengths_full_width = True
             self.graphs = {}
             # Keep every Tensor, including optional telemetry counters. Capture
             # runs the same method, so restore its exact live state afterwards.
@@ -60,11 +62,19 @@ class NpuVerifyFeedback:
                     getattr(online, name).copy_(value)
                 torch.npu.synchronize(device)
 
-    def observe(self, accepted, ended, lengths):
+    def observe(self, accepted, ended, lengths=None):
         with torch.no_grad():
             bs = accepted.numel()
+            if bs == 0:
+                return
             graph = self.graphs[bs]  # All supported sizes were captured at startup.
             self.accepted[:bs].copy_(accepted, non_blocking=True)
             self.ended[:bs].copy_(ended, non_blocking=True)
-            self.lengths[:bs].copy_(lengths, non_blocking=True)
+            if lengths is None:
+                if not self._lengths_full_width:
+                    self.lengths.fill_(self.width)
+                    self._lengths_full_width = True
+            else:
+                self.lengths[:bs].copy_(lengths, non_blocking=True)
+                self._lengths_full_width = False
             graph.replay()

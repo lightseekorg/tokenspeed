@@ -166,12 +166,14 @@ def test_gpu_prefix_lengths_keeps_argsort_and_matches_ascend_without_force():
         pred = torch.rand((bs, width), generator=gen)
         active = torch.tensor([True] * (bs - 1) + [False])
         gpu_q = prefix_lengths(pred, active, cap)
-        npu_q = ascend_prefix_lengths(pred, active, cap)
+        npu_q = ascend_prefix_lengths(pred, active, cap, protect_first_draft=False)
         assert torch.equal(gpu_q, npu_q)
     force = torch.tensor([True, False, False, False])
     active = torch.ones(4, dtype=torch.bool)
     pred = torch.full((4, 7), 0.5)
-    forced_q = ascend_prefix_lengths(pred, active, 16, force_full_width=force)
+    forced_q = ascend_prefix_lengths(
+        pred, active, 16, force_full_width=force, protect_first_draft=False
+    )
     assert int(forced_q[0]) == 8
     assert int(forced_q.sum()) == 16
 
@@ -461,3 +463,75 @@ def test_paged_attention_backend_capture_forwards_packed_kwargs():
         decode_query_indptr=indptr,
     )
     assert leaf.calls == [(2, 0, True, layout, indptr)]
+
+
+def test_sink_positions_uses_cloned_adaptive_verify_positions_surviving_context_exit():
+    """DFlash.prepare_target_forward must bind _sink_positions to cloned adaptive_verify_positions.
+
+    target_forward_context restores input_buffers.positions_buf in its finally block
+    before deferred target verification runs; binding a view of positions_buf would
+    silently compute RoPE with restored unpacked positions.
+    """
+    from types import SimpleNamespace
+
+    from tokenspeed.runtime.execution.adaptive_verify_layout import AdaptiveVerifyLayout
+    from tokenspeed.runtime.execution.drafter.dflash import DFlash
+
+    bs, width, extent = 4, 8, 16
+    orig_positions = torch.arange(100, 100 + bs * width, dtype=torch.long)
+    orig_ids = torch.arange(10, 10 + bs * width, dtype=torch.long)
+    source_rows = torch.tensor(
+        [0, 1, 2, 3, 8, 9, 10, 11, 16, 17, 18, 19, 24, 25, 26, 27], dtype=torch.long
+    )
+    query_start_loc = torch.tensor([0, 4, 8, 12, 16], dtype=torch.int32)
+    layout = AdaptiveVerifyLayout(
+        query_capacity=extent,
+        candidate_width=width,
+        query_start_loc=query_start_loc,
+        source_rows=source_rows,
+    )
+
+    ib = SimpleNamespace(
+        input_ids_buf=orig_ids.clone(),
+        positions_buf=orig_positions.clone(),
+        mrope_positions_buf=torch.zeros((3, bs * width), dtype=torch.long),
+        input_start_offsets_buf=torch.zeros(bs + 1, dtype=torch.int32),
+        ngram_model_kwargs=lambda _n: {},
+    )
+    d = object.__new__(DFlash)
+    d._adaptive_npu = None
+    d._adaptive_verify = None
+    d._native_bs1 = False
+    d._adaptive_query_extent = extent
+    d._adaptive_layout = layout
+    d.spec_num_tokens = width
+    d.input_buffers = ib
+    d._tap_rows = torch.empty((bs * width, 16), dtype=torch.bfloat16)
+    d.target_model = SimpleNamespace(stores_capture_taps=lambda _ctx: False)
+    d._context_cache_locations = lambda _ctx: torch.arange(extent, dtype=torch.long)
+
+    ctx = SimpleNamespace(
+        bs=bs,
+        num_extends=0,
+        input_num_tokens=bs * width,
+        global_num_tokens=[bs * width] * 8,
+        dspark_context_producer=None,
+        adaptive_verify_layout=None,
+        adaptive_verify_candidates=None,
+        adaptive_verify_positions=None,
+        decode_query_indptr=None,
+        target_capture_sink=None,
+        forward_mode=SimpleNamespace(is_idle=lambda: False),
+    )
+
+    expected_packed_pos = orig_positions.index_select(0, source_rows)
+    with d.target_forward_context(ctx):
+        d.prepare_target_forward(ctx)
+        assert d._sink_positions is ctx.adaptive_verify_positions
+        assert torch.equal(d._sink_positions, expected_packed_pos)
+
+    # After target_forward_context exits, positions_buf is restored to unpacked values,
+    # while d._sink_positions MUST still hold the packed positions untouched!
+    assert torch.equal(ib.positions_buf, orig_positions)
+    assert torch.equal(d._sink_positions, expected_packed_pos)
+    assert not torch.equal(d._sink_positions, ib.positions_buf[:extent])
