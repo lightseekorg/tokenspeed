@@ -445,7 +445,9 @@ def _moe_finalize(
         or gemm2_out.stride(1) != 1
         or gemm2_out.shape[1] < hidden_dim
     ):
-        raise ValueError("gemm2_out must be [rows, >= hidden] with unit column stride")
+        raise ValueError(
+            "the route outputs must be [rows, >= hidden] with unit column stride"
+        )
     out = torch.empty(
         (num_tokens, hidden_dim), dtype=torch.bfloat16, device=gemm2_out.device
     )
@@ -453,15 +455,15 @@ def _moe_finalize(
         return out
     top_k = expert_weights.shape[-1]
     if expert_weights.ndim != 2 or expert_weights.shape[0] < num_tokens:
-        raise ValueError("expert_weights must be [tokens, top_k]")
+        raise ValueError("the route weights must be [tokens, top_k]")
     token_order = expanded_idx_to_permuted_idx is None
     if token_order:
         if gemm2_out.shape[0] < num_tokens * top_k:
-            raise ValueError("token-order gemm2_out must hold tokens * top_k rows")
+            raise ValueError("token-order route outputs must hold tokens * top_k rows")
         # The kernel takes no row map; any int32 tensor fills the argument.
         expanded_idx_to_permuted_idx = gemm2_out.new_empty((1,), dtype=torch.int32)
     elif expanded_idx_to_permuted_idx.numel() < num_tokens * top_k:
-        raise ValueError("expanded_idx_to_permuted_idx must hold tokens * top_k rows")
+        raise ValueError("the route row map must hold tokens * top_k rows")
     # Only the first tokens' rows are read, densely in [token, k] order.
     expert_weights = expert_weights[:num_tokens].contiguous()
     expanded_idx_to_permuted_idx = expanded_idx_to_permuted_idx.reshape(-1).contiguous()
