@@ -9,6 +9,11 @@ domain.
 | DWDP16 prefill + DEP16 decode | `serve_dwdp16_dep16.sh` | 32 / first eight nodes | 512 |
 | Standalone DCP8 | `serve_dcp8.sh` | 8 / first two nodes | 64 |
 
+For more deployment options and the latest performance-tuned configurations, see
+[TokenSpeed’s Kimi K3.1 AgentX recipes on InferenceX](https://github.com/SemiAnalysisAI/InferenceX/tree/main/inferencex-e2e/benchmarks/multi_node/srt-slurm-recipes/kimik3.1/tokenspeed/gb300-fp4/agentx).
+For the corresponding concurrency settings, search for `kimik3.1-fp4-gb300-tokenspeed`
+in [`nvidia-master.yaml`](https://github.com/SemiAnalysisAI/InferenceX/blob/main/inferencex-e2e/configs/nvidia-master.yaml).
+
 The PD deployment has 16 attention-DP prefill workers with dense and routed-expert
 weight sharing, followed by 16 attention-DP / MoE EP16 decode workers. Decode
 uses TP4 for the LM head, QKV/output projections and shared experts. The
