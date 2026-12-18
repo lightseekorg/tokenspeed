@@ -88,6 +88,7 @@ void CacheCoordinator::reclaimPoolCapacity(bool mapped) {
     // entries can contribute to the optimistic capacity bound.
     std::vector<std::int64_t> unpinned(mapped ? 0 : groups.size());
     bool has_candidates = false;
+    bool mapped_shortfall = false;
     for (const auto& group : groups) {
         const auto id = group.Id();
         demand[id].blocks_by_bucket.resize(group.Allocator().ShardCount());
@@ -100,12 +101,17 @@ void CacheCoordinator::reclaimPoolCapacity(bool mapped) {
             continue;
         }
         const std::int64_t free = pool.NumFreeSlots(id);
-        if (free < policy.target[id] && available > 0) {
+        if (free >= policy.target[id]) continue;
+        mapped_shortfall = true;
+        if (available > 0) {
             demand[id].any_bucket_blocks = std::min(top_up(free, policy.target[id]), free + available);
             has_candidates = true;
         }
     }
-    if (!has_candidates) return;
+    if (mapped && !mapped_shortfall) backoff.failures = 0;
+    // After a failure, check whether releases restored the shared reserve
+    // even when there are no eviction candidates left.
+    if (!has_candidates && (mapped || backoff.failures == 0)) return;
 
     std::pmr::monotonic_buffer_resource members;
     DeviceEvictionSelection selection{store_, &members};
@@ -139,7 +145,11 @@ void CacheCoordinator::reclaimPoolCapacity(bool mapped) {
             return lo;
         };
         set_shared(policy.shared_scale);
-        if (fits()) return;
+        if (fits()) {
+            backoff.failures = 0;
+            return;
+        }
+        if (!has_candidates) return;
         const auto free = largest_fit(0, policy.shared_scale, fits);
         auto goal = top_up(free, policy.shared_scale);
         set_shared(goal);
