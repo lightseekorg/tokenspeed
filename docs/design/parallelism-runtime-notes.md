@@ -167,7 +167,7 @@ offset in the buffer, so it serves only the performance routes. The distributed
 argmax and the fused all-reduce kernels are off.
 `--force-deterministic-rsag` keeps every collective on NCCL (reductions on the
 fold). `AutoBackend.route` is the one place that decides. For the measured
-basis, see [Numerics envelopes](../../design/numerics.md).
+basis, see [Numerics envelopes](numerics.md).
 
 <a id="shard-large-gpu-dsa-sparse-prefills"></a>
 ## Large GPU DSA sparse prefill sharding

@@ -152,7 +152,7 @@ To select a particular ROCm nightly, pin `tokenspeed`, `tokenspeed-kernel`, and
 versions are available there.
 
 For the nightly publication schedule, replacement behavior, and recovery
-instructions, see [Nightly releases](weekly-release.md#nightly-releases).
+instructions, see [Nightly releases](../operations/weekly-release.md#nightly-releases).
 
 ### From source
 
