@@ -718,7 +718,7 @@ const museSparkAmdArgs = (layout: string[], tuning: string[]) => [
 const museSparkAmdEnv = ["DEBUG_HIP_FORCE_GRAPH_QUEUES=1", "DEBUG_HIP_GRAPH_BATCH_SIZE=1"];
 
 const museSparkSchedulerNote =
-  "The prefill interval flags need a tokenspeed-scheduler release that includes them.";
+  "The prefill interval flags need a tokenspeed-engine release that includes them.";
 
 // The Kimi K2 DFlash toggle, shown for the checkpoint its draft was trained for.
 const kimiK2Dflash = (ckpt: string, draft: string): Option => ({

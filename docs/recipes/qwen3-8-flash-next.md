@@ -39,7 +39,8 @@ On GB300 and B300, the **NVFP4** configuration serves one replica per GPU. It
 is an [agentic configuration](models.md#agentic-configurations) from the
 [InferenceX Qwen3.8-Flash-Next B300 recipe](https://github.com/SemiAnalysisAI/InferenceX/tree/main/inferencex-e2e/benchmarks/single_node/srt-slurm-recipes/qwen3.8next/tokenspeed/b300-fp4/agentx),
 which InferenceX also runs on GB300. The command serves a 262,144-token
-context with TRT-LLM attention and MoE kernels for the target and the draft,
+context with TRT-LLM MoE kernels for the target and the draft and TRT-LLM
+attention for the draft (the target's QSA layers always use the `qsa` backend),
 an FP8 E4M3 KV cache, BF16 SSM state, and three MTP steps. The MTP draft takes
 its own quantization from the checkpoint
 (`--speculative-draft-model-quantization modelopt_mixed`).

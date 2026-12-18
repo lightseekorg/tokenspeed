@@ -237,7 +237,7 @@ During HTTP-mode Prefill startup, all ranks initialize their KV peers before
 starting the EPD listeners. This allows the transfer library to finish
 selecting and binding its ports before the listeners request their ports.
 
-The sender's `PushFull` measurement covers the physical fanout after the
+The sender's `tokenspeed:encoder_transfer_seconds` measurement covers the physical fanout after the
 send worker dequeues a job. It remains distinct from image preparation,
 Encoder queuing, device output copy, and Prefill scheduling. Setting
 `TS_HOST_LOG=info,ts_pd::epd::sender=trace` on a candidate Encoder also logs

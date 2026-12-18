@@ -266,7 +266,7 @@ The following constraints apply across deployment topologies:
   indexer follows DeepSeek-V3.2, and loading fails on a `dsa_config` or
   indexer tensor that doesn't match it.
 - **Verify rows**: Speculative verification takes up to 8 query rows per
-  request on Blackwell and up to 6 on gfx950.
+  request on Blackwell and on gfx950.
 - **Tensor parallelism**: The DSA layers run attention TP only. TokenSpeed
   refuses the Kimi K3 QKV and output projection TP subgroups at startup.
 - **Layerwise PD prefill**: A PD prefill server that streams KV layer by layer

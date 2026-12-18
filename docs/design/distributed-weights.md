@@ -37,7 +37,7 @@ manifests, reconstructs complete per-expert constants, and binds stable
 full-expert tensor views before tuning and cache sizing.
 
 The kernel-package factory dispatches the storage implementation. CUDA driver,
-fabric and virtual-memory details remain under `tokenspeed-kernel/thirdparty`.
+fabric and virtual-memory details remain under the kernel package's `thirdparty` directory.
 The CUDA implementation maps each layer's local expert region to permanent
 source storage and remote regions to one of two reusable staging pools. Source
 pages that straddle expert boundaries receive their missing immutable edge bytes
