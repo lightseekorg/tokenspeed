@@ -121,6 +121,10 @@ export default defineConfig({
             text: "Precision and quantization",
             link: "/configuration/precision"
           },
+          {
+            text: "FP8 block storage with BF16 computation",
+            link: "/configuration/w8a16-fp8-block"
+          },
           { text: "Backend selection", link: "/configuration/backends" },
           {
             text: "Scheduler and memory",
@@ -197,16 +201,8 @@ export default defineConfig({
                 link: "/serving/parallelism/emulation"
               },
               {
-                text: "Plugin registration at startup",
-                link: "/serving/parallelism/startup-plugins"
-              },
-              {
                 text: "Validate a parallel deployment",
                 link: "/serving/parallelism/validation"
-              },
-              {
-                text: "Parallelism runtime notes",
-                link: "/serving/parallelism/runtime-notes"
               }
             ]
           },
@@ -235,64 +231,84 @@ export default defineConfig({
         ]
       },
       {
-        text: "Advanced guides",
+        text: "Develop and extend",
         items: [
-          {
-            text: "Measure startup timing",
-            link: "/guides/startup-timing"
-          },
-          {
-            text: "Reload the forward pass during development",
-            link: "/guides/forward-reload"
-          },
-          {
-            text: "Sampling probability calibration",
-            link: "/guides/sampling-calibration"
-          },
-          {
-            text: "FP8 block storage with BF16 computation",
-            link: "/guides/w8a16-fp8-block"
-          }
+          { text: "Reload the forward pass during development", link: "/guides/forward-reload" },
+          { text: "Measure startup timing", link: "/guides/startup-timing" },
+          { text: "Sampling probability calibration", link: "/guides/sampling-calibration" },
+          { text: "Metric output plugins", link: "/guides/metrics-plugins" }
         ]
       },
       {
         text: "Operations",
         items: [
-          { text: "Biweekly releases", link: "/guides/weekly-release" },
-          {
-            text: "L3 release validation and rollback",
-            link: "/operations/l3-release-validation"
-          },
-          {
-            text: "Ascend NPU ARM operator CI",
-            link: "/operations/npu-operator-ci"
-          },
-          { text: "Metric output plugins", link: "/operations/metrics-plugins" }
+          { text: "Publish and recover releases", link: "/operations/weekly-release" },
+          { text: "L3 release validation and rollback", link: "/operations/l3-release-validation" },
+          { text: "Ascend NPU ARM operator CI", link: "/operations/npu-operator-ci" }
         ]
       },
       {
         text: "Architecture and decisions",
         items: [
           {
-            text: "Design notes",
+            text: "Scheduling and cache",
             collapsed: true,
             items: [
+              { text: "Event loop", link: "/design/event-loop" },
+              { text: "Scheduler", link: "/design/scheduler" },
+              { text: "Cache concepts", link: "/design/cache-concepts" },
+              { text: "Asynchronous global L3 cache", link: "/design/async-l3-cache" },
+              { text: "Prefill delay", link: "/design/prefill-delay" },
+              { text: "Cache observations", link: "/design/cache-observations" }
+            ]
+          },
+          {
+            text: "Execution path",
+            collapsed: true,
+            items: [
+              { text: "Unified decode path", link: "/design/unified_path" },
+              { text: "Attention prologue", link: "/design/attention-prologue" },
+              { text: "Decode monokernels", link: "/design/monokernel" },
+              { text: "Prefill row junctions", link: "/design/row-junction" },
+              { text: "KDA prefill CUDA graphs", link: "/design/kda-prefill-subgraphs" },
+              { text: "Draft-tree speculation", link: "/design/tree-speculation" },
+              { text: "Full-vocabulary binary output", link: "/design/full-vocabulary-output" }
+            ]
+          },
+          {
+            text: "Numerics and weights",
+            collapsed: true,
+            items: [
+              { text: "Numerics envelopes", link: "/design/numerics" },
+              { text: "FlatQuant W4A4", link: "/design/w4a4" },
+              { text: "Distributed immutable expert weights", link: "/design/distributed-weights" },
               {
-                text: "Event loop design",
-                link: "/design/event-loop"
-              },
-              {
-                text: "Cache concepts",
-                link: "/design/cache-concepts"
-              },
-              {
-                text: "Scheduler design",
-                link: "/design/scheduler"
-              },
-              {
-                text: "Unified decode path",
-                link: "/design/unified_path"
+                text: "Ascend ACL Graph Memory Saver",
+                link: "/design/ascend-acl-graph-memory-saver"
               }
+            ]
+          },
+          {
+            text: "Parallelism and disaggregation",
+            collapsed: true,
+            items: [
+              { text: "Parallelism runtime notes", link: "/design/parallelism-runtime-notes" },
+              {
+                text: "DeepSeek V4.1 context parallelism",
+                link: "/design/deepseek-v41-context-parallelism"
+              },
+              { text: "Multimodal admission with EPD", link: "/design/epd_admission" },
+              { text: "EPD encode metrics", link: "/design/encoder-metrics" }
+            ]
+          },
+          {
+            text: "Plugins and observability",
+            collapsed: true,
+            items: [
+              { text: "Plugin registration", link: "/design/plugin-registration" },
+              { text: "Plugin server arguments", link: "/design/plugin-server-args" },
+              { text: "Multiprocess metric ownership", link: "/design/metrics" },
+              { text: "OTLP trace export", link: "/design/tracing" }
             ]
           },
           {

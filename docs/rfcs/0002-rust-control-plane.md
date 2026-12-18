@@ -300,7 +300,7 @@ rank 0), `KVTransferMetrics` in the PD connection, and `RequestMetrics` in
 Prometheus export becomes native with the same names, so dashboards do not
 change.
 
-The [metric output plugins](../operations/metrics-plugins.md) keep their contract for
+The [metric output plugins](../guides/metrics-plugins.md) keep their contract for
 plugin authors: the `tokenspeed.plugins` entry point,
 `register_metric_reporter`, `MetricEventSink`, `MetricNodeSession`,
 `--metrics-reporters`, and
