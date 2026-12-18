@@ -205,6 +205,7 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
     nb::enum_<tokenspeed::ShortPrefillAging>(scheduler_config, "ShortPrefillAging")
         .value("Bypass", tokenspeed::ShortPrefillAging::kBypass)
         .value("WaitRounds", tokenspeed::ShortPrefillAging::kWaitRounds)
+        .value("WaitTime", tokenspeed::ShortPrefillAging::kWaitTime)
         .value("Disabled", tokenspeed::ShortPrefillAging::kDisabled);
     nb::enum_<tokenspeed::PrefillSchedulingPolicyKind>(scheduler_config, "PrefillSchedulingPolicy")
         .value("Fifo", tokenspeed::PrefillSchedulingPolicyKind::kFifo)
@@ -279,6 +280,7 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
         .def_rw("prefill_scheduling_policy", &tokenspeed::SchedulerConfig::prefill_scheduling_policy)
         .def_rw("enable_short_prefill_first", &tokenspeed::SchedulerConfig::enable_short_prefill_first)
         .def_rw("short_prefill_aging", &tokenspeed::SchedulerConfig::short_prefill_aging)
+        .def_rw("short_prefill_wait_seconds", &tokenspeed::SchedulerConfig::short_prefill_wait_seconds)
         .def_rw("max_kv_page_num", &tokenspeed::SchedulerConfig::max_kv_page_num)
         .def_rw("max_batch_size", &tokenspeed::SchedulerConfig::max_batch_size)
         .def_rw("max_resident_requests", &tokenspeed::SchedulerConfig::max_resident_requests)

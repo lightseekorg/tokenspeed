@@ -260,6 +260,85 @@ def test_short_prefill_aging_reaches_the_scheduler(aging, expected):
     assert cfg.short_prefill_aging == ts.SchedulerConfig.ShortPrefillAging[expected]
 
 
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ["--enable-short-prefill-first"],
+        [
+            "--prefill-scheduling-policy",
+            "short-prefill-first",
+            "--data-parallel-size",
+            "2",
+            "--attn-tp-size",
+            "1",
+        ],
+    ],
+)
+def test_wait_time_reaches_scheduler(flags):
+    args = prepare_server_args(
+        [
+            "--model",
+            "x",
+            *flags,
+            "--short-prefill-aging",
+            "wait-time",
+            "--short-prefill-wait-seconds",
+            "900",
+        ]
+    )
+    cfg = _config(args, _specs(num_host_pages=0, num_snapshot_pages=1, max_retracted=0))
+    assert cfg.short_prefill_aging == ts.SchedulerConfig.ShortPrefillAging.WaitTime
+    assert cfg.short_prefill_wait_seconds == 900
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ["--attn-tp-size", "2"],
+        ["--pipeline-parallel-size", "2", "--disaggregation-mode", "prefill"],
+    ],
+)
+def test_wait_time_rejects_mirrored_schedulers(flags):
+    with pytest.raises(ValueError, match="single rank per replica"):
+        prepare_server_args(
+            [
+                "--model",
+                "x",
+                "--prefill-scheduling-policy",
+                "short-prefill-first",
+                "--short-prefill-aging",
+                "wait-time",
+                "--short-prefill-wait-seconds",
+                "900",
+                *flags,
+            ]
+        )
+
+
+@pytest.mark.parametrize(
+    "aging,seconds",
+    [
+        ("none", "900"),
+        ("wait-time", None),
+        ("wait-time", "0"),
+        ("wait-time", str(2**31)),
+    ],
+)
+def test_wait_time_requires_its_own_positive_limit(aging, seconds):
+    flags = [] if seconds is None else ["--short-prefill-wait-seconds", seconds]
+    with pytest.raises(ValueError, match="--short-prefill-wait-seconds"):
+        prepare_server_args(
+            [
+                "--model",
+                "x",
+                "--enable-short-prefill-first",
+                "--short-prefill-aging",
+                aging,
+                *flags,
+            ]
+        )
+
+
 @pytest.mark.parametrize("aging", ["wait-rounds", "none"])
 def test_nondefault_aging_requires_short_prefill_ordering(aging):
     with pytest.raises(

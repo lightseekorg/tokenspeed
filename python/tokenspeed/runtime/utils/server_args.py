@@ -81,7 +81,7 @@ from tokenspeed.runtime.utils.spec_block_geometry import (
 
 logger = get_colorful_logger(__name__)
 
-_SHORT_PREFILL_AGING_MODES = ("bypass", "wait-rounds", "none")
+_SHORT_PREFILL_AGING_MODES = ("bypass", "wait-rounds", "none", "wait-time")
 
 # Spec-decode overshoot spans the physical KV extent must absorb past the
 # logical context_len. The overlap scheduler steps a finished request at most
@@ -555,6 +555,7 @@ class ServerArgs:
     prefill_scheduling_policy: str | None = None
     enable_short_prefill_first: bool = False
     short_prefill_aging: str = "bypass"
+    short_prefill_wait_seconds: int | None = None
     # The fused engine's prefill-delay gate (docs/design/prefill-delay.md):
     # prefill work is held for a window of decode rounds and then batched, so
     # a scattered prompt does not interrupt every rank's decode. Unset keeps
@@ -4046,6 +4047,25 @@ class ServerArgs:
                     "--prefill-scheduling-policy cannot be combined with "
                     "--enable-short-prefill-first; choose one prefill policy"
                 )
+        if self.short_prefill_aging == "wait-time":
+            # Rank-local clocks can cross the threshold in different rounds.
+            if not self.emulate_rank_zero and (
+                self.mapping.has_pp or self.mapping.attn.tp_size > 1
+            ):
+                raise ValueError(
+                    "--short-prefill-aging wait-time requires a single rank per replica"
+                )
+            if (
+                self.short_prefill_wait_seconds is None
+                or not 0 < self.short_prefill_wait_seconds < 2**31
+            ):
+                raise ValueError(
+                    "wait-time requires positive int32 --short-prefill-wait-seconds"
+                )
+        elif self.short_prefill_wait_seconds is not None:
+            raise ValueError(
+                "--short-prefill-wait-seconds requires --short-prefill-aging wait-time"
+            )
         if self.short_prefill_aging not in _SHORT_PREFILL_AGING_MODES:
             raise ValueError(
                 f"Unknown --short-prefill-aging: {self.short_prefill_aging!r}"
@@ -4540,13 +4560,20 @@ class ServerArgs:
             "Cannot be combined with --prefill-scheduling-policy.",
         )
         parser.add_argument(
+            "--short-prefill-wait-seconds",
+            type=int,
+            help="With wait-time aging, prioritize first chunks waiting this many seconds in arrival order.",
+        )
+        parser.add_argument(
             "--short-prefill-aging",
             choices=_SHORT_PREFILL_AGING_MODES,
             default=ServerArgs.short_prefill_aging,
             help="With short-prefill-first scheduling, bypass promotes the oldest "
             "prompt after eight later admissions. From its fourth eligible "
             "prefill round, wait-rounds ranks each waiting prompt at no more "
-            "than one chunk of work. With none, a long prompt can wait indefinitely "
+            "than one chunk of work. On single-rank replicas, wait-time promotes "
+            "prompts after --short-prefill-wait-seconds. "
+            "With none, a long prompt can wait indefinitely "
             "for its first chunk while shorter prompts keep arriving.",
         )
         parser.add_argument(
