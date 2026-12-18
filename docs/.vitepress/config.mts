@@ -11,7 +11,7 @@ export default defineConfig({
   markdown: {
     theme: {
       light: "github-light",
-      dark: "github-dark-dimmed"
+      dark: "github-dark"
     }
   },
   head: [
@@ -27,7 +27,7 @@ export default defineConfig({
       "link",
       {
         rel: "preload",
-        href: "/tokenspeed/fonts/inter-latin.woff2",
+        href: "/tokenspeed/fonts/mona-sans-vf.woff2",
         as: "font",
         type: "font/woff2",
         crossorigin: "anonymous"
@@ -74,7 +74,6 @@ export default defineConfig({
       },
       {
         text: "Model recipes",
-        collapsed: true,
         items: [
           { text: "Model recipes", link: "/recipes/models" },
           { text: "Amazon Ergo", link: "/recipes/ergo" },
@@ -123,7 +122,6 @@ export default defineConfig({
       },
       {
         text: "Configuration",
-        collapsed: true,
         items: [
           { text: "Server parameters", link: "/configuration/server" },
           {
@@ -250,7 +248,6 @@ export default defineConfig({
       },
       {
         text: "Advanced guides",
-        collapsed: true,
         items: [
           {
             text: "Measure startup timing",
@@ -272,7 +269,6 @@ export default defineConfig({
       },
       {
         text: "Operations",
-        collapsed: true,
         items: [
           { text: "Biweekly releases", link: "/guides/weekly-release" },
           {
@@ -288,7 +284,6 @@ export default defineConfig({
       },
       {
         text: "Architecture and decisions",
-        collapsed: true,
         items: [
           {
             text: "Design notes",
