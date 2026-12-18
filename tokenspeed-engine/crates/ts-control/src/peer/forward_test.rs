@@ -862,6 +862,42 @@ fn layout_replies_are_scoped_to_one_live_discovery_and_its_deadline() {
 }
 
 #[test]
+fn only_uncollected_votes_need_an_immediate_pass() {
+    let layout = layout();
+    let (attempt, key, offer, _, reply) = tiered_offer(&layout, [PeerTier::Device; 2], 0);
+    let query = Attempt::new(attempt.lookup)
+        .query(&key.reader, &layout, &key.holder, layout.clone())
+        .unwrap();
+    let (mut c, _) = Control::new(
+        Instant::now(),
+        layout,
+        0,
+        key.holder.clone(),
+        None,
+        Arc::default(),
+        Arc::new(NoPush),
+        0,
+        0,
+        Duration::from_secs(1),
+    );
+    assert!(!c.has_pending_votes());
+    c.proposals.push((0, query, reply));
+    assert!(c.has_work());
+    assert!(!c.has_pending_votes());
+    assert_eq!(Report::decode(&c.report()).unwrap().proposals.len(), 1);
+    assert!(!c.has_pending_votes());
+    c.votes.push(Vote {
+        key,
+        offer: offer.id,
+        stage: PINNED,
+        value: 1,
+    });
+    assert!(c.has_pending_votes());
+    assert_eq!(Report::decode(&c.report()).unwrap().votes.len(), 1);
+    assert!(!c.has_pending_votes());
+}
+
+#[test]
 fn an_offer_must_extend_the_local_prefix() {
     let layout = layout();
     for (local_tokens, expected) in [(7, 8), (8, 0), (9, 0)] {

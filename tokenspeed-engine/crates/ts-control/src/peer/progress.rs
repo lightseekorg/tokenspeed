@@ -138,6 +138,12 @@ impl Progress {
                             reads.as_deref(),
                             &mut round,
                         )?;
+                        // A vote produced by this pass is input to the
+                        // next one. Skip the polling delay once, but reacquire the
+                        // scheduler and agree on the window as usual.
+                        if leader && c.has_pending_votes() {
+                            thread::current().unpark();
+                        }
                         if round.has_feedback() && tx.send(Ok(round)).is_err() {
                             break;
                         }
