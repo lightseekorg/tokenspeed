@@ -22,9 +22,13 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 import torch
 from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.platform import current_platform
+
+RouterBiasSpace = Literal["logit", "score"]
 
 
 @triton.jit
@@ -50,6 +54,7 @@ def _sigmoid_bias_topk_routing_kernel(
     num_experts: tl.constexpr,
     routed_scaling_factor: tl.constexpr,
     renormalize: tl.constexpr,
+    BIAS_ON_LOGITS: tl.constexpr,
     local_offset: tl.constexpr,
     num_local: tl.constexpr,
     tile: tl.constexpr,
@@ -78,7 +83,9 @@ def _sigmoid_bias_topk_routing_kernel(
         correction_bias_ptr + offs_e, mask=expert_mask, other=-float("inf")
     ).to(tl.float32)
     scores = tl.sigmoid(logits)
-    choice_scores = scores + bias[None, :]
+    choice_scores = (
+        (logits + bias[None, :]) if BIAS_ON_LOGITS else (scores + bias[None, :])
+    )
     choice_scores = tl.where(
         expert_mask[None, :] & (choice_scores == choice_scores),
         choice_scores,
@@ -190,6 +197,8 @@ def triton_sigmoid_bias_topk_routing(
     num_local_experts: int,
     routing: object,
     enable_pdl: bool,
+    *,
+    bias_space: RouterBiasSpace,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Select the biased-sigmoid top-k experts and fill one trtllm-gen routing slot.
 
@@ -212,10 +221,15 @@ def triton_sigmoid_bias_topk_routing(
             ``cta_idx_xy_to_mn_limit`` and ``num_non_exiting_ctas`` receive
             what flashinfer's own routing kernel writes.
         enable_pdl: Enable NVIDIA programmatic dependent launch.
+        bias_space: Whether ``correction_bias`` is added in ``"score"`` space
+            (``sigmoid(logits) + bias``) or ``"logit"`` space
+            (``logits + bias``).
 
     Returns:
         ``(topk_weights, topk_ids)``: FP32 and int32 ``[num_tokens, topk]``.
     """
+    if bias_space not in ("logit", "score"):
+        raise ValueError(f"bias_space must be 'logit' or 'score', got {bias_space!r}")
     num_tokens, num_experts = router_logits.shape
     if num_tokens > MAX_TOKENS or num_tokens == 0:
         raise ValueError(f"the fused routing serves 1 to {MAX_TOKENS} tokens")
@@ -262,6 +276,7 @@ def triton_sigmoid_bias_topk_routing(
         num_experts=num_experts,
         routed_scaling_factor=routed_scaling_factor,
         renormalize=normalize_topk_weights,
+        BIAS_ON_LOGITS=bias_space == "logit",
         local_offset=local_expert_offset,
         num_local=num_local_experts,
         tile=routing.tile_n,

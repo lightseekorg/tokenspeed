@@ -43,6 +43,7 @@ _FINALIZE_ROW_PROGRAM_MIN_PROGRAMS_PER_SM = 6
 
 __all__ = [
     "add3",
+    "clamped_relu2",
     "fused_gate_sigmoid_mul_add",
     "fused_swiglu_fp8_ue8m0",
     "fused_swiglu_fp8_ue8m0_masked_packed",
@@ -2306,6 +2307,114 @@ def relu2(
         num_warps=4,
         **({"launch_pdl": True} if enable_pdl else {}),
     )
+    return out
+
+
+@triton.jit(do_not_specialize=["stride_x", "stride_out", "n_cols"])
+def _clamped_relu2_kernel(
+    x_ptr,
+    out_ptr,
+    stride_x,
+    stride_out,
+    n_cols,
+    clamp_scale,
+    inv_clamp_scale,
+    BLOCK: tl.constexpr,
+    ENABLE_PDL: tl.constexpr,
+):
+    """Apply ``relu(clamp_scale * tanh(x / clamp_scale)) ** 2`` in FP32.
+
+    Matches the NemoChonk dense/shared MLP rounding point: keeps FP32 through ``tanh``, ``relu``, and the square, rounding once on the
+    store to ``out_ptr``'s dtype.
+    """
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    mask = cols < n_cols
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
+    x = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=0.0).to(tl.float32)
+    clamped = clamp_scale * libdevice.tanh(x * inv_clamp_scale)
+    # Propagate NaNs: ``NaN < 0.0`` is False so NaNs survive to the square.
+    positive = tl.where(clamped < 0.0, 0.0, clamped)
+    y = positive * positive
+    tl.store(
+        out_ptr + row * stride_out + cols,
+        y.to(out_ptr.dtype.element_ty),
+        mask=mask,
+    )
+
+
+def clamped_relu2(
+    x: torch.Tensor,
+    *,
+    clamp_scale: float,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Tanh-clamped squared ReLU: ``relu(L * tanh(x / L)) ** 2``.
+
+    Evaluates ``tanh``, ``relu``, and the square in FP32 and rounds once on
+    store, matching the NemoChonk dense and shared-expert MLPs.
+
+    Args:
+        x: Floating-point tensor with a contiguous last dimension.
+        clamp_scale: Positive tanh soft-clamp scale ``L`` (e.g. ``16.0``).
+        out: Optional output tensor matching ``x``'s shape, dtype, and device
+            with a contiguous last dimension.
+
+    Returns:
+        Output tensor of ``x``'s shape and dtype (``out`` when supplied).
+    """
+    if isinstance(clamp_scale, bool) or clamp_scale <= 0.0:
+        raise ValueError(f"clamp_scale must be positive, got {clamp_scale!r}")
+    if x.ndim == 0 or x.stride(-1) != 1:
+        raise ValueError("clamped_relu2 requires >= 1D input with stride(-1) == 1")
+    if out is None:
+        out = torch.empty_like(x, memory_format=torch.contiguous_format)
+    else:
+        if out.shape != x.shape or out.dtype != x.dtype or out.device != x.device:
+            raise ValueError("out must match x's shape, dtype, and device")
+        if out.stride(-1) != 1:
+            raise ValueError("out must have stride(-1) == 1")
+    if x.numel() == 0:
+        return out
+    if not x.is_cuda:
+        inv_scale = 1.0 / float(clamp_scale)
+        clamped = float(clamp_scale) * torch.tanh(x.float() * inv_scale)
+        y = torch.relu(clamped).square().to(x.dtype)
+        out.copy_(y)
+        return out
+
+    cols = x.shape[-1]
+    if x.ndim == 2:
+        flat_x = x
+    else:
+        flat_x = x.contiguous().reshape(-1, cols)
+    kernel_out = (
+        out
+        if out.ndim == 2 or out.is_contiguous()
+        else torch.empty_like(out, memory_format=torch.contiguous_format)
+    )
+    flat_out = kernel_out if kernel_out.ndim == 2 else kernel_out.reshape(-1, cols)
+    rows = flat_x.shape[0]
+    block = 1024
+    enable_pdl = pdl_enabled()
+    inv_cap, cap32 = tanh_softcap_scalars(float(clamp_scale))
+    _clamped_relu2_kernel[(rows, triton.cdiv(cols, block))](
+        flat_x,
+        flat_out,
+        flat_x.stride(0),
+        flat_out.stride(0),
+        cols,
+        cap32,
+        inv_cap,
+        BLOCK=block,
+        ENABLE_PDL=enable_pdl,
+        num_warps=4,
+        **({"launch_pdl": True} if enable_pdl else {}),
+    )
+    if kernel_out is not out:
+        out.copy_(kernel_out)
     return out
 
 

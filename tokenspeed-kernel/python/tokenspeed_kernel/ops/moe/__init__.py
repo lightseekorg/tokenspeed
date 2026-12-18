@@ -1129,6 +1129,7 @@ def _moe_sigmoid_bias_topk(
     correction_bias: torch.Tensor,
     topk: int,
     *,
+    bias_space: Literal["logit", "score"],
     routed_scaling_factor: float = 1.0,
     normalize_topk_weights: bool = True,
     logical_to_physical_map: torch.Tensor | None = None,
@@ -1138,7 +1139,7 @@ def _moe_sigmoid_bias_topk(
     out: tuple[torch.Tensor, torch.Tensor] | None = None,
     num_token_non_padded: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Select experts using ``sigmoid(logits) + correction_bias``.
+    """Select experts using ``sigmoid(logits) + bias`` or ``logits + bias``.
 
     Args:
         router_logits: Router logits with shape ``[tokens, experts]``.
@@ -1161,12 +1162,17 @@ def _moe_sigmoid_bias_topk(
             to route; later rows (a padded graph's filler) get ids -1 and
             weights 0. Only kernels declaring the ``num_token_non_padded``
             feature are selected, and they must also apply any dispatch map.
+        bias_space: Whether ``correction_bias`` is added in ``"score"`` space
+            (``sigmoid(logits) + bias``) or ``"logit"`` space
+            (``logits + bias``). Weights are always unbiased sigmoid scores.
 
     Returns:
         ``(topk_weights, topk_ids)`` with shapes ``[tokens, topk]``. Supplied
         output buffers are returned in place. Without buffers, weights use
         ``weights_dtype`` and IDs use INT32. A dispatch map produces physical IDs.
     """
+    if bias_space not in ("logit", "score"):
+        raise ValueError(f"bias_space must be 'logit' or 'score', got {bias_space!r}")
     if router_logits.dim() != 2:
         raise ValueError("router_logits must have shape [tokens, experts]")
     tokens, experts = router_logits.shape
@@ -1234,10 +1240,14 @@ def _moe_sigmoid_bias_topk(
         "weights_dtype": out[0].dtype if out is not None else weights_dtype,
         "ids_dtype": out[1].dtype if out is not None else torch.int32,
     }
-    bound, features = {}, None
+    bound: dict[str, Any] = {}
+    feature_set: set[str] = set()
     if num_token_non_padded is not None:
-        bound = {"num_token_non_padded": num_token_non_padded}
-        features = frozenset({"num_token_non_padded"})
+        bound["num_token_non_padded"] = num_token_non_padded
+        feature_set.add("num_token_non_padded")
+    if bias_space == "logit":
+        feature_set.add("logit_bias_space")
+    features = frozenset(feature_set) if feature_set else None
     if logical_to_physical_map is not None and (
         (override is not None and override.endswith("_mapped"))
         or (
@@ -1276,6 +1286,8 @@ def _moe_sigmoid_bias_topk(
                 weights_dtype=weights_dtype,
                 **bound,
             )
+            if spec is not None and "logit_bias_space" in spec.features:
+                kwargs["bias_space"] = bias_space
             if supports_output_buffers:
                 topk_weights, topk_ids = mapped_kernel(**kwargs, out=out)
             else:
@@ -1308,6 +1320,8 @@ def _moe_sigmoid_bias_topk(
         weights_dtype=weights_dtype,
         **bound,
     )
+    if spec is not None and "logit_bias_space" in spec.features:
+        kwargs["bias_space"] = bias_space
     if supports_output_buffers:
         topk_weights, topk_ids = kernel(**kwargs, out=out)
     else:
@@ -1366,6 +1380,8 @@ def moe_sigmoid_bias_topk_routing(
     num_local_experts: int,
     routing: object,
     enable_pdl: bool,
+    *,
+    bias_space: Literal["logit", "score"],
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Select experts as ``moe_sigmoid_bias_topk`` does and fill ``routing`` in the same launch.
 
@@ -1388,6 +1404,7 @@ def moe_sigmoid_bias_topk_routing(
         num_local_experts=num_local_experts,
         routing=routing,
         enable_pdl=enable_pdl,
+        bias_space=bias_space,
     )
 
 
@@ -1445,6 +1462,7 @@ def moe_topk(
     image_bias: torch.Tensor | None = None,
     image_token_mask: torch.Tensor | None = None,
     random_routing: tuple[torch.Tensor, int] | None = None,
+    bias_space: Literal["logit", "score"] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Produce expert weights and ids using a registered MoE TopK kernel.
 
@@ -1564,6 +1582,22 @@ def moe_topk(
         raise ValueError("topk_indices_dtype must be torch.int32 or torch.int64")
     if not topk_weights_dtype.is_floating_point:
         raise ValueError("topk_weights_dtype must be a floating-point dtype")
+    if score_function == "sigmoid":
+        if bias_space not in ("logit", "score"):
+            raise ValueError(
+                "sigmoid routing requires an explicit bias_space ('logit' or "
+                f"'score'), got {bias_space!r}"
+            )
+        if bias_space == "logit" and router_logits is None:
+            raise ValueError(
+                "bias_space='logit' is supported only for sigmoid routing over "
+                "router_logits"
+            )
+    elif bias_space is not None:
+        raise ValueError(
+            f"bias_space applies only to sigmoid routing, got {bias_space!r} "
+            f"for {score_function!r}"
+        )
     if num_token_non_padded is not None and (
         score_function != "sigmoid" or router_logits is None
     ):
@@ -1664,6 +1698,7 @@ def moe_topk(
             solution=solution,
             out=out,
             num_token_non_padded=num_token_non_padded,
+            bias_space=bias_space,
         )
         return topk_weights, topk_ids.to(topk_indices_dtype)
 

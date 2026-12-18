@@ -54,6 +54,7 @@ from tokenspeed_kernel.ops.moe._triton.latent_input import (
     triton_latent_input_packed,
 )
 from tokenspeed_kernel.ops.moe._triton.minimax_topk import (
+    RouterBiasSpace,
     minimax_biased_grouped_topk,
 )
 from tokenspeed_kernel.ops.moe._triton.mxfp4 import _moe as _triton_mxfp4_moe_impl
@@ -142,7 +143,7 @@ register_kernel(
         "router_logits", "dense", {torch.float16, torch.bfloat16, torch.float32}
     ),
     priority=Priority.PERFORMANT,
-    features=frozenset({"num_token_non_padded"}),
+    features=frozenset({"num_token_non_padded", "logit_bias_space"}),
     traits={"supports_output_buffers": frozenset({True})},
 )
 def triton_minimax_sigmoid_bias_topk(
@@ -152,6 +153,7 @@ def triton_minimax_sigmoid_bias_topk(
     topk: int,
     routed_scaling_factor: float,
     normalize_topk_weights: bool,
+    bias_space: RouterBiasSpace,
     weights_dtype: torch.dtype = torch.float32,
     out: tuple[torch.Tensor, torch.Tensor] | None = None,
     num_token_non_padded: torch.Tensor | None = None,
@@ -165,6 +167,8 @@ def triton_minimax_sigmoid_bias_topk(
 
     ``num_token_non_padded`` is an optional [1] INT32 device count of leading
     rows to route; later rows get ids -1 and weights 0. None routes every row.
+    ``bias_space`` selects whether ``correction_bias`` is added in ``"score"``
+    space (``sigmoid(logits) + bias``) or ``"logit"`` space (``logits + bias``).
     """
     if out is not None and not normalize_topk_weights and out[0].dtype != torch.float32:
         raise ValueError(
@@ -184,6 +188,7 @@ def triton_minimax_sigmoid_bias_topk(
         num_token_non_padded=num_token_non_padded,
         weights_dtype=weights_dtype if normalize_topk_weights else torch.float32,
         out=out,
+        bias_space=bias_space,
     )
     if not normalize_topk_weights:
         topk_weights.mul_(routed_scaling_factor)
@@ -482,6 +487,7 @@ def triton_kimi3_packed_sigmoid_bias_topk_gfx1250_mapped(
     # The broader gfx950 Gluon kernel declares no shape traits, so the caller's
     # single-token traits cannot filter it out. Prefer this decode specialization.
     priority=Priority.SPECIALIZED + 1,
+    features=frozenset({"logit_bias_space"}),
     traits={
         "tokens": frozenset({1}),
         "experts": frozenset(range(1, 1025)),
@@ -495,6 +501,7 @@ def triton_decode_sigmoid_bias_topk(
     topk: int,
     routed_scaling_factor: float,
     normalize_topk_weights: bool,
+    bias_space: RouterBiasSpace,
     weights_dtype: torch.dtype = torch.float32,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     return decode_sigmoid_bias_topk(
@@ -504,6 +511,7 @@ def triton_decode_sigmoid_bias_topk(
         routed_scaling_factor=routed_scaling_factor,
         normalize_topk_weights=normalize_topk_weights,
         weights_dtype=weights_dtype,
+        bias_space=bias_space,
     )
 
 
@@ -515,6 +523,7 @@ def triton_decode_sigmoid_bias_topk(
     capability=CapabilityRequirement(vendors=frozenset({"amd"})),
     signatures=format_signatures("router_logits", "dense", {torch.float32}),
     priority=Priority.SPECIALIZED,
+    features=frozenset({"logit_bias_space"}),
     traits={
         "tokens": frozenset({1}),
         "experts": frozenset(range(1, 1025)),
@@ -529,6 +538,7 @@ def triton_decode_sigmoid_bias_topk_mapped(
     routed_scaling_factor: float,
     normalize_topk_weights: bool,
     logical_to_physical_map: torch.Tensor,
+    bias_space: RouterBiasSpace,
     weights_dtype: torch.dtype = torch.float32,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     return decode_sigmoid_bias_topk(
@@ -539,6 +549,7 @@ def triton_decode_sigmoid_bias_topk_mapped(
         normalize_topk_weights=normalize_topk_weights,
         logical_to_physical_map=logical_to_physical_map,
         weights_dtype=weights_dtype,
+        bias_space=bias_space,
     )
 
 
