@@ -87,6 +87,7 @@ def _reference(x, weight, bias):
         topk=TOP_K,
         routed_scaling_factor=SCALE,
         normalize_topk_weights=True,
+        bias_space="score",
     )
 
 
@@ -192,6 +193,7 @@ def _moe_topk_fused(x, weight, bias):
         correction_bias=bias,
         hidden_states=x,
         gate_weight=weight,
+        bias_space="score",
     )
 
 

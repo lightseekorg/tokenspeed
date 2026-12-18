@@ -32,7 +32,10 @@ from tokenspeed_kernel.ops.moe import (
 )
 from tokenspeed_kernel.ops.moe import torch_softmax_bias_topk as torch_router_topk
 from tokenspeed_kernel.ops.moe._triton.inkling_topk import inkling_topk
-from tokenspeed_kernel.ops.moe._triton.minimax_topk import minimax_biased_grouped_topk
+from tokenspeed_kernel.ops.moe._triton.minimax_topk import (
+    RouterBiasSpace,
+    minimax_biased_grouped_topk,
+)
 from tokenspeed_kernel.thirdparty.cuda import routing_flash as cuda_routing_flash
 
 from tokenspeed.runtime.moe.dispatch_algorithm import STATIC_EP_DISPATCH_ALGORITHMS
@@ -356,6 +359,9 @@ class TopKConfig:
     # --router-topk: how the correction-bias route selects experts ("fused" or
     # "torch"). Behaviour-selecting, so it has no default.
     router_topk: str
+    # Whether correction_bias is added to sigmoid(logits) ("score") or logits
+    # ("logit"). Behaviour-selecting, so it has no default.
+    router_bias_space: RouterBiasSpace
     # The MoE layer this router serves; an expert placement's dispatch info
     # must come from the same layer.
     layer_id: int | None = None
@@ -491,9 +497,14 @@ class TopK(torch.nn.Module):
         topk_weights_dtype: torch.dtype = torch.float32,
         num_sink_experts: int = 0,
         sink_global_scale: torch.Tensor | None = None,
+        router_bias_space: RouterBiasSpace,
     ):
         super().__init__()
 
+        if router_bias_space not in ("logit", "score"):
+            raise ValueError(
+                f"router_bias_space must be 'logit' or 'score', got {router_bias_space!r}"
+            )
         if use_grouped_topk:
             assert num_expert_group is not None and topk_group is not None
         if num_sink_experts > 0:
@@ -534,6 +545,7 @@ class TopK(torch.nn.Module):
             topk_weights_dtype=topk_weights_dtype,
             num_sink_experts=num_sink_experts,
             sink_global_scale=sink_global_scale,
+            router_bias_space=router_bias_space,
         )
         routing_simulation = envs.TOKENSPEED_MOE_ROUTING_SIMULATION.get()
         if routing_simulation not in ("", "uniform"):
@@ -739,6 +751,7 @@ def select_experts(
                     topk_indices_dtype=out[1].dtype if out is not None else torch.int32,
                     out=out,
                     num_token_non_padded=num_token_non_padded,
+                    bias_space=topk_config.router_bias_space,
                 )
                 # The kernel already gave the padded rows no expert.
                 num_token_non_padded = None
@@ -759,6 +772,7 @@ def select_experts(
                     routed_scaling_factor=routed_scaling_factor,
                     logical_to_physical_map=logical_to_physical_map,
                     weights_dtype=topk_config.topk_weights_dtype,
+                    bias_space=topk_config.router_bias_space,
                 )
             if mapped_in_kernel:
                 expert_location_dispatch_info = None

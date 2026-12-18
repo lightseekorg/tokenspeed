@@ -2472,6 +2472,7 @@ class MuseSparkMoE(nn.Module):
                 self.experts_per_rank,
                 prepared.routing,
                 pdl_enabled(),
+                bias_space="score",
             )
         return moe_topk(
             router_logits=router_logits,
@@ -2488,6 +2489,7 @@ class MuseSparkMoE(nn.Module):
             topk_weights_dtype=torch.float32,
             override=None,
             solution=None,
+            bias_space="score",
         )
 
     def forward(
