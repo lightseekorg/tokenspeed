@@ -68,20 +68,28 @@ Beam heading). Keep them when you edit this list. -->
 
 [Serve Ergo with BF16 or MXFP4 routed experts and an optional DSpark drafter](ergo.md).
 
-### Muse Spark Open
+### Beam
 
-[Serve Muse Spark Open on AMD or NVIDIA](muse-spark-open.md): Use MXFP4 on
-MI355X GPUs or NVFP4 on B300 GPUs.
+[Serve Beam on NVIDIA or AMD](beam.md): Choose a checkpoint quantization, hardware topology, and optional DFlash2 drafting.
+
+### DeepSeek
+
+- [Serve DeepSeek-V4.1-Flash](deepseek-v4-1-flash.md): Tune MoE, speculative decoding, and Engram tables for your deployment.
+- [Configure adaptive DSpark verification for DeepSeek-V4.1](../guides/dsv41-adaptive-dspark.md): Estimate startup costs and verify runtime behavior for a supported DSpark deployment.
+
+### GLM
+
+- <a id="glm-5-3"></a>[Serve GLM-5.3 on NVIDIA or AMD](glm-5-3.md): Enable MTP from the base checkpoint.
+- <a id="glm-5-3-flash"></a>[Serve GLM-5.3-Flash](glm-5-3-flash.md): Configure KDA/DSA, MTP, and multimodal serving on NVIDIA or AMD.
+
+### gpt-oss
+
+[Serve gpt-oss-20b or gpt-oss-120b](gpt-oss.md): Scale from one GPU to tensor parallelism or an AMD Gluon Petit MegaMoE deployment.
 
 ### Inkling
 
 - <a id="Inkling"></a>[Serve Inkling on NVIDIA or AMD](inkling.md): Set up Docker and launch a four-GPU FP4 configuration with multi-token prediction (MTP).
 - <a id="inkling-2"></a><a id="inkling-2-mini"></a>[Serve Inkling 2 Small or Mini](inkling-2.md): Use validated four-GPU configurations and bundled DSpark drafts.
-
-### MiniMax
-
-- [Serve MiniMax-M3 with EAGLE3 or DSpark](minimax-m3.md): Run the NVFP4 checkpoint on four NVIDIA GPUs.
-- <a id="minimax-m3-1"></a>[Serve MiniMax-M3.1-Flash with DSpark](minimax-m3-1.md): Run it on four Blackwell GPUs.
 
 ### Kimi
 
@@ -90,33 +98,25 @@ MI355X GPUs or NVFP4 on B300 GPUs.
 - [Deploy Kimi K3 on Hopper with PD, DeepEP, and DSpark](../guides/kimi-k3-hopper-pd.md): Configure and validate the 64-GPU H200 deployment.
 - <a id="kimi-k3-1-pro"></a>[Serve Kimi K3.1 Pro with DSpark](kimi-k3-1-pro.md): Use DSA on NVIDIA Blackwell or AMD gfx950, including multi-node and prefill/decode deployments.
 
-### GLM
+### MiniMax
 
-- <a id="glm-5-3"></a>[Serve GLM-5.3 on NVIDIA or AMD](glm-5-3.md): Enable MTP from the base checkpoint.
-- <a id="glm-5-3-flash"></a>[Serve GLM-5.3-Flash](glm-5-3-flash.md): Configure KDA/DSA, MTP, and multimodal serving on NVIDIA or AMD.
+- [Serve MiniMax-M3 with EAGLE3 or DSpark](minimax-m3.md): Run the NVFP4 checkpoint on four NVIDIA GPUs.
+- <a id="minimax-m3-1"></a>[Serve MiniMax-M3.1-Flash with DSpark](minimax-m3-1.md): Run it on four Blackwell GPUs.
 
-### Qwen
+### Muse Spark Open
 
-- <a id="qwen3-8"></a>[Serve Qwen3.8](qwen3-8.md): Deploy 2.4T-A95B on two nodes or 27B on one GPU.
-- <a id="qwen4-35b-a3b"></a>[Serve Qwen4](qwen4.md): Use FP8 or BF16 weights on NVIDIA, or MXFP4 weights on AMD.
-- <a id="qwen3-8-flash-next"></a>[Serve Qwen3.8-Flash-Next](qwen3-8-flash-next.md): Configure NVIDIA or AMD serving with MTP and optional PLE and QSA.
-
-### DeepSeek
-
-- [Serve DeepSeek-V4.1-Flash](deepseek-v4-1-flash.md): Tune MoE, speculative decoding, and Engram tables for your deployment.
-- [Configure adaptive DSpark verification for DeepSeek-V4.1](../guides/dsv41-adaptive-dspark.md): Estimate startup costs and verify runtime behavior for a supported DSpark deployment.
-
-### gpt-oss
-
-[Serve gpt-oss-20b or gpt-oss-120b](gpt-oss.md): Scale from one GPU to tensor parallelism or an AMD Gluon Petit MegaMoE deployment.
+[Serve Muse Spark Open on AMD or NVIDIA](muse-spark-open.md): Use MXFP4 on
+MI355X GPUs or NVFP4 on B300 GPUs.
 
 ### Nemotron
 
 [Serve Nemotron 3 Super](nemotron-3-super.md): Serve the NVFP4 checkpoint with an FP8 KV cache and optional MTP.
 
-### Beam
+### Qwen
 
-[Serve Beam on NVIDIA or AMD](beam.md): Choose a checkpoint quantization, hardware topology, and optional DFlash2 drafting.
+- <a id="qwen3-8"></a>[Serve Qwen3.8](qwen3-8.md): Deploy 2.4T-A95B on two nodes or 27B on one GPU.
+- <a id="qwen3-8-flash-next"></a>[Serve Qwen3.8-Flash-Next](qwen3-8-flash-next.md): Configure NVIDIA or AMD serving with MTP and optional PLE and QSA.
+- <a id="qwen4-35b-a3b"></a>[Serve Qwen4](qwen4.md): Use FP8 or BF16 weights on NVIDIA, or MXFP4 weights on AMD.
 
 ## MI355X agentic configurations
 

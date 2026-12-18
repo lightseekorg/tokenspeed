@@ -15,9 +15,15 @@ import {
 // Without it, the builder offers every recipe and links to its page.
 const props = defineProps<{ models?: string[] }>();
 
+// Alphabetical, ignoring case and comparing numbers by value (20b before 120b).
+const byName = (a: string, b: string) =>
+  a.localeCompare(b, "en", { numeric: true, sensitivity: "base" });
+
+// A page lists its models in its own order; the full builder sorts them by
+// family and then by name.
 const shown: Recipe[] = props.models
   ? props.models.map((id) => recipes.find((r) => r.id === id)!)
-  : recipes;
+  : [...recipes].sort((a, b) => byName(a.family, b.family) || byName(a.name, b.name));
 
 const families = [...new Set(shown.map((recipe) => recipe.family))].map((family) => ({
   family,
