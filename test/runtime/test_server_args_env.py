@@ -197,8 +197,12 @@ def test_sampled_adaptive_dspark_requires_recorded_proposals():
     assert args.speculative_rejection_sample_method == "standard"
 
 
-def test_sampled_adaptive_dspark_rejects_attention_tp():
-    with pytest.raises(ValueError, match="attention TP1"):
+@pytest.mark.parametrize(
+    "backend, message",
+    [("flashinfer", "attention TP1"), ("sonic", "Sonic requires attention TP1")],
+)
+def test_sampled_adaptive_dspark_rejects_attention_tp(backend, message):
+    with pytest.raises(ValueError, match=message):
         prepare_server_args(
             [
                 "--model",
@@ -206,7 +210,7 @@ def test_sampled_adaptive_dspark_rejects_attention_tp():
                 "--speculative-algorithm",
                 "DSPARK",
                 "--sampling-backend",
-                "flashinfer",
+                backend,
                 "--grammar-backend",
                 "none",
                 "--disable-prefill-graph",

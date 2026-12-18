@@ -427,7 +427,10 @@ class DeepseekV41DSpark(BaseDrafter):
                 sampling_backend, FlashInferSamplingBackend
             ):
                 return
-            raise ValueError("sampled V4.1 DSpark requires attention TP1")
+            raise ValueError(
+                "For sampled V4.1 DSpark with attention TP > 1, use fixed-width "
+                "FlashInfer verification. Sonic and adaptive FlashInfer require attention TP1."
+            )
         # Packing changes the target layout only. The Markov walk always
         # writes every conditional proposal in the fixed-width slot.
         if not isinstance(

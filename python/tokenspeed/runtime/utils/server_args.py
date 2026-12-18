@@ -1272,7 +1272,7 @@ class ServerArgs:
                 "flashinfer, or sonic sampling"
             )
         if self.sampling_backend == "sonic" and self.mapping.attn.tp_size != 1:
-            raise ValueError("sampled V4.1 DSpark requires attention TP1")
+            raise ValueError("Adaptive V4.1 DSpark with Sonic requires attention TP1")
         if self.sampling_backend == "flashinfer" and (
             self.sampling_stream != "per-request"
             or self.mapping.attn.tp_size != 1

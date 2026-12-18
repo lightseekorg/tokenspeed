@@ -2536,7 +2536,7 @@ def test_bind_sampling_backend_contracts_for_sonic():
     bound.bind_sampling_backend(sonic)
     assert bound._sampled_workspace is not None
 
-    with pytest.raises(ValueError, match="attention TP1"):
+    with pytest.raises(ValueError, match="fixed-width FlashInfer.*attention TP1"):
         _drafter(adaptive=False, attn_tp=2).bind_sampling_backend(sonic)
     adaptive = _drafter(adaptive=True)
     adaptive.bind_sampling_backend(sonic)
