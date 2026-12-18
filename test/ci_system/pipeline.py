@@ -2264,7 +2264,11 @@ def execute_task(
         "executed_stages": stages_run,
         "targets": targets,
         "command_results": command_results,
-        **timer.result_fields(server_log_path, command_results),
+        **timer.result_fields(
+            server_log_path,
+            command_results,
+            artifacts_dir=repo_root / ".ci-artifacts",
+        ),
     }
     if error is not None:
         result["error"] = error

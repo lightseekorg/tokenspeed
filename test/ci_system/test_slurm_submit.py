@@ -753,7 +753,8 @@ def test_multi_node_client_step_reads_server_output_from_shared_run_dir(
         exit 0
         """))
     (bin_dir / "scontrol").write_text("#!/bin/bash\necho node-1\n")
-    for name in ("srun", "scontrol"):
+    (bin_dir / "ldconfig").write_text("#!/bin/bash\nexit 0\n")
+    for name in ("srun", "scontrol", "ldconfig"):
         (bin_dir / name).chmod(0o755)
     monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
     monkeypatch.setenv("SLURM_JOB_ID", "7")

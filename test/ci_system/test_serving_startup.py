@@ -21,7 +21,12 @@
 import json
 
 import pytest
-from serving_startup import TaskTimer, parse_startup_spans, summarize_startup_phases
+from serving_startup import (
+    TaskTimer,
+    collect_startup_spans,
+    parse_startup_spans,
+    summarize_startup_phases,
+)
 
 
 def startup_line(prefix: str, **record) -> str:
@@ -112,11 +117,16 @@ def test_parse_skips_glued_fragments_and_keeps_the_whole_record_after_them():
 
 @pytest.mark.parametrize(
     "cut_fields",
-    [{"jit_compiles": "ok"}, {"jit_compiles": 1.5}, {"jit_compile_s": "ok"}],
+    [
+        {"jit_compiles": "ok"},
+        {"jit_compiles": 1.5},
+        {"jit_compile_s": "ok"},
+        {"pid": []},
+    ],
 )
-def test_parse_skips_glued_fragments_with_non_numeric_jit_fields(cut_fields):
-    # A record cut after '"jit_compiles":' and joined to the tail of another
-    # record ('"ok"}') parses as JSON with a string where the count belongs.
+def test_parse_skips_glued_fragments_with_invalid_field_types(cut_fields):
+    # A record cut after a field key and joined to another fragment (such as
+    # '"ok"}' or '[]}') parses as JSON with a wrong type.
     glued = end_record("graph.capture", 0, 3.0, span_id=7, **cut_fields)
     whole = end_record("kv.build", 0, 2.0, span_id=5, jit_compiles=4)
     log = "\n".join([startup_line("", **glued), startup_line("", **whole)])
@@ -168,6 +178,107 @@ def test_summary_reports_slowest_rank_and_sums_compiles():
             "max_jit_compile_s": None,
         },
     }
+
+
+def test_summary_sums_repeated_spans_per_process_before_taking_max():
+    log = "\n".join(
+        startup_line("", **record)
+        for record in [
+            # Rank 0 runs graph.capture.prefill twice (probe + final).
+            end_record(
+                "graph.capture.prefill",
+                0,
+                21.5,
+                span_id=1,
+                jit_compiles=2,
+                jit_compile_s=3.0,
+            ),
+            end_record(
+                "graph.capture.prefill",
+                0,
+                90.7,
+                span_id=2,
+                jit_compiles=4,
+                jit_compile_s=5.0,
+            ),
+            # Rank 1 runs it twice as well, faster overall.
+            end_record(
+                "graph.capture.prefill",
+                1,
+                20.0,
+                span_id=1,
+                jit_compiles=1,
+                jit_compile_s=2.0,
+            ),
+            end_record(
+                "graph.capture.prefill",
+                1,
+                85.0,
+                span_id=2,
+                jit_compiles=3,
+                jit_compile_s=4.0,
+            ),
+            # Multi-node containers can reuse the same PID on different ranks;
+            # they must not be summed together.
+            end_record("weights.target", 0, 30.0, span_id=3, pid=42),
+            end_record("weights.target", 4, 35.0, span_id=3, pid=42),
+        ]
+    )
+
+    summary = summarize_startup_phases(parse_startup_spans(log, "server.log"))
+
+    assert summary["graph.capture.prefill"] == {
+        "spans": 4,
+        "errors": 0,
+        "max_duration_s": 112.2,
+        "total_duration_s": 217.2,
+        "jit_compiles": 10,
+        "max_jit_compile_s": 8.0,
+    }
+    assert summary["weights.target"]["max_duration_s"] == 35.0
+    assert summary["weights.target"]["total_duration_s"] == 65.0
+
+
+def test_collect_reads_disaggregated_role_logs_and_deduplicates_tailed_spans(tmp_path):
+    artifacts = tmp_path / ".ci-artifacts"
+    role_dir = artifacts / "epd-qwen35-122b-1e1p2d"
+    role_dir.mkdir(parents=True)
+    encode_span = end_record(
+        "weights.target", 0, 12.5, span_id=1, pid=200, role="encode"
+    )
+    prefill_span = end_record(
+        "graph.capture", 0, 30.0, span_id=2, pid=201, role="prefill"
+    )
+    (role_dir / "encode.log").write_text(startup_line("", **encode_span) + "\n")
+    (role_dir / "prefill.log").write_text(startup_line("", **prefill_span) + "\n")
+    # Unannounced logs in the artifacts tree and logs outside it are ignored.
+    (role_dir / "stale.log").write_text(
+        startup_line("", **end_record("stale.phase", 0, 9.0, span_id=3, pid=202)) + "\n"
+    )
+    (tmp_path / "outside.log").write_text(
+        startup_line("", **end_record("outside.phase", 0, 9.0, span_id=4, pid=203))
+        + "\n"
+    )
+    server_log = artifacts / "server.log"
+    server_log.write_text(
+        "\n".join(
+            [
+                "[epd-1e1p2d] starting encode (mode=encode): gpus=0 log=.ci-artifacts/epd-qwen35-122b-1e1p2d/encode.log",
+                "[epd-1e1p2d] starting prefill (mode=prefill): gpus=1 log=.ci-artifacts/epd-qwen35-122b-1e1p2d/prefill.log",
+                "[epd-1e1p2d] ignoring log=outside.log",
+                # Simulated crash tail dumped into server.log by report_exited_workers.
+                startup_line("", **encode_span),
+            ]
+        )
+        + "\n"
+    )
+
+    spans = collect_startup_spans(server_log, [], artifacts_dir=artifacts)
+
+    assert [(s["phase"], s["source"]) for s in spans] == [
+        ("weights.target", "epd-qwen35-122b-1e1p2d/encode.log"),
+        ("graph.capture", "epd-qwen35-122b-1e1p2d/prefill.log"),
+    ]
 
 
 def test_output_without_startup_records_yields_no_spans():

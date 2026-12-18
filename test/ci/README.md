@@ -1091,8 +1091,8 @@ each server, including one a test starts itself, logs its startup phases (see
 | `started_at`, `duration_s` | Task start (UTC) and wall time, from runner setup to the result. |
 | `command_results[].started_at`, `command_results[].duration_s` | Start (UTC) and wall time of each command. |
 | `serving_startup.waits` | One entry per managed-server launch, or per readiness wait for an external server, across all attempts: `attempt`, `started_at`, `duration_s` to readiness or failure, and `ready`. |
-| `serving_startup.phases` | Per startup phase: `spans`, `errors`, `max_duration_s` (slowest rank), `total_duration_s` (all ranks and servers), `jit_compiles` (summed) and `max_jit_compile_s`. |
-| `serving_startup.spans` | Every finished span, with `source` naming `server.log` (the managed server's log, or the multi-node server step's output) or the `command_results` entry whose output held it. |
+| `serving_startup.phases` | Per startup phase: `spans`, `errors`, `max_duration_s` (slowest process, summing repeated spans per process), `total_duration_s` (all ranks and servers), `jit_compiles` (summed) and `max_jit_compile_s` (slowest process, summed per process). |
+| `serving_startup.spans` | Every finished span, with `source` naming `server.log` (the managed server's log, or the multi-node server step's output), a per-role log under `.ci-artifacts/` announced by a disaggregated serve script, or the `command_results` entry whose output held it. |
 
 `serving_startup.phases` and `.spans` cover the last attempt, like
 `command_results`.

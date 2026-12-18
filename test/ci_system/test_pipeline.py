@@ -2631,13 +2631,24 @@ FAKE_SERVER = textwrap.dedent("""
     import http.server
     import json
     import sys
+    from pathlib import Path
 
     port, phase, fail = int(sys.argv[1]), sys.argv[2], sys.argv[3] == "fail"
+    role_log = (
+        sys.argv[4] if len(sys.argv) > 4 and not sys.argv[4].startswith("-") else None
+    )
     record = {"phase": phase, "pid": 7, "rank": 0, "role": None, "span_id": 0,
               "parent_id": None, "event": "end", "wall_time_ns": 0,
               "duration_s": 2.5, "status": "ok", "error_type": None,
               "jit_compiles": 3, "jit_compile_s": 1.25}
-    print("[RANK 0] INFO startup_timing " + json.dumps(record), flush=True)
+    line = "[RANK 0] INFO startup_timing " + json.dumps(record)
+    if role_log:
+        path = Path(role_log)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(line + "\\n")
+        print(f"[epd] starting prefill log={role_log}", flush=True)
+    else:
+        print(line, flush=True)
     if fail:
         sys.exit(1)
 
@@ -2667,11 +2678,14 @@ def _run_timed_eval_task(
     install=(),
     eval_command=None,
     external_server=False,
+    role_log=None,
 ):
     """Run an eval task through a real server process and a real command."""
     (tmp_path / "fake_server.py").write_text(FAKE_SERVER)
     port = _free_port()
     server_command = f"python3 fake_server.py {port} graph.capture {server_mode}"
+    if role_log is not None:
+        server_command += f" {role_log}"
     external_process = None
     if external_server:
         # Stand in for the multi-node server step, whose output the Slurm
@@ -2826,3 +2840,20 @@ def test_eval_accept_rate_reads_server_log_cut_inside_a_character(tmp_path):
     )
 
     assert summary == {"accept_rate": 0.75, "samples": 1}
+
+
+def test_disaggregated_server_reads_announced_role_logs(monkeypatch, tmp_path):
+    return_code, result, _ = _run_timed_eval_task(
+        monkeypatch,
+        tmp_path,
+        server_mode="serve",
+        role_log=".ci-artifacts/epd-test/prefill.log",
+    )
+
+    assert return_code == 0
+    startup = result["serving_startup"]
+    assert [(s["phase"], s["source"]) for s in startup["spans"]] == [
+        ("graph.capture", "epd-test/prefill.log"),
+        ("weights.target", "command_results[0]"),
+    ]
+    assert startup["phases"]["graph.capture"]["max_duration_s"] == 2.5
