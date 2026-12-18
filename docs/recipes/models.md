@@ -161,6 +161,39 @@ same in each of them:
 - With `--stream-interval` N, the server streams tokens to the client N at a
   time.
 
+## NVIDIA agentic configurations
+
+The following NVIDIA commands follow the TokenSpeed recipes that InferenceX
+benchmarks for the same agentic traffic:
+
+- DeepSeek-V4.1-Flash on GB200: one tray, and prefill/decode disaggregation
+  over trays.
+- Kimi K3.1 Pro on GB300: prefill/decode disaggregation over eight trays.
+- Qwen3.8-Flash-Next on GB300 and B300: one GPU per replica.
+
+Their **Agentic concurrency** or **Node layout and concurrency** option
+selects the benchmarked settings for that many concurrent sessions.
+`--max-num-seqs`, `--enable-mixed-batch`, `--prefill-decode-interval`,
+`--enable-state-checkpoint-in-forward`, and `--stream-interval` mean the same
+as in the [MI355X agentic configurations](#mi355x-agentic-configurations).
+The commands also share the following settings:
+
+- `--max-concurrent-requests` on a `ts serve` command goes to the SMG gateway,
+  which runs at most that many requests at a time and queues the rest.
+- A prefill/decode deployment runs one SMG gateway and headless engines. The
+  **Role** option gives the gateway's command and each engine's. An engine
+  that spans several trays runs the same command on each of them with its own
+  `--node-rank`. With `--disaggregation-layerwise-interval 0`, a prefill engine
+  sends a request's KV to its decode engine after the whole prompt. For the
+  worker addresses and handshake ports, see
+  [Disaggregated serving](../serving/disaggregation.md).
+- The two `TOKENSPEED_DISAGGREGATION_*_TIMEOUT` values bound the engines' own
+  waits for long prompts behind deep queues.
+
+The commands leave out settings that only the InferenceX harness needs, such
+as checkpoint revision pins, metrics listeners, seeds, and its cluster's
+cache paths.
+
 ## Tuning order
 
 1. Set model ID, trust policy, tokenizer mode, and served model name.

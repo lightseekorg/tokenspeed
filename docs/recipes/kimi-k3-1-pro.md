@@ -19,6 +19,8 @@ Before you start, prepare the following resources:
   - NVIDIA Blackwell: 8 GPUs in one B200 or B300 node, or 2 GB200 or GB300
     trays with 4 GPUs each. Both use 8 GPUs, but the trays take one launch
     command each, with the distributed-launch flags.
+  - NVIDIA GB300 prefill/decode disaggregation: 8 trays with 4 GPUs each and
+    RDMA between them.
   - NVIDIA Vera Rubin (SM107): 2 trays with 4 GPUs each.
   - AMD: 8x MI350X/MI355X GPUs (gfx950) on one node, or prefill and decode
     nodes with 8 GPUs each and RDMA between them.
@@ -96,6 +98,46 @@ With `--prefill-decode-interval`, decode rounds can run between the chunks of
 a prompt, so a 16k chunk stalls the running decodes for one long forward
 instead of two short ones: about 0.44 s instead of about 0.25 s for a
 16k-token prompt, while that prompt's time to first token drops by 40 to 55%.
+
+### Serve with prefill/decode disaggregation on GB300
+
+The **DSpark draft, PD disaggregation** configuration on GB300 follows the
+InferenceX Kimi K3.1 Pro
+[GB300 DCP8 recipe](https://github.com/SemiAnalysisAI/InferenceX/tree/main/inferencex-e2e/benchmarks/multi_node/srt-slurm-recipes/kimik3.1/tokenspeed/gb300-fp4/agentx)
+for multi-turn agentic traffic with long cached prefixes. It is an
+[NVIDIA agentic configuration](models.md#nvidia-agentic-configurations). One
+prefill engine and three decode engines each span two trays (8 GPUs), and one
+SMG gateway serves clients. KV pages move from prefill to decode trays over
+RDMA with Mooncake.
+
+1. On the gateway host, select the **Gateway** role and run its command. It
+   registers one `--prefill` URL and three `--decode` URLs, routes prefill by
+   load (`--prefill-policy least_load`) and decode by resident tokens, and
+   parses reasoning and tool calls with `kimi_k3`.
+2. On both trays of the prefill engine, select the **Prefill engine** role and
+   run its command.
+3. On both trays of each decode engine, select the **Decode engine** role and
+   run its command.
+4. On the gateway host, run the readiness request.
+
+For 32 to 64 concurrent sessions, DSpark drafts 6 tokens per step; for 8, the
+**Agentic concurrency** option raises it to 8.
+
+- Both roles run attention, dense layers, and the LM head at TP8, and split
+  every request's KV pages over the 8 GPUs (`--kv-parallel-size 8`). They serve
+  text requests (`--language-model-only`) with the 1,048,576-token context and
+  an FP8 KV cache, and publish KV cache events for the gateway
+  (`--kv-events-config`).
+- The prefill engine runs MoE EP8, eager and without overlap scheduling, in
+  16384-token chunks, and keeps a 170 GB Host KV cache per GPU.
+- A decode engine runs MoE TP8 with decode context parallelism 8, captures a
+  decode graph for each batch of 1 to 32 requests, and verifies drafts with
+  speculative sampling and block verification.
+- `MC_MAX_MR_SIZE=4294967296` sets Mooncake's largest memory region.
+
+InferenceX also benchmarks a GB300 configuration that shares expert weights
+over 16 prefill GPUs and uses a host KV cache shared across trays; the builder
+does not include it.
 
 ## Serve on AMD GPUs
 
