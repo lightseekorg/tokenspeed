@@ -869,7 +869,9 @@ class HostCacheExecutor:
             ):
                 raise RuntimeError("target and draft Host-load event sets diverged")
             self._load_lanes = tuple(
-                HostTransferLane(self._memory_saver_adapter, **load_lane_kwargs)
+                HostTransferLane(
+                    self._memory_saver_adapter, num_slots=1, **load_lane_kwargs
+                )
                 for _ in range(load_lane_count)
             )
 
@@ -901,6 +903,12 @@ class HostCacheExecutor:
         )
         self._snapshot_uses_kernel_transfers: bool = False
 
+        def _lane_workspaces(lane) -> tuple[HostTransferWorkspace, ...]:
+            buffered = getattr(lane, "workspaces", None)
+            if isinstance(buffered, tuple):
+                return buffered
+            return (lane.workspace,)
+
         # Resolve each buffer binding on its eventual copy stream at startup,
         # so the first serving transfer only uploads its per-operation rows.
         for is_l2, storage, write_lanes, load_lanes in (
@@ -928,22 +936,23 @@ class HostCacheExecutor:
                     self._memory_saver_adapter.named_region("cache_transfer"),
                 ):
                     for lane in lanes:
-                        mode = lane.workspace.prepare_backend(
-                            self.layout.buffers,
-                            storage.host_buffer,
-                            backend=self.transfer_backend,
-                        )
-                        uses_kernels = self.transfer_backend != "dma" and bool(
-                            mode.uses_device_tables
-                        )
-                        if is_l2:
-                            self._l2_uses_kernel_transfers = (
-                                self._l2_uses_kernel_transfers or uses_kernels
+                        for workspace in _lane_workspaces(lane):
+                            mode = workspace.prepare_backend(
+                                self.layout.buffers,
+                                storage.host_buffer,
+                                backend=self.transfer_backend,
                             )
-                        else:
-                            self._snapshot_uses_kernel_transfers = (
-                                self._snapshot_uses_kernel_transfers or uses_kernels
+                            uses_kernels = self.transfer_backend != "dma" and bool(
+                                mode.uses_device_tables
                             )
+                            if is_l2:
+                                self._l2_uses_kernel_transfers = (
+                                    self._l2_uses_kernel_transfers or uses_kernels
+                                )
+                            else:
+                                self._snapshot_uses_kernel_transfers = (
+                                    self._snapshot_uses_kernel_transfers or uses_kernels
+                                )
         self.write_stream.synchronize()
         self.load_stream.synchronize()
 
@@ -1144,27 +1153,25 @@ class HostCacheExecutor:
             fence_stream.wait_event(fence)
             self._unretired_write_event = None
         pinned_batch = pinned_transfers.build() if pinned_op_ids else ()
+        needs_write_fence = bool(pinned_batch) and self._l2_uses_kernel_transfers
         try:
             pinned_finish = self._start_writing(
                 pinned_op_ids,
                 pinned_batch,
                 lane=self._pinned_write_lane,
                 prerequisite_stream=prerequisite_stream,
+                recycle_finish=not needs_write_fence,
             )
         except BaseException:
             # Pinned sources stay valid, so zeroing needs no immediate fence,
             # but any partially enqueued D2H kernel must still be fenced before
             # the next cooperative all-SM forward.
-            if pinned_batch and self._l2_uses_kernel_transfers:
+            if needs_write_fence:
                 tail = device_module.Event()
                 tail.record(self.write_stream)
                 self._unretired_write_event = tail
             raise
-        if (
-            pinned_finish is not None
-            and pinned_batch
-            and self._l2_uses_kernel_transfers
-        ):
+        if pinned_finish is not None and needs_write_fence:
             self._unretired_write_event = pinned_finish
 
     def fence_pending_transfers(self, fence_stream) -> None:
@@ -1813,6 +1820,7 @@ class HostCacheExecutor:
         *,
         lane: HostTransferLane,
         prerequisite_stream,
+        recycle_finish: bool = False,
     ):
         """Launch one D2H batch on the write stream.
 
@@ -1832,10 +1840,19 @@ class HostCacheExecutor:
             "write_back", len(op_ids), transfers, ()
         )
         assert self._prefix is not None
-        write = self._prefix.write_back(
-            transfers, lane, self.write_stream, prerequisite_stream=prerequisite_stream
+        use_poller = self._use_host_signal_poller()
+        can_recycle = (
+            recycle_finish
+            and not use_poller
+            and isinstance(getattr(lane, "workspaces", None), tuple)
         )
-        if self._use_host_signal_poller():
+        write_kwargs: dict[str, Any] = {"prerequisite_stream": prerequisite_stream}
+        if can_recycle:
+            write_kwargs["finish_event_factory"] = self._completions.acquire_event
+        write = self._prefix.write_back(
+            transfers, lane, self.write_stream, **write_kwargs
+        )
+        if use_poller:
             from tokenspeed.runtime.engine.host_signal_emitter import LANE_L2_WRITE
 
             self._signal_emitter.emit_cache_op(
@@ -1853,6 +1870,7 @@ class HostCacheExecutor:
                     op_ids=op_ids,
                     transfer_timing=transfer_timing,
                 ),
+                recycle=can_recycle,
             )
         return write.finish
 
@@ -1964,10 +1982,27 @@ class HostCacheExecutor:
                     device_module=device_module,
                     stream=self.load_stream,
                 )
-            finish = self._submit_prefix_load(load, active_trackers)
+            unretired_event = self._submit_prefix_load(load, active_trackers)
+            finish = unretired_event
+            recycle_completion = False
+            if (
+                load.flags is None
+                and not self._use_host_signal_poller()
+                and not (timing is not None and timing.finish is not None)
+            ):
+                # Keep CompletionQueue's polled event separate from the
+                # forward thread's 3-slot LayerwiseLoadTracker ring (even
+                # when a [None]-initialized slot populates layer_done_events
+                # for the first time) so an unpolled ACK cannot race with a
+                # later begin_load() wrap.
+                finish = self._completions.acquire_event(device_module.Event)
+                finish.record(self.load_stream)
+                recycle_completion = True
             if timing is not None and timing.finish is not None:
                 timing.finish.record(self.load_stream)
                 finish = timing.finish
+                unretired_event = finish
+                recycle_completion = False
             if self._use_host_signal_poller():
                 from tokenspeed.runtime.engine.host_signal_emitter import (
                     LANE_L2_LOAD,
@@ -1989,9 +2024,10 @@ class HostCacheExecutor:
                         transfer_timing=transfer_timing,
                         timing=timing,
                     ),
+                    recycle=recycle_completion,
                 )
             if used_kernel:
-                self._unretired_load_event = finish
+                self._unretired_load_event = unretired_event
             return load_index
         except BaseException as original_error:
             self._retire_failed_load(
@@ -2021,9 +2057,14 @@ class HostCacheExecutor:
         for load_events, count in active_trackers:
             load_events.layer_ready_flags = None
             load_events.wait_layer_ready = None
+            restore = getattr(load_events, "restore_layer_events", None)
+            if restore is not None:
+                restore()
             for index in range(count):
-                event = device_module.Event()
-                load_events.layer_done_events[index] = event
+                event = load_events.layer_done_events[index]
+                if event is None:
+                    event = device_module.Event()
+                    load_events.layer_done_events[index] = event
                 events.append(event)
         if not events or len(events) != len(self.layout.consumers):
             raise RuntimeError("Host-load trackers do not cover the transfer layout")

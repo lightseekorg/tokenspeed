@@ -1580,6 +1580,656 @@ class TestGroupAwareWireTest:
         tracker.begin_load.assert_called_once_with()
 
 
+def _load_lanes_module_without_triton():
+    """Load the real ``lanes`` module (including ``CompletionQueue``) without CUDA/Triton."""
+    import_module("psutil")
+    host_transfer = ModuleType("tokenspeed_kernel.ops.kvcache.host_transfer")
+    host_transfer.BlockTransferBatch = object
+    host_transfer.HostTransferGeometry = object
+    host_transfer.HostTransferWorkspace = Mock
+    host_transfer.StagingBuffer = Mock
+    host_transfer.build_host_transfer_geometry = Mock()
+    host_transfer.transfer_cache_blocks = Mock()
+    runtime_utils = ModuleType("tokenspeed.runtime.utils")
+    runtime_utils.get_device_module = Mock(return_value=Mock())
+    lanes_path = os.path.abspath(
+        os.path.join(
+            os.path.dirname(__file__),
+            "..",
+            "..",
+            "python",
+            "tokenspeed",
+            "runtime",
+            "cache",
+            "transfer",
+            "lanes.py",
+        )
+    )
+    spec = util.spec_from_file_location("_isolated_cache_lanes", lanes_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load isolated lanes from {lanes_path}")
+    lanes_module = util.module_from_spec(spec)
+    with patch.dict(
+        sys.modules,
+        {
+            "tokenspeed_kernel.ops.kvcache.host_transfer": host_transfer,
+            "tokenspeed.runtime.utils": runtime_utils,
+        },
+        clear=False,
+    ):
+        spec.loader.exec_module(lanes_module)
+    return lanes_module
+
+
+def _load_layerwise_load_module_without_triton():
+    """Load the real ``layerwise_load`` module without CUDA/Triton."""
+    breakable = ModuleType("tokenspeed.runtime.execution.breakable_cuda_graph")
+    breakable.BreakableCapture = Mock()
+    breakable.is_breakable_capture_active = Mock(return_value=False)
+    runtime_utils = ModuleType("tokenspeed.runtime.utils")
+    runtime_utils.get_device_module = Mock(return_value=Mock())
+    path = os.path.abspath(
+        os.path.join(
+            os.path.dirname(__file__),
+            "..",
+            "..",
+            "python",
+            "tokenspeed",
+            "runtime",
+            "cache",
+            "l2",
+            "layerwise_load.py",
+        )
+    )
+    spec = util.spec_from_file_location("_isolated_layerwise_load", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load isolated layerwise_load from {path}")
+    module = util.module_from_spec(spec)
+    with patch.dict(
+        sys.modules,
+        {
+            "tokenspeed.runtime.execution.breakable_cuda_graph": breakable,
+            "tokenspeed.runtime.utils": runtime_utils,
+        },
+        clear=False,
+    ):
+        spec.loader.exec_module(module)
+    return module
+
+
+class TestLayerwiseLoadEventReuse:
+    """Per-layer LoadBack fences reuse pre-allocated tracker events without
+    racing against CompletionQueue polling across tracker ring wraps."""
+
+    class _FakeEvent:
+        def __init__(self, *, ready: bool = True) -> None:
+            self.ready = ready
+            self.record_streams: list[object] = []
+            self.wait_streams: list[object] = []
+            self.sync_count = 0
+
+        def record(self, stream=None) -> None:
+            self.record_streams.append(stream)
+
+        def wait(self, stream=None) -> None:
+            self.wait_streams.append(stream)
+
+        def query(self) -> bool:
+            return self.ready
+
+        def synchronize(self) -> None:
+            self.sync_count += 1
+            self.ready = True
+
+    def _build_per_layer_executor(self, num_layers: int):
+        layerwise_load = _load_layerwise_load_module_without_triton()
+        executor_module = _load_executor_module_without_triton(force_isolated=True)
+        lanes_module = _load_lanes_module_without_triton()
+
+        created_events: list[TestLayerwiseLoadEventReuse._FakeEvent] = []
+
+        def make_event(*_args, **_kwargs):
+            ev = self._FakeEvent()
+            created_events.append(ev)
+            return ev
+
+        with patch.object(
+            layerwise_load.device_module, "Event", side_effect=make_event
+        ):
+            tracker = layerwise_load.LayerwiseLoadTracker(num_layers)
+
+        executor = executor_module.HostCacheExecutor.__new__(
+            executor_module.HostCacheExecutor
+        )
+        executor._cache_observations = executor_module.CompletedObservations(0)
+        executor._ack_lock = threading.Lock()
+        executor.attn_tp_rank = 0
+        executor._ready_load_acks = []
+        executor._completions = lanes_module.CompletionQueue()
+        executor._load_poisoned = False
+        executor._unretired_write_event = None
+        executor._unretired_load_event = None
+        executor._l2_uses_kernel_transfers = False
+        executor._snapshot_uses_kernel_transfers = False
+        executor.load_stream = SimpleNamespace(name="load_stream", synchronize=Mock())
+        executor.transfer_backend = "dma"
+        executor._memory_saver_adapter = TorchMemorySaverAdapter.create(
+            enable=False, device="cpu"
+        )
+        device = SimpleNamespace(type="npu", index=0)
+        executor.layout = SimpleNamespace(
+            buffers=(SimpleNamespace(device=device),),
+            consumers=tuple((f"layer.{i}",) for i in range(num_layers)),
+        )
+        executor.host_storage = SimpleNamespace(host_buffer="host")
+        executor._transfer_geometry = SimpleNamespace(
+            layer_slices=tuple((i, 1) for i in range(num_layers)),
+            device_rows=None,
+            num_field_rows=num_layers,
+        )
+        load_lanes = []
+        for _ in range(len(tracker.event_sets)):
+            ws = MagicMock()
+            ws.load_block_transfers.return_value = (1, (0, 1))
+            ws.prepare_backend.return_value = SimpleNamespace(
+                backend="dma",
+                uses_device_tables=False,
+                layer_ready=False,
+            )
+            load_lanes.append(SimpleNamespace(workspace=ws))
+        executor._load_lanes = tuple(load_lanes)
+        executor._prefix = executor_module.RawPrefix(
+            executor.layout,
+            executor.host_storage,
+            geometry=executor._transfer_geometry,
+            backend=executor.transfer_backend,
+        )
+        executor._load_trackers = [(tracker, num_layers)]
+        prefix_globals = executor_module.RawPrefix.prepare_load.__globals__
+        return (
+            executor_module,
+            prefix_globals,
+            executor,
+            tracker,
+            created_events,
+            make_event,
+        )
+
+    def test_per_layer_loadback_reuses_layer_events_and_pools_completion_event(self):
+        num_layers = 4
+        (
+            executor_module,
+            prefix_globals,
+            executor,
+            tracker,
+            created_events,
+            make_event,
+        ) = self._build_per_layer_executor(num_layers)
+        initial_events_per_slot = [
+            list(event_set.layer_done_events) for event_set in tracker.event_sets
+        ]
+        created_events.clear()
+        transfer = Mock()
+
+        with (
+            patch.object(executor_module, "get_is_capture_mode", return_value=False),
+            patch.object(
+                executor_module.device_module, "stream", return_value=nullcontext()
+            ),
+            patch.object(
+                executor_module.device_module, "Event", side_effect=make_event
+            ),
+            patch.dict(prefix_globals, {"transfer_cache_blocks": transfer}),
+        ):
+            for op_id in range(1, 10):
+                load_index = executor._start_loading(
+                    [op_id], [(0, 1, 1)], prerequisite_stream=object()
+                )
+                assert load_index == (op_id - 1) % len(tracker.event_sets)
+                # Pre-allocated layer event identities never change.
+                assert (
+                    tracker.event_sets[load_index].layer_done_events
+                    == initial_events_per_slot[load_index]
+                )
+                acks = executor.poll_results()
+                assert [ack.op_id for ack in acks] == [op_id]
+
+        assert transfer.call_count == 9 * num_layers
+        # Zero per-layer Event() allocations across 9 loads; only 1 pooled
+        # completion event created on the first load and reused for all 9.
+        assert len(created_events) == 1
+        assert len(created_events[0].record_streams) == 9
+        for slot_events in initial_events_per_slot:
+            for layer_event in slot_events:
+                assert len(layer_event.record_streams) == 3
+
+    def test_per_layer_loadback_restores_distinct_events_after_set_completion(self):
+        num_layers = 3
+        (
+            executor_module,
+            prefix_globals,
+            executor,
+            tracker,
+            created_events,
+            make_event,
+        ) = self._build_per_layer_executor(num_layers)
+        initial_slot0 = list(tracker.event_sets[0].layer_done_events)
+        retirement = self._FakeEvent()
+        tracker.event_sets[0].set_completion(retirement)
+        assert tracker.event_sets[0].layer_done_events == [retirement] * num_layers
+        created_events.clear()
+
+        with (
+            patch.object(executor_module, "get_is_capture_mode", return_value=False),
+            patch.object(
+                executor_module.device_module, "stream", return_value=nullcontext()
+            ),
+            patch.object(
+                executor_module.device_module, "Event", side_effect=make_event
+            ),
+            patch.dict(prefix_globals, {"transfer_cache_blocks": Mock()}),
+        ):
+            load_index = executor._start_loading(
+                [1], [(0, 1, 1)], prerequisite_stream=object()
+            )
+
+        assert load_index == 0
+        assert tracker.event_sets[0].layer_done_events == initial_slot0
+        assert len({id(ev) for ev in tracker.event_sets[0].layer_done_events}) == (
+            num_layers
+        )
+        assert all(len(ev.record_streams) == 1 for ev in initial_slot0)
+        assert retirement.record_streams == []
+
+    def test_unpolled_completion_event_is_isolated_from_tracker_ring_wrap(self):
+        num_layers = 2
+        (
+            executor_module,
+            prefix_globals,
+            executor,
+            tracker,
+            created_events,
+            make_event,
+        ) = self._build_per_layer_executor(num_layers)
+        created_events.clear()
+
+        with (
+            patch.object(executor_module, "get_is_capture_mode", return_value=False),
+            patch.object(
+                executor_module.device_module, "stream", return_value=nullcontext()
+            ),
+            patch.object(
+                executor_module.device_module, "Event", side_effect=make_event
+            ),
+            patch.dict(prefix_globals, {"transfer_cache_blocks": Mock()}),
+        ):
+            # Submit 4 loads without polling completions so the 3-slot tracker
+            # wraps back to slot 0 while load 1's completion event is still
+            # pending in CompletionQueue.
+            for op_id in range(1, 5):
+                executor._start_loading(
+                    [op_id], [(0, 1, 1)], prerequisite_stream=object()
+                )
+
+        pending_events = [ev for ev, _ack in executor._completions._pending]
+        assert len(pending_events) == 4
+        assert len({id(ev) for ev in pending_events}) == 4
+        # Load 4 wrapped onto slot 0 and re-recorded slot 0's layer events, but
+        # never touched load 1's still-pending CompletionQueue event.
+        assert len(tracker.event_sets[0].layer_done_events[-1].record_streams) == 2
+        assert all(len(ev.record_streams) == 1 for ev in pending_events)
+        assert tracker.event_sets[0].layer_done_events[-1] not in pending_events
+
+        acks = executor.poll_results()
+        assert [ack.op_id for ack in acks] == [1, 2, 3, 4]
+        assert len(executor._completions._free_events) == 4
+
+    def test_none_initialized_layer_done_events_isolate_completion_queue_on_ring_wrap(
+        self,
+    ):
+        num_layers = 2
+        (
+            executor_module,
+            prefix_globals,
+            executor,
+            _tracker,
+            created_events,
+            make_event,
+        ) = self._build_per_layer_executor(num_layers)
+        # Simulate a 3-slot [None]-initialized _LoadEvents ring populated lazily
+        # on the first LoadBack pass across all 3 slots, then wrapping onto slot 0.
+        ring = [
+            _LoadEvents(
+                start_event=self._FakeEvent(),
+                layer_done_events=[None] * num_layers,
+                layer_ready_init_event=self._FakeEvent(),
+            )
+            for _ in range(3)
+        ]
+        cursor = [-1]
+
+        def next_slot():
+            cursor[0] = (cursor[0] + 1) % len(ring)
+            return cursor[0]
+
+        lazy_tracker = SimpleNamespace(begin_load=next_slot, event_sets=ring)
+        executor._load_trackers = [(lazy_tracker, num_layers)]
+        created_events.clear()
+
+        with (
+            patch.object(executor_module, "get_is_capture_mode", return_value=False),
+            patch.object(
+                executor_module.device_module, "stream", return_value=nullcontext()
+            ),
+            patch.object(
+                executor_module.device_module, "Event", side_effect=make_event
+            ),
+            patch.dict(prefix_globals, {"transfer_cache_blocks": Mock()}),
+        ):
+            for op_id in range(1, 5):
+                executor._start_loading(
+                    [op_id], [(0, 1, 1)], prerequisite_stream=object()
+                )
+
+        pending_events = [ev for ev, _ack in executor._completions._pending]
+        assert len(pending_events) == 4
+        assert len({id(ev) for ev in pending_events}) == 4
+        for slot_idx, event_set in enumerate(ring):
+            expected_records = 2 if slot_idx == 0 else 1
+            assert all(
+                ev is not None and len(ev.record_streams) == expected_records
+                for ev in event_set.layer_done_events
+            )
+            for layer_ev in event_set.layer_done_events:
+                assert layer_ev not in pending_events
+        assert all(len(ev.record_streams) == 1 for ev in pending_events)
+
+        acks = executor.poll_results()
+        assert [ack.op_id for ack in acks] == [1, 2, 3, 4]
+        assert len(executor._completions._free_events) == 4
+
+    def test_completion_queue_pool_respects_recycle_flag_cap_and_drop_all(self):
+        lanes_module = _load_lanes_module_without_triton()
+        queue = lanes_module.CompletionQueue()
+        queue._MAX_POOLED_EVENTS = 2
+
+        non_recycled = self._FakeEvent(ready=True)
+        queue.push(non_recycled, "plain")
+        assert queue.pop_ready() == ["plain"]
+        assert queue._free_events == []
+
+        recycled = [self._FakeEvent(ready=True) for _ in range(3)]
+        for idx, ev in enumerate(recycled):
+            queue.push(ev, idx, recycle=True)
+        assert queue.pop_ready() == [0, 1, 2]
+        assert len(queue._free_events) == 2
+        assert queue._recyclable == set()
+
+        borrowed = queue.acquire_event(lambda: self._FakeEvent())
+        assert borrowed in recycled
+        assert len(queue._free_events) == 1
+
+        pending = self._FakeEvent(ready=False)
+        queue.push(pending, "dropped", recycle=True)
+        assert queue.drop_all() == ["dropped"]
+        assert queue._pending == []
+        assert queue._recyclable == set()
+        assert queue._free_events == []
+
+
+class TestMultiBufferedLaneAndAsyncRetirement:
+    """CPU-only contract tests for multi-buffered HostTransferLane metadata
+    rings, pinned write-back non-blocking execution, and async CompletionQueue
+    fence retirement across both success and failure paths."""
+
+    class _FakeEvent:
+        def __init__(self, *, ready: bool = False, error: Exception | None = None):
+            self.ready = ready
+            self.error = error
+            self.recorded_on: list = []
+            self.sync_calls = 0
+
+        def record(self, stream) -> None:
+            self.recorded_on.append(stream)
+
+        def query(self) -> bool:
+            if self.error is not None:
+                raise self.error
+            return self.ready
+
+        def synchronize(self) -> None:
+            self.sync_calls += 1
+            self.ready = True
+
+    def test_multi_buffered_lane_avoids_metadata_synchronize_stalls(self):
+        lanes_module = _load_lanes_module_without_triton()
+        workspaces = []
+
+        def make_ws():
+            ws = Mock(name=f"ws_{len(workspaces)}")
+            ws.load_block_transfers.return_value = (1, (0, 1))
+            ws.prepare_backend.return_value = SimpleNamespace(uses_device_tables=True)
+            workspaces.append(ws)
+            return ws
+
+        with patch.object(lanes_module, "HostTransferWorkspace", side_effect=make_ws):
+            lane = lanes_module.HostTransferLane(
+                TorchMemorySaverAdapter.create(enable=False, device="cpu")
+            )
+
+        assert len(lane.workspaces) == 3
+        assert lane.workspace is workspaces[0]
+
+        meta_events = [self._FakeEvent(ready=False) for _ in range(3)]
+        finish_events = [self._FakeEvent(ready=False) for _ in range(5)]
+        event_stream = iter(
+            [
+                meta_events[0],
+                finish_events[0],
+                meta_events[1],
+                finish_events[1],
+                meta_events[2],
+                finish_events[2],
+                finish_events[3],
+                finish_events[4],
+            ]
+        )
+        stream = Mock(name="write_stream")
+        launch = dict(
+            device_buffers=(SimpleNamespace(device=SimpleNamespace(type="cuda")),),
+            host_buffer="host",
+            geometry=SimpleNamespace(num_field_rows=2),
+            stream=stream,
+            prerequisite_stream="exec_stream",
+            backend="auto",
+        )
+        with (
+            patch.object(
+                lanes_module.device_module, "stream", return_value=nullcontext()
+            ),
+            patch.object(
+                lanes_module.device_module,
+                "Event",
+                side_effect=lambda: next(event_stream),
+            ),
+            patch.object(lanes_module, "transfer_cache_blocks") as transfer,
+        ):
+            # Three consecutive submissions rotate across slots 0, 1, 2 without
+            # ever synchronizing metadata_done even though all three remain in flight.
+            for idx in range(3):
+                lane.start_d2h([(0, idx + 1, idx + 1)], **launch)
+                assert lane.workspace is workspaces[idx]
+                assert lane.metadata_done is meta_events[idx]
+            assert [ev.sync_calls for ev in meta_events] == [0, 0, 0]
+            assert [c.args[4] for c in transfer.call_args_list] == workspaces
+
+            # Fourth submission when slot 0 is ready reuses slot 0 with zero syncs.
+            meta_events[0].ready = True
+            lane.start_d2h([(0, 4, 4)], **launch)
+            assert lane.workspace is workspaces[0]
+            assert [ev.sync_calls for ev in meta_events] == [0, 0, 0]
+
+            # Fifth submission when ALL 3 slots are busy synchronizes ONLY the
+            # oldest in-flight slot (slot 1) before refilling it.
+            meta_events[0].ready = False
+            meta_events[1].ready = False
+            meta_events[2].ready = False
+            lane.start_d2h([(0, 5, 5)], **launch)
+            assert lane.workspace is workspaces[1]
+            assert [ev.sync_calls for ev in meta_events] == [0, 1, 0]
+
+    def test_pinned_writeback_recycles_events_and_leaves_fence_stream_untouched(self):
+        executor_module = _load_executor_module_without_triton(force_isolated=True)
+        lanes_module = _load_lanes_module_without_triton()
+
+        executor = executor_module.HostCacheExecutor.__new__(
+            executor_module.HostCacheExecutor
+        )
+        executor.attn_tp_rank = 0
+        device = SimpleNamespace(type="npu")
+        executor.layout = SimpleNamespace(
+            buffers=(SimpleNamespace(device=device),),
+            groups=(SimpleNamespace(group_id=0),),
+        )
+        executor.host_storage = SimpleNamespace(host_buffer="host")
+        executor.transfer_backend = "dma"
+        executor._unretired_write_event = None
+        executor._unretired_load_event = None
+        executor._l2_uses_kernel_transfers = False
+        executor._snapshot_uses_kernel_transfers = False
+        executor._completions = lanes_module.CompletionQueue()
+        executor._ack_lock = threading.Lock()
+        executor._ready_load_acks = []
+        executor._cache_observations = SimpleNamespace(enabled=False)
+        executor.block_owners = _identity_owners()
+        executor.write_stream = Mock(name="write_stream")
+        executor._transfer_geometry = SimpleNamespace(
+            device_rows=None, layer_slices=((0, 1),), num_field_rows=1
+        )
+        executor._prefix = executor_module.RawPrefix(
+            executor.layout,
+            executor.host_storage,
+            geometry=executor._transfer_geometry,
+            backend=executor.transfer_backend,
+        )
+        for lane_name in ("_ordered_write_lane", "_pinned_write_lane"):
+            with patch.object(lanes_module, "HostTransferWorkspace", Mock):
+                lane = lanes_module.HostTransferLane(
+                    TorchMemorySaverAdapter.create(enable=False, device="cpu")
+                )
+            for ws in lane.workspaces:
+                ws.load_block_transfers.return_value = (1, (0, 1))
+                ws.prepare_backend.return_value = SimpleNamespace(
+                    uses_device_tables=False
+                )
+            setattr(executor, lane_name, lane)
+
+        class WriteBackOp:
+            def __init__(self, op_id: int):
+                self.op_ids = [op_id]
+                self.group_ids = [[0]]
+                self.src_pages = [[op_id]]
+                self.dst_pages = [[op_id + 10]]
+                self.source_pinned = [True]
+
+        class WriteBackDoneEvent:
+            def __init__(self):
+                self.op_id = None
+
+        created_events: list[TestMultiBufferedLaneAndAsyncRetirement._FakeEvent] = []
+
+        def make_event():
+            ev = self._FakeEvent(ready=True)
+            created_events.append(ev)
+            return ev
+
+        fence_stream = Mock(name="default_stream")
+        exec_stream = Mock(name="exec_stream")
+        with (
+            patch.object(
+                executor_module.Cache, "WriteBackOp", WriteBackOp, create=True
+            ),
+            patch.object(
+                executor_module.Cache,
+                "WriteBackDoneEvent",
+                WriteBackDoneEvent,
+                create=True,
+            ),
+            patch.object(
+                lanes_module.device_module, "stream", return_value=nullcontext()
+            ),
+            patch.object(lanes_module.device_module, "Event", side_effect=make_event),
+            patch.object(lanes_module, "transfer_cache_blocks"),
+        ):
+            for op_id in (1, 2, 3):
+                executor.submit_write_backs(
+                    [WriteBackOp(op_id)],
+                    prerequisite_stream=exec_stream,
+                    fence_stream=fence_stream,
+                )
+                acks = executor.poll_results()
+                assert [ack.op_id for ack in acks] == [op_id]
+
+        # Pinned write-backs never block or touch fence_stream, never synchronize,
+        # and reuse a single pooled completion event across steady-state polls.
+        assert fence_stream.mock_calls == []
+        assert len(created_events) == 1
+        assert created_events[0].sync_calls == 0
+        assert executor._unretired_write_event is None
+
+    def test_completion_queue_async_retirement_handles_success_and_failure(self):
+        lanes_module = _load_lanes_module_without_triton()
+        queue = lanes_module.CompletionQueue()
+
+        ev_ok_1 = self._FakeEvent(ready=True)
+        ev_fail = self._FakeEvent(error=RuntimeError("async device fault"))
+        ev_ok_2 = self._FakeEvent(ready=True)
+
+        queue.push(ev_ok_1, "ack-1", recycle=True)
+        queue.push(ev_fail, "ack-fail", recycle=True)
+        queue.push(ev_ok_2, "ack-2", recycle=True)
+
+        with pytest.raises(RuntimeError, match="async device fault"):
+            queue.pop_ready()
+
+        # The failed entry is retired without recycling its poisoned event,
+        # while the two healthy entries remain pending and unrecycled so no
+        # ACK is dropped or event aliased.
+        assert ev_fail not in queue._free_events
+        assert id(ev_fail) not in queue._recyclable
+        assert queue._free_events == []
+
+        assert queue.pop_ready() == ["ack-1", "ack-2"]
+        assert queue._pending == []
+        assert set(queue._free_events) == {ev_ok_1, ev_ok_2}
+        assert queue._recyclable == set()
+
+        # Observer failure also retires only the failing entry cleanly.
+        ev_obs_1 = self._FakeEvent(ready=True)
+        ev_obs_fail = self._FakeEvent(ready=True)
+        ev_obs_2 = self._FakeEvent(ready=True)
+        queue.push(ev_obs_1, "obs-1", recycle=True)
+        queue.push(ev_obs_fail, "obs-bad", recycle=True)
+        queue.push(ev_obs_2, "obs-2", recycle=True)
+
+        def flaky_observer(payload):
+            if payload == "obs-bad":
+                raise ValueError("observer boom")
+            return f"seen:{payload}"
+
+        with pytest.raises(ValueError, match="observer boom"):
+            queue.pop_ready(on_ready=flaky_observer)
+
+        assert ev_obs_fail not in queue._free_events
+        assert queue.pop_ready(on_ready=flaky_observer) == [
+            "seen:obs-1",
+            "seen:obs-2",
+        ]
+        assert queue._pending == []
+        assert ev_obs_1 in queue._free_events
+        assert ev_obs_2 in queue._free_events
+
+
 class TestHostMemoryShareTest:
     """The ranks of a node pin their Host tiers at once: each sizes them
     against an equal share of the Host memory the node has available,
