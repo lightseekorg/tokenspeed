@@ -93,7 +93,7 @@ int main(int argc, char** argv) {
     while (device.NumEmptyLcmBlocks()) device_pins.push_back(device.AcquireBlock(0));
     if (host_mode == "blocked")
         while (host.NumEmptyLcmBlocks()) host_pins.push_back(host.AcquireBlock(0));
-    const auto& store = CacheCoordinatorTestAccess::Store(cache);
+    auto& store = cache.Store();
     std::array<BlockTable, 2> tables;
     const std::array<GroupDemand, 2> demand{
         GroupDemand{.table = &tables[0], .extent = DenseGrowth{page * kv_blocks}},

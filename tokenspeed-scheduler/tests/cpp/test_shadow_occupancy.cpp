@@ -665,8 +665,8 @@ TEST(AdmissionPlanner, RepeatedPlansReturnIndependentDecisionsWithoutChangingThe
                                    nullptr};
     std::pmr::monotonic_buffer_resource first_resource;
     std::pmr::monotonic_buffer_resource second_resource;
-    auto first = planner.Plan(&first_resource);
-    auto second = planner.Plan(&second_resource);
+    auto first = planner.Plan(&first_resource).decisions;
+    auto second = planner.Plan(&second_resource).decisions;
     ASSERT_TRUE(first);
     ASSERT_TRUE(second);
     ASSERT_EQ(first->eviction.victims.size(), 1u);
