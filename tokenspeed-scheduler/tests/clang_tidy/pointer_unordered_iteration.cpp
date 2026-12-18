@@ -64,6 +64,15 @@ bool refersToImplicitRangeVar(const Expr* expr) {
     return var != nullptr && var->isImplicit();
 }
 
+bool isInsideStdNamespace(const DeclContext* context) {
+    for (; context != nullptr; context = context->getParent()) {
+        if (const auto* ns = dyn_cast<NamespaceDecl>(context); ns != nullptr && ns->isStdNamespace()) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool isInStdRangesNamespace(const DeclContext* context) {
     bool in_std = false;
     bool in_ranges = false;
@@ -193,7 +202,22 @@ bool isStandardViewSpec(const ClassTemplateSpecializationDecl* spec) {
     return name == "ref_view" || name == "owning_view" || name.ends_with("_view");
 }
 
-ViewCheckResult checkStandardViewType(QualType type, unsigned depth = 0) {
+ViewCheckResult checkStandardViewType(QualType type, unsigned depth = 0);
+
+bool templateArgTraversesPointerUnordered(const TemplateArgument& arg, unsigned depth) {
+    if (arg.getKind() == TemplateArgument::Pack) {
+        for (const TemplateArgument& elem : arg.pack_elements()) {
+            if (templateArgTraversesPointerUnordered(elem, depth)) return true;
+        }
+        return false;
+    }
+    if (arg.getKind() != TemplateArgument::Type) return false;
+    const QualType arg_type = arg.getAsType();
+    return isPointerKeyedUnorderedContainer(arg_type, /*unwrap_pointer=*/false) ||
+           checkStandardViewType(arg_type, depth + 1) == ViewCheckResult::kTraversesPointerUnordered;
+}
+
+ViewCheckResult checkStandardViewType(QualType type, unsigned depth) {
     if (type.isNull() || type->isDependentType() || depth >= 16) return ViewCheckResult::kNotAStandardView;
     type = type.getNonReferenceType().getCanonicalType().getUnqualifiedType();
     const auto* spec = dyn_cast_or_null<ClassTemplateSpecializationDecl>(type->getAsCXXRecordDecl());
@@ -218,12 +242,7 @@ ViewCheckResult checkStandardViewType(QualType type, unsigned depth = 0) {
         }
     }
     for (unsigned i = 0; i < args.size(); ++i) {
-        if (args[i].getKind() != TemplateArgument::Type) continue;
-        const QualType arg_type = args[i].getAsType();
-        if (isPointerKeyedUnorderedContainer(arg_type, /*unwrap_pointer=*/false)) {
-            return ViewCheckResult::kTraversesPointerUnordered;
-        }
-        if (checkStandardViewType(arg_type, depth + 1) == ViewCheckResult::kTraversesPointerUnordered) {
+        if (templateArgTraversesPointerUnordered(args[i], depth)) {
             return ViewCheckResult::kTraversesPointerUnordered;
         }
     }
@@ -447,8 +466,31 @@ public:
             }
             return;
         }
+        auto checkStandardViewCall = [&](const CXXOperatorCallExpr* call) -> bool {
+            const FunctionDecl* callee = call->getDirectCallee();
+            if (callee == nullptr || !isInsideStdNamespace(callee->getDeclContext())) return false;
+            const ViewCheckResult view_result = checkStandardViewType(call->getType());
+            if (view_result == ViewCheckResult::kNotAStandardView) return false;
+            if (view_result == ViewCheckResult::kTraversesPointerUnordered) {
+                bool already_diagnosed = false;
+                for (unsigned i = 0; i < call->getNumArgs(); ++i) {
+                    const Expr* arg = call->getArg(i);
+                    if (arg != nullptr && !arg->isTypeDependent() &&
+                        checkStandardViewType(arg->getType()) == ViewCheckResult::kTraversesPointerUnordered) {
+                        already_diagnosed = true;
+                        break;
+                    }
+                }
+                if (!already_diagnosed) {
+                    diag(call->getExprLoc(), kMessage);
+                }
+            }
+            return true;
+        };
+
         if (const auto* call = result.Nodes.getNodeAs<CXXOperatorCallExpr>("ranges_pipe")) {
             if (call->getNumArgs() != 2) return;
+            if (checkStandardViewCall(call)) return;
             const AdaptorInfo rhs = resolveStandardAdaptor(call->getArg(1));
             if (!rhs.is_std_adaptor) return;
             if (resolveStandardAdaptor(call->getArg(0)).is_std_adaptor) return;
@@ -457,6 +499,7 @@ public:
         }
         if (const auto* call = result.Nodes.getNodeAs<CXXOperatorCallExpr>("ranges_cpo")) {
             if (call->getNumArgs() < 2) return;
+            if (checkStandardViewCall(call)) return;
             const VarDecl* var = resolveStdRangesCpoVar(call->getArg(0));
             if (var != nullptr) {
                 if (var->getIdentifier() == nullptr) return;

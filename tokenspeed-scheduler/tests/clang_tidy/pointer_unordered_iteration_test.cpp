@@ -119,6 +119,9 @@ struct join_view {};
 template <typename V, typename P>
 struct split_view {};
 
+template <typename... Views>
+struct zip_view {};
+
 template <typename T, typename U>
 struct is_same {
     static constexpr bool value = false;
@@ -272,7 +275,7 @@ inline constexpr take_fn take{};
 
 struct zip_fn {
     template <typename... Ranges>
-    vector<int> operator()(const Ranges&...) const;
+    zip_view<ref_view<Ranges>...> operator()(const Ranges&...) const;
 };
 inline constexpr zip_fn zip{};
 
@@ -304,7 +307,25 @@ inline constexpr join_with_fn join_with{};
 
 namespace views = ranges::views;
 
+// Simulates libc++ adaptor closures declared in std:: outside std::ranges::.
+inline namespace __libcpp_abi {
+struct external_take_closure {
+    template <typename Range>
+    ranges::take_view<ranges::ref_view<Range>> operator()(const Range&) const;
+};
+
+template <typename Range>
+ranges::take_view<ranges::ref_view<Range>> operator|(const Range&, const external_take_closure&);
+
+struct external_take_fn {
+    external_take_closure operator()(int) const;
+};
+inline constexpr external_take_fn external_take{};
+}  // namespace __libcpp_abi
+
 }  // namespace std
+
+std::__libcpp_abi::external_take_closure makeTakeAdaptor();
 
 struct Node {
     int id;
@@ -510,6 +531,20 @@ void examples(std::unordered_map<const Node*, int>& ptr_map, std::unordered_set<
     // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-pointer-unordered-iteration]
     (void)std::ranges::min(ptr_set);
 
+    // Type-first view detection (covers libc++ closures outside std::ranges and helper-returned adaptors).
+    // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-pointer-unordered-iteration]
+    (void)(ptr_set | std::external_take(2));
+
+    const auto external_first = std::external_take(1);
+    // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-pointer-unordered-iteration]
+    (void)external_first(ptr_set);
+
+    // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-pointer-unordered-iteration]
+    (void)makeTakeAdaptor()(ptr_set);
+
+    // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-pointer-unordered-iteration]
+    (void)(ptr_set | makeTakeAdaptor());
+
     // Safe: non-pointer keys (even when mapped values are pointers), lookups/mutations,
     // non-iterating ranges CPOs, or explicit NOLINT.
     for (const auto& entry : value_ptr_map) {
@@ -541,6 +576,10 @@ void examples(std::unordered_map<const Node*, int>& ptr_map, std::unordered_set<
     (void)(nested_levels | std::views::join_with(empty_set));
     (void)first(int_set);
     (void)(int_set | first);
+    (void)std::views::zip(ordered_ptrs, int_set);
+    (void)(int_set | std::external_take(2));
+    (void)external_first(int_set);
+    (void)makeTakeAdaptor()(int_set);
     const SubrangeView<std::unordered_set<const Node*>> subrange_levels(1);
     (void)std::views::split(subrange_levels, empty_set);
     (void)std::ranges::min(ptr_set, ptr_set, {}, std::ranges::size);
