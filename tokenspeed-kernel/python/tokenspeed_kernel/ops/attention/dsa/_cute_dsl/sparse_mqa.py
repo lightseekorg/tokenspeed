@@ -999,7 +999,14 @@ def launch_cute_dsl_sparse_mqa(
         raise ValueError(f"CuTe DSL sparse MQA requires head_dim=256, got {head_dim}")
     if not 0 < num_heads <= 32:
         raise ValueError(f"CuTe DSL sparse MQA supports 1..32 heads, got {num_heads}")
-    if q_3d.stride(-1) != 1 or q_3d.data_ptr() % 16 != 0:
+    # The K-chunk loads are 16-byte vectors: the base and the row and head
+    # strides must all be 16-byte (8-element) aligned.
+    if (
+        q_3d.stride(-1) != 1
+        or q_3d.data_ptr() % 16 != 0
+        or q_3d.stride(0) % 8 != 0
+        or q_3d.stride(1) % 8 != 0
+    ):
         q_3d = q_3d.contiguous()
 
     topk = int(topk_slots.shape[-1])
@@ -1013,10 +1020,13 @@ def launch_cute_dsl_sparse_mqa(
     elif topk_lens.dtype != torch.int32 or not topk_lens.is_contiguous():
         topk_lens = topk_lens.to(torch.int32).contiguous()
 
+    if out is not None and not out.is_contiguous():
+        # The kernels write through raw dense [tokens, heads, 256] addresses.
+        raise ValueError("CuTe DSL sparse MQA requires a contiguous out")
     result = (
         torch.empty((tokens, num_heads, _HEAD_DIM), dtype=q.dtype, device=q.device)
         if out is None
-        else out.reshape(tokens, num_heads, _HEAD_DIM)
+        else out.view(tokens, num_heads, _HEAD_DIM)
     )
     lse_out = (
         torch.empty((tokens, num_heads), dtype=torch.float32, device=q.device)

@@ -444,3 +444,54 @@ def test_cute_dsl_sparse_mqa_past_int32_byte_offsets(is_fp8: bool) -> None:
     )
     ref, _ = _reference_mqa(q, k_live, v_live, local_slots, topk_lens, scale)
     torch.testing.assert_close(got, ref, rtol=1e-2, atol=1e-2)
+
+
+def test_cute_dsl_sparse_mqa_misaligned_q_strides_and_strided_out() -> None:
+    """A q view whose row/head strides are not 16-byte multiples matches the
+    contiguous result; a non-contiguous out is rejected rather than copied."""
+    from tokenspeed_kernel.ops.attention.dsa._cute_dsl.sparse_mqa import (
+        launch_cute_dsl_sparse_mqa,
+    )
+
+    torch.manual_seed(511)
+    device = "cuda"
+    page_size, num_pages, topk, tokens, num_heads = 64, 8, 64, 5, 8
+    total_slots = page_size * num_pages
+    kv_cache = torch.randn(
+        (num_pages, page_size, 1, 512), dtype=torch.bfloat16, device=device
+    )
+    topk_slots = torch.randint(
+        0, total_slots, (tokens, topk), dtype=torch.int32, device=device
+    )
+    topk_lens = torch.full((tokens,), topk, dtype=torch.int32, device=device)
+    q = torch.randn(tokens, num_heads, _HEAD_DIM, dtype=torch.bfloat16, device=device)
+    # Pad each head and each row by one element: strides 257 and 8 * 257 + 1.
+    wide = torch.zeros(
+        tokens, num_heads * (_HEAD_DIM + 1) + 1, dtype=torch.bfloat16, device=device
+    )
+    q_odd = wide[:, : num_heads * (_HEAD_DIM + 1)].view(
+        tokens, num_heads, _HEAD_DIM + 1
+    )[:, :, :_HEAD_DIM]
+    q_odd.copy_(q)
+    assert q_odd.stride(0) % 8 != 0 and q_odd.stride(1) % 8 != 0
+
+    def run(query, out=None):
+        return launch_cute_dsl_sparse_mqa(
+            query,
+            kv_cache,
+            None,
+            topk_slots,
+            topk_lens,
+            softmax_scale=_HEAD_DIM**-0.5,
+            k_scale=1.0,
+            return_lse=False,
+            out=out,
+            enable_pdl=False,
+        )
+
+    torch.testing.assert_close(run(q_odd), run(q), rtol=0, atol=0)
+    strided_out = torch.empty(
+        num_heads, tokens, _HEAD_DIM, dtype=torch.bfloat16, device=device
+    ).transpose(0, 1)
+    with pytest.raises(ValueError, match="contiguous out"):
+        run(q, out=strided_out)
