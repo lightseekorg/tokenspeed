@@ -94,7 +94,7 @@ std::unique_ptr<PrefillPolicy> makeConfiguredPrefillPolicy(const SchedulerConfig
 
 }  // namespace
 
-Scheduler::Scheduler(SchedulerConfig config) : Scheduler(config, makeConfiguredPrefillPolicy(config)) {}
+Scheduler::Scheduler(const SchedulerConfig& config) : Scheduler(config, makeConfiguredPrefillPolicy(config)) {}
 
 Scheduler::Scheduler(SchedulerConfig config, std::unique_ptr<PrefillPolicy> prefill_policy)
     : config_{validated(std::move(config))},
@@ -112,7 +112,8 @@ Scheduler::Scheduler(SchedulerConfig config, std::unique_ptr<PrefillPolicy> pref
           hostPoolBlocks(config_) > 0 ? &host_pool_ : nullptr, diskPoolBlocks(config_) > 0 ? &disk_pool_ : nullptr,
           snapshotPoolBlocks(config_) > 0 ? &snapshot_pool_ : nullptr, config_.StreamsDeviceCacheToHost(),
           config_.host_write_policy == SchedulerConfig::HostWritePolicy::kWriteBack,
-          config_.CheckpointRetentionRequests(), config_.checkpoint_retention_leaf_distance)},
+          config_.CheckpointRetentionRequests(), config_.checkpoint_retention_leaf_distance,
+          /*reuse_device_pins=*/!config_.peer_config)},
       tier_transfers_{coordinator_},
       storage_transfers_{config_.enable_l3_storage
                              ? std::make_unique<StorageTransferManager>(coordinator_, *config_.storage_config)
@@ -1157,9 +1158,11 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
         // longer hold: the lookups they consumed, and the load-backs that
         // landed since the last plan.
         shared_l2_operations = shared_l2_proxy_->NextOperations(coordinator_.TakeDeviceHits());
-        // The writes the finishes started pin their sources already: every
-        // plan carries them, as it does a finish's Host store, so a round
-        // without forwards does not hold them back.
+        // A runtime may leave early writes for the next plan. Collect them
+        // alongside ordinary writes even if this plan has no forward.
+        for (SharedL2WriteOperation& write : TakeEarlySharedL2Writes()) {
+            shared_l2_operations.emplace_back(std::move(write));
+        }
         for (SharedL2WriteOperation& write : std::exchange(finish_shared_l2_writes_, {})) {
             shared_l2_operations.emplace_back(std::move(write));
         }
@@ -1183,8 +1186,9 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
     // Store legs precede loads: the runtime fences page reuse behind the
     // stream-ordered stores. Host-only storage ops keep their own completion
     // protocol; their position does not add ordering against Device copies.
+    const bool has_tier_transfers = !write_back_operations.empty() || !built.load_backs.empty();
     if (!write_back_operations.empty()) {
-        plan.With(CacheOperation{WriteBackBatch{write_back_operations}});
+        plan.With(CacheOperation{WriteBackBatch{std::move(write_back_operations)}});
     }
     if (!built.snapshot_stores.empty()) {
         plan.With(CacheOperation{SnapshotStoreBatch{built.snapshot_stores}});
@@ -1196,7 +1200,7 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
         state_commit_fences_.emplace(*plan.state_commit_fence, std::exchange(uncommitted_state_pages_, {}));
     }
     if (!built.load_backs.empty()) {
-        plan.With(CacheOperation{LoadBackBatch{built.load_backs}});
+        plan.With(CacheOperation{LoadBackBatch{std::move(built.load_backs)}});
     }
     if (!built.snapshot_restores.empty()) {
         plan.With(CacheOperation{SnapshotRestoreBatch{built.snapshot_restores}});
@@ -1209,9 +1213,9 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
         plan.With(CacheOperation{std::move(operation)});
     }
     trackStalledRounds(num_live_requests,
-                       /*plan_is_empty=*/!builds_work && write_back_operations.empty() &&
-                           built.snapshot_stores.empty() && !has_storage_work && built.load_backs.empty() &&
-                           built.snapshot_restores.empty() && plan.aborts.empty() && !has_shared_l2_work);
+                       /*plan_is_empty=*/!builds_work && !has_tier_transfers && built.snapshot_stores.empty() &&
+                           !has_storage_work && built.snapshot_restores.empty() && plan.aborts.empty() &&
+                           !has_shared_l2_work);
     // The no-progress abort (docs/design/scheduler.md §1.4, §2), decided on
     // the diagnostic's own count: at the kNoProgressAbortPlans-th consecutive
     // stalled plan, unless lone-request compaction moved or published

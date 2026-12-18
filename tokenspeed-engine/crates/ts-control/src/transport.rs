@@ -376,6 +376,9 @@ pub fn output_batch(
     load: Load,
 ) -> BatchTokenIDOutSlim {
     let n = outputs.len();
+    let prefill_work = load
+        .prefill_work
+        .map(|projection| projection.sample(Instant::now()));
     let mut batch = BatchTokenIDOutSlim {
         rids: Some(Vec::with_capacity(n)),
         request_timing: Vec::with_capacity(n),
@@ -396,6 +399,8 @@ pub fn output_batch(
         kv_used_pages: load.kv_used_pages,
         num_resident_tokens: Some(load.num_resident_tokens),
         num_waiting_uncached_tokens: Some(load.num_waiting_uncached_tokens),
+        estimated_running_prefill_tokens: prefill_work.map(|work| work.0),
+        estimated_prefill_token_rate: prefill_work.map(|work| work.1),
         finish_reason_details: Vec::with_capacity(n),
         spec_verify_ct: Vec::new(),
         accept_draft_tokens: Vec::new(),
@@ -850,6 +855,11 @@ mod tests {
             kv_used_pages: 9,
             num_resident_tokens: 5_000_000_000,
             num_waiting_uncached_tokens: 3_000_000_000,
+            prefill_work: Some(crate::prefill_work::Projection::Active {
+                started_at: Instant::now() - Duration::from_secs(2),
+                seconds: 1.,
+                token_rate: 8_000.,
+            }),
         };
         transport.send(vec![output.clone()], load);
         let [EngineOutput::Batch(batch)] = <[_; 1]>::try_from(sent(&mut outputs)).unwrap() else {
@@ -867,6 +877,8 @@ mod tests {
         assert_eq!(batch.reasoning_tokens, [1]);
         assert_eq!(batch.num_resident_tokens, Some(5_000_000_000));
         assert_eq!(batch.num_waiting_uncached_tokens, Some(3_000_000_000));
+        assert_eq!(batch.estimated_running_prefill_tokens, Some(0.));
+        assert_eq!(batch.estimated_prefill_token_rate, Some(8_000.));
         assert_eq!(
             (batch.engine_index, batch.num_waiting, batch.kv_used_pages),
             (2, 3, 9)

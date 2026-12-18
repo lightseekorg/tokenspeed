@@ -787,6 +787,25 @@ class MoELayer(torch.nn.Module):
                 )
         return self._input_buffer_factory(num_tokens, max_tokens)
 
+    def prepare_mega_moe_inputs(
+        self,
+        hidden_states: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_weights: torch.Tensor,
+        max_tokens: int,
+    ) -> object | None:
+        """Stage local inputs before the shared stream joins.
+
+        Pass the result to the next forward as ``routing_prepared``. Plans
+        whose producers already prepared their inputs need no extra work.
+        """
+        prepare = self.plan["prepare_mega_moe_inputs"]
+        if prepare is None:
+            return None
+        return prepare(
+            self.plan, self, hidden_states, topk_ids, topk_weights, max_tokens
+        )
+
     def mega_moe_staging_buffers(self, num_tokens: int) -> MegaMoEStagingBuffers | None:
         """The planned MegaMoE launch's input views for ``num_tokens`` rows.
 
@@ -848,6 +867,11 @@ class MoELayer(torch.nn.Module):
     def supports_out(self) -> bool:
         """Whether ``forward`` takes a destination for the finalized rows."""
         return self.plan["supports_out"]
+
+    @property
+    def supports_out_addend(self) -> bool:
+        """Whether ``forward`` adds an ``out_addend`` onto its ``out``."""
+        return self.plan["supports_out_addend"]
 
     @property
     def supports_defer_topk_reduce(self) -> bool:
@@ -959,6 +983,7 @@ class MoELayer(torch.nn.Module):
         valid_token_mask: torch.Tensor | None = None,
         out: torch.Tensor | None = None,
         defer_topk_reduce: bool = False,
+        out_addend: Callable[[torch.Tensor | None], torch.Tensor] | None = None,
         *,
         routing_staged: bool,
     ):
@@ -1006,6 +1031,9 @@ class MoELayer(torch.nn.Module):
             defer_topk_reduce: Return the ``[tokens * top_k, hidden]`` top-k
                 slot rows for the caller to reduce; requires
                 ``supports_defer_topk_reduce``.
+            out_addend: Optional producer of rows added to the finalized
+                rows; requires ``out`` and ``supports_out_addend``. See
+                ``moe_apply``.
             routing_staged: Whether the top-k tensors are the staging buffers'
                 routing views filled by a fused router
                 (``mega_moe_staging_buffers``); requires ``x_quantized`` when
@@ -1067,6 +1095,7 @@ class MoELayer(torch.nn.Module):
                 valid_token_mask=valid_token_mask,
                 out=out,
                 defer_topk_reduce=defer_topk_reduce,
+                out_addend=out_addend,
                 routing_staged=routing_staged,
             )
             output_scale = topk_output.output_scale
@@ -1096,6 +1125,7 @@ class MoELayer(torch.nn.Module):
             valid_token_mask=valid_token_mask,
             out=out,
             defer_topk_reduce=defer_topk_reduce,
+            out_addend=out_addend,
             routing_staged=routing_staged,
         )
         if not do_finalize and output[1] is None:

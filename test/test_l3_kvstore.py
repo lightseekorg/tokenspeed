@@ -1643,6 +1643,7 @@ class TestMooncakeConfigTest:
                 library="libmooncake_store.so",
                 tp_size=tp_size,
                 pp_size=pp_size,
+                gpu_id=0,
             ).global_segment_size
 
         assert segment(8 * 1024**3, tp_size=4, pp_size=2) == 1024**3
@@ -1652,6 +1653,32 @@ class TestMooncakeConfigTest:
         for size in (-1, 1):
             with pytest.raises(ValueError, match="too small"):
                 segment(size, tp_size=8, pp_size=1)
+
+    def test_each_rank_takes_its_gpus_device_names_entry(self):
+        def device(extra, gpu_id):
+            return MooncakeStoreSettings.resolve(
+                {"master_server_address": "127.0.0.1:50051", **extra},
+                library="libmooncake_store.so",
+                tp_size=8,
+                pp_size=1,
+                gpu_id=gpu_id,
+            ).device_name
+
+        names = {"device_names": [f"rdma{i}" for i in range(8)]}
+        assert [device(names, gpu) for gpu in range(8)] == [
+            f"rdma{i}" for i in range(8)
+        ]
+        # An entry may name several devices; device_name alone is shared.
+        assert device({"device_names": ["rdma0,rdma1"]}, 0) == "rdma0,rdma1"
+        assert device({"device_name": "rdma2"}, 5) == "rdma2"
+        with pytest.raises(ValueError, match="no entry for GPU 8"):
+            device(names, 8)
+        with pytest.raises(ValueError, match="not both"):
+            device({"device_name": "rdma0", **names}, 0)
+        # An explicit empty list is an error, not a fallback to every NIC.
+        for bad in ("rdma0", [], [""], [0]):
+            with pytest.raises(ValueError, match="list of non-empty strings"):
+                device({"device_names": bad}, 0)
 
 
 class TestStorageRuntimeConfigTest:

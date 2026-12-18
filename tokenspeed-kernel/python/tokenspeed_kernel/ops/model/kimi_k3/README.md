@@ -7,8 +7,10 @@ Kimi-K3.1. They are registered in the `kimi_k3` family.
 
 The MoE layer tail runs a decoder layer's work after its attention core, from
 the o-projection to the layer output, as one persistent launch per rank. It
-serves the rows of one request's decode or speculative verify step, with one
-tensor-parallel group for attention and MoE. The model uses it in four steps:
+serves the rows of one request's decode or speculative verify step, or of
+several requests' steps in one launch (`kimi_k3_moe_tail_rows` lists the row
+counts a packed layer takes), with one tensor-parallel group for attention and
+MoE. The model uses it in four steps:
 
 1. While it builds its layers, it asks which routed-expert bank layout the tail
    reads (`kimi_k3_moe_tail_expert_layout`). The answer is `None` when no

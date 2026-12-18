@@ -1025,7 +1025,9 @@ def launch_gluon_gdn_chunk_prefill_gfx950(
             NW=_PREPARE_WARPS,
             L2NORM=qk_l2norm,
             num_warps=_PREPARE_WARPS,
-            llvm_fn_attrs="amdgpu-sched-strategy=max-ilp",
+            # max-ilp grows prepare to 179 VGPRs, below the three waves per
+            # SIMD its LDS allows; iterative-ilp keeps three and is fastest.
+            llvm_fn_attrs="amdgpu-sched-strategy=iterative-ilp",
         )
     store_checkpoints = checkpoint_states is not None
     _launch_state_walk(
