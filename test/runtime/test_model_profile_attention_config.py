@@ -245,17 +245,28 @@ def test_history_capacity_below_gdn_verify_window_is_refused(model_and_args):
         _create_attn_config(args, model)
 
 
-def _history_recipe(model_and_args, recipe_type, *, width, capacity, layer_types):
+def _history_recipe(
+    model_and_args,
+    recipe_type,
+    *,
+    width,
+    capacity,
+    layer_types,
+    speculative=None,
+    **overrides,
+):
     model, base = model_and_args
     model.model_profile = _profile(_custom_attention, linear_attention="gdn")
+    speculative = width > 1 if speculative is None else speculative
     args = dataclasses.replace(
         base,
         device="cuda",
         mamba_ssm_dtype="bfloat16",
         linear_attn_history_capacity=capacity,
-        speculative_algorithm="MTP" if width > 1 else None,
+        speculative_algorithm="MTP" if speculative else None,
         speculative_num_steps=width - 1,
         speculative_num_draft_tokens=width,
+        **overrides,
     )
     args.mapping.rank = 0
     config = _create_attn_config(args, model)
@@ -274,9 +285,9 @@ def _history_recipe(model_and_args, recipe_type, *, width, capacity, layer_types
         server_args=args,
         model_config=model,
         attn_config=config,
-        draft_model_config=model if width > 1 else None,
+        draft_model_config=model if speculative else None,
         draft_attn_config=(
-            _create_attn_config(args, model, is_draft=True) if width > 1 else None
+            _create_attn_config(args, model, is_draft=True) if speculative else None
         ),
         cache_budget_bytes=1 << 20,
         probe_batch_rows=None,
@@ -309,6 +320,81 @@ def test_wide_gdn_verify_uses_retained_history_only_with_explicit_capacity(
         layer_types=(FULL_ATTENTION, LINEAR_ATTENTION),
     )
     assert recipe.attn_config.component(LinearAttnConfig).history_capacity == capacity
+
+
+def _support_bf16_retained_history(monkeypatch, width):
+    from tokenspeed_kernel.ops.attention import gdn
+
+    # Exercise a supported retained-history kernel on hosts without one.
+    if not gdn.gdn_retained_replay_supported(
+        torch.bfloat16, state_dtype=torch.bfloat16, verify_width=width
+    ):
+        monkeypatch.setattr(
+            gdn,
+            "gdn_retained_replay_supported",
+            lambda dtype, *, state_dtype, verify_width: dtype
+            == state_dtype
+            == torch.bfloat16,
+        )
+
+
+@pytest.mark.parametrize(
+    ("width", "speculative", "capacity", "expected"),
+    [
+        # Verify width 1, with or without MTP (--speculative-num-steps 0):
+        # retained history is opt-in only.
+        (1, False, None, None),
+        (1, False, 8, 8),
+        (1, True, None, None),
+        (1, True, 8, 8),
+        # Chain verify keeps the default and honors an explicit capacity.
+        (4, True, None, 16),
+        (4, True, 8, 8),
+    ],
+)
+def test_gdn_history_auto_enables_only_for_verify_wider_than_one(
+    model_and_args, monkeypatch, width, speculative, capacity, expected
+):
+    _support_bf16_retained_history(monkeypatch, width)
+    recipe = _history_recipe(
+        model_and_args,
+        QwenGDNRecipe,
+        width=width,
+        capacity=capacity,
+        layer_types=(FULL_ATTENTION, LINEAR_ATTENTION),
+        speculative=speculative,
+    )
+    assert recipe.attn_config.component(LinearAttnConfig).history_capacity == expected
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [{"enable_replay_ssm": False}, {"enable_deferred_gdn_state": True}],
+)
+def test_gdn_history_default_stays_off_when_replay_is_disabled(
+    model_and_args, monkeypatch, overrides
+):
+    _support_bf16_retained_history(monkeypatch, 4)
+    recipe = _history_recipe(
+        model_and_args,
+        QwenGDNRecipe,
+        width=4,
+        capacity=None,
+        layer_types=(FULL_ATTENTION, LINEAR_ATTENTION),
+        **overrides,
+    )
+    assert recipe.attn_config.component(LinearAttnConfig).history_capacity is None
+
+
+def test_history_capacity_zero_is_refused_for_ordinary_decode(model_and_args):
+    with pytest.raises(ValueError, match=r"at least the verify window of 1 tokens"):
+        _history_recipe(
+            model_and_args,
+            QwenGDNRecipe,
+            width=1,
+            capacity=0,
+            layer_types=(FULL_ATTENTION, LINEAR_ATTENTION),
+        )
 
 
 @pytest.mark.parametrize(
