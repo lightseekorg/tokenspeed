@@ -480,11 +480,24 @@ def test_deleted_tasks_keep_their_directory_exclusions(tmp_path, directory):
         ("test/ci/deepswe/run_deepswe.sh", set()),
         (".github/workflows/nvidia-b200-tests-pack.yml", {"nvidia-x86"}),
         (".github/actions/run-slurm-pack/action.yml", {"nvidia-x86"}),
-        ("test/ci/run_slurm.sh", {"nvidia-gb200-slurm", "nvidia-gb300-slurm"}),
+        (
+            "test/ci/run_slurm.sh",
+            {"nvidia-x86", "nvidia-gb200-slurm", "nvidia-gb300-slurm"},
+        ),
         (
             "test/ci_system/slurm_submit.py",
-            {"nvidia-gb200-slurm", "nvidia-gb300-slurm"},
+            {"nvidia-x86", "nvidia-gb200-slurm", "nvidia-gb300-slurm"},
         ),
+        ("test/ci_system/test_slurm_submit.py", set()),
+        ("test/ci_system/pr_test_scope.py", set(RUNNER_GROUPS)),
+        ("tokenspeed-scheduler/tests/cpp/test_block_pool.cpp", set()),
+        ("tokenspeed-scheduler/python/tests/test_retraction_image.py", set()),
+        ("tokenspeed-scheduler/CMakeLists.txt", set(RUNNER_GROUPS)),
+        (
+            f"{KERNEL}/ops/gemm/_hipblaslt/configs/gcn_arch=gfx950.csv",
+            {"amd-mi350", "amd-mi450"},
+        ),
+        (f"{KERNEL}/ops/gemm/_hipblaslt/tuning.py", set(RUNNER_GROUPS)),
     ],
 )
 def test_runner_group_scoped_paths(path, expected):
