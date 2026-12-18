@@ -94,7 +94,7 @@ std::unique_ptr<PrefillPolicy> makeConfiguredPrefillPolicy(const SchedulerConfig
 
 }  // namespace
 
-Scheduler::Scheduler(SchedulerConfig config) : Scheduler(config, makeConfiguredPrefillPolicy(config)) {}
+Scheduler::Scheduler(const SchedulerConfig& config) : Scheduler(config, makeConfiguredPrefillPolicy(config)) {}
 
 Scheduler::Scheduler(SchedulerConfig config, std::unique_ptr<PrefillPolicy> prefill_policy)
     : config_{validated(std::move(config))},

@@ -58,7 +58,7 @@ configuration, follow these steps:
      --attention-backend mha --sampling-backend greedy \
      --disable-prefill-graph --enforce-eager --disable-pdl \
      --max-model-len 4096 --max-num-seqs 4 --max-total-tokens 16384 \
-     --host 127.0.0.1 --port 8000
+     --host 127.0.0.1
    ```
 
    The standard `mha` backend selects registered Ascend kernels.
