@@ -1,6 +1,6 @@
 # RFC 0003: Reloading the forward pass in a running engine
 
-Status: Proposed; development only.
+Status: Implemented; development only.
 
 ## Summary
 

@@ -72,6 +72,8 @@ Non-goals:
 5. **Mooncake: the Rust control plane owns the transfer engine through
    Mooncake's C API**; the L3 store client stays on the data plane (see
    [Transfer and storage libraries](#transfer-and-storage-libraries)).
+   Implemented differently: the L3 tier runs in the host as `ts-l3` (see the
+   [Phase 4 deviations](#phase-4--cut-over)).
 6. **Metrics plugins keep their Python contract and run in a per-node relay
    process**, not in the rank process (see [Metrics](#metrics)).
 7. **Copy-event wait: native event handles waited on through
@@ -281,14 +283,17 @@ TokenSpeed uses: the transfer engine (`transfer_engine_c.h`, the
   transfer waits on, landing) and hands the host addresses. The Python
   transfer worker threads go away with it. The page-batch write that
   TokenSpeed's Mooncake build adds to the Python binding
-  (`batch_transfer_sync_write_pages`) has no C entry yet; it gets one in the
-  same build, rather than being re-expressed as per-descriptor submissions.
+  (`batch_transfer_sync_write_pages`) gets a C entry
+  (`ts_mooncake_write_pages`) in the same build, rather than being
+  re-expressed as per-descriptor submissions.
 * **Store (L3).** The store client stays where it is, behind
   `KvStoreStorage` on the data plane's Host-only L3 executor, with the
   in-memory test backend beside it. It keeps its own transfer engine inside the store
   client, as today, so it does not share an instance with PD. The control
   plane reaches it only through the named L3 operations. The C API makes a
-  later move possible but nothing in this RFC needs it.
+  later move possible but nothing in this RFC needs it. Implemented
+  differently: the tier moved into the host as `ts-l3` (see the
+  [Phase 4 deviations](#phase-4--cut-over)).
 
 ### Metrics
 
@@ -359,7 +364,8 @@ operators only, so this exit needs a serving run on Ascend hardware.
   Python `dynamo.tokenspeed` worker. This needs no Rust control plane and can
   land first (Phase 1).
 * **Python `Engine`**: `ts-py` wraps `ts-client`; tokenization and
-  detokenization use the HF tokenizer in Python, as today.
+  detokenization use the HF tokenizer in Python, as today. Not kept (see the
+  [Phase 4 deviations](#phase-4--cut-over)).
 
 ## Invariants carried over
 
@@ -396,8 +402,8 @@ SMG already carries a client-side port of this protocol (its
 Status: `ts-wire` and `ts-client` are in `tokenspeed-engine/`. A Dynamo
 worker built on `ts-client` serves aggregated, attention-DP, and P/D text
 traffic, relays KV events, and matches the Python path token for token.
-Before the exit, multimodal requests and the control operations (profiling,
-pause, weight updates) still have to move onto the msgpack wire. Headless
+Multimodal requests and the control operations (profiling, pause, weight
+updates) moved onto the msgpack wire in the later phases. Headless
 mode gained what an in-process `AsyncLLM` used to provide: the prefill
 launcher hosts the KV bootstrap server, requests carrying stop strings are
 refused instead of reaching a tokenizer-less stop check, and the launcher
@@ -567,10 +573,10 @@ reach the ranks over the wire only. Five deviations from the preceding plan:
   imports it. With no libpython linked, one stable-ABI wheel serves CPython
   3.12 and later.
 
-While Phases 2–3 are open, a change to the Python control plane must land
+While Phases 2–3 were open, a change to the Python control plane had to land
 with its Rust counterpart, or in the Rust plane's backlog with a test that
-covers it. This is the main cost of the plan, and the reason Phase 3 should
-not be long.
+covered it. This was the main cost of the plan, and the reason Phase 3 was
+kept short.
 
 ## Risks
 
@@ -604,8 +610,8 @@ Phase 3); 1 and 2 went with the native event wait (see the
    current device context on the calling thread, so the control thread never
    creates one.
 3. The pinned xgrammar wheel still ships the C++ headers and static library
-   (checked on 0.2.3; TokenSpeed pins 0.2.8). If not, `ts-control` builds
-   xgrammar from source.
+   (checked on 0.2.3). As built, `ts-grammar` compiles xgrammar's core from
+   source.
 4. Mooncake's C API covers every transfer engine call TokenSpeed makes today
    (initialize, register/deregister, session id and RPC port, sync and async
    writes, status checks), with the page-batch write added.
