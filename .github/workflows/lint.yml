@@ -112,6 +112,9 @@ jobs:
       - name: Check CI path filter and MI450 report digest
         run: python -m pytest -q test/ci_system/test_ci_path_filter.py test/ci_system/test_mi450_sim_report_digest.py
 
+      - name: Check CI task pipeline and Slurm submission
+        run: python -m pytest -q test/ci_system/test_pipeline.py test/ci_system/test_slurm_submit.py test/ci_system/test_serving_startup.py
+
       - name: Lint scheduler Python and file starts
         run: |
           python -m ruff check tokenspeed-scheduler
