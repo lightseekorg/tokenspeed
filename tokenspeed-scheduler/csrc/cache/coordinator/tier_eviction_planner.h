@@ -124,6 +124,9 @@ public:
                 return true;
             }
             if (outcome.status == ParentFitStatus::kImpossible) {
+                used_parent_fit_ = true;
+                parent_fit_group_scans_ = outcome.eviction.group_scans;
+                parent_fit_block_candidates_ = outcome.eviction.block_candidates;
                 return false;
             }
         }
