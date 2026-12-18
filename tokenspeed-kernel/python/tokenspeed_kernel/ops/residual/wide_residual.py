@@ -122,10 +122,9 @@ def _validate_norm(
 
 
 def _validate_max_forget(max_forget: float) -> None:
-    if not math.isfinite(max_forget) or max_forget < 0.0:
-        raise ValueError(
-            f"max_forget must be finite and non-negative, got {max_forget}"
-        )
+    # Above 1 the retention 1 - max_forget * sigmoid(-logit) can go negative.
+    if not 0.0 <= max_forget <= 1.0:
+        raise ValueError(f"max_forget must be in [0, 1], got {max_forget}")
 
 
 def wide_residual_init(

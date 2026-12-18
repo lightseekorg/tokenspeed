@@ -105,8 +105,11 @@ math).
   routed + shared outputs), and rounds back to `streams.dtype`.
 - `wide_residual_read` and `wide_residual_readout` form
   `sum_s sigmoid(read_logit_s) * X_s` in FP32. When RMSNorm is applied, the mix
-  rounds to `norm_weight.dtype` before the FP32 variance reduction so fused
-  read+RMSNorm matches unfused `RMSNorm(read(X))`.
+  rounds to `norm_weight.dtype` before the FP32 variance reduction, and the
+  output is stored in `norm_weight.dtype`. With `norm_weight.dtype ==
+  streams.dtype` this matches unfused `RMSNorm(read(X))`; with mixed dtypes
+  (e.g. BF16 streams, FP32 weight) the fused read rounds and returns in the
+  weight dtype, while the unfused read would round to the stream dtype first.
 - `wide_residual_write_read` fuses one write (with optional `extra_update`) and
   one or two reads (each with optional RMSNorm) in a single launch, reading the
   newly written rounded streams.

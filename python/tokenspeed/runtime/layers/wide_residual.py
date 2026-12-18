@@ -59,11 +59,11 @@ gate arithmetic in FP32 (important because ``retention`` initializes near
 
 from __future__ import annotations
 
-import math
 from collections.abc import Sequence
 from typing import NamedTuple
 
 import torch
+from tokenspeed_kernel.ops.layernorm import rmsnorm as default_rmsnorm
 from tokenspeed_kernel.ops.residual import (
     wide_residual_init,
     wide_residual_read,
@@ -76,16 +76,35 @@ from torch import nn
 from tokenspeed.runtime.layers.layernorm import RMSNorm
 
 
+def _fused_norm_params(norm: RMSNorm) -> tuple[torch.Tensor, float]:
+    """Weight and epsilon of a norm the fused reads can apply.
+
+    The fused kernels compute plain RMSNorm scaled by ``weight``, so refuse a
+    norm with a selected kernel or a ``weight + weight_offset`` multiplier
+    (``GemmaRMSNorm``) instead of silently replacing its math.
+    """
+    offset = getattr(norm, "weight_offset", 0.0)
+    if offset != 0.0:
+        raise ValueError(
+            f"{type(norm).__name__} scales by weight + {offset}; a fused "
+            "wide-residual read takes norms that scale by weight"
+        )
+    if norm.kernel is not default_rmsnorm:
+        raise ValueError(
+            "a wide-residual read cannot fuse an RMSNorm with a selected kernel"
+        )
+    return norm.weight, norm.variance_epsilon
+
+
 def _validate_num_streams(num_streams: int) -> None:
     if num_streams < 1:
         raise ValueError(f"num_streams must be positive, got {num_streams}")
 
 
 def _validate_max_forget(max_forget: float) -> None:
-    if not math.isfinite(max_forget) or max_forget < 0.0:
-        raise ValueError(
-            f"max_forget must be finite and non-negative, got {max_forget}"
-        )
+    # Above 1 the retention 1 - max_forget * sigmoid(-logit) can go negative.
+    if not 0.0 <= max_forget <= 1.0:
+        raise ValueError(f"max_forget must be in [0, 1], got {max_forget}")
 
 
 def _child_prefix(prefix: str, child: str) -> str:
@@ -118,12 +137,18 @@ class WideResidualReader(nn.Module):
         )
 
     def read_normed(self, streams: torch.Tensor, norm: RMSNorm) -> torch.Tensor:
-        """Compute ``sum_s sigmoid(read_logit[s]) * X_s`` followed by ``norm``."""
+        """Compute ``sum_s sigmoid(read_logit[s]) * X_s`` followed by ``norm``.
+
+        The mix rounds to ``norm.weight.dtype`` before the norm, and the result
+        is in that dtype; it equals ``norm(self.read(streams))`` only when the
+        weight dtype matches the stream dtype.
+        """
+        weight, eps = _fused_norm_params(norm)
         return wide_residual_read(
             streams,
             self.read_logit,
-            norm_weight=norm.weight,
-            eps=norm.variance_epsilon,
+            norm_weight=weight,
+            eps=eps,
         )
 
     def forward(
@@ -144,12 +169,8 @@ class WideResidualReadout(WideResidualReader):
 
     def readout(self, streams: torch.Tensor, norm: RMSNorm) -> torch.Tensor:
         """Compute the final sigmoid-weighted stream mix followed by ``norm``."""
-        return wide_residual_readout(
-            streams,
-            self.read_logit,
-            norm.weight,
-            norm.variance_epsilon,
-        )
+        weight, eps = _fused_norm_params(norm)
+        return wide_residual_readout(streams, self.read_logit, weight, eps)
 
     def forward(  # type: ignore[override]
         self, streams: torch.Tensor, norm: RMSNorm
@@ -339,6 +360,12 @@ class WideResidualConnection(nn.Module):
             raise ValueError(f"write_and_read expects 1 or 2 reads, got {len(reads)}")
         r1 = reads[0]
         r2 = reads[1] if len(reads) == 2 else None
+        weight1, eps1 = (None, None) if r1.norm is None else _fused_norm_params(r1.norm)
+        weight2, eps2 = (
+            (None, None)
+            if r2 is None or r2.norm is None
+            else _fused_norm_params(r2.norm)
+        )
         new_streams, out1, out2 = wide_residual_write_read(
             streams,
             update,
@@ -346,12 +373,12 @@ class WideResidualConnection(nn.Module):
             self.writer.discount.retention_logit,
             self.max_forget,
             r1.reader.read_logit,
-            None if r1.norm is None else r1.norm.weight,
-            None if r1.norm is None else r1.norm.variance_epsilon,
+            weight1,
+            eps1,
             extra_update=extra_update,
             read_logit2=None if r2 is None else r2.reader.read_logit,
-            norm_weight2=(None if r2 is None or r2.norm is None else r2.norm.weight),
-            eps2=(None if r2 is None or r2.norm is None else r2.norm.variance_epsilon),
+            norm_weight2=weight2,
+            eps2=eps2,
         )
         if r2 is None:
             return new_streams, (out1,)

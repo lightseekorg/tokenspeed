@@ -26,7 +26,7 @@ import pytest
 import torch
 from torch import nn
 
-from tokenspeed.runtime.layers.layernorm import RMSNorm
+from tokenspeed.runtime.layers.layernorm import GemmaRMSNorm, RMSNorm
 from tokenspeed.runtime.layers.wide_residual import (
     WideResidualConnection,
     WideResidualReader,
@@ -169,6 +169,8 @@ def test_constructor_and_call_validation():
         WideResidualReader(0)
     with pytest.raises(ValueError, match="max_forget"):
         WideResidualConnection(3, -0.1)
+    with pytest.raises(ValueError, match="max_forget"):
+        WideResidualConnection(3, 1.5)
     conn = WideResidualConnection(3, 0.1)
     dummy = torch.empty((1, 12))
     with pytest.raises(ValueError, match="1 or 2 reads"):
@@ -178,6 +180,24 @@ def test_constructor_and_call_validation():
         conn.write_and_read(dummy, torch.empty((1, 4)), (spec, spec, spec))
     with pytest.raises(ValueError, match="at least one read"):
         read_wide_residual(dummy, ())
+
+
+def test_fused_reads_refuse_norms_they_cannot_apply():
+    dummy = torch.empty((1, 12))
+    reader = WideResidualReader(3)
+    readout = WideResidualReadout(3)
+    conn = WideResidualConnection(3, 0.1)
+    custom = RMSNorm(4, kernel=lambda *args, **kwargs: None)
+    gemma = GemmaRMSNorm(4)
+    for norm, match in ((custom, "selected kernel"), (gemma, "weight \\+ 1.0")):
+        with pytest.raises(ValueError, match=match):
+            reader.read_normed(dummy, norm)
+        with pytest.raises(ValueError, match=match):
+            readout.readout(dummy, norm)
+        with pytest.raises(ValueError, match=match):
+            conn.write_and_read(
+                dummy, torch.empty((1, 4)), (WideResidualReadSpec(reader, norm),)
+            )
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA GPU")
