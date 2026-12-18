@@ -259,6 +259,13 @@ impl Peer {
             .prepare(geometry)
     }
 
+    pub(crate) fn preconnect(&mut self, mesh: &mut Mesh, domain: &Group) -> Result<(), String> {
+        self.registration
+            .as_mut()
+            .expect("memory peer")
+            .preconnect(mesh, domain)
+    }
+
     pub(crate) fn install_registration(&mut self, layout: Arc<registered::Replica>) {
         self.reads.lock().reset_sessions();
         self.control.lock().install_layout(layout);

@@ -296,6 +296,7 @@ def _peer_args(**overrides) -> ServerArgs:
     attention-DP ranks, as ``validate_peer_prefix_options`` reads them."""
     args = object.__new__(ServerArgs)
     args.peer_prefix_port = 7100
+    args.peer_prefix_preconnect = False
     args.peer_prefix_answer_timeout_ms = 50
     args.peer_prefix_min_fetch_tokens = 256
     args.peer_prefix_landing_tier = "host"
@@ -491,6 +492,16 @@ def test_peer_scheduler_config_scales_soft_pin_and_host_ready_with_answer_timeou
 def test_peer_sharing_refuses_what_it_does_not_run_with(overrides, refused):
     with pytest.raises(ValueError, match=refused):
         _peer_args(**overrides).validate_peer_prefix_options()
+
+
+def test_peer_preconnect_requires_remappable_peer_registration():
+    _memory_peer_args(peer_prefix_preconnect=True).validate_peer_prefix_options()
+    for args in (
+        _peer_args(peer_prefix_preconnect=True),
+        _memory_peer_args(peer_prefix_preconnect=True, peer_prefix_port=None),
+    ):
+        with pytest.raises(ValueError, match="--peer-prefix-preconnect requires"):
+            args.validate_peer_prefix_options()
 
 
 def _memory_peer_args(**overrides) -> ServerArgs:

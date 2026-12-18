@@ -354,6 +354,7 @@ class PeerSharingSettings:
             weight version is read.
         weight_version: The weight version the namespace starts at; a
             flushed weight update moves it.
+        preconnect: Warm links on KV resume before publishing the new layout.
         answer_timeout_s: How long a landing waits for each answer.
         quarantine_s: How long a failed landing's blocks stay unused.
         push_timeout_s: How long a holder may take to push its Disk pages.
@@ -374,6 +375,7 @@ class PeerSharingSettings:
     incarnation: int
     deployment_id: str
     weight_version: str
+    preconnect: bool
     answer_timeout_s: float
     quarantine_s: float
     push_timeout_s: float
