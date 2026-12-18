@@ -22,8 +22,9 @@ Before you start, prepare the following resources:
 
 - A TokenSpeed environment with the `ts` command available. For installation
   instructions, see [Getting started](../guides/getting-started.md).
-- On NVIDIA, four GPUs of one supported platform and access to the
-  `Qwen/Qwen3.8-Flash-Next-FP8` checkpoint.
+- On NVIDIA GB200, B200, or Vera Rubin, four GPUs and access to the
+  `Qwen/Qwen3.8-Flash-Next-FP8` checkpoint. On GB300 and B300, one GPU per
+  replica and access to the `nvidia/Qwen3.8-Flash-Next-NVFP4` checkpoint.
 - On AMD, one MI350X/MI355X (gfx950) GPU per replica and access to the
   `amd/Qwen3.8-Flash-Next-Quark-MXFP4-AttnFP8-PLEFP8` checkpoint.
 
@@ -35,8 +36,43 @@ Select your hardware, a configuration, and the features you need.
 
 ## Start on NVIDIA
 
-The NVIDIA command starts the FP8 checkpoint with tensor parallelism across
-four GPUs and three MTP speculative steps.
+On GB200, B200, and Vera Rubin, the NVIDIA command starts the FP8 checkpoint
+with tensor parallelism across four GPUs and three MTP speculative steps.
+
+### Serve agentic traffic on GB300 and B300
+
+On GB300 and B300, the **NVFP4** configuration serves one replica per GPU. It
+follows the
+[InferenceX Qwen3.8-Flash-Next B300 recipe](https://github.com/SemiAnalysisAI/InferenceX/tree/main/inferencex-e2e/benchmarks/single_node/srt-slurm-recipes/qwen3.8next/tokenspeed/b300-fp4/agentx),
+which InferenceX also runs on GB300, for multi-turn agentic traffic with long
+cached prefixes. It is an
+[NVIDIA agentic configuration](models.md#nvidia-agentic-configurations). The
+command serves `nvidia/Qwen3.8-Flash-Next-NVFP4`, whose MTP draft takes its own
+quantization from the checkpoint (`--speculative-draft-model-quantization
+modelopt_mixed`), with a 262,144-token context, TRT-LLM attention and MoE
+kernels for the target and the draft, an FP8 E4M3 KV cache, BF16 SSM state,
+and three MTP steps. Select your **Agentic concurrency** in the builder to apply
+the matching row of the following table:
+
+| Concurrency | `--max-num-seqs` |
+| ---: | ---: |
+| 1-4 | 104 |
+| 8 | 2 |
+| 20 | 6 |
+| 36 | 12 |
+| 56 | 35 |
+| 80 | 72 |
+| 108 | 104 |
+
+- The PLE table stays in pinned host memory
+  (`--hf-overrides '{"ple_offload_embedding":true}'`), and each GPU keeps a
+  236 GB Host KV cache with `write_back` and a 4 GB retraction snapshot pool.
+  The Host KV cache works as described for AMD in
+  [Start on AMD](#start-on-amd); size it for your host's memory per GPU.
+- `TOKENSPEED_KERNEL_OVERRIDE_ATTENTION_QSA_SPARSE_ATTENTION=cute_dsl_blackwell_qsa_sparse_attention`
+  runs the FP8 QSA prefill calls outside the BF16 scratch
+  (`--enable-qsa-prefill-bf16-scratch`) on the CuTe DSL kernel instead of
+  FlashInfer FA2.
 
 ### Tune MoE routing on SM107
 

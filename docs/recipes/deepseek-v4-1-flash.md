@@ -7,9 +7,12 @@ decoding, and Engram table configuration for your deployment.
 
 - Install a TokenSpeed build with DeepSeek-V4.1 (`deepseek_v41`) support and
   get access to the `deepseek-ai/DeepSeek-V4.1-Flash-1214` checkpoint.
-- Provide eight GPUs of one supported platform for the baseline
+- On GB300, B300, or MI355X, provide eight GPUs for the baseline
   `--tensor-parallel-size 8` command, or adjust the parallel layout for your
   hardware.
+- The [GB200 agentic configurations](#serve-agentic-traffic-on-gb200) serve
+  the `deepseek-ai/DeepSeek-V4.1-Flash` checkpoint on GB200 trays. Prefill/decode
+  disaggregation also needs RDMA between the trays and Mooncake on every tray.
 - The CI jobs serve the earlier `deepseek-ai/DeepSeek-V4.1-Flash-1017`
   checkpoint: the B200 and AMD GSM8K jobs, the GB300 Slurm 1P1D GSM8K job, and
   the manual 1P1D smoke test. The 1P1D CI tasks set `MODEL` explicitly so both
@@ -20,6 +23,69 @@ decoding, and Engram table configuration for your deployment.
 Select your hardware and the features you need.
 
 <RecipeBuilder :models="['deepseek-v4-1-flash']" />
+
+## Serve agentic traffic on GB200
+
+The GB200 commands follow the InferenceX DeepSeek-V4.1-Flash
+[GB200 recipes](https://github.com/SemiAnalysisAI/InferenceX/tree/main/inferencex-e2e/benchmarks/multi_node/srt-slurm-recipes/dsv41flash/tokenspeed/gb200-fp4/agentx)
+for multi-turn agentic traffic with long cached prefixes. They are
+[NVIDIA agentic configurations](models.md#nvidia-agentic-configurations).
+Every command serves text requests (`--language-model-only`) with a
+1,048,576-token context, same-checkpoint DSpark, and the Engram tables in host
+memory on the engines that prefill (`--engram-host-table`).
+`TOKENSPEED_DSV41_MQA_REDUCE_DTYPE=bfloat16` and
+`TOKENSPEED_PREFILL_INDEX_LOGITS_MB=2048` set the indexer's reduction dtype and
+its prefill logits budget.
+
+### Serve on one tray
+
+The **DSpark, Engram tables in host memory** configuration serves one TP4
+engine on a GB200 tray with up to four running requests, mixed prefill and
+decode batches, and no Host KV cache. The gateway runs one in four of the
+concurrent sessions at a time (`--max-concurrent-requests` 1, 2, or 3 for 4,
+8, or 12 sessions) and queues the rest.
+
+### Serve with prefill/decode disaggregation
+
+Select the **DSpark, PD disaggregation** configuration in the builder, and then
+the **Role** and the **Node layout and concurrency**. Each prefill engine runs
+on one tray with attention DP4 and EP4, and one decode engine spans four or
+eight trays with attention DP and EP over all of their GPUs. One SMG gateway
+serves clients, and KV pages move from prefill to decode trays over RDMA with
+Mooncake.
+
+1. On the gateway host, select the **Gateway** role and run its command. It
+   registers one `--prefill` URL per prefill engine and one `--decode` URL.
+   With `--prefill-policy manual`, a request that carries a routing key stays
+   on one prefill rank. SMG reads the key from `x-smg-routing-key` by default;
+   InferenceX's client sends it in `x-dynamo-parent-session-id` and
+   `x-correlation-id`, which its gateway reads with `--routing-key-headers`.
+2. On each prefill tray, select the **Prefill engine** role and run its command.
+3. On each decode tray, select the **Decode engine** role and run its command.
+4. On the gateway host, run the readiness request.
+
+The **Node layout and concurrency** option applies the rows of the following
+table:
+
+| Layout | Concurrency | Decode DP and EP | Decode `--max-num-seqs` | Decode extra slots | DSpark steps |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 3 prefill + 8 decode trays | 3456 | 32 | 576 | 18 | 5 |
+| 3 prefill + 4 decode trays | 3456 | 16 | 768 | 48 | 5 |
+| 4 prefill + 4 decode trays | 4992 | 16 | 1280 | 80 | 4 |
+| 5 prefill + 4 decode trays | 6720 | 16 | 2048 | 128 | 3 |
+
+- A prefill engine prefills in 32768-token chunks, captures prefill graphs up
+  to 8192 tokens, and keeps a 120 GB Host KV cache per GPU with `write_back`.
+- A decode engine runs the `mega_moe` MoE backend with expert load balancing
+  (`--enable-eplb`) and one redundant expert per GPU, without prefill graphs,
+  a prefix cache, or a Host KV cache. Its GPUs share the Engram tables through
+  `--engram-group-store` (see
+  [Share Engram tables across instances](#optional-share-engram-tables-across-instances)).
+  It captures decode graphs up to the extra slots
+  (`--disaggregation-decode-extra-slots`) that hold requests whose KV is still
+  arriving.
+- At 4992 and 6720 sessions, both roles run fewer DSpark steps and set the
+  DSpark block size to match (`--hf-overrides '{"dspark_block_size":N}'`).
 
 ## Control masked token IDs
 
