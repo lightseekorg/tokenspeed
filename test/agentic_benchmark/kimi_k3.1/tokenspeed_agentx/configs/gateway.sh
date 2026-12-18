@@ -37,8 +37,8 @@ exec python3 -m smg launch \
     --model-path "$MODEL_PATH" \
     --tokenizer-path "$TOKENIZER_PATH" \
     --model-alias "kimi-k3.1-agentx-pd=$MODEL_PATH" \
-    --reasoning-parser passthrough \
-    --tool-call-parser passthrough \
+    --reasoning-parser plain \
+    --tool-call-parser plain \
     --prefill-policy least_load \
     --decode-policy power_of_two \
     --disable-retries \

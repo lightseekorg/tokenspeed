@@ -91,6 +91,8 @@ def token_cases(world_size: int) -> List[List[int]]:
     if world_size >= 4:
         cases.append([1, 20, 3] + [0] * (world_size - 3))
         cases.append([64, 65, 63] + [0] * (world_size - 3))
+        # More than three 2 MiB chunks, with owners crossing chunk boundaries.
+        cases.append([367, 0, 732, 5] + [0] * (world_size - 4))
         cases.append([0] * world_size)
     else:
         cases.append([3] + [0] * (world_size - 1))
@@ -133,7 +135,14 @@ def worker_main(rank: int, world_size: int, port: int, hidden_size: int) -> None
             check_all_reduce(rank, world_size, device)
             check_allreduce_residual_rmsnorm(rank, world_size, device)
         else:
+            from utils import assert_no_triton_compile
+
             check_rsag_add3_replay(rsag, cases[1])
+            check_fused_add3_gather(rsag, cases[2])
+            with assert_no_triton_compile(
+                triton_communication.nvidia_rsag_all_gather_kernel
+            ):
+                check_fused_add3_gather(rsag, cases[-2])
             check_row_reduce_scatter(rank, world_size, device)
             check_multicast_rows(rank, world_size, device)
     finally:
@@ -167,6 +176,45 @@ def check_rsag_add3_replay(rsag, tokens):
         pdl_enabled(previous)
 
 
+def check_fused_add3_gather(rsag, counts):
+    rows = counts[rsag.rank_in_group]
+    prefix, projected, shared = torch.randn(
+        3, rows, rsag.hidden_dim, device=rsag.device, dtype=torch.bfloat16
+    )
+
+    def gather():
+        return triton_communication.nvidia_rsag_all_gather(
+            rsag,
+            prefix,
+            token_list_in_group=counts,
+            addends=(projected, shared),
+        )
+
+    previous = pdl_enabled()
+    try:
+        for enabled in (False, True):
+            pdl_enabled(enabled)
+            gather()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                result = gather()
+            for _ in range(2):
+                projected.normal_()
+                # Rounding prefix + projected to BF16 too early would lose the 1.
+                prefix[:, 0], projected[:, 0], shared[:, 0] = 256, 1, -256
+                prefix[:, 2:4].view(torch.int16).fill_(-1)
+                expected = all_gather(
+                    rsag, add3(prefix, projected, shared), token_list_in_group=counts
+                )
+                graph.replay()
+                torch.testing.assert_close(
+                    result, expected, atol=0, rtol=0, equal_nan=True
+                )
+            graph.reset()
+    finally:
+        pdl_enabled(previous)
+
+
 def check_all_gather(
     rsag, rank: int, world_size: int, tokens: List[int], hidden_size: int, device
 ) -> None:
@@ -191,14 +239,13 @@ def check_all_gather(
     assert result.shape == expected.shape
     torch.testing.assert_close(result, expected, atol=0, rtol=0)
 
-    # Direct-I/O safe=False returns a view of state.comm_buff without cloning.
-    result_unsafe = all_gather(rsag, local, token_list_in_group=tokens, safe=False)
-    if current_platform().is_nvidia and sum(tokens) > 0:
-        assert (
-            result_unsafe.untyped_storage().data_ptr()
-            == rsag.comm_buff.untyped_storage().data_ptr()
-        )
-    torch.testing.assert_close(result_unsafe, expected, atol=0, rtol=0)
+    # The caller can retain the output past a full rotation of the mailboxes.
+    for value in range(4):
+        local.fill_(value + 10)
+        local.view(torch.int16)[:, :2].fill_(-1)
+        raw = all_gather(rsag, local, token_list_in_group=tokens)
+        assert (raw.view(torch.int16)[:, :2] == -1).all()
+    torch.testing.assert_close(result, expected, atol=0, rtol=0)
 
     # Reject non-contiguous and non-16B-aligned inputs explicitly (no silent copy).
     if local_tokens > 1:

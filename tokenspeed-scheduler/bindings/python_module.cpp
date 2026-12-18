@@ -140,6 +140,15 @@ nb::bytes SharedL2TokenBytes(const std::vector<std::int32_t>& tokens) {
     return nb::bytes(reinterpret_cast<const char*>(tokens.data()), tokens.size() * sizeof(std::int32_t));
 }
 
+nb::list SharedL2LookupTuples(const std::vector<tokenspeed::SharedL2Lookup>& lookups) {
+    nb::list result;
+    for (const auto& lookup : lookups) {
+        result.append(nb::make_tuple(lookup.request_id, lookup.prefix_hashes, SharedL2TokenBytes(lookup.tokens),
+                                     lookup.max_tokens));
+    }
+    return result;
+}
+
 std::vector<std::int32_t> SharedL2Tokens(const nb::bytes& tokens) {
     if (tokens.size() % sizeof(std::int32_t) != 0) {
         throw std::invalid_argument("shared L2 tokens must be int32 bytes");
@@ -1063,16 +1072,11 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
             },
             nb::call_guard<nb::gil_scoped_release>())
         .def("advance", &tokenspeed::Scheduler::Advance, nb::arg("event"))
+        .def("take_early_shared_l2_writes", &tokenspeed::Scheduler::TakeEarlySharedL2Writes)
         .def("start_shared_l2_lookups",
-             // [(request_id, prefix_hashes, tokens, max_tokens)].
-             [](tokenspeed::Scheduler& s) {
-                 nb::list lookups;
-                 for (const tokenspeed::SharedL2Lookup& lookup : s.StartSharedL2Lookups()) {
-                     lookups.append(nb::make_tuple(lookup.request_id, lookup.prefix_hashes,
-                                                   SharedL2TokenBytes(lookup.tokens), lookup.max_tokens));
-                 }
-                 return lookups;
-             })
+             [](tokenspeed::Scheduler& s) { return SharedL2LookupTuples(s.StartSharedL2Lookups()); })
+        .def("start_provisional_shared_l2_lookups",
+             [](tokenspeed::Scheduler& s) { return SharedL2LookupTuples(s.StartProvisionalSharedL2Lookups()); })
         .def(
             "apply_shared_l2_answers",
             // answers: [(request_id, ticket, num_tokens, kv_tokens, tail, [(key, bucket, pool_page)])], the

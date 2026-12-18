@@ -41,8 +41,9 @@ register_cuda_ci(
 class _FakeSignalHandle:
     """Minimal Python stand-in for Rust's ``SignalPollerHandle``."""
 
-    def __init__(self, *, cache_lanes: bool = True) -> None:
+    def __init__(self, *, cache_lanes: bool, forward_lane: bool) -> None:
         self.cache_lanes = cache_lanes
+        self.forward_lane = forward_lane
         self.registered: tuple[int, int] | None = None
         self.cache_ops: list[tuple[int, int, str, list[int], bool]] = []
         self.forward_seqs: list[int] = []
@@ -62,6 +63,7 @@ class _FakeSignalHandle:
         self.cache_ops.append((lane, seq, kind, op_ids, immediate))
 
     def record_forward_signal(self, seq: int) -> None:
+        assert self.forward_lane
         self.forward_seqs.append(seq)
 
     def clear_cache_ops(self) -> None:
@@ -87,7 +89,7 @@ def _check_host_signal_emitter_release() -> None:
     # from that discardable pool.
     with saver.region(tag="kv_cache", enable_cpu_backup=False):
         discardable_kv = torch.full((4096,), 7, dtype=torch.int32, device="cuda")
-    handle = _FakeSignalHandle(cache_lanes=True)
+    handle = _FakeSignalHandle(cache_lanes=True, forward_lane=True)
     emitter = HostSignalEmitter(
         handle,
         torch.device("cuda"),

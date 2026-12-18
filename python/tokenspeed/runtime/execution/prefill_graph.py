@@ -984,8 +984,10 @@ class PrefillGraph:
         for bucket in buckets:
             # Retain the ordinary graph for mixed/different-count batches.
             plan.append((bucket, None))
-            # DP admission must be rank-uniform; keep its existing route.
-            if self.dp_size > 1:
+            # DP admission must be rank-uniform; keep its existing route. A
+            # role streaming KV layerwise arms its step counter after capture,
+            # and replay then never takes an inline variant (_merged_capture_bs).
+            if self.dp_size > 1 or self.config.prefill_graph_ordinary_only:
                 continue
             plan.extend(
                 (bucket, bs)

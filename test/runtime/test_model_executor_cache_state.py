@@ -18,7 +18,8 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
+from test.ci_system.ci_register import register_cuda_ci
 from types import SimpleNamespace
 
 import pytest
@@ -29,7 +30,10 @@ from tokenspeed.runtime.execution.drafter.base import BaseDrafter
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.model_executor import ModelExecutor
 from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
+from tokenspeed.runtime.execution.runtime_states import RuntimeStates
 from tokenspeed.runtime.layers.logits_processor_output import LogitsProcessorOutput
+
+register_cuda_ci(est_time=10, suite="runtime-1gpu")
 
 
 class _RuntimeStates:
@@ -202,9 +206,7 @@ def test_remote_slot_preparation_orders_behind_the_default_stream(monkeypatch):
     ]
 
 
-def test_draft_final_step_follows_the_complete_drafter_run():
-    events = []
-
+def _draft_executor(events):
     class _Drafter(BaseDrafter):
         supports_pd_layerwise_finalization = True
 
@@ -214,9 +216,10 @@ def test_draft_final_step_follows_the_complete_drafter_run():
         def rewrite_verify_outputs(self, ctx, output_tokens, accept_lengths):
             pass
 
-        def run(self, **_kwargs):
+        def run(self, *, accept_lengths, **_kwargs):
             events.extend(("draft-write-0", "draft-write-1", "draft-return"))
-            return torch.tensor([7], dtype=torch.int32)
+            # Echo the index lengths into the next round's candidate rows.
+            return accept_lengths[:, None].expand(-1, self.spec_num_tokens)
 
     class _FutureInputMap:
         def __setitem__(self, _key, _value):
@@ -234,10 +237,11 @@ def test_draft_final_step_follows_the_complete_drafter_run():
     )
     executor.grammar_runtime = None
     executor.drafter = _Drafter(spec_num_tokens=4)
-    executor.forward_step = SimpleNamespace(draft_overlap=None)
     executor.tree_spec = None
     executor.dspark_context_producer = None
-    executor.config = SimpleNamespace(spec_algo="EAGLE3", pp_size=1, output_length=4)
+    executor.config = SimpleNamespace(
+        spec_algo="EAGLE3", pp_size=1, output_length=4, spec_num_tokens=4
+    )
     executor.runtime_states = SimpleNamespace(
         future_input_map=_FutureInputMap(),
         valid_cache_lengths=torch.zeros(1, dtype=torch.int32),
@@ -251,12 +255,18 @@ def test_draft_final_step_follows_the_complete_drafter_run():
     executor._run_target_forward = lambda *_args: LogitsProcessorOutput(
         next_token_logits=torch.zeros((1, 32)),
     )
+    executor._draft_final_step_counter = SimpleNamespace(
+        record_cache=lambda: events.append("draft-final")
+    )
+    return executor
+
+
+def test_draft_final_step_follows_the_complete_drafter_run():
+    events = []
+    executor = _draft_executor(events)
     executor._run_sampling = lambda *_args: (
         torch.tensor([3], dtype=torch.int32),
         torch.tensor([1], dtype=torch.int32),
-    )
-    executor._draft_final_step_counter = SimpleNamespace(
-        record_cache=lambda: events.append("draft-final")
     )
     ctx = ForwardContext(
         attn_backend=None,
@@ -279,6 +289,64 @@ def test_draft_final_step_follows_the_complete_drafter_run():
         "candidates-real",
         "draft-final",
     ]
+
+
+def test_graph_commit_uses_stopped_lengths_and_joins_before_publication():
+    events = []
+    executor = _draft_executor(events)
+    executor.input_buffers = SimpleNamespace(
+        input_ids_buf=torch.arange(8),
+        input_lengths_buf=torch.full((2,), 4, dtype=torch.int32),
+        extend_prompt_lens_buf=torch.empty(0, dtype=torch.int32),
+        req_pool_indices_buf=torch.arange(2),
+        state_write_req_pool_indices_buf=torch.arange(2),
+        state_write_padding_pool_index=2,
+    )
+    states = executor.runtime_states = RuntimeStates(2, 32, 32, 4, device="cpu")
+    states.future_input_map.fill_(-1)
+    # Both rows verify four tokens. The first already ended, and the second
+    # ends at token 5 in [4, 5, 6, 7]. Let the real sampling epilogue cut them.
+    states.stopped[0] = True
+    states.stop_token_ids[1, 0] = 5
+    executor.request_ends = torch.empty(2, dtype=torch.int32)
+    executor.full_vocab_topk = None
+    executor.sampling_backend = SimpleNamespace(
+        config=SimpleNamespace(enable_output_cumulative_probs=False)
+    )
+    verified = torch.full((2,), 4, dtype=torch.int32)
+    executor._sample_and_verify = lambda *_: (
+        torch.arange(8, dtype=torch.int32),
+        verified,
+    )
+    commits = []
+
+    @contextmanager
+    def commit(lengths):
+        assert lengths is verified
+        commits.append(lengths.tolist())
+        assert "draft-write-0" not in events
+        yield
+        assert "draft-return" in events
+        assert (states.future_input_map == -1).all()
+        assert not states.spec_candidates_ready.any()
+
+    ctx = ForwardContext(
+        attn_backend=None,
+        token_to_kv_pool=None,
+        bs=2,
+        num_extends=0,
+        output_layout=ForwardOutputLayout(0, 0, 2, 4),
+        input_num_tokens=8,
+        forward_mode=ForwardMode.DECODE,
+        graph_state_commit=SimpleNamespace(during_draft=commit),
+    )
+    result = executor._forward_step(bs=2, ctx=ctx, sampling_info=object())
+
+    assert commits == [[0, 2]]
+    assert result[1].tolist() == [0, 2]
+    assert states.stopped.tolist() == [True, True, False]
+    assert states.future_input_map.tolist() == [[1] * 4, [2] * 4, [-1] * 4]
+    assert states.spec_candidates_ready.tolist() == [True, True, False]
 
 
 def test_non_spec_decode_routes_through_verify():
@@ -400,6 +468,7 @@ def test_input_allocation_covers_decode(
         spec_algo="EAGLE" if width > 1 else None,
         spec_num_tokens=width,
         state_checkpoint_in_forward=False,
+        full_vocab_top_k=0,
     )
     with pytest.raises(AllocationChecked):
         ModelExecutor(

@@ -15,11 +15,11 @@ The following table summarizes the parser options and their engine-side behavior
 
 Common `--reasoning-parser` values include `kimi_k25`, `base`, `qwen3`, `deepseek_r1`, `deepseek_v31`, and `deepseek_v41`. Common `--tool-call-parser` values include `kimik2`, `qwen`, `deepseek_v4`, `json`, and `passthrough`.
 
-The SMG gateway validates parser names. Use the values accepted by the bundled `tokenspeed-smg` package.
+`ts serve` keeps these names for the engine and translates them to Symphony formats for SMG. For example, `deepseek_v41` becomes `deepseek_v4.1` and `passthrough` becomes `plain`. When running `smg launch` directly, use the format names listed by `smg launch --help`. SMG 1.18 always uses Symphony.
 
 ## Default parser selection
 
-When you specify neither parser and the model family has no parser defaults, `ts serve` passes `--reasoning-parser passthrough` to the gateway. If the model's `tokenizer_config.json` declares a `response_template` and you have not supplied another `--tokenizer`, `ts serve` instead passes `--parser symphony`, `--reasoning-parser hf`, and `--tool-call-parser hf`. The bundled `tokenspeed-smg` gateway then selects both parsers from that template. Any parser option that you name keeps its existing behavior.
+When neither you nor the model family specifies a parser, `ts serve` passes `--reasoning-parser plain` to SMG. The gateway uses a known checkpoint's format when available and falls back to plain text otherwise. If the selected tokenizer's `tokenizer_config.json` declares a `response_template`, `ts serve` instead selects `hf` for both parsers so the gateway reads the template.
 
 For `Amazon-FMR/Ergo` and `Amazon-FMR/Ergo-bf16`, `ts serve` selects Symphony's `ergo` table for both parsers and enables `xgrammar` for structured output. The checkpoint's chat template opens a thought with `<ctrl1>` and closes it with `<ctrl2>`. Setting `chat_template_kwargs.enable_thinking` to `false` closes the thought in the prompt, so the response begins with the answer. The gateway reads each `<ctrl3>…<ctrl4>` block as a tool call.
 

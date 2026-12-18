@@ -739,6 +739,8 @@ class ServerArgs:
     kvstore_size: int = 0
     kvstore_host_register_chunk_size: float = 0.0
     kvstore_host_register_serialize: bool = False
+    release_host_cache_on_sleep: bool = False
+    release_snapshot_on_sleep: bool = False
     kvstore_host_headroom_gib: int = 10
     kvstore_release_checkpoint_cache: bool = False
     kvstore_io_backend: str = "kernel"
@@ -1098,6 +1100,10 @@ class ServerArgs:
     disaggregation_transfer_backend: str = "mooncake"
     disaggregation_ib_device: str | None = None
     disaggregation_layerwise_interval: int = 1
+    # Opt-in: a PD prefill role streaming KV layerwise also replays the prefill
+    # graphs of a model whose attention keeps every cache write at eager breaks
+    # (ModelConfig.dsa_padded_prefill_replay).
+    enable_layerwise_prefill_graph: bool = False
 
     # For communication + norm fusion
     comm_fusion_max_num_tokens: int = 2048
@@ -1897,25 +1903,42 @@ class ServerArgs:
         if self.dense_weight_sharing_size is not None:
             if self.device != "cuda":
                 raise ValueError("Dense weight sharing requires CUDA peer storage")
-            if not self.enforce_eager or not self.disable_prefill_graph:
+            if (
+                self.disaggregation_mode != "prefill"
+                or self.mapping.requires_forward_coordination
+                or not self.enforce_eager
+                or not self.disable_prefill_graph
+            ):
                 raise ValueError(
-                    "Dense weight sharing currently requires eager prefill"
+                    "Dense weight sharing currently requires eager prefill with local execution groups"
                 )
         if self.moe_weight_sharing_size is not None:
             if self.load_format not in ("auto", "safetensors", "dummy"):
                 raise ValueError(
                     "Peer expert weights require auto, safetensors, or dummy checkpoint loading"
                 )
-            if self.device == "npu":
-                if self.disaggregation_mode not in ("prefill", "decode", "null"):
+            if self.mapping.uses_shared_expert_decode_ep:
+                if self.disaggregation_mode != "null":
                     raise ValueError(
-                        "Peer expert weights require prefill, decode, or aggregated serving"
+                        "DWDP prefill with owner-aligned EP decode uses an aggregated worker"
                     )
-            elif self.disaggregation_mode != "prefill":
+                if self.device != "npu":
+                    raise ValueError(
+                        "DWDP prefill with EP decode currently requires Ascend NPU"
+                    )
+                if not self.mapping.requires_forward_coordination:
+                    raise ValueError(
+                        "DWDP prefill with EP decode requires forward coordination"
+                    )
+            elif self.device != "npu" and self.disaggregation_mode != "prefill":
                 raise ValueError(
                     "Peer expert weights currently require a prefill instance"
                 )
-            if self.mapping.requires_forward_coordination:
+            elif self.disaggregation_mode not in ("prefill", "decode", "null"):
+                raise ValueError(
+                    "Peer expert weights require prefill, decode, or aggregated serving"
+                )
+            elif self.mapping.requires_forward_coordination:
                 raise ValueError(
                     "Peer expert weights require fully local execution groups"
                 )
@@ -2124,6 +2147,25 @@ class ServerArgs:
     def retracting_role(self) -> bool:
         """Whether this engine can retract at all: the fused and decode roles."""
         return self.disaggregation_mode not in ("prefill", "encode")
+
+    @property
+    def streams_kv_layerwise(self) -> bool:
+        """Whether this engine sends prompt KV layer by layer during the
+        forward: a prefill role with a positive layerwise interval, whose
+        attention backends tick a transfer step counter."""
+        return (
+            self.disaggregation_mode == "prefill"
+            and self.disaggregation_layerwise_interval > 0
+        )
+
+    @property
+    def replays_layerwise_prefill_graphs(self) -> bool:
+        """Whether this engine replays prefill graphs while streaming KV
+        layerwise (``--enable-layerwise-prefill-graph``). The step counter
+        keeps every replay on the ordinary route (attention at eager breaks),
+        so the inline attention variants are not captured
+        (``PrefillGraph.capture_plan``)."""
+        return self.enable_layerwise_prefill_graph and self.streams_kv_layerwise
 
     @property
     def has_host_tier(self) -> bool:
@@ -2765,6 +2807,14 @@ class ServerArgs:
 
         validate_sampling_backend_name(self.sampling_backend)
         _require_choice("--numerics", self.numerics, NUMERICS_ENVELOPES)
+        if (
+            self.mapping.uses_shared_expert_decode_ep
+            and self.numerics not in BITWISE_ENVELOPES
+        ):
+            raise ValueError(
+                "DWDP prefill with EP decode requires batch-invariant numerics "
+                "(for example --numerics rl-bitwise)"
+            )
         _require_choice(
             "--owned-attention-output",
             self.owned_attention_output,
@@ -2974,6 +3024,11 @@ class ServerArgs:
                 raise ValueError(
                     "--disaggregation-retirement-timeout requires --disaggregation-mode decode"
                 )
+        if self.enable_layerwise_prefill_graph and not self.streams_kv_layerwise:
+            raise ValueError(
+                "--enable-layerwise-prefill-graph requires --disaggregation-mode "
+                "prefill with --disaggregation-layerwise-interval > 0"
+            )
         # Pipeline parallelism is a prefill-node-only capability: the chunk
         # pipeline needs the P role's structural guarantees (no decode token
         # feedback, no overlap schedule).
@@ -3343,6 +3398,40 @@ class ServerArgs:
         import mmap
 
         chunk_gib = self.kvstore_host_register_chunk_size
+        if self.release_snapshot_on_sleep and (
+            not self.retracting_role
+            or self.retraction_snapshot_pool_disabled
+            or self.kv_offload_config is not None
+        ):
+            raise ValueError(
+                "--release-snapshot-on-sleep requires a retraction snapshot pool"
+            )
+        sleep_options = []
+        if self.release_host_cache_on_sleep:
+            sleep_options.append("--release-host-cache-on-sleep")
+        if self.release_snapshot_on_sleep:
+            sleep_options.append("--release-snapshot-on-sleep")
+        if sleep_options:
+            options = " and ".join(sleep_options)
+            if not self.enable_memory_saver or self.device != "cuda":
+                raise ValueError(
+                    f"Using {options} requires CUDA and --enable-memory-saver"
+                )
+            if not self.enable_kvstore or chunk_gib <= 0:
+                raise ValueError(
+                    f"Using {options} requires local Host L2 and a "
+                    "positive --kvstore-host-register-chunk-size"
+                )
+            if (
+                self.shared_l2_config is not None
+                or self.kvstore_storage_backend is not None
+                or self.disk_tier_paths is not None
+                or self.peer_prefix_port is not None
+            ):
+                raise ValueError(
+                    f"Using {options} does not support shared L2, "
+                    "L3, Disk or peer prefix sharing"
+                )
         if not math.isfinite(chunk_gib) or chunk_gib < 0:
             raise ValueError(
                 "--kvstore-host-register-chunk-size must be finite and nonnegative"
@@ -4101,6 +4190,7 @@ class ServerArgs:
         if (
             self.moe_weight_sharing_size is not None
             and self.disaggregation_mode != "prefill"
+            and not self.mapping.uses_shared_expert_decode_ep
             and not self.enforce_eager
         ):
             raise ValueError(
@@ -4746,6 +4836,20 @@ class ServerArgs:
             action="store_true",
             help="Serialize chunked Host L2 and retraction snapshot registrations "
             "across this node's worker processes.",
+        )
+        parser.add_argument(
+            "--release-host-cache-on-sleep",
+            action="store_true",
+            help="Return local Host L2 pages on weight "
+            "sleep, then wake empty. KV-only pauses keep L2. Requires "
+            "NVIDIA CUDA, memory saver and chunked Host registration.",
+        )
+        parser.add_argument(
+            "--release-snapshot-on-sleep",
+            action="store_true",
+            help="Return idle retraction snapshot pages on weight sleep independently "
+            "of Host L2. Requires a snapshot pool, NVIDIA CUDA, memory saver "
+            "and chunked Host registration.",
         )
         parser.add_argument(
             "--kvstore-size",
@@ -6569,9 +6673,13 @@ class ServerArgs:
             "--moe-weight-sharing-size",
             type=int,
             default=ServerArgs.moe_weight_sharing_size,
-            help="Share immutable expert weights across this many workers while executing "
-            "each batch locally (DWDP). Omission keeps resident weights. Requires "
-            "prefill, TP1/EP1 compute, and disabled model CUDA graphs.",
+            help="Share immutable expert weights across this many workers (DWDP). "
+            "Omission keeps resident weights. Local DWDP prefill uses TP1/EP1. "
+            "On CUDA, expert-only sharing supports eager execution or breakable "
+            "prefill graphs. On Ascend, supported adapters can combine DWDP "
+            "prefill and EP decode with "
+            "--disaggregation-mode null, MoE TP1, and --ep-size equal to the "
+            "sharing size.",
         )
         parser.add_argument(
             "--dense-weight-sharing-size",
@@ -6961,6 +7069,16 @@ class ServerArgs:
             type=int,
             default=ServerArgs.disaggregation_layerwise_interval,
             help="The interval of layerwise transfer for disaggregation. Default is 1.",
+        )
+        parser.add_argument(
+            "--enable-layerwise-prefill-graph",
+            action="store_true",
+            help="On a PD prefill role with layerwise KV transfer "
+            "(--disaggregation-layerwise-interval > 0), also replay the prefill "
+            "CUDA graphs of a DSA model that keeps every attention cache write "
+            "at the graphs' eager breaks (Kimi-K3.1, GLM-DSA). Only the ordinary "
+            "graphs are captured, since the transfer's step counter keeps inline "
+            "attention out of every replay. Refused on other roles.",
         )
 
         parser.add_argument(

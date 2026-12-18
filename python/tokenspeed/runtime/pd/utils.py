@@ -60,5 +60,7 @@ class StepCounter:
         self.h_ready_cache_step = torch.tensor(0, dtype=torch.int64, pin_memory=True)
 
     def record_cache(self):
-        self.d_ready_cache_step = (self.d_ready_cache_step + 1) % self.COUNT_NUM_MAX
+        # Once per layer per forward: tick in place rather than allocating two
+        # tensors per call.
+        self.d_ready_cache_step.add_(1).remainder_(self.COUNT_NUM_MAX)
         self.h_ready_cache_step.copy_(self.d_ready_cache_step, non_blocking=True)

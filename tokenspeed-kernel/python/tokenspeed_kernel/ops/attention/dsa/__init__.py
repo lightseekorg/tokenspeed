@@ -32,7 +32,6 @@ from tokenspeed_kernel.ops.attention.dsa._triton.candidate_exchange import (
 from tokenspeed_kernel.ops.attention.dsa._triton.index_candidates import (
     compact_index_pages,
 )
-from tokenspeed_kernel.ops.attention.dsv41.triton import pack_index_queries
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
 from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
 from tokenspeed_kernel.registry import KernelRegistry
@@ -128,7 +127,23 @@ def dsa_quantize_index_query_mxfp4(
     """
     if q.ndim != 3 or q.shape[-1] != 128 or q.dtype != torch.bfloat16:
         raise ValueError("mxfp4 index queries quantize BF16 [tokens, heads, 128]")
-    return pack_index_queries(
+    # Each CuTe load reads 16 adjacent BF16 values.
+    aligned = (
+        q.stride(2) == 1
+        and q.stride(1) % 16 == 0
+        and q.stride(0) % 16 == 0
+        and q.data_ptr() % 32 == 0
+    )
+    kernel = select_kernel(
+        "attention",
+        "dsa_quantize_index_query_mxfp4",
+        _attention_format_signature(x=q),
+        traits={
+            "inputs_aligned": aligned,
+            "weights_dtype": None if query_weights is None else query_weights.dtype,
+        },
+    )
+    return kernel(
         q,
         query_weights=query_weights,
         weights_out=weights_out,
@@ -2442,8 +2457,9 @@ def dsa_prefill_topk(
     kv_workspace_slots must be int64; row_starts and row_ends must be int32.
 
     Returns:
-        Tuple of workspace row ids and valid counts. Returned indices are
-        absolute row ids into kv_workspace_slots; invalid entries are -1.
+        Request-relative positions and valid counts. Position ``p`` in row
+        ``i`` selects ``kv_workspace_slots[row_starts[i] + p]``. Invalid
+        entries are -1.
     """
     if candidate_lens_cpu is not None and (
         candidate_lens_cpu.device.type != "cpu"
@@ -2982,6 +2998,7 @@ def dsa_plan(
 
 # Backend registration (side-effect imports)
 # isort: off
+import tokenspeed_kernel.ops.attention.dsv41  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.dsa.cuda  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.dsa.cute_dsl  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.dsa.deep_gemm  # noqa: E402,F401

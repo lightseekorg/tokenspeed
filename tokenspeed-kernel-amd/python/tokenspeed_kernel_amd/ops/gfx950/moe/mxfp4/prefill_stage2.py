@@ -1989,8 +1989,9 @@ def invoke_gluon_mxfp4_moe_stage2_1x2(
 ):
     """Host-side launcher for Gluon MXFP4 MoE stage 2.
 
-    ``out_initialized`` says ``out`` is already zero, so the atomic epilogue
-    skips zeroing it.
+    ``out_initialized`` says ``out`` already holds its base rows (zeros or
+    rows to add onto), so the atomic epilogue skips zeroing it and accumulates
+    onto them.
 
     ``b_layout`` names the W2 bank layout (``B_LAYOUT_*`` of
     ``prefill_stage1``): the MFMA16 shuffle, which this function applies
@@ -2351,6 +2352,16 @@ def invoke_gluon_mxfp4_moe_stage2_1x2(
             A_FORMAT=a_format,
             NUM_XCDS=_NUM_XCDS if _use_reduce else 1,
             num_warps=NUM_WARPS,
+            # Each tile sits just above a register occupancy step, which only
+            # one scheduler meets. The default scheduler grows the 64-row
+            # tile (Kimi K3 prefill) past 168 VGPRs, to two waves per SIMD,
+            # where iterative-ilp keeps three. For the 128-row tile (DeepSeek
+            # V4.1 Flash prefill) iterative-ilp needs 264 registers, one wave,
+            # where the default scheduler fits 256 for two. Neither spills any
+            # variant, unlike forcing the occupancy with waves_per_eu.
+            llvm_fn_attrs=(
+                "" if BLOCK_M == 128 else "amdgpu-sched-strategy=iterative-ilp"
+            ),
         )
 
     if _use_reduce and do_finalize:

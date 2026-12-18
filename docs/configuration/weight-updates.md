@@ -109,6 +109,29 @@ up with the `weights` tag, retaining their addresses and contents. Other device
 memory, including communication workspaces such as symmetric memory or DeepEP
 buffers and prefill CUDA graph capture pools, stays resident.
 
+Two independent switches return rank-local Host pages to the OS during
+weight sleep. Both default to off. Enable either or both.
+
+| Switch | Pages released | Minimum `ts-host` protocol |
+| --- | --- | --- |
+| `--release-host-cache-on-sleep` | Host L2 prefix KV, including its index entries | 4 |
+| `--release-snapshot-on-sleep` | Idle retraction snapshot KV, excluding the slot-state arena | 5 |
+
+Snapshot-only sleep keeps the Host L2 prefix index and data. It requires a
+retraction snapshot pool. Both switches require NVIDIA CUDA, memory saver,
+local KVStore and a positive `--kvstore-host-register-chunk-size`. Shared L2,
+Disk, L3 and peer prefix sharing are unsupported.
+
+A KV-only pause keeps both pools. Release `kv_cache` before or with `weights`.
+All ranks must agree on the switches, drain outstanding copies and confirm
+that no suspended or restoring request needs the pages. Once all ranks have
+drained their requests, copies and cache references have 30 seconds to clear.
+A timeout leaves pages mapped. Retrying starts a fresh timeout.
+Resume `weights` before or with `kv_cache` to re-pin empty pages for the
+selected pools at their original addresses. Each wake rechecks available Host
+memory and any hard cgroup limit, even without a NUMA binding. Insufficient
+memory or a registration failure prevents a successful wake.
+
 With attention DP, every rank must stop admissions and drain before any rank
 releases memory. Send the release to every DP engine concurrently; a release
 itself stops admissions, so a separate pause is unnecessary. A peer explicitly

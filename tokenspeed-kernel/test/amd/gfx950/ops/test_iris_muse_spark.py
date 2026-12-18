@@ -1167,14 +1167,13 @@ def test_routed_lamport_polling_codegen(rank):
 def test_routed_pull_stores_reach_l2_before_release():
     """Every subgroup's routed sum reaches L2 before the readiness release.
 
-    All eight subgroups store the token sum into the symmetric input, and the
-    release run by one thread waits only for its own subgroup's stores.
-    Compile without launching and check that, on every path, each subgroup
-    runs s_waitcnt vmcnt(0) before the barrier preceding the release. The
-    later completion release only reports returned peer reads, so it needs
-    just a barrier after them.
+    All eight subgroups store the token sum into the symmetric input, and one
+    thread runs the release. Compile without launching and check that, on
+    every path, each subgroup runs s_waitcnt vmcnt(0) before the barrier
+    preceding the release, as the compiler emits ahead of a release atomic.
+    The later completion release only reports returned peer reads, so it
+    needs just a barrier after them.
     """
-    from tokenspeed_kernel.ops.communication._iris.all_reduce import iris_arch_policy
     from tokenspeed_kernel.ops.communication._iris.muse_spark.routed_moe import (
         iris_fused_pull_oneshot_allreduce_routed_rmsnorm_sum as fn,
     )
@@ -1202,7 +1201,6 @@ def test_routed_pull_stores_reach_l2_before_release():
             "weight_offset": 1.0,
             "block": 4096,
             "num_warps": 8,
-            "WAIT_STORES": iris_arch_policy(ArchVersion(9, 5)).wait_stores,
         },
         num_warps=8,
     )
@@ -2298,7 +2296,6 @@ def _muse_routed_lamport_worker(rank, world_size, device):
                     weight_offset=1.0,
                     block=4096,
                     num_warps=8,
-                    WAIT_STORES=iris_arch_policy().wait_stores,
                 )
                 expected = state.gather.output[: rows * 4096].view(rows, 4096).clone()
             raw(2)
@@ -2673,7 +2670,6 @@ def _muse_decode_step_lamport_worker(rank, world_size, device):
     two tokens) and the attention tail keep their own mailboxes but run in the
     same step.
     """
-    from tokenspeed_kernel.ops.communication._iris.all_reduce import iris_arch_policy
     from tokenspeed_kernel.ops.communication._iris.muse_spark.routed_moe import (
         iris_fused_pull_oneshot_allreduce_routed_rmsnorm_sum,
     )
@@ -2886,7 +2882,6 @@ def _muse_decode_step_lamport_worker(rank, world_size, device):
                 weight_offset=1.0,
                 block=width,
                 num_warps=8,
-                WAIT_STORES=iris_arch_policy().wait_stores,
             )
             routed_expected = state.gather.output[: rows * width].view(rows, width)
             for layer, (boundary, packed, scales, routed, raw, tail) in enumerate(

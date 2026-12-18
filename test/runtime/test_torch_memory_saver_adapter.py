@@ -2228,7 +2228,15 @@ def _check_megamoe_buffers_on_cuda():
             stream = torch.cuda.Stream()
             stream.wait_stream(torch.cuda.current_stream())
             with saver.cuda_graph(graph, pool=None, stream=stream, tag="cuda_graph"):
-                output = experts(x, routing, rows, rows, routing_staged=False)
+                prepared = experts.prepare_mega_moe_inputs(x, ids, scores, rows)
+                output = experts(
+                    x,
+                    routing,
+                    rows,
+                    rows,
+                    routing_prepared=prepared,
+                    routing_staged=False,
+                )
             graph.replay()
             torch.cuda.synchronize()
             for _ in range(2):

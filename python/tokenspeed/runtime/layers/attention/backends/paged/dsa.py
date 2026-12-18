@@ -234,10 +234,8 @@ class QueryShardHistoryGroup:
 
     Attributes:
         requests: The extend requests in the group (a contiguous range).
-        row_base: Workspace row of the group's first history row: the
-            request-major concatenation of every extend request's history
-            (prefix plus chunk) numbers its rows, and ``dsa_prefill_topk``
-            returns rows in that numbering.
+        row_base: Start of this group in the request-major concatenation
+            of every extend request's history (prefix plus chunk).
         rows: History rows of the group.
         local_query: This rank's query rows that belong to the group, as a
             slice of the rank's shard rows (a rank's rows are in request
@@ -2231,9 +2229,9 @@ class DSABackend(PagedAttentionBackend):
         each rank its heads back (:meth:`_attend_history_rows`).
 
         Under a query shard ``q`` holds this rank's rows and ``topk_slots``
-        are history workspace rows (the request-major rows of every extend
-        request's prefix and chunk, as ``dsa_prefill_topk`` numbers them, the
-        rows ``gather_history_index_k`` scored): per request group the KV
+        are history workspace rows. Each valid position from ``dsa_prefill_topk``
+        needs the request's start within its group plus ``group.row_base``
+        to address that workspace. Per request group the KV
         history is gathered from its page owners into one buffer and the
         local rows attend it with every head -- pure data movement, so a
         row's bytes are those of an unsharded forward, and no LSE merge. The
