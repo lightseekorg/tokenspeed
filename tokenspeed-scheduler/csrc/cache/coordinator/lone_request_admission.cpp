@@ -126,6 +126,8 @@ public:
     }
 
 protected:
+    bool useDeviceSegmentOrder() const override { return false; }
+
     std::optional<VictimCandidate> nextCandidatePastSegments(AdmissionSelectionState& selection) const override {
         if (selection.next_passed_over == selection.passed_over.size()) {
             return std::nullopt;

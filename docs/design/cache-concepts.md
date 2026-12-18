@@ -407,6 +407,16 @@ same order, and falls back to the walk where its prerequisites do not hold
 Host plans). `test_parent_fit_eviction.cpp` holds the shortcut and the walk to
 the same plans on both Device and Host.
 
+For write-back with only prefix-closed cached groups and up to 32 cached
+blocks per page, evicting any Device block at a boundary removes the same
+subtree. `selectClosedSegments` ranks each boundary by its earliest block
+in LRU order. Request reclaims and lone-request recovery use the block walk.
+Only ranked trees pool segment storage and retain it until teardown.
+Protected hits block ancestors for one admission. After each attempt,
+`BoundaryTree` remembers one pin per blocked Device subtree, rechecks it
+on reuse, and clears the path on removal. Peer exports disable pin reuse
+because a peer can release a reference during a scan.
+
 Replicated groups have one ownership bucket: every Host hit needs a Device
 destination in that bucket, without looking up or temporarily owning the Host
 block to count it. Sharded groups count destinations by their Host sources'
@@ -1857,6 +1867,15 @@ Its responsibilities:
   waits for, with its Device metadata, or not at all (`SettleEvictedSegment`,
   which also drops what a cap or the loss of every checkpoint boundary under
   it made dead meanwhile).
+  For one drain the pending records keep each boundary and interned key
+  alive. Merging and row deduplication can use these identities, including
+  the group and page offset. Transfer batches check for duplicate rows
+  before moving content hashes into columns. Only snapshot operations may
+  have no page rows because they also transfer a slot-state blob.
+  Settlement consumes the segment and releases its Host and preservation
+  references before the next segment, including when placement fails or
+  every block is already on the Host. At each ACK the transfer manager
+  settles ready segments in drain order and compacts pending waits once.
   A superseded input (above) an admission or a restore evicts is dropped, as
   the reclaim of the request that superseded it.
   Write-through's publication and finish stores and L3 prefetches take Host
@@ -2253,7 +2272,9 @@ empty parents fit with zero eviction. Before selecting victims, a relaxed
 capacity bound may reject an impossible admission. It overestimates removable
 cache entries and credits this step's releasable State input and newly expired
 window slots, never the live history or State output. Expired slots may still
-be shared or null; bucket, cache pin and segment restrictions are relaxed.
+be shared or null. The bound ignores bucket and segment constraints.
+It counts unpinned entries when pin reuse is enabled and uses the available
+order otherwise, since the pin counter can lag a peer's release.
 The bound counts the allocator's unreclaimed expired-slot range; the full
 pass filters that same range by ownership. State inputs use the same
 release-eligibility check in both passes, so the bound cannot fall below the

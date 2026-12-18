@@ -1009,6 +1009,137 @@ TEST(PrefixCacheIndexEvictionOrderTest, AnEpochBatchRanksAMovedEntryAtItsNewLoca
     EXPECT_EQ(index.Evict(pool, to), KeyOf("moved"));
 }
 
+TEST(PrefixCacheIndexDeviceOrderTest, RankTracksTiesRelocationAndRemoval) {
+    BlockPool device(8, {2});
+    BoundaryTree tree{BoundaryTree::Config{.prefix_granularity = 4,
+                                           .closed_blocks_per_page = 2,
+                                           .num_state_groups = 0,
+                                           .has_prefix_closed_groups = true,
+                                           .has_host_tier = false,
+                                           .has_disk_tier = false,
+                                           .queue_dead_candidates = false},
+                      nullptr};
+    tree.EnableDeviceSegmentRanking(/*reuse_device_pins=*/true);
+    PrefixCacheIndex index(kGroupId);
+    index.TrackBoundaries(tree, device, /*host_pool=*/nullptr, /*disk_pool=*/nullptr, /*state=*/false, /*closed=*/true);
+    std::vector<CacheKey> keys;
+    for (const char* hash : {"a", "b", "c"}) {
+        for (int offset = 0; offset < 2; ++offset) {
+            CacheKey key = KeyOf(hash);
+            key.page_offset = offset;
+            keys.push_back(key);
+            auto block = device.AcquireBlock(kGroupId);
+            ASSERT_TRUE(block);
+            index.Register(device, block, key, /*access_epoch=*/10, offset, CacheBoundaryKind::kChunk,
+                           /*newly_cached=*/nullptr, /*session=*/nullptr);
+        }
+    }
+    const auto check = [&] {
+        for (const auto& [rank, segment] : tree.RankedDeviceSegments()) {
+            const auto members = segment.node->DeviceMembers();
+            ASSERT_FALSE(members.empty());
+            EXPECT_EQ(rank, std::ranges::min_element(members, {}, &BoundaryTree::DeviceMember::Rank)->Rank());
+        }
+    };
+    ASSERT_EQ(tree.RankedDeviceSegments().size(), 3u);
+    check();
+    const auto touch = [&](int i, std::uint64_t epoch) {
+        const auto match =
+            index.AcquireMatched(device, keys, i, GroupPrefixProbe{.hits = {1}}, epoch, /*session=*/nullptr);
+        ASSERT_EQ(match.blocks.size(), 1u);
+        EXPECT_TRUE(match.blocks.front());
+        check();
+    };
+    // Refresh the non-leading member first, tie the epochs, then move the leader back.
+    touch(0, 40);
+    touch(1, 40);
+    touch(1, 1);
+    auto block = device.AcquireBlock(kGroupId);
+    ASSERT_TRUE(block);
+    const auto from = index.LocationOf(device, keys[1]);
+    ASSERT_TRUE(from);
+    index.Relocate(device, *from, block);
+    check();
+    block.reset();
+    // Remove the last rekeyed boundary before rekeying another one.
+    for (int i : {0, 1}) {
+        const auto location = index.LocationOf(device, keys[i]);
+        ASSERT_TRUE(location);
+        EXPECT_EQ(index.Evict(device, *location), keys[i]);
+    }
+    touch(2, 45);
+    touch(3, 45);
+    touch(4, 4);
+    check();
+    EXPECT_EQ(tree.RankedDeviceSegments().size(), 2u);
+}
+
+TEST(PrefixCacheIndexDeviceOrderTest, DestroyingAnIndexDetachesOnlyItsRankedDeviceMembers) {
+    BlockPool device(2, {1});
+    BlockPool host(2, {1});
+    BoundaryTree tree{BoundaryTree::Config{.prefix_granularity = 4,
+                                           .closed_blocks_per_page = 1,
+                                           .num_state_groups = 0,
+                                           .has_prefix_closed_groups = true,
+                                           .has_host_tier = true,
+                                           .has_disk_tier = false,
+                                           .queue_dead_candidates = true},
+                      nullptr};
+    tree.EnableDeviceSegmentRanking(/*reuse_device_pins=*/true);
+    const std::vector<std::string> hashes{"shared"};
+    const auto publication = tree.LinkPublication(CompletedPages{.prefix_hashes = hashes, .first_new_prefix_page = 0});
+    const auto* node = tree.Find(ContentHash{"shared"});
+    ASSERT_NE(node, nullptr);
+    for (const std::uint64_t epoch : {5u, 17u}) {
+        CacheBlockRef held;
+        {
+            PrefixCacheIndex index(kGroupId);
+            index.TrackBoundaries(tree, device, &host, nullptr, /*state=*/false, /*closed=*/true);
+            Cache(index, host, "shared", 1);
+            EXPECT_TRUE(node->DeviceMembers().empty());
+            Cache(index, device, "shared", epoch);
+            index.Invalidate(host);
+            ASSERT_EQ(node->DeviceMembers().size(), 1u);
+            ASSERT_EQ(tree.RankedDeviceSegments().size(), 1u);
+            EXPECT_EQ(tree.RankedDeviceSegments().begin()->first.last_access_epoch, epoch);
+            held = index.Find(device, KeyOf("shared"));
+            ASSERT_TRUE(held);
+        }
+        EXPECT_TRUE(held.unique());
+        EXPECT_TRUE(node->DeviceMembers().empty());
+        EXPECT_TRUE(tree.RankedDeviceSegments().empty());
+    }
+}
+
+TEST(PrefixCacheIndexCommonOrderTest, DeviceHitRefreshesOnlyMatchedPeersWithoutPinningThem) {
+    for (const bool paired : {false, true}) {
+        SCOPED_TRACE(paired);
+        BlockPool device(5, {1});
+        BlockPool host(5, {1});
+        PrefixCacheIndex index(kGroupId);
+        if (paired) index.TrackCommonEntries(device, host);
+        const std::vector<CacheKey> keys{KeyOf("past"), KeyOf("older"), KeyOf("skip"), KeyOf("newer"), KeyOf("absent")};
+        for (const char* name : {"older", "newer", "absent"}) Cache(index, device, name, 5);
+        const auto past = Cache(index, host, "past", 1);
+        const auto older = Cache(index, host, "older", 2);
+        const auto skip = Cache(index, host, "skip", 3);
+        const auto newer = Cache(index, host, "newer", 30);
+        const GroupPrefixProbe probe{.hits = {1, 0, 1, 1}};
+        const auto acquired = index.AcquireMatchedAndTouch(device, keys, /*begin_block=*/1, probe, /*access_epoch=*/20,
+                                                           /*session=*/nullptr, &host);
+        ASSERT_EQ(acquired.blocks.size(), probe.hits.size());
+        EXPECT_FALSE(acquired.blocks[1]);
+        EXPECT_EQ(index.NumPinnedEntries(device), 3);
+        EXPECT_EQ(index.NumPinnedEntries(host), 0);
+        EXPECT_EQ(index.MetadataFor(host, past)->eviction.last_access_epoch, 1u);
+        EXPECT_EQ(index.MetadataFor(host, older)->eviction.last_access_epoch, 20u);
+        EXPECT_EQ(index.MetadataFor(host, skip)->eviction.last_access_epoch, 3u);
+        EXPECT_EQ(index.MetadataFor(host, newer)->eviction.last_access_epoch, 30u);
+        EXPECT_EQ(index.NumEntries(host), 4);
+        EXPECT_EQ(DrainEvictionOrder(index, host), (std::vector<CacheBlockLocation>{past, skip, older, newer}));
+    }
+}
+
 TEST(PrefixCacheIndexCommonOrderTest, TracksBothTiersAndUsesOnlySourceRecency) {
     BlockPool source(4, {1});
     BlockPool peer(4, {1});
