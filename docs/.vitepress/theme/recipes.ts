@@ -29,6 +29,8 @@ export interface Effect {
   setup?: string[];
   /** Replaces the model path or ID. */
   model?: string;
+  /** Replaces the whole launch command, for a host that runs another program. */
+  command?: string;
   note?: string;
 }
 
@@ -505,8 +507,37 @@ const kimiK31PdDecode = (maxNumSeqs: number, sizes: number[], extraSlots: number
 
 const kimiK31PdDecodeKvp = ["--kv-parallel-size 8", "--decode-context-parallel-size 8"];
 
-// Prefill/decode disaggregation: the base command is a prefill node's, and
-// the Role option turns it into a decode node's.
+const kimiK31PdGateway = (prefillNodes: number, decodeNodes: number, extra: string[] = []) =>
+  [
+    "smg launch --pd-disaggregation --backend tokenspeed",
+    ...upTo(prefillNodes).map((n) => `--prefill tcp://<gateway-host>:${31000 + n}`),
+    ...upTo(decodeNodes).map((n) => `--decode tcp://<gateway-host>:${31100 + n}`),
+    "--model-path moonshotai/Kimi-K3.1-Pro",
+    "--tokenizer-path moonshotai/Kimi-K3.1-Pro",
+    "--reasoning-parser passthrough",
+    "--tool-call-parser passthrough",
+    "--prefill-policy cache_aware",
+    "--decode-policy cache_aware",
+    "--disable-circuit-breaker",
+    "--disable-retries",
+    "--disable-load-monitoring",
+    "--tokenizer-cache-enable-l0",
+    "--tokenizer-cache-enable-l1",
+    "--log-level warn",
+    "--worker-startup-timeout-secs 10800",
+    "--health-failure-threshold 1000",
+    "--worker-wedge-secs 600",
+    "--worker-stall-secs 60",
+    "--pd-admission-wait-secs 3600",
+    "--queue-timeout-secs 3600",
+    "--request-timeout-secs 3600",
+    ...extra,
+    "--host 0.0.0.0",
+    "--port 8000"
+  ].join(" \\\n  ");
+
+// Prefill/decode disaggregation: the base command is a prefill node's. The
+// Role option turns it into a decode node's or replaces it with the gateway's.
 const kimiK31AmdPd: Variant = {
   id: "mi355x-pd",
   platforms: ["mi355x"],
@@ -567,13 +598,14 @@ const kimiK31AmdPd: Variant = {
     {
       id: "role",
       label: "Role",
-      help: "Run the prefill command on each prefill node and the decode command on each decode node.",
-      default: "prefill",
+      help: "Start the gateway first, then one engine on each prefill node and each decode node.",
+      default: "gateway",
       choices: [
-        { id: "prefill", label: "Prefill node" },
+        { id: "gateway", label: "1. Gateway" },
+        { id: "prefill", label: "2. Prefill node" },
         {
           id: "decode",
-          label: "Decode node",
+          label: "3. Decode node",
           remove: [
             "--kv-parallel-size",
             "--enable-eager-prefill-padding",
@@ -596,6 +628,18 @@ const kimiK31AmdPd: Variant = {
         }
       ]
     },
+    kimiK31PdLayout("gateway-layout", "gateway", [
+      { id: "1p3d", label: "1 prefill + 3 decode, 24-48", command: kimiK31PdGateway(1, 3) },
+      { id: "1p2d-c64", label: "1 prefill + 2 decode, 64", command: kimiK31PdGateway(1, 2) },
+      {
+        id: "2p3d-c264",
+        label: "2 prefill + 3 decode, 264",
+        command: kimiK31PdGateway(2, 3, [
+          "--max-tree-size 268435456",
+          "--balance-prefix-margin-tokens 1024"
+        ])
+      }
+    ]),
     kimiK31PdLayout("layout", "prefill", [
       { id: "1p3d", label: "1 prefill + 3 decode, 24-48" },
       { id: "1p2d-c64", label: "1 prefill + 2 decode, 64", set: kimiK31PdPrefillBusy },
@@ -650,8 +694,8 @@ const kimiK31AmdPd: Variant = {
   ],
   verify: readiness,
   notes: [
-    "Start the SMG gateway from the recipe page first; run the readiness request on the gateway host.",
-    "Replace <rdma-devices> with the node's RDMA devices, and <gateway-host> and <worker-port> with this node's worker address at the gateway."
+    "Run the readiness request on the gateway host after every engine has registered.",
+    "Replace <gateway-host> with the gateway's address. On an engine node, replace <rdma-devices> with the node's RDMA devices and <worker-port> with the port of this node's --prefill or --decode URL."
   ]
 };
 

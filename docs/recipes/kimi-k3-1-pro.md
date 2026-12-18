@@ -193,43 +193,24 @@ Mooncake. For the worker addresses, handshake ports, and transport
 requirements, see [Disaggregated serving](../serving/disaggregation.md) and
 [PD transport](../configuration/pd-transport.md).
 
-1. On the gateway host, start the gateway. Pass one `--prefill` URL per
-   prefill node and one `--decode` URL per decode node, each with its own
-   port:
-
-   ```bash
-   smg launch --pd-disaggregation --backend tokenspeed \
-     --prefill tcp://<gateway-host>:31000 \
-     --decode tcp://<gateway-host>:31001 \
-     --decode tcp://<gateway-host>:31002 \
-     --decode tcp://<gateway-host>:31003 \
-     --model-path moonshotai/Kimi-K3.1-Pro \
-     --tokenizer-path moonshotai/Kimi-K3.1-Pro \
-     --reasoning-parser passthrough --tool-call-parser passthrough \
-     --prefill-policy cache_aware --decode-policy cache_aware \
-     --disable-circuit-breaker --disable-retries --disable-load-monitoring \
-     --tokenizer-cache-enable-l0 --tokenizer-cache-enable-l1 \
-     --log-level warn \
-     --worker-startup-timeout-secs 10800 --health-failure-threshold 1000 \
-     --worker-wedge-secs 600 --worker-stall-secs 60 \
-     --pd-admission-wait-secs 3600 --queue-timeout-secs 3600 \
-     --request-timeout-secs 3600 \
-     --host 0.0.0.0 --port 8000
-   ```
+1. On the gateway host, select the **Gateway** role and run its command. It
+   registers one `--prefill` URL per prefill node and one `--decode` URL per
+   decode node, each with its own port. Replace `<gateway-host>` with an
+   address that the engine nodes can reach.
 
    With `--pd-admission-wait-secs 3600`, sessions wait at the gateway for a
    decode slot instead of queueing on a decode engine. For two prefill and
-   three decode nodes at a concurrency of 264, also pass
+   three decode nodes at a concurrency of 264, the command also passes
    `--max-tree-size 268435456 --balance-prefix-margin-tokens 1024`: the
    default prefix tree evicts idle sessions at that concurrency, and the
    margin keeps a long session on the prefill node that holds its prefix.
 
-2. On each prefill node, run the builder's **Prefill node** command. Replace
-   `<rdma-devices>` with the node's RDMA devices, and `<gateway-host>` and
-   `<worker-port>` with the address of this node's `--prefill` URL.
+2. On each prefill node, select the **Prefill node** role and run its command.
+   Replace `<rdma-devices>` with the node's RDMA devices, and `<worker-port>`
+   with the port of this node's `--prefill` URL.
 
-3. On each decode node, run the builder's **Decode node** command with the
-   address of this node's `--decode` URL.
+3. On each decode node, select the **Decode node** role and run its command
+   with the port of this node's `--decode` URL.
 
 4. On the gateway host, run the readiness request.
 
