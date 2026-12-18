@@ -107,6 +107,9 @@ pub(crate) struct Probe {
     pub decode_completed: bool,
     pub retirement: Option<u64>,
     pub released: bool,
+    /// A colliding client Add was refused during this reservation. A later
+    /// Abort for that submission must not follow the key past retirement.
+    pub refused_client_add: bool,
     compute_observed: bool,
 }
 
@@ -143,6 +146,7 @@ impl Probe {
             decode_completed: false,
             retirement: None,
             released: false,
+            refused_client_add: false,
             compute_observed: false,
         }
     }
@@ -309,10 +313,10 @@ impl ForwardHealth {
     /// The private routing key belongs to this admission until every queued
     /// forward and release fence has retired, even after output state is gone.
     /// A failed preparation with no admission owns no key of a business request.
-    pub fn reserves_rid(&self, rid: &str) -> bool {
+    pub fn reserved_probe(&mut self, rid: &str) -> Option<&mut Probe> {
         self.active
-            .as_ref()
-            .is_some_and(|probe| probe.admission != 0 && probe.rid == rid)
+            .as_mut()
+            .filter(|probe| probe.admission != 0 && probe.rid == rid)
     }
 
     /// A claim only owns resources. An unstarted request needs fresh permission

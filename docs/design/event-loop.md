@@ -2295,8 +2295,17 @@ Only the owner reads its monotonic deadline. For P and combined engines,
 the owner checks for runnable work after admitting that round's inputs.
 If business wins, the check stays pending under its original deadline.
 Otherwise the owner claims the same check ID and serving generation.
-The existing admission vote distributes this decision to every rank.
-Rejected and duplicate requests cannot postpone the probe.
+Before admitting a probe, the replica checks its routing key against
+registered and scheduled requests, pending client aborts, and device
+releases still due at the round tail. If any rank reports a collision,
+all ranks try the next key under the same check ID and deadline.
+The probe reserves its key until every member retires it. A client
+abort for the same key cannot cancel the probe. If the abort arrives
+before the business request, it waits under the usual expiry policy.
+Registration or refusal consumes all matching aborts, including duplicates.
+After refusing a colliding request, the probe ignores late cancellations
+for that key until retirement. Clients should use a fresh ID for each
+submission, including retries.
 
 Every member participates in the normal DP/TP/PP planning sequence.
 Before an unstarted probe is planned,

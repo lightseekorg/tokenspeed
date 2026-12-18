@@ -285,7 +285,6 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             }
             HealthCommand::Start { id, epoch } => {
                 let mut proceed = !owner || (!busy && health.claim(id, epoch));
-                let probe = Probe::new(id, epoch);
                 let snapshot = health.health.snapshot();
                 let available = proceed
                     && snapshot.lifecycle == HealthLifecycle::Serving
@@ -296,35 +295,60 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                     && !self.controls.admit_blocked()
                     && !self.controls.releasing_or_released()
                     && !self.collective_resume_pending;
-                let admission = available
-                    .then(|| {
-                        ForwardHealth::admission(&probe, &self.config.limits, self.outputs.role())
-                    })
-                    .flatten();
-                // Agree before any member acquires a row. Otherwise a rejecting
-                // follower would skip the next start-permission collective.
-                let admission = admission.filter(|a| {
-                    self.outputs.state(&a.rid).is_none()
-                        && self.scheduler.request_token_size(&a.rid) < 0
-                });
                 let replica = &self.ranks.replica;
-                // A busy owner or stale proposal defers the check everywhere.
-                // A rejected admission instead fails the claimed check everywhere.
-                let mut accepted = admission.is_some();
-                if replica.size() > 1 {
-                    let votes = self.ranks.mesh.all_reduce(
-                        replica,
-                        &[i64::from(proceed), i64::from(accepted)],
-                        Reduce::Min,
-                    )?;
-                    proceed = votes[0] != 0;
-                    accepted = votes[1] != 0;
-                }
-                if !proceed {
-                    return Ok(None);
-                }
+                // Output state may be gone before the device releases a rejected
+                // request at the round tail. An early client abort also owns its
+                // key until the matching Add arrives or the abort expires.
+                let mut attempt = 0_u64;
+                let (probe, admission) = loop {
+                    let mut probe = Probe::new(id, epoch);
+                    if attempt != 0 {
+                        probe.rid = format!("{}_{attempt}", probe.rid);
+                    }
+                    let rid = &probe.rid;
+                    let mut ready =
+                        available && (attempt == 0 || !owner || health.permit_start_round());
+                    let mut free = ready
+                        && !released.contains(rid)
+                        && self.outputs.state(rid).is_none()
+                        && !self.outputs.has_pending_abort(rid)
+                        && self.scheduler.request_token_size(rid) < 0;
+                    let admission = if free {
+                        let admission = ForwardHealth::admission(
+                            &probe,
+                            &self.config.limits,
+                            self.outputs.role(),
+                        );
+                        ready = admission.is_some();
+                        admission
+                    } else {
+                        None
+                    };
+                    // Vote before acquiring a row. A collision on any member
+                    // retries the same check everywhere, under its original deadline.
+                    if replica.size() > 1 {
+                        let votes = self.ranks.mesh.all_reduce(
+                            replica,
+                            &[i64::from(proceed), i64::from(ready), i64::from(free)],
+                            Reduce::Min,
+                        )?;
+                        proceed = votes[0] != 0;
+                        ready = votes[1] != 0;
+                        free = votes[2] != 0;
+                    }
+                    if !proceed {
+                        return Ok(None);
+                    }
+                    if !ready {
+                        break (probe, None);
+                    }
+                    if free {
+                        break (probe, admission);
+                    }
+                    attempt += 1;
+                };
                 health.begin(probe);
-                let Some(mut admission) = admission.filter(|_| accepted) else {
+                let Some(mut admission) = admission else {
                     health.reject_admission();
                     return Ok(None);
                 };

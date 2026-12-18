@@ -2217,6 +2217,7 @@ struct Setup {
     health_timeout: Option<Duration>,
     small_cache_rank: Option<usize>,
     reject_probe_rank: Option<usize>,
+    pending_abort: Option<(usize, String)>,
     owner_handshake_delay: Duration,
     held_forward_rank: Option<usize>,
     held_probe_admission_rank: Option<usize>,
@@ -2647,7 +2648,7 @@ fn run_rank<F: Frontend>(
             commits: device.commits.clone(),
         }) as Box<dyn PoolClient + Send>
     });
-    let outputs = OutputProcessor::new(
+    let mut outputs = OutputProcessor::new(
         None,
         1,
         None,
@@ -2660,6 +2661,11 @@ fn run_rank<F: Frontend>(
         metrics_dir.is_some(),
         None,
     );
+    if let Some((target, rid)) = &setup.pending_abort {
+        if *target == rank {
+            outputs.mark_abort(rid, false);
+        }
+    }
     let transfer = pd.map(|pd| {
         Box::new(FakePeer {
             role: pd.role,
@@ -16496,6 +16502,250 @@ async fn a_stream_of_compiling_requests_cannot_starve_a_compute_probe() {
             }
         });
         run_check_script(setup, device, script, 0, on_receive);
+    }
+}
+
+// Submit the check in the same round as the first input. Count tokens at
+// release so reusing a live data-plane key cannot look like two clean releases.
+async fn checked_releases(role: Role, script: Script) -> Vec<(String, i32)> {
+    let timeout = Duration::from_secs(3);
+    let health = Arc::new(Health::new(timeout, Instant::now()));
+    let mut setup = if role == Role::Prefill {
+        remote_wait_setup(role, timeout).0
+    } else {
+        Setup::default()
+    };
+    setup.health = vec![health.clone()];
+    let device = fake_device(Layout::Single, 0, &setup);
+    let released = device.released.clone();
+    let runtime = tokio::runtime::Handle::current();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let mut first = Some((tx, health));
+    let on_receive = Box::new(move || {
+        if let Some((tx, health)) = first.take() {
+            let _ = tx.send(runtime.block_on(start_idle_check(health)));
+        }
+    });
+    run_check_script(setup, device, script, 0, on_receive);
+    assert!(rx.await.unwrap().await, "{role:?} probe failed");
+    let rows = released.lock().unwrap().clone();
+    rows
+}
+
+// Observe a fresh engine's first key instead of treating a prefix as private.
+async fn first_probe_release(role: Role) -> (String, i32) {
+    let mut rows = checked_releases(role, (0..12).map(|_| Vec::new()).collect()).await;
+    assert_eq!(rows.len(), 1);
+    rows.pop().unwrap()
+}
+
+async fn check_rejected_rid(role: Role) {
+    let (rid, tokens) = first_probe_release(role).await;
+    let mut invalid = if role == Role::Plain {
+        request(&rid, 1, budget(1))
+    } else {
+        disaggregated(&rid, 1, 1, 1)
+    };
+    // Empty IDs reach the scheduler after device admission. Output state is
+    // already gone when the probe starts, but the device releases at the tail.
+    invalid.input_ids = Some(Vec::new());
+    let mut script: Script = (0..12).map(|_| Vec::new()).collect();
+    script[0].push(EngineRequest::Add(Box::new(invalid)));
+    let rows = checked_releases(role, script).await;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0], (rid.clone(), 0));
+    assert_ne!(rows[1].0, rid);
+    assert_eq!(rows[1].1, tokens);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn forward_health_prefill_avoids_rid_pending_release() {
+    check_rejected_rid(Role::Prefill).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn forward_health_plain_avoids_rid_pending_release() {
+    check_rejected_rid(Role::Plain).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn forward_health_avoids_rid_of_remote_waiter_across_tp() {
+    let (rid, _) = first_probe_release(Role::Prefill).await;
+    let timeout = Duration::from_secs(3);
+    let (mut setup, wire) = remote_wait_setup(Role::Prefill, timeout);
+    setup.deferred_allocation = false;
+    setup.health = (0..2)
+        .map(|_| Arc::new(Health::new(timeout, Instant::now())))
+        .collect();
+    let health = setup.health[0].clone();
+    let runtime = tokio::runtime::Handle::current();
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    wire.lock().unwrap().prefill_ranks = 2;
+    wire.lock().unwrap().rooms.entry(1).or_default().on_poll = Some(Box::new(move || {
+        let _ = tx.send(runtime.block_on(start_idle_check(health)));
+    }));
+    let mut script: Script = (0..12).map(|_| Vec::new()).collect();
+    script[0].push(EngineRequest::Add(Box::new(disaggregated(&rid, 1, 6, 4))));
+    let ranks = run_scripted(
+        Layout::Tp(2),
+        0,
+        Tiers::DeviceOnly,
+        setup,
+        vec![script],
+        no_reaction,
+    );
+    for rank in &ranks {
+        assert_eq!(rank.outcome, Ok(()));
+        assert_eq!(rank.forwards, 1);
+        assert_eq!(rank.released.len(), 1);
+        assert_ne!(rank.released[0].0, rid);
+    }
+    assert_eq!(ranks[0].released, ranks[1].released);
+    assert!(rx.try_recv().unwrap().await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn forward_health_avoids_rid_reserved_on_just_one_tp_rank() {
+    let (rid, _) = first_probe_release(Role::Plain).await;
+    // A pending abort may have expired on one member before the other.
+    for depth in 0..=2 {
+        for rank in 0..2 {
+            let engine = start_ranks_with(
+                Layout::Tp(2),
+                depth,
+                Tiers::DeviceOnly,
+                Setup {
+                    pending_abort: Some((rank, rid.clone())),
+                    ..health_setup()
+                },
+            )
+            .await;
+            assert_eq!(check_health(&engine).await, [true]);
+            let released = engine.released();
+            assert_eq!(released.len(), 1);
+            assert_ne!(released[0].0, rid);
+            assert_eq!(released, engine.released_on(1));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn forward_health_avoids_rid_with_pending_client_abort() {
+    let (rid, tokens) = first_probe_release(Role::Plain).await;
+    let mut reserved = vec![rid.clone()];
+    // Repeat with both the original and first fallback keys occupied.
+    for _ in 0..2 {
+        let mut script: Script = (0..24).map(|_| Vec::new()).collect();
+        script[0].push(EngineRequest::Abort(reserved.clone()));
+        // The matching business request arrives after the probe has retired.
+        script[12].push(EngineRequest::Add(Box::new(request(&rid, 1, budget(7)))));
+        let rows = checked_releases(Role::Plain, script).await;
+        assert_eq!(rows.len(), 2);
+        assert!(!reserved.contains(&rows[0].0));
+        assert_eq!(rows[0].1, tokens);
+        assert_eq!(
+            rows[1],
+            (rid.clone(), 1),
+            "abort must apply on the first commit"
+        );
+        reserved.push(rows[0].0.clone());
+    }
+}
+
+// A client Abort can overtake Add while a private probe owns the same key.
+// Plain is still decoding on the next poll. Both roles also reserve the key
+// after output release until the replica confirms retirement.
+async fn check_abort_during_probe(role: Role, abort_round: usize) {
+    let (rid, tokens) = first_probe_release(role).await;
+    let timeout = Duration::from_secs(3);
+    let health = Arc::new(Health::new(timeout, Instant::now()));
+    let mut setup = if role == Role::Prefill {
+        let (setup, wire) = remote_wait_setup(role, timeout);
+        wire.lock()
+            .unwrap()
+            .rooms
+            .entry(12)
+            .or_default()
+            .preallocated = Some(1);
+        setup
+    } else {
+        Setup::default()
+    };
+    setup.health = vec![health.clone()];
+    let device = fake_device(Layout::Single, 0, &setup);
+    let released = device.released.clone();
+    let mut script: Script = (0..36).map(|_| Vec::new()).collect();
+    script[abort_round].push(EngineRequest::Abort(vec![rid.clone()]));
+    let business = if role == Role::Plain {
+        request(&rid, 1, budget(7))
+    } else {
+        disaggregated(&rid, 12, 6, 7)
+    };
+    script[12].push(EngineRequest::Add(Box::new(business)));
+    let runtime = tokio::runtime::Handle::current();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut round = 0;
+    let on_receive = Box::new(move || {
+        if round == 24 {
+            let snapshot = health.snapshot();
+            assert!(snapshot.no_progress_since.is_none());
+            assert!(
+                snapshot.last_business_success.is_none(),
+                "{role:?}, abort round {abort_round}"
+            );
+        }
+        if round == 0 || round == 24 {
+            // A cancelled business request must not bypass the second probe.
+            tx.send(runtime.block_on(start_idle_check(health.clone())))
+                .unwrap();
+        }
+        round += 1;
+    });
+    run_check_script(setup, device, script, 0, on_receive);
+    for _ in 0..2 {
+        assert!(rx.try_recv().unwrap().await);
+    }
+    let rows = released.lock().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0], (rid.clone(), tokens));
+    assert_eq!(rows[1], (rid, 1), "abort must apply on the first commit");
+    assert_eq!(rows[2].1, tokens);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn forward_health_plain_preserves_client_abort_during_probe() {
+    for round in [1, 2] {
+        check_abort_during_probe(Role::Plain, round).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn forward_health_prefill_preserves_client_abort_during_probe() {
+    check_abort_during_probe(Role::Prefill, 1).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn forward_health_refused_add_consumes_client_abort_during_probe() {
+    let (rid, tokens) = first_probe_release(Role::Plain).await;
+    // The Add is refused while the key is reserved. Cancellations on
+    // either side of that refusal must not leak to a later submission.
+    for (abort_round, abort_first) in [(1, true), (1, false), (2, false)] {
+        let mut script: Script = (0..24).map(|_| Vec::new()).collect();
+        let abort = EngineRequest::Abort(vec![rid.clone(), rid.clone()]);
+        let add = EngineRequest::Add(Box::new(request(&rid, 1, budget(3))));
+        script[1].push(add);
+        if abort_first {
+            script[1].insert(0, abort);
+        } else {
+            script[abort_round].push(abort);
+        }
+        script[12].push(EngineRequest::Add(Box::new(request(&rid, 1, budget(5)))));
+        let rows = checked_releases(Role::Plain, script).await;
+        assert_eq!(
+            rows,
+            [(rid.clone(), tokens), (rid.clone(), 5)],
+            "abort round {abort_round}, abort first {abort_first}"
+        );
     }
 }
 

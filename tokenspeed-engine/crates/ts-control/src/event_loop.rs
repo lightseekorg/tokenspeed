@@ -5423,14 +5423,22 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             match message {
                 EngineRequest::Abort(rids) => {
                     for rid in rids {
-                        if self
+                        if let Some(probe) = self
                             .forward_health
-                            .as_ref()
-                            .is_some_and(|health| health.reserves_rid(&rid))
-                            || self
-                                .outputs
-                                .state(&rid)
-                                .is_some_and(|state| state.origin.is_probe())
+                            .as_mut()
+                            .and_then(|health| health.reserved_probe(&rid))
+                        {
+                            // An Abort can overtake its Add or trail a refusal
+                            // in an earlier round of this same reservation.
+                            if !probe.refused_client_add {
+                                self.outputs.defer_client_abort(&rid);
+                            }
+                            continue;
+                        }
+                        if self
+                            .outputs
+                            .state(&rid)
+                            .is_some_and(|state| state.origin.is_probe())
                         {
                             continue;
                         }
@@ -5470,9 +5478,16 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                     }
                 }
                 EngineRequest::Add(request) => {
-                    let private_collision = matches!(&request.rid, Some(StrOrList::One(rid))
-                        if self.forward_health.as_ref().is_some_and(|health| health.reserves_rid(rid)));
+                    let mut private_collision = false;
                     if let Some(StrOrList::One(rid)) = &request.rid {
+                        if let Some(probe) = self
+                            .forward_health
+                            .as_mut()
+                            .and_then(|health| health.reserved_probe(rid))
+                        {
+                            probe.refused_client_add = true;
+                            private_collision = true;
+                        }
                         // The wire routes outputs by rid alone: an error for a
                         // duplicate would terminate the original stream too.
                         // Check before ingress, which can itself emit errors.

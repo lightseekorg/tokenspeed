@@ -1159,7 +1159,7 @@ impl OutputProcessor {
     }
 
     /// Register a request whose identity was assigned before data-plane admission.
-    /// An abort that arrived before it applies now.
+    /// Only a business request consumes a matching early client abort.
     pub fn register(
         &mut self,
         rid: String,
@@ -1167,15 +1167,11 @@ impl OutputProcessor {
         sampling_params: &SamplingParams,
     ) {
         assert_ne!(state.admission, 0, "assign an identity before registration");
+        state.request_timing.accepted = Some(EventStamp::now());
         if !state.origin.is_business() {
             state.pd_timings = None;
-        }
-        state.request_timing.accepted = Some(EventStamp::now());
-        if let Some(index) = self.pending_aborts.iter().position(|(id, _)| *id == rid) {
-            self.pending_aborts.remove(index);
-            if state.origin.is_business() {
-                state.abort("AbortReq from client", false, None);
-            }
+        } else if self.take_pending_abort(&rid) {
+            state.abort("AbortReq from client", false, None);
         }
         if self.role == Role::Decode {
             // The prompt was computed on the prefill node.
@@ -1473,6 +1469,11 @@ impl OutputProcessor {
             state.abort(message, notify_client, None);
             return;
         }
+        self.defer_client_abort(rid);
+    }
+
+    /// Remember an early Abort without touching any registered state for this key.
+    pub(crate) fn defer_client_abort(&mut self, rid: &str) {
         self.sweep_pending_aborts();
         self.pending_aborts
             .push_back((rid.to_owned(), Instant::now()));
@@ -1480,6 +1481,14 @@ impl OutputProcessor {
 
     pub(crate) fn has_pending_abort(&self, rid: &str) -> bool {
         self.pending_aborts.iter().any(|(id, _)| id == rid)
+    }
+
+    /// Repeated cancellations before one Add all belong to that submission.
+    /// Consume them together on registration or refusal, leaving other IDs in order.
+    fn take_pending_abort(&mut self, rid: &str) -> bool {
+        let before = self.pending_aborts.len();
+        self.pending_aborts.retain(|(id, _)| id != rid);
+        self.pending_aborts.len() != before
     }
 
     /// Drop aborts that waited too long for their request.
@@ -1499,8 +1508,8 @@ impl OutputProcessor {
         rid: &str,
         mut state: RequestState,
     ) -> Vec<StreamedOutput> {
-        if let Some(index) = self.pending_aborts.iter().position(|(id, _)| id == rid) {
-            self.pending_aborts.remove(index);
+        if state.origin.is_business() {
+            self.take_pending_abort(rid);
         }
         state.finished_output = false;
         let mut outputs: Vec<_> = Self::stream_state(
@@ -5504,11 +5513,31 @@ mod tests {
     }
 
     #[test]
+    fn private_registration_preserves_pending_client_abort() {
+        use crate::request::RequestOrigin;
+        let mut p = processor(None);
+        p.mark_abort("early", false);
+        let mut state = RequestState::new(vec![0; 2], 1, BTreeSet::new(), true, None, false);
+        state.origin = RequestOrigin::Probe { id: 1, epoch: 1 };
+        register_state(&mut p, "early".to_owned(), state);
+        assert!(!p.state("early").unwrap().to_abort);
+        assert!(p.has_pending_abort("early"));
+        p.fail_unscheduled("early", "probe rejected", None);
+        register(&mut p, "early", 2, 10, &[]);
+        assert!(p.state("early").unwrap().to_abort);
+        assert!(!p.has_pending_abort("early"));
+    }
+
+    #[test]
     fn an_abort_before_registration_applies_on_register() {
         let mut p = processor(None);
         p.mark_abort("early", false);
+        p.mark_abort("other", false);
+        p.mark_abort("early", false);
         register(&mut p, "early", 2, 10, &[]);
         assert!(p.state("early").unwrap().to_abort);
+        assert!(!p.has_pending_abort("early"));
+        assert!(p.has_pending_abort("other"));
     }
 
     #[test]
