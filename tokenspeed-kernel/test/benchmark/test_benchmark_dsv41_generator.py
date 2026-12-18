@@ -137,7 +137,7 @@ def test_dep8_prefill_suite_loads_served_steps() -> None:
         / "amd"
         / "gfx950-dsv41-dep8-prefill.json"
     )
-    assert len(suite.cases) == 21
+    assert len(suite.cases) == 27
     for case in suite.cases:
         pairs = dsv41_generator.parse_prefill_requests(
             case.request.parameters["requests"]
