@@ -600,7 +600,9 @@ def test_bind_mxfp4_query_workspace_refreshes_padding_and_large_strides():
         w = sf.to(torch.bfloat16)
         ends = torch.arange(rows, device=device, dtype=torch.int32) + 2020
         starts = torch.arange(2 * rows, device=device, dtype=torch.int32)[1::2] // 8
-        bind_mxfp4_index_queries(q, sf, w, starts, ends, outputs=outputs, enable_pdl=False)
+        bind_mxfp4_index_queries(
+            q, sf, w, starts, ends, outputs=outputs, enable_pdl=False
+        )
         for live, padded in ((q, qbuf), (sf, sfbuf), (w, wbuf)):
             assert torch.equal(live, padded[:rows]) and not torch.count_nonzero(
                 padded[rows:]
