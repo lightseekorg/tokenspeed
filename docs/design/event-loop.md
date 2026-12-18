@@ -2509,7 +2509,10 @@ the first other message. It may answer with a soft offer from cache metadata.
 This window takes no read-state lock and advances no pins, transfers, votes,
 or retirement. Pending proposals stay queued for the next full protocol step,
 where a pin still requires revalidation of the offered pages. The reader uses
-the original receipt time for offers queued during this window.
+the original receipt time for offers queued during this window. Query rounds
+carry rank zero's pending lookup deadlines and each member's current Disk
+availability. If any member cannot serve Disk, the holder limits new offers
+to Device and Host pages before replying, preserving the usable prefix.
 
 Rank zero timestamps lookup dispatch and receipt on its monotonic clock. The
 receipt must precede the deadline, even if admission happens several rounds

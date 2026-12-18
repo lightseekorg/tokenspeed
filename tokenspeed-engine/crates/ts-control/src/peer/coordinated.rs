@@ -446,6 +446,8 @@ impl Control {
                 q.drain(..n).collect()
             })
             .unwrap_or_default();
+        // Both reports carry pending deadlines. A layout reply can send
+        // a lookup here, so members still need the leader's clock rebase.
         self.encode_report(messages, Vec::new(), Vec::new())
     }
 
@@ -700,8 +702,34 @@ impl Control {
         {
             return Err(PeerError::Report);
         }
+        self.update_disk_availability(&reports);
         self.receive_messages(&mut reports[0], s, round);
         Ok(())
+    }
+
+    // Even a read-only lookup must omit a Disk tail that a follower can
+    // no longer serve. Otherwise the next pin loses the entire prefix.
+    fn update_disk_availability(&mut self, reports: &[Report]) {
+        let all_can_serve_disk = reports.iter().all(|r| r.can_serve_disk);
+        if self.layout.can_push_disk()
+            && self.replica_can_serve_disk
+            && !all_can_serve_disk
+            && self.rank == 0
+        {
+            tracing::error!(
+                holder = %self.gen.name,
+                "holder member disabled Disk push serving; truncating future peer offers to Device/Host"
+            );
+        }
+        self.replica_can_serve_disk = all_can_serve_disk;
+        if let Some(meter) = &self.logical_meter {
+            if self.rank == 0 {
+                meter.snapshot(
+                    "disk_push_quarantined",
+                    usize::from(self.layout.can_push_disk() && !all_can_serve_disk),
+                );
+            }
+        }
     }
 
     fn receive_messages(&mut self, first: &mut Report, s: &mut Scheduler, round: &mut PeerRound) {
@@ -725,26 +753,7 @@ impl Control {
         if reports.len() != self.layout.members.len() {
             return Err(PeerError::Report);
         }
-        let all_can_serve_disk = reports.iter().all(|r| r.can_serve_disk);
-        if self.layout.can_push_disk()
-            && self.replica_can_serve_disk
-            && !all_can_serve_disk
-            && self.rank == 0
-        {
-            tracing::error!(
-                holder = %self.gen.name,
-                "holder member disabled Disk push serving; truncating future peer offers to Device/Host"
-            );
-        }
-        self.replica_can_serve_disk = all_can_serve_disk;
-        if let Some(meter) = &self.logical_meter {
-            if self.rank == 0 {
-                meter.snapshot(
-                    "disk_push_quarantined",
-                    usize::from(self.layout.can_push_disk() && !all_can_serve_disk),
-                );
-            }
-        }
+        self.update_disk_availability(&reports);
         let first = &mut reports[0];
         let retirement_bound_ms = first.retirement_bound_ms;
         let quarantine_us = first.quarantine_us.max(0);

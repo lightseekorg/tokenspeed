@@ -849,6 +849,7 @@ fn pending_copies_allow_queries_only_up_to_the_first_pin() {
         0,
         Duration::from_secs(1),
     );
+    c.deadlines.push((key.lease, 123));
     let pin = Message::Pin(key, offer);
     c.proposals.push((0, query.clone(), reply));
     c.ch.as_ref().unwrap().inbox.lock().extend([
@@ -863,6 +864,7 @@ fn pending_copies_allow_queries_only_up_to_the_first_pin() {
         [(_, Message::Lookup(..))]
     ));
     assert!(report.proposals.is_empty());
+    assert_eq!(report.deadlines, vec![(2, 123)]);
     assert!(!c.has_query());
     assert!(Report::decode(&c.query_report())
         .unwrap()
@@ -870,6 +872,7 @@ fn pending_copies_allow_queries_only_up_to_the_first_pin() {
         .is_empty());
     let blocked = c.report();
     let ordinary = Report::decode(&blocked).unwrap();
+    assert!(ordinary.deadlines.is_empty());
     assert_eq!(ordinary.proposals.len(), 1);
     assert!(matches!(
         ordinary.messages.as_slice(),
@@ -885,6 +888,51 @@ fn pending_copies_allow_queries_only_up_to_the_first_pin() {
     ));
     assert!(round.events.is_empty());
     assert!(c.votes.is_empty());
+}
+
+#[test]
+fn query_window_updates_disk_availability_before_the_next_full_round() {
+    let layout = layout_at(4096, true);
+    let (_, key, ..) = tiered_offer(&layout, [PeerTier::Device, PeerTier::Disk], 0);
+    let (mut control, _) = Control::new(
+        Instant::now(),
+        layout.clone(),
+        0,
+        key.holder.clone(),
+        None,
+        Arc::default(),
+        Arc::new(NoPush),
+        0,
+        0,
+        Duration::from_secs(1),
+    );
+    let cache = scheduler(&key.holder.name, Duration::from_secs(1));
+    let mut round = PeerRound::default();
+    let reports = vec![control.query_report(); layout.members.len()];
+    assert!(control.replica_can_serve_disk);
+
+    // A follower can lose Disk serving while device copies remain pending.
+    let mut disabled = Control::unpack(&reports).unwrap();
+    disabled[1].can_serve_disk = false;
+    control
+        .advance_queries(disabled, &mut cache.lock(), &mut round)
+        .unwrap();
+    assert!(!control.replica_can_serve_disk);
+
+    // A partial report must not re-enable Disk offers.
+    let incomplete = Control::unpack(&reports[1..]).unwrap();
+    assert!(matches!(
+        control.advance_queries(incomplete, &mut cache.lock(), &mut round),
+        Err(PeerError::Report)
+    ));
+    assert!(!control.replica_can_serve_disk);
+
+    let restored = Control::unpack(&reports).unwrap();
+    control
+        .advance_queries(restored, &mut cache.lock(), &mut round)
+        .unwrap();
+    assert!(control.replica_can_serve_disk);
+    assert!(round.events.is_empty());
 }
 
 #[test]
