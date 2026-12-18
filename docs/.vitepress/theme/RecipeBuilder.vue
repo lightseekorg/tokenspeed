@@ -49,7 +49,15 @@ const configs = computed<Variant[]>(() => variantsOn(recipe.value, state.platfor
 const variant = computed<Variant>(
   () => configs.value.find((v) => v.id === state.variant) ?? configs.value[0]
 );
-const platform = computed(() => platforms.find((p) => p.id === state.platform)!);
+const platform = computed<{ covers: string; layout?: string; tray?: string; node?: string }>(
+  () => platforms.find((p) => p.id === state.platform)!
+);
+
+// Names the selected platform's tray or node, as in "2 GB200 trays × 4 GPUs".
+const topologyLabel = (v: Variant) =>
+  v.topology
+    .replace("{tray}", platform.value.tray ?? "")
+    .replace("{node}", platform.value.node ?? "");
 
 function optionValue(option: Option): string {
   return state.values[option.id] ?? option.default;
@@ -281,7 +289,7 @@ watch(
             <span class="rb-sub">{{ p.vendor }}</span>
           </button>
         </div>
-        <p class="rb-help">Applies to {{ platform.covers }}.</p>
+        <p class="rb-help">Applies to {{ platform.covers }}. {{ platform.layout }}</p>
       </div>
     </div>
 
@@ -296,7 +304,7 @@ watch(
           :aria-pressed="v.id === variant.id"
           @click="selectVariant(v.id)"
         >
-          <span>{{ v.topology }}</span>
+          <span>{{ topologyLabel(v) }}</span>
           <span class="rb-sub">{{ v.weights }}</span>
         </button>
       </div>

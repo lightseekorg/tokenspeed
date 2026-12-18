@@ -18,8 +18,10 @@ checkpoint's own quantization configuration selects the path, with no flag.
 
 ### Prepare the NVIDIA checkpoints and nodes
 
-The NVIDIA recipe runs one TP8 replica over two 4-GPU nodes, as in the recipe's
-GB200 measurements. Serving requires `--dtype bfloat16`.
+The NVIDIA recipe runs one TP8 replica over two 4-GPU GB200 or GB300 trays,
+as in the recipe's GB200 measurements. A B200 or B300 node holds all 8 GPUs
+itself, and the recipe has not been validated on one node. Serving requires
+`--dtype bfloat16`.
 
 Use these supported Hub revisions for the target checkpoint:
 

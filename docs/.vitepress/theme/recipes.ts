@@ -10,10 +10,33 @@
  * leaves out the others.
  */
 export const platforms = [
-  { id: "gb200", label: "GB200", vendor: "NVIDIA", covers: "GB200 and B200 (SM100)" },
-  { id: "gb300", label: "GB300", vendor: "NVIDIA", covers: "GB300 and B300 (SM103)" },
-  { id: "vera-rubin", label: "Vera Rubin", vendor: "NVIDIA", covers: "Vera Rubin (SM107)" },
-  { id: "mi355x", label: "MI355X", vendor: "AMD", covers: "MI355X and MI350X (gfx950)" }
+  {
+    id: "gb200",
+    label: "GB200",
+    vendor: "NVIDIA",
+    covers: "GB200 and B200 (SM100)",
+    layout: "A GB200 tray has 4 GPUs; a B200 node has 8.",
+    tray: "GB200",
+    node: "B200"
+  },
+  {
+    id: "gb300",
+    label: "GB300",
+    vendor: "NVIDIA",
+    covers: "GB300 and B300 (SM103)",
+    layout: "A GB300 tray has 4 GPUs; a B300 node has 8.",
+    tray: "GB300",
+    node: "B300"
+  },
+  {
+    id: "vera-rubin",
+    label: "Vera Rubin",
+    vendor: "NVIDIA",
+    covers: "Vera Rubin (SM107)",
+    layout: "A Vera Rubin tray has 4 GPUs.",
+    tray: "Vera Rubin"
+  },
+  { id: "mi355x", label: "MI355X", vendor: "AMD", covers: "MI355X and MI350X (gfx950)", node: "MI355X" }
 ] as const;
 
 export type Platform = (typeof platforms)[number]["id"];
@@ -58,7 +81,11 @@ export interface Variant {
   id: string;
   /** Platforms this command runs on. */
   platforms: Platform[];
-  /** GPU count and node layout, such as "2 nodes × 4 GPUs". */
+  /**
+   * GPU count and layout, such as "2 {tray} trays × 4 GPUs". `{tray}` and `{node}` name the
+   * selected platform's tray or node, so a GB200 command over two 4-GPU trays never reads as
+   * the same 8 GPUs in one B200 node.
+   */
   topology: string;
   /** What sets this configuration apart: checkpoint format, draft, or layout. */
   weights: string;
@@ -724,7 +751,7 @@ export const recipes: Recipe[] = [
       {
         id: "tp8",
         platforms: ["gb200", "gb300", "mi355x"],
-        topology: "8 GPUs",
+        topology: "1 {node} node × 8 GPUs",
         weights: "MXFP4 MoE",
         bin: "tokenspeed serve",
         model: "deepseek-ai/DeepSeek-V4.1-Flash-1214",
@@ -772,7 +799,7 @@ export const recipes: Recipe[] = [
       {
         id: "nvidia",
         platforms: ["gb200", "gb300"],
-        topology: "8 GPUs",
+        topology: "1 {node} node × 8 GPUs",
         weights: "Base checkpoint",
         bin: "ts serve",
         model: "zai-org/GLM-5.3",
@@ -830,7 +857,7 @@ export const recipes: Recipe[] = [
       {
         id: "nvidia",
         platforms: ["gb200", "gb300"],
-        topology: "8 GPUs",
+        topology: "1 {node} node × 8 GPUs",
         weights: "Base checkpoint",
         bin: "ts serve",
         model: "zai-org/GLM-5.3-Flash",
@@ -922,7 +949,7 @@ export const recipes: Recipe[] = [
       {
         id: "nvidia",
         platforms: ["gb300"],
-        topology: "8 GPUs",
+        topology: "1 {node} node × 8 GPUs",
         weights: "Base checkpoint",
         bin: "tokenspeed serve",
         setup: ["pip install flash-linear-attention"],
@@ -1064,7 +1091,7 @@ export const recipes: Recipe[] = [
       {
         id: "nvidia",
         platforms: ["gb200", "gb300"],
-        topology: "8 GPUs",
+        topology: "1 {node} node × 8 GPUs",
         weights: "DSpark draft",
         bin: "tokenspeed serve",
         setup: ["pip install flash-linear-attention"],
@@ -1076,7 +1103,7 @@ export const recipes: Recipe[] = [
       {
         id: "nvidia-2node",
         platforms: ["gb200", "gb300"],
-        topology: "2 nodes × 4 GPUs",
+        topology: "2 {tray} trays × 4 GPUs",
         weights: "DSpark draft",
         nodes: 2,
         bin: "tokenspeed serve",
@@ -1093,7 +1120,7 @@ export const recipes: Recipe[] = [
       {
         id: "vera-rubin-2node",
         platforms: ["vera-rubin"],
-        topology: "2 nodes × 4 GPUs",
+        topology: "2 {tray} trays × 4 GPUs",
         weights: "DSpark draft",
         nodes: 2,
         bin: "tokenspeed serve",
@@ -1412,7 +1439,7 @@ export const recipes: Recipe[] = [
       {
         id: "tp16",
         platforms: ["gb200", "gb300"],
-        topology: "2 nodes × 8 GPUs",
+        topology: "2 {node} nodes × 8 GPUs",
         weights: "FP8 · TP16",
         nodes: 2,
         bin: "tokenspeed serve",
@@ -1424,7 +1451,7 @@ export const recipes: Recipe[] = [
       {
         id: "deepep",
         platforms: ["gb200", "gb300"],
-        topology: "2 nodes × 8 GPUs",
+        topology: "2 {node} nodes × 8 GPUs",
         weights: "FP8 · TP8 DP2 EP16 (DeepEP)",
         nodes: 2,
         bin: "tokenspeed serve",
@@ -1957,7 +1984,7 @@ export const recipes: Recipe[] = [
       {
         id: "nvidia",
         platforms: ["gb200", "gb300"],
-        topology: "2 nodes × 4 GPUs",
+        topology: "2 {tray} trays × 4 GPUs",
         weights: "BF16, FP8, or NVFP4",
         nodes: 2,
         bin: "ts serve",
