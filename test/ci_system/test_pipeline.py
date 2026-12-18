@@ -1003,10 +1003,14 @@ def test_qwen_output_throughput_is_reported_per_minute_per_gpu(
 
     if invalid_values:
         with pytest.raises(ValueError):
-            collector["collect"](tmp_path, expected_concurrencies=[1])
+            collector["collect"](
+                tmp_path, expected_concurrencies=[1], config="attn_tp4_moe_ep4"
+            )
         return
 
-    rows = collector["collect"](tmp_path, expected_concurrencies=[1])
+    rows = collector["collect"](
+        tmp_path, expected_concurrencies=[1], config="attn_tp4_moe_ep4"
+    )
 
     assert rows[0]["Output Throughput (tok/min/gpu)"] == 1800.0
 
@@ -2624,7 +2628,7 @@ def test_npu_model_task_can_plan_eval(capsys):
     )
     assert result == 0
     plan = json.loads(capsys.readouterr().out)
-    assert plan["stages"] == ["install", "server", "eval.install", "eval"]
+    assert plan["stages"] == ["install", "server", "eval"]
 
 
 FAKE_SERVER = textwrap.dedent("""
