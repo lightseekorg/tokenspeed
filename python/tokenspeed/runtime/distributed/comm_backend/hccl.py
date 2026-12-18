@@ -143,10 +143,7 @@ class HcclBackend(CommBackend):
         tensor: torch.Tensor,
         group: Group,
         scattered_num_tokens: list[int],
-        *,
-        safe: bool = True,
     ) -> torch.Tensor:
-        _ = safe
         max_tokens = max(scattered_num_tokens)
         if tensor.shape[0] < max_tokens:
             tensor = torch.cat(

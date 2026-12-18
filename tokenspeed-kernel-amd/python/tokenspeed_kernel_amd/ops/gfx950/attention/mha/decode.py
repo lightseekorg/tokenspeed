@@ -39,9 +39,11 @@ from tokenspeed_kernel_amd.ops.gfx950.attention._common import (
     _INV_LN2,
     _INV_LN2_VALUE,
     InputStrides,
+    async_copy_layout,
     attention_layouts,
     fp8_lse_shift,
     fp8_probability_shift,
+    kv_shared_layout,
     max,
     maximum,
     reject_block_scales,
@@ -119,7 +121,8 @@ class AttentionConfig:
     k_layout: gl.constexpr
     p_layout: gl.constexpr
     v_layout: gl.constexpr
-    load_layout: gl.constexpr
+    k_load_layout: gl.constexpr
+    v_load_layout: gl.constexpr
     store_layout: gl.constexpr
     reduce_layout: gl.constexpr
     k_smem_layout: gl.constexpr
@@ -172,10 +175,10 @@ class AttentionConfig:
             k_layout,
             p_layout,
             v_layout,
-            load_layout,
+            _,
             store_layout,
-            k_smem_layout,
-            v_smem_layout,
+            _,
+            _,
         ) = attention_layouts(
             HEAD_DIM,
             BLOCK_N,
@@ -185,6 +188,18 @@ class AttentionConfig:
             instr_shape=[16, 16, 32],
             fp8_pv_k_width=8,
         )
+        # K and V each keep the built-in's row order, which their LDS reads
+        # need to be free of bank conflicts, and each is copied with 128-bit
+        # loads that follow its own order.
+        load_vec = 128 // KV_DTYPE.primitive_bitwidth
+        k_smem_layout = kv_shared_layout(
+            k_layout, BLOCK_N, HEAD_DIM, KV_DTYPE, is_key=True
+        )
+        v_smem_layout = kv_shared_layout(
+            v_layout, BLOCK_N, HEAD_DIM, KV_DTYPE, is_key=False
+        )
+        k_load_layout = async_copy_layout(k_smem_layout, load_vec, NUM_WARPS)
+        v_load_layout = async_copy_layout(v_smem_layout, load_vec, NUM_WARPS)
         reduce_layout = gl.BlockedLayout([1, HEAD_DIM // 64], [1, 64], [1, 1], [1, 0])
 
         self.SM_SCALE = gl.constexpr(SM_SCALE)
@@ -233,7 +248,8 @@ class AttentionConfig:
         self.k_layout = gl.constexpr(k_layout)
         self.p_layout = gl.constexpr(p_layout)
         self.v_layout = gl.constexpr(v_layout)
-        self.load_layout = gl.constexpr(load_layout)
+        self.k_load_layout = gl.constexpr(k_load_layout)
+        self.v_load_layout = gl.constexpr(v_load_layout)
         self.store_layout = gl.constexpr(store_layout)
         self.reduce_layout = gl.constexpr(reduce_layout)
         self.k_smem_layout = gl.constexpr(k_smem_layout)
@@ -542,12 +558,13 @@ class AttentionProgram:
         return gl.where(self.cache_len > 0, page, 0)
 
     @gluon.jit
-    def page_tile_offsets(self):
+    def page_tile_offsets(self, load_layout: gl.constexpr):
         """Element offsets of a [BLOCK_N, HEAD_DIM] tile within a page, before
-        the KV head's offset."""
+        the KV head's offset, for copies in load_layout (cfg.k_load_layout or
+        cfg.v_load_layout)."""
         cfg = self.cfg
-        offs_n = gl.arange(0, cfg.BLOCK_N, layout=gl.SliceLayout(1, cfg.load_layout))
-        offs_d = gl.arange(0, cfg.HEAD_DIM, layout=gl.SliceLayout(0, cfg.load_layout))
+        offs_n = gl.arange(0, cfg.BLOCK_N, layout=gl.SliceLayout(1, load_layout))
+        offs_d = gl.arange(0, cfg.HEAD_DIM, layout=gl.SliceLayout(0, load_layout))
         return offs_n[:, None] * (cfg.NUM_KV_HEADS * cfg.HEAD_DIM) + offs_d[None, :]
 
     @gluon.jit
@@ -570,26 +587,33 @@ class AttentionProgram:
     @gluon.jit
     def issue_load_k(self, physical_page, k_smem):
         self.load_page_to_shared(
-            self.k_cache_ptr, physical_page, self.page_tile_offsets(), k_smem
+            self.k_cache_ptr,
+            physical_page,
+            self.page_tile_offsets(self.cfg.k_load_layout),
+            k_smem,
         )
         async_copy.commit_group()
 
     @gluon.jit
     def issue_load_v(self, physical_page, v_smem):
         self.load_page_to_shared(
-            self.v_cache_ptr, physical_page, self.page_tile_offsets(), v_smem
+            self.v_cache_ptr,
+            physical_page,
+            self.page_tile_offsets(self.cfg.v_load_layout),
+            v_smem,
         )
         async_copy.commit_group()
 
     @gluon.jit
-    def issue_load_kv(self, physical_page, tile_offsets, k_smem, v_smem):
-        """Copy one page of K and V into LDS as a single async group."""
+    def issue_load_kv(self, physical_page, k_offsets, v_offsets, k_smem, v_smem):
+        """Copy one page of K and V into LDS as a single async group; k_offsets
+        and v_offsets are their page_tile_offsets."""
         # load_page_indices leaves the page in a VGPR. A buffer descriptor
         # must be in SGPRs; without v_readfirstlane the compiler would wrap each
         # copy in a loop over distinct lane values.
         physical_page = wave_uniform_i32(physical_page)
-        self.load_page_to_shared(self.k_cache_ptr, physical_page, tile_offsets, k_smem)
-        self.load_page_to_shared(self.v_cache_ptr, physical_page, tile_offsets, v_smem)
+        self.load_page_to_shared(self.k_cache_ptr, physical_page, k_offsets, k_smem)
+        self.load_page_to_shared(self.v_cache_ptr, physical_page, v_offsets, v_smem)
         async_copy.commit_group()
 
     @gluon.jit
@@ -1213,11 +1237,13 @@ def stream_split_pipelined(
     next_pages = program.load_page_indices(
         program.split_start + iteration_tokens, NUM_STAGES
     )
-    tile_offsets = program.page_tile_offsets()
+    k_offsets = program.page_tile_offsets(cfg.k_load_layout)
+    v_offsets = program.page_tile_offsets(cfg.v_load_layout)
     for stage in gl.static_range(NUM_STAGES - 1):
         program.issue_load_kv(
             program.select_page(pages, stage),
-            tile_offsets,
+            k_offsets,
+            v_offsets,
             k_smem.index(stage),
             v_smem.index(stage),
         )
@@ -1237,7 +1263,8 @@ def stream_split_pipelined(
                 prefetch_page = program.select_page(next_pages, stage - 1)
             program.issue_load_kv(
                 prefetch_page,
-                tile_offsets,
+                k_offsets,
+                v_offsets,
                 k_smem.index((stage + NUM_STAGES - 1) % NUM_STAGES),
                 v_smem.index((stage + NUM_STAGES - 1) % NUM_STAGES),
             )
@@ -2172,7 +2199,7 @@ def launch_gluon_mha_decode_gfx950(
 # for every layer of the same shape. With row_blocks (KV head, row block)
 # pairs per request, every split covers split_pages pages, except a request's
 # last: the fewest pages per split whose work items fit in
-# _BALANCED_TARGET_PROGRAMS (two work-groups per CU), at least
+# _BALANCED_TARGET_PROGRAMS (four work-groups per CU), at least
 # _BALANCED_MIN_SPLIT_PAGES and at most _BALANCED_MAX_SPLITS splits per
 # request. A padding request takes one split. A slot is one split of one
 # request; its row_blocks work items are adjacent, and the slots of all
@@ -2191,11 +2218,16 @@ def launch_gluon_mha_decode_gfx950(
 # alone, whether its calls should take the balanced path; callers use the
 # split grid otherwise.
 
-_BALANCED_TARGET_PROGRAMS = 2 * _GFX950_SM_COUNT
+# Four work-groups per CU: smaller splits leave less of the last split per
+# request unfilled, and more work-groups per CU hide more load latency. It was
+# faster per call than two per CU at 8-row verify, 32/4 heads, head dim 64,
+# FP8 KV, ~190k mean context and 20-32 requests (MI355X).
+_BALANCED_TARGET_PROGRAMS = 4 * _GFX950_SM_COUNT
 _BALANCED_MIN_SPLIT_PAGES = 2
 _BALANCED_MAX_SPLITS = 128
-# Two LDS buffers: with one round of work-groups, deeper pipelines did not
-# help while address translation dominated the load latency (MI350X).
+# Two LDS buffers: deeper pipelines did not help, at two work-groups per CU
+# while address translation dominated the load latency (MI350X), nor at four
+# (MI355X).
 _BALANCED_STAGES = 2
 # Splits of at least this many pages are rounded to whole pipeline
 # iterations; shorter ones would lose more to the rounding than they save.
@@ -2462,11 +2494,13 @@ def _stream_balanced(
     next_pages = program.load_page_indices(
         program.split_start + iteration_tokens, NUM_STAGES
     )
-    tile_offsets = program.page_tile_offsets()
+    k_offsets = program.page_tile_offsets(cfg.k_load_layout)
+    v_offsets = program.page_tile_offsets(cfg.v_load_layout)
     for stage in gl.static_range(NUM_STAGES - 1):
         program.issue_load_kv(
             program.select_page(pages, stage),
-            tile_offsets,
+            k_offsets,
+            v_offsets,
             k_smem.index(stage),
             v_smem.index(stage),
         )
@@ -2483,7 +2517,8 @@ def _stream_balanced(
                 prefetch_page = program.select_page(next_pages, stage - 1)
             program.issue_load_kv(
                 prefetch_page,
-                tile_offsets,
+                k_offsets,
+                v_offsets,
                 k_smem.index((stage + NUM_STAGES - 1) % NUM_STAGES),
                 v_smem.index((stage + NUM_STAGES - 1) % NUM_STAGES),
             )
@@ -3008,11 +3043,13 @@ def prefers_gluon_mha_decode_balanced_gfx950(
 
     Yes when a request's rows of one KV head (max_seqlen_q x the GQA group)
     take a multi-wave work-group (e.g. speculative verify): there the
-    balanced path matched or beat the split grid at every batch (1-64
-    requests) and length (8k-190k, uniform and mixed) measured, counting its
-    once-per-step schedule. With one-wave work-groups (e.g. plain decode at
-    GQA groups of 16 or less) it lost up to ~20% on uniform batches of 4 or
-    more requests, so those keep the split grid (MI355X).
+    balanced path, at two work-groups per CU, matched or beat the split grid
+    at every batch (1-64 requests) and length (8k-190k, uniform and mixed)
+    measured, counting its once-per-step schedule; four per CU was measured
+    faster than two at 20-32 requests and ~190k mean context. With one-wave
+    work-groups (e.g. plain decode at GQA groups of 16 or less) it lost up to
+    ~20% on uniform batches of 4 or more requests, so those keep the split
+    grid (MI355X).
     """
     _, num_warps = _row_tile(max_seqlen_q, num_q_heads // num_kv_heads)
     return num_warps > 1

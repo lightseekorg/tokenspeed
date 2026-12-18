@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 import numpy as np
 import torch
+from tokenspeed_kernel.ops.attention.dsa import dsa_prefill_workspaces
 from tokenspeed_kernel.ops.gemm.cublaslt import gdn_projection_warmup
 from tokenspeed_kernel.ops.gemm.hipblaslt import (
     hipblaslt_autotune_enabled,
@@ -135,6 +136,7 @@ from tokenspeed.runtime.layers.attention.backends.remote_cache import (
 )
 from tokenspeed.runtime.layers.attention.backends.support import resolve_tree_support
 from tokenspeed.runtime.layers.attention.configs.base import is_block_drafter
+from tokenspeed.runtime.layers.attention.dsa_recovery import observe_forward_requests
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
     validate_scheduler_config,
     validate_state_checkpoint_in_forward,
@@ -168,7 +170,7 @@ from tokenspeed.runtime.sampling.tree_verify import TreeVerifyBatch, accepted_pa
 from tokenspeed.runtime.sampling.utils import top_token_logprobs
 from tokenspeed.runtime.utils import get_colorful_logger, is_pin_memory_available
 from tokenspeed.runtime.utils.common import maybe_inference_mode
-from tokenspeed.runtime.utils.env import envs
+from tokenspeed.runtime.utils.env import envs, global_server_args_dict
 from tokenspeed.runtime.utils.hf_transformers_utils import get_context_length
 from tokenspeed.runtime.utils.nvtx import nvtx_range
 from tokenspeed.runtime.utils.server_args import ServerArgs
@@ -553,6 +555,10 @@ class ModelExecutorConfig:
     # Opt-in: eager pure extends pad to the inner model's row tile
     # (PrefillGraph.eager_padded_rows).
     enable_eager_prefill_padding: bool = False
+    # --enable-layerwise-prefill-graph on a role streaming KV layerwise: the
+    # transfer's step counter keeps every replay on the ordinary route, so no
+    # inline variant is captured (PrefillGraph.capture_plan).
+    prefill_graph_ordinary_only: bool = False
     # The scheduler may give extend rows in-forward State checkpoints
     # (--enable-state-checkpoint-in-forward).
     state_checkpoint_in_forward: bool = False
@@ -627,6 +633,7 @@ class ModelExecutorConfig:
             prefill_graph_decoder_capture_token_sizes=decoder_sizes,
             prefill_graph_capture_batch_sizes=server_args.prefill_graph_capture_batch_sizes,
             enable_eager_prefill_padding=server_args.enable_eager_prefill_padding,
+            prefill_graph_ordinary_only=server_args.replays_layerwise_prefill_graphs,
             state_checkpoint_in_forward=server_args.writes_state_checkpoints_in_forward,
             model_is_mrope=model_is_mrope,
             prefill_only=server_args.disaggregation_mode == "prefill",
@@ -1295,7 +1302,7 @@ class ModelExecutor:
             self.model_runner.memory_saver_adapter.validate_startup(
                 models=models,
                 kv_regions=self.token_to_kv_pool.arena.regions,
-                graphs=self.forward_step.graphs.values(),
+                graphs=[entry.graph for entry in self.forward_step.graphs.values()],
                 peer_storages=frozenset(peer_storages),
             )
 
@@ -2467,12 +2474,19 @@ class ModelExecutor:
                 draft_accept_lengths = drafter_accept_lengths(
                     accept_lengths, ctx.output_layout.decode_request_slice
                 )
-            next_round_input_ids = self.drafter.run(
-                base_ctx=ctx,
-                logits_output=logits_output,
-                output_tokens=output_tokens,
-                accept_lengths=draft_accept_lengths,
-            )
+            # Publication consumes the stopped counts. Only draft indexing
+            # needs a valid row when a request accepted zero tokens.
+            with (
+                ctx.graph_state_commit.during_draft(accept_lengths)
+                if ctx.graph_state_commit is not None
+                else contextlib.nullcontext()
+            ):
+                next_round_input_ids = self.drafter.run(
+                    base_ctx=ctx,
+                    logits_output=logits_output,
+                    output_tokens=output_tokens,
+                    accept_lengths=draft_accept_lengths,
+                )
             # _update_runtime_state skips future_input_map when drafter is
             # active — drafter writes the next-round inputs directly, and the
             # row's candidate columns are real from here on.
@@ -3089,6 +3103,7 @@ class ModelExecutor:
             )
         return rows
 
+    @observe_forward_requests
     def execute_forward_op(
         self,
         forward_op,
@@ -3460,9 +3475,20 @@ class ModelExecutor:
                             time.perf_counter() - sampling_start
                         ) * 1000.0
 
+                use_throwaway = (
+                    num_extends > 0
+                    and global_server_args_dict["enable_prefill_throwaway"]
+                )
                 with nvtx_range(
                     f"forward_step ext={num_extends} dec={bs - num_extends}",
                     color="blue",
+                ), dsa_prefill_workspaces(
+                    enabled=use_throwaway,
+                    scratch=(
+                        (workspace_pool(self.device), self.execution_stream)
+                        if use_throwaway
+                        else None
+                    ),
                 ):
                     self._log_dp_sampling_route(bs, ctx)
                     forward_step_start = 0.0

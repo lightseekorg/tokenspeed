@@ -571,6 +571,15 @@ class DeviceHandle:
         point where it overlaps the most (``docs/design/event-loop.md``)."""
         self._executor.complete_pending_drafting()
 
+    def settle_for_epd_rebuild(self) -> None:
+        """Order admission-time broadcasts after the previous forward."""
+        self.settle()
+        if self._forward_device.type == "cuda":
+            # NCCL can occupy SMs needed by an in-flight grid-wide barrier.
+            # A local copy may have landed several forwards before admission.
+            executor = self._executor
+            executor.default_stream.wait_stream(executor.execution_stream)
+
     # ------------------------------------------------------------------
     # Per-round work
     # ------------------------------------------------------------------

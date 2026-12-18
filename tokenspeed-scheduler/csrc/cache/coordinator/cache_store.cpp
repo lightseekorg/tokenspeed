@@ -562,7 +562,7 @@ void CacheStore::initGdsRanker() {
         cfg.device_group_weights.push_back(dev_units.Weight(static_cast<std::uint32_t>(g)));
         if (host_pool_ != nullptr) {
             cfg.host_group_weights.push_back(host_units->Weight(static_cast<std::uint32_t>(g)));
-            cfg.host_group_packing.push_back(host_pool_->Packing(g));
+            cfg.host_group_packing.push_back(host_pool_->Packing(static_cast<std::uint32_t>(g)));
         }
     }
 

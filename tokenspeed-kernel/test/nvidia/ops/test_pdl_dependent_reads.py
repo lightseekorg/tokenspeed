@@ -54,8 +54,8 @@ from tokenspeed_kernel.ops.attention.dsa._triton.topk import (
     gather_index_k_workspace,
     local_topk_to_global_slots,
     mark_forced_initial_local_logits,
+    prefill_topk_to_global_slots,
     quantize_index_query_weights,
-    workspace_topk_to_global_slots,
 )
 from tokenspeed_kernel.ops.attention.dsa.triton import (
     triton_dsa_decode,
@@ -637,16 +637,18 @@ def _case_dsa_local_topk_to_global_slots():
     return real, run
 
 
-def _case_dsa_workspace_topk_to_global_slots():
+def _case_dsa_prefill_topk_to_global_slots():
     torch.manual_seed(203)
     rows, topk, total_slots = 8, 48, 256
     real = torch.randint(0, total_slots, (rows, topk), dtype=torch.int32, device=DEVICE)
     kv_workspace_slots = torch.arange(total_slots, dtype=torch.int64, device=DEVICE) * 3
+    row_starts = torch.zeros(rows, dtype=torch.int32, device=DEVICE)
 
-    def run(workspace_indices):
+    def run(positions):
         return (
-            workspace_topk_to_global_slots(
-                workspace_indices=workspace_indices,
+            prefill_topk_to_global_slots(
+                positions=positions,
+                row_starts=row_starts,
                 kv_workspace_slots=kv_workspace_slots,
             ),
         )
@@ -654,7 +656,7 @@ def _case_dsa_workspace_topk_to_global_slots():
     return real, run
 
 
-def _case_dsa_workspace_topk_to_paged_slots():
+def _case_dsa_prefill_topk_to_paged_slots():
     torch.manual_seed(204)
     rows, topk, pages, page_size = 8, 64, 8, 64
     real = torch.randint(
@@ -669,10 +671,10 @@ def _case_dsa_workspace_topk_to_paged_slots():
     row_starts = torch.zeros(rows, dtype=torch.int32, device=DEVICE)
     row_requests = torch.arange(rows, dtype=torch.int32, device=DEVICE)
 
-    def run(workspace_indices):
+    def run(positions):
         return (
-            workspace_topk_to_global_slots(
-                workspace_indices=workspace_indices,
+            prefill_topk_to_global_slots(
+                positions=positions,
                 kv_workspace_slots=kv_workspace_slots,
                 page_table=page_table,
                 page_size=page_size,
@@ -1377,8 +1379,8 @@ _CASES = {
     "dsv41_verify_layout": _case_dsv41_verify_layout,
     "dsa_mark_forced_initial_local_logits": _case_dsa_mark_forced_initial_local_logits,
     "dsa_local_topk_to_global_slots": _case_dsa_local_topk_to_global_slots,
-    "dsa_workspace_topk_to_global_slots": _case_dsa_workspace_topk_to_global_slots,
-    "dsa_workspace_topk_to_paged_slots": _case_dsa_workspace_topk_to_paged_slots,
+    "dsa_prefill_topk_to_global_slots": _case_dsa_prefill_topk_to_global_slots,
+    "dsa_prefill_topk_to_paged_slots": _case_dsa_prefill_topk_to_paged_slots,
     "dsa_gather_index_k_workspace": _case_dsa_gather_index_k_workspace,
     "dsa_quantize_index_query_weights": _case_dsa_quantize_index_query_weights,
     "dsa_combine_topk_weights": _case_dsa_combine_topk_weights,

@@ -31,7 +31,7 @@ jobs:
           set -euo pipefail
           changed_files="$RUNNER_TEMP/tokenspeed-lint-changed-files.txt"
           scheduler_cpp_files='^tokenspeed-scheduler/.*\.(c|cc|cpp|cxx|h|hh|hpp|hxx)$'
-          scheduler_cpp_config='^(tokenspeed-scheduler/(\.clang-(format|tidy)|(.*/)?CMakeLists\.txt|.*\.cmake)|\.pre-commit-config\.yaml|\.github/workflows/lint\.yml)$'
+          scheduler_cpp_config='^(tokenspeed-scheduler/(\.clang-(format|tidy)|(.*/)?CMakeLists\.txt|.*\.cmake|tests/clang_tidy/.*)|\.pre-commit-config\.yaml|\.github/workflows/lint\.yml)$'
           engine_files='^(tokenspeed-engine/|\.pre-commit-config\.yaml$|\.github/workflows/lint\.yml$)'
 
           list_changed_files() {
@@ -175,8 +175,19 @@ jobs:
           subprocess.run([sys.executable, "-m", "pip", "install", f"clang-format=={version}"], check=True)
           PY
           sudo apt-get update
-          sudo apt-get install -y clang-tidy cmake g++ libssl-dev ninja-build
+          sudo apt-get install -y clang clang-tidy libclang-dev llvm-dev cmake g++ libssl-dev ninja-build
           clang-format --version
+
+      - name: Build and test the scheduler clang-tidy plugin
+        run: |
+          set -euo pipefail
+          # The plugin must use the same LLVM installation as its clang-tidy host.
+          bin="$(llvm-config --bindir)"
+          python3 -m unittest discover -s tokenspeed-scheduler/tests/clang_tidy -p 'test_*.py' -v
+          LLVM_CONFIG="$bin/llvm-config" python3 tokenspeed-scheduler/tests/clang_tidy/run.py \
+            --plugin "$RUNNER_TEMP/scheduler_tidy.so" \
+            --test
+          echo "SCHEDULER_CLANG_TIDY=$bin/clang-tidy" >> "$GITHUB_ENV"
 
       - name: Configure scheduler compile database
         run: |
@@ -195,7 +206,8 @@ jobs:
             jobs="$(((quota + period - 1) / period))"
           fi
           # Largest first, so that the slowest translation units do not run alone at the end.
-          tidy_files="$(printf '%s\n' "$cpp_files" | grep -E '\.(c|cc|cpp|cxx)$' | xargs -r ls -S || true)"
+          # Plugin and fixture sources are compiled separately above.
+          tidy_files="$(printf '%s\n' "$cpp_files" | grep -E '\.(c|cc|cpp|cxx)$' | grep -v '^tokenspeed-scheduler/tests/clang_tidy/' | xargs -r ls -S || true)"
           format_count="$(printf '%s\n' "$cpp_files" | sed '/^$/d' | wc -l)"
           tidy_count="$(printf '%s\n' "$tidy_files" | sed '/^$/d' | wc -l)"
 
@@ -208,5 +220,6 @@ jobs:
           echo "Running clang-tidy on ${tidy_count} translation units with ${jobs} workers"
           printf '%s\n' "$tidy_files" | xargs -r -n 1 -P "$jobs" sh -c '
             echo "clang-tidy: $1"
-            clang-tidy -p tokenspeed-scheduler/build "$1"
+            "$SCHEDULER_CLANG_TIDY" --load="$RUNNER_TEMP/scheduler_tidy.so" --checks=tokenspeed-* \
+              -p tokenspeed-scheduler/build "$1"
           ' sh

@@ -60,6 +60,7 @@ import re
 from collections.abc import Iterable, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
+from dataclasses import replace as dataclass_replace
 from typing import TYPE_CHECKING, ClassVar
 
 import torch
@@ -100,6 +101,7 @@ from tokenspeed_kernel.ops.model.kimi_k3 import (
     kimi_k3_moe_tail,
     kimi_k3_moe_tail_applies_attn_norm,
     kimi_k3_moe_tail_expert_layout,
+    kimi_k3_moe_tail_rows,
     pack_kimi_k3_moe_tail_layer,
     prepare_kimi_k3_moe_tail,
 )
@@ -127,6 +129,7 @@ from tokenspeed.runtime.distributed.comm_manager import CommManager
 from tokenspeed.runtime.distributed.comm_ops import (
     COMM_ONESHOT_MAX_BYTES,
     acquire_all_reduce_outputs,
+    acquire_token_reduce_scatter_input,
     all_gather,
     all_reduce,
     can_acquire_all_reduce_outputs,
@@ -3924,6 +3927,13 @@ class KimiLinearMoE(nn.Module):
             and self.stream_fork.aux_stream is not None
             and graph_branches_overlap()
         )
+        split_projection = splits_up_proj_in_graphs and graph_phase
+        tp_group = self.mapping.attn.tp_group
+        shared_out = (
+            acquire_token_reduce_scatter_input(hidden_states, tp_group)
+            if self.mapping.attn.tp_size > 1
+            else None
+        )
         with self.stream_fork.scope(
             enable=graph_phase,
             overlap=get_is_capture_mode(),
@@ -4043,8 +4053,10 @@ class KimiLinearMoE(nn.Module):
             if shared_communication is None and replica_tokens > 0:
                 with fork.branch():
                     if shared_activated is None:
+                        # The TP partial stays live until RS on this same stream.
+                        # Intervening routed communication uses the separate EP group.
                         shared_output = self.shared_experts(
-                            hidden_states, down_out=None
+                            hidden_states, down_out=shared_out
                         )
                     else:
                         shared_output = kimi3_shared_down_projection(
@@ -4097,7 +4109,7 @@ class KimiLinearMoE(nn.Module):
             if self.mapping.attn.tp_size > 1:
                 with fork.branch_after_main():
                     shared_output = token_reduce_scatter(
-                        shared_output, self.mapping.attn.tp_group, replica_slices
+                        shared_output, tp_group, replica_slices
                     )
 
             if num_tokens > 0 and self.routed_expert_norm is not None:
@@ -4105,7 +4117,7 @@ class KimiLinearMoE(nn.Module):
 
             projected = None
             if num_tokens > 0 and (
-                (splits_up_proj_in_graphs and graph_phase)
+                split_projection
                 or (
                     shared_communication is not None
                     and self.execution_plan.owns_ep_communication
@@ -4114,7 +4126,12 @@ class KimiLinearMoE(nn.Module):
             ):
                 projected, _ = self.routed_expert_up_proj(routed_output)
 
-        if num_tokens == 0:
+        addends = None
+        if split_projection:
+            # Empty owners must join the same fused gather as their peers.
+            output = local_prefix
+            addends = (projected if num_tokens else local_prefix, shared_output)
+        elif num_tokens == 0:
             output = local_prefix
         elif projected is not None:
             output = add3(local_prefix, projected, shared_output)
@@ -4135,11 +4152,7 @@ class KimiLinearMoE(nn.Module):
                 eps=None,
             )
         if self.mapping.attn.tp_size > 1:
-            # The next layer can retain this residual through in-place AttnRes;
-            # its shared-expert reduce-scatter overwrites the same comm buffer.
-            output = token_all_gather(
-                output, self.mapping.attn.tp_group, replica_slices, safe=True
-            )
+            output = token_all_gather(output, tp_group, replica_slices, addends=addends)
         return output
 
     def forward(
@@ -4382,17 +4395,22 @@ class _MoeTailBinding:
             for MLA. KDA uses its own merged projection and stores None here.
         next_layer: The next layer when the tail also writes its attention
             input, which it then reads instead of mixing; else None.
+        rows: The decode row counts the tail runs: one request's
+            (``_decode_verify_width``), and several requests' where the
+            kernel takes them (up to 16 rows) and the next layer mixes its
+            input alike. Always holds one request's rows.
     """
 
     layer: KimiK3MoeTailLayer
     projection_weight: torch.Tensor | None
     next_layer: "KimiLinearDecoderLayer | None"
+    rows: frozenset[int]
 
     def serves(self, rows: int, ctx: "ForwardContext") -> bool:
         """Whether this forward runs the tail: a decode step of the tail's
         rows. Every rank of the group decides alike, so every rank launches
         the same layers' tails."""
-        return ctx.forward_mode.is_decode() and rows == self.layer.tail.shape.rows
+        return ctx.forward_mode.is_decode() and rows in self.rows
 
 
 class KimiLinearDecoderLayer(nn.Module):
@@ -6308,8 +6326,22 @@ class KimiLinearForCausalLM(BaseCausalLM):
                     else layer.self_attn.pack_input_projection()
                 ),
                 next_layer=next_layer,
+                rows=frozenset({shape.rows}),
             )
             starts_step = False
+        # Several requests' rows run the tail only where every layer's
+        # next-layer mix is the one its tail was packed for: at those rows
+        # the next layer must mix its input alike.
+        rows = {shape.rows} | {
+            extra
+            for extra in kimi_k3_moe_tail_rows(moe_layers[0][1].moe_tail.layer)
+            if all(
+                self._moe_tail_next_layer(layer, extra) is layer.moe_tail.next_layer
+                for _, layer in moe_layers
+            )
+        }
+        for _, layer in moe_layers:
+            layer.moe_tail = dataclass_replace(layer.moe_tail, rows=frozenset(rows))
         return True
 
     def _moe_tail_next_layer(

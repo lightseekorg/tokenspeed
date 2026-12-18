@@ -91,6 +91,7 @@ use crate::{
         LogprobPlan, NgramWindows, OutputProcessor, StreamedOutput,
     },
     peer::{Peer, PeerError},
+    prefill_work::{Estimator, Features, Projection},
     relay::{self, ForwardWaitAction, RelayError, RoundInputs},
     request::RequestGrammar,
     request_stats::PdTimings,
@@ -549,7 +550,7 @@ impl Ranks {
 }
 
 /// The scheduler's load as reported with each output batch.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Load {
     /// Registered requests outside the scheduler's waiting queue.
     pub num_running: i64,
@@ -565,6 +566,8 @@ pub struct Load {
     pub num_resident_tokens: i64,
     /// Waiting prompts less observed cache hits, plus unscheduled prefill tokens.
     pub num_waiting_uncached_tokens: i64,
+    /// Remaining work in dispatched prefill forwards, once calibrated.
+    pub prefill_work: Option<Projection>,
 }
 
 /// The frontend: requests in, outputs out.
@@ -651,6 +654,23 @@ pub enum LoopError {
     /// The scheduler refused an event.
     #[error("scheduler: {0}")]
     Scheduler(String),
+}
+
+/// Whether an engine may commit forwards through async completion
+/// (`EventLoop::async_complete`, which explains the policy): a peer-sharing
+/// prefill engine without attention DP that keeps forwards in flight. The
+/// host also asks this before the loop exists, to decide whether its data
+/// plane signals each forward's completion for the forward stall check.
+pub fn async_complete_eligible(
+    peer_sharing: bool,
+    role: crate::output::Role,
+    attention_dp: bool,
+    in_flight_depth: usize,
+) -> bool {
+    // Keep gated on peer prefix sharing for now: while non-peer prefill paths
+    // (e.g. PD transfer, disk/L3, shared L2) could also benefit from
+    // non-blocking completion, those scenarios have not been tested yet.
+    peer_sharing && role == crate::output::Role::Prefill && !attention_dp && in_flight_depth > 0
 }
 
 /// Fixed settings of the loop.
@@ -777,6 +797,19 @@ struct ReplayRetirements {
     completed: u64,
 }
 
+struct PrefillTiming {
+    features: Features,
+    started_at: Option<Instant>,
+    uncontended: bool,
+}
+
+struct InFlight<P> {
+    batch: ForwardBatchView,
+    input_logprobs: Option<InputLogprobPlan>,
+    pending: P,
+    prefill: Option<PrefillTiming>,
+}
+
 /// One rank's scheduling loop.
 pub struct EventLoop<D: DataPlane, F: Frontend> {
     /// Held for the whole round. A peer holder's endpoint answers from the
@@ -821,7 +854,8 @@ pub struct EventLoop<D: DataPlane, F: Frontend> {
     /// The token-history rows' owners, for a model that reads them.
     history: Option<HistoryRows>,
     /// Dispatched forwards, oldest first, with the prompt rows each gathers.
-    in_flight: VecDeque<(ForwardBatchView, Option<InputLogprobPlan>, D::Pending)>,
+    in_flight: VecDeque<InFlight<D::Pending>>,
+    prefill_estimator: Option<Estimator>,
     /// Forwards queued on the device and forwards whose results came back.
     forwards_dispatched: u64,
     forwards_completed: u64,
@@ -981,6 +1015,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             replay_retirements,
             frontend,
             next_round_inputs: Vec::new(),
+            prefill_estimator: (ranks.replica.index() == 0
+                && outputs.role() == crate::output::Role::Prefill)
+                .then(|| Estimator::new(64, 8)),
             outputs,
             config,
             ranks,
@@ -1242,20 +1279,23 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         Ok(Some(local))
     }
 
-    fn agree_replay_retirements(&mut self, completed: Option<u64>) -> bool {
+    fn agree_replay_retirements(&mut self, completed: Option<u64>) -> Result<bool, LoopError> {
         let Some((fences, completed)) = self.replay_retirements.as_mut().zip(completed) else {
-            return false;
+            return Ok(false);
         };
         if completed == fences.completed {
-            return false;
+            return Ok(false);
         }
         fences.completed = completed;
+        if let Some(pool) = &mut self.shared_l2 {
+            pool.replay_retired(completed)?;
+        }
         if completed == fences.issued {
             if let Some(peer) = self.peer.as_ref() {
                 peer.block_device_pins(false);
             }
         }
-        true
+        Ok(true)
     }
 
     /// One round, with this rank's stop request. Returns whether the ranks
@@ -1291,7 +1331,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         let (inputs, reports) = self.relay(source)?;
         let mut stop = inputs.stop;
         let mut relayed_next_inputs = None;
-        let mut busy = self.agree_replay_retirements(reports.replay_completed);
+        let mut busy = self.agree_replay_retirements(reports.replay_completed)?;
         // First at the head: the holder's changes since the last round, as
         // its replica agreed on them, then the landings' progress.
         busy |= self.peer_round(&reports.peer_reports)?;
@@ -1427,8 +1467,8 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 self.commit_down_to(0, &mut events, &mut outputs, &mut released)?;
             }
         }
-        busy |= self.advance_tail_feedback(&mut events)?;
-        busy |= self.publish_progress(&mut outputs, &mut released)?;
+        busy |= self.advance_tail_feedback(&mut events, &mut released)?;
+        busy |= self.publish_progress(&mut outputs);
         // A deferred pause or release resolves once the scheduler drained.
         self.finish_drain(release_pending, nccl_release_pending)?;
         let replies = self.controls.take_replies();
@@ -1503,8 +1543,12 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         Ok(!ready.is_empty() || !storage.done.is_empty() || !storage.disk_done.is_empty())
     }
 
-    fn advance_tail_feedback(&mut self, events: &mut Vec<ForwardEvent>) -> Result<bool, LoopError> {
-        if events.is_empty() {
+    fn advance_tail_feedback(
+        &mut self,
+        events: &mut Vec<ForwardEvent>,
+        released: &mut Vec<String>,
+    ) -> Result<bool, LoopError> {
+        if events.is_empty() && released.is_empty() {
             return Ok(false);
         }
         // An ended request's transfer stops; its pages wait for that
@@ -1516,10 +1560,29 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 }
             }
         }
-        self.scheduler
-            .advance(events)
-            .map_err(|error| LoopError::Scheduler(error.what().to_owned()))?;
-        events.clear();
+        // A host-side finish can race an in-place update still in the replay
+        // bank. Identify its sources while the request owns its live tables.
+        let retirement_id = if released.is_empty() {
+            None
+        } else {
+            self.issue_replay_retirement()
+        };
+        if let (Some(pool), Some(fence)) = (&mut self.shared_l2, retirement_id) {
+            for rid in released.iter() {
+                pool.retire_state_pages(self.scheduler.live_decode_state_pages(rid), fence);
+            }
+        }
+        if !events.is_empty() {
+            self.scheduler
+                .advance(events)
+                .map_err(|error| LoopError::Scheduler(error.what().to_owned()))?;
+            events.clear();
+        }
+        // Enqueue release before handing off early writes or reusing a slot.
+        if !released.is_empty() {
+            self.data_plane.release(released, retirement_id)?;
+            released.clear();
+        }
         if let Some(pool) = &mut self.shared_l2 {
             // These writes pin the finished request's own blocks before deduplication.
             pool.dispatch_early_writes(self.scheduler.take_early_shared_l2_writes())?;
@@ -1527,12 +1590,8 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         Ok(true)
     }
 
-    fn publish_progress(
-        &mut self,
-        outputs: &mut Vec<StreamedOutput>,
-        released: &mut Vec<String>,
-    ) -> Result<bool, LoopError> {
-        let changed = !outputs.is_empty() || !released.is_empty();
+    fn publish_progress(&mut self, outputs: &mut Vec<StreamedOutput>) -> bool {
+        let changed = !outputs.is_empty();
         // One drain per publication boundary, after the last scheduler mutation.
         if self.config.kv_events {
             let drained = self.scheduler.drain_kv_events();
@@ -1540,13 +1599,8 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 publisher.publish(drained);
             }
         }
-        if !released.is_empty() {
-            let retirement_id = self.issue_replay_retirement();
-            self.data_plane.release(released, retirement_id)?;
-            released.clear();
-        }
         self.send_outputs_and_load(std::mem::take(outputs));
-        Ok(changed)
+        changed
     }
 
     /// Process requests, cache acknowledgments and PD transfers without
@@ -1560,16 +1614,16 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
     ) -> Result<ControlProgress, LoopError> {
         debug_assert!(self.forward_allowed(!self.controls.memory_released()));
         let (inputs, reports) = self.relay(InputSource::Relayed(inputs))?;
-        let mut busy = self.agree_replay_retirements(reports.replay_completed);
+        let mut busy = self.agree_replay_retirements(reports.replay_completed)?;
         busy |= self.peer_round(&reports.peer_reports)?;
         let inputs_changed = self.process_inputs(inputs, outputs, released)?;
         busy |= self.advance_head_feedback(&reports.storage_reports, true)?;
         let mut progress = self.prepare_provisional_lookups(inputs_changed)?;
         progress.busy |= busy || inputs_changed;
         self.poll_transfers(events, outputs, released)?;
-        progress.busy |= self.advance_tail_feedback(events)?;
-        if progress.busy || !outputs.is_empty() || !released.is_empty() {
-            progress.busy |= self.publish_progress(outputs, released)?;
+        progress.busy |= self.advance_tail_feedback(events, released)?;
+        if progress.busy || !outputs.is_empty() {
+            progress.busy |= self.publish_progress(outputs);
         } else if self
             .last_load_report
             .is_none_or(|last| last.elapsed() >= Duration::from_secs(1))
@@ -1601,7 +1655,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             })?;
             return Ok(ForwardWaitAction::decode(&payload)?);
         }
-        let pending = &self.in_flight.front().expect("non-empty").2;
+        let pending = &self.in_flight.front().expect("non-empty").pending;
         let data_plane = &self.data_plane;
         let forward_ready = ArcMutexGuard::unlocked(&mut self.scheduler, || {
             data_plane.wait_for_completion(pending, timeout)
@@ -1705,6 +1759,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             kv_used_pages: self.config.kv_total_pages - i64::from(sizes.empty_lcm_blocks),
             num_resident_tokens: self.outputs.num_resident_tokens(),
             num_waiting_uncached_tokens: sizes.pending_prefill_tokens,
+            prefill_work: self.prefill_work_projection(),
         };
         if !outputs.is_empty()
             || self.reported_load != Some(load)
@@ -1717,6 +1772,24 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             self.reported_load = Some(load);
             self.last_load_report = Some(Instant::now());
         }
+    }
+
+    fn prefill_work_projection(&self) -> Option<Projection> {
+        let estimator = self.prefill_estimator.as_ref()?;
+        let Some(front) = self.in_flight.front() else {
+            return Some(Projection::Idle);
+        };
+        let timing = front.prefill.as_ref()?;
+        let started_at = timing.started_at?;
+        let (mut seconds, token_rate) = estimator.predict(timing.features)?;
+        for queued in self.in_flight.iter().skip(1) {
+            seconds += estimator.predict(queued.prefill.as_ref()?.features)?.0;
+        }
+        Some(Projection::Active {
+            started_at,
+            seconds,
+            token_rate,
+        })
     }
 
     /// Dispatch the round's plan. Return whether any work was dispatched
@@ -1870,6 +1943,18 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         let mut queued = false;
         let device_work = plan.needs_device() || idle_forward || retirement_id.is_some();
         if device_work {
+            let prefill = if self.prefill_estimator.is_some() {
+                forward.as_ref().and_then(Features::of).map(|features| {
+                    let uncontended = self.in_flight.is_empty();
+                    PrefillTiming {
+                        features,
+                        started_at: uncontended.then(Instant::now),
+                        uncontended,
+                    }
+                })
+            } else {
+                None
+            };
             let copies_clear = !has_device_copies && self.copies_confirmed_at.is_none();
             let executed = if copies_clear
                 && (idle_forward || self.peer.as_ref().is_some_and(Peer::lends_scheduler))
@@ -1888,7 +1973,12 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 // The batch itself waits for its commit: nothing below reads it.
                 let batch = forward.take().expect("a pending forward has a batch");
                 let input_logprobs = logprobs.and_then(|plan| plan.input);
-                self.in_flight.push_back((batch, input_logprobs, pending));
+                self.in_flight.push_back(InFlight {
+                    batch,
+                    input_logprobs,
+                    pending,
+                    prefill,
+                });
                 self.forwards_dispatched += 1;
                 forwarded = true;
                 queued = true;
@@ -4856,16 +4946,12 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
     /// per-step polling latency in `wait_for_head_forward()` and instead wake
     /// immediately on the blocking `commit_down_to` event wait.
     fn async_complete(&self) -> bool {
-        // Keep gated on peer prefix sharing for now: while non-peer prefill
-        // paths (e.g. PD transfer, disk/L3, shared L2) could also benefit from
-        // non-blocking completion, those scenarios have not been tested yet.
-        self.peer.is_some()
-            // Only P-role prefill enables async_complete; exclude Decode/Fused
-            // to avoid adding up to 500 us per-step polling overhead to decode.
-            && self.outputs.role() == crate::output::Role::Prefill
-            && self.ranks.dp.is_none()
-            && self.config.in_flight_depth > 0
-            && self.data_plane.supports_async_complete()
+        async_complete_eligible(
+            self.peer.is_some(),
+            self.outputs.role(),
+            self.ranks.dp.is_some(),
+            self.config.in_flight_depth,
+        ) && self.data_plane.supports_async_complete()
     }
 
     /// Commit every head-of-queue forward that all replica ranks report ready,
@@ -4875,8 +4961,8 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         let mut committed = false;
         let mut committed_events = Vec::new();
         let mut committed_released = Vec::new();
-        while let Some((_, _, pending)) = self.in_flight.front() {
-            let local_ready = self.data_plane.is_complete_ready(pending)?;
+        while let Some(front) = self.in_flight.front() {
+            let local_ready = self.data_plane.is_complete_ready(&front.pending)?;
             if self.replica_any(!local_ready)? {
                 break;
             }
@@ -4894,15 +4980,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         // under `async_complete`, head forwards commit at round head instead
         // of the previous round's tail, so the scheduler must see their
         // completion events before `plan_and_dispatch` plans this round.
-        self.advance_tail_feedback(&mut committed_events)?;
-        if !committed_released.is_empty() {
-            // Release finished requests (and issue their replay retirement
-            // fence) before `plan_and_dispatch` can unlock `self.scheduler` or
-            // reuse slots freed by the `advance` above.
-            let retirement_id = self.issue_replay_retirement();
-            self.data_plane
-                .release(&committed_released, retirement_id)?;
-        }
+        self.advance_tail_feedback(&mut committed_events, &mut committed_released)?;
         Ok(committed)
     }
 
@@ -4938,7 +5016,12 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
     ) -> Result<(), LoopError> {
         while self.in_flight.len() > depth {
             let _span = profile::span("EventLoop::commit");
-            let (batch, input_logprobs, pending) = self.in_flight.pop_front().expect("non-empty");
+            let InFlight {
+                batch,
+                input_logprobs,
+                pending,
+                prefill,
+            } = self.in_flight.pop_front().expect("non-empty");
             let data_plane = &mut self.data_plane;
             let result = {
                 let _window = self
@@ -4950,6 +5033,20 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                     });
                 ArcMutexGuard::unlocked(&mut self.scheduler, || data_plane.complete(pending))?
             };
+            if let Some(estimator) = &mut self.prefill_estimator {
+                let completed_at = Instant::now();
+                if let Some(timing) = prefill.filter(|timing| timing.uncontended) {
+                    estimator.observe(
+                        timing.features,
+                        completed_at.duration_since(
+                            timing.started_at.expect("uncontended forward started"),
+                        ),
+                    );
+                }
+                if let Some(next) = self.in_flight.front_mut().and_then(|f| f.prefill.as_mut()) {
+                    next.started_at = Some(completed_at);
+                }
+            }
             if let Some(metrics) = &self.metrics {
                 let prefill_requests = batch.num_extends;
                 let prefill_tokens = batch.input_lengths[..prefill_requests]

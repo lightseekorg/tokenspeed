@@ -38,7 +38,10 @@ from tokenspeed.runtime.execution.breakable_cuda_graph import (
     current_forward_ctx,
 )
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
-from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
+from tokenspeed.runtime.layers.attention.backends.base import (
+    AttentionBackend,
+    GraphStateCommit,
+)
 from tokenspeed.runtime.layers.attention.backends.state.mamba import MambaAttnBackend
 from tokenspeed.runtime.layers.attention.backends.support import TreeSupport
 
@@ -450,6 +453,9 @@ class HybridLinearAttnBackend(AttentionBackend):
 
     def tree_support(self) -> TreeSupport:
         return TreeSupport(verify_blocker=None, draft_blocker=None)
+
+    def prepare_graph_state_commit(self, bs: int) -> GraphStateCommit | None:
+        return self.linear_attn_backend.prepare_graph_state_commit(bs)
 
     def commit_state_after_acceptance(
         self,
