@@ -390,7 +390,7 @@ watch(
 .rb {
   margin: 24px 0;
   border: 1px solid var(--ts-border);
-  border-radius: 8px;
+  border-radius: 6px;
   overflow: hidden;
 }
 
@@ -433,20 +433,24 @@ watch(
   gap: 6px;
 }
 
+/* Primer secondary button; the selected choice uses the accent colors. */
 .rb-choice {
+  min-height: 32px;
   padding: 5px 12px;
   border: 1px solid var(--ts-border);
   border-radius: 6px;
-  background: var(--ts-surface-muted);
-  color: var(--ts-text);
+  background: var(--ts-control-bg);
+  box-shadow: var(--ts-control-shadow);
+  color: var(--ts-control-fg);
   font-size: 14px;
+  font-weight: 500;
   line-height: 20px;
   text-align: left;
   cursor: pointer;
 }
 
 .rb-choice:hover {
-  background: var(--ts-surface-hover);
+  background: var(--ts-control-bg-hover);
 }
 
 .rb-choice:focus-visible,
@@ -456,9 +460,9 @@ watch(
 }
 
 .rb-choice[aria-pressed="true"] {
-  border-color: var(--ts-link);
-  background: var(--ts-bg);
-  box-shadow: inset 0 0 0 1px var(--ts-link);
+  border-color: var(--ts-accent-emphasis);
+  background: var(--ts-accent-muted);
+  box-shadow: none;
 }
 
 .rb-stacked {
@@ -468,6 +472,8 @@ watch(
 
 .rb-sub {
   font-size: 12px;
+  font-weight: 400;
+  line-height: 18px;
   color: var(--ts-secondary);
 }
 
@@ -487,9 +493,9 @@ watch(
 }
 
 .rb-help {
-  margin: 6px 0 0;
-  font-size: 13px;
-  line-height: 20px;
+  margin: 8px 0 0;
+  font-size: 12px;
+  line-height: 18px;
   color: var(--ts-secondary);
 }
 
@@ -506,29 +512,32 @@ watch(
   display: flex;
   justify-content: space-between;
   align-items: center;
-  margin-bottom: 6px;
-  font-size: 13px;
+  margin-bottom: 8px;
+  font-size: 12px;
   font-weight: 600;
   color: var(--ts-secondary);
 }
 
 .rb-copy {
-  padding: 2px 10px;
+  height: 28px;
+  padding: 0 8px;
   border: 1px solid var(--ts-border);
   border-radius: 6px;
-  background: var(--ts-bg);
-  color: var(--ts-text);
+  background: var(--ts-control-bg);
+  box-shadow: var(--ts-control-shadow);
+  color: var(--ts-control-fg);
   font-size: 12px;
+  font-weight: 500;
   cursor: pointer;
 }
 
 .rb-copy:hover {
-  background: var(--ts-surface-hover);
+  background: var(--ts-control-bg-hover);
 }
 
 .rb-block pre {
   margin: 0;
-  padding: 12px 14px;
+  padding: 16px;
   border: 1px solid var(--ts-border);
   border-radius: 6px;
   background: var(--ts-bg);
@@ -537,8 +546,8 @@ watch(
 
 .rb-block code {
   font-family: var(--vp-font-family-mono);
-  font-size: 13px;
-  line-height: 20px;
+  font-size: 13.6px;
+  line-height: 1.45;
   color: var(--ts-text);
   background: none;
   padding: 0;
@@ -553,7 +562,7 @@ watch(
 .rb-notes {
   margin: 12px 0 0;
   padding-left: 20px;
-  font-size: 13px;
+  font-size: 14px;
   line-height: 20px;
   color: var(--ts-secondary);
 }

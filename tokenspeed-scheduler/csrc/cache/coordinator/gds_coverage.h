@@ -72,6 +72,7 @@ public:
             }
         }
         std::vector<std::pair<std::size_t, std::size_t>> stack;
+        stack.reserve(roots.size());
         for (auto root : roots) stack.emplace_back(root, root);
         std::size_t position = 0;
         while (!stack.empty()) {
