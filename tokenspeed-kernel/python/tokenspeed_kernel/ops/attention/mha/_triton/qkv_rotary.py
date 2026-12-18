@@ -24,9 +24,10 @@ import torch
 from tokenspeed_kernel._triton import tl, triton
 
 
-# total_tokens only bounds the mask, so specializing on its divisibility by 16
-# would only add a second compile (e.g. 256-patch warmup, 8-patch image).
-@triton.jit(do_not_specialize_on_alignment=["total_tokens"])
+# total_tokens only bounds the mask, so specializing on it (divisibility by 16
+# or == 1) would only add compiles (e.g. 256-patch warmup, then an 8-patch or
+# 1-patch image).
+@triton.jit(do_not_specialize=["total_tokens"])
 def _packed_qkv_complex_rotary_kernel(
     QKV,
     FREQS,
