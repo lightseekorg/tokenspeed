@@ -682,6 +682,53 @@ class DSABackend(PagedAttentionBackend):
                 f"feature for that format is registered on this platform: {e}"
             ) from e
 
+    def warmup_prefill_kernels(self) -> None:
+        """Compile what an extend over a cached prefix first runs here.
+
+        The dense leaf plans this backend's cached-prefix chunks, so its
+        prefill warmup runs too. Under KVP the sparse prefill's local steps
+        follow: the owned-slot compaction of a top-k row and, for a padded
+        trtllm-gen query, the gathered heads' token-major layout, each on
+        scratch rows; the gather itself is a collective and does not run.
+        """
+        super().warmup_prefill_kernels()
+        self._dense_backend.warmup_prefill_kernels()
+        placement = self.cache_placement(None)
+        if placement is None or not self._uses_builtin_attention:
+            return
+        compact_owned_cache_slots(
+            torch.full((1, self.index_topk), -1, dtype=torch.int32, device=self.device),
+            torch.zeros(1, dtype=torch.int32, device=self.device),
+            placement,
+        )
+        gathered_heads = self.num_local_heads * len(self.kvp_group)
+        core_heads = trtllm_sparse_mla_query_heads(gathered_heads)
+        if (
+            self.kvp_prefill_query_layout
+            and self._dcp_padded_query
+            and core_heads != gathered_heads
+        ):
+            # A prefill query reaches the core in the FP8 cache's dtype.
+            dtype = (
+                self.data_type
+                if self.data_type == torch.float8_e4m3fn
+                else self.q_data_type
+            )
+            token_major_query_heads(
+                # Two tokens: one token's rank-major gather is already token-major.
+                torch.zeros(
+                    (
+                        len(self.kvp_group),
+                        2,
+                        self.num_local_heads,
+                        self.kv_lora_rank + self.qk_rope_head_dim,
+                    ),
+                    dtype=dtype,
+                    device=self.device,
+                ),
+                core_heads,
+            )
+
     def configure_runtime(
         self,
         *,

@@ -39,6 +39,7 @@ from tokenspeed_kernel.ops.attention.dsa import (
     dsa_index_candidates,
     dsa_prefill_topk,
     dsa_quantize_index_query_mxfp4,
+    plan_dsa_index_candidates,
     warmup_dsa_prefill_topk,
 )
 from tokenspeed_kernel.ops.attention.dsa.triton import (
@@ -97,6 +98,7 @@ from tokenspeed.runtime.layers.attention.dcp.indexer import (
     owned_topm_score_bytes,
     select_dsa_topk,
     select_owned_dsa_topk,
+    warmup_index_candidate_merge,
 )
 from tokenspeed.runtime.layers.attention.dcp.placement import (
     CachePlacement,
@@ -1387,7 +1389,7 @@ class GlmDsaSparseAttentionMixin:
         page_size: int,
         index_k_format: str,
         activation_dtype: torch.dtype,
-        kvp: bool,
+        placement: CachePlacement | None,
     ) -> None:
         """Compile, under kernel warmup, the index top-k of a prefill row with
         more than ``index_topk`` candidates.
@@ -1398,7 +1400,9 @@ class GlmDsaSparseAttentionMixin:
         would otherwise compile in the first longer served prompt. One scratch
         row scores ``index_topk + 1`` candidates of the null page through the
         scorers a served prefill calls; the leaves compile every plan they
-        can pick under kernel warmup.
+        can pick under kernel warmup. Under KVP the row's pages are planned
+        at an owned width and its candidates merged as ``placement``'s group
+        would merge them, without the exchange.
         """
         heads = self.indexer.index_n_heads
         head_dim = self.indexer.index_head_dim
@@ -1426,27 +1430,50 @@ class GlmDsaSparseAttentionMixin:
             out=None,
             lens_out=None,
         )
-        if not kvp:
+        if placement is None:
             return
         q, q_scales, weights, softmax_scale = self._scorer_index_query_and_weights(
             query, weights, index_k_cache
         )
-        dsa_index_candidates(
+        table = torch.zeros(
+            (1, -(-keys // page_size)), dtype=torch.int32, device=device
+        )
+        requests = torch.zeros(1, dtype=torch.int32, device=device)
+        causal_lens = candidate_lens_cpu.to(device)
+        # A prefill plans its owned-width pages, which records each row's overflow.
+        pages = plan_dsa_index_candidates(
             q,
             weights,
             index_k_cache,
-            torch.zeros((1, -(-keys // page_size)), dtype=torch.int32, device=device),
-            torch.zeros(1, dtype=torch.int32, device=device),
-            candidate_lens_cpu.to(device),
+            table,
+            requests,
+            causal_lens,
+            query_group_size=None,
+            columns=table.shape[1],
+            page_size=page_size,
+            index_k_format=index_k_format,
+            logits_dtype=self.indexer_logits_dtype,
+        )
+        offsets, scores = dsa_index_candidates(
+            q,
+            weights,
+            index_k_cache,
+            table,
+            requests,
+            causal_lens,
             page_size=page_size,
             topk=self.index_topk,
             softmax_scale=softmax_scale,
             initial_tokens=0,
             local_tokens=0,
             solution=None,
+            pages=pages,
             q_scales=q_scales,
             index_k_format=index_k_format,
             logits_dtype=self.indexer_logits_dtype,
+        )
+        warmup_index_candidate_merge(
+            offsets, scores, topk=self.index_topk, degree=len(placement.group)
         )
 
     def _score_prefill_topk_rows(

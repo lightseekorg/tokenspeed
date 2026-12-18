@@ -1702,7 +1702,7 @@ class ModelExecutor:
             page_size=pool.index_k_page_size,
             index_k_format=pool.index_k_format,
             activation_dtype=self.model_runner.model_config.dtype,
-            kvp=self.attn_backend.cache_placement(layer.attn_mqa) is not None,
+            placement=self.attn_backend.cache_placement(layer.attn_mqa),
         )
 
     def _warmup_vocab_shard_sampling(self) -> None:

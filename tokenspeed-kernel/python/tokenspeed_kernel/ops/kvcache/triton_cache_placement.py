@@ -247,7 +247,7 @@ def _count_slots_by_owner(
     )
 
 
-@triton.jit(do_not_specialize=["SSTRIDE", "OSTRIDE", "WIDTH"])
+@triton.jit(do_not_specialize=["SSTRIDE", "OSTRIDE", "WIDTH", "VIRTUAL_COUNT"])
 def _compact_owned_slots(
     Slots,
     Lens,
@@ -257,8 +257,9 @@ def _compact_owned_slots(
     SSTRIDE,
     OSTRIDE,
     WIDTH,
+    # The cache's capacity is resized after startup's warmup: a runtime bound.
+    VIRTUAL_COUNT,
     ROWS: tl.constexpr,
-    VIRTUAL_COUNT: tl.constexpr,
     DEGREE: tl.constexpr,
     RANK: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -360,8 +361,8 @@ def compact_owned_slots(
             source.stride(0),
             out.stride(0),
             width,
+            virtual_block_count,
             ROWS=rows_per_page,
-            VIRTUAL_COUNT=virtual_block_count,
             DEGREE=degree,
             RANK=rank,
             BLOCK=256,

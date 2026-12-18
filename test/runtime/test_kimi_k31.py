@@ -772,6 +772,8 @@ def test_prefill_index_topk_warmup_covers_a_long_prefill() -> None:
     from tokenspeed_kernel.ops.tuning import kernel_warmup
     from tokenspeed_kernel.platform import pdl_enabled
 
+    from tokenspeed.runtime.layers.attention.dcp.placement import CachePlacement
+
     if not cute_dsl.has_gvr_topk():
         pytest.skip("GVR top-k runs on SM 10.0, 10.3 and 10.7")
     host = cute_dsl._gvr_host
@@ -831,7 +833,7 @@ def test_prefill_index_topk_warmup_covers_a_long_prefill() -> None:
                 page_size=pool.index_k_page_size,
                 index_k_format=pool.index_k_format,
                 activation_dtype=torch.bfloat16,
-                kvp=True,
+                placement=CachePlacement(1, slots // page + 2, (0, 1), 0),
             )
     with pytest.MonkeyPatch.context() as monkeypatch:
         _, served_plans, served_scoring = plans(monkeypatch)
