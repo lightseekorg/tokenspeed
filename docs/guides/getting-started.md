@@ -326,7 +326,7 @@ The separate GSM8K task uses the same server configuration and evaluates the
 first 100 examples with four concurrent requests, thinking disabled, and a
 1,024-token generation limit. Its 0.60 accuracy floor is a bounded regression
 check, not a full benchmark claim. For triggers, installation behavior, and
-reports, see [NPU CI](../npu-operator-ci.md#qwen3-model-evaluation).
+reports, see [NPU CI](../operations/npu-operator-ci.md#qwen3-model-evaluation).
 
 Multi-NPU and ACL Graph configurations need their own validation; the
 single-NPU eager task does not establish their coverage.
