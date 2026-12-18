@@ -104,6 +104,61 @@ template <typename Container>
 typename Container::const_iterator cbegin(const Container& c);
 
 namespace ranges {
+template <typename R>
+struct ref_view {};
+
+template <typename T>
+struct single_view {};
+
+template <typename V>
+struct take_view {};
+
+template <typename V>
+struct join_view {};
+
+template <typename V, typename P>
+struct split_view {};
+
+template <typename T, typename U>
+struct is_same {
+    static constexpr bool value = false;
+};
+template <typename T>
+struct is_same<T, T> {
+    static constexpr bool value = true;
+};
+template <bool B, typename T, typename F>
+struct conditional {
+    using type = T;
+};
+template <typename T, typename F>
+struct conditional<false, T, F> {
+    using type = F;
+};
+
+template <typename R>
+struct range_elem;
+template <typename T>
+struct range_elem<vector<T>> {
+    using type = T;
+};
+template <typename T, decltype(sizeof(0)) N>
+struct range_elem<array<T, N>> {
+    using type = T;
+};
+template <typename V>
+struct range_elem<ref_view<V>> {
+    using type = typename range_elem<V>::type;
+};
+template <typename V>
+struct range_elem<take_view<V>> {
+    using type = typename range_elem<V>::type;
+};
+template <typename V>
+struct range_elem<join_view<V>> {
+    using type = typename range_elem<typename range_elem<V>::type>::type;
+};
+
 struct for_each_fn {
     template <typename Range, typename Fn>
     void operator()(const Range&, Fn) const {}
@@ -174,6 +229,35 @@ vector<int> operator|(const Range&, const adaptor_closure&);
 
 adaptor_closure operator|(const adaptor_closure&, const adaptor_closure&);
 
+template <typename Pattern>
+struct split_closure : adaptor_closure {};
+
+template <typename Range, typename Pattern>
+auto operator|(const Range&, const split_closure<Pattern>&)
+    -> split_view<ref_view<Range>, typename conditional<is_same<typename range_elem<Range>::type, Pattern>::value,
+                                                        single_view<Pattern>, ref_view<Pattern>>::type>;
+
+template <typename A, typename B>
+struct composed_closure : adaptor_closure {};
+
+struct join_fn : adaptor_closure {
+    template <typename Range>
+    join_view<ref_view<Range>> operator()(const Range&) const;
+};
+inline constexpr join_fn join{};
+
+template <typename Range>
+join_view<ref_view<Range>> operator|(const Range&, const join_fn&);
+
+template <typename Pattern>
+composed_closure<join_fn, split_closure<Pattern>> operator|(const join_fn&, const split_closure<Pattern>&);
+
+template <typename Range, typename Pattern>
+auto operator|(const Range&, const composed_closure<join_fn, split_closure<Pattern>>&)
+    -> split_view<join_view<ref_view<Range>>,
+                  typename conditional<is_same<typename range_elem<join_view<ref_view<Range>>>::type, Pattern>::value,
+                                       single_view<Pattern>, ref_view<Pattern>>::type>;
+
 struct keys_fn : adaptor_closure {
     using adaptor_closure::operator();
 };
@@ -181,7 +265,7 @@ inline constexpr keys_fn keys{};
 
 struct take_fn {
     template <typename Range>
-    vector<int> operator()(const Range&, int) const;
+    take_view<ref_view<Range>> operator()(const Range&, int) const;
     adaptor_closure operator()(int) const;
 };
 inline constexpr take_fn take{};
@@ -196,7 +280,7 @@ struct split_fn {
     template <typename Range, typename Pattern>
     vector<int> operator()(const Range&, const Pattern&) const;
     template <typename Pattern>
-    adaptor_closure operator()(const Pattern&) const;
+    split_closure<Pattern> operator()(const Pattern&) const;
 };
 inline constexpr split_fn split{};
 
@@ -360,12 +444,39 @@ void examples(std::unordered_map<const Node*, int>& ptr_map, std::unordered_set<
     // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-pointer-unordered-iteration]
     (void)std::views::join_with(vec_of_ptr_sets, ptr_set);
 
+    // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-pointer-unordered-iteration]
+    (void)std::views::join_with(vec_of_ptr_sets, key);
+
+    // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-pointer-unordered-iteration]
+    (void)std::views::join(levels);
+
+    // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-pointer-unordered-iteration]
+    (void)(levels | std::views::join);
+
     // Pipe-form and locally bound standard view adaptors.
     // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-pointer-unordered-iteration]
     (void)(ptr_map | std::views::keys);
 
     // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-pointer-unordered-iteration]
     (void)(ptr_set | std::views::take(2));
+
+    // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-pointer-unordered-iteration]
+    (void)(std::ranges::min(ptr_set, ptr_set, {}, std::ranges::size) | std::views::take(2));
+
+    const auto& smallest_ptr_set = std::ranges::min(ptr_set, ptr_set, {}, std::ranges::size);
+    // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-pointer-unordered-iteration]
+    (void)(smallest_ptr_set | std::views::take(2));
+
+    // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-pointer-unordered-iteration]
+    (void)(std::views::take(ordered_ptrs, 2) | std::views::split(ptr_set));
+
+    const auto taken_ptrs = std::views::take(ordered_ptrs, 2);
+    // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-pointer-unordered-iteration]
+    (void)(taken_ptrs | std::views::split(ptr_set));
+
+    const auto& split_alias = std::views::split;
+    // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-pointer-unordered-iteration]
+    (void)split_alias(ordered_ptrs, ptr_set);
 
     const auto first = std::views::take(1);
     // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-pointer-unordered-iteration]
@@ -391,6 +502,11 @@ void examples(std::unordered_map<const Node*, int>& ptr_map, std::unordered_set<
     // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-pointer-unordered-iteration]
     (void)(ordered_ptrs | composed_ptr_split);
 
+    const std::vector<std::vector<Node*>> nested_ordered_ptrs{};
+    const auto join_then_ptr_split = std::views::join | std::views::split(ptr_set);
+    // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-pointer-unordered-iteration]
+    (void)(nested_ordered_ptrs | join_then_ptr_split);
+
     // CHECK: :[[#@LINE+1]]:{{[0-9]+}}: warning: {{.*}} [tokenspeed-pointer-unordered-iteration]
     (void)std::ranges::min(ptr_set);
 
@@ -409,6 +525,7 @@ void examples(std::unordered_map<const Node*, int>& ptr_map, std::unordered_set<
     std::ranges::fill(levels, empty_set);
     std::ranges::find(levels, empty_set);
     (void)std::views::split(levels, empty_set);
+    (void)split_alias(levels, empty_set);
     (void)std::views::lazy_split(levels, empty_set);
     const auto empty_splitter = std::views::split(empty_set);
     (void)empty_splitter(levels);
@@ -418,6 +535,8 @@ void examples(std::unordered_map<const Node*, int>& ptr_map, std::unordered_set<
     const auto composed_empty_split = std::views::take(2) | std::views::split(empty_set);
     (void)(levels | composed_empty_split);
     const std::vector<std::array<std::unordered_set<const Node*>, 4>> nested_levels{};
+    const auto join_then_empty_split = std::views::join | std::views::split(empty_set);
+    (void)(nested_levels | join_then_empty_split);
     (void)std::views::join_with(nested_levels, empty_set);
     (void)(nested_levels | std::views::join_with(empty_set));
     (void)first(int_set);

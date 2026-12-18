@@ -153,18 +153,108 @@ QualType findElementTypeFromBegin(const CXXRecordDecl* record) {
     return {};
 }
 
-QualType getRangeElementType(QualType range_type) {
-    if (range_type.isNull() || range_type->isDependentType()) return {};
+QualType getRangeElementType(QualType range_type, unsigned depth = 0) {
+    if (range_type.isNull() || range_type->isDependentType() || depth >= 16) return {};
     range_type = range_type.getNonReferenceType().getCanonicalType().getUnqualifiedType();
     if (const auto* array_type = dyn_cast<ArrayType>(range_type.getTypePtr())) {
         return array_type->getElementType().getCanonicalType().getUnqualifiedType();
     }
     const CXXRecordDecl* record = range_type->getAsCXXRecordDecl();
-    if (record == nullptr || !record->hasDefinition()) return {};
+    if (record == nullptr) return {};
+    if (const auto* spec = dyn_cast<ClassTemplateSpecializationDecl>(record);
+        spec != nullptr && isInStdRangesNamespace(spec->getDeclContext()) && spec->getIdentifier() != nullptr) {
+        const llvm::StringRef name = spec->getName();
+        const TemplateArgumentList& args = spec->getTemplateArgs();
+        if ((name == "ref_view" || name == "owning_view" || name == "take_view" || name == "drop_view" ||
+             name == "filter_view" || name == "reverse_view" || name == "take_while_view" ||
+             name == "drop_while_view" || name == "common_view") &&
+            args.size() >= 1 && args[0].getKind() == TemplateArgument::Type) {
+            return getRangeElementType(args[0].getAsType(), depth + 1);
+        }
+        if ((name == "join_view" || name == "join_with_view") && args.size() >= 1 &&
+            args[0].getKind() == TemplateArgument::Type) {
+            return getRangeElementType(getRangeElementType(args[0].getAsType(), depth + 1), depth + 1);
+        }
+    }
+    if (!record->hasDefinition()) return {};
     if (const QualType value_type = findValueTypeTypedef(record); !value_type.isNull()) {
         return value_type;
     }
     return findElementTypeFromBegin(record);
+}
+
+enum class ViewCheckResult { kNotAStandardView, kClean, kTraversesPointerUnordered };
+
+bool isStandardViewSpec(const ClassTemplateSpecializationDecl* spec) {
+    if (spec == nullptr || !isInStdRangesNamespace(spec->getDeclContext()) || spec->getIdentifier() == nullptr) {
+        return false;
+    }
+    const llvm::StringRef name = spec->getName();
+    return name == "ref_view" || name == "owning_view" || name.ends_with("_view");
+}
+
+ViewCheckResult checkStandardViewType(QualType type, unsigned depth = 0) {
+    if (type.isNull() || type->isDependentType() || depth >= 16) return ViewCheckResult::kNotAStandardView;
+    type = type.getNonReferenceType().getCanonicalType().getUnqualifiedType();
+    const auto* spec = dyn_cast_or_null<ClassTemplateSpecializationDecl>(type->getAsCXXRecordDecl());
+    if (!isStandardViewSpec(spec)) return ViewCheckResult::kNotAStandardView;
+
+    const llvm::StringRef name = spec->getName();
+    if (name == "single_view" || name == "repeat_view" || name == "empty_view" || name == "iota_view") {
+        return ViewCheckResult::kClean;
+    }
+    const TemplateArgumentList& args = spec->getTemplateArgs();
+    if (name == "ref_view" || name == "owning_view") {
+        if (args.size() >= 1 && args[0].getKind() == TemplateArgument::Type &&
+            isPointerKeyedUnorderedContainer(args[0].getAsType(), /*unwrap_pointer=*/false)) {
+            return ViewCheckResult::kTraversesPointerUnordered;
+        }
+        return ViewCheckResult::kClean;
+    }
+    if ((name == "join_view" || name == "join_with_view") && args.size() >= 1 &&
+        args[0].getKind() == TemplateArgument::Type) {
+        if (isPointerKeyedUnorderedContainer(getRangeElementType(args[0].getAsType()), /*unwrap_pointer=*/false)) {
+            return ViewCheckResult::kTraversesPointerUnordered;
+        }
+    }
+    for (unsigned i = 0; i < args.size(); ++i) {
+        if (args[i].getKind() != TemplateArgument::Type) continue;
+        const QualType arg_type = args[i].getAsType();
+        if (isPointerKeyedUnorderedContainer(arg_type, /*unwrap_pointer=*/false)) {
+            return ViewCheckResult::kTraversesPointerUnordered;
+        }
+        if (checkStandardViewType(arg_type, depth + 1) == ViewCheckResult::kTraversesPointerUnordered) {
+            return ViewCheckResult::kTraversesPointerUnordered;
+        }
+    }
+    return ViewCheckResult::kClean;
+}
+
+bool hasCallOperator(const CXXRecordDecl* record) {
+    if (record == nullptr || !record->hasDefinition()) return false;
+    for (const CXXMethodDecl* method : record->methods()) {
+        if (method->getOverloadedOperator() == OO_Call) return true;
+    }
+    for (const Decl* decl : record->decls()) {
+        if (const auto* tmpl = dyn_cast<FunctionTemplateDecl>(decl)) {
+            if (const FunctionDecl* fn = tmpl->getTemplatedDecl();
+                fn != nullptr && fn->getOverloadedOperator() == OO_Call) {
+                return true;
+            }
+        }
+    }
+    for (const CXXBaseSpecifier& base : record->bases()) {
+        if (hasCallOperator(base.getType()->getAsCXXRecordDecl())) return true;
+    }
+    return false;
+}
+
+bool isStandardAdaptorClosureType(QualType type) {
+    if (type.isNull() || type->isDependentType()) return false;
+    type = type.getNonReferenceType().getCanonicalType().getUnqualifiedType();
+    const CXXRecordDecl* record = type->getAsCXXRecordDecl();
+    if (record == nullptr || !isInStdRangesNamespace(record->getDeclContext())) return false;
+    return hasCallOperator(record);
 }
 
 bool isSingleValueDelimiter(llvm::StringRef cpo_name, const Expr* range_arg, const Expr* pattern_arg) {
@@ -182,14 +272,29 @@ bool isSingleValueDelimiter(llvm::StringRef cpo_name, const Expr* range_arg, con
 const Expr* unwrapExpr(const Expr* expr) {
     while (expr != nullptr) {
         const Expr* next = expr->IgnoreParenCasts()->IgnoreImplicit();
-        if (const auto* ctor = dyn_cast<CXXConstructExpr>(next);
-            ctor != nullptr && ctor->getNumArgs() == 1 && ctor->getConstructor()->isCopyOrMoveConstructor()) {
+        if (const auto* ctor = dyn_cast<CXXConstructExpr>(next); ctor != nullptr && ctor->getNumArgs() == 1 &&
+                                                                 ctor->getConstructor() != nullptr &&
+                                                                 ctor->getConstructor()->isCopyOrMoveConstructor()) {
             next = ctor->getArg(0);
         }
         if (next == expr) break;
         expr = next;
     }
     return expr;
+}
+
+const VarDecl* resolveStdRangesCpoVar(const Expr* expr, unsigned depth = 0) {
+    if (expr == nullptr || depth >= 8) return nullptr;
+    expr = unwrapExpr(expr);
+    const auto* ref = dyn_cast_or_null<DeclRefExpr>(expr);
+    if (ref == nullptr) return nullptr;
+    const auto* var = dyn_cast_or_null<VarDecl>(ref->getDecl());
+    if (var == nullptr) return nullptr;
+    if (isInStdRangesNamespace(var->getDeclContext())) return var;
+    if (const Expr* init = var->getInit()) {
+        return resolveStdRangesCpoVar(init, depth + 1);
+    }
+    return nullptr;
 }
 
 struct BoundPattern {
@@ -199,6 +304,7 @@ struct BoundPattern {
 
 struct AdaptorInfo {
     bool is_std_adaptor{false};
+    bool flattens_inner_range{false};
     llvm::SmallVector<BoundPattern, 2> bound_patterns;
 };
 
@@ -214,9 +320,11 @@ AdaptorInfo resolveStandardAdaptor(const Expr* expr, unsigned depth = 0) {
         if (isInStdRangesNamespace(var->getDeclContext())) {
             if (var->getIdentifier() != nullptr && !isNonIteratingRangesCpo(var->getName())) {
                 info.is_std_adaptor = true;
+                info.flattens_inner_range = var->getName() == "join" || var->getName() == "join_with";
             }
             return info;
         }
+        if (!isStandardAdaptorClosureType(var->getType())) return info;
         if (const Expr* init = var->getInit()) {
             return resolveStandardAdaptor(init, depth + 1);
         }
@@ -225,22 +333,25 @@ AdaptorInfo resolveStandardAdaptor(const Expr* expr, unsigned depth = 0) {
 
     if (const auto* op = dyn_cast<CXXOperatorCallExpr>(expr)) {
         if (op->getOperator() == OO_Call && op->getNumArgs() >= 1) {
-            const auto* ref = dyn_cast_or_null<DeclRefExpr>(unwrapExpr(op->getArg(0)));
-            const auto* var = ref == nullptr ? nullptr : dyn_cast_or_null<VarDecl>(ref->getDecl());
-            if (var != nullptr && isInStdRangesNamespace(var->getDeclContext()) && var->getIdentifier() != nullptr) {
+            if (!isStandardAdaptorClosureType(op->getType())) return info;
+            const VarDecl* var = resolveStdRangesCpoVar(op->getArg(0));
+            if (var != nullptr && var->getIdentifier() != nullptr) {
                 const llvm::StringRef name = var->getName();
                 if (isNonIteratingRangesCpo(name)) return info;
                 info.is_std_adaptor = true;
+                info.flattens_inner_range = name == "join" || name == "join_with";
                 if (isRangePlusPatternCpo(name) && op->getNumArgs() == 2) {
                     info.bound_patterns.push_back(BoundPattern{name, op->getArg(1)});
                 }
                 return info;
             }
         } else if (op->getOperator() == OO_Pipe && op->getNumArgs() == 2) {
+            if (!isStandardAdaptorClosureType(op->getType())) return info;
             const AdaptorInfo lhs = resolveStandardAdaptor(op->getArg(0), depth + 1);
             const AdaptorInfo rhs = resolveStandardAdaptor(op->getArg(1), depth + 1);
             if (lhs.is_std_adaptor && rhs.is_std_adaptor) {
                 info.is_std_adaptor = true;
+                info.flattens_inner_range = lhs.flattens_inner_range || rhs.flattens_inner_range;
                 info.bound_patterns.append(lhs.bound_patterns.begin(), lhs.bound_patterns.end());
                 info.bound_patterns.append(rhs.bound_patterns.begin(), rhs.bound_patterns.end());
                 return info;
@@ -274,11 +385,28 @@ public:
             "iterating over a pointer-keyed unordered container depends on heap address order; "
             "iterate in a deterministic order or suppress with NOLINTNEXTLINE if order-independent";
 
-        auto checkAdaptorApplication = [&](SourceLocation loc, const Expr* range_expr, const AdaptorInfo& adaptor) {
+        auto checkAdaptorApplication = [&](SourceLocation loc, const Expr* range_expr, const AdaptorInfo& adaptor,
+                                           QualType result_type) {
             if (range_expr == nullptr || range_expr->isTypeDependent() || refersToImplicitRangeVar(range_expr)) {
                 return;
             }
+            const ViewCheckResult view_result = checkStandardViewType(result_type);
+            if (view_result == ViewCheckResult::kTraversesPointerUnordered) {
+                if (checkStandardViewType(range_expr->getType()) != ViewCheckResult::kTraversesPointerUnordered) {
+                    diag(loc, kMessage);
+                }
+                return;
+            }
+            if (view_result == ViewCheckResult::kClean) {
+                return;
+            }
             if (isPointerKeyedUnorderedContainer(range_expr->getType(), /*unwrap_pointer=*/false)) {
+                diag(loc, kMessage);
+                return;
+            }
+            if (adaptor.flattens_inner_range &&
+                isPointerKeyedUnorderedContainer(getRangeElementType(range_expr->getType()),
+                                                 /*unwrap_pointer=*/false)) {
                 diag(loc, kMessage);
                 return;
             }
@@ -324,18 +452,37 @@ public:
             const AdaptorInfo rhs = resolveStandardAdaptor(call->getArg(1));
             if (!rhs.is_std_adaptor) return;
             if (resolveStandardAdaptor(call->getArg(0)).is_std_adaptor) return;
-            checkAdaptorApplication(call->getExprLoc(), call->getArg(0), rhs);
+            checkAdaptorApplication(call->getExprLoc(), call->getArg(0), rhs, call->getType());
             return;
         }
         if (const auto* call = result.Nodes.getNodeAs<CXXOperatorCallExpr>("ranges_cpo")) {
             if (call->getNumArgs() < 2) return;
-            const auto* ref = dyn_cast_or_null<DeclRefExpr>(unwrapExpr(call->getArg(0)));
-            const auto* var = ref == nullptr ? nullptr : dyn_cast_or_null<VarDecl>(ref->getDecl());
-            if (var != nullptr && isInStdRangesNamespace(var->getDeclContext())) {
+            const VarDecl* var = resolveStdRangesCpoVar(call->getArg(0));
+            if (var != nullptr) {
                 if (var->getIdentifier() == nullptr) return;
                 const llvm::StringRef name = var->getName();
                 if (isNonIteratingRangesCpo(name) || isTwoValueMinMaxCall(name, call)) return;
                 if (isRangePlusPatternCpo(name) && call->getNumArgs() < 3) return;
+                const ViewCheckResult view_result = checkStandardViewType(call->getType());
+                if (view_result == ViewCheckResult::kTraversesPointerUnordered) {
+                    if (checkStandardViewType(call->getArg(1)->getType()) !=
+                        ViewCheckResult::kTraversesPointerUnordered) {
+                        diag(call->getExprLoc(), kMessage);
+                    }
+                    return;
+                }
+                if (view_result == ViewCheckResult::kClean) {
+                    return;
+                }
+                if (name == "join" || name == "join_with") {
+                    const Expr* range_arg = call->getArg(1);
+                    if (range_arg != nullptr && !range_arg->isTypeDependent() &&
+                        isPointerKeyedUnorderedContainer(getRangeElementType(range_arg->getType()),
+                                                         /*unwrap_pointer=*/false)) {
+                        diag(call->getExprLoc(), kMessage);
+                        return;
+                    }
+                }
                 unsigned max_range_arg = 1u;
                 if (isMultiRangeRangesCpo(name)) {
                     max_range_arg = call->getNumArgs() - 1;
@@ -358,7 +505,7 @@ public:
             }
             const AdaptorInfo adaptor = resolveStandardAdaptor(call->getArg(0));
             if (adaptor.is_std_adaptor) {
-                checkAdaptorApplication(call->getExprLoc(), call->getArg(1), adaptor);
+                checkAdaptorApplication(call->getExprLoc(), call->getArg(1), adaptor, call->getType());
             }
         }
     }
