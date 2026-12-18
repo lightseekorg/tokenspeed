@@ -84,24 +84,16 @@ _DSA_ARCHITECTURES = frozenset(
     {
         "GlmMoeDsaForCausalLM",
         "GlmMoeDsaForCausalLMNextN",
-        # DeepSeek-V3.2: V3 MLA/MoE backbone + DSA sparse indexer. Same
-        # attention family and indexer geometry as GLM-DSA.
-        "DeepseekV32ForCausalLM",
-        "DeepseekV32ForCausalLMNextN",
         "Glm53FlashForConditionalGeneration",
         "Glm53FlashForConditionalGenerationNextN",
     }
 )
-# GLM-MoE-DSA and DeepSeek-V3.2 (one implementation, glm5.py): every DSA
-# operation runs in GlmMoeDsaAttention's eager break, which narrows a padded
-# prefill replay to its live rows (ModelConfig.dsa_padded_prefill_replay).
-_GLM_DSA_TARGET_ARCHITECTURES = frozenset(
-    {"GlmMoeDsaForCausalLM", "DeepseekV32ForCausalLM"}
-)
-# Their MTP drafts (glm_moe_dsa_nextn.py).
-_GLM_DSA_DRAFT_ARCHITECTURES = frozenset(
-    {"GlmMoeDsaForCausalLMNextN", "DeepseekV32ForCausalLMNextN"}
-)
+# GLM-MoE-DSA (glm5.py): every DSA operation runs in GlmMoeDsaAttention's
+# eager break, which narrows a padded prefill replay to its live rows
+# (ModelConfig.dsa_padded_prefill_replay).
+_GLM_DSA_TARGET_ARCHITECTURES = frozenset({"GlmMoeDsaForCausalLM"})
+# Its MTP draft (glm_moe_dsa_nextn.py).
+_GLM_DSA_DRAFT_ARCHITECTURES = frozenset({"GlmMoeDsaForCausalLMNextN"})
 _MSA_ARCHITECTURES = frozenset(
     {
         "MiniMaxM3SparseForConditionalGeneration",
@@ -121,8 +113,6 @@ _CACHE_LAYER_VIEW_ARCHITECTURES = frozenset(
         "Inkling2ForConditionalGeneration",
         "Inkling2LoopForConditionalGeneration",
         "NemotronHForCausalLM",
-        "NemotronH_Nano_Omni_Reasoning_V3",
-        "NemotronH_Omni_Reasoning_V3",
     }
 )
 
@@ -340,19 +330,6 @@ def configure_mla_attention(model_config, server_args: ServerArgs) -> None:
         model_config.scaling = model_config.scaling * mscale * mscale
 
 
-def configure_dots3_note_attention(model_config, server_args: ServerArgs) -> None:
-    """Configure the mixed DSA/SWA target or its SWA-only MTP draft."""
-    is_mtp = resolve_architecture(model_config.hf_config) == "Dots3NoteForCausalLMNextN"
-    _apply_attention_defaults(
-        server_args,
-        name="dots3-note",
-        default_backend="mla" if is_mtp else "dsa",
-        is_draft_worker=is_mtp,
-    )
-    configure = configure_mla_attention if is_mtp else configure_dsa_attention
-    configure(model_config, server_args)
-
-
 def configure_minimax_m3_attention(model_config, server_args: ServerArgs) -> None:
     del server_args  # the geometry follows the checkpoint alone
     model_config.attention_arch = AttentionArch.MSA
@@ -551,11 +528,6 @@ def _beam_checkpoint_format(model_config) -> str | None:
 
 
 _ATTENTION_FAMILY_SPECS = (
-    _AttentionFamilySpec(
-        name="dots3-note",
-        architectures=frozenset({"Dots3NoteForCausalLM", "Dots3NoteForCausalLMNextN"}),
-        configure=configure_dots3_note_attention,
-    ),
     _AttentionFamilySpec(
         name="DeepSeek V4.1",
         architectures=frozenset(
@@ -1398,11 +1370,6 @@ def get_hf_text_config(config: PretrainedConfig):
         config.dtype = torch.float16
         return config
 
-    if hasattr(config, "thinker_config"):
-        thinker_config = config.thinker_config
-        if hasattr(thinker_config, "text_config"):
-            return thinker_config.text_config
-        return thinker_config
     if hasattr(config, "text_config"):
         if not hasattr(config.text_config, "num_attention_heads"):
             raise ValueError("text_config must define num_attention_heads")
@@ -1475,13 +1442,10 @@ def is_generation_model(model_architectures: list[str]):
 
 def is_multimodal_model(model_architectures: list[str] | None):
     multimodal_architectures = {
-        "Dots3NoteForCausalLM",
         "DeepseekV41ForCausalLM",
         "Qwen3_5ForConditionalGeneration",
         "Qwen3_5MoeForConditionalGeneration",
         *QWEN4_MULTIMODAL_ARCHITECTURES,
-        "Qwen3OmniMoeForConditionalGeneration",
-        "Qwen3ASRForConditionalGeneration",
         "KimiK25ForConditionalGeneration",
         "KimiK3ForConditionalGeneration",
         "KimiK31ForConditionalGeneration",
@@ -1490,9 +1454,7 @@ def is_multimodal_model(model_architectures: list[str] | None):
         "Inkling2ForConditionalGeneration",
         "Inkling2LoopForConditionalGeneration",
         "MiniMaxM3SparseForConditionalGeneration",
-        "NemotronH_Nano_Omni_Reasoning_V3",
         "MuseSparkForConditionalGeneration",
-        "NemotronH_Omni_Reasoning_V3",
     }
     return any(arch in multimodal_architectures for arch in model_architectures or [])
 
@@ -1507,11 +1469,7 @@ def is_image_gen_model(model_architectures: list[str]):
 
 def is_audio_model(model_architectures: list[str] | None):
     audio_architectures = {
-        "Dots3NoteForCausalLM",
         "InklingForConditionalGeneration",
-        "Qwen3OmniMoeForConditionalGeneration",
-        "Qwen3ASRForConditionalGeneration",
-        "NemotronH_Nano_Omni_Reasoning_V3",
         "MuseSparkForConditionalGeneration",
     }
     return any(arch in audio_architectures for arch in model_architectures or [])
