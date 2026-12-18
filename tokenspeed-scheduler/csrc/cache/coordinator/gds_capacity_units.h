@@ -35,7 +35,7 @@ class GdsCapacityUnits {
 public:
     GdsCapacityUnits(const BlockPool& pool, std::size_t groups) {
         for (std::size_t group = 0; group < groups; ++group) {
-            const auto packing = static_cast<std::int64_t>(pool.Packing(group));
+            const auto packing = static_cast<std::int64_t>(pool.Packing(static_cast<std::uint32_t>(group)));
             const auto factor = packing / std::gcd(scale_, packing);
             FatalCheck(packing > 0 && scale_ <= std::numeric_limits<std::int64_t>::max() / factor,
                        "GDS capacity packing LCM exceeds integer units");
@@ -44,7 +44,9 @@ public:
         FatalCheck(
             pool.NumLcmBlocks() == 0 || scale_ <= std::numeric_limits<std::int64_t>::max() / 4 / pool.NumLcmBlocks(),
             "GDS capacity and reservation units exceed int64");
-        for (std::size_t group = 0; group < groups; ++group) weights_.push_back(scale_ / pool.Packing(group));
+        for (std::size_t group = 0; group < groups; ++group) {
+            weights_.push_back(scale_ / pool.Packing(static_cast<std::uint32_t>(group)));
+        }
     }
     std::int64_t Weight(std::uint32_t group) const { return weights_.at(group); }
     std::int64_t Scale() const { return scale_; }

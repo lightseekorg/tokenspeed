@@ -319,6 +319,18 @@ into the existing clang-tidy pass.
   compares operand trees, ignores range-preserving integer casts, and skips
   potentially side-effecting divisors and the helper itself. It does not prove
   arithmetic bounds or rewrite code.
+- `tokenspeed-widen-before-multiply`: in `tokenspeed-scheduler/csrc/` and
+  `tokenspeed-scheduler/bindings/`, flags non-constant 32-bit (or narrower)
+  integer multiplications whose result is explicitly or implicitly widened to a
+  wider integer type (including `CheckedInt32(a * b)`, `static_cast<int64_t>(a * b)`,
+  `int64_t{a * b}`, container indexing, and pointer arithmetic/subscripts).
+  Widen a factor before multiplying.
+- `tokenspeed-implicit-narrowing`: in `tokenspeed-scheduler/csrc/` and
+  `tokenspeed-scheduler/bindings/`, flags implicit integer narrowing from wider
+  than 32 bits to 32 bits or narrower (including narrowing compound assignments,
+  skipping compile-time constants proven to fit in the target range). Validate
+  the value against the destination range before casting (use `CheckedInt32`
+  for signed 32-bit destinations with `int64_t`-representable inputs).
 
 Use the helper script from the repository root to build/cache
 `tokenspeed-scheduler/build/scheduler_tidy.so`, run the FileCheck fixtures, or
