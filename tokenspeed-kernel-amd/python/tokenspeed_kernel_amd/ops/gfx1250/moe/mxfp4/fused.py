@@ -3669,7 +3669,7 @@ def _decode_w_cache_modifier(num_experts: int, k: int, n: int, rows: int) -> str
 # TP8 down writes 15 MB or more of route rows there, read once by the weighted
 # sum.
 _DECODE_STREAMED_OUTPUTS: dict[tuple[int, int, int], int] = {
-    (896, 384, 3584): 192 * 16,
+    (896, 384, 3584): 138 * 16,
 }
 
 

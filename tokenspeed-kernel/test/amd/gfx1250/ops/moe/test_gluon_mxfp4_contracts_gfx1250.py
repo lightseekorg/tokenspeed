@@ -19,8 +19,8 @@
 # SOFTWARE.
 
 """Off-device contracts for the gfx1250 Gluon MXFP4 MoE kernels: index
-ownership, index width and narrowing, partial-TDM warp distribution, and WMMA
-output ownership."""
+ownership, index width and narrowing, partial-TDM warp distribution, WMMA output
+ownership, and decode store policy."""
 
 from __future__ import annotations
 
@@ -269,3 +269,15 @@ def test_no_wmma_tile_starts_past_the_block(
             last_n = max(n for _, n in origins) * layout.instr_shape[1]
             assert last_m < block_m, layout
             assert last_n < block_n, layout
+
+
+def test_decode_down_streaming_store_threshold() -> None:
+    # The down projection writes one output row for each selected expert.
+    def modifier(tokens: int) -> str:
+        return fused._decode_y_cache_modifier(896, 384, 3584, tokens * 16)
+
+    assert modifier(137) == ""
+    assert modifier(138) == ".cs"
+    assert modifier(192) == ".cs"
+    assert fused._decode_y_cache_modifier(896, 3584, 768, 288 * 16) == ""
+    assert fused._decode_y_cache_modifier(448, 384, 3584, 192 * 16) == ""
