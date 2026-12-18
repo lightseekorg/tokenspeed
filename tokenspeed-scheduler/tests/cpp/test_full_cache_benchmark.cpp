@@ -271,7 +271,7 @@ TEST(HitAndPinnedBenchmark, ReacquiresMirroredHitsAndRejectsAllPinnedPool) {
         EXPECT_EQ(sample.pinned_device_pages, 0);
         EXPECT_EQ(sample.cached_host_pages, 32);
         EXPECT_GT(sample.checksum, 0U);
-        ExpectConsistent(sample.step, 4, "hit_reacquire");
+        ExpectConsistent(sample.step, 1, "hit_reacquire");
     }
 
     const HitAndPinnedConfig pinned_config{
@@ -287,7 +287,7 @@ TEST(HitAndPinnedBenchmark, ReacquiresMirroredHitsAndRejectsAllPinnedPool) {
         EXPECT_EQ(sample.pinned_device_pages, 32);
         EXPECT_EQ(sample.cached_host_pages, 32);
         EXPECT_GT(sample.checksum, 0U);
-        ExpectConsistent(sample.step, 4, "all_pinned_reject");
+        ExpectConsistent(sample.step, 1, "all_pinned_reject");
     }
 
     EXPECT_THROW((HitAndPinnedConfig{0, 4, 4, HitAndPinnedMode::kHitReacquire}.Validate()), std::runtime_error);
