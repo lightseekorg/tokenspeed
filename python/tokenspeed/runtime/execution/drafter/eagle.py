@@ -216,8 +216,6 @@ class Eagle(HiddenStateDrafter):
     """
 
     supports_request_token_history = True
-    # ``prepare_draft_round`` floors the accepted lengths as it reads them.
-    floors_accept_lengths = True
 
     def __init__(
         self,
@@ -313,6 +311,14 @@ class Eagle(HiddenStateDrafter):
         if self.draft_reads_token_history:
             return "Draft graph overlap does not support draft token history"
         return None
+
+    @override
+    def round_accept_lengths(
+        self, accept_lengths: torch.Tensor, decode_requests: slice
+    ) -> torch.Tensor:
+        """The accepted lengths as the round reports them: ``prepare_draft_round``
+        continues a stopped request from one accepted token as it reads them."""
+        return accept_lengths
 
     @override
     def slot_state_rows(self, slot: int) -> list[torch.Tensor]:

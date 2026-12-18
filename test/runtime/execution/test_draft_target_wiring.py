@@ -41,9 +41,6 @@ from tokenspeed.runtime.execution.drafter.dspark import DSpark  # noqa: E402
 from tokenspeed.runtime.execution.drafter.eagle import Eagle  # noqa: E402
 from tokenspeed.runtime.execution.drafter.mtp import Mtp  # noqa: E402
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode  # noqa: E402
-from tokenspeed.runtime.execution.model_executor import (  # noqa: E402
-    drafter_accept_lengths,
-)
 from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
 from tokenspeed.runtime.models.kimi_k3 import (  # noqa: E402
     KimiK3ForConditionalGeneration,
@@ -1447,12 +1444,20 @@ def test_unsupported_stream_fails_before_installing_capture(dflash_model):
 def test_the_drafter_continues_each_decode_request_from_at_least_one_token():
     """A stopped decode request (0 accepted) still hands the drafter its last
     position; prefill rows and the reported lengths are left alone."""
+    drafter = BaseDrafter(spec_num_tokens=4)
     accept_lengths = torch.tensor([0, 3, 0, 2], dtype=torch.int32)
 
-    lengths = drafter_accept_lengths(accept_lengths, slice(1, 4))
+    lengths = drafter.round_accept_lengths(accept_lengths, slice(1, 4))
 
     assert lengths.tolist() == [0, 3, 1, 2]
     assert accept_lengths.tolist() == [0, 3, 0, 2]
+    # A round without decode requests keeps every length.
+    assert drafter.round_accept_lengths(accept_lengths, slice(4, 4)).tolist() == [
+        0,
+        3,
+        0,
+        2,
+    ]
 
 
 if __name__ == "__main__":

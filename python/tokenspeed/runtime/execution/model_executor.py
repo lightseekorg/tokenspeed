@@ -412,27 +412,6 @@ def warn_past_rope_table(
         )
 
 
-def drafter_accept_lengths(
-    accept_lengths: torch.Tensor, decode_requests: slice
-) -> torch.Tensor:
-    """The accepted lengths the drafter continues from.
-
-    A stopped request keeps no token and its drafts are discarded, but the
-    drafter still indexes the last accepted position, so each decode
-    request's length is at least 1. ``accept_lengths`` is left unchanged.
-
-    Args:
-        accept_lengths: ``[bs]`` accepted tokens per request.
-        decode_requests: The decode requests' rows.
-
-    Returns:
-        A new ``[bs]`` tensor.
-    """
-    lengths = accept_lengths.clone()
-    lengths[decode_requests].clamp_(min=1)
-    return lengths
-
-
 @dataclass
 class ModelExecutorConfig:
     """
@@ -2467,11 +2446,9 @@ class ModelExecutor:
             indices = self.input_buffers.state_write_req_pool_indices_buf[: ctx.bs]
             if self.forward_step.draft_overlap is not None:
                 indices = self.forward_step.draft_overlap.snapshot(indices)
-            draft_accept_lengths = accept_lengths
-            if ctx.output_layout.num_decodes and not self.drafter.floors_accept_lengths:
-                draft_accept_lengths = drafter_accept_lengths(
-                    accept_lengths, ctx.output_layout.decode_request_slice
-                )
+            draft_accept_lengths = self.drafter.round_accept_lengths(
+                accept_lengths, ctx.output_layout.decode_request_slice
+            )
             # Publication consumes the stopped counts. Only draft indexing
             # needs a valid row when a request accepted zero tokens.
             with (

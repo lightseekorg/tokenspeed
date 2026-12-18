@@ -602,11 +602,10 @@ class TestDrafterAcceptIndexing:
 
     def test_eagle_continues_a_stopped_request_from_one_token(self):
         """Eagle takes the accepted lengths as the round reports them
-        (``floors_accept_lengths``): a stopped decode request, which accepted
+        (``round_accept_lengths``): a stopped decode request, which accepted
         nothing, still starts its round from its first row and keeps one
         input row in a mixed first step."""
         drafter = _make_eagle(spec_num_tokens=4)
-        assert drafter.floors_accept_lengths
         drafter.input_buffers = SimpleNamespace(
             shifted_prefill_ids_buf=torch.arange(10, dtype=torch.int32),
             input_lengths_buf=torch.tensor([2, 4, 4], dtype=torch.int32),
@@ -623,7 +622,7 @@ class TestDrafterAcceptIndexing:
             num_extends=1,
             forward_mode=ForwardMode.MIXED,
             base_model_output=output_tokens,
-            accept_lengths=accept_lengths,
+            accept_lengths=drafter.round_accept_lengths(accept_lengths, slice(1, 3)),
             base_out_hidden_states=torch.empty(0),
         )
 
