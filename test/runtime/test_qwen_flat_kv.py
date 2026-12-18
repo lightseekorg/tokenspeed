@@ -138,17 +138,12 @@ def qwen_gdn_config(*, full_attention_interval: int):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA KV store")
-@pytest.mark.parametrize(
-    "config_cls,architecture,kv_dtype",
-    [
-        (Qwen3Config, "Qwen3ForCausalLM", "bfloat16"),
-    ],
-)
+@pytest.mark.parametrize("kv_dtype", ["bfloat16", "mxfp8"])
 def test_qwen_mha_window_and_full_history_use_selected_layout(
-    tmp_path, config_cls, architecture, kv_dtype, flat_kv
+    tmp_path, kv_dtype, flat_kv
 ):
-    config = config_cls(
-        architectures=[architecture],
+    config = Qwen3Config(
+        architectures=["Qwen3ForCausalLM"],
         hidden_size=512,
         num_hidden_layers=3,
         num_attention_heads=4,

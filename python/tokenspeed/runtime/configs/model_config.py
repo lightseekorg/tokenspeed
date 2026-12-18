@@ -224,17 +224,17 @@ def configure_kimi_k31_attention(model_config, server_args: ServerArgs) -> None:
 
 
 def configure_dsa_attention(model_config, server_args: ServerArgs) -> None:
-    """Derive MLA latent plus DSA indexer geometry (GLM-DSA, DeepSeek-V3.2).
+    """Derive MLA latent plus DSA indexer geometry (GLM-DSA).
 
     Every attention hook takes the resolved launch so a hook can key a choice
     on it (``ModelProfile.configure_attention``); the in-tree ones plan the
     same geometry under every launch.
 
-    A GLM-MoE-DSA or DeepSeek-V3.2 target declares the padded prefill replay
-    contract: ``GlmMoeDsaAttention`` keeps every DSA operation in one eager
-    break that narrows a padded replay to its live rows. Its MTP draft
-    declares that the drafter runs its DSA layers eagerly in extend rounds
-    when the checkpoint carries the draft's top-k across MTP steps
+    A GLM-MoE-DSA target declares the padded prefill replay contract:
+    ``GlmMoeDsaAttention`` keeps every DSA operation in one eager break that
+    narrows a padded replay to its live rows. Its MTP draft declares that the
+    drafter runs its DSA layers eagerly in extend rounds when the checkpoint
+    carries the draft's top-k across MTP steps
     (``index_share_for_mtp_iteration``), which keeps Eagle from recording
     them.
     """
