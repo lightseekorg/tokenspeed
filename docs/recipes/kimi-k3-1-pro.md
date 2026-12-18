@@ -11,8 +11,10 @@ recipe says otherwise.
 
 Before you start, prepare the following resources:
 
-- Use the `moonshotai/Kimi-K3.1-Pro` target checkpoint. Both launch commands
-  also use the released `Inferact/Kimi-K3.1-Pro-DSpark` draft checkpoint.
+- Use the `moonshotai/Kimi-K3.1-Pro` target checkpoint. The launch commands
+  also use the released `Inferact/Kimi-K3.1-Pro-DSpark` draft checkpoint,
+  except the AMD DFlash2 configuration, which uses
+  `RadixArk/Kimi-K3.1-Dflash2-Preview-v2`.
 - Choose a supported hardware topology:
   - NVIDIA Blackwell (GB200 or GB300): 8 GPUs on one node, or 2 nodes with 4
     GPUs each.
@@ -161,6 +163,54 @@ The following defaults, limits, and tuning options apply to the AMD launch:
 - `--disable-kvstore` turns off the host-memory KV tier; prefix caching on
   the GPU stays on.
 - The Kimi-K3 AMD note on greedy sampling applies.
+
+### Tune AMD serving for agentic concurrency
+
+For multi-turn agentic traffic with long cached prefixes, select the
+**DSpark draft, agentic** or **DFlash2 draft, agentic** configuration in the
+builder, and then your **Agentic concurrency**. These commands follow the
+[InferenceX Kimi K3.1 Pro MI355X recipes](https://github.com/SemiAnalysisAI/InferenceX/tree/main/inferencex-e2e/benchmarks/single_node/srt-slurm-recipes/kimik3.1/tokenspeed/mi355x-fp4).
+They serve text requests (`--language-model-only`) with attention and MoE TP8
+and EP1, a 1,048,560-token context, 8192-token prefill chunks, and real
+verification: the `triton` sampler with speculative sampling and block
+verification.
+
+| Concurrency | KVP / DCP | `--max-num-seqs` | DSpark drafts | DFlash2 drafts | `--prefill-decode-interval` | `--prefill-decode-min-interval` | Other |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 1 | 1 | 1 | 7 | 7 | 0 | 0 | no prefill graphs, no host KV tier |
+| 4 | 1 | 2 | 7 | 7 | 0 | 0 | no prefill graphs, no host KV tier |
+| 8 | 8 | 8 | 7 | 5 | 64 | 0 | |
+| 16 | 8 | 8 | 5 | 5 | 80 | 8 | |
+| 24 | 8 | 12 | 5 | 5 | 64 | 24 | short prefill first |
+| 32 | 8 | 16 | 5 | 4 | 64 | 24 | short prefill first, mixed batches |
+| 48 | 8 | 48 | 5 | 5 | 80 | 4 | mixed batches |
+
+- Decode graphs are captured up to `--max-num-seqs`, and a cap below the
+  concurrency queues the extra sessions.
+- From a concurrency of 8, the host KV tier holds 128 GB per GPU
+  (`--kvstore-size 128`). `HSA_USERPTR_FOR_PAGED_MEM=0` makes `hipHostMalloc`
+  take that pinned memory from the amdgpu GTT pool instead of registering
+  pageable memory page by page, which can take longer than the distributed
+  startup timeout. The GTT pool is about half the node's memory, so keep the
+  eight GPUs' host tier below it. At a concurrency of 1 or 4, the GPU KV pool
+  already holds the sessions' prefixes, so the commands pass
+  `--disable-kvstore`.
+- With an interval of N, the scheduler runs up to N decode rounds after each
+  prefill chunk. `--prefill-decode-min-interval` keeps at least that many
+  decode rounds after every chunk, also for a prompt that has waited the full
+  interval. `--enable-short-prefill-first` admits prompts with less uncached
+  work first, and `--enable-mixed-batch` lets prefill and decode share an
+  iteration. The caps keep decode batches small and the intervals keep prefill
+  from interrupting decode; both lower TPOT at the cost of time to first
+  token.
+- The DFlash2 draft is a five-layer MLA stack served through
+  `--drafter-attention-backend mla`. Its commands use
+  `--gpu-memory-utilization 0.92`, and 0.95 at a concurrency of 1 or 4.
+
+For prefill/decode disaggregation across MI355X nodes with Mooncake KV
+transfer, see the
+[InferenceX multi-node recipe](https://github.com/SemiAnalysisAI/InferenceX/tree/main/inferencex-e2e/benchmarks/multi_node/srt-slurm-recipes/kimik3.1/tokenspeed/mi355x-fp4/agentx),
+which lists the prefill and decode server flags for each node layout.
 
 ## Review DSA and MoE behavior
 
