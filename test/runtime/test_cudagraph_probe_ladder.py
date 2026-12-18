@@ -132,7 +132,7 @@ def _prefill_graph(buckets, *, decoder_buckets=None, context_len=4096, sizes=Non
         prefill_graph_capture_batch_sizes=sizes,
         prefill_graph_ordinary_only=False,
     )
-    graph.coordinated_dp_size = 1
+    graph.dp_size = 1
     graph.reset_backend = []
     graph.dummies = []
     graph.attn_backend = SimpleNamespace(
@@ -236,12 +236,12 @@ def test_the_prefill_probe_samples_buckets_with_their_inline_variants() -> None:
     graph._capture_all_buckets(None, None, _CountingObserver())
     assert set(graph._captures) == set(graph.capture_plan["prefill"])
 
-    graph.coordinated_dp_size = 2
+    graph.dp_size = 2
     assert graph.capture_ladders(None) == {
         "prefill": CapturedLadder(buckets, list(range(WIDTH + 2)))
     }
     graph.attn_backend.admits_prefill_graph = lambda *_a: False
-    graph.coordinated_dp_size = 1
+    graph.dp_size = 1
     assert graph.capture_plan == {
         "prefill": [(b, None) for b in reversed(graph.capture_buckets)]
     }

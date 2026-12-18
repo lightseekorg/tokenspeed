@@ -4082,42 +4082,6 @@ def test_ple_table_storage_follows_checkpoint(
     assert layer.ple_embedding.lookup.ngram_embedding.weight.dtype == expected
 
 
-def test_full_replica_dp_ranks_need_the_ple_table_on_every_rank(tmp_path):
-    """Attention-DP ranks that hold every other layer whole do not keep their
-    forwards in step, which a table sharded across them would need."""
-    Qwen4ExpConfig(
-        architectures=["Qwen4ExpForCausalLM"],
-        text_config=_tiny_ple_config(ple_offload_embedding=False).to_dict(),
-    ).save_pretrained(tmp_path)
-    argv = [
-        "--model",
-        str(tmp_path),
-        "--tensor-parallel-size",
-        "1",
-        "--data-parallel-size",
-        "2",
-        "--moe-tp-size",
-        "1",
-    ]
-
-    def build(extra):
-        args = prepare_server_args([*argv, *extra])
-        assert not args.mapping.requires_forward_coordination
-        args.mapping.rank = 1
-        return ModelConfig(
-            str(tmp_path),
-            trust_remote_code=False,
-            model_override_args="{}",
-            server_args=args,
-            dtype="float32",
-        )
-
-    with pytest.raises(ValueError, match="--ple-table-layout attn_tp_sharded"):
-        build([])
-    model = build(["--ple-table-layout", "attn_tp_sharded"])
-    assert model.hf_text_config.ple_table_layout == "attn_tp_sharded"
-
-
 @pytest.mark.parametrize("layout", [None, "attn_tp_sharded", "shared", "peer_sharded"])
 def test_ple_sharding_from_server_args(tmp_path, layout):
 

@@ -271,11 +271,7 @@ EXPERT_KERNELS = {
 def _common_reasons(layer: torch.nn.Module) -> list[str]:
     """Why a layer is not a sparse MoE with a shared expert, its routed
     experts on a kernel of :data:`EXPERT_KERNELS`, without attention or
-    expert parallelism.
-
-    Expert parallelism here is experts split across ranks (MoE TP or EP).
-    Attention-DP ranks that each hold every expert whole (``--moe-tp-size 1``)
-    run the layer like a lone replica and keep the monokernel."""
+    expert parallelism."""
     reasons = []
     if not (layer.is_moe and layer.mlp.shared_expert is not None):
         reasons.append(NOT_SHARED_MOE)
@@ -283,7 +279,7 @@ def _common_reasons(layer: torch.nn.Module) -> list[str]:
         reasons.append(NOT_SUPPORTED_EXPERTS)
     if layer.mapping.attn.tp_size != 1:
         reasons.append(ATTENTION_TP)
-    if layer.mapping.moe.tp_ep_size != 1:
+    if layer.mapping.moe.world_size != 1:
         reasons.append(EXPERT_PARALLEL)
     return reasons
 

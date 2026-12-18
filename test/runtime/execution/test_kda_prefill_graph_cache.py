@@ -726,7 +726,7 @@ def test_outer_graph_replays_lengths_pages_and_states(
         prefill_graph_ordinary_only=False,
     )
     owner.disable = False
-    owner.coordinated_dp_size, owner.num_warmup, owner._pool = 1, 1, None
+    owner.dp_size, owner.num_warmup, owner._pool = 1, 1, None
     owner.capture_buckets, owner.decoder_buckets = [bucket], []
     owner._handoff_storage, owner._outputs = {}, None
     owner._captures = {}
@@ -1061,7 +1061,7 @@ def test_outer_owner_selects_matching_graph_and_refreshes_before_replay(
     }
     if not captured:
         del owner._captures[8, capture_bs]
-    owner.coordinated_dp_size = 1
+    owner.dp_size = 1
     owner.attn_backend = SimpleNamespace(
         step_counter=object() if transfer else None,
         prepare_prefill_metadata=prepare,
@@ -1156,7 +1156,7 @@ def test_replay_waits_for_the_whole_host_load_before_the_first_segment(consumers
         (8, None): (capture("ordinary"), CapturedForward(torch.ones(8, 4), None)),
         (8, 1): (capture("inline"), CapturedForward(torch.ones(8, 4), None)),
     }
-    owner.coordinated_dp_size = 1
+    owner.dp_size = 1
     owner.attn_backend = SimpleNamespace(
         step_counter=None,
         prepare_prefill_metadata=prepare,
@@ -1231,7 +1231,7 @@ def test_request_bucket_selection_reserves_dummy_scan_tokens(bs, tokens, expecte
     # KDA has no CED narrowing; the split encoder/decoder capture stays off.
     owner._narrowing = None
     owner.disable = False
-    owner.coordinated_dp_size = 1
+    owner.dp_size = 1
     owner.attn_backend = SimpleNamespace(
         step_counter=None, prefill_graph_allows_empty_slots=False
     )
@@ -1309,7 +1309,7 @@ def test_outer_capture_records_one_variant_per_configured_request_count():
         prefill_graph_ordinary_only=False,
     )
     owner.disable = False
-    owner.coordinated_dp_size = 1
+    owner.dp_size = 1
     owner.capture_buckets = [8]
     owner._captures = {}
     owner.input_buffers = SimpleNamespace(input_ids_buf=torch.ones(8))
@@ -1375,9 +1375,7 @@ def test_executor_prepares_eager_prefill_metadata_before_any_layer(
         output_layout=ForwardOutputLayout(1, 1, 1, 1),
     )
     executor = object.__new__(ModelExecutor)
-    executor.config = SimpleNamespace(
-        pp_size=1, data_parallel_size=dp_size, coordinated_dp_size=dp_size
-    )
+    executor.config = SimpleNamespace(pp_size=1, data_parallel_size=dp_size)
     executor._active_positions_override = torch.arange(7)
     executor._active_multimodal_context = None
     executor.runtime_states = SimpleNamespace(has_request_token_history=False)
@@ -1545,7 +1543,7 @@ def kimi_host_cache():
     owner._encoders = {}
     owner._decoders = {}
     owner._captured_load_tracker = None
-    owner.coordinated_dp_size = 1
+    owner.dp_size = 1
     owner.attn_backend = hybrid
     owner.token_to_kv_pool = pool
     owner.config = SimpleNamespace(

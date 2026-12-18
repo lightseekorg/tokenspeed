@@ -292,7 +292,7 @@ def test_outer_graph_replays_mamba2_lengths_pages_and_states(batch_size):
         prefill_graph_ordinary_only=False,
     )
     owner.disable = False
-    owner.coordinated_dp_size, owner.num_warmup, owner._pool = 1, 1, None
+    owner.dp_size, owner.num_warmup, owner._pool = 1, 1, None
     owner.capture_buckets, owner.decoder_buckets = [bucket], []
     owner._handoff_storage, owner._outputs = {}, None
     owner._captures = {}

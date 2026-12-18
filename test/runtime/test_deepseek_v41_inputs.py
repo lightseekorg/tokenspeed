@@ -854,7 +854,6 @@ def test_executor_input_capacity_covers_decode_capture(
         max_num_seqs=4,
         data_parallel_size=1,
         enable_memory_saver=False,
-        requires_forward_coordination=False,
         spec_algo="DSPARK" if width > 1 else None,
         spec_num_tokens=width,
         chunked_prefill_size=chunk_size,
@@ -940,7 +939,7 @@ def test_target_runner_passes_model_kwargs_not_context_tensors(buffers, mode):
     executor.input_buffers = ib
     executor.runtime_states = runtime
     executor.config = SimpleNamespace(
-        model_is_mrope=False, pp_size=1, data_parallel_size=1, coordinated_dp_size=1
+        model_is_mrope=False, pp_size=1, data_parallel_size=1
     )
     executor.attn_backend = SimpleNamespace(prepare_prefill_metadata=Mock())
     executor._active_positions_override = None
@@ -1073,7 +1072,7 @@ def test_autotune_passes_engram_views_and_resets_dummy_inputs(
     pg.attn_backend = SimpleNamespace(init_forward_metadata=init_metadata)
     pg.token_to_kv_pool = SimpleNamespace(arena=SimpleNamespace(cache_group_specs=()))
     pg.memory_saver_adapter = TorchMemorySaverAdapter.create(enable=False, device="cpu")
-    pg.coordinated_dp_size = 1
+    pg.dp_size = 1
     pg.drafter = None
     executor.token_to_kv_pool = pg.token_to_kv_pool
     executor.draft_token_to_kv_pool = None

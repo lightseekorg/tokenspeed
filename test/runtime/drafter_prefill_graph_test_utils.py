@@ -53,7 +53,6 @@ from typing import NamedTuple
 import torch
 from torch import nn
 
-from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.execution.breakable_cuda_graph import (
     break_point,
     current_valid_rows,
@@ -334,49 +333,26 @@ class ToySplitDraftModel(ToyDraftModel):
         ctx.attn_backend.cache.index_copy_(0, slots, kv)
 
 
-def lone_replica_mapping() -> Mapping:
-    """One rank holding the whole model."""
-    return Mapping(rank=0, world_size=1)
-
-
-def tensor_parallel_mapping() -> Mapping:
-    """Two ranks sharing every layer; no attention DP."""
-    return Mapping(rank=0, world_size=2)
-
-
-def pipeline_mapping() -> Mapping:
-    """Two pipeline stages of one rank each."""
-    return Mapping(rank=0, world_size=2, pp_size=2)
-
-
-def coordinated_dp_mapping() -> Mapping:
-    """Two attention-DP ranks sharing the MoE, so their forwards are kept in
-    step."""
-    return Mapping(rank=0, world_size=2, attn_tp_size=1, attn_dp_size=2)
-
-
-def full_replica_dp_mapping() -> Mapping:
-    """Two attention-DP ranks that each hold every layer whole and advance
-    independently."""
-    return Mapping(
-        rank=0,
-        world_size=2,
-        attn_tp_size=1,
-        attn_dp_size=2,
-        dense_tp_size=1,
-        moe_tp_size=1,
-        moe_ep_size=1,
-    )
-
-
 class ToyRunner:
     """The draft model runner surface the drafter uses; counts the eager
     forwards it runs (a replayed step runs none)."""
 
-    def __init__(self, model, device: str, *, mapping: Mapping) -> None:
+    def __init__(
+        self,
+        model,
+        device: str,
+        *,
+        dp_size: int = 1,
+        world_size: int = 1,
+        pp_size: int = 1,
+    ) -> None:
         self.model = model
         self.device = device
-        self.mapping = mapping
+        self.mapping = SimpleNamespace(
+            attn=SimpleNamespace(dp_size=dp_size),
+            world_size=world_size,
+            pp_size=pp_size,
+        )
         self.model_config = SimpleNamespace(requires_request_token_history=False)
         self.forward_calls = 0
 
@@ -409,7 +385,9 @@ def make_eagle(
     *,
     device: str = "cpu",
     spec_num_steps: int = STEPS,
-    mapping: Mapping,
+    dp_size: int = 1,
+    world_size: int = 1,
+    pp_size: int = 1,
     max_bs: int = MAX_BS,
     model: nn.Module | None = None,
 ) -> tuple[Eagle, ToyBackend]:
@@ -418,7 +396,9 @@ def make_eagle(
     runner = ToyRunner(
         model if model is not None else ToyDraftModel(device),
         device,
-        mapping=mapping,
+        dp_size=dp_size,
+        world_size=world_size,
+        pp_size=pp_size,
     )
     drafter = Eagle(
         spec_num_tokens=spec_num_steps + 1,

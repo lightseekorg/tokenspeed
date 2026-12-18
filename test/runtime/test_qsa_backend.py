@@ -1585,7 +1585,6 @@ def _check_qsa_dual_graph_runner(monkeypatch, *, enable_memory_saver: bool) -> N
 
     config = ModelExecutorConfig(
         max_req_pool_size=96,
-        requires_forward_coordination=False,
         output_length=4,
         enforce_eager=False,
         prefix_granularity=256,

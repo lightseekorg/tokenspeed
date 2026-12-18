@@ -83,7 +83,7 @@ def _graph(
         prefill_graph_capture_batch_sizes=sizes,
         prefill_graph_ordinary_only=ordinary_only,
     )
-    graph.coordinated_dp_size = dp_size
+    graph.dp_size = dp_size
     graph.commands = []
 
     def prepare(bucket, bs, _mode, *, capture):

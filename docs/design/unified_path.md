@@ -20,14 +20,6 @@ path nothing exercised routinely.
 
 ## Invariants
 
-Attention-DP ranks agree their graph shapes and replay decisions only when a
-forward spans them (`Mapping.requires_forward_coordination`). Then some layer
-is split across the ranks, and the scheduler gathers their counts each round.
-Ranks that each hold the whole model exchange nothing in a forward. Each of
-them selects, captures and replays its decode, prefill and drafter graphs
-from its own batch, as without attention DP. Every rule below that names
-attention DP applies only to ranks kept in step.
-
 For models with reduce-scattered MoE input, the scheduler already supplies the
 live token count for every attention DP group. Before decode graph replay the
 runner intersects each fixed TP shard with its group's live prefix and copies
