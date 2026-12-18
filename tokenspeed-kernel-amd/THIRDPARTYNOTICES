@@ -42,6 +42,11 @@ commit ae0bae8954110b12655e3232f68262dd63cd694e.
 Source:
 https://github.com/ROCm/aiter/blob/ae0bae8954110b12655e3232f68262dd63cd694e/aiter/ops/triton/gluon/mla_gluon.py
 
+The GFX950 DeepSeek V4.1 FP8-dot prefill attention is adapted from ROCm/AITER
+commit a0c4b69c146d94e393984bbe553b704e8c89a5e4 (v0.1.29).
+Source:
+https://github.com/ROCm/aiter/blob/a0c4b69c146d94e393984bbe553b704e8c89a5e4/aiter/ops/triton/_gluon_kernels/gfx950/attention/sparse_mla_fp8.py
+
 The GFX1250 MLA decode and cached-extend kernels are adapted from ROCm/AITER commit
 4a1cc773f34cbfc74387259e51262556ee38edd0.
 Source:

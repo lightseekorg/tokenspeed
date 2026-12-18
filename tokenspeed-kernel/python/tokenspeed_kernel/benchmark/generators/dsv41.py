@@ -485,6 +485,7 @@ def _prefill_requests_case(
     platform: PlatformInfo,
     config: _DSV41Config,
     ratio: int,
+    kv_dtype: str,
 ) -> PreparedBenchmark:
     """``prepare_dsv41_dense_prefill`` for a served batch of ``requests``."""
     requests = parse_prefill_requests(request.parameters["requests"])
@@ -493,7 +494,7 @@ def _prefill_requests_case(
         request,
         platform,
         "dsv41_dense_prefill",
-        {"q": torch.bfloat16, "kv": torch.bfloat16},
+        {"q": torch.bfloat16, "kv": _KV_DTYPES[kv_dtype]},
         {
             "num_q_heads": config.local_heads,
             "head_dim": _HEAD_DIM,
@@ -512,16 +513,28 @@ def _prefill_requests_case(
     generator = _generator(request.seed)
     tokens = layout["indices"].shape[0]
     rows = layout["workspace_rows"]
+    first_swa = layout["workspace_history_rows"]
     q = _randn((tokens, config.local_heads, _HEAD_DIM), generator=generator)
     kv = _randn((rows, 1, _HEAD_DIM), generator=generator)
     attn_sink = _randn((config.local_heads,), generator=generator, dtype=torch.float32)
     indices = layout["indices"]
     lens = torch.full((tokens,), width, dtype=torch.int32, device="cuda")
     out = torch.empty_like(q)
+    cast = None
+    if kv_dtype == "fp8":
+        # The backend writes each layer's SWA keys in BF16 and casts them into
+        # the E4M3 workspace before the attention: timed with the call.
+        swa_bf16 = kv[first_swa:].clone()
+        kv = kv.to(torch.float8_e4m3fn)
+
+        def cast() -> None:
+            kv[first_swa:].copy_(swa_bf16.clamp(-448.0, 448.0))
 
     from tokenspeed_kernel.ops.attention.dsv41 import dense_prefill
 
     def invoke() -> object:
+        if cast is not None:
+            cast()
         return dense_prefill(
             q=q,
             kv=kv,
@@ -544,6 +557,7 @@ def _prefill_requests_case(
             "tokens": tokens,
             "compress_ratio": ratio,
             "selected_width": width,
+            "kv_dtype": kv_dtype,
             "selection": selection,
             "workspace_rows": rows,
         },
@@ -622,16 +636,23 @@ def prepare_dsv41_dense_prefill(
 
     ``requests`` (``"PREFIX:TOKENS,..."``) instead times a served batch of
     several requests in the backend's workspace order
-    (``prefill_batch_layout``).
+    (``prefill_batch_layout``). ``kv_dtype: fp8`` (with ``requests``) times the
+    E4M3 workspace: the call also casts the SWA keys into it, as the backend
+    does each layer.
     """
 
     config = _resolve_config(request)
     parameters = request.parameters
+    kv_dtype = _implemented_value(
+        "kv_dtype", parameters.get("kv_dtype", "bf16"), _KV_DTYPES
+    )
     if "requests" in parameters:
         ratio = _implemented_value(
             "compress_ratio", parameters["compress_ratio"], _IMPLEMENTED_COMPRESS_RATIOS
         )
-        return _prefill_requests_case(request, platform, config, ratio)
+        return _prefill_requests_case(request, platform, config, ratio, kv_dtype)
+    if kv_dtype != "bf16":
+        raise _invalid("DSV4.1 kv_dtype fp8 needs requests")
     prefix_tokens = _nonnegative(parameters, "prefix_tokens")
     tokens = _positive(parameters, "tokens")
     ratio = _implemented_value(

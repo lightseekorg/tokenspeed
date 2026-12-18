@@ -50,6 +50,9 @@ if current_platform().is_amd:
         dense_prefill as gfx950_dense_prefill,
     )
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import (
+        launch_gluon_dsv41_dense_prefill_fp8_gfx950 as _dsv41_dense_prefill_fp8_gfx950,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import (
         launch_gluon_dsv41_dense_prefill_gfx950 as _dsv41_dense_prefill_gfx950,
     )
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import (
@@ -117,6 +120,37 @@ if current_platform().is_amd:
     )
     def gluon_dsv41_dense_prefill_gfx950(*args, **kwargs):
         return _dsv41_dense_prefill_gfx950(*args, **kwargs)
+
+    @register_kernel(
+        "attention",
+        "dsv41_dense_prefill",
+        name="gluon_dsv41_dense_prefill_fp8_gfx950",
+        solution="gluon",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(9, 5),
+            max_arch_version=ArchVersion(9, 5),
+            vendors=frozenset({"amd"}),
+        ),
+        signatures=frozenset(
+            {
+                format_signature(
+                    q=dense_tensor_format(torch.bfloat16),
+                    kv=dense_tensor_format(torch.float8_e4m3fn),
+                )
+            }
+        ),
+        priority=Priority.SPECIALIZED,
+        traits={
+            "head_dim": frozenset({512}),
+            "num_q_heads": frozenset({64, 128}),
+            "cache_layout": frozenset({"dense_workspace"}),
+            "metadata_dtypes": frozenset({torch.int32}),
+            "sinks": frozenset({True}),
+            "return_lse": frozenset({False}),
+        },
+    )
+    def gluon_dsv41_dense_prefill_fp8_gfx950(*args, **kwargs):
+        return _dsv41_dense_prefill_fp8_gfx950(*args, **kwargs)
 
     @register_kernel(
         "attention",

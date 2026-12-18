@@ -137,7 +137,7 @@ def test_dep8_prefill_suite_loads_served_steps() -> None:
         / "amd"
         / "gfx950-dsv41-dep8-prefill.json"
     )
-    assert len(suite.cases) == 27
+    assert len(suite.cases) == 42
     for case in suite.cases:
         pairs = dsv41_generator.parse_prefill_requests(
             case.request.parameters["requests"]
@@ -146,6 +146,15 @@ def test_dep8_prefill_suite_loads_served_steps() -> None:
         step = case.id.split("/")[1].split("-")[0]
         assert tokens == {"s2k": 2048, "s8k": 8192, "s32k": 32768}[step]
         assert all(t <= 8192 for _, t in pairs)
+
+
+def test_dsv41_dense_prefill_fp8_needs_requests() -> None:
+    request = _request(
+        "dsv41_dense_prefill",
+        {"prefix_tokens": 0, "tokens": 8, "compress_ratio": 2, "kv_dtype": "fp8"},
+    )
+    with pytest.raises(BenchmarkCaseError, match="kv_dtype fp8 needs requests"):
+        dsv41_generator.prepare_dsv41_dense_prefill(request, None)
 
 
 @pytest.mark.parametrize(
