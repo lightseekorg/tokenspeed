@@ -3490,3 +3490,161 @@ def _check_cublaslt_projection_on_cuda():
 def test_tuned_projection_survives_repeated_memory_release(monkeypatch):
     monkeypatch.setenv("TOKENSPEED_CUBLASLT_TUNED", "1")
     _run_with_cuda_memory_saver(_check_cublaslt_projection_on_cuda)
+
+
+def _check_kimi_throwaway_format_on_cuda(index_format):
+    import os
+
+    from tokenspeed_kernel.ops.attention.dsa import (
+        current_dsa_prefill_workspaces,
+        dsa_prefill_topk,
+        dsa_prefill_workspaces,
+    )
+    from tokenspeed_kernel.ops.tuning import kernel_warmup, set_autotune_max_num_tokens
+
+    from tokenspeed.runtime.execution.workspace import WorkspacePool
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+
+    global_server_args_dict["enable_memory_saver"] = True
+    pool = WorkspacePool("cuda", initial_nbytes=256 << 20)
+    pool.freeze()
+    scratch = (pool, torch.cuda.current_stream())
+    saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    mxfp4 = index_format == "mxfp4"
+    width = 64 if mxfp4 else 128
+    for rows, keys in (
+        (128, 4096),
+        (257, 8192),
+        (1024, 131072),
+        (1024, 262144),
+        (1024, 524288),
+        (16384, 131072),
+        (24576, 1048576),
+    ):
+        with saver.named_region("runtime_states"):
+            q = torch.zeros(
+                (rows, 32, width),
+                dtype=torch.uint8 if mxfp4 else torch.bfloat16,
+                device="cuda",
+            )
+            qs = (
+                torch.full((rows, 32), 0x7F7F7F7F, dtype=torch.int32, device="cuda")
+                if mxfp4
+                else None
+            )
+            weights = torch.ones((rows, 32), device="cuda")
+            slots = torch.arange(keys, dtype=torch.int64, device="cuda")
+            plane = torch.zeros(
+                (keys // 64, 64 * (width + 4)), dtype=torch.uint8, device="cuda"
+            )
+            plane[:, 64 * width :].fill_(127)
+            starts = torch.arange(rows, dtype=torch.int32, device="cuda")
+            ends = starts + 2048
+            out = torch.empty((rows, 2048), dtype=torch.int32, device="cuda")
+            lens = torch.empty_like(starts)
+
+        def score(count):
+            dsa_prefill_topk(
+                q[:count],
+                weights[:count],
+                slots,
+                starts[:count],
+                ends[:count],
+                topk=2048,
+                logits_dtype=torch.bfloat16 if mxfp4 else torch.float32,
+                q_scales=None if qs is None else qs[:count],
+                index_k_format=index_format,
+                softmax_scale=1.0,
+                batch_invariant=False,
+                index_k_cache=plane.view(-1, width + 4),
+                page_size=64,
+                solution="flashinfer_throwaway",
+                slot_order="selection",
+                override=(
+                    "flashinfer_throwaway_dsa_prefill_topk_mxfp4"
+                    if mxfp4
+                    else "flashinfer_throwaway_dsa_prefill_topk"
+                ),
+                out=out[:count],
+                lens_out=lens[:count],
+            )
+
+        expected = torch.arange(2048, dtype=torch.int32).expand(rows, -1)
+        set_autotune_max_num_tokens(rows)
+        # Grow from the warmed small tile into the long-context arena at runtime.
+        with kernel_warmup(enabled=rows <= 257):
+            with dsa_prefill_workspaces(enabled=True, scratch=scratch):
+                if rows == 257:
+                    score(127)
+                score(rows)
+                pool.allocate(((1 << 20,), torch.int32))[0].fill_(17)
+                score(rows)
+                stream = torch.cuda.current_stream()
+                owner = current_dsa_prefill_workspaces()[(q.device, stream.cuda_stream)]
+                assert (owner.padding is None) == (rows != 257)
+                assert owner.candidate_workspace.pool is pool
+                assert (
+                    owner.plan._candidate_arena.data_ptr()
+                    == owner.candidate_workspace.pointer
+                )
+                use_prims = (
+                    os.environ.get("TOKENSPEED_THROWAWAY_PRIMSTS") == "1"
+                    and rows >= 1024
+                    and (
+                        keys == 131072 or keys > 262144
+                        if mxfp4
+                        else 65536 <= keys <= 262144
+                    )
+                )
+                assert owner.plan.resolved_backend == (
+                    "primsts" if use_prims else "cutedsl"
+                )
+                del owner
+        saved = [(t, t.data_ptr(), t.cpu()) for t in (q, weights, plane, out, lens)]
+        if qs is not None:
+            saved.append((qs, qs.data_ptr(), qs.cpu()))
+        for _ in range(2):
+            _assert_sleep_cycle_zero_ordinary_bytes(saver, saved)
+            out.fill_(-2)
+            torch.cuda.reset_peak_memory_stats()
+            before = torch.cuda.memory_allocated()
+            with dsa_prefill_workspaces(enabled=True, scratch=scratch):
+                if rows == 257:
+                    score(127)
+                score(rows)
+                pool.allocate(((1 << 20,), torch.int32))[0].fill_(17)
+                score(rows)
+            if rows >= 16384:
+                # With a 512 MiB logits budget the last two dense
+                # chunks overlap. Even the smaller of our two cases
+                # holds at least 1,016 MiB of logits during that call.
+                peak = torch.cuda.max_memory_allocated() - before
+                assert peak <= 1016 << 20
+            torch.testing.assert_close(
+                out.cpu().sort(1).values, expected, rtol=0, atol=0
+            )
+            assert (lens.cpu() == 2048).all()
+
+
+def _check_kimi_throwaway_prefill_on_cuda():
+    _check_kimi_throwaway_format_on_cuda("fp8_scaled")
+
+
+def _check_kimi_mxfp4_throwaway_prefill_on_cuda():
+    _check_kimi_throwaway_format_on_cuda("mxfp4")
+
+
+@pytest.mark.parametrize(
+    "check",
+    [
+        _check_kimi_throwaway_prefill_on_cuda,
+        _check_kimi_mxfp4_throwaway_prefill_on_cuda,
+    ],
+)
+def test_kimi_throwaway_prefill_survives_sleep_and_growth(check):
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in {
+        (10, 0),
+        (10, 3),
+    }:
+        pytest.skip("requires Blackwell selective MQA and CUDA VMM")
+    _run_with_cuda_memory_saver(check, timeout=300)
