@@ -488,8 +488,20 @@ if platform.is_nvidia:
             False,
         )
 
-    def _w4a8_use_fused_finalize(device: torch.device, num_tokens: int) -> bool:
-        """Use non-fused deterministic finalize above 1024 tokens on SM103."""
+    def _w4a8_use_fused_finalize(
+        device: torch.device, num_tokens: int, *, allow_fused: bool
+    ) -> bool:
+        """Whether GEMM2 reduces routes with atomics (fused finalize).
+
+        The fused finalize adds each route into its token row with floating-point
+        atomics, so the sum order, and the output bits, vary run to run.
+        ``allow_fused=False`` (``plan["cutlass_fused_finalize"]``, off under
+        ``--numerics rl-bitwise``) always takes the deterministic two-stage
+        finalize. Otherwise SM103 still takes it above 1024 tokens, to avoid
+        atomic contention.
+        """
+        if not allow_fused:
+            return False
         device_index = (
             torch.cuda.current_device() if device.index is None else device.index
         )
@@ -658,11 +670,13 @@ if platform.is_nvidia:
         """Routed non-gated MXFP4 x MXFP8 ClampedRelu2 experts on FlashInfer CuTe DSL.
 
         Quantizes BF16 latent inputs to MXFP8 (E4M3 + linear E8M0 per 32), selects a
-        swap-AB Blackwell tactic by token count, and switches to the non-fused
-        deterministic finalize above 1024 tokens on SM103.
+        swap-AB Blackwell tactic by token count, and takes the non-fused
+        deterministic finalize when ``plan["cutlass_fused_finalize"]`` is False
+        or above 1024 tokens on SM103.
 
         Args:
-            plan: Selected MoE plan.
+            plan: Selected MoE plan. ``plan["cutlass_fused_finalize"]`` False
+                forbids the atomic (run-to-run nondeterministic) finalize.
             x: Contiguous BF16 ``[tokens, hidden]`` latent activations.
             w: Expert module prepared by
                 :func:`flashinfer_cutedsl_mxfp4_clamped_relu2_moe_weights`.
@@ -683,7 +697,7 @@ if platform.is_nvidia:
         from flashinfer.tllm_enums import ActivationType
         from tokenspeed_kernel.ops.quantization.flashinfer import mxfp8_quantize
 
-        del plan, router_logits, num_tokens_global, max_num_tokens_per_gpu
+        del router_logits, num_tokens_global, max_num_tokens_per_gpu
         if topk_weights is None or topk_ids is None:
             raise ValueError("precomputed_topk plan requires topk_weights and topk_ids")
         if not do_finalize:
@@ -725,7 +739,9 @@ if platform.is_nvidia:
         tactic = _w4a8_clamped_relu2_tactic(
             num_tokens, num_experts, top_k, hidden, intermediate
         )
-        use_fused_finalize = _w4a8_use_fused_finalize(x.device, num_tokens)
+        use_fused_finalize = _w4a8_use_fused_finalize(
+            x.device, num_tokens, allow_fused=plan["cutlass_fused_finalize"]
+        )
 
         return cute_dsl_fused_moe(
             x_fp8,
@@ -793,7 +809,9 @@ if platform.is_nvidia:
                 _w4a8_clamped_relu2_tactic(
                     num_tokens, num_experts, top_k, hidden, intermediate
                 ),
-                _w4a8_use_fused_finalize(device, num_tokens),
+                _w4a8_use_fused_finalize(
+                    device, num_tokens, allow_fused=plan["cutlass_fused_finalize"]
+                ),
             )
             if key in seen:
                 continue

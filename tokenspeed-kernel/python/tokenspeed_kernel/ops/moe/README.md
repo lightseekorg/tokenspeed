@@ -1561,9 +1561,10 @@ bias space for Nano).
   `convert_sf_to_mma_layout(..., sf_vec_size=32)`, and stores all persistent
   tensors (`cutedsl_w*_alpha`, `cutedsl_clamped_relu2_limit`) as parameters so
   they live in the memory-saver `weights` region. Tactics are bucketed by mean
-  routes per expert (`tile_size` 16/32/64/128), and SM103 switches from the
-  atomic fused finalize to the deterministic non-fused finalize above 1024
-  tokens. `_tokenspeed_warmup` compiles every reachable `(tactic,
+  routes per expert (`tile_size` 16/32/64/128). The atomic fused finalize
+  is not run-to-run reproducible; `plan["cutlass_fused_finalize"] = False`
+  always takes the deterministic non-fused finalize, and SM103 takes it above
+  1024 tokens regardless. `_tokenspeed_warmup` compiles every reachable `(tactic,
   use_fused_finalize)` combination up to `max_num_tokens`.
 - On SM90, AMD, and as a GPU reference (`solution="triton"`,
   `Priority.PORTABLE`), `triton_mxfp4_clamped_relu2_moe_apply` extends
