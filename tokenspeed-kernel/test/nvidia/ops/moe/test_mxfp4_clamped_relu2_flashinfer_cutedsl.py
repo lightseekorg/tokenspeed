@@ -552,8 +552,9 @@ def test_token_counts_across_1024_boundary_determinism_and_no_recompile() -> Non
 
     device = torch.device("cuda")
     if torch.cuda.get_device_capability(device) == (10, 3):
-        assert _w4a8_use_fused_finalize(device, 1024) is True
-        assert _w4a8_use_fused_finalize(device, 1025) is False
+        assert _w4a8_use_fused_finalize(device, 1024, allow_fused=True) is True
+        assert _w4a8_use_fused_finalize(device, 1025, allow_fused=True) is False
+    assert _w4a8_use_fused_finalize(device, 1, allow_fused=False) is False
 
     # Verify tactic progression across buckets.
     assert _w4a8_clamped_relu2_tactic(1, 512, 10, 768, 4096)[0] == 16
@@ -633,6 +634,54 @@ def test_token_counts_across_1024_boundary_determinism_and_no_recompile() -> Non
             routing_staged=False,
         )
         assert torch.equal(out_a, out_b)
+
+
+def test_finalize_without_atomics_is_run_to_run_bitwise() -> None:
+    """With the fused finalize forbidden, small batches repeat bit for bit.
+
+    The fused finalize adds routes into token rows with atomics, so repeated
+    identical calls may differ in the last bits; the plan switch that
+    --numerics rl-bitwise turns off must remove that at every token count.
+    """
+    num_experts, hidden, intermediate, top_k = 64, 768, 512, 10
+    raw = _make_non_gated_mxfp4_weights(num_experts, hidden, intermediate, seed=808)
+    bank = _ExpertBank(raw, num_experts=num_experts, top_k=top_k, ep_rank=0, ep_size=1)
+    plan = _make_plan(hidden=hidden, ispp=intermediate, ep_size=1)
+    plan["cutlass_fused_finalize"] = False
+    moe_process_weights(plan, bank)
+    moe_warmup(plan, bank, max_num_tokens=64)
+
+    gen = torch.Generator(device="cuda").manual_seed(909)
+    tokens = 37
+    x = torch.randn(tokens, hidden, device="cuda", dtype=torch.bfloat16, generator=gen)
+    logits = torch.randn(
+        tokens, num_experts, device="cuda", dtype=torch.float32, generator=gen
+    )
+    bias = torch.randn(num_experts, device="cuda", dtype=torch.float32, generator=gen)
+    weights, ids = moe_topk(
+        logits,
+        top_k,
+        score_function="sigmoid",
+        selection_method="topk",
+        renormalize=True,
+        routed_scaling_factor=ROUTED_SCALE,
+        correction_bias=bias,
+        bias_space="logit",
+    )
+    outs = [
+        moe_apply(
+            plan,
+            x,
+            bank,
+            None,
+            topk_weights=weights,
+            topk_ids=ids,
+            routing_staged=False,
+        )
+        for _ in range(20)
+    ]
+    for out in outs[1:]:
+        assert torch.equal(out, outs[0])
 
 
 def test_masked_slots_produce_zero_contribution() -> None:
