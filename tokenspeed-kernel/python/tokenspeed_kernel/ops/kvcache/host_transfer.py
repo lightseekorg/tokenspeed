@@ -1968,36 +1968,47 @@ def _validate_ranges(
             raise IndexError("cache transfer range lies outside Host buffer")
 
 
-def _coalesce_dma_ranges(
+def _range_columns_from_tuples(
     ranges: Sequence[tuple[int, int, int, int]],
-) -> list[tuple[int, int, int, int]]:
-    """Merge consecutive DMA ranges that are contiguous in both Device and Host."""
-    if len(ranges) <= 1:
-        return list(ranges)
-    coalesced: list[tuple[int, int, int, int]] = []
-    cur_buf, cur_dev, cur_host, cur_len = ranges[0]
-    for buf_idx, dev_off, host_off, num_bytes in ranges[1:]:
-        if (
-            buf_idx == cur_buf
-            and dev_off == cur_dev + cur_len
-            and host_off == cur_host + cur_len
-        ):
-            cur_len += num_bytes
-        else:
-            coalesced.append((cur_buf, cur_dev, cur_host, cur_len))
-            cur_buf, cur_dev, cur_host, cur_len = (
-                buf_idx,
-                dev_off,
-                host_off,
-                num_bytes,
-            )
-    coalesced.append((cur_buf, cur_dev, cur_host, cur_len))
-    return coalesced
+) -> _BlockRangeColumns:
+    """Convert raw ``(buf_idx, dev_off, host_off, num_bytes)`` tuples to columns."""
+    if not ranges:
+        return _EMPTY_BLOCK_RANGE_COLUMNS
+    buf_ids = np.array([r[0] for r in ranges], dtype=np.int64)
+    dev_offsets = np.array([r[1] for r in ranges], dtype=np.uint64)
+    host_offsets = np.array([r[2] for r in ranges], dtype=np.uint64)
+    sizes = np.array([r[3] for r in ranges], dtype=np.uint64)
+    first_buf = int(buf_ids[0])
+    single_buf_idx = (
+        first_buf
+        if buf_ids.size == 1
+        or (int(buf_ids.min()) == first_buf and int(buf_ids.max()) == first_buf)
+        else None
+    )
+    max_dev_end_map: dict[int, int] = {}
+    max_host_end = 0
+    for buf_idx, dev_off, host_off, num_bytes in ranges:
+        dev_end = dev_off + num_bytes
+        prev = max_dev_end_map.get(buf_idx)
+        if prev is None or dev_end > prev:
+            max_dev_end_map[buf_idx] = dev_end
+        host_end = host_off + num_bytes
+        if host_end > max_host_end:
+            max_host_end = host_end
+    return _BlockRangeColumns(
+        buf_ids=buf_ids,
+        dev_offsets=dev_offsets,
+        host_offsets=host_offsets,
+        sizes=sizes,
+        max_dev_end_by_buf=tuple(sorted(max_dev_end_map.items())),
+        max_host_end=max_host_end,
+        single_buf_idx=single_buf_idx,
+    )
 
 
 def _coalesce_range_columns(
     ranges: _BlockRangeColumns,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+) -> _BlockRangeColumns:
     """Merge consecutive columnar ranges contiguous in both Device and Host."""
     buf_ids = ranges.buf_ids
     dev_offsets = ranges.dev_offsets
@@ -2005,7 +2016,7 @@ def _coalesce_range_columns(
     sizes = ranges.sizes
     n = sizes.size
     if n <= 1:
-        return buf_ids, dev_offsets, host_offsets, sizes
+        return ranges
     is_start = np.empty(n, dtype=np.bool_)
     is_start[0] = True
     breaks = ((dev_offsets[:-1] + sizes[:-1]) != dev_offsets[1:]) | (
@@ -2016,12 +2027,13 @@ def _coalesce_range_columns(
     is_start[1:] = breaks
     run_starts = np.flatnonzero(is_start)
     if run_starts.size == n:
-        return buf_ids, dev_offsets, host_offsets, sizes
-    return (
-        np.ascontiguousarray(buf_ids[run_starts]),
-        np.ascontiguousarray(dev_offsets[run_starts]),
-        np.ascontiguousarray(host_offsets[run_starts]),
-        np.ascontiguousarray(np.add.reduceat(sizes, run_starts)),
+        return ranges
+    return replace(
+        ranges,
+        buf_ids=np.ascontiguousarray(buf_ids[run_starts]),
+        dev_offsets=np.ascontiguousarray(dev_offsets[run_starts]),
+        host_offsets=np.ascontiguousarray(host_offsets[run_starts]),
+        sizes=np.ascontiguousarray(np.add.reduceat(sizes, run_starts)),
     )
 
 
@@ -2048,105 +2060,49 @@ def _transfer_dma(
 ) -> None:
     if not ranges:
         return
-    is_npu = bool(device_buffers) and device_buffers[0].device.type == "npu"
-    if isinstance(ranges, _BlockRangeColumns):
-        buf_ids, dev_offsets, host_offsets, sizes = _coalesce_range_columns(ranges)
-        if is_npu:
-            if not host_buffer.is_pinned():
-                raise ValueError(
-                    "host_buffer must be pinned CPU memory for NPU ACL memcpy"
-                )
-            ascend_memcpy_batch_async = _get_ascend_memcpy_batch_async()
-            host_base = np.uint64(int(host_buffer.data_ptr()))
-            if ranges.single_buf_idx is not None:
-                dev_addrs = dev_offsets + np.uint64(
-                    int(device_buffers[ranges.single_buf_idx].data_ptr())
-                )
-            else:
-                dev_bases_arr = np.array(
-                    [int(buffer.data_ptr()) for buffer in device_buffers],
-                    dtype=np.uint64,
-                )
-                dev_addrs = dev_bases_arr[buf_ids] + dev_offsets
-            host_addrs = host_offsets + host_base
-            if direction == "d2h":
-                dst_addrs, src_addrs = host_addrs, dev_addrs
-            else:
-                dst_addrs, src_addrs = dev_addrs, host_addrs
-            device_id, stream_ptr = _ascend_stream_and_device(
-                device_buffers[0].device, stream
+    columns = (
+        ranges
+        if isinstance(ranges, _BlockRangeColumns)
+        else _range_columns_from_tuples(ranges)
+    )
+    coalesced = _coalesce_range_columns(columns)
+    if device_buffers and device_buffers[0].device.type == "npu":
+        if not host_buffer.is_pinned():
+            raise ValueError("host_buffer must be pinned CPU memory for NPU ACL memcpy")
+        ascend_memcpy_batch_async = _get_ascend_memcpy_batch_async()
+        host_base = np.uint64(int(host_buffer.data_ptr()))
+        if coalesced.single_buf_idx is not None:
+            dev_addrs = coalesced.dev_offsets + np.uint64(
+                int(device_buffers[coalesced.single_buf_idx].data_ptr())
             )
-            ascend_memcpy_batch_async(
-                dst_addrs=dst_addrs,
-                src_addrs=src_addrs,
-                sizes=sizes,
-                direction=direction,
-                device_id=device_id,
-                stream_ptr=stream_ptr,
+        else:
+            dev_bases_arr = np.array(
+                [int(buffer.data_ptr()) for buffer in device_buffers],
+                dtype=np.uint64,
             )
-            return
-        merged_iter = zip(
-            buf_ids.tolist(),
-            dev_offsets.tolist(),
-            host_offsets.tolist(),
-            sizes.tolist(),
-            strict=True,
+            dev_addrs = dev_bases_arr[coalesced.buf_ids] + coalesced.dev_offsets
+        host_addrs = coalesced.host_offsets + host_base
+        if direction == "d2h":
+            dst_addrs, src_addrs = host_addrs, dev_addrs
+        else:
+            dst_addrs, src_addrs = dev_addrs, host_addrs
+        device_id, stream_ptr = _ascend_stream_and_device(
+            device_buffers[0].device, stream
         )
-    else:
-        merged_ranges = _coalesce_dma_ranges(ranges)
-        if is_npu:
-            if not host_buffer.is_pinned():
-                raise ValueError(
-                    "host_buffer must be pinned CPU memory for NPU ACL memcpy"
-                )
-            ascend_memcpy_batch_async = _get_ascend_memcpy_batch_async()
-            device_bases = tuple(int(buffer.data_ptr()) for buffer in device_buffers)
-            host_base = int(host_buffer.data_ptr())
-            if direction == "d2h":
-                dst_addrs = np.array(
-                    [host_base + host_offset for _, _, host_offset, _ in merged_ranges],
-                    dtype=np.uint64,
-                )
-                src_addrs = np.array(
-                    [
-                        device_bases[buf_idx] + dev_offset
-                        for buf_idx, dev_offset, _, _ in merged_ranges
-                    ],
-                    dtype=np.uint64,
-                )
-            else:
-                dst_addrs = np.array(
-                    [
-                        device_bases[buf_idx] + dev_offset
-                        for buf_idx, dev_offset, _, _ in merged_ranges
-                    ],
-                    dtype=np.uint64,
-                )
-                src_addrs = np.array(
-                    [host_base + host_offset for _, _, host_offset, _ in merged_ranges],
-                    dtype=np.uint64,
-                )
-            sizes_u64 = np.array(
-                [num_bytes for _, _, _, num_bytes in merged_ranges], dtype=np.uint64
-            )
-            device_id, stream_ptr = _ascend_stream_and_device(
-                device_buffers[0].device, stream
-            )
-            ascend_memcpy_batch_async(
-                dst_addrs=dst_addrs,
-                src_addrs=src_addrs,
-                sizes=sizes_u64,
-                direction=direction,
-                device_id=device_id,
-                stream_ptr=stream_ptr,
-            )
-            return
-        merged_iter = merged_ranges
+        ascend_memcpy_batch_async(
+            dst_addrs=dst_addrs,
+            src_addrs=src_addrs,
+            sizes=coalesced.sizes,
+            direction=direction,
+            device_id=device_id,
+            stream_ptr=stream_ptr,
+        )
+        return
 
     byte_buffers = tuple(
         buffer.view(torch.uint8).reshape(-1) for buffer in device_buffers
     )
-    for device_buffer_index, device_offset, host_offset, num_bytes in merged_iter:
+    for device_buffer_index, device_offset, host_offset, num_bytes in coalesced:
         device_slice = byte_buffers[device_buffer_index][
             device_offset : device_offset + num_bytes
         ]

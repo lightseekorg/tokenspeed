@@ -2012,7 +2012,7 @@ def test_staged_dma_vectorized_multi_span_coalescing_and_u64_batch(monkeypatch):
     assert observed == [("d2h", [16, 32, 16], 0, 99)]
 
 
-def test_coalesce_dma_ranges_merges_only_contiguous_same_buffer_runs():
+def test_coalesce_range_columns_merges_only_contiguous_same_buffer_runs():
     module = _load_host_transfer_contract_module()
     ranges = (
         (0, 0, 100, 16),
@@ -2021,12 +2021,17 @@ def test_coalesce_dma_ranges_merges_only_contiguous_same_buffer_runs():
         (1, 64, 216, 16),  # different buffer -> separate
         (1, 80, 232, 8),  # merges with previous -> (1, 64, 216, 24)
     )
-    assert module._coalesce_dma_ranges(ranges) == [
+    coalesced = module._coalesce_range_columns(
+        module._range_columns_from_tuples(ranges)
+    )
+    assert isinstance(coalesced, module._BlockRangeColumns)
+    assert list(coalesced) == [
         (0, 0, 100, 48),
         (0, 48, 200, 16),
         (1, 64, 216, 24),
     ]
-    assert module._coalesce_dma_ranges(()) == []
+    empty = module._coalesce_range_columns(module._range_columns_from_tuples(()))
+    assert list(empty) == []
 
 
 def test_dma_columnar_path_guards_distinct_buffers_and_device_sizes(monkeypatch):
@@ -2035,17 +2040,18 @@ def test_dma_columnar_path_guards_distinct_buffers_and_device_sizes(monkeypatch)
     from tokenspeed_kernel.thirdparty.ascend import memcpy
 
     module = _load_host_transfer_contract_module()
-    # Two slices from one backing tensor whose block-1 windows abut in VA:
-    # buf0 = backing[0:128], buf1 = backing[64:192] so
-    # buf0[64:128] ends at backing+128 and buf1[64:128] starts at backing+128.
+    # Two distinct buffers whose block-1 windows abut in BOTH buffer-relative
+    # offsets ([64, 128) then [128, 192)) AND virtual addresses, with contiguous
+    # host offsets ([0, 64) then [64, 128)), so buf_ids[0] != buf_ids[1] is the
+    # sole coalescing break.
     backing = torch.arange(192, dtype=torch.int64).remainder(251).to(torch.uint8)
     buf0 = backing[0:128]
-    buf1 = backing[64:192]
-    assert buf0.data_ptr() + 128 == buf1.data_ptr() + 64
+    buf1 = backing[0:192]
+    assert buf0.data_ptr() + 128 == buf1.data_ptr() + 128
     geometry = module.build_host_transfer_geometry(
         rows=(
             (0, 0, 0, 64, 128, 0, 1, 64),
-            (0, 1, 0, 64, 128, 64, 1, 64),
+            (0, 1, 64, 64, 128, 64, 1, 64),
         ),
         layer_slices=((0, 2),),
         group_packing=(1,),
@@ -2089,7 +2095,7 @@ def test_dma_columnar_path_guards_distinct_buffers_and_device_sizes(monkeypatch)
     w1 = SimpleNamespace(
         device=npu,
         data_ptr=buf1.data_ptr,
-        numel=lambda: 128,
+        numel=lambda: 192,
         element_size=lambda: 1,
         is_contiguous=lambda: True,
     )
