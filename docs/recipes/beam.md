@@ -13,9 +13,10 @@ decoder layers: 9 full-attention layers and 43 sliding-window layers with a
   - NVIDIA: two GB200 or GB300 trays, or one B200 or B300 node. The one-node
     command has not been validated.
   - AMD: one host with eight gfx950 GPUs.
-- Stage the target checkpoint, and for speculative decoding the
-  `reflection/Beam-1.0-501B-A23B-DFlash2` drafter at revision `8d26c952`, in a
-  local directory. Use the same path on every node.
+- The commands load the target checkpoint and the
+  `reflection/Beam-1.0-501B-A23B-DFlash2` drafter from the Hugging Face Hub;
+  the drafter was validated at revision `8d26c952`. To serve local copies,
+  replace the IDs with their paths, the same on every node.
 
 ## Launch the server
 

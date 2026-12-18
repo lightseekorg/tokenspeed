@@ -31,15 +31,10 @@ The host KV cache is on by default.
 
 ## Serve on AMD GPUs
 
-The command starts one replica with `--tensor-parallel-size 1`. Before you
-launch it, prepare the checkpoint:
-
-1. Quantize the routed and shared experts to MXFP4 with AMD Quark, using the
-   same quantization layout as the
-   [Qwen3.8-Flash-Next AMD Quark MXFP4 checkpoint](https://huggingface.co/amd/Qwen3.8-Flash-Next-Quark-MXFP4).
-   Keep the rest of the checkpoint, including the MTP layer, in BF16.
-2. In the launch command, replace `/path/to/Qwen4-35B-A3B-Quark-MXFP4` with
-   the directory that contains the checkpoint.
+The command starts one replica with `--tensor-parallel-size 1` and serves the
+[AMD Quark MXFP4 checkpoint](https://huggingface.co/amd/Qwen3.8-Flash-Next-Quark-MXFP4),
+which stores the routed and shared experts in MXFP4 and keeps the rest,
+including the MTP layer, in BF16.
 
 The draft quantization flags apply only to the draft steps, with an FP8 LM
 head copy and MXFP4 draft experts. They don't change the target's
