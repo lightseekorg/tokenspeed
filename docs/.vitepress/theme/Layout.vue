@@ -2,11 +2,12 @@
 import { useData, withBase } from "vitepress";
 import DefaultTheme from "vitepress/theme";
 import { computed, nextTick, onBeforeUnmount, onMounted } from "vue";
+import { movedTo } from "./redirects";
 
 type SidebarItem = { text?: string; link?: string; items?: SidebarItem[] };
 type Crumb = { text: string; link?: string };
 
-const { theme, page } = useData();
+const { theme, page, site } = useData();
 
 function normalize(link: string) {
   return `/${link}`.replace(/^\/+/, "/").replace(/(\.md|\.html)$/, "").replace(/\/index$/, "/");
@@ -91,7 +92,17 @@ function syncSearchFocus() {
   }
 }
 
+// Sends a request for a moved page to its new location. In-site links are
+// checked at build time, so only an outside link or a bookmark lands here.
+function followMovedPage() {
+  if (!page.value.isNotFound) return;
+  const path = `/${window.location.pathname.slice(site.value.base.length)}`;
+  const target = movedTo(path, window.location.hash);
+  if (target) window.location.replace(withBase(target));
+}
+
 onMounted(() => {
+  followMovedPage();
   document.addEventListener("focusin", recordFocus);
   searchObserver = new MutationObserver(syncSearchFocus);
   searchObserver.observe(document.body, { childList: true, subtree: true });
