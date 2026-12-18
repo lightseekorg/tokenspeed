@@ -2246,10 +2246,11 @@ def test_select_experts_routes_in_the_topk_kernel_when_prepared(
         lambda *args, **kwargs: calls.append("topk") or ("w", "i"),
     )
 
-    def fused(*args):
+    def fused(*args, bias_space):
         calls.append("fused")
         assert args[:2] == (logits, moe.gate.e_score_correction_bias)
         assert args[2:8] == (2, 1.5, True, 4, 4, routing)
+        assert bias_space == "score"
         return "fw", "fi"
 
     monkeypatch.setattr(module, "moe_sigmoid_bias_topk_routing", fused)
