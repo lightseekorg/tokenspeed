@@ -126,7 +126,13 @@ kernel suite once. New files enter the corresponding remainder partition.
 On AMD runners, `ut-tokenspeed-kernel-part-amd-monokernel` runs
 `test/amd/gfx950/ops/monokernel/` and `ut-tokenspeed-kernel-part-amd-ops` runs
 `test/ops/`. `ut-tokenspeed-kernel` runs the rest, preserving its separate
-numerics, TRT-LLM communication, and CUDA processes.
+numerics, TRT-LLM communication, and CUDA processes. As in parts ii–v, the
+`test/ops/` files and the single-GPU `test/amd/` files run in four
+pytest-xdist workers that share the GPU. The monokernel tests, whose
+persistent launches need all their workgroups resident at once, the Iris
+tests, whose mock ranks spin on each other's flags, and the hipBLASLt tuning
+tests run without other workers. The AMD kernel tasks install the kernel
+packages only (`install_kernel_deps_rocm.sh`), without building the engine.
 
 All runners split the `runtime-1gpu` suite across `ut-runtime-1gpu-part-i` and
 `ut-runtime-1gpu-part-ii`, which balance test files by their registered
