@@ -157,7 +157,6 @@ def msa_decode_scores(
     if (
         scores.shape != (*index_q.shape[:2], block_table.shape[1])
         or scores.dtype != torch.float32
-        or scores.stride(-1) != 1
     ):
         raise ValueError(
             "Scores must be FP32 and match query rows, heads and table width"
