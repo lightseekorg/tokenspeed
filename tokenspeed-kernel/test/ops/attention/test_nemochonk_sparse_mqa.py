@@ -553,16 +553,16 @@ def test_indexer_decode_and_prefill_topk_vs_reference(
             slot_order="selection",
             solution="deep_gemm",
         )
+        # dsa_prefill_topk returns request-relative positions.
         for r, sl in enumerate(seq_lens_list):
             expected_count = min(sl, topk)
             assert int(got_ws_lens[r].item()) == expected_count
-            start = int(row_starts[r].item())
             valid = got_ws[r][got_ws[r] >= 0]
             assert valid.numel() == expected_count
             if sl <= topk:
                 assert torch.equal(
                     valid.sort().values,
-                    torch.arange(start, start + sl, dtype=torch.int32, device=device),
+                    torch.arange(sl, dtype=torch.int32, device=device),
                 )
             else:
                 ref_scores = _reference_indexer_scores(
@@ -573,7 +573,7 @@ def test_indexer_decode_and_prefill_topk_vs_reference(
                     page_size,
                 )[0]
                 _, ref_idx = ref_scores.topk(topk)
-                ref_set = set((ref_idx + start).tolist())
+                ref_set = set(ref_idx.tolist())
                 got_set = set(valid.tolist())
                 overlap = len(ref_set & got_set) / topk
                 assert overlap >= 0.995, f"low prefill topk overlap {overlap:.4f}"

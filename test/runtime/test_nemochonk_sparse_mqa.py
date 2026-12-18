@@ -667,6 +667,75 @@ def test_sparse_mqa_mixer_prefill_decode_and_verify_vs_reference(
     )
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA GPU")
+@pytest.mark.parametrize(
+    "lens",
+    [
+        (2095, 300),  # first request past topk=2048: scored top-k
+        (130, 70),  # every row within topk: all candidates by position
+    ],
+)
+def test_sparse_mqa_batched_prefill_vs_reference(lens: tuple[int, int]) -> None:
+    """Two requests in one prefill, the second on reversed, non-contiguous pages,
+    so request-relative top-k positions must map through each request's own
+    page-table row."""
+    torch.manual_seed(211 + lens[0])
+    device = "cuda"
+    _, pool, router, mixer = _build_gpu_harness(
+        num_heads=16, index_n_heads=4, fp8_kv_cache=True
+    )
+    page_size = NEMOCHONK_PREFIX_GRANULARITY
+    num_pages = [math.ceil(n / page_size) for n in lens]
+    first = list(range(1, num_pages[0] + 1))
+    second = list(range(num_pages[0] + num_pages[1] + 1, num_pages[0] + 1, -1))
+    width = max(num_pages)
+    pages_cpu = torch.zeros((2, width), dtype=torch.int32)
+    pages_cpu[0, : num_pages[0]] = torch.tensor(first, dtype=torch.int32)
+    pages_cpu[1, : num_pages[1]] = torch.tensor(second, dtype=torch.int32)
+    pages = pages_cpu.to(device)
+
+    xs = [torch.randn(n, 512, dtype=torch.bfloat16, device=device) for n in lens]
+    refs = [_reference_sparse_mqa_layer(mixer, x, fp8_kv_cache=True) for x in xs]
+
+    req_pool_idx = torch.tensor([1, 2], dtype=torch.int64, device=device)
+    seq_lens = torch.tensor(lens, dtype=torch.int32, device=device)
+    extend_seq = torch.tensor(lens, dtype=torch.int64, device=device)
+    extend_seq_cpu = extend_seq.cpu()
+    extend_prefix = torch.zeros(2, dtype=torch.int64, device=device)
+    router.init_forward_metadata(
+        2,
+        2,
+        req_pool_idx,
+        seq_lens,
+        ForwardMode.EXTEND,
+        block_tables={FULL_ATTENTION: pages},
+        block_tables_cpu={FULL_ATTENTION: pages_cpu},
+        extend_seq_lens=extend_seq,
+        extend_seq_lens_cpu=extend_seq_cpu,
+        extend_prefix_lens=extend_prefix,
+        extend_prefix_lens_cpu=extend_prefix.cpu(),
+        extend_with_prefix=False,
+        extend_replay_lens_cpu=torch.zeros(2, dtype=torch.int64),
+        extend_prompt_lens_cpu=extend_seq_cpu,
+        query_shard=None,
+    )
+    ctx = ForwardContext(
+        forward_mode=ForwardMode.EXTEND,
+        bs=2,
+        num_extends=2,
+        input_num_tokens=sum(lens),
+        output_layout=None,
+        token_to_kv_pool=pool,
+        attn_backend=router,
+    )
+    positions = torch.cat(
+        [torch.arange(n, dtype=torch.int64, device=device) for n in lens]
+    )
+    out = mixer(torch.cat(xs), positions, ctx)
+    torch.testing.assert_close(out[: lens[0]], refs[0], rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(out[lens[0] :], refs[1], rtol=2e-2, atol=2e-2)
+
+
 # ---------------------------------------------------------------------------
 # 3. Memory release / resume: 0 ordinary CUDA bytes after pause, bit-exact resume
 # ---------------------------------------------------------------------------
