@@ -60,6 +60,15 @@ DiskStats Scheduler::GetDiskStats() const {
     return stats;
 }
 
+void Scheduler::DisableDisk() {
+    if (disk_transfers_) disk_transfers_->Disable();
+}
+
+void Scheduler::QuarantineDiskOperation(std::uint64_t op_id) {
+    if (!disk_transfers_) throw std::invalid_argument("Disk quarantine without a configured Disk tier");
+    disk_transfers_->Quarantine(op_id);
+}
+
 void Scheduler::handleEvent(const cache::DiskDone& event) {
     if (!disk_transfers_) throw std::invalid_argument("a Disk completion without a configured Disk tier");
     disk_transfers_->Complete(event);
@@ -70,16 +79,12 @@ void Scheduler::prepareDisk(Request& request) {
     const DiskConfig& limits = disk_transfers_->Config();
     if (auto* state = request.GetIf<fsm::Prefetching>()) {
         if (!state->lease.IssuedBy(*disk_transfers_)) return;
-        const std::uint64_t operation = state->lease.OperationId();
-        if (disk_transfers_->Completed(operation)) {
-            const auto deadline =
-                storage_now_us_ +
-                std::min(limits.ready_timeout_us, std::numeric_limits<std::int64_t>::max() - storage_now_us_);
-            spdlog::debug("[Disk] rid={} op_id={} prefetch read completed", request.Id(), operation);
-            request.Apply(fsm::FinishPrefetchEvent{deadline});
+        if (settleCompletedPrefetch(request)) {
             return;
         }
-        if (storage_now_us_ >= state->deadline_us) {
+        if (disk_transfers_->Disabled()) {
+            releaseStorage(request);
+        } else if (storage_now_us_ >= state->deadline_us) {
             expireStorage(request);
         }
         return;

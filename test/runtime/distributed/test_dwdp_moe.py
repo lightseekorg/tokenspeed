@@ -164,7 +164,9 @@ def _load_input_scales(layer, *, experts, rank, size):
 def _run_layers(layers, inputs, routing, manager):
     manager.prefetch_first()
     for layer in layers:
-        inputs = layer(inputs, routing, inputs.shape[0], inputs.shape[0])
+        inputs = layer(
+            inputs, routing, inputs.shape[0], inputs.shape[0], routing_staged=False
+        )
     return inputs
 
 
@@ -205,7 +207,9 @@ def test_dense_and_expert_weights_share_storage_peers(device, num_layers):
         handle_type="posix_fd",
         solution="cuda",
     )
-    manager = MoEPeerWeights(partition=partition, store=store)
+    manager = MoEPeerWeights(
+        partition=partition, store=store, num_logical_experts=partition.num_experts
+    )
     dense_layers, experts, expected = {}, {}, torch.zeros(1024)
     try:
         for index in range(1, num_layers + 1):
@@ -296,7 +300,9 @@ def test_peer_manager_breakable_graph_replay(device, num_layers):
         handle_type="posix_fd",
         solution="cuda",
     )
-    manager = MoEPeerWeights(partition=partition, store=store)
+    manager = MoEPeerWeights(
+        partition=partition, store=store, num_logical_experts=partition.num_experts
+    )
     layers = []
     references = []
     # A whole VMM page per expert forces replay to refresh remote staging,
@@ -372,7 +378,9 @@ def test_owned_loading_and_full_expert_compute(device, quant, num_layers):
         handle_type="posix_fd",
         solution="cuda",
     )
-    manager = MoEPeerWeights(partition=partition, store=store)
+    manager = MoEPeerWeights(
+        partition=partition, store=store, num_logical_experts=partition.num_experts
+    )
     saved = global_server_args_dict.copy()
     dtype = torch.get_default_dtype()
     global_server_args_dict.update(
@@ -413,7 +421,13 @@ def test_owned_loading_and_full_expert_compute(device, quant, num_layers):
 
         def expected_output(inputs, route):
             for layer in resident:
-                inputs = layer(inputs, route, inputs.shape[0], inputs.shape[0])
+                inputs = layer(
+                    inputs,
+                    route,
+                    inputs.shape[0],
+                    inputs.shape[0],
+                    routing_staged=False,
+                )
             return inputs
 
         # Warm up the real peer-reader path before capturing its eager breaks.

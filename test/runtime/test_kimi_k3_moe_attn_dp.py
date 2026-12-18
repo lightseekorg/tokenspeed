@@ -32,11 +32,14 @@ from torch import nn
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci
+from tokenspeed_kernel.ops.tuning import kernel_warmup
 
 register_cuda_ci(est_time=30, suite="runtime-1gpu")
 
 from tokenspeed.runtime.configs.kimi_k3_config import KimiLinearConfig
+from tokenspeed.runtime.distributed.comm_backend import get_global_backend
 from tokenspeed.runtime.distributed.mapping import Mapping
+from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.query_shard import scatter_count
 from tokenspeed.runtime.layers.moe.latent import Kimi3LatentProjection
 from tokenspeed.runtime.layers.moe.topk import StandardTopKOutput, TopKOutputFormat
@@ -346,6 +349,7 @@ def test_attn_dp_exchanges_latents_and_returns_reduced_local_rows(
         max_num_tokens_per_gpu,
         do_finalize,
         defer_topk_reduce,
+        routing_prepared,
     ):
         events.append("experts")
         assert num_global_tokens == 2 * capacity
@@ -408,7 +412,9 @@ def test_attn_dp_exchanges_latents_and_returns_reduced_local_rows(
     layer = SimpleNamespace(
         mapping=SimpleNamespace(
             world_size=2,
-            attn=SimpleNamespace(dp_rank=rank, dp_size=2, tp_rank=0, tp_size=1),
+            attn=SimpleNamespace(
+                dp_rank=rank, dp_size=2, tp_rank=0, tp_size=1, tp_group=(rank,)
+            ),
             moe=SimpleNamespace(ep_group=group),
         ),
         execution_plan=SimpleNamespace(use_mega_moe=False, owns_ep_communication=False),
@@ -553,8 +559,12 @@ def test_attn_tp_route_slices_cover_each_replica_once(
 # Attention TP2 x DP2 replicas (EP4): uneven slices, fewer rows than TP ranks,
 # and an idle replica beside a busy one.
 @pytest.mark.parametrize("replica_rows", [(3, 1), (1, 0), (0, 2)])
+@pytest.mark.parametrize("mega_moe", [False, True])
+@pytest.mark.parametrize(
+    "mode", ["eager", "tune", "extend_tune", "warmup", "capture", "serial_capture"]
+)
 def test_attn_tp_ranks_route_each_row_once_and_return_replica_outputs(
-    monkeypatch, replica_rows: tuple[int, int]
+    monkeypatch, replica_rows: tuple[int, int], mega_moe: bool, mode: str
 ) -> None:
     tp_size = 2
     counts = [rows for rows in replica_rows for _ in range(tp_size)]
@@ -576,11 +586,32 @@ def test_attn_tp_ranks_route_each_row_once_and_return_replica_outputs(
     def scope(*, enable, overlap):
         yield fork
 
-    fork = SimpleNamespace(scope=scope, branch=nullcontext, join=lambda: None)
-    monkeypatch.setattr(kimi_k3, "get_is_cuda_graph_phase", lambda: False)
-    monkeypatch.setattr(kimi_k3, "get_is_capture_mode", lambda: False)
+    fork = SimpleNamespace(
+        aux_stream=object(),
+        scope=scope,
+        branch=nullcontext,
+        branch_after_main=nullcontext,
+        join=lambda: None,
+    )
+    graph_phase = mode in {"warmup", "capture", "serial_capture"}
+    monkeypatch.setattr(kimi_k3, "get_is_cuda_graph_phase", lambda: graph_phase)
+    monkeypatch.setattr(
+        kimi_k3, "get_is_capture_mode", lambda: mode in {"capture", "serial_capture"}
+    )
+    # HIP captures keep branches on the capturing stream.
+    monkeypatch.setattr(
+        kimi_k3, "graph_branches_overlap", lambda: mode != "serial_capture"
+    )
     for rank in range(len(counts)):
         dp_rank, tp_rank = divmod(rank, tp_size)
+        mapping = Mapping(
+            rank=rank,
+            world_size=len(counts),
+            attn_tp_size=tp_size,
+            attn_dp_size=len(replica_rows),
+            moe_tp_size=1,
+            moe_ep_size=len(counts),
+        )
         hidden = hiddens[dp_rank]
         slices = scatter_count(hidden.shape[0], tp_size)
         own = slice(sum(slices[:tp_rank]), sum(slices[: tp_rank + 1]))
@@ -594,17 +625,25 @@ def test_attn_tp_ranks_route_each_row_once_and_return_replica_outputs(
             return routed, ids, weights
 
         def reduce_scatter_rows(value, group, scattered, own=own):
+            assert value.data_ptr() == replica_rows_out.data_ptr()
             # The shared partials of the replica's TP ranks are equal here.
             return (value * tp_size)[own]
 
-        replica_rows_out = torch.empty_like(hidden)
+        replica_rows_out = torch.zeros_like(hidden)
 
         def gather_rows(value, group, scattered, dp_rank=dp_rank, out=replica_rows_out):
             gathered[dp_rank].append(value.clone())
-            return out
+            out[own].copy_(value)
+            return out.clone()
 
-        monkeypatch.setattr(kimi_k3, "token_reduce_scatter", reduce_scatter_rows)
-        monkeypatch.setattr(kimi_k3, "token_all_gather", gather_rows)
+        backend = get_global_backend()
+        monkeypatch.setattr(
+            backend,
+            "acquire_token_reduce_scatter_input",
+            lambda like, group: replica_rows_out,
+        )
+        monkeypatch.setattr(backend, "token_reduce_scatter", reduce_scatter_rows)
+        monkeypatch.setattr(backend, "token_all_gather", gather_rows)
         topk = mock.Mock(
             side_effect=lambda value, logits, **_: StandardTopKOutput(
                 torch.full((value.shape[0], 2), 0.5),
@@ -615,20 +654,18 @@ def test_attn_tp_ranks_route_each_row_once_and_return_replica_outputs(
         topk.topk_config = SimpleNamespace(
             topk_weights_dtype=torch.float32, topk_indices_dtype=torch.int32
         )
+        up = Kimi3LatentProjection(2, 4, params_dtype=torch.float32, solution="torch")
+        with torch.no_grad():
+            up.weight.copy_(torch.eye(2).repeat(2, 1))
+        # Row counts of the standalone projections; fused add3 records none.
+        standalone_rows: list[int] = []
+        up.register_forward_hook(
+            lambda module, args, output: standalone_rows.append(args[0].shape[0])
+        )
         layer = SimpleNamespace(
-            mapping=SimpleNamespace(
-                world_size=len(counts),
-                attn=SimpleNamespace(
-                    dp_rank=dp_rank,
-                    dp_size=len(replica_rows),
-                    tp_rank=tp_rank,
-                    tp_size=tp_size,
-                    tp_group=(dp_rank * tp_size, dp_rank * tp_size + 1),
-                ),
-                moe=SimpleNamespace(ep_group=tuple(range(len(counts)))),
-            ),
+            mapping=mapping,
             execution_plan=SimpleNamespace(
-                use_mega_moe=False, owns_ep_communication=False
+                use_mega_moe=mega_moe, owns_ep_communication=mega_moe
             ),
             moe_alltoall=SimpleNamespace(dispatch=dispatch, combine=lambda v: v),
             stream_fork=fork,
@@ -636,27 +673,54 @@ def test_attn_tp_ranks_route_each_row_once_and_return_replica_outputs(
             top_k=2,
             topk=topk,
             expert_dispatch_info=None,
-            experts=SimpleNamespace(plan={"weight_dtype": "unquant"}),
+            experts=SimpleNamespace(
+                plan={"weight_dtype": "unquant"},
+                prepare_mega_moe_inputs=lambda *args: None,
+                input_buffers=lambda rows, max_rows: (
+                    torch.empty(rows, 2),
+                    torch.empty(rows, 0),
+                    torch.empty(rows, 2, dtype=torch.int32),
+                    torch.empty(rows, 2),
+                ),
+            ),
             gate=gate,
             routed_expert_down_proj=lambda value: (value[:, :2], None),
             shared_experts=_SharedPartials(tp_size),
             _routed_experts=lambda routed, routing, **_: routed * 2,
             routed_expert_norm=None,
-            routed_expert_up_proj=SimpleNamespace(
-                forward_add3=lambda value, residual, shared, **_: residual
-                + torch.cat((value, value), dim=-1)
-                + shared
-            ),
+            routed_expert_up_proj=up,
         )
         ctx = SimpleNamespace(
-            collective_global_num_tokens=counts, global_num_tokens=None
+            collective_global_num_tokens=counts,
+            global_num_tokens=None,
+            forward_mode=(
+                ForwardMode.EXTEND if mode == "extend_tune" else ForwardMode.DECODE
+            ),
         )
 
-        result = KimiLinearMoE._forward_attn_dp(layer, hidden, hidden + 10, ctx)
+        with kernel_warmup(enabled=mode in {"tune", "extend_tune"}):
+            result = KimiLinearMoE._forward_attn_dp(layer, hidden, hidden + 10, ctx)
 
-        # A busy replica returns the gathered rows; an idle one its empty prefix.
+        # Only graphs whose branches overlap split the projection from add3;
+        # warmup tunes it for them, and an extend needs one row to do so.
+        own_rows = slices[tp_rank]
+        expected_rows = {
+            "eager": [],
+            "tune": [own_rows],
+            "extend_tune": [1],
+            "warmup": [own_rows],
+            "capture": [own_rows],
+            "serial_capture": [],
+        }[mode]
+        assert standalone_rows == (expected_rows if own_rows else [])
+
+        # AttnRes may update the returned residual in place before the next
+        # shared-expert reduce-scatter reuses the collective's storage.
         if hidden.shape[0]:
-            assert result is replica_rows_out
+            expected_residual = result.clone() + 5
+            result.add_(5)
+            replica_rows_out.fill_(-17)
+            torch.testing.assert_close(result, expected_residual)
         else:
             assert result.shape == (0, 4)
     for dp_rank, hidden in enumerate(hiddens):
@@ -678,7 +742,7 @@ class _SharedPartials:
         self.tp_size = tp_size
 
     def __call__(self, value: torch.Tensor, *, down_out) -> torch.Tensor:
-        return value * 3 / self.tp_size
+        return torch.div(value * 3, self.tp_size, out=down_out)
 
 
 def test_attn_dp_forward_bypasses_tp_tail() -> None:
@@ -759,12 +823,6 @@ def test_attn_dp_fused_moe_keeps_inputs_local_and_owns_combine(
     latent = hidden[:, :4].contiguous()
     ids = torch.zeros(rows, 2, dtype=torch.int32)
     weights = torch.full((rows, 2), 0.5, dtype=torch.bfloat16)
-    payload = (
-        torch.ones(rows, 2, dtype=torch.uint8),
-        torch.ones(rows, 1, dtype=torch.uint8),
-    )
-    quantize = mock.Mock(return_value=payload)
-    monkeypatch.setattr(kimi_k3, "fp4_quantize", quantize)
     for name in ("all_gather", "reduce_scatter", "all_reduce"):
         monkeypatch.setattr(kimi_k3, name, mock.Mock(side_effect=AssertionError(name)))
 
@@ -789,7 +847,9 @@ def test_attn_dp_fused_moe_keeps_inputs_local_and_owns_combine(
         execution_plan=SimpleNamespace(use_mega_moe=True, owns_ep_communication=True),
         mapping=SimpleNamespace(
             world_size=2,
-            attn=SimpleNamespace(dp_rank=0, dp_size=2, tp_rank=0, tp_size=1),
+            attn=SimpleNamespace(
+                dp_rank=0, dp_size=2, tp_rank=0, tp_size=1, tp_group=(0,)
+            ),
         ),
         stream_fork=SimpleNamespace(scope=scope),
         topk=mock.Mock(return_value=StandardTopKOutput(weights, ids, None)),
@@ -798,8 +858,8 @@ def test_attn_dp_fused_moe_keeps_inputs_local_and_owns_combine(
         routed_expert_down_proj=mock.Mock(return_value=(latent, None)),
         experts=SimpleNamespace(
             plan={"weight_dtype": weight_dtype},
-            w13_input_scale_quant=torch.ones(1),
-            input_buffers=lambda num_tokens, max_tokens: (*payload, ids, weights),
+            input_buffers=lambda num_tokens, max_tokens: (None, None, ids, weights),
+            prepare_mega_moe_inputs=lambda *args: None,
         ),
         moe_alltoall=None,
         _routed_experts=routed,
@@ -839,15 +899,12 @@ def test_attn_dp_fused_moe_keeps_inputs_local_and_owns_combine(
         assert events == ["join", "experts"]
     routed.assert_called_once()
     call = routed.call_args
-    expert_input = call.args[0][0] if weight_dtype == "nvfp4" else call.args[0]
-    assert expert_input.shape[0] == rows
+    assert call.args[0].shape[0] == rows
     assert call.args[1].topk_ids.shape == (rows, 2)
     assert call.kwargs["max_num_tokens_per_gpu"] == 3
     assert call.kwargs["num_global_tokens"] == 6
-    if weight_dtype == "mxfp4":
-        quantize.assert_not_called()
     if rows:
-        assert call.args[0] is (payload if weight_dtype == "nvfp4" else latent)
+        assert call.args[0] is latent
         torch.testing.assert_close(result, up.forward_add3(latent, prefix, hidden))
     else:
         assert result is prefix

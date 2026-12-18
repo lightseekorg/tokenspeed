@@ -30,8 +30,9 @@ aliases a live request.
 
 Every function takes the stacked ``[G, max_bs, max_num_pages]`` table the
 router fills (``group_tables.GroupTableStacks``) so all groups' locations
-come from one launch. CUDA and NPU tensors run the triton kernels; CPU tensors take the Torch
-path. An optional immutable host page-size mirror
+come from one launch. On NPU, decode distributes group/request pairs across AIV
+cores and writes each request's window in contiguous tiles. CPU tensors take
+the Torch path. An optional immutable host page-size mirror
 avoids reading these static constants back from the device.
 """
 
@@ -68,20 +69,112 @@ def _decode_locs_kernel(
     start = tl.program_id(1).to(tl.int64) * BLOCK
     tok = start + tl.arange(0, BLOCK)  # token-major index into out[g]
     mask = tok < num_tokens
-    req = tok // tokens_per_req
+    # Masked gathers may still form addresses. Keep both the length and
+    # page-table pointers on a live request for the final partial tile.
+    req = tl.where(mask, tok // tokens_per_req, 0)
     step = tok % tokens_per_req
     seq_len = tl.load(seq_lens_ptr + req, mask=mask, other=1).to(tl.int64)
     pos = tl.maximum(seq_len + seq_len_offset - tokens_per_req + step, 0)
     page_size = tl.load(page_sizes_ptr + g).to(tl.int64)
     page_idx = pos // page_size
     overflow = page_idx >= max_num_pages
-    page_idx = tl.minimum(page_idx, max_num_pages - 1)
+    # Reuse the overflow predicate rather than mixing i64 indices and
+    # a narrower table width in a signed minimum on Ascend.
+    page_idx = tl.where(overflow, 0, page_idx)
     page = tl.load(
         tables_ptr + g * stride_g + req * stride_b + page_idx, mask=mask, other=0
     ).to(tl.int64)
     loc = page * page_size + pos % page_size
     loc = tl.where(overflow | (page <= 0), 0, loc)
     tl.store(out_ptr + g * out_stride_g + tok, loc, mask=mask)
+
+
+@triton.jit(
+    do_not_specialize=[
+        "stride_g",
+        "stride_b",
+        "max_num_pages",
+        "out_stride_g",
+        "num_tasks",
+        "bs",
+        "tokens_per_req",
+        "seq_len_offset",
+    ]
+)
+def _decode_locs_npu_kernel(
+    tables_ptr,
+    page_sizes_ptr,
+    seq_lens_ptr,
+    out_ptr,
+    stride_g,
+    stride_b,
+    max_num_pages,
+    out_stride_g,
+    num_tasks,
+    bs,
+    tokens_per_req,
+    seq_len_offset,
+    BLOCK_TPR: tl.constexpr,
+):
+    pid = tl.program_id(0).to(tl.int64)
+    num_progs = tl.num_programs(0).to(tl.int64)
+    offsets = tl.arange(0, BLOCK_TPR).to(tl.int64)
+    for task_id in range(pid, num_tasks, num_progs):
+        g = task_id // bs
+        req = task_id - g * bs
+        out_row = out_ptr + g * out_stride_g + req * tokens_per_req
+        if max_num_pages <= 0:
+            for block_start in range(0, tokens_per_req, BLOCK_TPR):
+                steps = block_start + offsets
+                mask = steps < tokens_per_req
+                tl.store(out_row + steps, tl.zeros((BLOCK_TPR,), tl.int64), mask=mask)
+        else:
+            start = tl.load(seq_lens_ptr + req).to(tl.int64)
+            start += seq_len_offset - tokens_per_req
+            page_size = tl.load(page_sizes_ptr + g)
+            page_size_i64 = page_size.to(tl.int64)
+            page_mask = page_size - 1
+            is_power_of_two = (page_size > 0) & ((page_size & page_mask) == 0)
+            table_row = tables_ptr + g * stride_g + req * stride_b
+            # Select an in-row address even for masked loads on Ascend.
+            # Keep the index and its load together for BlockPtrAnalysis.
+            if is_power_of_two:
+                # A power of two converts exactly to float32. Its exponent
+                # gives the shift without a device-to-host page-size read.
+                bits = page_size.to(tl.float32).to(tl.int32, bitcast=True)
+                page_shift = ((bits >> 23) - 127).to(tl.int64)
+                page_mask_i64 = page_mask.to(tl.int64)
+                for block_start in range(0, tokens_per_req, BLOCK_TPR):
+                    steps = block_start + offsets
+                    mask = steps < tokens_per_req
+                    pos = tl.maximum(start + steps, 0)
+                    page_idx = pos >> page_shift
+                    page_off = pos & page_mask_i64
+                    overflow = page_idx >= max_num_pages
+                    safe_page_idx = tl.where(overflow, 0, page_idx)
+                    page = tl.load(
+                        table_row + safe_page_idx, mask=mask & (~overflow), other=0
+                    ).to(tl.int64)
+                    loc = tl.where(
+                        (~overflow) & (page > 0), page * page_size_i64 + page_off, 0
+                    )
+                    tl.store(out_row + steps, loc, mask=mask)
+            else:
+                for block_start in range(0, tokens_per_req, BLOCK_TPR):
+                    steps = block_start + offsets
+                    mask = steps < tokens_per_req
+                    pos = tl.maximum(start + steps, 0)
+                    page_idx = pos // page_size_i64
+                    page_off = pos - page_idx * page_size_i64
+                    overflow = page_idx >= max_num_pages
+                    safe_page_idx = tl.where(overflow, 0, page_idx)
+                    page = tl.load(
+                        table_row + safe_page_idx, mask=mask & (~overflow), other=0
+                    ).to(tl.int64)
+                    loc = tl.where(
+                        (~overflow) & (page > 0), page * page_size_i64 + page_off, 0
+                    )
+                    tl.store(out_row + steps, loc, mask=mask)
 
 
 @triton.jit(do_not_specialize=["max_num_pages", "out_stride_g"])
@@ -110,7 +203,7 @@ def _extend_locs_kernel(
         pos = prefix + offs
         page_idx = pos // page_size
         overflow = page_idx >= max_num_pages
-        page_idx = tl.minimum(page_idx, max_num_pages - 1)
+        page_idx = tl.where(overflow, 0, page_idx)
         page = tl.load(
             tables_ptr + g * stride_g + req * stride_b + page_idx,
             mask=mask,
@@ -148,7 +241,13 @@ def _extend_locs_npu_kernel(
     table_row_ptr = tables_ptr + g * stride_g + req * stride_b
     out_req_ptr = out_ptr + g * out_stride_g + out_base
 
-    if page_size == 1:
+    # An empty table has no valid address to clamp a page load to.
+    if max_num_pages <= 0:
+        for block_start in range(tile_pid * BLOCK, num_new, num_tile_progs * BLOCK):
+            offs = block_start + tl.arange(0, BLOCK)
+            mask = offs < num_new
+            tl.store(out_req_ptr + offs, tl.zeros((BLOCK,), tl.int64), mask=mask)
+    elif page_size == 1:
         for block_start in range(tile_pid * BLOCK, num_new, num_tile_progs * BLOCK):
             offs = block_start + tl.arange(0, BLOCK)
             mask = offs < num_new
@@ -161,8 +260,9 @@ def _extend_locs_npu_kernel(
             else:
                 pos = prefix + offs
                 overflow = pos >= max_num_pages
+                safe_pos = tl.minimum(pos, max_num_pages - 1)
                 page = tl.load(
-                    table_row_ptr + pos,
+                    table_row_ptr + safe_pos,
                     mask=mask & (~overflow),
                     other=0,
                 ).to(tl.int64)
@@ -209,9 +309,11 @@ def _gather_slots(
     """Torch reference of the slot rule for one group's
     ``[max_bs, max_num_pages]`` table."""
     max_num_pages = table.shape[1]
+    if max_num_pages == 0:
+        return torch.zeros(pos.shape, dtype=torch.int64, device=pos.device)
     page_idx = pos // page_size
     overflow = page_idx >= max_num_pages
-    page = table[req, page_idx.clamp_max(max_num_pages - 1)].to(torch.int64)
+    page = table[req, page_idx.masked_fill(overflow, 0)].to(torch.int64)
     loc = page * page_size + pos % page_size
     return torch.where(overflow | (page <= 0), torch.zeros_like(loc), loc)
 
@@ -310,7 +412,30 @@ def _write_locations(
             f"decode write-location buffer holds {out.shape[1]} slots per group, "
             f"need {num_tokens} (bs={bs}, tokens_per_req={n})"
         )
-    if tables.is_cuda or tables.device.type == "npu":
+    if out.device.type == "npu":
+        num_tasks = tables.shape[0] * bs
+        npu_cores = _npu_vector_core_count(out.device.index or 0)
+        _decode_locs_npu_kernel[(min(num_tasks, npu_cores),)](
+            tables,
+            page_sizes,
+            seq_lens,
+            out,
+            tables.stride(0),
+            tables.stride(1),
+            tables.shape[2],
+            out.stride(0),
+            num_tasks,
+            bs,
+            n,
+            seq_len_offset,
+            BLOCK_TPR=min(triton.next_power_of_2(n), 128),
+        )
+        return
+    if tables.shape[2] == 0:
+        # No column can be used as a safe load address.
+        out[:, :num_tokens].zero_()
+        return
+    if tables.is_cuda:
         block = 128
         grid = (tables.shape[0], triton.cdiv(num_tokens, block))
         _decode_locs_kernel[grid](
@@ -369,24 +494,9 @@ def extend_write_locations(
         raise ValueError("write locations require an int64 destination")
     if total_tokens == 0 or tables.shape[0] == 0 or bs == 0:
         return out
-    cu_extend = torch.zeros(bs + 1, dtype=torch.int32, device=tables.device)
-    torch.cumsum(extend_seq_lens, dim=0, out=cu_extend[1:])
-    if tables.is_cuda:
-        _extend_locs_kernel[(tables.shape[0], bs)](
-            tables,
-            page_sizes,
-            extend_prefix_lens,
-            extend_seq_lens,
-            cu_extend,
-            out,
-            tables.stride(0),
-            tables.stride(1),
-            tables.shape[2],
-            out.stride(0),
-            BLOCK=128,
-        )
-        return out
     if tables.device.type == "npu":
+        cu_extend = torch.zeros(bs + 1, dtype=torch.int32, device=tables.device)
+        torch.cumsum(extend_seq_lens, dim=0, out=cu_extend[1:])
         num_groups = tables.shape[0]
         npu_cores = _npu_vector_core_count(tables.device.index or 0)
         tiles = max(
@@ -410,6 +520,27 @@ def extend_write_locations(
             BLOCK=256,
         )
         return out
+    if tables.shape[2] == 0:
+        # No column can be used as a safe load address.
+        out[:, :total_tokens].zero_()
+        return out
+    cu_extend = torch.zeros(bs + 1, dtype=torch.int32, device=tables.device)
+    torch.cumsum(extend_seq_lens, dim=0, out=cu_extend[1:])
+    if tables.is_cuda:
+        _extend_locs_kernel[(tables.shape[0], bs)](
+            tables,
+            page_sizes,
+            extend_prefix_lens,
+            extend_seq_lens,
+            cu_extend,
+            out,
+            tables.stride(0),
+            tables.stride(1),
+            tables.shape[2],
+            out.stride(0),
+            BLOCK=128,
+        )
+        return out
     _validate_cpu_page_sizes(page_sizes_cpu, tables.shape[0])
     lens = extend_seq_lens.to(torch.int64)
     req = torch.arange(bs, device=tables.device).repeat_interleave(lens)
@@ -419,5 +550,5 @@ def extend_write_locations(
     )
     for g in range(tables.shape[0]):
         page_size = int(page_sizes[g]) if page_sizes_cpu is None else page_sizes_cpu[g]
-        out[g] = _gather_slots(tables[g], req, pos, page_size)
+        out[g, :total_tokens] = _gather_slots(tables[g], req, pos, page_size)
     return out

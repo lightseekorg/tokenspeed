@@ -244,3 +244,32 @@ def test_attnres_capture_runs_at_owner_entry_across_pipeline_boundaries(
     assert len(writes) == 1
     torch.testing.assert_close(writes[0][0], torch.full((2, 3), 1315.0))
     torch.testing.assert_close(writes[0][1], torch.tensor([9, 10]))
+
+
+def test_a_padded_prefill_writes_the_context_of_its_real_rows() -> None:
+    """Filler rows past the extend span (an eager extend padded to the row
+    tile) have no draft cache slot, so only the real rows are written."""
+    from types import SimpleNamespace
+
+    from tokenspeed.runtime.models import kimi_k3
+
+    writes = []
+    ctx = SimpleNamespace(
+        num_extends=1,
+        bs=1,
+        input_num_tokens=4,
+        attn_backend=SimpleNamespace(
+            extend_span_locations=lambda: torch.tensor([9, 10])
+        ),
+        dspark_context_producer=SimpleNamespace(
+            write_context=lambda *args: writes.append(args)
+        ),
+    )
+    projected = torch.arange(12.0).view(4, 3)
+    kimi_k3.KimiLinearModel._write_dspark_context(
+        SimpleNamespace(), ctx, torch.tensor([7, 8, 0, 0]), projected
+    )
+    ((rows, positions, locations),) = writes
+    torch.testing.assert_close(rows, projected[:2])
+    torch.testing.assert_close(positions, torch.tensor([7, 8]))
+    torch.testing.assert_close(locations, torch.tensor([9, 10]))

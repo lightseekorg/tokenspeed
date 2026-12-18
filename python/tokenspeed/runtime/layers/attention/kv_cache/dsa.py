@@ -115,6 +115,12 @@ class IndexKPack:
             receives the queries' E2M1 codes.
         scales: Contiguous int32 ``[rows, heads]`` that receives their UE8M0
             scale words.
+        query_weights: Optional ``[rows, heads]`` head weights with unit
+            inner stride to fold with ``softmax_scale`` into ``weights_out``.
+        weights_out: Optional contiguous BF16 or FP32 ``[rows, heads]``
+            output buffer for ``query_weights * softmax_scale``.
+        softmax_scale: Score scale folded into ``query_weights`` when
+            ``query_weights`` and ``weights_out`` are supplied.
     """
 
     loc: torch.Tensor
@@ -124,6 +130,9 @@ class IndexKPack:
     query: torch.Tensor
     codes: torch.Tensor
     scales: torch.Tensor
+    query_weights: torch.Tensor | None = None
+    weights_out: torch.Tensor | None = None
+    softmax_scale: float | None = None
 
 
 class DSATokenToKVPool(MLATokenToKVPool):
@@ -496,7 +505,9 @@ class DSATokenToKVPool(MLATokenToKVPool):
         mla_absorb: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     ) -> None:
         """Write ``pack``'s pre-norm index keys into an mxfp4 plane and pack
-        the same rows' queries into its ``codes`` and ``scales`` in one launch.
+        the same rows' queries into its ``codes`` and ``scales`` in one
+        launch, which also folds its head weights into ``weights_out`` where
+        given.
 
         The plane receives exactly the bytes ``set_index_k_buffer(...,
         key_norm=pack.key_norm)`` writes, and the outputs hold exactly what
@@ -504,7 +515,7 @@ class DSATokenToKVPool(MLATokenToKVPool):
 
         Args:
             layer_id: The indexer layer whose plane to write.
-            pack: The keys, the queries, and the outputs.
+            pack: The keys, the queries and head weights, and the outputs.
             mla_rope: Optional NoPE MLA query assembly and latent write of the
                 same rows for the launch to make too
                 (``mla_prologue_write_args``), where ``mla_write_folds`` holds.
@@ -531,6 +542,9 @@ class DSATokenToKVPool(MLATokenToKVPool):
             eps=pack.key_norm.variance_epsilon,
             page_size=self.index_k_page_size,
             write_mask=pack.write_mask,
+            query_weights=pack.query_weights,
+            weights_out=pack.weights_out,
+            softmax_scale=pack.softmax_scale,
             out=(pack.codes, pack.scales),
             mla_rope=mla_rope,
             mla_absorb=mla_absorb,

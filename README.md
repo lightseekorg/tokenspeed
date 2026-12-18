@@ -3,6 +3,8 @@
 </p>
 
 [![Publish nightly](https://github.com/lightseekorg/tokenspeed/actions/workflows/nightly-release.yml/badge.svg)](https://github.com/lightseekorg/tokenspeed/actions/workflows/nightly-release.yml)
+[![TokenSpeed Documentation](https://img.shields.io/badge/TokenSpeed-Documentation-0357F5?labelColor=021039)](https://lightseek.org/tokenspeed)
+[![LightSeek Blog](https://img.shields.io/badge/LightSeek-Blog-0357F5?labelColor=021039)](https://lightseek.org/blog/lightseek-tokenspeed.html)
 
 TokenSpeed is a speed-of-light LLM inference engine designed for **agentic workloads**, with TensorRT-LLM-level performance and vLLM-level usability. The goal is to be the most performant inference engine for production agentic workloads.
 
@@ -29,6 +31,7 @@ More importantly, TokenSpeed is the **Switzerland** of open-source LLM inference
 
 ## News
 
+- [2026/12] TokenSpeed sets the SOTA for GLM-5.3-Flash on AMD Instinct MI355X in InferenceX AgentX, driven by Gluon kernels [[AMD blog](https://www.amd.com/en/developer/resources/technical-articles/2026/tokenspeed-sets-the-state-of-the-art-for-glm-5-3-flash.html)]
 - [2026/11] Advancing Muse Spark Open Agentic Inference on AMD Instinct MI355X GPUs with TokenSpeed [[AMD blog](https://www.amd.com/en/developer/resources/technical-articles/2026/advancing-muse-spark-open-agentic-inference-on-amd-gpus-with-tok.html)]
 - [2026/11] 331 output tokens/s per GPU on AgentX: Serving Kimi K3 on GB300 with TokenSpeed (Kimi K3 Optimization on GB300 — Part II) [[blog](https://lightseek.org/blog/tokenspeed-kimi-k3-agentx.html)]
 - [2026/10] [TokenSpeed MLA 2](https://github.com/lightseekorg/tokenspeed/tree/main/tokenspeed-mla#mla-2-decode-benchmarks) for [NVIDIA Vera Rubin](https://www.nvidia.com/en-us/data-center/technologies/rubin/). [[blog](https://lightseek.org/blog/tokenspeed-mla-2.html)]
@@ -68,27 +71,6 @@ LightSeek's work is advanced by the support of [sponsors and partners](https://l
 
 For hardware prerequisites, nightly wheels, source installation, and runtime
 verification, follow the [getting started guide](https://lightseek.org/tokenspeed/guides/getting-started).
-
-## Documentation
-
-The [TokenSpeed documentation](https://lightseek.org/tokenspeed/) is organized
-around common deployment tasks:
-
-- [Install and launch](https://lightseek.org/tokenspeed/guides/getting-started):
-  Install the runtime, verify the environment, and launch your first server.
-- [Choose a model recipe](https://lightseek.org/tokenspeed/recipes/models):
-  Find a launch configuration for your model family and hardware.
-- [Configure and scale](https://lightseek.org/tokenspeed/configuration/server):
-  Look up server parameters and plan distributed serving with the
-  [parallelism guide](https://lightseek.org/tokenspeed/serving/parallelism).
-- [Operate and validate](https://lightseek.org/tokenspeed/serving/parallelism/validation):
-  Validate parallel deployments before benchmarking and follow the
-  [release guidance](https://lightseek.org/tokenspeed/guides/weekly-release).
-- [Understand the architecture](https://lightseek.org/tokenspeed/design/event-loop):
-  Read current design notes for subsystem invariants and rationale. For proposals
-  and historical decisions, browse the
-  [RFC archive](https://github.com/lightseekorg/tokenspeed/tree/main/docs/rfcs)
-  and check each RFC's status.
 
 ## Citation
 

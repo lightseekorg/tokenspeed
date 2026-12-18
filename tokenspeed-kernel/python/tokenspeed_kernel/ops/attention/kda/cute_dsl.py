@@ -26,6 +26,7 @@ plan uses live sequence boundaries for eager execution and capacity replay.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import replace
 
 import torch
@@ -57,6 +58,10 @@ from tokenspeed_kernel.thirdparty.flashinfer.kda import cutedsl_kda_prefill
 from tokenspeed_kernel.thirdparty.flashinfer.kda_plan import (
     KdaPrefillPlan,
     build_kda_prefill_plan,
+)
+from tokenspeed_kernel.thirdparty.flashinfer.kda_segments import (
+    cutedsl_kda_segment_prefill,
+    kda_segment_scan_splits,
 )
 
 _SUPPORTED_ARCHES = frozenset(
@@ -104,7 +109,74 @@ def cutedsl_kda_nvidia_paged_prefill(
 ) -> KdaPrefillResult:
     """Use tensor extent and live boundaries after the facade admits capacity."""
     return _nvidia_kda_prefill(
-        cutedsl_kda_chunk_prefill, plan=plan, plan_layer=plan_layer, **kwargs
+        cutedsl_kda_chunk_prefill,
+        plan=plan,
+        plan_layer=plan_layer,
+        scan=cutedsl_kda_prefill,
+        **kwargs,
+    )
+
+
+@register_kernel(
+    "attention",
+    "kda_paged_prefill",
+    name="cutedsl_kda_nvidia_segment_paged_prefill",
+    solution="cutedsl_kda",
+    capability=CapabilityRequirement(
+        min_arch_version=ArchVersion(10, 0),
+        max_arch_version=ArchVersion(10, 7),
+        vendors=frozenset({"nvidia"}),
+    ),
+    signatures=format_signatures(("q", "k", "v"), "dense", {torch.bfloat16}),
+    # Above the serial chain, which scans the batches it cannot split.
+    priority=Priority.SPECIALIZED + 1,
+    traits={
+        "prefill_capacity": frozenset({True}),
+        "prefill_plan": frozenset({True}),
+        "recurrent_layout": frozenset({"v_major"}),
+    },
+)
+def cutedsl_kda_nvidia_segment_paged_prefill(
+    *,
+    capacity: KdaPrefillCapacity | None,
+    plan: KdaPrefillPlan | None,
+    plan_layer: int,
+    **kwargs,
+) -> KdaPrefillResult:
+    """Split long sequences into segments scanned side by side, then combined.
+
+    Batches that would not split run exactly the serial chain, so this kernel
+    serves every shape the serial chain does with the same plan and traits.
+    Exact-length calls decide from their host lengths; a capacity shape, which
+    replays other lengths, decides from its shape.
+
+    Args:
+        capacity: The capacity shape a captured prefill replays, or None for an
+            exact-length call.
+        plan: The per-forward KDA prefill plan, holding the segment schedule.
+        plan_layer: This layer's index into the plan's per-layer state.
+        **kwargs: The serial chain's inputs, passed through unchanged: ``q``,
+            ``k``, ``v``, the gate and beta inputs, the initial state and
+            ``cu_seqlens`` with its host copy ``cu_seqlens_cpu``.
+
+    Returns:
+        The prefill output and each sequence's final state, as the serial
+        chain returns them.
+    """
+    q = kwargs["q"]
+    splits = kda_segment_scan_splits(
+        kwargs["cu_seqlens_cpu"],
+        heads=q.shape[2],
+        total_tokens=q.shape[1],
+        live=capacity is None,
+        device=q.device,
+    )
+    return _nvidia_kda_prefill(
+        cutedsl_kda_chunk_prefill,
+        plan=plan,
+        plan_layer=plan_layer,
+        scan=cutedsl_kda_segment_prefill if splits else cutedsl_kda_prefill,
+        **kwargs,
     )
 
 
@@ -124,6 +196,7 @@ def cutedsl_kda_chunk_prefill(
     beta_is_logit: bool = True,
     plan: KdaPrefillPlan | None,
     plan_layer: int,
+    scan: Callable[..., tuple[torch.Tensor, torch.Tensor]],
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Scan BF16 Q/K/V views with FlashInfer's CuTe kernels.
 
@@ -134,6 +207,7 @@ def cutedsl_kda_chunk_prefill(
     this backend plans from device boundaries without a D2H. ``plan`` is a
     ``build_kda_prefill_plan`` shared by the batch's layers, ``plan_layer``
     this launch's row in it; without one, this call builds its own.
+    ``scan`` is ``cutedsl_kda_prefill`` or ``cutedsl_kda_segment_prefill``.
     Returns BF16 output and a separate FP32 final state.
     """
     if not beta_is_logit:
@@ -161,7 +235,7 @@ def cutedsl_kda_chunk_prefill(
     cu_seqlens = cu_seqlens.to(torch.int64)
     if plan is None:
         plan = build_kda_prefill_plan(cu_seqlens, heads=heads, layers=1)
-    out, final_state = cutedsl_kda_prefill(
+    out, final_state = scan(
         q,
         k,
         v,

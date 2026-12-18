@@ -48,7 +48,7 @@ The following table describes the process-count and layer-layout controls:
 | `--expert-parallel-size` | Explicit expert parallel size. |
 
 For the complete server option reference, see [Parallelism server
-parameters](../../configuration/server.md#parallelism).
+parameters](../../configuration/parallelism.md).
 
 Kimi-K3 TP8 deployments must combine `--tensor-parallel-size 8` with
 `--mm-encoder-tp-mode data`. This keeps the text model at TP8 while running the
@@ -156,20 +156,24 @@ default stays replicated. A shared MTP head uses the same row layout.
 When the LM-head group stays within a single attention TP group (including
 when LM-head TP equals attention TP), its peers already hold identical
 hidden states, so the input row exchange is skipped. The output still
-gathers the vocabulary unless the consumer requests greedy token IDs.
+gathers the vocabulary unless the consumer requests greedy token IDs or
+uses `--dp-sampling` with matching LM-head and attention TP groups. In the
+latter case, each rank verifies a subset of whole requests and the group
+gathers the results. Sampled draft steps still gather full logits.
 
 For greedy heads, eligible cross-DP layouts reduce each row's vocabulary
 maximum and global token ID before selecting the owning DP rows. They use
 fused distributed argmax with alternating slot bands when supported, and
 otherwise the packed-key argmax collective, instead of gathering full logits.
-The alternating bands allow consecutive target/draft calls without an extra
-group barrier; calls sharing a state must still be ordered across streams. The
-greedy DSpark draft walk runs each Markov position (bias, add, and argmax) as
-one launch that exchanges candidates through the same slots and band order.
-Returned logits remain vocabulary-sharded and are not a full distribution. Sampled
-draft distributions and consumers requiring full logits keep the vocabulary
-exchange; padded vocabularies, softcapping, and other argmax eligibility
-limits also retain the full-logit fallback.
+Calls sharing a state must be ordered across streams. Returned logits remain
+vocabulary-sharded. Consumers requiring full logits keep the vocabulary
+exchange, as do heads outside the argmax eligibility limits.
+
+Static DSpark uses the proposal sampler at each Markov position. It records
+one-hot probabilities for greedy draws. A head shared across attention DP
+ranks returns full logits to the request owners before the Markov walk.
+Eligible vocabulary-parallel heads within one attention TP group can keep
+both logits and proposal probabilities sharded.
 
 On the decode path the row counts come
 from the per-rank token tables (every rank's logits rows are its decode
@@ -178,11 +182,13 @@ no host sync. The shapes without a table -- a prefill's one row per request
 or its logprob rows, a MIXED round, a model selecting its own logits rows --
 exchange the counts. A drafter sharing the target's head must build its own
 head on the same layout (the NextN, Eagle3-MLA and Llama-Eagle3 drafters do;
-TokenSpeed refuses the others with a clear error). It cannot combine with
-`--dp-sampling`, and admission refuses a request asking for prompt logprobs
-(`logprob_start_len`): that path pushes the prompt rows through the LM head
-in per-request chunks, a per-rank number of row exchanges the group cannot
-agree on.
+TokenSpeed refuses the others with a clear error). A sharded head with a
+different TP width from attention cannot combine with `--dp-sampling`.
+To score prompt tokens, start the server with `--enable-output-logprobs`
+and set `return_logprob=true` and `logprob_start_len=0` in the request.
+The LM-head group coordinates the chunks even when different ranks have
+different prompt lengths. Each rank returns scores for its own requests.
+Models that discard prompt activations still cannot return prompt logprobs.
 
 LM-head vocabulary gathering uses a separate communication buffer sized for
 sampling and speculative verification rows, rather than the attention prefill
@@ -248,10 +254,17 @@ must match the rank a prefill pin selects, so a frontend pins the prefill
 rank and mints the room from one decision. Without a pin, a PD request
 follows the room residue (`room % dp_size`).
 
-Under `ts serve`, the engine's attention-DP ranks register with the bundled
-gateway as one grouped worker, which places each unpinned request on its
-least-loaded rank itself; the gateway's `--dp-aware` expansion does not apply
-to it.
+Under `ts serve`, the bundled gateway registers each attention-DP rank as a
+worker of its own, and its routing policy (`--policy`) picks the rank of each
+request. With attention DP, `ts serve` defaults to `--policy round_robin`,
+which spreads requests evenly over the ranks. Each rank keeps its own prefix
+cache, so multi-turn sessions reuse their history only when every turn
+reaches the same rank: route them by a header that identifies the session,
+for example `--policy consistent_hashing --routing-key-headers
+x-correlation-id`. The gateway reads the key only from the headers that
+`--routing-key-headers` names. The gateway's `--dp-aware` option is
+deprecated and ignored, since every rank already registers as a worker, and
+`--grouped-dp-sticky` has no effect on such workers.
 
 ## Identify scheduler ranks
 

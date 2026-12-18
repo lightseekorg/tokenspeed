@@ -26,7 +26,7 @@ from dataclasses import dataclass
 
 import torch
 
-_DSPARK_MARKOV_BLOCK_V: int = 1024
+_DSPARK_MARKOV_BLOCK_V: int = 2048
 
 __all__ = [
     "DsparkMarkovSampleWorkspace",

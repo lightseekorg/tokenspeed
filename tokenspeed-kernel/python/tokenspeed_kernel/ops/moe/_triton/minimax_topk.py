@@ -33,6 +33,7 @@ def _minimax_biased_grouped_topk_kernel(
     gating_output_ptr,
     correction_bias_ptr,
     static_logical_to_physical_map_ptr,
+    num_token_non_padded_ptr,
     topk_weights_ptr,
     topk_ids_ptr,
     stride_gm,
@@ -45,12 +46,15 @@ def _minimax_biased_grouped_topk_kernel(
     routed_scaling_factor: tl.constexpr,
     renormalize: tl.constexpr,
     has_static_expert_map: tl.constexpr,
+    has_non_padded: tl.constexpr,
     BLOCK_E: tl.constexpr,
     TOPK: tl.constexpr,
 ):
     token_id = tl.program_id(0)
     offs_e = tl.arange(0, BLOCK_E)
     expert_mask = offs_e < num_experts
+    if has_non_padded:
+        padding = token_id >= tl.load(num_token_non_padded_ptr)
 
     logits = tl.load(
         gating_output_ptr + token_id * stride_gm + offs_e * stride_ge,
@@ -88,6 +92,8 @@ def _minimax_biased_grouped_topk_kernel(
         weights_sum += best_weight
         kept_weights = kept_weights + (best_weight,)
 
+        if has_non_padded:
+            stored_expert = tl.where(padding, -1, stored_expert)
         tl.store(
             topk_ids_ptr + token_id * stride_im + k * stride_ik,
             stored_expert.to(tl.int32),
@@ -103,6 +109,8 @@ def _minimax_biased_grouped_topk_kernel(
         factor = 1.0
     for k in tl.static_range(0, TOPK):
         weight = kept_weights[k] / denom * factor
+        if has_non_padded:
+            weight = tl.where(padding, 0.0, weight)
         # tl.store casts to the output pointer dtype.
         tl.store(topk_weights_ptr + token_id * stride_wm + k * stride_wk, weight)
 
@@ -206,7 +214,6 @@ def minimax_biased_grouped_topk(
         or topk_group != 1
         or num_fused_shared_experts != 0
         or routed_scaling_factor is None
-        or num_token_non_padded is not None
     ):
         if out is not None:
             raise ValueError("Routing output buffers require fused single-group top-k")
@@ -244,10 +251,14 @@ def minimax_biased_grouped_topk(
         if logical_to_physical_map is not None
         else correction_bias
     )
+    non_padded = (
+        num_token_non_padded if num_token_non_padded is not None else correction_bias
+    )
     _minimax_biased_grouped_topk_kernel[(num_tokens,)](
         gating_output,
         correction_bias,
         static_map,
+        non_padded,
         topk_weights,
         topk_ids,
         gating_output.stride(0),
@@ -260,6 +271,7 @@ def minimax_biased_grouped_topk(
         routed_scaling_factor=float(routed_scaling_factor),
         renormalize=renormalize,
         has_static_expert_map=logical_to_physical_map is not None,
+        has_non_padded=num_token_non_padded is not None,
         BLOCK_E=block_e,
         TOPK=topk,
         num_warps=1,

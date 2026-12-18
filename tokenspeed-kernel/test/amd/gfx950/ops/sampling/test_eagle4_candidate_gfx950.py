@@ -75,6 +75,85 @@ def test_shard_topk_matches_reference(cols: int, levels: int, device: str) -> No
     torch.testing.assert_close(ids, expected, rtol=0, atol=0)
 
 
+# Every candidate count and column count (each pair compiles its own merge),
+# with the largest pool (K 256 over the full vocab) kept.
+@pytest.mark.parametrize(
+    ("k", "cols"),
+    [(1, 248320), (1, 4097), (32, 4097), (32, 300), (256, 300), (256, 248320)],
+)
+def test_shard_topk_matches_reference_over_k(k: int, cols: int, device: str) -> None:
+    """Other candidate counts, a split boundary one column wide, and a
+    single split; few levels put the k-th largest's ties in many splits."""
+    rows = 5
+    scores = _scores(rows, cols, 16, cols + k, device)
+    ids = torch.empty((rows, k), dtype=torch.int64, device=device)
+    eagle4_shard_topk(scores, k, 7, ids)
+    expected = _select_reference(scores.float(), k) + 7
+    torch.testing.assert_close(ids, expected, rtol=0, atol=0)
+
+
+# A last split of 2 to k - 1 columns, two to many splits.
+@pytest.mark.parametrize(("k", "cols"), [(32, 4098), (32, 4127), (256, 12488)])
+def test_shard_topk_keeps_a_short_last_split_in_column_order(
+    k: int, cols: int, device: str
+) -> None:
+    """A last split with fewer than k columns, all above the row's k-th
+    largest and their minimum first, keeps them by column."""
+    rows = 3
+    scores = _scores(rows, cols, 16, cols + k, device) / 2
+    tail = cols - (cols - 1) // 4096 * 4096
+    scores[:, -tail:] = torch.arange(tail, device=device).to(scores) + 1
+    ids = torch.empty((rows, k), dtype=torch.int64, device=device)
+    eagle4_shard_topk(scores, k, 7, ids)
+    expected = _select_reference(scores.float(), k) + 7
+    torch.testing.assert_close(ids, expected, rtol=0, atol=0)
+
+
+def _key_reference(scores: torch.Tensor, k: int) -> torch.Tensor:
+    """``_select_reference`` on torch.topk's order of bf16 values: NaN above
+    +inf, -0.0 below +0.0."""
+    bits = scores.view(torch.int16).int() & 0xFFFF
+    key = torch.where(bits >= 0x8000, bits ^ 0xFFFF, bits ^ 0x8000)
+    key = torch.where(scores.isnan(), 0xFFFF, key)
+    return _select_reference(key.float(), k)
+
+
+def test_shard_topk_orders_negatives_nan_and_infinities(device: str) -> None:
+    """Negative scores with NaN, +-inf and signed zeros: a few NaN and +inf
+    on top, -inf ties as the k-th largest, more NaN than k, -0.0 as the k-th
+    largest below +0.0, and fewer NaN than k but more NaN and +inf than k
+    (every NaN kept above +inf)."""
+    rows, cols, k = 5, 62080, 128
+    gen = torch.Generator().manual_seed(3985)
+    scores = -(torch.randint(1, 17, (rows, cols), generator=gen).float() / 16)
+
+    def spots(n: int) -> torch.Tensor:
+        return torch.randperm(cols, generator=gen)[:n]
+
+    scores[0, spots(20)] = float("nan")
+    scores[0, spots(30)] = float("inf")
+    scores[0, spots(500)] = float("-inf")
+    keep = spots(40)
+    finite = scores[1, keep].clone()
+    scores[1] = float("-inf")
+    scores[1, keep] = finite
+    scores[2, spots(300)] = float("nan")
+    scores[3, spots(100)] = 0.0
+    scores[3, spots(100)] = -0.0
+    both = spots(200)
+    scores[4, both[:100]] = float("nan")
+    scores[4, both[100:]] = float("inf")
+    scores = scores.to(device, torch.bfloat16)
+    ids = torch.empty((rows, k), dtype=torch.int64, device=device)
+    eagle4_shard_topk(scores, k, 11, ids)
+    torch.testing.assert_close(ids, _key_reference(scores, k) + 11, rtol=0, atol=0)
+    assert int(scores[4, ids[4] - 11].isnan().sum()) == 100
+    # The kept values are torch.topk's.
+    kept = scores.gather(1, ids - 11).float().sort(-1, descending=True).values
+    expected = torch.topk(scores.float(), k, dim=-1).values
+    torch.testing.assert_close(kept, expected, rtol=0, atol=0, equal_nan=True)
+
+
 def test_shard_topk_writes_strided_rows_and_compiles_once(device: str) -> None:
     """Ids land in a row-strided view, and the row count never compiles."""
     scores = _scores(64, 62080, 64, 3, device)
@@ -84,8 +163,7 @@ def test_shard_topk_writes_strided_rows_and_compiles_once(device: str) -> None:
     torch.testing.assert_close(packed[:, 16:144], expected, rtol=0, atol=0)
     assert not packed[:, :16].any() and not packed[:, 144:].any()
     with assert_no_triton_compile(
-        gluon_impl.gluon_eagle4_shard_topk_hist_gfx950,
-        gluon_impl.gluon_eagle4_shard_topk_select_gfx950,
+        gluon_impl.gluon_eagle4_shard_topk_local_gfx950,
         gluon_impl.gluon_eagle4_shard_topk_gfx950,
     ):
         for rows in (1, 3, 17, 32, 64):

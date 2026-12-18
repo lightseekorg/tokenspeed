@@ -1017,6 +1017,7 @@ def prepare_moe_apply(
             ),
             do_finalize=do_finalize,
             x_quantized=x_quantized,
+            routing_staged=False,
         )
 
     return PreparedBenchmark(

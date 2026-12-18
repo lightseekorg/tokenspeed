@@ -94,7 +94,11 @@ def format_cache_layout(plan: CacheMemoryPlan) -> str:
         + [
             [
                 group.group_id,
-                f"packing={group.cache_blocks_per_lcm_block}",
+                (
+                    "independent"
+                    if group.independent
+                    else f"packing={group.cache_blocks_per_lcm_block}"
+                ),
                 f"usable_blocks={group.page_count - 1:,}",
             ]
             for group in plan.groups
@@ -103,16 +107,38 @@ def format_cache_layout(plan: CacheMemoryPlan) -> str:
     payloads = dict.fromkeys((group.group_id for group in plan.groups), 0)
     paddings = payloads.copy()
     holes = payloads.copy()
+    independent_totals = payloads.copy()
     for plane in plan.planes:
+        is_independent_plane = plane.independent_size_bytes > 0
         row = [
             [
                 plane.plane_id,
-                f"parent={plane.bytes_per_lcm_block:,} B",
+                (
+                    f"independent={plane.independent_size_bytes:,} B"
+                    if is_independent_plane
+                    else f"parent={plane.bytes_per_lcm_block:,} B"
+                ),
                 f"arena_offset={plane.arena_offset_bytes:,} B",
             ]
         ]
         for group in plan.groups:
             fields = fields_by_plane_group[plane.plane_id, group.group_id]
+            if is_independent_plane:
+                if not fields:
+                    row.append(["-"])
+                    continue
+                independent_totals[group.group_id] += plane.independent_size_bytes
+                row.append(
+                    _stride_lines(fields)
+                    + [
+                        f"pages={group.page_count:,}",
+                        f"total={plane.independent_size_bytes:,} B",
+                    ]
+                )
+                continue
+            if group.independent:
+                row.append(["-"])
+                continue
             if not fields:
                 row.append([f"hole={plane.bytes_per_lcm_block:,} B/parent"])
                 holes[group.group_id] += plane.bytes_per_lcm_block
@@ -136,6 +162,14 @@ def format_cache_layout(plan: CacheMemoryPlan) -> str:
     totals = [["TOTAL / parent", f"{resident_parent_bytes:,} B"]]
     for group in plan.groups:
         group_id = group.group_id
+        if group.independent:
+            totals.append(
+                [
+                    f"independent_total={independent_totals[group_id]:,} B",
+                    f"usable_blocks={group.page_count - 1:,}",
+                ]
+            )
+            continue
         payload = payloads[group_id]
         padding = paddings[group_id]
         hole = holes[group_id]

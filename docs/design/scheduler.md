@@ -51,8 +51,8 @@ not cross a state transition or outlive the request.
 
 Each forward row carries an **execution slot** (`ForwardBatch.execution_slots`,
 `Request::ExecutionSlot`) in `1..max_batch_size`, indexing per-slot execution
-workspace outside KV pages (e.g. KDA retained decode records) so it does not
-grow with `max_resident_requests`:
+workspace outside KV pages, including GDN and KDA retained decode records.
+Its capacity follows `max_batch_size`.
 
 - **D role:** the decode permit (`-1` on `plan.remote_prefill` before permit
   acquisition).
@@ -162,9 +162,9 @@ not use one): an owner process keeps the pool's index
 (`SharedL2Pool`, the Host L2 code over pages it holds no bytes of) and
 provider processes its bytes. The main rule is three sentences:
 
-1. At the head of each scheduling round a rank sends the prefixes of
-   its newly arrived prompts to the pool's owner in one blocking call, and
-   applies the answers before it plans.
+1. While a forward runs, a rank may ask the owner about newly waiting
+   prompts asynchronously. Before planning, it refreshes unsettled prompts
+   in one blocking call and applies the answers.
 2. A hit is admitted like a local Host L2 hit: Device pages are allocated,
    the pages are read from the pool by RDMA behind the forward, and the
    prompt computes only the tokens after the hit.
@@ -176,15 +176,21 @@ The scheduler's part of each sentence follows. The loop's part, and the one
 list of the special cases with where each is handled, is the *Shared L2
 pool* entry of `event-loop.md`.
 
-- *Lookups.* `StartSharedL2Lookups()` hands the runtime each waiting prompt's
-  lookup once, and none for a prompt whose Device prefix already covers what
-  it may reuse. Before a plan the runtime asks the owner about all of them
-  in one request, waits for the reply and applies the answers
-  (`ApplySharedL2Answers`), each of which names its prompt by its request
-  id; a `Submitted` prompt is absent from forward candidates until its
-  lookup is settled, that is answered or turned out not to be needed
-  (`AdmissionResources::shared_l2_lookup_state`). A miss is an answer that
-  names no page, and its prompt computes.
+- *Lookups.* A submitted prompt can enter a forward batch only when its
+  `AdmissionResources::shared_l2_lookup_state` is `kSettled`.
+  During a forward, `StartProvisionalSharedL2Lookups()` probes Device
+  and asks the pool about newly waiting prompts whose reusable prefix
+  the Device does not cover. A provisional answer updates the waiting
+  work estimate and pins its hit. A full Device hit also needs a recheck
+  because the probe holds no Device blocks. A prompt with no reusable
+  tokens can settle immediately.
+  Before planning, `StartSharedL2Lookups()` probes Device again for
+  provisional lookups, including unanswered ones. It settles full
+  Device hits and asks the owner about the rest in the same batch as
+  new prompts. Another rank may have published a longer prefix.
+  The runtime must discard superseded replies and release their unused
+  tickets. `ApplySharedL2Answers()` matches replies by request ID, so
+  only the current lookup's reply may be passed to it.
 - *Hits.* An answer becomes proxy Host entries, each standing for a pool
   page the owner pinned under the answer's ticket; from there admission,
   junction cuts and load-back are the Host L2 code. The prompt's
@@ -196,23 +202,27 @@ pool* entry of `event-loop.md`.
   releases the tickets left without an entry: an entry nothing
   holds stays while a later one of its ticket is held, and the owner keeps
   the ticket's pages pinned meanwhile.
-- *Writes.* Publications are written to the pool from the write-through
-  store queue (`TierTransferManager::StartSharedL2Writes`): at most
-  `max_writes_in_flight` writes of `max_keys_per_write` blocks are in
-  flight, and only those pin their Device sources, until the runtime reports
-  each one done; the rest wait as keys. A plan starts them after its
-  admissions; a request's finish starts them too, before its pages are
-  released, so that the next plan's admissions cannot evict the pages those
-  writes read, and the next plan carries those writes, even one that runs no
-  forward. Because the rank's Host tier is only a short-lived proxy of active
+- *Writes.* When a request finishes and all its forwards have landed,
+  the scheduler pins its Device blocks before cache deduplication. The
+  Device index may point to a block another forward is still writing.
+  `StartEarlySharedL2Writes` selects queued keys backed by these pins in
+  one pass. The runtime can submit those writes immediately.
+  `StartSharedL2Writes` takes keys from the front of the same queue for
+  the next plan. The client holds these writes until the forwards in
+  flight when the plan was built have committed. Both paths skip
+  duplicates and ended sessions and share the limits of
+  `max_writes_in_flight` writes and `max_keys_per_write` blocks per write.
+  Each started write holds its Device blocks until acknowledgement.
+  Remaining candidates wait as keys.
+  Because the rank's Host tier is only a short-lived proxy of active
   lookups, finish skips leading prefix pages confirmed in the pool at
   admission or freshly queued by contiguous streaming publications
   (`CacheProgress::shared_l2_covered_prefix_pages`) and queues only the
   remaining full pages, any published tail, and any newly published
-  page-aligned State checkpoint on an already-covered boundary. A write carries each State
-  checkpoint among its blocks (its tokens, page hashes and tail), which the
-  owner's checkpoint retention ranks by. The runtime relays the plan's shared L2 ops (write, release,
-  touch) to its pool client and none blocks it.
+  page-aligned State checkpoint on an already-covered boundary. Each write
+  carries the tokens, page hashes and tail of its State checkpoints for the
+  owner's retention policy. The runtime submits writes, releases and
+  touches to its pool client without blocking.
 
 A first admission with no free request-pool row skips prefix matching; with
 prefix caching, the prompt was hashed when it was submitted. This is a slot
@@ -255,7 +265,9 @@ The pending match views the request-owned hashes. Mutable execution progress
 copies the reused prefix only after admission succeeds.
 KV-event descriptors are also registered only after first admission succeeds,
 before any new cache publication, so capacity-blocked retries do not rebuild
-them.
+them; cold absent pages are deferred until their publication, while Host-warm
+extension pages and any resident, undescribed lower-tier full pages (for
+example, after an L3 read into Host) are registered at admission.
 
 An eviction write-back releases its Device entries before its Host segment
 becomes visible. If recorded or in-flight segment keys would extend a submitted
@@ -513,11 +525,11 @@ carried prompt could make the chunk's own request that victim.
 **New prompts retain submission order by default.**
 `--prefill-scheduling-policy short-prefill-first` opts in to ordering by prompt
 tokens minus currently reusable Device or Host prefixes, plus any tokens
-replayed to regenerate replayable groups; equal work preserves submission
-order. Resident chunks retain priority. The policy applies to P and fused
+replayed to regenerate replayable groups. Resident chunks retain priority. The policy applies to P and fused
 local prefill; D's remote admission and decode ordering are unchanged.
 
-Only the oldest waiting prompt counts successful later first admissions.
+With the default `--short-prefill-aging bypass`, only the oldest waiting prompt
+counts successful later first admissions. Equal-ranked prompts keep submission order.
 After eight, it receives selection priority; once it starts or leaves, the
 next oldest gets its own allowance. Priority is reevaluated after each
 admission, including within one batch. Failed admissions and resident chunks
@@ -540,6 +552,20 @@ counts; a resident chunk granted capacity does not.
 Priority cannot bypass resource or transfer dependencies. In the new-prompt
 phase an inadmissible protected prompt does not block other admissible
 requests; in a fill, its capacity failure ends the fill, as any prompt's does.
+
+With `--short-prefill-aging wait-rounds`, each waiting prompt ages once per
+local prefill scheduling opportunity. The scheduler counts the round before
+admission, even when a resident chunk consumes the budget or all candidates
+are waiting for an eviction write-back. A round that admits several prompts
+still counts once. Decode-only rounds imposed by the prefill gate do not count.
+From the fourth eligible round, the ranking cost is capped at the full configured
+chunk budget. On equal cost, prompts that have reached the threshold come first,
+then the one with more waiting rounds. Ties keep submission order. A steady
+stream of shorter prompts can still delay a long one.
+
+With `--short-prefill-aging none`, waiting prompts are ranked by remaining
+work throughout their wait. Ties keep submission order. A longer prompt can
+wait indefinitely while shorter prompts continue to arrive.
 
 Both policies share the same admission and execution path. Ranking does not
 reserve pages or replace the admission-time cache check. With the option
@@ -1289,10 +1315,13 @@ admission wait.
 
 Speculative decode admission grows from the committed token frontier plus the verify
 spans still in flight, the span being scheduled and the next span, which the
-draft steps write; that last span stops at the request's token limit, so it
-stays inside the admission limit, a request without a declared budget reserves
-none, and the capacity model charges it per live request. Already reserved slots
-cover that extent first. A prefill interruption must not charge the same
+draft steps write. The next draft anchor is bounded by the request's token
+limit, but its complete block remains backed beyond that limit: non-causal
+block attention reads those positions even when only the first proposals
+can be emitted. Both single-request and concurrent capacity bounds charge
+that full draft window. A request without a declared budget reserves no
+additional draft window. Already reserved slots cover that extent first.
+A prefill interruption must not charge the same
 speculative slots again when decode resumes; otherwise rejected draft tokens
 accumulate in the logical tables beyond the context-length bound.
 
@@ -1529,7 +1558,7 @@ publications of a live request and the finish-time flush (write-through only)
 are issued with
 `StoreSourceGuard::kPinnedUntilAck`: the ticket holds a `CacheBlockRef` on
 each source, so the block stays cached and unevictable — the admission planner
-cannot take it, `ClearDeviceCache` refuses, `NumNewlyReleasableLcmBlocks` does
+cannot take it, `ClearDeviceCache` refuses, `EstimateReleasableCapacity` does
 not count it — until `CompleteWriteBack` publishes the Host entry and drops the
 pin. Nothing else needs to know the copy is in flight, so the runtime copies
 on its own stream and no forward waits. A cached block is never written again
@@ -1742,7 +1771,16 @@ prefill policy selects the request, ordinary first-chunk admission rechecks
 the local Device and Host hits and grants the pages for load-back and suffix
 computation together.
 A full landing quota alone does not advance either GDS watermark. Actual cache
-evictions follow the ordinary tier policy.
+evictions follow the ordinary tier policy. Both `NextExecutionPlan()` and the
+saturated-queue entry point `PreparePrefetch()` run the exact same unbounded
+`L3 -> Disk -> Peer` prefetch stage (`preparePrefetchStage`, with no per-round
+request budget) and shared operation collection (`collectPrefetchOperations`):
+`StorageTick` settles already-completed Disk/L3 reads before checking
+`wait_timeout_us`, and `PreparePrefetch()` emits no forward batch, device cache
+ops, or background cleaning. Deferring peer lookup while local Disk read
+credits are transiently busy uses a deadline on `peer_now_us_`
+(`min(50 ms, disk_config.wait_timeout_us)`) so timeout behavior stays
+independent of `EventLoop` polling cadence under `async_complete`.
 
 **Reserve: the decode slot, nothing else.** The completing chunk reserves
 `decode_input_tokens` like every role, because the drafter writes the first
@@ -2599,7 +2637,15 @@ an old abort.
 
 ## Deferred recurrent state
 
-With deferred recurrent replay enabled, ordinary decode completion advances
+Retained KDA and GDN histories use the same `ExecutionPlan.state_folds`. The
+device commits state for requests that end in a forward. A host-only end
+aborts without publishing a checkpoint. Retraction lists the victim's live
+State pages and execution slot, including when a publication survives a
+failed snapshot allocation. The runtime folds them before snapshot, store
+and reuse. The holder allows peer PINs for each published State page after
+the replica acknowledges its commit.
+
+With single-round GDN replay enabled, ordinary decode completion advances
 the token frontier as usual. The GPU owns the replay record. The runtime
 uses the request slots already carried by snapshot operations and tracks the
 last decode slot for request releases and scheduler aborts. It materializes

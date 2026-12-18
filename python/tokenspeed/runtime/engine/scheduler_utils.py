@@ -159,6 +159,8 @@ def make_config(
     checkpoint_retention_requests: int | None = None,
     checkpoint_retention_leaf_distance: int | None = None,
     prefill_chunk_yield_tokens: int = 0,
+    kv_cache_proactive_eviction_watermark: float | None = None,
+    kv_cache_proactive_eviction_fraction: float | None = None,
     shared_l2_config: SharedL2Config | None = None,
 ) -> SchedulerConfig:
     """Build the C++ scheduler's configuration.
@@ -211,6 +213,10 @@ def make_config(
             tier holds retraction images only.
         evict_host_tail_checkpoints_first: With local LRU write-back, evict
             dirty Host-only partial-page State checkpoints before other dirty entries.
+        kv_cache_proactive_eviction_watermark: Target KV occupancy. Set together
+            with the fraction or omit both to disable proactive eviction.
+        kv_cache_proactive_eviction_fraction: Fraction of the headroom deficit
+            to reclaim each round.
         prefill_decode_interval: ``--prefill-decode-interval``: decode rounds
             owed to the running decodes after each round that schedules a
             prefill chunk, unless no decode can run, and the most rounds it
@@ -370,6 +376,12 @@ def make_config(
         cfg.drop_short_prompt_end_checkpoints = True
     if prefix_cache_evict_policy != "lru":
         cfg.prefix_cache_evict_policy = prefix_cache_evict_policy
+    if kv_cache_proactive_eviction_watermark is not None:
+        cfg.kv_cache_proactive_eviction_watermark = (
+            kv_cache_proactive_eviction_watermark
+        )
+    if kv_cache_proactive_eviction_fraction is not None:
+        cfg.kv_cache_proactive_eviction_fraction = kv_cache_proactive_eviction_fraction
     if evict_host_tail_checkpoints_first:
         cfg.evict_host_tail_checkpoints_first = True
     if prefix_cache_gds_prefill_cost is not None:
@@ -433,6 +445,7 @@ def pool_to_cache_groups(pool: Any) -> list:
             spec,
             total_pages=counts[spec.group_id],
             cache_blocks_per_lcm_block=packing[spec.group_id],
+            l1_mapped_host_pool=spec.group_id in contract.independent_group_ids,
         )
         for spec in contract.group_specs
     ]
@@ -857,10 +870,12 @@ class PackedBlockTables(NamedTuple):
         tables: Per-group int32 views into the one device storage.
         tables_cpu: The same tables as views into one pinned host copy, for
             planning that must not wait on the device; empty unless asked for.
+        spans: Per-group ``(released, pages)`` bounds from the same scheduler read.
     """
 
     tables: dict[str, torch.Tensor]
     tables_cpu: dict[str, torch.Tensor]
+    spans: dict[str, np.ndarray]
 
 
 def block_tables_from_forward_op(
@@ -898,9 +913,10 @@ def packed_block_tables_from_forward_op(
     page indices, null hole = 0 preserved, ragged-row padding -1. No
     base-offset companion -- the cache path never compacts.
 
-    On NPU, upload the absolute pinned host tables directly for both extends
-    and decodes so neither path launches the Ascend compact-row expansion
-    kernel. Otherwise all groups ride one compact H2D copy and one kernel
+    On Ascend 950, decode uploads compact windows when the transfer savings
+    amortize expansion. Ascend uses the absolute upload for host mirrors and
+    small savings. Other Ascend devices always use the absolute upload.
+    In the compact path all groups ride one H2D copy and one kernel
     rebuilds them into one device storage; the returned per-group views share
     it, which is the precondition of the routers' one-launch fill of every
     group (``GroupTableStacks.fill``). Per-group uploads would fail its
@@ -931,7 +947,7 @@ def packed_block_tables_from_forward_op(
     Returns:
         Device and (with ``host_tables``) host per-group tensor views in
         ``expected_group_ids`` order when supplied, otherwise preserving
-        producer order.
+        producer order, together with the row spans read while packing.
 
     Raises:
         ValueError: If strict contract validation or a row span fails before
@@ -1075,17 +1091,22 @@ def packed_block_tables_from_forward_op(
         if host_tables:
             out_cpu[key] = torch.empty((rows, 0), dtype=torch.int32)
     if not packable:
-        return PackedBlockTables(out, out_cpu)
+        return PackedBlockTables(out, out_cpu, spans_by_id)
     pin_memory = device.type in ("cuda", "npu")
-    if device.type == "npu":
-        staged = _stage_packed_tables(packable, total, pin_memory=pin_memory)
-        # Upload the complete pinned host tables directly on Ascend to
-        # avoid _expand_block_table_rows_kernel on both prefill and decode.
-        packed = staged.to(device, non_blocking=True)
-    else:
+    from tokenspeed_kernel.ops.metadata import uses_compact_block_table_upload
+
+    if uses_compact_block_table_upload(
+        device,
+        host_tables=host_tables,
+        absolute_entries=total,
+        window_shapes=(arr.shape for _, arr, _, _, _ in packable),
+    ):
         packed = _expand_packed_windows(packable, total, device, pin_memory)
         if host_tables:
             staged = _stage_packed_tables(packable, total, pin_memory=pin_memory)
+    else:
+        staged = _stage_packed_tables(packable, total, pin_memory=pin_memory)
+        packed = staged.to(device, non_blocking=True)
     if host_tables:
         for key, arr, columns, offset, _ in packable:
             shape = (arr.shape[0], columns)
@@ -1095,7 +1116,7 @@ def packed_block_tables_from_forward_op(
         shape = (arr.shape[0], columns)
         size = shape[0] * shape[1]
         out[key] = packed[offset : offset + size].view(shape)
-    return PackedBlockTables(out, out_cpu)
+    return PackedBlockTables(out, out_cpu, spans_by_id)
 
 
 def _stage_packed_tables(packable, total: int, *, pin_memory: bool) -> torch.Tensor:

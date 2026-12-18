@@ -5,13 +5,13 @@ Use this reference to coordinate checkpoint and distributed weight updates, weig
 ## Weight versions
 
 The weight loads (see [RL weight updates](#rl-weight-updates)) take an
-optional `weight_version`. With L3 storage on, it names the namespace that new
+optional `weight_version`. With L3 storage or peer prefix sharing on, it names the namespace that new
 pages publish under (`--weight-version` names the first one), and it changes
 only after the load succeeds on every rank. A new `weight_version` requires
 `flush_cache=True`, and a flushed load must name its version, so independent
 checkpoints cannot share a namespace. Intermediate loads pass `None` to keep
-the current one until the last load flushes. Without L3 storage the engine
-keeps no version.
+the current one until the last load flushes. Without L3 storage and peer
+prefix sharing the engine keeps no version.
 
 ## RL weight updates
 
@@ -109,6 +109,29 @@ up with the `weights` tag, retaining their addresses and contents. Other device
 memory, including communication workspaces such as symmetric memory or DeepEP
 buffers and prefill CUDA graph capture pools, stays resident.
 
+Two independent switches return rank-local Host pages to the OS during
+weight sleep. Both default to off. Enable either or both.
+
+| Switch | Pages released | Minimum `ts-host` protocol |
+| --- | --- | --- |
+| `--release-host-cache-on-sleep` | Host L2 prefix KV, including its index entries | 4 |
+| `--release-snapshot-on-sleep` | Idle retraction snapshot KV, excluding the slot-state arena | 5 |
+
+Snapshot-only sleep keeps the Host L2 prefix index and data. It requires a
+retraction snapshot pool. Both switches require NVIDIA CUDA, memory saver,
+local KVStore and a positive `--kvstore-host-register-chunk-size`. Shared L2,
+Disk, L3 and peer prefix sharing are unsupported.
+
+A KV-only pause keeps both pools. Release `kv_cache` before or with `weights`.
+All ranks must agree on the switches, drain outstanding copies and confirm
+that no suspended or restoring request needs the pages. Once all ranks have
+drained their requests, copies and cache references have 30 seconds to clear.
+A timeout leaves pages mapped. Retrying starts a fresh timeout.
+Resume `weights` before or with `kv_cache` to re-pin empty pages for the
+selected pools at their original addresses. Each wake rechecks available Host
+memory and any hard cgroup limit, even without a NUMA binding. Insufficient
+memory or a registration failure prevents a successful wake.
+
 With attention DP, every rank must stop admissions and drain before any rank
 releases memory. Send the release to every DP engine concurrently; a release
 itself stops admissions, so a separate pause is unnecessary. A peer explicitly
@@ -161,7 +184,9 @@ provide canonical checkpoint shapes), only the new shards' header validity is
 checked, without a held-source shape comparison. A failure after
 the load has started says that the worker's weights may now mix the two
 checkpoints: reload a complete checkpoint or restart the engine before relying
-on its output. The weight version does not advance on any failure.
+on its output. When MoE weights are shared across ranks, a non-unit KV-cache
+scale on any rank rejects the disk update before ranks refresh shared weights
+or run post-load hooks. The weight version does not advance on any failure.
 
 ### Unsupported CUDA-IPC updates
 
@@ -218,7 +243,8 @@ like the distributed update does.
 with one default: a flushed Mooncake update publishes `weight_version =
 str(version)` when none is given (an explicit value wins). An unflushed
 update keeps the current namespace unless one is given, and with L3 storage
-a new `weight_version` still requires `flush_cache=true`. A successful update
+or peer prefix sharing a new `weight_version` still requires
+`flush_cache=true`. A successful update
 stamps the version into generation metadata.
 
 ### Trainer-side contract

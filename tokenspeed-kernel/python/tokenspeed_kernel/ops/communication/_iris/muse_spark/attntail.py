@@ -986,7 +986,7 @@ def muse_attntail_attention(
         m_i, l_i, acc = stream_split_pipelined(
             program, q, m_i, l_i, acc, k_cache_ptr, v_cache_ptr, NUM_STAGES
         )
-    program.store_split(acc, l_i, m_i)
+    program.store_split(acc, l_i, m_i, CACHE=".wt")
     if program.arrive(counters_ptr) == cfg.NUM_KV_SPLITS - 1:
         muse_attntail_store_attention(program, gate, att_buffer, EPS)
         gl.store(counters_ptr + program.split_counter_offset(), 0)

@@ -56,12 +56,13 @@ from tokenspeed.runtime.layers.attention.backends.hybrid.linear import (  # noqa
     HybridLinearAttnBackend,
 )
 from tokenspeed.runtime.layers.attention.backends.state.kda import (  # noqa: E402
-    KDA_PREFILL_BACKENDS,
     KdaAttnBackend,
 )
 
 
-def _graph(buckets, *, sizes, query, command, dp_size=1, narrowing=False):
+def _graph(
+    buckets, *, sizes, query, command, dp_size=1, narrowing=False, ordinary_only=False
+):
     """A PrefillGraph carrying only what ``_capture_all_buckets`` reads.
 
     ``query`` and ``command`` are separate so a test can make them disagree;
@@ -80,6 +81,7 @@ def _graph(buckets, *, sizes, query, command, dp_size=1, narrowing=False):
         max_num_seqs=8,
         data_parallel_size=dp_size,
         prefill_graph_capture_batch_sizes=sizes,
+        prefill_graph_ordinary_only=ordinary_only,
     )
     graph.dp_size = dp_size
     graph.commands = []
@@ -189,6 +191,49 @@ def test_dp_and_narrowing_capture_no_inline_shapes() -> None:
         assert not any(capture for _b, _bs, capture in graph.commands)
 
 
+@pytest.mark.parametrize("ordinary_only", [False, True])
+def test_a_layerwise_prefill_role_captures_only_the_ordinary_graphs(
+    ordinary_only,
+) -> None:
+    """``--enable-layerwise-prefill-graph`` on a role streaming KV layerwise
+    (``ModelExecutorConfig.prefill_graph_ordinary_only``) drops every inline
+    variant and keeps every ordinary bucket; otherwise the plan is unchanged."""
+    graph = _graph(
+        [64, 32],
+        sizes=[1, 2],
+        query=lambda _bucket, _bs: True,
+        command=lambda _bucket, _bs: True,
+        ordinary_only=ordinary_only,
+    )
+
+    graph._capture_all_buckets(None, None, NULL_MEMORY_DELTA_OBSERVER)
+
+    inline = {key for key in graph._captures if key[1] is not None}
+    assert {(64, None), (32, None)} <= set(graph._captures)
+    assert inline == (set() if ordinary_only else {(64, 1), (64, 2), (32, 1), (32, 2)})
+    written = {(b, bs) for b, bs, capture in graph.commands if capture}
+    assert written == inline
+
+
+def test_an_armed_step_counter_never_replays_an_inline_variant() -> None:
+    """The ordinary-only plan drops only graphs replay cannot reach: once the
+    layerwise step counter is armed, no live extend selects an inline variant,
+    even one that was captured."""
+    graph = _graph(
+        [64, 32],
+        sizes=[1, 2],
+        query=lambda _bucket, _bs: True,
+        command=lambda _bucket, _bs: True,
+    )
+    graph._capture_all_buckets(None, None, NULL_MEMORY_DELTA_OBSERVER)
+    ctx = SimpleNamespace(forward_mode=ForwardMode.EXTEND, bs=1, input_num_tokens=8)
+    graph.attn_backend.step_counter = None
+    assert graph._merged_capture_bs(64, ctx) == 1
+
+    graph.attn_backend.step_counter = object()
+    assert all(graph._merged_capture_bs(bucket, ctx) is None for bucket in (64, 32))
+
+
 def test_the_base_backend_admits_nothing_and_its_command_agrees() -> None:
     extend = ForwardMode.EXTEND
     assert AttentionBackend.admits_prefill_graph(object(), 8, 1, extend) is False
@@ -230,21 +275,20 @@ def test_the_hybrid_wrapper_needs_its_own_counter_and_the_inner_answer() -> None
         assert any(c[0] == "prepare" for c in calls) is expected
 
 
-@pytest.mark.parametrize("backend_name", ["cutedsl_kda", "cudnn"])
-def test_kda_admits_only_the_enabled_capacity_extend_path(backend_name) -> None:
+def test_kda_admits_only_the_enabled_capacity_extend_path() -> None:
     extend = ForwardMode.EXTEND
     backend = KdaAttnBackend.__new__(KdaAttnBackend)
     backend._prefill_graph_enabled = True
-    backend.kda_backend = backend_name
+    # As a prefill kernel planning from capacity alone declares.
+    backend._prefill_supports_capacity = True
     backend.step_counter = None
     assert backend.admits_prefill_graph(8, 1, extend) is True
     assert backend.admits_prefill_graph(8, 1, ForwardMode.DECODE) is False
 
-    refusals = [("step_counter", object()), ("_prefill_graph_enabled", False)]
-    refusals += [
-        ("kda_backend", name)
-        for name in KDA_PREFILL_BACKENDS
-        if name not in ("cutedsl_kda", "cudnn")
+    refusals = [
+        ("step_counter", object()),
+        ("_prefill_graph_enabled", False),
+        ("_prefill_supports_capacity", False),
     ]
     for attr, value in refusals:
         restore = getattr(backend, attr)

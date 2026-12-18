@@ -1158,9 +1158,13 @@ setup(
             "_cuda/*.cuh",
         ],
         # Committed TunableOp results (tuned BLAS solutions), one per GPU.
+        "tokenspeed_kernel.ops.gemm": ["_cublaslt/configs/*.csv"],
         "tokenspeed_kernel.ops.gemm._hipblaslt": ["configs/*.csv"],
         "tokenspeed_kernel.thirdparty.cuda": [
             "objs/**/*.so",
+            "csrc/full_vocab_scoring.cu",
+            "csrc/full_vocab_scoring_topk.cuh",
+            "csrc/full_vocab_scoring_LICENSE",
             "csrc/kimi3_router.cu",
             # Vendored FlashInfer/Cake Kimi-K3 front programs, JIT-built like the router.
             "csrc/kimi3_latent_front/*.cu",
@@ -1178,12 +1182,21 @@ setup(
             "LICENSE",
             "README.md",
         ],
-        # Optional JIT adapters: fused AllGather quantization and the
-        # stand-alone block-scaled batched GEMM.
+        # Optional JIT adapters: fused AllGather quantization, the
+        # stand-alone block-scaled batched GEMM, and the routed MXFP4 SiTU
+        # MoE's stand-alone trtllm-gen FC1 (with its FC2 config queries).
+        "tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor": [
+            "LICENSE",
+            "NOTICE",
+        ],
+        "tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.prims_ts": [
+            "prims_ts_attn_score_configs.json",
+        ],
         "tokenspeed_kernel.thirdparty.flashinfer": [
             "allgather_quant.cu",
             "sm90_moe.patch",
             "trtllm_block_scaled_bmm.cu",
+            "trtllm_mxfp4_situ_fc1.cu",
         ],
         # Vendored MiniMax MSA CuTe sources: cute/ has no __init__.py (it is
         # loaded via the upstream sys.path bootstrap), so ship it as data.

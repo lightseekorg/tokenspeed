@@ -30,6 +30,14 @@ prepared variants using the existing shape and topology policies. Different
 staging geometries have separate synchronization buffers because their workgroup
 IDs cover different element ranges. Triton RSAG remains independent.
 
+A generic state, which `IrisBackend` creates for a group the model did not
+prepare, covers the group's window (`iris_all_reduce_max_bytes`) both staged
+and producer-direct: 16 MiB at TP4 and TP8 on gfx950, where the pulls beat
+RCCL at every measured size, and the 512 KiB staged / 1 MiB producer-direct
+defaults elsewhere. That keeps decode verify rows and prefill chunks up to
+2048 rows of 4096 on Iris. The state stays inside the heap's minimum size, so
+the window costs no device memory; larger payloads take RCCL.
+
 A model can also install its prepared `ProducerAllReduce` as a group's ordinary
 all-reduce. The backend then reduces caller-owned BF16 tensors in place through
 `reduce_ordinary`: Lamport windows directly, the TP4 push window with a copy
@@ -194,8 +202,20 @@ normalize them there, and gather the 8x smaller sums through the Lamport
 one-shot mailbox. With Muse's output-column-split down copy, owned-row batches
 instead gather the sorted MXFP4 intermediate slices, and ranks add their FP32
 partial sums of squares in rank order for the routed RMSNorm. Per-program flags
-pair the same tokens on every rank in each phase; each kernel exits after
-peers finish reading its symmetric buffers.
+pair the same tokens on every rank in each phase. Each kernel's entry wait
+passes only after every peer launched it, and so finished its earlier launches
+and their reads. Owned-row decode layers use that as the reuse guard and skip
+the exit waits of the attention and expert reduce-scatters and the MoE-input
+and row gathers: no local write reaches the source a peer may still read
+before the group's next collective enters (`MuseIrisState`, "Owned-row exit
+waits", lists the regions; the state raises on a write that breaks it). The
+residual boundary writes the next layer's input rows straight into the row
+gather's pull scratch with write-through stores, so the gather skips its
+staging copy and release. Startup compiles these exit-free variants
+(`warmup_owned_exit_free`), since decode capture may not reach the owned-row
+window. Prefill, the QKVG all-to-all rows, INT8 payloads, draft taps, the
+column-split intermediate exchange and each forward's last gather keep their
+exit waits.
 
 Batches below the reduce-scatter range complete their routes column-owned in
 one launch, with its own mailboxes and per-(token, owner) stages: rank q sums

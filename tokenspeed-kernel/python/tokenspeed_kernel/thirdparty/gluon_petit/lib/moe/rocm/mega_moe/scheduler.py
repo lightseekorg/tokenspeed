@@ -51,7 +51,9 @@ class MegaMoETwoStageScheduler(DeviceTemplate):
         self.kLinear1Tiles = Config.kInterDim // Config.kStage1GroupN
         self.kLinear2Tiles = Config.kComputeHiddenSize // Config.kGroupN
         self.kStage1M = Config.kGroupM
-        self.kTokenCountBits, self.kTokenCountMask = 17, (1 << 17) - 1
+        # Each expert's receive count and first pool block are two words, so
+        # the count is bounded by the pool the capacity sizes, not a bit field:
+        # every token of every rank may route to one expert.
         self.kExpertLaneMask = (1 << min(64, self.kNumExpertsPerRank)) - 1
 
     @device_method
@@ -60,7 +62,11 @@ class MegaMoETwoStageScheduler(DeviceTemplate):
 
     @device_method
     def FetchRecvSumPerExpert(self, state, wtid):
-        """Wait for all dispatch producers and cache expert counts/block offsets."""
+        """Wait for all dispatch producers and cache expert counts/block offsets.
+
+        Each lane of ``expert_metadata_[i]`` holds expert ``i * 64 + lane``'s
+        ``(receive count, first pool block)``.
+        """
         wtid = l.arange(
             0, 64, layout=l.BlockedLayout([1], [64], [l.num_warps()], [0])
         ).to(l.uint32)
@@ -76,7 +82,7 @@ class MegaMoETwoStageScheduler(DeviceTemplate):
             )
             while first(amdgcn_ballot(pending)) != 0:
                 current = load_words(
-                    state.workspace_.br_,
+                    state.workspace_.local_,
                     expert * 8,
                     self.Workspace.RecvSumCounterOffset(0),
                     2,
@@ -92,8 +98,17 @@ class MegaMoETwoStageScheduler(DeviceTemplate):
             inclusive = wave_inclusive_sum(blocks)
             block_base = preceding_blocks + inclusive - blocks
             preceding_blocks += group_gather(inclusive, 63, 64)
-            expert_metadata += (value[0] | (block_base << self.kTokenCountBits),)
+            expert_metadata += ((value[0], block_base),)
         return SchedulerState(state.workspace_, expert_metadata)
+
+    @device_method
+    def ExpertMetadata(self, state, expert: l.constexpr):
+        """Expert ``expert``'s ``(receive count, first pool block)``, wave-uniform."""
+        tokens, block_base = state.expert_metadata_[expert // 64]
+        return (
+            first(group_gather(tokens, expert % 64, 64)),
+            first(group_gather(block_base, expert % 64, 64)),
+        )
 
     @device_method
     def EmptyWork(self):
@@ -106,16 +121,11 @@ class MegaMoETwoStageScheduler(DeviceTemplate):
         wtid = l.arange(
             0, 64, layout=l.BlockedLayout([1], [64], [l.num_warps()], [0])
         ).to(l.uint32)
-        last_metadata = group_gather(
-            state.expert_metadata_[(self.kNumExpertsPerRank - 1) // 64],
-            (self.kNumExpertsPerRank - 1) % 64,
-            64,
+        last_tokens, last_base = self.ExpertMetadata(state, self.kNumExpertsPerRank - 1)
+        total_blocks = (
+            last_base
+            + (last_tokens + self.kSortedTokenBlock - 1) // self.kSortedTokenBlock
         )
-        last_metadata = first(last_metadata)
-        last_tokens = last_metadata & self.kTokenCountMask
-        total_blocks = (last_metadata >> self.kTokenCountBits) + (
-            last_tokens + self.kSortedTokenBlock - 1
-        ) // self.kSortedTokenBlock
         linear1_work = total_blocks * self.kLinear1Tiles
         if logical_id < linear1_work:
             phase = l.full((), 0, l.uint32)
@@ -130,9 +140,7 @@ class MegaMoETwoStageScheduler(DeviceTemplate):
             if phase_id >= total_blocks * tiles_per_block:
                 return False, self.EmptyWork()
         for i in l.static_range(self.kNumExpertsPerLane):
-            lane_metadata = state.expert_metadata_[i]
-            lane_tokens = lane_metadata & self.kTokenCountMask
-            lane_base = lane_metadata >> self.kTokenCountBits
+            lane_tokens, lane_base = state.expert_metadata_[i]
             lane_blocks = (
                 lane_tokens + self.kSortedTokenBlock - 1
             ) // self.kSortedTokenBlock
@@ -147,9 +155,8 @@ class MegaMoETwoStageScheduler(DeviceTemplate):
             matches = first(matches)
             if matches != 0:
                 expert = amdgcn_ctz64(matches)
-                metadata = first(group_gather(lane_metadata, expert, 64))
-                tokens = metadata & self.kTokenCountMask
-                block_base = metadata >> self.kTokenCountBits
+                tokens = first(group_gather(lane_tokens, expert, 64))
+                block_base = first(group_gather(lane_base, expert, 64))
                 block_in_expert = target_block - block_base
                 work = Work(
                     phase,
@@ -175,9 +182,7 @@ class MegaMoETwoStageScheduler(DeviceTemplate):
         tile = logical_id % self.kLinear1Tiles
         if self.kStage1M == self.kSortedTokenBlock:
             for i in l.static_range(self.kNumExpertsPerLane):
-                lane_metadata = state.expert_metadata_[i]
-                lane_tokens = lane_metadata & self.kTokenCountMask
-                lane_base = lane_metadata >> self.kTokenCountBits
+                lane_tokens, lane_base = state.expert_metadata_[i]
                 lane_blocks = (
                     lane_tokens + self.kSortedTokenBlock - 1
                 ) // self.kSortedTokenBlock
@@ -192,9 +197,8 @@ class MegaMoETwoStageScheduler(DeviceTemplate):
                 matches = first(matches)
                 if matches != 0:
                     expert = amdgcn_ctz64(matches)
-                    metadata = first(group_gather(lane_metadata, expert, 64))
-                    tokens = metadata & self.kTokenCountMask
-                    block_base = metadata >> self.kTokenCountBits
+                    tokens = first(group_gather(lane_tokens, expert, 64))
+                    block_base = first(group_gather(lane_base, expert, 64))
                     block_in_expert = target_stage1_block - block_base
                     return True, Work(
                         l.full((), 0, l.uint32),
@@ -213,13 +217,14 @@ class MegaMoETwoStageScheduler(DeviceTemplate):
         found = l.full((), False, l.int1)
         work = self.EmptyWork()
         while expert < self.kNumExpertsPerRank and not found:
-            lane_metadata = state.expert_metadata_[0]
+            lane_tokens = state.expert_metadata_[0][0]
             if self.kNumExpertsPerLane == 2:
-                lane_metadata = l.where(
-                    expert < 64, state.expert_metadata_[0], state.expert_metadata_[1]
+                lane_tokens = l.where(
+                    expert < 64,
+                    state.expert_metadata_[0][0],
+                    state.expert_metadata_[1][0],
                 )
-            metadata = first(group_gather(lane_metadata, expert % 64, 64))
-            tokens = metadata & self.kTokenCountMask
+            tokens = first(group_gather(lane_tokens, expert % 64, 64))
             stage1_blocks = (tokens + self.kStage1M - 1) // self.kStage1M
             physical_blocks = (
                 tokens + self.kSortedTokenBlock - 1
@@ -248,14 +253,9 @@ class MegaMoETwoStageScheduler(DeviceTemplate):
 
     @device_method
     def GetStage2Work(self, state, wtid, stage2_id):
-        last_metadata = group_gather(
-            state.expert_metadata_[(self.kNumExpertsPerRank - 1) // 64],
-            (self.kNumExpertsPerRank - 1) % 64,
-            64,
+        last_tokens, last_base = self.ExpertMetadata(state, self.kNumExpertsPerRank - 1)
+        total_blocks = (
+            last_base
+            + (last_tokens + self.kSortedTokenBlock - 1) // self.kSortedTokenBlock
         )
-        last_metadata = first(last_metadata)
-        last_tokens = last_metadata & self.kTokenCountMask
-        total_blocks = (last_metadata >> self.kTokenCountBits) + (
-            last_tokens + self.kSortedTokenBlock - 1
-        ) // self.kSortedTokenBlock
         return self.GetWork(state, wtid, total_blocks * self.kLinear1Tiles + stage2_id)

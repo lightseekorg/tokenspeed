@@ -70,9 +70,9 @@ public:
     // member already on the Host leaves it once nothing else holds it. Without
     // placed_on_host (no Host placement), nothing is published. Either way
     // every member's hold on its tree node ends and a node left dead is queued
-    // for collection. Returns the entries published, the block canonical for
-    // each key.
-    std::vector<HostPublication> SettleEvictedSegment(CacheEvictor::EvictedSegment&& segment, bool placed_on_host);
+    // for collection. Consume the segment so its Host and preservation holds
+    // end here. Each returned publication holds its canonical Host block.
+    std::vector<HostPublication> SettleEvictedSegment(CacheEvictor::EvictedSegment segment, bool placed_on_host);
     // Demotes key's Host entry, as CacheCoordinator::DemoteEntries does, while the segments of
     // an eviction write-back hold it write_back_holds times to publish into
     // it: those holds do not keep it from the demotion, any other does. False
@@ -106,6 +106,19 @@ public:
     // them by default); the rest stay queued for a later drain. A candidate
     // of an ended session is dropped.
     std::vector<StoreCandidate> TakePendingStores(std::size_t max_candidates = std::numeric_limits<std::size_t>::max());
+    // Remove every selected candidate, even if consume skips a duplicate.
+    // Drop selected keys from ended sessions without calling consume.
+    // Unselected candidates keep their relative order.
+    template <class Select, class Consume>
+    void DrainPendingStoresIf(Select select, Consume consume) {
+        std::erase_if(pending_stores_, [&](const StoreCandidate& candidate) {
+            if (!select(candidate.key)) return false;
+            if (!belongsToEndedSession(candidate)) {
+                consume(candidate.key);
+            }
+            return true;
+        });
+    }
     bool HasPendingStores() const { return !pending_stores_.empty(); }
     // One Host block per (group, bucket), with free capacity assigned first
     // in input order. The shared eviction plan funds remaining rows globally;
@@ -277,6 +290,7 @@ private:
 
     HostAllocationBatch acquireGdsBlocks(std::span<const std::uint32_t> group_ids,
                                          std::span<const std::int32_t> buckets, bool allow_logical_loss, bool whole);
+    bool belongsToEndedSession(const StoreCandidate& candidate) const;
     void queueCachedBlocksForStore(std::span<const std::string> content_hashes, bool state_only);
 
     CacheStore& store_;
@@ -286,6 +300,9 @@ private:
     std::deque<StoreCandidate> pending_stores_;
     // Accounting only.
     std::uint64_t store_candidates_dropped_by_flush_{0};
+    // Reusable scratch buffer for CleanReserveStatus's monotonic arena to avoid
+    // repeated large mmap/munmap allocations on deep 64K-token chains.
+    mutable std::vector<std::byte> clean_reserve_scratch_;
 };
 
 }  // namespace tokenspeed

@@ -77,6 +77,13 @@ const Node& NodeOf(const BoundaryTree& tree, const std::string& hash) {
     return *node;
 }
 
+// For literals: binding the result of NodeOf(tree, "x") to a reference would
+// otherwise pass a temporary std::string, which GCC 13's -Wdangling-reference
+// takes for the referent.
+const Node& NodeOf(const BoundaryTree& tree, const char* hash) {
+    return NodeOf(tree, std::string{hash});
+}
+
 std::vector<std::string> Children(const Node& node) {
     std::vector<std::string> hashes;
     for (const Node* child = node.first_child; child != nullptr; child = child->next_sibling) {
@@ -138,6 +145,29 @@ TEST(BoundaryTreeTest, APublicationLinksPagesUnderTheirParentsAndTheTailUnderIts
     EXPECT_EQ(tree.Size(), 3u) << "the first publication still holds the tail";
     publication.reset();
     EXPECT_EQ(tree.Size(), 0u);
+}
+
+TEST(BoundaryTreeTest, UntrackedDiskRoutesLeaveNoPendingChanges) {
+    auto config = TreeConfig(1, false);
+    config.has_disk_tier = true;
+    BoundaryTree tree{config, nullptr};
+    auto publication = Publish(tree, {"root", "child"}, 0, std::nullopt);
+    auto root = tree.HoldEntry(ContentHash{"root"}, kHostKv);
+    auto child = tree.HoldEntry(ContentHash{"child"}, {.tier = CacheTier::kDisk, .state = true, .closed = false});
+    publication.reset();
+
+    // Seed a route summary to exercise removal of a counted child.
+    child.node().routes.disk_route = true;
+    root.node().routes.disk_children = 1;
+    child.reset();
+    EXPECT_EQ(tree.Find(ContentHash{"child"}), nullptr);
+    EXPECT_EQ(root.node().routes.disk_children, 0u);
+    root.reset();
+
+    const auto changes = tree.TakeRouteChanges();
+    EXPECT_TRUE(changes.subtrees.empty());
+    EXPECT_TRUE(changes.endpoints.empty());
+    EXPECT_TRUE(changes.parents.empty());
 }
 
 TEST(BoundaryTreeTest, NodesAndKeysStayStableAcrossIndexGrowthDeletionAndSlotReuse) {

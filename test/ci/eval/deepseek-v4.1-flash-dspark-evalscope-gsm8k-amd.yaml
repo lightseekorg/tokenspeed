@@ -13,7 +13,7 @@ model_sources:
   - python/tokenspeed/runtime/models/deepseek_v41_vision.py
 runner:
   labels:
-    - amd-mi35x-4gpu-test
+    - amd-mi350-4gpu
 env:
   CI: "true"
 install:
@@ -29,8 +29,8 @@ server:
     --max-total-tokens 1048576
     --max-num-seqs 32
     --chunked-prefill-size 8192
+    --deepseek-v41-indexer-query-parallel-size 4
     --disable-kvstore
-    --disable-prefill-graph
     --trust-remote-code
     --max-cudagraph-capture-size 32
     --host 127.0.0.1

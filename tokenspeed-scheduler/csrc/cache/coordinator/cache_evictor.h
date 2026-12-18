@@ -27,7 +27,7 @@
 // write-back policy, the records Device evictions leave for the plan's
 // write-back drain (the segments, the keys on their way to the Host), with
 // the eviction counters of both tiers. Choosing the victims stays with the
-// planners (AdmissionPlanner, the Host placement). It works on the
+// planners (DeviceEvictionPlanner, the Host placement). It works on the
 // CacheStore it is given.
 
 #include <cstddef>
@@ -74,6 +74,7 @@ public:
         explicit operator bool() const noexcept { return static_cast<bool>(node_); }
         // The boundary node the store holds; the store must not be empty.
         BoundaryTree::Node& node() const noexcept { return node_.node(); }
+        const CacheKey& key() const noexcept { return *key_; }
         // Releases the store now and leaves it empty.
         void reset() noexcept;
 
@@ -136,6 +137,8 @@ public:
     struct DeviceEvictionStats {
         // An admission's planned victims.
         DeviceEvictionCounts admission;
+        // Cache entries evicted proactively after the forward has been built.
+        DeviceEvictionCounts watermark;
         // The slots the admitted request itself releases at this step (its
         // State input, its expired window blocks) and what they take along;
         // also a superseded input an admission, a restore or a compaction evicts
@@ -354,6 +357,7 @@ public:
     // Drop every Host index entry, preserving external I/O references, and
     // count the invalidated entries under flush.
     void InvalidateHostEntries();
+    void InvalidateDiskEntries();
     // Evicts an unpinned Disk entry and, for a State checkpoint, the other
     // State groups' unpinned entries at its hash, as EvictHostCachedBlock does
     // on the Host. False when the entry itself is pinned or gone.

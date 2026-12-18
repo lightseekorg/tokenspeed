@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""GPU release/resume checks for the DSA top-k's persistent workspace."""
+"""GPU release/resume checks for the DSA top-k persistent buffers."""
 
 import subprocess
 import sys
@@ -43,7 +43,8 @@ def _ordinary_bytes() -> int:
 
 
 def _check_workspace_survives_release() -> None:
-    """Release and resume the GVR workspace the runtime's region allocates."""
+    """Release and resume the GVR workspace and DeepGEMM cached constant buffers
+    allocated under the memory saver."""
     import tokenspeed_kernel.workspace as workspace
     from tokenspeed_kernel.ops.sampling import vocab_shard_topk
     from tokenspeed_kernel.ops.tuning import kernel_warmup
@@ -58,6 +59,8 @@ def _check_workspace_survives_release() -> None:
     saver = TorchMemorySaverAdapter.create(enable=True, device="cuda")
     # What ModelExecutor registers before warmup and capture.
     workspace.set_zeroed_state_region(partial(saver.named_region, "workspace"))
+    workspace.register_workspace_region(partial(saver.named_region, "workspace"))
+    device = torch.device("cuda", torch.cuda.current_device())
     width, q_len_per_req, topk = 1 << 17, 1, 2048
     with saver.named_region("executor_inputs"):
         generator = torch.Generator(device="cuda").manual_seed(5)
@@ -118,9 +121,143 @@ def _check_workspace_survives_release() -> None:
         select_vocab()
 
     from tokenspeed_kernel.ops.attention.dsa import cute_dsl
+    from tokenspeed_kernel.ops.attention.dsa import deep_gemm as dsa_deep_gemm
+
+    # Exercise lazy allocation + growth of DeepGEMM persistent constant buffers.
+    req_rows = dsa_deep_gemm._request_rows(16, device, 4)
+    if req_rows is not None:
+        req_rows = dsa_deep_gemm._request_rows(64, device, 4)
+        req_rows_ptr = req_rows.data_ptr()
+        want_req_rows = req_rows.cpu()
+    else:
+        req_rows_ptr = None
+        want_req_rows = None
+
+    from tokenspeed_kernel.ops.attention import dsa as dsa_ops
+
+    dcp_plan = None
+    if current_platform().is_blackwell:
+        from tokenspeed.runtime.layers.attention.backends.paged.dsa import DSABackend
+        from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
+        from tokenspeed.runtime.layers.attention.configs.dsa import DSAConfig
+
+        spec = DSAConfig(
+            backend_name="dsa",
+            num_attention_heads=96,
+            num_kv_heads=1,
+            head_dim=576,
+            attn_tp_size=1,
+            kv_lora_rank=512,
+            qk_nope_head_dim=128,
+            qk_rope_head_dim=64,
+            v_head_dim=128,
+            kv_cache_dim=576,
+            scaling=192**-0.5,
+            index_topk=2048,
+            index_head_dim=128,
+            index_n_heads=32,
+            index_k_format="mxfp4",
+            indexer_logits_dtype=torch.bfloat16,
+        )
+        config = AttnConfig(
+            device="cuda",
+            dtype=torch.bfloat16,
+            kv_cache_dtype=torch.float8_e4m3fn,
+            kv_cache_quant_method="none",
+            context_len=4096,
+            max_bs=2,
+            max_resident_requests=2,
+            components=(spec,),
+            speculative_num_draft_tokens=6,
+        )
+        with saver.named_region("runtime_states"):
+            backend = DSABackend(config, spec, kernel_page_size=64)
+            backend.init_cuda_graph_state(max_bs=2)
+            pages = torch.arange(128, dtype=torch.int32, device=device).view(2, 64)
+            backend.refresh_decode_metadata(2, 2, seq_lens[:2].clamp_max(4096), pages)
+            table = backend.forward_decode_metadata.page_table
+            token_rows = dsa_deep_gemm._logits_block_table(table, 6)
+            assert token_rows.data_ptr() == table.data_ptr()
+            table_ptr = table.data_ptr()
+            expected_pages = pages.cpu()
+            dcp_q = torch.zeros(8, 32, 128, device=device, dtype=torch.bfloat16)
+            dcp_weights = torch.ones(8, 32, device=device)
+            dcp_cache = torch.zeros(3 * 64, 132, device=device, dtype=torch.uint8)
+            dcp_cache.view(3, 64 * 132)[:, 64 * 128 :] = 127
+            dcp_table = torch.full((2, 8), -1, device=device, dtype=torch.int32)
+            dcp_table[:, 0] = torch.tensor([1, 2], device=device)
+            dcp_requests = torch.arange(8, device=device, dtype=torch.int32) // 4
+            dcp_lengths = torch.tensor(
+                [61, 62, 63, 64] * 2, device=device, dtype=torch.int32
+            )
+            dcp_plan = dsa_ops.plan_dsa_index_candidates(
+                dcp_q,
+                dcp_weights,
+                dcp_cache,
+                dcp_table,
+                dcp_requests,
+                dcp_lengths,
+                query_group_size=4,
+                logits_dtype=torch.float32,
+                page_size=64,
+                solution="deep_gemm",
+            )
+            assert dcp_plan.scoring_plan is not None
+        dcp_plan_ptr = dcp_plan.scoring_plan.data_ptr()
+        expected_dcp_plan = dcp_plan.scoring_plan.cpu()
+
+    def select_dcp():
+        if dcp_plan is None:
+            return
+        # Prefill first uses four zero starts, then DCP grows the buffer to eight.
+        prefill, lens = dsa_ops.dsa_prefill_topk(
+            dcp_q[:4],
+            dcp_weights[:4],
+            torch.arange(64, 128, device=device),
+            row_starts[:4],
+            dcp_lengths[:4],
+            index_k_cache=dcp_cache,
+            page_size=64,
+            topk=512,
+            softmax_scale=1.0,
+            candidate_lens_cpu=torch.tensor([61, 62, 63, 64]),
+            batch_invariant=False,
+            slot_order="selection",
+            logits_dtype=torch.float32,
+            solution="deep_gemm",
+        )
+        assert torch.equal(lens, dcp_lengths[:4])
+        assert torch.equal(prefill[-1, :64].sort().values.cpu(), torch.arange(64))
+        positions, scores = dsa_ops.dsa_index_candidates(
+            dcp_q,
+            dcp_weights,
+            dcp_cache,
+            dcp_table,
+            dcp_requests,
+            dcp_lengths,
+            query_group_size=4,
+            logits_dtype=torch.float32,
+            page_size=64,
+            topk=512,
+            softmax_scale=1.0,
+            initial_tokens=0,
+            local_tokens=0,
+            solution="deep_gemm",
+            pages=dcp_plan,
+        )
+        for row, length in enumerate([61, 62, 63, 64] * 2):
+            live = positions[row] >= 0
+            assert torch.equal(
+                positions[row][live].sort().values.cpu(),
+                torch.arange(length, dtype=torch.int32),
+            )
+            assert (scores[row][live] == 0).all()
+        assert dcp_plan.scoring_plan.data_ptr() == dcp_plan_ptr
+        assert torch.equal(dcp_plan.scoring_plan.cpu(), expected_dcp_plan)
 
     def select() -> torch.Tensor:
         select_vocab()
+        select_dcp()
         # Rows [0, length) select the same keys as the decode rows.
         cute_dsl.gvr_prefill_topk(
             logits, row_starts, seq_lens, max_row_keys=width, out=prefill_out
@@ -137,21 +274,37 @@ def _check_workspace_survives_release() -> None:
             topk, logits.dtype, torch.device("cuda"), pdl=pdl_enabled()
         )
         expected = select()
+    if dcp_plan is not None:
+        starts_ptr = dsa_deep_gemm._zero_row_starts(8, device).data_ptr()
     for row, length in enumerate(lengths):
         want = logits[row, :length].topk(topk).indices.sort().values.cpu()
         assert torch.equal(expected[0, row], want.to(torch.int32)), row
         assert torch.equal(expected[1, row], want.to(torch.int32)), row
-    for _ in range(3):
-        torch.cuda.synchronize()
-        torch.cuda.empty_cache()
-        saver.pause()
-        torch.cuda.synchronize()
-        torch.cuda.empty_cache()
-        ordinary_bytes = _ordinary_bytes()
-        assert ordinary_bytes == 0, ordinary_bytes
-        saver.resume()
-        # A workspace that lost its zeros miscounts the multi-CTA rows.
-        assert torch.equal(select(), expected)
+    try:
+        for _ in range(3):
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+            saver.pause()
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+            ordinary_bytes = _ordinary_bytes()
+            assert ordinary_bytes == 0, ordinary_bytes
+            saver.resume()
+            if dcp_plan is not None:
+                assert token_rows.data_ptr() == table.data_ptr() == table_ptr
+                assert torch.equal(token_rows[::6, :64].cpu(), expected_pages)
+                starts = dsa_deep_gemm._zero_row_starts(8, device)
+                assert starts.data_ptr() == starts_ptr
+                assert not starts.any()
+            # A workspace that lost its zeros miscounts the multi-CTA rows.
+            assert torch.equal(select(), expected)
+            if req_rows_ptr is not None:
+                resumed_rows = dsa_deep_gemm._request_rows(64, device, 4)
+                assert resumed_rows is not None
+                assert resumed_rows.data_ptr() == req_rows_ptr
+                assert torch.equal(resumed_rows.cpu(), want_req_rows)
+    finally:
+        workspace.register_workspace_region(None)
 
 
 @pytest.mark.skipif(

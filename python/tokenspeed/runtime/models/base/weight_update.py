@@ -86,15 +86,13 @@ def _agree_group_errors(
         raise local_error
 
 
-def _outermost_causal_lms(module: nn.Module) -> list[BaseCausalLM]:
-    """The ``BaseCausalLM`` submodules of ``module`` not nested in another one."""
-    found: list[BaseCausalLM] = []
-    for child in module.children():
-        if isinstance(child, BaseCausalLM):
-            found.append(child)
-        else:
-            found.extend(_outermost_causal_lms(child))
-    return found
+def weight_update_causal_lms(model: object) -> list[BaseCausalLM]:
+    """Return the outermost causal LMs that participate in a weight update."""
+    if isinstance(model, BaseCausalLM):
+        return [model]
+    if not isinstance(model, nn.Module):
+        return []
+    return [lm for child in model.children() for lm in weight_update_causal_lms(child)]
 
 
 def _open_session(model: BaseCausalLM, opened: list[BaseCausalLM]) -> None:
@@ -120,6 +118,23 @@ def _require_owned_updates(model: nn.Module, controller: MoEPeerWeights) -> None
             f"{type(model).__name__}: peer expert weights are immutable; "
             "restart to change the checkpoint"
         )
+
+
+def complete_weight_update_names(model: nn.Module) -> set[str]:
+    """Return this model's canonical sources or refuse a complete load."""
+    if not isinstance(model, BaseCausalLM):
+        raise TypeError(
+            f"{type(model).__name__} cannot validate a complete weight update"
+        )
+    names = model.required_weight_update_names()
+    if not isinstance(names, set) or any(
+        not isinstance(name, str) or not name for name in names
+    ):
+        raise TypeError(
+            f"{type(model).__name__}: required checkpoint names must "
+            "be a set of nonempty strings"
+        )
+    return names
 
 
 @contextmanager
@@ -158,19 +173,15 @@ def weight_update_session(
         if require_complete and not models:
             raise ValueError("A complete weight update requires at least one model")
         for model in models:
+            names = complete_weight_update_names(model) if require_complete else None
             if not isinstance(model, BaseCausalLM):
-                if require_complete:
-                    raise TypeError(
-                        f"{type(model).__name__} cannot validate "
-                        "a complete weight update"
-                    )
                 controller = peer_weights_controller_for(model)
                 if controller is not None:
                     _require_owned_updates(model, controller)
                     peer_controllers.append(controller)
                 # A wrapper (a multimodal entry class) streams its text weights
                 # into the causal LMs it holds; they derive once, at the end.
-                for causal_lm in _outermost_causal_lms(model):
+                for causal_lm in weight_update_causal_lms(model):
                     lm_controller = peer_weights_controller_for(causal_lm)
                     if lm_controller is not None and all(
                         lm_controller is not known for known in peer_controllers
@@ -185,15 +196,7 @@ def weight_update_session(
             _open_session(model, opened)
             if controller is not None:
                 peer_controllers.append(controller)
-            if require_complete:
-                names = model.required_weight_update_names()
-                if not isinstance(names, set) or any(
-                    not isinstance(name, str) or not name for name in names
-                ):
-                    raise TypeError(
-                        f"{type(model).__name__}: required checkpoint names must "
-                        "be a set of nonempty strings"
-                    )
+            if names is not None:
                 model._weight_update_required_names = set(names)
                 model._weight_update_source_names = set()
                 model.allow_redundant_checkpoint_names(

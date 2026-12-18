@@ -42,7 +42,7 @@ struct NoPush;
 impl PagePusher for NoPush {
     fn push(
         &self,
-        _: (u64, u64),
+        _: (u64, u64, u64),
         _: &str,
         _: &str,
         _: Duration,
@@ -299,6 +299,7 @@ fn exercise(delivery: Delivery, budget: Duration, start: impl FnOnce(), finish: 
             slot,
             tier: PeerTier::Device,
             block_id: slot + 1,
+            slot_gen: 0,
         })
         .collect::<Vec<_>>();
     let reply = Message::Offered(
@@ -308,6 +309,7 @@ fn exercise(delivery: Delivery, budget: Duration, start: impl FnOnce(), finish: 
                 id: 1,
                 end: 128,
                 manifest: manifest(&pages),
+                submit_ms: Offer::window_ms(0),
             },
             prefix(&prompt.tokens[..128]),
             pages,
@@ -508,9 +510,14 @@ fn delayed_checkpoint_reads(wait: impl Fn() -> i64) {
             }
         }
         let old = old_offer.unwrap();
-        let (Some(Message::Expired(_, expired)), None) =
-            offers[0].pin(key, &old, &mut caches[0].lock(), &NoPush, now)
-        else {
+        let (Some(Message::Expired(_, expired)), None) = offers[0].pin(
+            key,
+            &old,
+            &mut caches[0].lock(),
+            &NoPush,
+            NoPush.can_serve_disk(),
+            now,
+        ) else {
             panic!("expected expired")
         };
         let renew = readers[0].expired(key, &expired, &dest, now).unwrap();
@@ -548,7 +555,14 @@ fn delayed_checkpoint_reads(wait: impl Fn() -> i64) {
         }
         let mut votes = Vec::new();
         for (rank, (h, c)) in offers.iter_mut().zip(&caches).enumerate() {
-            let (_, v) = h.pin(key, new, &mut c.lock(), &NoPush, now);
+            let (_, v) = h.pin(
+                key,
+                new,
+                &mut c.lock(),
+                &NoPush,
+                NoPush.can_serve_disk(),
+                now,
+            );
             let v = v.unwrap();
             assert_eq!(v.value != 0, evict != Some(rank));
             votes.push(v);
@@ -557,7 +571,7 @@ fn delayed_checkpoint_reads(wait: impl Fn() -> i64) {
         for (h, c) in offers.iter_mut().zip(&caches) {
             let mut grant = None;
             for (rank, v) in votes.iter().enumerate() {
-                grant = h.vote(rank, v, &mut c.lock(), now).or(grant);
+                grant = h.vote(rank, v, &mut c.lock(), true, now).or(grant);
             }
             assert_eq!(grant, Some(Message::Grant(key.clone(), new.clone(), ok)));
         }
@@ -573,6 +587,7 @@ fn delayed_checkpoint_reads(wait: impl Fn() -> i64) {
             Arc::new(arena.clone()),
             Arc::new(NoPush),
             std::num::NonZeroUsize::MIN,
+            Duration::from_secs(300),
         )
         .unwrap();
         let mut done = Vec::new();
@@ -615,17 +630,26 @@ fn delayed_checkpoint_reads(wait: impl Fn() -> i64) {
             let (_, v) = h.close(key, new.id, disposition, &NoPush, now + 1);
             closed.push(v.unwrap());
             assert_eq!(
-                h.pin(key, &old, &mut c.lock(), &NoPush, now + 1)
-                    .1
-                    .unwrap()
-                    .value,
+                h.pin(
+                    key,
+                    &old,
+                    &mut c.lock(),
+                    &NoPush,
+                    NoPush.can_serve_disk(),
+                    now + 1
+                )
+                .1
+                .unwrap()
+                .value,
                 0
             );
         }
         for (rank, (a, h)) in readers.iter_mut().zip(&mut offers).enumerate() {
             let mut ack = None;
             for (member, v) in closed.iter().enumerate() {
-                ack = h.vote(member, v, &mut caches[rank].lock(), now + 1).or(ack);
+                ack = h
+                    .vote(member, v, &mut caches[rank].lock(), true, now + 1)
+                    .or(ack);
             }
             assert_eq!(caches[rank].lock().peer_stats().pinned_blocks, 0);
             let Some(Message::Ack(k, id, d, c)) = ack else {
@@ -757,18 +781,84 @@ fn tiered_offer(
             slot: i as i32,
             block_id: i as i32 + 1,
             tier,
+            slot_gen: u64::from(tier == PeerTier::Disk),
         })
         .collect::<Vec<_>>();
     let offer = Offer {
         id: 1,
         end: 8,
         manifest: manifest(&pages),
+        submit_ms: Offer::window_ms(0),
     };
     let reply = Message::Offered(
         key.clone(),
         Some((offer.clone(), prefix(&a.lookup.tokens), pages.clone())),
     );
     (a, key, offer, pages, reply)
+}
+
+#[test]
+fn layout_replies_are_scoped_to_one_live_discovery_and_its_deadline() {
+    let layout = layout();
+    let (query, key, _, _, _) = tiered_offer(&layout, [PeerTier::Device; 2], 0);
+    let mut lookup = query.lookup;
+    let (mut control, _) = Control::new(
+        Instant::now(),
+        layout.clone(),
+        0,
+        key.reader.clone(),
+        None,
+        Arc::default(),
+        Arc::new(NoPush),
+        0,
+        0,
+        Duration::from_secs(1),
+    );
+    let holder = key.holder;
+    let current = Generation {
+        epoch: 2,
+        ..holder.clone()
+    };
+    let reply = |id, generation| {
+        Message::LayoutReply(
+            id,
+            generation,
+            layout.semantic,
+            layout.digest,
+            layout.descriptor.clone(),
+        )
+    };
+    let cache = scheduler(&key.reader.name, Duration::from_secs(1));
+    let mut scheduler = cache.lock();
+    let mut round = PeerRound {
+        now_us: 1,
+        ..Default::default()
+    };
+    let id = lookup.lease.id;
+    let mut attempt = Attempt::new(lookup.clone());
+    // A static reader may still cache a late discovery reply, as before.
+    assert!(attempt.accepts_layout(&holder.name, lookup.deadline_us));
+    attempt.require_retirement = true;
+    control.attempts.insert(id, attempt);
+    control.receive(1, reply(id - 1, holder.clone()), &mut scheduler, &mut round);
+    assert!(control.known.is_empty());
+    control.receive(1, reply(id, current.clone()), &mut scheduler, &mut round);
+    control.receive(1, reply(id, holder.clone()), &mut scheduler, &mut round);
+    assert_eq!(control.known[&holder.name].0, current);
+
+    lookup.lease.id += 1;
+    round.now_us = lookup.deadline_us;
+    let expired = lookup.lease.id;
+    let mut attempt = Attempt::new(lookup);
+    attempt.require_retirement = true;
+    control.attempts.insert(expired, attempt);
+    control.receive(
+        round.now_us,
+        reply(expired, holder.clone()),
+        &mut scheduler,
+        &mut round,
+    );
+    assert_eq!(control.known[&holder.name].0, current);
 }
 
 #[test]

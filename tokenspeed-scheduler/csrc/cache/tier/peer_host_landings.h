@@ -43,7 +43,7 @@ namespace tokenspeed {
 // until its admission takes them as an ordinary Host hit. Anything else
 // returns the blocks unpublished, and the request is admitted from its local
 // hit. All methods run on the scheduler thread.
-class PeerHostLandings : public StorageLeaseIssuer {
+class PeerHostLandings final : public StorageLeaseIssuer {
 public:
     PeerHostLandings(CacheCoordinator& coordinator, const PeerConfig& config);
     PeerHostLandings(const PeerHostLandings&) = delete;
@@ -67,12 +67,19 @@ public:
     // Absolute prefix end published under this live lease, or zero if unavailable.
     std::int32_t PublishedPrefixTokens(const StorageLease& lease) const;
     const std::vector<CacheBlockRef>& Blocks(std::uint64_t id) const { return landings_.at(id).host_blocks; }
+    struct Finished {
+        std::int32_t begin_tokens{0};
+        std::int32_t end_tokens{0};
+        bool has_tail{false};
+        bool detached{false};
+    };
     // The runtime ended `request_id`'s landing at `num_tokens`: at its end,
     // every member read every page under a pin the holder vouched for, and
     // the pages are published. Returns the tokens landed past the local hit,
     // 0 when the landing fell short, or nothing when no landing into Host
     // has that request.
-    std::optional<std::int32_t> Finish(const std::string& request_id, std::int32_t num_tokens);
+    std::optional<std::int32_t> Finish(const std::string& request_id, std::int32_t num_tokens,
+                                       Finished* detail = nullptr);
 
     // Landings in flight or held for their requests' admissions.
     std::size_t NumLandings() const { return landings_.size(); }
@@ -91,6 +98,7 @@ private:
         std::vector<CacheKey> keys;
         std::vector<CacheBlockRef> host_blocks;
         std::vector<std::int64_t> bytes_by_rank;
+        std::vector<std::string> prefix_hashes;
         ContentHash tail_prior;
         std::optional<TailPublication> tail;
         bool detached{false};

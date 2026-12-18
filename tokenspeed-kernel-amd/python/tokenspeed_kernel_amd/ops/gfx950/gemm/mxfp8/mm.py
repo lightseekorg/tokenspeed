@@ -47,6 +47,7 @@ from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.blockscale_decode import (
     gluon_mm_fp8_blockscale_decode_quantizes_gfx950,
     launch_gluon_mm_fp8_blockscale_decode_gfx950,
     prefers_gluon_mm_fp8_blockscale_decode_gfx950,
+    warm_gluon_mm_fp8_blockscale_decode_gfx950,
 )
 from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.blockscale_midm import (
     gluon_mm_fp8_blockscale_midm_num_counters_gfx950,
@@ -113,6 +114,17 @@ def _mxfp8_launch_metadata(grid, kernel, args):
         + scale_values
         + m * n * args["SPLITS"] * args["c_ptr"].element_size(),
     }
+
+
+@tl.core.extern
+def _pipeline_stage(label, pipelined, priority, _semantic=None):
+    """``gl.amd.warp_pipeline_stage(label, priority=priority)`` when the
+    compile-time ``pipelined`` holds, else a plain block with no stage border."""
+    return gl.amd.warp_pipeline_stage(
+        label,
+        priority=priority,
+        _semantic=_semantic if tl.core._unwrap_if_constexpr(pipelined) else None,
+    )
 
 
 @gluon.jit
@@ -480,13 +492,31 @@ def gluon_mm_mxfp8_gfx950(
     # Per-token x per-channel FP8: FP32 a_scales [M] and b_scales [N] apply to
     # the FP32 accumulator in the epilogue; the K loop runs unscaled MFMAs.
     CHANNEL_SCALES: gl.constexpr,
+    # E8M0 weight scales in the shuffle_mxfp8_weight_scales order.
+    SHUFFLED_B_SCALES: gl.constexpr,
 ):
     """Four/eight-wave, double-buffered E4M3xE4M3 scaled-MFMA GEMM."""
     gl.static_assert(
         not CHANNEL_SCALES or (not FP32_SCALES and SCALE_MODE == MXFP8_SCALES_DIRECT),
         "channel scales use the native-scale walk without scale staging",
     )
+    gl.static_assert(
+        not SHUFFLED_B_SCALES or (SCALE_MODE == MXFP8_SCALES_ASYNC and not FP32_SCALES),
+        "shuffled weight scales use the native async walk",
+    )
     SMALL_PIPELINE: gl.constexpr = FP32_SCALES and BLOCK_M == 64 and BLOCK_N == 64
+    # With FP32 scales only the 256x256 tile warp-pipelines its K loop, in the
+    # snake quadrant order that keeps it within its registers (see the loop).
+    # Unaligned values, which copy through registers, spill regardless and
+    # measured faster without it. The 128x128 tile instead fences instruction
+    # scheduling between stages, which keeps each stage's MFMAs between its own
+    # barriers. Each choice is measured per tile; the 64x64 tile is fastest
+    # with none.
+    FP32_WARP_PIPELINE: gl.constexpr = (
+        FP32_SCALES and BLOCK_M == 256 and BLOCK_N == 256 and ALIGNED_VALUES
+    )
+    FP32_SNAKE: gl.constexpr = FP32_WARP_PIPELINE
+    FP32_STAGE_FENCE: gl.constexpr = FP32_SCALES and BLOCK_M == 128 and BLOCK_N == 128
     WAVES: gl.constexpr = WARPS_M * WARPS_N
     SCALE_GROUP: gl.constexpr = 32
     ASYNC_SCALES: gl.constexpr = SCALE_MODE == MXFP8_SCALES_ASYNC
@@ -706,6 +736,24 @@ def gluon_mm_mxfp8_gfx950(
         smem_as_top_all = smem_as_top
         smem_as_bot_all = smem_as_bot
         smem_bs_all = smem_bs
+    smem_bs_read = smem_bs
+    if SHUFFLED_B_SCALES:
+        gl.static_assert(
+            BLOCK_N == 256 and 2 * BLOCK_K // SCALE_GROUP == 8,
+            "the shuffled-scale LDS view hardcodes the 256x8 native scale tile",
+        )
+        # Each row stores a K-tile pair's eight scales as [t0g0, t0g2, t1g0,
+        # t1g2, t0g1, t0g3, t1g1, t1g3]: a lane's MFMA scale bytes of one row
+        # are one dword. This view reads the logical [BLOCK_N, 8] tile.
+        shuffled_b: gl.constexpr = gl.SharedLinearLayout(
+            [[0, 2], [0, 4], [0, 1], [1, 0], [2, 0], [4, 0], [8, 0]]
+            + [[16, 0], [32, 0], [64, 0], [128, 0]]
+        )
+        smem_bs_read = smem_bs.reinterpret(
+            b_scales_ptr.dtype.element_ty,
+            [BLOCK_N, 2 * BLOCK_K // SCALE_GROUP],
+            shuffled_b,
+        )
 
     # A ragged last tile is shifted back to end at row M (column N), so it
     # overlaps its neighbor and both write identical values; the hot loop and
@@ -941,253 +989,140 @@ def gluon_mm_mxfp8_gfx950(
     acc_tr = gl.zeros((BLOCK_M // 2, BLOCK_N // 2), gl.float32, mfma)
     acc_br = gl.zeros((BLOCK_M // 2, BLOCK_N // 2), gl.float32, mfma)
 
-    # A value tile and its scale tile share a commit group, so the eight-group
-    # ping-pong schedule and wait distances are unchanged. Only these first two
-    # K tiles can start below the shifted K origin; asynchronous scale copies
-    # are limited to EVEN_K, where no shift exists.
-    _copy_k_tile(
-        smem_b_left.index(0),
-        b_base,
-        b_off_left,
-        offs_bk,
-        0,
-        k_tile0 * BLOCK_K,
-        shift,
-        EVEN_K,
-        K,
-        FP32_SCALES,
-        FULL_K_TILES,
-        ALIGNED_VALUES,
-    )
-    if ASYNC_SCALES:
-        async_copy.buffer_load_to_shared(smem_bs, bs_base, bs_pair_copy_offsets)
-    if FP32_B_PRELOAD:
-        weight_copy_layout: gl.constexpr = gl.BlockedLayout([1], [64], [8], [0])
-        weight_groups = gl.arange(0, FP32_B_PRELOAD_GROUPS, weight_copy_layout)
-        # Each slot is a distinct coefficient. Masked padding is never consumed.
-        async_copy.buffer_load_to_shared(
-            weight_table_left,
-            b_scales_ptr,
-            bs_off_left + weight_groups * stride_bsk,
-            mask=weight_groups < K // 128,
-        )
-    async_copy.commit_group()
-    _copy_k_tile(
-        smem_a_top.index(0),
-        a_base,
-        a_off_top,
-        offs_ak,
-        1,
-        k_tile0 * BLOCK_K,
-        shift,
-        EVEN_K,
-        K,
-        FP32_SCALES,
-        FULL_K_TILES,
-        ALIGNED_VALUES,
-    )
-    if ASYNC_A_SCALES:
-        async_copy.buffer_load_to_shared(smem_as_top.index(0), as_base, as_copy_top)
-    async_copy.commit_group()
     if FP32_SCALES:
-        _copy_k_tile(
-            smem_b_right.index(0),
-            b_base + b_right_delta,
-            b_off_right,
-            offs_bk,
-            0,
-            k_tile0 * BLOCK_K,
-            shift,
-            EVEN_K,
-            K,
-            FP32_SCALES,
-            FULL_K_TILES,
-            ALIGNED_VALUES,
+        gl.static_assert(
+            not LDS_SCALES, "FP32 scales load directly or with their value tile"
         )
+        # One K tile runs its quadrants tl, tr, bl, br and reads one new
+        # operand per stage: B-right, A-bottom, then the next tile's B-left
+        # and A-top. Each tile commits B-left, A-top, B-right and A-bottom (the
+        # order the walk first reads them) as four groups, and a stage copies
+        # the tile two ahead into the buffer read two stages earlier.
+        #
+        # FP32_SNAKE runs bl and br the other way round (tl, tr, br, bl), so
+        # consecutive quadrants share an operand, and reads B-left a second
+        # time for bl instead of keeping it live through tr and br: 48 operand
+        # VGPRs stay live between stages instead of 64, which the 256x256 tile
+        # needs to fit its registers. A stage then copies into the buffer read
+        # one stage earlier, so each tile commits A-top, B-right, A-bottom,
+        # then B-left. B-left is then four stages from its copy to its first
+        # read instead of six, and the stage that first reads it waits for all
+        # but the last three groups.
+        #
+        # Every wait covers what its stage's memory phase reads, also for the
+        # warps that run one pipeline stage behind.
         if FP32_B_PRELOAD:
-            async_copy.buffer_load_to_shared(
-                weight_table_right,
-                b_scales_ptr,
-                bs_off_right + weight_groups * stride_bsk,
-                mask=weight_groups < K // 128,
+            weight_copy_layout: gl.constexpr = gl.BlockedLayout([1], [64], [8], [0])
+            weight_groups = gl.arange(0, FP32_B_PRELOAD_GROUPS, weight_copy_layout)
+        for t in gl.static_range(2):
+            if not FP32_SNAKE:
+                _copy_k_tile(
+                    smem_b_left.index(t),
+                    b_base + t * b_next_k,
+                    b_off_left,
+                    offs_bk,
+                    0,
+                    k_tile0 * BLOCK_K + t * BLOCK_K,
+                    shift,
+                    EVEN_K,
+                    K,
+                    FP32_SCALES,
+                    FULL_K_TILES,
+                    ALIGNED_VALUES,
+                )
+                async_copy.commit_group()
+            _copy_k_tile(
+                smem_a_top.index(t),
+                a_base + t * a_next_k,
+                a_off_top,
+                offs_ak,
+                1,
+                k_tile0 * BLOCK_K + t * BLOCK_K,
+                shift,
+                EVEN_K,
+                K,
+                FP32_SCALES,
+                FULL_K_TILES,
+                ALIGNED_VALUES,
             )
-        async_copy.commit_group()
-
-        _copy_k_tile(
-            smem_a_bot.index(0),
-            a_base + a_bot_delta,
-            a_off_bot,
-            offs_ak,
-            1,
-            k_tile0 * BLOCK_K,
-            shift,
-            EVEN_K,
-            K,
-            FP32_SCALES,
-            FULL_K_TILES,
-            ALIGNED_VALUES,
-        )
-        if ASYNC_A_SCALES:
-            async_copy.buffer_load_to_shared(
-                smem_as_bot.index(0), as_base + as_bot_delta, as_copy_bot
+            if FP32_A_STAGING:
+                async_copy.buffer_load_to_shared(
+                    smem_as_top.index(t), as_base + t * as_next_k, as_copy_top
+                )
+            if FP32_B_PRELOAD and t == 0:
+                # Each slot is a distinct coefficient. Masked padding is never
+                # consumed.
+                async_copy.buffer_load_to_shared(
+                    weight_table_left,
+                    b_scales_ptr,
+                    bs_off_left + weight_groups * stride_bsk,
+                    mask=weight_groups < K // 128,
+                )
+                async_copy.buffer_load_to_shared(
+                    weight_table_right,
+                    b_scales_ptr,
+                    bs_off_right + weight_groups * stride_bsk,
+                    mask=weight_groups < K // 128,
+                )
+            async_copy.commit_group()
+            _copy_k_tile(
+                smem_b_right.index(t),
+                b_base + b_right_delta + t * b_next_k,
+                b_off_right,
+                offs_bk,
+                0,
+                k_tile0 * BLOCK_K + t * BLOCK_K,
+                shift,
+                EVEN_K,
+                K,
+                FP32_SCALES,
+                FULL_K_TILES,
+                ALIGNED_VALUES,
             )
-        async_copy.commit_group()
-    else:
-        _copy_k_tile(
-            smem_a_bot.index(0),
-            a_base + a_bot_delta,
-            a_off_bot,
-            offs_ak,
-            1,
-            k_tile0 * BLOCK_K,
-            shift,
-            EVEN_K,
-            K,
-            FP32_SCALES,
-            FULL_K_TILES,
-            ALIGNED_VALUES,
-        )
-        if ASYNC_A_SCALES:
-            async_copy.buffer_load_to_shared(
-                smem_as_bot.index(0), as_base + as_bot_delta, as_copy_bot
+            async_copy.commit_group()
+            _copy_k_tile(
+                smem_a_bot.index(t),
+                a_base + a_bot_delta + t * a_next_k,
+                a_off_bot,
+                offs_ak,
+                1,
+                k_tile0 * BLOCK_K + t * BLOCK_K,
+                shift,
+                EVEN_K,
+                K,
+                FP32_SCALES,
+                FULL_K_TILES,
+                ALIGNED_VALUES,
             )
-        async_copy.commit_group()
-        _copy_k_tile(
-            smem_b_right.index(0),
-            b_base + b_right_delta,
-            b_off_right,
-            offs_bk,
-            0,
-            k_tile0 * BLOCK_K,
-            shift,
-            EVEN_K,
-            K,
-            FP32_SCALES,
-            FULL_K_TILES,
-            ALIGNED_VALUES,
-        )
-        async_copy.commit_group()
+            if FP32_A_STAGING:
+                async_copy.buffer_load_to_shared(
+                    smem_as_bot.index(t),
+                    as_base + as_bot_delta + t * as_next_k,
+                    as_copy_bot,
+                )
+            async_copy.commit_group()
+            if FP32_SNAKE:
+                _copy_k_tile(
+                    smem_b_left.index(t),
+                    b_base + t * b_next_k,
+                    b_off_left,
+                    offs_bk,
+                    0,
+                    k_tile0 * BLOCK_K + t * BLOCK_K,
+                    shift,
+                    EVEN_K,
+                    K,
+                    FP32_SCALES,
+                    FULL_K_TILES,
+                    ALIGNED_VALUES,
+                )
+                async_copy.commit_group()
+        a_base += 2 * a_next_k
+        b_base += 2 * b_next_k
 
-    _copy_k_tile(
-        smem_b_left.index(1),
-        b_base + b_next_k,
-        b_off_left,
-        offs_bk,
-        0,
-        k_tile0 * BLOCK_K + BLOCK_K,
-        shift,
-        EVEN_K,
-        K,
-        FP32_SCALES,
-        FULL_K_TILES,
-        ALIGNED_VALUES,
-    )
-    async_copy.commit_group()
-    _copy_k_tile(
-        smem_a_top.index(1),
-        a_base + a_next_k,
-        a_off_top,
-        offs_ak,
-        1,
-        k_tile0 * BLOCK_K + BLOCK_K,
-        shift,
-        EVEN_K,
-        K,
-        FP32_SCALES,
-        FULL_K_TILES,
-        ALIGNED_VALUES,
-    )
-    if ASYNC_A_SCALES:
-        async_copy.buffer_load_to_shared(
-            smem_as_top.index(1), as_base + as_next_k, as_copy_top
-        )
-    async_copy.commit_group()
-    if FP32_SCALES:
-        _copy_k_tile(
-            smem_b_right.index(1),
-            b_base + b_right_delta + b_next_k,
-            b_off_right,
-            offs_bk,
-            0,
-            k_tile0 * BLOCK_K + BLOCK_K,
-            shift,
-            EVEN_K,
-            K,
-            FP32_SCALES,
-            FULL_K_TILES,
-            ALIGNED_VALUES,
-        )
-        async_copy.commit_group()
-
-        _copy_k_tile(
-            smem_a_bot.index(1),
-            a_base + a_bot_delta + a_next_k,
-            a_off_bot,
-            offs_ak,
-            1,
-            k_tile0 * BLOCK_K + BLOCK_K,
-            shift,
-            EVEN_K,
-            K,
-            FP32_SCALES,
-            FULL_K_TILES,
-            ALIGNED_VALUES,
-        )
-        if ASYNC_A_SCALES:
-            async_copy.buffer_load_to_shared(
-                smem_as_bot.index(1), as_base + as_bot_delta + as_next_k, as_copy_bot
-            )
-        async_copy.commit_group()
-    else:
-        _copy_k_tile(
-            smem_a_bot.index(1),
-            a_base + a_bot_delta + a_next_k,
-            a_off_bot,
-            offs_ak,
-            1,
-            k_tile0 * BLOCK_K + BLOCK_K,
-            shift,
-            EVEN_K,
-            K,
-            FP32_SCALES,
-            FULL_K_TILES,
-            ALIGNED_VALUES,
-        )
-        if ASYNC_A_SCALES:
-            async_copy.buffer_load_to_shared(
-                smem_as_bot.index(1), as_base + as_bot_delta + as_next_k, as_copy_bot
-            )
-        async_copy.commit_group()
-        _copy_k_tile(
-            smem_b_right.index(1),
-            b_base + b_right_delta + b_next_k,
-            b_off_right,
-            offs_bk,
-            0,
-            k_tile0 * BLOCK_K + BLOCK_K,
-            shift,
-            EVEN_K,
-            K,
-            FP32_SCALES,
-            FULL_K_TILES,
-            ALIGNED_VALUES,
-        )
-        async_copy.commit_group()
-
-    a_base += 2 * a_next_k
-    b_base += 2 * b_next_k
-
-    async_copy.wait_group(6)
-    b_left = smem_b_left.index(0).load(dot_b)
-    if LDS_SCALES:
-        bs_left, bs_right, bs_left_next, bs_right_next = _load_scale_pair(
-            _scale_pair_buffer(smem_bs, smem_bs_all, k_group // 8, SCALE_MODE),
-            scale_b_combined,
-            scale_b,
-            BLOCK_N // 2,
-            BLOCK_K // SCALE_GROUP,
-        )
-    else:
+        # The first tile's A-top and B-left groups.
+        async_copy.wait_group(4 if FP32_SNAKE else 6)
+        b_left = smem_b_left.index(0).load(dot_b)
         bs_left = _load_weight_scales(
             weight_table_left,
             bs_base,
@@ -1198,77 +1133,500 @@ def gluon_mm_mxfp8_gfx950(
             EVEN_K,
             CHANNEL_SCALES,
         )
-    a_top = smem_a_top.index(0).load(dot_a)
-    if A_LDS_SCALES:
-        as_top = _scale_tile(
-            smem_as_top,
-            0,
-            smem_as_top_all,
-            k_group // 4,
-            a_scale_read_layout,
-            SCALE_MODE,
-        )
+        a_top = smem_a_top.index(0).load(dot_a)
+        if FP32_A_STAGING:
+            as_top = smem_as_top.index(0).load(a_scale_read_layout)
+        else:
+            as_top = _load_scales(
+                as_base,
+                as_off_top,
+                offs_as_k,
+                k_group,
+                shift_groups,
+                EVEN_K,
+                CHANNEL_SCALES,
+            )
+        gl.assume(iterations > 3)
+
+        STAGE_WAIT: gl.constexpr = 6 if FP32_SNAKE else 5
+        for _ in tl.range(0, iterations - 2, 2):
+            for t in gl.static_range(2):
+                if FP32_STAGE_FENCE:
+                    gl.amd.hint.sched_barrier()
+                async_copy.wait_group(STAGE_WAIT)
+                with _pipeline_stage("mfma", FP32_WARP_PIPELINE, 0):
+                    acc_tl = _mfma_with_scales(
+                        a_top, as_top, b_left, bs_left, acc_tl, mfma
+                    )
+                with _pipeline_stage("mem", FP32_WARP_PIPELINE, 1):
+                    b_right = smem_b_right.index(t).load(dot_b)
+                    bs_right = _load_weight_scales(
+                        weight_table_right,
+                        bs_base + bs_right_delta + t * bs_next_k,
+                        bs_off_right,
+                        offs_bs_k,
+                        k_group + 4 * t,
+                        shift_groups,
+                        EVEN_K,
+                        CHANNEL_SCALES,
+                    )
+                    if FP32_SNAKE:
+                        _copy_k_tile(
+                            smem_a_top.index(t),
+                            a_base + t * a_next_k,
+                            a_off_top,
+                            offs_ak,
+                            1,
+                            k_group * SCALE_GROUP + (2 + t) * BLOCK_K,
+                            shift,
+                            True,
+                            K,
+                            FP32_SCALES,
+                            FULL_K_TILES,
+                            ALIGNED_VALUES,
+                        )
+                        if FP32_A_STAGING:
+                            async_copy.buffer_load_to_shared(
+                                smem_as_top.index(t),
+                                as_base + (2 + t) * as_next_k,
+                                as_copy_top,
+                            )
+                    else:
+                        _copy_k_tile(
+                            smem_b_left.index(t),
+                            b_base + t * b_next_k,
+                            b_off_left,
+                            offs_bk,
+                            0,
+                            k_group * SCALE_GROUP + (2 + t) * BLOCK_K,
+                            shift,
+                            True,
+                            K,
+                            FP32_SCALES,
+                            FULL_K_TILES,
+                            ALIGNED_VALUES,
+                        )
+                    async_copy.commit_group()
+
+                if FP32_STAGE_FENCE:
+                    gl.amd.hint.sched_barrier()
+                async_copy.wait_group(STAGE_WAIT)
+                with _pipeline_stage("mfma", FP32_WARP_PIPELINE, 0):
+                    acc_tr = _mfma_with_scales(
+                        a_top, as_top, b_right, bs_right, acc_tr, mfma
+                    )
+                with _pipeline_stage("mem", FP32_WARP_PIPELINE, 1):
+                    a_bot = smem_a_bot.index(t).load(dot_a)
+                    if FP32_A_STAGING:
+                        as_bot = smem_as_bot.index(t).load(a_scale_read_layout)
+                    else:
+                        as_bot = _load_scales(
+                            as_base + as_bot_delta + t * as_next_k,
+                            as_off_bot,
+                            offs_as_k,
+                            k_group + 4 * t,
+                            shift_groups,
+                            EVEN_K,
+                            CHANNEL_SCALES,
+                        )
+                    if FP32_SNAKE:
+                        _copy_k_tile(
+                            smem_b_right.index(t),
+                            b_base + b_right_delta + t * b_next_k,
+                            b_off_right,
+                            offs_bk,
+                            0,
+                            k_group * SCALE_GROUP + (2 + t) * BLOCK_K,
+                            shift,
+                            True,
+                            K,
+                            FP32_SCALES,
+                            FULL_K_TILES,
+                            ALIGNED_VALUES,
+                        )
+                    else:
+                        _copy_k_tile(
+                            smem_a_top.index(t),
+                            a_base + t * a_next_k,
+                            a_off_top,
+                            offs_ak,
+                            1,
+                            k_group * SCALE_GROUP + (2 + t) * BLOCK_K,
+                            shift,
+                            True,
+                            K,
+                            FP32_SCALES,
+                            FULL_K_TILES,
+                            ALIGNED_VALUES,
+                        )
+                        if FP32_A_STAGING:
+                            async_copy.buffer_load_to_shared(
+                                smem_as_top.index(t),
+                                as_base + (2 + t) * as_next_k,
+                                as_copy_top,
+                            )
+                    async_copy.commit_group()
+
+                if FP32_STAGE_FENCE:
+                    gl.amd.hint.sched_barrier()
+                async_copy.wait_group(STAGE_WAIT)
+                with _pipeline_stage("mfma", FP32_WARP_PIPELINE, 0):
+                    if FP32_SNAKE:
+                        acc_br = _mfma_with_scales(
+                            a_bot, as_bot, b_right, bs_right, acc_br, mfma
+                        )
+                    else:
+                        acc_bl = _mfma_with_scales(
+                            a_bot, as_bot, b_left, bs_left, acc_bl, mfma
+                        )
+                with _pipeline_stage("mem", FP32_WARP_PIPELINE, 1):
+                    if FP32_SNAKE:
+                        b_left = smem_b_left.index(t).load(dot_b)
+                        _copy_k_tile(
+                            smem_a_bot.index(t),
+                            a_base + a_bot_delta + t * a_next_k,
+                            a_off_bot,
+                            offs_ak,
+                            1,
+                            k_group * SCALE_GROUP + (2 + t) * BLOCK_K,
+                            shift,
+                            True,
+                            K,
+                            FP32_SCALES,
+                            FULL_K_TILES,
+                            ALIGNED_VALUES,
+                        )
+                        if FP32_A_STAGING:
+                            async_copy.buffer_load_to_shared(
+                                smem_as_bot.index(t),
+                                as_base + as_bot_delta + (2 + t) * as_next_k,
+                                as_copy_bot,
+                            )
+                    else:
+                        b_left = smem_b_left.index(1 - t).load(dot_b)
+                        bs_left = _load_weight_scales(
+                            weight_table_left,
+                            bs_base + (1 + t) * bs_next_k,
+                            bs_off_left,
+                            offs_bs_k,
+                            k_group + 4 * (1 + t),
+                            shift_groups,
+                            EVEN_K,
+                            CHANNEL_SCALES,
+                        )
+                        _copy_k_tile(
+                            smem_b_right.index(t),
+                            b_base + b_right_delta + t * b_next_k,
+                            b_off_right,
+                            offs_bk,
+                            0,
+                            k_group * SCALE_GROUP + (2 + t) * BLOCK_K,
+                            shift,
+                            True,
+                            K,
+                            FP32_SCALES,
+                            FULL_K_TILES,
+                            ALIGNED_VALUES,
+                        )
+                    async_copy.commit_group()
+
+                if FP32_STAGE_FENCE:
+                    gl.amd.hint.sched_barrier()
+                async_copy.wait_group(3 if FP32_SNAKE else STAGE_WAIT)
+                with _pipeline_stage("mfma", FP32_WARP_PIPELINE, 0):
+                    if FP32_SNAKE:
+                        acc_bl = _mfma_with_scales(
+                            a_bot, as_bot, b_left, bs_left, acc_bl, mfma
+                        )
+                    else:
+                        acc_br = _mfma_with_scales(
+                            a_bot, as_bot, b_right, bs_right, acc_br, mfma
+                        )
+                with _pipeline_stage("mem", FP32_WARP_PIPELINE, 1):
+                    a_top = smem_a_top.index(1 - t).load(dot_a)
+                    if FP32_A_STAGING:
+                        as_top = smem_as_top.index(1 - t).load(a_scale_read_layout)
+                    else:
+                        as_top = _load_scales(
+                            as_base + (1 + t) * as_next_k,
+                            as_off_top,
+                            offs_as_k,
+                            k_group + 4 * (1 + t),
+                            shift_groups,
+                            EVEN_K,
+                            CHANNEL_SCALES,
+                        )
+                    if FP32_SNAKE:
+                        b_left = smem_b_left.index(1 - t).load(dot_b)
+                        bs_left = _load_weight_scales(
+                            weight_table_left,
+                            bs_base + (1 + t) * bs_next_k,
+                            bs_off_left,
+                            offs_bs_k,
+                            k_group + 4 * (1 + t),
+                            shift_groups,
+                            EVEN_K,
+                            CHANNEL_SCALES,
+                        )
+                        _copy_k_tile(
+                            smem_b_left.index(t),
+                            b_base + t * b_next_k,
+                            b_off_left,
+                            offs_bk,
+                            0,
+                            k_group * SCALE_GROUP + (2 + t) * BLOCK_K,
+                            shift,
+                            True,
+                            K,
+                            FP32_SCALES,
+                            FULL_K_TILES,
+                            ALIGNED_VALUES,
+                        )
+                    else:
+                        _copy_k_tile(
+                            smem_a_bot.index(t),
+                            a_base + a_bot_delta + t * a_next_k,
+                            a_off_bot,
+                            offs_ak,
+                            1,
+                            k_group * SCALE_GROUP + (2 + t) * BLOCK_K,
+                            shift,
+                            True,
+                            K,
+                            FP32_SCALES,
+                            FULL_K_TILES,
+                            ALIGNED_VALUES,
+                        )
+                        if FP32_A_STAGING:
+                            async_copy.buffer_load_to_shared(
+                                smem_as_bot.index(t),
+                                as_base + as_bot_delta + (2 + t) * as_next_k,
+                                as_copy_bot,
+                            )
+                    async_copy.commit_group()
+                    if t == 1:
+                        a_base += 2 * a_next_k
+                        b_base += 2 * b_next_k
+                        as_base += 2 * as_next_k
+                        bs_base += 2 * bs_next_k
+                        k_group += 2 * (BLOCK_K // SCALE_GROUP)
     else:
-        as_top = _load_scales(
-            as_base,
-            as_off_top,
-            offs_as_k,
-            k_group,
-            shift_groups,
+        # A value tile and its scale tile share a commit group, so the eight-group
+        # ping-pong schedule and wait distances are unchanged. Only these first two
+        # K tiles can start below the shifted K origin; asynchronous scale copies
+        # are limited to EVEN_K, where no shift exists.
+        _copy_k_tile(
+            smem_b_left.index(0),
+            b_base,
+            b_off_left,
+            offs_bk,
+            0,
+            k_tile0 * BLOCK_K,
+            shift,
             EVEN_K,
-            CHANNEL_SCALES,
+            K,
+            FP32_SCALES,
+            FULL_K_TILES,
+            ALIGNED_VALUES,
         )
-    gl.assume(iterations > 3)
+        if ASYNC_SCALES:
+            async_copy.buffer_load_to_shared(smem_bs, bs_base, bs_pair_copy_offsets)
+        async_copy.commit_group()
+        _copy_k_tile(
+            smem_a_top.index(0),
+            a_base,
+            a_off_top,
+            offs_ak,
+            1,
+            k_tile0 * BLOCK_K,
+            shift,
+            EVEN_K,
+            K,
+            FP32_SCALES,
+            FULL_K_TILES,
+            ALIGNED_VALUES,
+        )
+        if ASYNC_A_SCALES:
+            async_copy.buffer_load_to_shared(smem_as_top.index(0), as_base, as_copy_top)
+        async_copy.commit_group()
+        _copy_k_tile(
+            smem_a_bot.index(0),
+            a_base + a_bot_delta,
+            a_off_bot,
+            offs_ak,
+            1,
+            k_tile0 * BLOCK_K,
+            shift,
+            EVEN_K,
+            K,
+            FP32_SCALES,
+            FULL_K_TILES,
+            ALIGNED_VALUES,
+        )
+        if ASYNC_A_SCALES:
+            async_copy.buffer_load_to_shared(
+                smem_as_bot.index(0), as_base + as_bot_delta, as_copy_bot
+            )
+        async_copy.commit_group()
+        _copy_k_tile(
+            smem_b_right.index(0),
+            b_base + b_right_delta,
+            b_off_right,
+            offs_bk,
+            0,
+            k_tile0 * BLOCK_K,
+            shift,
+            EVEN_K,
+            K,
+            FP32_SCALES,
+            FULL_K_TILES,
+            ALIGNED_VALUES,
+        )
+        async_copy.commit_group()
 
-    if FP32_SCALES:
-        a_bot = a_top
-        as_bot = as_top
-        b_right = b_left
-        bs_right = bs_left
+        _copy_k_tile(
+            smem_b_left.index(1),
+            b_base + b_next_k,
+            b_off_left,
+            offs_bk,
+            0,
+            k_tile0 * BLOCK_K + BLOCK_K,
+            shift,
+            EVEN_K,
+            K,
+            FP32_SCALES,
+            FULL_K_TILES,
+            ALIGNED_VALUES,
+        )
+        async_copy.commit_group()
+        _copy_k_tile(
+            smem_a_top.index(1),
+            a_base + a_next_k,
+            a_off_top,
+            offs_ak,
+            1,
+            k_tile0 * BLOCK_K + BLOCK_K,
+            shift,
+            EVEN_K,
+            K,
+            FP32_SCALES,
+            FULL_K_TILES,
+            ALIGNED_VALUES,
+        )
+        if ASYNC_A_SCALES:
+            async_copy.buffer_load_to_shared(
+                smem_as_top.index(1), as_base + as_next_k, as_copy_top
+            )
+        async_copy.commit_group()
+        _copy_k_tile(
+            smem_a_bot.index(1),
+            a_base + a_bot_delta + a_next_k,
+            a_off_bot,
+            offs_ak,
+            1,
+            k_tile0 * BLOCK_K + BLOCK_K,
+            shift,
+            EVEN_K,
+            K,
+            FP32_SCALES,
+            FULL_K_TILES,
+            ALIGNED_VALUES,
+        )
+        if ASYNC_A_SCALES:
+            async_copy.buffer_load_to_shared(
+                smem_as_bot.index(1), as_base + as_bot_delta + as_next_k, as_copy_bot
+            )
+        async_copy.commit_group()
+        _copy_k_tile(
+            smem_b_right.index(1),
+            b_base + b_right_delta + b_next_k,
+            b_off_right,
+            offs_bk,
+            0,
+            k_tile0 * BLOCK_K + BLOCK_K,
+            shift,
+            EVEN_K,
+            K,
+            FP32_SCALES,
+            FULL_K_TILES,
+            ALIGNED_VALUES,
+        )
+        async_copy.commit_group()
 
-    for _ in tl.range(0, iterations - 2, 2):
-        for phase in tl.range(0, 4 if FP32_SCALES else 1, loop_unroll_factor=1):
-            if not FP32_SCALES or phase == 0:
+        a_base += 2 * a_next_k
+        b_base += 2 * b_next_k
+
+        async_copy.wait_group(6)
+        b_left = smem_b_left.index(0).load(dot_b)
+        if LDS_SCALES:
+            bs_left, bs_right, bs_left_next, bs_right_next = _load_scale_pair(
+                _scale_pair_buffer(smem_bs_read, smem_bs_all, k_group // 8, SCALE_MODE),
+                scale_b_combined,
+                scale_b,
+                BLOCK_N // 2,
+                BLOCK_K // SCALE_GROUP,
+            )
+        else:
+            bs_left = _load_weight_scales(
+                weight_table_left,
+                bs_base,
+                bs_off_left,
+                offs_bs_k,
+                k_group,
+                shift_groups,
+                EVEN_K,
+                CHANNEL_SCALES,
+            )
+        a_top = smem_a_top.index(0).load(dot_a)
+        if A_LDS_SCALES:
+            as_top = _scale_tile(
+                smem_as_top,
+                0,
+                smem_as_top_all,
+                k_group // 4,
+                a_scale_read_layout,
+                SCALE_MODE,
+            )
+        else:
+            as_top = _load_scales(
+                as_base,
+                as_off_top,
+                offs_as_k,
+                k_group,
+                shift_groups,
+                EVEN_K,
+                CHANNEL_SCALES,
+            )
+        gl.assume(iterations > 3)
+
+        for _ in tl.range(0, iterations - 2, 2):
+            for phase in tl.range(0, 1, loop_unroll_factor=1):
                 async_copy.wait_group(5)
                 with gl.amd.warp_pipeline_stage("mfma", priority=0):
                     acc_tl = _mfma_with_scales(
                         a_top, as_top, b_left, bs_left, acc_tl, mfma
                     )
                 with gl.amd.warp_pipeline_stage("mem", priority=1):
-                    if FP32_SCALES:
-                        b_right = smem_b_right.index(0).load(dot_b)
-                        if not LDS_SCALES:
-                            bs_right = _load_weight_scales(
-                                weight_table_right,
-                                bs_base + bs_right_delta,
-                                bs_off_right,
-                                offs_bs_k,
-                                k_group,
-                                shift_groups,
-                                EVEN_K,
-                                CHANNEL_SCALES,
-                            )
+                    a_bot = smem_a_bot.index(0).load(dot_a)
+                    if A_LDS_SCALES:
+                        as_bot = _scale_tile(
+                            smem_as_bot,
+                            0,
+                            smem_as_bot_all,
+                            k_group // 4,
+                            a_scale_read_layout,
+                            SCALE_MODE,
+                        )
                     else:
-                        a_bot = smem_a_bot.index(0).load(dot_a)
-                        if A_LDS_SCALES:
-                            as_bot = _scale_tile(
-                                smem_as_bot,
-                                0,
-                                smem_as_bot_all,
-                                k_group // 4,
-                                a_scale_read_layout,
-                                SCALE_MODE,
-                            )
-                        else:
-                            as_bot = _load_scales(
-                                as_base + as_bot_delta,
-                                as_off_bot,
-                                offs_as_k,
-                                k_group,
-                                shift_groups,
-                                EVEN_K,
-                                CHANNEL_SCALES,
-                            )
+                        as_bot = _load_scales(
+                            as_base + as_bot_delta,
+                            as_off_bot,
+                            offs_as_k,
+                            k_group,
+                            shift_groups,
+                            EVEN_K,
+                            CHANNEL_SCALES,
+                        )
                     _copy_k_tile(
                         smem_b_left.index(0),
                         b_base,
@@ -1291,52 +1649,24 @@ def gluon_mm_mxfp8_gfx950(
                         )
                     async_copy.commit_group()
 
-            if not FP32_SCALES or phase == 1:
                 async_copy.wait_group(5)
                 with gl.amd.warp_pipeline_stage("mfma", priority=0):
-                    if FP32_SCALES:
-                        acc_tr = _mfma_with_scales(
-                            a_top, as_top, b_right, bs_right, acc_tr, mfma
-                        )
-                    else:
-                        acc_bl = _mfma_with_scales(
-                            a_bot, as_bot, b_left, bs_left, acc_bl, mfma
-                        )
+                    acc_bl = _mfma_with_scales(
+                        a_bot, as_bot, b_left, bs_left, acc_bl, mfma
+                    )
                 with gl.amd.warp_pipeline_stage("mem", priority=1):
-                    if FP32_SCALES:
-                        a_bot = smem_a_bot.index(0).load(dot_a)
-                        if A_LDS_SCALES:
-                            as_bot = _scale_tile(
-                                smem_as_bot,
-                                0,
-                                smem_as_bot_all,
-                                k_group // 4,
-                                a_scale_read_layout,
-                                SCALE_MODE,
-                            )
-                        else:
-                            as_bot = _load_scales(
-                                as_base + as_bot_delta,
-                                as_off_bot,
-                                offs_as_k,
-                                k_group,
-                                shift_groups,
-                                EVEN_K,
-                                CHANNEL_SCALES,
-                            )
-                    else:
-                        b_right = smem_b_right.index(0).load(dot_b)
-                        if not LDS_SCALES:
-                            bs_right = _load_weight_scales(
-                                weight_table_right,
-                                bs_base + bs_right_delta,
-                                bs_off_right,
-                                offs_bs_k,
-                                k_group,
-                                shift_groups,
-                                EVEN_K,
-                                CHANNEL_SCALES,
-                            )
+                    b_right = smem_b_right.index(0).load(dot_b)
+                    if not LDS_SCALES:
+                        bs_right = _load_weight_scales(
+                            weight_table_right,
+                            bs_base + bs_right_delta,
+                            bs_off_right,
+                            offs_bs_k,
+                            k_group,
+                            shift_groups,
+                            EVEN_K,
+                            CHANNEL_SCALES,
+                        )
                     _copy_k_tile(
                         smem_a_top.index(0),
                         a_base,
@@ -1359,17 +1689,11 @@ def gluon_mm_mxfp8_gfx950(
                         )
                     async_copy.commit_group()
 
-            if not FP32_SCALES or phase == 2:
                 async_copy.wait_group(5)
                 with gl.amd.warp_pipeline_stage("mfma", priority=0):
-                    if FP32_SCALES:
-                        acc_bl = _mfma_with_scales(
-                            a_bot, as_bot, b_left, bs_left, acc_bl, mfma
-                        )
-                    else:
-                        acc_tr = _mfma_with_scales(
-                            a_top, as_top, b_right, bs_right, acc_tr, mfma
-                        )
+                    acc_tr = _mfma_with_scales(
+                        a_top, as_top, b_right, bs_right, acc_tr, mfma
+                    )
                 with gl.amd.warp_pipeline_stage("mem", priority=1):
                     b_left = smem_b_left.index(1).load(dot_b)
                     if not LDS_SCALES:
@@ -1383,36 +1707,20 @@ def gluon_mm_mxfp8_gfx950(
                             EVEN_K,
                             CHANNEL_SCALES,
                         )
-                    if FP32_SCALES:
-                        _copy_k_tile(
-                            smem_b_right.index(0),
-                            b_base + b_right_delta,
-                            b_off_right,
-                            offs_bk,
-                            0,
-                            k_group * SCALE_GROUP + 2 * BLOCK_K,
-                            shift,
-                            True,
-                            K,
-                            FP32_SCALES,
-                            FULL_K_TILES,
-                            ALIGNED_VALUES,
-                        )
-                    else:
-                        _copy_k_tile(
-                            smem_a_bot.index(0),
-                            a_base + a_bot_delta,
-                            a_off_bot,
-                            offs_ak,
-                            1,
-                            k_group * SCALE_GROUP + 2 * BLOCK_K,
-                            shift,
-                            True,
-                            K,
-                            FP32_SCALES,
-                            FULL_K_TILES,
-                            ALIGNED_VALUES,
-                        )
+                    _copy_k_tile(
+                        smem_a_bot.index(0),
+                        a_base + a_bot_delta,
+                        a_off_bot,
+                        offs_ak,
+                        1,
+                        k_group * SCALE_GROUP + 2 * BLOCK_K,
+                        shift,
+                        True,
+                        K,
+                        FP32_SCALES,
+                        FULL_K_TILES,
+                        ALIGNED_VALUES,
+                    )
                     if ASYNC_SCALES:
                         async_copy.buffer_load_to_shared(
                             smem_as_bot.index(0),
@@ -1421,7 +1729,6 @@ def gluon_mm_mxfp8_gfx950(
                         )
                     async_copy.commit_group()
 
-            if not FP32_SCALES or phase == 3:
                 async_copy.wait_group(5)
                 with gl.amd.warp_pipeline_stage("mfma", priority=0):
                     acc_br = _mfma_with_scales(
@@ -1451,86 +1758,49 @@ def gluon_mm_mxfp8_gfx950(
                             EVEN_K,
                             CHANNEL_SCALES,
                         )
-                    if FP32_SCALES:
-                        _copy_k_tile(
-                            smem_a_bot.index(0),
-                            a_base + a_bot_delta,
-                            a_off_bot,
-                            offs_ak,
-                            1,
-                            k_group * SCALE_GROUP + 2 * BLOCK_K,
-                            shift,
-                            True,
-                            K,
-                            FP32_SCALES,
-                            FULL_K_TILES,
-                            ALIGNED_VALUES,
-                        )
-                        if FP32_A_STAGING:
-                            async_copy.buffer_load_to_shared(
-                                smem_as_bot.index(0),
-                                as_base + as_bot_delta + 2 * as_next_k,
-                                as_copy_bot,
-                            )
-                    else:
-                        _copy_k_tile(
-                            smem_b_right.index(0),
-                            b_base + b_right_delta,
-                            b_off_right,
-                            offs_bk,
-                            0,
-                            k_group * SCALE_GROUP + 2 * BLOCK_K,
-                            shift,
-                            True,
-                            K,
-                            FP32_SCALES,
-                            FULL_K_TILES,
-                            ALIGNED_VALUES,
-                        )
+                    _copy_k_tile(
+                        smem_b_right.index(0),
+                        b_base + b_right_delta,
+                        b_off_right,
+                        offs_bk,
+                        0,
+                        k_group * SCALE_GROUP + 2 * BLOCK_K,
+                        shift,
+                        True,
+                        K,
+                        FP32_SCALES,
+                        FULL_K_TILES,
+                        ALIGNED_VALUES,
+                    )
                     async_copy.commit_group()
 
-        for phase in tl.range(0, 4 if FP32_SCALES else 1, loop_unroll_factor=1):
-            if not FP32_SCALES or phase == 0:
+            for phase in tl.range(0, 1, loop_unroll_factor=1):
                 async_copy.wait_group(5)
                 with gl.amd.warp_pipeline_stage("mfma", priority=0):
                     acc_tl = _mfma_with_scales(
                         a_top, as_top, b_left, bs_left, acc_tl, mfma
                     )
                 with gl.amd.warp_pipeline_stage("mem", priority=1):
-                    if FP32_SCALES:
-                        b_right = smem_b_right.index(1).load(dot_b)
-                        if not LDS_SCALES:
-                            bs_right = _load_weight_scales(
-                                weight_table_right,
-                                bs_base + bs_right_delta + 1 * bs_next_k,
-                                bs_off_right,
-                                offs_bs_k,
-                                k_group + 4,
-                                shift_groups,
-                                EVEN_K,
-                                CHANNEL_SCALES,
-                            )
+                    a_bot = smem_a_bot.index(1).load(dot_a)
+                    if A_LDS_SCALES:
+                        as_bot = _scale_tile(
+                            smem_as_bot,
+                            1,
+                            smem_as_bot_all,
+                            k_group // 4 + 1,
+                            a_scale_read_layout,
+                            SCALE_MODE,
+                        )
                     else:
-                        a_bot = smem_a_bot.index(1).load(dot_a)
-                        if A_LDS_SCALES:
-                            as_bot = _scale_tile(
-                                smem_as_bot,
-                                1,
-                                smem_as_bot_all,
-                                k_group // 4 + 1,
-                                a_scale_read_layout,
-                                SCALE_MODE,
-                            )
-                        else:
-                            as_bot = _load_scales(
-                                as_base + as_bot_delta + 1 * as_next_k,
-                                as_off_bot,
-                                offs_as_k,
-                                k_group + 4,
-                                shift_groups,
-                                EVEN_K,
-                                CHANNEL_SCALES,
-                            )
+                        as_bot = _load_scales(
+                            as_base + as_bot_delta + 1 * as_next_k,
+                            as_off_bot,
+                            offs_as_k,
+                            k_group + 4,
+                            shift_groups,
+                            EVEN_K,
+                            CHANNEL_SCALES,
+                        )
                     _copy_k_tile(
                         smem_b_left.index(1),
                         b_base + b_next_k,
@@ -1547,52 +1817,24 @@ def gluon_mm_mxfp8_gfx950(
                     )
                     async_copy.commit_group()
 
-            if not FP32_SCALES or phase == 1:
                 async_copy.wait_group(5)
                 with gl.amd.warp_pipeline_stage("mfma", priority=0):
-                    if FP32_SCALES:
-                        acc_tr = _mfma_with_scales(
-                            a_top, as_top, b_right, bs_right, acc_tr, mfma
-                        )
-                    else:
-                        acc_bl = _mfma_with_scales(
-                            a_bot, as_bot, b_left, bs_left, acc_bl, mfma
-                        )
+                    acc_bl = _mfma_with_scales(
+                        a_bot, as_bot, b_left, bs_left, acc_bl, mfma
+                    )
                 with gl.amd.warp_pipeline_stage("mem", priority=1):
-                    if FP32_SCALES:
-                        a_bot = smem_a_bot.index(1).load(dot_a)
-                        if A_LDS_SCALES:
-                            as_bot = _scale_tile(
-                                smem_as_bot,
-                                1,
-                                smem_as_bot_all,
-                                k_group // 4 + 1,
-                                a_scale_read_layout,
-                                SCALE_MODE,
-                            )
-                        else:
-                            as_bot = _load_scales(
-                                as_base + as_bot_delta + 1 * as_next_k,
-                                as_off_bot,
-                                offs_as_k,
-                                k_group + 4,
-                                shift_groups,
-                                EVEN_K,
-                                CHANNEL_SCALES,
-                            )
-                    else:
-                        b_right = smem_b_right.index(1).load(dot_b)
-                        if not LDS_SCALES:
-                            bs_right = _load_weight_scales(
-                                weight_table_right,
-                                bs_base + bs_right_delta + 1 * bs_next_k,
-                                bs_off_right,
-                                offs_bs_k,
-                                k_group + 4,
-                                shift_groups,
-                                EVEN_K,
-                                CHANNEL_SCALES,
-                            )
+                    b_right = smem_b_right.index(1).load(dot_b)
+                    if not LDS_SCALES:
+                        bs_right = _load_weight_scales(
+                            weight_table_right,
+                            bs_base + bs_right_delta + 1 * bs_next_k,
+                            bs_off_right,
+                            offs_bs_k,
+                            k_group + 4,
+                            shift_groups,
+                            EVEN_K,
+                            CHANNEL_SCALES,
+                        )
                     _copy_k_tile(
                         smem_a_top.index(1),
                         a_base + a_next_k,
@@ -1615,17 +1857,11 @@ def gluon_mm_mxfp8_gfx950(
                         )
                     async_copy.commit_group()
 
-            if not FP32_SCALES or phase == 2:
                 async_copy.wait_group(5)
                 with gl.amd.warp_pipeline_stage("mfma", priority=0):
-                    if FP32_SCALES:
-                        acc_bl = _mfma_with_scales(
-                            a_bot, as_bot, b_left, bs_left, acc_bl, mfma
-                        )
-                    else:
-                        acc_tr = _mfma_with_scales(
-                            a_top, as_top, b_right, bs_right, acc_tr, mfma
-                        )
+                    acc_tr = _mfma_with_scales(
+                        a_top, as_top, b_right, bs_right, acc_tr, mfma
+                    )
                 with gl.amd.warp_pipeline_stage("mem", priority=1):
                     b_left = smem_b_left.index(0).load(dot_b)
                     if not LDS_SCALES:
@@ -1639,36 +1875,20 @@ def gluon_mm_mxfp8_gfx950(
                             EVEN_K,
                             CHANNEL_SCALES,
                         )
-                    if FP32_SCALES:
-                        _copy_k_tile(
-                            smem_b_right.index(1),
-                            b_base + b_right_delta + b_next_k,
-                            b_off_right,
-                            offs_bk,
-                            0,
-                            k_group * SCALE_GROUP + 3 * BLOCK_K,
-                            shift,
-                            True,
-                            K,
-                            FP32_SCALES,
-                            FULL_K_TILES,
-                            ALIGNED_VALUES,
-                        )
-                    else:
-                        _copy_k_tile(
-                            smem_a_bot.index(1),
-                            a_base + a_bot_delta + a_next_k,
-                            a_off_bot,
-                            offs_ak,
-                            1,
-                            k_group * SCALE_GROUP + 3 * BLOCK_K,
-                            shift,
-                            True,
-                            K,
-                            FP32_SCALES,
-                            FULL_K_TILES,
-                            ALIGNED_VALUES,
-                        )
+                    _copy_k_tile(
+                        smem_a_bot.index(1),
+                        a_base + a_bot_delta + a_next_k,
+                        a_off_bot,
+                        offs_ak,
+                        1,
+                        k_group * SCALE_GROUP + 3 * BLOCK_K,
+                        shift,
+                        True,
+                        K,
+                        FP32_SCALES,
+                        FULL_K_TILES,
+                        ALIGNED_VALUES,
+                    )
                     if ASYNC_SCALES:
                         async_copy.buffer_load_to_shared(
                             smem_as_bot.index(1),
@@ -1677,7 +1897,6 @@ def gluon_mm_mxfp8_gfx950(
                         )
                     async_copy.commit_group()
 
-            if not FP32_SCALES or phase == 3:
                 async_copy.wait_group(5)
                 with gl.amd.warp_pipeline_stage("mfma", priority=0):
                     acc_br = _mfma_with_scales(
@@ -1698,7 +1917,7 @@ def gluon_mm_mxfp8_gfx950(
                             bs_left, bs_right, bs_left_next, bs_right_next = (
                                 _load_scale_pair(
                                     _scale_pair_buffer(
-                                        smem_bs,
+                                        smem_bs_read,
                                         smem_bs_all,
                                         k_group // 8 + 1,
                                         SCALE_MODE,
@@ -1719,42 +1938,20 @@ def gluon_mm_mxfp8_gfx950(
                             EVEN_K,
                             CHANNEL_SCALES,
                         )
-                    if FP32_SCALES:
-                        _copy_k_tile(
-                            smem_a_bot.index(1),
-                            a_base + a_bot_delta + a_next_k,
-                            a_off_bot,
-                            offs_ak,
-                            1,
-                            k_group * SCALE_GROUP + 3 * BLOCK_K,
-                            shift,
-                            True,
-                            K,
-                            FP32_SCALES,
-                            FULL_K_TILES,
-                            ALIGNED_VALUES,
-                        )
-                        if FP32_A_STAGING:
-                            async_copy.buffer_load_to_shared(
-                                smem_as_bot.index(1),
-                                as_base + as_bot_delta + 3 * as_next_k,
-                                as_copy_bot,
-                            )
-                    else:
-                        _copy_k_tile(
-                            smem_b_right.index(1),
-                            b_base + b_right_delta + b_next_k,
-                            b_off_right,
-                            offs_bk,
-                            0,
-                            k_group * SCALE_GROUP + 3 * BLOCK_K,
-                            shift,
-                            True,
-                            K,
-                            FP32_SCALES,
-                            FULL_K_TILES,
-                            ALIGNED_VALUES,
-                        )
+                    _copy_k_tile(
+                        smem_b_right.index(1),
+                        b_base + b_right_delta + b_next_k,
+                        b_off_right,
+                        offs_bk,
+                        0,
+                        k_group * SCALE_GROUP + 3 * BLOCK_K,
+                        shift,
+                        True,
+                        K,
+                        FP32_SCALES,
+                        FULL_K_TILES,
+                        ALIGNED_VALUES,
+                    )
                     async_copy.commit_group()
                     a_base += 2 * a_next_k
                     b_base += 2 * b_next_k
@@ -2404,6 +2601,45 @@ def _fp32_full_wave_rows(m: int, n: int, k: int) -> int:
     return rows
 
 
+def shuffle_mxfp8_weight_scales(scales: torch.Tensor) -> torch.Tensor:
+    """Reorder E8M0 [N, K / 32] scales so the GEMM reads one dword per row.
+
+    Every eight K32 groups c = 4 * t + g of a K-tile pair t become
+    [t0g0, t0g2, t1g0, t1g2, t0g1, t0g3, t1g1, t1g3]. The result is the
+    shuffled_B_scales operand of launch_gluon_mm_mxfp8_gfx950.
+
+    Args:
+        scales: uint8 E8M0 [N, K / 32] scales with K divisible by 256.
+
+    Returns:
+        A new contiguous [N, K / 32] tensor in the shuffled order.
+    """
+    rows, groups = scales.shape
+    if groups % 8:
+        raise ValueError("shuffled MXFP8 weight scales require K divisible by 256")
+    return (
+        scales.reshape(rows, groups // 8, 2, 2, 2)
+        .permute(0, 1, 4, 2, 3)
+        .reshape(rows, groups)
+        .contiguous()
+    )
+
+
+def supports_shuffled_mxfp8_weight_scales(weight_scales: torch.Tensor) -> bool:
+    """Return whether the native GEMM can read a shuffled copy of the scales.
+
+    The dword scale walk needs contiguous uint8 E8M0 [N, K / 32] scales on a
+    GPU with K divisible by 256.
+    """
+    return (
+        weight_scales.is_cuda
+        and weight_scales.dtype == torch.uint8
+        and weight_scales.ndim == 2
+        and weight_scales.is_contiguous()
+        and (weight_scales.shape[1] * MXFP8_SCALE_GROUP) % MXFP8_K_UNROLL == 0
+    )
+
+
 def launch_gluon_mm_mxfp8_gfx950(
     A: torch.Tensor,
     B: torch.Tensor,
@@ -2414,6 +2650,7 @@ def launch_gluon_mm_mxfp8_gfx950(
     alpha: torch.Tensor | None,
     block_size: list[int],
     out: torch.Tensor | None,
+    shuffled_B_scales: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Compute an E4M3 ``A @ B.T`` projection with either scale contract.
 
@@ -2428,6 +2665,9 @@ def launch_gluon_mm_mxfp8_gfx950(
         block_size: Explicit scale block: ``[1, 32]`` for E8M0 or
             ``[128, 128]`` for FP32 (BF16 output only).
         out: Optional row-contiguous output buffer shaped ``[M, N]``.
+        shuffled_B_scales: Optional shuffle_mxfp8_weight_scales(B_scales)
+            for E8M0 scales; read instead of B_scales when K is divisible by
+            256 and the scales allow dword copies.
 
     Returns:
         The supplied ``out`` tensor or a newly allocated ``[M, N]`` tensor.
@@ -2465,6 +2705,22 @@ def launch_gluon_mm_mxfp8_gfx950(
     else:
         _validate_scale("A_scales", A_scales, m, k)
         _validate_scale("B_scales", B_scales, n, k)
+    if shuffled_B_scales is not None and fp32_scales:
+        raise ValueError(
+            "gfx950 MXFP8 shuffled_B_scales is supported only with "
+            "block_size=[1, 32]"
+        )
+    if shuffled_B_scales is not None and (
+        shuffled_B_scales.shape != B_scales.shape
+        or shuffled_B_scales.dtype != B_scales.dtype
+        or shuffled_B_scales.device != B_scales.device
+        or not shuffled_B_scales.is_contiguous()
+        or shuffled_B_scales.data_ptr() % 4
+    ):
+        raise ValueError(
+            "gfx950 MXFP8 shuffled_B_scales must be contiguous, dword-aligned "
+            "E8M0 scales shaped like and colocated with B_scales"
+        )
 
     if out is None:
         output = torch.empty((m, n), device=A.device, dtype=out_dtype)
@@ -2486,6 +2742,7 @@ def launch_gluon_mm_mxfp8_gfx950(
     block_n = config.block_n if fp32_scales else MXFP8_BLOCK_N
     grid_mn = triton.cdiv(m, block_m) * triton.cdiv(n, block_n)
     even_k = k % MXFP8_K_UNROLL == 0
+    shuffled_b_scales = False
     if fp32_scales:
         scale_mode = MXFP8_SCALES_DIRECT
     else:
@@ -2498,6 +2755,9 @@ def launch_gluon_mm_mxfp8_gfx950(
         )
         if async_scales:
             scale_mode = MXFP8_SCALES_ASYNC
+            if shuffled_B_scales is not None:
+                B_scales = shuffled_B_scales
+                shuffled_b_scales = True
         elif triton.cdiv(k, MXFP8_K_UNROLL) * 2 <= MXFP8_PRELOAD_TILES:
             scale_mode = MXFP8_SCALES_PRELOAD
         else:
@@ -2538,6 +2798,7 @@ def launch_gluon_mm_mxfp8_gfx950(
             else MXFP8_WAVES_PER_EU
         ),
         channel_scales=False,
+        shuffled_b_scales=shuffled_b_scales,
     )
     if splits > 1:
         reduce_m, reduce_n = (
@@ -2585,6 +2846,7 @@ def _launch_pipeline_fp32_or_native(
     waves_per_eu,
     *,
     channel_scales: bool,
+    shuffled_b_scales: bool,
 ):
     warps_m, warps_n = (
         (2, 2) if fp32_scales and block_m == 64 else (MXFP8_WARPS_M, MXFP8_WARPS_N)
@@ -2637,13 +2899,14 @@ def _launch_pipeline_fp32_or_native(
             _fp32_weight_scale_table_groups(n, k, block_n) if fp32_scales else 0
         ),
         CHANNEL_SCALES=channel_scales,
+        SHUFFLED_B_SCALES=shuffled_b_scales,
         num_warps=waves,
         waves_per_eu=waves_per_eu,
         llvm_fn_attrs=(("amdgpu-agpr-alloc", "0,0"),),
-        # The FP32-scale 256x256 tile runs at the register limit and spills;
-        # unbounded SLP vectorizer scheduling lengthens live ranges and spills
-        # more. Bounding it removes the spills there, but slows the smaller
-        # tiles and no longer helps the native-scale tile.
+        # The FP32-scale 256x256 tile runs at the register limit: unbounded
+        # SLP vectorizer scheduling lengthens live ranges and spills over 200
+        # VGPRs there. The bound slows the smaller tiles and no longer helps
+        # the native-scale tile.
         **(
             {"llvm_cl_opts": "slp-schedule-budget=100"}
             if fp32_scales and (block_m, block_n) == (256, 256)
@@ -2779,6 +3042,7 @@ def launch_gluon_mm_fp8_channel_gfx950(
         MXFP8_NUM_WARPS,
         MXFP8_WAVES_PER_EU,
         channel_scales=True,
+        shuffled_b_scales=False,
     )
     if splits > 1:
         gluon_mm_mxfp8_reduce_gfx950[
@@ -2803,21 +3067,26 @@ def is_fp32_blockscale_decode_problem(m: int, n: int, k: int) -> bool:
     """Return whether an M-row, N-output, K-reduction GEMM selects FP32 decode."""
     # Measured FP32 decode wins cover short/moderate reductions; longer
     # reductions retain existing GEMM selection, not a decoder limitation.
+    # Decode configs above 256 rows were swept with UE8M0 scales only.
     return (
-        k <= 3072
+        m <= 256
+        and k <= 3072
         and supports_gluon_mm_mxfp8_decode_gfx950(m, n, k)
         and not (m >= 64 and n * k >= 1 << 26)
     )
 
 
-def _blockscale_decode_operands_aligned(A: torch.Tensor, B: torch.Tensor) -> bool:
+def _blockscale_decode_rows_aligned(value: torch.Tensor) -> bool:
     # The decode GEMM loads 16-byte vectors from every row of A and B.
-    return all(
+    return (
         value.stride(1) == 1
         and value.stride(0) * value.element_size() % 16 == 0
         and value.data_ptr() % 16 == 0
-        for value in (A, B)
     )
+
+
+def _blockscale_decode_operands_aligned(A: torch.Tensor, B: torch.Tensor) -> bool:
+    return _blockscale_decode_rows_aligned(A) and _blockscale_decode_rows_aligned(B)
 
 
 def quantizes_gluon_mm_fp8_blockscale_gfx950(A: torch.Tensor, B: torch.Tensor) -> bool:
@@ -2840,6 +3109,7 @@ def launch_gluon_mm_fp8_blockscale_gfx950(
     block_size: list[int] | None,
     out: torch.Tensor | None,
     allocate_zeroed: Callable[..., torch.Tensor],
+    warm_variants: bool = False,
 ) -> torch.Tensor:
     """Multiply canonical E4M3 matrices with exact FP32 K128 block scales.
 
@@ -2856,7 +3126,9 @@ def launch_gluon_mm_fp8_blockscale_gfx950(
     run the whole-wave rows first and dispatch the remaining rows
     separately (``_fp32_full_wave_rows``). ``allocate_zeroed`` supplies
     stream/capture-owned split-K counter workspace for the decode and
-    moderate-M kernels.
+    moderate-M kernels. ``warm_variants`` also compiles, without launching,
+    every row bucket's decode GEMM for ``B``
+    (``warm_gluon_mm_fp8_blockscale_decode_gfx950``), for startup warmup.
     """
     quantize = A_scales is None and A.dtype == torch.bfloat16
     if (
@@ -2878,6 +3150,8 @@ def launch_gluon_mm_fp8_blockscale_gfx950(
             "gfx950 FP32 block-scale GEMM takes BF16 activations only where "
             f"its decode kernel quantizes them, not for M={m}, N={n}, K={k}"
         )
+    if warm_variants and _blockscale_decode_rows_aligned(B):
+        warm_gluon_mm_fp8_blockscale_decode_gfx950(B, B_scales)
     if quantize or (
         prefers_gluon_mm_fp8_blockscale_decode_gfx950(m, n, k)
         and _blockscale_decode_operands_aligned(A, B)
@@ -2919,7 +3193,9 @@ def launch_gluon_mm_fp8_blockscale_gfx950(
         )
     if is_fp32_blockscale_decode_problem(m, n, k):
         counters = allocate_zeroed(
-            gluon_mm_mxfp8_decode_num_counters_gfx950(m, n, k, fp32_scales=True),
+            gluon_mm_mxfp8_decode_num_counters_gfx950(
+                m, n, k, fp32_scales=True, preshuffled=False
+            ),
             dtype=torch.int32,
             device=A.device,
         )
@@ -2933,6 +3209,7 @@ def launch_gluon_mm_fp8_blockscale_gfx950(
             block_size=block_size,
             counters=counters,
             out=out,
+            B_preshuffled=None,
         )
     rows = _fp32_full_wave_rows(m, n, k)
     if rows:
@@ -2983,6 +3260,8 @@ def launch_gluon_mm_fp8_blockscale_gfx950(
 
 __all__ = [
     "FP8_CHANNEL_MIN_M",
+    "shuffle_mxfp8_weight_scales",
+    "supports_shuffled_mxfp8_weight_scales",
     "is_fp32_blockscale_decode_problem",
     "launch_gluon_mm_fp8_blockscale_gfx950",
     "launch_gluon_mm_fp8_channel_gfx950",

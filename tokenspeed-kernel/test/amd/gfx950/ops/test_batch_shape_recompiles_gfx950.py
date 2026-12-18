@@ -620,6 +620,7 @@ def test_mxfp4_moe_sorting_route_count():
                 use_minimum_route_chunks=False,
                 runtime_rows=False,
                 deterministic_order=False,
+                single_chunk=False,
             )
         )
         assert int(valid[1]) == tokens
@@ -699,7 +700,6 @@ def test_iris_allreduce_sizes():
             NUM_TILES=tiles,
             NUM_WARPS=8,
             EXIT_BARRIER=True,
-            WAIT_STORES=policy.wait_stores,
             num_warps=8,
             grid=(1,),
             **common,
@@ -884,6 +884,7 @@ def test_dsa_decode_scorer_table_width():
             q_len_per_req=1,
             BLOCK_N=64,
             BLOCK_D=64,
+            ENABLE_PDL=False,
             num_warps=4,
             num_stages=1,
             grid=(1,),

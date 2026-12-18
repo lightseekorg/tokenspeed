@@ -72,7 +72,7 @@ from tokenspeed.runtime.layers.attention.page_table import (
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
-register_cuda_ci(est_time=60, suite="runtime-1gpu")
+register_cuda_ci(est_time=60, suite="runtime-1gpu", exclusive_group="process-groups")
 
 
 WORLD = 4
@@ -511,10 +511,12 @@ def _run_history_pages(
     leaf._history_prefill = True
     table = _page_table()
     plan = leaf._plan_history_prefill(
-        num_extends=3,
-        page_table_cpu=table,
-        extend_seq_lens_cpu=EXTEND,
-        extend_prefix_lens_cpu=SEQ_LENS - EXTEND,
+        leaf._history_page_owners(
+            num_extends=3,
+            page_table_cpu=table,
+            extend_seq_lens_cpu=EXTEND,
+            extend_prefix_lens_cpu=SEQ_LENS - EXTEND,
+        )
     )
     latent = _local_plane(rank)
     index_pool = index_k_pool(planes[rank], head_dim=INDEX_HEAD_DIM, page_size=PAGE)

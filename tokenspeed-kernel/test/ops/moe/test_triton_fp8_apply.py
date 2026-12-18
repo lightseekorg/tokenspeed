@@ -143,6 +143,7 @@ def test_triton_fp8_moe_matches_torch(
         torch.empty((num_tokens, num_experts), device="cuda"),
         topk_weights=topk_weights,
         topk_ids=topk_ids,
+        routing_staged=False,
     )
 
     expected = torch.zeros(
@@ -202,6 +203,7 @@ def test_triton_fp8_moe_token_count():
             torch.empty((tokens, num_experts), device="cuda"),
             topk_weights=topk_weights[:tokens],
             topk_ids=topk_ids[:tokens],
+            routing_staged=False,
         )
 
     def key(tokens):

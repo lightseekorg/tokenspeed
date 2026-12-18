@@ -21,24 +21,15 @@
 """Speculative decoding chain sampling ops: verify_chain_greedy, chain_speculative_sampling_target_only."""
 
 import functools
-from pathlib import Path
 
 import torch
 from tokenspeed_kernel.platform import pdl_enabled
+from tokenspeed_kernel.thirdparty.cuda._prebuilt import load_prebuilt_library
 
 
 @functools.cache
 def _load_sampling_chain_module():
-    import tvm_ffi
-
-    objs_dir = Path(__file__).parent / "objs" / "sampling_chain"
-    so_path = objs_dir / "sampling_chain.so"
-    if not so_path.exists():
-        raise RuntimeError(
-            f"tokenspeed_kernel sampling_chain library not found at {so_path}. "
-            "Run: pip install -e tokenspeed_kernel/python/"
-        )
-    return tvm_ffi.load_module(str(so_path))
+    return load_prebuilt_library("sampling_chain")
 
 
 def verify_chain_greedy(
@@ -80,6 +71,7 @@ def chain_speculative_sampling_target_only(
     *,
     use_draft_prob: bool,
     reject_draft_prob_threshold: float,
+    draft_pool_indices: torch.Tensor | None = None,
 ) -> None:
     """Chain speculative verification with one of two accept rules.
 
@@ -98,6 +90,10 @@ def chain_speculative_sampling_target_only(
             ``use_draft_prob`` row ``i`` is the distribution candidate
             ``i + 1`` was sampled from (required); otherwise it is an optional
             residual subtrahend and ``None`` means all zeros (no GMEM traffic).
+        draft_pool_indices: Optional contiguous int32 ``[bs]`` slot indices
+            into ``draft_probs[pool_rows, N, V]``. Each index must be in range.
+            Only supported with ``use_draft_prob=True``; the pool is read-only.
+            ``None`` means draft probabilities are already in batch order.
         threshold_single: Target-only rule: accept outright at or above this
             target probability.
         threshold_acc: Target-only rule: accept with probability
@@ -134,4 +130,5 @@ def chain_speculative_sampling_target_only(
         bool(use_draft_prob),
         float(reject_draft_prob_threshold),
         enable_pdl,
+        draft_pool_indices,
     )

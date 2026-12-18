@@ -80,7 +80,7 @@ def kimi_recipe(
         conv_kernel_size=int(kda["short_conv_kernel_size"]),
         layer_ids=tuple(text_config.linear_layer_ids),
         tp_size=tp_size,
-        kda_history_capacity=kda_history_capacity,
+        history_capacity=kda_history_capacity,
     )
     mla = MLAConfig(
         backend_name="mla",

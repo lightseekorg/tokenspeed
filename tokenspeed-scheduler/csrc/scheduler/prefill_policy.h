@@ -30,6 +30,7 @@ namespace tokenspeed {
 
 class Request;
 struct SchedulerConfig;
+enum class ShortPrefillAging : std::uint8_t;
 enum class PrefillSchedulingPolicyKind : std::uint8_t;
 
 enum class PrefillCompletion : std::uint8_t { kAllowPartial, kRequireComplete };
@@ -85,9 +86,9 @@ public:
     virtual const SchedulerConfig& Config() const = 0;
     virtual PrefillBudget Budget() const = 0;
     virtual bool Eligible(const Request& request) const = 0;
-    // Resolve peer work before probing local carry candidates. True means
-    // this candidate must be skipped by the local prefill phase. False still
-    // requires the prefill gate and local admission checks.
+    // Whether the fused prefill gate (and watermark for new prompts) allows
+    // scheduling a prefill for this request in the current round. False means
+    // the gate is closed and the policy must skip this candidate.
     virtual bool PrefillAllowed(const Request& request) const = 0;
     virtual std::int32_t EstimateRemaining(Request& request) = 0;
     virtual std::optional<std::int32_t> WholePromptTokens(Request& request, Request* resident_holder) = 0;
@@ -102,6 +103,6 @@ public:
     virtual void FirstAdmissionSucceeded(std::span<Request* const> fifo, const Request& admitted) = 0;
 };
 
-std::unique_ptr<PrefillPolicy> MakePrefillPolicy(PrefillSchedulingPolicyKind kind);
+std::unique_ptr<PrefillPolicy> MakePrefillPolicy(PrefillSchedulingPolicyKind kind, ShortPrefillAging aging);
 
 }  // namespace tokenspeed

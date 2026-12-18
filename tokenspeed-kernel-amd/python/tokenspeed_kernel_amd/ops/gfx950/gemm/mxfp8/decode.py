@@ -27,14 +27,11 @@ stream the weight once while the activation stays in L2,
 so the kernel is organized around weight bandwidth: small N tiles, optional
 split-K to occupy every CU, and a multi-buffered async global-to-LDS pipeline.
 
-For native UE8M0, gfx950 FP8 MFMAs sum their products at reduced internal
-precision, so small
-results of large cancelling terms miss the FP8 GEMM contract. Instead, each
-32-value scale group runs one BF16 MFMA on the exactly upcast E4M3 values
-(products exact, sums in FP32), and the group's power-of-two row and column
-scales multiply its partial exactly before it joins the FP32 accumulator.
-The FP32-scale specialization instead retains the existing FP8 K128 matrix
-arithmetic, applying activation then weight scales to each unscaled partial.
+For native UE8M0, each K tile runs the scaled FP8 MFMA, which applies the
+row and column E8M0 scales of every 32-value group in hardware, as the
+large-tile MXFP8 GEMM does. The FP32-scale specialization runs the same FP8
+K128 MFMAs unscaled and applies activation then weight scales to each
+partial.
 """
 
 from __future__ import annotations
@@ -121,6 +118,32 @@ def _copy_layout(shared_layout, shape, num_warps):
     )
 
 
+@gluon.constexpr_function
+def _scale_shared_layout(rows, groups):
+    """LDS layout of one K tile's [rows, groups] scale bytes.
+
+    A scaled 16x16x128 MFMA lane reads group ``lane // 16 + 4 * step`` of its
+    row for K step ``step``; storing each row's groups as (group % 4) major
+    puts a lane's bytes for all steps of the tile next to each other, so one
+    LDS read fetches them.
+    """
+    steps = max(groups // 4, 1)
+    bases = []
+    s = 1
+    while s < steps:
+        bases.append([0, 4 * s])
+        s *= 2
+    g = 1
+    while g < min(groups, 4):
+        bases.append([0, g])
+        g *= 2
+    r = 1
+    while r < rows:
+        bases.append([r, 0])
+        r *= 2
+    return gl.SharedLinearLayout(offset_bases=bases)
+
+
 @gluon.jit
 def _remap_xcd(pid, num_programs, NUM_XCDS: gl.constexpr):
     # Hardware dispatches program i to XCD i % NUM_XCDS; give each XCD a
@@ -142,21 +165,6 @@ def _remap_xcd(pid, num_programs, NUM_XCDS: gl.constexpr):
 
 
 @gluon.jit
-def _scale_value(scales, g, PACKED: gl.constexpr):
-    """FP32 scale 2^(code - 127) of group ``g`` from a byte or four-byte load.
-
-    The code becomes the FP32 exponent field directly: exact for codes 1..254,
-    infinity for 255 (as ``exp2``), and 0 for code 0, which the activation
-    quantizer never emits.
-    """
-    if PACKED:
-        code = (scales[g // 4] >> (8 * (g % 4))) & 0xFF
-    else:
-        code = scales[g].to(gl.int32)
-    return (code << 23).to(gl.float32, bitcast=True)
-
-
-@gluon.jit
 def _issue_stage(
     smem_a,
     smem_b,
@@ -171,31 +179,43 @@ def _issue_stage(
     a_k_offs,
     b_k_offs,
     a_row_mask,
+    as_cols,
+    bs_cols,
     k0,
     k_begin,
     K: gl.constexpr,
     K_TAIL: gl.constexpr,
     GROUPS_PER_TILE: gl.constexpr,
-    PACKED: gl.constexpr,
     FP32_SCALES: gl.constexpr,
     ALIGNED_VALUES: gl.constexpr,
     stride_ask,
     stride_bsk,
+    b_reg_offsets,
+    B_PRESHUFFLED: gl.constexpr,
+    SCALE_TILES: gl.constexpr,
 ):
     """Start loading one K tile: scales into registers, values into LDS.
 
-    Each 32-value scale group gets a row-scale vector for A and a column-scale
-    vector for B, laid out like the accumulator's rows and columns. Scales go
-    first: loads retire in issue order, so the wait for this tile's values
-    also covers its scales.
+    With ``B_PRESHUFFLED`` the weight values load straight into registers in the
+    MFMA operand layout (no LDS); only the activation tile goes through LDS.
+
+    UE8M0 scales load as one [rows, BLOCK_K / 32] tile per operand in the
+    scaled MFMA's scale layout. FP32 scales load one row-scale vector for A
+    and one column-scale vector for B per 128-value group, laid out like the
+    accumulator's rows and columns. Scales go first: loads retire in issue
+    order, so the wait for this tile's values also covers its scales.
     """
     # Advance the scalar base pointers rather than the per-lane offsets, so a
     # runtime K loop adds nothing per lane and keeps no extra offset vectors.
     GROUP_SIZE: gl.constexpr = 128 if FP32_SCALES else SCALE_GROUP
     kg = k0 // GROUP_SIZE
-    a_s = ()
-    b_s = ()
-    if FP32_SCALES:
+    if B_PRESHUFFLED:
+        # The split's scales sit in LDS (loaded once by the prologue).
+        a_s = k0
+        b_s = k0
+    elif FP32_SCALES:
+        a_s = ()
+        b_s = ()
         for g in gl.static_range(GROUPS_PER_TILE):
             group = kg + g
             if K_TAIL:
@@ -206,20 +226,31 @@ def _issue_stage(
             b_s = b_s + (
                 cdna4.buffer_load(b_scales_ptr, bs_offsets + group * stride_bsk),
             )
-    elif PACKED:
-        # Four consecutive groups are one dword of a scale row.
-        for w in gl.static_range(GROUPS_PER_TILE // 4):
-            a_s = a_s + (cdna4.buffer_load(a_scales_ptr + kg // 4 + w, as_offsets),)
-            b_s = b_s + (cdna4.buffer_load(b_scales_ptr + kg // 4 + w, bs_offsets),)
-    for g in gl.static_range(0 if PACKED or FP32_SCALES else GROUPS_PER_TILE):
-        group = kg + g
-        if K_TAIL:
-            # A group past K re-reads the last real group: its finite scale
-            # meets zero-filled values, so it adds exactly 0 without a mask.
-            group = gl.minimum(group, K // SCALE_GROUP - 1 - k_begin // SCALE_GROUP)
-        a_s = a_s + (cdna4.buffer_load(a_scales_ptr + group, as_offsets),)
-        b_s = b_s + (cdna4.buffer_load(b_scales_ptr + group, bs_offsets),)
-    if not ALIGNED_VALUES:
+    elif K_TAIL:
+        # Groups past K load scale 1.0 (code 127) for their zero-filled
+        # values: a byte read past the row could be NaN (0xFF) or past the
+        # allocation.
+        a_s = cdna4.buffer_load(
+            a_scales_ptr + kg,
+            as_offsets,
+            mask=as_cols + kg < K // SCALE_GROUP,
+            other=127,
+        )
+        b_s = cdna4.buffer_load(
+            b_scales_ptr + kg,
+            bs_offsets,
+            mask=bs_cols + kg < K // SCALE_GROUP,
+            other=127,
+        )
+    else:
+        a_s = cdna4.buffer_load(a_scales_ptr + kg, as_offsets)
+        b_s = cdna4.buffer_load(b_scales_ptr + kg, bs_offsets)
+    b_v = a_s
+    if B_PRESHUFFLED:
+        # Preshuffled: K advances in 1 KiB blocks of 64 K.
+        b_v = cdna4.buffer_load(b_ptr + k0 * 16, b_reg_offsets)
+        async_copy.buffer_load_to_shared(smem_a, a_ptr + k0, a_offsets, mask=a_row_mask)
+    elif not ALIGNED_VALUES:
         smem_a.store(
             cdna4.buffer_load(
                 a_ptr + k0,
@@ -252,7 +283,7 @@ def _issue_stage(
         async_copy.buffer_load_to_shared(smem_a, a_ptr + k0, a_offsets, mask=a_row_mask)
         async_copy.buffer_load_to_shared(smem_b, b_ptr + k0, b_offsets)
     async_copy.commit_group()
-    return a_s, b_s
+    return a_s, b_s, b_v
 
 
 @gluon.jit
@@ -261,6 +292,7 @@ def _mma_tile(
     buf_b,
     a_s,
     b_s,
+    b_v,
     acc,
     dot_a: gl.constexpr,
     dot_b: gl.constexpr,
@@ -268,12 +300,19 @@ def _mma_tile(
     BLOCK_M: gl.constexpr,
     BLOCK_N: gl.constexpr,
     GROUPS_PER_TILE: gl.constexpr,
-    PACKED: gl.constexpr,
     FP32_SCALES: gl.constexpr,
+    B_PRESHUFFLED: gl.constexpr,
+    t,
+    smem_as,
+    smem_bs,
+    scale_a: gl.constexpr,
+    scale_b: gl.constexpr,
+    SCALE_TILES: gl.constexpr,
 ):
     """Accumulate one K tile with the arithmetic of its scale contract."""
-    # Issue every group's MFMA before scaling any partial, so MFMA latency
-    # overlaps instead of stalling each group's scaling.
+    if B_PRESHUFFLED:
+        a_s = smem_as.index(t).load(scale_a)
+        b_s = smem_bs.index(t).load(scale_b)
     if FP32_SCALES:
         for g in gl.static_range(GROUPS_PER_TILE):
             a = buf_a.slice(g * 128, 128, dim=1).load(dot_a)
@@ -288,29 +327,128 @@ def _mma_tile(
                 gl.zeros((BLOCK_M, BLOCK_N), gl.float32, mfma),
             )
             acc = gl.fma(partial * a_s[g][:, None], b_s[g][None, :], acc)
-        return acc
-    parts = ()
-    for g in gl.static_range(GROUPS_PER_TILE):
-        # E4M3 values are exact in BF16, so the MFMA's products are exact and
-        # only its FP32 sum rounds.
-        a = buf_a.slice(g * SCALE_GROUP, SCALE_GROUP, dim=1).load(dot_a)
-        b = buf_b.slice(g * SCALE_GROUP, SCALE_GROUP, dim=0).load(dot_b)
-        parts = parts + (
-            cdna4.mfma(
-                a.to(gl.bfloat16),
-                b.to(gl.bfloat16),
-                gl.zeros((BLOCK_M, BLOCK_N), gl.float32, mfma),
-            ),
+    elif B_PRESHUFFLED:
+        acc = cdna4.mfma_scaled(buf_a.load(dot_a), a_s, "e4m3", b_v, b_s, "e4m3", acc)
+    else:
+        acc = cdna4.mfma_scaled(
+            buf_a.load(dot_a), a_s, "e4m3", buf_b.load(dot_b), b_s, "e4m3", acc
         )
-    for g in gl.static_range(GROUPS_PER_TILE):
-        # Power-of-two scales multiply exactly while the product stays a
-        # normal FP32 number, so only the accumulation rounds.
-        scale = (
-            _scale_value(a_s, g, PACKED)[:, None]
-            * _scale_value(b_s, g, PACKED)[None, :]
-        )
-        acc += parts[g] * scale
     return acc
+
+
+@gluon.jit
+def _swiglu_weight_rows(n_tile, cols, BLOCK_N: gl.constexpr, INTER: gl.constexpr):
+    """Return the weight rows of a SwiGLU tile's columns.
+
+    Each 64 columns hold 32 gate rows, then the matching 32 up rows
+    (``INTER`` rows later).
+    """
+    w = cols % 64
+    act = n_tile * (BLOCK_N // 2) + (cols // 64) * 32 + w % 32
+    return act + INTER * (w // 32)
+
+
+@gluon.jit
+def _steady_step(
+    t,
+    scales,
+    acc,
+    smem_a,
+    smem_b,
+    a_ptr,
+    b_ptr,
+    a_scales_ptr,
+    b_scales_ptr,
+    a_offsets,
+    b_offsets,
+    as_offsets,
+    bs_offsets,
+    a_k_offs,
+    b_k_offs,
+    a_row_mask,
+    as_cols,
+    bs_cols,
+    k_begin,
+    K: gl.constexpr,
+    K_TAIL: gl.constexpr,
+    GROUPS_PER_TILE: gl.constexpr,
+    FP32_SCALES: gl.constexpr,
+    ALIGNED_VALUES: gl.constexpr,
+    stride_ask,
+    stride_bsk,
+    b_reg_offsets,
+    B_PRESHUFFLED: gl.constexpr,
+    dot_a: gl.constexpr,
+    dot_b: gl.constexpr,
+    mfma: gl.constexpr,
+    BLOCK_M: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    BLOCK_K: gl.constexpr,
+    NUM_BUFFERS: gl.constexpr,
+    smem_as,
+    smem_bs,
+    scale_a: gl.constexpr,
+    scale_b: gl.constexpr,
+    SCALE_TILES: gl.constexpr,
+):
+    """One steady-state K step: wait for stage t, issue stage t + NUM_BUFFERS - 1, accumulate stage t."""
+    # Every iteration issues one stage, so NUM_BUFFERS - 2 stay in flight.
+    async_copy.wait_group(NUM_BUFFERS - 2)
+    a_s, b_s, b_v = scales[0]
+    issue = t + NUM_BUFFERS - 1
+    next_scales = _issue_stage(
+        smem_a.index(issue % NUM_BUFFERS),
+        smem_b.index(issue % NUM_BUFFERS),
+        a_ptr,
+        b_ptr,
+        a_scales_ptr,
+        b_scales_ptr,
+        a_offsets,
+        b_offsets,
+        as_offsets,
+        bs_offsets,
+        a_k_offs,
+        b_k_offs,
+        a_row_mask,
+        as_cols,
+        bs_cols,
+        issue * BLOCK_K,
+        k_begin,
+        K,
+        K_TAIL,
+        GROUPS_PER_TILE,
+        FP32_SCALES,
+        ALIGNED_VALUES,
+        stride_ask,
+        stride_bsk,
+        b_reg_offsets,
+        B_PRESHUFFLED,
+        SCALE_TILES,
+    )
+    acc = _mma_tile(
+        smem_a.index(t % NUM_BUFFERS),
+        smem_b.index(t % NUM_BUFFERS),
+        a_s,
+        b_s,
+        b_v,
+        acc,
+        dot_a,
+        dot_b,
+        mfma,
+        BLOCK_M,
+        BLOCK_N,
+        GROUPS_PER_TILE,
+        FP32_SCALES,
+        B_PRESHUFFLED,
+        t,
+        smem_as,
+        smem_bs,
+        scale_a,
+        scale_b,
+        SCALE_TILES,
+    )
+    scales = scales[1:] + (next_scales,)
+    return scales, acc
 
 
 # M follows the batch; without do_not_specialize its value-1 and
@@ -342,9 +480,18 @@ def gluon_mm_mxfp8_decode_gfx950(
     NUM_BUFFERS: gl.constexpr,
     SPLIT_K: gl.constexpr,
     NUM_XCDS: gl.constexpr,
-    PACKED_SCALES: gl.constexpr,
     FP32_SCALES: gl.constexpr,
     ALIGNED_VALUES: gl.constexpr,
+    q_ptr,
+    qs_ptr,
+    stride_qm,
+    stride_qsm,
+    SWIGLU: gl.constexpr,
+    INTER: gl.constexpr,
+    HAS_LIMIT: gl.constexpr,
+    LIMIT: gl.constexpr,
+    B_PRESHUFFLED: gl.constexpr,
+    SCALE_TILES: gl.constexpr,
 ):
     """Multi-buffered FP8 GEMM for decode-sized ``M``.
 
@@ -360,6 +507,13 @@ def gluon_mm_mxfp8_decode_gfx950(
     tile's arrival counter; the last arriving split sums all partials in split
     order (deterministic), writes C, and resets the counter for the next
     launch.
+
+    With ``SWIGLU`` the weight is ``[gate | up]`` (``2 INTER`` rows) and every
+    64 tile columns pair 32 gate rows with their up rows. The epilogue rounds
+    the products to BF16 as C, applies ``silu(gate) * up`` (gate at most
+    ``LIMIT``, up within it), rounds to BF16, and stores the group-32 E4M3
+    codes ``[M, INTER]`` and UE8M0 exponents ``[M, INTER / 32]`` instead of C,
+    as ``silu_and_mul_quantize_fp8_group32`` would.
     """
     gl.static_assert(NUM_BUFFERS >= 2)
     gl.static_assert(BLOCK_K % 128 == 0)
@@ -382,16 +536,17 @@ def gluon_mm_mxfp8_decode_gfx950(
     pid_n = tile // num_pid_m
     k_begin = split * (TILES_PER_SPLIT * BLOCK_K)
 
-    # One 16x16x32 BF16 MFMA consumes exactly one 32-value scale group.
     GROUPS_PER_TILE: gl.constexpr = BLOCK_K // (128 if FP32_SCALES else SCALE_GROUP)
     mfma: gl.constexpr = gl.amd.AMDMFMALayout(
         version=4,
-        instr_shape=[16, 16, 128] if FP32_SCALES else [16, 16, 32],
+        instr_shape=[16, 16, 128],
         transposed=True,
         warps_per_cta=[WARPS_M, WARPS_N],
     )
-    dot_a: gl.constexpr = gl.DotOperandLayout(0, mfma, 32 if FP32_SCALES else 8)
-    dot_b: gl.constexpr = gl.DotOperandLayout(1, mfma, 32 if FP32_SCALES else 8)
+    # With per-group scales, k_width 16 keeps each lane's K values inside the
+    # 32-value groups its scale bytes cover; 32 would straddle two groups.
+    dot_a: gl.constexpr = gl.DotOperandLayout(0, mfma, 32 if FP32_SCALES else 16)
+    dot_b: gl.constexpr = gl.DotOperandLayout(1, mfma, 32 if FP32_SCALES else 16)
     row_layout: gl.constexpr = gl.SliceLayout(1, mfma)
     col_layout: gl.constexpr = gl.SliceLayout(0, mfma)
 
@@ -406,9 +561,24 @@ def gluon_mm_mxfp8_decode_gfx950(
     smem_a = gl.allocate_shared_memory(
         a_ptr.dtype.element_ty, [NUM_BUFFERS, BLOCK_M, BLOCK_K], shared_a
     )
-    smem_b = gl.allocate_shared_memory(
-        b_ptr.dtype.element_ty, [NUM_BUFFERS, BLOCK_K, BLOCK_N], shared_b
+    if B_PRESHUFFLED:
+        smem_b = smem_a
+    else:
+        smem_b = gl.allocate_shared_memory(
+            b_ptr.dtype.element_ty, [NUM_BUFFERS, BLOCK_K, BLOCK_N], shared_b
+        )
+    # The weight loads straight into registers in the MFMA operand layout from
+    # its preshuffled copy (preshuffle_mxfp8_decode_weight): 1 KiB blocks of
+    # 16 rows x 64 K, a lane's 16 K values contiguous, the 64 lanes of one
+    # load reading one contiguous run.
+    bd_k = k_begin + gl.arange(0, BLOCK_K, gl.SliceLayout(1, dot_b))
+    bd_n = gl.minimum(
+        pid_n * BLOCK_N + gl.arange(0, BLOCK_N, gl.SliceLayout(0, dot_b)), N - 1
     )
+    b_reg_offsets = ((bd_n // 16) * (K // 64) * 1024 + (bd_n % 16) * 16)[None, :] + (
+        (bd_k // 64) * 1024 + ((bd_k % 64) // 16) * 256 + bd_k % 16
+    )[:, None]
+    b_reg_offsets = gl.max_contiguous(gl.multiple_of(b_reg_offsets, [16, 1]), [16, 1])
 
     offs_am = gl.arange(0, BLOCK_M, gl.SliceLayout(1, gload_a))
     a_k_offs = gl.arange(0, BLOCK_K, gl.SliceLayout(0, gload_a))
@@ -422,7 +592,10 @@ def gluon_mm_mxfp8_decode_gfx950(
 
     offs_bn = gl.arange(0, BLOCK_N, gl.SliceLayout(0, gload_b))
     b_k_offs = gl.arange(0, BLOCK_K, gl.SliceLayout(1, gload_b))
-    b_rows = gl.minimum(pid_n * BLOCK_N + offs_bn, N - 1)
+    if SWIGLU:
+        b_rows = _swiglu_weight_rows(pid_n, offs_bn, BLOCK_N, INTER)
+    else:
+        b_rows = gl.minimum(pid_n * BLOCK_N + offs_bn, N - 1)
     b_offsets = b_rows[None, :] * stride_bn + (k_begin + b_k_offs)[:, None]
     if ALIGNED_VALUES:
         b_offsets = gl.max_contiguous(gl.multiple_of(b_offsets, [16, 1]), [16, 1])
@@ -431,17 +604,89 @@ def gluon_mm_mxfp8_decode_gfx950(
         b_k_offs = b_k_offs + k_begin
 
     as_rows = gl.minimum(pid_m * BLOCK_M + gl.arange(0, BLOCK_M, row_layout), M - 1)
-    bs_rows = gl.minimum(pid_n * BLOCK_N + gl.arange(0, BLOCK_N, col_layout), N - 1)
+    if SWIGLU:
+        bs_rows = _swiglu_weight_rows(
+            pid_n, gl.arange(0, BLOCK_N, col_layout), BLOCK_N, INTER
+        )
+    else:
+        bs_rows = gl.minimum(pid_n * BLOCK_N + gl.arange(0, BLOCK_N, col_layout), N - 1)
+    # Scale-group columns for the UE8M0 scale offsets and K-tail masks.
+    as_cols = 0
+    bs_cols = 0
     if FP32_SCALES:
         as_offsets = as_rows * stride_asm + (k_begin // 128) * stride_ask
         bs_offsets = (bs_rows // 128) * stride_bsn + (k_begin // 128) * stride_bsk
-    elif PACKED_SCALES:
-        # Scale pointers are int32 views and strides count dwords.
-        as_offsets = as_rows * stride_asm + k_begin // (4 * SCALE_GROUP)
-        bs_offsets = bs_rows * stride_bsn + k_begin // (4 * SCALE_GROUP)
     else:
-        as_offsets = as_rows * stride_asm + k_begin // SCALE_GROUP
-        bs_offsets = bs_rows * stride_bsn + k_begin // SCALE_GROUP
+        scale_a: gl.constexpr = cdna4.get_mfma_scale_layout(
+            dot_a, [BLOCK_M, BLOCK_K // SCALE_GROUP]
+        )
+        scale_b: gl.constexpr = cdna4.get_mfma_scale_layout(
+            dot_b, [BLOCK_N, BLOCK_K // SCALE_GROUP]
+        )
+        sa_rows = gl.minimum(
+            pid_m * BLOCK_M + gl.arange(0, BLOCK_M, gl.SliceLayout(1, scale_a)), M - 1
+        )
+        if SWIGLU:
+            sb_rows = _swiglu_weight_rows(
+                pid_n,
+                gl.arange(0, BLOCK_N, gl.SliceLayout(1, scale_b)),
+                BLOCK_N,
+                INTER,
+            )
+        else:
+            sb_rows = gl.minimum(
+                pid_n * BLOCK_N + gl.arange(0, BLOCK_N, gl.SliceLayout(1, scale_b)),
+                N - 1,
+            )
+        as_cols = (
+            k_begin // SCALE_GROUP
+            + gl.arange(0, BLOCK_K // SCALE_GROUP, gl.SliceLayout(0, scale_a))[None, :]
+            + 0 * sa_rows[:, None]
+        )
+        bs_cols = (
+            k_begin // SCALE_GROUP
+            + gl.arange(0, BLOCK_K // SCALE_GROUP, gl.SliceLayout(0, scale_b))[None, :]
+            + 0 * sb_rows[:, None]
+        )
+        as_offsets = sa_rows[:, None] * stride_asm + as_cols
+        bs_offsets = sb_rows[:, None] * stride_bsn + bs_cols
+
+    if FP32_SCALES:
+        scale_a: gl.constexpr = mfma
+        scale_b: gl.constexpr = mfma
+    smem_as = smem_a
+    smem_bs = smem_a
+    scale_loads = ()
+    if B_PRESHUFFLED:
+        # Every scale byte of this split, one [rows, groups] tile per K tile,
+        # loaded once. The loads go out before the pipeline fill and land in
+        # LDS after it, so their latency overlaps the fill's.
+        GPT: gl.constexpr = BLOCK_K // SCALE_GROUP
+        sl2: gl.constexpr = gl.BlockedLayout([1, GPT], [64, 1], [NUM_WARPS, 1], [1, 0])
+        sh_a: gl.constexpr = _scale_shared_layout(BLOCK_M, GPT)
+        sh_b: gl.constexpr = _scale_shared_layout(BLOCK_N, GPT)
+        sg = gl.arange(0, GPT, gl.SliceLayout(0, sl2))
+        sr_a = gl.minimum(
+            pid_m * BLOCK_M + gl.arange(0, BLOCK_M, gl.SliceLayout(1, sl2)), M - 1
+        )
+        sr_b = gl.minimum(
+            pid_n * BLOCK_N + gl.arange(0, BLOCK_N, gl.SliceLayout(1, sl2)), N - 1
+        )
+        # The launcher checks every scale row starts GPT-byte aligned, so each
+        # lane loads its row's tile bytes at once.
+        sa_base = sr_a[:, None] * stride_asm + (k_begin // SCALE_GROUP + sg)[None, :]
+        sa_base = gl.max_contiguous(gl.multiple_of(sa_base, [1, GPT]), [1, GPT])
+        sb_base = sr_b[:, None] * stride_bsn + (k_begin // SCALE_GROUP + sg)[None, :]
+        sb_base = gl.max_contiguous(gl.multiple_of(sb_base, [1, GPT]), [1, GPT])
+        smem_as = gl.allocate_shared_memory(gl.uint8, [SCALE_TILES, BLOCK_M, GPT], sh_a)
+        smem_bs = gl.allocate_shared_memory(gl.uint8, [SCALE_TILES, BLOCK_N, GPT], sh_b)
+        for i in gl.static_range(TILES_PER_SPLIT):
+            scale_loads = scale_loads + (
+                (
+                    cdna4.buffer_load(a_scales_ptr + i * GPT, sa_base),
+                    cdna4.buffer_load(b_scales_ptr + i * GPT, sb_base),
+                ),
+            )
 
     # Software pipeline over the K tiles: fill NUM_BUFFERS - 1 stages, run a
     # runtime loop that consumes one stage and issues the next, then drain.
@@ -464,75 +709,177 @@ def gluon_mm_mxfp8_decode_gfx950(
                 a_k_offs,
                 b_k_offs,
                 a_row_mask,
+                as_cols,
+                bs_cols,
                 t * BLOCK_K,
                 k_begin,
                 K,
                 K_TAIL,
                 GROUPS_PER_TILE,
-                PACKED_SCALES,
                 FP32_SCALES,
                 ALIGNED_VALUES,
                 stride_ask,
                 stride_bsk,
+                b_reg_offsets,
+                B_PRESHUFFLED,
+                SCALE_TILES,
             ),
         )
 
+    if B_PRESHUFFLED:
+        for i in gl.static_range(TILES_PER_SPLIT):
+            smem_as.index(i).store(scale_loads[i][0])
+            smem_bs.index(i).store(scale_loads[i][1])
+        gl.barrier()
     acc = gl.zeros((BLOCK_M, BLOCK_N), gl.float32, mfma)
-    for t in range(TILES_PER_SPLIT - (NUM_BUFFERS - 1)):
-        # Every iteration issues one stage, so NUM_BUFFERS - 2 stay in flight.
-        async_copy.wait_group(NUM_BUFFERS - 2)
-        a_s, b_s = scales[0]
-        issue = t + NUM_BUFFERS - 1
-        next_scales = _issue_stage(
-            smem_a.index(issue % NUM_BUFFERS),
-            smem_b.index(issue % NUM_BUFFERS),
-            a_ptr,
-            b_ptr,
-            a_scales_ptr,
-            b_scales_ptr,
-            a_offsets,
-            b_offsets,
-            as_offsets,
-            bs_offsets,
-            a_k_offs,
-            b_k_offs,
-            a_row_mask,
-            issue * BLOCK_K,
-            k_begin,
-            K,
-            K_TAIL,
-            GROUPS_PER_TILE,
-            PACKED_SCALES,
-            FP32_SCALES,
-            ALIGNED_VALUES,
-            stride_ask,
-            stride_bsk,
-        )
-        acc = _mma_tile(
-            smem_a.index(t % NUM_BUFFERS),
-            smem_b.index(t % NUM_BUFFERS),
-            a_s,
-            b_s,
-            acc,
-            dot_a,
-            dot_b,
-            mfma,
-            BLOCK_M,
-            BLOCK_N,
-            GROUPS_PER_TILE,
-            PACKED_SCALES,
-            FP32_SCALES,
-        )
-        scales = scales[1:] + (next_scales,)
+    STEADY: gl.constexpr = TILES_PER_SPLIT - (NUM_BUFFERS - 1)
+    if B_PRESHUFFLED:
+        # The stage tuple rotates once per step; unrolling the steady state by
+        # its length returns every stage to its slot, so the weight registers
+        # are never copied (a copy would wait for its load and drain the
+        # pipeline).
+        UNROLL: gl.constexpr = NUM_BUFFERS - 1
+        for t0 in range(0, STEADY - STEADY % UNROLL, UNROLL):
+            for j in gl.static_range(UNROLL):
+                scales, acc = _steady_step(
+                    t0 + j,
+                    scales,
+                    acc,
+                    smem_a,
+                    smem_b,
+                    a_ptr,
+                    b_ptr,
+                    a_scales_ptr,
+                    b_scales_ptr,
+                    a_offsets,
+                    b_offsets,
+                    as_offsets,
+                    bs_offsets,
+                    a_k_offs,
+                    b_k_offs,
+                    a_row_mask,
+                    as_cols,
+                    bs_cols,
+                    k_begin,
+                    K,
+                    K_TAIL,
+                    GROUPS_PER_TILE,
+                    FP32_SCALES,
+                    ALIGNED_VALUES,
+                    stride_ask,
+                    stride_bsk,
+                    b_reg_offsets,
+                    B_PRESHUFFLED,
+                    dot_a,
+                    dot_b,
+                    mfma,
+                    BLOCK_M,
+                    BLOCK_N,
+                    BLOCK_K,
+                    NUM_BUFFERS,
+                    smem_as,
+                    smem_bs,
+                    scale_a,
+                    scale_b,
+                    SCALE_TILES,
+                )
+        for j in gl.static_range(STEADY % UNROLL):
+            scales, acc = _steady_step(
+                STEADY - STEADY % UNROLL + j,
+                scales,
+                acc,
+                smem_a,
+                smem_b,
+                a_ptr,
+                b_ptr,
+                a_scales_ptr,
+                b_scales_ptr,
+                a_offsets,
+                b_offsets,
+                as_offsets,
+                bs_offsets,
+                a_k_offs,
+                b_k_offs,
+                a_row_mask,
+                as_cols,
+                bs_cols,
+                k_begin,
+                K,
+                K_TAIL,
+                GROUPS_PER_TILE,
+                FP32_SCALES,
+                ALIGNED_VALUES,
+                stride_ask,
+                stride_bsk,
+                b_reg_offsets,
+                B_PRESHUFFLED,
+                dot_a,
+                dot_b,
+                mfma,
+                BLOCK_M,
+                BLOCK_N,
+                BLOCK_K,
+                NUM_BUFFERS,
+                smem_as,
+                smem_bs,
+                scale_a,
+                scale_b,
+                SCALE_TILES,
+            )
+    else:
+        for t in range(STEADY):
+            scales, acc = _steady_step(
+                t,
+                scales,
+                acc,
+                smem_a,
+                smem_b,
+                a_ptr,
+                b_ptr,
+                a_scales_ptr,
+                b_scales_ptr,
+                a_offsets,
+                b_offsets,
+                as_offsets,
+                bs_offsets,
+                a_k_offs,
+                b_k_offs,
+                a_row_mask,
+                as_cols,
+                bs_cols,
+                k_begin,
+                K,
+                K_TAIL,
+                GROUPS_PER_TILE,
+                FP32_SCALES,
+                ALIGNED_VALUES,
+                stride_ask,
+                stride_bsk,
+                b_reg_offsets,
+                B_PRESHUFFLED,
+                dot_a,
+                dot_b,
+                mfma,
+                BLOCK_M,
+                BLOCK_N,
+                BLOCK_K,
+                NUM_BUFFERS,
+                smem_as,
+                smem_bs,
+                scale_a,
+                scale_b,
+                SCALE_TILES,
+            )
     for e in gl.static_range(NUM_BUFFERS - 1):
         t = TILES_PER_SPLIT - (NUM_BUFFERS - 1) + e
         async_copy.wait_group(NUM_BUFFERS - 2 - e)
-        a_s, b_s = scales[e]
+        a_s, b_s, b_v = scales[e]
         acc = _mma_tile(
             smem_a.index(t % NUM_BUFFERS),
             smem_b.index(t % NUM_BUFFERS),
             a_s,
             b_s,
+            b_v,
             acc,
             dot_a,
             dot_b,
@@ -540,8 +887,14 @@ def gluon_mm_mxfp8_decode_gfx950(
             BLOCK_M,
             BLOCK_N,
             GROUPS_PER_TILE,
-            PACKED_SCALES,
             FP32_SCALES,
+            B_PRESHUFFLED,
+            t,
+            smem_as,
+            smem_bs,
+            scale_a,
+            scale_b,
+            SCALE_TILES,
         )
 
     offs_cm = gl.arange(0, BLOCK_M, gl.SliceLayout(1, mfma))
@@ -580,14 +933,56 @@ def gluon_mm_mxfp8_decode_gfx950(
                 cache=".cv",
             )
         gl.store(counter_ptr + tile, 0)
-    c_offsets = cm[:, None] * stride_cm + cn[None, :]
-    c_mask = (cm[:, None] < M) & (cn[None, :] < N)
-    cdna4.buffer_store(
-        ptr=c_ptr,
-        offsets=c_offsets,
-        stored_value=acc.to(c_ptr.dtype.element_ty),
-        mask=c_mask,
-    )
+    if SWIGLU:
+        # Pair each 32 gate columns with their up columns through LDS.
+        gl.static_assert(BLOCK_N % 64 == 0)
+        smem_c = gl.allocate_shared_memory(
+            gl.bfloat16, [BLOCK_M, BLOCK_N], gl.SwizzledSharedLayout(1, 1, 1, [1, 0])
+        )
+        smem_c.store(acc.to(gl.bfloat16))
+        gl.barrier()
+        group_layout: gl.constexpr = gl.BlockedLayout(
+            [1, 8], [16, 4], [NUM_WARPS, 1], [1, 0]
+        )
+        # Row bases in int64; offsets within the tile stay int32.
+        q_row0 = pid_m.to(gl.int64) * BLOCK_M
+        q_tile = q_ptr + q_row0 * stride_qm
+        qs_tile = qs_ptr + q_row0 * stride_qsm
+        local_rows = gl.arange(0, BLOCK_M, gl.SliceLayout(1, group_layout))
+        valid_rows = pid_m * BLOCK_M + local_rows < M
+        q_cols = gl.arange(0, 32, gl.SliceLayout(0, group_layout))
+        for j in gl.static_range(BLOCK_N // 64):
+            gate = smem_c.slice(64 * j, 32, 1).load(group_layout).to(gl.float32)
+            up = smem_c.slice(64 * j + 32, 32, 1).load(group_layout).to(gl.float32)
+            if HAS_LIMIT:
+                gate = gl.minimum(gate, LIMIT)
+                up = gl.minimum(gl.maximum(up, -LIMIT), LIMIT)
+            h = (gate * (1.0 / (1.0 + gl.exp(-gate))) * up).to(gl.bfloat16)
+            h = h.to(gl.float32)
+            amax = gl.maximum(gl.max(gl.abs(h), axis=1), 1.0e-4)
+            bits = (amax * (1.0 / 448.0)).to(gl.int32, bitcast=True)
+            exponent = ((bits >> 23) & 255) + ((bits & 0x7FFFFF) != 0).to(gl.int32)
+            inverse = 1.0 / (exponent << 23).to(gl.float32, bitcast=True)
+            group = pid_n * (BLOCK_N // 64) + j
+            gl.store(
+                q_tile + local_rows[:, None] * stride_qm + group * 32 + q_cols[None, :],
+                (h * inverse[:, None]).to(gl.float8e4nv),
+                mask=valid_rows[:, None],
+            )
+            gl.store(
+                qs_tile + local_rows * stride_qsm + group,
+                exponent.to(gl.uint8),
+                mask=valid_rows,
+            )
+    else:
+        c_offsets = cm[:, None] * stride_cm + cn[None, :]
+        c_mask = (cm[:, None] < M) & (cn[None, :] < N)
+        cdna4.buffer_store(
+            ptr=c_ptr,
+            offsets=c_offsets,
+            stored_value=acc.to(c_ptr.dtype.element_ty),
+            mask=c_mask,
+        )
 
 
 def _get_partial_scratch(device: torch.device, numel: int) -> torch.Tensor:
@@ -599,7 +994,30 @@ def _get_partial_scratch(device: torch.device, numel: int) -> torch.Tensor:
     )
 
 
-def _launch(A, B, A_scales, B_scales, C, config, counters):
+def preshuffle_mxfp8_decode_weight(weight: torch.Tensor) -> torch.Tensor:
+    """Reorder an E4M3 ``[N, K]`` weight for the preshuffled direct-B kernel.
+
+    Blocks of 16 rows x 64 K are 1 KiB each, ordered (row block, K block); in a
+    block, 16-value K chunks are major and rows minor, so the 64 lanes of one
+    MFMA operand load read one contiguous 1 KiB run.
+    """
+    n, k = weight.shape
+    if n % 16 or k % 64:
+        raise ValueError("preshuffled MXFP8 weights need N % 16 == 0 and K % 64 == 0")
+    return (
+        weight.view(n // 16, 16, k // 64, 4, 16)
+        .permute(0, 2, 3, 1, 4)
+        .contiguous()
+        .view(n, k)
+    )
+
+
+def _launch(A, B, A_scales, B_scales, C, config, counters, swiglu, B_preshuffled):
+    """``swiglu`` is ``(codes, scales, limit)`` for the SwiGLU epilogue, else None.
+
+    ``B_preshuffled`` is ``preshuffle_mxfp8_decode_weight(B)``, or None to read
+    ``B`` through LDS.
+    """
     block_m, block_n, block_k, warps_m, warps_n, num_buffers, split_k, num_xcds = config
     M, K = A.shape
     N = B.shape[0]
@@ -611,25 +1029,15 @@ def _launch(A, B, A_scales, B_scales, C, config, counters):
         )
     else:
         partial = counters = C
-    # Four-group scale words need 4-byte aligned rows and whole words per tile.
-    # A K tail would read the next row's scale bytes into the padded groups.
     fp32_scales = A_scales.dtype == torch.float32
-    # K128 FP8 operands need more per-wave state than the native BF16 K32
-    # arithmetic; distribute a full 64-square tile over four waves.
-    if fp32_scales and block_m == 64 and block_n == 64 and warps_m * warps_n < 4:
+    # K128 FP8 operands need more per-wave state than one or two waves hold;
+    # distribute a full 64-square tile over four waves. The tuned configs
+    # already list the warps they run; this covers heuristic ones.
+    if block_m == 64 and block_n == 64 and warps_m * warps_n < 4:
         warps_m, warps_n = 2, 2
-    packed = (
-        not fp32_scales and K % block_k == 0 and block_k % (4 * MXFP8_SCALE_GROUP) == 0
-    ) and all(
-        scale.stride(0) % 4 == 0 and scale.data_ptr() % 4 == 0
-        for scale in (A_scales, B_scales)
-    )
-    if packed:
-        A_scales = A_scales.view(torch.int32)
-        B_scales = B_scales.view(torch.int32)
     gluon_mm_mxfp8_decode_gfx950[(num_tiles * split_k,)](
         A,
-        B,
+        B if B_preshuffled is None else B_preshuffled,
         A_scales,
         B_scales,
         C,
@@ -653,10 +1061,25 @@ def _launch(A, B, A_scales, B_scales, C, config, counters):
         NUM_BUFFERS=num_buffers,
         SPLIT_K=split_k,
         NUM_XCDS=num_xcds,
-        PACKED_SCALES=packed,
         FP32_SCALES=fp32_scales,
         ALIGNED_VALUES=all(
             value.stride(0) % 16 == 0 and value.data_ptr() % 16 == 0 for value in (A, B)
+        ),
+        q_ptr=C if swiglu is None else swiglu[0],
+        qs_ptr=C if swiglu is None else swiglu[1],
+        stride_qm=0 if swiglu is None else swiglu[0].stride(0),
+        stride_qsm=0 if swiglu is None else swiglu[1].stride(0),
+        SWIGLU=swiglu is not None,
+        # Only the SwiGLU epilogue reads INTER; 0 keeps one plain binary per N.
+        INTER=0 if swiglu is None else N // 2,
+        HAS_LIMIT=swiglu is not None and swiglu[2] is not None,
+        LIMIT=0.0 if swiglu is None or swiglu[2] is None else float(swiglu[2]),
+        B_PRESHUFFLED=B_preshuffled is not None,
+        # LDS slots for the split's scale tiles (a power of two).
+        SCALE_TILES=(
+            0
+            if B_preshuffled is None
+            else triton.next_power_of_2(K // block_k // split_k)
         ),
         num_warps=warps_m * warps_n,
         **extern_compile_options(),
@@ -667,75 +1090,83 @@ def _launch(A, B, A_scales, B_scales, C, config, counters):
 # Tile configuration: (BLOCK_M, BLOCK_N, BLOCK_K, WARPS_M, WARPS_N,
 # NUM_BUFFERS, SPLIT_K, NUM_XCDS). A call uses the config of the smallest M
 # bucket covering its M, so M stays a runtime argument within a bucket.
-DECODE_M_BUCKETS = (16, 32, 64, 128, 256)
+DECODE_M_BUCKETS = (16, 32, 64, 128, 256, 512)
 MAX_M = DECODE_M_BUCKETS[-1]
 _Config = tuple[int, int, int, int, int, int, int, int]
 
 # Sweeps on gfx950 at the DeepSeek V4.1 TP4 decode shapes (graph-replayed,
 # rotating buffers), keyed by (N, K) and then by M bucket (measured at
-# M = 6, 24, 48, 96, 192). The 2**26-element weights (25600x6144, 5120x15360)
-# keep no 128/256 buckets: mm() routes them to the large-tile kernel from 64
-# rows on.
+# M = 6, 24, 48, 96, 192, 384). The 2**26-element weights (25600x6144,
+# 5120x15360) keep no 128/256 buckets: mm() routes them to the large-tile
+# kernel from 64 rows on. Only shapes with a 512 bucket, where this kernel beat
+# the large-tile one at 384 rows, take it above 256 rows.
 # Other shapes use _heuristic_config.
 _DECODE_CONFIGS: dict[tuple[int, int], dict[int, _Config]] = {
     (8192, 1280): {
-        16: (16, 16, 256, 1, 1, 6, 1, 8),
-        32: (32, 32, 256, 2, 2, 2, 1, 8),
-        64: (32, 64, 256, 2, 4, 4, 1, 8),
-        128: (16, 64, 256, 1, 4, 3, 1, 8),
-        256: (64, 64, 128, 1, 4, 2, 2, 8),
+        16: (16, 32, 256, 1, 2, 6, 1, 8),
+        32: (32, 32, 256, 1, 2, 6, 1, 8),
+        64: (64, 32, 256, 2, 1, 4, 1, 8),
+        128: (64, 64, 256, 2, 2, 3, 1, 8),
+        256: (128, 64, 128, 2, 1, 4, 1, 8),
+        512: (128, 128, 128, 2, 2, 3, 1, 8),
     },
     (5120, 2048): {
-        16: (16, 32, 256, 1, 2, 2, 1, 8),
-        32: (32, 32, 256, 2, 2, 6, 1, 8),
-        64: (16, 128, 128, 1, 4, 3, 2, 8),
-        128: (16, 64, 256, 1, 4, 3, 1, 8),
-        256: (64, 32, 256, 2, 2, 3, 1, 8),
+        16: (16, 32, 256, 1, 2, 6, 1, 8),
+        32: (32, 32, 256, 2, 1, 4, 1, 8),
+        64: (16, 64, 256, 1, 2, 3, 1, 8),
+        128: (32, 64, 256, 1, 1, 3, 1, 8),
+        256: (32, 128, 128, 1, 2, 3, 1, 8),
+        512: (128, 64, 128, 2, 1, 3, 1, 8),
     },
     (1152, 5120): {
-        16: (16, 32, 256, 1, 2, 3, 5, 8),
-        32: (16, 64, 256, 1, 4, 2, 5, 8),
-        64: (16, 16, 128, 1, 1, 3, 5, 8),
-        128: (32, 16, 256, 2, 1, 3, 4, 8),
-        256: (64, 64, 128, 2, 4, 2, 4, 8),
+        16: (16, 32, 256, 1, 2, 4, 5, 8),
+        32: (32, 32, 256, 1, 1, 4, 5, 8),
+        64: (32, 16, 128, 1, 1, 4, 5, 8),
+        128: (32, 64, 256, 1, 1, 3, 4, 8),
+        256: (32, 64, 256, 1, 1, 4, 2, 8),
+        512: (32, 64, 256, 1, 1, 3, 1, 8),
     },
     (5120, 576): {
-        16: (16, 32, 256, 1, 2, 2, 1, 8),
-        32: (32, 32, 128, 2, 2, 2, 1, 8),
-        64: (16, 16, 128, 1, 1, 6, 1, 8),
-        128: (32, 16, 128, 1, 1, 3, 1, 8),
-        256: (64, 16, 128, 2, 1, 2, 1, 8),
+        16: (16, 32, 128, 1, 2, 6, 1, 8),
+        32: (32, 32, 128, 2, 2, 6, 1, 8),
+        64: (16, 64, 128, 1, 2, 6, 1, 8),
+        128: (32, 64, 128, 1, 4, 6, 1, 8),
+        256: (64, 64, 128, 2, 2, 3, 1, 8),
+        512: (128, 64, 128, 4, 2, 4, 1, 8),
     },
     (1792, 5120): {
-        16: (16, 16, 256, 1, 1, 2, 5, 8),
-        32: (32, 32, 256, 2, 2, 2, 5, 8),
-        64: (16, 128, 256, 1, 4, 3, 4, 8),
-        128: (32, 32, 256, 2, 2, 3, 5, 8),
-        256: (64, 32, 256, 4, 2, 2, 4, 8),
+        16: (16, 16, 256, 1, 1, 4, 4, 8),
+        32: (32, 16, 256, 1, 1, 4, 4, 8),
+        64: (32, 32, 256, 2, 1, 4, 2, 8),
+        128: (64, 32, 256, 2, 1, 6, 2, 8),
+        256: (128, 32, 128, 2, 1, 4, 2, 8),
+        512: (128, 64, 256, 2, 1, 2, 2, 8),
     },
     (4096, 1280): {
-        16: (16, 16, 128, 1, 1, 6, 1, 8),
-        32: (32, 32, 256, 2, 2, 4, 1, 8),
-        64: (16, 16, 128, 1, 1, 4, 1, 8),
-        128: (64, 32, 256, 4, 1, 4, 1, 8),
-        256: (64, 64, 128, 2, 4, 2, 1, 8),
+        16: (16, 16, 256, 1, 1, 6, 1, 8),
+        32: (16, 32, 256, 1, 2, 4, 1, 8),
+        64: (32, 32, 256, 2, 1, 4, 1, 8),
+        128: (64, 32, 256, 2, 1, 4, 1, 8),
+        256: (64, 64, 256, 2, 2, 4, 1, 8),
+        512: (128, 64, 256, 4, 1, 3, 1, 8),
     },
     (1536, 5120): {
-        16: (16, 16, 256, 1, 1, 3, 4, 8),
-        32: (16, 64, 256, 1, 4, 2, 5, 8),
-        64: (64, 32, 256, 2, 2, 6, 4, 8),
-        128: (64, 32, 128, 4, 1, 2, 5, 8),
-        256: (32, 32, 128, 1, 1, 2, 5, 8),
+        16: (16, 32, 256, 1, 1, 6, 4, 8),
+        32: (32, 32, 256, 1, 1, 4, 5, 8),
+        64: (32, 32, 256, 1, 2, 3, 5, 8),
+        128: (64, 32, 256, 2, 1, 3, 5, 8),
+        256: (32, 64, 128, 1, 1, 4, 2, 8),
+        512: (32, 64, 128, 1, 1, 3, 2, 8),
     },
     (25600, 6144): {
-        16: (16, 64, 256, 1, 4, 2, 1, 8),
-        32: (32, 64, 256, 1, 4, 2, 4, 8),
-        64: (64, 128, 128, 2, 2, 2, 2, 8),
+        16: (16, 64, 256, 1, 2, 2, 1, 8),
+        32: (32, 128, 256, 1, 1, 3, 1, 8),
+        64: (64, 128, 256, 1, 2, 3, 1, 8),
     },
     (5120, 15360): {
-        16: (16, 64, 128, 1, 2, 3, 8, 8),
-        32: (32, 32, 128, 1, 1, 3, 4, 8),
-        64: (64, 32, 128, 2, 2, 3, 5, 8),
+        16: (16, 32, 256, 1, 2, 2, 4, 8),
+        32: (32, 32, 256, 1, 1, 3, 4, 8),
+        64: (64, 128, 256, 1, 2, 3, 5, 8),
     },
 }
 
@@ -786,6 +1217,47 @@ def _heuristic_config(M: int, N: int, K: int, bucket: int) -> _Config:
     return (block_m, block_n, block_k, warps_m, warps_n, num_buffers, split_k, 8)
 
 
+# Configs of the preshuffled-weight kernel (B_PRESHUFFLED: the weight loads
+# straight into registers, the split's scales sit in LDS), keyed like
+# _DECODE_CONFIGS. Swept on MI355X under graph replay with cold weights at
+# M = 96, 192, 384 (DeepSeek V4.1 TP4). Buckets without an entry read the
+# canonical weight.
+_PRESHUFFLED_DECODE_CONFIGS: dict[tuple[int, int], dict[int, _Config]] = {
+    (1792, 5120): {
+        128: (64, 32, 256, 2, 1, 3, 2, 8),
+        256: (64, 64, 512, 1, 4, 2, 2, 8),
+        512: (64, 64, 256, 1, 4, 4, 1, 8),
+    },
+    (5120, 2048): {
+        128: (32, 64, 256, 1, 4, 4, 1, 8),
+        256: (64, 64, 256, 1, 2, 3, 1, 8),
+        512: (64, 128, 256, 1, 4, 2, 1, 8),
+    },
+    (8192, 1280): {
+        128: (64, 64, 256, 1, 4, 3, 1, 8),
+        256: (64, 128, 256, 1, 4, 2, 1, 8),
+        512: (128, 128, 128, 1, 4, 3, 1, 8),
+    },
+    (4096, 1280): {
+        128: (64, 32, 256, 1, 2, 3, 1, 8),
+        256: (64, 64, 256, 1, 4, 4, 1, 8),
+        512: (64, 128, 256, 1, 4, 3, 1, 8),
+    },
+}
+
+
+def _choose_preshuffled_config(M: int, N: int, K: int) -> _Config | None:
+    if not 1 <= M <= MAX_M:
+        return None
+    bucket = next(bound for bound in DECODE_M_BUCKETS if M <= bound)
+    return _PRESHUFFLED_DECODE_CONFIGS.get((N, K), {}).get(bucket)
+
+
+def supports_preshuffled_mxfp8_decode_gfx950(n: int, k: int) -> bool:
+    """Whether some decode row count reads ``preshuffle_mxfp8_decode_weight``."""
+    return (n, k) in _PRESHUFFLED_DECODE_CONFIGS
+
+
 def _choose_config(M: int, N: int, K: int, fp32_scales: bool) -> _Config:
     bucket = next(bound for bound in DECODE_M_BUCKETS if M <= bound)
     tuned = (_FP32_DECODE_CONFIGS if fp32_scales else {}).get((N, K), {}).get(bucket)
@@ -797,23 +1269,30 @@ def _choose_config(M: int, N: int, K: int, fp32_scales: bool) -> _Config:
 
 
 def gluon_mm_mxfp8_decode_num_counters_gfx950(
-    m: int, n: int, k: int, *, fp32_scales: bool
+    m: int, n: int, k: int, *, fp32_scales: bool, preshuffled: bool
 ) -> int:
     """Split-K arrival counters a decode MXFP8 launch needs; 0 without split-K.
 
     ``fp32_scales`` is whether the launch takes FP32 K128 block scales (the
-    contract has its own measured configurations) rather than UE8M0 ones.
+    contract has its own measured configurations) rather than UE8M0 ones;
+    ``preshuffled`` whether it also passes the preshuffled weight.
     """
-    block_m, block_n, *_, split_k, _ = _choose_config(m, n, k, fp32_scales)
-    if split_k == 1:
-        return 0
-    return triton.cdiv(m, block_m) * triton.cdiv(n, block_n)
+    configs = [_choose_config(m, n, k, fp32_scales)]
+    if preshuffled and not fp32_scales:
+        # The launch may still take the canonical config (unaligned scales),
+        # so cover both.
+        configs.append(_choose_preshuffled_config(m, n, k))
+    return max(
+        triton.cdiv(m, block_m) * triton.cdiv(n, block_n) if split_k > 1 else 0
+        for block_m, block_n, *_, split_k, _ in filter(None, configs)
+    )
 
 
 def supports_gluon_mm_mxfp8_decode_gfx950(m: int, n: int, k: int) -> bool:
     """Whether the decode MXFP8 GEMM covers an ``[m, k] x [n, k]`` problem."""
     return (
         1 <= m <= MAX_M
+        and (m <= 256 or MAX_M in _DECODE_CONFIGS.get((n, k), {}))
         and n >= 16
         and k >= 128
         and k % MXFP8_SCALE_GROUP == 0
@@ -844,12 +1323,16 @@ def launch_gluon_mm_mxfp8_decode_gfx950(
     block_size: list[int],
     counters: torch.Tensor,
     out: torch.Tensor | None,
+    B_preshuffled: torch.Tensor | None,
 ) -> torch.Tensor:
     """Compute a decode-sized MXFP8 ``A @ B.T`` on gfx950.
 
     Args:
-        A: E4M3 activation ``[M, K]`` with ``1 <= M <= 256`` and unit inner
-            stride. Native UE8M0 additionally requires 16-byte-aligned rows.
+        A: E4M3 activation ``[M, K]`` with unit inner stride and
+            ``1 <= M <= 256``; ``257 <= M <= 512`` only for ``(N, K)`` pairs
+            with a 512-row config (see
+            ``supports_gluon_mm_mxfp8_decode_gfx950``). Native UE8M0
+            additionally requires 16-byte-aligned rows.
         B: E4M3 weight ``[N, K]`` with the same value-stride contract;
             ``K`` must be a multiple of 32.
         A_scales: uint8 UE8M0 ``[M, K/32]`` with unit inner stride, or FP32
@@ -865,6 +1348,9 @@ def launch_gluon_mm_mxfp8_decode_gfx950(
             of them;
             the launch leaves them zeroed (see ``splitk.py``).
         out: Optional ``[M, N]`` output with unit inner stride.
+        B_preshuffled: Optional ``preshuffle_mxfp8_decode_weight(B)``. Row
+            counts with a preshuffled config load it straight into registers
+            instead of staging ``B`` in LDS (UE8M0 scales only).
 
     Returns:
         The supplied ``out`` tensor or a newly allocated ``[M, N]`` tensor.
@@ -931,22 +1417,148 @@ def launch_gluon_mm_mxfp8_decode_gfx950(
                 "gfx950 MXFP8 decode out must have matching shape/device/dtype "
                 "and unit inner stride"
             )
+    config = None
+    if B_preshuffled is not None and not fp32_scales:
+        if B_preshuffled.shape != B.shape or not B_preshuffled.is_contiguous():
+            raise ValueError("preshuffled MXFP8 weight must be a contiguous [N, K]")
+        config = _choose_preshuffled_config(M, N, K)
+        groups = 0 if config is None else config[2] // MXFP8_SCALE_GROUP
+        if groups and any(
+            s.stride(0) % groups or s.data_ptr() % groups for s in (A_scales, B_scales)
+        ):
+            # The scale preload reads each row's tile bytes as one vector.
+            config = None
+    if config is None:
+        B_preshuffled = None
+        config = _choose_config(M, N, K, fp32_scales)
     _launch(
         A,
         B,
         A_scales,
         B_scales,
         output,
-        _choose_config(M, N, K, fp32_scales),
+        config,
         counters,
+        None,
+        B_preshuffled,
     )
     if alpha is not None:
         output.mul_(alpha.to(device=output.device, dtype=output.dtype))
     return output
 
 
+# SwiGLU-epilogue configs keyed like _DECODE_CONFIGS: (N, K) = (2 * inter,
+# hidden), then M bucket. Tiles span a multiple of 64 columns (32 gate and 32
+# up rows each). Swept on MI355X under graph replay at M = 12, 24, 48, 96,
+# 192, 384.
+_SWIGLU_DECODE_CONFIGS: dict[tuple[int, int], dict[int, _Config]] = {
+    # DeepSeek V4.1 shared expert at TP4 (inter 576, hidden 5120).
+    (1152, 5120): {
+        16: (16, 64, 128, 1, 2, 3, 5, 8),
+        32: (16, 64, 128, 1, 2, 4, 5, 8),
+        64: (16, 64, 128, 1, 2, 4, 4, 8),
+        128: (16, 64, 128, 1, 2, 3, 2, 8),
+        256: (32, 64, 128, 1, 2, 3, 2, 8),
+        512: (32, 64, 128, 1, 2, 4, 1, 8),
+    },
+}
+
+
+def _choose_swiglu_config(M: int, N: int, K: int) -> _Config | None:
+    if not 1 <= M <= MAX_M:
+        return None
+    bucket = next(bound for bound in DECODE_M_BUCKETS if M <= bound)
+    return _SWIGLU_DECODE_CONFIGS.get((N, K), {}).get(bucket)
+
+
+def supports_gluon_mm_mxfp8_decode_swiglu_gfx950(m: int, n: int, k: int) -> bool:
+    """Whether the SwiGLU-epilogue decode GEMM covers ``[m, k] x [n, k]``."""
+    config = _choose_swiglu_config(m, n, k)
+    return config is not None and (n // 2) % (config[1] // 2) == 0
+
+
+def gluon_mm_mxfp8_decode_swiglu_num_counters_gfx950(m: int, n: int, k: int) -> int:
+    """Split-K arrival counters a SwiGLU-epilogue launch needs; 0 without split-K."""
+    block_m, block_n, *_, split_k, _ = _choose_swiglu_config(m, n, k)
+    if split_k == 1:
+        return 0
+    return triton.cdiv(m, block_m) * triton.cdiv(n, block_n)
+
+
+def launch_gluon_mm_mxfp8_decode_swiglu_gfx950(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    A_scales: torch.Tensor,
+    B_scales: torch.Tensor,
+    limit: float | None,
+    counters: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Group-32 FP8 ``silu(gate) * up`` of a decode-sized MXFP8 gate/up GEMM.
+
+    Bit for bit ``silu_and_mul_quantize_fp8_group32`` of this GEMM's BF16
+    output, in one launch.
+
+    Args:
+        A: E4M3 activation ``[M, K]`` with unit inner stride and 16-byte rows.
+        B: E4M3 ``[gate | up]`` weight ``[2 I, K]``, same contract.
+        A_scales: uint8 UE8M0 ``[M, K/32]`` with unit inner stride.
+        B_scales: uint8 UE8M0 ``[2 I, K/32]`` with unit inner stride.
+        limit: Optional SwiGLU limit (gate at most ``limit``, up within it).
+        counters: Zeroed int32 split-K counters, at least
+            ``gluon_mm_mxfp8_decode_swiglu_num_counters_gfx950`` of them; the
+            launch leaves them zeroed.
+
+    Returns:
+        E4M3 codes ``[M, I]`` and uint8 UE8M0 scales ``[M, I / 32]``.
+    """
+    M, K = A.shape
+    N = B.shape[0]
+    if (
+        A.dtype != torch.float8_e4m3fn
+        or B.dtype != torch.float8_e4m3fn
+        or B.shape[1] != K
+        or not supports_gluon_mm_mxfp8_decode_swiglu_gfx950(M, N, K)
+    ):
+        raise ValueError(
+            f"gfx950 SwiGLU decode GEMM does not cover M={M}, N={N}, K={K}"
+        )
+    for name, tensor in (("A", A), ("B", B)):
+        if (
+            tensor.stride(1) != 1
+            or tensor.stride(0) % 16 != 0
+            or tensor.data_ptr() % 16 != 0
+        ):
+            raise ValueError(
+                f"gfx950 SwiGLU decode GEMM requires {name} with unit inner "
+                "stride and 16-byte-aligned rows"
+            )
+    _validate_scale("A_scales", A_scales, M, K)
+    _validate_scale("B_scales", B_scales, N, K)
+    codes = torch.empty((M, N // 2), dtype=torch.float8_e4m3fn, device=A.device)
+    scales = torch.empty(
+        (M, N // 2 // MXFP8_SCALE_GROUP), dtype=torch.uint8, device=A.device
+    )
+    _launch(
+        A,
+        B,
+        A_scales,
+        B_scales,
+        codes,
+        _choose_swiglu_config(M, N, K),
+        counters,
+        (codes, scales, limit),
+        None,
+    )
+    return codes, scales
+
+
 __all__ = [
+    "preshuffle_mxfp8_decode_weight",
+    "supports_preshuffled_mxfp8_decode_gfx950",
     "gluon_mm_mxfp8_decode_num_counters_gfx950",
+    "gluon_mm_mxfp8_decode_swiglu_num_counters_gfx950",
     "launch_gluon_mm_mxfp8_decode_gfx950",
+    "launch_gluon_mm_mxfp8_decode_swiglu_gfx950",
     "supports_gluon_mm_mxfp8_decode_gfx950",
+    "supports_gluon_mm_mxfp8_decode_swiglu_gfx950",
 ]

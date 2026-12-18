@@ -22,11 +22,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from functools import cached_property
 from typing import ClassVar
 
-import numpy as np
 import torch
 
 from tokenspeed.runtime.layers.attention.kv_cache.base import (
@@ -53,7 +51,6 @@ class HybridMHATokenToKVPool(MHATokenToKVPool):
             if label in STATE_LAYER_TYPES
         )
         self._state_buffers_by_layer: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
-        self.requires_page_zeroing = True
 
         if len(layer_types) != kwargs["layer_num"]:
             raise ValueError("cache layer types must cover every model layer")
@@ -105,10 +102,6 @@ class HybridMHATokenToKVPool(MHATokenToKVPool):
         if component_name == "recurrent_state":
             return recurrent
         raise ValueError(f"unknown state component {component_name!r}")
-
-    def zero_new_blocks(self, new_page_ids: Mapping[str, np.ndarray]) -> None:
-        if new_page_ids:
-            self.arena.zero_blocks(new_page_ids)
 
 
 class HybridMHATokenToKVPoolMXFP8(

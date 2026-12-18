@@ -130,7 +130,6 @@ def _build_backend(
 
     cfg = SamplingBackendConfig(
         synthetic_acceptance_length=2.6 if method == "synthetic" else None,
-        enable_speculative_sampling=method != "standard",
         sampling_stream="batch",
         logprob_order="torch",
         enable_output_logprobs=enable_output_logprobs,
@@ -204,8 +203,14 @@ def _test_verify_dp_matches_today(
     full_logits = _make_logits(bs, n, vocab, dtype=dtype, device=device, seed=2024)
     candidates = _make_candidates(bs, n, vocab, device=device, seed=2024)
     req_pool_indices = torch.arange(bs, dtype=torch.int64, device=device)
+    valid_cache_lengths = (
+        torch.arange(
+            backend.config.max_req_pool_size + 1, dtype=torch.int32, device=device
+        )
+        * 17
+    )
     draft_probs = None
-    if method != "standard":
+    if n > 1:
         generator = torch.Generator(device=device).manual_seed(79)
         draft_probs = torch.randn(
             bs + 1, n, vocab, device=device, generator=generator
@@ -217,12 +222,14 @@ def _test_verify_dp_matches_today(
     sampling_info_full_batch = SamplingBatchInfo(
         vocab_size=vocab,
         req_pool_indices=req_pool_indices,
+        valid_cache_lengths=valid_cache_lengths,
         draft_probs=draft_probs,
         device=str(device),
     )
     sampling_info_dp = SamplingBatchInfo(
         vocab_size=vocab,
         req_pool_indices=req_pool_indices,
+        valid_cache_lengths=valid_cache_lengths,
         draft_probs=draft_probs,
         device=str(device),
     )

@@ -35,6 +35,7 @@ from torch import nn
 
 from tokenspeed.runtime.distributed.mapping import Group
 from tokenspeed.runtime.layers.activation import SiluAndMul
+from tokenspeed.runtime.layers.dense.fp8 import GroupFp8Rows, apply_on_rows
 from tokenspeed.runtime.layers.dense.mxfp4 import Mxfp4LinearMethod
 from tokenspeed.runtime.layers.dense.nvfp4 import Nvfp4LinearMethod
 from tokenspeed.runtime.layers.linear import (
@@ -177,10 +178,19 @@ class GatedMLP(nn.Module):
         self,
         x: torch.Tensor,
         x_nvfp4: tuple[torch.Tensor, torch.Tensor] | None = None,
+        x_fp8: GroupFp8Rows | None = None,
     ) -> torch.Tensor:
-        """Run the MLP; ``x_nvfp4`` is gate_up_proj's input when its producer quantized ``x``."""
+        """Run the MLP; ``x_nvfp4`` or ``x_fp8`` is gate_up_proj's input when
+        its producer quantized ``x`` (NVFP4, or block-FP8 rows that
+        ``takes_group_fp8_rows`` selected)."""
         if x.shape[0] == 0:
             return x
+        if x_fp8 is not None and (
+            x_nvfp4 is not None or self.fusion != GatedMLPFusion.NONE
+        ):
+            raise ValueError(
+                "block-FP8 input rows feed only the unfused gate/up projection"
+            )
         if self.fusion.is_nvfp4_gemm_swiglu_quant:
             if x_nvfp4 is None:
                 x_nvfp4 = fp4_quantize(x, self.gate_up_proj.input_scale_inv)
@@ -198,6 +208,10 @@ class GatedMLP(nn.Module):
             )
             output, _ = self.down_proj(activated)
         else:
-            gate_up, _ = self.gate_up_proj(x if x_nvfp4 is None else x_nvfp4)
+            gate_up = (
+                self.gate_up_proj(x_nvfp4)[0]
+                if x_nvfp4 is not None
+                else apply_on_rows(self.gate_up_proj, x, x_fp8)
+            )
             output, _ = self.down_proj.forward_with_activation(gate_up, self.act_fn)
         return output

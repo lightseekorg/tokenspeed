@@ -115,12 +115,14 @@ def _engine(weights, batches, monkeypatch, *, scheduled):
     return engine, outputs
 
 
-def _routing(batch, seed):
+def _routing(batch, seed, live=None):
+    """Rows, their top-16 ids and the [1] INT32 count of rows that take experts."""
     g = torch.Generator(device="cuda").manual_seed(seed)
     x = torch.randn(batch, LATENT, device="cuda", generator=g).bfloat16()
     scores = torch.rand(batch, EXPERTS, device="cuda", generator=g)
     ids = scores.topk(TOP_K, dim=-1).indices.to(torch.int32)
-    return x, ids
+    rows = batch if live is None else live
+    return x, ids, torch.tensor([rows], dtype=torch.int32, device="cuda")
 
 
 SEQUENCE = (4, 5, 6, 7, 8, 8, 16, 4, 8, 16, 8, 8, 8, 5)
@@ -131,9 +133,9 @@ def test_static_schedule_matches_the_metadata_walk(experts_weights, monkeypatch)
     walked, _ = _engine(experts_weights, batches, monkeypatch, scheduled=False)
     static, _ = _engine(experts_weights, batches, monkeypatch, scheduled=True)
     for step, b in enumerate(SEQUENCE):
-        x, ids = _routing(b, 100 + step)
-        expected = walked.run(x, ids).clone()
-        actual = static.run(x, ids).clone()
+        x, ids, live = _routing(b, 100 + step)
+        expected = walked.run(x, ids, live).clone()
+        actual = static.run(x, ids, live).clone()
         torch.cuda.synchronize()
         assert actual.isfinite().all() and actual.abs().amax() > 0, (step, b)
         assert torch.equal(actual, expected), (step, b)
@@ -143,17 +145,16 @@ def test_static_schedule_replays_in_cuda_graphs(experts_weights, monkeypatch):
     walked, _ = _engine(experts_weights, (4, 8), monkeypatch, scheduled=False)
     static, static_out = _engine(experts_weights, (4, 8), monkeypatch, scheduled=True)
     inputs = {b: _routing(b, 200 + b) for b in (4, 8)}
-    for b, (x, ids) in inputs.items():
-        static.run(x, ids)  # compile and warm outside capture
+    for b, (x, ids, live) in inputs.items():
+        static.run(x, ids, live)  # compile and warm outside capture
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         for b in (8, 4, 8):
-            x, ids = inputs[b]
-            static.run(x, ids)
+            static.run(*inputs[b])
     for replay in range(4):
         for b in (4, 8):
-            x, ids = _routing(b, 300 + 10 * replay + b)
+            x, ids, _ = _routing(b, 300 + 10 * replay + b)
             inputs[b][0].copy_(x)
             inputs[b][1].copy_(ids)
         graph.replay()
@@ -168,10 +169,55 @@ def test_run_refuses_a_prefetch_table_the_batch_was_not_prepared_for(
     experts_weights, monkeypatch
 ):
     static, _ = _engine(experts_weights, (8,), monkeypatch, scheduled=True)
-    x, ids = _routing(8, 400)
+    x, ids, live = _routing(8, 400)
     table = torch.zeros(8, 2, dtype=torch.int64, device="cuda")
     with pytest.raises(ValueError, match="prepared ahead=False"):
-        static.run(x, ids, ahead=table)
+        static.run(x, ids, live, ahead=table)
+
+
+# (rows, live rows): padded decode graphs at verify widths 1, 5 and 8, both regimes.
+PADDED = ((4, 3), (8, 5), (16, 8), (20, 15), (32, 24), (40, 25), (64, 40), (64, 56))
+
+
+def test_rows_past_the_live_count_take_no_expert(experts_weights, monkeypatch):
+    """Rows past the live count are not routed: their output rows stay unwritten,
+    and the live rows do not depend on the ids those rows hold, eagerly and in a
+    CUDA graph whose live count changes in place between replays."""
+    batches = sorted({b for b, _ in PADDED})
+    engine, outputs = _engine(experts_weights, batches, monkeypatch, scheduled=True)
+    for b, live in PADDED:
+        x, ids, count = _routing(b, 900 + b, live)
+        other = _routing(b, 950 + b, live)[1]
+        other[:live] = ids[:live]
+        outputs[b].fill_(float("nan"))
+        expected = engine.run(x, ids, count).clone()
+        torch.cuda.synchronize()
+        assert expected[: 16 * live].isfinite().all(), (b, live)
+        assert expected[16 * live :].isnan().all(), (b, live)
+        assert torch.equal(
+            engine.run(x, other, count)[: 16 * live], expected[: 16 * live]
+        )
+    graph_inputs = {b: _routing(b, 990 + b) for b in batches}
+    for b in batches:
+        engine.run(*graph_inputs[b])  # compile and warm outside capture
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        for b in batches:
+            engine.run(*graph_inputs[b])
+    for b, live in PADDED:
+        x, ids, count = graph_inputs[b]
+        fresh = _routing(b, 900 + b, live)
+        x.copy_(fresh[0])
+        ids.copy_(fresh[1])
+        count.copy_(fresh[2])
+        outputs[b].fill_(float("nan"))
+        graph.replay()
+        actual = outputs[b].clone()
+        expected = engine.run(*fresh).clone()
+        torch.cuda.synchronize()
+        assert actual[16 * live :].isnan().all(), (b, live)
+        assert torch.equal(actual[: 16 * live], expected[: 16 * live]), (b, live)
 
 
 def _share_workspaces_across_grids():
@@ -200,9 +246,9 @@ def _share_workspaces_across_grids():
         alone.prepare(b, experts_runtime.scratch(8, device), alone_out[b])
     sequence = (4, 8, 4, 16, 64, 8, 16, 32, 16, 32, 64, 4, 16, 64, 8, 32)
     for step, b in enumerate(sequence):
-        x, ids = _routing(b, 700 + step)
-        actual = shared.run(x, ids).clone()
-        expected = alone.run(x, ids).clone()
+        x, ids, live = _routing(b, 700 + step)
+        actual = shared.run(x, ids, live).clone()
+        expected = alone.run(x, ids, live).clone()
         torch.cuda.synchronize()
         assert actual.abs().amax() > 0, (step, b)
         assert torch.equal(actual, expected), (step, b)

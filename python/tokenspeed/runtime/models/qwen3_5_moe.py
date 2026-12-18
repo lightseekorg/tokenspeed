@@ -422,6 +422,7 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
                 num_global_tokens=num_global_tokens,
                 max_num_tokens_per_gpu=max_num_tokens_per_gpu,
                 do_finalize=True,
+                routing_staged=False,
             )
         if shared_output is not None:
             fused_gate_sigmoid_mul_add(
@@ -448,14 +449,7 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
             and self.mapping.moe.ep_size == 1
         ):
             return None
-        if not (
-            self.experts.plan.get("weight_dtype") == "nvfp4"
-            and self.experts.plan.get("solution") == "flashinfer_trtllm"
-        ):
-            return None
-        # TRT-LLM NVFP4 consumes x_quantized alongside BF16 routing input.
-        # Padded hidden rows still require its own quantizer.
-        if self.experts.gemm2_weights_fp4_shuffled.shape[1] != hidden_states.shape[1]:
+        if not self.experts.plan["linear_nvfp4_input"]:
             return None
         return try_router_gemm_nvfp4(
             hidden_states, self.gate.weight, self.experts.w13_input_scale_quant
@@ -528,6 +522,7 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
                 max_num_tokens_per_gpu=max_num_tokens_per_gpu,
                 do_finalize=not fuse_finalize,
                 x_quantized=x_quantized,
+                routing_staged=False,
             )
 
         if shared_output is not None:
@@ -605,6 +600,7 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
             max_num_tokens_per_gpu=max_num_tokens_per_gpu,
             low_latency=use_deepep_low_latency(ctx, self.mapping.attn.dp_size),
             overlap_fn=overlap_fn,
+            routing_staged=False,
         )
 
         if shared_output is not None:

@@ -81,6 +81,23 @@ class UnquantizedLinearMethod(LinearMethodBase):
                 batch_invariant=True,
             )
 
+    def apply_into(self, layer, x, bias, block_scale, output_dtype, out):
+        """Write ``x @ weight.T`` (plus ``bias``) into ``out`` directly, such as
+        producer-direct all-reduce memory, with no staging copy."""
+        if block_scale is not None:
+            raise ValueError("An unquantized linear takes no activation scales")
+        if output_dtype != x.dtype or out.dtype != x.dtype:
+            raise ValueError("An unquantized linear writes its input dtype")
+        if self.batch_invariant:
+            if self.kernel_plan is None:
+                raise RuntimeError(
+                    "Batch-invariant Linear requires a kernel plan before execution"
+                )
+            kernel_mm(x, layer.weight, bias=bias, plan=self.kernel_plan, out=out)
+        else:
+            kernel_mm(x, layer.weight, bias=bias, out=out)
+        return out
+
     def apply(
         self,
         layer: torch.nn.Module,

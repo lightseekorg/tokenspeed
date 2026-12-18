@@ -63,6 +63,40 @@ const CONTROL_RECEIVE_LIMITS: ReceiveLimits = ReceiveLimits {
     max_frames: 1024,
 };
 
+/// Bound the successful PD status before serving. ZMTP counts frame bodies
+/// only. Room, rank and cached tokens are nonnegative signed 64-bit values.
+pub fn validate_draft_status(
+    width: usize,
+    vocab: usize,
+    logprobs: bool,
+    topk_bytes: usize,
+) -> Result<(), String> {
+    let limits = CONTROL_RECEIVE_LIMITS;
+    let candidates = width.saturating_mul(size_of::<i32>());
+    let probabilities = width
+        .saturating_sub(1)
+        .saturating_mul(vocab)
+        .saturating_mul(size_of::<f32>())
+        .saturating_add(1);
+    let anchor = vocab.saturating_sub(1).to_string().len();
+    let metadata = 3 * 19 + 1 + anchor + if logprobs { size_of::<f64>() } else { 0 };
+    let total = probabilities
+        .saturating_add(candidates)
+        .saturating_add(metadata)
+        .saturating_add(topk_bytes);
+    if probabilities.max(candidates).max(topk_bytes) > limits.max_frame_bytes
+        || total > limits.max_message_bytes
+    {
+        return Err(format!(
+            "PD status for draft width {width} and vocabulary {vocab} needs up to {total} bytes \
+             ({probabilities} for FP32 proposals), exceeding the control limits of {} bytes \
+             per frame and {} per message. Reduce --speculative-num-draft-tokens.",
+            limits.max_frame_bytes, limits.max_message_bytes
+        ));
+    }
+    Ok(())
+}
+
 /// A control message that could not be queued. Callers must fail the
 /// associated request, or retry an idempotent notification on a later poll.
 #[derive(Debug, thiserror::Error)]

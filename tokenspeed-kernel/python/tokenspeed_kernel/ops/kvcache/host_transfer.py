@@ -1400,13 +1400,12 @@ def _copy_staging_host(
     host_offsets: Sequence[int],
     sizes: Sequence[int],
     *,
+    device: torch.device,
     stream,
 ) -> None:
     if not sizes:
         return
-    if staging.device.type == "npu":
-        if not host_buffer.is_pinned():
-            raise ValueError("host_buffer must be pinned CPU memory for NPU ACL memcpy")
+    if device.type == "npu":
         from tokenspeed_kernel.thirdparty.ascend.memcpy import (
             ascend_memcpy_batch_async,
         )
@@ -1419,7 +1418,10 @@ def _copy_staging_host(
         else:
             dst_addrs = [staging_base + offset for offset in staging_offsets]
             src_addrs = [host_base + offset for offset in host_offsets]
-        device_id, stream_ptr = _ascend_stream_and_device(staging.device, stream)
+        # Drain torch_npu's host task queue before each direct libascendcl
+        # batch copy so FIFO order with the surrounding Triton staging kernel
+        # holds across chunks regardless of torch_npu launch queuing.
+        device_id, stream_ptr = _ascend_stream_and_device(device, stream)
         ascend_memcpy_batch_async(
             dst_addrs=dst_addrs,
             src_addrs=src_addrs,
@@ -1537,11 +1539,17 @@ def _transfer_staged_dma(
                         raise IndexError(
                             "staged cache transfer range lies outside Host buffer"
                         )
-                    staging_offsets.append(
-                        staging_block_offset + (span_offset - span_base)
-                    )
-                    host_offsets.append(target_host_offset)
-                    sizes.append(span_bytes)
+                    staging_offset = staging_block_offset + (span_offset - span_base)
+                    if (
+                        sizes
+                        and staging_offsets[-1] + sizes[-1] == staging_offset
+                        and host_offsets[-1] + sizes[-1] == target_host_offset
+                    ):
+                        sizes[-1] += span_bytes
+                    else:
+                        staging_offsets.append(staging_offset)
+                        host_offsets.append(target_host_offset)
+                        sizes.append(span_bytes)
 
             if direction == "d2h":
                 _stage_cache_blocks_triton(
@@ -1568,6 +1576,7 @@ def _transfer_staged_dma(
                     staging_offsets,
                     host_offsets,
                     sizes,
+                    device=device,
                     stream=stream,
                 )
             else:
@@ -1578,6 +1587,7 @@ def _transfer_staged_dma(
                     staging_offsets,
                     host_offsets,
                     sizes,
+                    device=device,
                     stream=stream,
                 )
                 _stage_cache_blocks_triton(

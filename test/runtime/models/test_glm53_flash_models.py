@@ -20,6 +20,7 @@ from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
 from tokenspeed.runtime.layers.attention import kpool as kpool_runtime
 from tokenspeed.runtime.layers.attention.backends.base import SparseTopKShare
+from tokenspeed.runtime.layers.attention.dsa.utils import DsaPrefillTopK
 from tokenspeed.runtime.layers.attention.kpool import KPoolRuntime
 from tokenspeed.runtime.layers.dense import unquant
 from tokenspeed.runtime.layers.dense.fp8 import Fp8LinearMethod
@@ -27,7 +28,7 @@ from tokenspeed.runtime.layers.dense.unquant import UnquantizedLinearMethod
 from tokenspeed.runtime.layers.quantization.fp8 import Fp8Config
 from tokenspeed.runtime.layers.quantization.mxfp4 import Mxfp4Config
 from tokenspeed.runtime.models import glm53_flash
-from tokenspeed.runtime.models.glm5 import GlmDsaDecodeTopK, GlmDsaPrefillTopK
+from tokenspeed.runtime.models.glm5 import GlmDsaDecodeTopK
 from tokenspeed.runtime.models.glm53_flash import (
     Glm53FlashAttention,
     Glm53FlashForCausalLM,
@@ -154,7 +155,7 @@ def test_kpool_decode_forwards_configured_context_bound(monkeypatch) -> None:
     out = torch.empty((5, 2051), dtype=torch.int32)
     lens_out = torch.empty(5, dtype=torch.int32)
 
-    KPoolRuntime(pool_size=4, index_topk=2048).select_decode(
+    KPoolRuntime(pool_size=4, index_topk=2048, tp_group=(0,), tp_rank=0).select_decode(
         query=query,
         weights=weights,
         softmax_scale=0.125,
@@ -507,7 +508,7 @@ def test_nextn_reuses_first_draft_selection_only_when_configured(
 
     attention = model.model.decoder.self_attn
     assert attention.skip_indexer_topk is bool(share_indices)
-    runtime = KPoolRuntime(pool_size=4, index_topk=8)
+    runtime = KPoolRuntime(pool_size=4, index_topk=8, tp_group=(0,), tp_rank=0)
     backend = SimpleNamespace(
         sparse_topk=SparseTopKShare(),
         require_kpool_runtime=lambda: runtime,
@@ -574,6 +575,8 @@ def test_nextn_reuses_first_draft_selection_only_when_configured(
             torch.zeros((1, 16)),
             ctx,
             model.model.decoder.comm_manager,
+            hidden_fp8=None,
+            out=None,
         )
         state = drafter._extract_dsa_topk(state)
         expected_selection = 10 if share_indices else 10 * (step + 1)
@@ -666,18 +669,10 @@ def test_quark_block_fp8_overrides_build_block_fp8_attention() -> None:
 
 
 def test_nextn_keeps_flat_kv_prefill_slots_when_compacting_topk() -> None:
-    prefill = GlmDsaPrefillTopK(
-        workspace_indices=torch.tensor(
-            [[0, 1, -1], [3, 4, 5], [6, 7, 8]], dtype=torch.int32
-        ),
+    prefill = DsaPrefillTopK(
         topk_lens=torch.tensor([2, 3, 3], dtype=torch.int32),
-        page_table=torch.empty((0, 0), dtype=torch.int32),
-        seq_lens=torch.empty(0, dtype=torch.int32),
         kv_seq_lens=torch.tensor([1, 2, 3], dtype=torch.int32),
         max_seq_len=0,
-        kv_workspace_slots=torch.tensor(
-            [10, 11, -1, 20, 21, 22, 30, 31, 32], dtype=torch.int32
-        ),
         topk_slots=torch.tensor(
             [[10, 11, -1], [20, 21, 22], [30, 31, 32]], dtype=torch.int32
         ),

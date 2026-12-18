@@ -57,6 +57,9 @@ writes group-32 UE8M0 scales in the explicitly selected canonical, swizzled,
 or packed layout. Packed scales use MN-major int32 words with the row count
 padded to four; their column offsets use 64-bit arithmetic as that stride
 grows with the batch. Only canonical scales support arbitrary row selection.
+With `return_normalized=False`, the function omits allocating and writing
+the BF16 normalized tensor and returns `None` in its slot when callers read
+only FP8 outputs.
 
 ## MN-major FP32 token-group scales
 
@@ -134,3 +137,28 @@ gate or norm and quantization operations.
 The shared Triton MXFP4 index-row codec lives in `_triton_mxfp4.py`.
 KV-cache writers and attention implementations use the same arithmetic without
 importing attention backend registration from a cache helper.
+
+
+On Ascend 950, V4.1 prefill can use the optional TileKernels RMSNorm and
+per-token cast for the Q slice of the joint projection. It rounds normalized
+rows to BF16 before group-32 E4M3 quantization. The dense projection can read
+MN-major int16 exponent pairs directly. A row selection requests canonical
+scale bytes instead. Different FP32 reduction orders can round a normalized
+element to adjacent BF16 values.
+
+
+## NVFP4 expert conversion on load
+
+`nvfp4_to_mxfp8` consumes canonical, low-nibble-first E2M1 expert weights,
+linear E4M3 scales per 16 columns, and FP32 decode multipliers per row shard.
+Separate gate/up multipliers remain separate. It multiplies block and global
+scales in FP32, dequantizes, rounds to BF16, then quantizes groups of 32 to
+E4M3 with UE8M0 ceiling scales. It does not use checkpoint input calibration
+scales because execution dynamically quantizes activations.
+
+The Triton conversion writes the new weights and scales directly, without a
+full BF16 staging tensor. Its row-major outputs feed the registered `gluon`
+MXFP8 MoE provider directly, without shuffling. The provider calls this
+conversion from its weight-preparation hook for gfx950 execution.
+See [MoE ops](../moe/README.md#amd-nvfp4-checkpoint-experts)
+for the provider's supported activation, routing, and parallelism contract.

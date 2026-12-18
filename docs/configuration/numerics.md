@@ -10,6 +10,8 @@ folds is also available individually under `auto`.
 
 ## Numerical contract
 
+The following section describes the envelope that selects a numerical contract.
+
 ### `--numerics` envelope
 
 Syntax: `--numerics {auto,rl-bitwise}`. The default is `auto`. Plugins can
@@ -32,6 +34,8 @@ checkpoint-storage and vocabulary requirements. Shared launch constraints still
 apply; for example, slot-order MoE combine requires MoE TP 1.
 
 ## Startup and kernel selection
+
+The following sections describe the flags that fix kernel selection at startup.
 
 ### `--disable-autotune` flag
 
@@ -60,6 +64,9 @@ flag is not supported with `--disaggregation-mode`,
 more information, see [Startup requests](../design/event-loop.md#startup-requests).
 
 ## Run and batch invariance
+
+The following sections describe the switches that make results independent of
+the run and of batch composition.
 
 ### `--batch-invariant-collectives` flag
 

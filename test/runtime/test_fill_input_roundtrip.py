@@ -42,6 +42,7 @@ from tokenspeed_engine.scheduler import (
 from tokenspeed.runtime.execution import input_buffer
 from tokenspeed.runtime.execution.input_buffer import InputBuffers
 from tokenspeed.runtime.execution.runtime_states import RuntimeStates
+from tokenspeed.runtime.multimodal.inputs import Modality, MultimodalDataItem
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
@@ -205,6 +206,26 @@ def test_tokens_and_extend_facts_land_intact(buffers):
     assert ib.extend_seq_lens_cpu[:n].tolist() == lengths
     assert ib.extend_prompt_lens_cpu[:n].tolist() == lengths
     assert ib.input_ids_buf[total:].tolist() == [1] * (ib.max_num_tokens - total)
+
+
+def test_draft_ids_take_media_substitutes_and_target_ids_keep_hashes(buffers):
+    ib, runtime = buffers
+    image = MultimodalDataItem(modality=Modality.IMAGE, hash=7)
+    audio = MultimodalDataItem(modality=Modality.AUDIO, hash=8)
+    image.set_pad_value()
+    audio.set_pad_value()
+    ib.set_mm_pad_substitute_ids(
+        {Modality.IMAGE: 9, Modality.AUDIO: 10}, vocab_size=VOCAB_SIZE
+    )
+    scheduler = _scheduler(token_budget=32, mixed=False)
+    tokens = [30, image.pad_value, image.pad_value, audio.pad_value, 31]
+    _submit(scheduler, "a", tokens)
+    op = scheduler.next_execution_plan().forward[0]
+    total = _fill(ib, runtime, op)
+
+    assert ib.input_ids_buf[:total].tolist() == tokens
+    assert ib.shifted_prefill_ids_buf[:total].tolist() == [9, 9, 10, 31, -1]
+    assert op.shifted_input_ids.tolist() == tokens[1:] + [-1]
 
 
 def test_shorter_chunk_clears_previous_token_tail(buffers):

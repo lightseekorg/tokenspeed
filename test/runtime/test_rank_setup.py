@@ -56,6 +56,7 @@ import tokenspeed.runtime.engine.scheduler_utils as scheduler_utils  # noqa: E40
 from tokenspeed.runtime.cache.l3.config import StorageRuntimeConfig  # noqa: E402
 from tokenspeed.runtime.distributed.mapping import Mapping  # noqa: E402
 from tokenspeed.runtime.engine.rank_setup import (  # noqa: E402
+    DEFAULT_CHUNKED_PREFILL_SIZE,
     load_model_config,
     rank_process_title,
     scheduler_config_from_args,
@@ -82,6 +83,14 @@ def _specs(*, num_host_pages: int, num_snapshot_pages: int, max_retracted: int):
     )
 
 
+def _rank_chunk(args: ServerArgs) -> int:
+    """The chunk the rank resolves for a model without Gluon Petit: an explicit
+    --chunked-prefill-size, else the default."""
+    if args.chunked_prefill_size is None:
+        return DEFAULT_CHUNKED_PREFILL_SIZE
+    return args.chunked_prefill_size
+
+
 def _config(args: ServerArgs, specs):
     storage_config = None
     if args.kvstore_storage_backend is not None:
@@ -92,7 +101,7 @@ def _config(args: ServerArgs, specs):
         args,
         specs,
         storage_config=storage_config,
-        max_scheduled_tokens=args.chunked_prefill_size,
+        max_scheduled_tokens=_rank_chunk(args),
         max_batch_size=args.retraction_snapshot_max_requests or 8,
         max_resident_requests=args.retraction_snapshot_max_requests or 8,
         decode_input_tokens=1,
@@ -144,7 +153,7 @@ def test_a_shared_l2_pools_write_limits_reach_the_scheduler_config():
         storage_config=None,
         num_disk_pages=0,
         disk_config=None,
-        max_scheduled_tokens=args.chunked_prefill_size,
+        max_scheduled_tokens=_rank_chunk(args),
         max_batch_size=8,
         max_resident_requests=8,
         decode_input_tokens=1,
@@ -231,6 +240,32 @@ def test_short_prefill_flag_controls_real_scheduler_order(enabled, role, interva
     plan = scheduler.next_execution_plan()
     assert plan.forward[0].request_ids == (["short", "long"] if enabled else ["long"])
     assert plan.forward[0].input_lengths == ([1, 63] if enabled else [64])
+
+
+@pytest.mark.parametrize(
+    "aging,expected",
+    [
+        (None, "Bypass"),
+        ("bypass", "Bypass"),
+        ("wait-rounds", "WaitRounds"),
+        ("none", "Disabled"),
+    ],
+)
+def test_short_prefill_aging_reaches_the_scheduler(aging, expected):
+    flags = [] if aging is None else ["--short-prefill-aging", aging]
+    args = prepare_server_args(
+        ["--model", "x", "--prefill-scheduling-policy", "short-prefill-first", *flags]
+    )
+    cfg = _config(args, _specs(num_host_pages=0, num_snapshot_pages=1, max_retracted=0))
+    assert cfg.short_prefill_aging == ts.SchedulerConfig.ShortPrefillAging[expected]
+
+
+@pytest.mark.parametrize("aging", ["wait-rounds", "none"])
+def test_nondefault_aging_requires_short_prefill_ordering(aging):
+    with pytest.raises(
+        ValueError, match=f"{aging} requires short-prefill-first scheduling"
+    ):
+        prepare_server_args(["--model", "x", "--short-prefill-aging", aging])
 
 
 @pytest.mark.parametrize("role", ["null", "prefill"])
@@ -1182,6 +1217,73 @@ def test_host_tail_checkpoint_eviction_starts_hybrid_scheduler(enabled):
     cfg = _config(args, specs)
     assert cfg.evict_host_tail_checkpoints_first is enabled
     ts.Scheduler(cfg)
+
+
+@pytest.mark.parametrize("watermark, fraction", [(None, None), (0.95, 0.5), (0.8, 1.0)])
+def test_device_eviction_watermark_reaches_scheduler(watermark, fraction):
+    flags = ["--model", "x", "--disable-kvstore"]
+    if watermark is not None:
+        flags.extend(["--kv-cache-proactive-eviction-watermark", str(watermark)])
+    if fraction is not None:
+        flags.extend(["--kv-cache-proactive-eviction-fraction", str(fraction)])
+    args = prepare_server_args(flags)
+    specs = _specs(num_host_pages=0, num_snapshot_pages=1, max_retracted=0)
+    specs.cache_groups = [ts.CacheGroupConfig("full", 16, 64, ts.AttnKind.Full)]
+    cfg = _config(args, specs)
+    assert cfg.kv_cache_proactive_eviction_watermark == watermark
+    assert cfg.kv_cache_proactive_eviction_fraction == fraction
+    ts.Scheduler(cfg)
+
+
+@pytest.mark.parametrize(
+    "flag, value",
+    [
+        ("--kv-cache-proactive-eviction-watermark", "0.95"),
+        ("--kv-cache-proactive-eviction-fraction", "0.5"),
+    ],
+)
+def test_device_eviction_rejects_an_incomplete_pair(flag, value):
+    with pytest.raises(ValueError, match="must be set together"):
+        prepare_server_args(["--model", "x", flag, value])
+
+
+@pytest.mark.parametrize(
+    "flags", [["--disable-prefix-caching"], ["--disaggregation-mode", "encode"]]
+)
+def test_device_eviction_requires_prefix_caching(flags):
+    with pytest.raises(ValueError, match="proactive eviction requires prefix caching"):
+        prepare_server_args(
+            [
+                "--model",
+                "x",
+                "--disable-kvstore",
+                "--kv-cache-proactive-eviction-watermark",
+                "0.95",
+                "--kv-cache-proactive-eviction-fraction",
+                "0.5",
+                *flags,
+            ]
+        )
+
+
+@pytest.mark.parametrize(
+    "watermark, fraction, field",
+    [
+        (0.0, 0.5, "watermark"),
+        (1.0, 0.5, "watermark"),
+        (float("nan"), 0.5, "watermark"),
+        (0.95, 0.0, "fraction"),
+        (0.95, 1.1, "fraction"),
+        (0.95, float("inf"), "fraction"),
+    ],
+)
+def test_rejects_invalid_device_eviction_parameters(watermark, fraction, field):
+    with pytest.raises(ValueError, match=f"kv-cache-proactive-eviction-{field}"):
+        ServerArgs(
+            model="x",
+            kv_cache_proactive_eviction_watermark=watermark,
+            kv_cache_proactive_eviction_fraction=fraction,
+        )
 
 
 def test_an_unknown_host_write_policy_is_refused():

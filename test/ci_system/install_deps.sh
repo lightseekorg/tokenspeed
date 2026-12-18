@@ -4,7 +4,7 @@ set -e
 # ============================================================
 # Platform dispatcher
 #
-# AMD/ROCm runners (e.g. amd-mi35x-* and amd-mi355-*) share the same
+# AMD/ROCm runners (e.g. amd-mi350-* and amd-mi355-*) share the same
 # install entry point in CI yaml configs, but need a different toolchain.
 # Hand off to the ROCm-specific script when running on an AMD runner.
 # ============================================================
@@ -260,6 +260,8 @@ if [ -n "${FLASHINFER_PYTHON_SPEC}" ]; then
         0.7.4) FLASHINFER_CUBIN_SHA256="8af62986f52e8cd29d1eaef7ecc63c441c1c214bd33175019a8f548a128bc2e2" ;;
         0.7.5) FLASHINFER_CUBIN_SHA256="d9e45f4b025d1fd81ad99dc73a2d865e1037b1313fe7bc04de8bfb4d2612a71c" ;;
         0.7.6) FLASHINFER_CUBIN_SHA256="e96f034a667dd726f7dcd693f2cbce96ccca488e6fe6b1e4c3e249f56d0a3219" ;;
+        0.7.7) FLASHINFER_CUBIN_SHA256="713a28645f6ca3a46fd7b78311a1a432aef63e80b59caf71a4c7166443be4a33" ;;
+        0.7.8) FLASHINFER_CUBIN_SHA256="fafb513bf4f891ebfcafd66fda374cdd4c5ea329a9c61f5cffd392ea12ef50c9" ;;
         *) echo "No SHA256 pinned for flashinfer-cubin ${FLASHINFER_VERSION}" >&2; exit 1 ;;
     esac
     # Nightlies version as X.Y.Z.devYYYYMMDD but tag as nightly-vX.Y.Z-YYYYMMDD,

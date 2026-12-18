@@ -169,6 +169,9 @@ change.
   per decoder layer, stages handing off through tagged mailboxes, every
   layer of a forward launching or none, the per-step state, shared cache
   layouts, and the deadlock rule.
+* `docs/design/row-junction.md` — prefill row junctions: the row-owned
+  all-reduce and AttnRes mix, windows taken as their GEMM lands, the rounds
+  that make stale signals harmless, and why a waiting launch cannot deadlock.
 
 ## Public pull requests
 
@@ -186,6 +189,12 @@ change.
 * `tokenspeed` runtime dependencies should stay vendor-neutral.
 * Runtime code should use `tokenspeed-kernel` as its only kernel package
   boundary.
+* For multi-silicon support (CUDA, ROCm, and NPU), keep
+  `python/tokenspeed/runtime/` hardware-agnostic and portable. Avoid `if`/`else`
+  branches based on device type wherever possible. Put device-specific
+  branching and implementations in `tokenspeed-kernel`,
+  `tokenspeed-kernel-amd`, and `tokenspeed-kernel-npu`, behind the common
+  kernel interface.
 * Third-party kernel libraries belong under `tokenspeed-kernel`; avoid direct
   runtime dependencies or imports that bypass it.
 * Runtime code (`python/tokenspeed/`) should dispatch kernels across hardware
@@ -224,17 +233,16 @@ Inside the root `tokenspeed-scheduler/` directory:
   10^8 pages). Widen a factor to `std::int64_t` before multiplying, e.g.
   pages times page size, parents times packing, tokens times bytes per
   token, or requests times blocks per request; casting the product is too
-  late. Write rounded-up divisions and bound checks so they cannot overflow
-  themselves (`n / d + (n % d != 0)` rather than `(n + d - 1) / d` near the
-  limit). Check the range before narrowing a `std::size_t` or `std::int64_t`
-  to `std::int32_t`, including values handed to Python or the Rust engine.
-  Validate integer config fields and request limits against ranges that
-  leave room for the rounding and offsets applied later (a token limit just
-  under `INT32_MAX` overflows once rounded up to a block). Watch unsigned
-  subtraction, mixed signed/unsigned comparisons, and `std::abs` or negation
-  of a value that can be `INT32_MIN`. Reviews should check every new or
-  changed computation on such counts; when a value can reach 2^31 in a
-  supported configuration, add a test at that bound.
+  late. Write bound checks so they cannot overflow themselves. Check the
+  range before narrowing a `std::size_t` or `std::int64_t` to `std::int32_t`,
+  including values handed to Python or the Rust engine. Validate integer
+  config fields and request limits against ranges that leave room for the
+  rounding and offsets applied later (a token limit just under `INT32_MAX`
+  overflows once rounded up to a block). Watch unsigned subtraction, mixed
+  signed/unsigned comparisons, and `std::abs` or negation of a value that can
+  be `INT32_MIN`. Reviews should check every new or changed computation on
+  such counts; when a value can reach 2^31 in a supported configuration, add
+  a test at that bound.
 
 ## tokenspeed-scheduler releases
 
