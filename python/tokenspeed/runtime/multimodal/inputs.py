@@ -106,11 +106,10 @@ def resolve_mm_pad_substitute_ids(config: Any) -> dict[Modality, int]:
 
     sources = [config]
     # Composite multimodal configs do not consistently forward their media
-    # token IDs. Qwen3-Omni, for example, keeps all three on thinker_config.
-    for nested_name in ("thinker_config", "text_config"):
-        nested = getattr(config, nested_name, None)
-        if nested is not None and all(nested is not source for source in sources):
-            sources.append(nested)
+    # token IDs.
+    nested = getattr(config, "text_config", None)
+    if nested is not None and nested is not config:
+        sources.append(nested)
 
     def first_configured(*names: str) -> int | None:
         for name in names:

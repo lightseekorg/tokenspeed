@@ -74,10 +74,6 @@ from tokenspeed.runtime.models.qwen3_5 import (  # noqa: E402
     Qwen3_5LinearDecoderLayer,
     Qwen3_5MoeForCausalLM,
 )
-from tokenspeed.runtime.models.qwen3_moe import Qwen3MoeForCausalLM  # noqa: E402
-from tokenspeed.runtime.models.qwen3_omni import (  # noqa: E402
-    Qwen3OmniMoeForConditionalGeneration,
-)
 
 TP = 2
 
@@ -527,8 +523,6 @@ def _bare(model_cls):
     "model_cls",
     [
         Qwen3ForCausalLM,
-        Qwen3MoeForCausalLM,
-        Qwen3OmniMoeForConditionalGeneration,
         DeepseekV41ForCausalLM,
     ],
 )

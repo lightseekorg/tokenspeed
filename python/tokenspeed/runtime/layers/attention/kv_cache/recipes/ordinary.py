@@ -78,9 +78,6 @@ _MIN_PREFIX_GRANULARITY = 64
 _QWEN3_MHA_ARCHITECTURES = frozenset(
     {
         "Qwen3ForCausalLM",
-        "Qwen3MoeForCausalLM",
-        "Qwen3ASRForConditionalGeneration",
-        "Qwen3OmniMoeForConditionalGeneration",
     }
 )
 _QWEN_MHA_ARCHITECTURES = (
