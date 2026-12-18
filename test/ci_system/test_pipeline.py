@@ -2813,3 +2813,16 @@ def test_attempt_failing_before_server_reports_no_earlier_server_spans(
     assert [(w["attempt"], w["ready"]) for w in startup["waits"]] == [(1, True)]
     assert startup["spans"] == []
     assert startup["phases"] == {}
+
+
+def test_eval_accept_rate_reads_server_log_cut_inside_a_character(tmp_path):
+    # An external server's log can be read while another node appends to it,
+    # ending inside a multibyte character.
+    server_log = tmp_path / "server.log"
+    server_log.write_bytes(b"INFO accept_rate: 0.75\n" + "INFO caf\u00e9".encode()[:-1])
+
+    summary = pipeline.summarize_eval_accept_rate(
+        {"type": "eval"}, [], ["server", "eval"], server_log
+    )
+
+    assert summary == {"accept_rate": 0.75, "samples": 1}

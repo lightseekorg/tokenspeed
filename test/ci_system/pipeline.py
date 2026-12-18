@@ -1310,7 +1310,11 @@ def summarize_eval_accept_rate(
             accept_rates.extend(extract_accept_rates(str(result.get("output", ""))))
 
     if server_log_path is not None and server_log_path.exists():
-        accept_rates.extend(extract_accept_rates(server_log_path.read_text()))
+        # An external server's log is still being appended on another node, so
+        # a read can end inside a multibyte character.
+        accept_rates.extend(
+            extract_accept_rates(server_log_path.read_text(errors="replace"))
+        )
 
     if not accept_rates:
         print("[eval-accept-rate] no accept_rate found in eval logs", flush=True)
