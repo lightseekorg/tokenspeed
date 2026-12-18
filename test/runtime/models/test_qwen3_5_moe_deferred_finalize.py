@@ -24,13 +24,14 @@ from unittest.mock import patch
 
 import pytest
 import torch
+from tokenspeed_kernel.ops.activation.deferred_moe import DeferredMoEOutput
+from tokenspeed_kernel.ops.activation.triton import moe_finalize_gate_add
 from torch import nn
 
 from tokenspeed.runtime.configs.qwen3_5_text_base_config import Qwen3_5BaseTextConfig
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.execution.context import ForwardContext
 from tokenspeed.runtime.layers.moe import utils as moe_utils
-from tokenspeed.runtime.layers.moe.deferred_output import DeferredSharedGateMoEOutput
 from tokenspeed.runtime.layers.moe.topk import TopKOutputFormat
 from tokenspeed.runtime.layers.moe.utils import All2AllBackend, MoeBackend
 from tokenspeed.runtime.layers.quantization.mxfp4 import Mxfp4Config
@@ -129,8 +130,8 @@ def test_deferred_output_finalizes_to_forward(tokens):
     total, capacity = block.comm_manager.get_num_tokens(ctx)
     expected = block(x, total, capacity, ctx)
     deferred = block.forward_deferring_finalize(x, total, capacity, ctx)
-    assert isinstance(deferred, DeferredSharedGateMoEOutput)
-    assert torch.equal(deferred.finalize(), expected)
+    assert isinstance(deferred, DeferredMoEOutput)
+    assert torch.equal(moe_finalize_gate_add(deferred), expected)
 
 
 @torch.inference_mode()
@@ -213,7 +214,7 @@ def test_fused_shared_expert_rows_follow_the_routes(tokens):
     ctx = _ctx(tokens)
     total, capacity = block.comm_manager.get_num_tokens(ctx)
     deferred = block.forward_deferring_finalize(x, total, capacity, ctx)
-    assert isinstance(deferred, DeferredSharedGateMoEOutput)
+    assert isinstance(deferred, DeferredMoEOutput)
     assert deferred.route_outputs.shape == (tokens * 2, 64)
     assert deferred.route_rows is None
     assert torch.equal(deferred.shared_output, x * 0.5)
@@ -223,7 +224,7 @@ def test_fused_shared_expert_rows_follow_the_routes(tokens):
     block.experts.fused_weights = None
     block.shared_expert_fused = False
     block.shared_expert = HalfInput()
-    assert torch.equal(deferred.finalize(), block(x, total, capacity, ctx))
+    assert torch.equal(moe_finalize_gate_add(deferred), block(x, total, capacity, ctx))
 
 
 @torch.inference_mode()

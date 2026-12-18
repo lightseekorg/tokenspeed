@@ -28,6 +28,7 @@ import sys
 
 import pytest
 import torch
+from tokenspeed_kernel.ops.activation.deferred_moe import DeferredMoEOutput
 from tokenspeed_kernel.ops.model.qwen4_exp.monokernel import FusedDecodeLayer
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -53,9 +54,6 @@ from tokenspeed.runtime.layers.dense.unquant import (  # noqa: E402
     UnquantizedLinearMethod,
 )
 from tokenspeed.runtime.layers.dense.w8a8_fp8 import W8A8Fp8LinearMethod  # noqa: E402
-from tokenspeed.runtime.layers.moe.deferred_output import (  # noqa: E402
-    DeferredSharedGateMoEOutput,
-)
 from tokenspeed.runtime.layers.quantization.w8a8_fp8 import (  # noqa: E402
     W8A8Fp8Config,
 )
@@ -322,9 +320,9 @@ def test_a_monokernel_layer_runs_other_forwards_with_its_regular_code() -> None:
     assert out[0] is rows and layer.forwards == 1
 
 
-def _pending_moe_output(rows: int) -> DeferredSharedGateMoEOutput:
+def _pending_moe_output(rows: int) -> DeferredMoEOutput:
     """The MoE output that a regular layer hands the next one pending."""
-    return DeferredSharedGateMoEOutput(
+    return DeferredMoEOutput(
         route_outputs=torch.zeros(rows * 2, 2),
         route_rows=None,
         route_weights=torch.zeros(rows, 2),

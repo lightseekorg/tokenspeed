@@ -26,6 +26,8 @@ from unittest import mock
 
 import pytest
 import torch
+from tokenspeed_kernel.ops.activation.deferred_moe import DeferredMoEOutput
+from tokenspeed_kernel.ops.activation.triton import moe_finalize_gate_add
 from tokenspeed_kernel.ops.layernorm import (
     gated_residual_combine_norm,
     grouped_gemma_rmsnorm,
@@ -48,7 +50,6 @@ from tokenspeed.runtime.layers.hyperconnection import (
     GatedResidualSimple,
     HyperConnectionConfig,
 )
-from tokenspeed.runtime.layers.moe.deferred_output import DeferredSharedGateMoEOutput
 from tokenspeed.runtime.models.qwen4_exp import Qwen4ExpModel, _Qwen4ExpDecoderMixin
 from tokenspeed.runtime.models.qwen4_exp_nextn import Qwen4ExpDraftAttentionDecoderLayer
 from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
@@ -760,7 +761,7 @@ class _DeferringMoE(torch.nn.Module):
 
     def forward_deferring_finalize(self, mixed, num_global_tokens, max_tokens, ctx):
         rows, hidden = mixed.shape
-        deferred = DeferredSharedGateMoEOutput(
+        deferred = DeferredMoEOutput(
             route_outputs=self.route_proj(mixed).reshape(rows * self.top_k, hidden),
             route_rows=None,
             route_weights=torch.softmax(mixed[:, : self.top_k].float(), dim=-1),
@@ -768,7 +769,7 @@ class _DeferringMoE(torch.nn.Module):
             shared_gate_weight=self.gate_weight,
             shared_output=self.shared(mixed),
         )
-        return deferred if self.defer else deferred.finalize()
+        return deferred if self.defer else moe_finalize_gate_add(deferred)
 
 
 class _DeferringMoELayer(_TailFusionLayer):
@@ -854,7 +855,7 @@ def test_combine_mix_finalizes_a_deferred_output_below_the_fused_prefill_rows() 
     ctx = SimpleNamespace(forward_mode=ForwardMode.EXTEND)
     hyper_input = torch.randn(rows, 4 * hidden, device="cuda", dtype=dtype)
     mixed, residuals = mixer.mix(hyper_input, normalized=None)
-    deferred = DeferredSharedGateMoEOutput(
+    deferred = DeferredMoEOutput(
         route_outputs=torch.randn(rows * top_k, hidden, device="cuda", dtype=dtype),
         route_rows=None,
         route_weights=torch.softmax(mixed[:, :top_k].float(), dim=-1),
@@ -862,7 +863,9 @@ def test_combine_mix_finalizes_a_deferred_output_below_the_fused_prefill_rows() 
         shared_gate_weight=torch.randn(hidden, device="cuda", dtype=dtype) * 0.1,
         shared_output=torch.randn(rows, hidden, device="cuda", dtype=dtype),
     )
-    expected, expected_state = mixer.combine_mix(deferred.finalize(), residuals, ctx)
+    expected, expected_state = mixer.combine_mix(
+        moe_finalize_gate_add(deferred), residuals, ctx
+    )
     actual, actual_state = mixer.combine_mix(deferred, residuals, ctx)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     for value, reference in zip(actual_state, expected_state, strict=True):

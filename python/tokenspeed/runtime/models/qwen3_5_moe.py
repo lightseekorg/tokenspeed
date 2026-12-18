@@ -26,7 +26,11 @@ from __future__ import annotations
 from typing import Literal
 
 import torch
-from tokenspeed_kernel.ops.activation.triton import fused_gate_sigmoid_mul_add
+from tokenspeed_kernel.ops.activation.deferred_moe import DeferredMoEOutput
+from tokenspeed_kernel.ops.activation.triton import (
+    fused_gate_sigmoid_mul_add,
+    moe_finalize_gate_add,
+)
 from tokenspeed_kernel.ops.moe import try_router_gemm_nvfp4
 from torch import nn
 
@@ -45,7 +49,6 @@ from tokenspeed.runtime.layers.linear import (
     RowParallelLinear,
 )
 from tokenspeed.runtime.layers.mlp import GatedMLP, GatedMLPFusion, gated_activation
-from tokenspeed.runtime.layers.moe.deferred_output import DeferredSharedGateMoEOutput
 from tokenspeed.runtime.layers.moe.expert import MoELayer
 from tokenspeed.runtime.layers.moe.topk import TopK
 from tokenspeed.runtime.layers.moe.utils import (
@@ -432,13 +435,13 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
         num_global_tokens: int,
         max_num_tokens_per_gpu: int,
         ctx: ForwardContext,
-    ) -> torch.Tensor | DeferredSharedGateMoEOutput:
+    ) -> torch.Tensor | DeferredMoEOutput:
         """:meth:`forward`, leaving the routed finalize and the shared-expert
         gate add to the consumer when the expert kernel defers its finalize
         and no communication follows the experts.
 
         Returns:
-            The block output, or a :class:`DeferredSharedGateMoEOutput` that
+            The block output, or a :class:`DeferredMoEOutput` that
             the consumer finalizes (possibly fused into its own launch).
         """
         if self.use_mega_moe or self.use_deepep:
@@ -537,7 +540,7 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
         ctx: ForwardContext,
         *,
         defer_shared_gate_finalize: bool,
-    ) -> torch.Tensor | DeferredSharedGateMoEOutput:
+    ) -> torch.Tensor | DeferredMoEOutput:
         """Route, run the experts and the shared expert, finalize and reduce.
 
         ``defer_shared_gate_finalize`` (only without post-MoE communication)
@@ -627,7 +630,7 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
         if shared_output is not None:
             if fuse_finalize:
                 gemm2_out, expert_weights, expanded_idx = final_hidden_states
-                deferred = DeferredSharedGateMoEOutput(
+                deferred = DeferredMoEOutput(
                     route_outputs=gemm2_out,
                     route_rows=expanded_idx,
                     route_weights=expert_weights,
@@ -638,7 +641,7 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
                 if defer_shared_gate_finalize:
                     # No communication follows (the rows are this rank's).
                     return deferred
-                final_hidden_states = deferred.finalize()
+                final_hidden_states = moe_finalize_gate_add(deferred)
             elif self.shared_expert_gate is not None and hidden_states.shape[0] > 0:
                 fused_gate_sigmoid_mul_add(
                     hidden_states,

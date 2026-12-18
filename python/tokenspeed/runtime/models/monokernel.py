@@ -35,9 +35,9 @@ The model calls :meth:`MonokernelState.start_step` before its layers and
 from __future__ import annotations
 
 import torch
+from tokenspeed_kernel.ops.activation.deferred_moe import DeferredMoEOutput
 
 from tokenspeed.runtime.execution.context import ForwardContext
-from tokenspeed.runtime.layers.moe.deferred_output import DeferredSharedGateMoEOutput
 
 
 class MonokernelState:
@@ -120,12 +120,12 @@ def unserved_error(name: str, unserved: dict[int, list[str]]) -> str:
     )
 
 
-def _forward_rows(hidden_states: torch.Tensor | DeferredSharedGateMoEOutput) -> int:
+def _forward_rows(hidden_states: torch.Tensor | DeferredMoEOutput) -> int:
     """The token rows of a forward, from a layer's input: a tensor, or the
     MoE output that a regular layer before it hands over pending, whose rows
     are its MoE input's. (A launch never gets pending state: the runtime
     seam refuses it.)"""
-    if isinstance(hidden_states, DeferredSharedGateMoEOutput):
+    if isinstance(hidden_states, DeferredMoEOutput):
         return hidden_states.moe_input.shape[0]
     return hidden_states.shape[0]
 

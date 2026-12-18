@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, NamedTuple
 import torch
 import torch.nn.functional as F
 from tokenspeed_kernel.ops.activation.deferred_moe import DeferredMoEOutput
+from tokenspeed_kernel.ops.activation.triton import moe_finalize_gate_add
 from tokenspeed_kernel.ops.layernorm import (
     gated_residual_combine_norm,
     grouped_gemma_rmsnorm,
@@ -47,14 +48,17 @@ from tokenspeed_kernel.ops.residual.workspace import (
 )
 from torch import nn
 
-from tokenspeed.runtime.layers.moe.deferred_output import (
-    DeferredSharedGateMoEOutput,
-    finalized,
-)
 from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.execution.context import ForwardContext
+
+
+def _finalized(block_output: torch.Tensor | DeferredMoEOutput) -> torch.Tensor:
+    """``block_output`` as a tensor, finalizing a deferred MoE output."""
+    if isinstance(block_output, DeferredMoEOutput):
+        return moe_finalize_gate_add(block_output)
+    return block_output
 
 
 def register_workspace_region(adapter: TorchMemorySaverAdapter) -> None:
@@ -368,7 +372,7 @@ class GatedResidualSimple(nn.Module):
 
     def combine_mix(
         self,
-        block_output: torch.Tensor | DeferredSharedGateMoEOutput,
+        block_output: torch.Tensor | DeferredMoEOutput,
         residuals: _ResidualState,
         ctx: ForwardContext,
     ) -> tuple[torch.Tensor, _ResidualState]:
@@ -381,7 +385,7 @@ class GatedResidualSimple(nn.Module):
             hyper_input, _, inject_logits = residuals
             # Finalize once: the mixer below reuses the tensor when the fused
             # prefill declines the shape.
-            block_output = finalized(block_output)
+            block_output = _finalized(block_output)
             outputs = try_gated_residual_prefill(
                 block_output,
                 hyper_input,
@@ -400,12 +404,12 @@ class GatedResidualSimple(nn.Module):
         return self.mix(combined, normalized=normalized)
 
     def combine(
-        self, block_output: torch.Tensor | DeferredSharedGateMoEOutput, residuals
+        self, block_output: torch.Tensor | DeferredMoEOutput, residuals
     ) -> torch.Tensor:
         """Inject one sublayer output back into every residual branch."""
         hyper_input, _, inject_logits = residuals
         return gated_residual_combine(
-            finalized(block_output),
+            _finalized(block_output),
             hyper_input,
             inject_logits,
             self.hc_count,
@@ -413,7 +417,7 @@ class GatedResidualSimple(nn.Module):
         ).to(self.config.params_dtype)
 
     def combine_norm(
-        self, block_output: torch.Tensor | DeferredSharedGateMoEOutput, residuals
+        self, block_output: torch.Tensor | DeferredMoEOutput, residuals
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Fuse the preceding sublayer's injection with this mixer's norm.
 
@@ -430,16 +434,9 @@ class GatedResidualSimple(nn.Module):
             tensors to :meth:`mix` to avoid a separate normalization launch.
         """
         hyper_input, _, inject_logits = residuals
-        if isinstance(block_output, DeferredSharedGateMoEOutput):
+        if isinstance(block_output, DeferredMoEOutput):
             return gated_residual_finalize_combine_norm(
-                DeferredMoEOutput(
-                    route_outputs=block_output.route_outputs,
-                    route_rows=block_output.route_rows,
-                    route_weights=block_output.route_weights,
-                    moe_input=block_output.moe_input,
-                    shared_gate_weight=block_output.shared_gate_weight,
-                    shared_output=block_output.shared_output,
-                ),
+                block_output,
                 hyper_input,
                 inject_logits,
                 self.hc_norm.weight,
