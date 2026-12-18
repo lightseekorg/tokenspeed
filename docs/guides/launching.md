@@ -71,7 +71,7 @@ server's reachable address.
 Use explicit parameters in scripts so a deployment is reproducible. This
 example serves `nvidia/Kimi-K2.5-NVFP4` as `kimi-k2.5` with explicit parallelism,
 quantization, parser, and backend settings. Review the
-[Kimi K2.5 / K2.6 model recipe](../recipes/kimi-k2-5-k2-6.md) before adapting
+[Kimi K2.5 / K2.6 / K2.7 model recipe](../recipes/kimi-k2-5-k2-6.md) before adapting
 these values to another checkpoint or hardware topology.
 
 ```bash

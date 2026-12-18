@@ -89,12 +89,11 @@ export default defineConfig({
           },
           { text: "GLM 5.3", link: "/recipes/glm-5-3" },
           { text: "GLM 5.3 Flash", link: "/recipes/glm-5-3-flash" },
-          { text: "GLM5 / GLM5.2", link: "/recipes/glm5-glm5-2" },
           { text: "GPT-OSS 20B / 120B", link: "/recipes/gpt-oss" },
           { text: "Inkling", link: "/recipes/inkling" },
           { text: "Inkling 2", link: "/recipes/inkling-2" },
           {
-            text: "Kimi K2.5 / K2.6",
+            text: "Kimi K2.5 / K2.6 / K2.7",
             link: "/recipes/kimi-k2-5-k2-6"
           },
           { text: "Kimi K3", link: "/recipes/kimi-k3" },

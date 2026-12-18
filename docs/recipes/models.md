@@ -84,14 +84,13 @@ MI355X GPUs or NVFP4 on B300 GPUs.
 
 ### Kimi
 
-- [Serve Kimi K2.5 or K2.6](kimi-k2-5-k2-6.md): Configure NVFP4, long context, reasoning and tool parsers, and optional DFlash for K2.6.
+- [Serve Kimi K2.5, K2.6, or K2.7](kimi-k2-5-k2-6.md): Use one NVFP4 configuration for every checkpoint, with an optional DFlash draft.
 - <a id="kimi-k3"></a>[Serve Kimi K3 on NVIDIA or AMD](kimi-k3.md): Configure hybrid attention, MoE serving, and speculative decoding for your hardware.
 - [Deploy Kimi K3 on Hopper with PD, DeepEP, and DSpark](../guides/kimi-k3-hopper-pd.md): Configure and validate the 64-GPU H200 deployment.
 - <a id="kimi-k3-1-pro"></a>[Serve Kimi K3.1 Pro with DSpark](kimi-k3-1-pro.md): Use DSA on NVIDIA Blackwell or AMD gfx950, including multi-node and prefill/decode deployments.
 
 ### GLM
 
-- [Serve GLM5 or GLM5.2](glm5-glm5-2.md): Run FP8 checkpoints with tensor and expert parallelism.
 - <a id="glm-5-3"></a>[Serve GLM 5.3 on NVIDIA or AMD](glm-5-3.md): Enable MTP from the base checkpoint.
 - <a id="glm-5-3-flash"></a>[Serve GLM 5.3 Flash](glm-5-3-flash.md): Configure KDA/DSA, MTP, and multimodal serving on NVIDIA or AMD.
 
