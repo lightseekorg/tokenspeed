@@ -78,6 +78,7 @@ const plan = computed(() => {
   const setup = [...(v.setup ?? [])];
   const notes = [...(v.notes ?? [])];
   let model = v.model;
+  let command: string | undefined;
 
   for (const option of visibleOptions.value) {
     const effect = effectOf(option);
@@ -97,6 +98,7 @@ const plan = computed(() => {
     env.push(...(effect.env ?? []));
     setup.push(...(effect.setup ?? []));
     if (effect.model) model = effect.model;
+    if (effect.command) command = effect.command;
     if (effect.note) notes.push(effect.note);
   }
 
@@ -110,7 +112,7 @@ const plan = computed(() => {
   const lines = [head, ...(v.modelFlag ? [`--model ${model}`] : []), ...args];
   return {
     setup: setup.join("\n"),
-    command: lines.join(" \\\n  "),
+    command: command ?? lines.join(" \\\n  "),
     verify: v.verify,
     notes
   };
@@ -149,12 +151,14 @@ function selectRecipe(id: string) {
   state.variant = variantsOn(next, state.platform)[0].id;
 }
 
-// Unavailable hardware stays focusable so its state is announced; ignore it.
+// Hardware with a command for the selected model; the rest is not offered.
+const availablePlatforms = computed(() =>
+  platforms.filter((p) => variantsOn(recipe.value, p.id).length)
+);
+
 function selectPlatform(id: Platform) {
-  const available = variantsOn(recipe.value, id);
-  if (!available.length) return;
   state.platform = id;
-  state.variant = available[0].id;
+  state.variant = variantsOn(recipe.value, id)[0].id;
 }
 
 function selectVariant(id: string) {
@@ -258,18 +262,15 @@ watch(
       <div>
         <div class="rb-choices">
           <button
-            v-for="p in platforms"
+            v-for="p in availablePlatforms"
             :key="p.id"
             type="button"
             class="rb-choice rb-stacked"
-            :aria-disabled="variantsOn(recipe, p.id).length === 0"
             :aria-pressed="p.id === state.platform"
             @click="selectPlatform(p.id)"
           >
             <span>{{ p.label }}</span>
-            <span class="rb-sub">
-              {{ variantsOn(recipe, p.id).length ? p.vendor : "No command yet" }}
-            </span>
+            <span class="rb-sub">{{ p.vendor }}</span>
           </button>
         </div>
         <p class="rb-help">Applies to {{ platform.covers }}.</p>
@@ -428,7 +429,7 @@ watch(
   cursor: pointer;
 }
 
-.rb-choice:hover:not([aria-disabled="true"]) {
+.rb-choice:hover {
   background: var(--ts-surface-hover);
 }
 
@@ -436,13 +437,6 @@ watch(
 .rb-copy:focus-visible {
   outline: 2px solid var(--ts-link);
   outline-offset: 2px;
-}
-
-.rb-choice[aria-disabled="true"] {
-  border-style: dashed;
-  background: transparent;
-  color: var(--ts-secondary);
-  cursor: not-allowed;
 }
 
 .rb-choice[aria-pressed="true"] {

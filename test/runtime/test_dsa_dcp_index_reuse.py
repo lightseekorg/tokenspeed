@@ -295,28 +295,28 @@ def test_an_owned_decode_topk_refuses_readers_of_another_placement():
 # --- KVP prefill: owned-width index metadata ----------------------------------
 
 
-def _workspace_slots_on_host(
+def _prefill_slots_on_host(
     *,
-    workspace_indices,
+    positions,
     kv_workspace_slots,
+    row_starts,
     page_table=None,
     page_size=0,
-    row_starts=None,
     row_requests=None,
+    out=None,
 ):
-    """``workspace_topk_to_global_slots``' contract for these host tensors (its
-    kernel needs a GPU): global slots of the selected workspace rows, ``-1``
-    where empty; int16 indices are unsigned, ``-1`` (0xFFFF) empty. The slot
-    map holds the same mapping as the page table the kernel may read instead."""
-    del page_table, page_size, row_starts, row_requests
-    indices = workspace_indices.to(torch.int32)
-    if workspace_indices.dtype == torch.int16:
-        indices = indices & 0xFFFF
-        empty = indices == 0xFFFF
+    """Map request-relative positions to slots for the CPU-only tests."""
+    if positions.dtype == torch.int16:
+        positions = torch.where(positions == -1, -1, positions.int() & 0xFFFF)
+    valid = positions >= 0
+    offsets = positions.clamp_min(0)
+    if page_table is None:
+        slots = kv_workspace_slots[row_starts[:, None] + offsets]
     else:
-        empty = indices < 0
-    slots = kv_workspace_slots[torch.where(empty, 0, indices).long()]
-    return torch.where(empty, -1, slots).to(torch.int32)
+        pages = page_table[row_requests[:, None], offsets // page_size]
+        slots = pages * page_size + offsets % page_size
+    result = torch.where(valid, slots, -1).to(torch.int32)
+    return result if out is None else out.copy_(result)
 
 
 _PREFIX = 100
@@ -348,9 +348,7 @@ def owned_prefill(monkeypatch):
     )
     monkeypatch.setattr(indexer, "plan_dsa_index_candidates", plan)
     monkeypatch.setattr(glm5, "select_dsa_topk", select)
-    monkeypatch.setattr(
-        glm5, "workspace_topk_to_global_slots", _workspace_slots_on_host
-    )
+    monkeypatch.setattr(glm5, "prefill_topk_to_global_slots", _prefill_slots_on_host)
     return plans, selects
 
 
@@ -391,7 +389,8 @@ def _first_prefill_layer(ctx, page_table, rows):
     record = layer._compute_prefill_topk_indices_portable(
         indexer_output=output,
         ctx=ctx,
-        seq_lens=torch.tensor([seq_len], dtype=torch.int32),
+        placement=_PLACEMENT,
+        history=None,
         page_table=page_table,
         kv_workspace_slots=torch.arange(seq_len),
         row_starts=row_starts,
@@ -402,7 +401,7 @@ def _first_prefill_layer(ctx, page_table, rows):
         num_prefill_tokens=rows,
         topk=_TOPK,
         dcp_index=None,
-        row_requests=None,
+        row_requests=torch.zeros(rows, dtype=torch.int32),
     )
     ctx.attn_backend.sparse_topk.prefill = record
     return layer, output, record
@@ -593,9 +592,7 @@ def test_a_history_prefill_selects_each_group_over_its_gathered_pages(monkeypatc
     gathered for it, with the forward's rows unchanged and no KVP candidate
     merge or owned index. The record carries the selection as global slots
     through the plan's slot map."""
-    monkeypatch.setattr(
-        glm5, "workspace_topk_to_global_slots", _workspace_slots_on_host
-    )
+    monkeypatch.setattr(glm5, "prefill_topk_to_global_slots", _prefill_slots_on_host)
     # Requests of histories [6, 5, 5] continuing [2, 4, 0] cached rows with
     # chunks of [4, 1, 5]: the first two share a group.
     plan = SimpleNamespace(
@@ -638,8 +635,8 @@ def test_a_history_prefill_selects_each_group_over_its_gathered_pages(monkeypatc
         calls.append(kw)
         rows = kw["q"].shape[0]
         selected = torch.full((rows, _TOPK), -1, dtype=torch.int16)
-        selected[:, 0] = kw["row_starts"].to(torch.int16)
-        return selected, torch.full((rows,), 2, dtype=torch.int32)
+        selected[:, 0] = kw["row_ends"] - kw["row_starts"] - 1
+        return selected, torch.ones(rows, dtype=torch.int32)
 
     layer._select_prefill_topk_rows = select_rows
     row_starts = torch.tensor([0, 0, 0, 0, 6] + [11] * 5, dtype=torch.int32)
@@ -653,9 +650,10 @@ def test_a_history_prefill_selects_each_group_over_its_gathered_pages(monkeypatc
     record = layer._compute_prefill_topk_indices_portable(
         indexer_output=output,
         ctx=ctx,
-        seq_lens=torch.tensor([6, 5, 5], dtype=torch.int32),
+        placement=_PLACEMENT,
+        history=plan,
         page_table=torch.zeros((3, 4), dtype=torch.int32),
-        kv_workspace_slots=torch.arange(16),
+        kv_workspace_slots=plan.slots,
         row_starts=row_starts,
         row_ends=row_ends,
         candidate_lens_cpu=(row_ends - row_starts).long(),
@@ -677,13 +675,8 @@ def test_a_history_prefill_selects_each_group_over_its_gathered_pages(monkeypatc
             call["candidate_lens_cpu"], (row_ends - row_starts).long()[rows]
         )
         assert int(call["index_k_cache"][0, 0]) == plane_id
-    # The groups' selections in row order, over the plan's slot map.
-    assert record.workspace_indices[:, 0].tolist() == row_starts.tolist()
-    assert record.kv_workspace_slots is plan.slots and record.dcp_index is None
-    # The slot conversion reads the gathered pages' table, not the chunk's.
-    assert record.slot_page_table is plan.page_table and record.slot_page_size == 1
-    assert record.row_requests is row_requests
-    assert record.topk_slots[:, 0].tolist() == plan.slots[row_starts.long()].tolist()
+    # The last visible position of each row, in the gathered pages of its group.
+    assert record.topk_slots[:, 0].tolist() == [2, 3, 4, 5, 10, 0, 1, 2, 3, 4]
     assert (record.topk_slots[:, 1:] == -1).all()
 
 
@@ -697,15 +690,13 @@ def test_a_row_sharded_history_plan_projects_the_widest_share_on_every_rank(
     one shape across the tuning group, and each scores only its own rows on
     its own, with no TP row split or gather. A group no row of which has more
     than top-k candidates skips the projection on every rank."""
-    monkeypatch.setattr(
-        glm5, "workspace_topk_to_global_slots", _workspace_slots_on_host
-    )
+    monkeypatch.setattr(glm5, "prefill_topk_to_global_slots", _prefill_slots_on_host)
     plan = SimpleNamespace(
         groups=(SimpleNamespace(query=slice(0, 7), rows=share, row_width=4),),
         rows_sharded=True,
         rows=torch.arange(share.start, share.stop),
-        slots=torch.arange(20),
-        page_table=torch.arange(20, dtype=torch.int32).unsqueeze(0),
+        slots=torch.arange(19, -1, -1),
+        page_table=torch.arange(19, -1, -1, dtype=torch.int32).unsqueeze(0),
         page_size=1,
     )
     backend = SimpleNamespace(
@@ -733,8 +724,9 @@ def test_a_row_sharded_history_plan_projects_the_widest_share_on_every_rank(
 
     def score(**kw):
         scored.append(kw["query"])
-        rows = kw["query"].shape[0]
-        return torch.zeros((rows, _TOPK), dtype=torch.int32), kw["row_ends"].clone()
+        lens = kw["row_ends"].clamp_max(_TOPK)
+        offsets = torch.arange(_TOPK, dtype=torch.int32)
+        return torch.where(offsets < lens[:, None], offsets, -1), lens
 
     def gather(*args):
         raise AssertionError("a row share is selected on its rank alone")
@@ -752,9 +744,10 @@ def test_a_row_sharded_history_plan_projects_the_widest_share_on_every_rank(
     record = layer._compute_prefill_topk_indices_portable(
         indexer_output=output,
         ctx=ctx,
-        seq_lens=torch.tensor([20], dtype=torch.int32),
+        placement=_PLACEMENT,
+        history=plan,
         page_table=torch.zeros((1, 4), dtype=torch.int32),
-        kv_workspace_slots=torch.arange(20),
+        kv_workspace_slots=plan.slots,
         row_starts=torch.zeros(7, dtype=torch.int32),
         row_ends=row_ends,
         candidate_lens_cpu=row_ends.long(),
@@ -766,7 +759,10 @@ def test_a_row_sharded_history_plan_projects_the_widest_share_on_every_rank(
         row_requests=torch.zeros(7, dtype=torch.int32),
     )
 
-    assert record.workspace_indices.shape[0] == share.stop - share.start
+    expected_lens = row_ends[share].clamp_max(_TOPK)
+    assert torch.equal(record.topk_lens, expected_lens)
+    valid = torch.arange(_TOPK) < expected_lens[:, None]
+    assert torch.equal(record.topk_slots, torch.where(valid, plan.slots[:_TOPK], -1))
     if first_end + 6 <= _TOPK:
         assert projected == [] and scored == []
         return

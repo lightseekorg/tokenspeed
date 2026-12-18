@@ -20,6 +20,7 @@ from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
 from tokenspeed.runtime.layers.attention import kpool as kpool_runtime
 from tokenspeed.runtime.layers.attention.backends.base import SparseTopKShare
+from tokenspeed.runtime.layers.attention.dsa.utils import DsaPrefillTopK
 from tokenspeed.runtime.layers.attention.kpool import KPoolRuntime
 from tokenspeed.runtime.layers.dense import unquant
 from tokenspeed.runtime.layers.dense.fp8 import Fp8LinearMethod
@@ -27,7 +28,7 @@ from tokenspeed.runtime.layers.dense.unquant import UnquantizedLinearMethod
 from tokenspeed.runtime.layers.quantization.fp8 import Fp8Config
 from tokenspeed.runtime.layers.quantization.mxfp4 import Mxfp4Config
 from tokenspeed.runtime.models import glm53_flash
-from tokenspeed.runtime.models.glm5 import GlmDsaDecodeTopK, GlmDsaPrefillTopK
+from tokenspeed.runtime.models.glm5 import GlmDsaDecodeTopK
 from tokenspeed.runtime.models.glm53_flash import (
     Glm53FlashAttention,
     Glm53FlashForCausalLM,
@@ -668,18 +669,10 @@ def test_quark_block_fp8_overrides_build_block_fp8_attention() -> None:
 
 
 def test_nextn_keeps_flat_kv_prefill_slots_when_compacting_topk() -> None:
-    prefill = GlmDsaPrefillTopK(
-        workspace_indices=torch.tensor(
-            [[0, 1, -1], [3, 4, 5], [6, 7, 8]], dtype=torch.int32
-        ),
+    prefill = DsaPrefillTopK(
         topk_lens=torch.tensor([2, 3, 3], dtype=torch.int32),
-        page_table=torch.empty((0, 0), dtype=torch.int32),
-        seq_lens=torch.empty(0, dtype=torch.int32),
         kv_seq_lens=torch.tensor([1, 2, 3], dtype=torch.int32),
         max_seq_len=0,
-        kv_workspace_slots=torch.tensor(
-            [10, 11, -1, 20, 21, 22, 30, 31, 32], dtype=torch.int32
-        ),
         topk_slots=torch.tensor(
             [[10, 11, -1], [20, 21, 22], [30, 31, 32]], dtype=torch.int32
         ),
