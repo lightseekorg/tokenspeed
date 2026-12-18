@@ -310,6 +310,9 @@ enum ClearResult {
 #[error("data plane: {0}")]
 pub struct DataPlaneError(pub String);
 
+/// Slot, candidate IDs, and optional FP32 proposal rows.
+pub type SpeculativeLanding = (i32, Vec<i32>, Option<bytes::Bytes>);
+
 /// The device side: what the loop asks of it.
 pub trait DataPlane {
     /// A submitted forward, resolved by [`DataPlane::complete`].
@@ -376,7 +379,7 @@ pub trait DataPlane {
     /// into its slot, then the slot's readiness for decode.
     fn land(
         &mut self,
-        spec_candidates: Option<(i32, Vec<i32>)>,
+        spec_candidates: Option<SpeculativeLanding>,
         cache_slot: Option<i32>,
     ) -> Result<(), DataPlaneError>;
 
@@ -680,6 +683,8 @@ pub struct LoopConfig {
     pub in_flight_depth: usize,
     /// Checks every admission runs.
     pub limits: IngressLimits,
+    /// Width including the anchor when Decode requires dense first-round proposals.
+    pub required_draft_width: Option<usize>,
     /// Usable cache pages, reported with the load.
     pub kv_total_pages: i64,
     /// Effective token capacity of the usable KV pool.
@@ -4856,6 +4861,24 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         let polled = ArcMutexGuard::unlocked(&mut self.scheduler, || {
             transfer.poll(&mut self.ranks.mesh, &self.ranks.replica)
         })?;
+        // A missing proposal on one rank must stop the same request on every
+        // scheduler in the replica. Vote only for completed remote prefills.
+        let mut draft_ready = if let Some(width) = self.config.required_draft_width {
+            let vocab = self.config.limits.vocab_size as usize;
+            let local = polled
+                .iter()
+                .filter_map(|event| match event {
+                    PdEvent::RemotePrefillDone(done) => {
+                        Some(i64::from(done.has_dense_proposals(width, vocab)))
+                    }
+                    _ => None,
+                })
+                .collect();
+            self.replica_min(local)?
+        } else {
+            Vec::new()
+        }
+        .into_iter();
         for event in polled {
             tracing::debug!(?event, "transfer event");
             match event {
@@ -4909,6 +4932,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                             done.kv_ready_at,
                         );
                     }
+                    if draft_ready.next() == Some(0) {
+                        self.outputs.reject_missing_draft(&rid);
+                    }
                     absorb(
                         self.outputs.finish_remote_prefill_only(&rid),
                         events,
@@ -4919,11 +4945,11 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                         .outputs
                         .state(&rid)
                         .is_some_and(|state| !state.to_abort && !state.finished());
-                    let candidates = done
-                        .spec_candidate_ids
-                        .map(|ids| (done.request_pool_index, ids));
-                    let slot = still_decoding.then_some(done.request_pool_index);
-                    if candidates.is_some() || slot.is_some() {
+                    if still_decoding {
+                        let candidates = done
+                            .spec_candidate_ids
+                            .map(|ids| (done.request_pool_index, ids, done.draft_bootstrap));
+                        let slot = Some(done.request_pool_index);
                         // Both are device writes the request's first decode
                         // reads, so they ride the FIFO ahead of it.
                         self.data_plane.land(candidates, slot)?;
@@ -5070,7 +5096,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 shared_l2.forward_landed()?;
             }
             let serving_compiles = result.serving_compiles;
-            let result = self.adopt_last_stage(result)?;
+            let mut result = self.adopt_last_stage(result)?;
             let Committed {
                 events: committed_events,
                 outputs: committed_outputs,
@@ -5085,7 +5111,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             }
             if let Some(transfer) = self.transfer.as_mut() {
                 // P role: the usage a completed prompt's transfer reports.
-                for rid in &batch.request_ids {
+                for (row, rid) in batch.request_ids.iter().enumerate() {
                     if let Some(state) = self.outputs.state(rid) {
                         transfer.record_usage(
                             rid,
@@ -5094,6 +5120,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                             (!state.output_full_vocab_topk.is_empty())
                                 .then_some(state.output_full_vocab_topk.as_slice()),
                         );
+                        if let Some(probs) = result.draft_bootstrap_rows.remove(&row) {
+                            transfer.record_draft_bootstrap(rid, probs);
+                        }
                     }
                 }
             }

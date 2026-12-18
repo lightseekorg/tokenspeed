@@ -514,7 +514,7 @@ class LogitsProcessor(nn.Module):
         parallelism the fused path reduces the argmax across the vocab shards
         and hands back the local shard's logits, which only a greedy proposal
         can live with. A consumer that samples from the draft distribution
-        (``--enable-speculative-sampling``) calls this once after construction
+        calls this once after construction
         and before the first forward; the ordinary vocab all-gather then runs
         on every draft step. This also disables cross-DP sharded argmax,
         so the head returns each DP group's full-vocabulary rows.
@@ -1647,6 +1647,13 @@ class LogitsProcessor(nn.Module):
         the owning DP slot selected before projection; plain TP has no slice.
         """
         dp_sampling = plan is not None
+        # Each gathered shard stores independently padded base and added
+        # vocabulary blocks. Reassemble them before slicing by global token ID.
+        split_vocab = (
+            self.dp_lm_head_tp
+            and isinstance(lm_head, VocabParallelEmbedding)
+            and lm_head.num_added_embeddings > 0
+        )
         # With a softcap, the softcap kernel applies the scale after the
         # gathers below: they only move rows, so the result is the same.
         if self.logit_scale is not None and not self.final_logit_softcapping:
@@ -1669,6 +1676,7 @@ class LogitsProcessor(nn.Module):
             keep_3d = (
                 is_decode
                 and self._allow_untransposed_decode_logits
+                and not split_vocab
                 and not require_full_vocab
                 and not self.final_logit_softcapping
                 and not self.do_argmax
@@ -1717,6 +1725,16 @@ class LogitsProcessor(nn.Module):
                 logits, lm_head, require_full_vocab=require_full_vocab
             )
 
+        if split_vocab:
+            shards = logits.unflatten(
+                1, (self.tp_size, lm_head.num_embeddings_per_partition)
+            )
+            base_width = lm_head.shard_indices.num_org_elements_padded
+            base = shards[:, :, :base_width].flatten(1)[:, : lm_head.org_vocab_size]
+            added = shards[:, :, base_width:].flatten(1)[
+                :, : lm_head.num_added_embeddings
+            ]
+            logits = torch.cat((base, added), dim=1)
         logits = self._vocab_logits(logits[:, : self.config.vocab_size])
 
         if self.final_logit_softcapping:

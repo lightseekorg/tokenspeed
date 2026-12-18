@@ -27,11 +27,14 @@ graph-state hook stands in, as the backends are model-sized.
 import logging
 from test.ci_system.ci_register import register_cuda_ci
 from test.runtime.cache_pool_test_utils import make_mha_pool_for_groups
-from test.runtime.drafter_prefill_graph_test_utils import make_eagle
+from test.runtime.drafter_prefill_graph_test_utils import (
+    ToySplitDraftModel,
+    bind_greedy_backend,
+    make_eagle,
+)
 
 import pytest
 import torch
-from torch import nn
 
 from tokenspeed.runtime.execution.forward_step import ForwardStepRunner
 from tokenspeed.runtime.execution.model_executor import ModelExecutorConfig
@@ -52,11 +55,11 @@ def _expected_log(message: str) -> str:
     return message if NVIDIA else "NVIDIA decode graphs"
 
 
-class OverlapDraft(nn.Module):
+class OverlapDraft(ToySplitDraftModel):
     """Stand in for model weights when checking the startup capability contract."""
 
     def __init__(self, *, supports_draft_overlap: bool):
-        super().__init__()
+        super().__init__("cuda")
         self.supports_draft_overlap = supports_draft_overlap
 
 
@@ -93,7 +96,6 @@ def _config(**changes) -> ModelExecutorConfig:
         input_logprob_chunk_tokens=1024,
         decode_only_attention=False,
         prefill_graph_capture_batch_sizes=None,
-        enable_speculative_sampling=False,
         enable_dp_local_cuda_graph=False,
         query_shard_size=1,
         query_shard_rank=0,
@@ -138,8 +140,13 @@ def _runner(
     draft_offset: int = 1,
     supports: bool = True,
 ) -> ForwardStepRunner:
-    drafter, _ = make_eagle(device="cuda", spec_num_steps=3)
-    drafter.draft_model_runner.model = OverlapDraft(supports_draft_overlap=supports)
+    config = config if config is not None else _config()
+    drafter, _ = make_eagle(
+        device="cuda",
+        spec_num_steps=3,
+        model=OverlapDraft(supports_draft_overlap=supports),
+    )
+    bind_greedy_backend(drafter, config)
     target_pool, draft_pool = _pools(draft_offset=draft_offset)
     target_backend = Backend()
     return ForwardStepRunner(
@@ -147,7 +154,7 @@ def _runner(
         attn_backend=target_backend,
         token_to_kv_pool=target_pool,
         input_buffers=object(),
-        config=config if config is not None else _config(),
+        config=config,
         draft_attn_backend=target_backend if shared_backend else Backend(),
         draft_token_to_kv_pool=draft_pool,
         drafter=drafter,
@@ -175,6 +182,18 @@ def test_unset_enables_and_wires_the_overlap_on_an_eligible_runner(overlap_log):
     assert (runner.draft_overlap is not None) == NVIDIA
     assert runner.drafter.decode_overlap is runner.draft_overlap
     assert _expected_log("Draft graph overlap on") in overlap_log.text
+
+
+@pytest.mark.skipif(not NVIDIA, reason="requires NVIDIA decode graphs")
+def test_forced_overlap_and_split_extend_survive_greedy_binding(monkeypatch):
+    monkeypatch.setenv(ENV, "1")
+    runner = _runner()
+    assert runner.draft_overlap is not None
+    assert runner.drafter.runtime_states.draft_probs is None
+    assert set(runner.drafter.extend_graph_plan([32])) == {
+        "prefill:drafter-kv",
+        "prefill:drafter-decode",
+    }
 
 
 def test_zero_leaves_an_eligible_runner_without_overlap(monkeypatch):

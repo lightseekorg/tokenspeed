@@ -6,7 +6,7 @@ domain.
 
 | Deployment | Server launcher | GPUs / nodes | Default concurrency |
 | --- | --- | --- | --- |
-| DWDP16 prefill + DEP16 decode | `serve_dwdp16_dep16.sh` | 32 / first eight nodes | 608 |
+| DWDP16 prefill + DEP16 decode | `serve_dwdp16_dep16.sh` | 32 / first eight nodes | 512 |
 | Standalone DCP8 | `serve_dcp8.sh` | 8 / first two nodes | 64 |
 
 The PD deployment has 16 attention-DP prefill workers with dense and routed-expert
@@ -22,14 +22,15 @@ it is not a separate prefill engine plus multiple decode engines.
 | Extra decode resident slots | 4 per attention-DP rank | Not a disaggregated decoder |
 | Decode graph sizes | 1–40 per attention-DP rank | 1–128, explicit capture cap 128 |
 | GPU memory utilization | P: 0.90; D: 0.945 | 0.90 |
-| Host cache | Shared L2: 16 providers, 5,451 decimal GB reported | Local L2: 170 GB/rank, 1,360 GB nominal total |
+| Host cache | Shared L2, 16 providers, 6,180 GB total | Local L2, 170 GB/rank, 1,360 GB nominal total |
+| Retraction snapshot reserve | 8 GB of host memory per decode GPU | N/A |
+| Throwaway top-k | CuTeDSL on eligible prefill batches | Disabled |
 
 DCP8 disables graph padding. Both use DSA with MXFP4 index keys and BF16 logits,
-BF16 KDA state, and K3.1 decode history capacity 16. Sampled DSpark is
-**5/1/6** (steps / top-k / verify width), with forced acceptance length **3.671**;
-requests use temperature 1.0, top-p 0.95 and top-k −1. Synthetic acceptance is
-for performance measurement. Servers choose random startup seeds; the client
-trace seed is fixed at 42.
+FP32 KDA state, and K3.1 decode history capacity 16. Sampled DSpark is
+**5/1/6** (steps / top-k / verify width), with forced acceptance length **3.671**
+for performance measurement. Requests use temperature 1.0, top-p 0.95 and
+top-k −1. Servers choose random startup seeds. The client trace seed stays at 42.
 
 PD startup runs the shared-L2 owner and gateway first, then the engines. Only
 after target/draft weights and decode graphs finish loading does the launcher
@@ -148,8 +149,19 @@ capacity. Interrupting the launcher stops only its own Slurm steps. Pyxis
 reuses a named container even if `CONTAINER_IMAGE` changes; use a new container
 name after rebuilding the image.
 
-PD provider byte budgets are in `serve_dwdp16_dep16.sh`; two providers per node
-use separate CPU/NIC pairs. The provider placement assumes 144 CPU cores and
+The PD launcher starts two shared L2 providers per node on separate CPU and
+NIC pairs. The owner uses `--headroom-lcm-blocks 0`. The head node also runs
+the gateway and client, so it contributes less host memory.
+
+| Node role | Nodes | GB per provider | Total GB |
+| --- | ---: | ---: | ---: |
+| Prefill head | 1 | 350 | 700 |
+| Other prefill | 3 | 415 | 2,490 |
+| Decode | 4 | 373.75 | 2,990 |
+
+These are decimal GB. Adjust `PROVIDER_BYTES` in `serve_dwdp16_dep16.sh` to
+fit the host memory available on each node. The launcher uses those same
+budgets to report `KV_OFFLOAD_DRAM_SIZE`. Placement assumes 144 CPU cores and
 four NICs per node. `DISAGGREGATION_IB_DEVICE` selects the P/D transfer NICs.
 
 From another shell in this directory, run the shared benchmark command:

@@ -23,10 +23,11 @@
 
 use std::sync::Arc;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     time::{Duration, Instant, SystemTime},
 };
 
+use bytes::Bytes;
 use ts_metrics::PdPhase;
 use ts_scheduler::{profile, ForwardBatchView, ForwardEvent, ForwardEventKind, SchedulerAbortView};
 
@@ -105,6 +106,8 @@ pub struct ForwardResult {
     /// bootstrap payload a completed prompt's remote decode carries; `None`
     /// on the other roles.
     pub next_input_ids: Option<Vec<Vec<i32>>>,
+    /// P role: final prefill row index to the encoded DFlash bootstrap state.
+    pub draft_bootstrap_rows: BTreeMap<usize, Bytes>,
     /// The data plane's serving-time kernel compilations and their seconds
     /// so far, when the engine exports metrics; this rank's own, so not
     /// shared across a pipeline.
@@ -174,6 +177,11 @@ impl ForwardResult {
         out.option(self.grammar_terminated_at.as_deref(), Writer::i32s);
         out.option(self.input_token_logprobs.as_deref(), Writer::f64s);
         out.option(self.request_ends.as_deref(), Writer::i32s);
+        out.count(self.draft_bootstrap_rows.len());
+        for (&row, state) in &self.draft_bootstrap_rows {
+            out.count(row);
+            out.bytes(state);
+        }
         out.finish()
     }
 
@@ -192,6 +200,9 @@ impl ForwardResult {
         let grammar_terminated_at = reader.option(Reader::i32s)?;
         let input_token_logprobs = reader.option(Reader::f64s)?;
         let request_ends = reader.option(Reader::i32s)?;
+        let draft_bootstrap_rows = (0..reader.count()?)
+            .map(|_| Some((reader.count()?, Bytes::copy_from_slice(reader.bytes()?))))
+            .collect::<Option<_>>()?;
         reader.finish(Self {
             output_tokens,
             output_lengths,
@@ -201,6 +212,7 @@ impl ForwardResult {
             nan_flags,
             request_ends,
             next_input_ids,
+            draft_bootstrap_rows,
             serving_compiles: None,
             grammar_terminated_at,
             input_token_logprobs,
@@ -1317,6 +1329,18 @@ impl OutputProcessor {
         state.check_finished(false);
     }
 
+    /// A terminal anchor needs no proposal. Preserve its finish reason and
+    /// any existing cancellation, even when Prefill sent no draft state.
+    pub(crate) fn reject_missing_draft(&mut self, rid: &str) {
+        if let Some(state) = self.states.get_mut(rid).filter(|state| !state.finished()) {
+            state.abort(
+                "first verify requires matching candidates and full FP32 q from remote prefill",
+                true,
+                None,
+            );
+        }
+    }
+
     /// D role: end a request that needs no decode step after its remote
     /// prefill: the prefill node's
     /// token already finished it, or it was aborted while the KV moved.
@@ -1871,7 +1895,11 @@ impl OutputProcessor {
             // sampled one is garbage.
             let mid_chunk = !is_decode
                 && batch.extend_prefix_lens[i] + batch.input_lengths[i] < batch.prefill_lengths[i];
-            let nan_flag = result.nan_flags.as_ref().is_some_and(|flags| flags[i] != 0);
+            let flags = result.nan_flags.as_ref().map_or(0, |flags| flags[i]);
+            let nan_flag = flags != 0;
+            // Bit 1 is set by the executor before verification. The device
+            // completes a padding step for this row to preserve batch shape.
+            let invalid_draft = is_decode && flags & 2 != 0;
             let request_end = result.request_ends.as_ref().map_or(0, |ends| ends[i]);
 
             let Some(state) = self.states.get_mut(rid) else {
@@ -1946,16 +1974,23 @@ impl OutputProcessor {
                     timings.record_decode_step(step, prefilling_others);
                 }
             }
-            if is_decode && self.spec_num_tokens.is_some() {
+            // The scheduler needs the padding step, but it verified no draft.
+            if is_decode && self.spec_num_tokens.is_some() && !invalid_draft {
                 committed.stats.spec_decode_slots += 1;
                 committed.stats.spec_accepted_tokens += output_length as i64 - 1;
+                state.spec_verify_ct += 1;
             }
 
             let nan_detected = nan_flag || state.numerical_error_detected;
             if nan_detected && !state.finished() {
-                committed.stats.nan_aborts += 1;
+                let message = if invalid_draft {
+                    "Request terminated: invalid or missing draft proposal during verification."
+                } else {
+                    committed.stats.nan_aborts += 1;
+                    NUMERICAL_ERROR
+                };
                 state.finished_reason = Some(FinishReason::Abort {
-                    message: NUMERICAL_ERROR.to_owned(),
+                    message: message.to_owned(),
                     err_type: AbortCode::NumericalError,
                     status_code: None,
                 });
@@ -1967,10 +2002,9 @@ impl OutputProcessor {
                 if let Some(probs) = model_cumulative_probs.as_mut() {
                     probs.truncate(1);
                 }
-                tracing::warn!(rid, "request terminated: NaN detected in logits");
+                tracing::warn!(rid, "{message}");
             }
             if is_decode && self.spec_num_tokens.is_some() {
-                state.spec_verify_ct += 1;
                 if let Some(limit) = self.physical_context_len {
                     let total =
                         state.prompt_len + state.output_ids.len() as i64 + output_length as i64;
@@ -1994,7 +2028,11 @@ impl OutputProcessor {
             let before = state.output_ids.len();
             // Prefill may sample a token even with no generation budget.
             // Keep it for scheduler feedback, but omit it from client output.
-            let output_ids = if state.max_new_tokens == 0 {
+            let output_ids = if invalid_draft {
+                // Keep scheduler progress, but never stream a dummy token or
+                // score it, advance the grammar, or publish its cache state.
+                &model_ids[..0]
+            } else if state.max_new_tokens == 0 {
                 state.check_finished(hostfunc);
                 &model_ids[..0]
             } else {
@@ -2620,6 +2658,7 @@ mod tests {
             // The device ends no request unless a test says so.
             request_ends: Some(vec![0; lengths.len()]),
             next_input_ids: None,
+            draft_bootstrap_rows: BTreeMap::new(),
             serving_compiles: None,
             grammar_terminated_at: None,
             input_token_logprobs: None,
@@ -4697,6 +4736,7 @@ mod tests {
             nan_flags: Some(vec![0, 1]),
             request_ends: Some(vec![REQUEST_ENDED, 0]),
             next_input_ids: Some(vec![vec![5, 6], vec![]]),
+            draft_bootstrap_rows: BTreeMap::from([(0, Bytes::from_static(&[0, 0, 0, 0, 63]))]),
             serving_compiles: None,
             grammar_terminated_at: Some(vec![-1, 0]),
             input_token_logprobs: Some(vec![-0.5, -2.0]),
@@ -5179,6 +5219,36 @@ mod tests {
         p.mark_abort("early", false);
         register(&mut p, "early", 2, 10, &[]);
         assert!(p.state("early").unwrap().to_abort);
+    }
+
+    #[test]
+    fn invalid_draft_drops_only_the_failed_verify_row() {
+        for flag in [2, 3] {
+            let mut p = processor(Some(3));
+            for rid in ["bad", "ok"] {
+                register(&mut p, rid, 2, 10, &[]);
+                p.commit(&batch(&[(rid, 2, 0, 2)], 1), None, &result(&[3], &[1]))
+                    .unwrap();
+            }
+            let mut step = result(&[4, 0, 0, 5, 6, 7], &[1, 3]);
+            step.nan_flags = Some(vec![flag, 0]);
+            step.output_logprobs = Some(vec![-0.5; 6]);
+            let c = p
+                .commit(&batch(&[("bad", 3, 0, 2), ("ok", 3, 0, 2)], 0), None, &step)
+                .unwrap();
+            assert_eq!(c.released, ["bad"]);
+            assert_eq!(c.outputs[0].finish_reason, Some("abort"));
+            assert!(c.outputs[0].output_ids.is_empty());
+            assert!(c.outputs[0].output_logprobs.is_empty());
+            assert_eq!(c.outputs[0].completion_tokens, 1);
+            assert_eq!(c.outputs[0].spec.map(|(count, _)| count), Some(0));
+            assert_eq!(c.stats.spec_decode_slots, 1);
+            assert_eq!(c.stats.spec_accepted_tokens, 2);
+            assert_eq!(c.outputs[1].output_ids, [5, 6, 7]);
+            assert_eq!(kinds(&c)[0].2, [4]);
+            assert_eq!(kinds(&c)[1].1, ForwardEventKind::Abort);
+            assert_eq!(p.state("ok").unwrap().spec_verify_ct, 1);
+        }
     }
 
     #[test]

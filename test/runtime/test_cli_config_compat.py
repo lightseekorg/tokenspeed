@@ -624,8 +624,12 @@ class TestCLIConfigCompat:
             ([], "requires --sampling-backend greedy"),
             *[
                 (["--sampling-backend", name], "requires --sampling-backend greedy")
-                for name in ("triton", "triton_full", "flashinfer", "flashinfer_full")
+                for name in ("triton", "triton_full", "flashinfer_full")
             ],
+            (
+                ["--sampling-backend", "flashinfer"],
+                "with sampled drafts requires a DSPARK, EAGLE3 or DFLASH chain",
+            ),
             (
                 ["--sampling-backend", "greedy", "--enable-output-logprobs"],
                 "does not support --enable-output-logprobs",
@@ -976,6 +980,7 @@ class TestCLIConfigCompat:
         for name, value in overrides.items():
             setattr(sa, name, value)
         sa.resolve_parallelism()
+        sa.resolve_kernel_backends()
         sa.resolve_speculative_decoding()
         return sa
 
