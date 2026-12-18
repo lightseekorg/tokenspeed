@@ -6,7 +6,7 @@ draft on a validated four-GPU configuration.
 ## Before you begin
 
 - Install a TokenSpeed version with Inkling 2 support. For instructions, see
-  [Getting started](../guides/getting-started.md).
+  [Get started with TokenSpeed](../guides/getting-started.md).
 - Get access to the Thinking Machines checkpoint for your model, and use one
   of its validated hardware configurations:
 

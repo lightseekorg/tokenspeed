@@ -13,7 +13,9 @@ import {
 
 // `models` limits the builder to the recipes of one page, in the given order.
 // Without it, the builder offers every recipe and links to its page.
-const props = defineProps<{ models?: string[] }>();
+// `defaultModel` selects a recipe when the URL names none; without it, the
+// first one shown.
+const props = defineProps<{ models?: string[]; defaultModel?: string }>();
 
 // Alphabetical, ignoring case and comparing numbers by value (20b before 120b).
 const byName = (a: string, b: string) =>
@@ -27,6 +29,10 @@ const shown: Recipe[] = props.models
       .filter((r) => !r.pageOnly)
       .sort((a, b) => byName(a.family, b.family) || byName(a.name, b.name));
 
+const initial = props.defaultModel
+  ? shown.find((recipe) => recipe.id === props.defaultModel)!
+  : shown[0];
+
 const families = [...new Set(shown.map((recipe) => recipe.family))].map((family) => ({
   family,
   recipes: shown.filter((recipe) => recipe.family === family)
@@ -37,14 +43,14 @@ const variantsOn = (r: Recipe, platform: Platform) =>
 const firstPlatform = (r: Recipe) => platforms.find((p) => variantsOn(r, p.id).length)!.id;
 
 const state = reactive({
-  recipe: shown[0].id,
-  platform: firstPlatform(shown[0]) as Platform,
-  variant: variantsOn(shown[0], firstPlatform(shown[0]))[0].id,
+  recipe: initial.id,
+  platform: firstPlatform(initial) as Platform,
+  variant: variantsOn(initial, firstPlatform(initial))[0].id,
   values: {} as Record<string, string>,
   nodeRank: 0
 });
 
-const recipe = computed<Recipe>(() => shown.find((r) => r.id === state.recipe) ?? shown[0]);
+const recipe = computed<Recipe>(() => shown.find((r) => r.id === state.recipe) ?? initial);
 const configs = computed<Variant[]>(() => variantsOn(recipe.value, state.platform));
 const variant = computed<Variant>(
   () => configs.value.find((v) => v.id === state.variant) ?? configs.value[0]
@@ -200,7 +206,7 @@ const ready = ref(false);
 // parameter per option, and node.
 onMounted(() => {
   const params = new URLSearchParams(window.location.search);
-  const r = shown.find((x) => x.id === params.get("model")) ?? shown[0];
+  const r = shown.find((x) => x.id === params.get("model")) ?? initial;
   const hw = platforms.find((p) => p.id === params.get("hw") && variantsOn(r, p.id).length);
   if (!params.has("model") && !hw) {
     ready.value = true;
