@@ -18,6 +18,8 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
+import logging
+
 import torch
 
 from tokenspeed.runtime.distributed.process_group_manager import (
@@ -25,6 +27,8 @@ from tokenspeed.runtime.distributed.process_group_manager import (
 )
 from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
 from tokenspeed.runtime.utils import get_available_gpu_memory
+
+logger = logging.getLogger(__name__)
 
 # --- Page-based memory profiling ---
 
@@ -34,15 +38,16 @@ def profile_available_cache_memory_bytes(
     gpu_id: int,
     tp_size: int,
     gpu_memory_utilization: float,
-    total_gpu_memory: int,
+    gpu_memory_reserve_gib: float,
+    total_gpu_memory: float,
     post_profile_bytes: int,
     world_group=None,
 ) -> int:
     """The cache budget before any CUDA-graph reserve, the same on every rank.
 
-    Free memory less the utilization headroom and ``post_profile_bytes``, what
-    the node allocates after the cache is sized (the EPD receive pool); each rank
-    leaves its own out before the cross-rank minimum.
+    Each rank leaves out its own EPD receive pool before the cross-rank
+    minimum. The utilization headroom uses the minimum free GiB at distributed
+    initialization. The fixed reserve covers growth after profiling.
     """
     cpu_group = (
         pg_manager.get_process_group("gloo", world_group)
@@ -58,10 +63,22 @@ def profile_available_cache_memory_bytes(
             tensor, op=torch.distributed.ReduceOp.MIN, group=cpu_group
         )
         available_gpu_memory = tensor.item()
-    cache_memory = available_gpu_memory - total_gpu_memory * (
-        1 - gpu_memory_utilization
-    )
-    return int(cache_memory * (1 << 30))
+    headroom_gib = total_gpu_memory * (1 - gpu_memory_utilization)
+    cache_gib = available_gpu_memory - headroom_gib - gpu_memory_reserve_gib
+    if gpu_memory_reserve_gib:
+        if cache_gib <= 0:
+            raise ValueError(
+                f"no cache budget left: {available_gpu_memory:.2f} GiB available, "
+                f"{headroom_gib:.2f} GiB utilization headroom and "
+                f"{gpu_memory_reserve_gib:g} GiB requested by --gpu-memory-reserve-gib"
+            )
+        logger.info(
+            f"GPU memory budget: {total_gpu_memory:.2f} GiB free at initialization, "
+            f"{headroom_gib:.2f} GiB utilization headroom, "
+            f"{gpu_memory_reserve_gib:g} GiB extra reserve, "
+            f"{cache_gib:.2f} GiB left before graph reserve"
+        )
+    return int(cache_gib * (1 << 30))
 
 
 def reserve_cache_budget(profiled_cache_bytes: int, graph_reserve_bytes: int) -> int:
