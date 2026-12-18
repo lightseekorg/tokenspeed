@@ -93,10 +93,12 @@ the normalized activation and group-32 UE8M0 scales from the norm kernel.
 
 `gated_residual_finalize_combine_norm` injects a MoE block's output into the
 hyper-connection streams and normalizes them for the next mixer, taking the
-block output in its deferred form: the routed experts' per-route BF16 rows
-(token order, or a row map) with their FP32 weights, plus the shared expert's
-output and its sigmoid gate (`moe_finalize_gate_add`'s operands). The result
-is bitwise `moe_finalize_gate_add` followed by `gated_residual_combine_norm`.
+block output in its deferred form: a `DeferredMoEOutput`
+(`ops/activation/deferred_moe.py`) with the routed experts' per-route BF16
+rows (token order, or a row map) and their FP32 weights, plus the shared
+expert's output and its sigmoid gate. `moe_finalize_gate_add` takes the same
+type. The result is bitwise `moe_finalize_gate_add` followed by
+`gated_residual_combine_norm`.
 
 `triton_hyperconnection_finalize_combine_norm` (gfx950) does both in one
 launch: each program finalizes its token's output row with the finalize

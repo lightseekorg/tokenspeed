@@ -26,6 +26,7 @@ from __future__ import annotations
 import pytest
 import torch
 from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel.ops.activation.deferred_moe import DeferredMoEOutput
 from tokenspeed_kernel.ops.activation.triton import (
     add3,
     attnres_combine,
@@ -196,7 +197,7 @@ def test_moe_finalize_gate_add_waits_for_published_inputs():
     gate_weight = torch.randn(hidden_dim, device="cuda", dtype=torch.bfloat16) * 0.02
     shared = torch.randn_like(hidden)
     serial = moe_finalize_gate_add(
-        gemm2_out, permuted, weights, hidden, gate_weight, shared
+        DeferredMoEOutput(gemm2_out, permuted, weights, hidden, gate_weight, shared)
     )
     target_gemm2, target_weights, target_hidden, target_gate, target_shared = (
         _unpublished(gemm2_out, weights, hidden, gate_weight, shared)
@@ -217,12 +218,14 @@ def test_moe_finalize_gate_add_waits_for_published_inputs():
     )
     pdl_enabled(overwrite=True)
     pdl = moe_finalize_gate_add(
-        target_gemm2,
-        target_permuted,
-        target_weights,
-        target_hidden,
-        target_gate,
-        target_shared,
+        DeferredMoEOutput(
+            target_gemm2,
+            target_permuted,
+            target_weights,
+            target_hidden,
+            target_gate,
+            target_shared,
+        )
     )
     assert torch.equal(pdl, serial)
 

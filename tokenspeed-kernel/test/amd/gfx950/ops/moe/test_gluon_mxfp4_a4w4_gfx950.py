@@ -29,6 +29,7 @@ from tokenspeed_kernel.numerics.torch.quantization import (
     dequantize_mxfp4,
     fake_quantize_mxfp4_even,
 )
+from tokenspeed_kernel.ops.activation.deferred_moe import DeferredMoEOutput
 from tokenspeed_kernel.ops.activation.triton import (
     fused_gate_sigmoid_mul_add,
     moe_finalize_add_shared,
@@ -692,7 +693,14 @@ def test_deferred_routes_finalize_like_the_kernel(m: int) -> None:
         rtol=0,
     )
     actual = moe_finalize_gate_add(
-        route_out, None, route_weights, x, gate_weight, shared
+        DeferredMoEOutput(
+            route_outputs=route_out,
+            route_rows=None,
+            route_weights=route_weights,
+            moe_input=x,
+            shared_gate_weight=gate_weight,
+            shared_output=shared,
+        )
     )
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 

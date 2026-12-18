@@ -23,6 +23,7 @@ from __future__ import annotations
 import math
 
 import torch as _torch
+from tokenspeed_kernel.ops.activation.deferred_moe import DeferredMoEOutput
 from tokenspeed_kernel.ops.activation.triton import moe_finalize_gate_add
 from tokenspeed_kernel.ops.layernorm import gated_residual_combine_norm
 from tokenspeed_kernel.ops.quantization import quantize_fp8
@@ -696,12 +697,7 @@ def gated_residual_combine(
 
 
 def gated_residual_finalize_combine_norm(
-    route_outputs: _torch.Tensor,
-    route_rows: _torch.Tensor | None,
-    route_weights: _torch.Tensor,
-    moe_input: _torch.Tensor,
-    shared_gate_weight: _torch.Tensor,
-    shared_output: _torch.Tensor,
+    moe_output: DeferredMoEOutput,
     residual: _torch.Tensor,
     inject_logits: _torch.Tensor,
     norm_weight: _torch.Tensor,
@@ -717,16 +713,8 @@ def gated_residual_finalize_combine_norm(
     does both in one launch; other shapes and platforms run the two.
 
     Args:
-        route_outputs: BF16 ``[routes, >= hidden_size]`` per-route expert
-            outputs from a ``do_finalize=False`` MoE call.
-        route_rows: INT32 ``[tokens * top_k]`` map from ``token * top_k +
-            slot`` to a ``route_outputs`` row (-1: none), or None when that
-            row holds the route and every row is defined.
-        route_weights: FP32 or BF16 ``[tokens, top_k]`` route weights.
-        moe_input: BF16 ``[tokens, hidden_size]`` MoE input, the shared-expert
-            gate's input.
-        shared_gate_weight: BF16 ``[hidden_size]`` shared-expert gate weight.
-        shared_output: BF16 ``[tokens, hidden_size]`` shared-expert output.
+        moe_output: The deferred MoE block output, ``hidden_size`` wide.
+            ``DeferredMoEOutput`` gives the shape and dtype of each operand.
         residual: BF16 ``[tokens, hc_count * hidden_size]`` residual streams.
         inject_logits: BF16 ``[tokens, hc_count]`` injection logits; the
             multiplier is ``2 * sigmoid(logit)``.
@@ -740,6 +728,12 @@ def gated_residual_finalize_combine_norm(
         The updated residual streams and their normalization, both shaped
         like ``residual``.
     """
+    route_outputs = moe_output.route_outputs
+    route_rows = moe_output.route_rows
+    route_weights = moe_output.route_weights
+    moe_input = moe_output.moe_input
+    shared_gate_weight = moe_output.shared_gate_weight
+    shared_output = moe_output.shared_output
     rows = int(moe_input.shape[0])
     wide = hc_count * hidden_size
     if (
@@ -787,14 +781,7 @@ def gated_residual_finalize_combine_norm(
     except NoKernelFoundError:
         kernel = None
     if kernel is None or rows == 0:
-        block_output = moe_finalize_gate_add(
-            route_outputs,
-            route_rows,
-            route_weights,
-            moe_input,
-            shared_gate_weight,
-            shared_output,
-        )
+        block_output = moe_finalize_gate_add(moe_output)
         return gated_residual_combine_norm(
             block_output,
             residual,
@@ -824,12 +811,16 @@ def gated_residual_finalize_combine_norm(
         # Row-major operands, as the separate kernels make them (no-ops for
         # the runtime's contiguous tensors).
         return kernel(
-            route_outputs,
-            None if route_rows is None else route_rows.reshape(-1).contiguous(),
-            route_weights.contiguous(),
-            moe_input.contiguous(),
-            shared_gate_weight.contiguous(),
-            shared_output.contiguous(),
+            DeferredMoEOutput(
+                route_outputs=route_outputs,
+                route_rows=(
+                    None if route_rows is None else route_rows.reshape(-1).contiguous()
+                ),
+                route_weights=route_weights.contiguous(),
+                moe_input=moe_input.contiguous(),
+                shared_gate_weight=shared_gate_weight.contiguous(),
+                shared_output=shared_output.contiguous(),
+            ),
             residual.contiguous(),
             inject_logits.contiguous(),
             norm_weight.contiguous(),
@@ -1720,7 +1711,7 @@ import tokenspeed_kernel.ops.residual.deep_gemm  # noqa: E402,F401
 import tokenspeed_kernel.ops.residual.gluon  # noqa: E402,F401
 import tokenspeed_kernel.ops.residual.torch  # noqa: E402,F401
 import tokenspeed_kernel.ops.residual.triton  # noqa: E402,F401
-from tokenspeed_kernel.ops.residual.cute_fused import (  # noqa: E402
+from tokenspeed_kernel.ops.residual.workspace import (  # noqa: E402
     set_gated_residual_workspace_region,
 )
 from tokenspeed_kernel.ops.residual.gated_boundary import (  # noqa: E402

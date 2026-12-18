@@ -30,6 +30,7 @@ import torch
 from tokenspeed_kernel._triton import libdevice, tl, triton
 from tokenspeed_kernel.ops._triton_l2 import prefetch_l2
 from tokenspeed_kernel.ops._triton_ptx import mul_rn_f32
+from tokenspeed_kernel.ops.activation.deferred_moe import DeferredMoEOutput
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
 from tokenspeed_kernel.warmup import kernel_launcher, register_triton_warmup
 
@@ -333,51 +334,45 @@ def _sm_count(device_index: int) -> int:
     return torch.cuda.get_device_properties(device_index).multi_processor_count
 
 
-def moe_finalize_gate_add(
-    gemm2_out: torch.Tensor,
-    expanded_idx_to_permuted_idx: torch.Tensor | None,
-    expert_weights: torch.Tensor,
-    hidden_states: torch.Tensor,
-    gate_weight: torch.Tensor,
-    shared_output: torch.Tensor,
-) -> torch.Tensor:
+def moe_finalize_gate_add(moe_output: DeferredMoEOutput) -> torch.Tensor:
     """MoE finalize fused with ``fused_gate_sigmoid_mul_add``.
 
-    ``out[t] = bf16(bf16(sum_k w[t, k] * gemm2_out[perm[t, k]]) +
-    sigmoid(hidden_states[t] . gate_weight) * shared_output[t])``, bitwise equal
-    to the TRT-LLM finalize followed by ``fused_gate_sigmoid_mul_add``.
+    ``out[t] = bf16(bf16(sum_k route_weights[t, k] *
+    route_outputs[route_rows[t * top_k + k]]) + sigmoid(moe_input[t] .
+    shared_gate_weight) * shared_output[t])``, bitwise equal to the TRT-LLM
+    finalize followed by ``fused_gate_sigmoid_mul_add``.
 
     Args:
-        gemm2_out: ``[permuted_rows, hidden_padded]`` bf16 expert outputs from a
-            ``do_finalize=False`` MoE call.
-        expanded_idx_to_permuted_idx: ``[tokens * top_k]`` int32 row map (-1: not
-            local), or None when row ``token * top_k + k`` holds route ``k`` of
-            ``token`` and every row is defined (``MoELayer``'s token-order
-            deferred output).
-        expert_weights: ``[tokens, top_k]`` routing weights.
-        hidden_states: ``[tokens, hidden]`` MoE input (the gate's input).
-        gate_weight: ``[hidden]`` shared-expert gate weight.
-        shared_output: ``[tokens, hidden]`` shared-expert output.
+        moe_output: The deferred MoE block output. ``DeferredMoEOutput``
+            gives the shape and dtype of each operand.
 
     Returns:
         A new ``[tokens, hidden]`` bf16 tensor.
     """
-    if hidden_states.ndim != 2 or not hidden_states.is_contiguous():
-        raise ValueError("hidden_states must be a contiguous 2D tensor")
-    num_tokens, hidden_dim = hidden_states.shape
-    if hidden_states.dtype != torch.bfloat16 or gemm2_out.dtype != torch.bfloat16:
+    moe_input = moe_output.moe_input
+    shared_gate_weight = moe_output.shared_gate_weight
+    if moe_input.ndim != 2 or not moe_input.is_contiguous():
+        raise ValueError("moe_input must be a contiguous 2D tensor")
+    num_tokens, hidden_dim = moe_input.shape
+    if (
+        moe_input.dtype != torch.bfloat16
+        or moe_output.route_outputs.dtype != torch.bfloat16
+    ):
         raise ValueError("moe_finalize_gate_add expects bf16 activations")
-    if gate_weight.shape != (hidden_dim,) or not gate_weight.is_contiguous():
-        raise ValueError("gate_weight must be a contiguous [hidden] vector")
+    if (
+        shared_gate_weight.shape != (hidden_dim,)
+        or not shared_gate_weight.is_contiguous()
+    ):
+        raise ValueError("shared_gate_weight must be a contiguous [hidden] vector")
     return _moe_finalize(
-        gemm2_out,
-        expanded_idx_to_permuted_idx,
-        expert_weights,
+        moe_output.route_outputs,
+        moe_output.route_rows,
+        moe_output.route_weights,
         num_tokens,
         hidden_dim,
-        shared_output,
-        hidden_states=hidden_states,
-        gate_weight=gate_weight,
+        moe_output.shared_output,
+        hidden_states=moe_input,
+        gate_weight=shared_gate_weight,
     )
 
 

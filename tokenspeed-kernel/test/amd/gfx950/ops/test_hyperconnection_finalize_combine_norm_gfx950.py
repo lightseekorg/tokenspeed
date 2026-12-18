@@ -27,6 +27,9 @@ from utils import assert_warmup_covers, is_cdna4
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
+from tokenspeed_kernel.ops.activation.deferred_moe import (  # noqa: E402
+    DeferredMoEOutput,
+)
 from tokenspeed_kernel.ops.activation.triton import (  # noqa: E402
     moe_finalize_gate_add,
 )
@@ -34,7 +37,7 @@ from tokenspeed_kernel.ops.layernorm import gated_residual_combine_norm  # noqa:
 from tokenspeed_kernel.ops.residual import (  # noqa: E402
     gated_residual_finalize_combine_norm,
 )
-from tokenspeed_kernel.ops.residual.gluon import (  # noqa: E402
+from tokenspeed_kernel.ops.residual.triton import (  # noqa: E402
     _hyperconnection_finalize_combine_norm_kernel,
 )
 from tokenspeed_kernel.ops.tuning import kernel_warmup  # noqa: E402
@@ -85,12 +88,14 @@ def _inputs(
     )
 
 
+def _split(args):
+    """The deferred MoE output and the residual operands of ``_inputs``."""
+    return DeferredMoEOutput(*args[:6]), *args[6:]
+
+
 def _unfused(args, hidden):
-    route_outputs, route_rows, weights, moe_input, gate_w, shared = args[:6]
-    residual, inject, norm_weight = args[6:]
-    block = moe_finalize_gate_add(
-        route_outputs, route_rows, weights, moe_input, gate_w, shared
-    )
+    moe_output, residual, inject, norm_weight = _split(args)
+    block = moe_finalize_gate_add(moe_output)
     return gated_residual_combine_norm(
         block,
         residual,
@@ -104,7 +109,7 @@ def _unfused(args, hidden):
 
 
 def _fused(args, hidden):
-    return gated_residual_finalize_combine_norm(*args, HC_COUNT, hidden, EPS)
+    return gated_residual_finalize_combine_norm(*_split(args), HC_COUNT, hidden, EPS)
 
 
 @pytest.mark.parametrize("rows", ROWS)
