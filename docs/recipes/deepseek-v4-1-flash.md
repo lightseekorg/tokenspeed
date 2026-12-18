@@ -1,11 +1,11 @@
-# DeepSeek V4.1-Flash
+# DeepSeek-V4.1-Flash
 
-Serve DeepSeek V4.1-Flash with TokenSpeed, then tune the MoE, speculative
+Serve DeepSeek-V4.1-Flash with TokenSpeed, then tune the MoE, speculative
 decoding, and Engram table configuration for your deployment.
 
 ## Prerequisites
 
-- Install a TokenSpeed build with DeepSeek V4.1 (`deepseek_v41`) support and
+- Install a TokenSpeed build with DeepSeek-V4.1 (`deepseek_v41`) support and
   get access to the `deepseek-ai/DeepSeek-V4.1-Flash-1214` checkpoint.
 - Provide eight GPUs of one supported platform for the baseline
   `--tensor-parallel-size 8` command, or adjust the parallel layout for your
@@ -38,7 +38,7 @@ draft-model proposals are unchanged. To allow these tokens, turn on
 
 ## Understand FlatKV attention and prefix replay
 
-DeepSeek V4.1 (`deepseek_v41`) runs on its own FlatKV attention backend with a
+DeepSeek-V4.1 (`deepseek_v41`) runs on its own FlatKV attention backend with a
 four-group KV cache: the global KV chains, the SWA rows, and the compressor
 tails. The recipe declares the last two **replayable**: they never enter the
 prefix cache, and a prefix hit re-feeds the cached prefix's last 128 tokens so
@@ -98,7 +98,7 @@ The measurements have the following operational consequences:
   similar check before relying on it.
 
 `--moe-backend marlin` keeps the previous kernel and stays required for DeepEP
-all-to-all layouts and for Kimi-K3's SiTU experts, which the CUTLASS epilogue
+all-to-all layouts and for Kimi K3's SiTU experts, which the CUTLASS epilogue
 does not implement.
 
 ## Optional: Enable same-checkpoint DSpark decoding

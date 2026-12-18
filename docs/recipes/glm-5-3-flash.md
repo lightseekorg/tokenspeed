@@ -1,4 +1,4 @@
-# GLM 5.3 Flash
+# GLM-5.3-Flash
 
 Serve GLM-5.3-Flash on NVIDIA or AMD GPUs. TokenSpeed automatically configures
 the GLM-5.3-Flash Kimi Delta Attention (KDA) and DeepSeek Sparse Attention

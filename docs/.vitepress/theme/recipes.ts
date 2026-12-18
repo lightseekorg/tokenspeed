@@ -716,7 +716,7 @@ export const recipes: Recipe[] = [
   {
     id: "deepseek-v4-1-flash",
     family: "DeepSeek",
-    name: "DeepSeek V4.1-Flash",
+    name: "DeepSeek-V4.1-Flash",
     page: "deepseek-v4-1-flash",
     variants: [
       {
@@ -764,7 +764,7 @@ export const recipes: Recipe[] = [
   {
     id: "glm-5-3",
     family: "GLM",
-    name: "GLM 5.3",
+    name: "GLM-5.3",
     page: "glm-5-3",
     variants: [
       {
@@ -822,7 +822,7 @@ export const recipes: Recipe[] = [
   {
     id: "glm-5-3-flash",
     family: "GLM",
-    name: "GLM 5.3 Flash",
+    name: "GLM-5.3-Flash",
     page: "glm-5-3-flash",
     variants: [
       {
@@ -853,7 +853,7 @@ export const recipes: Recipe[] = [
   {
     id: "kimi-k2",
     family: "Kimi",
-    name: "Kimi K2.5 / K2.6 / K2.7",
+    name: "Kimi K2.5 / K2.6 / K2.7 Code",
     page: "kimi-k2-5-k2-6",
     variants: [
       {
@@ -887,7 +887,7 @@ export const recipes: Recipe[] = [
             choices: [
               { id: "k2-5", label: "Kimi K2.5", model: "nvidia/Kimi-K2.5-NVFP4" },
               { id: "k2-6", label: "Kimi K2.6", model: "nvidia/Kimi-K2.6-NVFP4" },
-              { id: "k2-7", label: "Kimi K2.7" }
+              { id: "k2-7", label: "Kimi K2.7 Code" }
             ]
           },
           {
@@ -1132,7 +1132,7 @@ export const recipes: Recipe[] = [
   {
     id: "minimax-m3",
     family: "MiniMax",
-    name: "MiniMax M3",
+    name: "MiniMax-M3",
     page: "minimax-m3",
     variants: [
       {
@@ -1191,7 +1191,7 @@ export const recipes: Recipe[] = [
   {
     id: "minimax-m3-1",
     family: "MiniMax",
-    name: "MiniMax M3.1",
+    name: "MiniMax-M3.1-Flash",
     page: "minimax-m3-1",
     variants: [
       {
@@ -1476,7 +1476,7 @@ export const recipes: Recipe[] = [
   {
     id: "qwen3-8-flash-next",
     family: "Qwen",
-    name: "Qwen3.8 Flash Next",
+    name: "Qwen3.8-Flash-Next",
     page: "qwen3-8-flash-next",
     variants: [
       {
@@ -1689,7 +1689,7 @@ export const recipes: Recipe[] = [
   {
     id: "qwen3-30b-a3b",
     family: "Qwen",
-    name: "Qwen3 30B-A3B",
+    name: "Qwen3-30B-A3B",
     page: "qwen3",
     variants: [
       {
@@ -1715,8 +1715,8 @@ export const recipes: Recipe[] = [
   },
   {
     id: "gpt-oss-120b",
-    family: "GPT-OSS",
-    name: "GPT-OSS 120B",
+    family: "gpt-oss",
+    name: "gpt-oss-120b",
     page: "gpt-oss",
     variants: [
       {
@@ -1765,8 +1765,8 @@ export const recipes: Recipe[] = [
   },
   {
     id: "gpt-oss-20b",
-    family: "GPT-OSS",
-    name: "GPT-OSS 20B",
+    family: "gpt-oss",
+    name: "gpt-oss-20b",
     page: "gpt-oss",
     variants: [
       {
@@ -1934,7 +1934,7 @@ export const recipes: Recipe[] = [
   {
     id: "nemotron-3-super",
     family: "Nemotron",
-    name: "Nemotron-3 Super",
+    name: "Nemotron 3 Super",
     page: "nemotron-3-super",
     variants: [
       {

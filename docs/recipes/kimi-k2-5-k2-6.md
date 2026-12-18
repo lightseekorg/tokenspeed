@@ -1,6 +1,6 @@
-# Kimi K2.5 / K2.6 / K2.7
+# Kimi K2.5 / K2.6 / K2.7 Code
 
-Use this recipe to serve Kimi K2.5, K2.6, or K2.7 with remote code, long
+Use this recipe to serve Kimi K2.5, K2.6, or K2.7 Code with remote code, long
 context, reasoning and tool parsers, and explicit MLA and MoE backends. The
 three checkpoints share one launch configuration; only the checkpoint ID
 differs. You can also add a compatible DFlash draft.

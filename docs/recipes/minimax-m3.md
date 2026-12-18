@@ -1,9 +1,9 @@
-# MiniMax M3
+# MiniMax-M3
 
 Serve `nvidia/MiniMax-M3-NVFP4` with an EAGLE3 or DSpark draft on four NVIDIA
 GPUs.
 
-MiniMax M3 uses 128-token MiniMax Sparse Attention (MSA) blocks. TokenSpeed
+MiniMax-M3 uses 128-token MiniMax Sparse Attention (MSA) blocks. TokenSpeed
 configures its dense and sparse attention layers automatically. Select the dense
 backend with `--attention-backend` and run with `--disable-kvstore`.
 

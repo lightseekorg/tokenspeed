@@ -1,4 +1,4 @@
-# MiniMax M3.1 {#minimax-m3-1}
+# MiniMax-M3.1-Flash {#minimax-m3-1}
 
 Serve `MiniMaxAI/MiniMax-M3.1-Flash` with TokenSpeed and its bundled DSpark
 draft for speculative decoding.

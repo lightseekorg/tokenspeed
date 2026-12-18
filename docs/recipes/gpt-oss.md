@@ -1,9 +1,9 @@
 <a id="gpt-oss-20b-120b"></a>
-# GPT-OSS 20B / 120B
+# gpt-oss-20b / gpt-oss-120b
 
-Serve GPT-OSS 20B with one GPU or GPT-OSS 120B with tensor parallelism. For
-larger GPT-OSS deployments, tune tensor parallelism, the scheduler token
-budget, and the KV cache dtype. On AMD CDNA4, GPT-OSS 120B with MXFP4 weights
+Serve gpt-oss-20b with one GPU or gpt-oss-120b with tensor parallelism. For
+larger gpt-oss deployments, tune tensor parallelism, the scheduler token
+budget, and the KV cache dtype. On AMD CDNA4, gpt-oss-120b with MXFP4 weights
 also supports Gluon Petit MegaMoE.
 
 ## Prerequisites
@@ -25,7 +25,7 @@ Select the model and your hardware.
 <a id="gluon-petit-megamoe-on-amd-cdna4"></a>
 ## Optional: Use Gluon Petit MegaMoE on AMD CDNA4
 
-Use this configuration for GPT-OSS 120B with MXFP4 weights on one node with
+Use this configuration for gpt-oss-120b with MXFP4 weights on one node with
 eight gfx950 GPUs. It sets tensor parallelism to 1, data parallelism to 8, and
 expert parallelism to 8, and selects Gluon Petit for both the
 mixture-of-experts and all-to-all backends.

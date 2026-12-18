@@ -1,4 +1,4 @@
-# GLM 5.3
+# GLM-5.3
 
 Serve GLM-5.3 with multi-token prediction (MTP) on NVIDIA or AMD GPUs.
 GLM-5.3 follows the GLM-5.2 DeepSeek Sparse Attention serving path. Its base

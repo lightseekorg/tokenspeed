@@ -1,5 +1,5 @@
 <a id="nemotron-3-super"></a>
-# Nemotron-3 Super
+# Nemotron 3 Super
 
 Use this recipe to serve `nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4`
 with TokenSpeed and optionally enable multi-token prediction (MTP) speculative

@@ -46,7 +46,7 @@ the checkpoint:
 
 1. Quantize the routed and shared experts to MXFP4 with AMD Quark, using the
    same quantization layout as the
-   [Qwen3.8 Flash Next AMD Quark MXFP4 checkpoint](https://huggingface.co/amd/Qwen3.8-Flash-Next-Quark-MXFP4).
+   [Qwen3.8-Flash-Next AMD Quark MXFP4 checkpoint](https://huggingface.co/amd/Qwen3.8-Flash-Next-Quark-MXFP4).
    Keep the rest of the checkpoint, including the MTP layer, in BF16.
 2. In the launch command, replace `/path/to/Qwen4-35B-A3B-Quark-MXFP4` with the
    directory containing the AMD Quark MXFP4 checkpoint.
