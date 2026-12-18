@@ -36,7 +36,7 @@ inline SchedulerConfig WithHostPackingFromDevice(SchedulerConfig config) {
     config.host_group_packing.clear();
     if (config.HasHostCache() || config.HasSnapshotPool()) {
         for (const CacheGroupConfig& group : config.cache_groups) {
-            config.host_group_packing.push_back(group.cache_blocks_per_lcm_block);
+            config.host_group_packing.push_back(group.l1_mapped_host_pool ? 0 : group.cache_blocks_per_lcm_block);
         }
     }
     return config;

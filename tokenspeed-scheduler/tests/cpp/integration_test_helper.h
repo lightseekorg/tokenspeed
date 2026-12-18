@@ -275,31 +275,31 @@ protected:
         }
     }
 
-    static const SnapshotStoreBatch* FindSnapshotStore(const ExecutionPlan& plan) {
-        for (const auto& op : plan.Operations()) {
-            if (const auto* cache_op = std::get_if<CacheOperation>(&op)) {
-                if (const auto* store = std::get_if<SnapshotStoreBatch>(cache_op)) {
-                    return store;
-                }
-            }
-        }
-        return nullptr;
-    }
-
-    static const SnapshotRestoreBatch* FindRestore(const ExecutionPlan& plan) {
-        for (const auto& op : plan.Operations()) {
-            if (const auto* cache_op = std::get_if<CacheOperation>(&op)) {
-                if (const auto* restore = std::get_if<SnapshotRestoreBatch>(cache_op)) {
-                    return restore;
-                }
-            }
-        }
-        return nullptr;
-    }
-
     SchedulerConfig config_{};
     std::unique_ptr<Scheduler> scheduler_;
 };
+
+inline const SnapshotStoreBatch* FindSnapshotStore(const ExecutionPlan& plan) {
+    for (const auto& op : plan.Operations()) {
+        if (const auto* cache_op = std::get_if<CacheOperation>(&op)) {
+            if (const auto* store = std::get_if<SnapshotStoreBatch>(cache_op)) {
+                return store;
+            }
+        }
+    }
+    return nullptr;
+}
+
+inline const SnapshotRestoreBatch* FindRestore(const ExecutionPlan& plan) {
+    for (const auto& op : plan.Operations()) {
+        if (const auto* cache_op = std::get_if<CacheOperation>(&op)) {
+            if (const auto* restore = std::get_if<SnapshotRestoreBatch>(cache_op)) {
+                return restore;
+            }
+        }
+    }
+    return nullptr;
+}
 
 // Returns the first ForwardBatch in `plan`, or nullptr if none.
 inline const ForwardBatch* FindForwardBatch(const ExecutionPlan& plan) {

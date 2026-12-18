@@ -3151,12 +3151,12 @@ preserving authoritative history. PD transfer completion precedes seeding.
 Here residency means the hot-cache contents managed by the arena's offload
 engine; the router adapter holds the compute mappings for accessing them.
 
-Offloading disables the snapshot pool and uses the scheduler's existing
-capacity-abort path. The request's logical history blocks and slot are
-released, and the client receives a `CapacityAbort` finish. The fixed hot
-partition is reused only after the new owner's PD initialization invalidates
-its metadata. No snapshot store, restore, recovery prefill, or extend staging
-is used by offloaded arenas.
+Coupled offloading disables the snapshot pool and uses the scheduler's
+capacity-abort path. With independent Host groups, snapshot retraction can
+preserve Host pages in place and transfer only GPU-resident groups and slot
+state. See [KV offloading](../configuration/kv-offloading.md#retraction-capacity-aborts-and-client-retries)
+for pool requirements and abort behavior. Reusing a fixed hot partition
+requires invalidating its metadata before the new owner's first access.
 
 ## DeepSeek V4.1 context parallelism
 

@@ -495,6 +495,12 @@ private:
         // the blocker itself, the next of these, if any, is who its pages
         // serve first (maybeRetractForCapacity lists the rest).
         std::vector<BlockedRequest> capacity_blocked;
+        // Set by scheduleReadmission when a landed Retracted request failed
+        // scheduleRestore on an L1-mapped Host pool shortfall. Sticky across
+        // attempts in the round so maybeRecoverReadmissionHostShortfall can
+        // abort the lowest-priority in-place Host holder if the round is
+        // otherwise completely idle.
+        bool readmission_l1_mapped_host_blocked{false};
         // Set by a local prefill admission whose chunk the yield
         // (prefill_chunk_yield_tokens) cut shorter than the budget allowed;
         // the phases clear it before each attempt.
@@ -848,6 +854,9 @@ private:
         // a readmission's restore: cache ops riding beside the batch.
         std::vector<SnapshotStoreOperation> snapshot_stores;
         std::vector<SnapshotRestoreOperation> snapshot_restores;
+        // Rank once per plan. Idle recovery continues where the bounded scan
+        // stopped and retries surviving requests in the same order after an abort.
+        std::vector<Request*> readmissions;
         // A round schedules each request at most once, whatever states it
         // moves through while the phases run (a prompt completed by the
         // prefill phase is PrefillDone by the time the decode phase walks
@@ -963,6 +972,10 @@ private:
     // newcomer cannot take the pages it is waiting for.
     bool scheduleReadmission(AdmissionFeedback& feedback, PlanBuild& build, std::span<Request* const> candidates);
 
+    // Try a ranked range until one image restores, returning whether any
+    // capacity failure sealed new prompts.
+    bool tryReadmissions(AdmissionFeedback& feedback, PlanBuild& build, std::span<Request* const> ranked);
+
     // The capacity-retraction entry shared by the D and fused grammars:
     // fires only when no prefill progressed and admission failed. Retracts
     // victims and RETRIES the blocked admission in the same plan build, so
@@ -971,6 +984,13 @@ private:
     // retraction offers it to the round's failed decodes first.
     void maybeRetractForCapacity(AdmissionFeedback& feedback, PlanBuild& build, std::span<Request* const> candidates,
                                  std::vector<WriteBackOperation>& write_back_operations);
+    // Idle readmission Host-shortfall recovery shared by the D and fused
+    // grammars: under GPU-only snapshot retraction, Retracted requests keep
+    // L1-mapped Host pages pinned in place. When readmission fails on an
+    // L1-mapped Host shortfall and nothing live or in flight can free Host
+    // pages, try the rest of the queue before sacrificing a Host holder.
+    // Retry in priority order after each abort in the same plan build.
+    void maybeRecoverReadmissionHostShortfall(AdmissionFeedback& feedback, PlanBuild& build);
     // Who gives way, and whether it can be imaged. `victim` is nullptr when
     // nobody can (every resident is exempt or there is no resident); with a
     // shortfall it is the newest retractable resident, to be aborted because
@@ -1045,6 +1065,9 @@ private:
     // reached max_consecutive_prefill_rounds.
     bool prefillRunCappedBelowThreshold() const;
     bool belowPrefillWatermark() const;
+    bool newcomersCanRun(bool new_prompts_sealed) const {
+        return !new_prompts_sealed && req_pool_allocator_.AvailableSlots() > 0;
+    }
     bool prefillAllowed(const Request& request, const PlanBuild& build) const;
     void ageWaitingPrefills(const PlanBuild& build, std::span<Request* const> candidates, bool new_prompts_sealed);
     void schedulePrefillWork(AdmissionFeedback& feedback, PlanBuild& build, std::span<Request* const> candidates,

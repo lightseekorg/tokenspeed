@@ -407,31 +407,65 @@ class HostCacheExecutor:
             draft_pool.cache_transfer_layout() if draft_pool is not None else None
         )
         contract = device_pool.arena.runtime_contract
-        scheduler_group_ids = tuple(spec.group_id for spec in contract.group_specs)
+        independent_ids = contract.independent_group_ids
+        if l2_tier and independent_ids:
+            raise ValueError(
+                "Host L2 cache is unsupported with independent Host offload groups"
+            )
+        transfer_group_specs = tuple(
+            spec
+            for spec in contract.group_specs
+            if spec.group_id not in independent_ids
+        )
+        if not transfer_group_specs:
+            raise ValueError(
+                "GPU-only snapshot transfers require at least one device-resident "
+                "cache group (all cache groups are independent Host-only; pass "
+                "--retraction-snapshot-ratio 0 to disable snapshot retraction)"
+            )
+        transfer_group_ids = tuple(spec.group_id for spec in transfer_group_specs)
         self.layout = combine_cache_transfer_layouts(
             target_layout,
             draft_layout,
-            group_ids=scheduler_group_ids or None,
+            group_ids=transfer_group_ids,
+        )
+        layout_index_by_group_id = {
+            group.group_id: idx for idx, group in enumerate(self.layout.groups)
+        }
+        self._scheduler_to_layout_group: tuple[int | None, ...] = tuple(
+            layout_index_by_group_id.get(spec.group_id) for spec in contract.group_specs
+        )
+        self._has_group_remap = any(
+            mapped is None or mapped != pos
+            for pos, mapped in enumerate(self._scheduler_to_layout_group)
         )
         host_lcm_block_bytes = compute_host_lcm_block_bytes(
             self.layout,
-            group_specs=contract.group_specs,
+            group_specs=transfer_group_specs,
             block_alignment=block_alignment,
         )
         shard_by_id = {
             spec.group_id: int(spec.shard_count) for spec in contract.group_specs
         }
-        self.host_group_packing = tuple(
-            packing * shard_by_id[group.group_id]
+        packing_by_group_id = {
+            group.group_id: packing * shard_by_id[group.group_id]
             for group, packing in zip(
                 self.layout.groups,
                 compute_host_group_packing(
                     self.layout,
-                    group_specs=contract.group_specs,
+                    group_specs=transfer_group_specs,
                     block_alignment=block_alignment,
                 ),
                 strict=True,
             )
+        }
+        self.host_group_packing = tuple(
+            (
+                0
+                if spec.group_id in independent_ids
+                else packing_by_group_id[spec.group_id]
+            )
+            for spec in contract.group_specs
         )
 
         # --- L2 prefix tier -------------------------------------------------
@@ -688,7 +722,7 @@ class HostCacheExecutor:
             with trace_pinned_host_allocation("retraction_snapshot", snapshot_bytes):
                 self.snapshot_storage = HostCacheStorage(
                     self.layout,
-                    group_specs=contract.group_specs,
+                    group_specs=transfer_group_specs,
                     num_host_lcm_blocks=snapshot_lcm_blocks,
                     block_alignment=block_alignment,
                     align_host_buffer=False,
@@ -1293,7 +1327,14 @@ class HostCacheExecutor:
         device_blocks, host_blocks = (
             (sources, destinations) if source_is_device else (destinations, sources)
         )
-        return self._owners(tier).owned_group_pairs(groups, device_blocks, host_blocks)
+        layout_groups = (
+            [self._remap_scheduler_group(group) for group in groups]
+            if self._has_group_remap
+            else groups
+        )
+        return self._owners(tier).owned_group_pairs(
+            layout_groups, device_blocks, host_blocks
+        )
 
     def _append_columnar_batch(
         self,
@@ -1400,6 +1441,18 @@ class HostCacheExecutor:
             )
         return self.snapshot_block_owners
 
+    def _remap_scheduler_group(self, group: int) -> int:
+        group = int(group)
+        if not 0 <= group < len(self._scheduler_to_layout_group):
+            raise IndexError(f"cache transfer names unknown group {group}")
+        layout_group = self._scheduler_to_layout_group[group]
+        if layout_group is None:
+            raise ValueError(
+                f"cache transfer names independent Host group {group}, which "
+                "stays in place instead of transferring via the snapshot pool"
+            )
+        return layout_group
+
     def _owned_rows(
         self,
         op_id: int,
@@ -1428,7 +1481,12 @@ class HostCacheExecutor:
             device_block_id, host_block_id = (
                 (source, destination) if source_is_device else (destination, source)
             )
-            rows.append((int(group), int(device_block_id), int(host_block_id)))
+            layout_group = (
+                self._remap_scheduler_group(group)
+                if self._has_group_remap
+                else int(group)
+            )
+            rows.append((layout_group, int(device_block_id), int(host_block_id)))
         return self._owners(tier).owned_positions(rows)
 
     def _append_transfers(

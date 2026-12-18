@@ -75,6 +75,17 @@ std::vector<std::int32_t> slotsPerParentByGroup(const SchedulerConfig& config) {
     return slots_per_group;
 }
 
+std::vector<std::int32_t> hostPoolSlotsPerParentByGroup(const SchedulerConfig& config) {
+    std::vector<std::int32_t> slots_per_group;
+    slots_per_group.reserve(config.host_group_packing.size());
+    for (std::size_t i = 0; i < config.host_group_packing.size(); ++i) {
+        // L1 mapped host groups stay in place on Host and are never registered
+        // in snapshot_pool_; BlockPool requires positive placeholder packing.
+        slots_per_group.push_back(config.cache_groups[i].l1_mapped_host_pool ? 1 : config.host_group_packing[i]);
+    }
+    return slots_per_group;
+}
+
 // config_ is the first member, so routing it through this helper validates the
 // configuration before any pool or the coordinator is built off it.
 SchedulerConfig validated(SchedulerConfig config) {
@@ -104,9 +115,9 @@ Scheduler::Scheduler(SchedulerConfig config, std::unique_ptr<PrefillPolicy> pref
       decode_slots_{config_.role == Role::kD ? config_.max_batch_size : 0},
       snapshot_slots_{config_.max_retracted_requests},
       block_pool_{config_.device_allocator.NumUsableBlocks(), slotsPerParentByGroup(config_)},
-      host_pool_{hostPoolBlocks(config_), config_.host_group_packing},
-      snapshot_pool_{snapshotPoolBlocks(config_), config_.host_group_packing},
-      disk_pool_{diskPoolBlocks(config_), config_.host_group_packing},
+      host_pool_{hostPoolBlocks(config_), hostPoolSlotsPerParentByGroup(config_)},
+      snapshot_pool_{snapshotPoolBlocks(config_), hostPoolSlotsPerParentByGroup(config_)},
+      disk_pool_{diskPoolBlocks(config_), hostPoolSlotsPerParentByGroup(config_)},
       coordinator_{MakeCoordinator(
           MakeSpecsFromConfig(config_), config_.prefix_granularity, block_pool_, config_.enable_l3_storage,
           hostPoolBlocks(config_) > 0 ? &host_pool_ : nullptr, diskPoolBlocks(config_) > 0 ? &disk_pool_ : nullptr,
@@ -1054,10 +1065,16 @@ bool Scheduler::belowPrefillWatermark() const {
     }
 #ifndef NDEBUG
     std::vector<std::span<const BlockTable>> request_tables;
+    std::vector<const RetractionImage*> images;
     request_tables.reserve(requests_.size());
     for (const auto& request : requests_) {
         if (request->HoldsPages()) {
             request_tables.emplace_back(request->BlockTablesRef());
+        }
+        if (const auto* retracted = request->GetIf<fsm::Retracted>()) {
+            images.push_back(&retracted->image);
+        } else if (const auto* restoring = request->GetIf<fsm::Restoring>()) {
+            images.push_back(&restoring->image);
         }
     }
 #endif
@@ -1065,8 +1082,8 @@ bool Scheduler::belowPrefillWatermark() const {
         const std::int64_t group_total = pool.L1MappedHostBlockCount(group_id);
         const std::int64_t active = coordinator_.ActiveL1MappedHostBlocks(group_id);
 #ifndef NDEBUG
-        _assert(active == coordinator_.CountActiveL1MappedHostBlocks(group_id, request_tables),
-                "the tables' active L1 mapped host block count drifted from their contents");
+        _assert(active == coordinator_.CountActiveL1MappedHostBlocks(group_id, request_tables, images),
+                "active L1 mapped host block count drifted from request tables and images");
 #endif
         if (group_total > 0 && active * 10 > group_total * 9) {
             return false;

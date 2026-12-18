@@ -413,6 +413,8 @@ public:
         std::int32_t l1_mapped_host_blocks{0};
     };
     ReleasableCapacity EstimateReleasableCapacity(std::span<const BlockTable> tables) const;
+    // Does releasing this image free a mapped Host block or leave it cache-only?
+    bool ReleasesL1MappedHostBlock(const RetractionImage& image) const;
     // Empty parents plus parents whose every child is an unpinned cache entry.
     // Scans the pool and every group's index: a diagnostic, not a per-step
     // gauge. Per-step accounting composes NumEmptyLcmBlocks and
@@ -423,8 +425,8 @@ public:
     // Distinct LCM blocks the request tables hold, counted by the tables'
     // own ParentRefs as they change, so reading it walks nothing.
     std::int32_t NumActiveLcmBlocks() const noexcept { return store_.ActiveParentGauge().Count(); }
-    // Distinct blocks held by live request tables in one L1 mapped host group,
-    // counted by the tables' own ParentRefs in O(1).
+    // Distinct blocks held by live request tables or retraction images in
+    // one L1 mapped host group, counted by ParentRefs in O(1).
     std::int32_t ActiveL1MappedHostBlocks(std::uint32_t group_id) const {
         return store_.ActiveParentGauge().L1MappedHostCount(group_id);
     }
@@ -433,7 +435,8 @@ public:
     // count for a subset of the requests.
     std::int32_t CountActiveLcmBlocks(std::span<const std::span<const BlockTable>> request_tables) const;
     std::int32_t CountActiveL1MappedHostBlocks(std::uint32_t group_id,
-                                               std::span<const std::span<const BlockTable>> request_tables) const;
+                                               std::span<const std::span<const BlockTable>> request_tables,
+                                               std::span<const RetractionImage* const> images) const;
     // Free pages (group page units) this group could still place, counting its
     // partially filled parents and every empty parent.
     std::int32_t GroupAvailablePages(std::int32_t group_index) const;

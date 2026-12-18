@@ -1141,6 +1141,9 @@ class ServerArgs:
     _speculative_widths_explicit: bool = dataclasses.field(
         default=False, init=False, repr=False
     )
+    _retraction_snapshot_explicit: bool = dataclasses.field(
+        default=False, init=False, repr=False
+    )
 
     @property
     def spec_context_pad(self) -> int:
@@ -2278,19 +2281,30 @@ class ServerArgs:
                 "--retraction-snapshot-host-gb, --retraction-snapshot-ratio and "
                 "--retraction-snapshot-max-requests must be non-negative"
             )
-        if self.kv_offload_config is not None:
+        self._retraction_snapshot_explicit = (
+            host_gb > 0
+            or ratio not in (None, 0)
+            or max_requests > 0
+            or self.debug_force_retraction_interval != 0
+        )
+        if self.kv_offload_config is not None and not self.kv_offload_config.get(
+            "independent_host_groups", False
+        ):
             if host_gb > 0 or ratio not in (None, 0) or max_requests > 0:
                 raise ValueError(
-                    "KV offloading aborts requests under decode memory pressure; "
-                    "retraction snapshot pools are unsupported. Remove the "
-                    "--retraction-snapshot-host-gb, --retraction-snapshot-ratio "
-                    "and --retraction-snapshot-max-requests overrides "
+                    "Coupled KV offloading aborts requests under decode memory "
+                    "pressure; retraction snapshot pools require "
+                    "independent_host_groups=true in --kv-offload-config. Remove "
+                    "the --retraction-snapshot-host-gb, "
+                    "--retraction-snapshot-ratio and "
+                    "--retraction-snapshot-max-requests overrides "
                     "(a ratio of 0 is allowed)."
                 )
             if self.debug_force_retraction_interval != 0:
                 raise ValueError(
-                    "KV offloading has no recovery images; "
-                    "--debug-force-retraction-interval is unsupported."
+                    "Coupled KV offloading has no recovery images; "
+                    "--debug-force-retraction-interval requires "
+                    "independent_host_groups=true in --kv-offload-config."
                 )
             # Reuse the scheduler's no-pool capacity abort path. Host history
             # and fixed hot partitions follow the ordinary request ownership.
@@ -2327,6 +2341,7 @@ class ServerArgs:
             self.retraction_snapshot_max_requests = 0
             # The scheduler refuses the knob on a pool-less engine.
             self.debug_force_retraction_interval = 0
+            self._retraction_snapshot_explicit = False
             return
         if self.retraction_snapshot_pool_disabled:
             if max_requests > 0:
@@ -3480,6 +3495,15 @@ class ServerArgs:
         # Same-checkpoint DSpark's KVStore support depends on where the draft
         # keeps its context; the engine decides once the draft config resolves
         # (resolve_dspark_prefix_replay_tokens).
+        if (
+            self.kv_offload_config is not None
+            and self.kv_offload_config.get("independent_host_groups", False)
+            and self.enable_kvstore
+        ):
+            raise ValueError(
+                "independent_host_groups=true in --kv-offload-config requires "
+                "--disable-kvstore (Host L2 cache is unsupported)"
+            )
         if (
             self.enable_kvstore
             and not self.enable_prefix_caching

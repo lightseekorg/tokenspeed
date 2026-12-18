@@ -2014,11 +2014,14 @@ restores like any other.
 restore resumes a streaming client and takes no budget — then decodes: a
 client is streaming them, and a long prefill chunk must not starve them of
 token budget; then the shared local-prefill phases (resident chunks, then new
-prompts) spend what remains, then `maybeRetractForCapacity`. The decode batch
-leaves `pending_prefill_reserve` untouched when a local prefill is pending:
-the budget a hit chunk needs to re-feed its replay window and still advance
-(`MinPrefillChunkTokens`, §1.3; zero without replayable groups). A restore
-that failed for capacity seals new-prompt admission for the round
+prompts) spend what remains, then `maybeRetractForCapacity`. For an eligible
+local prefill, the scheduler sets `pending_prefill_reserve` to
+`MinPrefillChunkTokens` (§1.3) so a hit chunk can replay its window and
+still advance. A new prompt can trigger this reserve only when admission
+is open and a request slot is free. Resident chunks already hold a slot
+and remain eligible when new prompts are blocked.
+
+A restore that failed for capacity seals new-prompt admission for the round
 (`new_prompts_sealed`), as on the D role, and a lone-request compaction ends
 the round's prefill work, resident chunks included (`scheduleLocalPrefillWork`,
 so on the P role too; §1.4).
@@ -2168,17 +2171,19 @@ wait has expired; nothing records the ACKs on the request. Until then the
 request is not a readmission candidate, because a restore started earlier
 would copy bytes that have not arrived.
 
-**Readmission order** (`rankedReadmissions`) is derived, not stored: among
-this round's candidates whose image landed, victims with generated output
-first (they resume a generation a client is already reading), then oldest
-epoch. The flag is `Request::HasGeneratedOutput()` — token count above the
+**Readmission order** (`rankedReadmissions`) is computed once per plan from
+requests whose images have landed. Requests that have generated output go
+first, so streaming clients can resume. Within each class the oldest
+retraction goes first. The scheduler rebuilds the list on the next round.
+The flag is `Request::HasGeneratedOutput()` — token count above the
 submitted prompt size — rather than "was the victim decoding": a victim taken
 mid-prefill may still own generated tokens, and its standing survives.
 
 **The restore phase** (`scheduleReadmission`, phase 1 of both grammars) tries
 the ranked readmissions in turn until one restores — one restore per round —
-scanning at most `kMaxRestoreAttemptsPerRound` (4) of them, because each
-failed attempt is an admission-planner pass. So a 60K-token image that does
+normally scanning at most `kMaxRestoreAttemptsPerRound` (4), because each
+failed attempt is an admission-planner pass. Only idle Host recovery extends
+the scan before an abort (§4). So a 60K-token image that does
 not fit the free Device pages does not hold a 2K image behind it hostage; it
 does still **seal** new-prompt admission for the round (any landed image that
 waited seals, whether or not a later one restored: a newcomer must not take
@@ -2357,6 +2362,44 @@ decodes run regardless, and only new-prompt admission is sealed behind it
 (a newcomer taking the pages it waits for would starve it) — the remote
 admission on the D role, the new-prompt tier on the fused role.
 
+**GPU-only snapshot retraction with L1-mapped Host pools.** When a cache group
+lives in an independent L1-mapped Host pool (`l1_mapped_host_pool = true`,
+`host_group_packing == 0`), retraction images only the device-resident groups
+and retains the Host group's `CacheBlockRef`s in place
+(`ImageSlot::RetainedInPlace()`), so the Host pages stay pinned across
+`fsm::Retracted` while `Request::HoldsPages()` remains GPU-only (leaving
+lone-request GPU compaction unaffected by `Retracted` peers). The image holds
+a `ParentRef` for each retained Host slot until restore or abort. This keeps
+the prefill watermark accurate without counting a shared page twice.
+If Host capacity is the bottleneck, the scheduler uses the following
+recovery rules.
+
+- *Active blocker (`chooseVictim`):* a new prompt blocked on Host pages
+  waits while an in-place image is still being stored. This lets the normal
+  restore phase consider the image once its store completes. Live decodes
+  and resident prefill chunks can still make progress. When the scheduler
+  must abort a holder, it prefers a `Retracted` request
+  holding in-place Host pages before aborting a live resident, prioritizing
+  holders whose abort actually releases at least one Host block
+  (`owners - owned == cached`) and breaking ties in exact reverse of
+  `rankedReadmissions` (non-streaming `!ResumesGeneration()` before streaming
+  `ResumesGeneration()`, then newest `RetractionEpoch()`), falling back to that
+  reverse order if all holders are mutually shared.
+- *Idle readmission shortfall (`maybeRecoverReadmissionHostShortfall`, shared
+  by D and fused):* if `scheduleReadmission` fails on an L1-mapped Host
+  shortfall (for instance, needing a CoW Host page for a published partial
+  tail or decode reserve), and the round produced no work/aborts/stores with
+  no live `HoldsPages()` resident, no `Finishing`/`Restoring` request, and no
+  in-flight forward, PD transfer, or tier transfer that could free Host pages
+  on its own, the scheduler tries the remaining landed images in rank order.
+  Only if none fits does it abort one holder using the same release and
+  priority rules as for an active blocker. It retries from the front after
+  each abort, since released pages and changed sharing can make earlier
+  images fit. Recovery stops at the first restore or when Host capacity no
+  longer blocks readmission. This includes a lone holder whose own restore
+  cannot fit. `buildForwardOperations` also excludes `blocked_alone` when
+  another retracted request still pins Host pages needed by the blocker.
+
 **Escalating headroom and the exemption — kept, as thrash damping.** Both
 rules predate the snapshot model, when they also kept a recompute-style
 retraction from losing work without bound. That reason is gone (nothing is
@@ -2502,7 +2545,12 @@ must use matching contracts; releases follow the sequence in AGENTS.md.
   left for the grant retracts nobody. A victim whose image does not fit is
   aborted through `onImageDoesNotFit` and nowhere else; the debug knob aborts
   only a victim whose image is refused after its publication, and leaves one
-  its probe refuses running with nothing published.
+  its probe refuses running with nothing published. Under GPU-only snapshot
+  retraction with an independent L1-mapped Host pool, `Retracted` requests
+  keep Host blocks pinned in place while `HoldsPages()` stays GPU-only.
+  Both active and idle Host recovery prefer holders that can release a
+  block, then reverse readmission priority. An idle round checks every
+  remaining landed image before aborting a holder (§4).
 - Freed capacity is granted to the request it was freed for in the same plan
   build whenever the round's grammar admits the grant, except that the
   empty-round retraction offers it to the round's decodes first (2); the

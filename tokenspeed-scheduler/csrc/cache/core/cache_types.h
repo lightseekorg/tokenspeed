@@ -33,6 +33,7 @@
 #include <variant>
 #include <vector>
 
+#include "cache/core/active_parents.h"
 #include "cache/core/block_table.h"
 #include "cache/core/cache_config.h"
 #include "cache/core/content_hash.h"
@@ -410,8 +411,12 @@ struct ImageSlot {
     // eviction ranks it as it did the original.
     std::int32_t logical_block_index{-1};
     CacheBoundaryKind boundary_kind{CacheBoundaryKind::kChunk};
+    // True when `block` stays in place in DevicePool's L1 mapped host pool
+    // across retraction (zero snapshot copies; pinned until restore or abort).
+    bool in_place{false};
 
     bool InHostCache() const noexcept { return !key.content_hash.empty(); }
+    bool RetainedInPlace() const noexcept { return in_place; }
 };
 
 // One cache group's table as it stood at retraction, truncated to the slots
@@ -425,12 +430,14 @@ struct ImageTable {
     std::vector<ImageSlot> slots;  // ascending slot_index
 };
 
-// A retracted request's KV image: one ImageTable per cache group. The
-// references are what keeps the Host blocks for the request -- a snapshot
-// block's only owner, a Host L2 entry's pin -- and dropping the image
-// releases both.
+// A retracted request's KV image: one ImageTable per cache group. Dropping
+// the image releases its private snapshot blocks, Host L2 pins and any
+// mapped Host pages retained in place.
 struct RetractionImage {
     std::vector<ImageTable> tables;
+    // Keep those Host slots active across retraction without adding another
+    // block owner. Shared slots count once, including during restore.
+    std::vector<ParentRef> retained_host_pages;
 
     // Re-points every L2 slot whose key one of `published` names to the block
     // now canonical for it. A slot pinned on a store ticket's block follows

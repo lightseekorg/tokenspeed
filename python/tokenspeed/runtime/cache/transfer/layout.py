@@ -157,20 +157,28 @@ class CacheTransferLayout:
 
 def layout_from_lcm_plan(
     plan: CacheMemoryPlan,
-    buffer: object,
+    buffer: object | None = None,
     *,
     consumers: tuple[tuple[str, ...], ...],
     group_ids: tuple[str, ...] | None = None,
     field_ids: frozenset[str] | None = None,
+    storage_plan=None,
+    regions=None,
 ) -> CacheTransferLayout:
     """Derive transfer rows for selected fields from an LCM arena plan.
 
     Args:
         plan: Shared physical cache geometry.
-        buffer: Device buffer that stores the plan.
+        buffer: Device buffer that stores a monolithic plan; omitted when
+            ``storage_plan`` and ``regions`` bind per-region Device buffers.
         consumers: Selected field IDs grouped by local layer.
         group_ids: Optional scheduler order for the selected groups.
         field_ids: Optional field subset owned by this compute view.
+        storage_plan: Optional multi-region ``CacheStoragePlan`` binding fields
+            to physical Device regions (for GPU-only transfers on offloaded
+            arenas).
+        regions: Mapping from ``region_id`` to allocated region tensor when
+            ``storage_plan`` is provided.
 
     Returns:
         A transfer layout over the selected view.
@@ -207,6 +215,51 @@ def layout_from_lcm_plan(
         if set(group_ids) != selected_group_ids:
             raise ValueError("scheduler and transfer cache groups do not match")
         ordered_groups = tuple(groups_by_id[group_id] for group_id in group_ids)
+    if storage_plan is not None:
+        if regions is None:
+            raise ValueError("storage_plan requires allocated regions")
+        device_regions = tuple(
+            region for region in storage_plan.regions if region.placement == "device"
+        )
+        if not device_regions:
+            raise ValueError("transfer layout requires at least one device region")
+        buffers = tuple(regions[region.region_id] for region in device_regions)
+        region_index = {
+            region.region_id: idx for idx, region in enumerate(device_regions)
+        }
+        bindings = {binding.field_id: binding for binding in storage_plan.fields}
+        groups = []
+        for group in ordered_groups:
+            fields = []
+            for field in fields_by_group[group.group_id]:
+                binding = bindings[field.field_id]
+                if binding.region_id not in region_index:
+                    raise ValueError(
+                        f"cache field {field.field_id!r} lives in non-device "
+                        f"region {binding.region_id!r}"
+                    )
+                fields.append(
+                    CacheField(
+                        field_id=field.field_id,
+                        device_buffer_index=region_index[binding.region_id],
+                        device_block_zero_offset_bytes=binding.offset_bytes,
+                        block_stride_bytes=field.page_stride_bytes,
+                        payload_bytes=field.payload_bytes,
+                    )
+                )
+            groups.append(
+                CacheGroupLayout(
+                    group_id=group.group_id,
+                    cache_blocks_per_lcm_block=group.cache_blocks_per_lcm_block,
+                    fields=tuple(fields),
+                )
+            )
+        return CacheTransferLayout(
+            num_lcm_blocks=plan.num_lcm_blocks,
+            groups=tuple(groups),
+            buffers=buffers,
+            consumers=consumers,
+        )
     planes_by_id = {plane.plane_id: plane for plane in plan.planes}
     has_offset_helper = hasattr(plan, "field_page_byte_offset")
     groups = []
@@ -252,24 +305,51 @@ def layout_from_lcm_plan(
 
 
 def combine_cache_transfer_layouts(
-    target: CacheTransferLayout,
+    target: CacheTransferLayout | None,
     draft: CacheTransferLayout | None,
     *,
     group_ids: tuple[str, ...] | None = None,
 ) -> CacheTransferLayout:
     """Combine target and draft views that share scheduler CacheBlock IDs.
 
+    Either view may be ``None`` when independent Host offloading leaves all
+    device-resident transfer fields on the other pool; at least one view must
+    contain device-resident fields.
+
     Args:
-        target: Target model's local transfer view.
-        draft: Optional draft model view into the target's arena.
+        target: Target model's local transfer view, or None if all target
+            fields are independent Host-only.
+        draft: Optional draft model view into the target's arena, or None if
+            absent or all draft fields are independent Host-only.
         group_ids: Optional scheduler order for the merged groups.
 
     Returns:
-        One transfer layout containing every target and draft field.
+        One transfer layout containing every device-resident target and draft
+        field.
     """
 
-    if draft is None:
-        return target
+    if target is None and draft is None:
+        raise ValueError(
+            "GPU-only snapshot transfers require at least one device-resident "
+            "cache field"
+        )
+    if target is None or draft is None:
+        single = draft if target is None else target
+        if group_ids is None:
+            return single
+        if len(group_ids) != len(set(group_ids)):
+            raise ValueError("scheduler cache groups contain a duplicate group")
+        single_groups = {group.group_id: group for group in single.groups}
+        if set(group_ids) != set(single_groups):
+            raise ValueError("scheduler and transfer cache groups do not match")
+        if tuple(group.group_id for group in single.groups) == group_ids:
+            return single
+        return CacheTransferLayout(
+            num_lcm_blocks=single.num_lcm_blocks,
+            groups=tuple(single_groups[group_id] for group_id in group_ids),
+            buffers=single.buffers,
+            consumers=single.consumers,
+        )
     if draft.num_lcm_blocks != target.num_lcm_blocks:
         raise ValueError("target and draft cache layouts use different geometry")
     if (
@@ -308,10 +388,9 @@ def combine_cache_transfer_layouts(
             raise ValueError("scheduler and transfer cache groups do not match")
         ordered_group_ids = group_ids
 
-    shared_arena = (
-        len(target.buffers) == 1
-        and len(draft.buffers) == 1
-        and target.buffers[0] is draft.buffers[0]
+    shared_arena = len(target.buffers) == len(draft.buffers) and all(
+        target_buffer is draft_buffer
+        for target_buffer, draft_buffer in zip(target.buffers, draft.buffers)
     )
     if not shared_arena:
         raise ValueError("target and draft cache views must share one arena")
@@ -343,13 +422,6 @@ def combine_cache_transfer_layouts(
             raise ValueError(
                 f"shared target/draft arena fields use conflicting layouts {conflicts}"
             )
-    if any(
-        field.device_buffer_index != 0
-        for layout in (target, draft)
-        for group in layout.groups
-        for field in group.fields
-    ):
-        raise ValueError("shared arena fields must use device buffer zero")
     groups = []
     for group_id in ordered_group_ids:
         target_group = target_groups.get(group_id)

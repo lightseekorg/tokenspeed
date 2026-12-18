@@ -31,13 +31,10 @@
 
 namespace tokenspeed {
 
-// The Device LCM parents and L1 mapped host blocks that request block tables
-// hold, counted as the tables change so the active-block gauges read them
-// without walking tables. Each slot of a table bound to it
-// (BlockTable::CountActiveParentsIn) owns a ParentRef to its block's parent or
-// L1 mapped host slot; an entry is active while any ParentRef to it lives,
-// however many tables or slots share it. The coordinator owns it; the BlockPool
-// never sees it.
+// Counts distinct Device LCM parents and L1 mapped host blocks without
+// scanning request tables. Each bound table slot owns a ParentRef, as does
+// each mapped host slot retained by a retraction image. A parent or slot
+// stays active until the last such reference drops.
 class ActiveParents {
 public:
     explicit ActiveParents(const BlockPool& pool)
@@ -108,7 +105,7 @@ private:
     std::vector<std::int32_t> active_l1_mapped_host_;
 };
 
-// One table slot's share in its block's LCM parent or L1 mapped host slot: the
+// One slot's share in its block's LCM parent or L1 mapped host slot: the
 // parent or slot counts as active in `parents` while this lives. Empty for a
 // null slot or an unbound table.
 class ParentRef {

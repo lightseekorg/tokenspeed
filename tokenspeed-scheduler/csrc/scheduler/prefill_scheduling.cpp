@@ -59,7 +59,7 @@ PrefillBudget Scheduler::PrefillContext::Budget() const {
 bool Scheduler::PrefillContext::Eligible(const Request& request) const {
     if (build_.Scheduled(request)) return false;
     if (request.Is<fsm::Prefilling>()) return true;
-    return request.Is<fsm::Submitted>() && !new_prompts_sealed_ && Budget().request_slots > 0;
+    return request.Is<fsm::Submitted>() && scheduler_.newcomersCanRun(new_prompts_sealed_);
 }
 
 bool Scheduler::PrefillContext::containsCandidate(PrefillCandidate candidate) const {

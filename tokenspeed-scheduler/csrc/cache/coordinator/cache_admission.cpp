@@ -528,6 +528,19 @@ std::optional<AdmissionResult> CacheCoordinator::restore(const RetractionImage& 
     const auto claimable = [&](std::size_t i, const ImageTable& shape, const ImageSlot& slot) {
         return slot.InHostCache() && !writableImageSlot(i, shape, slot.slot_index);
     };
+    // An L1-mapped Host block stays in place across retraction; keep it in
+    // place on restore unless it is a writable frontier block that was
+    // published to the prefix index (or shared by another holder), in which
+    // case allocate a private copy-on-write Host block via pages_to_copy.
+    const auto keep_in_place = [&](std::size_t i, const ImageTable& shape, const ImageSlot& slot) {
+        if (!slot.RetainedInPlace()) {
+            return false;
+        }
+        if (!writableImageSlot(i, shape, slot.slot_index)) {
+            return true;
+        }
+        return slot.block.unique() && !store_.Groups()[i].Index().Contains(slot.block);
+    };
     // When a plan that claims fails and plan_without_claims_if_unfit, plan
     // once more claiming nothing; every slot is then a fresh copy, an L2
     // slot republished at its ACK (docs/design/cache-concepts.md,
@@ -549,6 +562,13 @@ std::optional<AdmissionResult> CacheCoordinator::restore(const RetractionImage& 
             shapes[i].rebuilt_copy_ins = rebuilt_copy_ins(i);
             for (const ImageSlot& slot : shape.slots) {
                 _assert(static_cast<bool>(slot.block), "image slot lost its block");
+                if (keep_in_place(i, shape, slot)) {
+                    continue;
+                }
+                if (slot.RetainedInPlace()) {
+                    ++shapes[i].blocks_by_bucket[static_cast<std::size_t>(allocator.BucketOf(slot.block->Location()))];
+                    continue;
+                }
                 const CacheBlockRef canonical = claim && claimable(i, shape, slot)
                                                     ? store_.Groups()[i].Index().Find(store_.DevicePool(), slot.key)
                                                     : CacheBlockRef{};
@@ -581,6 +601,12 @@ std::optional<AdmissionResult> CacheCoordinator::restore(const RetractionImage& 
         claimed[i].resize(shape.slots.size());
         for (std::size_t j = 0; j < shape.slots.size(); ++j) {
             const ImageSlot& slot = shape.slots[j];
+            if (slot.RetainedInPlace()) {
+                if (keep_in_place(i, shape, slot)) {
+                    claimed[i][j] = slot.block;
+                }
+                continue;
+            }
             if (!claim_cached_slots || !claimable(i, shape, slot) ||
                 !store_.Groups()[i].Index().Find(store_.DevicePool(), slot.key)) {
                 continue;
@@ -628,6 +654,13 @@ std::optional<AdmissionResult> CacheCoordinator::restore(const RetractionImage& 
                    "restore plan no longer fits the block pool");
         for (const ImageSlot& slot : shape.slots) {
             const CacheBlockRef& destination = table.Blocks()[static_cast<std::size_t>(slot.slot_index)];
+            if (slot.RetainedInPlace()) {
+                if (destination != slot.block) {
+                    result.pages_to_copy[i].emplace_back(allocator.ResolveCacheBlockId(*slot.block),
+                                                         allocator.ResolveCacheBlockId(*destination));
+                }
+                continue;
+            }
             if (slot.InHostCache() && store_.Groups()[i].Index().Contains(destination)) {
                 continue;  // claimed: already the published Device block, nothing to copy
             }

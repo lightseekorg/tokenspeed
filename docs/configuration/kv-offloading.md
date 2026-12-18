@@ -44,22 +44,35 @@ The `kv_offload_window_ring` option does not implicitly enable multi-token
 prediction (MTP), CUDA Graph, or scheduler overlap, and does not change
 numerical settings.
 
-## Capacity aborts and client retries
+## Retraction, capacity aborts, and client retries
 
-Offloading uses capacity aborts instead of snapshot recovery. TokenSpeed
-automatically disables its snapshot pool. If you enable offloading, TokenSpeed
-rejects:
+Memory-pressure behavior depends on `independent_host_groups`:
 
-- Positive `--retraction-snapshot-host-gb` or `--retraction-snapshot-ratio`
-  values.
-- Positive `--retraction-snapshot-max-requests` values.
-- Nonzero `--debug-force-retraction-interval` values.
+- **Coupled offloading (`independent_host_groups: false`, default):** Uses
+  capacity aborts instead of snapshot recovery. TokenSpeed automatically
+  disables its snapshot pool and rejects:
+  - Positive `--retraction-snapshot-host-gb` or `--retraction-snapshot-ratio`
+    values.
+  - Positive `--retraction-snapshot-max-requests` values.
+  - Nonzero `--debug-force-retraction-interval` values.
+  An explicit `--retraction-snapshot-ratio 0` remains valid.
+- **Independent Host pool offloading (`independent_host_groups: true`):**
+  Supports GPU-only snapshot retraction. On GPU shared-pool pressure, the
+  scheduler snapshots only GPU-resident cache groups and slot state into the
+  retraction snapshot pool while retaining offloaded `full_attention` Host pages
+  in place (restoring with copy-on-write only for published or shared writable
+  tails). `--retraction-snapshot-host-gb`, `--retraction-snapshot-ratio`,
+  `--retraction-snapshot-max-requests`, and `--debug-force-retraction-interval`
+  are supported; pass `--retraction-snapshot-ratio 0` to disable snapshot
+  recovery explicitly. When the Host pool itself is exhausted or an image does
+  not fit in the snapshot pool, the scheduler falls back to aborting the
+  lowest-priority Host holder (preferring `Retracted` requests that release
+  Host pages) or active resident.
 
-An explicit `--retraction-snapshot-ratio 0` remains valid.
-
-Under decode memory pressure, the scheduler releases the victim's history
-blocks and request slot and reports `CapacityAbort` to the client. To continue
-after a capacity abort, submit a new request.
+When a request is aborted under capacity pressure, the scheduler releases its
+history blocks and request slot and reports `CapacityAbort` (or
+`ImageDoesNotFit` when snapshot/Host recovery cannot fit) to the client. To
+continue after an abort, submit a new request.
 
 The fixed hot allocation persists. Before another prefill/decode (PD) owner
 uses a request partition, TokenSpeed invalidates that partition.

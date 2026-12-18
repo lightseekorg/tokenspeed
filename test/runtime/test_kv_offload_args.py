@@ -83,21 +83,27 @@ class TestKVOffloadArgsTest:
     def test_offloading_rejects_recovery_options_instead_of_ignoring_them(
         self, subtests
     ):
-        for override in (
-            dict(retraction_snapshot_host_gb=1),
-            dict(retraction_snapshot_ratio=0.5),
-            dict(retraction_snapshot_max_requests=2),
-            dict(debug_force_retraction_interval=1),
-        ):
-            with subtests.test(override=override):
-                with pytest.raises((ValueError), match=("KV offloading")):
-                    ServerArgs(
-                        model="x",
-                        disaggregation_mode="decode",
-                        enable_kvstore=False,
-                        kv_offload_config=self.options,
-                        **override,
-                    )
+        for independent in (None, False):
+            options = (
+                self.options
+                if independent is None
+                else dict(self.options, independent_host_groups=independent)
+            )
+            for override in (
+                dict(retraction_snapshot_host_gb=1),
+                dict(retraction_snapshot_ratio=0.5),
+                dict(retraction_snapshot_max_requests=2),
+                dict(debug_force_retraction_interval=1),
+            ):
+                with subtests.test(independent=independent, override=override):
+                    with pytest.raises((ValueError), match=("KV offloading")):
+                        ServerArgs(
+                            model="x",
+                            disaggregation_mode="decode",
+                            enable_kvstore=False,
+                            kv_offload_config=options,
+                            **override,
+                        )
 
         args = ServerArgs(
             model="x",
@@ -107,6 +113,66 @@ class TestKVOffloadArgsTest:
             retraction_snapshot_ratio=0,
         )
         assert args.retraction_snapshot_pool_disabled
+
+    def test_independent_host_groups_supports_gpu_only_snapshot_pool(self, subtests):
+        independent = dict(self.options, independent_host_groups=True)
+
+        # Default snapshot pool is enabled on decode and fused roles when Host L2 is disabled.
+        for mode in ("decode", "null"):
+            with subtests.test(mode=mode):
+                args = ServerArgs(
+                    model="x",
+                    disaggregation_mode=mode,
+                    disable_kvstore=True,
+                    kv_offload_config=independent,
+                )
+                assert not args.retraction_snapshot_pool_disabled
+                assert args.retraction_snapshot_max_requests > 0
+
+        # Explicit snapshot sizing and forced-retraction overrides are accepted.
+        for override in (
+            dict(retraction_snapshot_ratio=0.5),
+            dict(retraction_snapshot_host_gb=1.0),
+            dict(retraction_snapshot_max_requests=4),
+            dict(debug_force_retraction_interval=2),
+        ):
+            with subtests.test(override=override):
+                args = ServerArgs(
+                    model="x",
+                    disaggregation_mode="decode",
+                    disable_kvstore=True,
+                    kv_offload_config=independent,
+                    **override,
+                )
+                assert not args.retraction_snapshot_pool_disabled
+
+        # Ratio 0 cleanly disables the snapshot pool.
+        disabled = ServerArgs(
+            model="x",
+            disaggregation_mode="decode",
+            disable_kvstore=True,
+            kv_offload_config=independent,
+            retraction_snapshot_ratio=0,
+        )
+        assert disabled.retraction_snapshot_pool_disabled
+
+        # Prefill role never retracts and disables the snapshot pool cleanly.
+        prefill = ServerArgs(
+            model="x",
+            disaggregation_mode="prefill",
+            disable_kvstore=True,
+            kv_offload_config=independent,
+        )
+        assert prefill.retraction_snapshot_pool_disabled
+        assert prefill.retraction_snapshot_max_requests == 0
+
+        # Host L2 cache (--disable-kvstore absent) is rejected fail-fast.
+        with pytest.raises(ValueError, match="--disable-kvstore"):
+            ServerArgs(
+                model="x",
+                disaggregation_mode="decode",
+                kv_offload_config=independent,
+            )
 
     def test_omission_disables_offload(self):
         assert (self.args(None).kv_offload_config) is None
@@ -149,6 +215,106 @@ class TestKVOffloadArgsTest:
             CacheRecipe.offload_policy(recipe)
         recipe.server_args.kv_offload_config = None
         assert (CacheRecipe.offload_policy(recipe)) is None
+
+    def test_all_independent_host_arena_disables_default_snapshot_and_rejects_explicit(
+        self, subtests
+    ):
+        from tokenspeed.runtime.execution.device import _retraction_pool_request
+
+        independent = dict(self.options, independent_host_groups=True)
+        all_host_contract = SimpleNamespace(
+            group_specs=(SimpleNamespace(group_id="full_attention"),),
+            independent_group_ids=("full_attention",),
+        )
+        mixed_contract = SimpleNamespace(
+            group_specs=(
+                SimpleNamespace(group_id="full_attention"),
+                SimpleNamespace(group_id="dsa_index_k"),
+            ),
+            independent_group_ids=("full_attention",),
+        )
+        req_kwargs = dict(
+            host_group_packing={},
+            max_batch_size=8,
+            max_resident_requests=8,
+            max_context_len=1024,
+            decode_input_tokens=1,
+            overlap_schedule_depth=1,
+        )
+
+        # Default snapshot settings disable cleanly on an all-independent Host arena
+        # (no device-resident KV groups exist to snapshot), while staying enabled on
+        # a mixed arena with device-resident GPU groups.
+        for mode in ("decode", "null"):
+            with subtests.test(mode=mode):
+                args = ServerArgs(
+                    model="x",
+                    disaggregation_mode=mode,
+                    disable_kvstore=True,
+                    kv_offload_config=independent,
+                )
+                assert not args._retraction_snapshot_explicit
+                assert not pickle.loads(
+                    pickle.dumps(args)
+                )._retraction_snapshot_explicit
+
+                disabled_req = _retraction_pool_request(
+                    args, all_host_contract, **req_kwargs
+                )
+                assert disabled_req.disabled
+                assert disabled_req.host_gb == 0.0
+                assert disabled_req.ratio == 0.0
+                assert disabled_req.max_retracted_requests == 0
+
+                mixed_req = _retraction_pool_request(args, mixed_contract, **req_kwargs)
+                assert not mixed_req.disabled
+
+        # Explicit ratio=0 stays accepted and disabled on an all-independent Host arena.
+        explicit_off = ServerArgs(
+            model="x",
+            disaggregation_mode="decode",
+            disable_kvstore=True,
+            kv_offload_config=independent,
+            retraction_snapshot_ratio=0,
+        )
+        assert not explicit_off._retraction_snapshot_explicit
+        assert _retraction_pool_request(
+            explicit_off, all_host_contract, **req_kwargs
+        ).disabled
+
+        # Explicit snapshot overrides fail fast when no device-resident groups exist.
+        for override in (
+            dict(retraction_snapshot_host_gb=1.0),
+            dict(retraction_snapshot_ratio=0.5),
+            dict(retraction_snapshot_max_requests=4),
+            dict(debug_force_retraction_interval=2),
+        ):
+            with subtests.test(override=override):
+                args = ServerArgs(
+                    model="x",
+                    disaggregation_mode="decode",
+                    disable_kvstore=True,
+                    kv_offload_config=independent,
+                    **override,
+                )
+                assert args._retraction_snapshot_explicit
+                assert pickle.loads(pickle.dumps(args))._retraction_snapshot_explicit
+                with pytest.raises(ValueError, match="independent Host-only"):
+                    _retraction_pool_request(args, all_host_contract, **req_kwargs)
+
+        # Prefill role never retracts and ignores snapshot overrides even on an
+        # all-independent Host arena.
+        prefill = ServerArgs(
+            model="x",
+            disaggregation_mode="prefill",
+            disable_kvstore=True,
+            kv_offload_config=independent,
+            retraction_snapshot_ratio=0.5,
+        )
+        assert not prefill._retraction_snapshot_explicit
+        assert _retraction_pool_request(
+            prefill, all_host_contract, **req_kwargs
+        ).disabled
 
 
 if __name__ == "__main__":

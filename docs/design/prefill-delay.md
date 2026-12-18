@@ -82,10 +82,12 @@ unset preserves the local interval's scheduling and per-request bound.
 
 `Scheduler::ProbePrefillGate` answers two questions, read once per round:
 
-* `wants_prefill`: a resident chunk is waiting, **or** a new prompt is
-  waiting and the Device pool is at most `kPrefillWatermark` (0.9) full. A
-  prompt still waiting on its storage read counts as new work: it holds no
-  schedulable chunk or Device reservation yet.
+* `wants_prefill` is true for a resident chunk. A new prompt needs both
+  the shared Device pool and each independent mapped Host pool at or below
+  `kPrefillWatermark` (0.9). Host pressure counts distinct pages held by live tables
+  or retained in place by retraction images. Cache-only pages and pending
+  copy-in reservations do not raise this watermark. A prompt waiting for
+  a storage read counts as new work.
 * `has_decode_work`: the round would otherwise run a first decode or a
   decoding request.
 

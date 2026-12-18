@@ -1299,11 +1299,10 @@ class PrefillGraph:
         if not specs:
             return out
         contract = self.token_to_kv_pool.arena.runtime_contract
-        independent_groups = getattr(contract, "independent_group_ids", ())
         parent_offset = 0
         for spec in specs:
             packing = contract.virtual_packing[spec.group_id]
-            if spec.group_id in independent_groups:
+            if spec.group_id in contract.independent_group_ids:
                 # Independent Host groups own private page planes and do not
                 # share LCM parents with other groups.
                 first_block = torch.arange(1, bs + 1, dtype=torch.int32)

@@ -446,6 +446,13 @@ void SchedulerConfig::Validate() const {
         }
         for (std::size_t i = 0; i < cache_groups.size(); ++i) {
             const std::int32_t packing = host_group_packing[i];
+            if (cache_groups[i].l1_mapped_host_pool) {
+                if (packing != 0) {
+                    throw std::invalid_argument(
+                        "Scheduler: L1 mapped host groups do not use snapshot pool packing (expected 0)");
+                }
+                continue;
+            }
             if (packing <= 0 || packing % cache_groups[i].shard_count != 0) {
                 throw std::invalid_argument("Scheduler: Host packing must be positive and divisible by shard_count");
             }

@@ -495,6 +495,21 @@ class TestDummyGroupTablesTest:
             assert max(parents) < contract.num_lcm_blocks
             occupied.update(parents)
 
+    def test_independent_history_does_not_consume_shared_parents(self):
+        from dataclasses import replace
+
+        pool = _fake_pool(
+            specs=(_spec("index"), _spec("latent"), _spec("state", attn_kind="state"))
+        )
+        pool.arena.runtime_contract = replace(
+            pool.arena.runtime_contract, independent_group_ids=frozenset({"latent"})
+        )
+        tables = self._bare(_backend(), pool)._dummy_group_tables(2)
+
+        assert tables["index"][:, -1].tolist() == [1, 2]
+        assert tables["latent"][:, -1].tolist() == [1, 2]
+        assert tables["state"][:, -1].tolist() == [3, 4]
+
     def test_every_group_gets_a_real_block(self):
         backend = _backend()
         pool = _fake_pool(

@@ -52,7 +52,7 @@ enum class HostStoreCause : std::uint8_t { kPublication, kFinish, kRetraction, k
 // page alone is configured, so nothing is ever imaged), no blob slot free, a
 // pool too small for the image even with every published page on the Host,
 // or a Host L2 too small to take the published pages the pool cannot.
-enum class ImageShortfall : std::uint8_t { kNoPool, kBlobSlot, kSnapshotPool, kHostL2 };
+enum class ImageShortfall : std::uint8_t { kNoPool, kBlobSlot, kSnapshotPool, kHostL2, kL1MappedHost };
 
 // Owns the mechanics and asynchronous lifetime of transfers between Device and
 // Host cache tiers. Scheduling policy and request state transitions stay in
