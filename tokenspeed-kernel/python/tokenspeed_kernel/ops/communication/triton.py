@@ -1839,8 +1839,8 @@ def amd_rsag_all_gather_kernel(
     input_ptr,
     buffer_ptrs_dev,
     signal_pad_ptrs_dev,
-    LOCAL_NUMEL: tl.constexpr,
-    GLOBAL_OFFSET: tl.constexpr,
+    local_numel,
+    global_offset,
     RANK: tl.constexpr,
     WORLD_SIZE: tl.constexpr,
     BARRIER_PEER_LANES: tl.constexpr,
@@ -1851,18 +1851,21 @@ def amd_rsag_all_gather_kernel(
     tile_offsets = tl.arange(0, BLOCK_SIZE)
     buffer_ptrs = buffer_ptrs_dev.to(tl.pointer_type(tl.uint64))
 
+    # The element count and offset follow each batch's token split, so they
+    # are runtime values; the offset advances each peer's base in int64.
+    slice_offset = global_offset.to(tl.int64)
     for tile_start in range(
         pid * BLOCK_SIZE,
-        LOCAL_NUMEL,
+        local_numel,
         num_programs * BLOCK_SIZE,
     ):
         offsets = tile_start + tile_offsets
-        mask = offsets < LOCAL_NUMEL
+        mask = offsets < local_numel
         vals = tl.load(input_ptr + offsets, mask=mask, other=0.0)
 
         for peer in tl.static_range(0, WORLD_SIZE):
             peer_base = tl.load(buffer_ptrs + peer).to(tl.pointer_type(tl.bfloat16))
-            tl.store(peer_base + GLOBAL_OFFSET + offsets, vals, mask=mask)
+            tl.store(peer_base + slice_offset + offsets, vals, mask=mask)
 
     _amd_rsag_complete_grid(
         signal_pad_ptrs_dev,
@@ -1878,8 +1881,8 @@ def amd_rsag_reduce_scatter_kernel(
     buffer_ptrs_dev,
     signal_pad_ptrs_dev,
     output_ptr,
-    LOCAL_NUMEL: tl.constexpr,
-    GLOBAL_OFFSET: tl.constexpr,
+    local_numel,
+    global_offset,
     RANK: tl.constexpr,
     WORLD_SIZE: tl.constexpr,
     BARRIER_PEER_LANES: tl.constexpr,
@@ -1897,19 +1900,20 @@ def amd_rsag_reduce_scatter_kernel(
     tile_offsets = tl.arange(0, BLOCK_SIZE)
     buffer_ptrs = buffer_ptrs_dev.to(tl.pointer_type(tl.uint64))
 
+    slice_offset = global_offset.to(tl.int64)
     for tile_start in range(
         pid * BLOCK_SIZE,
-        LOCAL_NUMEL,
+        local_numel,
         num_programs * BLOCK_SIZE,
     ):
         offsets = tile_start + tile_offsets
-        mask = offsets < LOCAL_NUMEL
+        mask = offsets < local_numel
         acc = tl.zeros((BLOCK_SIZE,), dtype=tl.float32)
 
         for peer in tl.static_range(0, WORLD_SIZE):
             peer_base = tl.load(buffer_ptrs + peer).to(tl.pointer_type(tl.bfloat16))
             acc += tl.load(
-                peer_base + GLOBAL_OFFSET + offsets,
+                peer_base + slice_offset + offsets,
                 mask=mask,
                 other=0.0,
             ).to(tl.float32)
@@ -1943,6 +1947,13 @@ def amd_create_rsag_state(
         type(group) == dist.ProcessGroup
     ), f"Expected dist.ProcessGroup, got {type(group)}"
     device = device or torch.device(f"cuda:{torch.cuda.current_device()}")
+    # The kernels step through a rank's slice with int32 tile offsets (only
+    # the slice's start is int64), so the buffer, plus one tile past its end,
+    # must stay within int32 elements.
+    assert max_tokens * hidden_size + _AMD_RSAG_BLOCK_SIZE <= 2**31 - 1, (
+        f"AMD RS/AG buffer of {max_tokens} x {hidden_size} elements exceeds "
+        "int32 offsets"
+    )
     world_size = group.size()
     pad_bytes = _AMD_RSAG_SIGNAL_WORDS * 4
     symm_mem.set_signal_pad_size(max(symm_mem.get_signal_pad_size(), pad_bytes))
@@ -2003,8 +2014,8 @@ def amd_rsag_reduce_scatter(
         state.symm_mem_hdl.buffer_ptrs_dev,
         state.symm_mem_hdl.signal_pad_ptrs_dev,
         output,
-        LOCAL_NUMEL=local_numel,
-        GLOBAL_OFFSET=global_offset,
+        local_numel,
+        global_offset,
         RANK=state.symm_mem_hdl.rank,
         WORLD_SIZE=state.symm_mem_hdl.world_size,
         BARRIER_PEER_LANES=triton.next_power_of_2(state.symm_mem_hdl.world_size),
@@ -2048,8 +2059,8 @@ def amd_rsag_all_gather(
             hidden_states,
             state.symm_mem_hdl.buffer_ptrs_dev,
             state.symm_mem_hdl.signal_pad_ptrs_dev,
-            LOCAL_NUMEL=local_numel,
-            GLOBAL_OFFSET=global_offset,
+            local_numel,
+            global_offset,
             RANK=state.symm_mem_hdl.rank,
             WORLD_SIZE=state.symm_mem_hdl.world_size,
             BARRIER_PEER_LANES=triton.next_power_of_2(state.symm_mem_hdl.world_size),

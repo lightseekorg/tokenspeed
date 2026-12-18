@@ -28,6 +28,10 @@ any bit pattern, so it waits for all writers before reading. Both signal
 progress even on ranks with no rows. The next signal acknowledges the
 previous copy, so reuse needs no layer index or caller lifetime tracking.
 
+The AMD token all-gather and reduce-scatter take a rank's element count and
+offset in the symmetric buffer as runtime arguments: they follow each
+batch's token split across ranks, so one compiled kernel serves every split.
+
 In Kimi attention DP, the shared down projection writes directly into the
 TP group's reduce-scatter buffer in both eager execution and CUDA graphs.
 Routed experts communicate on a separate EP group. Eager execution and
