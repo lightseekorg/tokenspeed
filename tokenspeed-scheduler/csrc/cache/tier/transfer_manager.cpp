@@ -318,9 +318,8 @@ std::vector<HostPublication> TierTransferManager::CompleteWriteBack(std::uint32_
             continue;
         }
         const std::size_t num_members = segment->segment.members.size();
-        // Release this segment's preservation holds before settling the next one.
         std::vector<HostPublication> settled =
-            coordinator_.Host().SettleEvictedSegment(std::exchange(segment->segment, {}), /*placed_on_host=*/true);
+            coordinator_.Host().SettleEvictedSegment(std::move(segment->segment), /*placed_on_host=*/true);
         eviction_stats.cancelled += num_members - settled.size();
         published.insert(published.end(), std::make_move_iterator(settled.begin()),
                          std::make_move_iterator(settled.end()));
@@ -440,10 +439,11 @@ std::optional<WriteBackOperation> TierTransferManager::StartEvictionStores() {
         // A key's later members share the block its row was placed in.
         for (CacheEvictor::EvictedBlock& member : segments[s].members) {
             if (!member.host_block) {
-                const std::size_t row = *row_of_key.Find(&member.pending.key());
-                _assert(row >= row_range.first_row && row < row_range.past_end_row,
+                const std::size_t* row = row_of_key.Find(&member.pending.key());
+                _assert(row != nullptr, "a repeated store key has a placement row");
+                _assert(*row >= row_range.first_row && *row < row_range.past_end_row,
                         "the segments recording a key are merged into one");
-                member.host_block = segments[s].members[member_of_row[row]].host_block;
+                member.host_block = segments[s].members[member_of_row[*row]].host_block;
                 ++stats.in_flight;  // queued twice in this drain
             }
         }
@@ -534,6 +534,7 @@ std::vector<std::unordered_set<std::int32_t>> TierTransferManager::LoadBackDesti
 }
 
 TierTransferManager::InFlightHostBlocks TierTransferManager::inFlightHostBlocks() const {
+    if (write_backs_.empty()) return {};
     InFlightHostBlocks by_key;
     std::size_t tickets = 0;
     for (const auto& [op_id, write_back] : write_backs_) tickets += write_back.tickets.size();

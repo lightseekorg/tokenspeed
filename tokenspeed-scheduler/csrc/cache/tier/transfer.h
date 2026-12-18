@@ -26,7 +26,6 @@
 #include <cstdint>
 #include <functional>
 #include <string>
-#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -58,7 +57,8 @@ struct CacheTransferHash {
         };
         combine(transfer.source_page);
         combine(transfer.destination_page);
-        return seed;
+        // Packed source and destination pages can share a power-of-two stride.
+        return detail::MixHashBits(seed);
     }
 };
 
@@ -84,6 +84,8 @@ struct WriteBackOperation {
     bool source_pinned{false};
 };
 
+namespace internal_transfer {
+
 // Keep the rows intact until the last duplicate check. Moving a hash
 // earlier would change the key an earlier row contributes to this index.
 template <typename Operation>
@@ -91,36 +93,51 @@ void CheckTransferRows(const std::vector<Operation>& ops, const char* empty_erro
     struct TransferKey {
         const CacheTransfer& operator()(const CacheTransfer* row) const { return *row; }
     };
-    FlatPointerIndex<const CacheTransfer*, CacheTransfer, TransferKey, CacheTransferHash> seen{nullptr};
+    std::size_t row_count = 0;
     for (const auto& op : ops) {
-        _assert(!op.transfers.empty(), empty_error);
+        // Snapshot operations also carry a slot-state blob, so they allow zero rows.
+        if (empty_error != nullptr) _assert(!op.transfers.empty(), empty_error);
+        row_count += op.transfers.size();
+    }
+    FlatPointerIndex<const CacheTransfer*, CacheTransfer, TransferKey, CacheTransferHash> seen{nullptr};
+    seen.Reserve(row_count);
+    for (const auto& op : ops) {
         for (const CacheTransfer& row : op.transfers) {
             _assert(seen.FindOrInsert(row, [&] { return &row; }).second, duplicate_error);
         }
     }
 }
 
-template <typename Batch>
-void AppendTransferColumns(Batch& batch, std::vector<CacheTransfer>& transfers) {
+template <typename Batch, typename Rows, typename AppendKey>
+void AppendTransferColumns(Batch& batch, Rows& transfers, AppendKey append_key) {
     const std::size_t count = transfers.size();
     auto& groups = batch.group_ids.emplace_back();
     auto& sources = batch.src_pages.emplace_back();
     auto& destinations = batch.dst_pages.emplace_back();
-    auto& hashes = batch.content_hashes.emplace_back();
-    auto& offsets = batch.page_offsets.emplace_back();
     groups.reserve(count);
     sources.reserve(count);
     destinations.reserve(count);
-    hashes.reserve(count);
-    offsets.reserve(count);
     for (auto& transfer : transfers) {
         groups.push_back(transfer.group_id);
         sources.push_back(transfer.source_page);
         destinations.push_back(transfer.destination_page);
-        hashes.push_back(std::move(transfer.content_hash));
-        offsets.push_back(transfer.page_offset);
+        append_key(transfer);
     }
 }
+
+template <typename Batch>
+void MoveTransferColumns(Batch& batch, std::vector<CacheTransfer>& transfers) {
+    auto& hashes = batch.content_hashes.emplace_back();
+    auto& offsets = batch.page_offsets.emplace_back();
+    hashes.reserve(transfers.size());
+    offsets.reserve(transfers.size());
+    AppendTransferColumns(batch, transfers, [&](CacheTransfer& row) {
+        hashes.push_back(std::move(row.content_hash));
+        offsets.push_back(row.page_offset);
+    });
+}
+
+}  // namespace internal_transfer
 
 // Every op on the wire carries at least one transfer, and no (group, source,
 // destination) repeats within one plan: a store skips keys already in flight
@@ -141,9 +158,10 @@ struct WriteBackBatch {
     std::vector<bool> source_pinned;
 
     explicit WriteBackBatch(std::vector<WriteBackOperation> ops) {
-        CheckTransferRows(ops, "write-back op carries no transfers", "duplicate write-back transfer within one plan");
+        internal_transfer::CheckTransferRows(ops, "write-back op carries no transfers",
+                                             "duplicate write-back transfer within one plan");
         for (auto& op : ops) {
-            AppendTransferColumns(*this, op.transfers);
+            internal_transfer::MoveTransferColumns(*this, op.transfers);
             op_ids.push_back(op.op_id);
             source_pinned.push_back(op.source_pinned);
         }
@@ -181,11 +199,12 @@ struct LoadBackBatch {
     std::vector<std::vector<std::int32_t>> page_offsets;
 
     explicit LoadBackBatch(std::vector<LoadBackOperation> ops) {
-        CheckTransferRows(ops, "load-back op carries no transfers", "duplicate load-back transfer within one plan");
+        internal_transfer::CheckTransferRows(ops, "load-back op carries no transfers",
+                                             "duplicate load-back transfer within one plan");
         for (auto& op : ops) {
             request_ids.push_back(std::move(op.request_id));
             telemetry.push_back(op.telemetry);
-            AppendTransferColumns(*this, op.transfers);
+            internal_transfer::MoveTransferColumns(*this, op.transfers);
             op_ids.push_back(op.op_id);
         }
     }
@@ -249,24 +268,6 @@ struct SnapshotRestoreOperation {
     RestoreTelemetry telemetry;
 };
 
-namespace internal_transfer {
-
-// No (group, source, destination) repeats within one plan; an op's row set
-// may be empty only when it carries another payload (the slot-state blob).
-inline void AppendTransfers(std::unordered_set<CacheTransfer, CacheTransferHash>& seen,
-                            const std::vector<CacheTransfer>& transfers, std::vector<std::uint32_t>& group_ids,
-                            std::vector<std::int32_t>& src_pages, std::vector<std::int32_t>& dst_pages,
-                            const char* what) {
-    for (const CacheTransfer& transfer : transfers) {
-        _assert(seen.insert(transfer).second, what);
-        group_ids.push_back(transfer.group_id);
-        src_pages.push_back(transfer.source_page);
-        dst_pages.push_back(transfer.destination_page);
-    }
-}
-
-}  // namespace internal_transfer
-
 struct SnapshotStoreBatch {
     std::vector<std::uint32_t> op_ids;
     std::vector<std::string> request_ids;
@@ -277,23 +278,16 @@ struct SnapshotStoreBatch {
     std::vector<std::vector<std::int32_t>> dst_pages;
 
     explicit SnapshotStoreBatch(const std::vector<SnapshotStoreOperation>& ops) {
-        std::unordered_set<CacheTransfer, CacheTransferHash> seen;
+        internal_transfer::CheckTransferRows(ops, /*empty_error=*/nullptr,
+                                             "duplicate snapshot store transfer within one plan");
         for (const SnapshotStoreOperation& op : ops) {
             _assert(op.request_pool_index >= 0 && op.snapshot_slot >= 0,
                     "snapshot store op must name the victim's request slot and its blob slot");
-            std::vector<std::uint32_t> operation_groups;
-            std::vector<std::int32_t> operation_sources;
-            std::vector<std::int32_t> operation_destinations;
-            internal_transfer::AppendTransfers(seen, op.transfers, operation_groups, operation_sources,
-                                               operation_destinations,
-                                               "duplicate snapshot store transfer within one plan");
+            internal_transfer::AppendTransferColumns(*this, op.transfers, [](const CacheTransfer&) {});
             op_ids.push_back(op.op_id);
             request_ids.push_back(op.request_id);
             request_pool_indices.push_back(op.request_pool_index);
             snapshot_slots.push_back(op.snapshot_slot);
-            group_ids.push_back(std::move(operation_groups));
-            src_pages.push_back(std::move(operation_sources));
-            dst_pages.push_back(std::move(operation_destinations));
         }
     }
 
@@ -315,36 +309,28 @@ struct SnapshotRestoreBatch {
     std::vector<std::vector<std::uint8_t>> source_tiers;
 
     explicit SnapshotRestoreBatch(const std::vector<SnapshotRestoreOperation>& ops) {
-        std::unordered_set<CacheTransfer, CacheTransferHash> seen;
+        internal_transfer::CheckTransferRows(ops, /*empty_error=*/nullptr,
+                                             "duplicate snapshot restore transfer within one plan");
         for (const SnapshotRestoreOperation& op : ops) {
             telemetry.push_back(op.telemetry);
             _assert(op.request_pool_index >= 0 && op.snapshot_slot >= 0,
                     "snapshot restore op must name the new request slot and its blob slot");
             _assert(op.source_tier.size() == op.transfers.size(), "every restore row names its source tier");
-            std::vector<std::uint32_t> operation_groups;
-            std::vector<std::int32_t> operation_sources;
-            std::vector<std::int32_t> operation_destinations;
-            std::vector<std::string> operation_hashes;
-            std::vector<std::int32_t> operation_offsets;
-            std::vector<std::uint8_t> operation_tiers;
-            internal_transfer::AppendTransfers(seen, op.transfers, operation_groups, operation_sources,
-                                               operation_destinations,
-                                               "duplicate snapshot restore transfer within one plan");
-            for (std::size_t i = 0; i < op.transfers.size(); ++i) {
-                operation_hashes.push_back(op.transfers[i].content_hash);
-                operation_offsets.push_back(op.transfers[i].page_offset);
-                operation_tiers.push_back(static_cast<std::uint8_t>(op.source_tier[i]));
-            }
+            auto& hashes = content_hashes.emplace_back();
+            auto& offsets = page_offsets.emplace_back();
+            hashes.reserve(op.transfers.size());
+            offsets.reserve(op.transfers.size());
+            internal_transfer::AppendTransferColumns(*this, op.transfers, [&](const CacheTransfer& row) {
+                hashes.push_back(row.content_hash);
+                offsets.push_back(row.page_offset);
+            });
+            auto& tiers = source_tiers.emplace_back();
+            tiers.reserve(op.source_tier.size());
+            for (const HostTier tier : op.source_tier) tiers.push_back(static_cast<std::uint8_t>(tier));
             op_ids.push_back(op.op_id);
             request_ids.push_back(op.request_id);
             request_pool_indices.push_back(op.request_pool_index);
             snapshot_slots.push_back(op.snapshot_slot);
-            group_ids.push_back(std::move(operation_groups));
-            src_pages.push_back(std::move(operation_sources));
-            dst_pages.push_back(std::move(operation_destinations));
-            content_hashes.push_back(std::move(operation_hashes));
-            page_offsets.push_back(std::move(operation_offsets));
-            source_tiers.push_back(std::move(operation_tiers));
         }
     }
 

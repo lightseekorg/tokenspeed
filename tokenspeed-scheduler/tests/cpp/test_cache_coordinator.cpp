@@ -10342,7 +10342,9 @@ TEST_F(SegmentEvictionTest, ASessionWithoutADeviceCheckpointLeavesFromItsSuffix)
         EXPECT_TRUE(static_cast<bool>(member.host_block)) << "held on the Host since it was stored there";
     }
     EXPECT_EQ(order, (std::vector<std::string>{hashes_[5], hashes_[4], hashes_[3], hashes_[2]}));
+    ASSERT_EQ(coordinator_.Host().NumPinnedHostCachedBlocks(), 4);
     coordinator_.Host().SettleEvictedSegment(std::move(segments[0]), /*placed_on_host=*/true);
+    EXPECT_EQ(coordinator_.Host().NumPinnedHostCachedBlocks(), 0);
 
     for (std::size_t page = 0; page < 6; ++page) {
         EXPECT_EQ(coordinator_.GroupPrefixIndex(0).Contains(pool_, Key(hashes_[page], 0)), page < 2) << "page " << page;
@@ -13824,6 +13826,24 @@ TEST_F(WriteBackTransactionTest, ASegmentDroppedUnsettledReleasesItsStores) {
         coordinator_.Prober().EvictionStoresExtendPrefix(prompt, coordinator_.Prober().ProbePromptPrefix(prompt)));
     EXPECT_EQ(Tree().Find(tail.hash), nullptr);
     EXPECT_EQ(coordinator_.NumTailEntries(), tails_before - 1);
+}
+
+TEST_F(WriteBackTransactionTest, RefusedPlacementReleasesExistingHostCopiesAtSettlement) {
+    std::vector<BlockTable> tables(4);
+    PublishFinal(tables, MakeTokens(18));
+    coordinator_.Free(tables);
+    const CacheKey key = Key(hashes_.front(), 0);
+    StoreOnHost(key);
+    EvictOldest();
+    auto segments = coordinator_.TakeEvictedSegments();
+    ASSERT_EQ(segments.size(), 1u);
+    ASSERT_EQ(coordinator_.Host().NumPinnedHostCachedBlocks(), 1);
+
+    // The drain still owns the segment array when it considers the next segment.
+    EXPECT_TRUE(
+        coordinator_.Host().SettleEvictedSegment(std::move(segments.front()), /*placed_on_host=*/false).empty());
+    EXPECT_TRUE(coordinator_.Host().ContainsHostCachedBlock(key));
+    EXPECT_EQ(coordinator_.Host().NumPinnedHostCachedBlocks(), 0);
 }
 
 TEST_F(WriteBackTransactionTest, RefusedPlacementStopsWaitingForRecordedKeys) {
