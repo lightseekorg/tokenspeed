@@ -167,9 +167,9 @@ every token id returns that position's whole distribution.
 
 One request may name at most 4,194,304 token ids in all, repeats counted;
 split a larger set across requests. The ingress returns an HTTP
-`400 Bad Request` status code for a request over that limit, with a number
-of lists other than `len(input_ids) - logprob_start_len - 1` (so
-`logprob_start_len` must be 0 or more), with an id outside the vocabulary,
+`400 Bad Request` status code for a request over that limit, with
+`logprob_start_len` left at `-1`, with a number of lists other than
+`len(input_ids) - logprob_start_len - 1`, with an id outside the vocabulary,
 or without `return_logprob`. The lists are computed where the top
 candidates are, so they need `--logprob-order torch` and are refused under
 pipeline parallelism and with disaggregated prefill and decode. They work

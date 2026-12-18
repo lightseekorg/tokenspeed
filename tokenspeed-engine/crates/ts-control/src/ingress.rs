@@ -170,6 +170,11 @@ impl LogprobServability {
         input_len: i64,
         vocab_size: i64,
     ) -> Option<String> {
+        // The default start (-1) scores no prompt position, so the lists
+        // have none to belong to: name the missing option, not a count.
+        if start < 0 {
+            return Some("token_ids_logprob_rows needs logprob_start_len >= 0.".to_owned());
+        }
         let scored = input_len - start - 1;
         let shape = || {
             format!(
@@ -178,7 +183,7 @@ impl LogprobServability {
                 scored.max(0)
             )
         };
-        if start < 0 || rows.len() as i64 != scored {
+        if rows.len() as i64 != scored {
             return Some(shape());
         }
         // The cap before the id scan: an oversized request costs only its
@@ -1583,9 +1588,15 @@ mod tests {
         for request in [
             rows("e", 1, vec![vec![1000], vec![]]),
             rows("f", 1, vec![vec![], vec![-1]]),
-            rows("g", -1, vec![]),
         ] {
             assert!(refused(request, &limits).contains("token_ids_logprob_rows must be"));
+        }
+        // The default start, with no list or with one per prompt token.
+        for lists in [vec![], vec![vec![7]; 4]] {
+            assert_eq!(
+                refused(rows("g", -1, lists), &limits),
+                "Invalid request: token_ids_logprob_rows needs logprob_start_len >= 0."
+            );
         }
         // One id over the cap, counted over the request's lists (the second
         // alone is at the cap), is refused on the list lengths before any id
