@@ -61,7 +61,7 @@ MXFP4 draft experts. They don't change the target's verify.
 ### Choose a checkpoint
 
 AMD MI350X and MI355X (`gfx950`) serve two AMD Quark checkpoint layouts. The
-Qwen3.8 Flash Next recipes make both, and they apply unchanged to the Qwen4
+Qwen3.8-Flash-Next recipes make both, and they apply unchanged to the Qwen4
 MoE layout:
 
 - MXFP4: routed and shared experts in MXFP4 with dynamic MXFP4 activations,
@@ -141,7 +141,7 @@ The launch command above serves one GPU at TP1. The following notes tune it:
   up to 5% shorter at 60K tokens and more (the sparse attention reads half
   the bytes). GSM8K accuracy and long-context retrieval are unchanged.
 - The host KV cache, state checkpoint and PLE options of the
-  [Qwen3.8 Flash Next AMD recipe](qwen3-8-flash-next.md#start-on-amd) apply
+  [Qwen3.8-Flash-Next AMD recipe](qwen3-8-flash-next.md#start-on-amd) apply
   unchanged.
 
 ### Serve several GPUs in one server
