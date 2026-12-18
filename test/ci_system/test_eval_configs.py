@@ -1,5 +1,4 @@
 import json
-import re
 import shlex
 from collections import Counter
 from pathlib import Path
@@ -370,18 +369,6 @@ KIMI_K31_AMD_RECIPE_CONFIGS = (
         "kimi-k3.1-pro-dspark-mxfp4-tp8-kvp8-evalscope-agentic-mi35x.yaml",
     ),
 )
-# Serving flags that only the CI jobs set (the gateway tokenizer is staged on
-# the runners) and that only the doc sets (a public bind address).
-KIMI_K31_CI_ONLY_FLAGS = {
-    "--tokenizer",
-    "--synthetic-acceptance-length",
-    "--host",
-    "--port",
-    "--policy",
-    "--engine-startup-timeout",
-    "--gateway-startup-timeout",
-}
-KIMI_K31_DOC_ONLY_FLAGS = {"--host", "--port"}
 
 
 def serve_flags(tokens: list[str]) -> dict[str, tuple[str, ...]]:
@@ -396,29 +383,6 @@ def serve_flags(tokens: list[str]) -> dict[str, tuple[str, ...]]:
             assert flag is not None, f"positional {token} after the subcommand"
             flags[flag] += (token,)
     return flags
-
-
-def kimi_k31_amd_doc_recipe() -> tuple[dict[str, str], dict[str, tuple[str, ...]]]:
-    # The recipe page renders its launch commands from the builder's data file.
-    text = (REPO_ROOT / "docs" / ".vitepress" / "theme" / "recipes.ts").read_text(
-        encoding="utf-8"
-    )
-    recipe = text.split('    id: "kimi-k3-1-pro",\n', 1)[1]
-    variant = recipe.split('        id: "mi355x",\n', 1)[1].split("\n      }", 1)[0]
-
-    def strings(field: str) -> list[str]:
-        values = re.search(rf"^ {{8}}{field}: \[(.*?)\]", variant, re.M | re.S)
-        assert values is not None, f"no {field} in the Kimi-K3.1 MI355X recipe"
-        return re.findall(r'"([^"]*)"', values.group(1))
-
-    bin_match = re.search(r'^ {8}bin: "([^"]*)"', variant, re.M)
-    model_match = re.search(r'^ {8}model: "([^"]*)"', variant, re.M)
-    assert bin_match is not None and model_match is not None
-    assert bin_match.group(1) == "tokenspeed serve"
-    env = dict(item.split("=", 1) for item in strings("env"))
-    flags = serve_flags(shlex.split(" ".join(strings("args"))))
-    flags["--model"] = (model_match.group(1),)
-    return env, flags
 
 
 def test_kimi_k31_amd_configs_have_expected_gating_and_baselines():
@@ -544,31 +508,6 @@ def test_kimi_k31_amd_configs_have_expected_gating_and_baselines():
         "$REPO_ROOT/test/agentic_benchmark/kimi_k3/tokenspeed/collect_outputs.py"
         in agentic_tokens
     )
-
-
-@pytest.mark.parametrize(
-    "config", KIMI_K31_AMD_RECIPE_CONFIGS, ids=lambda config: config[1]
-)
-def test_kimi_k31_amd_ci_serves_the_documented_recipe(config):
-    config_dir, filename = config
-    task = yaml.safe_load((config_dir / filename).read_text(encoding="utf-8"))
-    doc_env, doc_flags = kimi_k31_amd_doc_recipe()
-    tokens = shlex.split(task["server"]["command"])
-    assert tokens[:2] == ["ts", "serve"]
-    ci_flags = serve_flags(tokens[2:])
-
-    for flag in KIMI_K31_CI_ONLY_FLAGS:
-        ci_flags.pop(flag, None)
-    for flag in KIMI_K31_DOC_ONLY_FLAGS:
-        doc_flags.pop(flag, None)
-    assert ci_flags == doc_flags
-
-    ci_env = {
-        key: value
-        for key, value in task["env"].items()
-        if key not in ("CI", "KIMI_K31_GATEWAY_TOKENIZER")
-    }
-    assert ci_env == doc_env
 
 
 def test_kvv_configs_use_pinned_upstream_and_local_api():

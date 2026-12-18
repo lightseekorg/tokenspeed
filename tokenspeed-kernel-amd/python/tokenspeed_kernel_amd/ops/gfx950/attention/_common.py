@@ -198,12 +198,10 @@ def _wave_maxima_unchanged(m_old, m_new):
 
 @gluon.constexpr_function
 def padded_shared_layout(operand_layout, shape, dtype, is_k_contig):
-    # Take only the built-in's padding, not its swizzle: the swizzle scatters the
-    # contraction dim across banks, making the LDS write stride non-constant, so it
-    # can't lower through async_copy's affine [1, 0] load. Padding-only is affine
-    # and DMA-legal.
-    # TODO(perf): to also use the swizzle, co-design a matched load layout so the
-    # DMA stays legal.
+    # Take only the built-in's padding, not its row order, so the row-major
+    # copy layout of attention_layouts can fill it with direct-to-LDS loads.
+    # kv_shared_layout keeps the row order, which avoids bank conflicts, and
+    # pairs with async_copy_layout.
     api = gl.amd.cdna4.compute_efficient_padded_shared_layout(
         operand_layout, shape, dtype, is_k_contig=is_k_contig
     )
@@ -212,6 +210,60 @@ def padded_shared_layout(operand_layout, shape, dtype, is_k_contig):
     assert len(pairs) == 1, "expected a single interval padding pair from the built-in"
     return gl.PaddedSharedLayout.with_identity_for(
         [[int(pairs[0][0]), int(pairs[0][1])]], shape, [1, 0]
+    )
+
+
+@gluon.constexpr_function
+def kv_shared_layout(operand_layout, block_n, dim, dtype, is_key):
+    """Shared layout of a [block_n, dim] key or value tile read as a B operand.
+
+    Keys are read through permute([1, 0]) as the QK^T operand, values directly
+    as the PV operand. This is the built-in's full layout, row order
+    included: with its padding alone, the rows that one LDS read serves
+    together share banks (4-way for 16-bit keys with 128 columns). Copies into
+    it use async_copy_layout(), whose lanes follow the permuted row order.
+    """
+    # The built-in takes the B operand as [K, N]. Keys are stored [N, K].
+    shape = [dim, block_n] if is_key else [block_n, dim]
+    api = gl.amd.cdna4.compute_efficient_padded_shared_layout(
+        operand_layout, shape, dtype, is_k_contig=is_key
+    )
+    assert api is not None, "no CDNA4 padded shared layout for this operand/dtype"
+    bases = [[b[1], b[0]] if is_key else list(b) for b in api.offset_bases]
+    return gl.PaddedSharedLayout(
+        [[int(i), int(p)] for i, p in api.interval_padding_pairs],
+        bases,
+        [],
+        [block_n, dim],
+    )
+
+
+@gluon.constexpr_function
+def async_copy_layout(smem_layout, vec, num_warps):
+    """Copy layout that fills a padded smem_layout with direct-to-LDS loads.
+
+    Each lane loads vec contiguous elements. Lanes and then waves follow the
+    layout's offset order, so every wave writes one contiguous run, which
+    buffer_load_to_shared requires; the remaining offset bits become
+    registers. Waves beyond the tile repeat the copies of the first ones.
+    """
+    bases = [list(b) for b in smem_layout.offset_bases]
+    vec_bits = vec.bit_length() - 1
+    warp_bits = num_warps.bit_length() - 1
+    assert vec == 1 << vec_bits and num_warps == 1 << warp_bits
+    lane_end = vec_bits + 6
+    assert len(bases) >= lane_end, "tile smaller than one wave's copy"
+    # Padding inside a wave's run would break its contiguity.
+    interval = min(i for i, _ in smem_layout.interval_padding_pairs)
+    assert interval >= 64 * vec, "padding interval shorter than one wave's copy"
+    warp_end = min(lane_end + warp_bits, len(bases))
+    broadcast = [[0] * len(bases[0])] * (lane_end + warp_bits - warp_end)
+    return gl.DistributedLinearLayout(
+        reg_bases=bases[:vec_bits] + bases[warp_end:],
+        lane_bases=bases[vec_bits:lane_end],
+        warp_bases=bases[lane_end:warp_end] + broadcast,
+        block_bases=[],
+        shape=list(smem_layout.shape),
     )
 
 

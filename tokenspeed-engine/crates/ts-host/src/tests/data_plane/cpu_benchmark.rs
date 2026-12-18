@@ -24,7 +24,7 @@
 //! completed_result exporter called by HostDataPlane.complete. This does
 //! not invoke a model, synchronize a GPU event, or replace the Rust extractor.
 
-use super::{complete, interpreter};
+use super::{complete, interpreter, CompletionStamp, TopLogprobBuffers};
 use pyo3::{prelude::*, types::PyDict};
 use rustix::time::{clock_gettime, ClockId};
 use serde_json::{json, Value};
@@ -223,15 +223,21 @@ fn exported_buffers_remain_readable_by_the_legacy_sequence_extractor() {
         Option<Vec<Vec<i32>>>,
         Option<(u64, f64)>,
         Option<Vec<i32>>,
-        Option<(Option<Vec<f64>>, Option<TopLogprobs>, Option<TopLogprobs>)>,
+        Option<(
+            Option<Vec<f64>>,
+            Option<TopLogprobs>,
+            Option<TopLogprobs>,
+            Option<TopLogprobBuffers>,
+        )>,
         Option<Vec<f64>>,
+        Option<Vec<i32>>,
     );
     interpreter();
     Python::attach(|py| {
         let plane = plane(py, 3, 17, "prompt", 5);
-        // This is the complete pre-buffer result type. The production
-        // exporter must remain consumable during a mixed-version upgrade.
-        let legacy: Legacy = plane
+        // Read the current completion layout with the legacy sequence
+        // conversions for logprobs, independently of the buffer reader.
+        let (_stamp, legacy): (Py<CompletionStamp>, Legacy) = plane
             .call_method1("complete", (py.None(),))
             .unwrap()
             .extract()
@@ -239,7 +245,9 @@ fn exported_buffers_remain_readable_by_the_legacy_sequence_extractor() {
         assert_eq!(legacy.0, [120000; 3]);
         assert_eq!(legacy.1, [1; 3]);
         assert_eq!(legacy.2.unwrap(), [-0.5; 3]);
-        let (input, input_top, output_top) = legacy.7.unwrap();
+        let (input, input_top, output_top, binary) = legacy.7.unwrap();
+        assert!(binary.is_none());
+        assert!(legacy.9.is_none());
         assert_eq!(input.unwrap(), vec![-1.25; 48]);
         assert_eq!(
             input_top.unwrap(),

@@ -7,15 +7,9 @@ hardware or AMD gfx950.
 
 ## Launch the server
 
-Select your hardware and the features you need. For the 2-node NVIDIA
-configuration, also select the node: only `--node-rank` differs between the
-nodes. The builder prints the launch command and the request that verifies
-the server. Hardware without a command for this model is unavailable.
+Select your hardware and the features you need.
 
 <RecipeBuilder :models="['beam']" />
-
-Replace the checkpoint placeholders with local checkpoint paths. A ready
-server returns HTTP `200 OK` to the readiness request.
 
 ## Serve Beam on NVIDIA
 
