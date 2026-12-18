@@ -20,7 +20,7 @@
 
 """Tests for the DSA decode indexer top-k backends.
 
-Covers the per-solution wrappers behind ``deep_gemm_dsa_decode_topk`` (the GVR
+Covers the shared DeepGEMM and TRT-LLM decode selection path (the GVR
 top-k it takes on SM 10.x is under ``test/nvidia/ops/attention``):
   * ``ragged_decode_topk`` errors when the CUDA persistent kernel is unavailable.
   * ``deterministic_decode_topk`` (flashinfer) pre-masked fallback path.
@@ -41,9 +41,11 @@ import pytest
 import torch
 from tokenspeed_kernel.ops.attention.dsa import cuda as cuda_dsa_topk
 from tokenspeed_kernel.ops.attention.dsa import flashinfer as fi_dsa_topk
+from tokenspeed_kernel.ops.attention.dsa import gvr_topk, paged_topk, trtllm_cutedsl
 from tokenspeed_kernel.ops.attention.dsa.deep_gemm import _widen_logits_rows
 from tokenspeed_kernel.ops.attention.dsa.triton import (
     combine_topk_weights,
+    mark_forced_initial_local_logits,
     quantize_index_query_weights,
 )
 
@@ -100,6 +102,84 @@ def test_deterministic_decode_topk_falls_back_to_flashinfer(monkeypatch):
     assert calls["deterministic"] is True
     assert calls["tie_break"] == "small"
     assert calls["dsa_graph_safe"] is True
+
+
+@pytest.mark.parametrize("logits_dtype", [torch.float32, torch.bfloat16])
+def test_fp8_decode_reuses_writer_query_and_folded_weights(logits_dtype):
+    q = torch.randn(4, 32, 128).to(torch.float8_e4m3fn)
+    weights = torch.randn(4, 32)
+    query, folded = trtllm_cutedsl._prepare_fp8_decode_inputs(
+        q, weights, 1.0, logits_dtype
+    )
+    assert query is q
+    if logits_dtype == torch.float32:
+        assert folded is weights
+    torch.testing.assert_close(folded, weights.to(logits_dtype), rtol=0, atol=0)
+    with pytest.raises(ValueError, match="unit scales"):
+        trtllm_cutedsl._prepare_fp8_decode_inputs(q, weights, 0.125, logits_dtype)
+    with pytest.raises(ValueError, match="unit scales"):
+        trtllm_cutedsl._prepare_fp8_decode_inputs(
+            q, weights.bfloat16(), 1.0, logits_dtype
+        )
+    with pytest.raises(ValueError, match="unit scales"):
+        trtllm_cutedsl._prepare_fp8_decode_inputs(q, weights[:, ::2], 1.0, logits_dtype)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_row_invariant_topk_masks_verify_rows_and_breaks_ties(monkeypatch, dtype):
+    # Only the FlashInfer device operation needs a CPU substitute.
+    def top_k(values, k, *, deterministic, tie_break, dsa_graph_safe):
+        return None, values.argsort(descending=True, stable=True)[:, :k]
+
+    monkeypatch.setattr(fi_dsa_topk, "top_k", top_k)
+    monkeypatch.setattr(fi_dsa_topk, "TopKTieBreak", SimpleNamespace(SMALL="small"))
+    lengths = torch.tensor([2, 5], dtype=torch.int32)
+    visible = gvr_topk.causal_row_lengths(lengths, 3)
+    scores = torch.tensor([[1, 2, 2, 3, 4, 99]], dtype=dtype).repeat(6, 1)
+    selected = torch.empty((6, 2), dtype=torch.int32)
+    fi_dsa_topk.row_invariant_topk(scores, visible, selected, 2)
+    selected.masked_fill_(selected >= visible[:, None], -1)
+    assert selected.tolist() == [[-1, -1], [0, -1], [1, 0], [1, 2], [3, 1], [4, 3]]
+
+
+@requires_cuda
+def test_forced_windows_past_int32_row_offset():
+    # Touch only three short rows. The final row starts past 2**31 elements.
+    stride = (1 << 30) + 16
+    scores = torch.empty_strided(
+        (3, 4), (stride, 1), dtype=torch.bfloat16, device="cuda"
+    )
+    scores.zero_()
+    lengths = torch.tensor([0, 1, 4], dtype=torch.int32, device=scores.device)
+    mark_forced_initial_local_logits(scores, lengths, initial_tokens=1, local_tokens=1)
+    inf = float("inf")
+    assert scores.tolist() == [[0, 0, 0, 0], [inf, 0, 0, 0], [inf, 0, 0, inf]]
+
+
+@pytest.mark.parametrize("strided", ["slots", "counts"])
+def test_decode_topk_refuses_non_unit_output_strides(strided):
+    slots = torch.empty((2, 4), dtype=torch.int32)
+    counts = torch.empty(2, dtype=torch.int32)
+    if strided == "slots":
+        slots = torch.empty((2, 8), dtype=torch.int32)[:, ::2]
+    else:
+        counts = torch.empty(4, dtype=torch.int32)[::2]
+    with pytest.raises(ValueError, match="stride|contiguous"):
+        paged_topk.decode_topk_from_logits(
+            torch.zeros(2, 8),
+            torch.tensor([8, 8], dtype=torch.int32),
+            torch.tensor([[0], [1]], dtype=torch.int32),
+            page_size=8,
+            topk=4,
+            q_len_per_req=1,
+            max_seq_len=8,
+            out=slots,
+            lens_out=counts,
+            initial_tokens=0,
+            local_tokens=0,
+            slot_order="selection",
+            batch_invariant=True,
+        )
 
 
 # ---------------------------------------------------------------------------

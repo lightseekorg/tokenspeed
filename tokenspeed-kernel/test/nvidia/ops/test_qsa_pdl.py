@@ -804,11 +804,12 @@ def test_dsa_persistent_decode_preserves_global_pdl(
     for package in ("deep_gemm", "deep_ep"):
         pytest.importorskip(package)
     from tokenspeed_kernel.ops.attention.dsa import deep_gemm as dsa
+    from tokenspeed_kernel.ops.attention.dsa import paged_topk
 
     if not has_ragged_decode_topk():
         pytest.skip("CUDA persistent top-k is unavailable")
     # Exercise the persistent top-k, which the decode leaf takes where GVR does not run.
-    monkeypatch.setattr(dsa, "has_gvr_topk", lambda: False)
+    monkeypatch.setattr(paged_topk, "has_gvr_topk", lambda: False)
     torch.manual_seed(397)
     page, heads, dim, topk = 64, 32, 128, 512
     query = torch.randn(rows, heads, dim, device="cuda", dtype=torch.bfloat16)
@@ -880,10 +881,10 @@ def test_dsa_persistent_decode_preserves_global_pdl(
 def test_gvr_topk_waits_for_scores_and_lengths(
     enabled, prefill, dtype, columns, restore_pdl
 ):
-    from tokenspeed_kernel.ops.attention.dsa import cute_dsl
+    from tokenspeed_kernel.ops.attention.dsa import gvr_topk
     from utils import assert_no_cute_compile
 
-    if not cute_dsl.has_gvr_topk():
+    if not gvr_topk.has_gvr_topk():
         pytest.skip("requires GVR top-k")
     rows, k = 4, 512
     starts = (
@@ -902,10 +903,17 @@ def test_gvr_topk_waits_for_scores_and_lengths(
     def select():
         _publish(inputs, targets)
         if prefill:
-            cute_dsl.gvr_prefill_topk(logits, lo, hi, max_row_keys=columns, out=out)
+            gvr_topk.gvr_prefill_topk(
+                logits, lo, hi, max_row_keys=columns, out=out, deterministic=False
+            )
         else:
-            cute_dsl.gvr_decode_topk(
-                logits, hi, q_len_per_req=1, max_seq_len=columns, out=out
+            gvr_topk.gvr_decode_topk(
+                logits,
+                hi,
+                q_len_per_req=1,
+                max_seq_len=columns,
+                out=out,
+                deterministic=False,
             )
 
     pdl_enabled(enabled)

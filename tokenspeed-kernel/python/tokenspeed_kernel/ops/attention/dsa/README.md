@@ -6,7 +6,8 @@ The DSA operators separate sparse-history selection from attention:
   padded global KV slots plus a live length for every query.
 - `dsa_prefill` and `dsa_decode` consume those selected slots and read the
   latent KV cache.
-- `dsa_plan` owns optional decode planning state.
+- `dsa_plan` selects a decode scorer and prepares its optional GPU schedule.
+  The layers of one forward share the result.
 
 The DeepGEMM prefill fallback sizes query chunks from the longest visible
 history, rather than the concatenated KV workspace. Its logits budget
@@ -103,6 +104,101 @@ python -m pytest tokenspeed-kernel/test/nvidia/ops/test_dsa_batch_invariant_deco
     tokenspeed-kernel/test/nvidia/thirdparty/test_flashinfer_batch_invariant_mla.py
 ```
 
+## Decode indexer scheduling
+
+For replicated decode, `dsa_plan` returns a `DSADecodePlan` for every scorer.
+The plan owns the selection settings and query width for this forward.
+Each layer passes the same plan and its own tensors to `dsa_decode_topk`.
+The layer checks the query and index-K geometry and actual input formats
+without selecting a kernel again.
+
+| Module | Responsibility |
+| --- | --- |
+| [paged_topk.py](paged_topk.py) | Run the selected scorer, select visible positions and map them to KV slots. |
+| [trtllm_cutedsl.py](trtllm_cutedsl.py) | Prepare the TRT-LLM schedule, compute FP8 or MXFP4 logits and score KVP candidate pages. |
+| [deep_gemm.py](deep_gemm.py) | Prepare the DeepGEMM schedule and score replicated or sharded index keys. |
+| [gvr_topk.py](gvr_topk.py) | Share GVR selection, warmup and workspace handling across decode, prefill, KVP and KPool. |
+| [cute_dsl.py](cute_dsl.py) | Implement the Kimi fused decode front and the K3 KV-parallel candidate and ownership kernels. |
+
+1. At initialization the backend stores the index geometry, cache layout,
+   input dtypes and numerical policy in an immutable `DSADecodeTopKConfig`.
+   Dots3 uses `page_planar` and standard DSA uses `packed`. Each forward
+   passes this config and `seq_lens_2d` to `dsa_plan`. The shape of the
+   lengths supplies the current request count and query width. By default
+   the scorer is selected for that width. For batch-invariant packed BF16
+   and FP8 indexers, the backend calls `plan_dsa_topk` at initialization to
+   bind one scorer covering all supported widths. Each step validates and
+   reuses that scorer through `dsa_plan(kernel_plan=...)`.
+2. A scorer declaring `requires_dsa_schedule` must register a scheduler under
+   the same `solution` in mode `dsa_plan`. The score registration determines
+   the solution, so scheduler priorities cannot change the provider.
+   TRT-LLM and DeepGEMM each register a scheduler. Scorers such as Triton
+   reuse the selected kernel with `plan.schedule` set to `None`. Without
+   a fixed scorer or retained schedule, the provider can change with width.
+3. The backend refreshes the plan and any schedule buffer in place with
+   `out=` before each forward or draft step. Each layer calls the bound
+   scorer through `dsa_decode_topk`. Kimi can fold FP8 query scales
+   into weights when the scorer advertises both the folded format and
+   `folded_query_weights` and the plan allows that input signature.
+
+### Migrating decode callers
+
+Move static arguments such as `page_size`, `topk` and `slot_order` into the
+config. Move `solution=`, scorer `override=` and any fixed `kernel_plan=`
+to `dsa_plan`. The pinned scorer must agree with explicit choices.
+An override for the scheduler itself uses the `attention/dsa_plan` registry
+override. Prefill keeps its existing `kernel_plan=` argument. KVP prepares
+its own candidate plans.
+
+```python
+# Once per step. fixed_scorer is None for per-forward selection.
+plan = dsa_plan(
+    config=config, seq_lens_2d=lengths, kernel_plan=fixed_scorer, out=previous_plan
+)
+# Per layer, including scorers without a GPU schedule.
+slots, counts = dsa_decode_topk(
+    q, weights, seq_lens, block_table, plan=plan, softmax_scale=scale,
+    index_k_cache=keys, q_scales=q_scales, seq_lens_2d=lengths.view(-1, 1),
+)
+```
+
+On SM100, SM103 and SM107 the TRT-LLM CuTe DSL paged scorer covers packed
+FP8 and MXFP4 planes with 32 index heads, head dimension 128, page size 64,
+top-k 512/1024/2048 and 1–8 query rows per request. Its schedule stores CTA
+boundaries in a fixed-address buffer. Each supported request uses one
+atom, including MXFP4 width 8. The scheduler groups consecutive atoms to
+fit its shared-memory prefix table, then locates each CTA boundary within
+its group. Batch size changes neither the compiled kernel nor the size
+of the output buffer.
+
+The two formats have separate registry entries and share one decode launcher.
+When the page table capacity is at most top-k, the launcher maps all visible
+positions to slots and pads the remainder with -1. It skips quantization of
+raw FP8-path queries in this case. Longer tables go through
+the matching paged scorer and selection. When the index-K write has already
+prepared the query, decode consumes the codes, optional scales, weights and
+softmax scale directly. This also avoids repeating the query projection.
+
+Kimi-K3.1 uses the same paged FP8 scorer for writer-quantized queries
+and for decode rows of mixed batches. The FP8 scorer accepts either BF16
+queries or contiguous E4M3 queries with unit scales and folded FP32
+weights. It reuses the E4M3 bytes directly and casts only the weights
+when BF16 logits are requested.
+
+The MXFP4 scorer adapts the [TensorRT-LLM Kimi K3.1 kernel](https://github.com/NVIDIA/TensorRT-LLM/blob/a06f7f7d86547238a5f2c5da627146d6034a0f66/tensorrt_llm/_torch/modeling_v2/models/kimi_k31/kernels/attention/fp4_paged_mqa_logits.py)
+for both BF16 and FP32 logits. At 32 heads, widths 1–7 use a single MMA
+tile per KV block. Width 8 processes two four-query tiles on the same KV
+data and releases the KV stage after the second MMA pass. Both passes
+share one KV scale transpose and copy.
+
+The schedule warp publishes its prefix sums before searching for CTA
+boundaries. MXFP4 prepares KV scales in shared memory before waiting for
+the accumulator. The two MMA warps advance independently. At a query
+change, both finish reading the previous query scales before warp 0
+overwrites them. Warp 1 waits for the new copy to complete. FP8 keeps the
+KV stage until the math warps have read the scales. Both scorers wait for
+all math warps before freeing tensor memory.
+
 ## Speculative verify width
 
 On NVIDIA the FP8 index-K decode path supports one through eight query rows
@@ -125,9 +221,11 @@ index queries with any row stride (a projection's column view) and declares
 into a caller's `scores_out` rows, -inf for invalid candidates, and the
 positions into their own contiguous matrix. Its local top-k uses a
 length-aware selector with the original compact lengths, so selection
-excludes the unused logits tail. Empty shards keep length zero
-for selection even though DeepGEMM's scoring scheduler needs a nonzero dummy
-length. Selectors are tried in this order:
+excludes the unused logits tail. DeepGEMM uses a minimum scoring length of
+one on both Hopper and Blackwell to handle empty shards on Hopper. Layers
+sharing the same compact pages reuse these lengths after the first access.
+Top-k selection still sees the original zero lengths. Selectors are tried
+in this order:
 
 - On SM 10.0, 10.3 and 10.7, `gvr_prefill_topk` selects every row's
   `[0, length)` range in place (see "GVR top-k") for FP32 or BF16 matrices
@@ -158,8 +256,8 @@ the gather then read, and runs one program per row that walks the table
 1,024 columns at a time. During DCP verification, each request's queries use
 the last query's compact page list so DeepGEMM can reuse key tiles. Each query
 retains its own visible length, including when the group crosses a page boundary.
-Full decode batches share the DeepGEMM scoring plan across layers of the
-forward. Partial tiles and prefill rows build their own schedules.
+Decode layers share one DeepGEMM schedule per tile, including the final
+partial tile. Prefill builds its schedule when scoring each tile.
 
 A prefill runs eagerly, so it can plan narrower pages instead:
 `plan_dsa_index_candidates(columns=)` compacts each row into its first
@@ -273,27 +371,47 @@ every rank's refinement rounds and cluster barriers in sync.
 
 ## GVR top-k
 
-On SM 10.0, 10.3 and 10.7 the DeepGEMM decode leaves (`deep_gemm_dsa_decode_topk`
-and its mxfp4 twin) select each row with `gvr_decode_topk`, and the DeepGEMM
-prefill leaves select each logits tile with `gvr_prefill_topk`: TensorRT-LLM's
+DeepGEMM and TRT-LLM CuTe DSL share `decode_topk_from_logits` for FP8 and MXFP4
+paged logits. It marks any mandatory initial and local tokens, selects
+within each query row's causal prefix, then maps the offsets through the
+request's page table. Padded logits columns never extend that prefix.
+The output slots require unit column stride and the counts are contiguous.
+
+On SM 10.0, 10.3 and 10.7 both scorers use `gvr_decode_topk` for ordinary
+decode, and the DeepGEMM prefill leaves select each logits tile with
+`gvr_prefill_topk`. These run TensorRT-LLM's
 self-sampling Guess-Verify-Refine top-k vendored under
 `thirdparty/cute_dsl/gvr_topk` (VENDOR.md has the revision). Both read FP32 or
 BF16 logits in place. Decode rows take the causal row lengths of the other
 length-aware selectors and get unordered local offsets that
 `local_topk_to_global_slots` maps to slots; prefill rows take their
 `[row_start, row_end)` candidate range and get offsets relative to its start,
-as `indexer_topk_prefill` gives. The DeepGEMM KVP candidate leaves
+as `indexer_topk_prefill` gives. DeepGEMM and TRT-LLM share a per-device
+buffer of zero row starts for compact KVP candidates. Smaller tiles use a
+prefix of the buffer. Growth preserves addresses used by captured graphs.
+The DeepGEMM KVP candidate leaves
 (`deep_gemm_dsa_index_candidates` and its mxfp4 twin) select each row's owned
 `[0, length)` range with `gvr_prefill_topk` too, in decode and prefill: their
 widths change with every prefill forward, and the prefill plans cover any width
 (below). The KPool dense decode selects pools with `gvr_decode_topk` as well.
-The selected values are exact; equal scores at the threshold may select any of
-the tied keys, so batch-invariant selection keeps its own path. Elsewhere the
+Ordinary selection may choose any keys tied at the cutoff. Elsewhere the
 leaves keep `persistent_topk` (decode, KVP candidates), DeepSelect (KVP
 candidates on Hopper) and `indexer_topk_prefill` (prefill). The FP8 fused
 prefill scorer, which never materializes logits, is unchanged.
 
-Decode, prefill, KVP candidate selection and the decode fallback use the
+For FP32 logits on these architectures, batch-invariant and sorted decode
+use GVR with `deterministic=True` and `sorting="ascending"`. The first flag
+breaks ties toward lower logical positions. Before selection, deterministic
+decode normalizes signed zeros in the FP32 logits in place so the radix keys
+for both zeros compare equal. Sorting fixes the order across batch sizes
+and kernel routes before the page lookup. Deterministic GVR
+disables PDL for selection only, including warmup and the prefill plans used
+by eager decode. The scorer, slot mapping and ordinary GVR calls keep the
+process PDL setting. Deterministic BF16 decode and deterministic decode on
+Hopper use FlashInfer. DeepGEMM prefill also retains FlashInfer for
+batch-invariant selection.
+
+Ordinary decode, prefill, KVP candidate selection and the decode fallback use the
 process PDL setting. With PDL enabled, each GVR CTA waits before reading scores
 or row bounds and signals the next grid, including on empty and short rows.
 KVP slot translation, MXFP4 index packing, candidate gathering and top-m
@@ -349,7 +467,7 @@ and its scale view must preserve the plane's storage offset. The packed FP8
 row above is the plane's tensor shape; in memory each page stores the key
 bytes of all its slots first, then their FP32 scales.
 
-The in-tree DeepGEMM, Triton, and Gluon leaves score `fp8_scaled` planes.
+TRT-LLM CuTe DSL, DeepGEMM, Triton and Gluon score `fp8_scaled` planes.
 The four-byte scale word is the fp32 scale on sm90 and, on Blackwell, that
 scale rounded up to a power of two as four equal UE8M0 bytes
 (`kvcache/index_k_scale.py`): DeepGEMM 2.8.2's sm100 MQA logits read it as
@@ -367,8 +485,8 @@ On gfx950, `gluon_dsa_decode_topk_bf16_gfx950` and
 declare only the `bf16`/`packed` traits: no `batch_invariant` (their radix
 selection does not promise lowest-index ties), no `forced_initial_local`, and
 no `index_k_workspace_rows`. They serve the plane path with
-`batch_invariant=False`; `plan_dsa_topk` and workspace-row prefill do not
-select them.
+`batch_invariant=False`. Batch-invariant plans and workspace-row prefill do
+not select them.
 
 On sm100, `deep_gemm_dsa_decode_topk_mxfp4`,
 `deep_gemm_dsa_prefill_topk_mxfp4` and `deep_gemm_dsa_index_candidates_mxfp4`
@@ -394,14 +512,16 @@ of two 32-channel groups. The 32-byte loads require aligned BF16 rows with
 contiguous channels. Triton serves other layouts and platforms.
 
 `--indexer-logits-dtype bfloat16` selects BF16 head-weight reduction and
-logits for DeepGEMM's Blackwell FP8 and MXFP4 indexers, in prefill and decode.
-The default is `float32`. Top-k reads BF16 directly, and tiling counts two
-bytes per logit; KVP communicates only the selected scores, still in FP32.
-Explicit BF16 uses separate scoring and top-k because the fused FP8 scorers
-have fixed FP32 numerics.
+logits for the Blackwell DeepGEMM FP8 and MXFP4 indexers and for TRT-LLM
+CuTe DSL decode. The default is `float32`. Top-k reads BF16 directly,
+and tiling counts two bytes per logit. KVP exchanges selected scores in
+the logits dtype when the collective supports it.
 Scorers declare supported precisions through the `logits_dtype` trait and
-receive that dtype explicitly. The DSA entry points enforce it even for
-forced kernel overrides.
+receive that dtype explicitly. For batch-invariant or sorted replicated decode,
+`deterministic_logits_dtype` further restricts that precision to what the
+selector supports. This keeps ordinary BF16 decode available when only
+FP32 has a deterministic selector. The DSA entry points check the scorer's
+`logits_dtype` even for forced kernel overrides.
 
 `dsa_prefill_topk` also takes the index keys as rows already in
 workspace-row order instead of a plane (the query-context-parallel history
@@ -491,7 +611,7 @@ providers, not a standalone scoring optimization.
 `SLOT_ORDERS = ("selection", "sorted")`, passed to selection as the
 `slot_order` trait: `selection` reduces a token's selected slots in the order
 the top-k leaf emitted them and is what every core does by default (a core
-need not declare the trait); `sorted` reduces them in ascending slot order,
+need not declare the trait); `sorted` reduces them in ascending logical position order,
 so the reduction is batch-invariant whenever the selected set is, and is
 served only by cores declaring `slot_order={"sorted", ...}`, which receive
 the choice as the `slot_order` keyword. Asking a silent core for `sorted`
@@ -502,8 +622,12 @@ batch-invariant. With ascending positions, a request's verify rows gather the
 keys they share at about the same time, which the 64-key-tile decode core
 turns into L2 hits.
 
-The top-k leaves establish the order: besides the CuTe DSL decode leaf, the
-gfx950 standard-cache leaves (`gluon_dsa_decode_topk_standard_gfx950`,
+`selection` preserves the selector's output order for both FP8 and MXFP4.
+Deterministic GVR emits ascending positions. FlashInfer keeps its own order
+unless the caller requests `sorted`, which sorts logical positions before
+mapping them to KV slots.
+
+The gfx950 standard-cache leaves (`gluon_dsa_decode_topk_standard_gfx950`,
 `gluon_dsa_prefill_topk_standard_gfx950`) declare `{"selection", "sorted"}`
 and order a row's selection by position in one extra launch (see the
 tokenspeed-kernel-amd ops README).
@@ -529,48 +653,32 @@ batches with one query per request and 64-token pages. Its 8,192-tile limit
 uses the actual history width, so batch 8 at 96K uses the default partition
 policy.
 
-## Fused decode top-k (`cute_dsl_dsa_decode_topk`)
+## FP8 decode queries and selection
 
-On SM100-SM107 the `cute_dsl` leaf runs a decode step's indexer tail in two
-PDL-chained launches (`thirdparty/cute_dsl/k3_decode/dsa/indexer.py`) after the
-shared query quantization: a persistent tcgen05 scorer and a one-CTA-per-row
-select. It replaces the DeepGEMM leaf's block-table expansion, paged MQA logits,
-radix top-k and slot mapping, and ignores the `dsa_plan`.
+For each forward or draft step, `dsa_plan` selects a scorer for the current
+width or uses the scorer pinned at initialization. Kimi-K3.1 can fold E4M3 query
+scales into FP32 weights during the index-key write when the selected
+scorer accepts that format. Both query formats use the same schedule.
 
-- Logits are bit-identical to `deep_gemm.fp8_paged_mqa_logits` on the same FP8
-  query and FP32 weights: the same FP8 MMA (K 128 in four K 32 steps, FP32
-  accumulator, keys as operand A) and DeepGEMM's FP32 head sum (`x + |x|`, two
-  FMA chains over the head pairs, their sum halved, times the key's scale), with
-  NaN and `+inf` stored as `-inf`. They live in a
-  request-compact FP32 scratch no larger than DeepGEMM's `[tokens, block-table
-  capacity]` output.
-- Selection is exact over FP32 order keys (`-0` ranks as `+0`): a row's top-k is
-  the head of the stable descending sort of its causal window, so ties at the
-  threshold go to the lowest positions (the `batch_invariant` contract), and the
-  slots come out in ascending position, which serves both `slot_order` values.
-  A row of at most `topk` keys takes all of them; a request whose rows all fit
-  is not scored. Rows whose request length leaves no keys come out empty.
-- Rows, requests, pages and the block-table width are runtime values: one
-  compile per `q_len_per_req`. At most 4096 requests per call.
-- The select never releases its dependents early: trtllm-gen sparse attention
-  reads the counts before its PDL wait.
-- It also takes queries quantized ahead: contiguous E4M3 queries with unit
-  scales (`q_scales=None`) and the FP32 weights that carry their scales and
-  the score scale (`softmax_scale=1`), which it scores without its own
-  quantization launch.
+On SM100, SM103 and SM107, ordinary FP8 decode uses TRT-LLM paged MQA logits,
+GVR top-k and a separate slot mapping launch. GVR can pick any of the keys
+tied at the cutoff. Sorted slots and batch-invariant FP8 decode use the
+deterministic selection described above. Both modes respect the causal
+window. The FP8 and MXFP4 scorers pair the FP32 accumulators in DeepGEMM
+order so rounding at the cutoff does not change the selected keys.
+The FP8 scorer maps NaN and positive infinity to negative infinity in FP32
+before mandatory windows are marked. If the table capacity fits the top-k,
+the leaf maps the entire visible window directly.
 
-The leaf registers below every other `dsa_decode_topk` leaf, so only
-`solution="cute_dsl"` selects it. Kimi-K3.1 pins it where it is registered;
-other models with the same indexer geometry keep their leaf.
-
-A Kimi-K3.1 decode round quantizes those queries in the launch that writes
-its index keys: `index_k_layernorm_fp8_scatter_and_quantize_query`
-(`_triton/topk.py`) runs, per row, the row functions of
+For eligible Kimi-K3.1 decode rounds,
+`index_k_layernorm_fp8_scatter_and_quantize_query` (`_triton/topk.py`)
+quantizes queries and writes index keys using the row functions of
 `index_k_layernorm_fp8_scatter` (one warp, so the key's LayerNorm sums in the
 same order) and of `quantize_index_query_weights`, so the plane's bytes and
-the query and weights are bit-identical to the two separate launches. Mixed
-rounds and prefill keep the separate write; decode rounds of the K3 decode
-chain, KV-parallel or not, run the fused decode front below instead.
+the query and weights are bit-identical to the two separate launches. A
+mixed batch quantizes just its decode window after the separate write.
+The prefill rows follow the prefill path. Eligible K3 decode-chain rounds
+use the fused decode front below.
 
 A GLM-DSA indexer layer (`GlmDsaIndexer.forward_unrotated`) leaves its key
 LayerNorm and its key and query RoPE to the write:
@@ -593,20 +701,78 @@ division path); prefill and mixed rounds quantize the rotated query with
 `quantize_fp8`. On NVIDIA the BF16 query goes to the top-k leaf, which
 quantizes it itself.
 
-## KVP decode candidates (`cute_dsl_dsa_decode_index_candidates`)
+## KVP decode candidates
 
-`dsa_decode_index_candidates` scores and selects a KVP decode's local index
-candidates: each row's exact local top-k over this rank's compact owned pages
-(`DSAIndexCandidatePages`), as logical positions and FP32 logits, `-1` and
-`-inf` for invalid candidates, the scores written straight into a send
-buffer's rows (`scores_out`). It serves decode rows without mandatory windows,
-each request's `query_group_size` rows consecutive;
-`dsa_decode_index_candidates_supported` decides from host sizes, the request
-count among them, and the owned decode top-k (`select_owned_dsa_topk`) falls
-back to `dsa_index_candidates` where it refuses.
+For both merge modes, `DSAIndexCandidatePages.for_decode` compacts the local
+page table directly. Compaction needs only the table, request rows, visible
+lengths and page geometry. It works without DeepGEMM.
 
-On SM100-SM107 the `cute_dsl` leaf runs the fused decode top-k's kernels in a
-KVP mode after the shared query quantization (`compile_candidates`):
+For decode, `build_dcp_index_metadata` fixes the tile size using the logits
+budget and the 32-bit offset limit. It keeps verify windows intact whenever
+one fits, then calls `plan_dsa_decode_index_candidates` once per tile,
+including a partial last tile. Each call selects a scorer and
+builds its schedule if needed. A split batch skips the full-batch schedule.
+
+Each `DSAIndexCandidatePlan` holds its tile's view of the compact pages,
+the selected scorer and its schedule. Layers pass `plan=` to
+`dsa_index_candidates`, which reads the pages and query group size from
+that plan. All tiles share the original page storage. Forced windows reuse
+the tile's pages with the general scorer.
+
+Changing the decode budget requires rebuilding the metadata. The owned
+merge requires one tile. The full merge can exchange several complete tiles
+together.
+
+The kernel mode distinguishes a KVP candidate plan from a replicated
+decode plan even when their shapes match. Each forward builds fresh
+metadata. CUDA graph capture includes both page compaction and scheduling
+so replay picks up changes to the lengths and table.
+
+Each rank produces logical positions and BF16 or FP32 scores, padding
+invalid candidates with `-1` and `-inf`. The owned merge supplies a score
+buffer and keeps positions local. The full merge exchanges both positions
+and scores. Tiles cutting a verify window score individual rows. Prefill,
+mandatory windows and unsupported decode shapes use the general scorer.
+A forced solution or kernel must match the requested operation.
+
+On SM100, SM103 and SM107 the `trtllm_cutedsl` solution shares the paged
+decode scorer for FP8 and MXFP4. Each group of consecutive queries scores
+the compact pages visible to its last row. The GVR prefill selector reads
+each row's actual local length. Consecutive global tokens can belong to
+other ranks, so the local length can stay constant across a verify window.
+The prepared page view supplies the query group size. Both decode paths
+use one schedule tensor with a single entry per CTA boundary. An eight-row
+window still uses one atom even when it needs two MMA passes.
+
+Only a row that fits the top-k **globally** can give all its candidates
+zero scores. A short local prefix of a long global row still needs its
+scores for the cross-rank comparison. GVR can choose any tied candidate
+at the threshold. The merge breaks ties in candidate order so all ranks
+agree on the same input records.
+
+Decode and prefill pass the result of `build_dcp_index_metadata` to
+`select_dsa_topk`. Prefill shares compact pages across layers only when the
+owned width is known and fits the memory cap. Otherwise it compacts each
+tile on demand. Set `TOKENSPEED_KERNEL_VERBOSE=1` to inspect kernel selection.
+
+### Measuring the indexer
+
+Use `attention.dsa_decode_topk` for replicated decode and
+`attention.dsa_decode_index_candidates` for one rank of KVP decode. The
+latter prepares the actual scorer and schedule outside the timed invocation.
+`attention.dsa_index_candidates` measures the general candidate operation.
+The generator uses raw BF16 queries for FP8, and quantized queries with
+unfolded head weights for MXFP4. Its timing includes the remaining score
+input preparation and excludes inter-rank communication.
+
+The standard indexer benchmarks use FP32 logits and selection order with
+batch invariance disabled.
+
+### K3 FP8 candidate implementation
+
+On SM100–SM103 the `cute_dsl` leaf uses `compile_candidates` from
+`thirdparty/cute_dsl/k3_decode/dsa/indexer.py` after query quantization.
+The scorer keeps a prefix sum for up to 4096 requests in shared memory.
 
 - The scorer scores every request whose last row sees more than `topk` keys
   over every rank (`row_lengths`), as a rank's share of the merged top-k is
@@ -673,7 +839,7 @@ library's, so a projected value may differ from the unfused GEMM's by one BF16
 step, and its FP8 query and scale follow it. Rows are a runtime value: one
 compile per 16-row tile and slot / LayerNorm dtype.
 
-Kimi-K3.1 selects the front at construction with the fused decode top-k
+Kimi-K3.1 selects the front at construction with a writer-compatible FP8 scorer
 (`index_k_write_quantizes_query`) or MXFP4 index queries (`index_query_mxfp4`)
 and takes it for decode rounds of the decode chain without a breakable capture;
 the front runs inside the layer's eager break, and `forward_dsa_core` takes its
@@ -747,8 +913,8 @@ with the 1x128 token-group quantizer's arithmetic and folds that scale and
 `softmax_scale` into the head weights in one launch, bit-exact with NVIDIA's
 `quantize_fp8` followed by `combine_topk_weights`. DeepGEMM scores pass directly
 to top-k: ordinary prefill and decode selectors use each row's candidate
-length, including the causal window of each verify row. Batch-invariant
-selection masks the unused columns before its full-row top-k.
+length, including the causal window of each verify row. FlashInfer selection
+masks the unused columns before its full-row top-k.
 
 FlashMLA sparse prefill (regular BF16 KV) and sparse decode (packed FP8 KV)
 also support `return_lse=True`. Both return natural-log LSE `[tokens, heads]`
@@ -784,10 +950,10 @@ DeepGEMM compacts owned, causally visible pages and maps results back to global
 offsets, masking padding and handling partial tails and empty shards. Query
 quantization and head padding match the unsharded path; portable Triton provides
 the same interface. Query tiling bounds scratch memory, and fixed-shape GPU
-metadata supports CUDA graph replay without host reads. Runtime
-(`select_dsa_topk`) bounds the candidate exchange by the same budget:
-consecutive tiles share one all-gather and merge while the gathered records
-and merge scores, budgeted at `degree * topk * 12` bytes per row, fit it, so a long
+metadata supports CUDA graph replay without host reads. The runtime bounds
+the candidate exchange by the same budget. Consecutive tiles share one
+all-gather and merge while the gathered records and merge scores,
+budgeted at `degree * topk * 12` bytes per row, fit it, so a long
 prefill chunk never exchanges every row at once. Without a budget (DCP
 decode by default) every row joins one exchange.
 
@@ -804,8 +970,7 @@ and owned-width tiles a 16K chunk
 after 200K cached tokens at KVP 8 and a 512 MiB budget scores 4 tiles in 2
 exchanges, against 27 tiles in 7 exchanges at the table's width.
 
-Rows that several calls score against the same table, such as every DCP
-decode indexer layer of one forward, can share one compaction.
+Generic candidate calls over the same table can share one compaction.
 `plan_dsa_index_candidates` selects the leaf `dsa_index_candidates` would
 select and compacts the table once when that leaf declares
 `INDEX_CANDIDATE_PAGES_FEATURE` (both DeepGEMM candidate leaves do).

@@ -1,7 +1,6 @@
 import inspect
 import sys
 from types import SimpleNamespace
-from unittest import mock
 
 import pytest
 import torch
@@ -205,6 +204,71 @@ def _run_idle_round(drafter) -> list[ForwardMode]:
     return target_calls
 
 
+@pytest.fixture
+def indexer_backend(monkeypatch):
+    """Run the real metadata refresh with a CPU schedule recording each row domain."""
+    from tokenspeed_kernel.ops.attention.dsa import DSADecodeTopKConfig
+    from tokenspeed_kernel.registry import KernelRegistry, KernelSpec
+    from tokenspeed_kernel.signature import dense_tensor_format, format_signature
+
+    from tokenspeed.runtime.layers.attention.backends.paged.dsa import DSABackend
+
+    registry = KernelRegistry()
+    monkeypatch.setattr(KernelRegistry, "_instance", registry)
+    bf16 = dense_tensor_format(torch.bfloat16)
+
+    def schedule(*, seq_lens_2d, page_size, out):
+        if out is None:
+            out = torch.empty((seq_lens_2d.shape[0], 2), dtype=torch.int32)
+        out[:, 0] = seq_lens_2d[:, -1]
+        out[:, 1] = seq_lens_2d.shape[1]
+        return out
+
+    registry.register(
+        KernelSpec(
+            family="attention",
+            mode="dsa_decode_topk",
+            name="cpu_score",
+            features=frozenset({"requires_dsa_schedule"}),
+            solution="cpu",
+            format_signatures=frozenset({format_signature(q=bf16, weights=bf16)}),
+            traits={"logits_dtype": frozenset({torch.float32})},
+        ),
+        lambda *args, **kwargs: kwargs["plan"],
+    )
+    registry.register(
+        KernelSpec(
+            family="attention",
+            mode="dsa_plan",
+            name="cpu_schedule",
+            solution="cpu",
+            format_signatures=frozenset({format_signature()}),
+        ),
+        schedule,
+    )
+
+    backend = DSABackend.__new__(DSABackend)
+    backend.indexer_kernel_plan = None
+    backend.indexer_config = DSADecodeTopKConfig(
+        page_size=64,
+        index_heads=32,
+        head_dim=128,
+        topk=2048,
+        index_k_format="fp8_scaled",
+        index_k_layout="packed",
+        q_dtype=torch.bfloat16,
+        weights_dtype=torch.bfloat16,
+        logits_dtype=torch.float32,
+        slot_order="selection",
+        batch_invariant=False,
+        forced_initial_local=False,
+        topk_layout="global_slots",
+    )
+    backend.is_draft = True
+    backend.spec_num_tokens = 4
+    return backend
+
+
 class TestDrafterAcceptIndexing:
     def test_mtp_stash_uses_request_pool_capacity(self):
         request_pool_rows = 18
@@ -316,57 +380,41 @@ class TestDrafterAcceptIndexing:
         assert (target_calls) == ([ForwardMode.IDLE])
         assert ([(c["step"], c["global_num_tokens"]) for c in calls]) == ([(0, [0, 2])])
 
-    def test_dsa_leaf_mtp_frontier_re_expands_the_k_row_indexer_metadata(self):
+    def test_dsa_leaf_mtp_frontier_re_expands_the_k_row_indexer_metadata(
+        self, indexer_backend
+    ):
         # The DSA leaf's k-row top-k reads one context length per query row
         # (``_dsa_seq_lens_2d``, [bs * k, 1]) and a plan over them. The MTP
         # re-anchor keeps that shape and rewrites it in place to the frontier,
         # whereas the Eagle chain's advance re-plans one row per request.
-        from tokenspeed.runtime.layers.attention.backends.paged import dsa as dsa_mod
+        from tokenspeed.runtime.layers.attention.backends.paged.trtllm_mla import (
+            TRTLLMMLADecodeMetadata,
+        )
 
         k, bs = 4, 2
-        backend = dsa_mod.DSABackend.__new__(dsa_mod.DSABackend)
-        backend.spec_num_tokens = k
-        backend.kernel_page_size = 64
+        backend = indexer_backend
         seq_lens_k = torch.tensor([9, 5], dtype=torch.int32)
-        metadata = SimpleNamespace(
-            seq_lens_k=seq_lens_k,
-            _dsa_seq_lens_2d=seq_lens_k.unsqueeze(1)
-            .expand(-1, k)
-            .reshape(-1, 1)
-            .contiguous(),
-            _dsa_plan=object(),
-        )
+        metadata = TRTLLMMLADecodeMetadata(seq_lens_k=seq_lens_k)
         backend._dense_backend = SimpleNamespace(forward_decode_metadata=metadata)
-        rows_before = metadata._dsa_seq_lens_2d
-        plans: list[dict] = []
-
-        with mock.patch.object(
-            dsa_mod, "dsa_plan", side_effect=lambda **kw: plans.append(kw)
-        ):
-            backend.update_draft_forward_metadata(
-                torch.tensor([7, 3, 99], dtype=torch.int32)
-            )
-            backend.advance_draft_forward_metadata(
-                torch.tensor([8, 4, 99], dtype=torch.int32)
-            )
-
-        # The re-anchor: seq_lens and every per-token row carry the frontier,
-        # same storage (in-graph), and the plan is refreshed in place over
-        # the k-row view at the leaf's kernel page size.
-        assert (seq_lens_k.tolist()) == ([8, 4])  # last edit = advance
-        assert (metadata._dsa_seq_lens_2d) is (rows_before)
-        assert (metadata._dsa_seq_lens_2d.view(bs, k).tolist()) == ([[7] * k, [3] * k])
-        torch.testing.assert_close(
-            plans[0]["seq_lens_2d"], rows_before.view(bs, k), rtol=0, atol=0
+        backend._publish_k_row_indexer_rows(metadata, seq_lens_k, bs, num_extends=0)
+        rows = metadata._dsa_seq_lens_2d
+        plan = metadata._dsa_plan
+        assert plan.solution == "cpu"
+        assert plan.schedule.tolist() == [[9, k], [5, k]]
+        backend.update_draft_forward_metadata(
+            torch.tensor([7, 3, 99], dtype=torch.int32)
         )
-        assert plans[0]["seq_lens_2d"].data_ptr() == rows_before.data_ptr()
-        assert (plans[0]["out"]) is (metadata._dsa_plan)
-        assert (plans[0]["page_size"]) == (64)
-        # The Eagle advance plans [bs, 1] rows and leaves the per-token rows
-        # as the round's refresh published them.
-        assert (tuple(plans[1]["seq_lens_2d"].shape)) == ((bs, 1))
-        assert (plans[1]["seq_lens_2d"].view(-1).tolist()) == ([8, 4])
-        assert (metadata._dsa_seq_lens_2d.view(bs, k).tolist()) == ([[7] * k, [3] * k])
+        assert plan.schedule.tolist() == [[7, k], [3, k]]
+        backend.advance_draft_forward_metadata(
+            torch.tensor([8, 4, 99], dtype=torch.int32)
+        )
+        assert seq_lens_k.tolist() == [8, 4]
+        assert plan.schedule.tolist() == [[8, 1], [4, 1]]
+        assert rows.view(bs, k).tolist() == [[7] * k, [3] * k]
+        backend.update_draft_forward_metadata(torch.tensor([10, 6], dtype=torch.int32))
+        assert metadata._dsa_plan is plan
+        assert metadata._dsa_seq_lens_2d is rows
+        assert plan.schedule.tolist() == [[10, k], [6, k]]
 
     def test_dsa_leaf_mtp_frontier_rejects_a_stale_k_row_layout(self):
         from tokenspeed.runtime.layers.attention.backends.paged import dsa as dsa_mod
@@ -402,21 +450,18 @@ class TestDrafterAcceptIndexing:
 
     def test_dsa_leaf_refresh_allocates_the_k_rows_once_then_rewrites_in_place(
         self,
+        indexer_backend,
     ):
         # The round's refresh and the MTP re-anchor share one publish: the
         # first refresh at a bs fills the dense leaf's declared metadata
         # fields (rows + plan), every later refresh or re-anchor rewrites
         # the same storage and refreshes the plan with out=.
-        from tokenspeed.runtime.layers.attention.backends.paged import dsa as dsa_mod
         from tokenspeed.runtime.layers.attention.backends.paged.trtllm_mla import (
             TRTLLMMLADecodeMetadata,
         )
 
         k, bs = 4, 2
-        backend = dsa_mod.DSABackend.__new__(dsa_mod.DSABackend)
-        backend.spec_num_tokens = k
-        backend.kernel_page_size = 64
-        backend.is_draft = True
+        backend = indexer_backend
         metadata = TRTLLMMLADecodeMetadata(
             seq_lens_k=torch.zeros(bs, dtype=torch.int32)
         )
@@ -426,37 +471,25 @@ class TestDrafterAcceptIndexing:
             forward_decode_metadata=metadata,
             refresh_decode_metadata=lambda *args, **kwargs: None,
         )
-        plan = object()
-        plans: list[dict] = []
-
-        def fake_plan(**kw):
-            plans.append(kw)
-            return plan
-
         page_table = torch.zeros((bs, 1), dtype=torch.int32)
-        with mock.patch.object(dsa_mod, "dsa_plan", side_effect=fake_plan):
-            backend.refresh_decode_metadata(
-                bs, bs, torch.tensor([9, 5, 99], dtype=torch.int32), page_table
-            )
-            rows = metadata._dsa_seq_lens_2d
-            backend.refresh_decode_metadata(
-                bs, bs, torch.tensor([10, 6, 99], dtype=torch.int32), page_table
-            )
-            backend.update_draft_forward_metadata(
-                torch.tensor([7, 3, 99], dtype=torch.int32)
-            )
-
-        assert (metadata._dsa_seq_lens_2d) is (rows)
-        assert (metadata._dsa_plan) is (plan)
-        assert (rows.view(bs, k).tolist()) == ([[7] * k, [3] * k])
-        assert (metadata.seq_lens_k.tolist()) == ([7, 3])
-        assert ([p.get("out") for p in plans]) == ([None, plan, plan])
-        for p in plans:
-            torch.testing.assert_close(
-                p["seq_lens_2d"], rows.view(bs, k), rtol=0, atol=0
-            )
-            assert p["seq_lens_2d"].data_ptr() == rows.data_ptr()
-            assert (p["page_size"]) == (64)
+        backend.refresh_decode_metadata(
+            bs, bs, torch.tensor([9, 5, 99], dtype=torch.int32), page_table
+        )
+        rows = metadata._dsa_seq_lens_2d
+        plan = metadata._dsa_plan
+        assert plan.schedule.tolist() == [[9, k], [5, k]]
+        backend.refresh_decode_metadata(
+            bs, bs, torch.tensor([10, 6, 99], dtype=torch.int32), page_table
+        )
+        assert plan.schedule.tolist() == [[10, k], [6, k]]
+        backend.update_draft_forward_metadata(
+            torch.tensor([7, 3, 99], dtype=torch.int32)
+        )
+        assert metadata._dsa_seq_lens_2d is rows
+        assert metadata._dsa_plan is plan
+        assert rows.view(bs, k).tolist() == [[7] * k, [3] * k]
+        assert metadata.seq_lens_k.tolist() == [7, 3]
+        assert plan.schedule.tolist() == [[7, k], [3, k]]
         # Drafts never read the decode core's published KV rows.
         assert (metadata._dsa_kv_seq_lens) is None
 
@@ -472,6 +505,7 @@ class TestDrafterAcceptIndexing:
         backend.spec_num_tokens = k
         backend.kernel_page_size = 64
         backend.is_draft = False
+        backend.indexer_config = None
         metadata = TRTLLMMLADecodeMetadata(
             seq_lens_k=torch.zeros(bs, dtype=torch.int32)
         )
@@ -483,17 +517,17 @@ class TestDrafterAcceptIndexing:
             forward_decode_metadata=metadata, refresh_decode_metadata=leaf_refresh
         )
         page_table = torch.zeros((bs, 1), dtype=torch.int32)
-        with mock.patch.object(dsa_mod, "dsa_plan", side_effect=lambda **kw: object()):
-            # The third request is a padded graph row.
-            backend.refresh_decode_metadata(
-                bs, 2, torch.tensor([9, 5, 0, 99], dtype=torch.int32), page_table
-            )
-            rows = metadata._dsa_kv_seq_lens
-            assert (rows.tolist()) == ([6, 7, 8, 9, 2, 3, 4, 5, 1, 2, 3, 4])
-            backend.refresh_decode_metadata(
-                bs, 3, torch.tensor([10, 6, 4, 99], dtype=torch.int32), page_table
-            )
+        # The third request is a padded graph row.
+        backend.refresh_decode_metadata(
+            bs, 2, torch.tensor([9, 5, 0, 99], dtype=torch.int32), page_table
+        )
+        rows = metadata._dsa_kv_seq_lens
+        assert (rows.tolist()) == ([6, 7, 8, 9, 2, 3, 4, 5, 1, 2, 3, 4])
+        backend.refresh_decode_metadata(
+            bs, 3, torch.tensor([10, 6, 4, 99], dtype=torch.int32), page_table
+        )
 
+        assert metadata._dsa_plan is None
         assert (metadata._dsa_kv_seq_lens) is (rows)
         assert (rows.tolist()) == ([7, 8, 9, 10, 3, 4, 5, 6, 1, 2, 3, 4])
         # The decode rows after one extend request, at the verify width only.

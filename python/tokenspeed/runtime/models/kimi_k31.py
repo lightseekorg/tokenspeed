@@ -274,54 +274,6 @@ def _scorers_take_quantized_index_queries(
     )
 
 
-def _fused_decode_topk_solution(
-    indexer: KimiK31Indexer, logits_dtype: torch.dtype
-) -> str | None:
-    """``"cute_dsl"`` where the fused decode top-k serves this indexer, else None.
-
-    It serves BF16 queries, and the E4M3 ones the index-K write quantizes, over
-    a packed ``fp8_scaled`` plane, 1-8 rows per request, and is pinned only
-    where ``max_num_seqs`` fits the requests one of its rounds schedules. It scores
-    bit-identically to the DeepGEMM leaf and gives exact ties at the threshold
-    the lowest positions.
-    """
-    signatures = (
-        format_signature(
-            q=dense_tensor_format(torch.bfloat16),
-            weights=dense_tensor_format(torch.bfloat16),
-        ),
-        format_signature(
-            q=dense_tensor_format(torch.float8_e4m3fn),
-            weights=dense_tensor_format(torch.float32),
-        ),
-    )
-    traits = {
-        "logits_dtype": logits_dtype,
-        "q_len": frozenset(range(1, 9)),
-        "index_heads": indexer.index_n_heads,
-        "head_dim": indexer.index_head_dim,
-        "page_size": 64,
-        "topk": indexer.index_topk,
-        "index_k_format": "fp8_scaled",
-        "index_k_layout": "packed",
-    }
-    try:
-        for signature in signatures:
-            select_kernel(
-                "attention",
-                "dsa_decode_topk",
-                signature,
-                traits=traits,
-                solution="cute_dsl",
-            )
-    except NoKernelFoundError:
-        return None
-    max_requests = int(global_server_args_dict["max_num_seqs"] or 0)
-    if max_requests > dsa_cute_dsl.FUSED_DECODE_TOPK_MAX_REQUESTS:
-        return None
-    return "cute_dsl"
-
-
 def _decode_front_kernel(
     indexer: KimiK31Indexer,
     q_lora_rank: int,
@@ -447,15 +399,11 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
             raise ValueError(
                 "--dsa-index-k-format mxfp4 has no mxfp4-query scorer on this platform"
             )
-        # The fused decode top-k takes BF16 or unit-scale E4M3 index queries.
-        self.decode_topk_solution = (
-            None
-            if quantized
-            else _fused_decode_topk_solution(self.indexer, self.indexer_logits_dtype)
+        # Fold FP8 query scales during the write only when this round's
+        # scorer also accepts the folded input format.
+        self.index_k_write_quantizes_query = (
+            index_k_format == "fp8_scaled" and not quantized
         )
-        # A decode round quantizes its index query in the index-K write's launch.
-        self.index_k_write_quantizes_query = self.decode_topk_solution is not None
-        # Decode norms, q_b / wq_b projection and index-K write in one launch.
         self.decode_front = (
             _decode_front_kernel(
                 self.indexer,
@@ -952,6 +900,15 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
             or is_breakable_capture_active()
         ):
             return False
+        # With KVP the front writes local keys and the candidate scorer
+        # quantizes its own query. Replicated decode consumes the write.
+        if (
+            not self.index_query_mxfp4
+            and ctx.attn_backend.cache_placement(self.attn_mqa) is None
+        ):
+            plan = ctx.attn_backend.forward_decode_metadata._dsa_plan
+            if plan is None or not plan.accepts_folded_fp8:
+                return False
         key, weights = index_key_weights.split(
             (self.indexer.index_head_dim, self.indexer.index_n_heads), dim=-1
         )

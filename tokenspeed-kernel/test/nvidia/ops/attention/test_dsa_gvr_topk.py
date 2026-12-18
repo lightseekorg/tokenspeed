@@ -40,14 +40,11 @@ from utils import assert_no_cute_compile, is_nvidia
 if not is_nvidia():
     pytest.skip("requires an NVIDIA GPU", allow_module_level=True)
 pytest.importorskip("cutlass")
-from tokenspeed_kernel.ops.attention.dsa import cute_dsl  # noqa: E402
-from tokenspeed_kernel.ops.attention.dsa.deep_gemm import (  # noqa: E402
-    _causal_row_lengths,
-)
+from tokenspeed_kernel.ops.attention.dsa import gvr_topk  # noqa: E402
 from tokenspeed_kernel.ops.tuning import kernel_warmup  # noqa: E402
 from tokenspeed_kernel.platform import pdl_enabled  # noqa: E402
 
-if not cute_dsl.has_gvr_topk():
+if not gvr_topk.has_gvr_topk():
     pytest.skip("GVR top-k runs on SM 10.0, 10.3 and 10.7", allow_module_level=True)
 
 # Block-table capacity: the envelope every call of a server shares.
@@ -97,7 +94,7 @@ def _fill(logits: torch.Tensor, row_lengths: torch.Tensor, seed: int) -> None:
 
 def _decode_case(lengths, q_len_per_req: int, dtype: torch.dtype, seed: int):
     seq_lens = torch.tensor(lengths, dtype=torch.int32, device="cuda")
-    row_lengths = _causal_row_lengths(seq_lens, q_len_per_req).clamp_min(0)
+    row_lengths = gvr_topk.causal_row_lengths(seq_lens, q_len_per_req).clamp_min(0)
     logits = torch.empty(row_lengths.numel(), WIDTH, dtype=dtype, device="cuda")
     _fill(logits, row_lengths, seed)
     return logits, seq_lens, row_lengths
@@ -107,8 +104,13 @@ def _decode_select(logits, seq_lens, q_len_per_req: int, topk: int) -> torch.Ten
     out = torch.full(
         (logits.shape[0], topk), 0x5A5A5A5A, dtype=torch.int32, device="cuda"
     )
-    return cute_dsl.gvr_decode_topk(
-        logits, seq_lens, q_len_per_req=q_len_per_req, max_seq_len=WIDTH, out=out
+    return gvr_topk.gvr_decode_topk(
+        logits,
+        seq_lens,
+        q_len_per_req=q_len_per_req,
+        max_seq_len=WIDTH,
+        out=out,
+        deterministic=False,
     )
 
 
@@ -182,20 +184,92 @@ def test_decode_graph_replay_follows_new_lengths_and_scores(dtype) -> None:
         [9000, 30, 70_000], q_len_per_req, dtype, seed=11
     )
     out = torch.empty(logits.shape[0], 2048, dtype=torch.int32, device="cuda")
-    cute_dsl.gvr_decode_topk(
-        logits, seq_lens, q_len_per_req=q_len_per_req, max_seq_len=WIDTH, out=out
+    gvr_topk.gvr_decode_topk(
+        logits,
+        seq_lens,
+        q_len_per_req=q_len_per_req,
+        max_seq_len=WIDTH,
+        out=out,
+        deterministic=False,
     )
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        cute_dsl.gvr_decode_topk(
-            logits, seq_lens, q_len_per_req=q_len_per_req, max_seq_len=WIDTH, out=out
+        gvr_topk.gvr_decode_topk(
+            logits,
+            seq_lens,
+            q_len_per_req=q_len_per_req,
+            max_seq_len=WIDTH,
+            out=out,
+            deterministic=False,
         )
     for seed, lengths in ((12, [100_000, 2200, 4]), (13, [WIDTH, WIDTH, 2049])):
         seq_lens.copy_(torch.tensor(lengths, dtype=torch.int32))
-        row_lengths = _causal_row_lengths(seq_lens, q_len_per_req).clamp_min(0)
+        row_lengths = gvr_topk.causal_row_lengths(seq_lens, q_len_per_req).clamp_min(0)
         _fill(logits, row_lengths, seed)
         graph.replay()
         _check(logits, row_lengths, out)
+
+
+def test_deterministic_decode_across_batches_and_graph_replay(pdl_mode) -> None:
+    """The same request must keep its logical order across GVR routes."""
+    q_len, width, topk = 6, 200_000, 2048
+    seq_lens = torch.tensor(
+        [width, 0, 1, 5, topk, topk + 1, 8192, width - 1, 4096],
+        dtype=torch.int32,
+        device="cuda",
+    )
+    # Repeated values straddle the cutoff. Poison padding so any out-of-window
+    # read competes with the highest valid scores.
+    columns = torch.arange(width, device="cuda", dtype=torch.int32)
+    scores = ((columns * 37) % 127).float()
+    logits = torch.empty(seq_lens.numel() * q_len, width, device="cuda")
+    out = torch.empty(logits.shape[0], topk, device="cuda", dtype=torch.int32)
+
+    def fill_and_reference():
+        ends = gvr_topk.causal_row_lengths(seq_lens, q_len).clamp_min(0)
+        valid = columns < ends[:, None]
+        logits.copy_(torch.where(valid, scores, torch.inf))
+        # An 8192-key request has alternating signed zeros at the cutoff.
+        zeros = logits[6 * q_len : 7 * q_len, : 8192 - q_len]
+        zeros.zero_()
+        zeros[:, ::2] = -0.0
+        order = logits.masked_fill(~valid, -torch.inf).argsort(
+            dim=1, descending=True, stable=True
+        )
+        chosen = order[:, :topk].sort(dim=1).values
+        return torch.where(chosen < ends[:, None], chosen, -1).int()
+
+    def select(batch):
+        rows = batch * q_len
+        return gvr_topk.gvr_decode_topk(
+            logits[:rows],
+            seq_lens[:batch],
+            q_len_per_req=q_len,
+            max_seq_len=width,
+            out=out[:rows],
+            deterministic=True,
+        )
+
+    expected = fill_and_reference()
+    with kernel_warmup(enabled=True):
+        select(8)
+    with assert_no_cute_compile():
+        for batch in (1, 4, 8):
+            assert torch.equal(select(batch), expected[: batch * q_len])
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            select(8)
+        for length in (width, topk + 1, 0, width - 7):
+            seq_lens[0] = length
+            expected = fill_and_reference()
+            graph.replay()
+            assert torch.equal(out[: 8 * q_len], expected[: 8 * q_len])
+        # A ninth request has no decode plan and uses the prefill fallback.
+        compile_monitor.mark_serving()
+        try:
+            assert torch.equal(select(9), expected)
+        finally:
+            compile_monitor.reopen_startup(())
 
 
 def _prefill_case(starts, lengths, dtype: torch.dtype, seed: int):
@@ -214,12 +288,13 @@ def _prefill_select(logits, row_starts, row_ends, topk: int) -> torch.Tensor:
     out = torch.full(
         (logits.shape[0], topk), 0x5A5A5A5A, dtype=torch.int32, device="cuda"
     )
-    return cute_dsl.gvr_prefill_topk(
+    return gvr_topk.gvr_prefill_topk(
         logits,
         row_starts,
         row_ends,
         max_row_keys=int((row_ends - row_starts).max()),
         out=out,
+        deterministic=False,
     )
 
 
@@ -253,8 +328,13 @@ def test_prefill_warmup_compiles_every_plan(dtype, pdl_mode) -> None:
         short_out = torch.empty(2, 2048, dtype=torch.int32, device="cuda")
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
-            cute_dsl.gvr_prefill_topk(
-                scores, starts, ends, max_row_keys=15, out=short_out
+            gvr_topk.gvr_prefill_topk(
+                scores,
+                starts,
+                ends,
+                max_row_keys=15,
+                out=short_out,
+                deterministic=False,
             )
         graph.replay()
         _prefill_check(scores, starts, ends, short_out)
@@ -340,8 +420,8 @@ def test_prefill_graph_replay_follows_changed_ranges(dtype, pdl_mode):
     out = torch.empty((3, topk), dtype=torch.int32, device="cuda")
 
     def select():
-        return cute_dsl.gvr_prefill_topk(
-            logits, starts, ends, max_row_keys=WIDTH, out=out
+        return gvr_topk.gvr_prefill_topk(
+            logits, starts, ends, max_row_keys=WIDTH, out=out, deterministic=False
         )
 
     select()

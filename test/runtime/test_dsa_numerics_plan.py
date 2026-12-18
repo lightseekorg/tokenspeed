@@ -37,6 +37,7 @@ from tokenspeed_kernel.selection import NoKernelFoundError
 from tokenspeed_kernel.signature import format_signatures
 
 from tokenspeed.runtime.layers.attention.backends.paged.dsa import DSABackend
+from tokenspeed.runtime.layers.attention.backends.paged.mla import MLADecodeMetadata
 from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
 from tokenspeed.runtime.layers.attention.configs.dsa import DSAConfig
 from tokenspeed.runtime.utils.env import global_server_args_dict
@@ -51,7 +52,7 @@ def registry(monkeypatch):
     return registry
 
 
-def _register(registry, invariant, *, graph):
+def _register(registry, invariant, *, graph, indexer_graph=True):
     def reference(*, q, kv_cache, topk_slots, topk_lens, softmax_scale, **kwargs):
         result = []
         flat = kv_cache.reshape(-1, q.shape[-1]).float()
@@ -82,6 +83,27 @@ def _register(registry, invariant, *, graph):
             reference,
         )
 
+    registry.register(
+        KernelSpec(
+            name="public_topk",
+            family="attention",
+            mode="dsa_decode_topk",
+            solution="public_reference",
+            format_signatures=format_signatures(
+                ("q", "weights"), "dense", {torch.bfloat16}
+            ),
+            features=frozenset({"batch_invariant"})
+            | (frozenset({"cuda_graph"}) if indexer_graph else frozenset()),
+            traits={
+                "slot_order": frozenset({"selection"}),
+                "q_len": frozenset({1, 2}),
+                "index_k_layout": frozenset({"packed"}),
+                "logits_dtype": frozenset({torch.float32}),
+            },
+        ),
+        lambda *, seq_lens, **kwargs: (seq_lens, seq_lens),
+    )
+
     # The AMD dense delegate (MLAAttnBackend) plans its own batch-invariant
     # leaves at construction; these only satisfy planning and never run.
     def dense_unused(**kwargs):
@@ -103,7 +125,7 @@ def _register(registry, invariant, *, graph):
         )
 
 
-def _backend():
+def _backend(index_k_format="bf16", backend_cls=DSABackend, *, index_kpool=None):
     spec = DSAConfig(
         backend_name="dsa",
         num_attention_heads=4,
@@ -117,9 +139,10 @@ def _backend():
         kv_cache_dim=576,
         scaling=192**-0.5,
         index_topk=4,
+        index_kpool=index_kpool,
         index_head_dim=128,
         index_n_heads=16,
-        index_k_format="bf16",
+        index_k_format=index_k_format,
         indexer_logits_dtype=torch.float32,
     )
     config = AttnConfig(
@@ -133,7 +156,64 @@ def _backend():
         components=(spec,),
         speculative_num_draft_tokens=2,
     )
-    return DSABackend(config, spec, kernel_page_size=64)
+    return backend_cls(config, spec, kernel_page_size=64)
+
+
+@pytest.fixture
+def decode_metadata():
+    return MLADecodeMetadata(
+        num_extends=0,
+        page_table=torch.zeros((1, 1), dtype=torch.int32),
+        seq_lens=torch.tensor([8], dtype=torch.int32),
+    )
+
+
+def test_dots3_keeps_page_planar_topk_with_batch_invariant_attention(
+    registry, decode_metadata
+):
+    from tokenspeed.runtime.layers.attention.backends.dots3_note import (
+        Dots3NoteDSABackend,
+    )
+
+    _register(registry, True, graph=False)
+    # Only the attention cores require batch invariance on this path.
+    registry.register(
+        KernelSpec(
+            name="page_planar_topk",
+            family="attention",
+            mode="dsa_decode_topk",
+            solution="public_reference",
+            format_signatures=format_signatures(
+                ("q", "weights"), "dense", {torch.bfloat16}
+            ),
+            traits={
+                "index_k_layout": frozenset({"page_planar"}),
+                "logits_dtype": frozenset({torch.float32}),
+            },
+        ),
+        lambda **kwargs: pytest.fail("planning must not run the scorer"),
+    )
+    backend = _backend(index_k_format="fp8_scaled", backend_cls=Dots3NoteDSABackend)
+    backend._refresh_indexer_plan(decode_metadata, decode_metadata.seq_lens[:, None])
+    plan = decode_metadata._dsa_plan
+    assert plan.kernel.name == "page_planar_topk"
+    assert plan.schedule is None
+
+
+@pytest.mark.parametrize("fmt", ["bf16", "fp8_scaled"])
+def test_replicated_decode_pins_the_indexer_at_initialization(
+    registry, decode_metadata, fmt
+):
+    _register(registry, True, graph=False)
+    backend = _backend(index_k_format=fmt)
+    registry._unregister("public_topk")
+    for batch, width in ((1, 2), (2, 1)):
+        rows = torch.full((batch, width), 8, dtype=torch.int32)
+        backend._refresh_indexer_plan(decode_metadata, rows)
+        plan = decode_metadata._dsa_plan
+        assert plan.kernel.name == "public_topk"
+        assert plan.shape == (batch, width)
+        assert plan.schedule is None
 
 
 def test_sparse_plans_keep_their_provider_across_batches_and_registry_changes(registry):
@@ -190,10 +270,11 @@ def test_sparse_backend_rejects_missing_invariance_at_initialization(registry):
 
 
 @pytest.mark.parametrize("graph", [False, True])
-def test_sparse_plans_decide_decode_graph_capture(registry, graph):
-    _register(registry, True, graph=graph)
+@pytest.mark.parametrize("indexer_graph", [False, True])
+def test_sparse_plans_decide_decode_graph_capture(registry, graph, indexer_graph):
+    _register(registry, True, graph=graph, indexer_graph=indexer_graph)
     support = _backend().cuda_graph_support
-    assert support.decode_graph is graph
+    assert support.decode_graph is (graph and indexer_graph)
     # DSA keeps prefills eager whatever the planned leaf declares.
     assert not support.prefill_graph
 
@@ -227,3 +308,13 @@ def test_dsa_read_range_checks_virtual_selected_slots(registry, degree, overflow
             backend.validate_cache_group_read_range(pool, "history")
     else:
         backend.validate_cache_group_read_range(pool, "history")
+
+
+def test_kpool_owns_its_indexer_without_a_regular_topk_kernel(
+    registry, monkeypatch, decode_metadata
+):
+    monkeypatch.setitem(global_server_args_dict, "numerics", "auto")
+    backend = _backend(index_k_format="fp8_scaled", index_kpool=4)
+    assert backend.require_kpool_runtime().pool_size == 4
+    backend._refresh_indexer_plan(decode_metadata, decode_metadata.seq_lens[:, None])
+    assert decode_metadata._dsa_plan is None

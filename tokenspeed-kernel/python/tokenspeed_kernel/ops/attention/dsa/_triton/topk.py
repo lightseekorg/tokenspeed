@@ -58,7 +58,7 @@ def _mark_forced_initial_local_logits_kernel(
 ):
     if ENABLE_PDL:
         tl.extra.cuda.gdc_wait()
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     block = tl.program_id(1)
     cols = block * BLOCK + tl.arange(0, BLOCK)
     causal_len = tl.load(causal_lens_ptr + row).to(tl.int32)
@@ -976,6 +976,26 @@ def _combine_topk_weights_kernel(
     if q_scale_ptr is not None:
         q_scale = tl.load(q_scale_ptr + offs, mask=mask)
     tl.store(out_ptr + offs, w * q_scale * softmax_scale, mask=mask)
+
+
+def mxfp4_scoring_weights(
+    weights: torch.Tensor,
+    softmax_scale: float,
+    logits_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Return contiguous MXFP4 head weights with the softmax scale applied."""
+    if (
+        softmax_scale == 1.0
+        and weights.dtype == logits_dtype
+        and weights.is_contiguous()
+    ):
+        return weights
+    return combine_topk_weights(
+        weights,
+        None,
+        softmax_scale,
+        out=torch.empty(weights.shape, dtype=logits_dtype, device=weights.device),
+    )
 
 
 def combine_topk_weights(
@@ -2041,16 +2061,6 @@ def dsa_prefill_topk_fp8(
     return out, lens_out
 
 
-def _triton_dsa_plan_impl(
-    *,
-    page_size: int,
-    seq_lens_2d: torch.Tensor,
-    out: object | None = None,
-) -> torch.Tensor:
-    # plan is unused
-    return object() if out is None else out
-
-
 def _triton_dsa_decode_topk_fp8_impl(
     q: torch.Tensor,
     weights: torch.Tensor,
@@ -2129,6 +2139,7 @@ def _triton_dsa_prefill_topk_fp8_impl(
 
 __all__ = [
     "combine_topk_weights",
+    "mxfp4_scoring_weights",
     "dsa_decode_topk_fp8",
     "dsa_prefill_topk_fp8",
     "gather_index_k_workspace",

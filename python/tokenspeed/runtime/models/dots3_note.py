@@ -376,22 +376,16 @@ class Dots3NoteAttention(nn.Module):
         num_extends = ctx.num_extends
         seq_lens = meta.seq_lens_k[num_extends : ctx.bs]
         table = meta.page_table[num_extends : ctx.bs]
-        q_len = index_q.shape[0] // (ctx.bs - num_extends)
+        q_len = meta._dsa_plan.shape[1]
         return dsa_decode_topk(
             index_q,
             weights,
             seq_lens,
             table,
-            page_size=leaf.kernel_page_size,
-            topk=self.index_topk,
             softmax_scale=self.indexer.scaling,
-            batch_invariant=False,
-            q_len_per_req=q_len,
             index_k_cache=ctx.token_to_kv_pool.get_index_k_buffer(self.layer_id),
             seq_lens_2d=meta._dsa_seq_lens_2d[num_extends * q_len :],
             plan=meta._dsa_plan,
-            slot_order=global_server_args_dict["dsa_slot_order"],
-            logits_dtype=leaf.indexer_logits_dtype,
         )
 
     @break_point

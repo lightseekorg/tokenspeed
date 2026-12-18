@@ -45,6 +45,9 @@ class Dots3NoteCacheGroupRouter(CacheGroupRouter):
 
 
 class Dots3NoteDSABackend(DSABackend):
+    # Dots3NoteTokenToKVPool exposes one strided row per index-K page.
+    _index_k_layout = "page_planar"
+
     @staticmethod
     def _make_dense_leaf(config, spec, platform, kernel_page_size):
         # The default TRTLLM dense delegate cannot run on Hopper.

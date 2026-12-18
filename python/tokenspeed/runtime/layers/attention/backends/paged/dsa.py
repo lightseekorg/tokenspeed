@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING
 import torch
 from tokenspeed_kernel.ops.attention.dsa import (
     MXFP4_INDEX_QUERY_FORMAT,
+    DSADecodeTopKConfig,
     dsa_decode,
     dsa_decode_dcp_records,
     dsa_decode_dcp_records_supported,
@@ -41,6 +42,7 @@ from tokenspeed_kernel.ops.attention.dsa import (
     dsa_prefill_dcp_records,
     dsa_prefill_dcp_records_supported,
     dsa_select_owned_candidates_supported,
+    plan_dsa_topk,
     select_dsa_prefill_topk_for_rows,
 )
 from tokenspeed_kernel.ops.attention.dsa.flashinfer import (
@@ -373,6 +375,7 @@ class DSABackend(PagedAttentionBackend):
 
     # Subclasses owning both numerical forwards reuse metadata, not these plans.
     _uses_builtin_attention = True
+    _index_k_layout = "packed"
 
     default_kernel_page_size = DSA_SPARSE_PAGE_SIZE
     _make_dense_leaf = staticmethod(_make_dense_leaf)
@@ -594,6 +597,39 @@ class DSABackend(PagedAttentionBackend):
             if spec.index_kpool is not None
             else None
         )
+        # KVP schedules its own candidate tiles. KPool scores pooled keys.
+        self.indexer_config: DSADecodeTopKConfig | None = None
+        self.indexer_kernel_plan: KernelPlan | None = None
+        if len(self.kvp_group) <= 1 and self.kpool_runtime is None and self.index_topk:
+            mxfp4 = self.index_k_format == "mxfp4"
+            geometry = dict(
+                page_size=self.kernel_page_size,
+                index_k_format=self.index_k_format,
+                index_heads=self.index_n_heads,
+                head_dim=self.index_head_dim,
+                topk=self.index_topk,
+                q_dtype=torch.uint8 if mxfp4 else self.q_data_type,
+                weights_dtype=self.indexer_logits_dtype if mxfp4 else self.q_data_type,
+                slot_order=self.slot_order,
+                forced_initial_local=False,
+                logits_dtype=self.indexer_logits_dtype,
+            )
+            # Dots3 uses ordinary top-k on its page-planar index keys.
+            self.indexer_config = DSADecodeTopKConfig(
+                **geometry,
+                index_k_layout=self._index_k_layout,
+                batch_invariant=self.batch_invariant
+                and self._index_k_layout == "packed"
+                and not mxfp4,
+                topk_layout="global_slots",
+            )
+            if self.indexer_config.batch_invariant:
+                self.indexer_kernel_plan = plan_dsa_topk(
+                    **geometry,
+                    mode="dsa_decode_topk",
+                    q_lens=frozenset({1, self.spec_num_tokens}),
+                    workspace_rows=False,
+                )
         padded_replay_opt_in = False
         if self.kpool_runtime is not None:
             # GLM-5.3-Flash (the one KPool consumer) handles padded prefill
@@ -626,9 +662,13 @@ class DSABackend(PagedAttentionBackend):
             padded_replay_opt_in and (platform.is_cdna4 or self._history_rows_sharded)
         ):
             self.cuda_graph_support = CudaGraphSupport(prefill_graph=False)
-        # Planned sparse cores are captured only if they declare cuda_graph.
-        self.cuda_graph_support = self.cuda_graph_support & CudaGraphSupport.from_plans(
-            prefill=self.prefill_kernel_plan, decode=self.decode_kernel_plan
+        # A decode graph captures both the indexer and the sparse core.
+        self.cuda_graph_support = (
+            self.cuda_graph_support
+            & CudaGraphSupport.from_plans(
+                prefill=self.prefill_kernel_plan, decode=self.decode_kernel_plan
+            )
+            & CudaGraphSupport.from_plans(prefill=None, decode=self.indexer_kernel_plan)
         )
         if padded_replay_opt_in and self.cuda_graph_support.prefill_graph:
             # Logged after the vetoes on every rank, so a dissenting rank shows.
@@ -926,7 +966,7 @@ class DSABackend(PagedAttentionBackend):
         if use_dcp:
             probes.append(
                 (
-                    "dsa_index_candidates",
+                    "dsa_index_candidates(general)",
                     "dsa_index_candidates",
                     format_signature(
                         q=(
@@ -942,7 +982,7 @@ class DSABackend(PagedAttentionBackend):
                         "head_dim": self.index_head_dim,
                         "page_size": self.kernel_page_size,
                         "index_k_format": self.index_k_format,
-                        "index_k_layout": "packed",
+                        "index_k_layout": self._index_k_layout,
                     },
                     None,
                     None,
@@ -984,8 +1024,9 @@ class DSABackend(PagedAttentionBackend):
         return kernel.name, False
 
     def _log_sparse_leaves(self) -> None:
-        """Log the sparse leaves this leaf's forward will run, once per
-        distinct configuration in the process.
+        """Log static sparse leaves and the general KVP candidate provider.
+
+        The decode tile logs its actual binding once when its shape is known.
 
         Every leaf is printed with its priority band, so a portable fallback
         (the Triton core under DCP, say) shows at startup rather than in a
@@ -1427,14 +1468,23 @@ class DSABackend(PagedAttentionBackend):
         plan_rows = rows.view(bs, k)
         if num_extends < bs:
             plan_rows = plan_rows[num_extends:]
+        self._refresh_indexer_plan(metadata, plan_rows)
+
+    def _refresh_indexer_plan(self, metadata, seq_lens_2d: torch.Tensor) -> None:
+        if self.indexer_config is None:
+            return
+        plan = metadata._dsa_plan
         region = (
-            persistent_workspace_region if metadata._dsa_plan is None else nullcontext
+            persistent_workspace_region
+            if plan is None or plan.schedule is None
+            else nullcontext
         )
         with region():
             metadata._dsa_plan = dsa_plan(
-                seq_lens_2d=plan_rows,
-                page_size=self.kernel_page_size,
-                out=metadata._dsa_plan,
+                config=self.indexer_config,
+                kernel_plan=self.indexer_kernel_plan,
+                seq_lens_2d=seq_lens_2d,
+                out=plan,
             )
 
     def advance_draft_forward_metadata(self, seq_lens: torch.Tensor) -> None:
@@ -1445,12 +1495,7 @@ class DSABackend(PagedAttentionBackend):
         if metadata is None or metadata.seq_lens_k is None:
             raise RuntimeError("DSA draft decode metadata was not initialized")
         metadata.seq_lens_k.copy_(seq_lens[: metadata.seq_lens_k.numel()])
-
-        dsa_plan(
-            seq_lens_2d=metadata.seq_lens_k.unsqueeze(1),
-            page_size=self.kernel_page_size,
-            out=metadata._dsa_plan,
-        )
+        self._refresh_indexer_plan(metadata, metadata.seq_lens_k.unsqueeze(1))
 
     def update_draft_forward_metadata(self, frontier: torch.Tensor) -> None:
         """Multi-depth MTP re-anchor: every depth re-runs ``spec_num_tokens``

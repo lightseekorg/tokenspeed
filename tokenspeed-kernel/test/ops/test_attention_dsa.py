@@ -24,6 +24,7 @@ import math
 
 import pytest
 import torch
+from dsa_helpers import make_dsa_decode_plan
 from tokenspeed_kernel.numerics.torch.attention.dsa import (
     dsa_pack_fp8_sparse_kv,
     torch_dsa_compact_index_pages,
@@ -33,7 +34,6 @@ from tokenspeed_kernel.numerics.torch.attention.dsa import (
 from tokenspeed_kernel.ops.attention.dsa import (
     dsa_decode,
     dsa_decode_topk,
-    dsa_plan,
     dsa_prefill,
     dsa_prefill_dcp_records,
     dsa_prefill_dcp_records_supported,
@@ -128,19 +128,26 @@ def test_dsa_decode_topk_fp8(device: str, require) -> None:
         [[1, 3], [0, 2], [2, 1]], device=device, dtype=torch.int32
     )
 
+    plan = make_dsa_decode_plan(
+        q,
+        weights,
+        seq_lens,
+        packed_index_k,
+        page_size=page_size,
+        topk=topk,
+        batch_invariant=False,
+        solution="triton",
+        slot_order="selection",
+        logits_dtype=torch.float32,
+    )
     topk_slots, topk_lens = dsa_decode_topk(
         q,
         weights,
         seq_lens,
         block_table,
-        page_size=page_size,
-        topk=topk,
-        softmax_scale=128**-0.5,
-        batch_invariant=False,
+        plan=plan,
         index_k_cache=packed_index_k,
-        solution="triton",
-        slot_order="selection",
-        logits_dtype=torch.float32,
+        softmax_scale=128 ** (-0.5),
     )
 
     expected = torch.full_like(topk_slots, -1)
@@ -188,20 +195,27 @@ def test_dsa_decode_topk_fp8_mtp(device: str, q_len_per_req: int, require) -> No
         .repeat(num_reqs, 1)
     )
 
+    plan = make_dsa_decode_plan(
+        q,
+        weights,
+        seq_lens,
+        packed_index_k,
+        page_size=page_size,
+        topk=topk,
+        batch_invariant=False,
+        q_len_per_req=q_len_per_req,
+        solution="triton",
+        slot_order="selection",
+        logits_dtype=torch.float32,
+    )
     topk_slots, topk_lens = dsa_decode_topk(
         q,
         weights,
         seq_lens,
         block_table,
-        page_size=page_size,
-        topk=topk,
-        softmax_scale=128**-0.5,
-        batch_invariant=False,
-        q_len_per_req=q_len_per_req,
+        plan=plan,
         index_k_cache=packed_index_k,
-        solution="triton",
-        slot_order="selection",
-        logits_dtype=torch.float32,
+        softmax_scale=128 ** (-0.5),
     )
 
     for r in range(num_reqs):
@@ -280,27 +294,6 @@ def test_dsa_prefill_topk_fp8(device: str, require) -> None:
         expected,
         expected_lens,
     )
-
-
-def test_dsa_plan_triton(device: str) -> None:
-    # The triton decode kernel derives its own causal bounds and ignores the
-    # plan, so triton_dsa_plan is a no-op returning an opaque, non-None
-    # placeholder; passing out= returns that same placeholder.
-    seq_lens_2d = torch.tensor([[20], [65], [3]], device=device, dtype=torch.int32)
-    plan = dsa_plan(seq_lens_2d=seq_lens_2d, page_size=64, solution="triton")
-    if plan is None:
-        pytest.skip("triton dsa_plan is not registered on this platform")
-
-    refreshed = dsa_plan(
-        seq_lens_2d=seq_lens_2d, page_size=64, out=plan, solution="triton"
-    )
-    assert refreshed is plan
-
-
-def test_dsa_plan_returns_none_without_kernel(device: str) -> None:
-    seq_lens_2d = torch.tensor([[1]], device=device, dtype=torch.int32)
-
-    assert dsa_plan(seq_lens_2d=seq_lens_2d, page_size=64, solution="missing") is None
 
 
 def test_dsa_workspace_topk_to_global_slots(device: str) -> None:

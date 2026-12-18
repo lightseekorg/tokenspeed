@@ -35,6 +35,7 @@ if not (torch.cuda.is_available() and platform.is_nvidia and platform.is_hopper_
     pytest.skip("the DeepGEMM DSA top-k needs a Hopper+ GPU", allow_module_level=True)
 
 from tokenspeed_kernel.ops.attention.dsa import (  # noqa: E402
+    DSADecodeTopKConfig,
     dsa_decode_topk,
     dsa_plan,
     dsa_prefill_topk,
@@ -135,22 +136,32 @@ def _decode(seq_lens: list[int]) -> list[set[int]]:
     )
     lens = torch.tensor(seq_lens, dtype=torch.int32, device="cuda")
     seq_lens_2d = lens.unsqueeze(1).contiguous()
+    decode_config = DSADecodeTopKConfig(
+        page_size=_PAGE,
+        index_k_format="fp8_scaled",
+        index_k_layout="packed",
+        index_heads=_HEADS,
+        head_dim=_DIM,
+        topk=_TOPK,
+        logits_dtype=torch.float32,
+        q_dtype=torch.bfloat16,
+        weights_dtype=torch.float32,
+        slot_order="selection",
+        batch_invariant=True,
+        forced_initial_local=True,
+        topk_layout="global_slots",
+    )
     slots, counts = dsa_decode_topk(
         torch.randn(reqs, _HEADS, _DIM, device="cuda", dtype=torch.bfloat16),
         torch.randn(reqs, _HEADS, device="cuda"),
         lens,
         block_table,
-        page_size=_PAGE,
-        topk=_TOPK,
         softmax_scale=1.0,
-        batch_invariant=True,
         index_k_cache=cache,
         seq_lens_2d=seq_lens_2d,
-        plan=dsa_plan(page_size=_PAGE, seq_lens_2d=seq_lens_2d),
+        plan=dsa_plan(config=decode_config, seq_lens_2d=seq_lens_2d),
         initial_tokens=_INITIAL,
         local_tokens=_LOCAL,
-        slot_order="selection",
-        logits_dtype=torch.float32,
     )
     slots, counts = slots.cpu(), counts.cpu()
     base = [r * max_pages * _PAGE for r in range(reqs)]

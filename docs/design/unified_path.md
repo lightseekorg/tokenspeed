@@ -3390,7 +3390,11 @@ Retraction images continue to carry q, the request parameters and the committed
 frontier through their existing owners. Batch-local round offsets are rebuilt
 from that frontier before each proposal round, including after a slot move.
 
-The DSA wrapper refreshes mixed-forward indexer metadata through the same
-per-batch-size buffers as decode. Context rows, causal KV lengths and the
-retained plan allocate on first use; later forwards overwrite them in place.
-Only decode rows enter a mixed-forward indexer plan.
+The DSA wrapper publishes per-token context rows and causal KV lengths.
+For replicated decode, `dsa_plan` uses the scorer pinned at initialization
+or selects one for the current forward. Every layer uses this forward plan.
+The plan contains a GPU schedule only when the scorer needs one. In a
+mixed batch, the plan covers just the decode rows. The backend refreshes
+the plan and schedule storage in place for graph replay, single-row Eagle
+steps and full-width MTP updates. KVP prepares the candidate metadata for
+each tile once per forward.
