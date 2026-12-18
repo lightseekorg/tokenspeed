@@ -798,7 +798,8 @@ def gdn_tree_verify_needs_node_states(
     ``intermediate_states_buffer``: trees outside
     ``gdn_tree_verify_chunked_min_nodes(state_dtype, q_dtype)`` to
     ``GDN_TREE_VERIFY_CHUNKED_MAX_NODES`` nodes verify step by step and reload
-    their branch points' states from it."""
+    their branch points' states from it. GDN only: ``gdn_decode_mtp`` rejects a
+    GDP (``num_householder > 1``) tree without ``output_state_indices``."""
     return not (
         gdn_tree_verify_chunked_min_nodes(state_dtype, q_dtype)
         <= num_nodes
@@ -1208,9 +1209,10 @@ def gdn_decode_mtp(
             state (the initial state for a root) instead of step ``t - 1``.
             With ``output_state_indices`` every node's state goes to the pool;
             without it (ReplaySSM verify) the pool is left untouched, which
-            needs ``disable_state_update``, and an ``intermediate_states_buffer``
-            is given exactly when ``gdn_tree_verify_needs_node_states(T,
-            state_dtype=initial_state.dtype, q_dtype=q.dtype)``.
+            needs ``disable_state_update`` and ``num_householder == 1``, and an
+            ``intermediate_states_buffer`` is given exactly when
+            ``gdn_tree_verify_needs_node_states(T, state_dtype=initial_state.dtype,
+            q_dtype=q.dtype)``.
             Kernel selection requires tree support; ``None`` is a chain.
         pending_replay: Pass None for committed-state verify. Both replay descriptors
             require an output-only chain verify with ``replay_payload=None``.
@@ -1289,7 +1291,15 @@ def gdn_decode_mtp(
                     "a draft tree without output_state_indices leaves the pool "
                     "untouched: disable_state_update must be True"
                 )
-            if num_householder == 1 and gdn_tree_verify_needs_node_states(
+            if num_householder > 1:
+                # Only GDN has a ReplaySSM tree verify (chunked, or step by
+                # step reloading branch states); a GDP tree must write every
+                # node's state to the pool through output_state_indices.
+                raise ValueError(
+                    "a GDP (num_householder > 1) draft tree requires "
+                    "output_state_indices; ReplaySSM tree verify is GDN-only"
+                )
+            if gdn_tree_verify_needs_node_states(
                 q.shape[1], state_dtype=initial_state.dtype, q_dtype=q.dtype
             ) != (intermediate_states_buffer is not None):
                 raise ValueError(
