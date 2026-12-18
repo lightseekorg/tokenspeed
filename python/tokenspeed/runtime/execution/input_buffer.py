@@ -26,9 +26,9 @@ from typing import TYPE_CHECKING
 import numpy as np
 import torch
 from tokenspeed_kernel.ops.metadata import (
-    PaddingTails,
     PrefillTokenIds,
-    TailLength,
+    PrepTape,
+    Reg,
     gather_decode_input_ids,
     prefill_input_rows,
     uses_packed_prefill_metadata,
@@ -153,7 +153,7 @@ class InputBuffers:
         # Host-only: tokens of each extend row's chunk before its in-forward
         # State checkpoint, 0 for none.
         self.extend_state_checkpoint_lens_cpu = torch.zeros(max_bs, dtype=torch.int32)
-        self._padding_tails = self._record_padding_tails()
+        self._pad_tape = self._record_pad_tape()
 
     def prepare_request_token_history_inputs(
         self,
@@ -361,28 +361,32 @@ class InputBuffers:
         )
         self._ngram_active_tokens = total_tokens
 
-    def _record_padding_tails(self) -> PaddingTails:
-        """The buffers whose padding tails every step resets, in one launch.
+    def _record_pad_tape(self) -> "PrepTape | None":
+        """One launch for the whole padding-tail scrub.
 
-        The record keeps one small device tensor (the buffers' addresses),
-        allocated here with the buffers: under the memory saver that is the
-        owner's named region, so it is released and restored with them.
+        The fills below are independent and touch persistent buffers, so a
+        tape records them once and replays them as a single kernel instead of
+        one launch each on every step's critical path. Non-CUDA callers keep
+        the torch spelling.
         """
-        tails = PaddingTails(self.device)
-        tails.add(self.input_ids_buf, TailLength.TOKENS, 1)
-        tails.add(self.positions_buf, TailLength.TOKENS, 0)
+        if torch.device(self.device).type != "cuda":
+            return None
+        tape = PrepTape(self.device)
+        tape.filltail(self.input_ids_buf, Reg.TOKENS, self.max_num_tokens, 1)
+        tape.filltail(self.positions_buf, Reg.TOKENS, self.max_num_tokens, 0)
         for row in self.mrope_positions_buf:
-            tails.add(row, TailLength.TOKENS, 0)
-        tails.add(self.input_lengths_buf, TailLength.REQUESTS, 0)
-        tails.add(self.req_pool_indices_buf, TailLength.REQUESTS, 0)
-        tails.add(
+            tape.filltail(row, Reg.TOKENS, self.max_num_tokens, 0)
+        tape.filltail(self.input_lengths_buf, Reg.BS, self.max_num_tokens, 0)
+        tape.filltail(self.req_pool_indices_buf, Reg.BS, self.max_bs, 0)
+        tape.filltail(
             self.state_write_req_pool_indices_buf,
-            TailLength.REQUESTS,
+            Reg.BS,
+            self.max_bs,
             self.state_write_padding_pool_index,
         )
-        tails.add(self.seq_lens_buf, TailLength.REQUESTS, 1)
-        tails.finalize()
-        return tails
+        tape.filltail(self.seq_lens_buf, Reg.BS, self.max_bs, 1)
+        tape.finalize()
+        return tape
 
     def _bulk_pinned(self, *specs):
         """One pinned allocation for this step, sliced per (numel, dtype).
@@ -729,15 +733,28 @@ class InputBuffers:
         # execution-slot tail needs none: _stage_row_slots uploads it.
         if packed_extend:
             return decode_input_ids, rebound_slots
-        self._padding_tails.fill(total_tokens, batch_size)
+        if self._pad_tape is not None:
+            self._pad_tape.run({Reg.TOKENS: total_tokens, Reg.BS: batch_size})
+        else:
+            if total_tokens < self.max_num_tokens:
+                self.input_ids_buf[total_tokens:].fill_(1)
+                self.positions_buf[total_tokens:].fill_(0)
+                self.mrope_positions_buf[:, total_tokens:].zero_()
+            if batch_size < self.max_bs:
+                self.req_pool_indices_buf[batch_size:].fill_(0)
+                self.state_write_req_pool_indices_buf[batch_size:].fill_(
+                    self.state_write_padding_pool_index
+                )
+                self.seq_lens_buf[batch_size:].fill_(1)
+            self.input_lengths_buf[batch_size:].zero_()
         return decode_input_ids, None
 
     def warmup_kernels(self, valid_cache_lengths: torch.Tensor) -> None:
         """Compile input-preparation kernels before serving.
 
         Launches scratch-only calls for decode prep and both ``has_prefix``
-        specializations of position computation, then resets the padding
-        tails from row 0 so dummy-extend inputs are cleared.
+        specializations of position computation, then runs the padding tape
+        from row 0 when present so dummy-extend inputs are cleared.
 
         Args:
             valid_cache_lengths: Pool-indexed valid cache lengths tensor on
@@ -772,8 +789,9 @@ class InputBuffers:
             1,
             out=positions_scratch,
         )
-        # Resetting from row 0 also clears the dummy extends' inputs.
-        self._padding_tails.fill(0, 0)
+        if self._pad_tape is not None:
+            # Scrubbing from row 0 also clears the dummy extends' inputs.
+            self._pad_tape.run({Reg.TOKENS: 0, Reg.BS: 0})
 
     @nvtx_range("input_prep_load", color="cyan")
     def load_round_inputs(
