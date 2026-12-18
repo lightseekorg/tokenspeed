@@ -161,6 +161,8 @@ def gluon_latent_input_decode_gfx1250(
     SHARED_N: gl.constexpr,
     HAS_LINEAR_BETA: gl.constexpr,
     K: gl.constexpr,
+    NUM_XCDS: gl.constexpr = 1,
+    W_CACHE_MODIFIER: gl.constexpr = "",
 ):
     """Project one ``BLOCK_N``-row weight slice on a single warp.
 
@@ -188,6 +190,29 @@ def gluon_latent_input_decode_gfx1250(
     shared_programs: gl.constexpr = (SHARED_N // BLOCK_N) * 2 * SHARED_SPLIT
     pid = gl.program_id(0)
     is_shared = pid < shared_programs
+    if NUM_XCDS > 1:
+        # Give each XCD consecutive weight slices within each region. Keep
+        # the shared tiles first and all partials of a shared tile together.
+        router_programs: gl.constexpr = ROUTER_N // BLOCK_N
+        routed_programs: gl.constexpr = LATENT_N // BLOCK_N
+        routed_start: gl.constexpr = shared_programs + router_programs
+        gl.static_assert((SHARED_N // BLOCK_N) % NUM_XCDS == 0)
+        gl.static_assert(router_programs % NUM_XCDS == 0)
+        gl.static_assert(routed_programs % NUM_XCDS == 0)
+        xcd = pid % NUM_XCDS
+        shared_id = xcd * (shared_programs // NUM_XCDS) + pid // NUM_XCDS
+        router_id = (
+            shared_programs
+            + xcd * (router_programs // NUM_XCDS)
+            + (pid - shared_programs) // NUM_XCDS
+        )
+        routed_id = (
+            routed_start
+            + xcd * (routed_programs // NUM_XCDS)
+            + (pid - routed_start) // NUM_XCDS
+        )
+        direct_id = gl.where(pid < routed_start, router_id, routed_id)
+        pid = gl.where(is_shared, shared_id, direct_id)
     # Shared programs are ordered (column block, split, gate/up).
     is_up = pid % 2
     split = (pid // 2) % SHARED_SPLIT
@@ -243,7 +268,9 @@ def gluon_latent_input_decode_gfx1250(
     for tile in gl.static_range(NUM_BUFFERS - 1):
         offset = (k_first + tile) * BLOCK_K
         gl.amd.cdna5.tdm.async_load(a_desc, [0, offset], a_smem.index(tile))
-        gl.amd.cdna5.tdm.async_load(b_desc, [0, offset], b_smem.index(tile))
+        gl.amd.cdna5.tdm.async_load(
+            b_desc, [0, offset], b_smem.index(tile), cache_modifier=W_CACHE_MODIFIER
+        )
     acc = gl.zeros((BLOCK_M, BLOCK_N), gl.float32, wmma_layout)
     main_k_tiles = k_tiles - (NUM_BUFFERS - 1)
     for tile in range(0, main_k_tiles):
@@ -257,7 +284,10 @@ def gluon_latent_input_decode_gfx1250(
             a_desc, [0, offset], a_smem.index(refill % NUM_BUFFERS)
         )
         gl.amd.cdna5.tdm.async_load(
-            b_desc, [0, offset], b_smem.index(refill % NUM_BUFFERS)
+            b_desc,
+            [0, offset],
+            b_smem.index(refill % NUM_BUFFERS),
+            cache_modifier=W_CACHE_MODIFIER,
         )
         acc = gl.amd.cdna5.wmma(a, b, acc)
     # Lower the wait before each tail tile instead of draining everything.
@@ -555,6 +585,8 @@ class _SmallBatchConfig:
     block_k: int
     num_buffers: int
     shared_split: int
+    num_xcds: int = 1
+    weight_cache_modifier: str = ""
 
 
 @dataclass(frozen=True)
@@ -590,7 +622,9 @@ def _decode_config(tokens: int) -> _SmallBatchConfig | _NoSplitConfig:
     tiles read from partitioned LDS keep one.
     """
     if tokens <= 16:
-        return _SmallBatchConfig(16, 256, 8, 2)
+        # Each weight slice is read once. Stream it to keep the activation
+        # rows in cache for the other workgroups on the same XCD.
+        return _SmallBatchConfig(16, 256, 8, 2, _NUM_XCDS, ".cs")
     if tokens <= 32:
         return _NoSplitConfig(32, 16, 256, 6, ((1, 0),))
     if tokens <= 64:
@@ -644,6 +678,8 @@ def _launch_small_batch(
         SHARED_N=_SHARED_N,
         HAS_LINEAR_BETA=linear_beta is not None,
         K=_HIDDEN,
+        NUM_XCDS=config.num_xcds,
+        W_CACHE_MODIFIER=config.weight_cache_modifier,
         num_warps=1,
         **extern_compile_options(),
         num_stages=1,

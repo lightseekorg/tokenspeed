@@ -20,6 +20,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 import torch
 from tokenspeed_kernel.numerics.torch.moe import torch_latent_input
@@ -34,6 +36,8 @@ from tokenspeed_kernel.ops.moe import latent_moe_input_projections  # noqa: E402
 from tokenspeed_kernel_amd._extern import extern_compile_options  # noqa: E402
 from tokenspeed_kernel_amd._triton import triton  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx1250.moe.fp16.latent_input_decode import (  # noqa: E402
+    _decode_config,
+    _launch_decode,
     gluon_latent_input_decode_gfx1250,
     gluon_latent_input_decode_nosplit_gfx1250,
     launch_gluon_latent_input_decode_gfx1250,
@@ -93,6 +97,21 @@ def test_decode_matches_reference(tokens: int) -> None:
         torch.testing.assert_close(output, reference, atol=2e-2, rtol=2e-2)
 
 
+@pytest.mark.parametrize("tokens", [1, 8, 16])
+def test_small_batch_weight_order_preserves_bits(tokens: int) -> None:
+    packed, views = _weights()
+    hidden = torch.randn(tokens, HIDDEN, dtype=torch.bfloat16, device="cuda")
+    config = _decode_config(tokens)
+    assert config.num_xcds == 8 and config.weight_cache_modifier == ".cs"
+    original = replace(config, num_xcds=1, weight_cache_modifier="")
+    expected = _launch_decode(hidden, packed, GATE_CLAMP, UP_CLAMP, original)
+    got = launch_gluon_latent_input_decode_gfx1250(
+        hidden, *views, packed, beta=GATE_CLAMP, linear_beta=UP_CLAMP
+    )
+    for output, reference in zip(got, expected, strict=True):
+        assert torch.equal(output.view(torch.uint8), reference.view(torch.uint8))
+
+
 def test_decode_batch_sizes_share_binaries() -> None:
     """Only the row-tile bucket specializes the decode kernels. Warm each
     bucket and integer class once; every other batch size reuses them."""
@@ -111,12 +130,13 @@ def test_decode_batch_sizes_share_binaries() -> None:
             run(tokens)
 
 
-def test_decode_replays_in_a_graph() -> None:
+@pytest.mark.parametrize("tokens", [4, 8])
+def test_decode_replays_in_a_graph(tokens: int) -> None:
     """Replays reuse the arrival counters, so each launch must leave them
     rearmed; repeated replays agreeing bit for bit with eager runs shows that
     every tile was reduced exactly once."""
     _packed, views = _weights()
-    hidden = torch.randn(4, HIDDEN, dtype=torch.bfloat16, device="cuda")
+    hidden = torch.randn(tokens, HIDDEN, dtype=torch.bfloat16, device="cuda")
 
     def run():
         return _project(hidden, views, "gluon_latent_input_decode_gfx1250")
