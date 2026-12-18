@@ -920,7 +920,9 @@ def slurm_states(job_ids: list[str]) -> dict[str, dict[str, str]]:
         fields = line.split("|")
         if len(fields) >= 4 and fields[0] in job_ids:
             states[fields[0]] = {
-                "state": fields[1].split("+", 1)[0],
+                # Parseable output names who cancelled a job, e.g.
+                # "CANCELLED by 4009", and never truncates it with "+".
+                "state": fields[1].split(" ", 1)[0],
                 "elapsed": fields[2],
                 "exit_code": fields[3],
             }

@@ -27,9 +27,11 @@ from slurm_submit import (
     result_detail,
     scontrol_states,
     select_tasks,
+    slurm_states,
     snapshot,
     source_pr_url,
     submit,
+    task_state,
     wait_all,
     write_report,
 )
@@ -989,6 +991,27 @@ def test_queued_states_queries_only_requested_jobs(monkeypatch):
             "reason": "Resources",
         },
     }
+
+
+def test_slurm_states_reports_cancelled_job_as_terminal(monkeypatch, tmp_path):
+    def fake_run(command, **kwargs):
+        assert command[0] == "sacct"
+        return subprocess.CompletedProcess(
+            command, 0, stdout="123|CANCELLED by 4009|00:00:05|0:0\n", stderr=""
+        )
+
+    monkeypatch.setattr("slurm_submit.subprocess.run", fake_run)
+    states = slurm_states(["123"])
+    assert states == {
+        "123": {"state": "CANCELLED", "elapsed": "00:00:05", "exit_code": "0:0"}
+    }
+    # A cancelled pack reports its task's missing result instead of hiding it.
+    submission = Submission(
+        Task("ut.yaml", "ut-0", "ut", "b200-1gpu", 1), "123", tmp_path / "log", 0
+    )
+    assert task_state(submission, states["123"], tmp_path, None)["reason"] == (
+        "Allocation CANCELLED; task result or exit code missing"
+    )
 
 
 def test_scontrol_states_parses_terminal_job(monkeypatch):
