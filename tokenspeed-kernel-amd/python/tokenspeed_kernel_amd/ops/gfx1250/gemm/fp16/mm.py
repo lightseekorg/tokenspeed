@@ -4167,6 +4167,8 @@ def _launch_largem(A: torch.Tensor, B: torch.Tensor, out: torch.Tensor) -> None:
             num_buffers=4,
             num_xcds=_LARGEM_NUM_XCDS,
             partitioned=k >= _DENSE_MID_M_PARTITIONED_MIN_K,
+            # The KDA projection uses this same four-stage loop at 321-511 rows.
+            rolled_k=True if (n, k) == (6288, 7168) and 512 <= m <= 640 else None,
         )
         return
     _launch_largem_tiles(A, B, out)

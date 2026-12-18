@@ -473,6 +473,9 @@ def test_dense_k31_c48_rolled_k_keeps_the_bits(monkeypatch, m, n, k):
         (320, 6288, True),
         (321, 6288, True),
         (511, 6288, True),
+        (512, 6288, True),
+        (546, 6288, True),
+        (640, 6288, True),
         (512, 3808, False),
         (513, 3808, True),
         (718, 3808, True),
@@ -498,6 +501,8 @@ def test_k31_input_projection_k_loop(monkeypatch, m, n, expected):
     def project():
         if n == 3808:
             return mm.gluon_mm_a16w16_gfx1250(a, b, torch.bfloat16)
+        if m >= 512:
+            return mm.gluon_mm_a16w16_largem_gfx1250(a, b)
         return mm.gluon_wmma_tdm_dense_gfx1250(a, b, split_k=None)
 
     actual = project()
