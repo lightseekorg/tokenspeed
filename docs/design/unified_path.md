@@ -2779,10 +2779,11 @@ The contract a model (in tree or a plugin) implements:
   `dsa.select_dsa_prefill_topk_for_rows` with the configured format, page
   size, indexer geometry, and the envelope's batch-invariance and solution
   pin), so a platform without a declaring leaf is a `NoKernelFoundError` at
-  startup rather than in the first sharded prefill. The
-  model adds `group.row_base` to the returned rows and hands
-  `forward_sparse_prefill(topk_slots=<workspace rows>)` the local rows;
-  the arm gathers every group's KV (`gather_history_kv`, a collective every
+  startup rather than in the first sharded prefill. For
+  `forward_sparse_prefill(topk_slots=<workspace rows>)`, each valid
+  request-relative position maps to `group.row_base + row_starts_local[i] +
+  position`. Padding stays `-1`.
+  The arm gathers every group's KV (`gather_history_kv`, a collective every
   rank joins even without rows in the group) and attends the local rows with
   every head, `return_lse=False`, no combine. Latent KV stays in the padded
   rank-major layout of the equal-share history gather: position `p` lives at

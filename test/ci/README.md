@@ -49,7 +49,7 @@ suite. Existing `ut-tokenspeed-kernel` and `ut-tokenspeed-kernel-part-amd-ops`
 tasks cover expert conversion and the in-tree Gluon provider; no separate
 MiniMax unit-test job is needed. The post-submit and manual
 `eval-minimax-m3.1-mxfp8-nvfp4-gsm8k-amd` task serves the target at TP4 or TP8
-on the corresponding MI35x runner and evaluates the complete GSM8K test
+on `amd-mi350-4gpu` or `amd-mi350-8gpu` and evaluates the complete GSM8K test
 split with EvalScope 1.11.1, four-shot prompts and greedy decoding. It uses
 `--moe-backend gluon` with the shared ROCm setup; no AITER/FlyDSL install is
 needed. The accuracy floor stays at 0.95. Its prior AITER baseline on MI350X:
@@ -59,7 +59,7 @@ scores from a different evaluator are not calibration evidence for this task.
 
 The post-submit and manual `perf-minimax-m3.1-mxfp8-nvfp4-tp4-random-amd`
 task adds a TP4 serving performance gate on the same BF16-KV target-only path.
-It runs in the AMD MI350 `model-test` stage alongside the other performance tasks.
+It uses `amd-mi355-4gpu` in the AMD MI350 workflow's `model-test` stage.
 Stock `evalscope perf` sends fixed 8,192-token inputs and 1,024-token outputs,
 with a warmed 5,734-token shared prefix (69.995%), seed 42, greedy decoding
 and `ignore_eos=true`. It measures 64 requests at C8 and 256 at C64, including
@@ -1022,8 +1022,8 @@ They also set `TRITON_CACHE_DIR` to `triton` in the shared cache, since Triton
 otherwise caches under the container's discarded home directory and every task
 would compile its kernels cold.
 
-The default Slurm image pins Torch 2.14.0 and FlashInfer 0.7.7 by image digest.
-CUDA job setup installs FlashInfer 0.7.7 and cuDNN Frontend 1.33.0 from
+The default Slurm image pins Torch 2.14.0 and FlashInfer 0.7.8 by image digest.
+CUDA job setup installs FlashInfer 0.7.8 and cuDNN Frontend 1.34.0 from
 the checkout's CUDA requirements. Keep the FlashInfer Python pin, release
 cubin checksum, and JIT-cache version aligned. Blackwell job setup resolves
 the JIT-cache providers from the matching FlashInfer CUDA index and verifies

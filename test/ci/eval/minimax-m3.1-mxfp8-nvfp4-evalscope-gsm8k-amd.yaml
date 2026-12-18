@@ -11,12 +11,12 @@ model_sources:
   - python/tokenspeed/runtime/models/minimax_m3.py
 runner:
   labels:
-    - amd-mi35x-4gpu-test
-    - amd-mi35x-8gpu-test
+    - amd-mi350-4gpu
+    - amd-mi350-8gpu
   env:
-    amd-mi35x-4gpu-test:
+    amd-mi350-4gpu:
       TP_SIZE: "4"
-    amd-mi35x-8gpu-test:
+    amd-mi350-8gpu:
       TP_SIZE: "8"
 env:
   CI: "true"
