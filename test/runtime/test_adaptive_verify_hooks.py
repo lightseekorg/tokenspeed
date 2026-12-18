@@ -760,3 +760,82 @@ def test_npu_verify_feedback_skips_empty_bs_and_redundant_full_width_copies():
     )
     assert fb._lengths_full_width is True
     assert calls[-1] == ([4, 4], [False, False], [8, 8])
+
+
+def test_npu_reset_verify_step_inputs_and_eager_target_forward_gate():
+    """reset_verify_step_inputs clears _adaptive_layout and eager NPU decode gates layout."""
+    from tokenspeed.runtime.execution.drafter.dflash import DFlash
+
+    prepared_layouts = []
+    provider = SimpleNamespace(
+        is_native_full_batch=lambda _bs: False,
+        prepare_step=lambda _rs, _ib, _pools, *, bs, layout: prepared_layouts.append(
+            (bs, layout)
+        ),
+    )
+    stale_layout = AdaptiveVerifyLayout(
+        query_start_loc=torch.tensor([0, 4, 8], dtype=torch.int32),
+        source_rows=torch.arange(8, dtype=torch.long),
+        scatter_rows=torch.arange(8, dtype=torch.long),
+        query_capacity=8,
+        candidate_width=8,
+        replay_variant="packed",
+    )
+    packed_full_layout = AdaptiveVerifyLayout(
+        query_start_loc=torch.tensor([0, 8, 16], dtype=torch.int32),
+        source_rows=torch.arange(16, dtype=torch.long),
+        scatter_rows=torch.arange(16, dtype=torch.long),
+        query_capacity=16,
+        candidate_width=8,
+        replay_variant="packed_full",
+    )
+
+    ib = SimpleNamespace(
+        force_single_token_verify_buf=torch.ones(4, dtype=torch.bool),
+        input_ids_buf=torch.arange(16, dtype=torch.long),
+        positions_buf=torch.arange(16, dtype=torch.long),
+        mrope_positions_buf=torch.zeros((3, 16), dtype=torch.long),
+        input_start_offsets_buf=torch.tensor([0, 8, 16], dtype=torch.int32),
+        ngram_model_kwargs=lambda _n: {},
+    )
+    d = DFlash.__new__(DFlash)
+    d.spec_num_tokens = 8
+    d._native_bs1 = False
+    d._adaptive_npu = SimpleNamespace(provider=provider)
+    d._adaptive_verify = object()
+    d._adaptive_state = None
+    d._adaptive_sampler = SimpleNamespace(speculative_sampling_pools=lambda: None)
+    d.runtime_states = SimpleNamespace()
+    d.input_buffers = ib
+    d._adaptive_graph_bs = 4
+    d._adaptive_layout = stale_layout
+    d._adaptive_query_extent = None
+
+    # 1. reset_verify_step_inputs clears both _adaptive_graph_bs and _adaptive_layout.
+    d.reset_verify_step_inputs(ib)
+    assert d._adaptive_graph_bs is None
+    assert d._adaptive_layout is None
+    assert not bool(ib.force_single_token_verify_buf.any().item())
+
+    # 2. Even if a stale _adaptive_layout lingers, eager decode (_adaptive_query_extent is None)
+    #    passes layout=None to prepare_step on NPU.
+    d._adaptive_layout = stale_layout
+    d._adaptive_query_extent = None
+    ctx = SimpleNamespace(
+        bs=2,
+        num_extends=0,
+        adaptive_verify_layout=None,
+        decode_query_indptr=None,
+        global_num_tokens=[16],
+        adaptive_verify_candidates=None,
+    )
+    with d.target_forward_context(ctx):
+        assert ctx.adaptive_verify_layout is None
+    assert prepared_layouts[-1] == (2, None)
+
+    # 3. packed_full capture sets _adaptive_query_extent = bs * W and preserves layout.
+    d._adaptive_layout = packed_full_layout
+    d._adaptive_query_extent = 16
+    with d.target_forward_context(ctx):
+        assert ctx.adaptive_verify_layout is packed_full_layout
+    assert prepared_layouts[-1] == (2, packed_full_layout)

@@ -528,6 +528,7 @@ class DFlash(BaseDrafter):
 
     def reset_verify_step_inputs(self, input_buffers) -> None:
         self._adaptive_graph_bs = None
+        self._adaptive_layout = None
         if self._adaptive_npu is not None:
             input_buffers.force_single_token_verify_buf.zero_()
 
@@ -825,7 +826,11 @@ class DFlash(BaseDrafter):
                 self.input_buffers,
                 self._adaptive_sampler.speculative_sampling_pools(),
                 bs=ctx.bs,
-                layout=self._adaptive_layout,
+                layout=(
+                    self._adaptive_layout
+                    if self._adaptive_query_extent is not None
+                    else None
+                ),
             )
         elif self._adaptive_verify is not None and ctx.num_extends == 0:
             self._adaptive_state.prepare_step(
