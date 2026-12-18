@@ -316,38 +316,6 @@ TEST_F(HostStoreHoldTest, TheBlockCapEmitsAtOnce) {
     EXPECT_FALSE(scheduler_->HasUnplannedWriteBacks());
 }
 
-// On the P role a computed prompt leaves on plan.remote_decode, which rides
-// beside the forward and is no forward itself: a plan that only sends remote
-// decodes has no forward, so it emits the held stores like an idle round.
-class HostStoreHoldPrefillRoleTest : public HostStoreHoldTest {
-protected:
-    SchedulerConfig MakeConfig() override {
-        SchedulerConfig config = HostStoreHoldTest::MakeConfig();
-        config.role = Role::kP;
-        config.cache_groups.front().transfer_policy = CacheTransferPolicy::FullSuffix;
-        SetTestSnapshotPool(config);
-        return config;
-    }
-};
-
-TEST_F(HostStoreHoldPrefillRoleTest, APlanThatOnlySendsARemoteDecodeEmitsTheHeldStores) {
-    ASSERT_TRUE(Config().HoldsPinnedHostStores());
-    Submit(RequestSpec{.request_id = "p", .tokens = MakeTokens(4), .max_new_tokens = 8});
-    scheduler_->Advance(ExecutionEvent{}.With(pd::BootstrappedEvent{"p"}));
-    const ExecutionPlan prefill = PlanOnce();
-    ASSERT_EQ(FindForwardBatch(prefill)->request_ids, std::vector<std::string>{"p"});
-    ASSERT_TRUE(WriteBackIds(prefill).empty());
-    SendForwardDone("p", {42});
-
-    const ExecutionPlan send = PlanOnce();
-    ASSERT_TRUE(send.remote_decode.has_value());
-    EXPECT_EQ(send.remote_decode->request_ids, std::vector<std::string>{"p"});
-    const ForwardBatch* batch = FindForwardBatch(send);
-    EXPECT_TRUE(batch == nullptr || batch->empty()) << "the plan has no forward";
-    EXPECT_FALSE(WriteBackIds(send).empty()) << "the prompt's store goes out beside the remote decode";
-    EXPECT_FALSE(scheduler_->HasUnplannedWriteBacks());
-}
-
 // A forced retraction's plan carries the victim's image (a snapshot store and
 // a stream-ordered Host leg) and every held store with it: the image may pin
 // a held store's Host blocks and waits for its ACK.

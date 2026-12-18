@@ -295,6 +295,14 @@ void SchedulerConfig::Validate() const {
     if (HasHostCache() && host_write_policy == HostWritePolicy::kUnspecified) {
         throw std::invalid_argument("Scheduler: a Host L2 cache requires an explicit host_write_policy");
     }
+    const std::int32_t hold_plans = host_store_hold_max_plans.value_or(0);
+    const std::int32_t hold_blocks = host_store_hold_max_blocks.value_or(0);
+    if (hold_plans < 0 || hold_blocks < 0) {
+        throw std::invalid_argument(
+            "Scheduler: host_store_hold_max_plans and host_store_hold_max_blocks (--kvstore-store-hold-max-plans, "
+            "--kvstore-store-hold-max-blocks) must not be negative; got " +
+            std::to_string(hold_plans) + " and " + std::to_string(hold_blocks));
+    }
     if (HoldsPinnedHostStores()) {
         if (!host_store_hold_max_plans || !host_store_hold_max_blocks) {
             throw std::invalid_argument(
@@ -302,22 +310,22 @@ void SchedulerConfig::Validate() const {
                 "and host_store_hold_max_blocks (--kvstore-store-hold-max-plans, --kvstore-store-hold-max-blocks; "
                 "both 0 emits every store at once)");
         }
-        const std::int32_t plans = *host_store_hold_max_plans;
-        const std::int32_t blocks = *host_store_hold_max_blocks;
-        if (plans < 0 || blocks < 0 || (plans == 0) != (blocks == 0)) {
+        if ((hold_plans == 0) != (hold_blocks == 0)) {
             throw std::invalid_argument(
                 "Scheduler: host_store_hold_max_plans and host_store_hold_max_blocks (--kvstore-store-hold-max-plans, "
                 "--kvstore-store-hold-max-blocks) must be both 0 (no hold) or both positive; got " +
-                std::to_string(plans) + " and " + std::to_string(blocks));
+                std::to_string(hold_plans) + " and " + std::to_string(hold_blocks));
         }
-    } else if (host_store_hold_max_plans.value_or(0) != 0 || host_store_hold_max_blocks.value_or(0) != 0) {
-        // Both 0 means no hold, which is valid on every tier: the server
-        // passes 0 and 0 when it streams write-through, even if this engine
-        // has no Host pages.
+    }
+    // Both 0 means no hold, which is valid on every tier and role: the server
+    // passes 0 and 0 when it streams write-through, even if this engine has
+    // no Host pages. A prefill-role plan always extends or has no forward,
+    // so it would emit every store at once whatever the caps.
+    if ((hold_plans > 0 || hold_blocks > 0) && !(HoldsPinnedHostStores() && role == Role::kFused)) {
         throw std::invalid_argument(
             "Scheduler: positive host_store_hold_max_plans and host_store_hold_max_blocks "
             "(--kvstore-store-hold-max-plans, --kvstore-store-hold-max-blocks) apply only to write-through streaming "
-            "to a local Host L2 on the fused and prefill roles");
+            "to a local Host L2 on the fused role");
     }
     if (shared_l2_config) {
         shared_l2_config->Validate();

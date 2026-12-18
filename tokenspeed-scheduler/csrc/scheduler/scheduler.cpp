@@ -1085,7 +1085,6 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
     std::vector<WriteBackOperation> write_back_operations;
     // Held before this plan: the finishes' stores, and what earlier plans held.
     const std::size_t held_before_plan = held_write_backs_.size();
-    emit_held_ = false;
     // Dropping a finished request drops what it still holds elsewhere -- its
     // session's registration under its access epoch -- with it.
     std::erase_if(requests_, [this](const auto& request) {
@@ -1205,26 +1204,21 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
     // holds them back, and the next plan that pays for cache work anyway --
     // an extend, a stream-ordered store, an image, a load-back, a restore or
     // a state commit -- emits them all in one batch. So does a plan with no
-    // forward (an idle, paused or frozen round, or a P-role plan that only
-    // sends remote decodes), a plan whose build met a
-    // capacity blocker, a restore waiting for capacity or a lone-request
-    // compaction a pinned store refused
-    // (emit_held_: each waits for their ACK), and either cap. The decision
+    // forward (an idle, paused or frozen round), a plan whose build left an admission or a
+    // restore waiting for capacity (BuiltOperations::emit_held_write_backs:
+    // it waits for their ACK), and either cap. A lone request whose
+    // compaction a pinned store refused is such an admission. The decision
     // reads plan counts and transfer counts only, so every mirrored rank
     // agrees.
     // Their tickets were taken when they started: the Device sources stay
     // pinned and later stores skip their keys, so no transfer repeats in the
     // plan that emits them.
     if (!held_write_backs_.empty()) {
-        // A refused compaction leaves its lone request unforwarded, so today
-        // its plan has no forward or only other admissions' extends and emits
-        // anyway; the record keeps the compaction from waiting out the age
-        // cap should a lone request's plan ever carry a decode.
-        emit_held_ |= lone_requests_.PinnedStoreRefusedInPlan();
         const bool holds = config_.HoldsPinnedHostStores() && *config_.host_store_hold_max_plans > 0;
-        const bool emit = !holds || !has_forward || builds_extends || emit_held_ || !write_back_operations.empty() ||
-                          !built.snapshot_stores.empty() || !built.load_backs.empty() ||
-                          !built.snapshot_restores.empty() || !uncommitted_state_pages_.empty() ||
+        const bool emit = !holds || !has_forward || builds_extends || built.emit_held_write_backs ||
+                          !write_back_operations.empty() || !built.snapshot_stores.empty() ||
+                          !built.load_backs.empty() || !built.snapshot_restores.empty() ||
+                          !uncommitted_state_pages_.empty() ||
                           plan_calls_ - *held_since_plan_ >= *config_.host_store_hold_max_plans ||
                           held_blocks_ >= static_cast<std::size_t>(*config_.host_store_hold_max_blocks);
         if (emit) {

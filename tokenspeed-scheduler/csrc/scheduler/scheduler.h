@@ -502,6 +502,10 @@ private:
         // (prefill_chunk_yield_tokens) cut shorter than the budget allowed;
         // the phases clear it before each attempt.
         bool chunk_gave_way{false};
+        // Set by the restore phase when a landed image waited for capacity
+        // (scheduleReadmission). Like capacity_blocked, it makes the plan
+        // emit the pinned Host stores the scheduler holds (BuiltOperations).
+        bool readmission_blocked{false};
 
         void NoteCapacityBlocked(Request* request) {
             if (capacity_blocker == nullptr) {
@@ -524,6 +528,11 @@ private:
         // holds pages, so no release can fund it: the one the no-progress
         // abort takes (NextExecutionPlan).
         Request* blocked_alone{nullptr};
+        // Whether an admission or a restore waited for capacity in this
+        // build: the plan then emits every pinned Host store the scheduler
+        // holds, so the ACK that frees their pages can land
+        // (NextExecutionPlan).
+        bool emit_held_write_backs{false};
     };
     BuiltOperations buildForwardOperations(ExecutionPlan& plan, std::vector<Request*> candidates,
                                            std::vector<WriteBackOperation>& write_back_operations, PlanOptions options);
@@ -1121,15 +1130,10 @@ private:
     // flight from the first, so later stores skip their keys and the gates on
     // pinned stores (maybeRetractForCapacity, lone-request compaction) see
     // them. held_since_plan_ is the plan_calls_ value when the oldest was
-    // started (empty when nothing is held), held_blocks_ their transfers, and
-    // emit_held_ is set during this plan's build by a capacity blocker
-    // (maybeRetractForCapacity), a restore waiting for capacity
-    // (scheduleReadmission) or a compaction a pinned store refused: that
-    // plan emits them, so the ACK the blocked admission waits for can land.
+    // started (empty when nothing is held) and held_blocks_ their transfers.
     std::vector<WriteBackOperation> held_write_backs_;
     std::optional<std::int64_t> held_since_plan_{};
     std::size_t held_blocks_{0};
-    bool emit_held_{false};
     // Decoded endpoints of deferred-decode-state groups that a retraction
     // published while peers can pin: gathered while a plan is built, then
     // held under that plan's state_commit_fence until the runtime

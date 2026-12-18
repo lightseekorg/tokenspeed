@@ -1137,9 +1137,9 @@ parents they leave return to the empty FIFO, and the admission is retried once
 in the same plan build. It runs only when all of these hold: the admission
 failed in its last variant, no other request holds pages, no forward result or
 PD transfer of the request is out, no load-back or pinned store is in flight
-(a retraction's two global gates, §2; a refusal by a pinned store the
-scheduler still holds makes the plan emit the held stores,
-`LoneRequestRecovery::PinnedStoreRefusedInPlan`), with a shared L2 pool no publication
+(a retraction's two global gates, §2; the failed admission is
+capacity-blocked, so its plan emits every pinned store the scheduler still
+holds), with a shared L2 pool no publication
 waits in the store queue for its write (the special cases of the *Shared L2
 pool* entry in `event-loop.md` say why), and a dense layout of the blocks plus
 the demand fits the pool bucket by bucket (`DenseLayoutParents`:
@@ -1569,15 +1569,16 @@ step a fixed amount whatever the copy's size (+0.35 to +1.0 ms measured at
 `host_store_hold_max_blocks` (`--kvstore-store-hold-max-plans` /
 `--kvstore-store-hold-max-blocks`; `SchedulerConfig` requires them with
 write-through streaming to a local Host L2, and the server passes 0 and 0 when
-the flags are not given; elsewhere they are unset or both 0, never positive)
+the flags are not given; they are positive on the fused role only, since
+every P-role plan extends or has no forward and so holds nothing; elsewhere
+they are unset or both 0; never negative)
 a decode-only plan keeps its pinned stores in
 `held_write_backs_`, and the next plan that has an extend, a stream-ordered
 store, an image, a load-back, a restore or a state commit emits every held
 store in its one `WriteBackBatch`. So does a plan with no forward (an idle,
-paused or frozen round, or a P-role plan that only carries
-`remote_decode`), a capacity-blocked round (below; a landed image that waits
-for capacity counts as one), a lone-request
-compaction a pinned store refused (§1.4), the plan at which the oldest held
+paused or frozen round), a capacity-blocked round (below; a landed image
+that waits for capacity counts as one, and so does a lone request whose
+compaction a pinned store refused, §1.4), the plan at which the oldest held
 store is `max_plans` plans old, and the plan at which the held stores reach
 `max_blocks` transfers. The
 decision reads plan and transfer counts only, so mirrored ranks agree; both
@@ -1617,11 +1618,12 @@ blocked admission retries against the released pins next round instead. A
 pinned store the scheduler still holds has no ack coming yet, and it pins the
 very pages a blocked admission waits for (a finish's decode pages, blocks a
 sliding window let go), so every capacity-blocked round emits every held
-store in its plan (`emit_held_`), whether or not it would retract, including
-the stores the plan starts after its build; their tickets are in flight, so
-the gate then defers retraction as for any pinned store. A restore whose
-landed image waits for capacity (`scheduleReadmission`, which then seals new
-prompts) sets the same flag. So no held store stays held past the first round
+store in its plan (`BuiltOperations::emit_held_write_backs`, set when the
+build recorded any request blocked for capacity), whether or not it would
+retract, including the stores the plan starts after its build; their tickets
+are in flight, so the gate then defers retraction as for any pinned store. A
+restore whose landed image waits for capacity (`scheduleReadmission`, which
+then seals new prompts) sets the same flag. So no held store stays held past the first round
 a blocked admission or restore waits in: a finish's store, started between
 plans, goes out in the same plan it would have without the hold.
 Stream-ordered stores — both legs of an image, and eviction write-backs —

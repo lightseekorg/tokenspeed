@@ -54,20 +54,9 @@ bool LoneRequestRecovery::hasPendingSharedL2Stores() const {
     return config_.shared_l2_config && coordinator_.Host().HasPendingStores();
 }
 
-bool LoneRequestRecovery::QuiescentForFirstChunk() {
-    return !tier_transfers_.HasLoadBacksInFlight() && !hasPendingSharedL2Stores() && !acted_in_plan_ &&
-           !pinnedStoresInFlight();
-}
-
-// Asked last, once nothing else refuses the compaction: a pinned store in
-// flight then refuses it alone, and the refusal is recorded
-// (PinnedStoreRefusedInPlan) so the plan emits the stores the scheduler still
-// holds and their ACK can land. A compaction refused for another reason
-// records nothing, so its plan keeps holding them.
-bool LoneRequestRecovery::pinnedStoresInFlight() {
-    const bool in_flight = tier_transfers_.HasPinnedStoresInFlight();
-    pinned_store_refused_in_plan_ |= in_flight;
-    return in_flight;
+bool LoneRequestRecovery::QuiescentForFirstChunk() const {
+    return !tier_transfers_.HasLoadBacksInFlight() && !tier_transfers_.HasPinnedStoresInFlight() &&
+           !hasPendingSharedL2Stores() && !acted_in_plan_;
 }
 
 std::optional<AdmissionResult> LoneRequestRecovery::record(ExecutionPlan& plan,
@@ -128,7 +117,7 @@ std::optional<AdmissionResult> LoneRequestRecovery::AdmitFirstChunk(ExecutionPla
     // what may scatter is the hit pages, which move with their entries.
     // Compaction only packs shared GPU parents and cannot relieve an L1 mapped
     // host pool shortfall.
-    if (!admission && !coordinator_.LastAdmissionShortfall().L1MappedHostOnly() && QuiescentForFirstChunk()) {
+    if (!admission && QuiescentForFirstChunk() && !coordinator_.LastAdmissionShortfall().L1MappedHostOnly()) {
         admission =
             compactAndRetry(plan, request, PrefixProbe{prefix}, demands, RequestProgress{},
                             /*copy_in_blocks=*/{}, copy_in_point, [&] { return admit_alone(std::move(prefix)); });
@@ -160,8 +149,8 @@ std::optional<AdmissionResult> LoneRequestRecovery::AdmitStep(ExecutionPlan& pla
     // fewer parents and the step is retried once in this plan build. Never
     // twice in one plan.
     if (!admission && !coordinator_.LastAdmissionShortfall().L1MappedHostOnly() && request.ResultsInFlight() == 0 &&
-        !tier_transfers_.HasLoadBacksInFlight() && !hasPendingSharedL2Stores() &&
-        !PdTransferInFlight(config_.role, request) && !acted_in_plan_ && !pinnedStoresInFlight()) {
+        !tier_transfers_.HasLoadBacksInFlight() && !tier_transfers_.HasPinnedStoresInFlight() &&
+        !hasPendingSharedL2Stores() && !PdTransferInFlight(config_.role, request) && !acted_in_plan_) {
         admission = compactAndRetry(plan, request, coordinator_.Prober().ProbePrefix(std::span<const std::string>{}),
                                     demands, progress, copy_ins.held, copy_in_point, attempt);
         // A page this admission publishes cannot move: the runtime stores it

@@ -1241,7 +1241,7 @@ _HOLD_OFF = [
     [
         ([], (0, 0)),
         ([*_HOLD, "2048"], (32, 2048)),
-        (["--disaggregation-mode", "prefill", *_HOLD, "2048"], (32, 2048)),
+        (["--disaggregation-mode", "prefill"], (0, 0)),
         (["--disaggregation-mode", "decode"], (None, None)),
         (["--kvstore-write-policy", "write_back"], (None, None)),
         (["--disable-kvstore"], (None, None)),
@@ -1272,10 +1272,23 @@ def test_the_host_store_hold_follows_its_flags(flags, caps):
             ["--kvstore-write-policy", "write_back", *_HOLD, "2048"],
             "apply only to --kvstore-write-policy write_through",
         ),
+        (
+            ["--disaggregation-mode", "prefill", *_HOLD, "2048"],
+            "on a fused server",
+        ),
         (["--disable-kvstore", *_HOLD, "2048"], "apply only to"),
         (["--kvstore-store-hold-max-plans", "32"], "must be given together"),
         ([*_HOLD, "0"], r"both be 0 \(no hold\) or both positive"),
-        ([*_HOLD, "-1"], r"both be 0 \(no hold\) or both positive"),
+        ([*_HOLD, "-1"], "must not be negative"),
+        (
+            [
+                "--kvstore-store-hold-max-plans",
+                "-1",
+                "--kvstore-store-hold-max-blocks",
+                "0",
+            ],
+            "must not be negative",
+        ),
         (
             ["--disaggregation-mode", "decode", *_HOLD, "0"],
             r"both be 0 \(no hold\) or both positive",
@@ -1284,10 +1297,12 @@ def test_the_host_store_hold_follows_its_flags(flags, caps):
     ids=[
         "decode",
         "write_back",
+        "prefill",
         "no_host",
         "plans_alone",
         "one_zero",
         "negative",
+        "negative_plans_zero_blocks",
         "decode_one_zero",
     ],
 )

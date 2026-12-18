@@ -1863,14 +1863,6 @@ void Scheduler::maybeRetractForCapacity(AdmissionFeedback& feedback, PlanBuild& 
                                         std::vector<WriteBackOperation>& write_back_operations) {
     Request* blocker = std::exchange(feedback.capacity_blocker, nullptr);
     CacheCoordinator::AdmissionShortfall blocker_shortfall = std::exchange(feedback.blocker_shortfall, {});
-    // A pinned store the scheduler still holds (held_write_backs_) has no
-    // copy out yet, and it pins exactly the kind of pages the blocker waits
-    // for (a finish's decode pages, blocks a sliding window let go): a
-    // capacity-blocked round emits every held store (emit_held_), including
-    // those this plan starts after the build, whatever it decides below, so
-    // their ACK lands and the retry follows as it would had they gone out
-    // when they started.
-    emit_held_ |= blocker != nullptr;
     if (!build.NoPrefillProgress() || blocker == nullptr) {
         return;
     }
@@ -2198,10 +2190,7 @@ bool Scheduler::scheduleReadmission(AdmissionFeedback& feedback, PlanBuild& buil
             break;
         }
         new_prompts_sealed = true;
-        // A landed image waiting for capacity is a blocked admission too:
-        // the plan emits the held stores (emit_held_), whose ACK may free
-        // the pages it waits for (maybeRetractForCapacity).
-        emit_held_ = true;
+        feedback.readmission_blocked = true;
     }
     return new_prompts_sealed;
 }
@@ -2742,6 +2731,13 @@ Scheduler::BuiltOperations Scheduler::buildForwardOperations(ExecutionPlan& plan
         .snapshot_stores = std::move(build.snapshot_stores),
         .snapshot_restores = std::move(build.snapshot_restores),
         .blocked_alone = alone ? stuck : nullptr,
+        // A pinned store the scheduler still holds (held_write_backs_) has
+        // no copy out yet, and it pins exactly the kind of pages a blocked
+        // admission or restore waits for (a finish's decode pages, blocks a
+        // sliding window let go): such a plan emits every held store,
+        // including those it starts after the build, so their ACK lands and
+        // the retry follows as it would had they gone out when they started.
+        .emit_held_write_backs = !feedback.capacity_blocked.empty() || feedback.readmission_blocked,
     };
 }
 

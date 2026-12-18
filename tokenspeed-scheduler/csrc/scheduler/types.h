@@ -147,9 +147,11 @@ struct SchedulerConfig {
     // amount whatever its size; the next plan that already carries cache work
     // or an extend, or has no forward, emits every held store in one batch.
     // Both 0 emits every store in the plan that started it; otherwise both
-    // positive. Required when HoldsPinnedHostStores; elsewhere unset or both
-    // 0 (the server passes 0 and 0 whenever it streams write-through, even to
-    // an engine without Host pages), and positive caps are refused:
+    // positive, on the fused role only (every prefill-role plan extends or
+    // has no forward, so it holds nothing). Required when
+    // HoldsPinnedHostStores; elsewhere unset or both 0 (the server passes 0
+    // and 0 whenever it streams write-through, even to an engine without
+    // Host pages). Negative caps are refused everywhere:
     //   host_store_hold_max_plans   a held store goes out at the latest this
     //                               many plans after the plan that started it
     //                               (a finish's store counts from the plan
