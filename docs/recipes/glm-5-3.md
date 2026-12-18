@@ -8,7 +8,7 @@ a separate draft checkpoint.
 ## Before you begin
 
 - Install TokenSpeed. For instructions, see
-  [Getting started](../guides/getting-started.md).
+  [Get started with TokenSpeed](../guides/getting-started.md).
 - Use one of the following hardware and checkpoint configurations:
   - NVIDIA: eight GPUs of one supported platform and access to
     `zai-org/GLM-5.3`.

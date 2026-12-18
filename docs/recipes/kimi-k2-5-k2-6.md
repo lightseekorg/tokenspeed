@@ -7,7 +7,7 @@ checkpoints share one launch configuration; only the checkpoint ID differs.
 ## Before you begin
 
 - Install TokenSpeed. For instructions, see
-  [Getting started](../guides/getting-started.md).
+  [Get started with TokenSpeed](../guides/getting-started.md).
 - Use four NVIDIA GPUs of one supported platform.
 - Get access to `nvidia/Kimi-K2.5-NVFP4`, `nvidia/Kimi-K2.6-NVFP4`, or
   `nvidia/Kimi-K2.7-Code-NVFP4`, and review the checkpoint's remote code. The

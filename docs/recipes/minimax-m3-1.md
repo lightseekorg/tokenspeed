@@ -6,7 +6,7 @@ draft on four Blackwell GPUs.
 ## Before you begin
 
 - Install TokenSpeed and the `hf` command. For instructions, see
-  [Getting started](../guides/getting-started.md).
+  [Get started with TokenSpeed](../guides/getting-started.md).
 - Use four GB200 or GB300 GPUs.
 - Get access to `MiniMaxAI/MiniMax-M3.1-Flash`, and review its remote code.
   The command passes `--trust-remote-code`.

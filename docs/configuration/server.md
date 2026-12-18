@@ -22,7 +22,7 @@ start with [Compatible parameters](compatible-parameters.md).
 
 - [Backend selection](backends.md): attention, MoE, communication, and sampling
   kernels.
-- [Parallelism](parallelism.md): attention, dense-layer, MoE, pipeline, and
+- [Parallelism parameters](parallelism.md): attention, dense-layer, MoE, pipeline, and
   data parallelism, distributed launch geometry, and expert placement.
 - [PD transport](pd-transport.md): prefill/decode transport, decode receive
   capacity, and admission.

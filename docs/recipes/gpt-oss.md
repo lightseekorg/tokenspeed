@@ -7,7 +7,7 @@ Petit MegaMoE.
 ## Before you begin
 
 - Install TokenSpeed. For instructions, see
-  [Getting started](../guides/getting-started.md).
+  [Get started with TokenSpeed](../guides/getting-started.md).
 - Get access to `openai/gpt-oss-20b` or `openai/gpt-oss-120b`.
 - Use the hardware for your configuration: one GPU for gpt-oss-20b, four GPUs
   for gpt-oss-120b with tensor parallelism, or one node with eight gfx950 GPUs

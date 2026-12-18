@@ -6,7 +6,7 @@ speculative decoding, and Engram table settings.
 ## Before you begin
 
 - Install TokenSpeed. For instructions, see
-  [Getting started](../guides/getting-started.md).
+  [Get started with TokenSpeed](../guides/getting-started.md).
 - Use one of the following hardware and checkpoint configurations:
   - GB300, B300, or MI355X: eight GPUs for the baseline
     `--tensor-parallel-size 8` command and access to

@@ -63,7 +63,7 @@ value. A matching name can still have TokenSpeed-specific behavior.
 
 For scheduling and token-pool details, see
 [Scheduler and memory](./scheduler-memory.md). For split tensor
-parallelism, see [Parallelism](./parallelism.md). For precision
+parallelism, see [Parallelism parameters](./parallelism.md). For precision
 constraints, see [Precision and quantization](./precision.md).
 
 ## Recipe translation notes

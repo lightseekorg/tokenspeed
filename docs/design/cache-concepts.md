@@ -1670,7 +1670,7 @@ Its responsibilities:
   something can reuse them (`SchedulerConfig::PublishesCompletedPages`,
   [scheduler §1](scheduler.md#1-admission-is-per-chunk)). Prefix-closed
   groups match first; non-closed groups (SWA, State) match only within the
-  boundary the closed groups settled (`match_order_` enforces this).
+  boundary the closed groups settled (`match_order` enforces this).
   A publication point is the request's computed frontier `T`
   (`Request::NumComputedTokens()`); when `T` is not a multiple of
   `prefix_granularity` the partial page holding rows `[kP, T)` is published
@@ -1730,7 +1730,7 @@ Its responsibilities:
   admission or a restore that evicts them counts them as request reclaim
   ([Scheduler §1.2](scheduler.md#12-state-groups-two-slots-natural-checkpoints)
   gives why and when a later request unmarks it).
-  Replayable groups are outside `match_order_` and skip publication on both
+  Replayable groups are outside `match_order` and skip publication on both
   tiers — never registered, never streamed to Host, never counted by
   `DeviceBoundaryResidency` — because their rows are approximations the
   model regenerates from re-fed tokens, not a function of the prefix alone.
@@ -2136,7 +2136,7 @@ Its responsibilities:
   [server configuration](../configuration/cache-tiers.md#host-l2-and-mooncake-store-l3)
   for deployment settings.
 * **Reclamation and lifecycle.** `ReclaimExpired`, `Free`,
-  `ClearDeviceCache`/`ClearCache`, and `NumNewlyReleasableLcmBlocks` for
+  `ClearDeviceCache`/`ClearCache`, and `EstimateReleasableCapacity` for
   ranking retraction (preemption) victims. Device and Host evictions are
   counted by reason (`DeviceEvictionStats`, `HostEvictionStats` in
   `cache_evictor.h`); the counts are accounting only and never change
@@ -3098,7 +3098,7 @@ stage whose fields miss the group -- so that rank sends nothing for it. The
 prefill checks those decisions against its cache groups once, when the decode
 registers (`validate_rank_owner_filters`); the sender applies them as given.
 A sharded source leaves the equal-TP empty-fragment route (one predicate,
-`_uses_whole_copy_route`, decides it for routing and served-rank sets alike),
+`uses_whole_copy_route`, decides it for routing and served-rank sets alike),
 but the sender folds every fragment with one contiguous span per page -- a
 whole field, or a head slice whose rows collapsed into one -- into its group's
 pages x fields grid, so KVP, pipeline stages, and replicated fields across
@@ -3324,7 +3324,7 @@ not require a GDN component. Recurrent shapes and replay settings are read
 only when that component exists; a recurrent layer label without matching
 linear-attention geometry still fails during recipe construction.
 
-### Splitting a KPool selection over attention-TP ranks
+### KPool selection split over attention-TP ranks
 
 Attention TP shards the attention heads, not the indexer: every rank of the
 attention-TP group projects the same index queries over the whole index

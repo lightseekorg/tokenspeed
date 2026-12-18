@@ -8,7 +8,7 @@ decoder layers: 9 full-attention layers and 43 sliding-window layers with a
 ## Before you begin
 
 - Install TokenSpeed. For instructions, see
-  [Getting started](../guides/getting-started.md).
+  [Get started with TokenSpeed](../guides/getting-started.md).
 - Use one of the following hardware configurations:
   - NVIDIA: two GB200 or GB300 trays, or one B200 or B300 node. The one-node
     command has not been validated.

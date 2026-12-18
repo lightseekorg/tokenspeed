@@ -41,7 +41,7 @@ The NPU allowlist uses its own `TOKENSPEED_NPU_CI_REPOSITORY` variable. It does 
 
 The workflow has the following triggers and execution boundaries:
 
-- Pushes to `main`, `pull_request` events targeting `main`, and `workflow_dispatch` trigger the workflow.
+- `pull_request` events targeting `main` and `workflow_dispatch` trigger the workflow. Pushes to `main` run it through the **Main Tests** workflow, which calls it when a push matches that workflow's path filter.
 - Supported PR events are `opened`, `synchronize`, `reopened`, and `ready_for_review`. Draft PRs do not start the NPU job.
 - The independent `pr-test-npu-arm` concurrency group is keyed by PR or ref. Pull request events cancel older runs for the same PR; pushes and manual runs do not initiate cancellation.
 - Test code never runs through `pull_request_target`.
@@ -60,7 +60,7 @@ The selector uses the event's PR identity and the complete API file list without
 
 Path rules in `test/ci/npu/manifest.json` cover the NPU package, the shared `tokenspeed-kernel/python/` dependency, dependency configuration, NPU CI scripts, the task YAML and pipeline, and both the Ascend NPU Tests workflow and the `run-npu` action. Documentation changes ending in `.md` or `.rst` are excluded. Matching is case-sensitive and includes additions, modifications, deletions, and both sides of a rename within the API completeness limits.
 
-Any matching path selects every registered operator. Unrelated changes plan no task, and the plan log shows `reason=no-watched-changes`. The workflow has no top-level path filter, so unrelated changes still produce a selection result.
+Any matching path selects every registered operator. Unrelated changes plan no task, and the plan log shows `reason=no-watched-changes`. The workflow has no top-level path filter, so unrelated pull request changes still produce a selection result.
 
 The `unit-test` job runs the selected `test/ci/ut/npu-operators.yaml` task on the dedicated NPU runner label through the `.github/actions/run-npu` action. The action invokes `test/ci_system/pipeline.py` in the existing NPU environment; the task has no dependency-install stage or Docker requirement.
 
@@ -87,14 +87,15 @@ The `tests/` directory contains the registered operator scripts. Each `<operator
 
 Before invoking the pipeline, the `run-npu` action validates NPU deployment, platform, and event inputs, creates an isolated run/attempt directory, and checks out the requested SHA. `NPU_CI_WORK` identifies that directory, and commands run from its `checkout/` directory.
 
-The task runs exactly two sequential commands:
+The task runs three sequential commands:
 
-1. Run the accuracy phase for every operator with `bash test/ci_system/npu/run_step.sh accuracy "$NPU_CI_WORK"`.
-2. After accuracy succeeds, run the performance phase for every operator with `bash test/ci_system/npu/run_step.sh performance "$NPU_CI_WORK"`.
+1. Run the CPU affinity unit tests with `pytest`.
+2. Run the accuracy phase for every operator with `bash test/ci_system/npu/run_step.sh accuracy "$NPU_CI_WORK"`.
+3. After accuracy succeeds, run the performance phase for every operator with `bash test/ci_system/npu/run_step.sh performance "$NPU_CI_WORK"`.
 
 Accuracy tests for all operators finish before performance tests begin. The executor starts each manifest `script` with `--mode accuracy` or `--mode performance`; it has no operator-name branches. The standalone `--mode all` option is a convenience for one operator only. CI does not use it because CI preserves the global ordering of all accuracy tests before any performance test.
 
-Performance reuses the directory only after accuracy succeeds. Both commands retain the existing Linux, ARM64, SHA, and clean-checkout checks and cache preparation in `run_step.sh`. The runner image supplies the environment, and the scheduler owns the exclusive NPU allocation.
+Performance reuses the directory only after accuracy succeeds. Both `run_step.sh` commands retain the existing Linux, ARM64, SHA, and clean-checkout checks and cache preparation in `run_step.sh`. The runner image supplies the environment, and the scheduler owns the exclusive NPU allocation.
 
 The `run-npu` action checks out the requested SHA with `actions/checkout` and does not persist checkout credentials for NPU tasks. Scripts use the image-provided `python3` from `PATH` with `-B -u`, and the two kernel package directories in the checkout precede other entries in `PYTHONPATH`.
 
@@ -136,7 +137,7 @@ The scheduler retains the NPU allocation for the lifetime of the ephemeral runne
 
 ## Runner deployment contract and evidence locations
 
-`runs-on` uses only the dedicated `tokenspeed-npu-arm64-1npu` label without adding the default `self-hosted` label. The hardware job is disabled by default. These are deployment requirements, not assertions that upstream already has a runner, NPU, or configured runtime.
+`runs-on` uses only the dedicated `tokenspeed-npu-arm64-1npu` label without adding the default `self-hosted` label. Outside the upstream repository, the hardware job is disabled by default. These are deployment requirements, not assertions that upstream already has a runner, NPU, or configured runtime.
 
 ### Deploy an NPU runner
 
@@ -303,7 +304,7 @@ Model runner images have the following optional preinstallation and caching beha
 
 - Images can preinstall runtime dependencies, Rust, and the engine's declared build requirements and advertise `NPU_CI_PREINSTALLED=1`. Images advertising this marker must also provide ccache 4.5 or later.
 - The model job resolves build requirements before computing the existing source/environment wheel key. It restores a matching Actions cache into `RUNNER_TEMP` and saves only a successfully imported wheel under that exact key.
-- The **Ascend NPU Tests** push-to-`main` model job populates the default-branch cache that fork jobs can restore. Fork jobs never save it; their temporary build outputs are discarded with the runner. Shared host wheel caches remain disabled for forks.
+- The **Main Tests** push-to-`main` model job populates the default-branch cache that fork jobs can restore. Fork jobs never save it; their temporary build outputs are discarded with the runner. Shared host wheel caches remain disabled for forks.
 - On a wheel miss, the model job restores job-local compiler caches. CMake's C/C++ compilation, including the scheduler and xgrammar, uses ccache capped at 256 MB.
 - Images can additionally provide sccache 0.21.0 at a versioned executable path to cache Rust libraries and dependencies, capped at 512 MB. Older images continue without Rust caching. Rust binaries, dynamic libraries, procedural macros, and build-script executables still compile and link normally.
 - A matching build environment can reuse unchanged compilation results across source revisions. Compiler, flags, source, and header checks remain enabled. Checkout paths are normalized for cache lookup, while Rust environment dependencies that embed manifest paths retain their original values in the key. Both caches use the wheel cache's fork isolation and report per-job hits and misses. Each job owns its sccache socket and stops the server before publishing the compiler cache.
