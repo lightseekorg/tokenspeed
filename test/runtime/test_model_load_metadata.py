@@ -25,6 +25,7 @@ import json
 import os
 import shutil
 import sys
+import time
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -532,3 +533,215 @@ def test_remappable_runai_peer_identifies_streamed_objects(
     # A top-level shard outside the index does not supply these weights.
     save_file({"bias": torch.zeros(4)}, local(source) / "unused.safetensors")
     assert load().peer_checkpoint_id == second.peer_checkpoint_id
+
+
+def _wait_for_marker(marker: Path, *, timeout_s: float = 10.0) -> None:
+    deadline = time.monotonic() + timeout_s
+    while not marker.exists():
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"timed out waiting for {marker}")
+        time.sleep(0.01)
+
+
+def _check_default_loader_gloo_barrier(rank: int, root: str) -> None:
+    root_path = Path(root)
+    dist = torch.distributed
+    dist.init_process_group(
+        "gloo",
+        init_method=(root_path / "rendezvous_default").as_uri(),
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        mapping = Mapping(
+            rank=rank,
+            world_size=2,
+            attn_dp_size=2,
+            attn_tp_size=1,
+            dense_tp_size=1,
+            moe_tp_size=1,
+            moe_ep_size=2,
+        )
+        process_group_manager.register_process_group(
+            "gloo", mapping.world_group, dist.group.WORLD
+        )
+        rank0_read_done = root_path / "rank0_read_done"
+        rank1_read_done = root_path / "rank1_read_done"
+        rank0_hook_started = root_path / "rank0_hook_started"
+        observed_hooks: list[str] = []
+
+        class _HookObservedLinear(_CheckpointLinear):
+            def load_weights(self, weights):
+                params = dict(self.named_parameters())
+                for loaded, (name, tensor) in enumerate(weights, start=1):
+                    if rank == 1 and loaded == 1:
+                        _wait_for_marker(rank0_read_done)
+                        time.sleep(0.15)
+                        assert not rank0_hook_started.exists()
+                        rank1_read_done.write_text("done")
+                    params[name].data.copy_(
+                        tensor.reshape(3, 4).T if name == "weight" else tensor
+                    )
+                    if rank == 0 and loaded == len(params):
+                        rank0_read_done.write_text("done")
+                self.post_load_weights()
+
+            def post_load_weights(self):
+                if rank == 0:
+                    rank0_hook_started.write_text("post_load_weights")
+                    assert rank1_read_done.exists()
+                observed_hooks.append("post_load_weights")
+
+            def process_weights_after_loading(self, _module):
+                if rank == 0:
+                    assert rank1_read_done.exists()
+                observed_hooks.append("process_weights_after_loading")
+
+            def post_quant_warmup(self):
+                if rank == 0:
+                    assert rank1_read_done.exists()
+                observed_hooks.append("post_quant_warmup")
+
+        with pytest.MonkeyPatch.context() as mp:
+            runner = _startup_runner(
+                root_path / "ckpt", "safetensors", _HookObservedLinear, mp
+            )
+            runner.mapping = runner.model_config.mapping = mapping
+            runner.load_model()
+        assert observed_hooks == [
+            "post_load_weights",
+            "process_weights_after_loading",
+            "post_quant_warmup",
+        ]
+
+        # A shell rank that returns from load_weights without consuming the
+        # weight stream still meets its peer at the post-load Gloo barrier.
+        class _ShellOnRank1Linear(_CheckpointLinear):
+            def load_weights(self, weights):
+                if rank == 1:
+                    return
+                super().load_weights(weights)
+
+        with pytest.MonkeyPatch.context() as mp:
+            runner = _startup_runner(
+                root_path / "ckpt", "safetensors", _ShellOnRank1Linear, mp
+            )
+            runner.mapping = runner.model_config.mapping = mapping
+            runner.load_model()
+
+        # A stage-scoped checkpoint_load_group aligns only participating ranks,
+        # so a rank outside the group does not block a stage-local load.
+        if rank == 0:
+            with pytest.MonkeyPatch.context() as mp:
+                runner = _startup_runner(
+                    root_path / "ckpt", "safetensors", _CheckpointLinear, mp
+                )
+                runner.mapping = runner.model_config.mapping = mapping
+                runner.checkpoint_load_group = (0,)
+                runner.load_model()
+
+        dist.barrier(group=dist.group.WORLD)
+
+        # Missing a Gloo group for a multi-rank load fails loudly instead of
+        # silently skipping synchronization.
+        process_group_manager._process_groups.get(("gloo", None), {}).pop(
+            mapping.world_group, None
+        )
+        if rank == 0:
+            with pytest.MonkeyPatch.context() as mp:
+                runner = _startup_runner(
+                    root_path / "ckpt", "safetensors", _CheckpointLinear, mp
+                )
+                runner.mapping = runner.model_config.mapping = mapping
+                with pytest.raises(KeyError, match="gloo"):
+                    runner.load_model()
+        dist.barrier(group=dist.group.WORLD)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not torch.distributed.is_gloo_available(), reason="Gloo required")
+def test_default_loader_aligns_ranks_on_gloo_before_post_load_hooks(tmp_path):
+    _write_checkpoint(tmp_path / "ckpt", scale=1)
+    torch.multiprocessing.spawn(
+        _check_default_loader_gloo_barrier, args=(str(tmp_path),), nprocs=2
+    )
+
+
+def _check_sharded_loader_gloo_barrier(rank: int, root: str) -> None:
+    root_path = Path(root)
+    dist = torch.distributed
+    dist.init_process_group(
+        "gloo",
+        init_method=(root_path / "rendezvous_sharded").as_uri(),
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        mapping = Mapping(
+            rank=rank,
+            world_size=2,
+            attn_dp_size=2,
+            attn_tp_size=1,
+            dense_tp_size=1,
+            moe_tp_size=1,
+            moe_ep_size=2,
+        )
+        process_group_manager.register_process_group(
+            "gloo", mapping.world_group, dist.group.WORLD
+        )
+        rank0_prepare_done = root_path / "sharded_rank0_prepare"
+        rank0_warmup_started = root_path / "sharded_rank0_warmup"
+        rank1_read_ready = root_path / "sharded_rank1_ready"
+        warmup_called = False
+
+        class _DelayedShardedLoader(loader_module.ShardedStateLoader):
+            def _prepare_weights(self, model_name_or_path, revision):
+                result = super()._prepare_weights(model_name_or_path, revision)
+                if rank == 0:
+                    rank0_prepare_done.write_text("done")
+                else:
+                    _wait_for_marker(rank0_prepare_done)
+                    time.sleep(0.15)
+                    assert not rank0_warmup_started.exists()
+                    rank1_read_ready.write_text("ready")
+                return result
+
+        class _WarmupObservedLinear(_CheckpointLinear):
+            def post_quant_warmup(self):
+                nonlocal warmup_called
+                if rank == 0:
+                    rank0_warmup_started.write_text("started")
+                    assert rank1_read_ready.exists()
+                warmup_called = True
+
+        with pytest.MonkeyPatch.context() as mp:
+            runner = _startup_runner(
+                root_path / "sharded",
+                _DelayedShardedLoader,
+                _WarmupObservedLinear,
+                mp,
+            )
+            runner.mapping = runner.model_config.mapping = mapping
+            runner.load_model()
+        assert warmup_called
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not torch.distributed.is_gloo_available(), reason="Gloo required")
+def test_sharded_state_loader_aligns_ranks_on_gloo_before_post_quant_warmup(tmp_path):
+    folder = tmp_path / "sharded"
+    folder.mkdir()
+    model = _CheckpointLinear()
+    for rank in (0, 1):
+        model.weight.data.fill_(rank + 1)
+        save_file(
+            model.state_dict(),
+            str(folder / f"model-rank-{rank}-part-0.safetensors"),
+        )
+    torch.multiprocessing.spawn(
+        _check_sharded_loader_gloo_barrier, args=(str(tmp_path),), nprocs=2
+    )
