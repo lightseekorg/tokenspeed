@@ -175,6 +175,7 @@ from tokenspeed.runtime.utils.env import envs, global_server_args_dict
 from tokenspeed.runtime.utils.hf_transformers_utils import get_context_length
 from tokenspeed.runtime.utils.nvtx import nvtx_range
 from tokenspeed.runtime.utils.server_args import ServerArgs
+from tokenspeed.runtime.utils.startup_timing import startup_phase
 from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 if TYPE_CHECKING:
@@ -1249,11 +1250,13 @@ class ModelExecutor:
             else freeze_gc(self.config.enable_cudagraph_gc)
         ):
             if not self.forward_step.disable:
-                self.forward_step.capture(entries=entries, observer=observer)
+                with startup_phase("graph.capture.decode"):
+                    self.forward_step.capture(entries=entries, observer=observer)
             if not self.prefill_graph.disable:
-                self.prefill_graph.capture(
-                    self.forward_step, entries=entries, observer=observer
-                )
+                with startup_phase("graph.capture.prefill"):
+                    self.prefill_graph.capture(
+                        self.forward_step, entries=entries, observer=observer
+                    )
                 # Only a drafter that declared the ladder gets a window to fill.
                 if self.captures_drafter_prefill_graph:
                     self.drafter.capture_prefill_graph(

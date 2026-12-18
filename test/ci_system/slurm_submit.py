@@ -20,6 +20,7 @@ import tempfile
 import time
 from collections import deque
 from dataclasses import dataclass, replace
+from datetime import datetime
 from pathlib import Path
 from typing import Iterable
 
@@ -748,7 +749,10 @@ srun "${{client_prepare_args[@]}}" \
 {shell_array("server_srun_args", server_srun)}
 server_srun_args+=(--container-mounts="$server_container_mounts")
 {shell_array("server_command", server_command)}
-srun "${{server_srun_args[@]}}" "${{server_command[@]}}" &
+# The client step reads the server's startup spans from server.log, which
+# reaches it through the shared $run mount; tee keeps them in the job log too.
+srun "${{server_srun_args[@]}}" "${{server_command[@]}}" \
+  > >(tee "$run/server.log") 2>&1 &
 server_step_pid=$!
 
 {shell_array("client_srun_args", client_srun)}
@@ -1041,6 +1045,62 @@ def queued_states(job_ids: list[str]) -> dict[str, dict[str, str]]:
             "reason": reason if state.upper() == "PENDING" else "",
         }
     return states
+
+
+def slurm_queue_times(job_ids: list[str]) -> dict[str, dict[str, object]]:
+    """Return when each job was submitted and started, and its queue wait.
+
+    Times are Slurm's local timestamps. ``queue_s`` is None for a job that
+    never started, such as one cancelled while pending.
+    """
+    result = subprocess.run(
+        [
+            "sacct",
+            "-X",
+            "-n",
+            "-P",
+            "-j",
+            ",".join(job_ids),
+            "--format=JobIDRaw,Submit,Start",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    times: dict[str, dict[str, object]] = {}
+    for line in result.stdout.splitlines():
+        fields = line.split("|")
+        if len(fields) != 3 or fields[0] not in job_ids:
+            continue
+        job_id, submitted, started = fields
+        times[job_id] = {
+            "submitted": submitted,
+            "started": started,
+            "queue_s": slurm_seconds_between(submitted, started),
+        }
+    return times
+
+
+def slurm_seconds_between(earlier: str, later: str) -> int | None:
+    """Seconds between two sacct timestamps, or None if either is unset."""
+    try:
+        return int(
+            (
+                datetime.fromisoformat(later) - datetime.fromisoformat(earlier)
+            ).total_seconds()
+        )
+    except ValueError:
+        # sacct prints Unknown or None for a time that has not happened.
+        return None
+
+
+def with_queue_times(
+    states: dict[str, dict[str, str]], times: dict[str, dict[str, object]]
+) -> dict[str, dict[str, object]]:
+    """Add each job's queue times to its final state for the report."""
+    return {
+        job_id: {**state, **times.get(job_id, {})} for job_id, state in states.items()
+    }
 
 
 def read_task_result(directory: Path) -> tuple[dict, str] | None:
@@ -1405,6 +1465,7 @@ def wait_all(
             )
         )
         step_states = pack_step_states(missing_jobs) if missing_jobs else None
+        states = with_queue_times(states, slurm_queue_times(job_ids))
         report_ok = write_report(
             submissions,
             states,
