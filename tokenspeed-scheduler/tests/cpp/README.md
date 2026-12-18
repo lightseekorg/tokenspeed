@@ -287,6 +287,26 @@ The final argument selects the capacity condition:
 - `kv_full` leaves request slots open while pinning all remaining Device
   pages, causing queued prompts to hit sustained KV capacity rejection.
 
+## Benchmark prefix hit reacquisition and all-pinned rejection
+
+The `tokenspeed_scheduler_hit_and_pinned_benchmark` target populates a
+write-back fused scheduler with `BRANCHES` disjoint chains of `PAGES_PER_BRANCH`
+pages mirrored on Device and local Host L2. Build the target as described in
+[Build the full-cache benchmark](#build-the-full-cache-benchmark), but use
+`tokenspeed_scheduler_hit_and_pinned_benchmark` as the target. Pass arguments
+in the following order:
+
+```text
+BRANCHES PAGES_PER_BRANCH QUERY_PAGES OPS_PER_SAMPLE WARMUPS REPEATS hit_reacquire|all_pinned_reject
+```
+
+- `hit_reacquire` frees setup handles and repeatedly probes, admits, and
+  releases 100% Device prefix hits, exercising Device touch and paired Host
+  recency refresh with zero evictions.
+- `all_pinned_reject` keeps every setup handle alive so 100% of Device capacity
+  is pinned, then measures steady-state rejected admissions to guard O(groups)
+  all-pinned short-circuiting.
+
 ## Run the CI performance guard
 
 The `.github/workflows/scheduler-perf-guard.yml` workflow runs on every
@@ -302,6 +322,10 @@ directory and compares them with `test/ci_system/scheduler_perf_guard.py`:
   `HostCache::CacheHostBlock`, for Host L2 summaries and writes. On multi-group
   packed aged caches, it counts instructions in
   `AgedCacheWorkload::RunAdmitStep` while checking `CacheCoordinator::Admit`.
+  On write-back mirrored caches, it counts instructions in
+  `HitAndPinnedWorkload::RunHitReacquireStep` and
+  `HitAndPinnedWorkload::RunAllPinnedRejectStep` while checking
+  `CacheCoordinator::Admit`.
   Each case runs twice with different sample counts and takes the difference
   to cancel setup. The counts are exact, so a change of more than 2% fails the
   job.
@@ -315,7 +339,9 @@ directory and compares them with `test/ci_system/scheduler_perf_guard.py`:
   mutations must not regress to scanning the Host index. Queued prompts must
   not trigger `Admit` or superlinear planning when request slots are full.
   Multi-group packed eviction in an aged cache must stay bounded as parent
-  count grows 4x.
+  count grows 4x. Mirrored prefix-hit reacquisition must not scale with total
+  cache size, and steady-state all-pinned rejection must not scan pinned
+  entries.
 
 - `timing` runs full-size workloads in alternating base and candidate
   processes and reports thread-CPU medians. The workloads include a full cache
