@@ -313,6 +313,8 @@ def test_separate_finalize_is_run_to_run_bitwise(ep_rank, ep_size, num_tokens) -
         for _ in range(20)
     ]
     torch.cuda.synchronize()
+    # Nonlocal routes leave rows zero; require a nonzero result to compare.
+    assert outs[0].abs().sum() > 0
     for out in outs[1:]:
         assert torch.equal(out, outs[0])
 
