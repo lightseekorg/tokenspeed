@@ -29,9 +29,18 @@ from tokenspeed_kernel.ops.moe._triton.minimax_topk import (
     _minimax_biased_grouped_topk_kernel,
     minimax_biased_grouped_topk,
 )
+from tokenspeed_kernel.platform import current_platform
 from utils import assert_no_triton_compile
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
+
+
+def _by_expert(
+    weights: torch.Tensor, ids: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Sort each row's routes by expert id; kernels may return them in any order."""
+    order = torch.argsort(ids, dim=-1)
+    return weights.gather(1, order), ids.gather(1, order)
 
 
 def _reference_sigmoid_bias_topk(
@@ -86,8 +95,10 @@ def test_nemochonk_512_top10_matches_reference(
         routed_scale=3.16,
         bias_space=bias_space,
     )
-    assert torch.equal(ids, ref_ids)
-    torch.testing.assert_close(weights, ref_weights, atol=1e-5, rtol=1e-5)
+    weights_s, ids_s = _by_expert(weights, ids)
+    ref_weights_s, ref_ids_s = _by_expert(ref_weights, ref_ids)
+    assert torch.equal(ids_s, ref_ids_s)
+    torch.testing.assert_close(weights_s, ref_weights_s, atol=1e-5, rtol=1e-5)
     # Normalized weights scaled by 3.16 sum to 3.16 per token.
     torch.testing.assert_close(
         weights.sum(dim=-1),
@@ -133,6 +144,10 @@ def test_logit_and_score_bias_spaces_select_different_experts() -> None:
     torch.testing.assert_close(w_score, torch.full_like(w_score, 3.16))
 
 
+@pytest.mark.skipif(
+    not current_platform().is_nvidia,
+    reason="only the NVIDIA kernel bounds routes by num_token_non_padded",
+)
 @pytest.mark.parametrize("bias_space", ["logit", "score"])
 def test_non_padded_masking_and_torch_solution(bias_space: str) -> None:
     gen = torch.Generator(device="cuda").manual_seed(99)
