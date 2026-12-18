@@ -29,7 +29,6 @@ from tokenspeed_kernel.ops.metadata import (
     PrefillAdmission,
     apply_stop_conditions,
     bind_stop_rows,
-    pad_stopped_table_rows,
     reset_request_rows,
     uses_packed_prefill_metadata,
 )
@@ -652,17 +651,18 @@ class RuntimeStates:
         The tables are this step's own upload, so the rows are padded in
         place: they stay views of the one packed upload, which the attention
         routers unpack in a single launch. The upload holds the state groups'
-        tables end to end, so one launch reads the stopped flags and pads
-        them all; tables laid out any other way take one launch each.
+        tables end to end, so one launch pads them all; tables laid out any
+        other way take one launch each.
         """
+        stopped_rows = self.stopped.index_select(0, req_pool_indices)[:, None]
         tables = block_tables
         state_tables = [tables[group_id] for group_id in state_group_ids]
         stacked = _stacked_view(state_tables)
         if stacked is not None:
-            pad_stopped_table_rows(self.stopped, req_pool_indices, stacked)
+            stacked.masked_fill_(stopped_rows, -1)
             return tables
         for table in state_tables:
-            pad_stopped_table_rows(self.stopped, req_pool_indices, table.unsqueeze(0))
+            table.masked_fill_(stopped_rows, -1)
         return tables
 
     def mark_spec_candidates_drafted(self, req_pool_indices: torch.Tensor) -> None:

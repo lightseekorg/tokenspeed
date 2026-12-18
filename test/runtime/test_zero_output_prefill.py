@@ -570,7 +570,6 @@ def test_idle_graph_grammar_adds_an_identity_batch():
 
 def test_drafter_future_inputs_keep_original_request_rows():
     import contextlib
-    import functools
 
     from tokenspeed.runtime.execution.types import ForwardLogprobs
     from tokenspeed.runtime.layers.attention.backends.base import CachePoolBinding
@@ -581,11 +580,9 @@ def test_drafter_future_inputs_keep_original_request_rows():
         owner="ModelExecutor",
         contextlib=contextlib,
         ForwardLogprobs=ForwardLogprobs,
-    )
-    round_accept_lengths = load_symbol(
-        RUNTIME + "execution/drafter/base.py",
-        "round_accept_lengths",
-        owner="BaseDrafter",
+        drafter_accept_lengths=load_symbol(
+            RUNTIME + "execution/model_executor.py", "drafter_accept_lengths"
+        ),
     )
     future_inputs = torch.full((6, 3), 77, dtype=torch.int32)
     draft_tokens = torch.tensor(
@@ -606,7 +603,6 @@ def test_drafter_future_inputs_keep_original_request_rows():
             target_forward_context=lambda ctx: contextlib.nullcontext(),
             rewrite_verify_outputs=lambda ctx, output_tokens, accept_lengths: None,
             run=lambda **kwargs: draft_tokens,
-            round_accept_lengths=functools.partial(round_accept_lengths, None),
         ),
         config=SimpleNamespace(pp_size=1),
         nan_guard=NanGuard(4, "cpu"),

@@ -538,29 +538,6 @@ class BaseDrafter:
         del admission_id
         unpack_slot_rows(self.slot_state_rows(slot), src, stream)
 
-    def round_accept_lengths(
-        self, accept_lengths: torch.Tensor, decode_requests: slice
-    ) -> torch.Tensor:
-        """The accepted lengths that ``run`` continues the round from.
-
-        A stopped request keeps no token and its drafts are discarded, but the
-        drafter still indexes the last accepted position, so each decode
-        request's length is at least 1. ``accept_lengths`` is left unchanged.
-
-        Args:
-            accept_lengths: ``[bs]`` accepted tokens per request.
-            decode_requests: The decode requests' rows.
-
-        Returns:
-            ``accept_lengths`` when the round has no decode request, else a
-            new ``[bs]`` tensor.
-        """
-        if decode_requests.start == decode_requests.stop:
-            return accept_lengths
-        lengths = accept_lengths.clone()
-        lengths[decode_requests].clamp_(min=1)
-        return lengths
-
     @abstractmethod
     def run(
         self,

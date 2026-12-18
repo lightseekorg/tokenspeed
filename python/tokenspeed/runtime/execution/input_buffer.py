@@ -29,7 +29,6 @@ from tokenspeed_kernel.ops.metadata import (
     PrefillTokenIds,
     PrepTape,
     Reg,
-    gather_decode_input_ids,
     prefill_input_rows,
     uses_packed_prefill_metadata,
 )
@@ -809,8 +808,6 @@ class InputBuffers:
         batch_size = len(forward_op.request_ids)
         num_extends = forward_op.num_extends()
         req_pool_indices_device = self.req_pool_indices_buf[:batch_size]
-        vocab_size = runtime_states.input_vocab_size
-        ngram_reads_raw_ids = self.ngram_previous_tokens_buf is not None
 
         target = self.input_ids_buf if raw_ids is None else raw_ids
 
@@ -915,28 +912,17 @@ class InputBuffers:
                     batch_size,
                     "decode forward",
                 )
-            # One launch gathers the windows and bounds them: the candidates
-            # into the output vocabulary they are verified against (only
-            # draft columns index output probabilities), every token into
-            # the input vocabulary. The n-gram history reads the tokens as
-            # written, so with n-gram inputs the input bound follows it.
             width = runtime_states.future_input_map.shape[1]
-            input_limit = None if ngram_reads_raw_ids else vocab_size
-            gather_decode_input_ids(
+            torch.index_select(
                 runtime_states.future_input_map,
+                0,
                 req_pool_indices_device,
-                self.input_ids_buf[:total_tokens].view(-1, width),
-                first_token_limit=input_limit,
-                candidate_limit=(
-                    runtime_states.vocab_size
-                    if runtime_states.vocab_size < vocab_size
-                    else input_limit
-                ),
+                out=self.input_ids_buf[:total_tokens].view(-1, width),
             )
 
         width = runtime_states.future_input_map.shape[1]
         if (
-            0 < num_extends < batch_size
+            num_extends < batch_size
             and width > 1
             and runtime_states.vocab_size < runtime_states.input_vocab_size
         ):
@@ -951,18 +937,16 @@ class InputBuffers:
         # Defensive clamp of the target-model IDs into the valid vocab range.
         # Decode IDs come from future_input_map, written by the previous
         # sampler/drafter; a stale/corrupt value must not reach the captured
-        # graph's embedding gather. A decode forward's gather above bounded
-        # them already, unless the n-gram history reads them first. With
-        # separate raw IDs the n-gram pass writes the bounded model inputs.
-        # The shift-1 draft buffer is not clamped: its prefill segment
-        # legitimately carries a -1 placeholder in each final chunk's last
-        # row (patched by the drafter with the round's sampled token), and
-        # every id the drafters consume is sampled or substituted in-vocab
-        # by construction.
+        # graph's embedding gather. The shift-1 draft buffer is not clamped:
+        # its prefill segment legitimately carries a -1 placeholder in each
+        # final chunk's last row (patched by the drafter with the round's
+        # sampled token), and every id the drafters consume is sampled or
+        # substituted in-vocab by construction.
+        vocab_size = runtime_states.input_vocab_size
         self.fill_ngram_inputs(
             ngram_inputs, total_tokens, runtime_states, forward_op, raw_ids=raw_ids
         )
-        if raw_ids is None and (num_extends > 0 or ngram_reads_raw_ids):
+        if raw_ids is None:
             self.input_ids_buf[:total_tokens].clamp_(0, vocab_size - 1)
 
     def fill_dummy_decode_buffers(self, batch_size: int, total_tokens: int):

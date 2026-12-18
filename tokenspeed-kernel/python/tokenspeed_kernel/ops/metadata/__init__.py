@@ -33,8 +33,6 @@ from tokenspeed_kernel.ops.metadata.block_table_rows import (
     expand_block_table_rows,
     uses_compact_block_table_upload,
 )
-from tokenspeed_kernel.ops.metadata.decode_input_ids import gather_decode_input_ids
-from tokenspeed_kernel.ops.metadata.draft_round import prepare_draft_round
 from tokenspeed_kernel.ops.metadata.k_row_lengths import (
     expand_k_row_lengths,
     expand_k_row_requests,
@@ -44,7 +42,6 @@ from tokenspeed_kernel.ops.metadata.stop_conditions import (
     REQUEST_ENDED,
     apply_stop_conditions,
 )
-from tokenspeed_kernel.ops.metadata.stopped_rows import pad_stopped_table_rows
 from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.selection import select_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
@@ -67,10 +64,7 @@ __all__ = [
     "uses_compact_block_table_upload",
     "expand_k_row_lengths",
     "expand_k_row_requests",
-    "gather_decode_input_ids",
     "gather_last_accepted_rows",
-    "pad_stopped_table_rows",
-    "prepare_draft_round",
 ]
 
 
