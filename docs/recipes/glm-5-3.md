@@ -26,7 +26,7 @@ of your agentic workload.
 
 The AMD Quark MXFP4 checkpoint stores the MLPs and experts in MXFP4 and the
 attention projections in block FP8. TokenSpeed serves it as it ships, with
-expert parallelism disabled (`--ep-size 1`), the full 1,048,576-token
+expert parallelism disabled (the default), the full 1,048,576-token
 context, and no host KV cache.
 
 The commands are [agentic configurations](models.md#agentic-configurations)
