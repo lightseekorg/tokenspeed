@@ -674,6 +674,7 @@ def _run_core(mode: str, *, planned: bool = False, **extra):
         qk_rope_head_dim=64,
         softmax_scale=1.0,
         page_size=64,
+        sparse_mqa=False,
         **extra,
     )
 

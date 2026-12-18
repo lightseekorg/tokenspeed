@@ -81,6 +81,7 @@ def _run(mode, solution, q, kv, slots, counts, *, return_lse, width=1, out=None)
         out=out,
         solution=solution,
         slot_order="selection",
+        sparse_mqa=False,
         **kwargs,
     )
 

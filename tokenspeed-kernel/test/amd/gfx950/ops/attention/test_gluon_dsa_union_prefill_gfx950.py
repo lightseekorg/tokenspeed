@@ -362,6 +362,7 @@ def test_registry_serves_selection_order_only() -> None:
         softmax_scale=1.0 / math.sqrt(_NOPE + _ROPE),
         page_size=_PAGE,
         slot_order="selection",
+        sparse_mqa=False,
     )
     assert torch.equal(
         out.view(torch.int16), _launch(q, kv, sel, lens).view(torch.int16)

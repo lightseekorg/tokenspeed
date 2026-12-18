@@ -328,6 +328,14 @@ _HYBRID_DSA_KDA_ARCHITECTURES = {
     *_HYBRID_DSA_KDA_TARGET_ARCHITECTURES,
     "Glm53FlashForConditionalGenerationNextN",
 }
+_HYBRID_NEMOCHONK_TARGET_ARCHITECTURES = {
+    "Mistral5ForCausalLM",
+    "Mistral5ForConditionalGeneration",
+}
+_HYBRID_NEMOCHONK_ARCHITECTURES = {
+    *_HYBRID_NEMOCHONK_TARGET_ARCHITECTURES,
+    "Mistral5ForCausalLMNextN",
+}
 
 # Inkling stays on the MHA path plus its thin sconv wrapper; it is not hybrid-GDN.
 _INKLING_ARCHITECTURES = {
@@ -360,6 +368,8 @@ class _AttnSideProfile:
     is_dsa_kda: bool
     # Kimi-K3.1: subset of is_kda that selects only the DSA history consumer.
     is_kimi_dsa_kda: bool
+    # NemoChonk (Mistral 5): GDP linear attention + Sparse-MQA DSA (+ BF16 MTP).
+    is_nemochonk: bool
     is_qwen4_exp: bool
     is_qsa: bool
     is_inkling: bool
@@ -404,6 +414,7 @@ def _resolve_attn_side(
             is_kda=False,
             is_dsa_kda=False,
             is_kimi_dsa_kda=False,
+            is_nemochonk=False,
             is_qwen4_exp=False,
             is_qsa=False,
             is_inkling=False,
@@ -417,16 +428,24 @@ def _resolve_attn_side(
     is_kimi_dsa_kda = any(
         a in _HYBRID_KIMI_DSA_KDA_ARCHITECTURES for a in architectures
     )
+    is_nemochonk_target = any(
+        a in _HYBRID_NEMOCHONK_TARGET_ARCHITECTURES for a in architectures
+    )
+    is_nemochonk = any(a in _HYBRID_NEMOCHONK_ARCHITECTURES for a in architectures)
     return _AttnSideProfile(
         architectures=tuple(architectures),
         requested_backend=requested_backend,
-        is_hybrid_gdn=any(a in _HYBRID_GDN_ARCHITECTURES for a in architectures),
+        is_hybrid_gdn=(
+            is_nemochonk_target
+            or any(a in _HYBRID_GDN_ARCHITECTURES for a in architectures)
+        ),
         is_mamba2=any(a in _HYBRID_MAMBA2_ARCHITECTURES for a in architectures),
         is_kda=is_dsa_kda
         or is_kimi_dsa_kda
         or any(a in _HYBRID_MLA_KDA_ARCHITECTURES for a in architectures),
         is_dsa_kda=is_dsa_kda,
         is_kimi_dsa_kda=is_kimi_dsa_kda,
+        is_nemochonk=is_nemochonk,
         is_qwen4_exp=qwen4_exp,
         is_qsa=qwen4_exp and getattr(text_config, "indexer_n_heads", None) is not None,
         is_inkling=any(a in _INKLING_ARCHITECTURES for a in architectures),
@@ -525,7 +544,9 @@ def _resolve_full_attn_backend_name(
         return _resolve_hybrid_full_backend_name(
             hybrid_request,
             is_kda=profile.is_kda,
-            is_dsa=profile.is_dsa_kda or profile.is_kimi_dsa_kda,
+            is_dsa=profile.is_dsa_kda
+            or profile.is_kimi_dsa_kda
+            or profile.is_nemochonk,
             is_qsa=profile.is_qsa,
         )
     return softmax_attn.backend_name
@@ -573,6 +594,8 @@ def _resolve_cache_family(
     # PLE and QSA are cache consumers even in a view without GDN layers.
     if profile.is_qwen4_exp:
         return "qwen4_exp"
+    if profile.is_nemochonk:
+        return "nemochonk"
     if profile.is_hybrid_gdn and _has_state_layers(config):
         return "qwen_gdn"
     if profile.is_mamba2 and _has_state_layers(config):
@@ -766,6 +789,7 @@ _LINEAR_ATTN_CLS: dict[str, type[LinearAttnConfig]] = {
         # GLM NextN is one DSA layer. It reuses the target's mixed-layer
         # metadata but must not acquire a linear-attention component.
         *_HYBRID_DSA_KDA_TARGET_ARCHITECTURES,
+        *_HYBRID_NEMOCHONK_TARGET_ARCHITECTURES,
     )
 } | {arch: Mamba2Config for arch in _HYBRID_MAMBA2_ARCHITECTURES}
 

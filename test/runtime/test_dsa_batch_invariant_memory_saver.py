@@ -91,6 +91,7 @@ def _check_batch_invariant_release() -> None:
             out=output[:rows],
             solution="flashinfer_batch_invariant",
             slot_order="selection",
+            sparse_mqa=False,
         )
 
     def eager(rows: int) -> tuple[torch.Tensor, torch.Tensor]:

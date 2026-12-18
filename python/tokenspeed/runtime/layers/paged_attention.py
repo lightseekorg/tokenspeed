@@ -534,6 +534,29 @@ class PagedAttention(nn.Module):
             record_kv_cache=not ctx.forward_mode.is_decode_or_idle(),
         )
 
+    def store_latent(
+        self,
+        latent: torch.Tensor,
+        *,
+        slots: torch.Tensor,
+        ctx: ForwardContext,
+    ) -> None:
+        """Write NoPE latent rows (such as MQA ``[K | V]``) through the
+        attention prologue's ``latent_store``.
+
+        Handles native BF16 rows and packed FP8 rows through the pool's
+        ``kv_write_target`` and the backend's KVP slot placement.
+        """
+        if self.rotary_emb is not None or self.qk_norm is not None:
+            raise ValueError(
+                "store_latent serves NoPE layers without per-head norm or RoPE"
+            )
+        latent_store(
+            latent,
+            kv_lora_rank=latent.shape[-1],
+            cache=self._local_target(slots, ctx),
+        )
+
     def uses_fp8_latent_cache(self, ctx: ForwardContext, slots: torch.Tensor) -> bool:
         """Whether this layer writes tensorwise FP8 latent rows."""
         target = ctx.token_to_kv_pool.kv_write_target(self.layer_id, slots, None)

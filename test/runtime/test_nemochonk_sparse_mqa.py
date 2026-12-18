@@ -1,0 +1,826 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+"""NemoChonk runtime tests: hybrid cache recipe, Sparse-MQA mixer, and memory release."""
+
+from __future__ import annotations
+
+import math
+import subprocess
+import sys
+from functools import partial
+from pathlib import Path
+from test.ci_system.ci_register import register_cuda_ci
+from types import SimpleNamespace
+
+import pytest
+import torch
+import torch.nn.functional as F
+
+register_cuda_ci(est_time=120, suite="runtime-1gpu")
+
+from tokenspeed.runtime.distributed.mapping import Mapping  # noqa: E402
+from tokenspeed.runtime.execution.context import ForwardContext  # noqa: E402
+from tokenspeed.runtime.execution.forward_batch_info import ForwardMode  # noqa: E402
+from tokenspeed.runtime.layers.attention.backends.paged.dsa import (  # noqa: E402
+    DSABackend,
+)
+from tokenspeed.runtime.layers.attention.backends.paged.router import (  # noqa: E402
+    CacheGroupRouter,
+)
+from tokenspeed.runtime.layers.attention.configs.base import AttnConfig  # noqa: E402
+from tokenspeed.runtime.layers.attention.configs.dsa import DSAConfig  # noqa: E402
+from tokenspeed.runtime.layers.attention.configs.linear_attn import (  # noqa: E402
+    LinearAttnConfig,
+)
+from tokenspeed.runtime.layers.attention.kv_cache.factory import (  # noqa: E402
+    create_cache_arena,
+    create_cache_pool,
+)
+from tokenspeed.runtime.layers.attention.kv_cache.hybrid_nemochonk import (  # noqa: E402
+    HybridNemoChonkTokenToKVPool,
+)
+from tokenspeed.runtime.layers.attention.kv_cache.recipes.nemochonk import (  # noqa: E402
+    NEMOCHONK_PREFIX_GRANULARITY,
+    NemoChonkRecipe,
+)
+from tokenspeed.runtime.layers.attention.kv_cache.recipes.setup import (  # noqa: E402
+    prepare_cache_setup,
+)
+from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (  # noqa: E402
+    FULL_ATTENTION,
+    LINEAR_ATTENTION,
+)
+from tokenspeed.runtime.layers.attention.sparse_mqa import (  # noqa: E402
+    Mistral5SparseMQAAttention,
+)
+from tokenspeed.runtime.layers.paged_attention import bind_cache_groups  # noqa: E402
+from tokenspeed.runtime.utils.env import global_server_args_dict  # noqa: E402
+
+
+def _parse_mixers(pattern: str) -> tuple[str, ...]:
+    return tuple(
+        LINEAR_ATTENTION if ch == "M" else FULL_ATTENTION
+        for ch in pattern
+        if ch in ("M", "*")
+    )
+
+
+_NANO_PATTERN = (
+    "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-"
+)
+_FLASH_PATTERN = (
+    "M-M-M*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEM*EMEMEM*"
+    "EMEMEM*EMEMEM*EMEM-M-"
+)
+
+
+def _nemochonk_configs(
+    *,
+    pattern: str,
+    num_heads: int,
+    gdp_heads: int,
+    tp_size: int,
+    index_n_heads: int,
+    decay_lower_bound: float | None,
+    device: str = "cpu",
+    draft_layers: int = 1,
+    max_bs: int = 8,
+    context_len: int = 4096,
+    spec_tokens: int = 4,
+):
+    layer_types = _parse_mixers(pattern)
+    linear_ids = tuple(
+        i for i, label in enumerate(layer_types) if label == LINEAR_ATTENTION
+    )
+    target_dsa = DSAConfig(
+        backend_name="dsa",
+        num_attention_heads=num_heads,
+        num_kv_heads=1,
+        head_dim=256,
+        attn_tp_size=tp_size,
+        cache_layer_types=layer_types,
+        kv_lora_rank=512,
+        qk_nope_head_dim=512,
+        qk_rope_head_dim=0,
+        v_head_dim=512,
+        scaling=256**-0.5,
+        kv_cache_dim=512,
+        index_topk=2048,
+        index_head_dim=128,
+        index_n_heads=index_n_heads,
+        index_k_format="fp8_scaled",
+        indexer_logits_dtype=torch.float32,
+        sparse_mqa=True,
+        fp8_kv_cache_scale_floor=0.0,
+    )
+    linear = LinearAttnConfig(
+        num_k_heads=gdp_heads,
+        num_v_heads=gdp_heads,
+        head_k_dim=128,
+        head_v_dim=64,
+        conv_kernel_size=4,
+        layer_ids=linear_ids,
+        tp_size=tp_size,
+        num_householder=3,
+        decay_lower_bound=decay_lower_bound,
+    )
+    attn_config = AttnConfig(
+        device=device,
+        dtype=torch.bfloat16,
+        kv_cache_dtype=torch.uint8,
+        kv_cache_quant_method="fp8_packed",
+        context_len=context_len,
+        max_bs=max_bs,
+        max_resident_requests=max_bs,
+        speculative_num_steps=3 if draft_layers else 0,
+        speculative_num_draft_tokens=spec_tokens if draft_layers else 1,
+        components=(target_dsa, linear),
+    )
+    draft_dsa = DSAConfig(
+        backend_name="dsa",
+        num_attention_heads=num_heads,
+        num_kv_heads=1,
+        head_dim=256,
+        attn_tp_size=tp_size,
+        cache_layer_types=(FULL_ATTENTION,) * draft_layers,
+        kv_lora_rank=512,
+        qk_nope_head_dim=512,
+        qk_rope_head_dim=0,
+        v_head_dim=512,
+        scaling=256**-0.5,
+        kv_cache_dim=512,
+        index_topk=2048,
+        index_head_dim=128,
+        index_n_heads=index_n_heads,
+        index_k_format="fp8_scaled",
+        indexer_logits_dtype=torch.float32,
+        sparse_mqa=True,
+        fp8_kv_cache_scale_floor=0.0,
+    )
+    draft_attn_config = (
+        AttnConfig(
+            device=device,
+            dtype=torch.bfloat16,
+            kv_cache_dtype=torch.bfloat16,
+            kv_cache_quant_method="none",
+            context_len=context_len,
+            max_bs=max_bs,
+            max_resident_requests=max_bs,
+            is_draft=True,
+            speculative_num_steps=3,
+            speculative_num_draft_tokens=spec_tokens,
+            components=(draft_dsa,),
+        )
+        if draft_layers
+        else None
+    )
+    server_args = SimpleNamespace(
+        kv_offload_config=None,
+        max_total_tokens=None,
+        chunked_prefill_size=8192,
+        disaggregation_mode="null",
+        enable_prefix_caching=True,
+        speculative_algorithm="MTP" if draft_layers else None,
+        speculative_num_draft_tokens=spec_tokens if draft_layers else 1,
+        mamba_ssm_dtype="float32",
+    )
+    model_config = SimpleNamespace(num_attention_layers=len(layer_types))
+    draft_model_config = (
+        SimpleNamespace(num_attention_layers=draft_layers) if draft_layers else None
+    )
+    return (
+        server_args,
+        model_config,
+        attn_config,
+        draft_model_config,
+        draft_attn_config,
+        layer_types,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 1. NemoChonk hybrid cache recipe (Nano TP1 + Flash TP4)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("draft_layers", [0, 1])
+@pytest.mark.parametrize(
+    "name,pattern,num_heads,gdp_heads,tp_size,index_n_heads,decay_lb,expected_attn,expected_gdp,expected_conv_ch,expected_packing",
+    [
+        ("nano-tp1", _NANO_PATTERN, 16, 24, 1, 4, None, 8, 32, 16896, 27),
+        ("flash-tp4", _FLASH_PATTERN, 32, 40, 4, 8, -20.0, 12, 40, 7040, 11),
+    ],
+)
+def test_nemochonk_cache_recipe_geometry_and_pool_binding(
+    name: str,
+    pattern: str,
+    num_heads: int,
+    gdp_heads: int,
+    tp_size: int,
+    index_n_heads: int,
+    decay_lb: float | None,
+    expected_attn: int,
+    expected_gdp: int,
+    expected_conv_ch: int,
+    expected_packing: int,
+    draft_layers: int,
+) -> None:
+    (
+        server_args,
+        model_config,
+        attn_config,
+        draft_model_config,
+        draft_attn_config,
+        layer_types,
+    ) = _nemochonk_configs(
+        pattern=pattern,
+        num_heads=num_heads,
+        gdp_heads=gdp_heads,
+        tp_size=tp_size,
+        index_n_heads=index_n_heads,
+        decay_lower_bound=decay_lb,
+        device="cpu",
+        draft_layers=draft_layers,
+    )
+    assert sum(t == FULL_ATTENTION for t in layer_types) == expected_attn
+    assert sum(t == LINEAR_ATTENTION for t in layer_types) == expected_gdp
+
+    setup = prepare_cache_setup(
+        family="nemochonk",
+        server_args=server_args,
+        model_config=model_config,
+        attn_config=attn_config,
+        draft_model_config=draft_model_config,
+        draft_attn_config=draft_attn_config,
+        cache_budget_bytes=2 << 30,
+        decode_input_tokens=4 if draft_layers else 1,
+        overlap_schedule_depth=0,
+        probe_batch_rows=None,
+    )
+    plan = setup.spec.memory_plan
+    assert plan.prefix_granularity == NEMOCHONK_PREFIX_GRANULARITY
+    # Zero wasted planes for GDP state: exactly 2 planes per attention layer (target + MTP).
+    assert len(plan.planes) == 2 * (expected_attn + draft_layers)
+    target_slot_planes = {f"slot.{i}" for i in range(expected_attn)}
+    # Every GDP state field must alias an existing target attention slot.* plane
+    # (never creating slot.{expected_attn} and never aliasing draft.slot.*).
+    state_groups_seen: dict[str, set[str]] = {}
+    for field in plan.fields:
+        if field.group_id != FULL_ATTENTION:
+            assert field.plane_id in target_slot_planes, (
+                f"{name} (draft={draft_layers}): state field {field.field_id} "
+                f"landed on {field.plane_id!r}, outside {sorted(target_slot_planes)}"
+            )
+            state_groups_seen.setdefault(field.group_id, set()).add(field.plane_id)
+    assert len(state_groups_seen) == math.ceil(expected_gdp / expected_attn)
+    for gid, planes in state_groups_seen.items():
+        assert len(planes) <= expected_attn, f"{gid} exceeded {expected_attn} slots"
+    packing = {g.group_id: g.cache_blocks_per_lcm_block for g in plan.groups}
+    assert packing[FULL_ATTENTION] == expected_packing
+
+    # Bind real CacheArena and target (plus optional MTP draft) HybridNemoChonkTokenToKVPool views.
+    arena = create_cache_arena(setup.spec, device="cpu", enable_memory_saver=False)
+    target_spec = setup.spec.layer_view(
+        first_layer=0, num_layers=setup.num_target_layers
+    )
+    target_pool = create_cache_pool(
+        target_spec,
+        attn_config,
+        arena,
+        num_layers=setup.num_target_layers,
+        rank=0,
+        field_layer_offset=0,
+    )
+    assert isinstance(target_pool, HybridNemoChonkTokenToKVPool)
+
+    first_attn = layer_types.index(FULL_ATTENTION)
+    first_gdp = layer_types.index(LINEAR_ATTENTION)
+    # Target attention layer: 528-byte uint8 packed FP8 KV + 132-byte uint8 index-K.
+    assert target_pool.get_key_buffer(first_attn).dtype == torch.uint8
+    assert target_pool.get_key_buffer(first_attn).shape[-1] == 528
+    assert target_pool.get_index_k_buffer(first_attn).dtype == torch.uint8
+    assert target_pool.get_index_k_buffer(first_attn).shape[-1] == 132
+    assert target_pool.index_k_page_size == 64
+
+    # Target GDP layer: BF16 conv_state [(1+3)*H*128 + 3*H*64, 3] + FP32 recurrent [H, 64, 128].
+    conv = target_pool.get_component(first_gdp, "conv_state")
+    rec = target_pool.get_component(first_gdp, "recurrent_state")
+    assert conv.dtype == torch.bfloat16
+    assert conv.shape[1:] == (expected_conv_ch, 3)
+    assert rec.dtype == torch.float32
+    assert rec.shape[1:] == (gdp_heads // tp_size, 64, 128)
+    assert len(target_pool.state_group_by_layer) == expected_gdp
+
+    if draft_layers:
+        # Draft MTP view over the SAME shared arena: 1024-byte BF16 [K | V] + 132-byte index-K.
+        draft_spec = setup.spec.layer_view(
+            first_layer=setup.num_target_layers, num_layers=1
+        )
+        draft_pool = create_cache_pool(
+            draft_spec,
+            draft_attn_config,
+            arena,
+            num_layers=1,
+            rank=0,
+            field_layer_offset=setup.num_target_layers,
+        )
+        assert isinstance(draft_pool, HybridNemoChonkTokenToKVPool)
+        assert draft_pool.get_key_buffer(0).dtype == torch.bfloat16
+        assert draft_pool.get_key_buffer(0).shape[-1] == 512
+        assert draft_pool.get_index_k_buffer(0).dtype == torch.uint8
+        assert draft_pool.get_index_k_buffer(0).shape[-1] == 132
+
+
+# ---------------------------------------------------------------------------
+# 2. End-to-end Mistral5SparseMQAAttention vs plain PyTorch reference on GPU
+# ---------------------------------------------------------------------------
+
+
+def _ceil_pow2_f32(scale: torch.Tensor) -> torch.Tensor:
+    bits = scale.to(torch.float32).view(torch.int32)
+    return ((bits + 0x7FFFFF) & 0x7F800000).view(torch.float32)
+
+
+def _reference_fp8_quant_dequant(x: torch.Tensor) -> torch.Tensor:
+    """Reference group-128 FP8 E4M3 quantize + dequantize with ceil-pow2 scales."""
+    rows, width = x.shape
+    groups = x.float().reshape(rows, width // 128, 128)
+    amax = groups.abs().amax(dim=-1)
+    scale = _ceil_pow2_f32(amax / 448.0)
+    q_scale = torch.where(scale == 0.0, torch.zeros_like(scale), 1.0 / scale)
+    codes = (
+        (groups * q_scale.unsqueeze(-1)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+    )
+    return (codes.float() * scale.unsqueeze(-1)).reshape(rows, width)
+
+
+def _reference_sparse_mqa_layer(
+    mixer: Mistral5SparseMQAAttention,
+    x_seq: torch.Tensor,
+    *,
+    fp8_kv_cache: bool,
+) -> torch.Tensor:
+    """Plain-PyTorch reference for a single sequence through Sparse MQA + indexer."""
+    seq_len = x_seq.shape[0]
+    heads = mixer.num_local_heads
+    head_dim = mixer.head_dim
+    topk = mixer.index_topk
+
+    qkv, _ = mixer.qkv_proj(x_seq)
+    q = qkv[:, : mixer.q_size].view(seq_len, heads, head_dim).float()
+    k_raw = qkv[:, mixer.q_size : mixer.q_size + head_dim]
+    v_raw = qkv[:, mixer.q_size + head_dim :]
+
+    if fp8_kv_cache:
+        k_use = _reference_fp8_quant_dequant(k_raw)
+        v_use = _reference_fp8_quant_dequant(v_raw)
+    else:
+        k_use = k_raw.float()
+        v_use = v_raw.float()
+
+    # Indexer scores: sum_h w_h * relu(q_h . k)
+    idx = mixer.indexer
+    q_in = idx.q_input_norm(x_seq)
+    q_idx, _ = idx.wq_b(q_in)
+    q_idx = q_idx.view(seq_len, idx.index_n_heads, idx.index_head_dim)
+    kw, _ = idx.wk_weights_proj(x_seq)
+    k_idx_raw, w_idx = kw.split([idx.index_head_dim, idx.index_n_heads], dim=-1)
+    k_idx_normed = idx.k_norm(k_idx_raw)
+
+    # Ceil-pow2 FP8 quant for q and k.
+    q_amax = q_idx.float().abs().amax(dim=-1)
+    q_scale = _ceil_pow2_f32(q_amax / 448.0)
+    q_inv = torch.where(q_scale == 0.0, torch.zeros_like(q_scale), 1.0 / q_scale)
+    q_fp8 = (
+        (q_idx.float() * q_inv.unsqueeze(-1))
+        .clamp(-448.0, 448.0)
+        .to(torch.float8_e4m3fn)
+    )
+    w_scaled = w_idx.float() * q_scale * idx.weights_softmax_scale
+
+    k_amax = k_idx_normed.float().abs().amax(dim=-1).clamp_min(1e-10)
+    k_scale = _ceil_pow2_f32(k_amax / 448.0)
+    k_fp8 = (
+        (k_idx_normed.float() / k_scale.unsqueeze(-1))
+        .clamp(-448.0, 448.0)
+        .to(torch.float8_e4m3fn)
+    )
+    k_deq = k_fp8.float() * k_scale.unsqueeze(-1)
+
+    dots = torch.einsum("thd,kd->thk", q_fp8.float(), k_deq)
+    scores = torch.einsum("th,thk->tk", w_scaled, F.relu(dots))
+    causal_mask = torch.triu(
+        torch.ones(seq_len, seq_len, dtype=torch.bool, device=x_seq.device), diagonal=1
+    )
+    scores = scores.masked_fill(causal_mask, -float("inf"))
+
+    attn_out = torch.zeros(
+        (seq_len, heads, head_dim), dtype=torch.float32, device=x_seq.device
+    )
+    for t in range(seq_len):
+        visible = t + 1
+        if visible <= topk:
+            sel = torch.arange(visible, device=x_seq.device)
+        else:
+            sel = scores[t, :visible].topk(topk).indices
+        logits = torch.matmul(q[t], k_use[sel].T) * mixer.scaling
+        probs = torch.softmax(logits, dim=-1)
+        attn_out[t] = torch.matmul(probs, v_use[sel])
+
+    out, _ = mixer.o_proj(attn_out.to(x_seq.dtype).reshape(seq_len, heads * head_dim))
+    return out
+
+
+def _build_gpu_harness(
+    *,
+    num_heads: int,
+    index_n_heads: int,
+    fp8_kv_cache: bool,
+    spec_tokens: int = 4,
+    enable_memory_saver: bool = False,
+):
+    device = "cuda"
+    global_server_args_dict["chunked_prefill_size"] = 8192
+    pattern = "M*M*"
+    (
+        server_args,
+        model_config,
+        attn_config,
+        draft_model_config,
+        draft_attn_config,
+        layer_types,
+    ) = _nemochonk_configs(
+        pattern=pattern,
+        num_heads=num_heads,
+        gdp_heads=8,
+        tp_size=1,
+        index_n_heads=index_n_heads,
+        decay_lower_bound=None,
+        device=device,
+        draft_layers=1,
+        max_bs=4,
+        context_len=4096,
+        spec_tokens=spec_tokens,
+    )
+    setup = prepare_cache_setup(
+        family="nemochonk",
+        server_args=server_args,
+        model_config=model_config,
+        attn_config=attn_config,
+        draft_model_config=draft_model_config,
+        draft_attn_config=draft_attn_config,
+        cache_budget_bytes=256 << 20,
+        decode_input_tokens=spec_tokens,
+        overlap_schedule_depth=0,
+        probe_batch_rows=None,
+    )
+    arena = create_cache_arena(
+        setup.spec,
+        device=device,
+        enable_memory_saver=enable_memory_saver,
+    )
+    if fp8_kv_cache:
+        view_spec = setup.spec.layer_view(
+            first_layer=0, num_layers=setup.num_target_layers
+        )
+        cfg = attn_config
+        layer_id = layer_types.index(FULL_ATTENTION)
+        offset = 0
+        num_layers = setup.num_target_layers
+    else:
+        view_spec = setup.spec.layer_view(
+            first_layer=setup.num_target_layers, num_layers=1
+        )
+        cfg = draft_attn_config
+        layer_id = 0
+        offset = setup.num_target_layers
+        num_layers = 1
+
+    pool = create_cache_pool(
+        view_spec,
+        cfg,
+        arena,
+        num_layers=num_layers,
+        rank=0,
+        field_layer_offset=offset,
+    )
+    dsa_spec = cfg.component(DSAConfig)
+    router = CacheGroupRouter(
+        lambda _gid, _gran: DSABackend(
+            cfg, dsa_spec, kernel_page_size=NEMOCHONK_PREFIX_GRANULARITY
+        ),
+        consumed_group_ids=frozenset({FULL_ATTENTION}),
+        is_draft=not fp8_kv_cache,
+        spec_num_tokens=spec_tokens,
+        device=device,
+    )
+    router.set_cache_pool(pool)
+    router.configure_runtime(
+        group_specs=arena.cache_group_specs,
+        group_page_counts=arena.cache_group_page_counts,
+        max_resident_requests=cfg.max_resident_requests,
+    )
+    router.init_cuda_graph_state(max_bs=cfg.max_bs)
+
+    mapping = Mapping(rank=0, world_size=1)
+    mixer = Mistral5SparseMQAAttention(
+        hidden_size=512,
+        num_heads=num_heads,
+        num_kv_heads=1,
+        head_dim=256,
+        index_topk=2048,
+        index_n_heads=index_n_heads,
+        index_head_dim=128,
+        indexer_norm_eps=1e-6,
+        fp8_indexer=True,
+        fp8_kv_cache=fp8_kv_cache,
+        has_indexer=True,
+        layer_id=layer_id,
+        mapping=mapping,
+        quant_config=None,
+        prefix="layers.1.self_attn",
+        params_dtype=torch.bfloat16,
+    ).to(device=device, dtype=torch.bfloat16)
+    with torch.no_grad():
+        for p in mixer.parameters():
+            if p.ndim >= 2:
+                torch.nn.init.normal_(p, mean=0.0, std=0.02)
+            else:
+                torch.nn.init.ones_(p)
+    bind_cache_groups(mixer, pool)
+    return arena, pool, router, mixer
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA GPU")
+@pytest.mark.parametrize(
+    "num_heads,index_n_heads,fp8_kv_cache,spec_tokens",
+    [
+        (16, 4, True, 1),  # Nano target FP8 packed, plain decode
+        (16, 4, True, 4),  # Nano target FP8 packed, 4-token verify decode
+        (32, 8, True, 1),  # Flash target FP8 packed, plain decode
+        (16, 4, False, 1),  # MTP BF16, plain decode
+    ],
+)
+def test_sparse_mqa_mixer_prefill_decode_and_verify_vs_reference(
+    num_heads: int, index_n_heads: int, fp8_kv_cache: bool, spec_tokens: int
+) -> None:
+    torch.manual_seed(101 + num_heads + int(fp8_kv_cache) + spec_tokens)
+    device = "cuda"
+    _, pool, router, mixer = _build_gpu_harness(
+        num_heads=num_heads,
+        index_n_heads=index_n_heads,
+        fp8_kv_cache=fp8_kv_cache,
+        spec_tokens=spec_tokens,
+    )
+
+    # Total sequence length > topk=2048 split into prefill (2095) + decode/verify (spec_tokens).
+    prefill_len = 2095
+    total_len = prefill_len + spec_tokens
+    page_size = NEMOCHONK_PREFIX_GRANULARITY
+    num_pages = math.ceil(total_len / page_size)
+    pages_cpu = torch.arange(1, num_pages + 1, dtype=torch.int32).unsqueeze(0)
+    pages = pages_cpu.to(device)
+
+    x_all = torch.randn(total_len, 512, dtype=torch.bfloat16, device=device)
+    ref_all = _reference_sparse_mqa_layer(mixer, x_all, fp8_kv_cache=fp8_kv_cache)
+
+    # 1. Prefill (EXTEND) over [0, prefill_len).
+    req_pool_idx = torch.tensor([1], dtype=torch.int64, device=device)
+    seq_lens_pre = torch.tensor([prefill_len], dtype=torch.int32, device=device)
+    extend_seq = torch.tensor([prefill_len], dtype=torch.int64, device=device)
+    extend_seq_cpu = extend_seq.cpu()
+    extend_prefix = torch.tensor([0], dtype=torch.int64, device=device)
+    extend_prefix_cpu = extend_prefix.cpu()
+    router.init_forward_metadata(
+        1,
+        1,
+        req_pool_idx,
+        seq_lens_pre,
+        ForwardMode.EXTEND,
+        block_tables={FULL_ATTENTION: pages},
+        block_tables_cpu={FULL_ATTENTION: pages_cpu},
+        extend_seq_lens=extend_seq,
+        extend_seq_lens_cpu=extend_seq_cpu,
+        extend_prefix_lens=extend_prefix,
+        extend_prefix_lens_cpu=extend_prefix_cpu,
+        extend_with_prefix=False,
+        extend_replay_lens_cpu=torch.zeros(1, dtype=torch.int64),
+        extend_prompt_lens_cpu=extend_seq_cpu,
+        query_shard=None,
+    )
+    ctx_pre = ForwardContext(
+        forward_mode=ForwardMode.EXTEND,
+        bs=1,
+        num_extends=1,
+        input_num_tokens=prefill_len,
+        output_layout=None,
+        token_to_kv_pool=pool,
+        attn_backend=router,
+    )
+    pos_pre = torch.arange(prefill_len, dtype=torch.int64, device=device)
+    out_pre = mixer(x_all[:prefill_len], pos_pre, ctx_pre)
+    torch.testing.assert_close(out_pre, ref_all[:prefill_len], rtol=2e-2, atol=2e-2)
+
+    # 2. Decode or speculative verify over [prefill_len, total_len) (both use ForwardMode.DECODE).
+    seq_lens_dec = torch.tensor([total_len], dtype=torch.int32, device=device)
+    router.refresh_decode_metadata(
+        1,
+        1,
+        req_pool_idx,
+        seq_lens_dec,
+        forward_mode=ForwardMode.DECODE,
+        block_tables={FULL_ATTENTION: pages},
+        num_extends=0,
+        for_graph_replay=False,
+    )
+    ctx_dec = ForwardContext(
+        forward_mode=ForwardMode.DECODE,
+        bs=1,
+        num_extends=0,
+        input_num_tokens=spec_tokens,
+        output_layout=None,
+        token_to_kv_pool=pool,
+        attn_backend=router,
+    )
+    pos_dec = torch.arange(prefill_len, total_len, dtype=torch.int64, device=device)
+    out_dec = mixer(x_all[prefill_len:total_len], pos_dec, ctx_dec)
+    torch.testing.assert_close(
+        out_dec, ref_all[prefill_len:total_len], rtol=2e-2, atol=2e-2
+    )
+
+
+# ---------------------------------------------------------------------------
+# 3. Memory release / resume: 0 ordinary CUDA bytes after pause, bit-exact resume
+# ---------------------------------------------------------------------------
+
+
+def _ordinary_cuda_bytes() -> int:
+    return sum(
+        segment["total_size"]
+        for segment in torch.cuda.memory_snapshot()
+        if segment["device"] == torch.cuda.current_device()
+        and tuple(segment["segment_pool_id"]) == (0, 0)
+    )
+
+
+def _check_nemochonk_memory_release_resume() -> None:
+    import tokenspeed_kernel.workspace as workspace
+    from tokenspeed_kernel.ops.tuning import kernel_warmup
+
+    from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+        TorchMemorySaverAdapter,
+    )
+
+    saver = TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    workspace.set_zeroed_state_region(partial(saver.named_region, "workspace"))
+    workspace.register_workspace_region(partial(saver.named_region, "workspace"))
+
+    try:
+        with saver.named_region("runtime_states"):
+            arena, pool, router, mixer = _build_gpu_harness(
+                num_heads=16,
+                index_n_heads=4,
+                fp8_kv_cache=True,
+                spec_tokens=1,
+                enable_memory_saver=True,
+            )
+            device = "cuda"
+            prefill_len = 130
+            pages_cpu = torch.tensor([[1, 2, 3]], dtype=torch.int32)
+            pages = pages_cpu.to(device)
+            req_pool_idx = torch.tensor([1], dtype=torch.int64, device=device)
+            x_pre = torch.randn(prefill_len, 512, dtype=torch.bfloat16, device=device)
+            x_dec = torch.randn(1, 512, dtype=torch.bfloat16, device=device)
+            seq_pre = torch.tensor([prefill_len], dtype=torch.int32, device=device)
+            seq_dec = torch.tensor([prefill_len + 1], dtype=torch.int32, device=device)
+            ext_len = torch.tensor([prefill_len], dtype=torch.int64, device=device)
+            ext_pre = torch.tensor([0], dtype=torch.int64, device=device)
+            pos_pre = torch.arange(prefill_len, dtype=torch.int64, device=device)
+            pos_dec = torch.tensor([prefill_len], dtype=torch.int64, device=device)
+
+        kv_ptr = pool.get_key_buffer(1).data_ptr()
+        idx_ptr = pool.get_index_k_buffer(1).data_ptr()
+        conv_ptr = pool.get_component(0, "conv_state").data_ptr()
+        rec_ptr = pool.get_component(0, "recurrent_state").data_ptr()
+        weight_ptr = mixer.qkv_proj.weight.data_ptr()
+        weight_snapshot = mixer.qkv_proj.weight.detach().cpu().clone()
+
+        def run_prefill_and_decode() -> torch.Tensor:
+            router.init_forward_metadata(
+                1,
+                1,
+                req_pool_idx,
+                seq_pre,
+                ForwardMode.EXTEND,
+                block_tables={FULL_ATTENTION: pages},
+                block_tables_cpu={FULL_ATTENTION: pages_cpu},
+                extend_seq_lens=ext_len,
+                extend_seq_lens_cpu=ext_len.cpu(),
+                extend_prefix_lens=ext_pre,
+                extend_prefix_lens_cpu=ext_pre.cpu(),
+                extend_with_prefix=False,
+                extend_replay_lens_cpu=torch.zeros(1, dtype=torch.int64),
+                extend_prompt_lens_cpu=ext_len.cpu(),
+                query_shard=None,
+            )
+            ctx_pre = ForwardContext(
+                forward_mode=ForwardMode.EXTEND,
+                bs=1,
+                num_extends=1,
+                input_num_tokens=prefill_len,
+                output_layout=None,
+                token_to_kv_pool=pool,
+                attn_backend=router,
+            )
+            out_pre = mixer(x_pre, pos_pre, ctx_pre)
+            del out_pre
+            router.refresh_decode_metadata(
+                1,
+                1,
+                req_pool_idx,
+                seq_dec,
+                forward_mode=ForwardMode.DECODE,
+                block_tables={FULL_ATTENTION: pages},
+                num_extends=0,
+                for_graph_replay=False,
+            )
+            ctx_dec = ForwardContext(
+                forward_mode=ForwardMode.DECODE,
+                bs=1,
+                num_extends=0,
+                input_num_tokens=1,
+                output_layout=None,
+                token_to_kv_pool=pool,
+                attn_backend=router,
+            )
+            out = mixer(x_dec, pos_dec, ctx_dec)
+            result = out.cpu()
+            del out
+            return result
+
+        with kernel_warmup(enabled=True):
+            expected_dec = run_prefill_and_decode()
+
+        for cycle in range(3):
+            router.prepare_kv_release()
+            torch.cuda.synchronize()
+            torch._C._cuda_clearCublasWorkspaces()
+            torch.cuda.empty_cache()
+            saver.pause()
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+            ordinary = _ordinary_cuda_bytes()
+            assert ordinary == 0, f"cycle {cycle}: ordinary CUDA bytes={ordinary}"
+            saver.resume()
+            # Virtual addresses survive across release/resume; CPU-backed
+            # weights/runtime_states keep exact contents while discardable
+            # kv_cache pages re-back the same VAs cleanly.
+            assert pool.get_key_buffer(1).data_ptr() == kv_ptr
+            assert pool.get_index_k_buffer(1).data_ptr() == idx_ptr
+            assert pool.get_component(0, "conv_state").data_ptr() == conv_ptr
+            assert pool.get_component(0, "recurrent_state").data_ptr() == rec_ptr
+            assert mixer.qkv_proj.weight.data_ptr() == weight_ptr
+            assert torch.equal(mixer.qkv_proj.weight.detach().cpu(), weight_snapshot)
+            resumed_dec = run_prefill_and_decode()
+            assert torch.equal(resumed_dec, expected_dec)
+    finally:
+        workspace.register_workspace_region(None)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="requires native CUDA VMM memory-saver hooks",
+)
+def test_nemochonk_memory_release_resume() -> None:
+    memory_saver = pytest.importorskip("torch_memory_saver")
+    with memory_saver.configure_subprocess():
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "from test.runtime.test_nemochonk_sparse_mqa import "
+                "_check_nemochonk_memory_release_resume; "
+                "_check_nemochonk_memory_release_resume()",
+            ],
+            cwd=Path(__file__).resolve().parents[2],
+            check=True,
+            timeout=600,
+        )

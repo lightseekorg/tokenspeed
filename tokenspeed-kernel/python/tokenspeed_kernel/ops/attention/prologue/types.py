@@ -50,6 +50,7 @@ class KVCacheFormat(Enum):
 
     NATIVE = "native"
     FP8 = "fp8"
+    FP8_PACKED = "fp8_packed"
     MXFP8 = "mxfp8"
     MXFP8_PACKED = "mxfp8_packed"
     FP4 = "fp4"
@@ -353,6 +354,42 @@ class PackedMXFP8Rows:
     rows: torch.Tensor
 
 
+def packed_fp8_row_bytes(width: int) -> int:
+    """Return physical bytes for one packed FP8 latent row with ``width`` channels.
+
+    The logical channel count must be a positive multiple of 128. Each record
+    holds ``width`` FP8 E4M3 payload bytes followed by one FP32 ceil-power-of-two
+    scale per 128 channels (``width + 4 * (width // 128)``; 528 bytes for
+    512-wide sparse-MQA ``[K | V]`` rows).
+    """
+    if width <= 0 or width % 128:
+        raise ValueError("packed FP8 latent width must be a positive multiple of 128")
+    return width + (width // 128) * 4
+
+
+@dataclass(frozen=True)
+class PackedFP8Rows:
+    """Packed latent rows quantized in 128-channel E4M3 groups with FP32 pow2 scales.
+
+    Attributes:
+        rows: uint8 ``[slots, 1, record_bytes]`` or
+            ``[pages, page_size, 1, record_bytes]``. A record holds one e4m3fn
+            payload byte per channel followed by one FP32 ceil-power-of-two
+            scale per 128 channels.
+        scale_floor: Finite non-negative floor on the unrounded scale
+            (``amax_floor = 448.0 * scale_floor``).
+    """
+
+    rows: torch.Tensor
+    scale_floor: float
+
+    def __post_init__(self) -> None:
+        if not (math.isfinite(self.scale_floor) and self.scale_floor >= 0.0):
+            raise ValueError(
+                f"packed FP8 scale_floor must be finite and non-negative, got {self.scale_floor!r}"
+            )
+
+
 @dataclass(frozen=True)
 class LatentKVCache:
     """One MLA layer's latent cache destination.
@@ -360,20 +397,23 @@ class LatentKVCache:
     Attributes:
         kv_cache: ``[slots, 1, kv_lora_rank + rope_dim]`` FP8 e4m3 or native
             rows, a strided [pages, page_size, 1, width] view of those rows,
-            the planes of an FP8_PER_TOKEN_HEAD cache, or packed MXFP8 rows.
+            the planes of an FP8_PER_TOKEN_HEAD cache, packed MXFP8 rows, or
+            group-128 packed FP8 rows.
         sanitize: Replace NaN/Inf with finite values before storing.
         slots: Dense 1-D destination slot of each written row.
         write_mask: True for each row to store, or None to store every row;
             a skipped row's slot is still a valid address.
     """
 
-    kv_cache: torch.Tensor | PerTokenHeadPlanes | PackedMXFP8Rows
+    kv_cache: torch.Tensor | PerTokenHeadPlanes | PackedMXFP8Rows | PackedFP8Rows
     sanitize: bool
     slots: torch.Tensor
     write_mask: torch.Tensor | None
 
     @property
     def format(self) -> KVCacheFormat:
+        if isinstance(self.kv_cache, PackedFP8Rows):
+            return KVCacheFormat.FP8_PACKED
         if isinstance(self.kv_cache, PackedMXFP8Rows):
             return KVCacheFormat.MXFP8_PACKED
         if isinstance(self.kv_cache, PerTokenHeadPlanes):

@@ -155,6 +155,7 @@ def test_sparse_plans_keep_their_provider_across_batches_and_registry_changes(re
         softmax_scale=192**-0.5,
         page_size=64,
         slot_order="selection",
+        sparse_mqa=False,
     )
     expected = dsa_prefill(
         q,

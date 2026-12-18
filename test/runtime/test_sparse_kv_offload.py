@@ -402,6 +402,7 @@ def test_attention_output_is_bitwise_after_relocation(queries):
             q_len_per_req=queries,
             solution="triton",
             slot_order="selection",
+            sparse_mqa=False,
         )
 
     expected = attend(baseline_pool, selected)

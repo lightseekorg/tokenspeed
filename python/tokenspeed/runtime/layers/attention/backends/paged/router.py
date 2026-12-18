@@ -572,8 +572,13 @@ class CacheGroupRouter(AttentionBackend):
             self._offload_adapter.commit(accept_lengths)
 
     def prepare_kv_release(self) -> None:
-        """Drop per-step write slots and offload tensors before kv_cache sleep."""
-        self.sparse_topk.write_slots.clear()
+        """Drop per-step write slots, transient prefill metadata, and offload tensors before kv_cache sleep."""
+        self.sparse_topk.clear()
+        self._extend_write_locations = None
+        if self.stacks is not None:
+            self.stacks.clear_transient_spans()
+        for leaf in self.leaves.values():
+            leaf.prepare_kv_release()
         if self._offload_adapter is not None:
             self._offload_adapter.clear_step_state()
 

@@ -1070,3 +1070,105 @@ def test_gdn_pending_metadata_is_complete_and_snapshots_require_materialization(
     owner.records[3, 1] = 0
     with pytest.raises(RuntimeError, match="must be materialized"):
         layout.export(3, image, None, admission_id=1)
+
+
+def test_nemochonk_sparse_mqa_has_no_undeclared_slot_state() -> None:
+    """HybridNemoChonkTokenToKVPool and sparse-MQA DSABackend keep all request
+    state in LCM blocks and allocate no undeclared slot-sized tensors."""
+    from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
+    from tokenspeed.runtime.layers.attention.configs.dsa import DSAConfig
+    from tokenspeed.runtime.layers.attention.configs.linear_attn import (
+        LinearAttnConfig,
+    )
+    from tokenspeed.runtime.layers.attention.kv_cache.factory import (
+        create_cache_arena,
+        create_cache_pool,
+    )
+    from tokenspeed.runtime.layers.attention.kv_cache.hybrid_nemochonk import (
+        HybridNemoChonkTokenToKVPool,
+    )
+    from tokenspeed.runtime.layers.attention.kv_cache.recipes.setup import (
+        prepare_cache_setup,
+    )
+    from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
+        FULL_ATTENTION,
+        LINEAR_ATTENTION,
+    )
+
+    layer_types = (LINEAR_ATTENTION, FULL_ATTENTION)
+    dsa = DSAConfig(
+        backend_name="dsa",
+        num_attention_heads=16,
+        num_kv_heads=1,
+        head_dim=256,
+        attn_tp_size=1,
+        cache_layer_types=layer_types,
+        kv_lora_rank=512,
+        qk_nope_head_dim=512,
+        qk_rope_head_dim=0,
+        v_head_dim=512,
+        scaling=256**-0.5,
+        kv_cache_dim=512,
+        index_topk=2048,
+        index_head_dim=128,
+        index_n_heads=4,
+        index_k_format="fp8_scaled",
+        indexer_logits_dtype=torch.float32,
+        sparse_mqa=True,
+        fp8_kv_cache_scale_floor=0.0,
+    )
+    linear = LinearAttnConfig(
+        num_k_heads=4,
+        num_v_heads=4,
+        head_k_dim=128,
+        head_v_dim=64,
+        conv_kernel_size=4,
+        layer_ids=(0,),
+        tp_size=1,
+        num_householder=3,
+        decay_lower_bound=None,
+    )
+    cfg = AttnConfig(
+        device="cpu",
+        dtype=torch.bfloat16,
+        kv_cache_dtype=torch.uint8,
+        kv_cache_quant_method="fp8_packed",
+        context_len=512,
+        # The fused scheduler role requires max_resident_requests == max_bs, so
+        # the pool is sized at MAX_RESIDENT_REQUESTS for the slot domains below.
+        max_bs=MAX_RESIDENT_REQUESTS,
+        max_resident_requests=MAX_RESIDENT_REQUESTS,
+        components=(dsa, linear),
+    )
+    setup = prepare_cache_setup(
+        family="nemochonk",
+        server_args=SimpleNamespace(
+            kv_offload_config=None,
+            max_total_tokens=None,
+            chunked_prefill_size=512,
+            disaggregation_mode="null",
+            enable_prefix_caching=True,
+            speculative_algorithm=None,
+            speculative_num_draft_tokens=1,
+            mamba_ssm_dtype="float32",
+        ),
+        model_config=SimpleNamespace(num_attention_layers=2),
+        attn_config=cfg,
+        draft_model_config=None,
+        draft_attn_config=None,
+        cache_budget_bytes=64 << 20,
+        decode_input_tokens=1,
+        overlap_schedule_depth=0,
+        probe_batch_rows=None,
+    )
+    arena = create_cache_arena(setup.spec, device="cpu", enable_memory_saver=False)
+    pool = create_cache_pool(
+        setup.spec, cfg, arena, num_layers=2, rank=0, field_layer_offset=0
+    )
+    assert isinstance(pool, HybridNemoChonkTokenToKVPool)
+    backend = _dsa(pool, is_draft=False)
+    backend.kpool_runtime = None
+    assert backend.slot_state_bytes() == 0
+    _assert_slot_state_complete(
+        backend, exporter=backend, slot_domains={POOL_ROWS, MAX_REQ_POOL_SIZE}
+    )

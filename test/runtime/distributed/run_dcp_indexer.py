@@ -297,6 +297,7 @@ def main() -> None:
         page_size=64,
         return_lse=True,
         slot_order="selection",
+        sparse_mqa=False,
     )
     ref_out, _ = dsa_decode(
         q=all_q, kv_cache=latent, topk_slots=virtual_slots, **kwargs

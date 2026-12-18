@@ -272,6 +272,11 @@ LSE_LN = math.log2(math.e)
 # at selection, not the leaf raising mid-forward. A host probes the selection
 # at construction through :func:`select_dsa_prefill_topk_for_rows`.
 
+# Feature a ``dsa_decode`` or ``dsa_prefill`` leaf declares when it serves
+# sparse MQA (q of width ``kv_lora_rank // 2``, ``[K | V]`` latent rows, and
+# V-half output of width ``kv_lora_rank // 2``).
+SPARSE_MQA_FEATURE = "sparse_mqa"
+
 # Leaves declaring this get `pages` planned once per forward and must not recompact.
 INDEX_CANDIDATE_PAGES_FEATURE = "index_candidate_pages"
 
@@ -574,6 +579,24 @@ def _slot_order_kwargs(
     return {"slot_order": slot_order}
 
 
+def _sparse_mqa_kwargs(
+    kernel, sparse_mqa: bool, *, kernel_plan: KernelPlan | None = None
+) -> dict:
+    """The ``sparse_mqa`` kwarg for a selected core, refusing leaves that cannot serve it."""
+    spec = (
+        kernel_plan.spec
+        if kernel_plan is not None
+        else KernelRegistry.get().get_by_name(kernel.name)
+    )
+    if spec is not None and SPARSE_MQA_FEATURE in spec.features:
+        return {"sparse_mqa": sparse_mqa}
+    if sparse_mqa:
+        raise ValueError(
+            f"DSA kernel {kernel.name!r} does not declare the {SPARSE_MQA_FEATURE!r} feature"
+        )
+    return {}
+
+
 # ===-----------------------------------------------------------------------===#
 # DSA Kernels
 # ===-----------------------------------------------------------------------===#
@@ -601,6 +624,7 @@ def dsa_decode(
     kv_seq_lens: torch.Tensor | None = None,
     *,
     slot_order: str,
+    sparse_mqa: bool,
     kernel_plan: KernelPlan | None = None,
 ) -> AttentionResult:
     """Sparse DSA decode over selected global KV slots.
@@ -667,7 +691,9 @@ def dsa_decode(
         "return_lse": return_lse,
         "topk_layout": "global_slots",
         "slot_order": slot_order,
+        "sparse_mqa": bool(sparse_mqa),
     }
+    required_features = frozenset({SPARSE_MQA_FEATURE}) if sparse_mqa else None
     signature = _attention_format_signature(q=q)
     if kernel_plan is not None:
         kernel_plan.validate(
@@ -675,7 +701,7 @@ def dsa_decode(
             "dsa_decode",
             signature,
             traits=traits,
-            features=None,
+            features=required_features,
             solution=solution,
             override=override,
         )
@@ -686,12 +712,14 @@ def dsa_decode(
             "dsa_decode",
             signature,
             traits=traits,
+            features=required_features,
             solution=solution,
             override=override,
         )
     slot_order_kwargs = _slot_order_kwargs(
         kernel, slot_order, role="core", kernel_plan=kernel_plan
     )
+    sparse_mqa_kwargs = _sparse_mqa_kwargs(kernel, sparse_mqa, kernel_plan=kernel_plan)
     shape_params = {
         "batch_size": batch_size,
         "q_len": q_len,
@@ -728,6 +756,7 @@ def dsa_decode(
             out=out,
             enable_pdl=pdl_enabled(),
             **slot_order_kwargs,
+            **sparse_mqa_kwargs,
         )
 
 
@@ -954,6 +983,7 @@ def dsa_prefill(
     kv_seq_lens: torch.Tensor | None = None,
     *,
     slot_order: str,
+    sparse_mqa: bool,
     kernel_plan: KernelPlan | None = None,
 ) -> AttentionResult:
     """Sparse DSA prefill over selected global KV slots.
@@ -1010,7 +1040,9 @@ def dsa_prefill(
         "return_lse": return_lse,
         "topk_layout": "global_slots",
         "slot_order": slot_order,
+        "sparse_mqa": bool(sparse_mqa),
     }
+    required_features = frozenset({SPARSE_MQA_FEATURE}) if sparse_mqa else None
     signature = _attention_format_signature(q=q)
     if kernel_plan is not None:
         kernel_plan.validate(
@@ -1018,7 +1050,7 @@ def dsa_prefill(
             "dsa_prefill",
             signature,
             traits=traits,
-            features=None,
+            features=required_features,
             solution=solution,
             override=override,
         )
@@ -1029,12 +1061,14 @@ def dsa_prefill(
             "dsa_prefill",
             signature,
             traits=traits,
+            features=required_features,
             solution=solution,
             override=override,
         )
     slot_order_kwargs = _slot_order_kwargs(
         kernel, slot_order, role="core", kernel_plan=kernel_plan
     )
+    sparse_mqa_kwargs = _sparse_mqa_kwargs(kernel, sparse_mqa, kernel_plan=kernel_plan)
     shape_params = {
         "batch_size": batch_size,
         "q_len": q_len,
@@ -1071,6 +1105,7 @@ def dsa_prefill(
             out=out,
             enable_pdl=pdl_enabled(),
             **slot_order_kwargs,
+            **sparse_mqa_kwargs,
         )
 
 
@@ -1769,8 +1804,8 @@ def dsa_index_candidates(
             raise ValueError(
                 "FP8 or mxfp4 candidate queries require matching per-head scales"
             )
-    elif q.dtype in scale_dtypes:
-        raise ValueError("quantized candidate queries require explicit per-head scales")
+    elif q.dtype == torch.uint8:
+        raise ValueError("mxfp4 candidate queries require explicit per-head scales")
     if query_group_size < 1:
         raise ValueError("candidate query group size must be positive")
     query_requests = query_requests.contiguous()
