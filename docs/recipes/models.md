@@ -53,8 +53,10 @@ applies to the GPUs that share its architecture:
 | Vera Rubin | NVIDIA | SM107 GPUs |
 | MI355X | AMD | MI350X (gfx950) |
 
-Each configuration states the GPU count and node layout that its command
-expects. Recipes for other hardware, such as
+Each configuration states the GPU count and layout that its command expects.
+A GB200, GB300, or Vera Rubin tray has 4 GPUs, and a B200 or B300 node has 8.
+So 2 GB200 trays × 4 GPUs and 1 B200 node × 8 GPUs both use 8 GPUs, but the
+trays take one launch command each, with the distributed-launch flags. Recipes for other hardware, such as
 [Kimi K3 on Hopper](../guides/kimi-k3-hopper-pd.md) and
 [Qwen3-0.6B on Ascend NPU](qwen3.md#qwen3-06b-on-ascend-npu), are fixed
 procedures on their own pages.

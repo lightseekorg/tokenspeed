@@ -16,9 +16,10 @@ Before you start, prepare the following resources:
   except the AMD DFlash2 configuration, which uses
   `RadixArk/Kimi-K3.1-Dflash2-Preview-v2`.
 - Choose a supported hardware topology:
-  - NVIDIA Blackwell (GB200 or GB300): 8 GPUs on one node, or 2 nodes with 4
-    GPUs each.
-  - NVIDIA Vera Rubin (SM107): 2 nodes with 4 GPUs each.
+  - NVIDIA Blackwell: 8 GPUs in one B200 or B300 node, or 2 GB200 or GB300
+    trays with 4 GPUs each. Both use 8 GPUs, but the trays take one launch
+    command each, with the distributed-launch flags.
+  - NVIDIA Vera Rubin (SM107): 2 trays with 4 GPUs each.
   - AMD: 8x MI350X/MI355X GPUs (gfx950) on one node, or prefill and decode
     nodes with 8 GPUs each and RDMA between them.
 - For NVIDIA, install `flash-linear-attention` for the KDA layers, as for
@@ -41,10 +42,10 @@ drops the four speculative flags: `--speculative-algorithm`,
 `--speculative-draft-model-path`, `--speculative-num-draft-tokens`, and
 `--drafter-attention-backend`.
 
-For a deployment on 2 nodes with 4 GPUs each, the command adds the
+For a deployment on 2 trays with 4 GPUs each, the command adds the
 distributed-launch flags `--nnodes`, `--node-rank`, and `--dist-init-addr`.
 Replace `<first-node>:<port>` with the first node's address and a free port on
-it. On 2 nodes of 4 Vera Rubin (SM107) GPUs, the command also adds
+it. On 2 trays of 4 Vera Rubin (SM107) GPUs, the command also adds
 `--kv-parallel-size 8 --decode-context-parallel-size 8`. Its
 `--cudagraph-capture-sizes 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 24 32 40 48 56 64`
 captures a decode graph for each of 1 to 16 requests, so the Kimi K3 decode
@@ -65,13 +66,13 @@ capture fewer buckets.
 The NVIDIA command captures each prefill bucket for 1 and for up to 64
 requests (`--prefill-graph-capture-batch-sizes 1 64`), so a prefill of several
 requests also runs its KDA layers inside the graph instead of at eager
-breaks. On 2 GB300 nodes with the MLA preview draft, this cut the
+breaks. On 2 GB300 trays with the MLA preview draft, this cut the
 time-to-first-token of 2 to 64 concurrent short prompts by 40% to 55%, for
 about 0.7 GB less KV cache per GPU and 2 to 3 more minutes of startup.
 
 ### Optional: Tune multi-node MoE parallelism
 
-On 2 nodes of 4 Vera Rubin (SM107) GPUs, the **Mixed MoE TP and EP** option
+On 2 trays of 4 Vera Rubin (SM107) GPUs, the **Mixed MoE TP and EP** option
 in the builder adds `--ep-size 2 --moe-tp-size 4`. This layout
 ([mixed MoE TP and EP](../serving/parallelism.md#mixed-moe-tp-and-ep)) cut the
 decode step by 3 to 5% at 16 to 64 concurrent requests and the time to first
@@ -81,7 +82,7 @@ decode about 8% slower.
 
 ### Optional: Prefill up to 16k tokens per forward
 
-On 2 nodes of 4 Vera Rubin (SM107) GPUs, the **16k prefill chunks** option in
+On 2 trays of 4 Vera Rubin (SM107) GPUs, the **16k prefill chunks** option in
 the builder adds `--chunked-prefill-size 16384 --max-prefill-tokens 16384`. It
 prefills up to 16,384 tokens per forward instead of the default 8,192, so a
 16k-token prompt runs as one forward instead of two. This cut the time to

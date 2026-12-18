@@ -18,8 +18,13 @@ checkpoint's own quantization configuration selects the path, with no flag.
 
 ### Prepare the NVIDIA checkpoints and nodes
 
-The NVIDIA recipe runs one TP8 replica over two 4-GPU nodes, as in the recipe's
-GB200 measurements. Serving requires `--dtype bfloat16`.
+The NVIDIA recipe runs one TP8 replica over two 4-GPU GB200 or GB300 trays,
+as in the recipe's GB200 measurements. Each tray takes its own launch command
+with the distributed-launch flags. A B200 or B300 node holds all 8 GPUs
+itself, so its builder configuration, **1 B200 node × 8 GPUs** or
+**1 B300 node × 8 GPUs**, runs the same TP8 replica as one command without
+those flags. The one-node command has not been validated. Serving requires
+`--dtype bfloat16`.
 
 Use these supported Hub revisions for the target checkpoint:
 
@@ -55,15 +60,15 @@ The first start on a fresh machine tunes kernels for 30 to 45 minutes. Turn on
 **First start on this machine** in the builder to add
 `--engine-startup-timeout 5400` for that start. Later starts reuse the caches.
 
-Start the replica on both nodes. Change only `--node-rank` between the two
-commands, and point `--dist-init-addr` at node 0, the only rank that serves the
+On two trays, start the replica on both. Change only `--node-rank` between the
+two commands, and point `--dist-init-addr` at node 0, the only rank that serves the
 HTTP API. Replace `<beam-checkpoint-dir>` and `<drafter-checkpoint-dir>` with
 the local checkpoint paths, and replace `<node0-host>` with node 0's hostname
 or IP address.
 
 Without `--served-model-name`, the API model ID is the full checkpoint path.
 
-After startup completes on both nodes, query the readiness endpoint on node 0.
+After startup completes on both trays, query the readiness endpoint on node 0.
 Use the same `<node0-host>` value as in the launch command.
 
 ### NVIDIA execution behavior
