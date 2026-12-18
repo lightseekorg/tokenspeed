@@ -239,6 +239,44 @@ def test_gdp_decode_step_matches_reference(
     assert torch.equal(pool[untouched], pool_before[untouched])
 
 
+@pytest.mark.parametrize("with_node_states", [False, True])
+def test_gdp_replay_tree_verify_is_rejected(device: str, with_node_states: bool):
+    """A GDP draft tree without output_state_indices (a ReplaySSM tree verify)
+    is rejected up front instead of reaching a step kernel with no branch states."""
+    B, T, H, K, V, n = 2, 4, 5, 128, 64, 3
+    q, k, v, A_log, a, dt_bias, b = _make_gdp_decode_inputs(
+        device, B=B, T=T, H=H, K=K, V=V, n=n, seed=7
+    )
+    pool = torch.zeros(4, H, V, K, device=device, dtype=torch.float32)
+    # Step 2 branches from the root: rows are ancestor-or-self bitmasks.
+    tree = torch.tensor([[1, 3, 5, 13]] * B, device=device, dtype=torch.int64)
+    with pytest.raises(ValueError, match="num_householder > 1"):
+        gdn_decode_mtp(
+            q,
+            k,
+            v,
+            A_log=A_log,
+            a=a,
+            dt_bias=dt_bias,
+            b=b,
+            initial_state=pool,
+            initial_state_indices=torch.tensor(
+                [1, 2], device=device, dtype=torch.int32
+            ),
+            num_householder=n,
+            decay_lower_bound=None,
+            disable_state_update=True,
+            use_qk_l2norm=True,
+            intermediate_states_buffer=(
+                torch.zeros(B, T, H, V, K, device=device, dtype=torch.float32)
+                if with_node_states
+                else None
+            ),
+            tree_ancestors=tree,
+            pending_replay=None,
+        )
+
+
 @pytest.mark.parametrize("H", [5, 24, 40])
 @pytest.mark.parametrize("decay_lower_bound", [None, -20.0])
 @pytest.mark.parametrize("mode", ["output_only", "per_token_scatter", "separate_pool"])
