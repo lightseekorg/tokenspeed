@@ -189,7 +189,9 @@ Sonic captures a separate decode graph for batches containing unfiltered
 stochastic requests. It computes full target probabilities for the batch
 and gathers sharded logits and proposal rows when needed. Greedy and filtered
 requests in the same batch keep their fused results. Batches containing only
-greedy or filtered requests skip the full-vocabulary calculation.
+greedy or filtered requests skip the full-vocabulary calculation. With a
+vocabulary-sharded head, Sonic warms the full-vocabulary gather at startup
+even when CUDA graphs are disabled.
 
 Each chain step records its sampled target-vocabulary ID alongside the
 proposal distribution. After a remote prefill or snapshot restore, the

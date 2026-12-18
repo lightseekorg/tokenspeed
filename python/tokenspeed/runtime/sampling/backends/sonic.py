@@ -73,6 +73,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import math
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
@@ -467,6 +468,13 @@ class SonicSamplingBackend(SamplingBackend):
             cand = torch.zeros((self.max_bs, self.n_max), dtype=torch.int32)
             indptr = torch.empty((self.max_bs + 1,), dtype=torch.int64)
         table = self._warmup_draft_table(columns) if self.spec else None
+        # The head gather specializes on whether the row count is divisible
+        # by 16. One verify window below covers the first batch. Warm the
+        # other alignment, if reachable, before the candidate collectives
+        # separate the two uses of the head's shared gather buffer.
+        aligned_rows = math.lcm(self.n_max, 16)
+        if table is not None and self.n_max < aligned_rows <= logits.shape[0]:
+            shard.gather_full(logits[:16])
         for slots in (slot, shifted):
             for bs in range(1, self.max_bs + 1):
                 self._fused_singular(logits[:bs], slots[:bs], offsets, shard=shard)
@@ -499,21 +507,16 @@ class SonicSamplingBackend(SamplingBackend):
                             draft_probs=table,
                             query_start_loc=indptr[: bs + 1],
                         )
-        # Unfiltered verification applies penalties after gathering logits.
-        # Construction warms BF16. One local window covers the FP32 kernels
-        # without a collective or a full batch of vocabulary-sized rows.
-        if self.spec and logits.dtype == torch.float32 and not self._fp32_warm:
+        # Unfiltered verification gathers the head and any sharded proposal
+        # rows even when the local verifier has already warmed this dtype.
+        if table is not None:
             self._verify_whole_rows(
-                logits.new_zeros((self.n_max, self.vocab_size)),
+                logits[: self.n_max],
                 slot[:1],
                 offsets,
                 cand[:1],
-                (
-                    table
-                    if columns == self.vocab_size
-                    else self._warmup_draft_table(self.vocab_size)
-                ),
-                shard=None,
+                table,
+                shard=shard,
                 query_start_loc=None,
                 whole=slot[:1] == 0,
                 sampling_info=SamplingBatchInfo(),

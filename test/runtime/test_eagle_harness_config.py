@@ -49,6 +49,8 @@ from tokenspeed.runtime.utils.server_args import ServerArgs
 
 class TestEagleHarnessConfig:
     def _resolve_tree(self, algorithm, topk, steps, nodes, **overrides):
+        # Harness verification needs tree rejection even on platforms defaulting to greedy.
+        overrides.setdefault("sampling_backend", "triton")
         return ServerArgs(
             model="test/model",
             speculative_algorithm=algorithm,
