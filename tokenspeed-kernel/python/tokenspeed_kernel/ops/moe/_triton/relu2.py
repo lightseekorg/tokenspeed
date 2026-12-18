@@ -25,6 +25,7 @@ from __future__ import annotations
 import torch
 from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.ops.moe._triton.mxfp4 import _upcast_mxfp4_tile
+from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
 
@@ -44,6 +45,7 @@ def _route_projection(
     ROUTES_PER_INPUT: tl.constexpr,
     APPLY_RELU2: tl.constexpr,
     MXFP4: tl.constexpr,
+    DOT_SCALED: tl.constexpr,
     BLOCK_E: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
@@ -57,6 +59,8 @@ def _route_projection(
     Route r reads X[r // ROUTES_PER_INPUT]. The up projection shares each input
     row across top_k routes and applies squared ReLU after BF16 rounding.
     The down projection reads one activation row per route.
+    DOT_SCALED multiplies BF16 inputs by the packed MXFP4 tile directly; the
+    hardware upcast gives the same BF16 weights as _upcast_mxfp4_tile.
     """
     tile = tl.program_id(0).to(tl.int64)
     experts = tl.arange(0, BLOCK_E)
@@ -94,7 +98,15 @@ def _route_projection(
                     mask=(col < N)[:, None] & (group < K // 32)[None, :],
                     other=0,
                 )
-                weight = tl.trans(_upcast_mxfp4_tile(packed, scales).to(tl.bfloat16))
+                if DOT_SCALED:
+                    acc = tl.dot_scaled(
+                        x, None, "bf16", tl.trans(packed), scales, "e2m1", acc
+                    )
+                else:
+                    weight = tl.trans(
+                        _upcast_mxfp4_tile(packed, scales).to(tl.bfloat16)
+                    )
+                    acc = tl.dot(x, weight, acc)
             else:
                 weight = tl.load(
                     W
@@ -104,7 +116,7 @@ def _route_projection(
                     mask=(k < K)[:, None] & (col < N)[None, :],
                     other=0,
                 )
-            acc = tl.dot(x, weight, acc)
+                acc = tl.dot(x, weight, acc)
         if APPLY_RELU2:
             positive = tl.maximum(acc.to(tl.bfloat16).to(tl.float32), 0.0)
             acc = positive * positive
@@ -113,6 +125,20 @@ def _route_projection(
             acc,
             mask=row_mask[:, None] & (col < N)[None, :],
         )
+
+
+def _launch_config(routes: int, mxfp4: bool) -> tuple[int, int, int, dict]:
+    """BLOCK_M, BLOCK_N, BLOCK_K and launch options for ``routes`` total routes."""
+    if mxfp4 and current_platform().is_cdna4:
+        # Measured on MI355X for Ergo's EP8 shard (32 of 256 experts, H=8192,
+        # I=4096, top-8) with the scaled MFMA path.
+        options = {"DOT_SCALED": True, "num_warps": 4, "matrix_instr_nonkdim": 16}
+        if routes <= 1024:
+            return 16, 64, 256, options
+        if routes <= 8192:
+            return 32, 128, 256, options
+        return 128, 256, 128, options
+    return 16, 64, 64, {"DOT_SCALED": False}
 
 
 @register_kernel(
@@ -160,7 +186,7 @@ def triton_relu2_moe_routes(
     outputs = torch.zeros((routes, hidden), dtype=output_dtype, device=x.device)
     if routes == 0:
         return outputs
-    block_rows = 16
+    block_rows, block_n, block_k, options = _launch_config(routes, up_scale is not None)
     ids, sorted_routes = topk_ids.flatten().sort()
     experts = torch.arange(
         expert_start, expert_start + local_experts + 1, device=x.device, dtype=ids.dtype
@@ -176,7 +202,7 @@ def triton_relu2_moe_routes(
         (x, up, up_scale, activated, topk_ids.size(1), True),
         (activated, down, down_scale, outputs, 1, False),
     ):
-        _route_projection[(tile_bound, triton.cdiv(out.size(1), 64))](
+        _route_projection[(tile_bound, triton.cdiv(out.size(1), block_n))](
             inp,
             w,
             scale,
@@ -192,8 +218,9 @@ def triton_relu2_moe_routes(
             MXFP4=scale is not None,
             BLOCK_E=triton.next_power_of_2(local_experts),
             BLOCK_M=block_rows,
-            BLOCK_N=64,
-            BLOCK_K=64,
+            BLOCK_N=block_n,
+            BLOCK_K=block_k,
+            **options,
         )
     return outputs
 
