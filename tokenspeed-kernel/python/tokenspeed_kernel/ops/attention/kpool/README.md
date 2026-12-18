@@ -15,6 +15,10 @@ The GLM-5.3-Flash specialization has fixed geometry:
 
 ## Prefill selection
 
+DeepGEMM scores one row per completed pool, so the DSA selector's
+request-relative offsets are the pool IDs. The expansion returns global
+FlatKV slots that prefill attention and subsequent MTP steps can reuse.
+
 The hybrid Gluon implementation keeps one orchestration path across AMD
 architectures. The architecture backend supplies two stages: scoring through
 either the request page table or the precomputed physical-slot plan, and the

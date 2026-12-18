@@ -69,7 +69,7 @@ public:
                 sink_span_tokens_ = std::max(sink_span_tokens_, static_cast<std::int64_t>(sink_blocks) *
                                                                     store_.Geometry()[i].BlockGranularity());
             }
-            if (!store_.GroupIsReplayable(i) && !store_.GroupIsState(i) &&
+            if (!store_.GroupIsReplayable(static_cast<std::int32_t>(i)) && !store_.GroupIsState(i) &&
                 !store_.Groups()[i].Matcher().IsPrefixClosed()) {
                 lookback_tokens_ = std::max(
                     lookback_tokens_, static_cast<std::int64_t>(store_.Groups()[i].Matcher().BoundaryLookbackBlocks()) *

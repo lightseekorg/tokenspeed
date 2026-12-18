@@ -1,0 +1,8 @@
+FlashInfer selective MQA prefill and Prims-TS kernels
+Copyright 2026 FlashInfer team. Licensed under Apache-2.0.
+Source https://github.com/flashinfer-ai/flashinfer/tree/2a3fd555c377f25c1050ff5a2e892710546d0858
+Paths flashinfer/experimental/attn_scores and flashinfer/prims_ts
+
+TokenSpeed modifications cover local imports, cache identity, Kimi sampling,
+MXFP4 Prims-TS filters, reusable candidate storage and prefill launch binding.
+Unmodified common kernel helpers come from the pinned FlashInfer wheel.

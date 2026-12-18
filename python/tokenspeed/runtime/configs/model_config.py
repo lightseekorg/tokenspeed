@@ -178,6 +178,37 @@ def configure_deepseek_v41_attention(model_config, server_args: ServerArgs) -> N
     model_config.scaling = hf.head_dim**-0.5
 
 
+def _validate_prefill_throwaway(
+    config: PretrainedConfig, text: PretrainedConfig, args: ServerArgs
+) -> None:
+    from tokenspeed_kernel.ops.attention.dsa import supports_prefill_throwaway
+
+    flag = "--enable-prefill-throwaway"
+    if (
+        resolve_architecture(config) != "KimiK31ForConditionalGeneration"
+        or config.model_type != "kimi_k31"
+        or (text.num_hidden_layers, text.hidden_size, text.num_attention_heads)
+        != (93, 7168, 96)
+        or not text.dsa_layer_ids
+        or (text.index_n_heads, text.index_head_dim, text.index_topk) != (32, 128, 2048)
+    ):
+        raise ValueError(f"{flag} requires a Kimi-K3.1-Pro checkpoint")
+    if not supports_prefill_throwaway(current_platform()):
+        raise ValueError(f"{flag} requires NVIDIA SM100 or SM103")
+    if args.disaggregation_mode == "decode":
+        raise ValueError(f"{flag} cannot be set on a decode-only worker")
+    if args.dsa_slot_order != "selection":
+        raise ValueError(f"{flag} requires --dsa-slot-order selection")
+    if args.numerics in BITWISE_ENVELOPES:
+        raise ValueError(f"{flag} does not support bitwise numerics")
+    if args.dsa_index_k_format not in (None, "fp8_scaled", "mxfp4"):
+        raise ValueError(f"{flag} requires --dsa-index-k-format fp8_scaled or mxfp4")
+    fmt = args.dsa_index_k_format or "fp8_scaled"
+    logits = "bfloat16" if fmt == "mxfp4" else "float32"
+    if args.indexer_logits_dtype != logits:
+        raise ValueError(f"{flag} with {fmt} requires --indexer-logits-dtype {logits}")
+
+
 def configure_kimi_k31_attention(model_config, server_args: ServerArgs) -> None:
     """Kimi-K3.1: DSA geometry with the indexer's keys stored as FP8 with scales.
 
@@ -1064,6 +1095,14 @@ class ModelConfig:
             self.hf_config,
             self.hf_text_config,
         )
+        if (
+            not is_draft_worker
+            and server_args is not None
+            and server_args.enable_prefill_throwaway
+        ):
+            _validate_prefill_throwaway(
+                self.hf_config, self.hf_text_config, server_args
+            )
         # A profile's own hook answers for the flags it reads, and the target
         # answers for the launch its drafts share.
         if (

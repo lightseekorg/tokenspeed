@@ -62,9 +62,8 @@ std::int32_t HostCleanReserveTargetParents(const CacheStore& store, const BlockP
     for (const auto& group : store.Groups()) {
         max_packing = std::max(max_packing, host_pool.Packing(group.Id()));
     }
-    const std::int64_t by_credits =
-        (static_cast<std::int64_t>(config.max_write_host_blocks) + max_packing - 1) / max_packing;
-    return static_cast<std::int32_t>(std::min<std::int64_t>(host_pool.NumLcmBlocks(), by_credits));
+    const std::int32_t by_credits = CeilDiv(config.max_write_host_blocks, max_packing);
+    return std::min(host_pool.NumLcmBlocks(), by_credits);
 }
 
 bool MetadataIsCleanable(const PrefixCacheIndex::CachedBlockMetadata& metadata) {
@@ -766,7 +765,7 @@ void DiskTransferManager::StartCleaning() {
             const std::int32_t sink_blocks = store.Groups()[g].Allocator().KeptHeadBlocks();
             if (sink_blocks > 0) {
                 const std::int64_t per_page = store.BlocksPerBoundary(static_cast<std::int32_t>(g));
-                const std::int64_t pages = (static_cast<std::int64_t>(sink_blocks) + per_page - 1) / per_page;
+                const std::int64_t pages = CeilDiv(static_cast<std::int64_t>(sink_blocks), per_page);
                 max_sink_pages = std::max(max_sink_pages, pages);
             }
         }
@@ -961,8 +960,7 @@ void DiskTransferManager::StartCleaning() {
                         if (sink.first < sink.past_end) {
                             const std::int32_t sink_full_end = std::min(sink.past_end, full / grain);
                             if (sink.first < sink_full_end) {
-                                max_sink_page_end =
-                                    std::max(max_sink_page_end, (sink_full_end + per_page - 1) / per_page);
+                                max_sink_page_end = std::max(max_sink_page_end, CeilDiv(sink_full_end, per_page));
                             }
                         }
                     }

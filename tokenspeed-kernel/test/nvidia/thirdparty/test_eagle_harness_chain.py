@@ -23,12 +23,15 @@ captured by torch and instantiated for device launch run the depths the go
 flags select and then the finalize the sampled flag selects, and the
 launching stream orders its later work after the whole chain."""
 
+import gc
+
 import pytest
 import torch
 from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.thirdparty.cuda.eagle_harness_chain import (
     eagle_harness_chain_destroy,
     eagle_harness_chain_instantiate,
+    eagle_harness_chain_load,
     eagle_harness_chain_next,
 )
 
@@ -56,6 +59,9 @@ def test_chain_follows_the_go_flags_to_the_selected_finalize() -> None:
 
     stream = torch.cuda.Stream()
     graphs = []
+    eagle_harness_chain_load()
+    # CUDA cleanup from earlier tests can invalidate an active capture.
+    gc.collect()
     with torch.cuda.stream(stream):
         for depth in range(1, _LAST_DEPTH + 1):
             # Depth 1 is an ordinary graph; the rest launch on the device.

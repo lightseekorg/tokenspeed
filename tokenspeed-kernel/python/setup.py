@@ -1185,6 +1185,13 @@ setup(
         # Optional JIT adapters: fused AllGather quantization, the
         # stand-alone block-scaled batched GEMM, and the routed MXFP4 SiTU
         # MoE's stand-alone trtllm-gen FC1 (with its FC2 config queries).
+        "tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor": [
+            "LICENSE",
+            "NOTICE",
+        ],
+        "tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.prims_ts": [
+            "prims_ts_attn_score_configs.json",
+        ],
         "tokenspeed_kernel.thirdparty.flashinfer": [
             "allgather_quant.cu",
             "sm90_moe.patch",

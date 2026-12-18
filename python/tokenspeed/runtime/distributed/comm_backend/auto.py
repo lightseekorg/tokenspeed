@@ -39,6 +39,7 @@ from tokenspeed.runtime.distributed.comm_backend.base import (
     CommWork,
     Group,
     PeerScores,
+    ScoreGather,
 )
 from tokenspeed.runtime.distributed.comm_backend.iris import (
     IrisBackend,
@@ -355,21 +356,50 @@ class AutoBackend(CommBackend):
 
     # ---- Token-aware ops ----
 
+    def _direct_token_rsag_state(self, tensor: torch.Tensor, group: Group, rows: int):
+        if (
+            current_platform().is_nvidia
+            and tensor.dtype == torch.bfloat16
+            and tensor.size(-1) % 8 == 0
+            and self.route(Collective.TOKEN_REDUCE_SCATTER, tensor, group)
+            is Route.MULTIMEM
+        ):
+            return self._rsag.token_state(group, tensor.size(-1), rows)
+        return None
+
+    def acquire_token_reduce_scatter_input(
+        self, like: torch.Tensor, group: Group
+    ) -> torch.Tensor | None:
+        state = self._direct_token_rsag_state(like, group, like.size(0))
+        return state.comm_buff[: like.size(0)] if state is not None else None
+
+    def token_add3_all_gather(
+        self,
+        tensor: torch.Tensor,
+        group: Group,
+        scattered_num_tokens: list[int],
+        addends: tuple[torch.Tensor, torch.Tensor],
+    ) -> torch.Tensor:
+        state = self._direct_token_rsag_state(tensor, group, sum(scattered_num_tokens))
+        if state is None:
+            return super().token_add3_all_gather(
+                tensor, group, scattered_num_tokens, addends
+            )
+        from tokenspeed_kernel.ops.communication.triton import nvidia_rsag_all_gather
+
+        return nvidia_rsag_all_gather(
+            state, tensor, token_list_in_group=scattered_num_tokens, addends=addends
+        )
+
     def token_all_gather(
         self,
         tensor: torch.Tensor,
         group: Group,
         scattered_num_tokens: list[int],
-        *,
-        safe: bool = True,
     ) -> torch.Tensor:
         if self.route(Collective.TOKEN_ALL_GATHER, tensor, group) is Route.MULTIMEM:
-            return self._rsag.token_all_gather(
-                tensor, group, scattered_num_tokens, safe=safe
-            )
-        return self._nccl.token_all_gather(
-            tensor, group, scattered_num_tokens, safe=safe
-        )
+            return self._rsag.token_all_gather(tensor, group, scattered_num_tokens)
+        return self._nccl.token_all_gather(tensor, group, scattered_num_tokens)
 
     def token_reduce_scatter(
         self,
@@ -957,6 +987,42 @@ class AutoBackend(CommBackend):
         cute_dsl_ll_all_gather_floats(state, _aligned(input), target)
         if target is not output:
             output.copy_(target)
+
+    def prepare_score_gather(
+        self,
+        shape: tuple[int, int],
+        dtype: torch.dtype,
+        like: torch.Tensor,
+        group: Group,
+        query: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, ScoreGather]:
+        state = self._small_exchanges.get(group)
+        rows, width = shape
+        score_bytes = rows * width * dtype.itemsize
+        if (
+            state is None
+            or query is None
+            or query.shape[1] % 16
+            or score_bytes % 16
+            or not state.serves(score_bytes + query.nbytes, floats=True)
+        ):
+            return super().prepare_score_gather(shape, dtype, like, group, query)
+
+        from tokenspeed_kernel.ops.communication.cute_dsl import (
+            cute_dsl_ll_all_gather_with_query,
+        )
+
+        local = like.new_empty(shape, dtype=dtype)
+
+        def gather():
+            scores = local.new_empty((len(group), *shape))
+            heads = query.new_empty((rows, len(group), query.shape[1]))
+            cute_dsl_ll_all_gather_with_query(
+                state, local, _aligned(query), scores, heads
+            )
+            return scores, heads.transpose(0, 1)
+
+        return local, gather
 
     def _small_exchange(
         self, output: torch.Tensor, input: torch.Tensor, group: Group, gather: bool
