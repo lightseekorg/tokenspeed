@@ -1059,9 +1059,11 @@ generated Slurm commands and scripts.
 reaches a terminal state. `--report-dir PATH` then collects a `manifest.json`,
 Markdown summary, per-job logs, and available `result.json` files under
 `PATH`. The command succeeds only when every job reaches `COMPLETED` and every
-required packed task has a passing result. Completed allocations allow up to
-60 seconds for required task result files to become readable. SIGINT or
-SIGTERM while waiting calls `scancel` for the jobs submitted by that command.
+required packed task has a passing result. Completed and failed allocations
+allow up to 60 seconds for packed task result files, optional ones included, to
+become readable, so a failed task does not make its siblings look failed.
+SIGINT or SIGTERM while waiting calls `scancel` for the jobs submitted by that
+command.
 
 Packed tasks show their own results rather than the allocation's combined exit
 status. A task is complete once both its result and exit code are recorded;
@@ -1070,8 +1072,12 @@ include a bounded error excerpt in the summary and an Actions annotation
 (a warning for optional tasks). Excerpts prefer failed test names and explicit
 errors, including evaluation scores that do not meet their thresholds, over
 ordinary log output. If an allocation ends before a task records its
-result, the report identifies the allocation state and missing result. The
-packed-job summary links to the full artifact and lists each task's log filename.
+result, the report identifies the allocation state and missing result, after
+any explicit error found in the task's log. Each task's container step is named
+`tokenspeed-slot-<slot>`, so the report also adds that step's state and exit
+code from Slurm accounting, or notes that Slurm recorded no step for the task.
+The packed-job summary links to the full artifact and lists each task's log
+filename.
 
 The manual `Slurm Dispatch` GitHub workflow runs on the organization runner
 with the `slurm-dispatch` label. That runner belongs on the Slurm coordinator

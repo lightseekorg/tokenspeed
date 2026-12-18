@@ -589,7 +589,7 @@ nvidia_smi="$(command -v nvidia-smi 2>/dev/null || true)"
             timeout = 90 if task.name.startswith("ut-tokenspeed-kernel") else 60
             packed_resources = f"""
 srun_args+=(--exclusive --exact --cpus-per-task="$pack_cpus_per_task"
-  --mem="$pack_mem_per_task" --time={timeout})
+  --mem="$pack_mem_per_task" --time={timeout} --job-name={pack_step_name(slot)})
 export MAX_JOBS="$pack_cpus_per_task"
 export CMAKE_BUILD_PARALLEL_LEVEL="$pack_cpus_per_task"
 export CARGO_BUILD_JOBS="$pack_cpus_per_task"
@@ -920,11 +920,58 @@ def slurm_states(job_ids: list[str]) -> dict[str, dict[str, str]]:
         fields = line.split("|")
         if len(fields) >= 4 and fields[0] in job_ids:
             states[fields[0]] = {
-                "state": fields[1].split("+", 1)[0],
+                # Parseable output names who cancelled a job, e.g.
+                # "CANCELLED by 4009", and never truncates it with "+".
+                "state": fields[1].split(" ", 1)[0],
                 "elapsed": fields[2],
                 "exit_code": fields[3],
             }
     return states
+
+
+def pack_step_name(slot: int) -> str:
+    """Return the Slurm step name of a packed task's container step."""
+    return f"tokenspeed-slot-{slot}"
+
+
+def pack_step_states(job_ids: list[str]) -> dict[str, dict[int, dict[str, str]]]:
+    """Return the accounted container step of each packed slot, by job and slot.
+
+    A job has an entry only when accounting holds a record of it; a job it has
+    not recorded yet is absent, since its steps are unknown. Within a recorded
+    job, a slot is absent when Slurm recorded no step for it, for example
+    because its script failed before `srun`.
+    """
+    result = subprocess.run(
+        [
+            "sacct",
+            "-n",
+            "-P",
+            "-j",
+            ",".join(job_ids),
+            "--format=JobIDRaw,JobName,State,ExitCode",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    requested = set(job_ids)
+    steps: dict[str, dict[int, dict[str, str]]] = {}
+    for line in result.stdout.splitlines():
+        fields = line.split("|")
+        if len(fields) < 4:
+            continue
+        job_id = fields[0].split(".", 1)[0]
+        if job_id not in requested:
+            continue
+        job_steps = steps.setdefault(job_id, {})
+        match = re.fullmatch(r"tokenspeed-slot-([0-9]+)", fields[1])
+        if match:
+            job_steps[int(match.group(1))] = {
+                "state": fields[2].split(" ", 1)[0],
+                "exit_code": fields[3],
+            }
+    return steps
 
 
 def scontrol_states(job_ids: list[str]) -> dict[str, dict[str, str]]:
@@ -1001,19 +1048,34 @@ def read_task_result(directory: Path) -> tuple[dict, str] | None:
 
 
 def task_state(
-    submission: Submission, state: dict[str, str], run_root: Path
+    submission: Submission,
+    state: dict[str, str],
+    run_root: Path,
+    step: dict[str, str] | None,
 ) -> dict[str, str]:
+    """Return a task's own state.
+
+    `step` is the packed task's accounted Slurm step: None when step accounting
+    was not read, and empty when Slurm recorded no step for the task.
+    """
     if submission.slot is None:
         return state
     task_result = read_task_result(run_root / submission.job_id / str(submission.slot))
     if task_result is None:
         if state["state"] not in TERMINAL_STATES:
             return state
+        reason = f"Allocation {state['state']}; task result or exit code missing"
+        exit_code = ""
+        if step == {}:
+            reason += "; Slurm recorded no step for this task"
+        elif step is not None:
+            reason += f"; its Slurm step ended {step['state']}"
+            exit_code = step["exit_code"]
         return {
             **state,
             "state": "FAILED" if state["state"] == "COMPLETED" else state["state"],
-            "exit_code": "",
-            "reason": f"Allocation {state['state']}; task result or exit code missing",
+            "exit_code": exit_code,
+            "reason": reason,
         }
     result, exit_code = task_result
     # A sibling's failure must not overwrite this task's own result. The exit
@@ -1040,7 +1102,7 @@ def print_progress(
             "elapsed": "",
             "reason": "",
         }
-        state = task_state(submission, state, run_root)
+        state = task_state(submission, state, run_root, None)
         status = {
             "COMPLETED": "PASS",
             "FAILED": "FAIL",
@@ -1099,9 +1161,10 @@ def table_cell(value: object, limit: int = 120) -> str:
     return line.replace("\\", "\\\\").replace("|", "\\|")
 
 
-def failure_excerpt(log: Path) -> str:
+def failure_excerpt(log: Path) -> tuple[str, bool]:
+    """Return a bounded log excerpt and whether it names an explicit error."""
     if not log.exists():
-        return "No task log was produced."
+        return "No task log was produced.", False
     # Keep memory and output bounded even when compilation logs are large.
     tail: deque[str] = deque(maxlen=40)
     failures: list[str] = []
@@ -1117,7 +1180,9 @@ def failure_excerpt(log: Path) -> str:
                 errors
             ) < 20:
                 errors.append(line)
-    return "\n".join(dict.fromkeys(failures + errors) if failures or errors else tail)
+    if failures or errors:
+        return "\n".join(dict.fromkeys(failures + errors)), True
+    return "\n".join(tail), False
 
 
 def detail_block(artifact_id: str, task_name: str, detail: str) -> list[str]:
@@ -1150,8 +1215,13 @@ def write_report(
     run_root: Path,
     report_dir: Path,
     source_pr: str | None = None,
+    step_states: dict[str, dict[int, dict[str, str]]] | None = None,
 ) -> bool:
-    """Write task results and return whether every required task passed."""
+    """Write task results and return whether every required task passed.
+
+    `step_states` holds `pack_step_states` for jobs with a missing task
+    result; None means step accounting was not read.
+    """
     report_dir.mkdir(parents=True, exist_ok=True)
     rows = []
     summary = [
@@ -1178,14 +1248,22 @@ def write_report(
             result_dir /= str(submission.slot)
             artifact_id += f"-{submission.slot}"
         result_path = result_dir / "result.json"
-        state = task_state(submission, state, run_root)
+        job_steps = (step_states or {}).get(submission.job_id)
+        step = (
+            None
+            if job_steps is None or submission.slot is None
+            else job_steps.get(submission.slot, {})
+        )
+        state = task_state(submission, state, run_root, step)
         detail = result_detail(result_path)
         failed = state["state"] in TERMINAL_STATES and state["state"] != "COMPLETED"
         if failed:
-            excerpt = failure_excerpt(submission.log)
-            detail = "\n".join(
-                part for part in (state.get("reason", ""), excerpt, detail) if part
-            )
+            reason = state.get("reason", "")
+            excerpt, has_error = failure_excerpt(submission.log)
+            # The annotation and table show only the first line, so an explicit
+            # error comes before the reason, and the reason before plain output.
+            parts = (excerpt, reason) if has_error else (reason, excerpt)
+            detail = "\n".join(part for part in (*parts, detail) if part)
             if os.environ.get("GITHUB_ACTIONS") == "true":
                 message = (
                     f"{submission.task.name}: {state['state']} "
@@ -1293,19 +1371,43 @@ def wait_all(
                 break
             time.sleep(2)
         # Shared result files may become visible after accounting is terminal.
+        # COMPLETED and FAILED mean the pack script exited by itself, so it
+        # normally recorded every slot. An interrupted one may never have.
         pending = [
             run_root / submission.job_id / str(submission.slot)
             for submission in submissions
             if submission.slot is not None
-            and not submission.optional
-            and states.get(submission.job_id, {}).get("state") == "COMPLETED"
+            and states.get(submission.job_id, {}).get("state")
+            in {"COMPLETED", "FAILED"}
         ]
         for attempt in range(31):
             pending = [path for path in pending if read_task_result(path) is None]
             if not pending or attempt == 30:
                 break
             time.sleep(2)
-        report_ok = write_report(submissions, states, run_root, report_dir, source_pr)
+        # Slurm's step record says whether a task without a result failed,
+        # was killed or never started.
+        missing_jobs = list(
+            dict.fromkeys(
+                submission.job_id
+                for submission in submissions
+                if submission.slot is not None
+                and states.get(submission.job_id, {}).get("state") in TERMINAL_STATES
+                and read_task_result(
+                    run_root / submission.job_id / str(submission.slot)
+                )
+                is None
+            )
+        )
+        step_states = pack_step_states(missing_jobs) if missing_jobs else None
+        report_ok = write_report(
+            submissions,
+            states,
+            run_root,
+            report_dir,
+            source_pr,
+            step_states=step_states,
+        )
         return (
             report_ok
             and all(item.get("state") == "COMPLETED" for item in states.values())
