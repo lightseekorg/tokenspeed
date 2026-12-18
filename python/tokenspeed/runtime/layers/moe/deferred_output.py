@@ -25,6 +25,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import torch
+from tokenspeed_kernel.ops.activation.deferred_moe import DeferredMoEOutput
 from tokenspeed_kernel.ops.activation.triton import moe_finalize_gate_add
 
 
@@ -52,12 +53,14 @@ class DeferredSharedGateMoEOutput:
     def finalize(self) -> torch.Tensor:
         """The ``[tokens, hidden]`` BF16 block output."""
         return moe_finalize_gate_add(
-            self.route_outputs,
-            self.route_rows,
-            self.route_weights,
-            self.moe_input,
-            self.shared_gate_weight,
-            self.shared_output,
+            DeferredMoEOutput(
+                route_outputs=self.route_outputs,
+                route_rows=self.route_rows,
+                route_weights=self.route_weights,
+                moe_input=self.moe_input,
+                shared_gate_weight=self.shared_gate_weight,
+                shared_output=self.shared_output,
+            )
         )
 
 

@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING, NamedTuple
 
 import torch
 import torch.nn.functional as F
+from tokenspeed_kernel.ops.activation.deferred_moe import DeferredMoEOutput
 from tokenspeed_kernel.ops.layernorm import (
     gated_residual_combine_norm,
     grouped_gemma_rmsnorm,
@@ -39,8 +40,10 @@ from tokenspeed_kernel.ops.residual import (
     gated_residual_prefill_packed_rows,
     pad_gated_residual_projection_weight,
     prepare_gated_residual_up_weight,
-    set_gated_residual_workspace_region,
     try_gated_residual_prefill,
+)
+from tokenspeed_kernel.ops.residual.workspace import (
+    set_gated_residual_workspace_region,
 )
 from torch import nn
 
@@ -429,12 +432,14 @@ class GatedResidualSimple(nn.Module):
         hyper_input, _, inject_logits = residuals
         if isinstance(block_output, DeferredSharedGateMoEOutput):
             return gated_residual_finalize_combine_norm(
-                block_output.route_outputs,
-                block_output.route_rows,
-                block_output.route_weights,
-                block_output.moe_input,
-                block_output.shared_gate_weight,
-                block_output.shared_output,
+                DeferredMoEOutput(
+                    route_outputs=block_output.route_outputs,
+                    route_rows=block_output.route_rows,
+                    route_weights=block_output.route_weights,
+                    moe_input=block_output.moe_input,
+                    shared_gate_weight=block_output.shared_gate_weight,
+                    shared_output=block_output.shared_output,
+                ),
                 hyper_input,
                 inject_logits,
                 self.hc_norm.weight,
