@@ -637,7 +637,7 @@ class PixtralVisionTransformer(nn.Module):
             bias=False,
         )
         self.ln_pre = RMSNorm(hidden_size, eps=norm_eps)
-        self.rotary_emb = PixtralRotaryEmbedding2D(
+        self.rotary_pos_emb = PixtralRotaryEmbedding2D(
             head_dim=self.head_dim,
             max_patches_per_side=self.max_patches_per_side,
             rope_theta=rope_theta,
@@ -924,7 +924,7 @@ class PixtralEncoderCudaGraphAdapter:
         )
 
         if batch.grid_sizes:
-            freqs_cis = self.vision_path.vision_encoder.rotary_emb(batch.grid_sizes)
+            freqs_cis = self.vision_path.vision_encoder.rotary_pos_emb(batch.grid_sizes)
             merge_indices = (
                 make_merge_indices(batch.grid_sizes, m, device=self.device)
                 if m > 1
@@ -1141,7 +1141,7 @@ class PixtralVisionPath(nn.Module):
         cu_seqlens = host_to_device(
             [0, *accumulate(patch_lengths)], dtype=torch.int32, device=patches.device
         )
-        freqs_cis = self.vision_encoder.rotary_emb(grid_sizes)
+        freqs_cis = self.vision_encoder.rotary_pos_emb(grid_sizes)
         merge_indices = (
             make_merge_indices(
                 grid_sizes, self.spatial_merge_size, device=patches.device

@@ -391,8 +391,8 @@ def test_pixtral_random_weights_matches_reference(
     )
     loaded = module.load_weights(weights.items())
     assert loaded == set(dict(module.named_parameters()).keys())
-    assert module.vision_encoder.rotary_emb.freqs_cis.dtype == torch.complex64
-    assert module.vision_encoder.rotary_emb.freqs_cis.device.type == "cuda"
+    assert module.vision_encoder.rotary_pos_emb.freqs_cis.dtype == torch.complex64
+    assert module.vision_encoder.rotary_pos_emb.freqs_cis.device.type == "cuda"
 
     ref = _PlainPyTorchPixtralReference(
         weights=weights,
@@ -925,10 +925,10 @@ def test_pixtral_rope_dtype_preservation_and_no_lazy_gpu_alloc() -> None:
         device=device,
         dtype=torch.bfloat16,
     )
-    rope_ptr_before = module.vision_encoder.rotary_emb.freqs_cis.data_ptr()
+    rope_ptr_before = module.vision_encoder.rotary_pos_emb.freqs_cis.data_ptr()
     module.to(dtype=torch.bfloat16)
-    assert module.vision_encoder.rotary_emb.freqs_cis.dtype == torch.complex64
-    assert module.vision_encoder.rotary_emb.freqs_cis.data_ptr() == rope_ptr_before
+    assert module.vision_encoder.rotary_pos_emb.freqs_cis.dtype == torch.complex64
+    assert module.vision_encoder.rotary_pos_emb.freqs_cis.data_ptr() == rope_ptr_before
 
     # Run two forwards and ensure no persistent GPU allocation grows on the module.
     img = torch.randn((3, 56, 56), device=device, dtype=torch.bfloat16)
@@ -1208,8 +1208,8 @@ def _check_pixtral_memory_saver_release_resume() -> None:
         module.load_weights(weights.items())
         del weights
 
-    rope_ptr = module.vision_encoder.rotary_emb.freqs_cis.data_ptr()
-    rope_ref = module.vision_encoder.rotary_emb.freqs_cis.cpu().clone()
+    rope_ptr = module.vision_encoder.rotary_pos_emb.freqs_cis.data_ptr()
+    rope_ref = module.vision_encoder.rotary_pos_emb.freqs_cis.cpu().clone()
     conv_ptr = module.vision_encoder.patch_conv.weight.data_ptr()
     img_cpu = torch.randn((3, 112, 84), dtype=dtype)
 
@@ -1230,10 +1230,10 @@ def _check_pixtral_memory_saver_release_resume() -> None:
             assert _ordinary_cuda_bytes() == 0, _ordinary_cuda_bytes()
         finally:
             saver.resume()
-        assert module.vision_encoder.rotary_emb.freqs_cis.data_ptr() == rope_ptr
+        assert module.vision_encoder.rotary_pos_emb.freqs_cis.data_ptr() == rope_ptr
         assert module.vision_encoder.patch_conv.weight.data_ptr() == conv_ptr
         torch.testing.assert_close(
-            module.vision_encoder.rotary_emb.freqs_cis.cpu(),
+            module.vision_encoder.rotary_pos_emb.freqs_cis.cpu(),
             rope_ref,
             rtol=0.0,
             atol=0.0,
