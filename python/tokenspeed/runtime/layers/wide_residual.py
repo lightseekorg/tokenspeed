@@ -83,7 +83,7 @@ def _fused_norm_params(norm: RMSNorm) -> tuple[torch.Tensor, float]:
     norm with a selected kernel or a ``weight + weight_offset`` multiplier
     (``GemmaRMSNorm``) instead of silently replacing its math.
     """
-    offset = getattr(norm, "weight_offset", 0.0)
+    offset = norm.weight_offset
     if offset != 0.0:
         raise ValueError(
             f"{type(norm).__name__} scales by weight + {offset}; a fused "
