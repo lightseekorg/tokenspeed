@@ -906,7 +906,13 @@ CacheCoordinator::PrefixExport CacheCoordinator::ExportPrefix(PrefixProbe&& prob
                 bool found = false;
                 for (std::size_t j = 0; j < blocks->size(); ++j) {
                     if ((*blocks)[j]) {
-                        out.blocks.push_back(ExportedBlock{.key = key_for(i, tier, j),
+                        const CacheKey& expected_key = key_for(i, tier, j);
+#ifndef NDEBUG
+                        const BlockPool& pool = tier == CacheTier::kDevice ? store_.DevicePool() : *store_.HostPool();
+                        _assert(store_.Groups()[i].Index().KeyOf(pool, (*blocks)[j]) == expected_key,
+                                "ExportPrefix State key_for does not match live PrefixCacheIndex");
+#endif
+                        out.blocks.push_back(ExportedBlock{.key = expected_key,
                                                            .slot = kPeerStateSlot,
                                                            .tier = tier,
                                                            .block = std::move((*blocks)[j])});
@@ -921,7 +927,13 @@ CacheCoordinator::PrefixExport CacheCoordinator::ExportPrefix(PrefixProbe&& prob
         const auto export_tier = [&](std::vector<CacheBlockRef>& blocks, CacheTier tier, std::int32_t first_slot) {
             for (std::size_t j = 0; j < blocks.size(); ++j) {
                 if (blocks[j]) {
-                    out.blocks.push_back(ExportedBlock{.key = key_for(i, tier, j),
+                    const CacheKey& expected_key = key_for(i, tier, j);
+#ifndef NDEBUG
+                    const BlockPool& pool = tier == CacheTier::kDevice ? store_.DevicePool() : *store_.HostPool();
+                    _assert(store_.Groups()[i].Index().KeyOf(pool, blocks[j]) == expected_key,
+                            "ExportPrefix key_for does not match live PrefixCacheIndex");
+#endif
+                    out.blocks.push_back(ExportedBlock{.key = expected_key,
                                                        .slot = first_slot + static_cast<std::int32_t>(j),
                                                        .tier = tier,
                                                        .block = std::move(blocks[j])});

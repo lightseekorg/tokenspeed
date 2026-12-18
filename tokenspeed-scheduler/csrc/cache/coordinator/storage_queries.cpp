@@ -71,20 +71,8 @@ StorageQuery StorageQueries::SharedPrefixKeys(const PromptPrefix& prompt, std::s
         return result;
     PreparedPrefixKeys prepared = prompt.prepared_keys;
     const auto full_pages = static_cast<std::size_t>(full_tokens / store_.PrefixGranularity());
-    if (prepared != nullptr) {
-        bool covers = prepared->size() == store_.Groups().size();
-        if (covers) {
-            for (const auto i : store_.MatchOrder()) {
-                const auto bpb = static_cast<std::size_t>(store_.BlocksPerBoundary(static_cast<std::int32_t>(i)));
-                if ((*prepared)[i].size() / bpb < full_pages) {
-                    covers = false;
-                    break;
-                }
-            }
-        }
-        if (!covers) {
-            prepared.reset();
-        }
+    if (prepared != nullptr && !prober_.PreparedKeysCover(prepared, full_pages)) {
+        prepared.reset();
     }
     // When prepared_keys is absent or does not cover full_pages, parse each
     // page's ContentHash once instead of once per group.

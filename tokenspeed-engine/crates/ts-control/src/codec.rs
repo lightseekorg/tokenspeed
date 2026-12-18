@@ -48,60 +48,27 @@ impl ByteSink for Vec<u8> {
     }
 }
 
-/// Zero-heap-allocation buffered SHA-256 sink so digest computation shares the
-/// exact same canonical serialization code as [`Writer`].
-pub(crate) struct Sha256Sink {
-    hasher: Sha256,
-    buf: [u8; 4096],
-    len: usize,
-}
-
-impl Default for Sha256Sink {
-    fn default() -> Self {
-        Self {
-            hasher: Sha256::new(),
-            buf: [0u8; 4096],
-            len: 0,
-        }
-    }
-}
+/// Zero-heap-allocation streaming SHA-256 sink so digest computation shares the
+/// exact same canonical serialization code as [`Writer`]. Delegates buffering
+/// directly to `sha2::Sha256`'s internal 64-byte block buffer.
+#[derive(Default)]
+pub(crate) struct Sha256Sink(Sha256);
 
 impl Sha256Sink {
-    fn flush(&mut self) {
-        if self.len > 0 {
-            self.hasher.update(&self.buf[..self.len]);
-            self.len = 0;
-        }
-    }
-
-    fn finish(mut self) -> [u8; 32] {
-        self.flush();
-        self.hasher.finalize().into()
+    fn finish(self) -> [u8; 32] {
+        self.0.finalize().into()
     }
 }
 
 impl ByteSink for Sha256Sink {
+    #[inline]
     fn push_byte(&mut self, byte: u8) {
-        if self.len == self.buf.len() {
-            self.flush();
-        }
-        self.buf[self.len] = byte;
-        self.len += 1;
+        self.0.update([byte]);
     }
 
+    #[inline]
     fn push_bytes(&mut self, bytes: &[u8]) {
-        if bytes.len() <= self.buf.len() - self.len {
-            self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
-            self.len += bytes.len();
-            return;
-        }
-        self.flush();
-        if bytes.len() >= self.buf.len() {
-            self.hasher.update(bytes);
-        } else {
-            self.buf[..bytes.len()].copy_from_slice(bytes);
-            self.len = bytes.len();
-        }
+        self.0.update(bytes);
     }
 }
 
@@ -178,7 +145,15 @@ impl<S: ByteSink> SinkWriter<S> {
     pub(crate) fn i32s(&mut self, values: &[i32]) {
         self.count(values.len());
         self.0.reserve_bytes(values.len().saturating_mul(4));
-        for value in values {
+        let mut chunks = values.chunks_exact(16);
+        let mut block = [0u8; 64];
+        for chunk in &mut chunks {
+            for (slot, &value) in block.chunks_exact_mut(4).zip(chunk) {
+                slot.copy_from_slice(&value.to_le_bytes());
+            }
+            self.0.push_bytes(&block);
+        }
+        for &value in chunks.remainder() {
             self.0.push_bytes(&value.to_le_bytes());
         }
     }

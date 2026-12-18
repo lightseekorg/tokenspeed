@@ -125,6 +125,7 @@ public:
     ResolvedListing ListResolvedPages(const PrefixProbe& probe) const;
 
     // The probing steps the L3 storage queries build on (StorageQueries).
+    bool PreparedKeysCover(const PreparedPrefixKeys& prepared, std::size_t required_pages) const;
     PreparedPrefixKeys ResolvePreparedPrefixKeys(const PromptPrefix& prompt) const;
     // The Device's probe: the aligned phase, then the candidate phase.
     // `claim_partial` false leaves the partial block of a tail a hole in the

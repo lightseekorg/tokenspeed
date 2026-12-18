@@ -39,24 +39,6 @@
 #include "scheduler/scheduler.h"
 
 namespace tokenspeed {
-namespace {
-
-PreparedPrefixKeys ReusablePreparedKeys(const CacheStore& store, const PreparedPrefixKeys& cached,
-                                        std::size_t required_pages) {
-    if (!cached || cached->size() != store.Groups().size()) {
-        return {};
-    }
-    for (const auto i : store.MatchOrder()) {
-        const auto blocks_per_boundary =
-            static_cast<std::size_t>(store.BlocksPerBoundary(static_cast<std::int32_t>(i)));
-        if ((*cached)[i].size() / blocks_per_boundary < required_pages) {
-            return {};
-        }
-    }
-    return cached;
-}
-
-}  // namespace
 
 bool Scheduler::PeerPagesMatch(const cache::PeerLookup& lookup, std::int32_t num_tokens,
                                std::span<const PeerPage> pages) const {
@@ -354,8 +336,9 @@ std::optional<PeerFetchOperation> Scheduler::ReservePeerHost(const PeerLeaseId& 
     }
     PreparedPrefixKeys prepared_keys;
     if (Request* request = findRequest(grant->lookup.request_id)) {
-        if (const auto* admission = request->AdmissionResourcesPtr(); admission != nullptr) {
-            prepared_keys = ReusablePreparedKeys(coordinator_.Store(), admission->prefix_keys, hashes.size());
+        if (const auto* admission = request->AdmissionResourcesPtr();
+            admission != nullptr && coordinator_.Prober().PreparedKeysCover(admission->prefix_keys, hashes.size())) {
+            prepared_keys = admission->prefix_keys;
         }
     }
     PromptPrefix prompt{.prefix_hashes = hashes,
@@ -393,8 +376,9 @@ std::optional<PeerHostLandings::Started> Scheduler::reservePeerHost(Request& req
             .hash = HashPrefixPage(request.TokenSlice(hit.num_tokens - tail_tokens, tail_tokens), prior)};
     }
     PreparedPrefixKeys prepared_keys;
-    if (auto* admission = request.AdmissionResourcesPtr(); admission != nullptr) {
-        prepared_keys = ReusablePreparedKeys(coordinator_.Store(), admission->prefix_keys, hashes.size());
+    if (auto* admission = request.AdmissionResourcesPtr();
+        admission != nullptr && coordinator_.Prober().PreparedKeysCover(admission->prefix_keys, hashes.size())) {
+        prepared_keys = admission->prefix_keys;
     }
     PromptPrefix prompt{.prefix_hashes = hashes,
                         .tokens = request.TokenSlice(0, hit.num_tokens),
@@ -507,7 +491,8 @@ void Scheduler::preparePeer(Request& request, bool planning_forward) {
     const std::span<const std::string> hashes = request.PromptPrefixHashes(max_tokens / grain);
     const std::span<const std::int32_t> tokens = request.TokenSlice(0, max_tokens);
     auto& cached_keys = submitted->admission.prefix_keys;
-    const PreparedPrefixKeys prepared_keys = ReusablePreparedKeys(coordinator_.Store(), cached_keys, hashes.size());
+    const PreparedPrefixKeys prepared_keys =
+        coordinator_.Prober().PreparedKeysCover(cached_keys, hashes.size()) ? cached_keys : PreparedPrefixKeys{};
     const PrefixProbe probe =
         coordinator_.Prober().ProbePromptPrefix({.prefix_hashes = hashes,
                                                  .tokens = tokens,

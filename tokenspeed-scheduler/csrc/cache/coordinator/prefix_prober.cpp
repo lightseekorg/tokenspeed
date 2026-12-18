@@ -286,18 +286,26 @@ PrefixProbe PrefixProber::probeDecodeHistoryPrefix(const PromptPrefix& prompt,
     return probe;
 }
 
+bool PrefixProber::PreparedKeysCover(const PreparedPrefixKeys& prepared, std::size_t required_pages) const {
+    if (!prepared || prepared->size() != store_.Groups().size()) {
+        return false;
+    }
+    for (const auto i : store_.MatchOrder()) {
+        const auto blocks_per_boundary =
+            static_cast<std::size_t>(store_.BlocksPerBoundary(static_cast<std::int32_t>(i)));
+        if ((*prepared)[i].size() / blocks_per_boundary < required_pages) {
+            return false;
+        }
+    }
+    return true;
+}
+
 PreparedPrefixKeys PrefixProber::ResolvePreparedPrefixKeys(const PromptPrefix& prompt) const {
     if (!prompt.prepared_keys) {
         return PreparePrefixKeys(prompt.prefix_hashes);
     }
-    const auto& keys = *prompt.prepared_keys;
-    _assert(keys.size() == store_.Groups().size(), "prepared prefix keys must cover every cache group");
-    for (const auto i : store_.MatchOrder()) {
-        const auto blocks_per_boundary =
-            static_cast<std::size_t>(store_.BlocksPerBoundary(static_cast<std::int32_t>(i)));
-        _assert(keys[i].size() / blocks_per_boundary >= prompt.prefix_hashes.size(),
-                "prepared prefix keys do not cover the prompt hash chain");
-    }
+    _assert(PreparedKeysCover(prompt.prepared_keys, prompt.prefix_hashes.size()),
+            "prepared prefix keys do not cover every cache group and prompt hash page");
     return prompt.prepared_keys;
 }
 
@@ -1116,6 +1124,10 @@ void ForEachPrefixPage(const CacheStore& store, const PrefixProbe& probe, Emit&&
                             continue;
                         }
                         const CacheKey& key = run.keys[static_cast<std::size_t>(run.begin_blocks) + j];
+#ifndef NDEBUG
+                        _assert(index.KeyOf(*run.pool, run.hits->locations[j]) == key,
+                                "direct_locations entry does not match live PrefixCacheIndex key");
+#endif
                         const std::int32_t block_id = run.pool->ResolveCacheBlockId(group_id, run.hits->locations[j]);
                         emit(group_id, key, slot, run.tier, block_id);
                     }
