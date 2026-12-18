@@ -202,9 +202,9 @@ id; `distributed_argmax`'s per-thread scan does not guarantee that.
 
 ## Sampled DSpark Markov step (`dspark_markov_softmax`, `dspark_probs_scatter_and_sample`)
 
-When `--enable-speculative-sampling` is active on V4.1 DSpark, each draft step
-draws stochastically (or takes the canonical one-hot `top_k == 1` argmax) and
-records normalized FP32 probabilities in `RuntimeStates.draft_probs`.
+V4.1 DSpark records each draft step's normalized FP32 distribution in
+`RuntimeStates.draft_probs` for rejection sampling. A `top_k == 1` row records
+a point mass at the canonical argmax. Other rows draw from the distribution.
 
 * `dspark_markov_softmax` folds the Markov bigram lookup (`embedding[anchor]`),
   FP32-accumulated bigram projection (`embedding @ projection.T`), addition to

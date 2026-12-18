@@ -72,10 +72,7 @@ case "$SPEC_MODE" in
         )
         ;;
     probabilistic)
-        EXTRA_ARGS+=(
-            --sampling-backend sonic
-            --enable-speculative-sampling
-        )
+        EXTRA_ARGS+=(--sampling-backend sonic)
         ;;
     *)
         echo "Invalid SPEC_MODE: $SPEC_MODE (expected synthetic or probabilistic)" >&2

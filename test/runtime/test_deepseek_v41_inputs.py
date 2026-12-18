@@ -48,6 +48,7 @@ from tokenspeed.runtime.execution.model_executor import (
     ModelExecutorConfig,
 )
 from tokenspeed.runtime.execution.model_runner import ModelRunner
+from tokenspeed.runtime.execution.nan_guard import NanGuard
 from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
 from tokenspeed.runtime.execution.prefill_graph import PrefillGraph
 from tokenspeed.runtime.execution.runtime_states import RuntimeStates
@@ -534,6 +535,187 @@ def _spec_runtime(ib, width):
     return runtime
 
 
+@pytest.mark.parametrize("point", [False, True])
+def test_local_decode_skips_handoff_and_clears_previous_masks(buffers, point):
+    ib, _ = buffers
+    runtime = _spec_runtime(ib, 3)
+    if point:
+        runtime.init_point_proposals(3)
+    else:
+        runtime.init_draft_probs(spec_num_tokens=3, reject_threshold=2.0)
+        runtime.draft_probs[:, :-1] = 1.0 / VOCAB_SIZE
+    runtime.valid_cache_lengths.fill_(3)
+    records = {rid: _state([10, 11, 12], [5]) for rid in ("a", "b", "c")}
+    slots = torch.tensor([4, 1, 3], device=ib.device)
+    window = torch.tensor([[5, 6, 7], [5, 8, 9], [5, 7, 6]], device=ib.device)
+
+    def load(overrides):
+        count = len(overrides)
+        op = _op(
+            records,
+            list(records)[:count],
+            [4, 1, 3][:count],
+            [3] * count,
+            [],
+            [],
+            overrides,
+        )
+        ids = ib.fill_input_buffers(op, runtime, 3 * count)
+        return ib.load_round_inputs(
+            op, runtime, 3 * count, ids, ngram_inputs=_ngram_inputs(op, records, 3)
+        )
+
+    runtime.record_draft_samples(slots, window[:, 1:], step=0)
+    runtime.publish_draft_window(slots, window, proposed=True)
+    bad = load([4, 5, 4])
+    assert bad.tolist() == [True, False, True]
+    ib.isolate_invalid_drafts(bad, 0)
+    assert ib.verify_slots(slots).tolist() == [0, 1, 0]
+    for size in (1, 3):
+        runtime.record_draft_samples(slots, window[:, 1:], step=0)
+        runtime.publish_draft_window(slots, window, proposed=True)
+        assert load([-1] * size) is None
+        assert torch.equal(ib.verify_slots(slots), slots)
+        assert not ib.force_single_token_verify_buf.any()
+        assert torch.equal(runtime.draft_sample_ids[slots], window[:, 1:])
+        assert torch.equal(ib.input_ids_buf[: 3 * size], window[:size].flatten())
+
+
+def test_mixed_decode_consumes_only_explicit_proposals(buffers):
+    ib, _ = buffers
+    runtime = _spec_runtime(ib, 3)
+    runtime.init_draft_probs(spec_num_tokens=3, reject_threshold=2.0)
+    runtime.valid_cache_lengths.fill_(3)
+    records = {rid: _state([10, 11, 12], [5]) for rid in ("local", "ok", "bad")}
+    op = _op(records, list(records), [3, 1, 4], [3, 3, 3], [], [], [-1, 5, 5])
+    slots = torch.tensor([3, 1, 4], device=ib.device)
+    runtime.future_input_map.fill_(5)
+    runtime.draft_probs[slots, :-1] = 1.0 / VOCAB_SIZE
+    runtime.record_draft_samples(slots, runtime.future_input_map[slots, 1:], step=0)
+    runtime.mark_spec_candidates_drafted(slots)
+    runtime.draft_probs[4, 1, 5] = 0
+    ids = ib.fill_input_buffers(op, runtime, 9)
+    bad = ib.load_round_inputs(
+        op, runtime, 9, ids, ngram_inputs=_ngram_inputs(op, records, 3)
+    )
+    assert bad.tolist() == [False, False, True]
+    assert runtime.draft_sample_ids[3].tolist() == [5, 5]
+    assert runtime.spec_candidates_ready[slots].tolist() == [True, False, False]
+
+
+@pytest.mark.parametrize("nan_detection", [False, True])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "missing",
+        "stale",
+        "mismatch",
+        "anchor",
+        "oov",
+        0,
+        -1,
+        1.1,
+        3,
+        float("nan"),
+        float("inf"),
+    ],
+)
+def test_dense_proposal_failure_isolated_in_mixed_batch(buffers, nan_detection, fault):
+    ib, _ = buffers
+    runtime = _spec_runtime(ib, 3)
+    runtime.init_draft_probs(spec_num_tokens=3, reject_threshold=2.0)
+    records = {rid: _state([10, 11, 12], [5]) for rid in ("p", "bad", "ok", "done")}
+    overrides = [4 if fault == "anchor" else 5, -1, -1]
+    op = _op(records, list(records), [1, 4, 2, 3], [2, 3, 3, 3], [0], [0], overrides)
+    slots = torch.tensor([4, 2], device=ib.device)
+    runtime.valid_cache_lengths.fill_(3)
+    runtime.reset_states(
+        torch.tensor([1], dtype=torch.int64, device=ib.device),
+        torch.tensor([0], dtype=torch.int32, device=ib.device),
+    )
+    runtime.future_input_map.fill_(5)
+    runtime.stopped[3] = True
+    runtime.draft_probs[slots, :-1] = 1.0 / VOCAB_SIZE
+    runtime.record_draft_samples(slots, runtime.future_input_map[slots, 1:], step=0)
+    runtime.mark_spec_candidates_drafted(slots)
+    snapshot = _ngram_inputs(op, records, 3)
+    ids = ib.fill_input_buffers(op, runtime, 11)
+    if fault == "stale":
+        assert not ib.load_round_inputs(
+            op, runtime, 11, ids, ngram_inputs=snapshot
+        ).any()
+        # Same IDs, old q still legal. Only one step ran for the bad row.
+        runtime.record_draft_samples(slots, runtime.future_input_map[slots, 1], step=0)
+        runtime.record_draft_samples(
+            slots[1:], runtime.future_input_map[slots[1:], 2], step=1
+        )
+        runtime.mark_spec_candidates_drafted(slots)
+    elif fault == "missing":
+        runtime.reset_draft_candidates(slots[:1])
+        runtime.spec_candidates_ready[4] = False
+    elif fault in ("mismatch", "oov"):
+        runtime.future_input_map[4, 2] = 6 if fault == "mismatch" else VOCAB_SIZE
+    elif fault != "anchor":
+        runtime.draft_probs[4, 1, 5] = fault
+    bad = ib.load_round_inputs(op, runtime, 11, ids, ngram_inputs=snapshot)
+    guard = NanGuard.create(nan_detection, 4, ib.device)
+    guard.reset(4)
+    flags = guard.flags_with_invalid_drafts(bad, 1)
+    if ib.device == "cuda":
+        torch.cuda.synchronize()
+    assert flags.tolist() == [0, 2, 0, 0]
+
+
+@pytest.mark.parametrize("overrides", [None, [5]])
+def test_context_only_bootstrap_is_consumed_once(buffers, overrides):
+    ib, _ = buffers
+    runtime = _spec_runtime(ib, 3)
+    runtime.context_only_prefill = True
+    runtime.init_draft_probs(spec_num_tokens=3, reject_threshold=2.0)
+    records = {"a": _state([10, 11, 12], [5])}
+    slots = torch.tensor([2], device=ib.device)
+    op = _op(records, ["a"], [2], [3], [], [], overrides)
+    for _ in range(2):
+        runtime.reset_states(
+            slots, torch.tensor([3], device=ib.device, dtype=torch.int32)
+        )
+        runtime.future_input_map[2].fill_(5)
+        for missing in (False, True):
+            ids = ib.fill_input_buffers(op, runtime, 3)
+            bad = ib.load_round_inputs(
+                op, runtime, 3, ids, ngram_inputs=_ngram_inputs(op, records, 3)
+            )
+            assert bad.tolist() == [missing]
+            assert ib.force_single_token_verify_buf[0].item() == (not missing)
+
+
+def test_context_only_bootstrap_resets_single_step_mask(buffers):
+    ib, _ = buffers
+    runtime = _spec_runtime(ib, 3)
+    runtime.init_draft_probs(spec_num_tokens=3, reject_threshold=2.0)
+    runtime.context_only_prefill = True
+    records = {rid: _state([10, 11, 12], [5]) for rid in ("a", "b")}
+    runtime.valid_cache_lengths.fill_(3)
+    runtime.future_input_map.fill_(5)
+    slots = torch.tensor([2, 4], device=ib.device)
+    for overrides, active, forced in (
+        ([5, -1], slots[1:], [True, False]),
+        (None, slots, [False, False]),
+    ):
+        op = _op(records, list(records), [2, 4], [3, 3], [], [], overrides)
+        runtime.draft_probs[active, :-1] = 1.0 / VOCAB_SIZE
+        runtime.record_draft_samples(
+            active, runtime.future_input_map[active, 1:], step=0
+        )
+        runtime.mark_spec_candidates_drafted(active)
+        ids = ib.fill_input_buffers(op, runtime, 6)
+        bad = ib.load_round_inputs(
+            op, runtime, 6, ids, ngram_inputs=_ngram_inputs(op, records, 3)
+        )
+        assert not bad.any()
+        assert ib.force_single_token_verify_buf[:2].tolist() == forced
+
+
 @pytest.mark.parametrize(
     "width,accepted", [(n, a) for n in (1, 2, 4, 8) for a in range(1, n + 1)]
 )
@@ -830,7 +1012,6 @@ def test_executor_input_capacity_covers_decode_capture(
         vocab_size=VOCAB_SIZE,
         output_length=width,
         enable_nan_detection=False,
-        enable_speculative_sampling=False,
         state_checkpoint_in_forward=False,
         enforce_eager=False,
         acl_graph_memory_policy="discard",

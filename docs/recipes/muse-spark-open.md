@@ -68,9 +68,8 @@ from the
 [InferenceX Muse Spark Open recipe](https://github.com/SemiAnalysisAI/InferenceX/tree/main/inferencex-e2e/benchmarks/single_node/srt-slurm-recipes/musespark/tokenspeed/mi355x-fp4).
 They add the DFlash2 draft, served in BF16 as it ships, and an FP8 KV cache:
 
-- The draft proposes seven tokens per step, and
-  `--enable-speculative-sampling` verifies them by rejection sampling, so
-  sampled requests keep the target model's output distribution.
+- The draft proposes seven tokens per step. Rejection sampling uses the recorded
+  proposal probabilities to preserve the target model's output distribution.
 - `--max-model-len 1048576` keeps the checkpoint's native context.
 - `--enable-startup-requests` serves a few requests before the engine reports
   ready, so the kernels that the first live batches select are compiled at

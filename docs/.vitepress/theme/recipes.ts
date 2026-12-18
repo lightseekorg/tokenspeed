@@ -423,7 +423,6 @@ const kimiK31Amd = (dflash: boolean): Variant => {
           ]),
       ...draftSteps(dflash ? 5 : 7),
       "--sampling-backend triton",
-      "--enable-speculative-sampling",
       "--speculative-rejection-sample-method block"
     ],
     options: [
@@ -581,7 +580,6 @@ const kimiK31AmdPd: Variant = {
     "--speculative-draft-model-path Inferact/Kimi-K3.1-Pro-DSpark",
     ...draftSteps(7),
     "--sampling-backend triton",
-    "--enable-speculative-sampling",
     "--speculative-rejection-sample-method block",
     "--distributed-timeout-seconds 7200",
     "--disaggregation-mode prefill",
@@ -710,7 +708,6 @@ const museSparkAmdArgs = (layout: string[], tuning: string[]) => [
   "--speculative-draft-model-path RadixArk/Muse-Spark-Open-DFlash2",
   "--speculative-num-steps 7",
   "--speculative-num-draft-tokens 8",
-  "--enable-speculative-sampling",
   "--enable-startup-requests",
   "--host 127.0.0.1"
 ];
@@ -1249,7 +1246,6 @@ const kimiK31Gb300Pd: Variant = {
         "--disable-kvstore",
         "--retraction-snapshot-host-gb 20",
         `--kv-events-config '{"enable_kv_cache_events":true,"publisher":"zmq","endpoint":"tcp://*:20400"}'`,
-        "--enable-speculative-sampling",
         "--speculative-rejection-sample-method block",
         "--disaggregation-mode decode"
       ]
@@ -1312,7 +1308,6 @@ const kimiK31Gb300DwdpDecode = [
   "--disaggregation-decode-extra-slots 4",
   "--retraction-snapshot-host-gb 20",
   "--checkpoint-retention-requests 640",
-  "--enable-speculative-sampling",
   "--speculative-rejection-sample-method block"
 ];
 

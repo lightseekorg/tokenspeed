@@ -188,6 +188,15 @@ indices, the event releases the execution stream for the verified-state commit,
 output copies and the next target metadata refresh. The next draft metadata
 refresh and model forward still wait for the entire previous round.
 
+An Eagle chain with the greedy backend records point masses by token ID.
+The graph tail writes the ID record, next window and ready flag using the
+same saved request indices. It must never reread indices that the next
+target round can overwrite. Loading the next window checks each candidate
+against its slot and step and consumes the record. A failed row runs on
+the reserved slot and contributes no verification or acceptance statistics.
+If greedy Decode rejects a remote proposal, it clears the entire window
+before n-gram preparation can read tokens left by a previous slot owner.
+
 The result fence covers both the graph tail and output copies, retaining the
 graph and its events until result retirement. The control plane cannot reclaim
 request slots or pages on the prefix event. A batch membership/slot change,
@@ -196,7 +205,7 @@ tasks use the existing `DeviceHandle.settle` boundary. Graph release drains
 the round before dropping captured resources.
 
 Eligibility is one predicate, `draft_overlap_ineligibility`: NVIDIA decode
-graphs, the `Eagle` drafter itself (not a subclass) running an MTP greedy chain
+graphs, the `Eagle` drafter itself running an MTP chain on the `greedy` backend
 with at least two draft steps, DP1/PP1, disjoint target/draft cache layers and
 separate metadata owners, and no grammar, draft token history, expert-load
 recording or MegaMoE shared row mask. The draft model must declare
@@ -1106,6 +1115,11 @@ defers another reduction.
 
 ### Drafter prefill graphs
 
+Eagle's extend decode steps and split K/V writer require a deterministic
+chain. The greedy backend binds point proposals before graph planning and
+leaves the draft head's argmax available. A sampler that draws from dense
+rows keeps those Eagle paths eager, even for a batch of greedy requests.
+
 The drafter's work inside an extend forward replays from graphs too. The
 drafter declares what it records (`BaseDrafter.extend_graph_plan`), and the
 capture and the CUDA-graph memory projection read that one plan: Eagle's
@@ -1366,19 +1380,17 @@ installs that window before its first ordinary verify round. Stage ownership
 changes where context and proposals are produced; candidate handoff and
 verification follow the same path as other speculative prefills.
 
-Known limitation, multi-depth MTP (`Mtp`): the drafter's cross-round
-stash — per request-pool slot, the last `k-1` committed tokens and the
-target hiddens one position behind them, which seed the rows of the
-frontier-anchored decode window that lie before this round's verify window
-— is drafter-private state the prefill node fills during its extend
-catch-up and the bootstrap payload does not carry. After a PD landing the
-decode node's first rounds read the slot's stash as it stands (never
-filled for this request), so the depth loop rewrites up to `k-1` draft-KV
-positions in the prompt tail from wrong inputs until the stash has rolled
-those entries out (at most `k-1` rounds; the prompt-tail planes the
-prefill node transferred were correct). Draft quality only: verification
-is exact. Intended fix: ship the slot's stash rows with the bootstrap
-payload, the way K3 DSpark hands over its anchor and candidates.
+Multi-depth MTP (`Mtp`) keeps the last `k-1` committed tokens and their
+preceding target hidden states in a private per-slot stash. Prefill fills it
+during extend. The [dense proposal handoff](../configuration/speculative-decoding.md#dense-proposals-across-pd)
+carries the first window and its distributions. The stash stays local.
+A new admission clears the stash. A missing token marks a position with no
+local target hidden state. The fixed-width draft forward sends writes for
+these rows to padding slot 0 in every paged cache group, preserving the
+transferred prompt tail. Each accepted pair rolls into the stash. A slot
+snapshot preserves this validity information across retraction. Successive
+proposals may differ from fused execution because the prompt hiddens remain
+on Prefill.
 
 ### PD prefill nodes
 
@@ -1522,13 +1534,14 @@ For a sampled MTP proposal, the drafter keys Gumbel noise by the committed
 frontier after the round and the draft step. This frontier includes the
 prefill input length or the accepted decode inputs. A prompt completed from
 a cached prefix therefore supplies the same position as a cold prefill.
+The sparse DFlash2 walk rebuilds this position after a slot restore. Its
+proposal table and sampling scalars travel with their respective owners,
+`RuntimeStates` and the sampling backend. The walk's own top-p stays at one.
 Sampled adaptive V4.1 DSpark uses its own CuTe verifier, which keys each draw
 by request, position, and its draft, acceptance, rejection, or bonus namespace.
-The Triton chain verify under `--enable-speculative-sampling` (DFLASH with a
-DFlash2 draft) keys its accept coins and draft noise by salted offsets
-disjoint from these positions. A row with a recorded draft q then emits an
-exact sample of the same distribution, not the position-keyed draw. Greedy
-rows and rows without a q keep the position-keyed token.
+Triton uses separate random streams for drafting, acceptance and residual
+sampling. A stochastic chain can therefore produce different fixed-seed tokens
+from plain decoding even when both sample the same target distribution.
 
 With `sampling_stream=per-request`, FlashInfer and FlashInferFull route both
 `sample()` and `verify(N=1)` through the existing Gumbel pool kernel, keyed by
@@ -3222,13 +3235,10 @@ packed verification later rewrites `input_ids_buf` in place.
 The same packed row indices gather request-major xgrammar bitmask rows into
 target-logit order. Greedy, Sonic, and sampled FlashInfer verification
 apply those masks and support selected-token output logprobs, as does sampled
-prefill; cumulative output probabilities remain rejected at startup. With
-`enable_dsv41_adaptive_dspark`, `--sampling-backend sonic` enables packed
-verify (`query_start_loc`) for chain sampling (`candidates`, `predicts`,
-`vocab_mask`, `output_logprobs`) while sampled speculative DSpark
-(`--enable-speculative-sampling`) remains restricted to FlashInfer;
-`--enable-dp-local-cuda-graph` supports `greedy`, `sonic`, and fixed-width
-FlashInfer block or synthetic verification without requiring adaptive DSpark.
+prefill. Cumulative output probabilities remain rejected at startup.
+Packed Sonic and FlashInfer verification read the proposals by request slot.
+`--enable-dp-local-cuda-graph` also supports fixed-width greedy, Sonic,
+and FlashInfer block or synthetic verification without adaptive DSpark.
 Chain
 `accept_index` entries stay flat `request * width + column` values. Output
 logprob scoring subtracts the request base before adding the packed CSR start.

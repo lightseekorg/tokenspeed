@@ -440,6 +440,12 @@ been queued on the producer stream. Splitting a layer's DSA index-cache write
 into kernel-sized chunks does not add producer steps: only the final chunk
 publishes cache readiness.
 
+The layerwise device counter lives in the CPU-backed cache transfer region.
+It advances in place so sleep and wake preserve its address and value. The
+host keeps polling the same pinned word. During online graph recapture and
+forward reload the counter stays attached for attention routing, but dummy
+forwards publish no progress because the host has armed no transfers.
+
 Common MoE weight processing reserves persistent DeepEP communication
 storage, before attention/cache construction profiles available memory. The
 kernel package owns allocation and compatible reuse. Every DeepEP backend
@@ -972,8 +978,9 @@ flight, and satisfying it meant draining the whole queue — under PP,
 emptying the chunk pipeline every time a prompt finished prefill. The
 dependency was real. The right fix was upstream, not a drain.
 
-A Prefill result's completion fence covers target KV, drafter KV, and the
-bootstrap candidates (`next_input_ids`). Once that result commits, `EventLoop`
+A Prefill result's completion fence covers target KV, drafter KV, bootstrap
+candidates (`next_input_ids`), and any sampled draft probabilities. Once
+that result commits, `EventLoop`
 publishes `plan.remote_decode` directly on the control thread through the
 transfer peer, off the forward FIFO (and a plan carrying only `remote_decode`
 does not enter the data plane). Decode receives still wait for destination

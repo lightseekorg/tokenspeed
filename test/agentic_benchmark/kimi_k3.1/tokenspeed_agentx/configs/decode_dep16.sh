@@ -107,7 +107,6 @@ exec python3 -m tokenspeed.runtime.entrypoints.engine \
     --cudagraph-capture-sizes {1..40} \
     --speculative-num-steps 5 \
     --speculative-eagle-topk 1 \
-    --enable-speculative-sampling \
     --speculative-rejection-sample-method synthetic \
     --nnodes 4 \
     --node-rank "$SLURM_NODEID" \

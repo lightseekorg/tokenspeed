@@ -83,31 +83,6 @@ logger = get_colorful_logger(__name__)
 
 _SHORT_PREFILL_AGING_MODES = ("bypass", "wait-rounds", "none")
 
-# Sampling backends whose verify runs a draft-prob chain kernel
-# (--enable-speculative-sampling) for the step drafters (EAGLE3, MTP, and
-# DSpark's Markov steps): the FlashInfer and triton backends over whole rows,
-# sonic over its top-128 candidates. greedy verifies by exact match and
-# triton_full by target-sampled exact match; the step drafters' dense
-# recorded distribution never enters either.
-SPECULATIVE_SAMPLING_BACKENDS = frozenset(
-    {"flashinfer", "flashinfer_full", "sonic", "triton"}
-)
-# The one backend whose verify reads the DFlash2 candidate selector's sparse
-# draft q (RuntimeStates.future_draft_q): a DFlash2 draft needs it. A base DFLASH
-# draft or a v2 Domino corrector records the dense q and takes
-# SPECULATIVE_SAMPLING_BACKENDS; under block verification every DFLASH draft
-# records the dense q, on either. DFlash.bind_sampling_backend checks the
-# pairing once the draft is loaded.
-DFLASH_SPECULATIVE_SAMPLING_BACKEND = "triton"
-
-# Usable range of --spec-reject-draft-prob-threshold. The sentinel rows are
-# written as threshold + 1.0 in fp32 and detected by ``draft_prob > threshold``:
-# below 1.0 a real probability would read as the sentinel, and from 2**24 on
-# fp32 (24 significand bits, ulp 2.0 there) can no longer resolve the + 1.0;
-# 2**20 leaves a wide margin, and nothing is gained from a larger sentinel.
-SPEC_REJECT_DRAFT_PROB_THRESHOLD_MIN = 1.0
-SPEC_REJECT_DRAFT_PROB_THRESHOLD_MAX = float(1 << 20)
-
 # Spec-decode overshoot spans the physical KV extent must absorb past the
 # logical context_len. The overlap scheduler steps a finished request at most
 # ONE extra iteration (the depth-1 event loop commits the previous step every
@@ -158,9 +133,6 @@ EXTEND_GRAPH_SPEC_ALGORITHMS = (*STEP_SPEC_ALGORITHMS, "DFLASH", "DSPARK")
 BLOCK_REJECTION_ALGORITHMS = ("DSPARK", "EAGLE3", "DFLASH")
 # Verify rules, named as vLLM's rejection_sample_method.
 REJECTION_SAMPLE_METHODS = ("standard", "block", "synthetic")
-# Draft sampling, named as vLLM's draft_sample_method; "probabilistic" is
-# --enable-speculative-sampling.
-DRAFT_SAMPLE_METHODS = ("greedy", "probabilistic")
 
 
 def expert_placement_requested(server_args) -> bool:
@@ -909,18 +881,6 @@ class ServerArgs:
     enable_dsv41_adaptive_dspark: bool = False
     dsv41_dspark_min_batch_size: int = 32
     synthetic_acceptance_length: float | None = None
-    # Standard (draft-prob) rejection sampling for the chain drafters: the
-    # drafter samples each step from its own distribution q and records it,
-    # verify accepts with coin * q(x) < p(x). Off: the target-only rule
-    # (accept with probability p(x) whatever the proposal). Both serve the
-    # target distribution; this one trades a sampled proposal for a higher
-    # acceptance rate under sampling temperatures.
-    enable_speculative_sampling: bool = False
-    # DFLASH draft whose rows do not move with the batch: the draft's GQA
-    # decode takes a leaf with no key split and its context K|V write takes a
-    # batch-invariant GEMM plan. Off: the draft keeps the adaptive leaf and the
-    # library GEMM.
-    enable_draft_forward_batch_invariant: bool = False
     # Verify rule, named as vLLM's rejection_sample_method. "standard" is the
     # existing token-wise rule; "block" is block verification of a sampled
     # DSpark or EAGLE3 topk=1 chain; "synthetic" forces benchmark acceptance
@@ -928,11 +888,6 @@ class ServerArgs:
     speculative_rejection_sample_method: Literal["standard", "block", "synthetic"] = (
         "standard"
     )
-    # Recorded draft probabilities above this value mark a slot with no
-    # proposal (fresh admission, PD landing): always reject. Sentinel rows
-    # are written as threshold + 1, so it must lie within
-    # [SPEC_REJECT_DRAFT_PROB_THRESHOLD_MIN, SPEC_REJECT_DRAFT_PROB_THRESHOLD_MAX].
-    spec_reject_draft_prob_threshold: float = 2.0
     enable_replay_ssm: bool = True
     enable_deferred_gdn_state: bool = False
     eagle3_layers_to_capture: str | None = None
@@ -1297,7 +1252,6 @@ class ServerArgs:
         # capacity.
         flashinfer_fixed_verify = (
             self.sampling_backend == "flashinfer"
-            and self.enable_speculative_sampling
             and self.speculative_rejection_sample_method in ("block", "synthetic")
         )
         if (
@@ -1334,14 +1288,15 @@ class ServerArgs:
                 "V4.1 adaptive verification requires DSPARK and greedy, "
                 "flashinfer, or sonic sampling"
             )
+        if self.sampling_backend == "sonic" and self.mapping.attn.tp_size != 1:
+            raise ValueError("Adaptive V4.1 DSpark with Sonic requires attention TP1")
         if self.sampling_backend == "flashinfer" and (
-            not self.enable_speculative_sampling
-            or self.sampling_stream != "per-request"
+            self.sampling_stream != "per-request"
             or self.mapping.attn.tp_size != 1
             or self.speculative_rejection_sample_method != "standard"
         ):
             raise ValueError(
-                "sampled adaptive DSpark requires --enable-speculative-sampling, "
+                "sampled adaptive DSpark requires "
                 "--sampling-stream per-request, standard rejection sampling "
                 "and attention TP1"
             )
@@ -1372,11 +1327,7 @@ class ServerArgs:
                 "--enable-output-cumulative-probs"
             )
         if (
-            (
-                self.enable_speculative_sampling
-                and self.sampling_backend in ("greedy", "sonic")
-            )
-            or self.speculative_draft_tree
+            self.speculative_draft_tree
             or envs.TOKENSPEED_SPEC_SIMULATED_ACCEPT_LEN.get()
             or self.disable_sampling_tp_sync
         ):
@@ -1631,20 +1582,15 @@ class ServerArgs:
                     )
                 self.speculative_rejection_sample_method = rejection
 
-            if "draft_sample_method" in config:
-                draft_sample = config["draft_sample_method"]
-                if draft_sample not in DRAFT_SAMPLE_METHODS:
+            for removed in (
+                "draft_sample_method",
+                "enable_speculative_sampling",
+                "spec_reject_draft_prob_threshold",
+            ):
+                if removed in config:
                     raise ValueError(
-                        f"draft_sample_method must be one of "
-                        f"{DRAFT_SAMPLE_METHODS}, got {draft_sample!r}"
+                        f"Remove {removed} from --speculative-config. Speculative decoding always uses rejection sampling."
                     )
-                if self.enable_speculative_sampling and draft_sample == "greedy":
-                    raise ValueError(
-                        "--enable-speculative-sampling conflicts with "
-                        "draft_sample_method='greedy' in --speculative-config"
-                    )
-                if draft_sample == "probabilistic":
-                    self.enable_speculative_sampling = True
 
             method = config.get("method")
             if method is not None and self.speculative_algorithm is None:
@@ -2487,17 +2433,9 @@ class ServerArgs:
                     f"[1, {self.speculative_num_draft_tokens}] "
                     "(the speculative verify width including the target token)"
                 )
-            # With sampled drafts (vLLM's draft_sample_method=probabilistic) the
-            # drafter stays on the path and only the verify outcome is forced,
-            # so it uses the flashinfer verifier; sonic forces either kind.
-            if self.sampling_backend not in ("greedy", "sonic") and not (
-                self.enable_speculative_sampling
-                and self.sampling_backend == "flashinfer"
-            ):
+            if self.sampling_backend not in ("greedy", "sonic", "flashinfer"):
                 raise ValueError(
-                    "--synthetic-acceptance-length requires --sampling-backend greedy "
-                    "or sonic, or --sampling-backend flashinfer with "
-                    "--enable-speculative-sampling"
+                    "--synthetic-acceptance-length requires --sampling-backend greedy or sonic, or --sampling-backend flashinfer"
                 )
             if self.speculative_eagle_topk != 1:
                 raise ValueError(
@@ -2603,8 +2541,7 @@ class ServerArgs:
         )
         if sampled_chain_verify:
             if (
-                not self.enable_speculative_sampling
-                or self.speculative_algorithm not in BLOCK_REJECTION_ALGORITHMS
+                self.speculative_algorithm not in BLOCK_REJECTION_ALGORITHMS
                 or self.speculative_eagle_topk != 1
                 or not (
                     self.sampling_backend == "flashinfer"
@@ -2616,21 +2553,17 @@ class ServerArgs:
                     f"--speculative-rejection-sample-method "
                     f"{self.speculative_rejection_sample_method} with sampled drafts "
                     "requires a DSPARK, EAGLE3 or DFLASH chain "
-                    "(--speculative-eagle-topk 1), --enable-speculative-sampling, "
+                    "(--speculative-eagle-topk 1), "
                     "the flashinfer sampling backend (or triton for block), and "
                     "no pipeline parallelism"
                 )
             if self.speculative_rejection_sample_method == "synthetic":
-                # vLLM's draft_sample_method=probabilistic with
-                # rejection_sample_method=synthetic: drafts stay sampled, the
-                # standard draft-probability verify runs for its cost, and the
-                # synthetic length replaces its outcome.
                 logger.warning(
                     "Synthetic rejection over sampled drafts: drafts are sampled "
                     "and recorded, but the accepted length is forced and the "
                     "verify outcome is discarded."
                 )
-        if self.enable_speculative_sampling:
+        if self.speculative_algorithm is not None:
             self._validate_speculative_sampling()
 
     @property
@@ -2701,74 +2634,21 @@ class ServerArgs:
             )
 
     def _validate_speculative_sampling(self):
-        """Refuse ``--enable-speculative-sampling`` launches it cannot serve.
-
-        The accept test needs a proposal drawn from the recorded draft
-        distribution q, so the drafter must propose one token per step from
-        its own logits (the Eagle family, the multi-depth MTP drafter, and
-        DSpark's Markov steps) and the verifier must be a backend that runs
-        the draft-prob chain rule:
-        ``greedy`` verifies by exact match and ``triton_full`` by a
-        target-sampled exact match, so a dense q never enters either. DFLASH
-        is admitted with either ``triton`` (a DFlash2 draft's sparse q, or
-        under block verification the dense q every DFLASH draft then records)
-        or a draft-prob backend (a dense q); only the loaded checkpoint says
-        which, so the drafter refuses the wrong pairing when it binds the
-        verifier. The prefill role accepts these settings but disables
-        verification state in its runtime configs. The sentinel threshold is
-        validated here once for every layer below: at least 1.0 so no real
-        probability reads as the sentinel, and at most 2**20 so the fp32
-        sentinel ``threshold + 1.0`` stays distinguishable from it.
-        """
-        if self.speculative_algorithm is None:
-            raise ValueError(
-                "--enable-speculative-sampling needs speculative decoding: pass "
-                "--speculative-algorithm EAGLE3, MTP, DSPARK, or DFLASH"
-            )
-        # EAGLE-Harness samples its trees (validate_eagle_harness_args).
-        if self.speculative_eagle_topk != 1 and not self.eagle_harness:
-            raise ValueError(
-                "--enable-speculative-sampling supports only the topk=1 chain: "
-                f"{self.speculative_eagle_topk=}"
-            )
-        if self.speculative_algorithm == "DFLASH":
-            if (
-                self.sampling_backend != DFLASH_SPECULATIVE_SAMPLING_BACKEND
-                and self.sampling_backend not in SPECULATIVE_SAMPLING_BACKENDS
-            ):
-                raise ValueError(
-                    "--enable-speculative-sampling with DFLASH needs "
-                    f"--sampling-backend {DFLASH_SPECULATIVE_SAMPLING_BACKEND} "
-                    f"(DFlash2) or one of {sorted(SPECULATIVE_SAMPLING_BACKENDS)} "
-                    f"(base draft); got --sampling-backend {self.sampling_backend}"
-                )
-        elif self.sampling_backend not in SPECULATIVE_SAMPLING_BACKENDS:
-            if self.sampling_backend == "greedy":
-                why = "verifies by exact match, so the draft distribution never enters"
-            elif self.sampling_backend == "triton_full":
-                why = (
-                    "verifies by target-sampled exact match and has no dense "
-                    "draft-prob rejection rule"
-                )
-            else:
-                why = "has no draft-prob rejection kernel"
-            raise ValueError(
-                "--enable-speculative-sampling needs a verifier with the draft-prob "
-                f"chain kernel ({sorted(SPECULATIVE_SAMPLING_BACKENDS)}); "
-                f"--sampling-backend {self.sampling_backend} {why}"
-            )
-        threshold = self.spec_reject_draft_prob_threshold
-        if not (
-            SPEC_REJECT_DRAFT_PROB_THRESHOLD_MIN
-            <= threshold
-            <= SPEC_REJECT_DRAFT_PROB_THRESHOLD_MAX
+        """Check capabilities that are known before loading the draft model."""
+        if (
+            self.sampling_backend == "ascend_full"
+            and self.speculative_num_draft_tokens > 1
         ):
             raise ValueError(
-                "--spec-reject-draft-prob-threshold must be within "
-                f"[{SPEC_REJECT_DRAFT_PROB_THRESHOLD_MIN}, "
-                f"{SPEC_REJECT_DRAFT_PROB_THRESHOLD_MAX}]: at least 1.0 so no real "
-                "probability reads as the no-proposal sentinel, and small enough "
-                f"that the fp32 sentinel threshold + 1.0 stays above it; got {threshold}"
+                "ascend_full has no chain verifier that reads draft probabilities"
+            )
+        if self.speculative_draft_tree and self.sampling_backend not in (
+            "flashinfer",
+            "triton",
+            "greedy",
+        ):
+            raise ValueError(
+                f"{self.sampling_backend} has no recursive tree rejection sampler"
             )
 
     def resolve_communication(self):
@@ -2875,29 +2755,6 @@ class ServerArgs:
                 "numerics; --numerics rl-bitwise needs bf16"
             )
         resolve_numerics_envelope(self)
-        if (
-            self.enable_draft_forward_batch_invariant
-            and self.speculative_algorithm != "DFLASH"
-        ):
-            raise ValueError(
-                "--enable-draft-forward-batch-invariant applies to --speculative-algorithm "
-                f"DFLASH, not {self.speculative_algorithm!r}"
-            )
-        if (
-            self.enable_draft_forward_batch_invariant
-            and self.numerics not in BITWISE_ENVELOPES
-        ):
-            # The flag replaces the draft's decode attention and context K|V
-            # slice. The draft's other GEMMs (fc, the query side of qkv_proj,
-            # o_proj, the MLP, the head projection) plan batch-invariantly only
-            # under a bitwise envelope, and a library GEMM's row bits follow the
-            # batch's row count, so the drafted tokens would still depend on it.
-            raise ValueError(
-                "--enable-draft-forward-batch-invariant needs a bitwise numerics "
-                f"envelope ({', '.join(sorted(BITWISE_ENVELOPES))}), not "
-                f"--numerics {self.numerics}: the draft's other GEMMs are "
-                "batch-invariant only under one"
-            )
         _require_choice(
             "--speculative-draft-lm-head-quantization",
             self.speculative_draft_lm_head_quantization,
@@ -5759,8 +5616,7 @@ class ServerArgs:
             "Allocates a counts[max_req_pool_size, vocab_size] int32 buffer (substantial memory). "
             "ascend_full caps finite top_k at 4096; larger values use 4096. "
             "Other backends require finite top_k < 128. -1 disables top-k. "
-            "'sonic': one fused Triton pipeline per step (vendored sonic-sampler; two kernels "
-            "for sampling, three for chain verification) covering greedy, "
+            "'sonic': fused sampling and chain verification covering greedy, "
             "temperature/top_k/top_p/min_p, penalties, logit_bias and grammar for both "
             "single-step sampling and chain verification; a request with no top_k, top_p "
             "or min_p samples its whole vocabulary, the others select among its top-128 "
@@ -6053,7 +5909,7 @@ class ServerArgs:
             default=ServerArgs.enable_dsv41_adaptive_dspark,
             help="Adapt DeepSeek V4.1 DSpark verification capacity using confidence "
             "and calibrated step costs. Requires CUDA graphs and greedy sampling "
-            "or flashinfer with --enable-speculative-sampling.",
+            "or flashinfer.",
         )
         parser.add_argument(
             "--dsv41-dspark-min-batch-size",
@@ -6073,7 +5929,7 @@ class ServerArgs:
             "--speculative_config",
             type=str,
             default=ServerArgs.speculative_config,
-            help="JSON speculative decoding configuration. Supported keys are method, model, num_speculative_tokens, synthetic_acceptance_length, rejection_sample_method, and draft_sample_method (vLLM names).",
+            help="JSON speculative decoding configuration. Supported keys are method, model, num_speculative_tokens, synthetic_acceptance_length and rejection_sample_method.",
         )
         parser.add_argument(
             "--speculative-algorithm",
@@ -6146,9 +6002,9 @@ class ServerArgs:
             "--speculative-exec-mode",
             type=int,
             choices=[-1, 0, 1, 2],
-            help="EAGLE4 drafting: -1 a static chain or tree; 0 EAGLE-Harness dynamic "
-            "trees sized from --speculative-data-path (serving); 1 the same for "
-            "evaluation; 2 measures that cost data.",
+            help="EAGLE4 drafting: -1 for static trees only. EAGLE-Harness sizes "
+            "chains and trees from --speculative-data-path in mode 0 (serving) "
+            "or 1 (evaluation). Mode 2 measures that cost data.",
             default=ServerArgs.speculative_exec_mode,
         )
         parser.add_argument(
@@ -6189,43 +6045,7 @@ class ServerArgs:
             "target token, in [1, speculative_num_draft_tokens]. Forces a "
             "floor/ceil acceptance distribution; generated text is not valid "
             "for correctness evaluation. Selects the synthetic rejection method. "
-            "Requires --sampling-backend greedy or sonic (or flashinfer with "
-            "--enable-speculative-sampling for sampled drafts) without "
-            "--enable-output-logprobs. Unset disables it.",
-        )
-        parser.add_argument(
-            "--enable-speculative-sampling",
-            action="store_true",
-            default=ServerArgs.enable_speculative_sampling,
-            help="Standard rejection sampling for chain speculative decoding: the "
-            "drafter samples each step from its own distribution q (per-request "
-            "temperature; greedy rows stay argmax) and verify accepts with "
-            "coin * q(x) < p(x) instead of the target-only rule (vLLM's "
-            "draft_sample_method=probabilistic). Needs EAGLE3, MTP, DSPARK or "
-            "DFLASH with a base draft, with --speculative-eagle-topk 1 and the "
-            "flashinfer or flashinfer_full sampling backend, EAGLE4 on "
-            "EAGLE-Harness (--speculative-exec-mode 0 or 1, trees or chains) "
-            "and the flashinfer backend, or DFLASH with a DFlash2 (candidate "
-            "selector) draft and the triton backend; refused on the prefill "
-            "role of a disaggregated deployment. Every drafter but a DFlash2 "
-            "draft costs a per-request fp32 draft distribution buffer; see "
-            "docs/configuration/server.md.",
-        )
-        parser.add_argument(
-            "--enable-draft-forward-batch-invariant",
-            action="store_true",
-            default=ServerArgs.enable_draft_forward_batch_invariant,
-            help="Make a DFLASH draft's rows independent of the batch they run "
-            "in: its decode attention folds a row's keys in index order (the "
-            "default leaf splits them by batch size and SM count) and its "
-            "context K|V write uses a batch-invariant GEMM plan. Supported and "
-            "verified only for a DFLASH GQA draft whose layers all use a "
-            "sliding window, unquantized; any other draft "
-            "fails at startup. Requires a bitwise --numerics envelope "
-            "(rl-bitwise): the draft's other GEMMs are batch-invariant only "
-            "under one. The attention leaf costs time where the batch "
-            "leaves the device underfilled. Off by default, also under "
-            "--numerics rl-bitwise.",
+            "Requires greedy, sonic or flashinfer without DP sampling or output logprobs.",
         )
         parser.add_argument(
             "--speculative-rejection-sample-method",
@@ -6235,19 +6055,7 @@ class ServerArgs:
             help="Verify rule, as vLLM's rejection_sample_method. 'standard': the "
             "existing token-wise rule. 'block': block verification of a sampled "
             "DSPARK or EAGLE3 chain (--speculative-eagle-topk 1); requires "
-            "--enable-speculative-sampling and --sampling-backend flashinfer, "
-            "aggregate TP (including DCP) without DP, PP or PD disaggregation. "
-            "'synthetic': benchmark-only forced acceptance; set by "
-            "--synthetic-acceptance-length.",
-        )
-        parser.add_argument(
-            "--spec-reject-draft-prob-threshold",
-            type=float,
-            default=ServerArgs.spec_reject_draft_prob_threshold,
-            help="With --enable-speculative-sampling, recorded draft probabilities "
-            "above this value mark a request with no proposal yet (fresh "
-            "admission, PD landing) and always reject. Must lie within "
-            "[1.0, 2**20].",
+            "flashinfer or triton. Synthetic forces acceptance lengths for benchmarking.",
         )
         parser.add_argument(
             "--enable-deferred-gdn-state",
@@ -6831,7 +6639,8 @@ class ServerArgs:
             help="Numerics envelope. rl-bitwise folds the determinism "
             "switches (batch-invariant collectives, no autotune/TF32/PDL, no "
             "fused all-reduce, the batch-invariant MoE leaves, per-request "
-            "sampling) so outputs and logprobs are bitwise identical across "
+            "sampling, batch-invariant DFLASH draft forward) so outputs and "
+            "logprobs are bitwise identical across "
             "runs and batch compositions within one deployment, and the "
             "trainer-operation-order switches (docs/design/numerics.md, "
             "alignment.trainer) so a teacher-forced pass reproduces the RL "

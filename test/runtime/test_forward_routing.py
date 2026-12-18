@@ -290,7 +290,10 @@ def test_an_unrecognized_transfer_peer_is_refused():
         _handle([], SimpleNamespace())
 
 
-def test_prefill_bootstrap_captures_next_input_ids_after_completing_drafter_round():
+@pytest.mark.parametrize("proposes_on_prefill", [True, False])
+def test_prefill_bootstrap_captures_next_input_ids_after_completing_drafter_round(
+    proposes_on_prefill,
+):
     """Prefill bootstrap completes the drafter round before copying
     ``future_input_map`` and recording the result fence, so KV and bootstrap
     candidates (such as EAGLE-Harness's verify tree) are both covered by
@@ -320,13 +323,23 @@ def test_prefill_bootstrap_captures_next_input_ids_after_completing_drafter_roun
     slot = forward_op.request_pool_indices[0]
 
     trace: list[str] = []
-    future_input_map = torch.full((4, 3), -1, dtype=torch.int32)
+    from tokenspeed.runtime.execution.runtime_states import RuntimeStates
+    from tokenspeed.runtime.execution.types import StopCriteria
+
+    states = RuntimeStates(3, 128, 128, 3, "cpu")
+    states.future_input_map.fill_(-1)
+    if proposes_on_prefill:
+        states.init_draft_probs(spec_num_tokens=3, reject_threshold=2.0)
+    expected_q = torch.nn.functional.one_hot(torch.tensor([22, 33]), 128).float()
 
     class _Event:
         def record(self) -> None:
             trace.append("record_event")
 
     class _Drafter:
+        def __init__(self):
+            self.proposes_on_prefill = proposes_on_prefill
+
         def prepare_request_state(self, *args) -> None:
             pass
 
@@ -338,7 +351,17 @@ def test_prefill_bootstrap_captures_next_input_ids_after_completing_drafter_roun
 
         def complete_round(self) -> None:
             trace.append("complete_round")
-            future_input_map[slot] = torch.tensor([11, 22, 33], dtype=torch.int32)
+            if proposes_on_prefill:
+                states.draft_probs[slot, :-1].copy_(expected_q)
+                states.future_input_map[slot] = torch.tensor(
+                    [11, 22, 33], dtype=torch.int32
+                )
+                states.record_draft_samples(
+                    req_pool_indices_buf[:1],
+                    states.future_input_map[slot : slot + 1, 1:],
+                    step=0,
+                )
+                states.mark_spec_candidates_drafted(req_pool_indices_buf[:1])
 
     class _ForwardStep:
         draft_overlap = None
@@ -388,11 +411,12 @@ def test_prefill_bootstrap_captures_next_input_ids_after_completing_drafter_roun
         virtual_block_counts={"kv": 8},
     )
     executor._validate_page_ids = False
-    executor.attn_backend = SimpleNamespace(
-        skips_incomplete_prefill_outputs=False,
-        reset_request_workspace=lambda *a, **k: None,
-        reset_execution_workspace=lambda *a, **k: None,
-    )
+    from tokenspeed.runtime.layers.attention.backends.base import CachePoolBinding
+
+    class _Backend(CachePoolBinding):
+        skips_incomplete_prefill_outputs = False
+
+    executor.attn_backend = _Backend()
     executor.model_runner = SimpleNamespace(
         mapping=SimpleNamespace(requires_forward_coordination=False)
     )
@@ -405,14 +429,7 @@ def test_prefill_bootstrap_captures_next_input_ids_after_completing_drafter_roun
         prepare_step=lambda **k: None,
         get_packed_output_d2h=lambda *a: None,
     )
-    executor.runtime_states = SimpleNamespace(
-        vocab_size=128,
-        future_input_map=future_input_map,
-        valid_cache_lengths=torch.zeros(4, dtype=torch.int32),
-        draft_probs=None,
-        future_draft_q=None,
-        bind_stop_criteria=lambda *a: None,
-    )
+    executor.runtime_states = states
     req_pool_indices_buf = torch.tensor([slot, 0, 0, 0], dtype=torch.int64)
     executor.input_buffers = SimpleNamespace(
         req_pool_indices_buf=req_pool_indices_buf,
@@ -426,7 +443,7 @@ def test_prefill_bootstrap_captures_next_input_ids_after_completing_drafter_roun
         extend_replay_lens_cpu=torch.zeros(4, dtype=torch.int32),
         extend_prompt_lens_cpu=torch.tensor([4, 0, 0, 0], dtype=torch.int32),
         extend_state_checkpoint_lens_cpu=torch.zeros(4, dtype=torch.int32),
-        fill_input_buffers=lambda **k: None,
+        fill_input_buffers=lambda *a, **k: None,
         fresh_execution_slots=lambda: torch.empty(0, dtype=torch.int64),
         load_round_inputs=lambda *a, **k: None,
     )
@@ -446,12 +463,19 @@ def test_prefill_bootstrap_captures_next_input_ids_after_completing_drafter_roun
         request_history_seeds=None,
         input_logprob_plan=None,
         sampled_top_k=0,
-        stop_criteria=[SimpleNamespace()],
+        stop_criteria=[StopCriteria((), 20)],
         admission_ids=[1],
     )
 
-    assert result.next_input_ids is not None
-    assert result.next_input_ids.tolist() == [[11, 22, 33]]
+    if proposes_on_prefill:
+        assert result.next_input_ids.tolist() == [[11, 22, 33]]
+        indices, q = result.bootstrap_draft_probs
+        assert indices == [0]
+        assert torch.equal(q, expected_q.unsqueeze(0))
+    else:
+        assert result.next_input_ids is None
+        assert result.bootstrap_draft_probs is None
+        assert result.output_tokens.tolist() == [7]
     assert trace.index("finish_round") < trace.index("complete_round")
     assert trace[-1] == "record_event"
     assert trace.index("complete_round") < len(trace) - 1
