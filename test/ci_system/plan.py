@@ -277,6 +277,15 @@ def plan(
             )
         )
     }
+    # A path that requires no task of this group must not keep the scan from
+    # narrowing. The list may be truncated at 300 paths, so leave that one alone.
+    group_paths = paths
+    if event_name == "pull_request" and not selected_elsewhere and len(changed) < 300:
+        group_paths = [
+            path
+            for path in paths
+            if ci_path_filter.path_requires_group(path, runner_group, repo_root)
+        ]
     for stage in stages:
         enabled = run_tests.get(stage, False)
         matrix = {"include": []}
@@ -285,7 +294,8 @@ def plan(
                 stage,
                 "nvidia-arm" if slurm_prefix else runner_group,
                 trigger(event_name, event),
-                paths,
+                # Import-check task files require no group; filtering drops them.
+                paths if stage == "import-check" else group_paths,
                 full_tests,
                 repo_root,
                 model_multi_node if stage == "model-test" else "exclude",

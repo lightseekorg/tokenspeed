@@ -218,6 +218,58 @@ def test_amd_workflow_builds_architecture_matrices(
         ]
 
 
+def plan_pull_request(group: str, stages: list[str], paths: list[str]) -> dict:
+    """Return the task configs planned for each stage of a pull request."""
+    values = plan.plan(
+        group,
+        stages,
+        "pull_request",
+        {"pull_request": {"number": 1, "draft": False}},
+        paths,
+        False,
+        REPO_ROOT,
+        None,
+        None,
+        "exclude",
+    )
+    return {
+        stage: {
+            entry["config"]
+            for entry in json.loads(values[f"{stage.replace('-', '_')}_matrix"])[
+                "include"
+            ]
+        }
+        for stage in stages
+    }
+
+
+def test_another_vendors_paths_do_not_widen_a_groups_tasks(monkeypatch):
+    monkeypatch.setenv("TOKENSPEED_CI_EXCLUDED_RUNNER_LABELS", "")
+    group = "nvidia-gb200-slurm"
+    stages = ["unit-test", "model-test"]
+    shared = plan_pull_request(group, stages, ["python/tokenspeed/runtime/new.py"])
+    task = min(shared["model-test"])
+    amd = "tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/gfx950/mhc.py"
+    assert len(shared["model-test"]) > 1
+
+    planned = plan_pull_request(group, stages, [task, amd])
+
+    assert planned == {"unit-test": set(), "model-test": {task}}
+    # 300 paths may be a truncated list, so nothing narrows.
+    truncated = [task] + [f"tokenspeed-kernel-amd/{i}.py" for i in range(299)]
+    assert plan_pull_request(group, stages, truncated) == shared
+
+
+def test_changed_import_check_runs_next_to_another_changed_task(monkeypatch):
+    monkeypatch.setenv("TOKENSPEED_CI_EXCLUDED_RUNNER_LABELS", "")
+    import_check = "test/ci/ut/import-tokenspeed-kernel-mi350.yaml"
+    other = "test/ci/perf/kernel-benchmark-amd-gfx950.yaml"
+
+    planned = plan_pull_request("amd-mi350", ["import-check"], [import_check, other])
+
+    assert planned["import-check"] == {import_check}
+
+
 def run_slurm_dispatch_script(
     tmp_path: Path, **overrides: str
 ) -> subprocess.CompletedProcess[str]:
