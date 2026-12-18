@@ -1224,7 +1224,7 @@ def test_local_snapshot_reference_parity():
     hash_ids = torch.randint(72, (2, 3, 6))
     token_mask = torch.tensor([[True, False, True], [False, True, True]])
     ref_model = SimpleNamespace(
-        embed=model.embed,
+        embed=lambda ids: model.embed(ids, query_shard=None),
         wkv=lambda x: F.linear(x, model.wkv.weight),
         q_weight=model.q_weight,
         k_weight=model.k_weight,

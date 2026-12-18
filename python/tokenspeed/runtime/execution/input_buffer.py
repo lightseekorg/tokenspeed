@@ -44,6 +44,7 @@ from tokenspeed.runtime.multimodal.inputs import (
     substitute_mm_pad_,
 )
 from tokenspeed.runtime.utils import get_colorful_logger
+from tokenspeed.runtime.utils.env import envs
 from tokenspeed.runtime.utils.nvtx import nvtx_range
 
 if TYPE_CHECKING:
@@ -734,6 +735,25 @@ class InputBuffers:
             return decode_input_ids, rebound_slots
         if self._pad_tape is not None:
             self._pad_tape.run({Reg.TOKENS: total_tokens, Reg.BS: batch_size})
+        elif (
+            not num_extends
+            and self.input_ids_buf.device.type == "npu"
+            and envs.TOKENSPEED_DSV41_ASCEND_DECODE_FUSION.get()
+        ):
+            from tokenspeed.runtime.execution.cache_loc_kernel import reset_decode_tail
+
+            reset_decode_tail(
+                self.input_ids_buf,
+                self.positions_buf,
+                self.mrope_positions_buf,
+                self.req_pool_indices_buf,
+                self.state_write_req_pool_indices_buf,
+                self.seq_lens_buf,
+                self.input_lengths_buf,
+                total_tokens,
+                batch_size,
+                self.state_write_padding_pool_index,
+            )
         else:
             if total_tokens < self.max_num_tokens:
                 self.input_ids_buf[total_tokens:].fill_(1)

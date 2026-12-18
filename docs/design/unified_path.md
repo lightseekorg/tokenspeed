@@ -2241,6 +2241,14 @@ gather scratch use the memory saver's workspace region.
 On Ascend 950, V4.1 DSpark and its target project the shared BF16 vocabulary
 weights directly into FP32 logits with the registered GEMM when the numerics
 envelope allows it. The draft Markov walk consumes those FP32 logits.
+With `TOKENSPEED_DSV41_ASCEND_DECODE_FUSION=1`, an eligible Ascend 950
+target also owns one nonpersistent transposed BF16 copy of the 129280 by
+5120 vocabulary weight. Both the target and the step-major greedy draft
+can use that copy for 768 through 1024 rows in multiples of 16. The drafter
+checks weight identity before reusing it. Weight preparation refreshes the
+copy in place so graph replay retains the same address. Smaller projections
+continue to use the original parameter.
+
 DFlash2 retains a replicated head for its rank-local candidate selector.
 
 Draft heads with uniform, unpadded vocabulary shards select shard-local

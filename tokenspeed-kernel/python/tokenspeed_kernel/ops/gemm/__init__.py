@@ -2387,6 +2387,13 @@ def dsv4_linear_fp32(
         "has_tokens": hidden_states.numel() > 0,
         "hidden_inner_stride_one": hidden_states.stride(-1) == 1,
         "hidden_rank": hidden_states.ndim,
+        "head_kn": (
+            weight.shape == (129280, 5120)
+            and weight.t().is_contiguous()
+            and hidden_states.ndim == 2
+            and 768 <= hidden_states.shape[0] <= 1024
+            and hidden_states.shape[0] % 16 == 0
+        ),
         "weight_contiguous": weight.is_contiguous(),
         "ll_bf16_supported": (
             hidden_states.ndim == 2

@@ -1657,7 +1657,15 @@ class DeepseekV41DSpark(BaseDrafter):
         logits_input = (
             draft_hidden.transpose(0, 1).contiguous() if step_major else draft_hidden
         )
-        local_logits = self.model.local_base_logits(logits_input, self.lm_head.weight)
+        local_logits = None
+        if step_major and self.target_model is not None:
+            local_logits = self.target_model.logits_processor.try_nn_head(
+                logits_input, self.lm_head.weight
+            )
+        if local_logits is None:
+            local_logits = self.model.local_base_logits(
+                logits_input, self.lm_head.weight
+            )
         if step_major:
             # Keep [batch, block, vocab] shape while each [:, step, :] slice is
             # contiguous [batch, vocab] for zero-copy DeepGEMM + argmax.

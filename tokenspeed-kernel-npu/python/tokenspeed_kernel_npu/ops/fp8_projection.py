@@ -112,6 +112,17 @@ def ascend_deepgemm_bf16_linear_fp32(hidden_states, weight, *, enable_pdl):
     return out
 
 
+def ascend_deepgemm_bf16_head_kn_fp32(hidden_states, weight, *, enable_pdl):
+    """Project against the contiguous K-by-vocabulary cache in FP32."""
+    if enable_pdl:
+        raise ValueError("Ascend BF16 GEMM does not support PDL")
+    out = hidden_states.new_empty(
+        (hidden_states.shape[0], weight.shape[0]), dtype=torch.float32
+    )
+    deep_gemm.bf16_gemm_nn(hidden_states.contiguous(), weight.t(), out)
+    return out
+
+
 def ascend_deepgemm_bf16_add_fp32(
     hidden_states: torch.Tensor, weight: torch.Tensor, out: torch.Tensor
 ) -> torch.Tensor:

@@ -46,6 +46,18 @@ if current_platform().is_ascend_950 and has_optional_package("deep_gemm"):
         },
         priority=Priority.PERFORMANT,
     )(ImportRef(_module, "ascend_deepgemm_bf16_linear_fp32"))
+    register_kernel(
+        "gemm",
+        "dsv4_linear_fp32",
+        name="ascend_deepgemm_bf16_head_kn_fp32",
+        solution="deepgemm",
+        capability=_ascend,
+        signatures=format_signatures(
+            ("hidden_states", "weight"), "dense", {torch.bfloat16}
+        ),
+        traits={"head_kn": frozenset({True})},
+        priority=Priority.SPECIALIZED,
+    )(ImportRef(_module, "ascend_deepgemm_bf16_head_kn_fp32"))
     _operands = format_signatures(("x", "weight"), "dense", {torch.float8_e4m3fn})
 
     register_kernel(

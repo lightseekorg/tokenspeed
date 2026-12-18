@@ -96,6 +96,7 @@ from tokenspeed_kernel.ops.communication.fabric import (
 from tokenspeed_kernel.ops.embedding import (
     PublishedEngramShard,
     host_gather,
+    publish_engram_pair,
     publish_engram_shard,
 )
 from tokenspeed_kernel.ops.metadata.ngram import (
@@ -123,7 +124,7 @@ from tokenspeed.runtime.layers.quantization.fp8 import Mxfp8Config
 from tokenspeed.runtime.model_loader.weight_utils import default_weight_loader
 from tokenspeed.runtime.models.engram_group_store import join_engram_group
 from tokenspeed.runtime.utils import get_colorful_logger
-from tokenspeed.runtime.utils.env import global_server_args_dict
+from tokenspeed.runtime.utils.env import envs, global_server_args_dict
 
 logger = get_colorful_logger(__name__)
 
@@ -867,6 +868,7 @@ class PeerEngramGroup:
         self.capacity = capacity
         self.ready = False
         self.tables: list[RowShardedEngramEmbedding] = []
+        self.pair = None
 
     def bind(self, table: RowShardedEngramEmbedding, rows: int) -> tuple[int, int, int]:
         self.tables.append(table)
@@ -878,6 +880,25 @@ class PeerEngramGroup:
         return min(start, rows), min(start + shard_rows, rows), shard_rows
 
     def publish_loaded(self) -> None:
+        if (
+            self.device.type == "npu"
+            and len(self.tables) == 2
+            and envs.TOKENSPEED_DSV41_ASCEND_DECODE_FUSION.get()
+        ):
+            self.pair = publish_engram_pair(
+                self.group,
+                self.device,
+                self.tables,
+                columns=self.columns,
+                capacity=self.capacity,
+            )
+            for table, view in zip(self.tables, self.pair.views, strict=True):
+                table.peer_fetch = view
+                table.weight.data = table.weight.new_empty(0)
+                table.scale.data = table.scale.new_empty(0)
+            self.tables.clear()
+            self.ready = True
+            return
         for table in self.tables:
             table.peer_fetch = publish_engram_shard(
                 self.group,
@@ -1634,8 +1655,6 @@ class DeepseekV41Engram(nn.Module):
                 self.mxfp8_rows(hash_ids) if prefetched is None else prefetched
             )
             kv, _ = self.wkv(codes, block_scale=scales, output_dtype=torch.bfloat16)
-        elif prefetched is not None:
-            raise ValueError("Prefetched Engram rows need the MXFP8 lookup")
         elif (
             self.embed.peer_fetch is not None
             and isinstance(self.wkv.quant_method, Fp8LinearMethod)
@@ -1643,13 +1662,19 @@ class DeepseekV41Engram(nn.Module):
             and self.wkv.quant_method.projection_weight_scales.dtype == torch.int16
             and (query_shard is None or query_shard.size == 1)
         ):
-            codes, scales = self.embed.peer_fetch.fp8_rows(hash_ids)
+            codes, scales = (
+                self.embed.peer_fetch.fp8_rows(hash_ids)
+                if prefetched is None
+                else prefetched
+            )
             kv, _ = self.wkv(
                 codes.flatten(-2),
                 block_scale=scales.flatten(-2),
                 output_dtype=torch.bfloat16,
             )
         else:
+            if prefetched is not None:
+                raise ValueError("Prefetched Engram rows need the MXFP8 lookup")
             embeddings = self.embed(hash_ids, query_shard=query_shard).flatten(-2)
             if hidden_states.numel() == 0:
                 return hidden_states

@@ -18,11 +18,14 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
+import os
 from dataclasses import dataclass
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.warmup import kernel_launcher, register_triton_warmup
+
+_FUSE_VERIFY4 = os.getenv("TOKENSPEED_DSV41_ASCEND_DECODE_FUSION") == "1"
 
 
 @dataclass(frozen=True)
@@ -342,6 +345,102 @@ def _prepare_ngram_hash(
                     tl.store(prefix + rows * 3 + col, value, empty)
 
 
+@triton.jit(
+    do_not_specialize=_BATCH_SCALARS,
+    do_not_specialize_on_alignment=_SEED_VIEWS,
+)
+def _prepare_ngram_verify4(
+    snapshots,
+    positions,
+    reset,
+    slots,
+    cache_lengths,
+    ends,
+    tail,
+    needs_seed,
+    ids,
+    bounded_ids,
+    previous,
+    token_mask,
+    prefix,
+    hashes,
+    token_map,
+    primes,
+    reciprocals,
+    offsets,
+    multipliers,
+    total,
+    capacity,
+    bs,
+    uniform_length,
+    check_history,
+    NATIVE_REMAINDER: tl.constexpr,
+    vocab: tl.constexpr,
+    layers: tl.constexpr,
+    heads: tl.constexpr,
+    pad_id: tl.constexpr,
+    ROWS: tl.constexpr,
+    COLS: tl.constexpr,
+):
+    # A program handles one verify sequence. Its four positions share a
+    # slot, a seed decision and the three accepted predecessor tokens.
+    req = tl.program_id(0).to(tl.int64)
+    layer = tl.program_id(1)
+    slot = tl.load(slots + req).to(tl.int64)
+    seed = (tl.load(reset + req) != 0) | (tl.load(needs_seed + slot) != 0)
+    delta = tl.load(cache_lengths + slot).to(tl.int64) - tl.load(positions + req)
+    tl.device_assert((seed == 0) | ((delta >= 0) & (delta <= 1)), "Invalid Engram seed")
+    local = tl.arange(0, ROWS)
+    rows = req * ROWS + local
+    raw = tl.load(ids + rows).to(tl.int64)
+    valid = (raw >= 0) & (raw < vocab)
+    history = ()
+    for d in tl.static_range(3):
+        col = tl.minimum(tl.maximum(d + 1 - delta, 0), 3)
+        initial = tl.load(snapshots + req * 4 + col)
+        accepted = tl.load(tail + slot * 3 + d)
+        value = tl.where(seed, initial, accepted)
+        token = tl.where((value >= 0) & (value < vocab), value, -1)
+        history += (token,)
+        if layer == 0:
+            tl.store(prefix + req * 3 + d, token)
+    lookbacks = ()
+    for d in tl.static_range(1, 4):
+        prev = tl.load(ids + rows - d, local >= d, other=-1).to(tl.int64)
+        prev = tl.where((prev >= 0) & (prev < vocab), prev, -1)
+        for i in tl.static_range(d):
+            prev = tl.where(local == i, history[d - i - 1], prev)
+        lookbacks += (prev,)
+        if layer == 0:
+            tl.store(previous + rows * 3 + d - 1, prev)
+    result = _engram_hash_values(
+        raw,
+        lookbacks,
+        valid,
+        token_map,
+        primes,
+        reciprocals,
+        offsets,
+        multipliers,
+        layer,
+        NATIVE_REMAINDER,
+        heads,
+        pad_id,
+        ROWS,
+        COLS,
+    )
+    head = tl.arange(0, COLS)
+    tl.store(
+        hashes + (rows[:, None] * layers + layer) * 3 * heads + head[None, :],
+        result,
+        head[None, :] < 3 * heads,
+    )
+    if layer == 0:
+        tl.store(token_mask + rows, valid)
+        if bounded_ids is not None:
+            tl.store(bounded_ids + rows, tl.minimum(tl.maximum(raw, 0), vocab - 1))
+
+
 def prepare_ngram_inputs(
     snapshots: torch.Tensor,
     positions: torch.Tensor,
@@ -438,9 +537,16 @@ def prepare_ngram_inputs(
     # Small tiles minimize latency; larger runs amortize programs and skip
     # history reads once all predecessors are inside the packed input.
     rows = 4 if capacity <= 512 else 8 if capacity <= 2048 else 16
-    kernel_launcher(
-        _prepare_ngram_hash, (triton.cdiv(max(capacity, bs), rows), layers)
-    )(
+    run = _prepare_ngram_hash
+    if (
+        _FUSE_VERIFY4
+        and ids.device.type == "npu"
+        and uniform_length == 4
+        and capacity == total == bs * 4
+    ):
+        rows = 4
+        run = _prepare_ngram_verify4
+    kernel_launcher(run, (triton.cdiv(max(capacity, bs), rows), layers))(
         snapshots,
         positions,
         reset,
@@ -531,11 +637,24 @@ def _commit_ngram(
     delta = tl.where(rows < num_extends, sizes, count)
     delta = tl.where(live, delta, 0)
     start = tl.full((), 0, sizes.dtype)
-    for chunk in range(0, first, ROWS):
-        start += tl.sum(tl.load(lengths + chunk + tl.arange(0, ROWS)))
-    last = tl.minimum(
-        tl.maximum(start + tl.cumsum(sizes) - sizes + delta - 1, 0), capacity - 1
-    )
+    if ROWS == 4:
+        # Up to 256 lengths. Use one bounded reduction per program, including
+        # ragged and zero-length requests, then a four-request local scan.
+        idx = tl.arange(0, 256)
+        start = tl.sum(tl.load(lengths + idx, idx < first, other=0))
+    else:
+        for chunk in range(0, first, ROWS):
+            start += tl.sum(tl.load(lengths + chunk + tl.arange(0, ROWS)))
+    if ROWS == 4:
+        # Exclusive local prefix without a full vector scan.
+        lane = tl.arange(0, ROWS)
+        before = tl.full((ROWS,), 0, sizes.dtype)
+        for j in tl.static_range(3):
+            val = tl.load(lengths + first + j, first + j < bs, other=0)
+            before += tl.where(lane > j, val, 0)
+    else:
+        before = tl.cumsum(sizes) - sizes
+    last = tl.minimum(tl.maximum(start + before + delta - 1, 0), capacity - 1)
     last = last.to(tl.int64)
     advancing = live & (delta > 0)
     raw = tl.load(ids + last, advancing, other=-1).to(tl.int64)
@@ -655,7 +774,11 @@ def commit_ngram_inputs(
             )
         return
     if bs:
-        rows = _COMMIT_ROWS
+        rows = (
+            4
+            if _FUSE_VERIFY4 and ids.device.type == "npu" and bs <= 256
+            else _COMMIT_ROWS
+        )
         _commit_ngram[(triton.cdiv(bs, rows),)](
             slots,
             lengths,
