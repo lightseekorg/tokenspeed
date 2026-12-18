@@ -7,7 +7,7 @@ NVIDIA GPU with optional multi-token prediction (MTP) speculative decoding.
 
 - Install TokenSpeed with support for the checkpoint's FlashInfer TRT-LLM MoE
   implementation. For instructions, see
-  [Getting started](../guides/getting-started.md).
+  [Get started with TokenSpeed](../guides/getting-started.md).
 - Use one NVIDIA GPU of a supported platform.
 - Get access to `nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4`.
 

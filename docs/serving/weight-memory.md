@@ -129,6 +129,9 @@ not suspend NCCL or release its communication buffers.
 <a id="one-update-cycle"></a>
 ## Complete an update cycle
 
+Check the prerequisites, and then coordinate the update across every serving
+replica.
+
 ### Update prerequisites
 
 Before you update weights:

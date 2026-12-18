@@ -1703,6 +1703,20 @@ class ServerArgs:
                 self.max_cudagraph_capture_size = 80
             else:
                 self.max_cudagraph_capture_size = 160
+            # A derived cap must not drop explicitly requested sizes.
+            if self.cudagraph_capture_sizes:
+                self.max_cudagraph_capture_size = max(
+                    self.max_cudagraph_capture_size, max(self.cudagraph_capture_sizes)
+                )
+        elif (
+            self.cudagraph_capture_sizes
+            and max(self.cudagraph_capture_sizes) > self.max_cudagraph_capture_size
+        ):
+            raise ValueError(
+                f"--cudagraph-capture-sizes includes {max(self.cudagraph_capture_sizes)}, "
+                f"above --max-cudagraph-capture-size {self.max_cudagraph_capture_size}; "
+                "raise the max or drop the larger sizes."
+            )
 
         # Set max number of sequences.
         if self.max_num_seqs is None:
@@ -6343,7 +6357,9 @@ class ServerArgs:
             metavar="MAX_CUDAGRAPH_CAPTURE_SIZE",
             type=int,
             default=ServerArgs.max_cudagraph_capture_size,
-            help="Set the maximum batch size for CUDA graph capture.",
+            help="Set the maximum batch size for CUDA graph capture. The default "
+            "covers --cudagraph-capture-sizes; an explicit max below one of them "
+            "is an error.",
         )
         parser.add_argument(
             "--cudagraph-capture-sizes",

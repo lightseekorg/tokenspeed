@@ -8,7 +8,7 @@ GPUs.
 ## Before you begin
 
 - Install TokenSpeed. For instructions, see
-  [Getting started](../guides/getting-started.md).
+  [Get started with TokenSpeed](../guides/getting-started.md).
 - To use the automatic Muse parser and grammar-backend defaults, install a
   `tokenspeed-smg` build with SMG's Muse Spark support (SMG main from
   2026-10-16 on). Explicit parser and

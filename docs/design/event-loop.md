@@ -779,7 +779,7 @@ those collections, and any automatic one during a decode capture, walk only
 what the captures created; an enforce-eager boot runs none of this.
 `--enable-cudagraph-gc` keeps the heap unfrozen.
 
-### Profiling the issuing thread
+### Issuing-thread profiling
 
 Profiling must include the forward thread that issues device work. Batch and
 request annotations describe the immutable submitted work, not its later
@@ -1102,7 +1102,7 @@ Plugin discovery and creation happen outside the loop. The metrics adapter
 (`ts-metrics`) sends every value change and re-sends an unchanged gauge at
 most once a second; this policy belongs to the adapter, not the scheduler
 loop or individual plugins. See
-[metric output plugins](../metrics-plugins.md) for event semantics,
+[metric output plugins](../guides/metrics-plugins.md) for event semantics,
 registration, and output lifecycle contracts.
 
 Every P/D request owns monotonic first-occurrence lifecycle timestamps on every
@@ -1735,7 +1735,7 @@ The special cases, one sentence each, with where the code is:
   owner refuses a rank whose cache geometry or deployment identity differs
   from the first rank's (`Owner::hello` in
   `ts-control/src/shared_l2/owner.rs`); the
-  [server configuration](../configuration/server.md#shared-l2-pool) has the
+  [server configuration](../configuration/cache-tiers.md#shared-l2-pool) has the
   operator's list.
 * *A hit the proxy Host tier has no room for.* It is a fatal check and not
   a miss: the tier holds at most what the pool pins and is sized past the
@@ -1743,7 +1743,7 @@ The special cases, one sentence each, with where the code is:
 
 Known limit: nothing guards a rank process that was frozen for longer than
 the owner's client timeout; the
-[server configuration](../configuration/server.md#shared-l2-pool) says what
+[server configuration](../configuration/cache-tiers.md#shared-l2-pool) says what
 it can read and write after it resumes, and what an operator does about it.
 
 Without a pool the loop makes none of these calls.

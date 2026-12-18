@@ -1,4 +1,4 @@
-# The unified decode path
+# Unified decode path
 
 This document records the invariants of the decode execution path after the
 persistent-batch unification: eager decode and CUDA-graph decode share one
@@ -373,7 +373,7 @@ separate communicator stream cannot race input production or output
 consumption. Exiting the context, including through an exception, restores
 the prior communicator state.
 
-### Rebinding a cache pool
+### Cache pool rebinding
 
 Prefill autotune and graph capture use distinct writable pages per fabricated
 request and disjoint physical parents per cache group. Groups can share byte
@@ -2462,7 +2462,7 @@ GEMM arithmetic.
 
 ## Recurrent prefill subgraphs (KDA, Mamba2, GDN)
 
-### Capturing recurrent layers in the outer graph
+### Recurrent layer capture in the outer graph
 
 `CapacityPrefillBackend` (`state/prefill_capacity.py`) owns this contract for
 KDA, Mamba2, and GDN. Each subclass declares the forwards it admits, the
