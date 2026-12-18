@@ -97,10 +97,10 @@ TEST(CacheDataFlow, HostSuffixReturnsIndependentTierResultsAndLeavesItsInputUnch
     const PrefixProbe::Tier device = prober.ProbeTier(prompt, *keys, store.MatchOrder(), /*claim_partial=*/true);
     ASSERT_EQ(device.num_common_tokens, 4);
     const auto visible = prober.ProbeHostSuffix(prompt, *keys, store.MatchOrder(), /*above_tokens=*/4,
-                                                /*extra_hits=*/nullptr, device);
+                                                /*extra_hits=*/nullptr, device, /*assume_remote_hits=*/false);
     const std::unordered_set<CacheKey, CacheKeyHash> assumed{(*keys)[0][2]};
-    const auto extended =
-        prober.ProbeHostSuffix(prompt, *keys, store.MatchOrder(), /*above_tokens=*/4, &assumed, device);
+    const auto extended = prober.ProbeHostSuffix(prompt, *keys, store.MatchOrder(), /*above_tokens=*/4, &assumed,
+                                                 device, /*assume_remote_hits=*/false);
     EXPECT_EQ(device.num_common_tokens, 4);
     EXPECT_EQ(device.full_page_tokens, 4);
     ASSERT_EQ(device.per_group.size(), 1u);

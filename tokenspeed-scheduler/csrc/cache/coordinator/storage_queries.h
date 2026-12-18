@@ -123,7 +123,7 @@ public:
 private:
     StorageReservation reserveStoragePrefix(const PromptPrefix& prompt, std::span<const CacheKey> hits,
                                             std::size_t max_blocks, HostLandingBudget* budget,
-                                            const BlockPool* source_pool, bool assume_remote_hits = false);
+                                            const BlockPool* source_pool, bool assume_remote_hits);
     // The complete dependency set selected by a matcher, with each key's
     // absolute logical block index (including holes before an SWA window);
     // floor_tokens is the tier's floor, where a token-spanned group's hits

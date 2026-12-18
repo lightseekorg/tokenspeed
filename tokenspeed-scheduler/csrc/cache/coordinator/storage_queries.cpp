@@ -220,7 +220,7 @@ StorageQuery StorageQueries::MissingStorageKeys(const PromptPrefix& prompt, std:
                 ? std::optional{TailPublication{.tail_tokens = boundary.tail_tokens, .hash = boundary.hash}}
                 : std::nullopt;
         const auto suffix = prober_.ProbeHostSuffix(candidate, *local.group_keys, store_.MatchOrder(), local_tokens,
-                                                    &possible, local.device);
+                                                    &possible, local.device, /*assume_remote_hits=*/false);
         const PrefixProbe::Tier& probe = suffix.host;
         _assert(probe.num_common_tokens == candidate.max_tokens, "an optimistic candidate must match completely");
         std::vector<CacheKey> additional;
@@ -255,7 +255,7 @@ StorageQuery StorageQueries::MissingStorageKeys(const PromptPrefix& prompt, std:
 
 StorageReservation StorageQueries::ReserveStoragePrefix(const PromptPrefix& prompt, std::span<const CacheKey> hits,
                                                         std::size_t max_blocks) {
-    return reserveStoragePrefix(prompt, hits, max_blocks, nullptr, nullptr);
+    return reserveStoragePrefix(prompt, hits, max_blocks, nullptr, nullptr, /*assume_remote_hits=*/false);
 }
 
 bool HostLandingBudget::Charge(std::uint32_t group, std::int32_t bucket, std::int32_t shards, bool destination) {
@@ -412,7 +412,7 @@ std::int32_t StorageQueries::ResumableStorageTokens(const PromptPrefix& prompt, 
     const PrefixProbe::Tier device_only =
         prober_.ProbeTier(prompt, group_keys, store_.MatchOrder(), /*claim_partial=*/true);
     const auto suffix = prober_.ProbeHostSuffix(prompt, group_keys, store_.MatchOrder(), device_only.num_common_tokens,
-                                                &remote, device_only);
+                                                &remote, device_only, /*assume_remote_hits=*/false);
     return std::max(device_only.num_common_tokens, suffix.host.num_common_tokens);
 }
 
@@ -427,7 +427,7 @@ PrefixProber::PrefixListing StorageQueries::ListWithDisk(const PromptPrefix& pro
         prober_.ProbeTier(prompt, group_keys, store_.MatchOrder(), /*claim_partial=*/true);
     // The Disk's keys stand in as Host hits, as for a Disk prefetch.
     const auto suffix = prober_.ProbeHostSuffix(prompt, group_keys, store_.MatchOrder(), device_only.num_common_tokens,
-                                                &disk, device_only);
+                                                &disk, device_only, /*assume_remote_hits=*/false);
     if (suffix.host.num_common_tokens <= device_only.num_common_tokens) return {};
     PrefixProber::PrefixListing out{.num_tokens = suffix.host.num_common_tokens};
     bool missing = false;

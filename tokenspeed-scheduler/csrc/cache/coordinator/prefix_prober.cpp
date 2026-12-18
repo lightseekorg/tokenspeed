@@ -92,7 +92,8 @@ bool PrefixProber::EvictionStoresExtendPrefix(const PromptPrefix& prompt, const 
         return false;
     }
     const HostSuffixProbe suffix =
-        ProbeHostSuffix(prompt, *visible.group_keys, store_.MatchOrder(), hit, &evictor_.PendingKeys(), visible.device);
+        ProbeHostSuffix(prompt, *visible.group_keys, store_.MatchOrder(), hit, &evictor_.PendingKeys(), visible.device,
+                        /*assume_remote_hits=*/false);
     return suffix.host.num_common_tokens > hit;
 }
 
@@ -269,7 +270,7 @@ PrefixProbe PrefixProber::probeDecodeHistoryPrefix(const PromptPrefix& prompt,
         };
         HostSuffixProbe suffix =
             ProbeHostSuffix(pages, *probe.group_keys, history_match_order, probe.device_only_hit_tokens,
-                            /*extra_hits=*/nullptr, std::move(probe.device));
+                            /*extra_hits=*/nullptr, std::move(probe.device), /*assume_remote_hits=*/false);
         probe.device = std::move(suffix.device);
         probe.host = std::move(suffix.host);
     }
@@ -515,9 +516,10 @@ bool PrefixProber::stateGroupsAcceptBoundary(std::span<const std::size_t> match_
         tail_key.group_id = store_.Groups()[i].Id();
         const std::span<const CacheKey> keys =
             tail_tokens > 0 ? std::span<const CacheKey>{&tail_key, 1} : std::span<const CacheKey>{};
-        auto probe = probeGroupBoundary<CacheTier::kDevice>(i, prefix_hashes, /*floor_tokens=*/0, full_tokens,
-                                                            tail_tokens, keys, /*include_page_hits=*/false,
-                                                            std::move(hits), /*extra_hits=*/nullptr);
+        auto probe =
+            probeGroupBoundary<CacheTier::kDevice>(i, prefix_hashes, /*floor_tokens=*/0, full_tokens, tail_tokens, keys,
+                                                   /*include_page_hits=*/false, std::move(hits), /*extra_hits=*/nullptr,
+                                                   /*assume_remote_hits=*/false);
         hits = std::move(probe.hits);
         if (probe.accepts) continue;
         if (!allow_host) return false;
@@ -574,7 +576,8 @@ PrefixProbe::Tier PrefixProber::ProbeTier(const PromptPrefix& prompt, std::span<
         // when State is missing. Shorter boundaries can reject State before
         // filling history hit arrays.
         if (kv_settled && !stateGroupsAcceptBoundary(match_order, prompt.prefix_hashes, page_tokens, tail_tokens,
-                                                     published_hash, /*allow_host=*/false, /*extra_hits=*/nullptr)) {
+                                                     published_hash, /*allow_host=*/false, /*extra_hits=*/nullptr,
+                                                     /*assume_remote_hits=*/false)) {
             return true;
         }
         tail.tail_tokens = tail_tokens;
@@ -592,7 +595,7 @@ PrefixProbe::Tier PrefixProber::ProbeTier(const PromptPrefix& prompt, std::span<
                 i, prompt.prefix_hashes, /*floor_tokens=*/0, page_tokens, tail_tokens, tail.group_keys[i],
                 /*include_page_hits=*/true,
                 GroupBoundaryHits{.tail = std::move(tail.per_group[i]), .pages = std::move(page_hits[i])},
-                /*extra_hits=*/nullptr);
+                /*extra_hits=*/nullptr, /*assume_remote_hits=*/false);
             const bool accepts = probe.accepts;
             tail.per_group[i] = std::move(probe.hits.tail);
             page_hits[i] = std::move(probe.hits.pages);
@@ -854,7 +857,7 @@ PrefixProber::HostSuffixProbe PrefixProber::ProbeHostSuffix(
             auto probe = probeGroupBoundary<CacheTier::kDevice>(
                 i, prompt.prefix_hashes, split_tokens, page_tokens, tail_tokens, device_tail.group_keys[i],
                 /*include_page_hits=*/false, GroupBoundaryHits{.tail = std::move(device_tail.per_group[i])},
-                /*extra_hits=*/nullptr);
+                /*extra_hits=*/nullptr, /*assume_remote_hits=*/false);
             kv_tail_on_device = probe.accepts;
             device_tail.per_group[i] = std::move(probe.hits.tail);
         }
@@ -920,7 +923,7 @@ PrefixProber::HostSuffixProbe PrefixProber::ProbeHostSuffix(
             auto probe = probeGroupBoundary<CacheTier::kDevice>(
                 i, prompt.prefix_hashes, split_tokens, page_tokens, tail_tokens, keys, /*include_page_hits=*/true,
                 GroupBoundaryHits{.tail = std::move(device_tail.per_group[i]), .pages = std::move(device_hits[i])},
-                /*extra_hits=*/nullptr);
+                /*extra_hits=*/nullptr, /*assume_remote_hits=*/false);
             device_tail.per_group[i] = std::move(probe.hits.tail);
             device_hits[i] = std::move(probe.hits.pages);
             if (probe.accepts) {
@@ -995,7 +998,8 @@ PrefixProbe PrefixProber::probePrefixWithOrder(const PromptPrefix& prompt, std::
     const std::int32_t device_tokens = out.device.num_common_tokens;
     out.device_only_hit_tokens = device_tokens;
     HostSuffixProbe suffix = ProbeHostSuffix(prompt, *out.group_keys, match_order, device_tokens,
-                                             /*extra_hits=*/nullptr, std::move(out.device));
+                                             /*extra_hits=*/nullptr, std::move(out.device),
+                                             /*assume_remote_hits=*/false);
     out.device = std::move(suffix.device);
     out.host = std::move(suffix.host);
     if (out.host.num_common_tokens <= device_tokens) {

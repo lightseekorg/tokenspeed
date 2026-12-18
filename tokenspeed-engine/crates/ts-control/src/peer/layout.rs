@@ -1466,7 +1466,7 @@ mod tests {
         assert!(!covers_interval(&contract, 0, 16, &expected[1..]));
         // Duplicate slot fails.
         let mut dup = expected.clone();
-        dup.push(expected[0].clone());
+        dup.push(expected[0]);
         assert!(!covers_interval(&contract, 0, 16, &dup));
         // Extra out-of-range slot fails.
         let mut extra = expected;

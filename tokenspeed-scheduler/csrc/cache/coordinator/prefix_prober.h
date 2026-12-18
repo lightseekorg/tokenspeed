@@ -147,7 +147,7 @@ public:
     HostSuffixProbe ProbeHostSuffix(const PromptPrefix& prompt, std::span<const std::vector<CacheKey>> group_keys,
                                     std::span<const std::size_t> match_order, std::int32_t above_tokens,
                                     const std::unordered_set<CacheKey, CacheKeyHash>* extra_hits,
-                                    PrefixProbe::Tier device, bool assume_remote_hits = false) const;
+                                    PrefixProbe::Tier device, bool assume_remote_hits) const;
     // The boundaries a tier may resume at, longest first: the tails published
     // inside each page under its prior that the prompt's own tokens reach and the
     // page boundaries themselves, from the page containing `from_tokens` down to
@@ -186,11 +186,11 @@ private:
                                           std::span<const CacheKey> tail_keys, bool include_page_hits,
                                           GroupBoundaryHits hits,
                                           const std::unordered_set<CacheKey, CacheKeyHash>* extra_hits,
-                                          bool assume_remote_hits = false) const;
+                                          bool assume_remote_hits) const;
     bool stateGroupsAcceptBoundary(std::span<const std::size_t> match_order, std::span<const std::string> prefix_hashes,
                                    std::int32_t full_tokens, std::int32_t tail_tokens, const ContentHash& tail_hash,
                                    bool allow_host, const std::unordered_set<CacheKey, CacheKeyHash>* extra_hits,
-                                   bool assume_remote_hits = false) const;
+                                   bool assume_remote_hits) const;
     PrefixProbe probePrefixWithOrder(const PromptPrefix& prompt, std::span<const std::size_t> match_order,
                                      bool claim_partial) const;
     // ProbeDecodePrefix's Device history and whole-page Host suffix.
