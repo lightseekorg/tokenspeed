@@ -80,6 +80,8 @@ export interface Recipe {
   family: string;
   name: string;
   page: string;
+  /** Offer the model only in its own page's builder, not in the full one. */
+  pageOnly?: boolean;
   variants: Variant[];
 }
 
@@ -1405,6 +1407,7 @@ export const recipes: Recipe[] = [
     family: "Qwen",
     name: "Qwen3.8-2.4T-A95B",
     page: "qwen3-8",
+    pageOnly: true,
     variants: [
       {
         id: "tp16",
@@ -1448,6 +1451,7 @@ export const recipes: Recipe[] = [
     family: "Qwen",
     name: "Qwen3.8-27B",
     page: "qwen3-8",
+    pageOnly: true,
     variants: [
       {
         id: "nvidia",
