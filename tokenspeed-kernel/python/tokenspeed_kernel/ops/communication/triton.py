@@ -932,8 +932,7 @@ _RSAG_MIN_BLOCKS = 4
 _RSAG_MAX_BLOCKS = 32
 _RSAG_TOKEN_ALL_GATHER_BLOCKS = 96
 # Larger gathers stream through the same slots without tripling prefill capacity.
-# Each slot costs one cross-rank barrier: [8192, 7168] over 8 ranks took 976 us at 2 MiB, 193 at 32.
-_AG_SLOT_BYTES = 32 << 20
+_AG_SLOT_BYTES = 2 << 20
 
 
 def nvidia_rsag_get_launch_config(
@@ -1209,7 +1208,10 @@ def nvidia_create_rsag_state(
     # so we don't accidentally re-enable autograd just to escape inference.
     elements = max_tokens * hidden_size
     rs_elements = (elements + 7) // 8 * 8
-    slot_vecs = min(rs_elements // 8, _AG_SLOT_BYTES // 16)
+    # An eighth of the workspace, at least 2 MiB: a gather takes at most 8 barrier rounds.
+    slot_vecs = min(
+        rs_elements // 8, max(_AG_SLOT_BYTES // 16, triton.cdiv(rs_elements // 8, 8))
+    )
     control_words = _RSAG_TOKEN_ALL_GATHER_BLOCKS
     with torch.inference_mode(False), torch.no_grad():
         storage = symm_mem.empty(
