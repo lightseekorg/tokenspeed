@@ -191,10 +191,12 @@ class Mxfp8Mxfp4Config(Mxfp8Config):
 def mxfp8_scale_exponents(scale: torch.Tensor) -> torch.Tensor:
     """Convert positive power-of-two FP32 MXFP8 scales to E8M0 ``uint8`` exponents.
 
-    On CPU, validates that every scale is a positive normal power of two with
-    biased exponent in ``[1, 254]``. On accelerators (CUDA), extracts the IEEE-754
-    exponent bits purely on device without host synchronization so loading tens of
-    thousands of tensors incurs no per-tensor stalls.
+    Validates that every scale is a positive normal power of two with biased
+    exponent in ``[1, 254]``. On CPU an invalid scale raises ``ValueError``. On
+    accelerators (CUDA) the check is an asynchronous device-side assert, so
+    loading tens of thousands of tensors incurs no per-tensor host sync; an
+    invalid scale fails the load at the next synchronization instead of
+    serving weights whose E8M0 scale disagrees with the quantized values.
 
     Args:
         scale: FP32 (or castable floating-point) scale tensor.
@@ -212,13 +214,20 @@ def mxfp8_scale_exponents(scale: torch.Tensor) -> torch.Tensor:
     scale_f32 = scale.float().contiguous()
     bits = scale_f32.view(torch.int32)
     exp = (bits >> 23) & 0xFF
+    # Positive normal power-of-two IEEE-754 float32: sign=0, mantissa=0, and
+    # biased exponent in [1, 254].
+    pow2 = torch.all((bits & 0x807FFFFF) == 0)
+    in_range = torch.all((exp >= 1) & (exp <= 254))
     if scale_f32.device.type == "cpu":
-        # Positive normal power-of-two IEEE-754 float32: sign=0, mantissa=0,
-        # and biased exponent in [1, 254].
-        if not bool(torch.all((bits & 0x807FFFFF) == 0).item()):
+        if not bool(pow2.item()):
             raise ValueError("MXFP8 weight scales must be positive powers of 2")
-        if not bool(torch.all((exp >= 1) & (exp <= 254)).item()):
+        if not bool(in_range.item()):
             raise ValueError("MXFP8 scale exponent out of E8M0 range [1, 254]")
+    else:
+        torch._assert_async(
+            pow2 & in_range,
+            "MXFP8 weight scales must be positive normal powers of 2",
+        )
     return exp.to(torch.uint8)
 
 

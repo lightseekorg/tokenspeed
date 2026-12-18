@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
 
 import pytest
@@ -239,6 +240,37 @@ def test_non_gated_mxfp4_weight_pair_and_checkpoint_loader() -> None:
     assert torch.equal(layer.w2_weight_scale[1], w2_s_full[:, 4:8])
 
 
+def test_shortcut_latent_moe_requires_router_biases() -> None:
+    """Without router_biases the route would leave the sigmoid top-k path."""
+    with pytest.raises(NotImplementedError, match="router_biases"):
+        ShortcutLatentMoE(
+            hidden_size=64,
+            latent_size=32,
+            moe_intermediate_size=32,
+            shared_intermediate_size=0,
+            num_experts=8,
+            top_k=2,
+            routed_scaling_factor=1.0,
+            router_bias_space="score",
+            use_load_balancing_bias=False,
+            clamp_scale=16.0,
+            rms_norm_eps=1e-5,
+            layer_index=0,
+            moe_tp_rank=0,
+            moe_tp_size=1,
+            moe_ep_rank=0,
+            moe_ep_size=1,
+            moe_tp_ep_group=None,
+            shared_tp_rank=0,
+            shared_tp_size=1,
+            shared_tp_group=None,
+            reduce_routed_results=False,
+            reduce_shared_results=False,
+            quant_config=None,
+            prefix="layers.0.mlp",
+        )
+
+
 def test_mxfp8_mxfp4_config_and_registry() -> None:
     assert get_quantization_config("mxfp8_mxfp4") is Mxfp8Mxfp4Config
     assert (
@@ -280,6 +312,24 @@ def test_mxfp8_mxfp4_config_and_registry() -> None:
         ),
         UnquantizedLinearMethod,
     )
+
+
+def test_cuda_qscale_validation_fails_the_load() -> None:
+    """On CUDA an invalid scale is a device-side assert, not a silent truncation.
+
+    Run in a subprocess: a device-side assert poisons the CUDA context.
+    """
+    code = (
+        "import torch\n"
+        "from tokenspeed.runtime.layers.quantization.mxfp8_mxfp4 import "
+        "mxfp8_scale_exponents\n"
+        "mxfp8_scale_exponents(torch.tensor([[1.5]], device='cuda'))\n"
+        "torch.cuda.synchronize()\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, timeout=300
+    )
+    assert result.returncode != 0, result.stdout + result.stderr
 
 
 def test_qscale_weight_conversion_without_cuda_host_sync() -> None:
