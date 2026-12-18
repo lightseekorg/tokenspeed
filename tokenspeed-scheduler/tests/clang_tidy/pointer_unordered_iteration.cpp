@@ -192,7 +192,10 @@ QualType getRangeElementType(QualType range_type, unsigned depth = 0) {
     return findElementTypeFromBegin(record);
 }
 
-enum class ViewCheckResult { kNotAStandardView, kClean, kTraversesPointerUnordered };
+struct StandardViewInfo {
+    bool is_standard_view{false};
+    unsigned pointer_unordered_sources{0};
+};
 
 bool isStandardViewSpec(const ClassTemplateSpecializationDecl* spec) {
     if (spec == nullptr || !isInStdRangesNamespace(spec->getDeclContext()) || spec->getIdentifier() == nullptr) {
@@ -202,51 +205,57 @@ bool isStandardViewSpec(const ClassTemplateSpecializationDecl* spec) {
     return name == "ref_view" || name == "owning_view" || name.ends_with("_view");
 }
 
-ViewCheckResult checkStandardViewType(QualType type, unsigned depth = 0);
+StandardViewInfo inspectStandardViewType(QualType type, unsigned depth = 0);
 
-bool templateArgTraversesPointerUnordered(const TemplateArgument& arg, unsigned depth) {
+unsigned templateArgPointerUnorderedSources(const TemplateArgument& arg, unsigned depth) {
     if (arg.getKind() == TemplateArgument::Pack) {
+        unsigned total = 0;
         for (const TemplateArgument& elem : arg.pack_elements()) {
-            if (templateArgTraversesPointerUnordered(elem, depth)) return true;
+            total += templateArgPointerUnorderedSources(elem, depth);
         }
-        return false;
+        return total;
     }
-    if (arg.getKind() != TemplateArgument::Type) return false;
+    if (arg.getKind() != TemplateArgument::Type) return 0;
     const QualType arg_type = arg.getAsType();
-    return isPointerKeyedUnorderedContainer(arg_type, /*unwrap_pointer=*/false) ||
-           checkStandardViewType(arg_type, depth + 1) == ViewCheckResult::kTraversesPointerUnordered;
+    if (isPointerKeyedUnorderedContainer(arg_type, /*unwrap_pointer=*/false)) {
+        return 1;
+    }
+    return inspectStandardViewType(arg_type, depth + 1).pointer_unordered_sources;
 }
 
-ViewCheckResult checkStandardViewType(QualType type, unsigned depth) {
-    if (type.isNull() || type->isDependentType() || depth >= 16) return ViewCheckResult::kNotAStandardView;
+StandardViewInfo inspectStandardViewType(QualType type, unsigned depth) {
+    if (type.isNull() || type->isDependentType() || depth >= 16) return {};
     type = type.getNonReferenceType().getCanonicalType().getUnqualifiedType();
     const auto* spec = dyn_cast_or_null<ClassTemplateSpecializationDecl>(type->getAsCXXRecordDecl());
-    if (!isStandardViewSpec(spec)) return ViewCheckResult::kNotAStandardView;
+    if (!isStandardViewSpec(spec)) return {};
 
+    StandardViewInfo info;
+    info.is_standard_view = true;
     const llvm::StringRef name = spec->getName();
     if (name == "single_view" || name == "repeat_view" || name == "empty_view" || name == "iota_view") {
-        return ViewCheckResult::kClean;
+        return info;
     }
     const TemplateArgumentList& args = spec->getTemplateArgs();
-    if (name == "ref_view" || name == "owning_view") {
-        if (args.size() >= 1 && args[0].getKind() == TemplateArgument::Type &&
-            isPointerKeyedUnorderedContainer(args[0].getAsType(), /*unwrap_pointer=*/false)) {
-            return ViewCheckResult::kTraversesPointerUnordered;
-        }
-        return ViewCheckResult::kClean;
-    }
     if ((name == "join_view" || name == "join_with_view") && args.size() >= 1 &&
         args[0].getKind() == TemplateArgument::Type) {
         if (isPointerKeyedUnorderedContainer(getRangeElementType(args[0].getAsType()), /*unwrap_pointer=*/false)) {
-            return ViewCheckResult::kTraversesPointerUnordered;
+            ++info.pointer_unordered_sources;
         }
     }
     for (unsigned i = 0; i < args.size(); ++i) {
-        if (templateArgTraversesPointerUnordered(args[i], depth)) {
-            return ViewCheckResult::kTraversesPointerUnordered;
-        }
+        info.pointer_unordered_sources += templateArgPointerUnorderedSources(args[i], depth);
     }
-    return ViewCheckResult::kClean;
+    return info;
+}
+
+unsigned countCallArgViewSources(const CXXOperatorCallExpr* call) {
+    unsigned total = 0;
+    for (unsigned i = 0; i < call->getNumArgs(); ++i) {
+        const Expr* arg = call->getArg(i);
+        if (arg == nullptr || arg->isTypeDependent()) continue;
+        total += inspectStandardViewType(arg->getType()).pointer_unordered_sources;
+    }
+    return total;
 }
 
 bool hasCallOperator(const CXXRecordDecl* record) {
@@ -409,14 +418,12 @@ public:
             if (range_expr == nullptr || range_expr->isTypeDependent() || refersToImplicitRangeVar(range_expr)) {
                 return;
             }
-            const ViewCheckResult view_result = checkStandardViewType(result_type);
-            if (view_result == ViewCheckResult::kTraversesPointerUnordered) {
-                if (checkStandardViewType(range_expr->getType()) != ViewCheckResult::kTraversesPointerUnordered) {
+            const StandardViewInfo view_info = inspectStandardViewType(result_type);
+            if (view_info.is_standard_view) {
+                if (view_info.pointer_unordered_sources >
+                    inspectStandardViewType(range_expr->getType()).pointer_unordered_sources) {
                     diag(loc, kMessage);
                 }
-                return;
-            }
-            if (view_result == ViewCheckResult::kClean) {
                 return;
             }
             if (isPointerKeyedUnorderedContainer(range_expr->getType(), /*unwrap_pointer=*/false)) {
@@ -469,21 +476,13 @@ public:
         auto checkStandardViewCall = [&](const CXXOperatorCallExpr* call) -> bool {
             const FunctionDecl* callee = call->getDirectCallee();
             if (callee == nullptr || !isInsideStdNamespace(callee->getDeclContext())) return false;
-            const ViewCheckResult view_result = checkStandardViewType(call->getType());
-            if (view_result == ViewCheckResult::kNotAStandardView) return false;
-            if (view_result == ViewCheckResult::kTraversesPointerUnordered) {
-                bool already_diagnosed = false;
-                for (unsigned i = 0; i < call->getNumArgs(); ++i) {
-                    const Expr* arg = call->getArg(i);
-                    if (arg != nullptr && !arg->isTypeDependent() &&
-                        checkStandardViewType(arg->getType()) == ViewCheckResult::kTraversesPointerUnordered) {
-                        already_diagnosed = true;
-                        break;
-                    }
-                }
-                if (!already_diagnosed) {
-                    diag(call->getExprLoc(), kMessage);
-                }
+            const StandardViewInfo view_info = inspectStandardViewType(call->getType());
+            if (!view_info.is_standard_view) return false;
+            // Diagnose when the returned view introduces a new pointer-unordered source beyond
+            // those already carried by view arguments (so chaining clean adaptors stays silent
+            // while adding a second independent source or flattening inner sets is still caught).
+            if (view_info.pointer_unordered_sources > countCallArgViewSources(call)) {
+                diag(call->getExprLoc(), kMessage);
             }
             return true;
         };
@@ -506,15 +505,11 @@ public:
                 const llvm::StringRef name = var->getName();
                 if (isNonIteratingRangesCpo(name) || isTwoValueMinMaxCall(name, call)) return;
                 if (isRangePlusPatternCpo(name) && call->getNumArgs() < 3) return;
-                const ViewCheckResult view_result = checkStandardViewType(call->getType());
-                if (view_result == ViewCheckResult::kTraversesPointerUnordered) {
-                    if (checkStandardViewType(call->getArg(1)->getType()) !=
-                        ViewCheckResult::kTraversesPointerUnordered) {
+                const StandardViewInfo view_info = inspectStandardViewType(call->getType());
+                if (view_info.is_standard_view) {
+                    if (view_info.pointer_unordered_sources > countCallArgViewSources(call)) {
                         diag(call->getExprLoc(), kMessage);
                     }
-                    return;
-                }
-                if (view_result == ViewCheckResult::kClean) {
                     return;
                 }
                 if (name == "join" || name == "join_with") {
