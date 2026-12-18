@@ -1644,7 +1644,8 @@ TieredHostAllocation PlanTieredHostAllocation(const CacheStore& store, std::span
         GdsAdmissionConsumer consumer{store, nullptr};
         std::vector<bool> accepted(groups.size(), false);
         std::set<std::pair<std::uint32_t, std::int32_t>> failed_rows;
-        std::size_t first = 0, count = 0;
+        std::size_t first = 0;
+        std::size_t count = 0;
         for (auto end : segment_ends) {
             _assert(end >= first && end <= groups.size(), "Host segments cover rows in order");
             const auto row = end - first == 1 ? std::optional{std::pair{groups[first], buckets[first]}} : std::nullopt;

@@ -63,7 +63,8 @@ public:
         for (std::size_t i = 0; i < order.size(); ++i)
             order.insert(order.end(), children[order[i]].begin(), children[order[i]].end());
         FatalCheck(order.size() == n, "recovery dependencies form a forest");
-        std::vector<std::size_t> sizes(n, 1), heavy(n, n);
+        std::vector<std::size_t> sizes(n, 1);
+        std::vector<std::size_t> heavy(n, n);
         for (auto it = order.rbegin(); it != order.rend(); ++it) {
             const auto v = *it;
             for (auto child : children[v]) {
