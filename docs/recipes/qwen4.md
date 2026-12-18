@@ -7,7 +7,7 @@ MXFP4 weights on AMD.
 
 - Install a TokenSpeed version that supports Qwen4 mixture-of-experts (MoE)
   models. The NVIDIA commands also need NVFP4 KV cache support. For
-  instructions, see [Getting started](../guides/getting-started.md).
+  instructions, see [Get started with TokenSpeed](../guides/getting-started.md).
 - Use a checkpoint with QSA in both the target model and its multi-token
   prediction (MTP) head.
 - Use one of the following GPUs:

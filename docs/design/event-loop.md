@@ -779,7 +779,7 @@ those collections, and any automatic one during a decode capture, walk only
 what the captures created; an enforce-eager boot runs none of this.
 `--enable-cudagraph-gc` keeps the heap unfrozen.
 
-### Profiling the issuing thread
+### Issuing-thread profiling
 
 Profiling must include the forward thread that issues device work. Batch and
 request annotations describe the immutable submitted work, not its later

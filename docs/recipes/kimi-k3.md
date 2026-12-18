@@ -16,7 +16,7 @@ For other deployments, see the following pages:
 ## Before you begin
 
 - Install TokenSpeed. For instructions, see
-  [Getting started](../guides/getting-started.md).
+  [Get started with TokenSpeed](../guides/getting-started.md).
 - Get access to `moonshotai/Kimi-K3`. The SMG packages pinned by TokenSpeed
   resolve this checkpoint directly.
 - Use eight B300 GPUs on NVIDIA, or one node with eight MI350X or MI355X
@@ -40,8 +40,9 @@ The NVIDIA command uses expert parallelism (recommended) and serves the model
 as `kimi-k3`. For plain TP8, turn off **Expert parallelism**, which drops
 `--ep-size 8`.
 
-- **MoE**: The fused MoE path needs Blackwell. On other NVIDIA GPUs, use
-  `--moe-backend triton`.
+- **MoE**: The fused MoE path needs Blackwell. On Hopper, the default
+  `--moe-backend auto` selects the Marlin kernel; the model has no Triton
+  MoE path.
 - **Attention**: The default `tokenspeed_mla` backend uses an FP8 KV cache and
   supports Blackwell. On Hopper, select `--attention-backend flashmla` or
   `mla` with `--kv-cache-dtype bfloat16`.
@@ -171,9 +172,10 @@ on H100 or H200.
 - Install the matching FlashKDA package for `--kda-backend flashkda`. The
   FlashKDA backend selects the prefill scan, while KDA decode and verify use
   the platform-selected kernels.
-- Install `tokenspeed-scheduler>=0.1.27` for the prefill role's decode-slot
-  reserve and the PD lifecycle counters. Rebuild the scheduler from this
-  checkout when testing before the matching wheel is published.
+- Install a `tokenspeed-engine` build that includes the prefill role's
+  decode-slot reserve and the PD lifecycle counters; the serving host uses the
+  scheduler embedded in it. Rebuild `tokenspeed-engine` from this checkout
+  when testing before the matching wheel is published.
 - Use a DeepEP build that provides the legacy `Buffer` API with BF16
   low-latency support for the checkpoint's latent width and top-k. The
   standard K3 geometry is 3584 latent dimensions, top-k 16, and 896 experts:
@@ -206,7 +208,7 @@ engine launcher; they are not complete launcher commands.
 
 1. On each GPU host, install this checkout with the standard dependency
    recipe. For installation details, see
-   [Getting started](../guides/getting-started.md).
+   [Get started with TokenSpeed](../guides/getting-started.md).
 
    ```bash
    bash test/ci_system/install_deps.sh

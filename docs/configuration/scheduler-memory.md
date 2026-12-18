@@ -4,6 +4,9 @@ Use this reference to size scheduler work, prefix and graph execution, and snaps
 
 ## Host memory allocation
 
+The following sections describe how the engine allocates and registers Host
+memory.
+
 ### Host transparent huge pages
 
 On Linux, the launcher defaults `MIMALLOC_ALLOW_THP=0` for all engine ranks

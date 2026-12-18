@@ -1,15 +1,15 @@
 # Model recipes
 
 Choose a model, your hardware, and the features you need to generate a launch
-command. Each model's recipe page has the same builder for that model and
-explains what is specific to the model.
+command. Each model's recipe page explains what is specific to the model, and
+most have the same builder for that model.
 
 <RecipeBuilder default-model="deepseek-v4-1-flash" />
 
 ## Use the builder
 
 Every recipe assumes a TokenSpeed installation from
-[Getting started](../guides/getting-started.md), access to the checkpoints
+[Get started with TokenSpeed](../guides/getting-started.md), access to the checkpoints
 that its command names, and `curl` for the verification requests.
 
 - The builder offers only the hardware that has a command for the selected
@@ -134,7 +134,7 @@ The following settings mean the same in every agentic configuration:
   back-to-back prefill rounds for such a prompt, and with
   `--prefill-interval-min-decoding` M, a prompt waits for the interval only
   while at least M requests are ready to decode. These flags need a
-  `tokenspeed-scheduler` release that includes them.
+  `tokenspeed-engine` release that includes them.
 - `--enable-short-prefill-first` admits prompts with less uncached work first.
   `--enable-mixed-batch` runs a prefill chunk in the same forward as the
   running requests' decode step instead of in a separate round that stalls

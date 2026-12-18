@@ -44,6 +44,7 @@ class _Case:
     kv_len: int
     heads: int
     q_len: int
+    page_size: int = 64
 
     def __post_init__(self):
         if min(self.batch, self.kv_len, self.heads, self.q_len) <= 0:
@@ -58,7 +59,7 @@ class _Case:
 
 def _make_inputs(case, dtype_name, variable_kv, device):
     """Return deterministic Q, paged KV, page tables and request-local KV lengths."""
-    page_size = 64
+    page_size = case.page_size
 
     generator = torch.Generator(device=device).manual_seed(42)
     dtype = {
@@ -347,6 +348,43 @@ def test_packed_workspace_matches_launch_geometry(batch, expected_splits):
     assert workspace == batch * 128 * tiles * splits * 513 * 4
 
 
+@pytest.mark.parametrize(
+    "batch,queries,kv_len,pairs,capacity,expected",
+    [
+        (4, 4, 65536, 74, 6, 6),  # already fits six splits in one wave
+        (16, 4, 65536, 74, 4, 3),  # 144 pairs in two waves
+        (16, 8, 131072, 74, 4, 3),  # 288 pairs in four waves
+        (18, 4, 65536, 74, 4, 4),
+        (16, 4, 65536, 64, 4, 4),
+        (16, 4, 65536, 74, 2, 1),  # two splits would add a full wave
+        (16, 8, 65536, 74, 0, 1),
+        (16, 4, 8192, 74, 4, 1),
+        (24, 4, 65536, 74, 4, 1),
+        (64, 8, 131072, 74, 4, 1),
+    ],
+)
+def test_blackwell_uniform_splits(batch, queries, kv_len, pairs, capacity, expected):
+    import tokenspeed_mla.mla_decode as decode
+
+    _, tiles, _ = compute_q_tile_layout(96, queries, 128)
+    floor = decode._blackwell_split_floor(
+        batch * tiles, math.ceil(kv_len / 128), pairs, capacity
+    )
+    splits, size = decode._get_split_kv_and_workspace_size(
+        batch,
+        tiles,
+        128,
+        512,
+        pairs * 2,
+        kv_len,
+        torch.float8_e4m3fn,
+        (128, 128),
+        floor,
+    )
+    assert splits == expected
+    assert size == (batch * tiles * 128 * expected * 513 * 4 if expected > 1 else 0)
+
+
 @pytest.mark.parametrize("capability", [(0, 0), (9, 0), (10, 1), (11, 0), (12, 0)])
 @pytest.mark.parametrize("is_fp8", [False, True])
 def test_decode_rejects_unsupported_architectures(capability, is_fp8):
@@ -413,6 +451,146 @@ def test_sm107_split_selection_fills_one_wave_of_four_cta_clusters(
     )
     assert splits == expected_splits
     assert size == (batch * q_tiles * 256 * splits * 513 * 4 if splits > 1 else 0)
+
+
+@pytest.mark.parametrize(
+    "batch,rows,kv_len,pairs,expected_tile",
+    [
+        (1, 48, 65536, 102, 128),
+        (4, 128, 1024, 102, 128),
+        (4, 129, 65536, 102, 256),
+        (16, 384, 8192, 102, 256),
+        (16, 384, 65536, 102, 128),
+        (18, 384, 65536, 102, 256),  # Can't split, just over half a wave.
+        (18, 384, 65536, 108, 128),  # Two splits fit on a larger GPU.
+        (32, 320, 65536, 102, 128),
+        (36, 384, 65536, 102, 256),  # Sparse second wave.
+        (64, 384, 131072, 102, 128),
+        (1, 768, 65536, 102, 128),
+        (1, 768, 65536, 95, 256),  # Fewer than 16 splits per tile.
+        (1, 768, 65537, 102, 256),
+        (1, 640, 32768, 102, 128),
+        (64, 768, 131072, 102, 256),
+    ],
+)
+def test_sm107_packed_tile_selection(batch, rows, kv_len, pairs, expected_tile):
+    from tokenspeed_mla.mla_decode import _select_sm107_m_tile
+
+    tile = _select_sm107_m_tile(batch, rows, kv_len, torch.float8_e4m3fn, pairs)
+    assert tile == expected_tile
+    assert _select_sm107_m_tile(batch, rows, kv_len, torch.bfloat16, pairs) == 256
+
+
+@pytest.mark.parametrize(
+    "batch,tiles,kv_len,minimum,expected",
+    [
+        (1, 3, 65536, 1, 32),
+        (1, 3, 131072, 1, 32),
+        (1, 3, 131072, 34, 34),
+        (4, 3, 65536, 1, 8),
+        (16, 1, 65536, 1, 6),
+        (16, 3, 65536, 4, 4),
+        (64, 3, 131072, 1, 1),
+    ],
+)
+def test_sm107_pair_workspace(batch, tiles, kv_len, minimum, expected):
+    from tokenspeed_mla.mla_decode import _get_sm107_split_kv_and_workspace_size
+
+    splits, size = _get_sm107_split_kv_and_workspace_size(
+        batch, tiles, 128, 512, 204, kv_len, minimum
+    )
+    assert splits == expected
+    assert size == (batch * tiles * 128 * splits * 513 * 4 if splits > 1 else 0)
+
+
+@pytest.mark.parametrize(
+    "batch,heads,kv_len,minimum,tail_splits,staged_tiles",
+    [
+        (16, 96, 65536, 1, 3, 3),
+        (16, 80, 65537, 2, 3, 3),
+        (30, 96, 65536, 1, 2, 1),
+        (64, 96, 131072, 1, 2, 1),
+        (4, 96, 131072, 1, 10, 3),
+    ],
+)
+def test_sm107_pair_tail_workspace(
+    monkeypatch, batch, heads, kv_len, minimum, tail_splits, staged_tiles
+):
+    import tokenspeed_mla.mla_decode as decode
+
+    monkeypatch.setattr(decode, "get_max_active_clusters", {2: 102, 4: 42}.__getitem__)
+    plan = decode._plan_sm107_decode(
+        batch, heads * 4, 512, kv_len, minimum, torch.float8_e4m3fn
+    )
+    assert plan.pair_tail and not plan.partial_fp16
+    assert (plan.m_tile, plan.split_kv) == (256, tail_splits)
+    assert plan.workspace_size == batch * staged_tiles * 128 * tail_splits * 513 * 4
+    assert plan.workspace_size <= decode.tokenspeed_mla_decode_workspace_size(
+        batch, heads, 4, 512, minimum, 204
+    )
+
+
+def test_sm107_pair_tail_capacity_and_split_floor(monkeypatch):
+    import tokenspeed_mla.mla_decode as decode
+
+    monkeypatch.setattr(decode, "get_max_active_clusters", {2: 102, 4: 42}.__getitem__)
+    for batch, kv_len, minimum in ((16, 65535, 1), (16, 65536, 3), (64, 65536, 2)):
+        plan = decode._plan_sm107_decode(
+            batch, 384, 512, kv_len, minimum, torch.float8_e4m3fn
+        )
+        assert not plan.pair_tail
+        assert plan.split_kv >= minimum
+
+    # No spare pairs remain to drain the last short chunks.
+    monkeypatch.setattr(decode, "get_max_active_clusters", {2: 96, 4: 40}.__getitem__)
+    plan = decode._plan_sm107_decode(16, 384, 512, 65536, 1, torch.float8_e4m3fn)
+    assert not plan.pair_tail and plan.split_kv == 2
+
+
+@pytest.mark.parametrize(
+    "batch,kv_len,minimum,expected,partial_batches",
+    [
+        (1, 131072, 1, 15, 1),
+        (4, 65536, 1, 5, 4),
+        (4, 131072, 1, 5, 4),
+        (15, 65536, 1, 2, 1),
+        (16, 65536, 1, 2, 2),
+        (16, 131072, 1, 2, 2),
+        (16, 65536, 2, 2, 16),
+        (16, 131072, 5, 5, 16),
+        (64, 131072, 1, 1, 0),
+    ],
+)
+def test_sm107_mixed_grid_split_workspace(
+    monkeypatch, batch, kv_len, minimum, expected, partial_batches
+):
+    import tokenspeed_mla.mla_decode as decode
+
+    # 42 full clusters cover 14 requests. Only the tail needs partials.
+    monkeypatch.setattr(decode, "get_max_active_clusters", {2: 102, 4: 42}.__getitem__)
+    plan = decode._plan_sm107_decode(
+        batch, 768, 512, kv_len, minimum, torch.float8_e4m3fn
+    )
+    assert (plan.m_tile, plan.split_kv) == (256, expected)
+    assert plan.workspace_size == partial_batches * 768 * expected * 513 * 4
+    assert plan.workspace_size <= decode.tokenspeed_mla_decode_workspace_size(
+        batch, 96, 8, 512, minimum, 204
+    )
+
+
+@pytest.mark.parametrize("rows,splits", [(384, 32), (768, 16)])
+def test_sm107_pair_partial_storage(monkeypatch, rows, splits):
+    import tokenspeed_mla.mla_decode as decode
+
+    monkeypatch.setattr(decode, "get_max_active_clusters", {2: 102, 4: 42}.__getitem__)
+    plan = decode._plan_sm107_decode(1, rows, 512, 65536, 1, torch.float8_e4m3fn)
+    assert (plan.m_tile, plan.split_kv) == (128, splits)
+    # The ordinary path must allocate FP32 partials even at high split counts.
+    opt_in = os.environ.get("TOKENSPEED_MLA_FP16_PARTIALS") == "1"
+    assert plan.partial_fp16 == opt_in
+    assert plan.workspace_size == rows * splits * (512 * (2 if opt_in else 4) + 4)
+    small = decode._plan_sm107_decode(4, 384, 512, 65536, 1, torch.float8_e4m3fn)
+    assert small.workspace_size == 4 * 384 * 8 * 513 * 4
 
 
 def test_sm107_split_minimum_is_preserved():
@@ -546,6 +724,9 @@ class TestCompile:
                     use_fp16_softmax={fp16_softmax},
                     reducer_max_splits=32,
                     output_dtype=torch.{output_dtype},
+                    m_tile=256,
+                    partial_fp16=False,
+                    pair_tail=False,
                 )
                 assert compiled is not None
             """)
@@ -579,6 +760,9 @@ def _check_decode_gpu(case, variable_kv, dtype, partial_fp16, min_split_kv):
     decode._FP16_PARTIALS = partial_fp16
 
     q, kv, tables, lengths = _make_inputs(case, dtype, variable_kv, "cuda")
+    if dtype == "fp8":
+        # Exercise the last tile without padding the page table to 128 keys.
+        tables = tables[:, : math.ceil(case.kv_len / case.page_size)].contiguous()
     workspace_bytes = max(
         256 * 1024**2,
         case.batch
@@ -638,6 +822,86 @@ def _check_decode_gpu(case, variable_kv, dtype, partial_fp16, min_split_kv):
         graph.replay()
     torch.cuda.synchronize()
     _check_output(out[indices], expected, dtype)
+
+
+def _check_fp8_split_parity_gpu():
+    import tokenspeed_mla as mla
+
+    case = _Case(8, 81920, 32, 4)
+    query, kv, tables, lengths = _make_inputs(case, "fp8", False, "cuda")
+    # An explicit split floor keeps the partitions identical across schedules.
+    args = dict(
+        query=query,
+        kv_cache=kv,
+        workspace_buffer=torch.empty(256 << 20, dtype=torch.int8, device="cuda"),
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        block_tables=tables,
+        seq_lens=lengths,
+        max_seq_len=case.kv_len,
+        softmax_scale=192**-0.5,
+        causal_mask=True,
+        min_split_kv=9,
+        return_lse=True,
+    )
+    splits = torch.empty_like(lengths)
+    offsets = torch.empty(case.batch + 1, device="cuda", dtype=torch.int32)
+    capacity = mla.tokenspeed_mla_decode_task_capacity(
+        case.batch,
+        case.heads,
+        case.q_len,
+        args["min_split_kv"],
+        mla.get_num_sm(query.device),
+    )
+    tasks = torch.empty(capacity, device="cuda", dtype=torch.int64)
+    mla.tokenspeed_mla_decode_split_kvs(
+        lengths,
+        splits,
+        offsets,
+        tasks,
+        num_heads=case.heads,
+        q_len=case.q_len,
+        max_seq_len=case.kv_len,
+        min_split_kv=args["min_split_kv"],
+        dtype=query.dtype,
+    )
+    compact = dict(
+        block_split_kvs=splits, block_split_offsets=offsets, block_split_tasks=tasks
+    )
+    fixed, fixed_lse = mla.tokenspeed_mla_decode(is_var_seq=False, **args)
+    for plan in ({}, compact):
+        out, lse = mla.tokenspeed_mla_decode(is_var_seq=True, **args, **plan)
+        assert torch.equal(fixed.view(torch.uint8), out.view(torch.uint8))
+        assert torch.equal(fixed_lse.view(torch.uint8), lse.view(torch.uint8))
+
+
+def _check_wide_page_table_gpu():
+    import tokenspeed_mla.mla_decode as decode
+
+    case = _Case(33, 1159, 96, 4)
+    q, kv, tables, lengths = _make_inputs(case, "fp8", False, "cuda")
+    # Only the first few pages of each row are live. The last row starts
+    # beyond 2**31 int32 indices even though the stride itself fits in int32.
+    width = (1 << 31) // (case.batch - 1) + 1
+    wide = torch.empty((case.batch, width), device="cuda", dtype=torch.int32)
+    wide[:, : tables.shape[1]].copy_(tables)
+    kwargs = dict(
+        query=q,
+        kv_cache=kv,
+        workspace_buffer=torch.empty(0, dtype=torch.int8, device="cuda"),
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        seq_lens=lengths,
+        max_seq_len=case.kv_len,
+        softmax_scale=192**-0.5,
+        is_var_seq=False,
+        return_lse=True,
+    )
+    expected = decode.tokenspeed_mla_decode(block_tables=tables, **kwargs)
+    misses = decode._get_compiled_mla_kernel.cache_info().misses
+    actual = decode.tokenspeed_mla_decode(block_tables=wide, **kwargs)
+    assert decode._get_compiled_mla_kernel.cache_info().misses == misses
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
 def _check_packed_gpu():
@@ -1058,7 +1322,18 @@ def _check_sm107_output_gpu(
         decode._SM107_FP16_SOFTMAX = fp16_softmax
 
     q, kv, tables, lengths = _make_inputs(case, "fp8", variable_kv, "cuda")
-    workspace = torch.zeros(256 * 1024**2, dtype=torch.int8, device="cuda")
+    plan = decode._plan_sm107_decode(
+        case.batch,
+        case.q_len * case.heads,
+        512,
+        case.kv_len,
+        min_split_kv,
+        output_dtype,
+    )
+    workspace_bytes = plan.workspace_size
+    # Guard the planned size. A pair grid must not write padded M256 partials.
+    storage = torch.full((workspace_bytes + 256,), -1, dtype=torch.int8, device="cuda")
+    workspace = storage[:workspace_bytes]
     output_elements = case.batch * case.q_len * case.heads * 512
     out_storage = torch.empty(
         output_elements + 64,
@@ -1125,6 +1400,7 @@ def _check_sm107_output_gpu(
             )
             assert relative_rmse < 0.05, f"Relative RMSE too large: {relative_rmse:.6f}"
         assert torch.all(out_storage[output_elements:].view(torch.uint8) == 0xA5)
+        assert torch.all(storage[workspace_bytes:] == -1)
 
     result, lse = _call_sm107_decode(**kwargs)
     assert result.data_ptr() == out.data_ptr()
@@ -1136,9 +1412,129 @@ def _check_sm107_output_gpu(
     with torch.cuda.graph(graph, stream=stream):
         _, lse = _call_sm107_decode(**kwargs)
     out.fill_(0.0)
-    graph.replay()
+    # Consecutive replays exercise stage recycling without host synchronization.
+    for _ in range(8):
+        graph.replay()
     torch.cuda.synchronize()
     check(lse)
+
+
+def _check_sm107_partial_scale_gpu():
+    import tokenspeed_mla.mla_decode as decode
+    import tvm_ffi
+    from cutlass import Float32, Int32
+
+    # Exactly representable split means cancel before a large output scale.
+    # Storing the scaled values in FP16 would overflow both signs.
+    length = 16384
+    q = torch.zeros((1, 4, 96, 576), dtype=torch.float8_e4m3fn, device="cuda")
+    kv = torch.full((length // 64, 64, 576), 4.0, device="cuda")
+    kv[length // 128 :] *= -1
+    kv = kv.to(q.dtype)
+    tables = torch.arange(length // 64, dtype=torch.int32, device="cuda")[None]
+    lengths = torch.tensor([length], dtype=torch.int32, device="cuda")
+    for compact in (True, False):
+        decode._FP16_PARTIALS = compact
+        plan = decode._plan_sm107_decode(1, 384, 512, length, 1, q.dtype)
+        assert plan.partial_fp16 == compact
+        storage = torch.full(
+            (plan.workspace_size + 256,), -1, device="cuda", dtype=torch.int8
+        )
+        out = torch.empty((1, 4, 96, 512), device="cuda", dtype=q.dtype)
+        output, lse = decode.tokenspeed_mla_decode(
+            query=q,
+            kv_cache=kv,
+            workspace_buffer=storage[: plan.workspace_size],
+            kv_lora_rank=512,
+            qk_rope_head_dim=64,
+            block_tables=tables,
+            seq_lens=lengths,
+            max_seq_len=length,
+            softmax_scale=192**-0.5,
+            output_scale=65536.0,
+            out=out,
+            is_var_seq=False,
+            causal_mask=False,
+            min_split_kv=1,
+            enable_pdl=False,
+            return_lse=True,
+        )
+        assert torch.count_nonzero(output.float()) == 0
+        torch.testing.assert_close(lse, torch.full_like(lse, 14.0), rtol=0, atol=1e-5)
+        assert torch.all(storage[plan.workspace_size :] == -1)
+
+    # A direct kernel launch can enable FP16 partials without allocating
+    # scratch. With no reducer the main kernel must apply the scale.
+    direct = decode._get_compiled_sm107_mla_kernel(
+        page_size=64,
+        num_heads=96,
+        seq_len_q=4,
+        is_var_seq=True,
+        causal_mask=False,
+        is_workspace_size_zero=True,
+        use_pdl=False,
+        use_fp16_softmax=False,
+        reducer_max_splits=8,
+        output_dtype=q.dtype,
+        m_tile=128,
+        partial_fp16=True,
+        pair_tail=False,
+    )
+    lengths.fill_(64)
+    with tvm_ffi.use_torch_stream():
+        direct(
+            q[..., :512],
+            q[..., 512:],
+            kv[..., :512],
+            kv[..., 512:],
+            tables,
+            out,
+            lse,
+            None,
+            Int32(1),
+            Int32(0),
+            lengths,
+            None,
+            Float32(192**-0.5),
+            Float32(2.0),
+        )
+    assert torch.all(out.float() == 8.0)
+    assert torch.all(lse == 6.0)
+
+
+def _check_sm107_pair_tail_gpu():
+    import tokenspeed_mla.mla_decode as decode
+
+    # Exercise both split and direct M256 stores using the same compiled kernel.
+    dtype = torch.float8_e4m3fn
+    compiled = decode._get_compiled_sm107_mla_kernel
+    for batch in (16, 64):
+        before = compiled.cache_info().misses
+        _check_sm107_output_gpu(_Case(batch, 65537, 96, 4), True, True, 1, None, dtype)
+        if batch == 64:
+            assert compiled.cache_info().misses == before
+    # Cover the entire unsplit wide walk and the short tail in one launch.
+    _check_sm107_output_gpu(_Case(64, 131072, 96, 4), False, True, 1, None, dtype)
+    # A partially occupied M128 tail, with different page geometry.
+    _check_sm107_output_gpu(
+        _Case(16, 65536, 80, 4, page_size=128), True, False, 1, None, dtype
+    )
+    _check_sm107_output_gpu(_Case(4, 131072, 96, 4), True, True, 1, None, dtype)
+    _check_sm107_output_empty_rows_gpu(96, 1, False, dtype, 65536)
+
+
+def _check_sm107_mixed_schedules_gpu():
+    import tokenspeed_mla.mla_decode as decode
+
+    # Change the number of direct and split requests within one binary.
+    compiled = decode._get_compiled_sm107_mla_kernel
+    for batch, kv_len in ((16, 65536), (4, 65536), (15, 65536), (4, 65537)):
+        before = compiled.cache_info().misses
+        _check_sm107_output_gpu(
+            _Case(batch, kv_len, 96, 8), True, True, 1, None, torch.float8_e4m3fn
+        )
+        if batch != 16:
+            assert compiled.cache_info().misses == before
 
 
 def _check_sm107_retained_max_gpu(min_split_kv, fp16_softmax, tile_scores):
@@ -1216,13 +1612,15 @@ def _check_sm107_retained_max_gpu(min_split_kv, fp16_softmax, tile_scores):
     check(lse)
 
 
-def _check_sm107_output_empty_rows_gpu(heads, min_split_kv, fp16_softmax, output_dtype):
+def _check_sm107_output_empty_rows_gpu(
+    heads, min_split_kv, fp16_softmax, output_dtype, max_seq_len
+):
     import tokenspeed_mla.mla_decode as decode
 
     warnings.simplefilter("error")
     decode._SM107_FP16_SOFTMAX = fp16_softmax
 
-    # 64 requests also run 2-CTA fallback clusters. K = 0 rows and K < q_len
+    # H12 exercises a dedicated pair on FP8 output. K = 0 rows and K < q_len
     # rows have query tokens with no visible key; 5-page tables end inside the
     # last 128-token tile. H=96 packs 384 rows, so the last M tile is half full.
     case = _Case(64, 300, heads, 4)
@@ -1247,7 +1645,7 @@ def _check_sm107_output_empty_rows_gpu(heads, min_split_kv, fp16_softmax, output
         qk_rope_head_dim=64,
         block_tables=tables,
         seq_lens=lengths,
-        max_seq_len=case.kv_len,
+        max_seq_len=max_seq_len,
         softmax_scale=192**-0.5,
         output_scale=1.0,
         out=out,
@@ -1502,9 +1900,13 @@ def _check_per_request_split_gpu(
     seq_lens = torch.tensor(lengths, dtype=torch.int32, device="cuda")
     splits = torch.empty_like(seq_lens)
     offsets = torch.empty(len(lengths) + 1, dtype=torch.int32, device="cuda")
+    # A retained map can span more slots than the current batch needs.
+    # Keep the uniform comparison below its 2 GiB workspace limit.
+    plan_batch = 128 if large_workspace else batch
+    min_split_kv = 4 if large_workspace else 8
     tasks = torch.empty(
         decode.tokenspeed_mla_decode_task_capacity(
-            len(lengths), heads, q_len, 8, decode.get_num_sm(q.device)
+            plan_batch, heads, q_len, min_split_kv, decode.get_num_sm(q.device)
         ),
         dtype=torch.int64,
         device="cuda",
@@ -1513,16 +1915,16 @@ def _check_per_request_split_gpu(
         num_heads=heads,
         q_len=q_len,
         max_seq_len=case.kv_len,
-        min_split_kv=8,
+        min_split_kv=min_split_kv,
         dtype=q.dtype,
     )
     uniform = torch.full_like(seq_lens, 4096)
     tokenspeed_mla_decode_split_kvs(uniform, splits, offsets, tasks, **split_args)
     (uniform_split,) = set(splits.tolist())
-    assert uniform_split >= 8
+    assert uniform_split >= min_split_kv
     tokenspeed_mla_decode_split_kvs(seq_lens, splits, offsets, tasks, **split_args)
     counts = splits.tolist()
-    width = decode._per_request_split_kv_width(case.kv_len, (128, 128), 8)
+    width = decode._per_request_split_kv_width(case.kv_len, (128, 128), min_split_kv)
     assert width == 32
     assert min(counts) == 1 and max(counts) <= width
     assert counts.index(max(counts)) == 0 and counts[3] == 1
@@ -1533,16 +1935,26 @@ def _check_per_request_split_gpu(
     assert counts[0] == width or sum(counts) >= uniform_split * batch
 
     workspace_bytes = decode.tokenspeed_mla_decode_workspace_size(
-        len(lengths), heads, q_len, 512, 8, decode.get_num_sm(q.device)
+        len(lengths), heads, q_len, 512, min_split_kv, decode.get_num_sm(q.device)
     )
-    # Compact head strides cross 2**31 elements; only live partials are touched.
+    rows = heads * q_len
+    if rows > 128:
+        rows = math.ceil(rows / 128) * 128
+    bytes_per_slot = rows * 513 * 4
+    grid_bytes = min(tasks.numel(), batch * width) * bytes_per_slot
     if large_workspace:
+        # The last query tile starts above 2**31 FP32 elements even with
+        # the workspace capped at the grid capacity.
         workspace_bytes = 9 << 30
+        slots = min(workspace_bytes, grid_bytes) // bytes_per_slot
+        assert (q_len - 1) * heads * slots * 512 > 2**31
     workspace = torch.empty(
         workspace_bytes,
         dtype=torch.int8,
         device="cuda",
     )
+    unused = workspace[grid_bytes:]
+    unused.fill_(-1)
     out = torch.empty(
         len(lengths),
         q_len,
@@ -1562,7 +1974,7 @@ def _check_per_request_split_gpu(
         max_seq_len=case.kv_len,
         softmax_scale=192**-0.5,
         out=out,
-        min_split_kv=8,
+        min_split_kv=min_split_kv,
         block_split_kvs=splits,
         block_split_offsets=offsets,
         block_split_tasks=tasks,
@@ -1637,6 +2049,7 @@ def _check_per_request_split_gpu(
     _check_output(out[indices], reference(), dtype_name)
     assert decode._get_compiled_mla_kernel.cache_info().misses == misses
     torch.testing.assert_close(captured_sliced, out[1:], rtol=0, atol=0)
+    assert unused.eq(-1).all()
 
 
 def _check_split_slice_gpu(dtype_name, partial_fp16):
@@ -1974,16 +2387,31 @@ class TestGPU:
             _check_decode_gpu, (case, variable_kv, "bf16", False, min_split_kv), 180
         )
 
+    @pytest.mark.parametrize("page_size", [32, 64, 128])
+    @pytest.mark.parametrize("variable_kv", [False, True])
+    def test_blackwell_shared_kv_ring(self, page_size, variable_kv):
+        # Exercise ring wraparound and partial last tiles on both schedules.
+        case = _Case(16, 32775, 96, 4, page_size)
+        _run_gpu_check(_check_decode_gpu, (case, variable_kv, "fp8", False, 1), 180)
+
+    def test_fp8_page_table_offsets_above_int32(self):
+        _run_gpu_check(_check_wide_page_table_gpu, (), 180)
+
+    def test_fp8_matching_splits_preserve_output_and_lse_bits(self):
+        _run_gpu_check(_check_fp8_split_parity_gpu, (), 180)
+
     def test_packed_q_outputs_lse_tails_and_folded_paths(self):
         _run_gpu_check(_check_packed_gpu, (), 600)
 
     @pytest.mark.parametrize(
         "heads,q_len,causal,large_workspace,batch",
         [
+            (32, 4, True, False, 8),
             (96, 4, True, False, 6),
             (64, 1, True, False, 6),
             (16, 4, False, False, 6),
-            (128, 1, True, True, 6),
+            (128, 1, True, False, 6),
+            (128, 64, True, True, 18),
             (96, 4, True, False, 64),
             (128, 4, True, False, 37),
             (128, 4, True, False, 128),
@@ -2012,6 +2440,62 @@ class TestGPU:
     def test_reducer_capacity_preserves_outputs(self, q_len, causal_mask):
         _run_gpu_check(
             _check_reducer_capacity_preserves_outputs, (q_len, causal_mask), 600
+        )
+
+    @pytest.mark.parametrize("page_size", [32, 64, 128])
+    @pytest.mark.parametrize("heads,q_len", [(24, 4), (96, 8)])
+    def test_sm107_kv_reuse_after_wrap(self, page_size, heads, q_len):
+        if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (
+            10,
+            7,
+        ):
+            pytest.skip("Requires SM107")
+        # Both cluster sizes reuse slots across several turns of the K ring.
+        # Include a partial page, a causal tail and uneven split lengths.
+        case = _Case(4, 32769, heads, q_len, page_size=page_size)
+        _run_gpu_check(
+            _check_sm107_output_gpu,
+            (case, True, True, 3, False, torch.float8_e4m3fn),
+            300,
+        )
+
+    @pytest.mark.parametrize(
+        "check",
+        [
+            _check_sm107_partial_scale_gpu,
+            _check_sm107_mixed_schedules_gpu,
+            _check_sm107_pair_tail_gpu,
+        ],
+    )
+    def test_sm107_partial_results(self, check):
+        if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (
+            10,
+            7,
+        ):
+            pytest.skip("Requires SM107")
+        _run_gpu_check(check, (), 300)
+
+    @pytest.mark.parametrize(
+        "case",
+        [
+            _Case(1, 65536, 96, 8),
+            _Case(1, 16384, 96, 4, page_size=128),
+            _Case(1, 32768, 80, 8, page_size=32),
+            # Multiple requests, a partial M tile and padded reduction lanes.
+            _Case(2, 16385, 80, 4),
+            _Case(5, 16897, 96, 4, page_size=32),
+        ],
+    )
+    def test_sm107_short_pair_walks(self, case):
+        if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (
+            10,
+            7,
+        ):
+            pytest.skip("Requires SM107")
+        _run_gpu_check(
+            _check_sm107_output_gpu,
+            (case, True, True, 1, None, torch.float8_e4m3fn),
+            300,
         )
 
     def test_sm107_default_softmax_accuracy_and_cuda_graph(self):
@@ -2098,7 +2582,13 @@ class TestGPU:
     @pytest.mark.parametrize(
         "case,variable_kv,causal_mask,min_split_kv",
         [
-            # 384 packed rows: the second M tile is half full.
+            # Long contexts use three M128 tiles, with a partial last tile at H80.
+            (_Case(1, 65536, 96, 4), True, True, 1),
+            (_Case(3, 16385, 80, 4), True, True, 3),
+            # One M128 tile, including an odd head count.
+            (_Case(2, 16385, 12, 4), True, False, 1),
+            (_Case(2, 257, 1, 4), True, True, 1),
+            # Short contexts retain the half-full second M256 tile.
             (_Case(2, 300, 96, 4), False, True, 1),
             (_Case(3, 1000, 96, 4), True, True, 3),
             (_Case(2, 300, 96, 4), False, False, 2),
@@ -2169,7 +2659,7 @@ class TestGPU:
     @pytest.mark.parametrize("output_dtype", [torch.float8_e4m3fn, torch.bfloat16])
     @pytest.mark.parametrize("fp16_softmax", [True, False])
     @pytest.mark.parametrize("min_split_kv", [1, 3])
-    @pytest.mark.parametrize("heads", [128, 96])
+    @pytest.mark.parametrize("heads", [128, 96, 12])
     def test_sm107_output_empty_rows(
         self, heads, min_split_kv, fp16_softmax, output_dtype
     ):
@@ -2180,7 +2670,7 @@ class TestGPU:
             pytest.skip("Requires SM107")
         _run_gpu_check(
             _check_sm107_output_empty_rows_gpu,
-            (heads, min_split_kv, fp16_softmax, output_dtype),
+            (heads, min_split_kv, fp16_softmax, output_dtype, 300),
             300,
         )
 

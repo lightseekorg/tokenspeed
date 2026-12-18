@@ -10,7 +10,7 @@ vision encoder, the parsers, and the cache layout are Kimi K3's, so the
 ## Before you begin
 
 - Install TokenSpeed. For instructions, see
-  [Getting started](../guides/getting-started.md).
+  [Get started with TokenSpeed](../guides/getting-started.md).
 - Get access to the `moonshotai/Kimi-K3.1-Pro` target and the
   `Inferact/Kimi-K3.1-Pro-DSpark` draft. The AMD DFlash2 configuration uses
   the `RadixArk/Kimi-K3.1-Dflash2-Preview-v2` draft instead.
@@ -266,7 +266,7 @@ The following constraints apply across deployment topologies:
   indexer follows DeepSeek-V3.2, and loading fails on a `dsa_config` or
   indexer tensor that doesn't match it.
 - **Verify rows**: Speculative verification takes up to 8 query rows per
-  request on Blackwell and up to 6 on gfx950.
+  request on Blackwell and on gfx950.
 - **Tensor parallelism**: The DSA layers run attention TP only. TokenSpeed
   refuses the Kimi K3 QKV and output projection TP subgroups at startup.
 - **Layerwise PD prefill**: A PD prefill server that streams KV layer by layer
