@@ -27,6 +27,11 @@ from functools import partial
 import torch
 from tokenspeed_kernel.ops.gemm import mm
 from tokenspeed_kernel.ops.moe import expert_norm_combine, relu2_moe_routes
+
+# Ergo's routing (FP32 logits, bias-selected sigmoid top-k, weights normalized
+# with a 1e-20 guard) has no registered op with these exact numerics, so the
+# model calls its portable Triton kernel directly.
+from tokenspeed_kernel.ops.moe._triton.ergo_route import ergo_route
 from torch import nn
 
 from tokenspeed.runtime.configs.ergo_config import ErgoConfig
@@ -201,14 +206,13 @@ class ErgoRoutedExperts(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         logits = mm(x, self.gate_kernel, out_dtype=torch.float32)
-        scores = logits.sigmoid()
-        ids = (scores + self.router_bias).topk(self.top_k, sorted=False).indices
-        weights = scores.gather(1, ids)
-        weights = (
-            weights
-            / (weights.sum(1, keepdim=True) + 1e-20)
-            * self.routed_scaling_factor
-        ).to(x.dtype)
+        weights, ids = ergo_route(
+            logits,
+            self.router_bias,
+            top_k=self.top_k,
+            routed_scaling_factor=self.routed_scaling_factor,
+            weights_dtype=x.dtype,
+        )
         routes = relu2_moe_routes(
             x,
             ids,
