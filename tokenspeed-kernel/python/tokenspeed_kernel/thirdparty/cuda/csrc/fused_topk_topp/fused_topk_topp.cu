@@ -20,8 +20,7 @@
 
 // Fused TopK + TopP renorm. Picks one of three branches per row, but launches
 // the same kernels every call so the host-side path is deterministic and
-// CUDA-graph capturable. Per-row dispatch happens inside the apply kernel via
-// topKs[row].
+// CUDA-graph capturable. The two streams own disjoint rows, selected on device.
 
 #include <cuda_runtime.h>
 #include <cub/cub.cuh>
@@ -65,6 +64,11 @@ static inline void launchKernel(bool enable_pdl, KernelFunc kernel, dim3 grid, d
 // In-place skip mode leaves greedy rows and rows that cut nothing as they are.
 __device__ __forceinline__ bool isSkippedRow(int32_t k, float p, int32_t max_topk) {
     return k == 1 || (k > max_topk && p >= 1.0f);
+}
+
+// Normalization and writeback must own exactly the same rows.
+__device__ __forceinline__ bool isTopPRow(int32_t k, float p, bool inPlaceSkip) {
+    return k > K_TOPK_MAX && !(inPlaceSkip && p >= 1.0f);
 }
 
 struct alignas(16) Bounds {
@@ -230,13 +234,8 @@ __global__ void compactKeys(const float* probs, Bounds* bounds, uint64_t* keys, 
     cudaGridDependencySynchronize();
     Bounds* b = bounds + blockIdx.y;
     if (clear) clear += size_t(blockIdx.y) * len;
-    const bool active = b->k != 0;
-    if (!active && !clear) return;
+    if (!b->k) return;
     for (int tile = blockIdx.x; tile < capacity(len) / K_TOPK_MAX; tile += gridDim.x) {
-        if (!active) {
-            clearTile(clear + tile * Tile, min(Tile, len - tile * Tile));
-            continue;
-        }
         compactTile(probs, b, keys, len, tile * Tile, clear);
         __syncthreads();  // Release tile storage only after all readers are done.
     }
@@ -315,7 +314,6 @@ __launch_bounds__(256) __global__ void unifiedInitKernel(
         tpc->len = (topp_active && p < 1.0f) ? vocab_size : 0;
         tpc->previousLen = vocab_size;
         tpc->p = topp_active ? p : 0.0f;
-        tpc->totalSum = 0.0f;
         tpc->sum = 0;
         tpc->kthValueBits = 0;
         tpc->finishedBlockCnt = 0;
@@ -358,329 +356,241 @@ size_t getWorkspaceSize(SizeType32 batchSize, SizeType32 vocabSize) {
     return nv::calc_aligned_size(sizes);
 }
 
-// Per-row apply kernel — branches on top_k[row]:
-//   K_eff <= MAX_K → mode 3.1 / 3.3: sort the K top values, find min(K, P)
-//     cutoff, scatter renormalized values into outProbs[row].
-//   K_eff >  MAX_K → mode 3.2: use the top-p threshold left in the
-//     air_top_p counter, scan the row, renormalize, write outProbs[row].
-//
-// outProbs is pre-zeroed by the compaction grid — both
-// branches write only the kept positions.
-// ROWS_ALIGNED: the caller guarantees every row base of `probs`/`out_probs` is
-// 16B-aligned (both bases 16B-aligned and vocab_size % 4 == 0), so the top-p
-// V-scan can use float4 loads/stores with no peel. Decided host-side in
-// invokeFusedTopKTopP; see the mode 3.2 branch.
-// IN_PLACE: probs is unused (__restrict__ holds); cut rows write their zeros, skipped rows exit.
-template <int BLOCK_SIZE, int ITEMS_PER_THREAD, bool ROWS_ALIGNED, bool IN_PLACE>
+// Only Top-K rows scatter into the output cleared during compaction.
+template <int BLOCK_SIZE, int ITEMS_PER_THREAD, bool IN_PLACE>
 __launch_bounds__(BLOCK_SIZE) __global__ void applyKernel(
-    float const* __restrict__ probs,
-    float const* __restrict__ top_k_vals,
-    int32_t const* __restrict__ top_k_idx,
-    int32_t const* __restrict__ top_ks,
-    float const* __restrict__ top_ps,
-    air_top_p::Counter<float>* __restrict__ topp_counters,
-    float* __restrict__ out_probs,
-    int32_t vocab_size,
-    int32_t max_k,
-    bool enable_pdl) {
-    // PDL: wait for preceding stream work before reading top-k outputs.
-    if (enable_pdl) {
-        cudaGridDependencySynchronize();
-    }
-
+    float const* __restrict__ top_k_vals, int32_t const* __restrict__ top_k_idx,
+    int32_t const* __restrict__ top_ks, float const* __restrict__ top_ps,
+    float* __restrict__ out_probs, int32_t vocab_size) {
+    cudaGridDependencySynchronize();
     constexpr int MAX_K = BLOCK_SIZE * ITEMS_PER_THREAD;
     const int b = blockIdx.x;
-    const int32_t k_raw = top_ks[b];
+    const int k_raw = top_ks[b];
+    if (k_raw > MAX_K || (IN_PLACE && k_raw == 1)) return;
     const float p = top_ps[b];
-    if constexpr (IN_PLACE) {
-        if (isSkippedRow(k_raw, p, max_k)) return;
-    }
 
     // Packed (val ↓, idx ↑) uint64 sort. Upper 32 bits = twiddle_in(val, false)
     // so ascending uint order == descending val order; lower 32 bits = idx so
     // ties on val break by smaller idx first. This makes the sort tie-break
     // deterministic (matches baseline `is_deterministic=True`), independent
-    // of how air_topk_stable's strictly-greater branch happened to order tied
-    // items via atomicAdd. The smem footprint matches what the dummy uint64
-    // pad used to provide, so SM occupancy is unchanged (still 1 block/SM,
-    // which mode 3.2's V-scan needs to keep HBM bandwidth).
+    // of how the candidate writes were ordered.
     using BlockRadixSort = cub::BlockRadixSort<uint64_t, BLOCK_SIZE, ITEMS_PER_THREAD,
                                                 cub::NullType, /*RADIX_BITS=*/6>;
     using BlockScan = cub::BlockScan<float, BLOCK_SIZE>;
-    using BlockReduce = cub::BlockReduce<float, BLOCK_SIZE>;
 
     __shared__ union {
         typename BlockRadixSort::TempStorage sort;
         typename BlockScan::TempStorage scan;
-        typename BlockReduce::TempStorage reduce;
     } temp_storage;
 
-    if (k_raw <= max_k) {
-        // ── Mode 3.1 / 3.3: top-K (post-process for top-P) ──────────────────
-        const int k = min(vocab_size, max(1, k_raw));
+    // ── Mode 3.1 / 3.3: top-K (post-process for top-P) ──────────────────
+    const int k = min(vocab_size, max(1, k_raw));
 
-        __shared__ float s_vals[MAX_K];
-        __shared__ int32_t s_idx[MAX_K];
-        __shared__ float s_cumsum[MAX_K];
-        __shared__ int s_cutoff_j;
-        __shared__ float s_inv_factor;
+    __shared__ float s_vals[MAX_K];
+    __shared__ int32_t s_idx[MAX_K];
+    __shared__ float s_cumsum[MAX_K];
+    __shared__ int s_cutoff_j;
+    __shared__ float s_inv_factor;
 
-        if constexpr (IN_PLACE) {
-            // In place: clear the row (the sort's barriers order the scatter after it).
-            float* row = out_probs + static_cast<size_t>(b) * vocab_size;
-            const int head = min(
-                static_cast<int>(((16u - (reinterpret_cast<uintptr_t>(row) & 15u)) & 15u) >> 2),
-                vocab_size);
-            const int vec_count = (vocab_size - head) >> 2;
-            const int tail_start = head + vec_count * 4;
-            if (static_cast<int>(threadIdx.x) < head) row[threadIdx.x] = 0.0f;
-            float4* row_v = reinterpret_cast<float4*>(row + head);
-            for (int i = threadIdx.x; i < vec_count; i += BLOCK_SIZE) {
-                row_v[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            }
-            if (tail_start + static_cast<int>(threadIdx.x) < vocab_size) {
-                row[tail_start + threadIdx.x] = 0.0f;
-            }
+    if constexpr (IN_PLACE) {
+        // In place: clear the row (the sort's barriers order the scatter after it).
+        float* row = out_probs + static_cast<size_t>(b) * vocab_size;
+        const int head = min(
+            static_cast<int>(((16u - (reinterpret_cast<uintptr_t>(row) & 15u)) & 15u) >> 2),
+            vocab_size);
+        const int vec_count = (vocab_size - head) >> 2;
+        const int tail_start = head + vec_count * 4;
+        if (static_cast<int>(threadIdx.x) < head) row[threadIdx.x] = 0.0f;
+        float4* row_v = reinterpret_cast<float4*>(row + head);
+        for (int i = threadIdx.x; i < vec_count; i += BLOCK_SIZE) {
+            row_v[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         }
+        if (tail_start + static_cast<int>(threadIdx.x) < vocab_size) {
+            row[tail_start + threadIdx.x] = 0.0f;
+        }
+    }
 
-        // Build packed keys, sort ascending → descending val, ascending idx on ties.
-        uint64_t t_keys[ITEMS_PER_THREAD];
-        const size_t row_base = static_cast<size_t>(b) * max_k;
+    // Build packed keys, sort ascending → descending val, ascending idx on ties.
+    uint64_t t_keys[ITEMS_PER_THREAD];
+    const size_t row_base = static_cast<size_t>(b) * MAX_K;
 #pragma unroll
-        for (int i = 0; i < ITEMS_PER_THREAD; ++i) {
-            const int pos = threadIdx.x * ITEMS_PER_THREAD + i;
-            float val;
-            int32_t idx;
-            if (pos < k) {
-                val = top_k_vals[row_base + pos];
-                idx = top_k_idx[row_base + pos];
-            } else {
-                val = -FLT_MAX;
-                idx = INT32_MAX;
-            }
-            uint32_t v_bits = nv::air_topk_stable::twiddle_in<float>(val, /*select_min=*/false);
-            t_keys[i] = (static_cast<uint64_t>(v_bits) << 32) | static_cast<uint32_t>(idx);
+    for (int i = 0; i < ITEMS_PER_THREAD; ++i) {
+        const int pos = threadIdx.x * ITEMS_PER_THREAD + i;
+        float val;
+        int32_t idx;
+        if (pos < k) {
+            val = top_k_vals[row_base + pos];
+            idx = top_k_idx[row_base + pos];
+        } else {
+            val = -FLT_MAX;
+            idx = INT32_MAX;
         }
+        uint32_t v_bits = nv::air_topk_stable::twiddle_in<float>(val, /*select_min=*/false);
+        t_keys[i] = (static_cast<uint64_t>(v_bits) << 32) | static_cast<uint32_t>(idx);
+    }
 
-        BlockRadixSort(temp_storage.sort).Sort(t_keys);
-        __syncthreads();
+    BlockRadixSort(temp_storage.sort).Sort(t_keys);
+    __syncthreads();
 
-        // Unpack into thread-local t_vals (for the upcoming BlockScan) and
-        // mirror to smem so the scatter step can read by sorted position.
-        float t_vals[ITEMS_PER_THREAD];
+    // Unpack into thread-local t_vals (for the upcoming BlockScan) and
+    // mirror to smem so the scatter step can read by sorted position.
+    float t_vals[ITEMS_PER_THREAD];
 #pragma unroll
-        for (int i = 0; i < ITEMS_PER_THREAD; ++i) {
-            const uint64_t key = t_keys[i];
-            const uint32_t v_bits = static_cast<uint32_t>(key >> 32);
-            const int32_t idx = static_cast<int32_t>(static_cast<uint32_t>(key));
-            const float val =
-                nv::air_topk_stable::twiddle_out<float>(v_bits, /*select_min=*/false);
-            t_vals[i] = val;
-            const int pos = threadIdx.x * ITEMS_PER_THREAD + i;
-            s_vals[pos] = val;
-            s_idx[pos] = idx;
-        }
+    for (int i = 0; i < ITEMS_PER_THREAD; ++i) {
+        const uint64_t key = t_keys[i];
+        const uint32_t v_bits = static_cast<uint32_t>(key >> 32);
+        const int32_t idx = static_cast<int32_t>(static_cast<uint32_t>(key));
+        const float val =
+            nv::air_topk_stable::twiddle_out<float>(v_bits, /*select_min=*/false);
+        t_vals[i] = val;
+        const int pos = threadIdx.x * ITEMS_PER_THREAD + i;
+        s_vals[pos] = val;
+        s_idx[pos] = idx;
+    }
 
-        float t_scan[ITEMS_PER_THREAD];
+    float t_scan[ITEMS_PER_THREAD];
 #pragma unroll
-        for (int i = 0; i < ITEMS_PER_THREAD; ++i) {
-            const int pos = threadIdx.x * ITEMS_PER_THREAD + i;
-            t_scan[i] = (pos < k) ? t_vals[i] : 0.0f;
-        }
-        __syncthreads();
-        BlockScan(temp_storage.scan).InclusiveSum(t_scan, t_scan);
-        __syncthreads();
+    for (int i = 0; i < ITEMS_PER_THREAD; ++i) {
+        const int pos = threadIdx.x * ITEMS_PER_THREAD + i;
+        t_scan[i] = (pos < k) ? t_vals[i] : 0.0f;
+    }
+    __syncthreads();
+    BlockScan(temp_storage.scan).InclusiveSum(t_scan, t_scan);
+    __syncthreads();
 
 #pragma unroll
-        for (int i = 0; i < ITEMS_PER_THREAD; ++i) {
-            const int pos = threadIdx.x * ITEMS_PER_THREAD + i;
-            s_cumsum[pos] = t_scan[i];
-        }
-        __syncthreads();
+    for (int i = 0; i < ITEMS_PER_THREAD; ++i) {
+        const int pos = threadIdx.x * ITEMS_PER_THREAD + i;
+        s_cumsum[pos] = t_scan[i];
+    }
+    __syncthreads();
 
-        if (threadIdx.x == 0) {
-            const float sum_topk = s_cumsum[k - 1];
-            const float threshold = p * sum_topk;
-            int j = k - 1;
-            // P >= 1 means no top-P truncation: keep the whole top-K prefix. Scanning the
-            // FP32 prefix sums against the FP32 total would stop as soon as the running sum
-            // reaches the total, dropping tail tokens whose probability is below the total's
-            // ulp although they belong to the kept set.
-            if (p < 1.0f) {
-                for (int i = 0; i < k; ++i) {
-                    if (s_cumsum[i] >= threshold) {
-                        j = i;
-                        break;
-                    }
+    if (threadIdx.x == 0) {
+        const float sum_topk = s_cumsum[k - 1];
+        const float threshold = p * sum_topk;
+        int j = k - 1;
+        // P >= 1 means no top-P truncation: keep the whole top-K prefix. Scanning the
+        // FP32 prefix sums against the FP32 total would stop as soon as the running sum
+        // reaches the total, dropping tail tokens whose probability is below the total's
+        // ulp although they belong to the kept set.
+        if (p < 1.0f) {
+            for (int i = 0; i < k; ++i) {
+                if (s_cumsum[i] >= threshold) {
+                    j = i;
+                    break;
                 }
             }
-            s_cutoff_j = j;
-            const float denom = s_cumsum[j];
-            s_inv_factor = (denom > 1e-30f) ? 1.0f / denom : 0.0f;
         }
-        __syncthreads();
+        s_cutoff_j = j;
+        const float denom = s_cumsum[j];
+        s_inv_factor = (denom > 1e-30f) ? 1.0f / denom : 0.0f;
+    }
+    __syncthreads();
 
-        const int cutoff = s_cutoff_j;
-        const float inv = s_inv_factor;
-        float* out_row = out_probs + static_cast<size_t>(b) * vocab_size;
-        for (int i = threadIdx.x; i <= cutoff; i += BLOCK_SIZE) {
-            const int idx = s_idx[i];
-            if (static_cast<unsigned>(idx) < static_cast<unsigned>(vocab_size)) {
-                out_row[idx] = s_vals[i] * inv;
+    const int cutoff = s_cutoff_j;
+    const float inv = s_inv_factor;
+    float* out_row = out_probs + static_cast<size_t>(b) * vocab_size;
+    for (int i = threadIdx.x; i <= cutoff; i += BLOCK_SIZE) {
+        const int idx = s_idx[i];
+        if (static_cast<unsigned>(idx) < static_cast<unsigned>(vocab_size)) {
+            out_row[idx] = s_vals[i] * inv;
+        }
+    }
+}
+
+// Keep the original 128-thread FP32 reduction tree and per-thread order.
+// A zero bit proves a whole warp of vectors is below the final threshold.
+// Budget up to 64 registers/thread for the eight independent float4 loads.
+__launch_bounds__(128, 8) __global__ void normalizeTopP(
+    const float* __restrict__ probs, const int* ks, const float* ps,
+    air_top_p::Counter<float>* __restrict__ topp_counters, int vocab_size, bool inPlaceSkip) {
+    cudaGridDependencySynchronize();
+    constexpr int BLOCK_SIZE = 128;
+    constexpr int vectors = air_top_p::VECTORS_PER_WORD;
+    constexpr int steps = vectors / BLOCK_SIZE;
+    static_assert(steps == 8);
+    using BlockReduce = cub::BlockReduce<float, BLOCK_SIZE>;
+    __shared__ BlockReduce::TempStorage storage;
+    const int b = blockIdx.x;
+    const float p = ps[b];
+    if (!isTopPRow(ks[b], p, inPlaceSkip)) return;
+    auto& counter = topp_counters[b];
+    const float threshold =
+        p >= 1.0f ? 0.0f : air_top_p::twiddleOut<float>(counter.kthValueBits, false);
+    const auto* row = probs + size_t(b) * vocab_size;
+    const int head = min(vocab_size, int(((-reinterpret_cast<uintptr_t>(row)) & 15u) / 4));
+    const int n = (vocab_size - head) / 4;
+    float sum = 0;
+    auto add = [&](float x) {
+        if (x >= threshold) sum += x;
+    };
+    auto add4 = [&](float4 x) {
+        add(x.x);
+        add(x.y);
+        add(x.z);
+        add(x.w);
+    };
+    if (threadIdx.x < head) add(row[threadIdx.x]);
+    const auto* vec = reinterpret_cast<const float4*>(row + head);
+    const int words = n / vectors;
+    const int lane = threadIdx.x & 31;
+    // Prefetch 32 words per warp. Its eight successive loads correspond
+    // to every fourth bit of a word. Do not consult a mask for uncut
+    // or unaligned rows, or for the incomplete word at the end.
+    const unsigned warpBits = 0x11111111u << (threadIdx.x / 32);
+    for (int outer = 0; outer < words; outer += 32) {
+        const int word = outer + lane;
+        const unsigned mask =
+            head == 0 && p < 1.f && word < words ? counter.activeGroups[word] : ~0u;
+        for (int w = outer; w < min(outer + 32, words); ++w) {
+            const unsigned bits = __shfl_sync(0xffffffff, mask, w % 32);
+            if (!(bits & warpBits)) continue;
+            float4 values[steps];
+#pragma unroll
+            for (int j = 0; j < steps; ++j) {
+                values[j] = vec[w * vectors + j * BLOCK_SIZE + threadIdx.x];
             }
+#pragma unroll
+            for (int j = 0; j < steps; ++j) add4(values[j]);
+        }
+    }
+    for (int i = words * vectors + threadIdx.x; i < n; i += BLOCK_SIZE) add4(vec[i]);
+    const size_t tail = size_t(head) + n * 4 + threadIdx.x;
+    if (tail < vocab_size) add(row[tail]);
+    float total = BlockReduce(storage).Sum(sum);
+    if (threadIdx.x == 0) {
+        counter.inv = total > 1e-30f ? 1.0f / total : 0.0f;
+        counter.threshold = threshold;
+    }
+}
+
+// Every output element has one writer. Cold groups need a store but no load.
+template <bool Aligned, bool InPlace>
+__global__ void writeTopP(const float* probs, float* out, int len, const int* ks,
+                          const float* ps, const air_top_p::Counter<float>* counters) {
+    cudaGridDependencySynchronize();
+    const int row = blockIdx.y;
+    if (!isTopPRow(ks[row], ps[row], InPlace)) return;
+    const float threshold = counters[row].threshold, inv = counters[row].inv;
+    auto* dst = out + size_t(row) * len;
+    const auto* src = InPlace ? dst : probs + size_t(row) * len;
+    auto scale = [&](float x) { return x >= threshold ? x * inv : 0.f; };
+    const unsigned start = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned stride = blockDim.x * gridDim.x;
+    if constexpr (Aligned) {
+        auto* out4 = reinterpret_cast<float4*>(dst);
+        for (unsigned i = start; i < len / 4; i += stride) {
+            const unsigned word = i / air_top_p::VECTORS_PER_WORD;
+            if (ps[row] < 1.f && word < len / air_top_p::VALUES_PER_WORD &&
+                !(counters[row].activeGroups[word] & (1u << ((i / 32) % 32)))) {
+                out4[i] = make_float4(0, 0, 0, 0);
+                continue;
+            }
+            const float4 x = reinterpret_cast<const float4*>(src)[i];
+            out4[i] = make_float4(scale(x.x), scale(x.y), scale(x.z), scale(x.w));
         }
     } else {
-        // ── Mode 3.2: top-P only (radix top-p threshold) ────────────────────
-        // Vectorized V-scan with float4: each thread reads 16B per iteration,
-        // 4x fewer transactions than scalar. A float4 access must be naturally
-        // aligned, and a 16B-aligned row base is NOT guaranteed:
-        //   1. `probs`/`out_probs` may be views whose data_ptr is only 4B-aligned
-        //      (any slice or offset gather off a larger buffer), and
-        //   2. vocab_size % 4 != 0 pushes every row b >= 1 off a 16B boundary
-        //      even when the base allocation is 256B-aligned.
-        // Either one used to fault with "misaligned address".
-        //
-        // Whether any row can be unaligned is a property of the launch (base
-        // pointers + vocab_size), so the host picks the instantiation and
-        // ROWS_ALIGNED is a compile-time constant here. Keeping it compile-time
-        // matters: a runtime branch leaves the unaligned code in the aligned
-        // path's register footprint and costs ~2.5% occupancy even on rows that
-        // never execute it.
-        // P >= 1 means no top-P truncation: every value survives (threshold 0 keeps all
-        // non-negative probabilities and leaves exact zeros at zero). The radix threshold
-        // is only meaningful for P < 1; at P = 1 its FP32 mass accounting can select a
-        // value above the smallest probabilities and drop them from the support.
-        const float threshold =
-            (p >= 1.0f)
-                ? 0.0f
-                : air_top_p::twiddleOut<float>(topp_counters[b].kthValueBits, false);
-
-        float const* in_row = (IN_PLACE ? out_probs : probs) + static_cast<size_t>(b) * vocab_size;
-        float* out_row = out_probs + static_cast<size_t>(b) * vocab_size;
-
-        if constexpr (ROWS_ALIGNED) {
-            // Every row base is 16B-aligned and in phase: no peel, no tail.
-            const int vec_count = vocab_size >> 2;
-            float4 const* in_row_v = reinterpret_cast<float4 const*>(in_row);
-            float4* out_row_v = reinterpret_cast<float4*>(out_row);
-
-            float thread_sum = 0.0f;
-            // Expose independent loads while keeping each thread's addition order.
-#pragma unroll 8
-            for (int i = threadIdx.x; i < vec_count; i += BLOCK_SIZE) {
-                float4 v4 = in_row_v[i];
-                if (v4.x >= threshold) thread_sum += v4.x;
-                if (v4.y >= threshold) thread_sum += v4.y;
-                if (v4.z >= threshold) thread_sum += v4.z;
-                if (v4.w >= threshold) thread_sum += v4.w;
-            }
-            float row_sum = BlockReduce(temp_storage.reduce).Sum(thread_sum);
-
-            __shared__ float s_inv;
-            if (threadIdx.x == 0) {
-                s_inv = (row_sum > 1e-30f) ? (1.0f / row_sum) : 0.0f;
-            }
-            __syncthreads();
-            const float inv = s_inv;
-
-            // Only write the float4 if at least one lane is non-zero -- keeps the
-            // write traffic ~ kept positions x 4B in the common sharp-distribution
-            // case (most float4s have all 4 lanes below threshold and stay at
-            // the zeros written by the compaction grid).
-            for (int i = threadIdx.x; i < vec_count; i += BLOCK_SIZE) {
-                float4 v4 = in_row_v[i];
-                float4 o4;
-                o4.x = (v4.x >= threshold) ? v4.x * inv : 0.0f;
-                o4.y = (v4.y >= threshold) ? v4.y * inv : 0.0f;
-                o4.z = (v4.z >= threshold) ? v4.z * inv : 0.0f;
-                o4.w = (v4.w >= threshold) ? v4.w * inv : 0.0f;
-                if (IN_PLACE || o4.x != 0.0f || o4.y != 0.0f || o4.z != 0.0f || o4.w != 0.0f) {
-                    out_row_v[i] = o4;
-                }
-            }
-        } else {
-            // Some row may be unaligned. Rather than drop the whole row to a
-            // scalar loop (measured ~2x slower on this kernel -- the two V x 4B
-            // read passes dominate it, and with one block per row the slowest row
-            // gates the launch), peel it: a scalar prologue of 0-3 floats walks
-            // `in_row` up to a 16B boundary, the bulk stays vectorized, and a
-            // scalar tail finishes. Unaligned rows keep full read bandwidth.
-            const uintptr_t in_addr = reinterpret_cast<uintptr_t>(in_row);
-            const uintptr_t out_addr = reinterpret_cast<uintptr_t>(out_row);
-
-            // A float tensor is always 4B-aligned; if that ever fails, the row
-            // cannot be vectorized at all -- peel all of it.
-            const bool elem_aligned = ((in_addr | out_addr) & 0x3u) == 0;
-            const int head_want =
-                elem_aligned ? static_cast<int>(((16u - (in_addr & 15u)) & 15u) >> 2)
-                             : vocab_size;
-            const int head_end = min(head_want, vocab_size);       // end of prologue
-            const int vec_count = (vocab_size - head_end) >> 2;    // # of float4 lanes
-            const int tail_start = head_end + vec_count * 4;       // start of tail
-
-            // Stores can only ride along when `out_row` shares `in_row`'s 16B
-            // phase; otherwise no single peel aligns both. Then keep the
-            // vectorized loads and write kept lanes scalar (writes are sparse).
-            const bool store_vec = elem_aligned && ((in_addr ^ out_addr) & 15u) == 0;
-
-            float4 const* in_row_v =
-                reinterpret_cast<float4 const*>(in_row + head_end);
-            float4* out_row_v = reinterpret_cast<float4*>(out_row + head_end);
-
-            float thread_sum = 0.0f;
-            for (int i = threadIdx.x; i < head_end; i += BLOCK_SIZE) {
-                float v = in_row[i];
-                if (v >= threshold) thread_sum += v;
-            }
-            for (int i = threadIdx.x; i < vec_count; i += BLOCK_SIZE) {
-                float4 v4 = in_row_v[i];
-                if (v4.x >= threshold) thread_sum += v4.x;
-                if (v4.y >= threshold) thread_sum += v4.y;
-                if (v4.z >= threshold) thread_sum += v4.z;
-                if (v4.w >= threshold) thread_sum += v4.w;
-            }
-            for (int i = tail_start + threadIdx.x; i < vocab_size; i += BLOCK_SIZE) {
-                float v = in_row[i];
-                if (v >= threshold) thread_sum += v;
-            }
-            float row_sum = BlockReduce(temp_storage.reduce).Sum(thread_sum);
-
-            __shared__ float s_inv;
-            if (threadIdx.x == 0) {
-                s_inv = (row_sum > 1e-30f) ? (1.0f / row_sum) : 0.0f;
-            }
-            __syncthreads();
-            const float inv = s_inv;
-
-            for (int i = threadIdx.x; i < head_end; i += BLOCK_SIZE) {
-                float v = in_row[i];
-                if (IN_PLACE || v >= threshold) out_row[i] = (v >= threshold) ? v * inv : 0.0f;
-            }
-            for (int i = threadIdx.x; i < vec_count; i += BLOCK_SIZE) {
-                float4 v4 = in_row_v[i];
-                float4 o4;
-                o4.x = (v4.x >= threshold) ? v4.x * inv : 0.0f;
-                o4.y = (v4.y >= threshold) ? v4.y * inv : 0.0f;
-                o4.z = (v4.z >= threshold) ? v4.z * inv : 0.0f;
-                o4.w = (v4.w >= threshold) ? v4.w * inv : 0.0f;
-                if (IN_PLACE || o4.x != 0.0f || o4.y != 0.0f || o4.z != 0.0f || o4.w != 0.0f) {
-                    if (store_vec) {
-                        out_row_v[i] = o4;
-                    } else {
-                        // Out of place only: in place, in_row == out_row (store_vec).
-                        float* o = out_row + head_end + i * 4;
-                        if (o4.x != 0.0f) o[0] = o4.x;
-                        if (o4.y != 0.0f) o[1] = o4.y;
-                        if (o4.z != 0.0f) o[2] = o4.z;
-                        if (o4.w != 0.0f) o[3] = o4.w;
-                    }
-                }
-            }
-            for (int i = tail_start + threadIdx.x; i < vocab_size; i += BLOCK_SIZE) {
-                float v = in_row[i];
-                if (IN_PLACE || v >= threshold) out_row[i] = (v >= threshold) ? v * inv : 0.0f;
-            }
-        }
+        for (size_t i = start; i < len; i += stride) dst[i] = scale(src[i]);
     }
 }
 
@@ -721,12 +631,8 @@ void invokeFusedTopKTopP(float const* probs, SizeType32 const* topKs, float cons
                  toppCounters, toppHistograms, toppCountHistograms, batchSize, vocabSize, probs,
                  topPs, topKs, K_TOPK_MAX, inPlaceSkip);
 
-    // ── Stage 2 on side stream (parallel with stage 1 on main) ──────────────
-    // Run the Top-P radix on the side stream so it overlaps with Top-K
-    // compaction and selection. After both finish, the apply kernel runs on
-    // the main stream after a stream-event sync. The side stream has to wait
-    // for `unifiedInitKernel` to finish (it sets up the topp counters), so
-    // we record an event on main here and gate the side stream on it.
+    // The side stream owns the entire Top-P-only row, including writeback.
+    // Neither stream reads the other stream's rows after initialization.
     if (sideStreamActive) {
         cudaEvent_t initEvent;
         cudaEventCreateWithFlags(&initEvent, cudaEventDisableTiming);
@@ -738,15 +644,30 @@ void invokeFusedTopKTopP(float const* probs, SizeType32 const* topKs, float cons
                                       toppBuf1, toppBuf2, batchSize, vocabSize, msStream,
                                       enable_pdl);
 
+    launchKernel(enable_pdl, normalizeTopP, dim3(batchSize), dim3(128), 0, msStream,
+                 probs, topKs, topPs, toppCounters, vocabSize, inPlaceSkip);
+
     // Bound skipped CTA launches without serializing narrow batches.
     const int tiles = capacity(vocabSize) / K_TOPK_MAX;
     const int blocks = std::min(tiles, std::max((tiles + 7) / 8, 1 + 2047 / batchSize));
+    const bool rowsAligned = (reinterpret_cast<uintptr_t>(probs) & 0xFu) == 0 &&
+                             (reinterpret_cast<uintptr_t>(outProbs) & 0xFu) == 0 &&
+                             (vocabSize % 4 == 0);
+    auto writeFn = inPlaceSkip ? (rowsAligned ? writeTopP<true, true> : writeTopP<false, true>)
+                               : (rowsAligned ? writeTopP<true, false> : writeTopP<false, false>);
+    launchKernel(enable_pdl, writeFn, dim3(blocks, batchSize), dim3(256), 0, msStream,
+                 probs, outProbs, vocabSize, topKs, topPs, toppCounters);
+
     launchKernel(enable_pdl, compactKeys, dim3(blocks, batchSize), dim3(256), 0, mainStream,
                  probs, bounds, candidates, vocabSize, inPlaceSkip ? nullptr : outProbs);
     launchKernel(enable_pdl, selectKeys, dim3(batchSize), dim3(256), 0, mainStream,
                  bounds, candidates, vocabSize, topKVals, topKIdx);
 
-    // ── Sync side stream (topp radix) onto main before apply ────────────────
+    auto applyFn = inPlaceSkip ? applyKernel<128, 1, true> : applyKernel<128, 1, false>;
+    launchKernel(enable_pdl, applyFn, dim3(batchSize), dim3(128), 0, mainStream,
+                 topKVals, topKIdx, topKs, topPs, outProbs, vocabSize);
+
+    // Publish all rows to consumers on the main stream.
     if (sideStreamActive) {
         cudaEvent_t evt;
         cudaEventCreateWithFlags(&evt, cudaEventDisableTiming);
@@ -754,26 +675,6 @@ void invokeFusedTopKTopP(float const* probs, SizeType32 const* topKs, float cons
         cudaStreamWaitEvent(mainStream, evt, 0);
         cudaEventDestroy(evt);
     }
-
-    // ── Stage 3: per-row apply. BLOCK=128, ITEMS=1 → MAX_K=128 sort window,
-    //            and 128 threads handle V=160k via stride loops in the top-p
-    //            branch (block reduce sized for 128).
-    // Every row base is 16B-aligned iff both tensor bases are and vocab_size is a
-    // multiple of 4 (row b starts at base + b*vocab_size floats). Otherwise some
-    // row needs the peeled path — see the mode 3.2 branch in applyKernel. This is
-    // a launch property, so pick the instantiation here and keep the aligned
-    // kernel free of the peel code (and of its register cost).
-    const bool rowsAligned = (reinterpret_cast<uintptr_t>(probs) & 0xFu) == 0 &&
-                             (reinterpret_cast<uintptr_t>(outProbs) & 0xFu) == 0 &&
-                             (vocabSize % 4 == 0);
-    auto applyFn = inPlaceSkip
-                       ? (rowsAligned ? applyKernel<128, 1, true, true>
-                                      : applyKernel<128, 1, false, true>)
-                       : (rowsAligned ? applyKernel<128, 1, true, false>
-                                      : applyKernel<128, 1, false, false>);
-    launchKernel(enable_pdl, applyFn, dim3(batchSize), dim3(128), 0, mainStream,
-                 probs, topKVals, topKIdx, topKs, topPs, toppCounters, outProbs, vocabSize,
-                 K_TOPK_MAX, enable_pdl);
 }
 
 }  // namespace fused_topk_topp

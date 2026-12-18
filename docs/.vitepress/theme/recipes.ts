@@ -10,10 +10,33 @@
  * leaves out the others.
  */
 export const platforms = [
-  { id: "gb200", label: "GB200", vendor: "NVIDIA", covers: "GB200 and B200 (SM100)" },
-  { id: "gb300", label: "GB300", vendor: "NVIDIA", covers: "GB300 and B300 (SM103)" },
-  { id: "vera-rubin", label: "Vera Rubin", vendor: "NVIDIA", covers: "Vera Rubin (SM107)" },
-  { id: "mi355x", label: "MI355X", vendor: "AMD", covers: "MI355X and MI350X (gfx950)" }
+  {
+    id: "gb200",
+    label: "GB200",
+    vendor: "NVIDIA",
+    covers: "GB200 and B200 (SM100)",
+    layout: "A GB200 tray has 4 GPUs; a B200 node has 8.",
+    tray: "GB200",
+    node: "B200"
+  },
+  {
+    id: "gb300",
+    label: "GB300",
+    vendor: "NVIDIA",
+    covers: "GB300 and B300 (SM103)",
+    layout: "A GB300 tray has 4 GPUs; a B300 node has 8.",
+    tray: "GB300",
+    node: "B300"
+  },
+  {
+    id: "vera-rubin",
+    label: "Vera Rubin",
+    vendor: "NVIDIA",
+    covers: "Vera Rubin (SM107)",
+    layout: "A Vera Rubin tray has 4 GPUs.",
+    tray: "Vera Rubin"
+  },
+  { id: "mi355x", label: "MI355X", vendor: "AMD", covers: "MI355X and MI350X (gfx950)", node: "MI355X" }
 ] as const;
 
 export type Platform = (typeof platforms)[number]["id"];
@@ -58,7 +81,11 @@ export interface Variant {
   id: string;
   /** Platforms this command runs on. */
   platforms: Platform[];
-  /** GPU count and node layout, such as "2 nodes × 4 GPUs". */
+  /**
+   * GPU count and layout, such as "2 {tray} trays × 4 GPUs". `{tray}` and `{node}` name the
+   * selected platform's tray or node, so a GB200 command over two 4-GPU trays never reads as
+   * the same 8 GPUs in one B200 node.
+   */
   topology: string;
   /** What sets this configuration apart: checkpoint format, draft, or layout. */
   weights: string;
@@ -80,6 +107,8 @@ export interface Recipe {
   family: string;
   name: string;
   page: string;
+  /** Offer the model only in its own page's builder, not in the full one. */
+  pageOnly?: boolean;
   variants: Variant[];
 }
 
@@ -374,7 +403,7 @@ const kimiK31Amd = (dflash: boolean): Variant => {
     platforms: ["mi355x"],
     topology: "8 GPUs",
     weights: dflash ? "DFlash2 draft" : "DSpark draft",
-    bin: "tokenspeed serve",
+    bin: "ts serve",
     env: amdAgenticEnv,
     model: "moonshotai/Kimi-K3.1-Pro",
     args: [
@@ -466,7 +495,7 @@ const kimiK31Amd = (dflash: boolean): Variant => {
   };
 };
 
-const kimiK31PdLayout = (id: string, role: string, choices: Choice[]): Option => ({
+const pdLayout = (id: string, role: string, choices: Choice[]): Option => ({
   id,
   label: "Node layout and concurrency",
   help: "Prefill and decode node counts, and the concurrent agent sessions they serve.",
@@ -488,13 +517,22 @@ const kimiK31PdDecode = (maxNumSeqs: number, sizes: number[], extraSlots: number
 
 const kimiK31PdDecodeKvp = ["--kv-parallel-size 8", "--decode-context-parallel-size 8"];
 
-const kimiK31PdGateway = (prefillNodes: number, decodeNodes: number, extra: string[] = []) =>
+// The SMG gateway of a prefill/decode deployment: one worker URL, with its own
+// port, per prefill engine and per decode engine.
+const pdGateway = (model: string, prefillEngines: number, decodeEngines: number, flags: string[]) =>
   [
     "smg launch --pd-disaggregation --backend tokenspeed",
-    ...upTo(prefillNodes).map((n) => `--prefill tcp://<gateway-host>:${31000 + n}`),
-    ...upTo(decodeNodes).map((n) => `--decode tcp://<gateway-host>:${31100 + n}`),
-    "--model-path moonshotai/Kimi-K3.1-Pro",
-    "--tokenizer-path moonshotai/Kimi-K3.1-Pro",
+    ...upTo(prefillEngines).map((n) => `--prefill tcp://<gateway-host>:${31000 + n}`),
+    ...upTo(decodeEngines).map((n) => `--decode tcp://<gateway-host>:${31100 + n}`),
+    `--model-path ${model}`,
+    `--tokenizer-path ${model}`,
+    ...flags,
+    "--host 0.0.0.0",
+    "--port 8000"
+  ].join(" \\\n  ");
+
+const kimiK31PdGateway = (prefillNodes: number, decodeNodes: number, extra: string[] = []) =>
+  pdGateway("moonshotai/Kimi-K3.1-Pro", prefillNodes, decodeNodes, [
     "--reasoning-parser passthrough",
     "--tool-call-parser passthrough",
     "--prefill-policy cache_aware",
@@ -512,10 +550,8 @@ const kimiK31PdGateway = (prefillNodes: number, decodeNodes: number, extra: stri
     "--pd-admission-wait-secs 3600",
     "--queue-timeout-secs 3600",
     "--request-timeout-secs 3600",
-    ...extra,
-    "--host 0.0.0.0",
-    "--port 8000"
-  ].join(" \\\n  ");
+    ...extra
+  ]);
 
 // Prefill/decode disaggregation: the base command is a prefill node's. The
 // Role option turns it into a decode node's or replaces it with the gateway's.
@@ -524,7 +560,7 @@ const kimiK31AmdPd: Variant = {
   platforms: ["mi355x"],
   topology: "Prefill and decode nodes × 8 GPUs",
   weights: "DSpark draft, PD disaggregation",
-  bin: "tokenspeed serve --headless",
+  bin: "ts serve --headless",
   env: [
     ...amdAgenticEnv,
     "MC_DISABLE_HIP=1",
@@ -608,7 +644,7 @@ const kimiK31AmdPd: Variant = {
         }
       ]
     },
-    kimiK31PdLayout("gateway-layout", "gateway", [
+    pdLayout("gateway-layout", "gateway", [
       { id: "1p3d", label: "1 prefill + 3 decode, 24-48", command: kimiK31PdGateway(1, 3) },
       { id: "1p2d-c64", label: "1 prefill + 2 decode, 64", command: kimiK31PdGateway(1, 2) },
       {
@@ -620,7 +656,7 @@ const kimiK31AmdPd: Variant = {
         ])
       }
     ]),
-    kimiK31PdLayout("layout", "prefill", [
+    pdLayout("layout", "prefill", [
       { id: "1p3d", label: "1 prefill + 3 decode, 24-48" },
       { id: "1p2d-c64", label: "1 prefill + 2 decode, 64", set: kimiK31PdPrefillBusy },
       {
@@ -629,7 +665,7 @@ const kimiK31AmdPd: Variant = {
         set: [...kimiK31PdPrefillBusy, ...draftSteps(4)]
       }
     ]),
-    kimiK31PdLayout("decode-layout", "decode", [
+    pdLayout("decode-layout", "decode", [
       {
         id: "1p3d-c24",
         label: "1 prefill + 3 decode, 24",
@@ -709,6 +745,667 @@ const museSparkAmdEnv = ["DEBUG_HIP_FORCE_GRAPH_QUEUES=1", "DEBUG_HIP_GRAPH_BATC
 const museSparkSchedulerNote =
   "The prefill interval flags need a tokenspeed-scheduler release that includes them.";
 
+// Beam on NVIDIA: one TP8 replica, either in one 8-GPU node or over two 4-GPU
+// trays, which take one command each with the distributed-launch flags.
+const beamNvidiaTrays: Variant = {
+  id: "nvidia",
+  platforms: ["gb200", "gb300"],
+  topology: "2 {tray} trays × 4 GPUs",
+  weights: "BF16, FP8, or NVFP4",
+  nodes: 2,
+  bin: "ts serve",
+  model: "<beam-checkpoint-dir>",
+  modelFlag: true,
+  args: [
+    "--nnodes 2",
+    "--node-rank 0",
+    "--nprocs-per-node 4",
+    "--world-size 8",
+    "--dist-init-addr <node0-host>:29000",
+    "--tensor-parallel-size 8",
+    "--dtype bfloat16",
+    "--max-model-len 1048576",
+    "--grammar-backend xgrammar",
+    "--enable-mixed-batch",
+    "--prefill-graph-max-tokens 8192",
+    "--speculative-algorithm DFLASH",
+    "--speculative-draft-model-path <drafter-checkpoint-dir>",
+    "--drafter-attention-backend trtllm",
+    "--served-model-name reflection/Beam-1.0-501B-A23B-NVFP4",
+    "--host 0.0.0.0",
+    "--port 8000"
+  ],
+  options: [
+    speculativeOff(
+      [
+        "--speculative-algorithm",
+        "--speculative-draft-model-path",
+        "--drafter-attention-backend"
+      ],
+      "Without the drafter, the default batch limit is 160 requests instead of 80."
+    ),
+    {
+      id: "batch",
+      label: "512-request batches",
+      help: "Raises the batch limit and the captured decode graphs together.",
+      default: "off",
+      on: {
+        set: [
+          "--max-num-seqs 512",
+          "--max-cudagraph-capture-size 512",
+          "--cudagraph-capture-sizes 1 8 32 64 128 160 256 384 512"
+        ]
+      }
+    },
+    {
+      id: "firststart",
+      label: "First start on this machine",
+      help: "Kernel tuning takes 30 to 45 minutes on a fresh machine.",
+      default: "off",
+      on: { set: ["--engine-startup-timeout 5400"] }
+    }
+  ],
+  verify: "curl --fail http://<node0-host>:8000/readiness",
+  notes: [
+    "Validated on GB200. The attention and MoE defaults also apply on GB300.",
+    "Use target revision f40a3a29 (BF16), 21052137 (FP8), or 81a5ab6b (NVFP4), and drafter reflection/Beam-1.0-501B-A23B-DFlash2 at 8d26c952.",
+    "Don't set --reasoning-parser or --tool-call-parser."
+  ]
+};
+
+const beamMultiNodeFlags = [
+  "--nnodes",
+  "--node-rank",
+  "--nprocs-per-node",
+  "--world-size",
+  "--dist-init-addr"
+];
+
+const beamNvidiaNode: Variant = {
+  ...beamNvidiaTrays,
+  id: "nvidia-node",
+  topology: "1 {node} node × 8 GPUs",
+  nodes: undefined,
+  args: beamNvidiaTrays.args.filter(
+    (line) => !beamMultiNodeFlags.includes(line.split(" ")[0])
+  ),
+  verify: readiness,
+  notes: [
+    "Not validated on one node: the recipe's measurements are on two GB200 trays.",
+    ...beamNvidiaTrays.notes!.slice(1)
+  ]
+};
+
+// The NVIDIA agentic configurations below follow the TokenSpeed recipes that
+// InferenceX benchmarks on GB200, GB300, and B300.
+
+// The headless engine of a prefill/decode deployment. A role that spans several
+// trays passes the distributed-launch flags on each of them.
+const pdEngine = (mode: "prefill" | "decode") => [
+  `--disaggregation-mode ${mode}`,
+  ...(mode === "prefill" ? ["--disaggregation-bootstrap-port 8998"] : []),
+  "--disaggregation-transfer-backend mooncake",
+  "--disaggregation-ib-device <rdma-devices>",
+  "--disaggregation-layerwise-interval 0",
+  "--data-parallel-address <gateway-host>",
+  "--data-parallel-rpc-port <worker-port>",
+  "--zmq-engine-index 0"
+];
+
+const pdMultiTray = (trays: number) => [
+  `--nnodes ${trays}`,
+  "--node-rank <rank>",
+  "--dist-init-addr <engine-first-tray>:<port>"
+];
+
+const pdRole = (decode: Effect, gateway: Effect = {}, prefill: Effect = {}): Option => ({
+  id: "role",
+  label: "Role",
+  help: "Start the gateway first, then every prefill and decode engine.",
+  default: "gateway",
+  choices: [
+    { id: "gateway", label: "1. Gateway", ...gateway },
+    { id: "prefill", label: "2. Prefill engine", ...prefill },
+    { id: "decode", label: "3. Decode engine", ...decode }
+  ]
+});
+
+const pdTimeoutEnv = [
+  "TOKENSPEED_DISAGGREGATION_BOOTSTRAP_TIMEOUT=3600",
+  "TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT=3600"
+];
+
+const pdNotes = [
+  "Run the readiness request on the gateway host after every engine has registered.",
+  "Replace <gateway-host> with the gateway's address and <rdma-devices> with the tray's RDMA devices. Give each engine the port of its own --prefill or --decode URL as <worker-port>.",
+  "On an engine that spans several trays, run the command on each of them with --node-rank 0, 1, and so on, and the engine's first tray as <engine-first-tray>."
+];
+
+const qwen38FlashNextNvidia: Variant = {
+  id: "gb300-agentic",
+  platforms: ["gb300"],
+  topology: "1 GPU",
+  weights: "NVFP4",
+  bin: "ts serve",
+  env: [
+    "TOKENSPEED_QWEN4_EXP_QSA_TOPK_PATH=auto",
+    "TOKENSPEED_QWEN4_EXP_QSA_MAX_LOGITS_MB=2048",
+    "TOKENSPEED_KERNEL_OVERRIDE_ATTENTION_QSA_SPARSE_ATTENTION=cute_dsl_blackwell_qsa_sparse_attention"
+  ],
+  model: "nvidia/Qwen3.8-Flash-Next-NVFP4",
+  modelFlag: true,
+  args: [
+    "--trust-remote-code",
+    "--tensor-parallel-size 1",
+    "--speculative-draft-model-quantization modelopt_mixed",
+    "--max-model-len 262144",
+    "--attention-backend trtllm",
+    "--drafter-attention-backend trtllm",
+    "--moe-backend flashinfer_trtllm",
+    "--draft-moe-backend flashinfer_trtllm",
+    "--mamba-ssm-dtype bfloat16",
+    "--kv-cache-dtype fp8_e4m3",
+    "--gpu-memory-utilization 0.95",
+    ...decodeGraphs(104, [1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 84, 88, 92, 96, 100, 104]),
+    "--chunked-prefill-size 16384",
+    "--max-prefill-tokens 16384",
+    "--prefill-graph-max-tokens 8192",
+    "--enable-qsa-prefill-bf16-scratch",
+    "--disable-cudagraph-memory-reserve",
+    `--hf-overrides '{"ple_offload_embedding":true}'`,
+    "--kvstore-size 236",
+    "--kvstore-io-backend kernel",
+    "--kvstore-write-policy write_back",
+    "--retraction-snapshot-host-gb 4",
+    "--enable-state-checkpoint-in-forward",
+    "--checkpoint-retention-requests 0",
+    "--stream-interval 20",
+    "--sampling-backend flashinfer",
+    "--draft-model-path-use-base",
+    "--speculative-algorithm MTP",
+    ...draftSteps(3),
+    "--speculative-eagle-topk 1"
+  ],
+  options: [
+    agenticConcurrency("108", [
+      { id: "1-4", label: "1-4" },
+      { id: "8", label: "8", set: decodeGraphs(2, [1, 2]) },
+      { id: "20", label: "20", set: decodeGraphs(6, upTo(6)) },
+      { id: "36", label: "36", set: decodeGraphs(12, upTo(12)) },
+      { id: "56", label: "56", set: decodeGraphs(35, [1, 2, 4, 8, 12, 16, 20, 24, 28, 32, 35]) },
+      {
+        id: "80",
+        label: "80",
+        set: decodeGraphs(72, [1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64, 72])
+      },
+      { id: "108", label: "108" }
+    ])
+  ],
+  verify: readiness,
+  notes: [
+    "Size --kvstore-size so that it and the 4 GB snapshot pool fit in the GPU's share of host memory, with the offloaded PLE table."
+  ]
+};
+
+const dsv41FlashEnv = [
+  "PYTORCH_CUDA_ALLOC_CONF=per_process_memory_fraction:0.95",
+  "TOKENSPEED_DSV41_MQA_REDUCE_DTYPE=bfloat16",
+  "TOKENSPEED_PREFILL_INDEX_LOGITS_MB=2048"
+];
+
+const dsv41FlashModel = "deepseek-ai/DeepSeek-V4.1-Flash";
+
+const dsv41FlashAgg: Variant = {
+  id: "gb200-agentic",
+  platforms: ["gb200"],
+  topology: "1 {tray} tray × 4 GPUs",
+  weights: "DSpark, Engram tables in host memory",
+  bin: "ts serve",
+  env: dsv41FlashEnv,
+  model: dsv41FlashModel,
+  modelFlag: true,
+  args: [
+    "--served-model-name deepseek-v41-flash",
+    "--trust-remote-code",
+    "--language-model-only",
+    "--reasoning-parser deepseek_v41",
+    "--tool-call-parser deepseek_v41",
+    "--max-model-len 1048576",
+    "--tensor-parallel-size 4",
+    "--engram-host-table",
+    "--disable-kvstore",
+    "--retraction-snapshot-ratio 0",
+    "--gpu-memory-utilization 0.93",
+    ...decodeGraphs(4, [1, 2, 3, 4]),
+    "--chunked-prefill-size 8192",
+    "--enable-mixed-batch",
+    "--prefill-decode-interval 192",
+    "--speculative-algorithm DSPARK",
+    ...draftSteps(5),
+    "--speculative-eagle-topk 1",
+    "--sampling-backend flashinfer",
+    "--stream-interval 20",
+    "--max-concurrent-requests 2",
+    "--disable-worker-overload-protection",
+    "--queue-timeout-secs 1800",
+    "--request-timeout-secs 1800",
+    "--host 0.0.0.0",
+    "--port 8000"
+  ],
+  options: [
+    {
+      id: "concurrency",
+      label: "Agentic concurrency",
+      help: "Concurrent agent sessions. The gateway runs one in four of them at a time; the rest wait in its queue.",
+      default: "8",
+      choices: [
+        { id: "4", label: "4", set: ["--max-concurrent-requests 1"] },
+        { id: "8", label: "8" },
+        { id: "12", label: "12", set: ["--max-concurrent-requests 3"] }
+      ]
+    }
+  ],
+  verify: readiness
+};
+
+// Decode graphs cover up to the extra slots, not the whole running cap.
+const dsv41FlashPdDecode = (maxNumSeqs: number, graphs: number) => [
+  `--max-num-seqs ${maxNumSeqs}`,
+  `--disaggregation-decode-extra-slots ${graphs}`,
+  `--max-cudagraph-capture-size ${graphs}`,
+  `--cudagraph-capture-sizes ${upTo(graphs).join(" ")}`
+];
+
+const dsv41FlashDspark = (blockSize: number) => [
+  `--hf-overrides '{"dspark_block_size":${blockSize}}'`,
+  ...draftSteps(blockSize)
+];
+
+const dsv41FlashPdGateway = (prefillEngines: number) =>
+  pdGateway(dsv41FlashModel, prefillEngines, 1, [
+    "--reasoning-parser deepseek_v41",
+    "--tool-call-parser deepseek_v41",
+    "--prefill-policy manual",
+    "--assignment-mode min_load",
+    "--decode-policy power_of_two",
+    "--power-of-two-load-metric least_requests",
+    "--disable-circuit-breaker",
+    "--disable-retries",
+    "--disable-load-monitoring",
+    "--disable-worker-overload-protection",
+    "--disable-pd-admission",
+    "--tokenizer-cache-enable-l0",
+    "--tokenizer-cache-enable-l1",
+    "--log-level warn",
+    "--worker-wedge-secs 10",
+    "--worker-startup-timeout-secs 3600",
+    "--max-concurrent-requests 16384",
+    "--queue-size 16384",
+    "--queue-timeout-secs 1800",
+    "--request-timeout-secs 1800"
+  ]);
+
+// Prefill/decode disaggregation: the base command is a prefill engine's, on
+// one tray with attention DP4 and EP4. The decode engine spans 4 or 8 trays.
+const dsv41FlashPd: Variant = {
+  id: "gb200-pd",
+  platforms: ["gb200"],
+  topology: "Prefill and decode {tray} trays × 4 GPUs",
+  weights: "DSpark, PD disaggregation",
+  bin: "ts serve --headless",
+  env: [...dsv41FlashEnv, ...pdTimeoutEnv],
+  model: dsv41FlashModel,
+  modelFlag: true,
+  args: [
+    "--served-model-name deepseek-v41-flash",
+    "--trust-remote-code",
+    "--language-model-only",
+    "--reasoning-parser deepseek_v41",
+    "--max-model-len 1048576",
+    "--attn-tp-size 1",
+    "--data-parallel-size 4",
+    "--ep-size 4",
+    "--moe-backend mega_moe",
+    "--engram-host-table",
+    "--gpu-memory-utilization 0.90",
+    "--max-num-seqs 256",
+    "--chunked-prefill-size 32768",
+    "--max-prefill-tokens 32768",
+    "--prefill-graph-max-tokens 8192",
+    "--prefill-graph-decoder-capture-token-sizes 6 12 18 24 30 36 48 60 72 96 120 144 192 240 288 384 480 576 768 1020 1536 2048",
+    "--kvstore-size 120",
+    "--kvstore-write-policy write_back",
+    "--speculative-algorithm DSPARK",
+    ...draftSteps(5),
+    "--speculative-eagle-topk 1",
+    "--sampling-backend flashinfer",
+    "--stream-interval 20",
+    ...pdEngine("prefill")
+  ],
+  options: [
+    pdRole({
+      remove: [
+        "--engram-host-table",
+        "--max-num-seqs",
+        "--prefill-graph-max-tokens",
+        "--prefill-graph-decoder-capture-token-sizes",
+        "--kvstore-size",
+        "--kvstore-write-policy",
+        "--disaggregation-bootstrap-port"
+      ],
+      set: [
+        "--data-parallel-size 16",
+        "--ep-size 16",
+        "--gpu-memory-utilization 0.85",
+        "--deepseek-v4-mega-moe-max-num-tokens 1920",
+        "--disable-kvstore",
+        "--disable-prefill-graph",
+        "--disable-prefix-caching",
+        "--enable-eplb",
+        "--eplb-balance-draft",
+        "--ep-num-redundant-experts 16",
+        "--expert-distribution-recorder-mode stat",
+        "--ep-dispatch-algorithm static",
+        "--eplb-window-size 3000",
+        "--eplb-rebalance-num-iterations 15000",
+        "--eplb-rebalance-layers-per-chunk 8",
+        "--engram-group-size 16",
+        "--engram-group-store <shared-dir>/engram-decode",
+        "--disaggregation-mode decode",
+        ...pdMultiTray(4)
+      ]
+    }),
+    pdLayout("gateway-layout", "gateway", [
+      { id: "3p-dep32-c3456", label: "3 prefill + 8 decode trays, 3456", command: dsv41FlashPdGateway(3) },
+      { id: "3p-dep16-c3456", label: "3 prefill + 4 decode trays, 3456", command: dsv41FlashPdGateway(3) },
+      { id: "4p-dep16-c4992", label: "4 prefill + 4 decode trays, 4992", command: dsv41FlashPdGateway(4) },
+      { id: "5p-dep16-c6720", label: "5 prefill + 4 decode trays, 6720", command: dsv41FlashPdGateway(5) }
+    ]),
+    pdLayout("layout", "prefill", [
+      { id: "3p-dep32-c3456", label: "3 prefill + 8 decode trays, 3456" },
+      { id: "3p-dep16-c3456", label: "3 prefill + 4 decode trays, 3456" },
+      { id: "4p-dep16-c4992", label: "4 prefill + 4 decode trays, 4992", set: dsv41FlashDspark(4) },
+      { id: "5p-dep16-c6720", label: "5 prefill + 4 decode trays, 6720", set: dsv41FlashDspark(3) }
+    ]),
+    pdLayout("decode-layout", "decode", [
+      {
+        id: "3p-dep32-c3456",
+        label: "3 prefill + 8 decode trays, 3456",
+        set: [
+          "--data-parallel-size 32",
+          "--ep-size 32",
+          "--ep-num-redundant-experts 32",
+          "--engram-group-size 32",
+          ...dsv41FlashPdDecode(576, 18),
+          "--nnodes 8"
+        ]
+      },
+      {
+        id: "3p-dep16-c3456",
+        label: "3 prefill + 4 decode trays, 3456",
+        set: dsv41FlashPdDecode(768, 48)
+      },
+      {
+        id: "4p-dep16-c4992",
+        label: "4 prefill + 4 decode trays, 4992",
+        set: [...dsv41FlashPdDecode(1280, 80), ...dsv41FlashDspark(4)]
+      },
+      {
+        id: "5p-dep16-c6720",
+        label: "5 prefill + 4 decode trays, 6720",
+        set: [...dsv41FlashPdDecode(2048, 128), ...dsv41FlashDspark(3)]
+      }
+    ])
+  ],
+  verify: readiness,
+  notes: [
+    ...pdNotes,
+    "Replace <shared-dir> with a fresh directory on a file system that all decode trays share."
+  ]
+};
+
+const kimiK31GatewayGb300 = (decodeEngines: number) =>
+  pdGateway("moonshotai/Kimi-K3.1-Pro", 1, decodeEngines, [
+    "--reasoning-parser kimi_k3",
+    "--tool-call-parser kimi_k3",
+    "--dp-aware",
+    "--prefill-policy least_load",
+    "--least-load-kv-pressure-weight 0.15",
+    "--least-load-default-throughput 2000",
+    "--assignment-mode min_load",
+    "--decode-policy power_of_two",
+    "--power-of-two-load-metric resident_tokens:1000000",
+    "--load-monitor-interval 1",
+    "--max-idle-secs 14400",
+    "--disable-retries",
+    "--disable-circuit-breaker",
+    "--disable-worker-overload-protection",
+    "--disable-health-check",
+    "--worker-wedge-secs 0",
+    "--max-concurrent-requests -1",
+    "--pd-admission-wait-secs 21600",
+    "--queue-timeout-secs 21600",
+    "--request-timeout-secs 21600",
+    "--zmq-startup-timeout-secs 14400",
+    "--worker-startup-timeout-secs 14400",
+    "--log-level info"
+  ]);
+
+// Prefill/decode disaggregation on GB300: one prefill engine and three decode
+// engines, each over two trays. The base command is the prefill engine's.
+const kimiK31Gb300Pd: Variant = {
+  id: "gb300-pd",
+  platforms: ["gb300"],
+  topology: "8 {tray} trays × 4 GPUs",
+  weights: "DSpark draft, PD disaggregation",
+  bin: "ts serve --headless",
+  env: ["MC_MAX_MR_SIZE=4294967296", ...pdTimeoutEnv],
+  setup: ["pip install flash-linear-attention"],
+  model: "moonshotai/Kimi-K3.1-Pro",
+  modelFlag: true,
+  args: [
+    "--served-model-name kimi-k3.1",
+    "--trust-remote-code",
+    "--language-model-only",
+    "--attn-tp-size 8",
+    "--dense-tp-size 8",
+    "--lm-head-tp-size 8",
+    "--moe-tp-size 1",
+    "--ep-size 8",
+    "--kv-parallel-size 8",
+    "--attention-backend dsa",
+    "--moe-backend flashinfer_trtllm",
+    "--all2all-backend none",
+    "--kv-cache-dtype fp8",
+    "--mamba-ssm-dtype float32",
+    "--dsa-index-k-format mxfp4",
+    "--indexer-logits-dtype bfloat16",
+    "--max-model-len 1048576",
+    "--max-num-seqs 32",
+    "--gpu-memory-utilization 0.9",
+    "--chunked-prefill-size 16384",
+    "--max-prefill-tokens 16384",
+    "--prefill-chunk-yield-tokens 4096",
+    "--deepseek-v4-indexer-prefill-max-logits-mb 2048",
+    "--enforce-eager",
+    "--disable-overlap-schedule",
+    "--disable-autotune",
+    "--disable-prefill-graph",
+    "--disaggregation-decode-allocation-policy early",
+    "--kvstore-size 170",
+    "--kvstore-release-checkpoint-cache",
+    "--checkpoint-retention-leaf-distance 1",
+    "--checkpoint-retention-requests 512",
+    `--kv-events-config '{"enable_kv_cache_events":true,"publisher":"zmq","endpoint":"tcp://*:20300"}'`,
+    "--drafter-attention-backend mha",
+    "--speculative-algorithm DSPARK",
+    "--speculative-draft-model-path Inferact/Kimi-K3.1-Pro-DSpark",
+    ...draftSteps(5),
+    "--speculative-eagle-topk 1",
+    "--sampling-backend flashinfer",
+    ...pdEngine("prefill"),
+    ...pdMultiTray(2)
+  ],
+  options: [
+    pdRole({
+      remove: [
+        "--prefill-chunk-yield-tokens",
+        "--deepseek-v4-indexer-prefill-max-logits-mb",
+        "--enforce-eager",
+        "--disable-overlap-schedule",
+        "--disable-autotune",
+        "--disaggregation-decode-allocation-policy",
+        "--kvstore-size",
+        "--kvstore-release-checkpoint-cache",
+        "--disaggregation-bootstrap-port"
+      ],
+      set: [
+        "--moe-tp-size 8",
+        "--ep-size 1",
+        "--decode-context-parallel-size 8",
+        "--chunked-prefill-size 4096",
+        "--max-prefill-tokens 4096",
+        `--cudagraph-capture-sizes ${upTo(32).join(" ")}`,
+        "--disable-cuda-graph-padding",
+        "--disaggregation-decode-extra-slots 4",
+        "--disable-kvstore",
+        "--retraction-snapshot-host-gb 20",
+        `--kv-events-config '{"enable_kv_cache_events":true,"publisher":"zmq","endpoint":"tcp://*:20400"}'`,
+        "--speculative-rejection-sample-method block",
+        "--disaggregation-mode decode"
+      ]
+    }, { command: kimiK31GatewayGb300(3) }),
+    agenticConcurrency("32-64", [
+      { id: "8", label: "8", set: draftSteps(7) },
+      { id: "32-64", label: "32-64" }
+    ])
+  ],
+  verify: readiness,
+  notes: pdNotes
+};
+
+const kimiK31Gb300DwdpArgs = (mode: "prefill" | "decode") => [
+  "--served-model-name kimi-k3.1",
+  "--trust-remote-code",
+  "--language-model-only",
+  "--attn-tp-size 1",
+  "--data-parallel-size 16",
+  "--moe-tp-size 1",
+  "--all2all-backend none",
+  "--kv-cache-dtype fp8",
+  "--mamba-ssm-dtype float32",
+  "--dsa-index-k-format mxfp4",
+  "--indexer-logits-dtype bfloat16",
+  "--max-model-len 1048576",
+  "--disable-prefill-graph",
+  "--disable-kvstore",
+  "--checkpoint-retention-leaf-distance 1",
+  `--kv-events-config '{"enable_kv_cache_events":true,"publisher":"zmq","endpoint":"tcp://*:${mode === "prefill" ? 20300 : 20400}"}'`,
+  "--drafter-attention-backend mha",
+  "--speculative-algorithm DSPARK",
+  "--speculative-draft-model-path Inferact/Kimi-K3.1-Pro-DSpark",
+  ...draftSteps(5),
+  "--speculative-eagle-topk 1",
+  "--sampling-backend flashinfer",
+  ...pdEngine(mode),
+  ...pdMultiTray(4)
+];
+
+// The shared Host L2 pool of the DWDP16 prefill engine: its owner address and
+// each local GPU's RDMA devices.
+const kimiK31SharedL2Config = JSON.stringify({
+  owner_address: "tcp://<l2-owner-host>:47100",
+  device_names: Array(4).fill("mlx5_0,mlx5_1"),
+  request_timeout_ms: 30000,
+  join_timeout_s: 1800,
+  read_workers: 16,
+  write_workers: 8,
+  scheduler: { max_writes_in_flight: 16, max_keys_per_write: 1024 }
+});
+
+const kimiK31Gb300DwdpDecode = [
+  ...kimiK31Gb300DwdpArgs("decode"),
+  "--moe-backend mega_moe",
+  "--ep-size 16",
+  "--lm-head-tp-size 4",
+  "--max-num-seqs 640",
+  "--gpu-memory-utilization 0.945",
+  "--chunked-prefill-size 4096",
+  "--max-prefill-tokens 4096",
+  `--cudagraph-capture-sizes ${upTo(40).join(" ")}`,
+  "--disaggregation-decode-extra-slots 4",
+  "--retraction-snapshot-host-gb 20",
+  "--checkpoint-retention-requests 640",
+  "--speculative-rejection-sample-method block"
+];
+
+const flagOf = (line: string) => line.split(" ")[0];
+
+const kimiK31Gb300DwdpPrefill = [
+  ...kimiK31Gb300DwdpArgs("prefill"),
+  "--moe-backend flashinfer_cutedsl",
+  "--ep-size 1",
+  "--moe-weight-sharing-size 16",
+  "--dense-weight-sharing-size 16",
+  "--max-num-seqs 512",
+  "--gpu-memory-utilization 0.9",
+  "--chunked-prefill-size 32768",
+  "--max-prefill-tokens 32768",
+  "--prefill-chunk-yield-tokens 8192",
+  "--deepseek-v4-indexer-prefill-max-logits-mb 2048",
+  "--enforce-eager",
+  "--disable-overlap-schedule",
+  "--disable-autotune",
+  "--disaggregation-decode-allocation-policy deferred",
+  "--checkpoint-retention-requests 512",
+  `--shared-l2-config '${kimiK31SharedL2Config}'`
+];
+
+const kimiK31Gb300TpEnv = (tp: number) => [
+  `TOKENSPEED_KIMI_K3_QKV_PROJ_TP_SIZE=${tp}`,
+  `TOKENSPEED_KIMI_K3_O_PROJ_TP_SIZE=${tp}`,
+  `TOKENSPEED_KIMI_K3_SHARED_EXPERT_TP_SIZE=${tp}`
+];
+
+// DWDP16 prefill and DEP16 decode on GB300: one prefill engine shares expert
+// and dense weights over its 16 GPUs and reads KV from a shared Host L2 pool;
+// one decode engine runs attention DP16 with EP16. Each spans four trays.
+const kimiK31Gb300Dwdp: Variant = {
+  id: "gb300-pd-dwdp",
+  platforms: ["gb300"],
+  topology: "8 {tray} trays × 4 GPUs",
+  weights: "DSpark draft, PD with DWDP16 prefill",
+  bin: "ts serve --headless",
+  env: [
+    "MC_MAX_MR_SIZE=4294967296",
+    ...pdTimeoutEnv,
+    "TOKENSPEED_KERNEL_OVERRIDE_ATTENTION_DSA_PREFILL=flashinfer_prims_dsa_prefill",
+    "TOKENSPEED_KERNEL_OVERRIDE_ATTENTION_DSA_DECODE=flashinfer_prims_dsa_decode"
+  ],
+  setup: ["pip install flash-linear-attention"],
+  model: "moonshotai/Kimi-K3.1-Pro",
+  modelFlag: true,
+  args: kimiK31Gb300DwdpPrefill,
+  options: [
+    pdRole(
+      {
+        env: kimiK31Gb300TpEnv(4),
+        remove: kimiK31Gb300DwdpPrefill
+          .map(flagOf)
+          .filter((flag) => !kimiK31Gb300DwdpDecode.map(flagOf).includes(flag)),
+        set: kimiK31Gb300DwdpDecode
+      },
+      { command: kimiK31GatewayGb300(1) },
+      { env: kimiK31Gb300TpEnv(1) }
+    )
+  ],
+  verify: readiness,
+  notes: [
+    ...pdNotes,
+    "Start the shared Host L2 owner and providers before the prefill engine, as Shared L2 pool in KV cache tiers describes, and replace <l2-owner-host> with the owner's address."
+  ]
+};
+
 export const recipes: Recipe[] = [
   {
     id: "deepseek-v4-1-flash",
@@ -718,10 +1415,10 @@ export const recipes: Recipe[] = [
     variants: [
       {
         id: "tp8",
-        platforms: ["gb200", "gb300", "mi355x"],
-        topology: "8 GPUs",
+        platforms: ["gb300", "mi355x"],
+        topology: "1 {node} node × 8 GPUs",
         weights: "MXFP4 MoE",
-        bin: "tokenspeed serve",
+        bin: "ts serve",
         model: "deepseek-ai/DeepSeek-V4.1-Flash-1214",
         args: [
           "--served-model-name deepseek-v41-flash",
@@ -755,7 +1452,9 @@ export const recipes: Recipe[] = [
           }
         ],
         verify: "curl --fail --silent --show-error http://127.0.0.1:8000/readiness"
-      }
+      },
+      dsv41FlashAgg,
+      dsv41FlashPd
     ]
   },
   {
@@ -767,7 +1466,7 @@ export const recipes: Recipe[] = [
       {
         id: "nvidia",
         platforms: ["gb200", "gb300"],
-        topology: "8 GPUs",
+        topology: "1 {node} node × 8 GPUs",
         weights: "Base checkpoint",
         bin: "ts serve",
         model: "zai-org/GLM-5.3",
@@ -825,7 +1524,7 @@ export const recipes: Recipe[] = [
       {
         id: "nvidia",
         platforms: ["gb200", "gb300"],
-        topology: "8 GPUs",
+        topology: "1 {node} node × 8 GPUs",
         weights: "Base checkpoint",
         bin: "ts serve",
         model: "zai-org/GLM-5.3-Flash",
@@ -858,7 +1557,7 @@ export const recipes: Recipe[] = [
         platforms: ["gb200", "gb300"],
         topology: "4 GPUs",
         weights: "NVFP4",
-        bin: "tokenspeed serve",
+        bin: "ts serve",
         model: "nvidia/Kimi-K2.7-Code-NVFP4",
         args: [
           "--trust-remote-code",
@@ -917,9 +1616,9 @@ export const recipes: Recipe[] = [
       {
         id: "nvidia",
         platforms: ["gb300"],
-        topology: "8 GPUs",
+        topology: "1 {node} node × 8 GPUs",
         weights: "Base checkpoint",
-        bin: "tokenspeed serve",
+        bin: "ts serve",
         setup: ["pip install flash-linear-attention"],
         model: "moonshotai/Kimi-K3",
         args: [
@@ -960,7 +1659,7 @@ export const recipes: Recipe[] = [
         platforms: ["mi355x"],
         topology: "8 GPUs",
         weights: "EAGLE3 draft",
-        bin: "tokenspeed serve",
+        bin: "ts serve",
         model: "moonshotai/Kimi-K3",
         args: [
           "--served-model-name kimi-k3",
@@ -1002,7 +1701,7 @@ export const recipes: Recipe[] = [
         platforms: ["mi355x"],
         topology: "8 GPUs",
         weights: "No draft (TP8/EP8)",
-        bin: "tokenspeed serve",
+        bin: "ts serve",
         model: "moonshotai/Kimi-K3",
         args: [
           "--served-model-name kimi-k3",
@@ -1026,7 +1725,7 @@ export const recipes: Recipe[] = [
         platforms: ["mi355x"],
         topology: "8 GPUs",
         weights: "Gluon Petit MegaMoE",
-        bin: "tokenspeed serve",
+        bin: "ts serve",
         env: ["TORCH_NCCL_BLOCKING_WAIT=1"],
         model: "moonshotai/Kimi-K3",
         args: [
@@ -1059,9 +1758,9 @@ export const recipes: Recipe[] = [
       {
         id: "nvidia",
         platforms: ["gb200", "gb300"],
-        topology: "8 GPUs",
+        topology: "1 {node} node × 8 GPUs",
         weights: "DSpark draft",
-        bin: "tokenspeed serve",
+        bin: "ts serve",
         setup: ["pip install flash-linear-attention"],
         model: "moonshotai/Kimi-K3.1-Pro",
         args: kimiK31NvidiaArgs,
@@ -1071,10 +1770,10 @@ export const recipes: Recipe[] = [
       {
         id: "nvidia-2node",
         platforms: ["gb200", "gb300"],
-        topology: "2 nodes × 4 GPUs",
+        topology: "2 {tray} trays × 4 GPUs",
         weights: "DSpark draft",
         nodes: 2,
-        bin: "tokenspeed serve",
+        bin: "ts serve",
         setup: ["pip install flash-linear-attention"],
         model: "moonshotai/Kimi-K3.1-Pro",
         args: [
@@ -1088,10 +1787,10 @@ export const recipes: Recipe[] = [
       {
         id: "vera-rubin-2node",
         platforms: ["vera-rubin"],
-        topology: "2 nodes × 4 GPUs",
+        topology: "2 {tray} trays × 4 GPUs",
         weights: "DSpark draft",
         nodes: 2,
-        bin: "tokenspeed serve",
+        bin: "ts serve",
         setup: ["pip install flash-linear-attention"],
         model: "moonshotai/Kimi-K3.1-Pro",
         args: [
@@ -1121,6 +1820,8 @@ export const recipes: Recipe[] = [
         ],
         verify: readiness
       },
+      kimiK31Gb300Pd,
+      kimiK31Gb300Dwdp,
       kimiK31Amd(false),
       kimiK31Amd(true),
       kimiK31AmdPd
@@ -1137,7 +1838,7 @@ export const recipes: Recipe[] = [
         platforms: ["gb200", "gb300"],
         topology: "4 GPUs",
         weights: "NVFP4",
-        bin: "tokenspeed serve",
+        bin: "ts serve",
         model: "nvidia/MiniMax-M3-NVFP4",
         args: [
           "--tensor-parallel-size 4",
@@ -1196,7 +1897,7 @@ export const recipes: Recipe[] = [
         platforms: ["gb200", "gb300"],
         topology: "4 GPUs",
         weights: "MXFP8 + NVFP4 experts",
-        bin: "tokenspeed serve",
+        bin: "ts serve",
         setup: ["model_dir=$(hf download MiniMaxAI/MiniMax-M3.1-Flash --quiet)"],
         model: '"$model_dir"',
         args: [
@@ -1402,14 +2103,15 @@ export const recipes: Recipe[] = [
     family: "Qwen",
     name: "Qwen3.8-2.4T-A95B",
     page: "qwen3-8",
+    pageOnly: true,
     variants: [
       {
         id: "tp16",
         platforms: ["gb200", "gb300"],
-        topology: "2 nodes × 8 GPUs",
+        topology: "2 {node} nodes × 8 GPUs",
         weights: "FP8 · TP16",
         nodes: 2,
-        bin: "tokenspeed serve",
+        bin: "ts serve",
         model: "Qwen/Qwen3.8-2.4T-A95B",
         args: qwen38Args(["--attn-tp-size 16", "--moe-backend auto"]),
         verify: "curl --fail http://<node0-host>:8000/readiness",
@@ -1418,10 +2120,10 @@ export const recipes: Recipe[] = [
       {
         id: "deepep",
         platforms: ["gb200", "gb300"],
-        topology: "2 nodes × 8 GPUs",
+        topology: "2 {node} nodes × 8 GPUs",
         weights: "FP8 · TP8 DP2 EP16 (DeepEP)",
         nodes: 2,
-        bin: "tokenspeed serve",
+        bin: "ts serve",
         model: "Qwen/Qwen3.8-2.4T-A95B",
         args: qwen38Args([
           "--attn-tp-size 8",
@@ -1445,13 +2147,14 @@ export const recipes: Recipe[] = [
     family: "Qwen",
     name: "Qwen3.8-27B",
     page: "qwen3-8",
+    pageOnly: true,
     variants: [
       {
         id: "nvidia",
         platforms: ["gb200", "gb300"],
         topology: "1 GPU",
         weights: "FP8",
-        bin: "tokenspeed serve",
+        bin: "ts serve",
         model: "Qwen/Qwen3.8-27B-FP8",
         args: [
           "--served-model-name Qwen/Qwen3.8-27B-FP8",
@@ -1478,7 +2181,7 @@ export const recipes: Recipe[] = [
     variants: [
       {
         id: "nvidia",
-        platforms: ["gb200", "gb300", "vera-rubin"],
+        platforms: ["gb200", "vera-rubin"],
         topology: "4 GPUs",
         weights: "FP8",
         bin: "ts serve",
@@ -1511,6 +2214,7 @@ export const recipes: Recipe[] = [
         ],
         verify: readiness
       },
+      qwen38FlashNextNvidia,
       {
         id: "amd",
         platforms: ["mi355x"],
@@ -1694,7 +2398,7 @@ export const recipes: Recipe[] = [
         platforms: ["gb200", "gb300", "mi355x"],
         topology: "4 GPUs",
         weights: "MXFP4",
-        bin: "tokenspeed serve",
+        bin: "ts serve",
         model: "openai/gpt-oss-120b",
         args: [
           "--served-model-name gpt-oss-120b",
@@ -1714,7 +2418,7 @@ export const recipes: Recipe[] = [
         platforms: ["mi355x"],
         topology: "8 GPUs",
         weights: "MXFP4 · Gluon Petit MegaMoE",
-        bin: "tokenspeed serve",
+        bin: "ts serve",
         env: ["TORCH_NCCL_BLOCKING_WAIT=1"],
         model: "openai/gpt-oss-120b",
         args: [
@@ -1744,7 +2448,7 @@ export const recipes: Recipe[] = [
         platforms: ["gb200", "gb300", "mi355x"],
         topology: "1 GPU",
         weights: "MXFP4",
-        bin: "tokenspeed serve",
+        bin: "ts serve",
         model: "openai/gpt-oss-20b",
         args: [
           "--served-model-name gpt-oss-20b",
@@ -1912,7 +2616,7 @@ export const recipes: Recipe[] = [
         platforms: ["gb200", "gb300"],
         topology: "1 GPU",
         weights: "NVFP4",
-        bin: "tokenspeed serve",
+        bin: "ts serve",
         model: "nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4",
         args: [
           "--trust-remote-code",
@@ -1947,71 +2651,8 @@ export const recipes: Recipe[] = [
     name: "Beam",
     page: "beam",
     variants: [
-      {
-        id: "nvidia",
-        platforms: ["gb200", "gb300"],
-        topology: "2 nodes × 4 GPUs",
-        weights: "BF16, FP8, or NVFP4",
-        nodes: 2,
-        bin: "ts serve",
-        model: "<beam-checkpoint-dir>",
-        modelFlag: true,
-        args: [
-          "--nnodes 2",
-          "--node-rank 0",
-          "--nprocs-per-node 4",
-          "--world-size 8",
-          "--dist-init-addr <node0-host>:29000",
-          "--tensor-parallel-size 8",
-          "--dtype bfloat16",
-          "--max-model-len 1048576",
-          "--grammar-backend xgrammar",
-          "--enable-mixed-batch",
-          "--prefill-graph-max-tokens 8192",
-          "--speculative-algorithm DFLASH",
-          "--speculative-draft-model-path <drafter-checkpoint-dir>",
-          "--drafter-attention-backend trtllm",
-          "--served-model-name reflection/Beam-1.0-501B-A23B-NVFP4",
-          "--host 0.0.0.0",
-          "--port 8000"
-        ],
-        options: [
-          speculativeOff(
-            [
-              "--speculative-algorithm",
-              "--speculative-draft-model-path",
-              "--drafter-attention-backend"
-            ],
-            "Without the drafter, the default batch limit is 160 requests instead of 80."
-          ),
-          {
-            id: "batch",
-            label: "512-request batches",
-            help: "Raises the batch limit and the captured decode graphs together.",
-            default: "off",
-            on: {
-              set: [
-                "--max-num-seqs 512",
-                "--max-cudagraph-capture-size 512",
-                "--cudagraph-capture-sizes 1 8 32 64 128 160 256 384 512"
-              ]
-            }
-          },
-          {
-            id: "firststart",
-            label: "First start on this machine",
-            help: "Kernel tuning takes 30 to 45 minutes on a fresh machine.",
-            default: "off",
-            on: { set: ["--engine-startup-timeout 5400"] }
-          }
-        ],
-        verify: "curl --fail http://<node0-host>:8000/readiness",
-        notes: [
-          "Validated on GB200. The attention and MoE defaults also apply on GB300.",
-          "Use target revision f40a3a29 (BF16), 21052137 (FP8), or 81a5ab6b (NVFP4), and drafter reflection/Beam-1.0-501B-A23B-DFlash2 at 8d26c952.",
-          "Don't set --reasoning-parser or --tool-call-parser."
-        ]
-      },
+      beamNvidiaTrays,
+      beamNvidiaNode,
       {
         id: "amd",
         platforms: ["mi355x"],

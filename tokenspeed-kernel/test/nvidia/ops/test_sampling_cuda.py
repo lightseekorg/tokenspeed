@@ -152,6 +152,106 @@ def test_top_k_tied_boundary_and_late_winners(in_place_skip: bool, vocab: int) -
 
 
 @pytest.mark.parametrize("enable_pdl", [False, True])
+@pytest.mark.parametrize("in_place_skip", [False, True])
+def test_top_p_ties_across_mask_words_and_tail(
+    enable_pdl: bool, in_place_skip: bool
+) -> None:
+    # 33/1024 and 32/1024 share a coarse bucket. Only the former survive
+    # P=0.375, including ties beyond the prefix that first crosses P.
+    # The retained mass is exactly 1/2, so the reciprocal is exact too.
+    vocab = 33 * 4096 + 4
+    probs = torch.empty((2, vocab), device="cuda")
+    out = probs if in_place_skip else torch.empty_like(probs)
+    workspace = torch.empty(
+        fused_topk_topp_workspace_size(2, vocab), device="cuda", dtype=torch.uint8
+    )
+    ks = torch.tensor([_TOP_K_DISABLED, 2], device="cuda", dtype=torch.int32)
+    ps = torch.tensor([0.375, 1.0], device="cuda")
+    fused_topk_topp_prepare(probs.device)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        fused_topk_topp_renorm(
+            probs,
+            ks,
+            ps,
+            workspace=workspace,
+            out=out,
+            enable_pdl=enable_pdl,
+            in_place_skip=in_place_skip,
+        )
+
+    for step in range(4):
+        row = step % 2
+        winners = [0, 127, 128, 4095, 4096, 131071, 131072, vocab - 1]
+        if row:
+            winners = [i + 8192 for i in range(8)]
+        probs.zero_()
+        probs[row, winners] = 33 / 1024
+        probs[row, 520] = 248 / 1024
+        probs[1 - row, winners[:2]] = 1 / 4
+        expected = probs * 2
+        probs[:, 512:520] = 32 / 1024
+        probs[:, 521:529] = 32 / 1024
+        if not in_place_skip:
+            out.fill_(float("nan"))
+        workspace.fill_(0 if step < 2 else 0xFF)
+        graph.replay()
+        torch.testing.assert_close(out, expected, atol=0, rtol=0)
+        ks.copy_(ks.flip(0))
+        ps.copy_(ps.flip(0))
+
+
+@pytest.mark.parametrize("enable_pdl", [False, True])
+def test_top_p_retains_distant_ties_across_probability_scales(enable_pdl: bool) -> None:
+    # Half the mass lies in a top tie, including the last aligned group.
+    # Even at P < 0.5 the tie cannot be split at a group or threshold edge.
+    vocab = 16384
+    sizes = [16, 32, 128, 512, 2048, 4096]
+    probs = torch.zeros((len(sizes), vocab), device="cuda")
+    expected = torch.zeros_like(probs)
+    for row, size in enumerate(sizes):
+        probs[row, : vocab // 2] = 1 / vocab
+        probs[row, -size:] = 0.5 / size
+        expected[row, -size:] = 1 / size
+    ks = torch.full((len(sizes),), _TOP_K_DISABLED, device="cuda", dtype=torch.int32)
+    ps = torch.tensor([0.125, 0.375, 0.25, 0.375, 0.25, 0.5], device="cuda")
+    got = fused_topk_topp_renorm(
+        probs, ks, ps, enable_pdl=enable_pdl, in_place_skip=False
+    )
+    torch.testing.assert_close(got, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("enable_pdl", [False, True])
+def test_top_p_small_batch_adjacent_cutoffs(enable_pdl: bool) -> None:
+    # Only the last radix digit separates the two 1/8-scale values.
+    # Move the budget one FP32 step across an exact cumulative mass.
+    probs = torch.zeros((3, 163840), device="cuda")
+    ids = [0, 8192, 131072, 163839]
+    probs[:2, ids] = torch.tensor(
+        [0.5, 0.25 - 2**-20, 0.125 + 2**-20, 0.125], device="cuda"
+    )
+    # Thread 0 visits one float4 every 512 tokens. All 256 small values
+    # survive the cutoff but round away individually after the two peaks.
+    # Summing the tail first would give 1 instead of 1 - 2**-18.
+    lane = probs[2, ::512]
+    lane[0] = 0.5
+    lane[1] = 0.5 - 2**-18
+    lane[2:258] = 2**-26
+    ks = torch.full((3,), _TOP_K_DISABLED, dtype=torch.int32, device="cuda")
+    ps = torch.tensor([0.875, 0.875 + 2**-24, 1 - 2**-24], device="cuda")
+    got = fused_topk_topp_renorm(
+        probs, ks, ps, enable_pdl=enable_pdl, in_place_skip=False
+    )
+    expected = probs[:2].clone()
+    expected[0, 163839] = 0
+    assert torch.equal(got[:2] > 0, expected > 0)
+    torch.testing.assert_close(
+        got[:2], expected / expected.sum(-1, keepdim=True), rtol=2e-6, atol=0
+    )
+    torch.testing.assert_close(got[2], probs[2] * (1 + 2**-18), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("enable_pdl", [False, True])
 def test_top_p_mantissa_carry(enable_pdl: bool) -> None:
     # The first 4096 values have mass 0.75. Each mantissa is 2**22, so
     # their sum wraps the low word four times and leaves it exactly zero.

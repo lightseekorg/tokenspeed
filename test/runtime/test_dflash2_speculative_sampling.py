@@ -44,6 +44,7 @@ from tokenspeed_kernel.ops.sampling.triton import dflash2_sample_path  # noqa: E
 from tokenspeed_kernel.ops.sampling.triton.common import (  # noqa: E402
     TOP_K_DISABLED,
 )
+from tokenspeed_kernel.platform import current_platform  # noqa: E402
 
 from tokenspeed.runtime.execution.drafter.base import BaseDrafter  # noqa: E402
 from tokenspeed.runtime.execution.drafter.dflash import DFlash  # noqa: E402
@@ -391,7 +392,10 @@ def test_triton_reads_the_sparse_q_except_under_block_verification(
     assert backend.reads_sparse_draft_q() is reads_sparse
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and current_platform().is_nvidia),
+    reason="FlashInfer verification requires an NVIDIA GPU",
+)
 def test_dflash2_standard_flashinfer_uses_dense_conditional_proposals(monkeypatch):
     monkeypatch.setitem(
         global_server_args_dict, "speculative_rejection_sample_method", "standard"

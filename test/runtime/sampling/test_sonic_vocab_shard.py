@@ -30,6 +30,7 @@ processor's own kernel; fp32 rows (Beam's capped head) gathered as they are.
 
 from __future__ import annotations
 
+import dataclasses
 import importlib.util
 import os
 import sys
@@ -200,7 +201,7 @@ class _Group:
             softcap_form="sigmoid" if self.capped else None,
             tp_size=RANKS,
             tp_group=tuple(range(RANKS)),
-            gather_full=lambda logits: self.whole.clone(),
+            gather_full=lambda logits: self.whole[: logits.shape[0]].clone(),
         )
 
     def all_gather_single(self, landing, staged, group):
@@ -367,6 +368,7 @@ def _kernel_test_utils():
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 def test_sharded_launches_compile_nothing_after_warm_up(monkeypatch, dtype) -> None:
     """``warmup_vocab_shard_sampling`` compiles what every batch size, offset slot pointer and draft width the shard path launches needs."""
+    from tokenspeed_kernel.ops.sampling.triton import draft_prob_verify, penalties
     from tokenspeed_kernel.thirdparty.sonic_sampler.ops import (
         multistep,
         prologue,
@@ -385,10 +387,19 @@ def test_sharded_launches_compile_nothing_after_warm_up(monkeypatch, dtype) -> N
 
     monkeypatch.setattr(shard_module, "all_gather_single", all_gather_single)
     utils = _kernel_test_utils()
+    # Prior whole-row tests may have already compiled the FP32 specialization.
+    whole_kernels = (
+        penalties._apply_penalties_logit_bias_inplace_kernel,
+        draft_prob_verify._chain_verify_draft_probs_kernel,
+        sonic._count_emitted_kernel,
+    )
+    for kernel in whole_kernels:
+        kernel.device_caches.clear()
     backend = SonicSamplingBackend(_config())
     shard = _Group(BS * N, N, 7, dtype).shard(RANK)
     # The processor hands over its projection's contiguous rows.
     logits = shard.logits.contiguous()
+    shard = dataclasses.replace(shard, logits=logits)
     backend.warmup_vocab_shard_sampling(
         shard,
         torch.zeros((1, N), dtype=torch.int32, device="cuda"),
@@ -408,6 +419,7 @@ def test_sharded_launches_compile_nothing_after_warm_up(monkeypatch, dtype) -> N
         shard_ops.shard_candidates_kernel,
         singular.cumulative_selection_kernel,
         multistep.cumulative_unpack_kernel,
+        *whole_kernels,
         verify.chain_speculative_verification_kernel,
     )
     with utils.assert_no_triton_compile(*kernels):
@@ -416,13 +428,15 @@ def test_sharded_launches_compile_nothing_after_warm_up(monkeypatch, dtype) -> N
                 backend._fused_singular(
                     logits[:bs], request_slots[:bs], offsets, shard=shard
                 )
-                backend._fused_multistep(
-                    logits[: bs * N],
-                    request_slots[:bs],
-                    offsets,
+                info = _info(request_slots[:bs], None)
+                info.draft_probs = table
+                backend.verify(
+                    LogitsProcessorOutput(
+                        None, vocab_shard=shard.rows(slice(0, bs * N))
+                    ),
+                    info,
                     drafts[:bs],
-                    shard=shard,
-                    draft_probs=table,
+                    tree=None,
                 )
 
 

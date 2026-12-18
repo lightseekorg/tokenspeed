@@ -499,6 +499,25 @@ class SonicSamplingBackend(SamplingBackend):
                             draft_probs=table,
                             query_start_loc=indptr[: bs + 1],
                         )
+        # Unfiltered verification applies penalties after gathering logits.
+        # Construction warms BF16. One local window covers the FP32 kernels
+        # without a collective or a full batch of vocabulary-sized rows.
+        if self.spec and logits.dtype == torch.float32 and not self._fp32_warm:
+            self._verify_whole_rows(
+                logits.new_zeros((self.n_max, self.vocab_size)),
+                slot[:1],
+                offsets,
+                cand[:1],
+                (
+                    table
+                    if columns == self.vocab_size
+                    else self._warmup_draft_table(self.vocab_size)
+                ),
+                shard=None,
+                query_start_loc=None,
+                whole=slot[:1] == 0,
+                sampling_info=SamplingBatchInfo(),
+            )
         self.reset_capture_state()
 
     # ------------------------------------------------------------------ #
