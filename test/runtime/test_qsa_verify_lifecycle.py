@@ -209,6 +209,7 @@ def _run(wrapper, mode, *, bs=2):
         forward_mode=mode,
         global_num_tokens=None,
         all_decode_or_idle=mode.is_decode(),
+        liveness_probe=False,
         capture_hidden_mode=None,
         input_num_tokens=bs * wrapper.max_tokens_per_req,
         output_layout=(

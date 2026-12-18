@@ -33,6 +33,7 @@
 namespace ts_scheduler {
 
 struct RequestSpec;
+enum class LocalProbePlan : std::uint8_t;
 struct CacheEventObserver;
 struct ForwardEvent;
 struct CacheEvent;
@@ -79,6 +80,7 @@ std::uint32_t cache_event_protocol_version();
 void install_cache_event_observer(tokenspeed::Scheduler& scheduler, rust::Box<CacheEventObserver> observer);
 
 void submit_requests(tokenspeed::Scheduler& scheduler, rust::Slice<const RequestSpec> specs);
+void submit_local_probe(tokenspeed::Scheduler& scheduler, const RequestSpec& spec, LocalProbePlan plan);
 std::unique_ptr<tokenspeed::ExecutionPlan> next_execution_plan(tokenspeed::Scheduler& scheduler,
                                                                bool allow_prefill, bool apply_prefill_watermark);
 rust::Vec<SharedL2OpView> take_early_shared_l2_writes(tokenspeed::Scheduler& scheduler);
@@ -116,6 +118,7 @@ SharedPrefixPublication shared_prefix_publication(const tokenspeed::Scheduler& s
                                                   rust::Slice<const std::int32_t> input_ids,
                                                   std::int32_t max_prefix_tokens);
 SchedulerSizes sizes(const tokenspeed::Scheduler& scheduler);
+std::size_t business_waiting_size(const tokenspeed::Scheduler& scheduler);
 std::int32_t host_pinned_entries(const tokenspeed::Scheduler& scheduler);
 std::int32_t active_lcm_blocks(const tokenspeed::Scheduler& scheduler);
 PrefillGateProbe probe_prefill_gate(const tokenspeed::Scheduler& scheduler);

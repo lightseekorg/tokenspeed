@@ -33,8 +33,8 @@ use ts_collective::{Group, Listener, Mesh};
 use ts_control::batch_log::BatchLogConfig;
 use ts_control::control::ControlConfig;
 use ts_control::event_loop::{
-    DataPlane, DataPlaneError, Dispatch, DpRound, EventLoop, Frontend, Load, LoopConfig, Ranks,
-    Subsystems,
+    CompletedForward, DataPlane, DataPlaneError, Dispatch, DpRound, EventLoop, Frontend, Load,
+    LoopConfig, Ranks, Subsystems,
 };
 use ts_control::ingress::{Admission, IngressLimits, LogprobServability};
 use ts_control::output::{ForwardResult, OutputProcessor, RequestLogConfig, Role, StreamedOutput};
@@ -270,8 +270,11 @@ impl DataPlane for InstantDevice {
         Ok(true)
     }
 
-    fn complete(&mut self, pending: ForwardResult) -> Result<ForwardResult, DataPlaneError> {
-        Ok(pending)
+    fn complete(&mut self, pending: ForwardResult) -> Result<CompletedForward, DataPlaneError> {
+        Ok(CompletedForward {
+            result: pending,
+            completed_at: Instant::now(),
+        })
     }
 
     fn poll_cache_events(&mut self) -> Result<Vec<CacheEvent>, DataPlaneError> {
@@ -292,6 +295,10 @@ impl DataPlane for InstantDevice {
 
     fn land(&mut self, _: Option<(i32, Vec<i32>)>, _: Option<i32>) -> Result<(), DataPlaneError> {
         unreachable!("no PD in the benchmark")
+    }
+
+    fn complete_idle_forward(&mut self) -> Result<std::time::Instant, DataPlaneError> {
+        Ok(std::time::Instant::now())
     }
 
     fn idle_forward(&mut self, _: &DpRound) -> Result<(), DataPlaneError> {
@@ -437,6 +444,7 @@ fn round_loop_config(shape: &RoundShape, pages: usize) -> LoopConfig {
         in_flight_depth: 1,
         prefill_delay: None,
         limits: IngressLimits {
+            probe_prefill_tokens: 1,
             vocab_size: 1 << 17,
             eos_token_ids: vec![2],
             top_k_exclusive_max: Some(ts_control::sampling::TOP_K_FUSED_MAX),

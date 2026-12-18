@@ -132,27 +132,39 @@ void install_cache_event_observer(tokenspeed::Scheduler& scheduler, rust::Box<Ca
     scheduler.SetCacheEventSink(std::make_shared<RustCacheEventSink>(std::move(observer)));
 }
 
+namespace {
+
+tokenspeed::RequestSpec request_spec(const RequestSpec& spec) {
+    return tokenspeed::RequestSpec{
+        .request_id = std::string(spec.request_id),
+        .admission_id = spec.admission_id,
+        .session_id = std::string(spec.session_id),
+        .cache_group_id = std::string(spec.cache_group_id),
+        .shared_prefix_tokens = to_std({spec.shared_prefix_tokens.data(), spec.shared_prefix_tokens.size()}),
+        .peer_holder = std::string(spec.peer_holder),
+        .tokens = to_std({spec.tokens.data(), spec.tokens.size()}),
+        .max_new_tokens = spec.max_new_tokens,
+        .max_cached_prefix_tokens = spec.max_cached_prefix_tokens,
+    };
+}
+
+}  // namespace
+
 void submit_requests(tokenspeed::Scheduler& scheduler, rust::Slice<const RequestSpec> specs) {
     std::vector<tokenspeed::RequestSpec> converted;
     {
-        // Each prompt is copied across the bridge.
         tokenspeed::ProfileSpan profile_span{"copyRequestSpecs"};
         converted.reserve(specs.size());
-        for (const RequestSpec& spec : specs) {
-            converted.push_back(tokenspeed::RequestSpec{
-                .request_id = std::string(spec.request_id),
-                .admission_id = spec.admission_id,
-                .session_id = std::string(spec.session_id),
-                .cache_group_id = std::string(spec.cache_group_id),
-                .shared_prefix_tokens = to_std({spec.shared_prefix_tokens.data(), spec.shared_prefix_tokens.size()}),
-                .peer_holder = std::string(spec.peer_holder),
-                .tokens = to_std({spec.tokens.data(), spec.tokens.size()}),
-                .max_new_tokens = spec.max_new_tokens,
-                .max_cached_prefix_tokens = spec.max_cached_prefix_tokens,
-            });
-        }
+        for (const RequestSpec& spec : specs) converted.push_back(request_spec(spec));
     }
     scheduler.SubmitRequests(converted);
+}
+
+void submit_local_probe(tokenspeed::Scheduler& scheduler, const RequestSpec& spec, LocalProbePlan plan) {
+    if (plan != LocalProbePlan::Prefill) {
+        throw std::invalid_argument("invalid local probe plan");
+    }
+    scheduler.SubmitLocalProbe(request_spec(spec), tokenspeed::LocalProbePlan::kPrefill);
 }
 
 namespace {
@@ -566,6 +578,10 @@ AdmissionSnapshot admission_snapshot(const tokenspeed::Scheduler& scheduler, std
     snapshot.capacity_token_step = token_step;
     for (auto blocks : scheduler.AdmissionCapacityCurve(token_step)) snapshot.capacity_blocks.push_back(blocks);
     return snapshot;
+}
+
+std::size_t business_waiting_size(const tokenspeed::Scheduler& scheduler) {
+    return scheduler.BusinessWaitingSize();
 }
 
 SchedulerSizes sizes(const tokenspeed::Scheduler& scheduler) {

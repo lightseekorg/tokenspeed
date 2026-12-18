@@ -780,6 +780,7 @@ def test_host_data_plane_drains_completed_cpu_observations(executor_factory):
         record_cache_observations=True,
         defer_recurrent_state=False,
         replica_memory_transitions=False,
+        liveness_groups=(),
     )
     executor.submit_load_backs([restore()], prerequisite_stream=device.current_stream())
     assert plane.poll_cache_events() == []

@@ -486,7 +486,8 @@ def test_identity_sampling_keeps_backend_buffer_aliases(decode):
     assert tokens.tolist() == [0, 1]
 
 
-def test_idle_graph_grammar_adds_an_identity_batch():
+@pytest.mark.parametrize("liveness", [False, True])
+def test_idle_graph_grammar_adds_an_identity_batch(liveness):
     from contextlib import nullcontext
 
     added = []
@@ -549,11 +550,12 @@ def test_idle_graph_grammar_adds_an_identity_batch():
     idle(
         executor,
         DpForwardMetadata.from_ranks(
-            global_num_tokens=[0, 1],
-            global_batch_size=[0, 1],
+            global_num_tokens=[0, int(not liveness)],
+            global_batch_size=[0, int(not liveness)],
             global_num_extends=[0, 0],
             need_idle_forward=True,
             prompt_logprob_ranks=frozenset(),
+            liveness_probe=liveness,
         ),
     )
     assert step.called
@@ -889,6 +891,7 @@ def test_graph_padding_restores_live_output_layout(live_bs):
         num_extends=0,
         output_layout=live_layout,
         forward_mode=SimpleNamespace(is_decode=lambda: True, is_idle=lambda: False),
+        liveness_probe=False,
     )
     observed = []
     accepted_lengths = []

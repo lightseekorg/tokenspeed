@@ -57,6 +57,14 @@ macro_rules! control_struct {
 }
 
 control_struct! {
+    /// Check an engine's forward health, running a local probe when needed.
+    CheckHealthReqInput {}
+    /// [`CheckHealthReqInput`]'s reply.
+    CheckHealthReqOutput {
+        /// Whether the engine is healthy.
+        success: bool,
+    }
+
     /// Poll physical admission capacity; separate from the hot output stream.
     GetAdmissionReqInput {}
     /// Native allocator snapshot and a conservative cache-demand curve.
@@ -544,6 +552,8 @@ tagged_union! {
     /// A control operation, the payload of a CONTROL message.
     #[derive(Debug, Clone, PartialEq)]
     pub enum ControlRequest {
+        /// See [`CheckHealthReqInput`].
+        CheckHealth(CheckHealthReqInput),
         /// See [`GetAdmissionReqInput`].
         GetAdmission(GetAdmissionReqInput),
         /// See [`GetSharedPrefixPublicationReqInput`].
@@ -595,6 +605,8 @@ tagged_union! {
     /// A control operation's reply.
     #[derive(Debug, Clone, PartialEq)]
     pub enum ControlOutput {
+        /// See [`CheckHealthReqOutput`].
+        CheckHealth(CheckHealthReqOutput),
         /// See [`GetAdmissionReqOutput`].
         GetAdmission(GetAdmissionReqOutput),
         /// See [`GetSharedPrefixPublicationReqOutput`].
@@ -646,6 +658,7 @@ impl ControlRequest {
     /// The tag of the reply this operation gets.
     pub fn reply_tag(&self) -> &'static str {
         match self {
+            Self::CheckHealth(_) => "CheckHealthReqOutput",
             Self::DemoteSessions(_) => "DemoteSessionsReqOutput",
             Self::DemoteCacheGroups(_) => "DemoteCacheGroupsReqOutput",
             Self::GetAdmission(_) => "GetAdmissionReqOutput",
@@ -680,6 +693,7 @@ impl ControlOutput {
             (success, (!message.is_empty()).then(|| message.to_owned()))
         }
         match self {
+            Self::CheckHealth(output) => (output.success, None),
             Self::FlushCache(output) => (output.success, None),
             Self::PauseScheduler(output) => said(output.success, &output.message),
             Self::ResumeScheduler(output) => said(output.success, &output.message),
@@ -731,6 +745,23 @@ mod tests {
             assert_eq!(decoded, request);
         }
         assert!(!ControlOutput::knows("BatchTokenIDOutSlim"));
+    }
+
+    #[test]
+    fn typed_health_reads_the_request_tag_and_round_trips_a_negative_reply() {
+        let mut request = vec![0x93, 0xb3];
+        request.extend_from_slice(b"CheckHealthReqInput");
+        request.extend_from_slice(&[0xc0, 0xc0]);
+        let request: ControlRequest = decode_frames(&[bytes::Bytes::from(request)]).unwrap();
+        assert_eq!(request.reply_tag(), "CheckHealthReqOutput");
+
+        let mut reply = vec![0x94, 0xb4];
+        reply.extend_from_slice(b"CheckHealthReqOutput");
+        reply.extend_from_slice(&[0xc0, 0xc0, 0xc2]);
+        let frames = [bytes::Bytes::from(reply)];
+        let reply: ControlOutput = decode_frames(&frames).unwrap();
+        assert_eq!(reply.outcome(), (false, None));
+        assert_eq!(encode_frames(&reply), frames);
     }
 
     /// SMG's control call `(call_id, method, args)`, as its msgpack encoder

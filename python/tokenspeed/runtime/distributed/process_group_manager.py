@@ -203,6 +203,22 @@ class ProcessGroupManager:
         """Return the accelerator collective group for the requested ranks."""
         return self.get_process_group(self._device_backend, group)
 
+    def liveness_groups(self, participants: Group) -> tuple[Group, ...]:
+        """Existing shared device groups entirely inside this idle round.
+
+        Each physical group runs once in a global order, even when the groups
+        overlap or several model axes share the same communicator.
+        """
+        shared = self._process_groups.get((self._device_backend, None), {})
+        ranks = set(participants)
+        return tuple(
+            sorted(
+                group
+                for group, pg in shared.items()
+                if len(group) > 1 and ranks.issuperset(group) and pg.size() > 1
+            )
+        )
+
     def get_node_local_device_group(self, mapping: Mapping) -> dist.ProcessGroup:
         """Reuse or create the device group that spans this node's ranks."""
         first_rank = mapping.rank - mapping.local_rank

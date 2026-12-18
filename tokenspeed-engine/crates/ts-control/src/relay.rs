@@ -42,7 +42,7 @@ pub enum RelayError {
 
 /// The relay payload.
 pub fn encode(stop: bool, messages: &[EngineRequest]) -> Vec<u8> {
-    encode_round(Writer::new(), stop, messages, &[])
+    encode_round(Writer::new(), stop, messages, &[], None)
 }
 
 /// Frontend input from the first replica member. Even an empty batch
@@ -50,6 +50,7 @@ pub fn encode(stop: bool, messages: &[EngineRequest]) -> Vec<u8> {
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct RoundInputs {
     pub stop: bool,
+    pub health: Option<crate::forward_health::Command>,
     pub messages: Vec<EngineRequest>,
     pub decisions: Vec<ts_pd::readiness::Decision>,
     /// Local to the frontend owner, including across a read-ahead commit.
@@ -71,11 +72,18 @@ impl RoundInputs {
             messages,
             decisions,
             claims,
+            health: None,
         }
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        encode_round(Writer::new(), self.stop, &self.messages, &self.decisions)
+        encode_round(
+            Writer::new(),
+            self.stop,
+            &self.messages,
+            &self.decisions,
+            self.health,
+        )
     }
 }
 
@@ -101,7 +109,13 @@ impl ForwardWaitAction {
         };
         let mut out = Writer::new();
         out.u8(tag);
-        encode_round(out, inputs.stop, &inputs.messages, &inputs.decisions)
+        encode_round(
+            out,
+            inputs.stop,
+            &inputs.messages,
+            &inputs.decisions,
+            inputs.health,
+        )
     }
 
     pub fn decode(payload: &[u8]) -> Result<Self, RelayError> {
@@ -121,6 +135,7 @@ fn encode_round(
     stop: bool,
     messages: &[EngineRequest],
     decisions: &[ts_pd::readiness::Decision],
+    health: Option<crate::forward_health::Command>,
 ) -> Vec<u8> {
     out.flag(stop);
     out.count(messages.len());
@@ -131,7 +146,7 @@ fn encode_round(
             out.bytes(frame);
         }
     }
-    if decisions.is_empty() {
+    if decisions.is_empty() && health.is_none() {
         return out.finish();
     }
     out.count(decisions.len());
@@ -142,6 +157,9 @@ fn encode_round(
         out.bytes(match outcome {
             Ok(s) | Err(s) => s.as_bytes(),
         });
+    }
+    if health.is_some() {
+        out.bytes(&crate::forward_health::encode(health));
     }
     out.finish()
 }
@@ -183,8 +201,14 @@ pub(crate) fn decode_round(payload: &[u8]) -> Result<RoundInputs, RelayError> {
             .to_owned();
         decisions.push((id, room, if ready { Ok(text) } else { Err(text) }));
     }
+    let health = if reader.is_empty() {
+        None
+    } else {
+        crate::forward_health::decode(reader.bytes().ok_or(RelayError::Truncated)?)?
+    };
     reader.finish(()).ok_or(RelayError::Truncated)?;
     Ok(RoundInputs {
+        health,
         stop,
         messages,
         decisions,
@@ -266,6 +290,26 @@ mod tests {
                 ForwardWaitAction::decode(malformed),
                 Err(RelayError::Truncated)
             ));
+        }
+    }
+
+    #[test]
+    fn probe_commands_survive_normal_and_read_ahead_relays() {
+        use crate::forward_health::Command;
+        for command in [
+            Command::Start { id: 3, epoch: 4 },
+            Command::Liveness { id: 5, epoch: 6 },
+            Command::Cancel { id: 7 },
+        ] {
+            let inputs = RoundInputs {
+                health: Some(command),
+                ..Default::default()
+            };
+            assert_eq!(decode_round(&inputs.encode()).unwrap(), inputs);
+            let action = ForwardWaitAction::CommitWithNextInputs(inputs);
+            let encoded = action.encode();
+            assert_eq!(ForwardWaitAction::decode(&encoded).unwrap(), action);
+            assert!(ForwardWaitAction::decode(&encoded[..encoded.len() - 1]).is_err());
         }
     }
 

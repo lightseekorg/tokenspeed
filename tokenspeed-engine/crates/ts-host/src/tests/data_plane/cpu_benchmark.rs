@@ -24,7 +24,7 @@
 //! completed_result exporter called by HostDataPlane.complete. This does
 //! not invoke a model, synchronize a GPU event, or replace the Rust extractor.
 
-use super::{complete, interpreter};
+use super::{complete, interpreter, CompletionStamp, TopLogprobBuffers};
 use pyo3::{prelude::*, types::PyDict};
 use rustix::time::{clock_gettime, ClockId};
 use serde_json::{json, Value};
@@ -36,6 +36,10 @@ import torch
 from tokenspeed.runtime.engine.result_buffers import completed_result
 from tokenspeed.runtime.execution.types import ModelExecutionResult
 torch.set_num_threads(1)
+
+class LandedResult:
+    def sync(self):
+        pass
 
 class CpuResultPlane:
     def __init__(self, batch, prompt, mode, top_k):
@@ -52,14 +56,16 @@ class CpuResultPlane:
         )
         self.last_cpu_ns = 0
         self.last_wall_ns = 0
+        self.landed = LandedResult()
 
     def complete(self, launched):
         cpu = time.thread_time_ns()
         wall = time.perf_counter_ns()
+        stamp = synchronize_forward_result(self.landed)
         result = completed_result(self.results, serving_compiles=None, grammar_terminated_at=None)
         self.last_wall_ns = time.perf_counter_ns() - wall
         self.last_cpu_ns = time.thread_time_ns() - cpu
-        return result
+        return (stamp, result)
 "#;
 
 fn cpu_ms() -> f64 {
@@ -84,6 +90,12 @@ fn plane<'py>(
         )
         .unwrap();
     let globals = PyDict::new(py);
+    globals
+        .set_item(
+            "synchronize_forward_result",
+            wrap_pyfunction!(crate::data_plane::synchronize_forward_result, py).unwrap(),
+        )
+        .unwrap();
     py.run(&CString::new(PLANE).unwrap(), Some(&globals), None)
         .unwrap();
     globals
@@ -119,7 +131,7 @@ fn measured(
         for i in 0..warmups + repeats {
             let cpu = cpu_ms();
             let wall = Instant::now();
-            let result = complete(&plane, &launched).unwrap();
+            let result = complete(&plane, &launched).unwrap().result;
             let wall_ms = wall.elapsed().as_secs_f64() * 1000.0;
             let cpu_ms = cpu_ms() - cpu;
             let python_cpu_ms = plane
@@ -211,15 +223,21 @@ fn exported_buffers_remain_readable_by_the_legacy_sequence_extractor() {
         Option<Vec<Vec<i32>>>,
         Option<(u64, f64)>,
         Option<Vec<i32>>,
-        Option<(Option<Vec<f64>>, Option<TopLogprobs>, Option<TopLogprobs>)>,
+        Option<(
+            Option<Vec<f64>>,
+            Option<TopLogprobs>,
+            Option<TopLogprobs>,
+            Option<TopLogprobBuffers>,
+        )>,
         Option<Vec<f64>>,
+        Option<Vec<i32>>,
     );
     interpreter();
     Python::attach(|py| {
         let plane = plane(py, 3, 17, "prompt", 5);
-        // This is the complete pre-buffer result type. The production
-        // exporter must remain consumable during a mixed-version upgrade.
-        let legacy: Legacy = plane
+        // Read the current completion layout with the legacy sequence
+        // conversions for logprobs, independently of the buffer reader.
+        let (_stamp, legacy): (Py<CompletionStamp>, Legacy) = plane
             .call_method1("complete", (py.None(),))
             .unwrap()
             .extract()
@@ -227,7 +245,9 @@ fn exported_buffers_remain_readable_by_the_legacy_sequence_extractor() {
         assert_eq!(legacy.0, [120000; 3]);
         assert_eq!(legacy.1, [1; 3]);
         assert_eq!(legacy.2.unwrap(), [-0.5; 3]);
-        let (input, input_top, output_top) = legacy.7.unwrap();
+        let (input, input_top, output_top, binary) = legacy.7.unwrap();
+        assert!(binary.is_none());
+        assert!(legacy.9.is_none());
         assert_eq!(input.unwrap(), vec![-1.25; 48]);
         assert_eq!(
             input_top.unwrap(),
