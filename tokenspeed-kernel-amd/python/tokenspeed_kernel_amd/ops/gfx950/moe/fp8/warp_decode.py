@@ -73,6 +73,7 @@ def _packed_stage1(
     BLOCK_N: gl.constexpr,
     BLOCK_K: gl.constexpr,
     NUM_WARPS: gl.constexpr,
+    USE_FIXED_PACKED: gl.constexpr = False,
 ):
     pid = gl.program_id(0)
     blocks_n = gl.cdiv(I, BLOCK_N)
@@ -99,7 +100,10 @@ def _packed_stage1(
     local_k: gl.constexpr = BLOCK_K // NUM_WARPS
     within_k = gl.arange(0, local_k, layout=k_layout)
     rows = block_n * BLOCK_N + gl.arange(0, BLOCK_N, layout=n_layout)
-    row_mask = rows < I
+    if USE_FIXED_PACKED:
+        row_mask = gl.full([BLOCK_N], True, gl.int1, n_layout)
+    else:
+        row_mask = rows < I
     x_row = x_ptr + token.to(gl.int64) * stride_xm
     expert_weight = weight_ptr + expert.to(gl.int64) * stride_we
     expert_scale = scale_ptr + expert.to(gl.int64) * stride_se
@@ -109,21 +113,28 @@ def _packed_stage1(
     up_partial = gl.zeros([NUM_WARPS, BLOCK_N], gl.float32, partial_layout)
     for k0 in range(0, D, BLOCK_K):
         columns = k0 + wave_k[:, None] * local_k + within_k[None, :]
-        k_mask = columns < D
+        if USE_FIXED_PACKED:
+            k_mask = gl.full([NUM_WARPS, local_k], True, gl.int1, wk_layout)
+        else:
+            k_mask = columns < D
         activation = gl.load(x_row + columns * stride_xk, mask=k_mask, other=0.0).to(
             gl.float32
         )
         # K128 per wave: one quantization block, independently of the CTA K.
         scale_start = k0 + wave_scale * local_k
         scale_k = (scale_start // 128).to(gl.int64) * stride_sk
+        if USE_FIXED_PACKED:
+            scale_mask = gl.full([NUM_WARPS], True, gl.int1, wave_scale_layout)
+        else:
+            scale_mask = scale_start < D
         gate_scale = gl.load(
             expert_scale + gate_scale_row * stride_sn + scale_k,
-            mask=scale_start < D,
+            mask=scale_mask,
             other=0.0,
         )
         up_scale = gl.load(
             expert_scale + up_scale_row * stride_sn + scale_k,
-            mask=scale_start < D,
+            mask=scale_mask,
             other=0.0,
         )
         mask = row_mask[None, :, None] & k_mask[:, None, :]
@@ -336,6 +347,7 @@ def _stage1_fp8_warp_gemv(
     BLOCK_N: gl.constexpr,
     BLOCK_K: gl.constexpr,
     NUM_WARPS: gl.constexpr,
+    USE_FIXED_PACKED: gl.constexpr = False,
 ):
     if PACKED_WEIGHTS:
         _packed_stage1(
@@ -346,9 +358,9 @@ def _stage1_fp8_warp_gemv(
             topk_ids_ptr,
             expert_start,
             num_experts,
-            D,
-            I,
-            top_k,
+            4096 if USE_FIXED_PACKED else D,
+            512 if USE_FIXED_PACKED else I,
+            8 if USE_FIXED_PACKED else top_k,
             stride_xm,
             stride_xk,
             stride_we,
@@ -363,6 +375,7 @@ def _stage1_fp8_warp_gemv(
             BLOCK_N,
             BLOCK_K,
             NUM_WARPS,
+            USE_FIXED_PACKED,
         )
         return
     pid = gl.program_id(0)
@@ -686,6 +699,16 @@ def gluon_fp8_block_warp_decode_moe(
         block_n, stage1_block_k, stage1_warps = 32, 512, 4
     if packed_weights:
         block_n, stage1_block_k, stage1_warps = 16, 1024, 8
+    # The tiny GLM packed geometry uses complete reduction and output tiles.
+    use_fixed_stage1_packed = (
+        packed_weights
+        and not expert_parallel
+        and 0 < num_tokens <= 4
+        and hidden_size == 4096
+        and intermediate_size == 512
+        and top_k == 8
+        and w13.dtype == torch.float8_e4m3fn
+    )
     stage1_grid = (num_tokens * top_k * triton.cdiv(intermediate_size, block_n),)
     _stage1_fp8_warp_gemv[stage1_grid](
         hidden_states,
@@ -711,6 +734,7 @@ def gluon_fp8_block_warp_decode_moe(
         topk_ids.stride(0),
         topk_ids.stride(1),
         PACKED_WEIGHTS=packed_weights,
+        USE_FIXED_PACKED=use_fixed_stage1_packed,
         SWIGLU_LIMIT=-1.0 if swiglu_limit is None else swiglu_limit,
         BLOCK_N=block_n,
         BLOCK_K=stage1_block_k,
