@@ -357,6 +357,49 @@ class TestCLIConfigCompat:
         sa.resolve_memory_and_scheduling()
         assert (sa.gpu_memory_utilization) == (0.8)
 
+    def _resolve_capture_cap(self, extra: list[str]) -> ServerArgs:
+        sa = self._from_cli_args_no_init(
+            self._parse_args(["--model", "test/model", *extra])
+        )
+        sa.resolve_basic_defaults()
+        sa.resolve_parallelism()
+        sa.resolve_memory_and_scheduling()
+        return sa
+
+    def test_derived_capture_cap_covers_explicit_capture_sizes(self):
+        sa = self._resolve_capture_cap(["--cudagraph-capture-sizes", "1", "64", "256"])
+        assert sa.max_cudagraph_capture_size >= 256
+        default = self._resolve_capture_cap([]).max_cudagraph_capture_size
+        sa = self._resolve_capture_cap(["--cudagraph-capture-sizes", "1", "2", "4"])
+        assert sa.max_cudagraph_capture_size == default
+
+    def test_explicit_capture_sizes_within_explicit_cap_resolve(self):
+        sa = self._resolve_capture_cap(
+            [
+                "--max-cudagraph-capture-size",
+                "256",
+                "--cudagraph-capture-sizes",
+                "1",
+                "128",
+                "256",
+            ]
+        )
+        assert sa.max_cudagraph_capture_size == 256
+        assert sa.cudagraph_capture_sizes == [1, 128, 256]
+
+    def test_explicit_capture_size_above_explicit_cap_raises(self):
+        with pytest.raises(ValueError, match="above --max-cudagraph-capture-size 80"):
+            self._resolve_capture_cap(
+                [
+                    "--max-cudagraph-capture-size",
+                    "80",
+                    "--cudagraph-capture-sizes",
+                    "1",
+                    "64",
+                    "128",
+                ]
+            )
+
     def test_prefill_token_defaults(self):
         args = self._parse_args(["--model", "test/model"])
         assert (args.max_prefill_tokens) == (8192)
