@@ -3474,60 +3474,22 @@ long sequences use the KDA time-group split (summary, chain, walk).
 
 #### Planning from the shape, deciding on device
 
-A one-program-per-64-chunks plan kernel reads the bounds on device and
-writes the launch's plan: the `(sequence, local chunk)` of every packed chunk
-(sequence -1 past the live ones) and, when the shape can split, each
-sequence's time groups and long rank and the sequence of each long rank. Its
-grid is `ceil((ceil(T / 64) + N - 1) / 64)`; a lane holds one chunk slot,
-the bounds are read a lane per sequence in blocks of 64 and the block's
-chunk ends broadcast to every lane, which counts the sequences ending at or
-before its slot. The prepare grid covers `ceil(T / 64) + N - 1` chunks, which
-bounds the chunks of any lengths summing to at most `T`, head-major, so the
-programs past the live chunks come last; each reads its chunk from the plan
-with two scalar loads, as the host-bounds path reads its chunk index, and
-those past the live chunks exit. Chunks are counted from each sequence's own
-start, as before, so padding never moves a chunk boundary.
+A plan kernel reads the bounds on device. It writes the `(sequence, local
+chunk)` of every packed chunk and, when the shape can split, the time-group
+split of each long sequence. The grids cover `ceil(T / 64) + N - 1` chunks,
+the most chunks that any lengths summing to `T` can have. Programs past the
+live chunks exit after two or three scalar loads. The plan counts chunks from
+the start of each sequence, so padding never moves a chunk boundary.
 
-Whether a sequence splits into time groups, and into how many, is decided
-per sequence on device: a sequence of at least 24 chunks gets
-`min(CUs // (long * HV), chunks // 4, 32)` groups, `long` being the number of
-such sequences, when that is at least 4 (and, if the unsplit walk of the
-long sequences already fills three quarters of the CUs, only from 48
-chunks). It depends on the long sequences' lengths alone, so a sequence gets
-the same split, and the same bits, in any token extent or sequence count
-that holds it: an unpadded eager forward, a bucket-padded one and a graph
-replay agree bit for bit. The host only bounds the split from `(T, N)` to
-size the grids and the group storage (`_split_bounds`); the storage is
-indexed by the rank among long sequences, so it holds at most
-`CUs // 4 // HV` of them. The walk's planes are group 0 of every (sequence,
-value head), from its initial state, then groups 1 and up of each long rank;
-the summary and chain programs are (long rank, value head) planes. Programs
-past the long sequences or a sequence's groups exit after two or three
-scalar loads of the plan. The row block of the walk still follows `(T, N)`;
-it changes which programs compute a value row, not its arithmetic. A walk
-that may split takes half-height row blocks only while the half blocks of
-every plane (sequence, value head) fit the CUs: each plane walks at least
-one group, so past that the extra programs queue instead of filling idle
-CUs.
+The split of a sequence depends only on the lengths of the long sequences.
+So an unpadded eager forward, a bucket-padded forward and a graph replay agree
+bit for bit. The host only bounds the split from `(T, N)` to size the grids
+and the group storage (`_split_bounds`).
 
-Measured against a host-computed chunk index (Qwen3.8-Flash-Next TP1, 48
-value heads, BF16 state, graph replay, cold L2, MI350X), the prepare kernel
-reading the plan matches it. Programs that scanned the bounds themselves
-cost 5 us of a 16 x 256-token prefill (a vector load, a wave prefix sum and
-reductions on each program's critical path, against two scalar loads) and
-380 us of a 256 x 16-token one; programs past the live chunks cost 3-7 us
-more interleaved with live ones (chunk-major grid) than after them. A walk
-whose group-0 programs load their initial state only after the plan's
-scalar round trip cost the 256 x 16-token prefill 20 us. What device
-planning still pays is kernel boundaries: one costs 2.3 us in a replayed
-graph even for an empty kernel (and the branches of a forked capture run one
-after the other), the plan kernel 4-6 us with its cold read of the bounds,
-and a shape that can hold a split (from about 3000 tokens at 48 value heads)
-launches the summary and chain kernels even when no sequence splits,
-3-5 us together. A 4 x 1024, 8 x 512 or 16 x 256-token prefill therefore
-takes 221, 227 and 225 us against 213, 215 and 210 us with a host chunk
-index; one sequence of 4096, 16384 or 65536 tokens 275, 965 and 3783 us
-against 278, 985 and 3974 us, and 256 x 16 tokens 774 against 767 us.
+Device planning costs kernel boundaries: the plan kernel and, on shapes that
+can split, the summary and chain kernels. Against a host-computed chunk
+index, a 4096-token prefill of 4 to 16 requests takes 8 to 15 us longer, and
+one long sequence is not slower.
 
 ### KDA chunked prefill (gfx950 / gfx1250)
 
@@ -4295,9 +4257,9 @@ of hidden 2048, 3072, 6144 and 8192. At 4096-8192 rows it took 1.05-1.08
 times as long at hidden 2048, 3072 and 6144. The hidden 8192 series ends at
 256 rows.
 Hidden 4096 keeps the EP kernel (1.26-1.59 times at 8-64 rows, 1.01 at 4096)
-because Muse Spark at TP8 hands it prequantized rows and a deferred
-destination and its layer monokernel reads that kernel's weight layout. At
-4096 intermediate values a rank the EP kernel is the faster one from 200 rows
+because its caller hands it prequantized rows and a deferred destination, and
+a layer monokernel reads the weight layout of that kernel. At 4096
+intermediate values a rank the EP kernel is the faster one from 200 rows
 (0.49 times there, 0.27 at 4096 rows), so it keeps every hidden size.
 
 #### Contract
@@ -4374,15 +4336,12 @@ performance choice by batch size and expert width.
   each slice's rows stay cached; the result is unchanged.
 - **Fused shared expert.** Its rows lead the routed rows in every stage, so
   they start first and spread over all XCDs.
-  The Qwen3.5/Qwen4 MoE block hands its MXFP4 shared expert to the launch
-  (`Qwen3_5MoeSparseMoeBlock.fuse_shared_expert`) and takes the shared rows
-  from the deferred output for its sigmoid-gated finalize, so the two dense
-  shared-expert launches of every layer are gone. Qwen4-35B-A3B TP1 with MTP
-  on MI350X (graph mode, two rounds with the GPUs swapped), decode cycle:
-  5.09 to 4.77 ms at 1 request, 6.88 to 6.56 at 8, 10.33 to 10.03 at 32 and
-  13.66 to 13.22 at 64. The launch gets its own copy of the shared weights
-  (1.5 MB a layer); the dense projections stay as loaded for the decode
-  monokernel, which reads them itself.
+  A caller that defers the finalize can hand its MXFP4 shared expert to the
+  launch (`Qwen3_5MoeSparseMoeBlock.fuse_shared_expert`). It then takes the
+  shared rows from the deferred output for its sigmoid-gated finalize, so the
+  two dense shared-expert launches of each layer are not necessary. The
+  launch gets its own copy of the shared weights. The dense projections stay
+  as loaded, because the decode monokernel reads them.
 
 Alternatives that produced the same bits but ran slower were dropped: one
 launch for both decode stages, combining inside the down GEMM, folding the

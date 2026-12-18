@@ -2267,15 +2267,15 @@ variants as in model warmup. Only
 then does the host complete the frontend handshake and report ready: no
 client request waits behind them or is timed with them.
 
-The flag defaults on for Qwen4 checkpoints (`STARTUP_REQUESTS_ARCHITECTURES`
-in `server_args.py`), whose state-commit, page-copy and sparse-attention
-helper kernels are launched only by the request bookkeeping and the eager
-forward, never by model warmup; a configuration that cannot serve the startup
-requests (below) keeps it off, and `--no-enable-startup-requests` turns it off. Kernels those
-rounds reach with a pointer whose alignment follows the batch (a slice of a
-packed per-batch buffer) opt out of alignment specialization
-(`do_not_specialize_on_alignment`), since the startup requests reach only some
-of the alignments a serving batch can have.
+The flag defaults on for the architectures in `STARTUP_REQUESTS_ARCHITECTURES`
+(`server_args.py`). Their state-commit, page-copy and sparse-attention helper
+kernels run only from the request bookkeeping and the eager forward, never
+from model warmup. A configuration that cannot serve the startup requests
+(below) keeps the flag off, and `--no-enable-startup-requests` turns it off.
+A kernel that these rounds reach with a pointer whose alignment follows the
+batch (a slice of a packed per-batch buffer) opts out of alignment
+specialization (`do_not_specialize_on_alignment`). The startup requests reach
+only some of the alignments that a serving batch can have.
 
 A disaggregated node is refused (its requests need a peer), and so are an
 L3 store (the flush would delete its shared namespace) and a shared L2 pool

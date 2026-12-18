@@ -77,18 +77,12 @@ fills as tensor ops.
 
 # Draft round
 
-`prepare_draft_round` starts a hidden-state drafter's round after the
-target's verify (`num_extends` one-row extend requests, then
-`rows_per_request` rows per decode request). Per request it writes the last
-verified token across a `window`-wide row (optionally into a caller-owned
-buffer), the accepted length (an extend request's own length; a decode
-request's cache length plus its accepted tokens) and, per decode request, the
-forward row its last accepted token came from (`num_prefill_rows` plus its
-row among the decode rows). CUDA runs one Triton launch with every count a
-runtime argument; other devices run the same integer arithmetic as tensor
-ops. Accepted counts are at most `rows_per_request`; a count below 1 (a
-stopped request, which keeps no token) is read as 1, so the request still
-indexes a row of its own.
+`prepare_draft_round` prepares the round of a hidden-state drafter after
+the target's verify. Per request it writes the last verified token across the
+verify window and the accepted length. Per decode request it also writes the
+forward row of its last accepted token. It reads an accepted count below 1 (a
+stopped request) as 1, so the request still has a row of its own. CUDA runs
+one Triton launch, and other devices run the same arithmetic as tensor ops.
 
 # K-row lengths
 

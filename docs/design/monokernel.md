@@ -114,9 +114,8 @@ regular layer's code. Startup fails when the checkpoint's architecture has
 no monokernel (`DECODE_MONOKERNEL_ARCHITECTURES` in `server_args.py`), or
 when a layer other than a boundary layer cannot be packed after loading. The
 switch never serves such a layer without its kernel. A layer whose weights
-are split across ranks cannot be packed; attention-DP ranks that each hold the
-whole layer (Qwen4-Exp: attention TP1 and `--moe-tp-size 1`) pack it like a
-single-GPU server. A draft model with
+are split across ranks cannot be packed. Attention-DP ranks that each hold the
+whole layer pack it like a single-GPU server. A draft model with
 monokernels of its own takes the switch too when its target is one they serve
 (`DRAFT_MONOKERNEL_TARGETS` in `server_args.py`: the DFlash2 draft of a Muse
 Spark target, the MTP draft of a Qwen3.8 or Qwen4 MoE target) and follows the

@@ -26,14 +26,6 @@ graph captured at a fixed row count and page-table width replays any live
 rows. The gfx950 Gluon kernels do; host-planned kernels (request offsets from
 the host) do not.
 
-## gfx950 selection
-
-On gfx950, `qsa_sparse_attention` selects
-`gluon_qsa_sparse_attention_gfx950` for prefill and decode calls. It takes
-BF16 queries with 128- or 256-wide heads over a BF16 or FP8 E4M3 cache. Its
-contract and algorithm are in the gfx950 QSA sections of
-`tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/README.md`.
-
 ## Native top-k diagnostics
 
 For eligible FP32 logits selection on NVIDIA SM90+, an unavailable native

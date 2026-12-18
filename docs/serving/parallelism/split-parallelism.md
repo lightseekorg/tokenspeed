@@ -291,16 +291,15 @@ Replace the following:
   concurrent requests that each rank serves, as one integer. For example, 4
   ranks at 32 requests each give 128.
 
-No layer is then split across the ranks
-(`Mapping.requires_forward_coordination` is false): the ranks exchange nothing
-in a forward and the control plane does not keep their rounds in step, so one
-rank's prefill does not pause another rank's decode. Each rank selects,
-captures and replays its decode and prefill CUDA graphs from its own batch,
-exactly like a single-GPU server, and takes the options a single-GPU server
-takes (for example `--decode-monokernel`). A model with a vocabulary-sharded
-side table needs that table whole on each rank as well (Qwen4-Exp:
-`--ple-table-layout attn_tp_sharded`). A shared Mooncake L3 namespace still
-has the ranks agree their flushes.
+No layer is then split across the ranks. The ranks exchange nothing in a
+forward, and the control plane does not keep their rounds in step. So the
+prefill of one rank does not pause the decode of another rank. Each rank
+selects, captures and replays its decode and prefill CUDA graphs from its own
+batch, like a single-GPU server. Each rank also takes the options that a
+single-GPU server takes, for example `--decode-monokernel`. A model with a
+vocabulary-sharded side table needs the whole table on each rank too. The
+model's recipe names the flag. A shared Mooncake L3 namespace still makes the
+ranks agree on their flushes.
 
 ## Identify scheduler ranks
 

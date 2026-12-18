@@ -21,15 +21,12 @@ path nothing exercised routinely.
 ## Invariants
 
 Attention-DP ranks agree their graph shapes and replay decisions only when a
-forward spans them (`Mapping.requires_forward_coordination`: some layer is
-split across the ranks, so the scheduler gathers the ranks' counts each
-round). Ranks that each hold the whole model (attention DP with every other
-group at width 1 within the rank) exchange nothing in a forward and gather no
-counts: each selects, captures and replays its decode graphs, prefill graphs
-and drafter graphs from its own batch, exactly as without attention DP
-(`Mapping.coordinated_attn_dp_size`, carried to the graph owners as
-`ModelExecutorConfig.coordinated_dp_size`, is 1). Every rule below that names
-attention DP applies to ranks kept in step.
+forward spans them (`Mapping.requires_forward_coordination`). Then some layer
+is split across the ranks, and the scheduler gathers their counts each round.
+Ranks that each hold the whole model exchange nothing in a forward. Each of
+them selects, captures and replays its decode, prefill and drafter graphs
+from its own batch, as without attention DP. Every rule below that names
+attention DP applies only to ranks kept in step.
 
 For models with reduce-scattered MoE input, the scheduler already supplies the
 live token count for every attention DP group. Before decode graph replay the
@@ -750,9 +747,9 @@ independently of the inference-mode context that first warms a layout. With the
 memory saver enabled, the executor registers the CPU-backed workspace region
 before warmup. Activation, partials, and epoch buffers for every layout,
 including layouts first reached in eager execution, survive `weights` release
-and resume. The gfx950 split-K mix allocates its per-row-bucket partials and
-arrival counters in the same registered region, a bucket first reached after
-a resume included.
+and resume. Every backend of the gated hyper-connection mix allocates its
+persistent workspaces in the same registered region, including workspaces
+first reached after a resume.
 
 Down and Up reuse one shared-memory operand arena after Down's MMA completion.
 Up uses separate weight and activation rings when their stage counts differ;
@@ -1145,10 +1142,10 @@ that publish backend state a later break reads: per decode step the top-k
 reset, the seq_lens advance and the write window (`run_eager`). Recorded into
 a segment they would pin per-forward host state to the capture's batch (the
 indexer backend's active metadata, the router's published window). A QSA
-draft (Qwen4-Exp's MTP head) is the exception for its mixers: its decode
-steps read the per-batch-size decode views, which every step refreshes in
-place as the decode graphs rely on, so its indexer and attention record
-inline and only the publishing steps stay eager. A replay stages its inputs into static buffers (step 0's
+draft is the exception for its mixers. Its decode steps read the decode views
+of each batch size, which every step refreshes in place, as the decode graphs
+require. So its indexer and attention record inline, and only the publishing
+steps stay eager. A replay stages its inputs into static buffers (step 0's
 proposals and hidden rows, the frontier), and the verify window lands in a
 static buffer too. These captures run each segment as soon as it is captured
 (`run_segments_while_capturing`): their breaks index with values a segment
@@ -2525,14 +2522,13 @@ request count matches eager bit for bit.
 
 GDN admits capacity prefills only when the selected chunk-prefill kernel sizes
 its launches from the token extent and the sequence count and reads the
-bounds on device (`gdn_chunk_prefill_capturable`): FlashInfer's on NVIDIA and
-the Gluon kernel on gfx950. Otherwise its layers keep their breaks. Like
-Mamba2, uncaptured shapes keep the scheduler metadata. The scan chunks each
-sequence from its own start, and the gfx950 kernel decides its per-sequence
-time-group split on device from the live lengths, so captures of any request
-count match eager bit for bit. The capacity layout is the kernel's ordinary
-input: the extra request slots and the padding rows are bounds it reads like
-any others, with no capture-only kernel path.
+bounds on device (`gdn_chunk_prefill_capturable`). Otherwise its layers keep
+their breaks. Like Mamba2, uncaptured shapes keep the scheduler metadata. The
+scan chunks each sequence from its own start. A kernel that splits a sequence
+into time groups decides the split on device from the live lengths. So
+captures of any request count match eager bit for bit. The capacity layout is
+the kernel's ordinary input: the extra request slots and the padding rows are
+bounds that it reads like any others, with no capture-only kernel path.
 
 When the selected GDN scan supports indexed state, eager and captured prefills
 pass the layer's State pool and its read and write block vectors. Fresh
@@ -2593,10 +2589,9 @@ kernels do not read those offsets.
 The indexer admits this only for a target pure extend without a layerwise PD
 step counter, when every kernel selected for QSA prefill sizes its launches
 from shapes alone and reads its row bounds on device
-(`qsa_prefill_capturable`: the Gluon kernels on gfx950), the attention leaf
-plans nothing from host lengths (no BF16 prefill scratch), and the bucket's
-scores at the full width fit the single-pass logits budget
-(`TOKENSPEED_QWEN4_EXP_QSA_MAX_LOGITS_MB`; up to 4096 rows at a 64K context).
+(`qsa_prefill_capturable`), the attention leaf plans nothing from host
+lengths (no BF16 prefill scratch), and the bucket's scores at the full width
+fit the single-pass logits budget (`TOKENSPEED_QWEN4_EXP_QSA_MAX_LOGITS_MB`).
 A wider bucket would select in streamed row chunks over the full width, slower
 than the live-width selection of its break, whose host cost its GPU time
 already hides. Other forwards,
