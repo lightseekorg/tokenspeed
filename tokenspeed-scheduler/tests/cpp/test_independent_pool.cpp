@@ -474,7 +474,7 @@ TEST(IndependentPoolTest, SharedShortfallSkipsLargeIdleIndependentPoolAndUsesPar
     constexpr std::int32_t kCachedHostPages = 12000;  // exceeds PreScanUntil's kMaxRetainedEntries = 8192
     Scheduler scheduler{MixedConfig(kTotalHostPages)};
     CacheCoordinator& coordinator = SchedulerTestAccess::Coordinator(scheduler);
-    const CacheStore& store = CacheCoordinatorTestAccess::Store(coordinator);
+    CacheStore& store = CacheCoordinatorTestAccess::Store(coordinator);
     BlockPool& pool = SchedulerTestAccess::Pool(scheduler);
 
     // Populate 12,000 old Host pages in independent Group 0, leaving 4,384 free pages.
@@ -564,7 +564,7 @@ TEST(IndependentPoolTest, IndependentShortfallSkipsIdleSharedGroupsAndUsesParent
     constexpr std::int32_t kTotalHostPages = 64;
     Scheduler scheduler{MixedConfig(kTotalHostPages)};
     CacheCoordinator& coordinator = SchedulerTestAccess::Coordinator(scheduler);
-    const CacheStore& store = CacheCoordinatorTestAccess::Store(coordinator);
+    CacheStore& store = CacheCoordinatorTestAccess::Store(coordinator);
     BlockPool& pool = SchedulerTestAccess::Pool(scheduler);
 
     // Populate shared GPU groups with very old cached entries while keeping 20+ empty parents.
@@ -719,7 +719,7 @@ TEST(IndependentPoolTest, JointShortfallStopsPreScanAtGroupShortfallAndMatchesWa
     constexpr std::int32_t kCachedHostPages = 11998;  // 2 free pages left
     Scheduler scheduler{MixedConfig(kTotalHostPages)};
     CacheCoordinator& coordinator = SchedulerTestAccess::Coordinator(scheduler);
-    const CacheStore& store = CacheCoordinatorTestAccess::Store(coordinator);
+    CacheStore& store = CacheCoordinatorTestAccess::Store(coordinator);
     BlockPool& pool = SchedulerTestAccess::Pool(scheduler);
 
     // Fill Host independent Group 0 with 11,998 old entries in distinct epochs 1..11998.

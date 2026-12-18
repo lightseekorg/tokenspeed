@@ -112,7 +112,8 @@ Scheduler::Scheduler(SchedulerConfig config, std::unique_ptr<PrefillPolicy> pref
           hostPoolBlocks(config_) > 0 ? &host_pool_ : nullptr, diskPoolBlocks(config_) > 0 ? &disk_pool_ : nullptr,
           snapshotPoolBlocks(config_) > 0 ? &snapshot_pool_ : nullptr, config_.StreamsDeviceCacheToHost(),
           config_.host_write_policy == SchedulerConfig::HostWritePolicy::kWriteBack,
-          config_.CheckpointRetentionRequests(), config_.checkpoint_retention_leaf_distance)},
+          config_.CheckpointRetentionRequests(), config_.checkpoint_retention_leaf_distance,
+          /*reuse_device_pins=*/!config_.peer_config)},
       tier_transfers_{coordinator_},
       storage_transfers_{config_.enable_l3_storage
                              ? std::make_unique<StorageTransferManager>(coordinator_, *config_.storage_config)

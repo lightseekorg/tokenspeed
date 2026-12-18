@@ -442,7 +442,7 @@ public:
                 existing_it->boundary_kind = boundary_kind;
             }
             mergeSession(*existing_it, session);
-            touchEntry(cache_index, existing_it, access_epoch);
+            touchEntry(cache_index, *existing_it, access_epoch);
             return;
         }
         // One key lookup finds the canonical entry or indexes a new one,
@@ -456,7 +456,7 @@ public:
                 entry_it->boundary_kind = boundary_kind;
             }
             mergeSession(*entry_it, session);
-            touchEntry(cache_index, entry_it, access_epoch);
+            touchEntry(cache_index, *entry_it, access_epoch);
             block_ref = entry_it->block_ref;
             return;
         }
@@ -477,6 +477,15 @@ public:
             _assert(key.namespace_id == kDefaultCacheNamespaceId, "a tracked boundary lies in the default namespace");
             entry_it->boundary =
                 cache_index.boundary_tree->HoldEntry(key.content_hash, cache_index.boundary_entry_kind);
+            if (cache_index.boundary_entry_kind.tier == CacheTier::kDevice &&
+                cache_index.boundary_tree->RanksDeviceSegments()) {
+                entry.boundary.node().AttachDeviceMember({.block = &entry.block_ref,
+                                                          .epoch = &entry.last_access_epoch,
+                                                          .position_rank = -std::max(entry.logical_block_index, 0),
+                                                          .group_id = key.group_id,
+                                                          .page_offset = key.page_offset});
+                entry.ranked_device_member = true;
+            }
         }
         if (cache_index.boundary_tree && cache_index.boundary_entry_kind.state) {
             entry.checkpoints = cache_index.boundary_tree->GdsCheckpoints();
@@ -1063,7 +1072,7 @@ public:
                 it->last_access_epoch == 0) {
                 continue;
             }
-            touchEntry(*cache_index, it, 0);
+            touchEntry(*cache_index, *it, 0);
             if (cache_index->boundary_tree) {
                 if (auto* ranker = cache_index->boundary_tree->GdsRanker()) {
                     ranker->PushEvent(GdsMutationEvent{
@@ -1290,7 +1299,7 @@ public:
         if (entry_it->checkpoints) {
             entry_it->use_observer.Observe(entry_it->block_ref, recordCheckpointRelease, &*entry_it);
         }
-        reorderEntry(entry_it);
+        reorderEntry(*entry_it);
         if (to->Location().lcm_block_id != from.lcm_block_id) {
             uncountInParent(*cache_index, from, entry_it->last_access_epoch);
             countInParent(*cache_index, to->Location(), entry_it->last_access_epoch);
@@ -1329,11 +1338,23 @@ public:
     PrefixMatch AcquireMatched(const BlockPool& pool, std::span<const CacheKey> keys, std::int32_t begin_block,
                                const GroupPrefixProbe& probe, std::uint64_t access_epoch,
                                const SessionCacheOwner& session) {
+        return AcquireMatchedAndTouch(pool, keys, begin_block, probe, access_epoch, session,
+                                      /*refresh_pool=*/nullptr);
+    }
+
+    // Pin the matched blocks and refresh any copies in refresh_pool without
+    // pinning them. A tracked pair provides the copy directly. Other groups
+    // look it up by key, as they do on publication.
+    PrefixMatch AcquireMatchedAndTouch(const BlockPool& pool, std::span<const CacheKey> keys, std::int32_t begin_block,
+                                       const GroupPrefixProbe& probe, std::uint64_t access_epoch,
+                                       const SessionCacheOwner& session, const BlockPool* refresh_pool) {
         _assert(begin_block >= 0 && static_cast<std::size_t>(begin_block) + probe.hits.size() <= keys.size(),
                 "matched block range is out of bounds");
         PrefixMatch match;
         match.blocks.resize(probe.hits.size());
         CacheEntries* cache_index = findCacheEntries(pool);
+        CacheEntries* refresh = refresh_pool ? findCacheEntries(*refresh_pool) : nullptr;
+        const bool paired = refresh && cache_index && cache_index->common_source && cache_index->common_peer == refresh;
         for (std::size_t i = 0; i < probe.hits.size(); ++i) {
             if (probe.hits[i] == 0) {
                 continue;
@@ -1355,7 +1376,16 @@ public:
             }
             recordCheckpointUse(*entry_it, CheckpointUseEvent::Cause::kAcquire);
             mergeSession(*entry_it, session);
-            touchEntry(*cache_index, entry_it, access_epoch);
+            touchEntry(*cache_index, *entry_it, access_epoch);
+            if (paired && entry_it->common_peer) {
+                CacheEntry& peer = *entry_it->common_peer;
+                mergeSession(peer, session);
+                touchEntry(*refresh, peer, std::max(peer.last_access_epoch, access_epoch));
+            }
+        }
+        if (refresh && !paired) {
+            TouchExisting(*refresh_pool, keys.subspan(static_cast<std::size_t>(begin_block)), match.blocks,
+                          access_epoch, session);
         }
         return match;
     }
@@ -1385,7 +1415,7 @@ public:
             auto entry = findEntry(*entries, keys[i]);
             if (entry != entries->entries.end()) {
                 mergeSession(*entry, session);
-                touchEntry(*entries, entry, std::max(entry->last_access_epoch, access_epoch));
+                touchEntry(*entries, *entry, std::max(entry->last_access_epoch, access_epoch));
             }
         }
     }
@@ -1413,6 +1443,9 @@ public:
 private:
     struct CacheEntry {
         explicit CacheEntry(const CacheKey& key) : key{key} {}
+        ~CacheEntry() {
+            if (ranked_device_member) boundary.node().DetachDeviceMember(block_ref);
+        }
 
         // The entry's key in by_key, fixed for its lifetime.
         const CacheKey key;
@@ -1430,6 +1463,8 @@ private:
         bool was_acquired{false};
         // See CachedBlockMetadata::demoted.
         bool demoted{false};
+        // The registration borrows the block and boundary this entry already owns.
+        bool ranked_device_member{false};
         // See CachedBlockMetadata::max_access_epoch.
         std::uint64_t max_access_epoch{0};
         SuspendableOrderRegistration available_order;
@@ -1597,53 +1632,56 @@ private:
     // This preserves admission's ordered traversal and early exit. Continued requests can republish
     // under an older epoch, so moving entries to the back of an LRU list
     // would not preserve this order.
-    void touchEntry(CacheEntries& cache_index, CacheEntryIterator entry_it, std::uint64_t access_epoch) {
-        entry_it->max_access_epoch = std::max(entry_it->max_access_epoch, access_epoch);
+    void touchEntry(CacheEntries& cache_index, CacheEntry& entry, std::uint64_t access_epoch) {
+        entry.max_access_epoch = std::max(entry.max_access_epoch, access_epoch);
         // A touch ends a demotion; markDemoted marks the entry after its own.
-        if (entry_it->demoted) {
-            entry_it->demoted = false;
+        if (entry.demoted) {
+            entry.demoted = false;
             if (access_epoch != 0) {
-                const std::int32_t btokens = entry_it->boundary ? entry_it->boundary.node().boundary_tokens : 0;
+                const std::int32_t btokens = entry.boundary ? entry.boundary.node().boundary_tokens : 0;
                 if (btokens <= 0 || btokens >= cache_index.cleaning_min_tokens) {
                     ++cache_index.qualifying_undemotions;
                 }
             }
-            if (!(entry_it->session && entry_it->session->demoted) && cache_index.boundary_tree) {
+            if (!(entry.session && entry.session->demoted) && cache_index.boundary_tree) {
                 if (auto* ranker = cache_index.boundary_tree->GdsRanker()) {
                     ranker->PushEvent(GdsMutationEvent{
                         .kind = GdsMutationKind::kEntryDemote,
                         .tier = cache_index.boundary_entry_kind.tier,
                         .flag = false,
-                        .key = entry_it->key,
+                        .key = entry.key,
                     });
                 }
             }
         }
-        if (entry_it->session && entry_it->session->demoted) access_epoch = 0;
-        const std::uint64_t previous_epoch = entry_it->last_access_epoch;
+        if (entry.session && entry.session->demoted) access_epoch = 0;
+        const std::uint64_t previous_epoch = entry.last_access_epoch;
         if (previous_epoch == access_epoch) {
             return;
         }
-        entry_it->last_access_epoch = access_epoch;
-        reorderEntry(entry_it);
+        entry.last_access_epoch = access_epoch;
+        reorderEntry(entry);
         // Counted at the new epoch before leaving the old one, so a touch to
         // a newer epoch never rescans the parent.
-        const CacheBlockLocation location = entry_it->block_ref->Location();
+        const CacheBlockLocation location = entry.block_ref->Location();
         countInParent(cache_index, location, access_epoch);
         uncountInParent(cache_index, location, previous_epoch);
     }
     // Re-keys the entry's order nodes to its current key: in available_order or, while pinned, in the
     // node kept aside, and in common_order when this tier keeps it.
-    void reorderEntry(CacheEntryIterator entry_it) {
-        const EvictionOrder key = evictionOrder(*entry_it);
-        entry_it->available_order.Rekey(key);
-        if (entry_it->common_order.Registered()) entry_it->common_order.Rekey(key);
-        if (entry_it->disk_common_order.Registered()) entry_it->disk_common_order.Rekey(key);
+    void reorderEntry(CacheEntry& entry) {
+        const EvictionOrder key = evictionOrder(entry);
+        entry.available_order.Rekey(key);
+        if (entry.ranked_device_member) {
+            entry.boundary.node().OnDeviceMemberChange(key.last_access_epoch, {key.lcm_block_id, key.slot_index});
+        }
+        if (entry.common_order.Registered()) entry.common_order.Rekey(key);
+        if (entry.disk_common_order.Registered()) entry.disk_common_order.Rekey(key);
     }
     // Demote's and MarkDemoted's common step.
     void markDemoted(CacheEntries& cache_index, CacheEntryIterator entry_it, std::uint64_t epoch) {
         entry_it->was_acquired = false;
-        touchEntry(cache_index, entry_it, epoch);
+        touchEntry(cache_index, *entry_it, epoch);
         entry_it->demoted = true;
         if (cache_index.boundary_tree) {
             if (auto* ranker = cache_index.boundary_tree->GdsRanker()) {

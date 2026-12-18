@@ -32,6 +32,7 @@
 #include <memory>
 #include <memory_resource>
 #include <optional>
+#include <ranges>
 #include <span>
 #include <utility>
 #include <vector>
@@ -123,6 +124,8 @@ struct AdmissionSelectionState {
     std::pmr::monotonic_buffer_resource scratch{scratch_buffer.data(), scratch_buffer.size()};
     // The pool as the tentative victims would leave it.
     CacheEvictionPlan eviction_plan;
+    // Borrowed until the caller applies these, before committing any victims.
+    std::vector<BoundaryTree::DevicePin> discovered_pins;
     // Every block a selected set holds: the set it joined (or last moved
     // into) and its position there. A later set may since have taken that
     // set's lists over in place, positions unchanged: taken_by leads there.
@@ -158,6 +161,11 @@ struct AdmissionDecisions {
     std::vector<std::vector<CopyInReservation>> copy_ins;
 };
 
+struct AdmissionAttempt {
+    std::optional<AdmissionDecisions> decisions;
+    std::vector<BoundaryTree::DevicePin> discovered_pins;
+};
+
 // Immutable request view. Each Plan call owns its working set and returns decisions.
 class AdmissionPlanner {
 public:
@@ -186,12 +194,12 @@ public:
           publication_{publication} {}
 
     // The returned victim members use result_resource, which outlives the result.
-    std::optional<AdmissionDecisions> Plan(std::pmr::memory_resource* result_resource,
-                                           CacheCoordinator::AdmissionShortfall* admission_shortfall = nullptr) const {
+    AdmissionAttempt Plan(std::pmr::memory_resource* result_resource,
+                          CacheCoordinator::AdmissionShortfall* admission_shortfall = nullptr) const {
         AdmissionCapacity capacity = buildCapacity();
         AdmissionSelectionState selection{store_, result_resource};
         if (!fitWithEviction(capacity.block_demands, selection, admission_shortfall)) {
-            return std::nullopt;
+            return {.decisions = std::nullopt, .discovered_pins = std::move(selection.discovered_pins)};
         }
         // Assign the pairs against the space left by the final victim set.
         for (std::size_t i = 0; i < groups_.size(); ++i) {
@@ -204,7 +212,9 @@ public:
             }
             _assert(next_pair == pair_buckets.end(), "every pair of the fit has a copy-in slot");
         }
-        return AdmissionDecisions{.eviction = std::move(selection.eviction), .copy_ins = std::move(capacity.copy_ins)};
+        return {.decisions = AdmissionDecisions{.eviction = std::move(selection.eviction),
+                                                .copy_ins = std::move(capacity.copy_ins)},
+                .discovered_pins = std::move(selection.discovered_pins)};
     }
 
     virtual ~AdmissionPlanner() = default;
@@ -243,6 +253,14 @@ protected:
             }
             selection.eviction = std::move(*eviction);
             return true;
+        }
+        if (constraints.request_reclaim_candidates.empty() && useDeviceSegmentOrder()) {
+            const bool fits = selectClosedSegments(block_demands, constraints, selection);
+            if (!fits && admission_shortfall != nullptr) {
+                // Ranked write-back uses only the shared pool.
+                *admission_shortfall = CacheCoordinator::AdmissionShortfall{.shared = true, .l1_mapped_host = false};
+            }
+            return fits;
         }
         if (const std::optional<std::vector<VictimCandidate>> through_fit =
                 candidatesThroughParentFit(block_demands, constraints)) {
@@ -428,6 +446,111 @@ protected:
         }
         selection.eviction.victims =
             selection.eviction_plan.Minimize(std::move(selection.eviction.victims), block_demands);
+        return true;
+    }
+
+    // A planner that also takes blocks past the segment rules needs the
+    // individual candidates the ordinary walk passes over.
+    virtual bool useDeviceSegmentOrder() const { return evicts_segments_ && boundary_tree_.RanksDeviceSegments(); }
+
+    // Each boundary leaves with every Device descendant. With no State,
+    // sliding entries or request releases, a blocked subtree stays blocked
+    // and a chosen one only changes by being absorbed into an ancestor.
+    // Charge each block once, then emit the maximal sets in selection order.
+    bool selectClosedSegments(std::span<const BlockPlacementDemand> demands,
+                              const AdmissionCandidateConstraints& constraints,
+                              AdmissionSelectionState& selection) const {
+        ProfileSpan profile_span{"AdmissionPlanner::selectClosedSegments"};
+        using Node = BoundaryTree::Node;
+        enum class Visit { kBlocked, kCandidate, kSuffix };
+        FlatHashMap<const Node*, Visit> visited{&selection.scratch};
+        std::vector<const Node*> roots;
+        std::vector<const Node*> pending;
+        CacheEvictionPlan& trial = selection.eviction_plan;
+        const auto& order = boundary_tree_.RankedDeviceSegments();
+        auto next = order.begin();
+        const auto find_blocker = [&](const Node* root) -> const Node* {
+            pending.clear();
+            pending.push_back(root);
+            for (std::size_t i = 0; i < pending.size(); ++i) {
+                const Node* node = pending[i];
+                for (const auto& member : node->DeviceMembers()) {
+                    const bool pinned = !member.block->unique();
+                    if (pinned || constraints.protected_locations.contains((*member.block)->Location())) {
+                        if (pinned && boundary_tree_.ReusesDevicePins()) {
+                            selection.discovered_pins.push_back({node, member.block});
+                        }
+                        return node;
+                    }
+                }
+                for (const Node* child = node->first_child; child; child = child->next_sibling) {
+                    if (!child->OnDevice()) continue;
+                    if (const Visit* status = visited.Find(child)) {
+                        if (*status == Visit::kBlocked) return node;
+                    } else if (const auto* pin = boundary_tree_.DeviceSubtreePin(child)) {
+                        // A skipped ranked root has no visit in this admission.
+                        // Restore the shared ancestor path without walking the subtree.
+                        selection.discovered_pins.push_back({node, pin});
+                        return node;
+                    } else {
+                        pending.push_back(child);
+                    }
+                }
+            }
+            return nullptr;
+        };
+        const bool fit = trial.SelectUntilFits(demands, [&] {
+            while (next != order.end()) {
+                const auto& segment = (next++)->second;
+                if (segment.LivePin()) continue;
+                const Node* root = segment.node;
+                if (visited.contains(root)) continue;
+                if (const Node* blocker = find_blocker(root)) {
+                    // Even a request-local protected hit blocks every enclosing
+                    // Device segment. A later ancestor must not walk this path again.
+                    for (const Node* node = blocker; node && node->OnDevice(); node = node->parent) {
+                        if (!visited.TryEmplace(node, Visit::kBlocked).second) break;
+                    }
+                    continue;
+                }
+                roots.push_back(root);
+                for (const Node* node : pending) {
+                    visited[node] = node == root ? Visit::kCandidate : Visit::kSuffix;
+                    for (const auto& member : node->DeviceMembers()) {
+                        trial.Remove(member.group_id, (*member.block)->Location());
+                    }
+                }
+                return true;
+            }
+            return false;
+        });
+        if (!fit) return false;
+
+        std::vector<VictimSet> victims;
+        for (const Node* root : roots) {
+            if (root->parent != nullptr) {
+                const auto* parent = visited.Find(root->parent);
+                if (parent && *parent != Visit::kBlocked) continue;
+            }
+            VictimSet& set = victims.emplace_back(selection.member_resource);
+            // Reverse preorder with rightmost child first gives the same
+            // postorder as walkSubtree, including branch order.
+            pending.clear();
+            pending.push_back(root);
+            while (!pending.empty()) {
+                const Node* node = pending.back();
+                pending.pop_back();
+                for (const Node* child = node->first_child; child; child = child->next_sibling) {
+                    if (child->OnDevice()) pending.push_back(child);
+                }
+                const bool suffix = *visited.Find(node) == Visit::kSuffix;
+                for (const auto& member : node->DeviceMembers() | std::views::reverse) {
+                    set.members.push_back({member.group_id, (*member.block)->Location(), suffix, false});
+                }
+            }
+            std::ranges::reverse(set.members);
+        }
+        selection.eviction.victims = trial.Minimize(std::move(victims), demands);
         return true;
     }
 
@@ -1061,10 +1184,13 @@ protected:
                     request_reclaim = groups_[i].Allocator().ExpiredBlockSlotsAt(table, expired_block_end).size();
                 }
             }
-            // Still relax cache pins, prefix protection, bucket placement,
-            // segment constraints, and ownership/null holes in expired slots.
-            const std::int64_t removable =
-                static_cast<std::int64_t>(groups_[i].Index().PotentiallyEvictableEntries(pool_)) + request_reclaim;
+            // Ranked scans bypass the available order. A peer can drop a pin
+            // before its counter callback runs, so only use counts without peers.
+            const auto& index = groups_[i].Index();
+            const std::int64_t cached = boundary_tree_.ReusesDevicePins()
+                                            ? index.NumEntries(pool_) - index.NumPinnedEntries(pool_)
+                                            : static_cast<std::int64_t>(index.PotentiallyEvictableEntries(pool_));
+            const std::int64_t removable = cached + request_reclaim;
             const std::int64_t excess = need - pool_.NumFreeSlots(static_cast<std::uint32_t>(i)) - removable;
             if (pool_.IsL1MappedHostGroup(static_cast<std::uint32_t>(i))) [[unlikely]] {
                 if (excess > 0) {
@@ -1326,7 +1452,7 @@ protected:
 // the segment rules) and packages the plan for the commit.
 template <typename Planner>
 std::optional<AdmissionPlan> planAdmissionWith(
-    const CacheStore& store, CheckpointAging device_aging, PrefixProbe&& prefix, std::span<const GroupDemand> demands,
+    CacheStore& store, CheckpointAging device_aging, PrefixProbe&& prefix, std::span<const GroupDemand> demands,
     std::optional<std::int32_t> num_computed_tokens, std::optional<std::int32_t> copy_in_point,
     std::span<const PlannedShape> shapes,
     std::span<const std::pair<std::uint32_t, CacheBlockLocation>> planned_claim_locations, bool evicts_segments,
@@ -1338,7 +1464,9 @@ std::optional<AdmissionPlan> planAdmissionWith(
     const Planner planner{store,           device_aging, demands, num_computed_tokens,
                           copy_in_point,   prefix,       shapes,  planned_claim_locations,
                           evicts_segments, publication};
-    std::optional<AdmissionDecisions> decisions = planner.Plan(member_resource.get(), shortfall);
+    auto [decisions, discovered_pins] = planner.Plan(member_resource.get(), shortfall);
+    // Failed attempts can discover the very pins that will block the next retry.
+    for (const auto& pin : discovered_pins) store.Boundaries().RememberDevicePin(pin);
     if (!decisions) return std::nullopt;
     return AdmissionPlan{.prefix = std::move(prefix),
                          .member_resource = std::move(member_resource),
@@ -1347,7 +1475,7 @@ std::optional<AdmissionPlan> planAdmissionWith(
 }
 
 inline std::optional<AdmissionPlan> planAdmission(
-    const CacheStore& store, CheckpointAging device_aging, PrefixProbe&& prefix, std::span<const GroupDemand> demands,
+    CacheStore& store, CheckpointAging device_aging, PrefixProbe&& prefix, std::span<const GroupDemand> demands,
     std::optional<std::int32_t> num_computed_tokens, std::optional<std::int32_t> copy_in_point,
     std::span<const PlannedShape> shapes,
     std::span<const std::pair<std::uint32_t, CacheBlockLocation>> planned_claim_locations, bool evicts_segments,
