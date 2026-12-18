@@ -51,21 +51,21 @@ from cutlass.experimental.task_scheduling.memory import (
     TmemAllocator,
 )
 from cutlass.experimental.task_scheduling.resources import PipelineConfig
-from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.sample_policy import (
-    proposal_rank,
-)
-from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.subset_barrier import (
-    subset_barrier,
-)
 from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.proposal_parallel import (
     _increment_histogram,
     _proposal_bucket,
     propose,
 )
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.sample_policy import (
+    proposal_rank,
+)
 from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.selection import (
     key_score,
     runtime_samples,
     score_key,
+)
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.subset_barrier import (
+    subset_barrier,
 )
 from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.prims_ts import (
     attn_score_decode_binding as sampler_binding,

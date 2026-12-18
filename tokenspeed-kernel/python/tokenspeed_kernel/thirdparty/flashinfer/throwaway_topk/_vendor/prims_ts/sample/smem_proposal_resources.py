@@ -28,17 +28,17 @@ from cutlass.experimental.task_scheduling.resources import (
     StageInfo,
     consumer_work,
 )
-from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill import (
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill import (
     sampler_upper_fp8 as sample_reference,
-)
-from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.sample_policy import (
-    proposal_rank,
-)
-from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.sample_rank_margin import (
-    shape_margin_rank,
 )
 from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.proposal_parallel import (
     propose,
+)
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.sample_policy import (
+    proposal_rank,
+)
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.sample_rank_margin import (
+    shape_margin_rank,
 )
 from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.prims_ts.attn_score_kernel import (
     _ProductionTaskManager,

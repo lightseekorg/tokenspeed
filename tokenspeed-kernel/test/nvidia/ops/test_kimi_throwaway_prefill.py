@@ -19,6 +19,7 @@
 # SOFTWARE.
 
 import json
+import sys
 
 import pytest
 import torch
@@ -32,6 +33,7 @@ from tokenspeed_kernel.ops.attention.dsa._triton.topk import (
     gather_fp8_index_k_workspace,
     gather_index_k_workspace,
     gather_mxfp4_index_k_workspace,
+    store_throwaway_positions,
 )
 from tokenspeed_kernel.ops.tuning import kernel_warmup
 from tokenspeed_kernel.profiling import start_shape_capture, stop_shape_capture
@@ -57,7 +59,10 @@ def test_invalid_prefill_backend_setting(monkeypatch):
         (True, torch.bfloat16, 1024, 131072, "primsts"),
         (True, torch.bfloat16, 1024, 262144, "cutedsl"),
         (True, torch.bfloat16, 1024, 524288, "primsts"),
-        (True, torch.bfloat16, 2048, 65536, "cutedsl"),
+        (True, torch.bfloat16, 2048, 65536, "primsts"),
+        (True, torch.bfloat16, 8192, 65536, "primsts"),
+        (True, torch.bfloat16, 2048, 262144, "primsts"),
+        (True, torch.bfloat16, 1216, 524288, "primsts"),
         (True, torch.bfloat16, 512, 524288, "cutedsl"),
         (False, torch.float32, 1024, 65536, "primsts"),
         (False, torch.float32, 1024, 262144, "primsts"),
@@ -75,20 +80,130 @@ def test_prefill_backend_policy(mxfp4, dtype, rows, keys, enabled):
         )
 
 
-@pytest.mark.parametrize("rows", [16384, 24576])
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() not in {(10, 0), (10, 3)},
+    reason="requires Blackwell selective MQA",
+)
+@pytest.mark.parametrize("mxfp4", [False, True])
+def test_kimi_prefill_rejects_mismatched_logits(mxfp4):
+    from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk import (
+        prepare_kimi_prefill,
+    )
+
+    device = "cuda"
+    rows, keys = 8, 4096
+    width = 64 if mxfp4 else 128
+    dtype = torch.uint8 if mxfp4 else torch.float8_e4m3fn
+    logits = torch.float32 if mxfp4 else torch.bfloat16
+    q = torch.empty((rows, 32, width), device=device, dtype=dtype)
+    k = torch.empty((keys, width), device=device, dtype=dtype)
+    qs = torch.empty((rows, 32), device=device, dtype=torch.int32) if mxfp4 else None
+    ks = (
+        torch.empty((keys, 4), device=device, dtype=torch.uint8)
+        if mxfp4
+        else torch.empty(keys, device=device)
+    )
+    bounds = torch.zeros(rows, device=device, dtype=torch.int32)
+    with pytest.raises(ValueError, match="BF16 logits" if mxfp4 else "FP32 logits"):
+        prepare_kimi_prefill(
+            q,
+            k,
+            ks,
+            torch.zeros((rows, 32), device=device, dtype=logits),
+            bounds,
+            bounds,
+            torch.empty((rows, 2048), device=device, dtype=torch.int32),
+            query_scales=qs,
+            logits_dtype=logits,
+            enable_pdl=False,
+            candidate_max_factor=8,
+        )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("in_place", [True, False])
+def test_store_throwaway_positions_packed_offsets(in_place):
+    ids = torch.tensor(
+        [[0, 1, -1, -1], [5, 9, 6, 7], [-1] * 4], device="cuda", dtype=torch.int32
+    )
+    starts = torch.tensor([0, 5, 10], device="cuda", dtype=torch.int32)
+    ends = torch.tensor([2, 10, 10], device="cuda", dtype=torch.int32)
+    out = ids if in_place else torch.full_like(ids, -2)
+    lens = torch.empty_like(starts)
+    store_throwaway_positions(ids, starts, ends, out, lens, enable_pdl=False)
+    assert out.tolist() == [[0, 1, -1, -1], [0, 4, 1, 2], [-1] * 4]
+    assert lens.tolist() == [2, 4, 0]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_mxfp4_filter_scale_layout_and_visible_range():
+    from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._scales import (
+        _prepare_filter_inputs,
+        prepare_filter_inputs,
+    )
+
+    for rows, keys in ((8, 256), (1025, 16384)):
+        src = torch.arange(keys, device="cuda", dtype=torch.int32)
+        dst = torch.empty_like(src)
+        starts = torch.arange(rows + 1, device="cuda", dtype=torch.int32)[1:]
+        spans = torch.tensor(
+            [0, 2047, 2048, 2049, 2176, 2177, 4096, 8192],
+            dtype=torch.int32,
+            device="cuda",
+        ).repeat((rows + 7) // 8)[:rows]
+        thresholds = torch.full((rows + 1,), 3.5, device="cuda")
+        if rows == 8:
+            prepare_filter_inputs(dst, src, thresholds, starts, starts + spans, 2048)
+        with assert_no_triton_compile(_prepare_filter_inputs):
+            prepare_filter_inputs(dst, src, thresholds, starts, starts + spans, 2048)
+        assert torch.equal(dst.view(-1, 32, 4), src.view(-1, 4, 32).transpose(1, 2))
+        expected = torch.where((spans > 2048) & (spans <= 2176), -torch.inf, 3.5)
+        assert torch.equal(thresholds[:rows], expected)
+        assert thresholds[rows].item() == 3.5
+
+
+def test_filter_inputs_reject_incompatible_storage():
+    from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._scales import (
+        prepare_filter_inputs,
+    )
+
+    src = torch.arange(256, dtype=torch.int32)
+    dst = torch.empty_like(src)
+    bounds = torch.zeros(8, dtype=torch.int32)
+    cutoffs = torch.zeros(8)
+    args = dst, src, cutoffs, bounds, bounds
+    for slot, invalid in (
+        (0, dst[:-1]),
+        (0, dst[::2]),
+        (1, src.view(-1, 4, 32).transpose(1, 2)),
+        (1, src.view(-1, 32, 4)),
+        (2, cutoffs[:-1]),
+        (3, bounds[::2]),
+        (4, bounds[:-1]),
+    ):
+        with pytest.raises(ValueError):
+            prepare_filter_inputs(*args[:slot], invalid, *args[slot + 1 :], 2048)
+
+
+@pytest.mark.parametrize("num_sms", [148, 152, 192])
+@pytest.mark.parametrize("rows", [8192, 16384, 24576])
 @pytest.mark.parametrize("keys", [65536, 131072, 262144, 524288, 1048576])
 @pytest.mark.parametrize(
     "fmt,dtype", [("fp8_scaled", torch.float32), ("mxfp4", torch.bfloat16)]
 )
 def test_long_query_tiles_fit_frozen_workspace_and_chunked_topk_budget(
-    rows, keys, fmt, dtype
+    rows, keys, fmt, dtype, num_sms
 ):
-    tile = query_tile_limit(keys, dtype, fmt)
-    assert 0 < tile <= rows and rows % tile == 0
+    tile = query_tile_limit(keys, dtype, fmt, num_sms=num_sms)
+    assert 0 < tile <= rows and tile % 8 == 0
+    if fmt == "mxfp4" and keys > 65536:
+        waves = 2 if keys <= 262144 else 1
+        assert (tile + 8 * num_sms - 1) // (8 * num_sms) <= waves
     # H32 K2 retains 3/16 of the key pool, at least 8 * 2048 entries.
     # BF16 scores and 16-bit IDs share one word through 64K.
     fp8 = fmt == "fp8_scaled"
-    factor = serving_candidate_factor(tile, fmt, dtype)
+    factor = serving_candidate_factor(tile, fmt, dtype, key_capacity=keys)
     if fp8 and keys > 131072:
         factor = min(factor, 10)
     records = min(factor * 2048, max(16384, 3 * keys // 16))
@@ -104,7 +219,7 @@ def test_long_query_tiles_fit_frozen_workspace_and_chunked_topk_budget(
     assert arena + bindings + quantized < dense_pair
 
 
-@pytest.mark.parametrize("rows", [131, 8193, 16384, 24576])
+@pytest.mark.parametrize("rows", [131, 1025, 8193, 16384, 24576])
 def test_kimi_prefill_packed_ranges(rows, tmp_path):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in {
         (10, 0),
@@ -114,7 +229,7 @@ def test_kimi_prefill_packed_ranges(rows, tmp_path):
     torch.manual_seed(43)
     device = torch.device("cuda")
     page_size = 64
-    keys = 65537 if rows in (131, 24576) else 8193
+    keys = 65537 if rows in (131, 1025, 24576) else 8193
     pages = (keys + page_size - 1) // page_size
     payload = torch.randn(pages, page_size, 128, device=device).to(torch.float8_e4m3fn)
     exponents = torch.randint(
@@ -379,8 +494,10 @@ def test_severe_recovery_is_per_request_and_call_across_tp(tmp_path):
     or torch.cuda.get_device_capability() not in {(10, 0), (10, 3)},
     reason="requires Blackwell selective MQA",
 )
-@pytest.mark.parametrize("empty_padding", [False, True])
-def test_kimi_throwaway_recovery_captures_real_rows(tmp_path, empty_padding):
+@pytest.mark.parametrize(
+    "empty_padding,bind_live", [(False, False), (True, False), (False, True)]
+)
+def test_kimi_throwaway_recovery_captures_real_rows(tmp_path, empty_padding, bind_live):
     from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk import (
         prepare_kimi_prefill,
     )
@@ -393,7 +510,7 @@ def test_kimi_throwaway_recovery_captures_real_rows(tmp_path, empty_padding):
     )
 
     (tmp_path / "collect").touch()
-    rows, keys, live_rows = 16, 65536, 13
+    rows, keys, live_rows = 16, 65536, 5 if bind_live else 13
     query = torch.ones(rows, 32, 128, device="cuda").to(torch.float8_e4m3fn)
     key = torch.ones(keys, 128, device="cuda").to(query.dtype)
     weights = torch.ones(rows, 32, device="cuda")
@@ -416,16 +533,30 @@ def test_kimi_throwaway_recovery_captures_real_rows(tmp_path, empty_padding):
     with pytest.raises(ValueError, match="did not bind the live query tensor"):
         PrefillPlan(plan, (query.clone(), None, weights, starts, ends, indices))
 
+    inputs = None
+    if bind_live:
+        inputs = query, None, weights, starts, ends, indices
+        plan = PrefillPlan(plan, inputs)
+        indices.fill_(-2)
     with observe_requests(
         tmp_path, {0: "req"}, 0, rank=0, size=1, group=None, split=False
     ):
         run_with_diagnostics(
-            plan, *args, live_rows=live_rows, live_keys=keys, directory=str(tmp_path)
+            plan,
+            *args,
+            live_rows=live_rows,
+            live_keys=keys,
+            directory=str(tmp_path),
+            inputs=inputs
         )
+    if bind_live:
+        assert torch.all(indices[live_rows:] == -2)
     row = json.loads(next(tmp_path.glob("*.jsonl")).read_text())
     assert row["reasons"] == {"bank_overflow": live_rows, "too_few_candidates": 0}
-    assert row["padding_recovery_rows"] == (0 if empty_padding else rows - live_rows)
-    assert row["k4_tasks"] == 4
+    assert row["padding_recovery_rows"] == (
+        0 if empty_padding or bind_live else rows - live_rows
+    )
+    assert row["k4_tasks"] == (2 if bind_live else 4)
     case = json.loads(next(tmp_path.glob("*.cases")).read_text())
     assert case["severe"] and case["fallback_rows"] == live_rows
     captured = torch.load(tmp_path / case["samples"][0], weights_only=True)
@@ -438,6 +569,106 @@ def test_kimi_throwaway_recovery_captures_real_rows(tmp_path, empty_padding):
     assert (live.sort(dim=1).values.diff(dim=1) > 0).all()
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() not in {(10, 0), (10, 3)},
+    reason="requires Blackwell selective MQA",
+)
+@pytest.mark.parametrize("backend", ["cutedsl", "primsts"])
+@pytest.mark.parametrize(
+    "fmt,capacity,keys",
+    [
+        ("fp8_scaled", 1024, 131072),
+        ("mxfp4", 1024, 131072),
+        ("mxfp4", 2048, 65536),
+        ("mxfp4", 2048, 8192),
+        ("mxfp4", 2048, 8320),
+    ],
+)
+def test_prefill_plan_reuses_capacity_for_live_rows(
+    monkeypatch, fmt, capacity, keys, backend
+):
+    # The installed FlashInfer can lack the experimental selective top-k package.
+    monkeypatch.setitem(sys.modules, "flashinfer.experimental.attn_scores", None)
+    from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk import (
+        prepare_kimi_prefill,
+    )
+    from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._launch import (
+        PrefillPlan,
+    )
+
+    monkeypatch.setenv(
+        "TOKENSPEED_THROWAWAY_PRIMSTS", "1" if backend == "primsts" else "0"
+    )
+    topk = 2048
+    device = "cuda"
+    if fmt == "mxfp4":
+        q = torch.full((capacity, 32, 64), 0x22, device=device, dtype=torch.uint8)
+        k = torch.full((keys, 64), 0xAA, device=device, dtype=torch.uint8)
+        k[:topk].fill_(0x22)
+        qs = torch.full((capacity, 32), 0x7F7F7F7F, device=device, dtype=torch.int32)
+        ks = torch.full((keys, 4), 127, device=device, dtype=torch.uint8)
+        dtype = torch.bfloat16
+    else:
+        q = torch.ones(capacity, 32, 128, device=device).to(torch.float8_e4m3fn)
+        k = torch.full((keys, 128), -1.0, device=device)
+        k[:topk].fill_(1)
+        k = k.to(q.dtype)
+        qs = None
+        ks = torch.ones(keys, device=device)
+        dtype = torch.float32
+    weights = torch.ones(capacity, 32, device=device, dtype=dtype)
+    starts = torch.zeros(capacity, device=device, dtype=torch.int32)
+    ends = torch.full_like(starts, keys)
+    if keys == 65536:
+        ends[::2] = topk + 2
+    out = torch.empty((capacity, topk), device=device, dtype=torch.int32)
+    prepared = prepare_kimi_prefill(
+        q,
+        k,
+        ks,
+        weights,
+        starts,
+        ends,
+        out,
+        query_scales=qs,
+        logits_dtype=dtype,
+        enable_pdl=False,
+        candidate_max_factor=serving_candidate_factor(
+            capacity, fmt, dtype, key_capacity=keys
+        ),
+    )
+    full = q, qs, weights, starts, ends, out
+    plan = PrefillPlan(prepared, full)
+    assert plan.resolved_backend == backend
+    for slot, tensor in enumerate(full[1:], start=1):
+        if tensor is not None:
+            with pytest.raises(ValueError):
+                plan.run(
+                    (*full[:slot], tensor[:-1], *full[slot + 1 :]), live_rows=capacity
+                )
+    with pytest.raises(ValueError, match="top-k"):
+        plan.run((*full[:-1], out[:, :-1]), live_rows=capacity)
+    from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._scales import (
+        _prepare_filter_inputs,
+    )
+
+    expected = torch.arange(topk, device=device, dtype=torch.int32)
+    plan.run(full, live_rows=capacity)
+    with assert_no_cute_compile(), assert_no_triton_compile(_prepare_filter_inputs):
+        for live in (capacity, 1, 8, 9, 513, 31, 32, 33, capacity):
+            padded = (live + 7) // 8 * 8
+            # Leave visible keys on inactive rows so an oversized grid is observable.
+            result = torch.full_like(out, -2)
+            inputs = tuple(
+                x[:padded] if x is not None else None
+                for x in (q, qs, weights, starts, ends)
+            ) + (result if live % 2 else result[:live],)
+            plan.run(inputs, live_rows=live)
+            assert torch.equal(result[:live].sort(1).values, expected.expand(live, -1))
+            assert torch.all(result[live:] == -2)
+
+
 @pytest.mark.parametrize(
     "rows,workspace_keys,span",
     [
@@ -445,6 +676,13 @@ def test_kimi_throwaway_recovery_captures_real_rows(tmp_path, empty_padding):
         (513, 131073, 65536),
         (1025, 131073, 65536),
         (8201, 32769, 4000),
+        (2049, 131072, 65536),
+        (2433, 131072, 65536),
+        (1031, 102400, 98304),
+        (2441, 196608, 188416),
+        (2432, 262144, 253952),
+        (2049, 16384, 2050),
+        (1217, 524288, 262144),
         (1024, 131072, 65536),
         (1024, 524288, 131072),
     ],

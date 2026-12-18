@@ -24,13 +24,18 @@ MAX_QUERY_TILE = 8192
 
 
 def query_rows_per_tile(
-    key_capacity: int, index_k_format: str, score_bytes: int
+    key_capacity: int, index_k_format: str, score_bytes: int, num_sms: int
 ) -> int:
     """Bound long tiles so the candidate records fit 256 MiB of scratch."""
-    if key_capacity >= 65536:
-        if index_k_format == "mxfp4" and score_bytes == 2:
-            # BF16 and a 16-bit key ID share one word through 64K keys.
-            return 2048 if key_capacity == 65536 else 1024
-        if index_k_format == "fp8_scaled" and score_bytes == 4:
-            return 1024
+    if index_k_format == "mxfp4" and score_bytes == 2:
+        # The compact candidate format holds 16-bit key IDs through 64K.
+        if key_capacity <= 65536:
+            return MAX_QUERY_TILE
+        # K2 schedules one eight-query group per SM. Keep enough space for
+        # twelve top-k sets per row for one wave, or six for each of two.
+        max_rows = (256 << 20) // (8 * (12 * 2048 + 8))
+        wave = 8 * min(num_sms, max_rows // 8)
+        return wave * (2 if key_capacity <= 262144 else 1)
+    if key_capacity >= 65536 and index_k_format == "fp8_scaled" and score_bytes == 4:
+        return 1024
     return MAX_QUERY_TILE

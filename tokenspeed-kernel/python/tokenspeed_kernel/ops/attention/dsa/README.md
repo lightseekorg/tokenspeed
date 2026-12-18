@@ -44,36 +44,63 @@ Row-sharded KVP retains the ordinary distributed scorer when gathering
 would exceed the history budget or the per-request workspace.
 Short batches and packed workspaces over
 1,048,576 keys keep the ordinary scorer. Each rank reuses a plan across
-layers for a given tile shape. The scorer returns request-relative positions
-with `-1` padding.
+layers for a given tile shape. Each launch passes the live query count.
+A partial tile rounds its input storage up to eight rows for H32 MMA,
+while the selector writes only live rows. The scorer returns
+request-relative positions with `-1` padding.
 
 CuTe DSL is the default. Set `TOKENSPEED_THROWAWAY_PRIMSTS=1` to use
-PrimsTS on the following 1,024-row tiles. All other tiles use CuTe DSL.
+PrimsTS for the following prepared shapes. Other tiles use CuTe DSL.
 
-| Index Q/K | Logits | PrimsTS KV capacity |
-| --- | --- | --- |
-| FP8 | FP32 | 64K through 256K |
-| MXFP4 | BF16 | 128K or above 256K |
+| Index Q/K | Logits | Tile rows | KV capacity |
+| --- | --- | --- | --- |
+| FP8 | FP32 | 1,024 | 64K through 256K |
+| MXFP4 | BF16 | 1,024 | 128K or above 256K |
+| MXFP4 | BF16 | Above 1,024 | All supported capacities |
 
 The [vendored prefill kernels](../../../thirdparty/flashinfer/throwaway_topk/_vendor/NOTICE)
-use the pinned FlashInfer package without local patches. Aligned full
-tiles bind live queries, scales, weights, causal bounds and output at launch.
-Only partial tiles and unaligned bounds need staging. Gathered K and its
-scales keep the same addresses across layers.
+include the sampler, filter, selector and exact recovery stages. Both
+backends compile these stages from local sources with CuTe DSL. They do
+not require FlashInfer's experimental selective top-k implementation.
+Other operators retain their existing FlashInfer dependencies.
 
-Both MXFP4 backends use 2,048 samples and rank sigma 5. The candidate cap
-is 15 times top-k for 1,024 rows and 24 otherwise. FP8 with FP32 logits
-uses a factor of 8 for long tiles. The plan borrows frozen stream-local
-scratch for any tile whose entire candidate arena fits.
-Capture, a different stream, or insufficient capacity requires a private
-arena. The plan reacquires the same address before each reuse. It never
-grows the shared pool.
+Each launch binds the current layer's inputs. Aligned slices bind directly.
+Only the inputs need staging for partial eight-row groups or unaligned
+bounds. A short first tile uses a temporary full-size output only while
+building the plan. Each launch binds the live output view so the selector
+runs one CTA per valid row. Zero-based requests
+already have relative indices and only need their lengths updated.
 
-FlashInfer accepts up to 1,048,576 contiguous keys. For 64K or more keys,
-FP8 with FP32 logits uses up to 1,024 queries per tile. MXFP4 with BF16
-logits uses up to 2,048 queries at 64K keys and 1,024 above 64K.
-Empty intervals pad partial tiles.
-Only live rows with too few candidates or an overflow require exact recovery.
+Both MXFP4 backends share the filter bodies for loading tiles, computing
+scores and publishing candidates. CuTeDSL assigns these operations to warps
+directly. PrimsTS schedules the same operations as tasks. The schedule is
+fixed at compile time.
+
+Both backends use the same sampling and storage limits. Tiles with
+at least 1,024 queries share K across eight queries and transpose K scales
+independently of the number of live queries. Through 64K keys they sample
+one key per 64 positions, at least 512, with rank sigma 4.25. Above 64K
+through 256K they sample 1,024 keys per row. Rank sigma increases from
+4.5 to 5 above 128K to limit underfilled rows. Larger capacities and
+smaller query tiles use 2,048 samples and rank sigma 5.
+The selector can copy a full cache of candidates in 128-bit transfers
+when every bank has reserved enough space. It only scores valid entries.
+In the compact sampled path, a row with up to 128 more visible keys than
+top-k retains every key. This avoids expensive recovery when the sampler
+drops even a few candidates. Other underfilled or overflowing rows go
+through exact recovery.
+
+MXFP4 with BF16 logits uses up to 8,192 rows through 64K keys. For longer
+contexts, a wave has one group of eight queries per SM, bounded by the
+candidate budget. A tile holds two waves through 256K keys and one wave
+above that. Startup prepares this limit in addition to smaller power-of-two
+tiles. Candidate records use four bytes through 64K and eight bytes above
+it. Their count is capped to fit a
+256 MiB arena, including row headers. FP8 with FP32 logits uses at most
+1,024 rows for 64K or more keys and a candidate factor of 8 for long tiles.
+The plan borrows frozen stream-local scratch when the arena fits and
+reacquires the same address before each reuse. Capture, a different stream
+or insufficient capacity requires a private arena.
 
 For diagnostics, set `TOKENSPEED_THROWAWAY_TOPK_CAPTURE_DIR` and create
 an empty `collect` file there after startup. Each layer counts recovery

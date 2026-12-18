@@ -32,7 +32,7 @@ from cutlass.experimental.task_scheduling.resources import (
     WorkTileInfo,
     consumer_work,
 )
-from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill import (
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill import (
     sampler_upper_fp8 as sample_reference,
 )
 from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.selection import (

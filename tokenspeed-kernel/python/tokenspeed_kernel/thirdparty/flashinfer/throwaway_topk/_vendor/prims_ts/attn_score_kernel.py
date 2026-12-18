@@ -149,7 +149,7 @@ class _ProductionTaskManager(TaskManager):
 
     The simulator substitutes a domain of one for dynamic per-item domains,
     which breaks the even/odd KV-block interleave and reports false blocks.
-    Set ``FLASHINFER_PRIMS_TS_DEBUG_CHECKS=1`` to run it anyway.
+    Set ``TOKENSPEED_PRIMS_TS_DEBUG_CHECKS=1`` to run it anyway.
     """
 
     def print_and_verify(self) -> None:

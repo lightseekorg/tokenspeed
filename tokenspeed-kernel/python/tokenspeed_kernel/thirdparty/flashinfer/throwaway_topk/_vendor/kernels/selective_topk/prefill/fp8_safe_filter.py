@@ -12,32 +12,32 @@
 
 from cutlass._mlir.dialects import arith, llvm
 from cutlass.cutlass_dsl import dsl_user_op
-from flashinfer.experimental.attn_scores.kernels.selective_topk import (
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk import (
     memory as indexer_memory,
 )
-from flashinfer.experimental.attn_scores.kernels.selective_topk import (
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk import (
     tensor_utils as indexer_tensor_utils,
 )
-from flashinfer.experimental.attn_scores.kernels.selective_topk.ordering import (
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.ordering import (
     PipelineTmaAsync as IndexerPipelineTmaAsync,
 )
-from flashinfer.experimental.attn_scores.kernels.selective_topk.packed import (
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.packed import (
     add_packed_f32x2 as indexer_add_packed_f32x2,
 )
-from flashinfer.experimental.attn_scores.kernels.selective_topk.packed import (
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.packed import (
     fma_packed_f32x2 as indexer_fma_packed_f32x2,
-)
-from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.half_filter_boundary import (
-    filter_boundary,
-)
-from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.qsa_publish import (
-    pack_half_index,
-)
-from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.qsa_publish import (
-    publish as fused_publish,
 )
 from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.pdl import (
     pdl_prologue,
+)
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.half_filter_boundary import (
+    filter_boundary,
+)
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.qsa_publish import (
+    pack_half_index,
+)
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.qsa_publish import (
+    publish as fused_publish,
 )
 
 
@@ -91,7 +91,7 @@ def predicated_store32(ptr, value, predicate, *, loc=None, ip=None):
     )
 
 
-from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.subset_barrier import (
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.subset_barrier import (
     subset_barrier,
 )
 
@@ -110,7 +110,7 @@ from cutlass.cute.arch import get_max_tmem_alloc_cols
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cutlass_dsl import BaseDSL
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
-from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.integer_relu_fast import (
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.integer_relu_fast import (
     integer_relu4,
 )
 from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.selection import (
@@ -5928,10 +5928,10 @@ def publish_bank(
     return next_cursor
 
 
-from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.fp4_safe_filter import (
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.fp4_safe_filter import (
     _uniform_weight,
 )
-from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.qsa_publish import (
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.qsa_publish import (
     publish_pair as fused_publish_pair,
 )
 from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.weighted_heads import (
@@ -5972,17 +5972,17 @@ def interleaved_partial(
     return acc
 
 
-from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.native_heads import (
-    head_sum,
-    head_zero,
-    native_head_fma4,
-    native_weight_pair,
-)
 from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.candidate_publication import (
     _prefetch_l2,
     lds128_i32,
     smem_atom_i32_128,
     sts128_i32,
+)
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.native_heads import (
+    head_sum,
+    head_zero,
+    native_head_fma4,
+    native_weight_pair,
 )
 from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.native_lowp_math import (
     e4m3x4_shift9,

@@ -12,9 +12,8 @@ import functools
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
-from flashinfer.experimental.attn_scores.kernels.selective_topk.api import DTYPES
-from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor._compile_cache import (
-    disk_cached_compile,
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.api import (
+    DTYPES,
 )
 from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.bank_local_index import (
     scored_output_layout,
@@ -113,16 +112,6 @@ class PooledSelector(Crossing):
 
 
 @functools.lru_cache(maxsize=128)
-@disk_cached_compile(
-    "pooled_selector",
-    omit_defaults=(
-        "recover_failed_row",
-        "arena_cols",
-        "score_dtype",
-        "det_capacity",
-        "sort",
-    ),
-)
 def compile_pooled_selector(
     k,
     qblock,

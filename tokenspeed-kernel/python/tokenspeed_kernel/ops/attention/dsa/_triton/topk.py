@@ -715,8 +715,10 @@ def _store_throwaway_positions(
         tl.extra.cuda.gdc_wait()
     start = tl.load(starts + row)
     end = tl.load(ends + row)
-    keys = tl.load(ids + offsets)
-    tl.store(out + offsets, tl.where(keys >= 0, keys - start, -1))
+    # A zero-based request already has relative positions when K3 wrote into out.
+    if (start != 0) | (ids.to(tl.uint64) != out.to(tl.uint64)):
+        keys = tl.load(ids + offsets)
+        tl.store(out + offsets, tl.where(keys >= 0, keys - start, -1))
     tl.store(lens + row, tl.minimum(TOPK, tl.maximum(0, end - start)))
     if ENABLE_PDL:
         tl.extra.cuda.gdc_launch_dependents()

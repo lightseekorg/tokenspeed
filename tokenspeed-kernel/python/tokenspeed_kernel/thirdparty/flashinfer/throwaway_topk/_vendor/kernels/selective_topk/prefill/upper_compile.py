@@ -15,9 +15,8 @@ import inspect
 
 import cutlass
 import cutlass.cute as cute
-from flashinfer.experimental.attn_scores.kernels.selective_topk.api import DTYPES
-from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor._compile_cache import (
-    disk_cached_compile,
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.api import (
+    DTYPES,
 )
 
 
@@ -80,20 +79,11 @@ def _sampler_options(
             "native_bf16 sampler requires H4/H32/H64 FP8 or MXFP4 inputs and FP16/BF16/FP32 logits without relu trick"
         )
     if qkv == "fp8":
-        from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.sampler_upper_fp8 import (
+        from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.sampler_upper_fp8 import (
             FP8PrefillMQALogitsKernel as GEMM,
         )
-    elif (
-        glm_short_margin
-        and not block_fp8
-        and not (native_bf16 or native_fp16)
-        and not count_override
-    ):
-        from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.sampler_upper_glmflash_fp4 import (
-            FP4PrefillMQALogitsKernel as GEMM,
-        )
     else:
-        from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.sampler_upper_fp4 import (
+        from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.sampler_upper_fp4 import (
             FP4PrefillMQALogitsKernel as GEMM,
         )
     attrs = dict(
@@ -195,7 +185,7 @@ def _sampler_options(
             and not block_fp8
             and native_bf16
             and heads == 32
-            and k == 512
+            and k in (512, 2048)
         )
         attrs["separate_span_loops"] = True
     if cache_native_weights:
@@ -241,17 +231,17 @@ def _sampler_options(
     weight_dtype = DTYPES[signature[4 if qkv == "mxfp4" else 3][0]]
     if weight_dtype == cutlass.BFloat16:
         if qkv == "mxfp4":
-            from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.sampler_upper_fp4 import (
+            from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.sampler_upper_fp4 import (
                 FP4PrefillMQALogitsKernel as GEMM,
             )
         else:
-            from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.sampler_upper_fp8 import (
+            from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.sampler_upper_fp8 import (
                 FP8PrefillMQALogitsKernel as GEMM,
             )
         attrs["weight_dtype"] = weight_dtype
     attrs["num_epi_subtiles"] = min(attrs["num_epi_subtiles"], heads // 4)
     if exhaustive:
-        from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.short_domain import (
+        from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.short_domain import (
             ShortDomainFP4,
             ShortDomainFP8,
         )
@@ -293,7 +283,6 @@ def sampler_config(*args, **kwargs):
 
 
 @functools.lru_cache(maxsize=128)
-@disk_cached_compile("sampler", omit_defaults=("sampler_tactic",))
 @functools.wraps(_sampler_options)
 def compile_sampler(*args, **kwargs):
     owner, qkv, _ = _sampler_owner(*args, **kwargs)

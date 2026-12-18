@@ -5,4 +5,6 @@ Paths flashinfer/experimental/attn_scores and flashinfer/prims_ts
 
 TokenSpeed modifications cover local imports, cache identity, Kimi sampling,
 MXFP4 Prims-TS filters, reusable candidate storage and prefill launch binding.
-Unmodified common kernel helpers come from the pinned FlashInfer wheel.
+The shared sampling, scoring, selection and recovery helpers are adapted
+from FlashInfer 0.7.8 (flashinfer/experimental/attn_scores/kernels/selective_topk).
+TokenSpeed packages those sources locally and compiles them through CuTe DSL.

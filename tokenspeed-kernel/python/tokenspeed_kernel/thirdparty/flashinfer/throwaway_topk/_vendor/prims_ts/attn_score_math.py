@@ -13,14 +13,7 @@
 # limitations under the License.
 # Modified for TokenSpeed Kimi prefill. See the adjacent NOTICE.
 
-"""Request tilings and scalar math of the PrimsTS attention-score kernels.
-
-The PrimsTS scorers produce the same bits as the hand-scheduled selective
-scorers (flashinfer.attn_scores.kernels), so these follow that kernels'
-tiling policy and score arithmetic; they live here so that no PrimsTS module
-imports the hand-scheduled kernels. Change them together with the hand
-kernels' copies when the score contract changes.
-"""
+"""Request tilings and scalar math of the PrimsTS attention-score kernels."""
 
 from dataclasses import dataclass, replace
 

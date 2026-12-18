@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""FlashInfer selective MQA scoring on the packed Kimi index-K plane."""
+"""Selective MQA scoring on the packed Kimi index-K plane."""
 
 import os
 from functools import cache
@@ -121,8 +121,8 @@ class _PrefillWorkspace:
         self.candidate_workspace = _CandidateWorkspace()
         self.plan = None
 
-    def _padded_tile(self, q, scales, weights, starts, ends, pdl):
-        tile, _, topk, dtype, heads, width = self.shape
+    def _tile_storage(self, q):
+        tile, _, _, dtype, heads, width = self.shape
         if self.padding is None:
 
             def alloc(*shape, dtype):
@@ -134,8 +134,15 @@ class _PrefillWorkspace:
                 alloc(tile, heads, dtype=dtype),
                 alloc(tile, dtype=torch.int32),
                 alloc(tile, dtype=torch.int32),
-                alloc(tile, topk, dtype=torch.int32),
             )
+        return self.padding
+
+    def _padded_tile(self, q, scales, weights, starts, ends, pdl):
+        # H32 packs eight query rows into a 256-head sampler tile.
+        aligned = (len(q) + 7) // 8 * 8
+        buffers = tuple(
+            t[:aligned] if t is not None else None for t in self._tile_storage(q)
+        )
         if self.mxfp4:
             bind_mxfp4_index_queries(
                 q,
@@ -143,11 +150,11 @@ class _PrefillWorkspace:
                 weights,
                 starts,
                 ends,
-                outputs=self.padding[:5],
+                outputs=buffers,
                 enable_pdl=pdl,
             )
         else:
-            values, _, factors, lo, hi, _ = self.padding
+            values, _, factors, lo, hi = buffers
             rows = len(q)
             values[:rows].copy_(q)
             factors[:rows].copy_(weights)
@@ -157,12 +164,40 @@ class _PrefillWorkspace:
             factors[rows:].zero_()
             lo[rows:].copy_(ends[-1:])
             hi[rows:].copy_(ends[-1:])
-        return self.padding
+        return buffers
+
+    def _prepare_plan(self, inputs, pdl):
+        tile, capacity, topk, dtype, _, _ = self.shape
+        if len(inputs[-1]) < tile:
+            # Only plan construction needs a full-size output for a short first tile.
+            inputs = (
+                *self._tile_storage(inputs[0]),
+                inputs[-1].new_empty((tile, topk)),
+            )
+        q, scales, weights, starts, ends, out = inputs
+        key_format = "mxfp4" if self.mxfp4 else "fp8_scaled"
+        prepared = prepare_kimi_prefill(
+            q,
+            self.k,
+            self.k_scales,
+            weights,
+            starts,
+            ends,
+            out,
+            logits_dtype=dtype,
+            enable_pdl=pdl,
+            candidate_max_factor=serving_candidate_factor(
+                tile, key_format, dtype, key_capacity=capacity
+            ),
+            query_scales=scales,
+            candidate_workspace=self.candidate_workspace,
+        )
+        return PrefillPlan(prepared, inputs)
 
     def select(
         self, q, q_scales, weights, starts, ends, pages, slots, page_size, out, lengths
     ):
-        tile, _, _, dtype, _, _ = self.shape
+        tile = self.shape[0]
         pdl = pdl_enabled()
         gather = (
             gather_mxfp4_index_k_workspace_into
@@ -178,36 +213,18 @@ class _PrefillWorkspace:
             scales = q_scales[span] if self.mxfp4 else None
             factors, lo, hi, ids = weights[span], starts[span], ends[span], out[span]
             # The compiled bounds vectors require 16-byte alignment.
-            padded = rows != tile or lo.data_ptr() % 16 or hi.data_ptr() % 16
+            padded = rows % 8 or lo.data_ptr() % 16 or hi.data_ptr() % 16
             if padded:
-                values, scales, factors, lo, hi, ids = self._padded_tile(
+                values, scales, factors, lo, hi = self._padded_tile(
                     values, scales, factors, lo, hi, pdl
                 )
             inputs = values, scales, factors, lo, hi, ids
             if self.plan is None:
-                key_format = "mxfp4" if self.mxfp4 else "fp8_scaled"
-                prepared = prepare_kimi_prefill(
-                    values,
-                    self.k,
-                    self.k_scales,
-                    factors,
-                    lo,
-                    hi,
-                    ids,
-                    logits_dtype=dtype,
-                    enable_pdl=pdl,
-                    candidate_max_factor=serving_candidate_factor(
-                        tile, key_format, dtype
-                    ),
-                    query_scales=scales,
-                    candidate_workspace=self.candidate_workspace,
-                )
-                self.plan = PrefillPlan(prepared, inputs)
-                del prepared
+                self.plan = self._prepare_plan(inputs, pdl)
             else:
                 self.candidate_workspace.reacquire()
             if binding is None:
-                self.plan.run(inputs)
+                self.plan.run(inputs, live_rows=rows)
             else:
                 from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk.diagnostics import (
                     run_with_diagnostics,
@@ -239,10 +256,12 @@ def _forward_workspace(q, capacity, topk, logits_dtype):
         owners = {}
     stream = (q.device, torch.cuda.current_stream(q.device).cuda_stream)
     limit = query_tile_limit(
-        capacity, logits_dtype, "mxfp4" if q.dtype == torch.uint8 else "fp8_scaled"
+        capacity,
+        logits_dtype,
+        "mxfp4" if q.dtype == torch.uint8 else "fp8_scaled",
+        num_sms=torch.cuda.get_device_properties(q.device).multi_processor_count,
     )
-    rows = min(limit, len(q))
-    tile = max(8, 1 << (rows - 1).bit_length())
+    tile = min(limit, max(8, 1 << (len(q) - 1).bit_length()))
     shape = (tile, capacity, topk, logits_dtype, q.shape[1], q.shape[2])
     owner = owners.get(stream)
     if owner is None or owner.shape != shape:
@@ -281,10 +300,22 @@ def supports_prefill_throwaway(platform: PlatformInfo) -> bool:
 
 @cache
 def _warmup_query_binding(device, enable_pdl):
+    from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._scales import (
+        prepare_filter_inputs,
+    )
+
     q = torch.zeros((8, 32, 64), dtype=torch.uint8, device=device)
     scales = torch.zeros((8, 32), dtype=torch.int32, device=device)
     weights = torch.zeros((8, 32), dtype=torch.bfloat16, device=device)
     bounds = torch.zeros(8, dtype=torch.int32, device=device)
+    prepare_filter_inputs(
+        torch.empty_like(scales).view(-1),
+        scales.view(-1),
+        torch.empty_like(bounds, dtype=torch.float32),
+        bounds,
+        bounds,
+        2048,
+    )
     bind_mxfp4_index_queries(
         q,
         scales,

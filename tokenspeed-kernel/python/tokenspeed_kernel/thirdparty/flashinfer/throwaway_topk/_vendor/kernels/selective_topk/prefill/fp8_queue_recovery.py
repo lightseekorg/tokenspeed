@@ -24,23 +24,20 @@ from cutlass.cute.arch import get_max_tmem_alloc_cols
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cutlass_dsl import BaseDSL
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
-from flashinfer.experimental.attn_scores.kernels.selective_topk import (
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk import (
     memory as indexer_memory,
 )
-from flashinfer.experimental.attn_scores.kernels.selective_topk import (
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk import (
     tensor_utils as indexer_tensor_utils,
 )
-from flashinfer.experimental.attn_scores.kernels.selective_topk.ordering import (
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.ordering import (
     PipelineTmaAsync as IndexerPipelineTmaAsync,
 )
-from flashinfer.experimental.attn_scores.kernels.selective_topk.packed import (
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.packed import (
     add_packed_f32x2 as indexer_add_packed_f32x2,
 )
-from flashinfer.experimental.attn_scores.kernels.selective_topk.packed import (
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.packed import (
     fma_packed_f32x2 as indexer_fma_packed_f32x2,
-)
-from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.subset_barrier import (
-    subset_barrier,
 )
 from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.pdl import (
     pdl_prologue,
@@ -48,6 +45,9 @@ from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.sele
 from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.selection import (
     propose,
     sample_tile,
+)
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.subset_barrier import (
+    subset_barrier,
 )
 
 _RND_RN = "rn"
@@ -3293,10 +3293,10 @@ def publish_bank(
     return cursor + total
 
 
-from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.deterministic import (
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.deterministic import (
     finite_retry_bound,
 )
-from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.fused_recovery_emit import (
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.fused_recovery_emit import (
     emit,
     finish_recovery,
     prepare_threshold,

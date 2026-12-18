@@ -6,7 +6,6 @@
 
 from dataclasses import replace
 
-import torch
 from cutlass.cute.arch import WARP_SIZE
 from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.candidate_publication import (
     candidate_records_per_row,
@@ -105,74 +104,6 @@ def work_item_length(cfg, rows, num_sms, arch, tactic=None):
         if tiling is None or tiling[0] != cfg.tile_q:
             quantum = 256
     return cfg.work_item_length((quantum + unroll - 1) // unroll * unroll)
-
-
-def capacity_profile_engine(
-    constructor,
-    q,
-    weights,
-    live_starts,
-    live_ends,
-    *,
-    k,
-    k_scale,
-    compression_ratio,
-    score_bounds,
-    sampler_tactic,
-    score_dtype=None,
-    **options,
-):
-    """Prepare private stages for a full contiguous, causal K extent."""
-    from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.prims_ts.attn_score_tactics import (
-        use_tactic,
-    )
-    from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.prims_ts.runner import (
-        _fill_profile_fp8,
-    )
-
-    rows, keys = q.shape[0], k.shape[0]
-    starts = torch.zeros_like(live_starts)
-    ends = torch.arange(1, rows + 1, dtype=torch.int32, device=q.device)
-    ends.add_(keys * compression_ratio - rows).floor_divide_(compression_ratio)
-    ends.clamp_min_(0)
-    if not (torch.equal(live_starts, starts) and torch.equal(live_ends, ends)):
-        # Live prefixes can leave Q and K padding uninitialized.
-        generator = torch.Generator(device=q.device).manual_seed(0)
-        q, k = torch.empty_like(q), torch.empty_like(k)
-        _fill_profile_fp8(q, generator)
-        _fill_profile_fp8(k, generator)
-        weights = torch.full_like(weights, 128**-0.5)
-        k_scale = torch.ones_like(k_scale)
-    score_ends = (
-        torch.where(ends > options["top_k"], ends, starts) if score_bounds else None
-    )
-    if score_dtype is not None:
-        options["_token_score_buffers"] = (
-            torch.empty((rows, options["top_k"]), dtype=score_dtype, device=q.device),
-            torch.empty_like(starts),
-        )
-    with use_tactic(None, sampler=sampler_tactic):
-        return constructor(
-            q,
-            k,
-            weights,
-            starts,
-            ends,
-            k_scale=k_scale,
-            compression_ratio=compression_ratio,
-            _score_ends=score_ends,
-            **options,
-        )
-
-
-def prefill_tuning_tactics(tactics, max_partitions):
-    """Keep eligible offers in the order provided by the shortlist."""
-    validate_max_partitions(max_partitions)
-    plans = {}
-    for tactic in tactics:
-        if max_partitions is None or tactic.partitions <= max_partitions:
-            plans.setdefault(tactic.key(), tactic)
-    return tuple(plans.values())
 
 
 def default_plan(split_kv, max_partitions):

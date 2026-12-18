@@ -32,10 +32,10 @@ from cutlass.experimental.task_scheduling.resources import (
     consumer_work,
     producer_work,
 )
-from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.policy_q4_128 import (
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.policy_q4_128 import (
     runtime_samples as individual_samples,
 )
-from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.policy_qwen import (
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.policy_qwen import (
     sample_hash_u32,
 )
 from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.sample_count_policy import (

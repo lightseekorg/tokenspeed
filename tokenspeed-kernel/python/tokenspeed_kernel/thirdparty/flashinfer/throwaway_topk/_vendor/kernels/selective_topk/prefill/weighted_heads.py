@@ -14,18 +14,18 @@
 
 import cutlass
 import cutlass.cute as cute
-from flashinfer.experimental.attn_scores.kernels.selective_topk.packed import (
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.packed import (
     add_packed_f32x2 as indexer_add_packed_f32x2,
 )
-from flashinfer.experimental.attn_scores.kernels.selective_topk.packed import (
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.packed import (
     fma_packed_f32x2 as indexer_fma_packed_f32x2,
 )
-from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.integer_relu_fast import (
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.integer_relu_fast import (
     finite_integer_relu4,
     integer_relu4,
     mixed_integer_relu4,
 )
-from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.native_heads import (
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.native_heads import (
     head_sum,
     head_zero,
     native_head_fma4,
