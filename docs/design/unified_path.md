@@ -1,4 +1,4 @@
-# The unified decode path
+# Unified decode path
 
 This document records the invariants of the decode execution path after the
 persistent-batch unification: eager decode and CUDA-graph decode share one
@@ -373,7 +373,7 @@ separate communicator stream cannot race input production or output
 consumption. Exiting the context, including through an exception, restores
 the prior communicator state.
 
-### Rebinding a cache pool
+### Cache pool rebinding
 
 Prefill autotune and graph capture use distinct writable pages per fabricated
 request and disjoint physical parents per cache group. Groups can share byte
@@ -1915,9 +1915,28 @@ recurrent consumers, but neither uses Mamba metadata nor depends on Mamba's
 verify context or auxiliary-state hooks. GDN claims only the recurrent
 groups that back its own state fields.
 
-The runner calls `commit_state_after_acceptance` once on the target
-after decode/mixed execution or graph replay, with live acceptance and
-`num_extends`. KDA uses the same replay lifecycle for standard target decode:
+The target has one state writer per round. By default the runner calls
+`commit_state_after_acceptance` after successful decode, mixed execution or
+replay, with live acceptance and `num_extends`. For fixed-width chain graphs
+whose drafter is independent of target state, the target backend can return
+a `GraphStateCommit` at capture. After sampling and stop processing, the
+recorded forward passes final counts to the commit and a separate copy
+clamped for indexing to the drafter. The commit ignores zero counts and
+padding and joins before the next candidates are published. Warmups do
+not install it. The captured graph owns the binding alongside its outputs.
+Replay validates the selected binding after metadata refresh and skips the
+external write for that graph only. A failed replay never retries the write.
+
+A binding replaces both `prepare_recurrent_state_acceptance` and
+`commit_state_after_acceptance` for the whole target. The next round can
+choose a different graph or run eagerly. It must see the same state and
+pending replay records as after serial publication. Backends that cannot
+preserve those effects for every child leave publication to the runner.
+The backend prepares its resources before capture. Startup profiling
+only replays graphs without a binding because it bypasses the runner's
+per-replay preparation.
+
+KDA uses the same replay lifecycle for standard target decode:
 its verify width and accepted count are one when there are no draft tokens.
 Its cache recipe reserves the record workspace for this case before sizing
 the arena. Replay capability determines this reservation even without a drafter;
@@ -2443,7 +2462,7 @@ GEMM arithmetic.
 
 ## Recurrent prefill subgraphs (KDA, Mamba2, GDN)
 
-### Capturing recurrent layers in the outer graph
+### Recurrent layer capture in the outer graph
 
 `CapacityPrefillBackend` (`state/prefill_capacity.py`) owns this contract for
 KDA, Mamba2, and GDN. Each subclass declares the forwards it admits, the
@@ -2760,10 +2779,11 @@ The contract a model (in tree or a plugin) implements:
   `dsa.select_dsa_prefill_topk_for_rows` with the configured format, page
   size, indexer geometry, and the envelope's batch-invariance and solution
   pin), so a platform without a declaring leaf is a `NoKernelFoundError` at
-  startup rather than in the first sharded prefill. The
-  model adds `group.row_base` to the returned rows and hands
-  `forward_sparse_prefill(topk_slots=<workspace rows>)` the local rows;
-  the arm gathers every group's KV (`gather_history_kv`, a collective every
+  startup rather than in the first sharded prefill. For
+  `forward_sparse_prefill(topk_slots=<workspace rows>)`, each valid
+  request-relative position maps to `group.row_base + row_starts_local[i] +
+  position`. Padding stays `-1`.
+  The arm gathers every group's KV (`gather_history_kv`, a collective every
   rank joins even without rows in the group) and attends the local rows with
   every head, `return_lse=False`, no combine. Latent KV stays in the padded
   rank-major layout of the equal-share history gather: position `p` lives at

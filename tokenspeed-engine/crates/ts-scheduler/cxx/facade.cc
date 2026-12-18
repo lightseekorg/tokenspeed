@@ -681,6 +681,10 @@ std::int32_t request_token_size(const tokenspeed::Scheduler& scheduler, rust::St
     return scheduler.RequestTokenSize(std::string(request_id));
 }
 
+rust::Vec<std::int32_t> live_decode_state_pages(const tokenspeed::Scheduler& scheduler, rust::Str request_id) {
+    return to_rust(scheduler.LiveDecodeStatePages(std::string(request_id)));
+}
+
 bool can_abort_before_admission(const tokenspeed::Scheduler& scheduler, rust::Str request_id) {
     return scheduler.CanAbortBeforeAdmission(std::string(request_id));
 }

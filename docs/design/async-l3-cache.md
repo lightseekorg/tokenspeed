@@ -56,7 +56,7 @@ and backend-health settings. `MooncakeStoreSettings` contains connection
 settings and this rank's segment share. The JSON `async` object tunes this one
 asynchronous path; it does
 not select another execution mode. See
-[server configuration](../configuration/server.md#host-l2-and-mooncake-store-l3)
+[server configuration](../configuration/cache-tiers.md#host-l2-and-mooncake-store-l3)
 for settings and defaults.
 
 ## Request state
@@ -740,7 +740,7 @@ limit in both PD roles against input and generation tokens: a hybrid request
 must fit every cache group, and context truncation invalidates output
 comparisons. Small test cohorts do not establish a production tail guarantee.
 
-See [server configuration](../configuration/server.md#host-l2-and-mooncake-store-l3)
+See [server configuration](../configuration/cache-tiers.md#host-l2-and-mooncake-store-l3)
 for limits and backend settings, [cache concepts](cache-concepts.md) for
 geometry and key compatibility, and [event loop](event-loop.md) for the two
 centralized feedback points.

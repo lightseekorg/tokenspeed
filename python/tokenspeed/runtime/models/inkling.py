@@ -1674,7 +1674,9 @@ class InklingForConditionalGeneration(nn.Module):
             tp_size=mapping.attn.tp_size,
             tp_group=mapping.attn.tp_group,
             attn_tp_size=mapping.attn.tp_size,
-            dp_lm_head_tp=False,
+            # The head stays sharded over the attention TP group under
+            # attention DP, so that group gathers the vocabulary.
+            dp_lm_head_tp=mapping.attn.has_dp and mapping.attn.has_tp,
         )
 
     def get_input_embeddings(self):

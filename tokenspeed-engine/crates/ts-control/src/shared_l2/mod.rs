@@ -58,7 +58,7 @@ pub mod owner;
 pub mod wire;
 
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     panic::{self, AssertUnwindSafe},
     sync::{mpsc, OnceLock},
     thread,
@@ -219,9 +219,8 @@ pub trait PoolClient {
     fn map_proxy_blocks(&mut self, proxy_blocks: &[SharedL2ProxyBlockView]);
 
     /// Shared L2 ops: writes to start, and releases and touches to tell the
-    /// owner. Over all calls, the ops of one kind come in plan order.
-    /// Between kinds no order is kept: a plan's writes may come in a later
-    /// call than its other ops ([`Pool::dispatch`]).
+    /// owner. A write can arrive later than independent operations if
+    /// its source is still being filled ([`Pool::dispatch`]).
     fn submit(&mut self, ops: &[SharedL2OpView]) -> Result<(), PoolError>;
 
     /// Fails once a load from the pool, a write or a notice has failed;
@@ -246,6 +245,10 @@ pub struct Pool {
     open_writes: Vec<u32>,
     /// Writes not handed to the client yet, in plan order.
     withheld_writes: VecDeque<WithheldWrites>,
+    /// (cache group, Device block) -> release fence for an in-place update.
+    retiring_pages: HashMap<(u32, i32), u64>,
+    /// The scheduler holds the sources until the eventual client ACK.
+    waiting_for_replay: Vec<SharedL2OpView>,
 }
 
 impl Pool {
@@ -256,6 +259,8 @@ impl Pool {
             provisional_lookup: None,
             open_writes: Vec::new(),
             withheld_writes: VecDeque::new(),
+            retiring_pages: HashMap::new(),
+            waiting_for_replay: Vec::new(),
         }
     }
 
@@ -371,6 +376,21 @@ impl Pool {
         self.dispatch_ops(plan.shared_l2_ops(), forwards_in_flight)
     }
 
+    /// Record the live sources before Finish can replace or free their tables.
+    pub(crate) fn retire_state_pages(
+        &mut self,
+        pages: impl Iterator<Item = (u32, i32)>,
+        fence: u64,
+    ) {
+        self.retiring_pages.extend(pages.map(|page| (page, fence)));
+    }
+
+    pub(crate) fn replay_retired(&mut self, completed: u64) -> Result<(), PoolError> {
+        self.retiring_pages.retain(|_, fence| *fence > completed);
+        let writes = std::mem::take(&mut self.waiting_for_replay);
+        self.submit_ready(writes)
+    }
+
     /// A finishing request's writes need no wait for unrelated forwards.
     pub(crate) fn dispatch_early_writes(
         &mut self,
@@ -405,10 +425,29 @@ impl Pool {
             }
             ops = rest;
         }
+        self.submit_ready(ops)?;
+        Ok(true)
+    }
+
+    // A finished request can publish early or in a later plan if the pool
+    // was full. Both paths must order RDMA after replay materializes State.
+    // A write has one op ID and one ACK for all its source pins. A retiring
+    // State block holds the entire write, including any ready KV blocks.
+    fn submit_ready(&mut self, mut ops: Vec<SharedL2OpView>) -> Result<(), PoolError> {
+        if !self.retiring_pages.is_empty() {
+            let (held, ready): (Vec<_>, Vec<_>) = ops.into_iter().partition(|op| {
+                op.kind == SharedL2OpKind::Write
+                    && op.keys.iter().zip(&op.device_blocks).any(|(key, block)| {
+                        self.retiring_pages.contains_key(&(key.group_id, *block))
+                    })
+            });
+            self.waiting_for_replay.extend(held);
+            ops = ready;
+        }
         if !ops.is_empty() {
             self.client.submit(&ops)?;
         }
-        Ok(true)
+        Ok(())
     }
 
     /// A dispatched forward landed and is about to be committed. A load
@@ -430,7 +469,7 @@ impl Pool {
             .is_some_and(|withheld| withheld.forwards_to_land == 0)
         {
             let withheld = self.withheld_writes.pop_front().expect("checked above");
-            self.client.submit(&withheld.writes)?;
+            self.submit_ready(withheld.writes)?;
         }
         Ok(())
     }
