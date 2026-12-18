@@ -226,9 +226,10 @@ Inside the root `tokenspeed-scheduler/` directory:
   Widen a factor to `std::int64_t` whenever a 32-bit product can exceed
   `INT32_MAX`, even when the expression stays in `std::int32_t`. Write bound
   checks so they cannot overflow themselves. Validate range before explicit
-  narrowing casts (or use `CheckedInt32` for `std::int32_t`), including values
-  handed to Python or Rust — do not bypass `tokenspeed-implicit-narrowing` with
-  an unchecked `static_cast`. Validate config and request limits with headroom
+  narrowing casts (or use `CheckedInt32` for `std::int64_t`-representable
+  values; range-check arbitrary `std::uint64_t`/`std::size_t` inputs
+  explicitly), including values handed to Python or Rust — do not bypass
+  `tokenspeed-implicit-narrowing` with an unchecked `static_cast`. Validate config and request limits with headroom
   for later rounding and offsets. Watch unsigned subtraction underflow and
   `std::abs` or negation of `INT32_MIN`. When a value can reach 2^31 in a
   supported configuration, add a test at that bound.
