@@ -1167,3 +1167,60 @@ def dequantize_fp8_block(codes: torch.Tensor, scales: torch.Tensor) -> torch.Ten
         solution=None,
     )
     return kernel(codes, scales)
+
+
+def nvfp4_to_mxfp8(
+    packed: torch.Tensor,
+    block_scales: torch.Tensor,
+    decode_scales: torch.Tensor,
+    *,
+    solution: str | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Requantize loaded expert weights through BF16 to MXFP8.
+
+    Args:
+        packed: Contiguous uint8 ``[experts, rows, columns/2]`` E2M1 codes,
+            low nibble first. Columns must be divisible by 32.
+        block_scales: Contiguous E4M3 ``[experts, rows, columns/16]`` scales.
+        decode_scales: Contiguous FP32 ``[experts, shards]`` multipliers,
+            one per equal contiguous row shard. Use two shards for separate
+            gate/up scales and one for down projections. These are decode
+            multipliers, not checkpoint encode multipliers.
+        solution: Explicit provider selection, or None for normal selection.
+
+    Returns:
+        E4M3 ``[experts, rows, columns]`` codes and uint8 UE8M0
+        ``[experts, rows, columns/32]`` scales. No BF16 weight-sized staging
+        allocation is retained. Persistent outputs must be allocated within
+        the caller's memory-saver weights region.
+    """
+    if packed.ndim != 3 or packed.dtype != torch.uint8 or min(packed.shape) <= 0:
+        raise ValueError("NVFP4 payload must be a nonempty uint8 [E, N, K/2] tensor")
+    experts, rows, packed_columns = packed.shape
+    columns = packed_columns * 2
+    if (
+        columns % 32
+        or block_scales.dtype != torch.float8_e4m3fn
+        or block_scales.shape != (experts, rows, columns // 16)
+        or decode_scales.dtype != torch.float32
+        or decode_scales.ndim != 2
+        or decode_scales.shape[0] != experts
+        or decode_scales.shape[1] <= 0
+        or rows % decode_scales.shape[1]
+        or any(
+            tensor.device != packed.device or not tensor.is_contiguous()
+            for tensor in (packed, block_scales, decode_scales)
+        )
+    ):
+        raise ValueError(
+            "Expected canonical NVFP4 block scales and per-shard decode scales"
+        )
+    kernel = select_kernel(
+        "quantization",
+        "nvfp4_to_mxfp8",
+        dense_format_signature(("x",), (packed.dtype,)),
+        traits={},
+        solution=solution,
+        override=None,
+    )
+    return kernel(packed, block_scales, decode_scales)

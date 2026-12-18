@@ -22,10 +22,9 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Parameter helpers for sharded and packed layer weights."""
+"""Parameter helpers for sharded layer weights."""
 
 from collections.abc import Callable
-from fractions import Fraction
 
 import torch
 from torch.nn import Parameter
@@ -34,12 +33,10 @@ from tokenspeed.runtime.utils import get_colorful_logger
 
 __all__ = [
     "BaseWeightParameter",
-    "PackedWeightParameter",
     "PerTensorScaleParameter",
     "ModelWeightParameter",
     "ChannelQuantScaleParameter",
     "GroupQuantScaleParameter",
-    "PackedColumnParameter",
     "RowParallelWeightParameter",
 ]
 
@@ -114,13 +111,6 @@ class _ColumnParallelWeightParameter(BaseWeightParameter):
         shard_offset = kwargs.get("shard_offset")
         shard_size = kwargs.get("shard_size")
         use_presharded_weights = kwargs.get("use_presharded_weights")
-        if (
-            isinstance(self, (PackedColumnParameter, PackedWeightParameter))
-            and self.packed_dim == self.output_dim
-        ):
-            shard_size, shard_offset = self.adjust_shard_indexes_for_packing(
-                shard_offset=shard_offset, shard_size=shard_size
-            )
 
         param_data = self.data
         param_data = param_data.narrow(self.output_dim, shard_offset, shard_size)
@@ -143,14 +133,6 @@ class _ColumnParallelWeightParameter(BaseWeightParameter):
         shard_size = kwargs.get("shard_size")
         shard_id = kwargs.get("shard_id")
         num_heads = kwargs.get("num_heads")
-
-        if (
-            isinstance(self, (PackedColumnParameter, PackedWeightParameter))
-            and self.output_dim == self.packed_dim
-        ):
-            shard_size, shard_offset = self.adjust_shard_indexes_for_packing(
-                shard_offset=shard_offset, shard_size=shard_size
-            )
 
         param_data = self.data
         shard_id = tp_rank if shard_id == "q" else tp_rank // num_heads
@@ -296,172 +278,6 @@ class PerTensorScaleParameter(BaseWeightParameter):
         param_data = param_data[shard_id]
         _check_shape_match(param_data.shape, loaded_weight.shape)
         param_data.copy_(loaded_weight)
-
-
-class PackedColumnParameter(_ColumnParallelWeightParameter):
-    """
-    Parameter for model parameters which are packed on disk
-    and support column parallelism only. See PackedWeightParameter
-    for more details on the packed properties.
-    """
-
-    def __init__(
-        self,
-        packed_factor: int | Fraction,
-        packed_dim: int,
-        marlin_tile_size: int | None = None,
-        **kwargs,
-    ):
-        self._packed_factor = packed_factor
-        self._packed_dim = packed_dim
-        self._marlin_tile_size = marlin_tile_size
-        super().__init__(**kwargs)
-
-    @property
-    def packed_dim(self):
-        return self._packed_dim
-
-    @property
-    def packed_factor(self):
-        return self._packed_factor
-
-    @property
-    def marlin_tile_size(self):
-        return self._marlin_tile_size
-
-    def adjust_shard_indexes_for_packing(self, shard_size, shard_offset):
-        return _adjust_shard_indexes_for_packing(
-            shard_size=shard_size,
-            shard_offset=shard_offset,
-            packed_factor=self.packed_factor,
-            marlin_tile_size=self.marlin_tile_size,
-        )
-
-
-class PackedWeightParameter(ModelWeightParameter):
-    """
-    Parameter for model weights which are packed on disk.
-    Example: GPTQ Marlin weights are int4 or int8, packed into int32.
-    Extends the ModelWeightParameter to take in the
-    packed factor, the packed dimension, and optionally, marlin
-    tile size for marlin kernels. Adjusts the shard_size and
-    shard_offset for fused linear layers model weight loading
-    by accounting for packing and optionally, marlin tile size.
-    """
-
-    def __init__(
-        self,
-        packed_factor: int | Fraction,
-        packed_dim: int,
-        marlin_tile_size: int | None = None,
-        **kwargs,
-    ):
-        self._packed_factor = packed_factor
-        self._packed_dim = packed_dim
-        self._marlin_tile_size = marlin_tile_size
-        super().__init__(**kwargs)
-
-    @property
-    def packed_dim(self):
-        return self._packed_dim
-
-    @property
-    def packed_factor(self):
-        return self._packed_factor
-
-    @property
-    def marlin_tile_size(self):
-        return self._marlin_tile_size
-
-    def adjust_shard_indexes_for_packing(self, shard_size, shard_offset):
-        return _adjust_shard_indexes_for_packing(
-            shard_size=shard_size,
-            shard_offset=shard_offset,
-            packed_factor=self.packed_factor,
-            marlin_tile_size=self.marlin_tile_size,
-        )
-
-
-def permute_param_layout_(
-    param: BaseWeightParameter, input_dim: int, output_dim: int, **kwargs
-) -> BaseWeightParameter:
-    """
-    Permute a parameter's layout to the specified input and output dimensions,
-    useful for forcing the parameter into a known layout, for example, if I need
-    a packed (quantized) weight matrix to be in the layout
-        {input_dim = 0, output_dim = 1, packed_dim = 0}
-    then I can call:
-        permute_param_layout_(x, input_dim=0, output_dim=1, packed_dim=0)
-    to ensure x is in the correct layout (permuting it to the correct layout if
-    required, asserting if it cannot get it to the correct layout)
-    """
-
-    curr_input_dim = getattr(param, "input_dim", None)
-    curr_output_dim = getattr(param, "output_dim", None)
-
-    if curr_input_dim is None or curr_output_dim is None:
-        if param.data.dim() != 2:
-            raise ValueError(
-                "permute_param_layout_ only supports 2D parameters when either "
-                "input_dim or output_dim is not set"
-            )
-
-    # if one of the dimensions is not set, set it to the opposite of the other
-    #  we can only do this since we asserted the parameter is 2D above
-    if curr_input_dim is None:
-        if curr_output_dim is None:
-            raise ValueError("either input or output dim must be set")
-        curr_input_dim = (curr_output_dim + 1) % 2
-    if curr_output_dim is None:
-        if curr_input_dim is None:
-            raise ValueError("either input or output dim must be set")
-        curr_output_dim = (curr_input_dim + 1) % 2
-
-    # create permutation from the current layout to the layout with
-    # self.input_dim at input_dim and self.output_dim at output_dim preserving
-    # other dimensions
-    perm = [
-        i for i in range(param.data.dim()) if i not in [curr_input_dim, curr_output_dim]
-    ]
-    perm.insert(input_dim, curr_input_dim)
-    perm.insert(output_dim, curr_output_dim)
-
-    if "packed_dim" in kwargs:
-        if not (
-            hasattr(param, "packed_dim")
-            and param.packed_dim == perm[kwargs["packed_dim"]]
-        ):
-            raise ValueError(
-                "permute_param_layout_ currently doesn't support repacking"
-            )
-
-    param.data = param.data.permute(*perm)
-    if hasattr(param, "_input_dim"):
-        param._input_dim = input_dim
-    if hasattr(param, "_output_dim"):
-        param._output_dim = output_dim
-    if "packed_dim" in kwargs and hasattr(param, "_packed_dim"):
-        param._packed_dim = kwargs["packed_dim"]
-
-    return param
-
-
-def _adjust_shard_indexes_for_marlin(shard_size, shard_offset, marlin_tile_size):
-    return shard_size * marlin_tile_size, shard_offset * marlin_tile_size
-
-
-def _adjust_shard_indexes_for_packing(
-    shard_size, shard_offset, packed_factor, marlin_tile_size
-):
-    shard_size = shard_size // packed_factor
-    shard_offset = shard_offset // packed_factor
-    if marlin_tile_size is not None:
-        return _adjust_shard_indexes_for_marlin(
-            shard_size=shard_size,
-            shard_offset=shard_offset,
-            marlin_tile_size=marlin_tile_size,
-        )
-    return shard_size, shard_offset
 
 
 class BlockQuantScaleParameter(

@@ -1,4 +1,5 @@
 import functools
+import mmap
 import os
 import sys
 from dataclasses import replace
@@ -14,6 +15,7 @@ from test.runtime.cache_pool_test_utils import make_qwen4_exp_recipe
 from ci_system.ci_register import register_cuda_ci
 from tokenspeed_kernel.ops.attention.gdn import (  # noqa: E402
     GDN_TREE_VERIFY_CHUNKED_MAX_NODES,
+    gdn_tree_verify_needs_node_states,
 )
 
 import tokenspeed.runtime.layers.attention.kv_cache.mha as mha_cache
@@ -46,6 +48,7 @@ from tokenspeed.runtime.layers.attention.kv_cache.hybrid_mha import (
 )
 from tokenspeed.runtime.layers.attention.kv_cache.mha import MHATokenToKVPool
 from tokenspeed.runtime.layers.attention.kv_cache.mla import MLATokenToKVPool
+from tokenspeed.runtime.layers.attention.kv_cache.offload_config import KVOffloadPolicy
 from tokenspeed.runtime.layers.attention.kv_cache.qwen4_exp import (
     QWEN4_EXP_PLE_CACHE_GROUP,
     qwen4_exp_ple_context_field,
@@ -55,6 +58,7 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.base import CacheRecip
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.capacity import (
     local_cache_capacity,
 )
+from tokenspeed.runtime.layers.attention.kv_cache.recipes.ordinary import OrdinaryRecipe
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (
     CacheFieldSpec,
     pack,
@@ -70,6 +74,7 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
 )
 from tokenspeed.runtime.layers.attention.registry import _prepare_fixed_workspaces
 from tokenspeed.runtime.pd.host_peer import build_host_peer  # noqa: E402
+from tokenspeed.runtime.utils.server_args import ServerArgs
 
 register_cuda_ci(
     est_time=10,
@@ -207,6 +212,78 @@ def _mha_config() -> AttnConfig:
         cache_layer_types=(),
     )
     return AttnConfig(components=(spec,), **_model_wide_kwargs())
+
+
+@pytest.mark.parametrize(
+    "probe_batch_rows,max_total_tokens,expected_cap",
+    [(None, 256, 4), (None, None, None), (None, 1_000_000, None), (2, 256, 2)],
+)
+def test_recipe_sizes_an_all_independent_layout(
+    monkeypatch, probe_batch_rows, max_total_tokens, expected_cap
+):
+    from tokenspeed.runtime.layers.attention.kv_cache import offload as offload_mod
+
+    host_budget = 2 * mmap.PAGESIZE
+    expected_parents = host_budget // 512 - 1 if expected_cap is None else expected_cap
+
+    class IndependentRecipe(OrdinaryRecipe):
+        @property
+        def num_target_layers(self):
+            return 1
+
+        def offload_policy(self):
+            ((group, fields),) = self.groups()
+            return KVOffloadPolicy(
+                field_ids=tuple(field.field_id for field in fields),
+                hot_tokens=64,
+                reserved_tokens=4,
+                topk=16,
+                queries=1,
+                host_budget_bytes=host_budget,
+                overlap=True,
+                cyclic_tokens=0,
+                selection_consumers=(),
+                independent_group_ids=(group.group_id,),
+            )
+
+    recipe = IndependentRecipe(
+        family="mha",
+        server_args=ServerArgs(
+            model="unused",
+            device="cpu",
+            max_total_tokens=max_total_tokens,
+            chunked_prefill_size=64,
+        ),
+        model_config=None,
+        attn_config=_mha_config(),
+        draft_model_config=None,
+        draft_attn_config=None,
+        cache_budget_bytes=1 << 20,
+        probe_batch_rows=probe_batch_rows,
+        decode_input_tokens=1,
+        overlap_schedule_depth=0,
+    )
+    spec = recipe.setup().spec
+    assert spec.memory_plan.num_lcm_blocks == expected_parents
+    assert spec.memory_plan.group(FULL_ATTENTION).independent
+    assert spec.storage_plan.device_history_bytes == 0
+    assert spec.token_capacity == expected_parents * 64
+
+    # Ensure CacheArena construction on device="cpu" works even on CUDA builds
+    # and respects CacheRuntimeContract token_capacity bounds.
+    zeros = torch.zeros
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(
+        torch,
+        "zeros",
+        lambda *size, pin_memory=False, **kwargs: zeros(*size, **kwargs),
+    )
+    monkeypatch.setattr(torch.Tensor, "is_pinned", lambda self: True)
+    monkeypatch.setattr(torch.cuda, "Stream", lambda **kwargs: object())
+    monkeypatch.setattr(torch.cuda, "Event", object)
+    monkeypatch.setattr(offload_mod, "reset_lru", lambda *args, **kwargs: None)
+    arena = create_cache_arena(spec, device="cpu", enable_memory_saver=False)
+    assert arena.runtime_contract.token_capacity == expected_parents * 64
 
 
 @pytest.mark.parametrize(
@@ -513,20 +590,20 @@ def test_qwen_recipe_preserves_backend_kernel_page_size() -> None:
     # Non-replay stages conv+ssm for 8 verify rows: 8 * (8 + 8). Replay: 64
     # conv staging bytes plus the captured payload (6 rows of 7 bf16
     # channels) and the fp32 A_log/dt_bias pairs -- 64 + 84 + 16.
-    # A replayed draft tree (topk 2) adds one 8-byte ssm state per draft position: 2 * 3 * 8,
-    # except at the chunked sizes (8 to 16 nodes, or to 32 on gfx950), which keep none.
+    # A replayed draft tree (topk 2) that verifies step by step adds one 8-byte
+    # ssm state per draft position (2 * 3 * 8 at 3 nodes), added below.
     (
         (False, True, 1, 3, 128),
         (True, False, 1, 3, 128),
         (True, True, 1, 3, 164),
         (False, True, 2, 3, 128),
-        (True, True, 2, 3, 212),
-        (True, True, 2, 7, 452),
+        (True, True, 2, 3, 164),
+        (True, True, 2, 7, 340),
         (True, True, 2, 8, 384),
         (True, True, 2, 16, 736),
-        (True, True, 2, 17, 1052 if GDN_TREE_VERIFY_CHUNKED_MAX_NODES < 17 else 780),
+        (True, True, 2, 17, 780),
         *(
-            ((True, True, 2, 32, 1440), (True, True, 2, 33, 2012))
+            ((True, True, 2, 32, 1440), (True, True, 2, 33, 1484))
             if GDN_TREE_VERIFY_CHUNKED_MAX_NODES == 32
             else ()
         ),
@@ -540,6 +617,53 @@ def test_qwen_recipe_sizes_verify_workspace_for_replay_ssm(
     draft_tokens: int,
     expected_workspace_bytes: int,
 ) -> None:
+    setup, attn_config = _qwen_replay_verify_setup(
+        monkeypatch, replay_enabled, replay_supported, topk, draft_tokens, "float32"
+    )
+    if (
+        topk > 1
+        and replay_enabled
+        and replay_supported
+        and gdn_tree_verify_needs_node_states(
+            draft_tokens, state_dtype=torch.float32, q_dtype=attn_config.dtype
+        )
+    ):
+        expected_workspace_bytes += 2 * draft_tokens * 8
+    assert setup.fixed_workspace_bytes == expected_workspace_bytes
+    linear_attn = attn_config.component(LinearAttnConfig)
+    assert linear_attn is not None
+    assert linear_attn.replay_ssm is (replay_enabled and replay_supported)
+    assert linear_attn.draft_tree is (topk > 1)
+
+
+@pytest.mark.parametrize(
+    ("mamba_ssm_dtype", "expected_workspace_bytes"),
+    # With gfx950's bounds, a 4-node tree verifies step by step over an fp32
+    # state, adding one 8-byte state per node (208 + 2 * 4 * 8), and chunked
+    # over a bf16 state with bf16 q/k, adding none.
+    (("float32", 272), ("bfloat16", 208)),
+)
+def test_qwen_recipe_sizes_tree_node_states_by_ssm_dtype(
+    monkeypatch, mamba_ssm_dtype: str, expected_workspace_bytes: int
+) -> None:
+    import tokenspeed_kernel.ops.attention.gdn as gdn
+
+    monkeypatch.setattr(gdn, "GDN_TREE_VERIFY_CHUNKED_MIN_NODES", 6)
+    monkeypatch.setattr(gdn, "GDN_TREE_VERIFY_CHUNKED_MIN_NODES_BF16", 3)
+    monkeypatch.setattr(gdn, "GDN_TREE_VERIFY_CHUNKED_MAX_NODES", 32)
+    setup, _ = _qwen_replay_verify_setup(monkeypatch, True, True, 2, 4, mamba_ssm_dtype)
+    assert setup.fixed_workspace_bytes == expected_workspace_bytes
+
+
+def _qwen_replay_verify_setup(
+    monkeypatch,
+    replay_enabled: bool,
+    replay_supported: bool,
+    topk: int,
+    draft_tokens: int,
+    mamba_ssm_dtype: str,
+):
+    """Qwen GDN cache setup of a tiny target and MTP draft for verify workspace sizing."""
     from math import ceil
 
     from tokenspeed.runtime.utils.server_args import ServerArgs
@@ -588,7 +712,7 @@ def test_qwen_recipe_sizes_verify_workspace_for_replay_ssm(
         ),
         enable_replay_ssm=replay_enabled,
         enable_deferred_gdn_state=False,
-        mamba_ssm_dtype="float32",
+        mamba_ssm_dtype=mamba_ssm_dtype,
     )
 
     setup = prepare_cache_setup(
@@ -603,12 +727,7 @@ def test_qwen_recipe_sizes_verify_workspace_for_replay_ssm(
         decode_input_tokens=1,
         overlap_schedule_depth=0,
     )
-
-    assert setup.fixed_workspace_bytes == expected_workspace_bytes
-    linear_attn = attn_config.component(LinearAttnConfig)
-    assert linear_attn is not None
-    assert linear_attn.replay_ssm is (replay_enabled and replay_supported)
-    assert linear_attn.draft_tree is (topk > 1)
+    return setup, attn_config
 
 
 @pytest.mark.parametrize("speculative,width", [(False, 1), (True, 1), (True, 3)])

@@ -188,6 +188,13 @@ impl Destination {
     }
 }
 
+/// The final Prefill chunk's decode inputs, shared by both transfer modes.
+struct PrefillBootstrap {
+    token: i64,
+    spec_candidate_ids: Option<Vec<i32>>,
+    draft_bootstrap: Option<Bytes>,
+}
+
 /// Work for a transfer worker.
 enum Chunk {
     /// A room's whole KV is written: send it.
@@ -196,8 +203,7 @@ enum Chunk {
         /// This rank's manifest of the request's blocks; `None` when every
         /// destination is a dummy.
         source: Option<Arc<Manifest>>,
-        bootstrap_token: i64,
-        spec_candidate_ids: Option<Vec<i32>>,
+        bootstrap: PrefillBootstrap,
     },
     /// Layerwise: one prefill chunk's KV, sent an interval at a time as the
     /// forward writes it; the last chunk then reports the room done, once
@@ -305,7 +311,7 @@ struct State {
     /// Rooms whose KV streams layerwise.
     layerwise_rooms: HashSet<u64>,
     /// Layerwise rooms' bootstrap payloads, from their remote decode.
-    prefill_metadata: HashMap<u64, (i64, Option<Vec<i32>>)>,
+    prefill_metadata: HashMap<u64, PrefillBootstrap>,
     /// Deferred decode allocation: the Decode sessions that announced
     /// each room. Together they are the request's destination.
     announced: HashMap<u64, BTreeSet<String>>,
@@ -372,7 +378,8 @@ impl State {
     }
 
     fn ended(&self, room: u64) -> bool {
-        self.cancelled.contains_key(&room)
+        self.shutting_down
+            || self.cancelled.contains_key(&room)
             || matches!(self.rooms.get(room), None | Some(TransferPoll::Failed))
     }
 
@@ -1083,14 +1090,8 @@ impl Shared {
             Chunk::Full {
                 room,
                 source,
-                bootstrap_token,
-                spec_candidate_ids,
-            } => self.transfer_full(
-                *room,
-                source.as_deref(),
-                *bootstrap_token,
-                spec_candidate_ids,
-            ),
+                bootstrap,
+            } => self.transfer_full(*room, source.as_deref(), bootstrap),
             Chunk::Layerwise {
                 room,
                 selection,
@@ -1194,31 +1195,64 @@ impl Shared {
         Ok(())
     }
 
+    /// Write each destination's copies at once. A prefill rank with fewer
+    /// attention TP ranks than its decode node (a TP1 rank of an
+    /// attention-DP prefill node writing a TP4 decode node) writes the same
+    /// blocks to every decode rank, and one destination's write need not
+    /// wait for another's. Returns the first destination's error, once every
+    /// write returned: no write still reads the source pages then.
+    fn write_destinations(
+        &self,
+        room: u64,
+        prepared: &[(Registration, Vec<Copy>)],
+    ) -> Result<(), String> {
+        thread::scope(|scope| {
+            let writes: Vec<_> = prepared
+                .iter()
+                .map(|(registration, copies)| {
+                    scope.spawn(move || self.write_copies(room, registration, copies))
+                })
+                .collect();
+            writes
+                .into_iter()
+                .map(|write| {
+                    write
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                })
+                .collect::<Result<Vec<()>, String>>()
+                .map(|_| ())
+        })
+    }
+
     /// Tell every destination the room's KV arrived, with its bootstrap
     /// payload, and mark it done.
     fn report_success(
         &self,
         room: u64,
         registrations: &[Registration],
-        bootstrap_token: i64,
-        spec_candidate_ids: &Option<Vec<i32>>,
+        bootstrap: &PrefillBootstrap,
     ) {
         let mut state = self.state();
         if state.ended(room) {
             return;
         }
-        // Publish to the local outbound queues under the same lock as
-        // cancellation. The socket workers perform network I/O separately.
         let message = StatusMessage {
             room,
             status: TransferPoll::Success,
             prefill_rank: self.status_rank,
-            bootstrap_token,
-            spec_candidate_ids: spec_candidate_ids.clone(),
+            bootstrap_token: bootstrap.token,
+            draft_bootstrap: bootstrap
+                .spec_candidate_ids
+                .as_ref()
+                .and(bootstrap.draft_bootstrap.clone()),
+            spec_candidate_ids: bootstrap.spec_candidate_ids.clone(),
             cached_tokens: state.cached_tokens.get(&room).copied().unwrap_or(0),
             bootstrap_logprob: state.bootstrap_logprobs.get(&room).copied(),
             bootstrap_topk_row: state.bootstrap_topk_rows.get(&room).cloned(),
         };
+        // Publish to the local outbound queues under the same lock as
+        // cancellation. The socket workers perform network I/O separately.
         for registration in registrations {
             self.notify((registration.endpoint.clone(), registration.port), &message);
         }
@@ -1230,7 +1264,7 @@ impl Shared {
     fn wait_for_step(&self, address: usize, target: u64, room: u64) -> Result<(), String> {
         loop {
             let state = self.state();
-            if state.ended(room) || state.shutting_down {
+            if state.ended(room) {
                 return Err(format!(
                     "Cache-transfer layerwise wait aborted for room {room}"
                 ));
@@ -1304,7 +1338,7 @@ impl Shared {
             return Ok(());
         }
         // The final chunk's bootstrap payload comes with the remote decode.
-        let (bootstrap_token, spec_candidate_ids) = loop {
+        let bootstrap = loop {
             let mut state = self.state();
             if state.ended(room) {
                 return Ok(());
@@ -1312,15 +1346,12 @@ impl Shared {
             if let Some(metadata) = state.prefill_metadata.remove(&room) {
                 break metadata;
             }
-            if state.shutting_down {
-                return Ok(());
-            }
             let (_state, _) = self
                 .metadata_ready
                 .wait_timeout(state, Duration::from_millis(100))
                 .expect("the PD state lock is poisoned");
         };
-        self.report_success(room, &registrations, bootstrap_token, &spec_candidate_ids);
+        self.report_success(room, &registrations, &bootstrap);
         Ok(())
     }
 
@@ -1329,8 +1360,7 @@ impl Shared {
         &self,
         room: u64,
         source: Option<&Manifest>,
-        bootstrap_token: i64,
-        spec_candidate_ids: &Option<Vec<i32>>,
+        bootstrap: &PrefillBootstrap,
     ) -> Result<(), String> {
         let destinations = self
             .state()
@@ -1363,14 +1393,12 @@ impl Shared {
                 .unwrap_or_default();
             prepared.push((registration, copies));
         }
-        for (registration, copies) in &prepared {
-            self.write_copies(room, registration, copies)?;
-        }
+        self.write_destinations(room, &prepared)?;
         let registrations: Vec<Registration> = prepared
             .into_iter()
             .map(|(registration, _)| registration)
             .collect();
-        self.report_success(room, &registrations, bootstrap_token, spec_candidate_ids);
+        self.report_success(room, &registrations, bootstrap);
         Ok(())
     }
 
@@ -1721,6 +1749,7 @@ struct Sender {
     local: TransferPoll,
     concluded: Option<TransferPoll>,
     draining: Option<Draining>,
+    draft_bootstrap: Option<Bytes>,
 }
 
 /// A Prefill rank's PD transfer peer.
@@ -1982,6 +2011,7 @@ impl TransferPeer for PrefillPeer {
                 local: TransferPoll::Bootstrapping,
                 concluded: None,
                 draining: None,
+                draft_bootstrap: None,
             },
         );
         self.order.push(rid.to_owned());
@@ -2233,7 +2263,11 @@ impl TransferPeer for PrefillPeer {
 
     fn send_remote_decode(&mut self, rows: BatchRows) -> Result<(), PdError> {
         for (index, rid) in rows.request_ids.iter().enumerate() {
-            let (room, bootstrap_token, spec_candidate_ids, source) = {
+            let Some(sender) = self.senders.get_mut(rid) else {
+                continue;
+            };
+            let draft_bootstrap = sender.draft_bootstrap.take();
+            let (room, bootstrap, source) = {
                 let mut state = self.shared.state();
                 let Some(room) = state.rooms_by_rid.get(rid).copied() else {
                     continue;
@@ -2246,12 +2280,16 @@ impl TransferPeer for PrefillPeer {
                         "Cache-transfer bootstrap token is unavailable".to_owned(),
                     ));
                 }
-                let bootstrap_token = i64::from(token);
                 let spec_candidate_ids = rows
                     .spec_candidate_ids
                     .get(index)
                     .filter(|ids| !ids.is_empty())
                     .cloned();
+                let bootstrap = PrefillBootstrap {
+                    token: i64::from(token),
+                    spec_candidate_ids,
+                    draft_bootstrap,
+                };
                 if self.shared.metrics.is_some() {
                     state
                         .handoff_started
@@ -2269,9 +2307,7 @@ impl TransferPeer for PrefillPeer {
                 if state.layerwise_rooms.contains(&room) {
                     // Its KV already streams: only its final report waits on this.
                     if !state.ended(room) {
-                        state
-                            .prefill_metadata
-                            .insert(room, (bootstrap_token, spec_candidate_ids));
+                        state.prefill_metadata.insert(room, bootstrap);
                         drop(state);
                         self.shared.metadata_ready.notify_all();
                         tracing::debug!(
@@ -2306,7 +2342,7 @@ impl TransferPeer for PrefillPeer {
                     }
                     None => None,
                 };
-                (room, bootstrap_token, spec_candidate_ids, source)
+                (room, bootstrap, source)
             };
             tracing::debug!(
                 rid,
@@ -2322,8 +2358,7 @@ impl TransferPeer for PrefillPeer {
                 Chunk::Full {
                     room,
                     source,
-                    bootstrap_token,
-                    spec_candidate_ids,
+                    bootstrap,
                 },
             );
         }
@@ -2350,6 +2385,16 @@ impl TransferPeer for PrefillPeer {
         }
         if let Some(row) = bootstrap_topk_row {
             state.bootstrap_topk_rows.insert(sender.room, row.to_vec());
+        }
+    }
+
+    fn record_draft_bootstrap(&mut self, rid: &str, payload: Bytes) {
+        let Some(sender) = self.senders.get_mut(rid) else {
+            return;
+        };
+        let state = self.shared.state();
+        if !state.ended(sender.room) {
+            sender.draft_bootstrap = Some(payload);
         }
     }
 }

@@ -123,6 +123,28 @@ fn tokens(chunks: &[OutputChunk]) -> Vec<i32> {
 }
 
 #[tokio::test]
+async fn measured_add_counts_the_actual_frames_and_skips_unsubmitted_requests() {
+    let (client, mut engines) = connect_silent(1).await;
+    let mut req = request("measured", None);
+    req.input_ids = Some(vec![10; 4096]);
+    let expected = EngineRequest::Add(Box::new(req.clone())).to_frames();
+    let mut observed = None;
+    let stream = client
+        .generate_observed(req.clone(), |stats| observed = Some(stats))
+        .await
+        .unwrap();
+    let stats = observed.unwrap();
+    assert_eq!(stats.outcome, ts_client::AddOutcome::Sent);
+    assert_eq!(stats.bytes, expected.iter().map(|b| b.len()).sum::<usize>());
+    assert!(matches!(engines[0].next_received().await, EngineRequest::Add(sent) if *sent == req));
+    let duplicate = client
+        .generate_observed(req, |_| panic!("duplicate did not send"))
+        .await;
+    assert!(matches!(duplicate, Err(Error::DuplicateRequestId(_))));
+    drop(stream);
+}
+
+#[tokio::test]
 async fn malformed_output_closes_controls_streams_and_late_subscribers() {
     // A truncated, otherwise valid control reply and an invalid msgpack tag.
     let mut truncated = ts_wire::EngineOutput::Control(Box::new(ControlOutput::FlushCache(
@@ -737,7 +759,8 @@ async fn dropping_send_futures_preserves_their_respective_owners() {
         input_ids: Some(vec![i32::MAX; 1_000_000]),
         ..request("interrupted", None)
     };
-    let mut submission = Box::pin(client.generate(large));
+    let mut observed = None;
+    let mut submission = Box::pin(client.generate_observed(large, |stats| observed = Some(stats)));
     assert!(poll_fn(|cx| Poll::Ready(submission.as_mut().poll(cx)))
         .await
         .is_pending());
@@ -749,6 +772,7 @@ async fn dropping_send_futures_preserves_their_respective_owners() {
     drop(cancel);
     assert_eq!(client.in_flight(), [2, 0]);
     drop(submission);
+    assert_eq!(observed.unwrap().outcome, ts_client::AddOutcome::Cancelled);
     assert_eq!(client.in_flight(), [1, 0]);
     engines[0].pause_input(false).await;
 
@@ -925,7 +949,13 @@ async fn send_failure_retains_cancel_ownership_and_cleans_failed_submissions() {
                 data_parallel_rank: Some(0),
                 ..request(&format!("probe-{i}"), None)
             };
-            if client.generate(probe).await.is_err() {
+            let mut stats = None;
+            if client
+                .generate_observed(probe, |sample| stats = Some(sample))
+                .await
+                .is_err()
+            {
+                assert_eq!(stats.unwrap().outcome, ts_client::AddOutcome::Failed);
                 break;
             }
             tokio::task::yield_now().await;

@@ -440,11 +440,17 @@ def _muse_owned_qkvg_worker(rank, world_size, device):
                 torch.cuda._sleep(20000)
             owned_heads = state.all_to_all_heads_to_owners(heads, full.shape[0])
         else:
-            normalized = state.all_gather_owned_rows(local, full.shape[0], True)
+            normalized = state.all_gather_owned_rows(
+                local, full.shape[0], True, exit_wait=True
+            )
             output, _ = projection(normalized)
         # O's next producer can overwrite every old QKVG source address.
-        reduced = state.reduce_scatter_owned_rows(poison, payload="bf16")
-        gathered = state.all_gather_owned_rows(reduced, full.shape[0], True)
+        reduced = state.reduce_scatter_owned_rows(
+            poison, payload="bf16", exit_wait=True
+        )
+        gathered = state.all_gather_owned_rows(
+            reduced, full.shape[0], True, exit_wait=True
+        )
         return output, gathered, previous, fused, reference, owned_heads, local_gate
 
     def sequence():
@@ -595,7 +601,9 @@ def _muse_owned_qkvg_worker(rank, world_size, device):
         heads = heads.bfloat16()
         partial = state.all_reduce.acquire_outputs(((rows, 8192),))[0]
         torch.mm(heads, attention.o_proj.weight.T, out=partial)
-        expected = state.reduce_scatter_owned_rows(partial, payload="bf16").clone()
+        expected = state.reduce_scatter_owned_rows(
+            partial, payload="bf16", exit_wait=True
+        ).clone()
         actual, _, _ = attention._project_owned_heads(heads, None, rows)
         valid = max(0, min(actual.shape[0], rows - rank * actual.shape[0]))
         torch.testing.assert_close(
@@ -747,6 +755,7 @@ def _muse_tp_routes_worker(rank, world_size, device):
                 weights,
                 owned_rows=owned,
                 payload="bf16",
+                exit_wait=True,
             )
 
         if scattered:
@@ -776,12 +785,14 @@ def _muse_tp_routes_worker(rank, world_size, device):
             before = routes.clone()
             rotated = ((indices + 1) % indices.numel()).int()
             with pytest.raises(ValueError, match="must not overlap"):
-                state.reduce_scatter_owned_routes(routes, rotated, tokens)
+                state.reduce_scatter_owned_routes(
+                    routes, rotated, tokens, exit_wait=True
+                )
             shifted = state.owned_route_input.flatten()[
                 width : width + routes.numel()
             ].view_as(routes)
             with pytest.raises(ValueError, match="must not overlap"):
-                state.reduce_scatter_owned_routes(shifted, None, tokens)
+                state.reduce_scatter_owned_routes(shifted, None, tokens, exit_wait=True)
             torch.testing.assert_close(routes, before, rtol=0, atol=0)
         if tokens <= 128 or owned:
             if owned:
@@ -800,7 +811,9 @@ def _muse_tp_routes_worker(rank, world_size, device):
                 if owned:
                     # A second reduction overwrites borrowed raw-route storage;
                     # the normalization result must retain its own contents.
-                    state.reduce_scatter_owned_routes(routes, mapping, tokens)
+                    state.reduce_scatter_owned_routes(
+                        routes, mapping, tokens, exit_wait=True
+                    )
                 torch.testing.assert_close(
                     captured, reference(step), rtol=0, atol=2**-8
                 )
@@ -935,14 +948,64 @@ def _muse_tp_owned_forward_worker(
             local = torch.zeros(local_rows, 8192, device=device)
             local[:valid].copy_(full[first : first + valid])
             expected_rows, _ = moe(
-                full, full.float(), rows, rows, None, project=True, payload="bf16"
+                full,
+                full.float(),
+                rows,
+                rows,
+                None,
+                project=True,
+                payload="bf16",
+                exit_wait=True,
             )
             expected_rows = expected_rows.clone()
             expected = expected_rows[first : first + valid]
+            # Owned decode layers skip the exit waits: the MoE-input gather's
+            # and the route reduce-scatter's (or, with down_columns, the MoE
+            # input gather's ahead of the waiting column-split exchange).
+            assert state.can_skip_owned_exit_waits(rows)
+            exit_free, _ = moe(
+                local,
+                local.float(),
+                rows,
+                rows,
+                rows,
+                project=True,
+                payload="bf16",
+                exit_wait=False,
+            )
+            exit_free = exit_free.clone()
+            # The waiting run's first collective also closes whatever source
+            # the exit-free run left open.
             actual, _ = moe(
-                local, local.float(), rows, rows, rows, project=True, payload="bf16"
+                local,
+                local.float(),
+                rows,
+                rows,
+                rows,
+                project=True,
+                payload="bf16",
+                exit_wait=True,
             )
             actual = actual.clone()
+            repeat, _ = moe(
+                local,
+                local.float(),
+                rows,
+                rows,
+                rows,
+                project=True,
+                payload="bf16",
+                exit_wait=True,
+            )
+            if torch.equal(repeat.view(torch.int16), actual.view(torch.int16)):
+                # Only waits differ, so a run that repeats its bits keeps them.
+                assert torch.equal(
+                    exit_free.view(torch.int16), actual.view(torch.int16)
+                )
+            else:
+                # Experts that do not repeat their bits: within a repeat's spread.
+                spread = (repeat.float() - actual.float()).abs().max().item()
+                torch.testing.assert_close(exit_free, actual, atol=2 * spread, rtol=0)
             # Post projection borrows the generic producer; retain it before reuse.
             state.all_reduce.producer.data.fill_(torch.nan)
             torch.testing.assert_close(actual[:valid], expected, atol=2**-7, rtol=2**-7)
@@ -959,7 +1022,14 @@ def _muse_tp_owned_forward_worker(
                         moe._route_and_quantize_inputs(rows_in, router_in) is not None
                     )
                     decode, _ = moe(
-                        rows_in, router_in, small, small, None, True, payload="bf16"
+                        rows_in,
+                        router_in,
+                        small,
+                        small,
+                        None,
+                        True,
+                        payload="bf16",
+                        exit_wait=True,
                     )
                     torch.testing.assert_close(
                         decode, expected_rows[:small], atol=2**-7, rtol=2**-7
@@ -994,6 +1064,23 @@ def _muse_owned_rows_default_cap_worker(rank, world_size, device):
         == (8192 * 8192 + world_size - 1) // world_size
     )
     assert state.can_use_owned_rows(8192) and not state.can_use_owned_rows(8193)
+    # Owned rows skip their exit waits only in decode (and verify) forwards
+    # below the QKVG all-to-all's rows, where the attention source stays below
+    # the producer midpoint: up to 4096 rows here.
+    from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+    from tokenspeed.runtime.models.muse_spark import (
+        MUSE_OWNED_QKVG_MIN_TOKENS,
+        _owned_exit_wait,
+    )
+
+    assert state.can_skip_owned_exit_waits(4096)
+    assert not state.can_skip_owned_exit_waits(4097)
+    for mode in ForwardMode:
+        for rows in (192, 193, MUSE_OWNED_QKVG_MIN_TOKENS - 1):
+            assert _owned_exit_wait(rows, state, mode) == (
+                mode != ForwardMode.DECODE
+            ), (mode, rows)
+        assert _owned_exit_wait(MUSE_OWNED_QKVG_MIN_TOKENS, state, mode), mode
     torch.cuda.synchronize()
     dist.barrier()
 
@@ -1127,9 +1214,11 @@ def _muse_owned_far_rows_worker(rank, world_size, device):
         del contributions
         torch.cuda.synchronize()
         dist.barrier()
-        reduced = state.reduce_scatter_owned_rows(branch, payload="bf16")
+        reduced = state.reduce_scatter_owned_rows(
+            branch, payload="bf16", exit_wait=True
+        )
         reduced_copy = reduced.clone()
-        gathered = state.all_gather_owned_rows(reduced, rows, True)
+        gathered = state.all_gather_owned_rows(reduced, rows, True, exit_wait=True)
         tap = state.all_gather_owned_stream_bf16(
             stream[first : first + local_rows].contiguous(), rows
         )
@@ -1193,7 +1282,9 @@ def _muse_owned_far_rows_worker(rank, world_size, device):
         branch.copy_(own_contribution)
         torch.cuda.synchronize()
         dist.barrier()
-        reduced8 = state.reduce_scatter_owned_rows(branch, payload="int8-block16")
+        reduced8 = state.reduce_scatter_owned_rows(
+            branch, payload="int8-block16", exit_wait=True
+        )
         expected8 = torch.zeros_like(reduced8)
         expected8[:valid] = int8_rows[first : first + valid]
         torch.testing.assert_close(bits(reduced8), bits(expected8), atol=0, rtol=0)
@@ -1228,7 +1319,7 @@ def _muse_owned_far_rows_worker(rank, world_size, device):
         ) % 256
         weights = ids.float() / 256
         packet, all_ids, all_weights = state.gather_owned_moe_inputs(
-            moe_rows, ids, weights, rows, valid
+            moe_rows, ids, weights, rows, valid, exit_wait=True
         )
         torch.testing.assert_close(
             bits(packet), bits(hidden[:, :4096].contiguous()), atol=0, rtol=0
@@ -1354,7 +1445,9 @@ def _muse_owned_routed_wt_worker(rank, world_size, device):
                 output,
                 None,
             )
-        return state.reduce_scatter_owned_rows(output, payload=payload).clone()
+        return state.reduce_scatter_owned_rows(
+            output, payload=payload, exit_wait=True
+        ).clone()
 
     def run(case):
         rows = case["rows"]
@@ -1363,11 +1456,11 @@ def _muse_owned_routed_wt_worker(rank, world_size, device):
         )
         producer = state.all_reduce.acquire_outputs(((rows, 8192),))[0]
         producer.copy_(case["attention"])
-        state.reduce_scatter_owned_rows(producer, payload="bf16")
+        state.reduce_scatter_owned_rows(producer, payload="bf16", exit_wait=True)
         local_rows = (rows + world_size - 1) // world_size
         valid = max(0, min(local_rows, rows - rank * local_rows))
         packet, _, _ = state.gather_owned_moe_inputs(
-            case["packet"], case["ids"], case["scores"], rows, valid
+            case["packet"], case["ids"], case["scores"], rows, valid, exit_wait=True
         )
         if rank == rows % world_size:
             torch.cuda._sleep(20000)
@@ -1378,11 +1471,12 @@ def _muse_owned_routed_wt_worker(rank, world_size, device):
             case["weights"],
             owned_rows=True,
             payload="bf16",
+            exit_wait=True,
         ).clone()
         upper = state.acquire_owned_post_expert_output(rows, 8192)
         upper[:, :4096].copy_(actual)
         upper[:, 4096:].copy_(actual * 2)
-        full = state.all_gather_owned_rows(upper, rows, False)
+        full = state.all_gather_owned_rows(upper, rows, False, exit_wait=True)
         return expected, actual, packet, full
 
     cases = [inputs(rows) for rows in (192, 193, 8191)]
@@ -1448,7 +1542,13 @@ def _muse_owned_routed_wt_worker(rank, world_size, device):
     dense = cases[1]["original"].view(193, 8, 4096)
     expected = reference(dense, None, 193, cases[1]["weights"], "bf16")
     actual = moe._reduce_expert_routes(
-        dense, None, 193, cases[1]["weights"], owned_rows=True, payload="bf16"
+        dense,
+        None,
+        193,
+        cases[1]["weights"],
+        owned_rows=True,
+        payload="bf16",
+        exit_wait=True,
     )
     torch.testing.assert_close(
         actual.view(torch.int16), expected.view(torch.int16), rtol=0, atol=0
@@ -1472,6 +1572,7 @@ def _muse_owned_routed_wt_worker(rank, world_size, device):
                 case["weights"],
                 owned_rows=True,
                 payload="int8-block16",
+                exit_wait=True,
             )
             torch.testing.assert_close(
                 actual.view(torch.int16),
@@ -1569,7 +1670,7 @@ def _muse_ordinary_all_reduce_worker(rank, world_size, device):
     # A reduce-scatter result lives in pull scratch; reducing it in place
     # through the pull would overwrite it, so the policy declines it.
     full, _ = operands(192)
-    owned = state.reduce_scatter_owned_rows(full, payload="bf16")
+    owned = state.reduce_scatter_owned_rows(full, payload="bf16", exit_wait=True)
     # Refill the view with small integers so the reduction stays exact.
     values, expected = operands(owned.shape[0])
     owned.copy_(values)
@@ -1756,6 +1857,38 @@ def _muse_boundary_warmup_worker(rank, world_size, device):
                 reference,
                 atol=1e-5 if got.dtype == torch.float32 else 0.015625,
                 rtol=2e-5 if got.dtype == torch.float32 else 0.008,
+            )
+    # Exit-free decode layers write their next input into the row gather's
+    # source, a boundary variant no warm forward reaches; preparation compiles
+    # it from each layer's norms, so owned decode rows compile nothing.
+    from tokenspeed_kernel.ops.residual import post_norm_residual_pre_norm_bf16
+    from tokenspeed_kernel.ops.residual._triton.gated_boundary import (
+        _post_norm_residual_pre_norm_kernel,
+    )
+    from tokenspeed_kernel.platform import pdl_enabled
+
+    from tokenspeed.runtime.models.muse_spark import _warm_exit_free_boundaries
+
+    # The served post-feedforward norm carries a gain, as the pre-norm does.
+    _warm_exit_free_boundaries([(pre_norm, pre_norm)], 8192, device)
+    with assert_no_triton_compile(_post_norm_residual_pre_norm_kernel):
+        for rows in (192, 193, 320):
+            local_rows = (rows + world_size - 1) // world_size
+            post_norm_residual_pre_norm_bf16(
+                torch.randn(local_rows, 8192, device=device),
+                state.acquire_owned_post_expert_output(rows, 8192),
+                pre_norm.weight,
+                pre_norm.eps,
+                pre_norm.weight_offset,
+                alpha,
+                beta,
+                pre_norm.weight,
+                pre_norm.eps,
+                pre_norm.weight_offset,
+                pdl_enabled(),
+                None,
+                1,
+                pre_bf16_out=state.acquire_owned_gather_source(rows),
             )
     torch.cuda.synchronize()
     dist.barrier()

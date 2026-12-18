@@ -32,10 +32,11 @@ from tokenspeed_kernel_amd.ops.gfx950.attention._common import (
     _LN2,
     InputStrides,
     _mfma_unscaled_fp8,
+    async_copy_layout,
     attention_layouts,
+    kv_shared_layout,
     max,
     maximum,
-    padded_shared_layout,
 )
 
 cdna4 = gl.amd.cdna4
@@ -75,7 +76,8 @@ class AttentionConfig:
     k_pe_layout: gl.constexpr
     p_layout: gl.constexpr
     v_layout: gl.constexpr
-    load_layout: gl.constexpr
+    k_load_layout: gl.constexpr
+    v_load_layout: gl.constexpr
     load_pe_layout: gl.constexpr
     store_layout: gl.constexpr
     k_smem_layout: gl.constexpr
@@ -115,10 +117,10 @@ class AttentionConfig:
             k_layout,
             p_layout,
             v_layout,
-            load_layout,
+            _,
             store_layout,
-            k_smem_layout,
-            v_smem_layout,
+            _,
+            _,
         ) = attention_layouts(
             HEAD_DIM,
             BLOCK_N,
@@ -132,20 +134,21 @@ class AttentionConfig:
             # Keep each MFMA wave's 32 rows during output narrowing. Only the
             # lane-32 partner exchanges columns to form eight-element stores.
             store_layout = gl.BlockedLayout([1, 8], [32, 2], [NUM_WARPS, 1], [0, 1])
-        # RoPE uses the same 128-bit load width as the content path.
+        # K, RoPE K and V copies follow their tiles' permuted row order with
+        # 128-bit loads. The RoPE K dot operand reuses the NoPE k_layout.
         load_vec = 16 if IS_FP8 else 8
-        load_pe_threads = ROPE_DIM // load_vec
-        load_pe_layout = gl.BlockedLayout(
-            [1, load_vec],
-            [64 // load_pe_threads, load_pe_threads],
-            [NUM_WARPS, 1],
-            [1, 0],
+        k_smem_layout = kv_shared_layout(
+            k_layout, BLOCK_N, HEAD_DIM, KV_DTYPE, is_key=True
         )
-        # RoPE K smem padding, derived from the built-in like the content K/V.
-        # The RoPE K dot operand reuses the NoPE k_layout, so pass it here too.
-        k_pe_smem_layout = padded_shared_layout(
-            k_layout, [BLOCK_N, ROPE_DIM], KV_DTYPE, is_k_contig=True
+        k_load_layout = async_copy_layout(k_smem_layout, load_vec, NUM_WARPS)
+        k_pe_smem_layout = kv_shared_layout(
+            k_layout, BLOCK_N, ROPE_DIM, KV_DTYPE, is_key=True
         )
+        load_pe_layout = async_copy_layout(k_pe_smem_layout, load_vec, NUM_WARPS)
+        v_smem_layout = kv_shared_layout(
+            v_layout, BLOCK_N, HEAD_DIM, KV_DTYPE, is_key=False
+        )
+        v_load_layout = async_copy_layout(v_smem_layout, load_vec, NUM_WARPS)
 
         self.N_HEADS = gl.constexpr(N_HEADS)
         self.N_KV_HEADS = gl.constexpr(N_KV_HEADS)
@@ -173,7 +176,8 @@ class AttentionConfig:
         self.k_pe_layout = gl.constexpr(k_layout)
         self.p_layout = gl.constexpr(p_layout)
         self.v_layout = gl.constexpr(v_layout)
-        self.load_layout = gl.constexpr(load_layout)
+        self.k_load_layout = gl.constexpr(k_load_layout)
+        self.v_load_layout = gl.constexpr(v_load_layout)
         self.load_pe_layout = gl.constexpr(load_pe_layout)
         self.store_layout = gl.constexpr(store_layout)
         self.k_smem_layout = gl.constexpr(k_smem_layout)
@@ -268,9 +272,9 @@ class AttentionProgram:
     def make_k_offsets(self, kv_start):
         cfg = self.cfg
         offs_n = kv_start + gl.arange(
-            0, cfg.BLOCK_N, layout=gl.SliceLayout(1, cfg.load_layout)
+            0, cfg.BLOCK_N, layout=gl.SliceLayout(1, cfg.k_load_layout)
         )
-        offs_d = gl.arange(0, cfg.HEAD_DIM, layout=gl.SliceLayout(0, cfg.load_layout))
+        offs_d = gl.arange(0, cfg.HEAD_DIM, layout=gl.SliceLayout(0, cfg.k_load_layout))
         offsets = cfg.k_strides.offsets(
             self.seq_base_kv + offs_n[:, None], self.kv_head, offs_d[None, :]
         )
@@ -294,9 +298,9 @@ class AttentionProgram:
     def make_v_offsets(self, kv_start):
         cfg = self.cfg
         offs_n = kv_start + gl.arange(
-            0, cfg.BLOCK_N, layout=gl.SliceLayout(1, cfg.load_layout)
+            0, cfg.BLOCK_N, layout=gl.SliceLayout(1, cfg.v_load_layout)
         )
-        offs_d = gl.arange(0, cfg.HEAD_DIM, layout=gl.SliceLayout(0, cfg.load_layout))
+        offs_d = gl.arange(0, cfg.HEAD_DIM, layout=gl.SliceLayout(0, cfg.v_load_layout))
         offsets = cfg.v_strides.offsets(
             self.seq_base_kv + offs_n[:, None], self.kv_head, offs_d[None, :]
         )

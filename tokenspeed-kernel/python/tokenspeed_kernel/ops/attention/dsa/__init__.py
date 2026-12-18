@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import math
+import os
 from dataclasses import dataclass
 from functools import cached_property
 from typing import Callable
@@ -32,7 +33,10 @@ from tokenspeed_kernel.ops.attention.dsa._triton.candidate_exchange import (
 from tokenspeed_kernel.ops.attention.dsa._triton.index_candidates import (
     compact_index_pages,
 )
-from tokenspeed_kernel.ops.attention.dsv41.triton import pack_index_queries
+from tokenspeed_kernel.ops.attention.dsa._workspace import (
+    current_dsa_prefill_workspaces,
+    dsa_prefill_workspaces,
+)
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
 from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
 from tokenspeed_kernel.registry import KernelRegistry
@@ -52,6 +56,9 @@ from tokenspeed_kernel.traits import (
 )
 
 AttentionResult = torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]
+
+
+_THROWAWAY_CAPTURE_DIR = os.environ.get("TOKENSPEED_THROWAWAY_TOPK_CAPTURE_DIR")
 
 
 # One UE8M0 scale per 32 consecutive head_dim elements (MXFP8).
@@ -128,7 +135,23 @@ def dsa_quantize_index_query_mxfp4(
     """
     if q.ndim != 3 or q.shape[-1] != 128 or q.dtype != torch.bfloat16:
         raise ValueError("mxfp4 index queries quantize BF16 [tokens, heads, 128]")
-    return pack_index_queries(
+    # Each CuTe load reads 16 adjacent BF16 values.
+    aligned = (
+        q.stride(2) == 1
+        and q.stride(1) % 16 == 0
+        and q.stride(0) % 16 == 0
+        and q.data_ptr() % 32 == 0
+    )
+    kernel = select_kernel(
+        "attention",
+        "dsa_quantize_index_query_mxfp4",
+        _attention_format_signature(x=q),
+        traits={
+            "inputs_aligned": aligned,
+            "weights_dtype": None if query_weights is None else query_weights.dtype,
+        },
+    )
+    return kernel(
         q,
         query_weights=query_weights,
         weights_out=weights_out,
@@ -1979,6 +2002,140 @@ def dsa_select_owned_candidates(
         )
 
 
+def _owned_topm_traits(*, ranks: int, topk: int, sent: int) -> dict:
+    """:func:`dsa_send_owned_topm` and :func:`dsa_select_owned_topm`'s
+    selection traits, which their leaves' ``problem_filter`` checks."""
+    return {"ranks": int(ranks), "topk": int(topk), "sent": int(sent)}
+
+
+def dsa_select_owned_topm_supported(
+    *,
+    ranks: int,
+    topk: int,
+    sent: int,
+    score_dtype: torch.dtype,
+    solution: str | None,
+) -> bool:
+    """Whether :func:`dsa_send_owned_topm` and :func:`dsa_select_owned_topm`
+    serve ``ranks`` ranks' top-``topk`` from each rank's best ``sent`` scores
+    in ``score_dtype``.
+
+    Host values only, so every rank of a KVP group decides alike before any
+    score is gathered. ``solution`` as for the launches.
+    """
+    signature = format_signature(scores=dense_tensor_format(score_dtype))
+    traits = _owned_topm_traits(ranks=ranks, topk=topk, sent=sent)
+    return _selects("dsa_send_owned_topm", signature, traits, solution) and _selects(
+        "dsa_select_owned_topm", signature, traits, solution
+    )
+
+
+def dsa_send_owned_topm(
+    scores: torch.Tensor,
+    *,
+    ranks: int,
+    out: torch.Tensor,
+    solution: str | None,
+) -> torch.Tensor:
+    """Each row's best ``out.shape[1]`` of this rank's candidate scores, the
+    part of them :func:`dsa_select_owned_topm` gathers from every rank.
+
+    Args:
+        scores: FP32 ``[rows, topk]`` this rank's ``dsa_index_candidates``
+            scores (invalid ones ``-inf``), rows contiguous.
+        ranks: Ranks of the KVP group the selection spans.
+        out: FP32 ``[rows, sent]``, rows contiguous: the row's largest live
+            scores in no particular order (at a tie at the cut, as many as
+            fit), ``-inf`` after; NaN and ``-inf`` scores are not live.
+        solution: None selects the best supported kernel; a name forces one.
+
+    Returns:
+        ``out``.
+    """
+    rows, topk = scores.shape
+    kernel = select_kernel(
+        "attention",
+        "dsa_send_owned_topm",
+        _attention_format_signature(scores=scores),
+        traits=_owned_topm_traits(ranks=ranks, topk=topk, sent=out.shape[1]),
+        solution=solution,
+    )
+    with kernel_scope(
+        "attention", "dsa_send_owned_topm", scores.dtype, kernel_name=kernel.name
+    ):
+        return kernel(scores, out=out)
+
+
+def dsa_select_owned_topm(
+    gathered: torch.Tensor,
+    peers: torch.Tensor,
+    positions: torch.Tensor,
+    local_page_table: torch.Tensor,
+    query_requests: torch.Tensor,
+    *,
+    rank: int,
+    topk: int,
+    page_size: int,
+    solution: str | None,
+    out: torch.Tensor,
+    lens_out: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """:func:`dsa_select_owned_candidates`' result, bit for bit, from every
+    rank's best scores (:func:`dsa_send_owned_topm`) instead of all of them.
+
+    A rank whose best scores cannot vouch for the rest of its candidates (it
+    sent as many live ones as fit, all at or above the gathered union's k-th)
+    is read in full from its memory, so the selection stays exact.
+
+    Args:
+        gathered: FP32 ``[ranks, rows, sent]`` every rank's best scores in the
+            all-gather's rank-major layout, rows contiguous; the rank stride
+            may be wider.
+        peers: Int64 ``[ranks]`` device address of every rank's FP32
+            ``[rows, topk]`` candidate scores (rows ``topk`` scores apart),
+            this rank's own included, readable from this rank until the group
+            passes a collective every rank enters after this call.
+        positions: Int32 ``[rows, topk]`` logical positions of this rank's
+            candidates, rows contiguous.
+        local_page_table: Int32 ``[requests, pages]`` local pages of this
+            rank (``-1`` where not owned), rows contiguous.
+        query_requests: Int32 ``[rows]`` request of every row.
+        rank: This rank's index in ``gathered``.
+        topk: Entries selected per row over all ranks.
+        page_size: Tokens per page of ``local_page_table``.
+        solution: None selects the best supported kernel; a name forces one.
+        out: Contiguous int32 ``[rows, topk]`` output.
+        lens_out: Contiguous int32 ``[rows]`` output.
+
+    Returns:
+        ``(out, lens_out)`` as :func:`dsa_select_owned_candidates` returns them.
+    """
+    kernel = select_kernel(
+        "attention",
+        "dsa_select_owned_topm",
+        _attention_format_signature(scores=gathered),
+        traits=_owned_topm_traits(
+            ranks=gathered.shape[0], topk=topk, sent=gathered.shape[2]
+        ),
+        solution=solution,
+    )
+    with kernel_scope(
+        "attention", "dsa_select_owned_topm", gathered.dtype, kernel_name=kernel.name
+    ):
+        return kernel(
+            gathered,
+            peers,
+            positions,
+            local_page_table,
+            query_requests,
+            rank=rank,
+            topk=topk,
+            page_size=page_size,
+            out=out,
+            lens_out=lens_out,
+        )
+
+
 def _decode_candidate_traits(
     *,
     requests: int,
@@ -2308,8 +2465,9 @@ def dsa_prefill_topk(
     kv_workspace_slots must be int64; row_starts and row_ends must be int32.
 
     Returns:
-        Tuple of workspace row ids and valid counts. Returned indices are
-        absolute row ids into kv_workspace_slots; invalid entries are -1.
+        Request-relative positions and valid counts. Position ``p`` in row
+        ``i`` selects ``kv_workspace_slots[row_starts[i] + p]``. Invalid
+        entries are -1.
     """
     if candidate_lens_cpu is not None and (
         candidate_lens_cpu.device.type != "cpu"
@@ -2345,6 +2503,12 @@ def dsa_prefill_topk(
         "page_size": None if page_size is None else int(page_size),
         "topk": int(topk),
     }
+    if solution == "flashinfer_throwaway" and q.shape[0] and slot_order == "selection":
+        # Use the padded key capacity in the selection cache key, so nearby
+        # request lengths reuse the model-specific choice.
+        traits.update(
+            workspace_capacity=1 << max(0, kv_workspace_slots.numel() - 1).bit_length(),
+        )
     if (index_k_fp8 is None) != (index_k_scale is None):
         raise ValueError(
             "index_k_fp8 and index_k_scale must be provided together for "
@@ -2441,6 +2605,18 @@ def dsa_prefill_topk(
     ShapeCapture.get().record(
         "attention", "dsa_prefill_topk", kernel.name, q.dtype, shape_params
     )
+    if _THROWAWAY_CAPTURE_DIR:
+        from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk.diagnostics import (
+            record_prefill_dispatch,
+        )
+
+        record_prefill_dispatch(
+            _THROWAWAY_CAPTURE_DIR,
+            kernel.name,
+            candidate_lens_cpu,
+            len(q),
+            kv_workspace_slots.numel(),
+        )
     with kernel_scope(
         "attention",
         "dsa_prefill_topk",
@@ -2848,10 +3024,18 @@ def dsa_plan(
 
 # Backend registration (side-effect imports)
 # isort: off
+import tokenspeed_kernel.ops.attention.dsv41  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.dsa.cuda  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.dsa.cute_dsl  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.dsa.deep_gemm  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.dsa.flashinfer  # noqa: E402,F401
+from tokenspeed_kernel.ops.attention.dsa.flashinfer_throwaway import (  # noqa: E402
+    PREFILL_THROWAWAY_MAX_KEYS,
+    PREFILL_THROWAWAY_MIN_KEYS,
+    supports_prefill_throwaway,
+    validate_prefill_throwaway_backend,
+    warmup_dsa_prefill_topk,
+)
 import tokenspeed_kernel.ops.attention.dsa.flashinfer_prims  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.dsa.triton  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.dsa.gluon  # noqa: E402,F401
@@ -2862,6 +3046,13 @@ if current_platform().is_npu:
 # isort: on
 
 __all__ = [
+    "PREFILL_THROWAWAY_MAX_KEYS",
+    "PREFILL_THROWAWAY_MIN_KEYS",
+    "current_dsa_prefill_workspaces",
+    "dsa_prefill_workspaces",
+    "observe_dsa_request_recovery",
+    "supports_prefill_throwaway",
+    "validate_prefill_throwaway_backend",
     "CANDIDATE_LENS_CPU_FEATURE",
     "INDEX_CANDIDATE_PAGES_FEATURE",
     "INDEX_CANDIDATE_SCORES_OUT_FEATURE",
@@ -2887,6 +3078,7 @@ __all__ = [
     "dsa_prefill_dcp_records",
     "dsa_prefill_dcp_records_supported",
     "dsa_prefill_topk",
+    "warmup_dsa_prefill_topk",
     "dsa_decode_topk",
     "dsa_plan",
     "dsa_quantize_index_query_mxfp4",
@@ -2894,3 +3086,20 @@ __all__ = [
     "plan_dsa_topk",
     "select_dsa_prefill_topk_for_rows",
 ]
+
+
+def observe_dsa_request_recovery(
+    directory, requests, layer, *, rank, size, group, split
+):
+    """Return a context for recording one layer's per-request recovery counts.
+
+    requests maps packed KV offsets to request IDs. The TP rank, size and
+    group determine how to aggregate split rows before writing to directory.
+    """
+    from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk.diagnostics import (
+        observe_requests,
+    )
+
+    return observe_requests(
+        directory, requests, layer, rank=rank, size=size, group=group, split=split
+    )

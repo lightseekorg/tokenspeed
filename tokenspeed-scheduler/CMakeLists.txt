@@ -66,6 +66,7 @@ add_library(tokenspeed_scheduler_core STATIC
 
     csrc/cache/core/cache_config.cpp
     csrc/cache/coordinator/cache_admission.cpp
+    csrc/cache/coordinator/eviction_watermark.cpp
     csrc/cache/coordinator/session_registry.cpp
     csrc/cache/coordinator/cache_store.cpp
     csrc/cache/coordinator/gds_planner.cpp
@@ -170,6 +171,7 @@ if(TOKENSPEED_SCHEDULER_BUILD_TESTS)
         tests/cpp/test_tail_table.cpp
         tests/cpp/test_boundary_tree.cpp
         tests/cpp/test_block_pool.cpp
+        tests/cpp/test_independent_pool.cpp
         tests/cpp/test_cache_block_ref.cpp
         tests/cpp/test_full_attn_group.cpp
         tests/cpp/test_swa_group.cpp
@@ -332,6 +334,26 @@ if(TOKENSPEED_SCHEDULER_BUILD_TESTS)
     )
 
     target_link_libraries(tokenspeed_scheduler_decode_rounds_benchmark
+        PRIVATE
+            tokenspeed_scheduler_core
+            GTest::gtest
+    )
+
+    add_executable(tokenspeed_scheduler_host_stats_benchmark EXCLUDE_FROM_ALL
+        tests/cpp/benchmark_host_stats.cpp
+    )
+
+    target_link_libraries(tokenspeed_scheduler_host_stats_benchmark
+        PRIVATE
+            tokenspeed_scheduler_core
+            GTest::gtest
+    )
+
+    add_executable(tokenspeed_scheduler_waiting_queue_benchmark EXCLUDE_FROM_ALL
+        tests/cpp/benchmark_waiting_queue.cpp
+    )
+
+    target_link_libraries(tokenspeed_scheduler_waiting_queue_benchmark
         PRIVATE
             tokenspeed_scheduler_core
             GTest::gtest

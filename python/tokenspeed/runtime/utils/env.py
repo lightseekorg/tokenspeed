@@ -25,6 +25,7 @@ from typing import Any
 
 from tokenspeed_kernel.platform import pdl_enabled
 
+from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
 from tokenspeed.runtime.utils.server_args import ServerArgs
 
 global_server_args_dict: dict = {
@@ -61,7 +62,6 @@ global_server_args_dict: dict = {
     "force_deterministic_rsag": ServerArgs.force_deterministic_rsag,
     "batch_invariant_collectives": ServerArgs.batch_invariant_collectives,
     "numerics": ServerArgs.numerics,
-    "enable_draft_forward_batch_invariant": ServerArgs.enable_draft_forward_batch_invariant,
     "prefill_collective_payload": ServerArgs.prefill_collective_payload,
     "owned_attention_output": ServerArgs.owned_attention_output,
     "dense_fp8_small_m": ServerArgs.dense_fp8_small_m,
@@ -78,6 +78,7 @@ global_server_args_dict: dict = {
     "dsa_slot_order": ServerArgs.dsa_slot_order,
     "dsa_index_k_format": ServerArgs.dsa_index_k_format,
     "indexer_logits_dtype": ServerArgs.indexer_logits_dtype,
+    "enable_prefill_throwaway": ServerArgs.enable_prefill_throwaway,
     "tp_batch_invariant": ServerArgs.tp_batch_invariant,
     "head_tp_exchange_max_rows": ServerArgs.head_tp_exchange_max_rows,
     "low_latency_max_num_tokens_per_gpu": ServerArgs.low_latency_max_num_tokens_per_gpu,
@@ -117,6 +118,14 @@ global_server_args_dict: dict = {
 }
 
 
+def dflash_batch_invariant() -> bool:
+    """Limit DFLASH's bitwise forward to its algorithm. DSpark shares the model base."""
+    return (
+        global_server_args_dict["speculative_algorithm"] == "DFLASH"
+        and global_server_args_dict["numerics"] in BITWISE_ENVELOPES
+    )
+
+
 def global_server_args_dict_update(server_args: ServerArgs):
     """Expose native server settings to process-local runtime consumers."""
     pdl_enabled(not server_args.disable_pdl)
@@ -152,7 +161,6 @@ def global_server_args_dict_update(server_args: ServerArgs):
             "force_deterministic_rsag": server_args.force_deterministic_rsag,
             "batch_invariant_collectives": server_args.batch_invariant_collectives,
             "numerics": server_args.numerics,
-            "enable_draft_forward_batch_invariant": server_args.enable_draft_forward_batch_invariant,
             "prefill_collective_payload": server_args.prefill_collective_payload,
             "owned_attention_output": server_args.owned_attention_output,
             "dense_fp8_small_m": server_args.dense_fp8_small_m,
@@ -169,6 +177,7 @@ def global_server_args_dict_update(server_args: ServerArgs):
             "dsa_slot_order": server_args.dsa_slot_order,
             "dsa_index_k_format": server_args.dsa_index_k_format,
             "indexer_logits_dtype": server_args.indexer_logits_dtype,
+            "enable_prefill_throwaway": server_args.enable_prefill_throwaway,
             "tp_batch_invariant": server_args.tp_batch_invariant,
             "head_tp_exchange_max_rows": server_args.head_tp_exchange_max_rows,
             "low_latency_max_num_tokens_per_gpu": server_args.low_latency_max_num_tokens_per_gpu,
@@ -330,7 +339,8 @@ class Envs:
     # PLE embedding lookup
     TOKENSPEED_PLE_HOST_CACHE_SLOTS = EnvInt(524288)
 
-    # Model download
+    # Model loading
+    TOKENSPEED_PREFETCH_RUN_DIR = EnvStr(None)
     TOKENSPEED_USE_MODELSCOPE = EnvBool(False)
 
     # Test and debug
@@ -443,11 +453,6 @@ class Envs:
     # fails at startup instead of silently turning the simulation off.
     TOKENSPEED_SPEC_SIMULATED_ACCEPT_LEN = EnvStr("")
     TOKENSPEED_ENABLE_TORCH_INFERENCE_MODE = EnvBool(True)
-    TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY = EnvBool(True)
-    # Deprecated alias for Ascend deployments that predate the shared switch.
-    TOKENSPEED_NPU_NUMA_AWARE_WORKER_AFFINITY = EnvBool(True)
-    TOKENSPEED_NPU_CPU_RESERVE_PERCENT = EnvInt(20)
-    TOKENSPEED_NPU_CPU_TOPOLOGY_PATH = EnvStr(None)
     TOKENSPEED_REQUEST_CONVERSION_WORKERS = EnvInt(8)
 
     # Qwen cache
@@ -465,23 +470,6 @@ class Envs:
     TOKENSPEED_MM_SKIP_COMPUTE_HASH = EnvBool(False)
 
     # fmt: on
-
-    def npu_worker_affinity_enabled(self) -> bool:
-        shared = self.TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY
-        legacy = self.TOKENSPEED_NPU_NUMA_AWARE_WORKER_AFFINITY
-        shared_set = bool(os.getenv(shared.name, "").strip())
-        if legacy.is_set():
-            action = (
-                f"Ignoring it because {shared.name} is set."
-                if shared_set
-                else f"Using it until you set {shared.name}."
-            )
-            warnings.warn(
-                f"{legacy.name} is deprecated. {action}", FutureWarning, stacklevel=2
-            )
-            if not shared_set:
-                return legacy.get()
-        return shared.get() if shared_set else shared.default
 
 
 envs = Envs()

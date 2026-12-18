@@ -15,6 +15,7 @@ from slurm_submit import (
     harden_bootstrap,
     load_task,
     main,
+    pack_step_states,
     parse_args,
     parse_pr_number,
     parse_runner_alias,
@@ -26,9 +27,11 @@ from slurm_submit import (
     result_detail,
     scontrol_states,
     select_tasks,
+    slurm_states,
     snapshot,
     source_pr_url,
     submit,
+    task_state,
     wait_all,
     write_report,
 )
@@ -990,6 +993,27 @@ def test_queued_states_queries_only_requested_jobs(monkeypatch):
     }
 
 
+def test_slurm_states_reports_cancelled_job_as_terminal(monkeypatch, tmp_path):
+    def fake_run(command, **kwargs):
+        assert command[0] == "sacct"
+        return subprocess.CompletedProcess(
+            command, 0, stdout="123|CANCELLED by 4009|00:00:05|0:0\n", stderr=""
+        )
+
+    monkeypatch.setattr("slurm_submit.subprocess.run", fake_run)
+    states = slurm_states(["123"])
+    assert states == {
+        "123": {"state": "CANCELLED", "elapsed": "00:00:05", "exit_code": "0:0"}
+    }
+    # A cancelled pack reports its task's missing result instead of hiding it.
+    submission = Submission(
+        Task("ut.yaml", "ut-0", "ut", "b200-1gpu", 1), "123", tmp_path / "log", 0
+    )
+    assert task_state(submission, states["123"], tmp_path, None)["reason"] == (
+        "Allocation CANCELLED; task result or exit code missing"
+    )
+
+
 def test_scontrol_states_parses_terminal_job(monkeypatch):
     outputs = iter(
         [
@@ -1048,6 +1072,7 @@ def test_wait_all_rejects_missing_required_pack_results(monkeypatch, tmp_path):
     monkeypatch.setattr("slurm_submit.slurm_states", lambda _ids: states)
     monkeypatch.setattr("slurm_submit.scontrol_states", lambda _ids: {})
     monkeypatch.setattr("slurm_submit.time.sleep", lambda _seconds: None)
+    monkeypatch.setattr("slurm_submit.pack_step_states", lambda job_ids: {"123": {}})
     submission = Submission(
         Task("ut.yaml", "kernel-ut", "ut", "b200-1gpu", 1),
         "123",
@@ -1093,6 +1118,195 @@ def test_wait_all_collects_delayed_pack_results(monkeypatch, tmp_path):
     rows = json.loads((report / "manifest.json").read_text())
     assert [row["state"] for row in rows] == ["COMPLETED", "FAILED"]
     assert json.loads((report / "123-0-result.json").read_text())["ok"] is True
+
+
+def make_pack(runs, slots):
+    submissions = []
+    for slot in range(slots):
+        directory = runs / "123" / str(slot)
+        directory.mkdir(parents=True)
+        submissions.append(
+            Submission(
+                Task("ut.yaml", f"ut-{slot}", "ut", "b200-1gpu", 1),
+                "123",
+                directory / "task.log",
+                slot,
+            )
+        )
+    return submissions
+
+
+def test_failed_pack_waits_for_delayed_sibling_results(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    states = {"123": {"state": "FAILED", "elapsed": "1s", "exit_code": "1:0"}}
+    monkeypatch.setattr("slurm_submit.queued_states", lambda _ids: {})
+    monkeypatch.setattr("slurm_submit.slurm_states", lambda _ids: states)
+    runs = tmp_path / "runs"
+    submissions = make_pack(runs, 3)
+    failure = "FAILED test/example.py::test_output - TypeError: missing argument"
+    for slot, submission in enumerate(submissions):
+        directory = submission.log.parent
+        (directory / "result.json").write_text(json.dumps({"ok": slot != 1}))
+        submission.log.write_text(f"{failure}\n" if slot == 1 else "passed\n")
+    (runs / "123" / "0" / "exit-code").write_text("0")
+
+    def publish_exit_codes(_seconds):
+        (runs / "123" / "1" / "exit-code").write_text("1")
+        (runs / "123" / "2" / "exit-code").write_text("0")
+
+    monkeypatch.setattr("slurm_submit.time.sleep", publish_exit_codes)
+    report = tmp_path / "report"
+    assert not wait_all(submissions, runs, report)
+    rows = json.loads((report / "manifest.json").read_text())
+    assert [row["state"] for row in rows] == ["COMPLETED", "FAILED", "COMPLETED"]
+    output = capsys.readouterr().out
+    assert output.count("::error title=Slurm task failed::") == 1
+    assert f"ut-1: FAILED (exit 1:0). {failure}" in output
+
+
+def test_failed_pack_reports_test_error_when_exit_code_never_arrives(
+    monkeypatch, tmp_path, capsys
+):
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    states = {"123": {"state": "FAILED", "elapsed": "1s", "exit_code": "1:0"}}
+    monkeypatch.setattr("slurm_submit.queued_states", lambda _ids: {})
+    monkeypatch.setattr("slurm_submit.slurm_states", lambda _ids: states)
+    monkeypatch.setattr("slurm_submit.time.sleep", lambda _seconds: None)
+    # Slot 0's step failed; slot 1's script never reached its step.
+    monkeypatch.setattr(
+        "slurm_submit.pack_step_states",
+        lambda job_ids: {
+            job_id: {0: {"state": "FAILED", "exit_code": "1:0"}} for job_id in job_ids
+        },
+    )
+    runs = tmp_path / "runs"
+    submissions = make_pack(runs, 2)
+    failure = "FAILED test/example.py::test_output - TypeError: missing argument"
+    submissions[0].log.write_text(f"{failure}\n")
+    submissions[1].log.write_text("collecting tests\n")
+    report = tmp_path / "report"
+    assert not wait_all(submissions, runs, report)
+    rows = json.loads((report / "manifest.json").read_text())
+    assert [row["state"] for row in rows] == ["FAILED", "FAILED"]
+    assert [row["exit_code"] for row in rows] == ["1:0", ""]
+    missing = "Allocation FAILED; task result or exit code missing"
+    failed_step = f"{missing}; its Slurm step ended FAILED"
+    no_step = f"{missing}; Slurm recorded no step for this task"
+    # The test error leads when the log has one; the missing file stays visible.
+    assert rows[0]["detail"].splitlines() == [failure, failed_step]
+    assert rows[1]["detail"].splitlines() == [no_step, "collecting tests"]
+    output = capsys.readouterr().out
+    assert f"ut-0: FAILED (exit 1:0). {failure}" in output
+    assert f"ut-1: FAILED (exit unknown). {no_step}" in output
+
+
+def test_interrupted_pack_reports_without_waiting(monkeypatch, tmp_path):
+    states = {"123": {"state": "TIMEOUT", "elapsed": "1s", "exit_code": "0:0"}}
+    monkeypatch.setattr("slurm_submit.queued_states", lambda _ids: {})
+    monkeypatch.setattr("slurm_submit.slurm_states", lambda _ids: states)
+    waits = []
+    monkeypatch.setattr("slurm_submit.time.sleep", waits.append)
+    monkeypatch.setattr(
+        "slurm_submit.pack_step_states",
+        lambda job_ids: {
+            job_id: {0: {"state": "CANCELLED", "exit_code": "0:15"}}
+            for job_id in job_ids
+        },
+    )
+    report = tmp_path / "report"
+    assert not wait_all(make_pack(tmp_path / "runs", 1), tmp_path / "runs", report)
+    assert waits == []
+    row = json.loads((report / "manifest.json").read_text())[0]
+    assert row["state"] == "TIMEOUT"
+    assert row["exit_code"] == "0:15"
+    assert row["detail"].splitlines()[0] == (
+        "Allocation TIMEOUT; task result or exit code missing; "
+        "its Slurm step ended CANCELLED"
+    )
+
+
+def test_pack_without_accounting_record_reports_steps_unknown(monkeypatch, tmp_path):
+    # Terminal state came from scontrol because accounting has no row yet.
+    states = {"123": {"state": "FAILED", "elapsed": "1s", "exit_code": "1:0"}}
+    monkeypatch.setattr("slurm_submit.queued_states", lambda _ids: {})
+    monkeypatch.setattr("slurm_submit.slurm_states", lambda _ids: {})
+    monkeypatch.setattr("slurm_submit.scontrol_states", lambda _ids: states)
+    monkeypatch.setattr("slurm_submit.time.sleep", lambda _seconds: None)
+
+    def fake_run(command, **kwargs):
+        assert command[0] == "sacct"
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    monkeypatch.setattr("slurm_submit.subprocess.run", fake_run)
+    report = tmp_path / "report"
+    assert not wait_all(make_pack(tmp_path / "runs", 1), tmp_path / "runs", report)
+    row = json.loads((report / "manifest.json").read_text())[0]
+    assert row["detail"].splitlines()[0] == (
+        "Allocation FAILED; task result or exit code missing"
+    )
+
+
+def test_failed_pack_waits_for_delayed_optional_result(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    states = {"123": {"state": "FAILED", "elapsed": "1s", "exit_code": "1:0"}}
+    monkeypatch.setattr("slurm_submit.queued_states", lambda _ids: {})
+    monkeypatch.setattr("slurm_submit.slurm_states", lambda _ids: states)
+    runs = tmp_path / "runs"
+    required, optional = make_pack(runs, 2)
+    optional = Submission(optional.task, "123", optional.log, 1, optional=True)
+    for slot, ok in ((0, False), (1, True)):
+        (runs / "123" / str(slot) / "result.json").write_text(json.dumps({"ok": ok}))
+    (runs / "123" / "0" / "exit-code").write_text("1")
+
+    def publish_optional_exit_code(_seconds):
+        (runs / "123" / "1" / "exit-code").write_text("0")
+
+    monkeypatch.setattr("slurm_submit.time.sleep", publish_optional_exit_code)
+    report = tmp_path / "report"
+    assert not wait_all([required, optional], runs, report)
+    rows = json.loads((report / "manifest.json").read_text())
+    assert [row["state"] for row in rows] == ["FAILED", "COMPLETED"]
+    assert "::warning" not in capsys.readouterr().out
+
+
+def test_pack_step_states_maps_named_steps_to_slots(monkeypatch):
+    script = render_script(
+        Task("test/ci/ut/example.yaml", "example", "ut", "gb200-1gpu", 1),
+        Path("/shared/source.tar"),
+        Path("/shared/runs"),
+        Path("/shared/cache"),
+        "ghcr.io/example/image@sha256:abc",
+        slot=2,
+    )
+    step_name = re.search(r"--job-name=([\w-]+)", script).group(1)
+
+    def fake_run(command, **kwargs):
+        assert command == [
+            "sacct",
+            "-n",
+            "-P",
+            "-j",
+            "123,456",
+            "--format=JobIDRaw,JobName,State,ExitCode",
+        ]
+        return subprocess.CompletedProcess(
+            command,
+            0,
+            stdout=(
+                "123|ts-ut-1gpu-pack|FAILED|1:0\n"
+                "123.batch|batch|FAILED|1:0\n"
+                "123.0|bash|COMPLETED|0:0\n"
+                f"123.1|{step_name}|CANCELLED by 1000|0:15\n"
+                "999.0|tokenspeed-slot-0|FAILED|1:0\n"
+            ),
+            stderr="",
+        )
+
+    monkeypatch.setattr("slurm_submit.subprocess.run", fake_run)
+    # Job 456 has no accounting record yet, so its steps are unknown, not absent.
+    assert pack_step_states(["123", "456"]) == {
+        "123": {2: {"state": "CANCELLED", "exit_code": "0:15"}},
+    }
 
 
 def test_print_progress_omits_running_node(capsys, tmp_path):

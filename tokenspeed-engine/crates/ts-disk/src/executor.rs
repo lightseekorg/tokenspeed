@@ -1940,8 +1940,8 @@ mod tests {
                 std::fs::remove_file(&path).unwrap();
                 (backend, file)
             });
-        // SAFETY: this is the upper half of the reservation we own.
         assert_eq!(
+            // SAFETY: this is the upper half of the reservation we own.
             unsafe { libc::munmap(base.cast::<u8>().add(HALF).cast(), HALF) },
             0
         );
@@ -1998,9 +1998,10 @@ mod tests {
         // Eager `CopyPool` startup when a piece requires bounce I/O at
         // registration: failing mid-CopyPool or on `ts-disk-uring` afterwards
         // joins already-spawned threads and releases `DiskFile`'s exclusive flock.
-        let page_size = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
+        let page_size = crate::memory::page_size();
         let bounce_mem = crate::memory::Memory::map(page_size.max(ALIGNMENT)).unwrap();
         assert_eq!(
+            // SAFETY: the range is the whole of `bounce_mem`, a mapping this test owns.
             unsafe {
                 libc::mprotect(
                     bounce_mem.address() as *mut libc::c_void,
@@ -2373,7 +2374,7 @@ mod tests {
     #[test]
     fn coalesced_read_isolates_middle_efault_row_across_backends() {
         const MIB: usize = 1 << 20;
-        let page_size = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
+        let page_size = crate::memory::page_size();
         let block = (16 * 1024).max(page_size);
         let row_count = MIB / block;
         let bad_row = row_count / 2;
@@ -2400,6 +2401,7 @@ mod tests {
             // probes the mixed RW/RO piece onto bounce (instead of pinning RW
             // pages beforehand) and both backends surface real `EFAULT` on it.
             assert_eq!(
+                // SAFETY: the block lies inside `memory`, a mapping this test owns.
                 unsafe {
                     libc::mprotect(
                         (base + bad_off) as *mut libc::c_void,
@@ -2441,6 +2443,7 @@ mod tests {
                 .unwrap();
             let rep = rx.recv_timeout(Duration::from_secs(30)).unwrap();
             assert_eq!(
+                // SAFETY: the block lies inside `memory`, a mapping this test owns.
                 unsafe {
                     libc::mprotect(
                         (base + bad_off) as *mut libc::c_void,

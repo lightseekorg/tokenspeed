@@ -490,7 +490,9 @@ class KimiK3Recipe(CacheRecipe):
             return max_lcm_blocks
         # A token limit caps history, not the unsharded KDA working set.
         # Use the same per-group demand as the inverse capacity calculation.
-        return min(max_lcm_blocks, self.parents_needed(layout, self.token_limit))
+        return min(
+            max_lcm_blocks, max(1, self.parents_needed(layout, self.token_limit))
+        )
 
     @override
     def token_capacity(self, layout: CacheLayout, num_lcm_blocks: int) -> int:

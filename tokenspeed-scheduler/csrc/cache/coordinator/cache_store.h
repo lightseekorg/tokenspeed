@@ -94,7 +94,7 @@ public:
     // candidates for the write-back policy.
     CacheStore(std::vector<CacheGroup> groups, std::int32_t prefix_granularity, BlockPool& pool, BlockPool* host_pool,
                BlockPool* disk_pool, BlockPool* snapshot_pool, bool write_back_evictions,
-               std::int32_t checkpoint_retention_leaf_distance);
+               std::int32_t checkpoint_retention_leaf_distance, bool reuse_device_pins);
     CacheStore(const CacheStore&) = delete;
     ~CacheStore() { ClearGroups(); }
     CacheStore& operator=(const CacheStore&) = delete;
@@ -104,6 +104,11 @@ public:
     void ConfigureEviction(PrefixCacheEvictionConfig config) {
         _assert(checkpoints_.Size() == 0, "configure eviction before publishing checkpoints");
         config.Validate();
+        if (config.policy == PrefixCacheEvictionConfig::Policy::kGds && pool_.HasL1MappedHostGroups())
+            throw std::invalid_argument("GDS eviction is not supported with L1 mapped host pools");
+        if (config.evict_host_tail_checkpoints_first && pool_.HasL1MappedHostGroups())
+            throw std::invalid_argument(
+                "--kvstore-evict-tail-checkpoints-first is not supported with L1 mapped host pools");
         if (config.policy == PrefixCacheEvictionConfig::Policy::kGds &&
             (disk_pool_ ? config.disk_block_costs.size() != groups_.size() : !config.disk_block_costs.empty()))
             throw std::invalid_argument("GDS with Disk requires one explicit read cost per cache group");

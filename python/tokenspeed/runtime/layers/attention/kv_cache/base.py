@@ -22,6 +22,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Iterable
+from collections.abc import Set as AbstractSet
 from typing import TYPE_CHECKING, ClassVar
 
 import torch
@@ -468,11 +469,20 @@ class CachePool(ABC):
         )
 
     @torch.no_grad()
-    def clear_kv_buffers(self) -> None:
+    def clear_kv_buffers(
+        self,
+        *,
+        freshly_restored_host_regions: AbstractSet[str] = frozenset(),
+    ) -> None:
         """Zero the shared cache arena after sleep/wake remaps its storage."""
         # The event loop visits both target and draft pools; both name the
         # same arena, and zeroing it twice is harmless.
-        self.arena.clear()
+        if freshly_restored_host_regions:
+            self.arena.clear(
+                freshly_restored_host_regions=freshly_restored_host_regions
+            )
+        else:
+            self.arena.clear()
 
     # ------------------------------------------------------------------
     # What every cache view owes its kernels. Abstract, so a subclass that

@@ -831,3 +831,57 @@ fn an_identical_registration_is_acknowledged_while_its_cache_is_written() {
     writer.join().unwrap().unwrap();
     assert_eq!(*destination, *source);
 }
+
+#[test]
+fn a_room_writes_every_destination_at_once() {
+    let native = NativeLibrary::new();
+    let peer = Arc::new(shared(&native));
+    let source = Arc::new(vec![73u8; 32]);
+    peer.transport
+        .engine()
+        .register(source.as_ptr() as usize, source.len())
+        .unwrap();
+    // Two decode ranks of one room, as a TP1 prefill rank writes a TP2
+    // decode node: the same blocks to each.
+    let mut destinations = Vec::new();
+    let mut receivers = Vec::new();
+    for (cache, port) in [("cache-a", 42001), ("cache-b", 42002)] {
+        let destination = Arc::new(vec![0u8; 32]);
+        let receiver =
+            ts_mooncake::Engine::start(peer.transport.library.clone(), "127.0.0.1", "rdma", "")
+                .unwrap();
+        receiver
+            .register(destination.as_ptr() as usize, destination.len())
+            .unwrap();
+        let session = receiver.session_id();
+        register(&peer, cache, session, port);
+        let registration = peer
+            .plan_registration(&registration(cache, session, port))
+            .unwrap();
+        let copies = vec![Copy::Spans {
+            sources: vec![source.as_ptr() as u64],
+            destinations: vec![destination.as_ptr() as u64],
+            lengths: vec![32],
+        }];
+        destinations.push(destination);
+        receivers.push((receiver, (registration, copies)));
+    }
+    // The room is live: its first destination pre-allocated.
+    preallocate(&peer, "cache-a", 1).unwrap();
+    let prepared: Vec<_> = receivers
+        .iter()
+        .map(|(_, prepared)| prepared.clone())
+        .collect();
+    // The first write does not return: the second is under way meanwhile.
+    native.block_writes();
+    let writer = {
+        let peer = peer.clone();
+        thread::spawn(move || peer.write_destinations(1, &prepared))
+    };
+    assert!(native.wait_writes_entered(2, Duration::from_secs(2)));
+    native.release_writes();
+    writer.join().unwrap().unwrap();
+    for destination in &destinations {
+        assert_eq!(**destination, *source);
+    }
+}

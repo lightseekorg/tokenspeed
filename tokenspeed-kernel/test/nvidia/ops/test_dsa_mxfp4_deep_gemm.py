@@ -169,15 +169,29 @@ def test_decode_scores(captured_logits, heads, q_len):
         )
 
 
-def test_decode_grouped_bf16_scores_match_independent(captured_logits):
+@pytest.mark.parametrize("width", [5, 6])
+def test_decode_grouped_bf16_scores_match_independent(captured_logits, width):
     torch.manual_seed(17)
-    requests, width, heads, pages = 3, 5, 32, 66
+    requests, heads, pages = 3, 32, 66
     plane, _ = _mxfp4_plane(
         torch.randn(requests * pages * _PAGE, _DIM, device="cuda", dtype=torch.bfloat16)
     )
-    table = torch.arange(requests * pages, device="cuda", dtype=torch.int32).view(
-        requests, pages
-    )
+    # A mixed batch can start at a nonzero offset in the decode buffer.
+    storage = torch.zeros((requests + 2, pages), device="cuda", dtype=torch.int32)
+    table = storage[1:-1]
+    table.copy_(torch.randperm(requests * pages, device="cuda").view_as(table))
+    rows = dsa_deep_gemm._logits_block_table(table, width)
+    if pages % width == 0:
+        assert rows.data_ptr() == table.data_ptr()
+        assert torch.equal(rows[::width], table)
+        # A slice without the guard row cannot back the final overlapping row.
+        short = storage[2:]
+        assert torch.equal(
+            dsa_deep_gemm._logits_block_table(short, width),
+            short.repeat_interleave(width, dim=0),
+        )
+    else:
+        assert torch.equal(rows, table.repeat_interleave(width, dim=0))
     lengths = torch.tensor([3100, 777, 4100], device="cuda", dtype=torch.int32)
     q, scales, _ = _mxfp4_query(requests * width, heads)
     weights = torch.rand(requests * width, heads, device="cuda")
@@ -215,6 +229,7 @@ def test_decode_grouped_bf16_scores_match_independent(captured_logits):
     with torch.cuda.graph(graph):
         grouped_scores, grouped_counts = run(True)
     lengths.copy_(torch.tensor([3001, 0, 3999], device="cuda", dtype=torch.int32))
+    table.copy_(table.flip(0))
     q.bitwise_xor_(1)
     graph.replay()
     independent_scores, independent_counts = run(False)
@@ -490,6 +505,9 @@ def test_bf16_topk_reads_deep_gemm_logits(index_k_format, mode):
         logits_dtype=torch.bfloat16,
     )
     if mode == "prefill":
+        # Two requests share the workspace. Both number their keys from zero.
+        ends[: tokens // 2] -= slots // 2
+        starts[tokens // 2 :] = slots // 2
         reference = deep_gemm.fp8_fp4_mqa_logits(
             (query_values, query_scales),
             keys,
@@ -506,7 +524,7 @@ def test_bf16_topk_reads_deep_gemm_logits(index_k_format, mode):
             ends,
             index_k_cache=plane,
             q_scales=q_scales,
-            candidate_lens_cpu=ends.cpu(),
+            candidate_lens_cpu=(ends - starts).cpu(),
             max_logits_bytes=slots * 2 * 2,
             batch_invariant=False,
             slot_order="selection",
@@ -568,11 +586,12 @@ def test_bf16_topk_reads_deep_gemm_logits(index_k_format, mode):
             )
     assert reference.dtype == torch.bfloat16
     assert torch.all(counts == topk)
-    assert torch.all((selected >= 0) & (selected < ends[:, None]))
+    visible = (ends - starts)[:, None]
+    assert torch.all((selected >= 0) & (selected < visible))
     ordered = selected.sort(1).values
     assert torch.all(ordered[:, 1:] != ordered[:, :-1])
     reference = reference.masked_fill(
-        torch.arange(reference.shape[1], device="cuda")[None] >= ends[:, None],
+        torch.arange(reference.shape[1], device="cuda")[None] >= visible,
         -float("inf"),
     )
     if mode == "candidates":
@@ -828,21 +847,68 @@ def test_decode_caches_request_rows():
 
 
 @pytest.mark.parametrize("weights_dtype", [torch.float32, torch.bfloat16])
+def test_mxfp4_index_query_pack(weights_dtype):
+    """Query-only packers match the index-K codec for strided projections."""
+    from tokenspeed_kernel.ops.attention.dsv41.triton import pack_index_queries
+    from utils import assert_no_cute_compile
+
+    def check(tokens, padding):
+        q = torch.randn(tokens, 32 + padding, 128, device="cuda", dtype=torch.bfloat16)[
+            :, :32
+        ]
+        q[0, 0, :32] = 0
+        q[1, 0, :2] = torch.inf
+        q[0, 0, :8] = torch.tensor(
+            [-0.0, 0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 6.0], device="cuda"
+        )
+        weights = torch.randn(
+            tokens, 32 + padding, device="cuda", dtype=torch.bfloat16
+        )[:, padding:]
+        expected = pack_index_queries(q)
+        bare = dsa_ops.dsa_quantize_index_query_mxfp4(q)
+        assert torch.equal(bare[0], expected[0])
+        assert torch.equal(bare[1], expected[1])
+        folded = torch.empty((tokens, 32), device="cuda", dtype=weights_dtype)
+        codes, scales = dsa_ops.dsa_quantize_index_query_mxfp4(
+            q, query_weights=weights, weights_out=folded, softmax_scale=_SCALE
+        )
+        assert torch.equal(codes, expected[0])
+        assert torch.equal(scales, expected[1])
+        assert torch.equal(folded, (weights.float() * _SCALE).to(weights_dtype))
+
+    check(1024, 0)
+    with assert_no_cute_compile():
+        check(2, 1)
+        check(1027, 3)
+
+
+@pytest.mark.parametrize("weights_dtype", [torch.float32, torch.bfloat16])
 def test_mxfp4_pack_and_write_weights_out_no_recompile(weights_dtype):
-    """pack_index_queries and index_k_layernorm_scatter_and_pack_query with
-    weights_out must not recompile across varying token counts or non-contiguous
-    weight row strides."""
+    """The fused launch matches separate packing and scatter across row pitches."""
     from tokenspeed_kernel.ops.attention.dsv41 import triton as dsv41_triton
-    from utils import assert_no_triton_compile
+    from tokenspeed_kernel.ops.kvcache.triton import index_k_layernorm_fp8_scatter
+    from utils import (
+        assert_no_cute_compile,
+        assert_no_triton_compile,
+        move_pages_past_int32,
+    )
 
     torch.manual_seed(41)
     heads = 32
-    plane = torch.zeros((4 * _PAGE, 68), dtype=torch.uint8, device="cuda")
-    gamma = torch.ones(_DIM, dtype=torch.float32, device="cuda")
-    beta = torch.zeros(_DIM, dtype=torch.float32, device="cuda")
+    reference = torch.full((1, _PAGE * 68), 0xA5, dtype=torch.uint8, device="cuda")
+    (plane,), first = move_pages_past_int32(
+        (reference,), torch.zeros(1, dtype=torch.int64)
+    )
+    gamma = torch.randn(_DIM, dtype=torch.float32, device="cuda")
+    beta = torch.randn_like(gamma)
 
     def run_both(tokens: int, extra_cols: int):
-        q = torch.randn(tokens, heads, _DIM, dtype=torch.bfloat16, device="cuda")
+        q = torch.randn(
+            tokens, heads + extra_cols, _DIM, dtype=torch.bfloat16, device="cuda"
+        )[:, :heads]
+        q[0, 0, :8] = torch.tensor(
+            [-0.0, 0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 6], device="cuda"
+        )
         k = torch.randn(tokens, _DIM, dtype=torch.bfloat16, device="cuda")
         weights = torch.randn(
             tokens, heads + extra_cols, dtype=torch.bfloat16, device="cuda"
@@ -850,28 +916,44 @@ def test_mxfp4_pack_and_write_weights_out_no_recompile(weights_dtype):
         slots = torch.arange(tokens, dtype=torch.int64, device="cuda")
         out_pack = torch.empty((tokens, heads), dtype=weights_dtype, device="cuda")
         out_write = torch.empty((tokens, heads), dtype=weights_dtype, device="cuda")
-        dsv41_triton.pack_index_queries(
+        packed = dsv41_triton.pack_index_queries(
             q, query_weights=weights, weights_out=out_pack, softmax_scale=_SCALE
         )
-        dsv41_triton.index_k_layernorm_scatter_and_pack_query(
-            plane,
+        mask = slots % 3 != 1
+        index_k_layernorm_fp8_scatter(
+            reference,
             k,
             gamma,
             beta,
             slots,
+            eps=1e-6,
+            page_size=_PAGE,
+            group_size=32,
+            write_mask=mask,
+            index_k_format="mxfp4",
+        )
+        fused = dsv41_triton.index_k_layernorm_scatter_and_pack_query(
+            plane,
+            k,
+            gamma,
+            beta,
+            slots + int(first) * _PAGE,
             q,
             eps=1e-6,
             page_size=_PAGE,
-            write_mask=None,
+            write_mask=mask,
             query_weights=weights,
             weights_out=out_write,
             softmax_scale=_SCALE,
         )
+        assert torch.equal(plane[-1], reference[0])
+        assert torch.equal(fused[0], packed[0])
+        assert torch.equal(fused[1], packed[1])
         assert torch.equal(out_pack, out_write)
 
     # Warm once before sweeping varying token counts and weight row strides.
     run_both(4, 16)
-    with assert_no_triton_compile(
+    with assert_no_cute_compile(), assert_no_triton_compile(
         dsv41_triton._pack_index_queries,
         dsv41_triton._index_k_write_pack_query_kernel,
     ):

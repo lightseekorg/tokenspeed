@@ -2,8 +2,11 @@
 
 The DSA operators separate sparse-history selection from attention:
 
-- `dsa_prefill_topk` and `dsa_decode_topk` score the index cache and produce
-  padded global KV slots plus a live length for every query.
+- `dsa_prefill_topk` scores each query's `[row_start, row_end)` range and
+  returns zero-based positions within that request, padded with `-1`, plus
+  a live length. `prefill_topk_to_global_slots` looks up each position in
+  the request's page table or at `row_start + position` in the flat slot map.
+- `dsa_decode_topk` produces padded global KV slots and a live length.
 - `dsa_prefill` and `dsa_decode` consume those selected slots and read the
   latent KV cache.
 - `dsa_plan` owns optional decode planning state.
@@ -30,6 +33,53 @@ the online softmax; unused entries remain `-1`.
 Portable Triton implementations remain the fallback for trait combinations
 without a matching native registration.
 
+## Kimi-K3.1-Pro selective prefill
+
+On SM100/103, `--enable-prefill-throwaway` selects the Kimi H32 prefill
+scorer when any query in the scoring batch sees at least 65,536 keys.
+The decision precedes TP row splitting and applies to the whole batch
+or gathered KVP history group. Each group gathers only its own slots.
+Row-sharded KVP retains the ordinary distributed scorer when gathering
+would exceed the history budget or the per-request workspace.
+Short batches and packed workspaces over
+1,048,576 keys keep the ordinary scorer. Each rank reuses a plan across
+layers for a given tile shape. The scorer returns request-relative positions
+with `-1` padding.
+
+CuTeDSL is the default. Set `TOKENSPEED_THROWAWAY_PRIMSTS=1` to use
+PrimsTS on the following 1,024-row tiles. All other tiles use CuTeDSL.
+
+| Index Q/K | Logits | PrimsTS KV capacity |
+| --- | --- | --- |
+| FP8 | FP32 | 64K through 256K |
+| MXFP4 | BF16 | 128K or above 256K |
+
+The [vendored prefill kernels](../../../thirdparty/flashinfer/throwaway_topk/_vendor/NOTICE)
+use the pinned FlashInfer package without local patches. Aligned full
+tiles bind live queries, scales, weights, causal bounds and output at launch.
+Only partial tiles and unaligned bounds need staging. Gathered K and its
+scales keep the same addresses across layers.
+
+Both MXFP4 backends use 2,048 samples and rank sigma 5. The candidate cap
+is 15 times top-k for 1,024 rows and 24 otherwise. FP8 with FP32 logits
+uses a factor of 8 for long tiles. The plan borrows frozen stream-local
+scratch for any tile whose entire candidate arena fits.
+Capture, a different stream, or insufficient capacity requires a private
+arena. The plan reacquires the same address before each reuse. It never
+grows the shared pool.
+
+FlashInfer accepts up to 1,048,576 contiguous keys. For 64K or more keys,
+FP8 with FP32 logits uses up to 1,024 queries per tile. MXFP4 with BF16
+logits uses up to 2,048 queries at 64K keys and 1,024 above 64K.
+Empty intervals pad partial tiles.
+Only live rows with too few candidates or an overflow require exact recovery.
+
+For diagnostics, set `TOKENSPEED_THROWAWAY_TOPK_CAPTURE_DIR` and create
+an empty `collect` file there after startup. Each layer counts recovery
+rows per request across tiles and TP or KVP row shards. Four or more rows trigger
+a dump of that request’s Q/K, scales, weights and causal bounds. Keep
+diagnostics disabled for performance measurements.
+
 ## FlashInfer Prims-TS FP8 D576
 
 The default `flashinfer_prims` solution consumes native E4M3 queries and KV
@@ -40,7 +90,7 @@ optional LSE is FP32 in natural-log units. Empty selections produce zero
 output and negative-infinite LSE. Negative slots inside a visible prefix are
 masked. Omitting lengths inspects the full selected-slot width.
 
-The pinned FlashInfer 0.7.7 provides the Prims-TS sparse MLA wrapper. It has
+The pinned FlashInfer 0.7.8 provides the Prims-TS sparse MLA wrapper. It has
 priority over TRTLLM for supported FP8 prefill and decode, with or without
 KVP. Explicit solution pins and kernel plans are preserved; use
 `solution="flashinfer_trtllm"` to select TRTLLM. The indexer is unchanged.
@@ -73,7 +123,7 @@ python -m pytest tokenspeed-kernel/test/nvidia/ops/test_dsa_flashinfer_prims.py
 `flashinfer_batch_invariant_dsa_decode` (solution `flashinfer_batch_invariant`)
 runs a KVP decode's sparse core through FlashInfer's public batch-invariant
 sparse MLA plan API, `flashinfer.batch_invariant.mla.plan(...).run`, from the
-pinned FlashInfer 0.7.7. It registers on SM107 only, at `SPECIALIZED + 2`, for
+pinned FlashInfer 0.7.8. It registers on SM107 only, at `SPECIALIZED + 2`, for
 `dsa_decode` calls that return an LSE with at least 96 query heads
 (`num_heads_min`; the DSA backend's probes pass the KVP group's gathered
 heads), 2048-slot lists, page size 64, latent dimension 512 with a 64-channel
@@ -132,7 +182,10 @@ length. Selectors are tried in this order:
 - On SM 10.0, 10.3 and 10.7, `gvr_prefill_topk` selects every row's
   `[0, length)` range in place (see "GVR top-k") for FP32 or BF16 matrices
   with unit column stride, a 16-byte aligned base and rows padded to four
-  (FP32) or eight (BF16) elements; DeepGEMM's padded rows are widened.
+  (FP32) or eight (BF16) elements. DeepGEMM's padded rows are widened.
+  DCP and unfused DeepGEMM prefill share a cached buffer of zero row starts.
+  GVR skips masking when no window is forced, assuming finite visible logits
+  as in non-DCP decode.
 - On Hopper, the in-tree CuTe DSL DeepSelect selector serves `topk <= 2048`
   on CUDA FP32 matrices with unit column stride, a 16-byte aligned base, and
   rows padded to four elements. The first eager call compiles every cluster
@@ -292,8 +345,10 @@ candidates on Hopper) and `indexer_topk_prefill` (prefill). The FP8 fused
 prefill scorer, which never materializes logits, is unchanged.
 
 Decode, prefill, KVP candidate selection and the decode fallback use the
-process PDL setting. With PDL enabled, each CTA waits before reading scores
+process PDL setting. With PDL enabled, each GVR CTA waits before reading scores
 or row bounds and signals the next grid, including on empty and short rows.
+KVP slot translation, MXFP4 index packing, candidate gathering and top-m
+score selection signal dependents after their final stores.
 Warmup caches plans for the selected setting, which CUDA graphs retain on replay.
 
 GVR samples each row to place a threshold bracket, counts the whole row into
@@ -378,6 +433,17 @@ KVP decode and prefill. The prefill leaf gathers its workspace rows from the
 plane and takes no rows (`index_k_workspace_rows`), so query-context-parallel
 prefill refuses an mxfp4 plane at construction.
 
+On Blackwell, `dsa_index_pack` uses CuTe DSL for 16-byte aligned BF16
+query rows with contiguous channels. One launch writes the normalized
+index keys and packs eight query heads per CTA into separate code and
+scale buffers. Triton handles other layouts and the combined MLA prologue.
+
+Standalone `dsa_quantize_index_query_mxfp4` packs just the scored rows and
+optionally folds the softmax scale into BF16 or FP32 head weights. On
+Blackwell one CuTe DSL warp packs 16 heads. Each lane computes the scales
+of two 32-channel groups. The 32-byte loads require aligned BF16 rows with
+contiguous channels. Triton serves other layouts and platforms.
+
 `--indexer-logits-dtype bfloat16` selects BF16 head-weight reduction and
 logits for DeepGEMM's Blackwell FP8 and MXFP4 indexers, in prefill and decode.
 The default is `float32`. Top-k reads BF16 directly, and tiling counts two
@@ -421,13 +487,21 @@ a last wave of 8-row blocks on at least half the SMs unless the separate path
 needs several scoring launches. It ranks every candidate by score (no forced
 initial or local tokens) and breaks ties at the k-th score in launch order, so
 `batch_invariant` selections and forced selections stay on the separate
-scoring and top-k. The selection is exact up to ties at the k-th score to the
-24 bits of score the kernel ranks.
+scoring and top-k. The gated scan is exact up to ties in the 24-bit
+ranking code. Distinct FP32 scores can share the cutoff code. A tie alone
+does not trigger the FP32 rescan used for invalid counts or scratch overflow.
 
 DeepGEMM planning takes context lengths shaped `[requests, query_rows]`.
 On SM100 it flattens these lengths for the vendor API but repeats each
 request ID across its query rows in both planning and scoring, allowing KV
 reuse across a speculative window. Top-k still applies each row's causal bound.
+
+The SM100 paged scorer reads the page table only at each request’s first
+query. For verify width `k`, the runtime aligns the row stride to a multiple
+of `k` and reserves one extra row. A read-only view with stride `row_stride / k`
+then maps query `r * k` to request `r` without copying the table. Intermediate
+rows overlap and cannot be used independently. Slot mapping uses the original
+table. Other schedulers and incompatible layouts use repeated rows.
 
 A `dsa_decode_topk` leaf bounds every query row itself: row `j` of a request
 scored with `q_len_per_req` rows (spec verify, a multi-depth draft's k-row
@@ -986,6 +1060,13 @@ retain their identity and shape. Padding tensors are call-local
 and follow the same stream and graph lifetime rules described above.
 An output buffer must use BF16 and reside on the query device, as required by
 the underlying FlashInfer operation.
+
+`flashinfer_trtllm_dsa_prefill` declares the `row_shard` feature: one read of
+a row's selected latent KV serves every query head of the row, so a rank that
+attends a share of the rows with every head reads the selected KV once where a
+head shard reads it once per rank. The DSA runtime splits a KVP prefill over
+gathered histories by rows only where the LSE-free sparse prefill selection
+declares `row_shard`, and pads the gathered heads as above.
 
 ## Ascend fused decode resources
 

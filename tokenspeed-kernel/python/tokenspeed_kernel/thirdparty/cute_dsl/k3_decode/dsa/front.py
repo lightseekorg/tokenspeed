@@ -354,6 +354,20 @@ def butterfly_rn(value):
     return value
 
 
+def normalize_index_key(x, k_w, k_b, key_eps):
+    """Match the one-warp Triton LayerNorm reduction and BF16 rounding."""
+    pair_sum = add_rn(add_rn(x[0], x[2]), add_rn(x[1], x[3]))
+    mean = mul_rn(butterfly_rn(pair_sum), Float32(2.0**-7))
+    c = [sub_rn(v, mean) for v in x]
+    square = add_rn(
+        fma(c[0], c[0], mul_rn(c[2], c[2])), fma(c[1], c[1], mul_rn(c[3], c[3]))
+    )
+    rstd = key_rstd(butterfly_rn(square), key_eps)
+    y = [fma(mul_rn(c[e], rstd), k_w[e], k_b[e]) for e in range(4)]
+    words = (bf16x2(y[0], y[1]), bf16x2(y[2], y[3]))
+    return [*unpack_bf16(words[0]), *unpack_bf16(words[1])]
+
+
 def butterfly_max(value):
     for shift in (16, 8, 4, 2, 1):
         value = max_f32(value, cute.arch.shuffle_sync_bfly(value, shift))
@@ -717,16 +731,7 @@ class DecodeFront:
         x = []
         for word in load_words(at(key, token, 4 * lane), count=2, mutable=True):
             x += list(unpack_bf16(word))
-        pair_sum = add_rn(add_rn(x[0], x[2]), add_rn(x[1], x[3]))
-        mean = mul_rn(butterfly_rn(pair_sum), Float32(2.0**-7))
-        c = [sub_rn(v, mean) for v in x]
-        square = add_rn(
-            fma(c[0], c[0], mul_rn(c[2], c[2])), fma(c[1], c[1], mul_rn(c[3], c[3]))
-        )
-        rstd = key_rstd(butterfly_rn(square), key_eps)
-        y = [fma(mul_rn(c[e], rstd), k_w[e], k_b[e]) for e in range(4)]
-        words = (bf16x2(y[0], y[1]), bf16x2(y[2], y[3]))
-        y = [*unpack_bf16(words[0]), *unpack_bf16(words[1])]
+        y = normalize_index_key(x, k_w, k_b, key_eps)
         slot = load_slot(at(slots, token), wide=self.wide_slots)
         rows, blocks, degree, rank = (Int64(v) for v in owner)
         owned = Int32(1)

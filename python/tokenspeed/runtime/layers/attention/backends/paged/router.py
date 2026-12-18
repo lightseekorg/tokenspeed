@@ -569,7 +569,13 @@ class CacheGroupRouter(AttentionBackend):
     def writeback_accepted_kv(self, accept_lengths):
         """Write accepted offloaded KV to Host and join before completion."""
         if self._offload_adapter is not None:
-            self._offload_adapter.engine.commit(accept_lengths)
+            self._offload_adapter.commit(accept_lengths)
+
+    def prepare_kv_release(self) -> None:
+        """Drop per-step write slots and offload tensors before kv_cache sleep."""
+        self.sparse_topk.write_slots.clear()
+        if self._offload_adapter is not None:
+            self._offload_adapter.clear_step_state()
 
     def invalidate_cache_residency(self, request_slots, *, stream):
         """Fence offloading streams and discard recycled slots' hot tags."""
@@ -1003,12 +1009,17 @@ class CacheGroupRouter(AttentionBackend):
         block drafters hand it to their fused prep kernels).
         """
         bs = cache_start.shape[0]
-        # Window positions run cache_start .. cache_start+n-1.
+        # The device kernel rewrites the slots without bumping their Torch version.
+        self.sparse_topk.write_slots.clear()
         self.stacks.compute_window_locations(bs, cache_start, num_tokens)
         self._decode_request_offset = 0
         self._publish_decode_locations(bs, num_tokens)
         i = self._draft_history_index()
         return self.stacks.decode_locs[i, : bs * num_tokens]
+
+    def mask_draft_write_locations(self, missing: torch.Tensor) -> None:
+        # All published group views alias this stack, including index-K writers.
+        self.stacks.decode_locs[:, : missing.numel()].masked_fill_(missing[None, :], 0)
 
     def advance_draft_forward_metadata(self, seq_lens: torch.Tensor) -> None:
         """Eagle chain step: republish the leaves' seq_lens, in-graph.
@@ -1231,7 +1242,7 @@ class CacheGroupRouter(AttentionBackend):
 
     @property
     def supports_draft_forward_batch_invariance(self) -> bool:
-        # A leaf that never reads the flag leaves its groups batch-dependent.
+        # Bitwise DFLASH requires invariant decode in every cache group.
         return bool(self.leaves) and all(
             leaf.supports_draft_forward_batch_invariance
             for leaf in self.leaves.values()

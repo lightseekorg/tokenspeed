@@ -171,7 +171,8 @@ def mxfp8_situ_prefill(
         e,
         out.stride(0),
         m * topk * i < 2**31,
-        (m - 1) * out.stride(0) * 2 + d * 2 < 2**31,
+        # Buffer atomics address the output from its 16-byte block.
+        out.data_ptr() % 16 + (m - 1) * out.stride(0) * 2 + d * 2 < 2**31,
         BM=block_m,
         num_warps=4,
         num_stages=1,

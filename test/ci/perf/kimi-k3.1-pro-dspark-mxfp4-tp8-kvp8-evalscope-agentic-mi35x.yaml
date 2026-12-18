@@ -2,7 +2,7 @@ api_version: ci.tokenspeed.io/v1
 # Kimi-K3.1 Pro + Kimi-K3.1 DSpark multi-turn agentic performance gate.
 name: perf-kimi-k3.1-pro-dspark-mxfp4-tp8-kvp8-agentic-mi35x
 type: perf
-workflow_stage: perf-test
+workflow_stage: model-test
 triggers:
   - per-commit
   - manual
@@ -15,8 +15,6 @@ env:
   GPU_MAX_HW_QUEUES: "2"
 install:
   - bash test/ci_system/install_deps_rocm.sh
-# The server flags are the Kimi-K3.1 AMD recipe in docs/.vitepress/theme/recipes.ts
-# plus the CI-only flags listed in test_eval_configs.py; that test checks the match.
 server:
   command: >-
     ts serve

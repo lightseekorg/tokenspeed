@@ -140,6 +140,15 @@ nb::bytes SharedL2TokenBytes(const std::vector<std::int32_t>& tokens) {
     return nb::bytes(reinterpret_cast<const char*>(tokens.data()), tokens.size() * sizeof(std::int32_t));
 }
 
+nb::list SharedL2LookupTuples(const std::vector<tokenspeed::SharedL2Lookup>& lookups) {
+    nb::list result;
+    for (const auto& lookup : lookups) {
+        result.append(nb::make_tuple(lookup.request_id, lookup.prefix_hashes, SharedL2TokenBytes(lookup.tokens),
+                                     lookup.max_tokens));
+    }
+    return result;
+}
+
 std::vector<std::int32_t> SharedL2Tokens(const nb::bytes& tokens) {
     if (tokens.size() % sizeof(std::int32_t) != 0) {
         throw std::invalid_argument("shared L2 tokens must be int32 bytes");
@@ -228,7 +237,7 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
                std::int32_t total_pages, tokenspeed::AttnKind attn_kind,
                std::optional<std::int32_t> sliding_window_tokens, std::int32_t cache_blocks_per_lcm_block,
                tokenspeed::CacheTransferPolicy transfer_policy, std::int32_t shard_count, bool replayable,
-               std::int32_t checkpoint_granularity, std::int32_t sink_tokens) {
+               std::int32_t checkpoint_granularity, std::int32_t sink_tokens, bool l1_mapped_host_pool) {
                 new (self) tokenspeed::CacheGroupConfig{
                     .group_id = std::move(group_id),
                     .block_granularity = block_granularity,
@@ -241,12 +250,14 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
                     .transfer_policy = transfer_policy,
                     .shard_count = shard_count,
                     .checkpoint_granularity = checkpoint_granularity,
+                    .l1_mapped_host_pool = l1_mapped_host_pool,
                 };
             },
             nb::arg("group_id"), nb::arg("block_granularity"), nb::arg("total_pages"), nb::arg("attn_kind"),
             nb::arg("sliding_window_tokens") = std::nullopt, nb::arg("cache_blocks_per_lcm_block") = 1,
             nb::arg("transfer_policy") = tokenspeed::CacheTransferPolicy::Unspecified, nb::arg("shard_count") = 1,
-            nb::arg("replayable") = false, nb::arg("checkpoint_granularity") = 1, nb::arg("sink_tokens") = 0)
+            nb::arg("replayable") = false, nb::arg("checkpoint_granularity") = 1, nb::arg("sink_tokens") = 0,
+            nb::arg("l1_mapped_host_pool") = false)
         .def_rw("group_id", &tokenspeed::CacheGroupConfig::group_id)
         .def_rw("block_granularity", &tokenspeed::CacheGroupConfig::block_granularity)
         .def_rw("total_pages", &tokenspeed::CacheGroupConfig::total_pages)
@@ -259,6 +270,7 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
         .def_rw("checkpoint_granularity", &tokenspeed::CacheGroupConfig::checkpoint_granularity)
         .def_rw("deferred_decode_state", &tokenspeed::CacheGroupConfig::deferred_decode_state)
         .def_rw("transfer_policy", &tokenspeed::CacheGroupConfig::transfer_policy)
+        .def_rw("l1_mapped_host_pool", &tokenspeed::CacheGroupConfig::l1_mapped_host_pool)
         .def("validate", &tokenspeed::CacheGroupConfig::Validate);
 
     scheduler_config.def(nb::init<>())
@@ -317,6 +329,10 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
                 &tokenspeed::SchedulerConfig::demote_superseded_state_checkpoints)
         .def_rw("evict_host_tail_checkpoints_first", &tokenspeed::SchedulerConfig::evict_host_tail_checkpoints_first)
         .def_rw("prefix_cache_evict_policy", &tokenspeed::SchedulerConfig::prefix_cache_evict_policy)
+        .def_rw("kv_cache_proactive_eviction_watermark",
+                &tokenspeed::SchedulerConfig::kv_cache_proactive_eviction_watermark)
+        .def_rw("kv_cache_proactive_eviction_fraction",
+                &tokenspeed::SchedulerConfig::kv_cache_proactive_eviction_fraction)
         .def_rw("prefix_cache_gds_prefill_cost", &tokenspeed::SchedulerConfig::prefix_cache_gds_prefill_cost)
         .def_rw("prefix_cache_gds_disk_block_costs", &tokenspeed::SchedulerConfig::prefix_cache_gds_disk_block_costs)
         .def_rw("checkpoint_retention_requests", &tokenspeed::SchedulerConfig::checkpoint_retention_requests)
@@ -507,6 +523,7 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
         .def_ro("host_resident", &tokenspeed::CacheEvictor::DeviceEvictionCounts::host_resident);
     nb::class_<tokenspeed::CacheEvictor::DeviceEvictionStats>(m, "DeviceEvictionStats")
         .def_ro("admission", &tokenspeed::CacheEvictor::DeviceEvictionStats::admission)
+        .def_ro("watermark", &tokenspeed::CacheEvictor::DeviceEvictionStats::watermark)
         .def_ro("request_reclaim", &tokenspeed::CacheEvictor::DeviceEvictionStats::request_reclaim)
         .def_ro("request_reclaim_for_write_back",
                 &tokenspeed::CacheEvictor::DeviceEvictionStats::request_reclaim_for_write_back)
@@ -1045,7 +1062,7 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
         });
 
     nb::class_<tokenspeed::Scheduler>(m, "Scheduler")
-        .def(nb::init<tokenspeed::SchedulerConfig>(), nb::arg("config"))
+        .def(nb::init<const tokenspeed::SchedulerConfig&>(), nb::arg("config"))
         .def("submit_requests",
              nb::overload_cast<const std::vector<tokenspeed::RequestSpec>&>(&tokenspeed::Scheduler::SubmitRequests),
              nb::arg("request_specs"))
@@ -1060,16 +1077,11 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
             },
             nb::call_guard<nb::gil_scoped_release>())
         .def("advance", &tokenspeed::Scheduler::Advance, nb::arg("event"))
+        .def("take_early_shared_l2_writes", &tokenspeed::Scheduler::TakeEarlySharedL2Writes)
         .def("start_shared_l2_lookups",
-             // [(request_id, prefix_hashes, tokens, max_tokens)].
-             [](tokenspeed::Scheduler& s) {
-                 nb::list lookups;
-                 for (const tokenspeed::SharedL2Lookup& lookup : s.StartSharedL2Lookups()) {
-                     lookups.append(nb::make_tuple(lookup.request_id, lookup.prefix_hashes,
-                                                   SharedL2TokenBytes(lookup.tokens), lookup.max_tokens));
-                 }
-                 return lookups;
-             })
+             [](tokenspeed::Scheduler& s) { return SharedL2LookupTuples(s.StartSharedL2Lookups()); })
+        .def("start_provisional_shared_l2_lookups",
+             [](tokenspeed::Scheduler& s) { return SharedL2LookupTuples(s.StartProvisionalSharedL2Lookups()); })
         .def(
             "apply_shared_l2_answers",
             // answers: [(request_id, ticket, num_tokens, kv_tokens, tail, [(key, bucket, pool_page)])], the
