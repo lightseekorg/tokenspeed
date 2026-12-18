@@ -31,9 +31,9 @@ that uses port `25000` for distributed initialization. Choose a layout:
 
 - **TP16**: Lower TTFT and TPOT at batch sizes 1 and 2. One replica runs
   across both nodes and owns the whole batch. `--ep-size` defaults to 1, so
-  the experts stay tensor-parallel over all GPUs with no all-to-all. Keep
-  `--moe-backend auto`: the block-scale FP8 `deep_gemm` experts need
-  `--all2all-backend deepep`.
+  the experts stay tensor-parallel over all GPUs with no all-to-all. Leave
+  `--moe-backend` at its default, `auto`: the block-scale FP8 `deep_gemm`
+  experts need `--all2all-backend deepep`.
 - **TP8 DP2 EP16 (DeepEP)**: Higher throughput from mid-sized batches upward.
   Two TP8 attention replicas run, experts are sharded across all 16 ranks,
   and DeepEP dispatch and combine route the experts instead of all-gather.
