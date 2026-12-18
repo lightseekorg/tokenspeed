@@ -621,6 +621,7 @@ def test_retained_bootstrap_retries_and_stops_before_evaluation(
         "PIP_LOG": str(pip_log),
         "SLEEP_LOG": str(sleep_log),
         "PIPELINE_LOG": str(pipeline_log),
+        "SLURMD_NODENAME": "node",
     }.items():
         monkeypatch.setenv(name, value)
     result = subprocess.run(commands[0], capture_output=True, text=True)
@@ -1345,3 +1346,45 @@ def test_print_progress_handles_accounting_delay(capsys, tmp_path):
     output = capsys.readouterr().out
     assert "UNKNOWN" in output
     assert "123" in output
+
+
+@pytest.mark.parametrize("nodes", [1, 4])
+def test_each_node_compiles_into_its_own_cache(tmp_path, nodes):
+    """Nodes share the cache mount, so concurrent compiles must not share files."""
+    script = render_script(
+        Task("test/ci/eval/example.yaml", "example", "eval", "gb300-4gpu", 4, nodes),
+        Path("/shared/source.tar"),
+        Path("/shared/runs"),
+        Path("/shared/cache"),
+        "ghcr.io/example/image@sha256:abc",
+    )
+    pattern = r"^(?:container|server)_command=\(\n(.*?)\n\)$"
+    [command] = [shlex.split(s) for s in re.findall(pattern, script, re.M | re.S)]
+    # Stand in for the pipeline at the container boundary: report the caches.
+    (tmp_path / "python3").write_text(
+        '#!/bin/bash\n[ "$1" = -c ] && exit 0\n'
+        'printf "%s\\n" "$TRITON_CACHE_DIR" "$FLASHINFER_WORKSPACE_BASE"\n'
+    )
+    (tmp_path / "python3").chmod(0o755)
+    env = {"PATH": f"{tmp_path}:{os.environ['PATH']}"}
+
+    caches = []
+    for node in ("gb300-r01-c001", "gb300-r01-c002"):
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            env={**env, "SLURMD_NODENAME": node},
+            check=True,
+        )
+        triton, flashinfer = result.stdout.splitlines()
+        # Both stay on the shared mount, so a node reuses its kernels later.
+        assert Path(triton).is_relative_to("/home/runner/.cache")
+        assert Path(flashinfer).is_relative_to("/home/runner/.cache")
+        caches.append((triton, flashinfer))
+    assert caches[0] == tuple(value.replace("c002", "c001") for value in caches[1])
+    assert set(caches[0]).isdisjoint(caches[1])
+
+    missing = subprocess.run(command, capture_output=True, text=True, env=env)
+    assert missing.returncode != 0
+    assert "SLURMD_NODENAME" in missing.stderr
