@@ -403,7 +403,7 @@ const kimiK31Amd = (dflash: boolean): Variant => {
     platforms: ["mi355x"],
     topology: "8 GPUs",
     weights: dflash ? "DFlash2 draft" : "DSpark draft",
-    bin: "tokenspeed serve",
+    bin: "ts serve",
     env: amdAgenticEnv,
     model: "moonshotai/Kimi-K3.1-Pro",
     args: [
@@ -554,7 +554,7 @@ const kimiK31AmdPd: Variant = {
   platforms: ["mi355x"],
   topology: "Prefill and decode nodes × 8 GPUs",
   weights: "DSpark draft, PD disaggregation",
-  bin: "tokenspeed serve --headless",
+  bin: "ts serve --headless",
   env: [
     ...amdAgenticEnv,
     "MC_DISABLE_HIP=1",
@@ -844,7 +844,7 @@ export const recipes: Recipe[] = [
         platforms: ["gb200", "gb300", "mi355x"],
         topology: "1 {node} node × 8 GPUs",
         weights: "MXFP4 MoE",
-        bin: "tokenspeed serve",
+        bin: "ts serve",
         model: "deepseek-ai/DeepSeek-V4.1-Flash-1214",
         args: [
           "--served-model-name deepseek-v41-flash",
@@ -981,7 +981,7 @@ export const recipes: Recipe[] = [
         platforms: ["gb200", "gb300"],
         topology: "4 GPUs",
         weights: "NVFP4",
-        bin: "tokenspeed serve",
+        bin: "ts serve",
         model: "nvidia/Kimi-K2.7-Code-NVFP4",
         args: [
           "--trust-remote-code",
@@ -1042,7 +1042,7 @@ export const recipes: Recipe[] = [
         platforms: ["gb300"],
         topology: "1 {node} node × 8 GPUs",
         weights: "Base checkpoint",
-        bin: "tokenspeed serve",
+        bin: "ts serve",
         setup: ["pip install flash-linear-attention"],
         model: "moonshotai/Kimi-K3",
         args: [
@@ -1083,7 +1083,7 @@ export const recipes: Recipe[] = [
         platforms: ["mi355x"],
         topology: "8 GPUs",
         weights: "EAGLE3 draft",
-        bin: "tokenspeed serve",
+        bin: "ts serve",
         model: "moonshotai/Kimi-K3",
         args: [
           "--served-model-name kimi-k3",
@@ -1125,7 +1125,7 @@ export const recipes: Recipe[] = [
         platforms: ["mi355x"],
         topology: "8 GPUs",
         weights: "No draft (TP8/EP8)",
-        bin: "tokenspeed serve",
+        bin: "ts serve",
         model: "moonshotai/Kimi-K3",
         args: [
           "--served-model-name kimi-k3",
@@ -1149,7 +1149,7 @@ export const recipes: Recipe[] = [
         platforms: ["mi355x"],
         topology: "8 GPUs",
         weights: "Gluon Petit MegaMoE",
-        bin: "tokenspeed serve",
+        bin: "ts serve",
         env: ["TORCH_NCCL_BLOCKING_WAIT=1"],
         model: "moonshotai/Kimi-K3",
         args: [
@@ -1184,7 +1184,7 @@ export const recipes: Recipe[] = [
         platforms: ["gb200", "gb300"],
         topology: "1 {node} node × 8 GPUs",
         weights: "DSpark draft",
-        bin: "tokenspeed serve",
+        bin: "ts serve",
         setup: ["pip install flash-linear-attention"],
         model: "moonshotai/Kimi-K3.1-Pro",
         args: kimiK31NvidiaArgs,
@@ -1197,7 +1197,7 @@ export const recipes: Recipe[] = [
         topology: "2 {tray} trays × 4 GPUs",
         weights: "DSpark draft",
         nodes: 2,
-        bin: "tokenspeed serve",
+        bin: "ts serve",
         setup: ["pip install flash-linear-attention"],
         model: "moonshotai/Kimi-K3.1-Pro",
         args: [
@@ -1214,7 +1214,7 @@ export const recipes: Recipe[] = [
         topology: "2 {tray} trays × 4 GPUs",
         weights: "DSpark draft",
         nodes: 2,
-        bin: "tokenspeed serve",
+        bin: "ts serve",
         setup: ["pip install flash-linear-attention"],
         model: "moonshotai/Kimi-K3.1-Pro",
         args: [
@@ -1260,7 +1260,7 @@ export const recipes: Recipe[] = [
         platforms: ["gb200", "gb300"],
         topology: "4 GPUs",
         weights: "NVFP4",
-        bin: "tokenspeed serve",
+        bin: "ts serve",
         model: "nvidia/MiniMax-M3-NVFP4",
         args: [
           "--tensor-parallel-size 4",
@@ -1319,7 +1319,7 @@ export const recipes: Recipe[] = [
         platforms: ["gb200", "gb300"],
         topology: "4 GPUs",
         weights: "MXFP8 + NVFP4 experts",
-        bin: "tokenspeed serve",
+        bin: "ts serve",
         setup: ["model_dir=$(hf download MiniMaxAI/MiniMax-M3.1-Flash --quiet)"],
         model: '"$model_dir"',
         args: [
@@ -1533,7 +1533,7 @@ export const recipes: Recipe[] = [
         topology: "2 {node} nodes × 8 GPUs",
         weights: "FP8 · TP16",
         nodes: 2,
-        bin: "tokenspeed serve",
+        bin: "ts serve",
         model: "Qwen/Qwen3.8-2.4T-A95B",
         args: qwen38Args(["--attn-tp-size 16", "--moe-backend auto"]),
         verify: "curl --fail http://<node0-host>:8000/readiness",
@@ -1545,7 +1545,7 @@ export const recipes: Recipe[] = [
         topology: "2 {node} nodes × 8 GPUs",
         weights: "FP8 · TP8 DP2 EP16 (DeepEP)",
         nodes: 2,
-        bin: "tokenspeed serve",
+        bin: "ts serve",
         model: "Qwen/Qwen3.8-2.4T-A95B",
         args: qwen38Args([
           "--attn-tp-size 8",
@@ -1576,7 +1576,7 @@ export const recipes: Recipe[] = [
         platforms: ["gb200", "gb300"],
         topology: "1 GPU",
         weights: "FP8",
-        bin: "tokenspeed serve",
+        bin: "ts serve",
         model: "Qwen/Qwen3.8-27B-FP8",
         args: [
           "--served-model-name Qwen/Qwen3.8-27B-FP8",
@@ -1819,7 +1819,7 @@ export const recipes: Recipe[] = [
         platforms: ["gb200", "gb300", "mi355x"],
         topology: "4 GPUs",
         weights: "MXFP4",
-        bin: "tokenspeed serve",
+        bin: "ts serve",
         model: "openai/gpt-oss-120b",
         args: [
           "--served-model-name gpt-oss-120b",
@@ -1839,7 +1839,7 @@ export const recipes: Recipe[] = [
         platforms: ["mi355x"],
         topology: "8 GPUs",
         weights: "MXFP4 · Gluon Petit MegaMoE",
-        bin: "tokenspeed serve",
+        bin: "ts serve",
         env: ["TORCH_NCCL_BLOCKING_WAIT=1"],
         model: "openai/gpt-oss-120b",
         args: [
@@ -1869,7 +1869,7 @@ export const recipes: Recipe[] = [
         platforms: ["gb200", "gb300", "mi355x"],
         topology: "1 GPU",
         weights: "MXFP4",
-        bin: "tokenspeed serve",
+        bin: "ts serve",
         model: "openai/gpt-oss-20b",
         args: [
           "--served-model-name gpt-oss-20b",
@@ -2037,7 +2037,7 @@ export const recipes: Recipe[] = [
         platforms: ["gb200", "gb300"],
         topology: "1 GPU",
         weights: "NVFP4",
-        bin: "tokenspeed serve",
+        bin: "ts serve",
         model: "nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4",
         args: [
           "--trust-remote-code",
