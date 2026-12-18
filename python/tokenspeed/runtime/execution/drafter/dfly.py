@@ -170,6 +170,10 @@ class DFly(BaseDrafter):
 
     @override
     def wire_target(self, target_model: torch.nn.Module) -> None:
+        if target_model.logits_processor.dp_lm_head_tp:
+            raise ValueError(
+                "DFLY does not support --lm-head-tp-size > 1 with attention DP"
+            )
         self.target_model = target_model
         self.lm_head = target_model.lm_head
         self.logits_processor = target_model.logits_processor

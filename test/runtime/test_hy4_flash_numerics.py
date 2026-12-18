@@ -530,7 +530,7 @@ def _make_vocab_heads(
         (128, 0, 128, "prepared_argmax"),
         (17, 0, 17, "prepared_argmax"),  # Rank 1 contains only padding.
         (106, 0, 106, "greedy"),
-        (67, 39, 103, "greedy"),  # Added tokens split across TP shards.
+        (106, 0, 103, "greedy"),  # Padded tail beyond valid_vocab must not win.
         (106, 0, 103, "sample"),
     ],
 )
