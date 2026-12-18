@@ -69,6 +69,7 @@ from tokenspeed_kernel.ops.sampling.triton.generic import (
 from tokenspeed_kernel.ops.sampling.triton.gumbel import (
     gumbel_sample_from_pools,
     gumbel_sample_from_pools_compact,
+    gumbel_sample_from_pools_in_nucleus,
     gumbel_scratch_shape,
 )
 from tokenspeed_kernel.ops.sampling.triton.logprob_topk import logprob_topk
@@ -100,6 +101,10 @@ from tokenspeed_kernel.ops.sampling.triton.topk_topp import (
 from tokenspeed_kernel.ops.sampling.triton.topp import (
     gumbel_sample_top_p_parallel_from_pools,
 )
+from tokenspeed_kernel.ops.sampling.triton.topp_threshold import (
+    top_p_threshold_scratch_shapes,
+    top_p_thresholds_from_pools,
+)
 from tokenspeed_kernel.ops.sampling.triton.tree_verify import verify_tree
 from tokenspeed_kernel.ops.sampling.triton.verify import (
     verify_chain_row_decisions,
@@ -113,12 +118,15 @@ __all__ = [
     "tree_verify_coins",
     "gather_and_expand_scalars",
     "gumbel_sample_from_pools",
+    "gumbel_sample_from_pools_in_nucleus",
     "gumbel_sample_from_pools_compact",
     "gumbel_scratch_shape",
     "gumbel_sample_min_p_from_pools",
     "gumbel_sample_min_p_from_pools_parallel",
     "gumbel_sample_from_pools_generic",
     "gumbel_sample_top_p_parallel_from_pools",
+    "top_p_threshold_scratch_shapes",
+    "top_p_thresholds_from_pools",
     "gumbel_sample_top_k_top_p_from_candidates",
     "gumbel_sample_top_k_top_p_from_pools",
     "gumbel_sample_top_k_top_p_qrita_from_pools",
