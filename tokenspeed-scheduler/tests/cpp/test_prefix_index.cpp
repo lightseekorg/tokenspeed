@@ -1019,7 +1019,7 @@ TEST(PrefixCacheIndexDeviceOrderTest, RankTracksTiesRelocationAndRemoval) {
                                            .has_disk_tier = false,
                                            .queue_dead_candidates = false},
                       nullptr};
-    tree.EnableDeviceSegmentRanking();
+    tree.EnableDeviceSegmentRanking(/*reuse_device_pins=*/true);
     PrefixCacheIndex index(kGroupId);
     index.TrackBoundaries(tree, device, /*host_pool=*/nullptr, /*disk_pool=*/nullptr, /*state=*/false, /*closed=*/true);
     std::vector<CacheKey> keys;
@@ -1035,8 +1035,8 @@ TEST(PrefixCacheIndexDeviceOrderTest, RankTracksTiesRelocationAndRemoval) {
         }
     }
     const auto check = [&] {
-        for (const auto& [rank, node] : tree.RankedDeviceSegments()) {
-            const auto members = node->DeviceMembers();
+        for (const auto& [rank, segment] : tree.RankedDeviceSegments()) {
+            const auto members = segment.node->DeviceMembers();
             ASSERT_FALSE(members.empty());
             EXPECT_EQ(rank, std::ranges::min_element(members, {}, &BoundaryTree::DeviceMember::Rank)->Rank());
         }
@@ -1077,7 +1077,8 @@ TEST(PrefixCacheIndexDeviceOrderTest, RankTracksTiesRelocationAndRemoval) {
 TEST(PrefixCacheIndexCommonOrderTest, DeviceHitRefreshesOnlyMatchedPeersWithoutPinningThem) {
     for (const bool paired : {false, true}) {
         SCOPED_TRACE(paired);
-        BlockPool device(5, {1}), host(5, {1});
+        BlockPool device(5, {1});
+        BlockPool host(5, {1});
         PrefixCacheIndex index(kGroupId);
         if (paired) index.TrackCommonEntries(device, host);
         const std::vector<CacheKey> keys{KeyOf("past"), KeyOf("older"), KeyOf("skip"), KeyOf("newer"), KeyOf("absent")};

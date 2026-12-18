@@ -409,10 +409,10 @@ For write-back with only prefix-closed cached groups and up to 32 cached
 blocks per page, evicting any Device block at a boundary removes the same
 subtree. `selectClosedSegments` ranks each boundary by its earliest block
 in LRU order. Request reclaims and lone-request recovery use the block walk.
-Each admission checks its own protected hits and capacity. Across plans,
-`BoundaryTree` remembers which block pins a subtree, rechecks its reference
-count on each lookup, and clears affected paths on removal. Peer exports
-disable pin reuse.
+Protected hits block ancestors for one admission. After each attempt,
+`BoundaryTree` remembers one pin per blocked Device subtree, rechecks it
+on reuse, and clears the path on removal. Peer exports disable pin reuse
+because a peer can release a reference during a scan.
 
 Replicated groups have one ownership bucket: every Host hit needs a Device
 destination in that bucket, without looking up or temporarily owning the Host
@@ -2260,7 +2260,9 @@ empty parents fit with zero eviction. Before selecting victims, a relaxed
 capacity bound may reject an impossible admission. It overestimates removable
 cache entries and credits this step's releasable State input and newly expired
 window slots, never the live history or State output. Expired slots may still
-be shared or null; bucket, cache pin and segment restrictions are relaxed.
+be shared or null. The bound ignores bucket and segment constraints.
+It counts unpinned entries when pin reuse is enabled and uses the available
+order otherwise, since the pin counter can lag a peer's release.
 The bound counts the allocator's unreclaimed expired-slot range; the full
 pass filters that same range by ownership. State inputs use the same
 release-eligibility check in both passes, so the bound cannot fall below the

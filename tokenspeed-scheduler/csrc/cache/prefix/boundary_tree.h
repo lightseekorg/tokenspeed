@@ -35,7 +35,6 @@
 #include <span>
 #include <string>
 #include <utility>
-#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -171,15 +170,22 @@ public:
             };
         }
     };
-    using DeviceOrder = std::map<DeviceRank, const Node*>;
-
+    // Keep the blocking reference with the rank so skipping a pinned root
+    // needs neither a separate allocation nor a lookup through the node.
     struct DeviceSegment {
+        const Node* node;
+        const CacheBlockRef* pinned_block{nullptr};
         std::vector<DeviceMember> members;
-        DeviceOrder::iterator position;
+
+        const CacheBlockRef* LivePin() const noexcept {
+            return pinned_block && !pinned_block->unique() ? pinned_block : nullptr;
+        }
     };
+    using DeviceOrder = std::map<DeviceRank, DeviceSegment>;
 
     struct Node {
-        Node(const ContentHash& hash, BoundaryTree& tree) : hash{hash}, tree_{&tree} {}
+        Node(const ContentHash& hash, BoundaryTree& tree)
+            : hash{hash}, device_segment_{tree.device_order_.end()}, tree_{&tree} {}
 
         // Some group indexes this hash on the Device tier.
         bool OnDevice() const noexcept { return entries_[kDevice] > 0; }
@@ -246,8 +252,8 @@ public:
         std::int32_t PendingCheckpointStores() const noexcept { return pending_checkpoint_stores_; }
 
         std::span<const DeviceMember> DeviceMembers() const noexcept {
-            if (!device_segment_) return {};
-            return device_segment_->members;
+            if (device_segment_ == tree_->device_order_.end()) return {};
+            return device_segment_->second.members;
         }
 
         // The node's key in the tree's index, fixed for its lifetime.
@@ -295,7 +301,7 @@ public:
         friend class Hold;
 
         friend class DeviceRegistration;
-        std::unique_ptr<DeviceSegment> device_segment_;
+        DeviceOrder::iterator device_segment_;
 
         // What holds the node, written only through its holds: index entries
         // by tier, and those of State and of prefix-closed groups among them;
@@ -324,16 +330,17 @@ public:
         ~DeviceRegistration() {
             if (!node_) return;
             node_->tree_->forgetDevicePins(node_);
-            auto& segment = *node_->device_segment_;
-            auto member = std::ranges::find(segment.members, block_, &DeviceMember::block);
-            FatalCheck(member != segment.members.end(), "a registered Device block has a boundary member");
-            const bool was_first = member->Rank() == segment.position->first;
-            segment.members.erase(member);
-            if (segment.members.empty()) {
+            auto& position = node_->device_segment_;
+            auto& members = position->second.members;
+            auto member = std::ranges::find(members, block_, &DeviceMember::block);
+            FatalCheck(member != members.end(), "a registered Device block has a boundary member");
+            const bool was_first = member->Rank() == position->first;
+            members.erase(member);
+            if (members.empty()) {
                 auto& tree = *node_->tree_;
-                if (tree.device_hint_ == segment.position) tree.device_hint_ = tree.device_order_.end();
-                tree.device_order_.erase(segment.position);
-                node_->device_segment_.reset();
+                if (tree.device_hint_ == position) tree.device_hint_ = tree.device_order_.end();
+                tree.device_order_.erase(position);
+                position = tree.device_order_.end();
             } else if (was_first) {
                 Rekey();
             }
@@ -342,22 +349,21 @@ public:
         void Attach(Node& node, DeviceMember member) {
             auto& tree = *node.tree_;
             if (!tree.RanksDeviceSegments()) return;
-            if (!node.device_segment_) {
-                auto segment = std::make_unique<DeviceSegment>();
-                segment->members.reserve(static_cast<std::size_t>(tree.config_.closed_blocks_per_page));
-                segment->members.push_back(member);
-                auto [it, inserted] = tree.device_order_.emplace(member.Rank(), &node);
+            if (node.device_segment_ == tree.device_order_.end()) {
+                DeviceSegment segment{.node = &node, .members = {}};
+                segment.members.reserve(static_cast<std::size_t>(tree.config_.closed_blocks_per_page));
+                segment.members.push_back(member);
+                auto [it, inserted] = tree.device_order_.emplace(member.Rank(), std::move(segment));
                 FatalCheck(inserted, "a Device block ranks only one boundary");
-                segment->position = it;
-                node.device_segment_ = std::move(segment);
+                node.device_segment_ = it;
             } else {
-                auto& members = node.device_segment_->members;
+                auto& members = node.device_segment_->second.members;
                 const auto key = [](const DeviceMember& m) { return std::pair{m.group_id, m.page_offset}; };
                 members.insert(std::ranges::lower_bound(members, key(member), {}, key), member);
             }
             node_ = &node;
             block_ = member.block;
-            if (member.Rank() < node.device_segment_->position->first) Rekey();
+            if (member.Rank() < node.device_segment_->first) Rekey();
         }
 
         // A non-leading member touched past the current minimum cannot
@@ -365,7 +371,7 @@ public:
         // reaches the full check, as do ties and demotions.
         void OnChange(std::uint64_t epoch, CacheBlockLocation location) noexcept {
             if (!node_) return;
-            const DeviceRank& first = node_->device_segment_->position->first;
+            const DeviceRank& first = node_->device_segment_->first;
             if (epoch > first.last_access_epoch &&
                 (location.lcm_block_id != first.lcm_block_id || location.slot_index != first.slot_index)) {
                 return;
@@ -376,56 +382,60 @@ public:
     private:
         void Rekey() noexcept {
             if (!node_) return;
-            auto& segment = *node_->device_segment_;
-            auto rank = segment.members.front().Rank();
-            for (const auto& member : std::span{segment.members}.subspan(1)) {
+            auto& position = node_->device_segment_;
+            const auto& members = position->second.members;
+            auto rank = members.front().Rank();
+            for (const auto& member : std::span{members}.subspan(1)) {
                 if (*member.epoch <= rank.last_access_epoch) rank = std::min(rank, member.Rank());
             }
-            if (rank == segment.position->first) return;
+            if (rank == position->first) return;
             auto& order = node_->tree_->device_order_;
             auto& hint = node_->tree_->device_hint_;
-            if (hint == segment.position) hint = order.end();
-            auto handle = order.extract(segment.position);
+            if (hint == position) hint = order.end();
+            auto handle = order.extract(position);
             handle.key() = rank;
             hint = order.insert(hint, std::move(handle));
-            FatalCheck(hint->second == node_, "a Device boundary has a unique eviction rank");
-            segment.position = hint;
+            FatalCheck(hint->second.node == node_, "a Device boundary has a unique eviction rank");
+            position = hint;
         }
 
         Node* node_{nullptr};
         const CacheBlockRef* block_{nullptr};
     };
 
-    void EnableDeviceSegmentRanking() {
+    void EnableDeviceSegmentRanking(bool reuse_device_pins) {
         _assert(node_storage_.empty(), "Device ranking starts before publication");
+        _assert(config_.closed_blocks_per_page > 0, "a ranked Device page needs prefix-closed blocks");
         ranks_device_segments_ = true;
-        device_pins_ = std::make_unique<DevicePins>();
+        reuse_device_pins_ = reuse_device_pins;
     }
     bool RanksDeviceSegments() const noexcept { return ranks_device_segments_; }
     const DeviceOrder& RankedDeviceSegments() const noexcept { return device_order_; }
-    void DisableDevicePinReuse() noexcept { device_pins_.reset(); }
+    bool ReusesDevicePins() const noexcept { return reuse_device_pins_; }
 
     // Borrow one index entry per blocked subtree. Its external owners can
     // change between admissions, so check the live reference on every hit.
     const CacheBlockRef* DeviceSubtreePin(const Node* node) const {
-        if (!device_pins_) return nullptr;
-        const auto it = device_pins_->find(node);
-        return it != device_pins_->end() && !it->second->unique() ? it->second : nullptr;
+        return node->device_segment_ == device_order_.end() ? nullptr : node->device_segment_->second.LivePin();
     }
     bool IsDeviceSubtreePinned(const Node* node) const { return DeviceSubtreePin(node) != nullptr; }
 
-    void RememberDevicePin(const Node* node, const CacheBlockRef* pin) const {
-        if (!device_pins_) return;
+    struct DevicePin {
+        const Node* node;
+        const CacheBlockRef* block;
+    };
+
+    void RememberDevicePin(DevicePin pin) {
         // A sibling's release or removal can leave a live pin below an
         // expired or missing ancestor. Walk past the initial live entries.
         bool updated = false;
-        for (; node && node->device_segment_; node = node->parent) {
-            auto& current = (*device_pins_)[node];
-            if (current && !current->unique()) {
+        for (const Node* node = pin.node; node && node->device_segment_ != device_order_.end(); node = node->parent) {
+            auto& segment = node->device_segment_->second;
+            if (segment.LivePin()) {
                 if (updated) break;
                 continue;
             }
-            current = pin;
+            segment.pinned_block = pin.block;
             updated = true;
         }
     }
@@ -1191,15 +1201,16 @@ private:
     // released. On detach, clear ancestors up to the first unmarked node
     // before the path breaks or the index entry goes away.
     void forgetDevicePins(const Node* node) noexcept {
-        if (!device_pins_) return;
-        while (node && device_pins_->erase(node)) node = node->parent;
+        while (node && node->device_segment_ != device_order_.end() && node->device_segment_->second.pinned_block) {
+            node->device_segment_->second.pinned_block = nullptr;
+            node = node->parent;
+        }
     }
 
     Config config_;
     bool ranks_device_segments_{false};
+    bool reuse_device_pins_{false};
     DeviceOrder device_order_;
-    using DevicePins = std::unordered_map<const Node*, const CacheBlockRef*>;
-    std::unique_ptr<DevicePins> device_pins_;
     // A hit refreshes consecutive boundaries in the same access epoch.
     DeviceOrder::iterator device_hint_{device_order_.end()};
     CheckpointTree* checkpoints_;

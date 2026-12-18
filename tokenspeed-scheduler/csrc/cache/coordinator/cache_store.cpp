@@ -106,7 +106,7 @@ CacheStore::GroupMetadata CacheStore::buildGroupMetadata(std::span<const CacheGr
 
 CacheStore::CacheStore(std::vector<CacheGroup> groups, std::int32_t prefix_granularity, BlockPool& pool,
                        BlockPool* host_pool, BlockPool* disk_pool, BlockPool* snapshot_pool, bool write_back_evictions,
-                       std::int32_t checkpoint_retention_leaf_distance)
+                       std::int32_t checkpoint_retention_leaf_distance, bool reuse_device_pins)
     : write_back_evictions_{write_back_evictions},
       pool_{pool},
       host_pool_{host_pool},
@@ -136,7 +136,9 @@ CacheStore::CacheStore(std::vector<CacheGroup> groups, std::int32_t prefix_granu
         for (const CacheGroup& group : groups_) {
             if (!group.Spec().replayable) blocks += BlocksPerBoundary(group.Id());
         }
-        if (blocks > 0 && blocks <= kMaxRankedBlocksPerPage) boundary_tree_.EnableDeviceSegmentRanking();
+        if (blocks > 0 && blocks <= kMaxRankedBlocksPerPage) {
+            boundary_tree_.EnableDeviceSegmentRanking(reuse_device_pins);
+        }
     }
     for (CacheGroup& group : groups_) {
         const CacheGroupSpec& spec = group.Spec();

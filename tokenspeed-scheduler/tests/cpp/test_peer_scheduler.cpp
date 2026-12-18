@@ -33,7 +33,10 @@
 #include <variant>
 #include <vector>
 
+#include "cache/coordinator/admission_planner.h"
 #include "cache/prefix/prefix_hasher.h"
+#include "cache/tier/peer_exports.h"
+#include "cache_test_access.h"
 #include "integration_test_helper.h"
 #include "cache_event_test_sink.h"
 #include "unit_test_helper.h"
@@ -736,6 +739,40 @@ TEST(VersionedPeerLanding, AnOfferAlreadyQueuedBeforeFreezeFallsBackWithoutAnoth
     EXPECT_EQ(PrefillRows(plan), (std::vector<std::pair<std::string, std::int32_t>>{{"queued", 0}}));
     EXPECT_EQ(reader.GetPeerStats().frozen_targets, 1u);
     EXPECT_EQ(reader.GetPeerStats().landing_requests, 0u);
+}
+
+TEST(PeerSchedulerConfigTest, RankedAdmissionRechecksPeerPinsBeforeTheOwnerCallback) {
+    auto config = PeerConfigFor("holder");
+    config.host_write_policy = SchedulerConfig::HostWritePolicy::kWriteBack;
+    config.device_allocator.total_pages = config.cache_groups.front().total_pages = 2;
+    Scheduler scheduler{config};
+    auto& cache = SchedulerTestAccess::Coordinator(scheduler);
+    auto& device = SchedulerTestAccess::Pool(scheduler);
+    const auto& tree = cache.Store().Boundaries();
+    ASSERT_TRUE(tree.RanksDeviceSegments());
+    const CacheKey key{.group_id = 0, .content_hash = ContentHash{"peer"}};
+    auto pins = device.AcquireBlocks(0, 1);
+    ASSERT_EQ(pins.size(), 1u);
+    cache.CacheDeviceBlock(pins.front(), key, 0, CacheBoundaryKind::kChunk, 1);
+    std::vector<BlockTable> tables(1);
+    ASSERT_FALSE(AdmitForTest(cache, tables, kP));
+    EXPECT_FALSE(tree.IsDeviceSubtreePinned(tree.Find(key.content_hash)));
+
+    // The peer has dropped its reference. The counter still includes the
+    // pending callback until the owner closes the ticket before commit.
+    PeerPinRelease ticket(pins);
+    ASSERT_TRUE(ticket.Release());
+    EXPECT_EQ(cache.GroupPrefixIndex(0).NumPinnedEntries(device), 1);
+    const std::array demands{GroupDemand{.table = &tables[0], .extent = DenseGrowth{kP}}};
+    auto plan = planAdmission(cache.Store(), CheckpointAging{}, cache.Prober().ProbePrefix({}), demands, std::nullopt,
+                              std::nullopt, {}, {}, /*evicts_segments=*/true);
+    ticket.Close();
+    ASSERT_TRUE(plan);
+    ASSERT_EQ(plan->eviction.victims.size(), 1u);
+    CacheCoordinatorTestAccess::CommitAdmission(cache, std::move(*plan), demands, RequestProgress{},
+                                                CacheCoordinatorTestAccess::NextAccessEpoch(cache));
+    EXPECT_EQ(tables[0].NumBlocks(), 1);
+    cache.Free(tables);
 }
 
 TEST(PeerSchedulerConfigTest, ReadersRejectDeviceLandingEvenWithEnoughDevicePages) {
