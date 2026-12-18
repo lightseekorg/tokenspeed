@@ -57,7 +57,9 @@ use ts_control::{
     batch_log::BatchLogConfig,
     control::ControlConfig,
     eplb::{Algorithm, Controller, EplbConfig, EplbSpecs, COMMIT_DELAY_FORWARDS},
-    event_loop::{EventLoop, LoopConfig, LoopError, PrefillDelay, Ranks, Subsystems},
+    event_loop::{
+        async_complete_eligible, EventLoop, LoopConfig, LoopError, PrefillDelay, Ranks, Subsystems,
+    },
     grammar::{GrammarConfig, Grammars, ReasoningGrammar},
     ingress::{IngressLimits, LogprobServability},
     json_framing::{JsonFraming, MessageBoundary},
@@ -997,6 +999,23 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
                     role,
                     replica_memory_transitions,
                 )?;
+                if let Some(width) = config
+                    .spec_num_tokens
+                    .filter(|&width| config.require_remote_draft_probs && width > 1)
+                {
+                    let k = config.limits.logprobs.full_vocab_top_k;
+                    ts_pd::validate_draft_status(
+                        width,
+                        config.limits.vocab_size as usize,
+                        config.limits.enable_output_logprobs,
+                        if k == 0 {
+                            0
+                        } else {
+                            ts_wire::topk::row_bytes(k)
+                        },
+                    )
+                    .map_err(pyo3::exceptions::PyValueError::new_err)?;
+                }
                 if let Some(peer) = &peer_sharing {
                     config.controls.shared_weight_version = Some(peer.weight_version().to_owned());
                 }
@@ -1097,12 +1116,22 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
     // when it joined the pool at device build is the loop's; the data plane
     // keeps the handle, for the acknowledgments of the rank's loads.
     let shared_l2_client = shared_l2_handle.get().take_client();
+    // Per-forward completion signals feed only the forward stall check. Keep
+    // them on engines that may commit through async completion; elsewhere the
+    // stream wait and copy behind each forward slow short decode steps.
+    let forward_lane = async_complete_eligible(
+        peer_sharing.is_some(),
+        role,
+        config.dp_ranks.is_some(),
+        config.in_flight_depth,
+    );
     let data_plane = PythonDataPlane::start(
         data_plane,
         peers.streams,
         cache_events,
         replay_retirement,
         shared_l2_handle,
+        forward_lane,
     )
     .map_err(HostError::DataPlane)?;
     let metrics = exporter
@@ -1154,9 +1183,9 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
     let loop_config = LoopConfig {
         in_flight_depth: config.in_flight_depth,
         limits: config.limits,
-        required_draft_width: config
-            .spec_num_tokens
-            .filter(|&width| config.require_remote_draft_probs && width > 1),
+        required_draft_width: config.spec_num_tokens.filter(|&width| {
+            role == Role::Decode && config.require_remote_draft_probs && width > 1
+        }),
         kv_total_pages: config.kv_total_pages,
         kv_token_capacity: config.kv_token_capacity,
         ngram_context_len: config.ngram_context_len,

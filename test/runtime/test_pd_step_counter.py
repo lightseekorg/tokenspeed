@@ -72,6 +72,7 @@ class _HostStepCounter(StepCounter):
     # Substitute only the device and pinned allocations, which need an
     # accelerator; record_cache's arithmetic and host publication are retained.
     def __init__(self):
+        self._suspended = False
         self.d_ready_cache_step = torch.tensor(0, dtype=torch.int64)
         self.h_ready_cache_step = torch.tensor(0, dtype=torch.int64)
 

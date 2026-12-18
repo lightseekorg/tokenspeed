@@ -911,17 +911,14 @@ def test_logprobs_match_log_softmax_and_leave_logits_untouched():
 
 @pytest.mark.parametrize("draft_rank", [0, 3, 40, 150])
 def test_verify_first_token_marginal_matches_the_target(draft_rank):
-    """Verify uses the top-128 target law. A point proposal outside that
-    support must always reject, and its residual is the full supported law."""
+    """A point proposal can be accepted even outside the top 128."""
     torch.manual_seed(200)
     iters = 6000
     n = 2
     backend = _make_backend(max_n=n)
     row = (torch.randn(VOCAB) * 2.0).to(torch.bfloat16)
     row[300:] = -40.0
-    values, support = row.float().topk(128)
-    probs = torch.zeros(VOCAB)
-    probs[support] = torch.softmax(values, -1)
+    probs = torch.softmax(row.float(), -1)
     draft = int(row.float().topk(draft_rank + 1).indices[draft_rank].item())
     req = _prepare(backend, [_sp(f"sv{i}") for i in range(MAX_BS)], n=n)
     logits = row.cuda().expand(MAX_BS * n, VOCAB).contiguous()
@@ -949,8 +946,7 @@ def test_verify_first_token_marginal_matches_the_target(draft_rank):
     total = iters * MAX_BS
     dev = _chi2_deviate(counts, probs, total)
     assert abs(dev) < 5.0, dev
-    if draft_rank >= 128:
-        assert accepted == 0
+    assert counts[probs.argsort(descending=True)[128:]].sum() > 0
     p_draft = probs[draft].item()
     assert (
         abs(accepted / total - p_draft)

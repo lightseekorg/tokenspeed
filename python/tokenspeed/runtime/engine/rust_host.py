@@ -694,8 +694,8 @@ class HostConfig:
         stream_interval: The server's streaming interval.
         spec_num_tokens: The verify width with speculative decoding, else
             None.
-        require_remote_draft_probs: Whether Decode needs the remote proposals
-            and their dense probabilities for first verify.
+        require_remote_draft_probs: Whether this PD rank transfers dense
+            proposal probabilities for first verify.
         ngram_context_len: Predecessors Engram reads per token, 0 for a
             model without Engram.
         request_token_history: The model reads each request's committed

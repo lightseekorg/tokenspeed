@@ -174,14 +174,27 @@ def _sample(backend, case, logits_output, rows, device):
     return sampled.clone(), logits_output.next_token_logprobs.clone()
 
 
-def _verify(backend, case, logits_output, device):
+def _verify_inputs(backend, case, device):
+    from tokenspeed.runtime.sampling.tree_verify import DraftTreeQ
+
     req = _prepare(backend, N, device)
-    # Drafts: each row's best token, wrong from the fifth row of request 1.
+    # Sparse point masses keep verification on the shard selection path.
     candidates = case.whole.argmax(dim=-1).view(BS, N).roll(1, dims=1).int()
     candidates[1, 4:] = 0
+    q = DraftTreeQ.zeros(POOL + 1, N - 1, 1, N, device)
+    q.q[req, :, 0] = 1.0
+    q.q_ids[req, :, 0] = candidates[:, 1:]
+    q.slot[req, 1:] = torch.arange(N - 1, dtype=torch.int32, device=device)
+    info = _info(req, case.mask, case.vocab, device)
+    info.draft_q = q
+    return info, candidates
+
+
+def _verify(backend, case, logits_output, device):
+    info, candidates = _verify_inputs(backend, case, device)
     predict, accept_length = backend.verify(
         logits_output,
-        _info(req, case.mask, case.vocab, device),
+        info,
         candidates,
         tree=None,
     )
@@ -228,10 +241,7 @@ def _check_graph(rank, world_size, device, group, **_):
     eager = _verify(
         backend, case, LogitsProcessorOutput(None, vocab_shard=shard), device
     )
-    req = _prepare(backend, N, device)
-    info = _info(req, case.mask, case.vocab, device)
-    candidates = case.whole.argmax(dim=-1).view(BS, N).roll(1, dims=1).int()
-    candidates[1, 4:] = 0
+    info, candidates = _verify_inputs(backend, case, device)
     output = LogitsProcessorOutput(next_token_logits=None, vocab_shard=shard)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):

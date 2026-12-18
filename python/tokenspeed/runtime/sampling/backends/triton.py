@@ -361,6 +361,13 @@ class TritonSamplingBackend(SamplingBackend):
                         ),
                         info(mask, 1),
                     )
+                    # Prefill samples one anchor. Trees warm their own verifier
+                    # with a real topology during the dummy forward.
+                    if (
+                        self.config.max_draft_tokens_per_req == 1
+                        or self.config.draft_tree
+                    ):
+                        continue
                     self.verify(
                         LogitsProcessorOutput(
                             next_token_logits=None, vocab_shard=shard

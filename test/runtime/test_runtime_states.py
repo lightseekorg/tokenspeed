@@ -158,6 +158,27 @@ def _recorded_states() -> RuntimeStates:
     return states
 
 
+def test_verifier_owned_proposals_are_local_to_the_request_slot():
+    states = RuntimeStates(4, 32, 32, 3, "cpu")
+    states.context_only_prefill = True
+    states.init_draft_sample_ids(3)
+    slots = torch.tensor([3, 1])
+    ids = torch.tensor([[7, 9], [7, 9]], dtype=torch.int32)
+    masses = torch.zeros(5, 2, 32)
+    masses[slots[:, None], torch.arange(2), ids.long()] = 1.0
+    states.local_draft_mass = lambda rows, tokens: masses[
+        rows[:, None], torch.arange(2), tokens.long()
+    ]
+    states.record_draft_samples(slots, ids, step=0)
+    assert not states.invalid_draft_rows(slots, ids).any()
+    masses[1, 1, 9] = float("nan")
+    assert states.invalid_draft_rows(slots, ids).tolist() == [False, True]
+    with pytest.raises(ValueError, match="local proposal pool"):
+        states.write_remote_spec_candidate_ids(3, [5, 7, 9], bytes(2 * 32 * 4))
+    assert not states.spec_candidates_ready[3]
+    assert torch.equal(states.draft_sample_ids[slots], ids)
+
+
 def test_reset_states_restores_the_sentinel_rows_only():
     states = _recorded_states()
     probs = states.draft_probs

@@ -449,6 +449,57 @@ def test_sonic_packed_verify_rejects_unsupported_modes():
         )
 
 
+def test_packed_whole_vocab_replay_uses_the_live_bonus_and_counts_once():
+    vocab = 1024
+    backend = _make_backend(vocab)
+    params = [
+        _sp("plain", vocab),
+        _sp("short", vocab),
+        _sp("empty", vocab),
+        _sp("greedy", vocab, temperature=0),
+    ]
+    slots = _prepare(backend, params, MAX_N, [5, 1, 7, 3])
+    variant = backend.cuda_graph_replay_variant(MAX_N)
+    backend.prepare_capture_variant(MAX_BS, MAX_N, variant)
+    candidates = torch.tensor(
+        [[0, 601, 702, 803], [0, 900, 5, 6], [0, 1, 2, 3], [0, 42, 42, 42]],
+        device="cuda",
+        dtype=torch.int32,
+    )
+    starts = torch.tensor([0, 4, 6, 6, 8], device="cuda", dtype=torch.int64)
+    q = point_proposals(slots, candidates, POOL, vocab)
+    # Every genuine unfiltered proposal has p == q over the entire vocabulary.
+    q[5, :-1] = 1.0 / vocab
+    q[1, 0] = 1.0 / vocab
+    logits = torch.zeros((8, vocab), device="cuda", dtype=torch.bfloat16)
+    # At the short row's bonus even a matching stale proposal must be ignored.
+    logits[5, 5] = 80
+    logits[6:, 42] = 80
+    info = SamplingBatchInfo(
+        req_pool_indices=slots,
+        draft_probs=q,
+        valid_cache_lengths=torch.zeros(POOL + 1, device="cuda", dtype=torch.int32),
+        vocab_size=vocab,
+        device="cuda",
+    )
+    output = LogitsProcessorOutput(next_token_logits=logits)
+    backend.verify(output, info, candidates, tree=None, query_start_loc=starts)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        tokens, lengths = backend.verify(
+            output, info, candidates, tree=None, query_start_loc=starts
+        )
+    backend.state.decode_counts.zero_()
+    graph.replay()
+    assert lengths.tolist() == [4, 2, 0, 2]
+    actual = tokens.view(MAX_BS, MAX_N)
+    assert actual[0, :3].tolist() == [601, 702, 803]
+    assert actual[1:].tolist() == [[900, 5, 0, 0], [0, 0, 0, 0], [42, 42, 0, 0]]
+    assert backend.state.decode_counts[slots].sum(1).tolist() == lengths.tolist()
+    assert q[1, 1, 5] == 1.0
+    graph.reset()
+
+
 def test_sonic_packed_verify_cuda_graph_replay_and_no_compile():
     """Verify packed Sonic replays in CUDA graphs with zero Triton JITs."""
     vocab = 1024

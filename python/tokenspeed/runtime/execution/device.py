@@ -329,8 +329,8 @@ class DeviceSpecs:
         multimodal_encoder_dtype: The vision tower's dtype, or None.
         spec_num_steps: Draft steps per verify, 0 without speculation.
         spec_num_tokens: Verify width, 0 without speculation.
-        require_remote_draft_probs: Decode must receive a complete proposal
-            for each candidate in the first window.
+        require_remote_draft_probs: This rank sends or receives complete
+            proposal distributions for the first PD window.
         replay_retirement_enabled: The backend can leave pending recurrent
             replay that must be written back when the request exits.
         uses_eager_grammar: Grammar masks are filled inline by the forward
@@ -2956,10 +2956,7 @@ def build_device_side(
         multimodal_encoder_dtype=target.multimodal_encoder_dtype,
         spec_num_steps=spec_num_steps,
         spec_num_tokens=spec_num_tokens,
-        require_remote_draft_probs=(
-            server_args.disaggregation_mode == "decode"
-            and needs_pd_draft_probs(server_args, drafter_impl)
-        ),
+        require_remote_draft_probs=needs_pd_draft_probs(server_args, drafter_impl),
         replay_retirement_enabled=executor.attn_backend.replay_retirement_enabled(),
         uses_eager_grammar=executor.eager_grammar_buffers is not None,
         supports_disaggregation=views.token_to_kv_pool.arena.supports_disaggregation,

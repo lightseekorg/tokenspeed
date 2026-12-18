@@ -104,6 +104,7 @@ class TestEagleHarnessConfig:
         # Only exec mode 2 (up to 64 steps) meets the lane limit below the node limit.
         measure = {**harness, "speculative_exec_mode": 2}
         cases = [
+            (("EAGLE4", 1, 7, 8), {}, "Static EAGLE4"),
             (("EAGLE4", 4, 34, 64), measure, "128 lane slots"),
             (("EAGLE4", 8, 17, 64), harness, "1024 drafted nodes"),
             (("EAGLE4", 2, 65, 64), harness, "2..64 steps"),

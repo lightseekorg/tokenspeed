@@ -568,6 +568,28 @@ mod tests {
     }
 
     #[test]
+    fn draft_status_budget_includes_metadata_and_scores() {
+        use crate::validate_draft_status;
+
+        // Serialize all but the proposal frame. The last byte is its tag.
+        let mut status = StatusMessage::bare(MAX_ROOM, TransferPoll::Success, i64::MAX);
+        status.bootstrap_token = 16_000_000;
+        status.cached_tokens = i64::MAX;
+        status.spec_candidate_ids = Some(vec![16_000_000, 0]);
+        status.bootstrap_logprob = Some(-0.5);
+        status.bootstrap_topk_row = Some(vec![0; 1032]);
+        let overhead = status.to_frames().iter().map(Bytes::len).sum::<usize>() + 1;
+        let limit = 64 * 1024 * 1024;
+        let vocab = (limit - overhead) / 4;
+        assert!(validate_draft_status(2, vocab, true, 1032).is_ok());
+        assert!(validate_draft_status(2, vocab + 1, true, 1032).is_err());
+        assert!(validate_draft_status(2, vocab + 1, true, 0).is_ok());
+        assert!(validate_draft_status(65, 262_144, false, 0).is_err());
+        assert!(validate_draft_status(64, 262_144, false, 0).is_ok());
+        assert!(validate_draft_status(usize::MAX, usize::MAX, false, 0).is_err());
+    }
+
+    #[test]
     fn ordinary_status_keeps_the_original_seven_frames() {
         let mut message = StatusMessage::bare(9, TransferPoll::Success, 1);
         message.bootstrap_token = 7;

@@ -78,10 +78,10 @@ width four) and AL `2.6`:
 
 Conflicting values between the flag and JSON configuration are rejected.
 The value must be finite and speculative decoding must be enabled.
-It selects the `synthetic` rejection method. On sonic the token at
-the cutoff is the target's draw there, taken from the candidates the verify
-kernel already selected: a greedy request's argmax, otherwise the draw sonic
-makes past a fully accepted window, with the same per-request noise.
+It selects the `synthetic` rejection method. On Sonic the cutoff token
+comes from the target distribution at the forced position. Greedy rows take
+the argmax, filtered rows draw from the selected candidates and unfiltered
+rows draw from the full vocabulary.
 For block drafters with implicit widths, the upper bound is checked against
 the checkpoint's resolved verify width when the sampler is initialized.
 
@@ -182,8 +182,14 @@ Greedy requests on a mixed sampling backend retain that backend's q storage.
 | --- | --- |
 | `flashinfer` and `flashinfer_full` | Pool-indexed FP32 chains. Full also applies penalties, bias and min-p. FlashInfer supports recursive trees. |
 | `triton` and `triton_full` | Dense chain rejection sampling, including top-p-only and mixed batches. Full applies the supported logit processors. Triton also supports sparse selector chains and recursive trees. |
-| `sonic` | Chain rejection against Sonic's top-128 target candidates, including supported vocabulary shards. The tree interface lacks conditional probabilities. |
+| `sonic` | Chain rejection against the full target softmax for unfiltered requests. Filtered draws use the top 128 candidates. Recursive tree rejection is unsupported. |
 | `ascend_full` | Single-step sampling. Its current chain operator cannot consume `q`. |
+
+Sonic captures a separate decode graph for batches containing unfiltered
+stochastic requests. It computes full target probabilities for the batch
+and gathers sharded logits and proposal rows when needed. Greedy and filtered
+requests in the same batch keep their fused results. Batches containing only
+greedy or filtered requests skip the full-vocabulary calculation.
 
 Each chain step records its sampled target-vocabulary ID alongside the
 proposal distribution. After a remote prefill or snapshot restore, the
@@ -252,7 +258,10 @@ feeds its sampled token into the next step. The final prompt chunk sends the
 anchor and candidate IDs together with the complete FP32 distribution `q`
 used for each draw. With `S = speculative_num_draft_tokens - 1` proposals and
 output vocabulary size `V`, the tagged probability payload is `1 + 4 × S × V`
-bytes, excluding IDs. Decode installs its columns of each row before publishing
+bytes, excluding IDs. Both roles check the 64 MiB control message limit at
+startup, including candidate IDs, status fields and optional scores. Reduce
+`--speculative-num-draft-tokens` if the complete message would exceed it.
+Decode installs its columns of each row before publishing
 the window. The anchor is already accepted. Multi-depth MTP has a separate
 [cross-round state limitation](../design/unified_path.md#pd-decode-nodes).
 
@@ -398,10 +407,9 @@ The native DeepSeek V4.1 `DSPARK` drafter runs block or synthetic verification
 on the fixed-width FlashInfer verifier (`--sampling-backend flashinfer`), with
 shared or DP-local CUDA graphs (`--enable-dp-local-cuda-graph`). Adaptive
 verification (`--enable-dsv41-adaptive-dspark`) keeps the token-wise rule, and
-this drafter does not record proposals for the Triton backend. The FlashInfer
-verifier normalizes whole target rows at every verify position, so it costs
-more per step than Sonic's sampled verification, which works on each row's top
-128 candidates. Measure throughput before comparing the two.
+this drafter does not record proposals for the Triton backend. Compare throughput at the same
+filter settings. Unfiltered verification on both backends normalizes full
+target rows.
 
 Draft probabilities follow the request temperature; greedy requests retain
 one-hot proposals. Target filtering and grammar masks still apply before

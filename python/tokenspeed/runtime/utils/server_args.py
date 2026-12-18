@@ -5569,8 +5569,7 @@ class ServerArgs:
             "Allocates a counts[max_req_pool_size, vocab_size] int32 buffer (substantial memory). "
             "ascend_full caps finite top_k at 4096; larger values use 4096. "
             "Other backends require finite top_k < 128. -1 disables top-k. "
-            "'sonic': one fused Triton pipeline per step (vendored sonic-sampler; two kernels "
-            "for sampling, three for chain verification) covering greedy, "
+            "'sonic': fused sampling and chain verification covering greedy, "
             "temperature/top_k/top_p/min_p, penalties, logit_bias and grammar for both "
             "single-step sampling and chain verification; a request with no top_k, top_p "
             "or min_p samples its whole vocabulary, the others select among its top-128 "
@@ -5956,9 +5955,9 @@ class ServerArgs:
             "--speculative-exec-mode",
             type=int,
             choices=[-1, 0, 1, 2],
-            help="EAGLE4 drafting: -1 a static chain or tree; 0 EAGLE-Harness dynamic "
-            "trees sized from --speculative-data-path (serving); 1 the same for "
-            "evaluation; 2 measures that cost data.",
+            help="EAGLE4 drafting: -1 for static trees only. EAGLE-Harness sizes "
+            "chains and trees from --speculative-data-path in mode 0 (serving) "
+            "or 1 (evaluation). Mode 2 measures that cost data.",
             default=ServerArgs.speculative_exec_mode,
         )
         parser.add_argument(

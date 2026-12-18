@@ -79,7 +79,7 @@ THRESHOLD = 2.0
 ITERS = 6000
 
 
-def _backend(speculative_sampling: bool = True) -> SonicSamplingBackend:
+def _backend() -> SonicSamplingBackend:
     return SonicSamplingBackend(
         SamplingBackendConfig(
             synthetic_acceptance_length=None,
@@ -114,13 +114,10 @@ def _prepare(backend: SonicSamplingBackend) -> torch.Tensor:
 
 
 def _target() -> tuple[torch.Tensor, torch.Tensor]:
-    """bf16 logits whose 300 strongest tokens carry the law, and that law over sonic's top-128 support."""
+    """Unfiltered logits with measurable probability beyond the first 128 tokens."""
     row = (torch.randn(VOCAB) * 2.0).to(torch.bfloat16)
     row[300:] = -40.0
-    values, ids = row.float().topk(128)
-    probs = torch.zeros(VOCAB)
-    probs[ids] = torch.softmax(values, -1)
-    return row, probs
+    return row, torch.softmax(row.float(), -1)
 
 
 def _chi2_deviate(counts: torch.Tensor, probs: torch.Tensor, n: int) -> float:
@@ -179,7 +176,8 @@ def test_drafts_from_q_emit_the_target_and_are_accepted_with_min_p_over_q(propos
         backend, _prepare(backend), row, draft_probs, draws.int().cuda()
     )
     total = ITERS * BS
-    assert counts[probs == 0].sum().item() == 0
+    tail = probs.argsort(descending=True)[128:]
+    assert counts[tail].sum().item() > 0
     deviate = _chi2_deviate(counts, probs, total)
     assert abs(deviate) < 5.0, deviate
     expected = torch.minimum(probs, q).sum().item()
@@ -212,6 +210,8 @@ def _kernel_test_utils():
 
 
 def test_draft_prob_verify_compiles_nothing_after_warm_up():
+    from tokenspeed_kernel.ops.sampling import sonic
+    from tokenspeed_kernel.ops.sampling.triton import draft_prob_verify, penalties
     from tokenspeed_kernel.thirdparty.sonic_sampler.ops import (
         multistep,
         prologue,
@@ -225,7 +225,8 @@ def test_draft_prob_verify_compiles_nothing_after_warm_up():
     shifted = torch.cat([slots[:1], slots])[1:]
     logits = torch.randn(BS * N, VOCAB, device="cuda").bfloat16()
     offsets = torch.zeros(POOL + 1, dtype=torch.int64, device="cuda")
-    drafts = torch.zeros((BS, N), dtype=torch.int32, device="cuda")
+    # A prefill prefix can offset candidate IDs independently of slot IDs.
+    storage = torch.zeros(BS * N + 1, dtype=torch.int32, device="cuda")
     # The runtime's table: every pool slot, one row per verify position.
     draft_probs = torch.full((POOL + 1, N, VOCAB), 1.0 / VOCAB, device="cuda")
     kernels = (
@@ -233,16 +234,31 @@ def test_draft_prob_verify_compiles_nothing_after_warm_up():
         prologue.whole_reduction_kernel,
         multistep.cumulative_unpack_kernel,
         verify.chain_speculative_verification_kernel,
+        penalties._apply_penalties_logit_bias_inplace_kernel,
+        draft_prob_verify._chain_verify_draft_probs_kernel,
+        sonic._count_emitted_kernel,
     )
     with utils.assert_no_triton_compile(*kernels):
-        for request_slots in (slots, shifted):
+        for request_slots, start in (
+            (slots, 0),
+            (shifted, 1),
+            (slots, 1),
+            (shifted, 0),
+        ):
+            drafts = storage[start : start + BS * N].view(BS, N)
             for bs in range(1, BS + 1):
-                backend._fused_multistep(
-                    logits[: bs * N],
-                    request_slots[:bs],
-                    offsets,
-                    drafts[:bs],
+                info = SamplingBatchInfo(
+                    req_pool_indices=request_slots[:bs],
+                    valid_cache_lengths=offsets,
                     draft_probs=draft_probs,
+                    vocab_size=VOCAB,
+                    device="cuda",
+                )
+                backend.verify(
+                    LogitsProcessorOutput(next_token_logits=logits[: bs * N]),
+                    info,
+                    drafts[:bs],
+                    tree=None,
                 )
 
 
@@ -449,9 +465,8 @@ def test_sonic_dspark_markov_verify_matches_target_distribution():
 
     torch.manual_seed(73)
     backend = _backend()
-    # Restrict target support within Sonic's top-128 support so rejection sampling
-    # recovers the exact target distribution and sum(min(p, q)) acceptance rate.
-    row, target_probs = _target()
+    # This case exercises the filtered target and the Markov proposal.
+    row, _ = _target()
     params = []
     for i in range(BS):
         sp = SamplingParams(temperature=1.0, top_k=96, top_p=0.95)

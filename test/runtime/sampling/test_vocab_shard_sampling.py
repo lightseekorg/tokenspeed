@@ -346,6 +346,26 @@ def _kernel_test_utils():
 
 
 @requires_cuda
+@pytest.mark.parametrize("width,tree", [(1, False), (N, True)])
+def test_shard_warmup_without_chain_verification(monkeypatch, width, tree):
+    group = _Group(N, seed=52, masked=False)
+    monkeypatch.setattr(shard_module, "all_gather_single", group.all_gather_single)
+    backend = TritonSamplingBackend(
+        dataclasses.replace(_config(), max_draft_tokens_per_req=width, draft_tree=tree)
+    )
+    # Prefill produces a full chain but only samples the anchor locally.
+    dense = None if tree else torch.zeros(POOL + 1, N, VOCAB, device="cuda")
+    with kernel_warmup(enabled=True):
+        backend.warmup_vocab_shard_sampling(
+            group.shard(0),
+            torch.zeros((1, N), dtype=torch.int32, device="cuda"),
+            draft_q=None,
+            with_vocab_mask=False,
+            draft_probs=dense,
+        )
+
+
+@requires_cuda
 @pytest.mark.parametrize("with_q,shard", [(False, 3000), (True, 900), (False, 50512)])
 def test_warmup_compiles_every_candidate_count(monkeypatch, with_q, shard) -> None:
     """After the startup warmup, sample and verify compile nothing at either

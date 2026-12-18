@@ -115,14 +115,9 @@ class RuntimeStates:
         self.future_input_map = torch.empty(
             (req_pool_size + 1, output_length), dtype=torch.int32, device=device
         )
-        # True while ``future_input_map[slot, 1:]`` holds real draft candidates
-        # for the slot's next step: set by the drafter's epilogue after every
-        # forward and by a landed remote prefill's candidates, cleared when an
-        # explicit decode id consumes the row (``write_decode_input_ids``) and
-        # at admission (``reset_states``). The prologue verifies an explicit
-        # id single-token unless this says the candidates beside it are real;
-        # a retraction images it with the row, so a restored request's first
-        # decode is exactly the unretracted step.
+        # The drafter or a remote landing publishes a window. A handoff
+        # consumes its readiness bit, which is part of a retraction image.
+        # A missing chain is valid only for the first context-only bootstrap.
         self.spec_candidates_ready = torch.zeros(
             req_pool_size + 1, dtype=torch.bool, device=device
         )
@@ -538,14 +533,10 @@ class RuntimeStates:
     def import_slot_state(
         self, slot: int, src: torch.Tensor, stream, *, admission_id: int
     ) -> None:
-        # The restored row is the request's next-step input in full, and the
-        # imaged ``spec_candidates_ready`` says whether its candidate columns
-        # are real: True after a drafter forward or a landing that shipped
-        # candidates, False for a victim landed without them. The scheduler
-        # hands a restored request its first decode with an explicit
-        # ``decode_input_id`` (no forward of its own is in flight), and the
-        # prologue verifies that id single-token exactly when the bit is
-        # False -- the unretracted step would have done the same.
+        # The scheduler supplies an explicit anchor on restore. The prologue
+        # checks the imaged candidates just as on a remote landing. Missing
+        # chain proposals invalidate the row except on the first context-only
+        # bootstrap. Non-chain rows may verify just the anchor.
         del admission_id
         unpack_slot_rows(self.slot_state_rows(slot), src, stream)
         # An image may predate the first stop binding (a remote landing).
@@ -812,6 +803,8 @@ class RuntimeStates:
         self, req_pool_idx: int, candidate_ids: list[int], draft_probs: bytes | None
     ) -> None:
         width = self.future_input_map.shape[1]
+        if self.local_draft_mass is not None:
+            raise ValueError("A local proposal pool cannot import remote candidates")
         if len(candidate_ids) != width:
             raise RuntimeError(
                 f"remote spec candidate width mismatch: got {len(candidate_ids)}, expected {width}"

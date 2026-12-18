@@ -2002,7 +2002,7 @@ impl OutputProcessor {
                 if let Some(probs) = model_cumulative_probs.as_mut() {
                     probs.truncate(1);
                 }
-                tracing::warn!(rid, message);
+                tracing::warn!(rid, "{message}");
             }
             if is_decode && self.spec_num_tokens.is_some() {
                 if let Some(limit) = self.physical_context_len {

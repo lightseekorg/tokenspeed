@@ -320,9 +320,7 @@ def check_chain_measure_shape(num_steps: int, num_draft_tokens: int) -> None:
 
 
 def validate_server_args(server_args: ServerArgs) -> None:
-    """Refuse EAGLE-4 settings it cannot serve. Exec mode -1 (static chains
-    and trees) only checks speculative sampling; exec modes 0 to 2
-    (EAGLE-Harness) check every limit."""
+    """Validate static EAGLE4 trees and EAGLE-Harness modes 0 to 2."""
     mode = server_args.speculative_exec_mode
     if mode < 0:
         if (

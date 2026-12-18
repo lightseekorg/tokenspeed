@@ -406,16 +406,19 @@ impl PythonDataPlane {
     /// which must also drop the data plane. With PD, the forward thread stages
     /// each plan's remote stream with the transfer peer (`streams`).
     /// `shared_l2_handle` is the rank's, whether or not it joined a pool.
+    /// `forward_lane`: whether each forward signals its completion for the
+    /// forward stall check (`ts_control::event_loop::async_complete_eligible`).
     pub(crate) fn start(
         plane: Py<PyAny>,
         streams: Option<Arc<Streams>>,
         cache_events: Option<CacheEvents>,
         replay_retirement: bool,
         shared_l2_handle: Py<shared_l2::Handle>,
+        forward_lane: bool,
     ) -> Result<Self, String> {
         // With cache event logging the cache ACKs keep the Python completion
         // queues, whose polls also collect the copies' observations.
-        let signal_poller = Arc::new(SignalPoller::new(cache_events.is_none()));
+        let signal_poller = Arc::new(SignalPoller::new(cache_events.is_none(), forward_lane));
         let (guard, plane_control, plane_complete) = Python::attach(|py| {
             let handle = Py::new(py, signal_poller::Handle::new(signal_poller.clone()))
                 .map_err(|error| describe(py, &error))?;
