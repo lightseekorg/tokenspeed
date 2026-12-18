@@ -1568,6 +1568,7 @@ import tokenspeed_kernel.ops.residual.cuda  # noqa: E402,F401
 import tokenspeed_kernel.ops.residual._cute_dsl.gated_boundary  # noqa: E402,F401
 import tokenspeed_kernel.ops.residual._triton.gated_boundary  # noqa: E402,F401
 import tokenspeed_kernel.ops.residual._triton.gated_boundary_fp8  # noqa: E402,F401
+import tokenspeed_kernel.ops.residual._triton.wide_residual  # noqa: E402,F401
 import tokenspeed_kernel.ops.residual.cute_fused  # noqa: E402,F401
 import tokenspeed_kernel.ops.residual.ascend  # noqa: E402,F401
 import tokenspeed_kernel.ops.residual.deep_gemm  # noqa: E402,F401
@@ -1583,6 +1584,13 @@ from tokenspeed_kernel.ops.residual.gated_boundary import (  # noqa: E402
     post_norm_residual_pre_norm_bf16,
     post_norm_residual_pre_norm_bf16_fp8,
     residual_gate_coefficients,
+)
+from tokenspeed_kernel.ops.residual.wide_residual import (  # noqa: E402
+    wide_residual_init,
+    wide_residual_read,
+    wide_residual_readout,
+    wide_residual_write,
+    wide_residual_write_read,
 )
 
 # isort: on
@@ -1615,6 +1623,11 @@ __all__ = [
     "try_mhc_pre_quantize_fp8",
     "try_mhc_shifted_post_pre_norm",
     "try_mhc_shifted_post_pre_norm_quantize_fp8",
+    "wide_residual_init",
+    "wide_residual_read",
+    "wide_residual_readout",
+    "wide_residual_write",
+    "wide_residual_write_read",
 ]
 
 
