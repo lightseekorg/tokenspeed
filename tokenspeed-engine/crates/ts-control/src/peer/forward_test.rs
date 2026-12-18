@@ -144,6 +144,7 @@ fn layout_at(base: u64, disk: bool) -> Arc<Replica> {
 #[derive(Debug, Clone, Copy)]
 enum Delivery {
     DuringForward,
+    CopyPending,
     DelayedAgreement,
     Late,
 }
@@ -222,8 +223,12 @@ fn exercise(delivery: Delivery, budget: Duration, start: impl FnOnce(), finish: 
             5_000_000,
             Duration::from_secs(1),
         );
-        c.known
-            .insert(source.name.clone(), (source.clone(), layout.clone()));
+        if matches!(delivery, Delivery::CopyPending) {
+            c.require_retirement = true;
+        } else {
+            c.known
+                .insert(source.name.clone(), (source.clone(), layout.clone()));
+        }
         let control = Arc::new(Mutex::new(c));
         workers.push(
             Progress::start(
@@ -279,7 +284,11 @@ fn exercise(delivery: Delivery, budget: Duration, start: impl FnOnce(), finish: 
         .map(|(rank, w)| {
             w.open(
                 1,
-                super::super::CacheWait::Execute,
+                if matches!(delivery, Delivery::CopyPending) {
+                    super::super::CacheWait::completion(true)
+                } else {
+                    super::super::CacheWait::Execute
+                },
                 if rank == 7 && matches!(delivery, Delivery::DelayedAgreement) {
                     1
                 } else {
@@ -289,6 +298,24 @@ fn exercise(delivery: Delivery, budget: Duration, start: impl FnOnce(), finish: 
         })
         .collect::<Vec<_>>();
     start();
+    if matches!(delivery, Delivery::CopyPending) {
+        let frames = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let Some(Message::LayoutReq(id, _)) = Message::decode(&frames[1], false) else {
+            panic!("expected discovery");
+        };
+        holder
+            .versioned(
+                &name,
+                &Message::LayoutReply(
+                    id,
+                    source.clone(),
+                    layout.semantic,
+                    layout.digest,
+                    layout.descriptor.clone(),
+                ),
+            )
+            .unwrap();
+    }
     let frames = rx.recv_timeout(Duration::from_secs(3)).unwrap();
     let Some(Message::Lookup(k, _, _, _, prompt)) = Message::decode(&frames[1], false) else {
         panic!("expected lookup")
@@ -347,7 +374,10 @@ fn exercise(delivery: Delivery, budget: Duration, start: impl FnOnce(), finish: 
         w.drain(&mut round).unwrap();
         assert_eq!(
             round.events.len(),
-            usize::from(!matches!(delivery, Delivery::DelayedAgreement)),
+            usize::from(!matches!(
+                delivery,
+                Delivery::DelayedAgreement | Delivery::CopyPending
+            )),
             "background rank {rank}, {delivery:?}"
         );
         c.lock()
@@ -371,6 +401,7 @@ fn exercise(delivery: Delivery, budget: Duration, start: impl FnOnce(), finish: 
 fn eight_schedulers_keep_timely_sharded_answers_across_a_long_forward() {
     for delivery in [
         Delivery::DuringForward,
+        Delivery::CopyPending,
         Delivery::DelayedAgreement,
         Delivery::Late,
     ] {
@@ -795,6 +826,65 @@ fn tiered_offer(
         Some((offer.clone(), prefix(&a.lookup.tokens), pages.clone())),
     );
     (a, key, offer, pages, reply)
+}
+
+#[test]
+fn pending_copies_allow_queries_only_up_to_the_first_pin() {
+    let layout = layout();
+    let (attempt, key, offer, _, reply) = tiered_offer(&layout, [PeerTier::Device; 2], 0);
+    let query = Attempt::new(attempt.lookup)
+        .query(&key.reader, &layout, &key.holder, layout.clone())
+        .unwrap();
+    let listener = PeerListener::bind("127.0.0.1", 0).unwrap();
+    let origin = Instant::now();
+    let (mut c, _) = Control::new(
+        origin,
+        layout.clone(),
+        0,
+        key.holder.clone(),
+        Some(listener.versioned_channel()),
+        Arc::default(),
+        Arc::new(NoPush),
+        0,
+        0,
+        Duration::from_secs(1),
+    );
+    let pin = Message::Pin(key, offer);
+    c.proposals.push((0, query.clone(), reply));
+    c.ch.as_ref().unwrap().inbox.lock().extend([
+        (origin, query.clone()),
+        (origin, pin),
+        (origin, query),
+    ]);
+    assert!(c.has_query());
+    let report = Report::decode(&c.query_report()).unwrap();
+    assert!(matches!(
+        report.messages.as_slice(),
+        [(_, Message::Lookup(..))]
+    ));
+    assert!(report.proposals.is_empty());
+    assert!(!c.has_query());
+    assert!(Report::decode(&c.query_report())
+        .unwrap()
+        .messages
+        .is_empty());
+    let blocked = c.report();
+    let ordinary = Report::decode(&blocked).unwrap();
+    assert_eq!(ordinary.proposals.len(), 1);
+    assert!(matches!(
+        ordinary.messages.as_slice(),
+        [(_, Message::Pin(..)), (_, Message::Lookup(..))]
+    ));
+
+    let cache = scheduler(&c.gen.name, Duration::from_secs(1));
+    let mut round = PeerRound::default();
+    let invalid = Control::unpack(&vec![blocked; layout.members.len()]).unwrap();
+    assert!(matches!(
+        c.advance_queries(invalid, &mut cache.lock(), &mut round),
+        Err(PeerError::Report)
+    ));
+    assert!(round.events.is_empty());
+    assert!(c.votes.is_empty());
 }
 
 #[test]

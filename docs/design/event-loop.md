@@ -2502,6 +2502,15 @@ forwards request attribution even when it has no scheduler events or landings.
 Device submission still requires the local plan fence.
 The reader publishes a landing only after member retirement and holder closure.
 
+If a device copy is still awaiting confirmation during forward completion,
+the members can agree on a query-only window. Rank zero drains consecutive
+layout replies and lookup requests from the front of the queue, stopping at
+the first other message. It may answer with a soft offer from cache metadata.
+This window takes no read-state lock and advances no pins, transfers, votes,
+or retirement. Pending proposals stay queued for the next full protocol step,
+where a pin still requires revalidation of the offered pages. The reader uses
+the original receipt time for offers queued during this window.
+
 Rank zero timestamps lookup dispatch and receipt on its monotonic clock. The
 receipt must precede the deadline, even if admission happens several rounds
 later. The protocol delivers an explicit miss for unanswered and suppressed
