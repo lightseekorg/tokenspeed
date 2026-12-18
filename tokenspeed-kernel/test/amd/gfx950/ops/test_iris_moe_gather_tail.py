@@ -217,7 +217,7 @@ def _check_gather_tail(
         group=group,
         rank_in_group=rank,
         staged_max_numel=0,
-        producer_direct_max_numel=192 * (_LATENT + _HIDDEN),
+        producer_direct_max_numel=288 * (_LATENT + _HIDDEN),
         attnres_max_numel=0,
         attnres_max_rows=0,
         enable_lamport=True,
@@ -306,7 +306,7 @@ def _check_gather_tail(
         )
 
     # Reductions and gathers share mailbox tile epochs: interleave them at varied rows.
-    row_counts = (4, 1, 3, 2, 8, 5, 16, 17, 4, 32, 64, 3, 47, 192, 128, 136, 80, 97)
+    row_counts = (4, 1, 3, 2, 8, 5, 16, 17, 4, 32, 64, 3, 47, 192, 288, 136, 210, 97)
     for seed, rows in enumerate(row_counts):
         routed, shared = (t.clone() for t in reduce(rows, seed))
         prefix = torch.randn((rows, _HIDDEN), generator=generator, device=device).to(
@@ -364,7 +364,7 @@ def _check_gather_tail(
         ),
         torch.randn((_HIDDEN,), generator=generator, device=device).to(torch.bfloat16),
     )
-    store = torch.randn((12, 192, _HIDDEN), generator=generator, device=device).to(
+    store = torch.randn((12, 288, _HIDDEN), generator=generator, device=device).to(
         torch.bfloat16
     )
 
@@ -398,7 +398,7 @@ def _check_gather_tail(
         attention_bank=attention_bank(4, 1, -1),
     )
     for seed, (rows, num_blocks, snapshot) in enumerate(
-        ((5, 0, -1), (24, 1, 1), (48, 5, -1), (96, 11, 11), (144, 9, 10), (192, 4, -1))
+        ((5, 0, -1), (24, 1, 1), (48, 5, -1), (96, 11, 11), (210, 9, 10), (288, 4, -1))
     ):
         routed, shared = (t.clone() for t in reduce(rows, 500 + seed))
         prefix = torch.randn((rows, _HIDDEN), generator=generator, device=device).to(
@@ -418,8 +418,8 @@ def _check_gather_tail(
         )
 
     # Wider batches and misaligned rows take the ordinary tail.
-    routed = torch.zeros((193, _LATENT), dtype=torch.bfloat16, device=device)
-    shared = torch.zeros((193, _HIDDEN), dtype=torch.bfloat16, device=device)
+    routed = torch.zeros((289, _LATENT), dtype=torch.bfloat16, device=device)
+    shared = torch.zeros((289, _HIDDEN), dtype=torch.bfloat16, device=device)
     prefix = torch.zeros_like(shared)
     assert not state.can_moe_gather_tail(routed, shared, prefix, weight, norm_weight)
     odd_rows = torch.zeros((4, _LATENT + 1), dtype=torch.bfloat16, device=device)[
@@ -432,7 +432,7 @@ def _check_gather_tail(
     dist.barrier(group=group, device_ids=[rank])
 
     # Captured layers alternate reduce and gather, one rank late, without recompiling.
-    layer_rows = (4, 3, 8, 16, 32, 64, 192, 13, 128, 80, 2, 8, 24, 144, 144, 48)
+    layer_rows = (4, 3, 8, 16, 32, 64, 192, 13, 230, 80, 2, 8, 24, 144, 144, 48)
     # Layers that also mix the next attention input, from the block partial
     # or the whole history.
     mixing = (False,) * 11 + (True, True, "bank", False, "bank")

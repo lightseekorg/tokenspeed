@@ -252,7 +252,7 @@ def _check_shared_rs(rank: int, device: torch.device, group: dist.ProcessGroup) 
             new_tail.view(torch.int16), old_tail.view(torch.int16)
         ), f"tail rows={rows} topk={topk}"
 
-    decode_rows = [r for r in (16, 32, 64, 128, 192) if r <= max_rows]
+    decode_rows = [r for r in (16, 32, 64, 128, 192, 240) if r <= max_rows]
     # Odd shapes inside the window, the one-shot fallback, and the window's end.
     extra_rows = [2, 4, 7, 8, 10, 48, 56, max_rows - 2, max_rows]
     seed = 0
