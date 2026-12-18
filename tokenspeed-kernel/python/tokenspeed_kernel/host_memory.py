@@ -46,6 +46,9 @@ owns the mapping: any view keeps it alive, and the last one unmaps it.
 NVIDIA only (``cuda.bindings``). ``platform_supported`` says whether this
 platform has such memory at all and ``probe_host_memory`` why a GPU cannot get
 it; callers keep their other kind of host memory.
+
+The separate Ascend HugeTLB facade uses reserved Linux pages and ACL PINNED.
+It is imported lazily and keeps its allocations outside the CUDA VMM path.
 """
 
 from __future__ import annotations
@@ -67,6 +70,8 @@ __all__ = [
     "NodeMemory",
     "create_host_memory",
     "host_numa_node",
+    "is_pinned_host_buffer",
+    "ascend_hugetlb",
     "import_host_memory",
     "node_memory",
     "platform_supported",
@@ -77,6 +82,22 @@ logger = logging.getLogger(__name__)
 
 _NODE_ROOT = Path("/sys/devices/system/node")
 _GIB = 1 << 30
+
+
+def ascend_hugetlb():
+    """Load the explicit HugeTLB allocator only for Ascend workers."""
+    if not current_platform().is_npu:
+        raise ValueError("Ascend HugeTLB requires an NPU")
+    from tokenspeed_kernel_npu import hugetlb
+
+    return hugetlb
+
+
+def is_pinned_host_buffer(tensor: torch.Tensor) -> bool:
+    """Accept PyTorch pins and live, explicitly registered ACL storage."""
+    if tensor.is_pinned():
+        return True
+    return hasattr(torch, "npu") and ascend_hugetlb().is_pinned(tensor)
 
 
 @dataclass(frozen=True)

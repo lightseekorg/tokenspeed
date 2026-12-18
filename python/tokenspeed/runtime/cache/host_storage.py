@@ -253,6 +253,7 @@ class HostCacheStorage:
         register_serialize: bool,
         numa_node: int | None,
         sleep_buffers: HostCacheSleep | None = None,
+        ascend_hugetlb_numa_node: int | None = None,
     ):
         """
         Args:
@@ -269,6 +270,7 @@ class HostCacheStorage:
             numa_node: Host NUMA node the buffer's pages are bound to, the one
                 of the GPU that copies it; None keeps the thread's policy.
             sleep_buffers: Owner of this mapping across weight sleep, when enabled.
+            ascend_hugetlb_numa_node: Optional explicit HugeTLB pool for local L2.
         """
         if num_host_lcm_blocks <= 0:
             raise ValueError("num_host_lcm_blocks must be > 0")
@@ -311,6 +313,8 @@ class HostCacheStorage:
                     f"(one page-aligned group of LCM blocks)"
                 )
 
+        from tokenspeed_kernel.host_memory import is_pinned_host_buffer
+
         self.host_buffer = allocate_host_buffer(
             self.host_buffer_bytes,
             align=align_host_buffer,
@@ -319,8 +323,11 @@ class HostCacheStorage:
             numa_node=numa_node,
             chunk_alignment_bytes=unit,
             sleep_buffers=sleep_buffers,
+            ascend_hugetlb_numa_node=ascend_hugetlb_numa_node,
         )
-        if self.host_buffer.data_ptr() == 0 or not self.host_buffer.is_pinned():
+        if self.host_buffer.data_ptr() == 0 or not is_pinned_host_buffer(
+            self.host_buffer
+        ):
             raise RuntimeError(
                 f"Failed to allocate {self.host_buffer_bytes} pinned CPU bytes "
                 f"for Host cache (address={self.host_buffer.data_ptr()})"
