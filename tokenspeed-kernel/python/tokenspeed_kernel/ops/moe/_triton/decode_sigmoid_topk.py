@@ -41,6 +41,7 @@ def _decode_sigmoid_bias_topk_kernel(
     NUM_EXPERTS: tl.constexpr,
     PADDED_EXPERTS: tl.constexpr,
     TOPK: tl.constexpr,
+    TOPK_PAD: tl.constexpr,
     ROUTED_SCALING_FACTOR: tl.constexpr,
     NORMALIZE_TOPK_WEIGHTS: tl.constexpr,
     BIAS_ON_LOGITS: tl.constexpr,
@@ -69,24 +70,31 @@ def _decode_sigmoid_bias_topk_kernel(
     packed = (_float32_to_ordered_key(choice).to(tl.uint64) << 32) | (
         PADDED_EXPERTS - expert
     ).to(tl.uint64)
-    selected = tl.topk(packed, TOPK, dim=0)
+    # tl.topk takes only power-of-two k: select TOPK_PAD keys and mask ranks
+    # past TOPK, whose ids may be padding beyond NUM_EXPERTS.
+    selected = tl.topk(packed, TOPK_PAD, dim=0)
     selected_ids = (PADDED_EXPERTS - (selected & 0xFFFFFFFF).to(tl.int32)).to(tl.int32)
+    rank = tl.arange(0, TOPK_PAD)
+    selected_mask = rank < TOPK
 
     # Selection uses score+bias, while route weights use the unbiased sigmoid.
-    selected_logits = tl.load(logits + selected_ids).to(tl.float32)
-    selected_weights = tl.sigmoid(selected_logits)
+    selected_logits = tl.load(
+        logits + selected_ids, mask=selected_mask, other=-float("inf")
+    ).to(tl.float32)
+    selected_weights = tl.where(selected_mask, tl.sigmoid(selected_logits), 0.0)
     if NORMALIZE_TOPK_WEIGHTS:
         denominator = tl.sum(selected_weights, axis=0)
         denominator = tl.where(denominator != 0.0, denominator, 1.0)
         selected_weights /= denominator
     selected_weights *= ROUTED_SCALING_FACTOR
 
-    offset = tl.arange(0, TOPK)
     output_ids = selected_ids
     if HAS_EXPERT_MAP:
-        output_ids = tl.load(logical_to_physical_map + selected_ids)
-    tl.store(topk_ids + offset, output_ids)
-    tl.store(topk_weights + offset, selected_weights)
+        output_ids = tl.load(
+            logical_to_physical_map + selected_ids, mask=selected_mask, other=0
+        )
+    tl.store(topk_ids + rank, output_ids, mask=selected_mask)
+    tl.store(topk_weights + rank, selected_weights, mask=selected_mask)
 
 
 def decode_sigmoid_bias_topk(
@@ -173,6 +181,7 @@ def decode_sigmoid_bias_topk(
         NUM_EXPERTS=experts,
         PADDED_EXPERTS=padded_experts,
         TOPK=topk,
+        TOPK_PAD=triton.next_power_of_2(topk),
         ROUTED_SCALING_FACTOR=float(routed_scaling_factor),
         NORMALIZE_TOPK_WEIGHTS=normalize_topk_weights,
         BIAS_ON_LOGITS=bias_space == "logit",

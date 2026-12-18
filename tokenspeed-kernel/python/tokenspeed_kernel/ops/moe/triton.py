@@ -491,8 +491,7 @@ def triton_kimi3_packed_sigmoid_bias_topk_gfx1250_mapped(
     traits={
         "tokens": frozenset({1}),
         "experts": frozenset(range(1, 1025)),
-        # tl.topk takes only power-of-two k.
-        "topk": frozenset({1, 2, 4, 8, 16}),
+        "topk": frozenset(range(1, 17)),
     },
 )
 def triton_decode_sigmoid_bias_topk(
@@ -528,8 +527,7 @@ def triton_decode_sigmoid_bias_topk(
     traits={
         "tokens": frozenset({1}),
         "experts": frozenset(range(1, 1025)),
-        # tl.topk takes only power-of-two k.
-        "topk": frozenset({1, 2, 4, 8, 16}),
+        "topk": frozenset(range(1, 17)),
     },
 )
 def triton_decode_sigmoid_bias_topk_mapped(
