@@ -109,6 +109,57 @@ def test_packed_fp8_empty_input_returns_empty_output() -> None:
     assert output.device == x.device
 
 
+def test_packed_large_temporal_rounds_after_route_weight() -> None:
+    from tokenspeed_kernel_amd.ops.gfx950.moe.fp8.weight_preprocess import (
+        pack_fp8_weight_n16k32,
+    )
+
+    # Each expert receives one full 64-row tile and one padded tile. With
+    # 67 routes per expert, the production launcher selects temporal weights.
+    rows, hidden, intermediate, experts = 67, 512, 512, 8
+    x = torch.zeros((rows, hidden), dtype=torch.bfloat16, device="cuda")
+    x[:, 0] = 1
+    gate_up = torch.zeros((experts, 2 * intermediate, hidden), device="cuda")
+    gate_up[0, 0::128, 0] = 1
+    down = torch.zeros((experts, hidden, intermediate), device="cuda")
+    column_value = (torch.arange(hidden, device="cuda") % 7 - 3).float()
+    down[0, :, 0] = column_value
+    down[0, :, 128] = column_value
+    down_scales = torch.ones(
+        (experts, hidden // 128, intermediate // 128), device="cuda"
+    )
+    down_scales[..., 1] = 1 / 256
+    module = _PackedModule(
+        pack_fp8_weight_n16k32(gate_up.to(torch.float8_e4m3fn)),
+        pack_fp8_weight_n16k32(down.to(torch.float8_e4m3fn)),
+        torch.ones((experts, 2 * intermediate // 128, hidden // 128), device="cuda"),
+        down_scales,
+        rank=0,
+        num_experts_total=experts,
+    )
+    ids = (
+        torch.arange(experts, dtype=torch.int32, device="cuda")
+        .expand(rows, -1)
+        .contiguous()
+    )
+    weights = torch.zeros((rows, experts), device="cuda")
+    weights[:, 0] = 0.75 + (torch.arange(rows, device="cuda") % 17).float() / 256
+    output = _run_packed(x, module, weights, ids)
+
+    # Both K128 tiles project the same rounded SwiGLU value, with distinct
+    # scales. Weighting this sum crosses BF16 rounding boundaries.
+    intermediate_value = torch.nn.functional.silu(torch.ones((), device="cuda"))
+    intermediate_value = intermediate_value.to(torch.bfloat16).float()
+    projection = intermediate_value * column_value * (1 + 1 / 256)
+    contributing_weights = weights[:, :1]
+    expected = (projection * contributing_weights).to(torch.bfloat16)
+    early_round = (projection.to(torch.bfloat16).float() * contributing_weights).to(
+        torch.bfloat16
+    )
+    assert not torch.equal(expected, early_round)
+    torch.testing.assert_close(output, expected, atol=0, rtol=0)
+
+
 def _whole_call_kernels() -> tuple[object, ...]:
     from tokenspeed_kernel.ops.quantization.triton import (
         _fp8_token_group_quantize_kernel,
@@ -145,6 +196,7 @@ def _whole_call_kernels() -> tuple[object, ...]:
         (4, 1, 0, 512, "warp", False),
         (5, 1, 0, 512, "small", False),
         (8, 1, 0, 512, "small", False),
+        (9, 1, 0, 512, "small", False),
         # The first and the last EP4 rank both at two rows; elsewhere one.
         (1, 4, 3, 2048, "small", False),
         (2, 4, 0, 2048, "small", False),
@@ -355,6 +407,51 @@ def test_packed_fp8_runtime_routes_do_not_recompile(
             record_property(f"{label}_passed", True)
 
 
+def test_packed_stage2_reuses_warmed_row_groups(
+    record_property: Callable[[str, float], None],
+) -> None:
+    from test_gluon_fp8_packed_small import _assert_numerics, _fixture
+    from tokenspeed_kernel_amd.ops.gfx950.moe.fp8.packed_small import (
+        gluon_fp8_packed_small_stage2_gfx950,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.moe.fp8.weight_preprocess import (
+        pack_fp8_weight_n16k32,
+    )
+    from utils import assert_no_triton_compile
+
+    x, w13, w2, s13, s2, ids, weights = _fixture(10, 1, 0, False, 4096, 512)
+    expected, _ = fp8_block_scaled_moe_routes(
+        x,
+        w13,
+        w2,
+        s13,
+        s2,
+        ids,
+        weights,
+        first_expert=0,
+        limit=7.0,
+        quantized_activations=True,
+    )
+    module = _PackedModule(
+        pack_fp8_weight_n16k32(w13),
+        pack_fp8_weight_n16k32(w2),
+        s13,
+        s2,
+        0,
+        w13.shape[0],
+    )
+
+    def run(rows: int) -> torch.Tensor:
+        return _run_packed(x[:rows], module, weights[:rows], ids[:rows])
+
+    # Prewarm both branches. Rows and padding stay runtime values within them.
+    for rows in (5, 9):
+        run(rows)
+    with assert_no_triton_compile(gluon_fp8_packed_small_stage2_gfx950):
+        for rows in (6, 7, 8, 10):
+            _assert_numerics(run(rows), expected[:rows], record_property)
+
+
 def test_shared_activation_quantizer_row_count_does_not_recompile_gfx950() -> None:
     import tokenspeed_kernel.ops.moe.gluon as fp8
     from tokenspeed_kernel.ops.quantization.triton import (
@@ -474,3 +571,87 @@ def test_packed_plan_reuses_one_bank_across_warp_boundary(record_property) -> No
             "w13_weight_scale_inv",
             "w2_weight_scale_inv",
         }
+
+
+@pytest.mark.parametrize("use_nt", [False, True])
+@pytest.mark.parametrize("route_rows", [65, 127])
+def test_packed_large_stage2_partial_route_storage(
+    route_rows: int, use_nt: bool
+) -> None:
+    from tokenspeed_kernel_amd.ops.gfx950.moe.fp8.packed_large import (
+        gluon_fp8_packed_large_stage2_gfx950,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.moe.fp8.weight_preprocess import (
+        pack_fp8_weight_n16k32,
+    )
+    from utils import assert_no_triton_compile
+
+    tokens, topk, input_dim, output_dim = 128, 8, 512, 4096
+    activations = torch.ones(
+        (tokens * topk, input_dim), device="cuda", dtype=torch.bfloat16
+    ).to(torch.float8_e4m3fn)
+    weights = torch.ones(
+        (1, output_dim, input_dim), device="cuda", dtype=torch.bfloat16
+    ).to(torch.float8_e4m3fn)
+    packed_weights = pack_fp8_weight_n16k32(weights)
+    activation_scales = torch.full(
+        (tokens * topk, input_dim // 128), 0.125, device="cuda", dtype=torch.float32
+    )
+    weight_scales = torch.full(
+        (1, output_dim // 128, input_dim // 128),
+        0.0625,
+        device="cuda",
+        dtype=torch.float32,
+    )
+    # Every routed row uses a different weight, including across M16 repeats.
+    token_ids = torch.arange(route_rows, device="cuda", dtype=torch.int32).roll(17)
+    # Invalid destinations remain masked even when their route weights are nonzero.
+    token_ids[3] = tokens
+    token_ids[route_rows // 2] = tokens + 3
+    live = token_ids < tokens
+    route_weights = (
+        torch.arange(route_rows, device="cuda", dtype=torch.float32) + 1
+    ) / 128.0
+    experts = torch.zeros(2, device="cuda", dtype=torch.int32)
+    expected = torch.zeros((tokens, output_dim), device="cuda", dtype=torch.bfloat16)
+    # The only nonzero contribution per token is 512 * 0.125 * 0.0625 * weight.
+    expected[token_ids[live].long()] = (
+        (4.0 * route_weights[live])[:, None].expand(-1, output_dim).to(expected.dtype)
+    )
+
+    def run(storage_rows: int) -> torch.Tensor:
+        ids = torch.full((storage_rows,), tokens, device="cuda", dtype=torch.int32)
+        ids[:route_rows].copy_(token_ids)
+        prefix = int(route_rows == 65 and not use_nt)
+        scales = torch.zeros(storage_rows + prefix, device="cuda", dtype=torch.float32)[
+            prefix:
+        ]
+        if prefix:
+            assert scales.data_ptr() % 16 == 4
+        scales[:route_rows].copy_(route_weights)
+        valid = torch.tensor([storage_rows], device="cuda", dtype=torch.int32)
+        output = torch.zeros_like(expected)
+        gluon_fp8_packed_large_stage2_gfx950[(2 * (output_dim // 128),)](
+            activations.view(torch.uint8),
+            activation_scales,
+            packed_weights.view(torch.uint8),
+            weight_scales,
+            output,
+            ids,
+            experts,
+            scales,
+            valid,
+            tokens,
+            storage_rows,
+            K=input_dim,
+            N=output_dim,
+            TOPK=topk,
+            USE_NT=use_nt,
+            num_warps=4,
+            num_stages=1,
+        )
+        return output
+
+    torch.testing.assert_close(run(128), expected, rtol=0, atol=0)
+    with assert_no_triton_compile(gluon_fp8_packed_large_stage2_gfx950):
+        torch.testing.assert_close(run(route_rows), expected, rtol=0, atol=0)
