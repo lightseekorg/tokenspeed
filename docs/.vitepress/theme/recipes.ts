@@ -178,7 +178,6 @@ const qwen38Args = (layout: string[]) => [
   "--chunked-prefill-size 8192",
   "--max-num-seqs 128",
   "--speculative-algorithm MTP",
-  "--speculative-num-draft-tokens 4",
   "--reasoning-parser qwen3_thinking",
   "--tool-call-parser qwen_coder"
 ];
@@ -269,7 +268,7 @@ const glm53Amd = (id: string, gpus: number, args: string[], concurrency: Option)
 
 const glm53FlashMixed = (maxNumSeqs: number, sizes: number[], steps: number) => [
   ...decodeGraphs(maxNumSeqs, sizes),
-  ...draftSteps(steps),
+  `--speculative-num-steps ${steps}`,
   "--enable-mixed-batch"
 ];
 
@@ -305,13 +304,13 @@ const glm53FlashAmd = (id: string, weights: string, model: string, fp8: boolean)
         id: "1",
         label: "1",
         remove: ["--enable-mixed-batch"],
-        set: [...decodeGraphs(2, [1, 2]), ...draftSteps(5)]
+        set: [...decodeGraphs(2, [1, 2]), "--speculative-num-steps 5"]
       },
       {
         id: "2",
         label: "2",
         remove: ["--enable-mixed-batch"],
-        set: [...decodeGraphs(4, [1, 2, 4]), ...draftSteps(5)]
+        set: [...decodeGraphs(4, [1, 2, 4]), "--speculative-num-steps 5"]
       },
       { id: "8", label: "8" },
       {
@@ -1462,7 +1461,7 @@ export const recipes: Recipe[] = [
       glm53Amd(
         "amd",
         8,
-        [...decodeGraphs(8, [1, 2, 4, 8]), ...draftSteps(5)],
+        [...decodeGraphs(8, [1, 2, 4, 8]), "--speculative-num-steps 5"],
         agenticConcurrency("4", [
           { id: "1", label: "1", set: decodeGraphs(2, [1, 2]) },
           { id: "2", label: "2", set: decodeGraphs(4, [1, 2, 4]) },
@@ -1476,8 +1475,7 @@ export const recipes: Recipe[] = [
           ...decodeGraphs(16, [1, 2, 4, 8, 12, 16]),
           "--prefill-graph-max-tokens 2048",
           "--allreduce-quantization int8",
-          "--comm-fusion-max-num-tokens 256",
-          ...draftSteps(3)
+          "--comm-fusion-max-num-tokens 256"
         ],
         agenticConcurrency("8", [
           { id: "4", label: "4", set: decodeGraphs(8, [1, 2, 4, 8]) },
@@ -1510,8 +1508,7 @@ export const recipes: Recipe[] = [
           "--kv-cache-dtype fp8",
           "--draft-model-path-use-base",
           "--speculative-algorithm MTP",
-          "--speculative-num-steps 2",
-          "--speculative-num-draft-tokens 3"
+          "--speculative-num-steps 2"
         ],
         options: [multimodal],
         verify: readiness
@@ -1626,7 +1623,6 @@ export const recipes: Recipe[] = [
           "--mm-encoder-tp-mode data",
           "--speculative-algorithm EAGLE3",
           "--speculative-draft-model-path lightseekorg/kimi-k3-eagle3-mla",
-          "--speculative-num-draft-tokens 4",
           "--eagle3-layers-to-capture 2,46,90",
           "--attention-backend gluon",
           "--drafter-attention-backend gluon",
@@ -1794,7 +1790,6 @@ export const recipes: Recipe[] = [
           "--moe-backend flashinfer_trtllm",
           "--speculative-algorithm EAGLE3",
           "--speculative-draft-model-path Inferact/MiniMax-M3-EAGLE3",
-          "--speculative-num-draft-tokens 4",
           "--disable-kvstore",
           "--trust-remote-code"
         ],
@@ -1885,8 +1880,7 @@ export const recipes: Recipe[] = [
           "--attention-backend fa4",
           "--moe-backend flashinfer_trtllm",
           "--disable-kvstore",
-          "--speculative-algorithm MTP",
-          "--speculative-num-draft-tokens 4"
+          "--speculative-algorithm MTP"
         ],
         options: [
           {
@@ -1916,8 +1910,7 @@ export const recipes: Recipe[] = [
           "--disable-cuda-graph-padding",
           "--trust-remote-code",
           "--disable-kvstore",
-          "--speculative-algorithm MTP",
-          "--speculative-num-draft-tokens 4"
+          "--speculative-algorithm MTP"
         ],
         options: [
           {
@@ -2168,8 +2161,7 @@ export const recipes: Recipe[] = [
           "--retraction-snapshot-host-gb 4",
           "--stream-interval 20",
           "--sampling-backend triton",
-          "--speculative-algorithm MTP",
-          "--speculative-num-draft-tokens 4"
+          "--speculative-algorithm MTP"
         ],
         options: [
           {
@@ -2293,7 +2285,6 @@ export const recipes: Recipe[] = [
           "--max-cudagraph-capture-size 16",
           "--mamba-ssm-dtype bfloat16",
           "--speculative-algorithm MTP",
-          "--speculative-num-draft-tokens 4",
           "--speculative-draft-lm-head-quantization fp8_weight_only",
           "--speculative-draft-moe-quantization mxfp4"
         ],
@@ -2541,8 +2532,7 @@ export const recipes: Recipe[] = [
             default: "off",
             on: {
               set: [
-                "--speculative-algorithm MTP",
-                "--speculative-num-draft-tokens 4"
+                "--speculative-algorithm MTP"
               ]
             }
           }
