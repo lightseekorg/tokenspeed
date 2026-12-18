@@ -30,8 +30,8 @@ from tokenspeed_kernel.ops.metadata import (
     PrefillAdmission,
     apply_stop_conditions,
     bind_stop_rows,
+    fuses_admission_rows,
     reset_request_rows,
-    uses_packed_prefill_metadata,
 )
 
 from tokenspeed.runtime.execution.request_token_history import RequestTokenHistoryView
@@ -549,7 +549,7 @@ class RuntimeStates:
         extend_request_pool_indices: torch.Tensor,
         extend_prefix_lens: torch.Tensor,
     ) -> None:
-        fused = uses_packed_prefill_metadata(self.device)
+        fused = fuses_admission_rows(self.device)
         if fused:
             reset_request_rows(
                 extend_request_pool_indices,
@@ -572,12 +572,51 @@ class RuntimeStates:
             self.ngram_accepted_tokens.index_fill_(0, extend_request_pool_indices, -1)
             self.ngram_needs_seed.index_fill_(0, extend_request_pool_indices, True)
 
+    def reset_all_slots(self) -> None:
+        """Reset every request slot, the padding slot included, to its
+        starting state."""
+        slots = torch.arange(
+            self.valid_cache_lengths.numel(), dtype=torch.int64, device=self.device
+        )
+        # The fused reset takes int64 lengths, as a served reset's packet does.
+        lengths_dtype = (
+            torch.int64 if fuses_admission_rows(self.device) else torch.int32
+        )
+        self.reset_states(slots, torch.zeros_like(slots, dtype=lengths_dtype))
+
     def reset_draft_candidates(self, extend_request_pool_indices: torch.Tensor) -> None:
         # Invalidate the previous occupant's proposals before drafting or landing.
         self.reset_draft_probs(extend_request_pool_indices)
         if self.future_draft_q is not None:
             # Reset sparse lane ownership before a new walk or PD landing.
             self.future_draft_q.slot.index_fill_(0, extend_request_pool_indices, -1)
+
+    def warmup_admission_kernels(self, padding_index: int) -> None:
+        """Compile the fused slot reset and stop binding before serving.
+
+        Both rewrite the padding slot with the values it starts with. The
+        reset takes int64 lengths, as a served reset's packet supplies them.
+        """
+        if not fuses_admission_rows(self.device):
+            return
+        rows, lengths = torch.tensor(
+            [[padding_index], [0]], dtype=torch.int64, device=self.device
+        ).unbind()
+        reset_request_rows(
+            rows,
+            lengths,
+            self.valid_cache_lengths,
+            self.spec_candidates_ready,
+            self.stopped,
+            self.ngram_accepted_tokens,
+            self.ngram_needs_seed,
+        )
+        bind_stop_rows(
+            [padding_index],
+            [(torch.iinfo(torch.int32).max, [])],
+            self.stop_token_ids,
+            self.token_limits,
+        )
 
     def changed_stop_rows(self, admission_ids, request_pool_indices, stop_criteria):
         if len(stop_criteria) != len(admission_ids):
@@ -633,7 +672,7 @@ class RuntimeStates:
         )
         if not changed:
             return None
-        if uses_packed_prefill_metadata(self.device):
+        if fuses_admission_rows(self.device):
             # The packed transfer supplies both the kernel and the caller's
             # rebound slot list. Only changed admissions may replace criteria.
             slots = bind_stop_rows(
