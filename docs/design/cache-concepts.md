@@ -2133,7 +2133,7 @@ Its responsibilities:
   `server_args`. The metadata-only `/update_weight_version` endpoint rejects
   updates because it cannot coordinate worker namespaces or cache clearing.
   See [asynchronous L3](async-l3-cache.md) for ownership and retirement, and
-  [server configuration](../configuration/server.md#host-l2-and-mooncake-store-l3)
+  [server configuration](../configuration/cache-tiers.md#host-l2-and-mooncake-store-l3)
   for deployment settings.
 * **Reclamation and lifecycle.** `ReclaimExpired`, `Free`,
   `ClearDeviceCache`/`ClearCache`, and `NumNewlyReleasableLcmBlocks` for

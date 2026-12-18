@@ -29,4 +29,4 @@ use NVFP4. This quantization requires Blackwell.
 The command sets `--speculative-num-steps` to the DSpark checkpoint's
 `block_size` and `--speculative-num-draft-tokens` to `block_size + 1`. For the
 conventions, see
-[Speculative decoding](../configuration/server.md#speculative-decoding).
+[Speculative decoding](../configuration/speculative-decoding.md).
