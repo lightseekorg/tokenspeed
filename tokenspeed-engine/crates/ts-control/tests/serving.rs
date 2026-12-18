@@ -50,10 +50,11 @@ use ts_control::{
     control::ControlConfig,
     eplb::{Algorithm, Controller, EplbConfig, EplbSpecs, SlotMoves},
     event_loop::{
-        DataPlane, DataPlaneError, Dispatch, DpRound, EventLoop, Frontend, Load, LoopConfig,
-        LoopError, PrefillDelay, Ranks, Subsystems,
+        CompletedForward, DataPlane, DataPlaneError, Dispatch, DpRound, EventLoop, Frontend, Load,
+        LoopConfig, LoopError, PrefillDelay, Ranks, Subsystems,
     },
-    grammar::{GrammarConfig, GrammarKey, Grammars, ReasoningGrammar},
+    grammar::{GrammarCompiler, GrammarConfig, GrammarKey, Grammars, ReasoningGrammar},
+    health::{Health, HealthLifecycle},
     ingress::{Admission, IngressLimits, LogprobServability},
     kv_events::{KvEventProgress, KvEventPublisher, KvEventsConfig},
     output::{ForwardResult, LogprobPlan, OutputProcessor, RequestLogConfig, Role, StreamedOutput},
@@ -163,6 +164,7 @@ enum Tiers {
 /// counts the tests' numbers rely on.
 fn new_scheduler(tiers: Tiers, role: Role, kv_shard_count: usize, setup: &Setup) -> Scheduler {
     interpreter();
+    let max_scheduled_tokens = setup.max_scheduled_tokens.unwrap_or(MAX_SCHEDULED_TOKENS);
     let device_pages = setup.device_pages.unwrap_or(513);
     let resident_requests = setup.resident_requests.unwrap_or(8);
     let host_blocks = setup.l3_host_blocks.unwrap_or(1024);
@@ -252,7 +254,7 @@ fn new_scheduler(tiers: Tiers, role: Role, kv_shard_count: usize, setup: &Setup)
 import tokenspeed_scheduler as ts
 cfg = ts.SchedulerConfig()
 cfg.prefix_granularity = 16
-cfg.max_scheduled_tokens = {MAX_SCHEDULED_TOKENS}
+cfg.max_scheduled_tokens = {max_scheduled_tokens}
 cfg.max_batch_size = 8
 cfg.max_resident_requests = {resident_requests}
 cfg.num_device_pages = ({device_pages} - 1) // {kv_shard_count} + 1
@@ -366,6 +368,11 @@ type PrefillRow = (usize, String, i32);
 /// `ack_polls` polls later, and never while `ack_gate` is closed.
 #[derive(Default)]
 struct FakeDevice {
+    completion_gate: Option<Arc<Gate>>,
+    /// Hold result delivery after the device completion time was captured.
+    completion_return_gate: Option<Arc<Gate>>,
+    /// Holds the ordinary release after a valid business commit.
+    release_gate: Option<Arc<Gate>>,
     image_queue: Option<Arc<Mutex<Vec<Admission>>>>,
     /// Metadata replies must precede the next device dispatch.
     required_demote_ack: Option<Arc<Mutex<Vec<ControlOutput>>>>,
@@ -383,6 +390,7 @@ struct FakeDevice {
     finish_forward_on_admit: Option<&'static str>,
     /// Every prefill row's request ID and matching prefix length.
     prefill_prefixes: Arc<Mutex<Vec<(String, i32)>>>,
+    prefill_lengths: Arc<Mutex<Vec<(String, i32)>>>,
     /// Cache ops run and not acknowledged yet, in the order they ran, each
     /// with the polls it still waits.
     unacknowledged: Vec<(usize, CacheOpView)>,
@@ -393,6 +401,10 @@ struct FakeDevice {
     replay_ack_polls: Option<usize>,
     replay_pending: VecDeque<(u64, usize)>,
     replay_completed: u64,
+    replay_retirement_gate: Option<Arc<Gate>>,
+    launch_gate: Option<Arc<Gate>>,
+    probe_admission_gate: Option<Arc<Gate>>,
+    probe_admission_reached: Arc<AtomicBool>,
     /// Cache-event polls so far.
     polls: usize,
     /// While closed, a poll acknowledges nothing.
@@ -402,6 +414,10 @@ struct FakeDevice {
     acknowledged: Arc<Mutex<Vec<(usize, CacheEventKind, u32)>>>,
     /// Idle forwards run for attention-DP peers.
     idle_forwards: Arc<Mutex<usize>>,
+    idle_liveness_graphs: Arc<AtomicUsize>,
+    idle_metadata_widths: Arc<Mutex<Option<[usize; 3]>>>,
+    idle_synchronizations: Arc<AtomicUsize>,
+    fail_idle_sync: bool,
     /// A pipeline stage before the last: it samples nothing meaningful.
     placeholder_stage: bool,
     /// Every forward's n-gram windows: (position, window) per row.
@@ -438,6 +454,8 @@ struct FakeDevice {
     weight_load_checks: Arc<AtomicUsize>,
     /// EPLB: this rank's EP rank, which skews the load it counts.
     ep_rank: usize,
+    /// Inject a failed device update when the real EPLB window changes.
+    fail_expert_recording: bool,
     /// EPLB: the placement the experts sit in, as the routing tables say.
     placement: Arc<Mutex<Vec<Vec<i32>>>>,
     /// The forwards committed so far.
@@ -490,16 +508,46 @@ enum EpdCall {
 /// The grammar `Setup::grammar_timeouts` times out.
 const TIMED_OUT_GRAMMAR: &str = "a(b|x)";
 
-fn toy_grammars() -> Grammars {
-    Grammars::new(GrammarConfig {
+fn toy_grammar_config() -> GrammarConfig {
+    GrammarConfig {
         tokenizer_info: include_str!("../../ts-grammar/tests/fixtures/toy_tokenizer_info.json")
             .to_owned(),
         any_whitespace: true,
         compile_timeout: Duration::from_secs(30),
         max_retries: 2,
         json_framing: None,
-    })
-    .unwrap()
+    }
+}
+
+fn toy_grammars() -> Grammars {
+    Grammars::new(toy_grammar_config()).unwrap()
+}
+
+/// Hold compilation off the scheduling loop, then compile the real grammar.
+struct HeldGrammarCompiler {
+    compiler: ts_grammar::Compiler,
+    gate: Arc<Gate>,
+}
+
+impl HeldGrammarCompiler {
+    fn new(gate: Arc<Gate>) -> Self {
+        let info =
+            ts_grammar::TokenizerInfo::from_json(&toy_grammar_config().tokenizer_info).unwrap();
+        Self {
+            compiler: ts_grammar::Compiler::new(&info, 1).unwrap(),
+            gate,
+        }
+    }
+}
+
+impl GrammarCompiler for HeldGrammarCompiler {
+    fn compile(&self, key: &GrammarKey) -> Result<ts_grammar::CompiledGrammar, String> {
+        self.gate.pass();
+        assert_eq!(key.kind, "regex");
+        self.compiler
+            .compile(ts_grammar::GrammarKind::Regex, &key.source, true)
+            .map_err(|error| error.to_string())
+    }
 }
 
 /// The lowest token the matcher behind `handle` allows next; a finished
@@ -1028,6 +1076,12 @@ impl DataPlane for FakeDevice {
             }
             self.last_admission = request.state.admission;
             self.generated.insert(request.rid.clone(), 0);
+            if request.state.origin.is_probe() {
+                if let Some(gate) = &self.probe_admission_gate {
+                    self.probe_admission_reached.store(true, Ordering::Release);
+                    gate.pass();
+                }
+            }
             if let Some(bootstrap) = &request.bootstrap {
                 self.rooms.insert(request.rid.clone(), bootstrap.room);
             }
@@ -1051,7 +1105,7 @@ impl DataPlane for FakeDevice {
         }
         if let Some(id) = dispatch.retirement_id {
             self.replay_pending
-                .push_back((id, self.replay_ack_polls.unwrap()));
+                .push_back((id, self.replay_ack_polls.unwrap_or(0)));
         }
         let forward = dispatch.forward;
         if let Some(directory) = &self.metrics_dir {
@@ -1092,9 +1146,18 @@ impl DataPlane for FakeDevice {
                 "the DP agreement must reflect this rank's current prompt chunk"
             );
         }
-        if dispatch.dp.is_some_and(|dp| dp.idle_forward) {
+        if let Some(dp) = dispatch.dp.filter(|dp| dp.idle_forward) {
             assert!(forward.is_none(), "an idle forward replaces the batch");
             *self.idle_forwards.lock().unwrap() += 1;
+            if dp.liveness_probe {
+                assert!(dp.num_tokens.iter().all(|n| *n == 0));
+                *self.idle_metadata_widths.lock().unwrap() = Some([
+                    dp.num_tokens.len(),
+                    dp.batch_sizes.len(),
+                    dp.num_extends.len(),
+                ]);
+                self.idle_liveness_graphs.fetch_add(1, Ordering::Relaxed);
+            }
         } else {
             assert!(
                 plan.needs_device() || dispatch.retirement_id.is_some(),
@@ -1134,11 +1197,20 @@ impl DataPlane for FakeDevice {
         let Some(batch) = forward else {
             return Ok(None);
         };
+        if let Some(gate) = &self.launch_gate {
+            gate.pass();
+        }
         self.prefill_prefixes.lock().unwrap().extend(
             batch.request_ids[..batch.num_extends]
                 .iter()
                 .cloned()
                 .zip(batch.extend_prefix_lens.iter().copied()),
+        );
+        self.prefill_lengths.lock().unwrap().extend(
+            batch.request_ids[..batch.num_extends]
+                .iter()
+                .cloned()
+                .zip(batch.input_lengths.iter().copied()),
         );
         thread::sleep(FORWARD_TIME);
         let plan_index = self.plans.lock().unwrap().len() - 1;
@@ -1198,11 +1270,21 @@ impl DataPlane for FakeDevice {
         Ok(self.forward_gate.wait(timeout))
     }
 
-    fn complete(&mut self, pending: ForwardResult) -> Result<ForwardResult, DataPlaneError> {
+    fn complete(&mut self, pending: ForwardResult) -> Result<CompletedForward, DataPlaneError> {
         self.check_completion()?;
         self.forward_gate.pass();
+        if let Some(gate) = &self.completion_gate {
+            gate.pass();
+        }
+        let completed_at = Instant::now();
         *self.commits.lock().unwrap() += 1;
-        Ok(pending)
+        if let Some(gate) = &self.completion_return_gate {
+            gate.pass();
+        }
+        Ok(CompletedForward {
+            result: pending,
+            completed_at,
+        })
     }
 
     fn poll_cache_events(&mut self) -> Result<Vec<CacheEvent>, DataPlaneError> {
@@ -1241,6 +1323,13 @@ impl DataPlane for FakeDevice {
     }
 
     fn poll_replay_retirement(&mut self) -> Result<u64, DataPlaneError> {
+        if self
+            .replay_retirement_gate
+            .as_ref()
+            .is_some_and(|gate| !*gate.open.lock().unwrap())
+        {
+            return Ok(self.replay_completed);
+        }
         for (_, polls_left) in &mut self.replay_pending {
             *polls_left = polls_left.saturating_sub(1);
         }
@@ -1259,9 +1348,12 @@ impl DataPlane for FakeDevice {
         rids: &[String],
         retirement_id: Option<u64>,
     ) -> Result<(), DataPlaneError> {
+        if let Some(gate) = &self.release_gate {
+            gate.pass();
+        }
         if let Some(id) = retirement_id {
             self.replay_pending
-                .push_back((id, self.replay_ack_polls.unwrap()));
+                .push_back((id, self.replay_ack_polls.unwrap_or(0)));
         }
         let mut released = self.released.lock().unwrap();
         for rid in rids {
@@ -1284,6 +1376,17 @@ impl DataPlane for FakeDevice {
             .unwrap()
             .push((spec_candidates, cache_slot));
         Ok(())
+    }
+
+    fn complete_idle_forward(&mut self) -> Result<Instant, DataPlaneError> {
+        if self.fail_idle_sync {
+            return Err(DataPlaneError("injected idle stream error".to_owned()));
+        }
+        if let Some(gate) = &self.launch_gate {
+            gate.pass();
+        }
+        self.idle_synchronizations.fetch_add(1, Ordering::Relaxed);
+        Ok(Instant::now())
     }
 
     fn idle_forward(&mut self, _dp: &DpRound) -> Result<(), DataPlaneError> {
@@ -1478,6 +1581,11 @@ impl DataPlane for FakeDevice {
             .lock()
             .unwrap()
             .push(format!("record {enabled}"));
+        if self.fail_expert_recording {
+            return Err(DataPlaneError(
+                "injected expert recording failure".to_owned(),
+            ));
+        }
         Ok(())
     }
 
@@ -1518,6 +1626,7 @@ fn ipc(name: &str) -> String {
 /// A latch a store's queries wait on, or a device's cache acknowledgments.
 #[derive(Default)]
 struct Gate {
+    entered: AtomicBool,
     open: Mutex<bool>,
     opened: std::sync::Condvar,
 }
@@ -1539,6 +1648,7 @@ impl Gate {
     }
 
     fn pass(&self) {
+        self.entered.store(true, Ordering::Release);
         let open = self.open.lock().unwrap();
         drop(self.opened.wait_while(open, |open| !*open).unwrap());
     }
@@ -1862,6 +1972,13 @@ fn cancelling_a_running_put_does_not_turn_unknown_source_retirement_into_safety(
 struct Rank {
     thread: Option<thread::JoinHandle<()>>,
     scheduler: Arc<Mutex<Option<SharedScheduler>>>,
+    health: Option<Arc<Health>>,
+    release_gate: Option<Arc<Gate>>,
+    launch_gate: Option<Arc<Gate>>,
+    probe_admission_gate: Option<Arc<Gate>>,
+    probe_admission_reached: Arc<AtomicBool>,
+    replay_retirement_gate: Option<Arc<Gate>>,
+    prefill_lengths: Arc<Mutex<Vec<(String, i32)>>>,
     released: Arc<Mutex<Vec<(String, i32)>>>,
     plans: Arc<Mutex<Vec<ExecutedPlan>>>,
     commits: Arc<Mutex<usize>>,
@@ -1871,6 +1988,9 @@ struct Rank {
     /// The rank's cache acknowledgments: poll, kind, op id.
     acknowledged: Arc<Mutex<Vec<(usize, CacheEventKind, u32)>>>,
     idle_forwards: Arc<Mutex<usize>>,
+    idle_liveness_graphs: Arc<AtomicUsize>,
+    idle_metadata_widths: Arc<Mutex<Option<[usize; 3]>>>,
+    idle_synchronizations: Arc<AtomicUsize>,
     ngram: Arc<Mutex<Vec<NgramRow>>>,
     history: Arc<Mutex<Vec<HistorySeed>>>,
     /// L3: the queries and gets the rank's store ran.
@@ -2022,6 +2142,18 @@ impl Drop for Engine {
         // A store query still waiting would hold its executor's close.
         for rank in &self.ranks {
             rank.storage_gate.open();
+            if let Some(gate) = &rank.release_gate {
+                gate.open();
+            }
+            if let Some(gate) = &rank.launch_gate {
+                gate.open();
+            }
+            if let Some(gate) = &rank.probe_admission_gate {
+                gate.open();
+            }
+            if let Some(gate) = &rank.replay_retirement_gate {
+                gate.open();
+            }
             rank.forward_gate.open();
         }
         for rank in &mut self.ranks {
@@ -2078,6 +2210,23 @@ struct Pd {
 /// What an engine runs with beyond its layout, depth and cache tiers.
 #[derive(Default, Clone)]
 struct Setup {
+    /// Independent replicas share a process mesh but have no DP round group.
+    independent_dp: bool,
+    probe_prefill_tokens: Option<usize>,
+    max_scheduled_tokens: Option<usize>,
+    health_timeout: Option<Duration>,
+    small_cache_rank: Option<usize>,
+    reject_probe_rank: Option<usize>,
+    pending_abort: Option<(usize, String)>,
+    owner_handshake_delay: Duration,
+    held_forward_rank: Option<usize>,
+    held_probe_admission_rank: Option<usize>,
+    held_replay_retirement_rank: Option<usize>,
+    eos_token_ids: Vec<i32>,
+    health: Vec<Arc<Health>>,
+    completion_gate: Option<Arc<Gate>>,
+    completion_return_gate: Option<Arc<Gate>>,
+    release_gate: Option<Arc<Gate>>,
     /// Complete the in-flight forward while Control is admitting this request.
     finish_forward_on_admit: Option<&'static str>,
     /// A separate metrics directory for each rank.
@@ -2125,6 +2274,8 @@ struct Setup {
     epd_shards: Option<bool>,
     /// Grammar-constrained decoding over the toy vocabulary.
     grammar: bool,
+    /// An alternative compiler for controlled asynchronous grammar completion.
+    grammar_compiler: Option<Arc<dyn GrammarCompiler>>,
     /// A thinking budget enforced with the toy vocabulary's markers
     /// ([`THINK_OPEN`], [`THINK_CLOSE`]).
     thinking_budget: bool,
@@ -2234,8 +2385,9 @@ fn loop_config(in_flight_depth: usize, pipeline: bool, setup: &Setup) -> LoopCon
     LoopConfig {
         in_flight_depth,
         limits: IngressLimits {
+            probe_prefill_tokens: setup.probe_prefill_tokens.unwrap_or(1),
             vocab_size: 100_000,
-            eos_token_ids: Vec::new(),
+            eos_token_ids: setup.eos_token_ids.clone(),
             top_k_exclusive_max: Some(ts_control::sampling::TOP_K_FUSED_MAX),
             max_model_len: setup.context_limit.unwrap_or(4096),
             max_req_input_len: 4000,
@@ -2414,13 +2566,24 @@ fn run_rank<F: Frontend>(
         kv_events_progress,
     } = spec;
     let (world, tp_size, num_engines) = layout.sizes();
-    let mesh = Mesh::connect(rank, mesh_listener, &addresses, Duration::from_secs(20)).unwrap();
+    let mut mesh = Mesh::connect(rank, mesh_listener, &addresses, Duration::from_secs(20)).unwrap();
+    if !setup.owner_handshake_delay.is_zero()
+        || setup.reject_probe_rank.is_some()
+        || setup.small_cache_rank.is_some()
+    {
+        mesh.set_operation_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+    }
+    if setup.reject_probe_rank == Some(rank) {
+        config.limits.vocab_size = 0;
+    }
     let tp_first = rank / tp_size * tp_size;
     let kv_events_active = setup.kv_events_endpoint.is_some() && rank == tp_first;
     config.kv_events = kv_events_active;
     setup.enable_kv_cache_events = kv_events_active;
     let replica = Group::new(1, (tp_first..tp_first + tp_size).collect(), rank).unwrap();
-    let dp = (num_engines > 1).then(|| Group::new(0, (0..world).collect(), rank).unwrap());
+    let dp = (num_engines > 1 && !setup.independent_dp)
+        .then(|| Group::new(0, (0..world).collect(), rank).unwrap());
     let role = setup.pd.as_ref().map_or(Role::Plain, |pd| pd.role);
     let kv_shard_count = match layout {
         Layout::TpKvp(_, shards) => shards,
@@ -2431,6 +2594,9 @@ fn run_rank<F: Frontend>(
     } else {
         tiers
     };
+    if setup.small_cache_rank == Some(rank) {
+        setup.device_pages = Some(5);
+    }
     let mut scheduler = new_scheduler(tiers, role, kv_shard_count, &setup);
     match tiers {
         Tiers::DiskQuarantined => seed_disk_write(&mut scheduler, true),
@@ -2443,6 +2609,7 @@ fn run_rank<F: Frontend>(
         pd,
         eplb,
         grammar,
+        grammar_compiler,
         grammar_timeouts,
         epd_receive_enabled,
         epd_receivers,
@@ -2481,7 +2648,7 @@ fn run_rank<F: Frontend>(
             commits: device.commits.clone(),
         }) as Box<dyn PoolClient + Send>
     });
-    let outputs = OutputProcessor::new(
+    let mut outputs = OutputProcessor::new(
         None,
         1,
         None,
@@ -2494,6 +2661,11 @@ fn run_rank<F: Frontend>(
         metrics_dir.is_some(),
         None,
     );
+    if let Some((target, rid)) = &setup.pending_abort {
+        if *target == rank {
+            outputs.mark_abort(rid, false);
+        }
+    }
     let transfer = pd.map(|pd| {
         Box::new(FakePeer {
             role: pd.role,
@@ -2577,7 +2749,12 @@ fn run_rank<F: Frontend>(
             kv_events,
             eplb: eplb.map(|config| Controller::new(config(world, rank)).unwrap()),
             grammars: grammar.then(|| {
-                let mut grammars = toy_grammars();
+                let mut grammars = match grammar_compiler {
+                    Some(compiler) => {
+                        Grammars::with_compiler(toy_grammar_config(), compiler).unwrap()
+                    }
+                    None => toy_grammars(),
+                };
                 let key = GrammarKey {
                     kind: "regex",
                     source: TIMED_OUT_GRAMMAR.to_owned(),
@@ -2608,13 +2785,24 @@ fn run_rank<F: Frontend>(
             peer: None,
         },
     );
+    let health = setup.health.get(rank);
+    if let Some(health) = health {
+        event_loop.attach_health(health.clone());
+    }
+
     if let Some(timeout) = setup.local_clear_drain_timeout {
         event_loop.set_local_clear_drain_timeout(timeout);
     }
     if event_loop.warm_up(startup::requests(&startup, STARTUP_OUTPUT_TOKENS), stop)? {
         return Ok(());
     }
+    if rank == 0 && !setup.owner_handshake_delay.is_zero() {
+        thread::sleep(setup.owner_handshake_delay);
+    }
     *event_loop.frontend_mut() = Some(frontend());
+    if health.is_some() && !event_loop.start_serving_health(stop)? {
+        return Ok(());
+    }
     event_loop.run(stop)
 }
 
@@ -2622,6 +2810,13 @@ fn run_rank<F: Frontend>(
 fn fake_device(layout: Layout, rank: usize, setup: &Setup) -> FakeDevice {
     let (world, _, _) = layout.sizes();
     FakeDevice {
+        completion_gate: setup.completion_gate.clone(),
+        completion_return_gate: setup.completion_return_gate.clone(),
+        release_gate: setup.release_gate.clone(),
+        replay_retirement_gate: (setup.held_replay_retirement_rank == Some(rank))
+            .then(Gate::closed),
+        launch_gate: (setup.held_forward_rank == Some(rank)).then(Gate::closed),
+        probe_admission_gate: (setup.held_probe_admission_rank == Some(rank)).then(Gate::closed),
         epd_available_rows: setup.epd_available_rows,
         metrics_dir: setup
             .metrics_dir
@@ -2674,9 +2869,16 @@ async fn start_ranks_with(
     layout: Layout,
     in_flight_depth: usize,
     tiers: Tiers,
-    setup: Setup,
+    mut setup: Setup,
 ) -> Engine {
     let (world, tp_size, num_engines) = layout.sizes();
+    if setup.health.is_empty() {
+        if let Some(timeout) = setup.health_timeout {
+            setup.health = (0..world)
+                .map(|_| Arc::new(Health::new(timeout, Instant::now())))
+                .collect();
+        }
+    }
     let pipeline = matches!(layout, Layout::Pp(_));
     let config = loop_config(in_flight_depth, pipeline, &setup);
     let listener = ClientListener::bind(ClientConfig {
@@ -2718,6 +2920,13 @@ async fn start_ranks_with(
             let handle = Rank {
                 thread: None,
                 scheduler: Arc::default(),
+                health: setup.health.get(rank).cloned(),
+                release_gate: device.release_gate.clone(),
+                launch_gate: device.launch_gate.clone(),
+                probe_admission_gate: device.probe_admission_gate.clone(),
+                probe_admission_reached: device.probe_admission_reached.clone(),
+                replay_retirement_gate: device.replay_retirement_gate.clone(),
+                prefill_lengths: device.prefill_lengths.clone(),
                 released: device.released.clone(),
                 plans: device.plans.clone(),
                 commits: device.commits.clone(),
@@ -2725,6 +2934,9 @@ async fn start_ranks_with(
                 ack_gate: device.ack_gate.clone(),
                 acknowledged: device.acknowledged.clone(),
                 idle_forwards: device.idle_forwards.clone(),
+                idle_liveness_graphs: device.idle_liveness_graphs.clone(),
+                idle_metadata_widths: device.idle_metadata_widths.clone(),
+                idle_synchronizations: device.idle_synchronizations.clone(),
                 ngram: device.ngram.clone(),
                 history: device.history.clone(),
                 storage_queries: store
@@ -2760,6 +2972,7 @@ async fn start_ranks_with(
                 scheduler_observer: Some(handle.scheduler.clone()),
                 kv_events_progress: None,
             };
+            let health = setup.health.get(rank).cloned();
             let (handshake, stop) = (handshake.clone(), stop.clone());
             let thread = thread::spawn(move || {
                 // The TP group's first member owns the frontend; each
@@ -2777,6 +2990,16 @@ async fn start_ranks_with(
                         };
                         // As `ts-host` registers a scheduler.
                         ready.declare_scheduler();
+                        if let Some(health) = health {
+                            return EngineTransport::connect_with_health(
+                                &handshake,
+                                engine_index,
+                                ready,
+                                Duration::from_secs(20),
+                                health,
+                            )
+                            .unwrap();
+                        }
                         EngineTransport::connect(
                             &handshake,
                             engine_index,
@@ -2794,12 +3017,17 @@ async fn start_ranks_with(
             }
         })
         .collect();
-    Engine {
+    let engine = Engine {
         client: listener.accept().await.unwrap(),
         stop,
         ranks,
         replica_size: tp_size,
+    };
+    if engine.ranks.iter().any(|rank| rank.health.is_some()) {
+        // Health bypasses the loop, so registration alone is not Serving.
+        admission_on_every_rank(&engine).await;
     }
+    engine
 }
 
 /// What a scripted frontend hands its engine: one batch of messages per
@@ -3718,6 +3946,9 @@ async fn run(client: &EngineClient, request: TokenizedGenerateReqInput) -> Vec<O
 fn tokens(chunks: &[OutputChunk]) -> Vec<i32> {
     chunks.iter().flat_map(|c| c.output_ids.clone()).collect()
 }
+
+#[path = "serving/test_forward_health.rs"]
+mod test_forward_health;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn idle_load_reports_preserve_resident_cache_capacity() {
@@ -5398,10 +5629,8 @@ async fn an_l3_get_admits_the_prefix_every_owner_landed() {
     .await;
     assert_eq!(tokens(&chunks[0]), [1000, 1001, 1002, 1003]);
     assert_eq!(chunks[0].last().unwrap().cached_tokens, 32);
-    for rank in &engine.ranks {
-        assert_eq!(*rank.storage_queries.lock().unwrap(), 1);
-        assert_eq!(*rank.storage_gets.lock().unwrap(), 1);
-    }
+    assert_eq!(engine.storage_queries(), 1);
+    assert_eq!(engine.storage_gets(), 1);
     assert!(engine.cache_ops(CacheOpKind::LoadBack) > 0);
     engine.settle().await;
     assert_eq!(engine.released_on(1), engine.released_on(0));
@@ -8935,7 +9164,7 @@ async fn an_idle_loop_consumes_late_storage_retirement_without_new_ingress() {
     let scheduler = handle.lock().unwrap().clone().unwrap();
     let before = tokio::time::timeout(Duration::from_secs(1), async {
         loop {
-            if let Some(scheduler) = scheduler.try_lock() {
+            if let Some(scheduler) = scheduler.try_lock_for(Duration::from_millis(100)) {
                 break scheduler.storage_stats();
             }
             tokio::time::sleep(Duration::from_millis(1)).await;
@@ -8959,7 +9188,7 @@ async fn an_idle_loop_consumes_late_storage_retirement_without_new_ingress() {
     .expect("the released native PUT did not return");
     let receipt = tokio::time::timeout(Duration::from_secs(1), async {
         loop {
-            if let Some(scheduler) = scheduler.try_lock() {
+            if let Some(scheduler) = scheduler.try_lock_for(Duration::from_millis(100)) {
                 let stats = scheduler.storage_stats();
                 if stats.retained_operations == 0 && stats.held_blocks == 0 {
                     assert_eq!(stats.retained_host_blocks, 0);
@@ -9060,7 +9289,7 @@ async fn an_old_blocked_write_worker_does_not_close_new_generation_read_pressure
     let scheduler = handle.lock().unwrap().clone().unwrap();
     let stats = tokio::time::timeout(Duration::from_secs(1), async {
         loop {
-            if let Some(scheduler) = scheduler.try_lock() {
+            if let Some(scheduler) = scheduler.try_lock_for(Duration::from_millis(100)) {
                 let stats = scheduler.storage_stats();
                 if stats.operations == stats.retained_operations {
                     break stats;
@@ -11055,6 +11284,9 @@ fn dp_memory_release_waits_for_an_idle_peer_to_pause() {
 #[test]
 fn dp_memory_resume_waits_for_every_rank_and_region_before_forwarding() {
     for (nccl, wake_peer) in [(false, false), (false, true), (true, false), (true, true)] {
+        let health: Vec<_> = (0..2)
+            .map(|_| Arc::new(Health::new(Duration::from_secs(5), Instant::now())))
+            .collect();
         let mut scripts = vec![vec![Vec::new(); 90]; 2];
         for (rank, script) in scripts.iter_mut().enumerate() {
             script[0].push(memory_transition(true, None));
@@ -11080,11 +11312,23 @@ fn dp_memory_resume_waits_for_every_rank_and_region_before_forwarding() {
             Tiers::DeviceOnly,
             Setup {
                 nccl_suspendable: nccl,
+                health: health.clone(),
                 ..Setup::default()
             },
             scripts,
             no_reaction,
         );
+        for member in &health {
+            let snapshot = member.snapshot();
+            assert_eq!(snapshot.lifecycle, HealthLifecycle::Maintenance);
+            // Initial serving and release use two epochs; a full restore
+            // and scripted shutdown use two more. Blocked rounds add none.
+            assert_eq!(
+                snapshot.epoch,
+                if wake_peer { 4 } else { 2 },
+                "nccl={nccl}, wake_peer={wake_peer}: peer memory must keep health in maintenance"
+            );
+        }
         for rank in &ranks {
             assert!(rank.outcome.is_ok(), "{:?}", rank.outcome);
             assert!(outcome(rank.replies.clone()).iter().all(|(_, ok)| *ok));
@@ -11306,7 +11550,7 @@ fn a_drain_cancels_the_requests_still_receiving_their_embeddings() {
     for (drain, undo) in [(pause("wait"), resume()), (release, wake)] {
         let tag = drain.reply_tag();
         let undo_tag = undo.reply_tag();
-        let mut script = vec![Vec::new(); 16];
+        let mut script: Script = (0..16).map(|_| Vec::new()).collect();
         script[0].push(EngineRequest::Add(Box::new(epd_request("pending"))));
         // The receive lands on the third poll. Drain on the second round
         // while it is pending, then wait for the landed rows' copy to release

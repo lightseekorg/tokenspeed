@@ -81,6 +81,7 @@ For a compact compatibility table, see
 ## Observability
 
 - [Observability](observability.md)
+- <a id="serving-health"></a>[Serving health](observability.md#serving-health)
 - <a id="prometheus-metrics"></a>[Prometheus metrics](observability.md#prometheus-metrics)
 - <a id="request-metrics"></a>[Request metrics](observability.md#request-metrics)
 - <a id="otlp-tracing"></a>[OTLP tracing](observability.md#otlp-tracing)

@@ -27,10 +27,10 @@ use std::{ffi::CString, sync::Once};
 use pyo3::{prelude::*, types::PyDict};
 use ts_scheduler::{
     profile, BlockTableView, CacheEvent, CacheEventKind, CacheOpKind, ForwardEvent,
-    ForwardEventKind, RequestSpec, Scheduler, SharedL2AnswerView, SharedL2CheckpointView,
-    SharedL2LookupView, SharedL2OpKind, SharedL2Pool, SharedL2PoolStatsView,
-    StorageCancellationView, StorageDoneView, StorageKeyView, StorageOpKind, StorageRound,
-    StorageTickView, TransferBatchView,
+    ForwardEventKind, LocalProbePlan, RequestSpec, Scheduler, SharedL2AnswerView,
+    SharedL2CheckpointView, SharedL2LookupView, SharedL2OpKind, SharedL2Pool,
+    SharedL2PoolStatsView, StorageCancellationView, StorageDoneView, StorageKeyView, StorageOpKind,
+    StorageRound, StorageTickView, TransferBatchView,
 };
 
 /// Start the interpreter once per test process, with the scheduler module
@@ -2522,4 +2522,78 @@ fn a_pool_refuses_what_is_not_its_own_as_an_error() {
         .commit(1, reservation.ticket, &[pool_prompt_checkpoint()])
         .unwrap_err();
     assert!(error.what().contains("reserves nothing"), "{error}");
+}
+
+#[test]
+fn local_prefill_probe_counts_follow_business_queue_membership() {
+    interpreter();
+    let code = pd_scheduler("P").replace(
+        "result = ts.Scheduler(cfg)",
+        "cfg.disable_prefix_cache = True\nresult = ts.Scheduler(cfg)",
+    );
+    let mut scheduler = Python::attach(|py| Scheduler::from_python(&run(py, &code)).unwrap());
+    let mut request = spec("probe", vec![7]);
+    request.max_new_tokens = 1;
+    scheduler
+        .submit_local_probe(&request, LocalProbePlan::Prefill)
+        .unwrap();
+
+    assert_eq!(scheduler.sizes().waiting, 1);
+    assert_eq!(scheduler.business_waiting_size(), 0);
+    let execution = scheduler.next_execution_plan(true, false);
+    assert_eq!(execution.forward_batches()[0].request_ids, ["probe"]);
+    assert_eq!(scheduler.sizes().running, 1);
+
+    // A normal submission remains business even when its RID resembles a
+    // health probe's private RID.
+    let client_rid = "__ts_local_health_7_9";
+    scheduler
+        .submit_requests(&[spec(client_rid, vec![8])])
+        .unwrap();
+    scheduler
+        .advance(&[event(ForwardEventKind::PdBootstrapped, client_rid, vec![])])
+        .unwrap();
+    assert_eq!(scheduler.sizes().waiting, 1);
+    assert_eq!(scheduler.business_waiting_size(), 1);
+}
+
+#[test]
+fn local_probe_bridge_keeps_pd_preparation_out_of_client_requests() {
+    interpreter();
+    let code = NEW_SCHEDULER.replace(
+        "result = ts.Scheduler(cfg)",
+        "cfg.role = ts.SchedulerConfig.Role.P\n\
+         cfg.disable_prefix_cache = True\n\
+         cfg.decode_input_tokens = 4\n\
+         groups = cfg.cache_groups\n\
+         groups[0].transfer_policy = ts.CacheTransferPolicy.FullSuffix\n\
+         cfg.cache_groups = groups\n\
+         result = ts.Scheduler(cfg)",
+    );
+    let mut scheduler = Python::attach(|py| Scheduler::from_python(&run(py, &code)).unwrap());
+    let mut request = spec("local", vec![7]);
+    request.max_new_tokens = 1;
+    scheduler
+        .submit_local_probe(&request, LocalProbePlan::Prefill)
+        .unwrap();
+    assert_eq!(scheduler.sizes().bootstrapping, 0);
+    let execution = scheduler.next_execution_plan(true, false);
+    let batches = execution.forward_batches();
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0].request_ids, ["local"]);
+    assert_eq!(batches[0].num_extends, 1);
+    assert!(execution.remote_decode().is_none());
+    assert!(execution.remote_prefill().is_none());
+    scheduler
+        .advance(&[
+            event(ForwardEventKind::ExtendResult, "local", vec![8]),
+            event(ForwardEventKind::Finish, "local", vec![]),
+        ])
+        .unwrap();
+    assert_eq!(scheduler.sizes().running, 0);
+    assert_eq!(scheduler.sizes().active_decode_slots, 0);
+    scheduler
+        .submit_requests(&[spec("client", vec![9])])
+        .unwrap();
+    assert_eq!(scheduler.sizes().bootstrapping, 1);
 }

@@ -222,6 +222,7 @@ def test_host_data_plane_memory_transitions_allow_host_sync_without_replica_tran
         attn_tp_cpu_group=None,
         epd_publisher=None,
         replica_memory_transitions=False,
+        liveness_groups=(),
         starting=False,
         defer_recurrent_state=False,
     )

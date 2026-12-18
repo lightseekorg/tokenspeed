@@ -59,7 +59,7 @@ use pyo3::{
 };
 use ts_control::eplb::{ExpertLoad, SlotMoves};
 use ts_control::{
-    event_loop::{DataPlane, DataPlaneError, Dispatch, DpRound},
+    event_loop::{CompletedForward, DataPlane, DataPlaneError, Dispatch, DpRound},
     ingress::Admission,
     output::{ForwardResult, HistorySeeds, LogprobPlan, NgramWindows},
 };
@@ -79,6 +79,22 @@ mod result_buffers;
 
 /// A forward the forward thread launched, by launch order.
 pub type ForwardId = u64;
+
+/// This process's observation of a successfully synchronized forward.
+#[pyclass(frozen, module = "tokenspeed_engine._host")]
+#[derive(Debug)]
+pub(crate) struct CompletionStamp {
+    completed_at: Instant,
+}
+
+/// Synchronize a forward once and retain its original native completion time.
+#[pyfunction]
+pub(crate) fn synchronize_forward_result(results: &Bound<'_, PyAny>) -> PyResult<CompletionStamp> {
+    results.call_method0("sync")?;
+    Ok(CompletionStamp {
+        completed_at: Instant::now(),
+    })
+}
 
 /// One round's plan and what its forward needs besides.
 struct Execution {
@@ -117,6 +133,9 @@ enum Op {
     Land {
         spec_candidates: Option<(i32, Vec<i32>)>,
         cache_slot: Option<i32>,
+    },
+    CompleteIdleForward {
+        reply: mpsc::SyncSender<Result<Instant, String>>,
     },
     IdleForward {
         dp: DpRound,
@@ -195,6 +214,7 @@ impl Op {
             Op::Release(..) => "Op::Release",
             Op::Land { .. } => "Op::Land",
             Op::IdleForward { .. } => "Op::IdleForward",
+            Op::CompleteIdleForward { .. } => "Op::CompleteIdleForward",
             Op::CheckWeightUpdate { .. } => "Op::CheckWeightUpdate",
             Op::UpdateWeights { .. } => "Op::UpdateWeights",
             Op::CommitWeightUpdate { .. } => "Op::CommitWeightUpdate",
@@ -226,8 +246,8 @@ struct AdmitRow {
 
 /// A forward whose host copies landed on the completion thread and awaits
 /// commit on the control thread.
-struct CompletedForward {
-    result: ForwardResult,
+struct LandedForward {
+    result: CompletedForward,
     /// Kept alive until the control thread commits and queues `Op::Committed`
     /// back to the forward thread for profiler step accounting.
     launched: Py<PyAny>,
@@ -248,7 +268,7 @@ struct State {
     /// The first failure on any thread; every later call reports it.
     failure: Option<String>,
     /// Completed forwards, until their commit on the control thread takes them.
-    completed: HashMap<ForwardId, CompletedForward>,
+    completed: HashMap<ForwardId, LandedForward>,
     /// Set once the completion thread leaves its loop.
     completion_exited: bool,
 }
@@ -296,7 +316,7 @@ impl Shared {
         }
     }
 
-    fn record_completed(&self, forward: ForwardId, completed: CompletedForward) {
+    fn record_completed(&self, forward: ForwardId, completed: LandedForward) {
         self.state().completed.insert(forward, completed);
         self.changed.notify_all();
     }
@@ -325,7 +345,7 @@ impl Shared {
     }
 
     /// Take a ready result without holding the state lock across a health probe.
-    fn try_take_completed(&self, forward: ForwardId) -> Result<Option<CompletedForward>, String> {
+    fn try_take_completed(&self, forward: ForwardId) -> Result<Option<LandedForward>, String> {
         let mut state = self.state();
         if let Some(failure) = &state.failure {
             return Err(failure.clone());
@@ -668,9 +688,9 @@ impl DataPlane for PythonDataPlane {
         self.wait_for_completion(pending, Duration::ZERO)
     }
 
-    fn complete(&mut self, forward: ForwardId) -> Result<ForwardResult, DataPlaneError> {
+    fn complete(&mut self, forward: ForwardId) -> Result<CompletedForward, DataPlaneError> {
         let _span = profile::span("DataPlane::complete");
-        let CompletedForward { result, launched } = loop {
+        let LandedForward { result, launched } = loop {
             if let Some(completed) = self
                 .shared
                 .try_take_completed(forward)
@@ -765,6 +785,10 @@ impl DataPlane for PythonDataPlane {
             spec_candidates,
             cache_slot,
         })
+    }
+
+    fn complete_idle_forward(&mut self) -> Result<Instant, DataPlaneError> {
+        self.ask(|reply| Op::CompleteIdleForward { reply })
     }
 
     fn idle_forward(&mut self, dp: &DpRound) -> Result<(), DataPlaneError> {
@@ -984,7 +1008,7 @@ fn completion_loop(
         }
         let _span = profile::span("completion_loop::complete");
         match complete(plane, &launched) {
-            Ok(result) => shared.record_completed(forward, CompletedForward { result, launched }),
+            Ok(result) => shared.record_completed(forward, LandedForward { result, launched }),
             Err(error) => {
                 let failure = describe(py, &error);
                 drop(launched);
@@ -1046,6 +1070,9 @@ fn forward_loop(
                 | Op::ResumeMemory { reply, .. }
                 | Op::FinishMemoryResume { reply }
                 | Op::ApplyExpertPlacement { reply, .. } => {
+                    let _ = reply.send(Err(failure));
+                }
+                Op::CompleteIdleForward { reply } => {
                     let _ = reply.send(Err(failure));
                 }
                 Op::CheckWeightUpdate { reply, .. }
@@ -1186,6 +1213,7 @@ fn run(
                     dp.num_extends,
                     dp.prompt_logprob_ranks,
                     dp.idle_forward,
+                    dp.liveness_probe,
                 )
             });
             let history = history.map(|seeds| (seeds.slots, seeds.prefix_lengths, seeds.tokens));
@@ -1252,6 +1280,14 @@ fn run(
                 .call_method1("land", (spec_candidates, cache_slot))
                 .map_err(python)?;
         }
+        Op::CompleteIdleForward { reply } => {
+            let completed = plane
+                .call_method0("complete_idle_forward")
+                .and_then(|result| Ok(result.extract::<Py<CompletionStamp>>()?))
+                .map(|stamp| stamp.borrow(py).completed_at)
+                .map_err(python);
+            answer(reply, completed)?;
+        }
         Op::IdleForward { dp, reply } => {
             let ran = plane
                 .call_method1(
@@ -1261,6 +1297,7 @@ fn run(
                         dp.batch_sizes,
                         dp.num_extends,
                         dp.prompt_logprob_ranks,
+                        dp.liveness_probe,
                     ),),
                 )
                 .map(drop)
@@ -1464,7 +1501,11 @@ type Completed = (
 );
 
 /// A launched forward's results, once they landed.
-fn complete(plane: &Bound<'_, PyAny>, launched: &Py<PyAny>) -> PyResult<ForwardResult> {
+fn complete(plane: &Bound<'_, PyAny>, launched: &Py<PyAny>) -> PyResult<CompletedForward> {
+    let (stamp, completed): (Py<CompletionStamp>, Completed) =
+        plane.call_method1("complete", (launched,))?.extract()?;
+    let py = plane.py();
+    let completed_at = stamp.borrow(py).completed_at;
     let (
         output_tokens,
         output_lengths,
@@ -1476,15 +1517,14 @@ fn complete(plane: &Bound<'_, PyAny>, launched: &Py<PyAny>) -> PyResult<ForwardR
         logprobs,
         output_token_cumulative_probs,
         request_ends,
-    ): Completed = plane.call_method1("complete", (launched,))?.extract()?;
+    ) = completed;
     let (input_token_logprobs, input_top_logprobs, output_top_logprobs, full_vocab_topk) =
         logprobs.unwrap_or_default();
-    let py = plane.py();
     let floats = |value: Py<PyAny>| result_buffers::float_vector(value.bind(py));
     let top = |(values, ids): TopLogprobBuffers| {
         result_buffers::top_logprobs(values.bind(py), ids.bind(py))
     };
-    Ok(ForwardResult {
+    let result = ForwardResult {
         output_tokens,
         output_lengths,
         output_logprobs: output_logprobs.map(floats).transpose()?,
@@ -1500,6 +1540,10 @@ fn complete(plane: &Bound<'_, PyAny>, launched: &Py<PyAny>) -> PyResult<ForwardR
         full_vocab_topk: full_vocab_topk
             .map(|(values, rows)| result_buffers::full_vocab_topk(values.bind(py), rows.bind(py)))
             .transpose()?,
+    };
+    Ok(CompletedForward {
+        result,
+        completed_at,
     })
 }
 

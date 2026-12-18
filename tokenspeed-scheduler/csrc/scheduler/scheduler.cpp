@@ -92,6 +92,11 @@ std::unique_ptr<PrefillPolicy> makeConfiguredPrefillPolicy(const SchedulerConfig
                              config.short_prefill_aging);
 }
 
+bool isWaitingRequest(const Request& request) {
+    return request.IsAnyOf<fsm::Submitted, fsm::Prefetching, fsm::PeerLooking, fsm::Retracted, fsm::Restoring>() &&
+           !request.AwaitsBootstrap();
+}
+
 }  // namespace
 
 Scheduler::Scheduler(SchedulerConfig config) : Scheduler(config, makeConfiguredPrefillPolicy(config)) {}
@@ -662,6 +667,21 @@ void Scheduler::SetCacheEventSink(std::shared_ptr<CacheEventSink> sink) {
 }
 
 void Scheduler::SubmitRequests(const std::vector<RequestSpec>& request_specs) {
+    submitRequests(request_specs, std::nullopt);
+}
+
+void Scheduler::SubmitLocalProbe(const RequestSpec& spec, LocalProbePlan plan) {
+    if (plan != LocalProbePlan::kPrefill) {
+        throw std::invalid_argument("invalid local probe plan");
+    }
+    if (config_.role != Role::kP) {
+        throw std::invalid_argument("local probe plan does not match scheduler role");
+    }
+    submitRequests({spec}, plan);
+}
+
+void Scheduler::submitRequests(const std::vector<RequestSpec>& request_specs,
+                               std::optional<LocalProbePlan> local_probe_plan) {
     ProfileSpan profile_span{"Scheduler::SubmitRequests"};
     std::unordered_set<std::string> request_ids;
     request_ids.reserve(request_specs.size());
@@ -710,7 +730,9 @@ void Scheduler::SubmitRequests(const std::vector<RequestSpec>& request_specs) {
             throw std::invalid_argument("Scheduler: request token limit " + std::to_string(token_limit) +
                                         " exceeds cache capacity " + std::to_string(cache_limit));
         }
-        pending_requests.push_back(std::make_unique<Request>(spec, config_.prefix_granularity, awaits_bootstrap));
+        pending_requests.push_back(local_probe_plan
+                                       ? std::make_unique<Request>(spec, config_.prefix_granularity, *local_probe_plan)
+                                       : std::make_unique<Request>(spec, config_.prefix_granularity, awaits_bootstrap));
     }
 
     // With prefix caching, every first admission reads the prompt's page
@@ -757,9 +779,13 @@ std::size_t Scheduler::BootstrappingSize() const {
 }
 
 std::size_t Scheduler::WaitingSize() const {
+    return static_cast<std::size_t>(std::ranges::count_if(
+        requests_, [](const std::unique_ptr<Request>& request) { return isWaitingRequest(*request); }));
+}
+
+std::size_t Scheduler::BusinessWaitingSize() const {
     return static_cast<std::size_t>(std::ranges::count_if(requests_, [](const std::unique_ptr<Request>& request) {
-        return request->IsAnyOf<fsm::Submitted, fsm::Prefetching, fsm::PeerLooking, fsm::Retracted, fsm::Restoring>() &&
-               !request->AwaitsBootstrap();
+        return isWaitingRequest(*request) && !request->IsLocalPrefillProbe();
     }));
 }
 

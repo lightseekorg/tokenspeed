@@ -419,6 +419,57 @@ def _plan(
     )
 
 
+@pytest.mark.parametrize("poller", [False, True])
+def test_explicit_empty_retirement_waits_for_device_completion(poller):
+    from unittest.mock import Mock
+
+    """No recurrent slots still leaves real queued device work to fence."""
+
+    class _Event:
+        ready = False
+
+        def record(self, stream):
+            pass
+
+        def query(self):
+            return self.ready
+
+    event = _Event()
+
+    class _DeviceModule:
+        @staticmethod
+        def Event():
+            return event
+
+        @staticmethod
+        def stream(stream):
+            return nullcontext()
+
+    class _Executor:
+        device = "cpu"
+        device_module = _DeviceModule()
+        execution_stream = object()
+
+        def complete_pending_drafting(self):
+            pass
+
+    # A CPU test substitutes only the unavailable device event and stream.
+    handle = DeviceHandle(_Executor(), fence_l2_transfers_before_forward=False)
+    if poller:
+        emitter = Mock()
+        emitter.completed_replay_retirement.return_value = 0
+        handle._signal_emitter = emitter
+    handle.execute(_plan(), None, cache_ops=(), retirement_id=7)
+    if poller:
+        emitter.emit_replay_retirement.assert_called_once_with(
+            7, stream=handle._executor.execution_stream
+        )
+
+    assert handle.poll_replay_retirement() == 0
+    event.ready = True
+    assert handle.poll_replay_retirement() == 7
+
+
 class _WriteBackOp:
     """The wire face of ``Cache.WriteBackOp`` (no Python constructor), passed
     through to the executor as one batch."""

@@ -194,6 +194,7 @@ pub fn request(config: &Config, row: usize) -> TokenizedGenerateReqInput {
 
 pub fn limits(config: &Config) -> IngressLimits {
     IngressLimits {
+        probe_prefill_tokens: 1,
         vocab_size: 131_072,
         eos_token_ids: vec![],
         top_k_exclusive_max: None,

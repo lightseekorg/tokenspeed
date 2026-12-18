@@ -360,6 +360,8 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
         .def("max_single_request_tokens", &tokenspeed::CapacityModel::MaxSingleRequestTokens,
              nb::arg("usable_lcm_blocks"));
 
+    nb::enum_<tokenspeed::LocalProbePlan>(m, "LocalProbePlan").value("Prefill", tokenspeed::LocalProbePlan::kPrefill);
+
     nb::class_<tokenspeed::RequestSpec>(m, "RequestSpec")
         .def(nb::init<>())
         .def_rw("request_id", &tokenspeed::RequestSpec::request_id)
@@ -1061,6 +1063,7 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
         .def("submit_requests",
              nb::overload_cast<const std::vector<tokenspeed::RequestSpec>&>(&tokenspeed::Scheduler::SubmitRequests),
              nb::arg("request_specs"))
+        .def("submit_local_probe", &tokenspeed::Scheduler::SubmitLocalProbe, nb::arg("spec"), nb::arg("plan"))
         .def(
             "next_execution_plan",
             [](tokenspeed::Scheduler& s) {

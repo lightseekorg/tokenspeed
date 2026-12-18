@@ -75,6 +75,27 @@ Runtime contract (slot RAII lifetimes and in-flight guards are unchanged):
   victim retracted before its first resumed forward emits no fold, preventing
   stale records from a prior owner overwriting its restored live block.
 
+## Local forward probes on PD workers
+
+Only the P role admits a PD health probe through SubmitLocalProbe. The
+internal prefill plan uses ordinary chunk scheduling and request ownership.
+No bootstrap or remote decode destination is required. Its final chunk
+waits in PrefillAwaitingResult until the local output processor returns
+ExtendResult followed by Finish. Cancellation drains in-flight forwards
+before retirement releases the pages and request row.
+
+The scheduler's business waiting and running counts filter local prefill
+probes by their actual request state. The P event loop uses the business
+waiting count when deciding whether a local forward is due. Completed
+business prompts holding rows for transfer and a queued prefill probe alone
+therefore leave the business progress timer idle. Public load counters
+continue to describe all waiting and running requests.
+
+Plain uses ordinary request submission for its compute probe. D checks
+liveness with a zero-request idle forward coordinated by the event loop.
+It can run even when remote prefills occupy every request row. Its intent
+requires no scheduler admission, decode permit or KV allocation.
+
 <a id="1-admission-is-per-chunk"></a>
 ## 1. Admission is per chunk
 
