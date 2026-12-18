@@ -252,6 +252,8 @@ def test_gdn_chunk_prefill_triton_matches_torch_reference(device: str, require):
         qk_l2norm=True,
         output_final_state=True,
         solution="triton",
+        num_householder=1,
+        decay_lower_bound=None,
     )
     assert isinstance(result, GdnChunkPrefillResult)
     assert result.h_layout is GdnCheckpointLayout.NONE
@@ -322,6 +324,8 @@ def test_gdn_chunk_prefill_triton_matches_torch_reference_varlen(device: str, re
         qk_l2norm=True,
         output_final_state=True,
         solution="triton",
+        num_householder=1,
+        decay_lower_bound=None,
     )
     assert isinstance(result, GdnChunkPrefillResult)
     assert result.h_layout is GdnCheckpointLayout.NONE
@@ -398,6 +402,8 @@ def test_gdn_chunk_prefill_with_length_hint_never_syncs(
             qk_l2norm=True,
             output_final_state=True,
             solution="triton",
+            num_householder=1,
+            decay_lower_bound=None,
         )
 
     def boundaries() -> torch.Tensor:
@@ -491,6 +497,8 @@ def test_gdn_chunk_prefill_matches_fla_reference(
         qk_l2norm=True,
         output_final_state=True,
         solution=solution,
+        num_householder=1,
+        decay_lower_bound=None,
     )
     assert isinstance(result, GdnChunkPrefillResult)
     assert result.h_layout is GdnCheckpointLayout.NONE
@@ -550,6 +558,8 @@ def test_gdn_chunk_prefill_output_h_contract(device: str, solution: str, require
         output_final_state=True,
         output_h=True,
         solution=solution,
+        num_householder=1,
+        decay_lower_bound=None,
     )
     assert isinstance(result, GdnChunkPrefillResult)
 
@@ -625,6 +635,8 @@ def test_gdn_chunk_prefill_state_checkpoints_are_the_truncated_final_states(
             every_n_tokens=interval, states=states, cu_starts=cu_starts.to(device)
         ),
         solution=solution,
+        num_householder=1,
+        decay_lower_bound=None,
     )
     for i, (start, count) in enumerate(zip(starts, counts)):
         for j in range(count):
@@ -643,6 +655,8 @@ def test_gdn_chunk_prefill_state_checkpoints_are_the_truncated_final_states(
                 qk_l2norm=True,
                 output_final_state=True,
                 solution=solution,
+                num_householder=1,
+                decay_lower_bound=None,
             )
             assert torch.equal(
                 states[int(cu_starts[i]) + j], truncated.final_state[0]
@@ -678,6 +692,8 @@ def test_gdn_chunk_prefill_state_checkpoints_exclude_output_h(device: str, requi
             qk_l2norm=True,
             output_h=True,
             state_checkpoints=checkpoints,
+            num_householder=1,
+            decay_lower_bound=None,
         )
 
 
@@ -803,6 +819,8 @@ def test_gdn_decode_step_matches_torch_reference(
         scale=scale,
         use_qk_l2norm=True,
         solution=solution,
+        num_householder=1,
+        decay_lower_bound=None,
     )
 
     ref_out, ref_states = _torch_gdn_decode_reference(
@@ -856,6 +874,8 @@ def test_gdn_decode_step_output_state_indices_remap(
         scale=scale,
         use_qk_l2norm=True,
         solution=solution,
+        num_householder=1,
+        decay_lower_bound=None,
     )
 
     # The read rows must never be mutated when output_state_indices is given.
@@ -906,6 +926,8 @@ def test_gdn_decode_step_padding_index_is_isolated(device: str, solution: str, r
         scale=scale,
         use_qk_l2norm=True,
         solution=solution,
+        num_householder=1,
+        decay_lower_bound=None,
     )
 
     valid = [i for i, r in enumerate(read_idx.tolist()) if r >= 0]
@@ -997,6 +1019,8 @@ def test_gdn_decode_mtp_intermediate_states_buffer_matches_reference(
         solution=solution,
         tree_ancestors=None,
         pending_replay=None,
+        num_householder=1,
+        decay_lower_bound=None,
     )
 
     # disable_state_update=True: the read rows must never be mutated.
@@ -1061,6 +1085,8 @@ def test_gdn_decode_mtp_output_state_indices_scatter_matches_reference(
         solution=solution,
         tree_ancestors=None,
         pending_replay=None,
+        num_householder=1,
+        decay_lower_bound=None,
     )
 
     ref_out, ref_states = _torch_gdn_decode_reference(
@@ -1118,6 +1144,8 @@ def test_gdn_decode_mtp_tree_parents_match_per_path_reference(
         disable_state_update=False,
         use_qk_l2norm=True,
         pending_replay=None,
+        num_householder=1,
+        decay_lower_bound=None,
     )
 
     for bi, par in enumerate(parents):
@@ -1171,6 +1199,8 @@ def test_gdn_decode_mtp_tree_parents_match_per_path_reference(
         solution="triton",
         tree_ancestors=None,
         pending_replay=None,
+        num_householder=1,
+        decay_lower_bound=None,
     )
     torch.testing.assert_close(out[2], chain_out[2])
     rows = output_idx[2].long()
@@ -1226,6 +1256,8 @@ def test_gdn_decode_mtp_output_state_matches_in_place(
         initial_state=in_place,
         **common,
         pending_replay=None,
+        num_householder=1,
+        decay_lower_bound=None,
     )
     read_pool = pool.clone()
     scratch = torch.zeros_like(pool)
@@ -1237,6 +1269,8 @@ def test_gdn_decode_mtp_output_state_matches_in_place(
         output_state=scratch,
         **common,
         pending_replay=None,
+        num_householder=1,
+        decay_lower_bound=None,
     )
 
     live = read_idx >= 0
@@ -1295,6 +1329,8 @@ def test_gdn_decode_mtp_padding_indices_skip_state_writes(
         solution=solution,
         tree_ancestors=None,
         pending_replay=None,
+        num_householder=1,
+        decay_lower_bound=None,
     )
 
     valid_batch = torch.tensor([0, 2, 3], device=device)
@@ -1364,6 +1400,8 @@ def test_gdn_decode_mtp_disable_state_update_false_writes_back(
         solution=solution,
         tree_ancestors=None,
         pending_replay=None,
+        num_householder=1,
+        decay_lower_bound=None,
     )
 
     _, ref_states = _torch_gdn_decode_reference(
@@ -1534,6 +1572,8 @@ def test_flashinfer_mtp_preserves_fp16_output_dtype(device: str, require) -> Non
         override=None,
         solution="flashinfer",
         pending_replay=None,
+        num_householder=1,
+        decay_lower_bound=None,
     )
     expected, _ = reference_mtp(
         **kwargs,
@@ -1607,6 +1647,8 @@ def test_flashinfer_mtp_reads_conv_rows_and_projection_gates(
             tree_ancestors=None,
             solution="flashinfer",
             pending_replay=None,
+            num_householder=1,
+            decay_lower_bound=None,
         )
         return out, state
 
@@ -1678,7 +1720,7 @@ def test_gdn_packed_decode_inputs(
         override=None,
     )
     if op == "gdn_decode_step":
-        actual = gdn_decode_step(**inputs)
+        actual = gdn_decode_step(**inputs, num_householder=1, decay_lower_bound=None)
     else:
         actual = gdn_decode_mtp(
             **inputs,
@@ -1686,6 +1728,8 @@ def test_gdn_packed_decode_inputs(
             intermediate_states_buffer=None,
             tree_ancestors=None,
             pending_replay=None,
+            num_householder=1,
+            decay_lower_bound=None,
         )
     torch.testing.assert_close(
         actual.float(), expected.to(actual.dtype).float(), rtol=2e-2, atol=2e-2
@@ -1727,6 +1771,8 @@ def test_gdn_decode_mtp_rejects_strided_tree_ancestors(device: str, require):
             disable_state_update=False,
             use_qk_l2norm=True,
             pending_replay=None,
+            num_householder=1,
+            decay_lower_bound=None,
         )
 
 
@@ -1821,6 +1867,8 @@ def test_gdn_decode_mtp_replay_tree_keeps_node_states_out_of_the_pool(
         disable_state_update=False,
         **common,
         pending_replay=None,
+        num_householder=1,
+        decay_lower_bound=None,
     )
     replay_pool = pool.clone()
     states = torch.full(
@@ -1835,6 +1883,8 @@ def test_gdn_decode_mtp_replay_tree_keeps_node_states_out_of_the_pool(
         disable_state_update=True,
         **common,
         pending_replay=None,
+        num_householder=1,
+        decay_lower_bound=None,
     )
 
     assert torch.equal(replay_pool, pool)
@@ -1889,6 +1939,8 @@ def test_gdn_decode_mtp_replay_tree_node_states_beyond_int32_offsets(
             use_qk_l2norm=True,
             disable_state_update=True,
             pending_replay=None,
+            num_householder=1,
+            decay_lower_bound=None,
         )
         return out, states
 
@@ -1942,6 +1994,8 @@ def _tree_verify(q, k, v, pool, parents, *, rows: bool, **common):
                 disable_state_update=False,
                 **common,
                 pending_replay=None,
+                num_householder=1,
+                decay_lower_bound=None,
             ),
             out_idx,
         )
@@ -1958,6 +2012,8 @@ def _tree_verify(q, k, v, pool, parents, *, rows: bool, **common):
             disable_state_update=True,
             **common,
             pending_replay=None,
+            num_householder=1,
+            decay_lower_bound=None,
         ),
         None,
     )
@@ -2091,7 +2147,11 @@ def test_gdn_retained_replay_takes_the_chunked_tree_widths(state_dtype):
         w
         for w in range(1, GDN_TREE_VERIFY_CHUNKED_MAX_NODES + 2)
         if gdn_retained_replay_supported(
-            torch.bfloat16, state_dtype=state_dtype, verify_width=w
+            torch.bfloat16,
+            state_dtype=state_dtype,
+            verify_width=w,
+            num_householder=1,
+            decay_lower_bound=None,
         )
     }
     assert widths == set(range(1, GDN_TREE_VERIFY_CHUNKED_MAX_NODES + 1))
@@ -2154,6 +2214,8 @@ def test_gdn_decode_mtp_chunked_tree_fills_the_replay_payload(
         b=b,
         **common,
         pending_replay=None,
+        num_householder=1,
+        decay_lower_bound=None,
     )
 
     mixed = torch.cat([t.reshape(rows, -1) for t in (q, k, v)], dim=1)
@@ -2175,6 +2237,8 @@ def test_gdn_decode_mtp_chunked_tree_fills_the_replay_payload(
         replay_payload=payload,
         **common,
         pending_replay=None,
+        num_householder=1,
+        decay_lower_bound=None,
     )
 
     assert torch.equal(got, want)
@@ -2516,6 +2580,7 @@ def test_gdn_tree_verify_raw_dot_is_gfx950_only(
         b=b,
         initial_state=pool,
         initial_state_indices=torch.arange(batch, dtype=torch.int32),
+        decay_lower_bound=None,
         scale=None,
         use_qk_l2norm=True,
         tree_ancestors=None,
@@ -2540,7 +2605,14 @@ def _chain_verify(q, k, v, pool, read_idx, **common):
     """The chunked chain verify, checking it leaves the pool untouched."""
     before = pool.clone()
     out = gdn_chain_verify(
-        q, k, v, initial_state=pool, initial_state_indices=read_idx, **common
+        q,
+        k,
+        v,
+        initial_state=pool,
+        initial_state_indices=read_idx,
+        **common,
+        num_householder=1,
+        decay_lower_bound=None,
     )
     assert torch.equal(pool, before)
     return out
@@ -2673,7 +2745,9 @@ def test_gdn_chain_verify_reads_strided_rows_gates_and_state(
         scale=None,
         use_qk_l2norm=True,
     )
-    dense = gdn_chain_verify(q, k, v, a=a, b=b, **common)
+    dense = gdn_chain_verify(
+        q, k, v, a=a, b=b, **common, num_householder=1, decay_lower_bound=None
+    )
     # [q | k | v] rows padded to a wider stride, gates at an odd column offset.
     widths = [q[0, 0].numel(), k[0, 0].numel(), v[0, 0].numel()]
     packed = torch.zeros(rows, sum(widths) + 64, device=device, dtype=torch.bfloat16)
@@ -2702,7 +2776,12 @@ def test_gdn_chain_verify_reads_strided_rows_gates_and_state(
     state = state_backing[:, :state_elements].view_as(pool)
     state.copy_(pool)
     strided = gdn_chain_verify(
-        *views, a=gates[0], b=gates[1], **{**common, "initial_state": state}
+        *views,
+        a=gates[0],
+        b=gates[1],
+        **{**common, "initial_state": state},
+        num_householder=1,
+        decay_lower_bound=None,
     )
     assert torch.equal(strided, dense)
     assert torch.equal(state, pool)
@@ -2781,6 +2860,8 @@ def test_gdn_chain_verify_compiles_once_per_launch_tier(device: str, require):
             initial_state_indices=torch.arange(batch, device=device, dtype=torch.int32),
             scale=None,
             use_qk_l2norm=True,
+            num_householder=1,
+            decay_lower_bound=None,
         )
 
     for T in (3, 8, 16):
@@ -2845,6 +2926,8 @@ def test_gdn_decode_page_strided_state(device: str, state_dtype, mode, require):
                 initial_state=source,
                 output_state_indices=output_rows,
                 **common,
+                num_householder=1,
+                decay_lower_bound=None,
             )
         return gdn_decode_mtp(
             q,
@@ -2859,6 +2942,8 @@ def test_gdn_decode_page_strided_state(device: str, state_dtype, mode, require):
             tree_ancestors=ancestors,
             pending_replay=None,
             **common,
+            num_householder=1,
+            decay_lower_bound=None,
         )
 
     expected_pool = pool.clone()
@@ -2917,6 +3002,8 @@ def test_gdn_decode_state_offsets_beyond_int32(device: str, require):
         initial_state=expected_state,
         initial_state_indices=torch.tensor([0], device=device, dtype=torch.int32),
         **common,
+        num_householder=1,
+        decay_lower_bound=None,
     )
     far_stride = (1 << 30) + 1024
     state = torch.empty_strided(
@@ -2933,6 +3020,8 @@ def test_gdn_decode_state_offsets_beyond_int32(device: str, require):
         initial_state=state,
         initial_state_indices=torch.tensor([2], device=device, dtype=torch.int32),
         **common,
+        num_householder=1,
+        decay_lower_bound=None,
     )
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
     torch.testing.assert_close(state[2], expected_state[0], atol=0, rtol=0)
@@ -3025,6 +3114,8 @@ def test_gdn_mtp_state_offsets_beyond_int32(
                 scale=None,
                 use_qk_l2norm=True,
                 **common,
+                num_householder=1,
+                decay_lower_bound=None,
             )
         return gdn_decode_mtp(
             q,
@@ -3041,6 +3132,8 @@ def test_gdn_mtp_state_offsets_beyond_int32(
             ),
             pending_replay=None,
             **common,
+            num_householder=1,
+            decay_lower_bound=None,
         )
 
     expected_source = pool.clone()
@@ -3081,6 +3174,8 @@ def test_gdn_default_selection_updates_page_strided_state(
         dt_bias=dt_bias,
         b=b.bfloat16(),
         initial_state_indices=torch.tensor([1, 3], device=device, dtype=torch.int32),
+        num_householder=1,
+        decay_lower_bound=None,
     )
     function = gdn_decode_step if steps == 1 else gdn_decode_mtp
     kwargs = (
@@ -3144,6 +3239,8 @@ def test_gdn_registered_kernels_preserve_page_strided_state(
         dt_bias=dt_bias,
         b=b.bfloat16(),
         initial_state_indices=torch.tensor([1, 3], device=device, dtype=torch.int32),
+        num_householder=1,
+        decay_lower_bound=None,
         solution=solution,
     )
     kwargs = {}

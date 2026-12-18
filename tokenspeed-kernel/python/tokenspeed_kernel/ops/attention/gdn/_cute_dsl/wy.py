@@ -263,6 +263,9 @@ class GdnWYKernel:
         self,
         heads: int,
         vheads: int,
+        value_dim: int,
+        num_householder: int,
+        has_decay_lower_bound: bool,
         normalize: bool,
         tree: bool,
         replay: bool,
@@ -278,6 +281,9 @@ class GdnWYKernel:
     ):
         self.heads = heads
         self.vheads = vheads
+        self.value_dim = value_dim
+        self.num_householder = num_householder
+        self.has_decay_lower_bound = has_decay_lower_bound
         self.normalize = normalize
         self.tree = tree
         self.replay = replay
@@ -287,13 +293,21 @@ class GdnWYKernel:
         self.token_bound = token_bound
         self.use_tma_qkv = use_tma_qkv
         self.use_tma_state = use_tma_state
-        self.reuse_tma_value = token_bound == 16 and use_tma_qkv
+        self.reuse_tma_value = (
+            num_householder == 1 and token_bound == 16 and use_tma_qkv
+        )
         self.tma_value_columns = value_tile + (8 if self.reuse_tma_value else 0)
         self.gram_rows = gram_rows
         self.key_chunk = key_chunk
         self.pipeline_stages = pipeline_stages
         self.token_chunk = token_bound // pipeline_stages
-        self.reduction_bound = 8 if token_bound <= 8 else 16
+        if num_householder == 1:
+            self.sub_bound = 8 if token_bound <= 8 else 16
+            self.reduction_bound = 8 if token_bound <= 8 else 16
+        else:
+            # Pad token_bound * num_householder up to a multiple of 8 for TF32 MMA.
+            self.sub_bound = ((token_bound * num_householder + 7) // 8) * 8
+            self.reduction_bound = self.sub_bound
 
     @cute.jit
     def __call__(
@@ -303,6 +317,7 @@ class GdnWYKernel:
         batch: Int32,
         tokens: Int32,
         scale: Float32,
+        decay_lower_bound: Float32,
         qkv_tensors,
         state_tensor,
         stream: cuda.CUstream,
@@ -371,13 +386,14 @@ class GdnWYKernel:
             strides,
             tokens,
             scale,
+            decay_lower_bound,
             atoms,
             sources,
             state_atom,
             state_source,
             h_layout,
         ).launch(
-            grid=(batch * self.vheads, 128 // self.value_tile, 1),
+            grid=(batch * self.vheads, self.value_dim // self.value_tile, 1),
             block=(128, 1, 1),
             stream=stream,
             use_pdl=self.enable_pdl,
@@ -457,7 +473,7 @@ class GdnWYKernel:
                 pool.iterator.toint()
                 + (
                     source_row * pool_stride
-                    + hv * 128 * 128
+                    + hv * self.value_dim * 128
                     + col_base * 128
                     + key_offset
                 )
@@ -493,7 +509,7 @@ class GdnWYKernel:
                         value = Float32(
                             pool[
                                 idx * pool_stride
-                                + hv * 128 * 128
+                                + hv * self.value_dim * 128
                                 + (col_base + row) * 128
                                 + key_offset
                                 + column
@@ -593,6 +609,7 @@ class GdnWYKernel:
         strides: tuple,
         tokens: Int32,
         scale: Float32,
+        decay_lower_bound: Float32,
         atoms: tuple,
         sources: tuple,
         state_atom,
@@ -655,7 +672,7 @@ class GdnWYKernel:
             Float32, cute.make_layout((workspace_rows, 128), stride=(132, 1))
         )
         sK = smem.allocate_tensor(
-            Float32, cute.make_layout((workspace_rows, 128), stride=(132, 1))
+            Float32, cute.make_layout((self.sub_bound, 128), stride=(132, 1))
         )
         h_stride = self.key_chunk + 128 // pool.element_type.width
         state_barrier = None
@@ -690,17 +707,28 @@ class GdnWYKernel:
             sV = smem.allocate_tensor(
                 Float32,
                 cute.make_layout(
-                    (workspace_rows, self.value_tile), stride=(self.value_tile + 4, 1)
+                    (self.sub_bound, self.value_tile), stride=(self.value_tile + 4, 1)
                 ),
             )
-        sQK = smem.allocate_tensor(
-            Float32,
-            cute.make_layout(
-                (self.gram_rows, self.gram_rows), stride=(self.gram_rows, 1)
-            ),
-        )
+        if cutlass.const_expr(self.num_householder == 1):
+            sQK = smem.allocate_tensor(
+                Float32,
+                cute.make_layout(
+                    (self.gram_rows, self.gram_rows), stride=(self.gram_rows, 1)
+                ),
+            )
+        else:
+            sQK = smem.allocate_tensor(
+                Float32,
+                cute.make_layout(
+                    (workspace_rows, self.sub_bound), stride=(self.sub_bound, 1)
+                ),
+            )
         sG = smem.allocate_tensor(Float32, cute.make_layout(16))
-        sBeta = smem.allocate_tensor(Float32, cute.make_layout(16))
+        sBeta = smem.allocate_tensor(
+            Float32,
+            cute.make_layout(16 if self.num_householder == 1 else self.sub_bound),
+        )
         sBits = smem.allocate_tensor(Int64, cute.make_layout(16))
         if cutlass.const_expr(self.use_tma_qkv):
             raw_layout = cute.make_layout(
@@ -739,9 +767,17 @@ class GdnWYKernel:
                 tile,
                 0,
             )
-        width = self.heads * 128 + self.vheads * 128 + 2 * self.vheads
+        width = (
+            self.heads * self.num_householder * 128
+            + self.vheads * self.num_householder * self.value_dim
+            + self.vheads * (1 + self.num_householder)
+        )
         # Keep raw gate reads independent of the following Q/K normalization.
-        if cutlass.const_expr(self.token_bound == 4 and self.value_tile == 64):
+        if cutlass.const_expr(
+            self.num_householder == 1
+            and self.token_bound == 4
+            and self.value_tile == 64
+        ):
             prefetched_a = a.element_type(0)
             prefetched_b = b.element_type(0)
             prefetched_log = A_log.element_type(0)
@@ -751,11 +787,20 @@ class GdnWYKernel:
                 prefetched_b = b[Int64(batch) * bs[0] + tid * bs[1] + hv * bs[2]]
                 prefetched_log = A_log[hv]
                 prefetched_bias = dt_bias[hv]
-        if cutlass.const_expr(self.token_bound == 4):
+        if cutlass.const_expr(self.num_householder == 1 and self.token_bound == 4):
             # Backward propagation fills four columns; MMA reads eight.
             for i in cutlass.range_constexpr(2):
                 weight_offset = tid + i * 128
                 sQK[weight_offset // 16, weight_offset % 16] = Float32(0)
+        if cutlass.const_expr(self.num_householder > 1):
+            total_w = workspace_rows * self.sub_bound
+            for i in cutlass.range_constexpr((total_w + 127) // 128):
+                weight_offset = tid + i * 128
+                if weight_offset < total_w:
+                    sQK[
+                        weight_offset // self.sub_bound,
+                        weight_offset % self.sub_bound,
+                    ] = Float32(0)
         idx = Int64(indices[batch])
         self.load_state(
             pool,
@@ -808,183 +853,421 @@ class GdnWYKernel:
         if cutlass.const_expr(self.use_tma_qkv):
             cute.arch.sync_threads()
             cute.arch.mbarrier_wait(qkv_barrier.iterator, 0)
-        for row_group in cutlass.range_constexpr(2 if self.token_bound <= 8 else 4):
-            if cutlass.const_expr(
-                self.pipeline_stages == 2 and row_group == self.token_chunk // 4
-            ):
-                cute.arch.mbarrier_wait(qkv_barrier.iterator + 1, 0)
-            row = warp + row_group * 4
-            rq = cute.make_rmem_tensor(4, Float32)
-            rk = cute.make_rmem_tensor(4, Float32)
-            rq.fill(0.0)
-            rk.fill(0.0)
-            if cutlass.const_expr(row_group * 4 < self.token_bound):
-                if row < tokens:
-                    if cutlass.const_expr(self.use_tma_qkv):
-                        for part in cutlass.range_constexpr(4):
-                            rq[part] = Float32(
-                                raw_q[
-                                    row % self.token_chunk,
-                                    lane * 4 + part,
-                                    row // self.token_chunk,
-                                ]
-                            )
-                            rk[part] = Float32(
-                                raw_k[
-                                    row % self.token_chunk,
-                                    lane * 4 + part,
-                                    row // self.token_chunk,
-                                ]
-                            )
-                    else:
-                        q_offset = Int64(batch) * qs[0] + row * qs[1] + head * qs[2]
-                        k_offset = Int64(batch) * ks[0] + row * ks[1] + head * ks[2]
-                        q_address = q.iterator.toint() + q_offset * 2
-                        k_address = k.iterator.toint() + k_offset * 2
+        if cutlass.const_expr(self.num_householder == 1):
+            for row_group in cutlass.range_constexpr(2 if self.token_bound <= 8 else 4):
+                if cutlass.const_expr(
+                    self.pipeline_stages == 2 and row_group == self.token_chunk // 4
+                ):
+                    cute.arch.mbarrier_wait(qkv_barrier.iterator + 1, 0)
+                row = warp + row_group * 4
+                rq = cute.make_rmem_tensor(4, Float32)
+                rk = cute.make_rmem_tensor(4, Float32)
+                rq.fill(0.0)
+                rk.fill(0.0)
+                if cutlass.const_expr(row_group * 4 < self.token_bound):
+                    if row < tokens:
+                        if cutlass.const_expr(self.use_tma_qkv):
+                            for part in cutlass.range_constexpr(4):
+                                rq[part] = Float32(
+                                    raw_q[
+                                        row % self.token_chunk,
+                                        lane * 4 + part,
+                                        row // self.token_chunk,
+                                    ]
+                                )
+                                rk[part] = Float32(
+                                    raw_k[
+                                        row % self.token_chunk,
+                                        lane * 4 + part,
+                                        row // self.token_chunk,
+                                    ]
+                                )
+                        else:
+                            q_offset = Int64(batch) * qs[0] + row * qs[1] + head * qs[2]
+                            k_offset = Int64(batch) * ks[0] + row * ks[1] + head * ks[2]
+                            q_address = q.iterator.toint() + q_offset * 2
+                            k_address = k.iterator.toint() + k_offset * 2
+                            if (
+                                (qs[3] == 1)
+                                & (ks[4] == 1)
+                                & ((q_address & 7) == 0)
+                                & ((k_address & 7) == 0)
+                            ):
+                                rq.store(
+                                    _load_four(
+                                        q_address + lane * 8,
+                                        q.element_type == cutlass.BFloat16,
+                                    )
+                                )
+                                rk.store(
+                                    _load_four(
+                                        k_address + lane * 8,
+                                        k.element_type == cutlass.BFloat16,
+                                    )
+                                )
+                            else:
+                                for part in cutlass.range_constexpr(4):
+                                    qk_dimension = lane * 4 + part
+                                    rq[part] = Float32(
+                                        q[q_offset + qk_dimension * qs[3]]
+                                    )
+                                    rk[part] = Float32(
+                                        k[k_offset + qk_dimension * ks[4]]
+                                    )
+                sum_q, sum_k = Float32(0), Float32(0)
+                for part in cutlass.range_constexpr(4):
+                    qk_dimension = lane * 4 + part
+                    sum_q += rq[part] * rq[part]
+                    sum_k += rk[part] * rk[part]
+                    if cutlass.const_expr(self.replay):
                         if (
-                            (qs[3] == 1)
-                            & (ks[3] == 1)
-                            & ((q_address & 7) == 0)
-                            & ((k_address & 7) == 0)
+                            (row < tokens)
+                            & (tile == 0)
+                            & (hv % (self.vheads // self.heads) == 0)
                         ):
+                            replay[
+                                (Int64(batch) * tokens + row) * width
+                                + head * 128
+                                + qk_dimension
+                            ] = replay.element_type(rk[part])
+                if cutlass.const_expr(
+                    self.normalize and row_group * 4 < self.token_bound
+                ):
+                    for shift in cutlass.range_constexpr(5):
+                        sum_q += cute.arch.shuffle_sync_bfly(sum_q, 1 << shift)
+                        sum_k += cute.arch.shuffle_sync_bfly(sum_k, 1 << shift)
+                    sum_q = cute.math.rsqrt(sum_q + 1e-6, fastmath=True)
+                    sum_k = cute.math.rsqrt(sum_k + 1e-6, fastmath=True)
+                else:
+                    sum_q, sum_k = Float32(1), Float32(1)
+                for part in cutlass.range_constexpr(4):
+                    sQ[row, lane * 4 + part] = rq[part] * sum_q * scale
+                    sK[row, lane * 4 + part] = rk[part] * sum_k
+            if tid < 16:
+                gate, beta, bits = Float32(0), Float32(0), Int64(0)
+                if tid < tokens:
+                    if cutlass.const_expr(
+                        self.token_bound == 4 and self.value_tile == 64
+                    ):
+                        av, bv = Float32(prefetched_a), Float32(prefetched_b)
+                        gate_log, gate_bias = Float32(prefetched_log), Float32(
+                            prefetched_bias
+                        )
+                    else:
+                        av = Float32(
+                            a[Int64(batch) * as_[0] + tid * as_[1] + hv * as_[2]]
+                        )
+                        bv = Float32(b[Int64(batch) * bs[0] + tid * bs[1] + hv * bs[2]])
+                        gate_log, gate_bias = Float32(A_log[hv]), Float32(dt_bias[hv])
+                    x = av + gate_bias
+                    sp = x
+                    if x <= 20.0:
+                        sp = cute.math.log(
+                            1.0 + cute.math.exp(x, fastmath=True), fastmath=True
+                        )
+                    gate = -cute.math.exp(gate_log, fastmath=True) * sp
+                    gate_floor = Float32(-1e30)
+                    if cutlass.const_expr(self.has_decay_lower_bound):
+                        gate_floor = decay_lower_bound
+                    gate = cute.arch.fmax(gate, gate_floor)
+                    beta = 1.0 / (1.0 + cute.math.exp(-bv, fastmath=True))
+                    if cutlass.const_expr(self.tree):
+                        bits = tree[Int64(batch) * tokens + tid]
+                    else:
+                        bits = (Int64(1) << (tid + 1)) - 1
+                    if cutlass.const_expr(self.replay):
+                        if tile == 0:
+                            r = (
+                                (Int64(batch) * tokens + tid) * width
+                                + self.heads * 128
+                                + self.vheads * self.value_dim
+                                + hv
+                            )
+                            replay[r], replay[r + self.vheads] = replay.element_type(
+                                av
+                            ), replay.element_type(bv)
+                sG[tid], sBeta[tid], sBits[tid] = gate, beta, bits
+            if cutlass.const_expr(self.replay or not self.reuse_tma_value):
+                for vector_step in cutlass.range_constexpr(
+                    (8 if self.token_bound <= 8 else 16) * self.value_tile // (128 * 4)
+                ):
+                    vector_offset = (tid + vector_step * 128) * 4
+                    vector_row, vector_col = (
+                        vector_offset // self.value_tile,
+                        vector_offset % self.value_tile,
+                    )
+                    vector_values = cute.make_rmem_tensor(4, Float32)
+                    vector_values.fill(0.0)
+                    if vector_row < tokens:
+                        if cutlass.const_expr(self.use_tma_qkv):
+                            for vector_part in cutlass.range_constexpr(4):
+                                vector_values[vector_part] = Float32(
+                                    raw_v[
+                                        vector_row % self.token_chunk,
+                                        vector_col + vector_part,
+                                        vector_row // self.token_chunk,
+                                    ]
+                                )
+                        else:
+                            vector_base = (
+                                Int64(batch) * vs[0]
+                                + vector_row * vs[1]
+                                + hv * vs[2]
+                                + (col_base + vector_col) * vs[4]
+                            )
+                            vector_address = v.iterator.toint() + vector_base * 2
+                            if (vs[4] == 1) & ((vector_address & 7) == 0):
+                                vector_values.store(
+                                    _load_four(
+                                        vector_address,
+                                        v.element_type == cutlass.BFloat16,
+                                    )
+                                )
+                            else:
+                                for vector_part in cutlass.range_constexpr(4):
+                                    vector_values[vector_part] = Float32(
+                                        v[vector_base + vector_part * vs[4]]
+                                    )
+                    for vector_part in cutlass.range_constexpr(4):
+                        if cutlass.const_expr(not self.reuse_tma_value):
+                            sV[vector_row, vector_col + vector_part] = vector_values[
+                                vector_part
+                            ]
+                        if cutlass.const_expr(self.replay):
+                            if vector_row < tokens:
+                                replay[
+                                    (Int64(batch) * tokens + vector_row) * width
+                                    + self.heads * 128
+                                    + hv * self.value_dim
+                                    + col_base
+                                    + vector_col
+                                    + vector_part
+                                ] = replay.element_type(vector_values[vector_part])
+        else:
+            # GDP (num_householder > 1): load real-token queries, n keys/values/betas per token.
+            for row_group in cutlass.range_constexpr(workspace_rows // 4):
+                row = warp + row_group * 4
+                rq = cute.make_rmem_tensor(4, Float32)
+                rq.fill(0.0)
+                if cutlass.const_expr(row_group * 4 < self.token_bound):
+                    if row < tokens:
+                        q_offset = Int64(batch) * qs[0] + row * qs[1] + head * qs[2]
+                        q_address = q.iterator.toint() + q_offset * 2
+                        if (qs[3] == 1) & ((q_address & 7) == 0):
                             rq.store(
                                 _load_four(
                                     q_address + lane * 8,
                                     q.element_type == cutlass.BFloat16,
                                 )
                             )
-                            rk.store(
-                                _load_four(
-                                    k_address + lane * 8,
-                                    k.element_type == cutlass.BFloat16,
-                                )
-                            )
                         else:
                             for part in cutlass.range_constexpr(4):
-                                qk_dimension = lane * 4 + part
-                                rq[part] = Float32(q[q_offset + qk_dimension * qs[3]])
-                                rk[part] = Float32(k[k_offset + qk_dimension * ks[3]])
-            sum_q, sum_k = Float32(0), Float32(0)
-            for part in cutlass.range_constexpr(4):
-                qk_dimension = lane * 4 + part
-                sum_q += rq[part] * rq[part]
-                sum_k += rk[part] * rk[part]
-                if cutlass.const_expr(self.replay):
-                    if (
-                        (row < tokens)
-                        & (tile == 0)
-                        & (hv % (self.vheads // self.heads) == 0)
-                    ):
-                        replay[
-                            (Int64(batch) * tokens + row) * width
-                            + head * 128
-                            + qk_dimension
-                        ] = replay.element_type(rk[part])
-            if cutlass.const_expr(self.normalize and row_group * 4 < self.token_bound):
-                for shift in cutlass.range_constexpr(5):
-                    sum_q += cute.arch.shuffle_sync_bfly(sum_q, 1 << shift)
-                    sum_k += cute.arch.shuffle_sync_bfly(sum_k, 1 << shift)
-                sum_q = cute.math.rsqrt(sum_q + 1e-6, fastmath=True)
-                sum_k = cute.math.rsqrt(sum_k + 1e-6, fastmath=True)
-            else:
-                sum_q, sum_k = Float32(1), Float32(1)
-            for part in cutlass.range_constexpr(4):
-                sQ[row, lane * 4 + part] = rq[part] * sum_q * scale
-                sK[row, lane * 4 + part] = rk[part] * sum_k
-        if tid < 16:
-            gate, beta, bits = Float32(0), Float32(0), Int64(0)
-            if tid < tokens:
-                if cutlass.const_expr(self.token_bound == 4 and self.value_tile == 64):
-                    av, bv = Float32(prefetched_a), Float32(prefetched_b)
-                    gate_log, gate_bias = Float32(prefetched_log), Float32(
-                        prefetched_bias
-                    )
+                                rq[part] = Float32(
+                                    q[q_offset + (lane * 4 + part) * qs[3]]
+                                )
+                sum_q = Float32(0)
+                for part in cutlass.range_constexpr(4):
+                    sum_q += rq[part] * rq[part]
+                if cutlass.const_expr(
+                    self.normalize and row_group * 4 < self.token_bound
+                ):
+                    for shift in cutlass.range_constexpr(5):
+                        sum_q += cute.arch.shuffle_sync_bfly(sum_q, 1 << shift)
+                    sum_q = cute.math.rsqrt(sum_q + 1e-6, fastmath=True)
                 else:
-                    av = Float32(a[Int64(batch) * as_[0] + tid * as_[1] + hv * as_[2]])
-                    bv = Float32(b[Int64(batch) * bs[0] + tid * bs[1] + hv * bs[2]])
-                    gate_log, gate_bias = Float32(A_log[hv]), Float32(dt_bias[hv])
-                x = av + gate_bias
-                sp = x
-                if x <= 20.0:
-                    sp = cute.math.log(
-                        1.0 + cute.math.exp(x, fastmath=True), fastmath=True
+                    sum_q = Float32(1)
+                for part in cutlass.range_constexpr(4):
+                    sQ[row, lane * 4 + part] = rq[part] * sum_q * scale
+
+            for sub_group in cutlass.range_constexpr(self.sub_bound // 4):
+                s_idx = warp + sub_group * 4
+                tok = s_idx // self.num_householder
+                hh = s_idx % self.num_householder
+                rk = cute.make_rmem_tensor(4, Float32)
+                rk.fill(0.0)
+                if tok < tokens:
+                    k_offset = (
+                        Int64(batch) * ks[0] + tok * ks[1] + head * ks[2] + hh * ks[3]
                     )
-                gate = -cute.math.exp(gate_log, fastmath=True) * sp
-                gate = cute.arch.fmax(gate, Float32(-1e30))
-                beta = 1.0 / (1.0 + cute.math.exp(-bv, fastmath=True))
-                if cutlass.const_expr(self.tree):
-                    bits = tree[Int64(batch) * tokens + tid]
-                else:
-                    bits = (Int64(1) << (tid + 1)) - 1
-                if cutlass.const_expr(self.replay):
-                    if tile == 0:
-                        r = (
-                            (Int64(batch) * tokens + tid) * width
-                            + self.heads * 128
-                            + self.vheads * 128
-                            + hv
+                    k_address = k.iterator.toint() + k_offset * 2
+                    if (ks[4] == 1) & ((k_address & 7) == 0):
+                        rk.store(
+                            _load_four(
+                                k_address + lane * 8,
+                                k.element_type == cutlass.BFloat16,
+                            )
                         )
-                        replay[r], replay[r + self.vheads] = replay.element_type(
-                            av
-                        ), replay.element_type(bv)
-            sG[tid], sBeta[tid], sBits[tid] = gate, beta, bits
-        if cutlass.const_expr(self.replay or not self.reuse_tma_value):
+                    else:
+                        for part in cutlass.range_constexpr(4):
+                            rk[part] = Float32(k[k_offset + (lane * 4 + part) * ks[4]])
+                sum_k = Float32(0)
+                for part in cutlass.range_constexpr(4):
+                    qk_dimension = lane * 4 + part
+                    sum_k += rk[part] * rk[part]
+                    if cutlass.const_expr(self.replay):
+                        if (
+                            (tok < tokens)
+                            & (tile == 0)
+                            & (hv % (self.vheads // self.heads) == 0)
+                        ):
+                            replay[
+                                (Int64(batch) * tokens + tok) * width
+                                + (head * self.num_householder + hh) * 128
+                                + qk_dimension
+                            ] = replay.element_type(rk[part])
+                if cutlass.const_expr(self.normalize):
+                    for shift in cutlass.range_constexpr(5):
+                        sum_k += cute.arch.shuffle_sync_bfly(sum_k, 1 << shift)
+                    sum_k = cute.math.rsqrt(sum_k + 1e-6, fastmath=True)
+                else:
+                    sum_k = Float32(1)
+                for part in cutlass.range_constexpr(4):
+                    sK[s_idx, lane * 4 + part] = rk[part] * sum_k
+
+            if tid < 16:
+                gate, bits = Float32(0), Int64(0)
+                if tid < tokens:
+                    av = Float32(a[Int64(batch) * as_[0] + tid * as_[1] + hv * as_[2]])
+                    gate_log, gate_bias = Float32(A_log[hv]), Float32(dt_bias[hv])
+                    x = av + gate_bias
+                    sp = x
+                    if x <= 20.0:
+                        sp = cute.math.log(
+                            1.0 + cute.math.exp(x, fastmath=True), fastmath=True
+                        )
+                    gate = -cute.math.exp(gate_log, fastmath=True) * sp
+                    gate_floor = Float32(-1e30)
+                    if cutlass.const_expr(self.has_decay_lower_bound):
+                        gate_floor = decay_lower_bound
+                    gate = cute.arch.fmax(gate, gate_floor)
+                    if cutlass.const_expr(self.tree):
+                        bits = tree[Int64(batch) * tokens + tid]
+                    else:
+                        bits = (Int64(1) << (tid + 1)) - 1
+                    if cutlass.const_expr(self.replay):
+                        if tile == 0:
+                            r = (
+                                (Int64(batch) * tokens + tid) * width
+                                + self.heads * self.num_householder * 128
+                                + self.vheads * self.num_householder * self.value_dim
+                                + hv
+                            )
+                            replay[r] = replay.element_type(av)
+                sG[tid], sBits[tid] = gate, bits
+
+            if tid < self.sub_bound:
+                tok = tid // self.num_householder
+                hh = tid % self.num_householder
+                beta = Float32(0)
+                if tok < tokens:
+                    bv = Float32(
+                        b[Int64(batch) * bs[0] + tok * bs[1] + hv * bs[2] + hh * bs[3]]
+                    )
+                    beta = 1.0 / (1.0 + cute.math.exp(-bv, fastmath=True))
+                    if cutlass.const_expr(self.replay):
+                        if tile == 0:
+                            rb = (
+                                (Int64(batch) * tokens + tok) * width
+                                + self.heads * self.num_householder * 128
+                                + self.vheads * self.num_householder * self.value_dim
+                                + self.vheads
+                                + hv * self.num_householder
+                                + hh
+                            )
+                            replay[rb] = replay.element_type(bv)
+                sBeta[tid] = beta
+
             for vector_step in cutlass.range_constexpr(
-                (8 if self.token_bound <= 8 else 16) * self.value_tile // (128 * 4)
+                self.sub_bound * self.value_tile // (128 * 4)
             ):
                 vector_offset = (tid + vector_step * 128) * 4
-                vector_row, vector_col = (
+                s_idx, vector_col = (
                     vector_offset // self.value_tile,
                     vector_offset % self.value_tile,
                 )
+                tok = s_idx // self.num_householder
+                hh = s_idx % self.num_householder
                 vector_values = cute.make_rmem_tensor(4, Float32)
                 vector_values.fill(0.0)
-                if vector_row < tokens:
-                    if cutlass.const_expr(self.use_tma_qkv):
+                if tok < tokens:
+                    vector_base = (
+                        Int64(batch) * vs[0]
+                        + tok * vs[1]
+                        + hv * vs[2]
+                        + hh * vs[3]
+                        + (col_base + vector_col) * vs[4]
+                    )
+                    vector_address = v.iterator.toint() + vector_base * 2
+                    if (vs[4] == 1) & ((vector_address & 7) == 0):
+                        vector_values.store(
+                            _load_four(
+                                vector_address, v.element_type == cutlass.BFloat16
+                            )
+                        )
+                    else:
                         for vector_part in cutlass.range_constexpr(4):
                             vector_values[vector_part] = Float32(
-                                raw_v[
-                                    vector_row % self.token_chunk,
-                                    vector_col + vector_part,
-                                    vector_row // self.token_chunk,
-                                ]
+                                v[vector_base + vector_part * vs[4]]
                             )
-                    else:
-                        vector_base = (
-                            Int64(batch) * vs[0]
-                            + vector_row * vs[1]
-                            + hv * vs[2]
-                            + (col_base + vector_col) * vs[3]
-                        )
-                        vector_address = v.iterator.toint() + vector_base * 2
-                        if (vs[3] == 1) & ((vector_address & 7) == 0):
-                            vector_values.store(
-                                _load_four(
-                                    vector_address, v.element_type == cutlass.BFloat16
-                                )
-                            )
-                        else:
-                            for vector_part in cutlass.range_constexpr(4):
-                                vector_values[vector_part] = Float32(
-                                    v[vector_base + vector_part * vs[3]]
-                                )
                 for vector_part in cutlass.range_constexpr(4):
-                    if cutlass.const_expr(not self.reuse_tma_value):
-                        sV[vector_row, vector_col + vector_part] = vector_values[
-                            vector_part
-                        ]
+                    sV[s_idx, vector_col + vector_part] = vector_values[vector_part]
                     if cutlass.const_expr(self.replay):
-                        if vector_row < tokens:
+                        if tok < tokens:
                             replay[
-                                (Int64(batch) * tokens + vector_row) * width
-                                + self.heads * 128
-                                + hv * 128
+                                (Int64(batch) * tokens + tok) * width
+                                + self.heads * self.num_householder * 128
+                                + (hv * self.num_householder + hh) * self.value_dim
                                 + col_base
                                 + vector_col
                                 + vector_part
                             ] = replay.element_type(vector_values[vector_part])
         cute.arch.sync_threads()
-        if cutlass.const_expr(self.token_bound == 4):
+        if cutlass.const_expr(self.num_householder > 1):
+            # Back-propagate each output query through its ancestor real tokens,
+            # reversing the n Householder updates before applying the token decay.
+            for row_group in cutlass.range_constexpr(self.token_bound // 4):
+                backward_row = warp + row_group * 4
+                backward_bits = sBits[backward_row]
+                backward_phi = cute.make_rmem_tensor(4, Float32)
+                for backward_part in cutlass.range_constexpr(4):
+                    backward_phi[backward_part] = sQ[
+                        backward_row, lane + backward_part * 32
+                    ]
+                for t_step in cutlass.range_constexpr(self.token_bound):
+                    t_j = self.token_bound - 1 - t_step
+                    if ((backward_bits >> t_j) & 1) != 0:
+                        for h_step in cutlass.range_constexpr(self.num_householder):
+                            h_j = self.num_householder - 1 - h_step
+                            sub_j = t_j * self.num_householder + h_j
+                            backward_dot = Float32(0)
+                            for backward_part in cutlass.range_constexpr(4):
+                                backward_dot += (
+                                    backward_phi[backward_part]
+                                    * sK[sub_j, lane + backward_part * 32]
+                                )
+                            for backward_shift in cutlass.range_constexpr(5):
+                                backward_dot += cute.arch.shuffle_sync_bfly(
+                                    backward_dot, 1 << backward_shift
+                                )
+                            backward_weight = backward_dot * sBeta[sub_j]
+                            for backward_part in cutlass.range_constexpr(4):
+                                backward_phi[backward_part] = (
+                                    backward_phi[backward_part]
+                                    - backward_weight
+                                    * sK[sub_j, lane + backward_part * 32]
+                                )
+                            if lane == 0:
+                                sQK[backward_row, sub_j] = backward_weight
+                        backward_decay = cute.math.exp(sG[t_j], fastmath=True)
+                        for backward_part in cutlass.range_constexpr(4):
+                            backward_phi[backward_part] = (
+                                backward_decay * backward_phi[backward_part]
+                            )
+                for backward_part in cutlass.range_constexpr(4):
+                    sQ[backward_row, lane + backward_part * 32] = backward_phi[
+                        backward_part
+                    ]
+        elif cutlass.const_expr(self.token_bound == 4):
             # Back-propagate each output query through its ancestor updates.
             # This yields the same initial-state coefficient Phi and WY weights W.
             backward_row = warp
@@ -1230,7 +1513,8 @@ class GdnWYKernel:
                             v_rows = cute.make_tensor(
                                 sV.iterator + value_base,
                                 cute.make_layout(
-                                    (16, 16), stride=(1, self.value_tile + 4)
+                                    (16, self.reduction_bound),
+                                    stride=(1, self.value_tile + 4),
                                 ),
                             )
                             result = _dot_tf32(
@@ -1257,7 +1541,8 @@ class GdnWYKernel:
                         value = value_base + row + (j // 2) * 8
                         if token < tokens:
                             out[
-                                ((output_start + token) * self.vheads + hv) * 128
+                                ((output_start + token) * self.vheads + hv)
+                                * self.value_dim
                                 + col_base
                                 + value
                             ] = out.element_type(output_values[j])
@@ -1333,7 +1618,7 @@ class GdnWYKernel:
                         vc = col + (j % 2)
                         if r < tokens:
                             out[
-                                ((output_start + r) * self.vheads + hv) * 128
+                                ((output_start + r) * self.vheads + hv) * self.value_dim
                                 + col_base
                                 + vc
                             ] = out.element_type(output_values[j])
@@ -1355,6 +1640,8 @@ def gdn_wy_launch_config(
     sm_count: int,
     wide_fp32_t16: bool,
     *,
+    value_dim: int,
+    num_householder: int,
     use_tma_qkv: bool,
     use_tma_state: bool,
 ) -> tuple[int, int, int, int, int]:
@@ -1367,6 +1654,8 @@ def gdn_wy_launch_config(
         state_dtype: Recurrent-state pool dtype.
         sm_count: Number of SMs available to the launch.
         wide_fp32_t16: Whether the GPU can fit the full V128 FP32 tile.
+        value_dim: Value head dimension (64 or 128).
+        num_householder: Number of Householder updates per real token (1 or 3).
         use_tma_qkv: Whether the input projections can use TMA.
         use_tma_state: Whether the state pool can use TMA.
 
@@ -1374,6 +1663,9 @@ def gdn_wy_launch_config(
         Value tile, accumulator count, Gram rows, checkpoint key chunk and
         number of transfer buffers.
     """
+    if value_dim == 64 or num_householder > 1:
+        gram_rows = 8 if token_bound == 8 else 16
+        return 64, 1, gram_rows, 128, 1
     request_heads = batch * vheads
     use_tma = use_tma_qkv and use_tma_state
     value_tile = 128 if request_heads >= _WIDE_VALUES_MIN_HEADS else 64
@@ -1416,6 +1708,8 @@ def _warmup_launch_configs(
     sm_count: int,
     wide_fp32_t16: bool,
     *,
+    value_dim: int,
+    num_householder: int,
     use_tma_qkv: bool,
     use_tma_state: bool,
 ) -> tuple[tuple[int, int, int, int, int], ...]:
@@ -1438,6 +1732,8 @@ def _warmup_launch_configs(
                 state_dtype,
                 sm_count,
                 wide_fp32_t16,
+                value_dim=value_dim,
+                num_householder=num_householder,
                 use_tma_qkv=use_tma_qkv,
                 use_tma_state=use_tma_state,
             )
@@ -1457,12 +1753,14 @@ def launch_gdn_wy(
     b: torch.Tensor,
     initial_state: torch.Tensor,
     initial_state_indices: torch.Tensor,
+    num_householder: int,
+    decay_lower_bound: float | None,
     scale: float | None,
     use_qk_l2norm: bool,
     tree_ancestors: torch.Tensor | None,
     replay_payload: torch.Tensor | None,
 ) -> torch.Tensor:
-    """Launch GDN WY verification with cached CuTe specializations.
+    """Launch GDN / GDP WY verification with cached CuTe specializations.
 
     Tensor arguments follow ``cute_dsl_gdn_decode_mtp``. PyTorch dtypes map to
     CuTe pointer types; absent tree masks and replay destinations use existing
@@ -1470,28 +1768,28 @@ def launch_gdn_wy(
     including an empty output for an empty batch, without writing the state pool.
 
     ``_COMPILED`` caches one kernel per device, operand dtypes, model geometry,
-    execution flags and bounded launch/transport choices. Token bounds use
-    4/8/16 buckets; value tiles and accumulators follow batch/head thresholds.
-    Wide FP32 T8 can use two buffers for K32 checkpoint chunks and half-window
-    QKV chunks. Wide FP32 T16 can stream two K64 chunks through one buffer.
-    Actual batch/token counts, strides and scale remain runtime inputs. A cache
-    miss compiles all Q/K/V and state transport combinations; ``kernel_warmup``
-    also prepares reachable launch tiers for the selected token bucket.
+    ``num_householder``, presence of ``decay_lower_bound``, execution flags and
+    bounded launch/transport choices. Token bounds use 4/8/16 buckets; value
+    tiles and accumulators follow batch/head thresholds. Actual batch/token
+    counts, strides, scale, and ``decay_lower_bound`` value remain runtime inputs.
 
     Warm every selected bucket/dtype/geometry before CUDA Graph capture;
     a missing specialization during capture raises ``RuntimeError``.
     """
     B, T, H, K = q.shape
-    HV, V = v.shape[2:]
+    k5 = k.unsqueeze(3) if k.ndim == 4 else k
+    v5 = v.unsqueeze(3) if v.ndim == 4 else v
+    b4 = b.unsqueeze(3) if b.ndim == 3 else b
+    HV, V = v5.shape[2], v5.shape[4]
     out = q.new_empty((B, T, HV, V))
     if B == 0:
         return out
     tensors = (
         q,
-        k,
-        v,
+        k5,
+        v5,
         a,
-        b,
+        b4,
         A_log,
         dt_bias,
         initial_state,
@@ -1516,20 +1814,22 @@ def launch_gdn_wy(
         )
         for x in tensors
     )
-    strides = tuple(tuple(Int64(s) for s in x.stride()) for x in (q, k, v, a, b)) + (
+    strides = tuple(tuple(Int64(s) for s in x.stride()) for x in (q, k5, v5, a, b4)) + (
         Int64(initial_state.stride(0)),
     )
     pdl = pdl_enabled()
-    use_tma_qkv = all(
+    k4 = k.squeeze(3) if k.ndim == 5 else k
+    v4 = v.squeeze(3) if v.ndim == 5 else v
+    use_tma_qkv = num_householder == 1 and all(
         x.data_ptr() % 16 == 0
         and x.stride(3) == 1
         and all(s * x.element_size() % 16 == 0 for s in x.stride()[:3])
-        for x in (q, k, v)
+        for x in (q, k4, v4)
     )
     qkv_tensors = (
         tuple(
             from_dlpack(x, assumed_align=16).mark_layout_dynamic(leading_dim=3)
-            for x in (q, k, v)
+            for x in (q, k4, v4)
         )
         if use_tma_qkv
         else None
@@ -1552,6 +1852,7 @@ def launch_gdn_wy(
             properties.shared_memory_per_block_optin >= _T16_WIDE_FP32_SMEM_BYTES
         )
     state_dtype = initial_state.dtype
+    has_decay_lower_bound = decay_lower_bound is not None
     config = gdn_wy_launch_config(
         B,
         HV,
@@ -1559,6 +1860,8 @@ def launch_gdn_wy(
         state_dtype,
         sm_count,
         wide_fp32_t16,
+        value_dim=V,
+        num_householder=num_householder,
         use_tma_qkv=use_tma_qkv,
         use_tma_state=use_tma_state,
     )
@@ -1567,6 +1870,9 @@ def launch_gdn_wy(
         tuple(x.dtype for x in tensors),
         H,
         HV,
+        V,
+        num_householder,
+        has_decay_lower_bound,
         use_qk_l2norm,
         tree_ancestors is not None,
         replay_payload is not None,
@@ -1582,6 +1888,7 @@ def launch_gdn_wy(
             Int32(B),
             Int32(T),
             Float32(K**-0.5 if scale is None else scale),
+            Float32(0.0 if decay_lower_bound is None else float(decay_lower_bound)),
             qkv_tensors,
             state_tensor,
             stream,
@@ -1589,7 +1896,8 @@ def launch_gdn_wy(
         warming_up = is_warming_up()
         if warming_up or key not in _COMPILED:
             # Different graph captures can require different alignment and launch tiers.
-            for qkv_variant in (False, True):
+            qkv_variants = (False, True) if num_householder == 1 else (False,)
+            for qkv_variant in qkv_variants:
                 for state_variant in (False, True):
                     if warming_up:
                         configs = _warmup_launch_configs(
@@ -1598,6 +1906,8 @@ def launch_gdn_wy(
                             state_dtype,
                             sm_count,
                             wide_fp32_t16,
+                            value_dim=V,
+                            num_householder=num_householder,
                             use_tma_qkv=qkv_variant,
                             use_tma_state=state_variant,
                         )
@@ -1610,6 +1920,8 @@ def launch_gdn_wy(
                                 state_dtype,
                                 sm_count,
                                 wide_fp32_t16,
+                                value_dim=V,
+                                num_householder=num_householder,
                                 use_tma_qkv=qkv_variant,
                                 use_tma_state=state_variant,
                             ),
@@ -1627,13 +1939,22 @@ def launch_gdn_wy(
                             if use_tma_qkv:
                                 variant_qkv = qkv_tensors
                             else:
-                                warm_qkv = tuple(
+                                warm_qkv = (
                                     torch.empty(
-                                        (1, token_bound, x.shape[2], 128),
-                                        device=x.device,
-                                        dtype=x.dtype,
-                                    )
-                                    for x in (q, k, v)
+                                        (1, token_bound, H, 128),
+                                        device=q.device,
+                                        dtype=q.dtype,
+                                    ),
+                                    torch.empty(
+                                        (1, token_bound, H, 128),
+                                        device=k.device,
+                                        dtype=k.dtype,
+                                    ),
+                                    torch.empty(
+                                        (1, token_bound, HV, V),
+                                        device=v.device,
+                                        dtype=v.dtype,
+                                    ),
                                 )
                                 variant_qkv = tuple(
                                     from_dlpack(
@@ -1646,19 +1967,22 @@ def launch_gdn_wy(
                                 variant_state = state_tensor
                             else:
                                 warm_state = torch.empty(
-                                    (1, HV, 128, 128),
+                                    (1, HV, V, 128),
                                     device=initial_state.device,
                                     dtype=state_dtype,
                                 )
                                 variant_state = from_dlpack(
                                     warm_state, assumed_align=16
                                 ).mark_layout_dynamic(leading_dim=3)
-                        variant_args = (*args[:5], variant_qkv, variant_state, stream)
+                        variant_args = (*args[:6], variant_qkv, variant_state, stream)
                         value_tile, accumulators, gram_rows, key_chunk, stages = variant
                         _COMPILED[variant_key] = cute.compile(
                             GdnWYKernel(
                                 H,
                                 HV,
+                                V,
+                                num_householder,
+                                has_decay_lower_bound,
                                 use_qk_l2norm,
                                 tree_ancestors is not None,
                                 replay_payload is not None,

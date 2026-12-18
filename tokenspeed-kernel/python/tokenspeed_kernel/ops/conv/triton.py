@@ -720,15 +720,16 @@ def triton_causal_conv1d_update(
         replay_payload = (replay_payload.payload, replay_payload.a, replay_payload.b)
     if replay_payload is not None:
         payload, replay_a, replay_b = replay_payload
-        gate_heads = replay_a.shape[-1]
+        gate_a_heads = replay_a.shape[-1]
+        gate_b_heads = replay_b.shape[-1]
         rows = batch * seqlen
         # The payload saves the channels from this one on.
-        replay_first_channel = dim + 2 * gate_heads - payload.shape[-1]
+        replay_first_channel = dim + gate_a_heads + gate_b_heads - payload.shape[-1]
         if (
             payload.shape[0] != rows
             or payload.stride(-1) != 1
-            or replay_a.shape != (rows, gate_heads)
-            or replay_b.shape != (rows, gate_heads)
+            or replay_a.shape != (rows, gate_a_heads)
+            or replay_b.shape != (rows, gate_b_heads)
             or replay_a.stride(-1) != 1
             or replay_b.stride(-1) != 1
             or not 0 <= replay_first_channel < dim
@@ -737,13 +738,14 @@ def triton_causal_conv1d_update(
         ):
             raise ValueError(
                 "replay_payload needs a [batch * seqlen, width] payload saving "
-                "1 to dim channels plus two [batch * seqlen, heads] gates, all of "
-                "x's dtype with unit inner strides"
+                "1 to dim channels plus [batch * seqlen, gate_a] and "
+                "[batch * seqlen, gate_b] gates, all of x's dtype with unit "
+                "inner strides"
             )
         replay_strides = (payload.stride(0), replay_a.stride(0), replay_b.stride(0))
     else:
         payload = replay_a = replay_b = out
-        gate_heads = replay_first_channel = 0
+        gate_a_heads = gate_b_heads = replay_first_channel = 0
         replay_strides = (0, 0, 0)
 
     _causal_conv1d_update_kernel[grid](
@@ -805,8 +807,10 @@ def triton_causal_conv1d_update(
         HAS_OUTPUT_STATE_INDICES=output_state_indices is not None,
         HAS_REPLAY_PAYLOAD=replay_payload is not None,
         REPLAY_FIRST_CHANNEL=replay_first_channel,
-        GATE_HEADS=gate_heads,
-        GATE_BLOCK=triton.next_power_of_2(max(gate_heads, 1)),
+        GATE_A_HEADS=gate_a_heads,
+        GATE_B_HEADS=gate_b_heads,
+        GATE_A_BLOCK=triton.next_power_of_2(max(gate_a_heads, 1)),
+        GATE_B_BLOCK=triton.next_power_of_2(max(gate_b_heads, 1)),
         NP2_SEQLEN=triton.next_power_of_2(seqlen),
         ENABLE_PDL=enable_pdl,
         **({"launch_pdl": True} if enable_pdl else {}),

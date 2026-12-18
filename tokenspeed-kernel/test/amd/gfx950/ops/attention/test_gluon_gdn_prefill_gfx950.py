@@ -83,6 +83,8 @@ def _run(solution: str, inputs, **kwargs):
         output_final_state=True,
         solution=solution,
         **kwargs,
+        num_householder=1,
+        decay_lower_bound=None,
     )
 
 

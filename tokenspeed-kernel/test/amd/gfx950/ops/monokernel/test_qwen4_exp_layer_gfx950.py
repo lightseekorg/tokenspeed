@@ -995,6 +995,8 @@ def test_delta_layer_verify_equals_decode_steps(geo, requests, chain, with_ple):
         rows_aligned=True,
         request_mask=None,
         selected_requests=None,
+        num_householder=1,
+        decay_lower_bound=None,
     )
     final = (base + chain).long()
     torch.testing.assert_close(replayed[final], ssm[final], rtol=1e-4, atol=1e-5)

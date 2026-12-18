@@ -45,17 +45,20 @@ BS_LIST = [32, 64] if check_shared_mem() else [16, 32]
         "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
     }
 )
-@triton.jit(do_not_specialize=["T"])
+@triton.jit(do_not_specialize=["T", "decay_lower_bound"])
 def chunk_local_cumsum_scalar_kernel(
     s,
     o,
     scale,
+    decay_lower_bound,
     cu_seqlens,
     chunk_indices,
     T,
     B: tl.constexpr,
     H: tl.constexpr,
     BT: tl.constexpr,
+    NUM_HOUSEHOLDER: tl.constexpr,
+    HAS_DECAY_LOWER_BOUND: tl.constexpr,
     REVERSE: tl.constexpr,
     HAS_SCALE: tl.constexpr,
     IS_VARLEN: tl.constexpr,
@@ -66,38 +69,86 @@ def chunk_local_cumsum_scalar_kernel(
         tl.extra.cuda.gdc_wait()
         # Release successor setup; its wait still guards all dependent reads.
         tl.extra.cuda.gdc_launch_dependents()
-    i_t, i_bh = tl.program_id(0), tl.program_id(1)
-    i_b, i_h = i_bh // H, i_bh % H
+    i_t = tl.program_id(0).to(tl.int64)
+    i_bh = tl.program_id(1)
+    i_b = (i_bh // H).to(tl.int64)
+    i_h = i_bh % H
     if IS_VARLEN:
-        i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(
-            chunk_indices + i_t * 2 + 1
-        ).to(tl.int32)
-        bos, eos = tl.load(cu_seqlens + i_n).to(tl.int32), tl.load(
-            cu_seqlens + i_n + 1
-        ).to(tl.int32)
-        T = eos - bos
+        i_n = tl.load(chunk_indices + i_t * 2).to(tl.int64)
+        i_t = tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
+        bos_tok = tl.load(cu_seqlens + i_n).to(tl.int64)
+        eos_tok = tl.load(cu_seqlens + i_n + 1).to(tl.int64)
+        T_tok = eos_tok - bos_tok
     else:
-        bos, eos = i_b * T, i_b * T + T
+        T_tok = T.to(tl.int64)
+        bos_tok = i_b * T_tok
 
-    if HEAD_FIRST:
-        p_s = tl.make_block_ptr(
-            s + bos * H + i_h * T, (T,), (1,), (i_t * BT,), (BT,), (0,)
-        )
-        p_o = tl.make_block_ptr(
-            o + bos * H + i_h * T, (T,), (1,), (i_t * BT,), (BT,), (0,)
-        )
+    if NUM_HOUSEHOLDER == 1:
+        chunk_start = bos_tok + i_t * BT
+        T_rem = (T_tok - i_t * BT).to(tl.int32)
+        if HEAD_FIRST:
+            p_s = tl.make_block_ptr(
+                s + bos_tok * H + i_h * T_tok + i_t * BT,
+                (T_rem,),
+                (1,),
+                (0,),
+                (BT,),
+                (0,),
+            )
+            p_o = tl.make_block_ptr(
+                o + bos_tok * H + i_h * T_tok + i_t * BT,
+                (T_rem,),
+                (1,),
+                (0,),
+                (BT,),
+                (0,),
+            )
+        else:
+            p_s = tl.make_block_ptr(
+                s + chunk_start * H + i_h, (T_rem,), (H,), (0,), (BT,), (0,)
+            )
+            p_o = tl.make_block_ptr(
+                o + chunk_start * H + i_h, (T_rem,), (H,), (0,), (BT,), (0,)
+            )
+        # [BT]
+        b_s = tl.load(p_s, boundary_check=(0,)).to(tl.float32)
+        if HAS_DECAY_LOWER_BOUND:
+            b_s = tl.where(
+                tl.arange(0, BT) < T_rem, tl.maximum(b_s, decay_lower_bound), 0.0
+            )
+        b_o = tl.cumsum(b_s, axis=0)
+        if REVERSE:
+            b_z = tl.sum(b_s, axis=0)
+            b_o = -b_o + b_z[None] + b_s
+        if HAS_SCALE:
+            b_o *= scale
+        tl.store(p_o, b_o.to(p_o.dtype.element_ty), boundary_check=(0,))
     else:
-        p_s = tl.make_block_ptr(s + bos * H + i_h, (T,), (H,), (i_t * BT,), (BT,), (0,))
-        p_o = tl.make_block_ptr(o + bos * H + i_h, (T,), (H,), (i_t * BT,), (BT,), (0,))
-    # [BT]
-    b_s = tl.load(p_s, boundary_check=(0,)).to(tl.float32)
-    b_o = tl.cumsum(b_s, axis=0)
-    if REVERSE:
-        b_z = tl.sum(b_s, axis=0)
-        b_o = -b_o + b_z[None] + b_s
-    if HAS_SCALE:
-        b_o *= scale
-    tl.store(p_o, b_o.to(p_o.dtype.element_ty), boundary_check=(0,))
+        # Each real token applies its decay on sub-step 0 and 0 on sub-steps 1..n-1.
+        bos_sub = bos_tok * NUM_HOUSEHOLDER
+        T_sub = T_tok * NUM_HOUSEHOLDER
+        s_local = i_t * BT + tl.arange(0, BT).to(tl.int64)
+        in_bounds = s_local < T_sub
+        is_first = (s_local % NUM_HOUSEHOLDER) == 0
+        tok_idx = bos_tok + s_local // NUM_HOUSEHOLDER
+        b_s = tl.load(s + tok_idx * H + i_h, mask=in_bounds & is_first, other=0.0).to(
+            tl.float32
+        )
+        if HAS_DECAY_LOWER_BOUND:
+            b_s = tl.where(
+                in_bounds & is_first, tl.maximum(b_s, decay_lower_bound), 0.0
+            )
+        b_o = tl.cumsum(b_s, axis=0)
+        if REVERSE:
+            b_z = tl.sum(b_s, axis=0)
+            b_o = -b_o + b_z[None] + b_s
+        if HAS_SCALE:
+            b_o *= scale
+        tl.store(
+            o + (bos_sub + s_local) * H + i_h,
+            b_o.to(o.dtype.element_ty),
+            mask=in_bounds,
+        )
 
 
 @triton.heuristics(
@@ -137,18 +188,20 @@ def chunk_local_cumsum_vector_kernel(
         tl.extra.cuda.gdc_wait()
         # Release successor setup; its wait still guards all dependent reads.
         tl.extra.cuda.gdc_launch_dependents()
-    i_s, i_t, i_bh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
-    i_b, i_h = i_bh // H, i_bh % H
+    i_s = tl.program_id(0)
+    i_t = tl.program_id(1).to(tl.int64)
+    i_bh = tl.program_id(2)
+    i_b = (i_bh // H).to(tl.int64)
+    i_h = i_bh % H
     if IS_VARLEN:
-        i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(
-            chunk_indices + i_t * 2 + 1
-        ).to(tl.int32)
-        bos, eos = tl.load(cu_seqlens + i_n).to(tl.int32), tl.load(
-            cu_seqlens + i_n + 1
-        ).to(tl.int32)
-        T = eos - bos
+        i_n = tl.load(chunk_indices + i_t * 2).to(tl.int64)
+        i_t = tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
+        bos = tl.load(cu_seqlens + i_n).to(tl.int64)
+        eos = tl.load(cu_seqlens + i_n + 1).to(tl.int64)
+        T_seq = eos - bos
     else:
-        bos, eos = i_b * T, i_b * T + T
+        T_seq = T.to(tl.int64)
+        bos = i_b * T_seq
 
     o_i = tl.arange(0, BT)
     if REVERSE:
@@ -156,37 +209,39 @@ def chunk_local_cumsum_vector_kernel(
     else:
         m_s = tl.where(o_i[:, None] >= o_i[None, :], 1.0, 0.0)
 
+    chunk_start = bos + i_t * BT
+    T_rem = (T_seq - i_t * BT).to(tl.int32)
     if HEAD_FIRST:
         p_s = tl.make_block_ptr(
-            s + (bos * H + i_h * T) * S,
-            (T, S),
+            s + (bos * H + i_h * T_seq + i_t * BT) * S,
+            (T_rem, S),
             (S, 1),
-            (i_t * BT, i_s * BS),
+            (0, i_s * BS),
             (BT, BS),
             (1, 0),
         )
         p_o = tl.make_block_ptr(
-            o + (bos * H + i_h * T) * S,
-            (T, S),
+            o + (bos * H + i_h * T_seq + i_t * BT) * S,
+            (T_rem, S),
             (S, 1),
-            (i_t * BT, i_s * BS),
+            (0, i_s * BS),
             (BT, BS),
             (1, 0),
         )
     else:
         p_s = tl.make_block_ptr(
-            s + (bos * H + i_h) * S,
-            (T, S),
+            s + (chunk_start * H + i_h) * S,
+            (T_rem, S),
             (H * S, 1),
-            (i_t * BT, i_s * BS),
+            (0, i_s * BS),
             (BT, BS),
             (1, 0),
         )
         p_o = tl.make_block_ptr(
-            o + (bos * H + i_h) * S,
-            (T, S),
+            o + (chunk_start * H + i_h) * S,
+            (T_rem, S),
             (H * S, 1),
-            (i_t * BT, i_s * BS),
+            (0, i_s * BS),
             (BT, BS),
             (1, 0),
         )
@@ -206,9 +261,16 @@ def chunk_local_cumsum_scalar(
     cu_seqlens: torch.Tensor | None = None,
     head_first: bool = False,
     output_dtype: torch.dtype | None = torch.float,
+    *,
+    num_householder: int = 1,
+    decay_lower_bound: float | None = None,
+    cu_seqlens_sub: torch.Tensor | None = None,
 ) -> torch.Tensor:
     enable_pdl = pdl_enabled()
     if head_first:
+        assert (
+            num_householder == 1
+        ), "head_first=True is unsupported for num_householder > 1"
         B, H, T = g.shape
     else:
         B, T, H = g.shape
@@ -216,22 +278,38 @@ def chunk_local_cumsum_scalar(
         chunk_size.bit_length() - 1
     ), "chunk_size must be a power of 2"
     BT = chunk_size
-    chunk_indices = (
-        prepare_chunk_indices(cu_seqlens, BT) if cu_seqlens is not None else None
+    T_sub = T * num_householder
+    sub_bounds = (
+        cu_seqlens_sub
+        if cu_seqlens_sub is not None
+        else (
+            cu_seqlens
+            if cu_seqlens is None or num_householder == 1
+            else cu_seqlens.to(torch.int64) * num_householder
+        )
     )
-    NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
-    g_org, g = g, torch.empty_like(g, dtype=output_dtype or g.dtype)
+    chunk_indices = (
+        prepare_chunk_indices(sub_bounds, BT) if sub_bounds is not None else None
+    )
+    NT = triton.cdiv(T_sub, BT) if sub_bounds is None else len(chunk_indices)
+    out_shape = (B, H, T_sub) if head_first else (B, T_sub, H)
+    g_org, g = g, torch.empty(out_shape, device=g.device, dtype=output_dtype or g.dtype)
     grid = (NT, B * H)
     chunk_local_cumsum_scalar_kernel[grid](
         s=g_org,
         o=g,
         scale=scale,
+        decay_lower_bound=(
+            0.0 if decay_lower_bound is None else float(decay_lower_bound)
+        ),
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
         T=T,
         B=B,
         H=H,
         BT=BT,
+        NUM_HOUSEHOLDER=num_householder,
+        HAS_DECAY_LOWER_BOUND=decay_lower_bound is not None,
         HEAD_FIRST=head_first,
         REVERSE=reverse,
         num_warps=8,
@@ -318,6 +396,9 @@ def chunk_local_cumsum(
             cu_seqlens=cu_seqlens,
             head_first=head_first,
             output_dtype=output_dtype,
+            num_householder=kwargs.get("num_householder", 1),
+            decay_lower_bound=kwargs.get("decay_lower_bound", None),
+            cu_seqlens_sub=kwargs.get("cu_seqlens_sub", None),
         )
     elif len(g.shape) == 4:
         return chunk_local_cumsum_vector(

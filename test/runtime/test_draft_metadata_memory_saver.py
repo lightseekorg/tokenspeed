@@ -92,6 +92,8 @@ def _check_lazy_buffers():
         conv_kernel_size=4,
         layer_ids=(0,),
         tp_size=1,
+        num_householder=1,
+        decay_lower_bound=None,
     )
 
     def config(components):

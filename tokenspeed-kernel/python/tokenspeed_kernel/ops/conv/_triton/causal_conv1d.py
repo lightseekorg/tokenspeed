@@ -497,8 +497,10 @@ def _causal_conv1d_update_kernel(
     HAS_OUTPUT_STATE_INDICES: tl.constexpr,
     HAS_REPLAY_PAYLOAD: tl.constexpr,
     REPLAY_FIRST_CHANNEL: tl.constexpr,
-    GATE_HEADS: tl.constexpr,
-    GATE_BLOCK: tl.constexpr,
+    GATE_A_HEADS: tl.constexpr,
+    GATE_B_HEADS: tl.constexpr,
+    GATE_A_BLOCK: tl.constexpr,
+    GATE_B_BLOCK: tl.constexpr,
     NP2_SEQLEN: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
 ):
@@ -507,7 +509,7 @@ def _causal_conv1d_update_kernel(
         tl.extra.cuda.gdc_wait()
         # Release successor setup; its wait still guards all dependent reads.
         tl.extra.cuda.gdc_launch_dependents()
-    idx_seq = tl.program_id(0)
+    idx_seq = tl.program_id(0).to(tl.int64)
     if idx_seq >= batch:
         return
 
@@ -517,31 +519,38 @@ def _causal_conv1d_update_kernel(
         # Channel block 0 copies the gates: payload row = [REPLAY_FIRST_CHANNEL on | a | b].
         if tl.program_id(1) == 0:
             gate_tokens = tl.arange(0, NP2_SEQLEN)
-            gate_heads = tl.arange(0, GATE_BLOCK)
-            gate_rows = (idx_seq * seqlen + gate_tokens).to(tl.int64)
-            gate_mask = (gate_tokens < seqlen)[:, None] & (gate_heads < GATE_HEADS)[
-                None, :
-            ]
-            gate_dst = (
+            gate_rows = idx_seq * seqlen + gate_tokens.to(tl.int64)
+            gate_base = (
                 replay_ptr
                 + gate_rows[:, None] * stride_replay_row
                 + (dim - REPLAY_FIRST_CHANNEL)
-                + gate_heads[None, :]
             )
+            gate_a_heads = tl.arange(0, GATE_A_BLOCK)
+            gate_a_mask = (gate_tokens < seqlen)[:, None] & (
+                gate_a_heads < GATE_A_HEADS
+            )[None, :]
             gate_a = tl.load(
                 replay_a_ptr
                 + gate_rows[:, None] * stride_replay_a_row
-                + gate_heads[None, :],
-                mask=gate_mask,
+                + gate_a_heads[None, :],
+                mask=gate_a_mask,
             )
+            tl.store(gate_base + gate_a_heads[None, :], gate_a, mask=gate_a_mask)
+            gate_b_heads = tl.arange(0, GATE_B_BLOCK)
+            gate_b_mask = (gate_tokens < seqlen)[:, None] & (
+                gate_b_heads < GATE_B_HEADS
+            )[None, :]
             gate_b = tl.load(
                 replay_b_ptr
                 + gate_rows[:, None] * stride_replay_b_row
-                + gate_heads[None, :],
-                mask=gate_mask,
+                + gate_b_heads[None, :],
+                mask=gate_b_mask,
             )
-            tl.store(gate_dst, gate_a, mask=gate_mask)
-            tl.store(gate_dst + GATE_HEADS, gate_b, mask=gate_mask)
+            tl.store(
+                gate_base + GATE_A_HEADS + gate_b_heads[None, :],
+                gate_b,
+                mask=gate_b_mask,
+            )
 
     # [BLOCK_N,] elements along the feature-dimension (channel)
     idx_feats = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)

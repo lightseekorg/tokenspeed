@@ -265,7 +265,12 @@ def test_gdn_chain_pdl_toggle(
             override=None,
         )
         if steps == 1:
-            out = gdn_decode_step(**kwargs, output_state_indices=writes[:, 0])
+            out = gdn_decode_step(
+                **kwargs,
+                output_state_indices=writes[:, 0],
+                num_householder=1,
+                decay_lower_bound=None,
+            )
         else:
             out = gdn_decode_mtp(
                 **kwargs,
@@ -274,6 +279,8 @@ def test_gdn_chain_pdl_toggle(
                 intermediate_states_buffer=None,
                 tree_ancestors=None,
                 pending_replay=None,
+                num_householder=1,
+                decay_lower_bound=None,
             )
         return rmsnorm_fn(
             out.reshape(rows, -1),
@@ -424,6 +431,8 @@ def test_gdn_tree_verify_waits_for_its_inputs(nodes, target, restore_pdl):
             solution="triton",
             override=None,
             pending_replay=None,
+            num_householder=1,
+            decay_lower_bound=None,
         )
 
     pdl_enabled(True)
@@ -486,6 +495,8 @@ def test_gdn_prefill_pdl_toggle(
             output_h=False,
             solution=solution,
             override=None,
+            num_householder=1,
+            decay_lower_bound=None,
         )
 
     pdl_enabled(False)
