@@ -621,13 +621,13 @@ def test_moe_finalize_gate_add_rejects_bad_shapes(device: str) -> None:
                 gemm2_out, permuted, weights, hidden, gate_weight, shared[:2]
             )
         )
-    with pytest.raises(ValueError, match="gemm2_out"):
+    with pytest.raises(ValueError, match="route outputs"):
         moe_finalize_gate_add(
             DeferredMoEOutput(
                 gemm2_out[:, :128], permuted, weights, hidden, gate_weight, shared
             )
         )
-    with pytest.raises(ValueError, match="expanded_idx_to_permuted_idx"):
+    with pytest.raises(ValueError, match="route row map"):
         moe_finalize_gate_add(
             DeferredMoEOutput(
                 gemm2_out, permuted[:-1], weights, hidden, gate_weight, shared
