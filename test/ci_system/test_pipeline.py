@@ -2624,3 +2624,119 @@ def test_npu_model_task_can_plan_eval(capsys):
     assert result == 0
     plan = json.loads(capsys.readouterr().out)
     assert plan["stages"] == ["install", "server", "eval.install", "eval"]
+
+
+FAKE_SERVER = textwrap.dedent("""
+    import http.server
+    import json
+    import sys
+
+    port, phase, fail = int(sys.argv[1]), sys.argv[2], sys.argv[3] == "fail"
+    record = {"phase": phase, "pid": 7, "rank": 0, "role": None, "span_id": 0,
+              "parent_id": None, "event": "end", "wall_time_ns": 0,
+              "duration_s": 2.5, "status": "ok", "error_type": None,
+              "jit_compiles": 3, "jit_compile_s": 1.25}
+    print("[RANK 0] INFO startup_timing " + json.dumps(record), flush=True)
+    if fail:
+        sys.exit(1)
+
+    class Ready(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+
+    http.server.HTTPServer(("127.0.0.1", port), Ready).serve_forever()
+    """)
+
+
+def _free_port() -> int:
+    import socket
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def _run_timed_eval_task(monkeypatch, tmp_path, *, server_mode, retries=0):
+    """Run an eval task through a real server process and a real command."""
+    (tmp_path / "fake_server.py").write_text(FAKE_SERVER)
+    port = _free_port()
+    test_command = (
+        "python3 -c \"print('INFO startup_timing "
+        '{\\"phase\\":\\"weights.target\\",\\"event\\":\\"end\\",'
+        '\\"duration_s\\":4.0,\\"status\\":\\"ok\\"}'
+        "')\""
+    )
+    task = {
+        "name": "timed-eval",
+        "type": "eval",
+        "runner": {"labels": ["gb200-1gpu"]},
+        "retries": retries,
+        "server": {
+            # The pipeline appends Slurm-only flags; the fake ignores them.
+            "command": f"python3 fake_server.py {port} graph.capture {server_mode}",
+            "ready": {"url": f"http://127.0.0.1:{port}/readiness", "interval": 1},
+        },
+        "eval": {"command": test_command},
+    }
+    captured_env = {}
+
+    def setup_without_manager(runner, env, cwd, dry_run, reuse_state, setup_mode):
+        captured_env.update(env)
+        return env, None
+
+    monkeypatch.setattr(pipeline, "normalize_task", lambda path, root: task)
+    monkeypatch.setattr(pipeline, "summarize_task_targets", lambda *_: {})
+    monkeypatch.setattr(pipeline, "get_jit_cache_env", lambda *_: {})
+    monkeypatch.setattr(pipeline, "setup_runner", setup_without_manager)
+    result_json = tmp_path / "result.json"
+    return_code = pipeline.execute_task(
+        config="task.yaml",
+        runner="gb200-1gpu",
+        work_dir=str(tmp_path),
+        dry_run=False,
+        print_plan=False,
+        result_json=str(result_json),
+        setup_mode="slurm",
+    )
+    return return_code, json.loads(result_json.read_text()), captured_env
+
+
+def test_result_records_serving_startup_and_command_time(monkeypatch, tmp_path):
+    return_code, result, env = _run_timed_eval_task(
+        monkeypatch, tmp_path, server_mode="serve"
+    )
+
+    assert return_code == 0
+    assert env["TOKENSPEED_STARTUP_TIMING"] == "1"
+    startup = result["serving_startup"]
+    assert result["duration_s"] >= startup["waits"][0]["duration_s"]
+    assert [(w["attempt"], w["ready"]) for w in startup["waits"]] == [(1, True)]
+    (eval_command,) = result["command_results"]
+    assert eval_command["duration_s"] >= 0
+    assert eval_command["started_at"] >= result["started_at"]
+    # One span from the managed server's log, one from a server the test
+    # command started itself.
+    assert [(s["phase"], s["source"]) for s in startup["spans"]] == [
+        ("graph.capture", "server.log"),
+        ("weights.target", "command_results[0]"),
+    ]
+    assert startup["phases"]["graph.capture"]["max_duration_s"] == 2.5
+    assert startup["phases"]["graph.capture"]["jit_compiles"] == 3
+    assert startup["phases"]["weights.target"]["max_duration_s"] == 4.0
+
+
+def test_serving_startup_keeps_failed_waits_of_every_attempt(monkeypatch, tmp_path):
+    return_code, result, _ = _run_timed_eval_task(
+        monkeypatch, tmp_path, server_mode="fail", retries=1
+    )
+
+    assert return_code == 1
+    assert "server exited before readiness" in result["error"]
+    startup = result["serving_startup"]
+    assert [(w["attempt"], w["ready"]) for w in startup["waits"]] == [
+        (1, False),
+        (2, False),
+    ]
+    # The failed server still logged the phases it finished.
+    assert list(startup["phases"]) == ["graph.capture"]

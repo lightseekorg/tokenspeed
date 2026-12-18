@@ -4,6 +4,8 @@ Use `TOKENSPEED_STARTUP_TIMING=1` to measure scheduler initialization phases
 with `startup_timing` JSON records. Keep these phase measurements separate from
 HTTP readiness and first-request latency. Startup timing is off by default and
 adds no device synchronization or distributed collectives.
+CI turns it on for every task and summarizes the records in each task's
+`result.json` (see `serving_startup` in `test/ci/README.md`).
 
 ## Prerequisites
 

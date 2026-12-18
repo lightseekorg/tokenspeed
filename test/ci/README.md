@@ -1073,6 +1073,22 @@ ordinary log output. If an allocation ends before a task records its
 result, the report identifies the allocation state and missing result. The
 packed-job summary links to the full artifact and lists each task's log filename.
 
+Each `result.json` also records the task's wall time and its serving startup
+time. `pipeline.py` serves every task with `TOKENSPEED_STARTUP_TIMING=1`, so
+each server, including one a test starts itself, logs its startup phases (see
+[Measure startup timing](../../docs/guides/startup-timing.md)).
+
+| Field | Meaning |
+| --- | --- |
+| `started_at`, `duration_s` | Task start (UTC) and wall time, from runner setup to the result. |
+| `command_results[].started_at`, `command_results[].duration_s` | Start (UTC) and wall time of each command. |
+| `serving_startup.waits` | One entry per managed-server launch, or per readiness wait for an external server, across all attempts: `attempt`, `started_at`, `duration_s` to readiness or failure, and `ready`. |
+| `serving_startup.phases` | Per startup phase: `spans`, `errors`, `max_duration_s` (slowest rank), `total_duration_s` (all ranks and servers), `jit_compiles` (summed) and `max_jit_compile_s`. |
+| `serving_startup.spans` | Every finished span, with `source` naming `server.log` or the `command_results` entry whose output held it. |
+
+`serving_startup.phases` and `.spans` cover the last attempt, like
+`command_results`.
+
 The manual `Slurm Dispatch` GitHub workflow runs on the organization runner
 with the `slurm-dispatch` label. That runner belongs on the Slurm coordinator
 and only needs GitHub runner prerequisites, this repository, Python/PyYAML, and
