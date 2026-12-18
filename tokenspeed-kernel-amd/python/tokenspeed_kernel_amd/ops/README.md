@@ -1922,8 +1922,9 @@ buffer copies with 32-bit offsets, whose -1 slots read zeros; a larger one
 forms each row's address once in 64 bits and adds the channel offset to it,
 and a -1 slot then copies the token's first query row instead (finite, its
 probability exactly zero), so every lane issues its copy and the asynchronous
-wait counts stay exact. The choice is a two-valued compile-time parameter, so
-a workspace crossing 2 GiB compiles the kernel once more. Wave w computes the
+wait counts stay exact. The choice is a compile-time parameter taken from the
+size of the workspace's allocation rather than a batch's slice of it, so every
+batch runs the same compiled kernel. Wave w computes the
 QK^T partial over channels `[128w, 128w + 128)`, the partials are summed
 through LDS, wave w runs the online softmax for heads `[4w, 4w + 4)`, and P
 and the rescale factors return through LDS for the PV MFMA, whose output
