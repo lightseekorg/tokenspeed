@@ -4,6 +4,7 @@
 import argparse
 import csv
 import json
+import math
 import sys
 from pathlib import Path
 
@@ -64,6 +65,60 @@ def _float(summary: dict, *keys: str) -> float:
     return 0.0
 
 
+def _required_float(summary: dict, *keys: str) -> float:
+    for key in keys:
+        if key not in summary:
+            continue
+        value = summary[key]
+        if isinstance(value, bool):
+            raise ValueError(f"{key} must be a finite number, got {value!r}")
+        try:
+            number = float(value)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"{key} must be a finite number, got {value!r}") from exc
+        if not math.isfinite(number):
+            raise ValueError(f"{key} must be a finite number, got {value!r}")
+        return number
+    raise ValueError(f"missing required metric: {' or '.join(keys)}")
+
+
+def _summary_row(summary: dict, config: str, num_gpus: int) -> dict:
+    if not isinstance(summary, dict):
+        raise ValueError("benchmark summary must be a JSON object")
+    if _required_float(summary, "Failed Requests") != 0:
+        raise ValueError("Failed Requests must be zero")
+    concurrency = _required_float(summary, "Concurrency")
+    if concurrency <= 0 or not concurrency.is_integer():
+        raise ValueError("Concurrency must be a positive integer")
+    # EvalScope 1.10 renamed TPOT. Only an absent key selects the old spelling;
+    # a present but invalid preferred metric must fail the sweep.
+    tpot_ms = _required_float(summary, "Avg TPOT (ms)", "TPOT (ms)")
+    if tpot_ms <= 0:
+        raise ValueError("Avg TPOT (ms) / TPOT (ms) must be positive")
+    tps_user = 1000.0 / tpot_ms
+    if not math.isfinite(tps_user):
+        raise ValueError("Avg TPOT (ms) / TPOT (ms) produces non-finite tokens/s")
+    output_tps = _required_float(summary, "Output Throughput (tok/s)")
+    if output_tps < 0:
+        raise ValueError("Output Throughput (tok/s) must be non-negative")
+    # These diagnostic metrics are optional and do not gate performance.
+    cache_hit = _float(summary, "KV Cache Hit Rate (%)")
+    decoded_per_iter = _float(
+        summary,
+        "Avg Decoded Tok/Iter",
+        "Decoded Tok/Iter",
+        "Avg Decoded Tokens/Iter",
+    )
+    return {
+        "config": config,
+        "Conc.": int(concurrency),
+        "Latency (tps/user)": round(tps_user, 2),
+        "Output Throughput (tps/gpu)": round(output_tps / num_gpus, 2),
+        "Approx Cache Hit": round(cache_hit, 2),
+        "Decoded Tok/Iter": round(decoded_per_iter, 4),
+    }
+
+
 def collect(sweep_dir: Path, num_gpus: int):
     rows = []
     for summary_path in sorted(sweep_dir.rglob("benchmark_summary.json")):
@@ -71,34 +126,10 @@ def collect(sweep_dir: Path, num_gpus: int):
         if config is None:
             continue
         try:
-            summary = json.loads(summary_path.read_text())
-        except (OSError, json.JSONDecodeError) as exc:
-            print(f"[warn] skip {summary_path}: {exc}", file=sys.stderr)
-            continue
-
-        # EvalScope 1.10 renamed these summary fields. Accept both spellings so
-        # an unpinned CI dependency cannot silently turn real metrics into 0.
-        tpot_ms = _float(summary, "Avg TPOT (ms)", "TPOT (ms)")
-        tps_user = 1000.0 / tpot_ms if tpot_ms else 0.0
-        output_tps = _float(summary, "Output Throughput (tok/s)")
-        cache_hit = _float(summary, "KV Cache Hit Rate (%)")
-        decoded_per_iter = _float(
-            summary,
-            "Avg Decoded Tok/Iter",
-            "Decoded Tok/Iter",
-            "Avg Decoded Tokens/Iter",
-        )
-
-        rows.append(
-            {
-                "config": config,
-                "Conc.": int(_float(summary, "Concurrency")),
-                "Latency (tps/user)": round(tps_user, 2),
-                "Output Throughput (tps/gpu)": round(output_tps / num_gpus, 2),
-                "Approx Cache Hit": round(cache_hit, 2),
-                "Decoded Tok/Iter": round(decoded_per_iter, 4),
-            }
-        )
+            summary = json.loads(summary_path.read_text(encoding="utf-8"))
+            rows.append(_summary_row(summary, config, num_gpus))
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"{summary_path}: {exc}") from exc
     rows.sort(key=_sort_key)
     return rows
 
@@ -147,7 +178,10 @@ def main():
     if args.num_gpus <= 0:
         sys.exit("--num-gpus must be positive")
 
-    rows = collect(args.sweep_dir, args.num_gpus)
+    try:
+        rows = collect(args.sweep_dir, args.num_gpus)
+    except ValueError as exc:
+        sys.exit(str(exc))
     print_table(rows)
     if args.emit_csv:
         print()
