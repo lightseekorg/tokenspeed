@@ -110,10 +110,10 @@ def test_packed_qkv_complex_rotary_token_count():
         torch.testing.assert_close(k.float(), rotated[:, 1], rtol=1e-2, atol=1e-2)
         torch.testing.assert_close(v, qkv.view(tokens, 3, heads, dim)[:, 2])
 
+    # One warm call covers both divisibility-by-16 classes of the token count.
     run(32)
-    run(33)
     with assert_no_triton_compile(qkv_rotary._packed_qkv_complex_rotary_kernel):
-        for tokens in (48, 97, 130, 1483):
+        for tokens in (8, 33, 48, 97, 130, 1483):
             run(tokens)
 
 

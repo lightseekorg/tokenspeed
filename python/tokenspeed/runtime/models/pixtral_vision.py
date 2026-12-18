@@ -687,28 +687,6 @@ class PixtralVisionTransformer(nn.Module):
             max_seqlen=max_seqlen,
         )
 
-    def forward(self, images: Sequence[torch.Tensor]) -> tuple[torch.Tensor, ...]:
-        """Encode variable-size CHW images; returns one ``[rows * cols, hidden]`` tensor per image."""
-        patches, grid_sizes = pack_image_patches(
-            images,
-            num_channels=self.num_channels,
-            patch_size=self.patch_size,
-            spatial_merge_size=1,
-            dtype=self.dtype,
-        )
-        lengths = [rows * cols for rows, cols in grid_sizes]
-        cu_seqlens = host_to_device(
-            [0, *accumulate(lengths)], dtype=torch.int32, device=patches.device
-        )
-        freqs_cis = self.rotary_emb(grid_sizes)
-        out = self.forward_packed(
-            patches,
-            freqs_cis=freqs_cis,
-            cu_seqlens=cu_seqlens,
-            max_seqlen=max(lengths),
-        )
-        return torch.split(out, lengths, dim=0)
-
 
 class PixtralPatchMerger(nn.Module):
     """Spatial ``m x m`` patch merger in channel-major ``F.unfold`` layout."""
@@ -1147,8 +1125,11 @@ class PixtralVisionPath(nn.Module):
             features = self.patch_merger.forward_packed(features, merge_indices)
         return self.vision_language_adapter(features)
 
-    def forward(self, images: Sequence[torch.Tensor]) -> tuple[torch.Tensor, ...]:
-        """Encode variable-size CHW images to per-image ``[rows * cols, text_dim]`` embeddings."""
+    def _encode_images(
+        self, images: Sequence[torch.Tensor]
+    ) -> tuple[torch.Tensor, list[int]]:
+        """Pack images, run :meth:`forward_packed`, and return the concatenated
+        ``[total_tokens, text_dim]`` embeddings with each image's token count."""
         patches, grid_sizes = pack_image_patches(
             images,
             num_channels=self.num_channels,
@@ -1176,7 +1157,11 @@ class PixtralVisionPath(nn.Module):
             merge_indices=merge_indices,
         )
         merge_area = self.spatial_merge_size**2
-        merged_lengths = [length // merge_area for length in patch_lengths]
+        return embeds, [length // merge_area for length in patch_lengths]
+
+    def forward(self, images: Sequence[torch.Tensor]) -> tuple[torch.Tensor, ...]:
+        """Encode variable-size CHW images to per-image ``[rows * cols, text_dim]`` embeddings."""
+        embeds, merged_lengths = self._encode_images(images)
         return torch.split(embeds, merged_lengths, dim=0)
 
     def embed_media(self, items: list[MultimodalDataItem]) -> torch.Tensor:
@@ -1186,32 +1171,7 @@ class PixtralVisionPath(nn.Module):
             num_channels=self.num_channels,
             device=self.device,
         )
-        patches, grid_sizes = pack_image_patches(
-            images,
-            num_channels=self.num_channels,
-            patch_size=self.patch_size,
-            spatial_merge_size=self.spatial_merge_size,
-            dtype=self.dtype,
-        )
-        patch_lengths = [rows * cols for rows, cols in grid_sizes]
-        cu_seqlens = host_to_device(
-            [0, *accumulate(patch_lengths)], dtype=torch.int32, device=patches.device
-        )
-        freqs_cis = self.vision_encoder.rotary_emb(grid_sizes)
-        merge_indices = (
-            make_merge_indices(
-                grid_sizes, self.spatial_merge_size, device=patches.device
-            )
-            if self.patch_merger is not None
-            else None
-        )
-        return self.forward_packed(
-            patches,
-            freqs_cis=freqs_cis,
-            cu_seqlens=cu_seqlens,
-            max_seqlen=max(patch_lengths),
-            merge_indices=merge_indices,
-        )
+        return self._encode_images(images)[0]
 
     def make_image_warmup_items(self) -> list[MultimodalDataItem]:
         """Build one synthetic image item sized to a small valid merged grid."""
