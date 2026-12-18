@@ -1858,9 +1858,11 @@ def test_staged_dma_coalesces_contiguous_extents_and_drains_per_chunk(monkeypatc
                 cached.copy_(staged)
 
     def batch(*, dst_addrs, src_addrs, sizes, direction, device_id, stream_ptr):
-        native_batches.append((direction, tuple(sizes), device_id, stream_ptr))
+        native_batches.append(
+            (direction, tuple(int(size) for size in sizes), device_id, stream_ptr)
+        )
         for dst, src, size in zip(dst_addrs, src_addrs, sizes, strict=True):
-            ctypes.memmove(dst, src, size)
+            ctypes.memmove(int(dst), int(src), int(size))
 
     def drain(device, stream):
         stream_drains.append((device, stream))
@@ -1979,8 +1981,6 @@ def test_staged_dma_vectorized_multi_span_coalescing_and_u64_batch(monkeypatch):
         assert isinstance(sizes, np.ndarray) and sizes.dtype == np.uint64
         observed.append((direction, sizes.tolist(), device_id, stream_ptr))
 
-    native_u64_batch._accepts_numpy_u64 = True
-
     monkeypatch.setattr(module, "_stage_cache_blocks_triton", lambda *a, **k: None)
     monkeypatch.setattr(torch.Tensor, "is_pinned", lambda self: True)
     monkeypatch.setattr(
@@ -2029,19 +2029,19 @@ def test_coalesce_dma_ranges_merges_only_contiguous_same_buffer_runs():
     assert module._coalesce_dma_ranges(()) == []
 
 
-def test_dma_block_tables_npu_guards_distinct_buffers_and_device_sizes(monkeypatch):
+def test_dma_columnar_path_guards_distinct_buffers_and_device_sizes(monkeypatch):
     from contextlib import nullcontext
 
     from tokenspeed_kernel.thirdparty.ascend import memcpy
 
     module = _load_host_transfer_contract_module()
-    # Two adjacent-VA slices from one backing tensor act as distinct device buffers.
-    backing = torch.arange(256, dtype=torch.int64).remainder(251).to(torch.uint8)
+    # Two slices from one backing tensor whose block-1 windows abut in VA:
+    # buf0 = backing[0:128], buf1 = backing[64:192] so
+    # buf0[64:128] ends at backing+128 and buf1[64:128] starts at backing+128.
+    backing = torch.arange(192, dtype=torch.int64).remainder(251).to(torch.uint8)
     buf0 = backing[0:128]
-    buf1 = backing[128:256]
-    assert buf0.data_ptr() + 128 == buf1.data_ptr()
-    # Two fields in group 0: row 0 ends at buf0+128 (block 1 -> [64, 128)),
-    # row 1 starts at buf1+0 == buf0+128 (zero stride for block 1 -> [128, 192)).
+    buf1 = backing[64:192]
+    assert buf0.data_ptr() + 128 == buf1.data_ptr() + 64
     geometry = module.build_host_transfer_geometry(
         rows=(
             (0, 0, 0, 64, 128, 0, 1, 64),
@@ -2055,14 +2055,14 @@ def test_dma_block_tables_npu_guards_distinct_buffers_and_device_sizes(monkeypat
         num_device_lcm_blocks=2,
         num_device_buffers=2,
     )
-    geometry.host_rows[1, 3] = 0
     calls: list[list[int]] = []
 
     def rec_batch(*, dst_addrs, src_addrs, sizes, direction, device_id, stream_ptr):
         calls.append([int(x) for x in sizes.tolist()])
 
-    rec_batch._accepts_numpy_u64 = True
-    npu = SimpleNamespace(type="npu", index=0)
+    from collections import namedtuple
+
+    npu = namedtuple("_FakeDevice", ("type", "index"))("npu", 0)
     monkeypatch.setattr(torch.Tensor, "is_pinned", lambda self: True)
     monkeypatch.setattr(
         torch,
@@ -2078,7 +2078,6 @@ def test_dma_block_tables_npu_guards_distinct_buffers_and_device_sizes(monkeypat
     host = torch.zeros(256, dtype=torch.uint8)
     ws = module.HostTransferWorkspace()
     cnt, _ = ws.load_block_transfers(((0, 1, 1),), geometry=geometry)
-    ws.commit_block_transfers(cnt, torch.device("cpu"), non_blocking=False)
 
     w0 = SimpleNamespace(
         device=npu,
@@ -2094,21 +2093,24 @@ def test_dma_block_tables_npu_guards_distinct_buffers_and_device_sizes(monkeypat
         element_size=lambda: 1,
         is_contiguous=lambda: True,
     )
-    assert module._transfer_dma_block_tables_npu(
+    module.transfer_cache_blocks(
         "d2h",
         [w0, w1],
         host,
         geometry,
         ws,
+        "s",
         num_blocks=cnt,
         geometry_offset=0,
         num_geometry_rows=2,
-        stream="s",
+        backend="dma",
+        grid_cap=None,
+        layer_ready_flags=None,
     )
     # Adjacent VAs across distinct buffers must NOT coalesce into [128].
     assert calls == [[64, 64]]
 
-    # Smaller device buffer at the exact same data_ptr must not hit stale max_dev_id.
+    # Smaller device buffer at the exact same data_ptr must fail bounds checks.
     w0_small = SimpleNamespace(
         device=npu,
         data_ptr=buf0.data_ptr,
@@ -2117,47 +2119,42 @@ def test_dma_block_tables_npu_guards_distinct_buffers_and_device_sizes(monkeypat
         is_contiguous=lambda: True,
     )
     with pytest.raises(IndexError, match="outside its device buffer"):
-        module._transfer_dma_block_tables_npu(
+        module.transfer_cache_blocks(
             "d2h",
             [w0_small, w1],
             host,
             geometry,
             ws,
+            "s",
             num_blocks=cnt,
             geometry_offset=0,
             num_geometry_rows=2,
-            stream="s",
+            backend="dma",
+            grid_cap=None,
+            layer_ready_flags=None,
         )
 
 
-def test_staged_dma_rejects_nonpositive_host_block_id(monkeypatch):
-    from types import SimpleNamespace
-
+def test_staged_dma_rejects_nonpositive_host_block_id():
     module = _load_host_transfer_contract_module()
-    group_slice = SimpleNamespace(
-        group_index=0,
-        spans=((0, 16),),
-        span_base=0,
-        staged_block_bytes=64,
-        packing=1,
-        host_block_bytes=64,
-        word_aligned_geometry=False,
-        buffer_indices=(0,),
-        max_word_chunks=1,
-        max_byte_chunks=1,
-    )
-    geometry = SimpleNamespace(
+    geometry = module.build_host_transfer_geometry(
+        rows=((0, 0, 0, 64, 64, 0, 1, 16),),
+        layer_slices=((0, 1),),
+        group_packing=(1,),
+        host_group_packing=(1,),
         host_lcm_block_bytes=64,
-        staged_group_slices=lambda off, n: (group_slice,),
-        device_rows=torch.zeros((1, 4), dtype=torch.int64),
+        num_host_lcm_blocks=2,
+        num_device_lcm_blocks=2,
+        num_device_buffers=1,
+    ).bind(torch.device("cpu"), non_blocking=False)
+    ws = module.HostTransferWorkspace()
+    ws.bind_staging_buffer(module.StagingBuffer(default_bytes=256))
+    count, _ = ws.load_block_transfers(((0, 1, 1),), geometry=geometry)
+    block_rows, _ = ws.commit_block_transfers(
+        count, torch.device("cpu"), non_blocking=False
     )
-    staging_buf = module.StagingBuffer(default_bytes=256)
-    ws = SimpleNamespace(
-        block_group_offsets_host=lambda: torch.tensor([0, 1], dtype=torch.int64),
-        host_block_rows=lambda n: torch.tensor([[0, 0]], dtype=torch.int64),
-        staging_buffer=lambda: staging_buf,
-        _address_table=torch.zeros(1, dtype=torch.int64),
-    )
+    ws.host_block_rows(count)[0, 1] = 0
+    ws._address_table = torch.zeros(1, dtype=torch.uint64)
     with pytest.raises(ValueError, match="host_block_id"):
         module._transfer_staged_dma(
             "d2h",
@@ -2165,9 +2162,9 @@ def test_staged_dma_rejects_nonpositive_host_block_id(monkeypatch):
             torch.zeros(256, dtype=torch.uint8),
             geometry,
             ws,
-            torch.zeros((1, 2), dtype=torch.int64),
-            stream="s",
-            num_blocks=1,
+            block_rows,
+            stream=None,
+            num_blocks=count,
             geometry_offset=0,
             num_geometry_rows=1,
             grid_cap=None,
@@ -2175,24 +2172,43 @@ def test_staged_dma_rejects_nonpositive_host_block_id(monkeypatch):
 
 
 def test_dma_group_cache_is_bounded():
-    import threading
-    from types import SimpleNamespace
-
     module = _load_host_transfer_contract_module()
-    geometry = SimpleNamespace(
-        _cache_lock=threading.Lock(),
-        _dma_group_cache={},
-        host_rows=torch.zeros((0, 7), dtype=torch.int64),
-        group_packing=(1,),
-        host_cache_block_bytes=(64,),
-    )
     cap = module._MAX_DMA_GROUP_CACHE_ENTRIES
-    for i in range(cap + 25):
-        module._get_dma_group_tables(geometry, 0, 0, (4096 * (i + 1),), (1024,))
+    num_rows = cap + 25
+    geometry = module.build_host_transfer_geometry(
+        rows=tuple((0, 0, 0, 64, 64, 0, 1, 64) for _ in range(num_rows)),
+        layer_slices=((0, num_rows),),
+        group_packing=(1,),
+        host_group_packing=(1,),
+        host_lcm_block_bytes=64,
+        num_host_lcm_blocks=2,
+        num_device_lcm_blocks=2,
+        num_device_buffers=1,
+    )
+    for row_idx in range(num_rows):
+        module._get_dma_group_tables(geometry, row_idx, 1)
     assert len(geometry._dma_group_cache) == cap
 
 
-def test_dma_block_tables_npu_rejects_uint64_wrap_and_scales_cache_for_deep_models(
+def test_geometry_rejects_mixed_host_cache_block_bytes_within_group():
+    module = _load_host_transfer_contract_module()
+    with pytest.raises(ValueError, match="host_cache_block_bytes"):
+        module.build_host_transfer_geometry(
+            rows=(
+                (0, 0, 0, 64, 64, 0, 2, 32),
+                (0, 0, 32, 64, 128, 32, 2, 32),
+            ),
+            layer_slices=((0, 2),),
+            group_packing=(2,),
+            host_group_packing=(2,),
+            host_lcm_block_bytes=256,
+            num_host_lcm_blocks=2,
+            num_device_lcm_blocks=2,
+            num_device_buffers=1,
+        )
+
+
+def test_dma_columnar_path_rejects_negative_and_uint64_wrap_and_scales_deep_cache(
     monkeypatch,
 ):
     from contextlib import nullcontext
@@ -2200,8 +2216,6 @@ def test_dma_block_tables_npu_rejects_uint64_wrap_and_scales_cache_for_deep_mode
     from tokenspeed_kernel.thirdparty.ascend import memcpy
 
     module = _load_host_transfer_contract_module()
-    # 1. Huge host_id that would wrap modulo 2**64 when multiplied by host_lcm=256
-    # must raise IndexError instead of bypassing bounds validation.
     geometry = module.build_host_transfer_geometry(
         rows=((0, 0, 0, 64, 64, 0, 1, 64),),
         layer_slices=((0, 1),),
@@ -2212,7 +2226,9 @@ def test_dma_block_tables_npu_rejects_uint64_wrap_and_scales_cache_for_deep_mode
         num_device_lcm_blocks=2,
         num_device_buffers=1,
     )
-    npu = SimpleNamespace(type="npu", index=0)
+    from collections import namedtuple
+
+    npu = namedtuple("_FakeDevice", ("type", "index"))("npu", 0)
     dev_buf = torch.zeros(256, dtype=torch.uint8)
     host_buf = torch.zeros(512, dtype=torch.uint8)
     dev_wrap = SimpleNamespace(
@@ -2222,15 +2238,28 @@ def test_dma_block_tables_npu_rejects_uint64_wrap_and_scales_cache_for_deep_mode
         element_size=dev_buf.element_size,
         is_contiguous=lambda: True,
     )
-    ws = SimpleNamespace(
-        host_block_rows=lambda n: torch.tensor([[1, (1 << 56) + 1]], dtype=torch.int64),
-        block_group_offsets_host=lambda: torch.tensor([0, 1], dtype=torch.int64),
-    )
+    ws = module.HostTransferWorkspace()
+    count, _ = ws.load_block_transfers(((0, 1, 1),), geometry=geometry)
+
+    # 1. Negative device_block_id raises ValueError (matching _validate_ranges).
+    ws.host_block_rows(count)[0, 0] = -1
+    with pytest.raises(ValueError, match="non-negative"):
+        module._make_block_ranges(
+            geometry,
+            ws,
+            num_blocks=count,
+            geometry_offset=0,
+            num_geometry_rows=1,
+        )
+
+    # 2. Huge host_id that would wrap modulo 2**64 when multiplied by host_lcm=256
+    # must raise IndexError instead of bypassing bounds validation.
+    ws.host_block_rows(count)[0, 0] = 1
+    ws.host_block_rows(count)[0, 1] = (1 << 56) + 1
 
     def fail_batch(**kwargs):
         raise AssertionError("overflowed host_id must never reach ACL memcpy")
 
-    fail_batch._accepts_numpy_u64 = True
     monkeypatch.setattr(torch.Tensor, "is_pinned", lambda self: True)
     monkeypatch.setattr(
         torch,
@@ -2241,27 +2270,33 @@ def test_dma_block_tables_npu_rejects_uint64_wrap_and_scales_cache_for_deep_mode
     monkeypatch.setattr(module, "_ASCEND_MEMCPY_MOD", memcpy)
 
     with pytest.raises(IndexError, match="outside Host buffer"):
-        module._transfer_dma_block_tables_npu(
+        module.transfer_cache_blocks(
             "d2h",
             [dev_wrap],
             host_buf,
             geometry,
             ws,
-            num_blocks=1,
+            "s",
+            num_blocks=count,
             geometry_offset=0,
             num_geometry_rows=1,
-            stream="s",
+            backend="dma",
+            grid_cap=None,
+            layer_ready_flags=None,
         )
 
-    # 2. Deep 160-layer model scales _dma_group_cache past 128 without thrashing.
-    import threading
-
-    deep_geo = SimpleNamespace(
-        _cache_lock=threading.Lock(),
-        _dma_group_cache={},
-        host_rows=torch.zeros((0, 8), dtype=torch.int64),
-        layer_slices=tuple((i, 0) for i in range(160)),
+    # 3. Deep 160-layer real geometry scales _dma_group_cache past 128 without thrashing.
+    deep_layers = 160
+    deep_geo = module.build_host_transfer_geometry(
+        rows=tuple((0, 0, 0, 64, 64, 0, 1, 64) for _ in range(deep_layers)),
+        layer_slices=tuple((i, 1) for i in range(deep_layers)),
+        group_packing=(1,),
+        host_group_packing=(1,),
+        host_lcm_block_bytes=64,
+        num_host_lcm_blocks=2,
+        num_device_lcm_blocks=2,
+        num_device_buffers=1,
     )
-    for layer_idx in range(160):
-        module._get_dma_group_tables(deep_geo, layer_idx, 0, (4096,), (1024,))
-    assert len(deep_geo._dma_group_cache) == 160
+    for layer_idx in range(deep_layers):
+        module._get_dma_group_tables(deep_geo, layer_idx, 1)
+    assert len(deep_geo._dma_group_cache) == deep_layers

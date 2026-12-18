@@ -368,7 +368,6 @@ def test_batch_async_zero_copy_numpy_u64_fast_path_and_chunking(monkeypatch):
     import numpy as np
 
     mod = _load_ascend_memcpy_module()
-    assert getattr(mod.ascend_memcpy_batch_async, "_accepts_numpy_u64", False) is True
     calls = []
 
     def fake_batch(

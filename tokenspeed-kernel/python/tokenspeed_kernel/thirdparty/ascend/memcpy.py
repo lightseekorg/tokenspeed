@@ -27,10 +27,7 @@ import threading
 from collections.abc import Sequence
 from typing import Literal
 
-try:
-    import numpy as np
-except ImportError:  # pragma: no cover
-    np = None
+import numpy as np
 
 _POINTER_AND_SIZE_ARE_U64 = (
     ctypes.sizeof(ctypes.c_void_p) == 8 and ctypes.sizeof(ctypes.c_size_t) == 8
@@ -195,8 +192,7 @@ def ascend_memcpy_batch_async(
             attr.dstLoc.type = ACL_MEM_LOCATION_TYPE_DEVICE
 
         use_zero_copy_u64 = (
-            np is not None
-            and _POINTER_AND_SIZE_ARE_U64
+            _POINTER_AND_SIZE_ARE_U64
             and isinstance(dst_addrs, np.ndarray)
             and isinstance(src_addrs, np.ndarray)
             and isinstance(sizes, np.ndarray)
@@ -254,13 +250,12 @@ def ascend_memcpy_batch_async(
 
         # Normalize any ndarray inputs to Python ints before assigning into
         # ctypes pointer/size arrays (NumPy scalars raise TypeError on c_void_p).
-        if np is not None:
-            if isinstance(dst_addrs, np.ndarray):
-                dst_addrs = dst_addrs.tolist()
-            if isinstance(src_addrs, np.ndarray):
-                src_addrs = src_addrs.tolist()
-            if isinstance(sizes, np.ndarray):
-                sizes = sizes.tolist()
+        if isinstance(dst_addrs, np.ndarray):
+            dst_addrs = dst_addrs.tolist()
+        if isinstance(src_addrs, np.ndarray):
+            src_addrs = src_addrs.tolist()
+        if isinstance(sizes, np.ndarray):
+            sizes = sizes.tolist()
         dst_arr = scratch.dst_arr
         src_arr = scratch.src_arr
         size_arr = scratch.size_arr
@@ -315,9 +310,6 @@ def ascend_memcpy_batch_async(
             op_name="aclrtMemcpyAsync",
             detail=f"index={index}, size={size}",
         )
-
-
-ascend_memcpy_batch_async._accepts_numpy_u64 = True
 
 
 __all__ = [
