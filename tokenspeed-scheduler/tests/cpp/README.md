@@ -380,12 +380,12 @@ into the existing clang-tidy pass.
 - `tokenspeed-pointer-unordered-iteration`: in `tokenspeed-scheduler/csrc/` and
   `tokenspeed-scheduler/bindings/`, flags range-based `for` loops, explicit
   `begin`/`cbegin` calls, and iterating `std::ranges::` / `std::views::` CPO
-  calls on `std::unordered_map`, `std::unordered_set`,
+  calls, pipe-form adaptors (`map | std::views::keys`), and locally bound
+  standard view adaptors on `std::unordered_map`, `std::unordered_set`,
   `std::unordered_multimap`, `std::unordered_multiset` (and `std::pmr::` /
-  type-aliased equivalents) whose key type is a pointer (pipe-form adaptors
-  such as `map | std::views::keys` are not matched because `operator|` expands
-  inside standard headers). Iterating in pointer hash order can diverge across
-  mirrored ranks; iterate in a deterministic order or suppress with
+  type-aliased equivalents) whose key type is a pointer. Iterating in pointer
+  hash order can diverge across mirrored ranks; iterate in a deterministic
+  order or suppress with
   `NOLINTNEXTLINE(tokenspeed-pointer-unordered-iteration)` and an
   order-independence reason.
 

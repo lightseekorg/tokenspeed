@@ -297,7 +297,7 @@ struct RecoveryIndex::Impl {
         std::array<std::vector<Node*>, 32> levels;
         std::vector<std::pair<Record*, bool>> dirty;
         std::unordered_map<Record*, std::size_t> dirty_pos;
-        // NOLINTNEXTLINE(tokenspeed-pointer-unordered-iteration): order-independent per-node visited mark
+        // NOLINTNEXTLINE(tokenspeed-pointer-unordered-iteration): Refresh reads own record; sums are commutative
         for (const auto& [leaf, disk_loss] : batch) {
             if (leaf->visited != epoch) {
                 leaf->visited = epoch;

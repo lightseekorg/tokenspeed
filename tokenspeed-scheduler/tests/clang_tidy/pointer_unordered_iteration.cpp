@@ -29,6 +29,7 @@
 #include "clang/AST/ExprCXX.h"
 #include "clang/AST/StmtCXX.h"
 #include "clang/ASTMatchers/ASTMatchFinder.h"
+#include "llvm/ADT/SmallVector.h"
 
 namespace clang::tidy::tokenspeed {
 namespace {
@@ -166,13 +167,87 @@ QualType getRangeElementType(QualType range_type) {
     return findElementTypeFromBegin(record);
 }
 
-bool isSingleValueDelimiter(const Expr* range_arg, const Expr* pattern_arg) {
+bool isSingleValueDelimiter(llvm::StringRef cpo_name, const Expr* range_arg, const Expr* pattern_arg) {
     if (range_arg == nullptr || pattern_arg == nullptr) return false;
     if (range_arg->isTypeDependent() || pattern_arg->isTypeDependent()) return false;
-    const QualType elem_type = getRangeElementType(range_arg->getType());
+    QualType elem_type = getRangeElementType(range_arg->getType());
+    if (cpo_name == "join_with") {
+        elem_type = getRangeElementType(elem_type);
+    }
     if (elem_type.isNull()) return false;
     const QualType pattern_type = pattern_arg->getType().getNonReferenceType().getCanonicalType().getUnqualifiedType();
     return elem_type == pattern_type;
+}
+
+const Expr* unwrapExpr(const Expr* expr) {
+    while (expr != nullptr) {
+        const Expr* next = expr->IgnoreParenCasts()->IgnoreImplicit();
+        if (const auto* ctor = dyn_cast<CXXConstructExpr>(next);
+            ctor != nullptr && ctor->getNumArgs() == 1 && ctor->getConstructor()->isCopyOrMoveConstructor()) {
+            next = ctor->getArg(0);
+        }
+        if (next == expr) break;
+        expr = next;
+    }
+    return expr;
+}
+
+struct BoundPattern {
+    llvm::StringRef name;
+    const Expr* pattern{nullptr};
+};
+
+struct AdaptorInfo {
+    bool is_std_adaptor{false};
+    llvm::SmallVector<BoundPattern, 2> bound_patterns;
+};
+
+AdaptorInfo resolveStandardAdaptor(const Expr* expr, unsigned depth = 0) {
+    AdaptorInfo info;
+    if (expr == nullptr || depth >= 8) return info;
+    expr = unwrapExpr(expr);
+    if (expr == nullptr) return info;
+
+    if (const auto* ref = dyn_cast<DeclRefExpr>(expr)) {
+        const auto* var = dyn_cast_or_null<VarDecl>(ref->getDecl());
+        if (var == nullptr) return info;
+        if (isInStdRangesNamespace(var->getDeclContext())) {
+            if (var->getIdentifier() != nullptr && !isNonIteratingRangesCpo(var->getName())) {
+                info.is_std_adaptor = true;
+            }
+            return info;
+        }
+        if (const Expr* init = var->getInit()) {
+            return resolveStandardAdaptor(init, depth + 1);
+        }
+        return info;
+    }
+
+    if (const auto* op = dyn_cast<CXXOperatorCallExpr>(expr)) {
+        if (op->getOperator() == OO_Call && op->getNumArgs() >= 1) {
+            const auto* ref = dyn_cast_or_null<DeclRefExpr>(unwrapExpr(op->getArg(0)));
+            const auto* var = ref == nullptr ? nullptr : dyn_cast_or_null<VarDecl>(ref->getDecl());
+            if (var != nullptr && isInStdRangesNamespace(var->getDeclContext()) && var->getIdentifier() != nullptr) {
+                const llvm::StringRef name = var->getName();
+                if (isNonIteratingRangesCpo(name)) return info;
+                info.is_std_adaptor = true;
+                if (isRangePlusPatternCpo(name) && op->getNumArgs() == 2) {
+                    info.bound_patterns.push_back(BoundPattern{name, op->getArg(1)});
+                }
+                return info;
+            }
+        } else if (op->getOperator() == OO_Pipe && op->getNumArgs() == 2) {
+            const AdaptorInfo lhs = resolveStandardAdaptor(op->getArg(0), depth + 1);
+            const AdaptorInfo rhs = resolveStandardAdaptor(op->getArg(1), depth + 1);
+            if (lhs.is_std_adaptor && rhs.is_std_adaptor) {
+                info.is_std_adaptor = true;
+                info.bound_patterns.append(lhs.bound_patterns.begin(), lhs.bound_patterns.end());
+                info.bound_patterns.append(rhs.bound_patterns.begin(), rhs.bound_patterns.end());
+                return info;
+            }
+        }
+    }
+    return info;
 }
 
 class PointerUnorderedIterationCheck final : public ClangTidyCheck {
@@ -191,12 +266,34 @@ public:
                                .bind("std_begin"),
                            this);
         finder->addMatcher(cxxOperatorCallExpr(hasOverloadedOperatorName("()"), in_scheduler).bind("ranges_cpo"), this);
+        finder->addMatcher(cxxOperatorCallExpr(hasOverloadedOperatorName("|"), in_scheduler).bind("ranges_pipe"), this);
     }
 
     void check(const ast_matchers::MatchFinder::MatchResult& result) override {
         constexpr const char* kMessage =
             "iterating over a pointer-keyed unordered container depends on heap address order; "
             "iterate in a deterministic order or suppress with NOLINTNEXTLINE if order-independent";
+
+        auto checkAdaptorApplication = [&](SourceLocation loc, const Expr* range_expr, const AdaptorInfo& adaptor) {
+            if (range_expr == nullptr || range_expr->isTypeDependent() || refersToImplicitRangeVar(range_expr)) {
+                return;
+            }
+            if (isPointerKeyedUnorderedContainer(range_expr->getType(), /*unwrap_pointer=*/false)) {
+                diag(loc, kMessage);
+                return;
+            }
+            for (const BoundPattern& bound : adaptor.bound_patterns) {
+                if (bound.pattern == nullptr || bound.pattern->isTypeDependent() ||
+                    refersToImplicitRangeVar(bound.pattern)) {
+                    continue;
+                }
+                if (isPointerKeyedUnorderedContainer(bound.pattern->getType(), /*unwrap_pointer=*/false) &&
+                    !isSingleValueDelimiter(bound.name, range_expr, bound.pattern)) {
+                    diag(loc, kMessage);
+                    return;
+                }
+            }
+        };
 
         if (const auto* stmt = result.Nodes.getNodeAs<CXXForRangeStmt>("for_range")) {
             const Expr* range = stmt->getRangeInit();
@@ -222,31 +319,46 @@ public:
             }
             return;
         }
+        if (const auto* call = result.Nodes.getNodeAs<CXXOperatorCallExpr>("ranges_pipe")) {
+            if (call->getNumArgs() != 2) return;
+            const AdaptorInfo rhs = resolveStandardAdaptor(call->getArg(1));
+            if (!rhs.is_std_adaptor) return;
+            if (resolveStandardAdaptor(call->getArg(0)).is_std_adaptor) return;
+            checkAdaptorApplication(call->getExprLoc(), call->getArg(0), rhs);
+            return;
+        }
         if (const auto* call = result.Nodes.getNodeAs<CXXOperatorCallExpr>("ranges_cpo")) {
             if (call->getNumArgs() < 2) return;
-            const auto* ref = dyn_cast<DeclRefExpr>(call->getArg(0)->IgnoreParenImpCasts());
-            if (ref == nullptr) return;
-            const auto* var = dyn_cast_or_null<VarDecl>(ref->getDecl());
-            if (var == nullptr || !isInStdRangesNamespace(var->getDeclContext())) return;
-            const llvm::StringRef name = var->getName();
-            if (isNonIteratingRangesCpo(name) || isTwoValueMinMaxCall(name, call)) return;
-            unsigned max_range_arg = 1u;
-            if (isMultiRangeRangesCpo(name)) {
-                max_range_arg = call->getNumArgs() - 1;
-            } else if (isTwoRangeRangesCpo(name)) {
-                max_range_arg = 2u;
-            } else if (isRangePlusPatternCpo(name) && call->getNumArgs() >= 3 &&
-                       !isSingleValueDelimiter(call->getArg(1), call->getArg(2))) {
-                max_range_arg = 2u;
-            }
-            const unsigned end_arg = std::min(call->getNumArgs(), max_range_arg + 1);
-            for (unsigned i = 1; i < end_arg; ++i) {
-                const Expr* arg = call->getArg(i);
-                if (arg == nullptr || arg->isTypeDependent() || refersToImplicitRangeVar(arg)) continue;
-                if (isPointerKeyedUnorderedContainer(arg->getType(), /*unwrap_pointer=*/false)) {
-                    diag(call->getExprLoc(), kMessage);
-                    break;
+            const auto* ref = dyn_cast_or_null<DeclRefExpr>(unwrapExpr(call->getArg(0)));
+            const auto* var = ref == nullptr ? nullptr : dyn_cast_or_null<VarDecl>(ref->getDecl());
+            if (var != nullptr && isInStdRangesNamespace(var->getDeclContext())) {
+                if (var->getIdentifier() == nullptr) return;
+                const llvm::StringRef name = var->getName();
+                if (isNonIteratingRangesCpo(name) || isTwoValueMinMaxCall(name, call)) return;
+                if (isRangePlusPatternCpo(name) && call->getNumArgs() < 3) return;
+                unsigned max_range_arg = 1u;
+                if (isMultiRangeRangesCpo(name)) {
+                    max_range_arg = call->getNumArgs() - 1;
+                } else if (isTwoRangeRangesCpo(name)) {
+                    max_range_arg = 2u;
+                } else if (isRangePlusPatternCpo(name) && call->getNumArgs() >= 3 &&
+                           !isSingleValueDelimiter(name, call->getArg(1), call->getArg(2))) {
+                    max_range_arg = 2u;
                 }
+                const unsigned end_arg = std::min(call->getNumArgs(), max_range_arg + 1);
+                for (unsigned i = 1; i < end_arg; ++i) {
+                    const Expr* arg = call->getArg(i);
+                    if (arg == nullptr || arg->isTypeDependent() || refersToImplicitRangeVar(arg)) continue;
+                    if (isPointerKeyedUnorderedContainer(arg->getType(), /*unwrap_pointer=*/false)) {
+                        diag(call->getExprLoc(), kMessage);
+                        break;
+                    }
+                }
+                return;
+            }
+            const AdaptorInfo adaptor = resolveStandardAdaptor(call->getArg(0));
+            if (adaptor.is_std_adaptor) {
+                checkAdaptorApplication(call->getExprLoc(), call->getArg(1), adaptor);
             }
         }
     }
