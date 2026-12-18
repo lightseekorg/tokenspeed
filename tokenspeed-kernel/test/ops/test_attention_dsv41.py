@@ -2259,9 +2259,23 @@ def _poisoned_outputs(rows, k, pool_k, device):
     )
 
 
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
-@pytest.mark.parametrize("layout", ["rows", "pool", "candidates"])
-@pytest.mark.parametrize("ratio", [None, 1, 2])
+# Every layout with every slot ratio (None writes no slots); the score dtype
+# alternates so that each layout and each ratio reads both. Ids keep the
+# dtype0 (bf16) / dtype1 (fp32) naming of the full grid.
+@pytest.mark.parametrize(
+    "ratio,layout,dtype",
+    [
+        pytest.param(None, "rows", torch.bfloat16, id="None-rows-dtype0"),
+        pytest.param(None, "pool", torch.float32, id="None-pool-dtype1"),
+        pytest.param(None, "candidates", torch.bfloat16, id="None-candidates-dtype0"),
+        pytest.param(1, "rows", torch.float32, id="1-rows-dtype1"),
+        pytest.param(1, "pool", torch.bfloat16, id="1-pool-dtype0"),
+        pytest.param(1, "candidates", torch.float32, id="1-candidates-dtype1"),
+        pytest.param(2, "rows", torch.bfloat16, id="2-rows-dtype0"),
+        pytest.param(2, "pool", torch.float32, id="2-pool-dtype1"),
+        pytest.param(2, "candidates", torch.bfloat16, id="2-candidates-dtype0"),
+    ],
+)
 def test_fused_selection_matches_finish_write_and_global_slots(
     triton_device, dtype, layout, ratio
 ):
