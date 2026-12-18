@@ -932,7 +932,8 @@ _RSAG_MIN_BLOCKS = 4
 _RSAG_MAX_BLOCKS = 32
 _RSAG_TOKEN_ALL_GATHER_BLOCKS = 96
 # Larger gathers stream through the same slots without tripling prefill capacity.
-_AG_SLOT_BYTES = 2 << 20
+# Each slot costs one cross-rank barrier: [8192, 7168] over 8 ranks took 976 us at 2 MiB, 193 at 32.
+_AG_SLOT_BYTES = 32 << 20
 
 
 def nvidia_rsag_get_launch_config(
