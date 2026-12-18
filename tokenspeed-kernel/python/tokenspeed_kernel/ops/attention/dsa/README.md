@@ -2,8 +2,11 @@
 
 The DSA operators separate sparse-history selection from attention:
 
-- `dsa_prefill_topk` and `dsa_decode_topk` score the index cache and produce
-  padded global KV slots plus a live length for every query.
+- `dsa_prefill_topk` scores each query's `[row_start, row_end)` range and
+  returns zero-based positions within that request, padded with `-1`, plus
+  a live length. `prefill_topk_to_global_slots` looks up each position in
+  the request's page table or at `row_start + position` in the flat slot map.
+- `dsa_decode_topk` produces padded global KV slots and a live length.
 - `dsa_prefill` and `dsa_decode` consume those selected slots and read the
   latent KV cache.
 - `dsa_plan` owns optional decode planning state.
@@ -133,8 +136,9 @@ length. Selectors are tried in this order:
   `[0, length)` range in place (see "GVR top-k") for FP32 or BF16 matrices
   with unit column stride, a 16-byte aligned base and rows padded to four
   (FP32) or eight (BF16) elements. DeepGEMM's padded rows are widened.
-  GVR reuses zero row starts across layers and skips masking when no
-  window is forced, assuming finite visible logits as in non-DCP decode.
+  DCP and unfused DeepGEMM prefill share a cached buffer of zero row starts.
+  GVR skips masking when no window is forced, assuming finite visible logits
+  as in non-DCP decode.
 - On Hopper, the in-tree CuTe DSL DeepSelect selector serves `topk <= 2048`
   on CUDA FP32 matrices with unit column stride, a 16-byte aligned base, and
   rows padded to four elements. The first eager call compiles every cluster

@@ -1108,7 +1108,10 @@ def _padded_replay_case(rank):
     )
     capture_causal = _prefill_rows(capture_prefill, device)[1]
     visible = torch.arange(_TOPK, dtype=torch.int32, device=device)
-    every_token = torch.where(visible < capture_causal.unsqueeze(1), visible, -1)
+    capture_slots = _extend_slots(capture_table, capture_prefill).to(
+        device=device, dtype=torch.int32
+    )
+    every_slot = torch.where(visible < capture_causal.unsqueeze(1), capture_slots, -1)
     # Live prefills above the row-owner gate, then below it (merged on every rank).
     batches = (
         (_PREFILL, table, 0),
@@ -1203,8 +1206,8 @@ def _padded_replay_case(rank):
         for record in records:
             torch.testing.assert_close(record.topk_lens, capture_causal, rtol=0, atol=0)
             torch.testing.assert_close(
-                record.workspace_indices.sort(dim=-1).values,
-                every_token.sort(dim=-1).values,
+                record.topk_slots.sort(dim=-1).values,
+                every_slot.sort(dim=-1).values,
                 rtol=0,
                 atol=0,
             )
@@ -1264,8 +1267,8 @@ def _padded_replay_case(rank):
             assert len(replayed) == len(eager) == 2
             for got, expected in zip(replayed, eager, strict=True):
                 _assert_same_sets(
-                    (got.workspace_indices, got.topk_lens),
-                    (expected.workspace_indices, expected.topk_lens),
+                    (got.topk_slots, got.topk_lens),
+                    (expected.topk_slots, expected.topk_lens),
                     causal,
                 )
             torch.testing.assert_close(
@@ -1293,8 +1296,8 @@ def _padded_replay_case(rank):
     for (on_layers, causal), (off_layers, _) in zip(on, off, strict=True):
         for got, expected in zip(on_layers, off_layers, strict=True):
             _assert_same_sets(
-                (got.workspace_indices, got.topk_lens),
-                (expected.workspace_indices, expected.topk_lens),
+                (got.topk_slots, got.topk_lens),
+                (expected.topk_slots, expected.topk_lens),
                 causal,
             )
     torch.cuda.synchronize()
