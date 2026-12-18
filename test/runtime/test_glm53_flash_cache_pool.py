@@ -12,6 +12,7 @@ import torch
 from tokenspeed_kernel.ops.kvcache.index_k_scale import index_k_scale_dtype
 
 from tokenspeed.runtime.configs.glm53_flash_config import Glm53FlashTextConfig
+from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.layers.attention.backends.cache_metadata import (
     CacheBatchMetadata,
 )
@@ -36,6 +37,7 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
     LINEAR_ATTENTION,
     split_recurrent_state_groups,
 )
+from tokenspeed.runtime.models.glm53_flash import Glm53FlashAttention
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -254,3 +256,21 @@ def test_glm53_flash_pool_binds_paged_cache_and_request_local_tail() -> None:
     expected_nope = cache_k_nope.to(torch.float8_e4m3fn).to(torch.bfloat16)
     assert torch.equal(actual_nope, expected_nope)
     assert actual_rope.numel() == 0
+
+    # Prefill rows select through the index KPool, so the DSA index top-k
+    # warmup the executor runs on the first indexer layer leaves this pool alone.
+    with torch.device("meta"):
+        attention = Glm53FlashAttention(
+            text_config,
+            Mapping(rank=0, world_size=1),
+            layer_id=dsa_layer,
+            quant_config=None,
+            prefix=f"model.layers.{dsa_layer}.self_attn",
+        )
+    assert attention.indexer is not None
+    before = pool.get_index_k_buffer(dsa_layer).clone()
+    attention.warmup_prefill_index_topk(
+        pool, activation_dtype=torch.bfloat16, placement=None
+    )
+    torch.cuda.synchronize()
+    assert torch.equal(pool.get_index_k_buffer(dsa_layer), before)

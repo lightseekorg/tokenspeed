@@ -277,7 +277,8 @@ def _compact_owned_slots(
         raw = tl.load(Slots + row * SSTRIDE + col, mask=live, other=-1).to(tl.int64)
         safe = tl.maximum(raw, 0)
         local, owner = virtual_block_to_local(safe // ROWS, DEGREE, RANK)
-        valid = live & owner & (raw >= ROWS) & (raw < VIRTUAL_COUNT * ROWS)
+        # Compare blocks: VIRTUAL_COUNT * ROWS would wrap in int32.
+        valid = live & owner & (raw >= ROWS) & (safe // ROWS < VIRTUAL_COUNT)
         dest = count + tl.cumsum(valid.to(tl.int32), axis=0) - 1
         tl.store(
             Out + row * OSTRIDE + dest,

@@ -106,6 +106,7 @@ from tokenspeed.runtime.layers.attention.dcp.placement import (
 )
 from tokenspeed.runtime.layers.attention.dsa.utils import DsaPrefillTopK
 from tokenspeed.runtime.layers.attention.dsa_recovery import observe_prefill_requests
+from tokenspeed.runtime.layers.attention.kv_cache.dsa import DSATokenToKVPool
 from tokenspeed.runtime.layers.attention.page_table import (
     build_prefill_kv_workspace_slots,
 )
@@ -1384,10 +1385,8 @@ class GlmDsaSparseAttentionMixin:
 
     def warmup_prefill_index_topk(
         self,
-        index_k_cache: torch.Tensor,
+        pool: DSATokenToKVPool,
         *,
-        page_size: int,
-        index_k_format: str,
         activation_dtype: torch.dtype,
         placement: CachePlacement | None,
     ) -> None:
@@ -1404,6 +1403,9 @@ class GlmDsaSparseAttentionMixin:
         at an owned width and its candidates merged as ``placement``'s group
         would merge them, without the exchange.
         """
+        index_k_cache = pool.get_index_k_buffer(self.attn_mqa.layer_id)
+        page_size = pool.index_k_page_size
+        index_k_format = pool.index_k_format
         heads = self.indexer.index_n_heads
         head_dim = self.indexer.index_head_dim
         keys = self.index_topk + 1
@@ -1488,7 +1490,7 @@ class GlmDsaSparseAttentionMixin:
         candidate_lens_cpu: torch.Tensor,
         index_k_cache: torch.Tensor,
         page_size: int,
-        max_logits_bytes: int,
+        max_logits_bytes: int | None,
         topk: int,
         index_k_format: str | None,
         out: torch.Tensor | None,

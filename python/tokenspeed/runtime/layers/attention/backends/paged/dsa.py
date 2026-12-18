@@ -685,14 +685,14 @@ class DSABackend(PagedAttentionBackend):
     def warmup_prefill_kernels(self) -> None:
         """Compile what an extend over a cached prefix first runs here.
 
-        The dense leaf plans this backend's cached-prefix chunks, so its
-        prefill warmup runs too. Under KVP the sparse prefill's local steps
-        follow: the owned-slot compaction of a top-k row and, for a padded
-        trtllm-gen query, the gathered heads' token-major layout, each on
-        scratch rows; the gather itself is a collective and does not run.
+        The dense leaf, a child backend, plans this backend's cached-prefix
+        chunks, so the composed warmup covers it. Under KVP the sparse
+        prefill's local steps follow: the owned-slot compaction of a top-k row
+        and, for a padded trtllm-gen query, the gathered heads' token-major
+        layout, each on scratch rows; the gather itself is a collective and
+        does not run.
         """
         super().warmup_prefill_kernels()
-        self._dense_backend.warmup_prefill_kernels()
         placement = self.cache_placement(None)
         if placement is None or not self._uses_builtin_attention:
             return

@@ -1696,11 +1696,8 @@ class ModelExecutor:
         )
         if layer is None:
             return
-        pool = self.token_to_kv_pool
         layer.warmup_prefill_index_topk(
-            pool.get_index_k_buffer(layer.attn_mqa.layer_id),
-            page_size=pool.index_k_page_size,
-            index_k_format=pool.index_k_format,
+            self.token_to_kv_pool,
             activation_dtype=self.model_runner.model_config.dtype,
             placement=self.attn_backend.cache_placement(layer.attn_mqa),
         )

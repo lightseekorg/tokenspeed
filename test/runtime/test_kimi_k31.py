@@ -829,9 +829,7 @@ def test_prefill_index_topk_warmup_covers_a_long_prefill() -> None:
         warmed_plans, _, warmed_scoring = plans(monkeypatch)
         with kernel_warmup(enabled=True):
             attention.warmup_prefill_index_topk(
-                plane,
-                page_size=pool.index_k_page_size,
-                index_k_format=pool.index_k_format,
+                pool,
                 activation_dtype=torch.bfloat16,
                 placement=CachePlacement(1, slots // page + 2, (0, 1), 0),
             )
