@@ -188,8 +188,8 @@ class DFlash2(DFlash):
     @override
     def wire_target(self, target_model) -> None:
         super().wire_target(target_model)
-        # The target's LM-head layout, so a vocab-sharded head under attention
-        # DP (--lm-head-tp-size) transposes its logits back the same way.
+        # The target's LM-head layout, so a head sharded within one attention
+        # TP group under attention DP gathers its vocabulary the same way.
         self.candidate_logits_processor = LogitsProcessor(
             self.model.config,
             skip_all_gather=self.logits_processor.skip_all_gather,
@@ -204,6 +204,10 @@ class DFlash2(DFlash):
             self.final_logit_softcapping if self.final_logit_softcapping > 0 else None
         )
         processor = self.candidate_logits_processor
+        if processor.dp_lm_head_tp:
+            # Binding the proposal sampler requests full logits. Keep the
+            # target's fused argmax enabled when only its weights are shared.
+            self.logits_processor = processor
         self.candidate_topk = VocabParallelTopK(
             self.lm_head,
             tp_size=processor.tp_size,
