@@ -53,10 +53,6 @@ from tokenspeed_kernel.ops.moe._triton.relu2 import (
     _route_projection,
     _weighted_route_combine,
 )
-from tokenspeed_kernel.ops.moe.flashinfer_cutedsl import (
-    _w4a8_clamped_relu2_tactic,
-    _w4a8_use_fused_finalize,
-)
 from tokenspeed_kernel.platform import ArchVersion, Platform
 from tokenspeed_kernel.registry import KernelRegistry
 from utils import assert_no_cute_compile, assert_no_triton_compile
@@ -517,6 +513,13 @@ def test_mixed_tp2_ep2_sum_matches_unsharded(solution: str) -> None:
 
 def test_token_counts_across_1024_boundary_determinism_and_no_recompile() -> None:
     """Exercise tile buckets, the 1024 SM103 finalize boundary, and JIT reuse."""
+    # NVIDIA-only helpers: imported here so other platforms can collect this
+    # module and skip it.
+    from tokenspeed_kernel.ops.moe.flashinfer_cutedsl import (
+        _w4a8_clamped_relu2_tactic,
+        _w4a8_use_fused_finalize,
+    )
+
     # Nano-like hidden/expert ratio scaled down in expert count so all buckets hit quickly.
     num_experts, hidden, intermediate, top_k = 64, 768, 512, 10
     raw = _make_non_gated_mxfp4_weights(num_experts, hidden, intermediate, seed=505)
