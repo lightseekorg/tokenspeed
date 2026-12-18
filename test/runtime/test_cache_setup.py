@@ -533,6 +533,8 @@ def _tiny_linear_attn():
         conv_kernel_size=2,
         layer_ids=(0,),
         tp_size=1,
+        num_householder=1,
+        decay_lower_bound=None,
     )
 
 
@@ -695,7 +697,7 @@ def _qwen_replay_verify_setup(
     )
     monkeypatch.setattr(
         "tokenspeed_kernel.ops.attention.gdn.gdn_replay_commit_supported",
-        lambda dtype: replay_supported,
+        lambda dtype, *, num_householder, decay_lower_bound: replay_supported,
     )
     model_config = SimpleNamespace(
         hf_config=SimpleNamespace(text_config=SimpleNamespace()),
@@ -977,6 +979,8 @@ def _wide_draft_ple_recipe(*, pp_size: int, device: str) -> CacheRecipe:
             conv_kernel_size=4,
             layer_ids=(0, 1),
             tp_size=1,
+            num_householder=1,
+            decay_lower_bound=None,
         ),
         num_kv_heads=1,
         head_dim=32,
@@ -1112,6 +1116,8 @@ def test_qwen4_exp_ple_shares_planes_unless_a_pipeline_stage_grows(
             conv_kernel_size=4,
             layer_ids=(0,),
             tp_size=1,
+            num_householder=1,
+            decay_lower_bound=None,
         ),
         num_kv_heads=2,
         head_dim=256,
@@ -1194,6 +1200,8 @@ def test_qwen4_exp_served_shape_ple_state_costs_no_parents(
                     if layer_type == LINEAR_ATTENTION
                 ),
                 tp_size=1,
+                num_householder=1,
+                decay_lower_bound=None,
             ),
             num_kv_heads=2,
             head_dim=256,
@@ -1834,6 +1842,8 @@ def _qwen_gdn_setup(
                     if label == LINEAR_ATTENTION
                 ),
                 tp_size=1,
+                num_householder=1,
+                decay_lower_bound=None,
             ),
         )
     attn_config = AttnConfig(

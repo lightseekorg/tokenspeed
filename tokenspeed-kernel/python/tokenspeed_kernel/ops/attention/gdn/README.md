@@ -21,13 +21,39 @@ also feeds a separate register-side beta multiplication. Applying beta after
 the FP32 accumulation also avoids rounding beta-scaled K back to its storage
 dtype before the dot product.
 
+## Gated DeltaProduct (GDP)
+
+Every runtime-facing GDN op (`gdn_chunk_prefill`, `gdn_decode_step`,
+`gdn_decode_mtp`, `gdn_chain_verify`, `gdn_replay_commit`, and their support
+queries) takes explicit keyword-only `num_householder` and `decay_lower_bound`
+parameters with no defaults (GDN callers pass `1` and `None`).
+
+Per real token `t`, GDP applies one log-decay
+`g_t = max(-exp(A_log) * softplus(a_t + dt_bias), decay_lower_bound)` in FP32
+(`S *= exp(g_t)`), then `n = num_householder` rank-1 delta updates with
+head-major `k [..., H, n, K]`, `v [..., HV, n, V]`, and `b [..., HV, n]`
+(L2-normalized `k`, FP32 `sigmoid(b)`), followed by one L2-normalized query
+readout `o_t = scale * S q_t`.
+
+- **Triton decode / MTP / replay commit**: decay once, apply all `n` updates
+  with the state tile in registers, then read out once per real token.
+- **Triton prefill**: keeps 64-sub-step chunks (`n = 3` maps 64 real tokens to
+  3 chunks so 64/128-token checkpoints stay aligned on chunk boundaries),
+  expands per-token decays inside `chunk_local_cumsum`, and uses
+  `chunk_fwd_kernel_o_gdp` so `chunk_o` reads only real-token `q` rows and
+  writes only real-token `o` rows. Global offset products across `_triton/*`
+  advance base pointers in int64 before adding tile offsets.
+
 ## CuTe DSL WY verification
 
 `gdn_decode_mtp` selects the output-only TF32 MMA kernel for ReplaySSM through
-the normal registry. It accepts BF16/FP16 Q/K/V with K=V=128, grouped value
-heads, BF16/FP16/FP32 K-last initial states, and 1–16 tokens. Chains and trees
-share the same WY computation; the facade's tree workspace contract
-restricts its output-only trees to 8–16 nodes.
+the normal registry. It accepts BF16/FP16 Q/K/V with `K=128`, `V in {64, 128}`,
+`num_householder in {1, 3}`, an optional runtime `decay_lower_bound`, grouped
+value heads, BF16/FP16/FP32 K-last initial states, and 1–16 tokens. For
+`num_householder > 1`, warps back-propagate each output query through the `n`
+sub-steps of every ancestor token before multiplying `H0` and `V` via TF32 MMA.
+Chains and trees share the same WY computation; the facade's tree workspace
+contract restricts its output-only trees to 8–16 nodes.
 
 The registration constrains platform, dtype, head dimensions, token count and
 output-only execution; its specialized priority wins over general recurrence
