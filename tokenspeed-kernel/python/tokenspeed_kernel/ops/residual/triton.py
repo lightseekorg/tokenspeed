@@ -29,6 +29,7 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel.ops.activation.deferred_moe import DeferredMoEOutput
 from tokenspeed_kernel.ops.activation.triton import (
     moe_finalize_gate_add_columns,
     moe_finalize_num_warps,
@@ -2204,12 +2205,7 @@ register_triton_warmup(
     priority=Priority.PERFORMANT,
 )
 def triton_hyperconnection_finalize_combine_norm(
-    route_outputs: torch.Tensor,
-    route_rows: torch.Tensor | None,
-    route_weights: torch.Tensor,
-    moe_input: torch.Tensor,
-    shared_gate_weight: torch.Tensor,
-    shared_output: torch.Tensor,
+    moe_output: DeferredMoEOutput,
     residual: torch.Tensor,
     inject_logits: torch.Tensor,
     norm_weight: torch.Tensor,
@@ -2224,17 +2220,8 @@ def triton_hyperconnection_finalize_combine_norm(
     ``moe_finalize_gate_add`` followed by ``gated_residual_combine_norm``.
 
     Args:
-        route_outputs: BF16 ``[routes, >= hidden_size]`` per-route expert
-            outputs from a ``do_finalize=False`` MoE call.
-        route_rows: INT32 ``[tokens * top_k]`` map from ``token * top_k +
-            slot`` to a ``route_outputs`` row (-1: none). With None, the
-            routes are in token order: row ``token * top_k + slot`` holds
-            that route, and every row is defined.
-        route_weights: FP32 or BF16 ``[tokens, top_k]`` route weights.
-        moe_input: BF16 ``[tokens, hidden_size]`` MoE input, the shared-expert
-            gate's input.
-        shared_gate_weight: BF16 ``[hidden_size]`` shared-expert gate weight.
-        shared_output: BF16 ``[tokens, hidden_size]`` shared-expert output.
+        moe_output: The deferred MoE block output, ``hidden_size`` wide.
+            ``DeferredMoEOutput`` gives the shape and dtype of each operand.
         residual: BF16 ``[tokens, hc_count * hidden_size]`` residual streams.
         inject_logits: BF16 ``[tokens, hc_count]`` injection logits. The
             multiplier is ``2 * sigmoid(logit)``.
@@ -2249,7 +2236,10 @@ def triton_hyperconnection_finalize_combine_norm(
         ``(combined, normalized)``: the updated residual streams, and their
         per-branch normalization. Both are BF16 and shaped like ``residual``.
     """
-    rows = moe_input.shape[0]
+    route_outputs = moe_output.route_outputs
+    route_rows = moe_output.route_rows
+    route_weights = moe_output.route_weights
+    rows = moe_output.moe_input.shape[0]
     combined = torch.empty_like(residual)
     normalized = torch.empty_like(residual)
     block = triton.next_power_of_2(hidden_size)
@@ -2261,9 +2251,9 @@ def triton_hyperconnection_finalize_combine_norm(
         # The token-order kernel reads no row map; any tensor fills it.
         route_rows if route_rows is not None else route_weights,
         route_weights,
-        moe_input,
-        shared_gate_weight,
-        shared_output,
+        moe_output.moe_input,
+        moe_output.shared_gate_weight,
+        moe_output.shared_output,
         residual,
         inject_logits,
         norm_weight,
