@@ -12,7 +12,8 @@ Every recipe assumes a TokenSpeed installation from
 [Getting started](../guides/getting-started.md), access to the checkpoints
 that its command names, and `curl` for the verification request.
 
-- Hardware without a command for the selected model is unavailable.
+- The builder offers only the hardware that has a command for the selected
+  model.
 - Run the **Prepare**, **Launch**, and **Verify** blocks in that order.
   Replace each highlighted `<placeholder>`. To serve a local checkpoint,
   replace the checkpoint ID with its directory.

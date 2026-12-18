@@ -7,7 +7,7 @@
 /**
  * Hardware the builder offers, in display order. A model lists a platform
  * only when one of its configurations has a command for it; the builder
- * shows the others as unavailable.
+ * leaves out the others.
  */
 export const platforms = [
   { id: "gb200", label: "GB200", vendor: "NVIDIA", covers: "GB200 and B200 (SM100)" },
