@@ -1624,7 +1624,11 @@ def launch_gluon_kda_paged_prefill_gfx950(
         CONV_WIDTH=1 if conv is None else conv.weight.shape[1],
         num_warps=_PREPARE_WARPS,
         # Hoisting the conv's loads, max-ilp would need over 256 VGPRs.
-        llvm_fn_attrs="" if conv is not None else "amdgpu-sched-strategy=max-ilp",
+        # Without the conv, max-ilp also exceeds them, halving occupancy;
+        # iterative-ilp stays within them.
+        llvm_fn_attrs=(
+            "" if conv is not None else "amdgpu-sched-strategy=iterative-ilp"
+        ),
     )
     output = torch.empty(v.shape, device=v.device, dtype=v.dtype)
     final_state = torch.empty_like(initial_state)

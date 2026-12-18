@@ -40,6 +40,13 @@ aligned block reads through the serving Disk executor for offline cost fitting.
 
 ## Wire conformance
 
+`EngineClient::generate_observed` reports the serialization time, socket send
+time and total Add frame bytes for each attempted send. The byte count excludes
+the ROUTER identity, protocol headers and image data passed in shared memory.
+Only `AddOutcome::Sent` confirms that the socket accepted all frames. See
+[local image payloads](../docs/design/event-loop.md#local-image-payloads)
+for receiver ownership and cancellation.
+
 PD/EPD control sockets use the project-owned
 [`net/zmtp.rs`](crates/ts-pd/src/net/zmtp.rs) transport: ZMTP 3.0 NULL over TCP
 with PUSH/PULL multipart framing, compatible with ZeroMQ peers. It validates
@@ -209,7 +216,7 @@ Engine wheels are released in three ways:
   fails the run unless `replace_nightly` replaces its wheels and refreshes
   their index hashes.
 * With a stable release. The **Biweekly release**
-  ([biweekly releases](../docs/guides/weekly-release.md)) bumps the engine's
+  ([biweekly releases](../docs/operations/weekly-release.md)) bumps the engine's
   base version through a version PR and publishes the engine wheels from
   `release/engine-<version>` to `lightseekorg/whl` and PyPI. TokenSpeed then
   pins `tokenspeed-engine==<version>`. A stable TokenSpeed release builds no

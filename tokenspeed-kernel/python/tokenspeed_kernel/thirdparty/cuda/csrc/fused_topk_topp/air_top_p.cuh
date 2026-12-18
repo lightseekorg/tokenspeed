@@ -24,11 +24,9 @@
 // FlashInfer team, 2026), which in turn ports TensorRT-LLM's AIR Top-P kernel.
 //
 // Adaptations for the fused top-k + top-p kernel here:
-//   * Per-row skip — when counter->len is initialized to 0 (set by our fused
-//     init kernel for rows whose top_k <= MAX_K), every radix pass exits
-//     immediately. Output threshold is then unused by the apply kernel.
-//   * Threshold is left in counter->kthValueBits (no built-in apply kernel).
-//   * Counter holds per-row total_sum so the apply kernel can renormalize.
+//   * The fused initializer sets len to zero for Top-K and uncut rows.
+//   * The radix passes leave the cutoff in kthValueBits. Normalization
+//     separately sums the retained probabilities in their original order.
 
 #ifndef AIR_TOP_P_CUH_
 #define AIR_TOP_P_CUH_
@@ -72,7 +70,9 @@ struct alignas(128) Counter {
     AccT sum;          // remaining sum budget at current refinement level
     IdxT len;          // candidates count in current refinement level
     float p;           // top_p threshold; 0 means "skip this row"
-    AccT totalSum;     // total sum of the row (after pass 0)
+    uint32_t* activeGroups;  // one bit per warp of float4 values, in the second scratch buffer
+    float threshold;
+    float inv;
     IdxT previousLen;
     typename cub::Traits<T>::UnsignedBits kthValueBits;
     alignas(128) IdxT filterCnt;
@@ -127,24 +127,6 @@ __host__ __device__ IdxT calcBufLen(IdxT len) {
     IdxT bufLen = len / (ratio * 8);
     bufLen = alignTo(bufLen, 256);
     return bufLen;
-}
-
-template <typename T>
-__host__ __device__ void setBufPointers(T const* in, T* buf1, T* buf2, int pass, T const*& inBuf,
-                                        T*& outBuf) {
-    if (pass == 0) {
-        inBuf = in;
-        outBuf = nullptr;
-    } else if (pass == 1) {
-        inBuf = in;
-        outBuf = buf1;
-    } else if (pass % 2 == 0) {
-        inBuf = buf1;
-        outBuf = buf2;
-    } else {
-        inBuf = buf2;
-        outBuf = buf1;
-    }
 }
 
 __device__ inline uint32_t calcMantissa(float value) {
@@ -204,9 +186,14 @@ struct SharedMantissaSum {
     __device__ uint64_t sum() const { return (uint64_t{high} << 32) | low; }
 };
 
+// A warp covers 128 probabilities. Only complete words of 32 aligned groups
+// participate, so all lanes reach the vote and no partial word needs padding.
+constexpr int VECTORS_PER_WORD = 32 * 32;
+constexpr int VALUES_PER_WORD = 4 * VECTORS_PER_WORD;
+
 template <typename T, typename Func>
 __device__ void vectorizedProcess(size_t threadRank, size_t numThreads, T const* in, IdxT len,
-                                  Func f) {
+                                  Func f, const uint32_t* active, volatile uint32_t* levels) {
     if constexpr (sizeof(T) >= sizeof(WideT)) {
         for (IdxT i = threadRank; i < len; i += numThreads) f(in[i], i);
     } else {
@@ -220,8 +207,20 @@ __device__ void vectorizedProcess(size_t threadRank, size_t numThreads, T const*
         if (skipCnt > len) skipCnt = len;
         WideT const* inCast = reinterpret_cast<WideT const*>(in + skipCnt);
         IdxT const lenCast = (len - skipCnt) / itemsPerScalar;
+        const int indexed = skipCnt == 0 ? len / VALUES_PER_WORD * VECTORS_PER_WORD : 0;
         for (IdxT i = threadRank; i < lenCast; i += numThreads) {
+            if (active && i < indexed &&
+                !(active[i / VECTORS_PER_WORD] & (1u << ((i / 32) % 32)))) continue;
             wide.scalar = inCast[i];
+            if (levels && i < indexed) {
+                // The leading bits of nonnegative FP32 probabilities encode
+                // the entire monotone threshold ladder in one integer.
+                const float4 v = wide.scalar;
+                const unsigned peak = max(max(__float_as_uint(v.x), __float_as_uint(v.y)),
+                                          max(__float_as_uint(v.z), __float_as_uint(v.w)));
+                const unsigned group = __reduce_max_sync(0xffffffff, peak);
+                if (threadIdx.x % 32 == 0) levels[i / 32] = group >> calcStartBit<T>(0);
+            }
             IdxT const real_i = skipCnt + i * itemsPerScalar;
 #pragma unroll
             for (int j = 0; j < itemsPerScalar; ++j) f(wide.array[j], real_i + j);
@@ -234,13 +233,14 @@ __device__ void vectorizedProcess(size_t threadRank, size_t numThreads, T const*
     }
 }
 
-template <typename T, typename HisT_>
+template <typename T, typename HisT_, int Buckets>
 __device__ __forceinline__ void filterAndHistogram(T const* inBuf, T* outBuf, int previousLen,
                                                    Counter<T>* counter, HisT_* histogram,
                                                    IdxT* countHistogram,
                                                    SharedMantissaSum* histogramSmem,
-                                                   IdxT* countHistogramSmem, int pass) {
-    for (IdxT i = threadIdx.x; i < NUM_BUCKETS; i += blockDim.x) {
+                                                   IdxT* countHistogramSmem, int pass,
+                                                   volatile uint32_t* levels) {
+    for (IdxT i = threadIdx.x; i < Buckets; i += blockDim.x) {
         histogramSmem[i] = {};
         countHistogramSmem[i] = 0;
     }
@@ -254,7 +254,8 @@ __device__ __forceinline__ void filterAndHistogram(T const* inBuf, T* outBuf, in
             atomicAdd(countHistogramSmem + bucket, static_cast<IdxT>(1));
         };
         vectorizedProcess<T>(static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x,
-                             static_cast<size_t>(blockDim.x) * gridDim.x, inBuf, previousLen, f);
+                             static_cast<size_t>(blockDim.x) * gridDim.x, inBuf, previousLen,
+                             f, nullptr, levels);
     } else {
         IdxT* pFilterCnt = &counter->filterCnt;
         auto const kthValueBits = counter->kthValueBits;
@@ -274,10 +275,11 @@ __device__ __forceinline__ void filterAndHistogram(T const* inBuf, T* outBuf, in
             }
         };
         vectorizedProcess<T>(static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x,
-                             static_cast<size_t>(blockDim.x) * gridDim.x, inBuf, previousLen, f);
+                             static_cast<size_t>(blockDim.x) * gridDim.x, inBuf, previousLen,
+                             f, pass == 1 ? counter->activeGroups : nullptr, nullptr);
     }
     __syncthreads();
-    for (int i = threadIdx.x; i < NUM_BUCKETS; i += blockDim.x) {
+    for (int i = threadIdx.x; i < Buckets; i += blockDim.x) {
         const uint64_t sum = histogramSmem[i].sum();
         if (sum != 0) {
             atomicAdd(reinterpret_cast<unsigned long long*>(histogram + i), sum);
@@ -286,9 +288,10 @@ __device__ __forceinline__ void filterAndHistogram(T const* inBuf, T* outBuf, in
     }
 }
 
-template <typename T>
-__global__ void AirTopPRadixKernel(Counter<T>* counters, HisT<T>* histograms,
-                                   IdxT* countHistograms, int const pass, T* buf1, T* buf2) {
+// Keep four 512-thread blocks resident on a 64-warp SM.
+template <typename T, int pass>
+__launch_bounds__(BLOCK_SIZE, 4) __global__ void AirTopPRadixKernel(
+    Counter<T>* counters, HisT<T>* histograms, IdxT* countHistograms, T* buf1, T* buf2) {
     // No-op unless launched with PDL; then the input and the preceding
     // kernel's counters, histograms and survivor buffers must be visible first.
     cudaGridDependencySynchronize();
@@ -308,25 +311,32 @@ __global__ void AirTopPRadixKernel(Counter<T>* counters, HisT<T>* histograms,
     }
     if (currentLen == 0) return;
     IdxT const bufLen = calcBufLen<T>(counter->oriLen);
-    T const* inBuf = nullptr;
-    T* outBuf = nullptr;
-    setBufPointers(counter->in, buf1 + bufLen * batchId, buf2 + bufLen * batchId, pass, inBuf,
-                   outBuf);
-    if (pass == 0 || pass == 1 || previousLen > bufLen) {
-        inBuf = counter->in;
-        previousLen = counter->oriLen;
-    }
-    if (pass == 0 || currentLen > bufLen) {
-        outBuf = nullptr;
-    }
+    // Only pass 1 can feed a subsequent pass from compact scratch. Pass 2
+    // has no consumer, so its former output buffer can hold the group mask.
+    // For float, calcBufLen is at least floor(oriLen / 32) words per row.
+    static_assert(sizeof(T) == sizeof(uint32_t) && NUM_PASSES<T> == 3);
+    const size_t offset = size_t(bufLen) * batchId;
+    auto* active = reinterpret_cast<uint32_t*>(buf2 + offset);
+    // 1 bitmap word + 32 group levels per 4096 probabilities fit in the
+    // 128 scratch words guaranteed for every complete chunk.
+    volatile uint32_t* levels = active + counter->oriLen / VALUES_PER_WORD;
+    if (pass == 0 && blockIdx.x == 0 && !threadIdx.x) counter->activeGroups = active;
+    const bool compact = pass == 2 && previousLen <= bufLen;
+    T const* inBuf = compact ? buf1 + offset : counter->in;
+    if (!compact) previousLen = counter->oriLen;
+    T* outBuf = pass == 1 && currentLen <= bufLen ? buf1 + offset : nullptr;
     auto histogram = histograms + batchId * NUM_BUCKETS;
     auto countHistogram = countHistograms + batchId * NUM_BUCKETS;
-    __shared__ SharedMantissaSum histogramSmem[NUM_BUCKETS];
-    __shared__ IdxT countHistogramSmem[NUM_BUCKETS];
-    filterAndHistogram<T, HisT_>(inBuf, outBuf, previousLen, counter, histogram, countHistogram,
-                                 histogramSmem, countHistogramSmem, pass);
-    __syncthreads();
+    // The last digit is only 10 bits; no other bucket can be populated.
+    constexpr int buckets = calcMask<T>(pass) + 1;
+    __shared__ SharedMantissaSum histogramSmem[buckets];
+    __shared__ IdxT countHistogramSmem[buckets];
+    filterAndHistogram<T, HisT_, buckets>(inBuf, outBuf, previousLen, counter, histogram,
+                                          countHistogram, histogramSmem, countHistogramSmem,
+                                          pass, levels);
+    // Publish each lane's writes before the leader announces completion.
     __threadfence();
+    __syncthreads();
     bool isLastBlock = false;
     if (threadIdx.x == 0) {
         uint32_t finished = atomicInc(&counter->finishedBlockCnt, gridDim.x - 1);
@@ -334,9 +344,12 @@ __global__ void AirTopPRadixKernel(Counter<T>* counters, HisT<T>* histograms,
     }
     if (__syncthreads_or(isLastBlock)) {
         AccT* histValueSmem = reinterpret_cast<AccT*>(histogramSmem);
-        for (int i = threadIdx.x; i < NUM_BUCKETS; i += blockDim.x) {
+        for (int i = threadIdx.x; i < buckets; i += blockDim.x) {
             uint64_t value = static_cast<uint64_t>(histogram[i]);
             IdxT count = countHistogram[i];
+            // Reuse the released CTA histogram for the serial boundary
+            // walk. All global counts are already loaded cooperatively.
+            countHistogramSmem[i] = count;
             if (count != 0) {
                 uint32_t sb = calcStartBit<T>(pass);
                 uint32_t bv = counter->kthValueBits;
@@ -349,27 +362,28 @@ __global__ void AirTopPRadixKernel(Counter<T>* counters, HisT<T>* histograms,
         }
         __syncthreads();
         constexpr int WARP_SIZE = 32;
-        constexpr int WARP_COUNT = NUM_BUCKETS / WARP_SIZE;
+        constexpr int WARP_COUNT = buckets / WARP_SIZE;
         namespace cg = cooperative_groups;
         cg::thread_block block = cg::this_thread_block();
         cg::thread_block_tile<32> warp = cg::tiled_partition<32>(block);
         AccT* histPtr = histValueSmem;
         __shared__ AccT warpSum[WARP_COUNT];
         __shared__ cuda::atomic<AccT, cuda::thread_scope_block> blockSum;
-        for (int i = threadIdx.x; i < NUM_BUCKETS; i += BLOCK_SIZE) {
+        for (int i = threadIdx.x; i < buckets; i += BLOCK_SIZE) {
             reduce_store_async(warp, warpSum + i / WARP_SIZE, histPtr[i], cg::plus<float>{});
         }
         __syncthreads();
-        if (threadIdx.x < WARP_SIZE) {
-            reduce_store_async(warp, blockSum, warpSum[threadIdx.x], cg::plus<float>{});
-            reduce_update_async(warp, blockSum, warpSum[threadIdx.x + WARP_SIZE],
-                                cg::plus<float>{});
+        if constexpr (pass == 0) {
+            if (threadIdx.x < WARP_SIZE) {
+                reduce_store_async(warp, blockSum, warpSum[threadIdx.x], cg::plus<float>{});
+                reduce_update_async(warp, blockSum, warpSum[threadIdx.x + WARP_SIZE],
+                                    cg::plus<float>{});
+            }
+            __syncthreads();
+            if (threadIdx.x == 0) {
+                currentSum = blockSum.load() * counter->p;
+            }
         }
-        __syncthreads();
-        if (pass == 0 && threadIdx.x == 0) {
-            counter->totalSum = blockSum.load();
-        }
-        if (pass == 0) currentSum = blockSum.load() * counter->p;
         if (threadIdx.x == 0) {
             AccT prev = 0;
             int targetStep = 0;
@@ -381,19 +395,30 @@ __global__ void AirTopPRadixKernel(Counter<T>* counters, HisT<T>* histograms,
                 }
             }
             int targetIdx = 0;
-            for (int i = targetStep * WARP_SIZE; i < NUM_BUCKETS; i++) {
-                if (countHistogram[i]) {
+            for (int i = targetStep * WARP_SIZE; i < buckets; i++) {
+                if (countHistogramSmem[i]) {
                     targetIdx = i;
                     if ((prev + histPtr[i]) >= currentSum) break;
                     prev += histPtr[i];
                 }
             }
             counter->sum = currentSum - prev;
-            counter->len = countHistogram[targetIdx];
+            counter->len = countHistogramSmem[targetIdx];
             typename cub::Traits<T>::UnsignedBits bucket = targetIdx;
             counter->kthValueBits |= bucket << calcStartBit<T>(pass);
         }
         __syncthreads();
+        // All pass-0 CTAs have published their levels. The last CTA picks
+        // the tightest safe rung and packs 32 decisions into each word.
+        if (pass == 0 && !(reinterpret_cast<uintptr_t>(counter->in) & 15u)) {
+            const unsigned floor = __float_as_uint(twiddleOut<T>(counter->kthValueBits, false))
+                                   >> calcStartBit<T>(0);
+            const int groups = counter->oriLen / VALUES_PER_WORD * 32;
+            for (int i = threadIdx.x; i < groups; i += blockDim.x) {
+                const unsigned bits = __ballot_sync(0xffffffff, levels[i] >= floor);
+                if (threadIdx.x % 32 == 0) active[i / 32] = bits;
+            }
+        }
         if (pass != NUM_PASSES<T> - 1) {
             for (int i = threadIdx.x; i < NUM_BUCKETS; i += blockDim.x) {
                 histogram[i] = 0;
@@ -428,7 +453,6 @@ __global__ void AirTopPInitKernel(Counter<T>* counters, int len, T const* in,
         counter->len = active ? len : 0;
         counter->previousLen = len;
         counter->p = active ? p : 0.0f;
-        counter->totalSum = 0.0f;
         counter->sum = 0;
         counter->kthValueBits = 0;
         counter->finishedBlockCnt = 0;
@@ -446,7 +470,7 @@ template <typename T>
 uint32_t CalcAirTopPBlockNum(int batchSize, int len, int smCnt) {
     constexpr int VECTORIZED_READ_SIZE = 16;
     int activeBlocks;
-    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&activeBlocks, AirTopPRadixKernel<T>, BLOCK_SIZE,
+    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&activeBlocks, AirTopPRadixKernel<T, 0>, BLOCK_SIZE,
                                                   0);
     activeBlocks *= smCnt;
     IdxT bestNumBlocks = 0;
@@ -533,12 +557,17 @@ void launchRadixOnly(Counter<T>* counters, HisT<T>* histograms, IdxT* countHisto
     cudaGetDevice(&dev);
     cudaDeviceGetAttribute(&smCnt, cudaDevAttrMultiProcessorCount, dev);
     uint32_t blockNum = CalcAirTopPBlockNum<T>(batchSize, vocabSize, smCnt);
-    dim3 grid(blockNum, batchSize);
-    constexpr int numPasses = NUM_PASSES<T>;
-    for (int pass = 0; pass < numPasses; ++pass) {
-        launch(AirTopPRadixKernel<T>, grid, dim3(BLOCK_SIZE), 0, counters, histograms,
-               countHistograms, pass, buf1, buf2);
-    }
+    const unsigned tiles = (vocabSize - 1) / (4 * BLOCK_SIZE) + 1;
+    // Allow extra CTAs in the second full scan: boundary hits can be very
+    // uneven. Split each row at least twice when there are enough tiles.
+    const unsigned target = std::max(2, ceilDiv(8 * smCnt, batchSize));
+    const unsigned refine = std::max(blockNum, std::min(tiles, target));
+    launch(AirTopPRadixKernel<T, 0>, dim3(blockNum, batchSize), dim3(BLOCK_SIZE), 0,
+           counters, histograms, countHistograms, buf1, buf2);
+    launch(AirTopPRadixKernel<T, 1>, dim3(refine, batchSize), dim3(BLOCK_SIZE), 0,
+           counters, histograms, countHistograms, buf1, buf2);
+    launch(AirTopPRadixKernel<T, 2>, dim3(blockNum, batchSize), dim3(BLOCK_SIZE), 0,
+           counters, histograms, countHistograms, buf1, buf2);
 }
 
 template <typename T>
@@ -578,16 +607,8 @@ void launch(T const* probs, float const* topPArr, int32_t const* topKArr, int32_
     launch(AirTopPInitKernel<T>, dim3(batchSize), dim3(256), 0, counters, vocabSize, probs,
            topPArr, topKArr, maxTopK, histograms, countHistograms);
 
-    int dev = 0, smCnt = 0;
-    cudaGetDevice(&dev);
-    cudaDeviceGetAttribute(&smCnt, cudaDevAttrMultiProcessorCount, dev);
-    uint32_t blockNum = CalcAirTopPBlockNum<T>(batchSize, vocabSize, smCnt);
-    dim3 grid(blockNum, batchSize);
-    constexpr int numPasses = NUM_PASSES<T>;
-    for (int pass = 0; pass < numPasses; ++pass) {
-        launch(AirTopPRadixKernel<T>, grid, dim3(BLOCK_SIZE), 0, counters, histograms,
-               countHistograms, pass, buf1, buf2);
-    }
+    launchRadixOnly(counters, histograms, countHistograms, buf1, buf2, batchSize,
+                    vocabSize, stream, enablePDL);
 }
 
 }  // namespace air_top_p

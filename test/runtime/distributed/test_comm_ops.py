@@ -1034,6 +1034,92 @@ def _test_token_ops(rank, world_size, device, group, ref_group):
     assert gathered.shape[0] == total_tokens
 
 
+def _test_decode_rsag(rank, world_size, device, group, ref_group):
+    from tokenspeed_kernel.workspace import register_workspace_region
+
+    from tokenspeed.runtime.distributed.comm_backend.auto import AutoBackend
+    from tokenspeed.runtime.distributed.comm_ops import (
+        acquire_token_reduce_scatter_input,
+        token_all_gather,
+        token_reduce_scatter,
+    )
+    from tokenspeed.runtime.distributed.process_group_manager import (
+        process_group_manager,
+    )
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+    from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+        TorchMemorySaverAdapter,
+    )
+
+    backend = AutoBackend()
+    saver = TorchMemorySaverAdapter.create(enable=True, device=str(device))
+    register_workspace_region(partial(saver.named_region, "workspace"))
+    counts = [4, 3]
+    start, rows = sum(counts[:rank]), counts[rank]
+    with saver.named_region("runtime_states"):
+        prefix = torch.ones(sum(counts), 256, device=device, dtype=torch.bfloat16)
+        projected = torch.ones_like(prefix[:rows])
+    assert acquire_token_reduce_scatter_input(prefix, group, backend) is None
+    global_server_args_dict.update(
+        force_deterministic_rsag=False, max_num_seqs=2, chunked_prefill_size=8
+    )
+    # Hidden-dimension gather and token RS can first select RSAG while serving.
+    previous = torch.cuda.get_sync_debug_mode()
+    try:
+        torch.cuda.set_sync_debug_mode("error")
+        gathered = backend.all_gather(prefix, group, dim=-1)
+        token_reduce_scatter(prefix, group, counts, backend)
+    finally:
+        torch.cuda.set_sync_debug_mode(previous)
+    assert torch.equal(gathered, torch.cat([prefix] * world_size, dim=1))
+    # An ordinary RS stages its input in the same buffer the projection borrows.
+    rs_input = acquire_token_reduce_scatter_input(prefix, group, backend)
+    assert torch.equal(rs_input, prefix)
+    larger = prefix[:1].expand(9, -1)
+    assert acquire_token_reduce_scatter_input(larger, group, backend) is None
+
+    def run():
+        residual = prefix
+        for _ in range(4):
+            rs_input = acquire_token_reduce_scatter_input(residual, group, backend)
+            rs_input.fill_(rank + 1)
+            shared = token_reduce_scatter(rs_input, group, counts, backend)
+            residual = token_all_gather(
+                residual.narrow(0, start, rows),
+                group,
+                counts,
+                backend,
+                addends=(projected, shared),
+            )
+            residual.add_(1)  # The next AttnRes updates the gathered rows in place.
+        return residual
+
+    original = rs_input.data_ptr()
+    for cycle in range(3):
+        run()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            result = run()
+        prefix.fill_(cycle)
+        graph.replay()
+        # Each layer adds 1 projected, 1 + 2 reduced, and 1 residual update.
+        assert (result == cycle + 4 * 5).all()
+        graph.reset()
+        del graph, result
+        dist.barrier(group=process_group_manager.get_process_group("gloo", group))
+        saver.pause(tag="weights")
+        torch.cuda.empty_cache()
+        assert not any(
+            segment["device"] == rank and tuple(segment["segment_pool_id"]) == (0, 0)
+            for segment in torch.cuda.memory_snapshot()
+        )
+        saver.resume(tag="weights")
+        rs_input = acquire_token_reduce_scatter_input(prefix, group, backend)
+        assert rs_input.data_ptr() == original
+        assert (prefix == cycle).all()
+    register_workspace_region(None)
+
+
 def _test_fused_ops(rank, world_size, device, group, ref_group):
     from tokenspeed.runtime.distributed.comm_ops import (
         FusionOp,
@@ -1100,8 +1186,7 @@ class _RowGatherBackend:
         self.world = world
         self.payloads: list[torch.Tensor] = []
 
-    def token_all_gather(self, tensor, group, scattered_num_tokens, *, safe=True):
-        _ = safe
+    def token_all_gather(self, tensor, group, scattered_num_tokens):
         assert tensor.dtype == torch.bfloat16
         assert tensor.numel() % 8 == 0, "payload is not 16-byte aligned"
         self.payloads.append(tensor)
@@ -1333,6 +1418,13 @@ class TestCommOps:
     @pytest.mark.parametrize("world_size", WORLD_SIZES)
     def test_token_ops(self, world_size):
         _run(world_size, _test_token_ops)
+
+    def test_decode_rsag_replay_and_release(self):
+        if torch.cuda.device_count() < 2 or torch.version.hip is not None:
+            pytest.skip("requires NVIDIA multicast and CUDA memory saver")
+        memory_saver = pytest.importorskip("torch_memory_saver")
+        with memory_saver.configure_subprocess():
+            _run(2, _test_decode_rsag)
 
     @pytest.mark.parametrize("world_size", WORLD_SIZES)
     def test_fused_ops(self, world_size):

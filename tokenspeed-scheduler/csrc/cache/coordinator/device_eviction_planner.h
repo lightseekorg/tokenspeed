@@ -69,6 +69,8 @@ struct DeviceEvictionSelection {
     std::pmr::monotonic_buffer_resource scratch{scratch_buffer.data(), scratch_buffer.size()};
     // The pool as the tentative victims would leave it.
     CacheEvictionPlan eviction_plan;
+    // Borrowed until the caller applies these, before committing any victims.
+    std::vector<BoundaryTree::DevicePin> discovered_pins;
     // Every block a selected set holds: the set it joined (or last moved
     // into) and its position there. A later set may since have taken that
     // set's lists over in place, positions unchanged: taken_by leads there.
@@ -134,8 +136,8 @@ public:
             // current parent occupancy, even if all eligible slots line up.
             const std::int64_t parents_reclaimable =
                 removable / pool_.MinimumParentOccupancy(static_cast<std::uint32_t>(i));
-            parents_needed += excess > 0 ? excess / packing + (excess % packing != 0)
-                                         : -std::min((-excess) / packing, parents_reclaimable);
+            parents_needed +=
+                excess > 0 ? CeilDiv(excess, packing) : -std::min((-excess) / packing, parents_reclaimable);
         }
         const bool shared_short = parents_needed > pool_.NumEmptyLcmBlocks();
         if (shortfall != nullptr && (shared_short || l1_mapped_host_short)) {
@@ -383,7 +385,7 @@ protected:
         CacheEvictionPlan& trial = selection.eviction_plan;
         const auto& order = boundary_tree_.RankedDeviceSegments();
         auto next = order.begin();
-        const auto can_take = [&](const Node* root) {
+        const auto find_blocker = [&](const Node* root) -> const Node* {
             pending.clear();
             pending.push_back(root);
             for (std::size_t i = 0; i < pending.size(); ++i) {
@@ -391,36 +393,40 @@ protected:
                 for (const auto& member : node->DeviceMembers()) {
                     const bool pinned = !member.block->unique();
                     if (pinned || constraints.protected_locations.contains((*member.block)->Location())) {
-                        if (pinned) boundary_tree_.RememberDevicePin(node, member.block);
-                        visited[node] = Visit::kBlocked;
-                        return false;
+                        if (pinned && boundary_tree_.ReusesDevicePins()) {
+                            selection.discovered_pins.push_back({node, member.block});
+                        }
+                        return node;
                     }
                 }
                 for (const Node* child = node->first_child; child; child = child->next_sibling) {
                     if (!child->OnDevice()) continue;
                     if (const Visit* status = visited.Find(child)) {
-                        if (*status == Visit::kBlocked) return false;
+                        if (*status == Visit::kBlocked) return node;
                     } else if (const auto* pin = boundary_tree_.DeviceSubtreePin(child)) {
                         // A skipped ranked root has no visit in this admission.
                         // Restore the shared ancestor path without walking the subtree.
-                        boundary_tree_.RememberDevicePin(child, pin);
-                        visited[node] = Visit::kBlocked;
-                        return false;
+                        selection.discovered_pins.push_back({node, pin});
+                        return node;
                     } else {
                         pending.push_back(child);
                     }
                 }
             }
-            return true;
+            return nullptr;
         };
         const bool fit = trial.SelectUntilFits(demands, [&] {
             while (next != order.end()) {
-                const Node* root = next->second;
-                ++next;
-                if (boundary_tree_.IsDeviceSubtreePinned(root)) continue;
+                const auto& segment = (next++)->second;
+                if (segment.LivePin()) continue;
+                const Node* root = segment.node;
                 if (visited.contains(root)) continue;
-                if (!can_take(root)) {
-                    visited[root] = Visit::kBlocked;
+                if (const Node* blocker = find_blocker(root)) {
+                    // Even a request-local protected hit blocks every enclosing
+                    // Device segment. A later ancestor must not walk this path again.
+                    for (const Node* node = blocker; node && node->OnDevice(); node = node->parent) {
+                        if (!visited.TryEmplace(node, Visit::kBlocked).second) break;
+                    }
                     continue;
                 }
                 roots.push_back(root);
@@ -438,7 +444,10 @@ protected:
 
         std::vector<VictimSet> victims;
         for (const Node* root : roots) {
-            if (const auto* parent = visited.Find(root->parent); parent && *parent != Visit::kBlocked) continue;
+            if (root->parent != nullptr) {
+                const auto* parent = visited.Find(root->parent);
+                if (parent && *parent != Visit::kBlocked) continue;
+            }
             VictimSet& set = victims.emplace_back(selection.member_resource);
             // Reverse preorder with rightmost child first gives the same
             // postorder as walkSubtree, including branch order.

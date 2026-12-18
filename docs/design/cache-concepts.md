@@ -338,9 +338,11 @@ On NVIDIA, a positive registration chunk size applies to both Host L2 and
 the retraction snapshot page pool. Each pool has a separate contiguous,
 OS-page-aligned mapping. The pinned budget rounds each payload up to whole
 OS pages independently. The separate slot-state arena still uses PyTorch.
-For NUMA-bound mappings, ranks account for the NUMA and cgroup prefault
-reserves before agreeing on the L2 block count. Each allocation rechecks
-the available memory under the prefault lock.
+For NUMA-bound mappings or when either Host sleep option is enabled, ranks
+account for prefault reserves before agreeing on the L2 block count. The
+reserves apply to the bound NUMA node (or the whole host without a binding)
+and any hard memory cgroup limit. Prefaulted mappings recheck available
+memory under the prefault lock at allocation and on wake.
 
 Chunks change registration calls only, never cache geometry or pointers.
 Each worker registers chunks sequentially. Workers register concurrently
@@ -409,10 +411,11 @@ For write-back with only prefix-closed cached groups and up to 32 cached
 blocks per page, evicting any Device block at a boundary removes the same
 subtree. `selectClosedSegments` ranks each boundary by its earliest block
 in LRU order. Request reclaims and lone-request recovery use the block walk.
-Each admission checks its own protected hits and capacity. Across plans,
-`BoundaryTree` remembers which block pins a subtree, rechecks its reference
-count on each lookup, and clears affected paths on removal. Peer exports
-disable pin reuse.
+Only ranked trees pool segment storage and retain it until teardown.
+Protected hits block ancestors for one admission. After each attempt,
+`BoundaryTree` remembers one pin per blocked Device subtree, rechecks it
+on reuse, and clears the path on removal. Peer exports disable pin reuse
+because a peer can release a reference during a scan.
 
 Set both parameters to enable proactive eviction or omit both to keep it
 disabled. For example,
@@ -1696,7 +1699,7 @@ Its responsibilities:
   something can reuse them (`SchedulerConfig::PublishesCompletedPages`,
   [scheduler §1](scheduler.md#1-admission-is-per-chunk)). Prefix-closed
   groups match first; non-closed groups (SWA, State) match only within the
-  boundary the closed groups settled (`match_order_` enforces this).
+  boundary the closed groups settled (`match_order` enforces this).
   A publication point is the request's computed frontier `T`
   (`Request::NumComputedTokens()`); when `T` is not a multiple of
   `prefix_granularity` the partial page holding rows `[kP, T)` is published
@@ -1756,7 +1759,7 @@ Its responsibilities:
   admission or a restore that evicts them counts them as request reclaim
   ([Scheduler §1.2](scheduler.md#12-state-groups-two-slots-natural-checkpoints)
   gives why and when a later request unmarks it).
-  Replayable groups are outside `match_order_` and skip publication on both
+  Replayable groups are outside `match_order` and skip publication on both
   tiers — never registered, never streamed to Host, never counted by
   `DeviceBoundaryResidency` — because their rows are approximations the
   model regenerates from re-fed tokens, not a function of the prefix alone.
@@ -2159,10 +2162,10 @@ Its responsibilities:
   `server_args`. The metadata-only `/update_weight_version` endpoint rejects
   updates because it cannot coordinate worker namespaces or cache clearing.
   See [asynchronous L3](async-l3-cache.md) for ownership and retirement, and
-  [server configuration](../configuration/server.md#host-l2-and-mooncake-store-l3)
+  [server configuration](../configuration/cache-tiers.md#host-l2-and-mooncake-store-l3)
   for deployment settings.
 * **Reclamation and lifecycle.** `ReclaimExpired`, `Free`,
-  `ClearDeviceCache`/`ClearCache`, and `NumNewlyReleasableLcmBlocks` for
+  `ClearDeviceCache`/`ClearCache`, and `EstimateReleasableCapacity` for
   ranking retraction (preemption) victims. Device and Host evictions are
   counted by reason (`DeviceEvictionStats`, `HostEvictionStats` in
   `cache_evictor.h`); the counts are accounting only and never change
@@ -2271,13 +2274,17 @@ demand, protected hits and request releases to `DeviceEvictionPlanner`
 eviction planner directly with a reserve demand and no request releases.
 Each attempt has its own `DeviceEvictionSelection` for shadow occupancy,
 selected sets and traversal state. Planning leaves the pool unchanged.
+Both callers record the pins discovered during the scan after planning
+and before committing any victims, including when the search failed.
 
 The algorithm: first check whether existing local holes plus
 empty parents fit with zero eviction. Before selecting victims, a relaxed
 capacity bound may reject an impossible admission. It overestimates removable
 cache entries and credits this step's releasable State input and newly expired
 window slots, never the live history or State output. Expired slots may still
-be shared or null; bucket, cache pin and segment restrictions are relaxed.
+be shared or null. The bound ignores bucket and segment constraints.
+It counts unpinned entries when pin reuse is enabled and uses the available
+order otherwise, since the pin counter can lag a peer's release.
 The bound counts the allocator's unreclaimed expired-slot range; the full
 pass filters that same range by ownership. State inputs use the same
 release-eligibility check in both passes, so the bound cannot fall below the
@@ -3124,7 +3131,7 @@ stage whose fields miss the group -- so that rank sends nothing for it. The
 prefill checks those decisions against its cache groups once, when the decode
 registers (`validate_rank_owner_filters`); the sender applies them as given.
 A sharded source leaves the equal-TP empty-fragment route (one predicate,
-`_uses_whole_copy_route`, decides it for routing and served-rank sets alike),
+`uses_whole_copy_route`, decides it for routing and served-rank sets alike),
 but the sender folds every fragment with one contiguous span per page -- a
 whole field, or a head slice whose rows collapsed into one -- into its group's
 pages x fields grid, so KVP, pipeline stages, and replicated fields across
@@ -3350,7 +3357,7 @@ not require a GDN component. Recurrent shapes and replay settings are read
 only when that component exists; a recurrent layer label without matching
 linear-attention geometry still fails during recipe construction.
 
-### Splitting a KPool selection over attention-TP ranks
+### KPool selection split over attention-TP ranks
 
 Attention TP shards the attention heads, not the indexer: every rank of the
 attention-TP group projects the same index queries over the whole index

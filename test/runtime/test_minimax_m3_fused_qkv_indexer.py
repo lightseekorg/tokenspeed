@@ -11,9 +11,17 @@ without disturbing dense / non-M3 layers.
 
 from __future__ import annotations
 
+import os
+import sys
+
 import pytest
 import torch
 import torch.nn.functional as F
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from ci_system.ci_register import register_cuda_ci
+
+register_cuda_ci(est_time=10, suite="runtime-1gpu")
 
 from tokenspeed.runtime.layers.parameter import ModelWeightParameter
 from tokenspeed.runtime.layers.quantization.modelopt_mixed import ModelOptMixedConfig
@@ -84,9 +92,9 @@ def test_forward_matches_independent_projections_tp1():
         torch.testing.assert_close(got[name], F.linear(x, w))
 
 
-@pytest.mark.parametrize("tp", [2, 4])
+@pytest.mark.parametrize("tp", [2, 4, 8])
 def test_sharding_across_ranks(tp: int):
-    """tp=2: no replication; tp=4: KV replication factor 2; index_k replicated."""
+    """TP2 shards; TP4/TP8 replicate KV and index-Q; index-K is always shared."""
     weights = _ref_weights()
     for rank in range(tp):
         layer = _build(tp=tp, rank=rank)

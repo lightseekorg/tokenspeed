@@ -477,11 +477,14 @@ public:
             _assert(key.namespace_id == kDefaultCacheNamespaceId, "a tracked boundary lies in the default namespace");
             entry_it->boundary =
                 cache_index.boundary_tree->HoldEntry(key.content_hash, cache_index.boundary_entry_kind);
-            if (cache_index.boundary_entry_kind.tier == CacheTier::kDevice) {
-                entry.device_registration.Attach(
-                    entry.boundary.node(),
-                    BoundaryTree::DeviceMember{&entry.block_ref, &entry.last_access_epoch, entry.logical_block_index,
-                                               key.group_id, key.page_offset});
+            if (cache_index.boundary_entry_kind.tier == CacheTier::kDevice &&
+                cache_index.boundary_tree->RanksDeviceSegments()) {
+                entry.boundary.node().AttachDeviceMember({.block = &entry.block_ref,
+                                                          .epoch = &entry.last_access_epoch,
+                                                          .position_rank = -std::max(entry.logical_block_index, 0),
+                                                          .group_id = key.group_id,
+                                                          .page_offset = key.page_offset});
+                entry.ranked_device_member = true;
             }
         }
         if (cache_index.boundary_tree && cache_index.boundary_entry_kind.state) {
@@ -520,7 +523,8 @@ public:
     void RegisterFullBlocks(const BlockPool& pool, std::span<CacheBlockRef> blocks, std::span<const CacheKey> keys,
                             std::uint64_t access_epoch, std::int32_t first_logical_block,
                             CacheBoundaryKind boundary_kind,
-                            std::vector<std::pair<CacheKey, CacheBlockRef>>* newly_cached, SessionCacheOwner session) {
+                            std::vector<std::pair<CacheKey, CacheBlockRef>>* newly_cached,
+                            const SessionCacheOwner& session) {
         _assert(first_logical_block >= 0, "first_logical_block must be >= 0");
         _assert(blocks.size() == keys.size(), "one key per published block");
         for (std::size_t j = 0; j < keys.size(); ++j) {
@@ -1332,8 +1336,9 @@ public:
     // Pins the probed hits: marks them acquired at access_epoch and returns
     // owning references aligned with probe.hits.
     PrefixMatch AcquireMatched(const BlockPool& pool, std::span<const CacheKey> keys, std::int32_t begin_block,
-                               const GroupPrefixProbe& probe, std::uint64_t access_epoch, SessionCacheOwner session) {
-        return AcquireMatchedAndTouch(pool, keys, begin_block, probe, access_epoch, std::move(session),
+                               const GroupPrefixProbe& probe, std::uint64_t access_epoch,
+                               const SessionCacheOwner& session) {
+        return AcquireMatchedAndTouch(pool, keys, begin_block, probe, access_epoch, session,
                                       /*refresh_pool=*/nullptr);
     }
 
@@ -1342,7 +1347,7 @@ public:
     // look it up by key, as they do on publication.
     PrefixMatch AcquireMatchedAndTouch(const BlockPool& pool, std::span<const CacheKey> keys, std::int32_t begin_block,
                                        const GroupPrefixProbe& probe, std::uint64_t access_epoch,
-                                       SessionCacheOwner session, const BlockPool* refresh_pool) {
+                                       const SessionCacheOwner& session, const BlockPool* refresh_pool) {
         _assert(begin_block >= 0 && static_cast<std::size_t>(begin_block) + probe.hits.size() <= keys.size(),
                 "matched block range is out of bounds");
         PrefixMatch match;
@@ -1380,7 +1385,7 @@ public:
         }
         if (refresh && !paired) {
             TouchExisting(*refresh_pool, keys.subspan(static_cast<std::size_t>(begin_block)), match.blocks,
-                          access_epoch, std::move(session));
+                          access_epoch, session);
         }
         return match;
     }
@@ -1397,7 +1402,7 @@ public:
     // Present source blocks refresh matching entries without pinning or inserting them.
     // Reuse by another or untagged owner also clears exclusivity on this tier.
     void TouchExisting(const BlockPool& pool, std::span<const CacheKey> keys, std::span<const CacheBlockRef> blocks,
-                       std::uint64_t access_epoch, SessionCacheOwner session) {
+                       std::uint64_t access_epoch, const SessionCacheOwner& session) {
         _assert(blocks.size() <= keys.size(), "source block span exceeds key span");
         CacheEntries* entries = findCacheEntries(pool);
         if (entries == nullptr) {
@@ -1438,6 +1443,9 @@ public:
 private:
     struct CacheEntry {
         explicit CacheEntry(const CacheKey& key) : key{key} {}
+        ~CacheEntry() {
+            if (ranked_device_member) boundary.node().DetachDeviceMember(block_ref);
+        }
 
         // The entry's key in by_key, fixed for its lifetime.
         const CacheKey key;
@@ -1455,6 +1463,8 @@ private:
         bool was_acquired{false};
         // See CachedBlockMetadata::demoted.
         bool demoted{false};
+        // The registration borrows the block and boundary this entry already owns.
+        bool ranked_device_member{false};
         // See CachedBlockMetadata::max_access_epoch.
         std::uint64_t max_access_epoch{0};
         SuspendableOrderRegistration available_order;
@@ -1470,7 +1480,6 @@ private:
         // Declared after `block_ref` and `boundary` so destruction unbinds
         // pinned counters before either the block or boundary node is released.
         CacheBlockPinnedCounterBinding pin_binding;
-        BoundaryTree::DeviceRegistration device_registration;
         RecoveryIndex::Residency recovery_residency;
         std::shared_ptr<const CleaningRegistration> cleaning_registration;
     };
@@ -1663,7 +1672,9 @@ private:
     void reorderEntry(CacheEntry& entry) {
         const EvictionOrder key = evictionOrder(entry);
         entry.available_order.Rekey(key);
-        entry.device_registration.OnChange(key.last_access_epoch, {key.lcm_block_id, key.slot_index});
+        if (entry.ranked_device_member) {
+            entry.boundary.node().OnDeviceMemberChange(key.last_access_epoch, {key.lcm_block_id, key.slot_index});
+        }
         if (entry.common_order.Registered()) entry.common_order.Rekey(key);
         if (entry.disk_common_order.Registered()) entry.disk_common_order.Rekey(key);
     }

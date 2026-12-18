@@ -115,6 +115,7 @@ def trtllm_nvfp4_mega_moe_apply(
     max_num_tokens_per_gpu: int,
     do_finalize: bool,
     enable_pdl: bool,
+    routing_prepared: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Dispatch NVFP4 tokens, run gated SiLU or SiTU experts, and combine on the source ranks.
 
@@ -138,6 +139,8 @@ def trtllm_nvfp4_mega_moe_apply(
         max_num_tokens_per_gpu: Rank-identical local token bound for this call.
         do_finalize: Must be true; this operation owns the complete routed result.
         enable_pdl: Reserved; the vendored kernel controls its own launch ordering.
+        routing_prepared: Packed activations and scales in the workspace whose
+            routes have already been staged and padded.
 
     Returns:
         Local BF16 routed output, valid until the next use of the shared workspace.
@@ -147,6 +150,8 @@ def trtllm_nvfp4_mega_moe_apply(
     del router_logits, num_tokens_global, enable_pdl
     if not do_finalize:
         raise ValueError("MegaMoE requires complete finalization")
+    if routing_prepared is not None:
+        x = routing_prepared
     prequantized = isinstance(x, tuple)
     if not prequantized and x.dtype != torch.bfloat16:
         raise ValueError("MegaMoE requires BF16 or prequantized NVFP4 inputs")
@@ -162,7 +167,21 @@ def trtllm_nvfp4_mega_moe_apply(
     )
     routed_input = x if prequantized else (x, w.w13_input_scale_quant)
     return runner.run(
-        routed_input, topk_ids, topk_weights, weights, max_num_tokens_per_gpu
+        routed_input,
+        topk_ids,
+        topk_weights,
+        weights,
+        max_num_tokens_per_gpu,
+        inputs_staged=routing_prepared is not None,
+    )
+
+
+def _prepare_mega_moe_inputs(plan, w, x, topk_ids, topk_weights, max_tokens):
+    from tokenspeed_kernel.thirdparty.cute_dsl.mega_moe.runner import get_runner
+
+    runner = get_runner(plan, w, prequantized=True)
+    return runner.prepare_inputs(
+        x, w.w13_input_scale_quant, topk_ids, topk_weights, max_tokens
     )
 
 
@@ -176,6 +195,9 @@ def _prepare_mega_moe_input_buffers(plan: dict, w: torch.nn.Module):
 
 trtllm_nvfp4_mega_moe_apply._tokenspeed_prepare_input_buffers = (  # type: ignore[attr-defined]
     _prepare_mega_moe_input_buffers
+)
+trtllm_nvfp4_mega_moe_apply._tokenspeed_prepare_mega_moe_inputs = (  # type: ignore[attr-defined]
+    _prepare_mega_moe_inputs
 )
 
 

@@ -107,6 +107,11 @@ struct AdmissionDecisions {
     std::vector<std::vector<CopyInReservation>> copy_ins;
 };
 
+struct AdmissionAttempt {
+    std::optional<AdmissionDecisions> decisions;
+    std::vector<BoundaryTree::DevicePin> discovered_pins;
+};
+
 // Immutable request view. Each Plan call owns its working set and returns decisions.
 class AdmissionPlanner {
 public:
@@ -130,13 +135,12 @@ public:
           publication_{publication} {}
 
     // The returned victim members use result_resource, which outlives the result.
-    std::optional<AdmissionDecisions> Plan(const DeviceEvictionPlanner& evictions,
-                                           std::pmr::memory_resource* result_resource,
-                                           CacheCoordinator::AdmissionShortfall* admission_shortfall = nullptr) const {
+    AdmissionAttempt Plan(const DeviceEvictionPlanner& evictions, std::pmr::memory_resource* result_resource,
+                          CacheCoordinator::AdmissionShortfall* admission_shortfall = nullptr) const {
         AdmissionCapacity capacity = buildCapacity();
         DeviceEvictionSelection selection{store_, result_resource};
         if (!fitWithEviction(capacity.block_demands, evictions, selection, admission_shortfall)) {
-            return std::nullopt;
+            return {.decisions = std::nullopt, .discovered_pins = std::move(selection.discovered_pins)};
         }
         // Assign the pairs against the space left by the final victim set.
         for (std::size_t i = 0; i < groups_.size(); ++i) {
@@ -149,7 +153,9 @@ public:
             }
             _assert(next_pair == pair_buckets.end(), "every pair of the fit has a copy-in slot");
         }
-        return AdmissionDecisions{.eviction = std::move(selection.eviction), .copy_ins = std::move(capacity.copy_ins)};
+        return {.decisions = AdmissionDecisions{.eviction = std::move(selection.eviction),
+                                                .copy_ins = std::move(capacity.copy_ins)},
+                .discovered_pins = std::move(selection.discovered_pins)};
     }
 
 protected:
@@ -181,9 +187,13 @@ protected:
                     request_reclaim = groups_[i].Allocator().ExpiredBlockSlotsAt(table, expired_block_end).size();
                 }
             }
-            // Still relax cache pins, prefix protection, bucket placement,
-            // segment constraints, and ownership/null holes in expired slots.
-            return static_cast<std::int64_t>(groups_[i].Index().PotentiallyEvictableEntries(pool_)) + request_reclaim;
+            // Ranked scans bypass the available order. A peer can drop a pin
+            // before its counter callback runs, so only use counts without peers.
+            const auto& index = groups_[i].Index();
+            const std::int64_t cached = store_.Boundaries().ReusesDevicePins()
+                                            ? index.NumEntries(pool_) - index.NumPinnedEntries(pool_)
+                                            : static_cast<std::int64_t>(index.PotentiallyEvictableEntries(pool_));
+            return cached + request_reclaim;
         };
         if (!evictions.CouldFitAfterEviction(block_demands, removable_blocks, admission_shortfall)) {
             return false;
@@ -473,7 +483,7 @@ protected:
 // The eviction policy determines which victims can fund a shortfall.
 template <typename EvictionPlanner>
 std::optional<AdmissionPlan> planAdmissionWith(
-    const CacheStore& store, CheckpointAging device_aging, PrefixProbe&& prefix, std::span<const GroupDemand> demands,
+    CacheStore& store, CheckpointAging device_aging, PrefixProbe&& prefix, std::span<const GroupDemand> demands,
     std::optional<std::int32_t> num_computed_tokens, std::optional<std::int32_t> copy_in_point,
     std::span<const PlannedShape> shapes,
     std::span<const std::pair<std::uint32_t, CacheBlockLocation>> planned_claim_locations, bool evicts_segments,
@@ -485,7 +495,9 @@ std::optional<AdmissionPlan> planAdmissionWith(
     const AdmissionPlanner planner{store,  demands, num_computed_tokens,     copy_in_point,
                                    prefix, shapes,  planned_claim_locations, publication};
     const EvictionPlanner evictions{store, device_aging, evicts_segments};
-    std::optional<AdmissionDecisions> decisions = planner.Plan(evictions, member_resource.get(), shortfall);
+    auto [decisions, discovered_pins] = planner.Plan(evictions, member_resource.get(), shortfall);
+    // Failed attempts can discover the very pins that will block the next retry.
+    for (const auto& pin : discovered_pins) store.Boundaries().RememberDevicePin(pin);
     if (!decisions) return std::nullopt;
     return AdmissionPlan{.prefix = std::move(prefix),
                          .member_resource = std::move(member_resource),
@@ -494,7 +506,7 @@ std::optional<AdmissionPlan> planAdmissionWith(
 }
 
 inline std::optional<AdmissionPlan> planAdmission(
-    const CacheStore& store, CheckpointAging device_aging, PrefixProbe&& prefix, std::span<const GroupDemand> demands,
+    CacheStore& store, CheckpointAging device_aging, PrefixProbe&& prefix, std::span<const GroupDemand> demands,
     std::optional<std::int32_t> num_computed_tokens, std::optional<std::int32_t> copy_in_point,
     std::span<const PlannedShape> shapes,
     std::span<const std::pair<std::uint32_t, CacheBlockLocation>> planned_claim_locations, bool evicts_segments,

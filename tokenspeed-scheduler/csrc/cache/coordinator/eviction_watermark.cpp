@@ -154,7 +154,10 @@ void CacheCoordinator::reclaimPoolCapacity(bool mapped) {
     }
 
     const AdmissionCandidateConstraints constraints{&selection.scratch};
-    if (!planner.Plan(demand, constraints, selection, nullptr)) {
+    const bool fits = planner.Plan(demand, constraints, selection, nullptr);
+    // Record borrowed blockers before eviction can detach their entries.
+    for (const auto& pin : selection.discovered_pins) store_.Boundaries().RememberDevicePin(pin);
+    if (!fits) {
         // Pins and whole-segment constraints can prevent a fit. Back off
         // repeated fruitless walks without delaying any real admission.
         backoff.failures = std::min(backoff.failures + 1, 6U);

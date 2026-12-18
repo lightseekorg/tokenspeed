@@ -25,8 +25,14 @@ def create_cache_arena(
     device: str,
     enable_memory_saver: bool,
     backup_device_kv: bool | None = None,
+    device_pool: torch.cuda.MemPool | None = None,
 ) -> CacheArena:
-    """Allocate the one arena every compute view of this spec shares."""
+    """Allocate the one arena every compute view of this spec shares.
+
+    ``device_pool`` is the pool its device regions come from, or None for the
+    ordinary allocator (``CacheArena``). A rank whose host registers the arena
+    with RDMA NICs passes ``pd.host_peer.cache_arena_pool``'s choice.
+    """
     return CacheArena(
         spec.memory_plan,
         device,
@@ -35,6 +41,7 @@ def create_cache_arena(
         enable_memory_saver=enable_memory_saver,
         backup_device_kv=backup_device_kv,
         storage_plan=spec.storage_plan,
+        device_pool=device_pool,
     )
 
 

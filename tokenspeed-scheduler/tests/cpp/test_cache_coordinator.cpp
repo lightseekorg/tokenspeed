@@ -519,7 +519,8 @@ TEST(CacheCoordinatorTest, RejectsManagerGeometryThatDiffersFromDomainOrSpec) {
     EXPECT_THROW(CacheCoordinator(std::move(wrong_p), /*prefix_granularity=*/128, pool, /*enable_l3_storage=*/false,
                                   /*host_pool=*/nullptr, /*disk_pool=*/nullptr, /*snapshot_pool=*/nullptr,
                                   /*stream_device_cache_to_host=*/false, /*write_back_evictions=*/false,
-                                  /*checkpoint_retention_requests=*/0),
+                                  /*checkpoint_retention_requests=*/0, /*checkpoint_retention_leaf_distance=*/0,
+                                  /*reuse_device_pins=*/false),
                  std::runtime_error);
 
     std::vector<CacheGroup> wrong_k;
@@ -533,7 +534,8 @@ TEST(CacheCoordinatorTest, RejectsManagerGeometryThatDiffersFromDomainOrSpec) {
     EXPECT_THROW(CacheCoordinator(std::move(wrong_k), /*prefix_granularity=*/128, pool, /*enable_l3_storage=*/false,
                                   /*host_pool=*/nullptr, /*disk_pool=*/nullptr, /*snapshot_pool=*/nullptr,
                                   /*stream_device_cache_to_host=*/false, /*write_back_evictions=*/false,
-                                  /*checkpoint_retention_requests=*/0),
+                                  /*checkpoint_retention_requests=*/0, /*checkpoint_retention_leaf_distance=*/0,
+                                  /*reuse_device_pins=*/false),
                  std::runtime_error);
 
     // A spec sharded across two owners while its allocator balances nothing
@@ -552,7 +554,8 @@ TEST(CacheCoordinatorTest, RejectsManagerGeometryThatDiffersFromDomainOrSpec) {
                                   /*enable_l3_storage=*/false, /*host_pool=*/nullptr, /*disk_pool=*/nullptr,
                                   /*snapshot_pool=*/nullptr,
                                   /*stream_device_cache_to_host=*/false, /*write_back_evictions=*/false,
-                                  /*checkpoint_retention_requests=*/0),
+                                  /*checkpoint_retention_requests=*/0, /*checkpoint_retention_leaf_distance=*/0,
+                                  /*reuse_device_pins=*/false),
                  std::runtime_error);
 }
 
@@ -570,7 +573,8 @@ TEST(CacheCoordinatorTest, RejectsManagerGroupIdThatDiffersFromItsIndex) {
     EXPECT_THROW(CacheCoordinator(std::move(groups), /*prefix_granularity=*/128, pool, /*enable_l3_storage=*/false,
                                   /*host_pool=*/nullptr, /*disk_pool=*/nullptr, /*snapshot_pool=*/nullptr,
                                   /*stream_device_cache_to_host=*/false, /*write_back_evictions=*/false,
-                                  /*checkpoint_retention_requests=*/0),
+                                  /*checkpoint_retention_requests=*/0, /*checkpoint_retention_leaf_distance=*/0,
+                                  /*reuse_device_pins=*/false),
                  std::runtime_error);
 }
 

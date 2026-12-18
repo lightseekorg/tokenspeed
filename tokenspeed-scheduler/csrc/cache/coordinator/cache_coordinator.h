@@ -96,11 +96,13 @@ public:
     // write_back_evictions and checkpoint_retention_requests have no defaults:
     // a shorter call would convert a pool pointer to bool and silently disable
     // a tier instead of failing to compile. A leaf distance of 0 ranks only
-    // the newest checkpoint on a branch as a leaf.
+    // the newest checkpoint on a branch as a leaf. Pin reuse requires
+    // that no peer can release a Device reference during admission.
     CacheCoordinator(std::vector<CacheGroup> groups, std::int32_t prefix_granularity, BlockPool& pool,
                      bool enable_l3_storage, BlockPool* host_pool, BlockPool* disk_pool, BlockPool* snapshot_pool,
                      bool stream_device_cache_to_host, bool write_back_evictions,
-                     std::int64_t checkpoint_retention_requests, std::int32_t checkpoint_retention_leaf_distance = 0);
+                     std::int64_t checkpoint_retention_requests, std::int32_t checkpoint_retention_leaf_distance,
+                     bool reuse_device_pins);
     // Index entries and recorded write-backs point at the store's boundary
     // tree and at the evictor, so the coordinator stays where it was built,
     // and its destructor drops them before those members go.
@@ -451,6 +453,13 @@ public:
     // completion. progress.completed_pages must be present.
     void CacheCompletedBlocks(std::span<BlockTable> tables, const RequestProgress& progress,
                               std::uint64_t access_epoch);
+    using PinnedStoreSources = std::unordered_map<CacheKey, CacheBlockRef, CacheKeyHash>;
+    // Pin the finishing request's Device blocks after its GPU work completes
+    // and before cache deduplication can replace them. Start at the earlier
+    // of first_new_prefix_page and first_store_page so locally cached pages
+    // still needed by Shared L2 can be written too.
+    PinnedStoreSources PinCompletedBlocksForStore(std::span<const BlockTable> tables, const RequestProgress& progress,
+                                                  std::int32_t first_store_page) const;
     // The first page of completed.prefix_hashes publishing `completed`
     // registers an entry under: the first new page, or a page below it --
     // the deepest one, where a State checkpoint lands when no page is new,
@@ -714,6 +723,8 @@ private:
     void cacheBlocksForGroup(std::size_t group_index, std::span<CacheBlockRef> blocks, std::span<const CacheKey> keys,
                              std::int32_t first_logical_block, std::uint64_t access_epoch,
                              CacheBoundaryKind boundary_kind, bool stream_completed_to_host);
+    // An in-forward State checkpoint has its own block outside the request table.
+    std::optional<CacheKey> inForwardCheckpointKey(std::size_t group_index, const CompletedPages& completed) const;
     template <CacheTier Tier>
     void cacheCompletedBlocksForGroup(std::size_t group_index, BlockTable& table, const CompletedPages& completed,
                                       std::uint64_t access_epoch);
@@ -800,5 +811,17 @@ CacheCoordinator MakeCoordinator(std::span<const CacheGroupSpec> specs, std::int
                                  BlockPool& pool, bool enable_l3_storage, BlockPool* host_pool, BlockPool* disk_pool,
                                  BlockPool* snapshot_pool, bool stream_device_cache_to_host, bool write_back_evictions,
                                  std::int64_t checkpoint_retention_requests,
-                                 std::int32_t checkpoint_retention_leaf_distance = 0);
+                                 std::int32_t checkpoint_retention_leaf_distance, bool reuse_device_pins);
+
+// Standalone coordinators have no peer releasing Device references.
+inline CacheCoordinator MakeCoordinator(std::span<const CacheGroupSpec> specs, std::int32_t prefix_granularity,
+                                        BlockPool& pool, bool enable_l3_storage, BlockPool* host_pool,
+                                        BlockPool* disk_pool, BlockPool* snapshot_pool,
+                                        bool stream_device_cache_to_host, bool write_back_evictions,
+                                        std::int64_t checkpoint_retention_requests,
+                                        std::int32_t checkpoint_retention_leaf_distance = 0) {
+    return MakeCoordinator(specs, prefix_granularity, pool, enable_l3_storage, host_pool, disk_pool, snapshot_pool,
+                           stream_device_cache_to_host, write_back_evictions, checkpoint_retention_requests,
+                           checkpoint_retention_leaf_distance, /*reuse_device_pins=*/true);
+}
 }  // namespace tokenspeed

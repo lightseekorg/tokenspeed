@@ -79,13 +79,7 @@ void Scheduler::prepareDisk(Request& request) {
     const DiskConfig& limits = disk_transfers_->Config();
     if (auto* state = request.GetIf<fsm::Prefetching>()) {
         if (!state->lease.IssuedBy(*disk_transfers_)) return;
-        const std::uint64_t operation = state->lease.OperationId();
-        if (disk_transfers_->Completed(operation)) {
-            const auto deadline =
-                storage_now_us_ +
-                std::min(limits.ready_timeout_us, std::numeric_limits<std::int64_t>::max() - storage_now_us_);
-            spdlog::debug("[Disk] rid={} op_id={} prefetch read completed", request.Id(), operation);
-            request.Apply(fsm::FinishPrefetchEvent{deadline});
+        if (settleCompletedPrefetch(request)) {
             return;
         }
         if (disk_transfers_->Disabled()) {

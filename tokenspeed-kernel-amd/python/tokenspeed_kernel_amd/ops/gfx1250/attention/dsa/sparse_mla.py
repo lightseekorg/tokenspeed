@@ -648,6 +648,7 @@ def _dsa_wave32_radix_topk_kernel(
     topk: gl.constexpr,
     q_len_per_req: gl.constexpr,
     IS_DECODE: gl.constexpr,
+    EMIT_POSITIONS: gl.constexpr,
     BLOCK_N: gl.constexpr,
     LOAD_ELEMS: gl.constexpr,
     HIST_REPLICAS: gl.constexpr,
@@ -716,6 +717,9 @@ def _dsa_wave32_radix_topk_kernel(
     output_offsets = gl.arange(0, topk, layout=output_layout)
     gl.store(lens_out + row, selected_count)
 
+    candidate_logits = logits + row.to(gl.int64) * logits_stride + candidate_start
+    if EMIT_POSITIONS:
+        candidate_start = gl.full([], 0, gl.int32)
     if candidate_len <= topk:
         valid = output_offsets < candidate_len
         logical_offsets = candidate_start + output_offsets.to(gl.int32)
@@ -736,7 +740,6 @@ def _dsa_wave32_radix_topk_kernel(
         )
         return
 
-    candidate_logits = logits + row * logits_stride + candidate_start
     bucket_offsets = gl.arange(0, _MAX_BUCKETS, layout=histogram_layout)
     prefix = gl.full([], 0, gl.uint32)
     remaining = gl.full([], topk, gl.int32)
@@ -1008,6 +1011,7 @@ def _dsa_topk_indices(
     topk: int,
     out: torch.Tensor,
     lens_out: torch.Tensor,
+    emit_positions: bool,
     block_table: torch.Tensor | None = None,
     page_size: int = 1,
     q_len_per_req: int = 1,
@@ -1054,6 +1058,7 @@ def _dsa_topk_indices(
         topk=topk,
         q_len_per_req=q_len_per_req,
         IS_DECODE=is_decode,
+        EMIT_POSITIONS=emit_positions,
         BLOCK_N=block_n,
         LOAD_ELEMS=block_n // (32 * num_warps),
         HIST_REPLICAS=hist_replicas,
@@ -1147,6 +1152,7 @@ def gluon_dsa_logical_topk_gfx1250(
         topk=topk,
         out=out,
         lens_out=lens_out,
+        emit_positions=False,
     )
 
 
@@ -1649,6 +1655,7 @@ def launch_gluon_dsa_decode_topk_fp8_gfx1250(
         q_len_per_req=q_len_per_req,
         out=out,
         lens_out=lens_out,
+        emit_positions=False,
     )
 
 
@@ -1769,6 +1776,7 @@ def launch_gluon_dsa_prefill_topk_fp8_gfx1250(
             topk=topk,
             out=out[start:end],
             lens_out=lens_out[start:end],
+            emit_positions=True,
         )
     return out, lens_out
 
@@ -1900,6 +1908,7 @@ def launch_gluon_dsa_decode_topk_standard_gfx1250(
         q_len_per_req=q_len_per_req,
         out=out,
         lens_out=lens_out,
+        emit_positions=False,
     )
 
 
@@ -1921,7 +1930,7 @@ def launch_gluon_dsa_prefill_topk_standard_gfx1250(
     out: torch.Tensor | None = None,
     lens_out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Score standard FP8 workspace keys with Wave32 WMMA and return row ids."""
+    """Score standard FP8 workspace keys and return request-relative positions."""
     del index_k_fp8, index_k_scale
     topk = int(topk)
     _check_topk_contract(topk)
@@ -2038,5 +2047,6 @@ def launch_gluon_dsa_prefill_topk_standard_gfx1250(
             topk=topk,
             out=out[start:end],
             lens_out=lens_out[start:end],
+            emit_positions=True,
         )
     return out, lens_out

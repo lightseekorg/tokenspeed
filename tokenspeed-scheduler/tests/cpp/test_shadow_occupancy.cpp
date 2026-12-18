@@ -659,15 +659,15 @@ TEST(AdmissionPlanner, RepeatedPlansReturnIndependentDecisionsWithoutChangingThe
     const DeviceEvictionPlanner evictions{coordinator.Store(), CheckpointAging{}, /*evicts_segments=*/false};
     std::pmr::monotonic_buffer_resource first_resource;
     std::pmr::monotonic_buffer_resource second_resource;
-    auto first = planner.Plan(evictions, &first_resource);
+    auto first = planner.Plan(evictions, &first_resource).decisions;
     // Both cached blocks belong to this probe. The same eviction planner
     // must protect them here and release that constraint on the next call.
     const PrefixProbe hits = coordinator.Prober().ProbePrefix(hashes);
     ASSERT_EQ(hits.device.num_common_tokens, 8);
     const AdmissionPlanner matched{coordinator.Store(), demands, std::nullopt, std::nullopt, hits, {}, {}, nullptr};
     std::pmr::monotonic_buffer_resource matched_resource;
-    EXPECT_FALSE(matched.Plan(evictions, &matched_resource));
-    auto second = planner.Plan(evictions, &second_resource);
+    EXPECT_FALSE(matched.Plan(evictions, &matched_resource).decisions);
+    auto second = planner.Plan(evictions, &second_resource).decisions;
     ASSERT_TRUE(first);
     ASSERT_TRUE(second);
     ASSERT_EQ(first->eviction.victims.size(), 1u);

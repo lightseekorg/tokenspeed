@@ -48,7 +48,7 @@ The following table describes the process-count and layer-layout controls:
 | `--expert-parallel-size` | Explicit expert parallel size. |
 
 For the complete server option reference, see [Parallelism server
-parameters](../../configuration/server.md#parallelism).
+parameters](../../configuration/parallelism.md).
 
 Kimi-K3 TP8 deployments must combine `--tensor-parallel-size 8` with
 `--mm-encoder-tp-mode data`. This keeps the text model at TP8 while running the
@@ -183,10 +183,11 @@ exchange the counts. A drafter sharing the target's head must build its own
 head on the same layout (the NextN, Eagle3-MLA and Llama-Eagle3 drafters do;
 TokenSpeed refuses the others with a clear error). A sharded head with a
 different TP width from attention cannot combine with `--dp-sampling`.
-Admission refuses a request asking for prompt logprobs
-(`logprob_start_len`): that path pushes the prompt rows through the LM head
-in per-request chunks, a per-rank number of row exchanges the group cannot
-agree on.
+To score prompt tokens, start the server with `--enable-output-logprobs`
+and set `return_logprob=true` and `logprob_start_len=0` in the request.
+The LM-head group coordinates the chunks even when different ranks have
+different prompt lengths. Each rank returns scores for its own requests.
+Models that discard prompt activations still cannot return prompt logprobs.
 
 LM-head vocabulary gathering uses a separate communication buffer sized for
 sampling and speculative verification rows, rather than the attention prefill
