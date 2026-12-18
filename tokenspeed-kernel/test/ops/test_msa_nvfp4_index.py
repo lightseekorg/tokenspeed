@@ -69,6 +69,47 @@ def test_portable_decode_rejects_nonunit_inner_strides(layout, error):
         )
 
 
+@pytest.mark.parametrize("column_stride", [2, 3])
+@pytest.mark.parametrize("query_len", [1, 4])
+def test_portable_decode_writes_interleaved_score_columns(column_stride, query_len):
+    torch.manual_seed(61)
+    batch, heads, pages = 2, 3, 4
+    query = torch.randn(
+        (batch * query_len, heads, 128), dtype=torch.bfloat16, device="cuda"
+    )
+    keys = torch.randn((batch * pages * 128, 128), device="cuda", dtype=torch.bfloat16)
+    cache = _reference(keys)[0].view(batch * pages, 128, 72)
+    table = torch.arange(batch * pages, dtype=torch.int32, device="cuda").view(
+        batch, pages
+    )
+    lengths = torch.tensor([129, 381], dtype=torch.int32, device="cuda")
+    expected = torch.full((batch * query_len, heads, pages), -torch.inf, device="cuda")
+    storage = torch.full(
+        (batch * query_len, heads, pages * column_stride + 1),
+        12345.0,
+        device="cuda",
+    )
+    scores = storage[..., 1::column_stride]
+    scores.fill_(-torch.inf)
+    for output in (expected, scores):
+        msa_decode_scores(
+            query,
+            cache,
+            output,
+            table,
+            lengths,
+            decode_query_len=query_len,
+            scale=128**-0.5,
+            init_blocks=0,
+            local_blocks=0,
+            solution="triton",
+        )
+    torch.testing.assert_close(scores, expected, rtol=0, atol=0)
+    untouched = torch.ones(storage.shape[-1], dtype=torch.bool, device="cuda")
+    untouched[1::column_stride] = False
+    assert (storage[..., untouched] == 12345.0).all().item()
+
+
 @pytest.mark.parametrize("mode", ["prefill", "decode"])
 @pytest.mark.parametrize("query_len", [2, 4])
 @pytest.mark.parametrize("local_blocks", [0, 1])

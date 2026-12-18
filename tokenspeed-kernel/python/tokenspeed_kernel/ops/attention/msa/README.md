@@ -44,6 +44,8 @@ Forced blocks must be visible to the individual query, including speculative
 steps spanning a page boundary. Both providers require contiguous packed
 bytes, unit-stride page-table columns, and a contiguous sequence-length vector;
 page strides and table-row strides may include padding.
+The portable scorer also supports strided score columns. The Gluon scorer
+requires unit-stride score columns and checks that requirement in its launcher.
 This uses BF16 matrix arithmetic; packed index storage does not imply FP4
 expert computation or FP4 matrix multiplication.
 

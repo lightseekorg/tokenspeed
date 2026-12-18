@@ -242,6 +242,26 @@ def test_registry_selects_gluon_and_matches_portable_scores(width, heads):
     torch.testing.assert_close(scores, portable, rtol=2e-5, atol=2e-5)
 
 
+def test_registry_gluon_rejects_strided_score_columns():
+    from tokenspeed_kernel.ops.attention.msa import msa_decode_scores
+
+    query, cache, _, table, lens = make_inputs(2, 4, 3, 128, 7)
+    storage = torch.full((8, 3, 14), -torch.inf, device="cuda")
+    with pytest.raises(ValueError, match="Scores must match"):
+        msa_decode_scores(
+            query,
+            cache,
+            storage[..., ::2],
+            table,
+            lens,
+            decode_query_len=4,
+            scale=128**-0.5,
+            init_blocks=0,
+            local_blocks=0,
+            solution="gluon",
+        )
+
+
 def test_runtime_batch_and_page_width_do_not_recompile():
     cases = [
         make_inputs(batch, width, 1, 128, pages)
