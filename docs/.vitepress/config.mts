@@ -251,7 +251,7 @@ export default defineConfig({
           },
           {
             text: "FP8 block storage with BF16 computation",
-            link: "/w8a16-fp8-block"
+            link: "/guides/w8a16-fp8-block"
           }
         ]
       },
@@ -265,9 +265,9 @@ export default defineConfig({
           },
           {
             text: "Ascend NPU ARM operator CI",
-            link: "/npu-operator-ci"
+            link: "/operations/npu-operator-ci"
           },
-          { text: "Metric output plugins", link: "/metrics-plugins" }
+          { text: "Metric output plugins", link: "/operations/metrics-plugins" }
         ]
       },
       {

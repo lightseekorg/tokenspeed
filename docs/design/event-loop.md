@@ -1102,7 +1102,7 @@ Plugin discovery and creation happen outside the loop. The metrics adapter
 (`ts-metrics`) sends every value change and re-sends an unchanged gauge at
 most once a second; this policy belongs to the adapter, not the scheduler
 loop or individual plugins. See
-[metric output plugins](../metrics-plugins.md) for event semantics,
+[metric output plugins](../operations/metrics-plugins.md) for event semantics,
 registration, and output lifecycle contracts.
 
 Every P/D request owns monotonic first-occurrence lifecycle timestamps on every

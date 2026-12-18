@@ -138,7 +138,7 @@ packages before running the complete suite:
 python3 -m pytest -q tokenspeed-kernel-npu/test
 ```
 
-The automated [operator CI](../docs/npu-operator-ci.md) currently selects
+The automated [operator CI](../docs/operations/npu-operator-ci.md) currently selects
 `scatter` and `virtual_slots_to_local` through its
 [manifest](../test/ci/npu/manifest.json). It runs accuracy before performance;
 performance is recorded without a latency threshold. It is not the full pytest
