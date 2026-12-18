@@ -305,7 +305,10 @@ def cache_gather(
     ``slots`` is an arbitrary-shaped int32/int64 tensor of physical row slots;
     invalid slots return zero without reading cache. ``cache_format`` selects
     the module layout. ``out`` is contiguous BF16/FP32 [*slots.shape, D], or
-    None to allocate BF16. Returns that destination, never the full history.
+    None to allocate BF16. An E4M3 (``torch.float8_e4m3fn``) ``out`` receives
+    the values rounded to nearest even and saturated at +-448 (unit scale),
+    the FP8 prefill workspace's rows. Returns that destination, never the
+    full history.
     """
     return _kernel("cache_gather", cache)(cache, slots, cache_format, out)
 

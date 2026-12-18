@@ -369,6 +369,9 @@ def prefill_swa_indices(
     )
 
 
+_KV_DTYPES = {"bf16": torch.bfloat16, "fp8": torch.float8_e4m3fn}
+
+
 def parse_prefill_requests(value: object) -> list[tuple[int, int]]:
     """Read a served prefill batch from a case parameter.
 
@@ -557,11 +560,12 @@ def prepare_dsv41_cache_gather(
     ``requests`` (as ``prepare_dsv41_dense_prefill``) and ``compress_ratio``
     (1 or 2) give each request's compressed history, ``(prefix + tokens) //
     ratio`` rows; ``cache_gather`` dequantizes them from a packed global cache
-    whose 64-row pages are shuffled (``seed``) into the workspace's BF16
-    history rows.
+    whose 64-row pages are shuffled (``seed``) into the workspace's history
+    rows, BF16 or (``out_dtype: fp8``) E4M3 as the FP8 prefill does.
 
     Args:
-        request: The case: ``requests`` and ``compress_ratio``.
+        request: The case: ``requests``, ``compress_ratio`` and ``out_dtype``
+            (``bf16`` or ``fp8``).
         platform: Platform to select the gather kernel for.
 
     Returns:
@@ -571,6 +575,9 @@ def prepare_dsv41_cache_gather(
     config = _resolve_config(request)
     parameters = request.parameters
     ratio = _implemented_value("compress_ratio", parameters["compress_ratio"], {1, 2})
+    out_dtype = _implemented_value(
+        "out_dtype", parameters.get("out_dtype", "bf16"), _KV_DTYPES
+    )
     requests = parse_prefill_requests(parameters["requests"])
     spec, _ = _select(request, platform, "dsv41_cache_gather", {"x": torch.uint8}, {})
     rows = sum((p + t) // ratio for p, t in requests)
@@ -580,7 +587,7 @@ def prepare_dsv41_cache_gather(
     order = torch.randperm(pages, device="cuda", generator=generator)
     logical = torch.arange(rows, dtype=torch.int64, device="cuda")
     slots = order[logical // _PAGE_ROWS] * _PAGE_ROWS + logical % _PAGE_ROWS
-    out = torch.empty((rows, _HEAD_DIM), dtype=torch.bfloat16, device="cuda")
+    out = torch.empty((rows, _HEAD_DIM), dtype=_KV_DTYPES[out_dtype], device="cuda")
 
     from tokenspeed_kernel.ops.attention import dsv41
 
@@ -594,6 +601,7 @@ def prepare_dsv41_cache_gather(
             **_common_parameters(config),
             "requests": parameters["requests"],
             "compress_ratio": ratio,
+            "out_dtype": out_dtype,
             "history_rows": rows,
         },
         validation=None,
